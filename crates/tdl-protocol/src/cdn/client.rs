@@ -1,0 +1,696 @@
+use std::collections::{HashMap, VecDeque};
+use std::net::SocketAddr;
+use std::sync::Arc;
+use std::time::Duration;
+
+use grammers_mtproto::{mtp, transport};
+use grammers_mtsender::{Sender, SenderPoolHandle, ServerAddr, connect_with_auth};
+use grammers_tl_types as tl;
+use sha2::{Digest as _, Sha256};
+use tokio::sync::{Mutex, RwLock};
+
+use super::dh_rsa::{RsaPublicKeyEntry, generate_auth_key_with_rsa};
+use super::verify::{
+    HashCoverage, classify_hash_coverage, decrypt_cdn_chunk_in_place, merge_unique_hashes,
+    plan_cdn_fetch_subchunks, verify_cdn_hashes,
+};
+use crate::chunk::validate_download_chunk;
+use crate::error::ProtocolError;
+use crate::fileref::to_input_file_location;
+use crate::grammers_backend::{invoke_dc_with_timeout, tag_flood_dc};
+use crate::lanes::MediaLanePool;
+use crate::types::{CdnRedirectInfo, DownloadChunk, FileHashEntry, FileLocation, MediaLanePurpose};
+
+type CdnSenderPoolKey = (i32, SocketAddr, Option<String>);
+type CdnSender = Sender<transport::Full, mtp::Encrypted>;
+
+const MAX_CACHED_CDN_TOKENS: usize = 64;
+
+#[derive(Default)]
+struct CdnHashCache {
+    entries: HashMap<[u8; 32], Vec<FileHashEntry>>,
+    order: VecDeque<[u8; 32]>,
+}
+
+impl CdnHashCache {
+    fn seed_and_load(&mut self, key: [u8; 32], seed: &[FileHashEntry]) -> Vec<FileHashEntry> {
+        if !self.entries.contains_key(&key) {
+            while self.entries.len() >= MAX_CACHED_CDN_TOKENS {
+                if let Some(evicted) = self.order.pop_front() {
+                    self.entries.remove(&evicted);
+                } else {
+                    break;
+                }
+            }
+            self.order.push_back(key);
+        }
+        let stored = self.entries.entry(key).or_default();
+        if !seed.is_empty() {
+            merge_unique_hashes(stored, seed.to_vec());
+        }
+        stored.clone()
+    }
+
+    fn merge_fetched(&mut self, key: [u8; 32], incoming: Vec<FileHashEntry>) -> Vec<FileHashEntry> {
+        if !self.entries.contains_key(&key) {
+            while self.entries.len() >= MAX_CACHED_CDN_TOKENS {
+                if let Some(evicted) = self.order.pop_front() {
+                    self.entries.remove(&evicted);
+                } else {
+                    break;
+                }
+            }
+            self.order.push_back(key);
+        }
+        let stored = self.entries.entry(key).or_default();
+        merge_unique_hashes(stored, incoming);
+        stored.clone()
+    }
+}
+
+enum CdnInvokeFailure {
+    Invocation(grammers_mtsender::InvocationError),
+    TimedOut(Duration),
+}
+
+/// Manages untrusted CDN DC connections, RSA+DH key exchange, AES-256-CTR decryption,
+/// SHA-256 `FileHash` verification, `reuploadCdnFile`, and master-DC fallback.
+pub(crate) struct CdnClient {
+    api_id: i32,
+    test_cdn_key: Option<Arc<RsaPublicKeyEntry>>,
+    reconnect_timeout: Option<Duration>,
+    cdn_keys: RwLock<HashMap<i32, Vec<Arc<RsaPublicKeyEntry>>>>,
+    cdn_auth_keys: RwLock<HashMap<i32, [u8; 256]>>,
+    cdn_init_locks: Mutex<HashMap<i32, Arc<Mutex<()>>>>,
+    cdn_senders: Mutex<HashMap<CdnSenderPoolKey, Vec<CdnSender>>>,
+    cdn_hash_cache: std::sync::Mutex<CdnHashCache>,
+}
+
+impl CdnClient {
+    pub(crate) fn new(
+        api_id: i32,
+        test_cdn_key: Option<Arc<RsaPublicKeyEntry>>,
+        reconnect_timeout: Option<Duration>,
+    ) -> Self {
+        Self {
+            api_id,
+            test_cdn_key,
+            reconnect_timeout,
+            cdn_keys: RwLock::new(HashMap::new()),
+            cdn_auth_keys: RwLock::new(HashMap::new()),
+            cdn_init_locks: Mutex::new(HashMap::new()),
+            cdn_senders: Mutex::new(HashMap::new()),
+            cdn_hash_cache: std::sync::Mutex::new(CdnHashCache::default()),
+        }
+    }
+
+    pub(crate) async fn clear_senders(&self) {
+        self.cdn_senders.lock().await.clear();
+    }
+
+    async fn ensure_cdn_keys(
+        &self,
+        main_handle: &SenderPoolHandle,
+        home_dc: i32,
+        cdn_dc_id: i32,
+    ) -> Result<Vec<Arc<RsaPublicKeyEntry>>, ProtocolError> {
+        {
+            let guard = self.cdn_keys.read().await;
+            if let Some(keys) = guard.get(&cdn_dc_id)
+                && !keys.is_empty()
+            {
+                return Ok(keys.clone());
+            }
+        }
+
+        let tl::enums::CdnConfig::Config(cfg) = invoke_dc_with_timeout(
+            main_handle,
+            home_dc,
+            &tl::functions::help::GetCdnConfig {},
+            self.reconnect_timeout,
+        )
+        .await
+        .map_err(|e| tag_flood_dc(e, home_dc))?;
+
+        let mut map: HashMap<i32, Vec<Arc<RsaPublicKeyEntry>>> = HashMap::new();
+        for tl::enums::CdnPublicKey::Key(pk) in cfg.public_keys {
+            if let Ok(parsed) = RsaPublicKeyEntry::from_pem(&pk.public_key) {
+                map.entry(pk.dc_id).or_default().push(Arc::new(parsed));
+            }
+        }
+        if let Some(ref test_key) = self.test_cdn_key {
+            let entry = map.entry(cdn_dc_id).or_default();
+            if !entry.iter().any(|k| k.fingerprint == test_key.fingerprint) {
+                entry.push(Arc::clone(test_key));
+            }
+        }
+
+        let mut guard = self.cdn_keys.write().await;
+        for (dc, keys) in map {
+            guard.insert(dc, keys);
+        }
+
+        guard.get(&cdn_dc_id).cloned().ok_or_else(|| {
+            ProtocolError::ProtocolViolation(format!("no CDN RSA public keys for DC {cdn_dc_id}"))
+        })
+    }
+
+    async fn dc_lock(&self, cdn_dc_id: i32) -> Arc<Mutex<()>> {
+        let mut locks = self.cdn_init_locks.lock().await;
+        Arc::clone(
+            locks
+                .entry(cdn_dc_id)
+                .or_insert_with(|| Arc::new(Mutex::new(()))),
+        )
+    }
+
+    async fn get_or_generate_auth_key(
+        &self,
+        main_handle: &SenderPoolHandle,
+        home_dc: i32,
+        cdn_dc_id: i32,
+        cdn_addr: SocketAddr,
+        proxy_url: Option<&str>,
+    ) -> Result<[u8; 256], ProtocolError> {
+        {
+            let guard = self.cdn_auth_keys.read().await;
+            if let Some(&key) = guard.get(&cdn_dc_id) {
+                return Ok(key);
+            }
+        }
+
+        let dc_lock = self.dc_lock(cdn_dc_id).await;
+        let _guard = dc_lock.lock().await;
+        {
+            let guard = self.cdn_auth_keys.read().await;
+            if let Some(&key) = guard.get(&cdn_dc_id) {
+                return Ok(key);
+            }
+        }
+
+        let keys = self
+            .ensure_cdn_keys(main_handle, home_dc, cdn_dc_id)
+            .await?;
+        let server_addr = make_server_addr(cdn_addr, proxy_url);
+        let auth_key = generate_auth_key_with_rsa(server_addr, &keys, self.reconnect_timeout)
+            .await
+            .map_err(|e| tag_flood_dc(e, cdn_dc_id))?;
+
+        self.cdn_auth_keys.write().await.insert(cdn_dc_id, auth_key);
+        Ok(auth_key)
+    }
+
+    /// Downloads, decrypts, and SHA-256 verifies a CDN chunk, handling
+    /// `cdnFileReuploadNeeded`, missing `FileHash`es, and automatic fallback to
+    /// the master DC on hash mismatch or CDN token errors.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) async fn fetch_cdn_chunk_with_fallback(
+        &self,
+        main_handle: &SenderPoolHandle,
+        lane_pool: &MediaLanePool,
+        home_dc: i32,
+        redirect: &CdnRedirectInfo,
+        master_dc_id: i32,
+        cdn_addr: SocketAddr,
+        proxy_url: Option<&str>,
+        offset: u64,
+        limit: i32,
+        precise: bool,
+    ) -> Result<DownloadChunk, ProtocolError> {
+        validate_download_chunk(offset, limit, precise)?;
+
+        match self
+            .try_cdn_fetch(
+                main_handle,
+                lane_pool,
+                home_dc,
+                redirect,
+                master_dc_id,
+                cdn_addr,
+                proxy_url,
+                offset,
+                limit,
+            )
+            .await
+        {
+            Ok(chunk) => Ok(chunk),
+            Err(err @ ProtocolError::CdnHashMismatch { .. })
+            | Err(err @ ProtocolError::ProtocolViolation(_)) => {
+                if let Some(ref loc) = redirect.location {
+                    tracing::warn!(
+                        dc_id = redirect.dc_id,
+                        master_dc_id,
+                        offset,
+                        error = %err,
+                        "CDN verification/token failed; falling back to master DC"
+                    );
+                    fetch_from_master_dc(lane_pool, master_dc_id, loc, offset, limit, precise).await
+                } else {
+                    Err(err)
+                }
+            }
+            Err(err) => Err(err),
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn try_cdn_fetch(
+        &self,
+        main_handle: &SenderPoolHandle,
+        lane_pool: &MediaLanePool,
+        home_dc: i32,
+        redirect: &CdnRedirectInfo,
+        master_dc_id: i32,
+        cdn_addr: SocketAddr,
+        proxy_url: Option<&str>,
+        offset: u64,
+        limit: i32,
+    ) -> Result<DownloadChunk, ProtocolError> {
+        let token_key: [u8; 32] = Sha256::digest(&redirect.file_token).into();
+        let mut hashes = self
+            .cdn_hash_cache
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .seed_and_load(token_key, &redirect.file_hashes);
+        let mut queried_hashes = false;
+        let req_end = offset.checked_add(limit as u64).ok_or_else(|| {
+            ProtocolError::InvalidChunkSpec("CDN request end overflow".to_string())
+        })?;
+
+        let mut force_fresh = false;
+        for attempt in 0..3 {
+            let mut coverage = classify_hash_coverage(offset, req_end, &hashes);
+            if !queried_hashes && !matches!(coverage, HashCoverage::Complete { .. }) {
+                let query_offset = match coverage {
+                    HashCoverage::Partial { covered_until, .. } => covered_until,
+                    HashCoverage::Missing | HashCoverage::Complete { .. } => offset,
+                };
+                let query_offset_i64 = i64::try_from(query_offset).map_err(|_| {
+                    ProtocolError::InvalidChunkSpec(format!(
+                        "offset {query_offset} exceeds i64::MAX"
+                    ))
+                })?;
+                let fetched = invoke_master_dc(
+                    lane_pool,
+                    master_dc_id,
+                    &tl::functions::upload::GetCdnFileHashes {
+                        file_token: redirect.file_token.clone(),
+                        offset: query_offset_i64,
+                    },
+                )
+                .await?;
+                queried_hashes = true;
+                hashes = self
+                    .cdn_hash_cache
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .merge_fetched(token_key, convert_tl_hashes(fetched));
+                coverage = classify_hash_coverage(offset, req_end, &hashes);
+            }
+
+            let (fetch_start, fetch_end, subchunks) = match coverage {
+                HashCoverage::Complete {
+                    fetch_start,
+                    fetch_end,
+                } => (
+                    fetch_start,
+                    fetch_end,
+                    plan_cdn_fetch_subchunks(fetch_start, fetch_end)?,
+                ),
+                HashCoverage::Partial {
+                    fetch_start,
+                    covered_until,
+                } => (
+                    fetch_start,
+                    covered_until,
+                    plan_cdn_fetch_subchunks(fetch_start, covered_until)?,
+                ),
+                HashCoverage::Missing => (offset, req_end, vec![(offset, limit)]),
+            };
+
+            let pool_key: CdnSenderPoolKey =
+                (redirect.dc_id, cdn_addr, proxy_url.map(str::to_owned));
+            let pooled = if force_fresh {
+                force_fresh = false;
+                None
+            } else {
+                let mut pool = self.cdn_senders.lock().await;
+                pool.get_mut(&pool_key).and_then(Vec::pop)
+            };
+            let (mut sender, mut initialized) = if let Some(s) = pooled {
+                (s, true)
+            } else {
+                let auth_key = self
+                    .get_or_generate_auth_key(
+                        main_handle,
+                        home_dc,
+                        redirect.dc_id,
+                        cdn_addr,
+                        proxy_url,
+                    )
+                    .await?;
+                let server_addr = make_server_addr(cdn_addr, proxy_url);
+
+                let connect_fut = connect_with_auth(transport::Full::new(), server_addr, auth_key);
+                let s = match self.reconnect_timeout.filter(|d| !d.is_zero()) {
+                    Some(dur) => tokio::time::timeout(dur, connect_fut)
+                        .await
+                        .map_err(|_| {
+                            ProtocolError::TransientDisconnect(format!(
+                                "CDN DC {} connect timed out after {dur:?}",
+                                redirect.dc_id
+                            ))
+                        })?
+                        .map_err(|e| ProtocolError::TransientDisconnect(e.to_string()))?,
+                    None => connect_fut
+                        .await
+                        .map_err(|e| ProtocolError::TransientDisconnect(e.to_string()))?,
+                };
+                (s, false)
+            };
+            let was_reused = initialized;
+
+            let single_subchunk = subchunks.len() == 1;
+            let mut full_plaintext = Vec::new();
+            let mut retry_needed = false;
+            let mut keep_sender = true;
+
+            for (sub_offset, sub_limit) in subchunks {
+                let sub_offset_i64 = i64::try_from(sub_offset).map_err(|_| {
+                    ProtocolError::InvalidChunkSpec(format!("offset {sub_offset} exceeds i64::MAX"))
+                })?;
+                let get_cdn_req = tl::functions::upload::GetCdnFile {
+                    file_token: redirect.file_token.clone(),
+                    offset: sub_offset_i64,
+                    limit: sub_limit,
+                };
+                let invoke_res = if !initialized {
+                    let wrapped = tl::functions::InvokeWithLayer {
+                        layer: tl::LAYER,
+                        query: tl::functions::InitConnection {
+                            api_id: self.api_id,
+                            device_model: "TDL".to_string(),
+                            system_version: "1.0".to_string(),
+                            app_version: env!("CARGO_PKG_VERSION").to_string(),
+                            system_lang_code: "en".to_string(),
+                            lang_pack: String::new(),
+                            lang_code: "en".to_string(),
+                            proxy: None,
+                            params: None,
+                            query: get_cdn_req,
+                        },
+                    };
+                    let invoke_fut = sender.invoke(&wrapped);
+                    match self.reconnect_timeout.filter(|d| !d.is_zero()) {
+                        Some(dur) => match tokio::time::timeout(dur, invoke_fut).await {
+                            Ok(res) => res.map_err(CdnInvokeFailure::Invocation),
+                            Err(_) => Err(CdnInvokeFailure::TimedOut(dur)),
+                        },
+                        None => invoke_fut.await.map_err(CdnInvokeFailure::Invocation),
+                    }
+                } else {
+                    let invoke_fut = sender.invoke(&get_cdn_req);
+                    match self.reconnect_timeout.filter(|d| !d.is_zero()) {
+                        Some(dur) => match tokio::time::timeout(dur, invoke_fut).await {
+                            Ok(res) => res.map_err(CdnInvokeFailure::Invocation),
+                            Err(_) => Err(CdnInvokeFailure::TimedOut(dur)),
+                        },
+                        None => invoke_fut.await.map_err(CdnInvokeFailure::Invocation),
+                    }
+                };
+
+                let cdn_resp = match invoke_res {
+                    Ok(resp) => {
+                        initialized = true;
+                        resp
+                    }
+                    Err(CdnInvokeFailure::Invocation(
+                        grammers_mtsender::InvocationError::Transport(
+                            transport::Error::BadStatus { status: 404 },
+                        ),
+                    ))
+                    | Err(CdnInvokeFailure::Invocation(
+                        grammers_mtsender::InvocationError::Deserialize(
+                            mtp::DeserializeError::Transport(transport::Error::BadStatus {
+                                status: 404,
+                            }),
+                        ),
+                    )) => {
+                        self.cdn_senders.lock().await.remove(&pool_key);
+                        self.cdn_auth_keys.write().await.remove(&redirect.dc_id);
+                        keep_sender = false;
+                        force_fresh = true;
+                        if attempt < 2 {
+                            retry_needed = true;
+                            break;
+                        }
+                        return Err(ProtocolError::TransientDisconnect(
+                            "CDN auth key rejected (-404)".to_string(),
+                        ));
+                    }
+                    Err(err) => {
+                        keep_sender = false;
+                        let mapped = match err {
+                            CdnInvokeFailure::Invocation(e) => tag_flood_dc(
+                                ProtocolError::from_invocation_error(e),
+                                redirect.dc_id,
+                            ),
+                            CdnInvokeFailure::TimedOut(dur) => {
+                                ProtocolError::TransientDisconnect(format!(
+                                    "CDN DC {} request timed out after {dur:?}",
+                                    redirect.dc_id
+                                ))
+                            }
+                        };
+                        if was_reused
+                            && attempt < 2
+                            && matches!(mapped, ProtocolError::TransientDisconnect(_))
+                        {
+                            force_fresh = true;
+                            retry_needed = true;
+                            break;
+                        }
+                        return Err(mapped);
+                    }
+                };
+
+                match cdn_resp {
+                    tl::enums::upload::CdnFile::ReuploadNeeded(needed) => {
+                        let reup = invoke_master_dc(
+                            lane_pool,
+                            master_dc_id,
+                            &tl::functions::upload::ReuploadCdnFile {
+                                file_token: redirect.file_token.clone(),
+                                request_token: needed.request_token,
+                            },
+                        )
+                        .await?;
+                        hashes = self
+                            .cdn_hash_cache
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner)
+                            .merge_fetched(token_key, convert_tl_hashes(reup));
+                        retry_needed = true;
+                        break;
+                    }
+                    tl::enums::upload::CdnFile::File(file) => {
+                        let mut plaintext = file.bytes;
+                        decrypt_cdn_chunk_in_place(
+                            &redirect.encryption_key,
+                            &redirect.encryption_iv,
+                            sub_offset,
+                            &mut plaintext,
+                        )?;
+                        let reached_eof = plaintext.len() < sub_limit as usize;
+                        if single_subchunk && full_plaintext.is_empty() {
+                            full_plaintext = plaintext;
+                        } else {
+                            full_plaintext.extend_from_slice(&plaintext);
+                        }
+                        if reached_eof {
+                            break;
+                        }
+                    }
+                }
+            }
+
+            if retry_needed {
+                if initialized && keep_sender {
+                    let mut pool = self.cdn_senders.lock().await;
+                    let entry = pool.entry(pool_key).or_default();
+                    if entry.len() < 16 {
+                        entry.push(sender);
+                    }
+                }
+                continue;
+            }
+
+            if keep_sender {
+                let mut pool = self.cdn_senders.lock().await;
+                let entry = pool.entry(pool_key).or_default();
+                if entry.len() < 16 {
+                    entry.push(sender);
+                }
+            }
+
+            let max_expected_len = (fetch_end - fetch_start) as usize;
+            if full_plaintext.len() > max_expected_len {
+                full_plaintext.truncate(max_expected_len);
+            }
+
+            verify_cdn_hashes(fetch_start, &full_plaintext, &hashes)?;
+
+            if matches!(
+                coverage,
+                HashCoverage::Complete { .. } | HashCoverage::Partial { .. }
+            ) && full_plaintext.len() < max_expected_len
+            {
+                return Err(ProtocolError::CdnHashMismatch {
+                    offset: fetch_start + full_plaintext.len() as u64,
+                    limit: max_expected_len - full_plaintext.len(),
+                });
+            }
+
+            if matches!(coverage, HashCoverage::Missing) && full_plaintext.is_empty() {
+                return Err(ProtocolError::CdnHashMismatch {
+                    offset: fetch_start,
+                    limit: limit as usize,
+                });
+            }
+
+            let rel_start = (offset - fetch_start) as usize;
+            if rel_start >= full_plaintext.len() {
+                return Ok(DownloadChunk {
+                    offset,
+                    bytes: Vec::new(),
+                    file_type: "cdn".to_string(),
+                    mtime: 0,
+                });
+            }
+            let rel_end = ((req_end - fetch_start) as usize).min(full_plaintext.len());
+            full_plaintext.truncate(rel_end);
+            if rel_start > 0 {
+                full_plaintext.drain(..rel_start);
+            }
+            return Ok(DownloadChunk {
+                offset,
+                bytes: full_plaintext,
+                file_type: "cdn".to_string(),
+                mtime: 0,
+            });
+        }
+
+        Err(ProtocolError::TransientDisconnect(
+            "CDN download exhausted retry attempts".to_string(),
+        ))
+    }
+}
+
+async fn invoke_master_dc<R: tl::RemoteCall>(
+    lane_pool: &MediaLanePool,
+    master_dc_id: i32,
+    req: &R,
+) -> Result<R::Return, ProtocolError> {
+    let (_lane, lease) = lane_pool
+        .acquire_lane(master_dc_id, MediaLanePurpose::Download)
+        .await?;
+    lane_pool
+        .invoke_on_lease(&lease, req)
+        .await
+        .map_err(|e| tag_flood_dc(e, master_dc_id))
+}
+
+async fn fetch_from_master_dc(
+    lane_pool: &MediaLanePool,
+    master_dc_id: i32,
+    location: &FileLocation,
+    offset: u64,
+    limit: i32,
+    precise: bool,
+) -> Result<DownloadChunk, ProtocolError> {
+    let offset_i64 = i64::try_from(offset).map_err(|_| {
+        ProtocolError::InvalidChunkSpec(format!("offset {offset} exceeds i64::MAX"))
+    })?;
+    let tl_loc = to_input_file_location(location)?;
+    let req = tl::functions::upload::GetFile {
+        precise,
+        cdn_supported: false,
+        location: tl_loc,
+        offset: offset_i64,
+        limit,
+    };
+    let resp = invoke_master_dc(lane_pool, master_dc_id, &req).await?;
+    match resp {
+        tl::enums::upload::File::File(f) => Ok(DownloadChunk {
+            offset,
+            bytes: f.bytes,
+            file_type: format!("{:?}", f.r#type),
+            mtime: f.mtime,
+        }),
+        tl::enums::upload::File::CdnRedirect(r) => Err(ProtocolError::ProtocolViolation(format!(
+            "master DC returned unexpected nested CDN redirect to DC {}",
+            r.dc_id
+        ))),
+    }
+}
+
+pub(crate) fn convert_tl_hashes(raw: Vec<tl::enums::FileHash>) -> Vec<FileHashEntry> {
+    raw.into_iter()
+        .filter_map(|tl::enums::FileHash::Hash(h)| {
+            let hash: [u8; 32] = h.hash.try_into().ok()?;
+            Some(FileHashEntry {
+                offset: u64::try_from(h.offset).ok()?,
+                limit: h.limit,
+                hash,
+            })
+        })
+        .collect()
+}
+
+pub(crate) fn make_server_addr(addr: SocketAddr, proxy_url: Option<&str>) -> ServerAddr {
+    match proxy_url {
+        Some(proxy) => ServerAddr::Proxied {
+            address: addr,
+            proxy: proxy.to_string(),
+        },
+        None => ServerAddr::Tcp { address: addr },
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cdn_hash_cache_reuses_fetched_ranges_and_bounds_entries() {
+        let mut cache = CdnHashCache::default();
+        let token_key = [0x42u8; 32];
+        let seed = vec![FileHashEntry {
+            offset: 0,
+            limit: 131_072,
+            hash: [0x11u8; 32],
+        }];
+        let loaded = cache.seed_and_load(token_key, &seed);
+        assert_eq!(loaded.len(), 1);
+
+        let fetched = vec![FileHashEntry {
+            offset: 131_072,
+            limit: 131_072,
+            hash: [0x22u8; 32],
+        }];
+        let merged = cache.merge_fetched(token_key, fetched);
+        assert_eq!(merged.len(), 2);
+
+        let reloaded = cache.seed_and_load(token_key, &seed);
+        assert_eq!(reloaded.len(), 2);
+
+        for idx in 0..MAX_CACHED_CDN_TOKENS {
+            let mut k = [0u8; 32];
+            k[0] = (idx as u8).wrapping_add(1);
+            k[1] = 0x99;
+            let _ = cache.seed_and_load(k, &seed);
+        }
+        assert_eq!(cache.entries.len(), MAX_CACHED_CDN_TOKENS);
+        assert!(!cache.entries.contains_key(&token_key));
+    }
+}

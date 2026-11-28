@@ -1,12 +1,16 @@
+mod adapters;
+
+pub(crate) use adapters::{GrammersSessionAdapter, MediaLaneSession};
+
 use std::collections::HashMap;
 use std::fmt;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV4, SocketAddrV6};
 use std::sync::{Arc, RwLock};
 
+use grammers_session::SessionData;
 use grammers_session::types::{
-    ChannelKind, ChannelState, DcOption, PeerAuth, PeerId, PeerInfo, UpdateState, UpdatesState,
+    ChannelKind, ChannelState, DcOption, PeerAuth, PeerInfo, UpdatesState,
 };
-use grammers_session::{BoxFuture, Session, SessionData};
 use grammers_tl_types as tl;
 use serde::{Deserialize, Serialize};
 
@@ -107,7 +111,7 @@ impl Drop for TdlSessionInner {
 /// In-memory session store backing `grammers` and exposing pure-Rust snapshots and DC tables.
 #[derive(Debug, Clone)]
 pub struct TdlSession {
-    inner: Arc<RwLock<TdlSessionInner>>,
+    pub(super) inner: Arc<RwLock<TdlSessionInner>>,
 }
 
 impl Default for TdlSession {
@@ -685,267 +689,7 @@ pub(crate) fn extract_dc_options(config: &tl::types::Config) -> Vec<DcOptionInfo
     out
 }
 
-#[derive(Debug)]
-pub(crate) struct TdlSessionError(String);
-
-impl fmt::Display for TdlSessionError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "session error: {}", self.0)
-    }
-}
-
-impl std::error::Error for TdlSessionError {}
-
-/// Crate-private adapter implementing `grammers_session::Session` without exposing
-/// `grammers-session` types in `tdl-protocol`'s public API.
-pub(crate) struct GrammersSessionAdapter {
-    inner: Arc<RwLock<TdlSessionInner>>,
-}
-
-impl Session for GrammersSessionAdapter {
-    type Error = TdlSessionError;
-
-    fn home_dc_id(&self) -> Result<i32, Self::Error> {
-        let guard = self
-            .inner
-            .read()
-            .map_err(|_| TdlSessionError("poisoned session lock".to_string()))?;
-        Ok(guard.data.home_dc)
-    }
-
-    fn set_home_dc_id(&self, dc_id: i32) -> BoxFuture<'_, Result<(), Self::Error>> {
-        Box::pin(async move {
-            let mut guard = self
-                .inner
-                .write()
-                .map_err(|_| TdlSessionError("poisoned session lock".to_string()))?;
-            guard.data.home_dc = dc_id;
-            Ok(())
-        })
-    }
-
-    fn dc_option(&self, dc_id: i32) -> Result<Option<DcOption>, Self::Error> {
-        let guard = self
-            .inner
-            .read()
-            .map_err(|_| TdlSessionError("poisoned session lock".to_string()))?;
-        let mut opt = guard.data.dc_options.get(&dc_id).cloned();
-        if let Some(ref mut dc) = opt
-            && let Some(&override_addr) = guard.endpoint_overrides.get(&dc_id)
-        {
-            let (v4, v6) = split_v4_v6(override_addr);
-            dc.ipv4 = v4;
-            dc.ipv6 = v6;
-        }
-        Ok(opt)
-    }
-
-    fn set_dc_option(&self, dc_option: &DcOption) -> BoxFuture<'_, Result<(), Self::Error>> {
-        let incoming = dc_option.clone();
-        Box::pin(async move {
-            let mut guard = self
-                .inner
-                .write()
-                .map_err(|_| TdlSessionError("poisoned session lock".to_string()))?;
-            // Preserve local endpoint_overrides (e.g., mock test servers) while still
-            // persisting newly generated `auth_key`s!
-            if let Some(&override_addr) = guard.endpoint_overrides.get(&incoming.id) {
-                let (v4, v6) = split_v4_v6(override_addr);
-                let mut merged = incoming;
-                merged.ipv4 = v4;
-                merged.ipv6 = v6;
-                guard.data.dc_options.insert(merged.id, merged);
-            } else {
-                guard.data.dc_options.insert(incoming.id, incoming);
-            }
-            Ok(())
-        })
-    }
-
-    fn peer(&self, peer: PeerId) -> BoxFuture<'_, Result<Option<PeerInfo>, Self::Error>> {
-        Box::pin(async move {
-            let guard = self
-                .inner
-                .read()
-                .map_err(|_| TdlSessionError("poisoned session lock".to_string()))?;
-            Ok(guard.data.peer_infos.get(&peer).cloned())
-        })
-    }
-
-    fn cache_peer(&self, peer: PeerInfo) -> BoxFuture<'_, Result<(), Self::Error>> {
-        Box::pin(async move {
-            let mut guard = self
-                .inner
-                .write()
-                .map_err(|_| TdlSessionError("poisoned session lock".to_string()))?;
-            guard
-                .data
-                .peer_infos
-                .entry(peer.id())
-                .or_insert_with(|| peer.clone())
-                .extend_info(&peer);
-            Ok(())
-        })
-    }
-
-    fn updates_state(&self) -> BoxFuture<'_, Result<UpdatesState, Self::Error>> {
-        Box::pin(async move {
-            let guard = self
-                .inner
-                .read()
-                .map_err(|_| TdlSessionError("poisoned session lock".to_string()))?;
-            Ok(guard.data.updates_state.clone())
-        })
-    }
-
-    fn set_update_state(&self, update: UpdateState) -> BoxFuture<'_, Result<(), Self::Error>> {
-        Box::pin(async move {
-            let mut guard = self
-                .inner
-                .write()
-                .map_err(|_| TdlSessionError("poisoned session lock".to_string()))?;
-            match update {
-                UpdateState::All(updates_state) => {
-                    guard.data.updates_state = updates_state;
-                }
-                UpdateState::Primary { pts, date, seq } => {
-                    guard.data.updates_state.pts = pts;
-                    guard.data.updates_state.date = date;
-                    guard.data.updates_state.seq = seq;
-                }
-                UpdateState::Secondary { qts } => {
-                    guard.data.updates_state.qts = qts;
-                }
-                UpdateState::Channel { id, pts } => {
-                    guard.data.updates_state.channels.retain(|c| c.id != id);
-                    guard
-                        .data
-                        .updates_state
-                        .channels
-                        .push(ChannelState { id, pts });
-                }
-            }
-            Ok(())
-        })
-    }
-}
-
-/// Pinned session for a dedicated media lane.
-///
-/// Crucially, `SenderPoolRunner::update_config` calls `set_dc_option` with primary
-/// static DC IPs from `help.getConfig`; `MediaLaneSession` ignores IP overwrites for
-/// its pinned `(dc_id, pinned_addr)` while propagating newly generated `auth_key`s back
-/// into the shared `TdlSession`.
-pub(crate) struct MediaLaneSession {
-    pinned_dc_id: i32,
-    pinned_addr: SocketAddr,
-    separate_media_key: bool,
-    parent: Arc<RwLock<TdlSessionInner>>,
-}
-
-impl MediaLaneSession {
-    pub(crate) fn new(
-        pinned_dc_id: i32,
-        pinned_addr: SocketAddr,
-        separate_media_key: bool,
-        parent: &TdlSession,
-    ) -> Self {
-        Self {
-            pinned_dc_id,
-            pinned_addr,
-            separate_media_key,
-            parent: Arc::clone(&parent.inner),
-        }
-    }
-}
-
-impl Session for MediaLaneSession {
-    type Error = TdlSessionError;
-
-    fn home_dc_id(&self) -> Result<i32, Self::Error> {
-        Ok(self.pinned_dc_id)
-    }
-
-    fn set_home_dc_id(&self, _dc_id: i32) -> BoxFuture<'_, Result<(), Self::Error>> {
-        Box::pin(async move { Ok(()) })
-    }
-
-    fn dc_option(&self, dc_id: i32) -> Result<Option<DcOption>, Self::Error> {
-        let guard = self
-            .parent
-            .read()
-            .map_err(|_| TdlSessionError("poisoned session lock".to_string()))?;
-        if dc_id == self.pinned_dc_id {
-            let (ipv4, ipv6) = split_v4_v6(self.pinned_addr);
-            let auth_key = if self.separate_media_key {
-                guard.media_only_auth_keys.get(&dc_id).copied()
-            } else {
-                guard.data.dc_options.get(&dc_id).and_then(|d| d.auth_key)
-            };
-            return Ok(Some(DcOption {
-                id: dc_id,
-                ipv4,
-                ipv6,
-                auth_key,
-            }));
-        }
-        Ok(guard.data.dc_options.get(&dc_id).cloned())
-    }
-
-    fn set_dc_option(&self, dc_option: &DcOption) -> BoxFuture<'_, Result<(), Self::Error>> {
-        let dc_id = dc_option.id;
-        let auth_key = dc_option.auth_key;
-        let incoming = dc_option.clone();
-        let separate = self.separate_media_key;
-        Box::pin(async move {
-            let mut guard = self
-                .parent
-                .write()
-                .map_err(|_| TdlSessionError("poisoned session lock".to_string()))?;
-            if dc_id == self.pinned_dc_id {
-                // Only update auth_key if present; NEVER overwrite pinned media_only / mock IP.
-                if let Some(key) = auth_key {
-                    if separate {
-                        guard.media_only_auth_keys.insert(dc_id, key);
-                    } else {
-                        let entry = guard.data.dc_options.entry(dc_id).or_insert_with(|| {
-                            let (ipv4, ipv6) = split_v4_v6(self.pinned_addr);
-                            DcOption {
-                                id: dc_id,
-                                ipv4,
-                                ipv6,
-                                auth_key: Some(key),
-                            }
-                        });
-                        entry.auth_key = Some(key);
-                    }
-                }
-            } else if !guard.endpoint_overrides.contains_key(&dc_id) {
-                guard.data.dc_options.insert(dc_id, incoming);
-            }
-            Ok(())
-        })
-    }
-
-    fn peer(&self, _peer: PeerId) -> BoxFuture<'_, Result<Option<PeerInfo>, Self::Error>> {
-        Box::pin(async move { Ok(None) })
-    }
-
-    fn cache_peer(&self, _peer: PeerInfo) -> BoxFuture<'_, Result<(), Self::Error>> {
-        // Media lanes do not persist updates or peer caches.
-        Box::pin(async move { Ok(()) })
-    }
-
-    fn updates_state(&self) -> BoxFuture<'_, Result<UpdatesState, Self::Error>> {
-        Box::pin(async move { Ok(UpdatesState::default()) })
-    }
-
-    fn set_update_state(&self, _update: UpdateState) -> BoxFuture<'_, Result<(), Self::Error>> {
-        Box::pin(async move { Ok(()) })
-    }
-}
-
-fn split_v4_v6(addr: SocketAddr) -> (SocketAddrV4, SocketAddrV6) {
+pub(super) fn split_v4_v6(addr: SocketAddr) -> (SocketAddrV4, SocketAddrV6) {
     match addr {
         SocketAddr::V4(v4) => (
             v4,
@@ -974,78 +718,4 @@ fn decode_hex_256(hex: &str) -> Option<[u8; 256]> {
         *slot = u8::from_str_radix(pair, 16).ok()?;
     }
     Some(out)
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn snapshot_roundtrip_preserves_keys_and_media_endpoints() {
-        let session = TdlSession::new(2);
-        let key = [0x42u8; 256];
-        let primary: SocketAddr = "127.0.0.1:10001".parse().expect("primary addr");
-        let media: SocketAddr = "127.0.0.1:10002".parse().expect("media addr");
-        session.set_dc_endpoint(2, primary, Some(key), false, false);
-        session.set_dc_endpoint(2, media, None, true, false);
-
-        let snap = session.export_snapshot();
-        let restored = TdlSession::from_snapshot(snap);
-        assert_eq!(restored.home_dc_id(), 2);
-        assert_eq!(restored.auth_key(2), Some(key));
-        let table = restored.dc_endpoint_table();
-        assert_eq!(table.preferred_media_addr(2, false), Some((media, true)));
-
-        // Dual-stack v4 + v6 media_only and cdn endpoints both survive snapshot roundtrip.
-        let media_v6: SocketAddr = "[2001:db8::2]:443".parse().expect("media v6");
-        let cdn_v4: SocketAddr = "127.0.0.1:10203".parse().expect("cdn v4");
-        let cdn_v6: SocketAddr = "[2001:db8::203]:443".parse().expect("cdn v6");
-        session.set_dc_endpoint(2, media_v6, None, true, false);
-        session.set_dc_endpoint(203, cdn_v4, None, false, true);
-        session.set_dc_endpoint(203, cdn_v6, None, false, true);
-
-        let dual_snap = session.export_snapshot();
-        let dual_restored = TdlSession::from_snapshot(dual_snap);
-        let dual_table = dual_restored.dc_endpoint_table();
-        assert_eq!(
-            dual_table.preferred_media_addr(2, false),
-            Some((media, true))
-        );
-        assert_eq!(
-            dual_table.preferred_media_addr(2, true),
-            Some((media_v6, true))
-        );
-        assert_eq!(dual_table.cdn_addr(203, false), Some(cdn_v4));
-        assert_eq!(dual_table.cdn_addr(203, true), Some(cdn_v6));
-    }
-
-    #[tokio::test]
-    async fn media_lane_session_ignores_primary_ip_overwrite() {
-        let session = TdlSession::new(1);
-        let primary: SocketAddr = "127.0.0.1:20001".parse().expect("primary addr");
-        let media: SocketAddr = "127.0.0.1:20002".parse().expect("media addr");
-        session.set_dc_endpoint(2, primary, Some([7u8; 256]), false, false);
-        session.set_dc_endpoint(2, media, None, true, false);
-
-        let lane_sess = MediaLaneSession::new(2, media, false, &session);
-        let new_key = [9u8; 256];
-        // Simulate SenderPoolRunner::update_config trying to overwrite DC 2 IP with primary.
-        lane_sess
-            .set_dc_option(&DcOption {
-                id: 2,
-                ipv4: "149.154.167.41:443".parse().expect("ipv4"),
-                ipv6: "[2001:67c:4e8:f002::a]:443".parse().expect("ipv6"),
-                auth_key: Some(new_key),
-            })
-            .await
-            .expect("set_dc_option");
-
-        let dc2 = lane_sess
-            .dc_option(2)
-            .expect("dc_option result")
-            .expect("dc2 option");
-        assert_eq!(SocketAddr::V4(dc2.ipv4), media);
-        assert_eq!(dc2.auth_key, Some(new_key));
-        assert_eq!(session.auth_key(2), Some(new_key));
-    }
 }

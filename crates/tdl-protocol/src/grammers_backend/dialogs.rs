@@ -1,0 +1,441 @@
+use std::collections::{HashMap, HashSet};
+
+use grammers_tl_types as tl;
+
+use super::{GrammersBackend, invoke_dc_with_timeout};
+use crate::error::ProtocolError;
+use crate::fileref::{to_input_channel, to_input_peer};
+use crate::types::{
+    DialogSummary, ForumTopicSummary, ParticipantFilter, PeerIdKind, PeerRefData, UserSummary,
+};
+
+impl GrammersBackend {
+    pub(super) async fn list_dialogs_impl(&self) -> Result<Vec<DialogSummary>, ProtocolError> {
+        self.ensure_home_ready().await?;
+        let handle = self.main.read().await.handle.clone();
+        let home_dc = self.session.home_dc_id();
+
+        let mut blocked_peers: HashSet<(PeerIdKind, i64)> = HashSet::new();
+        let mut block_offset = 0i32;
+        loop {
+            let resp = invoke_dc_with_timeout(
+                &handle,
+                home_dc,
+                &tl::functions::contacts::GetBlocked {
+                    my_stories_from: false,
+                    offset: block_offset,
+                    limit: 100,
+                },
+                self.config.reconnect_timeout,
+            )
+            .await?;
+            let (entries, total_count, is_slice) = match resp {
+                tl::enums::contacts::Blocked::Blocked(b) => (b.blocked, None, false),
+                tl::enums::contacts::Blocked::Slice(b) => (b.blocked, Some(b.count as usize), true),
+            };
+            let batch_len = entries.len();
+            if batch_len == 0 {
+                break;
+            }
+            for tl::enums::PeerBlocked::Blocked(pb) in entries {
+                let key = match pb.peer_id {
+                    tl::enums::Peer::User(u) => (PeerIdKind::User, u.user_id),
+                    tl::enums::Peer::Chat(c) => (PeerIdKind::Chat, c.chat_id),
+                    tl::enums::Peer::Channel(ch) => (PeerIdKind::Channel, ch.channel_id),
+                };
+                blocked_peers.insert(key);
+            }
+            block_offset += batch_len as i32;
+            if !is_slice || total_count.is_some_and(|c| (block_offset as usize) >= c) {
+                break;
+            }
+        }
+
+        let mut out = Vec::new();
+        let mut raw_dialogs_seen = 0usize;
+        let mut seen_dialogs: HashSet<(PeerIdKind, i64)> = HashSet::new();
+        let mut seen_cursors: HashSet<(i32, i32, PeerIdKind, i64)> = HashSet::new();
+        let mut offset_date = 0i32;
+        let mut offset_id = 0i32;
+        let mut offset_peer = tl::enums::InputPeer::Empty;
+
+        loop {
+            let resp = invoke_dc_with_timeout(
+                &handle,
+                home_dc,
+                &tl::functions::messages::GetDialogs {
+                    exclude_pinned: false,
+                    folder_id: None,
+                    offset_date,
+                    offset_id,
+                    offset_peer: offset_peer.clone(),
+                    limit: 100,
+                    hash: 0,
+                },
+                self.config.reconnect_timeout,
+            )
+            .await?;
+
+            let (dialogs, messages, chats, users, total_count, is_slice) = match resp {
+                tl::enums::messages::Dialogs::Dialogs(d) => {
+                    (d.dialogs, d.messages, d.chats, d.users, None, false)
+                }
+                tl::enums::messages::Dialogs::Slice(d) => (
+                    d.dialogs,
+                    d.messages,
+                    d.chats,
+                    d.users,
+                    Some(d.count as usize),
+                    true,
+                ),
+                tl::enums::messages::Dialogs::NotModified(_) => break,
+            };
+
+            if dialogs.is_empty() {
+                break;
+            }
+            raw_dialogs_seen += dialogs.len();
+
+            let mut user_map = HashMap::new();
+            for u in users {
+                if let tl::enums::User::User(inner) = u {
+                    user_map.insert(inner.id, inner);
+                }
+            }
+            let mut chat_map = HashMap::new();
+            for c in chats {
+                match &c {
+                    tl::enums::Chat::Chat(inner) => {
+                        chat_map.insert(inner.id, c);
+                    }
+                    tl::enums::Chat::Channel(inner) => {
+                        chat_map.insert(inner.id, c);
+                    }
+                    _ => {}
+                }
+            }
+            let mut msg_dates = HashMap::new();
+            for m in messages {
+                match m {
+                    tl::enums::Message::Message(inner) => {
+                        msg_dates.insert(inner.id, inner.date);
+                    }
+                    tl::enums::Message::Service(inner) => {
+                        msg_dates.insert(inner.id, inner.date);
+                    }
+                    tl::enums::Message::Empty(_) => {}
+                }
+            }
+
+            let mut last_peer_ref: Option<PeerRefData> = None;
+            let mut last_top_msg = 0i32;
+
+            for dlg in dialogs {
+                let tl::enums::Dialog::Dialog(d) = dlg else {
+                    continue;
+                };
+                match d.peer {
+                    tl::enums::Peer::User(u) => {
+                        let key = (PeerIdKind::User, u.user_id);
+                        let Some(usr) = user_map.get(&u.user_id) else {
+                            continue;
+                        };
+                        let peer_ref = PeerRefData {
+                            id: usr.id,
+                            kind: PeerIdKind::User,
+                            access_hash: usr.access_hash,
+                        };
+                        self.session.seed_peer(peer_ref.clone());
+                        last_peer_ref = Some(peer_ref.clone());
+                        last_top_msg = d.top_message;
+                        if blocked_peers.contains(&key) || !seen_dialogs.insert(key) {
+                            continue;
+                        }
+                        let title = [usr.first_name.as_deref(), usr.last_name.as_deref()]
+                            .into_iter()
+                            .flatten()
+                            .filter(|s| !s.is_empty())
+                            .collect::<Vec<_>>()
+                            .join(" ");
+                        out.push(DialogSummary {
+                            peer: peer_ref,
+                            title,
+                            username: usr.username.clone(),
+                            is_forum: false,
+                            is_broadcast: false,
+                            is_megagroup: false,
+                            noforwards: false,
+                            top_message: d.top_message,
+                        });
+                    }
+                    tl::enums::Peer::Chat(c) => {
+                        let key = (PeerIdKind::Chat, c.chat_id);
+                        let Some(tl::enums::Chat::Chat(ch)) = chat_map.get(&c.chat_id) else {
+                            continue;
+                        };
+                        let peer_ref = PeerRefData {
+                            id: ch.id,
+                            kind: PeerIdKind::Chat,
+                            access_hash: None,
+                        };
+                        self.session.seed_peer(peer_ref.clone());
+                        last_peer_ref = Some(peer_ref.clone());
+                        last_top_msg = d.top_message;
+                        if blocked_peers.contains(&key) || !seen_dialogs.insert(key) {
+                            continue;
+                        }
+                        out.push(DialogSummary {
+                            peer: peer_ref,
+                            title: ch.title.clone(),
+                            username: None,
+                            is_forum: false,
+                            is_broadcast: false,
+                            is_megagroup: false,
+                            noforwards: ch.noforwards,
+                            top_message: d.top_message,
+                        });
+                    }
+                    tl::enums::Peer::Channel(ch_peer) => {
+                        let key = (PeerIdKind::Channel, ch_peer.channel_id);
+                        let Some(tl::enums::Chat::Channel(ch)) = chat_map.get(&ch_peer.channel_id)
+                        else {
+                            continue;
+                        };
+                        let peer_ref = PeerRefData {
+                            id: ch.id,
+                            kind: PeerIdKind::Channel,
+                            access_hash: ch.access_hash,
+                        };
+                        self.session.seed_peer(peer_ref.clone());
+                        last_peer_ref = Some(peer_ref.clone());
+                        last_top_msg = d.top_message;
+                        if blocked_peers.contains(&key) || !seen_dialogs.insert(key) {
+                            continue;
+                        }
+                        out.push(DialogSummary {
+                            peer: peer_ref,
+                            title: ch.title.clone(),
+                            username: ch.username.clone(),
+                            is_forum: ch.forum,
+                            is_broadcast: ch.broadcast,
+                            is_megagroup: ch.megagroup || ch.gigagroup,
+                            noforwards: ch.noforwards,
+                            top_message: d.top_message,
+                        });
+                    }
+                }
+            }
+
+            if !is_slice || total_count.is_some_and(|c| raw_dialogs_seen >= c) {
+                break;
+            }
+            let Some(last_peer) = last_peer_ref else {
+                break;
+            };
+            let next_date = msg_dates.get(&last_top_msg).copied().unwrap_or(0);
+            let next_id = last_top_msg;
+            if !seen_cursors.insert((next_date, next_id, last_peer.kind, last_peer.id)) {
+                break;
+            }
+            offset_id = next_id;
+            offset_date = next_date;
+            offset_peer = to_input_peer(&last_peer)?;
+        }
+
+        Ok(out)
+    }
+
+    pub(super) async fn list_forum_topics_impl(
+        &self,
+        peer: &PeerRefData,
+    ) -> Result<Vec<ForumTopicSummary>, ProtocolError> {
+        self.ensure_home_ready().await?;
+        let handle = self.main.read().await.handle.clone();
+        let home_dc = self.session.home_dc_id();
+        let input_peer = to_input_peer(peer)?;
+
+        let mut out = Vec::new();
+        let mut seen_offsets: HashSet<(i32, i32, i32)> = HashSet::new();
+        let mut seen_topic_ids: HashSet<i32> = HashSet::new();
+        let mut raw_count = 0usize;
+        let mut offset_date = 0i32;
+        let mut offset_id = 0i32;
+        let mut offset_topic = 0i32;
+
+        loop {
+            if !seen_offsets.insert((offset_date, offset_id, offset_topic)) {
+                break;
+            }
+            let tl::enums::messages::ForumTopics::Topics(batch) = invoke_dc_with_timeout(
+                &handle,
+                home_dc,
+                &tl::functions::messages::GetForumTopics {
+                    peer: input_peer.clone(),
+                    q: None,
+                    offset_date,
+                    offset_id,
+                    offset_topic,
+                    limit: 100,
+                },
+                self.config.reconnect_timeout,
+            )
+            .await?;
+
+            if batch.topics.is_empty() {
+                break;
+            }
+            raw_count += batch.topics.len();
+
+            let mut next_cursor: Option<(i32, i32, i32)> = None;
+            for topic in batch.topics {
+                match topic {
+                    tl::enums::ForumTopic::Topic(t) => {
+                        next_cursor = Some((t.date, t.top_message, t.id));
+                        if seen_topic_ids.insert(t.id) {
+                            out.push(ForumTopicSummary {
+                                id: t.id,
+                                title: t.title,
+                                icon_color: t.icon_color,
+                                icon_emoji_id: t.icon_emoji_id,
+                                top_message: t.top_message,
+                                closed: t.closed,
+                                pinned: t.pinned,
+                                hidden: t.hidden,
+                            });
+                        }
+                    }
+                    tl::enums::ForumTopic::Deleted(d) => {
+                        next_cursor = Some((offset_date, offset_id, d.id));
+                    }
+                }
+            }
+
+            if raw_count >= batch.count as usize {
+                break;
+            }
+            let Some((nd, ni, nt)) = next_cursor else {
+                break;
+            };
+            offset_date = nd;
+            offset_id = ni;
+            offset_topic = nt;
+        }
+
+        Ok(out)
+    }
+
+    pub(super) async fn list_participants_impl(
+        &self,
+        peer: &PeerRefData,
+        filter: ParticipantFilter,
+    ) -> Result<Vec<UserSummary>, ProtocolError> {
+        self.ensure_home_ready().await?;
+        let handle = self.main.read().await.handle.clone();
+        let home_dc = self.session.home_dc_id();
+        let mut out = Vec::new();
+        let mut seen_user_ids: HashSet<i64> = HashSet::new();
+        match peer.kind {
+            PeerIdKind::Channel => {
+                let tl_filter = match filter {
+                    ParticipantFilter::Default | ParticipantFilter::Recent => {
+                        tl::enums::ChannelParticipantsFilter::ChannelParticipantsRecent
+                    }
+                    ParticipantFilter::Admins => {
+                        tl::enums::ChannelParticipantsFilter::ChannelParticipantsAdmins
+                    }
+                    ParticipantFilter::Kicked { query } => {
+                        tl::enums::ChannelParticipantsFilter::ChannelParticipantsKicked(
+                            tl::types::ChannelParticipantsKicked { q: query },
+                        )
+                    }
+                    ParticipantFilter::Banned { query } => {
+                        tl::enums::ChannelParticipantsFilter::ChannelParticipantsBanned(
+                            tl::types::ChannelParticipantsBanned { q: query },
+                        )
+                    }
+                    ParticipantFilter::Bots => {
+                        tl::enums::ChannelParticipantsFilter::ChannelParticipantsBots
+                    }
+                    ParticipantFilter::Search { query } => {
+                        tl::enums::ChannelParticipantsFilter::ChannelParticipantsSearch(
+                            tl::types::ChannelParticipantsSearch { q: query },
+                        )
+                    }
+                };
+                let mut offset = 0i32;
+                loop {
+                    let tl::enums::channels::ChannelParticipants::Participants(batch) =
+                        invoke_dc_with_timeout(
+                            &handle,
+                            home_dc,
+                            &tl::functions::channels::GetParticipants {
+                                channel: to_input_channel(peer)?,
+                                filter: tl_filter.clone(),
+                                offset,
+                                limit: 200,
+                                hash: 0,
+                            },
+                            self.config.reconnect_timeout,
+                        )
+                        .await?
+                    else {
+                        break;
+                    };
+                    let step = if !batch.participants.is_empty() {
+                        batch.participants.len()
+                    } else {
+                        batch.users.len()
+                    };
+                    for u in batch.users {
+                        if let tl::enums::User::User(user) = u
+                            && seen_user_ids.insert(user.id)
+                        {
+                            out.push(UserSummary {
+                                id: user.id,
+                                access_hash: user.access_hash,
+                                username: user.username,
+                                phone: user.phone,
+                                first_name: user.first_name,
+                                last_name: user.last_name,
+                                is_bot: user.bot,
+                            });
+                        }
+                    }
+                    if step == 0 {
+                        break;
+                    }
+                    offset = offset.saturating_add(step as i32);
+                    if (offset as usize) >= batch.count.max(0) as usize {
+                        break;
+                    }
+                }
+            }
+            PeerIdKind::Chat => {
+                let tl::enums::messages::ChatFull::Full(full) = invoke_dc_with_timeout(
+                    &handle,
+                    home_dc,
+                    &tl::functions::messages::GetFullChat { chat_id: peer.id },
+                    self.config.reconnect_timeout,
+                )
+                .await?;
+                for u in full.users {
+                    if let tl::enums::User::User(user) = u
+                        && seen_user_ids.insert(user.id)
+                    {
+                        out.push(UserSummary {
+                            id: user.id,
+                            access_hash: user.access_hash,
+                            username: user.username,
+                            phone: user.phone,
+                            first_name: user.first_name,
+                            last_name: user.last_name,
+                            is_bot: user.bot,
+                        });
+                    }
+                }
+            }
+            PeerIdKind::User => {}
+        }
+        Ok(out)
+    }
+}
