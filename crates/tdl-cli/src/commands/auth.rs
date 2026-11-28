@@ -82,8 +82,25 @@ async fn run_login_desktop(
     cancel: &CancelToken,
     local_sig: &AtomicI32,
 ) -> Result<CliExit, CliError> {
-    let passcode = Zeroizing::new(args.passcode.clone().unwrap_or_default());
-    let inspection = EngineHandle::inspect_tdata(args.desktop.as_deref(), passcode.as_bytes())?;
+    let mut passcode = Zeroizing::new(args.passcode.clone().unwrap_or_default());
+    let inspection = match EngineHandle::inspect_tdata(args.desktop.as_deref(), passcode.as_bytes())
+    {
+        Ok(insp) => insp,
+        Err(EngineError::InvalidInput(ref msg))
+            if args.passcode.is_none()
+                && io::stdin().is_terminal()
+                && msg.contains("wrong passcode") =>
+        {
+            passcode = prompt_password_cancellable(
+                "Enter Telegram Desktop local passcode: ",
+                cancel,
+                local_sig,
+            )
+            .await?;
+            EngineHandle::inspect_tdata(args.desktop.as_deref(), passcode.as_bytes())?
+        }
+        Err(err) => return Err(CliError::Engine(err)),
+    };
 
     let selector = if let Some(idx) = args.account_index {
         TdataAccountSelector::ByIndex(idx)

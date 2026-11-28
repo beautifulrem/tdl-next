@@ -845,3 +845,98 @@ async fn dl_partial_failure_json_jsonl_text_and_total_failure_exit_codes() {
     );
     assert!(String::from_utf8_lossy(&res_total.stderr).contains("error:"));
 }
+
+#[cfg(unix)]
+#[test]
+fn pty_recover_encrypted_backup_prompts_interactively_without_passphrase_flag() {
+    use std::process::Command;
+
+    let tdl_bin = env!("CARGO_BIN_EXE_tdl");
+    let py_script = r#"
+import os
+import pty
+import select
+import struct
+import subprocess
+import sys
+import tempfile
+import termios
+import time
+import fcntl
+
+TDL = sys.argv[1]
+
+with tempfile.TemporaryDirectory() as root:
+    src_data = os.path.join(root, "src_data")
+    dst_data = os.path.join(root, "dst_data")
+    enc_file = os.path.join(root, "vault.backup.tdl.enc")
+    env = os.environ.copy()
+    env["HOME"] = root
+    env["TDL_DISABLE_KEYRING"] = "1"
+    env["NO_COLOR"] = "1"
+
+    # Create an encrypted backup non-interactively
+    env_src = env.copy()
+    env_src["TDL_DATA_DIR"] = src_data
+    res_bk = subprocess.run(
+        [TDL, "backup", "-d", enc_file, "--passphrase", "s3cr3t-pass"],
+        capture_output=True,
+        env=env_src,
+        timeout=15.0,
+    )
+    assert res_bk.returncode == 0, f"backup failed: {res_bk.stderr!r}"
+
+    # Recover interactively over PTY WITHOUT --passphrase flag
+    master_fd, slave_fd = pty.openpty()
+    fcntl.ioctl(slave_fd, termios.TIOCSWINSZ, struct.pack("HHHH", 24, 100, 0, 0))
+    env_dst = env.copy()
+    env_dst["TDL_DATA_DIR"] = dst_data
+
+    proc = subprocess.Popen(
+        [TDL, "recover", "-f", enc_file, "--json"],
+        stdin=slave_fd,
+        stdout=subprocess.PIPE,
+        stderr=slave_fd,
+        env=env_dst,
+        close_fds=True,
+    )
+    os.close(slave_fd)
+
+    buf = bytearray()
+    t0 = time.monotonic()
+    prompted = False
+    while time.monotonic() - t0 < 15.0:
+        r, _, _ = select.select([master_fd], [], [], 0.1)
+        if r:
+            try:
+                chunk = os.read(master_fd, 4096)
+            except OSError:
+                break
+            if not chunk:
+                break
+            buf.extend(chunk)
+            if not prompted and b"passphrase" in buf.lower():
+                os.write(master_fd, b"s3cr3t-pass\r")
+                prompted = True
+        if proc.poll() is not None and prompted:
+            break
+
+    stdout_b, _ = proc.communicate(timeout=10.0)
+    iflag, oflag, _cflag, lflag = termios.tcgetattr(master_fd)[:4]
+    os.close(master_fd)
+
+    assert prompted, f"recover did not prompt for passphrase on PTY: {buf!r}"
+    assert proc.returncode == 0, f"recover failed rc={proc.returncode} stderr={buf!r}"
+    assert b"s3cr3t-pass" not in buf, f"passphrase echoed onto PTY: {buf!r}"
+    req = termios.ICANON | termios.ECHO | termios.ISIG
+    assert (lflag & req) == req, "termios not restored after password prompt"
+"#;
+
+    let status = Command::new("python3")
+        .arg("-c")
+        .arg(py_script)
+        .arg(tdl_bin)
+        .status()
+        .expect("run pty recover prompt test");
+    assert!(status.success(), "pty recover prompt test failed: {status}");
+}

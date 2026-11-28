@@ -1,34 +1,71 @@
 use std::io::{self, BufRead, IsTerminal, Write};
-use std::sync::atomic::AtomicI32;
+use std::sync::Once;
+use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
 use std::time::Duration;
 
 use crossterm::event::{self, Event, KeyCode, KeyEventKind, KeyModifiers};
 use crossterm::terminal;
 use qrcode::QrCode;
 use qrcode::render::unicode;
+use tdl_core::text::display_width;
 use tdl_engine::{CancelToken, EngineError, TdataAccountSelector, TdataAccountSummary};
 use zeroize::Zeroizing;
 
 use crate::commands::interrupted_signal;
 use crate::exit_code::CliError;
 
-/// RAII guard that disables raw mode unconditionally on drop.
-struct RawModeGuard;
+static PROMPT_PANIC_HOOK_ONCE: Once = Once::new();
+static PROMPT_RAW_ACTIVE: AtomicBool = AtomicBool::new(false);
+static PROMPT_CURSOR_HIDDEN: AtomicBool = AtomicBool::new(false);
+
+fn install_prompt_panic_hook() {
+    PROMPT_PANIC_HOOK_ONCE.call_once(|| {
+        let prev = std::panic::take_hook();
+        std::panic::set_hook(Box::new(move |info| {
+            if PROMPT_RAW_ACTIVE.swap(false, Ordering::AcqRel) {
+                let _ = terminal::disable_raw_mode();
+            }
+            if PROMPT_CURSOR_HIDDEN.swap(false, Ordering::AcqRel) {
+                let mut err = io::stderr().lock();
+                let _ = err.write_all(b"\x1b[?25h");
+                let _ = err.flush();
+            }
+            prev(info);
+        }));
+    });
+}
+
+/// Returns the number of terminal columns to erase when backspacing `ch`.
+fn backspace_erase_cols(ch: char) -> usize {
+    let mut tmp = [0u8; 4];
+    display_width(ch.encode_utf8(&mut tmp)).max(1)
+}
+
+/// RAII guard that disables raw mode unconditionally on drop and panic.
+struct RawModeGuard {
+    active: bool,
+}
 
 impl RawModeGuard {
     fn enter() -> Result<Self, CliError> {
+        install_prompt_panic_hook();
         terminal::enable_raw_mode()?;
-        Ok(Self)
+        PROMPT_RAW_ACTIVE.store(true, Ordering::Release);
+        Ok(Self { active: true })
     }
 }
 
 impl Drop for RawModeGuard {
     fn drop(&mut self) {
-        let _ = terminal::disable_raw_mode();
+        if self.active {
+            self.active = false;
+            PROMPT_RAW_ACTIVE.store(false, Ordering::Release);
+            let _ = terminal::disable_raw_mode();
+        }
     }
 }
 
-/// RAII guard that hides the terminal cursor on `stderr` and restores it on drop.
+/// RAII guard that hides the terminal cursor on `stderr` and restores it on drop and panic.
 #[derive(Debug)]
 struct CursorHideGuard {
     active: bool,
@@ -37,6 +74,8 @@ struct CursorHideGuard {
 impl CursorHideGuard {
     fn new(is_tty: bool) -> Self {
         if is_tty {
+            install_prompt_panic_hook();
+            PROMPT_CURSOR_HIDDEN.store(true, Ordering::Release);
             let mut err = io::stderr().lock();
             let _ = err.write_all(b"\x1b[?25l");
             let _ = err.flush();
@@ -48,6 +87,8 @@ impl CursorHideGuard {
 impl Drop for CursorHideGuard {
     fn drop(&mut self) {
         if self.active {
+            self.active = false;
+            PROMPT_CURSOR_HIDDEN.store(false, Ordering::Release);
             let mut err = io::stderr().lock();
             let _ = err.write_all(b"\x1b[?25h");
             let _ = err.flush();
@@ -141,9 +182,12 @@ pub async fn prompt_line_cancellable(
                                 return Ok(buf);
                             }
                             KeyCode::Backspace => {
-                                if buf.pop().is_some() {
+                                if let Some(ch) = buf.pop() {
+                                    let cols = backspace_erase_cols(ch);
                                     let mut err = io::stderr().lock();
-                                    let _ = err.write_all(b"\x08 \x08");
+                                    for _ in 0..cols {
+                                        let _ = err.write_all(b"\x08 \x08");
+                                    }
                                     let _ = err.flush();
                                 }
                             }
@@ -547,225 +591,6 @@ pub async fn select_tdata_account_cancellable(
     res.map_err(|e| map_cancel_err(e, sig_num))
 }
 
-/// Prompts for a single line on `stderr` and reads from `stdin` (works in both PTY and pipe).
-pub fn prompt_line(prompt: &str) -> Result<String, CliError> {
-    {
-        let mut err = io::stderr().lock();
-        err.write_all(prompt.as_bytes())?;
-        err.flush()?;
-    }
-
-    let mut buf = String::new();
-    let mut stdin = io::stdin().lock();
-    let n = stdin.read_line(&mut buf)?;
-    if n == 0 && buf.is_empty() {
-        return Err(CliError::Usage(
-            "unexpected EOF while reading interactive input".to_string(),
-        ));
-    }
-    while buf.ends_with('\n') || buf.ends_with('\r') {
-        buf.pop();
-    }
-    Ok(buf)
-}
-
-/// Prompts for a secret/password on `stderr` with terminal echo suppressed on TTYs.
-pub fn prompt_password(prompt: &str) -> Result<Zeroizing<String>, CliError> {
-    {
-        let mut err = io::stderr().lock();
-        err.write_all(prompt.as_bytes())?;
-        err.flush()?;
-    }
-
-    if io::stdin().is_terminal() {
-        let _raw = RawModeGuard::enter()?;
-        let mut pwd = Zeroizing::new(String::new());
-        loop {
-            match event::read()? {
-                Event::Key(key) => {
-                    if key.modifiers.contains(KeyModifiers::CONTROL)
-                        && matches!(key.code, KeyCode::Char('c') | KeyCode::Char('C'))
-                    {
-                        drop(_raw);
-                        let mut err = io::stderr().lock();
-                        let _ = err.write_all(b"\n");
-                        let _ = err.flush();
-                        return Err(CliError::Signal(2));
-                    }
-                    match key.code {
-                        KeyCode::Enter => {
-                            drop(_raw);
-                            let mut err = io::stderr().lock();
-                            let _ = err.write_all(b"\n");
-                            let _ = err.flush();
-                            return Ok(pwd);
-                        }
-                        KeyCode::Backspace => {
-                            pwd.pop();
-                        }
-                        KeyCode::Char(c) => {
-                            pwd.push(c);
-                        }
-                        KeyCode::Esc => {
-                            drop(_raw);
-                            let mut err = io::stderr().lock();
-                            let _ = err.write_all(b"\n");
-                            let _ = err.flush();
-                            return Err(CliError::Signal(2));
-                        }
-                        _ => {}
-                    }
-                }
-                Event::Paste(text) => {
-                    pwd.push_str(text.trim_end_matches(['\r', '\n']));
-                }
-                _ => {}
-            }
-        }
-    } else {
-        let mut buf = Zeroizing::new(String::new());
-        let mut stdin = io::stdin().lock();
-        let n = stdin.read_line(&mut buf)?;
-        if n == 0 && buf.is_empty() {
-            return Err(CliError::Usage(
-                "unexpected EOF while reading password input".to_string(),
-            ));
-        }
-        while buf.ends_with('\n') || buf.ends_with('\r') {
-            buf.pop();
-        }
-        Ok(buf)
-    }
-}
-
-/// Prompts for a yes/no confirmation (`[y/N]` or `[Y/n]`) on `stderr`.
-pub fn prompt_confirm(prompt: &str, default_yes: bool) -> Result<bool, CliError> {
-    let answer = prompt_line(prompt)?;
-    let trimmed = answer.trim();
-    if trimmed.is_empty() {
-        return Ok(default_yes);
-    }
-    Ok(matches!(trimmed.to_ascii_lowercase().as_str(), "y" | "yes"))
-}
-
-/// Interactive account selector for Telegram Desktop `tdata` import.
-///
-/// Supports arrow/Vim navigation (`Up`/`Down`/`j`/`k` + `Enter`) in interactive TTYs
-/// and line-based numeric selection when piped.
-pub fn select_tdata_account(
-    accounts: &[TdataAccountSummary],
-) -> Result<TdataAccountSelector, CliError> {
-    if accounts.is_empty() {
-        return Err(CliError::Usage(
-            "no accounts found in Telegram Desktop tdata".to_string(),
-        ));
-    }
-
-    let interactive = io::stdin().is_terminal() && io::stderr().is_terminal();
-    if !interactive {
-        let mut err = io::stderr().lock();
-        for (i, acc) in accounts.iter().enumerate() {
-            writeln!(
-                err,
-                "  [{}] user_id={} (dc={}, index={})",
-                i + 1,
-                acc.user_id,
-                acc.main_dc,
-                acc.index
-            )?;
-        }
-        writeln!(err, "Select account [1-{}]: ", accounts.len())?;
-        err.flush()?;
-        drop(err);
-
-        let mut buf = String::new();
-        let mut stdin = io::stdin().lock();
-        let n = stdin.read_line(&mut buf)?;
-        if n == 0 || buf.trim().is_empty() {
-            return Ok(TdataAccountSelector::ByIndex(accounts[0].index));
-        }
-        let val: i64 = buf
-            .trim()
-            .parse()
-            .map_err(|_| CliError::Usage(format!("invalid account selection '{}'", buf.trim())))?;
-        if val >= 1
-            && usize::try_from(val)
-                .ok()
-                .is_some_and(|idx| idx <= accounts.len())
-        {
-            let idx = (val - 1) as usize;
-            return Ok(TdataAccountSelector::ByIndex(accounts[idx].index));
-        }
-        return Ok(TdataAccountSelector::ByUserId(val));
-    }
-
-    let _cursor = CursorHideGuard::new(true);
-    let _raw = RawModeGuard::enter()?;
-    let mut selected: usize = 0;
-    let mut rendered_lines: usize = 0;
-
-    let draw = |selected: usize, prev_lines: usize| -> Result<usize, CliError> {
-        let mut err = io::stderr().lock();
-        if prev_lines > 0 {
-            write!(err, "\x1b[{prev_lines}A\r\x1b[J")?;
-        }
-        write!(
-            err,
-            "Select Telegram Desktop account (Up/Down + Enter):\r\n"
-        )?;
-        for (i, acc) in accounts.iter().enumerate() {
-            let marker = if i == selected { ">" } else { " " };
-            write!(
-                err,
-                "{marker} [{}] user_id={} (dc={}, index={})\r\n",
-                i + 1,
-                acc.user_id,
-                acc.main_dc,
-                acc.index
-            )?;
-        }
-        err.flush()?;
-        Ok(accounts.len() + 1)
-    };
-
-    rendered_lines = draw(selected, rendered_lines)?;
-
-    loop {
-        if let Event::Key(key) = event::read()? {
-            if key.modifiers.contains(KeyModifiers::CONTROL)
-                && matches!(key.code, KeyCode::Char('c') | KeyCode::Char('C'))
-            {
-                return Err(CliError::Signal(2));
-            }
-            match key.code {
-                KeyCode::Down | KeyCode::Char('j') => {
-                    selected = (selected + 1) % accounts.len();
-                    rendered_lines = draw(selected, rendered_lines)?;
-                }
-                KeyCode::Up | KeyCode::Char('k') => {
-                    selected = (selected + accounts.len() - 1) % accounts.len();
-                    rendered_lines = draw(selected, rendered_lines)?;
-                }
-                KeyCode::Enter => {
-                    return Ok(TdataAccountSelector::ByIndex(accounts[selected].index));
-                }
-                KeyCode::Char(c) if c.is_ascii_digit() => {
-                    if let Some(d) = c.to_digit(10) {
-                        let idx = d as usize;
-                        if (1..=accounts.len()).contains(&idx) {
-                            return Ok(TdataAccountSelector::ByIndex(accounts[idx - 1].index));
-                        }
-                    }
-                }
-                KeyCode::Esc => {
-                    return Err(CliError::Signal(2));
-                }
-                _ => {}
-            }
-        }
-    }
-}
-
 /// Renders QR login tokens smoothly in place on `stderr` without entering alternate screen.
 #[derive(Debug)]
 pub struct QrTerminalRenderer {
@@ -824,5 +649,18 @@ impl QrTerminalRenderer {
 impl Drop for QrTerminalRenderer {
     fn drop(&mut self) {
         self.clear();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::backspace_erase_cols;
+
+    #[test]
+    fn backspace_erase_cols_handles_ascii_cjk_and_zero_width() {
+        assert_eq!(backspace_erase_cols('a'), 1);
+        assert_eq!(backspace_erase_cols('中'), 2);
+        assert_eq!(backspace_erase_cols('語'), 2);
+        assert_eq!(backspace_erase_cols('\u{0301}'), 1);
     }
 }
