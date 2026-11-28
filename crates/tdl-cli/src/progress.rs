@@ -4,9 +4,6 @@ use std::sync::Once;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
-use ratatui::buffer::Buffer;
-use ratatui::layout::Rect;
-use ratatui::style::{Color, Modifier, Style};
 use tdl_core::text::{
     display_width, format_duration_secs, format_rate, sanitize_single_line, truncate_with_ellipsis,
 };
@@ -50,7 +47,6 @@ pub struct InlineProgressState {
     pub pool: DcPoolTelemetry,
     pub notices: VecDeque<String>,
     pub last_diag: Option<String>,
-    pub last_latency_ms: u64,
     pub total_added: usize,
 }
 
@@ -125,16 +121,14 @@ impl InlineProgressState {
                 }
             }
             EngineEvent::TransferProgress(snap) => {
-                self.last_latency_ms = snap.active_workers as u64 * 5;
                 if debug {
                     self.last_diag = Some(format!(
-                        "debug: chunk={}/{} workers={}/{} rate={} latency={}ms",
+                        "debug: chunk={}/{} workers={}/{} rate={}",
                         snap.chunks_done,
                         snap.total_chunks,
                         snap.active_workers,
                         snap.target_workers,
                         format_rate(snap.bytes_per_sec),
-                        self.last_latency_ms
                     ));
                 }
                 self.tasks.insert(snap.task_id, snap);
@@ -205,26 +199,58 @@ impl InlineProgressState {
     }
 }
 
-/// Computes bounded inline viewport height from terminal rows (`1..=8`, leaving headroom).
-pub fn clamp_inline_area(cols: u16, rows: u16) -> Rect {
-    let width = cols.max(1);
-    let height = rows.saturating_sub(2).clamp(1, 8);
-    Rect::new(0, 0, width, height)
+/// Bounded viewport dimensions for inline progress rendering (`width` cols x `height` rows).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct InlineArea {
+    pub x: u16,
+    pub y: u16,
+    pub width: u16,
+    pub height: u16,
 }
 
-/// Renders `InlineProgressState` into an offscreen `ratatui::buffer::Buffer` without
+impl InlineArea {
+    pub const fn new(x: u16, y: u16, width: u16, height: u16) -> Self {
+        Self {
+            x,
+            y,
+            width,
+            height,
+        }
+    }
+}
+
+/// Offscreen line buffer for inline progress rendering without any `ratatui` dependency.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct InlineBuffer {
+    pub area: InlineArea,
+    rows: Vec<(String, Option<&'static str>)>,
+}
+
+const SGR_HEADER: &str = "\x1b[1m\x1b[36m";
+const SGR_ACTIVE: &str = "\x1b[32m";
+const SGR_FAILED: &str = "\x1b[31m";
+const SGR_MUTED: &str = "\x1b[90m";
+
+/// Computes bounded inline viewport height from terminal rows (`1..=8`, leaving headroom).
+pub fn clamp_inline_area(cols: u16, rows: u16) -> InlineArea {
+    let width = cols.max(1);
+    let height = rows.saturating_sub(2).clamp(1, 8);
+    InlineArea::new(0, 0, width, height)
+}
+
+/// Renders `InlineProgressState` into an offscreen [`InlineBuffer`] without
 /// touching `stdout` or calling `crossterm::cursor::position()`.
 pub fn render_inline_to_buffer(
     state: &InlineProgressState,
-    area: Rect,
+    area: InlineArea,
     opts: &InlineRenderOptions,
-) -> Buffer {
-    let mut buf = Buffer::empty(area);
-    if area.width == 0 || area.height == 0 {
-        return buf;
+) -> InlineBuffer {
+    let height = usize::from(area.height);
+    let mut rows = vec![(String::new(), None); height];
+    if area.width == 0 || height == 0 {
+        return InlineBuffer { area, rows };
     }
-    let width = area.width as usize;
-    let height = area.height as usize;
+    let width = usize::from(area.width);
 
     let total_tasks = state.tasks.len().max(state.total_added);
     let done_tasks = state
@@ -252,34 +278,20 @@ pub fn render_inline_to_buffer(
         0
     };
 
-    let header_style = if opts.color {
-        Style::default()
-            .fg(Color::Cyan)
-            .add_modifier(Modifier::BOLD)
-    } else {
-        Style::default()
-    };
-    let active_style = if opts.color {
-        Style::default().fg(Color::Green)
-    } else {
-        Style::default()
-    };
-    let muted_style = if opts.color {
-        Style::default().fg(Color::DarkGray)
-    } else {
-        Style::default()
-    };
+    let header_style = opts.color.then_some(SGR_HEADER);
+    let active_style = opts.color.then_some(SGR_ACTIVE);
+    let failed_style = opts.color.then_some(SGR_FAILED);
+    let muted_style = opts.color.then_some(SGR_MUTED);
 
     // Reserve optional footer lines only when height allows.
-    let mut footer_lines: Vec<(String, Style)> = Vec::new();
+    let mut footer_lines: Vec<(String, Option<&'static str>)> = Vec::new();
     if opts.debug && height >= 2 {
         let diag = state.last_diag.clone().unwrap_or_else(|| {
             format!(
-                "debug: tasks={} lanes={} inflight={} latency={}ms",
+                "debug: tasks={} lanes={} inflight={}",
                 state.tasks.len(),
                 state.pool.total_lanes,
                 state.pool.total_in_flight,
-                state.last_latency_ms
             )
         });
         footer_lines.push((diag, muted_style));
@@ -299,8 +311,7 @@ pub fn render_inline_to_buffer(
             format_rate(total_rate)
         )
     };
-    let summary_fit = truncate_with_ellipsis(&summary_text, width);
-    buf.set_stringn(0, 0, &summary_fit, width, header_style);
+    rows[0] = (truncate_with_ellipsis(&summary_text, width), header_style);
 
     let remaining_rows = height.saturating_sub(1 + footer_lines.len());
     if remaining_rows > 0 && !state.tasks.is_empty() {
@@ -322,7 +333,6 @@ pub fn render_inline_to_buffer(
         };
 
         for (idx, snap) in active.iter().take(display_count).enumerate() {
-            let y = 1 + idx as u16;
             let label = state
                 .labels
                 .get(&snap.task_id)
@@ -330,33 +340,26 @@ pub fn render_inline_to_buffer(
                 .unwrap_or_else(|| format!("task-{}", &snap.task_id.to_string()[..6]));
             let line = format_task_row(&label, snap, width);
             let style = if snap.state == TransferState::Failed {
-                if opts.color {
-                    Style::default().fg(Color::Red)
-                } else {
-                    Style::default()
-                }
+                failed_style
             } else {
                 active_style
             };
-            buf.set_stringn(0, y, &line, width, style);
+            rows[1 + idx] = (line, style);
         }
 
         if overflow > 0 && remaining_rows > display_count {
-            let y = 1 + display_count as u16;
             let hidden = active.len().saturating_sub(display_count);
             let more_line = truncate_with_ellipsis(&format!("... +{hidden} more"), width);
-            buf.set_stringn(0, y, &more_line, width, muted_style);
+            rows[1 + display_count] = (more_line, muted_style);
         }
     }
 
     let footer_start = height.saturating_sub(footer_lines.len());
-    for (idx, (text, style)) in footer_lines.iter().enumerate() {
-        let y = (footer_start + idx) as u16;
-        let fit = truncate_with_ellipsis(text, width);
-        buf.set_stringn(0, y, &fit, width, *style);
+    for (idx, (text, style)) in footer_lines.into_iter().enumerate() {
+        rows[footer_start + idx] = (truncate_with_ellipsis(&text, width), style);
     }
 
-    buf
+    InlineBuffer { area, rows }
 }
 
 fn format_task_row(label: &str, snap: &TaskProgressSnapshot, width: usize) -> String {
@@ -443,55 +446,24 @@ fn read_process_stats_line() -> Option<String> {
 }
 
 #[cfg(not(target_os = "linux"))]
-fn read_process_stats_line() -> Option<String> {
-    Some("CPU: active".to_string())
+const fn read_process_stats_line() -> Option<String> {
+    None
 }
 
-/// Converts a rendered `ratatui::buffer::Buffer` into terminal lines, stripping trailing empty rows
+/// Formats an [`InlineBuffer`] into terminal lines, stripping trailing empty rows
 /// and emitting SGR color codes only when `color == true`.
-pub fn format_buffer_lines(buf: &Buffer, color: bool) -> Vec<String> {
-    let mut rows = Vec::with_capacity(buf.area.height as usize);
-    for y in 0..buf.area.height {
-        let mut line = String::new();
-        let mut last_fg: Option<Color> = None;
-        let mut last_bold = false;
-        let mut skip_cells = 0usize;
-
-        for x in 0..buf.area.width {
-            if skip_cells > 0 {
-                skip_cells -= 1;
-                continue;
-            }
-            let cell = &buf[(x, y)];
-            let sym = cell.symbol();
-            let w = display_width(sym);
-            if w > 1 {
-                skip_cells = w - 1;
-            }
-            if color {
-                let fg = (cell.fg != Color::Reset).then_some(cell.fg);
-                let bold = cell.modifier.contains(Modifier::BOLD);
-                if fg != last_fg || bold != last_bold {
-                    if last_fg.is_some() || last_bold {
-                        line.push_str("\x1b[0m");
-                    }
-                    if bold {
-                        line.push_str("\x1b[1m");
-                    }
-                    if let Some(c) = fg {
-                        push_fg_sgr(&mut line, c);
-                    }
-                    last_fg = fg;
-                    last_bold = bold;
-                }
-            }
-            line.push_str(sym);
+pub fn format_buffer_lines(buf: &InlineBuffer, color: bool) -> Vec<String> {
+    let mut rows = Vec::with_capacity(buf.rows.len());
+    for (text, style) in &buf.rows {
+        let trimmed = text.trim_end_matches(' ');
+        if color
+            && !trimmed.is_empty()
+            && let Some(sgr) = style
+        {
+            rows.push(format!("{sgr}{trimmed}\x1b[0m"));
+        } else {
+            rows.push(trimmed.to_string());
         }
-        if color && (last_fg.is_some() || last_bold) {
-            line.push_str("\x1b[0m");
-        }
-        let trimmed = line.trim_end_matches(' ').to_string();
-        rows.push(trimmed);
     }
 
     while rows.last().is_some_and(|l| l.is_empty()) {
@@ -501,20 +473,6 @@ pub fn format_buffer_lines(buf: &Buffer, color: bool) -> Vec<String> {
         rows.push(String::new());
     }
     rows
-}
-
-fn push_fg_sgr(out: &mut String, color: Color) {
-    match color {
-        Color::Red => out.push_str("\x1b[31m"),
-        Color::Green => out.push_str("\x1b[32m"),
-        Color::Yellow => out.push_str("\x1b[33m"),
-        Color::Blue => out.push_str("\x1b[34m"),
-        Color::Magenta => out.push_str("\x1b[35m"),
-        Color::Cyan => out.push_str("\x1b[36m"),
-        Color::DarkGray => out.push_str("\x1b[90m"),
-        Color::White => out.push_str("\x1b[37m"),
-        _ => {}
-    }
 }
 
 fn stderr_vt_supported() -> bool {

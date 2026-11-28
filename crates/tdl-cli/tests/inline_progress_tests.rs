@@ -2,13 +2,12 @@
 
 use std::path::PathBuf;
 
-use ratatui::layout::Rect;
 use tdl_core::text::display_width;
 use tdl_core::{Namespace, TransferId, TransferKind, TransferState};
 use tdl_engine::{DcPoolTelemetry, EngineEvent, TaskProgressSnapshot};
 
 use tdl_cli::progress::{
-    InlineProgressState, InlineRenderOptions, clamp_inline_area, format_buffer_lines,
+    InlineArea, InlineProgressState, InlineRenderOptions, clamp_inline_area, format_buffer_lines,
     render_inline_to_buffer,
 };
 
@@ -122,7 +121,7 @@ fn disable_progress_ps_and_normal_vs_debug_separation() {
     state.apply_event(added, false);
     state.apply_event(prog, false);
 
-    let area = Rect::new(0, 0, 100, 8);
+    let area = InlineArea::new(0, 0, 100, 8);
 
     // Normal mode with --disable-progress-ps
     let normal_opts = InlineRenderOptions {
@@ -165,9 +164,22 @@ fn disable_progress_ps_and_normal_vs_debug_separation() {
     .join("\n")
     .to_ascii_lowercase();
     assert!(
-        diag_text.contains("debug") && diag_text.contains("chunk") && diag_text.contains("ms"),
+        diag_text.contains("debug") && diag_text.contains("chunk") && diag_text.contains("workers"),
         "expected diagnostic details in {diag_text:?}"
     );
+    assert!(
+        !diag_text.contains("latency="),
+        "fabricated latency must not appear in {diag_text:?}"
+    );
+
+    // Color mode emits SGR sequences and resets cleanly at EOL.
+    let color_opts = InlineRenderOptions {
+        color: true,
+        debug: false,
+        disable_progress_ps: true,
+    };
+    let colored = format_buffer_lines(&render_inline_to_buffer(&state, area, &color_opts), true);
+    assert!(colored[0].starts_with("\x1b[1m\x1b[36m") && colored[0].ends_with("\x1b[0m"));
 }
 
 #[test]

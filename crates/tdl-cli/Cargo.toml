@@ -29,7 +29,6 @@ tdl-tui = { workspace = true, optional = true }
 
 clap.workspace = true
 clap_complete.workspace = true
-ratatui.workspace = true
 crossterm.workspace = true
 terminal_size.workspace = true
 qrcode.workspace = true
