@@ -1292,9 +1292,10 @@ def main() -> int:
         )
         shutil.rmtree(sanity_home, ignore_errors=True)
 
-        # Normalized Go baseline runs (if requested)
+        # Normalized Go baseline runs (if requested and Go baseline dir is present)
         go_tdl: Path | None = None
-        if not args.skip_go and not args.go_json:
+        has_go_baseline = (repo_root / "benches" / "go_baseline").is_dir()
+        if not args.skip_go and not args.go_json and has_go_baseline:
             go_tdl = tmp_dir / "go_tdl"
             go_bench = tmp_dir / "go_baseline.test"
             print("[build] Building Go baseline CLI + go_baseline.test", file=sys.stderr, flush=True)

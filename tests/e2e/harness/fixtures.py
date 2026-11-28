@@ -175,54 +175,98 @@ def write_backup_tdl(path: Path, meta: Mapping[str, Mapping[str, bytes]]) -> Pat
     return path
 
 
-def _resolve_go_bin(go_bin: Path | None) -> Path:
-    if go_bin is not None:
-        return go_bin
-    env_bin = os.environ.get("TDL_GO_BIN")
-    if env_bin:
-        return Path(env_bin)
-    raise RuntimeError("go_bin is required to materialize bbolt/legacy KV fixtures")
+def _fnv1a_64(data: bytes) -> int:
+    h = 0xCBF29CE484222325
+    for b in data:
+        h ^= b
+        h = (h * 0x0100000001B3) & 0xFFFFFFFFFFFFFFFF
+    return h
 
 
-def _run_go_recover(
-    go_bin: Path,
-    meta: Mapping[str, Mapping[str, bytes]],
-    driver: str,
-    target_path: Path,
-) -> Path:
-    with tempfile.TemporaryDirectory(prefix="tdl_fixture_recover_") as tmp:
-        tmp_path = Path(tmp)
-        backup_file = tmp_path / "fixture.backup.tdl"
-        write_backup_tdl(backup_file, meta)
-        home_dir = tmp_path / "home"
-        home_dir.mkdir(parents=True, exist_ok=True)
-        env = os.environ.copy()
-        for k in list(env.keys()):
-            if k.startswith("TDL_"):
-                del env[k]
-        env["HOME"] = str(home_dir)
-        target_path.parent.mkdir(parents=True, exist_ok=True)
-        proc = subprocess.run(
-            [
-                str(go_bin),
-                "recover",
-                "-f",
-                str(backup_file),
-                "--storage",
-                f"type={driver},path={target_path}",
-            ],
-            env=env,
-            cwd=str(tmp_path),
-            capture_output=True,
-            text=True,
-            timeout=30,
-            check=False,
+def _write_bbolt_meta_page(
+    buf: bytearray,
+    offset: int,
+    pgid: int,
+    page_size: int,
+    root_pgid: int,
+    pgid_hwm: int,
+    txid: int,
+) -> None:
+    # Page header: id(u64), flags=0x04(u16), count=0(u16), overflow=0(u32)
+    struct.pack_into("<QHHI", buf, offset, pgid, 0x04, 0, 0)
+    meta_body = bytearray(56)
+    struct.pack_into(
+        "<IIIIQQQQQ",
+        meta_body,
+        0,
+        0xED0CDAED,  # magic
+        2,  # version
+        page_size,
+        0,  # flags
+        root_pgid,
+        0,  # root sequence
+        2,  # freelist pgid
+        pgid_hwm,
+        txid,
+    )
+    csum = _fnv1a_64(bytes(meta_body))
+    buf[offset + 16 : offset + 72] = meta_body
+    struct.pack_into("<Q", buf, offset + 72, csum)
+
+
+def _encode_bbolt_leaf_span(
+    pgid: int,
+    items: list[tuple[int, bytes, bytes]],
+    page_size: int = 4096,
+) -> tuple[bytes, int]:
+    table_end = 16 + 16 * len(items)
+    payload_bytes = sum(len(k) + len(v) for _, k, v in items)
+    total_needed = table_end + payload_bytes
+    span_pages = max(1, (total_needed + page_size - 1) // page_size)
+    span = bytearray(span_pages * page_size)
+    struct.pack_into("<QHHI", span, 0, pgid, 0x02, len(items), span_pages - 1)
+    cursor = table_end
+    for idx, (flags, k, v) in enumerate(items):
+        elem_off = 16 + idx * 16
+        pos = cursor - elem_off
+        struct.pack_into("<IIII", span, elem_off, flags, pos, len(k), len(v))
+        span[cursor : cursor + len(k)] = k
+        cursor += len(k)
+        span[cursor : cursor + len(v)] = v
+        cursor += len(v)
+    return bytes(span), span_pages
+
+
+def build_bbolt_v2(buckets: Mapping[str, Mapping[str, bytes]]) -> bytes:
+    """Build a valid `go.etcd.io/bbolt` v2 database file in pure Python."""
+    page_size = 4096
+    sorted_buckets = sorted(buckets.items(), key=lambda kv: kv[0].encode("utf-8"))
+    root_table_end = 16 + 16 * len(sorted_buckets)
+    root_payload = sum(len(name.encode("utf-8")) + 16 for name, _ in sorted_buckets)
+    root_span_pages = max(1, (root_table_end + root_payload + page_size - 1) // page_size)
+
+    next_pgid = 3 + root_span_pages
+    sub_spans: list[bytes] = []
+    root_items: list[tuple[int, bytes, bytes]] = []
+    for bucket_name, entries in sorted_buckets:
+        sorted_kv = sorted(
+            ((0, k.encode("utf-8"), bytes(v)) for k, v in entries.items()),
+            key=lambda item: item[1],
         )
-        if proc.returncode != 0:
-            raise RuntimeError(
-                f"Go recover failed ({proc.returncode}):\n{proc.stdout}\n{proc.stderr}"
-            )
-    return target_path
+        sub_pgid = next_pgid
+        sub_bytes, sub_pages = _encode_bbolt_leaf_span(sub_pgid, sorted_kv, page_size)
+        sub_spans.append(sub_bytes)
+        next_pgid += sub_pages
+        bucket_header = struct.pack("<QQ", sub_pgid, len(sorted_kv))
+        root_items.append((0x01, bucket_name.encode("utf-8"), bucket_header))
+
+    root_bytes, _ = _encode_bbolt_leaf_span(3, root_items, page_size)
+    total_pages = next_pgid
+    db = bytearray(3 * page_size)
+    _write_bbolt_meta_page(db, 0, 0, page_size, 3, total_pages, 1)
+    _write_bbolt_meta_page(db, page_size, 1, page_size, 3, total_pages, 2)
+    # Page 2 is zeroed freelist
+    return bytes(db) + root_bytes + b"".join(sub_spans)
 
 
 def write_bolt_kv(
@@ -230,8 +274,11 @@ def write_bolt_kv(
     meta: Mapping[str, Mapping[str, bytes]],
     go_bin: Path | None = None,
 ) -> Path:
-    resolved = _resolve_go_bin(go_bin)
-    return _run_go_recover(resolved, meta, "bolt", dir_path)
+    del go_bin
+    dir_path.mkdir(parents=True, exist_ok=True)
+    for ns, entries in meta.items():
+        (dir_path / ns).write_bytes(build_bbolt_v2({ns: entries}))
+    return dir_path
 
 
 def write_legacy_kv(
@@ -239,8 +286,10 @@ def write_legacy_kv(
     meta: Mapping[str, Mapping[str, bytes]],
     go_bin: Path | None = None,
 ) -> Path:
-    resolved = _resolve_go_bin(go_bin)
-    return _run_go_recover(resolved, meta, "legacy", db_path)
+    del go_bin
+    db_path.parent.mkdir(parents=True, exist_ok=True)
+    db_path.write_bytes(build_bbolt_v2(meta))
+    return db_path
 
 
 # Telegram Desktop tdata builder (verified against gotd/td/session/tdesktop)

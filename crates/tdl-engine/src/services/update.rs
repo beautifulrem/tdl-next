@@ -27,7 +27,7 @@ use crate::error::EngineError;
 use crate::events::{EngineEvent, NoticeLevel};
 
 pub const UPDATE_REPO_OWNER: &str = "beautifulrem";
-pub const UPDATE_REPO_NAME: &str = "tdl";
+pub const UPDATE_REPO_NAME: &str = "tdl-next";
 pub const DEFAULT_UPDATE_BASE_URL: &str = "https://api.github.com";
 pub const CHECKSUM_ASSET_NAME: &str = "tdl_checksums.txt";
 pub const SIG_ASSET_NAME: &str = "tdl_checksums.txt.sig";
@@ -114,7 +114,7 @@ impl std::fmt::Debug for UpdateOptions {
     }
 }
 
-/// Result of checking GitHub Releases for a newer `beautifulrem/tdl` build.
+/// Result of checking GitHub Releases for a newer `beautifulrem/tdl-next` build.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct UpdateCheckResult {
     pub current_version: String,

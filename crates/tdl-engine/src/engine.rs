@@ -742,7 +742,7 @@ impl EngineHandle {
         crate::services::doctor::doctor_diagnostics(self, ntp_probe).await
     }
 
-    /// Checks `beautifulrem/tdl` releases (or `TDL_UPDATE_BASE_URL`) for an available update.
+    /// Checks `beautifulrem/tdl-next` releases (or `TDL_UPDATE_BASE_URL`) for an available update.
     pub async fn check_update(
         &self,
         opts: UpdateOptions,

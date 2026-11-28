@@ -1,4 +1,4 @@
-"""Tier 3 Pair 13: Self-Update (`beautifulrem/tdl` mock release + SHA-256) + Extensions Deprecation Posture."""
+"""Tier 3 Pair 13: Self-Update (`beautifulrem/tdl-next` mock release + SHA-256) + Extensions Deprecation Posture."""
 
 from __future__ import annotations
 
@@ -37,7 +37,7 @@ def test_t3_self_update_verified_via_socks5_proxy_and_tamper_rejected(
     runner: TdlRunner,
     sandbox: Sandbox,
 ) -> None:
-    """`update --yes --proxy` fetches `beautifulrem/tdl` via SOCKS5, verifies SHA-256, and rejects tampered archive."""
+    """`update --yes --proxy` fetches `beautifulrem/tdl-next` via SOCKS5, verifies SHA-256, and rejects tampered archive."""
     new_payload = b"#!/bin/sh\necho mock-tdl-proxy-updated-v9.9.9\n"
     local_bin, local_runner = _copy_tdl_to_sandbox(runner, sandbox, "proxy_upd_bin")
     try:
@@ -67,7 +67,7 @@ def test_t3_self_update_verified_via_socks5_proxy_and_tamper_rejected(
                 check=True,
             )
             paths = [path for _method, path in srv.requests]
-            assert "/repos/beautifulrem/tdl/releases/latest" in paths
+            assert "/repos/beautifulrem/tdl-next/releases/latest" in paths
             assert "/downloads/tdl_checksums.txt" in paths
             assert len(socks.accepted_targets) >= 1
             assert local_bin.read_bytes() == new_payload
@@ -95,7 +95,7 @@ def test_t3_update_dry_run_and_ext_deprecation_posture_under_no_color_pipe(
         assert not has_ansi_csi(upd_res.stdout)
         assert not has_ansi_csi(upd_res.stderr)
         paths = [path for _method, path in srv.requests]
-        assert "/repos/beautifulrem/tdl/releases/latest" in paths
+        assert "/repos/beautifulrem/tdl-next/releases/latest" in paths
         assert not any(p.startswith("/downloads/") for p in paths)
 
     list_res = runner.run(["ext", "list"], input_text="", env=pipe_env)

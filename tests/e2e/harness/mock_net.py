@@ -638,7 +638,7 @@ def _build_zip_asset(binary_name: str, content: bytes) -> bytes:
 
 
 class MockUpdateServer:
-    """Local HTTP/HTTPS mock GitHub Releases server for `beautifulrem/tdl` self-update."""
+    """Local HTTP/HTTPS mock GitHub Releases server for `beautifulrem/tdl-next` self-update."""
 
     DEFAULT_ASSET_NAMES = (
         "tdl_MacOS_arm64.tar.gz",

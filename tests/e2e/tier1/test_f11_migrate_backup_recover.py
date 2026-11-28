@@ -116,14 +116,13 @@ def test_f11_t1_migrate_imports_go_bolt_directory(
     tdl_bin: Path,
     runner: TdlRunner,
     sandbox: Sandbox,
-    tdl_go_bin: Path,
     tdl_target: str,
 ) -> None:
     meta = {
         "default": _sample_meta()["default"],
         "work": _sample_meta()["alt"],
     }
-    bolt_dir = write_bolt_kv(sandbox.workdir / "legacy_bolt", meta, go_bin=tdl_go_bin)
+    bolt_dir = write_bolt_kv(sandbox.workdir / "legacy_bolt", meta)
     assert (bolt_dir / "default").is_file()
     assert (bolt_dir / "work").is_file()
 
@@ -193,12 +192,11 @@ def test_f11_t1_migrate_imports_go_file_kv_json(
 def test_f11_t1_auto_import_legacy_data_kv_on_startup(
     runner: TdlRunner,
     sandbox: Sandbox,
-    tdl_go_bin: Path,
     tdl_target: str,
 ) -> None:
     meta = {"default": _sample_meta()["default"]}
     legacy_path = sandbox.home / ".tdl" / "data.kv"
-    write_legacy_kv(legacy_path, meta, go_bin=tdl_go_bin)
+    write_legacy_kv(legacy_path, meta)
     assert legacy_path.is_file()
 
     if tdl_target == "go":

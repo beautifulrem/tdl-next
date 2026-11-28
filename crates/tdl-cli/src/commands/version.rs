@@ -20,7 +20,7 @@ pub fn run(output: OutputConfig) -> Result<(), CliError> {
         version: env!("CARGO_PKG_VERSION"),
         os: std::env::consts::OS,
         arch: std::env::consts::ARCH,
-        repository: "https://github.com/beautifulrem/tdl",
+        repository: "https://github.com/beautifulrem/tdl-next",
     };
 
     if output.json {

@@ -192,7 +192,7 @@ def test_mock_ntp_server_clock_skew() -> None:
 def test_mock_update_server_valid_and_tampered() -> None:
     payload = b"#!/bin/sh\necho tdl-v9.9.9\n"
     with MockUpdateServer(tag_name="v9.9.9", payload_bytes=payload) as srv:
-        with urllib.request.urlopen(f"{srv.base_url}/repos/beautifulrem/tdl/releases/latest", timeout=5) as resp:
+        with urllib.request.urlopen(f"{srv.base_url}/repos/beautifulrem/tdl-next/releases/latest", timeout=5) as resp:
             meta = json.loads(resp.read().decode("utf-8"))
         assert meta["tag_name"] == "v9.9.9"
         assets = {a["name"]: a["browser_download_url"] for a in meta["assets"]}
@@ -511,7 +511,7 @@ def test_mock_update_server_ed25519_signatures_valid_and_tampered() -> None:
     # Default mode omits signature assets
     with MockUpdateServer(tag_name="v9.9.9") as plain_srv:
         with urllib.request.urlopen(
-            f"{plain_srv.base_url}/repos/beautifulrem/tdl/releases/latest", timeout=5
+            f"{plain_srv.base_url}/repos/beautifulrem/tdl-next/releases/latest", timeout=5
         ) as resp:
             meta = json.loads(resp.read().decode("utf-8"))
         names = {a["name"] for a in meta["assets"]}
@@ -524,7 +524,7 @@ def test_mock_update_server_ed25519_signatures_valid_and_tampered() -> None:
     # Opt-in include_signature=True verifies cleanly
     with MockUpdateServer(tag_name="v9.9.9", include_signature=True) as sig_srv:
         with urllib.request.urlopen(
-            f"{sig_srv.base_url}/repos/beautifulrem/tdl/releases/latest", timeout=5
+            f"{sig_srv.base_url}/repos/beautifulrem/tdl-next/releases/latest", timeout=5
         ) as resp:
             meta = json.loads(resp.read().decode("utf-8"))
         assets = {a["name"]: a["browser_download_url"] for a in meta["assets"]}

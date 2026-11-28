@@ -32,7 +32,7 @@ def _copy_tdl_to_sandbox(
 def test_f24_t1_update_dry_run_targets_beautifulrem_latest(
     runner: TdlRunner, sandbox: Sandbox
 ) -> None:
-    """`tdl update --dry-run` queries `/repos/beautifulrem/tdl/releases/latest` without downloading."""
+    """`tdl update --dry-run` queries `/repos/beautifulrem/tdl-next/releases/latest` without downloading."""
     with MockUpdateServer(tag_name="v9.9.9") as srv:
         res = runner.run(
             ["update", "--dry-run"],
@@ -43,7 +43,7 @@ def test_f24_t1_update_dry_run_targets_beautifulrem_latest(
         combined = f"{res.stdout}\n{res.stderr}"
         assert "v9.9.9" in combined
         paths = [path for _method, path in srv.requests]
-        assert "/repos/beautifulrem/tdl/releases/latest" in paths
+        assert "/repos/beautifulrem/tdl-next/releases/latest" in paths
         assert not any(p.startswith("/downloads/") for p in paths)
 
 
@@ -62,7 +62,7 @@ def test_f24_t1_upgrade_alias_updates_user_writable_binary_without_root(
             )
 
             paths = [path for _method, path in srv.requests]
-            assert "/repos/beautifulrem/tdl/releases/latest" in paths
+            assert "/repos/beautifulrem/tdl-next/releases/latest" in paths
             assert "/downloads/tdl_checksums.txt" in paths
             assert local_bin.read_bytes() == new_payload
     finally:
@@ -84,7 +84,7 @@ def test_f24_t1_version_flag_fetches_specific_tag(
             )
 
             paths = [path for _method, path in srv.requests]
-            assert "/repos/beautifulrem/tdl/releases/tags/v1.2.3" in paths
+            assert "/repos/beautifulrem/tdl-next/releases/tags/v1.2.3" in paths
             assert "/downloads/tdl_checksums.txt" in paths
             assert local_bin.read_bytes() == tagged_payload
     finally:
@@ -117,10 +117,10 @@ def test_f24_t1_force_flag_reinstalls_verified_release(
 
 
 def test_f24_t1_install_scripts_syntax_and_f24_contract() -> None:
-    """`scripts/install.{sh,ps1}` pass syntax checks, target `beautifulrem/tdl`, and verify SHA-256.
+    """`scripts/install.{sh,ps1}` pass syntax checks, target `beautifulrem/tdl-next`, and verify SHA-256.
 
     Note: `scripts/install.sh` and `scripts/install.ps1` remain on the Go baseline (`iyear/tdl`)
-    for F24 (`beautifulrem/tdl` + `tdl_checksums.txt` SHA-256).
+    for F24 (`beautifulrem/tdl-next` + `tdl_checksums.txt` SHA-256).
     """
     install_sh = _REPO_ROOT / "scripts" / "install.sh"
     install_ps1 = _REPO_ROOT / "scripts" / "install.ps1"

@@ -1,8 +1,6 @@
 from __future__ import annotations
 
 import os
-import shutil
-import subprocess
 from collections.abc import Iterator, Mapping
 from dataclasses import dataclass
 from pathlib import Path
@@ -83,52 +81,14 @@ def sandbox(tmp_path: Path) -> Sandbox:
 @pytest.fixture(scope="session")
 def tdl_target() -> str:
     target = os.environ.get("TDL_E2E_TARGET", "rust").strip().lower()
-    if target not in ("rust", "go"):
-        pytest.fail(f"Invalid TDL_E2E_TARGET={target!r}; expected 'rust' or 'go'")
+    if target != "rust":
+        pytest.fail(f"Invalid TDL_E2E_TARGET={target!r}; expected 'rust'")
     return target
 
 
 @pytest.fixture(scope="session")
-def tdl_go_bin(tmp_path_factory: pytest.TempPathFactory) -> Path:
-    explicit = os.environ.get("TDL_GO_BIN")
-    if explicit:
-        p = Path(explicit).expanduser().resolve()
-        if not (p.is_file() and os.access(p, os.X_OK)):
-            pytest.fail(f"TDL_GO_BIN={explicit!r} does not exist or is not executable")
-        return p
-
-    go_exe = shutil.which("go")
-    if not go_exe:
-        pytest.fail(
-            "TDL_GO_BIN is not set and 'go' was not found in PATH to build the Go baseline binary"
-        )
-
-    out_dir = tmp_path_factory.mktemp("tdl_go_bin")
-    bin_name = "tdl-go.exe" if os.name == "nt" else "tdl-go"
-    out_path = out_dir / bin_name
-    proc = subprocess.run(
-        [go_exe, "build", "-o", str(out_path), "."],
-        cwd=str(REPO_ROOT),
-        capture_output=True,
-        text=True,
-        timeout=180,
-        check=False,
-    )
-    if proc.returncode != 0:
-        pytest.fail(
-            f"Failed to build Go baseline binary (`go build -o {out_path} .`):\n"
-            f"stdout:\n{proc.stdout}\nstderr:\n{proc.stderr}"
-        )
-    return out_path
-
-
-@pytest.fixture(scope="session")
-def tdl_bin(
-    tdl_target: str, request: pytest.FixtureRequest
-) -> Path:
-    if tdl_target == "go":
-        return request.getfixturevalue("tdl_go_bin")
-
+def tdl_bin(tdl_target: str) -> Path:
+    del tdl_target
     explicit = os.environ.get("TDL_BIN")
     if explicit:
         p = Path(explicit).expanduser().resolve()
@@ -161,15 +121,6 @@ def runner(tdl_bin: Path, sandbox: Sandbox) -> Iterator[TdlRunner]:
         r.cleanup()
 
 
-@pytest.fixture
-def go_runner(tdl_go_bin: Path, sandbox: Sandbox) -> Iterator[TdlRunner]:
-    r = TdlRunner(tdl_go_bin, sandbox)
-    try:
-        yield r
-    finally:
-        r.cleanup()
-
-
 def pytest_configure(config: pytest.Config) -> None:
     config.stash[_BLOCKED_LIVE_KEY] = []
 
@@ -195,6 +146,7 @@ def pytest_terminal_summary(
     exitstatus: int,
     config: pytest.Config,
 ) -> None:
+    del exitstatus
     blocked = config.stash.get(_BLOCKED_LIVE_KEY, [])
     if blocked:
         terminalreporter.write_sep(

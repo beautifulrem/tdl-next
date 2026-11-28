@@ -3,7 +3,7 @@ use std::path::PathBuf;
 
 use clap::{ArgAction, Args, Parser, Subcommand, ValueEnum};
 
-/// TDL Next — Telegram transfer toolkit (`beautifulrem/tdl`).
+/// TDL Next — Telegram transfer toolkit (`beautifulrem/tdl-next`).
 #[derive(Debug, Parser)]
 #[command(
     name = "tdl",
@@ -193,7 +193,7 @@ pub enum Commands {
     /// Migrate legacy Go tdl storage (bolt, file, data.kv) into SQLite + SecretStore
     Migrate(MigrateArgs),
 
-    /// Check for and apply verified updates from beautifulrem/tdl (alias: upgrade)
+    /// Check for and apply verified updates from beautifulrem/tdl-next (alias: upgrade)
     #[command(alias = "upgrade")]
     Update(UpdateArgs),
 

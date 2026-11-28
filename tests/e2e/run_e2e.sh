@@ -7,8 +7,8 @@ VENV_DIR="$SCRIPT_DIR/.venv"
 STAMP_FILE="$VENV_DIR/.deps_stamp"
 
 export TDL_E2E_TARGET="${TDL_E2E_TARGET:-rust}"
-if [[ "$TDL_E2E_TARGET" != "rust" && "$TDL_E2E_TARGET" != "go" ]]; then
-    echo "Error: TDL_E2E_TARGET must be 'rust' or 'go' (got: '$TDL_E2E_TARGET')" >&2
+if [[ "$TDL_E2E_TARGET" != "rust" ]]; then
+    echo "Error: TDL_E2E_TARGET must be 'rust' (got: '$TDL_E2E_TARGET')" >&2
     exit 2
 fi
 

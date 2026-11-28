@@ -910,7 +910,7 @@ async fn update_check_and_apply_with_ed25519_tls_proxy_and_faults() {
     let payload_v9 = b"#!/bin/sh\necho upgraded-v9.9.9\n".to_vec();
     http_srv.set_binary_payload(payload_v9.clone()).await;
 
-    // 1. check_update targets beautifulrem/tdl, validates tags, and NEVER leaks GITHUB_TOKEN to TDL_UPDATE_BASE_URL
+    // 1. check_update targets beautifulrem/tdl-next, validates tags, and NEVER leaks GITHUB_TOKEN to TDL_UPDATE_BASE_URL
     let check = engine
         .check_update(
             UpdateOptions {
@@ -927,7 +927,7 @@ async fn update_check_and_apply_with_ed25519_tls_proxy_and_faults() {
     assert_eq!(check.latest_version, "v9.9.9");
     assert!(!http_srv.saw_authorization_header(), "GITHUB_TOKEN leaked!");
     let paths = http_srv.requested_paths().await;
-    assert!(paths.contains(&"/repos/beautifulrem/tdl/releases/latest".to_string()));
+    assert!(paths.contains(&"/repos/beautifulrem/tdl-next/releases/latest".to_string()));
 
     let tag_check = engine
         .check_update(
@@ -946,7 +946,7 @@ async fn update_check_and_apply_with_ed25519_tls_proxy_and_faults() {
         http_srv
             .requested_paths()
             .await
-            .contains(&"/repos/beautifulrem/tdl/releases/tags/v9.9.9".to_string())
+            .contains(&"/repos/beautifulrem/tdl-next/releases/tags/v9.9.9".to_string())
     );
 
     let bad_tag = engine

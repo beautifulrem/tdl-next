@@ -81,7 +81,6 @@ def _register_session_entry(
 
 def test_t4_s05_legacy_go_migrate_backup_recover_and_resumed_dl(
     tdl_bin: Path,
-    tdl_go_bin: Path,
     runner: TdlRunner,
     sandbox: Sandbox,
 ) -> None:
@@ -103,7 +102,7 @@ def test_t4_s05_legacy_go_migrate_backup_recover_and_resumed_dl(
         meta_file = {"file_ns": _register_session_entry(cluster, seed=53)}
 
         bolt_dir = write_bolt_kv(
-            sandbox.workdir / "go_bolt", meta_bolt, go_bin=tdl_go_bin
+            sandbox.workdir / "go_bolt", meta_bolt
         )
         assert (bolt_dir / "default").is_file()
         assert (bolt_dir / "work").is_file()

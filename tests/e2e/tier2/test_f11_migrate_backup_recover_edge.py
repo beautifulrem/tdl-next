@@ -163,7 +163,6 @@ def test_f11_t2_migrate_decline_confirmation_leaves_destination_unmodified(
     tdl_bin: Path,
     runner: TdlRunner,
     sandbox: Sandbox,
-    tdl_go_bin: Path,
     tdl_target: str,
 ) -> None:
     sess_existing = build_gotd_session_json(1, "127.0.0.1:10443", secrets.token_bytes(256))
@@ -172,7 +171,6 @@ def test_f11_t2_migrate_decline_confirmation_leaves_destination_unmodified(
     src_bolt = write_bolt_kv(
         sandbox.workdir / "src_bolt",
         {"overwrite_ns": {"app": b"desktop", "session": sess_new}},
-        go_bin=tdl_go_bin,
     )
 
     argv = [str(tdl_bin), "migrate", "--storage", f"type=bolt,path={src_bolt}"]

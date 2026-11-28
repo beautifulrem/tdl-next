@@ -253,8 +253,8 @@ async fn handle_http(req: Request<Incoming>, state: Arc<MockUpdateState>) -> Res
     let tag_name = state.tag_name.lock().await.clone();
     let payload = state.binary_payload.lock().await.clone();
 
-    if path == "/repos/beautifulrem/tdl/releases/latest"
-        || path == format!("/repos/beautifulrem/tdl/releases/tags/{tag_name}")
+    if path == "/repos/beautifulrem/tdl-next/releases/latest"
+        || path == format!("/repos/beautifulrem/tdl-next/releases/tags/{tag_name}")
     {
         let mut assets = Vec::new();
         for &(asset_name, _) in SUPPORTED_ASSETS {

@@ -159,7 +159,6 @@ def test_t3_migrate_bolt_and_file_kv_multi_ns_then_resumed_dl(
     tdl_bin: Path,
     runner: TdlRunner,
     sandbox: Sandbox,
-    tdl_go_bin: Path,
 ) -> None:
     """Migrate legacy Go `file` KV and multi-ns `bbolt` storage -> 0600 SQLite WAL -> `dl -n work`."""
     out_work = sandbox.workdir / "work_dl"
@@ -189,7 +188,6 @@ def test_t3_migrate_bolt_and_file_kv_multi_ns_then_resumed_dl(
                 "default": {"app": b"desktop", "session": sess_default},
                 "work": {"app": b"desktop", "session": sess_work},
             },
-            go_bin=tdl_go_bin,
         )
 
         env = headless_env(sandbox, cluster.dc_map_env())
