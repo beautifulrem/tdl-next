@@ -58,14 +58,22 @@ impl DcEndpointTable {
                 } else {
                     &mut table.cdn_v4
                 };
-                target.entry(opt.id).or_insert(opt.addr);
+                if opt.is_static {
+                    target.insert(opt.id, opt.addr);
+                } else {
+                    target.entry(opt.id).or_insert(opt.addr);
+                }
             } else if opt.media_only {
                 let target = if is_v6 {
                     &mut table.media_only_v6
                 } else {
                     &mut table.media_only_v4
                 };
-                target.entry(opt.id).or_insert(opt.addr);
+                if opt.is_static {
+                    target.insert(opt.id, opt.addr);
+                } else {
+                    target.entry(opt.id).or_insert(opt.addr);
+                }
             } else {
                 let target = if is_v6 {
                     &mut table.primary_v6

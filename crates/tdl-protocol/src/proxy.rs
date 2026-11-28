@@ -7,8 +7,8 @@ use rustls_pki_types::pem::PemObject as _;
 use rustls_pki_types::{CertificateDer, ServerName};
 use serde::{Deserialize, Serialize};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::net::{TcpListener, TcpStream};
-use tokio::task::JoinHandle;
+use tokio::net::{TcpListener, TcpStream, lookup_host};
+use tokio::task::{JoinHandle, JoinSet};
 use tokio_rustls::TlsConnector;
 use url::Url;
 
@@ -101,9 +101,12 @@ impl ProxyConfig {
         let username = if parsed.username().is_empty() {
             None
         } else {
-            Some(parsed.username().to_string())
+            Some(decode_percent_utf8(parsed.username())?)
         };
-        let password = parsed.password().map(ToString::to_string);
+        let password = match parsed.password() {
+            Some(raw_pw) => Some(decode_percent_utf8(raw_pw)?),
+            None => None,
+        };
 
         match parsed.scheme() {
             "socks5" | "socks5h" => {
@@ -235,14 +238,24 @@ impl LoopbackSocksBridge {
         let auth_pass = password.clone();
         let timeout_opt = connect_timeout.filter(|d| !d.is_zero());
         let task = tokio::spawn(async move {
-            while let Ok((inbound, _peer)) = listener.accept().await {
-                let cfg = Arc::clone(&shared_cfg);
-                let tls = tls_connector.clone();
-                let u = auth_user.clone();
-                let p = auth_pass.clone();
-                tokio::spawn(async move {
-                    let _ = handle_socks5_client(inbound, &cfg, tls, &u, &p, timeout_opt).await;
-                });
+            let mut tunnels = JoinSet::new();
+            loop {
+                tokio::select! {
+                    accept_res = listener.accept() => {
+                        let Ok((inbound, _peer)) = accept_res else {
+                            break;
+                        };
+                        while tunnels.try_join_next().is_some() {}
+                        let cfg = Arc::clone(&shared_cfg);
+                        let tls = tls_connector.clone();
+                        let u = auth_user.clone();
+                        let p = auth_pass.clone();
+                        tunnels.spawn(async move {
+                            let _ = handle_socks5_client(inbound, &cfg, tls, &u, &p, timeout_opt).await;
+                        });
+                    }
+                    Some(_) = tunnels.join_next(), if !tunnels.is_empty() => {}
+                }
             }
         });
 
@@ -313,6 +326,16 @@ fn build_tls_connector(config: &ProxyConfig) -> Result<Option<TlsConnector>, Pro
                 "custom_ca_pem contained no certificates".to_string(),
             ));
         }
+    }
+
+    if roots.is_empty() {
+        let err_detail = native
+            .errors
+            .first()
+            .map_or_else(|| "none".to_string(), ToString::to_string);
+        return Err(ProtocolError::ProxyError(format!(
+            "no trusted TLS root certificates available (native errors: {err_detail})"
+        )));
     }
 
     let tls_config = rustls::ClientConfig::builder_with_provider(Arc::new(
@@ -483,8 +506,18 @@ async fn read_socks5_connect_request(
                 .read_exact(&mut domain)
                 .await
                 .map_err(|e| ProtocolError::ProxyError(e.to_string()))?;
-            String::from_utf8(domain)
-                .map_err(|e| ProtocolError::ProxyError(format!("invalid domain: {e}")))?
+            let domain_str = String::from_utf8(domain)
+                .map_err(|e| ProtocolError::ProxyError(format!("invalid domain: {e}")))?;
+            if domain_str.is_empty()
+                || domain_str
+                    .bytes()
+                    .any(|b| b.is_ascii_control() || b == b' ')
+            {
+                return Err(ProtocolError::ProxyError(
+                    "invalid SOCKS5 target domain".to_string(),
+                ));
+            }
+            domain_str
         }
         _ => {
             let _ = client
@@ -534,23 +567,43 @@ async fn dial_upstream_inner(
             port,
             username,
             password,
-            ..
+            remote_dns,
         } => {
             let proxy_addr = format_authority(host, *port);
-            let stream = match (username.as_deref(), password.as_deref()) {
-                (Some(u), Some(p)) => tokio_socks::tcp::Socks5Stream::connect_with_password(
+            let resolved_target = if !*remote_dns && target_authority.parse::<SocketAddr>().is_err()
+            {
+                let addr = lookup_host(target_authority)
+                    .await
+                    .map_err(|e| {
+                        ProtocolError::ProxyError(format!(
+                            "local DNS lookup failed for '{target_authority}': {e}"
+                        ))
+                    })?
+                    .next()
+                    .ok_or_else(|| {
+                        ProtocolError::ProxyError(format!(
+                            "local DNS returned no addresses for '{target_authority}'"
+                        ))
+                    })?;
+                addr.to_string()
+            } else {
+                target_authority.to_string()
+            };
+            let stream = match username.as_deref() {
+                Some(u) => tokio_socks::tcp::Socks5Stream::connect_with_password(
                     proxy_addr.as_str(),
-                    target_authority,
+                    resolved_target.as_str(),
                     u,
-                    p,
+                    password.as_deref().unwrap_or(""),
                 )
                 .await
                 .map_err(|e| ProtocolError::ProxyError(format!("SOCKS5 connect failed: {e}")))?,
-                _ => tokio_socks::tcp::Socks5Stream::connect(proxy_addr.as_str(), target_authority)
-                    .await
-                    .map_err(|e| {
-                        ProtocolError::ProxyError(format!("SOCKS5 connect failed: {e}"))
-                    })?,
+                None => tokio_socks::tcp::Socks5Stream::connect(
+                    proxy_addr.as_str(),
+                    resolved_target.as_str(),
+                )
+                .await
+                .map_err(|e| ProtocolError::ProxyError(format!("SOCKS5 connect failed: {e}")))?,
             };
             Ok(Box::new(stream))
         }
@@ -672,6 +725,39 @@ where
     Ok(())
 }
 
+fn decode_percent_utf8(raw: &str) -> Result<String, ProtocolError> {
+    let bytes = raw.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' {
+            if i + 2 >= bytes.len() {
+                return Err(ProtocolError::ProxyError(
+                    "malformed percent-encoding in proxy credentials".to_string(),
+                ));
+            }
+            let hi = (bytes[i + 1] as char).to_digit(16).ok_or_else(|| {
+                ProtocolError::ProxyError(
+                    "invalid hex digit in proxy credential percent-encoding".to_string(),
+                )
+            })?;
+            let lo = (bytes[i + 2] as char).to_digit(16).ok_or_else(|| {
+                ProtocolError::ProxyError(
+                    "invalid hex digit in proxy credential percent-encoding".to_string(),
+                )
+            })?;
+            out.push(((hi << 4) | lo) as u8);
+            i += 3;
+        } else {
+            out.push(bytes[i]);
+            i += 1;
+        }
+    }
+    String::from_utf8(out).map_err(|e| {
+        ProtocolError::ProxyError(format!("proxy credentials are not valid UTF-8: {e}"))
+    })
+}
+
 fn format_authority(host: &str, port: u16) -> String {
     if host.contains(':') && !host.starts_with('[') {
         format!("[{host}]:{port}")
@@ -733,6 +819,30 @@ mod tests {
             }
         );
         assert!(ProxyConfig::from_url("ftp://127.0.0.1:21").is_err());
+
+        // Percent-encoded special characters in username & password must be decoded.
+        assert_eq!(
+            ProxyConfig::from_url("socks5://user%40corp:p%3Ass%23word%251@127.0.0.1:1080")
+                .expect("percent-encoded"),
+            ProxyConfig::Socks5 {
+                host: "127.0.0.1".into(),
+                port: 1080,
+                username: Some("user@corp".into()),
+                password: Some("p:ss#word%1".into()),
+                remote_dns: false,
+            }
+        );
+        // Username without `:password` preserves username and None password.
+        assert_eq!(
+            ProxyConfig::from_url("socks5h://token_only@127.0.0.1:1080").expect("user only"),
+            ProxyConfig::Socks5 {
+                host: "127.0.0.1".into(),
+                port: 1080,
+                username: Some("token_only".into()),
+                password: None,
+                remote_dns: true,
+            }
+        );
     }
 
     #[test]

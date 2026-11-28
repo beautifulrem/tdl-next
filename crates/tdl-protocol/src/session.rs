@@ -21,6 +21,16 @@ pub struct SnapshotDcOption {
     pub auth_key_hex: Option<String>,
 }
 
+impl Drop for SnapshotDcOption {
+    fn drop(&mut self) {
+        if let Some(s) = self.auth_key_hex.take() {
+            let mut bytes = s.into_bytes();
+            bytes.fill(0);
+            std::hint::black_box(bytes.as_mut_slice());
+        }
+    }
+}
+
 /// Serializable channel update state inside [`SessionSnapshot`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SnapshotChannelState {
@@ -76,6 +86,21 @@ impl fmt::Debug for TdlSessionInner {
             .field("home_dc", &self.data.home_dc)
             .field("dc_options_count", &self.data.dc_options.len())
             .finish()
+    }
+}
+
+impl Drop for TdlSessionInner {
+    fn drop(&mut self) {
+        for key in self.media_only_auth_keys.values_mut() {
+            key.fill(0);
+            std::hint::black_box(key.as_mut_slice());
+        }
+        for dc in self.data.dc_options.values_mut() {
+            if let Some(ref mut key) = dc.auth_key {
+                key.fill(0);
+                std::hint::black_box(key.as_mut_slice());
+            }
+        }
     }
 }
 
@@ -165,19 +190,21 @@ impl TdlSession {
         let mut media_only_v4 = HashMap::new();
         let mut media_only_v6 = HashMap::new();
         for (dc_id, addr) in snapshot.media_only_endpoints {
+            let real_dc = dc_id.saturating_abs();
             if addr.is_ipv6() {
-                media_only_v6.insert(dc_id, addr);
+                media_only_v6.insert(real_dc, addr);
             } else {
-                media_only_v4.insert(dc_id, addr);
+                media_only_v4.insert(real_dc, addr);
             }
         }
         let mut cdn_v4 = HashMap::new();
         let mut cdn_v6 = HashMap::new();
         for (dc_id, addr) in snapshot.cdn_endpoints {
+            let real_dc = dc_id.saturating_abs();
             if addr.is_ipv6() {
-                cdn_v6.insert(dc_id, addr);
+                cdn_v6.insert(real_dc, addr);
             } else {
-                cdn_v4.insert(dc_id, addr);
+                cdn_v4.insert(real_dc, addr);
             }
         }
 
@@ -265,9 +292,21 @@ impl TdlSession {
             .collect();
 
         let mut media_only_endpoints = guard.media_only_v4.clone();
-        media_only_endpoints.extend(guard.media_only_v6.clone());
+        for (&dc_id, &v6_addr) in &guard.media_only_v6 {
+            if media_only_endpoints.contains_key(&dc_id) {
+                media_only_endpoints.insert(-dc_id.saturating_abs(), v6_addr);
+            } else {
+                media_only_endpoints.insert(dc_id, v6_addr);
+            }
+        }
         let mut cdn_endpoints = guard.cdn_v4.clone();
-        cdn_endpoints.extend(guard.cdn_v6.clone());
+        for (&dc_id, &v6_addr) in &guard.cdn_v6 {
+            if cdn_endpoints.contains_key(&dc_id) {
+                cdn_endpoints.insert(-dc_id.saturating_abs(), v6_addr);
+            } else {
+                cdn_endpoints.insert(dc_id, v6_addr);
+            }
+        }
 
         SessionSnapshot {
             home_dc: guard.data.home_dc,
@@ -571,16 +610,26 @@ impl TdlSession {
                 continue;
             }
             if opt.cdn {
-                if opt.addr.is_ipv6() {
-                    guard.cdn_v6.insert(opt.id, opt.addr);
+                let target = if opt.addr.is_ipv6() {
+                    &mut guard.cdn_v6
                 } else {
-                    guard.cdn_v4.insert(opt.id, opt.addr);
+                    &mut guard.cdn_v4
+                };
+                if opt.is_static {
+                    target.insert(opt.id, opt.addr);
+                } else {
+                    target.entry(opt.id).or_insert(opt.addr);
                 }
             } else if opt.media_only {
-                if opt.addr.is_ipv6() {
-                    guard.media_only_v6.insert(opt.id, opt.addr);
+                let target = if opt.addr.is_ipv6() {
+                    &mut guard.media_only_v6
                 } else {
-                    guard.media_only_v4.insert(opt.id, opt.addr);
+                    &mut guard.media_only_v4
+                };
+                if opt.is_static {
+                    target.insert(opt.id, opt.addr);
+                } else {
+                    target.entry(opt.id).or_insert(opt.addr);
                 }
             } else if !guard.endpoint_overrides.contains_key(&opt.id) {
                 let entry = guard
@@ -946,6 +995,28 @@ mod tests {
         assert_eq!(restored.auth_key(2), Some(key));
         let table = restored.dc_endpoint_table();
         assert_eq!(table.preferred_media_addr(2, false), Some((media, true)));
+
+        // Dual-stack v4 + v6 media_only and cdn endpoints both survive snapshot roundtrip.
+        let media_v6: SocketAddr = "[2001:db8::2]:443".parse().expect("media v6");
+        let cdn_v4: SocketAddr = "127.0.0.1:10203".parse().expect("cdn v4");
+        let cdn_v6: SocketAddr = "[2001:db8::203]:443".parse().expect("cdn v6");
+        session.set_dc_endpoint(2, media_v6, None, true, false);
+        session.set_dc_endpoint(203, cdn_v4, None, false, true);
+        session.set_dc_endpoint(203, cdn_v6, None, false, true);
+
+        let dual_snap = session.export_snapshot();
+        let dual_restored = TdlSession::from_snapshot(dual_snap);
+        let dual_table = dual_restored.dc_endpoint_table();
+        assert_eq!(
+            dual_table.preferred_media_addr(2, false),
+            Some((media, true))
+        );
+        assert_eq!(
+            dual_table.preferred_media_addr(2, true),
+            Some((media_v6, true))
+        );
+        assert_eq!(dual_table.cdn_addr(203, false), Some(cdn_v4));
+        assert_eq!(dual_table.cdn_addr(203, true), Some(cdn_v6));
     }
 
     #[tokio::test]
