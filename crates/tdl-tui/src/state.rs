@@ -1,4 +1,5 @@
 use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::fmt;
 use std::path::PathBuf;
 
 use ratatui::layout::Rect;
@@ -12,6 +13,7 @@ use tdl_protocol::{
     CodeToken, DialogSummary, FileLocation, ForumTopicSummary, MessageSummary, PeerRefData,
 };
 use tdl_storage::{NamespaceRecord, TransferHistoryEntry};
+use zeroize::Zeroizing;
 
 use crate::config::{TuiConfig, TuiView};
 use crate::text::sanitize_single_line;
@@ -31,18 +33,18 @@ pub enum ChatsPaneFocus {
 }
 
 /// Interactive authentication modal state for the `Accounts` view.
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub enum AuthModal {
     PhoneInput {
         phone: String,
     },
     CodeInput {
         token: CodeToken,
-        code: String,
+        code: Zeroizing<String>,
     },
     PasswordInput {
         challenge: TwoFactorChallenge,
-        password: String,
+        password: Zeroizing<String>,
     },
     QrLogin {
         login_url: String,
@@ -51,11 +53,55 @@ pub enum AuthModal {
     },
     TdataImport {
         path: String,
-        passcode: String,
+        passcode: Zeroizing<String>,
         editing_passcode: bool,
         inspection: Option<TdataInspection>,
         selected_account: usize,
     },
+}
+
+impl fmt::Debug for AuthModal {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::PhoneInput { phone } => {
+                f.debug_struct("PhoneInput").field("phone", phone).finish()
+            }
+            Self::CodeInput { token, .. } => f
+                .debug_struct("CodeInput")
+                .field("token", token)
+                .field("code", &"[REDACTED]")
+                .finish(),
+            Self::PasswordInput { challenge, .. } => f
+                .debug_struct("PasswordInput")
+                .field("challenge", challenge)
+                .field("password", &"[REDACTED]")
+                .finish(),
+            Self::QrLogin {
+                login_url,
+                expires_unix,
+                status,
+            } => f
+                .debug_struct("QrLogin")
+                .field("login_url", login_url)
+                .field("expires_unix", expires_unix)
+                .field("status", status)
+                .finish(),
+            Self::TdataImport {
+                path,
+                editing_passcode,
+                inspection,
+                selected_account,
+                ..
+            } => f
+                .debug_struct("TdataImport")
+                .field("path", path)
+                .field("passcode", &"[REDACTED]")
+                .field("editing_passcode", editing_passcode)
+                .field("inspection", inspection)
+                .field("selected_account", selected_account)
+                .finish(),
+        }
+    }
 }
 
 /// Cached dialog entry with lazy-loaded forum topics and message history.
@@ -117,7 +163,7 @@ pub struct RenderHitboxes {
 }
 
 /// Commands emitted synchronously by [`TuiApp`] for asynchronous execution by the worker.
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub enum UiCommand {
     Quit,
     RefreshAll,
@@ -140,24 +186,84 @@ pub enum UiCommand {
     },
     LoginCodeComplete {
         token: CodeToken,
-        code: String,
+        code: Zeroizing<String>,
     },
     LoginPassword {
         challenge: TwoFactorChallenge,
-        password: Vec<u8>,
+        password: Zeroizing<Vec<u8>>,
     },
     LoginQrStart,
     LoginQrStep,
     InspectTdata {
         path: Option<PathBuf>,
-        passcode: Vec<u8>,
+        passcode: Zeroizing<Vec<u8>>,
     },
     ImportTdata {
         path: Option<PathBuf>,
-        passcode: Vec<u8>,
+        passcode: Zeroizing<Vec<u8>>,
         account_index: Option<u32>,
     },
     Logout(Option<Namespace>),
+}
+
+impl fmt::Debug for UiCommand {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Quit => f.write_str("Quit"),
+            Self::RefreshAll => f.write_str("RefreshAll"),
+            Self::PauseTask(id) => f.debug_tuple("PauseTask").field(id).finish(),
+            Self::ResumeTask(id) => f.debug_tuple("ResumeTask").field(id).finish(),
+            Self::CancelTask(id) => f.debug_tuple("CancelTask").field(id).finish(),
+            Self::LoadDialogs => f.write_str("LoadDialogs"),
+            Self::LoadChatMedia { peer, is_forum } => f
+                .debug_struct("LoadChatMedia")
+                .field("peer", peer)
+                .field("is_forum", is_forum)
+                .finish(),
+            Self::StartMediaDownload {
+                peer_title,
+                message,
+            } => f
+                .debug_struct("StartMediaDownload")
+                .field("peer_title", peer_title)
+                .field("message", message)
+                .finish(),
+            Self::RefreshNetworkDiagnostics => f.write_str("RefreshNetworkDiagnostics"),
+            Self::SwitchNamespace(ns) => f.debug_tuple("SwitchNamespace").field(ns).finish(),
+            Self::LoginCodeStart { phone } => f
+                .debug_struct("LoginCodeStart")
+                .field("phone", phone)
+                .finish(),
+            Self::LoginCodeComplete { token, .. } => f
+                .debug_struct("LoginCodeComplete")
+                .field("token", token)
+                .field("code", &"[REDACTED]")
+                .finish(),
+            Self::LoginPassword { challenge, .. } => f
+                .debug_struct("LoginPassword")
+                .field("challenge", challenge)
+                .field("password", &"[REDACTED]")
+                .finish(),
+            Self::LoginQrStart => f.write_str("LoginQrStart"),
+            Self::LoginQrStep => f.write_str("LoginQrStep"),
+            Self::InspectTdata { path, .. } => f
+                .debug_struct("InspectTdata")
+                .field("path", path)
+                .field("passcode", &"[REDACTED]")
+                .finish(),
+            Self::ImportTdata {
+                path,
+                account_index,
+                ..
+            } => f
+                .debug_struct("ImportTdata")
+                .field("path", path)
+                .field("passcode", &"[REDACTED]")
+                .field("account_index", account_index)
+                .finish(),
+            Self::Logout(ns) => f.debug_tuple("Logout").field(ns).finish(),
+        }
+    }
 }
 
 /// Updates delivered asynchronously from the background worker to [`TuiApp`].
@@ -626,7 +732,7 @@ impl TuiApp {
             WorkerUpdate::AuthCodeSent(token) => {
                 self.auth_modal = Some(AuthModal::CodeInput {
                     token,
-                    code: String::new(),
+                    code: Zeroizing::new(String::new()),
                 });
                 self.status = Some(StatusBanner {
                     is_error: false,
@@ -636,7 +742,7 @@ impl TuiApp {
             WorkerUpdate::AuthPasswordRequired(challenge) => {
                 self.auth_modal = Some(AuthModal::PasswordInput {
                     challenge,
-                    password: String::new(),
+                    password: Zeroizing::new(String::new()),
                 });
                 self.status = Some(StatusBanner {
                     is_error: false,
@@ -658,7 +764,7 @@ impl TuiApp {
                 QrStepOutcome::PasswordRequired(challenge) => {
                     self.auth_modal = Some(AuthModal::PasswordInput {
                         challenge,
-                        password: String::new(),
+                        password: Zeroizing::new(String::new()),
                     });
                 }
                 QrStepOutcome::Success(info) => {

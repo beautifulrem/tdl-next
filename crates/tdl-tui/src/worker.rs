@@ -572,7 +572,8 @@ async fn run_worker_loop(
                         passcode,
                         account_index,
                     } => {
-                        let pass_str = String::from_utf8_lossy(&passcode).into_owned();
+                        let pass_str =
+                            zeroize::Zeroizing::new(String::from_utf8_lossy(&passcode).into_owned());
                         let import_res = if let Some(dir) = path.as_deref()
                             && let Some(idx) = account_index
                         {
@@ -587,7 +588,7 @@ async fn run_worker_loop(
                         } else {
                             let opts = TdataImportOptions {
                                 desktop_path: path,
-                                passcode: pass_str.into(),
+                                passcode: pass_str,
                                 account_index,
                                 user_id: None,
                                 logout_desktop: false,

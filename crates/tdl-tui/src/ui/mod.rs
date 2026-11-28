@@ -272,7 +272,7 @@ fn render_auth_modal(frame: &mut Frame<'_>, app: &TuiApp, area: Rect) {
             "Enter Login Code",
             vec![
                 format!("Code sent to {}", sanitize_single_line(&token.phone)),
-                format!("> {code}_"),
+                format!("> {}_", code.as_str()),
                 "Enter: Sign in   Esc: Cancel".to_string(),
             ],
         ),

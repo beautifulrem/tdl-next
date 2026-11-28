@@ -18,6 +18,7 @@ ratatui.workspace = true
 crossterm.workspace = true
 tokio = { workspace = true, features = ["signal"] }
 thiserror.workspace = true
+zeroize.workspace = true
 
 [dev-dependencies]
 tdl-testkit.workspace = true

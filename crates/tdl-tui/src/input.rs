@@ -4,6 +4,7 @@ use crossterm::event::{
     KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseButton, MouseEvent, MouseEventKind,
 };
 use ratatui::layout::Rect;
+use zeroize::Zeroizing;
 
 use crate::config::TuiView;
 use crate::state::{AuthModal, ChatsPaneFocus, StatusBanner, TuiApp, UiCommand};
@@ -153,7 +154,7 @@ impl TuiApp {
             KeyCode::Char('i') if self.active_view == TuiView::Accounts => {
                 self.auth_modal = Some(AuthModal::TdataImport {
                     path: String::new(),
-                    passcode: String::new(),
+                    passcode: Zeroizing::new(String::new()),
                     editing_passcode: false,
                     inspection: None,
                     selected_account: 0,
@@ -324,7 +325,7 @@ impl TuiApp {
                     None
                 }
                 KeyCode::Enter => {
-                    let code_val = code.trim().to_string();
+                    let code_val = Zeroizing::new(code.trim().to_string());
                     if code_val.is_empty() {
                         return None;
                     }
@@ -349,7 +350,7 @@ impl TuiApp {
                 }
                 KeyCode::Enter => Some(UiCommand::LoginPassword {
                     challenge: challenge.clone(),
-                    password: password.as_bytes().to_vec(),
+                    password: Zeroizing::new(password.as_bytes().to_vec()),
                 }),
                 KeyCode::Char(ch) if !key.modifiers.contains(KeyModifiers::CONTROL) => {
                     password.push(ch);
@@ -376,7 +377,7 @@ impl TuiApp {
                     let p = (!path.trim().is_empty()).then(|| PathBuf::from(path.trim()));
                     Some(UiCommand::InspectTdata {
                         path: p,
-                        passcode: passcode.as_bytes().to_vec(),
+                        passcode: Zeroizing::new(passcode.as_bytes().to_vec()),
                     })
                 }
                 KeyCode::Down if inspection.is_some() => {
@@ -407,7 +408,7 @@ impl TuiApp {
                         .map(|a| a.index);
                     Some(UiCommand::ImportTdata {
                         path: p,
-                        passcode: passcode.as_bytes().to_vec(),
+                        passcode: Zeroizing::new(passcode.as_bytes().to_vec()),
                         account_index: acc_idx,
                     })
                 }
@@ -449,7 +450,7 @@ mod tests {
         );
         app.auth_modal = Some(AuthModal::TdataImport {
             path: String::new(),
-            passcode: String::new(),
+            passcode: Zeroizing::new(String::new()),
             editing_passcode: false,
             inspection: Some(TdataInspection {
                 tdata_dir: PathBuf::from("/tmp/tdata"),
@@ -486,10 +487,34 @@ mod tests {
                 ..
             } => {
                 assert_eq!(path, "jk");
-                assert_eq!(passcode, "j");
+                assert_eq!(passcode.as_str(), "j");
                 assert_eq!(*selected_account, 0);
             }
             other => panic!("unexpected modal: {other:?}"),
         }
+    }
+
+    #[test]
+    fn auth_modal_and_ui_command_debug_redact_secrets() {
+        let modal = AuthModal::TdataImport {
+            path: "/tmp/tdata".to_string(),
+            passcode: Zeroizing::new("super-secret-passcode".to_string()),
+            editing_passcode: true,
+            inspection: None,
+            selected_account: 0,
+        };
+        let modal_dbg = format!("{modal:?}");
+        assert!(!modal_dbg.contains("super-secret-passcode"));
+        assert!(modal_dbg.contains("[REDACTED]"));
+
+        let cmd = UiCommand::ImportTdata {
+            path: Some(PathBuf::from("/tmp/tdata")),
+            passcode: Zeroizing::new(b"super-secret-passcode".to_vec()),
+            account_index: Some(0),
+        };
+        let cmd_dbg = format!("{cmd:?}");
+        assert!(!cmd_dbg.contains("super-secret-passcode"));
+        assert!(!cmd_dbg.contains("115, 117, 112"));
+        assert!(cmd_dbg.contains("[REDACTED]"));
     }
 }
