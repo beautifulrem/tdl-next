@@ -20,6 +20,7 @@ pub mod scheduler;
 pub mod serve_stream;
 pub mod services;
 pub mod takeout;
+pub(crate) mod transfer_lock;
 
 pub use adaptive::AdaptiveConcurrencyController;
 pub use cancel::CancelToken;

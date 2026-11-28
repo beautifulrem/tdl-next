@@ -1,13 +1,14 @@
+mod rewrite;
+mod sources;
+
 use std::collections::{BTreeMap, HashSet};
-use std::fs::File;
-use std::io::BufReader;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::Arc;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use tdl_core::{
-    CompiledTemplate, ExportStreamParser, FileTemplateContext, LinkTarget, MediaDescriptor,
-    MessageSourceInput, Namespace, SafePath, TemplateRenderer, TransferId, parse_message_source,
+    CompiledTemplate, FileTemplateContext, MediaDescriptor, Namespace, SafePath, TemplateRenderer,
+    TransferId,
 };
 use tdl_protocol::{MessageSummary, PeerIdKind, PeerRefData};
 use tokio::task::JoinSet;
@@ -19,12 +20,12 @@ use crate::events::{EngineEvent, NoticeLevel};
 use crate::scheduler::{KernelDownloadRequest, KernelDownloadResult};
 use crate::serve_stream::{ServeAllowlist, ServeMediaEntry};
 use crate::services::{
-    deterministic_transfer_id, expand_grouped_messages, matches_ext_filters, media_display_name,
-    normalize_ext_filters, peer_kind_tag, retry_on_flood,
+    expand_grouped_messages, matches_ext_filters, media_display_name, normalize_ext_filters,
+    retry_on_flood,
 };
 use crate::takeout::TakeoutLease;
-
-use super::mime;
+use rewrite::{compute_dl_task_id, matches_existing_post_rewrite, maybe_rewrite_ext};
+use sources::{DialogSourceSpec, collect_download_sources};
 
 /// Headless options for `EngineHandle::submit_download`.
 #[derive(Debug, Clone)]
@@ -92,12 +93,6 @@ struct PlannedItem {
     final_safe: SafePath,
     task_id: TransferId,
     restart: bool,
-}
-
-#[derive(Debug, Clone)]
-struct DialogSourceSpec {
-    peer: PeerRefData,
-    items: Vec<(i32, bool)>, // (msg_id, single_flag)
 }
 
 pub(crate) async fn submit_download(
@@ -208,7 +203,6 @@ async fn execute_download_plan(
             return Err(EngineError::Canceled);
         }
 
-        // Preserve single flag per message ID; sort deterministically asc or desc.
         let mut single_by_id: BTreeMap<i32, bool> = BTreeMap::new();
         for (id, single) in spec.items {
             single_by_id
@@ -487,8 +481,6 @@ async fn execute_download_plan(
                             ) {
                                 Ok(new_dest) => dl_res.destination = new_dest,
                                 Err(err) => {
-                                    // Remove orphaned pre-rewrite file so it cannot poison subsequent
-                                    // --rewrite-ext --skip-same --overwrite runs.
                                     if let Ok(meta) = std::fs::symlink_metadata(&dl_res.destination)
                                         && !meta.file_type().is_symlink()
                                         && meta.is_file()
@@ -665,267 +657,4 @@ pub(crate) async fn prepare_serve_stream(
         let _ = lease.finish(true).await;
     }
     Ok((session.allowlist, session.entries))
-}
-
-type GroupedDialogSources = BTreeMap<(i64, u8), (PeerRefData, Vec<(i32, bool)>)>;
-
-async fn collect_download_sources(
-    engine: &EngineHandle,
-    sources: &[String],
-    cancel: &CancelToken,
-) -> Result<Vec<DialogSourceSpec>, EngineError> {
-    let mut grouped: GroupedDialogSources = BTreeMap::new();
-
-    for raw in sources {
-        if cancel.is_cancelled() {
-            return Err(EngineError::Canceled);
-        }
-        match parse_message_source(raw)? {
-            MessageSourceInput::Link(link) => {
-                let mut peer = retry_on_flood(engine, cancel, || {
-                    engine.backend().resolve_peer(&link.target)
-                })
-                .await?;
-                let msg_id = if let Some(comment_id) = link.comment_id {
-                    peer =
-                        retry_on_flood(engine, cancel, || engine.backend().get_linked_chat(&peer))
-                            .await?
-                            .ok_or_else(|| {
-                                EngineError::NotFound(
-                                    "channel has no linked discussion group".to_string(),
-                                )
-                            })?;
-                    comment_id
-                } else {
-                    link.message_id
-                };
-                let key = (peer.id, peer_kind_tag(peer.kind));
-                grouped
-                    .entry(key)
-                    .or_insert_with(|| (peer, Vec::new()))
-                    .1
-                    .push((msg_id, link.single));
-            }
-            MessageSourceInput::ExportFile(path) => {
-                let p_str = path.display().to_string();
-                let meta = std::fs::symlink_metadata(&path)
-                    .map_err(|e| EngineError::from_io_with_path(&p_str, e))?;
-                if meta.file_type().is_symlink() || !meta.is_file() {
-                    return Err(EngineError::UnsafePath(format!(
-                        "export file '{}' must be a regular non-symlink file",
-                        path.display()
-                    )));
-                }
-                let file =
-                    File::open(&path).map_err(|e| EngineError::from_io_with_path(&p_str, e))?;
-                let (chat_id, ids) =
-                    ExportStreamParser::collect_message_ids(BufReader::new(file), true)?;
-                if ids.is_empty() {
-                    continue;
-                }
-                let channel_target = LinkTarget::ChannelId(chat_id);
-                let peer = match retry_on_flood(engine, cancel, || {
-                    engine.backend().resolve_peer(&channel_target)
-                })
-                .await
-                {
-                    Ok(p) => p,
-                    Err(EngineError::NotFound(_) | EngineError::PermissionDenied(_)) => {
-                        let numeric_target = LinkTarget::NumericId(chat_id);
-                        retry_on_flood(engine, cancel, || {
-                            engine.backend().resolve_peer(&numeric_target)
-                        })
-                        .await?
-                    }
-                    Err(err) => return Err(err),
-                };
-                let key = (peer.id, peer_kind_tag(peer.kind));
-                let entry = grouped.entry(key).or_insert_with(|| (peer, Vec::new()));
-                for id in ids {
-                    entry.1.push((id, false));
-                }
-            }
-            MessageSourceInput::Peer(p) => {
-                return Err(EngineError::InvalidInput(format!(
-                    "bare peer '@{p}' without a message ID cannot be downloaded directly"
-                )));
-            }
-        }
-    }
-
-    Ok(grouped
-        .into_values()
-        .map(|(peer, items)| DialogSourceSpec { peer, items })
-        .collect())
-}
-
-fn compute_dl_task_id(
-    ns: &Namespace,
-    peer: &PeerRefData,
-    msg_id: i32,
-    abs_path: &Path,
-) -> TransferId {
-    let seed = format!(
-        "dl|{}|{}|{}|{}|{}",
-        ns.as_str(),
-        peer_kind_tag(peer.kind),
-        peer.id,
-        msg_id,
-        abs_path.display()
-    );
-    deterministic_transfer_id(seed.as_bytes())
-}
-
-fn matches_existing_post_rewrite(
-    final_safe: &SafePath,
-    mime_hint: Option<&str>,
-    expected_size: Option<u64>,
-    rewrite_ext: bool,
-) -> Result<bool, EngineError> {
-    let exact_path = final_safe.as_path();
-    if !rewrite_ext {
-        return Ok(file_matches_size(exact_path, expected_size));
-    }
-
-    let Some(file_name) = exact_path.file_name().and_then(|s| s.to_str()) else {
-        return Ok(file_matches_size(exact_path, expected_size));
-    };
-    let stem = Path::new(file_name)
-        .file_stem()
-        .and_then(|s| s.to_str())
-        .unwrap_or(file_name);
-
-    let Some(parent) = exact_path.parent() else {
-        return Ok(file_matches_size(exact_path, expected_size));
-    };
-    if !parent.exists() {
-        return Ok(false);
-    }
-
-    // 1. Check predicted extension from reported MIME type first.
-    // If the predicted rewritten target already exists on disk, its size is authoritative
-    // so an orphaned/stale `exact_path` cannot falsely skip --skip-same --overwrite.
-    if let Some(m) = mime_hint {
-        let pred_ext = mime::ext_for_mime(m);
-        if !pred_ext.is_empty() {
-            let candidate = parent.join(format!("{stem}{pred_ext}"));
-            if candidate != exact_path && std::fs::symlink_metadata(&candidate).is_ok() {
-                return Ok(file_matches_size(&candidate, expected_size));
-            }
-        }
-    }
-
-    if file_matches_size(exact_path, expected_size) {
-        return Ok(true);
-    }
-
-    // 2. Scan sibling `<stem>.*` regular files (skipping `.part` / `.tmp`) for exact size match
-    let Ok(entries) = std::fs::read_dir(parent) else {
-        return Ok(false);
-    };
-    let prefix = format!("{stem}.");
-    for entry in entries.flatten() {
-        let p = entry.path();
-        let Some(name) = p.file_name().and_then(|s| s.to_str()) else {
-            continue;
-        };
-        if name.ends_with(".part") || name.ends_with(".tmp") {
-            continue;
-        }
-        if (name == stem || name.starts_with(&prefix)) && file_matches_size(&p, expected_size) {
-            return Ok(true);
-        }
-    }
-
-    Ok(false)
-}
-
-fn file_matches_size(path: &Path, expected_size: Option<u64>) -> bool {
-    let Ok(meta) = std::fs::symlink_metadata(path) else {
-        return false;
-    };
-    if meta.file_type().is_symlink() || !meta.is_file() {
-        return false;
-    }
-    match expected_size {
-        Some(expected) => meta.len() == expected,
-        None => true,
-    }
-}
-
-fn maybe_rewrite_ext(
-    base_dir: &Path,
-    final_safe: &SafePath,
-    downloaded_path: &Path,
-    overwrite: bool,
-    mtime_unix: Option<i32>,
-) -> Result<PathBuf, EngineError> {
-    let prefix = mime::sniff_file_prefix(downloaded_path)?;
-    let hint_name = downloaded_path.file_name().and_then(|s| s.to_str());
-    let (_mime, detected_ext) = mime::detect_mime_and_ext(&prefix, hint_name);
-    if detected_ext.is_empty() {
-        return Ok(downloaded_path.to_path_buf());
-    }
-
-    let current_ext = downloaded_path
-        .extension()
-        .and_then(|s| s.to_str())
-        .map(|e| format!(".{}", e.to_ascii_lowercase()))
-        .unwrap_or_default();
-    if current_ext == detected_ext {
-        return Ok(downloaded_path.to_path_buf());
-    }
-
-    let rel = final_safe.relative_path();
-    let old_name = rel
-        .file_name()
-        .and_then(|s| s.to_str())
-        .ok_or_else(|| EngineError::UnsafePath("invalid destination file name".into()))?;
-    let stem = Path::new(old_name)
-        .file_stem()
-        .and_then(|s| s.to_str())
-        .unwrap_or(old_name);
-    let new_name = format!("{stem}{detected_ext}");
-    let new_rel = match rel.parent() {
-        Some(p) if !p.as_os_str().is_empty() => p.join(&new_name),
-        _ => PathBuf::from(&new_name),
-    };
-
-    let target_safe = SafePath::resolve_contained(base_dir, &new_rel)?;
-    target_safe.reverify()?;
-    final_safe.reverify()?;
-
-    let target_p = target_safe.as_path();
-    if target_p == downloaded_path {
-        return Ok(downloaded_path.to_path_buf());
-    }
-    if !overwrite {
-        match std::fs::symlink_metadata(target_p) {
-            Ok(_) => {
-                return Err(EngineError::InvalidInput(format!(
-                    "rewrite-ext target '{}' already exists and overwrite is disabled",
-                    target_p.display()
-                )));
-            }
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-            Err(e) => {
-                return Err(EngineError::from_io_with_path(
-                    target_p.display().to_string(),
-                    e,
-                ));
-            }
-        }
-    }
-
-    std::fs::rename(downloaded_path, target_p)
-        .map_err(|e| EngineError::from_io_with_path(target_p.display().to_string(), e))?;
-
-    if let Some(ts) = mtime_unix
-        && ts >= 0
-        && let Ok(f) = std::fs::OpenOptions::new().write(true).open(target_p)
-    {
-        let _ = f.set_modified(UNIX_EPOCH + Duration::from_secs(ts as u64));
-    }
-
-    Ok(target_p.to_path_buf())
 }

@@ -1,0 +1,400 @@
+mod archive;
+mod client;
+mod verify;
+
+pub use archive::{extract_binary_from_targz, extract_binary_from_zip};
+pub use verify::{
+    UpdatePublicKey, VersionCompare, asset_name_for, compare_update_versions, parse_checksums_txt,
+};
+
+use std::io::Seek;
+use std::path::PathBuf;
+
+use serde::{Deserialize, Serialize};
+use tempfile::NamedTempFile;
+
+use crate::cancel::CancelToken;
+use crate::engine::EngineHandle;
+use crate::error::EngineError;
+use archive::{resolve_and_preflight_executable, swap_executable_atomically};
+use client::{
+    build_release_list_url, build_release_url, build_update_http_client, download_bounded_bytes,
+    fetch_release_metadata, has_custom_update_base, parse_and_validate_asset_url,
+    stream_download_and_hash,
+};
+use verify::{constant_time_eq_ascii, verify_release_signature};
+
+pub const UPDATE_REPO_OWNER: &str = "beautifulrem";
+pub const UPDATE_REPO_NAME: &str = "tdl-next";
+pub const DEFAULT_UPDATE_BASE_URL: &str = "https://api.github.com";
+pub const CHECKSUM_ASSET_NAME: &str = "tdl_checksums.txt";
+pub const SIG_ASSET_NAME: &str = "tdl_checksums.txt.sig";
+pub const ASC_ASSET_NAME: &str = "tdl_checksums.txt.asc";
+
+pub(super) const MAX_RELEASE_JSON_BYTES: usize = 2 * 1024 * 1024;
+const MAX_CHECKSUM_BYTES: usize = 1024 * 1024;
+pub(super) const MAX_SIG_BYTES: usize = 16 * 1024;
+const MAX_ARCHIVE_BYTES: u64 = 256 * 1024 * 1024;
+pub(super) const MAX_BINARY_BYTES: u64 = 256 * 1024 * 1024;
+
+/// Options controlling `check_update` and `apply_update`.
+#[derive(Clone, Default)]
+pub struct UpdateOptions {
+    pub target_version: Option<String>,
+    pub force: bool,
+    pub current_version: Option<String>,
+    pub base_url: Option<String>,
+    pub target_executable: Option<PathBuf>,
+    pub signing_public_key: Option<UpdatePublicKey>,
+    pub require_signature: bool,
+    pub github_token: Option<String>,
+}
+
+impl std::fmt::Debug for UpdateOptions {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("UpdateOptions")
+            .field("target_version", &self.target_version)
+            .field("force", &self.force)
+            .field("current_version", &self.current_version)
+            .field("base_url", &self.base_url)
+            .field("target_executable", &self.target_executable)
+            .field("has_signing_key", &self.signing_public_key.is_some())
+            .field("require_signature", &self.require_signature)
+            .field("has_github_token", &self.github_token.is_some())
+            .finish()
+    }
+}
+
+/// Result of checking GitHub Releases for a newer `beautifulrem/tdl-next` build.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UpdateCheckResult {
+    pub current_version: String,
+    pub latest_version: String,
+    pub asset_name: String,
+    pub asset_url: String,
+    pub checksum_url: String,
+    pub signature_url: Option<String>,
+    pub update_available: bool,
+    pub forced: bool,
+}
+
+/// Result of applying a verified self-update binary swap.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UpdateApplyResult {
+    pub check: UpdateCheckResult,
+    pub updated: bool,
+    pub binary_path: PathBuf,
+    pub sha256_hex: String,
+    pub signature_verified: bool,
+}
+
+#[derive(Debug, Deserialize)]
+pub(super) struct GithubRelease {
+    pub(super) tag_name: String,
+    #[serde(default)]
+    pub(super) draft: bool,
+    #[serde(default)]
+    pub(super) assets: Vec<GithubAsset>,
+}
+
+#[derive(Debug, Deserialize)]
+pub(super) struct GithubAsset {
+    pub(super) name: String,
+    pub(super) browser_download_url: String,
+}
+
+/// Picks the highest-semver non-draft release (pre-releases included); tags that are not
+/// valid semver are ignored.
+pub(super) fn select_newest_release(releases: Vec<GithubRelease>) -> Option<GithubRelease> {
+    releases
+        .into_iter()
+        .filter(|r| !r.draft)
+        .filter_map(|r| {
+            let ver = semver::Version::parse(r.tag_name.trim().trim_start_matches('v')).ok()?;
+            Some((ver, r))
+        })
+        .max_by(|(a, _), (b, _)| a.cmp(b))
+        .map(|(_, r)| r)
+}
+
+pub(crate) async fn check_update(
+    engine: &EngineHandle,
+    opts: UpdateOptions,
+    cancel: &CancelToken,
+) -> Result<UpdateCheckResult, EngineError> {
+    if cancel.is_cancelled() {
+        return Err(EngineError::Canceled);
+    }
+    let has_custom_base = has_custom_update_base(engine, opts.base_url.as_deref());
+    let client = build_update_http_client(engine, has_custom_base)?;
+    check_update_with_client(engine, &client, &opts, cancel).await
+}
+
+async fn check_update_with_client(
+    engine: &EngineHandle,
+    client: &reqwest::Client,
+    opts: &UpdateOptions,
+    cancel: &CancelToken,
+) -> Result<UpdateCheckResult, EngineError> {
+    if cancel.is_cancelled() {
+        return Err(EngineError::Canceled);
+    }
+
+    let (asset_name, _) = asset_name_for(std::env::consts::OS, std::env::consts::ARCH)?;
+    let release_url = build_release_url(
+        engine,
+        opts.base_url.as_deref(),
+        opts.target_version.as_deref(),
+    )?;
+    let token = opts
+        .github_token
+        .clone()
+        .or_else(|| std::env::var("GITHUB_TOKEN").ok().filter(|s| !s.is_empty()));
+
+    let release = match fetch_release_metadata::<GithubRelease>(
+        client,
+        &release_url,
+        token.as_deref(),
+        cancel,
+    )
+    .await
+    {
+        Err(EngineError::NotFound(_)) if opts.target_version.is_none() => {
+            let list_url = build_release_list_url(engine, opts.base_url.as_deref())?;
+            let releases = fetch_release_metadata::<Vec<GithubRelease>>(
+                client,
+                &list_url,
+                token.as_deref(),
+                cancel,
+            )
+            .await?;
+            select_newest_release(releases).ok_or_else(|| {
+                EngineError::NotFound(format!(
+                    "no published releases found for {UPDATE_REPO_OWNER}/{UPDATE_REPO_NAME}"
+                ))
+            })?
+        }
+        other => other?,
+    };
+    let current_version = opts
+        .current_version
+        .clone()
+        .unwrap_or_else(|| env!("CARGO_PKG_VERSION").to_string());
+
+    let cmp = compare_update_versions(&current_version, &release.tag_name)?;
+    let update_available = matches!(
+        cmp,
+        VersionCompare::UpdateAvailable | VersionCompare::UnknownCurrent
+    );
+
+    let asset = release
+        .assets
+        .iter()
+        .find(|a| a.name == asset_name)
+        .ok_or_else(|| {
+            EngineError::NotFound(format!(
+                "release '{}' missing asset '{asset_name}'",
+                release.tag_name
+            ))
+        })?;
+    let checksum = release
+        .assets
+        .iter()
+        .find(|a| a.name == CHECKSUM_ASSET_NAME)
+        .ok_or_else(|| {
+            EngineError::NotFound(format!(
+                "release '{}' missing checksum asset '{CHECKSUM_ASSET_NAME}'",
+                release.tag_name
+            ))
+        })?;
+    let sig_asset = release
+        .assets
+        .iter()
+        .find(|a| a.name == SIG_ASSET_NAME)
+        .or_else(|| release.assets.iter().find(|a| a.name == ASC_ASSET_NAME));
+
+    Ok(UpdateCheckResult {
+        current_version,
+        latest_version: release.tag_name,
+        asset_name: asset_name.to_string(),
+        asset_url: asset.browser_download_url.clone(),
+        checksum_url: checksum.browser_download_url.clone(),
+        signature_url: sig_asset.map(|a| a.browser_download_url.clone()),
+        update_available,
+        forced: opts.force,
+    })
+}
+
+pub(crate) async fn apply_update(
+    engine: &EngineHandle,
+    opts: UpdateOptions,
+    cancel: &CancelToken,
+) -> Result<UpdateApplyResult, EngineError> {
+    if cancel.is_cancelled() {
+        return Err(EngineError::Canceled);
+    }
+
+    let target_exe_opt = opts.target_executable.clone();
+    let (exe_path, parent_dir) = tokio::task::spawn_blocking(move || {
+        resolve_and_preflight_executable(target_exe_opt.as_deref())
+    })
+    .await
+    .map_err(|e| EngineError::Io(format!("preflight executable task panicked: {e}")))??;
+
+    let has_custom_base = has_custom_update_base(engine, opts.base_url.as_deref());
+    let client = build_update_http_client(engine, has_custom_base)?;
+    let check = check_update_with_client(engine, &client, &opts, cancel).await?;
+
+    if !check.update_available && !opts.force {
+        return Ok(UpdateApplyResult {
+            check,
+            updated: false,
+            binary_path: exe_path,
+            sha256_hex: String::new(),
+            signature_verified: false,
+        });
+    }
+
+    let checksums_url = parse_and_validate_asset_url(&check.checksum_url, has_custom_base)?;
+    let checksums_bytes =
+        download_bounded_bytes(&client, &checksums_url, MAX_CHECKSUM_BYTES, cancel).await?;
+
+    let signature_verified = verify_release_signature(
+        engine,
+        &client,
+        &checksums_bytes,
+        check.signature_url.as_deref(),
+        opts.signing_public_key.as_ref(),
+        opts.require_signature,
+        has_custom_base,
+        cancel,
+    )
+    .await?;
+
+    let checksums_str = std::str::from_utf8(&checksums_bytes)
+        .map_err(|_| EngineError::Integrity(format!("{CHECKSUM_ASSET_NAME} is not valid UTF-8")))?;
+    let checksums = parse_checksums_txt(checksums_str)?;
+    let expected_sha256 = checksums.get(&check.asset_name).ok_or_else(|| {
+        EngineError::Integrity(format!(
+            "{CHECKSUM_ASSET_NAME} missing digest for '{}'",
+            check.asset_name
+        ))
+    })?;
+
+    let asset_url = parse_and_validate_asset_url(&check.asset_url, has_custom_base)?;
+
+    let parent_for_tmp = parent_dir.clone();
+    let mut archive_tmp = tokio::task::spawn_blocking(move || {
+        NamedTempFile::new_in(&parent_for_tmp)
+            .map_err(|e| EngineError::from_io_with_path(parent_for_tmp.display().to_string(), e))
+    })
+    .await
+    .map_err(|e| EngineError::Io(format!("create temp archive task panicked: {e}")))??;
+
+    let actual_sha256 = stream_download_and_hash(
+        &client,
+        &asset_url,
+        archive_tmp.as_file_mut(),
+        MAX_ARCHIVE_BYTES,
+        cancel,
+    )
+    .await?;
+
+    if !constant_time_eq_ascii(&actual_sha256, expected_sha256) {
+        return Err(EngineError::Integrity(format!(
+            "SHA-256 mismatch for '{}': expected {expected_sha256}, got {actual_sha256}",
+            check.asset_name
+        )));
+    }
+
+    let (_, bin_name) = asset_name_for(std::env::consts::OS, std::env::consts::ARCH)?;
+    let asset_name_owned = check.asset_name.clone();
+    let exe_for_swap = exe_path.clone();
+    let parent_for_swap = parent_dir.clone();
+
+    tokio::task::spawn_blocking(move || -> Result<(), EngineError> {
+        archive_tmp.as_file_mut().rewind().map_err(|e| {
+            EngineError::from_io_with_path(archive_tmp.path().display().to_string(), e)
+        })?;
+        let mut staged_bin = NamedTempFile::new_in(&parent_for_swap).map_err(|e| {
+            EngineError::from_io_with_path(parent_for_swap.display().to_string(), e)
+        })?;
+
+        if asset_name_owned.ends_with(".zip") {
+            extract_binary_from_zip(archive_tmp.as_file(), bin_name, staged_bin.as_file_mut())?;
+        } else if asset_name_owned.ends_with(".tar.gz") {
+            extract_binary_from_targz(archive_tmp.as_file(), bin_name, staged_bin.as_file_mut())?;
+        } else {
+            return Err(EngineError::InvalidInput(format!(
+                "unsupported update archive format '{asset_name_owned}'"
+            )));
+        }
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            staged_bin
+                .as_file()
+                .set_permissions(std::fs::Permissions::from_mode(0o755))
+                .map_err(|e| {
+                    EngineError::from_io_with_path(staged_bin.path().display().to_string(), e)
+                })?;
+        }
+        staged_bin.as_file().sync_all().map_err(|e| {
+            EngineError::from_io_with_path(staged_bin.path().display().to_string(), e)
+        })?;
+
+        swap_executable_atomically(staged_bin, &exe_for_swap, &parent_for_swap)
+    })
+    .await
+    .map_err(|e| EngineError::Io(format!("update archive extract/swap task panicked: {e}")))??;
+
+    Ok(UpdateApplyResult {
+        check,
+        updated: true,
+        binary_path: exe_path,
+        sha256_hex: actual_sha256,
+        signature_verified,
+    })
+}
+
+#[cfg(test)]
+mod release_selection_tests {
+    use super::{GithubRelease, select_newest_release};
+
+    fn rel(tag: &str, draft: bool) -> GithubRelease {
+        GithubRelease {
+            tag_name: tag.to_string(),
+            draft,
+            assets: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn picks_highest_semver_including_prereleases() {
+        let picked = select_newest_release(vec![
+            rel("v0.1.0-rc.1", false),
+            rel("v0.1.0-rc.2", false),
+            rel("v0.0.9", false),
+        ])
+        .map(|r| r.tag_name);
+        assert_eq!(picked.as_deref(), Some("v0.1.0-rc.2"));
+    }
+
+    #[test]
+    fn skips_drafts_and_non_semver_tags() {
+        let picked = select_newest_release(vec![
+            rel("v9.0.0", true),
+            rel("nightly", false),
+            rel("v0.1.0-rc.1", false),
+        ])
+        .map(|r| r.tag_name);
+        assert_eq!(picked.as_deref(), Some("v0.1.0-rc.1"));
+    }
+
+    #[test]
+    fn empty_or_all_drafts_yields_none() {
+        assert!(select_newest_release(Vec::new()).is_none());
+        assert!(select_newest_release(vec![rel("v1.0.0", true)]).is_none());
+    }
+}

@@ -1,0 +1,262 @@
+use std::collections::HashMap;
+
+use base64::Engine as _;
+use base64::engine::general_purpose::STANDARD;
+use ring::signature::{ED25519, UnparsedPublicKey};
+
+use super::client::{download_bounded_bytes, parse_and_validate_asset_url};
+use super::{CHECKSUM_ASSET_NAME, MAX_SIG_BYTES};
+use crate::cancel::CancelToken;
+use crate::engine::EngineHandle;
+use crate::error::EngineError;
+use crate::events::{EngineEvent, NoticeLevel};
+
+const ED25519_SPKI_PREFIX: &[u8] = &[
+    0x30, 0x2a, 0x30, 0x05, 0x06, 0x03, 0x2b, 0x65, 0x70, 0x03, 0x21, 0x00,
+];
+
+/// Ed25519 public key formats accepted by `services::update`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum UpdatePublicKey {
+    Raw32([u8; 32]),
+    Base64(String),
+    SpkiPem(String),
+}
+
+impl UpdatePublicKey {
+    /// Decodes this key into raw 32-byte Ed25519 public key material.
+    pub fn to_raw_32(&self) -> Result<[u8; 32], EngineError> {
+        match self {
+            Self::Raw32(bytes) => Ok(*bytes),
+            Self::Base64(b64) => {
+                let raw = STANDARD.decode(b64.trim()).map_err(|e| {
+                    EngineError::InvalidInput(format!("invalid base64 Ed25519 public key: {e}"))
+                })?;
+                if raw.len() != 32 {
+                    return Err(EngineError::InvalidInput(format!(
+                        "Ed25519 public key must be 32 bytes, got {}",
+                        raw.len()
+                    )));
+                }
+                let mut out = [0u8; 32];
+                out.copy_from_slice(&raw);
+                Ok(out)
+            }
+            Self::SpkiPem(pem) => {
+                let der = decode_pem_block(pem, "PUBLIC KEY")?;
+                if der.len() == 44 && der.starts_with(ED25519_SPKI_PREFIX) {
+                    let mut out = [0u8; 32];
+                    out.copy_from_slice(&der[12..44]);
+                    Ok(out)
+                } else {
+                    Err(EngineError::InvalidInput(
+                        "invalid Ed25519 SPKI PEM public key".to_string(),
+                    ))
+                }
+            }
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum VersionCompare {
+    UpdateAvailable,
+    UpToDate,
+    UnknownCurrent,
+}
+
+/// Maps `(os, arch)` to `(release_archive_name, inner_binary_name)`.
+pub fn asset_name_for(os: &str, arch: &str) -> Result<(&'static str, &'static str), EngineError> {
+    match (os, arch) {
+        ("macos", "aarch64") => Ok(("tdl_MacOS_arm64.tar.gz", "tdl")),
+        ("macos", "x86_64") => Ok(("tdl_MacOS_64bit.tar.gz", "tdl")),
+        ("linux", "x86_64") => Ok(("tdl_Linux_64bit.tar.gz", "tdl")),
+        ("linux", "aarch64") => Ok(("tdl_Linux_arm64.tar.gz", "tdl")),
+        ("linux", "x86") => Ok(("tdl_Linux_32bit.tar.gz", "tdl")),
+        ("linux", "riscv64") => Ok(("tdl_Linux_riscv64.tar.gz", "tdl")),
+        ("linux", "loongarch64") => Ok(("tdl_Linux_loong64.tar.gz", "tdl")),
+        ("windows", "x86_64") => Ok(("tdl_Windows_64bit.zip", "tdl.exe")),
+        ("windows", "x86") => Ok(("tdl_Windows_32bit.zip", "tdl.exe")),
+        ("windows", "aarch64") => Ok(("tdl_Windows_arm64.zip", "tdl.exe")),
+        _ => Err(EngineError::InvalidInput(format!(
+            "unsupported platform for self-update: {os}/{arch}"
+        ))),
+    }
+}
+
+/// Compares `current` vs `target` semver versions (ignoring optional leading `'v'`).
+pub fn compare_update_versions(current: &str, target: &str) -> Result<VersionCompare, EngineError> {
+    let target_clean = target.trim().trim_start_matches('v');
+    let target_ver = semver::Version::parse(target_clean).map_err(|e| {
+        EngineError::Protocol(format!("invalid release tag semver '{target}': {e}"))
+    })?;
+
+    let cur_clean = current.trim().trim_start_matches('v');
+    let Ok(cur_ver) = semver::Version::parse(cur_clean) else {
+        return Ok(VersionCompare::UnknownCurrent);
+    };
+
+    if cur_ver < target_ver {
+        Ok(VersionCompare::UpdateAvailable)
+    } else {
+        Ok(VersionCompare::UpToDate)
+    }
+}
+
+/// Parses `tdl_checksums.txt` (`<64-hex>  [*]<filename>`).
+pub fn parse_checksums_txt(raw: &str) -> Result<HashMap<String, String>, EngineError> {
+    let mut map = HashMap::new();
+    for (idx, line) in raw.lines().enumerate() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        let mut parts = trimmed.split_whitespace();
+        let Some(hash) = parts.next() else {
+            continue;
+        };
+        let Some(file_token) = parts.next() else {
+            return Err(EngineError::Integrity(format!(
+                "malformed checksum line {} in {CHECKSUM_ASSET_NAME}",
+                idx + 1
+            )));
+        };
+        if hash.len() != 64 || !hash.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return Err(EngineError::Integrity(format!(
+                "invalid SHA-256 hex digest on line {} of {CHECKSUM_ASSET_NAME}",
+                idx + 1
+            )));
+        }
+        let filename = file_token.strip_prefix('*').unwrap_or(file_token);
+        if filename.is_empty() {
+            return Err(EngineError::Integrity(format!(
+                "missing filename on line {} of {CHECKSUM_ASSET_NAME}",
+                idx + 1
+            )));
+        }
+        map.insert(filename.to_string(), hash.to_ascii_lowercase());
+    }
+    Ok(map)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) async fn verify_release_signature(
+    engine: &EngineHandle,
+    client: &reqwest::Client,
+    checksums_bytes: &[u8],
+    signature_url: Option<&str>,
+    signing_key: Option<&UpdatePublicKey>,
+    require_signature: bool,
+    allow_custom_base: bool,
+    cancel: &CancelToken,
+) -> Result<bool, EngineError> {
+    if require_signature && signing_key.is_none() {
+        return Err(EngineError::InvalidInput(
+            "require_signature is enabled without a signing_public_key".to_string(),
+        ));
+    }
+
+    let Some(key) = signing_key else {
+        if signature_url.is_some() {
+            engine.bus().emit(EngineEvent::LogNotice {
+                level: NoticeLevel::Warn,
+                task_id: None,
+                message: "release provides Ed25519 signature asset, but no signing_public_key is configured; verifying SHA-256 only".to_string(),
+            });
+        }
+        return Ok(false);
+    };
+
+    let Some(sig_url_str) = signature_url else {
+        return Err(EngineError::Integrity(
+            "release missing required Ed25519 signature asset".to_string(),
+        ));
+    };
+
+    let sig_url = parse_and_validate_asset_url(sig_url_str, allow_custom_base)?;
+    let sig_raw = download_bounded_bytes(client, &sig_url, MAX_SIG_BYTES, cancel).await?;
+    let sig_64 = decode_signature_bytes(&sig_raw, sig_url_str)?;
+    let pk_32 = key.to_raw_32()?;
+
+    UnparsedPublicKey::new(&ED25519, &pk_32)
+        .verify(checksums_bytes, &sig_64)
+        .map_err(|_| {
+            EngineError::Integrity("release Ed25519 signature verification failed".to_string())
+        })?;
+
+    Ok(true)
+}
+
+fn decode_signature_bytes(raw: &[u8], source_hint: &str) -> Result<[u8; 64], EngineError> {
+    if !source_hint.ends_with(".asc") && raw.len() == 64 {
+        let mut out = [0u8; 64];
+        out.copy_from_slice(raw);
+        return Ok(out);
+    }
+
+    if let Ok(text) = std::str::from_utf8(raw)
+        && text.contains("-----BEGIN TDL ED25519 SIGNATURE-----")
+    {
+        let decoded = decode_pem_block(text, "TDL ED25519 SIGNATURE")?;
+        if decoded.len() != 64 {
+            return Err(EngineError::Integrity(format!(
+                "armored Ed25519 signature must decode to 64 bytes, got {}",
+                decoded.len()
+            )));
+        }
+        let mut out = [0u8; 64];
+        out.copy_from_slice(&decoded);
+        return Ok(out);
+    }
+
+    if raw.len() == 64 {
+        let mut out = [0u8; 64];
+        out.copy_from_slice(raw);
+        return Ok(out);
+    }
+
+    Err(EngineError::Integrity(format!(
+        "invalid Ed25519 signature payload ({} bytes)",
+        raw.len()
+    )))
+}
+
+fn decode_pem_block(pem: &str, label: &str) -> Result<Vec<u8>, EngineError> {
+    let begin = format!("-----BEGIN {label}-----");
+    let end = format!("-----END {label}-----");
+    let start_idx = pem
+        .find(&begin)
+        .ok_or_else(|| EngineError::InvalidInput(format!("missing '{begin}' marker")))?;
+    let after_begin = &pem[start_idx + begin.len()..];
+    let end_idx = after_begin
+        .find(&end)
+        .ok_or_else(|| EngineError::InvalidInput(format!("missing '{end}' marker")))?;
+    let body: String = after_begin[..end_idx]
+        .chars()
+        .filter(|c| !c.is_whitespace())
+        .collect();
+    STANDARD
+        .decode(body)
+        .map_err(|e| EngineError::InvalidInput(format!("invalid PEM base64 body: {e}")))
+}
+
+pub(super) fn encode_hex_lower(bytes: &[u8]) -> String {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for &b in bytes {
+        out.push(HEX[(b >> 4) as usize] as char);
+        out.push(HEX[(b & 0x0f) as usize] as char);
+    }
+    out
+}
+
+pub(super) fn constant_time_eq_ascii(a: &str, b: &str) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for (x, y) in a.bytes().zip(b.bytes()) {
+        diff |= x ^ y;
+    }
+    diff == 0
+}
