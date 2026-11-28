@@ -10,7 +10,7 @@ Pushing any `v*` tag triggers automated multi-platform builds and publishing:
 
 | Tag Pattern | Example | GitHub Release Mode | Docker Tags (`ghcr.io/beautifulrem/tdl-next`) | npm Dist-Tag | `tdl update` Default Behavior |
 |---|---|---|---|---|---|
-| `vX.Y.Z-alpha.N`, `-beta.N`, `-rc.N` | `v0.1.0-rc.1` | **Pre-release** (`prerelease: true`) | `:v0.1.0-rc.1` | `next` (`npm i -g tdl-next@next`) | Opt-in via `tdl update -v v0.1.0-rc.1`; used automatically only while no stable release exists |
+| `vX.Y.Z-alpha.N`, `-beta.N`, `-rc.N` | `v0.1.0-rc.1` | **Pre-release** (`prerelease: true`) | `:v0.1.0-rc.1` | `next` (`npm i -g tdl-next@next`); `latest` while no stable release exists | Opt-in via `tdl update -v v0.1.0-rc.1`; used automatically only while no stable release exists |
 | `vX.Y.Z` | `v0.1.0` | **Latest Release** (`prerelease: false`) | `:v0.1.0`, `:latest` | `latest` (`npm i -g tdl-next`) | Picked up automatically by `tdl update` |
 
 ### Cutting a Release or Pre-Release
@@ -59,24 +59,37 @@ On every `v*` tag push, `release.yml` builds multi-architecture (`linux/amd64`, 
 | `tdl-next-linux-arm64-gnu` | `linux` | `arm64` | `glibc` | `bin/tdl` |
 | `tdl-next-win32-x64-msvc` | `win32` | `x64` | — | `bin/tdl.exe` |
 
-### Automated npm Publishing
+### Automated npm Publishing (Trusted Publishing, no tokens)
 
-npm publishing lives in [`.github/workflows/npm-publish.yml`](../.github/workflows/npm-publish.yml), a reusable workflow that builds the 6 packages from the **assets of an existing GitHub Release**:
+npm publishing lives in [`.github/workflows/npm-publish.yml`](../.github/workflows/npm-publish.yml) and authenticates with [npm trusted publishing](https://docs.npmjs.com/trusted-publishers) (GitHub OIDC). No npm token is stored in the repository. For a given tag it builds the 6 packages from the **assets of the existing GitHub Release**:
 
 1. Downloads `tdl_*` from the release and verifies them against `tdl_checksums.txt`.
 2. Runs `scripts/stage-npm.py` to stage all 6 packages with the release's exact SemVer version, then smoke-tests the launcher with the `linux-x64-gnu` binary.
-3. Publishes the 5 platform packages first, then `tdl-next`, with `--provenance --access public` (`--tag next` for pre-releases, `--tag latest` for stable releases; the first-ever publish also becomes `latest`).
+3. Publishes the 5 platform packages first, then `tdl-next`, with `--access public`. Trusted publishing adds provenance attestations automatically.
 4. Skips any `package@version` already on the registry, so re-runs are safe, then checks that all 6 are visible.
 
-It runs automatically as the last job of `release.yml` on every `v*` tag, and can be run by hand to backfill or retry a release:
+**Dist-tags:** stable releases get `latest`. Pre-releases get `next`, except while no stable version exists on npm: then they take `latest`, so `npm i -g tdl-next` installs the newest build. This mirrors the installer / `tdl update` fallback.
+
+**Triggers:** after each `v*` tag release, `release.yml` *dispatches* `npm-publish.yml` (rather than calling it with `workflow_call`), so `npm-publish.yml` is always the top-level workflow that npm validates. It can also be run by hand to backfill or retry a release:
 
 ```sh
 gh workflow run npm-publish.yml -f tag=v0.1.0-rc.1
 gh workflow run npm-publish.yml -f tag=v0.1.0-rc.1 -f dry_run=true   # stage + npm publish --dry-run only
 ```
 
-**Authentication.** The job uses the `NPM_TOKEN` repository secret when it is set; otherwise it uses [npm trusted publishing](https://docs.npmjs.com/trusted-publishers) (GitHub OIDC). If neither is configured the publish step fails visibly.
+#### One-time bootstrap (package owner, local machine)
 
-- **Token setup:** create an npm **Granular Access Token** with *Read and write* for **all packages** (a token scoped to specific packages cannot create new ones) and "Bypass 2FA" enabled, then store it without echoing it to the terminal: `gh secret set NPM_TOKEN --repo beautifulrem/tdl-next` (paste at the prompt).
-- **Moving to tokenless publishing (recommended after the first publish):** on npmjs.com, open each of the 6 packages → *Settings* → *Trusted Publisher* → GitHub Actions, repository `beautifulrem/tdl-next`, workflow **`release.yml`** (npm matches the *calling* workflow, and tag releases call `npm-publish.yml` from `release.yml`). Then delete the `NPM_TOKEN` secret and revoke the token. Manual `npm-publish.yml` runs are a different caller, so backfills/retries then need a temporary `NPM_TOKEN` again.
+npm only allows a trusted publisher on packages that already exist, and `npm trust` requires an interactive login on a 2FA-enabled account. Do this once, and again for any newly added platform package:
+
+```sh
+npm login
+gh release download v0.1.0-rc.1 --dir dist --pattern 'tdl_*'
+python3 scripts/stage-npm.py --version v0.1.0-rc.1 --artifacts-dir dist --out-dir npm_stage
+scripts/npm-bootstrap.sh
+```
+
+[`scripts/npm-bootstrap.sh`](../scripts/npm-bootstrap.sh) needs npm `>= 11.15.0`. It first-publishes any missing package, then runs `npm trust github <pkg> --file npm-publish.yml --repository beautifulrem/tdl-next --allow-publish` for each one. It is idempotent.
+
+> A new trusted-publisher config **expires unless a publish through it succeeds within 2 days**, so ship the next release through CI soon after bootstrapping. The CI `npm` CLI also needs `>= 11.5.1` (the workflow installs npm 11), and each package's `repository.url` must match `https://github.com/beautifulrem/tdl-next`.
+
 

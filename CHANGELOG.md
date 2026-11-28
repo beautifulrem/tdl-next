@@ -8,7 +8,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ### Changed
 
-- npm publishing moved to a reusable `npm-publish.yml` workflow that builds packages from a GitHub Release's verified assets. It runs automatically after each `v*` release, can be re-run manually to backfill a release, skips versions already on the registry, and supports both an `NPM_TOKEN` secret and npm trusted publishing (OIDC).
+- npm publishing moved to a dedicated `npm-publish.yml` workflow using npm trusted publishing (GitHub OIDC, no stored token). It builds packages from a GitHub Release's checksum-verified assets, is dispatched automatically after each `v*` release, can be run manually to backfill, skips versions already on the registry, and gives pre-releases the `latest` dist-tag while no stable version exists. `scripts/npm-bootstrap.sh` performs the one-time first publish and `npm trust` setup.
 
 ### Fixed
 

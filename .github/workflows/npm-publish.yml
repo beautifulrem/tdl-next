@@ -1,29 +1,18 @@
 name: npm-publish
 
 # Publishes the 5 platform packages + the `tdl-next` launcher to npmjs.org from the
-# assets of an existing GitHub Release.
+# assets of an existing GitHub Release, using npm trusted publishing (GitHub OIDC).
+# No npm token is stored anywhere.
 #
-# - Called automatically by release.yml after a `v*` tag release is published.
-# - Can be run manually (Actions -> npm-publish -> Run workflow) to backfill or retry a
-#   release, e.g. `gh workflow run npm-publish.yml -f tag=v0.1.0-rc.1`.
+# - release.yml dispatches this workflow after each `v*` tag release, so this file is
+#   always the top-level workflow npm sees. Configure it as the trusted publisher
+#   (workflow `npm-publish.yml`) on every package; see docs/releasing.md.
+# - Run it manually to backfill or retry a release:
+#   `gh workflow run npm-publish.yml -f tag=v0.1.0-rc.1`
 #
-# Auth: uses the `NPM_TOKEN` secret when set; otherwise falls back to npm trusted
-# publishing (OIDC), which works once each package has a trusted publisher configured
-# on npmjs.com for the *calling* workflow (release.yml for tag releases). Versions
-# already on the registry are skipped, so re-runs are safe.
+# Versions already on the registry are skipped, so re-runs are safe.
 
 on:
-  workflow_call:
-    inputs:
-      tag:
-        description: "Release tag to publish (e.g. v0.1.0-rc.1)"
-        required: true
-        type: string
-      dry_run:
-        description: "Stage and run `npm publish --dry-run` without uploading"
-        required: false
-        type: boolean
-        default: false
   workflow_dispatch:
     inputs:
       tag:
@@ -55,8 +44,9 @@ jobs:
       - name: Setup Node.js
         uses: actions/setup-node@v4
         with:
+          # No registry-url: setup-node would inject a placeholder NODE_AUTH_TOKEN
+          # into .npmrc, and publishing must authenticate via OIDC only.
           node-version: "22"
-          registry-url: "https://registry.npmjs.org"
 
       - name: Upgrade npm (trusted publishing needs npm >= 11.5.1)
         run: npm install -g npm@11 && npm --version
@@ -72,7 +62,15 @@ jobs:
             exit 1
           fi
           VERSION="${TAG#v}"
-          if [[ "$VERSION" == *-* ]]; then DIST_TAG="next"; else DIST_TAG="latest"; fi
+          DIST_TAG="latest"
+          if [[ "$VERSION" == *-* ]]; then
+            # Pre-releases go to `next`, except while no stable version exists on the
+            # registry: then they take `latest` so `npm i -g tdl-next` installs the newest
+            # build (mirrors the installer / `tdl update` fallback). Registry errors other
+            # than "package not found" fail the job instead of guessing.
+            versions_json="$(npm view tdl-next versions --json 2>/dev/null || true)"
+            DIST_TAG="$(VERSIONS_JSON="$versions_json" python3 .github/scripts/npm_dist_tag.py)"
+          fi
           echo "version=$VERSION" >> "$GITHUB_OUTPUT"
           echo "dist_tag=$DIST_TAG" >> "$GITHUB_OUTPUT"
           echo "Publishing $VERSION with dist-tag '$DIST_TAG'"
@@ -111,15 +109,11 @@ jobs:
 
       - name: Publish to npmjs.org
         env:
-          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
           VERSION: ${{ steps.meta.outputs.version }}
           DIST_TAG: ${{ steps.meta.outputs.dist_tag }}
           DRY_RUN: ${{ inputs.dry_run }}
         run: |
           set -euo pipefail
-          if [[ -z "${NODE_AUTH_TOKEN:-}" ]]; then
-            echo "::notice::NPM_TOKEN is not set; using npm trusted publishing (OIDC)."
-          fi
           extra=()
           if [[ "$DRY_RUN" == "true" ]]; then extra+=(--dry-run); fi
           # Platform packages first so the launcher's optionalDependencies resolve on install.
@@ -130,12 +124,13 @@ jobs:
             tdl-next-linux-arm64-gnu \
             tdl-next-win32-x64-msvc \
             tdl-next; do
-            if npm view "$pkg@$VERSION" version >/dev/null 2>&1; then
+            if [[ "$(npm view "$pkg@$VERSION" version 2>/dev/null || true)" == "$VERSION" ]]; then
               echo "$pkg@$VERSION is already published; skipping."
               continue
             fi
             echo "Publishing $pkg@$VERSION (dist-tag: $DIST_TAG)..."
-            npm publish "./npm_stage/$pkg" --access public --provenance --tag "$DIST_TAG" "${extra[@]}"
+            # Trusted publishing authenticates via OIDC and adds provenance automatically.
+            npm publish "./npm_stage/$pkg" --access public --tag "$DIST_TAG" "${extra[@]}"
           done
 
       - name: Verify registry state
@@ -147,7 +142,7 @@ jobs:
           for pkg in tdl-next-darwin-arm64 tdl-next-darwin-x64 tdl-next-linux-x64-gnu \
                      tdl-next-linux-arm64-gnu tdl-next-win32-x64-msvc tdl-next; do
             for _ in 1 2 3 4 5 6; do
-              if npm view "$pkg@$VERSION" version >/dev/null 2>&1; then
+              if [[ "$(npm view "$pkg@$VERSION" version 2>/dev/null || true)" == "$VERSION" ]]; then
                 echo "ok $pkg@$VERSION"
                 continue 2
               fi

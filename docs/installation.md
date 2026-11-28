@@ -46,10 +46,11 @@ $script = irm https://raw.githubusercontent.com/beautifulrem/tdl-next/main/scrip
 `tdl-next` uses platform-specific `optionalDependencies` (`tdl-next-darwin-arm64`, `tdl-next-darwin-x64`, `tdl-next-linux-x64-gnu`, `tdl-next-linux-arm64-gnu`, `tdl-next-win32-x64-msvc`) so package managers download only the native binary for your OS and CPU:
 
 ```sh
-# Latest stable release
+# Latest stable release (or newest pre-release while no stable exists)
 npm install -g tdl-next
 
-# Latest pre-release (release candidates / betas)
+# Latest pre-release (release candidates / betas). Until the first stable
+# release, pre-releases are published as `latest`, so the line above suffices.
 npm install -g tdl-next@next
 
 # Ephemeral execution (exposes both `tdl` and `tdl-next` commands)

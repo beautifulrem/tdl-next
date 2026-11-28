@@ -219,11 +219,19 @@ jobs:
             org.opencontainers.image.licenses=AGPL-3.0-only
 
   publish-npm:
-    name: Publish npm Packages
+    name: Dispatch npm Publish
     needs: [publish-github-and-ghcr]
     # Needs the GitHub Release created above; manual dry-run builds have none.
     if: startsWith(github.ref, 'refs/tags/v')
-    uses: ./.github/workflows/npm-publish.yml
-    with:
-      tag: ${{ needs.publish-github-and-ghcr.outputs.version_tag }}
-    secrets: inherit
+    runs-on: ubuntu-24.04
+    permissions:
+      actions: write
+    steps:
+      # Dispatched (not called via workflow_call) so npm-publish.yml is the top-level
+      # workflow that npm trusted publishing validates. workflow_dispatch is one of the
+      # events GITHUB_TOKEN is allowed to trigger.
+      - name: Dispatch npm-publish.yml
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ needs.publish-github-and-ghcr.outputs.version_tag }}
+        run: gh workflow run npm-publish.yml --repo "$GITHUB_REPOSITORY" --ref "$TAG" -f tag="$TAG"
