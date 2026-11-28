@@ -6,7 +6,7 @@ use std::time::Duration;
 
 use sha2::{Digest as _, Sha256};
 use tdl_core::{
-    AppConfig, ExportStreamParser, ExprEvaluator, FileTemplateContext, MediaDescriptor, OriginRef,
+    AppConfig, ExportStreamParser, FileTemplateContext, MediaDescriptor, OriginRef,
     TemplateRenderer,
 };
 use tdl_engine::{
@@ -19,7 +19,7 @@ use tdl_testkit::MockTelegramCluster;
 use tempfile::tempdir;
 
 use crate::bench_backend::{
-    BenchInMemBackend, default_ns, deterministic_byte, make_synthetic_messages, open_bench_engine,
+    BenchInMemBackend, default_ns, deterministic_byte, open_bench_engine,
     sha256_deterministic_stream, sha256_file_stream, write_synthetic_desktop_export,
 };
 
@@ -198,38 +198,8 @@ pub async fn run_sanity() -> Result<(), Box<dyn std::error::Error>> {
         assert_eq!(ids.len(), 200);
     }
 
-    // 6. ExprEvaluator S11 & TemplateRenderer S12 sanity
+    // 6. TemplateRenderer S12 sanity
     {
-        let compiled = ExprEvaluator::compile(
-            r#"Media.Name matches ".*\\.mp4" && Media.Size > 1048576 && !Silent"#,
-        )?;
-        let msgs = make_synthetic_messages(20);
-        let mut matched = 0usize;
-        for m in &msgs {
-            let media = m.media.as_ref().ok_or("missing media")?;
-            let env = tdl_core::EnvMessage {
-                mentioned: m.mentioned,
-                silent: m.silent,
-                from_scheduled: m.from_scheduled,
-                pinned: m.pinned,
-                id: m.id,
-                from_id: m.from_id.unwrap_or(0),
-                date: m.date,
-                message: m.text.clone(),
-                media: tdl_core::EnvMessageMedia {
-                    name: media.file_name.clone().unwrap_or_default(),
-                    size: media.size.unwrap_or(0) as i64,
-                    dc: 2,
-                },
-                views: m.views.unwrap_or(0),
-                forwards: m.forwards.unwrap_or(0),
-            };
-            if compiled.eval_bool_env(&env)? {
-                matched += 1;
-            }
-        }
-        assert!(matched > 0, "expected S11 filter matches");
-
         let tpl = TemplateRenderer::compile(
             "{{ .DialogID }}_{{ .MessageID }}_{{ filenamify .FileName }}",
         )?;
@@ -242,7 +212,7 @@ pub async fn run_sanity() -> Result<(), Box<dyn std::error::Error>> {
             1024,
             1_704_110_400,
         );
-        let rendered = tpl.render(&ctx.to_value())?;
+        let rendered = tpl.render(&ctx)?;
         assert!(
             !rendered.contains('/'),
             "filenamify must strip slash: {rendered}"
@@ -322,7 +292,7 @@ pub async fn run_sanity() -> Result<(), Box<dyn std::error::Error>> {
     }
 
     println!(
-        "SANITY OK: all SHA-256, HTTP 206 mid-range, SQLite WAL, export, expr, template, and MTProto checks passed"
+        "SANITY OK: all SHA-256, HTTP 206 mid-range, SQLite WAL, export, template, and MTProto checks passed"
     );
     Ok(())
 }

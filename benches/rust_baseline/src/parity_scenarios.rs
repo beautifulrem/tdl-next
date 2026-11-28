@@ -7,8 +7,8 @@ use std::time::{Duration, Instant};
 
 use serde::Serialize;
 use tdl_core::{
-    AppConfig, ExportStreamParser, ExprEvaluator, FileTemplateContext, MediaDescriptor, OriginRef,
-    PeerIdKind, PeerRefData, TemplateRenderer, TransferId,
+    AppConfig, ExportStreamParser, FileTemplateContext, MediaDescriptor, OriginRef, PeerIdKind,
+    PeerRefData, TemplateRenderer, TransferId,
 };
 use tdl_engine::{DownloadOptions, KernelDownloadRequest, ServeAllowlist, ServeMediaEntry};
 use tdl_serve::{ServeAuthMode, ServeConfig, start_serve};
@@ -50,8 +50,6 @@ pub async fn run_parity_scenario(
         "S9_sqlite_bitmap_200ops" => run_sqlite_bitmap_200(scenario, iters).await?,
         "S10a_tmessage_parse_2000" => run_export_parse(scenario, 2000, iters)?,
         "S10b_tmessage_parse_10000" => run_export_parse(scenario, 10_000, iters)?,
-        "S11_texpr_eval_10000" => run_expr_eval_10000(scenario, iters, true)?,
-        "S11b_texpr_eval_env_10000" => run_expr_eval_10000(scenario, iters, false)?,
         "S12_tplfunc_render_1000" => run_template_render_1000(scenario, iters)?,
         "S13_chat_export_encode_5000" => run_chat_export_encode_5000(scenario, iters)?,
         "F1_downloader_error_swallow" => run_f1_error_propagation(scenario, iters).await?,
@@ -506,78 +504,6 @@ fn run_export_parse(
     })
 }
 
-fn run_expr_eval_10000(
-    scenario: &str,
-    iters: usize,
-    preconverted: bool,
-) -> Result<BenchOutput, Box<dyn std::error::Error>> {
-    let compiled = ExprEvaluator::compile(
-        r#"Media.Name matches ".*\\.mp4" && Media.Size > 1048576 && !Silent"#,
-    )?;
-    let msgs = make_synthetic_messages(10_000);
-    let env_structs: Vec<tdl_core::EnvMessage> = msgs
-        .iter()
-        .map(|m| {
-            let media = m.media.as_ref().expect("media");
-            tdl_core::EnvMessage {
-                mentioned: m.mentioned,
-                silent: m.silent,
-                from_scheduled: m.from_scheduled,
-                pinned: m.pinned,
-                id: m.id,
-                from_id: m.from_id.unwrap_or(0),
-                date: m.date,
-                message: m.text.clone(),
-                media: tdl_core::EnvMessageMedia {
-                    name: media.file_name.clone().unwrap_or_default(),
-                    size: media.size.unwrap_or(0) as i64,
-                    dc: 2,
-                },
-                views: m.views.unwrap_or(0),
-                forwards: m.forwards.unwrap_or(0),
-            }
-        })
-        .collect();
-    let pre_vals: Vec<tdl_core::ExprValue> = if preconverted {
-        env_structs
-            .iter()
-            .map(tdl_core::EnvMessage::to_expr_value)
-            .collect()
-    } else {
-        Vec::new()
-    };
-
-    let start = Instant::now();
-    let mut matched = 0usize;
-    for _ in 0..iters {
-        matched = 0;
-        if preconverted {
-            for val in &pre_vals {
-                if compiled.eval_bool(val)? {
-                    matched += 1;
-                }
-            }
-        } else {
-            for env in &env_structs {
-                if compiled.eval_bool_env(env)? {
-                    matched += 1;
-                }
-            }
-        }
-    }
-    let elapsed = start.elapsed();
-    assert!(matched > 0);
-
-    Ok(BenchOutput {
-        scenario: scenario.to_string(),
-        iters,
-        ns_per_op: elapsed.as_nanos() as f64 / iters as f64,
-        bytes_per_op: 0,
-        ops_per_iter: 10_000,
-        extra: serde_json::json!({ "matched": matched, "preconverted": preconverted }),
-    })
-}
-
 fn run_template_render_1000(
     scenario: &str,
     iters: usize,
@@ -601,14 +527,12 @@ fn run_template_render_1000(
             download_date: 1_704_110_400,
         })
         .collect();
-    let values: Vec<tdl_core::TemplateValue> =
-        items.iter().map(FileTemplateContext::to_value).collect();
 
     let start = Instant::now();
     let mut last_len = 0usize;
     for _ in 0..iters {
-        for v in &values {
-            let rendered = tpl.render(v)?;
+        for item in &items {
+            let rendered = tpl.render(item)?;
             last_len = rendered.len();
         }
     }
@@ -639,7 +563,6 @@ fn run_chat_export_encode_5000(
     scenario: &str,
     iters: usize,
 ) -> Result<BenchOutput, Box<dyn std::error::Error>> {
-    let filter = ExprEvaluator::compile("true")?;
     let msgs = make_synthetic_messages(5000);
     let dir = tempdir()?;
 
@@ -652,26 +575,6 @@ fn run_chat_export_encode_5000(
         let mut first = true;
         for m in &msgs {
             let media = m.media.as_ref().ok_or("expected media")?;
-            let env = tdl_core::EnvMessage {
-                mentioned: m.mentioned,
-                silent: m.silent,
-                from_scheduled: m.from_scheduled,
-                pinned: m.pinned,
-                id: m.id,
-                from_id: m.from_id.unwrap_or(0),
-                date: m.date,
-                message: m.text.clone(),
-                media: tdl_core::EnvMessageMedia {
-                    name: media.file_name.clone().unwrap_or_default(),
-                    size: media.size.unwrap_or(0) as i64,
-                    dc: 2,
-                },
-                views: m.views.unwrap_or(0),
-                forwards: m.forwards.unwrap_or(0),
-            };
-            if !filter.eval_bool_env(&env)? {
-                continue;
-            }
             if !first {
                 writer.write_all(b",")?;
             }

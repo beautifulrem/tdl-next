@@ -3927,36 +3927,12 @@ dependencies = [
 ]
 
 [[package]]
-name = "tdl-bench"
-version = "0.1.0"
-dependencies = [
- "async-trait",
- "bytes",
- "ratatui",
- "reqwest",
- "serde",
- "serde_json",
- "sha2 0.11.2",
- "tdl-core",
- "tdl-engine",
- "tdl-protocol",
- "tdl-serve",
- "tdl-storage",
- "tdl-testkit",
- "tdl-tui",
- "tempfile",
- "tokio",
-]
-
-[[package]]
 name = "tdl-cli"
 version = "0.1.0"
 dependencies = [
  "clap",
  "clap_complete",
  "crossterm",
- "jiff",
- "proptest",
  "qrcode",
  "ratatui",
  "serde",
@@ -3974,8 +3950,6 @@ dependencies = [
  "tokio",
  "tracing",
  "tracing-subscriber",
- "unicode-segmentation",
- "unicode-width",
  "url",
  "zeroize",
 ]
@@ -3985,14 +3959,9 @@ name = "tdl-core"
 version = "0.1.0"
 dependencies = [
  "aes",
- "base64 0.22.1",
- "getrandom 0.4.3",
- "hmac",
- "jiff",
  "md5",
  "pbkdf2",
  "proptest",
- "regex",
  "serde",
  "serde_json",
  "sha1",
@@ -4000,7 +3969,8 @@ dependencies = [
  "tdl-protocol",
  "tempfile",
  "thiserror 2.0.21",
- "tracing",
+ "unicode-segmentation",
+ "unicode-width",
  "url",
  "uuid",
  "zeroize",
@@ -4050,7 +4020,6 @@ dependencies = [
  "async-trait",
  "base64 0.22.1",
  "ctr",
- "futures-util",
  "getrandom 0.4.3",
  "grammers-client",
  "grammers-crypto",
@@ -4101,7 +4070,6 @@ dependencies = [
  "thiserror 2.0.21",
  "tokio",
  "tracing",
- "zeroize",
 ]
 
 [[package]]
@@ -4127,7 +4095,6 @@ dependencies = [
  "thiserror 2.0.21",
  "tokio",
  "tracing",
- "uuid",
  "zeroize",
  "zstd",
 ]
@@ -4152,7 +4119,6 @@ dependencies = [
  "hyper-util",
  "num-bigint 0.5.1",
  "pbkdf2",
- "proptest",
  "rcgen",
  "ring",
  "rustls",
@@ -4163,10 +4129,8 @@ dependencies = [
  "sha2 0.11.2",
  "tar",
  "tdl-protocol",
- "thiserror 2.0.21",
  "tokio",
  "tokio-rustls",
- "tracing",
  "zip",
 ]
 
@@ -4175,7 +4139,6 @@ name = "tdl-tui"
 version = "0.1.0"
 dependencies = [
  "crossterm",
- "futures-util",
  "ratatui",
  "tdl-core",
  "tdl-engine",
@@ -4185,9 +4148,6 @@ dependencies = [
  "tempfile",
  "thiserror 2.0.21",
  "tokio",
- "tracing",
- "unicode-segmentation",
- "unicode-width",
 ]
 
 [[package]]

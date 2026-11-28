@@ -233,19 +233,6 @@ SCENARIOS: list[ParitySpec] = [
         description="ExportStreamParser on 10,000-msg result.json",
     ),
     ParitySpec(
-        id="S11_texpr_eval_10000",
-        tier="synthetic",
-        kind="rust_bench",
-        rust_target="S11_texpr_eval_10000",
-        go_id="S11_texpr_eval_10000",
-        go_target="BenchmarkTExpr_Eval_10000",
-        iters=100,
-        warmup=2,
-        runs=7,
-        ops_per_iter=10000,
-        description="ExprEvaluator filter across 10,000 messages (pre-converted env)",
-    ),
-    ParitySpec(
         id="S12_tplfunc_render_1000",
         tier="synthetic",
         kind="rust_bench",
@@ -427,17 +414,6 @@ SCENARIOS: list[ParitySpec] = [
         payload_bytes=200 * 512 * 1024,
         ops_per_iter=200,
         description="StorageHandle 200x mark_chunk_done + flush + get_resume_bitmap",
-    ),
-    ParitySpec(
-        id="S11b_texpr_eval_env_10000",
-        tier="r5",
-        kind="rust_bench",
-        rust_target="S11b_texpr_eval_env_10000",
-        iters=100,
-        warmup=2,
-        runs=7,
-        ops_per_iter=10000,
-        description="ExprEvaluator filter across 10,000 EnvMessage structs (end-to-end)",
     ),
     ParitySpec(
         id="R5_1a_mtproto_1mib",
@@ -1222,7 +1198,7 @@ def main() -> int:
     parser.add_argument(
         "--rust-iters-override",
         default="",
-        help="Comma-separated ID=N overrides for Rust iters (e.g. S11_texpr_eval_10000=1)",
+        help="Comma-separated ID=N overrides for Rust iters (e.g. S12_tplfunc_render_1000=1)",
     )
     parser.add_argument("--json-out", default="", help="Write JSON results")
     parser.add_argument("--md-out", default="", help="Write Markdown tables")
@@ -1258,9 +1234,24 @@ def main() -> int:
     rust_tdl = repo_root / "target" / "release" / "tdl"
     rust_bench = repo_root / "target" / "release" / "tdl-bench"
     if not args.skip_build:
-        print("[build] Building release binaries: cargo build --release --bin tdl --bin tdl-bench", file=sys.stderr, flush=True)
+        print("[build] Building release binaries: tdl + tdl-bench", file=sys.stderr, flush=True)
         subprocess.run(
-            ["cargo", "build", "--release", "--bin", "tdl", "--bin", "tdl-bench"],
+            ["cargo", "build", "--release", "--bin", "tdl"],
+            cwd=repo_root,
+            check=True,
+        )
+        subprocess.run(
+            [
+                "cargo",
+                "build",
+                "--release",
+                "--manifest-path",
+                "benches/rust_baseline/Cargo.toml",
+                "--target-dir",
+                str(repo_root / "target"),
+                "--bin",
+                "tdl-bench",
+            ],
             cwd=repo_root,
             check=True,
         )
