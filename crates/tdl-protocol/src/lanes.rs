@@ -439,7 +439,7 @@ impl MediaLanePool {
             }
         }
 
-        let chosen = {
+        let (chosen, lease) = {
             let mut map = self.lanes.write().await;
             let vec = map.entry(dc_id).or_default();
 
@@ -453,7 +453,7 @@ impl MediaLanePool {
                 Some(best) => best.in_flight.load(Ordering::Acquire) > 0 && vec.len() < max_lanes,
             };
 
-            if should_expand {
+            let chosen = if should_expand {
                 let idx = vec.len();
                 let lane = self
                     .spawn_lane(dc_id, idx, pinned_addr, is_media_only)
@@ -466,10 +466,22 @@ impl MediaLanePool {
                 let lane = self.spawn_lane(dc_id, 0, pinned_addr, is_media_only).await;
                 vec.push(Arc::clone(&lane));
                 lane
-            }
+            };
+
+            // Reserve `in_flight` atomically before releasing `self.lanes.write()` so
+            // concurrent callers do not select the same idle lane (TOCTOU race).
+            let lease = LaneLease::new(
+                dc_id,
+                chosen.lane_index,
+                chosen.is_media_only,
+                chosen.session_id_tag,
+                Arc::clone(&chosen.in_flight),
+            );
+            (chosen, lease)
         };
 
         // Ensure auth if home_dc was not skipped above.
+        // If authorization fails, dropping `lease` decrements `chosen.in_flight` via `Drop`.
         if !self.uses_live_media_keyspace(pinned_addr, is_media_only)
             && dc_id != self.session.home_dc_id()
             && !self.auth_exported.read().await.contains(&dc_id)
@@ -477,14 +489,6 @@ impl MediaLanePool {
             self.ensure_dc_authorized(dc_id, &chosen).await?;
         }
 
-        chosen.in_flight.fetch_add(1, Ordering::AcqRel);
-        let lease = LaneLease {
-            dc_id,
-            lane_index: chosen.lane_index,
-            is_media_only: chosen.is_media_only,
-            session_id_tag: chosen.session_id_tag,
-            in_flight: Arc::clone(&chosen.in_flight),
-        };
         Ok((chosen, lease))
     }
 
@@ -550,6 +554,97 @@ impl MediaLanePool {
             for lane in vec {
                 lane.handle.quit();
             }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+
+    use tokio::sync::Barrier;
+
+    use super::*;
+
+    fn test_pool(home_dc: i32, target_dc: i32, max_lanes_per_dc: usize) -> MediaLanePool {
+        let session = Arc::new(TdlSession::new(home_dc));
+        let dummy_addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 9);
+        session.set_dc_endpoint(home_dc, dummy_addr, None, false, false);
+        session.set_dc_endpoint(target_dc, dummy_addr, None, true, false);
+        session.set_dc_endpoint(target_dc, dummy_addr, None, false, false);
+
+        let main_sender = SenderPool::with_configuration(
+            Arc::new(session.adapter()),
+            2040,
+            ConnectionParams::default(),
+        );
+        let main_handle = main_sender.handle.thin.clone();
+        drop(main_sender.runner);
+        drop(main_sender.updates);
+
+        let cfg = MediaLaneConfig {
+            max_lanes_per_dc,
+            ..MediaLaneConfig::default()
+        };
+        MediaLanePool::new(cfg, session, main_handle, None)
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn concurrent_acquire_lane_on_idle_pool_assigns_distinct_lanes() {
+        for _ in 0..10 {
+            let pool = Arc::new(test_pool(1, 2, 4));
+            pool.auth_exported.write().await.insert(2);
+
+            // Seed idle lane 0 (`in_flight == 0`) just like after the initial probe chunk.
+            let (_, warmup_lease) = pool
+                .acquire_lane(2, MediaLanePurpose::Download)
+                .await
+                .expect("warmup acquire");
+            assert_eq!(warmup_lease.lane_index, 0);
+            drop(warmup_lease);
+
+            let before = pool.metrics().await;
+            assert_eq!(before.total_lanes, 1);
+            assert_eq!(before.total_in_flight, 0);
+
+            let barrier = Arc::new(Barrier::new(2));
+            let p1 = Arc::clone(&pool);
+            let b1 = Arc::clone(&barrier);
+            let t1 = tokio::spawn(async move {
+                b1.wait().await;
+                p1.acquire_lane(2, MediaLanePurpose::Download).await
+            });
+
+            let p2 = Arc::clone(&pool);
+            let b2 = Arc::clone(&barrier);
+            let t2 = tokio::spawn(async move {
+                b2.wait().await;
+                p2.acquire_lane(2, MediaLanePurpose::Download).await
+            });
+
+            let ((lane_a, lease_a), (lane_b, lease_b)) = tokio::join!(
+                async { t1.await.expect("task 1").expect("acquire 1") },
+                async { t2.await.expect("task 2").expect("acquire 2") },
+            );
+
+            assert_ne!(
+                lease_a.lane_index, lease_b.lane_index,
+                "concurrent callers must not race onto the same idle lane"
+            );
+            assert_ne!(lane_a.session_id_tag, lane_b.session_id_tag);
+            assert_eq!(lease_a.in_flight(), 1);
+            assert_eq!(lease_b.in_flight(), 1);
+
+            let during = pool.metrics().await;
+            assert_eq!(during.total_lanes, 2);
+            assert_eq!(during.total_in_flight, 2);
+
+            drop(lease_a);
+            drop(lease_b);
+            let after = pool.metrics().await;
+            assert_eq!(after.total_in_flight, 0);
+
+            pool.shutdown().await;
         }
     }
 }

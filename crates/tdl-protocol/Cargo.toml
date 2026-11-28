@@ -24,7 +24,6 @@ rustls.workspace = true
 rustls-native-certs.workspace = true
 rustls-pki-types.workspace = true
 tokio-socks.workspace = true
-futures-util.workspace = true
 async-trait.workspace = true
 
 aes.workspace = true
