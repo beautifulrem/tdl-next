@@ -13,8 +13,6 @@ struct CooldownEntry {
     deadline: Instant,
     until_ms: i64,
     kind: RateLimitKind,
-    #[allow(dead_code)]
-    premium: bool,
 }
 
 /// Shared per-DC and per-peer rate-limit cooldown tracker.
@@ -42,7 +40,7 @@ impl CooldownRegistry {
             .dc_cooldowns
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        insert_monotonic(&mut guard, dc_id, seconds, kind, premium)
+        insert_monotonic(&mut guard, dc_id, seconds, kind)
     }
 
     /// Records a `TAKEOUT_INIT_DELAY_X` cooldown on `dc_id`.
@@ -51,13 +49,7 @@ impl CooldownRegistry {
             .dc_cooldowns
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        insert_monotonic(
-            &mut guard,
-            dc_id,
-            seconds,
-            RateLimitKind::TakeoutInitDelay,
-            false,
-        )
+        insert_monotonic(&mut guard, dc_id, seconds, RateLimitKind::TakeoutInitDelay)
     }
 
     /// Records a per-peer `SLOWMODE_WAIT_X` cooldown.
@@ -66,13 +58,7 @@ impl CooldownRegistry {
             .peer_cooldowns
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        insert_monotonic(
-            &mut guard,
-            peer_id,
-            seconds,
-            RateLimitKind::SlowmodeWait,
-            false,
-        )
+        insert_monotonic(&mut guard, peer_id, seconds, RateLimitKind::SlowmodeWait)
     }
 
     /// Waits cooperatively until `dc_id` has no active flood cooldown, or returns `Canceled`.
@@ -257,7 +243,6 @@ fn insert_monotonic<K: Eq + std::hash::Hash>(
     key: K,
     seconds: u32,
     kind: RateLimitKind,
-    premium: bool,
 ) -> i64 {
     let wait_dur = Duration::from_secs(u64::from(seconds.max(1)));
     let now_inst = Instant::now();
@@ -270,7 +255,6 @@ fn insert_monotonic<K: Eq + std::hash::Hash>(
             existing.deadline = deadline;
             existing.until_ms = until_ms;
             existing.kind = kind;
-            existing.premium = premium;
             until_ms
         }
         None => {
@@ -280,7 +264,6 @@ fn insert_monotonic<K: Eq + std::hash::Hash>(
                     deadline,
                     until_ms,
                     kind,
-                    premium,
                 },
             );
             until_ms
