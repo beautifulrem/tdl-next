@@ -204,14 +204,13 @@ impl StorageHandle {
         self.inner
             .read_pool
             .query(move |conn| {
-                let row: Option<NamespaceRawRow> = conn
-                    .query_row(
-                        "SELECT namespace, app_kind, api_id, home_dc, user_id, username,
-                                first_name, last_name, is_bot, secret_ref, created_at_ms, updated_at_ms
-                         FROM namespaces WHERE namespace = ?1;",
-                        params![ns_str],
-                        row_to_namespace_raw,
-                    )
+                let mut stmt = conn.prepare_cached(
+                    "SELECT namespace, app_kind, api_id, home_dc, user_id, username,
+                            first_name, last_name, is_bot, secret_ref, created_at_ms, updated_at_ms
+                     FROM namespaces WHERE namespace = ?1;",
+                )?;
+                let row: Option<NamespaceRawRow> = stmt
+                    .query_row(params![ns_str], row_to_namespace_raw)
                     .optional()?;
                 row.map(raw_to_namespace_record).transpose()
             })
@@ -223,7 +222,7 @@ impl StorageHandle {
         self.inner
             .read_pool
             .query(|conn| {
-                let mut stmt = conn.prepare(
+                let mut stmt = conn.prepare_cached(
                     "SELECT namespace, app_kind, api_id, home_dc, user_id, username,
                             first_name, last_name, is_bot, secret_ref, created_at_ms, updated_at_ms
                      FROM namespaces ORDER BY namespace ASC;",
@@ -402,35 +401,54 @@ impl StorageHandle {
                 .inner
                 .read_pool
                 .query(move |conn| {
-                    let mut sql = String::from(
+                    const SQL_ALL: &str =
                         "SELECT t.id, t.namespace, t.kind, t.state, t.total_size, t.media_json,
                                 t.source_link_json, t.destination, t.staging_path, t.created_at_ms,
                                 t.updated_at_ms, t.rate_limit_until_ms, t.attempt, t.last_error,
                                 b.compact_ranges
                          FROM tasks t
-                         LEFT JOIN chunk_bitmaps b ON b.task_id = t.id",
-                    );
-                    let mut clauses = Vec::new();
-                    let mut binds: Vec<String> = Vec::new();
-                    if let Some(ns) = ns_q {
-                        clauses.push("t.namespace = ?");
-                        binds.push(ns);
-                    }
-                    if let Some(st) = st_q {
-                        clauses.push("t.state = ?");
-                        binds.push(st);
-                    }
-                    if !clauses.is_empty() {
-                        sql.push_str(" WHERE ");
-                        sql.push_str(&clauses.join(" AND "));
-                    }
-                    sql.push_str(" ORDER BY t.created_at_ms ASC, t.id ASC;");
+                         LEFT JOIN chunk_bitmaps b ON b.task_id = t.id
+                         ORDER BY t.created_at_ms ASC, t.id ASC;";
+                    const SQL_BY_NS: &str =
+                        "SELECT t.id, t.namespace, t.kind, t.state, t.total_size, t.media_json,
+                                t.source_link_json, t.destination, t.staging_path, t.created_at_ms,
+                                t.updated_at_ms, t.rate_limit_until_ms, t.attempt, t.last_error,
+                                b.compact_ranges
+                         FROM tasks t
+                         LEFT JOIN chunk_bitmaps b ON b.task_id = t.id
+                         WHERE t.namespace = ?1
+                         ORDER BY t.created_at_ms ASC, t.id ASC;";
+                    const SQL_BY_STATE: &str =
+                        "SELECT t.id, t.namespace, t.kind, t.state, t.total_size, t.media_json,
+                                t.source_link_json, t.destination, t.staging_path, t.created_at_ms,
+                                t.updated_at_ms, t.rate_limit_until_ms, t.attempt, t.last_error,
+                                b.compact_ranges
+                         FROM tasks t
+                         LEFT JOIN chunk_bitmaps b ON b.task_id = t.id
+                         WHERE t.state = ?1
+                         ORDER BY t.created_at_ms ASC, t.id ASC;";
+                    const SQL_BY_NS_STATE: &str =
+                        "SELECT t.id, t.namespace, t.kind, t.state, t.total_size, t.media_json,
+                                t.source_link_json, t.destination, t.staging_path, t.created_at_ms,
+                                t.updated_at_ms, t.rate_limit_until_ms, t.attempt, t.last_error,
+                                b.compact_ranges
+                         FROM tasks t
+                         LEFT JOIN chunk_bitmaps b ON b.task_id = t.id
+                         WHERE t.namespace = ?1 AND t.state = ?2
+                         ORDER BY t.created_at_ms ASC, t.id ASC;";
 
-                    let mut stmt = conn.prepare(&sql)?;
-                    let mut rows = match binds.len() {
-                        0 => stmt.query([])?,
-                        1 => stmt.query(params![binds[0]])?,
-                        _ => stmt.query(params![binds[0], binds[1]])?,
+                    let sql = match (&ns_q, &st_q) {
+                        (None, None) => SQL_ALL,
+                        (Some(_), None) => SQL_BY_NS,
+                        (None, Some(_)) => SQL_BY_STATE,
+                        (Some(_), Some(_)) => SQL_BY_NS_STATE,
+                    };
+                    let mut stmt = conn.prepare_cached(sql)?;
+                    let mut rows = match (ns_q.as_deref(), st_q.as_deref()) {
+                        (None, None) => stmt.query([])?,
+                        (Some(ns), None) => stmt.query(params![ns])?,
+                        (None, Some(st)) => stmt.query(params![st])?,
+                        (Some(ns), Some(st)) => stmt.query(params![ns, st])?,
                     };
                     let mut out = Vec::new();
                     while let Some(row) = rows.next()? {
@@ -695,7 +713,7 @@ impl StorageHandle {
         self.inner
             .read_pool
             .query(move |conn| {
-                let mut stmt = conn.prepare(
+                let mut stmt = conn.prepare_cached(
                     "SELECT id, task_id, namespace, kind, final_state, destination,
                             total_bytes, duration_ms, completed_at_ms, error_summary
                      FROM transfer_history
@@ -770,7 +788,7 @@ impl StorageHandle {
         self.inner
             .read_pool
             .query(move |conn| {
-                let mut stmt = conn.prepare(
+                let mut stmt = conn.prepare_cached(
                     "SELECT peer_kind, peer_id, access_hash, bot, is_self,
                             username, title, phone, contacts_hash
                      FROM peer_cache WHERE namespace = ?1
@@ -839,7 +857,7 @@ impl StorageHandle {
         self.inner
             .read_pool
             .query(move |conn| {
-                let mut stmt = conn.prepare(
+                let mut stmt = conn.prepare_cached(
                     "SELECT dc_id, ipv4, ipv6, media_only_addr, cdn_addr
                      FROM dc_endpoints WHERE namespace = ?1 ORDER BY dc_id ASC;",
                 )?;
@@ -891,14 +909,16 @@ impl StorageHandle {
         self.inner
             .read_pool
             .query(move |conn| {
-                let base: Option<(i32, i32, i32, i32)> = conn
-                    .query_row(
+                let base: Option<(i32, i32, i32, i32)> = {
+                    let mut stmt = conn.prepare_cached(
                         "SELECT pts, qts, date, seq FROM updates_state WHERE namespace = ?1;",
-                        params![ns_str],
-                        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
-                    )
-                    .optional()?;
-                let mut stmt = conn.prepare(
+                    )?;
+                    stmt.query_row(params![&ns_str], |r| {
+                        Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))
+                    })
+                    .optional()?
+                };
+                let mut stmt = conn.prepare_cached(
                     "SELECT channel_id, pts FROM channel_updates_state WHERE namespace = ?1 ORDER BY channel_id ASC;",
                 )?;
                 let ch_rows = stmt.query_map(params![ns_str], |r| {
@@ -964,7 +984,7 @@ impl StorageHandle {
         self.inner
             .read_pool
             .query(move |conn| {
-                let mut stmt = conn.prepare(
+                let mut stmt = conn.prepare_cached(
                     "SELECT id, namespace, changed_at_ms, summary_json
                      FROM config_audit WHERE namespace = ?1
                      ORDER BY changed_at_ms DESC, id DESC LIMIT ?2;",
@@ -1019,13 +1039,9 @@ impl StorageHandle {
         self.inner
             .read_pool
             .query(move |conn| {
-                Ok(conn
-                    .query_row(
-                        "SELECT value_json FROM app_metadata WHERE key = ?1;",
-                        params![key_str],
-                        |r| r.get(0),
-                    )
-                    .optional()?)
+                let mut stmt =
+                    conn.prepare_cached("SELECT value_json FROM app_metadata WHERE key = ?1;")?;
+                Ok(stmt.query_row(params![key_str], |r| r.get(0)).optional()?)
             })
             .await
     }

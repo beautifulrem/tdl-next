@@ -58,8 +58,18 @@ impl WalReadPool {
 
             let res = f(&conn);
 
-            // Return connection to idle pool if healthy.
-            if !matches!(res, Err(StorageError::DatabaseCorrupted(_))) {
+            // Never return a reader connection with an open transaction/snapshot to the idle pool,
+            // since a pinned WAL read snapshot blocks `PRAGMA wal_checkpoint(TRUNCATE)`.
+            let healthy = if !conn.is_autocommit() {
+                tracing::warn!(
+                    "rolling back uncommitted transaction on pooled WAL reader connection"
+                );
+                conn.execute_batch("ROLLBACK;").is_ok() && conn.is_autocommit()
+            } else {
+                true
+            };
+
+            if healthy && !matches!(res, Err(StorageError::DatabaseCorrupted(_))) {
                 let mut guard = idle.lock().unwrap_or_else(|p| p.into_inner());
                 if guard.len() < max_conns {
                     guard.push(conn);
@@ -69,5 +79,46 @@ impl WalReadPool {
         })
         .await
         .map_err(|e| StorageError::Sqlite(format!("read task panicked: {e}")))?
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::migrations::{is_storage_busy, open_writer_connection};
+
+    #[tokio::test]
+    async fn reader_pool_rolls_back_dangling_transaction_before_reuse() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let db_path = tmp.path().join("tdl.sqlite");
+        let writer = open_writer_connection(&db_path, 100).expect("open writer");
+        let pool = WalReadPool::new(db_path, 1).expect("open pool");
+
+        pool.query(|conn| {
+            conn.execute_batch("BEGIN DEFERRED; SELECT COUNT(*) FROM namespaces;")?;
+            assert!(!conn.is_autocommit());
+            Ok(())
+        })
+        .await
+        .expect("dangling tx query");
+
+        pool.query(|conn| {
+            assert!(
+                conn.is_autocommit(),
+                "pooled connection must be restored to autocommit"
+            );
+            Ok(())
+        })
+        .await
+        .expect("reused query");
+
+        let busy_frames: i64 = writer
+            .query_row("PRAGMA wal_checkpoint(TRUNCATE);", [], |r| r.get(0))
+            .expect("checkpoint");
+        assert_eq!(busy_frames, 0, "no reader snapshot should block checkpoint");
+
+        assert!(is_storage_busy(&StorageError::Sqlite(
+            "database schema is locked".to_string()
+        )));
     }
 }

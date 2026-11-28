@@ -414,14 +414,12 @@ fn stage_chunk_done(
         return Ok(true);
     }
 
-    let task_exists = conn
-        .query_row(
-            "SELECT 1 FROM tasks WHERE id = ?1;",
-            params![upd.task_id.to_string()],
-            |_| Ok(()),
-        )
-        .optional()?
-        .is_some();
+    let task_exists = {
+        let mut stmt = conn.prepare_cached("SELECT 1 FROM tasks WHERE id = ?1;")?;
+        stmt.query_row(params![upd.task_id.to_string()], |_| Ok(()))
+            .optional()?
+            .is_some()
+    };
     if !task_exists {
         tracing::warn!(task_id = %upd.task_id, "dropping chunk bitmap update for missing or deleted task");
         decrement_or_remove_overlay(overlay, upd.task_id, 1);
@@ -483,7 +481,7 @@ fn flush_pending_bitmaps(
     let mut dropped_counts: Vec<(TransferId, usize)> = Vec::new();
     let mut existing_entries: Vec<(TransferId, &PendingBitmap)> = Vec::with_capacity(pending.len());
     {
-        let mut check_stmt = tx.prepare("SELECT 1 FROM tasks WHERE id = ?1;")?;
+        let mut check_stmt = tx.prepare_cached("SELECT 1 FROM tasks WHERE id = ?1;")?;
         for (task_id, entry) in pending.iter() {
             let task_id_str = task_id.to_string();
             let exists = check_stmt
@@ -518,7 +516,7 @@ fn flush_pending_bitmaps(
         let compact = entry.bitmap.to_compact_bytes();
         let crc_i64 = entry.part_header_crc32.map(i64::from);
         let exec_res = {
-            let mut upsert_stmt = tx.prepare(upsert_sql)?;
+            let mut upsert_stmt = tx.prepare_cached(upsert_sql)?;
             upsert_stmt.execute(params![
                 &task_id_str,
                 total_i64,
@@ -552,7 +550,7 @@ fn flush_pending_bitmaps(
 
             let mut sp = tx.savepoint()?;
             let exec_res = {
-                let mut upsert_stmt = sp.prepare(upsert_sql)?;
+                let mut upsert_stmt = sp.prepare_cached(upsert_sql)?;
                 upsert_stmt.execute(params![
                     &task_id_str,
                     total_i64,
@@ -894,12 +892,12 @@ fn ensure_namespace_in_tx(
     home_dc: i32,
     now_ms: i64,
 ) -> Result<(), StorageError> {
-    conn.execute(
+    let mut stmt = conn.prepare_cached(
         "INSERT INTO namespaces (namespace, app_kind, api_id, home_dc, created_at_ms, updated_at_ms)
          VALUES (?1, ?2, ?3, ?4, ?5, ?5)
          ON CONFLICT(namespace) DO NOTHING;",
-        params![ns.as_str(), app_kind, api_id, home_dc, now_ms],
     )?;
+    stmt.execute(params![ns.as_str(), app_kind, api_id, home_dc, now_ms])?;
     Ok(())
 }
 
@@ -921,7 +919,7 @@ fn upsert_namespace_profile_in_tx(
     tx: &Connection,
     rec: &NamespaceRecord,
 ) -> Result<(), StorageError> {
-    tx.execute(
+    let mut stmt = tx.prepare_cached(
         "INSERT INTO namespaces (
              namespace, app_kind, api_id, home_dc, user_id, username, first_name, last_name,
              is_bot, secret_ref, created_at_ms, updated_at_ms
@@ -937,21 +935,21 @@ fn upsert_namespace_profile_in_tx(
              is_bot = excluded.is_bot,
              secret_ref = excluded.secret_ref,
              updated_at_ms = excluded.updated_at_ms;",
-        params![
-            rec.namespace.as_str(),
-            rec.app_kind,
-            rec.api_id,
-            rec.home_dc,
-            rec.user_id,
-            rec.username,
-            rec.first_name,
-            rec.last_name,
-            i64::from(rec.is_bot),
-            rec.secret_ref,
-            rec.created_at_ms,
-            rec.updated_at_ms,
-        ],
     )?;
+    stmt.execute(params![
+        rec.namespace.as_str(),
+        rec.app_kind,
+        rec.api_id,
+        rec.home_dc,
+        rec.user_id,
+        rec.username,
+        rec.first_name,
+        rec.last_name,
+        i64::from(rec.is_bot),
+        rec.secret_ref,
+        rec.created_at_ms,
+        rec.updated_at_ms,
+    ])?;
     Ok(())
 }
 
@@ -974,7 +972,7 @@ fn delete_namespace_tx(
     let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
     let mut task_ids: Vec<TransferId> = Vec::new();
     {
-        let mut stmt = tx.prepare("SELECT id FROM tasks WHERE namespace = ?1;")?;
+        let mut stmt = tx.prepare_cached("SELECT id FROM tasks WHERE namespace = ?1;")?;
         let rows = stmt.query_map(params![ns.as_str()], |row| row.get::<_, String>(0))?;
         for r in rows {
             if let Ok(id) = r?.parse::<TransferId>() {
@@ -982,10 +980,10 @@ fn delete_namespace_tx(
             }
         }
     }
-    tx.execute(
-        "DELETE FROM namespaces WHERE namespace = ?1;",
-        params![ns.as_str()],
-    )?;
+    {
+        let mut stmt = tx.prepare_cached("DELETE FROM namespaces WHERE namespace = ?1;")?;
+        stmt.execute(params![ns.as_str()])?;
+    }
     let _seq_guard = SeqGuard::begin(flush_seq);
     tx.commit()?;
 
@@ -1032,26 +1030,28 @@ fn upsert_task_tx(
     let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
     ensure_namespace_in_tx(&tx, &task.namespace, "builtin", None, 2, task.created_at_ms)?;
 
-    tx.execute(
-        "INSERT INTO tasks (
-             id, namespace, kind, state, total_size, media_json, source_link_json,
-             destination, staging_path, created_at_ms, updated_at_ms, rate_limit_until_ms,
-             attempt, last_error
-         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)
-         ON CONFLICT(id) DO UPDATE SET
-             namespace = excluded.namespace,
-             kind = excluded.kind,
-             state = excluded.state,
-             total_size = excluded.total_size,
-             media_json = excluded.media_json,
-             source_link_json = excluded.source_link_json,
-             destination = excluded.destination,
-             staging_path = excluded.staging_path,
-             updated_at_ms = excluded.updated_at_ms,
-             rate_limit_until_ms = excluded.rate_limit_until_ms,
-             attempt = excluded.attempt,
-             last_error = excluded.last_error;",
-        params![
+    {
+        let mut stmt = tx.prepare_cached(
+            "INSERT INTO tasks (
+                 id, namespace, kind, state, total_size, media_json, source_link_json,
+                 destination, staging_path, created_at_ms, updated_at_ms, rate_limit_until_ms,
+                 attempt, last_error
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)
+             ON CONFLICT(id) DO UPDATE SET
+                 namespace = excluded.namespace,
+                 kind = excluded.kind,
+                 state = excluded.state,
+                 total_size = excluded.total_size,
+                 media_json = excluded.media_json,
+                 source_link_json = excluded.source_link_json,
+                 destination = excluded.destination,
+                 staging_path = excluded.staging_path,
+                 updated_at_ms = excluded.updated_at_ms,
+                 rate_limit_until_ms = excluded.rate_limit_until_ms,
+                 attempt = excluded.attempt,
+                 last_error = excluded.last_error;",
+        )?;
+        stmt.execute(params![
             task.id.to_string(),
             task.namespace.as_str(),
             transfer_kind_to_str(task.kind),
@@ -1066,27 +1066,29 @@ fn upsert_task_tx(
             task.rate_limit_until_ms,
             i64::from(task.attempt),
             task.last_error,
-        ],
-    )?;
+        ])?;
+    }
 
-    tx.execute(
-        "INSERT INTO chunk_bitmaps (task_id, total_size, completed_bytes, compact_ranges, part_header_crc32, updated_at_ms)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6)
-         ON CONFLICT(task_id) DO UPDATE SET
-             total_size = excluded.total_size,
-             completed_bytes = excluded.completed_bytes,
-             compact_ranges = excluded.compact_ranges,
-             part_header_crc32 = COALESCE(excluded.part_header_crc32, chunk_bitmaps.part_header_crc32),
-             updated_at_ms = excluded.updated_at_ms;",
-        params![
+    {
+        let mut stmt = tx.prepare_cached(
+            "INSERT INTO chunk_bitmaps (task_id, total_size, completed_bytes, compact_ranges, part_header_crc32, updated_at_ms)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+             ON CONFLICT(task_id) DO UPDATE SET
+                 total_size = excluded.total_size,
+                 completed_bytes = excluded.completed_bytes,
+                 compact_ranges = excluded.compact_ranges,
+                 part_header_crc32 = COALESCE(excluded.part_header_crc32, chunk_bitmaps.part_header_crc32),
+                 updated_at_ms = excluded.updated_at_ms;",
+        )?;
+        stmt.execute(params![
             task.id.to_string(),
             total_size_i64,
             completed_i64,
             compact,
             part_header_crc32.map(i64::from),
             task.updated_at_ms,
-        ],
-    )?;
+        ])?;
+    }
 
     let _seq_guard = SeqGuard::begin(flush_seq);
     tx.commit()?;
@@ -1121,23 +1123,25 @@ fn update_task_state_tx(
         task.last_error = Some(err);
     }
 
-    tx.execute(
-        "UPDATE tasks
-         SET state = ?1,
-             updated_at_ms = ?2,
-             rate_limit_until_ms = ?3,
-             attempt = ?4,
-             last_error = ?5
-         WHERE id = ?6;",
-        params![
+    {
+        let mut stmt = tx.prepare_cached(
+            "UPDATE tasks
+             SET state = ?1,
+                 updated_at_ms = ?2,
+                 rate_limit_until_ms = ?3,
+                 attempt = ?4,
+                 last_error = ?5
+             WHERE id = ?6;",
+        )?;
+        stmt.execute(params![
             transfer_state_to_str(task.state),
             task.updated_at_ms,
             task.rate_limit_until_ms,
             i64::from(task.attempt),
             task.last_error,
             task.id.to_string(),
-        ],
-    )?;
+        ])?;
+    }
 
     if task.state.is_terminal() || task.state == TransferState::Failed {
         let total_bytes = u64_to_i64(task.bitmap.total_size(), "total_size")?;
@@ -1146,23 +1150,23 @@ fn update_task_state_tx(
             .destination
             .as_ref()
             .map(|p| p.to_string_lossy().into_owned());
-        tx.execute(
+        let mut stmt = tx.prepare_cached(
             "INSERT INTO transfer_history (
                  task_id, namespace, kind, final_state, destination, total_bytes,
                  duration_ms, completed_at_ms, error_summary
              ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9);",
-            params![
-                task.id.to_string(),
-                task.namespace.as_str(),
-                transfer_kind_to_str(task.kind),
-                transfer_state_to_str(task.state),
-                dest_str,
-                total_bytes,
-                duration_ms,
-                task.updated_at_ms,
-                task.last_error,
-            ],
         )?;
+        stmt.execute(params![
+            task.id.to_string(),
+            task.namespace.as_str(),
+            transfer_kind_to_str(task.kind),
+            transfer_state_to_str(task.state),
+            dest_str,
+            total_bytes,
+            duration_ms,
+            task.updated_at_ms,
+            task.last_error,
+        ])?;
     }
 
     tx.commit()?;
@@ -1176,7 +1180,10 @@ fn delete_task_tx(
     flush_seq: &AtomicU64,
 ) -> Result<(), StorageError> {
     let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-    tx.execute("DELETE FROM tasks WHERE id = ?1;", params![id.to_string()])?;
+    {
+        let mut stmt = tx.prepare_cached("DELETE FROM tasks WHERE id = ?1;")?;
+        stmt.execute(params![id.to_string()])?;
+    }
     let _seq_guard = SeqGuard::begin(flush_seq);
     tx.commit()?;
     let mut guard = overlay.write().unwrap_or_else(|p| p.into_inner());
@@ -1194,16 +1201,23 @@ fn reset_bitmap_tx(
 ) -> Result<(), StorageError> {
     let total_i64 = u64_to_i64(total_size, "total_size")?;
     let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-    tx.execute(
-        "UPDATE chunk_bitmaps
-         SET total_size = ?1,
-             completed_bytes = 0,
-             compact_ranges = ?2,
-             part_header_crc32 = NULL,
-             updated_at_ms = ?3
-         WHERE task_id = ?4;",
-        params![total_i64, Vec::<u8>::new(), now_ms, task_id.to_string()],
-    )?;
+    {
+        let mut stmt = tx.prepare_cached(
+            "UPDATE chunk_bitmaps
+             SET total_size = ?1,
+                 completed_bytes = 0,
+                 compact_ranges = ?2,
+                 part_header_crc32 = NULL,
+                 updated_at_ms = ?3
+             WHERE task_id = ?4;",
+        )?;
+        stmt.execute(params![
+            total_i64,
+            Vec::<u8>::new(),
+            now_ms,
+            task_id.to_string()
+        ])?;
+    }
     let _seq_guard = SeqGuard::begin(flush_seq);
     tx.commit()?;
     let mut guard = overlay.write().unwrap_or_else(|p| p.into_inner());
@@ -1229,12 +1243,14 @@ fn record_history_tx(
         2,
         entry.completed_at_ms,
     )?;
-    tx.execute(
-        "INSERT INTO transfer_history (
-             task_id, namespace, kind, final_state, destination, total_bytes,
-             duration_ms, completed_at_ms, error_summary
-         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9);",
-        params![
+    {
+        let mut stmt = tx.prepare_cached(
+            "INSERT INTO transfer_history (
+                 task_id, namespace, kind, final_state, destination, total_bytes,
+                 duration_ms, completed_at_ms, error_summary
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9);",
+        )?;
+        stmt.execute(params![
             entry.task_id.to_string(),
             entry.namespace.as_str(),
             transfer_kind_to_str(entry.kind),
@@ -1244,8 +1260,8 @@ fn record_history_tx(
             entry.duration_ms,
             entry.completed_at_ms,
             entry.error_summary,
-        ],
-    )?;
+        ])?;
+    }
     tx.commit()?;
     Ok(())
 }
@@ -1259,7 +1275,7 @@ fn upsert_peers_in_tx(
     if peers.is_empty() {
         return Ok(());
     }
-    let mut stmt = tx.prepare(
+    let mut stmt = tx.prepare_cached(
         "INSERT INTO peer_cache (
              namespace, peer_kind, peer_id, access_hash, bot, is_self,
              username, title, phone, contacts_hash, updated_at_ms
@@ -1311,11 +1327,11 @@ fn save_dc_endpoints_in_tx(
     endpoints: &[DcEndpointRecord],
     now_ms: i64,
 ) -> Result<(), StorageError> {
-    tx.execute(
-        "DELETE FROM dc_endpoints WHERE namespace = ?1;",
-        params![ns.as_str()],
-    )?;
-    let mut stmt = tx.prepare(
+    {
+        let mut del = tx.prepare_cached("DELETE FROM dc_endpoints WHERE namespace = ?1;")?;
+        del.execute(params![ns.as_str()])?;
+    }
+    let mut stmt = tx.prepare_cached(
         "INSERT INTO dc_endpoints (
              namespace, dc_id, ipv4, ipv6, media_only_addr, cdn_addr, updated_at_ms
          ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7);",
@@ -1353,29 +1369,32 @@ fn save_updates_state_in_tx(
     state: &SnapshotUpdatesState,
     now_ms: i64,
 ) -> Result<(), StorageError> {
-    tx.execute(
-        "INSERT INTO updates_state (namespace, pts, qts, date, seq, updated_at_ms)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6)
-         ON CONFLICT(namespace) DO UPDATE SET
-             pts = excluded.pts,
-             qts = excluded.qts,
-             date = excluded.date,
-             seq = excluded.seq,
-             updated_at_ms = excluded.updated_at_ms;",
-        params![
+    {
+        let mut stmt = tx.prepare_cached(
+            "INSERT INTO updates_state (namespace, pts, qts, date, seq, updated_at_ms)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+             ON CONFLICT(namespace) DO UPDATE SET
+                 pts = excluded.pts,
+                 qts = excluded.qts,
+                 date = excluded.date,
+                 seq = excluded.seq,
+                 updated_at_ms = excluded.updated_at_ms;",
+        )?;
+        stmt.execute(params![
             ns.as_str(),
             state.pts,
             state.qts,
             state.date,
             state.seq,
             now_ms
-        ],
-    )?;
-    tx.execute(
-        "DELETE FROM channel_updates_state WHERE namespace = ?1;",
-        params![ns.as_str()],
-    )?;
-    let mut stmt = tx.prepare(
+        ])?;
+    }
+    {
+        let mut del =
+            tx.prepare_cached("DELETE FROM channel_updates_state WHERE namespace = ?1;")?;
+        del.execute(params![ns.as_str()])?;
+    }
+    let mut stmt = tx.prepare_cached(
         "INSERT INTO channel_updates_state (namespace, channel_id, pts, updated_at_ms)
          VALUES (?1, ?2, ?3, ?4);",
     )?;
@@ -1407,10 +1426,12 @@ fn save_config_audit_tx(
     let summary_json = serde_json::to_string(summary)
         .map_err(|e| StorageError::Sqlite(format!("serialize config audit: {e}")))?;
     let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-    tx.execute(
-        "INSERT INTO config_audit (namespace, changed_at_ms, summary_json) VALUES (?1, ?2, ?3);",
-        params![ns.as_str(), now_ms, summary_json],
-    )?;
+    {
+        let mut stmt = tx.prepare_cached(
+            "INSERT INTO config_audit (namespace, changed_at_ms, summary_json) VALUES (?1, ?2, ?3);",
+        )?;
+        stmt.execute(params![ns.as_str(), now_ms, summary_json])?;
+    }
     tx.commit()?;
     Ok(())
 }
@@ -1422,14 +1443,16 @@ fn save_app_metadata_tx(
     now_ms: i64,
 ) -> Result<(), StorageError> {
     let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-    tx.execute(
-        "INSERT INTO app_metadata (key, value_json, updated_at_ms)
-         VALUES (?1, ?2, ?3)
-         ON CONFLICT(key) DO UPDATE SET
-             value_json = excluded.value_json,
-             updated_at_ms = excluded.updated_at_ms;",
-        params![key, value_json, now_ms],
-    )?;
+    {
+        let mut stmt = tx.prepare_cached(
+            "INSERT INTO app_metadata (key, value_json, updated_at_ms)
+             VALUES (?1, ?2, ?3)
+             ON CONFLICT(key) DO UPDATE SET
+                 value_json = excluded.value_json,
+                 updated_at_ms = excluded.updated_at_ms;",
+        )?;
+        stmt.execute(params![key, value_json, now_ms])?;
+    }
     tx.commit()?;
     Ok(())
 }
@@ -1450,23 +1473,23 @@ fn save_session_split_in_tx(
     peers: &[CachedPeerRecord],
     now_ms: i64,
 ) -> Result<(), StorageError> {
-    let existing: Option<ExistingNamespaceRow> = tx
-        .query_row(
+    let existing: Option<ExistingNamespaceRow> = {
+        let mut stmt = tx.prepare_cached(
             "SELECT user_id, username, first_name, last_name, is_bot, created_at_ms
              FROM namespaces WHERE namespace = ?1;",
-            params![ns.as_str()],
-            |r| {
-                Ok(ExistingNamespaceRow {
-                    user_id: r.get(0)?,
-                    username: r.get(1)?,
-                    first_name: r.get(2)?,
-                    last_name: r.get(3)?,
-                    is_bot: r.get(4)?,
-                    created_at_ms: r.get(5)?,
-                })
-            },
-        )
-        .optional()?;
+        )?;
+        stmt.query_row(params![ns.as_str()], |r| {
+            Ok(ExistingNamespaceRow {
+                user_id: r.get(0)?,
+                username: r.get(1)?,
+                first_name: r.get(2)?,
+                last_name: r.get(3)?,
+                is_bot: r.get(4)?,
+                created_at_ms: r.get(5)?,
+            })
+        })
+        .optional()?
+    };
 
     let rec = match existing {
         Some(prev) => {
@@ -1589,13 +1612,15 @@ pub(crate) fn load_bitmap_row(
     conn: &Connection,
     task_id: TransferId,
 ) -> Result<Option<(ChunkBitmap, Option<u32>)>, StorageError> {
-    let row: Option<(i64, Vec<u8>, Option<i64>)> = conn
-        .query_row(
+    let row: Option<(i64, Vec<u8>, Option<i64>)> = {
+        let mut stmt = conn.prepare_cached(
             "SELECT total_size, compact_ranges, part_header_crc32 FROM chunk_bitmaps WHERE task_id = ?1;",
-            params![task_id.to_string()],
-            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
-        )
-        .optional()?;
+        )?;
+        stmt.query_row(params![task_id.to_string()], |r| {
+            Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+        })
+        .optional()?
+    };
     let Some((total_i64, compact, crc_opt)) = row else {
         return Ok(None);
     };
@@ -1615,8 +1640,8 @@ pub(crate) fn load_task_row(
     conn: &Connection,
     task_id: TransferId,
 ) -> Result<Option<TransferTask>, StorageError> {
-    let row: Option<TaskRawRow> = conn
-        .query_row(
+    let row: Option<TaskRawRow> = {
+        let mut stmt = conn.prepare_cached(
             "SELECT t.id, t.namespace, t.kind, t.state, t.total_size, t.media_json, t.source_link_json,
                     t.destination, t.staging_path, t.created_at_ms, t.updated_at_ms,
                     t.rate_limit_until_ms, t.attempt, t.last_error,
@@ -1624,10 +1649,10 @@ pub(crate) fn load_task_row(
              FROM tasks t
              LEFT JOIN chunk_bitmaps b ON b.task_id = t.id
              WHERE t.id = ?1;",
-            params![task_id.to_string()],
-            row_to_raw_task,
-        )
-        .optional()?;
+        )?;
+        stmt.query_row(params![task_id.to_string()], row_to_raw_task)
+            .optional()?
+    };
     row.map(raw_task_to_domain).transpose()
 }
 

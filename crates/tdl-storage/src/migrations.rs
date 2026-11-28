@@ -18,12 +18,17 @@ fn is_rusqlite_busy(err: &rusqlite::Error) -> bool {
     )
 }
 
-fn is_storage_busy(err: &StorageError) -> bool {
-    matches!(
-        err,
-        StorageError::Sqlite(msg)
-            if msg.contains("database is locked") || msg.contains("database table is locked")
-    )
+pub(crate) fn is_storage_busy(err: &StorageError) -> bool {
+    match err {
+        StorageError::Sqlite(msg) => {
+            let lower = msg.to_ascii_lowercase();
+            lower.contains("database is locked")
+                || lower.contains("database table is locked")
+                || lower.contains("database schema is locked")
+                || lower.contains("schema is locked")
+        }
+        _ => false,
+    }
 }
 
 fn busy_backoff(attempt: u32) -> Duration {
@@ -58,7 +63,7 @@ pub fn open_writer_connection(db_path: &Path, now_ms: i64) -> Result<Connection,
 
         let init_res = (|| -> Result<(), StorageError> {
             configure_writer_pragmas(&conn)?;
-            verify_integrity(&conn)?;
+            verify_quick_check(&conn)?;
             run_migrations(&mut conn, now_ms)?;
             enforce_db_sidecar_permissions(db_path)?;
             Ok(())
@@ -135,9 +140,23 @@ pub fn configure_reader_pragmas(conn: &Connection) -> Result<(), StorageError> {
     Ok(())
 }
 
-/// Runs `PRAGMA integrity_check` and fails closed if SQLite reports anything other than `"ok"`.
+/// Runs fast `PRAGMA quick_check(1)` on startup and fails closed on structural corruption.
+pub fn verify_quick_check(conn: &Connection) -> Result<(), StorageError> {
+    let msg = run_pragma_check(conn, "PRAGMA quick_check(1);")?;
+    if msg.eq_ignore_ascii_case("ok") {
+        Ok(())
+    } else {
+        Err(StorageError::DatabaseCorrupted(msg))
+    }
+}
+
+/// Runs full `PRAGMA integrity_check` for explicit diagnostics and fails closed if not `"ok"`.
 pub fn verify_integrity(conn: &Connection) -> Result<String, StorageError> {
-    let mut stmt = conn.prepare("PRAGMA integrity_check;").map_err(|e| {
+    run_pragma_check(conn, "PRAGMA integrity_check;")
+}
+
+fn run_pragma_check(conn: &Connection, sql: &str) -> Result<String, StorageError> {
+    let mut stmt = conn.prepare(sql).map_err(|e| {
         if is_rusqlite_busy(&e) {
             StorageError::Sqlite(e.to_string())
         } else {
