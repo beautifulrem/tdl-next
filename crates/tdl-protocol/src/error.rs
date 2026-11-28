@@ -37,9 +37,6 @@ pub enum ProtocolError {
     #[error("CDN redirect to DC {}", .0.dc_id)]
     CdnRedirect(Box<CdnRedirectInfo>),
 
-    #[error("CDN reupload needed (token len={})", request_token.len())]
-    CdnReuploadNeeded { request_token: Vec<u8> },
-
     #[error("CDN file hash mismatch at offset {offset} (limit {limit})")]
     CdnHashMismatch { offset: u64, limit: usize },
 
@@ -151,6 +148,7 @@ impl ProtocolError {
             }
             "USERNAME_NOT_OCCUPIED"
             | "USERNAME_INVALID"
+            | "CHANNEL_FORUM_MISSING"
             | "MESSAGE_ID_INVALID"
             | "MSG_ID_INVALID"
             | "PEER_ID_INVALID"
@@ -195,7 +193,6 @@ impl ProtocolError {
                 | Self::TransientDisconnect(_)
                 | Self::FileReferenceExpired
                 | Self::FileMigrate { .. }
-                | Self::CdnReuploadNeeded { .. }
         )
     }
 }

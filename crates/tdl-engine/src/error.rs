@@ -150,7 +150,6 @@ impl From<ProtocolError> for EngineError {
             | ProtocolError::UserMigrate { .. }
             | ProtocolError::FileReferenceExpired
             | ProtocolError::CdnRedirect(_)
-            | ProtocolError::CdnReuploadNeeded { .. }
             | ProtocolError::ProxyError(_)
             | ProtocolError::TransientDisconnect(_)
             | ProtocolError::ProtocolViolation(_) => Self::Protocol(err.to_string()),

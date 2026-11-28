@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::net::SocketAddr;
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -18,7 +18,8 @@ use crate::chunk::{MAX_DOWNLOAD_CHUNK_SIZE, ONE_MIB, validate_download_chunk};
 use crate::error::ProtocolError;
 use crate::fileref::to_input_file_location;
 use crate::grammers_backend::{invoke_dc_with_timeout, tag_flood_dc};
-use crate::types::{CdnRedirectInfo, DownloadChunk, FileHashEntry, FileLocation};
+use crate::lanes::MediaLanePool;
+use crate::types::{CdnRedirectInfo, DownloadChunk, FileHashEntry, FileLocation, MediaLanePurpose};
 
 type Aes256Ctr = ctr::Ctr128BE<aes::Aes256>;
 
@@ -420,6 +421,50 @@ fn plan_cdn_fetch_subchunks(
 type CdnSenderPoolKey = (i32, SocketAddr, Option<String>);
 type CdnSender = Sender<transport::Full, mtp::Encrypted>;
 
+const MAX_CACHED_CDN_TOKENS: usize = 64;
+
+#[derive(Default)]
+struct CdnHashCache {
+    entries: HashMap<[u8; 32], Vec<FileHashEntry>>,
+    order: VecDeque<[u8; 32]>,
+}
+
+impl CdnHashCache {
+    fn seed_and_load(&mut self, key: [u8; 32], seed: &[FileHashEntry]) -> Vec<FileHashEntry> {
+        if !self.entries.contains_key(&key) {
+            while self.entries.len() >= MAX_CACHED_CDN_TOKENS {
+                if let Some(evicted) = self.order.pop_front() {
+                    self.entries.remove(&evicted);
+                } else {
+                    break;
+                }
+            }
+            self.order.push_back(key);
+        }
+        let stored = self.entries.entry(key).or_default();
+        if !seed.is_empty() {
+            merge_unique_hashes(stored, seed.to_vec());
+        }
+        stored.clone()
+    }
+
+    fn merge_fetched(&mut self, key: [u8; 32], incoming: Vec<FileHashEntry>) -> Vec<FileHashEntry> {
+        if !self.entries.contains_key(&key) {
+            while self.entries.len() >= MAX_CACHED_CDN_TOKENS {
+                if let Some(evicted) = self.order.pop_front() {
+                    self.entries.remove(&evicted);
+                } else {
+                    break;
+                }
+            }
+            self.order.push_back(key);
+        }
+        let stored = self.entries.entry(key).or_default();
+        merge_unique_hashes(stored, incoming);
+        stored.clone()
+    }
+}
+
 enum CdnInvokeFailure {
     Invocation(grammers_mtsender::InvocationError),
     TimedOut(Duration),
@@ -435,6 +480,7 @@ pub(crate) struct CdnClient {
     cdn_auth_keys: RwLock<HashMap<i32, [u8; 256]>>,
     cdn_init_locks: Mutex<HashMap<i32, Arc<Mutex<()>>>>,
     cdn_senders: Mutex<HashMap<CdnSenderPoolKey, Vec<CdnSender>>>,
+    cdn_hash_cache: std::sync::Mutex<CdnHashCache>,
 }
 
 impl CdnClient {
@@ -451,7 +497,12 @@ impl CdnClient {
             cdn_auth_keys: RwLock::new(HashMap::new()),
             cdn_init_locks: Mutex::new(HashMap::new()),
             cdn_senders: Mutex::new(HashMap::new()),
+            cdn_hash_cache: std::sync::Mutex::new(CdnHashCache::default()),
         }
+    }
+
+    pub(crate) async fn clear_senders(&self) {
+        self.cdn_senders.lock().await.clear();
     }
 
     async fn ensure_cdn_keys(
@@ -553,6 +604,7 @@ impl CdnClient {
     pub(crate) async fn fetch_cdn_chunk_with_fallback(
         &self,
         main_handle: &SenderPoolHandle,
+        lane_pool: &MediaLanePool,
         home_dc: i32,
         redirect: &CdnRedirectInfo,
         master_dc_id: i32,
@@ -567,6 +619,7 @@ impl CdnClient {
         match self
             .try_cdn_fetch(
                 main_handle,
+                lane_pool,
                 home_dc,
                 redirect,
                 master_dc_id,
@@ -589,16 +642,7 @@ impl CdnClient {
                         error = %err,
                         "CDN verification/token failed; falling back to master DC"
                     );
-                    fetch_from_master_dc(
-                        main_handle,
-                        master_dc_id,
-                        loc,
-                        offset,
-                        limit,
-                        precise,
-                        self.reconnect_timeout,
-                    )
-                    .await
+                    fetch_from_master_dc(lane_pool, master_dc_id, loc, offset, limit, precise).await
                 } else {
                     Err(err)
                 }
@@ -611,6 +655,7 @@ impl CdnClient {
     async fn try_cdn_fetch(
         &self,
         main_handle: &SenderPoolHandle,
+        lane_pool: &MediaLanePool,
         home_dc: i32,
         redirect: &CdnRedirectInfo,
         master_dc_id: i32,
@@ -619,7 +664,12 @@ impl CdnClient {
         offset: u64,
         limit: i32,
     ) -> Result<DownloadChunk, ProtocolError> {
-        let mut hashes = redirect.file_hashes.clone();
+        let token_key: [u8; 32] = Sha256::digest(&redirect.file_token).into();
+        let mut hashes = self
+            .cdn_hash_cache
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .seed_and_load(token_key, &redirect.file_hashes);
         let mut queried_hashes = false;
         let req_end = offset.checked_add(limit as u64).ok_or_else(|| {
             ProtocolError::InvalidChunkSpec("CDN request end overflow".to_string())
@@ -641,19 +691,21 @@ impl CdnClient {
                         "offset {query_offset} exceeds i64::MAX"
                     ))
                 })?;
-                let fetched = invoke_dc_with_timeout(
-                    main_handle,
+                let fetched = invoke_master_dc(
+                    lane_pool,
                     master_dc_id,
                     &tl::functions::upload::GetCdnFileHashes {
                         file_token: redirect.file_token.clone(),
                         offset: query_offset_i64,
                     },
-                    self.reconnect_timeout,
                 )
-                .await
-                .map_err(|e| tag_flood_dc(e, master_dc_id))?;
+                .await?;
                 queried_hashes = true;
-                merge_unique_hashes(&mut hashes, convert_tl_hashes(fetched));
+                hashes = self
+                    .cdn_hash_cache
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .merge_fetched(token_key, convert_tl_hashes(fetched));
                 coverage = classify_hash_coverage(offset, req_end, &hashes);
             }
 
@@ -833,18 +885,20 @@ impl CdnClient {
 
                 match cdn_resp {
                     tl::enums::upload::CdnFile::ReuploadNeeded(needed) => {
-                        let reup = invoke_dc_with_timeout(
-                            main_handle,
+                        let reup = invoke_master_dc(
+                            lane_pool,
                             master_dc_id,
                             &tl::functions::upload::ReuploadCdnFile {
                                 file_token: redirect.file_token.clone(),
                                 request_token: needed.request_token,
                             },
-                            self.reconnect_timeout,
                         )
-                        .await
-                        .map_err(|e| tag_flood_dc(e, master_dc_id))?;
-                        merge_unique_hashes(&mut hashes, convert_tl_hashes(reup));
+                        .await?;
+                        hashes = self
+                            .cdn_hash_cache
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner)
+                            .merge_fetched(token_key, convert_tl_hashes(reup));
                         retry_needed = true;
                         break;
                     }
@@ -927,9 +981,13 @@ impl CdnClient {
                 });
             }
             let rel_end = ((req_end - fetch_start) as usize).min(full_plaintext.len());
+            full_plaintext.truncate(rel_end);
+            if rel_start > 0 {
+                full_plaintext.drain(..rel_start);
+            }
             return Ok(DownloadChunk {
                 offset,
-                bytes: full_plaintext[rel_start..rel_end].to_vec(),
+                bytes: full_plaintext,
                 file_type: "cdn".to_string(),
                 mtime: 0,
             });
@@ -941,14 +999,27 @@ impl CdnClient {
     }
 }
 
+async fn invoke_master_dc<R: tl::RemoteCall>(
+    lane_pool: &MediaLanePool,
+    master_dc_id: i32,
+    req: &R,
+) -> Result<R::Return, ProtocolError> {
+    let (_lane, lease) = lane_pool
+        .acquire_lane(master_dc_id, MediaLanePurpose::Download)
+        .await?;
+    lane_pool
+        .invoke_on_lease(&lease, req)
+        .await
+        .map_err(|e| tag_flood_dc(e, master_dc_id))
+}
+
 async fn fetch_from_master_dc(
-    main_handle: &SenderPoolHandle,
+    lane_pool: &MediaLanePool,
     master_dc_id: i32,
     location: &FileLocation,
     offset: u64,
     limit: i32,
     precise: bool,
-    timeout: Option<Duration>,
 ) -> Result<DownloadChunk, ProtocolError> {
     let offset_i64 = i64::try_from(offset).map_err(|_| {
         ProtocolError::InvalidChunkSpec(format!("offset {offset} exceeds i64::MAX"))
@@ -961,9 +1032,7 @@ async fn fetch_from_master_dc(
         offset: offset_i64,
         limit,
     };
-    let resp = invoke_dc_with_timeout(main_handle, master_dc_id, &req, timeout)
-        .await
-        .map_err(|e| tag_flood_dc(e, master_dc_id))?;
+    let resp = invoke_master_dc(lane_pool, master_dc_id, &req).await?;
     match resp {
         tl::enums::upload::File::File(f) => Ok(DownloadChunk {
             offset,
@@ -1528,5 +1597,40 @@ mod tests {
             "DH tarpit took {elapsed:?}, expected <= 2s"
         );
         task.abort();
+    }
+
+    #[test]
+    fn cdn_hash_cache_reuses_fetched_ranges_and_bounds_entries() {
+        let mut cache = CdnHashCache::default();
+        let token_key = [0x42u8; 32];
+        let seed = vec![FileHashEntry {
+            offset: 0,
+            limit: 131_072,
+            hash: [0x11u8; 32],
+        }];
+        let loaded = cache.seed_and_load(token_key, &seed);
+        assert_eq!(loaded.len(), 1);
+
+        let fetched = vec![FileHashEntry {
+            offset: 131_072,
+            limit: 131_072,
+            hash: [0x22u8; 32],
+        }];
+        let merged = cache.merge_fetched(token_key, fetched);
+        assert_eq!(merged.len(), 2);
+
+        // Subsequent chunk for the same token sees both ranges without re-querying.
+        let reloaded = cache.seed_and_load(token_key, &seed);
+        assert_eq!(reloaded.len(), 2);
+
+        // Evicts oldest token once MAX_CACHED_CDN_TOKENS is reached.
+        for idx in 0..MAX_CACHED_CDN_TOKENS {
+            let mut k = [0u8; 32];
+            k[0] = (idx as u8).wrapping_add(1);
+            k[1] = 0x99;
+            let _ = cache.seed_and_load(k, &seed);
+        }
+        assert_eq!(cache.entries.len(), MAX_CACHED_CDN_TOKENS);
+        assert!(!cache.entries.contains_key(&token_key));
     }
 }

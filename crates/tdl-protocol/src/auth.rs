@@ -314,10 +314,10 @@ fn map_login_token(
 ) -> Result<QrLoginStep, ProtocolError> {
     match res {
         tl::enums::auth::LoginToken::Token(t) => {
-            let b64 = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(&t.token);
+            let login_url = format_qr_login_url(&t.token);
             Ok(QrLoginStep::Token {
                 token: t.token,
-                login_url: format!("tg://login?token={b64}"),
+                login_url,
                 expires_unix: t.expires,
             })
         }

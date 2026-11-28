@@ -297,8 +297,9 @@ impl GrammersBackend {
         Ok(self.session.dc_endpoint_table())
     }
 
-    /// Gracefully shuts down the main connection, media lanes, and proxy bridge.
+    /// Gracefully shuts down the main connection, media lanes, CDN senders, and proxy bridge.
     pub async fn shutdown(&self) {
+        self.cdn_client.clear_senders().await;
         self.lane_pool.shutdown().await;
         self.main.read().await.handle.quit();
     }
@@ -1804,6 +1805,7 @@ impl MtprotoBackend for GrammersBackend {
         self.lane_pool
             .set_proxy_url(new_handle, new_proxy_url)
             .await;
+        self.cdn_client.clear_senders().await;
         Ok(())
     }
 
@@ -1912,11 +1914,13 @@ impl MediaPool for GrammersBackend {
         self.ensure_home_ready()
             .await
             .map_err(|e| tag_flood_dc(e, home_dc))?;
-        if self
-            .session
-            .dc_endpoint_table()
-            .cdn_addr(redirect.dc_id, self.config.use_ipv6)
-            .is_none()
+        if (self.test_dc_key.is_some() && !self.config_refreshed.load(Ordering::Acquire))
+            || (!self.session.has_dc_endpoint(master_dc_id) && master_dc_id != home_dc)
+            || self
+                .session
+                .dc_endpoint_table()
+                .cdn_addr(redirect.dc_id, self.config.use_ipv6)
+                .is_none()
         {
             self.refresh_dc_config()
                 .await
@@ -1933,6 +1937,7 @@ impl MediaPool for GrammersBackend {
         self.cdn_client
             .fetch_cdn_chunk_with_fallback(
                 &handle,
+                &self.lane_pool,
                 home_dc,
                 redirect,
                 master_dc_id,
