@@ -50,8 +50,10 @@ for pkg in "${PACKAGES[@]}"; do
     echo "$dir/package.json not found; stage packages first (see header)." >&2
     exit 1
   fi
-  echo "Publishing $pkg $(node -p "require('./$dir/package.json').version")..."
-  npm publish "./$dir" --access public
+  # A first publish always becomes `latest`. npm >= 11 refuses pre-release versions
+  # without an explicit --tag, so pass it explicitly.
+  echo "Publishing $pkg $(node -p "require('./$dir/package.json').version") (dist-tag: latest)..."
+  npm publish "./$dir" --access public --tag latest
 done
 
 echo "== 2/2 Trust $REPO / $WORKFLOW as the publisher"
