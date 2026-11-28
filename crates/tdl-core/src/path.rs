@@ -1,0 +1,562 @@
+use std::fs::{File, OpenOptions};
+use std::io::ErrorKind;
+use std::path::{Component, Path, PathBuf};
+
+use crate::error::CoreError;
+
+const WINDOWS_RESERVED_STEMS: &[&str] = &[
+    "CON", "PRN", "AUX", "NUL", "COM1", "COM2", "COM3", "COM4", "COM5", "COM6", "COM7", "COM8",
+    "COM9", "LPT1", "LPT2", "LPT3", "LPT4", "LPT5", "LPT6", "LPT7", "LPT8", "LPT9",
+];
+
+/// Returns true if `stem` (case-insensitive) is a Windows reserved DOS device name.
+pub fn is_windows_reserved_name(segment: &str) -> bool {
+    let trimmed = segment.trim_end_matches(['.', ' ']);
+    let stem = trimmed.split('.').next().unwrap_or("");
+    WINDOWS_RESERVED_STEMS
+        .iter()
+        .any(|reserved| stem.eq_ignore_ascii_case(reserved))
+}
+
+/// Validates a single relative path segment (filename or directory name) for cross-platform safety.
+pub fn validate_path_segment(seg: &str) -> Result<(), CoreError> {
+    if seg.is_empty() {
+        return Err(CoreError::UnsafePath(
+            "path segment must not be empty".to_string(),
+        ));
+    }
+    if seg == "." || seg == ".." {
+        return Err(CoreError::UnsafePath(format!(
+            "dot path segment '{seg}' is not allowed"
+        )));
+    }
+    if seg.len() > 255 {
+        return Err(CoreError::InvalidFilename(format!(
+            "path segment exceeds 255 UTF-8 bytes ({})",
+            seg.len()
+        )));
+    }
+    if seg.ends_with('.') || seg.ends_with(' ') {
+        return Err(CoreError::InvalidFilename(format!(
+            "path segment '{seg}' must not end with '.' or space"
+        )));
+    }
+    for ch in seg.chars() {
+        if ch == '\0' || ch.is_control() {
+            return Err(CoreError::InvalidFilename(
+                "path segment contains NUL or control character".to_string(),
+            ));
+        }
+        if matches!(ch, '/' | '\\' | '<' | '>' | ':' | '"' | '|' | '?' | '*') {
+            return Err(CoreError::InvalidFilename(format!(
+                "path segment '{seg}' contains illegal character '{ch}'"
+            )));
+        }
+    }
+    if is_windows_reserved_name(seg) {
+        return Err(CoreError::InvalidFilename(format!(
+            "path segment '{seg}' uses a Windows reserved device name"
+        )));
+    }
+    Ok(())
+}
+
+/// Sanitizes a single filename component so it passes [`validate_path_segment`] and fits `max_bytes`.
+///
+/// Replaces illegal characters (`NUL`, controls, `< > : " / \ | ? *`) with `_`, trims outer
+/// whitespace and trailing dots/spaces, prefixes Windows reserved device stems with `_`, and
+/// truncates cleanly on a UTF-8 boundary (preserving extension when possible).
+pub fn sanitize_filename_component(input: &str, max_bytes: usize) -> Result<String, CoreError> {
+    let limit = max_bytes.min(255);
+    if limit == 0 {
+        return Err(CoreError::InvalidFilename(
+            "max_bytes must be at least 1".to_string(),
+        ));
+    }
+
+    let mut cleaned = String::with_capacity(input.len());
+    for ch in input.chars() {
+        if ch == '\0'
+            || ch.is_control()
+            || matches!(ch, '/' | '\\' | '<' | '>' | ':' | '"' | '|' | '?' | '*')
+        {
+            cleaned.push('_');
+        } else {
+            cleaned.push(ch);
+        }
+    }
+
+    let trimmed = cleaned.trim().trim_end_matches(['.', ' ']);
+    if trimmed.is_empty() || trimmed == "." || trimmed == ".." {
+        return Err(CoreError::InvalidFilename(format!(
+            "filename '{input}' is empty or invalid after sanitization"
+        )));
+    }
+
+    let mut safe = if is_windows_reserved_name(trimmed) {
+        format!("_{trimmed}")
+    } else {
+        trimmed.to_string()
+    };
+
+    if safe.len() > limit {
+        safe = truncate_utf8_preserving_ext(&safe, limit);
+        safe = safe.trim_end_matches(['.', ' ']).to_string();
+        if safe.is_empty() || safe == "." || safe == ".." {
+            return Err(CoreError::InvalidFilename(format!(
+                "filename '{input}' cannot fit within {limit} bytes"
+            )));
+        }
+        if is_windows_reserved_name(&safe) {
+            safe = format!("_{safe}");
+            if safe.len() > limit {
+                safe = truncate_utf8_floor(&safe, limit)
+                    .trim_end_matches(['.', ' '])
+                    .to_string();
+                if safe.is_empty() || safe == "." || safe == ".." {
+                    return Err(CoreError::InvalidFilename(format!(
+                        "filename '{input}' cannot fit within {limit} bytes"
+                    )));
+                }
+            }
+        }
+    }
+
+    validate_path_segment(&safe)?;
+    Ok(safe)
+}
+
+fn truncate_utf8_floor(s: &str, max_bytes: usize) -> &str {
+    if s.len() <= max_bytes {
+        return s;
+    }
+    let mut idx = max_bytes;
+    while idx > 0 && !s.is_char_boundary(idx) {
+        idx -= 1;
+    }
+    &s[..idx]
+}
+
+fn truncate_utf8_preserving_ext(s: &str, max_bytes: usize) -> String {
+    if let Some(dot_idx) = s.rfind('.') {
+        let ext = &s[dot_idx..];
+        if ext.len() > 1 && ext.len() < max_bytes {
+            let stem_budget = max_bytes - ext.len();
+            let stem = truncate_utf8_floor(&s[..dot_idx], stem_budget);
+            if !stem.is_empty() {
+                return format!("{stem}{ext}");
+            }
+        }
+    }
+    truncate_utf8_floor(s, max_bytes).to_string()
+}
+
+/// Contained, symlink-free, TOCTOU-hardened output path anchored inside a canonical base directory.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SafePath {
+    canon_base: PathBuf,
+    relative_path: PathBuf,
+    resolved_path: PathBuf,
+}
+
+impl SafePath {
+    /// Resolves `rel_path` strictly inside existing directory `base_dir`.
+    ///
+    /// Rejects `..`, absolute paths, Windows drive/UNC prefixes, `\` traversal tricks,
+    /// symlinks anywhere inside `base_dir` (including dangling symlinks), illegal characters,
+    /// and Windows reserved names.
+    pub fn resolve_contained(base_dir: &Path, rel_path: &Path) -> Result<Self, CoreError> {
+        let segments = parse_and_validate_relative(rel_path)?;
+
+        let canon_base = std::fs::canonicalize(base_dir).map_err(|e| {
+            CoreError::UnsafePath(format!(
+                "cannot canonicalize base directory '{}': {e}",
+                base_dir.display()
+            ))
+        })?;
+        let base_meta = std::fs::metadata(&canon_base)?;
+        if !base_meta.is_dir() {
+            return Err(CoreError::UnsafePath(format!(
+                "base path '{}' is not a directory",
+                canon_base.display()
+            )));
+        }
+
+        let resolved_path = walk_and_verify_contained(&canon_base, &segments)?;
+        let mut clean_rel = PathBuf::new();
+        for seg in &segments {
+            clean_rel.push(seg);
+        }
+
+        Ok(Self {
+            canon_base,
+            relative_path: clean_rel,
+            resolved_path,
+        })
+    }
+
+    /// Creates `base_dir` if it does not yet exist, then resolves `rel_path` strictly inside it.
+    pub fn resolve_contained_or_create_base(
+        base_dir: &Path,
+        rel_path: &Path,
+    ) -> Result<Self, CoreError> {
+        if !base_dir.exists() {
+            std::fs::create_dir_all(base_dir)?;
+        }
+        Self::resolve_contained(base_dir, rel_path)
+    }
+
+    /// Canonicalized base directory.
+    pub fn base_dir(&self) -> &Path {
+        &self.canon_base
+    }
+
+    /// Normalized relative path inside `base_dir`.
+    pub fn relative_path(&self) -> &Path {
+        &self.relative_path
+    }
+
+    /// Full resolved path anchored under `base_dir`.
+    pub fn as_path(&self) -> &Path {
+        &self.resolved_path
+    }
+
+    /// Creates missing parent directories one segment at a time, verifying no symlink swaps.
+    pub fn create_parent_dirs_checked(&self) -> Result<(), CoreError> {
+        let mut cur = self.canon_base.clone();
+        let components: Vec<_> = self.relative_path.iter().collect();
+        if components.len() <= 1 {
+            return Ok(());
+        }
+        for seg in &components[..components.len() - 1] {
+            cur.push(seg);
+            match std::fs::symlink_metadata(&cur) {
+                Ok(meta) => {
+                    if meta.file_type().is_symlink() {
+                        return Err(CoreError::UnsafePath(format!(
+                            "parent directory '{}' is a symlink",
+                            cur.display()
+                        )));
+                    }
+                    if !meta.is_dir() {
+                        return Err(CoreError::UnsafePath(format!(
+                            "parent path '{}' exists and is not a directory",
+                            cur.display()
+                        )));
+                    }
+                }
+                Err(e) if e.kind() == ErrorKind::NotFound => {
+                    if let Err(create_err) = std::fs::create_dir(&cur) {
+                        if create_err.kind() == ErrorKind::AlreadyExists {
+                            let meta = std::fs::symlink_metadata(&cur)?;
+                            if meta.file_type().is_symlink() || !meta.is_dir() {
+                                return Err(CoreError::UnsafePath(format!(
+                                    "parent path '{}' raced with unsafe entry",
+                                    cur.display()
+                                )));
+                            }
+                        } else {
+                            return Err(CoreError::Io(create_err.to_string()));
+                        }
+                    }
+                }
+                Err(e) => return Err(CoreError::Io(e.to_string())),
+            }
+            let canon_cur = std::fs::canonicalize(&cur)?;
+            if !canon_cur.starts_with(&self.canon_base) {
+                return Err(CoreError::UnsafePath(format!(
+                    "parent directory '{}' escaped base '{}'",
+                    canon_cur.display(),
+                    self.canon_base.display()
+                )));
+            }
+        }
+        Ok(())
+    }
+
+    /// Re-verifies every existing segment inside `base_dir` to detect symlink swaps prior to rename/open.
+    pub fn reverify(&self) -> Result<(), CoreError> {
+        let segments = parse_and_validate_relative(&self.relative_path)?;
+        let verified = walk_and_verify_contained(&self.canon_base, &segments)?;
+        if verified != self.resolved_path {
+            return Err(CoreError::UnsafePath(
+                "resolved path changed during reverification".to_string(),
+            ));
+        }
+        Ok(())
+    }
+
+    /// Creates parent directories safely, reverifies containment, and atomically creates a new file
+    /// with `create_new(true)` (`O_CREAT | O_EXCL`, refusing final-path symlinks).
+    pub fn open_staged_new(&self) -> Result<File, CoreError> {
+        self.create_parent_dirs_checked()?;
+        self.reverify()?;
+        let file = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&self.resolved_path)?;
+        Ok(file)
+    }
+}
+
+fn parse_and_validate_relative(rel_path: &Path) -> Result<Vec<String>, CoreError> {
+    let raw = rel_path
+        .to_str()
+        .ok_or_else(|| CoreError::UnsafePath("relative path must be valid UTF-8".to_string()))?;
+    if raw.is_empty() {
+        return Err(CoreError::UnsafePath(
+            "relative path must not be empty".to_string(),
+        ));
+    }
+    if rel_path.is_absolute() || raw.starts_with('/') || raw.starts_with('\\') {
+        return Err(CoreError::UnsafePath(format!(
+            "absolute path '{raw}' is not allowed"
+        )));
+    }
+    if has_windows_drive_or_unc(raw) {
+        return Err(CoreError::UnsafePath(format!(
+            "Windows drive or UNC path '{raw}' is not allowed"
+        )));
+    }
+
+    for comp in rel_path.components() {
+        match comp {
+            Component::Prefix(_) | Component::RootDir | Component::ParentDir => {
+                return Err(CoreError::UnsafePath(format!(
+                    "disallowed path component in '{raw}'"
+                )));
+            }
+            Component::CurDir | Component::Normal(_) => {}
+        }
+    }
+
+    // Split on BOTH `/` and `\` so backslashes cannot smuggle traversal across platforms.
+    let mut segments = Vec::new();
+    for seg in raw.split(['/', '\\']) {
+        validate_path_segment(seg)?;
+        segments.push(seg.to_string());
+    }
+    if segments.is_empty() {
+        return Err(CoreError::UnsafePath(
+            "relative path produced no valid segments".to_string(),
+        ));
+    }
+    Ok(segments)
+}
+
+fn has_windows_drive_or_unc(raw: &str) -> bool {
+    let bytes = raw.as_bytes();
+    if bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
+        return true;
+    }
+    raw.starts_with("\\\\") || raw.starts_with("//")
+}
+
+fn walk_and_verify_contained(canon_base: &Path, segments: &[String]) -> Result<PathBuf, CoreError> {
+    let mut cur = canon_base.to_path_buf();
+    let last_idx = segments.len() - 1;
+
+    for (idx, seg) in segments.iter().enumerate() {
+        let next = cur.join(seg);
+        match std::fs::symlink_metadata(&next) {
+            Ok(meta) => {
+                if meta.file_type().is_symlink() {
+                    return Err(CoreError::UnsafePath(format!(
+                        "symlink not allowed inside base directory: '{}'",
+                        next.display()
+                    )));
+                }
+                if idx < last_idx && !meta.is_dir() {
+                    return Err(CoreError::UnsafePath(format!(
+                        "intermediate component '{}' is not a directory",
+                        next.display()
+                    )));
+                }
+                if idx == last_idx && meta.is_dir() {
+                    return Err(CoreError::UnsafePath(format!(
+                        "target path '{}' is a directory",
+                        next.display()
+                    )));
+                }
+                let canon_next = std::fs::canonicalize(&next)?;
+                if !canon_next.starts_with(canon_base) {
+                    return Err(CoreError::UnsafePath(format!(
+                        "resolved path '{}' escaped base '{}'",
+                        canon_next.display(),
+                        canon_base.display()
+                    )));
+                }
+                cur = next;
+            }
+            Err(e) if e.kind() == ErrorKind::NotFound => {
+                cur = next;
+                for tail in &segments[idx + 1..] {
+                    cur.push(tail);
+                }
+                break;
+            }
+            Err(e) => return Err(CoreError::Io(e.to_string())),
+        }
+    }
+
+    if !cur.starts_with(canon_base) || cur == canon_base {
+        return Err(CoreError::UnsafePath(format!(
+            "resolved path '{}' is not strictly contained in '{}'",
+            cur.display(),
+            canon_base.display()
+        )));
+    }
+    Ok(cur)
+}
+
+#[cfg(test)]
+mod tests {
+    use proptest::prelude::*;
+    use tempfile::tempdir;
+
+    use super::*;
+
+    #[test]
+    fn blocks_go_iter_test_traversal_escapes() {
+        // Reproduces Go app/dl/iter_test.go:146-204 escape cases
+        let tmp = tempdir().expect("tempdir");
+        let dl_dir = tmp.path().join("downloads");
+        std::fs::create_dir_all(&dl_dir).expect("mkdir");
+
+        // Case 1: Template: "../escaped_10"
+        let err1 = SafePath::resolve_contained(&dl_dir, Path::new("../escaped_10"))
+            .expect_err("must reject parent traversal from template");
+        assert!(matches!(err1, CoreError::UnsafePath(_)));
+
+        // Case 2: Un-sanitized FileName: "../by_filename.bin"
+        let err2 = SafePath::resolve_contained(&dl_dir, Path::new("../by_filename.bin"))
+            .expect_err("must reject raw FileName traversal");
+        assert!(matches!(err2, CoreError::UnsafePath(_)));
+
+        // Backslash traversal on POSIX
+        let err3 = SafePath::resolve_contained(&dl_dir, Path::new("..\\evil.bin"))
+            .expect_err("must reject backslash traversal");
+        assert!(matches!(err3, CoreError::UnsafePath(_)));
+
+        // Sanitized filename succeeds and stays contained
+        let safe_name = sanitize_filename_component("../by_filename.bin", 255).expect("sanitize");
+        let sp = SafePath::resolve_contained(&dl_dir, Path::new(&safe_name)).expect("contained");
+        assert!(sp.as_path().starts_with(sp.base_dir()));
+        let _f = sp.open_staged_new().expect("create staged");
+        assert!(sp.as_path().exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn rejects_existing_and_dangling_symlinks_inside_base() {
+        use std::os::unix::fs::symlink;
+
+        let tmp = tempdir().expect("tempdir");
+        let base = tmp.path().join("dl");
+        let outside = tmp.path().join("outside");
+        std::fs::create_dir_all(&base).expect("base");
+        std::fs::create_dir_all(&outside).expect("outside");
+
+        symlink(&outside, base.join("linkdir")).expect("symlink dir");
+        symlink(outside.join("missing"), base.join("dangling")).expect("dangling symlink");
+        symlink(outside.join("target.bin"), base.join("file_link.bin")).expect("file symlink");
+
+        assert!(matches!(
+            SafePath::resolve_contained(&base, Path::new("linkdir/sub/file.bin")),
+            Err(CoreError::UnsafePath(_))
+        ));
+        assert!(matches!(
+            SafePath::resolve_contained(&base, Path::new("dangling/file.bin")),
+            Err(CoreError::UnsafePath(_))
+        ));
+        assert!(matches!(
+            SafePath::resolve_contained(&base, Path::new("file_link.bin")),
+            Err(CoreError::UnsafePath(_))
+        ));
+    }
+
+    #[test]
+    fn rejects_windows_reserved_and_trailing_dots_spaces() {
+        for bad in [
+            "CON",
+            "con.txt",
+            "PRN.tar.gz",
+            "aux",
+            "NUL",
+            "COM1",
+            "com9.bin",
+            "LPT1",
+            "lpt9.log",
+            "file.",
+            "file ",
+            "a/b:c",
+            "C:\\Windows\\System32",
+            "\\\\server\\share\\file",
+        ] {
+            let tmp = tempdir().expect("tempdir");
+            assert!(
+                SafePath::resolve_contained(tmp.path(), Path::new(bad)).is_err(),
+                "expected rejection for {bad:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn sanitize_filename_component_preserves_utf8_and_extension() {
+        let s = sanitize_filename_component("CON.txt", 255).expect("reserved");
+        assert_eq!(s, "_CON.txt");
+
+        let long = format!("{}.mp4", "😀".repeat(80));
+        let truncated = sanitize_filename_component(&long, 50).expect("truncate");
+        assert!(truncated.len() <= 50);
+        assert!(truncated.ends_with(".mp4"));
+        assert!(validate_path_segment(&truncated).is_ok());
+
+        let reserved_trunc = sanitize_filename_component("CON .a", 5).expect("reserved trunc");
+        assert_eq!(reserved_trunc, "_CON");
+        assert!(validate_path_segment(&reserved_trunc).is_ok());
+
+        let com1_trunc = sanitize_filename_component("COM1 .a", 6).expect("com1 trunc");
+        assert_eq!(com1_trunc, "_COM1");
+        assert!(validate_path_segment(&com1_trunc).is_ok());
+
+        let com1_ext = sanitize_filename_component("COM1.a", 6).expect("com1 ext");
+        assert_eq!(com1_ext, "_COM.a");
+        assert!(validate_path_segment(&com1_ext).is_ok());
+
+        let com1_space_trunc = sanitize_filename_component("COM1 .a", 5).expect("com1 space trunc");
+        assert!(validate_path_segment(&com1_space_trunc).is_ok());
+    }
+
+    proptest! {
+        #[test]
+        fn safe_path_rejects_traversal_and_reserved(
+            raw in ".*",
+            prefix in "[a-zA-Z0-9_-]{1,10}",
+            reserved in prop_oneof![
+                Just("CON"), Just("prn"), Just("AuX"), Just("NUL"),
+                Just("COM1"), Just("COM9"), Just("LPT1"), Just("LPT9"),
+            ],
+            ext in prop_oneof![Just(""), Just(".txt"), Just(".tar.gz")],
+        ) {
+            let tmp = tempdir().expect("tempdir");
+            let base = tmp.path();
+
+            // Traversal / reserved injections must be rejected
+            let traversal = format!("../{prefix}");
+            prop_assert!(SafePath::resolve_contained(base, Path::new(&traversal)).is_err());
+
+            let reserved_name = format!("{reserved}{ext}");
+            prop_assert!(SafePath::resolve_contained(base, Path::new(&reserved_name)).is_err());
+
+            let trailing_dot = format!("{prefix}.");
+            prop_assert!(SafePath::resolve_contained(base, Path::new(&trailing_dot)).is_err());
+
+            // Any sanitized filename passes SafePath containment
+            if let Ok(sanitized) = sanitize_filename_component(&raw, 255) {
+                let sp = SafePath::resolve_contained(base, Path::new(&sanitized)).expect("sanitized passes");
+                prop_assert!(sp.as_path().starts_with(sp.base_dir()));
+            }
+        }
+    }
+}
