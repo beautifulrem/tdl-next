@@ -83,8 +83,26 @@ switch ($env:PROCESSOR_ARCHITECTURE) {
 
 if (-not $Version) {
     $ReleaseUri = "$ApiBaseUrl/repos/$Owner/$Repo/releases/latest"
-    $ReleaseInfo = Invoke-RestMethod -Uri $ReleaseUri
-    $Version = $ReleaseInfo.tag_name
+    try {
+        $ReleaseInfo = Invoke-RestMethod -Uri $ReleaseUri
+        $Version = $ReleaseInfo.tag_name
+    } catch {
+        $StatusCode = $null
+        if ($_.Exception.Response) {
+            $StatusCode = [int]$_.Exception.Response.StatusCode
+        }
+        if ($StatusCode -ne 404) {
+            throw
+        }
+        # /releases/latest skips pre-releases and 404s until a stable release exists.
+        # Fall back to the newest published release; anonymous API calls never list drafts.
+        Write-Host "No stable release found; falling back to the newest pre-release." -ForegroundColor Yellow
+        $ListUri = "$ApiBaseUrl/repos/$Owner/$Repo/releases?per_page=1"
+        $ReleaseList = @(Invoke-RestMethod -Uri $ListUri)
+        if ($ReleaseList.Count -gt 0) {
+            $Version = $ReleaseList[0].tag_name
+        }
+    }
 }
 if (-not $Version) {
     Write-Host "Failed to resolve target release version from $Owner/$Repo." -ForegroundColor Red

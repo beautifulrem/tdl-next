@@ -6,6 +6,8 @@
 
 ## 1. Standalone Install Scripts (macOS, Linux & Windows)
 
+Without `--version` / `-Version`, both scripts install the latest stable release, or the newest pre-release while no stable release has been published yet (`tdl update` also falls back, choosing the highest-SemVer pre-release).
+
 Both scripts verify the archive's SHA-256 digest against `tdl_checksums.txt` **before** extracting any files and install into a user-writable directory by default when run without root/Administrator privileges.
 
 ### Linux & macOS (`POSIX sh`)

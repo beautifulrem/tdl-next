@@ -53,6 +53,9 @@ pub struct MockUpdateFaults {
     pub tamper_signature: bool,
     pub omit_signature_asset: bool,
     pub return_404: bool,
+    /// Mimics a repo whose only releases are pre-releases: `/releases/latest` returns 404
+    /// while `/releases` lists a draft (`v99.0.0`, must be ignored) plus the configured tag.
+    pub prerelease_only: bool,
     pub traversal_entry_name: Option<String>,
     pub symlink_entry: bool,
 }
@@ -253,41 +256,23 @@ async fn handle_http(req: Request<Incoming>, state: Arc<MockUpdateState>) -> Res
     let tag_name = state.tag_name.lock().await.clone();
     let payload = state.binary_payload.lock().await.clone();
 
+    if path == "/repos/beautifulrem/tdl-next/releases/latest" && faults.prerelease_only {
+        return text_resp(StatusCode::NOT_FOUND, "not found");
+    }
+
     if path == "/repos/beautifulrem/tdl-next/releases/latest"
         || path == format!("/repos/beautifulrem/tdl-next/releases/tags/{tag_name}")
     {
-        let mut assets = Vec::new();
-        for &(asset_name, _) in SUPPORTED_ASSETS {
-            assets.push(serde_json::json!({
-                "name": asset_name,
-                "browser_download_url": format!("{}/downloads/{asset_name}", state.base_url),
-            }));
-        }
-        assets.push(serde_json::json!({
-            "name": "tdl_checksums.txt",
-            "browser_download_url": format!("{}/downloads/tdl_checksums.txt", state.base_url),
-        }));
-        if faults.include_signature && !faults.omit_signature_asset {
-            if !faults.use_asc_only {
-                assets.push(serde_json::json!({
-                    "name": "tdl_checksums.txt.sig",
-                    "browser_download_url": format!("{}/downloads/tdl_checksums.txt.sig", state.base_url),
-                }));
-            }
-            assets.push(serde_json::json!({
-                "name": "tdl_checksums.txt.asc",
-                "browser_download_url": format!("{}/downloads/tdl_checksums.txt.asc", state.base_url),
-            }));
-        }
-        let json = serde_json::json!({
-            "tag_name": tag_name,
-            "assets": assets,
-        });
-        return Response::builder()
-            .status(StatusCode::OK)
-            .header(http::header::CONTENT_TYPE, "application/json")
-            .body(Full::new(Bytes::from(json.to_string())))
-            .unwrap_or_else(|_| text_resp(StatusCode::INTERNAL_SERVER_ERROR, "resp build failed"));
+        let json = release_json(&state.base_url, &tag_name, &faults, false, false);
+        return json_resp(&json);
+    }
+
+    if path == "/repos/beautifulrem/tdl-next/releases" && faults.prerelease_only {
+        let json = serde_json::json!([
+            release_json(&state.base_url, "v99.0.0", &faults, true, false),
+            release_json(&state.base_url, &tag_name, &faults, false, true),
+        ]);
+        return json_resp(&json);
     }
 
     if let Some(filename) = path.strip_prefix("/downloads/") {
@@ -361,6 +346,52 @@ async fn handle_http(req: Request<Incoming>, state: Arc<MockUpdateState>) -> Res
     }
 
     text_resp(StatusCode::NOT_FOUND, "not found")
+}
+
+fn release_json(
+    base_url: &str,
+    tag_name: &str,
+    faults: &MockUpdateFaults,
+    draft: bool,
+    prerelease: bool,
+) -> serde_json::Value {
+    let mut assets = Vec::new();
+    for &(asset_name, _) in SUPPORTED_ASSETS {
+        assets.push(serde_json::json!({
+            "name": asset_name,
+            "browser_download_url": format!("{base_url}/downloads/{asset_name}"),
+        }));
+    }
+    assets.push(serde_json::json!({
+        "name": "tdl_checksums.txt",
+        "browser_download_url": format!("{base_url}/downloads/tdl_checksums.txt"),
+    }));
+    if faults.include_signature && !faults.omit_signature_asset {
+        if !faults.use_asc_only {
+            assets.push(serde_json::json!({
+                "name": "tdl_checksums.txt.sig",
+                "browser_download_url": format!("{base_url}/downloads/tdl_checksums.txt.sig"),
+            }));
+        }
+        assets.push(serde_json::json!({
+            "name": "tdl_checksums.txt.asc",
+            "browser_download_url": format!("{base_url}/downloads/tdl_checksums.txt.asc"),
+        }));
+    }
+    serde_json::json!({
+        "tag_name": tag_name,
+        "draft": draft,
+        "prerelease": prerelease,
+        "assets": assets,
+    })
+}
+
+fn json_resp(json: &serde_json::Value) -> Response<Full<Bytes>> {
+    Response::builder()
+        .status(StatusCode::OK)
+        .header(http::header::CONTENT_TYPE, "application/json")
+        .body(Full::new(Bytes::from(json.to_string())))
+        .unwrap_or_else(|_| text_resp(StatusCode::INTERNAL_SERVER_ERROR, "resp build failed"))
 }
 
 fn text_resp(status: StatusCode, msg: &str) -> Response<Full<Bytes>> {

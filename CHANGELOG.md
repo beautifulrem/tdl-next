@@ -6,6 +6,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+### Fixed
+
+- `install.sh`, `install.ps1`, and `tdl update` no longer fail with HTTP 404 when only pre-releases exist: when GitHub's `/releases/latest` has no stable release, they fall back to the newest published (non-draft) pre-release. An explicit `--version` tag is never substituted.
+
 ## [0.1.0-rc.1] - 2026-11-28
 
 ### Added

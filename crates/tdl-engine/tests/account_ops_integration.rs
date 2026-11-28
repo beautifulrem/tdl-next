@@ -897,6 +897,72 @@ async fn doctor_diagnostics_redacts_secrets_and_ntp_sync_works() {
 }
 
 #[tokio::test]
+async fn update_check_falls_back_to_newest_prerelease_when_latest_404s() {
+    let cluster = MockTelegramCluster::start().await;
+    let (_tmp, engine, backend) = setup_engine_with_session(
+        cluster.build_client_session(),
+        &cluster,
+        AppConfig::default(),
+    )
+    .await;
+
+    let http_srv = MockUpdateServer::start(false).await;
+    http_srv.set_tag("v0.2.0-rc.1").await;
+    http_srv
+        .configure_faults(|f| f.prerelease_only = true)
+        .await;
+
+    // No stable release: `/releases/latest` 404s, so the list is used; the `v99.0.0` draft is ignored.
+    let check = engine
+        .check_update(
+            UpdateOptions {
+                base_url: Some(http_srv.base_url().to_string()),
+                current_version: Some("v0.1.0".to_string()),
+                ..Default::default()
+            },
+            &engine.cancel_token(),
+        )
+        .await
+        .expect("check_update falls back to pre-release list");
+    assert!(check.update_available);
+    assert_eq!(check.latest_version, "v0.2.0-rc.1");
+    let paths = http_srv.requested_paths().await;
+    assert!(paths.contains(&"/repos/beautifulrem/tdl-next/releases/latest".to_string()));
+    assert!(paths.contains(&"/repos/beautifulrem/tdl-next/releases".to_string()));
+
+    // An explicit `--version` that 404s must NOT silently fall back to another release.
+    let missing_tag = engine
+        .check_update(
+            UpdateOptions {
+                base_url: Some(http_srv.base_url().to_string()),
+                target_version: Some("v0.3.0".to_string()),
+                ..Default::default()
+            },
+            &engine.cancel_token(),
+        )
+        .await
+        .expect_err("missing explicit tag must fail");
+    assert!(matches!(missing_tag, EngineError::NotFound(_)));
+
+    // No releases at all: still a clean NotFound.
+    http_srv.configure_faults(|f| f.return_404 = true).await;
+    let none = engine
+        .check_update(
+            UpdateOptions {
+                base_url: Some(http_srv.base_url().to_string()),
+                ..Default::default()
+            },
+            &engine.cancel_token(),
+        )
+        .await
+        .expect_err("no releases must fail");
+    assert!(matches!(none, EngineError::NotFound(_)));
+
+    engine.shutdown().await.expect("shutdown");
+    backend.shutdown().await;
+}
+
+#[tokio::test]
 async fn update_check_and_apply_with_ed25519_tls_proxy_and_faults() {
     let cluster = MockTelegramCluster::start().await;
     let (_tmp, engine, backend) = setup_engine_with_session(

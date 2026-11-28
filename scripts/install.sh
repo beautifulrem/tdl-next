@@ -50,7 +50,8 @@ Usage:
   install.sh [--version <TAG>] [--dir <PATH>] [--proxy [URL]] [--help]
 
 Options:
-  --version <TAG>   Install a specific release tag (default: latest release)
+  --version <TAG>   Install a specific release tag (default: latest stable release,
+                    or the newest pre-release if no stable release exists)
   --dir <PATH>      Target installation directory (default: /usr/local/bin if writable/root,
                     otherwise $XDG_BIN_HOME or $HOME/.local/bin)
   --proxy [URL]     Prefix GitHub URLs with a proxy URL (default: https://mirror.ghproxy.com/)
@@ -143,10 +144,12 @@ else
     exit 1
 fi
 
-fetch_stdout() {
+# Writes the response body of $1 to file $2 and prints the final HTTP status code
+# (empty or 000 when no response was received).
+fetch_with_status() {
     case "$DOWNLOADER" in
-        curl) curl -fsSL "$1" ;;
-        wget) wget -qO - "$1" ;;
+        curl) curl -sSL -o "$2" -w '%{http_code}' "$1" 2>/dev/null || true ;;
+        wget) wget -S -O "$2" "$1" 2>&1 | awk '$1 ~ /^HTTP\// { code = $2 } END { print code }' || true ;;
     esac
 }
 
@@ -234,9 +237,35 @@ esac
 DOWNLOAD_BASE_URL="${DOWNLOAD_BASE_URL%/}"
 API_BASE_URL="${API_BASE_URL%/}"
 
+extract_tag_name() {
+    sed -n 's/.*"tag_name":[[:space:]]*"\([^"]*\)".*/\1/p' | head -n 1
+}
+
 if [ -z "$VERSION" ]; then
+    RELEASE_JSON=$(mktemp)
     LATEST_URL="${API_BASE_URL}/repos/${OWNER}/${REPO}/releases/latest"
-    VERSION=$(fetch_stdout "$LATEST_URL" | sed -n 's/.*"tag_name":[[:space:]]*"\([^"]*\)".*/\1/p' | head -n 1)
+    STATUS=$(fetch_with_status "$LATEST_URL" "$RELEASE_JSON")
+    case "$STATUS" in
+        200)
+            VERSION=$(extract_tag_name < "$RELEASE_JSON")
+            ;;
+        404)
+            # /releases/latest skips pre-releases and 404s until a stable release exists.
+            # Fall back to the newest published release; anonymous API calls never list drafts.
+            echo_yellow "No stable release found; falling back to the newest pre-release."
+            LIST_URL="${API_BASE_URL}/repos/${OWNER}/${REPO}/releases?per_page=1"
+            STATUS=$(fetch_with_status "$LIST_URL" "$RELEASE_JSON")
+            if [ "$STATUS" = "200" ]; then
+                VERSION=$(extract_tag_name < "$RELEASE_JSON")
+            else
+                echo_red "GitHub API request to ${LIST_URL} failed (HTTP ${STATUS:-no response})."
+            fi
+            ;;
+        *)
+            echo_red "GitHub API request to ${LATEST_URL} failed (HTTP ${STATUS:-no response})."
+            ;;
+    esac
+    rm -f "$RELEASE_JSON"
 fi
 
 if [ -z "$VERSION" ]; then

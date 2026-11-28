@@ -141,6 +141,8 @@ pub struct UpdateApplyResult {
 struct GithubRelease {
     tag_name: String,
     #[serde(default)]
+    draft: bool,
+    #[serde(default)]
     assets: Vec<GithubAsset>,
 }
 
@@ -252,7 +254,33 @@ pub(crate) async fn check_update(
         .clone()
         .or_else(|| std::env::var("GITHUB_TOKEN").ok().filter(|s| !s.is_empty()));
 
-    let release = fetch_release_metadata(&client, &release_url, token.as_deref(), cancel).await?;
+    let release = match fetch_release_metadata::<GithubRelease>(
+        &client,
+        &release_url,
+        token.as_deref(),
+        cancel,
+    )
+    .await
+    {
+        // `/releases/latest` skips pre-releases, so it 404s until a stable release exists.
+        // Without an explicit `--version`, fall back to the newest published (non-draft) release.
+        Err(EngineError::NotFound(_)) if opts.target_version.is_none() => {
+            let list_url = build_release_list_url(engine, opts.base_url.as_deref())?;
+            let releases = fetch_release_metadata::<Vec<GithubRelease>>(
+                &client,
+                &list_url,
+                token.as_deref(),
+                cancel,
+            )
+            .await?;
+            select_newest_release(releases).ok_or_else(|| {
+                EngineError::NotFound(format!(
+                    "no published releases found for {UPDATE_REPO_OWNER}/{UPDATE_REPO_NAME}"
+                ))
+            })?
+        }
+        other => other?,
+    };
     let current_version = opts
         .current_version
         .clone()
@@ -545,6 +573,52 @@ fn build_release_url(
     override_base: Option<&str>,
     tag: Option<&str>,
 ) -> Result<Url, EngineError> {
+    let base_trimmed = resolve_update_base(engine, override_base)?;
+
+    let endpoint = match tag {
+        Some(raw_tag) => {
+            let validated_tag = validate_release_tag(raw_tag)?;
+            format!(
+                "{base_trimmed}/repos/{UPDATE_REPO_OWNER}/{UPDATE_REPO_NAME}/releases/tags/{validated_tag}"
+            )
+        }
+        None => {
+            format!("{base_trimmed}/repos/{UPDATE_REPO_OWNER}/{UPDATE_REPO_NAME}/releases/latest")
+        }
+    };
+    Url::parse(&endpoint)
+        .map_err(|e| EngineError::InvalidInput(format!("invalid release URL '{endpoint}': {e}")))
+}
+
+fn build_release_list_url(
+    engine: &EngineHandle,
+    override_base: Option<&str>,
+) -> Result<Url, EngineError> {
+    let base_trimmed = resolve_update_base(engine, override_base)?;
+    let endpoint =
+        format!("{base_trimmed}/repos/{UPDATE_REPO_OWNER}/{UPDATE_REPO_NAME}/releases?per_page=30");
+    Url::parse(&endpoint)
+        .map_err(|e| EngineError::InvalidInput(format!("invalid release URL '{endpoint}': {e}")))
+}
+
+/// Picks the highest-semver non-draft release (pre-releases included); tags that are not
+/// valid semver are ignored.
+fn select_newest_release(releases: Vec<GithubRelease>) -> Option<GithubRelease> {
+    releases
+        .into_iter()
+        .filter(|r| !r.draft)
+        .filter_map(|r| {
+            let ver = semver::Version::parse(r.tag_name.trim().trim_start_matches('v')).ok()?;
+            Some((ver, r))
+        })
+        .max_by(|(a, _), (b, _)| a.cmp(b))
+        .map(|(_, r)| r)
+}
+
+fn resolve_update_base<'a>(
+    engine: &'a EngineHandle,
+    override_base: Option<&'a str>,
+) -> Result<&'a str, EngineError> {
     let raw_base = override_base
         .map(str::trim)
         .filter(|s| !s.is_empty())
@@ -560,21 +634,7 @@ fn build_release_url(
             "update base URL must be http(s) with a host, got '{raw_base}'"
         )));
     }
-    let base_trimmed = raw_base.trim_end_matches('/');
-
-    let endpoint = match tag {
-        Some(raw_tag) => {
-            let validated_tag = validate_release_tag(raw_tag)?;
-            format!(
-                "{base_trimmed}/repos/{UPDATE_REPO_OWNER}/{UPDATE_REPO_NAME}/releases/tags/{validated_tag}"
-            )
-        }
-        None => {
-            format!("{base_trimmed}/repos/{UPDATE_REPO_OWNER}/{UPDATE_REPO_NAME}/releases/latest")
-        }
-    };
-    Url::parse(&endpoint)
-        .map_err(|e| EngineError::InvalidInput(format!("invalid release URL '{endpoint}': {e}")))
+    Ok(raw_base.trim_end_matches('/'))
 }
 
 fn validate_release_tag(raw: &str) -> Result<&str, EngineError> {
@@ -609,12 +669,12 @@ fn should_send_github_token(url: &Url) -> bool {
             .is_some_and(|h| h.eq_ignore_ascii_case("api.github.com"))
 }
 
-async fn fetch_release_metadata(
+async fn fetch_release_metadata<T: serde::de::DeserializeOwned>(
     client: &reqwest::Client,
     url: &Url,
     github_token: Option<&str>,
     cancel: &CancelToken,
-) -> Result<GithubRelease, EngineError> {
+) -> Result<T, EngineError> {
     if cancel.is_cancelled() {
         return Err(EngineError::Canceled);
     }
@@ -645,7 +705,7 @@ async fn fetch_release_metadata(
     }
 
     let body = read_bounded_response(resp, MAX_RELEASE_JSON_BYTES, cancel).await?;
-    serde_json::from_slice::<GithubRelease>(&body)
+    serde_json::from_slice::<T>(&body)
         .map_err(|e| EngineError::Protocol(format!("invalid release metadata JSON: {e}")))
 }
 
@@ -1166,4 +1226,45 @@ fn constant_time_eq_ascii(a: &str, b: &str) -> bool {
         diff |= x ^ y;
     }
     diff == 0
+}
+
+#[cfg(test)]
+mod release_selection_tests {
+    use super::{GithubRelease, select_newest_release};
+
+    fn rel(tag: &str, draft: bool) -> GithubRelease {
+        GithubRelease {
+            tag_name: tag.to_string(),
+            draft,
+            assets: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn picks_highest_semver_including_prereleases() {
+        let picked = select_newest_release(vec![
+            rel("v0.1.0-rc.1", false),
+            rel("v0.1.0-rc.2", false),
+            rel("v0.0.9", false),
+        ])
+        .map(|r| r.tag_name);
+        assert_eq!(picked.as_deref(), Some("v0.1.0-rc.2"));
+    }
+
+    #[test]
+    fn skips_drafts_and_non_semver_tags() {
+        let picked = select_newest_release(vec![
+            rel("v9.0.0", true),
+            rel("nightly", false),
+            rel("v0.1.0-rc.1", false),
+        ])
+        .map(|r| r.tag_name);
+        assert_eq!(picked.as_deref(), Some("v0.1.0-rc.1"));
+    }
+
+    #[test]
+    fn empty_or_all_drafts_yields_none() {
+        assert!(select_newest_release(Vec::new()).is_none());
+        assert!(select_newest_release(vec![rel("v1.0.0", true)]).is_none());
+    }
 }
