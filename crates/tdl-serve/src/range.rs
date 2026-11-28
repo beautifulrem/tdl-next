@@ -33,6 +33,8 @@ pub enum RangeOutcome {
     Unsatisfiable { total_size: u64 },
 }
 
+const MIN_AMPLIFICATION_FLOOR_BYTES: u64 = 16 * 1024 * 1024;
+
 /// Parses an RFC 9110 §14 `Range` header value against `total_size` and `max_ranges`.
 pub fn parse_range_header(
     header_val: Option<&str>,
@@ -64,8 +66,9 @@ pub fn parse_range_header(
         return RangeOutcome::Unsatisfiable { total_size };
     }
 
-    let parts: Vec<&str> = specs_trimmed.split(',').collect();
-    if parts.len() > max_ranges.max(1) {
+    let cap = max_ranges.max(1);
+    let parts: Vec<&str> = specs_trimmed.split(',').take(cap + 1).collect();
+    if parts.len() > cap {
         return RangeOutcome::Unsatisfiable { total_size };
     }
 
@@ -137,10 +140,21 @@ pub fn parse_range_header(
             range: satisfiable[0],
             total_size,
         },
-        _ => RangeOutcome::Multiple {
-            ranges: satisfiable,
-            total_size,
-        },
+        _ => {
+            let total_requested = satisfiable
+                .iter()
+                .fold(0u64, |acc, r| acc.saturating_add(r.len()));
+            let max_amplified = total_size
+                .saturating_mul(2)
+                .max(MIN_AMPLIFICATION_FLOOR_BYTES);
+            if total_requested > max_amplified {
+                return RangeOutcome::Unsatisfiable { total_size };
+            }
+            RangeOutcome::Multiple {
+                ranges: satisfiable,
+                total_size,
+            }
+        }
     }
 }
 
@@ -149,4 +163,33 @@ fn parse_ascii_u64(s: &str) -> Option<u64> {
         return None;
     }
     s.parse::<u64>().ok()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rejects_excessive_comma_bomb_and_overlapping_amplification() {
+        let comma_bomb = format!("bytes={}", "0-0,".repeat(100_000));
+        assert_eq!(
+            parse_range_header(Some(&comma_bomb), 1024, 16),
+            RangeOutcome::Unsatisfiable { total_size: 1024 }
+        );
+
+        // 100 MiB file with 4 overlapping full-file ranges = 400 MiB > 200 MiB cap -> 416.
+        let hundred_mib = 100 * 1024 * 1024;
+        assert_eq!(
+            parse_range_header(Some("bytes=0-,0-,0-,0-"), hundred_mib, 16),
+            RangeOutcome::Unsatisfiable {
+                total_size: hundred_mib
+            }
+        );
+
+        // Non-amplifying multi-range still succeeds.
+        assert!(matches!(
+            parse_range_header(Some("bytes=0-1023,4096-8191"), hundred_mib, 16),
+            RangeOutcome::Multiple { .. }
+        ));
+    }
 }

@@ -1,43 +1,34 @@
 use std::convert::Infallible;
-use std::future::Future;
-use std::io;
 use std::net::SocketAddr;
-use std::pin::Pin;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
-use std::task::{Context, Poll, Waker};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, UNIX_EPOCH};
 
 use bytes::Bytes;
-use futures_util::Stream;
 use http::{HeaderMap, Method, Request, Response, StatusCode, header};
-use http_body::Frame;
 use http_body_util::combinators::BoxBody;
-use http_body_util::{BodyExt as _, Empty, Full, StreamBody};
+use http_body_util::{BodyExt as _, Empty, Full};
 use hyper::body::Incoming;
 use hyper::server::conn::http1;
 use hyper::service::service_fn;
 use hyper_util::rt::{TokioIo, TokioTimer};
 use tdl_engine::{
-    CancelToken, EngineError, EngineHandle, ServeAllowlist, ServeMediaEntry, ServeSession,
-    TakeoutLease,
+    CancelToken, EngineHandle, ServeAllowlist, ServeMediaEntry, ServeSession, TakeoutLease,
 };
 use tdl_protocol::TakeoutSessionId;
 use tdl_storage::ServeAuthToken;
-use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::net::TcpListener;
-use tokio::sync::{Mutex, OwnedSemaphorePermit, Semaphore, mpsc, watch};
+use tokio::sync::{Mutex, OwnedSemaphorePermit, Semaphore, watch};
 use tokio::task::{JoinHandle, JoinSet};
-use tokio::time::{Instant, Sleep};
 
 use crate::auth::{authorize_request, resolve_serve_token, unauthorized_response};
 use crate::cache::{ReaderRegistry, ServerChunkCache};
 use crate::config::ServeConfig;
 use crate::error::ServeError;
 use crate::headers::{content_disposition_attachment, escape_html, sanitize_content_type};
+use crate::idle_io::{ActiveRequestGuard, ConnActivity, IdleTimeoutStream};
 use crate::range::{ByteRange, RangeOutcome, parse_range_header};
-
-const BLOCK_SIZE: u64 = 524_288; // 512 KiB aligned with ServeMediaRangeReader
+use crate::stream::{StreamHold, spawn_multi_range_stream, spawn_single_range_stream};
 
 pub(crate) type ServeBody = BoxBody<Bytes, ServeError>;
 
@@ -151,16 +142,16 @@ pub async fn start_serve_session(
     start_serve_internal(engine, session.allowlist, session.takeout_lease, config).await
 }
 
-struct ServerState {
-    engine: EngineHandle,
-    allowlist: ServeAllowlist,
-    token: ServeAuthToken,
-    config: ServeConfig,
-    cache: ServerChunkCache,
-    readers: ReaderRegistry,
-    in_flight_sem: Arc<Semaphore>,
-    request_cancel: CancelToken,
-    takeout_id: Option<TakeoutSessionId>,
+pub(crate) struct ServerState {
+    pub(crate) engine: EngineHandle,
+    pub(crate) allowlist: ServeAllowlist,
+    pub(crate) token: ServeAuthToken,
+    pub(crate) config: ServeConfig,
+    pub(crate) cache: ServerChunkCache,
+    pub(crate) readers: ReaderRegistry,
+    pub(crate) in_flight_sem: Arc<Semaphore>,
+    pub(crate) request_cancel: CancelToken,
+    pub(crate) takeout_id: Option<TakeoutSessionId>,
 }
 
 async fn start_serve_internal(
@@ -408,6 +399,10 @@ async fn handle_index(allowlist: &ServeAllowlist, is_head: bool) -> Response<Ser
         header::CACHE_CONTROL,
         http::HeaderValue::from_static("private, no-store"),
     );
+    resp.headers_mut().insert(
+        header::X_CONTENT_TYPE_OPTIONS,
+        http::HeaderValue::from_static("nosniff"),
+    );
     if let Ok(val) = http::HeaderValue::from_str(&len.to_string()) {
         resp.headers_mut().insert(header::CONTENT_LENGTH, val);
     }
@@ -609,209 +604,6 @@ async fn handle_media_request(
     }
 }
 
-struct StreamHold {
-    _in_flight: OwnedSemaphorePermit,
-    activity: Arc<ActiveRequestGuard>,
-}
-
-fn spawn_single_range_stream(
-    dialog_id: i64,
-    message_id: i32,
-    total_size: u64,
-    range: ByteRange,
-    reader: Arc<tdl_engine::ServeMediaRangeReader>,
-    state: Arc<ServerState>,
-    hold: StreamHold,
-) -> ServeBody {
-    let activity = Arc::clone(&hold.activity);
-    let (tx, rx) = mpsc::channel(state.config.limits.stream_channel_chunks);
-    let stream_cancel = state.request_cancel.child_token();
-    let body_cancel = stream_cancel.clone();
-
-    tokio::spawn(async move {
-        let _hold = hold;
-        if let Err(err) = stream_range_slice(
-            dialog_id,
-            message_id,
-            total_size,
-            range,
-            &reader,
-            &state,
-            &tx,
-            &stream_cancel,
-        )
-        .await
-        {
-            let _ = tx.send(Err(err)).await;
-        }
-    });
-
-    StreamBody::new(ChannelBodyStream {
-        rx,
-        stream_cancel: body_cancel,
-        _activity: activity,
-    })
-    .boxed()
-}
-
-#[allow(clippy::too_many_arguments)]
-fn spawn_multi_range_stream(
-    dialog_id: i64,
-    message_id: i32,
-    total_size: u64,
-    ranges: Vec<ByteRange>,
-    part_headers: Vec<Bytes>,
-    epilogue: Bytes,
-    reader: Arc<tdl_engine::ServeMediaRangeReader>,
-    state: Arc<ServerState>,
-    hold: StreamHold,
-) -> ServeBody {
-    let activity = Arc::clone(&hold.activity);
-    let (tx, rx) = mpsc::channel(state.config.limits.stream_channel_chunks);
-    let stream_cancel = state.request_cancel.child_token();
-    let body_cancel = stream_cancel.clone();
-
-    tokio::spawn(async move {
-        let _hold = hold;
-        for (hdr, range) in part_headers.into_iter().zip(ranges) {
-            if !send_frame(&tx, hdr, &stream_cancel).await {
-                return;
-            }
-            if let Err(err) = stream_range_slice(
-                dialog_id,
-                message_id,
-                total_size,
-                range,
-                &reader,
-                &state,
-                &tx,
-                &stream_cancel,
-            )
-            .await
-            {
-                let _ = tx.send(Err(err)).await;
-                return;
-            }
-        }
-        let _ = send_frame(&tx, epilogue, &stream_cancel).await;
-    });
-
-    StreamBody::new(ChannelBodyStream {
-        rx,
-        stream_cancel: body_cancel,
-        _activity: activity,
-    })
-    .boxed()
-}
-
-#[allow(clippy::too_many_arguments)]
-async fn stream_range_slice(
-    dialog_id: i64,
-    message_id: i32,
-    total_size: u64,
-    range: ByteRange,
-    reader: &tdl_engine::ServeMediaRangeReader,
-    state: &ServerState,
-    tx: &mpsc::Sender<Result<Frame<Bytes>, ServeError>>,
-    stream_cancel: &CancelToken,
-) -> Result<(), ServeError> {
-    let target_end = range.end_inclusive + 1;
-    let mut cursor = range.start;
-    let chunk_limit = state.config.limits.stream_chunk_bytes.max(1024);
-    let fetch_timeout = state.config.timeouts.chunk_fetch_timeout;
-
-    while cursor < target_end {
-        if stream_cancel.is_cancelled() || tx.is_closed() {
-            stream_cancel.cancel();
-            return Ok(());
-        }
-
-        let block_start = (cursor / BLOCK_SIZE) * BLOCK_SIZE;
-        let block_end = block_start.saturating_add(BLOCK_SIZE).min(total_size);
-        let expected_block_len = (block_end - block_start) as usize;
-
-        let block_bytes = match state.cache.get(dialog_id, message_id, block_start).await {
-            Some(cached) if cached.len() == expected_block_len => cached,
-            _ => {
-                let fetch_fut = tokio::time::timeout(
-                    fetch_timeout,
-                    reader.read_range(block_start, expected_block_len, stream_cancel),
-                );
-                let fetched = tokio::select! {
-                    () = tx.closed() => {
-                        stream_cancel.cancel();
-                        return Ok(());
-                    }
-                    res = fetch_fut => match res {
-                        Ok(Ok(bytes)) => bytes,
-                        Ok(Err(err)) => return Err(ServeError::Engine(err)),
-                        Err(_) => return Err(ServeError::Http(format!(
-                            "chunk fetch timed out after {fetch_timeout:?} at offset {block_start}"
-                        ))),
-                    }
-                };
-                if fetched.len() != expected_block_len {
-                    return Err(ServeError::Engine(EngineError::Integrity(format!(
-                        "short upstream read at offset {block_start}: expected {expected_block_len} bytes, got {}",
-                        fetched.len()
-                    ))));
-                }
-                state
-                    .cache
-                    .insert(dialog_id, message_id, block_start, fetched.clone())
-                    .await;
-                fetched
-            }
-        };
-
-        let rel_start = (cursor - block_start) as usize;
-        let remain_in_block = block_bytes.len().saturating_sub(rel_start);
-        let remain_in_range = (target_end - cursor) as usize;
-        let slice_len = remain_in_block.min(remain_in_range);
-        if slice_len == 0 {
-            return Err(ServeError::Engine(EngineError::Integrity(format!(
-                "zero-progress stream slice at offset {cursor}"
-            ))));
-        }
-
-        let mut local_off = rel_start;
-        let local_end = rel_start + slice_len;
-        while local_off < local_end {
-            let piece_end = (local_off + chunk_limit).min(local_end);
-            let piece = block_bytes.slice(local_off..piece_end);
-            if !send_frame(tx, piece, stream_cancel).await {
-                return Ok(());
-            }
-            local_off = piece_end;
-        }
-
-        cursor += slice_len as u64;
-    }
-
-    Ok(())
-}
-
-async fn send_frame(
-    tx: &mpsc::Sender<Result<Frame<Bytes>, ServeError>>,
-    data: Bytes,
-    stream_cancel: &CancelToken,
-) -> bool {
-    tokio::select! {
-        () = tx.closed() => {
-            stream_cancel.cancel();
-            false
-        }
-        res = tx.send(Ok(Frame::data(data))) => {
-            if res.is_err() {
-                stream_cancel.cancel();
-                false
-            } else {
-                true
-            }
-        }
-    }
-}
-
 fn apply_common_media_headers(
     headers: &mut HeaderMap,
     content_type: &http::HeaderValue,
@@ -829,6 +621,10 @@ fn apply_common_media_headers(
     headers.insert(
         header::CACHE_CONTROL,
         http::HeaderValue::from_static("private, no-store"),
+    );
+    headers.insert(
+        header::X_CONTENT_TYPE_OPTIONS,
+        http::HeaderValue::from_static("nosniff"),
     );
     if let Ok(val) = http::HeaderValue::from_str(etag) {
         headers.insert(header::ETAG, val);
@@ -854,6 +650,10 @@ fn unsatisfiable_response(total_size: u64) -> Response<ServeBody> {
         header::CACHE_CONTROL,
         http::HeaderValue::from_static("private, no-store"),
     );
+    resp.headers_mut().insert(
+        header::X_CONTENT_TYPE_OPTIONS,
+        http::HeaderValue::from_static("nosniff"),
+    );
     resp.headers_mut()
         .insert(header::CONTENT_LENGTH, http::HeaderValue::from_static("0"));
     if let Ok(val) = http::HeaderValue::from_str(&format!("bytes */{total_size}")) {
@@ -875,6 +675,10 @@ fn plain_error_response(status: StatusCode, msg: &'static str) -> Response<Serve
     resp.headers_mut().insert(
         header::CONTENT_TYPE,
         http::HeaderValue::from_static("text/plain; charset=utf-8"),
+    );
+    resp.headers_mut().insert(
+        header::X_CONTENT_TYPE_OPTIONS,
+        http::HeaderValue::from_static("nosniff"),
     );
     resp
 }
@@ -957,168 +761,4 @@ fn exceeded_header_budget(req: &Request<Incoming>, max_bytes: usize) -> bool {
         }
     }
     false
-}
-
-struct ConnActivity {
-    active_requests: AtomicUsize,
-    idle_epoch: AtomicU64,
-    read_waker: std::sync::Mutex<Option<Waker>>,
-}
-
-impl ConnActivity {
-    fn new() -> Arc<Self> {
-        Arc::new(Self {
-            active_requests: AtomicUsize::new(0),
-            idle_epoch: AtomicU64::new(0),
-            read_waker: std::sync::Mutex::new(None),
-        })
-    }
-
-    fn begin_request(self: &Arc<Self>) -> ActiveRequestGuard {
-        self.active_requests.fetch_add(1, Ordering::AcqRel);
-        ActiveRequestGuard {
-            activity: Arc::clone(self),
-        }
-    }
-
-    fn end_request(&self) {
-        if self.active_requests.fetch_sub(1, Ordering::AcqRel) == 1 {
-            self.idle_epoch.fetch_add(1, Ordering::AcqRel);
-            if let Ok(mut guard) = self.read_waker.lock()
-                && let Some(waker) = guard.take()
-            {
-                waker.wake();
-            }
-        }
-    }
-}
-
-struct ActiveRequestGuard {
-    activity: Arc<ConnActivity>,
-}
-
-impl Drop for ActiveRequestGuard {
-    fn drop(&mut self) {
-        self.activity.end_request();
-    }
-}
-
-struct ChannelBodyStream {
-    rx: mpsc::Receiver<Result<Frame<Bytes>, ServeError>>,
-    stream_cancel: CancelToken,
-    _activity: Arc<ActiveRequestGuard>,
-}
-
-impl Drop for ChannelBodyStream {
-    fn drop(&mut self) {
-        self.stream_cancel.cancel();
-    }
-}
-
-impl Stream for ChannelBodyStream {
-    type Item = Result<Frame<Bytes>, ServeError>;
-
-    fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
-        self.rx.poll_recv(cx)
-    }
-}
-
-struct IdleTimeoutStream<S> {
-    inner: S,
-    timeout: Duration,
-    sleep: Pin<Box<Sleep>>,
-    activity: Arc<ConnActivity>,
-    observed_epoch: u64,
-    was_active: bool,
-}
-
-impl<S> IdleTimeoutStream<S> {
-    fn new(inner: S, timeout: Duration, activity: Arc<ConnActivity>) -> Self {
-        Self {
-            inner,
-            timeout,
-            sleep: Box::pin(tokio::time::sleep(timeout)),
-            activity,
-            observed_epoch: 0,
-            was_active: false,
-        }
-    }
-
-    fn reset_timer(&mut self) {
-        self.sleep.as_mut().reset(Instant::now() + self.timeout);
-    }
-}
-
-impl<S: AsyncRead + Unpin> AsyncRead for IdleTimeoutStream<S> {
-    fn poll_read(
-        mut self: Pin<&mut Self>,
-        cx: &mut Context<'_>,
-        buf: &mut ReadBuf<'_>,
-    ) -> Poll<io::Result<()>> {
-        if self.activity.active_requests.load(Ordering::Acquire) > 0 {
-            self.was_active = true;
-            if let Ok(mut guard) = self.activity.read_waker.lock() {
-                *guard = Some(cx.waker().clone());
-            }
-            if self.activity.active_requests.load(Ordering::Acquire) > 0 {
-                let before = buf.filled().len();
-                let res = Pin::new(&mut self.inner).poll_read(cx, buf);
-                if let Poll::Ready(Ok(())) = &res
-                    && buf.filled().len() > before
-                {
-                    self.reset_timer();
-                }
-                return res;
-            }
-        }
-
-        let epoch = self.activity.idle_epoch.load(Ordering::Acquire);
-        if self.was_active || epoch != self.observed_epoch {
-            self.was_active = false;
-            self.observed_epoch = epoch;
-            self.reset_timer();
-        }
-
-        if self.sleep.as_mut().poll(cx).is_ready()
-            && self.activity.active_requests.load(Ordering::Acquire) == 0
-        {
-            return Poll::Ready(Err(io::Error::new(
-                io::ErrorKind::TimedOut,
-                "idle connection timeout",
-            )));
-        }
-
-        let before = buf.filled().len();
-        let res = Pin::new(&mut self.inner).poll_read(cx, buf);
-        if let Poll::Ready(Ok(())) = &res
-            && buf.filled().len() > before
-        {
-            self.reset_timer();
-        }
-        res
-    }
-}
-
-impl<S: AsyncWrite + Unpin> AsyncWrite for IdleTimeoutStream<S> {
-    fn poll_write(
-        mut self: Pin<&mut Self>,
-        cx: &mut Context<'_>,
-        buf: &[u8],
-    ) -> Poll<io::Result<usize>> {
-        let res = Pin::new(&mut self.inner).poll_write(cx, buf);
-        if let Poll::Ready(Ok(n)) = &res
-            && *n > 0
-        {
-            self.reset_timer();
-        }
-        res
-    }
-
-    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        Pin::new(&mut self.inner).poll_flush(cx)
-    }
-
-    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        Pin::new(&mut self.inner).poll_shutdown(cx)
-    }
 }

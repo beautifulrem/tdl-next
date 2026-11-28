@@ -1227,3 +1227,150 @@ async fn serve_max_in_flight_requests_serializes_concurrent_streams_and_releases
     engine.shutdown().await.expect("engine shutdown");
     backend.shutdown().await;
 }
+
+#[tokio::test]
+async fn serve_singleflight_coalesces_concurrent_cold_ranges_and_sets_nosniff() {
+    let cluster = MockTelegramCluster::start().await;
+    cluster
+        .faults
+        .update(|f| f.chunk_delay = Some(Duration::from_millis(60)))
+        .await;
+
+    let payload = MockTelegramCluster::deterministic_bytes(524_288, 0xC7);
+    let small = MockTelegramCluster::deterministic_bytes(4096, 0xD2);
+    let loc1 = cluster.seed_file(23501, payload.clone()).await;
+    let loc2 = cluster.seed_file(23502, small.clone()).await;
+
+    let (_tmp, engine, backend) = setup_engine(&cluster, AppConfig::default()).await;
+    let long_name = format!("{}.mp4", "x".repeat(350));
+    let allowlist = ServeAllowlist::new(vec![
+        make_entry(
+            2001,
+            21,
+            "video.mp4",
+            "video/mp4",
+            payload.len() as u64,
+            loc1,
+        ),
+        make_entry(
+            2001,
+            22,
+            &long_name,
+            "text / html",
+            small.len() as u64,
+            loc2,
+        ),
+    ]);
+
+    let handle = start_serve(engine.clone(), allowlist, test_serve_config())
+        .await
+        .expect("start serve");
+    let base = handle.base_url();
+    let token = handle.token().as_str().to_string();
+    let client = reqwest::Client::new();
+
+    // 6 concurrent cold-cache Range requests hitting the same 512 KiB block [0, 524288).
+    let ranges = [
+        (0usize, 65_535usize),
+        (0, 131_071),
+        (65_536, 262_143),
+        (131_072, 393_215),
+        (262_144, 524_287),
+        (0, 524_287),
+    ];
+    let mut set = tokio::task::JoinSet::new();
+    for (start, end) in ranges {
+        let c = client.clone();
+        let url = format!("{base}/2001/21");
+        let tok = token.clone();
+        set.spawn(async move {
+            let resp = c
+                .get(url)
+                .bearer_auth(tok)
+                .header("Range", format!("bytes={start}-{end}"))
+                .send()
+                .await
+                .expect("range send");
+            assert_eq!(resp.status(), 206);
+            assert_eq!(resp.headers()["x-content-type-options"], "nosniff");
+            let body = resp.bytes().await.expect("range body");
+            (start, end, body)
+        });
+    }
+
+    while let Some(res) = set.join_next().await {
+        let (start, end, body) = res.expect("join");
+        assert_eq!(&body[..], &payload[start..=end]);
+    }
+
+    let media_offsets = cluster.dc1_media.metrics().await.get_file_offsets;
+    assert_eq!(
+        media_offsets,
+        vec![0],
+        "concurrent cold-cache Range requests on block 0 must coalesce into 1 upstream getFile"
+    );
+
+    // Verify nosniff across 200 index, 401, 404, 416, plus RFC 9110 MIME fallback & 255B filename cap.
+    let r_401 = client.get(format!("{base}/")).send().await.expect("401");
+    assert_eq!(r_401.status(), 401);
+    assert_eq!(r_401.headers()["x-content-type-options"], "nosniff");
+
+    let r_idx = client
+        .get(format!("{base}/"))
+        .bearer_auth(&token)
+        .send()
+        .await
+        .expect("idx");
+    assert_eq!(r_idx.status(), 200);
+    assert_eq!(r_idx.headers()["x-content-type-options"], "nosniff");
+
+    let r_404 = client
+        .get(format!("{base}/unknown"))
+        .bearer_auth(&token)
+        .send()
+        .await
+        .expect("404");
+    assert_eq!(r_404.status(), 404);
+    assert_eq!(r_404.headers()["x-content-type-options"], "nosniff");
+
+    let r_416 = client
+        .get(format!("{base}/2001/22"))
+        .bearer_auth(&token)
+        .header("Range", "bytes=999999-")
+        .send()
+        .await
+        .expect("416");
+    assert_eq!(r_416.status(), 416);
+    assert_eq!(r_416.headers()["x-content-type-options"], "nosniff");
+
+    let r_meta = client
+        .get(format!("{base}/2001/22"))
+        .bearer_auth(&token)
+        .send()
+        .await
+        .expect("2001/22");
+    assert_eq!(r_meta.status(), 200);
+    assert_eq!(r_meta.headers()["x-content-type-options"], "nosniff");
+    assert_eq!(
+        r_meta.headers()["content-type"],
+        "application/octet-stream",
+        "malformed RFC 9110 media type must fall back to application/octet-stream"
+    );
+    let cd = r_meta.headers()["content-disposition"]
+        .to_str()
+        .expect("cd str");
+    let fname = cd
+        .strip_prefix("attachment; filename=\"")
+        .and_then(|s| s.strip_suffix('"'))
+        .expect("quoted filename");
+    assert!(
+        fname.len() <= 255,
+        "filename must be <= 255 bytes: {}",
+        fname.len()
+    );
+    assert!(fname.ends_with(".mp4"));
+
+    handle.shutdown().await.expect("shutdown");
+    engine.shutdown().await.expect("engine shutdown");
+    backend.shutdown().await;
+}

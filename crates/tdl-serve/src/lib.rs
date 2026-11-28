@@ -13,8 +13,10 @@ pub mod cache;
 pub mod config;
 pub mod error;
 pub mod headers;
+mod idle_io;
 pub mod range;
 pub mod server;
+mod stream;
 
 pub use auth::{authorize_request, resolve_serve_token};
 pub use cache::{ReaderRegistry, ServerChunkCache};
