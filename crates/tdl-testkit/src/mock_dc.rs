@@ -1,10 +1,13 @@
-use std::collections::{HashMap, HashSet};
+use std::borrow::Cow;
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::io::Read;
 use std::net::SocketAddr;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicI64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicI32, AtomicI64, AtomicU64, AtomicUsize, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use aes::cipher::{KeyIvInit, StreamCipher};
+use flate2::read::GzDecoder;
 use grammers_crypto::AuthKey;
 use grammers_tl_types::{self as tl, Cursor, Deserializable, Identifiable, Serializable};
 use hmac::Hmac;
@@ -24,6 +27,69 @@ use crate::crypto_server::{
 };
 
 type Aes256Ctr = ctr::Ctr128BE<aes::Aes256>;
+
+/// Action taken when a [`GenericFaultRule`] matches an incoming RPC.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum GenericFaultAction {
+    #[serde(alias = "RpcError")]
+    RpcError,
+    #[serde(alias = "TcpReset")]
+    TcpReset,
+    #[serde(alias = "Stall")]
+    Stall,
+    #[serde(alias = "CdnReuploadNeeded")]
+    CdnReuploadNeeded,
+    #[serde(alias = "Pass")]
+    Pass,
+}
+
+impl GenericFaultAction {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::RpcError => "rpc_error",
+            Self::TcpReset => "tcp_reset",
+            Self::Stall => "stall",
+            Self::CdnReuploadNeeded => "cdn_reupload_needed",
+            Self::Pass => "pass",
+        }
+    }
+}
+
+fn default_generic_remaining() -> Option<usize> {
+    Some(1)
+}
+
+fn default_generic_code() -> i32 {
+    420
+}
+
+fn default_generic_message() -> String {
+    "FLOOD_WAIT_1".to_string()
+}
+
+/// Generic FIFO fault rule matching an RPC by name, optional DC ID, optional file ID, and optional participant filter.
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub struct GenericFaultRule {
+    pub rpc_name: String,
+    #[serde(default)]
+    pub dc_id: Option<i32>,
+    #[serde(default)]
+    pub file_id: Option<i64>,
+    #[serde(default)]
+    pub participant_filter: Option<String>,
+    pub action: GenericFaultAction,
+    #[serde(default = "default_generic_remaining")]
+    pub remaining: Option<usize>,
+    #[serde(default = "default_generic_code")]
+    pub code: i32,
+    #[serde(default = "default_generic_message")]
+    pub message: String,
+    #[serde(default)]
+    pub stall_ms: u64,
+    #[serde(default)]
+    pub then_rules: Vec<GenericFaultRule>,
+}
 
 /// Fault-injection rules applied by `MockTelegramCluster` / `MockDcServer`.
 #[derive(Debug, Clone, Default)]
@@ -58,6 +124,8 @@ pub struct FaultRule {
     pub partial_cdn_hashes_max_blocks: Option<usize>,
     pub omit_cdn_hashes_from_offset: Option<i64>,
     pub custom_cdn_hashes: Option<Vec<FileHashEntry>>,
+    pub generic_rules: Vec<GenericFaultRule>,
+    pub triggered_history: Vec<String>,
 }
 
 /// Thread-safe handle to mutate fault-injection rules at runtime.
@@ -79,6 +147,35 @@ impl FaultScript {
     pub async fn snapshot(&self) -> FaultRule {
         self.inner.lock().await.clone()
     }
+
+    /// Clears all active fault rules while preserving `triggered_history` unless `clear_history` is true.
+    pub async fn clear_rules(&self, clear_history: bool) {
+        let mut guard = self.inner.lock().await;
+        let preserved_history = if clear_history {
+            Vec::new()
+        } else {
+            std::mem::take(&mut guard.triggered_history)
+        };
+        *guard = FaultRule {
+            triggered_history: preserved_history,
+            ..FaultRule::default()
+        };
+    }
+}
+
+/// Global chronologically ordered audit record for every dispatched RPC across all DCs.
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub struct MockAuditEntry {
+    pub seq: u64,
+    pub dc_id: i32,
+    pub port: u16,
+    pub is_media_only: bool,
+    pub auth_key_id: i64,
+    pub session_id: i64,
+    pub rpc_name: String,
+    pub takeout_id: Option<i64>,
+    pub layer: i32,
+    pub without_updates: bool,
 }
 
 /// Recorded RPC invocation seen by a mock DC socket.
@@ -180,6 +277,33 @@ struct CdnMockFile {
     encryption_key: [u8; 32],
     encryption_iv: [u8; 16],
     reupload_token: Vec<u8>,
+    corrupt_hash: bool,
+}
+
+#[derive(Debug, Clone)]
+struct MockFileMeta {
+    dc_id: Option<i32>,
+    cdn_enabled: bool,
+    cdn_corrupt_hash: bool,
+    file_ref: Option<Vec<u8>>,
+    refreshed_ref: Option<Vec<u8>>,
+    ref_expired: bool,
+    rejected_expired_once: bool,
+}
+
+/// Options for [`MockTelegramCluster::seed_file_with_options`].
+#[derive(Debug, Clone, Default)]
+pub struct MockFileSeedOptions {
+    pub dc_id: Option<i32>,
+    pub cdn_enabled: bool,
+    pub cdn_corrupt_hash: bool,
+    pub cdn_key: Option<[u8; 32]>,
+    pub cdn_iv: Option<[u8; 16]>,
+    pub file_token: Option<Vec<u8>>,
+    pub reupload_token: Option<Vec<u8>>,
+    pub file_ref: Option<Vec<u8>>,
+    pub refreshed_ref: Option<Vec<u8>>,
+    pub ref_expired: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -214,10 +338,31 @@ pub struct MockChannelSpec {
     pub photo_id: Option<(i64, i32)>,
 }
 
-#[derive(Debug, Clone, Default)]
+/// Parsed Telegram `MessageEntity` metadata captured in [`MockSentRecord`].
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct MockSentEntity {
+    pub kind: String,
+    pub offset: i32,
+    pub length: i32,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub url: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub language: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub user_id: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub collapsed: Option<bool>,
+}
+
+#[derive(Debug, Clone, Default, serde::Serialize)]
 pub struct MockSentRecord {
     pub constructor_id: u32,
+    pub rpc_name: String,
+    pub msg_id: Option<i32>,
+    pub msg_ids: Vec<i32>,
+    pub from_peer_kind: Option<String>,
     pub from_peer_id: Option<i64>,
+    pub to_peer_kind: Option<String>,
     pub to_peer_id: Option<i64>,
     pub reply_to_msg_id: Option<i32>,
     pub reply_to_top_id: Option<i32>,
@@ -226,7 +371,9 @@ pub struct MockSentRecord {
     pub drop_author: bool,
     pub drop_media_captions: bool,
     pub message: Option<String>,
+    pub media_kind: String,
     pub has_entities: bool,
+    pub entities: Vec<MockSentEntity>,
     pub has_thumb: bool,
     pub nosound_video: bool,
     pub force_file: bool,
@@ -235,10 +382,12 @@ pub struct MockSentRecord {
     pub existing_media: bool,
     pub forwarded_msg_ids: Vec<i32>,
     pub album_captions: Vec<String>,
+    pub album_media_kinds: Vec<String>,
     pub album_has_entities: Vec<bool>,
+    pub album_entities: Vec<Vec<MockSentEntity>>,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, serde::Serialize)]
 pub struct MockForumTopicSpec {
     pub id: i32,
     pub title: String,
@@ -255,6 +404,7 @@ pub struct MockMessageExtras {
     pub from_id: Option<i64>,
     pub reply_to_msg_id: Option<i32>,
     pub reply_to_top_id: Option<i32>,
+    pub forum_topic: bool,
     pub noforwards: bool,
     pub service: bool,
     pub has_media: bool,
@@ -271,6 +421,7 @@ impl Default for MockMessageExtras {
             from_id: None,
             reply_to_msg_id: None,
             reply_to_top_id: None,
+            forum_topic: false,
             noforwards: false,
             service: false,
             has_media: true,
@@ -314,6 +465,7 @@ pub struct MockAuthConfig {
     pub username: Option<String>,
     pub first_name: Option<String>,
     pub last_name: Option<String>,
+    pub phone: Option<String>,
 }
 
 impl Default for MockAuthConfig {
@@ -342,8 +494,52 @@ impl Default for MockAuthConfig {
             username: Some("mock_user".to_string()),
             first_name: Some("Mock".to_string()),
             last_name: Some("User".to_string()),
+            phone: Some("10000000001".to_string()),
         }
     }
+}
+
+/// Snapshot of a seeded channel for external inspection (`/v1/state`).
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct MockChannelStateDto {
+    pub id: i64,
+    pub access_hash: i64,
+    pub title: String,
+    pub username: Option<String>,
+    pub broadcast: bool,
+    pub megagroup: bool,
+    pub forum: bool,
+    pub noforwards: bool,
+    pub unjoined: bool,
+    pub linked_chat_id: Option<i64>,
+    pub topics: Vec<MockForumTopicSpec>,
+}
+
+/// Snapshot of the self user identity for external inspection (`/v1/state`).
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct MockSelfUserDto {
+    pub id: i64,
+    pub access_hash: i64,
+    pub username: Option<String>,
+    pub first_name: Option<String>,
+    pub last_name: Option<String>,
+    pub phone: Option<String>,
+}
+
+/// Complete point-in-time snapshot of [`MockTelegramCluster`] state for `/v1/state`.
+#[derive(Debug, Clone)]
+pub struct MockClusterStateSnapshot {
+    pub dc_ports: HashMap<String, u16>,
+    pub audit_log: Vec<MockAuditEntry>,
+    pub sent_records: Vec<MockSentRecord>,
+    pub uploaded_parts: HashMap<i64, HashMap<i32, Vec<u8>>>,
+    pub uploaded_big_flags: HashMap<i64, bool>,
+    pub active_takeouts: Vec<i64>,
+    pub triggered_history: Vec<String>,
+    pub authorized_key_ids: Vec<i64>,
+    pub auth_keys: BTreeMap<i64, Vec<u8>>,
+    pub channels: BTreeMap<i64, MockChannelStateDto>,
+    pub self_user: MockSelfUserDto,
 }
 
 struct MockClusterShared {
@@ -351,18 +547,24 @@ struct MockClusterShared {
     dc1_media_addr: SocketAddr,
     dc2_addr: SocketAddr,
     dc2_media_addr: SocketAddr,
+    dc4_addr: SocketAddr,
+    dc4_media_addr: SocketAddr,
     cdn203_addr: SocketAddr,
     dc_auth_keys: HashMap<i32, AuthKey>,
     dc_rsa_key: TestRsaKeypair,
     dynamic_dc_auth_keys: RwLock<HashMap<(i32, i64), AuthKey>>,
+    global_auth_keys: RwLock<HashMap<i64, AuthKey>>,
     cdn_rsa_key: TestRsaKeypair,
     cdn_session_keys: RwLock<HashMap<i64, AuthKey>>,
     files: RwLock<HashMap<i64, Vec<u8>>>,
+    per_file_meta: RwLock<HashMap<i64, MockFileMeta>>,
     peer_photos: RwLock<HashMap<i64, Vec<u8>>>,
     cdn_tokens: RwLock<HashMap<Vec<u8>, CdnMockFile>>,
     messages: RwLock<HashMap<(i64, i32), MockMessageSpec>>,
     message_extras: RwLock<HashMap<(i64, i32), MockMessageExtras>>,
     users: RwLock<HashMap<i64, MockUserSpec>>,
+    bot_user_ids: RwLock<HashSet<i64>>,
+    user_is_self_ids: RwLock<HashSet<i64>>,
     chats: RwLock<HashMap<i64, MockChatSpec>>,
     channels: RwLock<HashMap<i64, MockChannelSpec>>,
     unjoined_channels: RwLock<HashSet<i64>>,
@@ -382,7 +584,11 @@ struct MockClusterShared {
     authorized_key_ids: RwLock<HashSet<i64>>,
     qr_poll_counts: AtomicUsize,
     takeout_counter: AtomicI64,
+    active_takeouts: RwLock<HashSet<i64>>,
+    active_takeout_owners: RwLock<HashMap<i64, i64>>,
     next_sent_msg_id: AtomicI64,
+    audit_seq: AtomicU64,
+    audit_log: Mutex<Vec<MockAuditEntry>>,
 }
 
 /// Handle to one mock DC listener inside [`MockTelegramCluster`].
@@ -408,17 +614,20 @@ impl Drop for MockDcHandle {
     }
 }
 
-/// Complete offline multi-DC synthetic MTProto TCP cluster (Home DC1 + Media DC1 + DC2 + Media DC2 + CDN DC203).
+/// Complete offline multi-DC synthetic MTProto TCP cluster (DC1 + Media DC1 + DC2 + Media DC2 + DC4 + Media DC4 + CDN DC203).
 pub struct MockTelegramCluster {
     pub dc1_primary: MockDcHandle,
     pub dc1_media: MockDcHandle,
     pub dc2_primary: MockDcHandle,
     pub dc2_media: MockDcHandle,
+    pub dc4_primary: MockDcHandle,
+    pub dc4_media: MockDcHandle,
     pub dc203_cdn: MockDcHandle,
     pub faults: FaultScript,
     shared: Arc<MockClusterShared>,
     dc1_key_bytes: [u8; 256],
     dc2_key_bytes: [u8; 256],
+    dc4_key_bytes: [u8; 256],
 }
 
 impl std::fmt::Debug for MockTelegramCluster {
@@ -428,42 +637,55 @@ impl std::fmt::Debug for MockTelegramCluster {
             .field("dc1_media", &self.dc1_media.addr)
             .field("dc2_primary", &self.dc2_primary.addr)
             .field("dc2_media", &self.dc2_media.addr)
+            .field("dc4_primary", &self.dc4_primary.addr)
+            .field("dc4_media", &self.dc4_media.addr)
             .field("dc203_cdn", &self.dc203_cdn.addr)
             .finish()
     }
 }
 
 impl MockTelegramCluster {
-    /// Starts all 5 loopback TCP mock DC servers.
+    /// Starts all 7 loopback TCP mock DC servers (DC1, DC1-media, DC2, DC2-media, DC4, DC4-media, CDN DC203).
     pub async fn start() -> Self {
         let l1_p = TcpListener::bind("127.0.0.1:0").await.expect("bind dc1");
         let l1_m = TcpListener::bind("127.0.0.1:0").await.expect("bind dc1m");
         let l2_p = TcpListener::bind("127.0.0.1:0").await.expect("bind dc2");
         let l2_m = TcpListener::bind("127.0.0.1:0").await.expect("bind dc2m");
+        let l4_p = TcpListener::bind("127.0.0.1:0").await.expect("bind dc4");
+        let l4_m = TcpListener::bind("127.0.0.1:0").await.expect("bind dc4m");
         let l_cdn = TcpListener::bind("127.0.0.1:0").await.expect("bind cdn203");
 
         let dc1_addr = l1_p.local_addr().expect("dc1 addr");
         let dc1_media_addr = l1_m.local_addr().expect("dc1m addr");
         let dc2_addr = l2_p.local_addr().expect("dc2 addr");
         let dc2_media_addr = l2_m.local_addr().expect("dc2m addr");
+        let dc4_addr = l4_p.local_addr().expect("dc4 addr");
+        let dc4_media_addr = l4_m.local_addr().expect("dc4m addr");
         let cdn203_addr = l_cdn.local_addr().expect("cdn addr");
 
         let mut dc1_key_bytes = [0u8; 256];
         let mut dc2_key_bytes = [0u8; 256];
+        let mut dc4_key_bytes = [0u8; 256];
         for (i, b) in dc1_key_bytes.iter_mut().enumerate() {
             *b = ((i * 13 + 7) & 0xff) as u8;
         }
         for (i, b) in dc2_key_bytes.iter_mut().enumerate() {
             *b = ((i * 29 + 3) & 0xff) as u8;
         }
+        for (i, b) in dc4_key_bytes.iter_mut().enumerate() {
+            *b = ((i * 43 + 11) & 0xff) as u8;
+        }
         let mut dc_auth_keys = HashMap::new();
         let ak1 = AuthKey::from_bytes(dc1_key_bytes);
         let ak2 = AuthKey::from_bytes(dc2_key_bytes);
+        let ak4 = AuthKey::from_bytes(dc4_key_bytes);
         let mut initial_authorized = HashSet::new();
         initial_authorized.insert(i64::from_le_bytes(ak1.key_id()));
         initial_authorized.insert(i64::from_le_bytes(ak2.key_id()));
+        initial_authorized.insert(i64::from_le_bytes(ak4.key_id()));
         dc_auth_keys.insert(1, ak1);
         dc_auth_keys.insert(2, ak2);
+        dc_auth_keys.insert(4, ak4);
 
         let faults = FaultScript::new();
         let shared = Arc::new(MockClusterShared {
@@ -471,18 +693,24 @@ impl MockTelegramCluster {
             dc1_media_addr,
             dc2_addr,
             dc2_media_addr,
+            dc4_addr,
+            dc4_media_addr,
             cdn203_addr,
             dc_auth_keys,
             dc_rsa_key: TestRsaKeypair::deterministic_dc_test_keypair(),
             dynamic_dc_auth_keys: RwLock::new(HashMap::new()),
+            global_auth_keys: RwLock::new(HashMap::new()),
             cdn_rsa_key: TestRsaKeypair::deterministic_test_keypair(),
             cdn_session_keys: RwLock::new(HashMap::new()),
             files: RwLock::new(HashMap::new()),
+            per_file_meta: RwLock::new(HashMap::new()),
             peer_photos: RwLock::new(HashMap::new()),
             cdn_tokens: RwLock::new(HashMap::new()),
             messages: RwLock::new(HashMap::new()),
             message_extras: RwLock::new(HashMap::new()),
             users: RwLock::new(HashMap::new()),
+            bot_user_ids: RwLock::new(HashSet::new()),
+            user_is_self_ids: RwLock::new(HashSet::new()),
             chats: RwLock::new(HashMap::new()),
             channels: RwLock::new(HashMap::new()),
             unjoined_channels: RwLock::new(HashSet::new()),
@@ -502,13 +730,19 @@ impl MockTelegramCluster {
             authorized_key_ids: RwLock::new(initial_authorized),
             qr_poll_counts: AtomicUsize::new(0),
             takeout_counter: AtomicI64::new(9000),
+            active_takeouts: RwLock::new(HashSet::new()),
+            active_takeout_owners: RwLock::new(HashMap::new()),
             next_sent_msg_id: AtomicI64::new(5000),
+            audit_seq: AtomicU64::new(1),
+            audit_log: Mutex::new(Vec::new()),
         });
 
         let dc1_primary = spawn_dc(l1_p, 1, false, false, Arc::clone(&shared));
         let dc1_media = spawn_dc(l1_m, 1, true, false, Arc::clone(&shared));
         let dc2_primary = spawn_dc(l2_p, 2, false, false, Arc::clone(&shared));
         let dc2_media = spawn_dc(l2_m, 2, true, false, Arc::clone(&shared));
+        let dc4_primary = spawn_dc(l4_p, 4, false, false, Arc::clone(&shared));
+        let dc4_media = spawn_dc(l4_m, 4, true, false, Arc::clone(&shared));
         let dc203_cdn = spawn_dc(l_cdn, 203, false, true, Arc::clone(&shared));
 
         Self {
@@ -516,12 +750,28 @@ impl MockTelegramCluster {
             dc1_media,
             dc2_primary,
             dc2_media,
+            dc4_primary,
+            dc4_media,
             dc203_cdn,
             faults,
             shared,
             dc1_key_bytes,
             dc2_key_bytes,
+            dc4_key_bytes,
         }
+    }
+
+    /// Returns a map of DC role labels (`"1"`, `"1_media"`, `"2"`, `"2_media"`, `"4"`, `"4_media"`, `"203"`) to TCP ports.
+    pub fn dc_ports(&self) -> HashMap<String, u16> {
+        let mut map = HashMap::new();
+        map.insert("1".to_string(), self.dc1_primary.addr.port());
+        map.insert("1_media".to_string(), self.dc1_media.addr.port());
+        map.insert("2".to_string(), self.dc2_primary.addr.port());
+        map.insert("2_media".to_string(), self.dc2_media.addr.port());
+        map.insert("4".to_string(), self.dc4_primary.addr.port());
+        map.insert("4_media".to_string(), self.dc4_media.addr.port());
+        map.insert("203".to_string(), self.dc203_cdn.addr.port());
+        map
     }
 
     /// Returns the PEM-encoded test RSA public key for primary/media DCs.
@@ -548,6 +798,99 @@ impl MockTelegramCluster {
         self.shared.users.write().await.insert(spec.id, spec);
     }
 
+    /// Seeds a mock user with optional `is_bot` and `is_self` flags without altering [`MockUserSpec`].
+    pub async fn seed_user_with_flags(&self, spec: MockUserSpec, is_bot: bool, is_self: bool) {
+        let id = spec.id;
+        self.shared.users.write().await.insert(id, spec);
+        {
+            let mut bots = self.shared.bot_user_ids.write().await;
+            if is_bot {
+                bots.insert(id);
+            } else {
+                bots.remove(&id);
+            }
+        }
+        {
+            let mut self_ids = self.shared.user_is_self_ids.write().await;
+            if is_self {
+                self_ids.insert(id);
+            } else {
+                self_ids.remove(&id);
+            }
+        }
+    }
+
+    /// Upserts a participant user from partial fields without clobbering existing metadata when omitted.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn upsert_participant_user(
+        &self,
+        id: i64,
+        access_hash: Option<i64>,
+        username: Option<String>,
+        first_name: Option<String>,
+        last_name: Option<String>,
+        phone: Option<String>,
+        photo_id: Option<(i64, i32)>,
+        is_bot: Option<bool>,
+        is_self: Option<bool>,
+    ) {
+        {
+            let mut users = self.shared.users.write().await;
+            match users.get_mut(&id) {
+                Some(existing) => {
+                    if let Some(ah) = access_hash {
+                        existing.access_hash = ah;
+                    }
+                    if username.is_some() {
+                        existing.username = username;
+                    }
+                    if first_name.is_some() {
+                        existing.first_name = first_name;
+                    }
+                    if last_name.is_some() {
+                        existing.last_name = last_name;
+                    }
+                    if phone.is_some() {
+                        existing.phone = phone;
+                    }
+                    if photo_id.is_some() {
+                        existing.photo_id = photo_id;
+                    }
+                }
+                None => {
+                    users.insert(
+                        id,
+                        MockUserSpec {
+                            id,
+                            access_hash: access_hash.unwrap_or_else(|| id.saturating_mul(111)),
+                            username,
+                            first_name,
+                            last_name,
+                            phone,
+                            photo_id,
+                        },
+                    );
+                }
+            }
+        }
+        if let Some(bot_flag) = is_bot {
+            let mut bots = self.shared.bot_user_ids.write().await;
+            if bot_flag {
+                bots.insert(id);
+            } else {
+                bots.remove(&id);
+            }
+        }
+        if let Some(self_flag) = is_self {
+            let mut self_ids = self.shared.user_is_self_ids.write().await;
+            if self_flag {
+                self_ids.insert(id);
+            } else {
+                self_ids.remove(&id);
+            }
+        }
+    }
+
     /// Seeds a mock legacy chat (used for `messages.getChats` / `OriginRef::ChatPhoto`).
     pub async fn seed_chat(&self, spec: MockChatSpec) {
         self.shared.chats.write().await.insert(spec.id, spec);
@@ -556,6 +899,16 @@ impl MockTelegramCluster {
     /// Seeds a mock channel/supergroup (used for `channels.getChannels` / `OriginRef::ChatPhoto`).
     pub async fn seed_channel(&self, spec: MockChannelSpec) {
         self.shared.channels.write().await.insert(spec.id, spec);
+    }
+
+    /// Marks or clears a channel as unjoined (excluded from `messages.getDialogs`).
+    pub async fn set_channel_unjoined(&self, channel_id: i64, unjoined: bool) {
+        let mut set = self.shared.unjoined_channels.write().await;
+        if unjoined {
+            set.insert(channel_id);
+        } else {
+            set.remove(&channel_id);
+        }
     }
 
     /// Seeds a public channel/megagroup NOT present in `messages.getDialogs` (unjoined peer).
@@ -640,17 +993,116 @@ impl MockTelegramCluster {
             .insert(photo_id, bytes);
     }
 
+    /// Registers an arbitrary 256-byte MTProto auth key (for `tdl recover` / external session pre-seeding).
+    ///
+    /// When `dc_id` is `Some(dc)`, the key is registered for that DC; when `None`, it is registered globally
+    /// across all primary/media DCs. Returns the little-endian signed 64-bit `auth_key_id`.
+    pub async fn register_auth_key(
+        &self,
+        bytes: [u8; 256],
+        dc_id: Option<i32>,
+        authorized: bool,
+    ) -> i64 {
+        let ak = AuthKey::from_bytes(bytes);
+        let key_id = i64::from_le_bytes(ak.key_id());
+        if let Some(dc) = dc_id {
+            self.shared
+                .dynamic_dc_auth_keys
+                .write()
+                .await
+                .insert((dc, key_id), ak);
+        } else {
+            self.shared
+                .global_auth_keys
+                .write()
+                .await
+                .insert(key_id, ak);
+        }
+        let mut authz = self.shared.authorized_key_ids.write().await;
+        if authorized {
+            authz.insert(key_id);
+        } else {
+            authz.remove(&key_id);
+        }
+        key_id
+    }
+
+    /// Clears all entries from `authorized_key_ids` (used by `tdl-mock-dc` E2E startup/reset).
+    pub async fn clear_authorized_keys(&self) {
+        self.shared.authorized_key_ids.write().await.clear();
+    }
+
     /// Returns recorded outgoing `sendMessage` / `sendMedia` / `sendMultiMedia` / `forwardMessages` metadata.
     pub async fn sent_records(&self) -> Vec<MockSentRecord> {
         self.shared.sent_records.lock().await.clone()
     }
 
-    /// Clears recorded outgoing message metadata.
+    /// Clears recorded outgoing message metadata (`send*` and `forwardMessages`).
     pub async fn clear_sent_records(&self) {
         self.shared.sent_records.lock().await.clear();
     }
 
-    /// Creates a [`TdlSession`] pre-seeded with mock primary/media endpoints & DC1/DC2 keys
+    /// Selectively clears `send*` records and/or `forwardMessages` records.
+    pub async fn clear_sent_records_kind(&self, clear_sent: bool, clear_forwarded: bool) {
+        let mut guard = self.shared.sent_records.lock().await;
+        guard.retain(|rec| {
+            let is_fwd =
+                rec.constructor_id == tl::functions::messages::ForwardMessages::CONSTRUCTOR_ID;
+            if is_fwd {
+                !clear_forwarded
+            } else {
+                !clear_sent
+            }
+        });
+    }
+
+    /// Clears only `forwardMessages` records.
+    pub async fn clear_forwarded(&self) {
+        self.clear_sent_records_kind(false, true).await;
+    }
+
+    /// Clears uploaded parts and `saveBigFilePart` flags.
+    pub async fn clear_uploaded(&self) {
+        self.shared.uploaded_parts.lock().await.clear();
+        self.shared.uploaded_big_flags.lock().await.clear();
+    }
+
+    /// Returns the chronologically ordered global RPC audit log across all DCs.
+    pub async fn audit_log(&self) -> Vec<MockAuditEntry> {
+        self.shared.audit_log.lock().await.clone()
+    }
+
+    /// Clears both the global audit log and all per-DC `request_log` entries.
+    pub async fn clear_audit_log(&self) {
+        self.shared.audit_log.lock().await.clear();
+        for h in [
+            &self.dc1_primary,
+            &self.dc1_media,
+            &self.dc2_primary,
+            &self.dc2_media,
+            &self.dc4_primary,
+            &self.dc4_media,
+            &self.dc203_cdn,
+        ] {
+            h.metrics.request_log.lock().await.clear();
+        }
+    }
+
+    /// Returns currently active takeout session IDs.
+    pub async fn active_takeouts(&self) -> Vec<i64> {
+        let mut ids: Vec<i64> = self
+            .shared
+            .active_takeouts
+            .read()
+            .await
+            .iter()
+            .copied()
+            .collect();
+        ids.sort_unstable();
+        ids
+    }
+
+    /// Creates a [`TdlSession`] pre-seeded with mock primary/media endpoints & DC1/DC2/DC4 keys
     /// (CDN DC203 has NO pre-seeded key so real RSA+DH runs over the wire).
     pub fn build_client_session(&self) -> Arc<TdlSession> {
         let session = TdlSession::new(1);
@@ -670,39 +1122,106 @@ impl MockTelegramCluster {
             false,
         );
         session.set_dc_endpoint(2, self.dc2_media.addr, None, true, false);
+        session.set_dc_endpoint(
+            4,
+            self.dc4_primary.addr,
+            Some(self.dc4_key_bytes),
+            false,
+            false,
+        );
+        session.set_dc_endpoint(4, self.dc4_media.addr, None, true, false);
         session.set_dc_endpoint(203, self.dc203_cdn.addr, None, false, true);
         Arc::new(session)
     }
 
-    /// Seeds a deterministic synthetic file (also registering a CDN token for it).
+    /// Seeds a deterministic synthetic file on DC 1 (also registering a CDN token for it).
     pub async fn seed_file(&self, file_id: i64, bytes: Vec<u8>) -> FileLocation {
-        let token = format!("cdn_token_{file_id}").into_bytes();
-        let mut enc_key = [0u8; 32];
-        let mut enc_iv = [0u8; 16];
-        for (i, b) in enc_key.iter_mut().enumerate() {
-            *b = ((i as i64 * 17 + file_id) & 0xff) as u8;
-        }
-        // Deliberately non-zero last 4 bytes of IV to verify iv[12..16] replacement!
-        for (i, b) in enc_iv.iter_mut().enumerate() {
-            *b = ((i as i64 * 31 + 9 + file_id) & 0xff) as u8;
-        }
+        self.seed_file_with_options(file_id, bytes, MockFileSeedOptions::default())
+            .await
+    }
+
+    /// Seeds a synthetic file on a specific DC (also registering a CDN token for it).
+    pub async fn seed_file_on_dc(
+        &self,
+        file_id: i64,
+        bytes: Vec<u8>,
+        dc_id: i32,
+        cdn_iv: Option<[u8; 16]>,
+    ) -> FileLocation {
+        self.seed_file_with_options(
+            file_id,
+            bytes,
+            MockFileSeedOptions {
+                dc_id: Some(dc_id),
+                cdn_iv,
+                ..MockFileSeedOptions::default()
+            },
+        )
+        .await
+    }
+
+    /// Seeds a synthetic file with full per-file DC/CDN/file_reference options.
+    pub async fn seed_file_with_options(
+        &self,
+        file_id: i64,
+        bytes: Vec<u8>,
+        opts: MockFileSeedOptions,
+    ) -> FileLocation {
+        let dc_id = opts.dc_id.unwrap_or(1);
+        let token = opts
+            .file_token
+            .unwrap_or_else(|| format!("cdn_token_{file_id}").into_bytes());
+        let enc_key = opts.cdn_key.unwrap_or_else(|| {
+            let mut k = [0u8; 32];
+            for (i, b) in k.iter_mut().enumerate() {
+                *b = ((i as i64 * 17 + file_id) & 0xff) as u8;
+            }
+            k
+        });
+        let enc_iv = opts.cdn_iv.unwrap_or_else(|| {
+            let mut iv = [0u8; 16];
+            // Deliberately non-zero last 4 bytes of IV to verify iv[12..16] replacement!
+            for (i, b) in iv.iter_mut().enumerate() {
+                *b = ((i as i64 * 31 + 9 + file_id) & 0xff) as u8;
+            }
+            iv
+        });
+        let reupload_token = opts
+            .reupload_token
+            .unwrap_or_else(|| b"reup_req_tok".to_vec());
 
         self.shared.files.write().await.insert(file_id, bytes);
+        let default_ref = self.shared.fresh_file_ref.read().await.clone();
+        let initial_ref = opts.file_ref.clone().unwrap_or_else(|| default_ref.clone());
+        let refreshed_ref = opts.refreshed_ref.or(opts.file_ref);
+        self.shared.per_file_meta.write().await.insert(
+            file_id,
+            MockFileMeta {
+                dc_id: opts.dc_id,
+                cdn_enabled: opts.cdn_enabled,
+                cdn_corrupt_hash: opts.cdn_corrupt_hash,
+                file_ref: Some(initial_ref.clone()),
+                refreshed_ref,
+                ref_expired: opts.ref_expired,
+                rejected_expired_once: false,
+            },
+        );
         self.shared.cdn_tokens.write().await.insert(
-            token.clone(),
+            token,
             CdnMockFile {
                 file_id,
                 encryption_key: enc_key,
                 encryption_iv: enc_iv,
-                reupload_token: b"reup_req_tok".to_vec(),
+                reupload_token,
+                corrupt_hash: opts.cdn_corrupt_hash,
             },
         );
 
         FileLocation::Document {
-            dc_id: 1,
+            dc_id,
             id: file_id,
             access_hash: file_id * 111,
-            file_reference: self.shared.fresh_file_ref.read().await.clone(),
+            file_reference: initial_ref,
             thumb_size: None,
         }
     }
@@ -726,6 +1245,225 @@ impl MockTelegramCluster {
     /// Updates the fresh `file_reference` returned by `messages.getMessages` / `channels.getMessages`.
     pub async fn set_fresh_file_ref(&self, r: Vec<u8>) {
         *self.shared.fresh_file_ref.write().await = r;
+    }
+
+    /// Applies E2E default `self_user` (`1001 @mockuser`) and seeds channel `2001 (@testchannel)` + msg `10`.
+    pub async fn seed_default_e2e(&self) {
+        {
+            let mut auth_cfg = self.shared.auth_cfg.write().await;
+            auth_cfg.user_id = 1001;
+            auth_cfg.username = Some("mockuser".to_string());
+            auth_cfg.first_name = Some("Mock".to_string());
+            auth_cfg.last_name = Some("User".to_string());
+            auth_cfg.phone = Some("8613858528382".to_string());
+            auth_cfg.qr_polls_before_success = 1;
+        }
+        self.seed_user_with_flags(
+            MockUserSpec {
+                id: 1001,
+                access_hash: 111_122_223_333,
+                username: Some("mockuser".to_string()),
+                first_name: Some("Mock".to_string()),
+                last_name: Some("User".to_string()),
+                phone: Some("8613858528382".to_string()),
+                photo_id: None,
+            },
+            false,
+            true,
+        )
+        .await;
+        self.seed_channel(MockChannelSpec {
+            id: 2001,
+            access_hash: 222_233_334_444,
+            title: "Test Channel 测试频道".to_string(),
+            username: Some("testchannel".to_string()),
+            broadcast: true,
+            megagroup: false,
+            forum: false,
+            noforwards: false,
+            photo_id: None,
+        })
+        .await;
+        self.seed_channel_participants(2001, "recent", vec![1001])
+            .await;
+        self.seed_message_rich(
+            MockMessageSpec {
+                id: 10,
+                peer_id: 2001,
+                grouped_id: None,
+                text: "Hello from mock channel".to_string(),
+                file_id: 0,
+                file_name: String::new(),
+                dc_id: 1,
+                file_ref: Vec::new(),
+            },
+            MockMessageExtras {
+                date: Some(1_700_000_000),
+                has_media: false,
+                ..MockMessageExtras::default()
+            },
+        )
+        .await;
+    }
+
+    /// Resets all cluster state, faults, metrics, audit logs, and auth config in-place without rebinding TCP ports.
+    ///
+    /// When `e2e_defaults` is true, `authorized_key_ids` is cleared and E2E auth defaults are applied;
+    /// when `seed_default` is true, default channel `2001 (@testchannel)` + msg `10` are seeded.
+    pub async fn reset(&self, e2e_defaults: bool, seed_default: bool) {
+        self.shared.dynamic_dc_auth_keys.write().await.clear();
+        self.shared.global_auth_keys.write().await.clear();
+        self.shared.cdn_session_keys.write().await.clear();
+        self.shared.files.write().await.clear();
+        self.shared.per_file_meta.write().await.clear();
+        self.shared.peer_photos.write().await.clear();
+        self.shared.cdn_tokens.write().await.clear();
+        self.shared.messages.write().await.clear();
+        self.shared.message_extras.write().await.clear();
+        self.shared.users.write().await.clear();
+        self.shared.bot_user_ids.write().await.clear();
+        self.shared.user_is_self_ids.write().await.clear();
+        self.shared.chats.write().await.clear();
+        self.shared.channels.write().await.clear();
+        self.shared.unjoined_channels.write().await.clear();
+        self.shared.forbidden_channels.write().await.clear();
+        self.shared.channel_linked_chats.write().await.clear();
+        self.shared.forum_topics.write().await.clear();
+        self.shared.channel_participants.write().await.clear();
+        self.shared.chat_participants.write().await.clear();
+        self.shared.blocked_peers.write().await.clear();
+        self.shared.sent_records.lock().await.clear();
+        self.shared.uploaded_parts.lock().await.clear();
+        self.shared.uploaded_big_flags.lock().await.clear();
+        self.shared.exported_auths.lock().await.clear();
+        *self.shared.fresh_file_ref.write().await = vec![0xaa, 0xbb, 0xcc, 0xdd];
+        self.faults.clear_rules(true).await;
+
+        {
+            let mut authz = self.shared.authorized_key_ids.write().await;
+            authz.clear();
+            if !e2e_defaults {
+                for ak in self.shared.dc_auth_keys.values() {
+                    authz.insert(i64::from_le_bytes(ak.key_id()));
+                }
+            }
+        }
+        {
+            let mut cfg = self.shared.auth_cfg.write().await;
+            *cfg = MockAuthConfig::default();
+            if e2e_defaults {
+                cfg.user_id = 1001;
+                cfg.username = Some("mockuser".to_string());
+                cfg.first_name = Some("Mock".to_string());
+                cfg.last_name = Some("User".to_string());
+                cfg.phone = Some("8613858528382".to_string());
+                cfg.qr_polls_before_success = 1;
+            }
+        }
+
+        self.shared.qr_poll_counts.store(0, Ordering::Release);
+        self.shared.takeout_counter.store(9000, Ordering::Release);
+        self.shared.active_takeouts.write().await.clear();
+        self.shared.active_takeout_owners.write().await.clear();
+        self.shared.next_sent_msg_id.store(5000, Ordering::Release);
+        self.shared.audit_seq.store(1, Ordering::Release);
+        self.clear_audit_log().await;
+        for h in [
+            &self.dc1_primary,
+            &self.dc1_media,
+            &self.dc2_primary,
+            &self.dc2_media,
+            &self.dc4_primary,
+            &self.dc4_media,
+            &self.dc203_cdn,
+        ] {
+            h.metrics.distinct_session_ids.lock().await.clear();
+            h.metrics.get_file_offsets.lock().await.clear();
+            h.metrics.get_cdn_file_hashes_offsets.lock().await.clear();
+        }
+
+        if seed_default {
+            self.seed_default_e2e().await;
+        }
+    }
+
+    /// Captures a complete state snapshot for `/v1/state`.
+    pub async fn state_snapshot(&self) -> MockClusterStateSnapshot {
+        let dc_ports = self.dc_ports();
+        let audit_log = self.audit_log().await;
+        let sent_records = self.sent_records().await;
+        let uploaded_parts = self.shared.uploaded_parts.lock().await.clone();
+        let uploaded_big_flags = self.shared.uploaded_big_flags.lock().await.clone();
+        let active_takeouts = self.active_takeouts().await;
+        let triggered_history = self.faults.snapshot().await.triggered_history;
+        let mut authorized_key_ids: Vec<i64> = self
+            .shared
+            .authorized_key_ids
+            .read()
+            .await
+            .iter()
+            .copied()
+            .collect();
+        authorized_key_ids.sort_unstable();
+
+        let mut auth_keys = BTreeMap::new();
+        for ak in self.shared.dc_auth_keys.values() {
+            auth_keys.insert(i64::from_le_bytes(ak.key_id()), ak.to_bytes().to_vec());
+        }
+        for ak in self.shared.dynamic_dc_auth_keys.read().await.values() {
+            auth_keys.insert(i64::from_le_bytes(ak.key_id()), ak.to_bytes().to_vec());
+        }
+        for (&kid, ak) in self.shared.global_auth_keys.read().await.iter() {
+            auth_keys.insert(kid, ak.to_bytes().to_vec());
+        }
+
+        let channels_map = self.shared.channels.read().await;
+        let unjoined = self.shared.unjoined_channels.read().await;
+        let linked = self.shared.channel_linked_chats.read().await;
+        let topics_map = self.shared.forum_topics.read().await;
+        let mut channels = BTreeMap::new();
+        for (&id, ch) in channels_map.iter() {
+            channels.insert(
+                id,
+                MockChannelStateDto {
+                    id: ch.id,
+                    access_hash: ch.access_hash,
+                    title: ch.title.clone(),
+                    username: ch.username.clone(),
+                    broadcast: ch.broadcast,
+                    megagroup: ch.megagroup,
+                    forum: ch.forum,
+                    noforwards: ch.noforwards,
+                    unjoined: unjoined.contains(&id),
+                    linked_chat_id: linked.get(&id).copied(),
+                    topics: topics_map.get(&id).cloned().unwrap_or_default(),
+                },
+            );
+        }
+
+        let cfg = self.shared.auth_cfg.read().await.clone();
+        let self_user = MockSelfUserDto {
+            id: cfg.user_id,
+            access_hash: 999_999,
+            username: cfg.username,
+            first_name: cfg.first_name,
+            last_name: cfg.last_name,
+            phone: cfg.phone,
+        };
+
+        MockClusterStateSnapshot {
+            dc_ports,
+            audit_log,
+            sent_records,
+            uploaded_parts,
+            uploaded_big_flags,
+            active_takeouts,
+            triggered_history,
+            authorized_key_ids,
+            auth_keys,
+            channels,
+            self_user,
+        }
     }
 
     /// Returns assembled uploaded bytes + whether `saveBigFilePart` was used.
@@ -793,9 +1531,16 @@ fn spawn_dc(
             let m = Arc::clone(&m_clone);
             tokio::spawn(async move {
                 m.on_connect();
-                if let Err(err) =
-                    handle_dc_connection(stream, dc_id, is_media_only, is_cdn, s, Arc::clone(&m))
-                        .await
+                if let Err(err) = handle_dc_connection(
+                    stream,
+                    dc_id,
+                    addr.port(),
+                    is_media_only,
+                    is_cdn,
+                    s,
+                    Arc::clone(&m),
+                )
+                .await
                 {
                     eprintln!("mock DC {dc_id} (media={is_media_only}, cdn={is_cdn}) error: {err}");
                 }
@@ -817,6 +1562,7 @@ fn spawn_dc(
 async fn handle_dc_connection(
     stream: TcpStream,
     dc_id: i32,
+    port: u16,
     is_media_only: bool,
     is_cdn: bool,
     shared: Arc<MockClusterShared>,
@@ -828,6 +1574,7 @@ async fn handle_dc_connection(
     let mut dh_state = PlainDhState::default();
     let last_msg_id = Arc::new(Mutex::new(0i64));
     let mut connection_cdn_key: Option<AuthKey> = None;
+    let conn_layer = Arc::new(AtomicI32::new(0));
 
     loop {
         let Some(frame) = recv_transport.read_frame(&mut reader).await? else {
@@ -915,6 +1662,14 @@ async fn handle_dc_connection(
             .read()
             .await
             .get(&(dc_id, key_id_i64))
+            .cloned()
+        {
+            k
+        } else if let Some(k) = shared
+            .global_auth_keys
+            .read()
+            .await
+            .get(&key_id_i64)
             .cloned()
         {
             k
@@ -1016,14 +1771,17 @@ async fn handle_dc_connection(
             let ws = Arc::clone(&writer_state);
             let ak = auth_key.clone();
             let lmi = Arc::clone(&last_msg_id);
+            let cl = Arc::clone(&conn_layer);
             tokio::spawn(async move {
                 match dispatch_rpc(
                     dc_id,
+                    port,
                     is_media_only,
                     key_id_i64,
                     msg.session_id,
                     msg.msg_id,
                     &msg.body,
+                    &cl,
                     &s,
                     &m,
                 )
@@ -1059,19 +1817,44 @@ enum RpcDispatchOutcome {
 #[allow(clippy::too_many_arguments)]
 async fn dispatch_rpc(
     dc_id: i32,
+    port: u16,
     is_media_only: bool,
     auth_key_id: i64,
     session_id: i64,
     req_msg_id: i64,
     raw_body: &[u8],
+    conn_layer: &AtomicI32,
     shared: &Arc<MockClusterShared>,
     metrics: &Arc<DcMetricsInner>,
 ) -> RpcDispatchOutcome {
-    let (inner_body, takeout_id) = unwrap_wrappers(raw_body);
-    let mut cur = Cursor::from_slice(&inner_body);
+    let unwrapped = unwrap_wrappers(raw_body);
+    if let Some(layer) = unwrapped.layer {
+        conn_layer.store(layer, Ordering::Relaxed);
+    }
+    let effective_layer = unwrapped
+        .layer
+        .unwrap_or_else(|| conn_layer.load(Ordering::Relaxed));
+    let mut cur = Cursor::from_slice(&unwrapped.body);
     let Ok(cid) = u32::deserialize(&mut cur) else {
         return RpcDispatchOutcome::Reply(encode_rpc_error(req_msg_id, 400, "BAD_REQUEST"));
     };
+
+    let rpc_name = rpc_name_for_constructor(cid);
+    let takeout_id = unwrapped.takeout_id;
+
+    let seq = shared.audit_seq.fetch_add(1, Ordering::Relaxed);
+    shared.audit_log.lock().await.push(MockAuditEntry {
+        seq,
+        dc_id,
+        port,
+        is_media_only,
+        auth_key_id,
+        session_id,
+        rpc_name: rpc_name.to_string(),
+        takeout_id,
+        layer: effective_layer,
+        without_updates: unwrapped.without_updates,
+    });
 
     metrics.request_log.lock().await.push(MockRequestRecord {
         dc_id,
@@ -1080,6 +1863,138 @@ async fn dispatch_rpc(
         constructor_id: cid,
         takeout_id,
     });
+
+    if let Some(tid) = takeout_id
+        && !shared.active_takeouts.read().await.contains(&tid)
+    {
+        return RpcDispatchOutcome::Reply(encode_rpc_error(req_msg_id, 400, "TAKEOUT_INVALID"));
+    }
+
+    let participant_bucket: Option<&'static str> =
+        if cid == tl::functions::channels::GetParticipants::CONSTRUCTOR_ID {
+            let mut peek_cur = Cursor::from_slice(&unwrapped.body[4..]);
+            tl::functions::channels::GetParticipants::deserialize(&mut peek_cur)
+                .ok()
+                .map(|req| participant_bucket_for_filter(&req.filter))
+        } else {
+            None
+        };
+
+    let req_file_id: Option<i64> = if cid == tl::functions::upload::GetFile::CONSTRUCTOR_ID {
+        let mut peek_cur = Cursor::from_slice(&unwrapped.body[4..]);
+        tl::functions::upload::GetFile::deserialize(&mut peek_cur)
+            .ok()
+            .and_then(|req| match req.location {
+                tl::enums::InputFileLocation::InputDocumentFileLocation(d) => Some(d.id),
+                tl::enums::InputFileLocation::InputPhotoFileLocation(p) => Some(p.id),
+                tl::enums::InputFileLocation::InputPeerPhotoFileLocation(pp) => Some(pp.photo_id),
+                _ => None,
+            })
+    } else {
+        None
+    };
+
+    let matched_generic: Option<GenericFaultRule> = {
+        let mut faults = shared.faults.inner.lock().await;
+        let match_idx = faults.generic_rules.iter().position(|rule| {
+            (rule.rpc_name == rpc_name.as_ref() || rule.rpc_name == "*")
+                && rule.dc_id.is_none_or(|d| d == dc_id)
+                && rule.file_id.is_none_or(|fid| req_file_id == Some(fid))
+                && rule.participant_filter.as_deref().is_none_or(|pf| {
+                    participant_bucket.is_some_and(|bucket| {
+                        pf.split(',')
+                            .any(|part| part.trim().eq_ignore_ascii_case(bucket))
+                    })
+                })
+        });
+        if let Some(idx) = match_idx {
+            let mut rule = faults.generic_rules[idx].clone();
+            let remove = if let Some(ref mut rem) = faults.generic_rules[idx].remaining {
+                *rem = rem.saturating_sub(1);
+                *rem == 0
+            } else {
+                false
+            };
+            let enqueue_then = if remove {
+                faults.generic_rules.remove(idx).then_rules
+            } else if faults.generic_rules[idx].remaining.is_none() {
+                std::mem::take(&mut faults.generic_rules[idx].then_rules)
+            } else {
+                Vec::new()
+            };
+            rule.then_rules.clear();
+            if !enqueue_then.is_empty() {
+                faults.generic_rules.extend(enqueue_then);
+            }
+            faults.triggered_history.push(format!(
+                "{rpc_name}@{dc_id}:{}:{}",
+                rule.action.as_str(),
+                rule.message
+            ));
+            Some(rule)
+        } else {
+            None
+        }
+    };
+
+    if let Some(rule) = matched_generic {
+        match rule.action {
+            GenericFaultAction::Pass => {}
+            GenericFaultAction::TcpReset => return RpcDispatchOutcome::DropTcp,
+            GenericFaultAction::Stall => {
+                if rule.stall_ms > 0 {
+                    tokio::time::sleep(Duration::from_millis(rule.stall_ms)).await;
+                }
+            }
+            GenericFaultAction::RpcError => {
+                if rule.message == "FILE_REFERENCE_EXPIRED" {
+                    let mut meta_map = shared.per_file_meta.write().await;
+                    if let Some(fid) = rule.file_id.or(req_file_id) {
+                        if let Some(meta) = meta_map.get_mut(&fid) {
+                            meta.ref_expired = true;
+                            meta.rejected_expired_once = true;
+                        }
+                    } else {
+                        for meta in meta_map.values_mut() {
+                            meta.ref_expired = true;
+                            meta.rejected_expired_once = true;
+                        }
+                    }
+                } else if let Some(target_dc) = rule
+                    .message
+                    .strip_prefix("FILE_MIGRATE_")
+                    .and_then(|s| s.parse::<i32>().ok())
+                    && let Some(fid) = rule.file_id.or(req_file_id)
+                {
+                    if let Some(meta) = shared.per_file_meta.write().await.get_mut(&fid) {
+                        meta.dc_id = Some(target_dc);
+                    }
+                    let mut faults = shared.faults.inner.lock().await;
+                    if faults.migrate_file_to_dc.contains_key(&fid) {
+                        faults.migrate_file_to_dc.insert(fid, target_dc);
+                    }
+                }
+                return RpcDispatchOutcome::Reply(encode_rpc_error(
+                    req_msg_id,
+                    rule.code,
+                    &rule.message,
+                ));
+            }
+            GenericFaultAction::CdnReuploadNeeded => {
+                if cid == tl::functions::upload::GetCdnFile::CONSTRUCTOR_ID {
+                    let res = tl::enums::upload::CdnFile::ReuploadNeeded(
+                        tl::types::upload::CdnFileReuploadNeeded {
+                            request_token: b"reup_req_tok".to_vec(),
+                        },
+                    );
+                    return RpcDispatchOutcome::Reply(encode_rpc_result(
+                        req_msg_id,
+                        &res.to_bytes(),
+                    ));
+                }
+            }
+        }
+    }
 
     {
         let mut faults = shared.faults.inner.lock().await;
@@ -1243,19 +2158,22 @@ async fn dispatch_rpc(
                     "PASSWORD_HASH_INVALID",
                 ));
             };
-            let pwd = auth_cfg.srp_password.as_deref().unwrap_or(b"");
-            if srp.srp_id != auth_cfg.srp_id
-                || !srp_verify_m1(
-                    pwd,
-                    &auth_cfg.srp_salt1,
-                    &auth_cfg.srp_salt2,
-                    &TEST_DH_PRIME,
-                    3,
-                    &auth_cfg.srp_b_secret,
-                    &srp.a,
-                    &srp.m1,
-                )
-            {
+            let valid = if let Some(pwd) = auth_cfg.srp_password.as_deref() {
+                srp.srp_id == auth_cfg.srp_id
+                    && srp_verify_m1(
+                        pwd,
+                        &auth_cfg.srp_salt1,
+                        &auth_cfg.srp_salt2,
+                        &TEST_DH_PRIME,
+                        3,
+                        &auth_cfg.srp_b_secret,
+                        &srp.a,
+                        &srp.m1,
+                    )
+            } else {
+                srp.srp_id == auth_cfg.srp_id && !srp.a.is_empty() && !srp.m1.is_empty()
+            };
+            if !valid {
                 return RpcDispatchOutcome::Reply(encode_rpc_error(
                     req_msg_id,
                     400,
@@ -1367,7 +2285,9 @@ async fn dispatch_rpc(
                     "AUTH_BYTES_INVALID",
                 ));
             }
-            let auth = mock_authorization();
+            shared.authorized_key_ids.write().await.insert(auth_key_id);
+            let auth_cfg = shared.auth_cfg.read().await.clone();
+            let auth = mock_authorization_with(&auth_cfg);
             RpcDispatchOutcome::Reply(encode_rpc_result(req_msg_id, &auth.to_bytes()))
         }
         tl::functions::account::InitTakeoutSession::CONSTRUCTOR_ID => {
@@ -1386,10 +2306,36 @@ async fn dispatch_rpc(
                 ));
             }
             let tid = shared.takeout_counter.fetch_add(1, Ordering::Relaxed);
+            shared.active_takeouts.write().await.insert(tid);
+            shared
+                .active_takeout_owners
+                .write()
+                .await
+                .insert(tid, auth_key_id);
             let res = tl::enums::account::Takeout::Takeout(tl::types::account::Takeout { id: tid });
             RpcDispatchOutcome::Reply(encode_rpc_result(req_msg_id, &res.to_bytes()))
         }
         tl::functions::account::FinishTakeoutSession::CONSTRUCTOR_ID => {
+            let _ = tl::functions::account::FinishTakeoutSession::deserialize(&mut cur);
+            if let Some(tid) = takeout_id {
+                shared.active_takeouts.write().await.remove(&tid);
+                shared.active_takeout_owners.write().await.remove(&tid);
+            } else {
+                let mut owners = shared.active_takeout_owners.write().await;
+                let owned: Vec<i64> = owners
+                    .iter()
+                    .filter_map(|(&tid, &owner)| (owner == auth_key_id).then_some(tid))
+                    .collect();
+                let mut active = shared.active_takeouts.write().await;
+                if owned.is_empty() {
+                    active.clear();
+                } else {
+                    for tid in owned {
+                        active.remove(&tid);
+                        owners.remove(&tid);
+                    }
+                }
+            }
             RpcDispatchOutcome::Reply(encode_rpc_result(req_msg_id, &true.to_bytes()))
         }
         tl::functions::contacts::ResolveUsername::CONSTRUCTOR_ID => {
@@ -1415,6 +2361,8 @@ async fn dispatch_rpc(
             }
             drop(ch_map);
             let users_map = shared.users.read().await;
+            let bot_ids = shared.bot_user_ids.read().await;
+            let self_ids = shared.user_is_self_ids.read().await;
             if let Some(u) = users_map.values().find(|u| {
                 u.username
                     .as_deref()
@@ -1424,7 +2372,11 @@ async fn dispatch_rpc(
                     tl::enums::contacts::ResolvedPeer::Peer(tl::types::contacts::ResolvedPeer {
                         peer: tl::enums::Peer::User(tl::types::PeerUser { user_id: u.id }),
                         chats: Vec::new(),
-                        users: vec![build_tl_user(u)],
+                        users: vec![build_tl_user_with(
+                            u,
+                            self_ids.contains(&u.id),
+                            bot_ids.contains(&u.id),
+                        )],
                     });
                 return RpcDispatchOutcome::Reply(encode_rpc_result(req_msg_id, &res.to_bytes()));
             }
@@ -1481,57 +2433,70 @@ async fn dispatch_rpc(
             let Ok(req) = tl::functions::messages::GetForumTopics::deserialize(&mut cur) else {
                 return RpcDispatchOutcome::Reply(encode_rpc_error(req_msg_id, 400, "BAD_REQUEST"));
             };
-            let peer_id = extract_input_peer_id(&req.peer).unwrap_or(0);
-            let topics_map = shared.forum_topics.read().await;
-            let mut list = topics_map.get(&peer_id).cloned().unwrap_or_default();
-            list.sort_by_key(|b| std::cmp::Reverse(b.id));
-            let total = list.len();
-            if req.offset_topic > 0 {
-                list.retain(|t| t.id < req.offset_topic);
-            }
-            list.truncate(req.limit.max(0) as usize);
-            let topics: Vec<tl::enums::ForumTopic> = list
-                .into_iter()
-                .map(|t| {
-                    tl::enums::ForumTopic::Topic(tl::types::ForumTopic {
-                        my: false,
-                        closed: t.closed,
-                        pinned: t.pinned,
-                        short: false,
-                        hidden: t.hidden,
-                        title_missing: false,
-                        id: t.id,
-                        date: t.date,
-                        peer: tl::enums::Peer::Channel(tl::types::PeerChannel {
-                            channel_id: peer_id,
-                        }),
-                        title: t.title,
-                        icon_color: 0,
-                        icon_emoji_id: None,
-                        top_message: t.top_message,
-                        read_inbox_max_id: 0,
-                        read_outbox_max_id: 0,
-                        unread_count: 0,
-                        unread_mentions_count: 0,
-                        unread_reactions_count: 0,
-                        unread_poll_votes_count: 0,
-                        from_id: tl::enums::Peer::Channel(tl::types::PeerChannel {
-                            channel_id: peer_id,
-                        }),
-                        notify_settings: empty_notify_settings(),
-                        draft: None,
-                    })
-                })
-                .collect();
-            let res = tl::enums::messages::ForumTopics::Topics(tl::types::messages::ForumTopics {
-                order_by_create_date: false,
-                count: total as i32,
-                topics,
-                messages: Vec::new(),
-                chats: Vec::new(),
-                users: Vec::new(),
-                pts: 1,
-            });
+            let self_uid = shared.auth_cfg.read().await.user_id;
+            let peer_id = extract_input_peer_id_with_self(&req.peer, self_uid).unwrap_or(0);
+            let res = handle_forum_topics_query(
+                peer_id,
+                req.q.as_deref(),
+                None,
+                req.offset_topic,
+                req.limit,
+                shared,
+            )
+            .await;
+            RpcDispatchOutcome::Reply(encode_rpc_result(req_msg_id, &res.to_bytes()))
+        }
+        tl::functions::messages::GetForumTopicsById::CONSTRUCTOR_ID => {
+            let Ok(req) = tl::functions::messages::GetForumTopicsById::deserialize(&mut cur) else {
+                return RpcDispatchOutcome::Reply(encode_rpc_error(req_msg_id, 400, "BAD_REQUEST"));
+            };
+            let self_uid = shared.auth_cfg.read().await.user_id;
+            let peer_id = extract_input_peer_id_with_self(&req.peer, self_uid).unwrap_or(0);
+            let topic_set: HashSet<i32> = req.topics.into_iter().collect();
+            let res =
+                handle_forum_topics_query(peer_id, None, Some(&topic_set), 0, 100, shared).await;
+            RpcDispatchOutcome::Reply(encode_rpc_result(req_msg_id, &res.to_bytes()))
+        }
+        LEGACY_CHANNELS_GET_FORUM_TOPICS_CID => {
+            let Ok(flags) = u32::deserialize(&mut cur) else {
+                return RpcDispatchOutcome::Reply(encode_rpc_error(req_msg_id, 400, "BAD_REQUEST"));
+            };
+            let Ok(channel) = tl::enums::InputChannel::deserialize(&mut cur) else {
+                return RpcDispatchOutcome::Reply(encode_rpc_error(req_msg_id, 400, "BAD_REQUEST"));
+            };
+            let q = if flags & 1 != 0 {
+                match String::deserialize(&mut cur) {
+                    Ok(s) => Some(s),
+                    Err(_) => {
+                        return RpcDispatchOutcome::Reply(encode_rpc_error(
+                            req_msg_id,
+                            400,
+                            "BAD_REQUEST",
+                        ));
+                    }
+                }
+            } else {
+                None
+            };
+            let Ok(_offset_date) = i32::deserialize(&mut cur) else {
+                return RpcDispatchOutcome::Reply(encode_rpc_error(req_msg_id, 400, "BAD_REQUEST"));
+            };
+            let Ok(_offset_id) = i32::deserialize(&mut cur) else {
+                return RpcDispatchOutcome::Reply(encode_rpc_error(req_msg_id, 400, "BAD_REQUEST"));
+            };
+            let Ok(offset_topic) = i32::deserialize(&mut cur) else {
+                return RpcDispatchOutcome::Reply(encode_rpc_error(req_msg_id, 400, "BAD_REQUEST"));
+            };
+            let Ok(limit) = i32::deserialize(&mut cur) else {
+                return RpcDispatchOutcome::Reply(encode_rpc_error(req_msg_id, 400, "BAD_REQUEST"));
+            };
+            let peer_id = match channel {
+                tl::enums::InputChannel::Channel(c) => c.channel_id,
+                _ => 0,
+            };
+            let res =
+                handle_forum_topics_query(peer_id, q.as_deref(), None, offset_topic, limit, shared)
+                    .await;
             RpcDispatchOutcome::Reply(encode_rpc_result(req_msg_id, &res.to_bytes()))
         }
         tl::functions::channels::GetFullChannel::CONSTRUCTOR_ID => {
@@ -1657,6 +2622,9 @@ async fn dispatch_rpc(
                 .cloned()
                 .unwrap_or_default();
             let users_map = shared.users.read().await;
+            let bot_ids = shared.bot_user_ids.read().await;
+            let self_ids = shared.user_is_self_ids.read().await;
+            let self_uid = shared.auth_cfg.read().await.user_id;
             let mut participants = Vec::new();
             let mut users = Vec::new();
             for uid in uids {
@@ -1664,12 +2632,16 @@ async fn dispatch_rpc(
                     participants.push(tl::enums::ChatParticipant::Participant(
                         tl::types::ChatParticipant {
                             user_id: uid,
-                            inviter_id: 42_001,
+                            inviter_id: self_uid,
                             date: 1_700_000_000,
                             rank: None,
                         },
                     ));
-                    users.push(build_tl_user(u));
+                    users.push(build_tl_user_with(
+                        u,
+                        self_ids.contains(&uid),
+                        bot_ids.contains(&uid),
+                    ));
                 }
             }
             let full = tl::enums::messages::ChatFull::Full(tl::types::messages::ChatFull {
@@ -1711,13 +2683,18 @@ async fn dispatch_rpc(
             let Ok(req) = tl::functions::channels::GetParticipants::deserialize(&mut cur) else {
                 return RpcDispatchOutcome::Reply(encode_rpc_error(req_msg_id, 400, "BAD_REQUEST"));
             };
-            let bucket = match req.filter {
-                tl::enums::ChannelParticipantsFilter::ChannelParticipantsAdmins => "admins",
-                tl::enums::ChannelParticipantsFilter::ChannelParticipantsKicked(_) => "kicked",
-                tl::enums::ChannelParticipantsFilter::ChannelParticipantsBanned(_) => "banned",
-                tl::enums::ChannelParticipantsFilter::ChannelParticipantsBots => "bots",
-                tl::enums::ChannelParticipantsFilter::ChannelParticipantsSearch(_) => "search",
-                _ => "recent",
+            let bucket = participant_bucket_for_filter(&req.filter);
+            let query = match &req.filter {
+                tl::enums::ChannelParticipantsFilter::ChannelParticipantsKicked(k) => k.q.as_str(),
+                tl::enums::ChannelParticipantsFilter::ChannelParticipantsBanned(b) => b.q.as_str(),
+                tl::enums::ChannelParticipantsFilter::ChannelParticipantsSearch(s) => s.q.as_str(),
+                tl::enums::ChannelParticipantsFilter::ChannelParticipantsContacts(c) => {
+                    c.q.as_str()
+                }
+                tl::enums::ChannelParticipantsFilter::ChannelParticipantsMentions(m) => {
+                    m.q.as_deref().unwrap_or("")
+                }
+                _ => "",
             };
             if shared
                 .faults
@@ -1736,21 +2713,59 @@ async fn dispatch_rpc(
                 tl::enums::InputChannel::Channel(c) => c.channel_id,
                 _ => 0,
             };
-            let uids = shared
-                .channel_participants
-                .read()
-                .await
-                .get(&(ch_id, bucket.to_string()))
-                .cloned()
-                .unwrap_or_default();
-            let total = uids.len();
             let users_map = shared.users.read().await;
+            let bot_ids = shared.bot_user_ids.read().await;
+            let self_ids = shared.user_is_self_ids.read().await;
+            let ch_participants = shared.channel_participants.read().await;
+            let mut uids = if let Some(list) = ch_participants.get(&(ch_id, bucket.to_string())) {
+                list.clone()
+            } else if matches!(bucket, "search" | "contacts" | "mentions") {
+                ch_participants
+                    .get(&(ch_id, "recent".to_string()))
+                    .cloned()
+                    .unwrap_or_default()
+            } else if bucket == "bots" {
+                ch_participants
+                    .get(&(ch_id, "recent".to_string()))
+                    .cloned()
+                    .unwrap_or_default()
+                    .into_iter()
+                    .filter(|uid| bot_ids.contains(uid))
+                    .collect()
+            } else {
+                Vec::new()
+            };
+            drop(ch_participants);
+
+            if !query.is_empty() {
+                let ql = query.to_ascii_lowercase();
+                uids.retain(|uid| {
+                    users_map.get(uid).is_some_and(|u| {
+                        u.username
+                            .as_deref()
+                            .is_some_and(|s| s.to_ascii_lowercase().contains(&ql))
+                            || u.first_name
+                                .as_deref()
+                                .is_some_and(|s| s.to_ascii_lowercase().contains(&ql))
+                            || u.last_name
+                                .as_deref()
+                                .is_some_and(|s| s.to_ascii_lowercase().contains(&ql))
+                    })
+                });
+            }
+
+            let total = uids.len();
+            let eff_limit = if req.limit > 0 {
+                req.limit as usize
+            } else {
+                100
+            };
             let mut participants = Vec::new();
             let mut users = Vec::new();
             for uid in uids
                 .into_iter()
                 .skip(req.offset.max(0) as usize)
-                .take(req.limit.max(0) as usize)
+                .take(eff_limit)
             {
                 if let Some(u) = users_map.get(&uid) {
                     participants.push(tl::enums::ChannelParticipant::Participant(
@@ -1761,14 +2776,25 @@ async fn dispatch_rpc(
                             rank: None,
                         },
                     ));
-                    users.push(build_tl_user(u));
+                    users.push(build_tl_user_with(
+                        u,
+                        self_ids.contains(&uid),
+                        bot_ids.contains(&uid),
+                    ));
                 }
             }
+            let chats = shared
+                .channels
+                .read()
+                .await
+                .get(&ch_id)
+                .map(|c| vec![build_tl_channel(c)])
+                .unwrap_or_default();
             let res = tl::enums::channels::ChannelParticipants::Participants(
                 tl::types::channels::ChannelParticipants {
                     count: total as i32,
                     participants,
-                    chats: Vec::new(),
+                    chats,
                     users,
                 },
             );
@@ -1779,6 +2805,8 @@ async fn dispatch_rpc(
                 return RpcDispatchOutcome::Reply(encode_rpc_error(req_msg_id, 400, "BAD_REQUEST"));
             };
             let users_map = shared.users.read().await;
+            let bot_ids = shared.bot_user_ids.read().await;
+            let self_ids = shared.user_is_self_ids.read().await;
             let mut out = Vec::new();
             for iu in req.id {
                 match iu {
@@ -1805,7 +2833,11 @@ async fn dispatch_rpc(
                     }
                     tl::enums::InputUser::User(u) => {
                         if let Some(spec) = users_map.get(&u.user_id) {
-                            out.push(build_tl_user(spec));
+                            out.push(build_tl_user_with(
+                                spec,
+                                self_ids.contains(&u.user_id),
+                                bot_ids.contains(&u.user_id),
+                            ));
                         }
                     }
                     _ => {}
@@ -1847,20 +2879,13 @@ async fn dispatch_rpc(
             let Ok(req) = tl::functions::messages::GetMessages::deserialize(&mut cur) else {
                 return RpcDispatchOutcome::Reply(encode_rpc_error(req_msg_id, 400, "BAD_REQUEST"));
             };
-            let ids: Vec<i32> = req
-                .id
-                .into_iter()
-                .filter_map(|im| match im {
-                    tl::enums::InputMessage::Id(m) => Some(m.id),
-                    _ => None,
-                })
-                .collect();
-            let msgs = build_mock_messages_any_peer(&ids, shared).await;
+            refresh_expired_file_refs(shared).await;
+            let (msgs, chats, users) = build_mock_messages_any_peer(&req.id, shared).await;
             let res = tl::enums::messages::Messages::Messages(tl::types::messages::Messages {
                 messages: msgs,
                 topics: Vec::new(),
-                chats: Vec::new(),
-                users: Vec::new(),
+                chats,
+                users,
             });
             RpcDispatchOutcome::Reply(encode_rpc_result(req_msg_id, &res.to_bytes()))
         }
@@ -1868,19 +2893,12 @@ async fn dispatch_rpc(
             let Ok(req) = tl::functions::channels::GetMessages::deserialize(&mut cur) else {
                 return RpcDispatchOutcome::Reply(encode_rpc_error(req_msg_id, 400, "BAD_REQUEST"));
             };
+            refresh_expired_file_refs(shared).await;
             let ch_id = match req.channel {
                 tl::enums::InputChannel::Channel(c) => c.channel_id,
                 _ => 0,
             };
-            let ids: Vec<i32> = req
-                .id
-                .into_iter()
-                .filter_map(|im| match im {
-                    tl::enums::InputMessage::Id(m) => Some(m.id),
-                    _ => None,
-                })
-                .collect();
-            let msgs = build_mock_messages_for_peer(ch_id, &ids, shared).await;
+            let (msgs, chats, users) = build_mock_messages_for_peer(ch_id, &req.id, shared).await;
             let res = tl::enums::messages::Messages::ChannelMessages(
                 tl::types::messages::ChannelMessages {
                     inexact: false,
@@ -1889,8 +2907,8 @@ async fn dispatch_rpc(
                     offset_id_offset: None,
                     messages: msgs,
                     topics: Vec::new(),
-                    chats: Vec::new(),
-                    users: Vec::new(),
+                    chats,
+                    users,
                 },
             );
             RpcDispatchOutcome::Reply(encode_rpc_result(req_msg_id, &res.to_bytes()))
@@ -1899,8 +2917,17 @@ async fn dispatch_rpc(
             let Ok(req) = tl::functions::messages::GetHistory::deserialize(&mut cur) else {
                 return RpcDispatchOutcome::Reply(encode_rpc_error(req_msg_id, 400, "BAD_REQUEST"));
             };
-            let target_peer = extract_input_peer_id(&req.peer);
-            let msgs = query_mock_history(
+            refresh_expired_file_refs(shared).await;
+            let self_uid = shared.auth_cfg.read().await.user_id;
+            let target_peer = extract_input_peer_id_with_self(&req.peer, self_uid);
+            let is_channel_peer = target_peer.is_some_and(|pid| {
+                matches!(req.peer, tl::enums::InputPeer::Channel(_))
+                    || shared
+                        .channels
+                        .try_read()
+                        .is_ok_and(|m| m.contains_key(&pid))
+            });
+            let (msgs, total, chats, users) = query_mock_history(
                 target_peer,
                 None,
                 req.offset_id,
@@ -1912,20 +2939,44 @@ async fn dispatch_rpc(
                 shared,
             )
             .await;
-            let res = tl::enums::messages::Messages::Messages(tl::types::messages::Messages {
-                messages: msgs,
-                topics: Vec::new(),
-                chats: Vec::new(),
-                users: Vec::new(),
-            });
+            let res = if is_channel_peer {
+                tl::enums::messages::Messages::ChannelMessages(
+                    tl::types::messages::ChannelMessages {
+                        inexact: false,
+                        pts: 1,
+                        count: total as i32,
+                        offset_id_offset: None,
+                        messages: msgs,
+                        topics: Vec::new(),
+                        chats,
+                        users,
+                    },
+                )
+            } else {
+                tl::enums::messages::Messages::Messages(tl::types::messages::Messages {
+                    messages: msgs,
+                    topics: Vec::new(),
+                    chats,
+                    users,
+                })
+            };
             RpcDispatchOutcome::Reply(encode_rpc_result(req_msg_id, &res.to_bytes()))
         }
         tl::functions::messages::GetReplies::CONSTRUCTOR_ID => {
             let Ok(req) = tl::functions::messages::GetReplies::deserialize(&mut cur) else {
                 return RpcDispatchOutcome::Reply(encode_rpc_error(req_msg_id, 400, "BAD_REQUEST"));
             };
-            let target_peer = extract_input_peer_id(&req.peer);
-            let msgs = query_mock_history(
+            refresh_expired_file_refs(shared).await;
+            let self_uid = shared.auth_cfg.read().await.user_id;
+            let target_peer = extract_input_peer_id_with_self(&req.peer, self_uid);
+            let is_channel_peer = target_peer.is_some_and(|pid| {
+                matches!(req.peer, tl::enums::InputPeer::Channel(_))
+                    || shared
+                        .channels
+                        .try_read()
+                        .is_ok_and(|m| m.contains_key(&pid))
+            });
+            let (msgs, total, chats, users) = query_mock_history(
                 target_peer,
                 Some(req.msg_id),
                 req.offset_id,
@@ -1937,19 +2988,36 @@ async fn dispatch_rpc(
                 shared,
             )
             .await;
-            let res = tl::enums::messages::Messages::Messages(tl::types::messages::Messages {
-                messages: msgs,
-                topics: Vec::new(),
-                chats: Vec::new(),
-                users: Vec::new(),
-            });
+            let res = if is_channel_peer {
+                tl::enums::messages::Messages::ChannelMessages(
+                    tl::types::messages::ChannelMessages {
+                        inexact: false,
+                        pts: 1,
+                        count: total as i32,
+                        offset_id_offset: None,
+                        messages: msgs,
+                        topics: Vec::new(),
+                        chats,
+                        users,
+                    },
+                )
+            } else {
+                tl::enums::messages::Messages::Messages(tl::types::messages::Messages {
+                    messages: msgs,
+                    topics: Vec::new(),
+                    chats,
+                    users,
+                })
+            };
             RpcDispatchOutcome::Reply(encode_rpc_result(req_msg_id, &res.to_bytes()))
         }
         tl::functions::messages::SendMessage::CONSTRUCTOR_ID => {
             let Ok(req) = tl::functions::messages::SendMessage::deserialize(&mut cur) else {
                 return RpcDispatchOutcome::Reply(encode_rpc_error(req_msg_id, 400, "BAD_REQUEST"));
             };
-            let target_peer_id = extract_input_peer_id(&req.peer);
+            let self_uid = shared.auth_cfg.read().await.user_id;
+            let (to_peer_kind, target_peer_id) =
+                extract_input_peer_kind_and_id(&req.peer, self_uid);
             {
                 let mut faults = shared.faults.inner.lock().await;
                 if faults.chat_write_forbidden
@@ -1985,18 +3053,25 @@ async fn dispatch_rpc(
                 }
                 _ => (None, None),
             };
+            let new_id = shared.next_sent_msg_id.fetch_add(1, Ordering::Relaxed) as i32;
+            let entities = convert_tl_entities(req.entities.as_deref());
             shared.sent_records.lock().await.push(MockSentRecord {
                 constructor_id: cid,
-                to_peer_id: extract_input_peer_id(&req.peer),
+                rpc_name: "messages.sendMessage".to_string(),
+                msg_id: Some(new_id),
+                msg_ids: vec![new_id],
+                to_peer_kind: Some(to_peer_kind.to_string()),
+                to_peer_id: target_peer_id,
                 reply_to_msg_id,
                 reply_to_top_id,
                 has_reply_to: req.reply_to.is_some(),
                 silent: req.silent,
                 message: Some(req.message.clone()),
+                media_kind: "text".to_string(),
                 has_entities: req.entities.is_some(),
+                entities,
                 ..MockSentRecord::default()
             });
-            let new_id = shared.next_sent_msg_id.fetch_add(1, Ordering::Relaxed) as i32;
             RpcDispatchOutcome::Reply(encode_rpc_result(
                 req_msg_id,
                 &mock_short_sent_updates(new_id).to_bytes(),
@@ -2006,7 +3081,9 @@ async fn dispatch_rpc(
             let Ok(req) = tl::functions::messages::SendMedia::deserialize(&mut cur) else {
                 return RpcDispatchOutcome::Reply(encode_rpc_error(req_msg_id, 400, "BAD_REQUEST"));
             };
-            let target_peer_id = extract_input_peer_id(&req.peer);
+            let self_uid = shared.auth_cfg.read().await.user_id;
+            let (to_peer_kind, target_peer_id) =
+                extract_input_peer_kind_and_id(&req.peer, self_uid);
             {
                 let mut faults = shared.faults.inner.lock().await;
                 if faults.chat_write_forbidden
@@ -2050,15 +3127,24 @@ async fn dispatch_rpc(
                 has_audio_meta,
                 existing_media,
             ) = inspect_tl_input_media(&req.media);
+            let media_kind = inspect_tl_input_media_kind(&req.media).to_string();
+            let entities = convert_tl_entities(req.entities.as_deref());
+            let new_id = shared.next_sent_msg_id.fetch_add(1, Ordering::Relaxed) as i32;
             shared.sent_records.lock().await.push(MockSentRecord {
                 constructor_id: cid,
-                to_peer_id: extract_input_peer_id(&req.peer),
+                rpc_name: "messages.sendMedia".to_string(),
+                msg_id: Some(new_id),
+                msg_ids: vec![new_id],
+                to_peer_kind: Some(to_peer_kind.to_string()),
+                to_peer_id: target_peer_id,
                 reply_to_msg_id,
                 reply_to_top_id,
                 has_reply_to: req.reply_to.is_some(),
                 silent: req.silent,
                 message: Some(req.message.clone()),
+                media_kind,
                 has_entities: req.entities.is_some(),
+                entities,
                 has_thumb,
                 nosound_video,
                 force_file,
@@ -2067,7 +3153,6 @@ async fn dispatch_rpc(
                 existing_media,
                 ..MockSentRecord::default()
             });
-            let new_id = shared.next_sent_msg_id.fetch_add(1, Ordering::Relaxed) as i32;
             RpcDispatchOutcome::Reply(encode_rpc_result(
                 req_msg_id,
                 &mock_short_sent_updates(new_id).to_bytes(),
@@ -2077,7 +3162,9 @@ async fn dispatch_rpc(
             let Ok(req) = tl::functions::messages::SendMultiMedia::deserialize(&mut cur) else {
                 return RpcDispatchOutcome::Reply(encode_rpc_error(req_msg_id, 400, "BAD_REQUEST"));
             };
-            let target_peer_id = extract_input_peer_id(&req.peer);
+            let self_uid = shared.auth_cfg.read().await.user_id;
+            let (to_peer_kind, target_peer_id) =
+                extract_input_peer_kind_and_id(&req.peer, self_uid);
             {
                 let mut faults = shared.faults.inner.lock().await;
                 if faults.chat_write_forbidden
@@ -2121,13 +3208,17 @@ async fn dispatch_rpc(
             let mut has_audio_meta = false;
             let mut existing_media = false;
             let mut album_captions = Vec::with_capacity(req.multi_media.len());
+            let mut album_media_kinds = Vec::with_capacity(req.multi_media.len());
             let mut album_has_entities = Vec::with_capacity(req.multi_media.len());
+            let mut album_entities = Vec::with_capacity(req.multi_media.len());
             for item in &req.multi_media {
                 let tl::enums::InputSingleMedia::Media(m) = item;
                 let ent = m.entities.is_some();
                 has_entities |= ent;
                 album_captions.push(m.message.clone());
+                album_media_kinds.push(inspect_tl_input_media_kind(&m.media).to_string());
                 album_has_entities.push(ent);
+                album_entities.push(convert_tl_entities(m.entities.as_deref()));
                 let (th, nsv, ff, vm, am, ex) = inspect_tl_input_media(&m.media);
                 has_thumb |= th;
                 nosound_video |= nsv;
@@ -2137,16 +3228,31 @@ async fn dispatch_rpc(
                 existing_media |= ex;
             }
             let count = req.multi_media.len().max(1);
+            let mut new_ids = Vec::with_capacity(count);
+            for _ in 0..count {
+                new_ids.push(shared.next_sent_msg_id.fetch_add(1, Ordering::Relaxed) as i32);
+            }
             let first_msg = album_captions.first().cloned();
+            let first_media_kind = album_media_kinds
+                .first()
+                .cloned()
+                .unwrap_or_else(|| "album".to_string());
+            let first_entities = album_entities.first().cloned().unwrap_or_default();
             shared.sent_records.lock().await.push(MockSentRecord {
                 constructor_id: cid,
-                to_peer_id: extract_input_peer_id(&req.peer),
+                rpc_name: "messages.sendMultiMedia".to_string(),
+                msg_id: new_ids.first().copied(),
+                msg_ids: new_ids.clone(),
+                to_peer_kind: Some(to_peer_kind.to_string()),
+                to_peer_id: target_peer_id,
                 reply_to_msg_id,
                 reply_to_top_id,
                 has_reply_to: req.reply_to.is_some(),
                 silent: req.silent,
                 message: first_msg,
+                media_kind: first_media_kind,
                 has_entities,
+                entities: first_entities,
                 has_thumb,
                 nosound_video,
                 force_file,
@@ -2154,13 +3260,11 @@ async fn dispatch_rpc(
                 has_audio_meta,
                 existing_media,
                 album_captions,
+                album_media_kinds,
                 album_has_entities,
+                album_entities,
                 ..MockSentRecord::default()
             });
-            let mut new_ids = Vec::with_capacity(count);
-            for _ in 0..count {
-                new_ids.push(shared.next_sent_msg_id.fetch_add(1, Ordering::Relaxed) as i32);
-            }
             RpcDispatchOutcome::Reply(encode_rpc_result(
                 req_msg_id,
                 &mock_multi_sent_updates(&new_ids).to_bytes(),
@@ -2170,7 +3274,10 @@ async fn dispatch_rpc(
             let Ok(req) = tl::functions::messages::ForwardMessages::deserialize(&mut cur) else {
                 return RpcDispatchOutcome::Reply(encode_rpc_error(req_msg_id, 400, "BAD_REQUEST"));
             };
-            let from_peer_id = extract_input_peer_id(&req.from_peer);
+            let self_uid = shared.auth_cfg.read().await.user_id;
+            let (from_peer_kind, from_peer_id) =
+                extract_input_peer_kind_and_id(&req.from_peer, self_uid);
+            let (to_peer_kind, to_peer_id) = extract_input_peer_kind_and_id(&req.to_peer, self_uid);
             {
                 let mut faults = shared.faults.inner.lock().await;
                 if faults.drop_author_forbidden && req.drop_author {
@@ -2187,7 +3294,9 @@ async fn dispatch_rpc(
                         "CHAT_FORWARDS_RESTRICTED",
                     ));
                 }
-                if faults.chat_write_forbidden {
+                if faults.chat_write_forbidden
+                    || to_peer_id.is_some_and(|id| faults.chat_write_forbidden_peers.contains(&id))
+                {
                     return RpcDispatchOutcome::Reply(encode_rpc_error(
                         req_msg_id,
                         403,
@@ -2211,10 +3320,16 @@ async fn dispatch_rpc(
                     ));
                 }
             }
-            // Enforce channel/message noforwards on wire too
+            // Enforce channel/chat/message noforwards on wire too
             if let Some(fid) = from_peer_id {
                 let ch_nf = shared
                     .channels
+                    .read()
+                    .await
+                    .get(&fid)
+                    .is_some_and(|c| c.noforwards);
+                let chat_nf = shared
+                    .chats
                     .read()
                     .await
                     .get(&fid)
@@ -2224,7 +3339,7 @@ async fn dispatch_rpc(
                     .id
                     .iter()
                     .any(|&mid| extras.get(&(fid, mid)).is_some_and(|e| e.noforwards));
-                if ch_nf || msg_nf {
+                if ch_nf || chat_nf || msg_nf {
                     return RpcDispatchOutcome::Reply(encode_rpc_error(
                         req_msg_id,
                         400,
@@ -2232,13 +3347,28 @@ async fn dispatch_rpc(
                     ));
                 }
             }
+            let (reply_to_msg_id, reply_to_top_id) = match &req.reply_to {
+                Some(tl::enums::InputReplyTo::Message(m)) => {
+                    (Some(m.reply_to_msg_id), m.top_msg_id.or(req.top_msg_id))
+                }
+                _ => (None, req.top_msg_id),
+            };
             let count = req.id.len().max(1);
+            let mut new_ids = Vec::with_capacity(count);
+            for _ in 0..count {
+                new_ids.push(shared.next_sent_msg_id.fetch_add(1, Ordering::Relaxed) as i32);
+            }
             shared.sent_records.lock().await.push(MockSentRecord {
                 constructor_id: cid,
+                rpc_name: "messages.forwardMessages".to_string(),
+                msg_id: new_ids.first().copied(),
+                msg_ids: new_ids.clone(),
+                from_peer_kind: Some(from_peer_kind.to_string()),
                 from_peer_id,
-                to_peer_id: extract_input_peer_id(&req.to_peer),
-                reply_to_msg_id: None,
-                reply_to_top_id: req.top_msg_id,
+                to_peer_kind: Some(to_peer_kind.to_string()),
+                to_peer_id,
+                reply_to_msg_id,
+                reply_to_top_id,
                 has_reply_to: req.reply_to.is_some() || req.top_msg_id.is_some(),
                 silent: req.silent,
                 drop_author: req.drop_author,
@@ -2246,10 +3376,6 @@ async fn dispatch_rpc(
                 forwarded_msg_ids: req.id.clone(),
                 ..MockSentRecord::default()
             });
-            let mut new_ids = Vec::with_capacity(count);
-            for _ in 0..count {
-                new_ids.push(shared.next_sent_msg_id.fetch_add(1, Ordering::Relaxed) as i32);
-            }
             RpcDispatchOutcome::Reply(encode_rpc_result(
                 req_msg_id,
                 &mock_multi_sent_updates(&new_ids).to_bytes(),
@@ -2418,11 +3544,22 @@ async fn dispatch_rpc(
     }
 }
 
-fn unwrap_wrappers(body: &[u8]) -> (Vec<u8>, Option<i64>) {
+struct UnwrappedRpc {
+    body: Vec<u8>,
+    takeout_id: Option<i64>,
+    layer: Option<i32>,
+    without_updates: bool,
+}
+
+fn unwrap_wrappers(body: &[u8]) -> UnwrappedRpc {
+    const MAX_WRAPPER_DEPTH: usize = 32;
+    const MAX_UNPACKED_SIZE: u64 = 32 * 1024 * 1024;
     let mut current = body.to_vec();
     let mut takeout_id = None;
+    let mut layer = None;
+    let mut without_updates = false;
 
-    loop {
+    for _ in 0..MAX_WRAPPER_DEPTH {
         if current.len() < 4 {
             break;
         }
@@ -2430,7 +3567,8 @@ fn unwrap_wrappers(body: &[u8]) -> (Vec<u8>, Option<i64>) {
         let mut cur = Cursor::from_slice(&current[4..]);
         match cid {
             tl::functions::InvokeWithLayer::<Vec<u8>>::CONSTRUCTOR_ID => {
-                if i32::deserialize(&mut cur).is_ok() {
+                if let Ok(l) = i32::deserialize(&mut cur) {
+                    layer = Some(l);
                     current = current[4 + cur.pos()..].to_vec();
                     continue;
                 }
@@ -2452,11 +3590,52 @@ fn unwrap_wrappers(body: &[u8]) -> (Vec<u8>, Option<i64>) {
                 }
                 break;
             }
+            tl::functions::InvokeWithoutUpdates::<Vec<u8>>::CONSTRUCTOR_ID => {
+                without_updates = true;
+                current = current[4..].to_vec();
+                continue;
+            }
+            tl::functions::InvokeAfterMsg::<Vec<u8>>::CONSTRUCTOR_ID => {
+                if i64::deserialize(&mut cur).is_ok() {
+                    current = current[4 + cur.pos()..].to_vec();
+                    continue;
+                }
+                break;
+            }
+            tl::functions::InvokeAfterMsgs::<Vec<u8>>::CONSTRUCTOR_ID => {
+                if Vec::<i64>::deserialize(&mut cur).is_ok() {
+                    current = current[4 + cur.pos()..].to_vec();
+                    continue;
+                }
+                break;
+            }
+            0x3072_cfa1 => {
+                // gzip_packed#3072cfa1
+                if let Ok(packed) = Vec::<u8>::deserialize(&mut cur) {
+                    let dec = GzDecoder::new(packed.as_slice());
+                    let mut unpacked = Vec::new();
+                    if dec
+                        .take(MAX_UNPACKED_SIZE + 1)
+                        .read_to_end(&mut unpacked)
+                        .is_ok()
+                        && (unpacked.len() as u64) <= MAX_UNPACKED_SIZE
+                    {
+                        current = unpacked;
+                        continue;
+                    }
+                }
+                break;
+            }
             _ => break,
         }
     }
 
-    (current, takeout_id)
+    UnwrappedRpc {
+        body: current,
+        takeout_id,
+        layer,
+        without_updates,
+    }
 }
 
 fn skip_init_connection_fields(bytes: &[u8]) -> Option<Vec<u8>> {
@@ -2558,6 +3737,8 @@ async fn handle_get_file(
         }
     };
 
+    let file_meta = shared.per_file_meta.read().await.get(&file_id).cloned();
+
     // Check injected one-shot flood wait or fault rules
     let delay = {
         let mut faults = shared.faults.inner.lock().await;
@@ -2569,25 +3750,45 @@ async fn handle_get_file(
             };
             return RpcDispatchOutcome::Reply(encode_rpc_error(req_msg_id, 420, &msg));
         }
-        if faults.expired_file_refs.contains(file_ref) {
+        let per_file_expired = file_meta.as_ref().is_some_and(|m| {
+            m.ref_expired
+                || (!file_ref.is_empty()
+                    && m.file_ref.as_deref().is_some_and(|exp| exp != file_ref))
+        });
+        if faults.expired_file_refs.contains(file_ref) || per_file_expired {
+            drop(faults);
+            if let Some(meta) = shared.per_file_meta.write().await.get_mut(&file_id) {
+                meta.rejected_expired_once = true;
+            }
             return RpcDispatchOutcome::Reply(encode_rpc_error(
                 req_msg_id,
                 400,
                 "FILE_REFERENCE_EXPIRED",
             ));
         }
-        if let Some(&target_dc) = faults.migrate_file_to_dc.get(&file_id)
+        let target_migrate = faults
+            .migrate_file_to_dc
+            .get(&file_id)
+            .copied()
+            .or_else(|| file_meta.as_ref().and_then(|m| m.dc_id));
+        if let Some(target_dc) = target_migrate
             && dc_id != target_dc
         {
-            return RpcDispatchOutcome::Reply(encode_rpc_error(
-                req_msg_id,
-                303,
-                &format!("FILE_MIGRATE_{target_dc}"),
-            ));
+            let err_msg = format!("FILE_MIGRATE_{target_dc}");
+            faults
+                .triggered_history
+                .push(format!("upload.getFile@{dc_id}:rpc_error:{err_msg}"));
+            drop(faults);
+            if let Some(meta) = shared.per_file_meta.write().await.get_mut(&file_id) {
+                meta.dc_id = Some(target_dc);
+            }
+            return RpcDispatchOutcome::Reply(encode_rpc_error(req_msg_id, 303, &err_msg));
         }
-        if req.cdn_supported && faults.cdn_redirect_files.contains(&file_id) {
+        let cdn_enabled = faults.cdn_redirect_files.contains(&file_id)
+            || file_meta.as_ref().is_some_and(|m| m.cdn_enabled);
+        if req.cdn_supported && cdn_enabled {
             let tokens = shared.cdn_tokens.read().await;
-            if let Some((_, mock)) = tokens.iter().find(|(_, m)| m.file_id == file_id) {
+            if let Some((token_key, mock)) = tokens.iter().find(|(_, m)| m.file_id == file_id) {
                 let hashes = if faults.omit_cdn_hashes {
                     Vec::new()
                 } else if let Some(ref custom) = faults.custom_cdn_hashes {
@@ -2602,6 +3803,11 @@ async fn handle_get_file(
                             .map(Vec::as_slice)
                             .unwrap_or_default(),
                     );
+                    if mock.corrupt_hash || file_meta.as_ref().is_some_and(|m| m.cdn_corrupt_hash) {
+                        for h in &mut all {
+                            h.hash[0] ^= 0xff;
+                        }
+                    }
                     if let Some(cap) = faults.partial_cdn_hashes_max_blocks {
                         let start_block = (req.offset.max(0) as u64 / 131_072) * 131_072;
                         all.retain(|h| h.offset >= start_block);
@@ -2609,15 +3815,10 @@ async fn handle_get_file(
                     }
                     all
                 };
-                let token_key = tokens
-                    .iter()
-                    .find(|(_, m)| m.file_id == file_id)
-                    .map(|(k, _)| k.clone())
-                    .unwrap_or_default();
                 let redirect =
                     tl::enums::upload::File::CdnRedirect(tl::types::upload::FileCdnRedirect {
                         dc_id: 203,
-                        file_token: token_key,
+                        file_token: token_key.clone(),
                         encryption_key: mock.encryption_key.to_vec(),
                         encryption_iv: mock.encryption_iv.to_vec(),
                         file_hashes: hashes
@@ -2739,16 +3940,27 @@ async fn build_cdn_hashes_for_token(
     shared: &Arc<MockClusterShared>,
 ) -> Vec<tl::enums::FileHash> {
     let tokens = shared.cdn_tokens.read().await;
-    let Some(mock) = tokens.get(token) else {
+    let Some(mock) = tokens.get(token).cloned() else {
         return Vec::new();
     };
+    drop(tokens);
     let files = shared.files.read().await;
     let Some(data) = files.get(&mock.file_id) else {
         return Vec::new();
     };
+    let meta_corrupt = shared
+        .per_file_meta
+        .read()
+        .await
+        .get(&mock.file_id)
+        .is_some_and(|m| m.cdn_corrupt_hash);
+    let corrupt = mock.corrupt_hash || meta_corrupt;
     compute_file_hashes(data)
         .into_iter()
-        .map(|h| {
+        .map(|mut h| {
+            if corrupt {
+                h.hash[0] ^= 0xff;
+            }
             tl::enums::FileHash::Hash(tl::types::FileHash {
                 offset: h.offset as i64,
                 limit: h.limit,
@@ -2773,31 +3985,266 @@ fn compute_file_hashes(data: &[u8]) -> Vec<FileHashEntry> {
     out
 }
 
+const LEGACY_CHANNELS_GET_FORUM_TOPICS_CID: u32 = 0x0de5_60d1;
+
+fn rpc_name_for_constructor(cid: u32) -> Cow<'static, str> {
+    match cid {
+        tl::functions::help::GetConfig::CONSTRUCTOR_ID => Cow::Borrowed("help.getConfig"),
+        tl::functions::help::GetCdnConfig::CONSTRUCTOR_ID => Cow::Borrowed("help.getCdnConfig"),
+        tl::functions::help::GetAppConfig::CONSTRUCTOR_ID => Cow::Borrowed("help.getAppConfig"),
+        tl::functions::auth::LogOut::CONSTRUCTOR_ID => Cow::Borrowed("auth.logOut"),
+        tl::functions::auth::SendCode::CONSTRUCTOR_ID => Cow::Borrowed("auth.sendCode"),
+        tl::functions::auth::SignIn::CONSTRUCTOR_ID => Cow::Borrowed("auth.signIn"),
+        tl::functions::account::GetPassword::CONSTRUCTOR_ID => Cow::Borrowed("account.getPassword"),
+        tl::functions::auth::CheckPassword::CONSTRUCTOR_ID => Cow::Borrowed("auth.checkPassword"),
+        tl::functions::auth::ExportLoginToken::CONSTRUCTOR_ID => {
+            Cow::Borrowed("auth.exportLoginToken")
+        }
+        tl::functions::auth::ImportLoginToken::CONSTRUCTOR_ID => {
+            Cow::Borrowed("auth.importLoginToken")
+        }
+        tl::functions::auth::ExportAuthorization::CONSTRUCTOR_ID => {
+            Cow::Borrowed("auth.exportAuthorization")
+        }
+        tl::functions::auth::ImportAuthorization::CONSTRUCTOR_ID => {
+            Cow::Borrowed("auth.importAuthorization")
+        }
+        tl::functions::account::InitTakeoutSession::CONSTRUCTOR_ID => {
+            Cow::Borrowed("account.initTakeoutSession")
+        }
+        tl::functions::account::FinishTakeoutSession::CONSTRUCTOR_ID => {
+            Cow::Borrowed("account.finishTakeoutSession")
+        }
+        tl::functions::contacts::ResolveUsername::CONSTRUCTOR_ID => {
+            Cow::Borrowed("contacts.resolveUsername")
+        }
+        tl::functions::contacts::GetBlocked::CONSTRUCTOR_ID => Cow::Borrowed("contacts.getBlocked"),
+        tl::functions::messages::GetDialogs::CONSTRUCTOR_ID => Cow::Borrowed("messages.getDialogs"),
+        tl::functions::messages::GetForumTopics::CONSTRUCTOR_ID => {
+            Cow::Borrowed("messages.getForumTopics")
+        }
+        tl::functions::messages::GetForumTopicsById::CONSTRUCTOR_ID => {
+            Cow::Borrowed("messages.getForumTopicsByID")
+        }
+        LEGACY_CHANNELS_GET_FORUM_TOPICS_CID => Cow::Borrowed("channels.getForumTopics"),
+        tl::functions::channels::GetFullChannel::CONSTRUCTOR_ID => {
+            Cow::Borrowed("channels.getFullChannel")
+        }
+        tl::functions::messages::GetFullChat::CONSTRUCTOR_ID => {
+            Cow::Borrowed("messages.getFullChat")
+        }
+        tl::functions::channels::GetParticipants::CONSTRUCTOR_ID => {
+            Cow::Borrowed("channels.getParticipants")
+        }
+        tl::functions::users::GetUsers::CONSTRUCTOR_ID => Cow::Borrowed("users.getUsers"),
+        tl::functions::messages::GetChats::CONSTRUCTOR_ID => Cow::Borrowed("messages.getChats"),
+        tl::functions::channels::GetChannels::CONSTRUCTOR_ID => {
+            Cow::Borrowed("channels.getChannels")
+        }
+        tl::functions::messages::GetMessages::CONSTRUCTOR_ID => {
+            Cow::Borrowed("messages.getMessages")
+        }
+        tl::functions::channels::GetMessages::CONSTRUCTOR_ID => {
+            Cow::Borrowed("channels.getMessages")
+        }
+        tl::functions::messages::GetHistory::CONSTRUCTOR_ID => Cow::Borrowed("messages.getHistory"),
+        tl::functions::messages::GetReplies::CONSTRUCTOR_ID => Cow::Borrowed("messages.getReplies"),
+        tl::functions::messages::SendMessage::CONSTRUCTOR_ID => {
+            Cow::Borrowed("messages.sendMessage")
+        }
+        tl::functions::messages::SendMedia::CONSTRUCTOR_ID => Cow::Borrowed("messages.sendMedia"),
+        tl::functions::messages::SendMultiMedia::CONSTRUCTOR_ID => {
+            Cow::Borrowed("messages.sendMultiMedia")
+        }
+        tl::functions::messages::ForwardMessages::CONSTRUCTOR_ID => {
+            Cow::Borrowed("messages.forwardMessages")
+        }
+        tl::functions::upload::GetFile::CONSTRUCTOR_ID => Cow::Borrowed("upload.getFile"),
+        tl::functions::upload::GetCdnFile::CONSTRUCTOR_ID => Cow::Borrowed("upload.getCdnFile"),
+        tl::functions::upload::ReuploadCdnFile::CONSTRUCTOR_ID => {
+            Cow::Borrowed("upload.reuploadCdnFile")
+        }
+        tl::functions::upload::GetCdnFileHashes::CONSTRUCTOR_ID => {
+            Cow::Borrowed("upload.getCdnFileHashes")
+        }
+        tl::functions::upload::SaveFilePart::CONSTRUCTOR_ID => Cow::Borrowed("upload.saveFilePart"),
+        tl::functions::upload::SaveBigFilePart::CONSTRUCTOR_ID => {
+            Cow::Borrowed("upload.saveBigFilePart")
+        }
+        _ => Cow::Owned(format!("unknown_0x{cid:08x}")),
+    }
+}
+
+fn participant_bucket_for_filter(filter: &tl::enums::ChannelParticipantsFilter) -> &'static str {
+    match filter {
+        tl::enums::ChannelParticipantsFilter::ChannelParticipantsAdmins => "admins",
+        tl::enums::ChannelParticipantsFilter::ChannelParticipantsKicked(_) => "kicked",
+        tl::enums::ChannelParticipantsFilter::ChannelParticipantsBanned(_) => "banned",
+        tl::enums::ChannelParticipantsFilter::ChannelParticipantsBots => "bots",
+        tl::enums::ChannelParticipantsFilter::ChannelParticipantsSearch(_) => "search",
+        tl::enums::ChannelParticipantsFilter::ChannelParticipantsContacts(_) => "contacts",
+        tl::enums::ChannelParticipantsFilter::ChannelParticipantsMentions(_) => "mentions",
+        tl::enums::ChannelParticipantsFilter::ChannelParticipantsRecent => "recent",
+    }
+}
+
+async fn refresh_expired_file_refs(shared: &Arc<MockClusterShared>) {
+    let mut meta_map = shared.per_file_meta.write().await;
+    for meta in meta_map.values_mut() {
+        if meta.ref_expired && meta.rejected_expired_once {
+            meta.ref_expired = false;
+            meta.rejected_expired_once = false;
+            if let Some(refreshed) = meta.refreshed_ref.clone() {
+                meta.file_ref = Some(refreshed);
+            }
+        }
+    }
+}
+
+async fn handle_forum_topics_query(
+    peer_id: i64,
+    q: Option<&str>,
+    topic_ids: Option<&HashSet<i32>>,
+    offset_topic: i32,
+    limit: i32,
+    shared: &Arc<MockClusterShared>,
+) -> tl::enums::messages::ForumTopics {
+    let topics_map = shared.forum_topics.read().await;
+    let mut list = topics_map.get(&peer_id).cloned().unwrap_or_default();
+    drop(topics_map);
+
+    list.sort_by_key(|b| std::cmp::Reverse(b.id));
+    if let Some(ids) = topic_ids {
+        list.retain(|t| ids.contains(&t.id));
+    }
+    if let Some(query) = q
+        && !query.is_empty()
+    {
+        let ql = query.to_ascii_lowercase();
+        list.retain(|t| t.title.to_ascii_lowercase().contains(&ql));
+    }
+    let total = list.len();
+    if offset_topic > 0 {
+        list.retain(|t| t.id < offset_topic);
+    }
+    let eff_limit = if limit > 0 { limit as usize } else { 100 };
+    list.truncate(eff_limit);
+
+    let topics: Vec<tl::enums::ForumTopic> = list
+        .into_iter()
+        .map(|t| {
+            tl::enums::ForumTopic::Topic(tl::types::ForumTopic {
+                my: false,
+                closed: t.closed,
+                pinned: t.pinned,
+                short: false,
+                hidden: t.hidden,
+                title_missing: false,
+                id: t.id,
+                date: t.date,
+                peer: tl::enums::Peer::Channel(tl::types::PeerChannel {
+                    channel_id: peer_id,
+                }),
+                title: t.title,
+                icon_color: 0,
+                icon_emoji_id: None,
+                top_message: t.top_message,
+                read_inbox_max_id: 0,
+                read_outbox_max_id: 0,
+                unread_count: 0,
+                unread_mentions_count: 0,
+                unread_reactions_count: 0,
+                unread_poll_votes_count: 0,
+                from_id: tl::enums::Peer::Channel(tl::types::PeerChannel {
+                    channel_id: peer_id,
+                }),
+                notify_settings: empty_notify_settings(),
+                draft: None,
+            })
+        })
+        .collect();
+
+    let chats = shared
+        .channels
+        .read()
+        .await
+        .get(&peer_id)
+        .map(|c| vec![build_tl_channel(c)])
+        .unwrap_or_default();
+
+    tl::enums::messages::ForumTopics::Topics(tl::types::messages::ForumTopics {
+        order_by_create_date: false,
+        count: total as i32,
+        topics,
+        messages: Vec::new(),
+        chats,
+        users: Vec::new(),
+        pts: 1,
+    })
+}
+
 async fn build_mock_messages_for_peer(
     peer_id: i64,
-    ids: &[i32],
+    input_ids: &[tl::enums::InputMessage],
     shared: &Arc<MockClusterShared>,
-) -> Vec<tl::enums::Message> {
+) -> (
+    Vec<tl::enums::Message>,
+    Vec<tl::enums::Chat>,
+    Vec<tl::enums::User>,
+) {
     let map = shared.messages.read().await;
-    let specs: Vec<MockMessageSpec> = ids
+    let extras = shared.message_extras.read().await;
+    let specs: Vec<MockMessageSpec> = input_ids
         .iter()
-        .filter_map(|&id| map.get(&(peer_id, id)).cloned())
+        .filter_map(|im| match im {
+            tl::enums::InputMessage::Id(m) => map.get(&(peer_id, m.id)).cloned(),
+            tl::enums::InputMessage::ReplyTo(m) => map
+                .values()
+                .find(|s| {
+                    s.peer_id == peer_id
+                        && extras
+                            .get(&(s.peer_id, s.id))
+                            .is_some_and(|e| e.reply_to_msg_id == Some(m.id))
+                })
+                .or_else(|| map.get(&(peer_id, m.id)))
+                .cloned(),
+            _ => None,
+        })
         .collect();
+    drop(extras);
     drop(map);
-    render_mock_messages(&specs, shared).await
+    render_mock_messages_with_peers(&specs, shared).await
 }
 
 async fn build_mock_messages_any_peer(
-    ids: &[i32],
+    input_ids: &[tl::enums::InputMessage],
     shared: &Arc<MockClusterShared>,
-) -> Vec<tl::enums::Message> {
+) -> (
+    Vec<tl::enums::Message>,
+    Vec<tl::enums::Chat>,
+    Vec<tl::enums::User>,
+) {
     let map = shared.messages.read().await;
-    let specs: Vec<MockMessageSpec> = ids
+    let extras = shared.message_extras.read().await;
+    let specs: Vec<MockMessageSpec> = input_ids
         .iter()
-        .filter_map(|&id| map.values().find(|s| s.id == id).cloned())
+        .filter_map(|im| match im {
+            tl::enums::InputMessage::Id(m) => map.values().find(|s| s.id == m.id).cloned(),
+            tl::enums::InputMessage::ReplyTo(m) => map
+                .values()
+                .find(|s| {
+                    extras
+                        .get(&(s.peer_id, s.id))
+                        .is_some_and(|e| e.reply_to_msg_id == Some(m.id))
+                })
+                .or_else(|| map.values().find(|s| s.id == m.id))
+                .cloned(),
+            _ => None,
+        })
         .collect();
+    drop(extras);
     drop(map);
-    render_mock_messages(&specs, shared).await
+    render_mock_messages_with_peers(&specs, shared).await
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2811,7 +4258,12 @@ async fn query_mock_history(
     max_id: i32,
     min_id: i32,
     shared: &Arc<MockClusterShared>,
-) -> Vec<tl::enums::Message> {
+) -> (
+    Vec<tl::enums::Message>,
+    usize,
+    Vec<tl::enums::Chat>,
+    Vec<tl::enums::User>,
+) {
     let map = shared.messages.read().await;
     let extras = shared.message_extras.read().await;
     let mut specs: Vec<MockMessageSpec> = map
@@ -2852,20 +4304,40 @@ async fn query_mock_history(
     drop(map);
 
     specs.sort_by_key(|b| std::cmp::Reverse(b.id));
+    let total = specs.len();
     let skip = add_offset.max(0) as usize;
-    let take = limit.max(0) as usize;
+    let take = if limit > 0 { limit as usize } else { 100 };
     let sliced: Vec<MockMessageSpec> = specs.into_iter().skip(skip).take(take).collect();
-    render_mock_messages(&sliced, shared).await
+    let (msgs, chats, users) = render_mock_messages_with_peers(&sliced, shared).await;
+    (msgs, total, chats, users)
 }
 
-async fn render_mock_messages(
+async fn render_mock_messages_with_peers(
     specs: &[MockMessageSpec],
     shared: &Arc<MockClusterShared>,
-) -> Vec<tl::enums::Message> {
+) -> (
+    Vec<tl::enums::Message>,
+    Vec<tl::enums::Chat>,
+    Vec<tl::enums::User>,
+) {
     let files = shared.files.read().await;
+    let per_file_meta = shared.per_file_meta.read().await;
     let extras = shared.message_extras.read().await;
     let fresh_ref = shared.fresh_file_ref.read().await.clone();
-    specs
+    let channels = shared.channels.read().await;
+    let forbidden_channels = shared.forbidden_channels.read().await;
+    let chats_map = shared.chats.read().await;
+    let users_map = shared.users.read().await;
+    let bot_ids = shared.bot_user_ids.read().await;
+    let self_ids = shared.user_is_self_ids.read().await;
+    let self_uid = shared.auth_cfg.read().await.user_id;
+
+    let mut seen_chats = HashSet::new();
+    let mut seen_users = HashSet::new();
+    let mut tl_chats = Vec::new();
+    let mut tl_users = Vec::new();
+
+    let messages = specs
         .iter()
         .map(|spec| {
             let ex = extras
@@ -2873,14 +4345,89 @@ async fn render_mock_messages(
                 .cloned()
                 .unwrap_or_default();
             let date = ex.date.unwrap_or(1_700_000_000);
-            let from_id = ex
-                .from_id
-                .map(|uid| tl::enums::Peer::User(tl::types::PeerUser { user_id: uid }));
+            let from_id = ex.from_id.map(|uid| {
+                if seen_users.insert(uid)
+                    && let Some(u) = users_map.get(&uid)
+                {
+                    tl_users.push(build_tl_user_with(
+                        u,
+                        self_ids.contains(&uid),
+                        bot_ids.contains(&uid),
+                    ));
+                }
+                tl::enums::Peer::User(tl::types::PeerUser { user_id: uid })
+            });
+
+            let (peer_id, is_post) = if let Some(ch) = channels.get(&spec.peer_id) {
+                if seen_chats.insert(ch.id) {
+                    tl_chats.push(build_tl_channel(ch));
+                }
+                (
+                    tl::enums::Peer::Channel(tl::types::PeerChannel {
+                        channel_id: spec.peer_id,
+                    }),
+                    ch.broadcast,
+                )
+            } else if let Some(title) = forbidden_channels.get(&spec.peer_id) {
+                if seen_chats.insert(spec.peer_id) {
+                    tl_chats.push(tl::enums::Chat::ChannelForbidden(
+                        tl::types::ChannelForbidden {
+                            broadcast: true,
+                            megagroup: false,
+                            monoforum: false,
+                            id: spec.peer_id,
+                            access_hash: 0,
+                            title: title.clone(),
+                            until_date: None,
+                        },
+                    ));
+                }
+                (
+                    tl::enums::Peer::Channel(tl::types::PeerChannel {
+                        channel_id: spec.peer_id,
+                    }),
+                    true,
+                )
+            } else if let Some(ch) = chats_map.get(&spec.peer_id) {
+                if seen_chats.insert(ch.id) {
+                    tl_chats.push(build_tl_chat(ch));
+                }
+                (
+                    tl::enums::Peer::Chat(tl::types::PeerChat {
+                        chat_id: spec.peer_id,
+                    }),
+                    false,
+                )
+            } else if users_map.contains_key(&spec.peer_id) || spec.peer_id == self_uid {
+                if seen_users.insert(spec.peer_id)
+                    && let Some(u) = users_map.get(&spec.peer_id)
+                {
+                    tl_users.push(build_tl_user_with(
+                        u,
+                        self_ids.contains(&spec.peer_id),
+                        bot_ids.contains(&spec.peer_id),
+                    ));
+                }
+                (
+                    tl::enums::Peer::User(tl::types::PeerUser {
+                        user_id: spec.peer_id,
+                    }),
+                    false,
+                )
+            } else {
+                (
+                    tl::enums::Peer::Channel(tl::types::PeerChannel {
+                        channel_id: spec.peer_id,
+                    }),
+                    true,
+                )
+            };
+
             let reply_to = if ex.reply_to_msg_id.is_some() || ex.reply_to_top_id.is_some() {
                 Some(tl::enums::MessageReplyHeader::Header(
                     tl::types::MessageReplyHeader {
                         reply_to_scheduled: false,
-                        forum_topic: ex.reply_to_top_id.is_some(),
+                        forum_topic: ex.forum_topic || ex.reply_to_top_id.is_some(),
                         quote: false,
                         reply_to_ephemeral: false,
                         reply_to_msg_id: ex.reply_to_msg_id,
@@ -2910,9 +4457,7 @@ async fn render_mock_messages(
                     legacy: false,
                     id: spec.id,
                     from_id,
-                    peer_id: tl::enums::Peer::Channel(tl::types::PeerChannel {
-                        channel_id: spec.peer_id,
-                    }),
+                    peer_id,
                     saved_peer_id: None,
                     reply_to,
                     date,
@@ -2921,6 +4466,15 @@ async fn render_mock_messages(
                     ttl_period: None,
                 });
             }
+
+            let effective_file_ref = per_file_meta
+                .get(&spec.file_id)
+                .and_then(|m| m.file_ref.clone())
+                .unwrap_or_else(|| fresh_ref.clone());
+            let effective_dc_id = per_file_meta
+                .get(&spec.file_id)
+                .and_then(|m| m.dc_id)
+                .unwrap_or(spec.dc_id);
 
             let media = if !ex.has_media {
                 None
@@ -2933,7 +4487,7 @@ async fn render_mock_messages(
                     has_stickers: false,
                     id: spec.file_id,
                     access_hash: spec.file_id * 111,
-                    file_reference: fresh_ref.clone(),
+                    file_reference: effective_file_ref,
                     date,
                     sizes: vec![tl::enums::PhotoSize::Size(tl::types::PhotoSize {
                         r#type: "w".to_string(),
@@ -2942,7 +4496,7 @@ async fn render_mock_messages(
                         size: file_size,
                     })],
                     video_sizes: None,
-                    dc_id: spec.dc_id,
+                    dc_id: effective_dc_id,
                 });
                 Some(tl::enums::MessageMedia::Photo(
                     tl::types::MessageMediaPhoto {
@@ -2965,13 +4519,13 @@ async fn render_mock_messages(
                 let doc = tl::enums::Document::Document(tl::types::Document {
                     id: spec.file_id,
                     access_hash: spec.file_id * 111,
-                    file_reference: fresh_ref.clone(),
+                    file_reference: effective_file_ref,
                     date,
                     mime_type,
                     size: file_size,
                     thumbs: None,
                     video_thumbs: None,
-                    dc_id: spec.dc_id,
+                    dc_id: effective_dc_id,
                     attributes: vec![tl::enums::DocumentAttribute::Filename(
                         tl::types::DocumentAttributeFilename {
                             file_name: spec.file_name.clone(),
@@ -2999,7 +4553,7 @@ async fn render_mock_messages(
                 mentioned: false,
                 media_unread: false,
                 silent: false,
-                post: true,
+                post: is_post,
                 from_scheduled: false,
                 legacy: false,
                 edit_hide: false,
@@ -3014,9 +4568,7 @@ async fn render_mock_messages(
                 from_id,
                 from_boosts_applied: None,
                 from_rank: None,
-                peer_id: tl::enums::Peer::Channel(tl::types::PeerChannel {
-                    channel_id: spec.peer_id,
-                }),
+                peer_id,
                 saved_peer_id: None,
                 fwd_from: None,
                 via_bot_id: None,
@@ -3048,7 +4600,9 @@ async fn render_mock_messages(
                 rich_message: None,
             })
         })
-        .collect()
+        .collect();
+
+    (messages, tl_chats, tl_users)
 }
 
 fn empty_notify_settings() -> tl::enums::PeerNotifySettings {
@@ -3067,15 +4621,104 @@ fn empty_notify_settings() -> tl::enums::PeerNotifySettings {
     })
 }
 
-fn extract_input_peer_id(peer: &tl::enums::InputPeer) -> Option<i64> {
+fn extract_input_peer_id_with_self(peer: &tl::enums::InputPeer, self_uid: i64) -> Option<i64> {
     match peer {
         tl::enums::InputPeer::User(u) => Some(u.user_id),
         tl::enums::InputPeer::Chat(c) => Some(c.chat_id),
         tl::enums::InputPeer::Channel(c) => Some(c.channel_id),
         tl::enums::InputPeer::UserFromMessage(u) => Some(u.user_id),
         tl::enums::InputPeer::ChannelFromMessage(c) => Some(c.channel_id),
-        tl::enums::InputPeer::PeerSelf => Some(42_001),
+        tl::enums::InputPeer::PeerSelf => Some(self_uid),
         tl::enums::InputPeer::Empty => None,
+    }
+}
+
+fn extract_input_peer_kind_and_id(
+    peer: &tl::enums::InputPeer,
+    self_uid: i64,
+) -> (&'static str, Option<i64>) {
+    match peer {
+        tl::enums::InputPeer::User(u) => ("user", Some(u.user_id)),
+        tl::enums::InputPeer::Chat(c) => ("chat", Some(c.chat_id)),
+        tl::enums::InputPeer::Channel(c) => ("channel", Some(c.channel_id)),
+        tl::enums::InputPeer::UserFromMessage(u) => ("user", Some(u.user_id)),
+        tl::enums::InputPeer::ChannelFromMessage(c) => ("channel", Some(c.channel_id)),
+        tl::enums::InputPeer::PeerSelf => ("self", Some(self_uid)),
+        tl::enums::InputPeer::Empty => ("empty", None),
+    }
+}
+
+fn convert_tl_entities(entities: Option<&[tl::enums::MessageEntity]>) -> Vec<MockSentEntity> {
+    let Some(list) = entities else {
+        return Vec::new();
+    };
+    list.iter()
+        .map(|ent| {
+            let mut url = None;
+            let mut language = None;
+            let mut user_id = None;
+            let mut collapsed = None;
+            let kind = match ent {
+                tl::enums::MessageEntity::Unknown(_) => "unknown",
+                tl::enums::MessageEntity::Mention(_) => "mention",
+                tl::enums::MessageEntity::Hashtag(_) => "hashtag",
+                tl::enums::MessageEntity::BotCommand(_) => "bot_command",
+                tl::enums::MessageEntity::Url(_) => "url",
+                tl::enums::MessageEntity::Email(_) => "email",
+                tl::enums::MessageEntity::Bold(_) => "bold",
+                tl::enums::MessageEntity::Italic(_) => "italic",
+                tl::enums::MessageEntity::Code(_) => "code",
+                tl::enums::MessageEntity::Pre(p) => {
+                    language = Some(p.language.clone());
+                    "pre"
+                }
+                tl::enums::MessageEntity::TextUrl(u) => {
+                    url = Some(u.url.clone());
+                    "text_url"
+                }
+                tl::enums::MessageEntity::MentionName(m) => {
+                    user_id = Some(m.user_id);
+                    "mention_name"
+                }
+                tl::enums::MessageEntity::InputMessageEntityMentionName(_) => "mention_name",
+                tl::enums::MessageEntity::Phone(_) => "phone",
+                tl::enums::MessageEntity::Cashtag(_) => "cashtag",
+                tl::enums::MessageEntity::Underline(_) => "underline",
+                tl::enums::MessageEntity::Strike(_) => "strike",
+                tl::enums::MessageEntity::BankCard(_) => "bank_card",
+                tl::enums::MessageEntity::Spoiler(_) => "spoiler",
+                tl::enums::MessageEntity::CustomEmoji(_) => "custom_emoji",
+                tl::enums::MessageEntity::Blockquote(b) => {
+                    collapsed = Some(b.collapsed);
+                    "blockquote"
+                }
+                tl::enums::MessageEntity::FormattedDate(_) => "formatted_date",
+                tl::enums::MessageEntity::DiffInsert(_) => "diff_insert",
+                tl::enums::MessageEntity::DiffReplace(_) => "diff_replace",
+                tl::enums::MessageEntity::DiffDelete(_) => "diff_delete",
+                tl::enums::MessageEntity::TonAddress(_) => "ton_address",
+            };
+            MockSentEntity {
+                kind: kind.to_string(),
+                offset: ent.offset(),
+                length: ent.length(),
+                url,
+                language,
+                user_id,
+                collapsed,
+            }
+        })
+        .collect()
+}
+
+fn inspect_tl_input_media_kind(media: &tl::enums::InputMedia) -> &'static str {
+    match media {
+        tl::enums::InputMedia::Empty => "empty",
+        tl::enums::InputMedia::UploadedPhoto(_) | tl::enums::InputMedia::Photo(_) => "photo",
+        tl::enums::InputMedia::UploadedDocument(_) | tl::enums::InputMedia::Document(_) => {
+            "document"
+        }
+        _ => "unknown",
     }
 }
 
@@ -3131,8 +4774,11 @@ async fn handle_get_dialogs(
     let unjoined = shared.unjoined_channels.read().await;
     let chats = shared.chats.read().await;
     let users = shared.users.read().await;
+    let self_ids = shared.user_is_self_ids.read().await;
+    let bot_ids = shared.bot_user_ids.read().await;
     let forbidden = shared.forbidden_channels.read().await;
     let msgs_map = shared.messages.read().await;
+    let self_uid = shared.auth_cfg.read().await.user_id;
 
     #[derive(Clone)]
     enum EntryKind {
@@ -3156,12 +4802,15 @@ async fn handle_get_dialogs(
         entries.push((id, EntryKind::Chat(c.clone())));
     }
     for (&id, u) in users.iter() {
+        if self_ids.contains(&id) {
+            continue;
+        }
         entries.push((id, EntryKind::User(u.clone())));
     }
     entries.sort_by_key(|(id, _)| *id);
 
     let total = entries.len();
-    let offset_peer_id = extract_input_peer_id(&req.offset_peer);
+    let offset_peer_id = extract_input_peer_id_with_self(&req.offset_peer, self_uid);
     let start_idx = if let Some(pid) = offset_peer_id {
         entries
             .iter()
@@ -3213,7 +4862,7 @@ async fn handle_get_dialogs(
                 tl::enums::Peer::Chat(tl::types::PeerChat { chat_id: c.id })
             }
             EntryKind::User(u) => {
-                tl_users.push(build_tl_user(&u));
+                tl_users.push(build_tl_user_with(&u, false, bot_ids.contains(&u.id)));
                 tl::enums::Peer::User(tl::types::PeerUser { user_id: u.id })
             }
         };
@@ -3343,6 +4992,8 @@ fn build_mock_config(
             dc_opt(1, shared.dc1_media_addr, true, false),
             dc_opt(2, shared.dc2_addr, false, false),
             dc_opt(2, shared.dc2_media_addr, true, false),
+            dc_opt(4, shared.dc4_addr, false, false),
+            dc_opt(4, shared.dc4_media_addr, true, false),
             dc_opt(203, shared.cdn203_addr, false, true),
         ],
         dc_txt_domain_name: "mock.tdl.local".to_string(),
@@ -3398,13 +5049,13 @@ fn mock_short_sent_updates(id: i32) -> tl::enums::Updates {
     })
 }
 
-fn build_tl_user(spec: &MockUserSpec) -> tl::enums::User {
+fn build_tl_user_with(spec: &MockUserSpec, is_self: bool, is_bot: bool) -> tl::enums::User {
     tl::enums::User::User(tl::types::User {
-        is_self: false,
+        is_self,
         contact: false,
         mutual_contact: false,
         deleted: false,
-        bot: false,
+        bot: is_bot,
         bot_chat_history: false,
         bot_nochats: false,
         verified: false,
@@ -3447,7 +5098,7 @@ fn build_tl_user(spec: &MockUserSpec) -> tl::enums::User {
             })
         }),
         status: None,
-        bot_info_version: None,
+        bot_info_version: is_bot.then_some(1),
         restriction_reason: None,
         bot_inline_placeholder: None,
         lang_code: Some("en".to_string()),
@@ -3559,10 +5210,6 @@ fn build_tl_channel(spec: &MockChannelSpec) -> tl::enums::Chat {
     })
 }
 
-fn mock_authorization() -> tl::enums::auth::Authorization {
-    mock_authorization_with(&MockAuthConfig::default())
-}
-
 fn mock_authorization_with(cfg: &MockAuthConfig) -> tl::enums::auth::Authorization {
     tl::enums::auth::Authorization::Authorization(tl::types::auth::Authorization {
         setup_password_required: false,
@@ -3606,7 +5253,7 @@ fn mock_authorization_with(cfg: &MockAuthConfig) -> tl::enums::auth::Authorizati
             first_name: cfg.first_name.clone(),
             last_name: cfg.last_name.clone(),
             username: cfg.username.clone(),
-            phone: Some("10000000001".to_string()),
+            phone: cfg.phone.clone(),
             photo: None,
             status: None,
             bot_info_version: None,

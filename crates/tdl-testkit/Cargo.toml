@@ -14,10 +14,9 @@ workspace = true
 tdl-protocol.workspace = true
 
 grammers-crypto.workspace = true
-grammers-mtproto.workspace = true
 grammers-tl-types = { version = "0.12.0", features = ["tl-mtproto", "deserializable-functions"] }
 
-tokio.workspace = true
+tokio = { workspace = true, features = ["signal"] }
 tokio-rustls.workspace = true
 rustls.workspace = true
 rustls-pki-types.workspace = true
@@ -43,6 +42,10 @@ serde.workspace = true
 serde_json.workspace = true
 tar.workspace = true
 zip.workspace = true
-thiserror.workspace = true
-tracing.workspace = true
-proptest.workspace = true
+
+[dev-dependencies]
+grammers-mtproto.workspace = true
+
+[[bin]]
+name = "tdl-mock-dc"
+path = "src/bin/tdl_mock_dc.rs"

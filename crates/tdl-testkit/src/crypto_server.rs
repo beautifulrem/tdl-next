@@ -19,6 +19,12 @@ const GZIP_PACKED_CONSTRUCTOR_ID: u32 = 0x3072_cfa1;
 const MSG_CONTAINER_CONSTRUCTOR_ID: u32 = 0x73f1_f8dc;
 /// MTProto 2.0 `rpc_result#f35c6d01`.
 const RPC_RESULT_CONSTRUCTOR_ID: u32 = 0xf35c_6d01;
+/// Maximum allowed `Full` MTProto TCP frame length (32 MiB) to prevent unbounded allocation.
+const MAX_FRAME_LEN: i32 = 32 * 1024 * 1024;
+/// Maximum messages allowed inside a single `msg_container`.
+const MAX_CONTAINER_MSGS: i32 = 4096;
+/// Maximum recursion depth for unpacking nested `msg_container` / `gzip_packed` wrappers.
+const MAX_UNPACK_DEPTH: usize = 16;
 
 /// Deterministic 2048-bit test-only RSA keypair for `MockCdnDc`.
 #[derive(Debug, Clone)]
@@ -229,7 +235,7 @@ impl FullServerTransport {
             Err(e) => return Err(format!("read len failed: {e}")),
         }
         let len = i32::from_le_bytes(len_buf);
-        if len < 12 {
+        if !(12..=MAX_FRAME_LEN).contains(&len) {
             return Err(format!("invalid Full frame len {len}"));
         }
         let len_usize = len as usize;
@@ -322,7 +328,7 @@ fn calc_key(auth_key: &AuthKey, msg_key: &[u8; 16], x: usize) -> ([u8; 32], [u8;
 /// Symmetric server-side decryption (`x = 0`) of a client MTProto 2.0 encrypted packet,
 /// unpacking `msg_container` and `gzip_packed` payloads recursively.
 pub fn server_decrypt_v2(packet: &[u8], auth_key: &AuthKey) -> Result<Vec<ClientMessage>, String> {
-    if packet.len() < 24 || !(packet.len() - 24).is_multiple_of(16) {
+    if packet.len() < 24 + 32 || !(packet.len() - 24).is_multiple_of(16) {
         return Err("invalid encrypted packet length".to_string());
     }
     let key_id = &packet[0..8];
@@ -352,13 +358,17 @@ pub fn server_decrypt_v2(packet: &[u8], auth_key: &AuthKey) -> Result<Vec<Client
     let session_id = i64::from_le_bytes(buf[8..16].try_into().map_err(|_| "session_id")?);
     let msg_id = i64::from_le_bytes(buf[16..24].try_into().map_err(|_| "msg_id")?);
     let seq_no = i32::from_le_bytes(buf[24..28].try_into().map_err(|_| "seq_no")?);
-    let len = i32::from_le_bytes(buf[28..32].try_into().map_err(|_| "len")?) as usize;
-    if 32 + len > buf.len() {
+    let len_i32 = i32::from_le_bytes(buf[28..32].try_into().map_err(|_| "len")?);
+    if len_i32 < 0 {
+        return Err(format!("negative message length {len_i32}"));
+    }
+    let len = len_i32 as usize;
+    if len > buf.len() - 32 {
         return Err("message length exceeds decrypted buffer".to_string());
     }
 
     let body = buf[32..32 + len].to_vec();
-    unpack_client_messages(salt, session_id, msg_id, seq_no, body)
+    unpack_client_messages(salt, session_id, msg_id, seq_no, body, 0)
 }
 
 fn unpack_client_messages(
@@ -367,7 +377,11 @@ fn unpack_client_messages(
     msg_id: i64,
     seq_no: i32,
     body: Vec<u8>,
+    depth: usize,
 ) -> Result<Vec<ClientMessage>, String> {
+    if depth >= MAX_UNPACK_DEPTH {
+        return Err("max message unpack depth exceeded".to_string());
+    }
     if body.len() < 4 {
         return Err("empty message body".to_string());
     }
@@ -376,19 +390,42 @@ fn unpack_client_messages(
         GZIP_PACKED_CONSTRUCTOR_ID => {
             let mut cur = Cursor::from_slice(&body[4..]);
             let packed = Vec::<u8>::deserialize(&mut cur).map_err(|e| e.to_string())?;
-            let mut dec = GzDecoder::new(packed.as_slice());
+            let dec = GzDecoder::new(packed.as_slice());
+            let max_unpacked = MAX_FRAME_LEN as usize;
             let mut unpacked = Vec::new();
-            dec.read_to_end(&mut unpacked).map_err(|e| e.to_string())?;
-            unpack_client_messages(salt, session_id, msg_id, seq_no, unpacked)
+            dec.take((max_unpacked + 1) as u64)
+                .read_to_end(&mut unpacked)
+                .map_err(|e| e.to_string())?;
+            if unpacked.len() > max_unpacked {
+                return Err("gzip_packed payload exceeds maximum size".to_string());
+            }
+            unpack_client_messages(salt, session_id, msg_id, seq_no, unpacked, depth + 1)
         }
         MSG_CONTAINER_CONSTRUCTOR_ID => {
-            let mut cur = Cursor::from_slice(&body[4..]);
-            let count = i32::deserialize(&mut cur).map_err(|e| e.to_string())? as usize;
-            let mut out = Vec::with_capacity(count);
+            let payload = &body[4..];
+            let mut cur = Cursor::from_slice(payload);
+            let count_i32 = i32::deserialize(&mut cur).map_err(|e| e.to_string())?;
+            if !(0..=MAX_CONTAINER_MSGS).contains(&count_i32) {
+                return Err(format!("invalid msg_container count {count_i32}"));
+            }
+            let count = count_i32 as usize;
+            let mut out = Vec::with_capacity(count.min(64));
             for _ in 0..count {
                 let inner_msg_id = i64::deserialize(&mut cur).map_err(|e| e.to_string())?;
                 let inner_seq_no = i32::deserialize(&mut cur).map_err(|e| e.to_string())?;
-                let inner_len = i32::deserialize(&mut cur).map_err(|e| e.to_string())? as usize;
+                let inner_len_i32 = i32::deserialize(&mut cur).map_err(|e| e.to_string())?;
+                if inner_len_i32 < 0 {
+                    return Err(format!(
+                        "negative msg_container inner length {inner_len_i32}"
+                    ));
+                }
+                let inner_len = inner_len_i32 as usize;
+                let remaining = payload.len().saturating_sub(cur.pos());
+                if inner_len > remaining {
+                    return Err(format!(
+                        "msg_container inner length {inner_len} exceeds remaining {remaining} bytes"
+                    ));
+                }
                 let mut inner_body = vec![0u8; inner_len];
                 cur.read_exact(&mut inner_body).map_err(|e| e.to_string())?;
                 out.extend(unpack_client_messages(
@@ -397,6 +434,7 @@ fn unpack_client_messages(
                     inner_msg_id,
                     inner_seq_no,
                     inner_body,
+                    depth + 1,
                 )?);
             }
             Ok(out)
@@ -489,8 +527,12 @@ pub fn decode_plain_packet(packet: &[u8]) -> Result<(i64, Vec<u8>), String> {
         return Err("expected auth_key_id == 0 for plain packet".to_string());
     }
     let msg_id = i64::from_le_bytes(packet[8..16].try_into().map_err(|_| "msg_id")?);
-    let len = i32::from_le_bytes(packet[16..20].try_into().map_err(|_| "len")?) as usize;
-    if 20 + len > packet.len() {
+    let len_i32 = i32::from_le_bytes(packet[16..20].try_into().map_err(|_| "len")?);
+    if len_i32 < 0 {
+        return Err(format!("negative plain packet length {len_i32}"));
+    }
+    let len = len_i32 as usize;
+    if len > packet.len() - 20 {
         return Err("plain packet length out of bounds".to_string());
     }
     Ok((msg_id, packet[20..20 + len].to_vec()))
@@ -582,13 +624,12 @@ impl PlainDhState {
                 }
                 let inner_padded = rsa_key.decrypt_rsa_pad(&req.encrypted_data)?;
                 let mut inner_cur = Cursor::from_slice(&inner_padded);
-                let tl::enums::PQInnerData::Data(inner) =
-                    tl::enums::PQInnerData::deserialize(&mut inner_cur)
-                        .map_err(|e| format!("PQInnerData deserialize: {e}"))?
-                else {
-                    return Err("unsupported PQInnerData variant".to_string());
-                };
-                self.new_nonce = inner.new_nonce;
+                let inner = tl::enums::PQInnerData::deserialize(&mut inner_cur)
+                    .map_err(|e| format!("PQInnerData deserialize: {e}"))?;
+                if inner.nonce() != self.nonce || inner.server_nonce() != self.server_nonce {
+                    return Err("PQInnerData nonce mismatch".to_string());
+                }
+                self.new_nonce = inner.new_nonce();
 
                 let mut rand_a = [0u8; 256];
                 getrandom::fill(&mut rand_a).map_err(|e| e.to_string())?;
@@ -636,6 +677,12 @@ impl PlainDhState {
             tl::functions::SetClientDhParams::CONSTRUCTOR_ID => {
                 let req = tl::functions::SetClientDhParams::deserialize(&mut cur)
                     .map_err(|e| e.to_string())?;
+                if req.encrypted_data.is_empty() || !req.encrypted_data.len().is_multiple_of(16) {
+                    return Err(format!(
+                        "invalid SetClientDhParams encrypted_data length {}",
+                        req.encrypted_data.len()
+                    ));
+                }
                 let (key, iv) = grammers_crypto::generate_key_data_from_nonce(
                     &self.server_nonce,
                     &self.new_nonce,
