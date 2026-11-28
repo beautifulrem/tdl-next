@@ -27,7 +27,7 @@ Global options can appear before or after the subcommand.
 | Flag | Environment variable | Default | Description |
 |---|---|---|---|
 | `-n`, `--ns <NS>` | `TDL_NS` | `default` | Account namespace. 1 to 64 characters from `A-Z a-z 0-9 . _ -`, starting with a letter or digit, without `..`. |
-| `--storage <SPEC>` | `TDL_STORAGE` | `sqlite` | Storage backend. Legacy Go specs (`bolt`, `file`, `type=bolt,path=...`) select the source for `tdl migrate`. |
+| `--storage <SPEC>` | `TDL_STORAGE` | `sqlite` | Storage backend: `sqlite` or `type=sqlite,path=<PATH>`. |
 | `--proxy <URL>` | `TDL_PROXY` | none | Proxy URL: `socks5://`, `socks5h://`, `http://` or `https://`. |
 | `--ntp <HOST>` | `TDL_NTP` | none | SNTP server (`host[:port]`) used to correct clock skew. |
 | `--reconnect-timeout <DURATION>` | `TDL_RECONNECT_TIMEOUT` | `5m` | Reconnect timeout, for example `30s` or `5m`. `0` disables it. |
@@ -76,11 +76,10 @@ Boolean environment variables accept `1`, `true`, `yes`, `on` and `0`, `false`, 
 | [`forward`](#tdl-forward) | `fwd` | Forward or copy messages. |
 | [`chat ls`, `chat export`, `chat users`](#tdl-chat) | | List chats, export message history, export members. |
 | [`backup`, `recover`](#tdl-backup-and-tdl-recover) | | Back up and restore all namespaces. |
-| [`migrate`](#tdl-migrate) | | Import data from Go tdl. |
 | [`update`](#tdl-update) | `upgrade` | Update the `tdl` binary. |
 | [`doctor`](#tdl-doctor) | | Run diagnostics. |
 | [`completion`](#tdl-completion) | | Print a shell completion script. |
-| [`tui`](#tdl-tui) | | Open the fullscreen terminal UI. |
+| [`tui`](#tdl-tui) | | Open the fullscreen terminal UI (requires `tui` feature, enabled by default). |
 | [`extension`](#tdl-extension) | `extensions`, `ext` | Inspect or remove legacy Go tdl extensions. |
 | `version` | | Print version information. |
 | `help` | | Print help for a command. |
@@ -135,7 +134,6 @@ tdl dl (-u URL | -f FILE)... [OPTIONS]
 | `--mime <MIME>` | | Only download these MIME type prefixes, for example `image/` or `video/mp4`. |
 | `--min-size <BYTES>` | | Skip media smaller than this. |
 | `--max-size <BYTES>` | | Skip media larger than this. |
-| `--filter <EXPR>` | | Filter expression. `-` prints the available fields. |
 | `--rewrite-ext` | | Fix the file extension based on the detected content type. |
 | `--skip-same` | | Skip files that already exist with the same name and size. |
 | `--desc` | | Download newest messages first. |
@@ -144,8 +142,8 @@ tdl dl (-u URL | -f FILE)... [OPTIONS]
 | `--continue` | | Resume unfinished downloads. Conflicts with `--restart`. |
 | `--restart` | | Start unfinished downloads over. Conflicts with `--continue`. |
 | `--overwrite` | | Overwrite existing files. |
-| `--serve` | | Serve the media over HTTP on `127.0.0.1` instead of downloading. |
-| `--port <PORT>` | `8080` | Port for `--serve`. |
+| `--serve` | | Serve the media over HTTP on `127.0.0.1` instead of downloading (requires `serve` Cargo feature, enabled by default). |
+| `--port <PORT>` | `8080` | Port for `--serve` (requires `serve` Cargo feature). |
 
 With `--serve`, every request needs the `Authorization: Bearer <token>` header that `tdl` prints at startup, and media is available at `/<dialog_id>/<message_id>`. See [Stream media to a player](quickstart.md#stream-media-to-a-player).
 
@@ -158,16 +156,15 @@ tdl up -p PATH... [OPTIONS]
 | Option | Description |
 |---|---|
 | `-p`, `--path <PATH>` | File or directory. Repeat or comma-separate for several. |
-| `-c`, `--chat <CHAT>` | Target chat: `me`/`self`, `@username`, numeric ID or link. Defaults to Saved Messages. Conflicts with `--to`. |
-| `--topic <ID>` | Forum topic ID. Requires `--chat`. |
-| `--to <EXPR>` | Target chat, or an expression that picks one per file. `-` prints the available fields. Conflicts with `--chat` and `--topic`. |
+| `-c`, `--chat <CHAT>` | Target chat: `me`/`self`, `@username`, numeric ID or link. Defaults to Saved Messages. |
+| `--topic <ID>` | Forum topic ID (`>= 0`). Requires `--chat`. |
 | `-i`, `--include <EXT>` | Only upload these extensions. Conflicts with `--exclude`. |
 | `-e`, `--exclude <EXT>` | Skip these extensions. Conflicts with `--include`. |
 | `--photo` | Send images as compressed photos instead of documents. |
 | `--group` | Send files as albums of up to 10 items. |
 | `--rm` | Delete each local file after Telegram confirms the upload. |
 | `--restart` | Ignore saved upload state and upload everything again. |
-| `--caption <EXPR>` | Caption expression producing HTML. `-` prints the available fields. |
+| `--caption <TEXT>` | Caption text (supports Telegram HTML formatting). |
 
 ### tdl forward
 
@@ -178,8 +175,9 @@ tdl fwd --from SOURCE... [OPTIONS]
 | Option | Default | Description |
 |---|---|---|
 | `--from <SOURCE>` | | Message link or exported JSON file. Repeat or comma-separate for several. |
-| `--to <EXPR>` | Saved Messages | Target chat, or an expression that picks one for each message or album. `-` prints the available fields. |
-| `--edit <EXPR>` | | Caption expression producing HTML. Implies `--mode clone`. `-` prints the available fields. |
+| `--to <PEER>` | Saved Messages | Destination chat username, numeric ID or link (`me`/`self` for Saved Messages). |
+| `--topic <ID>` | | Forum topic or reply thread ID (`>= 0`) in the destination chat. |
+| `--edit <TEXT>` | | Override message/media caption text (supports Telegram HTML; implies `--mode clone`). |
 | `--mode <MODE>` | `direct` | `direct` forwards on the server; `clone` sends a copy without the "Forwarded from" header. |
 | `--silent` | | Send without a notification sound. |
 | `--dry-run` | | Show what would be sent without sending. |
@@ -193,7 +191,7 @@ In `direct` mode, messages from chats that do not allow forwarding are copied in
 ### tdl chat
 
 ```text
-tdl chat ls [-o table|json|jsonl] [-f EXPR]
+tdl chat ls [-o table|json|jsonl]
 tdl chat export -c CHAT [OPTIONS]
 tdl chat users -c CHAT [OPTIONS]
 ```
@@ -203,7 +201,6 @@ tdl chat users -c CHAT [OPTIONS]
 | Option | Default | Description |
 |---|---|---|
 | `-o`, `--output <FORMAT>` | `table` | `table`, `json` or `jsonl`. |
-| `-f`, `--filter <EXPR>` | | Filter expression. `-` prints the available fields. |
 
 `chat export` writes message history to a JSON file that `tdl dl -f` and `tdl fwd --from` accept.
 
@@ -212,9 +209,8 @@ tdl chat users -c CHAT [OPTIONS]
 | `-c`, `--chat <CHAT>` | Saved Messages | Chat username, numeric ID or link. |
 | `-T`, `--type <TYPE>` | `time` | Range type: `time`, `id` or `last`. |
 | `-i`, `--input <INT>` | | Range. `time` and `id` take `start,end` (or nothing for everything); `last` takes a count. |
-| `--topic <ID>` | | Only export this forum topic or reply thread. |
+| `--topic <ID>` | | Only export this forum topic or reply thread (`>= 0`). |
 | `--reply <ID>` | | Same as `--topic`. |
-| `-f`, `--filter <EXPR>` | | Filter expression. `-` prints the available fields. |
 | `-o`, `--output <FILE>` | `tdl-export.json` | Output file. |
 | `--with-content` | | Include message text. |
 | `--raw` | | Include raw message data. |
@@ -236,17 +232,9 @@ tdl backup [-d FILE] [--passphrase PASSPHRASE | --encrypt]
 tdl recover -f FILE [--passphrase PASSPHRASE]
 ```
 
-`backup` writes all namespaces to a compressed archive. Without `-d`/`--dst`, the file is named `YYYY-MM-DD-HH_MM_SS.backup.tdl`. `--passphrase` encrypts the archive (`.backup.tdl.enc`); `--encrypt` prompts for the passphrase instead.
+`backup` writes all namespaces to a zstd-compressed native JSON snapshot archive. Without `-d`/`--dst`, the file is named `YYYY-MM-DD-HH_MM_SS.backup.tdl`. `--passphrase` encrypts the archive with `Argon2id` + `ChaCha20-Poly1305` (`.backup.tdl.enc`); `--encrypt` prompts for the passphrase instead.
 
-`recover` restores a `.backup.tdl` or `.backup.tdl.enc` archive given with `-f`/`--file`.
-
-### tdl migrate
-
-```text
-tdl migrate [--to sqlite] [--passphrase PASSPHRASE] [-y]
-```
-
-Imports Go tdl storage into tdl-next. By default it looks for Go tdl data in the data directory. To read from somewhere else, pass the global `--storage` option, for example `--storage "type=bolt,path=$HOME/.tdl/data"`. `--to` only accepts `sqlite`. `-y`, `--yes` skips the confirmation prompt. See [Migrating from Go tdl](migration.md).
+`recover` restores a native `.backup.tdl` or `.backup.tdl.enc` archive given with `-f`/`--file`.
 
 ### tdl update
 
@@ -285,6 +273,8 @@ Prints a completion script to stdout. See [Shell completions](installation.md#sh
 tdl tui [--view VIEW] [--no-mouse] [--color MODE]
 ```
 
+Requires the `tui` Cargo feature on `tdl-cli` (enabled by default).
+
 | Option | Default | Description |
 |---|---|---|
 | `--view <VIEW>` | `transfers` | Starting view: `transfers`, `queue`, `history`, `chats`, `network` or `accounts`. |
@@ -319,10 +309,10 @@ With `--json`, commands print one pretty-printed JSON document. With `--jsonl`, 
 | `chat export` | `chat_id`, `output_path`, `exported_count` |
 | `chat users` | `chat_id`, `output_path`, `users_count`, `admins_count`, `kicked_count`, `banned_count`, `bots_count`, `skipped_buckets` |
 | `backup` | `output_path`, `encrypted`, `namespaces_exported`, `bytes_written` |
-| `recover`, `migrate` | `namespaces_imported`, `sessions_imported`, `peers_imported`, `resume_entries_imported`, `extras_imported` |
+| `recover` | `namespaces_imported`, `sessions_imported`, `peers_imported` |
 | `update --dry-run` | `current_version`, `latest_version`, `asset_name`, `asset_url`, `checksum_url`, `signature_url`, `update_available`, `forced` |
 | `update` | `check` (the object above), `updated`, `binary_path`, `sha256_hex`, `signature_verified` |
-| `doctor` | `version`, `healthy`, `config`, `storage`, `secrets`, `legacy_sources`, `pool`, `ntp`, `connectivity`, `network_probe` |
+| `doctor` | `version`, `healthy`, `config`, `storage`, `secrets`, `pool`, `ntp`, `connectivity`, `network_probe` |
 | `extension list` | `deprecated`, `execution_blocked`, `extensions_dir`, `legacy_entries`, `guidance` |
 | `version` | `name`, `version`, `os`, `arch`, `repository` |
 
@@ -334,9 +324,9 @@ With `dl --jsonl`, each completed file is printed as its own line, followed by t
 |---:|---|---|
 | `0` | Success | Also returned for `--help`, `version`, and when stdout is closed early (for example piping into `head`). |
 | `1` | General failure | One or more files in a `dl` run failed; `extension install` or `extension upgrade`. |
-| `2` | Usage error | Invalid arguments or `TDL_*` values, invalid expression or template, end of input at a prompt, `tdl tui` without a terminal, running a legacy extension. |
-| `3` | Authentication | Namespace not logged in, missing stored credentials, wrong login code or 2FA password, `AUTH_KEY_DUPLICATED`. |
-| `4` | Network | Connection or request timeout, proxy or TLS failure, `--serve` could not bind its port. |
+| `2` | Usage error | Invalid arguments or `TDL_*` values, invalid template or HTML syntax, end of input at a prompt, `tdl tui` without a terminal, running a legacy extension. |
+| `3` | Authentication | Namespace not logged in, missing stored credentials, wrong login code or 2FA password, `AUTH_KEY_DUPLICATED`, or `401` in `serve`. |
+| `4` | Network | Connection or request timeout, proxy or TLS failure, SNTP failure, `--serve` could not bind its port. |
 | `5` | Storage or permission | Database or disk errors, disk full, an unsafe path rejected, permission denied, forwarding restricted by the source chat. |
 | `6` | Integrity | Checksum mismatch, message or chat not found, invalid task state. |
 | `130` | Interrupted | Stopped with `SIGINT` (`Ctrl+C`). |
@@ -347,7 +337,7 @@ With `dl --jsonl`, each completed file is printed as its own line, followed by t
 Commands that transfer files (`dl`, `up`, `fwd`) draw a progress display on stderr, so stdout stays clean for `--json` and `--jsonl`.
 
 - It uses at most 8 lines. Extra transfers are summarized as `... +N more`.
-- Long filenames, including CJK text and emoji, are truncated by display width.
+- Long filenames, including CJK text and emoji, are truncated by display width via `tdl-core::text`.
 - It redraws about every 140 ms and restores the cursor on exit, including after a crash.
 - When stderr is not a terminal, or `TERM=dumb`, it prints plain status lines instead.
 - `--debug` adds detail; `--disable-progress-ps` hides the process stats line.

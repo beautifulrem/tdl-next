@@ -8,6 +8,8 @@
 tdl tui
 ```
 
+`tdl tui` requires the `tui` Cargo feature on `tdl-cli` (enabled by default).
+
 | Option | Default | Description |
 |---|---|---|
 | `--view <VIEW>` | `transfers` | Starting view: `transfers`, `queue`, `history`, `chats`, `network` or `accounts`. |
@@ -100,7 +102,7 @@ To force a mode, pass `--color`, or press `t` while the TUI is running.
 
 - The TUI uses the terminal's alternate screen. It restores the screen, cursor and mouse settings when you quit, when it receives `SIGINT` or `SIGTERM` (exiting with `130` or `143`), and if it crashes.
 - Network requests, transfers and database queries run in the background, so the interface stays responsive while they are in progress.
-- Text is measured by display width, so CJK characters and emoji are never cut in half. Unicode direction-override characters are removed from names to prevent spoofed filenames.
+- Text is measured by UAX #29 grapheme display width via shared `tdl-core::text` (`unicode-segmentation` + `unicode-width`, re-exported by `tdl-tui::text`), so CJK characters and emoji are never cut in half. Unicode direction-override characters are removed from names to prevent spoofed filenames.
 
 ## See also
 

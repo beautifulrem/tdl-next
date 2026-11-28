@@ -5,7 +5,7 @@ This page explains how tdl-next is tested, how to run each suite locally, and wh
 There are three layers:
 
 - Rust unit and integration tests in each workspace crate, run with `cargo test`.
-- An end-to-end suite in [`tests/e2e`](../tests/e2e) that drives the compiled `tdl` binary from pytest.
+- An end-to-end suite in [`tests/e2e`](../tests/e2e) that drives the compiled `tdl` binary against `tdl-mock-dc` from pytest.
 - Opt-in tests against the real Telegram network, which are skipped unless you provide credentials.
 
 ## Prerequisites
@@ -20,14 +20,26 @@ These are the same checks CI runs, in roughly the same order:
 
 ```sh
 cargo fmt --all -- --check
+cargo fmt --manifest-path benches/rust_baseline/Cargo.toml -- --check
 cargo clippy --workspace --all-targets -- -D warnings
+cargo clippy -p tdl-cli --no-default-features --all-targets -- -D warnings
+cargo clippy -p tdl-cli --no-default-features --features tui --all-targets -- -D warnings
+cargo clippy -p tdl-cli --no-default-features --features serve --all-targets -- -D warnings
+cargo clippy -p tdl-cli --all-features --all-targets -- -D warnings
+cargo clippy --manifest-path benches/rust_baseline/Cargo.toml --locked --target-dir target --all-targets -- -D warnings
+
 cargo test --workspace --locked
+cargo test -p tdl-cli --no-default-features --locked
+cargo test -p tdl-cli --no-default-features --features tui --locked
+cargo test -p tdl-cli --no-default-features --features serve --locked
+cargo test -p tdl-cli --all-features --locked
+
 cargo deny check
 cargo audit
 
-cargo build --locked --bin tdl
+cargo build --locked --bin tdl --bin tdl-mock-dc
 ./tests/e2e/run_e2e.sh -m selftest -v
-TDL_BIN="$PWD/target/debug/tdl" ./tests/e2e/run_e2e.sh -m "not live_telegram and not selftest" -v
+TDL_BIN="$PWD/target/debug/tdl" TDL_MOCK_DC_BIN="$PWD/target/debug/tdl-mock-dc" ./tests/e2e/run_e2e.sh -m "not live_telegram and not selftest" -v
 ```
 
 To run the tests for one crate, pass `-p`:
@@ -42,20 +54,20 @@ Each crate has unit tests next to the code and integration tests under `crates/<
 
 | Crate | What the tests cover |
 |---|---|
-| `tdl-core` | Domain state transitions, `expr` and `text/template` compatibility, property tests for chunk boundaries, bitmaps and URL and filename parsing, `SafePath`, `tdata`, streaming export |
-| `tdl-protocol` | `MediaLanePool`, `LoopbackSocksBridge`, `CdnClient`, `OriginRef`, Takeout, link parsing, SNTP, chunk invariants, tarpit timeouts, and the ignored `live_poc` test |
-| `tdl-storage` | SQLite WAL migrations, the single-writer actor, `WalReadPool`, `SecretStore` (`vault.enc`, Argon2id, HKDF), crash recovery after `SIGKILL` of a subprocess, `bbolt`, `file` and `.backup.tdl` imports |
+| `tdl-core` | Domain state transitions, `TemplateRenderer` filename templates, `tdl-core::text` CJK/ZWJ/bidi utilities, property tests for chunk boundaries, bitmaps and URL and filename parsing, `SafePath`, `tdata`, streaming export |
+| `tdl-protocol` | `MediaLanePool` (including concurrent lane-acquisition races), `LoopbackSocksBridge`, `CdnClient`, `OriginRef`, Takeout, link parsing, SNTP, chunk invariants, tarpit timeouts, and the ignored `live_poc` test |
+| `tdl-storage` | SQLite WAL migrations, the single-writer actor, `WalReadPool`, `SecretStore` (`vault.enc`, Argon2id, HKDF), crash recovery after `SIGKILL` of a subprocess, and native `.backup.tdl` / `.backup.tdl.enc` (`BackupManager`) |
 | `tdl-engine` | DC pool coordinator, `AdaptiveConcurrencyController`, `TransferKernel`, `BoundedDiskWriter`, the application services, fault injection and edge cases |
 | `tdl-serve` | Loopback binding, constant-time Bearer auth, `ServeAllowlist`, `Content-Disposition` sanitization, RFC 9110 `Range` and `If-Range` streaming, property tests |
-| `tdl-tui` | All six views, key bindings and mouse input, CJK, ZWJ and bidi text width, resize breakpoints, `NO_COLOR` and monochrome mode, `TestBackend` snapshots, and terminal restore after signals and panics (`pty_restore`, a custom test harness) |
-| `tdl-cli` | `clap` flag and alias parsing, exit codes, JSON and JSONL output schemas, the `dl` partial-failure contract, inline progress, split `stdout` pipe and `stderr` PTY tests, prompt EOF handling |
-| `tdl-testkit` | The mock multi-DC MTProto 2.0 cluster (`MockTelegramCluster`), mock SOCKS5, HTTP, HTTPS, NTP and update servers, and the protocol proof-of-concept scenarios |
+| `tdl-tui` | All six views, key bindings and mouse input, shared `tdl-core::text` CJK/ZWJ/bidi width handling, resize breakpoints, `NO_COLOR` and monochrome mode, `TestBackend` snapshots, and terminal restore after signals and panics (`pty_restore`, a custom test harness) |
+| `tdl-cli` | `clap` flag and alias parsing, `tui`/`serve` feature gates, exit codes, JSON and JSONL output schemas, the `dl` partial-failure contract, inline progress, split `stdout` pipe and `stderr` PTY tests, prompt EOF handling |
+| `tdl-testkit` | Standalone `tdl-mock-dc` binary (sole Mock MTProto server with HTTP/JSON control API for `mock_dc_client.py`), `MockTelegramCluster`, mock SOCKS5, HTTP, HTTPS, NTP and update servers, and protocol proof-of-concept scenarios |
 
 The tests in `tdl-cli`, `tdl-engine`, `tdl-serve` and `tdl-tui`, and the benchmarks, depend on `tdl-testkit`.
 
 ## End-to-end tests
 
-The suite in `tests/e2e` treats `tdl` as a black box. Each test runs the compiled binary in a temporary sandbox and talks to it over loopback sockets and PTYs, using mock Telegram, proxy and update servers from the harness in `tests/e2e/harness`.
+The suite in `tests/e2e` treats `tdl` as an opaque box. Each test runs the compiled `tdl` binary in a temporary sandbox and drives `tdl-mock-dc` via `tests/e2e/harness/mock_dc_client.py` alongside mock proxy, NTP and update servers over loopback sockets and PTYs.
 
 Run it through [`tests/e2e/run_e2e.sh`](../tests/e2e/run_e2e.sh). The script sets up the Python environment and passes its arguments to pytest, so select tests with `-m` and `-k`:
 
@@ -64,21 +76,21 @@ Run it through [`tests/e2e/run_e2e.sh`](../tests/e2e/run_e2e.sh). The script set
 ./tests/e2e/run_e2e.sh -m tier2 -k download -v
 ```
 
-The suite tests the binary in `TDL_BIN`. If `TDL_BIN` is not set, it uses `target/debug/tdl`, then `target/release/tdl`, and fails if neither exists.
+The suite tests `TDL_BIN` against `TDL_MOCK_DC_BIN` (falling back to `target/debug/` then `target/release/` for each binary when unset).
 
 Tests are grouped by pytest marker:
 
 | Marker | Directory | Tests | Scope |
 |---|---|---:|---|
-| `tier1` | `tier1/` | 130 | Core feature contracts: authentication, transfers, chat operations, HTTP serving, storage, CLI, inline progress and TUI |
-| `tier2` | `tier2/` | 139 | Boundary, security and fault-injection cases, such as `SIGKILL` mid-download, `ENOSPC`, a tampered CDN `FileHash`, symlink and path traversal, untrusted HTTPS proxy certificates, `FILE_REFERENCE_EXPIRED`, `FILE_MIGRATE_X` and `FLOOD_WAIT_X` |
-| `tier3` | `tier3/` | 30 | Pairwise combinations of features |
-| `tier4` | `tier4/` | 16 | Multi-step user scenarios and compatibility with the legacy Go version |
-| `tier5` | `tier5/` | 28 | Adversarial cases: prompts on a closed pipe, terminal restore after `SIGINT` and `SIGTERM` in a PTY, TCP tarpit timeouts, negative peer IDs, metadata RPC flood retries |
-| `selftest` | `harness_selftest/` | 28 | Checks of the harness itself: mock MTProto, proxy and update servers, the pure-Python `bbolt` and `tdata` builders, and the PTY driver |
+| `tier1` | `tier1/` | 123 | Core feature contracts: authentication, transfers, chat operations, HTTP serving, storage, CLI, inline progress and TUI |
+| `tier2` | `tier2/` | 124 | Boundary, security and fault-injection cases, such as `SIGKILL` mid-download, `ENOSPC`, a tampered CDN `FileHash`, symlink and path traversal, untrusted HTTPS proxy certificates, `FILE_REFERENCE_EXPIRED`, `FILE_MIGRATE_X` and `FLOOD_WAIT_X` |
+| `tier3` | `tier3/` | 29 | Pairwise combinations of features |
+| `tier4` | `tier4/` | 14 | Multi-step end-to-end user scenarios |
+| `tier5` | `tier5/` | 2 | `backup --encrypt` `SIGINT` and `SIGTERM` terminal state restoration in a PTY (other white-box adversarial cases such as prompt EOF, TCP tarpits and flood retries run in Rust integration suites) |
+| `selftest` | `harness_selftest/` | 20 | Checks of the harness itself: `tdl-mock-dc` + `mock_dc_client.py`, proxy/NTP/update mocks, `tdata` builders, and the PTY driver |
 | `live_telegram` | `live/` | 4 | Tests against the real Telegram network (see below) |
 
-The suite has 375 tests in total. CI runs the 371 that do not need the network: the 28 harness self-tests and the 343 tests in tiers 1 to 5.
+The suite has 316 tests in total. CI runs the 312 that do not need the network: the 20 harness self-tests and the 292 tests in tiers 1 to 5.
 
 ## Live Telegram tests
 
@@ -112,10 +124,10 @@ Note that the two suites use different switches: `TDL_LIVE_TEST` for the Rust te
 
 | Job | Runner | What it runs |
 |---|---|---|
-| Lint & Supply-Chain Policy | `ubuntu-24.04` | `cargo fmt --check`, `cargo clippy -D warnings`, `cargo-deny`, `cargo audit`; syntax checks of `scripts/install.sh` (`bash -n`, `sh -n`, `shellcheck`) and `scripts/install.ps1` (PowerShell parser); `stage-npm.py --self-test`; `actionlint` on the workflows |
-| Rust Test | `ubuntu-24.04`, `macos-latest`, `windows-latest` | `cargo test --workspace --locked` |
+| Lint & Supply-Chain Policy | `ubuntu-24.04` | `cargo fmt --check` (workspace + `benches/rust_baseline`), `cargo clippy -D warnings` (workspace, 4 `tdl-cli` feature combinations, and `benches/rust_baseline`), `cargo-deny`, `cargo audit`; syntax checks of `scripts/install.sh` (`bash -n`, `sh -n`, `shellcheck`) and `scripts/install.ps1` (PowerShell parser); `stage-npm.py --self-test`; `actionlint` on the workflows |
+| Rust Test | `ubuntu-24.04`, `macos-latest`, `windows-latest` | `cargo test --workspace --locked` plus all 4 `tdl-cli` feature combinations (`--no-default-features`, `--features tui`, `--features serve`, `--all-features`) |
 | Cross-Check | One job per release target | `cargo check --workspace --all-targets --locked` for `aarch64-apple-darwin`, `x86_64-apple-darwin`, `x86_64-unknown-linux-gnu`, `aarch64-unknown-linux-gnu` and `x86_64-pc-windows-msvc` |
-| E2E Offline Suite | `ubuntu-24.04` | Builds `tdl`, then runs the harness self-tests and tiers 1 to 5. Starts after the lint job passes. |
+| E2E Offline Suite | `ubuntu-24.04` | Builds `tdl` and `tdl-mock-dc`, then runs the 20 harness self-tests and 292 tests in tiers 1 to 5. Starts after the lint job passes. |
 
 ## See also
 

@@ -102,8 +102,10 @@ See [Global options](cli.md#global-options) for limits and defaults.
 ## Export a chat, then download from the export
 
 ```sh
-# 1. Find the chat. -o table is the default output.
-tdl chat ls --filter 'Type == "channel"'
+# 1. Find chat IDs, usernames and forum topic IDs
+tdl chat ls -o table
+# Or filter channel dialogs with jq:
+tdl chat ls --json | jq '.[] | select(.type == "channel")'
 
 # 2. Export the last 500 media messages, including their text
 tdl chat export -c @telegram -T last -i 500 --with-content -o telegram-500.json
@@ -115,10 +117,10 @@ tdl chat export -c @telegram -T id -i 100,460 -o range.json
 # 3. Download from the export, keeping only videos, with dated filenames
 tdl dl -f telegram-500.json -d ./media \
   --include mp4,mkv \
-  --template '{{ .DialogID }}_{{ formatDate .MessageDate "2006-01-02" }}_{{ filenamify .FileName }}'
+  --template '{{ .DialogID }}_{{ .MessageDate }}_{{ filenamify .FileName }}'
 ```
 
-`chat export` only includes messages with media unless you pass `--all`. See [Filtering and templates](filtering-and-templates.md) for `--filter` expressions and `--template` syntax.
+`chat export` only includes messages with media unless you pass `--all`. See [Filtering and templates](filtering-and-templates.md) for filter flags and `--template` syntax.
 
 ## Upload files
 
@@ -143,9 +145,9 @@ tdl up -p ./backups -c -1001234567890 --topic 12 --rm
 # Forward to Saved Messages
 tdl fwd --from https://t.me/telegram/458 --to me
 
-# Copy messages without the "Forwarded from" header and append a line to each caption
-tdl fwd --from export.json --to @archive_channel --mode clone \
-  --edit 'Message.Message + "\n<b>Archived</b>"'
+# Copy messages without the "Forwarded from" header into a forum topic with an HTML caption
+tdl fwd --from export.json --to @archive_channel --topic 12 --mode clone \
+  --edit '<b>Archived</b>'
 
 # Show what would be sent without sending anything
 tdl fwd --from export.json --to me --dry-run --json

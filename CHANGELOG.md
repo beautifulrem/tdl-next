@@ -6,6 +6,19 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+### Changed
+
+- Unified on `tdl-testkit` (`tdl-mock-dc` binary with HTTP/JSON control API) as the sole Mock MTProto server in the repository; `tests/e2e/` drives `tdl-mock-dc` via `tests/e2e/harness/mock_dc_client.py`.
+- Simplified `tdl-core::template` (`TemplateRenderer`) to safe placeholder interpolation (`.DialogID`, `.MessageID`, `.MessageDate`, `.FileName`, `.FileCaption`, `.FileSize`, `.DownloadDate`) with `filenamify`, `lower`, `upper`, and `{{- ... -}}` whitespace trimming; added `--topic <ID>` routing on `tdl forward` alongside `tdl up --topic`.
+- Extracted native `.backup.tdl` / `.backup.tdl.enc` zstd JSON snapshot bundles into `tdl-storage/src/backup.rs` (`tdl backup` / `tdl recover`).
+- Moved shared CJK/ZWJ/bidi text display utilities to `tdl-core::text` (re-exported by `tdl-tui::text`), gated `tdl-cli` `tui` and `serve` capabilities behind Cargo features (`default = ["tui", "serve"]`), and moved `benches/rust_baseline` (`tdl-bench`) into an excluded standalone Cargo workspace (`exclude = ["benches/rust_baseline"]`).
+
+### Removed
+
+- Removed the duplicate Python Mock MTProto server (`tests/e2e/harness/mock_mtproto.py` and `test_mock_mtproto_selftest.py`).
+- Removed the Go `expr` interpreter (`crates/tdl-core/src/expr.rs`, `--filter`, `-` schema introspection, expression evaluation on `--to`/`--edit`/`--caption`) and Go `text/template` VM functions (`formatDate`, `replace`, `snakecase`, `kebabcase`, `camelcase`, `repeat`, `trim`, `substr`) in favor of native CLI filters (`--include`, `--exclude`, `--mime`, `--min-size`, `--max-size`) and literal HTML strings.
+- Removed the legacy Go `bbolt`/`file_kv`/`gotd` `.backup.tdl` importer (`crates/tdl-storage/src/legacy/`) and `tdl migrate` command; `--storage` / `TDL_STORAGE` now supports only `sqlite` (`type=sqlite,path=<PATH>`).
+
 ## [0.1.0] - 2026-11-28
 
 The first stable release. It contains everything from the release candidates below, plus:

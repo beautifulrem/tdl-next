@@ -13,7 +13,7 @@
   </p>
 </div>
 
-**tdl-next**（命令名 `tdl`）让你在终端里收发 Telegram 文件：从消息链接或导出的聊天记录下载媒体、上传文件和相册、转发消息、导出聊天记录。所有传输都走多连接并支持断点续传。它是 [iyear/tdl](https://github.com/iyear/tdl) 的 Rust 完全重写版，保留了原有的命令习惯，并能直接导入旧版数据。
+**tdl-next**（命令名 `tdl`）让你在终端里收发 Telegram 文件：从消息链接或导出的聊天记录下载媒体、上传文件和相册、转发消息、导出聊天记录。所有传输都走多连接并支持断点续传。它是 [iyear/tdl](https://github.com/iyear/tdl) 的 Rust 完全重写版，保留了原有的核心命令习惯并进一步加固了默认安全策略。
 
 ## 特性
 
@@ -21,9 +21,9 @@
 - **随时续传**：进度按分块保存，下载中断后会从停下的地方继续，进程崩溃也不例外。
 - **三种使用方式**：在脚本中使用 `--json` / `--jsonl` 输出和稳定的退出码；在终端里查看行内进度；或用 `tdl tui` 打开全屏界面。
 - **边下边看**：`tdl dl --serve` 在本机启动一个带令牌验证的 HTTP 服务，mpv、VLC 等播放器可以直接拖动播放。
-- **过滤与命名模板**：用 `Media.Size < 500 * 1024 * 1024` 这样的表达式挑选消息，用模板为文件命名。
+- **原生过滤与安全命名模板**：通过 `--include`、`--exclude`、`--mime`、`--min-size`、`--max-size` 筛选媒体，使用 `--topic` 路由话题上传与转发，并用安全占位符模板为文件命名。
 - **默认安全**：会话保存在系统钥匙串或加密保险库中；下载文件不会写出目标目录；自更新会校验 SHA-256。
-- **Go 版用户无缝上手**：沿用 `dl`、`up`、`fwd`、`chat`、`login`、`backup`、`recover` 等命令名，一条命令即可迁移已有会话。
+- **熟悉的核心命令**：沿用 `dl`、`up`、`fwd`、`chat`、`login`、`backup`、`recover` 等命令名，内置原生 zstd 与 `Argon2id`+`ChaCha20-Poly1305` 加密备份恢复（`.backup.tdl` / `.backup.tdl.enc`）。
 
 ## 安装
 
@@ -55,6 +55,8 @@ npm install -g tdl-next
 cargo install --git https://github.com/beautifulrem/tdl-next.git tdl-cli --locked
 ```
 
+> `tdl-cli` 默认启用 `default = ["tui", "serve"]`；如需精简无界面构建，可传入 `--no-default-features`（按需搭配 `--features tui` 或 `--features serve`）。
+
 **Docker**
 
 ```sh
@@ -81,11 +83,11 @@ tdl login -T qr
 tdl dl -u https://t.me/telegram/458 -d ./downloads --group
 ```
 
-导出一个聊天，再下载其中所有小于 500 MiB 的文件，并接着上次的进度继续：
+导出一个聊天，再下载其中所有不超过 500 MiB 的文件，并接着上次的进度继续：
 
 ```sh
 tdl chat export -c @telegram -T last -i 200 -o export.json
-tdl dl -f export.json -d ./downloads --filter 'Media.Size < 500 * 1024 * 1024' --continue
+tdl dl -f export.json -d ./downloads --max-size 524288000 --continue --skip-same
 ```
 
 把一个文件夹以相册形式上传到收藏夹（Saved Messages）：
@@ -135,13 +137,13 @@ tdl fwd --from https://t.me/telegram/458 --to me
 
 ## 从 Go 版 `tdl` 迁移
 
-tdl-next 可以读取现有的 `~/.tdl` 数据和 `.backup.tdl` 备份，一条命令即可导入：
+`tdl-next` 原生采用 SQLite WAL 与系统钥匙串（或 `vault.enc`），不再内置旧版 `bbolt`/`file_kv` 存储或 `tdl migrate` 命令。如需接入现有账号，请直接导入本机 Telegram Desktop 会话或重新登录：
 
 ```sh
-tdl migrate --storage "type=bolt,path=$HOME/.tdl/data" --yes
+tdl login -T desktop   # 或：tdl login -T qr / tdl login -T code
 ```
 
-哪些数据会被迁移见[迁移指南](docs/migration.md)，有意做出的行为差异见[兼容性说明](docs/compatibility.md)。原 Go 版代码保留在 [`Go`](https://github.com/beautifulrem/tdl-next/tree/Go) 分支。
+可使用 `tdl backup` / `tdl recover`（`.backup.tdl` / `.backup.tdl.enc`）进行 `tdl-next` 账号与配置备份恢复。脚本参数对照见[迁移指南](docs/migration.md)，有意做出的行为差异见[兼容性说明](docs/compatibility.md)。原 Go 版代码保留在 [`Go`](https://github.com/beautifulrem/tdl-next/tree/Go) 分支。
 
 ## 文档
 

@@ -4,6 +4,8 @@ This page records how tdl-next's performance is measured, the latest results, an
 
 The results come from two tracks. Track 1 compares tdl-next with the original Go implementation on the same scenarios. Track 2, the R5 matrix, covers larger and more varied workloads that only run against tdl-next. Every scenario runs on the local machine against mock servers over loopback. None of these numbers were measured against real Telegram data centers.
 
+> **Workspace note:** `benches/rust_baseline/` (`tdl-bench`) is maintained as an excluded standalone Cargo workspace (`exclude = ["benches/rust_baseline"]` in root `Cargo.toml`) so default workspace builds do not compile the benchmark harness. `S11_texpr_eval_10000`, `S11b_texpr_eval_env_10000` and hotspot `H9` (`expr.rs`) below are preserved as historical pre-R2 measurements; `run_benchmarks.py` runs 50 active scenarios after `expr.rs` was removed.
+
 ## Contents
 
 - [Environment](#environment)
@@ -30,7 +32,7 @@ All results on this page were recorded on this machine:
 ## Methodology
 
 - Every run starts a fresh subprocess under `/usr/bin/time -l`, with its own temporary `HOME` and `TMPDIR` that are removed afterwards. The runner records wall-clock time (median, p95, standard deviation), CPU time per operation and per GiB, instructions retired, cycles elapsed, physical memory footprint, and peak RSS.
-- Before any timing, the runner calls `tdl-bench --sanity`, which checks SHA-256 digests, HTTP `206` range responses, SQLite and `expr` behavior.
+- Before any timing, the runner calls `tdl-bench --sanity`, which checks SHA-256 digests, HTTP `206` range responses, SQLite WAL, export parsing, template rendering and MTProto loopback behavior.
 - Most scenarios are measured 7 to 9 times after warmup. `R5_1b_ul_1gib`, `R5_1c_dl_4gib` and `R5_6b_fault_flood_wait` are measured 5 times.
 - CLI startup is cross-checked with `hyperfine --warmup 2 --runs 9`, which avoids the roughly 4 to 5 ms that the `/usr/bin/time -l` wrapper adds through `wait4` and `dyld`.
 - For the historical Go runs, Go's default `-benchtime` of `1s` ran fast benchmarks (`S4`, `S10a`, `S10b`, `S11`, `S12`, `S13`, `F4a`–`F4d`) 10,000 to 1,000,000 times, with different GC and RSS behavior, which distorted the comparison. The runner therefore fixed the Go iteration count with `-test.benchtime=<K>x` to match `tdl-bench --iters <K>`, and ran Go and Rust back to back in the same session.
@@ -51,7 +53,8 @@ Steps:
 1. Build the release binaries and run the sanity check:
 
    ```sh
-   cargo build --release --bin tdl --bin tdl-bench
+   cargo build --release --bin tdl
+   cargo build --release --manifest-path benches/rust_baseline/Cargo.toml --target-dir target --bin tdl-bench
    ./target/release/tdl-bench --sanity
    ```
 
@@ -96,7 +99,7 @@ These scenarios compare tdl-next with the Go implementation at commit `77cb441be
 | `S9_sqlite_wal_200ops` | 26.18 | 80.74 | -67.6% | 63.52 | 18.70 | 7.46 MiB/s | 30.000 | 100.000 | 10.41 | 26.00 | -60.0% |
 | `S10a_tmessage_parse_2000` | 3.31 | 6.29 | -47.4% | 3.66 | 0.19 | 604,959 ops/s | 3.200 | 12.800 | 7.88 | 28.23 | -72.1% |
 | `S10b_tmessage_parse_10000` | 17.07 | 35.77 | -52.3% | 19.06 | 1.30 | 585,785 ops/s | 16.500 | 78.500 | 8.00 | 39.69 | -79.8% |
-| `S11_texpr_eval_10000` | 3.81 | 3.76 | +1.3% | 5.29 | 0.77 | 2,627,184 ops/s | 4.000 | 4.300 | 31.30 | 45.56 | -31.3% |
+| `S11_texpr_eval_10000` *(historical pre-R2; `expr.rs` removed)* | 3.81 | 3.76 | +1.3% | 5.29 | 0.77 | 2,627,184 ops/s | 4.000 | 4.300 | 31.30 | 45.56 | -31.3% |
 | `S12_tplfunc_render_1000` | 1.49 | 2.59 | -42.5% | 1.85 | 0.20 | 672,378 ops/s | 1.450 | 2.850 | 9.48 | 26.66 | -64.4% |
 | `S13_chat_export_encode_5000` | 2.46 | 6.09 | -59.6% | 4.27 | 1.04 | 2,032,734 ops/s | 2.100 | 7.200 | 10.66 | 36.17 | -70.5% |
 
@@ -137,7 +140,7 @@ The R5 scenarios run only against tdl-next. They cover transfers from 1 MiB to 4
 |---|---:|---:|---:|---:|---:|---:|---:|---:|---|
 | `S8b_mid_range_16x256kib` | 7 | 24.55 | 25.87 | 1.41 | 162.96 MiB/s | 130.000 | 33.280 | 48.36 | `tdl-serve` 16×256 KiB mid-file closed-end `206` Range GETs |
 | `S9_sqlite_bitmap_200ops` | 7 | 0.40 | 0.50 | 0.06 | 250,993.94 MiB/s | <1.0 | <1.0 | 10.34 | `StorageHandle` 200× `mark_chunk_done` + `flush` + resume |
-| `S11b_texpr_eval_env_10000` | 7 | 1.68 | 1.70 | 0.11 | 5,955,563 ops/s | 1.700 | - | 15.73 | Zero-alloc `ExprEnv` filter across 10,000 `EnvMessage` structs |
+| `S11b_texpr_eval_env_10000` *(historical pre-R2; `expr.rs` removed)* | 7 | 1.68 | 1.70 | 0.11 | 5,955,563 ops/s | 1.700 | - | 15.73 | Zero-alloc `ExprEnv` filter across 10,000 `EnvMessage` structs |
 | `R5_1a_mtproto_1mib` | 7 | 18.65 | 19.45 | 0.59 | 53.63 MiB/s | 12.000 | 12.288 | 19.89 | `MockTelegramCluster` encrypted MTProto 2.0 loopback (`1 MiB`) |
 | `R5_1a_mtproto_16mib` | 7 | 61.10 | 63.36 | 2.72 | 261.86 MiB/s | 130.000 | 8.320 | 42.55 | `MockTelegramCluster` encrypted MTProto 2.0 loopback (`16 MiB`) |
 | `R5_1a_mtproto_64mib` | 7 | 155.85 | 189.20 | 20.91 | 410.66 MiB/s | 440.000 | 7.040 | 93.22 | `MockTelegramCluster` encrypted MTProto 2.0 loopback (`64 MiB`) |
@@ -167,13 +170,13 @@ Each hotspot below was found with `/usr/bin/sample` and `/usr/bin/time -l`, fixe
 
 ### Findings and fixes
 
-#### H9: expressions, chunk bitmaps and export
+#### H9: expressions (historical pre-R2), chunk bitmaps and export
 
-Files: `crates/tdl-core/src/{expr.rs, chunk.rs, export.rs}`.
+Files: `crates/tdl-core/src/{expr.rs [historical pre-R2], chunk.rs, export.rs}`.
 
 Before the fix, `/usr/bin/sample` on `S11` showed 1,184 of 1,208 main-thread samples (98.0%) in `eval_matches -> regex::Regex::new`. Regex patterns were recompiled more than 10,000 times per sweep (2,715.97 ms wall, 2,310 ms CPU). `eval_bool` also built a `BTreeMap<String, ExprValue>` for every message (`S11b`: 2,298 ms), `ChunkBitmap::insert_coalesced` rebuilt its `Vec<ByteRange>` on sequential appends, and `export.rs` allocated a `String` key for every JSON object field.
 
-The fix added `ExprNode::MatchesLiteral`, which compiles a pattern once and caches it in an `Arc<OnceLock<Result<Regex, String>>>`, and a bounded `thread_local!` cache for dynamic patterns. It also added the allocation-free `ExprEnv` trait (`eval_bool_env`, `eval_string_env` and `eval_route_target_env`, with a `resolve_member` fast path), an O(1) fast path for sequential appends in `ChunkBitmap::insert_coalesced`, and enum `FieldKey` Serde visitors in `export.rs`.
+The fix added `ExprNode::MatchesLiteral`, which compiled a pattern once and cached it in an `Arc<OnceLock<Result<Regex, String>>>`, and a bounded `thread_local!` cache for dynamic patterns. It also added the allocation-free `ExprEnv` trait (`eval_bool_env`, `eval_string_env` and `eval_route_target_env`, with a `resolve_member` fast path), an O(1) fast path for sequential appends in `ChunkBitmap::insert_coalesced`, and enum `FieldKey` Serde visitors in `export.rs`.
 
 Afterwards, `Regex::new` dropped from 98.0% of samples to about 0%. `S11` went from 2,715.97 ms to 3.81 ms (-99.9%), `S11b` from 2,298.18 ms to 1.68 ms (-99.9%), and `S13` from 8.85 ms to 2.46 ms (-72.2%).
 
@@ -201,16 +204,16 @@ The fix pools one `Sender<transport::Full, mtp::Encrypted>` per `(dc_id, addr, p
 
 #### H8 and H11: HTTP range reads and TUI rendering
 
-Files: `crates/tdl-engine/src/serve_stream.rs`, `crates/tdl-tui/src/{lib.rs, text.rs}`.
+Files: `crates/tdl-engine/src/serve_stream.rs`, `crates/tdl-core/src/text.rs`, `crates/tdl-tui/src/lib.rs`.
 
-`ServeMediaRangeReader` no longer allocates and copies a 512 KiB `Vec` twice for single-block and single-chunk reads, and skips `cache.lock()` when `cache_cap_bytes == 0`. In `tdl-tui`, each `select!` wakeup drains up to 64 pending `WorkerUpdate` events, and `truncate_to_width` accumulates widths incrementally in O(G) instead of recomputing prefixes in O(G^2). The maximum frame time in `R5_7` went from 3.625 ms to 0.493 ms (-86.4%).
+`ServeMediaRangeReader` no longer allocates and copies a 512 KiB `Vec` twice for single-block and single-chunk reads, and skips `cache.lock()` when `cache_cap_bytes == 0`. In `tdl-tui`, each `select!` wakeup drains up to 64 pending `WorkerUpdate` events, and `truncate_to_width` (now in `tdl-core::text`, re-exported by `tdl-tui::text`) accumulates widths incrementally in O(G) instead of recomputing prefixes in O(G^2). The maximum frame time in `R5_7` went from 3.625 ms to 0.493 ms (-86.4%).
 
 ### Before and after
 
 | Scenario | Before Med (ms) | After Med (ms) | Wall Δ | Before CPU/GiB (or CPU/op) | After CPU/GiB (or CPU/op) | CPU Δ | Before RSS (MiB) | After RSS (MiB) | RSS Δ |
 |---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
-| `S11_texpr_eval_10000` | 2715.97 | 3.81 | -99.9% | 2310.00 ms | 4.00 ms | -99.8% | 32.34 | 31.30 | -3.2% |
-| `S11b_texpr_eval_env_10000` | 2298.18 | 1.68 | -99.9% | 2180.00 ms | 1.70 ms | -99.9% | 17.02 | 15.73 | -7.5% |
+| `S11_texpr_eval_10000` *(historical pre-R2)* | 2715.97 | 3.81 | -99.9% | 2310.00 ms | 4.00 ms | -99.8% | 32.34 | 31.30 | -3.2% |
+| `S11b_texpr_eval_env_10000` *(historical pre-R2)* | 2298.18 | 1.68 | -99.9% | 2180.00 ms | 1.70 ms | -99.9% | 17.02 | 15.73 | -7.5% |
 | `S13_chat_export_encode_5000` | 8.85 | 2.46 | -72.2% | 8.10 ms | 2.10 ms | -74.1% | 10.81 | 10.66 | -1.4% |
 | `R5_1b_ul_1gib` | 151.52 | 55.45 | -63.4% | 0.890 s/GiB | 0.410 s/GiB | -53.9% | 19.44 | 15.89 | -18.2% |
 | `R5_1c_dl_4gib` | 5470.93 | 3056.17 | -44.1% | 1.482 s/GiB | 0.670 s/GiB | -54.8% | 23.97 | 23.53 | -1.8% |
@@ -227,7 +230,7 @@ Files: `crates/tdl-engine/src/serve_stream.rs`, `crates/tdl-tui/src/{lib.rs, tex
 
 The optimization work had two exploratory targets.
 
-The first was a 20% reduction in CPU per GiB on the main data paths and CPU hotspots. It was met on all of the main optimized paths: `R5_1c_dl_4gib` -54.8%, `R5_1b_ul_1gib` -53.9%, `R5_1b_dl_1gib` -39.0%, `R5_6d_fault_cdn_filehash` -47.2%, `R5_3_mixed_sizes` -45.0%, `R5_2b` and `R5_2c` -40.0%, `R5_1a_mtproto_64mib` -33.3%, `S5` -31.8%, `S4` -25.3%, `S7` -20.0%, `S13` -74.1% and `S11` -99.8%. The exception is `tdl-serve` (`S8a` and `S8b`), where CPU per GiB improved by 10.0% and 10.5%. There the cost is dominated by the in-process HTTP client (`reqwest`) and Hyper's HTTP/1.1 framing rather than by `ServeMediaRangeReader`.
+The first was a 20% reduction in CPU per GiB on the main data paths and CPU hotspots. It was met on all of the main optimized paths: `R5_1c_dl_4gib` -54.8%, `R5_1b_ul_1gib` -53.9%, `R5_1b_dl_1gib` -39.0%, `R5_6d_fault_cdn_filehash` -47.2%, `R5_3_mixed_sizes` -45.0%, `R5_2b` and `R5_2c` -40.0%, `R5_1a_mtproto_64mib` -33.3%, `S5` -31.8%, `S4` -25.3%, `S7` -20.0%, `S13` -74.1% and historical pre-R2 `S11` -99.8%. The exception is `tdl-serve` (`S8a` and `S8b`), where CPU per GiB improved by 10.0% and 10.5%. There the cost is dominated by the in-process HTTP client (`reqwest`) and Hyper's HTTP/1.1 framing rather than by `ServeMediaRangeReader`.
 
 The second was 30% lower peak RSS than the Go baseline. It was met in 25 of the 26 Track 1 scenarios, with reductions from 31.3% to 79.8%: `S1`–`S3b` -64.2% to -64.7%, `S6` and `S7` -50.1% and -50.9%, `S8b` -32.3%, `S9` -60.0%, `S10a` and `S10b` -72.1% and -79.8%, `S13` -70.5%, and `F1`–`F4d` -40.3% to -63.9%. The one miss is `S8a_serve_http_full_16mib` (83.55 MiB against Go's 55.70 MiB, +50.0%). It comes from the default 16 MiB chunk cache in `ServeMediaRangeReader` plus buffering of `reqwest::Response::bytes()` in the single-process harness. When streaming 4 GiB (`R5_1c_dl_4gib`), Rust sustains 1,340.24 MiB/s at 23.53 MiB peak RSS.
 

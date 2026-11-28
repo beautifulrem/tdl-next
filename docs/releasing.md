@@ -41,7 +41,7 @@ npm install -g tdl-next@next   # newest pre-release
 
 ## Cutting a release
 
-1. Bump the version in `Cargo.toml`: `version` under `[workspace.package]`, and the `version` of each internal crate under `[workspace.dependencies]` (`tdl-core`, `tdl-protocol`, `tdl-storage`, `tdl-engine`, `tdl-serve`, `tdl-tui`, `tdl-testkit`).
+1. Bump the version in `Cargo.toml`: `version` under `[workspace.package]`, and the `version` of each internal crate under `[workspace.dependencies]` (`tdl-core`, `tdl-protocol`, `tdl-storage`, `tdl-engine`, `tdl-serve`, `tdl-tui`, `tdl-testkit`), plus `benches/rust_baseline/Cargo.toml` when updating benchmark crate versions.
 2. Update `Cargo.lock`:
 
    ```sh
@@ -53,7 +53,13 @@ npm install -g tdl-next@next   # newest pre-release
 
    ```sh
    cargo fmt --all -- --check
+   cargo fmt --manifest-path benches/rust_baseline/Cargo.toml -- --check
    cargo clippy --workspace --all-targets -- -D warnings
+   cargo clippy -p tdl-cli --no-default-features --all-targets -- -D warnings
+   cargo clippy -p tdl-cli --no-default-features --features tui --all-targets -- -D warnings
+   cargo clippy -p tdl-cli --no-default-features --features serve --all-targets -- -D warnings
+   cargo clippy -p tdl-cli --all-features --all-targets -- -D warnings
+   cargo clippy --manifest-path benches/rust_baseline/Cargo.toml --locked --target-dir target --all-targets -- -D warnings
    cargo test --workspace --locked
    python3 scripts/stage-npm.py --self-test
    ```

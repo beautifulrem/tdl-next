@@ -11,11 +11,11 @@ This is the documentation for tdl-next, a Telegram transfer CLI written in Rust 
 
 - [CLI reference](cli.md): every command, flag, environment variable, exit code and JSON output format.
 - [TUI guide](tui.md): the fullscreen terminal interface, its views and key bindings.
-- [Filtering and templates](filtering-and-templates.md): write `--filter` and routing expressions and customize output filenames.
+- [Filtering and templates](filtering-and-templates.md): filter media with native CLI flags, route topics, format HTML captions and customize output filenames.
 
 ## Coming from Go tdl
 
-- [Migration guide](migration.md): move sessions, backups and scripts from `iyear/tdl` to tdl-next.
+- [Migration guide](migration.md): transition accounts, backups and scripts from `iyear/tdl` to tdl-next.
 - [Compatibility](compatibility.md): what behaves the same as Go tdl, what changed on purpose, and which Go bugs are fixed.
 
 ## Internals

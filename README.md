@@ -13,7 +13,7 @@
   </p>
 </div>
 
-**tdl-next** (command: `tdl`) moves files in and out of Telegram from your terminal. It downloads media from links or exported chats, uploads files and albums, forwards messages, and exports chat history, all with resumable transfers over multiple connections. It is a ground-up Rust rewrite of [iyear/tdl](https://github.com/iyear/tdl) that keeps its familiar commands and can import its data.
+**tdl-next** (command: `tdl`) moves files in and out of Telegram from your terminal. It downloads media from links or exported chats, uploads files and albums, forwards messages, and exports chat history, all with resumable transfers over multiple connections. It is a ground-up Rust rewrite of [iyear/tdl](https://github.com/iyear/tdl) that keeps its familiar commands and hardens its defaults.
 
 ## Features
 
@@ -21,9 +21,9 @@
 - **Resume anywhere.** Progress is saved chunk by chunk, so an interrupted download continues where it stopped, even after a crash.
 - **Three ways to work.** Use it in scripts with `--json` / `--jsonl` output and stable exit codes, follow progress inline, or open the full-screen terminal UI with `tdl tui`.
 - **Stream before downloading.** `tdl dl --serve` exposes media over a local, token-protected HTTP server that players such as mpv and VLC can seek through.
-- **Filters and naming templates.** Pick messages with expressions like `Media.Size < 500 * 1024 * 1024` and name files with templates.
+- **Native filters and safe templates.** Filter media with `--include`, `--exclude`, `--mime`, `--min-size` and `--max-size`, route uploads and forwards to forum `--topic`s, and name files with safe placeholder templates.
 - **Safe by default.** Sessions are stored in the OS keychain or an encrypted vault, downloads cannot escape their target directory, and updates are checksum-verified.
-- **Familiar to Go `tdl` users.** Same command names (`dl`, `up`, `fwd`, `chat`, `login`, `backup`, `recover`), and one command to migrate existing sessions.
+- **Familiar commands.** Keeps `dl`, `up`, `fwd`, `chat`, `login`, `backup` and `recover`, with native zstd and `Argon2id`+`ChaCha20-Poly1305` encrypted backups (`.backup.tdl` / `.backup.tdl.enc`).
 
 ## Installation
 
@@ -55,6 +55,8 @@ This installs a prebuilt binary for macOS (arm64, x64), Linux (x64, arm64; glibc
 cargo install --git https://github.com/beautifulrem/tdl-next.git tdl-cli --locked
 ```
 
+> `tdl-cli` enables `default = ["tui", "serve"]`. Pass `--no-default-features` (and optionally `--features tui` or `--features serve`) for minimal headless builds.
+
 **Docker**
 
 ```sh
@@ -81,11 +83,11 @@ Download media from message links into `./downloads`:
 tdl dl -u https://t.me/telegram/458 -d ./downloads --group
 ```
 
-Export a chat, then download everything in it smaller than 500 MiB, resuming any earlier run:
+Export a chat, then download everything in it up to 500 MiB, resuming any earlier run:
 
 ```sh
 tdl chat export -c @telegram -T last -i 200 -o export.json
-tdl dl -f export.json -d ./downloads --filter 'Media.Size < 500 * 1024 * 1024' --continue
+tdl dl -f export.json -d ./downloads --max-size 524288000 --continue --skip-same
 ```
 
 Upload a folder to Saved Messages as albums:
@@ -135,13 +137,13 @@ A 4 GiB download streams at about 1,340 MiB/s with a peak memory use of 23.5 MiB
 
 ## Coming from Go `tdl`
 
-tdl-next reads your existing `~/.tdl` data and `.backup.tdl` archives. Import them in one step:
+`tdl-next` uses SQLite WAL and the OS keychain (or `vault.enc`) natively without legacy Go `bbolt`/`file_kv` stores or `tdl migrate`. To onboard an existing account, import your local Telegram Desktop session or sign in directly:
 
 ```sh
-tdl migrate --storage "type=bolt,path=$HOME/.tdl/data" --yes
+tdl login -T desktop   # or: tdl login -T qr / tdl login -T code
 ```
 
-The [migration guide](docs/migration.md) explains what carries over, and the [compatibility notes](docs/compatibility.md) list the intentional differences. The original Go code is preserved on the [`Go`](https://github.com/beautifulrem/tdl-next/tree/Go) branch.
+Use `tdl backup` and `tdl recover` (`.backup.tdl` / `.backup.tdl.enc`) for portable `tdl-next` snapshots. The [migration guide](docs/migration.md) covers transitioning scripts and flags, and the [compatibility notes](docs/compatibility.md) list the intentional differences. The original Go code is preserved on the [`Go`](https://github.com/beautifulrem/tdl-next/tree/Go) branch.
 
 ## Documentation
 

@@ -29,16 +29,16 @@ cargo build --locked --bin tdl
 
 ```text
 crates/
-  tdl-core/       Domain types, safe paths, filter expressions and naming templates
+  tdl-core/       Domain types, SafePath, filename templates, CJK/ZWJ/bidi text utils, tdata reader
   tdl-protocol/   MTProto client, media connection pool, CDN downloads, proxies, NTP
-  tdl-storage/    SQLite (WAL) state, secret store, import of Go tdl data
+  tdl-storage/    SQLite (WAL) state, secret store, native .backup.tdl/.backup.tdl.enc backups
   tdl-engine/     Transfer engine and application services, with no UI dependencies
   tdl-serve/      Local HTTP range server used by `tdl dl --serve`
-  tdl-tui/        Full-screen terminal UI
-  tdl-cli/        The `tdl` binary: argument parsing, output formats, inline progress
-  tdl-testkit/    Local mock Telegram servers and other test fixtures
-benches/rust_baseline/   Benchmark suite (`tdl-bench`)
-tests/e2e/               End-to-end tests that run the real binary (pytest)
+  tdl-tui/        Full-screen terminal UI (shares `tdl-core::text` width utilities)
+  tdl-cli/        The `tdl` binary: argument parsing, output formats, inline progress, optional `tui`/`serve` features
+  tdl-testkit/    `tdl-mock-dc` binary (sole Mock MTProto server) and local proxy/NTP/update mocks
+benches/rust_baseline/   Standalone Cargo workspace (`tdl-bench`, excluded from root workspace)
+tests/e2e/               End-to-end tests that run `tdl` against `tdl-mock-dc` (316 pytest tests)
 npm/                     npm launcher package
 scripts/                 Install scripts and release helpers
 docs/                    User and design documentation
@@ -59,30 +59,40 @@ docs/                    User and design documentation
 CI runs all of these on Linux, macOS and Windows. Running them locally first saves a round trip.
 
 ```sh
-# Formatting and lints
+# Formatting and lints (workspace, CLI feature matrix, standalone benchmark workspace)
 cargo fmt --all -- --check
+cargo fmt --manifest-path benches/rust_baseline/Cargo.toml -- --check
 cargo clippy --workspace --all-targets -- -D warnings
+cargo clippy -p tdl-cli --no-default-features --all-targets -- -D warnings
+cargo clippy -p tdl-cli --no-default-features --features tui --all-targets -- -D warnings
+cargo clippy -p tdl-cli --no-default-features --features serve --all-targets -- -D warnings
+cargo clippy -p tdl-cli --all-features --all-targets -- -D warnings
+cargo clippy --manifest-path benches/rust_baseline/Cargo.toml --locked --target-dir target --all-targets -- -D warnings
 
-# Rust tests
+# Rust tests (workspace and CLI feature matrix)
 cargo test --workspace --locked
+cargo test -p tdl-cli --no-default-features --locked
+cargo test -p tdl-cli --no-default-features --features tui --locked
+cargo test -p tdl-cli --no-default-features --features serve --locked
+cargo test -p tdl-cli --all-features --locked
 
 # Licenses and security advisories
 cargo deny check
 cargo audit
 ```
 
-The end-to-end tests run the debug binary against local mock servers and never contact Telegram:
+The end-to-end tests run the debug binary against `tdl-mock-dc` and local mock servers and never contact Telegram:
 
 ```sh
-cargo build --locked --bin tdl
+cargo build --locked --bin tdl --bin tdl-mock-dc
 ./tests/e2e/run_e2e.sh -m selftest -v
-TDL_BIN="$PWD/target/debug/tdl" ./tests/e2e/run_e2e.sh -m "not live_telegram and not selftest" -v
+TDL_BIN="$PWD/target/debug/tdl" TDL_MOCK_DC_BIN="$PWD/target/debug/tdl-mock-dc" ./tests/e2e/run_e2e.sh -m "not live_telegram and not selftest" -v
 ```
 
-If you change transfer, storage, filter or template code, also run the benchmark sanity check:
+If you change transfer, storage or template code, also run the benchmark sanity check:
 
 ```sh
-cargo run --release -p tdl-bench -- --sanity
+cargo run --release --manifest-path benches/rust_baseline/Cargo.toml --target-dir target -- --sanity
 ```
 
 [docs/testing.md](docs/testing.md) describes the test suites in more detail, including the opt-in tests against a real Telegram account.

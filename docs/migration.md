@@ -1,6 +1,6 @@
 # Migration guide
 
-This guide is for people moving from Go tdl ([`iyear/tdl`](https://github.com/iyear/tdl)) to tdl-next. It covers importing sessions and backups, and the changes you may need to make to scripts.
+This guide is for people moving from Go tdl ([`iyear/tdl`](https://github.com/iyear/tdl)) to tdl-next. It covers onboarding accounts, native backups, and the changes you may need to make to scripts.
 
 The Go code that tdl-next replaces is kept, unchanged, on the [`Go`](https://github.com/beautifulrem/tdl-next/tree/Go) branch (commit `77cb441be6`).
 
@@ -13,53 +13,27 @@ tdl-next splits that data in two:
 - Non-secret metadata (namespaces, transfer state, history) goes into a SQLite database in the data directory (`$TDL_DATA_DIR`, default `~/.tdl`).
 - Auth keys and other secrets go into the OS keychain. Where no keychain is available, they go into an encrypted vault file, `vault.enc`. See [Headless servers and containers](#headless-servers-and-containers).
 
-tdl-next only reads the Go files. It never modifies or deletes them.
+## Onboard existing accounts
 
-## Import your sessions
-
-### Automatic import
-
-The first time tdl-next starts, it looks in the data directory for Go data:
-
-- a bbolt directory at `$TDL_DATA_DIR/data/`
-- a `data.kv` file at `$TDL_DATA_DIR/data.kv`
-
-If it finds either one and tdl-next has no accounts yet, it imports every namespace it finds. Once an import has happened, or once tdl-next has accounts of its own, this check no longer runs.
-
-The JSON file store is not picked up automatically. Use `tdl migrate` for it.
-
-### Explicit import with `tdl migrate`
-
-Use `tdl migrate` to import from a non-default location, or from a JSON file store. Pass the source with the global `--storage` flag:
+`tdl-next` does not embed legacy Go `bbolt`/`file_kv` importers, `tdl migrate`, or `gotd` binary `.backup.tdl` translation. Sign in cleanly using Telegram Desktop `tdata`, QR login, or phone login code:
 
 ```sh
-# Auto-detect Go data in the data directory (asks for confirmation)
-tdl migrate
+# Import an existing local Telegram Desktop session (read-only)
+tdl login -T desktop
 
-# Import a bbolt directory without prompting
-tdl --storage "type=bolt,path=$HOME/.tdl/data" migrate --yes
+# Or authenticate via QR code or phone login code
+tdl login -T qr
+tdl login -T code
 
-# Import a JSON file store
-tdl --storage "type=file,path=/path/to/store.json" migrate --yes
-
-# Print a machine-readable report
-tdl migrate --yes --json
+# Manage isolated namespaces with -n / --ns
+tdl -n work login -T qr
 ```
 
-Things to know:
+## Native backups and recovery
 
-- `tdl migrate` can overwrite namespaces that already exist in tdl-next, so it asks for confirmation unless you pass `-y`/`--yes`.
-- `--to` is accepted for compatibility with Go tdl, but the only valid target is `sqlite`.
-- `--storage` does not expand `~`. Use `$HOME` or an absolute path.
-
-## Restore and create backups
-
-`tdl recover` reads Go `.backup.tdl` archives (zstd) directly. `tdl backup` writes the same format, and can also write an encrypted archive (`.backup.tdl.enc`, Argon2id plus ChaCha20-Poly1305).
+`tdl backup` and `tdl recover` read and write native zstd JSON snapshot bundles (`.backup.tdl`), with optional `Argon2id` + `ChaCha20-Poly1305` authenticated encryption (`.backup.tdl.enc`):
 
 ```sh
-# Import a Go backup
-tdl recover -f 2026-backup.tdl
-
 # Create an encrypted backup (prompts for a passphrase)
 tdl backup --encrypt -d accounts.backup.tdl.enc
 
@@ -72,14 +46,18 @@ Without `-d`, `tdl backup` names the file after the current time, for example `Y
 
 ## Update scripts
 
-Most commands, flags and `TDL_*` variables work as before. Check these:
+Check these differences when moving existing scripts from Go `tdl` to `tdl-next`:
 
-| What | In tdl-next |
-|---|---|
-| `TDL_STORAGE` | Uses the same syntax as `--storage`: `sqlite` or `type=<kind>,path=<path>`. |
-| `-s`, `--size` (`TDL_SIZE`) | Default and maximum are `524288` (512 KiB). Larger values are rejected. See [ADR 0001](adr/0001-protocol-backend.md) for why. |
-| `login --code` | Still accepted as a hidden alias. The documented form is `tdl login -T code`. |
-| Shell completions | Generate with `tdl completion bash\|zsh\|fish\|powershell\|elvish`. |
+| Item | Legacy Go `tdl` | `tdl-next` |
+|---|---|---|
+| `TDL_STORAGE` | `bbolt` / `file` KV specs or JSON | `sqlite` or `type=sqlite,path=<PATH>` (matching `--storage`) |
+| `-s`, `--size` (`TDL_SIZE`) | Up to `1048576` (1 MiB) | Default and max `524288` (512 KiB) for downloads ([ADR 0001](adr/0001-protocol-backend.md)) |
+| `login -T code` | `--code` or `-T code` | `-T code` (`--code` still accepted as a hidden alias) |
+| Shell completions | Hidden flags | `tdl completion bash\|zsh\|fish\|powershell\|elvish` |
+| Download filtering | `--filter <EXPR>` (`expr`) | Native `--include`, `--exclude`, `--mime`, `--min-size`, `--max-size` |
+| Upload destination & captions | `up --to <EXPR>`, `--caption <EXPR>` | `up -c/--chat <PEER> [--topic <ID>] [--caption <HTML>]` |
+| Forward destination & captions | `fwd --to <EXPR>`, `--edit <EXPR>` | `fwd --to <PEER> [--topic <ID>] [--edit <HTML>]` |
+| Output `--template` | Full Go `text/template` + `tplfunc` | Safe placeholders (`.DialogID`, `.MessageID`, `.MessageDate`, `.FileName`, `.FileCaption`, `.FileSize`, `.DownloadDate`) + `filenamify`/`lower`/`upper` |
 
 The full list of differences is in [Compatibility](compatibility.md).
 

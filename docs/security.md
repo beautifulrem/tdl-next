@@ -36,17 +36,17 @@ The vault directory is created as `0700` and the files as `0600`. Before reading
 
 ## Files written to disk
 
-Code: `crates/tdl-core/src/path.rs` (`SafePath`), `crates/tdl-engine/src/disk.rs`.
+Code: `crates/tdl-core/src/path.rs` (`SafePath`), `crates/tdl-core/src/text.rs`, `crates/tdl-engine/src/disk.rs`.
 
 Every output path, including paths rendered from `--template` and the `.part` files used while downloading, goes through `SafePath::resolve_contained(base_dir, relative_path)`. It:
 
 1. canonicalizes `base_dir` and checks that every component of the result stays inside it;
-2. rejects `..`, absolute paths, Windows drive prefixes (`C:\`), UNC paths (`\\server\share`), backslash tricks, NUL or control characters, Windows reserved device names (`CON`, `PRN`, `AUX`, `NUL`, `COM1` to `COM9`, `LPT1` to `LPT9`), and segments with trailing dots or spaces;
+2. rejects `..`, absolute paths, Windows drive prefixes (`C:\`), UNC paths (`\\server\share`), backslash tricks, NUL or control characters, Unicode bidirectional override/isolate characters (`U+061C`, `U+200E`, `U+200F`, `U+202A`–`U+202E`, `U+2066`–`U+2069`), Windows reserved device names (`CON`, `PRN`, `AUX`, `NUL`, `COM1` to `COM9`, `LPT1` to `LPT9`), and segments with trailing dots or spaces;
 3. rejects symlinks, including dangling ones, anywhere under `base_dir`.
 
 `SafePath::create_parent_dirs_checked` then creates missing parent directories one at a time, checking each for a symlink swap.
 
-Where a filename is built directly from Telegram data (for example in `forward --mode clone` and TUI downloads), it is first cleaned with `sanitize_filename_component`, which replaces characters that are illegal on Windows, trims trailing dots and spaces, and prefixes reserved device names with `_` (so `CON.txt` becomes `_CON.txt`).
+Where a filename is built directly from Telegram data (for example in `forward --mode clone`, `filenamify`, and TUI downloads), it is first cleaned with `sanitize_filename_component`, which strips Unicode bidi controls, replaces characters that are illegal on Windows, trims trailing dots and spaces, and prefixes reserved device names with `_` (so `CON.txt` becomes `_CON.txt`).
 
 Downloads are written to a `.part` file. A new `.part` file is created with `O_CREAT | O_EXCL`, so an existing file or symlink at that path is never followed. A resumed download reopens its `.part` file only after checking that it is a regular file and not a symlink. Before the final rename, the path is checked again (`reverify`) to catch symlinks swapped in during the download. The file is then synced and atomically renamed into place.
 
@@ -104,10 +104,10 @@ Telegram can redirect file downloads to CDN servers. tdl-next treats CDN servers
 
 ## Backups
 
-Code: `crates/tdl-storage/src/legacy/`.
+Code: `crates/tdl-storage/src/backup.rs`.
 
-- `tdl recover` caps decompressed archive size at 64 MiB (`MAX_BACKUP_UNCOMPRESSED_BYTES`) so a crafted archive cannot exhaust memory.
-- `tdl backup` writes archives atomically with mode `0600`. With `--encrypt` or `--passphrase`, the archive is encrypted with ChaCha20-Poly1305 under an Argon2id-derived key (`.backup.tdl.enc`).
+- `tdl recover` caps decompressed archive size at 64 MiB (`MAX_BACKUP_UNCOMPRESSED_BYTES`) so a crafted archive cannot exhaust memory, and rolls back `SecretStore` changes if SQLite import fails.
+- `tdl backup` writes native zstd JSON snapshot archives atomically with mode `0600`. With `--encrypt` or `--passphrase`, the archive is encrypted with ChaCha20-Poly1305 under an Argon2id-derived key (`.backup.tdl.enc`).
 
 ## Extensions
 

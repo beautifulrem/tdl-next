@@ -122,6 +122,8 @@ cargo build --release --locked --bin tdl
 ./target/release/tdl version
 ```
 
+`tdl-cli` enables `default = ["tui", "serve"]`. Pass `--no-default-features` (and optionally `--features tui` or `--features serve`) to build a minimal headless binary without the fullscreen TUI and/or HTTP Range server.
+
 ## Docker
 
 Images for `linux/amd64` and `linux/arm64` are published to `ghcr.io/beautifulrem/tdl-next`. Every release is tagged with its version (for example `:v0.1.0`), and `:latest` points at the newest stable release.
