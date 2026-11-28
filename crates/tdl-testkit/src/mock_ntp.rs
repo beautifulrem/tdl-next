@@ -1,3 +1,4 @@
+use std::io;
 use std::net::SocketAddr;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicI64, AtomicUsize, Ordering};
@@ -20,8 +21,15 @@ pub struct MockNtpServer {
 impl MockNtpServer {
     /// Starts a local SNTP server with initial clock skew `skew_ms` (`server_time - local_time`).
     pub async fn start(skew_ms: i64) -> Self {
-        let sock = UdpSocket::bind("127.0.0.1:0").await.expect("bind mock ntp");
-        let addr = sock.local_addr().expect("mock ntp local_addr");
+        Self::start_on("127.0.0.1:0", skew_ms)
+            .await
+            .expect("bind mock ntp")
+    }
+
+    /// Starts a local SNTP server bound to `bind_addr` with initial clock skew `skew_ms`.
+    pub async fn start_on(bind_addr: &str, skew_ms: i64) -> io::Result<Self> {
+        let sock = UdpSocket::bind(bind_addr).await?;
+        let addr = sock.local_addr()?;
         let skew = Arc::new(AtomicI64::new(skew_ms));
         let requests = Arc::new(AtomicUsize::new(0));
 
@@ -36,7 +44,11 @@ impl MockNtpServer {
                 req_clone.fetch_add(1, Ordering::AcqRel);
 
                 let client_vn = (buf[0] >> 3) & 0x07;
-                let vn = if client_vn == 0 { 4 } else { client_vn };
+                let vn = if matches!(client_vn, 3 | 4) {
+                    client_vn
+                } else {
+                    4
+                };
 
                 let now_ms = SystemTime::now()
                     .duration_since(UNIX_EPOCH)
@@ -53,8 +65,14 @@ impl MockNtpServer {
                 // LI = 0, VN = req_vn, Mode = 4 (server)
                 reply[0] = (vn << 3) | 4;
                 reply[1] = 1; // Stratum 1
-                reply[2] = buf[2]; // Poll
+                reply[2] = if buf[2] == 0 { 4 } else { buf[2] }; // Poll
                 reply[3] = (-20i8) as u8; // Precision
+                reply[4..8].copy_from_slice(&1u32.to_be_bytes());
+                reply[8..12].copy_from_slice(&1u32.to_be_bytes());
+                reply[12..16].copy_from_slice(b"LOCL");
+                // Reference timestamp
+                reply[16..20].copy_from_slice(&ntp_secs.to_be_bytes());
+                reply[20..24].copy_from_slice(&ntp_frac.to_be_bytes());
                 // Origin timestamp = client transmit timestamp [40..48]
                 reply[24..32].copy_from_slice(&buf[40..48]);
                 // Receive & Transmit timestamps
@@ -67,12 +85,12 @@ impl MockNtpServer {
             }
         });
 
-        Self {
+        Ok(Self {
             addr,
             skew_ms: skew,
             requests,
             task,
-        }
+        })
     }
 
     pub fn addr(&self) -> SocketAddr {

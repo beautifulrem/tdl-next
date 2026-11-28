@@ -1,5 +1,5 @@
 use std::collections::HashMap;
-use std::io::Write;
+use std::io::{self, Write};
 use std::net::SocketAddr;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -14,17 +14,17 @@ use hyper::body::{Bytes, Incoming};
 use hyper::server::conn::http1;
 use hyper::service::service_fn;
 use hyper_util::rt::TokioIo;
-use rcgen::{CertifiedKey, generate_simple_self_signed};
 use ring::rand::SystemRandom;
 use ring::signature::{Ed25519KeyPair, KeyPair};
-use rustls_pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
 use sha2::{Digest as _, Sha256};
 use tokio::net::TcpListener;
-use tokio::sync::Mutex;
+use tokio::sync::{Mutex, watch};
 use tokio::task::JoinHandle;
 use tokio_rustls::TlsAcceptor;
 use zip::CompressionMethod;
 use zip::write::{SimpleFileOptions, ZipWriter};
+
+use crate::mock_proxy::generate_ca_and_server_cert;
 
 const ED25519_SPKI_PREFIX: &[u8] = &[
     0x30, 0x2a, 0x30, 0x05, 0x06, 0x03, 0x2b, 0x65, 0x70, 0x03, 0x21, 0x00,
@@ -78,6 +78,7 @@ pub struct MockUpdateServer {
     tls: bool,
     ca_cert_pem: Option<Vec<u8>>,
     state: Arc<MockUpdateState>,
+    shutdown_tx: watch::Sender<bool>,
     task: JoinHandle<()>,
 }
 
@@ -93,10 +94,15 @@ impl std::fmt::Debug for MockUpdateServer {
 impl MockUpdateServer {
     /// Starts a mock update server on `127.0.0.1:0` (`http` if `tls == false`, `https` if `tls == true`).
     pub async fn start(tls: bool) -> Self {
-        let listener = TcpListener::bind("127.0.0.1:0")
+        Self::start_on("127.0.0.1:0", tls)
             .await
-            .expect("bind mock update");
-        let addr = listener.local_addr().expect("mock update addr");
+            .expect("bind mock update")
+    }
+
+    /// Starts a mock update server bound to `bind_addr`.
+    pub async fn start_on(bind_addr: &str, tls: bool) -> io::Result<Self> {
+        let listener = TcpListener::bind(bind_addr).await?;
+        let addr = listener.local_addr()?;
 
         let rng = SystemRandom::new();
         let pkcs8 = Ed25519KeyPair::generate_pkcs8(&rng).expect("ed25519 pkcs8");
@@ -105,30 +111,18 @@ impl MockUpdateServer {
         pub_key_bytes.copy_from_slice(key_pair.public_key().as_ref());
 
         let (acceptor, ca_cert_pem) = if tls {
-            let CertifiedKey { cert, signing_key } =
-                generate_simple_self_signed(vec!["localhost".to_string(), "127.0.0.1".to_string()])
-                    .expect("rcgen cert");
-            let b64 = STANDARD.encode(cert.der().as_ref());
-            let mut pem = String::from("-----BEGIN CERTIFICATE-----\n");
-            for chunk in b64.as_bytes().chunks(64) {
-                pem.push_str(std::str::from_utf8(chunk).unwrap_or_default());
-                pem.push('\n');
-            }
-            pem.push_str("-----END CERTIFICATE-----\n");
-            let cert_der = CertificateDer::from(cert.der().to_vec());
-            let key_der =
-                PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(signing_key.serialize_der()));
+            let (pem_bytes, cert_chain, key_der) = generate_ca_and_server_cert();
             let server_cfg = rustls::ServerConfig::builder_with_provider(Arc::new(
                 rustls::crypto::ring::default_provider(),
             ))
             .with_safe_default_protocol_versions()
             .expect("tls versions")
             .with_no_client_auth()
-            .with_single_cert(vec![cert_der], key_der)
+            .with_single_cert(cert_chain, key_der)
             .expect("server cert");
             (
                 Some(TlsAcceptor::from(Arc::new(server_cfg))),
-                Some(pem.into_bytes()),
+                Some(pem_bytes),
             )
         } else {
             (None, None)
@@ -147,38 +141,53 @@ impl MockUpdateServer {
             pub_key_bytes,
         });
 
+        let (shutdown_tx, shutdown_rx) = watch::channel(false);
         let state_clone = Arc::clone(&state);
         let task = tokio::spawn(async move {
-            while let Ok((stream, _)) = listener.accept().await {
-                let st = Arc::clone(&state_clone);
-                let acc = acceptor.clone();
-                tokio::spawn(async move {
-                    let svc = service_fn(move |req: Request<Incoming>| {
-                        let st_inner = Arc::clone(&st);
-                        async move {
-                            Ok::<_, std::convert::Infallible>(handle_http(req, st_inner).await)
-                        }
-                    });
-                    if let Some(tls_acc) = acc {
-                        if let Ok(tls_stream) = tls_acc.accept(stream).await {
-                            let io = TokioIo::new(tls_stream);
-                            let _ = http1::Builder::new().serve_connection(io, svc).await;
-                        }
-                    } else {
-                        let io = TokioIo::new(stream);
-                        let _ = http1::Builder::new().serve_connection(io, svc).await;
+            let mut rx_accept = shutdown_rx.clone();
+            loop {
+                tokio::select! {
+                    _ = rx_accept.changed() => break,
+                    res = listener.accept() => {
+                        let Ok((stream, _)) = res else { break };
+                        let st = Arc::clone(&state_clone);
+                        let acc = acceptor.clone();
+                        let mut rx_conn = shutdown_rx.clone();
+                        tokio::spawn(async move {
+                            let svc = service_fn(move |req: Request<Incoming>| {
+                                let st_inner = Arc::clone(&st);
+                                async move {
+                                    Ok::<_, std::convert::Infallible>(handle_http(req, st_inner).await)
+                                }
+                            });
+                            tokio::select! {
+                                _ = rx_conn.changed() => {}
+                                _ = async {
+                                    if let Some(tls_acc) = acc {
+                                        if let Ok(tls_stream) = tls_acc.accept(stream).await {
+                                            let io = TokioIo::new(tls_stream);
+                                            let _ = http1::Builder::new().serve_connection(io, svc).await;
+                                        }
+                                    } else {
+                                        let io = TokioIo::new(stream);
+                                        let _ = http1::Builder::new().serve_connection(io, svc).await;
+                                    }
+                                } => {}
+                            }
+                        });
                     }
-                });
+                }
             }
         });
 
-        Self {
+        Ok(Self {
             addr,
             tls,
             ca_cert_pem,
             state,
+            shutdown_tx,
             task,
-        }
+        })
     }
 
     pub fn addr(&self) -> SocketAddr {
@@ -233,7 +242,21 @@ impl MockUpdateServer {
 
 impl Drop for MockUpdateServer {
     fn drop(&mut self) {
+        let _ = self.shutdown_tx.send(true);
         self.task.abort();
+    }
+}
+
+fn build_single_asset(
+    asset_name: &str,
+    bin_name: &str,
+    payload: &[u8],
+    faults: &MockUpdateFaults,
+) -> Vec<u8> {
+    if asset_name.ends_with(".zip") {
+        build_zip_archive(bin_name, payload, faults)
+    } else {
+        build_targz_archive(bin_name, payload, faults)
     }
 }
 
@@ -276,39 +299,58 @@ async fn handle_http(req: Request<Incoming>, state: Arc<MockUpdateState>) -> Res
     }
 
     if let Some(filename) = path.strip_prefix("/downloads/") {
-        let mut archives: HashMap<&'static str, Vec<u8>> = HashMap::new();
-        for &(asset_name, bin_name) in SUPPORTED_ASSETS {
-            let bytes = if asset_name.ends_with(".zip") {
-                build_zip_archive(bin_name, &payload, &faults)
-            } else {
-                build_targz_archive(bin_name, &payload, &faults)
-            };
-            archives.insert(asset_name, bytes);
-        }
-
-        let mut checksums_txt = String::new();
-        for &(asset_name, _) in SUPPORTED_ASSETS {
-            if let Some(bytes) = archives.get(asset_name) {
-                let mut digest = encode_hex(&Sha256::digest(bytes));
-                if faults.tamper_checksum {
-                    digest = "0".repeat(64);
-                }
-                checksums_txt.push_str(&format!("{digest}  {asset_name}\n"));
+        if let Some(&(_, bin_name)) = SUPPORTED_ASSETS.iter().find(|&&(n, _)| n == filename) {
+            let mut bytes = build_single_asset(filename, bin_name, &payload, &faults);
+            if faults.tamper_archive && !bytes.is_empty() {
+                let last = bytes.len() - 1;
+                bytes[last] ^= 0xff;
             }
-        }
-
-        if filename == "tdl_checksums.txt" {
             return Response::builder()
                 .status(StatusCode::OK)
-                .header(http::header::CONTENT_TYPE, "text/plain")
-                .body(Full::new(Bytes::from(checksums_txt)))
+                .header(http::header::CONTENT_TYPE, "application/octet-stream")
+                .body(Full::new(Bytes::from(bytes)))
                 .unwrap_or_else(|_| text_resp(StatusCode::INTERNAL_SERVER_ERROR, "resp failed"));
         }
 
-        if filename == "tdl_checksums.txt.sig" || filename == "tdl_checksums.txt.asc" {
-            if faults.omit_signature_asset {
+        if matches!(
+            filename,
+            "tdl_checksums.txt" | "tdl_checksums.txt.sig" | "tdl_checksums.txt.asc"
+        ) {
+            if filename != "tdl_checksums.txt"
+                && (!faults.include_signature || faults.omit_signature_asset)
+            {
                 return text_resp(StatusCode::NOT_FOUND, "signature omitted");
             }
+
+            let mut archives: HashMap<&'static str, Vec<u8>> = HashMap::new();
+            for &(asset_name, bin_name) in SUPPORTED_ASSETS {
+                archives.insert(
+                    asset_name,
+                    build_single_asset(asset_name, bin_name, &payload, &faults),
+                );
+            }
+
+            let mut checksums_txt = String::new();
+            for &(asset_name, _) in SUPPORTED_ASSETS {
+                if let Some(bytes) = archives.get(asset_name) {
+                    let mut digest = encode_hex(&Sha256::digest(bytes));
+                    if faults.tamper_checksum {
+                        digest = "0".repeat(64);
+                    }
+                    checksums_txt.push_str(&format!("{digest}  {asset_name}\n"));
+                }
+            }
+
+            if filename == "tdl_checksums.txt" {
+                return Response::builder()
+                    .status(StatusCode::OK)
+                    .header(http::header::CONTENT_TYPE, "text/plain")
+                    .body(Full::new(Bytes::from(checksums_txt)))
+                    .unwrap_or_else(|_| {
+                        text_resp(StatusCode::INTERNAL_SERVER_ERROR, "resp failed")
+                    });
+            }
+
             let sig = state.key_pair.sign(checksums_txt.as_bytes());
             let mut sig_bytes = sig.as_ref().to_vec();
             if faults.tamper_signature && !sig_bytes.is_empty() {
@@ -329,18 +371,6 @@ async fn handle_http(req: Request<Incoming>, state: Arc<MockUpdateState>) -> Res
             return Response::builder()
                 .status(StatusCode::OK)
                 .body(Full::new(Bytes::from(asc)))
-                .unwrap_or_else(|_| text_resp(StatusCode::INTERNAL_SERVER_ERROR, "resp failed"));
-        }
-
-        if let Some(mut bytes) = archives.remove(filename) {
-            if faults.tamper_archive && !bytes.is_empty() {
-                let last = bytes.len() - 1;
-                bytes[last] ^= 0xff;
-            }
-            return Response::builder()
-                .status(StatusCode::OK)
-                .header(http::header::CONTENT_TYPE, "application/octet-stream")
-                .body(Full::new(Bytes::from(bytes)))
                 .unwrap_or_else(|_| text_resp(StatusCode::INTERNAL_SERVER_ERROR, "resp failed"));
         }
     }
@@ -402,7 +432,7 @@ fn text_resp(status: StatusCode, msg: &str) -> Response<Full<Bytes>> {
 }
 
 fn build_targz_archive(bin_name: &str, payload: &[u8], faults: &MockUpdateFaults) -> Vec<u8> {
-    let gz = GzEncoder::new(Vec::new(), Compression::default());
+    let gz = GzEncoder::new(Vec::new(), Compression::fast());
     let mut tar_builder = tar::Builder::new(gz);
 
     if faults.symlink_entry {
@@ -419,7 +449,6 @@ fn build_targz_archive(bin_name: &str, payload: &[u8], faults: &MockUpdateFaults
     header.set_mode(0o755);
     header.set_cksum();
     let _ = header.set_path(entry_name);
-    // Write raw header + payload when traversal path is tested (`set_path` allows relative `..` or we fallback to raw gnu name)
     if faults.traversal_entry_name.is_some() {
         let mut hdr = tar::Header::new_gnu();
         hdr.set_size(payload.len() as u64);

@@ -906,6 +906,91 @@ async fn python_mock_dc_client_schema_compatibility_and_validation_regressions()
 
     backend.shutdown().await;
 
+    // 6. Verify /v1/net/{proxy,ntp,update} lifecycle & state endpoints
+    let (st, socks_start) = http_request(
+        &control_url,
+        "POST",
+        "/v1/net/proxy",
+        Some(&json!({
+            "action": "start",
+            "kind": "socks5",
+            "username": "u1",
+            "password": "p1"
+        })),
+    )
+    .await;
+    assert_eq!(st, 200);
+    let socks_id = socks_start["id"].as_u64().expect("socks id");
+    assert!(socks_start["port"].as_u64().unwrap_or(0) > 0);
+    let (st, _) = http_request(
+        &control_url,
+        "POST",
+        "/v1/net/proxy",
+        Some(&json!({"action": "stop", "id": socks_id})),
+    )
+    .await;
+    assert_eq!(st, 200);
+
+    let (st, ntp_start) = http_request(
+        &control_url,
+        "POST",
+        "/v1/net/ntp",
+        Some(&json!({"action": "start", "skew_ms": 120_000})),
+    )
+    .await;
+    assert_eq!(st, 200);
+    let ntp_id = ntp_start["id"].as_u64().expect("ntp id");
+    let (st, ntp_state) = http_request(
+        &control_url,
+        "POST",
+        "/v1/net/ntp",
+        Some(&json!({"action": "state", "id": ntp_id})),
+    )
+    .await;
+    assert_eq!(st, 200);
+    assert_eq!(ntp_state["requests_received"], json!(0));
+    let (st, _) = http_request(
+        &control_url,
+        "POST",
+        "/v1/net/ntp",
+        Some(&json!({"action": "stop", "id": ntp_id})),
+    )
+    .await;
+    assert_eq!(st, 200);
+
+    let (st, upd_start) = http_request(
+        &control_url,
+        "POST",
+        "/v1/net/update",
+        Some(&json!({
+            "action": "start",
+            "tls": true,
+            "tag_name": "v2.0.0",
+            "include_signature": true
+        })),
+    )
+    .await;
+    assert_eq!(st, 200);
+    let upd_id = upd_start["id"].as_u64().expect("upd id");
+    assert!(
+        upd_start["ca_cert_pem"]
+            .as_str()
+            .is_some_and(|s| s.contains("BEGIN CERTIFICATE"))
+    );
+    assert!(
+        upd_start["public_key_pem"]
+            .as_str()
+            .is_some_and(|s| s.contains("BEGIN PUBLIC KEY"))
+    );
+    let (st, _) = http_request(
+        &control_url,
+        "POST",
+        "/v1/net/update",
+        Some(&json!({"action": "stop", "id": upd_id})),
+    )
+    .await;
+    assert_eq!(st, 200);
+
     // Cleanly terminate child
     #[cfg(unix)]
     {

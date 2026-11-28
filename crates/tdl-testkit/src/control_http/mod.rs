@@ -1,4 +1,5 @@
 mod fault_handlers;
+mod net_handlers;
 mod seed_handlers;
 mod snapshot_json;
 
@@ -23,6 +24,7 @@ use tokio::task::JoinHandle;
 use crate::mock_dc::MockTelegramCluster;
 
 use fault_handlers::{handle_faults_add, handle_faults_clear, handle_sent_clear};
+use net_handlers::{NetServerRegistry, handle_net_ntp, handle_net_proxy, handle_net_update};
 use seed_handlers::{
     handle_auth_config, handle_reset, handle_seed_auth_key, handle_seed_blocked_peer,
     handle_seed_channel, handle_seed_chat, handle_seed_file, handle_seed_forum_topics,
@@ -47,6 +49,7 @@ pub struct ControlStartupInfo {
 pub struct ControlServer {
     addr: SocketAddr,
     cluster: Arc<MockTelegramCluster>,
+    net_registry: Arc<NetServerRegistry>,
     shutdown_tx: Option<oneshot::Sender<()>>,
     task: Option<JoinHandle<()>>,
 }
@@ -69,6 +72,8 @@ impl ControlServer {
         let local_addr = listener.local_addr()?;
         let (shutdown_tx, mut shutdown_rx) = oneshot::channel::<()>();
         let cluster_clone = Arc::clone(&cluster);
+        let net_registry = Arc::new(NetServerRegistry::default());
+        let net_clone = Arc::clone(&net_registry);
 
         let task = tokio::spawn(async move {
             loop {
@@ -81,12 +86,14 @@ impl ControlServer {
                             break;
                         };
                         let cl = Arc::clone(&cluster_clone);
+                        let nr = Arc::clone(&net_clone);
                         tokio::spawn(async move {
                             let svc = service_fn(move |req: Request<Incoming>| {
                                 let cl_inner = Arc::clone(&cl);
+                                let nr_inner = Arc::clone(&nr);
                                 async move {
                                     Ok::<_, std::convert::Infallible>(
-                                        handle_http(req, cl_inner).await,
+                                        handle_http(req, cl_inner, nr_inner).await,
                                     )
                                 }
                             });
@@ -101,6 +108,7 @@ impl ControlServer {
         Ok(Self {
             addr: local_addr,
             cluster,
+            net_registry,
             shutdown_tx: Some(shutdown_tx),
             task: Some(task),
         })
@@ -126,6 +134,7 @@ impl ControlServer {
 
     /// Gracefully stops accepting new control connections and awaits server loop exit.
     pub async fn shutdown(mut self) {
+        self.net_registry.clear_all().await;
         if let Some(tx) = self.shutdown_tx.take() {
             let _ = tx.send(());
         }
@@ -149,6 +158,7 @@ impl Drop for ControlServer {
 async fn handle_http(
     req: Request<Incoming>,
     cluster: Arc<MockTelegramCluster>,
+    net_registry: Arc<NetServerRegistry>,
 ) -> Response<Full<Bytes>> {
     let method = req.method().clone();
     let path = req.uri().path().to_string();
@@ -192,7 +202,10 @@ async fn handle_http(
             | "/v1/audit/clear"
             | "/v1/sent/clear"
             | "/v1/forwarded/clear"
-            | "/v1/uploaded/clear" => method_not_allowed(),
+            | "/v1/uploaded/clear"
+            | "/v1/net/proxy"
+            | "/v1/net/ntp"
+            | "/v1/net/update" => method_not_allowed(),
             _ => not_found(),
         };
     }
@@ -228,6 +241,9 @@ async fn handle_http(
             cluster.clear_uploaded().await;
             json_resp(StatusCode::OK, &json!({ "ok": true }))
         }
+        "/v1/net/proxy" => handle_net_proxy(&body_bytes, &net_registry).await,
+        "/v1/net/ntp" => handle_net_ntp(&body_bytes, &net_registry).await,
+        "/v1/net/update" => handle_net_update(&body_bytes, &net_registry).await,
         _ => not_found(),
     }
 }
