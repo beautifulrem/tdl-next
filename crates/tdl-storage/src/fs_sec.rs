@@ -1,0 +1,194 @@
+use std::fs::{File, OpenOptions};
+use std::io::{ErrorKind, Write};
+use std::path::Path;
+
+use tempfile::NamedTempFile;
+
+use crate::error::StorageError;
+
+#[cfg(unix)]
+use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
+
+/// Rejects `path` if `symlink_metadata` reveals it is a symlink.
+pub fn reject_symlink_entry(path: &Path) -> Result<(), StorageError> {
+    match std::fs::symlink_metadata(path) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() {
+                return Err(StorageError::UnsafePath(format!(
+                    "refusing symlink at '{}'",
+                    path.display()
+                )));
+            }
+            Ok(())
+        }
+        Err(e) if e.kind() == ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(StorageError::Io(format!(
+            "failed to inspect '{}': {e}",
+            path.display()
+        ))),
+    }
+}
+
+/// Ensures `dir` exists as a non-symlink directory with strict `0o700` permissions on Unix.
+pub fn ensure_secure_dir(dir: &Path) -> Result<(), StorageError> {
+    reject_symlink_entry(dir)?;
+
+    if !dir.exists() {
+        #[cfg(unix)]
+        {
+            let mut builder = std::fs::DirBuilder::new();
+            builder.recursive(true).mode(0o700);
+            builder.create(dir)?;
+        }
+        #[cfg(not(unix))]
+        {
+            std::fs::create_dir_all(dir)?;
+        }
+    }
+
+    let meta = std::fs::symlink_metadata(dir)?;
+    if meta.file_type().is_symlink() {
+        return Err(StorageError::UnsafePath(format!(
+            "directory '{}' is a symlink",
+            dir.display()
+        )));
+    }
+    if !meta.is_dir() {
+        return Err(StorageError::UnsafePath(format!(
+            "path '{}' exists and is not a directory",
+            dir.display()
+        )));
+    }
+
+    #[cfg(unix)]
+    {
+        std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700))?;
+    }
+    Ok(())
+}
+
+/// Enforces that `path` (if it exists) is a regular non-symlink file with `0o600` permissions on Unix.
+pub fn enforce_secure_file(path: &Path) -> Result<(), StorageError> {
+    match std::fs::symlink_metadata(path) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() {
+                return Err(StorageError::UnsafePath(format!(
+                    "refusing symlink file '{}'",
+                    path.display()
+                )));
+            }
+            if !meta.is_file() {
+                return Err(StorageError::UnsafePath(format!(
+                    "expected regular file at '{}'",
+                    path.display()
+                )));
+            }
+            #[cfg(unix)]
+            {
+                std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))?;
+            }
+            Ok(())
+        }
+        Err(e) if e.kind() == ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(StorageError::Io(e.to_string())),
+    }
+}
+
+/// Verifies that an existing file is a non-symlink regular file and has no group/other permissions on Unix.
+pub fn verify_strict_existing_file(path: &Path) -> Result<(), StorageError> {
+    let meta = std::fs::symlink_metadata(path)?;
+    if meta.file_type().is_symlink() {
+        return Err(StorageError::UnsafePath(format!(
+            "refusing symlink file '{}'",
+            path.display()
+        )));
+    }
+    if !meta.is_file() {
+        return Err(StorageError::UnsafePath(format!(
+            "path '{}' is not a regular file",
+            path.display()
+        )));
+    }
+    #[cfg(unix)]
+    {
+        let mode = meta.permissions().mode() & 0o777;
+        if (mode & 0o077) != 0 {
+            return Err(StorageError::InsecurePermissions {
+                path: path.display().to_string(),
+                detail: format!("mode {mode:04o} exposes group/world access (expected 0600)"),
+            });
+        }
+    }
+    Ok(())
+}
+
+/// Enforces `0o600` permissions on a SQLite database and its `-wal` / `-shm` sidecar files.
+pub fn enforce_db_sidecar_permissions(db_path: &Path) -> Result<(), StorageError> {
+    enforce_secure_file(db_path)?;
+    let wal_path = sidecar_path(db_path, "-wal");
+    let shm_path = sidecar_path(db_path, "-shm");
+    enforce_secure_file(&wal_path)?;
+    enforce_secure_file(&shm_path)?;
+    Ok(())
+}
+
+/// Rejects symlinks on `db_path` and its `-wal` / `-shm` sidecar files before opening SQLite.
+pub fn reject_db_symlinks(db_path: &Path) -> Result<(), StorageError> {
+    reject_symlink_entry(db_path)?;
+    reject_symlink_entry(&sidecar_path(db_path, "-wal"))?;
+    reject_symlink_entry(&sidecar_path(db_path, "-shm"))?;
+    Ok(())
+}
+
+/// Returns the path with `suffix` appended to the filename (e.g., `"-wal"`, `"-shm"`).
+pub fn sidecar_path(db_path: &Path, suffix: &str) -> std::path::PathBuf {
+    let mut os = db_path.as_os_str().to_os_string();
+    os.push(suffix);
+    std::path::PathBuf::from(os)
+}
+
+/// Opens or creates a regular file with `0o600` permissions (never following symlinks on creation).
+pub fn open_secure_rw(path: &Path) -> Result<File, StorageError> {
+    if let Some(parent) = path.parent() {
+        ensure_secure_dir(parent)?;
+    }
+    reject_symlink_entry(path)?;
+    let mut opts = OpenOptions::new();
+    opts.read(true).write(true).create(true);
+    #[cfg(unix)]
+    opts.mode(0o600);
+    let file = opts.open(path)?;
+    enforce_secure_file(path)?;
+    Ok(file)
+}
+
+/// Atomically writes `bytes` to `target` with `0o600` file permissions and `0o700` parent directory,
+/// `fsync`ing both the temporary file and parent directory (where supported).
+pub fn atomic_write_secure(target: &Path, bytes: &[u8]) -> Result<(), StorageError> {
+    let parent = target.parent().ok_or_else(|| {
+        StorageError::UnsafePath(format!("target path '{}' has no parent", target.display()))
+    })?;
+    ensure_secure_dir(parent)?;
+    reject_symlink_entry(target)?;
+
+    let mut tmp = NamedTempFile::new_in(parent)?;
+    #[cfg(unix)]
+    {
+        tmp.as_file()
+            .set_permissions(std::fs::Permissions::from_mode(0o600))?;
+    }
+    tmp.write_all(bytes)?;
+    tmp.as_file().sync_all()?;
+    tmp.persist(target)
+        .map_err(|e| StorageError::Io(e.error.to_string()))?;
+    enforce_secure_file(target)?;
+    sync_dir(parent);
+    Ok(())
+}
+
+/// Best-effort directory `fsync` for rename durability.
+pub fn sync_dir(dir: &Path) {
+    if let Ok(d) = File::open(dir) {
+        let _ = d.sync_all();
+    }
+}

@@ -1,0 +1,616 @@
+use std::fs::{self, OpenOptions};
+use std::io::{BufRead, BufReader, Seek, SeekFrom, Write};
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::time::Duration;
+
+use sha2::{Digest, Sha256};
+use tdl_core::{Namespace, TransferId, TransferKind, TransferState, TransferTask};
+use tdl_storage::{
+    BackupOptions, LegacyMeta, LegacyMigrator, SecretBackendKind, SecretStore, StorageHandle,
+    StorageOptions, compute_part_header_crc32,
+};
+use tempfile::tempdir;
+
+const TOTAL_SIZE: u64 = 2 * 1024 * 1024;
+const CHUNK_SIZE: u64 = 524_288;
+
+fn deterministic_byte(pos: u64) -> u8 {
+    ((pos.wrapping_mul(31).wrapping_add(17)) & 0xFF) as u8
+}
+
+fn fill_deterministic(offset: u64, len: usize) -> Vec<u8> {
+    (0..len)
+        .map(|i| deterministic_byte(offset + i as u64))
+        .collect()
+}
+
+fn expected_sha256() -> [u8; 32] {
+    let all = fill_deterministic(0, TOTAL_SIZE as usize);
+    Sha256::digest(&all).into()
+}
+
+fn write_part_range(path: &Path, offset: u64, data: &[u8]) {
+    let mut f = OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .read(true)
+        .write(true)
+        .open(path)
+        .expect("open .part");
+    f.seek(SeekFrom::Start(offset)).expect("seek");
+    f.write_all(data).expect("write .part");
+    f.sync_all().expect("sync .part");
+}
+
+fn spawn_crash_child_and_kill(
+    data_dir: &Path,
+    part_path: &Path,
+    dest_path: &Path,
+    mode: &str,
+    task_id: Option<TransferId>,
+) {
+    let exe = std::env::current_exe().expect("current_exe");
+    let mut cmd = Command::new(exe);
+    cmd.args(["--exact", "crash_child_driver", "--nocapture"])
+        .env("TDL_STORAGE_CRASH_CHILD", "1")
+        .env("TDL_CRASH_DATA_DIR", data_dir)
+        .env("TDL_CRASH_PART_PATH", part_path)
+        .env("TDL_CRASH_DEST_PATH", dest_path)
+        .env("TDL_CRASH_MODE", mode)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::inherit());
+    if let Some(id) = task_id {
+        cmd.env("TDL_CRASH_TASK_ID", id.to_string());
+    }
+
+    let mut child = cmd.spawn().expect("spawn crash child");
+    let stdout = child.stdout.take().expect("child stdout");
+    let mut reader = BufReader::new(stdout);
+    let mut line = String::new();
+    let mut ready = false;
+    loop {
+        line.clear();
+        let n = reader.read_line(&mut line).expect("read child ready line");
+        if n == 0 {
+            break;
+        }
+        if line.trim() == "READY_FOR_KILL" {
+            ready = true;
+            break;
+        }
+    }
+    assert!(ready, "child exited without printing READY_FOR_KILL");
+
+    // Let child perform active mid-flight WAL/part writes before SIGKILL.
+    std::thread::sleep(Duration::from_millis(30));
+
+    // Sends SIGKILL (kill -9) on Unix in 100% safe Rust.
+    child.kill().expect("SIGKILL child");
+    let status = child.wait().expect("wait child");
+    assert!(!status.success(), "killed child must not exit 0");
+}
+
+#[test]
+fn crash_child_driver() {
+    if std::env::var_os("TDL_STORAGE_CRASH_CHILD").is_none() {
+        return;
+    }
+
+    let data_dir = PathBuf::from(std::env::var_os("TDL_CRASH_DATA_DIR").expect("data_dir"));
+    let part_path = PathBuf::from(std::env::var_os("TDL_CRASH_PART_PATH").expect("part_path"));
+    let dest_path = PathBuf::from(std::env::var_os("TDL_CRASH_DEST_PATH").expect("dest_path"));
+    let mode = std::env::var("TDL_CRASH_MODE").expect("mode");
+
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+        .expect("tokio rt");
+
+    rt.block_on(async move {
+        let storage = StorageHandle::open(StorageOptions {
+            bitmap_flush_interval: Duration::from_millis(15),
+            bitmap_flush_batch_size: 2,
+            ..StorageOptions::in_data_dir(&data_dir)
+        })
+        .await
+        .expect("open storage");
+
+        let task_id = match std::env::var("TDL_CRASH_TASK_ID") {
+            Ok(id_str) => {
+                let id: TransferId = id_str.parse().expect("parse task_id");
+                let existing = storage
+                    .get_task(id)
+                    .await
+                    .expect("get")
+                    .expect("task exists");
+                if existing.state == TransferState::Paused
+                    || existing.state == TransferState::Queued
+                {
+                    storage
+                        .update_task_state(id, TransferState::Running, None, None, 2_000)
+                        .await
+                        .expect("resume running");
+                }
+                id
+            }
+            Err(_) => {
+                let mut task = TransferTask::new(
+                    Namespace::default(),
+                    TransferKind::Download,
+                    TOTAL_SIZE,
+                    1_000,
+                );
+                task.destination = Some(dest_path.clone());
+                task.staging_path = Some(part_path.clone());
+                storage.upsert_task(&task).await.expect("upsert");
+                storage
+                    .update_task_state(task.id, TransferState::Running, None, None, 1_100)
+                    .await
+                    .expect("running");
+                task.id
+            }
+        };
+
+        let chunk_offset: u64 = match mode.as_str() {
+            "cycle_0" | "single_kill" => 0,
+            "cycle_1" => CHUNK_SIZE,
+            "cycle_2" => CHUNK_SIZE * 2,
+            other => panic!("unknown crash mode {other}"),
+        };
+
+        let chunk_data = fill_deterministic(chunk_offset, CHUNK_SIZE as usize);
+        write_part_range(&part_path, chunk_offset, &chunk_data);
+        let crc = if chunk_offset == 0 {
+            Some(compute_part_header_crc32(&chunk_data))
+        } else {
+            None
+        };
+        storage
+            .mark_chunk_done(task_id, TOTAL_SIZE, chunk_offset, CHUNK_SIZE, crc, 1_500)
+            .await
+            .expect("mark durable chunk");
+        storage.flush().await.expect("flush durable chunk");
+
+        // Notify parent that durable baseline is written, then stream uncommitted/in-flight writes until SIGKILL.
+        println!("READY_FOR_KILL");
+        let _ = std::io::stdout().flush();
+
+        let mut cursor = chunk_offset + CHUNK_SIZE;
+        let mut ts = 1_600i64;
+        loop {
+            if cursor < TOTAL_SIZE {
+                let len = 4096u64.min(TOTAL_SIZE - cursor);
+                let data = fill_deterministic(cursor, len as usize);
+                write_part_range(&part_path, cursor, &data);
+                let _ = storage
+                    .mark_chunk_done(task_id, TOTAL_SIZE, cursor, len, None, ts)
+                    .await;
+                cursor += len;
+                ts += 10;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    });
+}
+
+#[cfg(unix)]
+#[test]
+fn umask_child_driver() {
+    if std::env::var_os("TDL_STORAGE_UMASK_CHILD").is_none() {
+        return;
+    }
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = PathBuf::from(std::env::var_os("TDL_UMASK_DIR").expect("dir"));
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .expect("rt");
+
+    rt.block_on(async move {
+        let storage = StorageHandle::open_in_dir(&dir)
+            .await
+            .expect("open storage");
+        let secrets = SecretStore::open_auto(&dir).expect("open auto secret store");
+        assert_eq!(
+            secrets.status().active_backend,
+            SecretBackendKind::EncryptedFile,
+            "headless DBUS='' / TDL_DISABLE_KEYRING=1 must select EncryptedFile even on macOS"
+        );
+
+        let ns = Namespace::default();
+        let task = TransferTask::new(ns.clone(), TransferKind::Download, 4096, 100);
+        storage.upsert_task(&task).await.expect("upsert");
+        storage
+            .mark_chunk_done(task.id, 4096, 0, 4096, None, 200)
+            .await
+            .expect("mark");
+        storage.flush().await.expect("flush");
+
+        let creds = tdl_storage::AccountCredentials {
+            namespace: ns.clone(),
+            user_id: Some(77),
+            app_id: 2040,
+            app_hash: zeroize::Zeroizing::new("secret_hash".to_string()),
+            app_kind: "desktop".to_string(),
+            dc_auth_keys: std::collections::BTreeMap::from([(
+                2,
+                zeroize::Zeroizing::new([0x55; 256]),
+            )]),
+            proxy_password: None,
+        };
+        secrets.store_account(&creds).expect("store creds");
+
+        let bak_path = dir.join("test.backup.tdl");
+        let mut meta = LegacyMeta::new();
+        meta.insert(
+            "default".to_string(),
+            [("app".to_string(), b"desktop".to_vec())].into(),
+        );
+        LegacyMigrator::write_backup(&meta, &bak_path, &BackupOptions::default())
+            .expect("write backup");
+
+        // Verify strict 0o700 dir and 0o600 files even under umask 0000!
+        assert_eq!(
+            fs::metadata(&dir).expect("dir").permissions().mode() & 0o777,
+            0o700
+        );
+        for file_path in [
+            dir.join("tdl.sqlite"),
+            dir.join("tdl.sqlite-wal"),
+            dir.join("tdl.sqlite-shm"),
+            dir.join("vault.enc"),
+            dir.join("vault.key"),
+            bak_path,
+        ] {
+            if file_path.exists() {
+                let mode = fs::metadata(&file_path).expect("file").permissions().mode() & 0o777;
+                assert_eq!(
+                    mode,
+                    0o600,
+                    "expected 0600 on '{}' under umask 0000, got {mode:04o}",
+                    file_path.display()
+                );
+            }
+        }
+
+        storage.shutdown().await.expect("shutdown");
+    });
+}
+
+#[tokio::test]
+async fn sigkill_mid_transfer_preserves_wal_and_reconciles() {
+    let tmp = tempdir().expect("tempdir");
+    let data_dir = tmp.path().join("data");
+    let part_path = tmp.path().join("download.bin.part");
+    let dest_path = tmp.path().join("download.bin");
+
+    spawn_crash_child_and_kill(&data_dir, &part_path, &dest_path, "single_kill", None);
+
+    let storage = StorageHandle::open_in_dir(&data_dir)
+        .await
+        .expect("reopen after SIGKILL");
+    assert_eq!(storage.journal_mode().await.expect("wal"), "wal");
+    assert_eq!(storage.integrity_check().await.expect("integrity"), "ok");
+
+    let report = storage
+        .reconcile_on_startup(10_000)
+        .await
+        .expect("reconcile");
+    assert_eq!(report.paused_interrupted.len(), 1);
+    assert_eq!(report.preserved_for_resume.len(), 1);
+
+    let task_id = report.paused_interrupted[0];
+    let task = storage
+        .get_task(task_id)
+        .await
+        .expect("get")
+        .expect("exists");
+    assert_eq!(task.state, TransferState::Paused);
+    assert!(
+        task.last_error
+            .as_deref()
+            .unwrap_or("")
+            .contains("unexpected shutdown")
+    );
+    assert!(task.bitmap.completed_bytes() >= CHUNK_SIZE);
+
+    // Complete missing ranges from .part and verify SHA-256.
+    for gap in task.bitmap.missing_ranges() {
+        let len = usize::try_from(gap.len()).expect("len");
+        let buf = fill_deterministic(gap.start, len);
+        write_part_range(&part_path, gap.start, &buf);
+        storage
+            .mark_chunk_done(task.id, TOTAL_SIZE, gap.start, gap.len(), None, 11_000)
+            .await
+            .expect("mark remaining");
+    }
+    storage
+        .update_task_state(task.id, TransferState::Running, None, None, 11_500)
+        .await
+        .expect("resume");
+    fs::rename(&part_path, &dest_path).expect("finalize");
+    storage
+        .update_task_state(task.id, TransferState::Completed, None, None, 12_000)
+        .await
+        .expect("complete");
+
+    let actual_hash: [u8; 32] = Sha256::digest(fs::read(&dest_path).expect("read dest")).into();
+    assert_eq!(actual_hash, expected_sha256());
+
+    storage.shutdown().await.expect("shutdown");
+}
+
+#[tokio::test]
+async fn sigkill_repeated_cycles_preserve_integrity_to_completion() {
+    let tmp = tempdir().expect("tempdir");
+    let data_dir = tmp.path().join("data_cycles");
+    let part_path = tmp.path().join("multi.bin.part");
+    let dest_path = tmp.path().join("multi.bin");
+
+    // Cycle 0
+    spawn_crash_child_and_kill(&data_dir, &part_path, &dest_path, "cycle_0", None);
+    let task_id = {
+        let storage = StorageHandle::open_in_dir(&data_dir).await.expect("open 0");
+        assert_eq!(storage.integrity_check().await.expect("ok 0"), "ok");
+        let rep = storage.reconcile_on_startup(5_000).await.expect("rec 0");
+        assert_eq!(rep.paused_interrupted.len(), 1);
+        let id = rep.paused_interrupted[0];
+        storage.shutdown().await.expect("sd 0");
+        id
+    };
+
+    // Cycle 1
+    spawn_crash_child_and_kill(&data_dir, &part_path, &dest_path, "cycle_1", Some(task_id));
+    {
+        let storage = StorageHandle::open_in_dir(&data_dir).await.expect("open 1");
+        assert_eq!(storage.integrity_check().await.expect("ok 1"), "ok");
+        let rep = storage.reconcile_on_startup(6_000).await.expect("rec 1");
+        assert_eq!(rep.paused_interrupted, vec![task_id]);
+        let t = storage
+            .get_task(task_id)
+            .await
+            .expect("get")
+            .expect("exists");
+        assert!(t.bitmap.completed_bytes() >= CHUNK_SIZE * 2);
+        storage.shutdown().await.expect("sd 1");
+    }
+
+    // Cycle 2
+    spawn_crash_child_and_kill(&data_dir, &part_path, &dest_path, "cycle_2", Some(task_id));
+    let storage = StorageHandle::open_in_dir(&data_dir).await.expect("open 2");
+    assert_eq!(storage.integrity_check().await.expect("ok 2"), "ok");
+    let rep = storage.reconcile_on_startup(7_000).await.expect("rec 2");
+    assert_eq!(rep.paused_interrupted, vec![task_id]);
+
+    let t = storage
+        .get_task(task_id)
+        .await
+        .expect("get")
+        .expect("exists");
+    assert!(t.bitmap.completed_bytes() >= CHUNK_SIZE * 3);
+
+    // Finish remaining ranges
+    for gap in t.bitmap.missing_ranges() {
+        let len = usize::try_from(gap.len()).expect("len");
+        let buf = fill_deterministic(gap.start, len);
+        write_part_range(&part_path, gap.start, &buf);
+        storage
+            .mark_chunk_done(task_id, TOTAL_SIZE, gap.start, gap.len(), None, 8_000)
+            .await
+            .expect("mark");
+    }
+    storage
+        .update_task_state(task_id, TransferState::Running, None, None, 8_100)
+        .await
+        .expect("running");
+    fs::rename(&part_path, &dest_path).expect("rename");
+    storage
+        .update_task_state(task_id, TransferState::Completed, None, None, 8_200)
+        .await
+        .expect("completed");
+
+    let actual_hash: [u8; 32] = Sha256::digest(fs::read(&dest_path).expect("read dest")).into();
+    assert_eq!(actual_hash, expected_sha256());
+
+    storage.shutdown().await.expect("shutdown");
+}
+
+#[tokio::test]
+async fn reconcile_handles_missing_corrupt_finalized_and_symlink_part_files() {
+    let tmp = tempdir().expect("tempdir");
+    let data_dir = tmp.path().join("reconcile_cases");
+    let storage = StorageHandle::open_in_dir(&data_dir).await.expect("open");
+    let ns = Namespace::default();
+
+    // Case 1: Missing .part resets bitmap
+    let mut t_missing = TransferTask::new(ns.clone(), TransferKind::Download, 8192, 100);
+    t_missing.staging_path = Some(tmp.path().join("missing.part"));
+    t_missing.destination = Some(tmp.path().join("missing.bin"));
+    storage.upsert_task(&t_missing).await.expect("upsert");
+    storage
+        .mark_chunk_done(t_missing.id, 8192, 0, 4096, None, 110)
+        .await
+        .expect("mark");
+
+    // Case 2: Corrupted header / truncated .part resets bitmap
+    let corrupt_part = tmp.path().join("corrupt.part");
+    let orig = fill_deterministic(0, 8192);
+    write_part_range(&corrupt_part, 0, &orig);
+    let mut t_corrupt = TransferTask::new(ns.clone(), TransferKind::Download, 8192, 100);
+    t_corrupt.staging_path = Some(corrupt_part.clone());
+    t_corrupt.destination = Some(tmp.path().join("corrupt.bin"));
+    storage
+        .upsert_task_with_crc(&t_corrupt, Some(compute_part_header_crc32(&orig)))
+        .await
+        .expect("upsert");
+    storage
+        .mark_chunk_done(t_corrupt.id, 8192, 0, 4096, None, 110)
+        .await
+        .expect("mark");
+    // Overwrite .part with corrupted header bytes (even shorter than 4096)
+    fs::write(&corrupt_part, b"CORRUPTED_PART_HEADER").expect("corrupt part");
+
+    // Case 3: Header CRC mismatch with matching size also resets bitmap
+    let crc_mismatch_part = tmp.path().join("crc_mismatch.part");
+    write_part_range(&crc_mismatch_part, 0, &orig);
+    let mut t_crc = TransferTask::new(ns.clone(), TransferKind::Download, 8192, 100);
+    t_crc.staging_path = Some(crc_mismatch_part.clone());
+    t_crc.destination = Some(tmp.path().join("crc_mismatch.bin"));
+    storage
+        .upsert_task_with_crc(&t_crc, Some(compute_part_header_crc32(&orig)))
+        .await
+        .expect("upsert");
+    storage
+        .mark_chunk_done(t_crc.id, 8192, 0, 4096, None, 110)
+        .await
+        .expect("mark");
+    let mut tampered = orig.clone();
+    tampered[123] ^= 0xAA;
+    write_part_range(&crc_mismatch_part, 0, &tampered);
+
+    // Case 4: Already-finalized destination transitions cleanly to Completed
+    let fin_dest = tmp.path().join("finalized.bin");
+    fs::write(&fin_dest, &orig).expect("write dest");
+    let mut t_fin = TransferTask::new(ns.clone(), TransferKind::Download, 8192, 100);
+    t_fin.staging_path = Some(tmp.path().join("finalized.bin.part")); // does not exist
+    t_fin.destination = Some(fin_dest);
+    storage.upsert_task(&t_fin).await.expect("upsert");
+    storage
+        .mark_chunk_done(t_fin.id, 8192, 0, 8192, None, 110)
+        .await
+        .expect("mark complete");
+
+    // Case 5 (Unix): Symlink .part fails task without touching target
+    #[cfg(unix)]
+    let (t_sym_id, outside_target) = {
+        let outside = tmp.path().join("outside_secret.txt");
+        fs::write(&outside, b"DO_NOT_MODIFY").expect("write outside");
+        let sym_part = tmp.path().join("evil.part");
+        std::os::unix::fs::symlink(&outside, &sym_part).expect("symlink");
+        let mut t_sym = TransferTask::new(ns.clone(), TransferKind::Download, 8192, 100);
+        t_sym.staging_path = Some(sym_part);
+        t_sym.destination = Some(tmp.path().join("evil.bin"));
+        storage.upsert_task(&t_sym).await.expect("upsert");
+        (t_sym.id, outside)
+    };
+
+    let rep = storage.reconcile_on_startup(500).await.expect("reconcile");
+    assert!(rep.bitmaps_reset.contains(&t_missing.id));
+    assert!(rep.bitmaps_reset.contains(&t_corrupt.id));
+    assert!(rep.bitmaps_reset.contains(&t_crc.id));
+    assert!(rep.finalized_completed.contains(&t_fin.id));
+
+    assert_eq!(
+        storage
+            .get_resume_bitmap(t_missing.id)
+            .await
+            .expect("get")
+            .expect("bm")
+            .completed_bytes(),
+        0
+    );
+    assert_eq!(
+        storage
+            .get_resume_bitmap(t_corrupt.id)
+            .await
+            .expect("get")
+            .expect("bm")
+            .completed_bytes(),
+        0
+    );
+    assert_eq!(
+        storage
+            .get_resume_bitmap(t_crc.id)
+            .await
+            .expect("get")
+            .expect("bm")
+            .completed_bytes(),
+        0
+    );
+    assert_eq!(
+        storage
+            .get_task(t_fin.id)
+            .await
+            .expect("get")
+            .expect("task")
+            .state,
+        TransferState::Completed
+    );
+
+    #[cfg(unix)]
+    {
+        assert!(rep.failed_unsafe_paths.contains(&t_sym_id));
+        assert_eq!(
+            storage
+                .get_task(t_sym_id)
+                .await
+                .expect("get")
+                .expect("task")
+                .state,
+            TransferState::Failed
+        );
+        assert_eq!(
+            fs::read(&outside_target).expect("outside"),
+            b"DO_NOT_MODIFY"
+        );
+    }
+
+    storage.shutdown().await.expect("shutdown");
+}
+
+#[cfg(unix)]
+#[test]
+fn umask_0000_and_headless_dbus_env_enforces_strict_permissions_and_encrypted_vault() {
+    let tmp = tempdir().expect("tempdir");
+    let dir = tmp.path().join("umask_sandbox");
+    let exe = std::env::current_exe().expect("current_exe");
+
+    let status = Command::new("sh")
+        .arg("-c")
+        .arg("umask 0000 && exec \"$1\" --exact umask_child_driver --nocapture")
+        .arg("sh")
+        .arg(&exe)
+        .env("TDL_STORAGE_UMASK_CHILD", "1")
+        .env("TDL_UMASK_DIR", &dir)
+        .env("DBUS_SESSION_BUS_ADDRESS", "")
+        .env_remove("TDL_DISABLE_KEYRING")
+        .status()
+        .expect("spawn umask child");
+    assert!(status.success(), "umask child failed: {status}");
+
+    // Also test TDL_DISABLE_KEYRING=1 + TDL_VAULT_PASSPHRASE Argon2id vault in subprocess.
+    let argon_dir = tmp.path().join("argon_sandbox");
+    let status2 = Command::new(&exe)
+        .args(["--exact", "argon_vault_child_driver", "--nocapture"])
+        .env("TDL_STORAGE_ARGON_CHILD", "1")
+        .env("TDL_ARGON_DIR", &argon_dir)
+        .env("TDL_DISABLE_KEYRING", "1")
+        .env("TDL_VAULT_PASSPHRASE", "my-strong-vault-pass")
+        .status()
+        .expect("spawn argon child");
+    assert!(status2.success(), "argon child failed: {status2}");
+}
+
+#[test]
+fn argon_vault_child_driver() {
+    if std::env::var_os("TDL_STORAGE_ARGON_CHILD").is_none() {
+        return;
+    }
+    let dir = PathBuf::from(std::env::var_os("TDL_ARGON_DIR").expect("dir"));
+    let store = SecretStore::open_auto(&dir).expect("open auto");
+    assert_eq!(
+        store.status().active_backend,
+        SecretBackendKind::EncryptedFile
+    );
+    let ns = Namespace::default();
+    let tok = tdl_storage::ServeAuthToken::generate().expect("gen");
+    store.store_serve_token(&ns, &tok).expect("store");
+    assert!(
+        !dir.join("vault.key").exists(),
+        "Argon2id mode should not write vault.key"
+    );
+    let loaded = store.load_serve_token(&ns).expect("load");
+    assert_eq!(loaded, tok);
+}

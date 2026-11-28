@@ -1,0 +1,205 @@
+use std::path::Path;
+use std::time::Duration;
+
+use rusqlite::{Connection, ErrorCode, OpenFlags, params};
+
+use crate::error::StorageError;
+use crate::fs_sec::{enforce_db_sidecar_permissions, ensure_secure_dir, reject_db_symlinks};
+
+/// Latest schema migration version applied by [`run_migrations`].
+pub const LATEST_SCHEMA_VERSION: u32 = 1;
+
+const SCHEMA_V1_SQL: &str = include_str!("schema.sql");
+
+fn is_rusqlite_busy(err: &rusqlite::Error) -> bool {
+    matches!(
+        err.sqlite_error_code(),
+        Some(ErrorCode::DatabaseBusy | ErrorCode::DatabaseLocked)
+    )
+}
+
+fn is_storage_busy(err: &StorageError) -> bool {
+    matches!(
+        err,
+        StorageError::Sqlite(msg)
+            if msg.contains("database is locked") || msg.contains("database table is locked")
+    )
+}
+
+fn busy_backoff(attempt: u32) -> Duration {
+    let jitter = u64::from(std::process::id() % 11);
+    Duration::from_millis(10 + u64::from(attempt.min(10)) * 5 + jitter)
+}
+
+/// Opens the single-writer SQLite connection with strict WAL PRAGMAs, integrity verification,
+/// versioned migrations, and `0o600` sidecar permissions.
+pub fn open_writer_connection(db_path: &Path, now_ms: i64) -> Result<Connection, StorageError> {
+    if let Some(parent) = db_path.parent() {
+        ensure_secure_dir(parent)?;
+    }
+    reject_db_symlinks(db_path)?;
+
+    let flags = OpenFlags::SQLITE_OPEN_READ_WRITE
+        | OpenFlags::SQLITE_OPEN_CREATE
+        | OpenFlags::SQLITE_OPEN_NO_MUTEX;
+
+    const MAX_ATTEMPTS: u32 = 40;
+    let mut attempt = 0u32;
+    loop {
+        let mut conn = match Connection::open_with_flags(db_path, flags) {
+            Ok(c) => c,
+            Err(e) if is_rusqlite_busy(&e) && attempt < MAX_ATTEMPTS => {
+                attempt += 1;
+                std::thread::sleep(busy_backoff(attempt));
+                continue;
+            }
+            Err(e) => return Err(e.into()),
+        };
+
+        let init_res = (|| -> Result<(), StorageError> {
+            configure_writer_pragmas(&conn)?;
+            verify_integrity(&conn)?;
+            run_migrations(&mut conn, now_ms)?;
+            enforce_db_sidecar_permissions(db_path)?;
+            Ok(())
+        })();
+
+        match init_res {
+            Ok(()) => return Ok(conn),
+            Err(e) if is_storage_busy(&e) && attempt < MAX_ATTEMPTS => {
+                drop(conn);
+                attempt += 1;
+                std::thread::sleep(busy_backoff(attempt));
+            }
+            Err(e) => return Err(e),
+        }
+    }
+}
+
+/// Opens a read-only WAL SQLite connection (`SQLITE_OPEN_READ_ONLY | SQLITE_OPEN_NO_MUTEX`).
+pub fn open_reader_connection(db_path: &Path) -> Result<Connection, StorageError> {
+    reject_db_symlinks(db_path)?;
+    let flags = OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX;
+
+    const MAX_ATTEMPTS: u32 = 40;
+    let mut attempt = 0u32;
+    loop {
+        let conn = match Connection::open_with_flags(db_path, flags) {
+            Ok(c) => c,
+            Err(e) if is_rusqlite_busy(&e) && attempt < MAX_ATTEMPTS => {
+                attempt += 1;
+                std::thread::sleep(busy_backoff(attempt));
+                continue;
+            }
+            Err(e) => return Err(e.into()),
+        };
+        match configure_reader_pragmas(&conn) {
+            Ok(()) => return Ok(conn),
+            Err(e) if is_storage_busy(&e) && attempt < MAX_ATTEMPTS => {
+                drop(conn);
+                attempt += 1;
+                std::thread::sleep(busy_backoff(attempt));
+            }
+            Err(e) => return Err(e),
+        }
+    }
+}
+
+/// Applies required WAL, foreign-key, synchronous, and busy-timeout PRAGMAs to a writer connection.
+pub fn configure_writer_pragmas(conn: &Connection) -> Result<(), StorageError> {
+    conn.execute_batch(
+        "PRAGMA busy_timeout = 5000;
+         PRAGMA journal_mode = WAL;
+         PRAGMA synchronous = NORMAL;
+         PRAGMA foreign_keys = ON;
+         PRAGMA wal_autocheckpoint = 1000;
+         PRAGMA temp_store = MEMORY;",
+    )?;
+    let mode: String = conn.query_row("PRAGMA journal_mode;", [], |row| row.get(0))?;
+    if !mode.eq_ignore_ascii_case("wal") {
+        return Err(StorageError::Sqlite(format!(
+            "failed to enable WAL mode, got '{mode}'"
+        )));
+    }
+    Ok(())
+}
+
+/// Applies required WAL, foreign-key, busy-timeout, and `query_only = ON` PRAGMAs to a reader connection.
+pub fn configure_reader_pragmas(conn: &Connection) -> Result<(), StorageError> {
+    conn.execute_batch(
+        "PRAGMA busy_timeout = 5000;
+         PRAGMA synchronous = NORMAL;
+         PRAGMA foreign_keys = ON;
+         PRAGMA query_only = ON;",
+    )?;
+    Ok(())
+}
+
+/// Runs `PRAGMA integrity_check` and fails closed if SQLite reports anything other than `"ok"`.
+pub fn verify_integrity(conn: &Connection) -> Result<String, StorageError> {
+    let mut stmt = conn.prepare("PRAGMA integrity_check;").map_err(|e| {
+        if is_rusqlite_busy(&e) {
+            StorageError::Sqlite(e.to_string())
+        } else {
+            StorageError::DatabaseCorrupted(e.to_string())
+        }
+    })?;
+    let rows = stmt
+        .query_map([], |row| row.get::<_, String>(0))
+        .map_err(|e| {
+            if is_rusqlite_busy(&e) {
+                StorageError::Sqlite(e.to_string())
+            } else {
+                StorageError::DatabaseCorrupted(e.to_string())
+            }
+        })?;
+
+    let mut messages = Vec::new();
+    for item in rows {
+        let val = item.map_err(|e| {
+            if is_rusqlite_busy(&e) {
+                StorageError::Sqlite(e.to_string())
+            } else {
+                StorageError::DatabaseCorrupted(e.to_string())
+            }
+        })?;
+        messages.push(val);
+    }
+
+    if messages.len() == 1 && messages[0].eq_ignore_ascii_case("ok") {
+        Ok("ok".to_string())
+    } else {
+        Err(StorageError::DatabaseCorrupted(messages.join("; ")))
+    }
+}
+
+/// Applies pending schema migrations inside immediate transactions and updates `PRAGMA user_version`.
+pub fn run_migrations(conn: &mut Connection, now_ms: i64) -> Result<(), StorageError> {
+    conn.execute_batch(
+        "CREATE TABLE IF NOT EXISTS schema_migrations (
+             version       INTEGER PRIMARY KEY,
+             name          TEXT NOT NULL,
+             applied_at_ms INTEGER NOT NULL
+         ) STRICT;",
+    )?;
+
+    let current_version: u32 = conn.query_row("PRAGMA user_version;", [], |row| row.get(0))?;
+    if current_version > LATEST_SCHEMA_VERSION {
+        return Err(StorageError::DatabaseCorrupted(format!(
+            "database schema version {current_version} is newer than supported {LATEST_SCHEMA_VERSION}"
+        )));
+    }
+
+    if current_version < 1 {
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        tx.execute_batch(SCHEMA_V1_SQL)?;
+        tx.execute(
+            "INSERT OR IGNORE INTO schema_migrations (version, name, applied_at_ms) VALUES (?1, ?2, ?3);",
+            params![1i64, "initial_schema", now_ms],
+        )?;
+        tx.pragma_update(None, "user_version", 1u32)?;
+        tx.commit()?;
+    }
+
+    Ok(())
+}
