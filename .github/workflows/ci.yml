@@ -64,10 +64,11 @@ jobs:
       - name: Check licenses and advisories (cargo-deny)
         uses: EmbarkStudios/cargo-deny-action@v2
 
+      - name: Install cargo-audit
+        uses: taiki-e/install-action@cargo-audit
+
       - name: Check RustSec advisories (cargo-audit)
-        uses: rustsec/audit-check@v2
-        with:
-          token: ${{ secrets.GITHUB_TOKEN }}
+        run: cargo audit
 
       - name: Validate install scripts (POSIX sh, bash, shellcheck, PowerShell AST)
         run: |
