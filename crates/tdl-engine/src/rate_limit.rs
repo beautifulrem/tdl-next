@@ -163,25 +163,6 @@ impl CooldownRegistry {
         }
     }
 
-    /// Returns the remaining active flood cooldown duration for `dc_id`, if any.
-    pub fn dc_cooldown_remaining(&self, dc_id: i32) -> Option<Duration> {
-        let mut guard = self
-            .dc_cooldowns
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        let now = Instant::now();
-        match guard.get(&dc_id) {
-            Some(entry) if entry.deadline > now => {
-                Some(entry.deadline.saturating_duration_since(now))
-            }
-            Some(_) => {
-                guard.remove(&dc_id);
-                None
-            }
-            None => None,
-        }
-    }
-
     /// Returns currently active cooldowns across DCs and peers.
     pub fn active_cooldowns(&self) -> Vec<DcCooldownInfo> {
         let now = Instant::now();

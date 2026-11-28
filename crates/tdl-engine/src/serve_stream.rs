@@ -166,19 +166,6 @@ impl ServeMediaRangeReader {
         }
     }
 
-    /// Attaches or clears a [`TakeoutSessionId`] used for `upload.getFile` calls.
-    pub fn with_takeout(mut self, takeout_id: Option<TakeoutSessionId>) -> Self {
-        self.takeout_id = takeout_id;
-        self
-    }
-
-    /// Overrides the per-reader chunk cache capacity in bytes (`0` disables per-reader caching).
-    pub fn with_cache_cap(mut self, cache_cap_bytes: usize) -> Self {
-        self.cache = Arc::new(Mutex::new(BoundedChunkCache::new(cache_cap_bytes)));
-        self.cache_cap_bytes = cache_cap_bytes;
-        self
-    }
-
     /// Returns the configured [`TakeoutSessionId`], if any.
     pub fn takeout_id(&self) -> Option<TakeoutSessionId> {
         self.takeout_id
@@ -293,10 +280,16 @@ impl ServeMediaRangeReader {
                     .cooldowns()
                     .wait_dc_ready(redirect.dc_id, None, cancel, self.pool.bus())
                     .await?;
-                self.pool
-                    .media_pool()
-                    .get_cdn_file_chunk(redirect, dc_id, req_off, req_lim, precise)
-                    .await
+                tokio::select! {
+                    r = self.pool.media_pool().get_cdn_file_chunk(
+                        redirect,
+                        dc_id,
+                        req_off,
+                        req_lim,
+                        precise,
+                    ) => r,
+                    () = cancel.cancelled() => return Err(EngineError::Canceled),
+                }
             } else {
                 match self
                     .pool
@@ -304,9 +297,8 @@ impl ServeMediaRangeReader {
                     .await?
                 {
                     Ok(lease) => {
-                        self.pool
-                            .media_pool()
-                            .get_file_chunk(
+                        tokio::select! {
+                            r = self.pool.media_pool().get_file_chunk(
                                 &lease,
                                 &loc,
                                 req_off,
@@ -314,8 +306,9 @@ impl ServeMediaRangeReader {
                                 precise,
                                 !force_master,
                                 self.takeout_id,
-                            )
-                            .await
+                            ) => r,
+                            () = cancel.cancelled() => return Err(EngineError::Canceled),
+                        }
                     }
                     Err(proto_err) => Err(proto_err),
                 }
@@ -450,6 +443,11 @@ impl ServeMediaRangeReader {
                                         "refreshed origin returned no matching media".into(),
                                     )
                                 })?;
+                        if chosen.size.is_some_and(|sz| sz != self.entry.total_size) {
+                            return Err(EngineError::Integrity(
+                                "refreshed media size changed during serve stream".into(),
+                            ));
+                        }
                         *self.location.write().await = chosen.location;
                         *self.cdn_redirect.write().await = None;
                         self.refresh_epoch.fetch_add(1, Ordering::Release);

@@ -172,13 +172,19 @@ impl HeaderTracker {
 #[derive(Debug)]
 pub struct BoundedDiskWriter {
     paths: StagingPaths,
-    tx: mpsc::Sender<DiskCmd>,
+    tx: Option<mpsc::Sender<DiskCmd>>,
     bytes_sem: Arc<Semaphore>,
     max_buffered_bytes: usize,
     join: Option<std::thread::JoinHandle<()>>,
 }
 
 impl BoundedDiskWriter {
+    fn sender(&self) -> Result<&mpsc::Sender<DiskCmd>, EngineError> {
+        self.tx
+            .as_ref()
+            .ok_or_else(|| EngineError::Io("disk writer channel closed".into()))
+    }
+
     /// Opens or creates a `.part` staging file on a dedicated blocking thread.
     pub async fn open(
         paths: StagingPaths,
@@ -203,7 +209,7 @@ impl BoundedDiskWriter {
         match init_rx.await {
             Ok(Ok(())) => Ok(Self {
                 paths,
-                tx,
+                tx: Some(tx),
                 bytes_sem: Arc::new(Semaphore::new(max_buffered_bytes)),
                 max_buffered_bytes,
                 join: Some(join),
@@ -243,7 +249,7 @@ impl BoundedDiskWriter {
             .map_err(|_| EngineError::Io("disk writer semaphore closed".into()))?;
 
         let (reply, rx) = oneshot::channel();
-        self.tx
+        self.sender()?
             .send(DiskCmd::Write {
                 offset,
                 data,
@@ -260,7 +266,7 @@ impl BoundedDiskWriter {
     /// and returns the computed `part_header_crc32`.
     pub async fn set_total_size(&self, total_size: u64) -> Result<Option<u32>, EngineError> {
         let (reply, rx) = oneshot::channel();
-        self.tx
+        self.sender()?
             .send(DiskCmd::SetTotalSize { total_size, reply })
             .await
             .map_err(|_| EngineError::Io("disk writer channel closed".into()))?;
@@ -271,12 +277,20 @@ impl BoundedDiskWriter {
     /// Flushes OS buffers to disk.
     pub async fn flush(&self) -> Result<(), EngineError> {
         let (reply, rx) = oneshot::channel();
-        self.tx
+        self.sender()?
             .send(DiskCmd::Flush { reply })
             .await
             .map_err(|_| EngineError::Io("disk writer channel closed".into()))?;
         rx.await
             .map_err(|_| EngineError::Io("disk writer actor dropped reply".into()))?
+    }
+
+    /// Closes the `.part` file handle and joins the dedicated writer thread without renaming.
+    pub async fn close(mut self) {
+        drop(self.tx.take());
+        if let Some(handle) = self.join.take() {
+            let _ = tokio::task::spawn_blocking(move || handle.join()).await;
+        }
     }
 
     /// Finalizes the `.part` file (`fsync`, `mtime`, TOCTOU `reverify`, atomic `rename`).
@@ -287,7 +301,7 @@ impl BoundedDiskWriter {
         fsync: bool,
     ) -> Result<PathBuf, EngineError> {
         let (reply, rx) = oneshot::channel();
-        self.tx
+        self.sender()?
             .send(DiskCmd::Finalize {
                 overwrite,
                 mtime_unix,
@@ -296,6 +310,7 @@ impl BoundedDiskWriter {
             })
             .await
             .map_err(|_| EngineError::Io("disk writer channel closed".into()))?;
+        drop(self.tx.take());
         let res = rx
             .await
             .map_err(|_| EngineError::Io("disk writer actor dropped finalize reply".into()))?;
@@ -308,7 +323,7 @@ impl BoundedDiskWriter {
 
 impl Drop for BoundedDiskWriter {
     fn drop(&mut self) {
-        // Closing `tx` happens automatically when fields drop; detach or join if needed.
+        drop(self.tx.take());
         if let Some(handle) = self.join.take() {
             drop(handle);
         }
@@ -579,7 +594,25 @@ impl BoundedDiskReader {
                     total += n;
                 }
             }
-            #[cfg(not(unix))]
+            #[cfg(windows)]
+            {
+                use std::os::windows::fs::FileExt;
+                while total < len {
+                    let read_offset = offset.checked_add(total as u64).ok_or_else(|| {
+                        EngineError::Io(format!(
+                            "disk read offset overflow at {p_str}: offset={offset} total={total}"
+                        ))
+                    })?;
+                    let n = file
+                        .seek_read(&mut buf[total..], read_offset)
+                        .map_err(|e| EngineError::from_io_with_path(&p_str, e))?;
+                    if n == 0 {
+                        break;
+                    }
+                    total += n;
+                }
+            }
+            #[cfg(all(not(unix), not(windows)))]
             {
                 let _ = file;
                 let mut f =
@@ -588,66 +621,6 @@ impl BoundedDiskReader {
                     .map_err(|e| EngineError::from_io_with_path(&p_str, e))?;
                 while total < len {
                     let n = f
-                        .read(&mut buf[total..])
-                        .map_err(|e| EngineError::from_io_with_path(&p_str, e))?;
-                    if n == 0 {
-                        break;
-                    }
-                    total += n;
-                }
-            }
-            buf.truncate(total);
-            Ok(buf)
-        })
-        .await
-        .map_err(|e| EngineError::Io(format!("disk read task failed: {e}")))?
-    }
-
-    /// Reads `len` bytes starting at `offset` from `path` inside `spawn_blocking`.
-    pub async fn read_part_at(
-        path: &Path,
-        offset: u64,
-        len: usize,
-    ) -> Result<Vec<u8>, EngineError> {
-        let p = path.to_path_buf();
-        tokio::task::spawn_blocking(move || {
-            let p_str = p.display().to_string();
-            let meta = std::fs::symlink_metadata(&p)
-                .map_err(|e| EngineError::from_io_with_path(&p_str, e))?;
-            if meta.file_type().is_symlink() || !meta.is_file() {
-                return Err(EngineError::UnsafePath(format!(
-                    "upload source '{}' must be a regular non-symlink file",
-                    p.display()
-                )));
-            }
-            let file = File::open(&p).map_err(|e| EngineError::from_io_with_path(&p_str, e))?;
-            let mut buf = vec![0u8; len];
-            let mut total = 0usize;
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::FileExt;
-                while total < len {
-                    let read_offset = offset.checked_add(total as u64).ok_or_else(|| {
-                        EngineError::Io(format!(
-                            "disk read offset overflow at {p_str}: offset={offset} total={total}"
-                        ))
-                    })?;
-                    let n = file
-                        .read_at(&mut buf[total..], read_offset)
-                        .map_err(|e| EngineError::from_io_with_path(&p_str, e))?;
-                    if n == 0 {
-                        break;
-                    }
-                    total += n;
-                }
-            }
-            #[cfg(not(unix))]
-            {
-                let mut file = file;
-                file.seek(SeekFrom::Start(offset))
-                    .map_err(|e| EngineError::from_io_with_path(&p_str, e))?;
-                while total < len {
-                    let n = file
                         .read(&mut buf[total..])
                         .map_err(|e| EngineError::from_io_with_path(&p_str, e))?;
                     if n == 0 {

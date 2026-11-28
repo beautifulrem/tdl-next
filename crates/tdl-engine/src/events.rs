@@ -151,6 +151,14 @@ impl EngineEventBus {
                 snap.state = *to;
                 snap.updated_at_ms = *at_ms;
             }
+            drop(guard);
+            if to.is_terminal() {
+                let mut times = self
+                    .last_progress_emit
+                    .write()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                times.remove(task_id);
+            }
         }
         let _ = self.tx.send(event);
     }
@@ -194,8 +202,7 @@ impl EngineEventBus {
         }
     }
 
-    /// Removes terminal/finished task emit timestamps while keeping snapshot entries inspectable,
-    /// or returns all currently tracked [`TaskProgressSnapshot`]s.
+    /// Returns all currently tracked [`TaskProgressSnapshot`]s sorted by `(updated_at_ms, task_id)`.
     pub fn task_snapshots(&self) -> Vec<TaskProgressSnapshot> {
         let guard = self
             .tasks
@@ -204,15 +211,6 @@ impl EngineEventBus {
         let mut out: Vec<TaskProgressSnapshot> = guard.values().cloned().collect();
         out.sort_by_key(|s| (s.updated_at_ms, s.task_id));
         out
-    }
-
-    /// Updates or inserts a task snapshot directly without emitting a broadcast event.
-    pub fn upsert_snapshot(&self, snapshot: TaskProgressSnapshot) {
-        let mut guard = self
-            .tasks
-            .write()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        guard.insert(snapshot.task_id, snapshot);
     }
 }
 

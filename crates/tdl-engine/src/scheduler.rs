@@ -75,6 +75,8 @@ pub struct UploadedFileHandle {
 struct UploadResumeState {
     file_id: i64,
     part_size: i32,
+    #[serde(default)]
+    mtime_secs: Option<i64>,
 }
 
 /// Stateless transfer execution kernel coordinating chunk planning, DC lanes,
@@ -461,6 +463,9 @@ impl TransferKernel {
             workers.abort_all();
             while workers.join_next().await.is_some() {}
             let _ = writer.flush().await;
+            if let Ok(raw_writer) = Arc::try_unwrap(writer) {
+                raw_writer.close().await;
+            }
             let _ = self.storage.flush().await;
             let final_bm = shared.bitmap.lock().await.clone();
             task.bitmap = final_bm;
@@ -513,7 +518,6 @@ impl TransferKernel {
         shared.active_workers.fetch_add(1, Ordering::AcqRel);
         let _guard = ActiveWorkerGuard(&shared.active_workers);
 
-        let initial_epoch = shared.refresh_epoch.load(Ordering::Acquire);
         let initial_total = shared.total_size.load(Ordering::Acquire);
         let max_flood_retries = shared.max_chunk_retries.max(3);
         let mut transient_retries = 0u32;
@@ -522,9 +526,7 @@ impl TransferKernel {
             if cancel.is_cancelled() {
                 return Err(EngineError::Canceled);
             }
-            if shared.refresh_epoch.load(Ordering::Acquire) != initial_epoch
-                || shared.total_size.load(Ordering::Acquire) != initial_total
-            {
+            if shared.total_size.load(Ordering::Acquire) != initial_total {
                 return Ok(());
             }
 
@@ -550,10 +552,16 @@ impl TransferKernel {
                         self.pool.bus(),
                     )
                     .await?;
-                self.pool
-                    .media_pool()
-                    .get_cdn_file_chunk(redirect, dc_id, spec.offset, spec.limit, spec.precise)
-                    .await
+                tokio::select! {
+                    r = self.pool.media_pool().get_cdn_file_chunk(
+                        redirect,
+                        dc_id,
+                        spec.offset,
+                        spec.limit,
+                        spec.precise,
+                    ) => r,
+                    () = cancel.cancelled() => return Err(EngineError::Canceled),
+                }
             } else {
                 match self
                     .pool
@@ -566,9 +574,8 @@ impl TransferKernel {
                     .await?
                 {
                     Ok(lease) => {
-                        self.pool
-                            .media_pool()
-                            .get_file_chunk(
+                        tokio::select! {
+                            r = self.pool.media_pool().get_file_chunk(
                                 &lease,
                                 &loc,
                                 spec.offset,
@@ -576,8 +583,9 @@ impl TransferKernel {
                                 spec.precise,
                                 !force_master,
                                 shared.takeout_id,
-                            )
-                            .await
+                            ) => r,
+                            () = cancel.cancelled() => return Err(EngineError::Canceled),
+                        }
                     }
                     Err(proto_err) => Err(proto_err),
                 }
@@ -593,11 +601,10 @@ impl TransferKernel {
 
                     let bytes_done = {
                         let _size_guard = shared.size_epoch_lock.read().await;
-                        let cur_epoch = shared.refresh_epoch.load(Ordering::Acquire);
                         let total_size = shared.total_size.load(Ordering::Acquire);
-                        if cur_epoch != initial_epoch || total_size != initial_total {
-                            // Total file size or file reference epoch changed while this
-                            // request was in flight; discard stale chunk and let the replanned queue run.
+                        if total_size != initial_total {
+                            // Total file size changed while this request was in flight;
+                            // discard stale chunk and let the replanned queue run.
                             return Ok(());
                         }
 
@@ -719,9 +726,7 @@ impl TransferKernel {
                 Err(ProtocolError::FileReferenceExpired) => {
                     self.refresh_file_ref_single_flight(&shared, &writer, attempt_epoch, &cancel)
                         .await?;
-                    if shared.refresh_epoch.load(Ordering::Acquire) != initial_epoch
-                        || shared.total_size.load(Ordering::Acquire) != initial_total
-                    {
+                    if shared.total_size.load(Ordering::Acquire) != initial_total {
                         return Ok(());
                     }
                     continue;
@@ -996,7 +1001,25 @@ impl TransferKernel {
         paths: &StagingPaths,
         cancel: &CancelToken,
     ) -> Result<KernelDownloadResult, EngineError> {
-        let writer = BoundedDiskWriter::open(paths.clone(), 0, false, &self.config.disk).await?;
+        let mut writer_opt = Some(
+            BoundedDiskWriter::open(paths.clone(), 0, false, &self.config.disk).await?,
+        );
+        let res = self
+            .run_unknown_size_download_inner(req, task, &mut writer_opt, cancel)
+            .await;
+        if let Some(w) = writer_opt {
+            w.close().await;
+        }
+        res
+    }
+
+    async fn run_unknown_size_download_inner(
+        &self,
+        req: &KernelDownloadRequest,
+        task: &mut TransferTask,
+        writer_opt: &mut Option<BoundedDiskWriter>,
+        cancel: &CancelToken,
+    ) -> Result<KernelDownloadResult, EngineError> {
         let mut loc = req.media.location.clone();
         let mut cdn_redirect: Option<CdnRedirectInfo> = None;
         let mut offset = 0u64;
@@ -1011,7 +1034,6 @@ impl TransferKernel {
 
         loop {
             if cancel.is_cancelled() {
-                drop(writer);
                 return Err(EngineError::Canceled);
             }
 
@@ -1024,10 +1046,16 @@ impl TransferKernel {
                     .cooldowns()
                     .wait_dc_ready(redirect.dc_id, Some(task.id), cancel, self.pool.bus())
                     .await?;
-                self.pool
-                    .media_pool()
-                    .get_cdn_file_chunk(redirect, dc_id, offset, req_limit, false)
-                    .await
+                tokio::select! {
+                    r = self.pool.media_pool().get_cdn_file_chunk(
+                        redirect,
+                        dc_id,
+                        offset,
+                        req_limit,
+                        false,
+                    ) => r,
+                    () = cancel.cancelled() => return Err(EngineError::Canceled),
+                }
             } else {
                 match self
                     .pool
@@ -1040,9 +1068,8 @@ impl TransferKernel {
                     .await?
                 {
                     Ok(lease) => {
-                        self.pool
-                            .media_pool()
-                            .get_file_chunk(
+                        tokio::select! {
+                            r = self.pool.media_pool().get_file_chunk(
                                 &lease,
                                 &loc,
                                 offset,
@@ -1050,8 +1077,9 @@ impl TransferKernel {
                                 false,
                                 true,
                                 req.takeout.as_ref().map(|t| t.id()),
-                            )
-                            .await
+                            ) => r,
+                            () = cancel.cancelled() => return Err(EngineError::Canceled),
+                        }
                     }
                     Err(proto_err) => Err(proto_err),
                 }
@@ -1072,6 +1100,9 @@ impl TransferKernel {
                     let got_len = chunk.bytes.len();
                     if got_len > 0 {
                         let write_off = chunk.offset;
+                        let writer = writer_opt
+                            .as_ref()
+                            .ok_or_else(|| EngineError::Io("disk writer closed".into()))?;
                         writer
                             .write_chunk(write_off, Bytes::from(chunk.bytes))
                             .await?;
@@ -1103,6 +1134,9 @@ impl TransferKernel {
                         || (got_len < req_limit as usize
                             && (!is_cdn || !offset.is_multiple_of(4096)))
                     {
+                        let writer = writer_opt
+                            .take()
+                            .ok_or_else(|| EngineError::Io("disk writer closed".into()))?;
                         let header_crc = writer.set_total_size(offset).await?;
                         let now_ms = now_unix_ms();
                         task.bitmap = ChunkBitmap::new(offset);
@@ -1496,6 +1530,11 @@ impl TransferKernel {
                 "cannot upload empty 0-byte file".to_string(),
             ));
         }
+        let src_mtime_secs = meta
+            .modified()
+            .ok()
+            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+            .map(|d| d.as_secs() as i64);
 
         let now_ms = now_unix_ms();
         let mut part_size = self.config.app.part_size.clamp(1024, MAX_UPLOAD_PART_SIZE);
@@ -1526,7 +1565,10 @@ impl TransferKernel {
                 .and_then(|raw| serde_json::from_str::<UploadResumeState>(&raw).ok());
 
             let (fid, psize) = match saved_state {
-                Some(st) if existing.bitmap.total_size() == total_size => {
+                Some(st)
+                    if existing.bitmap.total_size() == total_size
+                        && st.mtime_secs.is_none_or(|m| Some(m) == src_mtime_secs) =>
+                {
                     (st.file_id, st.part_size)
                 }
                 _ => {
@@ -1534,6 +1576,7 @@ impl TransferKernel {
                     let st = UploadResumeState {
                         file_id: fid,
                         part_size,
+                        mtime_secs: src_mtime_secs,
                     };
                     let json =
                         serde_json::to_string(&st).map_err(|e| EngineError::Io(e.to_string()))?;
@@ -1563,6 +1606,7 @@ impl TransferKernel {
             let st = UploadResumeState {
                 file_id: fid,
                 part_size,
+                mtime_secs: src_mtime_secs,
             };
             let json = serde_json::to_string(&st).map_err(|e| EngineError::Io(e.to_string()))?;
             self.storage
@@ -1689,6 +1733,11 @@ impl TransferKernel {
                 return self.handle_upload_cancel(&mut task).await;
             }
             let _ = self.mark_task_failed(&mut task, &err.to_string()).await;
+            self.pool.bus().emit(EngineEvent::Error {
+                task_id: Some(task_id),
+                message: err.to_string(),
+                retryable: err.is_retryable(),
+            });
             return Err(err);
         }
 
@@ -1698,12 +1747,39 @@ impl TransferKernel {
             BoundedDiskReader::stream_md5_hex(&req.source_path).await?
         };
 
-        self.storage.flush().await?;
         let completed_at = now_unix_ms();
+        let _ = self
+            .storage
+            .save_app_metadata(&meta_key, "null", completed_at)
+            .await;
+        self.storage.flush().await?;
         let _ = self
             .storage
             .update_task_state(task_id, TransferState::Completed, None, None, completed_at)
             .await?;
+        let elapsed_secs = upload_shared.started_at.elapsed().as_secs_f64().max(0.001);
+        let bps = (total_size as f64 / elapsed_secs) as u64;
+        self.pool.bus().emit_progress(
+            TaskProgressSnapshot {
+                task_id,
+                namespace: req.namespace.clone(),
+                kind: TransferKind::Upload,
+                state: TransferState::Completed,
+                bytes_done: total_size,
+                total_bytes: total_size,
+                chunks_done: total_parts_u64,
+                total_chunks: total_parts_u64.max(1),
+                bytes_per_sec: bps,
+                eta_seconds: Some(0),
+                active_workers: 0,
+                target_workers: self
+                    .pool
+                    .adaptive()
+                    .target_workers(home_dc, self.config.app.threads),
+                updated_at_ms: completed_at,
+            },
+            true,
+        );
         self.pool.bus().emit(EngineEvent::TaskStateChanged {
             task_id,
             from: Some(TransferState::Running),
@@ -1711,6 +1787,21 @@ impl TransferKernel {
             reason: None,
             at_ms: completed_at,
         });
+        let _ = self
+            .storage
+            .record_history(TransferHistoryEntry {
+                id: 0,
+                task_id,
+                namespace: req.namespace,
+                kind: TransferKind::Upload,
+                final_state: TransferState::Completed,
+                destination: Some(req.source_path),
+                total_bytes: total_size,
+                duration_ms: upload_shared.started_at.elapsed().as_millis() as i64,
+                completed_at_ms: completed_at,
+                error_summary: None,
+            })
+            .await;
 
         Ok(UploadedFileHandle {
             task_id,
@@ -1788,21 +1879,26 @@ impl TransferKernel {
             {
                 Ok(lease) => {
                     if shared.is_big {
-                        self.pool
-                            .media_pool()
-                            .save_big_file_part(
+                        tokio::select! {
+                            r = self.pool.media_pool().save_big_file_part(
                                 &lease,
                                 shared.file_id,
                                 part_index,
                                 shared.total_parts,
                                 payload,
-                            )
-                            .await
+                            ) => r,
+                            () = cancel.cancelled() => return Err(EngineError::Canceled),
+                        }
                     } else {
-                        self.pool
-                            .media_pool()
-                            .save_file_part(&lease, shared.file_id, part_index, payload)
-                            .await
+                        tokio::select! {
+                            r = self.pool.media_pool().save_file_part(
+                                &lease,
+                                shared.file_id,
+                                part_index,
+                                payload,
+                            ) => r,
+                            () = cancel.cancelled() => return Err(EngineError::Canceled),
+                        }
                     }
                 }
                 Err(proto_err) => Err(proto_err),
@@ -2202,20 +2298,21 @@ fn validate_existing_part_for_resume(
     if (expected_total_size > 0 && disk_len > expected_total_size) || disk_len < max_recorded_end {
         return false;
     }
-    if let Some(crc) = expected_crc {
-        let header_len = 4096u64.min(bitmap.total_size());
-        if header_len > 0 && bitmap.contains_range(0, header_len) {
-            use std::io::Read as _;
-            let Ok(mut f) = std::fs::File::open(part_path) else {
-                return false;
-            };
-            let mut buf = vec![0u8; header_len as usize];
-            if f.read_exact(&mut buf).is_err() {
-                return false;
-            }
-            if tdl_storage::compute_part_header_crc32(&buf) != crc {
-                return false;
-            }
+    let header_len = 4096u64.min(bitmap.total_size());
+    if header_len > 0 && bitmap.contains_range(0, header_len) {
+        let Some(crc) = expected_crc else {
+            return false;
+        };
+        use std::io::Read as _;
+        let Ok(mut f) = std::fs::File::open(part_path) else {
+            return false;
+        };
+        let mut buf = vec![0u8; header_len as usize];
+        if f.read_exact(&mut buf).is_err() {
+            return false;
+        }
+        if tdl_storage::compute_part_header_crc32(&buf) != crc {
+            return false;
         }
     }
     true
@@ -2229,13 +2326,11 @@ pub(crate) fn select_matching_media(
         FileLocation::Document { id, .. } => items
             .iter()
             .find(|m| matches!(m.location, FileLocation::Document { id: mid, .. } if mid == *id))
-            .cloned()
-            .or_else(|| items.first().cloned()),
+            .cloned(),
         FileLocation::Photo { id, .. } => items
             .iter()
             .find(|m| matches!(m.location, FileLocation::Photo { id: mid, .. } if mid == *id))
-            .cloned()
-            .or_else(|| items.first().cloned()),
+            .cloned(),
         FileLocation::PeerPhoto { peer, .. } => items
             .iter()
             .find(|m| {
@@ -2244,8 +2339,7 @@ pub(crate) fn select_matching_media(
                     FileLocation::PeerPhoto { peer: mp, .. } if mp.id == peer.id && mp.kind == peer.kind
                 )
             })
-            .cloned()
-            .or_else(|| items.first().cloned()),
+            .cloned(),
     }
 }
 

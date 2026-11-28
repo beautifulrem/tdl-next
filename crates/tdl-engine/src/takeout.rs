@@ -190,7 +190,11 @@ impl TakeoutManager {
                     });
                 }
 
-                match self.backend.init_takeout(&self.config).await {
+                let init_res = tokio::select! {
+                    r = self.backend.init_takeout(&self.config) => r,
+                    () = cancel.cancelled() => return Err(EngineError::Canceled),
+                };
+                match init_res {
                     Ok(id) => {
                         let active_users = Arc::new(AtomicUsize::new(1));
                         let finished = Arc::new(AtomicBool::new(false));
