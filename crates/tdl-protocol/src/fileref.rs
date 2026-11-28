@@ -444,26 +444,6 @@ pub(crate) fn extract_messages_from_tl(
                     .map(from_tl_entities)
                     .unwrap_or_default();
                 let media = m.media.as_ref().and_then(|med| extract_media(med, origin));
-                let raw_json = Some(serde_json::json!({
-                    "id": m.id,
-                    "peer_id": peer.id,
-                    "from_id": from_id,
-                    "date": m.date,
-                    "edit_date": m.edit_date,
-                    "message": m.message,
-                    "grouped_id": m.grouped_id,
-                    "reply_to_msg_id": reply_to_msg_id,
-                    "reply_to_top_id": reply_to_top_id,
-                    "views": m.views,
-                    "forwards": m.forwards,
-                    "mentioned": m.mentioned,
-                    "silent": m.silent,
-                    "from_scheduled": m.from_scheduled,
-                    "pinned": m.pinned,
-                    "noforwards": m.noforwards,
-                    "post": m.post,
-                    "out": m.out,
-                }));
                 Some(MessageSummary {
                     id: m.id,
                     peer,
@@ -482,7 +462,7 @@ pub(crate) fn extract_messages_from_tl(
                     pinned: m.pinned,
                     noforwards: m.noforwards,
                     entities,
-                    raw_json,
+                    raw_json: None,
                 })
             }
             _ => None,

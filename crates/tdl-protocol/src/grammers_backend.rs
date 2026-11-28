@@ -1110,7 +1110,7 @@ impl MtprotoBackend for GrammersBackend {
                             username: None,
                             is_forum: false,
                             is_broadcast: false,
-                            is_megagroup: true,
+                            is_megagroup: false,
                             noforwards: ch.noforwards,
                             top_message: d.top_message,
                         });
@@ -1253,6 +1253,7 @@ impl MtprotoBackend for GrammersBackend {
         let handle = self.main.read().await.handle.clone();
         let home_dc = self.session.home_dc_id();
         let mut out = Vec::new();
+        let mut seen_user_ids: HashSet<i64> = HashSet::new();
         match peer.kind {
             PeerIdKind::Channel => {
                 let tl_filter = match filter {
@@ -1281,7 +1282,7 @@ impl MtprotoBackend for GrammersBackend {
                         )
                     }
                 };
-                let mut offset = 0;
+                let mut offset = 0i32;
                 loop {
                     let tl::enums::channels::ChannelParticipants::Participants(batch) =
                         invoke_dc_with_timeout(
@@ -1300,9 +1301,15 @@ impl MtprotoBackend for GrammersBackend {
                     else {
                         break;
                     };
-                    let step = batch.participants.len().max(batch.users.len());
+                    let step = if !batch.participants.is_empty() {
+                        batch.participants.len()
+                    } else {
+                        batch.users.len()
+                    };
                     for u in batch.users {
-                        if let tl::enums::User::User(user) = u {
+                        if let tl::enums::User::User(user) = u
+                            && seen_user_ids.insert(user.id)
+                        {
                             out.push(UserSummary {
                                 id: user.id,
                                 access_hash: user.access_hash,
@@ -1314,10 +1321,13 @@ impl MtprotoBackend for GrammersBackend {
                             });
                         }
                     }
-                    if step == 0 || out.len() >= batch.count as usize {
+                    if step == 0 {
                         break;
                     }
-                    offset += step as i32;
+                    offset = offset.saturating_add(step as i32);
+                    if (offset as usize) >= batch.count.max(0) as usize {
+                        break;
+                    }
                 }
             }
             PeerIdKind::Chat => {
@@ -1329,7 +1339,9 @@ impl MtprotoBackend for GrammersBackend {
                 )
                 .await?;
                 for u in full.users {
-                    if let tl::enums::User::User(user) = u {
+                    if let tl::enums::User::User(user) = u
+                        && seen_user_ids.insert(user.id)
+                    {
                         out.push(UserSummary {
                             id: user.id,
                             access_hash: user.access_hash,

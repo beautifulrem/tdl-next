@@ -487,7 +487,11 @@ async fn stream_export_chat_to_file(
                 file: file_str,
                 date: opts.with_content.then_some(msg.date),
                 text: opts.with_content.then(|| msg.text.clone()),
-                raw: opts.raw.then(|| msg.raw_json.clone()).flatten(),
+                raw: opts.raw.then(|| {
+                    msg.raw_json
+                        .clone()
+                        .unwrap_or_else(|| synthesize_raw_message_json(&msg))
+                }),
             };
 
             if exported_count > 0 {
@@ -626,6 +630,26 @@ pub(crate) async fn export_users(
         banned_count: buckets[3].2.len(),
         bots_count: buckets[4].2.len(),
         skipped_buckets,
+    })
+}
+
+fn synthesize_raw_message_json(msg: &tdl_protocol::MessageSummary) -> serde_json::Value {
+    serde_json::json!({
+        "id": msg.id,
+        "peer_id": msg.peer.id,
+        "from_id": msg.from_id,
+        "date": msg.date,
+        "message": msg.text,
+        "grouped_id": msg.grouped_id,
+        "reply_to_msg_id": msg.reply_to_msg_id,
+        "reply_to_top_id": msg.reply_to_top_id,
+        "views": msg.views,
+        "forwards": msg.forwards,
+        "mentioned": msg.mentioned,
+        "silent": msg.silent,
+        "from_scheduled": msg.from_scheduled,
+        "pinned": msg.pinned,
+        "noforwards": msg.noforwards,
     })
 }
 
