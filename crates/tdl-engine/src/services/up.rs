@@ -133,7 +133,14 @@ pub(crate) async fn submit_upload(
         ));
     }
 
-    let discovered = collect_upload_files(&opts.paths, &include_exts, &exclude_exts)?;
+    let paths_for_scan = opts.paths.clone();
+    let inc_for_scan = include_exts.clone();
+    let exc_for_scan = exclude_exts.clone();
+    let discovered = tokio::task::spawn_blocking(move || {
+        collect_upload_files(&paths_for_scan, &inc_for_scan, &exc_for_scan)
+    })
+    .await
+    .map_err(|e| EngineError::Io(format!("upload file discovery task panicked: {e}")))??;
     if discovered.is_empty() {
         return Err(EngineError::InvalidInput(
             "no eligible files found to upload".to_string(),
@@ -146,21 +153,30 @@ pub(crate) async fn submit_upload(
         _ => (String::new(), Vec::new()),
     };
 
-    let mut prepared = Vec::with_capacity(discovered.len());
-    for file in discovered {
-        if cancel.is_cancelled() {
-            return Err(EngineError::Canceled);
-        }
-        let item = prepare_upload_item(
-            file,
-            &opts,
-            &target_peer,
-            topic_id,
-            &caption,
-            &caption_entities,
-        )?;
-        prepared.push(item);
+    if cancel.is_cancelled() {
+        return Err(EngineError::Canceled);
     }
+    let opts_for_prep = opts.clone();
+    let peer_for_prep = target_peer.clone();
+    let cap_for_prep = caption.clone();
+    let ents_for_prep = caption_entities.clone();
+    let prepared = tokio::task::spawn_blocking(move || {
+        let mut out = Vec::with_capacity(discovered.len());
+        for file in discovered {
+            let item = prepare_upload_item(
+                file,
+                &opts_for_prep,
+                &peer_for_prep,
+                topic_id,
+                &cap_for_prep,
+                &ents_for_prep,
+            )?;
+            out.push(item);
+        }
+        Ok::<_, EngineError>(out)
+    })
+    .await
+    .map_err(|e| EngineError::Io(format!("upload item preparation task panicked: {e}")))??;
 
     let batches = group_upload_batches(prepared, opts.group);
     let mut thumb_ref_counts: HashMap<PathBuf, usize> = HashMap::new();
@@ -279,7 +295,7 @@ pub(crate) async fn submit_upload(
                 }
                 UploadKind::Video(vm) => {
                     handle.descriptor.video_meta = Some(vm);
-                    handle.descriptor.nosound_video = in_album;
+                    handle.descriptor.nosound_video = false;
                 }
                 UploadKind::Audio => {
                     handle.descriptor.audio_meta = item.audio_meta.clone();

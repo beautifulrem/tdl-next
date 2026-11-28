@@ -209,8 +209,16 @@ pub(crate) async fn list_chats(
                         title: t.title,
                     })
                     .collect(),
-                Err(ProtocolError::NotFound(_) | ProtocolError::PermissionDenied(_)) => {
-                    continue;
+                Err(ProtocolError::NotFound(msg) | ProtocolError::PermissionDenied(msg)) => {
+                    engine.bus().emit(EngineEvent::LogNotice {
+                        level: NoticeLevel::Warn,
+                        task_id: None,
+                        message: format!(
+                            "unable to list forum topics for dialog {} ('{}'): {msg}",
+                            d.peer.id, d.title
+                        ),
+                    });
+                    Vec::new()
                 }
                 Err(err) => return Err(EngineError::from(err)),
             }
@@ -306,49 +314,19 @@ pub(crate) async fn export_chat(
     let mut json_chat_id = peer.id;
 
     if thread_id.is_some() && peer.kind == PeerIdKind::Channel {
-        let dialog_opt = retry_on_flood_raw(engine, cancel, || engine.backend().list_dialogs())
-            .await?
-            .ok()
-            .and_then(|ds| {
-                ds.into_iter()
-                    .find(|d| d.peer.kind == PeerIdKind::Channel && d.peer.id == peer.id)
-            });
-
-        match dialog_opt {
-            Some(d) if d.is_broadcast => {
-                let linked =
-                    retry_on_flood(engine, cancel, || engine.backend().get_linked_chat(&peer))
-                        .await?
-                        .ok_or_else(|| {
-                            EngineError::NotFound(
-                                "channel has no linked discussion group".to_string(),
-                            )
-                        })?;
-                json_chat_id = linked.id;
-            }
-            Some(_) => {
-                // Known non-broadcast megagroup/forum in dialogs: keep peer.id
-            }
-            None => {
-                // Not in user's dialogs (e.g., unjoined public broadcast channel or unjoined megagroup):
-                // check `is_broadcast` first so megagroup back-links never overwrite `json_chat_id`.
-                let is_broadcast = retry_on_flood(engine, cancel, || {
-                    engine.backend().get_channel_summary(&peer)
-                })
-                .await?
-                .is_some_and(|s| s.is_broadcast);
-                if is_broadcast {
-                    let linked =
-                        retry_on_flood(engine, cancel, || engine.backend().get_linked_chat(&peer))
-                            .await?
-                            .ok_or_else(|| {
-                                EngineError::NotFound(
-                                    "channel has no linked discussion group".to_string(),
-                                )
-                            })?;
-                    json_chat_id = linked.id;
-                }
-            }
+        let is_broadcast = retry_on_flood(engine, cancel, || {
+            engine.backend().get_channel_summary(&peer)
+        })
+        .await?
+        .is_some_and(|s| s.is_broadcast);
+        if is_broadcast {
+            let linked =
+                retry_on_flood(engine, cancel, || engine.backend().get_linked_chat(&peer))
+                    .await?
+                    .ok_or_else(|| {
+                        EngineError::NotFound("channel has no linked discussion group".to_string())
+                    })?;
+            json_chat_id = linked.id;
         }
     }
 
@@ -712,15 +690,27 @@ fn open_atomic_json_part(
         .file_name()
         .and_then(|s| s.to_str())
         .ok_or_else(|| EngineError::UnsafePath("output path missing file name".to_string()))?;
-    let part_name = format!(".{file_name}.{}.part", TransferId::new().as_uuid().simple());
+    let suffix = format!(".{}.part", TransferId::new().as_uuid().simple());
+    let max_prefix_bytes = 255usize.saturating_sub(1 + suffix.len());
+    let bounded_prefix = truncate_utf8_boundary(file_name, max_prefix_bytes);
+    let part_name = if bounded_prefix.is_empty() {
+        format!(".export{suffix}")
+    } else {
+        format!(".{bounded_prefix}{suffix}")
+    };
     let part_path = match output.parent() {
         Some(p) if !p.as_os_str().is_empty() => p.join(part_name),
         _ => PathBuf::from(part_name),
     };
     let part_str = part_path.display().to_string();
-    let file = OpenOptions::new()
-        .write(true)
-        .create_new(true)
+    let mut open_opts = OpenOptions::new();
+    open_opts.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        open_opts.mode(0o600);
+    }
+    let file = open_opts
         .open(&part_path)
         .map_err(|e| EngineError::from_io_with_path(&part_str, e))?;
 
@@ -732,6 +722,17 @@ fn open_atomic_json_part(
             active: true,
         },
     ))
+}
+
+fn truncate_utf8_boundary(s: &str, max_bytes: usize) -> &str {
+    if s.len() <= max_bytes {
+        return s;
+    }
+    let mut end = max_bytes;
+    while end > 0 && !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    &s[..end]
 }
 
 fn finalize_atomic_json_part(

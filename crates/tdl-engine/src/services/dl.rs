@@ -349,6 +349,9 @@ async fn execute_download_plan(
         engine.storage().get_tasks_by_ids(&ids).await?
     };
 
+    let mut first_err: Option<EngineError> = None;
+    let mut seen_dest_paths: HashSet<PathBuf> = HashSet::new();
+
     for cand in candidates {
         let (task_id, restart) = if opts.restart {
             (cand.det_id, true)
@@ -360,10 +363,17 @@ async fn execute_download_plan(
                     summary.skipped_existing += 1;
                     continue;
                 } else {
-                    return Err(EngineError::InvalidInput(format!(
+                    let err = EngineError::InvalidInput(format!(
                         "destination '{}' already exists and overwrite is disabled",
                         cand.final_safe.as_path().display()
-                    )));
+                    ));
+                    summary
+                        .failed
+                        .push((format!("{}/{}", cand.peer.id, cand.msg.id), err.to_string()));
+                    if first_err.is_none() {
+                        first_err = Some(err);
+                    }
+                    continue;
                 }
             } else {
                 (cand.det_id, false)
@@ -371,6 +381,20 @@ async fn execute_download_plan(
         } else {
             (cand.det_id, false)
         };
+
+        if !seen_dest_paths.insert(cand.final_safe.as_path().to_path_buf()) {
+            let err = EngineError::InvalidInput(format!(
+                "duplicate destination '{}' in download batch; include '{{{{ .MessageID }}}}' in template",
+                cand.final_safe.as_path().display()
+            ));
+            summary
+                .failed
+                .push((format!("{}/{}", cand.peer.id, cand.msg.id), err.to_string()));
+            if first_err.is_none() {
+                first_err = Some(err);
+            }
+            continue;
+        }
 
         planned.push(PlannedItem {
             peer: cand.peer,
@@ -407,7 +431,6 @@ async fn execute_download_plan(
     let delay = engine.config().app.delay;
     let mut join_set: JoinSet<(String, Result<KernelDownloadResult, EngineError>)> = JoinSet::new();
     let mut idx = 0usize;
-    let mut first_err: Option<EngineError> = None;
 
     while idx < planned.len() || !join_set.is_empty() {
         while join_set.len() < concurrency && idx < planned.len() {
@@ -557,6 +580,7 @@ pub(crate) async fn prepare_serve_session(
 
     let mut entries = Vec::new();
     let mut seen: HashSet<(i64, i32)> = HashSet::new();
+    let mut skipped_unknown_size = 0usize;
     let res: Result<(), EngineError> = async {
         for spec in dialog_specs {
             let ids: Vec<i32> = spec.items.iter().map(|(id, _)| *id).collect();
@@ -572,13 +596,24 @@ pub(crate) async fn prepare_serve_session(
                     if msg.media.is_none() || !seen.insert((spec.peer.id, msg.id)) {
                         continue;
                     }
+                    let Some(total_size) = msg.media.as_ref().and_then(|m| m.size) else {
+                        skipped_unknown_size += 1;
+                        engine.bus().emit(EngineEvent::LogNotice {
+                            level: NoticeLevel::Warn,
+                            task_id: None,
+                            message: format!(
+                                "skipping message {}/{} in serve because media byte size is unknown",
+                                spec.peer.id, msg.id
+                            ),
+                        });
+                        continue;
+                    };
                     let file_name = media_display_name(&msg);
                     let mime_type = msg
                         .media
                         .as_ref()
                         .and_then(|m| m.mime_type.clone())
                         .unwrap_or_else(|| "application/octet-stream".to_string());
-                    let total_size = msg.media.as_ref().and_then(|m| m.size).unwrap_or(0);
                     let mtime = Some(i64::from(msg.date));
                     let media = MediaDescriptor::try_from(msg.clone())?;
                     entries.push(ServeMediaEntry {
@@ -592,6 +627,11 @@ pub(crate) async fn prepare_serve_session(
                     });
                 }
             }
+        }
+        if entries.is_empty() && skipped_unknown_size > 0 {
+            return Err(EngineError::InvalidInput(
+                "no streamable media with known byte size found for serve".to_string(),
+            ));
         }
         Ok(())
     }

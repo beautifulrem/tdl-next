@@ -147,14 +147,21 @@ pub(crate) async fn submit_forward(
         ));
     }
 
-    let dialogs_map: HashMap<(PeerIdKind, i64), DialogSummary> =
-        retry_on_flood(engine, &cancel, || engine.backend().list_dialogs())
-            .await?
-            .into_iter()
-            .map(|d| ((d.peer.kind, d.peer.id), d))
-            .collect();
-    let to_peer_label = resolve_target_label(raw_to, &target_peer, &dialogs_map);
+    let to_peer_label = if !raw_to.is_empty() {
+        raw_to.to_string()
+    } else if opts.dry_run && target_peer.kind == PeerIdKind::Channel {
+        retry_on_flood(engine, &cancel, || {
+            engine.backend().get_channel_summary(&target_peer)
+        })
+        .await?
+        .and_then(|d| d.username.filter(|u| !u.is_empty()).or(Some(d.title)))
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "self".to_string())
+    } else {
+        "self".to_string()
+    };
 
+    let mut channel_summaries: HashMap<i64, Option<DialogSummary>> = HashMap::new();
     let mut summary = ForwardSummary::default();
     let mut seen_msgs: HashSet<(PeerIdKind, i64, i32)> = HashSet::new();
     let mut units: Vec<ForwardUnit> = Vec::new();
@@ -164,8 +171,21 @@ pub(crate) async fn submit_forward(
             return Err(EngineError::Canceled);
         }
 
-        let dlg_opt = dialogs_map.get(&(spec.peer.kind, spec.peer.id));
-        let from_noforwards = dlg_opt.is_some_and(|d| d.noforwards);
+        let from_noforwards = if spec.peer.kind == PeerIdKind::Channel {
+            if let Some(cached) = channel_summaries.get(&spec.peer.id) {
+                cached.as_ref().is_some_and(|d| d.noforwards)
+            } else {
+                let fetched = retry_on_flood(engine, &cancel, || {
+                    engine.backend().get_channel_summary(&spec.peer)
+                })
+                .await?;
+                let nf = fetched.as_ref().is_some_and(|d| d.noforwards);
+                channel_summaries.insert(spec.peer.id, fetched);
+                nf
+            }
+        } else {
+            false
+        };
 
         let mut single_by_id: BTreeMap<i32, bool> = BTreeMap::new();
         for (id, single) in spec.items {
@@ -303,7 +323,7 @@ pub(crate) async fn submit_forward(
             continue;
         }
 
-        let cloned_ids = clone_unit(
+        let (cloned_ids, cloned_count) = clone_unit(
             engine,
             &opts,
             &unit,
@@ -314,7 +334,7 @@ pub(crate) async fn submit_forward(
             &cancel,
         )
         .await?;
-        summary.cloned_count += unit.msgs.len();
+        summary.cloned_count += cloned_count;
         summary.sent_message_ids.extend(cloned_ids);
     }
 
@@ -334,17 +354,23 @@ async fn clone_unit(
     edited_caption: Option<&(String, Vec<MessageEntityData>)>,
     has_protected: bool,
     cancel: &CancelToken,
-) -> Result<Vec<i32>, EngineError> {
+) -> Result<(Vec<i32>, usize), EngineError> {
     let all_text_only = unit.msgs.iter().all(|m| m.media.is_none());
     if all_text_only {
         let mut sent = Vec::new();
+        let mut cloned_msgs = 0usize;
         for m in &unit.msgs {
             let (text, entities) = resolve_cloned_text(m, edited_caption, opts.drop_captions);
             if text.is_empty() {
-                return Err(EngineError::InvalidInput(format!(
-                    "cannot clone empty text-only message {}/{}",
-                    unit.from_peer.id, m.id
-                )));
+                engine.bus().emit(EngineEvent::LogNotice {
+                    level: NoticeLevel::Warn,
+                    task_id: None,
+                    message: format!(
+                        "skipping unsupported empty/service message {}/{} during clone",
+                        unit.from_peer.id, m.id
+                    ),
+                });
+                continue;
             }
             let req = SendTextRequest {
                 target: target_peer.clone(),
@@ -359,15 +385,48 @@ async fn clone_unit(
                 engine.backend().send_text_message(req.clone())
             })
             .await?;
+            cloned_msgs += 1;
             sent.extend(ids);
         }
-        return Ok(sent);
+        return Ok((sent, cloned_msgs));
+    }
+
+    let mut text_sent_ids = Vec::new();
+    let mut text_cloned_count = 0usize;
+    for m in unit.msgs.iter().filter(|m| m.media.is_none()) {
+        let (text, entities) = resolve_cloned_text(m, edited_caption, opts.drop_captions);
+        if text.is_empty() {
+            engine.bus().emit(EngineEvent::LogNotice {
+                level: NoticeLevel::Warn,
+                task_id: None,
+                message: format!(
+                    "skipping unsupported empty/service message {}/{} during clone",
+                    unit.from_peer.id, m.id
+                ),
+            });
+            continue;
+        }
+        let req = SendTextRequest {
+            target: target_peer.clone(),
+            text,
+            entities,
+            reply_to_msg_id: None,
+            reply_to_topic_id: topic_id,
+            silent: opts.silent,
+            no_webpage: false,
+        };
+        let ids = retry_on_flood(engine, cancel, || {
+            engine.backend().send_text_message(req.clone())
+        })
+        .await?;
+        text_cloned_count += 1;
+        text_sent_ids.extend(ids);
     }
 
     // Separate or check if all items have media suitable for existing-media copy
     let media_msgs: Vec<&MessageSummary> = unit.msgs.iter().filter(|m| m.media.is_some()).collect();
 
-    let mut existing_sent_ids = Vec::new();
+    let mut existing_sent_ids = text_sent_ids;
     let mut remaining_start_idx = 0usize;
 
     if !has_protected
@@ -432,7 +491,7 @@ async fn clone_unit(
             }
         }
         if !fallback_to_stage {
-            return Ok(existing_sent_ids);
+            return Ok((existing_sent_ids, text_cloned_count + media_msgs.len()));
         }
     }
 
@@ -519,6 +578,7 @@ async fn clone_unit(
             if let Some(ref med) = m.media {
                 up_handle.descriptor.video_meta = med.video_meta;
                 up_handle.descriptor.audio_meta = med.audio_meta.clone();
+                up_handle.descriptor.nosound_video = false;
             }
             descriptors.push(up_handle.descriptor);
         }
@@ -535,7 +595,7 @@ async fn clone_unit(
         sent_ids.extend(batch_ids);
     }
 
-    Ok(sent_ids)
+    Ok((sent_ids, text_cloned_count + media_msgs.len()))
 }
 
 fn resolve_cloned_text(
@@ -640,25 +700,4 @@ async fn collect_forward_sources(
         .into_values()
         .map(|(peer, items)| ForwardSourceSpec { peer, items })
         .collect())
-}
-
-fn resolve_target_label(
-    raw_key: &str,
-    target_peer: &PeerRefData,
-    dialogs_map: &HashMap<(PeerIdKind, i64), DialogSummary>,
-) -> String {
-    if !raw_key.is_empty() {
-        return raw_key.to_string();
-    }
-    if let Some(dlg) = dialogs_map.get(&(target_peer.kind, target_peer.id)) {
-        if let Some(ref username) = dlg.username
-            && !username.is_empty()
-        {
-            return username.clone();
-        }
-        if !dlg.title.is_empty() {
-            return dlg.title.clone();
-        }
-    }
-    "self".to_string()
 }

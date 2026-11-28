@@ -44,7 +44,11 @@ where
         if cancel.is_cancelled() {
             return Err(EngineError::Canceled);
         }
-        match op().await {
+        let outcome = tokio::select! {
+            res = op() => res,
+            () = cancel.cancelled() => return Err(EngineError::Canceled),
+        };
+        match outcome {
             Ok(val) => return Ok(Ok(val)),
             Err(ProtocolError::FloodWait { seconds, premium }) => {
                 flood_attempts += 1;
