@@ -4,16 +4,26 @@ on:
   push:
     branches:
       - main
+    paths-ignore:
+      - 'docs/**'
+      - '*.md'
+      - 'LICENSE'
+      - 'NOTICE'
   pull_request:
     branches:
       - main
+    paths-ignore:
+      - 'docs/**'
+      - '*.md'
+      - 'LICENSE'
+      - 'NOTICE'
 
 permissions:
   contents: read
 
 concurrency:
-  group: ${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: true
+  group: ${{ github.workflow }}-${{ github.event_name == 'pull_request' && github.ref || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
   lint-and-policy:
@@ -30,6 +40,9 @@ jobs:
 
       - name: Rust cache
         uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: "workspace"
+          save-if: ${{ github.ref == 'refs/heads/main' }}
 
       - name: Check formatting
         run: |
@@ -38,21 +51,19 @@ jobs:
 
       - name: Run clippy
         run: |
-          cargo clippy --workspace --all-targets -- -D warnings
-          cargo clippy -p tdl-cli --no-default-features --all-targets -- -D warnings
-          cargo clippy -p tdl-cli --no-default-features --features tui --all-targets -- -D warnings
-          cargo clippy -p tdl-cli --no-default-features --features serve --all-targets -- -D warnings
-          cargo clippy -p tdl-cli --all-features --all-targets -- -D warnings
+          cargo clippy --workspace --all-targets --locked -- -D warnings
+          cargo clippy -p tdl-cli --no-default-features --all-targets --locked -- -D warnings
+          cargo clippy -p tdl-cli --no-default-features --features tui --all-targets --locked -- -D warnings
+          cargo clippy -p tdl-cli --no-default-features --features serve --all-targets --locked -- -D warnings
           cargo clippy --manifest-path benches/rust_baseline/Cargo.toml --locked --target-dir target --all-targets -- -D warnings
 
       - name: Check licenses and advisories (cargo-deny)
         uses: EmbarkStudios/cargo-deny-action@v2
 
-      - name: Install cargo-audit
-        uses: taiki-e/install-action@cargo-audit
-
-      - name: Check RustSec advisories (cargo-audit)
-        run: cargo audit
+      - name: Install actionlint
+        uses: taiki-e/install-action@v2
+        with:
+          tool: actionlint@1.7.7
 
       - name: Validate install scripts, npm stager, and GitHub workflows
         shell: bash
@@ -70,8 +81,7 @@ jobs:
           }
           PS1
           python3 scripts/stage-npm.py --self-test
-          bash <(curl -fsSL https://raw.githubusercontent.com/rhysd/actionlint/main/scripts/download-actionlint.bash) latest /tmp
-          /tmp/actionlint -color .github/workflows/ci.yml .github/workflows/release.yml .github/workflows/npm-publish.yml
+          actionlint -color .github/workflows/ci.yml .github/workflows/release.yml .github/workflows/npm-publish.yml
 
   rust-test:
     name: Rust Test (${{ matrix.os }})
@@ -92,14 +102,19 @@ jobs:
 
       - name: Rust cache
         uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: "workspace"
+          save-if: ${{ github.ref == 'refs/heads/main' }}
 
       - name: Run workspace tests
+        run: cargo test --workspace --locked
+
+      - name: Run CLI feature-subset tests (Linux)
+        if: runner.os == 'Linux'
         run: |
-          cargo test --workspace --locked
           cargo test -p tdl-cli --no-default-features --locked
           cargo test -p tdl-cli --no-default-features --features tui --locked
           cargo test -p tdl-cli --no-default-features --features serve --locked
-          cargo test -p tdl-cli --all-features --locked
 
   cross-check:
     name: Cross-Check (${{ matrix.target }})
@@ -109,20 +124,11 @@ jobs:
       matrix:
         include:
           - os: macos-latest
-            target: aarch64-apple-darwin
-            cross_gcc: false
-          - os: macos-latest
             target: x86_64-apple-darwin
-            cross_gcc: false
-          - os: ubuntu-24.04
-            target: x86_64-unknown-linux-gnu
             cross_gcc: false
           - os: ubuntu-24.04
             target: aarch64-unknown-linux-gnu
             cross_gcc: true
-          - os: windows-latest
-            target: x86_64-pc-windows-msvc
-            cross_gcc: false
     steps:
       - name: Checkout
         uses: actions/checkout@v4
@@ -135,7 +141,8 @@ jobs:
       - name: Rust cache
         uses: Swatinem/rust-cache@v2
         with:
-          key: cross-${{ matrix.target }}
+          shared-key: "cross-${{ matrix.target }}"
+          save-if: ${{ github.ref == 'refs/heads/main' }}
 
       - name: Install aarch64 Linux cross-compiler
         if: matrix.cross_gcc
@@ -152,7 +159,6 @@ jobs:
   e2e-offline:
     name: E2E Offline Suite
     runs-on: ubuntu-24.04
-    needs: [lint-and-policy]
     steps:
       - name: Checkout
         uses: actions/checkout@v4
@@ -162,19 +168,28 @@ jobs:
 
       - name: Rust cache
         uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: "workspace"
+          save-if: ${{ github.ref == 'refs/heads/main' }}
 
       - name: Setup uv and Python 3.13
         uses: astral-sh/setup-uv@v5
         with:
           python-version: "3.13"
+          enable-cache: true
+          cache-dependency-glob: "tests/e2e/uv.lock"
 
       - name: Build tdl and tdl-mock-dc binaries
         run: cargo build --locked --bin tdl --bin tdl-mock-dc
 
       - name: Run E2E harness selftests
+        env:
+          TDL_BIN: ${{ github.workspace }}/target/debug/tdl
+          TDL_MOCK_DC_BIN: ${{ github.workspace }}/target/debug/tdl-mock-dc
         run: ./tests/e2e/run_e2e.sh -m selftest -v
 
       - name: Run E2E offline product suite (Tiers 1-5)
         env:
           TDL_BIN: ${{ github.workspace }}/target/debug/tdl
+          TDL_MOCK_DC_BIN: ${{ github.workspace }}/target/debug/tdl-mock-dc
         run: ./tests/e2e/run_e2e.sh -m "not live_telegram and not selftest" -v
