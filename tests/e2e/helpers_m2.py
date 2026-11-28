@@ -14,7 +14,7 @@ from harness.fixtures import (
     make_deterministic_bytes,
     write_tdata,
 )
-from harness.mock_dc_client import MockFile, MockMessage, MultiDcMockCluster
+from harness.mock_mtproto import MockFile, MockMessage, MultiDcMockCluster
 from harness.pty_driver import PtySession
 
 if TYPE_CHECKING:

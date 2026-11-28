@@ -20,14 +20,6 @@ if [[ -z "${TDL_BIN:-}" && "$TDL_E2E_TARGET" == "rust" ]]; then
     fi
 fi
 
-if [[ -z "${TDL_MOCK_DC_BIN:-}" && "$TDL_E2E_TARGET" == "rust" ]]; then
-    if [[ -x "$REPO_ROOT/target/debug/tdl-mock-dc" ]]; then
-        export TDL_MOCK_DC_BIN="$REPO_ROOT/target/debug/tdl-mock-dc"
-    elif [[ -x "$REPO_ROOT/target/release/tdl-mock-dc" ]]; then
-        export TDL_MOCK_DC_BIN="$REPO_ROOT/target/release/tdl-mock-dc"
-    fi
-fi
-
 if [[ -n "${TDL_E2E_PYTHON:-}" ]]; then
     PYTHON_BIN="$TDL_E2E_PYTHON"
 else

@@ -112,34 +112,6 @@ def tdl_bin(tdl_target: str) -> Path:
     )
 
 
-@pytest.fixture(scope="session")
-def tdl_mock_dc_bin(tdl_target: str) -> Path:
-    del tdl_target
-    explicit = os.environ.get("TDL_MOCK_DC_BIN")
-    if explicit:
-        p = Path(explicit).expanduser().resolve()
-        if not (p.is_file() and os.access(p, os.X_OK)):
-            pytest.fail(
-                f"TDL_MOCK_DC_BIN={explicit!r} does not exist or is not executable"
-            )
-        return p
-
-    exe_name = "tdl-mock-dc.exe" if os.name == "nt" else "tdl-mock-dc"
-    candidates = [
-        REPO_ROOT / "target" / "debug" / exe_name,
-        REPO_ROOT / "target" / "release" / exe_name,
-    ]
-    for cand in candidates:
-        if cand.is_file() and os.access(cand, os.X_OK):
-            return cand
-
-    pytest.fail(
-        "TDL_MOCK_DC_BIN is not set and no binary was found at "
-        f"{candidates[0]} or {candidates[1]}. "
-        "Build it (`cargo build --bin tdl-mock-dc`) or set TDL_MOCK_DC_BIN=/path/to/tdl-mock-dc."
-    )
-
-
 @pytest.fixture
 def runner(tdl_bin: Path, sandbox: Sandbox) -> Iterator[TdlRunner]:
     r = TdlRunner(tdl_bin, sandbox)

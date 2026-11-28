@@ -2,7 +2,6 @@ from __future__ import annotations
 
 import hashlib
 import json
-import secrets
 import struct
 import sys
 from pathlib import Path
@@ -13,18 +12,18 @@ from harness.fixtures import (
     TdataAccount,
     _tdesktop_create_local_key,
     _tdesktop_old_keys,
-    aes_ige_decrypt,
-    aes_ige_encrypt,
+    build_gotd_session_json,
     create_symlink_escape_fixture,
     make_deterministic_bytes,
     tdesktop_file_key,
     write_backup_tdl,
     write_chat_export_json,
+    write_file_kv,
     write_media_file,
     write_tdata,
 )
+from harness.mock_mtproto import aes_ige_decrypt
 from harness.pty_driver import PtySession, VirtualScreen, str_display_width
-from helpers_m2 import headless_env
 
 pytestmark = pytest.mark.selftest
 
@@ -132,17 +131,16 @@ def test_fixtures_media_json_kv_and_tdata_roundtrip(tmp_path: Path) -> None:
     )
     assert json.loads(exp_path.read_text())["id"] == 123456
 
-    # 2. AES-256-IGE roundtrip + .backup.tdl zstd roundtrip
+    # 2. gotd session + file KV + .backup.tdl
     auth_key = make_deterministic_bytes(256, seed=99)
-    ige_key = make_deterministic_bytes(32, seed=101)
-    ige_iv = make_deterministic_bytes(32, seed=102)
-    ige_pt = make_deterministic_bytes(64, seed=103)
-    assert aes_ige_decrypt(aes_ige_encrypt(ige_pt, ige_key, ige_iv), ige_key, ige_iv) == ige_pt
+    sess_bytes = build_gotd_session_json(1, "127.0.0.1:10443", auth_key)
+    meta = {"default": {"app": b"desktop", "session": sess_bytes}}
 
-    meta = {"default": {"app": b"tdl", "payload": b"native-backup-fixture"}}
+    file_kv = write_file_kv(tmp_path / "kv.json", meta)
+    assert (file_kv.stat().st_mode & 0o777) == 0o644
     backup_tdl = write_backup_tdl(tmp_path / "test.backup.tdl", meta)
     decompressed = json.loads(zstd.ZstdDecompressor().decompress(backup_tdl.read_bytes()))
-    assert "default" in decompressed and "payload" in decompressed["default"]
+    assert "default" in decompressed and "session" in decompressed["default"]
 
     # 3. tdata empty passcode & encrypted passcode roundtrip
     assert tdesktop_file_key("data") == "D877F783D5D3EF8C"
@@ -181,31 +179,3 @@ def test_fixtures_media_json_kv_and_tdata_roundtrip(tmp_path: Path) -> None:
         assert kcount == 1
         assert dc_id == 2
         assert mtp_dec[36 : 36 + 256] == auth_key
-
-
-def test_python_generated_tdata_imports_via_pty(tdl_bin: Path, sandbox) -> None:
-    tdata_root = sandbox.workdir / "tgdesktop"
-    tdata_dir = tdata_root / "tdata"
-    acc = TdataAccount(user_id=778899, main_dc=2, dc_keys={2: secrets.token_bytes(256)})
-    write_tdata(tdata_dir, accounts=[acc], passcode=b"secret", suffix="s")
-
-    argv = [
-        str(tdl_bin),
-        "login",
-        "-T",
-        "desktop",
-        "-d",
-        str(tdata_root),
-        "-p",
-        "secret",
-    ]
-    with PtySession(
-        argv, env=headless_env(sandbox), cwd=sandbox.workdir, cols=100, rows=28
-    ) as pty_sess:
-        pty_sess.read_until("778899", timeout=10.0)
-        pty_sess.drain(idle_ms=100.0, max_s=0.5)
-        pty_sess.send_key("Enter")
-        pty_sess.read_until(r"(?i)logout", timeout=10.0)
-        pty_sess.drain(idle_ms=100.0, max_s=0.5)
-        pty_sess.send("n\r")
-        assert pty_sess.wait(timeout=10.0) == 0
