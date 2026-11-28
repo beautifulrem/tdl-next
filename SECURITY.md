@@ -1,35 +1,37 @@
 # Security Policy
 
-## Supported Versions
+## Supported versions
+
+Security fixes go into the latest release. Please upgrade before reporting.
 
 | Version | Supported |
 |---|---|
-| `0.1.x` (`main` / latest release & release candidates) | Yes |
-| Legacy Go baseline (`Go` branch) | No (archived reference only) |
+| 0.1.x | Yes |
+| Pre-releases older than the latest release | No |
+| Go `tdl` (the [`Go`](https://github.com/beautifulrem/tdl-next/tree/Go) branch) | No |
 
-## Reporting a Vulnerability
+## Reporting a vulnerability
 
-Please **do not** report security vulnerabilities through public GitHub issues, discussions, or pull requests.
+Please do not report security issues in public issues, discussions or pull requests.
 
-Instead, report vulnerabilities privately via **GitHub Private Vulnerability Reporting**:
+Report them privately through GitHub instead: [open a private advisory](https://github.com/beautifulrem/tdl-next/security/advisories/new).
 
-- **Report URL**: <https://github.com/beautifulrem/tdl-next/security/advisories/new>
+A useful report includes:
 
-Please include:
-1. Affected version / commit SHA and operating system.
-2. Minimal reproduction steps or proof-of-concept (using synthetic/mock data — never include real Telegram credentials or session keys).
-3. Impact assessment (e.g., credential disclosure, path traversal, authentication bypass, integrity bypass).
+- the tdl-next version (`tdl version`) and your operating system;
+- steps to reproduce, ideally with synthetic data or the mock servers in `tdl-testkit`;
+- what an attacker could achieve, for example reading session keys, writing outside the download directory or bypassing the `--serve` token.
 
-We aim to acknowledge reports within **72 hours** and coordinate a fix and advisory prior to public disclosure.
+Never include real Telegram credentials, session files or phone numbers in a report.
 
-## Security Architecture Summary
+We aim to acknowledge reports within 72 hours, and to agree on a fix and a disclosure date with you before anything is made public. We are happy to credit you in the advisory.
 
-`tdl-next` is designed around **security-by-default**:
+## How tdl-next protects your data
 
-- **Credential Isolation**: SQLite stores zero secret material; session auth keys live in OS Keychain (`keyring`) or a `0o600` `Argon2id`/`HKDF` + `ChaCha20Poly1305` encrypted vault (`vault.enc`).
-- **Filesystem Containment**: All output paths and rendered templates are validated by `SafePath` against `..` traversal, symlinks, TOCTOU swaps, NUL/control bytes, and Windows reserved device names.
-- **Localhost Range Server**: `tdl dl --serve` binds `127.0.0.1` exclusively by default, requires constant-time Bearer token authentication, and enforces an explicit `(dialog_id, message_id)` allowlist.
-- **Strict Transport & CDN Verification**: HTTPS proxies enforce `rustls` certificate verification (`tls_verify = false` is rejected), and encrypted Telegram CDN transfers verify every block against master-DC SHA-256 `FileHash` digests before returning plaintext.
-- **Verified Updates & Supply Chain**: `#![forbid(unsafe_code)]`, `cargo-deny` + `cargo-audit` in CI, fail-closed SHA-256 verification (`tdl_checksums.txt`) in `tdl update` and install scripts, and GitHub SLSA build provenance attestations on release artifacts.
+- Session keys are kept in the OS keychain or in an encrypted vault file (Argon2id and ChaCha20-Poly1305), never in the SQLite database.
+- Every output path is checked so that file names and naming templates cannot write outside the target directory.
+- `tdl dl --serve` listens on `127.0.0.1` by default, requires a bearer token and only serves the messages you selected.
+- HTTPS proxies always verify certificates, and files from Telegram's CDN are checked against the hashes from the main data center.
+- Release archives carry SHA-256 checksums and GitHub build provenance. The install scripts and `tdl update` refuse to install an archive whose checksum does not match.
 
-For full implementation details, see [docs/security.md](docs/security.md).
+[docs/security.md](docs/security.md) describes the threat model and each of these protections in detail.

@@ -1,158 +1,200 @@
-# Quickstart & Common Workflows
+# Quickstart
 
-This guide walks through practical day-to-day workflows with **tdl-next**.
+This guide walks through the common tasks: logging in, downloading, exporting chats, uploading, forwarding and streaming. It assumes `tdl` is already installed; see [Installation](installation.md) if not.
 
----
+- [Log in](#log-in)
+- [Download media](#download-media)
+- [Export a chat, then download from the export](#export-a-chat-then-download-from-the-export)
+- [Upload files](#upload-files)
+- [Forward messages](#forward-messages)
+- [Stream media to a player](#stream-media-to-a-player)
+- [Use tdl in scripts](#use-tdl-in-scripts)
 
-## 1. First-Time Authentication & Multi-Account Namespaces
+## Log in
 
-`tdl-next` isolates accounts by **namespace** (`-n` / `--ns` or `TDL_NS`, defaulting to `default`).
+`tdl login` supports three methods, chosen with `-T`/`--type`:
 
 ```sh
-# Option A: Import from local Telegram Desktop (read-only; select 'n' to keep Desktop logged in)
+# Import an account from Telegram Desktop on this machine (the default)
 tdl login -T desktop
 
-# Non-interactive Desktop import (useful in scripts)
-tdl login -T desktop --account-index 0
-
-# Option B: Scan QR code in Telegram mobile app (Settings -> Devices -> Link Desktop Device)
+# Scan a QR code with the Telegram app (Settings > Devices > Link Desktop Device)
 tdl login -T qr
 
-# Option C: Phone number + login code (+ 2FA password if enabled)
+# Phone number and login code, plus your 2FA password if you have one
 tdl login -T code
+```
 
-# Add a second account under namespace "work"
+Desktop import reads Telegram Desktop's `tdata` directory and asks which account to import; pass `--account-index` or `--user-id` to choose without a prompt. It also asks whether to log the Desktop client out afterwards. Answer `n` to keep it logged in, or pass `--logout-desktop` to log it out without asking.
+
+```sh
+tdl login -T desktop --account-index 0
+```
+
+### Multiple accounts
+
+Each account lives in its own namespace. The default namespace is `default`; select another with `-n`/`--ns` or `TDL_NS`:
+
+```sh
+# Log a second account into the "work" namespace
 tdl -n work login -T qr
 
-# Inspect all configured namespaces
+# List logged-in namespaces
 tdl account ls
+
+# Check configuration, storage, secrets and connectivity
 tdl doctor
 ```
 
-### Using a Proxy
+### Using a proxy
 
-Pass `--proxy` or set `TDL_PROXY` (`socks5://`, `socks5h://`, `http://`, or `https://`):
+Pass `--proxy` or set `TDL_PROXY`. Supported schemes are `socks5://`, `socks5h://`, `http://` and `https://`.
 
 ```sh
 export TDL_PROXY="socks5://127.0.0.1:1080"
-tdl doctor --json
+tdl doctor
 ```
 
----
+## Download media
 
-## 2. Downloading Media (`tdl dl`)
-
-### Single Posts & Media Albums
+`tdl dl` (short for `tdl download`) takes message links with `-u` or exported JSON files with `-f`. Files go to `./downloads` unless you pass `-d`.
 
 ```sh
-# Download a single message or expand its media album (--group)
+# One message
+tdl dl -u https://t.me/telegram/458 -d ./downloads
+
+# The whole album the message belongs to
 tdl dl -u https://t.me/telegram/458 -d ./downloads --group
 
-# Download from private channels (/c/<channel_id>/<msg_id>) or forum topic/comment links
-tdl dl -u "https://t.me/c/1234567890/42" -d ./downloads
-tdl dl -u "https://t.me/channel/100?comment=255" -d ./downloads
+# A private channel, or a comment on a channel post
+tdl dl -u "https://t.me/c/1234567890/42"
+tdl dl -u "https://t.me/channel/100?comment=255"
 ```
 
-### Resuming Interrupted Transfers
+Both `-u` and `-f` accept several values, comma-separated or by repeating the flag.
 
-`tdl-next` persists 512 KiB chunk progress in SQLite WAL alongside `<filename>.part`:
+### Resume or restart
+
+Downloads are written to `<filename>.part` and renamed when complete. Progress is saved as the download runs, so an interrupted download can pick up where it stopped:
 
 ```sh
-# Resume incomplete downloads and skip already-completed files matching final size
+# Resume unfinished downloads and skip files that already exist with the same size
 tdl dl -f export.json -d ./downloads --continue --skip-same
 
-# Force a clean re-download from byte 0
+# Start over from the beginning and replace existing files
 tdl dl -u https://t.me/telegram/459 -d ./downloads --restart --overwrite
 ```
 
-### Tuning Concurrency & Takeout Sessions
+### Concurrency
+
+Three global options control parallelism:
 
 ```sh
-# 8 per-file workers, 4 concurrent files, 8 per-DC media connections, wrapped in Takeout
-tdl -t 8 -l 4 --pool 8 dl -f large-export.json -d ./archive --takeout
+# 8 workers per file, 4 files at a time, up to 8 media connections per data center
+tdl -t 8 -l 4 --pool 8 dl -f large-export.json -d ./archive
+
+# Run a large export inside a Telegram Takeout session
+tdl dl -f large-export.json -d ./archive --takeout
 ```
 
----
+See [Global options](cli.md#global-options) for limits and defaults.
 
-## 3. Exporting Chats & Batch Downloading (`tdl chat`)
+## Export a chat, then download from the export
 
 ```sh
-# 1. Find chat IDs, usernames, and forum topic IDs
-tdl chat ls --filter 'Type == "channel"' -o table
+# 1. Find the chat. -o table is the default output.
+tdl chat ls --filter 'Type == "channel"'
 
-# 2. Export the last 500 messages (media + text metadata)
+# 2. Export the last 500 media messages, including their text
 tdl chat export -c @telegram -T last -i 500 --with-content -o telegram-500.json
 
-# Export by Unix timestamp range [start, end] or message ID range [min_id, max_id]
+# Export by Unix time range, or by message ID range
 tdl chat export -c @telegram -T time -i 1700000000,1735689600 -o 2024.json
 tdl chat export -c @telegram -T id -i 100,460 -o range.json
 
-# 3. Feed the exported JSON directly into `tdl dl` with filtering and custom naming
+# 3. Download from the export, keeping only videos, with dated filenames
 tdl dl -f telegram-500.json -d ./media \
   --include mp4,mkv \
   --template '{{ .DialogID }}_{{ formatDate .MessageDate "2006-01-02" }}_{{ filenamify .FileName }}'
 ```
 
----
+`chat export` only includes messages with media unless you pass `--all`. See [Filtering and templates](filtering-and-templates.md) for `--filter` expressions and `--template` syntax.
 
-## 4. Uploading Files & Directories (`tdl up`)
+## Upload files
+
+`tdl up` (short for `tdl upload`) sends files or whole directories. Without `-c`, it uploads to Saved Messages.
 
 ```sh
-# Upload files or directories to Saved Messages ("me" / "self", also the default when -c is omitted)
+# Upload a directory to Saved Messages ("me" and "self" also mean Saved Messages)
 tdl up -p ./videos -c me
 
-# Upload photos grouped into Telegram albums (up to 10 items per album)
+# Send images as compressed photos, grouped into albums of up to 10
 tdl up -p ./trip-photos -c @my_album_channel --photo --group
 
-# Upload into a specific forum topic and delete local source files only after server confirmation
+# Upload into a forum topic, then delete local files once Telegram confirms each upload
 tdl up -p ./backups -c -1001234567890 --topic 12 --rm
 ```
 
----
+## Forward messages
 
-## 5. Forwarding & Cloning Messages (`tdl fwd`)
+`tdl fwd` (short for `tdl forward`) takes message links or exported JSON files with `--from`.
 
 ```sh
-# Direct server-side forward
-tdl fwd --from https://t.me/telegram/458 --to me --mode direct
+# Forward to Saved Messages
+tdl fwd --from https://t.me/telegram/458 --to me
 
-# Clone messages without "Forwarded from" header and rewrite captions via HTML expression
+# Copy messages without the "Forwarded from" header and append a line to each caption
 tdl fwd --from export.json --to @archive_channel --mode clone \
-  --edit 'Message + "\n<b>Archived</b>"'
+  --edit 'Message.Message + "\n<b>Archived</b>"'
 
-# Preview routing decisions without sending anything
+# Show what would be sent without sending anything
 tdl fwd --from export.json --to me --dry-run --json
 ```
 
----
+`--mode direct` (the default) forwards on the server. If the source chat does not allow forwarding, `tdl` copies the messages instead. Passing `--edit` always copies.
 
-## 6. Streaming Media Over HTTP Range (`tdl dl --serve`)
+## Stream media to a player
 
-Stream large videos directly to `mpv`, `VLC`, `ffplay`, or `curl` with instant seeking (RFC 9110 `206 Partial Content`) without downloading the entire file to disk first:
+`tdl dl --serve` starts an HTTP server on `127.0.0.1` instead of downloading. It supports range requests, so players such as `mpv` or VLC can seek without fetching the whole file first. Every request needs the bearer token that `tdl` prints at startup.
 
 ```sh
-# Terminal 1: Start localhost range server (emits JSON with URL and Bearer token)
-tdl dl -u https://t.me/telegram/459 --serve --port 8080 --json
-# -> {"url":"http://127.0.0.1:8080","token":"<BEARER_TOKEN>","allowlist_count":1}
-
-# Terminal 2: Play with mpv (supports arbitrary seeking!)
-mpv --http-header-fields="Authorization: Bearer <BEARER_TOKEN>" \
-  "http://127.0.0.1:8080/1005640892/459"
+tdl dl -u https://t.me/telegram/459 --serve --port 8080
 ```
 
----
+```text
+Serving on http://127.0.0.1:8080
+Authorization: Bearer <TOKEN>
+```
 
-## 7. Scripting & AI Agent Integration (`--json` / `--jsonl`)
-
-Every command supports structured machine output on `stdout` while keeping progress and logs on `stderr`:
+In another terminal, request `/<dialog_id>/<message_id>`, where `<dialog_id>` is the chat's numeric ID (as shown by `tdl chat ls`):
 
 ```sh
-# Stream per-file completion events as JSON Lines
+mpv --http-header-fields="Authorization: Bearer <TOKEN>" \
+  "http://127.0.0.1:8080/<dialog_id>/459"
+```
+
+With `--json`, the startup message is a single JSON object, `{"url": ..., "token": ..., "allowlist_count": ...}`. Only the messages you passed are served. Press `Ctrl+C` to stop the server.
+
+## Use tdl in scripts
+
+With `--json` or `--jsonl`, commands write machine-readable results to stdout. Progress, prompts and logs go to stderr, so piping stays clean.
+
+```sh
+# One line per downloaded file, then a summary line, printed when the run finishes
 tdl dl -f export.json -d ./out --jsonl | jq -c 'select(.destination != null)'
 
-# Export chat list to jq
+# Chat list as JSON
 tdl chat ls --json | jq '.[] | {id, type, visible_name}'
 
-# Encrypted non-interactive backup for cron jobs
+# Encrypted backup of all namespaces, for a cron job
 tdl backup --passphrase "$TDL_BACKUP_PASS" -d ./backups/nightly.backup.tdl.enc --json
 ```
+
+Exit codes tell you what kind of failure happened; see [Exit codes](cli.md#exit-codes).
+
+## See also
+
+- [CLI reference](cli.md)
+- [Filtering and templates](filtering-and-templates.md)
+- [Fullscreen TUI](tui.md)
+- [Migrating from Go tdl](migration.md)

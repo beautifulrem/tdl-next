@@ -1,25 +1,38 @@
-# tdl-next Documentation
+# Documentation
 
-Welcome to the **tdl-next** documentation suite. Choose the guide that matches what you want to accomplish:
+This is the documentation for tdl-next, a Telegram transfer CLI written in Rust (binary `tdl`). Start with installation and the quickstart if you are new; the other pages are reference material.
 
-## Getting Started
+## Getting started
 
-- **[Installation & Verification](installation.md)** — Install via standalone shell/PowerShell scripts, npm/pnpm/bun, Cargo, or Docker; verify SHA-256 checksums and SLSA provenance attestations; enable shell completions.
-- **[Quickstart & Common Recipes](quickstart.md)** — Authenticate accounts, manage namespaces, download/upload/forward media, stream to media players via HTTP Range, and integrate with scripts or AI agents.
-- **[Migrating from Go `tdl`](migration.md)** — Upgrade seamlessly from `iyear/tdl` (`bbolt`, `data.kv`, `.backup.tdl`) and adapt scripts to `tdl-next` security defaults.
+- [Installation](installation.md): install `tdl` with the install scripts, npm, Cargo or Docker, and verify what you downloaded.
+- [Quickstart](quickstart.md): log in and run your first downloads, uploads and forwards.
 
-## User & Reference Manuals
+## Using tdl
 
-- **[CLI Reference](cli.md)** — Complete reference for every command, flag, `TDL_*` environment variable, deterministic exit code (`0`–`6`, `130`, `143`), JSON/JSONL schema, and inline progress UI.
-- **[Fullscreen TUI Guide](tui.md)** — Interactive manual for all 6 views (`Transfers`, `Queue`, `History`, `Chats`, `Network`, `Accounts`), Vim/mouse bindings, color modes, and CJK/Unicode handling.
-- **[Filtering & Naming Templates](filtering-and-templates.md)** — Write `--filter`, `--to`, `--edit`, and `--caption` expressions (`expr`) and customize `--template` filenames (`text/template` + `tplfunc`).
-- **[Compatibility Matrix](compatibility.md)** — Detailed parity table against Go `tdl`, intentional security/protocol differences, and fixed upstream bugs.
+- [CLI reference](cli.md): every command, flag, environment variable, exit code and JSON output format.
+- [TUI guide](tui.md): the fullscreen terminal interface, its views and key bindings.
+- [Filtering and templates](filtering-and-templates.md): write `--filter` and routing expressions and customize output filenames.
 
-## Architecture, Security & Engineering
+## Coming from Go tdl
 
-- **[Systems Architecture](architecture.md)** — Cargo workspace dependency graph, headless `tdl-engine` boundary, `MediaLanePool` + `PQInnerDataDc` `media_only` isolation, AIMD concurrency, and SQLite WAL single-writer persistence.
-- **[Protocol Backend ADR 0001](adr/0001-protocol-backend.md)** — Architectural decision record for `grammers 0.12.0`, multi-lane transport framing, and the `512 KiB` chunk ceiling.
-- **[Security Architecture](security.md)** — `SecretStore` keychain/vault split, `SafePath` containment, localhost HTTP range server auth, strict proxy TLS, and CDN `FileHash` verification.
-- **[Benchmarks & Performance](benchmarks.md)** — Reproducible benchmark methodology, profiling/optimization history, and full 51-scenario latency/throughput/RSS tables.
-- **[Testing & Verification](testing.md)** — Unit, property, `SIGKILL` crash-recovery, PTY, 371-test opaque-box E2E, and opt-in live Telegram test suites.
-- **[Releasing & Packaging](releasing.md)** — SemVer pre-release (`-rc.*`) and stable release workflows, GitHub Releases, GHCR multi-arch containers, and npm multi-platform publishing.
+- [Migration guide](migration.md): move sessions, backups and scripts from `iyear/tdl` to tdl-next.
+- [Compatibility](compatibility.md): what behaves the same as Go tdl, what changed on purpose, and which Go bugs are fixed.
+
+## Internals
+
+- [Architecture](architecture.md): how the Cargo workspace is split into crates and how data moves between them.
+- [Security design](security.md): how tdl-next protects credentials, files on disk, the local HTTP server and network traffic.
+- [ADR 0001: protocol backend](adr/0001-protocol-backend.md): why tdl-next builds on `grammers` and caps download chunks at 512 KiB.
+
+## Project
+
+- [Testing](testing.md): the test suites and how to run them.
+- [Benchmarks](benchmarks.md): benchmark method and results against Go tdl.
+- [Releasing](releasing.md): how releases are cut and published.
+- [Contributing](../CONTRIBUTING.md): how to set up a development environment and send changes.
+- [Security policy](../SECURITY.md): supported versions and how to report a vulnerability.
+- [Changelog](../CHANGELOG.md): what changed in each release.
+
+## See also
+
+- [Project README](../README.md): what tdl-next is and a short tour of its features.

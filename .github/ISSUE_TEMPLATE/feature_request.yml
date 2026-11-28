@@ -1,37 +1,27 @@
-name: Feature Request
-description: Suggest an idea for tdl
-title: "[Feat] Please complete title/请完善标题"
+name: Feature request
+description: Suggest a new command, flag or improvement
 labels: ["enhancement"]
-assignees:
-  - iyear
 body:
   - type: markdown
     attributes:
       value: |
-        > [!IMPORTANT]
-        > Make sure to browse the opened and closed issues before submit your issue.
-        >
-        > 对于中文用户，请使用英文编写标题和内容（可以选择使用机器翻译）
+        Please search [existing issues](https://github.com/beautifulrem/tdl-next/issues?q=is%3Aissue) first. Issues in English are preferred. 中文用户也可以用中文提交。
+  - type: textarea
+    id: problem
+    attributes:
+      label: Problem
+      description: What are you trying to do, and why is it hard or impossible today?
+    validations:
+      required: true
   - type: textarea
     id: proposal
     attributes:
       label: Proposal
-      description: Write your feature request in the form of a proposal to be considered for implementation.
+      description: How would you like tdl-next to handle it? Example commands help.
     validations:
       required: true
-
   - type: textarea
-    id: background
+    id: alternatives
     attributes:
-      label: Background
-      description: Describe the background problem or need that led to this feature request.
-    validations:
-      required: true
-
-  - type: textarea
-    id: workarounds
-    attributes:
-      label: Workarounds
-      description: Are there any current workarounds that you're using that others in similar positions should know about?
-    validations:
-      required: true
+      label: Alternatives and workarounds
+      description: Anything you tried or considered instead.

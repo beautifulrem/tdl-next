@@ -1,78 +1,60 @@
-name: Bug Report
-description: Create a report to help us improve
-title: "[Bug] Please complete title/请完善标题"
+name: Bug report
+description: Something in tdl-next does not work as expected
 labels: ["bug"]
-assignees:
-  - iyear
 body:
   - type: markdown
     attributes:
       value: |
-        > [!IMPORTANT]
-        > Make sure to browse the opened and closed issues before submit your issue.
-        >
-        > 对于中文用户，请使用英文编写标题和内容（可以选择使用机器翻译）
+        Thanks for reporting a bug. Please search [existing issues](https://github.com/beautifulrem/tdl-next/issues?q=is%3Aissue) first.
+
+        Do not post API credentials, session files, phone numbers or private chat links. Security issues go through [SECURITY.md](https://github.com/beautifulrem/tdl-next/blob/main/SECURITY.md), not here.
+
+        Issues in English are preferred. 中文用户也可以用中文提交。
   - type: textarea
     id: description
     attributes:
-      label: Describe the bug
-      description: A clear and concise description of what the bug is
-      placeholder: It always crashes when I do [...]
+      label: What happened?
+      description: Describe the problem and what you expected to happen instead.
     validations:
       required: true
   - type: textarea
     id: reproduction
     attributes:
-      label: To Reproduce
-      description: Steps to reproduce the behavior
+      label: Steps to reproduce
+      description: The exact command you ran, with private values replaced.
       placeholder: |
-        1. Run '...'
-        2. Click on '....'
-        3. See error
-    validations:
-      required: true
-  - type: textarea
-    id: expectation
-    attributes:
-      label: Expected behavior
-      description: A clear and concise description of what you expected to happen.
-      placeholder: |
-        It should do [...]
+        1. tdl dl -u https://t.me/<channel>/<id> -d ./downloads
+        2. ...
+      render: text
     validations:
       required: true
   - type: textarea
     id: version
     attributes:
       label: Version
-      description: |
-        ```console
-        $ tdl version
-        // output
-        ```
+      description: Output of `tdl version`.
       placeholder: |
-        Version: 0.14.1
-        Commit: 3021de5
-        Date: 2024-01-05T16:27:43Z
-
-        go1.19.13 windows/amd64
+        Version: 0.1.0
+        OS/Arch: linux/x86_64
+        Repository: https://github.com/beautifulrem/tdl-next
+      render: text
     validations:
       required: true
   - type: dropdown
-    id: os
+    id: install
     attributes:
-      label: Which OS are you running tdl on?
-      multiple: false
+      label: How did you install tdl-next?
       options:
-        - Windows
-        - macOS
-        - Linux
-        - Other
+        - Install script (install.sh / install.ps1)
+        - npm, pnpm or bun
+        - Cargo
+        - Docker
+        - Built from source
     validations:
       required: true
   - type: textarea
-    id: additional
+    id: logs
     attributes:
-      label: Additional context
-      description: Add any other context about the problem here
-      placeholder: |
-        Logs, screenshots, etc.
+      label: Logs
+      description: Relevant output, for example from running with `--debug`. Remove anything private.
+      render: text

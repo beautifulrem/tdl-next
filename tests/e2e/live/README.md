@@ -1,48 +1,77 @@
-# Live Telegram E2E Tests (`Not Run / Blocked` by Default)
+# Live Telegram tests
 
-These tests exercise the real `tdl` executable against live Telegram servers.
-Because this repository bundles no Telegram API credentials or test accounts,
-all `@pytest.mark.live_telegram` tests are gated by `tests/e2e/conftest.py` and
-reported as **`Not Run / Blocked`** unless explicitly enabled.
+The tests in this directory run the real `tdl` binary against the live Telegram network. This page is for contributors who have a Telegram test account and want to check tdl-next end to end.
 
-## Prerequisites
+The repository contains no Telegram API credentials or test accounts. Every test marked `live_telegram` is therefore skipped by [`tests/e2e/conftest.py`](../conftest.py) and reported as `Not Run / Blocked` unless you enable it.
 
-1. A dedicated **test Telegram account** (never use a primary/production account).
-2. Authorized Telegram API credentials:
-   - `TDL_LIVE_TESTS=1`
-   - `TDL_API_ID=<numeric_api_id>`
-   - `TDL_API_HASH=<32_char_api_hash>`
-3. An existing authorized session (either in default `$HOME` via `TDL_LIVE_HOME=/path/to/home` or via `TDL_LIVE_STORAGE`).
+## What the tests do
 
-## Optional Environment Variables
+| Test | What it runs |
+|---|---|
+| `test_live_auth_and_doctor` | `tdl doctor --json` and `tdl account ls --json` |
+| `test_live_chat_ls_json` | `tdl chat ls -o json` |
+| `test_live_small_download_and_upload` | Uploads a 4 KiB deterministic file to Saved Messages (or `TDL_LIVE_UPLOAD_CHAT`). If `TDL_LIVE_DL_URL` is set, also downloads that message and checks the file. |
+| `test_live_forward_dry_run` | `tdl forward --dry-run` from `TDL_LIVE_FORWARD_FROM` to Saved Messages. Skipped if the variable is not set. |
+
+The only message the tests send is the 4 KiB upload. The forward test always uses `--dry-run`.
+
+## Requirements
+
+1. A dedicated Telegram test account. Do not use your personal account.
+2. Telegram API credentials for that account.
+3. A session that is already logged in, found either through `TDL_LIVE_HOME` or through `TDL_LIVE_STORAGE`.
+
+The tests run only when all three of these variables are set:
+
+| Variable | Value |
+|---|---|
+| `TDL_LIVE_TESTS` | `1` |
+| `TDL_API_ID` | Your numeric API ID |
+| `TDL_API_HASH` | Your API hash |
+
+## Optional variables
 
 | Variable | Purpose | Default |
 |---|---|---|
-| `TDL_BIN` | Path to compiled `tdl` binary | `target/debug/tdl` or `target/release/tdl` |
-| `TDL_LIVE_HOME` | Override `HOME` to reuse an authenticated test session (automatically clears sandbox `XDG_*_HOME` overrides; forwards host `XDG_*_HOME` when `TDL_LIVE_HOME == $HOME`) | Isolated pytest `sandbox.home` |
-| `TDL_LIVE_NS` | Namespace passed via `-n <ns>` | `default` |
-| `TDL_LIVE_STORAGE` | Storage spec passed via `--storage <spec>` (overrides home/XDG session discovery) | Binary default |
-| `TDL_LIVE_UPLOAD_CHAT` | Target chat for 4 KiB upload probe | `me` (Saved Messages) |
-| `TDL_LIVE_DL_URL` | Optional `t.me/...` message URL for small download verification | Unset (upload-only check) |
-| `TDL_LIVE_DL_SHA256` | Optional expected SHA-256 hex digest for the file downloaded from `TDL_LIVE_DL_URL` | Unset (non-empty file check) |
-| `TDL_LIVE_FORWARD_FROM` | Optional `t.me/...` message URL for `forward --dry-run` | Unset (skips dry-run sub-case) |
-| `TDL_PROXY` | Proxy URL (`socks5://...` or `http://...`) if required | Direct |
+| `TDL_BIN` | Path to the `tdl` binary to test | `target/debug/tdl`, then `target/release/tdl` |
+| `TDL_LIVE_HOME` | `HOME` directory that holds a logged-in session. The sandbox's `XDG_*_HOME` overrides are cleared; if it equals your own `$HOME`, your `XDG_*_HOME` values are passed through. | The isolated pytest sandbox home |
+| `TDL_LIVE_NS` | Namespace, passed as `-n <ns>` | `default` |
+| `TDL_LIVE_STORAGE` | Storage spec, passed as `--storage <spec>`. Takes precedence over the session found through `HOME` or XDG. | The binary's default |
+| `TDL_LIVE_UPLOAD_CHAT` | Chat that receives the 4 KiB upload | `me` (Saved Messages) |
+| `TDL_LIVE_DL_URL` | `t.me/...` message link to download | Unset: upload only |
+| `TDL_LIVE_DL_SHA256` | Expected SHA-256 (hex) of the file downloaded from `TDL_LIVE_DL_URL` | Unset: only checks that the file is not empty |
+| `TDL_LIVE_FORWARD_FROM` | `t.me/...` message link for the `forward --dry-run` test | Unset: test skipped |
+| `TDL_PROXY` | Proxy URL (`socks5://...` or `http://...`) | Direct connection |
 
 ## Running
 
-Verify default blocked gating (no credentials):
+Check that the tests are skipped without credentials:
 
-```bash
+```sh
 env -u TDL_LIVE_TESTS -u TDL_API_ID -u TDL_API_HASH ./tests/e2e/run_e2e.sh -m live_telegram -v
 ```
 
-Run live Telegram tests with authorized test credentials:
+All four tests are skipped, and the summary includes this line:
 
-```bash
-TDL_LIVE_TESTS=1 TDL_API_ID=<id> TDL_API_HASH=<hash> TDL_LIVE_HOME=$HOME ./tests/e2e/run_e2e.sh -m live_telegram -v
+```text
+----------------- LIVE_TELEGRAM: Not Run / Blocked (4 test(s)) -----------------
 ```
 
-## Safety Rules
+Run the tests with your test account's credentials and session:
 
-- Never commit `TDL_API_ID`, `TDL_API_HASH`, session files, `.backup.tdl`, or phone numbers to Git.
-- `test_live_forward_dry_run` strictly uses `--dry-run`; `test_live_small_download_and_upload` uploads only a 4 KiB deterministic payload to `me` (or `TDL_LIVE_UPLOAD_CHAT`).
+```sh
+TDL_LIVE_TESTS=1 TDL_API_ID=<id> TDL_API_HASH=<hash> TDL_LIVE_HOME="$HOME" \
+  ./tests/e2e/run_e2e.sh -m live_telegram -v
+```
+
+Run these commands from the repository root.
+
+## Safety
+
+- Never commit `TDL_API_ID`, `TDL_API_HASH`, session files, `.backup.tdl` files or phone numbers.
+- Point `TDL_LIVE_HOME` or `TDL_LIVE_STORAGE` at the test account's session only.
+
+## See also
+
+- [Testing](../../../docs/testing.md)
+- [Security](../../../docs/security.md)

@@ -1,7 +1,7 @@
 {
   "name": "tdl-next",
   "version": "0.1.0",
-  "description": "High-performance pure-Rust Telegram transfer toolkit — CLI, authenticated HTTP range server, and fullscreen TUI.",
+  "description": "A fast, resumable Telegram downloader, uploader and exporter, written in Rust.",
   "keywords": [
     "telegram",
     "tdl",

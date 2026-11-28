@@ -6,6 +6,16 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+## [0.1.0] - 2026-11-28
+
+The first stable release. It contains everything from the release candidates below, plus:
+
+### Changed
+
+- npm: the `latest` dist-tag now only ever points to a stable release. Pre-releases are published under `next` (`npm install -g tdl-next@next`).
+- New project logo, and rewritten README, contributing guide, security policy and documentation.
+- The issue templates, code owners and npm package description now describe tdl-next instead of Go `tdl`.
+
 ## [0.1.0-rc.2] - 2026-11-28
 
 ### Changed

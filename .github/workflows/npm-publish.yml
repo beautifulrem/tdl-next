@@ -8,7 +8,7 @@ name: npm-publish
 #   always the top-level workflow npm sees. Configure it as the trusted publisher
 #   (workflow `npm-publish.yml`) on every package; see docs/releasing.md.
 # - Run it manually to backfill or retry a release:
-#   `gh workflow run npm-publish.yml -f tag=v0.1.0-rc.1`
+#   `gh workflow run npm-publish.yml -f tag=v0.1.0`
 #
 # Versions already on the registry are skipped, so re-runs are safe.
 
@@ -16,7 +16,7 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: "Release tag to publish (e.g. v0.1.0-rc.1)"
+        description: "Release tag to publish (e.g. v0.1.0)"
         required: true
         type: string
       dry_run:
@@ -62,15 +62,9 @@ jobs:
             exit 1
           fi
           VERSION="${TAG#v}"
-          DIST_TAG="latest"
-          if [[ "$VERSION" == *-* ]]; then
-            # Pre-releases go to `next`, except while no stable version exists on the
-            # registry: then they take `latest` so `npm i -g tdl-next` installs the newest
-            # build (mirrors the installer / `tdl update` fallback). Registry errors other
-            # than "package not found" fail the job instead of guessing.
-            versions_json="$(npm view tdl-next versions --json 2>/dev/null || true)"
-            DIST_TAG="$(VERSIONS_JSON="$versions_json" python3 .github/scripts/npm_dist_tag.py)"
-          fi
+          # `latest` only ever points at stable releases; pre-releases go to `next`
+          # (`npm i -g tdl-next@next`).
+          if [[ "$VERSION" == *-* ]]; then DIST_TAG="next"; else DIST_TAG="latest"; fi
           echo "version=$VERSION" >> "$GITHUB_OUTPUT"
           echo "dist_tag=$DIST_TAG" >> "$GITHUB_OUTPUT"
           echo "Publishing $VERSION with dist-tag '$DIST_TAG'"

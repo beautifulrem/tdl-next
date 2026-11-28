@@ -1,68 +1,109 @@
-# Fullscreen TUI Guide
+# Fullscreen TUI
 
-Launch the interactive terminal interface with:
+`tdl tui` opens a fullscreen terminal interface for watching transfers, browsing chats, queueing downloads and managing accounts. This page describes its views, keys and terminal behavior.
+
+## Starting the TUI
 
 ```sh
-tdl tui [--view <transfers|queue|history|chats|network|accounts>] [--no-mouse] [--color <auto|mono|ansi16|ansi256|truecolor>]
+tdl tui
 ```
 
-`tdl tui` honors global flags including `-n/--ns`, `--proxy`, `--ntp`, and `--no-color`. When invoked without an interactive TTY on `stdin`/`stdout`, it exits immediately with exit code `2` and emits zero ANSI escape codes.
-
----
-
-## 1. Interactive Views (`1` – `6`)
-
-| Key | View | Capabilities |
+| Option | Default | Description |
 |---|---|---|
-| `1` | **Transfers** | Live progress bars, per-item speed & ETA, active chunk worker counts, and a toggleable transfer detail inspector |
-| `2` | **Queue** | Persisted non-terminal tasks in SQLite (`WalReadPool`) with state badges, retry counters, and last error diagnostics |
-| `3` | **History** | Completed, canceled, and failed transfer history records (`200` most recent by default) |
-| `4` | **Chats** | Dual-pane dialog & forum-topic browser (`ChatsList`) paired with lazy-loaded media messages (`MediaList`) for one-keystroke queuing (`d` / `Enter`) |
-| `5` | **Network** | Real-time 60-sample throughput `Sparkline`, per-DC lane counts (`[media_only]` indicators), NTP clock offset, and rate-limit cooldown log |
-| `6` | **Accounts** | Namespace switcher (`*` marks active namespace) with interactive modals for SMS code login, QR login, and Telegram Desktop `tdata` import |
+| `--view <VIEW>` | `transfers` | Starting view: `transfers`, `queue`, `history`, `chats`, `network` or `accounts`. |
+| `--no-mouse` | | Disable mouse capture, so the terminal's own text selection works. |
+| `--color <MODE>` | `auto` | `auto`, `mono`, `ansi16`, `ansi256` or `truecolor`. |
 
----
+Global options such as `-n`/`--ns` and `--proxy` apply as usual. For example, `tdl -n work tui --view chats` opens the Chats view for the `work` namespace.
 
-## 2. Keyboard & Mouse Reference
+The TUI needs an interactive terminal on both stdin and stdout. If either is redirected, `tdl tui` exits with code `2` without drawing anything.
 
-### Navigation & Task Controls
+## Views
 
-| Key(s) | Action |
-|---|---|
-| `1` – `6` | Switch directly to view `1`–`6` |
-| `Tab` / `Shift+Tab` | Cycle to next / previous view |
-| `j` / `Down`, `k` / `Up` | Move selection down / up |
-| `h` / `Left`, `l` / `Right` | Switch pane focus in **Chats** (`ChatsList` <-> `MediaList`) |
-| `g` / `Home`, `G` / `End` | Jump to first / last row |
-| `/` | Filter current list incrementally (`Enter` applies, `Esc` clears) |
-| `Enter` | Toggle detail pane (**Transfers**), load chat media (**Chats** left pane), queue media download (**Chats** right pane), or activate namespace (**Accounts**) |
-| `p` / `r` / `x` | Pause / Resume / Cancel selected transfer |
-| `d` | Queue download for selected media message in **Chats** |
-| `R` | Refresh dialogs, queue snapshots, and network telemetry |
-| `t` | Cycle color mode (`TrueColor` -> `Ansi256` -> `Ansi16` -> `Mono`) |
-| `?` | Toggle keyboard shortcut help overlay |
-| `Esc` | Clear filter or close modal / detail pane |
-| `q` or `Ctrl+C` | Exit cleanly |
+Press `1` to `6` to switch views, or `Tab` and `Shift+Tab` to cycle through them.
 
-### Account Modals (View `6`)
+| Key | View | Shows |
+|---|---|---|
+| `1` | Transfers | Active transfers with progress, speed, ETA and worker count. `Enter` opens a detail pane for the selected transfer. |
+| `2` | Queue | Saved, unfinished tasks with their state, progress, attempt count and last error. |
+| `3` | History | The 200 most recent finished transfers, whether completed, failed or canceled. |
+| `4` | Chats | Your chats on the left and the selected chat's topics and media messages on the right. |
+| `5` | Network | Recent throughput, connections per data center, NTP clock offset, proxy and storage status, and rate-limit cooldowns. |
+| `6` | Accounts | Your namespaces, with `*` marking the active one, plus login and logout actions. |
+
+### Downloading from the Chats view
+
+1. Press `4` to open Chats.
+2. Select a chat with `j`/`k` and press `Enter` to load its media messages.
+3. Press `l` (or `Right`) to move to the media list and select a message.
+4. Press `d` or `Enter` to queue the download. Follow its progress in Transfers (`1`).
+
+### Managing accounts
+
+In the Accounts view (`6`), select a namespace and press `Enter` to make it active. The other views then show that namespace's data.
 
 | Key | Action |
 |---|---|
-| `c` | Authenticate via phone number + login code (+ 2FA SRP password if enabled) |
-| `Q` | Authenticate via live QR login token |
-| `i` | Import local Telegram Desktop `tdata` directory (`Tab` switches path/passcode inputs) |
-| `L` | Log out of selected namespace |
+| `c` | Log in with a phone number and login code, and a 2FA password if one is set. |
+| `Q` | Log in with a QR code. Press `Enter` in the dialog to check whether the login completed. |
+| `i` | Import an account from Telegram Desktop. See below. |
+| `L` | Log out of the selected namespace. |
 
-### Mouse Support
+In the Telegram Desktop import dialog:
 
-- **Left Click**: Switch views via top tab bar or select rows in primary/secondary panes.
-- **Scroll Wheel**: Scroll lists up/down (pass `--no-mouse` to disable mouse capture for native terminal text selection).
+| Key | Action |
+|---|---|
+| `Tab` | Switch between the path and passcode fields. Leave the path empty to use the default location. |
+| `F2` or `?` | Inspect the `tdata` directory and list its accounts. |
+| `Up` / `Down` | Choose an account from the list. |
+| `Enter` | Import the selected account. |
+| `Esc` | Close the dialog. |
 
----
+`Esc` closes any login dialog.
 
-## 3. Terminal Safety, Color Adaptation & Unicode Handling
+## Keys
 
-- **Non-Blocking UI Loop**: Rendering and input run on a dedicated UI loop while all MTProto RPCs, transfers, and SQLite queries execute on a background `WorkerHandle` (median render time `0.15 ms/frame`).
-- **Crash-Safe Raw-Mode Recovery**: `TerminalGuard` restores alternate screen, mouse capture, cursor visibility, and raw mode on normal exit, `SIGINT` (`130`), `SIGTERM` (`143`), and panics.
-- **Automatic Color Degradation**: Respects `NO_COLOR` (`Mono` mode with zero `.fg`/`.bg` color attributes), `COLORTERM=truecolor`, `256color`, and 16-color terminals.
-- **CJK, ZWJ & Bidi Safety**: Measures UAX #29 grapheme display widths (`unicode-segmentation` + `unicode-width`) so CJK characters and multi-codepoint emoji never split mid-cell, and strips Unicode bidirectional override characters to prevent filename spoofing.
+| Key | Action |
+|---|---|
+| `1` to `6` | Switch to that view. |
+| `Tab` / `Shift+Tab` | Next / previous view. |
+| `j` or `Down`, `k` or `Up` | Move the selection. |
+| `h` or `Left`, `l` or `Right` | In Chats, move between the chat list and the media list. |
+| `g` or `Home`, `G` or `End` | Jump to the first / last row. |
+| `/` | Filter the current list as you type. `Enter` keeps the filter, `Esc` clears it. |
+| `Enter` | Transfers and Queue: toggle the detail pane. Chats: load a chat, or queue the selected media. Accounts: switch to the selected namespace. |
+| `p` / `r` / `x` | Pause / resume / cancel the selected task in Transfers or Queue. |
+| `d` | In Chats, queue a download of the selected media message. |
+| `R` | Refresh transfers, queue, history and accounts now. These also refresh automatically about once a second, as does the Network view while it is open. |
+| `t` | Cycle the color mode: truecolor, 256 colors, 16 colors, monochrome. |
+| `?` | Show or hide the key help. |
+| `Esc` | Clear the filter, close the detail pane, or close the help. |
+| `q` or `Ctrl+C` | Quit. |
+
+With the mouse you can click the tabs at the top to switch views, click a row to select it, and use the scroll wheel to move through lists. Pass `--no-mouse` to turn this off.
+
+## Colors
+
+With `--color auto`, the TUI picks a color mode from the environment:
+
+| Environment | Mode |
+|---|---|
+| `NO_COLOR` set to a non-empty value | Monochrome |
+| `TERM` is `vt100`, `dumb`, `linux` or `ansi` | 16 colors |
+| `COLORTERM` contains `truecolor` or `24bit` | Truecolor |
+| `TERM` contains `256color` | 256 colors |
+| Anything else | 16 colors |
+
+To force a mode, pass `--color`, or press `t` while the TUI is running.
+
+## Terminal behavior
+
+- The TUI uses the terminal's alternate screen. It restores the screen, cursor and mouse settings when you quit, when it receives `SIGINT` or `SIGTERM` (exiting with `130` or `143`), and if it crashes.
+- Network requests, transfers and database queries run in the background, so the interface stays responsive while they are in progress.
+- Text is measured by display width, so CJK characters and emoji are never cut in half. Unicode direction-override characters are removed from names to prevent spoofed filenames.
+
+## See also
+
+- [CLI reference](cli.md)
+- [Quickstart](quickstart.md)
+- [Architecture](architecture.md)

@@ -1,94 +1,134 @@
-# Systems Architecture
+# Architecture
 
-`tdl-next` (`beautifulrem/tdl-next`) is structured as a 9-member Rust Edition 2024 Cargo workspace (`8` crates under `crates/*` plus `benches/rust_baseline` [`tdl-bench`], `rust-version = "1.96"`, `AGPL-3.0-only`, `#![forbid(unsafe_code)]`) built around **headless-first decoupling**, **multi-connection DC/media isolation**, **protocol-compliant chunk scheduling**, **transactional SQLite WAL persistence**, and **security-by-default**.
+This page explains how tdl-next is organized: the crates in the Cargo workspace, what each one owns, and the rules that keep them apart. It is for contributors and reviewers who need to find their way around the code.
 
----
+## Workspace overview
 
-## 1. Workspace Crate Dependency Graph
+tdl-next is a Cargo workspace of nine packages: eight crates under `crates/` and a benchmark harness under `benches/rust_baseline`. All of them use Rust edition 2024, require Rust 1.96 or later, are licensed `AGPL-3.0-only`, and forbid `unsafe` code through the workspace lints.
+
+| Crate | Role |
+|---|---|
+| `tdl-cli` | The `tdl` binary: argument parsing (`clap`), text, JSON and JSON Lines output, exit codes, inline progress on stderr, and launching the TUI. |
+| `tdl-tui` | The fullscreen terminal UI (`ratatui`, `crossterm`). |
+| `tdl-serve` | The local HTTP range server behind `dl --serve` (`hyper`, HTTP/1.1). |
+| `tdl-engine` | The headless core: transfer scheduling, disk I/O, events, and the services behind each command (download, upload, forward, chat, auth, migrate, update, doctor). |
+| `tdl-storage` | SQLite persistence, crash recovery, the secret store (keychain or vault), and import of Go tdl data. |
+| `tdl-core` | Shared domain types and pure logic: expressions, templates, link and export parsing, Telegram Desktop `tdata` reading, and `SafePath`. |
+| `tdl-protocol` | The MTProto layer, built on `grammers` 0.12: sessions, media connection lanes, chunk rules, CDN downloads, file references, takeout, proxies and NTP. |
+| `tdl-testkit` | Test-only mock Telegram servers and proxies. |
+| `tdl-bench` (`benches/rust_baseline`) | Synthetic, fault-injection and transfer/TUI benchmarks. See [Benchmarks](benchmarks.md). |
+
+## Dependency graph
+
+Each crate depends only on crates below it. Arrows show the main path; a crate may also use any crate further down (for example, `tdl-cli` uses `tdl-storage` directly).
 
 ```text
-                        ┌──────────────────────┐
-                        │       tdl-cli        │  clap 4.6, inline progress (stderr),
-                        │   (binary: `tdl`)    │  JSON/JSONL, exit codes, TUI launcher
-                        └──────────┬───────────┘
-                                   │
-              ┌────────────────────┼────────────────────┐
-              ▼                    ▼                    ▼
-     ┌─────────────────┐  ┌─────────────────┐  ┌─────────────────┐
-     │     tdl-tui     │  │    tdl-serve    │  │                 │
-     │ ratatui 0.30.2  │  │ hyper 1 / http1 │  │                 │
-     │ crossterm 0.29  │  │ localhost range │  │                 │
-     └────────┬────────┘  └────────┬────────┘  │                 │
-              │                    │           │                 │
-              └────────────────────┴──────────►│   tdl-engine    │
-                                               │ (headless core) │
-                                               └────────┬────────┘
-                                                        │
-                              ┌─────────────────────────┼─────────────────────────┐
-                              ▼                         ▼                         ▼
-                     ┌─────────────────┐       ┌─────────────────┐       ┌─────────────────┐
-                     │   tdl-storage   │──────►│    tdl-core     │──────►│  tdl-protocol   │
-                     │ SQLite WAL,     │       │ domain models,  │       │ grammers 0.12.0 │
-                     │ keyring/vault,  │       │ expr/template,  │       │ (pub(crate)),   │
-                     │ LegacyMigrator  │       │ SafePath, tdata │       │ MediaLanePool   │
-                     └────────┬────────┘       └─────────────────┘       └─────────────────┘
-                              │                                                   ▲
-                              └───────────────────────────────────────────────────┘
-
-     ┌─────────────────┐  ┌─────────────────┐
-     │   tdl-testkit   │  │    tdl-bench    │  Reproducible synthetic, fault-injection,
-     │ dev/test mocks  │  │  (benchmark)    │  and extended transfer/TUI benchmarks
-     └─────────────────┘  └─────────────────┘
+                 tdl-cli  (binary: tdl)
+               /    |     \
+         tdl-tui    |    tdl-serve
+               \    |     /
+                tdl-engine
+                    |
+                tdl-storage
+                    |
+                 tdl-core
+                    |
+               tdl-protocol ---> grammers-* (crate-private)
 ```
 
-### Headless & Supply-Chain Boundaries
+`tdl-testkit` depends on `tdl-protocol` and on `grammers-mtproto`, `grammers-crypto` and `grammers-tl-types` directly, to build its mock servers. `tdl-engine` uses it as a dev-dependency. `tdl-bench` depends on every crate except `tdl-cli`.
 
-- `tdl-engine`, `tdl-storage`, `tdl-core`, and `tdl-protocol` have **zero** terminal/UI dependencies (`clap`, `ratatui`, `crossterm`), **zero** HTTP server crates, **zero** `libsql-ffi`, and **zero** `openssl`/`openssl-sys` (enforced by `deny.toml`).
-- `grammers-*` crates (`0.12.0`) are encapsulated strictly `pub(crate)` inside `tdl-protocol`; downstream crates interact solely with `MtprotoBackend`, `MediaPool`, `TdlSession`, and pure-domain descriptors.
+### Boundaries
 
----
+These rules keep the core reusable and the dependency tree small:
 
-## 2. Protocol Layer (`crates/tdl-protocol`)
+- `tdl-engine`, `tdl-storage`, `tdl-core` and `tdl-protocol` do not depend on terminal or UI crates (`clap`, `ratatui`, `crossterm`) or on an HTTP server crate. Everything user-facing lives in `tdl-cli`, `tdl-tui` and `tdl-serve`.
+- `grammers-*` types stay `pub(crate)` inside `tdl-protocol`. Other crates use its own API: the `MtprotoBackend` and `MediaPool` traits, `TdlSession` and `SessionSnapshot`, `ProxyConfig`, `ProtocolError`, and plain data types such as `FileLocation` and `OriginRef`.
+- `grammers-session` is built with `default-features = false`, which avoids its `libsql` dependency.
+- `openssl` and `openssl-sys` are banned in `deny.toml`. TLS uses `rustls`.
 
-Formalized in [ADR 0001](adr/0001-protocol-backend.md):
+## Protocol layer (`tdl-protocol`)
 
-1. **Multi-Connection Isolation (`MediaLanePool` & `MediaLaneSession`)**:
-   - Control-plane RPCs and update handling run on the main `SenderPool`.
-   - File transfers acquire RAII `LaneLease`s from `MediaLanePool`, managing up to `max_lanes_per_dc` (default `8` via `--pool`) separate TCP sockets per DC, each with its own random `session_id`.
-   - `MediaLaneSession` pins `media_only` `DcOption` endpoints when available, performs dedicated `PQInnerDataDc` (`dc = -|dc_id|`) DH key generation + `ImportAuthorization` for live foreign `media_only` DCs (with bounded 10s automatic fallback to primary DC lanes), and ignores primary-IP overwrites from `SenderPoolRunner::update_config`.
-   - Transport framing uses CRC32-verified `transport::Full::new()`.
-2. **Protocol Chunk Invariants (`chunk.rs`)**:
-   - Enforces Telegram's 4 KiB / 1 MiB alignment (`offset % 4096 == 0`, `limit % 4096 == 0`, `1_048_576 % limit == 0`) and single-1 MiB-boundary rule (`offset / 1_048_576 == (offset + limit - 1) / 1_048_576`) with `MAX_DOWNLOAD_CHUNK_SIZE = 524_288`.
-   - Uploads switch automatically from `upload.saveFilePart` to `upload.saveBigFilePart` above `10 MiB`.
-3. **CDN, File References, Takeout, Proxy & NTP**:
-   - `cdn.rs`: Verifies CDN RSA keys against `help.getCdnConfig`, runs anonymous DH without leaking user RPCs, decrypts AES-256-CTR (`iv[12..16] = ((offset / 16) as u32).to_be_bytes()`), verifies SHA-256 `FileHash` digests, handles `reuploadCdnFile`, and falls back to master-DC `upload.getFile` on mismatch.
-   - `fileref.rs`: Tracks `OriginRef` to refresh expired file references transparently.
-   - `takeout.rs`: Lock-free `init_takeout`, `invoke_with_takeout`, and `finish_takeout`.
-   - `proxy.rs`: Ephemeral `127.0.0.1:0` authenticated SOCKS5 bridge tunneling over `socks5://`, `socks5h://`, `http://`, or `https://` (`tokio-rustls` + `rustls-native-certs`).
-   - `ntp.rs`: SNTP clock-skew probe (`--ntp`).
+The reasons behind this design are in [ADR 0001](adr/0001-protocol-backend.md).
 
----
+### Connections
 
-## 3. Core Domain & Compatibility (`crates/tdl-core`)
+Control RPCs and updates run on the main `grammers` `SenderPool`. File transfers use a separate `MediaLanePool`:
 
-- **Task State Machine (`domain.rs`)**: `Queued`, `Resolving`, `Running`, `Paused`, `WaitingRateLimit`, `Completed`, `Failed`, `Canceled`.
-- **Evaluators (`expr.rs`, `template.rs`)**: Iterative-drop Go-compatible `expr` AST/evaluator and `text/template` + `tplfunc` renderer with output-size and recursion caps.
-- **Parsers & Containment (`links.rs`, `export.rs`, `tdata.rs`, `path.rs`)**: Streaming JSON export parser, Telegram link parser (`t.me`, `tg://`, `/c/`, `?comment=`, `?thread=`), Telegram Desktop `tdata` reader, and `SafePath` canonical directory containment.
+- Each DC gets up to `max_lanes_per_dc` lanes. Each lane is its own TCP connection with its own random MTProto `session_id`, sharing the DC's auth key. The CLI sets the limit from `--pool` (default 8); the library default is 4.
+- Transfers borrow a lane through an RAII `LaneLease`, so cancelling a transfer always releases it.
+- `MediaLaneSession` pins lanes to the DC's `media_only` endpoint when one exists, and ignores the primary-IP overwrite that `SenderPoolRunner::update_config` would otherwise apply.
+- The first time a lane connects to a `media_only` endpoint of a foreign DC (not the account's home DC), it creates a separate auth key for it with a `PQInnerDataDc` handshake (`dc = -dc_id`) and imports the account's authorization. If the handshake fails or takes more than 10 seconds, the pool falls back to the DC's primary endpoints.
+- All connections use the CRC32-checked `transport::Full` framing.
 
----
+### Chunk rules (`chunk.rs`)
 
-## 4. Storage & Secrets (`crates/tdl-storage`)
+Downloads follow Telegram's rules for `upload.getFile`:
 
-- **Single-Writer SQLite WAL (`writer.rs`, `pool.rs`)**: Serializes writes through a bounded background actor (`journal_mode = WAL`, `synchronous = NORMAL`, `foreign_keys = ON`, `busy_timeout = 5000`) while serving concurrent CLI/TUI reads via `WalReadPool`.
-- **Startup Reconciliation (`reconcile.rs`)**: Verifies `.part` files and header CRC32 checksums against persisted `ChunkBitmap` records on startup.
-- **Zero-Secret Split (`secrets.rs`)**: Stores auth keys in OS Keychain (`keyring`) or a `0o600` `ChaCha20Poly1305` `vault.enc` (`HKDF` or `Argon2id`).
-- **Legacy Importer (`legacy/`)**: Clean-room `bbolt` v2 reader, JSON `file` KV reader, and bounded zstd `.backup.tdl` / `.backup.tdl.enc` archive handler.
+- `offset % 4096 == 0`, `limit % 4096 == 0` and `1_048_576 % limit == 0`;
+- a request never crosses a 1 MiB boundary: `offset / 1_048_576 == (offset + limit - 1) / 1_048_576`;
+- `limit` is at most `MAX_DOWNLOAD_CHUNK_SIZE = 524_288` (512 KiB).
 
----
+Uploads use `upload.saveFilePart`, and switch to `upload.saveBigFilePart` for files larger than 10 MiB.
 
-## 5. Transfer Engine, Range Server & UI (`tdl-engine`, `tdl-serve`, `tdl-cli`, `tdl-tui`)
+### Other modules
 
-- **Adaptive Scheduling (`pool.rs`, `adaptive.rs`, `scheduler.rs`, `disk.rs`)**: Combines global task limits (`--limit`), per-DC lane pools (`--pool`), `appConfig` active-operation caps, AIMD window sizing, `CooldownRegistry` (`FLOOD_WAIT_X`), gap-only resume scheduling (`plan_gap_chunks`), and bounded disk I/O (`pwrite` + `fsync` + atomic rename).
-- **Event Bus (`events.rs`)**: Coalesced `EngineEvent` broadcast stream + `EngineSnapshot` pulls driving CLI, inline progress, and TUI consumers identically.
-- **HTTP Range Server (`tdl-serve`)**: `127.0.0.1` HTTP/1.1 range server with `16 MiB` bounded chunk cache, Bearer auth, and `(dialog_id, message_id)` allowlist.
-- **CLI & TUI (`tdl-cli`, `tdl-tui`)**: Strict `stdout`/`stderr` separation for automation and a 6-view non-blocking `ratatui` interface with panic/signal terminal restoration.
+| Module | Purpose |
+|---|---|
+| `cdn.rs` | Downloads from Telegram CDN servers with key fingerprint checks, AES-256-CTR decryption, SHA-256 `FileHash` verification, `upload.reuploadCdnFile` handling, and fallback to the main DC. See [Security design](security.md#telegram-cdn). |
+| `fileref.rs` | Keeps an `OriginRef` for each file so an expired file reference can be refreshed and the request retried. |
+| `takeout.rs` | `init_takeout_session`, `wrap_with_takeout` and `finish_takeout_session`. No lock is held across network calls. |
+| `proxy.rs` | `socks5://`, `socks5h://`, `http://` and `https://` proxies through a local authenticated SOCKS5 bridge. |
+| `ntp.rs` | SNTP clock-offset check for `--ntp`. |
+
+## Core types and logic (`tdl-core`)
+
+- `domain.rs` defines the transfer state machine: `Queued`, `Resolving`, `Running`, `Paused`, `WaitingRateLimit`, `Completed`, `Failed`, `Canceled`.
+- `expr.rs` is an evaluator compatible with Go `expr-lang/expr`. `template.rs` renders Go `text/template` templates with the `tplfunc` helpers. Both cap nesting depth and output size.
+- `links.rs` parses Telegram links (`t.me`, `tg://`, `/c/` private channels, `?comment=`, `?thread=`). `export.rs` is a streaming parser for exported chat JSON. `tdata.rs` reads Telegram Desktop `tdata` folders.
+- `path.rs` contains `SafePath`, which keeps every output path inside its base directory. See [Security design](security.md#files-written-to-disk).
+
+## Storage (`tdl-storage`)
+
+All writes go through a single background writer task with a bounded queue. The connection uses `journal_mode = WAL`, `synchronous = NORMAL`, `foreign_keys = ON` and `busy_timeout = 5000`. Reads from the CLI and TUI use a separate pool of read connections (`WalReadPool`), so they do not wait on writes.
+
+| Module | Purpose |
+|---|---|
+| `writer.rs`, `pool.rs` | The single writer and the read pool described above. |
+| `reconcile.rs` | Crash recovery at startup. For each unfinished download, compares the `.part` file and its header CRC32 with the stored `ChunkBitmap`, then keeps, resets or completes the task. |
+| `secrets.rs` | Keeps secrets out of SQLite, in the OS keychain or the encrypted vault. See [Security design](security.md#credentials-and-sessions). |
+| `legacy/` | Go tdl import: a clean-room bbolt reader, a reader for the JSON file store, and the `.backup.tdl`/`.backup.tdl.enc` archive code with a cap on decompressed size. |
+
+## Engine (`tdl-engine`)
+
+### Scheduling
+
+Several limits apply at once:
+
+- `--limit`: concurrent tasks;
+- `--threads`: concurrent chunks per task;
+- `--pool`: media lanes per DC;
+- the active-operation limits Telegram publishes in `appConfig`.
+
+Within those limits, an AIMD controller (`adaptive.rs`) grows the number of in-flight chunks while requests succeed and halves it on stalls. `CooldownRegistry` (`rate_limit.rs`) records `FLOOD_WAIT_X` cooldowns per DC and per peer, so later requests wait them out. When a download resumes, `plan_gap_chunks` (`scheduler.rs`) requests only the byte ranges that are missing.
+
+### Disk I/O
+
+`disk.rs` writes chunks at their offsets in a `.part` file, then syncs it, re-checks the path, and renames it into place.
+
+### Events
+
+`events.rs` publishes `EngineEvent`s on a bounded broadcast bus, with progress updates coalesced per task. Consumers that fall behind can recover from an `EngineSnapshot`. The CLI output, inline progress and TUI all read the same stream.
+
+## Front ends
+
+- `tdl-cli` writes results to stdout and progress and logs to stderr, so scripts can parse stdout safely. It maps errors to fixed exit codes.
+- `tdl-tui` has six views (Transfers, Queue, History, Chats, Network, Accounts). It never blocks on the engine, and it restores the terminal on exit, including after a panic.
+- `tdl-serve` serves allowlisted media over HTTP/1.1 on `127.0.0.1` with Bearer authentication and a bounded chunk cache. See [Security design](security.md#local-http-server-dl---serve).
+
+## See also
+
+- [ADR 0001: protocol backend](adr/0001-protocol-backend.md)
+- [Security design](security.md)
+- [Testing](testing.md)
+- [Benchmarks](benchmarks.md)

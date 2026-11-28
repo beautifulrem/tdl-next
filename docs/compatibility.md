@@ -1,45 +1,74 @@
-# Compatibility & Behavioral Differences
+# Compatibility
 
-`tdl-next` preserves core CLI workflows, templates, expressions, and legacy storage imports from Go `tdl` (`iyear/tdl`) while hardening security, protocol correctness, and crash recovery.
+This page lists how tdl-next compares with Go tdl ([`iyear/tdl`](https://github.com/iyear/tdl)): what stays the same, what changed on purpose, and which Go bugs are fixed. Read it before switching existing scripts over; the [migration guide](migration.md) has the step-by-step instructions.
 
----
+## What stays the same
 
-## 1. Preserved Compatibility
+These behaviors match Go tdl, so existing commands, expressions and templates should keep working.
 
-| Area | Guaranteed Behavior | Implementation |
+| Area | Behavior | Source |
 |---|---|---|
-| **Commands & Aliases** | `login` (`-T desktop\|code\|qr`, hidden `--code`), `logout`, `dl` (`download`), `up` (`upload`), `fwd` (`forward`), `chat ls\|export\|users`, `backup`, `recover`, `migrate`, `update` (`upgrade`), `extension` (`extensions`, `ext`), `version`, `help` | `crates/tdl-cli/src/cli.rs` |
-| **Global Flags & `TDL_*` Envs** | `-n/--ns`, `--storage`, `--proxy`, `--ntp`, `--reconnect-timeout`, `-t/--threads`, `-l/--limit`, `--pool`, `--delay`, `-s/--size`, `--template`, `--debug`/`--verbose`, `--disable-progress-ps` | `crates/tdl-cli/src/cli.rs`, `crates/tdl-core/src/config.rs` |
-| **`expr` Filters & Routers** | Go `expr-lang/expr` compatible evaluator (`--filter`, `--to`, `--edit`, `--caption`, and `-` schema introspection) across `EnvMessage`, `UploadEnv`, `ForwardEnv`, and `ChatDialog` | `crates/tdl-core/src/expr.rs` |
-| **`UploadEnv.FileName` Stem** | Exposes filename stem without extension so existing `--to` / `--caption` expressions behave identically | `crates/tdl-engine/src/services/up.rs` |
-| **Go `text/template` & `tplfunc`** | Compatible `{{ .DialogID }}_{{ .MessageID }}_{{ filenamify .FileName }}` default template and helper functions (`filenamify`, `formatDate`, `replace`, `lower`, `snakecase`, `kebabcase`, `camelcase`) | `crates/tdl-core/src/template.rs` |
-| **Server-Side Media Forwarding** | `forward --edit` and unprotected `forward --mode clone` reuse existing server-side media (`send_existing_media`) without re-uploading unless `noforwards` is active | `crates/tdl-engine/src/services/forward.rs` |
-| **Legacy Storage & Backups** | Imports Go `bbolt` directories (`~/.tdl/data/`), JSON `file` KV stores, `data.kv`, and `.backup.tdl` archives | `crates/tdl-storage/src/legacy/mod.rs` |
+| Commands and aliases | `login` (`-T desktop\|code\|qr`, hidden `--code`), `logout`, `download` (`dl`), `upload` (`up`), `forward` (`fwd`), `chat ls\|export\|users`, `backup`, `recover`, `migrate`, `update` (`upgrade`), `extension` (`extensions`, `ext`), `version`, `help` | `crates/tdl-cli/src/cli.rs` |
+| Global flags and `TDL_*` variables | `-n/--ns`, `--storage`, `--proxy`, `--ntp`, `--reconnect-timeout`, `-t/--threads`, `-l/--limit`, `--pool`, `--delay`, `-s/--size`, `--template`, `--debug`/`--verbose`, `--disable-progress-ps` | `crates/tdl-cli/src/cli.rs`, `crates/tdl-core/src/config.rs` |
+| Expressions | An evaluator compatible with Go `expr-lang/expr` for `--filter`, `--to`, `--edit` and `--caption`, including `-` to print the available fields. Covers the message, upload, forward and chat-list environments. | `crates/tdl-core/src/expr.rs` |
+| Upload `FileName` | In upload expressions, `FileName` is the file name without its extension, as in Go tdl, so existing `--to` and `--caption` expressions behave the same. | `crates/tdl-engine/src/services/up.rs` |
+| Filename templates | Go `text/template` syntax with the same default, `{{ .DialogID }}_{{ .MessageID }}_{{ filenamify .FileName }}`, and the same helpers (`filenamify`, `formatDate`, `replace`, `lower`, `upper`, `snakecase`, `kebabcase`, `camelcase`, and others). | `crates/tdl-core/src/template.rs` |
+| Server-side forwarding | `forward --edit` and `forward --mode clone` reuse media already on Telegram's servers instead of re-uploading it, unless the source chat has forwarding restricted (`noforwards`). | `crates/tdl-engine/src/services/forward.rs` |
+| Legacy storage and backups | Imports Go bbolt directories (`~/.tdl/data/`), `data.kv`, JSON file stores and `.backup.tdl` archives. | `crates/tdl-storage/src/legacy/` |
 
----
+## What changed on purpose
 
-## 2. Intentional Differences
+### `dl --serve` requires authentication
 
-1. **`dl --serve` Security-by-Default**: Binds `127.0.0.1:<port>` instead of `0.0.0.0`, requires `Authorization: Bearer <token>` on every request, restricts access to an explicit `(dialog_id, message_id)` allowlist, sanitizes `Content-Disposition`, and supports exact RFC 9110 single/multipart `Range` and `If-Range`.
-2. **Legacy `ext` Execution Block**: `tdl ext install`, `upgrade`, and external binary execution are blocked to eliminate unsigned binary execution and `/tmp` session credential exposure. `tdl ext ls` and `tdl ext remove` remain supported.
-3. **`512 KiB` Download Chunk Ceiling (`-s, --size`)**: Enforces `MAX_DOWNLOAD_CHUNK_SIZE = 524_288` (`512 KiB`, matching Go's default) so serialized `upload.file` RPC responses stay cleanly within `grammers-mtproto`'s `MAX_BODY_SIZE` (`1,044,368` B) without forking upstream crates ([ADR 0001](adr/0001-protocol-backend.md)).
-4. **Unified `TDL_STORAGE` Syntax**: Accepts the same `type=<kind>,path=<path>` or `sqlite` syntax as `--storage` rather than raw JSON strings.
-5. **Post-Rewrite `--skip-same` Check**: `dl --skip-same` evaluates existing files **after** `--rewrite-ext` resolves the MIME-corrected extension, fixing false misses when extensions change.
-6. **Saved Messages Aliases (`me` / `self`)**: `-c me`, `-c self`, and `--to me` resolve directly via `users.getUsers([InputUserSelf])` instead of failing `contacts.resolveUsername`.
-7. **First-Class `tui`, `doctor`, `account`, and `completion` Commands**: Added alongside `--json` / `--jsonl` output and deterministic exit codes (`0`–`6`, `130`, `143`).
+The HTTP server started by `tdl dl --serve`:
 
----
+- listens on `127.0.0.1` only;
+- requires `Authorization: Bearer <token>` on every request;
+- serves only the messages given on the command line, as `/<dialog_id>/<message_id>`;
+- sanitizes the `Content-Type` and `Content-Disposition` headers it sends;
+- supports RFC 9110 `Range` and `If-Range`, including multi-range requests.
 
-## 3. Legacy Go `tdl` Defects Resolved in `tdl-next`
+See [Update `dl --serve` integrations](migration.md#update-dl---serve-integrations) for what to change in clients.
 
-| Legacy Go Defect | Resolution in `tdl-next` |
+### Extensions are blocked
+
+`tdl ext install`, `tdl ext upgrade` and running extension binaries are blocked, because extensions were unsigned binaries that received session data through `/tmp`. `tdl ext ls` and `tdl ext remove` still work so you can clean up.
+
+### Download chunks are capped at 512 KiB
+
+`-s`/`--size` defaults to, and cannot exceed, `524288` bytes (512 KiB). A 1 MiB response does not fit in the largest message the underlying MTProto library (`grammers-mtproto`) accepts. [ADR 0001](adr/0001-protocol-backend.md) has the measurements.
+
+### `TDL_STORAGE` uses the `--storage` syntax
+
+`TDL_STORAGE` takes the same value as `--storage`: `sqlite`, or `type=<kind>,path=<path>`.
+
+### `--skip-same` runs after `--rewrite-ext`
+
+`dl --skip-same` compares against the final filename, after `--rewrite-ext` has corrected the extension from the MIME type. Files whose extension changed are no longer re-downloaded.
+
+### `me` and `self` mean Saved Messages
+
+`-c me`, `-c self` and `--to me` resolve to your own account (Saved Messages) directly, instead of being looked up as usernames.
+
+### New commands and output modes
+
+tdl-next adds `tui`, `doctor`, `account` and `completion`, `--json`/`--jsonl` output, and fixed exit codes (`0` to `6`, `130`, `143`). See the [CLI reference](cli.md).
+
+## Go tdl bugs fixed in tdl-next
+
+| Go tdl behavior | tdl-next |
 |---|---|
-| `Takeout()` mutex self-deadlock on fallback + shared RPC/media socket | Lock-free `TakeoutManager` across RPCs; `MediaLanePool` isolates per-DC media TCP lanes (`media_only` preferred) |
-| Unconditional `200ms` sleep on chunks `< 1 MiB` | Removed (`50 × 64 KiB` burst drops from `5,058 ms` to `310 ms`) |
-| Silent single-file download error swallowing (exiting `0` on failure) | Typed `EngineError` propagation with deterministic non-zero exit codes and partial-batch failure reporting |
-| `InsecureSkipVerify: true` on `https://` proxies | Strict `rustls` + `rustls-native-certs` verification (`tls_verify = false` rejected) |
-| `0644`/`0777` plaintext session files & concurrent write races | Single-writer SQLite WAL actor + OS Keychain / `0o600` encrypted `vault.enc` |
-| Non-topic `forward` attaching invalid `thread=0` `ReplyTo` header | Omits `ReplyTo` cleanly unless a positive target topic/thread is active |
-| Literal unexpanded `~` in Linux Snap `tdata` discovery | Expands `<home>/snap/telegram-desktop/*/` accurately |
-| `t.me/c/<id>/<msg>?comment=` passing `"c"` as peer username | Parses private channel IDs and resolves linked discussion comments accurately |
-| Root-requiring unverified self-update | Non-root `beautifulrem/tdl-next` self-update with mandatory `tdl_checksums.txt` SHA-256 verification |
+| `Takeout()` could deadlock on its fallback path, and RPCs and media shared one connection per DC. | Takeout holds no lock across network calls. Media transfers use their own connections per DC, preferring `media_only` endpoints. |
+| Each download slept 200 ms after writing a final part shorter than the chunk size, which dominated the run time for many small files. | No sleep. See the small-file results in [Benchmarks](benchmarks.md). |
+| HTTPS proxies were used with `InsecureSkipVerify: true`. | Proxy certificates and hostnames are always verified. Turning verification off is rejected. |
+| Sessions, including auth keys, were stored unencrypted on disk. | Secrets live in the OS keychain or an encrypted `0600` vault. SQLite holds no secrets and has a single writer. |
+| Forwarding to a chat without topics attached an invalid `thread=0` reply header. | The reply header is only set when a positive topic or thread ID is targeted. |
+| Telegram Desktop `tdata` discovery for the Linux Snap package used a literal, unexpanded `~`. | `<home>/snap/telegram-desktop/*/` is expanded correctly. |
+| `t.me/c/<id>/<msg>?comment=<cid>` links passed `"c"` as a username. | Private channel IDs are parsed and the linked discussion comment is resolved. |
+
+## See also
+
+- [Migration guide](migration.md)
+- [CLI reference](cli.md)
+- [Filtering and templates](filtering-and-templates.md)
+- [Security design](security.md)

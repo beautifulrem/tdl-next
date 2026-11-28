@@ -1,85 +1,100 @@
 # Contributing to tdl-next
 
-Thank you for your interest in contributing to **tdl-next**! This document outlines the workspace structure, local development setup, quality gates, and pull request workflow.
+Thanks for taking the time to contribute. This guide covers how the repository is laid out, the rules the code follows, and the checks to run before you open a pull request.
 
----
+## Before you start
 
-## Prerequisites
+- Bug fixes, documentation fixes and small improvements can go straight to a pull request.
+- For a new command, a new flag or a change in behavior, [open an issue](https://github.com/beautifulrem/tdl-next/issues/new/choose) first so we can agree on the design before you write the code.
+- Do not report security issues in public. See [SECURITY.md](SECURITY.md).
 
-- **Rust**: `1.96+` (`edition = "2024"`, `rustfmt`, `clippy`)
-- **Python & `uv`** *(for end-to-end tests and benchmark scripts)*: Python `3.13+` and [`uv`](https://github.com/astral-sh/uv)
-- **Optional Supply-Chain & Lint Tools**: `cargo-deny`, `cargo-audit`, `shellcheck`, `actionlint`
+## Development setup
 
----
+You need:
 
-## Workspace Layout
+- Rust 1.96 or newer, with `rustfmt` and `clippy`
+- Python 3.13 or newer and [uv](https://github.com/astral-sh/uv), for the end-to-end tests and benchmark scripts
+- Optionally `cargo-deny`, `cargo-audit`, `shellcheck` and `actionlint`, which CI also runs
+
+Build and run the CLI:
+
+```sh
+git clone https://github.com/beautifulrem/tdl-next.git
+cd tdl-next
+cargo build --locked --bin tdl
+./target/debug/tdl version
+```
+
+## Repository layout
 
 ```text
 crates/
-├── tdl-core/       # Pure domain types, SafePath, Go-compatible expr & template engines, tdata parser
-├── tdl-protocol/   # MTProto 2.0 client (grammers 0.12), MediaLanePool, CdnClient, proxy & NTP
-├── tdl-storage/    # Single-writer SQLite WAL actor, SecretStore (keyring/vault.enc), LegacyMigrator
-├── tdl-engine/     # Headless adaptive transfer kernel & application services (zero UI/HTTP deps)
-├── tdl-serve/      # Localhost Bearer-authenticated HTTP/1.1 Range server
-├── tdl-tui/        # 6-view ratatui fullscreen terminal UI & CJK/bidi-safe text layout
-├── tdl-cli/        # `tdl` binary entrypoint, clap CLI, JSON/JSONL output & inline progress
-└── tdl-testkit/    # Deterministic loopback MTProto 2.0 cluster & mock proxy/NTP/update servers
-benches/
-└── rust_baseline/  # `tdl-bench` reproducible benchmark suite
-tests/
-└── e2e/            # 375-test opaque-box pytest suite (Tiers 1–5, selftests, opt-in live suite)
-npm/                # Multi-platform npm distribution wrapper (`tdl-next`)
-scripts/            # Verified install scripts (`install.sh`, `install.ps1`) & npm staging helper
+  tdl-core/       Domain types, safe paths, filter expressions and naming templates
+  tdl-protocol/   MTProto client, media connection pool, CDN downloads, proxies, NTP
+  tdl-storage/    SQLite (WAL) state, secret store, import of Go tdl data
+  tdl-engine/     Transfer engine and application services, with no UI dependencies
+  tdl-serve/      Local HTTP range server used by `tdl dl --serve`
+  tdl-tui/        Full-screen terminal UI
+  tdl-cli/        The `tdl` binary: argument parsing, output formats, inline progress
+  tdl-testkit/    Local mock Telegram servers and other test fixtures
+benches/rust_baseline/   Benchmark suite (`tdl-bench`)
+tests/e2e/               End-to-end tests that run the real binary (pytest)
+npm/                     npm launcher package
+scripts/                 Install scripts and release helpers
+docs/                    User and design documentation
 ```
 
-### Architectural Invariants
+[docs/architecture.md](docs/architecture.md) explains how the crates fit together.
 
-1. **`#![forbid(unsafe_code)]`**: Enforced workspace-wide along with `clippy::todo = "deny"` and `clippy::unimplemented = "deny"`.
-2. **Headless Core**: `tdl-engine`, `tdl-storage`, `tdl-core`, and `tdl-protocol` must never depend on `clap`, `ratatui`, `crossterm`, or HTTP server crates. Verify with:
-   ```sh
-   cargo tree -p tdl-engine -e normal
-   ```
-3. **Protocol Isolation**: `grammers-*` types stay `pub(crate)` inside `tdl-protocol`; downstream crates consume `MtprotoBackend`, `MediaPool`, and domain descriptors.
-4. **License & Dependency Hygiene**: Every new Cargo dependency must pass `cargo deny check` (`AGPL-3.0-only` compatible licenses, zero `openssl-sys`, zero git dependencies).
+## Ground rules for the code
 
----
+- **No `unsafe`.** Every crate has `#![forbid(unsafe_code)]`. Clippy denies `todo!()` and `unimplemented!()`.
+- **Keep the core headless.** `tdl-core`, `tdl-protocol`, `tdl-storage` and `tdl-engine` must not depend on `clap`, `ratatui`, `crossterm` or an HTTP server. `cargo tree -p tdl-engine -e normal` should show none of them.
+- **Keep grammers inside `tdl-protocol`.** Its types stay `pub(crate)`; other crates use the interfaces `tdl-protocol` exports.
+- **Mind new dependencies.** Each one must pass `cargo deny check`: licenses compatible with AGPL-3.0-only, no `openssl-sys`, no git dependencies.
+- **Never commit real Telegram data.** No API credentials, session files, phone numbers or chat exports, in tests or in bug reports. Use the mock servers in `tdl-testkit`.
 
-## Local Verification Commands
+## Checks to run before a pull request
 
-Run these checks before opening a pull request:
+CI runs all of these on Linux, macOS and Windows. Running them locally first saves a round trip.
 
 ```sh
-# 1. Formatting and strict Clippy lints
+# Formatting and lints
 cargo fmt --all -- --check
 cargo clippy --workspace --all-targets -- -D warnings
 
-# 2. Rust unit, integration, property, crash-recovery, and PTY tests
+# Rust tests
 cargo test --workspace --locked
 
-# 3. License and RustSec advisory checks
+# Licenses and security advisories
 cargo deny check
 cargo audit
+```
 
-# 4. End-to-end test suite (371 offline tests)
+The end-to-end tests run the debug binary against local mock servers and never contact Telegram:
+
+```sh
 cargo build --locked --bin tdl
 ./tests/e2e/run_e2e.sh -m selftest -v
 TDL_BIN="$PWD/target/debug/tdl" ./tests/e2e/run_e2e.sh -m "not live_telegram and not selftest" -v
+```
 
-# 5. Benchmark sanity check (when modifying transfer, storage, template, or expr code)
+If you change transfer, storage, filter or template code, also run the benchmark sanity check:
+
+```sh
 cargo run --release -p tdl-bench -- --sanity
 ```
 
----
+[docs/testing.md](docs/testing.md) describes the test suites in more detail, including the opt-in tests against a real Telegram account.
 
-## Commit & Pull Request Guidelines
+## Pull requests
 
-- Target the `main` branch. (The historical Go codebase on the `Go` branch is archived read-only for reference.)
-- Write concise, imperative commit subjects (`feat(engine): ...`, `fix(protocol): ...`, `docs: ...`, `test(e2e): ...`).
-- Include regression tests for every bug fix and benchmark measurements (`tdl-bench`) for performance claims.
-- Never commit Telegram API credentials, session snapshots, phone numbers, or real chat exports.
-
----
+- Branch from `main` and target `main`. The `Go` branch keeps the original Go code for reference and does not take changes.
+- Keep each pull request to one topic. Small pull requests get reviewed faster.
+- Add a test that fails without your fix. Back performance claims with `tdl-bench` numbers.
+- When you change a command, a flag or other user-visible behavior, update the docs and add an entry under `[Unreleased]` in [CHANGELOG.md](CHANGELOG.md).
+- Write commit subjects in the imperative, with a scope when it helps: `fix(engine): retry after FILE_MIGRATE`, `docs: explain --continue`.
 
 ## License
 
-By contributing to `tdl-next`, you agree that your contributions will be licensed under the [GNU Affero General Public License v3.0 (`AGPL-3.0-only`)](LICENSE).
+By contributing, you agree that your contributions are licensed under the [GNU Affero General Public License v3.0 only](LICENSE).

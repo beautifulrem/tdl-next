@@ -6,7 +6,7 @@ on:
       tag:
         description: "Tag or version to build (dry-run when triggered manually)"
         required: false
-        default: "v0.1.0-rc.1"
+        default: "v0.1.0"
   push:
     tags:
       - 'v*'
@@ -140,7 +140,7 @@ jobs:
           elif [[ -n "${INPUT_TAG:-}" ]]; then
             TAG="$INPUT_TAG"
           else
-            TAG="v0.1.0-rc.1"
+            TAG="v0.1.0"
           fi
           if [[ "$TAG" == *-* ]]; then
             PRERELEASE="true"
