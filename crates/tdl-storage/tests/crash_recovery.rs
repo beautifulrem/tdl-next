@@ -8,8 +8,8 @@ use sha2::{Digest, Sha256};
 use tdl_core::{Namespace, TransferId, TransferKind, TransferState, TransferTask};
 #[cfg_attr(not(unix), allow(unused_imports))]
 use tdl_storage::{
-    BackupOptions, LegacyMeta, LegacyMigrator, SecretBackendKind, SecretStore, StorageHandle,
-    StorageOptions, compute_part_header_crc32,
+    BackupManager, BackupOptions, SecretBackendKind, SecretStore, StorageHandle, StorageOptions,
+    compute_part_header_crc32,
 };
 use tempfile::tempdir;
 
@@ -244,12 +244,10 @@ fn umask_child_driver() {
         secrets.store_account(&creds).expect("store creds");
 
         let bak_path = dir.join("test.backup.tdl");
-        let mut meta = LegacyMeta::new();
-        meta.insert(
-            "default".to_string(),
-            [("app".to_string(), b"desktop".to_vec())].into(),
-        );
-        LegacyMigrator::write_backup(&meta, &bak_path, &BackupOptions::default())
+        let bundle = BackupManager::export_bundle(&storage, &secrets)
+            .await
+            .expect("export bundle");
+        BackupManager::write_backup(&bundle, &bak_path, &BackupOptions::default())
             .expect("write backup");
 
         // Verify strict 0o700 dir and 0o600 files even under umask 0000!

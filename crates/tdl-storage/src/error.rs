@@ -32,11 +32,8 @@ pub enum StorageError {
     #[error("secret vault corrupted or authentication failed: {0}")]
     VaultCorrupted(String),
 
-    #[error("legacy bbolt format error: {0}")]
-    CorruptBbolt(String),
-
-    #[error("legacy migration format error: {0}")]
-    LegacyFormat(String),
+    #[error("backup format error: {0}")]
+    BackupFormat(String),
 
     #[error("backup archive exceeds maximum uncompressed limit of {limit_bytes} bytes")]
     BackupTooLarge { limit_bytes: usize },

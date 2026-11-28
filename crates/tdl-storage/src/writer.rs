@@ -47,6 +47,11 @@ pub(crate) struct PreparedSessionMeta {
     pub(crate) api_id: Option<i32>,
     pub(crate) home_dc: i32,
     pub(crate) user_id: Option<i64>,
+    pub(crate) username: Option<String>,
+    pub(crate) first_name: Option<String>,
+    pub(crate) last_name: Option<String>,
+    pub(crate) is_bot: bool,
+    pub(crate) overwrite_profile_fields: bool,
     pub(crate) secret_ref: String,
     pub(crate) dc_endpoints: Vec<DcEndpointRecord>,
     pub(crate) updates_state: SnapshotUpdatesState,
@@ -56,12 +61,16 @@ pub(crate) struct PreparedNamespaceImport {
     pub(crate) namespace: Namespace,
     pub(crate) app_kind: String,
     pub(crate) api_id: Option<i32>,
+    pub(crate) home_dc: i32,
+    pub(crate) user_id: Option<i64>,
+    pub(crate) username: Option<String>,
+    pub(crate) first_name: Option<String>,
+    pub(crate) last_name: Option<String>,
+    pub(crate) is_bot: bool,
     pub(crate) session: Option<PreparedSessionMeta>,
+    pub(crate) dc_endpoints: Vec<DcEndpointRecord>,
     pub(crate) peers: Vec<CachedPeerRecord>,
     pub(crate) updates_state: Option<SnapshotUpdatesState>,
-    pub(crate) channels: Vec<tdl_protocol::SnapshotChannelState>,
-    pub(crate) extras: Vec<(String, Vec<u8>)>,
-    pub(crate) resume_entries: Vec<(String, String)>,
 }
 
 pub(crate) enum WriteCommand {
@@ -144,13 +153,6 @@ pub(crate) enum WriteCommand {
     SaveAppMetadata {
         key: String,
         value_json: String,
-        now_ms: i64,
-        reply: oneshot::Sender<Result<(), StorageError>>,
-    },
-    SaveLegacyExtras {
-        namespace: Namespace,
-        extras: Vec<(String, Vec<u8>)>,
-        resume_entries: Vec<(String, String)>,
         now_ms: i64,
         reply: oneshot::Sender<Result<(), StorageError>>,
     },
@@ -742,20 +744,6 @@ fn handle_immediate_command(
             }
             let _ = reply.send(res);
         }
-        WriteCommand::SaveLegacyExtras {
-            namespace,
-            extras,
-            resume_entries,
-            now_ms,
-            reply,
-        } => {
-            let res = save_legacy_extras_tx(conn, &namespace, &extras, &resume_entries, now_ms);
-            if res.is_ok() {
-                cfg.metrics.total_writes.fetch_add(1, Ordering::Relaxed);
-                let _ = maybe_enforce_sidecar_permissions(&cfg.db_path, sidecar_ready);
-            }
-            let _ = reply.send(res);
-        }
         WriteCommand::SaveSessionSplit {
             namespace,
             session,
@@ -810,7 +798,6 @@ fn reply_flush_error(cmd: WriteCommand, err: StorageError) {
         | WriteCommand::SaveUpdatesState { reply, .. }
         | WriteCommand::SaveConfigAudit { reply, .. }
         | WriteCommand::SaveAppMetadata { reply, .. }
-        | WriteCommand::SaveLegacyExtras { reply, .. }
         | WriteCommand::SaveSessionSplit { reply, .. }
         | WriteCommand::ImportPrepared { reply, .. }
         | WriteCommand::Flush { reply }
@@ -1387,53 +1374,6 @@ fn save_app_metadata_tx(
     Ok(())
 }
 
-fn save_legacy_extras_in_tx(
-    tx: &Connection,
-    ns: &Namespace,
-    extras: &[(String, Vec<u8>)],
-    resume_entries: &[(String, String)],
-    now_ms: i64,
-) -> Result<(), StorageError> {
-    if !extras.is_empty() {
-        let mut stmt = tx.prepare(
-            "INSERT INTO legacy_kv_extras (namespace, kv_key, kv_value)
-             VALUES (?1, ?2, ?3)
-             ON CONFLICT(namespace, kv_key) DO UPDATE SET
-                 kv_value = excluded.kv_value;",
-        )?;
-        for (k, v) in extras {
-            stmt.execute(params![ns.as_str(), k, v])?;
-        }
-    }
-    if !resume_entries.is_empty() {
-        let mut stmt = tx.prepare(
-            "INSERT INTO legacy_resume (namespace, fingerprint, indices_json, updated_at_ms)
-             VALUES (?1, ?2, ?3, ?4)
-             ON CONFLICT(namespace, fingerprint) DO UPDATE SET
-                 indices_json = excluded.indices_json,
-                 updated_at_ms = excluded.updated_at_ms;",
-        )?;
-        for (fp, json) in resume_entries {
-            stmt.execute(params![ns.as_str(), fp, json, now_ms])?;
-        }
-    }
-    Ok(())
-}
-
-fn save_legacy_extras_tx(
-    conn: &mut Connection,
-    ns: &Namespace,
-    extras: &[(String, Vec<u8>)],
-    resume_entries: &[(String, String)],
-    now_ms: i64,
-) -> Result<(), StorageError> {
-    let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-    ensure_namespace_in_tx(&tx, ns, "builtin", None, 2, now_ms)?;
-    save_legacy_extras_in_tx(&tx, ns, extras, resume_entries, now_ms)?;
-    tx.commit()?;
-    Ok(())
-}
-
 struct ExistingNamespaceRow {
     user_id: Option<i64>,
     username: Option<String>,
@@ -1471,20 +1411,33 @@ fn save_session_split_in_tx(
     let rec = match existing {
         Some(prev) => {
             let user_changed = session.user_id.is_some() && prev.user_id != session.user_id;
+            let (username, first_name, last_name, is_bot) = if session.overwrite_profile_fields {
+                (
+                    session.username.clone(),
+                    session.first_name.clone(),
+                    session.last_name.clone(),
+                    session.is_bot,
+                )
+            } else if user_changed {
+                (None, None, None, false)
+            } else {
+                (
+                    prev.username,
+                    prev.first_name,
+                    prev.last_name,
+                    prev.is_bot != 0,
+                )
+            };
             NamespaceRecord {
                 namespace: ns.clone(),
                 app_kind: session.app_kind.clone(),
                 api_id: session.api_id,
                 home_dc: session.home_dc,
                 user_id: session.user_id.or(prev.user_id),
-                username: if user_changed { None } else { prev.username },
-                first_name: if user_changed { None } else { prev.first_name },
-                last_name: if user_changed { None } else { prev.last_name },
-                is_bot: if user_changed {
-                    false
-                } else {
-                    prev.is_bot != 0
-                },
+                username,
+                first_name,
+                last_name,
+                is_bot,
                 secret_ref: Some(session.secret_ref.clone()),
                 created_at_ms: prev.created_at_ms,
                 updated_at_ms: now_ms,
@@ -1499,6 +1452,10 @@ fn save_session_split_in_tx(
                 now_ms,
             );
             rec.user_id = session.user_id;
+            rec.username = session.username.clone();
+            rec.first_name = session.first_name.clone();
+            rec.last_name = session.last_name.clone();
+            rec.is_bot = session.is_bot;
             rec.secret_ref = Some(session.secret_ref.clone());
             rec
         }
@@ -1524,48 +1481,6 @@ fn save_session_split_tx(
     Ok(())
 }
 
-fn load_updates_state_in_tx(
-    conn: &Connection,
-    ns: &str,
-) -> Result<Option<SnapshotUpdatesState>, StorageError> {
-    let base: Option<(i32, i32, i32, i32)> = conn
-        .query_row(
-            "SELECT pts, qts, date, seq FROM updates_state WHERE namespace = ?1;",
-            params![ns],
-            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
-        )
-        .optional()?;
-    let mut stmt = conn.prepare(
-        "SELECT channel_id, pts FROM channel_updates_state WHERE namespace = ?1 ORDER BY channel_id ASC;",
-    )?;
-    let ch_rows = stmt.query_map(params![ns], |r| {
-        Ok(tdl_protocol::SnapshotChannelState {
-            id: r.get(0)?,
-            pts: r.get(1)?,
-        })
-    })?;
-    let mut channels = Vec::new();
-    for item in ch_rows {
-        channels.push(item?);
-    }
-    if let Some((pts, qts, date, seq)) = base {
-        Ok(Some(SnapshotUpdatesState {
-            pts,
-            qts,
-            date,
-            seq,
-            channels,
-        }))
-    } else if !channels.is_empty() {
-        Ok(Some(SnapshotUpdatesState {
-            channels,
-            ..SnapshotUpdatesState::default()
-        }))
-    } else {
-        Ok(None)
-    }
-}
-
 fn import_prepared_tx(
     conn: &mut Connection,
     items: &[PreparedNamespaceImport],
@@ -1577,24 +1492,34 @@ fn import_prepared_tx(
         if let Some(ref sess) = item.session {
             save_session_split_in_tx(&tx, ns, sess, &item.peers, now_ms)?;
         } else {
-            ensure_namespace_in_tx(&tx, ns, &item.app_kind, item.api_id, 2, now_ms)?;
+            let existing_created_at: Option<i64> = tx
+                .query_row(
+                    "SELECT created_at_ms FROM namespaces WHERE namespace = ?1;",
+                    params![ns.as_str()],
+                    |r| r.get(0),
+                )
+                .optional()?;
+            let rec = NamespaceRecord {
+                namespace: ns.clone(),
+                app_kind: item.app_kind.clone(),
+                api_id: item.api_id,
+                home_dc: item.home_dc,
+                user_id: item.user_id,
+                username: item.username.clone(),
+                first_name: item.first_name.clone(),
+                last_name: item.last_name.clone(),
+                is_bot: item.is_bot,
+                secret_ref: None,
+                created_at_ms: existing_created_at.unwrap_or(now_ms),
+                updated_at_ms: now_ms,
+            };
+            upsert_namespace_profile_in_tx(&tx, &rec)?;
+            save_dc_endpoints_in_tx(&tx, ns, &item.dc_endpoints, now_ms)?;
             upsert_peers_in_tx(&tx, ns, &item.peers, now_ms)?;
-        }
-
-        if let Some(ref state) = item.updates_state {
-            let existing = load_updates_state_in_tx(&tx, ns.as_str())?.unwrap_or_default();
-            let mut merged = state.clone();
-            if merged.channels.is_empty() && !existing.channels.is_empty() {
-                merged.channels = existing.channels;
+            if let Some(ref state) = item.updates_state {
+                save_updates_state_in_tx(&tx, ns, state, now_ms)?;
             }
-            save_updates_state_in_tx(&tx, ns, &merged, now_ms)?;
-        } else if !item.channels.is_empty() {
-            let mut existing = load_updates_state_in_tx(&tx, ns.as_str())?.unwrap_or_default();
-            existing.channels = item.channels.clone();
-            save_updates_state_in_tx(&tx, ns, &existing, now_ms)?;
         }
-
-        save_legacy_extras_in_tx(&tx, ns, &item.extras, &item.resume_entries, now_ms)?;
     }
     tx.commit()?;
     Ok(())

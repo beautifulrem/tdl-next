@@ -5,7 +5,7 @@ edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
-description = "SQLite WAL persistence, crash reconciliation, OS keychain/vault secrets, and legacy Go tdl migration for TDL Next."
+description = "SQLite WAL persistence, crash reconciliation, OS keychain/vault secrets, and native backup/recovery for TDL Next."
 
 [lints]
 workspace = true
@@ -30,7 +30,6 @@ tempfile.workspace = true
 thiserror.workspace = true
 tokio.workspace = true
 tracing.workspace = true
-uuid.workspace = true
 zeroize.workspace = true
 zstd.workspace = true
 

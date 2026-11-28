@@ -1,0 +1,681 @@
+use std::collections::BTreeMap;
+use std::fmt;
+use std::fs::File;
+use std::io::Read;
+use std::net::{SocketAddr, SocketAddrV4, SocketAddrV6};
+use std::path::Path;
+
+use base64::Engine as _;
+use base64::engine::general_purpose::STANDARD;
+use chacha20poly1305::aead::{Aead, KeyInit, Payload};
+use chacha20poly1305::{ChaCha20Poly1305, Key, Nonce};
+use serde::{Deserialize, Serialize};
+use tdl_core::{AppProfile, Namespace};
+use tdl_protocol::SnapshotUpdatesState;
+use zeroize::{Zeroize as _, Zeroizing};
+
+use crate::error::StorageError;
+use crate::fs_sec::{atomic_write_secure, reject_symlink_entry};
+use crate::handle::StorageHandle;
+use crate::models::{CachedPeerRecord, DcEndpointRecord};
+use crate::secrets::{AccountCredentials, SecretStore, derive_argon2_key};
+use crate::writer::{PreparedNamespaceImport, PreparedSessionMeta};
+
+/// Native backup JSON bundle format version.
+pub const BACKUP_BUNDLE_VERSION: u32 = 1;
+
+/// Default hard cap on uncompressed `.backup.tdl` archive payload (64 MiB).
+pub const MAX_BACKUP_UNCOMPRESSED_BYTES: usize = 64 * 1024 * 1024;
+
+const ENCRYPTED_BACKUP_MAGIC: &[u8; 8] = b"TDLBK1\0\0";
+const ENCRYPTED_BACKUP_HEADER_LEN: usize = 8 + 32 + 12; // magic(8) + salt(32) + nonce(12)
+
+/// Options controlling `.backup.tdl` / `.backup.tdl.enc` archive creation.
+#[derive(Clone, Default)]
+pub struct BackupOptions {
+    /// Optional passphrase producing an `Argon2id` + `ChaCha20Poly1305` encrypted `.backup.tdl.enc` envelope.
+    pub passphrase: Option<Zeroizing<String>>,
+    /// Zstd compression level (`0` uses zstd default `3`; `1..=22` explicit).
+    pub compression_level: i32,
+}
+
+impl fmt::Debug for BackupOptions {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("BackupOptions")
+            .field("encrypted", &self.passphrase.is_some())
+            .field("compression_level", &self.compression_level)
+            .finish()
+    }
+}
+
+/// Summary of namespaces, sessions, and peers restored by [`BackupManager::import_bundle`].
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RecoverReport {
+    pub namespaces_imported: Vec<Namespace>,
+    pub sessions_imported: usize,
+    pub peers_imported: usize,
+}
+
+/// Native TDL Next JSON backup bundle serialized inside `.backup.tdl` / `.backup.tdl.enc`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NamespaceBackupBundle {
+    pub version: u32,
+    pub namespaces: BTreeMap<String, NamespaceBackupEntry>,
+}
+
+/// Full per-namespace snapshot combining [`crate::NamespaceRecord`], [`AccountCredentials`],
+/// DC endpoints, updates state, and cached peers.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NamespaceBackupEntry {
+    pub app_kind: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub api_id: Option<i32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub app_hash: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub proxy_password: Option<String>,
+    pub home_dc: i32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub user_id: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub username: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub first_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_name: Option<String>,
+    #[serde(default)]
+    pub is_bot: bool,
+    #[serde(default)]
+    pub dc_auth_keys_b64: BTreeMap<i32, String>,
+    #[serde(default)]
+    pub dc_endpoints: Vec<DcEndpointRecord>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub updates_state: Option<SnapshotUpdatesState>,
+    #[serde(default)]
+    pub peers: Vec<CachedPeerRecord>,
+}
+
+impl fmt::Debug for NamespaceBackupEntry {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let key_dcs: Vec<i32> = self.dc_auth_keys_b64.keys().copied().collect();
+        f.debug_struct("NamespaceBackupEntry")
+            .field("app_kind", &self.app_kind)
+            .field("api_id", &self.api_id)
+            .field("app_hash", &self.app_hash.as_ref().map(|_| "[REDACTED]"))
+            .field(
+                "proxy_password",
+                &self.proxy_password.as_ref().map(|_| "[REDACTED]"),
+            )
+            .field("home_dc", &self.home_dc)
+            .field("user_id", &self.user_id)
+            .field("username", &self.username)
+            .field("first_name", &self.first_name)
+            .field("last_name", &self.last_name)
+            .field("is_bot", &self.is_bot)
+            .field("dc_auth_key_dcs", &key_dcs)
+            .field("dc_endpoints_count", &self.dc_endpoints.len())
+            .field("has_updates_state", &self.updates_state.is_some())
+            .field("peers_count", &self.peers.len())
+            .finish()
+    }
+}
+
+impl Drop for NamespaceBackupEntry {
+    fn drop(&mut self) {
+        if let Some(ref mut hash) = self.app_hash {
+            hash.zeroize();
+        }
+        if let Some(ref mut pw) = self.proxy_password {
+            pw.zeroize();
+        }
+        for v in self.dc_auth_keys_b64.values_mut() {
+            v.zeroize();
+        }
+    }
+}
+
+/// Native `.backup.tdl` / `.backup.tdl.enc` exporter, importer, and archive codec.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct BackupManager;
+
+impl BackupManager {
+    /// Parses and validates a UTF-8 JSON [`NamespaceBackupBundle`].
+    pub fn parse_bundle_json(json_bytes: &[u8]) -> Result<NamespaceBackupBundle, StorageError> {
+        let bundle: NamespaceBackupBundle = serde_json::from_slice(json_bytes)
+            .map_err(|e| StorageError::BackupFormat(format!("invalid backup JSON: {e}")))?;
+        if bundle.version != BACKUP_BUNDLE_VERSION {
+            return Err(StorageError::BackupFormat(format!(
+                "unsupported backup bundle version {} (expected {})",
+                bundle.version, BACKUP_BUNDLE_VERSION
+            )));
+        }
+        Ok(bundle)
+    }
+
+    /// Serializes a [`NamespaceBackupBundle`] into UTF-8 JSON bytes.
+    pub fn encode_bundle_json(bundle: &NamespaceBackupBundle) -> Result<Vec<u8>, StorageError> {
+        if bundle.version != BACKUP_BUNDLE_VERSION {
+            return Err(StorageError::BackupFormat(format!(
+                "unsupported backup bundle version {} (expected {})",
+                bundle.version, BACKUP_BUNDLE_VERSION
+            )));
+        }
+        serde_json::to_vec(bundle)
+            .map_err(|e| StorageError::BackupFormat(format!("failed to encode backup JSON: {e}")))
+    }
+
+    /// Reads a `.backup.tdl` (raw zstd) or encrypted `.backup.tdl.enc` archive
+    /// with strict bounded zstd decompression (`max_uncompressed_bytes`).
+    pub fn read_backup(
+        path: &Path,
+        passphrase: Option<&str>,
+        max_uncompressed_bytes: usize,
+    ) -> Result<NamespaceBackupBundle, StorageError> {
+        reject_symlink_entry(path)?;
+        let meta = std::fs::symlink_metadata(path)?;
+        if !meta.is_file() {
+            return Err(StorageError::BackupFormat(format!(
+                "backup '{}' is not a regular file",
+                path.display()
+            )));
+        }
+
+        let cap_bytes = max_uncompressed_bytes.min(MAX_BACKUP_UNCOMPRESSED_BYTES);
+        let mut file = File::open(path)?;
+        let mut prefix = [0u8; 8];
+        let n = file.read(&mut prefix)?;
+
+        if n == 8 && &prefix == ENCRYPTED_BACKUP_MAGIC {
+            let pass = passphrase
+                .filter(|s| !s.is_empty())
+                .ok_or(StorageError::BackupAuthFailed)?;
+            let mut rest = Vec::new();
+            file.take((cap_bytes as u64).saturating_add(1024))
+                .read_to_end(&mut rest)?;
+            let total_hdr_rest = ENCRYPTED_BACKUP_HEADER_LEN - 8;
+            if rest.len() < total_hdr_rest + 16 {
+                return Err(StorageError::BackupAuthFailed);
+            }
+            let salt = &rest[0..32];
+            let nonce_bytes = &rest[32..44];
+            let ciphertext = &rest[44..];
+            let key = derive_argon2_key(pass.as_bytes(), salt)?;
+            let cipher = ChaCha20Poly1305::new(&Key::from(*key));
+            let mut nonce_arr = [0u8; 12];
+            nonce_arr.copy_from_slice(nonce_bytes);
+            let nonce = Nonce::from(nonce_arr);
+            let mut aad = Vec::with_capacity(8 + 32);
+            aad.extend_from_slice(&prefix);
+            aad.extend_from_slice(salt);
+            let compressed = Zeroizing::new(
+                cipher
+                    .decrypt(
+                        &nonce,
+                        Payload {
+                            msg: ciphertext,
+                            aad: &aad,
+                        },
+                    )
+                    .map_err(|_| StorageError::BackupAuthFailed)?,
+            );
+            decompress_bounded_zstd(std::io::Cursor::new(&compressed[..]), cap_bytes)
+        } else {
+            drop(file);
+            let reopened = File::open(path)?;
+            decompress_bounded_zstd(reopened, cap_bytes)
+        }
+    }
+
+    /// Writes a backup archive atomically with `0o600` permissions (`0o700` parent dir).
+    pub fn write_backup(
+        bundle: &NamespaceBackupBundle,
+        dst: &Path,
+        options: &BackupOptions,
+    ) -> Result<(), StorageError> {
+        let json = Zeroizing::new(Self::encode_bundle_json(bundle)?);
+        let level = if options.compression_level == 0 {
+            3
+        } else {
+            options.compression_level.clamp(1, 22)
+        };
+        let compressed = Zeroizing::new(
+            zstd::bulk::compress(&json, level)
+                .map_err(|e| StorageError::Io(format!("zstd compression failed: {e}")))?,
+        );
+
+        if let Some(ref pass) = options.passphrase {
+            if pass.trim().is_empty() {
+                return Err(StorageError::BackupAuthFailed);
+            }
+            let mut salt = [0u8; 32];
+            let mut nonce_bytes = [0u8; 12];
+            getrandom::fill(&mut salt)
+                .map_err(|e| StorageError::Io(format!("CSPRNG failed: {e}")))?;
+            getrandom::fill(&mut nonce_bytes)
+                .map_err(|e| StorageError::Io(format!("CSPRNG failed: {e}")))?;
+            let key = derive_argon2_key(pass.as_bytes(), &salt)?;
+            let cipher = ChaCha20Poly1305::new(&Key::from(*key));
+            let nonce = Nonce::from(nonce_bytes);
+            let mut aad = Vec::with_capacity(8 + 32);
+            aad.extend_from_slice(ENCRYPTED_BACKUP_MAGIC);
+            aad.extend_from_slice(&salt);
+            let ciphertext = cipher
+                .encrypt(
+                    &nonce,
+                    Payload {
+                        msg: &compressed,
+                        aad: &aad,
+                    },
+                )
+                .map_err(|_| StorageError::BackupAuthFailed)?;
+
+            let mut out = Vec::with_capacity(ENCRYPTED_BACKUP_HEADER_LEN + ciphertext.len());
+            out.extend_from_slice(ENCRYPTED_BACKUP_MAGIC);
+            out.extend_from_slice(&salt);
+            out.extend_from_slice(&nonce_bytes);
+            out.extend_from_slice(&ciphertext);
+            atomic_write_secure(dst, &out)
+        } else {
+            atomic_write_secure(dst, &compressed)
+        }
+    }
+
+    /// Exports all namespaces from SQLite + [`SecretStore`] into a [`NamespaceBackupBundle`].
+    pub async fn export_bundle(
+        storage: &StorageHandle,
+        secrets: &SecretStore,
+    ) -> Result<NamespaceBackupBundle, StorageError> {
+        let namespaces = storage.list_namespaces().await?;
+        let mut entries = BTreeMap::new();
+
+        for ns_rec in namespaces {
+            let ns = &ns_rec.namespace;
+            let creds_opt = match secrets.load_account(ns) {
+                Ok(c) => Some(c),
+                Err(StorageError::SecretNotFound(_)) => None,
+                Err(e) => return Err(e),
+            };
+
+            let mut dc_auth_keys_b64 = BTreeMap::new();
+            let mut app_hash = None;
+            let mut proxy_password = None;
+            let mut api_id = ns_rec.api_id;
+            let mut user_id = ns_rec.user_id;
+
+            if let Some(ref creds) = creds_opt {
+                if api_id.is_none() && creds.app_id > 0 {
+                    api_id = Some(creds.app_id);
+                }
+                if user_id.is_none() {
+                    user_id = creds.user_id;
+                }
+                if !creds.app_hash.trim().is_empty() {
+                    app_hash = Some(creds.app_hash.as_str().to_string());
+                }
+                proxy_password = creds
+                    .proxy_password
+                    .as_ref()
+                    .map(|p| p.as_str().to_string());
+                for (&dc_id, key) in &creds.dc_auth_keys {
+                    dc_auth_keys_b64.insert(dc_id, STANDARD.encode(key.as_ref()));
+                }
+            }
+
+            let dc_endpoints = storage.list_dc_endpoints(ns).await?;
+            let updates_state = storage.load_updates_state(ns).await?;
+            let peers = storage.list_peers(ns).await?;
+
+            entries.insert(
+                ns.to_string(),
+                NamespaceBackupEntry {
+                    app_kind: ns_rec.app_kind,
+                    api_id,
+                    app_hash,
+                    proxy_password,
+                    home_dc: ns_rec.home_dc,
+                    user_id,
+                    username: ns_rec.username,
+                    first_name: ns_rec.first_name,
+                    last_name: ns_rec.last_name,
+                    is_bot: ns_rec.is_bot,
+                    dc_auth_keys_b64,
+                    dc_endpoints,
+                    updates_state,
+                    peers,
+                },
+            );
+        }
+
+        Ok(NamespaceBackupBundle {
+            version: BACKUP_BUNDLE_VERSION,
+            namespaces: entries,
+        })
+    }
+
+    /// Validates and imports a [`NamespaceBackupBundle`] into SQLite + [`SecretStore`].
+    ///
+    /// Stages and validates all entries in memory before mutating either [`SecretStore`] or SQLite,
+    /// rolling back [`SecretStore`] snapshots on any SQLite failure.
+    pub async fn import_bundle(
+        storage: &StorageHandle,
+        secrets: &SecretStore,
+        bundle: &NamespaceBackupBundle,
+        now_ms: i64,
+    ) -> Result<RecoverReport, StorageError> {
+        let staged = stage_bundle_import(bundle)?;
+        let mut report = RecoverReport::default();
+        let mut rollback_snapshots: Vec<(Namespace, Option<AccountCredentials>)> = Vec::new();
+        let mut prepared_items: Vec<PreparedNamespaceImport> = Vec::with_capacity(staged.len());
+
+        for item in staged {
+            let ns = item.namespace.clone();
+            let prepared_session = if let Some(creds) = item.credentials {
+                match secrets.store_account_returning_previous(&creds) {
+                    Ok(prev) => rollback_snapshots.push((ns.clone(), prev)),
+                    Err(e) => {
+                        rollback_secrets(secrets, rollback_snapshots);
+                        return Err(e);
+                    }
+                }
+                report.sessions_imported += 1;
+                Some(PreparedSessionMeta {
+                    app_kind: item.app_kind.clone(),
+                    api_id: item.api_id,
+                    home_dc: item.home_dc,
+                    user_id: item.user_id,
+                    username: item.username.clone(),
+                    first_name: item.first_name.clone(),
+                    last_name: item.last_name.clone(),
+                    is_bot: item.is_bot,
+                    overwrite_profile_fields: true,
+                    secret_ref: secrets.secret_ref_for(&ns),
+                    dc_endpoints: item.dc_endpoints.clone(),
+                    updates_state: item.updates_state.clone().unwrap_or_default(),
+                })
+            } else {
+                None
+            };
+
+            report.peers_imported += item.peers.len();
+            report.namespaces_imported.push(ns.clone());
+
+            prepared_items.push(PreparedNamespaceImport {
+                namespace: ns,
+                app_kind: item.app_kind,
+                api_id: item.api_id,
+                home_dc: item.home_dc,
+                user_id: item.user_id,
+                username: item.username,
+                first_name: item.first_name,
+                last_name: item.last_name,
+                is_bot: item.is_bot,
+                session: prepared_session,
+                dc_endpoints: item.dc_endpoints,
+                peers: item.peers,
+                updates_state: item.updates_state,
+            });
+        }
+
+        if let Err(err) = storage.import_prepared_atomic(prepared_items, now_ms).await {
+            rollback_secrets(secrets, rollback_snapshots);
+            return Err(err);
+        }
+
+        if let Err(err) = storage.flush().await {
+            rollback_secrets(secrets, rollback_snapshots);
+            return Err(err);
+        }
+
+        Ok(report)
+    }
+}
+
+struct StagedNamespaceImport {
+    namespace: Namespace,
+    app_kind: String,
+    api_id: Option<i32>,
+    home_dc: i32,
+    user_id: Option<i64>,
+    username: Option<String>,
+    first_name: Option<String>,
+    last_name: Option<String>,
+    is_bot: bool,
+    credentials: Option<AccountCredentials>,
+    dc_endpoints: Vec<DcEndpointRecord>,
+    peers: Vec<CachedPeerRecord>,
+    updates_state: Option<SnapshotUpdatesState>,
+}
+
+fn stage_bundle_import(
+    bundle: &NamespaceBackupBundle,
+) -> Result<Vec<StagedNamespaceImport>, StorageError> {
+    if bundle.version != BACKUP_BUNDLE_VERSION {
+        return Err(StorageError::BackupFormat(format!(
+            "unsupported backup bundle version {} (expected {})",
+            bundle.version, BACKUP_BUNDLE_VERSION
+        )));
+    }
+
+    let mut staged = Vec::with_capacity(bundle.namespaces.len());
+    for (ns_name, entry) in &bundle.namespaces {
+        let namespace = Namespace::new(ns_name)?;
+        if entry.home_dc <= 0 {
+            return Err(StorageError::BackupFormat(format!(
+                "invalid home_dc {} for namespace '{namespace}'",
+                entry.home_dc
+            )));
+        }
+
+        for ep in &entry.dc_endpoints {
+            validate_dc_endpoint(ep, &namespace)?;
+        }
+
+        let has_secrets = !entry.dc_auth_keys_b64.is_empty()
+            || entry.app_hash.is_some()
+            || entry.proxy_password.is_some();
+
+        let (app_kind, api_id, credentials) =
+            resolve_profile_and_credentials(&namespace, entry, has_secrets)?;
+
+        staged.push(StagedNamespaceImport {
+            namespace,
+            app_kind,
+            api_id,
+            home_dc: entry.home_dc,
+            user_id: entry.user_id,
+            username: entry.username.clone(),
+            first_name: entry.first_name.clone(),
+            last_name: entry.last_name.clone(),
+            is_bot: entry.is_bot,
+            credentials,
+            dc_endpoints: entry.dc_endpoints.clone(),
+            peers: entry.peers.clone(),
+            updates_state: entry.updates_state.clone(),
+        });
+    }
+
+    Ok(staged)
+}
+
+fn validate_dc_endpoint(ep: &DcEndpointRecord, ns: &Namespace) -> Result<(), StorageError> {
+    ep.ipv4.parse::<SocketAddrV4>().map_err(|e| {
+        StorageError::BackupFormat(format!(
+            "invalid DC {} ipv4 '{}' for namespace '{ns}': {e}",
+            ep.dc_id, ep.ipv4
+        ))
+    })?;
+    ep.ipv6.parse::<SocketAddrV6>().map_err(|e| {
+        StorageError::BackupFormat(format!(
+            "invalid DC {} ipv6 '{}' for namespace '{ns}': {e}",
+            ep.dc_id, ep.ipv6
+        ))
+    })?;
+    if let Some(ref addr) = ep.media_only_addr {
+        addr.parse::<SocketAddr>().map_err(|e| {
+            StorageError::BackupFormat(format!(
+                "invalid DC {} media_only_addr '{addr}' for namespace '{ns}': {e}",
+                ep.dc_id
+            ))
+        })?;
+    }
+    if let Some(ref addr) = ep.cdn_addr {
+        addr.parse::<SocketAddr>().map_err(|e| {
+            StorageError::BackupFormat(format!(
+                "invalid DC {} cdn_addr '{addr}' for namespace '{ns}': {e}",
+                ep.dc_id
+            ))
+        })?;
+    }
+    Ok(())
+}
+
+fn resolve_profile_and_credentials(
+    namespace: &Namespace,
+    entry: &NamespaceBackupEntry,
+    has_secrets: bool,
+) -> Result<(String, Option<i32>, Option<AccountCredentials>), StorageError> {
+    let profile = match entry.app_kind.as_str() {
+        "builtin" => {
+            if let Some(id) = entry.api_id
+                && id <= 0
+            {
+                return Err(StorageError::BackupFormat(format!(
+                    "invalid api_id {id} for builtin namespace '{namespace}'"
+                )));
+            }
+            AppProfile::builtin()
+        }
+        "desktop" => {
+            if let Some(id) = entry.api_id
+                && id <= 0
+            {
+                return Err(StorageError::BackupFormat(format!(
+                    "invalid api_id {id} for desktop namespace '{namespace}'"
+                )));
+            }
+            AppProfile::desktop()
+        }
+        "custom" => {
+            let id = entry.api_id.ok_or_else(|| {
+                StorageError::BackupFormat(format!(
+                    "custom namespace '{namespace}' requires api_id"
+                ))
+            })?;
+            if has_secrets {
+                let hash = entry.app_hash.as_deref().ok_or_else(|| {
+                    StorageError::BackupFormat(format!(
+                        "custom namespace '{namespace}' with credentials requires app_hash"
+                    ))
+                })?;
+                AppProfile::custom(id, hash)?
+            } else {
+                if id <= 0 {
+                    return Err(StorageError::BackupFormat(format!(
+                        "api_id must be positive for namespace '{namespace}', got {id}"
+                    )));
+                }
+                let hash = entry
+                    .app_hash
+                    .as_deref()
+                    .filter(|s| !s.trim().is_empty())
+                    .unwrap_or("placeholder");
+                AppProfile::custom(id, hash)?
+            }
+        }
+        other => {
+            return Err(StorageError::BackupFormat(format!(
+                "unsupported app_kind '{other}' for namespace '{namespace}'"
+            )));
+        }
+    };
+
+    let app_kind = StorageHandle::app_kind_label(&profile).to_string();
+    let api_id = entry.api_id.or_else(|| Some(profile.api_id()));
+
+    if !has_secrets {
+        return Ok((app_kind, api_id, None));
+    }
+
+    let mut dc_auth_keys = BTreeMap::new();
+    for (&dc_id, b64) in &entry.dc_auth_keys_b64 {
+        let decoded = Zeroizing::new(STANDARD.decode(b64).map_err(|e| {
+            StorageError::BackupFormat(format!(
+                "invalid base64 auth_key for DC {dc_id} in namespace '{namespace}': {e}"
+            ))
+        })?);
+        if decoded.len() != 256 {
+            return Err(StorageError::BackupFormat(format!(
+                "auth_key for DC {dc_id} in namespace '{namespace}' has length {} (expected 256)",
+                decoded.len()
+            )));
+        }
+        let mut arr = Zeroizing::new([0u8; 256]);
+        arr.copy_from_slice(&decoded);
+        dc_auth_keys.insert(dc_id, arr);
+    }
+
+    let app_hash = Zeroizing::new(
+        entry
+            .app_hash
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| profile.api_hash())
+            .to_string(),
+    );
+    let app_id = entry
+        .api_id
+        .filter(|&id| id > 0)
+        .unwrap_or_else(|| profile.api_id());
+    let proxy_password = entry
+        .proxy_password
+        .as_ref()
+        .map(|pw| Zeroizing::new(pw.clone()));
+
+    Ok((
+        app_kind,
+        Some(app_id),
+        Some(AccountCredentials {
+            namespace: namespace.clone(),
+            user_id: entry.user_id,
+            app_id,
+            app_hash,
+            app_kind: StorageHandle::app_kind_label(&profile).to_string(),
+            dc_auth_keys,
+            proxy_password,
+        }),
+    ))
+}
+
+fn rollback_secrets(
+    secrets: &SecretStore,
+    snapshots: Vec<(Namespace, Option<AccountCredentials>)>,
+) {
+    for (ns, prev) in snapshots.into_iter().rev() {
+        if let Err(rb_err) = secrets.restore_account(&ns, prev) {
+            tracing::warn!(
+                %ns,
+                error = %rb_err,
+                "failed to roll back SecretStore after import_bundle failure"
+            );
+        }
+    }
+}
+
+fn decompress_bounded_zstd<R: Read>(
+    reader: R,
+    max_bytes: usize,
+) -> Result<NamespaceBackupBundle, StorageError> {
+    let decoder = zstd::stream::Decoder::new(reader)
+        .map_err(|e| StorageError::BackupFormat(format!("invalid zstd stream: {e}")))?;
+    let mut buf = Zeroizing::new(Vec::new());
+    decoder
+        .take((max_bytes as u64).saturating_add(1))
+        .read_to_end(&mut buf)
+        .map_err(|e| StorageError::BackupFormat(format!("zstd decompression failed: {e}")))?;
+    if buf.len() > max_bytes {
+        return Err(StorageError::BackupTooLarge {
+            limit_bytes: max_bytes,
+        });
+    }
+    BackupManager::parse_bundle_json(&buf)
+}

@@ -9,7 +9,7 @@ use tdl_protocol::{
     PeerIdKind, SessionSnapshot, SnapshotDcOption, SnapshotPeer, SnapshotUpdatesState,
 };
 use tdl_storage::{
-    AccountCredentials, BackupOptions, BboltReader, LegacyMeta, LegacyMigrator,
+    AccountCredentials, BACKUP_BUNDLE_VERSION, BackupManager, BackupOptions, CachedPeerRecord,
     MAX_BACKUP_UNCOMPRESSED_BYTES, SecretBackendMode, SecretStore, StorageError, StorageHandle,
     StorageOptions,
 };
@@ -293,7 +293,7 @@ async fn get_task_and_list_tasks_remain_strictly_monotonic_during_batch1_flushes
 }
 
 #[tokio::test]
-async fn import_meta_and_save_session_split_rollback_atomically_and_roundtrip_custom_profile() {
+async fn import_bundle_and_save_session_split_rollback_atomically_and_roundtrip_custom_profile() {
     let tmp = tempdir().expect("tempdir");
     let dir1 = tmp.path().join("store1");
     let dir2 = tmp.path().join("store2");
@@ -332,14 +332,15 @@ async fn import_meta_and_save_session_split_rollback_atomically_and_roundtrip_cu
         .await
         .expect("save initial custom session");
 
-    // Verify Custom profile export_meta -> write_backup -> read_backup -> import_meta round-trip.
-    let exported = LegacyMigrator::export_meta(&storage1, &secrets1)
+    // Verify Custom profile export_bundle -> write_backup -> read_backup -> import_bundle round-trip.
+    let exported = BackupManager::export_bundle(&storage1, &secrets1)
         .await
         .expect("export custom profile");
-    assert_eq!(exported["existing_ns"]["app"], b"custom");
+    assert_eq!(exported.version, BACKUP_BUNDLE_VERSION);
+    assert_eq!(exported.namespaces["existing_ns"].app_kind, "custom");
 
     let enc_bak = tmp.path().join("custom.backup.tdl.enc");
-    LegacyMigrator::write_backup(
+    BackupManager::write_backup(
         &exported,
         &enc_bak,
         &BackupOptions {
@@ -348,7 +349,7 @@ async fn import_meta_and_save_session_split_rollback_atomically_and_roundtrip_cu
         },
     )
     .expect("write encrypted backup");
-    let read_back = LegacyMigrator::read_backup(
+    let read_back = BackupManager::read_backup(
         &enc_bak,
         Some("custom-backup-pass"),
         MAX_BACKUP_UNCOMPRESSED_BYTES,
@@ -357,7 +358,7 @@ async fn import_meta_and_save_session_split_rollback_atomically_and_roundtrip_cu
 
     let storage2 = StorageHandle::open_in_dir(&dir2).await.expect("open2");
     let secrets2 = SecretStore::open(&dir2, SecretBackendMode::EncryptedFileOnly).expect("sec2");
-    LegacyMigrator::import_meta(&storage2, &secrets2, &read_back, 2000)
+    BackupManager::import_bundle(&storage2, &secrets2, &read_back, 2000)
         .await
         .expect("import Custom profile round-trip must succeed");
 
@@ -381,32 +382,34 @@ async fn import_meta_and_save_session_split_rollback_atomically_and_roundtrip_cu
     assert!(!db_lossy.contains("my_custom_hash_secret"));
 
     // Mid-import failure rollback test: shut down storage2 while secrets2 is live, then attempt
-    // import_meta updating existing_ns AND adding new_ns, plus save_session_split on new_ns2.
+    // import_bundle updating existing_ns AND adding brand_new_ns, plus save_session_split on split_fail_ns.
     storage2.shutdown().await.expect("shutdown2");
 
     let mut update_bundle = exported.clone();
-    // Mutate existing_ns auth key in bundle and add a brand-new namespace.
-    let mut new_kv = BTreeMap::new();
-    new_kv.insert("app".to_string(), b"builtin".to_vec());
-    new_kv.insert(
-        "session".to_string(),
-        exported["existing_ns"]["session"].clone(),
-    );
-    update_bundle.insert("brand_new_ns".to_string(), new_kv);
-    // Overwrite existing_ns with desktop profile in the failing import.
+    let mut base_entry = exported.namespaces["existing_ns"].clone();
+    base_entry.app_kind = "builtin".to_string();
+    base_entry.api_id = None;
+    base_entry.app_hash = None;
     update_bundle
+        .namespaces
+        .insert("brand_new_ns".to_string(), base_entry);
+    // Overwrite existing_ns with desktop profile in the failing import.
+    let existing_entry = update_bundle
+        .namespaces
         .get_mut("existing_ns")
-        .expect("existing_ns")
-        .insert("app".to_string(), b"desktop".to_vec());
+        .expect("existing_ns");
+    existing_entry.app_kind = "desktop".to_string();
+    existing_entry.api_id = None;
+    existing_entry.app_hash = None;
 
     // Reopen a handle, then close it to simulate SQLite actor failure after SecretStore writes.
     let storage2_closed = StorageHandle::open_in_dir(&dir2).await.expect("reopen2");
     let closed_clone = storage2_closed.clone();
     storage2_closed.shutdown().await.expect("close handle");
 
-    let err = LegacyMigrator::import_meta(&closed_clone, &secrets2, &update_bundle, 3000)
+    let err = BackupManager::import_bundle(&closed_clone, &secrets2, &update_bundle, 3000)
         .await
-        .expect_err("closed writer must fail import_meta");
+        .expect_err("closed writer must fail import_bundle");
     assert!(matches!(err, StorageError::ActorClosed));
 
     // SecretStore must have rolled back BOTH existing_ns (back to custom 99_999) AND brand_new_ns (deleted)!
@@ -454,9 +457,10 @@ async fn import_meta_and_save_session_split_rollback_atomically_and_roundtrip_cu
 #[tokio::test]
 async fn contacts_hash_does_not_inject_zero_id_peer_and_roundtrips_via_export() {
     let tmp = tempdir().expect("tempdir");
-    let storage = StorageHandle::open_in_dir(tmp.path()).await.expect("open");
-    let secrets =
-        SecretStore::open(tmp.path(), SecretBackendMode::EncryptedFileOnly).expect("secrets");
+    let dir1 = tmp.path().join("s1");
+    let dir2 = tmp.path().join("s2");
+    let storage = StorageHandle::open_in_dir(&dir1).await.expect("open");
+    let secrets = SecretStore::open(&dir1, SecretBackendMode::EncryptedFileOnly).expect("secrets");
 
     let auth_key_hex: String = synthetic_auth_key(0x5A)
         .iter()
@@ -481,25 +485,51 @@ async fn contacts_hash_does_not_inject_zero_id_peer_and_roundtrips_via_export() 
         media_only_endpoints: Default::default(),
         cdn_endpoints: Default::default(),
     };
-    let sess_bytes = tdl_storage::encode_gotd_session(&base_snap).expect("encode session");
-
-    let mut kv = BTreeMap::new();
-    kv.insert("app".to_string(), b"desktop".to_vec());
-    kv.insert("session".to_string(), sess_bytes);
-    kv.insert("peers:contacts:hash".to_string(), b"987654321".to_vec());
-    kv.insert(
-        "peers:key:users_:42000".to_string(),
-        br#"{"AccessHash":777888}"#.to_vec(),
-    );
-
-    let mut meta = LegacyMeta::new();
-    meta.insert("default".to_string(), kv);
-
-    LegacyMigrator::import_meta(&storage, &secrets, &meta, 1000)
-        .await
-        .expect("import");
 
     let ns = Namespace::default();
+    storage
+        .save_session_split(
+            &secrets,
+            &ns,
+            &AppProfile::desktop(),
+            None,
+            &base_snap,
+            1000,
+        )
+        .await
+        .expect("save session");
+    storage
+        .upsert_peers(
+            &ns,
+            &[
+                CachedPeerRecord {
+                    kind: PeerIdKind::User,
+                    id: 0,
+                    access_hash: None,
+                    bot: None,
+                    is_self: None,
+                    username: None,
+                    title: None,
+                    phone: None,
+                    contacts_hash: Some(987_654_321),
+                },
+                CachedPeerRecord {
+                    kind: PeerIdKind::User,
+                    id: 42_000,
+                    access_hash: Some(777_888),
+                    bot: None,
+                    is_self: None,
+                    username: None,
+                    title: None,
+                    phone: None,
+                    contacts_hash: None,
+                },
+            ],
+            1001,
+        )
+        .await
+        .expect("upsert peers");
+
     let (rehydrated, _) = storage
         .load_session_rehydrated(&secrets, &ns)
         .await
@@ -514,133 +544,24 @@ async fn contacts_hash_does_not_inject_zero_id_peer_and_roundtrips_via_export() 
     assert_eq!(rehydrated.peers.len(), 1);
     assert_eq!(rehydrated.peers[0].id, 42_000);
 
-    let exported = LegacyMigrator::export_meta(&storage, &secrets)
+    let exported = BackupManager::export_bundle(&storage, &secrets)
         .await
         .expect("export");
+    let storage2 = StorageHandle::open_in_dir(&dir2).await.expect("open2");
+    let secrets2 = SecretStore::open(&dir2, SecretBackendMode::EncryptedFileOnly).expect("sec2");
+    BackupManager::import_bundle(&storage2, &secrets2, &exported, 2000)
+        .await
+        .expect("import");
+
+    let peers2 = storage2.list_peers(&ns).await.expect("list_peers");
     assert_eq!(
-        exported["default"]
-            .get("peers:contacts:hash")
-            .map(Vec::as_slice),
-        Some(b"987654321".as_slice())
+        peers2
+            .iter()
+            .find(|p| p.id == 0)
+            .and_then(|p| p.contacts_hash),
+        Some(987_654_321)
     );
 
     storage.shutdown().await.expect("shutdown");
-}
-
-fn write_u16_le(buf: &mut [u8], val: u16) {
-    buf[..2].copy_from_slice(&val.to_le_bytes());
-}
-
-fn write_u32_le(buf: &mut [u8], val: u32) {
-    buf[..4].copy_from_slice(&val.to_le_bytes());
-}
-
-fn write_u64_le(buf: &mut [u8], val: u64) {
-    buf[..8].copy_from_slice(&val.to_le_bytes());
-}
-
-fn fnv1a_64(bytes: &[u8]) -> u64 {
-    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
-    for &b in bytes {
-        hash ^= u64::from(b);
-        hash = hash.wrapping_mul(0x0100_0000_01b3);
-    }
-    hash
-}
-
-fn write_meta_page(
-    page: &mut [u8],
-    pgid: u64,
-    page_size: u32,
-    root_pgid: u64,
-    pgid_hwm: u64,
-    txid: u64,
-) {
-    write_u64_le(&mut page[0..8], pgid);
-    write_u16_le(&mut page[8..10], 0x04); // META_PAGE_FLAG
-    write_u16_le(&mut page[10..12], 0);
-    write_u32_le(&mut page[12..16], 0);
-
-    let m = &mut page[16..80];
-    write_u32_le(&mut m[0..4], 0xED0C_DAED);
-    write_u32_le(&mut m[4..8], 2);
-    write_u32_le(&mut m[8..12], page_size);
-    write_u32_le(&mut m[12..16], 0);
-    write_u64_le(&mut m[16..24], root_pgid);
-    write_u64_le(&mut m[24..32], 0);
-    write_u64_le(&mut m[32..40], 2);
-    write_u64_le(&mut m[40..48], pgid_hwm);
-    write_u64_le(&mut m[48..56], txid);
-    let csum = fnv1a_64(&m[0..56]);
-    write_u64_le(&mut m[56..64], csum);
-}
-
-#[test]
-fn bbolt_rejects_overlapping_leaf_elements_and_invalid_inline_flags() {
-    let ps = 4096usize;
-
-    // 1. Overlapping leaf elements: 10 elements all pointing to the same 2 KiB payload inside a 4 KiB page.
-    let mut overlap_img = vec![0u8; ps * 4];
-    write_meta_page(&mut overlap_img[0..ps], 0, 4096, 3, 4, 1);
-    write_meta_page(&mut overlap_img[ps..ps * 2], 1, 4096, 3, 4, 2);
-
-    let count = 10u16;
-    let payload_off = 16 + usize::from(count) * 16;
-    let root = &mut overlap_img[ps * 3..ps * 4];
-    write_u64_le(&mut root[0..8], 3);
-    write_u16_le(&mut root[8..10], 0x02); // LEAF_PAGE_FLAG
-    write_u16_le(&mut root[10..12], count);
-    write_u32_le(&mut root[12..16], 0);
-
-    for i in 0..usize::from(count) {
-        let elem_off = 16 + i * 16;
-        write_u32_le(&mut root[elem_off..elem_off + 4], 0x01); // BUCKET_LEAF_FLAG
-        write_u32_le(
-            &mut root[elem_off + 4..elem_off + 8],
-            (payload_off - elem_off) as u32,
-        );
-        write_u32_le(&mut root[elem_off + 8..elem_off + 12], 8);
-        write_u32_le(&mut root[elem_off + 12..elem_off + 16], 2048);
-    }
-
-    let reader = BboltReader::from_bytes(overlap_img).expect("parse header");
-    let err = reader
-        .read_all_buckets()
-        .expect_err("overlapping leaf elements must be rejected");
-    assert!(matches!(err, StorageError::CorruptBbolt(_)));
-
-    // 2. Inline sub-bucket with combined LEAF|BRANCH flags (0x03) must be rejected.
-    let mut bad_flag_img = vec![0u8; ps * 4];
-    write_meta_page(&mut bad_flag_img[0..ps], 0, 4096, 3, 4, 1);
-    write_meta_page(&mut bad_flag_img[ps..ps * 2], 1, 4096, 3, 4, 2);
-
-    let root2 = &mut bad_flag_img[ps * 3..ps * 4];
-    write_u64_le(&mut root2[0..8], 3);
-    write_u16_le(&mut root2[8..10], 0x02); // LEAF_PAGE_FLAG
-    write_u16_le(&mut root2[10..12], 1);
-    write_u32_le(&mut root2[12..16], 0);
-
-    let bname = b"default";
-    let inline_val_len = 16 + 16;
-    write_u32_le(&mut root2[16..20], 0x01); // BUCKET_LEAF_FLAG
-    write_u32_le(&mut root2[20..24], 16);
-    write_u32_le(&mut root2[24..28], bname.len() as u32);
-    write_u32_le(&mut root2[28..32], inline_val_len as u32);
-    root2[32..32 + bname.len()].copy_from_slice(bname);
-
-    let bval_off = 32 + bname.len();
-    write_u64_le(&mut root2[bval_off..bval_off + 8], 0); // root=0 (inline)
-    write_u64_le(&mut root2[bval_off + 8..bval_off + 16], 0);
-    // Inline page header with bogus flags = 0x03 (LEAF | BRANCH)
-    let ip = &mut root2[bval_off + 16..bval_off + inline_val_len];
-    write_u64_le(&mut ip[0..8], 0);
-    write_u16_le(&mut ip[8..10], 0x03);
-    write_u16_le(&mut ip[10..12], 0);
-    write_u32_le(&mut ip[12..16], 0);
-
-    let reader2 = BboltReader::from_bytes(bad_flag_img).expect("parse header 2");
-    let err2 = reader2
-        .read_all_buckets()
-        .expect_err("0x03 inline flags must be rejected");
-    assert!(matches!(err2, StorageError::CorruptBbolt(_)));
+    storage2.shutdown().await.expect("shutdown2");
 }

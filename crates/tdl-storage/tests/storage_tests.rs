@@ -2,10 +2,11 @@ use std::collections::BTreeMap;
 use std::fs;
 use std::io::Write;
 use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV4, SocketAddrV6};
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 
+use base64::Engine as _;
+use base64::engine::general_purpose::STANDARD;
 use proptest::prelude::*;
-use sha2::{Digest, Sha256};
 use tdl_core::{
     AppConfig, AppProfile, ChunkBitmap, Namespace, ProxyConfig, TransferKind, TransferState,
     TransferTask,
@@ -15,30 +16,16 @@ use tdl_protocol::{
     SnapshotUpdatesState,
 };
 use tdl_storage::{
-    AccountCredentials, BackupOptions, BboltReader, LegacyMeta, LegacyMigrator,
-    MAX_BACKUP_UNCOMPRESSED_BYTES, SecretBackendKind, SecretBackendMode, SecretStore,
+    AccountCredentials, BACKUP_BUNDLE_VERSION, BackupManager, BackupOptions, CachedPeerRecord,
+    DcEndpointRecord, LATEST_SCHEMA_VERSION, MAX_BACKUP_UNCOMPRESSED_BYTES, NamespaceBackupBundle,
+    NamespaceBackupEntry, NamespaceRecord, SecretBackendKind, SecretBackendMode, SecretStore,
     ServeAuthToken, StorageError, StorageHandle, StorageOptions, compute_part_header_crc32,
-    encode_legacy_meta_json, parse_gotd_session, parse_legacy_meta_json,
 };
 use tempfile::tempdir;
 use zeroize::Zeroizing;
 
-fn fixtures_dir() -> PathBuf {
-    Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures")
-}
-
 fn synthetic_auth_key(byte: u8) -> Zeroizing<[u8; 256]> {
     Zeroizing::new([byte; 256])
-}
-
-fn copy_dir_files(src: &Path, dst: &Path) {
-    fs::create_dir_all(dst).expect("mkdir dst");
-    for entry in fs::read_dir(src).expect("read_dir") {
-        let entry = entry.expect("entry");
-        if entry.file_type().expect("ft").is_file() {
-            fs::copy(entry.path(), dst.join(entry.file_name())).expect("copy");
-        }
-    }
 }
 
 #[tokio::test]
@@ -54,7 +41,10 @@ async fn sqlite_wal_migrations_overlay_concurrency_and_redacted_audit() {
     let handle = StorageHandle::open(opts).await.expect("open storage");
 
     assert_eq!(handle.journal_mode().await.expect("wal"), "wal");
-    assert_eq!(handle.schema_version().await.expect("ver"), 1);
+    assert_eq!(
+        handle.schema_version().await.expect("ver"),
+        LATEST_SCHEMA_VERSION
+    );
     assert_eq!(handle.integrity_check().await.expect("integrity"), "ok");
 
     #[cfg(unix)]
@@ -392,81 +382,254 @@ fn secret_store_rejects_permissive_mode_symlinks_and_corrupt_vault() {
 }
 
 #[tokio::test]
-async fn legacy_go_fixtures_bbolt_boltdir_file_and_backup_recover() {
-    let fix = fixtures_dir();
+async fn sqlite_v1_to_v2_migration_drops_legacy_tables_and_preserves_data() {
     let tmp = tempdir().expect("tempdir");
+    let data_dir = tmp.path().join("v1_store");
+    fs::create_dir_all(&data_dir).expect("mkdir");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&data_dir, fs::Permissions::from_mode(0o700)).expect("chmod dir");
+    }
+    let db_path = data_dir.join("tdl.sqlite");
+    {
+        let conn = rusqlite::Connection::open(&db_path).expect("open v1 db");
+        conn.execute_batch(
+            "PRAGMA journal_mode = WAL;
+             PRAGMA foreign_keys = ON;
+             CREATE TABLE schema_migrations (
+                 version INTEGER PRIMARY KEY,
+                 name TEXT NOT NULL,
+                 applied_at_ms INTEGER NOT NULL
+             ) STRICT;
+             CREATE TABLE namespaces (
+                 namespace TEXT PRIMARY KEY,
+                 app_kind TEXT NOT NULL,
+                 api_id INTEGER,
+                 home_dc INTEGER NOT NULL DEFAULT 2,
+                 user_id INTEGER,
+                 username TEXT,
+                 first_name TEXT,
+                 last_name TEXT,
+                 is_bot INTEGER NOT NULL DEFAULT 0,
+                 secret_ref TEXT,
+                 created_at_ms INTEGER NOT NULL,
+                 updated_at_ms INTEGER NOT NULL
+             ) STRICT;
+             CREATE TABLE legacy_kv_extras (
+                 namespace TEXT NOT NULL REFERENCES namespaces(namespace) ON DELETE CASCADE,
+                 kv_key TEXT NOT NULL,
+                 kv_value BLOB NOT NULL,
+                 PRIMARY KEY (namespace, kv_key)
+             ) STRICT;
+             CREATE TABLE legacy_resume (
+                 namespace TEXT NOT NULL REFERENCES namespaces(namespace) ON DELETE CASCADE,
+                 fingerprint TEXT NOT NULL,
+                 indices_json TEXT NOT NULL,
+                 updated_at_ms INTEGER NOT NULL,
+                 PRIMARY KEY (namespace, fingerprint)
+             ) STRICT;
+             INSERT INTO namespaces (namespace, app_kind, api_id, home_dc, user_id, username, first_name, last_name, is_bot, secret_ref, created_at_ms, updated_at_ms)
+             VALUES ('default', 'desktop', 2040, 2, 1001, 'alice', 'Alice', 'Smith', 0, NULL, 100, 100);
+             INSERT INTO legacy_kv_extras (namespace, kv_key, kv_value) VALUES ('default', 'k', X'0102');
+             INSERT INTO legacy_resume (namespace, fingerprint, indices_json, updated_at_ms) VALUES ('default', 'fp1', '[1,2]', 100);
+             INSERT INTO schema_migrations (version, name, applied_at_ms) VALUES (1, 'initial_schema', 100);
+             PRAGMA user_version = 1;",
+        )
+        .expect("seed v1 db");
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        for path in [
+            &db_path,
+            &data_dir.join("tdl.sqlite-wal"),
+            &data_dir.join("tdl.sqlite-shm"),
+        ] {
+            if path.exists() {
+                fs::set_permissions(path, fs::Permissions::from_mode(0o600)).expect("chmod db");
+            }
+        }
+    }
 
-    // 1. Legacy single bbolt file (data.kv) with multi-level B+tree + 36KiB overflow value.
-    let legacy_meta =
-        LegacyMigrator::read_legacy_bbolt(&fix.join("legacy_data.kv")).expect("read legacy bbolt");
-    assert!(legacy_meta.contains_key("default"));
-    assert!(legacy_meta.contains_key("work"));
-    assert_eq!(legacy_meta["default"]["extra:big"], vec![b'X'; 36_000]);
-    assert_eq!(legacy_meta["work"].len(), 301);
+    let handle = StorageHandle::open_in_dir(&data_dir)
+        .await
+        .expect("migrate v1 to v2");
+    assert_eq!(handle.schema_version().await.expect("ver"), 2);
+    assert_eq!(handle.integrity_check().await.expect("integrity"), "ok");
 
-    // 2. Bolt directory with .DS_Store safely skipped.
-    let bolt_copy = tmp.path().join("bolt_copy");
-    copy_dir_files(&fix.join("bolt_dir"), &bolt_copy);
-    fs::write(bolt_copy.join(".DS_Store"), [0u8, 1, 2, 3]).expect("write .DS_Store");
-    let bolt_meta = LegacyMigrator::read_bolt_dir(&bolt_copy).expect("read bolt_dir");
-    assert!(bolt_meta.contains_key("default"));
-    assert!(!bolt_meta.contains_key(".DS_Store"));
+    let ns_rec = handle
+        .get_namespace(&Namespace::default())
+        .await
+        .expect("get_namespace")
+        .expect("default namespace preserved");
+    assert_eq!(ns_rec.username.as_deref(), Some("alice"));
+    assert_eq!(ns_rec.user_id, Some(1001));
+    handle.shutdown().await.expect("shutdown");
 
-    // 3. Go file KV (with empty and null values).
-    let file_meta = LegacyMigrator::read_file_kv(&fix.join("file_kv.json")).expect("read file kv");
-    assert_eq!(file_meta["default"]["empty_val"], Vec::<u8>::new());
-    assert_eq!(file_meta["default"]["nil_val"], Vec::<u8>::new());
+    let verify_conn = rusqlite::Connection::open(&db_path).expect("reopen sqlite");
+    let legacy_count: i64 = verify_conn
+        .query_row(
+            "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name IN ('legacy_kv_extras', 'legacy_resume');",
+            [],
+            |r| r.get(0),
+        )
+        .expect("count legacy tables");
+    assert_eq!(legacy_count, 0, "v2 migration must drop legacy tables");
+}
 
-    // 4. Real Go .backup.tdl archive -> import -> export -> encrypted & unencrypted backup roundtrip.
-    let backup_meta = LegacyMigrator::read_backup(
-        &fix.join("go.backup.tdl"),
-        None,
-        MAX_BACKUP_UNCOMPRESSED_BYTES,
-    )
-    .expect("read go backup");
-    assert!(backup_meta.contains_key("default"));
-
-    let store_dir = tmp.path().join("migrated");
-    let storage = StorageHandle::open_in_dir(&store_dir)
+#[tokio::test]
+async fn native_backup_recover_multi_dc_custom_profile_encrypted_and_rollback() {
+    let tmp = tempdir().expect("tempdir");
+    let src_dir = tmp.path().join("src_store");
+    let storage = StorageHandle::open_in_dir(&src_dir)
         .await
         .expect("open storage");
     let secrets =
-        SecretStore::open(&store_dir, SecretBackendMode::EncryptedFileOnly).expect("open secrets");
+        SecretStore::open(&src_dir, SecretBackendMode::EncryptedFileOnly).expect("open secrets");
 
-    let report = LegacyMigrator::import_meta(&storage, &secrets, &legacy_meta, 5_000)
-        .await
-        .expect("import legacy_data.kv");
-    assert_eq!(report.sessions_imported, 1);
-    assert_eq!(report.resume_entries_imported, 1);
-    assert_eq!(report.extras_imported, 2);
+    let default_ns = Namespace::default();
+    let work_ns = Namespace::new("work").expect("work ns");
 
-    let (rehydrated, _) = storage
-        .load_session_rehydrated(&secrets, &Namespace::default())
+    // 1. Seed default namespace with multi-DC auth keys (DC 1, 2, 4), media/cdn endpoints,
+    //    profile metadata, updates_state + channel pts, and peers.
+    let mut default_rec = NamespaceRecord::new(default_ns.clone(), "desktop", Some(2040), 2, 1_000);
+    default_rec.user_id = Some(1001);
+    default_rec.username = Some("mockuser".to_string());
+    default_rec.first_name = Some("Mock".to_string());
+    default_rec.last_name = Some("User".to_string());
+    default_rec.is_bot = false;
+    default_rec.secret_ref = Some(secrets.secret_ref_for(&default_ns));
+    storage
+        .upsert_namespace_profile(default_rec)
         .await
-        .expect("load session")
-        .expect("session imported");
-    assert_eq!(rehydrated.home_dc, 2);
-    assert!(!rehydrated.peers.iter().any(|p| p.id == 0));
-    assert_eq!(
-        rehydrated.dc_options[0].auth_key_hex.as_deref(),
-        Some("42".repeat(256).as_str())
-    );
+        .expect("upsert default profile");
 
-    // Export back and write both unencrypted 0o600 and Argon2id-encrypted backups.
-    let exported = LegacyMigrator::export_meta(&storage, &secrets)
+    secrets
+        .store_account(&AccountCredentials {
+            namespace: default_ns.clone(),
+            user_id: Some(1001),
+            app_id: 2040,
+            app_hash: Zeroizing::new(AppProfile::desktop().api_hash().to_string()),
+            app_kind: "desktop".to_string(),
+            dc_auth_keys: BTreeMap::from([
+                (1, synthetic_auth_key(0x11)),
+                (2, synthetic_auth_key(0x22)),
+                (4, synthetic_auth_key(0x44)),
+            ]),
+            proxy_password: None,
+        })
+        .expect("store default creds");
+
+    storage
+        .save_dc_endpoints(
+            &default_ns,
+            &[
+                DcEndpointRecord {
+                    dc_id: 1,
+                    ipv4: "127.0.0.1:10001".to_string(),
+                    ipv6: "[::1]:10001".to_string(),
+                    media_only_addr: Some("127.0.0.1:10002".to_string()),
+                    cdn_addr: None,
+                },
+                DcEndpointRecord {
+                    dc_id: 2,
+                    ipv4: "127.0.0.1:10003".to_string(),
+                    ipv6: "[::1]:10003".to_string(),
+                    media_only_addr: Some("127.0.0.1:10004".to_string()),
+                    cdn_addr: Some("127.0.0.1:10005".to_string()),
+                },
+                DcEndpointRecord {
+                    dc_id: 4,
+                    ipv4: "127.0.0.1:10006".to_string(),
+                    ipv6: "[::1]:10006".to_string(),
+                    media_only_addr: Some("127.0.0.1:10007".to_string()),
+                    cdn_addr: None,
+                },
+            ],
+            1_100,
+        )
         .await
-        .expect("export");
-    assert!(exported["default"].contains_key("peers:contacts:hash"));
+        .expect("save dc endpoints");
+
+    storage
+        .save_updates_state(
+            &default_ns,
+            &SnapshotUpdatesState {
+                pts: 55,
+                qts: 6,
+                date: 1_700_000_000,
+                seq: 9,
+                channels: vec![SnapshotChannelState { id: 2001, pts: 77 }],
+            },
+            1_200,
+        )
+        .await
+        .expect("save updates_state");
+
+    storage
+        .upsert_peers(
+            &default_ns,
+            &[CachedPeerRecord {
+                kind: PeerIdKind::Channel,
+                id: 2001,
+                access_hash: Some(987_654),
+                bot: None,
+                is_self: None,
+                username: Some("testchannel".to_string()),
+                title: Some("Test Channel".to_string()),
+                phone: None,
+                contacts_hash: None,
+            }],
+            1_300,
+        )
+        .await
+        .expect("upsert peers");
+
+    // 2. Seed work namespace with custom profile, bot flag, and proxy_password.
+    let mut work_rec = NamespaceRecord::new(work_ns.clone(), "custom", Some(99_999), 4, 1_400);
+    work_rec.user_id = Some(2002);
+    work_rec.username = Some("work_bot".to_string());
+    work_rec.is_bot = true;
+    work_rec.secret_ref = Some(secrets.secret_ref_for(&work_ns));
+    storage
+        .upsert_namespace_profile(work_rec)
+        .await
+        .expect("upsert work profile");
+    secrets
+        .store_account(&AccountCredentials {
+            namespace: work_ns.clone(),
+            user_id: Some(2002),
+            app_id: 99_999,
+            app_hash: Zeroizing::new("work_custom_hash".to_string()),
+            app_kind: "custom".to_string(),
+            dc_auth_keys: BTreeMap::from([(4, synthetic_auth_key(0xAA))]),
+            proxy_password: Some(Zeroizing::new("proxy_pw_secret".to_string())),
+        })
+        .expect("store work creds");
+
+    // 3. Export native bundle and verify Debug redaction.
+    let exported = BackupManager::export_bundle(&storage, &secrets)
+        .await
+        .expect("export bundle");
+    assert_eq!(exported.version, BACKUP_BUNDLE_VERSION);
+    assert_eq!(exported.namespaces.len(), 2);
+    let dbg_str = format!("{exported:?}");
+    assert!(!dbg_str.contains("work_custom_hash"));
+    assert!(!dbg_str.contains("proxy_pw_secret"));
+    assert!(!dbg_str.contains(&STANDARD.encode(synthetic_auth_key(0x22).as_ref())));
+
     let plain_bak = tmp.path().join("out.backup.tdl");
-    LegacyMigrator::write_backup(&exported, &plain_bak, &BackupOptions::default())
+    BackupManager::write_backup(&exported, &plain_bak, &BackupOptions::default())
         .expect("write plain backup");
     let plain_bytes = fs::read(&plain_bak).expect("read plain backup");
     let fcs = zstd::zstd_safe::get_frame_content_size(&plain_bytes)
         .expect("valid zstd frame header")
         .expect("Frame_Content_Size must be present in .backup.tdl header");
     assert!(fcs > 0, "Frame_Content_Size must be > 0");
+
     let enc_bak = tmp.path().join("out.backup.tdl.enc");
-    LegacyMigrator::write_backup(
+    BackupManager::write_backup(
         &exported,
         &enc_bak,
         &BackupOptions {
@@ -490,59 +653,144 @@ async fn legacy_go_fixtures_bbolt_boltdir_file_and_backup_recover() {
     }
 
     // Wrong passphrase fails closed.
-    let err = LegacyMigrator::read_backup(&enc_bak, Some("wrong"), MAX_BACKUP_UNCOMPRESSED_BYTES)
+    let err = BackupManager::read_backup(&enc_bak, Some("wrong"), MAX_BACKUP_UNCOMPRESSED_BYTES)
         .expect_err("wrong passphrase must fail");
     assert!(matches!(err, StorageError::BackupAuthFailed));
 
-    // Correct passphrase succeeds and preserves session.
-    let dec_meta = LegacyMigrator::read_backup(
+    // Correct passphrase reads back identically.
+    let dec_bundle = BackupManager::read_backup(
         &enc_bak,
         Some("correct-horse-battery"),
         MAX_BACKUP_UNCOMPRESSED_BYTES,
     )
     .expect("read encrypted backup");
-    assert!(dec_meta.contains_key("default"));
-    assert!(dec_meta["default"].contains_key("session"));
+    assert_eq!(dec_bundle, exported);
 
-    // Auto-detection must NEVER create empty data.kv or data/!
-    let empty_dir = tmp.path().join("fresh_install");
-    fs::create_dir_all(&empty_dir).expect("mkdir");
-    assert!(LegacyMigrator::detect_sources(&empty_dir).is_empty());
-    assert!(!empty_dir.join("data.kv").exists());
-    assert!(!empty_dir.join("data").exists());
+    // 4. Import into a fresh destination store and verify 100% fidelity (all DC keys + profile + peers).
+    let dst_dir = tmp.path().join("dst_store");
+    let dst_storage = StorageHandle::open_in_dir(&dst_dir)
+        .await
+        .expect("open dst storage");
+    let dst_secrets =
+        SecretStore::open(&dst_dir, SecretBackendMode::EncryptedFileOnly).expect("open dst sec");
 
-    // Auto-detection finds non-empty legacy data.kv and data/ without altering them.
-    let populated_dir = tmp.path().join("legacy_install");
-    fs::create_dir_all(&populated_dir).expect("mkdir");
-    fs::copy(fix.join("legacy_data.kv"), populated_dir.join("data.kv")).expect("copy data.kv");
-    copy_dir_files(&fix.join("bolt_dir"), &populated_dir.join("data"));
-    let detected = LegacyMigrator::detect_sources(&populated_dir);
-    assert_eq!(detected.len(), 2);
+    let rep = BackupManager::import_bundle(&dst_storage, &dst_secrets, &dec_bundle, 5_000)
+        .await
+        .expect("import bundle");
+    assert_eq!(rep.sessions_imported, 2);
+    assert_eq!(rep.peers_imported, 1);
+    assert_eq!(
+        rep.namespaces_imported,
+        vec![default_ns.clone(), work_ns.clone()]
+    );
 
-    // Failed/corrupt import_meta must NOT partially mutate existing storage/vault state!
-    let mut bad_meta = LegacyMeta::new();
-    bad_meta.insert(
+    let (rehydrated, creds) = dst_storage
+        .load_session_rehydrated(&dst_secrets, &default_ns)
+        .await
+        .expect("load default")
+        .expect("default present");
+    assert_eq!(rehydrated.home_dc, 2);
+    assert_eq!(creds.dc_auth_keys.len(), 3);
+    assert_eq!(creds.dc_auth_keys[&1], synthetic_auth_key(0x11));
+    assert_eq!(creds.dc_auth_keys[&2], synthetic_auth_key(0x22));
+    assert_eq!(creds.dc_auth_keys[&4], synthetic_auth_key(0x44));
+    assert_eq!(rehydrated.updates_state.pts, 55);
+    assert_eq!(rehydrated.updates_state.channels.len(), 1);
+    assert_eq!(rehydrated.media_only_endpoints.len(), 3);
+    assert_eq!(rehydrated.cdn_endpoints.len(), 1);
+
+    let restored_default_rec = dst_storage
+        .get_namespace(&default_ns)
+        .await
+        .expect("get default rec")
+        .expect("default rec");
+    assert_eq!(restored_default_rec.username.as_deref(), Some("mockuser"));
+    assert_eq!(restored_default_rec.first_name.as_deref(), Some("Mock"));
+    assert_eq!(restored_default_rec.last_name.as_deref(), Some("User"));
+    assert!(!restored_default_rec.is_bot);
+
+    let restored_work_rec = dst_storage
+        .get_namespace(&work_ns)
+        .await
+        .expect("get work rec")
+        .expect("work rec");
+    assert!(restored_work_rec.is_bot);
+    assert_eq!(restored_work_rec.username.as_deref(), Some("work_bot"));
+    let work_creds = dst_secrets.load_account(&work_ns).expect("work creds");
+    assert_eq!(work_creds.app_id, 99_999);
+    assert_eq!(work_creds.app_hash.as_str(), "work_custom_hash");
+    assert_eq!(
+        work_creds.proxy_password.as_ref().map(|p| p.as_str()),
+        Some("proxy_pw_secret")
+    );
+
+    // 5. Invalid bundle must fail in-memory staging before mutating SQLite or SecretStore!
+    let mut bad_bundle = NamespaceBackupBundle {
+        version: BACKUP_BUNDLE_VERSION,
+        namespaces: BTreeMap::new(),
+    };
+    bad_bundle.namespaces.insert(
         "new_ns".to_string(),
-        [("app".to_string(), b"builtin".to_vec())].into(),
+        NamespaceBackupEntry {
+            app_kind: "builtin".to_string(),
+            api_id: None,
+            app_hash: None,
+            proxy_password: None,
+            home_dc: 2,
+            user_id: Some(777),
+            username: None,
+            first_name: None,
+            last_name: None,
+            is_bot: false,
+            dc_auth_keys_b64: BTreeMap::from([(2, STANDARD.encode([0x77u8; 256]))]),
+            dc_endpoints: Vec::new(),
+            updates_state: None,
+            peers: Vec::new(),
+        },
     );
-    bad_meta.insert(
+    bad_bundle.namespaces.insert(
         "broken_ns".to_string(),
-        [("session".to_string(), b"{not valid json".to_vec())].into(),
+        NamespaceBackupEntry {
+            app_kind: "builtin".to_string(),
+            api_id: None,
+            app_hash: None,
+            proxy_password: None,
+            home_dc: 2,
+            user_id: None,
+            username: None,
+            first_name: None,
+            last_name: None,
+            is_bot: false,
+            dc_auth_keys_b64: BTreeMap::from([(2, "!!!not_base64!!!".to_string())]),
+            dc_endpoints: Vec::new(),
+            updates_state: None,
+            peers: Vec::new(),
+        },
     );
-    let err = LegacyMigrator::import_meta(&storage, &secrets, &bad_meta, 9_000)
+
+    let err = BackupManager::import_bundle(&dst_storage, &dst_secrets, &bad_bundle, 9_000)
         .await
         .expect_err("corrupt bundle must fail");
-    assert!(matches!(err, StorageError::LegacyFormat(_)));
+    assert!(matches!(err, StorageError::BackupFormat(_)));
+    let new_ns = Namespace::new("new_ns").expect("ns");
     assert!(
-        storage
-            .get_namespace(&Namespace::new("new_ns").expect("ns"))
+        dst_storage
+            .get_namespace(&new_ns)
             .await
             .expect("get")
             .is_none(),
-        "atomic validation must prevent partial import"
+        "atomic validation must prevent partial SQLite import"
+    );
+    assert!(
+        matches!(
+            dst_secrets.load_account(&new_ns),
+            Err(StorageError::SecretNotFound(_))
+        ),
+        "atomic validation must prevent partial SecretStore mutation"
     );
 
-    storage.shutdown().await.expect("shutdown");
+    storage.shutdown().await.expect("shutdown src");
+    dst_storage.shutdown().await.expect("shutdown dst");
 }
 
 #[test]
@@ -561,7 +809,7 @@ fn recover_rejects_zstd_decompression_bomb_without_oom() {
         enc.finish().expect("finish");
     }
 
-    let err = LegacyMigrator::read_backup(&bomb_path, None, 1024 * 1024)
+    let err = BackupManager::read_backup(&bomb_path, None, 1024 * 1024)
         .expect_err("zstd bomb exceeding cap must be rejected");
     assert!(matches!(
         err,
@@ -569,44 +817,6 @@ fn recover_rejects_zstd_decompression_bomb_without_oom() {
             limit_bytes: 1_048_576
         }
     ));
-}
-
-#[test]
-fn gotd_tdesktop_bare_ip_and_null_slices_parse_cleanly() {
-    let raw = br#"{
-        "Version": 1,
-        "Data": {
-            "Config": {
-                "ThisDC": 2,
-                "DCOptions": null
-            },
-            "DC": 2,
-            "Addr": "149.154.167.51",
-            "AuthKey": null,
-            "AuthKeyID": null,
-            "Salt": 0
-        }
-    }"#;
-    let snap = parse_gotd_session(raw).expect("parse bare ip TDesktop session");
-    assert_eq!(snap.home_dc, 2);
-    assert_eq!(snap.dc_options.len(), 1);
-    assert_eq!(
-        snap.dc_options[0].ipv4,
-        SocketAddrV4::new(Ipv4Addr::new(149, 154, 167, 51), 443)
-    );
-    assert!(snap.dc_options[0].auth_key_hex.is_none());
-}
-
-#[test]
-fn prop_smoke_meta_json_roundtrip() {
-    let mut meta = LegacyMeta::new();
-    let mut inner = BTreeMap::new();
-    inner.insert("app".to_string(), b"builtin".to_vec());
-    inner.insert("bin".to_string(), vec![0, 1, 2, 255]);
-    meta.insert("default".to_string(), inner);
-    let encoded = encode_legacy_meta_json(&meta).expect("encode");
-    let decoded = parse_legacy_meta_json(&encoded).expect("decode");
-    assert_eq!(meta, decoded);
 }
 
 #[tokio::test]
@@ -767,13 +977,6 @@ async fn immediate_metadata_writes_enforce_sidecar_permissions_after_checkpoint(
         .expect("save_app_metadata");
     relax_and_verify("save_app_metadata");
 
-    reset_and_relax(&storage).await;
-    storage
-        .save_legacy_extras(&ns, &[("extra".to_string(), vec![1, 2])], &[], 800)
-        .await
-        .expect("save_legacy_extras");
-    relax_and_verify("save_legacy_extras");
-
     storage.shutdown().await.expect("shutdown");
 }
 
@@ -859,12 +1062,9 @@ proptest! {
     }
 
     #[test]
-    fn proptest_arbitrary_bytes_never_panic_legacy_parsers(
+    fn proptest_arbitrary_bytes_never_panic_backup_parser(
         junk in proptest::collection::vec(any::<u8>(), 0..4096),
     ) {
-        let _ = BboltReader::from_bytes(junk.clone());
-        let _ = parse_legacy_meta_json(&junk);
-        let _ = parse_gotd_session(&junk);
-        let _ = Sha256::digest(&junk);
+        let _ = BackupManager::parse_bundle_json(&junk);
     }
 }
