@@ -2,7 +2,8 @@
 
 mod bench_backend;
 mod parity_scenarios;
-mod r5_scenarios;
+mod r5_resilience_tui;
+mod r5_transfer;
 mod sanity;
 
 use std::process::ExitCode;
@@ -77,7 +78,10 @@ fn main() -> ExitCode {
         if let Some(out) = parity_scenarios::run_parity_scenario(&scen, iters).await? {
             return Ok::<_, Box<dyn std::error::Error>>(Some(out));
         }
-        r5_scenarios::run_r5_scenario(&scen, iters).await
+        if let Some(out) = r5_transfer::run_r5_transfer_scenario(&scen, iters).await? {
+            return Ok(Some(out));
+        }
+        r5_resilience_tui::run_r5_resilience_tui_scenario(&scen, iters).await
     });
 
     match res {
