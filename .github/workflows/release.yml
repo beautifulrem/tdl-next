@@ -218,63 +218,12 @@ jobs:
             org.opencontainers.image.version=${{ steps.meta.outputs.version_tag }}
             org.opencontainers.image.licenses=AGPL-3.0-only
 
-  package-and-publish-npm:
-    name: Stage & Publish npm Packages
-    runs-on: ubuntu-24.04
-    needs: [build, publish-github-and-ghcr]
-    steps:
-      - name: Checkout
-        uses: actions/checkout@v4
-
-      - name: Setup Node.js
-        uses: actions/setup-node@v4
-        with:
-          node-version: "22"
-          registry-url: "https://registry.npmjs.org"
-
-      - name: Download build artifacts
-        uses: actions/download-artifact@v4
-        with:
-          pattern: release-*
-          path: dist
-          merge-multiple: true
-
-      - name: Stage multi-platform npm packages & smoke-test Node launcher
-        run: |
-          set -euo pipefail
-          python3 scripts/stage-npm.py \
-            --version "${{ needs.publish-github-and-ghcr.outputs.version_tag }}" \
-            --artifacts-dir dist \
-            --out-dir npm_stage
-          mkdir -p npm_stage/tdl-next/node_modules
-          cp -R npm_stage/tdl-next-linux-x64-gnu npm_stage/tdl-next/node_modules/
-          node npm_stage/tdl-next/bin/tdl.js version --json
-          rm -rf npm_stage/tdl-next/node_modules
-
-      - name: Upload staged npm packages artifact
-        uses: actions/upload-artifact@v4
-        with:
-          name: npm-packages-${{ needs.publish-github-and-ghcr.outputs.version_tag }}
-          path: npm_stage/
-
-      - name: Publish to npmjs.org (when NPM_TOKEN is configured)
-        if: startsWith(github.ref, 'refs/tags/v')
-        env:
-          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
-          NPM_DIST_TAG: ${{ needs.publish-github-and-ghcr.outputs.is_prerelease == 'true' && 'next' || 'latest' }}
-        run: |
-          set -euo pipefail
-          if [[ -z "${NODE_AUTH_TOKEN:-}" ]]; then
-            echo "NPM_TOKEN secret is not configured; skipping npm registry publish (staged packages uploaded as artifact)."
-            exit 0
-          fi
-          for pkg in \
-            tdl-next-darwin-arm64 \
-            tdl-next-darwin-x64 \
-            tdl-next-linux-x64-gnu \
-            tdl-next-linux-arm64-gnu \
-            tdl-next-win32-x64-msvc \
-            tdl-next; do
-            echo "Publishing $pkg with dist-tag $NPM_DIST_TAG..."
-            npm publish "./npm_stage/$pkg" --access public --provenance --tag "$NPM_DIST_TAG"
-          done
+  publish-npm:
+    name: Publish npm Packages
+    needs: [publish-github-and-ghcr]
+    # Needs the GitHub Release created above; manual dry-run builds have none.
+    if: startsWith(github.ref, 'refs/tags/v')
+    uses: ./.github/workflows/npm-publish.yml
+    with:
+      tag: ${{ needs.publish-github-and-ghcr.outputs.version_tag }}
+    secrets: inherit

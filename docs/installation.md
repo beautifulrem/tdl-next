@@ -79,7 +79,7 @@ cargo build --release --locked --bin tdl
 
 ## 4. Docker (GitHub Container Registry)
 
-Multi-architecture (`linux/amd64`, `linux/arm64`) non-root images are published to `ghcr.io/beautifulrem/tdl-next`:
+Multi-architecture (`linux/amd64`, `linux/arm64`) non-root images are published to `ghcr.io/beautifulrem/tdl-next`. `:latest` tracks the newest stable release; every release (including pre-releases) is also tagged with its version, e.g. `:v0.1.0-rc.1`:
 
 ```sh
 docker pull ghcr.io/beautifulrem/tdl-next:latest

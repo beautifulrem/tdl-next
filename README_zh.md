@@ -78,6 +78,8 @@ docker run --rm -it \
   ghcr.io/beautifulrem/tdl-next:latest doctor
 ```
 
+> `:latest` 指向最新的**正式版**。在首个正式版发布之前，请使用预发布版本标签，例如 `:v0.1.0-rc.1`。
+
 完整的校验签名验证（`gh attestation verify`）、环境变量与自动补全配置请参阅 [docs/installation.md](docs/installation.md)。
 
 ---

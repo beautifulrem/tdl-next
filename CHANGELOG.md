@@ -6,6 +6,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+### Changed
+
+- npm publishing moved to a reusable `npm-publish.yml` workflow that builds packages from a GitHub Release's verified assets. It runs automatically after each `v*` release, can be re-run manually to backfill a release, skips versions already on the registry, and supports both an `NPM_TOKEN` secret and npm trusted publishing (OIDC).
+
 ### Fixed
 
 - `install.sh`, `install.ps1`, and `tdl update` no longer fail with HTTP 404 when only pre-releases exist: when GitHub's `/releases/latest` has no stable release, they fall back to the newest published (non-draft) pre-release. An explicit `--version` tag is never substituted.

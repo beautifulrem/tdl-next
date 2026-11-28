@@ -80,6 +80,8 @@ docker run --rm -it \
   ghcr.io/beautifulrem/tdl-next:latest doctor
 ```
 
+> `:latest` tracks the newest **stable** release. Until the first stable release ships, use a pre-release tag such as `:v0.1.0-rc.1`.
+
 See [docs/installation.md](docs/installation.md) for checksum/provenance verification (`gh attestation verify`), proxy flags, and shell completions.
 
 ---

@@ -1,0 +1,159 @@
+name: npm-publish
+
+# Publishes the 5 platform packages + the `tdl-next` launcher to npmjs.org from the
+# assets of an existing GitHub Release.
+#
+# - Called automatically by release.yml after a `v*` tag release is published.
+# - Can be run manually (Actions -> npm-publish -> Run workflow) to backfill or retry a
+#   release, e.g. `gh workflow run npm-publish.yml -f tag=v0.1.0-rc.1`.
+#
+# Auth: uses the `NPM_TOKEN` secret when set; otherwise falls back to npm trusted
+# publishing (OIDC), which works once each package has a trusted publisher configured
+# on npmjs.com for the *calling* workflow (release.yml for tag releases). Versions
+# already on the registry are skipped, so re-runs are safe.
+
+on:
+  workflow_call:
+    inputs:
+      tag:
+        description: "Release tag to publish (e.g. v0.1.0-rc.1)"
+        required: true
+        type: string
+      dry_run:
+        description: "Stage and run `npm publish --dry-run` without uploading"
+        required: false
+        type: boolean
+        default: false
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag to publish (e.g. v0.1.0-rc.1)"
+        required: true
+        type: string
+      dry_run:
+        description: "Stage and run `npm publish --dry-run` without uploading"
+        required: false
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+  id-token: write
+
+concurrency:
+  group: npm-publish-${{ inputs.tag }}
+  cancel-in-progress: false
+
+jobs:
+  publish:
+    name: Publish npm packages (${{ inputs.tag }})
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          registry-url: "https://registry.npmjs.org"
+
+      - name: Upgrade npm (trusted publishing needs npm >= 11.5.1)
+        run: npm install -g npm@11 && npm --version
+
+      - name: Resolve version and dist-tag
+        id: meta
+        env:
+          TAG: ${{ inputs.tag }}
+        run: |
+          set -euo pipefail
+          if [[ ! "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]]; then
+            echo "::error::'$TAG' is not a vMAJOR.MINOR.PATCH[-PRE] tag"
+            exit 1
+          fi
+          VERSION="${TAG#v}"
+          if [[ "$VERSION" == *-* ]]; then DIST_TAG="next"; else DIST_TAG="latest"; fi
+          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
+          echo "dist_tag=$DIST_TAG" >> "$GITHUB_OUTPUT"
+          echo "Publishing $VERSION with dist-tag '$DIST_TAG'"
+
+      - name: Download and verify release assets
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ inputs.tag }}
+        run: |
+          set -euo pipefail
+          gh release download "$TAG" --repo "$GITHUB_REPOSITORY" --dir dist --pattern 'tdl_*'
+          cd dist
+          ls -la
+          sha256sum -c tdl_checksums.txt
+
+      - name: Stage packages and smoke-test the launcher
+        env:
+          TAG: ${{ inputs.tag }}
+          VERSION: ${{ steps.meta.outputs.version }}
+        run: |
+          set -euo pipefail
+          python3 scripts/stage-npm.py --version "$TAG" --artifacts-dir dist --out-dir npm_stage
+          mkdir -p npm_stage/tdl-next/node_modules
+          cp -R npm_stage/tdl-next-linux-x64-gnu npm_stage/tdl-next/node_modules/
+          OUT="$(node npm_stage/tdl-next/bin/tdl.js version --json)"
+          echo "$OUT"
+          # Binaries report the Cargo version, which may omit the pre-release suffix.
+          grep -Eq "\"(${VERSION}|${VERSION%%-*})\"" <<<"$OUT"
+          rm -rf npm_stage/tdl-next/node_modules
+
+      - name: Upload staged packages
+        uses: actions/upload-artifact@v4
+        with:
+          name: npm-packages-${{ inputs.tag }}
+          path: npm_stage/
+
+      - name: Publish to npmjs.org
+        env:
+          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
+          VERSION: ${{ steps.meta.outputs.version }}
+          DIST_TAG: ${{ steps.meta.outputs.dist_tag }}
+          DRY_RUN: ${{ inputs.dry_run }}
+        run: |
+          set -euo pipefail
+          if [[ -z "${NODE_AUTH_TOKEN:-}" ]]; then
+            echo "::notice::NPM_TOKEN is not set; using npm trusted publishing (OIDC)."
+          fi
+          extra=()
+          if [[ "$DRY_RUN" == "true" ]]; then extra+=(--dry-run); fi
+          # Platform packages first so the launcher's optionalDependencies resolve on install.
+          for pkg in \
+            tdl-next-darwin-arm64 \
+            tdl-next-darwin-x64 \
+            tdl-next-linux-x64-gnu \
+            tdl-next-linux-arm64-gnu \
+            tdl-next-win32-x64-msvc \
+            tdl-next; do
+            if npm view "$pkg@$VERSION" version >/dev/null 2>&1; then
+              echo "$pkg@$VERSION is already published; skipping."
+              continue
+            fi
+            echo "Publishing $pkg@$VERSION (dist-tag: $DIST_TAG)..."
+            npm publish "./npm_stage/$pkg" --access public --provenance --tag "$DIST_TAG" "${extra[@]}"
+          done
+
+      - name: Verify registry state
+        if: ${{ !inputs.dry_run }}
+        env:
+          VERSION: ${{ steps.meta.outputs.version }}
+        run: |
+          set -euo pipefail
+          for pkg in tdl-next-darwin-arm64 tdl-next-darwin-x64 tdl-next-linux-x64-gnu \
+                     tdl-next-linux-arm64-gnu tdl-next-win32-x64-msvc tdl-next; do
+            for _ in 1 2 3 4 5 6; do
+              if npm view "$pkg@$VERSION" version >/dev/null 2>&1; then
+                echo "ok $pkg@$VERSION"
+                continue 2
+              fi
+              sleep 10
+            done
+            echo "::error::$pkg@$VERSION not visible on the registry"
+            exit 1
+          done
+          npm view tdl-next dist-tags

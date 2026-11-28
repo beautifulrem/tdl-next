@@ -63,7 +63,7 @@ jobs:
           PS1
           python3 scripts/stage-npm.py --self-test
           bash <(curl -fsSL https://raw.githubusercontent.com/rhysd/actionlint/main/scripts/download-actionlint.bash) latest /tmp
-          /tmp/actionlint -color .github/workflows/ci.yml .github/workflows/release.yml
+          /tmp/actionlint -color .github/workflows/ci.yml .github/workflows/release.yml .github/workflows/npm-publish.yml
 
   rust-test:
     name: Rust Test (${{ matrix.os }})
