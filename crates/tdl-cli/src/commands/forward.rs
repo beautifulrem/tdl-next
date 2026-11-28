@@ -1,8 +1,8 @@
 use std::sync::atomic::AtomicI32;
 
 use serde::Serialize;
-use tdl_core::{AppConfig, ExprEnvKind};
-use tdl_engine::{EngineHandle, ForwardMode, ForwardOptions};
+use tdl_core::AppConfig;
+use tdl_engine::{ForwardMode, ForwardOptions};
 
 use crate::cli::{ForwardArgs, ForwardModeArg};
 use crate::commands::{run_cancellable, shutdown_after_run, spawn_signal_cancel_listener};
@@ -10,7 +10,6 @@ use crate::config::{BootstrapMode, bootstrap_engine};
 use crate::exit_code::{CliError, CliExit};
 use crate::output::{
     OutputConfig, write_stdout_json_pretty, write_stdout_jsonl_item, write_stdout_line,
-    write_stdout_str,
 };
 use crate::progress::{InlineProgressTask, InlineRenderOptions};
 
@@ -44,13 +43,6 @@ pub async fn run(
     output: OutputConfig,
     _sig_num: &AtomicI32,
 ) -> Result<CliExit, CliError> {
-    if args.to.as_deref().is_some_and(|v| v.trim() == "-")
-        || args.edit.as_deref().is_some_and(|v| v.trim() == "-")
-    {
-        write_stdout_str(&EngineHandle::introspect_fields(ExprEnvKind::ForwardEnv))?;
-        return Ok(CliExit::Ok);
-    }
-
     if args.from.is_empty() {
         return Err(CliError::Usage("no --from sources provided".to_string()));
     }
@@ -77,8 +69,9 @@ pub async fn run(
     let opts = ForwardOptions {
         namespace: boot.app.namespace.clone(),
         from: args.from,
-        to_expr: args.to,
-        edit_expr: args.edit,
+        to: args.to,
+        topic_id: args.topic,
+        edit: args.edit,
         mode,
         silent: args.silent,
         dry_run: args.dry_run,

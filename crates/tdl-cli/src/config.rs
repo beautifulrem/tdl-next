@@ -162,7 +162,7 @@ impl BootstrappedEngine {
     }
 }
 
-/// Opens `StorageHandle`, `SecretStore`, performs legacy auto-import/reconciliation,
+/// Opens `StorageHandle`, `SecretStore`, performs startup reconciliation,
 /// rehydrates any stored session for `app.namespace`, and opens `EngineHandle`.
 pub async fn bootstrap_engine(
     app: AppConfig,
@@ -172,8 +172,8 @@ pub async fn bootstrap_engine(
     bootstrap_engine_with_reconcile(app, mode, skip_ntp_sync, true).await
 }
 
-/// Opens `StorageHandle`, `SecretStore`, performs legacy auto-import (and optional startup
-/// reconciliation), rehydrates any stored session for `app.namespace`, and opens `EngineHandle`.
+/// Opens `StorageHandle`, `SecretStore`, performs optional startup reconciliation,
+/// rehydrates any stored session for `app.namespace`, and opens `EngineHandle`.
 pub async fn bootstrap_engine_with_reconcile(
     app: AppConfig,
     mode: BootstrapMode,
@@ -181,7 +181,7 @@ pub async fn bootstrap_engine_with_reconcile(
     run_reconcile: bool,
 ) -> Result<BootstrappedEngine, CliError> {
     let mut app_for_engine = app;
-    let mut storage =
+    let storage =
         StorageHandle::open(StorageOptions::in_data_dir(&app_for_engine.data_dir)).await?;
     let secrets = {
         let auto = SecretStore::open_auto(&app_for_engine.data_dir)?;
@@ -200,9 +200,6 @@ pub async fn bootstrap_engine_with_reconcile(
         }
     };
 
-    // Ensure legacy Go data.kv / bolt auto-import runs before checking session rehydration
-    // when storage is empty! To do that without failing on RequireAuth before auto-import,
-    // check whether session exists first, or run auto-import if storage has no namespaces yet.
     let loaded = storage
         .load_session_rehydrated(&secrets, &app_for_engine.namespace)
         .await?;
@@ -210,59 +207,14 @@ pub async fn bootstrap_engine_with_reconcile(
     let (session, loaded_creds) = match loaded {
         Some((snapshot, creds)) => (Arc::new(TdlSession::from_snapshot(snapshot)), Some(creds)),
         None => {
-            // Check if legacy auto-import would populate this namespace before failing auth.
-            let temp_cfg = EngineConfig::from_app_config(app_for_engine.clone())?;
-            let temp_backend_cfg = temp_cfg.to_backend_config();
-            let temp_session = Arc::new(TdlSession::default());
-            let temp_backend =
-                Arc::new(GrammersBackend::connect(temp_session, temp_backend_cfg).await?);
-            let mut engine_cfg_no_ntp = temp_cfg;
-            if skip_ntp_sync {
-                engine_cfg_no_ntp.app.ntp_server = None;
+            if mode == BootstrapMode::RequireAuth {
+                let _ = storage.shutdown().await;
+                return Err(CliError::Engine(EngineError::AuthError(format!(
+                    "not logged in for namespace '{}'; run `tdl login` first",
+                    app_for_engine.namespace
+                ))));
             }
-            let temp_engine = EngineHandle::open(
-                engine_cfg_no_ntp,
-                storage.clone(),
-                secrets.clone(),
-                Arc::clone(&temp_backend) as Arc<dyn MtprotoBackend>,
-                Arc::clone(&temp_backend) as Arc<dyn MediaPool>,
-            )
-            .await?;
-            let _ = temp_engine.auto_import_legacy_on_startup().await;
-            if run_reconcile {
-                let _ = temp_engine.reconcile_on_startup().await;
-            }
-
-            // Re-check session after auto-import.
-            let reloaded = storage
-                .load_session_rehydrated(&secrets, &app_for_engine.namespace)
-                .await?;
-            match reloaded {
-                Some((snapshot, creds)) => {
-                    let _ = temp_engine.shutdown().await;
-                    temp_backend.shutdown().await;
-                    storage =
-                        StorageHandle::open(StorageOptions::in_data_dir(&app_for_engine.data_dir))
-                            .await?;
-                    (Arc::new(TdlSession::from_snapshot(snapshot)), Some(creds))
-                }
-                None => {
-                    if mode == BootstrapMode::RequireAuth {
-                        let _ = temp_engine.shutdown().await;
-                        temp_backend.shutdown().await;
-                        return Err(CliError::Engine(EngineError::AuthError(format!(
-                            "not logged in for namespace '{}'; run `tdl login` first",
-                            app_for_engine.namespace
-                        ))));
-                    }
-                    // If ntp was skipped or already synced on temp_engine, reuse or reopen cleanly.
-                    return Ok(BootstrappedEngine {
-                        engine: temp_engine,
-                        backend: temp_backend,
-                        app: app_for_engine,
-                    });
-                }
-            }
+            (Arc::new(TdlSession::default()), None)
         }
     };
 
@@ -292,7 +244,6 @@ pub async fn bootstrap_engine_with_reconcile(
         Arc::clone(&backend) as Arc<dyn MediaPool>,
     )
     .await?;
-    let _ = engine.auto_import_legacy_on_startup().await;
     if run_reconcile {
         let _ = engine.reconcile_on_startup().await;
     }

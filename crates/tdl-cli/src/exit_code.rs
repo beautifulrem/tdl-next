@@ -3,8 +3,10 @@ use std::process::ExitCode;
 use tdl_core::CoreError;
 use tdl_engine::EngineError;
 use tdl_protocol::ProtocolError;
+#[cfg(feature = "serve")]
 use tdl_serve::ServeError;
 use tdl_storage::StorageError;
+#[cfg(feature = "tui")]
 use tdl_tui::{TuiError, TuiExit};
 use thiserror::Error;
 
@@ -72,9 +74,11 @@ pub enum CliError {
     #[error(transparent)]
     Protocol(#[from] ProtocolError),
 
+    #[cfg(feature = "serve")]
     #[error(transparent)]
     Serve(#[from] ServeError),
 
+    #[cfg(feature = "tui")]
     #[error(transparent)]
     Tui(#[from] TuiError),
 
@@ -118,6 +122,7 @@ impl CliError {
                 | ProtocolError::DropAuthorForbidden => CliExit::Storage,
                 _ => CliExit::Network,
             },
+            #[cfg(feature = "serve")]
             Self::Serve(err) => match err {
                 ServeError::Engine(e) => engine_error_exit(e, interrupted_signal),
                 ServeError::InvalidConfig(_) => CliExit::Usage,
@@ -127,6 +132,7 @@ impl CliError {
                     CliExit::Network
                 }
             },
+            #[cfg(feature = "tui")]
             Self::Tui(err) => match err {
                 TuiError::NotATty => CliExit::Usage,
                 TuiError::Engine(e) => engine_error_exit(e, interrupted_signal),
@@ -168,6 +174,7 @@ pub fn engine_error_exit(err: &EngineError, interrupted_signal: Option<i32>) -> 
     }
 }
 
+#[cfg(feature = "tui")]
 pub fn tui_exit_to_cli(exit: TuiExit) -> CliExit {
     match exit {
         TuiExit::Clean => CliExit::Ok,

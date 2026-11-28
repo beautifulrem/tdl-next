@@ -10,6 +10,11 @@ description = "TDL Next modern CLI, inline progress UI, and fullscreen TUI launc
 [lints]
 workspace = true
 
+[features]
+default = ["tui", "serve"]
+tui = ["dep:tdl-tui"]
+serve = ["dep:tdl-serve"]
+
 [[bin]]
 name = "tdl"
 path = "src/main.rs"
@@ -19,16 +24,14 @@ tdl-core.workspace = true
 tdl-protocol.workspace = true
 tdl-storage.workspace = true
 tdl-engine.workspace = true
-tdl-serve.workspace = true
-tdl-tui.workspace = true
+tdl-serve = { workspace = true, optional = true }
+tdl-tui = { workspace = true, optional = true }
 
 clap.workspace = true
 clap_complete.workspace = true
 ratatui.workspace = true
 crossterm.workspace = true
 terminal_size.workspace = true
-unicode-width.workspace = true
-unicode-segmentation.workspace = true
 qrcode.workspace = true
 
 tokio = { workspace = true, features = ["signal", "io-std"] }
@@ -38,10 +41,8 @@ thiserror.workspace = true
 tracing.workspace = true
 tracing-subscriber.workspace = true
 zeroize.workspace = true
-jiff.workspace = true
 url.workspace = true
 
 [dev-dependencies]
 tdl-testkit.workspace = true
 tempfile.workspace = true
-proptest.workspace = true

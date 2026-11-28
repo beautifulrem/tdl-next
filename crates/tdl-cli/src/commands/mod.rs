@@ -1,11 +1,12 @@
 pub mod auth;
+pub mod backup;
 pub mod chat;
 pub mod completion;
 pub mod dl;
 pub mod doctor;
 pub mod extension;
 pub mod forward;
-pub mod migrate;
+#[cfg(feature = "tui")]
 pub mod tui;
 pub mod up;
 pub mod update;
@@ -160,11 +161,11 @@ pub async fn dispatch(cli: Cli, sig_num: &AtomicI32) -> Result<CliExit, CliError
                 Commands::Upload(args) => up::run(args, app, output, sig_num).await,
                 Commands::Forward(args) => forward::run(args, app, output, sig_num).await,
                 Commands::Chat(args) => chat::run(args, app, output, sig_num).await,
-                Commands::Backup(args) => migrate::run_backup(args, app, output, sig_num).await,
-                Commands::Recover(args) => migrate::run_recover(args, app, output, sig_num).await,
-                Commands::Migrate(args) => migrate::run_migrate(args, app, output, sig_num).await,
+                Commands::Backup(args) => backup::run_backup(args, app, output, sig_num).await,
+                Commands::Recover(args) => backup::run_recover(args, app, output, sig_num).await,
                 Commands::Update(args) => update::run(args, app, output, sig_num).await,
                 Commands::Doctor(args) => doctor::run(args, app, output).await,
+                #[cfg(feature = "tui")]
                 Commands::Tui(args) => tui::run(args, app).await,
                 Commands::Version
                 | Commands::Completion(_)

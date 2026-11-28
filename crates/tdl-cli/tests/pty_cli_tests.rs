@@ -156,14 +156,16 @@ def check_termios_after_sigint_on_login_password():
 
 check_no_color_help_pty()
 check_explicit_no_color_flag_help_pty()
-check_tui_non_tty_error()
-check_termios_after_sigint_on_login_password()
+if sys.argv[2] == "1":
+    check_tui_non_tty_error()
+    check_termios_after_sigint_on_login_password()
 "#;
 
     let status = Command::new("python3")
         .arg("-c")
         .arg(script)
         .arg(tdl_bin)
+        .arg(if cfg!(feature = "tui") { "1" } else { "0" })
         .status()
         .expect("run python3 PTY suite");
     assert!(status.success(), "PTY CLI tests failed: {status}");
@@ -498,18 +500,19 @@ def run_probe(cmd, sig, expected_rc):
         except OSError:
             pass
 
-serve_port_1 = free_port()
-run_probe(
-    [TDL, "dl", "-u", "https://t.me/c/2001/1", "--serve", "--port", str(serve_port_1), "--jsonl"],
-    signal.SIGINT,
-    130,
-)
-serve_port_2 = free_port()
-run_probe(
-    [TDL, "dl", "-u", "https://t.me/c/2001/1", "--serve", "--port", str(serve_port_2), "--jsonl"],
-    signal.SIGTERM,
-    143,
-)
+if sys.argv[5] == "1":
+    serve_port_1 = free_port()
+    run_probe(
+        [TDL, "dl", "-u", "https://t.me/c/2001/1", "--serve", "--port", str(serve_port_1), "--jsonl"],
+        signal.SIGINT,
+        130,
+    )
+    serve_port_2 = free_port()
+    run_probe(
+        [TDL, "dl", "-u", "https://t.me/c/2001/1", "--serve", "--port", str(serve_port_2), "--jsonl"],
+        signal.SIGTERM,
+        143,
+    )
 run_probe(
     [TDL, "dl", "-u", "https://t.me/c/2001/1", "-d", OUT_DIR],
     signal.SIGINT,
@@ -524,6 +527,7 @@ run_probe(
         .arg(tmp.path())
         .arg(&data_dir)
         .arg(&out_dir)
+        .arg(if cfg!(feature = "serve") { "1" } else { "0" })
         .status()
         .expect("run blackhole signal regression test");
     assert!(

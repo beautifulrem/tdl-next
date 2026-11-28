@@ -33,7 +33,7 @@ pub struct GlobalArgs {
     )]
     pub ns: Option<String>,
 
-    /// Storage backend spec, e.g. sqlite or type=bolt,path=... (env: TDL_STORAGE)
+    /// Storage backend spec, e.g. sqlite or type=sqlite,path=... (env: TDL_STORAGE)
     #[arg(
         long = "storage",
         global = true,
@@ -190,9 +190,6 @@ pub enum Commands {
     /// Restore namespaces from a .backup.tdl or .backup.tdl.enc archive
     Recover(RecoverArgs),
 
-    /// Migrate legacy Go tdl storage (bolt, file, data.kv) into SQLite + SecretStore
-    Migrate(MigrateArgs),
-
     /// Check for and apply verified updates from beautifulrem/tdl-next (alias: upgrade)
     #[command(alias = "upgrade")]
     Update(UpdateArgs),
@@ -211,6 +208,7 @@ pub enum Commands {
     Completion(CompletionArgs),
 
     /// Launch the fullscreen terminal UI
+    #[cfg(feature = "tui")]
     Tui(TuiArgs),
 
     /// Print version and build metadata
@@ -351,10 +349,6 @@ pub struct DownloadArgs {
     #[arg(long = "max-size", value_name = "BYTES")]
     pub max_size: Option<u64>,
 
-    /// Filter expression (`-` prints available fields)
-    #[arg(long = "filter", value_name = "EXPR")]
-    pub filter: Option<String>,
-
     /// Rewrite file extension based on detected content MIME type
     #[arg(long = "rewrite-ext", action = ArgAction::SetTrue)]
     pub rewrite_ext: bool,
@@ -396,10 +390,12 @@ pub struct DownloadArgs {
     pub overwrite: bool,
 
     /// Serve resolved media over authenticated localhost HTTP byte-range server
+    #[cfg(feature = "serve")]
     #[arg(long = "serve", action = ArgAction::SetTrue)]
     pub serve: bool,
 
     /// Port for `--serve` HTTP server (bound to 127.0.0.1)
+    #[cfg(feature = "serve")]
     #[arg(long = "port", default_value_t = 8080, value_name = "PORT")]
     pub port: u16,
 }
@@ -407,14 +403,19 @@ pub struct DownloadArgs {
 #[derive(Debug, Args)]
 pub struct UploadArgs {
     /// Local file or directory path(s) to upload
-    #[arg(short = 'p', long = "path", required_unless_present_any = ["to", "caption"], value_name = "PATH", value_delimiter = ',')]
+    #[arg(
+        short = 'p',
+        long = "path",
+        required = true,
+        value_name = "PATH",
+        value_delimiter = ','
+    )]
     pub paths: Vec<PathBuf>,
 
     /// Target chat username, ID, or URL (defaults to Saved Messages)
     #[arg(
         short = 'c',
         long = "chat",
-        conflicts_with = "to",
         allow_negative_numbers = true,
         value_name = "CHAT"
     )]
@@ -424,19 +425,10 @@ pub struct UploadArgs {
     #[arg(
         long = "topic",
         requires = "chat",
-        conflicts_with = "to",
-        value_name = "ID"
+        value_name = "ID",
+        value_parser = clap::value_parser!(i32).range(0..)
     )]
     pub topic: Option<i32>,
-
-    /// Destination routing expression (`-` prints available fields)
-    #[arg(
-        long = "to",
-        conflicts_with_all = ["chat", "topic"],
-        allow_negative_numbers = true,
-        value_name = "EXPR"
-    )]
-    pub to: Option<String>,
 
     /// Include only these file extensions
     #[arg(
@@ -474,8 +466,8 @@ pub struct UploadArgs {
     #[arg(long = "restart", action = ArgAction::SetTrue)]
     pub restart: bool,
 
-    /// Caption expression (`-` prints available fields)
-    #[arg(long = "caption", value_name = "EXPR")]
+    /// Caption text (supports Telegram HTML formatting)
+    #[arg(long = "caption", value_name = "TEXT")]
     pub caption: Option<String>,
 }
 
@@ -494,12 +486,20 @@ pub struct ForwardArgs {
     #[arg(long = "from", value_name = "SOURCE", value_delimiter = ',')]
     pub from: Vec<String>,
 
-    /// Destination peer or routing expression (`-` prints available fields)
-    #[arg(long = "to", allow_negative_numbers = true, value_name = "EXPR")]
+    /// Destination peer username, ID, or URL (defaults to Saved Messages)
+    #[arg(long = "to", allow_negative_numbers = true, value_name = "PEER")]
     pub to: Option<String>,
 
-    /// Caption edit expression (`-` prints available fields)
-    #[arg(long = "edit", value_name = "EXPR")]
+    /// Forum topic / reply thread ID in destination chat
+    #[arg(
+        long = "topic",
+        value_name = "ID",
+        value_parser = clap::value_parser!(i32).range(0..)
+    )]
+    pub topic: Option<i32>,
+
+    /// Override message/media caption text (supports Telegram HTML; forces clone mode)
+    #[arg(long = "edit", value_name = "TEXT")]
     pub edit: Option<String>,
 
     /// Forwarding mode: direct or clone
@@ -554,10 +554,6 @@ pub struct ChatLsArgs {
     /// Output format (table, json, jsonl)
     #[arg(short = 'o', long = "output", value_enum, default_value_t = TableOutputFormat::Table)]
     pub output: TableOutputFormat,
-
-    /// Filter expression (`-` prints available fields)
-    #[arg(short = 'f', long = "filter", value_name = "EXPR")]
-    pub filter: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, ValueEnum)]
@@ -587,20 +583,24 @@ pub struct ChatExportArgs {
     pub export_type: ChatExportTypeArg,
 
     /// Export replies in a specific forum topic / thread ID
-    #[arg(long = "topic", value_name = "ID")]
+    #[arg(
+        long = "topic",
+        value_name = "ID",
+        value_parser = clap::value_parser!(i32).range(0..)
+    )]
     pub topic: Option<i32>,
 
     /// Alias for --topic
-    #[arg(long = "reply", value_name = "ID")]
+    #[arg(
+        long = "reply",
+        value_name = "ID",
+        value_parser = clap::value_parser!(i32).range(0..)
+    )]
     pub reply: Option<i32>,
 
     /// Range bounds (`start,end` for time/id; `count` for last)
     #[arg(short = 'i', long = "input", value_name = "INT", value_delimiter = ',')]
     pub input: Vec<i64>,
-
-    /// Filter expression (`-` prints available fields)
-    #[arg(short = 'f', long = "filter", value_name = "EXPR")]
-    pub filter: Option<String>,
 
     /// Output JSON file path
     #[arg(
@@ -677,21 +677,6 @@ pub struct RecoverArgs {
     /// Decryption passphrase for encrypted backups
     #[arg(long = "passphrase", value_name = "PASSPHRASE")]
     pub passphrase: Option<String>,
-}
-
-#[derive(Debug, Args)]
-pub struct MigrateArgs {
-    /// Optional target storage spec (Go compatibility flag)
-    #[arg(long = "to", value_name = "SPEC")]
-    pub to: Option<String>,
-
-    /// Optional passphrase when migrating from an encrypted backup source
-    #[arg(long = "passphrase", value_name = "PASSPHRASE")]
-    pub passphrase: Option<String>,
-
-    /// Skip interactive confirmation prompt
-    #[arg(short = 'y', long = "yes", action = ArgAction::SetTrue)]
-    pub yes: bool,
 }
 
 #[derive(Debug, Args)]
@@ -787,6 +772,7 @@ pub struct CompletionArgs {
     pub shell: CompletionShell,
 }
 
+#[cfg(feature = "tui")]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
 pub enum TuiViewArg {
     Transfers,
@@ -797,6 +783,7 @@ pub enum TuiViewArg {
     Accounts,
 }
 
+#[cfg(feature = "tui")]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
 pub enum TuiColorArg {
     Auto,
@@ -806,6 +793,7 @@ pub enum TuiColorArg {
     Truecolor,
 }
 
+#[cfg(feature = "tui")]
 #[derive(Debug, Args)]
 pub struct TuiArgs {
     /// Initial TUI view

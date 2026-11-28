@@ -9,6 +9,7 @@ use clap::CommandFactory;
 use tdl_core::{AppProfile, StorageKind};
 use tdl_engine::{ChatExportType, EngineError};
 use tdl_protocol::ProxyConfig;
+#[cfg(feature = "tui")]
 use tdl_tui::{TuiError, TuiExit};
 
 use tdl_cli::cli::{
@@ -18,7 +19,9 @@ use tdl_cli::cli::{
 use tdl_cli::commands::chat::parse_export_type;
 use tdl_cli::commands::completion::generate_completion_bytes;
 use tdl_cli::config::build_app_config_with;
-use tdl_cli::exit_code::{CliError, CliExit, tui_exit_to_cli};
+#[cfg(feature = "tui")]
+use tdl_cli::exit_code::tui_exit_to_cli;
+use tdl_cli::exit_code::{CliError, CliExit};
 use tdl_cli::output::OutputConfig;
 use tdl_cli::{has_cli_no_color_flag, parse_cli_from};
 
@@ -84,9 +87,33 @@ fn mutually_exclusive_and_missing_required_flags_fail() {
     assert!(parse_cli_from(["tdl", "dl", "-u", "u", "--continue", "--restart"]).is_err());
     assert!(parse_cli_from(["tdl", "dl", "-u", "u", "-i", "mp4", "-e", "jpg"]).is_err());
     assert!(parse_cli_from(["tdl", "up"]).is_err());
-    assert!(parse_cli_from(["tdl", "up", "-p", "a.bin", "--chat", "me", "--to", "x"]).is_err());
+    assert!(parse_cli_from(["tdl", "up", "-p", "a.bin", "--to", "x"]).is_err());
     assert!(parse_cli_from(["tdl", "up", "-p", "a.bin", "--topic", "5"]).is_err());
+    assert!(parse_cli_from(["tdl", "dl", "-u", "u", "--filter", "x"]).is_err());
+    assert!(parse_cli_from(["tdl", "chat", "ls", "--filter", "x"]).is_err());
+    assert!(parse_cli_from(["tdl", "chat", "export", "--filter", "x"]).is_err());
+    let fwd_topic = parse_cli_from([
+        "tdl",
+        "forward",
+        "--from",
+        "https://t.me/c/1/1",
+        "--to",
+        "me",
+        "--topic",
+        "5",
+    ])
+    .expect("forward --topic");
+    match fwd_topic.command {
+        Commands::Forward(f) => {
+            assert_eq!(f.to.as_deref(), Some("me"));
+            assert_eq!(f.topic, Some(5));
+        }
+        other => panic!("unexpected command: {other:?}"),
+    }
     assert!(parse_cli_from(["tdl", "recover"]).is_err());
+    assert!(Cli::command().find_subcommand("migrate").is_none());
+    let migrate_parsed = parse_cli_from(["tdl", "migrate"]).expect("external fallback");
+    assert!(matches!(migrate_parsed.command, Commands::External(_)));
     assert!(parse_cli_from(["tdl", "dl", "-u", "u", "--json", "--jsonl"]).is_err());
     assert!(parse_cli_from(["tdl", "completion", "invalid_shell"]).is_err());
 }
@@ -95,7 +122,7 @@ fn mutually_exclusive_and_missing_required_flags_fail() {
 fn env_and_cli_precedence_with_api_profile_override() {
     let env_map: HashMap<&str, &str> = HashMap::from([
         ("TDL_NS", "env_ns"),
-        ("TDL_STORAGE", "type=bolt,path=/tmp/legacy_bolt"),
+        ("TDL_STORAGE", "type=sqlite,path=/tmp/tdl.sqlite"),
         ("TDL_PROXY", "socks5://u:p@127.0.0.1:1080"),
         ("TDL_THREADS", "6"),
         ("TDL_LIMIT", "4"),
@@ -131,7 +158,8 @@ fn env_and_cli_precedence_with_api_profile_override() {
     assert_eq!(app.reconnect_timeout, None);
     assert!(app.debug);
     assert!(app.disable_progress_ps);
-    assert_eq!(app.storage.kind, StorageKind::Bolt);
+    assert_eq!(app.storage.kind, StorageKind::Sqlite);
+    assert_eq!(app.storage.path, Some(PathBuf::from("/tmp/tdl.sqlite")));
     assert!(matches!(app.proxy, ProxyConfig::Socks5 { port: 1080, .. }));
     assert_eq!(
         app.app_profile,
@@ -154,7 +182,6 @@ fn chat_export_range_validation_rules() {
         topic: None,
         reply: None,
         input: vec![],
-        filter: None,
         output: PathBuf::from("out.json"),
         with_content: false,
         raw: false,
@@ -245,6 +272,7 @@ fn deterministic_exit_code_mappings() {
         CliError::Usage("bad".into()).exit_code(None),
         CliExit::Usage
     );
+    #[cfg(feature = "tui")]
     assert_eq!(
         CliError::Tui(TuiError::NotATty).exit_code(None),
         CliExit::Usage
@@ -269,6 +297,7 @@ fn deterministic_exit_code_mappings() {
         CliError::Engine(EngineError::Canceled).exit_code(Some(2)),
         CliExit::SigInt
     );
+    #[cfg(feature = "tui")]
     assert_eq!(
         tui_exit_to_cli(TuiExit::Interrupted { signal: 15 }),
         CliExit::SigTerm
@@ -506,13 +535,6 @@ fn negative_peer_ids_parse_without_swallowing_flags() {
         other => panic!("unexpected command: {other:?}"),
     }
 
-    let up_to =
-        parse_cli_from(["tdl", "up", "-p", "a.bin", "--to", "-1000000002001"]).expect("up --to");
-    match up_to.command {
-        Commands::Upload(u) => assert_eq!(u.to.as_deref(), Some("-1000000002001")),
-        other => panic!("unexpected command: {other:?}"),
-    }
-
     let fwd_to = parse_cli_from([
         "tdl",
         "forward",
@@ -560,7 +582,194 @@ fn negative_peer_ids_parse_without_swallowing_flags() {
         .is_err()
     );
     assert!(parse_cli_from(["tdl", "up", "-p", "a.bin", "-c", "--photo"]).is_err());
-    assert!(parse_cli_from(["tdl", "up", "-p", "a.bin", "--to", "--photo"]).is_err());
     assert!(parse_cli_from(["tdl", "chat", "export", "-c", "--raw"]).is_err());
     assert!(parse_cli_from(["tdl", "chat", "users", "-c", "--raw"]).is_err());
+}
+
+#[test]
+fn legacy_storage_specs_and_removed_migrate_command_are_rejected() {
+    let globals = GlobalArgs::default();
+    for bad_spec in [
+        "bolt",
+        "bbolt",
+        "file",
+        "type=bolt,path=/tmp/legacy_bolt",
+        "type=file,path=/tmp/legacy_file.json",
+    ] {
+        let env_map: HashMap<&str, &str> = HashMap::from([("TDL_STORAGE", bad_spec)]);
+        let err = build_app_config_with(&globals, |k| env_map.get(k).map(|s| (*s).to_string()))
+            .expect_err("legacy storage spec must fail");
+        assert_eq!(
+            err.exit_code(None),
+            CliExit::Usage,
+            "expected CliExit::Usage for TDL_STORAGE={bad_spec}"
+        );
+    }
+
+    let tdl_bin = env!("CARGO_BIN_EXE_tdl");
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let migrate_out = Command::new(tdl_bin)
+        .arg("migrate")
+        .env("HOME", tmp.path())
+        .env("TDL_DATA_DIR", tmp.path())
+        .env("TDL_DISABLE_KEYRING", "1")
+        .output()
+        .expect("run tdl migrate");
+    assert!(
+        !migrate_out.status.success(),
+        "removed `tdl migrate` command must fail"
+    );
+}
+
+#[test]
+fn optional_tui_and_serve_feature_gates_match_compiled_cli() {
+    #[cfg(feature = "tui")]
+    {
+        assert!(Cli::command().find_subcommand("tui").is_some());
+        let parsed = parse_cli_from(["tdl", "tui"]).expect("tui subcommand enabled");
+        assert!(matches!(parsed.command, Commands::Tui(_)));
+    }
+    #[cfg(not(feature = "tui"))]
+    {
+        assert!(Cli::command().find_subcommand("tui").is_none());
+        let parsed = parse_cli_from(["tdl", "tui"]).expect("external fallback without tui feature");
+        assert!(matches!(parsed.command, Commands::External(_)));
+    }
+
+    #[cfg(feature = "serve")]
+    {
+        let parsed = parse_cli_from(["tdl", "dl", "-u", "u", "--serve", "--port", "9090"])
+            .expect("dl --serve enabled");
+        match parsed.command {
+            Commands::Download(dl) => {
+                assert!(dl.serve);
+                assert_eq!(dl.port, 9090);
+            }
+            other => panic!("unexpected command: {other:?}"),
+        }
+    }
+    #[cfg(not(feature = "serve"))]
+    {
+        assert!(parse_cli_from(["tdl", "dl", "-u", "u", "--serve"]).is_err());
+        assert!(parse_cli_from(["tdl", "dl", "-u", "u", "--port", "9090"]).is_err());
+    }
+}
+
+#[test]
+fn negative_topic_and_reply_flags_fail_with_usage_exit_code_2() {
+    let bad_cases: [&[&str]; 6] = [
+        &["tdl", "up", "-p", "a.txt", "-c", "testchat", "--topic=-1"],
+        &[
+            "tdl", "up", "-p", "a.txt", "-c", "testchat", "--topic", "-1",
+        ],
+        &[
+            "tdl",
+            "forward",
+            "--from",
+            "https://t.me/testchat/1",
+            "--to",
+            "testchat",
+            "--topic=-1",
+        ],
+        &[
+            "tdl",
+            "forward",
+            "--from",
+            "https://t.me/testchat/1",
+            "--to",
+            "testchat",
+            "--topic",
+            "-1",
+        ],
+        &[
+            "tdl",
+            "chat",
+            "export",
+            "-c",
+            "testchat",
+            "--topic=-1",
+            "-o",
+            "out.json",
+        ],
+        &[
+            "tdl",
+            "chat",
+            "export",
+            "-c",
+            "testchat",
+            "--reply=-1",
+            "-o",
+            "out.json",
+        ],
+    ];
+    for args in bad_cases {
+        assert!(
+            parse_cli_from(args.iter().copied()).is_err(),
+            "expected parse error for {args:?}"
+        );
+    }
+
+    // Binary invocation must exit with code 2 (Usage), never proceed to auth/engine (code 3).
+    let tdl_bin = env!("CARGO_BIN_EXE_tdl");
+    let tmp = tempfile::tempdir().expect("tempdir");
+    for cli_args in [
+        vec!["up", "-p", "a.txt", "-c", "testchat", "--topic=-1"],
+        vec![
+            "forward",
+            "--from",
+            "https://t.me/testchat/1",
+            "--to",
+            "testchat",
+            "--topic=-1",
+        ],
+        vec![
+            "chat",
+            "export",
+            "-c",
+            "testchat",
+            "--topic=-1",
+            "-o",
+            "out.json",
+        ],
+        vec![
+            "chat",
+            "export",
+            "-c",
+            "testchat",
+            "--reply=-1",
+            "-o",
+            "out.json",
+        ],
+    ] {
+        let out = Command::new(tdl_bin)
+            .args(&cli_args)
+            .env("HOME", tmp.path())
+            .env("TDL_DATA_DIR", tmp.path())
+            .env("TDL_DISABLE_KEYRING", "1")
+            .output()
+            .expect("run tdl with negative topic");
+        assert_eq!(
+            out.status.code(),
+            Some(2),
+            "expected exit code 2 for {cli_args:?}, got {:?} (stderr={})",
+            out.status.code(),
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+
+    // --topic=0 remains accepted on CLI for Go-compat omission (still requires --chat on `up`).
+    assert!(parse_cli_from(["tdl", "up", "-p", "a.txt", "-c", "testchat", "--topic=0"]).is_ok());
+    assert!(
+        parse_cli_from([
+            "tdl",
+            "forward",
+            "--from",
+            "https://t.me/testchat/1",
+            "--to",
+            "testchat",
+            "--topic=0",
+        ])
+        .is_ok()
+    );
+    assert!(parse_cli_from(["tdl", "chat", "export", "-c", "testchat", "--topic=0"]).is_ok());
 }

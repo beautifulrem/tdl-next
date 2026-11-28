@@ -1,20 +1,29 @@
 use std::io::{self, ErrorKind, Write};
+#[cfg(feature = "serve")]
 use std::net::SocketAddr;
 use std::sync::atomic::AtomicI32;
+#[cfg(feature = "serve")]
 use std::time::Duration;
 
 use serde::Serialize;
-use tdl_core::{AppConfig, ExprEnvKind};
-use tdl_engine::{DownloadOptions, DownloadSummary, EngineError, EngineHandle};
+use tdl_core::AppConfig;
+#[cfg(feature = "serve")]
+use tdl_engine::EngineError;
+use tdl_engine::{DownloadOptions, DownloadSummary};
+#[cfg(feature = "serve")]
 use tdl_serve::{ServeConfig, start_serve_session};
 
 use crate::cli::DownloadArgs;
-use crate::commands::{
-    interrupted_signal, run_cancellable, shutdown_after_run, spawn_signal_cancel_listener,
-};
-use crate::config::{BootstrapMode, SIGNAL_SHUTDOWN_TIMEOUT, bootstrap_engine};
+#[cfg(feature = "serve")]
+use crate::commands::interrupted_signal;
+use crate::commands::{run_cancellable, shutdown_after_run, spawn_signal_cancel_listener};
+#[cfg(feature = "serve")]
+use crate::config::SIGNAL_SHUTDOWN_TIMEOUT;
+use crate::config::{BootstrapMode, bootstrap_engine};
 use crate::exit_code::{CliError, CliExit};
-use crate::output::{OutputConfig, write_stdout_line, write_stdout_str};
+use crate::output::OutputConfig;
+#[cfg(feature = "serve")]
+use crate::output::write_stdout_line;
 use crate::progress::{InlineProgressTask, InlineRenderOptions};
 
 #[derive(Debug, Serialize)]
@@ -41,6 +50,7 @@ struct DlSummaryJson {
     failed: Vec<DlFailedJson>,
 }
 
+#[cfg(feature = "serve")]
 #[derive(Debug, Serialize)]
 struct ServeReadyJson {
     url: String,
@@ -54,11 +64,6 @@ pub async fn run(
     output: OutputConfig,
     _sig_num: &AtomicI32,
 ) -> Result<CliExit, CliError> {
-    if args.filter.as_deref().is_some_and(|f| f.trim() == "-") {
-        write_stdout_str(&EngineHandle::introspect_fields(ExprEnvKind::EnvMessage))?;
-        return Ok(CliExit::Ok);
-    }
-
     let mut sources = args.urls.clone();
     for f in &args.files {
         sources.push(f.display().to_string());
@@ -67,6 +72,7 @@ pub async fn run(
         return Err(CliError::Usage("no urls or files provided".to_string()));
     }
 
+    #[cfg(feature = "serve")]
     if args.serve {
         return run_serve(args, sources, app, output).await;
     }
@@ -95,7 +101,6 @@ pub async fn run(
         mime_filters: args.mime,
         min_size: args.min_size,
         max_size: args.max_size,
-        filter_expr: args.filter,
         rewrite_ext: args.rewrite_ext,
         skip_same: args.skip_same,
         desc: args.desc,
@@ -228,6 +233,7 @@ fn render_dl_summary_to<W1: Write, W2: Write>(
     }
 }
 
+#[cfg(feature = "serve")]
 async fn run_serve(
     args: DownloadArgs,
     sources: Vec<String>,

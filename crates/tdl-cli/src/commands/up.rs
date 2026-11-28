@@ -1,8 +1,8 @@
 use std::sync::atomic::AtomicI32;
 
 use serde::Serialize;
-use tdl_core::{AppConfig, ExprEnvKind};
-use tdl_engine::{EngineHandle, UploadOptions};
+use tdl_core::AppConfig;
+use tdl_engine::UploadOptions;
 
 use crate::cli::UploadArgs;
 use crate::commands::{run_cancellable, shutdown_after_run, spawn_signal_cancel_listener};
@@ -10,7 +10,6 @@ use crate::config::{BootstrapMode, bootstrap_engine};
 use crate::exit_code::{CliError, CliExit};
 use crate::output::{
     OutputConfig, write_stdout_json_pretty, write_stdout_jsonl_item, write_stdout_line,
-    write_stdout_str,
 };
 use crate::progress::{InlineProgressTask, InlineRenderOptions};
 
@@ -35,13 +34,6 @@ pub async fn run(
     output: OutputConfig,
     _sig_num: &AtomicI32,
 ) -> Result<CliExit, CliError> {
-    if args.to.as_deref().is_some_and(|v| v.trim() == "-")
-        || args.caption.as_deref().is_some_and(|v| v.trim() == "-")
-    {
-        write_stdout_str(&EngineHandle::introspect_fields(ExprEnvKind::UploadEnv))?;
-        return Ok(CliExit::Ok);
-    }
-
     if args.paths.is_empty() {
         return Err(CliError::Usage(
             "missing upload paths (-p/--path)".to_string(),
@@ -69,8 +61,7 @@ pub async fn run(
         exclude_exts: args.exclude,
         chat: args.chat,
         topic_id: args.topic,
-        to_expr: args.to,
-        caption_expr: args.caption,
+        caption: args.caption,
         photo: args.photo,
         group: args.group,
         remove: args.rm,

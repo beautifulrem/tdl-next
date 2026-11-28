@@ -1,10 +1,10 @@
 use std::sync::atomic::AtomicI32;
 
 use serde::Serialize;
-use tdl_core::{AppConfig, ExprEnvKind};
+use tdl_core::AppConfig;
 use tdl_engine::{
-    ChatExportOptions, ChatExportType, ChatUsersOptions, EngineHandle, format_chats_json,
-    format_chats_jsonl, format_chats_table,
+    ChatExportOptions, ChatExportType, ChatUsersOptions, format_chats_json, format_chats_jsonl,
+    format_chats_table,
 };
 
 use crate::cli::{ChatArgs, ChatCommands, ChatExportArgs, ChatExportTypeArg, TableOutputFormat};
@@ -43,20 +43,10 @@ pub async fn run(
 ) -> Result<CliExit, CliError> {
     match args.command {
         ChatCommands::Ls(ls_args) => {
-            if ls_args.filter.as_deref().is_some_and(|f| f.trim() == "-") {
-                write_stdout_str(&EngineHandle::introspect_fields(ExprEnvKind::ChatDialog))?;
-                return Ok(CliExit::Ok);
-            }
-
             let boot = bootstrap_engine(app, BootstrapMode::RequireAuth, false).await?;
             let cancel = boot.engine.cancel_token();
             let local_sig = spawn_signal_cancel_listener(cancel.clone());
-            let res = run_cancellable(
-                &cancel,
-                &local_sig,
-                boot.engine.list_chats(ls_args.filter.as_deref(), &cancel),
-            )
-            .await;
+            let res = run_cancellable(&cancel, &local_sig, boot.engine.list_chats(&cancel)).await;
             let chats = shutdown_after_run(boot, &local_sig, res).await?;
 
             let fmt = if output.json {
@@ -82,11 +72,6 @@ pub async fn run(
             Ok(CliExit::Ok)
         }
         ChatCommands::Export(exp_args) => {
-            if exp_args.filter.as_deref().is_some_and(|f| f.trim() == "-") {
-                write_stdout_str(&EngineHandle::introspect_fields(ExprEnvKind::EnvMessage))?;
-                return Ok(CliExit::Ok);
-            }
-
             let export_type = parse_export_type(&exp_args)?;
             let thread = exp_args.topic.or(exp_args.reply);
 
@@ -97,7 +82,6 @@ pub async fn run(
                 chat: exp_args.chat,
                 export_type,
                 thread,
-                filter_expr: exp_args.filter,
                 output: exp_args.output,
                 with_content: exp_args.with_content,
                 raw: exp_args.raw,
