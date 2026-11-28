@@ -47,6 +47,11 @@ pub fn validate_path_segment(seg: &str) -> Result<(), CoreError> {
                 "path segment contains NUL or control character".to_string(),
             ));
         }
+        if crate::text::is_bidi_control(ch) {
+            return Err(CoreError::InvalidFilename(
+                "path segment contains Unicode bidirectional control character".to_string(),
+            ));
+        }
         if matches!(ch, '/' | '\\' | '<' | '>' | ':' | '"' | '|' | '?' | '*') {
             return Err(CoreError::InvalidFilename(format!(
                 "path segment '{seg}' contains illegal character '{ch}'"
@@ -76,6 +81,9 @@ pub fn sanitize_filename_component(input: &str, max_bytes: usize) -> Result<Stri
 
     let mut cleaned = String::with_capacity(input.len());
     for ch in input.chars() {
+        if crate::text::is_bidi_control(ch) {
+            continue;
+        }
         if ch == '\0'
             || ch.is_control()
             || matches!(ch, '/' | '\\' | '<' | '>' | ':' | '"' | '|' | '?' | '*')
@@ -526,6 +534,55 @@ mod tests {
 
         let com1_space_trunc = sanitize_filename_component("COM1 .a", 5).expect("com1 space trunc");
         assert!(validate_path_segment(&com1_space_trunc).is_ok());
+    }
+
+    #[test]
+    fn rejects_and_strips_unicode_bidi_controls() {
+        let spoofed = "invoice_\u{202E}fdp.exe";
+        assert!(matches!(
+            validate_path_segment(spoofed),
+            Err(CoreError::InvalidFilename(_))
+        ));
+
+        for ch in [
+            '\u{061C}', '\u{200E}', '\u{200F}', '\u{202A}', '\u{202B}', '\u{202C}', '\u{202D}',
+            '\u{202E}', '\u{2066}', '\u{2067}', '\u{2068}', '\u{2069}',
+        ] {
+            let seg = format!("doc_{ch}pdf.exe");
+            assert!(
+                matches!(
+                    validate_path_segment(&seg),
+                    Err(CoreError::InvalidFilename(_))
+                ),
+                "expected validate_path_segment to reject bidi control {ch:?}"
+            );
+            let sanitized = sanitize_filename_component(&seg, 64).expect("sanitize bidi");
+            assert!(!sanitized.contains(ch), "bidi control {ch:?} leaked");
+            assert!(validate_path_segment(&sanitized).is_ok());
+        }
+
+        let stripped = sanitize_filename_component("a\u{2066}b.exe", 64).expect("strip LRI");
+        assert_eq!(stripped, "ab.exe");
+        assert!(!stripped.contains('\u{2066}'));
+
+        for pure_bidi in [
+            "\u{202E}\u{2066}",
+            "\u{202E}.\u{2066}",
+            "\u{202E}..\u{2066}",
+        ] {
+            assert!(
+                matches!(
+                    sanitize_filename_component(pure_bidi, 64),
+                    Err(CoreError::InvalidFilename(_))
+                ),
+                "pure-bidi/dot input {pure_bidi:?} must not produce empty or dot segment"
+            );
+        }
+
+        assert_eq!(
+            sanitize_filename_component("CON\u{202E}", 1).expect("reserved fallback"),
+            "_"
+        );
     }
 
     proptest! {

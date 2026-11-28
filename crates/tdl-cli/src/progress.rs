@@ -7,11 +7,11 @@ use std::time::{Duration, Instant};
 use ratatui::buffer::Buffer;
 use ratatui::layout::Rect;
 use ratatui::style::{Color, Modifier, Style};
-use tdl_core::{TransferId, TransferState, format_binary_bytes};
-use tdl_engine::{DcPoolTelemetry, EngineEvent, EngineHandle, NoticeLevel, TaskProgressSnapshot};
-use tdl_tui::text::{
+use tdl_core::text::{
     display_width, format_duration_secs, format_rate, sanitize_single_line, truncate_with_ellipsis,
 };
+use tdl_core::{TransferId, TransferState, format_binary_bytes};
+use tdl_engine::{DcPoolTelemetry, EngineEvent, EngineHandle, NoticeLevel, TaskProgressSnapshot};
 use tokio::sync::broadcast::error::RecvError;
 
 use crate::output::OutputConfig;

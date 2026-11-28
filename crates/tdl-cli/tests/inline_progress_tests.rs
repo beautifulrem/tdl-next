@@ -3,9 +3,9 @@
 use std::path::PathBuf;
 
 use ratatui::layout::Rect;
+use tdl_core::text::display_width;
 use tdl_core::{Namespace, TransferId, TransferKind, TransferState};
 use tdl_engine::{DcPoolTelemetry, EngineEvent, TaskProgressSnapshot};
-use tdl_tui::text::display_width;
 
 use tdl_cli::progress::{
     InlineProgressState, InlineRenderOptions, clamp_inline_area, format_buffer_lines,
