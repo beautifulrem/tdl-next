@@ -1030,63 +1030,6 @@ impl StorageHandle {
             .await
     }
 
-    /// Persists non-secret legacy KV extras and `resume:<sha256>` provenance records.
-    pub async fn save_legacy_extras(
-        &self,
-        namespace: &Namespace,
-        extras: &[(String, Vec<u8>)],
-        resume_entries: &[(String, String)],
-        now_ms: i64,
-    ) -> Result<(), StorageError> {
-        let (reply, rx) = oneshot::channel();
-        self.inner
-            .writer_tx
-            .send(WriteCommand::SaveLegacyExtras {
-                namespace: namespace.clone(),
-                extras: extras.to_vec(),
-                resume_entries: resume_entries.to_vec(),
-                now_ms,
-                reply,
-            })
-            .await
-            .map_err(|_| StorageError::ActorClosed)?;
-        rx.await.map_err(|_| StorageError::ActorClosed)?
-    }
-
-    /// Loads stored non-secret legacy KV extras and `resume:<sha256>` entries for `namespace`.
-    pub async fn load_legacy_extras(
-        &self,
-        namespace: &Namespace,
-    ) -> Result<(Vec<(String, Vec<u8>)>, Vec<(String, String)>), StorageError> {
-        let ns_str = namespace.to_string();
-        self.inner
-            .read_pool
-            .query(move |conn| {
-                let mut extras = Vec::new();
-                {
-                    let mut stmt = conn.prepare(
-                        "SELECT kv_key, kv_value FROM legacy_kv_extras WHERE namespace = ?1 ORDER BY kv_key ASC;",
-                    )?;
-                    let rows = stmt.query_map(params![ns_str], |r| Ok((r.get(0)?, r.get(1)?)))?;
-                    for item in rows {
-                        extras.push(item?);
-                    }
-                }
-                let mut resumes = Vec::new();
-                {
-                    let mut stmt = conn.prepare(
-                        "SELECT fingerprint, indices_json FROM legacy_resume WHERE namespace = ?1 ORDER BY fingerprint ASC;",
-                    )?;
-                    let rows = stmt.query_map(params![ns_str], |r| Ok((r.get(0)?, r.get(1)?)))?;
-                    for item in rows {
-                        resumes.push(item?);
-                    }
-                }
-                Ok((extras, resumes))
-            })
-            .await
-    }
-
     pub(crate) async fn save_session_split_atomic(
         &self,
         namespace: &Namespace,

@@ -170,8 +170,6 @@ impl RedactedConfigSummary {
         };
         let storage_kind = match cfg.storage.kind {
             tdl_core::StorageKind::Sqlite => "sqlite",
-            tdl_core::StorageKind::Bolt => "bolt",
-            tdl_core::StorageKind::File => "file",
         };
         Self {
             namespace: cfg.namespace.to_string(),

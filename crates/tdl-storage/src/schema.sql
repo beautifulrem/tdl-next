@@ -118,18 +118,3 @@ CREATE TABLE IF NOT EXISTS config_audit (
     changed_at_ms   INTEGER NOT NULL,
     summary_json    TEXT NOT NULL
 ) STRICT;
-
-CREATE TABLE IF NOT EXISTS legacy_kv_extras (
-    namespace       TEXT NOT NULL REFERENCES namespaces(namespace) ON DELETE CASCADE,
-    kv_key          TEXT NOT NULL,
-    kv_value        BLOB NOT NULL,
-    PRIMARY KEY (namespace, kv_key)
-) STRICT;
-
-CREATE TABLE IF NOT EXISTS legacy_resume (
-    namespace       TEXT NOT NULL REFERENCES namespaces(namespace) ON DELETE CASCADE,
-    fingerprint     TEXT NOT NULL,
-    indices_json    TEXT NOT NULL,
-    updated_at_ms   INTEGER NOT NULL,
-    PRIMARY KEY (namespace, fingerprint)
-) STRICT;
