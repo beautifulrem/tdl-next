@@ -565,3 +565,58 @@ async fn contacts_hash_does_not_inject_zero_id_peer_and_roundtrips_via_export() 
     storage.shutdown().await.expect("shutdown");
     storage2.shutdown().await.expect("shutdown2");
 }
+
+#[tokio::test]
+async fn writer_actor_recovers_after_transient_flush_failure_without_spinning() {
+    let tmp = tempdir().expect("tempdir");
+    let opts = StorageOptions {
+        bitmap_flush_interval: Duration::from_millis(15),
+        bitmap_flush_batch_size: 64,
+        ..StorageOptions::in_data_dir(tmp.path())
+    };
+    let storage = StorageHandle::open(opts).await.expect("open");
+    let task = TransferTask::new(Namespace::default(), TransferKind::Download, 8192, 100);
+    storage.upsert_task(&task).await.expect("upsert");
+
+    // Stage chunk into overlay & writer actor before temporarily breaking chunk_bitmaps.
+    storage
+        .mark_chunk_done(task.id, 8192, 0, 4096, None, 200)
+        .await
+        .expect("mark_chunk_done");
+
+    let ext_conn = rusqlite::Connection::open(storage.db_path()).expect("ext open");
+    ext_conn
+        .execute_batch(
+            "PRAGMA busy_timeout = 5000;
+             PRAGMA legacy_alter_table = ON;
+             ALTER TABLE chunk_bitmaps RENAME TO chunk_bitmaps_paused;",
+        )
+        .expect("rename table to force transient flush failure");
+
+    // Allow the background flush timer to fire and hit transient failure + backoff.
+    tokio::time::sleep(Duration::from_millis(55)).await;
+    assert!(
+        storage.flush().await.is_err(),
+        "explicit flush must report error while table is unavailable"
+    );
+
+    // Restore table and verify pending bitmap flushes cleanly and clears overlay.
+    ext_conn
+        .execute_batch("ALTER TABLE chunk_bitmaps_paused RENAME TO chunk_bitmaps;")
+        .expect("restore chunk_bitmaps");
+    drop(ext_conn);
+
+    storage
+        .flush()
+        .await
+        .expect("flush must recover once transient SQLite failure clears");
+    assert_eq!(storage.metrics().pending_overlay_bitmaps, 0);
+    let bm = storage
+        .get_resume_bitmap(task.id)
+        .await
+        .expect("get_resume_bitmap")
+        .expect("bitmap exists");
+    assert_eq!(bm.completed_bytes(), 4096);
+
+    storage.shutdown().await.expect("shutdown");
+}

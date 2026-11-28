@@ -204,6 +204,7 @@ pub(crate) fn run_writer_actor(
     let mut pending: HashMap<TransferId, PendingBitmap> = HashMap::new();
     let mut pending_ops: usize = 0;
     let mut flush_deadline = Instant::now() + cfg.flush_interval;
+    let mut consecutive_flush_errors: u32 = 0;
     let mut sidecar_ready = false;
 
     loop {
@@ -215,12 +216,14 @@ pub(crate) fn run_writer_actor(
         } else {
             let now = Instant::now();
             if now >= flush_deadline {
-                let _ = flush_pending_bitmaps(
+                run_background_flush(
                     &mut conn,
                     &mut pending,
                     &mut pending_ops,
                     &cfg,
                     &mut sidecar_ready,
+                    &mut flush_deadline,
+                    &mut consecutive_flush_errors,
                 );
                 continue;
             }
@@ -238,12 +241,14 @@ pub(crate) fn run_writer_actor(
                     break;
                 }
                 Err(_) => {
-                    let _ = flush_pending_bitmaps(
+                    run_background_flush(
                         &mut conn,
                         &mut pending,
                         &mut pending_ops,
                         &cfg,
                         &mut sidecar_ready,
+                        &mut flush_deadline,
+                        &mut consecutive_flush_errors,
                     );
                     continue;
                 }
@@ -278,12 +283,14 @@ pub(crate) fn run_writer_actor(
                     Ok(true) => {
                         pending_ops += 1;
                         if pending_ops >= cfg.flush_batch_size {
-                            let _ = flush_pending_bitmaps(
+                            run_background_flush(
                                 &mut conn,
                                 &mut pending,
                                 &mut pending_ops,
                                 &cfg,
                                 &mut sidecar_ready,
+                                &mut flush_deadline,
+                                &mut consecutive_flush_errors,
                             );
                         }
                     }
@@ -291,22 +298,33 @@ pub(crate) fn run_writer_actor(
                         // Missing or deleted task: cleanly dropped without poisoning pending.
                     }
                     Err(e) => {
+                        decrement_or_remove_overlay(&cfg.overlay, task_id, 1);
                         tracing::error!(%task_id, error = %e, "failed staging chunk bitmap update");
                     }
                 }
             }
             other => {
-                if !pending.is_empty()
-                    && let Err(e) = flush_pending_bitmaps(
+                if !pending.is_empty() {
+                    match flush_pending_bitmaps(
                         &mut conn,
                         &mut pending,
                         &mut pending_ops,
                         &cfg,
                         &mut sidecar_ready,
-                    )
-                {
-                    reply_flush_error(other, e);
-                    continue;
+                    ) {
+                        Ok(()) => {
+                            consecutive_flush_errors = 0;
+                            flush_deadline = Instant::now() + cfg.flush_interval;
+                        }
+                        Err(e) => {
+                            consecutive_flush_errors = consecutive_flush_errors.saturating_add(1);
+                            let backoff =
+                                next_flush_backoff(cfg.flush_interval, consecutive_flush_errors);
+                            flush_deadline = Instant::now() + backoff;
+                            reply_flush_error(other, e);
+                            continue;
+                        }
+                    }
                 }
 
                 match other {
@@ -322,6 +340,42 @@ pub(crate) fn run_writer_actor(
     }
 
     let _ = checkpoint_truncate_impl(&conn, &cfg, &mut sidecar_ready);
+}
+
+fn next_flush_backoff(base: Duration, consecutive_errors: u32) -> Duration {
+    let floor = base.max(Duration::from_millis(10));
+    let shift = consecutive_errors.saturating_sub(1).min(6);
+    floor
+        .saturating_mul(1u32 << shift)
+        .min(Duration::from_secs(2))
+}
+
+fn run_background_flush(
+    conn: &mut Connection,
+    pending: &mut HashMap<TransferId, PendingBitmap>,
+    pending_ops: &mut usize,
+    cfg: &WriterConfig,
+    sidecar_ready: &mut bool,
+    flush_deadline: &mut Instant,
+    consecutive_flush_errors: &mut u32,
+) {
+    match flush_pending_bitmaps(conn, pending, pending_ops, cfg, sidecar_ready) {
+        Ok(()) => {
+            *consecutive_flush_errors = 0;
+            *flush_deadline = Instant::now() + cfg.flush_interval;
+        }
+        Err(err) => {
+            *consecutive_flush_errors = consecutive_flush_errors.saturating_add(1);
+            let backoff = next_flush_backoff(cfg.flush_interval, *consecutive_flush_errors);
+            *flush_deadline = Instant::now() + backoff;
+            tracing::warn!(
+                consecutive_errors = *consecutive_flush_errors,
+                backoff_ms = backoff.as_millis() as u64,
+                error = %err,
+                "deferred chunk bitmap flush failed; backing off before retry"
+            );
+        }
+    }
 }
 
 struct ChunkDoneUpdate {
@@ -529,7 +583,6 @@ fn flush_pending_bitmaps(
 
     let _seq_guard = SeqGuard::begin(&cfg.flush_seq);
     tx.commit()?;
-    maybe_enforce_sidecar_permissions(&cfg.db_path, sidecar_ready)?;
 
     {
         let mut overlay = cfg.overlay.write().unwrap_or_else(|p| p.into_inner());
@@ -565,6 +618,13 @@ fn flush_pending_bitmaps(
             .total_bitmap_batches
             .fetch_add(1, Ordering::Relaxed);
         cfg.metrics.total_writes.fetch_add(1, Ordering::Relaxed);
+    }
+    if let Err(err) = maybe_enforce_sidecar_permissions(&cfg.db_path, sidecar_ready) {
+        tracing::warn!(
+            db_path = %cfg.db_path.display(),
+            error = %err,
+            "post-commit WAL sidecar permission check failed"
+        );
     }
     Ok(())
 }
@@ -1652,4 +1712,95 @@ pub(crate) fn raw_task_to_domain(raw: TaskRawRow) -> Result<TransferTask, Storag
         attempt,
         last_error: raw.last_error,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn backoff_scales_exponentially_and_caps_at_two_seconds() {
+        let base = Duration::from_millis(25);
+        assert_eq!(next_flush_backoff(base, 1), Duration::from_millis(25));
+        assert_eq!(next_flush_backoff(base, 2), Duration::from_millis(50));
+        assert_eq!(next_flush_backoff(base, 3), Duration::from_millis(100));
+        assert_eq!(
+            next_flush_backoff(base, 10),
+            Duration::from_secs(1) + Duration::from_millis(600)
+        );
+        assert_eq!(
+            next_flush_backoff(Duration::from_millis(100), 10),
+            Duration::from_secs(2)
+        );
+        // Zero flush_interval still enforces >=10ms floor so errors never spin at 0ms.
+        assert!(next_flush_backoff(Duration::ZERO, 1) >= Duration::from_millis(10));
+    }
+
+    #[tokio::test]
+    async fn writer_actor_decrements_overlay_when_stage_chunk_done_fails() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let db_path = tmp.path().join("tdl.sqlite");
+        let conn = crate::migrations::open_writer_connection(&db_path, 100).expect("open");
+        let task = TransferTask::new(
+            Namespace::default(),
+            tdl_core::TransferKind::Download,
+            8192,
+            100,
+        );
+        let overlay: OverlayMap = Arc::new(RwLock::new(HashMap::new()));
+        let flush_seq = Arc::new(AtomicU64::new(0));
+        let metrics = Arc::new(AtomicMetrics::default());
+        upsert_task_tx(&mut { conn }, &task, None, &overlay, &flush_seq).expect("seed task");
+
+        // Reopen writer connection and corrupt compact_ranges so load_bitmap_row fails in stage_chunk_done.
+        let writer_conn = crate::migrations::open_writer_connection(&db_path, 101).expect("reopen");
+        writer_conn
+            .execute(
+                "UPDATE chunk_bitmaps SET compact_ranges = X'FF' WHERE task_id = ?1;",
+                params![task.id.to_string()],
+            )
+            .expect("corrupt bitmap");
+
+        {
+            let mut guard = overlay.write().expect("overlay write lock");
+            let mut bm = ChunkBitmap::new(8192);
+            bm.mark_range_done(0, 4096).expect("mark");
+            guard.insert(task.id, (1, bm));
+        }
+
+        let (tx, rx) = mpsc::channel(8);
+        let rt = tokio::runtime::Handle::current();
+        let cfg = WriterConfig {
+            db_path,
+            flush_interval: Duration::from_millis(20),
+            flush_batch_size: 16,
+            overlay: Arc::clone(&overlay),
+            flush_seq,
+            metrics,
+        };
+        let join = tokio::task::spawn_blocking(move || run_writer_actor(rt, writer_conn, rx, cfg));
+
+        tx.send(WriteCommand::MarkChunkDone {
+            task_id: task.id,
+            total_size: 8192,
+            offset: 0,
+            len: 4096,
+            part_header_crc32: None,
+            now_ms: 200,
+        })
+        .await
+        .expect("send mark");
+
+        let (reply, done_rx) = oneshot::channel();
+        tx.send(WriteCommand::Shutdown { reply })
+            .await
+            .expect("send shutdown");
+        done_rx.await.expect("reply").expect("shutdown ok");
+        join.await.expect("actor join");
+
+        assert!(
+            overlay.read().expect("overlay read lock").is_empty(),
+            "overlay entry must be cleaned up when stage_chunk_done fails"
+        );
+    }
 }
