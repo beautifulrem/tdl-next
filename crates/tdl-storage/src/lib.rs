@@ -11,6 +11,7 @@ pub mod handle;
 pub mod migrations;
 pub mod models;
 pub mod pool;
+mod queries;
 pub mod reconcile;
 pub mod secrets;
 pub mod writer;
