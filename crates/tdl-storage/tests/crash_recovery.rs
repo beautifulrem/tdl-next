@@ -6,6 +6,7 @@ use std::time::Duration;
 
 use sha2::{Digest, Sha256};
 use tdl_core::{Namespace, TransferId, TransferKind, TransferState, TransferTask};
+#[cfg_attr(not(unix), allow(unused_imports))]
 use tdl_storage::{
     BackupOptions, LegacyMeta, LegacyMigrator, SecretBackendKind, SecretStore, StorageHandle,
     StorageOptions, compute_part_header_crc32,

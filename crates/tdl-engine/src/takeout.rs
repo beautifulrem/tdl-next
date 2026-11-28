@@ -128,6 +128,22 @@ impl std::fmt::Debug for TakeoutManager {
     }
 }
 
+fn try_increment_nonzero(counter: &AtomicUsize) -> bool {
+    let mut current = counter.load(Ordering::Acquire);
+    while current > 0 {
+        match counter.compare_exchange_weak(
+            current,
+            current + 1,
+            Ordering::AcqRel,
+            Ordering::Acquire,
+        ) {
+            Ok(_) => return true,
+            Err(actual) => current = actual,
+        }
+    }
+    false
+}
+
 impl TakeoutManager {
     /// Creates a new takeout manager for `backend` and `config`.
     pub fn new(
@@ -161,12 +177,7 @@ impl TakeoutManager {
                 let mut guard = self.slot.lock().await;
                 if let Some(id) = guard.id
                     && !guard.finished.load(Ordering::Acquire)
-                    && guard
-                        .active_users
-                        .fetch_update(Ordering::AcqRel, Ordering::Acquire, |n| {
-                            (n > 0).then_some(n + 1)
-                        })
-                        .is_ok()
+                    && try_increment_nonzero(&guard.active_users)
                 {
                     return Ok(TakeoutLease {
                         id,

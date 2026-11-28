@@ -2345,6 +2345,17 @@ async fn disk_full_and_finalize_rename_failure_preserve_part_and_surface_error()
                         std::fs::Permissions::from_mode(0o555),
                     );
                 }
+                #[cfg(not(unix))]
+                {
+                    let blocker = out_dir_watch.join("blocked_target.bin");
+                    if std::fs::write(&blocker, b"readonly").is_ok()
+                        && let Ok(meta) = std::fs::metadata(&blocker)
+                    {
+                        let mut perms = meta.permissions();
+                        perms.set_readonly(true);
+                        let _ = std::fs::set_permissions(&blocker, perms);
+                    }
+                }
                 faults_clone.update(|f| f.chunk_delay = None).await;
                 break;
             }
@@ -2383,6 +2394,17 @@ async fn disk_full_and_finalize_rename_failure_preserve_part_and_surface_error()
     {
         use std::os::unix::fs::PermissionsExt;
         let _ = std::fs::set_permissions(&out_dir, std::fs::Permissions::from_mode(0o755));
+    }
+    #[cfg(not(unix))]
+    {
+        let blocker = out_dir.join("blocked_target.bin");
+        if let Ok(meta) = std::fs::metadata(&blocker) {
+            let mut perms = meta.permissions();
+            #[allow(clippy::permissions_set_readonly_false)]
+            perms.set_readonly(false);
+            let _ = std::fs::set_permissions(&blocker, perms);
+        }
+        let _ = std::fs::remove_file(&blocker);
     }
 
     assert!(
