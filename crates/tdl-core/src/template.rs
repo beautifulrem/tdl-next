@@ -358,9 +358,7 @@ pub fn tpl_replace(s: &str, pairs: &[String]) -> Result<String, CoreError> {
     while idx <= s.len() {
         let rest = &s[idx..];
         let mut matched: Option<(usize, &str)> = None;
-        for pair in pairs.chunks_exact(2) {
-            let old = &pair[0];
-            let new = &pair[1];
+        for [old, new] in pairs.as_chunks::<2>().0 {
             if old.is_empty() {
                 if !prev_match_empty {
                     matched = Some((0, new.as_str()));

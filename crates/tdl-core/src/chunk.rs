@@ -401,7 +401,7 @@ impl ChunkBitmap {
         let mut ranges = Vec::with_capacity(data.len() / 16);
         let mut prev_end: Option<u64> = None;
 
-        for pair in data.chunks_exact(16) {
+        for pair in data.as_chunks::<16>().0 {
             let mut s_buf = [0u8; 8];
             let mut e_buf = [0u8; 8];
             s_buf.copy_from_slice(&pair[0..8]);

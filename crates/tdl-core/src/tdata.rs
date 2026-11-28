@@ -240,8 +240,10 @@ pub fn decrypt_local(
     m_prev.copy_from_slice(&aes_iv[16..32]);
 
     for (c_block, p_block) in ciphertext
-        .chunks_exact(16)
-        .zip(plaintext.chunks_exact_mut(16))
+        .as_chunks::<16>()
+        .0
+        .iter()
+        .zip(plaintext.as_chunks_mut::<16>().0.iter_mut())
     {
         let mut x = [0u8; 16];
         for i in 0..16 {
@@ -252,8 +254,8 @@ pub fn decrypt_local(
         for i in 0..16 {
             p_block[i] = arr[i] ^ c_prev[i];
         }
-        m_prev.copy_from_slice(p_block);
-        c_prev.copy_from_slice(c_block);
+        m_prev = *p_block;
+        c_prev = *c_block;
     }
 
     let digest = Sha1::digest(plaintext.as_slice());
@@ -291,7 +293,7 @@ pub fn encrypt_local(plaintext: &[u8], local_key: &[u8; 256]) -> Result<Vec<u8>,
     c_prev.copy_from_slice(&aes_iv[0..16]);
     m_prev.copy_from_slice(&aes_iv[16..32]);
 
-    for p_block in plaintext.chunks_exact(16) {
+    for p_block in plaintext.as_chunks::<16>().0 {
         let mut x = [0u8; 16];
         for i in 0..16 {
             x[i] = p_block[i] ^ c_prev[i];
@@ -303,8 +305,8 @@ pub fn encrypt_local(plaintext: &[u8], local_key: &[u8; 256]) -> Result<Vec<u8>,
             c_block[i] = arr[i] ^ m_prev[i];
         }
         out.extend_from_slice(&c_block);
-        c_prev.copy_from_slice(&c_block);
-        m_prev.copy_from_slice(p_block);
+        c_prev = c_block;
+        m_prev = *p_block;
     }
 
     Ok(out)
@@ -1304,7 +1306,10 @@ mod tests {
             "expected expanded snap path in {paths:?}"
         );
         for p in &paths {
-            assert!(!p.to_string_lossy().contains('~'));
+            assert!(
+                p.starts_with(home),
+                "expected expanded path {p:?} to start with {home:?}"
+            );
         }
     }
 
