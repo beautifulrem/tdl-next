@@ -1,0 +1,158 @@
+from __future__ import annotations
+
+import os
+import signal
+import subprocess
+import sys
+from pathlib import Path
+
+import pytest
+from harness.cli import TdlRunner
+from harness.pty_driver import PtySession
+from helpers_media import (
+    assert_tui_clean_exit,
+    make_minimal_h264_mp4,
+    make_minimal_jpeg,
+    non_part_files,
+    part_files,
+)
+
+pytestmark = pytest.mark.selftest
+
+
+def test_sandbox_strips_ambient_tdl_env_and_isolates_paths(sandbox, monkeypatch) -> None:
+    monkeypatch.setenv("TDL_NS", "leaked_prod_ns")
+    monkeypatch.setenv("TDL_PROXY", "socks5://leaked:1080")
+    env = sandbox.env({"TDL_MTPROTO_ENDPOINT": "127.0.0.1:9999"})
+    assert "TDL_NS" not in env
+    assert "TDL_PROXY" not in env
+    assert env["TDL_MTPROTO_ENDPOINT"] == "127.0.0.1:9999"
+    assert env["HOME"] == str(sandbox.home)
+    assert env["XDG_CONFIG_HOME"] == str(sandbox.xdg_config)
+    assert env["XDG_DATA_HOME"] == str(sandbox.xdg_data)
+    assert env["NO_COLOR"] == "1"
+
+
+def test_tdl_runner_json_jsonl_and_spawn_kill_cleanup(sandbox, tmp_path: Path) -> None:
+    # Small Python script acting as a CLI executable
+    fake_cli = tmp_path / "fake_tdl.py"
+    fake_cli.write_text(
+        "#!/usr/bin/env python3\n"
+        "import json, os, sys, time\n"
+        "cmd = sys.argv[1] if len(sys.argv) > 1 else ''\n"
+        "if cmd == 'json':\n"
+        "    print(json.dumps({'ok': True, 'home': os.environ['HOME']}))\n"
+        "elif cmd == 'jsonl':\n"
+        "    print(json.dumps({'step': 1}))\n"
+        "    print(json.dumps({'step': 2}))\n"
+        "elif cmd == 'fail2':\n"
+        "    sys.stderr.write('boom\\n')\n"
+        "    sys.exit(2)\n"
+        "elif cmd == 'sleep':\n"
+        "    time.sleep(60)\n",
+        encoding="utf-8",
+    )
+    os.chmod(fake_cli, 0o755)
+
+    with TdlRunner(fake_cli, sandbox) as r:
+        res_json = r.run(["json"]).assert_ok()
+        assert res_json.json() == {"ok": True, "home": str(sandbox.home)}
+
+        res_jsonl = r.run(["jsonl"]).assert_ok()
+        assert res_jsonl.jsonl() == [{"step": 1}, {"step": 2}]
+
+        res_fail = r.run(["fail2"]).assert_exit(2)
+        assert "boom" in res_fail.stderr
+
+        proc = r.spawn(["sleep"])
+        assert proc.poll() is None
+        killed = r.kill_and_collect(proc, sig=signal.SIGKILL, timeout=5.0)
+        assert killed.returncode != 0
+
+        # Spawn another process and verify cleanup() reaps it cleanly
+        leaked = r.spawn(["sleep"])
+        assert leaked.poll() is None
+    assert leaked.poll() is not None
+
+
+def test_live_telegram_marker_reports_not_run_blocked(tmp_path: Path) -> None:
+    live_test = tmp_path / "test_live_dummy.py"
+    live_test.write_text(
+        "import pytest\n"
+        "@pytest.mark.live_telegram\n"
+        "def test_live_requires_creds():\n"
+        "    assert False\n",
+        encoding="utf-8",
+    )
+    e2e_dir = Path(__file__).resolve().parent.parent
+    env = os.environ.copy()
+    env.pop("TDL_LIVE_TESTS", None)
+    env.pop("TDL_API_ID", None)
+    env.pop("TDL_API_HASH", None)
+    env["PYTHONPATH"] = str(e2e_dir)
+    proc = subprocess.run(
+        [
+            sys.executable,
+            "-m",
+            "pytest",
+            "-c",
+            str(e2e_dir / "pyproject.toml"),
+            "-p",
+            "conftest",
+            str(live_test),
+        ],
+        cwd=str(e2e_dir),
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=60.0,
+        check=False,
+    )
+    # Pytest exits 5 when all collected tests are skipped or 0 depending on version
+    assert proc.returncode in (0, 5)
+    assert "Not Run / Blocked" in proc.stdout
+    assert "LIVE_TELEGRAM: Not Run / Blocked (1 test(s))" in proc.stdout
+
+
+def test_helpers_media_generators_part_filters_and_tui_exit(sandbox, tmp_path: Path) -> None:
+    j1 = make_minimal_jpeg(1)
+    j2 = make_minimal_jpeg(2)
+    assert j1.startswith(b"\xff\xd8") and j1.endswith(b"\xff\xd9")
+    assert j1 != j2
+
+    mp4 = make_minimal_h264_mp4()
+    assert b"ftyp" in mp4[:16]
+    assert b"moov" in mp4 and b"mdat" in mp4
+
+    sub = tmp_path / "nested"
+    sub.mkdir()
+    (tmp_path / "done.bin").write_bytes(b"ok")
+    (sub / "nested_done.bin").write_bytes(b"ok2")
+    (tmp_path / "wip.bin.part").write_bytes(b"partial")
+    (sub / "wip2.bin.tmp").write_bytes(b"tmp")
+    assert [p.name for p in non_part_files(tmp_path)] == ["done.bin", "nested_done.bin"]
+    assert [p.name for p in non_part_files(tmp_path, recursive=False)] == ["done.bin"]
+    assert [p.name for p in part_files(tmp_path)] == ["wip2.bin.tmp", "wip.bin.part"]
+
+    tui_script = (
+        "import sys, termios, tty\n"
+        "fd = sys.stdin.fileno()\n"
+        "orig = termios.tcgetattr(fd)\n"
+        "tty.setraw(fd)\n"
+        "sys.stdout.write('\\x1b[?1049h\\x1b[?25lREADY\\r\\n')\n"
+        "sys.stdout.flush()\n"
+        "while sys.stdin.read(1) != 'q':\n"
+        "    pass\n"
+        "sys.stdout.write('\\x1b[?25h\\x1b[?1049l')\n"
+        "sys.stdout.flush()\n"
+        "termios.tcsetattr(fd, termios.TCSADRAIN, orig)\n"
+    )
+    with PtySession(
+        [sys.executable, "-c", tui_script],
+        env=sandbox.env(),
+        cwd=sandbox.workdir,
+        cols=80,
+        rows=24,
+    ) as pty_sess:
+        pty_sess.read_until("READY", timeout=5.0)
+        assert_tui_clean_exit(pty_sess, timeout=5.0)

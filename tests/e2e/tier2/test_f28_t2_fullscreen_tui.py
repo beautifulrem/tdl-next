@@ -1,0 +1,282 @@
+from __future__ import annotations
+
+import re
+import signal
+from pathlib import Path
+
+import pytest
+from harness.mock_mtproto import MultiDcMockCluster
+from harness.pty_driver import PtySession
+from helpers_m4 import (
+    find_unused_localhost_port,
+    has_high_color_sgr,
+    has_sgr_color,
+    make_clean_pty_env,
+    provision_mock_session,
+    seed_download_files,
+    seed_m4_channels,
+)
+
+pytestmark = pytest.mark.tier2
+
+_TUI_READY_RE = re.compile(r"(?i)(transfers|queue|history|chats|network|accounts)")
+_VIEW_KEYWORDS = ("transfers", "queue", "history", "chats", "network", "accounts")
+_ORPHAN_BORDER_CHARS = ("│", "║", "╮", "╯", "┐", "┘", "├", "┤")
+
+
+def _assert_tui_frame_layout_intact(
+    pty_sess: PtySession,
+    _rows: int | None = None,
+    *,
+    require_view_header: bool = True,
+) -> list[str]:
+    assert pty_sess.screen.alt_screen_active is True
+    lines = pty_sess.screen.lines()
+    non_empty = [ln for ln in lines if ln]
+    assert len(non_empty) >= 1, "Expected at least 1 non-empty row in TUI frame"
+    txt = "\n".join(non_empty)
+    assert "\ufffd" not in txt
+    assert "panicked at" not in txt
+    assert not any(ln.strip() in _ORPHAN_BORDER_CHARS for ln in non_empty), (
+        f"Detected orphan wrapped box-drawing border in frame:\n{txt}"
+    )
+    for ln in non_empty:
+        stripped = ln.strip()
+        if stripped.startswith("│"):
+            assert len(stripped) >= 2 and stripped.endswith("│"), (
+                f"Detected truncated/unclosed boxed row in frame:\n{txt}"
+            )
+    if require_view_header:
+        assert any(
+            kw in ln.lower() for ln in non_empty for kw in _VIEW_KEYWORDS
+        ), f"Expected intact view header/tab on a single row:\n{txt}"
+    return lines
+
+
+def test_f28_t2_cjk_and_unicode_wide_char_layout_bounds(
+    runner, tdl_bin: Path, sandbox
+) -> None:
+    out_dir = sandbox.workdir / "cjk_tui_dl"
+    out_dir.mkdir(parents=True, exist_ok=True)
+    with MultiDcMockCluster() as cluster:
+        seed_m4_channels(cluster)
+        seeded = seed_download_files(
+            cluster,
+            [(11, "中文文件_テスト.mp4", 64 * 1024, 121)],
+        )[0]
+        provision_mock_session(runner, sandbox, cluster)
+        runner.run(
+            ["dl", "-u", seeded.url, "-d", str(out_dir)],
+            env=cluster.dc_map_env(),
+        ).assert_ok()
+
+        env = make_clean_pty_env(sandbox, cluster.dc_map_env())
+        for cols, rows in ((80, 24), (48, 20)):
+            with PtySession(
+                [str(tdl_bin), "tui"],
+                env=env,
+                cwd=sandbox.workdir,
+                cols=cols,
+                rows=rows,
+            ) as pty_sess:
+                pty_sess.read_until(_TUI_READY_RE, timeout=10.0, on_screen=True)
+                pty_sess.drain(idle_ms=150.0, max_s=1.0)
+                frame_lines = _assert_tui_frame_layout_intact(pty_sess, rows)
+                all_lines: list[str] = list(frame_lines)
+
+                for _ in range(5):
+                    pty_sess.send_key("Tab")
+                    pty_sess.drain(idle_ms=180.0, max_s=1.0)
+                    frame_lines = _assert_tui_frame_layout_intact(pty_sess, rows)
+                    all_lines.extend(frame_lines)
+
+                assert any(
+                    tok in ln
+                    for ln in all_lines
+                    for tok in ("测试频道", "日本語テスト", "中文文件")
+                ), "Expected intact single-row CJK channel or filename in TUI frames"
+
+                pty_sess.send_key("q")
+                rc = pty_sess.wait(timeout=5.0)
+                raw_text = pty_sess.raw_output.decode("utf-8", errors="replace")
+                assert rc == 0
+                assert "panicked at" not in raw_text
+                assert "underflow" not in raw_text.lower()
+                assert "overflow" not in raw_text.lower()
+                assert pty_sess.screen.exited_alt_screen_cleanly is True
+                assert pty_sess.slave_termios_is_canonical_echo() is True
+
+
+def test_f28_t2_live_resize_narrow_wide_narrow(
+    runner, tdl_bin: Path, sandbox
+) -> None:
+    with MultiDcMockCluster() as cluster:
+        seed_m4_channels(cluster)
+        provision_mock_session(runner, sandbox, cluster)
+        env = make_clean_pty_env(sandbox, cluster.dc_map_env())
+        with PtySession(
+            [str(tdl_bin), "tui"],
+            env=env,
+            cwd=sandbox.workdir,
+            cols=80,
+            rows=24,
+        ) as pty_sess:
+            pty_sess.read_until(_TUI_READY_RE, timeout=10.0, on_screen=True)
+            _assert_tui_frame_layout_intact(pty_sess, 24)
+
+            steps = (
+                (30, 12, "j"),
+                (140, 40, "Tab"),
+                (24, 10, "k"),
+            )
+            for _cols, rows, key in steps:
+                pty_sess.resize(_cols, rows)
+                pty_sess.drain(idle_ms=150.0, max_s=1.0)
+                pty_sess.send_key(key)
+                pty_sess.drain(idle_ms=150.0, max_s=1.0)
+                _assert_tui_frame_layout_intact(
+                    pty_sess,
+                    rows,
+                    require_view_header=(_cols >= 30),
+                )
+
+            pty_sess.send_key("q")
+            rc = pty_sess.wait(timeout=5.0)
+            raw_text = pty_sess.raw_output.decode("utf-8", errors="replace")
+            assert rc == 0
+            assert "panicked at" not in raw_text
+            assert "underflow" not in raw_text.lower()
+            assert "overflow" not in raw_text.lower()
+            assert pty_sess.screen.exited_alt_screen_cleanly is True
+            assert pty_sess.screen.showed_cursor_cleanly is True
+            assert pty_sess.slave_termios_is_canonical_echo() is True
+
+
+def test_f28_t2_no_color_and_low_color_term_compat(
+    runner, tdl_bin: Path, sandbox
+) -> None:
+    with MultiDcMockCluster() as cluster:
+        provision_mock_session(runner, sandbox, cluster)
+        env = sandbox.env(
+            {
+                **cluster.dc_map_env(),
+                "NO_COLOR": "1",
+                "TERM": "vt100",
+                "COLORTERM": "",
+            }
+        )
+        with PtySession(
+            [str(tdl_bin), "tui"],
+            env=env,
+            cwd=sandbox.workdir,
+            cols=80,
+            rows=24,
+        ) as pty_sess:
+            pty_sess.read_until(_TUI_READY_RE, timeout=10.0, on_screen=True)
+            assert pty_sess.screen.alt_screen_active is True
+            pty_sess.send_key("Tab")
+            pty_sess.drain(idle_ms=150.0, max_s=1.0)
+            pty_sess.send_key("q")
+            rc = pty_sess.wait(timeout=5.0)
+            assert rc == 0
+            assert not has_high_color_sgr(pty_sess.raw_output)
+            assert not has_sgr_color(pty_sess.raw_output)
+            assert pty_sess.screen.exited_alt_screen_cleanly is True
+            assert pty_sess.slave_termios_is_canonical_echo() is True
+
+
+@pytest.mark.parametrize("sig", [signal.SIGINT, signal.SIGTERM])
+def test_f28_t2_sigint_and_sigterm_restore_raw_mode_and_alt_screen(
+    runner, tdl_bin: Path, sandbox, sig: signal.Signals
+) -> None:
+    with MultiDcMockCluster() as cluster:
+        provision_mock_session(runner, sandbox, cluster)
+        env = make_clean_pty_env(sandbox, cluster.dc_map_env())
+        with PtySession(
+            [str(tdl_bin), "tui"],
+            env=env,
+            cwd=sandbox.workdir,
+            cols=80,
+            rows=24,
+        ) as pty_sess:
+            pty_sess.read_until(_TUI_READY_RE, timeout=10.0, on_screen=True)
+            assert pty_sess.screen.alt_screen_active is True
+
+            pty_sess.signal(sig)
+            rc = pty_sess.wait(timeout=5.0)
+            assert rc != 0
+            assert pty_sess.screen.exited_alt_screen_cleanly is True
+            assert pty_sess.screen.showed_cursor_cleanly is True
+            assert pty_sess.slave_termios_is_canonical_echo() is True
+
+
+def test_f28_t2_offline_or_unauthenticated_tui_graceful_degradation(
+    tdl_bin: Path, sandbox
+) -> None:
+    closed_port = find_unused_localhost_port()
+    env = make_clean_pty_env(
+        sandbox,
+        {"TDL_MTPROTO_ENDPOINT": f"127.0.0.1:{closed_port}"},
+    )
+    with PtySession(
+        [str(tdl_bin), "tui"],
+        env=env,
+        cwd=sandbox.workdir,
+        cols=80,
+        rows=24,
+    ) as pty_sess:
+        pty_sess.read_until(_TUI_READY_RE, timeout=10.0, on_screen=True)
+        assert pty_sess.screen.alt_screen_active is True
+        for _ in range(5):
+            pty_sess.send_key("Tab")
+            pty_sess.drain(idle_ms=120.0, max_s=0.8)
+        assert pty_sess.screen.alt_screen_active is True
+        pty_sess.send_key("q")
+        rc = pty_sess.wait(timeout=5.0)
+        raw_text = pty_sess.raw_output.decode("utf-8", errors="replace")
+        assert rc == 0
+        assert "panicked at" not in raw_text
+        assert pty_sess.screen.exited_alt_screen_cleanly is True
+        assert pty_sess.screen.showed_cursor_cleanly is True
+        assert pty_sess.slave_termios_is_canonical_echo() is True
+
+
+def test_f28_t2_rapid_key_burst_across_views(
+    runner, tdl_bin: Path, sandbox
+) -> None:
+    with MultiDcMockCluster() as cluster:
+        seed_m4_channels(cluster)
+        provision_mock_session(runner, sandbox, cluster)
+        env = make_clean_pty_env(sandbox, cluster.dc_map_env())
+        with PtySession(
+            [str(tdl_bin), "tui"],
+            env=env,
+            cwd=sandbox.workdir,
+            cols=90,
+            rows=26,
+        ) as pty_sess:
+            pty_sess.read_until(_TUI_READY_RE, timeout=10.0, on_screen=True)
+            assert pty_sess.screen.alt_screen_active is True
+            for key in (
+                "Tab",
+                "j",
+                "k",
+                "?",
+                "Esc",
+                "Tab",
+                "j",
+                "BackTab",
+                "Tab",
+                "Tab",
+                "Tab",
+                "q",
+            ):
+                pty_sess.send_key(key)
+
+            rc = pty_sess.wait(timeout=10.0)
+            raw_text = pty_sess.raw_output.decode("utf-8", errors="replace")
+            assert rc == 0
+            assert "panicked at" not in raw_text
+            assert pty_sess.screen.exited_alt_screen_cleanly is True
+            assert pty_sess.screen.showed_cursor_cleanly is True
+            assert pty_sess.slave_termios_is_canonical_echo() is True

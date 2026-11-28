@@ -1,0 +1,302 @@
+from __future__ import annotations
+
+from typing import TYPE_CHECKING
+
+import pytest
+from harness.fixtures import write_chat_export_json
+from harness.mock_mtproto import FaultRule, MockChannel, MultiDcMockCluster
+from helpers_cluster import (
+    bootstrap_authenticated_cluster,
+    reassemble_uploaded_parts,
+    seed_file,
+    sha256_bytes,
+)
+
+if TYPE_CHECKING:
+    from conftest import Sandbox
+    from harness.cli import TdlRunner
+
+pytestmark = pytest.mark.tier1
+
+
+def test_f21_t1_forward_direct_from_url_and_export_json(
+    runner: TdlRunner, sandbox: Sandbox
+) -> None:
+    """`forward --mode direct` forwards from both t.me URLs and exported JSON files."""
+    with MultiDcMockCluster() as cluster:
+        cluster.state.channels[2002] = MockChannel(
+            id=2002,
+            access_hash=333344445555,
+            title="Target Channel",
+            username="targetchan",
+        )
+        env = bootstrap_authenticated_cluster(runner, cluster)
+        seed_file(
+            cluster,
+            file_id=21001,
+            dc_id=2,
+            size=65_536,
+            seed=220,
+            chat_id=2001,
+            msg_id=11,
+            file_name="fwd.bin",
+        )
+
+        # 1. Direct forward from URL.
+        runner.run(
+            [
+                "forward",
+                "--from",
+                "https://t.me/c/2001/11",
+                "--to",
+                "targetchan",
+                "--mode",
+                "direct",
+            ],
+            env=env,
+            check=True,
+        )
+        assert len(cluster.state.forwarded_messages) == 1
+        assert not cluster.state.sent_media
+
+        # 2. Direct forward from exported JSON file.
+        cluster.state.forwarded_messages.clear()
+        export_path = write_chat_export_json(
+            sandbox.workdir / "fwd_export.json",
+            chat_id=2001,
+            messages=[{"id": 11, "type": "message", "file": "fwd.bin"}],
+        )
+        runner.run(
+            [
+                "forward",
+                "--from",
+                str(export_path),
+                "--to",
+                "targetchan",
+                "--mode",
+                "direct",
+            ],
+            env=env,
+            check=True,
+        )
+        assert len(cluster.state.forwarded_messages) == 1
+        assert not cluster.state.sent_media
+
+
+def test_f21_t1_forward_mode_clone_with_edit_html_expr(
+    runner: TdlRunner, sandbox: Sandbox
+) -> None:
+    """`forward --mode clone --edit` downloads, re-uploads, and sends edited media without forwardMessages."""
+    with MultiDcMockCluster() as cluster:
+        cluster.state.channels[2002] = MockChannel(
+            id=2002,
+            access_hash=333344445555,
+            title="Target Channel",
+            username="targetchan",
+        )
+        env = bootstrap_authenticated_cluster(runner, cluster)
+        seed_file(
+            cluster,
+            file_id=21002,
+            dc_id=2,
+            size=128 * 1024,
+            seed=221,
+            chat_id=2001,
+            msg_id=11,
+            file_name="clone.bin",
+            text="original caption",
+        )
+        cluster.state.audit_log.clear()
+
+        runner.run(
+            [
+                "forward",
+                "--from",
+                "https://t.me/c/2001/11",
+                "--to",
+                "targetchan",
+                "--mode",
+                "clone",
+                "--edit",
+                '"<b>edited:</b> " + Message.Message',
+            ],
+            env=env,
+            check=True,
+        )
+
+        rpcs = {e.rpc_name for e in cluster.state.audit_log}
+        assert "messages.sendMedia" in rpcs
+        assert len(cluster.state.sent_media) == 1
+        assert cluster.state.sent_media[0]["peer_id"] == 2002
+        assert cluster.state.sent_media[0]["caption"] == "edited: original caption"
+        assert cluster.state.sent_media[0]["media_kind"] == "document"
+        assert not cluster.state.forwarded_messages
+
+
+def test_f21_t1_protected_chat_auto_fallback_to_clone(
+    runner: TdlRunner, sandbox: Sandbox
+) -> None:
+    """Protected (noforwards) source channels automatically fall back from direct to clone mode."""
+    with MultiDcMockCluster() as cluster:
+        cluster.state.channels[2002] = MockChannel(
+            id=2002,
+            access_hash=333344445555,
+            title="Protected Source",
+            username="protectedsrc",
+            noforwards=True,
+        )
+        cluster.state.channels[2003] = MockChannel(
+            id=2003,
+            access_hash=444455556666,
+            title="Dest Channel",
+            username="destchan",
+        )
+        env = bootstrap_authenticated_cluster(runner, cluster)
+        _, expected_sha = seed_file(
+            cluster,
+            file_id=21003,
+            dc_id=2,
+            size=65_536,
+            seed=222,
+            chat_id=2002,
+            msg_id=21,
+            file_name="secret_media.bin",
+            noforwards=True,
+        )
+        cluster.faults.add_rule(
+            FaultRule(
+                rpc_name="messages.forwardMessages",
+                action="rpc_error",
+                error_code=400,
+                error_message="CHAT_FORWARDS_RESTRICTED",
+                remaining=None,
+            )
+        )
+
+        runner.run(
+            [
+                "forward",
+                "--from",
+                "https://t.me/c/2002/21",
+                "--to",
+                "destchan",
+                "--mode",
+                "direct",
+            ],
+            env=env,
+            check=True,
+        )
+
+        assert not cluster.state.forwarded_messages
+        assert len(cluster.state.sent_media) == 1
+        fid = next(iter(cluster.state.uploaded_parts))
+        assert sha256_bytes(reassemble_uploaded_parts(cluster, fid)) == expected_sha
+
+
+def test_f21_t1_to_router_struct_silent_and_single(
+    runner: TdlRunner, sandbox: Sandbox
+) -> None:
+    """`--to '{ Peer: ..., Thread: ... }' --silent --single` routes to topic and splits albums."""
+    with MultiDcMockCluster() as cluster:
+        cluster.state.channels[2002] = MockChannel(
+            id=2002,
+            access_hash=333344445555,
+            title="Forum Target",
+            username="targetchan",
+            forum=True,
+        )
+        env = bootstrap_authenticated_cluster(runner, cluster)
+        seed_file(
+            cluster,
+            file_id=21004,
+            dc_id=2,
+            size=32_768,
+            seed=223,
+            chat_id=2001,
+            msg_id=11,
+            file_name="g1.bin",
+            grouped_id=9101,
+        )
+        seed_file(
+            cluster,
+            file_id=21005,
+            dc_id=2,
+            size=32_768,
+            seed=224,
+            chat_id=2001,
+            msg_id=12,
+            file_name="g2.bin",
+            grouped_id=9101,
+        )
+
+        runner.run(
+            [
+                "forward",
+                "--from",
+                "https://t.me/c/2001/11",
+                "--from",
+                "https://t.me/c/2001/12",
+                "--to",
+                '{ Peer: "targetchan", Thread: 42 }',
+                "--silent",
+                "--single",
+            ],
+            env=env,
+            check=True,
+        )
+
+        assert len(cluster.state.forwarded_messages) == 2
+
+
+def test_f21_t1_dry_run_and_desc_perform_no_writes(
+    runner: TdlRunner, sandbox: Sandbox
+) -> None:
+    """`forward --dry-run --desc` previews forwarding without mutating cluster messages."""
+    with MultiDcMockCluster() as cluster:
+        cluster.state.channels[2002] = MockChannel(
+            id=2002,
+            access_hash=333344445555,
+            title="Target Channel",
+            username="targetchan",
+        )
+        env = bootstrap_authenticated_cluster(runner, cluster)
+        seed_file(
+            cluster,
+            file_id=21006,
+            dc_id=2,
+            size=32_768,
+            seed=225,
+            chat_id=2001,
+            msg_id=11,
+            file_name="dry1.bin",
+        )
+        seed_file(
+            cluster,
+            file_id=21007,
+            dc_id=2,
+            size=32_768,
+            seed=226,
+            chat_id=2001,
+            msg_id=12,
+            file_name="dry2.bin",
+        )
+
+        runner.run(
+            [
+                "forward",
+                "--from",
+                "https://t.me/c/2001/11",
+                "--from",
+                "https://t.me/c/2001/12",
+                "--to",
+                "targetchan",
+                "--dry-run",
+                "--desc",
+            ],
+            env=env,
+            check=True,
+        )
+
+        assert not cluster.state.forwarded_messages
+        assert not cluster.state.sent_media
+        assert not cluster.state.uploaded_parts

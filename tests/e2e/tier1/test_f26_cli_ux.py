@@ -1,0 +1,160 @@
+from __future__ import annotations
+
+import base64
+
+import pytest
+from harness.mock_mtproto import MultiDcMockCluster
+from helpers_m4 import has_ansi_csi, provision_mock_session, seed_m4_channels
+
+pytestmark = pytest.mark.tier1
+
+
+def test_f26_t1_help_version_and_command_discovery(runner) -> None:
+    root_help = runner.run(["--help"]).assert_ok()
+    assert root_help.stderr == ""
+    help_cmd = runner.run(["help"]).assert_ok()
+    assert help_cmd.stderr == ""
+
+    expected_commands = (
+        "download",
+        "upload",
+        "chat",
+        "forward",
+        "login",
+        "backup",
+        "recover",
+        "migrate",
+        "update",
+        "doctor",
+        "completion",
+        "version",
+    )
+    for out in (root_help.stdout.lower(), help_cmd.stdout.lower()):
+        for cmd in expected_commands:
+            assert cmd in out, f"Expected subcommand {cmd!r} in help output"
+
+    dl_help = runner.run(["help", "download"]).assert_ok()
+    assert dl_help.stderr == ""
+    assert "--url" in dl_help.stdout and ("--dir" in dl_help.stdout or "-d" in dl_help.stdout)
+
+    ver = runner.run(["version"]).assert_ok()
+    assert ver.stderr == ""
+    ver_lower = ver.stdout.lower()
+    assert ver.stdout.strip() != ""
+    assert "version" in ver_lower or "tdl" in ver_lower
+
+
+def test_f26_t1_go_command_and_flag_aliases(runner) -> None:
+    dl_help = runner.run(["dl", "--help"]).assert_ok()
+    assert dl_help.stderr == ""
+    for flag in (
+        "-u",
+        "--url",
+        "-f",
+        "--file",
+        "-d",
+        "--dir",
+        "--template",
+        "--continue",
+        "--restart",
+        "--serve",
+        "--port",
+        "--disable-progress-ps",
+    ):
+        assert flag in dl_help.stdout, f"Expected {flag!r} in `dl --help`"
+
+    up_help = runner.run(["up", "--help"]).assert_ok()
+    assert up_help.stderr == ""
+    for flag in ("-p", "--path", "-c", "--chat", "--topic", "--to", "--group", "--photo", "--rm"):
+        assert flag in up_help.stdout, f"Expected {flag!r} in `up --help`"
+
+    upgrade_help = runner.run(["upgrade", "--help"]).assert_ok()
+    assert upgrade_help.stderr == ""
+    assert "update" in upgrade_help.stdout.lower() or "upgrade" in upgrade_help.stdout.lower()
+
+    login_help = runner.run(["login", "--help"]).assert_ok()
+    assert login_help.stderr == ""
+    for flag in ("-T", "--type"):
+        assert flag in login_help.stdout, f"Expected {flag!r} in `login --help`"
+
+    login_code_help = runner.run(["login", "--code", "--help"]).assert_ok()
+    assert "panicked at" not in login_code_help.stderr
+    assert "login" in login_code_help.stdout.lower()
+
+
+def test_f26_t1_completion_all_supported_shells(runner) -> None:
+    shell_markers = {
+        "bash": ("complete", "_tdl"),
+        "zsh": ("#compdef", "compdef"),
+        "fish": ("complete -c tdl",),
+        "powershell": ("Register-ArgumentCompleter",),
+    }
+    for shell, markers in shell_markers.items():
+        res = runner.run(["completion", shell]).assert_ok()
+        assert res.stderr == ""
+        assert res.stdout.strip() != ""
+        assert "tdl" in res.stdout
+        assert any(m in res.stdout for m in markers), (
+            f"Completion for {shell!r} missing expected markers {markers!r}"
+        )
+
+
+def test_f26_t1_json_and_jsonl_stdout_machine_parseable(runner, sandbox) -> None:
+    with MultiDcMockCluster() as cluster:
+        seed_m4_channels(cluster)
+        provision_mock_session(runner, sandbox, cluster)
+
+        res_json = runner.run(
+            ["chat", "ls", "-o", "json"],
+            env=cluster.dc_map_env(),
+        ).assert_ok()
+        assert not has_ansi_csi(res_json.stdout)
+        chats = res_json.json()
+        assert isinstance(chats, list)
+        assert len(chats) >= 2
+        assert any(
+            item.get("id") == 2001 and "Test Channel 测试频道" in str(item)
+            for item in chats
+            if isinstance(item, dict)
+        )
+
+        res_jsonl = runner.run(
+            ["chat", "ls", "-o", "jsonl"],
+            env=cluster.dc_map_env(),
+        ).assert_ok()
+        assert not has_ansi_csi(res_jsonl.stdout)
+        rows = res_jsonl.jsonl()
+        assert len(rows) >= 2
+        assert all(isinstance(row, dict) and "id" in row for row in rows)
+        assert any(row.get("id") == 2001 for row in rows)
+
+
+def test_f26_t1_doctor_human_and_json_diagnostics(runner, sandbox) -> None:
+    with MultiDcMockCluster() as cluster:
+        keys = provision_mock_session(runner, sandbox, cluster)
+        auth_b64 = base64.b64encode(keys["default"]).decode("ascii")
+        auth_hex = keys["default"].hex()
+
+        res_human = runner.run(["doctor"], env=cluster.dc_map_env()).assert_ok()
+        assert res_human.stdout.strip() != ""
+        assert not has_ansi_csi(res_human.stdout)
+        assert auth_b64 not in res_human.stdout and auth_hex not in res_human.stdout
+
+        res_json = runner.run(["doctor", "--json"], env=cluster.dc_map_env()).assert_ok()
+        assert not has_ansi_csi(res_json.stdout)
+        doc = res_json.json()
+        assert isinstance(doc, dict)
+        assert len(doc) > 0
+        assert auth_b64 not in res_json.stdout and auth_hex not in res_json.stdout
+        assert auth_b64 not in res_json.stderr and auth_hex not in res_json.stderr
+
+
+def test_f26_t1_no_color_and_non_tty_stdout_stderr_separation(runner) -> None:
+    pipe_env = {"NO_COLOR": "1", "TERM": "dumb"}
+    for args in (["--help"], ["version"], ["doctor", "--json"]):
+        res = runner.run(args, input_text="", env=pipe_env).assert_ok()
+        assert not has_ansi_csi(res.stdout), f"Unexpected ANSI CSI in stdout for {args!r}"
+        assert not has_ansi_csi(res.stderr), f"Unexpected ANSI CSI in stderr for {args!r}"
+        if args == ["doctor", "--json"]:
+            parsed = res.json()
+            assert isinstance(parsed, dict)

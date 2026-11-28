@@ -1,0 +1,118 @@
+"""Feature F08 (Tier 2): Namespace validation, unreachable logout, relogin, and concurrency."""
+
+from __future__ import annotations
+
+from pathlib import Path
+from typing import TYPE_CHECKING
+
+import pytest
+from harness.mock_mtproto import MockUser, MultiDcMockCluster
+from helpers_m2 import login_via_code_pty, seed_authenticated_env
+
+if TYPE_CHECKING:
+    from conftest import Sandbox
+    from harness.cli import TdlRunner
+
+pytestmark = pytest.mark.tier2
+
+
+def test_f08_t2_empty_and_path_traversal_namespace_names_rejected(
+    runner: TdlRunner,
+    sandbox: Sandbox,
+) -> None:
+    sentinel = sandbox.workdir / "escape_ns"
+    assert not sentinel.exists()
+
+    for bad_ns in ("", "../escape_ns", "a/b\\c"):
+        res = runner.run(["-n", bad_ns, "account", "ls"], input_text="")
+        assert res.returncode != 0, f"Expected bad namespace {bad_ns!r} to be rejected"
+        assert not sentinel.exists()
+
+
+def test_f08_t2_logout_unauthenticated_namespace_returns_clean_error(
+    runner: TdlRunner,
+    sandbox: Sandbox,
+) -> None:
+    res = runner.run(["-n", "ghost", "logout"], input_text="")
+    assert res.returncode != 0
+    combined = (res.stdout + res.stderr).lower()
+    assert "panicked at" not in combined
+    assert len(combined.strip()) > 0
+
+
+def test_f08_t2_logout_when_server_unreachable_still_clears_or_handles_gracefully(
+    tdl_bin: Path,
+    runner: TdlRunner,
+    sandbox: Sandbox,
+) -> None:
+    with MultiDcMockCluster() as cluster:
+        env = seed_authenticated_env(cluster, sandbox, tdl_bin, ns="offline_ns")
+
+    # Cluster is now stopped; endpoint port is unreachable
+    res = runner.run(
+        ["-n", "offline_ns", "logout"],
+        env=env,
+        timeout=10.0,
+    )
+    assert res.duration_s < 9.5
+    combined = (res.stdout + res.stderr).lower()
+    assert "panicked at" not in combined
+
+    # Subsequent account ls must remain operational (no corrupt DB state)
+    acct_res = runner.run(["account", "ls", "--json"]).assert_ok()
+    assert acct_res.json() is not None
+
+
+def test_f08_t2_namespace_relogin_overwrites_previous_session(
+    tdl_bin: Path,
+    runner: TdlRunner,
+    sandbox: Sandbox,
+) -> None:
+    with MultiDcMockCluster() as cluster:
+        cluster.state.self_user = MockUser(id=1001, username="user1", phone="8613800000011")
+        rc1, out1 = login_via_code_pty(
+            tdl_bin, sandbox, cluster, phone="+8613800000011", ns="reuse"
+        )
+        assert rc1 == 0, out1
+
+        cluster.state.self_user = MockUser(id=2002, username="user2", phone="8613800000022")
+        rc2, out2 = login_via_code_pty(
+            tdl_bin, sandbox, cluster, phone="+8613800000022", ns="reuse"
+        )
+        assert rc2 == 0, out2
+
+        res = runner.run(["account", "ls", "--json"]).assert_ok()
+        parsed = res.json()
+        assert "user2" in res.stdout or "2002" in res.stdout
+        if isinstance(parsed, list):
+            reuse_rows = [
+                row
+                for row in parsed
+                if isinstance(row, dict)
+                and (row.get("namespace") or row.get("ns") or row.get("name")) == "reuse"
+            ]
+            assert len(reuse_rows) == 1
+
+
+def test_f08_t2_concurrent_operations_across_distinct_namespaces(
+    tdl_bin: Path,
+    runner: TdlRunner,
+    sandbox: Sandbox,
+) -> None:
+    with MultiDcMockCluster() as cluster:
+        env = seed_authenticated_env(cluster, sandbox, tdl_bin, ns="ns1")
+        cluster.state.self_user = MockUser(id=2002, username="user_ns2", phone="8613800000002")
+        seed_authenticated_env(
+            cluster, sandbox, tdl_bin, ns="ns2", phone="+8613800000002"
+        )
+
+        p1 = runner.spawn(["-n", "ns1", "chat", "ls", "-o", "json"], env=env)
+        p2 = runner.spawn(["-n", "ns2", "chat", "ls", "-o", "json"], env=env)
+
+        out1, err1 = p1.communicate(timeout=15.0)
+        out2, err2 = p2.communicate(timeout=15.0)
+
+        assert p1.returncode == 0, f"ns1 failed: {err1.decode(errors='replace')}"
+        assert p2.returncode == 0, f"ns2 failed: {err2.decode(errors='replace')}"
+        assert "testchannel" in out1.decode("utf-8", errors="replace")
+        assert "testchannel" in out2.decode("utf-8", errors="replace")

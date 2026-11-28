@@ -1,0 +1,286 @@
+from __future__ import annotations
+
+import re
+import signal
+from pathlib import Path
+
+import pytest
+from harness.mock_mtproto import MultiDcMockCluster
+from harness.pty_driver import PtySession
+from helpers_m4 import (
+    make_clean_pty_env,
+    provision_mock_session,
+    seed_download_files,
+    seed_m4_channels,
+    sgr_mouse_click,
+    sgr_mouse_scroll,
+    wait_for_cluster_rpc,
+)
+
+pytestmark = pytest.mark.tier1
+
+_TUI_READY_RE = re.compile(r"(?i)(transfers|queue|history|chats|network|accounts)")
+
+
+def test_f28_t1_launch_alt_screen_and_clean_quit(
+    runner, tdl_bin: Path, sandbox
+) -> None:
+    with MultiDcMockCluster() as cluster:
+        provision_mock_session(runner, sandbox, cluster)
+        env = make_clean_pty_env(sandbox, cluster.dc_map_env())
+        with PtySession(
+            [str(tdl_bin), "tui"],
+            env=env,
+            cwd=sandbox.workdir,
+            cols=100,
+            rows=30,
+        ) as pty_sess:
+            pty_sess.read_until(_TUI_READY_RE, timeout=10.0, on_screen=True)
+            assert pty_sess.screen.alt_screen_active is True
+            assert pty_sess.screen.cursor_visible is False
+
+            pty_sess.send_key("q")
+            rc = pty_sess.wait(timeout=5.0)
+            assert rc == 0
+            assert pty_sess.screen.exited_alt_screen_cleanly is True
+            assert pty_sess.screen.showed_cursor_cleanly is True
+            assert pty_sess.slave_termios_is_canonical_echo() is True
+
+
+def test_f28_t1_switch_across_all_6_views(
+    runner, tdl_bin: Path, sandbox
+) -> None:
+    out_dir = sandbox.workdir / "tui_views_dl"
+    out_dir.mkdir(parents=True, exist_ok=True)
+    with MultiDcMockCluster() as cluster:
+        seed_m4_channels(cluster)
+        seeded = seed_download_files(
+            cluster,
+            [
+                (11, "history_done.bin", 64 * 1024, 81),
+                (12, "queued_resume.bin", 2 * 1024 * 1024, 82),
+            ],
+        )
+        provision_mock_session(
+            runner, sandbox, cluster, namespaces=("default", "work")
+        )
+        # Seed History with a completed download
+        runner.run(
+            ["dl", "-u", seeded[0].url, "-d", str(out_dir)],
+            env=cluster.dc_map_env(),
+        ).assert_ok()
+
+        # Seed Queue/Transfers with an interrupted resumable download
+        cluster.faults.inject_stall("upload.getFile", stall_seconds=15.0, times=4)
+        proc = runner.spawn(
+            ["dl", "-u", seeded[1].url, "-d", str(out_dir)],
+            env=cluster.dc_map_env(),
+        )
+        wait_for_cluster_rpc(cluster, "upload.getFile", timeout=10.0)
+        runner.kill_and_collect(proc, sig=signal.SIGKILL, timeout=5.0)
+        cluster.faults.clear()
+
+        env = make_clean_pty_env(sandbox, cluster.dc_map_env())
+        with PtySession(
+            [str(tdl_bin), "tui"],
+            env=env,
+            cwd=sandbox.workdir,
+            cols=110,
+            rows=32,
+        ) as pty_sess:
+            pty_sess.read_until(_TUI_READY_RE, timeout=10.0, on_screen=True)
+            assert pty_sess.screen.alt_screen_active is True
+            pty_sess.drain(idle_ms=150.0, max_s=1.0)
+            frames: list[str] = [pty_sess.screen.text()]
+
+            for _ in range(5):
+                pty_sess.send_key("Tab")
+                pty_sess.drain(idle_ms=180.0, max_s=1.2)
+                frames.append(pty_sess.screen.text())
+
+            combined_lower = "\n".join(frames).lower()
+            for view_name in (
+                "transfers",
+                "queue",
+                "history",
+                "chats",
+                "network",
+                "accounts",
+            ):
+                assert view_name in combined_lower, (
+                    f"Expected view {view_name!r} to render during Tab cycling"
+                )
+            assert len(set(frames)) >= 6, (
+                f"Expected 6 distinct view frames, got {len(set(frames))}"
+            )
+
+            pty_sess.send_key("q")
+            rc = pty_sess.wait(timeout=5.0)
+            assert rc == 0
+            assert pty_sess.screen.exited_alt_screen_cleanly is True
+            assert pty_sess.screen.showed_cursor_cleanly is True
+            assert pty_sess.slave_termios_is_canonical_echo() is True
+
+
+def test_f28_t1_vim_and_arrow_key_navigation(
+    runner, tdl_bin: Path, sandbox
+) -> None:
+    with MultiDcMockCluster() as cluster:
+        seed_m4_channels(cluster)
+        seed_download_files(
+            cluster,
+            [
+                (11, "nav_a.bin", 32 * 1024, 91),
+                (12, "nav_b.bin", 32 * 1024, 92),
+                (13, "nav_c.bin", 32 * 1024, 93),
+            ],
+        )
+        provision_mock_session(runner, sandbox, cluster)
+
+        env = make_clean_pty_env(sandbox, cluster.dc_map_env())
+        with PtySession(
+            [str(tdl_bin), "tui"],
+            env=env,
+            cwd=sandbox.workdir,
+            cols=100,
+            rows=30,
+        ) as pty_sess:
+            pty_sess.read_until(_TUI_READY_RE, timeout=10.0, on_screen=True)
+            for key in ("j", "k", "Down", "Up", "l", "h", "Right", "Left", "Enter"):
+                pty_sess.send_key(key)
+                pty_sess.drain(idle_ms=80.0, max_s=0.4)
+
+            assert "panicked at" not in pty_sess.screen.text()
+            assert pty_sess.screen.alt_screen_active is True
+            pty_sess.send_key("q")
+            rc = pty_sess.wait(timeout=5.0)
+            assert rc == 0
+            assert pty_sess.screen.exited_alt_screen_cleanly is True
+            assert pty_sess.slave_termios_is_canonical_echo() is True
+
+
+def test_f28_t1_help_overlay_open_and_dismiss(
+    runner, tdl_bin: Path, sandbox
+) -> None:
+    with MultiDcMockCluster() as cluster:
+        provision_mock_session(runner, sandbox, cluster)
+        env = make_clean_pty_env(sandbox, cluster.dc_map_env())
+        with PtySession(
+            [str(tdl_bin), "tui"],
+            env=env,
+            cwd=sandbox.workdir,
+            cols=100,
+            rows=30,
+        ) as pty_sess:
+            pty_sess.read_until(_TUI_READY_RE, timeout=10.0, on_screen=True)
+            assert pty_sess.screen.alt_screen_active is True
+            pty_sess.drain(idle_ms=150.0, max_s=1.0)
+            before = pty_sess.screen.text()
+
+            pty_sess.send_key("?")
+            pty_sess.read_until(
+                re.compile(r"(?i)(keybindings|toggle or close help|switch views)"),
+                timeout=5.0,
+                on_screen=True,
+            )
+            during_help = pty_sess.screen.text()
+            assert during_help != before
+
+            pty_sess.send_key("Esc")
+            pty_sess.drain(idle_ms=150.0, max_s=1.0)
+            assert pty_sess.screen.alt_screen_active is True
+            pty_sess.send_key("q")
+            rc = pty_sess.wait(timeout=5.0)
+            assert rc == 0
+            assert pty_sess.screen.exited_alt_screen_cleanly is True
+            assert pty_sess.slave_termios_is_canonical_echo() is True
+
+
+def test_f28_t1_mouse_click_and_scroll_support(
+    runner, tdl_bin: Path, sandbox
+) -> None:
+    with MultiDcMockCluster() as cluster:
+        seed_m4_channels(cluster)
+        provision_mock_session(runner, sandbox, cluster)
+        env = make_clean_pty_env(sandbox, cluster.dc_map_env())
+        with PtySession(
+            [str(tdl_bin), "tui"],
+            env=env,
+            cwd=sandbox.workdir,
+            cols=100,
+            rows=30,
+        ) as pty_sess:
+            pty_sess.read_until(_TUI_READY_RE, timeout=10.0, on_screen=True)
+            pty_sess.send(sgr_mouse_click(18, 2))
+            pty_sess.drain(idle_ms=120.0, max_s=0.6)
+            pty_sess.send(sgr_mouse_scroll(20, 10, down=True))
+            pty_sess.drain(idle_ms=120.0, max_s=0.6)
+
+            screen_text = pty_sess.screen.text()
+            assert "[<0;" not in screen_text
+            assert "[<65;" not in screen_text
+            assert pty_sess.screen.alt_screen_active is True
+
+            pty_sess.send_key("q")
+            rc = pty_sess.wait(timeout=5.0)
+            assert rc == 0
+            assert "panicked at" not in pty_sess.raw_output.decode("utf-8", errors="replace")
+            assert pty_sess.screen.exited_alt_screen_cleanly is True
+            assert pty_sess.slave_termios_is_canonical_echo() is True
+
+
+def test_f28_t1_chats_media_browser_lazy_load(
+    runner, tdl_bin: Path, sandbox
+) -> None:
+    with MultiDcMockCluster() as cluster:
+        seed_m4_channels(cluster)
+        seed_download_files(
+            cluster,
+            [
+                (21, "cjk_media_1.bin", 64 * 1024, 95),
+                (22, "cjk_media_2.bin", 64 * 1024, 96),
+            ],
+            chat_id=2002,
+            username="cjkchannel",
+        )
+        provision_mock_session(runner, sandbox, cluster)
+
+        env = make_clean_pty_env(sandbox, cluster.dc_map_env())
+        with PtySession(
+            [str(tdl_bin), "tui"],
+            env=env,
+            cwd=sandbox.workdir,
+            cols=110,
+            rows=32,
+        ) as pty_sess:
+            pty_sess.read_until(_TUI_READY_RE, timeout=10.0, on_screen=True)
+            # Cycle tabs until Chats / Media Browser shows seeded channels
+            found_chats = False
+            for _ in range(6):
+                txt = pty_sess.screen.text()
+                if "Test Channel" in txt or "Forum Topic Channel" in txt or "cjkchannel" in txt:
+                    found_chats = True
+                    break
+                pty_sess.send_key("Tab")
+                pty_sess.drain(idle_ms=200.0, max_s=1.2)
+            assert found_chats, f"Chats view did not render seeded channels:\n{pty_sess.screen.text()}"
+
+            # Navigate to channel 2002 and open its media list lazily
+            for _ in range(5):
+                if "cjk_media_1.bin" in pty_sess.screen.text():
+                    break
+                pty_sess.send_key("Enter")
+                pty_sess.drain(idle_ms=200.0, max_s=1.0)
+                if "cjk_media_1.bin" in pty_sess.screen.text():
+                    break
+                pty_sess.send_key("j")
+                pty_sess.drain(idle_ms=150.0, max_s=0.8)
+
+            assert "cjk_media_1.bin" in pty_sess.screen.text()
+            assert pty_sess.screen.alt_screen_active is True
+
+            pty_sess.send_key("q")
+            rc = pty_sess.wait(timeout=5.0)
+            assert rc == 0
+            assert pty_sess.screen.exited_alt_screen_cleanly is True
+            assert pty_sess.slave_termios_is_canonical_echo() is True

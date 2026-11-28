@@ -1,0 +1,29 @@
+[project]
+name = "tdl-e2e"
+version = "0.1.0"
+description = "Opaque-box E2E test suite for TDL Next"
+requires-python = ">=3.13"
+dependencies = [
+    "pytest>=8.3",
+    "cryptography>=49.0",
+    "aiohttp>=3.14",
+    "zstandard>=0.25",
+]
+
+[tool.pytest.ini_options]
+pythonpath = ["."]
+testpaths = ["harness_selftest", "tier1", "tier2", "tier3", "tier4", "tier5", "live"]
+python_files = ["test_*.py"]
+norecursedirs = [".venv", "__pycache__", ".pytest_cache"]
+markers = [
+    "tier1: Isolated happy-path feature coverage",
+    "tier2: Boundary, corner, security, and fault-injection tests",
+    "tier3: Cross-feature pairwise combinations",
+    "tier4: Real-world application scenarios and Go parity",
+    "tier5: White-box adversarial coverage hardening tests",
+    "live_telegram: Live Telegram tests (Not Run / Blocked unless TDL_LIVE_TESTS=1)",
+    "selftest: Harness self-tests",
+    "feature(id): Feature ID marker (e.g., F04..F28) for targeted filtering",
+    "go_parity: Tests comparing or validating parity against Go baseline (TDL_GO_BIN)",
+]
+addopts = "-ra --strict-markers --import-mode=importlib"

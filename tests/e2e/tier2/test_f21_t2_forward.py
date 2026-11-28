@@ -1,0 +1,245 @@
+from __future__ import annotations
+
+from typing import TYPE_CHECKING
+
+import pytest
+from harness.mock_mtproto import FaultRule, MockChannel, MultiDcMockCluster
+from helpers_cluster import bootstrap_authenticated_cluster, seed_file
+
+if TYPE_CHECKING:
+    from conftest import Sandbox
+    from harness.cli import TdlRunner
+
+pytestmark = pytest.mark.tier2
+
+
+def test_f21_t2_thread_zero_does_not_crash_or_send_invalid_reply_to(
+    runner: TdlRunner, sandbox: Sandbox
+) -> None:
+    """`--to '""'` (Saved Messages, thread=0) omits ReplyToMsgID=0 instead of crashing (Go forwarder.go fix)."""
+    with MultiDcMockCluster() as cluster:
+        env = bootstrap_authenticated_cluster(runner, cluster)
+        seed_file(
+            cluster,
+            file_id=21101,
+            dc_id=2,
+            size=32_768,
+            seed=230,
+            chat_id=2001,
+            msg_id=11,
+            file_name="t0.bin",
+        )
+
+        res_direct = runner.run(
+            ["forward", "--from", "https://t.me/c/2001/11", "--to", '""', "--mode", "direct"],
+            env=env,
+            check=True,
+        )
+        assert "panicked at" not in res_direct.stderr
+        assert len(cluster.state.forwarded_messages) == 1
+
+        res_clone = runner.run(
+            ["forward", "--from", "https://t.me/c/2001/11", "--to", '""', "--mode", "clone"],
+            env=env,
+            check=True,
+        )
+        assert "panicked at" not in res_clone.stderr
+        assert len(cluster.state.sent_media) == 1
+
+
+def test_f21_t2_clone_failure_exits_nonzero(runner: TdlRunner, sandbox: Sandbox) -> None:
+    """CHAT_WRITE_FORBIDDEN during `forward --mode clone` exits non-zero (fixing swallowed Go error)."""
+    with MultiDcMockCluster() as cluster:
+        cluster.state.channels[2002] = MockChannel(
+            id=2002,
+            access_hash=333344445555,
+            title="Target Channel",
+            username="targetchan",
+        )
+        env = bootstrap_authenticated_cluster(runner, cluster)
+        seed_file(
+            cluster,
+            file_id=21102,
+            dc_id=2,
+            size=65_536,
+            seed=231,
+            chat_id=2001,
+            msg_id=11,
+            file_name="fail_clone.bin",
+        )
+        cluster.faults.add_rule(
+            FaultRule(
+                rpc_name="messages.sendMedia",
+                action="rpc_error",
+                error_code=403,
+                error_message="CHAT_WRITE_FORBIDDEN",
+                remaining=None,
+            )
+        )
+
+        res = runner.run(
+            [
+                "forward",
+                "--from",
+                "https://t.me/c/2001/11",
+                "--to",
+                "targetchan",
+                "--mode",
+                "clone",
+            ],
+            env=env,
+        )
+        assert res.returncode != 0
+
+
+def test_f21_t2_private_c_url_and_comment_link_parsing(
+    runner: TdlRunner, sandbox: Sandbox
+) -> None:
+    """Private `/c/<id>/<msg>` links resolve channel `<id>` (and `?comment=` never resolves username 'c')."""
+    with MultiDcMockCluster() as cluster:
+        cluster.state.channels[2002] = MockChannel(
+            id=2002,
+            access_hash=333344445555,
+            title="Target Channel",
+            username="targetchan",
+        )
+        env = bootstrap_authenticated_cluster(runner, cluster)
+        seed_file(
+            cluster,
+            file_id=21103,
+            dc_id=2,
+            size=32_768,
+            seed=232,
+            chat_id=2001,
+            msg_id=11,
+            file_name="priv.bin",
+        )
+        seed_file(
+            cluster,
+            file_id=21104,
+            dc_id=2,
+            size=32_768,
+            seed=233,
+            chat_id=2001,
+            msg_id=12,
+            file_name="comment.bin",
+            reply_to_msg_id=11,
+        )
+
+        # Standard private /c/2001/11 forwards cleanly.
+        runner.run(
+            ["forward", "--from", "https://t.me/c/2001/11", "--to", "targetchan"],
+            env=env,
+            check=True,
+        )
+        assert len(cluster.state.forwarded_messages) == 1
+
+        # Private /c/2001/11?comment=12 must NOT trigger Go tutil.go:44 bug ("c" as username).
+        res_comment = runner.run(
+            ["forward", "--from", "https://t.me/c/2001/11?comment=12", "--to", "targetchan"],
+            env=env,
+        )
+        assert "USERNAME_NOT_OCCUPIED" not in res_comment.stderr
+        assert "panicked at" not in res_comment.stderr
+
+
+def test_f21_t2_invalid_mode_edit_expr_and_bad_to_router_rejected(
+    runner: TdlRunner, sandbox: Sandbox
+) -> None:
+    """Invalid --mode, invalid --edit expr, and non-string/struct --to reject before sending."""
+    with MultiDcMockCluster() as cluster:
+        env = bootstrap_authenticated_cluster(runner, cluster)
+        seed_file(
+            cluster,
+            file_id=21105,
+            dc_id=2,
+            size=32_768,
+            seed=234,
+            chat_id=2001,
+            msg_id=11,
+            file_name="bad_opts.bin",
+        )
+
+        bad_invocations = (
+            ["forward", "--from", "https://t.me/c/2001/11", "--mode", "bogus_mode"],
+            ["forward", "--from", "https://t.me/c/2001/11", "--edit", "unclosed("],
+            ["forward", "--from", "https://t.me/c/2001/11", "--to", "12345"],
+        )
+        for args in bad_invocations:
+            res = runner.run(args, env=env)
+            assert res.returncode != 0, f"Expected failure for invalid forward args: {args!r}"
+            assert "panicked at" not in res.stderr
+
+        assert not cluster.state.forwarded_messages
+        assert not cluster.state.sent_media
+
+
+def test_f21_t2_flood_wait_retry_and_no_temp_file_leak_on_clone_error(
+    runner: TdlRunner, sandbox: Sandbox
+) -> None:
+    """FLOOD_WAIT retries cleanly, and clone failure leaves zero leaked temp files in TMPDIR/workdir."""
+    tmp_probe = sandbox.workdir / "isolated_tmpdir"
+    tmp_probe.mkdir(parents=True, exist_ok=True)
+
+    with MultiDcMockCluster() as cluster:
+        cluster.state.channels[2002] = MockChannel(
+            id=2002,
+            access_hash=333344445555,
+            title="Target Channel",
+            username="targetchan",
+        )
+        env = bootstrap_authenticated_cluster(runner, cluster)
+        env["TMPDIR"] = str(tmp_probe)
+        seed_file(
+            cluster,
+            file_id=21106,
+            dc_id=2,
+            size=65_536,
+            seed=235,
+            chat_id=2001,
+            msg_id=11,
+            file_name="fw_fwd.bin",
+        )
+
+        # 1. FLOOD_WAIT_1 on forwardMessages recovers cleanly.
+        cluster.faults.inject_flood_wait("messages.forwardMessages", seconds=1, times=1)
+        runner.run(
+            ["forward", "--from", "https://t.me/c/2001/11", "--to", "targetchan"],
+            env=env,
+            timeout=20.0,
+            check=True,
+        )
+        assert any("FLOOD_WAIT_1" in item for item in cluster.faults.triggered_history)
+        assert len(cluster.state.forwarded_messages) == 1
+
+        # 2. Clone error must leave zero leaked temp files in TMPDIR or sandbox.workdir.
+        cluster.faults.clear()
+        cluster.faults.add_rule(
+            FaultRule(
+                rpc_name="messages.sendMedia",
+                action="rpc_error",
+                error_code=403,
+                error_message="CHAT_WRITE_FORBIDDEN",
+                remaining=None,
+            )
+        )
+        res_err = runner.run(
+            [
+                "forward",
+                "--from",
+                "https://t.me/c/2001/11",
+                "--to",
+                "targetchan",
+                "--mode",
+                "clone",
+            ],
+            env=env,
+        )
+        assert res_err.returncode != 0
+        assert list(tmp_probe.iterdir()) == []
+        leaked_parts = [
+            p
+            for p in sandbox.workdir.rglob("*")
+            if p.is_file() and (p.name.startswith("tdl_") or p.name.endswith((".part", ".tmp")))
+        ]
+        assert leaked_parts == []
