@@ -32,10 +32,18 @@ jobs:
         uses: Swatinem/rust-cache@v2
 
       - name: Check formatting
-        run: cargo fmt --all -- --check
+        run: |
+          cargo fmt --all -- --check
+          cargo fmt --manifest-path benches/rust_baseline/Cargo.toml -- --check
 
       - name: Run clippy
-        run: cargo clippy --workspace --all-targets -- -D warnings
+        run: |
+          cargo clippy --workspace --all-targets -- -D warnings
+          cargo clippy -p tdl-cli --no-default-features --all-targets -- -D warnings
+          cargo clippy -p tdl-cli --no-default-features --features tui --all-targets -- -D warnings
+          cargo clippy -p tdl-cli --no-default-features --features serve --all-targets -- -D warnings
+          cargo clippy -p tdl-cli --all-features --all-targets -- -D warnings
+          cargo clippy --manifest-path benches/rust_baseline/Cargo.toml --locked --target-dir target --all-targets -- -D warnings
 
       - name: Check licenses and advisories (cargo-deny)
         uses: EmbarkStudios/cargo-deny-action@v2
@@ -86,7 +94,12 @@ jobs:
         uses: Swatinem/rust-cache@v2
 
       - name: Run workspace tests
-        run: cargo test --workspace --locked
+        run: |
+          cargo test --workspace --locked
+          cargo test -p tdl-cli --no-default-features --locked
+          cargo test -p tdl-cli --no-default-features --features tui --locked
+          cargo test -p tdl-cli --no-default-features --features serve --locked
+          cargo test -p tdl-cli --all-features --locked
 
   cross-check:
     name: Cross-Check (${{ matrix.target }})
@@ -155,8 +168,8 @@ jobs:
         with:
           python-version: "3.13"
 
-      - name: Build tdl binary
-        run: cargo build --locked --bin tdl
+      - name: Build tdl and tdl-mock-dc binaries
+        run: cargo build --locked --bin tdl --bin tdl-mock-dc
 
       - name: Run E2E harness selftests
         run: ./tests/e2e/run_e2e.sh -m selftest -v
