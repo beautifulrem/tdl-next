@@ -1,8 +1,6 @@
 use std::path::Path;
 
-use tdl_core::{
-    ChunkAlign, ChunkBitmap, ChunkSpec, ONE_MIB, validate_download_chunk,
-};
+use tdl_core::{ChunkAlign, ChunkBitmap, ChunkSpec, ONE_MIB, validate_download_chunk};
 use tdl_protocol::{FileLocation, MAX_DOWNLOAD_CHUNK_SIZE, MediaSummary};
 
 use crate::error::EngineError;

@@ -132,7 +132,8 @@ pub(crate) async fn submit_download(
     };
     let compiled_template = TemplateRenderer::compile(&template_str)?;
 
-    let dialog_specs = collect_download_sources(engine, &opts.sources, &cancel).await?;
+    let (dialog_specs, initial_failed) =
+        collect_download_sources(engine, &opts.sources, true, &cancel).await?;
     if dialog_specs.is_empty() {
         return Err(EngineError::InvalidInput(
             "you must specify at least one message".to_string(),
@@ -153,6 +154,7 @@ pub(crate) async fn submit_download(
         &exclude_exts,
         &compiled_template,
         dialog_specs,
+        initial_failed,
         takeout_lease.clone(),
         &cancel,
     )
@@ -177,6 +179,7 @@ async fn execute_download_plan(
     exclude_exts: &[String],
     compiled_template: &CompiledTemplate,
     dialog_specs: Vec<DialogSourceSpec>,
+    initial_failed: Vec<(String, String)>,
     takeout_lease: Option<Arc<TakeoutLease>>,
     cancel: &CancelToken,
 ) -> Result<DownloadSummary, EngineError> {
@@ -189,7 +192,10 @@ async fn execute_download_plan(
         det_id: TransferId,
     }
 
-    let mut summary = DownloadSummary::default();
+    let mut summary = DownloadSummary {
+        failed: initial_failed,
+        ..DownloadSummary::default()
+    };
     let mut seen_messages: HashSet<(PeerIdKind, i64, i32)> = HashSet::new();
     let mut candidates: Vec<CandidateItem> = Vec::new();
     let mut planned: Vec<PlannedItem> = Vec::new();
@@ -556,7 +562,7 @@ pub(crate) async fn prepare_serve_session(
         ));
     }
 
-    let dialog_specs = collect_download_sources(engine, sources, cancel).await?;
+    let (dialog_specs, _) = collect_download_sources(engine, sources, false, cancel).await?;
     if dialog_specs.is_empty() {
         return Err(EngineError::InvalidInput(
             "you must specify at least one message for serve".to_string(),

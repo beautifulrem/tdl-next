@@ -20,45 +20,9 @@ use tdl_testkit::{MockChannelSpec, MockMessageSpec, MockTelegramCluster, MockUse
 use tempfile::tempdir;
 use tokio::task::JoinSet;
 
-async fn setup_engine(
-    cluster: &MockTelegramCluster,
-    mut app: AppConfig,
-) -> (tempfile::TempDir, EngineHandle, Arc<GrammersBackend>) {
-    let tmp = tempdir().expect("tempdir");
-    let data_dir = tmp.path().join("state");
-    app.data_dir = data_dir.clone();
-    let storage = StorageHandle::open(StorageOptions::in_data_dir(&data_dir))
-        .await
-        .expect("open storage");
-    let secrets =
-        SecretStore::open(&data_dir, SecretBackendMode::EncryptedFileOnly).expect("open secrets");
+mod common;
 
-    let backend = Arc::new(
-        GrammersBackend::connect(
-            cluster.build_client_session(),
-            BackendConfig {
-                max_lanes_per_dc: app.pool_size,
-                ..BackendConfig::default()
-            },
-        )
-        .await
-        .expect("connect backend"),
-    );
-
-    let mut cfg = EngineConfig::from_app_config(app).expect("engine config");
-    cfg.disk.progress_emit_interval = Duration::ZERO;
-    let engine = EngineHandle::open(
-        cfg,
-        storage,
-        secrets,
-        Arc::clone(&backend) as Arc<dyn MtprotoBackend>,
-        Arc::clone(&backend) as Arc<dyn tdl_protocol::MediaPool>,
-    )
-    .await
-    .expect("open engine");
-
-    (tmp, engine, backend)
-}
+use common::setup_engine;
 
 #[tokio::test]
 async fn bounded_concurrency_pool_limits_and_app_config_hints() {

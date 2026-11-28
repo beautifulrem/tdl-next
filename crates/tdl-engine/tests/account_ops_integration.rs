@@ -15,7 +15,7 @@ use tdl_engine::{
     UpdateOptions, UpdatePublicKey, extract_binary_from_zip, format_accounts_json,
     format_accounts_jsonl, format_accounts_table, format_doctor_json, format_doctor_table,
 };
-use tdl_protocol::{BackendConfig, GrammersBackend, MediaPool, MtprotoBackend, TdlSession};
+use tdl_protocol::{BackendConfig, GrammersBackend, MediaPool, MtprotoBackend};
 use tdl_storage::{NamespaceRecord, SecretBackendMode, SecretStore, StorageHandle, StorageOptions};
 use tdl_testkit::{
     MockHttpsProxy, MockNtpServer, MockSocks5Proxy, MockTelegramCluster, MockUpdateServer,
@@ -25,48 +25,9 @@ use zeroize::Zeroizing;
 use zip::CompressionMethod;
 use zip::write::{SimpleFileOptions, ZipWriter};
 
-async fn setup_engine_with_session(
-    session: Arc<TdlSession>,
-    cluster: &MockTelegramCluster,
-    app: AppConfig,
-) -> (tempfile::TempDir, EngineHandle, Arc<GrammersBackend>) {
-    let tmp = tempdir().expect("tempdir");
-    let data_dir = tmp.path().join("state");
-    let mut app_cfg = app;
-    app_cfg.data_dir = data_dir.clone();
+mod common;
 
-    let storage = StorageHandle::open(StorageOptions::in_data_dir(&data_dir))
-        .await
-        .expect("open storage");
-    let secrets =
-        SecretStore::open(&data_dir, SecretBackendMode::EncryptedFileOnly).expect("open secrets");
-
-    let cfg = EngineConfig::from_app_config(app_cfg).expect("engine cfg");
-    let backend_cfg = BackendConfig {
-        endpoint_override: Some((1, cluster.dc1_primary.addr)),
-        test_dc_pubkey_pem: Some(cluster.dc_public_key_pem().to_string()),
-        test_cdn_pubkey_pem: Some(cluster.cdn_public_key_pem().to_string()),
-        ..cfg.to_backend_config()
-    };
-
-    let backend = Arc::new(
-        GrammersBackend::connect(session, backend_cfg)
-            .await
-            .expect("connect backend"),
-    );
-
-    let engine = EngineHandle::open(
-        cfg,
-        storage,
-        secrets,
-        Arc::clone(&backend) as Arc<dyn MtprotoBackend>,
-        Arc::clone(&backend) as Arc<dyn MediaPool>,
-    )
-    .await
-    .expect("open engine");
-
-    (tmp, engine, backend)
-}
+use common::setup_engine_with_session;
 
 fn wrap_inner_le_padded(payload: &[u8]) -> Vec<u8> {
     let total = 4 + payload.len();

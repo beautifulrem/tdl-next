@@ -1,55 +1,15 @@
+mod common;
+
 use std::sync::Arc;
 use std::time::Duration;
 
+use common::setup_engine;
 use sha2::{Digest as _, Sha256};
 use tdl_core::{AppConfig, MediaDescriptor, OriginRef, PeerIdKind, PeerRefData};
-use tdl_engine::{EngineConfig, EngineError, EngineHandle, ServeMediaEntry};
-use tdl_protocol::{BackendConfig, FileLocation, GrammersBackend, MtprotoBackend};
-use tdl_storage::{SecretBackendMode, SecretStore, StorageHandle, StorageOptions};
+use tdl_engine::{EngineError, ServeMediaEntry};
+use tdl_protocol::FileLocation;
 use tdl_testkit::{MockChannelSpec, MockMessageSpec, MockTelegramCluster};
-use tempfile::tempdir;
 use tokio::task::JoinSet;
-
-async fn setup_engine(
-    cluster: &MockTelegramCluster,
-    app: AppConfig,
-) -> (tempfile::TempDir, EngineHandle, Arc<GrammersBackend>) {
-    let tmp = tempdir().expect("tempdir");
-    let data_dir = tmp.path().join("state");
-    let mut app_cfg = app;
-    app_cfg.data_dir = data_dir.clone();
-    let storage = StorageHandle::open(StorageOptions::in_data_dir(&data_dir))
-        .await
-        .expect("open storage");
-    let secrets =
-        SecretStore::open(&data_dir, SecretBackendMode::EncryptedFileOnly).expect("open secrets");
-
-    let backend = Arc::new(
-        GrammersBackend::connect(
-            cluster.build_client_session(),
-            BackendConfig {
-                max_lanes_per_dc: app_cfg.pool_size,
-                ..BackendConfig::default()
-            },
-        )
-        .await
-        .expect("connect backend"),
-    );
-
-    let mut cfg = EngineConfig::from_app_config(app_cfg).expect("engine config");
-    cfg.disk.progress_emit_interval = Duration::ZERO;
-    let engine = EngineHandle::open(
-        cfg,
-        storage,
-        secrets,
-        Arc::clone(&backend) as Arc<dyn MtprotoBackend>,
-        Arc::clone(&backend) as Arc<dyn tdl_protocol::MediaPool>,
-    )
-    .await
-    .expect("open engine");
-
-    (tmp, engine, backend)
-}
 
 #[tokio::test]
 async fn serve_reader_non_4kib_hash_coverage_partial_falls_back_to_master_dc() {

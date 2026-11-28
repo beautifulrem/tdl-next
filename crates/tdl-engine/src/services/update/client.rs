@@ -12,9 +12,7 @@ use tdl_protocol::ProxyConfig;
 use url::Url;
 
 use super::verify::encode_hex_lower;
-use super::{
-    DEFAULT_UPDATE_BASE_URL, MAX_RELEASE_JSON_BYTES, UPDATE_REPO_NAME, UPDATE_REPO_OWNER,
-};
+use super::{DEFAULT_UPDATE_BASE_URL, MAX_RELEASE_JSON_BYTES, UPDATE_REPO_NAME, UPDATE_REPO_OWNER};
 use crate::cancel::CancelToken;
 use crate::engine::EngineHandle;
 use crate::error::EngineError;

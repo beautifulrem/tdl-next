@@ -12,7 +12,6 @@ use tdl_protocol::{
     MAX_UPLOAD_PART_SIZE, MediaLanePurpose, ProtocolError, UploadedFileDescriptor,
     should_use_big_file,
 };
-use tdl_storage::TransferHistoryEntry;
 use tokio::sync::Mutex;
 use tokio::task::JoinSet;
 
@@ -336,21 +335,6 @@ impl TransferKernel {
             reason: None,
             at_ms: completed_at,
         });
-        let _ = self
-            .storage
-            .record_history(TransferHistoryEntry {
-                id: 0,
-                task_id,
-                namespace: req.namespace,
-                kind: TransferKind::Upload,
-                final_state: TransferState::Completed,
-                destination: Some(req.source_path),
-                total_bytes: total_size,
-                duration_ms: upload_shared.started_at.elapsed().as_millis() as i64,
-                completed_at_ms: completed_at,
-                error_summary: None,
-            })
-            .await;
 
         Ok(UploadedFileHandle {
             task_id,

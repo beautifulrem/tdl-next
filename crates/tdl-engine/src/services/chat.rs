@@ -320,12 +320,11 @@ pub(crate) async fn export_chat(
         .await?
         .is_some_and(|s| s.is_broadcast);
         if is_broadcast {
-            let linked =
-                retry_on_flood(engine, cancel, || engine.backend().get_linked_chat(&peer))
-                    .await?
-                    .ok_or_else(|| {
-                        EngineError::NotFound("channel has no linked discussion group".to_string())
-                    })?;
+            let linked = retry_on_flood(engine, cancel, || engine.backend().get_linked_chat(&peer))
+                .await?
+                .ok_or_else(|| {
+                    EngineError::NotFound("channel has no linked discussion group".to_string())
+                })?;
             json_chat_id = linked.id;
         }
     }
