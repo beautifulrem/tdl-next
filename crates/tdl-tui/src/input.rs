@@ -131,7 +131,13 @@ impl TuiApp {
                 });
                 None
             }
-            KeyCode::Char('R') => Some(UiCommand::RefreshAll),
+            KeyCode::Char('R') => {
+                if self.active_view == TuiView::Network {
+                    Some(UiCommand::RefreshNetworkDiagnostics)
+                } else {
+                    Some(UiCommand::RefreshAll)
+                }
+            }
             KeyCode::Char('p') => self.selected_task_id().map(UiCommand::PauseTask),
             KeyCode::Char('r') => self.selected_task_id().map(UiCommand::ResumeTask),
             KeyCode::Char('x') => self.selected_task_id().map(UiCommand::CancelTask),

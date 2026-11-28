@@ -179,6 +179,7 @@ pub enum UiCommand {
         peer_title: String,
         message: Box<MessageSummary>,
     },
+    RefreshNetworkMetrics,
     RefreshNetworkDiagnostics,
     SwitchNamespace(Namespace),
     LoginCodeStart {
@@ -228,6 +229,7 @@ impl fmt::Debug for UiCommand {
                 .field("peer_title", peer_title)
                 .field("message", message)
                 .finish(),
+            Self::RefreshNetworkMetrics => f.write_str("RefreshNetworkMetrics"),
             Self::RefreshNetworkDiagnostics => f.write_str("RefreshNetworkDiagnostics"),
             Self::SwitchNamespace(ns) => f.debug_tuple("SwitchNamespace").field(ns).finish(),
             Self::LoginCodeStart { phone } => f
@@ -288,6 +290,10 @@ pub enum WorkerUpdate {
         topics: Vec<ForumTopicSummary>,
         messages: Vec<MessageSummary>,
         error: Option<String>,
+    },
+    NetworkMetricsLoaded {
+        pool: DcPoolTelemetry,
+        ntp_offset_ms: Option<i64>,
     },
     NetworkDiagnosticsLoaded {
         pool: DcPoolTelemetry,
@@ -436,9 +442,7 @@ impl TuiApp {
                 self.dialogs_loading = true;
                 Some(UiCommand::LoadDialogs)
             }
-            TuiView::Network if self.doctor_report.is_none() => {
-                Some(UiCommand::RefreshNetworkDiagnostics)
-            }
+            TuiView::Network => Some(UiCommand::RefreshNetworkDiagnostics),
             TuiView::Accounts => Some(UiCommand::RefreshAll),
             _ => None,
         }
@@ -488,6 +492,7 @@ impl TuiApp {
 
     /// Applies an [`EngineEvent`] directly (useful in `TestBackend` tests and worker updates).
     pub fn apply_engine_event(&mut self, event: EngineEvent) {
+        let mut needs_clamp = false;
         match event {
             EngineEvent::TaskAdded {
                 task_id,
@@ -525,13 +530,19 @@ impl TuiApp {
                     task.state = to;
                     task.updated_at_ms = at_ms;
                 }
+                needs_clamp = true;
             }
             EngineEvent::TransferProgress(snap) => {
+                let state_changed = self
+                    .live_snapshots
+                    .get(&snap.task_id)
+                    .is_none_or(|prev| prev.state.is_active() != snap.state.is_active());
                 if let Some(task) = self.persisted_tasks.get_mut(&snap.task_id) {
                     task.state = snap.state;
                     task.updated_at_ms = snap.updated_at_ms;
                 }
                 self.live_snapshots.insert(snap.task_id, snap);
+                needs_clamp = state_changed;
             }
             EngineEvent::RateLimitWait {
                 task_id,
@@ -557,6 +568,7 @@ impl TuiApp {
             }
             EngineEvent::DcPoolMetrics(pool) => {
                 self.pool_telemetry = pool;
+                needs_clamp = self.active_view == TuiView::Network;
             }
             EngineEvent::LogNotice { message, .. } => {
                 self.status = Some(StatusBanner {
@@ -571,13 +583,19 @@ impl TuiApp {
                 });
             }
         }
-        self.clamp_selections();
+        if needs_clamp {
+            self.clamp_selections();
+        }
     }
 
     /// Applies an asynchronous [`WorkerUpdate`] to the UI state.
     pub fn apply_worker_update(&mut self, upd: WorkerUpdate) {
+        if let WorkerUpdate::EngineEvent(ev) = upd {
+            self.apply_engine_event(*ev);
+            return;
+        }
         match upd {
-            WorkerUpdate::EngineEvent(ev) => self.apply_engine_event(*ev),
+            WorkerUpdate::EngineEvent(_) => unreachable!(),
             WorkerUpdate::EngineSnapshot(snap) => {
                 for t in snap.tasks {
                     self.live_snapshots.insert(t.task_id, t);
@@ -667,6 +685,13 @@ impl TuiApp {
                     entry.messages = messages;
                     entry.error = error;
                 }
+            }
+            WorkerUpdate::NetworkMetricsLoaded {
+                pool,
+                ntp_offset_ms,
+            } => {
+                self.pool_telemetry = pool;
+                self.ntp_offset_ms = ntp_offset_ms;
             }
             WorkerUpdate::NetworkDiagnosticsLoaded {
                 pool,
@@ -1019,46 +1044,149 @@ impl TuiApp {
     }
 
     pub(crate) fn clamp_selections(&mut self) {
-        let active_len = self.filtered_active_transfers().len();
+        let q = self.filter_query.trim().to_ascii_lowercase();
+
+        let active_len = self.active_transfer_count(&q);
         self.transfers_selected = clamp_index(self.transfers_selected, active_len);
 
-        let queue_len = self.filtered_queue_tasks().len();
+        let queue_len = self.queue_task_count(&q);
         self.queue_selected = clamp_index(self.queue_selected, queue_len);
 
-        let history_len = self.filtered_history().len();
+        let history_len = self.history_count(&q);
         self.history_selected = clamp_index(self.history_selected, history_len);
 
-        let dialogs_len = self.filtered_dialogs().len();
+        let dialogs_len = self.dialog_count(&q);
         self.chats_selected = clamp_index(self.chats_selected, dialogs_len);
 
-        let media_len = self
-            .filtered_dialogs()
-            .get(self.chats_selected)
-            .map_or(0, |d| d.media_messages().len());
+        let media_len = self.selected_dialog_media_count(&q);
         self.media_selected = clamp_index(self.media_selected, media_len);
 
         let net_len = self.network_line_count();
         self.network_selected = clamp_index(self.network_selected, net_len);
 
-        let acc_len = self.filtered_accounts().len();
+        let acc_len = self.account_count(&q);
         self.accounts_selected = clamp_index(self.accounts_selected, acc_len);
     }
 
     fn current_list_len(&self) -> usize {
+        let q = self.filter_query.trim().to_ascii_lowercase();
         match self.active_view {
-            TuiView::Transfers => self.filtered_active_transfers().len(),
-            TuiView::Queue => self.filtered_queue_tasks().len(),
-            TuiView::History => self.filtered_history().len(),
+            TuiView::Transfers => self.active_transfer_count(&q),
+            TuiView::Queue => self.queue_task_count(&q),
+            TuiView::History => self.history_count(&q),
             TuiView::Chats => match self.chats_focus {
-                ChatsPaneFocus::ChatsList => self.filtered_dialogs().len(),
-                ChatsPaneFocus::MediaList => self
-                    .filtered_dialogs()
-                    .get(self.chats_selected)
-                    .map_or(0, |d| d.media_messages().len()),
+                ChatsPaneFocus::ChatsList => self.dialog_count(&q),
+                ChatsPaneFocus::MediaList => self.selected_dialog_media_count(&q),
             },
             TuiView::Network => self.network_line_count(),
-            TuiView::Accounts => self.filtered_accounts().len(),
+            TuiView::Accounts => self.account_count(&q),
         }
+    }
+
+    fn active_transfer_count(&self, q_lower: &str) -> usize {
+        let from_live = self
+            .live_snapshots
+            .iter()
+            .filter(|(id, snap)| {
+                snap.namespace == self.active_namespace
+                    && snap.state.is_active()
+                    && self.task_matches_filter(q_lower, **id, snap.state)
+            })
+            .count();
+        let from_persisted = self
+            .persisted_tasks
+            .iter()
+            .filter(|(id, task)| {
+                !self.live_snapshots.contains_key(id)
+                    && task.namespace == self.active_namespace
+                    && task.state.is_active()
+                    && self.task_matches_filter(q_lower, **id, task.state)
+            })
+            .count();
+        from_live + from_persisted
+    }
+
+    fn queue_task_count(&self, q_lower: &str) -> usize {
+        self.persisted_tasks
+            .values()
+            .filter(|t| {
+                t.namespace == self.active_namespace
+                    && t.state != TransferState::Completed
+                    && (q_lower.is_empty()
+                        || contains_ascii_ci(&task_name(t), q_lower)
+                        || contains_ascii_ci(state_label(t.state), q_lower)
+                        || contains_ascii_ci(&t.id.to_string(), q_lower))
+            })
+            .count()
+    }
+
+    fn history_count(&self, q_lower: &str) -> usize {
+        if q_lower.is_empty() {
+            return self.history.len();
+        }
+        self.history
+            .iter()
+            .filter(|h| {
+                let dest_match = h
+                    .destination
+                    .as_ref()
+                    .is_some_and(|p| contains_ascii_ci(&p.display().to_string(), q_lower));
+                let state_match = contains_ascii_ci(state_label(h.final_state), q_lower);
+                let err_match = h
+                    .error_summary
+                    .as_deref()
+                    .is_some_and(|e| contains_ascii_ci(e, q_lower));
+                dest_match || state_match || err_match
+            })
+            .count()
+    }
+
+    fn dialog_count(&self, q_lower: &str) -> usize {
+        if q_lower.is_empty() {
+            return self.dialogs.len();
+        }
+        self.dialogs
+            .iter()
+            .filter(|d| dialog_matches_query(d, q_lower))
+            .count()
+    }
+
+    fn selected_dialog_media_count(&self, q_lower: &str) -> usize {
+        let entry = if q_lower.is_empty() {
+            self.dialogs.get(self.chats_selected)
+        } else {
+            self.dialogs
+                .iter()
+                .filter(|d| dialog_matches_query(d, q_lower))
+                .nth(self.chats_selected)
+        };
+        entry.map_or(0, |d| {
+            d.messages.iter().filter(|m| m.media.is_some()).count()
+        })
+    }
+
+    fn account_count(&self, q_lower: &str) -> usize {
+        if q_lower.is_empty() {
+            return self.accounts.len();
+        }
+        self.accounts
+            .iter()
+            .filter(|a| {
+                contains_ascii_ci(a.namespace.as_str(), q_lower)
+                    || a.username
+                        .as_deref()
+                        .is_some_and(|u| contains_ascii_ci(u, q_lower))
+            })
+            .count()
+    }
+
+    fn task_matches_filter(&self, q_lower: &str, id: TransferId, state: TransferState) -> bool {
+        if q_lower.is_empty() {
+            return true;
+        }
+        contains_ascii_ci(&self.task_display_name(id), q_lower)
+            || contains_ascii_ci(state_label(state), q_lower)
+            || contains_ascii_ci(&id.to_string(), q_lower)
     }
 
     fn current_selection_mut(&mut self) -> &mut usize {
@@ -1078,6 +1206,39 @@ impl TuiApp {
 
 fn clamp_index(idx: usize, len: usize) -> usize {
     if len == 0 { 0 } else { idx.min(len - 1) }
+}
+
+const fn state_label(state: TransferState) -> &'static str {
+    match state {
+        TransferState::Queued => "queued",
+        TransferState::Resolving => "resolving",
+        TransferState::Running => "running",
+        TransferState::Paused => "paused",
+        TransferState::WaitingRateLimit => "waiting_rate_limit",
+        TransferState::Completed => "completed",
+        TransferState::Failed => "failed",
+        TransferState::Canceled => "canceled",
+    }
+}
+
+fn dialog_matches_query(d: &ChatEntry, q_lower: &str) -> bool {
+    contains_ascii_ci(&d.dialog.title, q_lower)
+        || d.dialog
+            .username
+            .as_deref()
+            .is_some_and(|u| contains_ascii_ci(u, q_lower))
+}
+
+fn contains_ascii_ci(haystack: &str, needle_lower: &str) -> bool {
+    if needle_lower.is_empty() {
+        return true;
+    }
+    let nb = needle_lower.as_bytes();
+    let hb = haystack.as_bytes();
+    if nb.len() > hb.len() {
+        return false;
+    }
+    hb.windows(nb.len()).any(|win| win.eq_ignore_ascii_case(nb))
 }
 
 /// Derives a safe display name for a [`TransferTask`].

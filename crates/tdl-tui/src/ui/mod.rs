@@ -16,6 +16,7 @@ use crate::text::{display_width, sanitize_single_line, truncate_to_width};
 
 /// Pure synchronous frame renderer for [`TuiApp`].
 pub fn render(frame: &mut Frame<'_>, app: &mut TuiApp) {
+    app.clamp_selections();
     let area = frame.area();
     app.terminal_size = (area.width, area.height);
     app.hitboxes = RenderHitboxes::default();

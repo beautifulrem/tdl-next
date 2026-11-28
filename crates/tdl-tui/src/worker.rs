@@ -438,6 +438,13 @@ async fn run_worker_loop(
                             refresh_tasks_and_history(&eng, &st, &ns, limit, &tx).await;
                         });
                     }
+                    UiCommand::RefreshNetworkMetrics => {
+                        let eng = Arc::clone(&engine);
+                        let tx = update_tx.clone();
+                        bg_tasks.spawn(async move {
+                            refresh_network_metrics(&eng, &tx).await;
+                        });
+                    }
                     UiCommand::RefreshNetworkDiagnostics => {
                         let eng = Arc::clone(&engine);
                         let tx = update_tx.clone();
@@ -820,6 +827,17 @@ async fn load_dialogs(engine: &EngineHandle, tx: &mpsc::Sender<WorkerUpdate>) {
                 .await;
         }
     }
+}
+
+async fn refresh_network_metrics(engine: &EngineHandle, tx: &mpsc::Sender<WorkerUpdate>) {
+    let pool = engine.pool_metrics().await;
+    let ntp_offset_ms = engine.ntp_offset_ms();
+    let _ = tx
+        .send(WorkerUpdate::NetworkMetricsLoaded {
+            pool,
+            ntp_offset_ms,
+        })
+        .await;
 }
 
 async fn refresh_network(engine: &EngineHandle, tx: &mpsc::Sender<WorkerUpdate>) {

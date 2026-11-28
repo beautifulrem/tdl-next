@@ -308,7 +308,7 @@ where
             }
             _ = metrics_interval.tick(), if !worker_closed => {
                 if app.active_view == TuiView::Network {
-                    let _ = worker.cmd_tx.try_send(UiCommand::RefreshNetworkDiagnostics);
+                    let _ = worker.cmd_tx.try_send(UiCommand::RefreshNetworkMetrics);
                 } else {
                     let _ = worker.cmd_tx.try_send(UiCommand::RefreshAll);
                 }
@@ -316,6 +316,7 @@ where
         }
 
         if draw_now {
+            app.clamp_selections();
             terminal
                 .draw(|f| render(f, app))
                 .map_err(|err| TuiError::Io(std::io::Error::other(err.to_string())))?;
