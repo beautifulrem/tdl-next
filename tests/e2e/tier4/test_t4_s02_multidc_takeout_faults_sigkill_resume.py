@@ -7,9 +7,9 @@ import time
 from typing import TYPE_CHECKING
 
 import pytest
-from harness.mock_mtproto import FaultRule, MultiDcMockCluster
-from helpers_m2 import find_sqlite_dbs, inspect_sqlite_wal_and_integrity
+from harness.mock_dc_client import FaultRule, MultiDcMockCluster
 from helpers_cluster import bootstrap_authenticated_cluster, seed_file, sha256_file
+from helpers_m2 import find_sqlite_dbs, inspect_sqlite_wal_and_integrity
 from helpers_media import non_part_files, part_files
 
 if TYPE_CHECKING:
@@ -29,7 +29,7 @@ def test_t4_s02_multidc_takeout_faults_sigkill_and_atomic_continue(
 
     with MultiDcMockCluster() as cluster:
         env = bootstrap_authenticated_cluster(runner, cluster)
-        mock_file, expected_sha = seed_file(
+        _, expected_sha = seed_file(
             cluster,
             file_id=40201,
             dc_id=2,
@@ -42,17 +42,7 @@ def test_t4_s02_multidc_takeout_faults_sigkill_and_atomic_continue(
         # 1. Takeout init delay on DC1.
         cluster.faults.inject_takeout_init_delay(seconds=1, times=1)
         # 2. First upload.getFile on DC2 triggers FILE_MIGRATE_4 and moves file to DC4.
-        cluster.faults.add_rule(
-            FaultRule(
-                rpc_name="upload.getFile",
-                action="rpc_error",
-                error_code=303,
-                error_message="FILE_MIGRATE_4",
-                dc_id=2,
-                remaining=1,
-                on_trigger=lambda _st, _ctx: setattr(mock_file, "dc_id", 4),
-            )
-        )
+        cluster.faults.inject_file_migrate(target_dc=4, times=1, file_id=40201)
         # 3. On DC4: FILE_REFERENCE_EXPIRED -> FLOOD_WAIT_1 -> allow chunk 0 -> stall mid-transfer.
         cluster.faults.add_rule(
             FaultRule(

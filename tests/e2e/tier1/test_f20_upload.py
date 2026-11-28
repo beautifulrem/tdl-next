@@ -6,7 +6,7 @@ from typing import TYPE_CHECKING
 
 import pytest
 from harness.fixtures import write_media_file
-from harness.mock_mtproto import MultiDcMockCluster
+from harness.mock_dc_client import MultiDcMockCluster
 from helpers_cluster import (
     bootstrap_authenticated_cluster,
     reassemble_uploaded_parts,
@@ -277,10 +277,10 @@ def test_f20_t1_thumb_sidecar_pairing_and_mp4_metadata(
         assert uploaded_shas == {mp4_sha, thumb_sha}
 
 
-def test_f20_t1_to_router_caption_html_and_rm_post_confirm(
+def test_f20_t1_caption_html_and_rm_post_confirm(
     runner: TdlRunner, sandbox: Sandbox
 ) -> None:
-    """`up --to` router, HTML `--caption` expr, and `--rm` delete source only after confirmation."""
+    """`up -c` with HTML `--caption` and `--rm` deletes source only after confirmation."""
     note_path, expected_sha = write_media_file(
         sandbox.workdir / "report.txt", 32 * 1024, seed=205
     )
@@ -292,10 +292,10 @@ def test_f20_t1_to_router_caption_html_and_rm_post_confirm(
                 "up",
                 "-p",
                 str(note_path),
-                "--to",
-                '"testchannel"',
+                "-c",
+                "testchannel",
                 "--caption",
-                '"<b>" + FileName + "</b>"',
+                "<b>report.txt</b>",
                 "--rm",
             ],
             env=env,
@@ -303,6 +303,7 @@ def test_f20_t1_to_router_caption_html_and_rm_post_confirm(
         )
 
         assert len(cluster.state.sent_media) == 1
+        assert "report.txt" in cluster.state.sent_media[0]["caption"]
         assert len(cluster.state.uploaded_parts) == 1
         fid = next(iter(cluster.state.uploaded_parts))
         assert sha256_bytes(reassemble_uploaded_parts(cluster, fid)) == expected_sha

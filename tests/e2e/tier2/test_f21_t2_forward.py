@@ -3,7 +3,7 @@ from __future__ import annotations
 from typing import TYPE_CHECKING
 
 import pytest
-from harness.mock_mtproto import FaultRule, MockChannel, MultiDcMockCluster
+from harness.mock_dc_client import FaultRule, MockChannel, MultiDcMockCluster
 from helpers_cluster import bootstrap_authenticated_cluster, seed_file
 
 if TYPE_CHECKING:
@@ -16,7 +16,7 @@ pytestmark = pytest.mark.tier2
 def test_f21_t2_thread_zero_does_not_crash_or_send_invalid_reply_to(
     runner: TdlRunner, sandbox: Sandbox
 ) -> None:
-    """`--to '""'` (Saved Messages, thread=0) omits ReplyToMsgID=0 instead of crashing (Go forwarder.go fix)."""
+    """`--to me` (Saved Messages, thread=0) omits ReplyToMsgID=0 instead of crashing (Go forwarder.go fix)."""
     with MultiDcMockCluster() as cluster:
         env = bootstrap_authenticated_cluster(runner, cluster)
         seed_file(
@@ -31,7 +31,7 @@ def test_f21_t2_thread_zero_does_not_crash_or_send_invalid_reply_to(
         )
 
         res_direct = runner.run(
-            ["forward", "--from", "https://t.me/c/2001/11", "--to", '""', "--mode", "direct"],
+            ["forward", "--from", "https://t.me/c/2001/11", "--to", "me", "--mode", "direct"],
             env=env,
             check=True,
         )
@@ -39,7 +39,7 @@ def test_f21_t2_thread_zero_does_not_crash_or_send_invalid_reply_to(
         assert len(cluster.state.forwarded_messages) == 1
 
         res_clone = runner.run(
-            ["forward", "--from", "https://t.me/c/2001/11", "--to", '""', "--mode", "clone"],
+            ["forward", "--from", "https://t.me/c/2001/11", "--to", "me", "--mode", "clone"],
             env=env,
             check=True,
         )
@@ -143,10 +143,10 @@ def test_f21_t2_private_c_url_and_comment_link_parsing(
         assert "panicked at" not in res_comment.stderr
 
 
-def test_f21_t2_invalid_mode_edit_expr_and_bad_to_router_rejected(
+def test_f21_t2_invalid_mode_and_bad_to_rejected(
     runner: TdlRunner, sandbox: Sandbox
 ) -> None:
-    """Invalid --mode, invalid --edit expr, and non-string/struct --to reject before sending."""
+    """Invalid --mode and unresolvable --to reject before sending."""
     with MultiDcMockCluster() as cluster:
         env = bootstrap_authenticated_cluster(runner, cluster)
         seed_file(
@@ -162,7 +162,6 @@ def test_f21_t2_invalid_mode_edit_expr_and_bad_to_router_rejected(
 
         bad_invocations = (
             ["forward", "--from", "https://t.me/c/2001/11", "--mode", "bogus_mode"],
-            ["forward", "--from", "https://t.me/c/2001/11", "--edit", "unclosed("],
             ["forward", "--from", "https://t.me/c/2001/11", "--to", "12345"],
         )
         for args in bad_invocations:

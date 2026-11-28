@@ -9,7 +9,7 @@ from typing import TYPE_CHECKING
 
 import pytest
 from harness.fixtures import create_symlink_escape_fixture
-from harness.mock_mtproto import MultiDcMockCluster
+from harness.mock_dc_client import MultiDcMockCluster
 from helpers_m2 import seed_authenticated_env, seed_mock_media
 
 if TYPE_CHECKING:
@@ -264,3 +264,74 @@ def test_f13_t2_handles_null_bytes_trailing_dots_and_overlong_filenames(
             assert len(fname.encode("utf-8")) <= 255
             assert not fname.endswith((".", " "))
             assert hashlib.sha256(downloaded[0].read_bytes()).hexdigest() == expected_hashes[mid]
+
+
+def test_f13_t2_rejects_malformed_template_syntax(
+    tdl_bin: Path,
+    runner: TdlRunner,
+    sandbox: Sandbox,
+) -> None:
+    with MultiDcMockCluster() as cluster:
+        env = seed_authenticated_env(cluster, sandbox, tdl_bin)
+        seed_mock_media(cluster, file_id=12201, file_name="bad_tmpl.bin", size=4096, msg_id=11)
+
+        out_dir = sandbox.workdir / "bad_tmpl_out"
+        out_dir.mkdir(parents=True, exist_ok=True)
+        for tmpl in (
+            "{{ .DialogID",
+            "{{ unknownFunc .FileName }}",
+            "{{ .NonExistentField }}",
+        ):
+            res = runner.run(
+                [
+                    "dl",
+                    "-u",
+                    "https://t.me/testchannel/11",
+                    "-d",
+                    str(out_dir),
+                    "--template",
+                    tmpl,
+                ],
+                env=env,
+            )
+            assert res.returncode != 0, f"Expected template failure for {tmpl!r}"
+            assert "panicked at" not in (res.stdout + res.stderr).lower()
+            assert list(out_dir.iterdir()) == [], f"Unexpected leftover files for {tmpl!r}"
+
+
+def test_f13_t2_template_filenamify_edge_cases(
+    tdl_bin: Path,
+    runner: TdlRunner,
+    sandbox: Sandbox,
+) -> None:
+    with MultiDcMockCluster() as cluster:
+        env = seed_authenticated_env(cluster, sandbox, tdl_bin)
+        _, _, h_dots = seed_mock_media(
+            cluster, file_id=12204, file_name="...", size=2048, seed=91, msg_id=11
+        )
+        _, _, h_spaces = seed_mock_media(
+            cluster, file_id=12205, file_name="   ", size=2048, seed=92, msg_id=12
+        )
+        _, _, h_long = seed_mock_media(
+            cluster, file_id=12206, file_name="a" * 100, size=2048, seed=93, msg_id=13
+        )
+
+        for mid, expected_sha in ((11, h_dots), (12, h_spaces), (13, h_long)):
+            dl_dir = sandbox.workdir / f"fn_edge_{mid}"
+            dl_dir.mkdir(parents=True, exist_ok=True)
+            runner.run(
+                [
+                    "dl",
+                    "-u",
+                    f"https://t.me/testchannel/{mid}",
+                    "-d",
+                    str(dl_dir),
+                    "--template",
+                    "{{ filenamify .FileName }}",
+                ],
+                env=env,
+            ).assert_ok()
+            files = [p for p in dl_dir.iterdir() if p.is_file()]
+            assert len(files) == 1
+            assert files[0].name not in {"", ".", ".."}
+            assert hashlib.sha256(files[0].read_bytes()).hexdigest() == expected_sha

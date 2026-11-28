@@ -7,7 +7,7 @@ from typing import TYPE_CHECKING
 
 import pytest
 from harness.fixtures import TdataAccount, write_tdata
-from harness.mock_mtproto import MultiDcMockCluster
+from harness.mock_dc_client import MultiDcMockCluster
 from harness.pty_driver import PtySession
 from helpers_m2 import (
     assert_mode_secure,
@@ -87,6 +87,7 @@ def test_f09_t1_zero_secrets_in_stdout_stderr_and_debug_logs(
             extra_env={"DBUS_SESSION_BUS_ADDRESS": ""},
         )
         assert rc == 0, f"login --debug failed:\n{code_out}"
+        auth_key_hexes = [ak.hex() for ak in cluster.state.auth_keys.values()]
 
     tg_root = sandbox.workdir / "tg_secret"
     write_tdata(
@@ -119,7 +120,6 @@ def test_f09_t1_zero_secrets_in_stdout_stderr_and_debug_logs(
         desk_out = pty_sess.raw_output.decode("utf-8", errors="replace")
         assert rc2 == 0, f"desktop --debug failed:\n{desk_out}"
 
-    auth_key_hexes = [ak.hex() for ak in cluster.state.auth_keys.values()]
     for leaked in (secret_2fa, tdata_pass, *auth_key_hexes):
         assert leaked not in code_out
         assert leaked not in desk_out

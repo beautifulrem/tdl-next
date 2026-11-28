@@ -4,7 +4,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING
 
 import pytest
-from harness.mock_mtproto import MultiDcMockCluster
+from harness.mock_dc_client import MultiDcMockCluster
 from helpers_cluster import bootstrap_authenticated_cluster, seed_file, sha256_file
 
 if TYPE_CHECKING:
@@ -29,10 +29,11 @@ def test_f17_t1_file_reference_expired_refreshes_and_completes(
 
     with MultiDcMockCluster() as cluster:
         env = bootstrap_authenticated_cluster(runner, cluster)
-        mock_file, expected_sha = seed_file(
+        _, expected_sha = seed_file(
             cluster, file_id=17001, dc_id=2, size=256 * 1024, seed=40, file_name="ref.bin"
         )
         cluster.faults.inject_file_reference_expired(times=1)
+        cluster.state.audit_log.clear()
 
         runner.run(
             ["dl", "-u", "https://t.me/c/2001/11", "-d", str(out_dir)],
@@ -43,7 +44,8 @@ def test_f17_t1_file_reference_expired_refreshes_and_completes(
         files = _non_part_files(out_dir)
         assert len(files) == 1
         assert sha256_file(files[0]) == expected_sha
-        assert mock_file.file_reference == mock_file.refreshed_reference
+        rpc_names = [e.rpc_name for e in cluster.state.audit_log]
+        assert "channels.getMessages" in rpc_names or "messages.getMessages" in rpc_names
         assert any("FILE_REFERENCE_EXPIRED" in item for item in cluster.faults.triggered_history)
 
 

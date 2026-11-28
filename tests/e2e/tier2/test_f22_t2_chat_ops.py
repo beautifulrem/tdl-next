@@ -4,7 +4,7 @@ import json
 from typing import TYPE_CHECKING
 
 import pytest
-from harness.mock_mtproto import MockUser, MultiDcMockCluster
+from harness.mock_dc_client import MockUser, MultiDcMockCluster
 from helpers_cluster import bootstrap_authenticated_cluster, seed_file
 
 if TYPE_CHECKING:
@@ -115,10 +115,10 @@ def test_f22_t2_chat_export_invalid_type_and_input_counts_rejected(
             assert "panicked at" not in res.stderr
 
 
-def test_f22_t2_chat_users_missing_chat_nonexistent_peer_and_bad_ls_filter_rejected(
+def test_f22_t2_chat_users_missing_chat_and_nonexistent_peer_rejected(
     runner: TdlRunner, sandbox: Sandbox
 ) -> None:
-    """Missing `-c`, nonexistent peer in `chat users`, and invalid `chat ls -f` exit non-zero."""
+    """Missing `-c` and nonexistent peer in `chat users` exit non-zero."""
     with MultiDcMockCluster() as cluster:
         env = bootstrap_authenticated_cluster(runner, cluster)
 
@@ -140,45 +140,3 @@ def test_f22_t2_chat_users_missing_chat_nonexistent_peer_and_bad_ls_filter_rejec
             env=env,
         )
         assert res_bad_peer.returncode != 0
-
-        res_bad_filter = runner.run(
-            ["chat", "ls", "-f", "invalid(("],
-            env=env,
-        )
-        assert res_bad_filter.returncode != 0
-
-
-def test_f22_t2_filter_introspection_dash_and_false_export_filter(
-    runner: TdlRunner, sandbox: Sandbox
-) -> None:
-    """`chat ls -f -` / `chat export -f -` introspect fields, and `-f false` exports empty list."""
-    empty_out = sandbox.workdir / "empty_export.json"
-
-    with MultiDcMockCluster() as cluster:
-        env = bootstrap_authenticated_cluster(runner, cluster)
-        seed_file(
-            cluster,
-            file_id=22150,
-            dc_id=2,
-            size=16_384,
-            seed=260,
-            msg_id=11,
-            file_name="filtered_out.bin",
-        )
-
-        res_ls_fields = runner.run(["chat", "ls", "-f", "-"], env=env, check=True)
-        for field in ("ID", "Type", "VisibleName", "Username", "Topics"):
-            assert field in res_ls_fields.stdout
-
-        res_exp_fields = runner.run(["chat", "export", "-f", "-"], env=env, check=True)
-        for field in ("ID", "Date", "Message"):
-            assert field in res_exp_fields.stdout
-
-        runner.run(
-            ["chat", "export", "-c", "testchannel", "-f", "false", "--all", "-o", str(empty_out)],
-            env=env,
-            check=True,
-        )
-        data = json.loads(empty_out.read_text(encoding="utf-8"))
-        assert data["id"] in (2001, -1002001)
-        assert data["messages"] == []

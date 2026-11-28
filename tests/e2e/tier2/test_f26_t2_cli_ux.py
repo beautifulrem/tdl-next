@@ -6,7 +6,7 @@ import subprocess
 from pathlib import Path
 
 import pytest
-from harness.mock_mtproto import MultiDcMockCluster
+from harness.mock_dc_client import MultiDcMockCluster
 from harness.pty_driver import PtySession
 from helpers_m4 import (
     find_unused_localhost_port,
@@ -28,7 +28,7 @@ def test_f26_t2_invalid_cli_usage_deterministic_exit_code(runner) -> None:
         ["recover"],
         ["dl", "-u", "https://t.me/c/1/1", "--continue", "--restart"],
         ["dl", "-u", "https://t.me/c/1/1", "-i", "mp4", "-e", "jpg"],
-        ["up", "-p", "a.bin", "--chat", "me", "--to", "other"],
+        ["up", "-p", "a.bin", "--topic", "1"],
     )
     codes: set[int] = set()
     for args in invalid_invocations:

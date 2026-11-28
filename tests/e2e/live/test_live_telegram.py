@@ -22,6 +22,9 @@ def _live_env(sandbox) -> dict[str, str]:
         val = os.environ.get(key)
         if val:
             env[key] = val
+    live_data_dir = os.environ.get("TDL_LIVE_DATA_DIR")
+    if live_data_dir:
+        env["TDL_DATA_DIR"] = live_data_dir
     live_home = os.environ.get("TDL_LIVE_HOME")
     if live_home:
         env["HOME"] = live_home
@@ -43,9 +46,6 @@ def _common_live_flags() -> list[str]:
     ns = os.environ.get("TDL_LIVE_NS")
     if ns:
         flags.extend(["-n", ns])
-    storage = os.environ.get("TDL_LIVE_STORAGE")
-    if storage:
-        flags.extend(["--storage", storage])
     return flags
 
 

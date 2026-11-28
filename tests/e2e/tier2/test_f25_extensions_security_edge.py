@@ -3,12 +3,12 @@
 from __future__ import annotations
 
 import os
-import secrets
 from typing import TYPE_CHECKING
 
 import pytest
-from harness.fixtures import build_gotd_session_json, write_backup_tdl
+from harness.mock_dc_client import MultiDcMockCluster
 from harness.mock_net import MockHttpProxyServer
+from helpers_m4 import provision_mock_session
 
 if TYPE_CHECKING:
     from conftest import Sandbox
@@ -21,12 +21,8 @@ def test_f25_t2_no_tmp_raw_session_leak_when_invoking_extension_commands(
     runner: TdlRunner,
     sandbox: Sandbox,
 ) -> None:
-    sess = build_gotd_session_json(1, "127.0.0.1:10443", secrets.token_bytes(256))
-    backup = write_backup_tdl(
-        sandbox.workdir / "ext_seed.backup.tdl",
-        {"default": {"app": b"desktop", "session": sess}},
-    )
-    runner.run(["recover", "-f", str(backup)]).assert_ok()
+    with MultiDcMockCluster() as cluster:
+        provision_mock_session(runner, sandbox, cluster)
 
     isolated_tmp = sandbox.root / "isolated_tmp"
     isolated_tmp.mkdir(parents=True, exist_ok=True)

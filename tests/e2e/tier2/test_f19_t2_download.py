@@ -8,7 +8,7 @@ from typing import TYPE_CHECKING
 
 import pytest
 from harness.fixtures import create_symlink_escape_fixture, write_corrupted_file
-from harness.mock_mtproto import FaultRule, MultiDcMockCluster
+from harness.mock_dc_client import FaultRule, MultiDcMockCluster
 from helpers_cluster import bootstrap_authenticated_cluster, seed_file, sha256_file
 
 if TYPE_CHECKING:

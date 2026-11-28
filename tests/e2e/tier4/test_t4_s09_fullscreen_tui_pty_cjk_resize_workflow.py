@@ -8,7 +8,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING
 
 import pytest
-from harness.mock_mtproto import MultiDcMockCluster
+from harness.mock_dc_client import MultiDcMockCluster
 from harness.pty_driver import PtySession
 from helpers_m4 import (
     make_clean_pty_env,
@@ -23,7 +23,7 @@ if TYPE_CHECKING:
     from conftest import Sandbox
     from harness.cli import TdlRunner
 
-pytestmark = pytest.mark.tier4
+pytestmark = [pytest.mark.tier4, pytest.mark.feature("F28")]
 
 _TUI_READY_RE = re.compile(r"(?i)(transfers|queue|history|chats|network|accounts)")
 _VIEW_KEYWORDS = ("transfers", "queue", "history", "chats", "network", "accounts")

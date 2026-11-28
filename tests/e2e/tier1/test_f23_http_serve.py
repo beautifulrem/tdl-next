@@ -3,7 +3,7 @@ from __future__ import annotations
 from typing import TYPE_CHECKING
 
 import pytest
-from harness.mock_mtproto import MultiDcMockCluster
+from harness.mock_dc_client import MockChannel, MultiDcMockCluster
 from helpers_cluster import (
     ServeHandle,
     bootstrap_authenticated_cluster,
@@ -16,7 +16,7 @@ if TYPE_CHECKING:
     from conftest import Sandbox
     from harness.cli import TdlRunner
 
-pytestmark = pytest.mark.tier1
+pytestmark = [pytest.mark.tier1, pytest.mark.feature("F23")]
 
 
 def test_f23_t1_serve_binds_localhost_and_authenticates_root(
@@ -170,3 +170,55 @@ def test_f23_t1_serve_with_takeout_clean_sigterm_and_audit_takeout_id(
         assert any(
             e.rpc_name == "account.finishTakeoutSession" for e in cluster.state.audit_log
         )
+
+
+def test_f23_t1_cache_key_peer_msg_no_collision(
+    runner: TdlRunner, sandbox: Sandbox
+) -> None:
+    """Cache keys by (peer_id, msg_id) rather than naive concatenation (200+111 vs 2001+11)."""
+    with MultiDcMockCluster() as cluster:
+        cluster.state.channels[200] = MockChannel(
+            id=200,
+            access_hash=333344445555,
+            title="Channel 200",
+            username="chan200",
+        )
+        env = bootstrap_authenticated_cluster(runner, cluster)
+        _, sha_200 = seed_file(
+            cluster,
+            file_id=23106,
+            dc_id=2,
+            size=32_768,
+            seed=285,
+            chat_id=200,
+            msg_id=111,
+            file_name="p200.bin",
+        )
+        _, sha_2001 = seed_file(
+            cluster,
+            file_id=23107,
+            dc_id=2,
+            size=32_768,
+            seed=286,
+            chat_id=2001,
+            msg_id=11,
+            file_name="p2001.bin",
+        )
+        assert sha_200 != sha_2001
+
+        with ServeHandle(
+            runner,
+            ["-u", "https://t.me/c/200/111", "-u", "https://t.me/c/2001/11"],
+            env=env,
+        ) as srv:
+            st1, _, body1 = http_request(
+                f"{srv.base_url}/200/111",
+                headers=srv.auth_headers(),
+            )
+            st2, _, body2 = http_request(
+                f"{srv.base_url}/2001/11",
+                headers=srv.auth_headers(),
+            )
+            assert st1 == 200 and st2 == 200
+            assert sha256_bytes(body1) == sha_200
+            assert sha256_bytes(body2) == sha_2001

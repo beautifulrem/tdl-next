@@ -5,7 +5,7 @@ from __future__ import annotations
 from typing import TYPE_CHECKING
 
 import pytest
-from harness.mock_mtproto import FaultRule, MultiDcMockCluster
+from harness.mock_dc_client import FaultRule, MultiDcMockCluster
 from helpers_cluster import bootstrap_authenticated_cluster, seed_file, sha256_file
 from helpers_media import non_part_files, part_files
 
@@ -55,6 +55,7 @@ def test_t4_s03_cdn_encrypted_reupload_and_corrupt_hash_fallback(
         )
 
         # 1. Valid encrypted CDN download with reuploadCdnFile recovery.
+        cluster.faults.set_partial_cdn_hashes_max_blocks(8)
         cluster.faults.inject_cdn_reupload_needed(times=1)
         cluster.state.audit_log.clear()
         runner.run(

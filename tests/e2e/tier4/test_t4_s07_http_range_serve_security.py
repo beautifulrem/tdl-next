@@ -5,7 +5,7 @@ from __future__ import annotations
 from typing import TYPE_CHECKING
 
 import pytest
-from harness.mock_mtproto import MockChannel, MultiDcMockCluster
+from harness.mock_dc_client import MockChannel, MultiDcMockCluster
 from helpers_cluster import (
     ServeHandle,
     bootstrap_authenticated_cluster,
@@ -18,7 +18,7 @@ if TYPE_CHECKING:
     from conftest import Sandbox
     from harness.cli import TdlRunner
 
-pytestmark = pytest.mark.tier4
+pytestmark = [pytest.mark.tier4, pytest.mark.feature("F23")]
 
 
 def test_t4_s07_http_range_serve_auth_idor_sanitized_disposition_and_sigterm(

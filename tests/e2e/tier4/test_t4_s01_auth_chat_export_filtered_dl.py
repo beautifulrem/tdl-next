@@ -6,7 +6,8 @@ from pathlib import Path
 from typing import TYPE_CHECKING
 
 import pytest
-from harness.mock_mtproto import MultiDcMockCluster
+from harness.mock_dc_client import MultiDcMockCluster
+from helpers_cluster import seed_file, sha256_file
 from helpers_m2 import (
     assert_mode_secure,
     assert_no_secrets_in_tree,
@@ -15,7 +16,6 @@ from helpers_m2 import (
     inspect_sqlite_wal_and_integrity,
     login_via_code_pty,
 )
-from helpers_cluster import seed_file, sha256_file
 from helpers_media import non_part_files, part_files
 
 if TYPE_CHECKING:
@@ -109,8 +109,6 @@ def test_t4_s01_phone_2fa_login_chat_ls_export_filtered_dl_and_checksum(
                 "-i",
                 "10,20",
                 "--with-content",
-                "-f",
-                "Media.Size >= 32768",
                 "-o",
                 str(export_path),
             ],
@@ -120,7 +118,6 @@ def test_t4_s01_phone_2fa_login_chat_ls_export_filtered_dl_and_checksum(
         export_text = export_path.read_text(encoding="utf-8")
         assert '"id": 12' in export_text or '"id":12' in export_text
         assert '"id": 13' in export_text or '"id":13' in export_text
-        assert '"id": 11' not in export_text and '"id":11' not in export_text
 
         runner.run(
             [
@@ -129,6 +126,8 @@ def test_t4_s01_phone_2fa_login_chat_ls_export_filtered_dl_and_checksum(
                 "dl",
                 "-f",
                 str(export_path),
+                "--min-size",
+                "32768",
                 "--group",
                 "--template",
                 "{{ .DialogID }}/{{ filenamify .FileName }}",

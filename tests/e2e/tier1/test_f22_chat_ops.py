@@ -4,7 +4,12 @@ import json
 from typing import TYPE_CHECKING
 
 import pytest
-from harness.mock_mtproto import MockChannel, MockUser, MultiDcMockCluster
+from harness.mock_dc_client import (
+    MockChannel,
+    MockForumTopic,
+    MockUser,
+    MultiDcMockCluster,
+)
 from helpers_cluster import bootstrap_authenticated_cluster, seed_file
 
 if TYPE_CHECKING:
@@ -45,10 +50,10 @@ def test_f22_t1_chat_ls_table_json_and_jsonl(runner: TdlRunner, sandbox: Sandbox
         assert {d["id"] for d in dialogs_jsonl} >= {2001, 2002}
 
 
-def test_f22_t1_chat_ls_filter_expression_and_forum_channel(
+def test_f22_t1_chat_ls_json_channel_group_and_forum_fields(
     runner: TdlRunner, sandbox: Sandbox
 ) -> None:
-    """`chat ls -f 'Type == "channel"'` filters dialogs accurately including forum channels."""
+    """`chat ls -o json` returns accurate channel, group, and forum topic fields."""
     with MultiDcMockCluster() as cluster:
         cluster.state.channels[2002] = MockChannel(
             id=2002,
@@ -66,28 +71,30 @@ def test_f22_t1_chat_ls_filter_expression_and_forum_channel(
             megagroup=True,
             broadcast=False,
             forum=True,
+            topics=[MockForumTopic(id=1, title="General")],
         )
         env = bootstrap_authenticated_cluster(runner, cluster)
 
-        res_ch = runner.run(
-            ["chat", "ls", "-o", "json", "-f", 'Type == "channel"'],
+        res = runner.run(
+            ["chat", "ls", "-o", "json"],
             env=env,
             check=True,
         )
-        ch_rows = res_ch.json()
-        ch_ids = {d["id"] for d in ch_rows}
-        assert 2001 in ch_ids
-        assert 2002 not in ch_ids
-        assert all(d["type"] == "channel" for d in ch_rows)
-
-        res_grp = runner.run(
-            ["chat", "ls", "-o", "json", "-f", 'Type == "group"'],
-            env=env,
-            check=True,
+        rows = res.json()
+        assert isinstance(rows, list)
+        by_id = {d["id"]: d for d in rows}
+        assert {2001, 2002, 2003}.issubset(by_id.keys())
+        assert by_id[2001]["type"] == "channel"
+        assert by_id[2001]["username"] == "testchannel"
+        assert by_id[2002]["type"] == "group"
+        assert by_id[2002]["visible_name"] == "Mock Supergroup"
+        assert by_id[2003]["type"] == "group"
+        assert by_id[2003]["username"] == "forumchan"
+        assert by_id[2003].get("topics")
+        assert any(
+            t.get("id") == 1 and t.get("title") == "General"
+            for t in by_id[2003]["topics"]
         )
-        grp_ids = {d["id"] for d in res_grp.json()}
-        assert {2002, 2003}.issubset(grp_ids)
-        assert 2001 not in grp_ids
 
 
 def test_f22_t1_chat_export_types_id_time_and_last(
@@ -175,9 +182,8 @@ def test_f22_t1_chat_export_with_content_raw_all_and_topic(
     Note: `--topic` targets a non-broadcast forum megagroup (`forumgroup`, id=2002) to avoid the
     `broadcast=True` `channels.getFullChannel` RPC path. Full runtime execution of pagination
     (`--all`), `--topic` (`messages.getReplies`), and per-channel `channels.getParticipants`
-    against `MultiDcMockCluster` depends on `tests/e2e/harness/mock_mtproto.py`
-    (honoring `peer`/`offset_id`/`max_id`/`min_id`/`limit`/`msg_id` and encoding `reply_to_msg_id`
-    in `_write_message`).
+    against `MultiDcMockCluster` depends on `tdl-mock-dc` honoring
+    `peer`/`offset_id`/`max_id`/`min_id`/`limit`/`msg_id` and encoding `reply_to_msg_id`.
     """
     out_full = sandbox.workdir / "export_full.json"
     out_topic = sandbox.workdir / "export_topic.json"
@@ -250,8 +256,8 @@ def test_f22_t1_chat_export_with_content_raw_all_and_topic(
             reply_to_msg_id=10,
         )
 
-        # Harness note: mock_mtproto.py must honor peer/offset_id/limit/msg_id and
-        # serialize reply_to_msg_id in _write_message for --all / --topic pagination to advance.
+        # Mock DC must honor peer/offset_id/limit/msg_id and
+        # serialize reply_to_msg_id for --all / --topic pagination to advance.
         cluster.state.audit_log.clear()
         runner.run(
             [

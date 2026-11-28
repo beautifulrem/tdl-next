@@ -1,17 +1,15 @@
-"""Tier 5: backup/recover/migrate handle SIGINT/SIGTERM cleanly with deterministic exit codes."""
+"""Tier 5: `backup` handles SIGINT/SIGTERM cleanly with deterministic exit codes."""
 
 from __future__ import annotations
 
 import os
 import re
-import secrets
 import signal
 import time
 from pathlib import Path
 from typing import TYPE_CHECKING
 
 import pytest
-from harness.fixtures import build_gotd_session_json, write_file_kv
 from harness.pty_driver import PtySession
 
 if TYPE_CHECKING:
@@ -91,24 +89,3 @@ def test_t5_backup_encrypt_pty_sigint_exits_130_and_restores_termios(
         assert "interrupted by signal" in output
         assert pty_sess.slave_termios_is_canonical_echo() is True
     assert not out_file.exists()
-
-
-def test_t5_migrate_pty_sigint_at_confirm_prompt_exits_130_and_restores_termios(
-    tdl_bin: Path,
-    sandbox: Sandbox,
-) -> None:
-    sess = build_gotd_session_json(1, "127.0.0.1:10443", secrets.token_bytes(256))
-    src_kv = write_file_kv(
-        sandbox.workdir / "legacy_data.kv",
-        {"default": {"app": b"desktop", "session": sess}},
-    )
-    argv = [str(tdl_bin), "--storage", f"type=file,path={src_kv}", "migrate"]
-    with PtySession(argv, env=sandbox.env(), cwd=sandbox.workdir, cols=100, rows=28) as pty_sess:
-        pty_sess.read_until(re.compile(r"continue", re.IGNORECASE), timeout=10.0)
-        pty_sess.drain(idle_ms=40.0, max_s=0.2)
-        pty_sess.signal(signal.SIGINT)
-        rc = pty_sess.wait(timeout=10.0)
-        output = pty_sess.raw_output.decode("utf-8", errors="replace").lower()
-        assert rc == 130, f"Expected exit 130 on SIGINT at confirm, got {rc}: {output}"
-        assert "interrupted by signal" in output
-        assert pty_sess.slave_termios_is_canonical_echo() is True

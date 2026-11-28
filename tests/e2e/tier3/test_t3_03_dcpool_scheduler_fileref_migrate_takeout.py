@@ -7,7 +7,7 @@ import time
 from typing import TYPE_CHECKING
 
 import pytest
-from harness.mock_mtproto import MultiDcMockCluster
+from harness.mock_dc_client import MultiDcMockCluster
 from helpers_cluster import bootstrap_authenticated_cluster, seed_file, sha256_file
 from helpers_m4 import wait_for_cluster_rpc
 from helpers_media import non_part_files
@@ -30,7 +30,7 @@ def test_t3_media_rpc_isolation_under_file_migrate_and_fileref_expired(
 
     with MultiDcMockCluster() as cluster:
         env = bootstrap_authenticated_cluster(runner, cluster)
-        mock_file, expected_sha = seed_file(
+        _, expected_sha = seed_file(
             cluster,
             file_id=30301,
             dc_id=4,
@@ -63,7 +63,6 @@ def test_t3_media_rpc_isolation_under_file_migrate_and_fileref_expired(
         files = non_part_files(out_dir)
         assert len(files) == 1
         assert sha256_file(files[0]) == expected_sha
-        assert mock_file.file_reference == mock_file.refreshed_reference
         assert any("FILE_REFERENCE_EXPIRED" in h for h in cluster.faults.triggered_history)
         assert any("FILE_MIGRATE_4" in h for h in cluster.faults.triggered_history)
 

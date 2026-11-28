@@ -8,8 +8,9 @@ from typing import TYPE_CHECKING
 
 import pytest
 from harness.fixtures import TdataAccount, write_tdata
-from harness.mock_mtproto import MockUser, MultiDcMockCluster
+from harness.mock_dc_client import MockUser, MultiDcMockCluster
 from harness.pty_driver import PtySession
+from helpers_cluster import seed_file, sha256_file
 from helpers_m2 import (
     assert_mode_secure,
     assert_no_secrets_in_tree,
@@ -18,7 +19,6 @@ from helpers_m2 import (
     inspect_sqlite_wal_and_integrity,
     login_via_code_pty,
 )
-from helpers_cluster import seed_file, sha256_file
 from helpers_media import non_part_files
 
 if TYPE_CHECKING:

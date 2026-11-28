@@ -4,7 +4,7 @@ from typing import TYPE_CHECKING
 
 import pytest
 from harness.fixtures import write_media_file
-from harness.mock_mtproto import FaultRule, MultiDcMockCluster
+from harness.mock_dc_client import FaultRule, MultiDcMockCluster
 from helpers_cluster import (
     bootstrap_authenticated_cluster,
     reassemble_uploaded_parts,
@@ -97,7 +97,7 @@ def test_f20_t2_flood_wait_on_save_file_part_retries_and_succeeds(
 
 
 def test_f20_t2_conflicting_flags_rejected(runner: TdlRunner, sandbox: Sandbox) -> None:
-    """Conflicting upload flags (--topic without --chat, --chat + --to, -i + -e) exit non-zero."""
+    """Conflicting upload flags (--topic without --chat, -i + -e) exit non-zero."""
     src_path, _ = write_media_file(sandbox.workdir / "flags.bin", 16 * 1024, seed=214)
 
     with MultiDcMockCluster() as cluster:
@@ -105,7 +105,6 @@ def test_f20_t2_conflicting_flags_rejected(runner: TdlRunner, sandbox: Sandbox) 
 
         bad_invocations = (
             ["up", "-p", str(src_path), "--topic", "42"],
-            ["up", "-p", str(src_path), "--chat", "testchannel", "--to", "testchannel"],
             ["up", "-p", str(src_path), "-i", "jpg", "-e", "png"],
         )
         for args in bad_invocations:
@@ -155,12 +154,12 @@ def test_f20_t2_invalid_thumb_missing_path_and_zero_byte_file(
         assert res_zero.returncode >= 0
 
 
-def test_f20_t2_expr_introspection_filters_and_tcp_reset_idempotency(
+def test_f20_t2_filters_and_tcp_reset_idempotency(
     runner: TdlRunner, sandbox: Sandbox
 ) -> None:
-    """`--to -`/`--caption -` introspect Env, `-i` filters files, and tcp_reset retry is idempotent."""
+    """`-i` filters uploaded files, and tcp_reset retry is idempotent."""
     filter_dir = sandbox.workdir / "filtered"
-    txt_path, txt_sha = write_media_file(filter_dir / "keep.txt", 8 * 1024, seed=216)
+    _, txt_sha = write_media_file(filter_dir / "keep.txt", 8 * 1024, seed=216)
     write_media_file(filter_dir / "skip.bin", 8 * 1024, seed=217)
     multi_part_path, multi_sha = write_media_file(
         sandbox.workdir / "multipart.bin", 768 * 1024, seed=218
@@ -168,12 +167,6 @@ def test_f20_t2_expr_introspection_filters_and_tcp_reset_idempotency(
 
     with MultiDcMockCluster() as cluster:
         env = bootstrap_authenticated_cluster(runner, cluster)
-
-        # --to - and --caption - print Env field names cleanly.
-        for flag in ("--to", "--caption"):
-            res_intro = runner.run(["up", "-p", str(txt_path), flag, "-"], env=env, check=True)
-            for field in ("FilePath", "FileName", "FileExt", "ThumbPath", "MIME"):
-                assert field in res_intro.stdout
 
         # -i txt uploads only keep.txt.
         runner.run(

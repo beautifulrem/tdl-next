@@ -6,7 +6,7 @@ import json
 from typing import TYPE_CHECKING
 
 import pytest
-from harness.mock_mtproto import (
+from harness.mock_dc_client import (
     MockChannel,
     MockForumTopic,
     MockUser,
@@ -23,12 +23,12 @@ if TYPE_CHECKING:
 pytestmark = pytest.mark.tier3
 
 
-@pytest.mark.feature("F12", "F14", "F19", "F22")
-def test_t3_chat_ls_filter_to_short_batch_topic_export_to_dl_f(
+@pytest.mark.feature("F14", "F19", "F22")
+def test_t3_chat_ls_to_short_batch_topic_export_to_dl_f(
     runner: TdlRunner,
     sandbox: Sandbox,
 ) -> None:
-    """`chat ls -f` -> `chat export --topic --all --with-content` (short batch) -> `dl -f`."""
+    """`chat ls -o json` -> `chat export --topic --all --with-content` (short batch) -> `dl -f`."""
     topic_json = sandbox.workdir / "topic_export.json"
     out_dir = sandbox.workdir / "topic_dl"
     out_dir.mkdir(parents=True, exist_ok=True)
@@ -70,11 +70,11 @@ def test_t3_chat_ls_filter_to_short_batch_topic_export_to_dl_f(
         env = bootstrap_authenticated_cluster(runner, cluster)
 
         ls_res = runner.run(
-            ["chat", "ls", "-o", "json", "-f", 'Type == "group"'],
+            ["chat", "ls", "-o", "json"],
             env=env,
             check=True,
         )
-        group_ids = {d["id"] for d in ls_res.json()}
+        group_ids = {d["id"] for d in ls_res.json() if d.get("type") == "group"}
         assert {2002, 2003}.issubset(group_ids)
         assert 2001 not in group_ids
 

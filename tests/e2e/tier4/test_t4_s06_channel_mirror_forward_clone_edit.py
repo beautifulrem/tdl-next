@@ -1,4 +1,4 @@
-"""Tier 4 Scenario 06: Protected channel mirroring with export --filter, forward fallback to clone, --edit, --silent."""
+"""Tier 4 Scenario 06: Protected channel mirroring with export, forward fallback to clone, --edit, --silent."""
 
 from __future__ import annotations
 
@@ -6,7 +6,7 @@ import json
 from typing import TYPE_CHECKING
 
 import pytest
-from harness.mock_mtproto import MockChannel, MultiDcMockCluster
+from harness.mock_dc_client import MockChannel, MultiDcMockCluster
 from helpers_cluster import (
     bootstrap_authenticated_cluster,
     reassemble_uploaded_parts,
@@ -21,11 +21,11 @@ if TYPE_CHECKING:
 pytestmark = pytest.mark.tier4
 
 
-def test_t4_s06_channel_mirror_export_filter_direct_fallback_clone_edit_silent(
+def test_t4_s06_channel_mirror_export_direct_fallback_clone_edit_silent(
     runner: TdlRunner,
     sandbox: Sandbox,
 ) -> None:
-    """E2E S06: noforwards=True source -> chat export --filter -> forward --mode direct fallback to clone + --edit + --silent."""
+    """E2E S06: noforwards=True source -> chat export -> forward --mode direct fallback to clone + --edit + --silent."""
     mirror_json = sandbox.workdir / "mirror_export.json"
 
     with MultiDcMockCluster() as cluster:
@@ -61,7 +61,7 @@ def test_t4_s06_channel_mirror_export_filter_direct_fallback_clone_edit_silent(
             text="post B",
         )
 
-        # Export only media messages (excludes text-only msg 10).
+        # Export only media messages (without --all, skips text-only msg 10).
         runner.run(
             [
                 "chat",
@@ -72,8 +72,6 @@ def test_t4_s06_channel_mirror_export_filter_direct_fallback_clone_edit_silent(
                 "id",
                 "-i",
                 "10,20",
-                "-f",
-                "Media.Size > 0",
                 "-o",
                 str(mirror_json),
             ],
@@ -107,7 +105,7 @@ def test_t4_s06_channel_mirror_export_filter_direct_fallback_clone_edit_silent(
             for fid in cluster.state.uploaded_parts
         } == {sha_a, sha_b}
 
-        # 2. --mode direct with --edit HTML expr clones with edited caption and --silent.
+        # 2. --mode direct with literal --edit HTML clones with edited caption and --silent.
         cluster.state.sent_media.clear()
         cluster.state.uploaded_parts.clear()
         cluster.state.forwarded_messages.clear()
@@ -122,7 +120,7 @@ def test_t4_s06_channel_mirror_export_filter_direct_fallback_clone_edit_silent(
                 "--mode",
                 "direct",
                 "--edit",
-                'Message.Message + " <b>[mirrored]</b>"',
+                "<b>[mirrored]</b>",
                 "--silent",
             ],
             env=env,

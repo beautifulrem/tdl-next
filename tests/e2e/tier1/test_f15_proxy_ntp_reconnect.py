@@ -7,7 +7,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING
 
 import pytest
-from harness.mock_mtproto import MultiDcMockCluster
+from harness.mock_dc_client import MultiDcMockCluster
 from harness.mock_net import MockHttpProxyServer, MockNtpServer, MockSocks5Server
 from helpers_m2 import seed_authenticated_env, seed_mock_media
 

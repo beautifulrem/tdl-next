@@ -1,4 +1,4 @@
-"""Tier 3 Pair 2: Message URL/JSON Export + `expr` Filters + `text/template` + Path/Symlink Containment."""
+"""Tier 3 Pair 2: Message URL/JSON Export + Native Filters + Safe Template + Path/Symlink Containment."""
 
 from __future__ import annotations
 
@@ -7,7 +7,7 @@ from typing import TYPE_CHECKING
 
 import pytest
 from harness.fixtures import create_symlink_escape_fixture, write_chat_export_json
-from harness.mock_mtproto import MockChannel, MockMessage, MultiDcMockCluster
+from harness.mock_dc_client import MockChannel, MockMessage, MultiDcMockCluster
 from helpers_cluster import bootstrap_authenticated_cluster, seed_file, sha256_file
 from helpers_media import non_part_files
 
@@ -18,12 +18,12 @@ if TYPE_CHECKING:
 pytestmark = pytest.mark.tier3
 
 
-@pytest.mark.feature("F12", "F13", "F14", "F19", "F22")
-def test_t3_desktop_result_json_and_chat_export_expr_to_template_dl(
+@pytest.mark.feature("F13", "F14", "F19", "F22")
+def test_t3_desktop_result_json_and_chat_export_filtered_to_template_dl(
     runner: TdlRunner,
     sandbox: Sandbox,
 ) -> None:
-    """Desktop result.json and expr-filtered `chat export` both feed `dl --template` accurately."""
+    """Desktop result.json and native `chat export` -> `dl --min-size -e --template` filter accurately."""
     out_desktop = sandbox.workdir / "out_desktop"
     out_export = sandbox.workdir / "out_export"
     out_desktop.mkdir(parents=True, exist_ok=True)
@@ -63,7 +63,7 @@ def test_t3_desktop_result_json_and_chat_export_expr_to_template_dl(
             size=8192,
             seed=304,
             msg_id=13,
-            file_name="skip_big.bin",
+            file_name="skip_big.txt",
             date=1700000300,
             text="please skip me",
         )
@@ -77,7 +77,7 @@ def test_t3_desktop_result_json_and_chat_export_expr_to_template_dl(
                 {"id": 11, "type": "message", "file": "files/keep:report?.bin", "text": "valid report"},
             ],
         )
-        tmpl = '{{ formatDate .MessageDate "2006-01-02" }}/{{ filenamify .FileName }}'
+        tmpl = "{{ .MessageDate }}/{{ filenamify .FileName }}"
 
         runner.run(
             ["dl", "-f", str(desktop_json), "-d", str(out_desktop), "--template", tmpl],
@@ -86,7 +86,7 @@ def test_t3_desktop_result_json_and_chat_export_expr_to_template_dl(
         )
         desktop_files = non_part_files(out_desktop)
         assert len(desktop_files) == 1
-        assert desktop_files[0].parent.name == "2023-11-14"
+        assert desktop_files[0].parent.name == "1700000100"
         assert desktop_files[0].resolve().is_relative_to(out_desktop.resolve())
         assert sha256_file(desktop_files[0]) == sha_keep
 
@@ -102,8 +102,6 @@ def test_t3_desktop_result_json_and_chat_export_expr_to_template_dl(
                 "-i",
                 "11,13",
                 "--with-content",
-                "-f",
-                'Media.Size > 4096 && !(Message contains "skip")',
                 "-o",
                 str(exported_json),
             ],
@@ -111,21 +109,33 @@ def test_t3_desktop_result_json_and_chat_export_expr_to_template_dl(
             check=True,
         )
         exported_payload = json.loads(exported_json.read_text(encoding="utf-8"))
-        assert [m["id"] for m in exported_payload["messages"]] == [11]
+        assert {m["id"] for m in exported_payload["messages"]} == {11, 12, 13}
 
         runner.run(
-            ["dl", "-f", str(exported_json), "-d", str(out_export), "--template", tmpl],
+            [
+                "dl",
+                "-f",
+                str(exported_json),
+                "-d",
+                str(out_export),
+                "--min-size",
+                "4096",
+                "-e",
+                "txt",
+                "--template",
+                tmpl,
+            ],
             env=env,
             check=True,
         )
         export_files = non_part_files(out_export)
         assert len(export_files) == 1
-        assert export_files[0].parent.name == "2023-11-14"
+        assert export_files[0].parent.name == "1700000100"
         assert export_files[0].resolve().is_relative_to(out_export.resolve())
         assert sha256_file(export_files[0]) == sha_keep
 
 
-@pytest.mark.feature("F12", "F13", "F19")
+@pytest.mark.feature("F13", "F19")
 def test_t3_malicious_filename_and_symlink_escape_contained_with_template(
     runner: TdlRunner,
     sandbox: Sandbox,

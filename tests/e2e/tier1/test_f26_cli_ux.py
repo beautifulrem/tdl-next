@@ -3,7 +3,7 @@ from __future__ import annotations
 import base64
 
 import pytest
-from harness.mock_mtproto import MultiDcMockCluster
+from harness.mock_dc_client import MultiDcMockCluster
 from helpers_m4 import has_ansi_csi, provision_mock_session, seed_m4_channels
 
 pytestmark = pytest.mark.tier1
@@ -23,7 +23,6 @@ def test_f26_t1_help_version_and_command_discovery(runner) -> None:
         "login",
         "backup",
         "recover",
-        "migrate",
         "update",
         "doctor",
         "completion",
@@ -65,7 +64,7 @@ def test_f26_t1_go_command_and_flag_aliases(runner) -> None:
 
     up_help = runner.run(["up", "--help"]).assert_ok()
     assert up_help.stderr == ""
-    for flag in ("-p", "--path", "-c", "--chat", "--topic", "--to", "--group", "--photo", "--rm"):
+    for flag in ("-p", "--path", "-c", "--chat", "--topic", "--caption", "--group", "--photo", "--rm"):
         assert flag in up_help.stdout, f"Expected {flag!r} in `up --help`"
 
     upgrade_help = runner.run(["upgrade", "--help"]).assert_ok()

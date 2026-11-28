@@ -1,4 +1,4 @@
-"""Tier 3 Pair 5: Upload (`--group`, `.thumb`, `--photo`, MP4 metadata) + `--to` Router + `--caption` Expr + `--rm`."""
+"""Tier 3 Pair 5: Upload (`--group`, `.thumb`, `--photo`, MP4 metadata) + `-c`/`--topic` + `--caption` + `--rm`."""
 
 from __future__ import annotations
 
@@ -6,7 +6,7 @@ from typing import TYPE_CHECKING
 
 import pytest
 from harness.fixtures import write_media_file
-from harness.mock_mtproto import FaultRule, MultiDcMockCluster
+from harness.mock_dc_client import FaultRule, MultiDcMockCluster
 from helpers_cluster import (
     bootstrap_authenticated_cluster,
     reassemble_uploaded_parts,
@@ -23,12 +23,12 @@ if TYPE_CHECKING:
 pytestmark = pytest.mark.tier3
 
 
-@pytest.mark.feature("F12", "F20")
-def test_t3_upload_group_album_thumb_mp4_photo_router_caption_rm(
+@pytest.mark.feature("F20")
+def test_t3_upload_group_album_thumb_mp4_photo_topic_caption_rm(
     runner: TdlRunner,
     sandbox: Sandbox,
 ) -> None:
-    """`up --group --photo --rm` pairs `.thumb`, routes MP4 to thread 7, applies `--caption`, and removes sources."""
+    """`up -c --topic --group --photo --rm --caption` pairs `.thumb`, sends album & topic item, and removes sources."""
     pkg_dir = sandbox.workdir / "upload_pkg"
     pkg_dir.mkdir(parents=True, exist_ok=True)
 
@@ -63,13 +63,35 @@ def test_t3_upload_group_album_thumb_mp4_photo_router_caption_rm(
                 "up",
                 "-p",
                 str(pkg_dir),
+                "-i",
+                "mp4",
+                "--photo",
+                "--rm",
+                "-c",
+                "testchannel",
+                "--topic",
+                "7",
+                "--caption",
+                "CLIP video/mp4",
+            ],
+            env=env,
+            timeout=25.0,
+            check=True,
+        )
+        runner.run(
+            [
+                "up",
+                "-p",
+                str(pkg_dir),
+                "-i",
+                "jpg",
                 "--group",
                 "--photo",
                 "--rm",
-                "--to",
-                'FileExt == ".mp4" ? { Peer: "testchannel", Thread: 7 } : "testchannel"',
+                "-c",
+                "testchannel",
                 "--caption",
-                'upper(FileName) + " " + MIME',
+                "IMG1 image/jpeg",
             ],
             env=env,
             timeout=25.0,
@@ -101,12 +123,12 @@ def test_t3_upload_group_album_thumb_mp4_photo_router_caption_rm(
             assert not local_file.exists(), f"Expected {local_file.name} removed after confirmed send"
 
 
-@pytest.mark.feature("F12", "F20")
+@pytest.mark.feature("F20")
 def test_t3_upload_rm_preserves_files_and_thumbs_on_send_failure(
     runner: TdlRunner,
     sandbox: Sandbox,
 ) -> None:
-    """`up --group --rm --to --caption` preserves local media and `.thumb` sidecars on RPC failure."""
+    """`up -c --group --rm --caption` preserves local media and `.thumb` sidecars on RPC failure."""
     pkg_dir = sandbox.workdir / "fail_pkg"
     pkg_dir.mkdir(parents=True, exist_ok=True)
 
@@ -142,8 +164,8 @@ def test_t3_upload_rm_preserves_files_and_thumbs_on_send_failure(
                 str(pkg_dir),
                 "--group",
                 "--rm",
-                "--to",
-                '"testchannel"',
+                "-c",
+                "testchannel",
                 "--caption",
                 "FileName",
             ],
@@ -156,12 +178,12 @@ def test_t3_upload_rm_preserves_files_and_thumbs_on_send_failure(
         assert thumb.is_file() and sha256_file(thumb) == sha_thumb
 
 
-@pytest.mark.feature("F12", "F20")
+@pytest.mark.feature("F20")
 def test_t3_upload_thumb_sidecar_not_uploaded_standalone_and_ext_filter_routing(
     runner: TdlRunner,
     sandbox: Sandbox,
 ) -> None:
-    """`.thumb` sidecars never upload standalone, `-i jpg,mp4` skips `.txt`, and `--to` routes per extension."""
+    """`.thumb` sidecars never upload standalone, `-i jpg`/`-i mp4` skips `.txt`, and `-c` routes per extension."""
     pkg_dir = sandbox.workdir / "filter_route_pkg"
     pkg_dir.mkdir(parents=True, exist_ok=True)
 
@@ -189,9 +211,23 @@ def test_t3_upload_thumb_sidecar_not_uploaded_standalone_and_ext_filter_routing(
                 "-p",
                 str(pkg_dir),
                 "-i",
-                "jpg,mp4",
-                "--to",
-                'FileExt == ".mp4" ? "cjkchannel" : "testchannel"',
+                "jpg",
+                "-c",
+                "testchannel",
+            ],
+            env=env,
+            timeout=25.0,
+            check=True,
+        )
+        runner.run(
+            [
+                "up",
+                "-p",
+                str(pkg_dir),
+                "-i",
+                "mp4",
+                "-c",
+                "cjkchannel",
             ],
             env=env,
             timeout=25.0,

@@ -5,7 +5,7 @@ import signal
 from pathlib import Path
 
 import pytest
-from harness.mock_mtproto import MultiDcMockCluster
+from harness.mock_dc_client import MultiDcMockCluster
 from harness.pty_driver import PtySession
 from helpers_m4 import (
     find_unused_localhost_port,
@@ -17,7 +17,7 @@ from helpers_m4 import (
     seed_m4_channels,
 )
 
-pytestmark = pytest.mark.tier2
+pytestmark = [pytest.mark.tier2, pytest.mark.feature("F28")]
 
 _TUI_READY_RE = re.compile(r"(?i)(transfers|queue|history|chats|network|accounts)")
 _VIEW_KEYWORDS = ("transfers", "queue", "history", "chats", "network", "accounts")

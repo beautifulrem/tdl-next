@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import os
 import re
-import secrets
 import shlex
 import threading
 from pathlib import Path
@@ -13,11 +12,9 @@ from typing import TYPE_CHECKING
 import pytest
 from harness.fixtures import (
     TdataAccount,
-    build_gotd_session_json,
-    write_backup_tdl,
     write_tdata,
 )
-from harness.mock_mtproto import MultiDcMockCluster
+from harness.mock_dc_client import MultiDcMockCluster
 from harness.pty_driver import PtySession
 from helpers_m2 import (
     assert_mode_secure,
@@ -77,9 +74,14 @@ def test_f09_t2_rejects_or_warns_symlink_credential_file(
     outside_target = sandbox.workdir / "outside_target.txt"
     outside_target.write_bytes(b"DO_NOT_OVERWRITE_SECRET")
 
-    # Materialize storage paths first, then replace DB/credential files with symlinks
+    # Materialize storage paths and a native backup first, then replace DB/credential files with symlinks
+    backup = sandbox.workdir / "sym_recover.backup.tdl"
     with MultiDcMockCluster() as cluster:
         seed_authenticated_env(cluster, sandbox, tdl_bin)
+        runner.run(
+            ["backup", "-d", str(backup)],
+            env=headless_env(sandbox),
+        ).assert_ok()
 
     targets = find_sqlite_dbs(sandbox)
     for root in (sandbox.xdg_data, sandbox.xdg_config, sandbox.xdg_state):
@@ -93,11 +95,6 @@ def test_f09_t2_rejects_or_warns_symlink_credential_file(
         path.unlink()
         os.symlink(outside_target, path)
 
-    sess = build_gotd_session_json(1, "127.0.0.1:10443", secrets.token_bytes(256))
-    backup = write_backup_tdl(
-        sandbox.workdir / "sym_recover.backup.tdl",
-        {"default": {"app": b"desktop", "session": sess}},
-    )
     rec_res = runner.run(
         ["recover", "-f", str(backup)],
         env=headless_env(sandbox),

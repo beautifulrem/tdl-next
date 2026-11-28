@@ -1,4 +1,4 @@
-"""Tier 4 Scenario 04: Multi-account concurrent album upload with .thumb, --photo, --to, --caption, --rm."""
+"""Tier 4 Scenario 04: Multi-account concurrent album upload with .thumb, --photo, -c/--topic, --caption, --rm."""
 
 from __future__ import annotations
 
@@ -6,7 +6,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING
 
 import pytest
-from harness.mock_mtproto import MockUser, MultiDcMockCluster
+from harness.mock_dc_client import MockUser, MultiDcMockCluster
 from helpers_cluster import (
     bootstrap_authenticated_cluster,
     reassemble_uploaded_parts,
@@ -40,11 +40,11 @@ def _create_album_dir(base: Path, *, tag_base: int) -> set[str]:
     return shas
 
 
-def test_t4_s04_multi_ns_concurrent_album_upload_thumb_router_caption_rm(
+def test_t4_s04_multi_ns_concurrent_album_upload_thumb_topic_caption_rm(
     runner: TdlRunner,
     sandbox: Sandbox,
 ) -> None:
-    """E2E S04: Concurrent `-n work` & `-n personal` album uploads with --group, --photo, .thumb, --to, --caption, --rm."""
+    """E2E S04: Concurrent `-n work` & `-n personal` album uploads with --group, --photo, .thumb, -c, --topic, --caption, --rm."""
     work_dir = sandbox.workdir / "album_work"
     pers_dir = sandbox.workdir / "album_personal"
     expected_work = _create_album_dir(work_dir, tag_base=10)
@@ -66,8 +66,6 @@ def test_t4_s04_multi_ns_concurrent_album_upload_thumb_router_caption_rm(
         )
 
         cluster.state.audit_log.clear()
-        to_expr = 'FileExt == ".mp4" ? { Peer: "testchannel", Thread: 3 } : "testchannel"'
-        caption_expr = 'FileName + " [" + MIME + "]"'
 
         proc_work = runner.spawn(
             [
@@ -78,10 +76,12 @@ def test_t4_s04_multi_ns_concurrent_album_upload_thumb_router_caption_rm(
                 str(work_dir),
                 "--group",
                 "--photo",
-                "--to",
-                to_expr,
+                "-c",
+                "testchannel",
+                "--topic",
+                "3",
                 "--caption",
-                caption_expr,
+                "album item",
                 "--rm",
             ],
             env=env_work,
@@ -95,10 +95,12 @@ def test_t4_s04_multi_ns_concurrent_album_upload_thumb_router_caption_rm(
                 str(pers_dir),
                 "--group",
                 "--photo",
-                "--to",
-                to_expr,
+                "-c",
+                "testchannel",
+                "--topic",
+                "3",
                 "--caption",
-                caption_expr,
+                "album item",
                 "--rm",
             ],
             env=env_pers,

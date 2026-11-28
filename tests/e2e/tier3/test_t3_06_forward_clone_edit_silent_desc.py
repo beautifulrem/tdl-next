@@ -1,4 +1,4 @@
-"""Tier 3 Pair 6: Forward (`direct` -> `clone` fallback) + `--edit` Expr + `--silent` + `--desc`."""
+"""Tier 3 Pair 6: Forward (`direct` -> `clone` fallback) + `--edit` + `--topic` + `--silent` + `--desc`."""
 
 from __future__ import annotations
 
@@ -6,7 +6,7 @@ from typing import TYPE_CHECKING
 
 import pytest
 from harness.fixtures import write_chat_export_json
-from harness.mock_mtproto import MockChannel, MultiDcMockCluster
+from harness.mock_dc_client import MockChannel, MultiDcMockCluster
 from helpers_cluster import (
     bootstrap_authenticated_cluster,
     reassemble_uploaded_parts,
@@ -21,7 +21,7 @@ if TYPE_CHECKING:
 pytestmark = pytest.mark.tier3
 
 
-@pytest.mark.feature("F12", "F21")
+@pytest.mark.feature("F21")
 def test_t3_forward_noforwards_clone_fallback_and_edit_silent_desc(
     runner: TdlRunner,
     sandbox: Sandbox,
@@ -115,7 +115,7 @@ def test_t3_forward_noforwards_clone_fallback_and_edit_silent_desc(
         }
         assert uploaded_shas == {sha21, sha22, sha23}
 
-        # 2. --edit forces clone with transformed HTML caption and --silent.
+        # 2. --edit forces clone with literal HTML caption and --silent.
         cluster.state.sent_media.clear()
         cluster.state.uploaded_parts.clear()
         runner.run(
@@ -128,7 +128,7 @@ def test_t3_forward_noforwards_clone_fallback_and_edit_silent_desc(
                 "--mode",
                 "direct",
                 "--edit",
-                'Message.Message + " <i>copy</i>"',
+                "first post <i>copy</i>",
                 "--silent",
                 "--desc",
             ],
@@ -149,12 +149,12 @@ def test_t3_forward_noforwards_clone_fallback_and_edit_silent_desc(
         assert sha256_bytes(reassemble_uploaded_parts(cluster, fid)) == sha21
 
 
-@pytest.mark.feature("F12", "F14", "F21")
-def test_t3_forward_to_router_thread_and_dry_run_no_rpc_mutation(
+@pytest.mark.feature("F14", "F21")
+def test_t3_forward_to_topic_and_dry_run_no_rpc_mutation(
     runner: TdlRunner,
     sandbox: Sandbox,
 ) -> None:
-    """`forward --from export.json --to <router> --edit ... --silent --dry-run` performs zero mutations."""
+    """`forward --from export.json --to targetchan --topic 5 --edit ... --silent --dry-run` performs zero mutations."""
     with MultiDcMockCluster() as cluster:
         cluster.state.channels[2002] = MockChannel(
             id=2002,
@@ -202,9 +202,11 @@ def test_t3_forward_to_router_thread_and_dry_run_no_rpc_mutation(
                 "--from",
                 str(export_json),
                 "--to",
-                'Message.ID > 11 ? { Peer: "targetchan", Thread: 5 } : ""',
+                "targetchan",
+                "--topic",
+                "5",
                 "--edit",
-                'Message.Message + " [dry]"',
+                "thread route [dry]",
                 "--silent",
                 "--dry-run",
             ],

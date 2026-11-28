@@ -5,7 +5,7 @@ from __future__ import annotations
 import pytest
 from conftest import Sandbox
 from harness.cli import TdlRunner
-from harness.mock_mtproto import MultiDcMockCluster
+from harness.mock_dc_client import MultiDcMockCluster
 from helpers_cluster import sha256_file
 from helpers_m4 import (
     find_unused_localhost_port,

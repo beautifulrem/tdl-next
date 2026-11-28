@@ -4,7 +4,7 @@ from typing import TYPE_CHECKING
 
 import pytest
 from harness.fixtures import write_chat_export_json
-from harness.mock_mtproto import FaultRule, MockChannel, MultiDcMockCluster
+from harness.mock_dc_client import FaultRule, MockChannel, MultiDcMockCluster
 from helpers_cluster import (
     bootstrap_authenticated_cluster,
     reassemble_uploaded_parts,
@@ -83,7 +83,7 @@ def test_f21_t1_forward_direct_from_url_and_export_json(
         assert not cluster.state.sent_media
 
 
-def test_f21_t1_forward_mode_clone_with_edit_html_expr(
+def test_f21_t1_forward_mode_clone_with_edit_html(
     runner: TdlRunner, sandbox: Sandbox
 ) -> None:
     """`forward --mode clone --edit` downloads, re-uploads, and sends edited media without forwardMessages."""
@@ -118,7 +118,7 @@ def test_f21_t1_forward_mode_clone_with_edit_html_expr(
                 "--mode",
                 "clone",
                 "--edit",
-                '"<b>edited:</b> " + Message.Message',
+                "<b>edited:</b> original caption",
             ],
             env=env,
             check=True,
@@ -193,10 +193,10 @@ def test_f21_t1_protected_chat_auto_fallback_to_clone(
         assert sha256_bytes(reassemble_uploaded_parts(cluster, fid)) == expected_sha
 
 
-def test_f21_t1_to_router_struct_silent_and_single(
+def test_f21_t1_to_topic_silent_and_single(
     runner: TdlRunner, sandbox: Sandbox
 ) -> None:
-    """`--to '{ Peer: ..., Thread: ... }' --silent --single` routes to topic and splits albums."""
+    """`--to targetchan --topic 42 --silent --single` routes to topic and splits albums."""
     with MultiDcMockCluster() as cluster:
         cluster.state.channels[2002] = MockChannel(
             id=2002,
@@ -237,7 +237,9 @@ def test_f21_t1_to_router_struct_silent_and_single(
                 "--from",
                 "https://t.me/c/2001/12",
                 "--to",
-                '{ Peer: "targetchan", Thread: 42 }',
+                "targetchan",
+                "--topic",
+                "42",
                 "--silent",
                 "--single",
             ],

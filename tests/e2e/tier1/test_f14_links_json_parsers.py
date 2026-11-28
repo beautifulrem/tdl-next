@@ -9,7 +9,7 @@ from typing import TYPE_CHECKING
 
 import pytest
 from harness.fixtures import write_chat_export_json
-from harness.mock_mtproto import MockChannel, MockMessage, MultiDcMockCluster
+from harness.mock_dc_client import MockChannel, MockMessage, MultiDcMockCluster
 from helpers_m2 import seed_authenticated_env, seed_mock_media
 
 if TYPE_CHECKING:

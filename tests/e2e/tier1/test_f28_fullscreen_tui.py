@@ -5,7 +5,7 @@ import signal
 from pathlib import Path
 
 import pytest
-from harness.mock_mtproto import MultiDcMockCluster
+from harness.mock_dc_client import MultiDcMockCluster
 from harness.pty_driver import PtySession
 from helpers_m4 import (
     make_clean_pty_env,
@@ -17,7 +17,7 @@ from helpers_m4 import (
     wait_for_cluster_rpc,
 )
 
-pytestmark = pytest.mark.tier1
+pytestmark = [pytest.mark.tier1, pytest.mark.feature("F28")]
 
 _TUI_READY_RE = re.compile(r"(?i)(transfers|queue|history|chats|network|accounts)")
 

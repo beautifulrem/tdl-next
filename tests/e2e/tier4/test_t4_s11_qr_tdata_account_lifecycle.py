@@ -2,15 +2,13 @@
 
 from __future__ import annotations
 
-import hashlib
 import re
-import struct
 from pathlib import Path
 from typing import TYPE_CHECKING
 
 import pytest
 from harness.fixtures import TdataAccount, make_deterministic_bytes, write_tdata
-from harness.mock_mtproto import MockUser, MultiDcMockCluster
+from harness.mock_dc_client import MockUser, MultiDcMockCluster
 from harness.pty_driver import PtySession
 from helpers_m2 import (
     assert_mode_secure,
@@ -71,9 +69,7 @@ def test_t4_s11_qr_2fa_and_tdata_passcode_account_lifecycle(
 
         # 2. Desktop tdata import with passcode from Linux snap-style directory layout.
         desk_auth_key = make_deterministic_bytes(256, seed=1102)
-        desk_key_id = struct.unpack("<q", hashlib.sha1(desk_auth_key).digest()[12:20])[0]
-        cluster.state.auth_keys[desk_key_id] = desk_auth_key
-        cluster.state.authorized_keys.add(desk_key_id)
+        cluster.seed_auth_key(desk_auth_key)
 
         snap_root = (
             sandbox.home

@@ -12,8 +12,9 @@ from harness.fixtures import (
     write_corrupted_file,
     write_corrupted_sqlite,
 )
-from harness.mock_mtproto import MultiDcMockCluster
+from harness.mock_dc_client import MultiDcMockCluster
 from harness.mock_net import MockHttpProxyServer
+from helpers_cluster import sha256_file
 from helpers_m2 import (
     assert_no_secrets_in_tree,
     find_sqlite_dbs,
@@ -22,7 +23,6 @@ from helpers_m2 import (
     seed_mock_media,
     write_zstd_bomb_backup_tdl,
 )
-from helpers_cluster import sha256_file
 from helpers_media import non_part_files
 
 pytestmark = pytest.mark.tier4

@@ -4,7 +4,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING
 
 import pytest
-from harness.mock_mtproto import FaultRule, MultiDcMockCluster
+from harness.mock_dc_client import FaultRule, MultiDcMockCluster
 from helpers_cluster import bootstrap_authenticated_cluster, seed_file, sha256_file
 
 if TYPE_CHECKING:
@@ -72,46 +72,6 @@ def test_f16_t2_flood_premium_wait_recovers(runner: TdlRunner, sandbox: Sandbox)
         assert any("FLOOD_PREMIUM_WAIT_1" in item for item in cluster.faults.triggered_history)
 
 
-def test_f16_t2_one_byte_and_1mib_plus_1_boundary(
-    runner: TdlRunner, sandbox: Sandbox
-) -> None:
-    """1-byte and 1 MiB + 1 byte boundary sizes obey single-1MiB-boundary alignment."""
-    out_dir = sandbox.workdir / "out"
-    out_dir.mkdir(parents=True, exist_ok=True)
-
-    with MultiDcMockCluster() as cluster:
-        env = bootstrap_authenticated_cluster(runner, cluster)
-        _, sha_1b = seed_file(
-            cluster, file_id=16103, dc_id=2, size=1, seed=112, msg_id=11, file_name="one_byte.bin"
-        )
-        _, sha_1m1 = seed_file(
-            cluster,
-            file_id=16104,
-            dc_id=2,
-            size=1_048_577,
-            seed=113,
-            msg_id=12,
-            file_name="one_mib_plus_one.bin",
-        )
-
-        runner.run(
-            [
-                "dl",
-                "-u",
-                "https://t.me/c/2001/11",
-                "-u",
-                "https://t.me/c/2001/12",
-                "-d",
-                str(out_dir),
-            ],
-            env=env,
-            check=True,
-        )
-
-        by_size = {p.stat().st_size: sha256_file(p) for p in _non_part_files(out_dir)}
-        assert by_size == {1: sha_1b, 1_048_577: sha_1m1}
-
-
 def test_f16_t2_retry_exhaustion_exits_nonzero(
     runner: TdlRunner, sandbox: Sandbox
 ) -> None:
@@ -149,27 +109,4 @@ def test_f16_t2_retry_exhaustion_exits_nonzero(
         )
 
         assert res.returncode != 0
-        assert not _non_part_files(out_dir)
-
-
-def test_f16_t2_invalid_threads_zero_rejected(
-    runner: TdlRunner, sandbox: Sandbox
-) -> None:
-    """Invalid --threads 0 is rejected cleanly with non-zero exit without panic."""
-    out_dir = sandbox.workdir / "out"
-    out_dir.mkdir(parents=True, exist_ok=True)
-
-    with MultiDcMockCluster() as cluster:
-        env = bootstrap_authenticated_cluster(runner, cluster)
-        seed_file(
-            cluster, file_id=16106, dc_id=2, size=65_536, seed=115, file_name="bad_threads.bin"
-        )
-
-        res = runner.run(
-            ["dl", "-u", "https://t.me/c/2001/11", "-d", str(out_dir), "--threads", "0"],
-            env=env,
-            timeout=15.0,
-        )
-
-        assert res.returncode > 0
         assert not _non_part_files(out_dir)

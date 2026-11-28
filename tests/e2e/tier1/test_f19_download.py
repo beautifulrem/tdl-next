@@ -6,7 +6,7 @@ from typing import TYPE_CHECKING
 
 import pytest
 from harness.fixtures import write_chat_export_json
-from harness.mock_mtproto import MultiDcMockCluster
+from harness.mock_dc_client import MultiDcMockCluster
 from helpers_cluster import bootstrap_authenticated_cluster, seed_file, sha256_file
 
 if TYPE_CHECKING:
@@ -256,3 +256,70 @@ def test_f19_t1_rewrite_ext_and_desc_order(
         assert len(files) == 2
         assert all(f.suffix.lower() == ".png" for f in files)
         assert {sha256_file(f) for f in files} == {sha11, sha12}
+
+
+def test_f19_t1_template_lower_and_upper_transforms(
+    runner: TdlRunner, sandbox: Sandbox
+) -> None:
+    """`dl --template` supports `lower` and `upper` safe filename transforms."""
+    out_lower = sandbox.workdir / "out_lower"
+    out_upper = sandbox.workdir / "out_upper"
+    out_lower.mkdir(parents=True, exist_ok=True)
+    out_upper.mkdir(parents=True, exist_ok=True)
+
+    with MultiDcMockCluster() as cluster:
+        env = bootstrap_authenticated_cluster(runner, cluster)
+        _, sha_low = seed_file(
+            cluster,
+            file_id=19030,
+            dc_id=2,
+            size=4096,
+            seed=82,
+            msg_id=11,
+            file_name="My Sample Video.MP4",
+        )
+        _, sha_up = seed_file(
+            cluster,
+            file_id=19031,
+            dc_id=2,
+            size=4096,
+            seed=83,
+            msg_id=12,
+            file_name="upper_case.bin",
+        )
+
+        runner.run(
+            [
+                "dl",
+                "-u",
+                "https://t.me/testchannel/11",
+                "-d",
+                str(out_lower),
+                "--template",
+                "{{ .DialogID }}_{{ .MessageID }}_{{ lower .FileName }}",
+            ],
+            env=env,
+            check=True,
+        )
+        low_files = _non_part_files(out_lower)
+        assert len(low_files) == 1
+        assert re.fullmatch(r"(?:-100)?2001_11_my sample video\.mp4", low_files[0].name)
+        assert sha256_file(low_files[0]) == sha_low
+
+        runner.run(
+            [
+                "dl",
+                "-u",
+                "https://t.me/testchannel/12",
+                "-d",
+                str(out_upper),
+                "--template",
+                "{{ upper .FileName }}",
+            ],
+            env=env,
+            check=True,
+        )
+        up_files = _non_part_files(out_upper)
+        assert len(up_files) == 1
+        assert up_files[0].name == "UPPER_CASE.BIN"
+        assert sha256_file(up_files[0]) == sha_up

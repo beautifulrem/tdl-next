@@ -4,7 +4,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING
 
 import pytest
-from harness.mock_mtproto import MultiDcMockCluster
+from harness.mock_dc_client import MultiDcMockCluster
 from helpers_cluster import bootstrap_authenticated_cluster, seed_file, sha256_file
 
 if TYPE_CHECKING:
@@ -189,6 +189,7 @@ def test_f18_t1_cdn_multi_megabyte_fetches_hashes_and_mixed_batch(
             file_name="direct.bin",
             cdn_enabled=False,
         )
+        cluster.faults.set_partial_cdn_hashes_max_blocks(8)
         cluster.state.audit_log.clear()
 
         runner.run(
