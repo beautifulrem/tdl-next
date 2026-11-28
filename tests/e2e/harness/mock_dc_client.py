@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import atexit
 import base64
+import contextlib
 import hashlib
 import http.client
 import json
@@ -945,23 +946,12 @@ class MockClusterState:
         self.files.clear()
         dict.clear(self.channels)
         dict.clear(self.messages)
-        self._seed_defaults()
+        self._populate_local_defaults()
 
-    def _seed_defaults(self) -> None:
+    def _populate_local_defaults(self) -> None:
+        """Mirror default user 1001, channel 2001, and msg 10 already seeded by `tdl-mock-dc`."""
         default_user = MockUser()
         self._self_user = default_user
-        self._http.post("/v1/seed/user", default_user.to_dict())
-        self._http.post(
-            "/v1/auth_config",
-            {
-                "expected_phone_code": self._expected_phone_code,
-                "require_2fa": False,
-                "qr_polls_before_success": self._qr_polls_before_success,
-                "qr_migrate_dc": None,
-                "self_user": default_user.to_dict(),
-            },
-        )
-
         default_ch = MockChannel(
             id=2001,
             access_hash=222233334444,
@@ -977,11 +967,7 @@ class MockClusterState:
             text="Hello from mock channel",
         )
         self.channels.set_local(2001, default_ch)
-        self._sync_channel(default_ch)
-        self._sync_channel_participants(default_ch)
-
         self.messages.set_local(2001, [default_msg])
-        self._sync_message(default_msg)
 
     def _fetch_state(self) -> dict[str, Any]:
         return self._http.get("/v1/state")
@@ -1228,6 +1214,48 @@ class MockClusterState:
         return {int(x) for x in data.get("active_takeouts", [])}
 
 
+@dataclass
+class _PooledMockDaemon:
+    bin_path: Path
+    host: str
+    proc: subprocess.Popen[bytes]
+    control_url: str
+    dc1_endpoint: str
+    public_key_pem: str
+    cdn_public_key_pem: str
+    dc_ports: dict[tuple[int, bool], int]
+    http: _ControlHttpClient
+
+
+def _terminate_proc(proc: subprocess.Popen[bytes]) -> None:
+    if proc.poll() is None:
+        try:
+            os.killpg(proc.pid, signal.SIGTERM)
+        except ProcessLookupError:
+            pass
+        except PermissionError:
+            proc.terminate()
+        try:
+            proc.wait(timeout=3.0)
+        except subprocess.TimeoutExpired:
+            try:
+                os.killpg(proc.pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+            except PermissionError:
+                proc.kill()
+            with contextlib.suppress(subprocess.TimeoutExpired):
+                proc.wait(timeout=3.0)
+    for stream in (proc.stdin, proc.stdout, proc.stderr):
+        if stream is not None:
+            with contextlib.suppress(OSError):
+                stream.close()
+
+
+_POOL_LOCK = threading.Lock()
+_IDLE_DAEMONS: list[_PooledMockDaemon] = []
+
+
 class MultiDcMockCluster:
     """Subprocess & HTTP control-plane wrapper around the `tdl-mock-dc` Rust server."""
 
@@ -1235,9 +1263,13 @@ class MultiDcMockCluster:
         self,
         host: str = "127.0.0.1",
         binary_path: Path | str | None = None,
+        *,
+        reuse: bool | None = None,
     ) -> None:
         self._host = host
         self._binary_path = binary_path
+        self._reuse = (binary_path is None and host == "127.0.0.1") if reuse is None else bool(reuse)
+        self._leased_daemon: _PooledMockDaemon | None = None
         self._proc: subprocess.Popen[bytes] | None = None
         self._http: _ControlHttpClient | None = None
         self._state: MockClusterState | None = None
@@ -1291,11 +1323,41 @@ class MultiDcMockCluster:
             "TDL_TEST_CDN_PUBKEY": self.cdn_public_key_pem,
         }
 
+    def _attach_daemon(self, daemon: _PooledMockDaemon, *, leased: bool) -> None:
+        self._leased_daemon = daemon if leased else None
+        self._proc = daemon.proc
+        self._control_url = daemon.control_url
+        self._dc1_endpoint = daemon.dc1_endpoint
+        self._public_key_pem = daemon.public_key_pem
+        self._cdn_public_key_pem = daemon.cdn_public_key_pem
+        self._http = daemon.http
+        self._state = MockClusterState(daemon.http, daemon.dc_ports)
+        self._state._populate_local_defaults()
+
     def start(self, *, startup_timeout: float = 10.0) -> MultiDcMockCluster:
         if self._proc is not None:
             return self
 
         bin_path = resolve_mock_dc_bin(self._binary_path)
+        if self._reuse:
+            while True:
+                candidate: _PooledMockDaemon | None = None
+                with _POOL_LOCK:
+                    for idx, item in enumerate(_IDLE_DAEMONS):
+                        if item.bin_path == bin_path and item.host == self._host:
+                            candidate = _IDLE_DAEMONS.pop(idx)
+                            break
+                if candidate is None:
+                    break
+                if candidate.proc.poll() is None:
+                    try:
+                        candidate.http.post("/v1/reset", {}, timeout=5.0)
+                        self._attach_daemon(candidate, leased=True)
+                        return self
+                    except (OSError, RuntimeError):
+                        pass
+                _terminate_proc(candidate.proc)
+
         proc = subprocess.Popen(
             [str(bin_path), "--control-addr", f"{self._host}:0"],
             stdin=subprocess.DEVNULL,
@@ -1307,20 +1369,29 @@ class MultiDcMockCluster:
 
         try:
             handshake = self._read_startup_handshake(proc, timeout=startup_timeout)
-            self._control_url = str(handshake["control_url"]).rstrip("/")
-            self._dc1_endpoint = str(handshake["dc1_endpoint"])
-            self._public_key_pem = str(handshake["dc_pubkey_pem"])
-            self._cdn_public_key_pem = str(handshake["cdn_pubkey_pem"])
+            control_url = str(handshake["control_url"]).rstrip("/")
+            dc1_endpoint = str(handshake["dc1_endpoint"])
+            public_key_pem = str(handshake["dc_pubkey_pem"])
+            cdn_public_key_pem = str(handshake["cdn_pubkey_pem"])
             dc_ports = _parse_dc_ports(handshake.get("dc_ports", {}))
 
-            http = _ControlHttpClient(self._control_url)
+            http = _ControlHttpClient(control_url)
             health = http.get("/v1/health", timeout=5.0)
             if not health.get("ok"):
                 raise RuntimeError(f"tdl-mock-dc /v1/health returned unexpected payload: {health!r}")
 
-            self._http = http
-            self._state = MockClusterState(http, dc_ports)
-            self._state._seed_defaults()
+            daemon = _PooledMockDaemon(
+                bin_path=bin_path,
+                host=self._host,
+                proc=proc,
+                control_url=control_url,
+                dc1_endpoint=dc1_endpoint,
+                public_key_pem=public_key_pem,
+                cdn_public_key_pem=cdn_public_key_pem,
+                dc_ports=dc_ports,
+                http=http,
+            )
+            self._attach_daemon(daemon, leased=self._reuse)
             return self
         except Exception:
             self.stop()
@@ -1386,37 +1457,18 @@ class MultiDcMockCluster:
         )
 
     def stop(self) -> None:
+        leased = self._leased_daemon
+        self._leased_daemon = None
         proc = self._proc
         self._proc = None
-        if proc is not None:
-            if proc.poll() is None:
-                try:
-                    os.killpg(proc.pid, signal.SIGTERM)
-                except ProcessLookupError:
-                    pass
-                except PermissionError:
-                    proc.terminate()
-                try:
-                    proc.wait(timeout=3.0)
-                except subprocess.TimeoutExpired:
-                    try:
-                        os.killpg(proc.pid, signal.SIGKILL)
-                    except ProcessLookupError:
-                        pass
-                    except PermissionError:
-                        proc.kill()
-                    try:
-                        proc.wait(timeout=3.0)
-                    except subprocess.TimeoutExpired:
-                        pass
-            for stream in (proc.stdin, proc.stdout, proc.stderr):
-                if stream is not None:
-                    try:
-                        stream.close()
-                    except OSError:
-                        pass
         self._http = None
         self._state = None
+        if leased is not None and proc is not None and proc.poll() is None:
+            with _POOL_LOCK:
+                _IDLE_DAEMONS.append(leased)
+            return
+        if proc is not None:
+            _terminate_proc(proc)
 
     def reset(self) -> None:
         if self._http is None or self._state is None:
@@ -1467,8 +1519,13 @@ _SHARED_NET_LOCK = threading.Lock()
 _SHARED_NET_CLUSTER: MultiDcMockCluster | None = None
 
 
-def _shutdown_shared_net_cluster() -> None:
+def shutdown_mock_dc_pool() -> None:
     global _SHARED_NET_CLUSTER
+    with _POOL_LOCK:
+        daemons = list(_IDLE_DAEMONS)
+        _IDLE_DAEMONS.clear()
+    for d in daemons:
+        _terminate_proc(d.proc)
     with _SHARED_NET_LOCK:
         cluster = _SHARED_NET_CLUSTER
         _SHARED_NET_CLUSTER = None
@@ -1476,7 +1533,7 @@ def _shutdown_shared_net_cluster() -> None:
         cluster.stop()
 
 
-atexit.register(_shutdown_shared_net_cluster)
+atexit.register(shutdown_mock_dc_pool)
 
 
 def _get_shared_net_http() -> _ControlHttpClient:
@@ -1490,7 +1547,7 @@ def _get_shared_net_http() -> _ControlHttpClient:
         ):
             if _SHARED_NET_CLUSTER is not None:
                 _SHARED_NET_CLUSTER.stop()
-            cluster = MultiDcMockCluster()
+            cluster = MultiDcMockCluster(reuse=False)
             cluster.start()
             _SHARED_NET_CLUSTER = cluster
         assert _SHARED_NET_CLUSTER._http is not None
@@ -1526,4 +1583,5 @@ __all__ = [
     "MockUser",
     "MultiDcMockCluster",
     "resolve_mock_dc_bin",
+    "shutdown_mock_dc_pool",
 ]

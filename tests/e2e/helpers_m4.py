@@ -1,8 +1,6 @@
 from __future__ import annotations
 
-import hashlib
 import re
-import socket
 import time
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
@@ -11,11 +9,11 @@ from typing import TYPE_CHECKING
 from harness.fixtures import make_deterministic_bytes
 from harness.mock_dc_client import (
     MockChannel,
-    MockFile,
     MockMessage,
     MultiDcMockCluster,
 )
 from harness.pty_driver import PtySession
+from helpers_cluster import free_tcp_port, seed_file
 
 if TYPE_CHECKING:
     from conftest import Sandbox
@@ -69,9 +67,7 @@ def make_clean_pty_env(
 
 
 def find_unused_localhost_port() -> int:
-    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
-        sock.bind(("127.0.0.1", 0))
-        return int(sock.getsockname()[1])
+    return free_tcp_port()
 
 
 def strip_ansi(text: str) -> str:
@@ -215,16 +211,17 @@ def seed_download_files(
 ) -> list[SeededFile]:
     seeded: list[SeededFile] = []
     for msg_id, file_name, size, seed in specs:
-        data = make_deterministic_bytes(size, seed=seed)
-        sha = hashlib.sha256(data).hexdigest()
         file_id = 10_000 + msg_id + (chat_id * 100)
-        mf = MockFile(
+        _mf, sha = seed_file(
+            cluster,
             file_id=file_id,
             dc_id=dc_id,
-            data=data,
+            size=size,
+            seed=seed,
             file_name=file_name,
+            chat_id=chat_id,
+            msg_id=msg_id,
         )
-        cluster.state.register_file(mf, chat_id=chat_id, msg_id=msg_id)
         seeded.append(
             SeededFile(
                 msg_id=msg_id,

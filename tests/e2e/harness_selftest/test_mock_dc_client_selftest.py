@@ -145,6 +145,18 @@ def test_mock_dc_cluster_lifecycle_health_env_and_reset(tdl_mock_dc_bin: Path) -
 
     assert proc.poll() is not None
 
+    with MultiDcMockCluster() as c1:
+        assert c1._proc is not None
+        pid1 = c1._proc.pid
+        c1.state.expected_phone_code = "99999"
+        c1.state.channels[2999] = MockChannel(id=2999, access_hash=2999111, title="Ephemeral")
+    with MultiDcMockCluster() as c2:
+        assert c2._proc is not None
+        assert c2._proc.pid == pid1
+        assert c2.state.expected_phone_code == "12345"
+        assert 2001 in c2.state.channels
+        assert 2999 not in c2.state.channels
+
 
 def test_mock_dc_cluster_seeding_reactive_mutations_faults_and_inspection(
     tdl_mock_dc_bin: Path,

@@ -3,8 +3,6 @@ set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "$SCRIPT_DIR/../.." && pwd)"
-VENV_DIR="$SCRIPT_DIR/.venv"
-STAMP_FILE="$VENV_DIR/.deps_stamp"
 
 export TDL_E2E_TARGET="${TDL_E2E_TARGET:-rust}"
 if [[ "$TDL_E2E_TARGET" != "rust" ]]; then
@@ -28,28 +26,14 @@ if [[ -z "${TDL_MOCK_DC_BIN:-}" && "$TDL_E2E_TARGET" == "rust" ]]; then
     fi
 fi
 
+export PYTHONPATH="$SCRIPT_DIR${PYTHONPATH:+:$PYTHONPATH}"
 if [[ -n "${TDL_E2E_PYTHON:-}" ]]; then
-    PYTHON_BIN="$TDL_E2E_PYTHON"
-else
-    if ! command -v uv >/dev/null 2>&1; then
-        echo "Error: 'uv' is required to manage $VENV_DIR (or set TDL_E2E_PYTHON)" >&2
-        exit 2
-    fi
-
-    PYPROJECT_HASH="$(shasum -a 256 "$SCRIPT_DIR/pyproject.toml" 2>/dev/null | awk '{print $1}' || sha256sum "$SCRIPT_DIR/pyproject.toml" | awk '{print $1}')"
-    if [[ ! -x "$VENV_DIR/bin/python" ]]; then
-        uv venv --python 3.13 "$VENV_DIR" >/dev/null
-    fi
-
-    if [[ ! -f "$STAMP_FILE" ]] || [[ "$(cat "$STAMP_FILE")" != "$PYPROJECT_HASH" ]]; then
-        DEPS=("pytest>=8.3" "cryptography>=49.0" "aiohttp>=3.14" "zstandard>=0.25")
-        if ! uv pip install --python "$VENV_DIR/bin/python" --offline "${DEPS[@]}" >/dev/null 2>&1; then
-            uv pip install --python "$VENV_DIR/bin/python" "${DEPS[@]}" >/dev/null
-        fi
-        printf '%s' "$PYPROJECT_HASH" > "$STAMP_FILE"
-    fi
-    PYTHON_BIN="$VENV_DIR/bin/python"
+    exec "$TDL_E2E_PYTHON" -m pytest "$SCRIPT_DIR" "$@"
 fi
 
-export PYTHONPATH="$SCRIPT_DIR${PYTHONPATH:+:$PYTHONPATH}"
-exec "$PYTHON_BIN" -m pytest "$SCRIPT_DIR" "$@"
+if ! command -v uv >/dev/null 2>&1; then
+    echo "Error: 'uv' is required to run E2E tests (or set TDL_E2E_PYTHON)" >&2
+    exit 2
+fi
+
+exec uv run --locked --project "$SCRIPT_DIR" pytest "$SCRIPT_DIR" "$@"

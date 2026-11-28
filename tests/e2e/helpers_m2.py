@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-import hashlib
 import os
 import re
 import sqlite3
@@ -11,11 +10,11 @@ from typing import TYPE_CHECKING
 import zstandard as zstd
 from harness.fixtures import (
     TdataAccount,
-    make_deterministic_bytes,
     write_tdata,
 )
-from harness.mock_dc_client import MockFile, MockMessage, MultiDcMockCluster
+from harness.mock_dc_client import MockMessage, MultiDcMockCluster
 from harness.pty_driver import PtySession
+from helpers_cluster import seed_file
 
 if TYPE_CHECKING:
     from conftest import Sandbox
@@ -236,20 +235,21 @@ def seed_mock_media(
     mime_type: str = "application/octet-stream",
 ) -> tuple[MockMessage, bytes, str]:
     """Seed deterministic media bytes into `cluster` and return `(msg, data, sha256_hex)`."""
-    data = make_deterministic_bytes(size, seed=seed)
-    sha256_hex = hashlib.sha256(data).hexdigest()
-    mock_file = MockFile(
+    mock_file, sha256_hex = seed_file(
+        cluster,
         file_id=file_id,
         dc_id=dc_id,
-        data=data,
+        size=size,
+        seed=seed,
         file_name=file_name,
         mime_type=mime_type,
+        chat_id=chat_id,
+        msg_id=msg_id,
+        date=date,
+        text=text,
     )
-    msg = cluster.state.register_file(mock_file, chat_id=chat_id, msg_id=msg_id)
-    msg.date = date
-    if text:
-        msg.text = text
-    return msg, data, sha256_hex
+    msg = cluster.state.messages[chat_id][-1]
+    return msg, mock_file.data, sha256_hex
 
 
 def login_via_code_pty(

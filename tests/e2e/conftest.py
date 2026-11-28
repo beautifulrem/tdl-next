@@ -1,17 +1,39 @@
 from __future__ import annotations
 
+import contextlib
+import locale
 import os
+import sys
 from collections.abc import Iterator, Mapping
 from dataclasses import dataclass
 from pathlib import Path
 
 import pytest
 from harness.cli import TdlRunner
+from harness.mock_dc_client import MultiDcMockCluster, shutdown_mock_dc_pool
 
 E2E_ROOT = Path(__file__).resolve().parent
 REPO_ROOT = E2E_ROOT.parent.parent
 
 _BLOCKED_LIVE_KEY = pytest.StashKey[list[str]]()
+
+
+def _detect_utf8_locale() -> str:
+    prev = locale.setlocale(locale.LC_CTYPE)
+    try:
+        for candidate in ("C.UTF-8", "en_US.UTF-8", "UTF-8"):
+            try:
+                locale.setlocale(locale.LC_CTYPE, candidate)
+            except locale.Error:
+                continue
+            return candidate
+    finally:
+        with contextlib.suppress(locale.Error):
+            locale.setlocale(locale.LC_CTYPE, prev)
+    return "en_US.UTF-8" if sys.platform == "darwin" else "C.UTF-8"
+
+
+UTF8_LOCALE = _detect_utf8_locale()
 
 
 @dataclass(frozen=True)
@@ -64,8 +86,8 @@ class Sandbox:
                 "XDG_CACHE_HOME": str(self.xdg_cache),
                 "NO_COLOR": "1",
                 "TERM": "xterm-256color",
-                "LC_ALL": "C.UTF-8",
-                "LANG": "C.UTF-8",
+                "LC_ALL": UTF8_LOCALE,
+                "LANG": UTF8_LOCALE,
             }
         )
         if extra:
@@ -149,8 +171,19 @@ def runner(tdl_bin: Path, sandbox: Sandbox) -> Iterator[TdlRunner]:
         r.cleanup()
 
 
+@pytest.fixture
+def cluster() -> Iterator[MultiDcMockCluster]:
+    with MultiDcMockCluster() as c:
+        yield c
+
+
 def pytest_configure(config: pytest.Config) -> None:
     config.stash[_BLOCKED_LIVE_KEY] = []
+
+
+def pytest_sessionfinish(session: pytest.Session, exitstatus: int) -> None:
+    del session, exitstatus
+    shutdown_mock_dc_pool()
 
 
 def pytest_runtest_setup(item: pytest.Item) -> None:

@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import locale
 import os
 import signal
 import subprocess
@@ -31,6 +32,12 @@ def test_sandbox_strips_ambient_tdl_env_and_isolates_paths(sandbox, monkeypatch)
     assert env["XDG_CONFIG_HOME"] == str(sandbox.xdg_config)
     assert env["XDG_DATA_HOME"] == str(sandbox.xdg_data)
     assert env["NO_COLOR"] == "1"
+    assert env["LC_ALL"] == env["LANG"]
+    prev_loc = locale.setlocale(locale.LC_CTYPE)
+    try:
+        locale.setlocale(locale.LC_CTYPE, env["LC_ALL"])
+    finally:
+        locale.setlocale(locale.LC_CTYPE, prev_loc)
 
 
 def test_tdl_runner_json_jsonl_and_spawn_kill_cleanup(sandbox, tmp_path: Path) -> None:
