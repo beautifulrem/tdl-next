@@ -1,0 +1,261 @@
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex as StdMutex};
+use std::time::Duration;
+
+use tdl_protocol::{MtprotoBackend, ProtocolError, TakeoutConfig, TakeoutSessionId};
+use tokio::sync::Mutex;
+use tokio::task::JoinHandle;
+
+use crate::cancel::CancelToken;
+use crate::error::EngineError;
+use crate::events::{EngineEvent, EngineEventBus, RateLimitKind};
+
+#[derive(Debug)]
+struct TakeoutSlot {
+    id: Option<TakeoutSessionId>,
+    active_users: Arc<AtomicUsize>,
+    finished: Arc<AtomicBool>,
+}
+
+/// RAII lease on an active Telegram takeout session.
+///
+/// If dropped without calling [`TakeoutLease::finish`], `Drop` spawns an async cleanup
+/// calling `finish_takeout(id, false)` once the last active lease is released.
+pub struct TakeoutLease {
+    id: TakeoutSessionId,
+    backend: Arc<dyn MtprotoBackend>,
+    active_users: Arc<AtomicUsize>,
+    finished: Arc<AtomicBool>,
+    cleanup_task: Arc<StdMutex<Vec<JoinHandle<()>>>>,
+    rt: tokio::runtime::Handle,
+    explicitly_finished: bool,
+}
+
+impl std::fmt::Debug for TakeoutLease {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("TakeoutLease")
+            .field("id", &self.id)
+            .field("active_users", &self.active_users.load(Ordering::Relaxed))
+            .finish()
+    }
+}
+
+impl TakeoutLease {
+    /// Returns the active [`TakeoutSessionId`].
+    pub fn id(&self) -> TakeoutSessionId {
+        self.id
+    }
+
+    /// Explicitly finishes the takeout session if this is the last active lease (or forces finish).
+    pub async fn finish(mut self, success: bool) -> Result<(), EngineError> {
+        self.explicitly_finished = true;
+        let prev = self.active_users.fetch_sub(1, Ordering::AcqRel);
+        if prev <= 1 {
+            let rx = {
+                let mut guard = self
+                    .cleanup_task
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                if !self.finished.swap(true, Ordering::AcqRel) {
+                    let id = self.id;
+                    let backend = Arc::clone(&self.backend);
+                    let (tx, rx) = tokio::sync::oneshot::channel();
+                    let handle = self.rt.spawn(async move {
+                        let res = backend.finish_takeout(id, success).await;
+                        let _ = tx.send(res);
+                    });
+                    guard.retain(|h| !h.is_finished());
+                    guard.push(handle);
+                    Some(rx)
+                } else {
+                    None
+                }
+            };
+            if let Some(rx) = rx {
+                return match rx.await {
+                    Ok(res) => Ok(res?),
+                    Err(_) => Err(EngineError::Canceled),
+                };
+            }
+        }
+        Ok(())
+    }
+}
+
+impl Drop for TakeoutLease {
+    fn drop(&mut self) {
+        if self.explicitly_finished {
+            return;
+        }
+        let prev = self.active_users.fetch_sub(1, Ordering::AcqRel);
+        if prev <= 1 {
+            let mut guard = self
+                .cleanup_task
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if !self.finished.swap(true, Ordering::AcqRel) {
+                let backend = Arc::clone(&self.backend);
+                let id = self.id;
+                let handle = self.rt.spawn(async move {
+                    if let Err(err) = backend.finish_takeout(id, false).await {
+                        tracing::warn!(takeout_id = id.0, error = %err, "fallback finish_takeout failed");
+                    }
+                });
+                guard.retain(|h| !h.is_finished());
+                guard.push(handle);
+            }
+        }
+    }
+}
+
+/// Lock-free coordinator for `account.initTakeoutSession` / `account.finishTakeoutSession`.
+///
+/// Never holds any `MediaPool` or `DcPoolCoordinator` lock across network awaits.
+pub struct TakeoutManager {
+    backend: Arc<dyn MtprotoBackend>,
+    config: TakeoutConfig,
+    bus: EngineEventBus,
+    slot: Mutex<TakeoutSlot>,
+    cleanup_task: Arc<StdMutex<Vec<JoinHandle<()>>>>,
+    rt: tokio::runtime::Handle,
+}
+
+impl std::fmt::Debug for TakeoutManager {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("TakeoutManager")
+            .field("config", &self.config)
+            .finish()
+    }
+}
+
+impl TakeoutManager {
+    /// Creates a new takeout manager for `backend` and `config`.
+    pub fn new(
+        backend: Arc<dyn MtprotoBackend>,
+        config: TakeoutConfig,
+        bus: EngineEventBus,
+    ) -> Self {
+        Self {
+            backend,
+            config,
+            bus,
+            slot: Mutex::new(TakeoutSlot {
+                id: None,
+                active_users: Arc::new(AtomicUsize::new(0)),
+                finished: Arc::new(AtomicBool::new(false)),
+            }),
+            cleanup_task: Arc::new(StdMutex::new(Vec::new())),
+            rt: tokio::runtime::Handle::current(),
+        }
+    }
+
+    /// Acquires a shared [`TakeoutLease`], initializing a session if none is active
+    /// and cooperatively retrying `TAKEOUT_INIT_DELAY_X`.
+    pub async fn acquire(&self, cancel: &CancelToken) -> Result<TakeoutLease, EngineError> {
+        loop {
+            if cancel.is_cancelled() {
+                return Err(EngineError::Canceled);
+            }
+
+            let delay_secs = {
+                let mut guard = self.slot.lock().await;
+                if let Some(id) = guard.id
+                    && !guard.finished.load(Ordering::Acquire)
+                    && guard
+                        .active_users
+                        .fetch_update(Ordering::AcqRel, Ordering::Acquire, |n| {
+                            (n > 0).then_some(n + 1)
+                        })
+                        .is_ok()
+                {
+                    return Ok(TakeoutLease {
+                        id,
+                        backend: Arc::clone(&self.backend),
+                        active_users: Arc::clone(&guard.active_users),
+                        finished: Arc::clone(&guard.finished),
+                        cleanup_task: Arc::clone(&self.cleanup_task),
+                        rt: self.rt.clone(),
+                        explicitly_finished: false,
+                    });
+                }
+
+                match self.backend.init_takeout(&self.config).await {
+                    Ok(id) => {
+                        let active_users = Arc::new(AtomicUsize::new(1));
+                        let finished = Arc::new(AtomicBool::new(false));
+                        guard.id = Some(id);
+                        guard.active_users = Arc::clone(&active_users);
+                        guard.finished = Arc::clone(&finished);
+                        return Ok(TakeoutLease {
+                            id,
+                            backend: Arc::clone(&self.backend),
+                            active_users,
+                            finished,
+                            cleanup_task: Arc::clone(&self.cleanup_task),
+                            rt: self.rt.clone(),
+                            explicitly_finished: false,
+                        });
+                    }
+                    Err(ProtocolError::TakeoutInitDelay { seconds }) => seconds,
+                    Err(err) => return Err(EngineError::from(err)),
+                }
+            };
+
+            let until_ms =
+                jiff::Timestamp::now().as_millisecond() + i64::from(delay_secs.max(1)) * 1000;
+            self.bus.emit(EngineEvent::RateLimitWait {
+                task_id: None,
+                dc_id: Some(self.backend.home_dc()),
+                peer_id: None,
+                wait_seconds: delay_secs,
+                premium: false,
+                kind: RateLimitKind::TakeoutInitDelay,
+                until_ms,
+            });
+            tokio::select! {
+                () = tokio::time::sleep(Duration::from_secs(u64::from(delay_secs.max(1)))) => {}
+                () = cancel.cancelled() => return Err(EngineError::Canceled),
+            }
+        }
+    }
+
+    /// Explicitly finishes any active takeout session and awaits any pending drop cleanup.
+    pub async fn finish(&self, success: bool) -> Result<(), EngineError> {
+        let maybe_finish = {
+            let mut guard = self.slot.lock().await;
+            match guard.id.take() {
+                Some(id) if !guard.finished.swap(true, Ordering::AcqRel) => Some(id),
+                _ => None,
+            }
+        };
+        let pending_handles = {
+            let mut guard = self
+                .cleanup_task
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            std::mem::take(&mut *guard)
+        };
+        for handle in pending_handles {
+            let _ = handle.await;
+        }
+        if let Some(id) = maybe_finish {
+            self.backend.finish_takeout(id, success).await?;
+        }
+        Ok(())
+    }
+}
+
+impl Drop for TakeoutManager {
+    fn drop(&mut self) {
+        if let Ok(mut guard) = self.slot.try_lock()
+            && guard.active_users.load(Ordering::Acquire) == 0
+            && let Some(id) = guard.id.take()
+            && !guard.finished.swap(true, Ordering::AcqRel)
+        {
+            let backend = Arc::clone(&self.backend);
+            self.rt.spawn(async move {
+                let _ = backend.finish_takeout(id, false).await;
+            });
+        }
+    }
+}

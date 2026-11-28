@@ -1,0 +1,471 @@
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+
+use tdl_core::{BIG_FILE_THRESHOLD, TransferId};
+use tdl_protocol::{
+    AppConfigHints, LaneLease, MediaLanePurpose, MediaPool, MtprotoBackend, ProtocolError,
+};
+use tokio::sync::{Notify, OnceCell, OwnedSemaphorePermit, RwLock, Semaphore};
+
+use crate::adaptive::AdaptiveConcurrencyController;
+use crate::cancel::CancelToken;
+use crate::config::EngineConfig;
+use crate::error::EngineError;
+use crate::events::{DcPoolTelemetry, EngineEventBus};
+use crate::rate_limit::CooldownRegistry;
+
+/// Dynamic bounded concurrency gate supporting runtime resizing from `appConfig` hints.
+#[derive(Debug)]
+struct DynamicGate {
+    in_flight: std::sync::Mutex<usize>,
+    limit: AtomicUsize,
+    notify: Notify,
+}
+
+impl DynamicGate {
+    fn new(limit: usize) -> Self {
+        Self {
+            in_flight: std::sync::Mutex::new(0),
+            limit: AtomicUsize::new(limit.max(1)),
+            notify: Notify::new(),
+        }
+    }
+
+    fn set_limit(&self, limit: usize) {
+        let _guard = self
+            .in_flight
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        self.limit.store(limit.max(1), Ordering::Release);
+        self.notify.notify_waiters();
+    }
+
+    fn current_limit(&self) -> usize {
+        self.limit.load(Ordering::Acquire)
+    }
+
+    fn wake_if_slot_available(&self) {
+        let guard = self
+            .in_flight
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if *guard < self.limit.load(Ordering::Acquire) {
+            self.notify.notify_one();
+        }
+    }
+
+    async fn acquire(
+        self: &Arc<Self>,
+        cancel: &CancelToken,
+    ) -> Result<DynamicGatePermit, EngineError> {
+        let mut has_waited = false;
+        loop {
+            if cancel.is_cancelled() {
+                if has_waited {
+                    self.wake_if_slot_available();
+                }
+                return Err(EngineError::Canceled);
+            }
+            let notified = self.notify.notified();
+            tokio::pin!(notified);
+            let immediately_notified = {
+                let mut guard = self
+                    .in_flight
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                let cap = self.limit.load(Ordering::Acquire);
+                if *guard < cap {
+                    *guard += 1;
+                    return Ok(DynamicGatePermit {
+                        gate: Arc::clone(self),
+                    });
+                }
+                has_waited = true;
+                notified.as_mut().enable()
+            };
+            if immediately_notified {
+                continue;
+            }
+            tokio::select! {
+                () = notified => {}
+                () = cancel.cancelled() => {
+                    self.wake_if_slot_available();
+                    return Err(EngineError::Canceled);
+                }
+            }
+        }
+    }
+}
+
+#[derive(Debug)]
+struct DynamicGatePermit {
+    gate: Arc<DynamicGate>,
+}
+
+impl Drop for DynamicGatePermit {
+    fn drop(&mut self) {
+        {
+            let mut guard = self
+                .gate
+                .in_flight
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            *guard = guard.saturating_sub(1);
+        }
+        self.gate.notify.notify_one();
+    }
+}
+
+/// RAII permit holding both the global task slot (`limit`) and the size-classified
+/// `appConfig` queue slot (`small_queue` vs `large_queue`).
+#[derive(Debug)]
+pub struct TaskSlotPermit {
+    _global: OwnedSemaphorePermit,
+    _queue: DynamicGatePermit,
+}
+
+/// Coordinates hierarchical task limits, `appConfig` queue gates, per-DC rate limits,
+/// AIMD adaptive worker sizing, and dedicated `MediaPool` lane leases.
+pub struct DcPoolCoordinator {
+    backend: Arc<dyn MtprotoBackend>,
+    media_pool: Arc<dyn MediaPool>,
+    global_task_sem: Arc<Semaphore>,
+    small_queue_gate: Arc<DynamicGate>,
+    large_queue_gate: Arc<DynamicGate>,
+    cooldowns: Arc<CooldownRegistry>,
+    adaptive: Arc<AdaptiveConcurrencyController>,
+    app_hints: RwLock<AppConfigHints>,
+    hints_once: OnceCell<()>,
+    bus: EngineEventBus,
+}
+
+impl std::fmt::Debug for DcPoolCoordinator {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("DcPoolCoordinator")
+            .field("small_queue_limit", &self.small_queue_gate.current_limit())
+            .field("large_queue_limit", &self.large_queue_gate.current_limit())
+            .finish()
+    }
+}
+
+impl DcPoolCoordinator {
+    /// Creates a new coordinator from `config`, `backend`, `media_pool`, and `bus`.
+    pub fn new(
+        config: &EngineConfig,
+        backend: Arc<dyn MtprotoBackend>,
+        media_pool: Arc<dyn MediaPool>,
+        bus: EngineEventBus,
+    ) -> Self {
+        let default_hints = AppConfigHints::default();
+        Self {
+            backend,
+            media_pool,
+            global_task_sem: Arc::new(Semaphore::new(config.app.limit.max(1))),
+            small_queue_gate: Arc::new(DynamicGate::new(
+                default_hints.small_queue_max_active_operations_count,
+            )),
+            large_queue_gate: Arc::new(DynamicGate::new(
+                default_hints.large_queue_max_active_operations_count,
+            )),
+            cooldowns: Arc::new(CooldownRegistry::new()),
+            adaptive: Arc::new(AdaptiveConcurrencyController::new(config.adaptive.clone())),
+            app_hints: RwLock::new(default_hints),
+            hints_once: OnceCell::new(),
+            bus,
+        }
+    }
+
+    /// Queries Telegram `appConfig` concurrency hints and updates queue gate capacities.
+    pub async fn refresh_hints(&self) -> AppConfigHints {
+        match self.backend.app_config_hints().await {
+            Ok(hints) => {
+                self.small_queue_gate
+                    .set_limit(hints.small_queue_max_active_operations_count);
+                self.large_queue_gate
+                    .set_limit(hints.large_queue_max_active_operations_count);
+                *self.app_hints.write().await = hints;
+                hints
+            }
+            Err(err) => {
+                tracing::debug!(error = %err, "failed to refresh appConfig hints; keeping current defaults");
+                *self.app_hints.read().await
+            }
+        }
+    }
+
+    /// Returns the shared [`CooldownRegistry`].
+    pub fn cooldowns(&self) -> &Arc<CooldownRegistry> {
+        &self.cooldowns
+    }
+
+    /// Returns the shared [`AdaptiveConcurrencyController`].
+    pub fn adaptive(&self) -> &Arc<AdaptiveConcurrencyController> {
+        &self.adaptive
+    }
+
+    /// Returns the underlying [`MediaPool`].
+    pub fn media_pool(&self) -> &Arc<dyn MediaPool> {
+        &self.media_pool
+    }
+
+    /// Returns the underlying [`MtprotoBackend`].
+    pub fn backend(&self) -> &Arc<dyn MtprotoBackend> {
+        &self.backend
+    }
+
+    /// Returns the shared [`EngineEventBus`].
+    pub fn bus(&self) -> &EngineEventBus {
+        &self.bus
+    }
+
+    /// Acquires a global task slot (`limit`) and size-classified `appConfig` queue slot.
+    pub async fn acquire_task_slot(
+        &self,
+        total_bytes: Option<u64>,
+        cancel: &CancelToken,
+    ) -> Result<TaskSlotPermit, EngineError> {
+        let global_fut = Arc::clone(&self.global_task_sem).acquire_owned();
+        let global_permit = tokio::select! {
+            res = global_fut => res.map_err(|_| EngineError::Canceled)?,
+            () = cancel.cancelled() => return Err(EngineError::Canceled),
+        };
+
+        let _ = self
+            .hints_once
+            .get_or_try_init(|| async {
+                tokio::select! {
+                    () = cancel.cancelled() => Err(EngineError::Canceled),
+                    _hints = self.refresh_hints() => Ok(()),
+                }
+            })
+            .await;
+        if cancel.is_cancelled() {
+            return Err(EngineError::Canceled);
+        }
+
+        let is_large = total_bytes.is_some_and(|sz| sz > BIG_FILE_THRESHOLD);
+        let gate = if is_large {
+            &self.large_queue_gate
+        } else {
+            &self.small_queue_gate
+        };
+        let queue_permit = gate.acquire(cancel).await?;
+        Ok(TaskSlotPermit {
+            _global: global_permit,
+            _queue: queue_permit,
+        })
+    }
+
+    /// Waits for any active DC flood cooldown and acquires an isolated [`LaneLease`],
+    /// preserving raw [`ProtocolError`]s from `MediaPool::acquire_lane` (such as
+    /// `DcFloodWait` from `auth.exportAuthorization` / `auth.importAuthorization`).
+    pub async fn acquire_media_lane_proto(
+        &self,
+        dc_id: i32,
+        purpose: MediaLanePurpose,
+        task_id: Option<TransferId>,
+        cancel: &CancelToken,
+    ) -> Result<Result<LaneLease, ProtocolError>, EngineError> {
+        self.cooldowns
+            .wait_dc_ready(dc_id, task_id, cancel, &self.bus)
+            .await?;
+        if cancel.is_cancelled() {
+            return Err(EngineError::Canceled);
+        }
+        let res = tokio::select! {
+            res = self.media_pool.acquire_lane(dc_id, purpose) => res,
+            () = cancel.cancelled() => return Err(EngineError::Canceled),
+        };
+        Ok(res)
+    }
+
+    /// Waits for any active DC flood cooldown and acquires an isolated [`LaneLease`].
+    pub async fn acquire_media_lane(
+        &self,
+        dc_id: i32,
+        purpose: MediaLanePurpose,
+        task_id: Option<TransferId>,
+        cancel: &CancelToken,
+    ) -> Result<LaneLease, EngineError> {
+        self.acquire_media_lane_proto(dc_id, purpose, task_id, cancel)
+            .await?
+            .map_err(EngineError::from)
+    }
+
+    /// Returns current queue limits (`(small_limit, large_limit)`).
+    pub fn queue_limits(&self) -> (usize, usize) {
+        (
+            self.small_queue_gate.current_limit(),
+            self.large_queue_gate.current_limit(),
+        )
+    }
+
+    /// Returns live DC pool metrics combined with active rate-limit cooldowns.
+    pub async fn telemetry(&self) -> DcPoolTelemetry {
+        let metrics = self.media_pool.pool_metrics().await;
+        let hints = *self.app_hints.read().await;
+        DcPoolTelemetry {
+            total_lanes: metrics.total_lanes,
+            total_in_flight: metrics.total_in_flight,
+            lanes_per_dc: metrics.lanes_per_dc,
+            media_only_dcs: metrics.media_only_dcs,
+            active_cooldowns: self.cooldowns.active_cooldowns(),
+            app_hints: hints,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::Duration;
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn dynamic_gate_no_lost_wakeups_under_contention() {
+        let gate = Arc::new(DynamicGate::new(2));
+        for round in 0..80 {
+            let cancel = CancelToken::new();
+            let mut set = tokio::task::JoinSet::new();
+            for _ in 0..16 {
+                let g = Arc::clone(&gate);
+                let c = cancel.clone();
+                set.spawn(async move {
+                    let permit = g.acquire(&c).await.expect("acquire gate");
+                    tokio::task::yield_now().await;
+                    drop(permit);
+                });
+            }
+            let res = tokio::time::timeout(Duration::from_secs(5), async {
+                while let Some(joined) = set.join_next().await {
+                    joined.expect("worker join");
+                }
+            })
+            .await;
+            assert!(res.is_ok(), "round {round} timed out (lost wakeup)");
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+    async fn dynamic_gate_select_cancel_vs_notify_one_no_lost_wakeup() {
+        use std::sync::atomic::AtomicBool;
+
+        let gate = Arc::new(DynamicGate::new(2));
+        let never_cancel = CancelToken::new();
+        let mut canceled_rounds = 0usize;
+
+        for round in 0..350 {
+            let permit_a = gate.acquire(&never_cancel).await.expect("acquire permit_a");
+            let permit_b = gate.acquire(&never_cancel).await.expect("acquire permit_b");
+
+            let cancel_c = CancelToken::new();
+            let c_entered = Arc::new(AtomicBool::new(false));
+            let d_entered = Arc::new(AtomicBool::new(false));
+
+            let task_c = tokio::spawn({
+                let g = Arc::clone(&gate);
+                let c = cancel_c.clone();
+                let entered = Arc::clone(&c_entered);
+                async move {
+                    entered.store(true, Ordering::Release);
+                    let res = g.acquire(&c).await;
+                    let was_canceled = res.is_err();
+                    drop(res);
+                    was_canceled
+                }
+            });
+
+            while !c_entered.load(Ordering::Acquire) {
+                tokio::task::yield_now().await;
+            }
+            for _ in 0..4 {
+                tokio::task::yield_now().await;
+            }
+
+            let task_d = tokio::spawn({
+                let g = Arc::clone(&gate);
+                let c = never_cancel.clone();
+                let entered = Arc::clone(&d_entered);
+                async move {
+                    entered.store(true, Ordering::Release);
+                    g.acquire(&c).await
+                }
+            });
+
+            while !d_entered.load(Ordering::Acquire) {
+                tokio::task::yield_now().await;
+            }
+            tokio::time::sleep(Duration::from_micros(50)).await;
+
+            // Simultaneously drop permit_a and cancel C while keeping permit_b held.
+            let barrier = Arc::new(std::sync::Barrier::new(2));
+            let drop_handle = tokio::task::spawn_blocking({
+                let b = Arc::clone(&barrier);
+                move || {
+                    b.wait();
+                    drop(permit_a);
+                }
+            });
+            let cancel_handle = tokio::task::spawn_blocking({
+                let b = Arc::clone(&barrier);
+                let c = cancel_c.clone();
+                move || {
+                    b.wait();
+                    c.cancel();
+                }
+            });
+
+            drop_handle.await.expect("drop_handle join");
+            cancel_handle.await.expect("cancel_handle join");
+
+            let permit_d = tokio::time::timeout(Duration::from_secs(2), task_d)
+                .await
+                .unwrap_or_else(|_| {
+                    panic!(
+                        "round {round}: task D lost wakeup when C canceled simultaneously with notify_one"
+                    )
+                })
+                .expect("task_d join")
+                .expect("task_d acquire");
+
+            let was_canceled = task_c.await.expect("task_c join");
+            if was_canceled {
+                canceled_rounds += 1;
+            }
+            drop(permit_d);
+            drop(permit_b);
+        }
+        assert!(
+            canceled_rounds > 0,
+            "test must exercise cancellation vs notify_one race"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn dynamic_gate_set_limit_increase_wakes_waiter_without_permit_drop() {
+        let gate = Arc::new(DynamicGate::new(1));
+        let cancel = CancelToken::new();
+
+        for round in 0..100 {
+            gate.set_limit(1);
+            let permit_a = gate.acquire(&cancel).await.expect("acquire permit_a");
+
+            let waiter = tokio::spawn({
+                let g = Arc::clone(&gate);
+                let c = cancel.clone();
+                async move { g.acquire(&c).await }
+            });
+
+            tokio::time::sleep(Duration::from_micros(50)).await;
+            gate.set_limit(2);
+
+            let permit_b = tokio::time::timeout(Duration::from_secs(2), waiter)
+                .await
+                .unwrap_or_else(|_| panic!("round {round}: waiter missed set_limit(2) wakeup"))
+                .expect("waiter join")
+                .expect("waiter acquire");
+
+            drop(permit_b);
+            drop(permit_a);
+        }
+    }
+}

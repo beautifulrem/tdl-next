@@ -1,0 +1,176 @@
+use std::collections::HashSet;
+use std::time::Duration;
+
+use serde::{Deserialize, Serialize};
+use tdl_core::Namespace;
+
+use crate::engine::EngineHandle;
+use crate::error::EngineError;
+use crate::events::{EngineEvent, NoticeLevel};
+
+/// Non-secret persisted account summary for a namespace.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AccountSummary {
+    pub namespace: Namespace,
+    pub app_kind: String,
+    pub api_id: Option<i32>,
+    pub home_dc: i32,
+    pub user_id: Option<i64>,
+    pub username: Option<String>,
+    pub first_name: Option<String>,
+    pub last_name: Option<String>,
+    pub is_bot: bool,
+    pub updated_at_ms: i64,
+}
+
+/// Result of logging out and purging a namespace.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LogoutSummary {
+    pub namespace: Namespace,
+    pub remote_logged_out: bool,
+    pub local_purged: bool,
+}
+
+/// Lists authenticated namespaces (joining SQLite `namespaces` and `SecretStore`,
+/// excluding secretless placeholders).
+pub(crate) async fn list_accounts(
+    engine: &EngineHandle,
+) -> Result<Vec<AccountSummary>, EngineError> {
+    let records = engine.storage().list_namespaces().await?;
+    let secret_namespaces: HashSet<Namespace> = engine
+        .secrets()
+        .list_account_namespaces()?
+        .into_iter()
+        .collect();
+
+    let mut out = Vec::new();
+    for rec in records {
+        if !secret_namespaces.contains(&rec.namespace) {
+            continue;
+        }
+        out.push(AccountSummary {
+            namespace: rec.namespace,
+            app_kind: rec.app_kind,
+            api_id: rec.api_id,
+            home_dc: rec.home_dc,
+            user_id: rec.user_id,
+            username: rec.username,
+            first_name: rec.first_name,
+            last_name: rec.last_name,
+            is_bot: rec.is_bot,
+            updated_at_ms: rec.updated_at_ms,
+        });
+    }
+    Ok(out)
+}
+
+/// Formats account summaries as a plain-text table without ANSI escapes.
+pub fn format_accounts_table(accounts: &[AccountSummary]) -> String {
+    let mut lines = Vec::with_capacity(accounts.len() + 2);
+    lines.push(format!(
+        "{:<16} {:<10} {:<14} {:<16} {:<8}",
+        "NAMESPACE", "APP", "USER_ID", "USERNAME", "HOME_DC"
+    ));
+    lines.push("-".repeat(68));
+    for a in accounts {
+        let uid = a
+            .user_id
+            .map_or_else(|| "-".to_string(), |id| id.to_string());
+        let uname = a.username.as_deref().unwrap_or("-");
+        lines.push(format!(
+            "{:<16} {:<10} {:<14} {:<16} {:<8}",
+            a.namespace.as_str(),
+            a.app_kind,
+            uid,
+            uname,
+            a.home_dc
+        ));
+    }
+    lines.join("\n")
+}
+
+/// Formats account summaries as pretty JSON array (`[]` when empty).
+pub fn format_accounts_json(accounts: &[AccountSummary]) -> Result<String, EngineError> {
+    serde_json::to_string_pretty(accounts)
+        .map_err(|e| EngineError::Io(format!("failed to serialize accounts JSON: {e}")))
+}
+
+/// Formats account summaries as JSONL (one JSON object per line).
+pub fn format_accounts_jsonl(accounts: &[AccountSummary]) -> Result<String, EngineError> {
+    let mut out = String::new();
+    for a in accounts {
+        let line = serde_json::to_string(a)
+            .map_err(|e| EngineError::Io(format!("failed to serialize account JSONL: {e}")))?;
+        out.push_str(&line);
+        out.push('\n');
+    }
+    Ok(out)
+}
+
+/// Logs out `namespace` (defaulting to `engine.config().app.namespace`):
+/// calls `backend.log_out()` under a bounded `<= 5s` timeout when `target_ns` matches the
+/// active engine namespace, emits `EngineEvent::LogNotice` on remote failure/timeout rather than
+/// failing, and always purges local SQLite + `SecretStore` state.
+pub(crate) async fn logout(
+    engine: &EngineHandle,
+    namespace: Option<&Namespace>,
+) -> Result<LogoutSummary, EngineError> {
+    let target_ns = namespace
+        .cloned()
+        .unwrap_or_else(|| engine.config().app.namespace.clone());
+
+    let in_sqlite = engine.storage().get_namespace(&target_ns).await?.is_some();
+    let in_secrets = engine.secrets().load_account(&target_ns).is_ok();
+    if !in_sqlite && !in_secrets {
+        return Err(EngineError::NotFound(format!(
+            "account namespace '{}' not found",
+            target_ns
+        )));
+    }
+
+    let mut remote_logged_out = false;
+    if target_ns == engine.config().app.namespace {
+        let timeout = engine
+            .config()
+            .app
+            .reconnect_timeout
+            .unwrap_or(Duration::from_secs(5))
+            .min(Duration::from_secs(5));
+        match tokio::time::timeout(timeout, engine.backend().log_out()).await {
+            Ok(Ok(())) => {
+                remote_logged_out = true;
+            }
+            Ok(Err(err)) => {
+                engine.bus().emit(EngineEvent::LogNotice {
+                    level: NoticeLevel::Warn,
+                    task_id: None,
+                    message: format!(
+                        "remote auth.logOut failed for namespace '{target_ns}': {err}; purging local state"
+                    ),
+                });
+            }
+            Err(_) => {
+                engine.bus().emit(EngineEvent::LogNotice {
+                    level: NoticeLevel::Warn,
+                    task_id: None,
+                    message: format!(
+                        "remote auth.logOut timed out after {}ms for namespace '{target_ns}'; purging local state",
+                        timeout.as_millis()
+                    ),
+                });
+            }
+        }
+    }
+
+    engine
+        .storage()
+        .purge_namespace_all(engine.secrets(), &target_ns)
+        .await?;
+    engine.storage().flush().await?;
+
+    Ok(LogoutSummary {
+        namespace: target_ns,
+        remote_logged_out,
+        local_purged: true,
+    })
+}

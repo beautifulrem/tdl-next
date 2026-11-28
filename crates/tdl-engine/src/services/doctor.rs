@@ -1,0 +1,387 @@
+use std::path::PathBuf;
+
+use serde::{Deserialize, Serialize};
+use tdl_core::StorageKind;
+use tdl_protocol::ProxyConfig;
+use tdl_storage::{
+    LegacyMigrator, LegacySourceKind, SecretBackendKind, verify_strict_existing_file,
+};
+
+use crate::engine::EngineHandle;
+use crate::error::EngineError;
+use crate::events::DcPoolTelemetry;
+use crate::services::auth::app_kind_label;
+
+/// Redacted proxy configuration summary (never includes credentials or CA key material).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RedactedProxyReport {
+    pub kind: String,
+    pub host: Option<String>,
+    pub port: Option<u16>,
+    pub has_auth: bool,
+    pub tls: bool,
+    pub tls_verify: bool,
+    pub custom_ca_configured: bool,
+    pub custom_ca_readable: Option<bool>,
+}
+
+/// Redacted application configuration summary for `doctor`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RedactedConfigReport {
+    pub namespace: String,
+    pub data_dir: PathBuf,
+    pub storage_kind: String,
+    pub app_kind: String,
+    pub api_id: i32,
+    pub threads: usize,
+    pub limit: usize,
+    pub pool_size: usize,
+    pub part_size: i32,
+    pub reconnect_timeout_ms: Option<u64>,
+    pub proxy: RedactedProxyReport,
+    pub ntp_server: Option<String>,
+    pub mtproto_endpoint: Option<String>,
+    pub update_base_url: Option<String>,
+}
+
+/// SQLite persistence and permissions diagnostics.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StorageDiagnostics {
+    pub db_path: PathBuf,
+    pub db_strict_perms_ok: bool,
+    pub db_perm_error: Option<String>,
+    pub integrity_check: String,
+    pub journal_mode: String,
+    pub schema_version: u32,
+    pub pending_overlay_bitmaps: usize,
+    pub total_writes: u64,
+    pub wal_checkpoint_count: u64,
+    pub namespaces_count: usize,
+}
+
+/// Secret store backend diagnostics (zero secret values).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SecretDiagnostics {
+    pub active_backend: String,
+    pub keyring_probe_ok: bool,
+    pub fallback_reason: Option<String>,
+    pub stored_accounts_count: usize,
+}
+
+/// Detected legacy Go `tdl` storage source info.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LegacySourceInfo {
+    pub kind: String,
+    pub path: PathBuf,
+}
+
+/// SNTP clock synchronization diagnostics.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NtpDiagnostics {
+    pub configured_server: Option<String>,
+    pub cached_offset_ms: Option<i64>,
+    pub probe_server: Option<String>,
+    pub probe_offset_ms: Option<i64>,
+    pub probe_error: Option<String>,
+}
+
+/// DC topology and MTProto connectivity diagnostics.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ConnectivityDiagnostics {
+    pub home_dc: i32,
+    pub primary_dc_count: usize,
+    pub media_only_dc_count: usize,
+    pub cdn_dc_count: usize,
+    pub dc_options_ok: bool,
+    pub dc_options_error: Option<String>,
+}
+
+/// Complete secret-free diagnostics snapshot returned by `doctor_diagnostics`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DoctorReport {
+    pub version: String,
+    pub healthy: bool,
+    pub config: RedactedConfigReport,
+    pub storage: StorageDiagnostics,
+    pub secrets: SecretDiagnostics,
+    pub legacy_sources: Vec<LegacySourceInfo>,
+    pub pool: DcPoolTelemetry,
+    pub ntp: NtpDiagnostics,
+    pub connectivity: ConnectivityDiagnostics,
+}
+
+pub(crate) async fn doctor_diagnostics(
+    engine: &EngineHandle,
+    ntp_probe: Option<&str>,
+) -> Result<DoctorReport, EngineError> {
+    let app = &engine.config().app;
+
+    let custom_ca_readable = app
+        .custom_ca_pem_path
+        .as_ref()
+        .map(|p| std::fs::read(p).is_ok());
+
+    let proxy = match &app.proxy {
+        ProxyConfig::Direct => RedactedProxyReport {
+            kind: "direct".to_string(),
+            host: None,
+            port: None,
+            has_auth: false,
+            tls: false,
+            tls_verify: true,
+            custom_ca_configured: app.custom_ca_pem_path.is_some(),
+            custom_ca_readable,
+        },
+        ProxyConfig::Socks5 {
+            host,
+            port,
+            username,
+            password,
+            remote_dns,
+        } => RedactedProxyReport {
+            kind: if *remote_dns {
+                "socks5h".to_string()
+            } else {
+                "socks5".to_string()
+            },
+            host: Some(host.clone()),
+            port: Some(*port),
+            has_auth: username.is_some() || password.is_some(),
+            tls: false,
+            tls_verify: true,
+            custom_ca_configured: app.custom_ca_pem_path.is_some(),
+            custom_ca_readable,
+        },
+        ProxyConfig::HttpConnect {
+            host,
+            port,
+            username,
+            password,
+            tls,
+            tls_verify,
+            custom_ca_pem,
+        } => RedactedProxyReport {
+            kind: if *tls {
+                "https".to_string()
+            } else {
+                "http".to_string()
+            },
+            host: Some(host.clone()),
+            port: Some(*port),
+            has_auth: username.is_some() || password.is_some(),
+            tls: *tls,
+            tls_verify: *tls_verify,
+            custom_ca_configured: app.custom_ca_pem_path.is_some() || custom_ca_pem.is_some(),
+            custom_ca_readable,
+        },
+    };
+
+    let storage_kind = match app.storage.kind {
+        StorageKind::Sqlite => "sqlite",
+        StorageKind::Bolt => "bolt",
+        StorageKind::File => "file",
+    }
+    .to_string();
+
+    let config = RedactedConfigReport {
+        namespace: app.namespace.as_str().to_string(),
+        data_dir: app.data_dir.clone(),
+        storage_kind,
+        app_kind: app_kind_label(&app.app_profile).to_string(),
+        api_id: app.app_profile.api_id(),
+        threads: app.threads,
+        limit: app.limit,
+        pool_size: app.pool_size,
+        part_size: app.part_size,
+        reconnect_timeout_ms: app
+            .reconnect_timeout
+            .map(|d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX)),
+        proxy,
+        ntp_server: app.ntp_server.clone(),
+        mtproto_endpoint: app.mtproto_endpoint.map(|a| a.to_string()),
+        update_base_url: app.update_base_url.clone(),
+    };
+
+    let db_path = engine.storage().db_path().to_path_buf();
+    let (db_strict_perms_ok, db_perm_error) = match verify_strict_existing_file(&db_path) {
+        Ok(()) => (true, None),
+        Err(e) => (false, Some(e.to_string())),
+    };
+    let integrity_check = engine.storage().integrity_check().await?;
+    let journal_mode = engine.storage().journal_mode().await?;
+    let schema_version = engine.storage().schema_version().await?;
+    let storage_metrics = engine.storage().metrics();
+    let namespaces_count = engine.storage().list_namespaces().await?.len();
+
+    let storage = StorageDiagnostics {
+        db_path,
+        db_strict_perms_ok,
+        db_perm_error,
+        integrity_check,
+        journal_mode,
+        schema_version,
+        pending_overlay_bitmaps: storage_metrics.pending_overlay_bitmaps,
+        total_writes: storage_metrics.total_writes,
+        wal_checkpoint_count: storage_metrics.wal_checkpoint_count,
+        namespaces_count,
+    };
+
+    let secret_status = engine.secrets().status();
+    let stored_accounts_count = engine
+        .secrets()
+        .list_account_namespaces()
+        .map(|v| v.len())
+        .unwrap_or(0);
+    let secrets = SecretDiagnostics {
+        active_backend: match secret_status.active_backend {
+            SecretBackendKind::OsKeyring => "os_keyring".to_string(),
+            SecretBackendKind::EncryptedFile => "encrypted_file".to_string(),
+        },
+        keyring_probe_ok: secret_status.keyring_probe_ok,
+        fallback_reason: secret_status.reason.clone(),
+        stored_accounts_count,
+    };
+
+    let legacy_sources = LegacyMigrator::detect_sources(&app.data_dir)
+        .into_iter()
+        .map(|src| match src {
+            LegacySourceKind::BoltDir(path) => LegacySourceInfo {
+                kind: "bolt_dir".to_string(),
+                path,
+            },
+            LegacySourceKind::LegacyBboltFile(path) => LegacySourceInfo {
+                kind: "legacy_bbolt".to_string(),
+                path,
+            },
+            LegacySourceKind::FileKv(path) => LegacySourceInfo {
+                kind: "file_kv".to_string(),
+                path,
+            },
+            LegacySourceKind::BackupArchive(path) => LegacySourceInfo {
+                kind: "backup_archive".to_string(),
+                path,
+            },
+        })
+        .collect();
+
+    let pool = engine.pool_metrics().await;
+
+    let (probe_server, probe_offset_ms, probe_error) = match ntp_probe {
+        Some(server) if !server.trim().is_empty() => {
+            match engine.backend().ntp_offset(server.trim()).await {
+                Ok(ms) => (Some(server.trim().to_string()), Some(ms), None),
+                Err(e) => (Some(server.trim().to_string()), None, Some(e.to_string())),
+            }
+        }
+        _ => (None, None, None),
+    };
+    let ntp = NtpDiagnostics {
+        configured_server: app.ntp_server.clone(),
+        cached_offset_ms: engine.ntp_offset_ms(),
+        probe_server,
+        probe_offset_ms,
+        probe_error,
+    };
+
+    let home_dc = engine.backend().home_dc();
+    let connectivity = match engine.backend().dc_options().await {
+        Ok(table) => ConnectivityDiagnostics {
+            home_dc,
+            primary_dc_count: table.primary_v4.len().max(table.primary_v6.len()),
+            media_only_dc_count: table.media_only_v4.len().max(table.media_only_v6.len()),
+            cdn_dc_count: table.cdn_v4.len().max(table.cdn_v6.len()),
+            dc_options_ok: true,
+            dc_options_error: None,
+        },
+        Err(e) => ConnectivityDiagnostics {
+            home_dc,
+            primary_dc_count: 0,
+            media_only_dc_count: 0,
+            cdn_dc_count: 0,
+            dc_options_ok: false,
+            dc_options_error: Some(e.to_string()),
+        },
+    };
+
+    let healthy = storage.db_strict_perms_ok
+        && storage.integrity_check.eq_ignore_ascii_case("ok")
+        && custom_ca_readable != Some(false)
+        && ntp.probe_error.is_none()
+        && connectivity.dc_options_ok;
+
+    Ok(DoctorReport {
+        version: env!("CARGO_PKG_VERSION").to_string(),
+        healthy,
+        config,
+        storage,
+        secrets,
+        legacy_sources,
+        pool,
+        ntp,
+        connectivity,
+    })
+}
+
+/// Formats a [`DoctorReport`] as plain human-readable text without ANSI escapes or secrets.
+pub fn format_doctor_table(report: &DoctorReport) -> String {
+    let mut lines = Vec::new();
+    lines.push(format!("TDL Next Doctor v{}", report.version));
+    lines.push(format!(
+        "Status: {}",
+        if report.healthy { "OK" } else { "WARN" }
+    ));
+    lines.push(format!(
+        "Namespace: {} (app={}, api_id={})",
+        report.config.namespace, report.config.app_kind, report.config.api_id
+    ));
+    lines.push(format!(
+        "Storage: {} ({}, journal={}, schema=v{}, integrity={}, strict_perms={})",
+        report.storage.db_path.display(),
+        report.config.storage_kind,
+        report.storage.journal_mode,
+        report.storage.schema_version,
+        report.storage.integrity_check,
+        report.storage.db_strict_perms_ok
+    ));
+    lines.push(format!(
+        "Secrets: backend={}, keyring_ok={}, accounts={}",
+        report.secrets.active_backend,
+        report.secrets.keyring_probe_ok,
+        report.secrets.stored_accounts_count
+    ));
+    lines.push(format!(
+        "Proxy: {} (auth={}, tls={}, tls_verify={}, custom_ca={})",
+        report.config.proxy.kind,
+        report.config.proxy.has_auth,
+        report.config.proxy.tls,
+        report.config.proxy.tls_verify,
+        report.config.proxy.custom_ca_configured
+    ));
+    lines.push(format!(
+        "Pool: lanes={}, in_flight={}, cooldowns={}",
+        report.pool.total_lanes,
+        report.pool.total_in_flight,
+        report.pool.active_cooldowns.len()
+    ));
+    lines.push(format!(
+        "Connectivity: home_dc={}, primary_dcs={}, media_dcs={}, cdn_dcs={}, ok={}",
+        report.connectivity.home_dc,
+        report.connectivity.primary_dc_count,
+        report.connectivity.media_only_dc_count,
+        report.connectivity.cdn_dc_count,
+        report.connectivity.dc_options_ok
+    ));
+    if let Some(ref srv) = report.ntp.probe_server {
+        lines.push(format!(
+            "NTP Probe ({srv}): offset_ms={:?}, error={:?}",
+            report.ntp.probe_offset_ms, report.ntp.probe_error
+        ));
+    }
+    lines.join("\n")
+}
+
+/// Formats a [`DoctorReport`] as pretty JSON without ANSI escapes or secrets.
+pub fn format_doctor_json(report: &DoctorReport) -> Result<String, EngineError> {
+    serde_json::to_string_pretty(report)
+        .map_err(|e| EngineError::Io(format!("failed to serialize doctor report JSON: {e}")))
+}

@@ -1,0 +1,172 @@
+use tdl_core::{CoreError, TransferId, TransferState};
+use tdl_protocol::ProtocolError;
+use tdl_storage::StorageError;
+
+/// Typed errors surfaced by the headless transfer engine (`tdl-engine`).
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum EngineError {
+    #[error("operation canceled")]
+    Canceled,
+
+    #[error("invalid engine input or configuration: {0}")]
+    InvalidInput(String),
+
+    #[error("path safety violation: {0}")]
+    UnsafePath(String),
+
+    #[error("not found: {0}")]
+    NotFound(String),
+
+    #[error("permission denied: {0}")]
+    PermissionDenied(String),
+
+    #[error("authentication required or failed: {0}")]
+    AuthError(String),
+
+    #[error("invalid 2FA password")]
+    InvalidPassword { hint: Option<String> },
+
+    #[error("rate limited for {seconds}s (premium={premium})")]
+    RateLimited { seconds: u32, premium: bool },
+
+    #[error("network/protocol error: {0}")]
+    Protocol(String),
+
+    #[error("storage error: {0}")]
+    Storage(String),
+
+    #[error("disk full or insufficient space at '{path}': {detail}")]
+    DiskFull { path: String, detail: String },
+
+    #[error("disk I/O error: {0}")]
+    Io(String),
+
+    #[error("checksum or integrity verification failed: {0}")]
+    Integrity(String),
+
+    #[error("task {0} cannot perform transition in state {1}")]
+    InvalidState(TransferId, TransferState),
+}
+
+impl EngineError {
+    /// Returns true if the operation was cooperatively canceled.
+    pub fn is_canceled(&self) -> bool {
+        matches!(self, Self::Canceled)
+    }
+
+    /// Returns true if this error represents a transient or rate-limited condition.
+    pub fn is_retryable(&self) -> bool {
+        matches!(self, Self::RateLimited { .. } | Self::Protocol(_))
+    }
+
+    /// Maps an `std::io::Error` with explicit path context, preserving `DiskFull` (`ENOSPC`).
+    pub fn from_io_with_path(path: impl Into<String>, err: std::io::Error) -> Self {
+        if is_disk_full_io(&err) {
+            Self::DiskFull {
+                path: path.into(),
+                detail: err.to_string(),
+            }
+        } else if err.kind() == std::io::ErrorKind::PermissionDenied {
+            Self::PermissionDenied(format!("{}: {err}", path.into()))
+        } else {
+            Self::Io(format!("{}: {err}", path.into()))
+        }
+    }
+}
+
+fn is_disk_full_io(err: &std::io::Error) -> bool {
+    if err.kind() == std::io::ErrorKind::StorageFull {
+        return true;
+    }
+    matches!(err.raw_os_error(), Some(28) | Some(112))
+}
+
+impl From<std::io::Error> for EngineError {
+    fn from(err: std::io::Error) -> Self {
+        if is_disk_full_io(&err) {
+            Self::DiskFull {
+                path: "<unknown>".to_string(),
+                detail: err.to_string(),
+            }
+        } else if err.kind() == std::io::ErrorKind::PermissionDenied {
+            Self::PermissionDenied(err.to_string())
+        } else {
+            Self::Io(err.to_string())
+        }
+    }
+}
+
+impl From<CoreError> for EngineError {
+    fn from(err: CoreError) -> Self {
+        match err {
+            CoreError::UnsafePath(msg) | CoreError::InvalidFilename(msg) => Self::UnsafePath(msg),
+            CoreError::InvalidConfig(msg)
+            | CoreError::InvalidNamespace(msg)
+            | CoreError::InvalidLink(msg)
+            | CoreError::ExprError(msg)
+            | CoreError::TemplateError(msg)
+            | CoreError::InvalidExport(msg)
+            | CoreError::TdataError(msg)
+            | CoreError::InvalidChunkSpec(msg) => Self::InvalidInput(msg),
+            CoreError::InvalidStateTransition { from, to } => {
+                Self::InvalidInput(format!("invalid state transition from {from} to {to}"))
+            }
+            CoreError::Io(msg) => Self::Io(msg),
+        }
+    }
+}
+
+impl From<ProtocolError> for EngineError {
+    fn from(err: ProtocolError) -> Self {
+        match err {
+            ProtocolError::FloodWait { seconds, premium }
+            | ProtocolError::DcFloodWait {
+                seconds, premium, ..
+            } => Self::RateLimited { seconds, premium },
+            ProtocolError::SlowmodeWait { seconds }
+            | ProtocolError::TakeoutInitDelay { seconds } => Self::RateLimited {
+                seconds,
+                premium: false,
+            },
+            ProtocolError::CdnHashMismatch { .. } => Self::Integrity(err.to_string()),
+            ProtocolError::PermissionDenied(msg) => Self::PermissionDenied(msg),
+            ProtocolError::ForwardsRestricted => {
+                Self::PermissionDenied("chat forwards restricted".to_string())
+            }
+            ProtocolError::DropAuthorForbidden => {
+                Self::PermissionDenied("drop author forbidden when forwarding".to_string())
+            }
+            ProtocolError::NotFound(msg) => Self::NotFound(msg),
+            ProtocolError::AuthKeyDuplicated
+            | ProtocolError::SignUpRequired
+            | ProtocolError::PasswordRequired { .. }
+            | ProtocolError::InvalidCode => Self::AuthError(err.to_string()),
+            ProtocolError::InvalidPassword { hint } => Self::InvalidPassword { hint },
+            ProtocolError::InvalidChunkSpec(msg) | ProtocolError::InvalidLink(msg) => {
+                Self::InvalidInput(msg)
+            }
+            ProtocolError::FileMigrate { .. }
+            | ProtocolError::PhoneMigrate { .. }
+            | ProtocolError::NetworkMigrate { .. }
+            | ProtocolError::UserMigrate { .. }
+            | ProtocolError::FileReferenceExpired
+            | ProtocolError::CdnRedirect(_)
+            | ProtocolError::CdnReuploadNeeded { .. }
+            | ProtocolError::ProxyError(_)
+            | ProtocolError::TransientDisconnect(_)
+            | ProtocolError::ProtocolViolation(_) => Self::Protocol(err.to_string()),
+        }
+    }
+}
+
+impl From<StorageError> for EngineError {
+    fn from(err: StorageError) -> Self {
+        match err {
+            StorageError::UnsafePath(msg) => Self::UnsafePath(msg),
+            StorageError::SecretNotFound(ns) => Self::NotFound(format!("secret for '{ns}'")),
+            StorageError::Domain(c) => Self::from(c),
+            StorageError::Io(msg) => Self::Io(msg),
+            other => Self::Storage(other.to_string()),
+        }
+    }
+}
