@@ -10,8 +10,8 @@ use tdl_protocol::{
 };
 use tdl_storage::{
     AccountCredentials, BACKUP_BUNDLE_VERSION, BackupManager, BackupOptions, CachedPeerRecord,
-    MAX_BACKUP_UNCOMPRESSED_BYTES, SecretBackendMode, SecretStore, StorageError, StorageHandle,
-    StorageOptions,
+    MAX_BACKUP_UNCOMPRESSED_BYTES, NamespaceBackupBundle, NamespaceBackupEntry, SecretBackendMode,
+    SecretStore, StorageError, StorageHandle, StorageOptions,
 };
 use tempfile::tempdir;
 use zeroize::Zeroizing;
@@ -619,4 +619,242 @@ async fn writer_actor_recovers_after_transient_flush_failure_without_spinning() 
     assert_eq!(bm.completed_bytes(), 4096);
 
     storage.shutdown().await.expect("shutdown");
+}
+
+#[tokio::test]
+async fn user_switch_and_secretless_recover_purge_stale_peers_secrets_and_updates() {
+    let tmp = tempdir().expect("tempdir");
+    let dir = tmp.path().join("store");
+    let storage = StorageHandle::open_in_dir(&dir).await.expect("open");
+    let secrets = SecretStore::open(&dir, SecretBackendMode::EncryptedFileOnly).expect("secrets");
+    let ns = Namespace::new("shared_ns").expect("ns");
+
+    let key1_hex: String = synthetic_auth_key(0x21)
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect();
+    let snap_u1 = SessionSnapshot {
+        home_dc: 2,
+        dc_options: vec![SnapshotDcOption {
+            id: 2,
+            ipv4: SocketAddrV4::new(Ipv4Addr::new(149, 154, 167, 51), 443),
+            ipv6: SocketAddrV6::new(Ipv6Addr::UNSPECIFIED, 0, 0, 0),
+            auth_key_hex: Some(key1_hex),
+        }],
+        updates_state: SnapshotUpdatesState {
+            pts: 55,
+            qts: 1,
+            date: 1700,
+            seq: 2,
+            channels: Vec::new(),
+        },
+        peers: vec![SnapshotPeer {
+            id: 1001,
+            kind: PeerIdKind::User,
+            access_hash: Some(111_111),
+            bot: Some(false),
+            is_self: Some(true),
+        }],
+        media_only_endpoints: Default::default(),
+        cdn_endpoints: Default::default(),
+    };
+
+    storage
+        .save_session_split(
+            &secrets,
+            &ns,
+            &AppProfile::desktop(),
+            Some(1001),
+            &snap_u1,
+            100,
+        )
+        .await
+        .expect("save user 1001");
+    storage
+        .upsert_peers(
+            &ns,
+            &[CachedPeerRecord {
+                kind: PeerIdKind::User,
+                id: 1001,
+                access_hash: Some(111_111),
+                bot: Some(false),
+                is_self: Some(true),
+                username: Some("user_one".to_string()),
+                title: None,
+                phone: Some("15550001".to_string()),
+                contacts_hash: None,
+            }],
+            101,
+        )
+        .await
+        .expect("enrich user 1001 peer");
+
+    // Re-saving the same user_id preserves enriched peer columns.
+    storage
+        .save_session_split(
+            &secrets,
+            &ns,
+            &AppProfile::desktop(),
+            Some(1001),
+            &snap_u1,
+            102,
+        )
+        .await
+        .expect("resave same user 1001");
+    let peers_same = storage.list_peers(&ns).await.expect("list same");
+    assert_eq!(peers_same.len(), 1);
+    assert_eq!(peers_same[0].phone.as_deref(), Some("15550001"));
+
+    // Logging a different user_id (2002) into the same namespace must purge user 1001's peers.
+    let key2_hex: String = synthetic_auth_key(0x32)
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect();
+    let snap_u2 = SessionSnapshot {
+        peers: vec![SnapshotPeer {
+            id: 2002,
+            kind: PeerIdKind::User,
+            access_hash: Some(222_222),
+            bot: Some(false),
+            is_self: Some(true),
+        }],
+        dc_options: vec![SnapshotDcOption {
+            id: 2,
+            ipv4: SocketAddrV4::new(Ipv4Addr::new(149, 154, 167, 51), 443),
+            ipv6: SocketAddrV6::new(Ipv6Addr::UNSPECIFIED, 0, 0, 0),
+            auth_key_hex: Some(key2_hex),
+        }],
+        ..snap_u1
+    };
+    storage
+        .save_session_split(
+            &secrets,
+            &ns,
+            &AppProfile::desktop(),
+            Some(2002),
+            &snap_u2,
+            200,
+        )
+        .await
+        .expect("save user 2002");
+    let peers_switched = storage.list_peers(&ns).await.expect("list switched");
+    assert_eq!(peers_switched.len(), 1);
+    assert_eq!(peers_switched[0].id, 2002);
+
+    // Importing a metadata-only (has_secrets == false) backup entry for `ns` must purge
+    // pre-existing SecretStore credentials, peer_cache, and updates_state.
+    let secretless_bundle = NamespaceBackupBundle {
+        version: BACKUP_BUNDLE_VERSION,
+        namespaces: BTreeMap::from([(
+            "shared_ns".to_string(),
+            NamespaceBackupEntry {
+                app_kind: "desktop".to_string(),
+                api_id: Some(2040),
+                app_hash: None,
+                proxy_password: None,
+                home_dc: 2,
+                user_id: None,
+                username: None,
+                first_name: None,
+                last_name: None,
+                is_bot: false,
+                dc_auth_keys_b64: BTreeMap::new(),
+                dc_endpoints: Vec::new(),
+                updates_state: None,
+                peers: Vec::new(),
+            },
+        )]),
+    };
+    BackupManager::import_bundle(&storage, &secrets, &secretless_bundle, 300)
+        .await
+        .expect("import secretless bundle");
+    assert!(matches!(
+        secrets.load_account(&ns),
+        Err(StorageError::SecretNotFound(_))
+    ));
+    assert!(
+        !secrets
+            .list_account_namespaces()
+            .expect("list ns")
+            .contains(&ns)
+    );
+    assert!(storage.list_peers(&ns).await.expect("peers").is_empty());
+    assert!(
+        storage
+            .load_updates_state(&ns)
+            .await
+            .expect("updates")
+            .is_none()
+    );
+
+    storage.shutdown().await.expect("shutdown");
+}
+
+#[test]
+fn oversized_encrypted_backup_returns_backup_too_large_instead_of_auth_failed() {
+    let tmp = tempdir().expect("tempdir");
+    // Generate high-entropy peer titles so compressed ciphertext exceeds small_cap + 1024.
+    let mut peers = Vec::new();
+    let mut state = 0x9E37_79B9_7F4A_7C15u64;
+    for i in 0..80i64 {
+        let mut s = String::with_capacity(64);
+        for _ in 0..8 {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            s.push_str(&format!("{state:016x}"));
+        }
+        peers.push(CachedPeerRecord {
+            kind: PeerIdKind::User,
+            id: 10_000 + i,
+            access_hash: Some(state as i64),
+            bot: Some(false),
+            is_self: Some(false),
+            username: None,
+            title: Some(s),
+            phone: None,
+            contacts_hash: None,
+        });
+    }
+
+    let bundle = NamespaceBackupBundle {
+        version: BACKUP_BUNDLE_VERSION,
+        namespaces: BTreeMap::from([(
+            "default".to_string(),
+            NamespaceBackupEntry {
+                app_kind: "builtin".to_string(),
+                api_id: None,
+                app_hash: None,
+                proxy_password: None,
+                home_dc: 2,
+                user_id: None,
+                username: None,
+                first_name: None,
+                last_name: None,
+                is_bot: false,
+                dc_auth_keys_b64: BTreeMap::new(),
+                dc_endpoints: Vec::new(),
+                updates_state: None,
+                peers,
+            },
+        )]),
+    };
+
+    let enc_path = tmp.path().join("big.backup.tdl.enc");
+    BackupManager::write_backup(
+        &bundle,
+        &enc_path,
+        &BackupOptions {
+            passphrase: Some(Zeroizing::new("valid-passphrase".to_string())),
+            compression_level: 1,
+        },
+    )
+    .expect("write encrypted backup");
+
+    let err = BackupManager::read_backup(&enc_path, Some("valid-passphrase"), 512)
+        .expect_err("must reject oversized encrypted backup");
+    assert!(
+        matches!(err, StorageError::BackupTooLarge { limit_bytes: 512 }),
+        "expected BackupTooLarge(512), got {err:?}"
+    );
 }

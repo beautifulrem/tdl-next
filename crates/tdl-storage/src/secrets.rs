@@ -569,6 +569,7 @@ impl SecretStore {
         let dto = AccountCredentialsDto::from_domain(creds);
         match self.status.active_backend {
             SecretBackendKind::OsKeyring => {
+                let _flock = self.lock_file_exclusive()?;
                 let prev = match self.load_account_locked(&creds.namespace) {
                     Ok(c) => Some(c),
                     Err(StorageError::SecretNotFound(_)) => None,
@@ -621,6 +622,7 @@ impl SecretStore {
         let dto = AccountCredentialsDto::from_domain(creds);
         match self.status.active_backend {
             SecretBackendKind::OsKeyring => {
+                let _flock = self.lock_file_exclusive()?;
                 let json = Zeroizing::new(
                     serde_json::to_vec(&dto)
                         .map_err(|e| StorageError::VaultCorrupted(e.to_string()))?,
@@ -691,9 +693,52 @@ impl SecretStore {
         self.delete_account_locked(namespace)
     }
 
+    pub(crate) fn delete_account_returning_previous(
+        &self,
+        namespace: &Namespace,
+    ) -> Result<Option<AccountCredentials>, StorageError> {
+        let _guard = self.lock.lock().unwrap_or_else(|p| p.into_inner());
+        match self.status.active_backend {
+            SecretBackendKind::OsKeyring => {
+                let _flock = self.lock_file_exclusive()?;
+                let prev = match self.load_account_locked(namespace) {
+                    Ok(c) => Some(c),
+                    Err(StorageError::SecretNotFound(_)) => None,
+                    Err(e) => return Err(e),
+                };
+                let user = self.keyring_user("account", namespace.as_str());
+                let entry = keyring::Entry::new(KEYRING_SERVICE, &user)
+                    .map_err(|e| StorageError::SecretStoreUnavailable(e.to_string()))?;
+                match entry.delete_credential() {
+                    Ok(()) | Err(keyring::Error::NoEntry) => {}
+                    Err(e) => return Err(StorageError::SecretStoreUnavailable(e.to_string())),
+                }
+                self.keyring_index_remove(namespace.as_str())?;
+                Ok(prev)
+            }
+            SecretBackendKind::EncryptedFile => {
+                let _flock = self.lock_file_exclusive()?;
+                if !vault_path_exists_or_symlink(&self.vault_path)? {
+                    return Ok(None);
+                }
+                let mut vault = self.read_or_init_vault()?;
+                let prev = vault
+                    .accounts
+                    .remove(namespace.as_str())
+                    .map(AccountCredentialsDto::into_domain)
+                    .transpose()?;
+                if prev.is_some() {
+                    self.write_vault(&vault)?;
+                }
+                Ok(prev)
+            }
+        }
+    }
+
     fn delete_account_locked(&self, namespace: &Namespace) -> Result<(), StorageError> {
         match self.status.active_backend {
             SecretBackendKind::OsKeyring => {
+                let _flock = self.lock_file_exclusive()?;
                 let user = self.keyring_user("account", namespace.as_str());
                 let entry = keyring::Entry::new(KEYRING_SERVICE, &user)
                     .map_err(|e| StorageError::SecretStoreUnavailable(e.to_string()))?;
@@ -721,6 +766,7 @@ impl SecretStore {
         let _guard = self.lock.lock().unwrap_or_else(|p| p.into_inner());
         match self.status.active_backend {
             SecretBackendKind::OsKeyring => {
+                let _flock = self.lock_file_shared()?;
                 let list = self.keyring_index_list()?;
                 let mut out = Vec::with_capacity(list.len());
                 for item in list {

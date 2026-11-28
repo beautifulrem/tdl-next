@@ -1266,6 +1266,25 @@ fn record_history_tx(
     Ok(())
 }
 
+fn delete_peers_in_tx(tx: &Connection, ns: &Namespace) -> Result<(), StorageError> {
+    let mut stmt = tx.prepare_cached("DELETE FROM peer_cache WHERE namespace = ?1;")?;
+    stmt.execute(params![ns.as_str()])?;
+    Ok(())
+}
+
+fn delete_updates_state_in_tx(tx: &Connection, ns: &Namespace) -> Result<(), StorageError> {
+    {
+        let mut del_u = tx.prepare_cached("DELETE FROM updates_state WHERE namespace = ?1;")?;
+        del_u.execute(params![ns.as_str()])?;
+    }
+    {
+        let mut del_c =
+            tx.prepare_cached("DELETE FROM channel_updates_state WHERE namespace = ?1;")?;
+        del_c.execute(params![ns.as_str()])?;
+    }
+    Ok(())
+}
+
 fn upsert_peers_in_tx(
     tx: &Connection,
     ns: &Namespace,
@@ -1491,7 +1510,7 @@ fn save_session_split_in_tx(
         .optional()?
     };
 
-    let rec = match existing {
+    let (rec, purge_stale_peers) = match existing {
         Some(prev) => {
             let user_changed = session.user_id.is_some() && prev.user_id != session.user_id;
             let (username, first_name, last_name, is_bot) = if session.overwrite_profile_fields {
@@ -1511,20 +1530,23 @@ fn save_session_split_in_tx(
                     prev.is_bot != 0,
                 )
             };
-            NamespaceRecord {
-                namespace: ns.clone(),
-                app_kind: session.app_kind.clone(),
-                api_id: session.api_id,
-                home_dc: session.home_dc,
-                user_id: session.user_id.or(prev.user_id),
-                username,
-                first_name,
-                last_name,
-                is_bot,
-                secret_ref: Some(session.secret_ref.clone()),
-                created_at_ms: prev.created_at_ms,
-                updated_at_ms: now_ms,
-            }
+            (
+                NamespaceRecord {
+                    namespace: ns.clone(),
+                    app_kind: session.app_kind.clone(),
+                    api_id: session.api_id,
+                    home_dc: session.home_dc,
+                    user_id: session.user_id.or(prev.user_id),
+                    username,
+                    first_name,
+                    last_name,
+                    is_bot,
+                    secret_ref: Some(session.secret_ref.clone()),
+                    created_at_ms: prev.created_at_ms,
+                    updated_at_ms: now_ms,
+                },
+                user_changed || session.overwrite_profile_fields,
+            )
         }
         None => {
             let mut rec = NamespaceRecord::new(
@@ -1540,13 +1562,16 @@ fn save_session_split_in_tx(
             rec.last_name = session.last_name.clone();
             rec.is_bot = session.is_bot;
             rec.secret_ref = Some(session.secret_ref.clone());
-            rec
+            (rec, false)
         }
     };
 
     upsert_namespace_profile_in_tx(tx, &rec)?;
     save_dc_endpoints_in_tx(tx, ns, &session.dc_endpoints, now_ms)?;
     save_updates_state_in_tx(tx, ns, &session.updates_state, now_ms)?;
+    if purge_stale_peers {
+        delete_peers_in_tx(tx, ns)?;
+    }
     upsert_peers_in_tx(tx, ns, peers, now_ms)?;
     Ok(())
 }
@@ -1575,13 +1600,12 @@ fn import_prepared_tx(
         if let Some(ref sess) = item.session {
             save_session_split_in_tx(&tx, ns, sess, &item.peers, now_ms)?;
         } else {
-            let existing_created_at: Option<i64> = tx
-                .query_row(
-                    "SELECT created_at_ms FROM namespaces WHERE namespace = ?1;",
-                    params![ns.as_str()],
-                    |r| r.get(0),
-                )
-                .optional()?;
+            let existing_created_at: Option<i64> = {
+                let mut stmt = tx
+                    .prepare_cached("SELECT created_at_ms FROM namespaces WHERE namespace = ?1;")?;
+                stmt.query_row(params![ns.as_str()], |r| r.get(0))
+                    .optional()?
+            };
             let rec = NamespaceRecord {
                 namespace: ns.clone(),
                 app_kind: item.app_kind.clone(),
@@ -1598,9 +1622,12 @@ fn import_prepared_tx(
             };
             upsert_namespace_profile_in_tx(&tx, &rec)?;
             save_dc_endpoints_in_tx(&tx, ns, &item.dc_endpoints, now_ms)?;
+            delete_peers_in_tx(&tx, ns)?;
             upsert_peers_in_tx(&tx, ns, &item.peers, now_ms)?;
             if let Some(ref state) = item.updates_state {
                 save_updates_state_in_tx(&tx, ns, state, now_ms)?;
+            } else {
+                delete_updates_state_in_tx(&tx, ns)?;
             }
         }
     }

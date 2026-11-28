@@ -1,7 +1,7 @@
 use std::collections::BTreeMap;
 use std::fmt;
 use std::fs::File;
-use std::io::Read;
+use std::io::{Read, Seek, SeekFrom};
 use std::net::{SocketAddr, SocketAddrV4, SocketAddrV6};
 use std::path::Path;
 
@@ -189,9 +189,16 @@ impl BackupManager {
             let pass = passphrase
                 .filter(|s| !s.is_empty())
                 .ok_or(StorageError::BackupAuthFailed)?;
+            let max_encrypted_rest = cap_bytes.saturating_add(1024);
             let mut rest = Vec::new();
-            file.take((cap_bytes as u64).saturating_add(1024))
+            file.by_ref()
+                .take((max_encrypted_rest as u64).saturating_add(1))
                 .read_to_end(&mut rest)?;
+            if rest.len() > max_encrypted_rest {
+                return Err(StorageError::BackupTooLarge {
+                    limit_bytes: cap_bytes,
+                });
+            }
             let total_hdr_rest = ENCRYPTED_BACKUP_HEADER_LEN - 8;
             if rest.len() < total_hdr_rest + 16 {
                 return Err(StorageError::BackupAuthFailed);
@@ -220,9 +227,8 @@ impl BackupManager {
             );
             decompress_bounded_zstd(std::io::Cursor::new(&compressed[..]), cap_bytes)
         } else {
-            drop(file);
-            let reopened = File::open(path)?;
-            decompress_bounded_zstd(reopened, cap_bytes)
+            file.seek(SeekFrom::Start(0))?;
+            decompress_bounded_zstd(file, cap_bytes)
         }
     }
 
@@ -393,6 +399,17 @@ impl BackupManager {
                     updates_state: item.updates_state.clone().unwrap_or_default(),
                 })
             } else {
+                match secrets.delete_account_returning_previous(&ns) {
+                    Ok(prev) => {
+                        if prev.is_some() {
+                            rollback_snapshots.push((ns.clone(), prev));
+                        }
+                    }
+                    Err(e) => {
+                        rollback_secrets(secrets, rollback_snapshots);
+                        return Err(e);
+                    }
+                }
                 None
             };
 
