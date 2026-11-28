@@ -1,6 +1,7 @@
 use std::borrow::Cow;
 
 use crate::error::CoreError;
+use crate::path::{is_windows_reserved_name, truncate_utf8_floor};
 
 /// Formats a byte size in binary units (`B`, `KB`, `MB`, `GB`, `TB`).
 pub fn format_binary_bytes(n: u64) -> String {
@@ -331,7 +332,7 @@ pub fn tpl_filenamify(input: &str, max_length: Option<i64>) -> String {
     }
 
     // Step 6: Windows reserved filenames / stems (case-insensitive, e.g. "CON", "CON.txt")
-    if is_filenamify_reserved_stem(&s) {
+    if is_windows_reserved_name(&s) {
         if let Some(dot_idx) = s.find('.') {
             s.insert(dot_idx, '!');
         } else {
@@ -341,10 +342,10 @@ pub fn tpl_filenamify(input: &str, max_length: Option<i64>) -> String {
 
     // Step 7: truncate to max_len Unicode scalar values and <= 255 UTF-8 bytes
     let mut res: String = s.chars().take(max_len).collect();
-    res = truncate_utf8_floor(&res, 255);
+    res = truncate_utf8_floor(&res, 255).to_string();
     res = res.trim_end_matches(['.', ' ']).to_string();
 
-    if is_filenamify_reserved_stem(&res) {
+    if is_windows_reserved_name(&res) {
         if res.chars().count() < max_len && res.len() < 255 {
             if let Some(dot_idx) = res.find('.') {
                 res.insert(dot_idx, '!');
@@ -353,9 +354,10 @@ pub fn tpl_filenamify(input: &str, max_length: Option<i64>) -> String {
             }
         } else {
             let prefixed = format!("_{res}");
-            let mut capped: String = prefixed.chars().take(max_len).collect();
-            capped = truncate_utf8_floor(&capped, 255);
-            res = capped.trim_end_matches(['.', ' ']).to_string();
+            let capped: String = prefixed.chars().take(max_len).collect();
+            res = truncate_utf8_floor(&capped, 255)
+                .trim_end_matches(['.', ' '])
+                .to_string();
         }
     }
 
@@ -364,37 +366,6 @@ pub fn tpl_filenamify(input: &str, max_length: Option<i64>) -> String {
     } else {
         res
     }
-}
-
-fn truncate_utf8_floor(s: &str, max_bytes: usize) -> String {
-    if s.len() <= max_bytes {
-        return s.to_string();
-    }
-    let mut end = max_bytes;
-    while end > 0 && !s.is_char_boundary(end) {
-        end -= 1;
-    }
-    s[..end].to_string()
-}
-
-fn is_filenamify_reserved_stem(s: &str) -> bool {
-    let trimmed = s.trim_end_matches(['.', ' ']);
-    let stem = trimmed.split('.').next().unwrap_or("");
-    is_filenamify_reserved(stem)
-}
-
-fn is_filenamify_reserved(s: &str) -> bool {
-    let lower = s.to_ascii_lowercase();
-    if matches!(lower.as_str(), "con" | "prn" | "aux" | "nul") {
-        return true;
-    }
-    if let Some(rest) = lower
-        .strip_prefix("com")
-        .or_else(|| lower.strip_prefix("lpt"))
-    {
-        return rest.len() == 1 && rest.as_bytes()[0].is_ascii_digit();
-    }
-    false
 }
 
 #[cfg(test)]
@@ -524,7 +495,9 @@ mod tests {
             "PRN.doc",
             "AUX.",
             "NUL   ",
+            "COM0.log",
             "COM1.log",
+            "lpt0.bin",
             "lpt9.bin",
             "trailing... ",
             "foo. ",

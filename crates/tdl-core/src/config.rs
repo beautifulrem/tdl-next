@@ -720,18 +720,6 @@ fn scale_decimal_ns(num_str: &str, unit_ns: u128) -> Option<u128> {
                 scale /= 10;
                 frac_ns = frac_ns.checked_add(digit.checked_mul(scale)?)?;
             } else {
-                // Sub-nanosecond precision: multiply remaining numerator carefully
-                let extra = digit.checked_mul(unit_ns)?;
-                let mut denom = 10u128;
-                for _ in 0..frac_part.len() {
-                    if let Some(d) = denom.checked_mul(10) {
-                        denom = d;
-                    } else {
-                        break;
-                    }
-                }
-                let _ = extra;
-                let _ = denom;
                 break;
             }
         }

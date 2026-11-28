@@ -426,84 +426,6 @@ impl ChunkBitmap {
 
         Ok(Self { total_size, ranges })
     }
-
-    /// Encodes fixed-size chunk completion as a bitset (LSB-first per byte).
-    pub fn to_grid_bitset(&self, chunk_size: u32) -> Result<Vec<u8>, CoreError> {
-        if chunk_size == 0 {
-            return Err(CoreError::InvalidChunkSpec(
-                "grid bitset chunk_size must be positive".to_string(),
-            ));
-        }
-        if self.total_size == 0 {
-            return Ok(Vec::new());
-        }
-        let step = chunk_size as u64;
-        let num_chunks = self.total_size.div_ceil(step);
-        let byte_len = usize::try_from(num_chunks.div_ceil(8)).map_err(|_| {
-            CoreError::InvalidChunkSpec("grid bitset size overflows usize".to_string())
-        })?;
-        let mut out = vec![0u8; byte_len];
-
-        for idx in 0..num_chunks {
-            let start = idx * step;
-            let len = (self.total_size - start).min(step);
-            if self.contains_range(start, len) {
-                let byte_idx = (idx / 8) as usize;
-                let bit_idx = (idx % 8) as u8;
-                out[byte_idx] |= 1 << bit_idx;
-            }
-        }
-        Ok(out)
-    }
-
-    /// Decodes a fixed-size chunk bitset into a [`ChunkBitmap`].
-    pub fn from_grid_bitset(
-        total_size: u64,
-        chunk_size: u32,
-        bytes: &[u8],
-    ) -> Result<Self, CoreError> {
-        if chunk_size == 0 {
-            return Err(CoreError::InvalidChunkSpec(
-                "grid bitset chunk_size must be positive".to_string(),
-            ));
-        }
-        if total_size == 0 {
-            return if bytes.is_empty() {
-                Ok(Self::new(0))
-            } else {
-                Err(CoreError::InvalidChunkSpec(
-                    "non-empty grid bitset for zero-byte file".to_string(),
-                ))
-            };
-        }
-
-        let step = chunk_size as u64;
-        let num_chunks = total_size.div_ceil(step);
-        let expected_bytes = usize::try_from(num_chunks.div_ceil(8)).map_err(|_| {
-            CoreError::InvalidChunkSpec("grid bitset size overflows usize".to_string())
-        })?;
-        if bytes.len() != expected_bytes {
-            return Err(CoreError::InvalidChunkSpec(format!(
-                "grid bitset length {} does not match expected {} for total_size {} and chunk_size {}",
-                bytes.len(),
-                expected_bytes,
-                total_size,
-                chunk_size
-            )));
-        }
-
-        let mut bm = Self::new(total_size);
-        for idx in 0..num_chunks {
-            let byte_idx = (idx / 8) as usize;
-            let bit_idx = (idx % 8) as u8;
-            if (bytes[byte_idx] & (1 << bit_idx)) != 0 {
-                let start = idx * step;
-                let len = (total_size - start).min(step);
-                bm.mark_range_done(start, len)?;
-            }
-        }
-        Ok(bm)
-    }
 }
 
 #[cfg(test)]
@@ -753,7 +675,7 @@ mod tests {
         }
 
         #[test]
-        fn bitmap_compact_and_bitset_roundtrip(
+        fn bitmap_compact_roundtrip(
             total_size in 0u64..65_536,
             ops in proptest::collection::vec((0u64..65_536, 0u64..8192), 0..20),
             junk in proptest::collection::vec(any::<u8>(), 0..128),
@@ -766,19 +688,8 @@ mod tests {
             let decoded = ChunkBitmap::from_compact_bytes(total_size, &compact).expect("decode compact");
             prop_assert_eq!(&bm, &decoded);
 
-            let chunk_size = 4096u32;
-            let bitset = bm.to_grid_bitset(chunk_size).expect("to_grid_bitset");
-            let from_grid = ChunkBitmap::from_grid_bitset(total_size, chunk_size, &bitset).expect("from_grid_bitset");
-            let num_chunks = total_size.div_ceil(chunk_size as u64);
-            for idx in 0..num_chunks {
-                let start = idx * (chunk_size as u64);
-                let len = (total_size - start).min(chunk_size as u64);
-                prop_assert_eq!(bm.contains_range(start, len), from_grid.contains_range(start, len));
-            }
-
             // Arbitrary junk must never panic
             let _ = ChunkBitmap::from_compact_bytes(total_size, &junk);
-            let _ = ChunkBitmap::from_grid_bitset(total_size, chunk_size, &junk);
         }
     }
 }

@@ -5,8 +5,8 @@ use std::path::{Component, Path, PathBuf};
 use crate::error::CoreError;
 
 const WINDOWS_RESERVED_STEMS: &[&str] = &[
-    "CON", "PRN", "AUX", "NUL", "COM1", "COM2", "COM3", "COM4", "COM5", "COM6", "COM7", "COM8",
-    "COM9", "LPT1", "LPT2", "LPT3", "LPT4", "LPT5", "LPT6", "LPT7", "LPT8", "LPT9",
+    "CON", "PRN", "AUX", "NUL", "COM0", "COM1", "COM2", "COM3", "COM4", "COM5", "COM6", "COM7",
+    "COM8", "COM9", "LPT0", "LPT1", "LPT2", "LPT3", "LPT4", "LPT5", "LPT6", "LPT7", "LPT8", "LPT9",
 ];
 
 /// Returns true if `stem` (case-insensitive) is a Windows reserved DOS device name.
@@ -134,7 +134,7 @@ pub fn sanitize_filename_component(input: &str, max_bytes: usize) -> Result<Stri
     Ok(safe)
 }
 
-fn truncate_utf8_floor(s: &str, max_bytes: usize) -> &str {
+pub(crate) fn truncate_utf8_floor(s: &str, max_bytes: usize) -> &str {
     if s.len() <= max_bytes {
         return s;
     }
@@ -491,8 +491,10 @@ mod tests {
             "PRN.tar.gz",
             "aux",
             "NUL",
+            "COM0",
             "COM1",
             "com9.bin",
+            "LPT0.txt",
             "LPT1",
             "lpt9.log",
             "file.",
