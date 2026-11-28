@@ -1,0 +1,414 @@
+pub mod accounts;
+pub mod chats;
+pub mod history;
+pub mod network;
+pub mod queue;
+pub mod transfers;
+
+use ratatui::Frame;
+use ratatui::layout::{Constraint, Direction, Layout, Rect};
+use ratatui::text::{Line, Span};
+use ratatui::widgets::{Block, Borders, Clear, Paragraph};
+
+use crate::config::TuiView;
+use crate::state::{AuthModal, RenderHitboxes, TuiApp};
+use crate::text::{display_width, sanitize_single_line, truncate_to_width};
+
+/// Pure synchronous frame renderer for [`TuiApp`].
+pub fn render(frame: &mut Frame<'_>, app: &mut TuiApp) {
+    let area = frame.area();
+    app.terminal_size = (area.width, area.height);
+    app.hitboxes = RenderHitboxes::default();
+
+    if area.width < 4 || area.height < 3 {
+        let minimal = truncate_to_width(app.active_view.title(), usize::from(area.width));
+        frame.render_widget(Paragraph::new(minimal).style(app.theme.header), area);
+        return;
+    }
+
+    // Ultra-narrow (< 30 cols): single bordered pane with view title in border, no split/footer clutter.
+    if area.width < 30 {
+        render_active_view(frame, app, area, true);
+        if app.show_help {
+            render_help_overlay(frame, app, area);
+        } else if app.auth_modal.is_some() {
+            render_auth_modal(frame, app, area);
+        }
+        return;
+    }
+
+    let show_footer = area.height >= 14 || app.filter_active;
+    let constraints = if show_footer {
+        vec![
+            Constraint::Length(1),
+            Constraint::Min(3),
+            Constraint::Length(1),
+        ]
+    } else {
+        vec![Constraint::Length(1), Constraint::Min(3)]
+    };
+
+    let chunks = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints(constraints)
+        .split(area);
+
+    render_header(frame, app, chunks[0]);
+    render_active_view(frame, app, chunks[1], false);
+    if show_footer && chunks.len() >= 3 {
+        render_footer(frame, app, chunks[2]);
+    }
+
+    if app.show_help {
+        render_help_overlay(frame, app, area);
+    } else if app.auth_modal.is_some() {
+        render_auth_modal(frame, app, area);
+    }
+}
+
+fn render_header(frame: &mut Frame<'_>, app: &mut TuiApp, area: Rect) {
+    let width = usize::from(area.width);
+    if width == 0 || area.height == 0 {
+        return;
+    }
+
+    if width >= 72 {
+        let mut spans: Vec<Span<'static>> = Vec::new();
+        let mut cursor_x = area.x;
+
+        for view in TuiView::ALL {
+            let label = format!(" {}:{} ", view.number(), view.title());
+            let w = u16::try_from(display_width(&label)).unwrap_or(u16::MAX);
+            let style = if view == app.active_view {
+                app.theme.active_tab
+            } else {
+                app.theme.inactive_tab
+            };
+            if cursor_x.saturating_add(w) <= area.x.saturating_add(area.width) {
+                app.hitboxes.header_tabs[view.index()] = Some((
+                    Rect {
+                        x: cursor_x,
+                        y: area.y,
+                        width: w,
+                        height: 1,
+                    },
+                    view,
+                ));
+            }
+            cursor_x = cursor_x.saturating_add(w);
+            spans.push(Span::styled(label, style));
+            if view != TuiView::Accounts {
+                spans.push(Span::styled("│", app.theme.border));
+                cursor_x = cursor_x.saturating_add(1);
+            }
+        }
+
+        let used = usize::from(cursor_x.saturating_sub(area.x));
+        let rem = width.saturating_sub(used);
+        if rem >= 4 {
+            let ns_badge = format!(" [ns:{}]", app.active_namespace);
+            let fitted = truncate_to_width(&ns_badge, rem);
+            spans.push(Span::styled(fitted, app.theme.header));
+        }
+
+        frame.render_widget(
+            Paragraph::new(Line::from(spans)).style(app.theme.base),
+            area,
+        );
+    } else {
+        // Compact single-row header keeping the active view keyword intact on one line.
+        let badge = format!(" [{}/6]", app.active_view.number());
+        let ns_str = format!(" ns:{}", app.active_namespace);
+        let title = app.active_view.title();
+        let title_w = display_width(title);
+        let badge_w = display_width(&badge);
+
+        let mut spans = vec![Span::styled(title, app.theme.active_tab)];
+        let mut used = title_w;
+
+        if used + badge_w <= width {
+            spans.push(Span::styled(badge, app.theme.header));
+            used += badge_w;
+        }
+        let rem = width.saturating_sub(used);
+        if rem >= 4 {
+            spans.push(Span::styled(
+                truncate_to_width(&ns_str, rem),
+                app.theme.muted,
+            ));
+        }
+        frame.render_widget(
+            Paragraph::new(Line::from(spans)).style(app.theme.base),
+            area,
+        );
+    }
+}
+
+fn render_active_view(frame: &mut Frame<'_>, app: &mut TuiApp, area: Rect, compact_title: bool) {
+    match app.active_view {
+        TuiView::Transfers => transfers::render(frame, app, area, compact_title),
+        TuiView::Queue => queue::render(frame, app, area, compact_title),
+        TuiView::History => history::render(frame, app, area, compact_title),
+        TuiView::Chats => chats::render(frame, app, area, compact_title),
+        TuiView::Network => network::render(frame, app, area, compact_title),
+        TuiView::Accounts => accounts::render(frame, app, area, compact_title),
+    }
+}
+
+fn render_footer(frame: &mut Frame<'_>, app: &TuiApp, area: Rect) {
+    let width = usize::from(area.width);
+    if width == 0 || area.height == 0 {
+        return;
+    }
+
+    if app.filter_active {
+        let prompt = format!("/{}", app.filter_query);
+        let text = truncate_to_width(
+            &format!("Filter: {prompt}_  (Enter:apply Esc:clear)"),
+            width,
+        );
+        frame.render_widget(Paragraph::new(text).style(app.theme.key_hint), area);
+        return;
+    }
+
+    let hint = if width >= 54 {
+        "?:Help q:Quit Tab:View /:Filter R:Refresh t:Theme"
+    } else {
+        "?:Help q:Quit Tab:View"
+    };
+    let hint_w = display_width(hint);
+
+    let left_budget = width.saturating_sub(hint_w + 1);
+    let (left_text, left_style) = if !app.filter_query.is_empty() {
+        (
+            format!("Filter='{}' (Esc:clear)", app.filter_query),
+            app.theme.key_hint,
+        )
+    } else if let Some(ref banner) = app.status {
+        let style = if banner.is_error {
+            app.theme.err
+        } else {
+            app.theme.ok
+        };
+        (banner.message.clone(), style)
+    } else {
+        (
+            format!(
+                "ns:{} | mode:{}",
+                app.active_namespace,
+                app.theme.color_mode.label()
+            ),
+            app.theme.muted,
+        )
+    };
+
+    let left_fitted = truncate_to_width(&left_text, left_budget);
+    let pad = width
+        .saturating_sub(display_width(&left_fitted))
+        .saturating_sub(hint_w);
+    let line = Line::from(vec![
+        Span::styled(left_fitted, left_style),
+        Span::styled(" ".repeat(pad), app.theme.base),
+        Span::styled(hint, app.theme.muted),
+    ]);
+    frame.render_widget(Paragraph::new(line).style(app.theme.base), area);
+}
+
+fn render_help_overlay(frame: &mut Frame<'_>, app: &TuiApp, area: Rect) {
+    let modal = centered_rect(area, 64, 18);
+    frame.render_widget(Clear, modal);
+
+    let inner_w = usize::from(modal.width.saturating_sub(2));
+    let lines = [
+        "Keybindings",
+        "  1-6 / Tab / BackTab : Switch Views (Transfers..Accounts)",
+        "  j/k or Up/Down      : Move selection",
+        "  h/l or Left/Right   : Switch pane (Chats / Media)",
+        "  g / G               : Jump to top / bottom",
+        "  Enter               : Inspect / Load chat / Switch ns",
+        "  /  (Esc to clear)   : Filter current view",
+        "  p / r / x           : Pause / Resume / Cancel task",
+        "  d                   : Download selected media in Chats",
+        "  c / Q / i / L       : Auth Code / QR / tdata / Logout",
+        "  R / t               : Refresh data / Cycle color theme",
+        "  ? / Esc             : Toggle or close Help",
+        "  q                   : Quit TUI cleanly",
+    ];
+    let rendered: Vec<Line<'static>> = lines
+        .into_iter()
+        .map(|ln| Line::from(Span::styled(truncate_to_width(ln, inner_w), app.theme.base)))
+        .collect();
+
+    let block = Block::default()
+        .borders(Borders::ALL)
+        .border_style(app.theme.focused_border)
+        .title(Span::styled(
+            truncate_to_width("Help — Keybindings", inner_w),
+            app.theme.title,
+        ))
+        .style(app.theme.modal_bg);
+
+    frame.render_widget(Paragraph::new(rendered).block(block), modal);
+}
+
+fn render_auth_modal(frame: &mut Frame<'_>, app: &TuiApp, area: Rect) {
+    let Some(ref modal_state) = app.auth_modal else {
+        return;
+    };
+    let modal = centered_rect(area, 66, 14);
+    frame.render_widget(Clear, modal);
+    let inner_w = usize::from(modal.width.saturating_sub(2));
+
+    let (title, body_lines): (&str, Vec<String>) = match modal_state {
+        AuthModal::PhoneInput { phone } => (
+            "Phone Login",
+            vec![
+                "Enter phone number in international format (e.g. +15550100):".to_string(),
+                format!("> {phone}_"),
+                "Enter: Send code   Esc: Cancel".to_string(),
+            ],
+        ),
+        AuthModal::CodeInput { token, code } => (
+            "Enter Login Code",
+            vec![
+                format!("Code sent to {}", sanitize_single_line(&token.phone)),
+                format!("> {code}_"),
+                "Enter: Sign in   Esc: Cancel".to_string(),
+            ],
+        ),
+        AuthModal::PasswordInput {
+            challenge,
+            password,
+        } => {
+            let hint = challenge.hint.as_deref().unwrap_or("none");
+            let masked = "*".repeat(password.chars().count());
+            (
+                "2FA Password Required",
+                vec![
+                    format!("Password hint: {}", sanitize_single_line(hint)),
+                    format!("> {masked}_"),
+                    "Enter: Verify password   Esc: Cancel".to_string(),
+                ],
+            )
+        }
+        AuthModal::QrLogin {
+            login_url,
+            expires_unix,
+            status,
+        } => (
+            "QR Login",
+            vec![
+                format!("Status: {}", sanitize_single_line(status)),
+                format!("URL: {}", sanitize_single_line(login_url)),
+                format!("Expires unix: {expires_unix}"),
+                "Enter: Poll status   Esc: Cancel".to_string(),
+            ],
+        ),
+        AuthModal::TdataImport {
+            path,
+            passcode,
+            editing_passcode,
+            inspection,
+            selected_account,
+        } => {
+            let masked = "*".repeat(passcode.chars().count());
+            let mut lines = vec![
+                format!(
+                    "{} Path (blank=auto): {}",
+                    if *editing_passcode { " " } else { ">" },
+                    sanitize_single_line(path)
+                ),
+                format!(
+                    "{} Passcode: {}",
+                    if *editing_passcode { ">" } else { " " },
+                    masked
+                ),
+            ];
+            if let Some(insp) = inspection {
+                lines.push(format!("Found {} account(s):", insp.accounts.len()));
+                for (idx, acc) in insp.accounts.iter().enumerate() {
+                    let marker = if idx == *selected_account { "*" } else { " " };
+                    lines.push(format!(
+                        " {marker} idx={} uid={} dc={}",
+                        acc.index, acc.user_id, acc.main_dc
+                    ));
+                }
+            }
+            lines.push("Tab:Switch field  F2:Inspect  Enter:Import  Esc:Cancel".to_string());
+            ("Import Telegram Desktop tdata", lines)
+        }
+    };
+
+    let rendered: Vec<Line<'static>> = body_lines
+        .into_iter()
+        .map(|ln| {
+            Line::from(Span::styled(
+                truncate_to_width(&ln, inner_w),
+                app.theme.base,
+            ))
+        })
+        .collect();
+
+    let block = Block::default()
+        .borders(Borders::ALL)
+        .border_style(app.theme.focused_border)
+        .title(Span::styled(
+            truncate_to_width(title, inner_w),
+            app.theme.title,
+        ))
+        .style(app.theme.modal_bg);
+
+    frame.render_widget(Paragraph::new(rendered).block(block), modal);
+}
+
+pub(crate) fn centered_rect(area: Rect, max_w: u16, max_h: u16) -> Rect {
+    let w = area.width.min(max_w).max(area.width.min(12));
+    let h = area.height.min(max_h).max(area.height.min(6));
+    let x = area.x.saturating_add(area.width.saturating_sub(w) / 2);
+    let y = area.y.saturating_add(area.height.saturating_sub(h) / 2);
+    Rect {
+        x,
+        y,
+        width: w,
+        height: h,
+    }
+}
+
+pub(crate) fn make_block<'a>(
+    app: &TuiApp,
+    title: &str,
+    inner_width: usize,
+    focused: bool,
+) -> Block<'a> {
+    let border_style = if focused {
+        app.theme.focused_border
+    } else {
+        app.theme.border
+    };
+    Block::default()
+        .borders(Borders::ALL)
+        .border_style(border_style)
+        .title(Span::styled(
+            truncate_to_width(title, inner_width),
+            app.theme.title,
+        ))
+        .style(app.theme.base)
+}
+
+pub(crate) fn visible_window(
+    selected: usize,
+    total: usize,
+    viewport_rows: usize,
+) -> (usize, usize) {
+    if total == 0 || viewport_rows == 0 {
+        return (0, 0);
+    }
+    let clamped = selected.min(total - 1);
+    let start = if clamped >= viewport_rows {
+        clamped + 1 - viewport_rows
+    } else {
+        0
+    };
+    let end = (start + viewport_rows).min(total);
+    (start, end)
+}

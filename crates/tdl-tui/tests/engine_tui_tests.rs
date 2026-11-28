@@ -1,0 +1,319 @@
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::time::Duration;
+
+use ratatui::Terminal;
+use ratatui::backend::TestBackend;
+use tdl_core::{
+    AppConfig, MediaDescriptor, Namespace, OriginRef, PeerIdKind, PeerRefData, TransferKind,
+    TransferState, TransferTask,
+};
+use tdl_engine::{CancelToken, EngineConfig, EngineEvent, EngineHandle, KernelDownloadRequest};
+use tdl_protocol::{BackendConfig, GrammersBackend, MtprotoBackend};
+use tdl_storage::{SecretBackendMode, SecretStore, StorageHandle, StorageOptions};
+use tdl_testkit::{MockChannelSpec, MockMessageSpec, MockTelegramCluster};
+use tdl_tui::{
+    TuiApp, TuiColorMode, TuiConfig, TuiTheme, TuiView, UiCommand, WorkerUpdate, render,
+    spawn_worker,
+};
+use tempfile::tempdir;
+
+async fn setup_test_engine(
+    cluster: Option<&MockTelegramCluster>,
+) -> (tempfile::TempDir, Arc<EngineHandle>, StorageHandle) {
+    let tmp = tempdir().expect("tempdir");
+    let data_dir = tmp.path().join("state");
+    let storage = StorageHandle::open(StorageOptions::in_data_dir(&data_dir))
+        .await
+        .expect("open storage");
+    let secrets =
+        SecretStore::open(&data_dir, SecretBackendMode::EncryptedFileOnly).expect("open secrets");
+
+    let mut app = AppConfig::default();
+    let backend_cfg = if let Some(_c) = cluster {
+        BackendConfig {
+            max_lanes_per_dc: app.pool_size,
+            ..BackendConfig::default()
+        }
+    } else {
+        // Bind then drop ephemeral TCP listener so port is guaranteed closed/offline.
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind ephemeral");
+        let closed_addr = listener.local_addr().expect("addr");
+        drop(listener);
+        app.mtproto_endpoint = Some(closed_addr);
+        BackendConfig {
+            endpoint_override: Some((1, closed_addr)),
+            ..BackendConfig::default()
+        }
+    };
+
+    let session = match cluster {
+        Some(c) => c.build_client_session(),
+        None => {
+            let s = tdl_protocol::TdlSession::new(1);
+            s.set_dc_endpoint(
+                1,
+                app.mtproto_endpoint.expect("closed addr"),
+                None,
+                false,
+                false,
+            );
+            Arc::new(s)
+        }
+    };
+
+    let backend = Arc::new(
+        GrammersBackend::connect(session, backend_cfg)
+            .await
+            .expect("connect backend"),
+    );
+
+    let mut cfg = EngineConfig::from_app_config(app).expect("engine config");
+    cfg.disk.progress_emit_interval = Duration::ZERO;
+
+    let engine = Arc::new(
+        EngineHandle::open(
+            cfg,
+            storage.clone(),
+            secrets,
+            Arc::clone(&backend) as Arc<dyn MtprotoBackend>,
+            Arc::clone(&backend) as Arc<dyn tdl_protocol::MediaPool>,
+        )
+        .await
+        .expect("open engine"),
+    );
+    (tmp, engine, storage)
+}
+
+#[tokio::test]
+async fn worker_chats_lazy_load_download_and_pause_resume_lifecycle() {
+    let cluster = MockTelegramCluster::start().await;
+    cluster
+        .seed_channel(MockChannelSpec {
+            id: 2001,
+            access_hash: 555,
+            title: "Test Channel 测试频道".to_string(),
+            username: Some("testchannel".to_string()),
+            broadcast: true,
+            megagroup: false,
+            forum: false,
+            noforwards: false,
+            photo_id: None,
+        })
+        .await;
+
+    let payload = MockTelegramCluster::deterministic_bytes(64 * 1024, 0xAB);
+    let loc = cluster.seed_file(9001, payload.clone()).await;
+    let peer = PeerRefData {
+        id: 2001,
+        kind: PeerIdKind::Channel,
+        access_hash: Some(555),
+    };
+    cluster
+        .seed_message(MockMessageSpec {
+            id: 1,
+            peer_id: 2001,
+            grouped_id: None,
+            text: "cjk sample".to_string(),
+            file_id: 9001,
+            file_name: "中文媒體_テスト.bin".to_string(),
+            dc_id: 1,
+            file_ref: vec![1, 2, 3],
+        })
+        .await;
+
+    let (tmp, engine, storage) = setup_test_engine(Some(&cluster)).await;
+    let dl_dir = tmp.path().join("downloads");
+
+    let cfg = TuiConfig {
+        download_dir: dl_dir.clone(),
+        ..TuiConfig::default()
+    };
+    let cancel = CancelToken::new();
+    let mut worker = spawn_worker(
+        Arc::clone(&engine),
+        storage.clone(),
+        cfg.clone(),
+        cancel.clone(),
+    );
+    let mut app = TuiApp::new(cfg, TuiTheme::from_mode(TuiColorMode::Ansi16));
+
+    // Load dialogs via worker and apply updates.
+    worker
+        .cmd_tx
+        .send(UiCommand::LoadDialogs)
+        .await
+        .expect("send");
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    while app.dialogs.is_empty() && tokio::time::Instant::now() < deadline {
+        if let Ok(Some(upd)) =
+            tokio::time::timeout(Duration::from_millis(200), worker.update_rx.recv()).await
+        {
+            app.apply_worker_update(upd);
+        }
+    }
+    assert_eq!(app.dialogs.len(), 1);
+    assert!(app.dialogs[0].dialog.title.contains("测试频道"));
+
+    // Lazy-load chat history.
+    worker
+        .cmd_tx
+        .send(UiCommand::LoadChatMedia {
+            peer: peer.clone(),
+            is_forum: false,
+        })
+        .await
+        .expect("send load media");
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    while !app.dialogs[0].loaded && tokio::time::Instant::now() < deadline {
+        if let Ok(Some(upd)) =
+            tokio::time::timeout(Duration::from_millis(200), worker.update_rx.recv()).await
+        {
+            app.apply_worker_update(upd);
+        }
+    }
+    assert_eq!(app.dialogs[0].media_messages().len(), 1);
+
+    // Trigger download of selected media from Chats view.
+    app.set_view(TuiView::Chats);
+    let msg = app.dialogs[0].media_messages()[0].clone();
+    worker
+        .cmd_tx
+        .send(UiCommand::StartMediaDownload {
+            peer_title: app.dialogs[0].dialog.title.clone(),
+            message: Box::new(msg),
+        })
+        .await
+        .expect("send start dl");
+
+    let expected_path = dl_dir.join("中文媒體_テスト.bin");
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    while !expected_path.exists() && tokio::time::Instant::now() < deadline {
+        if let Ok(Some(upd)) =
+            tokio::time::timeout(Duration::from_millis(100), worker.update_rx.recv()).await
+        {
+            app.apply_worker_update(upd);
+        }
+    }
+    assert!(expected_path.exists(), "downloaded CJK file missing");
+    assert_eq!(std::fs::read(&expected_path).expect("read"), payload);
+
+    // Test ResumeTask re-dispatch from a persisted Paused download task.
+    let mut paused_task = TransferTask::new(
+        Namespace::default(),
+        TransferKind::Download,
+        payload.len() as u64,
+        1_700_000_010,
+    );
+    paused_task.state = TransferState::Paused;
+    let resume_dest = dl_dir.join("resumed_file.bin");
+    paused_task.destination = Some(resume_dest.clone());
+    paused_task.media = Some(MediaDescriptor {
+        file_name: Some("resumed_file.bin".to_string()),
+        mime_type: Some("application/octet-stream".to_string()),
+        size: Some(payload.len() as u64),
+        location: loc,
+        origin: OriginRef::Message {
+            peer,
+            message_id: 1,
+        },
+        message_date: None,
+        grouped_id: None,
+        caption: None,
+    });
+    storage
+        .upsert_task(&paused_task)
+        .await
+        .expect("upsert paused");
+
+    worker
+        .cmd_tx
+        .send(UiCommand::ResumeTask(paused_task.id))
+        .await
+        .expect("send resume");
+
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    while !resume_dest.exists() && tokio::time::Instant::now() < deadline {
+        if let Ok(Some(upd)) =
+            tokio::time::timeout(Duration::from_millis(100), worker.update_rx.recv()).await
+        {
+            app.apply_worker_update(upd);
+        }
+    }
+    assert!(resume_dest.exists(), "resumed download did not complete");
+
+    // Verify rendering works cleanly with live worker state.
+    let backend = TestBackend::new(100, 30);
+    let mut terminal = Terminal::new(backend).expect("term");
+    terminal.draw(|f| render(f, &mut app)).expect("draw");
+
+    // Verify run_download + pause/cancel still works cleanly.
+    let dl_req = KernelDownloadRequest {
+        task_id: None,
+        namespace: Namespace::default(),
+        media: paused_task.media.expect("media"),
+        base_dir: dl_dir,
+        relative_path: PathBuf::from("extra.bin"),
+        create_base_dir: true,
+        overwrite: true,
+        restart: false,
+        pause_on_cancel: true,
+        takeout: None,
+    };
+    let res = engine.run_download(dl_req, cancel.child_token()).await;
+    assert!(res.is_ok());
+
+    cancel.cancel();
+    let _ = worker.join_handle.await;
+}
+
+#[tokio::test]
+async fn offline_closed_endpoint_degrades_gracefully_across_all_views() {
+    let (_tmp, engine, storage) = setup_test_engine(None).await;
+    let cfg = TuiConfig::default();
+    let cancel = CancelToken::new();
+    let mut worker = spawn_worker(Arc::clone(&engine), storage, cfg.clone(), cancel.clone());
+    let mut app = TuiApp::new(cfg, TuiTheme::from_mode(TuiColorMode::Mono));
+
+    worker
+        .cmd_tx
+        .send(UiCommand::LoadDialogs)
+        .await
+        .expect("send");
+    worker
+        .cmd_tx
+        .send(UiCommand::RefreshNetworkDiagnostics)
+        .await
+        .expect("send");
+
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+    while app.dialogs_error.is_none() && tokio::time::Instant::now() < deadline {
+        if let Ok(Some(upd)) =
+            tokio::time::timeout(Duration::from_millis(100), worker.update_rx.recv()).await
+        {
+            app.apply_worker_update(upd);
+        }
+    }
+
+    let backend = TestBackend::new(80, 24);
+    let mut terminal = Terminal::new(backend).expect("term");
+    for view in TuiView::ALL {
+        app.set_view(view);
+        terminal
+            .draw(|f| render(f, &mut app))
+            .expect("draw offline");
+    }
+
+    // Simulate RecvError::Lagged recovery via WorkerUpdate::EngineSnapshot.
+    let snap = engine.snapshot().await;
+    app.apply_worker_update(WorkerUpdate::EngineSnapshot(Box::new(snap)));
+    app.apply_engine_event(EngineEvent::Error {
+        task_id: None,
+        message: "simulated offline error".to_string(),
+        retryable: true,
+    });
+    assert!(app.status.as_ref().is_some_and(|s| s.is_error));
+
+    cancel.cancel();
+    let _ = worker.join_handle.await;
+}

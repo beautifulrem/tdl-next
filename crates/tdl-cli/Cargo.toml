@@ -1,0 +1,47 @@
+[package]
+name = "tdl-cli"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "TDL Next modern CLI, inline progress UI, and fullscreen TUI launcher"
+
+[lints]
+workspace = true
+
+[[bin]]
+name = "tdl"
+path = "src/main.rs"
+
+[dependencies]
+tdl-core.workspace = true
+tdl-protocol.workspace = true
+tdl-storage.workspace = true
+tdl-engine.workspace = true
+tdl-serve.workspace = true
+tdl-tui.workspace = true
+
+clap.workspace = true
+clap_complete.workspace = true
+ratatui.workspace = true
+crossterm.workspace = true
+terminal_size.workspace = true
+unicode-width.workspace = true
+unicode-segmentation.workspace = true
+qrcode.workspace = true
+
+tokio = { workspace = true, features = ["signal", "io-std"] }
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+zeroize.workspace = true
+jiff.workspace = true
+url.workspace = true
+
+[dev-dependencies]
+tdl-testkit.workspace = true
+tempfile.workspace = true
+proptest.workspace = true

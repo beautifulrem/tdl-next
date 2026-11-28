@@ -1,0 +1,212 @@
+#![forbid(unsafe_code)]
+
+use std::path::PathBuf;
+
+use ratatui::layout::Rect;
+use tdl_core::{Namespace, TransferId, TransferKind, TransferState};
+use tdl_engine::{DcPoolTelemetry, EngineEvent, TaskProgressSnapshot};
+use tdl_tui::text::display_width;
+
+use tdl_cli::progress::{
+    InlineProgressState, InlineRenderOptions, clamp_inline_area, format_buffer_lines,
+    render_inline_to_buffer,
+};
+
+fn sample_task(
+    id: TransferId,
+    name: &str,
+    done: u64,
+    total: u64,
+    rate: u64,
+) -> (EngineEvent, EngineEvent) {
+    let added = EngineEvent::TaskAdded {
+        task_id: id,
+        namespace: Namespace::default(),
+        kind: TransferKind::Download,
+        total_bytes: total,
+        destination: Some(PathBuf::from(format!("/tmp/{name}"))),
+    };
+    let prog = EngineEvent::TransferProgress(TaskProgressSnapshot {
+        task_id: id,
+        namespace: Namespace::default(),
+        kind: TransferKind::Download,
+        state: TransferState::Running,
+        bytes_done: done,
+        total_bytes: total,
+        chunks_done: done / 1024,
+        total_chunks: (total / 1024).max(1),
+        bytes_per_sec: rate,
+        eta_seconds: Some(12),
+        active_workers: 2,
+        target_workers: 4,
+        updated_at_ms: 1000,
+    });
+    (added, prog)
+}
+
+#[test]
+fn narrow_terminal_clamping_and_cjk_truncation_never_underflow_or_split() {
+    let mut state = InlineProgressState::default();
+    let tid = TransferId::new();
+    let (added, prog) = sample_task(
+        tid,
+        "中文文件_日本語_進度條_👨‍👩‍👧‍👦_report.mp4",
+        512 * 1024,
+        1024 * 1024,
+        256 * 1024,
+    );
+    state.apply_event(added, false);
+    state.apply_event(prog, false);
+
+    for (cols, rows) in [(1, 1), (10, 4), (20, 12), (30, 12), (50, 16)] {
+        let area = clamp_inline_area(cols, rows);
+        assert!(area.width >= 1);
+        assert!(area.height >= 1 && area.height <= 8);
+
+        let opts = InlineRenderOptions {
+            color: false,
+            debug: false,
+            disable_progress_ps: true,
+        };
+        let buf = render_inline_to_buffer(&state, area, &opts);
+        let lines = format_buffer_lines(&buf, false);
+        assert!(!lines.is_empty() && lines.len() <= 8);
+        for line in &lines {
+            assert!(
+                display_width(line) <= area.width as usize,
+                "line {line:?} exceeded width {} at cols={cols}",
+                area.width
+            );
+            assert!(!line.contains('\u{FFFD}'));
+            assert!(!line.contains('\x1b'));
+        }
+    }
+}
+
+#[test]
+fn high_concurrency_20_tasks_bounded_with_overflow_summary() {
+    let mut state = InlineProgressState::default();
+    for i in 0..20 {
+        let tid = TransferId::new();
+        let (added, prog) = sample_task(
+            tid,
+            &format!("batch_{i:02}.bin"),
+            64 * 1024,
+            256 * 1024,
+            128 * 1024,
+        );
+        state.apply_event(added, false);
+        state.apply_event(prog, false);
+    }
+
+    let area = clamp_inline_area(90, 28);
+    let opts = InlineRenderOptions {
+        color: true,
+        debug: false,
+        disable_progress_ps: false,
+    };
+    let buf = render_inline_to_buffer(&state, area, &opts);
+    let lines = format_buffer_lines(&buf, false);
+    assert!(lines.len() <= 8, "expected <= 8 lines, got {}", lines.len());
+    assert!(
+        lines.iter().any(|l| l.contains("more")),
+        "expected overflow summary line in {lines:?}"
+    );
+}
+
+#[test]
+fn disable_progress_ps_and_normal_vs_debug_separation() {
+    let mut state = InlineProgressState::default();
+    let tid = TransferId::new();
+    let (added, prog) = sample_task(tid, "sample.bin", 1024, 2048, 1024);
+    state.apply_event(added, false);
+    state.apply_event(prog, false);
+
+    let area = Rect::new(0, 0, 100, 8);
+
+    // Normal mode with --disable-progress-ps
+    let normal_opts = InlineRenderOptions {
+        color: false,
+        debug: false,
+        disable_progress_ps: true,
+    };
+    let normal_text =
+        format_buffer_lines(&render_inline_to_buffer(&state, area, &normal_opts), false).join("\n");
+    for forbidden in [
+        "CPU:",
+        "Memory:",
+        "Goroutines:",
+        "RSS:",
+        "DEBUG",
+        "TRACE",
+        "upload.getFile",
+    ] {
+        assert!(
+            !normal_text.contains(forbidden),
+            "normal mode leaked {forbidden:?} in {normal_text:?}"
+        );
+    }
+
+    // Diagnostic mode (--debug)
+    let mut diag_state = InlineProgressState::default();
+    let (added2, prog2) = sample_task(TransferId::new(), "sample.bin", 1024, 2048, 1024);
+    diag_state.apply_event(added2, true);
+    diag_state.apply_event(prog2, true);
+
+    let diag_opts = InlineRenderOptions {
+        color: false,
+        debug: true,
+        disable_progress_ps: true,
+    };
+    let diag_text = format_buffer_lines(
+        &render_inline_to_buffer(&diag_state, area, &diag_opts),
+        false,
+    )
+    .join("\n")
+    .to_ascii_lowercase();
+    assert!(
+        diag_text.contains("debug") && diag_text.contains("chunk") && diag_text.contains("ms"),
+        "expected diagnostic details in {diag_text:?}"
+    );
+}
+
+#[test]
+fn lagged_recovery_via_snapshot_updates_state() {
+    let mut state = InlineProgressState::default();
+    let tid = TransferId::new();
+    let snap = TaskProgressSnapshot {
+        task_id: tid,
+        namespace: Namespace::default(),
+        kind: TransferKind::Upload,
+        state: TransferState::Completed,
+        bytes_done: 4096,
+        total_bytes: 4096,
+        chunks_done: 4,
+        total_chunks: 4,
+        bytes_per_sec: 2048,
+        eta_seconds: Some(0),
+        active_workers: 0,
+        target_workers: 4,
+        updated_at_ms: 999,
+    };
+    let pool = DcPoolTelemetry {
+        total_lanes: 3,
+        ..Default::default()
+    };
+
+    state.reconcile_snapshot(vec![snap], pool);
+    assert_eq!(state.tasks.len(), 1);
+    assert_eq!(state.pool.total_lanes, 3);
+    let area = clamp_inline_area(80, 24);
+    let buf = render_inline_to_buffer(
+        &state,
+        area,
+        &InlineRenderOptions {
+            color: false,
+            debug: false,
+            disable_progress_ps: true,
+        },
+    );
+    let lines = format_buffer_lines(&buf, false);
+    assert!(lines[0].contains("[1/1] 100%"));
+}

@@ -1,0 +1,743 @@
+use std::collections::HashMap;
+use std::path::PathBuf;
+
+use crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
+use ratatui::Terminal;
+use ratatui::backend::TestBackend;
+use ratatui::buffer::Buffer;
+use ratatui::style::Color;
+use tdl_core::{
+    ChunkBitmap, MediaDescriptor, Namespace, OriginRef, PeerIdKind, PeerRefData, TransferId,
+    TransferKind, TransferState, TransferTask,
+};
+use tdl_engine::{
+    AccountSummary, DcCooldownInfo, DcPoolTelemetry, EngineEvent, RateLimitKind,
+    TaskProgressSnapshot,
+};
+use tdl_protocol::{
+    AppConfigHints, DialogSummary, FileLocation, ForumTopicSummary, MediaSummary, MessageSummary,
+};
+use tdl_storage::{NamespaceRecord, TransferHistoryEntry};
+use tdl_tui::{
+    ChatEntry, TuiApp, TuiColorMode, TuiConfig, TuiTheme, TuiView, UiCommand, WorkerUpdate,
+    display_width, render,
+};
+
+fn key(code: KeyCode) -> KeyEvent {
+    KeyEvent::new(code, KeyModifiers::NONE)
+}
+
+fn buffer_lines(buf: &Buffer) -> Vec<String> {
+    let area = buf.area;
+    let mut lines = Vec::with_capacity(usize::from(area.height));
+    for y in 0..area.height {
+        let mut row = String::new();
+        for x in 0..area.width {
+            let sym = buf[(x, y)].symbol();
+            // Skip zero-width continuation placeholder cells after wide chars.
+            if !sym.is_empty() {
+                row.push_str(sym);
+            }
+        }
+        lines.push(row);
+    }
+    lines
+}
+
+fn assert_layout_invariants(buf: &Buffer, expected_view: TuiView) {
+    let lines = buffer_lines(buf);
+    let cols = usize::from(buf.area.width);
+    let combined = lines.join("\n");
+
+    assert!(
+        !combined.contains('\u{FFFD}'),
+        "found replacement char in buffer at {}x{}:\n{combined}",
+        buf.area.width,
+        buf.area.height
+    );
+    assert!(!combined.to_ascii_lowercase().contains("underflow"));
+    assert!(!combined.to_ascii_lowercase().contains("overflow"));
+
+    for (idx, line) in lines.iter().enumerate() {
+        let trimmed = line.trim();
+        assert!(
+            !matches!(trimmed, "│" | "║" | "╮" | "╯" | "┐" | "┘" | "├" | "┤"),
+            "orphan border char at row {idx} ({}x{}): {line:?}",
+            buf.area.width,
+            buf.area.height
+        );
+        if trimmed.starts_with('│') {
+            assert!(
+                trimmed.chars().count() >= 2 && trimmed.ends_with('│'),
+                "unclosed vertical border at row {idx} ({}x{}): {line:?}",
+                buf.area.width,
+                buf.area.height
+            );
+        }
+    }
+
+    if cols >= 30 {
+        let kw = expected_view.title();
+        assert!(
+            lines.iter().any(|ln| ln.contains(kw)),
+            "expected active view keyword '{kw}' intact on a single row at {}x{}:\n{combined}",
+            buf.area.width,
+            buf.area.height
+        );
+    }
+}
+
+fn seed_rich_app(theme: TuiTheme) -> TuiApp {
+    let mut app = TuiApp::new(TuiConfig::default(), theme);
+    let ns_default = Namespace::default();
+    let ns_work = Namespace::new("work").expect("ns");
+
+    let tid1 = TransferId::new();
+    let tid2 = TransferId::new();
+
+    let mut task1 = TransferTask::new(ns_default.clone(), TransferKind::Download, 10_000, 1_000);
+    task1.id = tid1;
+    task1.state = TransferState::Running;
+    task1.destination = Some(PathBuf::from("downloads/中文文件_テスト.mp4"));
+    task1.media = Some(MediaDescriptor {
+        file_name: Some("中文文件_テスト.mp4".to_string()),
+        mime_type: Some("video/mp4".to_string()),
+        size: Some(10_000),
+        location: FileLocation::Document {
+            dc_id: 2,
+            id: 11,
+            access_hash: 22,
+            file_reference: vec![1, 2],
+            thumb_size: None,
+        },
+        origin: OriginRef::Message {
+            peer: PeerRefData {
+                id: 2001,
+                kind: PeerIdKind::Channel,
+                access_hash: Some(99),
+            },
+            message_id: 1,
+        },
+        message_date: Some(1_700_000_000),
+        grouped_id: None,
+        caption: None,
+    });
+
+    let mut task2 = TransferTask::new(ns_default.clone(), TransferKind::Download, 8_192, 900);
+    task2.id = tid2;
+    task2.state = TransferState::Paused;
+    task2.destination = Some(PathBuf::from("downloads/测试文档_emoji_🚀.mp4"));
+    let mut bm = ChunkBitmap::new(8_192);
+    bm.mark_range_done(0, 4_096).expect("mark");
+    task2.bitmap = bm;
+
+    app.persisted_tasks.insert(tid1, task1);
+    app.persisted_tasks.insert(tid2, task2);
+
+    app.apply_engine_event(EngineEvent::TransferProgress(TaskProgressSnapshot {
+        task_id: tid1,
+        namespace: ns_default.clone(),
+        kind: TransferKind::Download,
+        state: TransferState::Running,
+        bytes_done: 5_000,
+        total_bytes: 10_000,
+        chunks_done: 5,
+        total_chunks: 10,
+        bytes_per_sec: 2_048_000,
+        eta_seconds: Some(12),
+        active_workers: 3,
+        target_workers: 4,
+        updated_at_ms: 1_500,
+    }));
+
+    app.history.push(TransferHistoryEntry {
+        id: 1,
+        task_id: TransferId::new(),
+        namespace: ns_default.clone(),
+        kind: TransferKind::Download,
+        final_state: TransferState::Completed,
+        destination: Some(PathBuf::from("downloads/日本語テスト_한국어_資料.bin")),
+        total_bytes: 1_048_576,
+        duration_ms: 4_200,
+        completed_at_ms: 1_700_000_500,
+        error_summary: None,
+    });
+
+    let peer1 = PeerRefData {
+        id: 2001,
+        kind: PeerIdKind::Channel,
+        access_hash: Some(101),
+    };
+    let peer2 = PeerRefData {
+        id: 2002,
+        kind: PeerIdKind::Channel,
+        access_hash: Some(102),
+    };
+    app.dialogs = vec![
+        ChatEntry {
+            dialog: DialogSummary {
+                peer: peer1.clone(),
+                title: "Test Channel 测试频道".to_string(),
+                username: Some("testchannel".to_string()),
+                is_forum: true,
+                is_broadcast: true,
+                is_megagroup: false,
+                noforwards: false,
+                top_message: 10,
+            },
+            topics: vec![ForumTopicSummary {
+                id: 1,
+                title: "Releases 发布".to_string(),
+                icon_color: 0,
+                icon_emoji_id: None,
+                top_message: 10,
+                closed: false,
+                pinned: false,
+                hidden: false,
+            }],
+            messages: vec![MessageSummary {
+                id: 10,
+                peer: peer1.clone(),
+                from_id: None,
+                reply_to_msg_id: None,
+                reply_to_top_id: None,
+                grouped_id: None,
+                date: 1_700_000_100,
+                text: "media".to_string(),
+                media: Some(MediaSummary {
+                    file_name: Some("中文媒體_テスト.bin".to_string()),
+                    mime_type: Some("application/octet-stream".to_string()),
+                    size: Some(4096),
+                    location: FileLocation::Document {
+                        dc_id: 1,
+                        id: 500,
+                        access_hash: 600,
+                        file_reference: vec![9],
+                        thumb_size: None,
+                    },
+                    origin: OriginRef::Message {
+                        peer: peer1,
+                        message_id: 10,
+                    },
+                    video_meta: None,
+                    audio_meta: None,
+                }),
+                views: None,
+                forwards: None,
+                mentioned: false,
+                silent: false,
+                from_scheduled: false,
+                pinned: false,
+                noforwards: false,
+                entities: Vec::new(),
+                raw_json: None,
+            }],
+            loaded: true,
+            loading: false,
+            error: None,
+        },
+        ChatEntry {
+            dialog: DialogSummary {
+                peer: peer2,
+                title: "日本語テスト_한국어_資料".to_string(),
+                username: Some("cjkchannel".to_string()),
+                is_forum: false,
+                is_broadcast: true,
+                is_megagroup: false,
+                noforwards: false,
+                top_message: 2,
+            },
+            topics: Vec::new(),
+            messages: Vec::new(),
+            loaded: false,
+            loading: false,
+            error: None,
+        },
+    ];
+
+    app.pool_telemetry = DcPoolTelemetry {
+        total_lanes: 4,
+        total_in_flight: 2,
+        lanes_per_dc: HashMap::from([(1, 2), (2, 2)]),
+        media_only_dcs: vec![2],
+        active_cooldowns: vec![DcCooldownInfo {
+            dc_id: Some(2),
+            peer_id: None,
+            kind: RateLimitKind::FloodWait,
+            until_ms: 9_999,
+            remaining_seconds: 5,
+        }],
+        app_hints: AppConfigHints {
+            small_queue_max_active_operations_count: 5,
+            large_queue_max_active_operations_count: 2,
+        },
+    };
+    app.ntp_offset_ms = Some(-12);
+    app.on_tick();
+
+    app.apply_worker_update(WorkerUpdate::AccountsLoaded {
+        accounts: vec![
+            AccountSummary {
+                namespace: ns_default.clone(),
+                app_kind: "builtin".to_string(),
+                api_id: Some(15_055_931),
+                home_dc: 1,
+                user_id: Some(10001),
+                username: Some("alice".to_string()),
+                first_name: Some("Alice".to_string()),
+                last_name: None,
+                is_bot: false,
+                updated_at_ms: 1_000,
+            },
+            AccountSummary {
+                namespace: ns_work.clone(),
+                app_kind: "desktop".to_string(),
+                api_id: Some(2040),
+                home_dc: 2,
+                user_id: Some(10002),
+                username: Some("bob".to_string()),
+                first_name: Some("Bob".to_string()),
+                last_name: None,
+                is_bot: false,
+                updated_at_ms: 2_000,
+            },
+        ],
+        namespaces: vec![
+            NamespaceRecord::new(ns_default, "builtin", Some(15_055_931), 1, 1_000),
+            NamespaceRecord::new(ns_work, "desktop", Some(2040), 2, 2_000),
+        ],
+        error: None,
+    });
+
+    app
+}
+
+#[test]
+fn all_six_views_render_distinctly_and_resize_cjk_safely() {
+    let sizes = [(24, 10), (30, 12), (44, 18), (48, 20), (80, 24), (160, 48)];
+    let mut app = seed_rich_app(TuiTheme::from_mode(TuiColorMode::TrueColor));
+
+    let mut frames_at_100x30 = Vec::new();
+    for view in TuiView::ALL {
+        app.set_view(view);
+        let backend = TestBackend::new(100, 30);
+        let mut terminal = Terminal::new(backend).expect("terminal");
+        terminal.draw(|f| render(f, &mut app)).expect("draw");
+        let text = buffer_lines(terminal.backend().buffer()).join("\n");
+        assert!(text.contains(view.title()));
+        frames_at_100x30.push(text);
+    }
+    let unique: std::collections::HashSet<&String> = frames_at_100x30.iter().collect();
+    assert_eq!(unique.len(), 6);
+
+    for (w, h) in sizes {
+        for view in TuiView::ALL {
+            app.set_view(view);
+            app.on_resize(w, h);
+            let backend = TestBackend::new(w, h);
+            let mut terminal = Terminal::new(backend).expect("terminal");
+            terminal.draw(|f| render(f, &mut app)).expect("draw");
+            assert_layout_invariants(terminal.backend().buffer(), view);
+        }
+    }
+
+    // Ultra-tiny boundary must never panic or underflow.
+    let tiny_backend = TestBackend::new(3, 2);
+    let mut tiny_term = Terminal::new(tiny_backend).expect("tiny");
+    tiny_term.draw(|f| render(f, &mut app)).expect("draw tiny");
+}
+
+#[test]
+fn no_color_mono_emits_zero_fg_bg_colors_and_vt100_uses_ansi16_only() {
+    let mono_theme = TuiTheme::detect_from_env(|k| match k {
+        "NO_COLOR" => Some("1".to_string()),
+        "TERM" => Some("xterm-256color".to_string()),
+        _ => None,
+    });
+    assert_eq!(mono_theme.color_mode, TuiColorMode::Mono);
+
+    let mut app = seed_rich_app(mono_theme);
+    for view in TuiView::ALL {
+        app.set_view(view);
+        let backend = TestBackend::new(90, 26);
+        let mut terminal = Terminal::new(backend).expect("terminal");
+        terminal.draw(|f| render(f, &mut app)).expect("draw");
+        for cell in &terminal.backend().buffer().content {
+            assert_eq!(
+                cell.fg,
+                Color::Reset,
+                "Mono mode leaked fg color on {view:?}"
+            );
+            assert_eq!(
+                cell.bg,
+                Color::Reset,
+                "Mono mode leaked bg color on {view:?}"
+            );
+        }
+    }
+
+    // Help overlay under Mono must also emit zero colors.
+    app.show_help = true;
+    let backend = TestBackend::new(90, 26);
+    let mut terminal = Terminal::new(backend).expect("terminal");
+    terminal.draw(|f| render(f, &mut app)).expect("draw help");
+    for cell in &terminal.backend().buffer().content {
+        assert_eq!(cell.fg, Color::Reset);
+        assert_eq!(cell.bg, Color::Reset);
+    }
+
+    // TERM=vt100 / empty COLORTERM -> Ansi16 (no Indexed/Rgb colors).
+    let ansi_theme = TuiTheme::detect_from_env(|k| match k {
+        "TERM" => Some("vt100".to_string()),
+        "COLORTERM" => Some(String::new()),
+        _ => None,
+    });
+    assert_eq!(ansi_theme.color_mode, TuiColorMode::Ansi16);
+    let mut ansi_app = seed_rich_app(ansi_theme);
+    for view in TuiView::ALL {
+        ansi_app.set_view(view);
+        let backend = TestBackend::new(90, 26);
+        let mut terminal = Terminal::new(backend).expect("terminal");
+        terminal.draw(|f| render(f, &mut ansi_app)).expect("draw");
+        for cell in &terminal.backend().buffer().content {
+            assert!(!matches!(cell.fg, Color::Indexed(_) | Color::Rgb(_, _, _)));
+            assert!(!matches!(cell.bg, Color::Indexed(_) | Color::Rgb(_, _, _)));
+        }
+    }
+}
+
+#[test]
+fn keybindings_mouse_help_filter_chats_and_accounts_interactions() {
+    let mut app = seed_rich_app(TuiTheme::from_mode(TuiColorMode::Ansi16));
+
+    // Render initial header so mouse tab hitboxes are populated.
+    let backend = TestBackend::new(100, 28);
+    let mut terminal = Terminal::new(backend).expect("term");
+    terminal.draw(|f| render(f, &mut app)).expect("draw");
+
+    // Tab / BackTab cycle all 6 views.
+    assert_eq!(app.active_view(), TuiView::Transfers);
+    for expected in [
+        TuiView::Queue,
+        TuiView::History,
+        TuiView::Chats,
+        TuiView::Network,
+        TuiView::Accounts,
+        TuiView::Transfers,
+    ] {
+        app.handle_key(key(KeyCode::Tab));
+        assert_eq!(app.active_view(), expected);
+    }
+    app.handle_key(key(KeyCode::BackTab));
+    assert_eq!(app.active_view(), TuiView::Accounts);
+    app.handle_key(key(KeyCode::Char('1')));
+    assert_eq!(app.active_view(), TuiView::Transfers);
+
+    // Help overlay opens with '?' and closes with Esc without quitting.
+    assert!(app.handle_key(key(KeyCode::Char('?'))).is_none());
+    assert!(app.show_help);
+    terminal.draw(|f| render(f, &mut app)).expect("draw help");
+    let help_text = buffer_lines(terminal.backend().buffer()).join("\n");
+    assert!(help_text.contains("Help"));
+    assert!(help_text.contains("Keybindings"));
+    assert!(help_text.contains("Quit"));
+    assert!(app.handle_key(key(KeyCode::Esc)).is_none());
+    assert!(!app.show_help);
+
+    // Filter mode with '/' and Esc clear.
+    app.handle_key(key(KeyCode::Char('/')));
+    assert!(app.filter_active);
+    app.handle_key(key(KeyCode::Char('c')));
+    app.handle_key(key(KeyCode::Enter));
+    assert!(!app.filter_active);
+    assert_eq!(app.filter_query, "c");
+    app.handle_key(key(KeyCode::Esc));
+    assert!(app.filter_query.is_empty());
+
+    // Mouse click on Chats tab hitbox switches to Chats.
+    let chats_rect = app.hitboxes.header_tabs[TuiView::Chats.index()]
+        .expect("chats hitbox")
+        .0;
+    app.handle_mouse(MouseEvent {
+        kind: MouseEventKind::Down(MouseButton::Left),
+        column: chats_rect.x + 1,
+        row: chats_rect.y,
+        modifiers: KeyModifiers::NONE,
+    });
+    assert_eq!(app.active_view(), TuiView::Chats);
+
+    // Chats: Enter loads selected chat while keeping j/k navigating ChatsList; l focuses MediaList; d downloads.
+    let cmd = app.handle_key(key(KeyCode::Enter));
+    assert!(matches!(cmd, Some(UiCommand::LoadChatMedia { .. })));
+    app.handle_key(key(KeyCode::Char('j')));
+    assert_eq!(app.chats_selected, 1);
+    app.handle_key(key(KeyCode::Char('k')));
+    assert_eq!(app.chats_selected, 0);
+    app.handle_key(key(KeyCode::Char('l')));
+    let dl_cmd = app.handle_key(key(KeyCode::Char('d')));
+    assert!(matches!(dl_cmd, Some(UiCommand::StartMediaDownload { .. })));
+
+    // Accounts: j + Enter switches active namespace.
+    app.handle_key(key(KeyCode::Char('6')));
+    assert_eq!(app.active_view(), TuiView::Accounts);
+    app.handle_key(key(KeyCode::Char('j')));
+    let sw_cmd = app.handle_key(key(KeyCode::Enter));
+    assert!(matches!(
+        sw_cmd,
+        Some(UiCommand::SwitchNamespace(ref ns)) if ns.as_str() == "work"
+    ));
+    assert_eq!(app.active_namespace.as_str(), "work");
+
+    // q returns Quit.
+    assert!(matches!(
+        app.handle_key(key(KeyCode::Char('q'))),
+        Some(UiCommand::Quit)
+    ));
+    assert_eq!(display_width("中文"), 4);
+}
+
+#[test]
+fn auth_modals_mask_secrets_and_mouse_scroll_row_click_work() {
+    let mut app = seed_rich_app(TuiTheme::from_mode(TuiColorMode::Ansi256));
+    let backend = TestBackend::new(100, 30);
+    let mut terminal = Terminal::new(backend).expect("term");
+
+    // Queue view: p/r/x emit PauseTask / ResumeTask / CancelTask.
+    app.handle_key(key(KeyCode::Char('2')));
+    assert_eq!(app.active_view(), TuiView::Queue);
+    terminal.draw(|f| render(f, &mut app)).expect("draw queue");
+    assert!(matches!(
+        app.handle_key(key(KeyCode::Char('p'))),
+        Some(UiCommand::PauseTask(_))
+    ));
+    assert!(matches!(
+        app.handle_key(key(KeyCode::Char('r'))),
+        Some(UiCommand::ResumeTask(_))
+    ));
+    assert!(matches!(
+        app.handle_key(key(KeyCode::Char('x'))),
+        Some(UiCommand::CancelTask(_))
+    ));
+
+    // Accounts view: c opens Phone modal, Q opens QR modal, i opens tdata modal (passcode masked), L logs out.
+    app.handle_key(key(KeyCode::Char('6')));
+    assert_eq!(app.active_view(), TuiView::Accounts);
+    terminal
+        .draw(|f| render(f, &mut app))
+        .expect("draw accounts");
+
+    // Click row 1 ("work") via primary_list_area hitbox + scroll wheel.
+    let list_rect = app.hitboxes.primary_list_area.expect("accounts hitbox");
+    app.handle_mouse(MouseEvent {
+        kind: MouseEventKind::Down(MouseButton::Left),
+        column: list_rect.x + 1,
+        row: list_rect.y + 1,
+        modifiers: KeyModifiers::NONE,
+    });
+    assert_eq!(app.accounts_selected, 1);
+    app.handle_mouse(MouseEvent {
+        kind: MouseEventKind::ScrollUp,
+        column: list_rect.x + 1,
+        row: list_rect.y + 1,
+        modifiers: KeyModifiers::NONE,
+    });
+    assert_eq!(app.accounts_selected, 0);
+
+    // Phone login modal
+    app.handle_key(key(KeyCode::Char('c')));
+    for ch in "+15550100".chars() {
+        app.handle_key(key(KeyCode::Char(ch)));
+    }
+    let start_cmd = app.handle_key(key(KeyCode::Enter));
+    assert!(matches!(
+        start_cmd,
+        Some(UiCommand::LoginCodeStart { ref phone }) if phone == "+15550100"
+    ));
+    app.handle_key(key(KeyCode::Esc));
+    assert!(app.auth_modal.is_none());
+
+    // tdata modal masks passcode with '*'
+    app.handle_key(key(KeyCode::Char('i')));
+    app.handle_key(key(KeyCode::Tab)); // switch to passcode field
+    for ch in "s3cr3t!".chars() {
+        app.handle_key(key(KeyCode::Char(ch)));
+    }
+    terminal
+        .draw(|f| render(f, &mut app))
+        .expect("draw tdata modal");
+    let modal_text = buffer_lines(terminal.backend().buffer()).join("\n");
+    assert!(!modal_text.contains("s3cr3t!"), "passcode must be masked");
+    assert!(modal_text.contains("*******"));
+    app.handle_key(key(KeyCode::Esc));
+
+    // QR login & Logout
+    assert!(matches!(
+        app.handle_key(key(KeyCode::Char('Q'))),
+        Some(UiCommand::LoginQrStart)
+    ));
+    app.handle_key(key(KeyCode::Esc));
+    assert!(matches!(
+        app.handle_key(key(KeyCode::Char('L'))),
+        Some(UiCommand::Logout(Some(_)))
+    ));
+
+    // Theme cycle 't'
+    let before = app.theme.color_mode;
+    app.handle_key(key(KeyCode::Char('t')));
+    assert_ne!(app.theme.color_mode, before);
+}
+
+#[test]
+fn bidi_controls_and_zwj_emoji_are_safe_in_rendered_buffers() {
+    let mut app = seed_rich_app(TuiTheme::from_mode(TuiColorMode::Ansi16));
+    let nasty =
+        "\u{202E}fdp.exe\u{202C}_\u{2066}rtl\u{2069}_\u{200E}l\u{200F}r\u{061C}_👨‍👩‍👧‍👦_family_🏳️‍🌈_👩🏽‍🔬";
+
+    for task in app.persisted_tasks.values_mut() {
+        task.destination = Some(PathBuf::from(format!("downloads/{nasty}")));
+        task.last_error = Some(nasty.to_string());
+        if let Some(ref mut media) = task.media {
+            media.file_name = Some(nasty.to_string());
+        }
+    }
+    for item in &mut app.history {
+        item.destination = Some(PathBuf::from(format!("downloads/{nasty}")));
+    }
+    for chat in &mut app.dialogs {
+        chat.dialog.title = nasty.to_string();
+        for msg in &mut chat.messages {
+            if let Some(ref mut media) = msg.media {
+                media.file_name = Some(nasty.to_string());
+            }
+        }
+    }
+    app.network_error = Some(nasty.to_string());
+    app.apply_engine_event(EngineEvent::Error {
+        task_id: None,
+        message: nasty.to_string(),
+        retryable: false,
+    });
+
+    for (w, h) in [(24, 10), (30, 12), (48, 20), (80, 24), (160, 40)] {
+        for view in TuiView::ALL {
+            app.set_view(view);
+            let backend = TestBackend::new(w, h);
+            let mut terminal = Terminal::new(backend).expect("term");
+            terminal.draw(|f| render(f, &mut app)).expect("draw");
+            assert_layout_invariants(terminal.backend().buffer(), view);
+            for cell in &terminal.backend().buffer().content {
+                for ch in cell.symbol().chars() {
+                    assert!(
+                        !matches!(
+                            ch,
+                            '\u{061C}'
+                                | '\u{200E}'
+                                | '\u{200F}'
+                                | '\u{202A}'..='\u{202E}'
+                                | '\u{2066}'..='\u{2069}'
+                        ),
+                        "bidi char {ch:?} leaked into buffer at {w}x{h} view {view:?}"
+                    );
+                }
+            }
+            let rendered = buffer_lines(terminal.backend().buffer()).join("\n");
+            assert!(
+                !rendered.contains("\u{200D}…"),
+                "dangling ZWJ ellipsis leaked at {w}x{h} view {view:?}: {rendered}"
+            );
+        }
+    }
+}
+
+#[test]
+fn network_view_scrolling_reaches_bottom_empty_and_populated() {
+    // 1. Empty lanes_per_dc with network_error -> 3 rendered lines (DC Pool, NTP Offset, Diagnostics warning)
+    let mut app = TuiApp::new(
+        TuiConfig::default(),
+        TuiTheme::from_mode(TuiColorMode::Ansi16),
+    );
+    app.set_view(TuiView::Network);
+    app.network_error = Some("offline warning".to_string());
+    assert_eq!(app.network_line_count(), 3);
+
+    // Height 9 (< 12 so no sparkline, inner_h = 5 with header+footer, or let's use height=6 without footer -> inner_h = 3; wait: 2 rows header+body border -> inner_h = 2)
+    let backend = TestBackend::new(60, 6);
+    let mut terminal = Terminal::new(backend).expect("term");
+    app.handle_key(key(KeyCode::Char('G')));
+    assert_eq!(app.network_selected, 2);
+    terminal
+        .draw(|f| render(f, &mut app))
+        .expect("draw net empty");
+    let frame_text = buffer_lines(terminal.backend().buffer()).join("\n");
+    assert!(
+        frame_text.contains("Diagnostics warning: offline warning"),
+        "expected bottom diagnostic row visible on G: {frame_text}"
+    );
+
+    // 2. Populated lanes_per_dc + cooldown + rate_limit
+    let mut rich = seed_rich_app(TuiTheme::from_mode(TuiColorMode::Ansi16));
+    rich.set_view(TuiView::Network);
+    rich.apply_engine_event(EngineEvent::RateLimitWait {
+        task_id: None,
+        dc_id: Some(1),
+        peer_id: None,
+        wait_seconds: 15,
+        premium: false,
+        kind: RateLimitKind::FloodWait,
+        until_ms: 12_000,
+    });
+    // 2 (DC Pool, NTP) + 0 (no doctor/error) + 2 (DC 1, DC 2) + 1 (cooldown) + 1 (rate_limit) = 6 lines
+    assert_eq!(rich.network_line_count(), 6);
+    rich.handle_key(key(KeyCode::Char('G')));
+    assert_eq!(rich.network_selected, 5);
+
+    let backend2 = TestBackend::new(80, 10);
+    let mut terminal2 = Terminal::new(backend2).expect("term2");
+    terminal2
+        .draw(|f| render(f, &mut rich))
+        .expect("draw net populated");
+    let pop_text = buffer_lines(terminal2.backend().buffer()).join("\n");
+    assert!(
+        pop_text.contains("RateLimit:"),
+        "expected bottom RateLimit row visible on G: {pop_text}"
+    );
+}
+
+#[test]
+fn chats_enter_ignores_duplicate_when_loading_and_tasks_loaded_syncs_snapshots() {
+    let mut app = seed_rich_app(TuiTheme::from_mode(TuiColorMode::Ansi16));
+    app.set_view(TuiView::Chats);
+
+    // First Enter triggers LoadChatMedia and sets entry.loading = true.
+    let first = app.handle_key(key(KeyCode::Enter));
+    assert!(matches!(first, Some(UiCommand::LoadChatMedia { .. })));
+    assert!(app.dialogs[0].loading);
+
+    // Second Enter while still loading must not emit duplicate LoadChatMedia.
+    let second = app.handle_key(key(KeyCode::Enter));
+    assert!(second.is_none());
+
+    // TasksLoaded must sync live_snapshots state when a task becomes non-active (e.g. Completed).
+    let active_id = app
+        .filtered_active_transfers()
+        .first()
+        .expect("active task")
+        .task_id;
+    let mut completed = app
+        .persisted_tasks
+        .get(&active_id)
+        .expect("persisted")
+        .clone();
+    completed.state = TransferState::Completed;
+    completed.updated_at_ms += 100;
+    app.apply_worker_update(WorkerUpdate::TasksLoaded {
+        namespace: app.active_namespace.clone(),
+        tasks: vec![completed],
+    });
+    assert!(
+        app.filtered_active_transfers()
+            .iter()
+            .all(|s| s.task_id != active_id),
+        "completed task should no longer appear in active transfers"
+    );
+}

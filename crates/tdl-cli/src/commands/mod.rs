@@ -1,0 +1,176 @@
+pub mod auth;
+pub mod chat;
+pub mod completion;
+pub mod dl;
+pub mod doctor;
+pub mod extension;
+pub mod forward;
+pub mod migrate;
+pub mod tui;
+pub mod up;
+pub mod update;
+pub mod version;
+
+use std::future::Future;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicI32, Ordering};
+
+use tdl_engine::{CancelToken, EngineError};
+
+use crate::cli::{Cli, Commands};
+use crate::config::{BootstrappedEngine, SIGNAL_SHUTDOWN_TIMEOUT, build_app_config};
+use crate::exit_code::{CliError, CliExit};
+use crate::logging::init_logging;
+use crate::output::OutputConfig;
+
+/// Spawns OS signal listeners (`SIGINT`, `SIGTERM`) that cooperatively cancel `cancel`
+/// and record the received signal number (`2` or `15`).
+///
+/// Signal handlers are registered synchronously before returning so signals arriving
+/// immediately after (e.g. right after an interactive prompt prints) are never lost.
+pub fn spawn_signal_cancel_listener(cancel: CancelToken) -> Arc<AtomicI32> {
+    let sig_num = Arc::new(AtomicI32::new(0));
+    let sig_out = Arc::clone(&sig_num);
+
+    #[cfg(unix)]
+    {
+        use tokio::signal::unix::{SignalKind, signal};
+        let sigint = signal(SignalKind::interrupt()).ok();
+        let sigterm = signal(SignalKind::terminate()).ok();
+        if let (Some(mut sigint), Some(mut sigterm)) = (sigint, sigterm) {
+            tokio::spawn(async move {
+                tokio::select! {
+                    _ = sigint.recv() => {
+                        let _ = sig_out.compare_exchange(0, 2, Ordering::AcqRel, Ordering::Acquire);
+                        cancel.cancel();
+                    }
+                    _ = sigterm.recv() => {
+                        let _ = sig_out.compare_exchange(0, 15, Ordering::AcqRel, Ordering::Acquire);
+                        cancel.cancel();
+                    }
+                    _ = cancel.cancelled() => {}
+                }
+            });
+        }
+    }
+
+    #[cfg(not(unix))]
+    tokio::spawn(async move {
+        tokio::select! {
+            _ = tokio::signal::ctrl_c() => {
+                let _ = sig_out.compare_exchange(0, 2, Ordering::AcqRel, Ordering::Acquire);
+                cancel.cancel();
+            }
+            _ = cancel.cancelled() => {}
+        }
+    });
+
+    sig_num
+}
+
+pub fn interrupted_signal(sig_num: &AtomicI32) -> Option<i32> {
+    let v = sig_num.load(Ordering::Acquire);
+    (v != 0).then_some(v)
+}
+
+/// Races an engine future against cooperative OS signal cancellation (`SIGINT`/`SIGTERM`),
+/// dropping stalled network awaits immediately instead of hanging until TCP/HTTP timeouts.
+pub async fn run_cancellable<F, T>(
+    cancel: &CancelToken,
+    sig_num: &AtomicI32,
+    fut: F,
+) -> Result<T, CliError>
+where
+    F: Future<Output = Result<T, EngineError>>,
+{
+    tokio::select! {
+        biased;
+        () = cancel.cancelled() => {
+            if let Some(sig) = interrupted_signal(sig_num) {
+                Err(CliError::Signal(sig))
+            } else {
+                Err(CliError::Engine(EngineError::Canceled))
+            }
+        }
+        res = fut => match res {
+            Ok(val) => Ok(val),
+            Err(EngineError::Canceled) => {
+                if let Some(sig) = interrupted_signal(sig_num) {
+                    Err(CliError::Signal(sig))
+                } else {
+                    Err(CliError::Engine(EngineError::Canceled))
+                }
+            }
+            Err(err) => Err(CliError::Engine(err)),
+        }
+    }
+}
+
+/// Shuts down the bootstrapped engine cleanly on normal exits or boundedly when interrupted by a signal.
+pub async fn shutdown_after_run<T>(
+    boot: BootstrappedEngine,
+    local_sig: &AtomicI32,
+    res: Result<T, CliError>,
+) -> Result<T, CliError> {
+    if let Some(sig) = interrupted_signal(local_sig) {
+        let _ = boot.shutdown_bounded(SIGNAL_SHUTDOWN_TIMEOUT).await;
+        return match res {
+            Err(CliError::Signal(s)) => Err(CliError::Signal(s)),
+            Err(CliError::Engine(EngineError::Canceled)) | Ok(_) => Err(CliError::Signal(sig)),
+            Err(other) => Err(other),
+        };
+    }
+    let shutdown_res = boot.shutdown().await;
+    let val = res?;
+    shutdown_res?;
+    Ok(val)
+}
+
+/// Top-level async dispatcher for parsed `Cli` commands.
+pub async fn dispatch(cli: Cli, sig_num: &AtomicI32) -> Result<CliExit, CliError> {
+    let output = OutputConfig::detect(cli.global.json, cli.global.jsonl, cli.global.no_color);
+    let debug = cli.global.debug || cli.global.verbose;
+
+    match cli.command {
+        Commands::Version => {
+            version::run(output)?;
+            Ok(CliExit::Ok)
+        }
+        Commands::Completion(args) => {
+            completion::run(args)?;
+            Ok(CliExit::Ok)
+        }
+        Commands::Extension(args) => {
+            let app = build_app_config(&cli.global)?;
+            extension::run(args, &app, output)
+        }
+        Commands::External(ext_args) => {
+            let app = build_app_config(&cli.global)?;
+            Err(extension::handle_external_subcommand(&ext_args, &app))
+        }
+        other => {
+            let app = build_app_config(&cli.global)?;
+            init_logging(app.debug || debug, output.no_color);
+
+            match other {
+                Commands::Login(args) => auth::run_login(args, app, output, sig_num).await,
+                Commands::Account(args) => auth::run_account(args, app, output).await,
+                Commands::Logout(args) => auth::run_logout(args, app, output).await,
+                Commands::Download(args) => dl::run(args, app, output, sig_num).await,
+                Commands::Upload(args) => up::run(args, app, output, sig_num).await,
+                Commands::Forward(args) => forward::run(args, app, output, sig_num).await,
+                Commands::Chat(args) => chat::run(args, app, output, sig_num).await,
+                Commands::Backup(args) => migrate::run_backup(args, app, output, sig_num).await,
+                Commands::Recover(args) => migrate::run_recover(args, app, output, sig_num).await,
+                Commands::Migrate(args) => migrate::run_migrate(args, app, output, sig_num).await,
+                Commands::Update(args) => update::run(args, app, output, sig_num).await,
+                Commands::Doctor(args) => doctor::run(args, app, output).await,
+                Commands::Tui(args) => tui::run(args, app).await,
+                Commands::Version
+                | Commands::Completion(_)
+                | Commands::Extension(_)
+                | Commands::External(_) => unreachable!(),
+            }
+        }
+    }
+}

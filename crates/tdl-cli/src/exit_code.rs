@@ -1,0 +1,176 @@
+use std::process::ExitCode;
+
+use tdl_core::CoreError;
+use tdl_engine::EngineError;
+use tdl_protocol::ProtocolError;
+use tdl_serve::ServeError;
+use tdl_storage::StorageError;
+use tdl_tui::{TuiError, TuiExit};
+use thiserror::Error;
+
+/// Deterministic process exit codes for `tdl` (`F26`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(u8)]
+pub enum CliExit {
+    Ok = 0,
+    General = 1,
+    Usage = 2,
+    Auth = 3,
+    Network = 4,
+    Storage = 5,
+    Integrity = 6,
+    SigInt = 130,
+    SigTerm = 143,
+}
+
+impl CliExit {
+    pub const fn as_u8(self) -> u8 {
+        self as u8
+    }
+
+    pub const fn as_i32(self) -> i32 {
+        self as u8 as i32
+    }
+
+    pub fn into_exit_code(self) -> ExitCode {
+        ExitCode::from(self.as_u8())
+    }
+
+    pub const fn from_signal(sig: i32) -> Self {
+        match sig {
+            2 => Self::SigInt,
+            15 => Self::SigTerm,
+            _ => Self::General,
+        }
+    }
+}
+
+/// Top-level CLI error type preserving deterministic exit-code mapping.
+#[derive(Debug, Error)]
+pub enum CliError {
+    #[error("broken pipe")]
+    BrokenPipe,
+
+    #[error("interrupted by signal {0}")]
+    Signal(i32),
+
+    #[error("{0}")]
+    Usage(String),
+
+    #[error("{0}")]
+    General(String),
+
+    #[error(transparent)]
+    Engine(#[from] EngineError),
+
+    #[error(transparent)]
+    Core(#[from] CoreError),
+
+    #[error(transparent)]
+    Storage(#[from] StorageError),
+
+    #[error(transparent)]
+    Protocol(#[from] ProtocolError),
+
+    #[error(transparent)]
+    Serve(#[from] ServeError),
+
+    #[error(transparent)]
+    Tui(#[from] TuiError),
+
+    #[error("I/O error: {0}")]
+    Io(#[from] std::io::Error),
+}
+
+impl CliError {
+    pub fn exit_code(&self, interrupted_signal: Option<i32>) -> CliExit {
+        match self {
+            Self::BrokenPipe => CliExit::Ok,
+            Self::Signal(sig) => CliExit::from_signal(*sig),
+            Self::Usage(_) => CliExit::Usage,
+            Self::General(_) => CliExit::General,
+            Self::Engine(err) => engine_error_exit(err, interrupted_signal),
+            Self::Core(err) => match err {
+                CoreError::UnsafePath(_) | CoreError::InvalidFilename(_) => CliExit::Storage,
+                CoreError::Io(_) => CliExit::Storage,
+                _ => CliExit::Usage,
+            },
+            Self::Storage(err) => match err {
+                StorageError::SecretNotFound(_) => CliExit::Auth,
+                StorageError::Domain(c) => match c {
+                    CoreError::UnsafePath(_) | CoreError::InvalidFilename(_) => CliExit::Storage,
+                    _ => CliExit::Usage,
+                },
+                _ => CliExit::Storage,
+            },
+            Self::Protocol(err) => match err {
+                ProtocolError::AuthKeyDuplicated
+                | ProtocolError::SignUpRequired
+                | ProtocolError::PasswordRequired { .. }
+                | ProtocolError::InvalidCode
+                | ProtocolError::InvalidPassword { .. } => CliExit::Auth,
+                ProtocolError::InvalidChunkSpec(_) | ProtocolError::InvalidLink(_) => {
+                    CliExit::Usage
+                }
+                ProtocolError::NotFound(_) => CliExit::Integrity,
+                ProtocolError::PermissionDenied(_)
+                | ProtocolError::ForwardsRestricted
+                | ProtocolError::DropAuthorForbidden => CliExit::Storage,
+                _ => CliExit::Network,
+            },
+            Self::Serve(err) => match err {
+                ServeError::Engine(e) => engine_error_exit(e, interrupted_signal),
+                ServeError::InvalidConfig(_) => CliExit::Usage,
+                ServeError::Auth(_) => CliExit::Auth,
+                ServeError::Storage(_) => CliExit::Storage,
+                ServeError::Bind { .. } | ServeError::Io(_) | ServeError::Http(_) => {
+                    CliExit::Network
+                }
+            },
+            Self::Tui(err) => match err {
+                TuiError::NotATty => CliExit::Usage,
+                TuiError::Engine(e) => engine_error_exit(e, interrupted_signal),
+                TuiError::Storage(_) | TuiError::Io(_) => CliExit::Storage,
+            },
+            Self::Io(err) => {
+                if err.kind() == std::io::ErrorKind::BrokenPipe {
+                    CliExit::Ok
+                } else {
+                    CliExit::Storage
+                }
+            }
+        }
+    }
+
+    pub fn is_silent(&self) -> bool {
+        matches!(self, Self::BrokenPipe)
+            || matches!(self, Self::Io(e) if e.kind() == std::io::ErrorKind::BrokenPipe)
+    }
+}
+
+pub fn engine_error_exit(err: &EngineError, interrupted_signal: Option<i32>) -> CliExit {
+    match err {
+        EngineError::Canceled => match interrupted_signal {
+            Some(sig) => CliExit::from_signal(sig),
+            None => CliExit::General,
+        },
+        EngineError::InvalidInput(_) => CliExit::Usage,
+        EngineError::AuthError(_) | EngineError::InvalidPassword { .. } => CliExit::Auth,
+        EngineError::Protocol(_) | EngineError::RateLimited { .. } => CliExit::Network,
+        EngineError::Storage(_)
+        | EngineError::DiskFull { .. }
+        | EngineError::Io(_)
+        | EngineError::UnsafePath(_)
+        | EngineError::PermissionDenied(_) => CliExit::Storage,
+        EngineError::Integrity(_) | EngineError::NotFound(_) | EngineError::InvalidState(_, _) => {
+            CliExit::Integrity
+        }
+    }
+}
+
+pub fn tui_exit_to_cli(exit: TuiExit) -> CliExit {
+    match exit {
+        TuiExit::Clean => CliExit::Ok,
+        TuiExit::Interrupted { signal } => CliExit::from_signal(signal),
+    }
+}

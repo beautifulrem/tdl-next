@@ -1,0 +1,507 @@
+use std::path::PathBuf;
+
+use crossterm::event::{
+    KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseButton, MouseEvent, MouseEventKind,
+};
+use ratatui::layout::Rect;
+
+use crate::config::TuiView;
+use crate::state::{AuthModal, ChatsPaneFocus, StatusBanner, TuiApp, UiCommand};
+
+impl TuiApp {
+    /// Processes a synchronous terminal [`KeyEvent`], updating UI state and optionally
+    /// returning a [`UiCommand`] for the async worker.
+    pub fn handle_key(&mut self, key: KeyEvent) -> Option<UiCommand> {
+        if key.kind == KeyEventKind::Release {
+            return None;
+        }
+        if key.modifiers.contains(KeyModifiers::CONTROL) && matches!(key.code, KeyCode::Char('c')) {
+            return Some(UiCommand::Quit);
+        }
+
+        // 1. Auth modal captures input first when active.
+        if self.auth_modal.is_some() {
+            return self.handle_auth_modal_key(key);
+        }
+
+        // 2. Help overlay captures `?`, `Esc`, and `q`.
+        if self.show_help {
+            return match key.code {
+                KeyCode::Esc | KeyCode::Char('?') => {
+                    self.show_help = false;
+                    None
+                }
+                KeyCode::Char('q') => Some(UiCommand::Quit),
+                _ => None,
+            };
+        }
+
+        // 3. Filter input bar captures printable keys until Enter/Esc.
+        if self.filter_active {
+            match key.code {
+                KeyCode::Esc => {
+                    self.filter_active = false;
+                    self.filter_query.clear();
+                    self.clamp_selections();
+                }
+                KeyCode::Enter => {
+                    self.filter_active = false;
+                    self.clamp_selections();
+                }
+                KeyCode::Backspace => {
+                    self.filter_query.pop();
+                    self.clamp_selections();
+                }
+                KeyCode::Char(ch)
+                    if !key
+                        .modifiers
+                        .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) =>
+                {
+                    self.filter_query.push(ch);
+                    self.clamp_selections();
+                }
+                _ => {}
+            }
+            return None;
+        }
+
+        // 4. Normal mode keybindings.
+        match key.code {
+            KeyCode::Char('q') => Some(UiCommand::Quit),
+            KeyCode::Char('?') => {
+                self.show_help = !self.show_help;
+                None
+            }
+            KeyCode::Char('/') => {
+                self.filter_active = true;
+                None
+            }
+            KeyCode::Esc => {
+                if !self.filter_query.is_empty() {
+                    self.filter_query.clear();
+                    self.clamp_selections();
+                } else {
+                    self.show_transfer_detail = false;
+                }
+                None
+            }
+            KeyCode::Char('1') => self.set_view(TuiView::Transfers),
+            KeyCode::Char('2') => self.set_view(TuiView::Queue),
+            KeyCode::Char('3') => self.set_view(TuiView::History),
+            KeyCode::Char('4') => self.set_view(TuiView::Chats),
+            KeyCode::Char('5') => self.set_view(TuiView::Network),
+            KeyCode::Char('6') => self.set_view(TuiView::Accounts),
+            KeyCode::Tab => self.set_view(self.active_view.next()),
+            KeyCode::BackTab => self.set_view(self.active_view.prev()),
+            KeyCode::Char('j') | KeyCode::Down => {
+                self.move_selection(1);
+                None
+            }
+            KeyCode::Char('k') | KeyCode::Up => {
+                self.move_selection(-1);
+                None
+            }
+            KeyCode::Char('h') | KeyCode::Left => {
+                if self.active_view == TuiView::Chats {
+                    self.chats_focus = ChatsPaneFocus::ChatsList;
+                }
+                None
+            }
+            KeyCode::Char('l') | KeyCode::Right => {
+                if self.active_view == TuiView::Chats {
+                    self.chats_focus = ChatsPaneFocus::MediaList;
+                    self.clamp_selections();
+                }
+                None
+            }
+            KeyCode::Char('g') | KeyCode::Home => {
+                self.jump_selection(false);
+                None
+            }
+            KeyCode::Char('G') | KeyCode::End => {
+                self.jump_selection(true);
+                None
+            }
+            KeyCode::Char('t') => {
+                self.theme = self.theme.cycle();
+                self.status = Some(StatusBanner {
+                    is_error: false,
+                    message: format!("Theme switched to {}", self.theme.color_mode.label()),
+                });
+                None
+            }
+            KeyCode::Char('R') => Some(UiCommand::RefreshAll),
+            KeyCode::Char('p') => self.selected_task_id().map(UiCommand::PauseTask),
+            KeyCode::Char('r') => self.selected_task_id().map(UiCommand::ResumeTask),
+            KeyCode::Char('x') => self.selected_task_id().map(UiCommand::CancelTask),
+            KeyCode::Char('d') => self.trigger_selected_chat_download(),
+            KeyCode::Enter => self.handle_enter(),
+            KeyCode::Char('c') if self.active_view == TuiView::Accounts => {
+                self.auth_modal = Some(AuthModal::PhoneInput {
+                    phone: String::new(),
+                });
+                None
+            }
+            KeyCode::Char('Q') if self.active_view == TuiView::Accounts => {
+                self.auth_modal = Some(AuthModal::QrLogin {
+                    login_url: String::new(),
+                    expires_unix: 0,
+                    status: "Starting QR login…".to_string(),
+                });
+                Some(UiCommand::LoginQrStart)
+            }
+            KeyCode::Char('i') if self.active_view == TuiView::Accounts => {
+                self.auth_modal = Some(AuthModal::TdataImport {
+                    path: String::new(),
+                    passcode: String::new(),
+                    editing_passcode: false,
+                    inspection: None,
+                    selected_account: 0,
+                });
+                None
+            }
+            KeyCode::Char('L') if self.active_view == TuiView::Accounts => {
+                let ns = self
+                    .filtered_accounts()
+                    .get(self.accounts_selected)
+                    .map(|a| a.namespace.clone())
+                    .unwrap_or_else(|| self.active_namespace.clone());
+                Some(UiCommand::Logout(Some(ns)))
+            }
+            _ => None,
+        }
+    }
+
+    /// Processes a synchronous terminal [`MouseEvent`] using layout hitboxes recorded by [`crate::render`].
+    pub fn handle_mouse(&mut self, mouse: MouseEvent) -> Option<UiCommand> {
+        if self.show_help || self.auth_modal.is_some() {
+            return None;
+        }
+        match mouse.kind {
+            MouseEventKind::Down(MouseButton::Left) => {
+                let col = mouse.column;
+                let row = mouse.row;
+                for hitbox in self.hitboxes.header_tabs.into_iter().flatten() {
+                    let (rect, view) = hitbox;
+                    if point_in_rect(col, row, rect) {
+                        return self.set_view(view);
+                    }
+                }
+                if let Some(area) = self.hitboxes.primary_list_area
+                    && point_in_rect(col, row, area)
+                {
+                    if self.active_view == TuiView::Chats {
+                        self.chats_focus = ChatsPaneFocus::ChatsList;
+                    }
+                    let clicked =
+                        self.hitboxes.primary_list_offset + usize::from(row.saturating_sub(area.y));
+                    self.select_primary_index(clicked);
+                    return None;
+                }
+                if let Some(area) = self.hitboxes.secondary_list_area
+                    && point_in_rect(col, row, area)
+                    && self.active_view == TuiView::Chats
+                {
+                    self.chats_focus = ChatsPaneFocus::MediaList;
+                    let clicked = self.hitboxes.secondary_list_offset
+                        + usize::from(row.saturating_sub(area.y));
+                    self.media_selected = clicked;
+                    self.clamp_selections();
+                }
+                None
+            }
+            MouseEventKind::ScrollDown => {
+                self.move_selection(1);
+                None
+            }
+            MouseEventKind::ScrollUp => {
+                self.move_selection(-1);
+                None
+            }
+            _ => None,
+        }
+    }
+
+    fn select_primary_index(&mut self, idx: usize) {
+        match self.active_view {
+            TuiView::Transfers => self.transfers_selected = idx,
+            TuiView::Queue => self.queue_selected = idx,
+            TuiView::History => self.history_selected = idx,
+            TuiView::Chats => {
+                self.chats_selected = idx;
+                self.media_selected = 0;
+            }
+            TuiView::Network => self.network_selected = idx,
+            TuiView::Accounts => self.accounts_selected = idx,
+        }
+        self.clamp_selections();
+    }
+
+    fn handle_enter(&mut self) -> Option<UiCommand> {
+        match self.active_view {
+            TuiView::Transfers | TuiView::Queue => {
+                self.show_transfer_detail = !self.show_transfer_detail;
+                None
+            }
+            TuiView::Chats => match self.chats_focus {
+                ChatsPaneFocus::ChatsList => {
+                    let selected_peer = self
+                        .filtered_dialogs()
+                        .get(self.chats_selected)
+                        .filter(|d| !d.loading)
+                        .map(|d| (d.dialog.peer.clone(), d.dialog.is_forum));
+                    if let Some((peer, is_forum)) = selected_peer {
+                        if let Some(entry) = self
+                            .dialogs
+                            .iter_mut()
+                            .find(|d| d.dialog.peer.id == peer.id)
+                        {
+                            entry.loading = true;
+                            entry.error = None;
+                        }
+                        Some(UiCommand::LoadChatMedia { peer, is_forum })
+                    } else {
+                        None
+                    }
+                }
+                ChatsPaneFocus::MediaList => self.trigger_selected_chat_download(),
+            },
+            TuiView::Accounts => {
+                let target_ns = self
+                    .filtered_accounts()
+                    .get(self.accounts_selected)
+                    .map(|a| a.namespace.clone());
+                if let Some(ns) = target_ns {
+                    self.active_namespace = ns.clone();
+                    self.transfers_selected = 0;
+                    self.queue_selected = 0;
+                    self.history_selected = 0;
+                    self.status = Some(StatusBanner {
+                        is_error: false,
+                        message: format!("Switched active namespace to '{ns}'"),
+                    });
+                    Some(UiCommand::SwitchNamespace(ns))
+                } else {
+                    None
+                }
+            }
+            TuiView::History | TuiView::Network => None,
+        }
+    }
+
+    fn trigger_selected_chat_download(&mut self) -> Option<UiCommand> {
+        if self.active_view != TuiView::Chats {
+            return None;
+        }
+        let dialogs = self.filtered_dialogs();
+        let entry = dialogs.get(self.chats_selected)?;
+        let media_msgs = entry.media_messages();
+        let msg = media_msgs
+            .get(self.media_selected)
+            .or_else(|| media_msgs.first())?;
+        Some(UiCommand::StartMediaDownload {
+            peer_title: entry.dialog.title.clone(),
+            message: Box::new((*msg).clone()),
+        })
+    }
+
+    fn handle_auth_modal_key(&mut self, key: KeyEvent) -> Option<UiCommand> {
+        if key.code == KeyCode::Esc {
+            self.auth_modal = None;
+            return None;
+        }
+        let modal = self.auth_modal.as_mut()?;
+        match modal {
+            AuthModal::PhoneInput { phone } => match key.code {
+                KeyCode::Backspace => {
+                    phone.pop();
+                    None
+                }
+                KeyCode::Enter => {
+                    let phone_val = phone.trim().to_string();
+                    if phone_val.is_empty() {
+                        return None;
+                    }
+                    Some(UiCommand::LoginCodeStart { phone: phone_val })
+                }
+                KeyCode::Char(ch) if !key.modifiers.contains(KeyModifiers::CONTROL) => {
+                    phone.push(ch);
+                    None
+                }
+                _ => None,
+            },
+            AuthModal::CodeInput { token, code } => match key.code {
+                KeyCode::Backspace => {
+                    code.pop();
+                    None
+                }
+                KeyCode::Enter => {
+                    let code_val = code.trim().to_string();
+                    if code_val.is_empty() {
+                        return None;
+                    }
+                    Some(UiCommand::LoginCodeComplete {
+                        token: token.clone(),
+                        code: code_val,
+                    })
+                }
+                KeyCode::Char(ch) if !key.modifiers.contains(KeyModifiers::CONTROL) => {
+                    code.push(ch);
+                    None
+                }
+                _ => None,
+            },
+            AuthModal::PasswordInput {
+                challenge,
+                password,
+            } => match key.code {
+                KeyCode::Backspace => {
+                    password.pop();
+                    None
+                }
+                KeyCode::Enter => Some(UiCommand::LoginPassword {
+                    challenge: challenge.clone(),
+                    password: password.as_bytes().to_vec(),
+                }),
+                KeyCode::Char(ch) if !key.modifiers.contains(KeyModifiers::CONTROL) => {
+                    password.push(ch);
+                    None
+                }
+                _ => None,
+            },
+            AuthModal::QrLogin { .. } => match key.code {
+                KeyCode::Enter => Some(UiCommand::LoginQrStep),
+                _ => None,
+            },
+            AuthModal::TdataImport {
+                path,
+                passcode,
+                editing_passcode,
+                inspection,
+                selected_account,
+            } => match key.code {
+                KeyCode::Tab => {
+                    *editing_passcode = !*editing_passcode;
+                    None
+                }
+                KeyCode::Char('?') | KeyCode::F(2) => {
+                    let p = (!path.trim().is_empty()).then(|| PathBuf::from(path.trim()));
+                    Some(UiCommand::InspectTdata {
+                        path: p,
+                        passcode: passcode.as_bytes().to_vec(),
+                    })
+                }
+                KeyCode::Down if inspection.is_some() => {
+                    if let Some(insp) = inspection
+                        && !insp.accounts.is_empty()
+                    {
+                        *selected_account = (*selected_account + 1).min(insp.accounts.len() - 1);
+                    }
+                    None
+                }
+                KeyCode::Up if inspection.is_some() => {
+                    *selected_account = selected_account.saturating_sub(1);
+                    None
+                }
+                KeyCode::Backspace => {
+                    if *editing_passcode {
+                        passcode.pop();
+                    } else {
+                        path.pop();
+                    }
+                    None
+                }
+                KeyCode::Enter => {
+                    let p = (!path.trim().is_empty()).then(|| PathBuf::from(path.trim()));
+                    let acc_idx = inspection
+                        .as_ref()
+                        .and_then(|insp| insp.accounts.get(*selected_account))
+                        .map(|a| a.index);
+                    Some(UiCommand::ImportTdata {
+                        path: p,
+                        passcode: passcode.as_bytes().to_vec(),
+                        account_index: acc_idx,
+                    })
+                }
+                KeyCode::Char(ch) if !key.modifiers.contains(KeyModifiers::CONTROL) => {
+                    if *editing_passcode {
+                        passcode.push(ch);
+                    } else {
+                        path.push(ch);
+                    }
+                    None
+                }
+                _ => None,
+            },
+        }
+    }
+}
+
+const fn point_in_rect(col: u16, row: u16, rect: Rect) -> bool {
+    col >= rect.x
+        && col < rect.x.saturating_add(rect.width)
+        && row >= rect.y
+        && row < rect.y.saturating_add(rect.height)
+}
+
+#[cfg(test)]
+mod tests {
+    use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+    use tdl_engine::{TdataAccountSummary, TdataInspection};
+
+    use super::*;
+    use crate::config::{TuiColorMode, TuiConfig};
+    use crate::theme::TuiTheme;
+
+    #[test]
+    fn tdata_import_modal_allows_typing_j_and_k_after_inspection() {
+        let mut app = TuiApp::new(
+            TuiConfig::default(),
+            TuiTheme::from_mode(TuiColorMode::Mono),
+        );
+        app.auth_modal = Some(AuthModal::TdataImport {
+            path: String::new(),
+            passcode: String::new(),
+            editing_passcode: false,
+            inspection: Some(TdataInspection {
+                tdata_dir: PathBuf::from("/tmp/tdata"),
+                accounts: vec![
+                    TdataAccountSummary {
+                        index: 0,
+                        user_id: 1001,
+                        main_dc: 1,
+                        file_key: "key0".to_string(),
+                    },
+                    TdataAccountSummary {
+                        index: 1,
+                        user_id: 1002,
+                        main_dc: 2,
+                        file_key: "key1".to_string(),
+                    },
+                ],
+            }),
+            selected_account: 0,
+        });
+
+        app.handle_key(KeyEvent::new(KeyCode::Char('j'), KeyModifiers::NONE));
+        app.handle_key(KeyEvent::new(KeyCode::Char('k'), KeyModifiers::NONE));
+        app.handle_key(KeyEvent::new(KeyCode::Down, KeyModifiers::NONE));
+        app.handle_key(KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE));
+        app.handle_key(KeyEvent::new(KeyCode::Char('j'), KeyModifiers::NONE));
+        app.handle_key(KeyEvent::new(KeyCode::Up, KeyModifiers::NONE));
+
+        match app.auth_modal.as_ref().expect("modal") {
+            AuthModal::TdataImport {
+                path,
+                passcode,
+                selected_account,
+                ..
+            } => {
+                assert_eq!(path, "jk");
+                assert_eq!(passcode, "j");
+                assert_eq!(*selected_account, 0);
+            }
+            other => panic!("unexpected modal: {other:?}"),
+        }
+    }
+}

@@ -1,0 +1,402 @@
+#![forbid(unsafe_code)]
+
+//! Fullscreen Ratatui + Crossterm TUI (`F28`) for TDL Next.
+//!
+//! Provides a non-blocking, crash-safe terminal interface over [`tdl_engine::EngineHandle`]
+//! and [`tdl_storage::StorageHandle`] with 6 views (`Transfers`, `Queue`, `History`,
+//! `Chats`, `Network`, `Accounts`), CJK-safe Unicode width handling, `NO_COLOR`/low-color
+//! theme support, Vim/arrow keyboard navigation, and SGR mouse support.
+
+pub mod config;
+pub mod error;
+pub mod input;
+pub mod state;
+pub mod terminal;
+pub mod text;
+pub mod theme;
+pub mod ui;
+pub mod worker;
+
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, Instant};
+
+use crossterm::event::Event;
+use tdl_engine::{CancelToken, EngineHandle};
+use tdl_storage::StorageHandle;
+
+pub use config::{TuiColorMode, TuiConfig, TuiView};
+pub use error::{TuiError, TuiExit};
+pub use state::{
+    AccountEntry, AuthModal, ChatEntry, ChatsPaneFocus, RateLimitRecord, RenderHitboxes,
+    StatusBanner, TuiApp, UiCommand, WorkerUpdate,
+};
+pub use terminal::{TerminalGuard, ensure_tty, restore_terminal_best_effort};
+pub use text::{
+    display_width, format_duration_secs, format_rate, pad_to_width, sanitize_single_line,
+    truncate_to_width, truncate_with_ellipsis,
+};
+pub use theme::TuiTheme;
+pub use ui::render;
+pub use worker::{WorkerHandle, spawn_worker};
+
+/// Launches the fullscreen TUI using `engine` and an explicit `storage` handle.
+///
+/// Checks that stdin/stdout are interactive TTYs (`Err(TuiError::NotATty)` otherwise),
+/// enters raw mode & alternate screen via [`TerminalGuard`], installs a chained panic hook,
+/// handles `SIGINT`/`SIGTERM` cleanly, and restores terminal state before returning.
+pub async fn run_tui(
+    engine: Arc<EngineHandle>,
+    storage: StorageHandle,
+    config: TuiConfig,
+    cancel: CancelToken,
+) -> Result<TuiExit, TuiError> {
+    ensure_tty()?;
+
+    #[cfg(unix)]
+    let sigint = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::interrupt())?;
+    #[cfg(unix)]
+    let sigterm = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
+
+    let theme = TuiTheme::from_mode(config.color_mode);
+    let mut guard = TerminalGuard::enter(config.mouse_enabled)?;
+    let mut app = TuiApp::new(config.clone(), theme);
+    let size = guard.terminal_mut().size()?;
+    app.on_resize(size.width, size.height);
+
+    let worker_cancel = cancel.child_token();
+    let mut worker = spawn_worker(engine, storage, config.clone(), worker_cancel.clone());
+
+    guard.terminal_mut().draw(|f| render(f, &mut app))?;
+
+    let exit = run_event_loop(
+        &mut guard,
+        &mut app,
+        &mut worker,
+        &config,
+        &cancel,
+        #[cfg(unix)]
+        sigint,
+        #[cfg(unix)]
+        sigterm,
+    )
+    .await;
+
+    worker_cancel.cancel();
+    let _ = tokio::time::timeout(Duration::from_millis(400), worker.join_handle).await;
+    guard.restore();
+    exit
+}
+
+/// Convenience wrapper for [`run_tui`] deriving `storage` from `engine.storage().clone()`.
+pub async fn run_tui_with_engine(
+    engine: Arc<EngineHandle>,
+    config: TuiConfig,
+    cancel: CancelToken,
+) -> Result<TuiExit, TuiError> {
+    let storage = engine.storage().clone();
+    run_tui(engine, storage, config, cancel).await
+}
+
+async fn run_event_loop(
+    guard: &mut TerminalGuard,
+    app: &mut TuiApp,
+    worker: &mut WorkerHandle,
+    config: &TuiConfig,
+    cancel: &CancelToken,
+    #[cfg(unix)] sigint: tokio::signal::unix::Signal,
+    #[cfg(unix)] sigterm: tokio::signal::unix::Signal,
+) -> Result<TuiExit, TuiError> {
+    let input_stop = Arc::new(AtomicBool::new(false));
+    struct StopOnDrop {
+        stop: Arc<AtomicBool>,
+        handle: Option<std::thread::JoinHandle<()>>,
+    }
+    impl Drop for StopOnDrop {
+        fn drop(&mut self) {
+            self.stop.store(true, Ordering::Release);
+            if let Some(handle) = self.handle.take() {
+                let _ = handle.join();
+            }
+        }
+    }
+    // Declared before `run_event_loop_with_terminal` consumes `ev_rx`, so `ev_rx`
+    // drops first (unblocking any `blocking_send`), then `stop_guard` joins the
+    // input thread before `run_tui` calls `guard.restore()`.
+    let mut stop_guard = StopOnDrop {
+        stop: Arc::clone(&input_stop),
+        handle: None,
+    };
+
+    let (ev_tx, ev_rx) = tokio::sync::mpsc::channel::<std::io::Result<Event>>(128);
+    let input_stop_thread = Arc::clone(&input_stop);
+    let input_thread = std::thread::Builder::new()
+        .name("tdl-tui-input".to_string())
+        .spawn(move || {
+            while !input_stop_thread.load(Ordering::Acquire) {
+                match crossterm::event::poll(Duration::from_millis(25)) {
+                    Ok(true) => match crossterm::event::read() {
+                        Ok(ev) => {
+                            if ev_tx.blocking_send(Ok(ev)).is_err() {
+                                break;
+                            }
+                        }
+                        Err(err) => {
+                            let _ = ev_tx.blocking_send(Err(err));
+                            break;
+                        }
+                    },
+                    Ok(false) => {}
+                    Err(err) if err.kind() == std::io::ErrorKind::Interrupted => {}
+                    Err(err) => {
+                        let _ = ev_tx.blocking_send(Err(err));
+                        break;
+                    }
+                }
+            }
+        })?;
+    stop_guard.handle = Some(input_thread);
+
+    let exit = run_event_loop_with_terminal(
+        guard.terminal_mut(),
+        app,
+        worker,
+        config,
+        cancel,
+        ev_rx,
+        EventSignals {
+            #[cfg(unix)]
+            sigint: Some(sigint),
+            #[cfg(unix)]
+            sigterm: Some(sigterm),
+        },
+    )
+    .await;
+    drop(stop_guard);
+    exit
+}
+
+struct EventSignals {
+    #[cfg(unix)]
+    sigint: Option<tokio::signal::unix::Signal>,
+    #[cfg(unix)]
+    sigterm: Option<tokio::signal::unix::Signal>,
+}
+
+async fn run_event_loop_with_terminal<B>(
+    terminal: &mut ratatui::Terminal<B>,
+    app: &mut TuiApp,
+    worker: &mut WorkerHandle,
+    config: &TuiConfig,
+    cancel: &CancelToken,
+    mut ev_rx: tokio::sync::mpsc::Receiver<std::io::Result<Event>>,
+    mut signals: EventSignals,
+) -> Result<TuiExit, TuiError>
+where
+    B: ratatui::backend::Backend,
+    B::Error: std::fmt::Display,
+{
+    let tick_dur = config.tick_rate.max(Duration::from_millis(16));
+    let metrics_dur = config.metrics_poll_rate.max(Duration::from_millis(200));
+    let mut tick_interval = tokio::time::interval(tick_dur);
+    let mut metrics_interval =
+        tokio::time::interval_at(tokio::time::Instant::now() + metrics_dur, metrics_dur);
+    let mut dirty = false;
+    let mut worker_closed = false;
+    let mut last_draw = Instant::now();
+
+    loop {
+        let mut draw_now = false;
+
+        #[cfg(unix)]
+        let wait_sigint = async {
+            match signals.sigint.as_mut() {
+                Some(sig) => sig.recv().await,
+                None => std::future::pending::<Option<()>>().await,
+            }
+        };
+        #[cfg(not(unix))]
+        let wait_sigint = tokio::signal::ctrl_c();
+
+        #[cfg(unix)]
+        let wait_sigterm = async {
+            match signals.sigterm.as_mut() {
+                Some(sig) => sig.recv().await,
+                None => std::future::pending::<Option<()>>().await,
+            }
+        };
+        #[cfg(not(unix))]
+        let wait_sigterm = std::future::pending::<Option<()>>();
+
+        tokio::select! {
+            _ = wait_sigint => {
+                return Ok(TuiExit::Interrupted { signal: 2 });
+            }
+            _ = wait_sigterm => {
+                return Ok(TuiExit::Interrupted { signal: 15 });
+            }
+            _ = cancel.cancelled() => {
+                return Ok(TuiExit::Clean);
+            }
+            maybe_ev = ev_rx.recv() => {
+                match maybe_ev {
+                    Some(Ok(ev)) => match ev {
+                        Event::Key(key) => {
+                            if let Some(cmd) = app.handle_key(key) {
+                                if matches!(cmd, UiCommand::Quit) {
+                                    return Ok(TuiExit::Clean);
+                                }
+                                let _ = worker.cmd_tx.try_send(cmd);
+                            }
+                            draw_now = true;
+                        }
+                        Event::Mouse(mouse) => {
+                            if let Some(cmd) = app.handle_mouse(mouse) {
+                                if matches!(cmd, UiCommand::Quit) {
+                                    return Ok(TuiExit::Clean);
+                                }
+                                let _ = worker.cmd_tx.try_send(cmd);
+                            }
+                            draw_now = true;
+                        }
+                        Event::Resize(cols, rows) => {
+                            app.on_resize(cols, rows);
+                            draw_now = true;
+                        }
+                        Event::Paste(text) => {
+                            if app.filter_active {
+                                app.filter_query.push_str(&sanitize_single_line(&text));
+                                app.clamp_selections();
+                                draw_now = true;
+                            }
+                        }
+                        Event::FocusGained | Event::FocusLost => {}
+                    },
+                    Some(Err(err)) => return Err(TuiError::Io(err)),
+                    None => return Ok(TuiExit::Clean),
+                }
+            }
+            maybe_upd = worker.update_rx.recv(), if !worker_closed => {
+                match maybe_upd {
+                    Some(upd) => {
+                        app.apply_worker_update(upd);
+                        for _ in 0..64 {
+                            match worker.update_rx.try_recv() {
+                                Ok(more) => app.apply_worker_update(more),
+                                Err(tokio::sync::mpsc::error::TryRecvError::Empty) => break,
+                                Err(tokio::sync::mpsc::error::TryRecvError::Disconnected) => {
+                                    worker_closed = true;
+                                    break;
+                                }
+                            }
+                        }
+                        dirty = true;
+                        if last_draw.elapsed() >= tick_dur {
+                            draw_now = true;
+                        }
+                    }
+                    None => {
+                        worker_closed = true;
+                    }
+                }
+            }
+            _ = tick_interval.tick() => {
+                app.on_tick();
+                if dirty || app.active_view == TuiView::Network {
+                    draw_now = true;
+                }
+            }
+            _ = metrics_interval.tick(), if !worker_closed => {
+                if app.active_view == TuiView::Network {
+                    let _ = worker.cmd_tx.try_send(UiCommand::RefreshNetworkDiagnostics);
+                } else {
+                    let _ = worker.cmd_tx.try_send(UiCommand::RefreshAll);
+                }
+            }
+        }
+
+        if draw_now {
+            terminal
+                .draw(|f| render(f, app))
+                .map_err(|err| TuiError::Io(std::io::Error::other(err.to_string())))?;
+            dirty = false;
+            last_draw = Instant::now();
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+    use ratatui::Terminal;
+    use ratatui::backend::TestBackend;
+
+    #[tokio::test]
+    async fn event_loop_handles_closed_worker_channel_without_spinning_and_processes_keys()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let cfg = TuiConfig {
+            tick_rate: Duration::from_millis(20),
+            metrics_poll_rate: Duration::from_millis(200),
+            ..TuiConfig::default()
+        };
+        let mut app = TuiApp::new(cfg.clone(), TuiTheme::from_mode(TuiColorMode::Mono));
+        let mut terminal = Terminal::new(TestBackend::new(80, 24))?;
+
+        let (cmd_tx, mut cmd_rx) = tokio::sync::mpsc::channel(8);
+        let (update_tx, update_rx) = tokio::sync::mpsc::channel(8);
+        drop(update_tx);
+        let mut worker = WorkerHandle {
+            cmd_tx,
+            update_rx,
+            join_handle: tokio::spawn(async {}),
+        };
+
+        let (ev_tx, ev_rx) = tokio::sync::mpsc::channel(8);
+        let cancel = CancelToken::new();
+        let ev_tx_bg = ev_tx.clone();
+
+        let driver = tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(60)).await;
+            let _ = ev_tx_bg
+                .send(Ok(Event::Key(KeyEvent::new(
+                    KeyCode::Char('2'),
+                    KeyModifiers::NONE,
+                ))))
+                .await;
+            let _ = ev_tx_bg
+                .send(Ok(Event::Key(KeyEvent::new(
+                    KeyCode::Char('q'),
+                    KeyModifiers::NONE,
+                ))))
+                .await;
+        });
+
+        let res = tokio::time::timeout(
+            Duration::from_secs(2),
+            run_event_loop_with_terminal(
+                &mut terminal,
+                &mut app,
+                &mut worker,
+                &cfg,
+                &cancel,
+                ev_rx,
+                EventSignals {
+                    #[cfg(unix)]
+                    sigint: None,
+                    #[cfg(unix)]
+                    sigterm: None,
+                },
+            ),
+        )
+        .await??;
+
+        assert!(driver.await.is_ok());
+        assert!(matches!(res, TuiExit::Clean));
+        assert_eq!(app.active_view(), TuiView::Queue);
+        // After `worker_closed` is set, metrics_interval stops dispatching refreshes.
+        assert!(cmd_rx.try_recv().is_err());
+        drop(ev_tx);
+        Ok(())
+    }
+}

@@ -1,0 +1,340 @@
+use std::io::{self, IsTerminal};
+use std::sync::atomic::AtomicI32;
+use std::time::Duration;
+
+use serde::Serialize;
+use tdl_core::{AppConfig, Namespace};
+use tdl_engine::{
+    CancelToken, EngineError, EngineHandle, LoginStepOutcome, QrStepOutcome, TdataAccountSelector,
+    format_accounts_json, format_accounts_jsonl, format_accounts_table,
+};
+use zeroize::Zeroizing;
+
+use crate::cli::{
+    AccountArgs, AccountCommands, LoginArgs, LoginTypeArg, LogoutArgs, TableOutputFormat,
+};
+use crate::commands::{
+    interrupted_signal, run_cancellable, shutdown_after_run, spawn_signal_cancel_listener,
+};
+use crate::config::{BootstrapMode, bootstrap_engine, bootstrap_engine_with_reconcile};
+use crate::exit_code::{CliError, CliExit};
+use crate::output::{
+    OutputConfig, write_stderr_line, write_stdout_json_pretty, write_stdout_jsonl_item,
+    write_stdout_line,
+};
+use crate::prompt::{
+    QrTerminalRenderer, prompt_confirm_cancellable, prompt_line_cancellable,
+    prompt_password_cancellable, select_tdata_account_cancellable,
+};
+
+#[derive(Debug, Serialize)]
+struct LoginJsonSummary {
+    namespace: String,
+    user_id: i64,
+    username: Option<String>,
+    home_dc: i32,
+    method: &'static str,
+}
+
+pub async fn run_login(
+    args: LoginArgs,
+    app: AppConfig,
+    output: OutputConfig,
+    _sig_num: &AtomicI32,
+) -> Result<CliExit, CliError> {
+    let method = if let Some(explicit) = args.login_type {
+        explicit
+    } else if args.code_alias {
+        LoginTypeArg::Code
+    } else {
+        LoginTypeArg::Desktop
+    };
+
+    let boot = bootstrap_engine(app.clone(), BootstrapMode::AllowUnauthenticated, true).await?;
+    let cancel = boot.engine.cancel_token();
+    let local_sig = spawn_signal_cancel_listener(cancel.clone());
+
+    let res: Result<CliExit, CliError> = match method {
+        LoginTypeArg::Desktop => {
+            run_login_desktop(&boot.engine, &args, output, &cancel, &local_sig).await
+        }
+        LoginTypeArg::Code => run_login_code(&boot.engine, output, &cancel, &local_sig).await,
+        LoginTypeArg::Qr => run_login_qr(&boot.engine, output, &cancel, &local_sig).await,
+    };
+
+    shutdown_after_run(boot, &local_sig, res).await
+}
+
+async fn run_login_desktop(
+    engine: &EngineHandle,
+    args: &LoginArgs,
+    output: OutputConfig,
+    cancel: &CancelToken,
+    local_sig: &AtomicI32,
+) -> Result<CliExit, CliError> {
+    let passcode = Zeroizing::new(args.passcode.clone().unwrap_or_default());
+    let inspection = EngineHandle::inspect_tdata(args.desktop.as_deref(), passcode.as_bytes())?;
+
+    let selector = if let Some(idx) = args.account_index {
+        TdataAccountSelector::ByIndex(idx)
+    } else if let Some(uid) = args.user_id {
+        TdataAccountSelector::ByUserId(uid)
+    } else {
+        select_tdata_account_cancellable(&inspection.accounts, cancel, local_sig).await?
+    };
+
+    let logout_desktop = if args.logout_desktop {
+        true
+    } else {
+        prompt_confirm_cancellable(
+            "Do you want to logout from Desktop client? [y/N]: ",
+            false,
+            cancel,
+            local_sig,
+        )
+        .await?
+    };
+
+    let outcome = run_cancellable(
+        cancel,
+        local_sig,
+        engine.import_tdata_account(
+            &inspection.tdata_dir,
+            passcode.as_bytes(),
+            selector,
+            logout_desktop,
+        ),
+    )
+    .await?;
+
+    let login_summary = LoginJsonSummary {
+        namespace: outcome.session.namespace.to_string(),
+        user_id: outcome.session.user_id,
+        username: outcome.session.username,
+        home_dc: outcome.session.home_dc,
+        method: "desktop",
+    };
+    if output.json {
+        write_stdout_json_pretty(&login_summary)?;
+    } else if output.jsonl {
+        write_stdout_jsonl_item(&login_summary)?;
+    } else {
+        write_stdout_line(&format!(
+            "Logged in namespace '{}' (user_id={}, home_dc={}, desktop_logged_out={})",
+            outcome.session.namespace,
+            outcome.session.user_id,
+            outcome.session.home_dc,
+            outcome.desktop_logged_out
+        ))?;
+    }
+    Ok(CliExit::Ok)
+}
+
+async fn run_login_code(
+    engine: &EngineHandle,
+    output: OutputConfig,
+    cancel: &CancelToken,
+    local_sig: &AtomicI32,
+) -> Result<CliExit, CliError> {
+    let phone = prompt_line_cancellable("Enter your phone number: ", cancel, local_sig).await?;
+    let token = run_cancellable(cancel, local_sig, engine.login_code_start(&phone)).await?;
+    let code = prompt_line_cancellable("Enter the login code: ", cancel, local_sig).await?;
+    let info = match run_cancellable(cancel, local_sig, engine.login_code_complete(&token, &code))
+        .await?
+    {
+        LoginStepOutcome::Success(info) => info,
+        LoginStepOutcome::PasswordRequired(challenge) => {
+            if let Some(ref hint) = challenge.hint
+                && !hint.is_empty()
+            {
+                write_stderr_line(&format!("2FA password hint: {hint}"))?;
+            }
+            let password =
+                prompt_password_cancellable("Enter 2FA password: ", cancel, local_sig).await?;
+            run_cancellable(
+                cancel,
+                local_sig,
+                engine.login_password(&challenge, password.as_bytes()),
+            )
+            .await?
+        }
+    };
+
+    let login_summary = LoginJsonSummary {
+        namespace: info.namespace.to_string(),
+        user_id: info.user_id,
+        username: info.username.clone(),
+        home_dc: info.home_dc,
+        method: "code",
+    };
+    if output.json {
+        write_stdout_json_pretty(&login_summary)?;
+    } else if output.jsonl {
+        write_stdout_jsonl_item(&login_summary)?;
+    } else {
+        let uname = info.username.as_deref().unwrap_or("-");
+        write_stdout_line(&format!(
+            "Logged in namespace '{}' (user_id={}, username={}, home_dc={})",
+            info.namespace, info.user_id, uname, info.home_dc
+        ))?;
+    }
+    Ok(CliExit::Ok)
+}
+
+async fn run_login_qr(
+    engine: &EngineHandle,
+    output: OutputConfig,
+    cancel: &CancelToken,
+    local_sig: &AtomicI32,
+) -> Result<CliExit, CliError> {
+    let mut qr = QrTerminalRenderer::new(io::stderr().is_terminal());
+    let mut started = false;
+
+    let info = loop {
+        if cancel.is_cancelled() {
+            qr.clear();
+            if let Some(sig) = interrupted_signal(local_sig) {
+                return Err(CliError::Signal(sig));
+            }
+            return Err(CliError::Engine(EngineError::Canceled));
+        }
+
+        let step_res = if !started {
+            started = true;
+            run_cancellable(cancel, local_sig, engine.login_qr_start(&[])).await
+        } else {
+            run_cancellable(cancel, local_sig, engine.login_qr_step(&[])).await
+        };
+        let step = match step_res {
+            Ok(s) => s,
+            Err(err) => {
+                qr.clear();
+                return Err(err);
+            }
+        };
+
+        match step {
+            QrStepOutcome::Token { login_url, .. } => {
+                qr.render_url(&login_url)?;
+                tokio::select! {
+                    biased;
+                    () = cancel.cancelled() => {
+                        qr.clear();
+                        if let Some(sig) = interrupted_signal(local_sig) {
+                            return Err(CliError::Signal(sig));
+                        }
+                        return Err(CliError::Engine(EngineError::Canceled));
+                    }
+                    () = tokio::time::sleep(Duration::from_millis(500)) => {}
+                }
+            }
+            QrStepOutcome::PasswordRequired(challenge) => {
+                qr.clear();
+                if let Some(ref hint) = challenge.hint
+                    && !hint.is_empty()
+                {
+                    write_stderr_line(&format!("2FA password hint: {hint}"))?;
+                }
+                let password =
+                    prompt_password_cancellable("Enter 2FA password: ", cancel, local_sig).await?;
+                break run_cancellable(
+                    cancel,
+                    local_sig,
+                    engine.login_password(&challenge, password.as_bytes()),
+                )
+                .await?;
+            }
+            QrStepOutcome::Success(info) => {
+                qr.clear();
+                break info;
+            }
+        }
+    };
+
+    let login_summary = LoginJsonSummary {
+        namespace: info.namespace.to_string(),
+        user_id: info.user_id,
+        username: info.username.clone(),
+        home_dc: info.home_dc,
+        method: "qr",
+    };
+    if output.json {
+        write_stdout_json_pretty(&login_summary)?;
+    } else if output.jsonl {
+        write_stdout_jsonl_item(&login_summary)?;
+    } else {
+        let uname = info.username.as_deref().unwrap_or("-");
+        write_stdout_line(&format!(
+            "Logged in namespace '{}' (user_id={}, username={}, home_dc={})",
+            info.namespace, info.user_id, uname, info.home_dc
+        ))?;
+    }
+    Ok(CliExit::Ok)
+}
+
+pub async fn run_account(
+    args: AccountArgs,
+    app: AppConfig,
+    output: OutputConfig,
+) -> Result<CliExit, CliError> {
+    match args.command {
+        AccountCommands::Ls(ls_args) => {
+            let boot = bootstrap_engine_with_reconcile(
+                app,
+                BootstrapMode::AllowUnauthenticated,
+                true,
+                false,
+            )
+            .await?;
+            let accounts = boot.engine.list_accounts().await?;
+            boot.shutdown().await?;
+
+            let fmt = if output.json {
+                TableOutputFormat::Json
+            } else if output.jsonl {
+                TableOutputFormat::Jsonl
+            } else {
+                ls_args.output
+            };
+
+            let rendered = match fmt {
+                TableOutputFormat::Table => format_accounts_table(&accounts),
+                TableOutputFormat::Json => format_accounts_json(&accounts)?,
+                TableOutputFormat::Jsonl => format_accounts_jsonl(&accounts)?,
+            };
+            if !rendered.is_empty() {
+                if rendered.ends_with('\n') {
+                    crate::output::write_stdout_str(&rendered)?;
+                } else {
+                    write_stdout_line(&rendered)?;
+                }
+            }
+            Ok(CliExit::Ok)
+        }
+        AccountCommands::Logout(logout_args) => run_logout(logout_args, app, output).await,
+    }
+}
+
+pub async fn run_logout(
+    args: LogoutArgs,
+    app: AppConfig,
+    output: OutputConfig,
+) -> Result<CliExit, CliError> {
+    let target_ns = args.namespace.as_deref().map(Namespace::new).transpose()?;
+
+    let boot = bootstrap_engine(app, BootstrapMode::AllowUnauthenticated, true).await?;
+    let summary = boot.engine.logout(target_ns.as_ref()).await?;
+    boot.shutdown().await?;
+
+    if output.json {
+        write_stdout_json_pretty(&summary)?;
+    } else if output.jsonl {
+        write_stdout_jsonl_item(&summary)?;
+    } else {
+        write_stdout_line(&format!(
+            "Logged out namespace '{}' (remote={}, local_purged={})",
+            summary.namespace, summary.remote_logged_out, summary.local_purged
+        ))?;
+    }
+    Ok(CliExit::Ok)
+}

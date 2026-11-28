@@ -1,0 +1,753 @@
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+
+use tdl_core::{MediaDescriptor, Namespace, TransferKind, sanitize_filename_component};
+use tdl_engine::{
+    CancelToken, EngineEvent, EngineHandle, KernelDownloadRequest, TdataAccountSelector,
+    TdataImportOptions, inspect_tdata,
+};
+use tdl_protocol::HistoryQuery;
+use tdl_storage::StorageHandle;
+use tokio::sync::{broadcast, mpsc};
+use tokio::task::JoinSet;
+
+use crate::config::{TuiConfig, TuiView};
+use crate::state::{UiCommand, WorkerUpdate, message_media_name};
+
+const CMD_CHANNEL_CAP: usize = 128;
+const UPDATE_CHANNEL_CAP: usize = 256;
+
+/// Handle to the non-blocking background TUI worker.
+#[derive(Debug)]
+pub struct WorkerHandle {
+    pub cmd_tx: mpsc::Sender<UiCommand>,
+    pub update_rx: mpsc::Receiver<WorkerUpdate>,
+    pub join_handle: tokio::task::JoinHandle<()>,
+}
+
+/// Spawns the background TUI worker coordinating `EngineHandle`, `StorageHandle`,
+/// and `EngineEvent` subscriptions over bounded channels.
+pub fn spawn_worker(
+    engine: Arc<EngineHandle>,
+    storage: StorageHandle,
+    config: TuiConfig,
+    cancel: CancelToken,
+) -> WorkerHandle {
+    let (cmd_tx, cmd_rx) = mpsc::channel(CMD_CHANNEL_CAP);
+    let (update_tx, update_rx) = mpsc::channel(UPDATE_CHANNEL_CAP);
+
+    let join_handle = tokio::spawn(run_worker_loop(
+        engine, storage, config, cancel, cmd_rx, update_tx,
+    ));
+
+    WorkerHandle {
+        cmd_tx,
+        update_rx,
+        join_handle,
+    }
+}
+
+async fn run_worker_loop(
+    engine: Arc<EngineHandle>,
+    storage: StorageHandle,
+    config: TuiConfig,
+    cancel: CancelToken,
+    mut cmd_rx: mpsc::Receiver<UiCommand>,
+    update_tx: mpsc::Sender<WorkerUpdate>,
+) {
+    let mut active_ns = config.namespace.clone();
+    let mut event_rx = engine.subscribe();
+    let mut bg_tasks: JoinSet<()> = JoinSet::new();
+
+    // Initial startup reconciliation + data load in background so first frame never blocks.
+    {
+        let eng = Arc::clone(&engine);
+        let st = storage.clone();
+        let ns = active_ns.clone();
+        let tx = update_tx.clone();
+        let hist_limit = config.history_limit;
+        let initial_view = config.initial_view;
+        bg_tasks.spawn(async move {
+            if let Err(err) = eng.reconcile_on_startup().await {
+                let _ = tx
+                    .send(WorkerUpdate::StatusBanner {
+                        is_error: true,
+                        message: format!("Startup reconciliation warning: {err}"),
+                    })
+                    .await;
+            }
+            let snap = eng.snapshot().await;
+            let _ = tx.send(WorkerUpdate::EngineSnapshot(Box::new(snap))).await;
+            refresh_tasks_and_history(&eng, &st, &ns, hist_limit, &tx).await;
+            refresh_accounts(&eng, &st, &tx).await;
+            if initial_view == TuiView::Chats {
+                load_dialogs(&eng, &tx).await;
+            } else if initial_view == TuiView::Network {
+                refresh_network(&eng, &tx).await;
+            }
+        });
+    }
+
+    loop {
+        tokio::select! {
+            _ = cancel.cancelled() => {
+                break;
+            }
+            ev_res = event_rx.recv() => {
+                match ev_res {
+                    Ok(ev) => {
+                        let refresh_needed = matches!(
+                            ev,
+                            EngineEvent::TaskAdded { .. } | EngineEvent::TaskStateChanged { .. }
+                        );
+                        if update_tx.send(WorkerUpdate::EngineEvent(Box::new(ev))).await.is_err() {
+                            break;
+                        }
+                        if refresh_needed {
+                            let eng = Arc::clone(&engine);
+                            let st = storage.clone();
+                            let ns = active_ns.clone();
+                            let tx = update_tx.clone();
+                            let limit = config.history_limit;
+                            bg_tasks.spawn(async move {
+                                refresh_tasks_and_history(&eng, &st, &ns, limit, &tx).await;
+                            });
+                        }
+                    }
+                    Err(broadcast::error::RecvError::Lagged(_)) => {
+                        let snap = engine.snapshot().await;
+                        if update_tx.send(WorkerUpdate::EngineSnapshot(Box::new(snap))).await.is_err() {
+                            break;
+                        }
+                        let eng = Arc::clone(&engine);
+                        let st = storage.clone();
+                        let ns = active_ns.clone();
+                        let tx = update_tx.clone();
+                        let limit = config.history_limit;
+                        bg_tasks.spawn(async move {
+                            refresh_tasks_and_history(&eng, &st, &ns, limit, &tx).await;
+                        });
+                    }
+                    Err(broadcast::error::RecvError::Closed) => {
+                        break;
+                    }
+                }
+            }
+            maybe_cmd = cmd_rx.recv() => {
+                let Some(cmd) = maybe_cmd else {
+                    break;
+                };
+                match cmd {
+                    UiCommand::Quit => break,
+                    UiCommand::RefreshAll => {
+                        let eng = Arc::clone(&engine);
+                        let st = storage.clone();
+                        let ns = active_ns.clone();
+                        let tx = update_tx.clone();
+                        let limit = config.history_limit;
+                        bg_tasks.spawn(async move {
+                            let snap = eng.snapshot().await;
+                            let _ = tx.send(WorkerUpdate::EngineSnapshot(Box::new(snap))).await;
+                            refresh_tasks_and_history(&eng, &st, &ns, limit, &tx).await;
+                            refresh_accounts(&eng, &st, &tx).await;
+                        });
+                    }
+                    UiCommand::SwitchNamespace(ns) => {
+                        active_ns = ns.clone();
+                        let eng = Arc::clone(&engine);
+                        let st = storage.clone();
+                        let tx = update_tx.clone();
+                        let limit = config.history_limit;
+                        bg_tasks.spawn(async move {
+                            refresh_tasks_and_history(&eng, &st, &ns, limit, &tx).await;
+                            refresh_accounts(&eng, &st, &tx).await;
+                        });
+                    }
+                    UiCommand::PauseTask(id) => {
+                        let eng = Arc::clone(&engine);
+                        let st = storage.clone();
+                        let ns = active_ns.clone();
+                        let tx = update_tx.clone();
+                        let limit = config.history_limit;
+                        bg_tasks.spawn(async move {
+                            match eng.pause_task(id).await {
+                                Ok(()) => {
+                                    let _ = tx.send(WorkerUpdate::StatusBanner {
+                                        is_error: false,
+                                        message: format!("Paused task {id}"),
+                                    }).await;
+                                }
+                                Err(err) => {
+                                    let _ = tx.send(WorkerUpdate::StatusBanner {
+                                        is_error: true,
+                                        message: format!("Pause failed: {err}"),
+                                    }).await;
+                                }
+                            }
+                            refresh_tasks_and_history(&eng, &st, &ns, limit, &tx).await;
+                        });
+                    }
+                    UiCommand::ResumeTask(id) => {
+                        let eng = Arc::clone(&engine);
+                        let st = storage.clone();
+                        let ns = active_ns.clone();
+                        let tx = update_tx.clone();
+                        let limit = config.history_limit;
+                        let dl_cancel = cancel.child_token();
+                        bg_tasks.spawn(async move {
+                            if let Err(err) = eng.resume_task(id).await {
+                                let _ = tx.send(WorkerUpdate::StatusBanner {
+                                    is_error: true,
+                                    message: format!("Resume failed: {err}"),
+                                }).await;
+                                return;
+                            }
+                            refresh_tasks_and_history(&eng, &st, &ns, limit, &tx).await;
+
+                            match st.get_task(id).await {
+                                Ok(Some(task))
+                                    if task.kind == TransferKind::Download
+                                        && task.media.is_some()
+                                        && task.destination.is_some() =>
+                                {
+                                    if let (Some(media), Some(dest)) = (task.media, task.destination) {
+                                        let base_dir = dest
+                                            .parent()
+                                            .filter(|p| !p.as_os_str().is_empty())
+                                            .unwrap_or_else(|| Path::new("."))
+                                            .to_path_buf();
+                                        let rel = dest
+                                            .file_name()
+                                            .map(PathBuf::from)
+                                            .unwrap_or_else(|| PathBuf::from("download.bin"));
+                                        let _ = tx.send(WorkerUpdate::StatusBanner {
+                                            is_error: false,
+                                            message: format!("Resumed download {id}"),
+                                        }).await;
+                                        if let Err(err) = eng
+                                            .run_download(
+                                                KernelDownloadRequest {
+                                                    task_id: Some(task.id),
+                                                    namespace: task.namespace,
+                                                    media,
+                                                    base_dir,
+                                                    relative_path: rel,
+                                                    create_base_dir: false,
+                                                    overwrite: false,
+                                                    restart: false,
+                                                    pause_on_cancel: true,
+                                                    takeout: None,
+                                                },
+                                                dl_cancel,
+                                            )
+                                            .await
+                                        {
+                                            let _ = tx.send(WorkerUpdate::StatusBanner {
+                                                is_error: true,
+                                                message: format!("Download stopped ({id}): {err}"),
+                                            }).await;
+                                        }
+                                        refresh_tasks_and_history(&eng, &st, &ns, limit, &tx).await;
+                                    }
+                                }
+                                Ok(_) => {
+                                    let _ = tx.send(WorkerUpdate::StatusBanner {
+                                        is_error: false,
+                                        message: format!("Task {id} queued"),
+                                    }).await;
+                                }
+                                Err(err) => {
+                                    let _ = tx.send(WorkerUpdate::StatusBanner {
+                                        is_error: true,
+                                        message: format!("Failed to load task {id}: {err}"),
+                                    }).await;
+                                }
+                            }
+                        });
+                    }
+                    UiCommand::CancelTask(id) => {
+                        let eng = Arc::clone(&engine);
+                        let st = storage.clone();
+                        let ns = active_ns.clone();
+                        let tx = update_tx.clone();
+                        let limit = config.history_limit;
+                        bg_tasks.spawn(async move {
+                            match eng.cancel_task(id).await {
+                                Ok(()) => {
+                                    let _ = tx.send(WorkerUpdate::StatusBanner {
+                                        is_error: false,
+                                        message: format!("Canceled task {id}"),
+                                    }).await;
+                                }
+                                Err(err) => {
+                                    let _ = tx.send(WorkerUpdate::StatusBanner {
+                                        is_error: true,
+                                        message: format!("Cancel failed: {err}"),
+                                    }).await;
+                                }
+                            }
+                            refresh_tasks_and_history(&eng, &st, &ns, limit, &tx).await;
+                        });
+                    }
+                    UiCommand::LoadDialogs => {
+                        let eng = Arc::clone(&engine);
+                        let tx = update_tx.clone();
+                        bg_tasks.spawn(async move {
+                            load_dialogs(&eng, &tx).await;
+                        });
+                    }
+                    UiCommand::LoadChatMedia { peer, is_forum } => {
+                        let eng = Arc::clone(&engine);
+                        let tx = update_tx.clone();
+                        bg_tasks.spawn(async move {
+                            let topics = if is_forum {
+                                eng.backend().list_forum_topics(&peer).await.unwrap_or_default()
+                            } else {
+                                Vec::new()
+                            };
+                            let query = HistoryQuery {
+                                limit: 50,
+                                ..HistoryQuery::default()
+                            };
+                            match eng.backend().get_history(&peer, query).await {
+                                Ok(messages) => {
+                                    let _ = tx.send(WorkerUpdate::ChatMediaLoaded {
+                                        peer_id: peer.id,
+                                        topics,
+                                        messages,
+                                        error: None,
+                                    }).await;
+                                }
+                                Err(err) => {
+                                    let _ = tx.send(WorkerUpdate::ChatMediaLoaded {
+                                        peer_id: peer.id,
+                                        topics,
+                                        messages: Vec::new(),
+                                        error: Some(err.to_string()),
+                                    }).await;
+                                }
+                            }
+                        });
+                    }
+                    UiCommand::StartMediaDownload { peer_title, message } => {
+                        let eng = Arc::clone(&engine);
+                        let st = storage.clone();
+                        let ns = active_ns.clone();
+                        let tx = update_tx.clone();
+                        let limit = config.history_limit;
+                        let dl_dir = config.download_dir.clone();
+                        let dl_cancel = cancel.child_token();
+                        bg_tasks.spawn(async move {
+                            let raw_name = message_media_name(&message);
+                            let rel_name = sanitize_filename_component(&raw_name, 255)
+                                .ok()
+                                .filter(|s| !s.is_empty())
+                                .unwrap_or_else(|| format!("msg_{}.bin", message.id));
+                            let media = match MediaDescriptor::try_from(*message) {
+                                Ok(m) => m,
+                                Err(err) => {
+                                    let _ = tx.send(WorkerUpdate::StatusBanner {
+                                        is_error: true,
+                                        message: format!("Cannot download item: {err}"),
+                                    }).await;
+                                    return;
+                                }
+                            };
+                            let _ = tx.send(WorkerUpdate::StatusBanner {
+                                is_error: false,
+                                message: format!("Starting download '{rel_name}' from {peer_title}"),
+                            }).await;
+                            match eng
+                                .run_download(
+                                    KernelDownloadRequest {
+                                        task_id: None,
+                                        namespace: ns.clone(),
+                                        media,
+                                        base_dir: dl_dir,
+                                        relative_path: PathBuf::from(&rel_name),
+                                        create_base_dir: true,
+                                        overwrite: false,
+                                        restart: false,
+                                        pause_on_cancel: true,
+                                        takeout: None,
+                                    },
+                                    dl_cancel,
+                                )
+                                .await
+                            {
+                                Ok(res) => {
+                                    let _ = tx.send(WorkerUpdate::StatusBanner {
+                                        is_error: false,
+                                        message: format!(
+                                            "Downloaded '{}' ({} bytes)",
+                                            res.destination.display(),
+                                            res.total_bytes
+                                        ),
+                                    }).await;
+                                }
+                                Err(err) => {
+                                    let _ = tx.send(WorkerUpdate::StatusBanner {
+                                        is_error: true,
+                                        message: format!("Download '{rel_name}' failed: {err}"),
+                                    }).await;
+                                }
+                            }
+                            refresh_tasks_and_history(&eng, &st, &ns, limit, &tx).await;
+                        });
+                    }
+                    UiCommand::RefreshNetworkDiagnostics => {
+                        let eng = Arc::clone(&engine);
+                        let tx = update_tx.clone();
+                        bg_tasks.spawn(async move {
+                            refresh_network(&eng, &tx).await;
+                        });
+                    }
+                    UiCommand::LoginCodeStart { phone } => {
+                        let eng = Arc::clone(&engine);
+                        let tx = update_tx.clone();
+                        bg_tasks.spawn(async move {
+                            match eng.login_code_start(&phone).await {
+                                Ok(token) => {
+                                    let _ = tx.send(WorkerUpdate::AuthCodeSent(token)).await;
+                                }
+                                Err(err) => {
+                                    let _ = tx.send(WorkerUpdate::StatusBanner {
+                                        is_error: true,
+                                        message: format!("Login code start failed: {err}"),
+                                    }).await;
+                                }
+                            }
+                        });
+                    }
+                    UiCommand::LoginCodeComplete { token, code } => {
+                        let eng = Arc::clone(&engine);
+                        let st = storage.clone();
+                        let tx = update_tx.clone();
+                        bg_tasks.spawn(async move {
+                            match eng.login_code_complete(&token, &code).await {
+                                Ok(tdl_engine::LoginStepOutcome::Success(info)) => {
+                                    let _ = tx.send(WorkerUpdate::AuthCompleted(info)).await;
+                                    refresh_accounts(&eng, &st, &tx).await;
+                                }
+                                Ok(tdl_engine::LoginStepOutcome::PasswordRequired(ch)) => {
+                                    let _ = tx.send(WorkerUpdate::AuthPasswordRequired(ch)).await;
+                                }
+                                Err(err) => {
+                                    let _ = tx.send(WorkerUpdate::StatusBanner {
+                                        is_error: true,
+                                        message: format!("Login code sign-in failed: {err}"),
+                                    }).await;
+                                }
+                            }
+                        });
+                    }
+                    UiCommand::LoginPassword { challenge, password } => {
+                        let eng = Arc::clone(&engine);
+                        let st = storage.clone();
+                        let tx = update_tx.clone();
+                        bg_tasks.spawn(async move {
+                            match eng.login_password(&challenge, &password).await {
+                                Ok(info) => {
+                                    let _ = tx.send(WorkerUpdate::AuthCompleted(info)).await;
+                                    refresh_accounts(&eng, &st, &tx).await;
+                                }
+                                Err(err) => {
+                                    let _ = tx.send(WorkerUpdate::StatusBanner {
+                                        is_error: true,
+                                        message: format!("2FA password failed: {err}"),
+                                    }).await;
+                                }
+                            }
+                        });
+                    }
+                    UiCommand::LoginQrStart => {
+                        let eng = Arc::clone(&engine);
+                        let st = storage.clone();
+                        let tx = update_tx.clone();
+                        bg_tasks.spawn(async move {
+                            match eng.login_qr_start(&[]).await {
+                                Ok(step) => {
+                                    let _ = tx.send(WorkerUpdate::AuthQrStep(step)).await;
+                                    refresh_accounts(&eng, &st, &tx).await;
+                                }
+                                Err(err) => {
+                                    let _ = tx.send(WorkerUpdate::StatusBanner {
+                                        is_error: true,
+                                        message: format!("QR login start failed: {err}"),
+                                    }).await;
+                                }
+                            }
+                        });
+                    }
+                    UiCommand::LoginQrStep => {
+                        let eng = Arc::clone(&engine);
+                        let st = storage.clone();
+                        let tx = update_tx.clone();
+                        bg_tasks.spawn(async move {
+                            match eng.login_qr_step(&[]).await {
+                                Ok(step) => {
+                                    let _ = tx.send(WorkerUpdate::AuthQrStep(step)).await;
+                                    refresh_accounts(&eng, &st, &tx).await;
+                                }
+                                Err(err) => {
+                                    let _ = tx.send(WorkerUpdate::StatusBanner {
+                                        is_error: true,
+                                        message: format!("QR login step failed: {err}"),
+                                    }).await;
+                                }
+                            }
+                        });
+                    }
+                    UiCommand::InspectTdata { path, passcode } => {
+                        let tx = update_tx.clone();
+                        bg_tasks.spawn(async move {
+                            match tokio::task::spawn_blocking(move || {
+                                inspect_tdata(path.as_deref(), &passcode)
+                            })
+                            .await
+                            {
+                                Ok(Ok(insp)) => {
+                                    let _ = tx.send(WorkerUpdate::TdataInspected(insp)).await;
+                                }
+                                Ok(Err(err)) => {
+                                    let _ = tx.send(WorkerUpdate::StatusBanner {
+                                        is_error: true,
+                                        message: format!("tdata inspect failed: {err}"),
+                                    }).await;
+                                }
+                                Err(err) => {
+                                    let _ = tx.send(WorkerUpdate::StatusBanner {
+                                        is_error: true,
+                                        message: format!("tdata inspect task failed: {err}"),
+                                    }).await;
+                                }
+                            }
+                        });
+                    }
+                    UiCommand::ImportTdata {
+                        path,
+                        passcode,
+                        account_index,
+                    } => {
+                        let eng = Arc::clone(&engine);
+                        let st = storage.clone();
+                        let tx = update_tx.clone();
+                        bg_tasks.spawn(async move {
+                            let pass_str = String::from_utf8_lossy(&passcode).into_owned();
+                            if let Some(dir) = path.as_deref()
+                                && let Some(idx) = account_index
+                            {
+                                match eng
+                                    .import_tdata_account(
+                                        dir,
+                                        &passcode,
+                                        TdataAccountSelector::ByIndex(idx),
+                                        false,
+                                    )
+                                    .await
+                                {
+                                    Ok(out) => {
+                                        let _ = tx.send(WorkerUpdate::TdataImported(out)).await;
+                                        refresh_accounts(&eng, &st, &tx).await;
+                                    }
+                                    Err(err) => {
+                                        let _ = tx.send(WorkerUpdate::StatusBanner {
+                                            is_error: true,
+                                            message: format!("tdata import failed: {err}"),
+                                        }).await;
+                                    }
+                                }
+                            } else {
+                                let opts = TdataImportOptions {
+                                    desktop_path: path,
+                                    passcode: pass_str.into(),
+                                    account_index,
+                                    user_id: None,
+                                    logout_desktop: false,
+                                };
+                                match eng.import_tdata(opts).await {
+                                    Ok(out) => {
+                                        let _ = tx.send(WorkerUpdate::TdataImported(out)).await;
+                                        refresh_accounts(&eng, &st, &tx).await;
+                                    }
+                                    Err(err) => {
+                                        let _ = tx.send(WorkerUpdate::StatusBanner {
+                                            is_error: true,
+                                            message: format!("tdata import failed: {err}"),
+                                        }).await;
+                                    }
+                                }
+                            }
+                        });
+                    }
+                    UiCommand::Logout(ns) => {
+                        let eng = Arc::clone(&engine);
+                        let st = storage.clone();
+                        let tx = update_tx.clone();
+                        bg_tasks.spawn(async move {
+                            match eng.logout(ns.as_ref()).await {
+                                Ok(summary) => {
+                                    let _ = tx.send(WorkerUpdate::LoggedOut(summary)).await;
+                                    refresh_accounts(&eng, &st, &tx).await;
+                                }
+                                Err(err) => {
+                                    let _ = tx.send(WorkerUpdate::StatusBanner {
+                                        is_error: true,
+                                        message: format!("Logout failed: {err}"),
+                                    }).await;
+                                }
+                            }
+                        });
+                    }
+                }
+            }
+            Some(_) = bg_tasks.join_next(), if !bg_tasks.is_empty() => {}
+        }
+    }
+
+    bg_tasks.abort_all();
+    while bg_tasks.join_next().await.is_some() {}
+}
+
+async fn refresh_tasks_and_history(
+    engine: &EngineHandle,
+    storage: &StorageHandle,
+    ns: &Namespace,
+    history_limit: usize,
+    tx: &mpsc::Sender<WorkerUpdate>,
+) {
+    match storage.list_tasks(Some(ns), None).await {
+        Ok(tasks) => {
+            let _ = tx
+                .send(WorkerUpdate::TasksLoaded {
+                    namespace: ns.clone(),
+                    tasks,
+                })
+                .await;
+        }
+        Err(err) => {
+            let _ = tx
+                .send(WorkerUpdate::StatusBanner {
+                    is_error: true,
+                    message: format!("Failed to list tasks: {err}"),
+                })
+                .await;
+        }
+    }
+
+    match storage.query_history(ns, history_limit).await {
+        Ok(history) => {
+            let _ = tx
+                .send(WorkerUpdate::HistoryLoaded {
+                    namespace: ns.clone(),
+                    history,
+                })
+                .await;
+        }
+        Err(err) => {
+            let _ = tx
+                .send(WorkerUpdate::StatusBanner {
+                    is_error: true,
+                    message: format!("Failed to query history: {err}"),
+                })
+                .await;
+        }
+    }
+
+    let _ = engine.pool_metrics().await;
+}
+
+async fn load_dialogs(engine: &EngineHandle, tx: &mpsc::Sender<WorkerUpdate>) {
+    match engine.backend().list_dialogs().await {
+        Ok(dialogs) => {
+            let _ = tx
+                .send(WorkerUpdate::DialogsLoaded {
+                    dialogs,
+                    error: None,
+                })
+                .await;
+        }
+        Err(err) => {
+            let _ = tx
+                .send(WorkerUpdate::DialogsLoaded {
+                    dialogs: Vec::new(),
+                    error: Some(err.to_string()),
+                })
+                .await;
+        }
+    }
+}
+
+async fn refresh_network(engine: &EngineHandle, tx: &mpsc::Sender<WorkerUpdate>) {
+    let pool = engine.pool_metrics().await;
+    let ntp_offset_ms = engine.ntp_offset_ms();
+    match engine.doctor_diagnostics(None).await {
+        Ok(report) => {
+            let _ = tx
+                .send(WorkerUpdate::NetworkDiagnosticsLoaded {
+                    pool,
+                    ntp_offset_ms,
+                    doctor: Some(Box::new(report)),
+                    error: None,
+                })
+                .await;
+        }
+        Err(err) => {
+            let _ = tx
+                .send(WorkerUpdate::NetworkDiagnosticsLoaded {
+                    pool,
+                    ntp_offset_ms,
+                    doctor: None,
+                    error: Some(err.to_string()),
+                })
+                .await;
+        }
+    }
+}
+
+async fn refresh_accounts(
+    engine: &EngineHandle,
+    storage: &StorageHandle,
+    tx: &mpsc::Sender<WorkerUpdate>,
+) {
+    let accounts_res = engine.list_accounts().await;
+    let namespaces_res = storage.list_namespaces().await;
+    match (accounts_res, namespaces_res) {
+        (Ok(accounts), Ok(namespaces)) => {
+            let _ = tx
+                .send(WorkerUpdate::AccountsLoaded {
+                    accounts,
+                    namespaces,
+                    error: None,
+                })
+                .await;
+        }
+        (Ok(accounts), Err(err)) => {
+            let _ = tx
+                .send(WorkerUpdate::AccountsLoaded {
+                    accounts,
+                    namespaces: Vec::new(),
+                    error: Some(err.to_string()),
+                })
+                .await;
+        }
+        (Err(err), Ok(namespaces)) => {
+            let _ = tx
+                .send(WorkerUpdate::AccountsLoaded {
+                    accounts: Vec::new(),
+                    namespaces,
+                    error: Some(err.to_string()),
+                })
+                .await;
+        }
+        (Err(err1), Err(err2)) => {
+            let _ = tx
+                .send(WorkerUpdate::AccountsLoaded {
+                    accounts: Vec::new(),
+                    namespaces: Vec::new(),
+                    error: Some(format!("{err1}; {err2}")),
+                })
+                .await;
+        }
+    }
+}
