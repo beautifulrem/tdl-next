@@ -1,0 +1,44 @@
+{
+  "name": "tdl-next",
+  "version": "0.1.0",
+  "description": "High-performance pure-Rust Telegram transfer toolkit — CLI, authenticated HTTP range server, and fullscreen TUI.",
+  "keywords": [
+    "telegram",
+    "tdl",
+    "mtproto",
+    "downloader",
+    "uploader",
+    "cli",
+    "tui",
+    "rust"
+  ],
+  "license": "AGPL-3.0-only",
+  "homepage": "https://github.com/beautifulrem/tdl-next#readme",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/beautifulrem/tdl-next.git"
+  },
+  "bugs": {
+    "url": "https://github.com/beautifulrem/tdl-next/issues"
+  },
+  "engines": {
+    "node": ">=18"
+  },
+  "bin": {
+    "tdl": "bin/tdl.js",
+    "tdl-next": "bin/tdl.js"
+  },
+  "files": [
+    "bin/",
+    "README.md",
+    "LICENSE",
+    "NOTICE"
+  ],
+  "optionalDependencies": {
+    "tdl-next-darwin-arm64": "0.1.0",
+    "tdl-next-darwin-x64": "0.1.0",
+    "tdl-next-linux-x64-gnu": "0.1.0",
+    "tdl-next-linux-arm64-gnu": "0.1.0",
+    "tdl-next-win32-x64-msvc": "0.1.0"
+  }
+}

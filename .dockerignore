@@ -1,0 +1,10 @@
+/target
+/dist
+/dist_stage
+/npm_stage
+/downloads
+/.git
+/.tdl
+/tests
+/docs
+*.md

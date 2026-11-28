@@ -13,7 +13,8 @@ if ($PSVersionTable.PSVersion.Major -lt 6) {
 }
 
 $Owner = "beautifulrem"
-$Repo = "tdl"
+$Repo = "tdl-next"
+$BinName = "tdl"
 $ChecksumFile = "tdl_checksums.txt"
 $DefaultProxy = "https://mirror.ghproxy.com/"
 $DownloadBaseUrl = if ($env:TDL_DOWNLOAD_BASE_URL) { $env:TDL_DOWNLOAD_BASE_URL.TrimEnd('/') } else { "https://github.com" }
@@ -48,9 +49,9 @@ $Location = if ($InstallDir) {
 } elseif ($env:TDL_INSTALL_DIR) {
     $env:TDL_INSTALL_DIR
 } elseif ($IsAdmin) {
-    Join-Path $Env:ProgramFiles $Repo
+    Join-Path $Env:ProgramFiles $BinName
 } else {
-    Join-Path $Env:LOCALAPPDATA "Programs\$Repo"
+    Join-Path $Env:LOCALAPPDATA "Programs\$BinName"
 }
 
 if (-not (Test-Path -LiteralPath $Location)) {
@@ -91,7 +92,7 @@ if (-not $Version) {
 }
 Write-Host "Target version: $Version" -ForegroundColor Blue
 
-$ArchiveName = "${Repo}_Windows_${Arch}.zip"
+$ArchiveName = "${BinName}_Windows_${Arch}.zip"
 $ArchiveUrl = "${ProxyPrefix}${DownloadBaseUrl}/${Owner}/${Repo}/releases/download/${Version}/${ArchiveName}"
 $ChecksumUrl = "${ProxyPrefix}${DownloadBaseUrl}/${Owner}/${Repo}/releases/download/${Version}/${ChecksumFile}"
 
@@ -153,13 +154,13 @@ try {
     New-Item -ItemType Directory -Path $ExtractDir -Force | Out-Null
     Expand-Archive -Path $ArchivePath -DestinationPath $ExtractDir -Force
 
-    $ExtractedBin = Join-Path $ExtractDir "$Repo.exe"
+    $ExtractedBin = Join-Path $ExtractDir "$BinName.exe"
     if (-not (Test-Path -LiteralPath $ExtractedBin -PathType Leaf)) {
-        Write-Host "Expected binary '$Repo.exe' not found at archive root." -ForegroundColor Red
+        Write-Host "Expected binary '$BinName.exe' not found at archive root." -ForegroundColor Red
         exit 1
     }
 
-    $TargetBin = Join-Path $Location "$Repo.exe"
+    $TargetBin = Join-Path $Location "$BinName.exe"
     Copy-Item -LiteralPath $ExtractedBin -Destination $TargetBin -Force
 
     # Update User PATH unless installing to machine-wide ProgramFiles as Admin
@@ -190,9 +191,9 @@ try {
         Write-Host "Note: Restart your terminal for PATH changes to take effect in new sessions." -ForegroundColor Yellow
     }
 
-    Write-Host "$Repo installed successfully! Location: $TargetBin" -ForegroundColor Green
-    Write-Host "Run '$Repo --help' to get started" -ForegroundColor Green
-    Write-Host "Documentation: https://github.com/beautifulrem/tdl" -ForegroundColor Green
+    Write-Host "$BinName installed successfully! Location: $TargetBin" -ForegroundColor Green
+    Write-Host "Run '$BinName --help' to get started" -ForegroundColor Green
+    Write-Host "Documentation: https://github.com/beautifulrem/tdl-next" -ForegroundColor Green
 } finally {
     if (Test-Path -LiteralPath $TempDir) {
         Remove-Item -LiteralPath $TempDir -Recurse -Force -ErrorAction SilentlyContinue

@@ -2,12 +2,18 @@ name: release
 
 on:
   workflow_dispatch:
+    inputs:
+      tag:
+        description: "Tag or version to build (dry-run when triggered manually)"
+        required: false
+        default: "v0.1.0-rc.1"
   push:
     tags:
       - 'v*'
 
 permissions:
   contents: write
+  packages: write
   id-token: write
   attestations: write
 
@@ -112,50 +118,162 @@ jobs:
           path: dist/${{ matrix.asset }}
           if-no-files-found: error
 
-  release:
-    name: Checksums, Provenance & Publish
+  publish-github-and-ghcr:
+    name: Checksums, Provenance, GitHub Release & GHCR
     runs-on: ubuntu-24.04
-    needs:
-      - build
+    needs: [build]
+    outputs:
+      version_tag: ${{ steps.meta.outputs.version_tag }}
+      is_prerelease: ${{ steps.meta.outputs.is_prerelease }}
     steps:
-      - name: Download build artifacts
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Compute release metadata
+        id: meta
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          INPUT_TAG: ${{ inputs.tag }}
+        run: |
+          if [[ "$EVENT_NAME" == "push" && "${GITHUB_REF:-}" == refs/tags/v* ]]; then
+            TAG="${GITHUB_REF#refs/tags/}"
+          elif [[ -n "${INPUT_TAG:-}" ]]; then
+            TAG="$INPUT_TAG"
+          else
+            TAG="v0.1.0-rc.1"
+          fi
+          if [[ "$TAG" == *-* ]]; then
+            PRERELEASE="true"
+          else
+            PRERELEASE="false"
+          fi
+          echo "version_tag=$TAG" >> "$GITHUB_OUTPUT"
+          echo "is_prerelease=$PRERELEASE" >> "$GITHUB_OUTPUT"
+
+      - name: Download all build artifacts
         uses: actions/download-artifact@v4
         with:
-          pattern: release-*
+          path: dist
           merge-multiple: true
-          path: release_assets
 
-      - name: Generate tdl_checksums.txt
+      - name: Generate SHA-256 checksums
+        working-directory: dist
         run: |
           set -euo pipefail
-          cd release_assets
-          sha256sum tdl_*.tar.gz tdl_*.zip > tdl_checksums.txt
+          ls -la
+          sha256sum tdl_* > tdl_checksums.txt
           cat tdl_checksums.txt
+          sha256sum -c tdl_checksums.txt
 
       - name: Attest build provenance
+        if: startsWith(github.ref, 'refs/tags/v')
         uses: actions/attest-build-provenance@v2
         with:
           subject-path: |
-            release_assets/tdl_*.tar.gz
-            release_assets/tdl_*.zip
-            release_assets/tdl_checksums.txt
+            dist/tdl_*
+            dist/tdl_checksums.txt
 
-      - name: Upload checksums artifact
-        uses: actions/upload-artifact@v4
-        with:
-          name: release-checksums
-          path: release_assets/tdl_checksums.txt
-          if-no-files-found: error
-
-      - name: Publish draft GitHub Release
+      - name: Publish GitHub Release
         if: startsWith(github.ref, 'refs/tags/v')
         uses: softprops/action-gh-release@v2
         with:
-          draft: true
           generate_release_notes: true
+          prerelease: ${{ steps.meta.outputs.is_prerelease == 'true' }}
+          make_latest: ${{ steps.meta.outputs.is_prerelease == 'false' && 'true' || 'false' }}
           files: |
-            release_assets/tdl_*.tar.gz
-            release_assets/tdl_*.zip
-            release_assets/tdl_checksums.txt
+            dist/tdl_*
+            dist/tdl_checksums.txt
+
+      - name: Extract Linux binaries for multi-arch GHCR container
+        run: |
+          set -euo pipefail
+          mkdir -p docker_bins/amd64 docker_bins/arm64
+          tar -xzf dist/tdl_Linux_64bit.tar.gz -C docker_bins/amd64 tdl
+          tar -xzf dist/tdl_Linux_arm64.tar.gz -C docker_bins/arm64 tdl
+          chmod 0755 docker_bins/amd64/tdl docker_bins/arm64/tdl
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Log in to GitHub Container Registry
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Build and push multi-arch GHCR image
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: scripts/Dockerfile.release
+          platforms: linux/amd64,linux/arm64
+          push: ${{ startsWith(github.ref, 'refs/tags/v') }}
+          tags: |
+            ghcr.io/${{ github.repository }}:${{ steps.meta.outputs.version_tag }}
+            ${{ steps.meta.outputs.is_prerelease == 'false' && format('ghcr.io/{0}:latest', github.repository) || '' }}
+          labels: |
+            org.opencontainers.image.source=https://github.com/${{ github.repository }}
+            org.opencontainers.image.version=${{ steps.meta.outputs.version_tag }}
+            org.opencontainers.image.licenses=AGPL-3.0-only
+
+  package-and-publish-npm:
+    name: Stage & Publish npm Packages
+    runs-on: ubuntu-24.04
+    needs: [build, publish-github-and-ghcr]
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          registry-url: "https://registry.npmjs.org"
+
+      - name: Download build artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+
+      - name: Stage multi-platform npm packages & smoke-test Node launcher
+        run: |
+          set -euo pipefail
+          python3 scripts/stage-npm.py \
+            --version "${{ needs.publish-github-and-ghcr.outputs.version_tag }}" \
+            --artifacts-dir dist \
+            --out-dir npm_stage
+          mkdir -p npm_stage/tdl-next/node_modules
+          cp -R npm_stage/tdl-next-linux-x64-gnu npm_stage/tdl-next/node_modules/
+          node npm_stage/tdl-next/bin/tdl.js version --json
+          rm -rf npm_stage/tdl-next/node_modules
+
+      - name: Upload staged npm packages artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: npm-packages-${{ needs.publish-github-and-ghcr.outputs.version_tag }}
+          path: npm_stage/
+
+      - name: Publish to npmjs.org (when NPM_TOKEN is configured)
+        if: startsWith(github.ref, 'refs/tags/v')
         env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
+          NPM_DIST_TAG: ${{ needs.publish-github-and-ghcr.outputs.is_prerelease == 'true' && 'next' || 'latest' }}
+        run: |
+          set -euo pipefail
+          if [[ -z "${NODE_AUTH_TOKEN:-}" ]]; then
+            echo "NPM_TOKEN secret is not configured; skipping npm registry publish (staged packages uploaded as artifact)."
+            exit 0
+          fi
+          for pkg in \
+            tdl-next-darwin-arm64 \
+            tdl-next-darwin-x64 \
+            tdl-next-linux-x64-gnu \
+            tdl-next-linux-arm64-gnu \
+            tdl-next-win32-x64-msvc \
+            tdl-next; do
+            echo "Publishing $pkg with dist-tag $NPM_DIST_TAG..."
+            npm publish "./npm_stage/$pkg" --access public --provenance --tag "$NPM_DIST_TAG"
+          done

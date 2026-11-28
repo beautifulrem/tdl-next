@@ -1,31 +1,35 @@
-# https://www.docker.com/blog/faster-multi-platform-builds-dockerfile-cross-compilation-guide/
-FROM --platform=$BUILDPLATFORM golang:1.25-alpine AS builder
+# syntax=docker/dockerfile:1
+FROM rust:1.96-bookworm AS builder
 
-ARG VERSION="dev"
-ARG COMMIT="unknown"
-ARG COMMIT_DATE="unknown"
+WORKDIR /src
+COPY Cargo.toml Cargo.lock ./
+COPY crates ./crates
+COPY benches ./benches
 
-WORKDIR /
+RUN --mount=type=cache,target=/usr/local/cargo/registry \
+    --mount=type=cache,target=/usr/local/cargo/git \
+    --mount=type=cache,target=/src/target \
+    cargo build --release --locked --bin tdl && \
+    cp /src/target/release/tdl /usr/local/bin/tdl
 
-COPY . .
+FROM debian:bookworm-slim
 
-ARG TARGETOS
-ARG TARGETARCH
+RUN apt-get update && \
+    apt-get install -y --no-install-recommends ca-certificates && \
+    rm -rf /var/lib/apt/lists/* && \
+    groupadd -g 10001 tdl && \
+    useradd -u 10001 -g 10001 -m -d /home/tdl -s /usr/sbin/nologin tdl && \
+    mkdir -p /data /downloads && \
+    chown -R 10001:10001 /data /downloads /home/tdl
 
-RUN --mount=type=cache,target=/root/.cache/go-build \
-    --mount=type=cache,target=/go/pkg/mod \
-    GOOS=$TARGETOS GOARCH=$TARGETARCH \
-    go build -trimpath \
-    -ldflags "-s -w  \
-    -X github.com/iyear/tdl/pkg/consts.Version=${VERSION}  \
-    -X github.com/iyear/tdl/pkg/consts.Commit=${COMMIT}  \
-    -X github.com/iyear/tdl/pkg/consts.CommitDate=${COMMIT_DATE}" \
-    -o tdl
+COPY --from=builder /usr/local/bin/tdl /usr/local/bin/tdl
 
-FROM alpine:latest
+USER 10001:10001
+WORKDIR /downloads
+ENV HOME=/home/tdl \
+    TDL_DATA_DIR=/data \
+    TDL_DISABLE_KEYRING=1
 
-RUN apk add --no-cache ca-certificates
-
-COPY --from=builder /tdl /usr/bin/tdl
-
+VOLUME ["/data", "/downloads"]
 ENTRYPOINT ["tdl"]
+CMD ["--help"]

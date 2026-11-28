@@ -2,7 +2,8 @@
 set -eu
 
 OWNER="beautifulrem"
-REPO="tdl"
+REPO="tdl-next"
+BIN_NAME="tdl"
 CHECKSUM_FILE="tdl_checksums.txt"
 DEFAULT_PROXY="https://mirror.ghproxy.com/"
 DOWNLOAD_BASE_URL="${TDL_DOWNLOAD_BASE_URL:-https://github.com}"
@@ -43,7 +44,7 @@ echo_yellow() {
 
 usage() {
     cat <<'EOF'
-Install tdl (TDL Next) from verified GitHub Releases (beautifulrem/tdl).
+Install tdl (TDL Next) from verified GitHub Releases (beautifulrem/tdl-next).
 
 Usage:
   install.sh [--version <TAG>] [--dir <PATH>] [--proxy [URL]] [--help]
@@ -244,7 +245,7 @@ if [ -z "$VERSION" ]; then
 fi
 echo_blue "Target version: $VERSION"
 
-ARCHIVE_NAME="${REPO}_${OS}_${ARCH}.tar.gz"
+ARCHIVE_NAME="${BIN_NAME}_${OS}_${ARCH}.tar.gz"
 ARCHIVE_URL="${PROXY}${DOWNLOAD_BASE_URL}/${OWNER}/${REPO}/releases/download/${VERSION}/${ARCHIVE_NAME}"
 CHECKSUM_URL="${PROXY}${DOWNLOAD_BASE_URL}/${OWNER}/${REPO}/releases/download/${VERSION}/${CHECKSUM_FILE}"
 
@@ -305,18 +306,18 @@ echo_green "SHA-256 verified (${ACTUAL_SHA256})"
 mkdir -p "$EXTRACT_DIR"
 tar -xzf "$ARCHIVE_PATH" -C "$EXTRACT_DIR"
 
-EXTRACTED_BIN="${EXTRACT_DIR}/${REPO}"
+EXTRACTED_BIN="${EXTRACT_DIR}/${BIN_NAME}"
 if [ ! -f "$EXTRACTED_BIN" ] || [ -L "$EXTRACTED_BIN" ]; then
-    echo_red "Expected binary '${REPO}' not found as regular file at archive root."
+    echo_red "Expected binary '${BIN_NAME}' not found as regular file at archive root."
     exit 1
 fi
 
-STAGE_DEST="${LOCATION}/.${REPO}.install.$$"
+STAGE_DEST="${LOCATION}/.${BIN_NAME}.install.$$"
 cp "$EXTRACTED_BIN" "$STAGE_DEST"
 chmod 0755 "$STAGE_DEST"
-mv -f "$STAGE_DEST" "${LOCATION}/${REPO}"
+mv -f "$STAGE_DEST" "${LOCATION}/${BIN_NAME}"
 
-echo_green "${REPO} installed successfully! Location: ${LOCATION}/${REPO}"
+echo_green "${BIN_NAME} installed successfully! Location: ${LOCATION}/${BIN_NAME}"
 case ":${PATH}:" in
     *":${LOCATION}:"*) ;;
     *)
@@ -324,5 +325,5 @@ case ":${PATH}:" in
         echo_yellow "  export PATH=\"${LOCATION}:\$PATH\""
         ;;
 esac
-echo_green "Run '${REPO} --help' to get started"
-echo_green "Documentation: https://github.com/beautifulrem/tdl"
+echo_green "Run '${BIN_NAME} --help' to get started"
+echo_green "Documentation: https://github.com/beautifulrem/tdl-next"

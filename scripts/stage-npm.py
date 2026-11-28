@@ -1,0 +1,243 @@
+#!/usr/bin/env python3
+"""Stage multi-platform npm packages (`tdl-next` + 5 platform packages) from release archives."""
+
+from __future__ import annotations
+
+import argparse
+import io
+import json
+import os
+import platform
+import shutil
+import stat
+import subprocess
+import sys
+import tarfile
+import tempfile
+import zipfile
+from dataclasses import dataclass
+from pathlib import Path
+
+REPO_ROOT = Path(__file__).resolve().parent.parent
+
+
+@dataclass(frozen=True)
+class PlatformSpec:
+    pkg_name: str
+    archive_name: str
+    bin_name: str
+    os_name: str
+    cpu_name: str
+    libc_name: str | None = None
+
+
+PLATFORMS: tuple[PlatformSpec, ...] = (
+    PlatformSpec(
+        pkg_name="tdl-next-darwin-arm64",
+        archive_name="tdl_MacOS_arm64.tar.gz",
+        bin_name="tdl",
+        os_name="darwin",
+        cpu_name="arm64",
+    ),
+    PlatformSpec(
+        pkg_name="tdl-next-darwin-x64",
+        archive_name="tdl_MacOS_64bit.tar.gz",
+        bin_name="tdl",
+        os_name="darwin",
+        cpu_name="x64",
+    ),
+    PlatformSpec(
+        pkg_name="tdl-next-linux-x64-gnu",
+        archive_name="tdl_Linux_64bit.tar.gz",
+        bin_name="tdl",
+        os_name="linux",
+        cpu_name="x64",
+        libc_name="glibc",
+    ),
+    PlatformSpec(
+        pkg_name="tdl-next-linux-arm64-gnu",
+        archive_name="tdl_Linux_arm64.tar.gz",
+        bin_name="tdl",
+        os_name="linux",
+        cpu_name="arm64",
+        libc_name="glibc",
+    ),
+    PlatformSpec(
+        pkg_name="tdl-next-win32-x64-msvc",
+        archive_name="tdl_Windows_64bit.zip",
+        bin_name="tdl.exe",
+        os_name="win32",
+        cpu_name="x64",
+    ),
+)
+
+
+def normalize_version(raw: str) -> str:
+    ver = raw.strip()
+    if ver.startswith("v"):
+        ver = ver[1:]
+    if not ver:
+        raise ValueError("version must not be empty")
+    return ver
+
+
+def extract_binary(archive_path: Path, bin_name: str, dest_bin: Path) -> None:
+    dest_bin.parent.mkdir(parents=True, exist_ok=True)
+    if archive_path.name.endswith(".zip"):
+        with zipfile.ZipFile(archive_path, "r") as zf:
+            data = zf.read(bin_name)
+    elif archive_path.name.endswith(".tar.gz"):
+        with tarfile.open(archive_path, "r:gz") as tf:
+            member = tf.getmember(bin_name)
+            fobj = tf.extractfile(member)
+            if fobj is None:
+                raise RuntimeError(f"failed to extract {bin_name} from {archive_path}")
+            data = fobj.read()
+    else:
+        raise ValueError(f"unsupported archive format: {archive_path}")
+
+    dest_bin.write_bytes(data)
+    if not bin_name.endswith(".exe"):
+        dest_bin.chmod(0o755)
+
+
+def stage_packages(version: str, artifacts_dir: Path, out_dir: Path) -> list[Path]:
+    ver = normalize_version(version)
+    if out_dir.exists():
+        shutil.rmtree(out_dir)
+    out_dir.mkdir(parents=True, exist_ok=True)
+
+    license_src = REPO_ROOT / "LICENSE"
+    notice_src = REPO_ROOT / "NOTICE"
+    staged_dirs: list[Path] = []
+
+    for spec in PLATFORMS:
+        archive_path = artifacts_dir / spec.archive_name
+        if not archive_path.is_file():
+            raise FileNotFoundError(f"missing release archive: {archive_path}")
+
+        pkg_dir = out_dir / spec.pkg_name
+        extract_binary(archive_path, spec.bin_name, pkg_dir / "bin" / spec.bin_name)
+
+        pkg_json: dict[str, object] = {
+            "name": spec.pkg_name,
+            "version": ver,
+            "description": f"Prebuilt {spec.os_name}-{spec.cpu_name} native binary for tdl-next.",
+            "license": "AGPL-3.0-only",
+            "homepage": "https://github.com/beautifulrem/tdl-next#readme",
+            "repository": {
+                "type": "git",
+                "url": "git+https://github.com/beautifulrem/tdl-next.git",
+            },
+            "os": [spec.os_name],
+            "cpu": [spec.cpu_name],
+            "files": [f"bin/{spec.bin_name}", "README.md", "LICENSE", "NOTICE"],
+        }
+        if spec.libc_name:
+            pkg_json["libc"] = [spec.libc_name]
+
+        (pkg_dir / "package.json").write_text(
+            json.dumps(pkg_json, indent=2) + "\n", encoding="utf-8"
+        )
+        (pkg_dir / "README.md").write_text(
+            f"# `{spec.pkg_name}`\n\n"
+            f"Platform-specific `{spec.os_name}-{spec.cpu_name}` binary package for "
+            "[`tdl-next`](https://www.npmjs.com/package/tdl-next).\n",
+            encoding="utf-8",
+        )
+        shutil.copy2(license_src, pkg_dir / "LICENSE")
+        shutil.copy2(notice_src, pkg_dir / "NOTICE")
+        staged_dirs.append(pkg_dir)
+
+    root_template = REPO_ROOT / "npm" / "tdl-next"
+    root_dir = out_dir / "tdl-next"
+    shutil.copytree(root_template, root_dir)
+    launcher = root_dir / "bin" / "tdl.js"
+    launcher.chmod(launcher.stat().st_mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)
+
+    root_pkg = json.loads((root_dir / "package.json").read_text(encoding="utf-8"))
+    root_pkg["version"] = ver
+    root_pkg["optionalDependencies"] = {spec.pkg_name: ver for spec in PLATFORMS}
+    (root_dir / "package.json").write_text(
+        json.dumps(root_pkg, indent=2) + "\n", encoding="utf-8"
+    )
+    shutil.copy2(license_src, root_dir / "LICENSE")
+    shutil.copy2(notice_src, root_dir / "NOTICE")
+    staged_dirs.append(root_dir)
+    return staged_dirs
+
+
+def _make_mock_archive(path: Path, bin_name: str, payload: bytes) -> None:
+    if path.name.endswith(".zip"):
+        with zipfile.ZipFile(path, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+            zf.writestr(bin_name, payload)
+    else:
+        with tarfile.open(path, "w:gz") as tf:
+            info = tarfile.TarInfo(name=bin_name)
+            info.size = len(payload)
+            info.mode = 0o755
+            tf.addfile(info, io.BytesIO(payload))
+
+
+def run_self_test() -> None:
+    with tempfile.TemporaryDirectory(prefix="tdl_npm_selftest_") as tmp:
+        tmp_path = Path(tmp)
+        artifacts = tmp_path / "dist"
+        artifacts.mkdir()
+        stub_sh = b"#!/usr/bin/env sh\necho '{\"name\":\"tdl\",\"version\":\"0.1.0-rc.1\"}'\n"
+        stub_exe = b"MZ_STUB"
+
+        for spec in PLATFORMS:
+            payload = stub_exe if spec.bin_name.endswith(".exe") else stub_sh
+            _make_mock_archive(artifacts / spec.archive_name, spec.bin_name, payload)
+
+        out_dir = tmp_path / "npm_stage"
+        staged = stage_packages("v0.1.0-rc.1", artifacts, out_dir)
+        assert len(staged) == 6
+
+        root_pkg = json.loads((out_dir / "tdl-next" / "package.json").read_text(encoding="utf-8"))
+        assert root_pkg["version"] == "0.1.0-rc.1"
+        assert len(root_pkg["optionalDependencies"]) == 5
+
+        if os.name != "nt" and shutil.which("node"):
+            # Wire a node_modules layout so require.resolve('<pkg>/package.json') resolves naturally
+            nm = out_dir / "tdl-next" / "node_modules"
+            nm.mkdir()
+            for spec in PLATFORMS:
+                shutil.copytree(out_dir / spec.pkg_name, nm / spec.pkg_name)
+            sys_os = platform.system().lower()
+            if sys_os in ("darwin", "linux"):
+                proc = subprocess.run(
+                    ["node", str(out_dir / "tdl-next" / "bin" / "tdl.js"), "version", "--json"],
+                    capture_output=True,
+                    text=True,
+                    check=True,
+                )
+                parsed = json.loads(proc.stdout)
+                assert parsed["name"] == "tdl"
+    print("stage-npm self-test OK")
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--version", help="Release version or tag (e.g. v0.1.0-rc.1)")
+    parser.add_argument("--artifacts-dir", type=Path, help="Directory holding release archives")
+    parser.add_argument("--out-dir", type=Path, default=REPO_ROOT / "npm_stage")
+    parser.add_argument("--self-test", action="store_true", help="Run synthetic staging & Node launcher self-test")
+    args = parser.parse_args()
+
+    if args.self_test:
+        run_self_test()
+        return 0
+
+    if not args.version or not args.artifacts_dir:
+        parser.error("--version and --artifacts-dir are required unless --self-test is passed")
+
+    staged = stage_packages(args.version, args.artifacts_dir, args.out_dir)
+    for d in staged:
+        print(f"staged: {d}")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

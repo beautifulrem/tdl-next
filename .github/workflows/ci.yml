@@ -3,12 +3,10 @@ name: ci
 on:
   push:
     branches:
-      - next
-      - master
+      - main
   pull_request:
     branches:
-      - next
-      - master
+      - main
 
 permissions:
   contents: read
@@ -18,31 +16,9 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
-  detect:
-    name: Detect Workspace Stacks
-    runs-on: ubuntu-24.04
-    outputs:
-      has_rust: ${{ steps.check.outputs.has_rust }}
-      has_go: ${{ steps.check.outputs.has_go }}
-      has_e2e: ${{ steps.check.outputs.has_e2e }}
-    steps:
-      - name: Checkout
-        uses: actions/checkout@v4
-
-      - name: Check project manifests
-        id: check
-        run: |
-          {
-            echo "has_rust=$([ -f Cargo.toml ] && echo true || echo false)"
-            echo "has_go=$([ -f go.mod ] && echo true || echo false)"
-            echo "has_e2e=$([ -f Cargo.toml ] && [ -x tests/e2e/run_e2e.sh ] && echo true || echo false)"
-          } >> "$GITHUB_OUTPUT"
-
   lint-and-policy:
     name: Lint & Supply-Chain Policy
     runs-on: ubuntu-24.04
-    needs: [detect]
-    if: needs.detect.outputs.has_rust == 'true'
     steps:
       - name: Checkout
         uses: actions/checkout@v4
@@ -64,13 +40,15 @@ jobs:
       - name: Check licenses and advisories (cargo-deny)
         uses: EmbarkStudios/cargo-deny-action@v2
 
-      - name: Install cargo-audit
-        uses: taiki-e/install-action@cargo-audit
+      - name: Install cargo-audit and actionlint
+        uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-audit,actionlint
 
       - name: Check RustSec advisories (cargo-audit)
         run: cargo audit
 
-      - name: Validate install scripts (POSIX sh, bash, shellcheck, PowerShell AST)
+      - name: Validate install scripts, npm stager, and GitHub workflows
         run: |
           bash -n scripts/install.sh
           sh -n scripts/install.sh
@@ -83,23 +61,12 @@ jobs:
               exit 1
           }
           PS1
-
-      - name: Setup Go for actionlint
-        uses: actions/setup-go@v5
-        with:
-          go-version-file: go.mod
-          cache: false
-
-      - name: Validate GitHub Actions workflows (actionlint)
-        run: |
-          go install github.com/rhysd/actionlint/cmd/actionlint@v1.7.12
-          "$(go env GOPATH)/bin/actionlint" .github/workflows/ci.yml .github/workflows/release.yml .github/workflows/docker.yml .github/workflows/docs.yml
+          python3 scripts/stage-npm.py --self-test
+          actionlint .github/workflows/ci.yml .github/workflows/release.yml
 
   rust-test:
     name: Rust Test (${{ matrix.os }})
     runs-on: ${{ matrix.os }}
-    needs: [detect]
-    if: needs.detect.outputs.has_rust == 'true'
     strategy:
       fail-fast: false
       matrix:
@@ -123,8 +90,6 @@ jobs:
   cross-check:
     name: Cross-Check (${{ matrix.target }})
     runs-on: ${{ matrix.os }}
-    needs: [detect]
-    if: needs.detect.outputs.has_rust == 'true'
     strategy:
       fail-fast: false
       matrix:
@@ -170,32 +135,10 @@ jobs:
           CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER: aarch64-linux-gnu-gcc
         run: cargo check --workspace --all-targets --locked --target "${{ matrix.target }}"
 
-  go-baseline:
-    name: Go Baseline Preservation
-    runs-on: ubuntu-24.04
-    needs: [detect]
-    if: needs.detect.outputs.has_go == 'true'
-    steps:
-      - name: Checkout
-        uses: actions/checkout@v4
-
-      - name: Setup Go
-        uses: actions/setup-go@v5
-        with:
-          go-version-file: go.mod
-          cache: true
-
-      - name: Build Go baseline
-        run: go build -o /dev/null .
-
-      - name: Run Go unit and regression tests
-        run: go list ./... | grep -v '/test' | xargs go test -v
-
   e2e-offline:
     name: E2E Offline Suite
     runs-on: ubuntu-24.04
-    needs: [detect, lint-and-policy]
-    if: needs.detect.outputs.has_e2e == 'true'
+    needs: [lint-and-policy]
     steps:
       - name: Checkout
         uses: actions/checkout@v4
@@ -210,12 +153,6 @@ jobs:
         uses: astral-sh/setup-uv@v5
         with:
           python-version: "3.13"
-
-      - name: Setup Go (for Go parity fixtures)
-        uses: actions/setup-go@v5
-        with:
-          go-version-file: go.mod
-          cache: true
 
       - name: Build tdl binary
         run: cargo build --locked --bin tdl

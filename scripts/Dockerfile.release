@@ -1,0 +1,24 @@
+FROM debian:bookworm-slim
+
+ARG TARGETARCH
+
+RUN apt-get update && \
+    apt-get install -y --no-install-recommends ca-certificates && \
+    rm -rf /var/lib/apt/lists/* && \
+    groupadd -g 10001 tdl && \
+    useradd -u 10001 -g 10001 -m -d /home/tdl -s /usr/sbin/nologin tdl && \
+    mkdir -p /data /downloads && \
+    chown -R 10001:10001 /data /downloads /home/tdl
+
+COPY docker_bins/${TARGETARCH}/tdl /usr/local/bin/tdl
+RUN chmod 0755 /usr/local/bin/tdl
+
+USER 10001:10001
+WORKDIR /downloads
+ENV HOME=/home/tdl \
+    TDL_DATA_DIR=/data \
+    TDL_DISABLE_KEYRING=1
+
+VOLUME ["/data", "/downloads"]
+ENTRYPOINT ["tdl"]
+CMD ["--help"]
