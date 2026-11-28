@@ -434,6 +434,12 @@ impl AppConfig {
                 self.limit
             )));
         }
+        if !(1..=64).contains(&self.pool_size) {
+            return Err(CoreError::InvalidConfig(format!(
+                "pool_size must be in 1..=64, got {}",
+                self.pool_size
+            )));
+        }
         validate_download_chunk(0, self.part_size, false)?;
         if self.dl_template.trim().is_empty() {
             return Err(CoreError::InvalidConfig(
@@ -957,6 +963,27 @@ mod tests {
                 matches!(err, CoreError::InvalidConfig(_)),
                 "expected InvalidConfig for {legacy}, got {err:?}"
             );
+        }
+    }
+
+    #[test]
+    fn rejects_out_of_range_pool_size() {
+        for bad_pool in [0usize, 65usize] {
+            let cfg = AppConfig {
+                pool_size: bad_pool,
+                ..AppConfig::default()
+            };
+            assert!(
+                matches!(cfg.validate(), Err(CoreError::InvalidConfig(_))),
+                "expected InvalidConfig for pool_size={bad_pool}"
+            );
+        }
+        for ok_pool in [1usize, 64usize] {
+            let cfg = AppConfig {
+                pool_size: ok_pool,
+                ..AppConfig::default()
+            };
+            cfg.validate().expect("valid pool_size");
         }
     }
 }

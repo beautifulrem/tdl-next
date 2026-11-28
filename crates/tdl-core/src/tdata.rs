@@ -1,7 +1,7 @@
 use std::collections::BTreeMap;
 use std::fmt;
 use std::fs;
-use std::io::ErrorKind;
+use std::io::{ErrorKind, Read};
 use std::path::{Path, PathBuf};
 
 use aes::Aes256;
@@ -28,6 +28,9 @@ pub const LOCAL_ENCRYPT_SALT_SIZE: usize = 32;
 
 /// Strong PBKDF2 iteration count when passcode is non-empty.
 pub const STRONG_ITERATIONS_COUNT: u32 = 100_000;
+
+/// Hard upper bound (16 MiB) when reading untrusted `TDF$` files from disk.
+pub const MAX_TDF_FILE_BYTES: usize = 16 * 1024 * 1024;
 
 /// Maximum DCs/accounts sanity bounds when decoding untrusted files.
 const MAX_ACCOUNTS_COUNT: u32 = 1024;
@@ -67,9 +70,10 @@ pub struct TdfFile {
 
 /// Computes `MD5(data || uint32_le(data.len()) || version[0..4] || "TDF$")`.
 pub fn telegram_file_hash(data: &[u8], version: [u8; 4]) -> [u8; 16] {
+    let data_len = u32::try_from(data.len()).expect("TDF payload length must fit in u32");
     let mut ctx = md5::Context::new();
     ctx.consume(data);
-    ctx.consume((data.len() as u32).to_le_bytes());
+    ctx.consume(data_len.to_le_bytes());
     ctx.consume(version);
     ctx.consume(TDF_MAGIC);
     ctx.finalize().0
@@ -86,11 +90,16 @@ pub fn encode_tdf_file(data: &[u8], version: [u8; 4]) -> Vec<u8> {
     out
 }
 
-/// Parses and MD5-verifies a `TDF$` container from raw bytes.
-pub fn decode_tdf_file(raw: &[u8]) -> Result<TdfFile, CoreError> {
+fn verify_tdf_header_and_hash(raw: &[u8]) -> Result<[u8; 4], CoreError> {
     if raw.len() < 24 {
         return Err(CoreError::TdataError(format!(
             "TDF file too short ({} bytes)",
+            raw.len()
+        )));
+    }
+    if raw.len() > MAX_TDF_FILE_BYTES {
+        return Err(CoreError::TdataError(format!(
+            "TDF file exceeds maximum size of {MAX_TDF_FILE_BYTES} bytes ({} bytes)",
             raw.len()
         )));
     }
@@ -100,6 +109,8 @@ pub fn decode_tdf_file(raw: &[u8]) -> Result<TdfFile, CoreError> {
     let mut version = [0u8; 4];
     version.copy_from_slice(&raw[4..8]);
     let data = &raw[8..raw.len() - 16];
+    let _ = u32::try_from(data.len())
+        .map_err(|_| CoreError::TdataError("TDF payload exceeds u32::MAX bytes".to_string()))?;
     let expected_hash = &raw[raw.len() - 16..];
     let actual_hash = telegram_file_hash(data, version);
     if !constant_time_eq(&actual_hash, expected_hash) {
@@ -107,25 +118,54 @@ pub fn decode_tdf_file(raw: &[u8]) -> Result<TdfFile, CoreError> {
             "TDF$ MD5 checksum mismatch".to_string(),
         ));
     }
+    Ok(version)
+}
+
+/// Parses and MD5-verifies a `TDF$` container from raw bytes.
+pub fn decode_tdf_file(raw: &[u8]) -> Result<TdfFile, CoreError> {
+    let version = verify_tdf_header_and_hash(raw)?;
     Ok(TdfFile {
         version,
-        data: data.to_vec(),
+        data: raw[8..raw.len() - 16].to_vec(),
     })
+}
+
+fn decode_tdf_owned(mut raw: Vec<u8>) -> Result<TdfFile, CoreError> {
+    let version = verify_tdf_header_and_hash(&raw)?;
+    raw.truncate(raw.len() - 16);
+    raw.drain(..8);
+    Ok(TdfFile { version, data: raw })
 }
 
 /// Opens `<dir>/<logical_name>{0,1,s}` in exact TDesktop probe order (`0`, `1`, `s`).
 pub fn open_tdf_file(dir: &Path, logical_name: &str) -> Result<TdfFile, CoreError> {
     let mut last_err: Option<CoreError> = None;
+    let cap = (MAX_TDF_FILE_BYTES as u64).saturating_add(1);
     for suffix in ['0', '1', 's'] {
         let candidate = dir.join(format!("{logical_name}{suffix}"));
-        match fs::read(&candidate) {
-            Ok(bytes) => match decode_tdf_file(&bytes) {
+        let file = match fs::File::open(&candidate) {
+            Ok(f) => f,
+            Err(e) if matches!(e.kind(), ErrorKind::NotFound | ErrorKind::PermissionDenied) => {
+                last_err = Some(CoreError::Io(e.to_string()));
+                continue;
+            }
+            Err(e) => {
+                last_err = Some(CoreError::Io(e.to_string()));
+                continue;
+            }
+        };
+        let mut bytes = Vec::new();
+        match file.take(cap).read_to_end(&mut bytes) {
+            Ok(_) if bytes.len() > MAX_TDF_FILE_BYTES => {
+                last_err = Some(CoreError::TdataError(format!(
+                    "TDF$ file '{}' exceeds maximum size of {MAX_TDF_FILE_BYTES} bytes",
+                    candidate.display()
+                )));
+            }
+            Ok(_) => match decode_tdf_owned(bytes) {
                 Ok(tdf) => return Ok(tdf),
                 Err(e) => last_err = Some(e),
             },
-            Err(e) if matches!(e.kind(), ErrorKind::NotFound | ErrorKind::PermissionDenied) => {
-                last_err = Some(CoreError::Io(e.to_string()));
-            }
             Err(e) => last_err = Some(CoreError::Io(e.to_string())),
         }
     }
@@ -481,7 +521,10 @@ pub fn parse_key_data(tdf: &TdfFile, passcode: &[u8]) -> Result<TdataKeyData, Co
     }
     let mut account_indices = Vec::with_capacity(count as usize);
     for _ in 0..count {
-        account_indices.push(info_reader.read_u32_be()?);
+        let idx = info_reader.read_u32_be()?;
+        if !account_indices.contains(&idx) {
+            account_indices.push(idx);
+        }
     }
 
     Ok(TdataKeyData {
@@ -1344,5 +1387,47 @@ mod tests {
         };
         let err = parse_mtp_config(&tdf, &local_key).expect_err("must reject i32::MIN");
         assert!(matches!(err, CoreError::TdataError(_)));
+    }
+
+    #[test]
+    fn rejects_oversized_tdf_and_deduplicates_account_indices() {
+        let tmp = tempdir().expect("tempdir");
+        let oversized_path = tmp.path().join("key_datas");
+        let f = fs::File::create(&oversized_path).expect("create oversized");
+        f.set_len((MAX_TDF_FILE_BYTES as u64) + 128)
+            .expect("set_len");
+        let err = open_tdf_file(tmp.path(), "key_data").expect_err("must reject >16 MiB TDF");
+        assert!(matches!(err, CoreError::TdataError(_)));
+
+        let dup_dir = tmp.path().join("dup_accounts");
+        fs::create_dir_all(&dup_dir).expect("mkdir");
+        let k0 = [0x33u8; 256];
+        let k1 = [0x44u8; 256];
+        let specs = vec![
+            SyntheticAccountSpec {
+                idx: 0,
+                user_id: 101,
+                main_dc: 2,
+                keys: vec![(2, k0)],
+            },
+            SyntheticAccountSpec {
+                idx: 1,
+                user_id: 202,
+                main_dc: 4,
+                keys: vec![(4, k1)],
+            },
+            SyntheticAccountSpec {
+                idx: 0,
+                user_id: 101,
+                main_dc: 2,
+                keys: vec![(2, k0)],
+            },
+        ];
+        write_synthetic_tdata(&dup_dir, b"", &specs);
+        let key_tdf = open_tdf_file(&dup_dir, "key_data").expect("open key_data");
+        let key_data = parse_key_data(&key_tdf, b"").expect("parse key_data");
+        assert_eq!(key_data.account_indices, vec![0, 1]);
+        let loaded = TdataReader::read_dir(&dup_dir, b"").expect("read deduped");
+        assert_eq!(loaded.len(), 2);
     }
 }

@@ -41,10 +41,10 @@ pub use path::{
     SafePath, is_windows_reserved_name, sanitize_filename_component, validate_path_segment,
 };
 pub use tdata::{
-    DBI_MTP_AUTHORIZATION, LOCAL_ENCRYPT_SALT_SIZE, STRONG_ITERATIONS_COUNT, TDF_MAGIC, TargetOs,
-    TdataAccount, TdataAuthKey, TdataAuthorization, TdataDcOption, TdataKeyData, TdataMtpConfig,
-    TdataReader, TdfFile, WIDE_IDS_TAG, account_data_prefix, compute_auth_key_id,
-    create_legacy_local_key, create_local_key, decode_tdf_file, decrypt_local,
+    DBI_MTP_AUTHORIZATION, LOCAL_ENCRYPT_SALT_SIZE, MAX_TDF_FILE_BYTES, STRONG_ITERATIONS_COUNT,
+    TDF_MAGIC, TargetOs, TdataAccount, TdataAuthKey, TdataAuthorization, TdataDcOption,
+    TdataKeyData, TdataMtpConfig, TdataReader, TdfFile, WIDE_IDS_TAG, account_data_prefix,
+    compute_auth_key_id, create_legacy_local_key, create_local_key, decode_tdf_file, decrypt_local,
     discover_tdata_paths, discover_tdata_paths_for, encode_tdf_file, encrypt_local, open_tdf_file,
     parse_key_data, parse_mtp_authorization, parse_mtp_authorization_body, parse_mtp_config,
     parse_mtp_dc_option_bytes, tdesktop_file_key, tdesktop_md5, telegram_file_hash,
