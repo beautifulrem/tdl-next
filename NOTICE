@@ -1,22 +1,22 @@
-TDL Next (`beautifulrem/tdl`) — Copyright & Third-Party Attribution Notice
-============================================================================
+tdl-next (`beautifulrem/tdl-next`) — Copyright & Third-Party Attribution Notice
+================================================================================
 
-TDL Next is licensed under the GNU Affero General Public License v3.0
+`tdl-next` is licensed under the GNU Affero General Public License v3.0
 (`AGPL-3.0-only`). See `LICENSE` for the full license text.
 
-1. Upstream Project & Baseline Attribution
-------------------------------------------
-TDL Next (`next` branch) is a clean-room Rust rewrite and architectural
-modernization forked from:
+1. Project Lineage & Archived Go Baseline Attribution
+-----------------------------------------------------
+`tdl-next` (`main` branch) is a standalone, clean-room Rust rewrite and
+architectural modernization inspired by:
 
-- `iyear/tdl` (upstream Go implementation, preserved baseline in `beautifulrem/tdl`
-  on branch `master` at commit `77cb441be6c41b71335b236155e08cc9f453477a`)
+- `iyear/tdl` (historical Go implementation, archived for reference on branch
+  `Go` at commit `77cb441be6c41b71335b236155e08cc9f453477a`)
   License: GNU Affero General Public License v3.0 (`AGPL-3.0`)
   Repository: https://github.com/iyear/tdl
 
 2. Key Direct & Ecosystem Rust Dependencies
 -------------------------------------------
-TDL Next incorporates the following third-party open-source libraries via Cargo
+`tdl-next` incorporates the following third-party open-source libraries via Cargo
 (full transitive license and advisory compliance is enforced by `deny.toml` and
 `cargo-audit`):
 
@@ -78,17 +78,15 @@ TDL Next incorporates the following third-party open-source libraries via Cargo
 
 - `zstd` (0.14.x)
   Author/Project: gyscos / zstd-rs & Facebook Zstandard contributors
-  License: `BSD-3-Clause` (`zstd-rs` / upstream dual `BSD-3-Clause` / `GPL-2.0`)
+  License: `BSD-3-Clause`
   Repository: https://github.com/gyscos/zstd-rs
 
 - `serde` & `serde_json` (1.0.x), `unicode-width` (0.2.x), `unicode-segmentation` (1.x),
   `qrcode` (0.15.x)
   License: `MIT OR Apache-2.0`
 
-3. Clean-Room Design & Specification References
------------------------------------------------
-Architectural design and protocol compliance were informed by official Telegram
-specifications (`core.telegram.org`) and clean-room reference study documented in
-`docs/research.md` (`gotd/td` [`MIT`], `tdlib/td` [`BSL-1.0`], `yt-dlp/yt-dlp`
-[`Unlicense`], `clig.dev`). Zero code was copied from incompatible (`GPL-2.0`-only)
-or unlicensed (`NO LICENSE`) repositories surveyed during research.
+3. Clean-Room Specification References
+--------------------------------------
+Protocol compliance and CLI UX follow official Telegram specifications
+(`core.telegram.org`) and public standards (`clig.dev`, RFC 9110, RFC 5987).
+Zero code was copied from incompatible (`GPL-2.0`-only) or unlicensed projects.

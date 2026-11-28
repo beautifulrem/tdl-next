@@ -1,121 +1,217 @@
-# TDL Next (`beautifulrem/tdl`)
+<div align="center">
+  <img src="docs/assets/img/logo.png" width="136" alt="tdl-next logo">
+  <h1>tdl-next</h1>
+  <p><strong>An ultra-fast, pure-Rust Telegram transfer toolkit — CLI, authenticated HTTP range server, and fullscreen TUI.</strong></p>
 
-<img align="right" src="docs/assets/img/logo.png" height="240" alt="tdl logo">
+  <p>
+    <a href="https://github.com/beautifulrem/tdl-next/actions/workflows/ci.yml"><img src="https://img.shields.io/github/actions/workflow/status/beautifulrem/tdl-next/ci.yml?branch=main&style=flat-square&label=CI" alt="CI Status"></a>
+    <a href="https://github.com/beautifulrem/tdl-next/releases"><img src="https://img.shields.io/github/v/release/beautifulrem/tdl-next?include_prereleases&style=flat-square&color=blue" alt="Release"></a>
+    <a href="https://www.npmjs.com/package/tdl-next"><img src="https://img.shields.io/npm/v/tdl-next?style=flat-square&color=cb3837" alt="npm"></a>
+    <a href="https://www.rust-lang.org/"><img src="https://img.shields.io/badge/rust-1.96%2B%20(2024)-orange?style=flat-square" alt="Rust 1.96+"></a>
+    <a href="LICENSE"><img src="https://img.shields.io/badge/license-AGPL--3.0--only-green?style=flat-square" alt="License: AGPL-3.0-only"></a>
+  </p>
 
-> Pure-Rust Telegram Transfer Toolkit — downloader, uploader, forwarder, chat exporter, authenticated HTTP range server, and fullscreen TUI.
-
-English | [简体中文](README_zh.md)
-
-<p>
-<img src="https://img.shields.io/badge/rust-1.96%2B%20(Edition%202024)-orange?style=flat-square" alt="Rust 1.96+ Edition 2024">
-<img src="https://img.shields.io/github/license/beautifulrem/tdl?style=flat-square" alt="License: AGPL-3.0-only">
-<img src="https://img.shields.io/github/actions/workflow/status/beautifulrem/tdl/ci.yml?branch=next&style=flat-square" alt="CI Status">
-<img src="https://img.shields.io/github/v/release/beautifulrem/tdl?color=blue&style=flat-square" alt="Latest Release">
-</p>
-
-**TDL Next** is a ground-up, clean-room Rust rewrite and architectural modernization of `tdl` (`beautifulrem/tdl`, forked from `iyear/tdl` at Go baseline `77cb441be6`) licensed under `AGPL-3.0-only`. It pairs a headless-first adaptive MTProto transfer engine with a `clig.dev`-compliant CLI, bounded inline progress UI, and a 6-view `ratatui` fullscreen TUI while preserving Go `tdl` CLI compatibility and legacy data migration.
+  <p>
+    <strong>English</strong> · <a href="README_zh.md">简体中文</a> · <a href="docs/README.md">Documentation</a> · <a href="docs/migration.md">Migration Guide</a> · <a href="CHANGELOG.md">Changelog</a>
+  </p>
+</div>
 
 ---
 
-## Key Capabilities
+**tdl-next** (invoked as `tdl`) is a standalone, ground-up Rust rewrite of the Telegram transfer toolkit. It combines an adaptive multi-connection MTProto 2.0 transfer engine with a script-friendly CLI, a throttled inline progress display, an authenticated localhost HTTP range server, and a 6-view `ratatui` fullscreen terminal UI.
 
-- **Headless-First Rust Workspace (`crates/*`)**: Strict separation between MTProto (`tdl-protocol` / `grammers 0.12.0`), pure domain/compatibility (`tdl-core`), SQLite WAL + secrets (`tdl-storage`), transfer kernel (`tdl-engine`), HTTP range server (`tdl-serve`), fullscreen TUI (`tdl-tui`), and CLI (`tdl-cli`). `#![forbid(unsafe_code)]` across workspace crates.
-- **Multi-Connection DC Lanes & Protocol Correctness**: Dedicated per-DC `MediaLanePool` sockets (`media_only` preferred, isolated `session_id`s from main RPC/updates), `AIMD` adaptive concurrency + `appConfig` queue hints, origin-tracked `FILE_REFERENCE_EXPIRED` refresh, `FILE_MIGRATE_X`, `invokeWithTakeout`, and AES-256-CTR + mandatory SHA-256 `FileHash` verification for encrypted CDNs.
-- **Crash-Consistent Persistence**: Single-writer SQLite WAL (`rusqlite` bundled) with chunk-level resume bitmaps and `.part` atomic finalization (`fsync` + `SafePath` containment checks).
-- **Security-by-Default**:
-  - OS Keychain (`keyring`) with strict `0o600` `ChaCha20Poly1305` encrypted vault fallback (`vault.enc`, HKDF or `Argon2id` passphrase).
-  - `tdl dl --serve` binds `127.0.0.1` by default, requires constant-time SHA-256 Bearer authentication, enforces a strict `(dialog_id, message_id)` allowlist, and sanitizes `Content-Disposition`.
-  - Strict TLS verification (`rustls` + `rustls-native-certs`) on HTTPS proxies (`tls_verify = false` rejected).
-  - Legacy Go binary extensions (`ext`) are deprecated and unsigned execution is blocked.
-  - Self-update (`tdl update`) and install scripts target `beautifulrem/tdl` without requiring root/Admin and verify `tdl_checksums.txt` SHA-256 fail-closed before extraction.
-- **Three Terminal Modes**:
-  1. **Standard CLI**: Go-compatible flags/aliases (`dl`, `up`, `fwd`, `chat`, `login`, `backup`, `recover`, `migrate`), `--json` / `--jsonl` on `stdout`, deterministic exit codes (`0`–`6`, `130`, `143`), `NO_COLOR` / non-TTY safety, `doctor`, and shell `completion`.
-  2. **Inline Progress UI**: Throttled, terminal-width-aware `stderr` progress (`--debug` diagnostics, `--disable-progress-ps`, CJK width clamping).
-  3. **Fullscreen TUI (`tdl tui`)**: 6 views (`Transfers`, `Queue`, `History`, `Chats`, `Network`, `Accounts`) with Vim + arrow keys, mouse support, live resize, theme/mono modes, and panic/signal raw-mode recovery.
+## Highlights
+
+- **Dedicated Multi-Lane MTProto Engine**: Isolates file transfers onto per-DC `MediaLanePool` TCP connections (`media_only` preferred, independent `session_id`s, `PQInnerDataDc` keyspace support) with AIMD adaptive concurrency, `FILE_REFERENCE_EXPIRED` auto-refresh, `FILE_MIGRATE_X` routing, `invokeWithTakeout`, and AES-256-CTR + SHA-256 `FileHash` verification for encrypted CDNs.
+- **Chunk-Level Crash-Safe Resume**: Single-writer SQLite WAL persistence tracks 512 KiB chunk bitmaps alongside `.part` staging files (`pwrite` + `fsync` + atomic rename), recovering cleanly from network drops or `SIGKILL` without restarting large files.
+- **Three Ergonomic Terminal Modes**:
+  - **Headless / Script CLI**: Clean `stdout`/`stderr` separation (`clig.dev`), `--json` and `--jsonl` output, deterministic exit codes (`0`–`6`, `130`, `143`), `NO_COLOR` compliance, and shell completions.
+  - **Inline Progress UI**: Bounded, flicker-free `stderr` progress bars with CJK-safe width clamping.
+  - **Fullscreen TUI (`tdl tui`)**: Six interactive views (`Transfers`, `Queue`, `History`, `Chats`, `Network`, `Accounts`) with Vim keys, mouse support, live throughput sparklines, and panic-safe raw-mode restoration.
+- **Security by Default**: OS Keychain integration (`keyring`) with `0o600` `Argon2id`/`ChaCha20Poly1305` encrypted vault fallback (`vault.enc`), strict `SafePath` traversal/symlink protection, strict `rustls` certificate verification on HTTPS proxies, localhost-only Bearer-authenticated `dl --serve`, and SHA-256 fail-closed self-updates.
+- **Seamless Legacy Compatibility**: Preserves familiar `dl`, `up`, `fwd`, `chat`, `login`, `backup`, and `recover` workflows, `expr` filters/routers, Go `text/template` naming templates, and one-command migration from legacy Go `bbolt` / `data.kv` / `.backup.tdl` stores.
 
 ---
 
 ## Installation
 
-### Prebuilt Install Scripts (SHA-256 Verified, Non-Root by Default)
+### Standalone Installer (Recommended, Zero Dependencies)
 
-**Linux & macOS (POSIX `sh`):**
+Verifies SHA-256 checksums fail-closed before extraction and installs without requiring root/Administrator privileges.
+
+**macOS & Linux:**
 
 ```sh
-curl -fsSL https://raw.githubusercontent.com/beautifulrem/tdl/next/scripts/install.sh | sh
+curl -fsSL https://raw.githubusercontent.com/beautifulrem/tdl-next/main/scripts/install.sh | sh
 ```
-
-Optional flags: `--version <TAG>`, `--dir <PATH>`, `--proxy [URL]`. Defaults to `/usr/local/bin` if root or writable, otherwise `${XDG_BIN_HOME:-$HOME/.local/bin}`.
 
 **Windows (PowerShell):**
 
 ```powershell
-irm https://raw.githubusercontent.com/beautifulrem/tdl/next/scripts/install.ps1 | iex
+irm https://raw.githubusercontent.com/beautifulrem/tdl-next/main/scripts/install.ps1 | iex
 ```
 
-Supports `-Version <TAG>`, `-InstallDir <PATH>`, `-Proxy $True`, and `-ProxyUrl <URL>`. Defaults to `$Env:LOCALAPPDATA\Programs\tdl` for standard users or `$Env:ProgramFiles\tdl` when elevated.
+> Pass `--version v0.1.0-rc.1` (or `-Version v0.1.0-rc.1` on PowerShell) to install a specific release or pre-release tag.
 
-### Build from Source (Rust `1.96+`, Edition 2024)
+### npm / pnpm / bun
+
+Installs the precompiled native binary for your platform (`darwin-arm64`, `darwin-x64`, `linux-x64-gnu`, `linux-arm64-gnu`, `win32-x64-msvc`) via `optionalDependencies` with zero compilation:
 
 ```sh
-git clone https://github.com/beautifulrem/tdl.git
-cd tdl
-cargo build --release --locked --bin tdl
-./target/release/tdl version
+npm install -g tdl-next
+# Or run directly without global install:
+npx tdl-next version
 ```
+
+### Cargo (Build from Source)
+
+Requires Rust **1.96+** (Edition 2024):
+
+```sh
+cargo install --git https://github.com/beautifulrem/tdl-next.git tdl-cli --locked
+```
+
+### Docker (GHCR)
+
+```sh
+docker run --rm -it \
+  -v "$HOME/.tdl:/data" \
+  -v "$PWD/downloads:/downloads" \
+  ghcr.io/beautifulrem/tdl-next:latest doctor
+```
+
+See [docs/installation.md](docs/installation.md) for checksum/provenance verification (`gh attestation verify`), proxy flags, and shell completions.
 
 ---
 
 ## Quick Start
 
+### 1. Authenticate an Account
+
 ```sh
-# 1. Authenticate (Telegram Desktop tdata, SMS code, or QR)
+# Import an existing local Telegram Desktop session (read-only)
 tdl login -T desktop
-tdl login -T code
+
+# Or authenticate via QR code or SMS/Telegram code
 tdl login -T qr
+tdl login -T code
 
-# 2. List chats and export message history
+# Manage multiple isolated account namespaces with -n / --ns
+tdl -n work login -T qr
+tdl account ls
+```
+
+### 2. Inspect Chats & Export History
+
+```sh
+# List dialogs (table, --json, or --jsonl)
 tdl chat ls -o table
-tdl chat export -c @channel_or_id -T last -i 100 -o tdl-export.json
 
-# 3. Download media (with optional takeout, album expansion, or HTTP range serve)
-tdl dl -u https://t.me/channel/123 -d downloads --group
-tdl dl -f tdl-export.json --continue --skip-same
-tdl dl -u https://t.me/channel/123 --serve --port 8080
+# Export the last 200 messages (or filter by time/ID/expression)
+tdl chat export -c @telegram -T last -i 200 -o export.json
+```
 
-# 4. Upload or forward messages
-tdl up -p ./media_dir -c me --group
-tdl fwd --from tdl-export.json --to @target_chat --mode direct
+### 3. Download Media
 
-# 5. Launch fullscreen TUI or inspect system health
+```sh
+# Download from message links (with media-group expansion and resumable .part state)
+tdl dl -u https://t.me/telegram/458,https://t.me/telegram/459 -d ./downloads --group
+
+# Batch-download from an exported JSON file with expression filtering
+tdl dl -f export.json -d ./downloads --filter 'Media.Size < 500 * 1024 * 1024' --continue --skip-same
+
+# Stream media over a localhost Bearer-authenticated HTTP Range server (for mpv / VLC / ffmpeg)
+tdl dl -u https://t.me/telegram/459 --serve --port 8080
+```
+
+### 4. Upload & Forward
+
+```sh
+# Upload a directory as media albums to Saved Messages ("me")
+tdl up -p ./photos -c me --photo --group
+
+# Forward or clone messages (including protected-chat fallback when permitted)
+tdl fwd --from https://t.me/telegram/458 --to me --mode direct
+```
+
+### 5. Launch the Fullscreen TUI or Run Diagnostics
+
+```sh
 tdl tui
 tdl doctor --json
 ```
 
 ---
 
-## Documentation
+## Fullscreen TUI (`tdl tui`)
 
-| Document | Description |
-|---|---|
-| [Architecture](docs/architecture.md) | 9-member workspace DAG (`8` crates + `tdl-bench`), `MediaLanePool`, adaptive scheduler, SQLite WAL actor, `tdl-serve` |
-| [CLI Reference](docs/cli.md) | Every command, alias, flag, `TDL_*` env var, exit code, JSON/JSONL schema, inline progress |
-| [Fullscreen TUI](docs/tui.md) | All 6 views, keybindings/mouse, color modes, CJK/ZWJ/bidi handling, resize & raw-mode recovery |
-| [Compatibility](docs/compatibility.md) | Go `tdl` parity matrix, verified behavioral differences, `ext` deprecation posture |
-| [Migration Guide](docs/migration.md) | Migrating Go `bbolt`/`file`/`data.kv`/`.backup.tdl`, `TDL_STORAGE`, `serve`, and `ext` workflows |
-| [Security](docs/security.md) | `SecretStore` vault, `SafePath`, `tdl-serve` auth/allowlist, strict proxy TLS, self-update verification |
-| [Testing & Verification](docs/testing.md) | Rust unit/integration/PTY suites, E2E Tiers 1–5 (`375` collected: `371` offline + `4` live verified), platform matrix |
-| [Performance](docs/performance.md) | Rust-vs-Go parity (`S1`–`S13`, `F1`–`F4`), extended workload matrix, profiling, and optimizations |
-| [Roadmap](docs/roadmap.md) | Completed architecture, engine, CLI/TUI, testing, and live verification milestones |
-| [Protocol ADR 0001](docs/adr/0001-protocol-backend.md) | Formal selection of `grammers 0.12.0` (`MIT OR Apache-2.0`) and transport design |
-| [Protocol & Ecosystem Research](docs/research.md) | `core.telegram.org` invariants, backend audit, and 25-target SPDX license survey |
-| [Go Baseline Benchmarks](docs/baseline-benchmarks.md) | Reproducible Go baseline (`77cb441be6`) measurements and methodology |
+```text
+ 1:Transfers* │ 2:Queue │ 3:History │ 4:Chats │ 5:Network │ 6:Accounts          ns:default
+┌─ Transfers — Active (2) ─────────────────────────────────────────────────────────────────┐
+│ release_demo_4k.mp4                   50%  16/32    28.4 MiB/s ETA:02s    w:4/4          │
+│ dataset_shard_02.tar.zst              18%  36/200   41.2 MiB/s ETA:04s    w:4/4          │
+└──────────────────────────────────────────────────────────────────────────────────────────┘
+┌─ Selected Transfer ──────────────────────────────────────────────────────────────────────┐
+│ State: Running  │  8.0 MiB / 16.0 MiB  │  Dest: downloads/release_demo_4k.mp4            │
+│ [████████████████████████░░░░░░░░░░░░░░░░░░░░░░░░] 50%                                   │
+└──────────────────────────────────────────────────────────────────────────────────────────┘
+ j/k:move  p:pause  r:resume  x:cancel  /:filter  1-6/Tab:views  t:theme  ?:help  q:quit
+```
 
 ---
 
-## License & Attribution
+## Performance Snapshot
 
-Licensed under the [GNU Affero General Public License v3.0 (`AGPL-3.0-only`)](LICENSE).
-Upstream Go baseline (`iyear/tdl`, preserved on `master` at `77cb441be6c41b71335b236155e08cc9f453477a`) and third-party dependency attributions (`Lonami/grammers`, `ratatui`, etc.) are recorded in [`NOTICE`](NOTICE).
-Third-party dependency licenses and advisories are continuously checked via [`deny.toml`](deny.toml) and `cargo-audit`.
-Cross-platform builds and tests run across macOS, Linux, and Windows in CI ([`ci.yml`](.github/workflows/ci.yml), [`release.yml`](.github/workflows/release.yml)); live Telegram network suites are opt-in when authorized credentials are supplied.
+Measured on Apple M4 (`aarch64-apple-darwin`, `--release`) under isolated subprocesses with byte-exact SHA-256 verification (full methodology and 51-scenario tables in [docs/benchmarks.md](docs/benchmarks.md)):
+
+| Workload | `tdl-next` (Rust) | Legacy Go `tdl` | Improvement |
+|---|---:|---:|---|
+| Bare CLI startup (`hyperfine`) | **4.6 – 12.0 ms** (`8.9 MiB` RSS) | 19.7 – 34.6 ms (`24.9 MiB` RSS) | **2x–7x faster**, **-64% RSS** |
+| Small-file burst (`50 × 64 KiB` download) | **309.5 ms** (`13.9 MiB` RSS) | 5,057.7 ms (`23.7 MiB` RSS) | **16.3x faster**, **-41% RSS** |
+| `100 MiB + tail` multi-lane download | **89.0 ms** (`120.0 MiB` RSS) | 247.1 ms (`244.3 MiB` RSS) | **2.8x faster**, **-51% RSS** |
+| Persistence (`200` task/KV writes) | **26.2 ms** (SQLite WAL) | 1,636.1 ms (`bbolt`) | **62x faster**, **-60% RSS** |
+| Large-file `4 GiB` streaming download | **1,340 MiB/s** (`23.5 MiB` Peak RSS) | — | Bounded O(1) memory footprint |
+| Fullscreen TUI 100-task burst render | **0.147 ms / frame** (`0.37 ms` P95) | — | >100x faster than 60 FPS budget |
+
+---
+
+## Documentation
+
+| Guide | Topics Covered |
+|---|---|
+| **[Documentation Hub](docs/README.md)** | Reading paths and full documentation map |
+| **[Installation & Verification](docs/installation.md)** | Shell, PowerShell, npm, Cargo, Docker, provenance verification, completions |
+| **[Quickstart & Recipes](docs/quickstart.md)** | End-to-end download, upload, forward, HTTP streaming, and JSON/AI automation workflows |
+| **[CLI Reference](docs/cli.md)** | All commands, flags, `TDL_*` env vars, exit codes, JSON/JSONL schemas, inline progress |
+| **[Fullscreen TUI Guide](docs/tui.md)** | Views `1`–`6`, Vim/mouse controls, color modes, CJK/Unicode safety |
+| **[Filtering & Naming Templates](docs/filtering-and-templates.md)** | `expr` filter/router syntax (`-` introspection) and `text/template` filename functions |
+| **[Migrating from Go `tdl`](docs/migration.md)** | Importing `bbolt`/`data.kv`/`.backup.tdl`, `TDL_STORAGE`, `serve` auth, `ext` posture |
+| **[Compatibility Matrix](docs/compatibility.md)** | Parity guarantees, intentional security differences, and fixed legacy defects |
+| **[Architecture](docs/architecture.md)** | Crate DAG, `MediaLanePool`, adaptive scheduler, SQLite WAL actor, `tdl-serve` |
+| **[Security](docs/security.md)** | `SecretStore` vault, `SafePath`, strict proxy TLS, CDN `FileHash` verification |
+| **[Benchmarks](docs/benchmarks.md)** | Reproducible benchmark methodology, profiling notes, and full result tables |
+| **[Testing](docs/testing.md)** | Unit, property, crash-recovery, PTY, 371-test E2E, and opt-in live Telegram suites |
+| **[Releasing & Packaging](docs/releasing.md)** | SemVer pre-releases/releases, GitHub Actions, GHCR, and npm publishing |
+
+---
+
+## Migrating from `iyear/tdl` (Go)
+
+Already have `~/.tdl/data` (`bbolt`) or a `.backup.tdl` archive from Go `tdl`? `tdl-next` imports your existing namespaces and sessions automatically on first launch or explicitly via:
+
+```sh
+tdl migrate --storage type=bolt,path=~/.tdl/data --to sqlite --yes
+```
+
+For reference, the historical Go implementation (`77cb441b`) is archived untouched on the [`Go`](https://github.com/beautifulrem/tdl-next/tree/Go) branch. See [docs/migration.md](docs/migration.md) for details.
+
+---
+
+## Contributing & Security
+
+- Contributions are welcome! Please read [CONTRIBUTING.md](CONTRIBUTING.md) before opening a pull request.
+- For security vulnerabilities, please follow [SECURITY.md](SECURITY.md) rather than filing a public issue.
+
+## License
+
+Licensed under the [GNU Affero General Public License v3.0 (`AGPL-3.0-only`)](LICENSE). Third-party open-source attributions and upstream baseline notices are documented in [NOTICE](NOTICE).

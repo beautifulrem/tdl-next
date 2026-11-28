@@ -3,13 +3,13 @@
 - **Status:** Accepted (Verified offline via `crates/tdl-testkit` and live against Telegram production DCs)
 - **Date:** 2026-11-26
 - **Scope:** `tdl-protocol`, `tdl-testkit`
-- **Supersedes / Replaces:** Go `gotd/td v0.140.0` transport layer in `beautifulrem/tdl` (`77cb441be6`)
+- **Supersedes / Replaces:** Legacy Go `gotd/td v0.140.0` transport layer (`Go` archive branch @ `77cb441be6`)
 
 ---
 
 ## 1. Context
 
-TDL Next replaces the Go (`gotd/td`) MTProto stack with a pure-Rust, headless-first `tdl-protocol` crate licensed under `AGPL-3.0-only`. The protocol layer must satisfy Telegram's official specifications (`core.telegram.org/api/files`, `api/optimisation`, `api/datacenter`, `api/file-references`, `cdn`, `api/takeout`, `api/errors`) while fixing critical reliability and security defects audited in the Go baseline:
+`tdl-next` (`beautifulrem/tdl-next`) implements a pure-Rust, headless-first `tdl-protocol` crate licensed under `AGPL-3.0-only`. The protocol layer must satisfy Telegram's official specifications (`core.telegram.org/api/files`, `api/optimisation`, `api/datacenter`, `api/file-references`, `cdn`, `api/takeout`, `api/errors`) while resolving reliability and security defects present in the legacy Go implementation:
 
 1. **Single DC pool mixing RPC/updates and media** (`core/dcpool/dcpool.go`), ignoring `media_only` DCs.
 2. **Non-reentrant `Takeout()` self-deadlock** (`core/dcpool/dcpool.go:113-130`).

@@ -1,0 +1,39 @@
+# Changelog
+
+All notable changes to **tdl-next** are documented in this file.
+
+The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
+
+## [Unreleased]
+
+## [0.1.0-rc.1] - 2026-11-28
+
+### Added
+
+- **Pure-Rust Workspace Architecture**: Ground-up Rust Edition 2024 workspace (`tdl-core`, `tdl-protocol`, `tdl-storage`, `tdl-engine`, `tdl-serve`, `tdl-tui`, `tdl-cli`, `tdl-testkit`, `tdl-bench`) with `#![forbid(unsafe_code)]`.
+- **Multi-Connection MTProto Media Pool (`tdl-protocol`)**:
+  - Dedicated per-DC `MediaLanePool` TCP connections (`media_only` preferred, independent `session_id`s isolated from main RPC/update traffic).
+  - Live `PQInnerDataDc` (`dc = -|dc_id|`) DH handshake for foreign `media_only` DCs with automatic primary-DC fallback.
+  - Encrypted CDN support (`CdnClient`) with RSA key verification against `help.getCdnConfig`, AES-256-CTR decryption, mandatory SHA-256 `FileHash` verification, and master-DC fallback.
+  - `OriginRef`-driven `FILE_REFERENCE_EXPIRED` auto-refresh, `FILE_MIGRATE_X` handling, `invokeWithTakeout` session management, SNTP clock skew probing (`--ntp`), and `LoopbackSocksBridge` (`socks5://`, `socks5h://`, `http://`, `https://` with strict `rustls` verification).
+- **Crash-Safe SQLite WAL Persistence & Secret Vault (`tdl-storage`)**:
+  - Single-writer SQLite WAL actor + concurrent `WalReadPool` tracking 512 KiB chunk-level resume bitmaps (`ChunkBitmap`) and startup `.part` reconciliation.
+  - Zero-secret SQLite split backed by OS Keychain (`keyring`) or `0o600` `Argon2id`/`HKDF` + `ChaCha20Poly1305` encrypted vault (`vault.enc`).
+  - Clean-room `LegacyMigrator` supporting Go `bbolt` directories, `data.kv`, JSON `file` KV stores, `.backup.tdl`, and encrypted `.backup.tdl.enc` archives.
+- **Headless Adaptive Transfer Engine (`tdl-engine`)**:
+  - AIMD adaptive concurrency controller respecting `appConfig` queue limits and per-DC `FLOOD_WAIT` / `FLOOD_PREMIUM_WAIT` cooldowns.
+  - Complete `download` (`dl`), `upload` (`up`), `forward` (`fwd`), `chat` (`ls`, `export`, `users`), `login` (`desktop`, `code`, `qr`), `account`, `backup`, `recover`, `migrate`, `update`, and `doctor` services, including `me`/`self` Saved Messages peer resolution.
+- **Authenticated Localhost HTTP Range Server (`tdl-serve`)**:
+  - Loopback-bound (`127.0.0.1`) HTTP/1.1 range server with constant-time Bearer token authentication, strict `(dialog_id, message_id)` allowlist, RFC 9110 single/multipart `Range` + `If-Range`, and `Content-Disposition` sanitization.
+- **Modern CLI, Inline Progress & Fullscreen TUI (`tdl-cli`, `tdl-tui`)**:
+  - `clig.dev`-compliant CLI with `--json` / `--jsonl` output, deterministic exit codes (`0`–`6`, `130`, `143`), `NO_COLOR`, and `bash`/`zsh`/`fish`/`powershell`/`elvish` completions.
+  - Bounded `stderr` inline progress renderer and 6-view `ratatui` fullscreen TUI (`Transfers`, `Queue`, `History`, `Chats`, `Network`, `Accounts`) with CJK/ZWJ/bidi text safety and panic/signal raw-mode recovery.
+- **Multi-Channel Packaging**:
+  - Cross-platform GitHub Releases with SHA-256 `tdl_checksums.txt` and SLSA provenance attestations, non-root POSIX `sh` & PowerShell installers, multi-arch GHCR container images, and multi-platform npm `optionalDependencies` packages (`tdl-next`).
+
+### Changed (from Legacy Go `tdl`)
+
+- `dl --serve` binds `127.0.0.1` by default, requires `Authorization: Bearer <token>`, and restricts streaming to explicitly allowlisted messages.
+- Legacy unsigned binary extensions (`tdl ext install` / `upgrade` and arbitrary subcommand execution) are deprecated and blocked for security; `ext ls` and `ext remove` remain available for inspection and cleanup.
+- `TDL_STORAGE` uses flag-style spec syntax (`sqlite` or `type=bolt,path=...`) matching `--storage`.
+- `-s, --size` enforces a `512 KiB` (`524288`) download chunk ceiling.

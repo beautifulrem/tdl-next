@@ -1,6 +1,6 @@
-# Performance Engineering & Benchmark Results (`tdl` Rust vs Go Baseline)
+# Benchmarks & Performance Engineering
 
-This document records the reproducible benchmark methodology, before/after profiling and optimization engineering (`Measure -> Profile -> Identify Bottleneck -> Hypothesize -> Implement -> Benchmark -> Review`), normalized Go parity (`S1`–`S13`, `F1`–`F4`), extended workload coverage (`R5-1`–`R5-7`), and remaining tradeoffs on branch `next`.
+This document records the reproducible benchmark methodology, before/after profiling and optimization engineering (`Measure -> Profile -> Identify Bottleneck -> Hypothesize -> Implement -> Benchmark -> Review`), historical Go parity (`S1`–`S13`, `F1`–`F4` against the archived `Go` branch @ `77cb441be6`), and extended workload coverage (`R5-1`–`R5-7`) on branch `main`.
 
 ---
 
@@ -11,9 +11,9 @@ This document records the reproducible benchmark methodology, before/after profi
 | Hardware | Apple M4 (10 cores), 24.0 GiB unified memory |
 | OS | macOS 26.2 (Darwin `27.2.1` arm64, Build `26B131`) |
 | Rust Toolchain | `rustc 1.96.0 (ac68faa20 2026-05-25)` (`--release`) |
-| Go Toolchain | `go version go1.27.1 darwin/arm64` |
-| Benchmark Branch | `next` |
-| Harness | `/Volumes/Remi/tdl/benches/rust_baseline/` (`tdl-bench` + `run_benchmarks.py` + `run_benchmarks.sh`) |
+| Historical Go Baseline | `go version go1.27.1 darwin/arm64` (`Go` branch @ `77cb441be6`) |
+| Benchmark Branch | `main` |
+| Harness | `benches/rust_baseline/` (`tdl-bench` + `run_benchmarks.py` + `run_benchmarks.sh`) |
 
 ### Methodology Notes
 1. **Isolated Subprocesses & OS Accounting**: Every benchmark run executes as a fresh subprocess under `/usr/bin/time -l` with isolated temporary `HOME` and `TMPDIR` (RAII-cleaned on exit), capturing wall-clock time (`median`, `p95`, `stddev`), `CPU/op`, `CPU/GiB`, `instructions retired`, `cycles elapsed`, physical memory footprint (`footprint_mib`), and `Peak RSS (MiB)`.
@@ -27,15 +27,13 @@ This document records the reproducible benchmark methodology, before/after profi
 # 1. Build release binaries & verify byte-exact SHA-256 / 206 / SQLite / expr sanity
 cargo build --release --bin tdl --bin tdl-bench
 ./target/release/tdl-bench --sanity
-go test -v ./benches/go_baseline -run TestBenchSanity
 
-# 2. Full normalized Go vs Rust parity + R5 extended suite (outputs JSON + Markdown)
+# 2. Run full standalone Rust benchmark suite (outputs JSON + Markdown)
 ./benches/rust_baseline/run_benchmarks.sh --skip-build \
   --json-out ./tdl_bench_results.json \
   --md-out ./tdl_bench_summary.md
 
-# 3. Live Telegram network tier (requires authorized live test session credentials)
-# Status: Not Run / Blocked (no live Telegram credentials)
+# 3. Optional live Telegram network PoC (requires authorized live test credentials)
 cargo test -p tdl-protocol --test live_poc -- --ignored --nocapture
 ```
 

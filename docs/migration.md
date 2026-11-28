@@ -1,121 +1,91 @@
-# Migration Guide: Upgrading from Go `tdl` to TDL Next
+# Migrating from Go `tdl` (`iyear/tdl`)
 
-This guide covers migrating existing sessions, KV storage, backups, scripts, and workflows from Go `tdl` (`iyear/tdl` / `beautifulrem/tdl` `77cb441be6`) to **TDL Next**.
+This guide walks through upgrading existing sessions, KV stores, backups, and automation scripts from legacy Go `tdl` to **tdl-next**.
+
+> The historical Go implementation (`77cb441be6`) is preserved untouched on the [`Go`](https://github.com/beautifulrem/tdl-next/tree/Go) branch for archival reference.
 
 ---
 
-## 1. Migrating Local Sessions & Storage (`bbolt`, `file`, `data.kv`)
+## 1. Importing Existing Sessions (`bbolt`, `file`, `data.kv`)
 
-Go `tdl` stored session auth keys and state in `bbolt` (`~/.tdl/data/`), JSON `file` KV stores, or legacy `data.kv` files (`0644`/`0777`). TDL Next replaces those with **SQLite WAL** (non-secret metadata + task bitmaps) and **`SecretStore`** (OS keychain or `0o600` `ChaCha20Poly1305` `vault.enc`).
+Go `tdl` stored session keys in unencrypted `bbolt` databases (`~/.tdl/data/`), JSON files, or legacy `data.kv` files (`0644`). `tdl-next` separates non-secret metadata into **SQLite WAL** and stores authentication keys in **OS Keychain** (or a `0o600` `ChaCha20Poly1305` `vault.enc`).
 
-### Option A: Automatic Startup Import
-On startup, when TDL Next opens an empty SQLite workspace (`$TDL_DATA_DIR`, default `~/.tdl`), `EngineHandle::auto_import_legacy_on_startup()` automatically detects and imports compatible legacy Go sources in that directory into SQLite + `SecretStore`.
+### Automatic First-Run Import
 
-### Option B: Explicit Migration (`tdl migrate`)
-To migrate explicitly and inspect or confirm namespaces:
+When `tdl-next` starts against an empty SQLite workspace (`$TDL_DATA_DIR`, default `~/.tdl`) that already contains `~/.tdl/data/` or `~/.tdl/data.kv`, it automatically imports your legacy namespaces without modifying the original Go files.
+
+### Explicit Migration (`tdl migrate`)
 
 ```sh
-# Interactive confirmation
+# Interactive migration from default ~/.tdl/data
 tdl migrate
 
-# Non-interactive migration from a specific Bolt/File store
+# Non-interactive migration from a custom Bolt or File KV path
 tdl --storage type=bolt,path=~/.tdl/data migrate --to sqlite --yes
 
-# JSON report for automation
+# Emit a structured JSON migration report
 tdl migrate --yes --json
 ```
 
-Notes:
-- `--to` only accepts `sqlite` in TDL Next (`tdl migrate --to bolt` is rejected with exit code `2`).
-- If `SecretStore` rolls back or SQLite fails mid-import, migration aborts atomically without partial secret corruption.
-
 ---
 
-## 2. Backups & Recovery (`tdl backup` / `tdl recover`)
+## 2. Restoring & Encrypting Backups (`.backup.tdl`)
 
-TDL Next reads both legacy Go `.backup.tdl` (zstd-compressed) archives and TDL Next encrypted `.backup.tdl.enc` archives:
+`tdl-next` reads legacy Go `.backup.tdl` (zstd) archives directly and adds authenticated encryption (`Argon2id` + `ChaCha20Poly1305` `.backup.tdl.enc`):
 
 ```sh
-# Restore an existing Go .backup.tdl archive into SQLite + SecretStore
-tdl recover -f 2026-11-26.backup.tdl
+# Import a Go .backup.tdl file into SQLite + SecretStore
+tdl recover -f 2026-backup.tdl
 
-# Create a new encrypted backup in TDL Next
-tdl backup --encrypt -d my-namespaces.backup.tdl.enc
-# Or non-interactively:
-tdl backup --passphrase "$BACKUP_PASSPHRASE" -d my-namespaces.backup.tdl.enc
+# Create an encrypted backup in tdl-next
+tdl backup --encrypt -d accounts.backup.tdl.enc
 
-# Restore an encrypted backup
-tdl recover -f my-namespaces.backup.tdl.enc --passphrase "$BACKUP_PASSPHRASE"
+# Non-interactive encrypted backup / restore
+tdl backup --passphrase "$BACKUP_PASS" -d accounts.backup.tdl.enc
+tdl recover -f accounts.backup.tdl.enc --passphrase "$BACKUP_PASS"
 ```
 
-Security caps: `tdl recover` caps uncompressed zstd output at `64 MiB` (`MAX_BACKUP_UNCOMPRESSED_BYTES`) to prevent decompression bombs.
+---
+
+## 3. Environment Variable & Flag Updates
+
+| Item | Legacy Go `tdl` | `tdl-next` |
+|---|---|---|
+| `TDL_STORAGE` | JSON (`{"type":"bolt","path":"..."}`) | Flag syntax (`sqlite` or `type=bolt,path=...`, matching `--storage`) |
+| `-s, --size` (`TDL_SIZE`) | Up to `1048576` (`1 MiB`) | Default & max `524288` (`512 KiB`) for downloads |
+| `login -T code` | `--code` or `-T code` | `-T code` (`--code` still accepted as a hidden alias) |
+| Shell completions | Hidden flags | `tdl completion bash\|zsh\|fish\|powershell\|elvish` |
 
 ---
 
-## 3. Environment Variables & Flag Changes
+## 4. Updating `dl --serve` Integrations
 
-### `TDL_STORAGE` Syntax
-- **Go `tdl`**: `export TDL_STORAGE='{"type":"bolt","path":"/path/to/data"}'`
-- **TDL Next**: Use Go-flag-style spec strings:
-  ```sh
-  export TDL_STORAGE='sqlite'
-  # Or when pointing migrate at a legacy source:
-  export TDL_STORAGE='type=bolt,path=/path/to/data'
-  ```
+`tdl dl --serve` now enforces **localhost binding (`127.0.0.1`)**, **Bearer token authentication**, and an **explicit `(dialog_id, message_id)` allowlist**:
 
-### `-s` / `--size` (`TDL_SIZE`)
-- Keep `--size 524288` (`512 KiB`, the default) or smaller 4 KiB-aligned divisors of `1 MiB` (`4096`..`524288`).
-- Download scripts passing `--size 1048576` (`1 MiB`) must lower `--size` to `524288` (see [Compatibility](compatibility.md#23--s----size-download-chunk-ceiling-512-kib)).
+```sh
+# Start server in JSON mode to capture { url, token, allowlist_count }
+tdl dl -u https://t.me/telegram/459 --serve --port 8080 --json
 
-### `login -T code`
-- `--code` still works as a hidden alias, but scripts should migrate to `tdl login -T code`.
-
-### Shell Completions
-- **Go `tdl`**: hidden completion / `gen doc` commands.
-- **TDL Next**: `tdl completion bash|zsh|fish|powershell|elvish > ...`.
+# Pass the Bearer header from curl, mpv, or ffmpeg
+curl -H "Authorization: Bearer <TOKEN>" http://127.0.0.1:8080/1005640892/459 -o video.mp4
+```
 
 ---
 
-## 4. Adapting `dl --serve` Consumers
+## 5. Replacing Legacy Unsigned Extensions (`ext`)
 
-Because `tdl dl --serve --port 8080` now enforces localhost binding and Bearer auth:
-1. Read the token emitted on `stdout`:
-   - Human mode prints:
-     ```text
-     Serving on http://127.0.0.1:8080
-     Authorization: Bearer <token>
-     ```
-   - Automation mode (`--json` / `--jsonl`) emits a single JSON line:
-     ```json
-     {"url":"http://127.0.0.1:8080","token":"<token>","allowlist_count":1}
-     ```
-2. Pass `-H "Authorization: Bearer <token>"` from `curl`, `mpv`, `ffmpeg`, or local media players.
-3. Only files explicitly listed in `-u` / `-f` when starting `--serve` are accessible (IDOR queries to other dialog/message IDs are rejected).
+Legacy Go `tdl` extensions downloaded unsigned binaries and dumped raw session material to `/tmp`. In `tdl-next`, unsigned extension installation and execution are blocked:
+
+- Inspect or remove leftover extension directories with `tdl ext ls` and `tdl ext remove <name>`.
+- Replace extension workflows with native `--json` / `--jsonl` pipelines (`tdl chat ls --json`, `tdl chat export`, `tdl dl --jsonl`), `tdl doctor --json`, or `tdl tui`.
 
 ---
 
-## 5. Replacing Legacy Go Extensions (`ext`, `F25`)
+## 6. Headless Servers & Containers
 
-Unsigned third-party binary extensions (`~/.tdl/extensions/*`) and `/tmp` raw-session sharing are **disabled** in TDL Next:
+On Linux servers or containers without a D-Bus Secret Service, `tdl-next` automatically falls back to `$TDL_DATA_DIR/vault.enc` (`0o600` inside a `0o700` directory). To protect the vault with a passphrase-derived `Argon2id` key instead of a local `vault.key` file, set:
 
-1. **Inspect existing extensions**:
-   ```sh
-   tdl ext ls
-   ```
-2. **Clean up unused legacy extension directories**:
-   ```sh
-   tdl ext remove --dry-run <name>
-   tdl ext remove <name>
-   ```
-3. **Replace extension scripts with native TDL Next primitives**:
-   - Use `tdl chat ls --json`, `tdl chat export --with-content -o out.json`, `tdl dl --jsonl`, `tdl up --jsonl`, and `tdl fwd --jsonl` piped to `jq`, Python, or shell scripts.
-   - Use `tdl tui` for interactive browsing, queue control, and diagnostics.
-   - Use `tdl doctor --json` for environment and connectivity checks.
-
----
-
-## 6. Headless Linux / Container Credential Storage
-
-If running in Docker, CI, or SSH without a D-Bus Secret Service:
-- TDL Next automatically detects unavailable OS keyrings and falls back to `$TDL_DATA_DIR/vault.enc` (`0o600` file inside `0o700` directory).
-- You can also force vault mode explicitly with `TDL_DISABLE_KEYRING=1` and optionally supply `TDL_VAULT_PASSPHRASE=<secret>` so vault keys are derived with `Argon2id` rather than stored in `vault.key`.
+```sh
+export TDL_DISABLE_KEYRING=1
+export TDL_VAULT_PASSPHRASE="your-strong-passphrase"
+```
