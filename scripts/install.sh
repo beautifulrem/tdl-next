@@ -1,80 +1,199 @@
-#!/usr/bin/env bash
+#!/usr/bin/env sh
+set -eu
 
-OWNER="iyear"
+OWNER="beautifulrem"
 REPO="tdl"
-LOCATION="/usr/local/bin"
+CHECKSUM_FILE="tdl_checksums.txt"
+DEFAULT_PROXY="https://mirror.ghproxy.com/"
+DOWNLOAD_BASE_URL="${TDL_DOWNLOAD_BASE_URL:-https://github.com}"
+API_BASE_URL="${TDL_API_BASE_URL:-https://api.github.com}"
+PROXY="${TDL_GITHUB_PROXY:-}"
+VERSION=""
+CUSTOM_DIR="${TDL_INSTALL_DIR:-}"
+
+if [ -t 1 ] && [ -z "${NO_COLOR:-}" ] && [ "${TERM:-}" != "dumb" ]; then
+    C_GREEN='\033[32m'
+    C_RED='\033[31m'
+    C_BLUE='\033[34m'
+    C_YELLOW='\033[33m'
+    C_RESET='\033[0m'
+else
+    C_GREEN=''
+    C_RED=''
+    C_BLUE=''
+    C_YELLOW=''
+    C_RESET=''
+fi
 
 echo_green() {
-    echo -e "\033[32m$1\033[0m"
+    printf '%b%s%b\n' "$C_GREEN" "$1" "$C_RESET"
 }
+
 echo_red() {
-    echo -e "\033[31m$1\033[0m"
+    printf '%b%s%b\n' "$C_RED" "$1" "$C_RESET" >&2
 }
+
 echo_blue() {
-    echo -e "\033[34m$1\033[0m"
+    printf '%b%s%b\n' "$C_BLUE" "$1" "$C_RESET"
 }
 
-# Check if script is run as root
-if [[ $EUID -ne 0 ]]; then
-   echo_red "This script must be run as root"
-   exit 1
-fi
-
-# Detect available downloader: prefer wget, fall back to curl
-if command -v wget >/dev/null 2>&1; then
-    DOWNLOADER="wget"
-elif command -v curl >/dev/null 2>&1; then
-    DOWNLOADER="curl"
-else
-    echo_red "Neither 'wget' nor 'curl' is installed."
-    echo_red "Please install one of them and run this script again."
-    exit 1
-fi
-echo_blue "Using downloader: $DOWNLOADER"
-
-# fetch URL contents to stdout, quietly (used for API calls)
-fetch() {
-    case $DOWNLOADER in
-        wget) wget -qO - "$1" ;;
-        curl) curl -fsSL "$1" ;;
-    esac
+echo_yellow() {
+    printf '%b%s%b\n' "$C_YELLOW" "$1" "$C_RESET"
 }
 
-# download URL to stdout, with a progress indicator (used for the release tarball)
-download() {
-    case $DOWNLOADER in
-        wget) wget -q --show-progress -O - "$1" ;;
-        curl) curl -fL --progress-bar "$1" ;;
-    esac
+usage() {
+    cat <<'EOF'
+Install tdl (TDL Next) from verified GitHub Releases (beautifulrem/tdl).
+
+Usage:
+  install.sh [--version <TAG>] [--dir <PATH>] [--proxy [URL]] [--help]
+
+Options:
+  --version <TAG>   Install a specific release tag (default: latest release)
+  --dir <PATH>      Target installation directory (default: /usr/local/bin if writable/root,
+                    otherwise $XDG_BIN_HOME or $HOME/.local/bin)
+  --proxy [URL]     Prefix GitHub URLs with a proxy URL (default: https://mirror.ghproxy.com/)
+  -h, --help        Show this help message
+
+Environment:
+  TDL_INSTALL_DIR        Default target installation directory
+  TDL_GITHUB_PROXY       Default GitHub proxy prefix URL
+  TDL_DOWNLOAD_BASE_URL  Override download base URL (default: https://github.com)
+  TDL_API_BASE_URL       Override GitHub API base URL (default: https://api.github.com)
+EOF
 }
 
-PROXY=""
-VERSION=""
-
-# flags: --proxy --version
-while [[ $# -gt 0 ]]; do
-    key="$1"
-    case $key in
+while [ $# -gt 0 ]; do
+    case "$1" in
         --proxy)
-            PROXY="https://mirror.ghproxy.com/"
-            echo_blue "Using GitHub proxy: $PROXY"
-            shift
+            if [ $# -ge 2 ]; then
+                case "$2" in
+                    --*|-h)
+                        PROXY="$DEFAULT_PROXY"
+                        shift
+                        ;;
+                    *)
+                        PROXY="$2"
+                        shift 2
+                        ;;
+                esac
+            else
+                PROXY="$DEFAULT_PROXY"
+                shift
+            fi
             ;;
         --version)
+            if [ $# -lt 2 ] || [ -z "$2" ]; then
+                echo_red "Missing value for --version"
+                exit 1
+            fi
             VERSION="$2"
-            shift
-            shift
+            shift 2
+            ;;
+        --dir)
+            if [ $# -lt 2 ] || [ -z "$2" ]; then
+                echo_red "Missing value for --dir"
+                exit 1
+            fi
+            CUSTOM_DIR="$2"
+            shift 2
+            ;;
+        -h|--help)
+            usage
+            exit 0
             ;;
         *)
-            echo "Unknown flag: $key"
+            echo_red "Unknown flag: $1"
+            usage >&2
             exit 1
             ;;
     esac
 done
 
+if [ -n "$PROXY" ]; then
+    case "$PROXY" in
+        */) ;;
+        *) PROXY="${PROXY}/" ;;
+    esac
+    echo_blue "Using GitHub proxy: $PROXY"
+fi
 
-# Set OS based on system
-case $(uname -s) in
+# Detect available downloader: prefer curl, fall back to wget
+if command -v curl >/dev/null 2>&1; then
+    DOWNLOADER="curl"
+elif command -v wget >/dev/null 2>&1; then
+    DOWNLOADER="wget"
+else
+    echo_red "Neither 'curl' nor 'wget' is installed."
+    echo_red "Please install one of them and run this script again."
+    exit 1
+fi
+echo_blue "Using downloader: $DOWNLOADER"
+
+# Detect SHA-256 verification tool (fail closed if none present)
+if command -v sha256sum >/dev/null 2>&1; then
+    SHA256_TOOL="sha256sum"
+elif command -v shasum >/dev/null 2>&1; then
+    SHA256_TOOL="shasum"
+elif command -v openssl >/dev/null 2>&1; then
+    SHA256_TOOL="openssl"
+else
+    echo_red "No SHA-256 verification tool found ('sha256sum', 'shasum', or 'openssl')."
+    exit 1
+fi
+
+fetch_stdout() {
+    case "$DOWNLOADER" in
+        curl) curl -fsSL "$1" ;;
+        wget) wget -qO - "$1" ;;
+    esac
+}
+
+download_file() {
+    case "$DOWNLOADER" in
+        curl) curl -fsSL -o "$2" "$1" ;;
+        wget) wget -q -O "$2" "$1" ;;
+    esac
+}
+
+compute_sha256() {
+    case "$SHA256_TOOL" in
+        sha256sum)
+            sha256sum "$1" | awk '{print tolower($1)}'
+            ;;
+        shasum)
+            shasum -a 256 "$1" | awk '{print tolower($1)}'
+            ;;
+        openssl)
+            openssl dgst -sha256 "$1" | awk '{print tolower($NF)}'
+            ;;
+    esac
+}
+
+# Resolve target directory without forcing root
+if [ -n "$CUSTOM_DIR" ]; then
+    LOCATION="$CUSTOM_DIR"
+elif [ "$(id -u)" -eq 0 ] || { [ -d /usr/local/bin ] && [ -w /usr/local/bin ]; }; then
+    LOCATION="/usr/local/bin"
+elif [ -n "${XDG_BIN_HOME:-}" ]; then
+    LOCATION="$XDG_BIN_HOME"
+elif [ -n "${HOME:-}" ]; then
+    LOCATION="${HOME}/.local/bin"
+else
+    echo_red "Neither HOME nor XDG_BIN_HOME is set, and /usr/local/bin is not writable."
+    echo_red "Specify a user-writable target directory with '--dir <PATH>' or set TDL_INSTALL_DIR."
+    exit 1
+fi
+
+if ! mkdir -p "$LOCATION" 2>/dev/null || [ ! -w "$LOCATION" ]; then
+    echo_red "Target directory '$LOCATION' is not writable."
+    echo_red "Specify a user-writable directory with '--dir <PATH>' or re-run with elevated privileges."
+    exit 1
+fi
+
+# Map OS matching crates/tdl-engine/src/services/update.rs
+RAW_OS=$(uname -s)
+case "$RAW_OS" in
     Linux)
         OS="Linux"
         ;;
@@ -82,51 +201,128 @@ case $(uname -s) in
         OS="MacOS"
         ;;
     *)
-        echo "Unsupported OS: $OS"
+        echo_red "Unsupported OS: $RAW_OS"
         exit 1
         ;;
 esac
 
-# Set download ARCH based on system architecture
-case $(uname -m) in
-    x86_64)
+# Map architecture matching crates/tdl-engine/src/services/update.rs
+RAW_ARCH=$(uname -m)
+case "$RAW_ARCH" in
+    x86_64|amd64)
         ARCH="64bit"
-        ;;
-    i686)
-        ARCH="32bit"
-        ;;
-    armv5*)
-        ARCH="armv5"
-        ;;
-    armv6*)
-        ARCH="armv6"
-        ;;
-    armv7*)
-        ARCH="armv7"
         ;;
     arm64|aarch64*)
         ARCH="arm64"
         ;;
+    i686|i386)
+        ARCH="32bit"
+        ;;
+    riscv64)
+        ARCH="riscv64"
+        ;;
+    loongarch64)
+        ARCH="loong64"
+        ;;
     *)
-        echo "Unsupported architecture: $ARCH"
+        echo_red "Unsupported architecture: $RAW_ARCH"
         exit 1
         ;;
 esac
 
-# get latest version
+DOWNLOAD_BASE_URL="${DOWNLOAD_BASE_URL%/}"
+API_BASE_URL="${API_BASE_URL%/}"
+
 if [ -z "$VERSION" ]; then
-    VERSION=$(fetch "https://api.github.com/repos/$OWNER/$REPO/releases/latest" | grep '"tag_name":' | sed -E 's/.*"([^"]+)".*/\1/')
+    LATEST_URL="${API_BASE_URL}/repos/${OWNER}/${REPO}/releases/latest"
+    VERSION=$(fetch_stdout "$LATEST_URL" | sed -n 's/.*"tag_name":[[:space:]]*"\([^"]*\)".*/\1/p' | head -n 1)
+fi
+
+if [ -z "$VERSION" ]; then
+    echo_red "Failed to resolve target release version from ${OWNER}/${REPO}."
+    exit 1
 fi
 echo_blue "Target version: $VERSION"
 
-# build download URL
-URL=${PROXY}https://github.com/$OWNER/$REPO/releases/download/$VERSION/${REPO}_${OS}_$ARCH.tar.gz
-echo_blue "Downloading $REPO from $URL"
+ARCHIVE_NAME="${REPO}_${OS}_${ARCH}.tar.gz"
+ARCHIVE_URL="${PROXY}${DOWNLOAD_BASE_URL}/${OWNER}/${REPO}/releases/download/${VERSION}/${ARCHIVE_NAME}"
+CHECKSUM_URL="${PROXY}${DOWNLOAD_BASE_URL}/${OWNER}/${REPO}/releases/download/${VERSION}/${CHECKSUM_FILE}"
 
-# download and extract
-download "$URL" | tar -xz && \
-  mv $REPO $LOCATION/$REPO && \
-  chmod +x $LOCATION/$REPO && \
-  echo_green "$REPO installed successfully! Location: $LOCATION/$REPO" && \
-  echo_green "Run '$REPO' to get started" && \
-  echo_green "To get started with tdl, please visit https://docs.iyear.me/tdl"
+TMP_DIR=$(mktemp -d)
+cleanup() {
+    rm -rf "$TMP_DIR"
+}
+trap cleanup EXIT
+trap 'cleanup; exit 130' INT
+trap 'cleanup; exit 143' TERM
+
+CHECKSUM_PATH="${TMP_DIR}/${CHECKSUM_FILE}"
+ARCHIVE_PATH="${TMP_DIR}/${ARCHIVE_NAME}"
+EXTRACT_DIR="${TMP_DIR}/extract"
+
+echo_blue "Downloading ${CHECKSUM_FILE} from ${CHECKSUM_URL}"
+if ! download_file "$CHECKSUM_URL" "$CHECKSUM_PATH" || [ ! -s "$CHECKSUM_PATH" ]; then
+    echo_red "Failed to download ${CHECKSUM_FILE} from ${CHECKSUM_URL}"
+    exit 1
+fi
+
+EXPECTED_SHA256=$(awk -v target="$ARCHIVE_NAME" '
+    { sub(/\r$/, "", $0) }
+    /^[[:space:]]*#/ || /^[[:space:]]*$/ { next }
+    {
+        digest = tolower($1)
+        fname = $2
+        sub(/\r$/, "", fname)
+        sub(/^\*/, "", fname)
+        sub(/^\.\//, "", fname)
+        if (fname == target && digest ~ /^[0-9a-f]{64}$/) {
+            print digest
+            exit
+        }
+    }
+' "$CHECKSUM_PATH")
+
+if [ -z "$EXPECTED_SHA256" ]; then
+    echo_red "Checksum entry for '${ARCHIVE_NAME}' missing or invalid in ${CHECKSUM_FILE}."
+    exit 1
+fi
+
+echo_blue "Downloading ${ARCHIVE_NAME} from ${ARCHIVE_URL}"
+if ! download_file "$ARCHIVE_URL" "$ARCHIVE_PATH" || [ ! -s "$ARCHIVE_PATH" ]; then
+    echo_red "Failed to download ${ARCHIVE_NAME} from ${ARCHIVE_URL}"
+    exit 1
+fi
+
+ACTUAL_SHA256=$(compute_sha256 "$ARCHIVE_PATH")
+if [ -z "$ACTUAL_SHA256" ] || [ "$ACTUAL_SHA256" != "$EXPECTED_SHA256" ]; then
+    echo_red "SHA-256 verification failed for ${ARCHIVE_NAME}!"
+    echo_red "  expected: ${EXPECTED_SHA256}"
+    echo_red "  actual:   ${ACTUAL_SHA256:-<empty>}"
+    exit 1
+fi
+echo_green "SHA-256 verified (${ACTUAL_SHA256})"
+
+mkdir -p "$EXTRACT_DIR"
+tar -xzf "$ARCHIVE_PATH" -C "$EXTRACT_DIR"
+
+EXTRACTED_BIN="${EXTRACT_DIR}/${REPO}"
+if [ ! -f "$EXTRACTED_BIN" ] || [ -L "$EXTRACTED_BIN" ]; then
+    echo_red "Expected binary '${REPO}' not found as regular file at archive root."
+    exit 1
+fi
+
+STAGE_DEST="${LOCATION}/.${REPO}.install.$$"
+cp "$EXTRACTED_BIN" "$STAGE_DEST"
+chmod 0755 "$STAGE_DEST"
+mv -f "$STAGE_DEST" "${LOCATION}/${REPO}"
+
+echo_green "${REPO} installed successfully! Location: ${LOCATION}/${REPO}"
+case ":${PATH}:" in
+    *":${LOCATION}:"*) ;;
+    *)
+        echo_yellow "Note: '${LOCATION}' is not in your PATH. Add it with:"
+        echo_yellow "  export PATH=\"${LOCATION}:\$PATH\""
+        ;;
+esac
+echo_green "Run '${REPO} --help' to get started"
+echo_green "Documentation: https://github.com/beautifulrem/tdl"

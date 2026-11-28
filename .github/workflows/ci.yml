@@ -1,0 +1,228 @@
+name: ci
+
+on:
+  push:
+    branches:
+      - next
+      - master
+  pull_request:
+    branches:
+      - next
+      - master
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  detect:
+    name: Detect Workspace Stacks
+    runs-on: ubuntu-24.04
+    outputs:
+      has_rust: ${{ steps.check.outputs.has_rust }}
+      has_go: ${{ steps.check.outputs.has_go }}
+      has_e2e: ${{ steps.check.outputs.has_e2e }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Check project manifests
+        id: check
+        run: |
+          {
+            echo "has_rust=$([ -f Cargo.toml ] && echo true || echo false)"
+            echo "has_go=$([ -f go.mod ] && echo true || echo false)"
+            echo "has_e2e=$([ -f Cargo.toml ] && [ -x tests/e2e/run_e2e.sh ] && echo true || echo false)"
+          } >> "$GITHUB_OUTPUT"
+
+  lint-and-policy:
+    name: Lint & Supply-Chain Policy
+    runs-on: ubuntu-24.04
+    needs: [detect]
+    if: needs.detect.outputs.has_rust == 'true'
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+
+      - name: Rust cache
+        uses: Swatinem/rust-cache@v2
+
+      - name: Check formatting
+        run: cargo fmt --all -- --check
+
+      - name: Run clippy
+        run: cargo clippy --workspace --all-targets -- -D warnings
+
+      - name: Check licenses and advisories (cargo-deny)
+        uses: EmbarkStudios/cargo-deny-action@v2
+
+      - name: Check RustSec advisories (cargo-audit)
+        uses: rustsec/audit-check@v2
+        with:
+          token: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Validate install scripts (POSIX sh, bash, shellcheck, PowerShell AST)
+        run: |
+          bash -n scripts/install.sh
+          sh -n scripts/install.sh
+          shellcheck scripts/install.sh
+          pwsh -NoProfile -Command - <<'PS1'
+          $e = $null
+          [System.Management.Automation.Language.Parser]::ParseFile("scripts/install.ps1", [ref]$null, [ref]$e) > $null
+          if ($e.Count -gt 0) {
+              $e
+              exit 1
+          }
+          PS1
+
+      - name: Setup Go for actionlint
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: false
+
+      - name: Validate GitHub Actions workflows (actionlint)
+        run: |
+          go install github.com/rhysd/actionlint/cmd/actionlint@v1.7.12
+          "$(go env GOPATH)/bin/actionlint" .github/workflows/ci.yml .github/workflows/release.yml .github/workflows/docker.yml .github/workflows/docs.yml
+
+  rust-test:
+    name: Rust Test (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    needs: [detect]
+    if: needs.detect.outputs.has_rust == 'true'
+    strategy:
+      fail-fast: false
+      matrix:
+        os:
+          - ubuntu-24.04
+          - macos-latest
+          - windows-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Rust cache
+        uses: Swatinem/rust-cache@v2
+
+      - name: Run workspace tests
+        run: cargo test --workspace --locked
+
+  cross-check:
+    name: Cross-Check (${{ matrix.target }})
+    runs-on: ${{ matrix.os }}
+    needs: [detect]
+    if: needs.detect.outputs.has_rust == 'true'
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: macos-latest
+            target: aarch64-apple-darwin
+            cross_gcc: false
+          - os: macos-latest
+            target: x86_64-apple-darwin
+            cross_gcc: false
+          - os: ubuntu-24.04
+            target: x86_64-unknown-linux-gnu
+            cross_gcc: false
+          - os: ubuntu-24.04
+            target: aarch64-unknown-linux-gnu
+            cross_gcc: true
+          - os: windows-latest
+            target: x86_64-pc-windows-msvc
+            cross_gcc: false
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+
+      - name: Rust cache
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: cross-${{ matrix.target }}
+
+      - name: Install aarch64 Linux cross-compiler
+        if: matrix.cross_gcc
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y gcc-aarch64-linux-gnu
+
+      - name: Check workspace for target
+        env:
+          CC_aarch64_unknown_linux_gnu: aarch64-linux-gnu-gcc
+          CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER: aarch64-linux-gnu-gcc
+        run: cargo check --workspace --all-targets --locked --target "${{ matrix.target }}"
+
+  go-baseline:
+    name: Go Baseline Preservation
+    runs-on: ubuntu-24.04
+    needs: [detect]
+    if: needs.detect.outputs.has_go == 'true'
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Go
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+
+      - name: Build Go baseline
+        run: go build -o /dev/null .
+
+      - name: Run Go unit and regression tests
+        run: go list ./... | grep -v '/test' | xargs go test -v
+
+  e2e-offline:
+    name: E2E Offline Suite
+    runs-on: ubuntu-24.04
+    needs: [detect, lint-and-policy]
+    if: needs.detect.outputs.has_e2e == 'true'
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Rust cache
+        uses: Swatinem/rust-cache@v2
+
+      - name: Setup uv and Python 3.13
+        uses: astral-sh/setup-uv@v5
+        with:
+          python-version: "3.13"
+
+      - name: Setup Go (for Go parity fixtures)
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+
+      - name: Build tdl binary
+        run: cargo build --locked --bin tdl
+
+      - name: Run E2E harness selftests
+        run: ./tests/e2e/run_e2e.sh -m selftest -v
+
+      - name: Run E2E offline product suite (Tiers 1-5)
+        env:
+          TDL_BIN: ${{ github.workspace }}/target/debug/tdl
+        run: ./tests/e2e/run_e2e.sh -m "not live_telegram and not selftest" -v

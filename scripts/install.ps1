@@ -1,94 +1,200 @@
 param(
-    [String]$Version,
-    [Boolean]$Proxy = $False
+    [String]$Version = "",
+    [Boolean]$Proxy = $False,
+    [String]$InstallDir = "",
+    [String]$ProxyUrl = ""
 )
-
-
-$Owner = "iyear"
-$Repo = "tdl"
-$Location = "$Env:SystemDrive\tdl"
 
 $ErrorActionPreference = "Stop"
 
-# check if run as admin
-if (-not ([Security.Principal.WindowsPrincipal] [Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltInRole]"Administrator"))
-{
-    Write-Host "Please run this script as Administrator" -ForegroundColor Red
+# Enable TLS 1.2 for Windows PowerShell 5.1 (desktop CLR)
+if ($PSVersionTable.PSVersion.Major -lt 6) {
+    [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12
+}
+
+$Owner = "beautifulrem"
+$Repo = "tdl"
+$ChecksumFile = "tdl_checksums.txt"
+$DefaultProxy = "https://mirror.ghproxy.com/"
+$DownloadBaseUrl = if ($env:TDL_DOWNLOAD_BASE_URL) { $env:TDL_DOWNLOAD_BASE_URL.TrimEnd('/') } else { "https://github.com" }
+$ApiBaseUrl = if ($env:TDL_API_BASE_URL) { $env:TDL_API_BASE_URL.TrimEnd('/') } else { "https://api.github.com" }
+
+$Principal = New-Object Security.Principal.WindowsPrincipal([Security.Principal.WindowsIdentity]::GetCurrent())
+$IsAdmin = $Principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
+
+# Resolve proxy prefix
+$ProxyPrefix = ""
+if ($ProxyUrl) {
+    $ProxyPrefix = $ProxyUrl
+} elseif ($Proxy) {
+    if ($env:TDL_GITHUB_PROXY) {
+        $ProxyPrefix = $env:TDL_GITHUB_PROXY
+    } else {
+        $ProxyPrefix = $DefaultProxy
+    }
+} elseif ($env:TDL_GITHUB_PROXY) {
+    $ProxyPrefix = $env:TDL_GITHUB_PROXY
+}
+if ($ProxyPrefix -and -not $ProxyPrefix.EndsWith("/")) {
+    $ProxyPrefix = "$ProxyPrefix/"
+}
+if ($ProxyPrefix) {
+    Write-Host "Using GitHub proxy: $ProxyPrefix" -ForegroundColor Blue
+}
+
+# Resolve target install directory without forcing Administrator
+$Location = if ($InstallDir) {
+    $InstallDir
+} elseif ($env:TDL_INSTALL_DIR) {
+    $env:TDL_INSTALL_DIR
+} elseif ($IsAdmin) {
+    Join-Path $Env:ProgramFiles $Repo
+} else {
+    Join-Path $Env:LOCALAPPDATA "Programs\$Repo"
+}
+
+if (-not (Test-Path -LiteralPath $Location)) {
+    New-Item -ItemType Directory -Path $Location -Force | Out-Null
+}
+
+# Verify writability
+$ProbeFile = Join-Path $Location (".tdl-write-probe-" + [Guid]::NewGuid().ToString("N"))
+try {
+    [IO.File]::WriteAllText($ProbeFile, "probe")
+    Remove-Item -LiteralPath $ProbeFile -Force
+} catch {
+    Write-Host "Target directory '$Location' is not writable: $($_.Exception.Message)" -ForegroundColor Red
+    Write-Host "Pass -InstallDir <PATH> to install into a user-writable directory." -ForegroundColor Red
     exit 1
 }
 
-# use proxy if argument is passed
-$PROXY_PREFIX = ""
-if ($Proxy)
-{
-    $PROXY_PREFIX = "https://mirror.ghproxy.com/"
-    Write-Host "Using GitHub proxy: $PROXY_PREFIX" -ForegroundColor Blue
-}
-
-# Set download ARCH based on system architecture
+# Map architecture matching crates/tdl-engine/src/services/update.rs
 $Arch = ""
-switch ($env:PROCESSOR_ARCHITECTURE)
-{
-    "AMD64" {
-        $Arch = "64bit"
-    }
-    "x86" {
-        $Arch = "32bit"
-    }
-    "ARM" {
-        $Arch = "arm64"
-    }
+switch ($env:PROCESSOR_ARCHITECTURE) {
+    "AMD64" { $Arch = "64bit" }
+    "x86" { $Arch = "32bit" }
+    "ARM64" { $Arch = "arm64" }
     default {
         Write-Host "Unsupported system architecture: $env:PROCESSOR_ARCHITECTURE" -ForegroundColor Red
         exit 1
     }
 }
 
-# set version
-if (!$Version)
-{
-    $Version = (Invoke-RestMethod -Uri "https://api.github.com/repos/$Owner/$Repo/releases/latest").tag_name
+if (-not $Version) {
+    $ReleaseUri = "$ApiBaseUrl/repos/$Owner/$Repo/releases/latest"
+    $ReleaseInfo = Invoke-RestMethod -Uri $ReleaseUri
+    $Version = $ReleaseInfo.tag_name
+}
+if (-not $Version) {
+    Write-Host "Failed to resolve target release version from $Owner/$Repo." -ForegroundColor Red
+    exit 1
 }
 Write-Host "Target version: $Version" -ForegroundColor Blue
 
-# build download URL
-$URL = "${PROXY_PREFIX}https://github.com/$Owner/$Repo/releases/download/$Version/${Repo}_Windows_$Arch.zip"
-Write-Host "Downloading $Repo from $URL" -ForegroundColor Blue
+$ArchiveName = "${Repo}_Windows_${Arch}.zip"
+$ArchiveUrl = "${ProxyPrefix}${DownloadBaseUrl}/${Owner}/${Repo}/releases/download/${Version}/${ArchiveName}"
+$ChecksumUrl = "${ProxyPrefix}${DownloadBaseUrl}/${Owner}/${Repo}/releases/download/${Version}/${ChecksumFile}"
 
-# download and extract
-Invoke-WebRequest -Uri $URL -OutFile "$Repo.zip"
-# test zip path
-if (-not(Test-Path "$Repo.zip"))
-{
-    Write-Host "Download $URL failed" -ForegroundColor Red
-    exit 1
+$TempDir = Join-Path ([System.IO.Path]::GetTempPath()) ("tdl-install-" + [Guid]::NewGuid().ToString("N"))
+New-Item -ItemType Directory -Path $TempDir -Force | Out-Null
+
+try {
+    $ChecksumPath = Join-Path $TempDir $ChecksumFile
+    $ArchivePath = Join-Path $TempDir $ArchiveName
+    $ExtractDir = Join-Path $TempDir "extract"
+
+    Write-Host "Downloading $ChecksumFile from $ChecksumUrl" -ForegroundColor Blue
+    Invoke-WebRequest -UseBasicParsing -Uri $ChecksumUrl -OutFile $ChecksumPath
+    if (-not (Test-Path -LiteralPath $ChecksumPath)) {
+        Write-Host "Download of $ChecksumFile failed." -ForegroundColor Red
+        exit 1
+    }
+
+    $ExpectedSha256 = $null
+    foreach ($Line in (Get-Content -LiteralPath $ChecksumPath)) {
+        $Trimmed = $Line.Trim()
+        if (-not $Trimmed -or $Trimmed.StartsWith("#")) {
+            continue
+        }
+        if ($Trimmed -match '^([0-9a-fA-F]{64})\s+\*?(.+)$') {
+            $CandidateDigest = $Matches[1].ToLowerInvariant()
+            $CandidateName = $Matches[2].Trim()
+            if ($CandidateName.StartsWith("./")) {
+                $CandidateName = $CandidateName.Substring(2)
+            }
+            if ($CandidateName -eq $ArchiveName) {
+                $ExpectedSha256 = $CandidateDigest
+                break
+            }
+        }
+    }
+
+    if (-not $ExpectedSha256) {
+        Write-Host "Checksum entry for '$ArchiveName' missing or invalid in $ChecksumFile." -ForegroundColor Red
+        exit 1
+    }
+
+    Write-Host "Downloading $ArchiveName from $ArchiveUrl" -ForegroundColor Blue
+    Invoke-WebRequest -UseBasicParsing -Uri $ArchiveUrl -OutFile $ArchivePath
+    if (-not (Test-Path -LiteralPath $ArchivePath)) {
+        Write-Host "Download of $ArchiveName failed." -ForegroundColor Red
+        exit 1
+    }
+
+    $ActualSha256 = (Get-FileHash -Path $ArchivePath -Algorithm SHA256).Hash.ToLowerInvariant()
+    if ($ActualSha256 -ne $ExpectedSha256) {
+        Write-Host "SHA-256 verification failed for $ArchiveName!" -ForegroundColor Red
+        Write-Host "  expected: $ExpectedSha256" -ForegroundColor Red
+        Write-Host "  actual:   $ActualSha256" -ForegroundColor Red
+        exit 1
+    }
+    Write-Host "SHA-256 verified ($ActualSha256)" -ForegroundColor Green
+
+    New-Item -ItemType Directory -Path $ExtractDir -Force | Out-Null
+    Expand-Archive -Path $ArchivePath -DestinationPath $ExtractDir -Force
+
+    $ExtractedBin = Join-Path $ExtractDir "$Repo.exe"
+    if (-not (Test-Path -LiteralPath $ExtractedBin -PathType Leaf)) {
+        Write-Host "Expected binary '$Repo.exe' not found at archive root." -ForegroundColor Red
+        exit 1
+    }
+
+    $TargetBin = Join-Path $Location "$Repo.exe"
+    Copy-Item -LiteralPath $ExtractedBin -Destination $TargetBin -Force
+
+    # Update User PATH unless installing to machine-wide ProgramFiles as Admin
+    $PathTarget = if ($IsAdmin -and $Location.StartsWith($Env:ProgramFiles, [StringComparison]::OrdinalIgnoreCase)) {
+        [EnvironmentVariableTarget]::Machine
+    } else {
+        [EnvironmentVariableTarget]::User
+    }
+
+    $CurrentPath = [Environment]::GetEnvironmentVariable("Path", $PathTarget)
+    $NormalizedLocation = $Location.TrimEnd('\')
+    $Entries = @()
+    if ($CurrentPath) {
+        $Entries = $CurrentPath -split ';' | Where-Object { $_ -ne '' }
+    }
+    $AlreadyPresent = $false
+    foreach ($Entry in $Entries) {
+        if ($Entry.TrimEnd('\').Equals($NormalizedLocation, [StringComparison]::OrdinalIgnoreCase)) {
+            $AlreadyPresent = $true
+            break
+        }
+    }
+    if (-not $AlreadyPresent) {
+        Write-Host "Adding $Location to $PathTarget PATH..." -ForegroundColor Blue
+        $NewPath = ($Entries + $Location) -join ';'
+        [Environment]::SetEnvironmentVariable("Path", $NewPath, $PathTarget)
+        $env:Path = "$env:Path;$Location"
+        Write-Host "Note: Restart your terminal for PATH changes to take effect in new sessions." -ForegroundColor Yellow
+    }
+
+    Write-Host "$Repo installed successfully! Location: $TargetBin" -ForegroundColor Green
+    Write-Host "Run '$Repo --help' to get started" -ForegroundColor Green
+    Write-Host "Documentation: https://github.com/beautifulrem/tdl" -ForegroundColor Green
+} finally {
+    if (Test-Path -LiteralPath $TempDir) {
+        Remove-Item -LiteralPath $TempDir -Recurse -Force -ErrorAction SilentlyContinue
+    }
 }
-# only extract tdl.exe to $LOCATION , add to PATH and remove zip file
-Expand-Archive -Path "$Repo.zip" -DestinationPath "$Location" -Force
-
-# if $LOCATION has not been added to PATH yet, add it
-$PathEnv = [Environment]::GetEnvironmentVariable("Path", [EnvironmentVariableTarget]::Machine)
-if (-not($PathEnv -like "*$Location*"))
-{
-    Write-Host "Adding $Location to Path Environment variable..." -ForegroundColor Blue
-
-    $NewPath = $PathEnv + ";$Location"
-    [Environment]::SetEnvironmentVariable("Path", $NewPath, [EnvironmentVariableTarget]::Machine)
-    # update current process' PATH
-    [Environment]::SetEnvironmentVariable("Path", $NewPath, [EnvironmentVariableTarget]::Process)
-
-    Write-Host "Note: Updates to PATH might not be visible until you restart your terminal application or reboot machine" -ForegroundColor Yellow
-}
-# remove zip file
-Remove-Item "$Repo.zip"
-
-# test if installation is successful, and print instructions
-if (-not(Get-Command $Repo -ErrorAction SilentlyContinue))
-{
-    Write-Host "Installation failed" -ForegroundColor Red
-    exit 1
-}
-
-Write-Host "$Repo installed successfully! Location: $Location" -ForegroundColor Green
-Write-Host "Run '$Repo' to get started" -ForegroundColor Green
-Write-Host "To get started with tdl, please visit https://docs.iyear.me/tdl" -ForegroundColor Green

@@ -8,38 +8,154 @@ on:
 
 permissions:
   contents: write
+  id-token: write
+  attestations: write
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: false
 
 jobs:
-  homebrew:
-    runs-on: ubuntu-22.04
-    steps:
-      - name: Bump Homebrew formula
-        uses: dawidd6/action-homebrew-bump-formula@v8
-        with:
-          token: ${{ secrets.RELEASE_TOKEN }}
-          formula: telegram-downloader
-  goreleaser:
-    runs-on: ubuntu-22.04
+  build:
+    name: Build (${{ matrix.asset }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: macos-latest
+            target: aarch64-apple-darwin
+            asset: tdl_MacOS_arm64.tar.gz
+            bin: tdl
+            archive: tar.gz
+            cross_gcc: false
+          - os: macos-latest
+            target: x86_64-apple-darwin
+            asset: tdl_MacOS_64bit.tar.gz
+            bin: tdl
+            archive: tar.gz
+            cross_gcc: false
+          - os: ubuntu-24.04
+            target: x86_64-unknown-linux-gnu
+            asset: tdl_Linux_64bit.tar.gz
+            bin: tdl
+            archive: tar.gz
+            cross_gcc: false
+          - os: ubuntu-24.04
+            target: aarch64-unknown-linux-gnu
+            asset: tdl_Linux_arm64.tar.gz
+            bin: tdl
+            archive: tar.gz
+            cross_gcc: true
+          - os: windows-latest
+            target: x86_64-pc-windows-msvc
+            asset: tdl_Windows_64bit.zip
+            bin: tdl.exe
+            archive: zip
+            cross_gcc: false
     steps:
       - name: Checkout
-        uses: actions/checkout@v7
+        uses: actions/checkout@v4
+
+      - name: Setup Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
         with:
-          fetch-depth: 0
-      - name: Fetch all tags
-        run: git fetch --force --tags
-      - name: Set up Go
-        uses: actions/setup-go@v7
+          targets: ${{ matrix.target }}
+
+      - name: Rust cache
+        uses: Swatinem/rust-cache@v2
         with:
-          go-version-file: go.mod
-          cache: true
-      - name: Get previous tag
-        run: echo "PREV_TAG=$(git describe --tags --match "v*" --abbrev=0 HEAD^)" >> $GITHUB_ENV
-      - name: Run GoReleaser
-        uses: goreleaser/goreleaser-action@v7
-        with:
-          distribution: goreleaser
-          version: v1.18.2
-          args: release --rm-dist --timeout 1h
+          key: release-${{ matrix.target }}
+
+      - name: Install aarch64 Linux cross-compiler
+        if: matrix.cross_gcc
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y gcc-aarch64-linux-gnu
+
+      - name: Build release binary
         env:
-          GITHUB_TOKEN: ${{ secrets.RELEASE_TOKEN }}
-          GORELEASER_PREVIOUS_TAG: ${{ env.PREV_TAG }}
+          CC_aarch64_unknown_linux_gnu: aarch64-linux-gnu-gcc
+          CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER: aarch64-linux-gnu-gcc
+        run: cargo build --release --locked --target "${{ matrix.target }}" --bin tdl
+
+      - name: Stage and package archive (Unix)
+        if: matrix.archive == 'tar.gz'
+        shell: bash
+        run: |
+          set -euo pipefail
+          rm -rf dist dist_stage
+          mkdir -p dist dist_stage
+          cp "target/${{ matrix.target }}/release/${{ matrix.bin }}" "dist_stage/${{ matrix.bin }}"
+          chmod 0755 "dist_stage/${{ matrix.bin }}"
+          cp README.md README_zh.md LICENSE NOTICE dist_stage/
+          tar -czf "dist/${{ matrix.asset }}" -C dist_stage "${{ matrix.bin }}" README.md README_zh.md LICENSE NOTICE
+          tar -tzf "dist/${{ matrix.asset }}"
+
+      - name: Stage and package archive (Windows)
+        if: matrix.archive == 'zip'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          if (Test-Path dist) { Remove-Item dist -Recurse -Force }
+          if (Test-Path dist_stage) { Remove-Item dist_stage -Recurse -Force }
+          New-Item -ItemType Directory -Path dist | Out-Null
+          New-Item -ItemType Directory -Path dist_stage | Out-Null
+          Copy-Item "target\${{ matrix.target }}\release\${{ matrix.bin }}" -Destination "dist_stage\${{ matrix.bin }}"
+          Copy-Item README.md, README_zh.md, LICENSE, NOTICE -Destination dist_stage
+          Compress-Archive -Path dist_stage\* -DestinationPath "dist\${{ matrix.asset }}" -Force
+
+      - name: Upload release artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-${{ matrix.target }}
+          path: dist/${{ matrix.asset }}
+          if-no-files-found: error
+
+  release:
+    name: Checksums, Provenance & Publish
+    runs-on: ubuntu-24.04
+    needs:
+      - build
+    steps:
+      - name: Download build artifacts
+        uses: actions/download-artifact@v4
+        with:
+          pattern: release-*
+          merge-multiple: true
+          path: release_assets
+
+      - name: Generate tdl_checksums.txt
+        run: |
+          set -euo pipefail
+          cd release_assets
+          sha256sum tdl_*.tar.gz tdl_*.zip > tdl_checksums.txt
+          cat tdl_checksums.txt
+
+      - name: Attest build provenance
+        uses: actions/attest-build-provenance@v2
+        with:
+          subject-path: |
+            release_assets/tdl_*.tar.gz
+            release_assets/tdl_*.zip
+            release_assets/tdl_checksums.txt
+
+      - name: Upload checksums artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-checksums
+          path: release_assets/tdl_checksums.txt
+          if-no-files-found: error
+
+      - name: Publish draft GitHub Release
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          draft: true
+          generate_release_notes: true
+          files: |
+            release_assets/tdl_*.tar.gz
+            release_assets/tdl_*.zip
+            release_assets/tdl_checksums.txt
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}

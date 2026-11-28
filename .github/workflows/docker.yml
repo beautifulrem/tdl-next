@@ -1,5 +1,7 @@
 name: docker
 
+# Legacy Go Docker workflow preserved for manual dispatch / reference.
+# `.github/workflows/release.yml` owns Rust `next` `v*` release tags.
 on:
   workflow_dispatch:
     inputs:
@@ -7,9 +9,6 @@ on:
         description: 'Ref to checkout'
         required: true
         default: 'master'
-  push:
-    tags:
-      - 'v*'
 
 jobs:
   docker:
