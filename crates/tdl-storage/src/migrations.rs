@@ -7,7 +7,7 @@ use crate::error::StorageError;
 use crate::fs_sec::{enforce_db_sidecar_permissions, ensure_secure_dir, reject_db_symlinks};
 
 /// Latest schema migration version applied by [`run_migrations`].
-pub const LATEST_SCHEMA_VERSION: u32 = 2;
+pub const LATEST_SCHEMA_VERSION: u32 = 3;
 
 const SCHEMA_V1_SQL: &str = include_str!("schema.sql");
 
@@ -231,6 +231,22 @@ pub fn run_migrations(conn: &mut Connection, now_ms: i64) -> Result<(), StorageE
             params![2i64, "drop_legacy_tables", now_ms],
         )?;
         tx.pragma_update(None, "user_version", 2u32)?;
+        tx.commit()?;
+    }
+
+    if current_version < 3 {
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        tx.execute_batch(SCHEMA_V1_SQL)?;
+        tx.execute_batch(
+            "DROP INDEX IF EXISTS idx_tasks_ns_state_updated;
+             DELETE FROM config_audit
+                 WHERE namespace NOT IN (SELECT namespace FROM namespaces);",
+        )?;
+        tx.execute(
+            "INSERT OR IGNORE INTO schema_migrations (version, name, applied_at_ms) VALUES (?1, ?2, ?3);",
+            params![3i64, "task_and_audit_indexes", now_ms],
+        )?;
+        tx.pragma_update(None, "user_version", 3u32)?;
         tx.commit()?;
     }
 

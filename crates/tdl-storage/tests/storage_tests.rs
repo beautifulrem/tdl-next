@@ -429,8 +429,16 @@ async fn sqlite_v1_to_v2_migration_drops_legacy_tables_and_preserves_data() {
                  updated_at_ms INTEGER NOT NULL,
                  PRIMARY KEY (namespace, fingerprint)
              ) STRICT;
+             CREATE TABLE config_audit (
+                 id INTEGER PRIMARY KEY AUTOINCREMENT,
+                 namespace TEXT NOT NULL,
+                 changed_at_ms INTEGER NOT NULL,
+                 summary_json TEXT NOT NULL
+             ) STRICT;
              INSERT INTO namespaces (namespace, app_kind, api_id, home_dc, user_id, username, first_name, last_name, is_bot, secret_ref, created_at_ms, updated_at_ms)
              VALUES ('default', 'desktop', 2040, 2, 1001, 'alice', 'Alice', 'Smith', 0, NULL, 100, 100);
+             INSERT INTO config_audit (namespace, changed_at_ms, summary_json) VALUES ('default', 100, '{\"kept\":true}');
+             INSERT INTO config_audit (namespace, changed_at_ms, summary_json) VALUES ('orphan_ns', 99, '{\"orphan\":true}');
              INSERT INTO legacy_kv_extras (namespace, kv_key, kv_value) VALUES ('default', 'k', X'0102');
              INSERT INTO legacy_resume (namespace, fingerprint, indices_json, updated_at_ms) VALUES ('default', 'fp1', '[1,2]', 100);
              INSERT INTO schema_migrations (version, name, applied_at_ms) VALUES (1, 'initial_schema', 100);
@@ -454,9 +462,26 @@ async fn sqlite_v1_to_v2_migration_drops_legacy_tables_and_preserves_data() {
 
     let handle = StorageHandle::open_in_dir(&data_dir)
         .await
-        .expect("migrate v1 to v2");
-    assert_eq!(handle.schema_version().await.expect("ver"), 2);
+        .expect("migrate v1 to latest");
+    assert_eq!(
+        handle.schema_version().await.expect("ver"),
+        LATEST_SCHEMA_VERSION
+    );
     assert_eq!(handle.integrity_check().await.expect("integrity"), "ok");
+
+    let orphan_audits = handle
+        .list_config_audits(&Namespace::new("orphan_ns").expect("ns"), 10)
+        .await
+        .expect("list orphan audits");
+    assert!(
+        orphan_audits.is_empty(),
+        "v3 migration must purge orphaned config_audit rows"
+    );
+    let default_audits = handle
+        .list_config_audits(&Namespace::default(), 10)
+        .await
+        .expect("list default audits");
+    assert_eq!(default_audits.len(), 1);
 
     let ns_rec = handle
         .get_namespace(&Namespace::default())
@@ -465,6 +490,20 @@ async fn sqlite_v1_to_v2_migration_drops_legacy_tables_and_preserves_data() {
         .expect("default namespace preserved");
     assert_eq!(ns_rec.username.as_deref(), Some("alice"));
     assert_eq!(ns_rec.user_id, Some(1001));
+
+    handle
+        .delete_namespace(&Namespace::default())
+        .await
+        .expect("delete_namespace");
+    assert!(
+        handle
+            .list_config_audits(&Namespace::default(), 10)
+            .await
+            .expect("audits after delete")
+            .is_empty(),
+        "delete_namespace must purge config_audit rows"
+    );
+
     handle.shutdown().await.expect("shutdown");
 
     let verify_conn = rusqlite::Connection::open(&db_path).expect("reopen sqlite");
@@ -476,6 +515,17 @@ async fn sqlite_v1_to_v2_migration_drops_legacy_tables_and_preserves_data() {
         )
         .expect("count legacy tables");
     assert_eq!(legacy_count, 0, "v2 migration must drop legacy tables");
+    let idx_count: i64 = verify_conn
+        .query_row(
+            "SELECT COUNT(*) FROM sqlite_master WHERE type = 'index' AND name IN ('idx_tasks_ns_created', 'idx_tasks_ns_state_created', 'idx_config_audit_ns_changed');",
+            [],
+            |r| r.get(0),
+        )
+        .expect("count v3 indexes");
+    assert_eq!(
+        idx_count, 3,
+        "v3 migration must create task and audit indexes"
+    );
 }
 
 #[tokio::test]

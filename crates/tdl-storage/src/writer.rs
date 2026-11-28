@@ -981,6 +981,10 @@ fn delete_namespace_tx(
         }
     }
     {
+        let mut audit_stmt = tx.prepare_cached("DELETE FROM config_audit WHERE namespace = ?1;")?;
+        audit_stmt.execute(params![ns.as_str()])?;
+    }
+    {
         let mut stmt = tx.prepare_cached("DELETE FROM namespaces WHERE namespace = ?1;")?;
         stmt.execute(params![ns.as_str()])?;
     }

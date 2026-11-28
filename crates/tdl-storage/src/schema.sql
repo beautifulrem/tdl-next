@@ -33,8 +33,11 @@ CREATE TABLE IF NOT EXISTS tasks (
     last_error          TEXT
 ) STRICT;
 
-CREATE INDEX IF NOT EXISTS idx_tasks_ns_state_updated
-    ON tasks(namespace, state, updated_at_ms DESC);
+CREATE INDEX IF NOT EXISTS idx_tasks_ns_created
+    ON tasks(namespace, created_at_ms ASC, id ASC);
+
+CREATE INDEX IF NOT EXISTS idx_tasks_ns_state_created
+    ON tasks(namespace, state, created_at_ms ASC, id ASC);
 
 CREATE TABLE IF NOT EXISTS chunk_bitmaps (
     task_id             TEXT PRIMARY KEY REFERENCES tasks(id) ON DELETE CASCADE,
@@ -118,3 +121,6 @@ CREATE TABLE IF NOT EXISTS config_audit (
     changed_at_ms   INTEGER NOT NULL,
     summary_json    TEXT NOT NULL
 ) STRICT;
+
+CREATE INDEX IF NOT EXISTS idx_config_audit_ns_changed
+    ON config_audit(namespace, changed_at_ms DESC, id DESC);
