@@ -81,20 +81,48 @@ def normalize_version(raw: str) -> str:
     return ver
 
 
-def extract_binary(archive_path: Path, bin_name: str, dest_bin: Path) -> None:
+MAX_BINARY_BYTES = 128 * 1024 * 1024
+
+
+def extract_binary(
+    archive_path: Path,
+    bin_name: str,
+    dest_bin: Path,
+    *,
+    max_bytes: int = MAX_BINARY_BYTES,
+) -> None:
     dest_bin.parent.mkdir(parents=True, exist_ok=True)
     if archive_path.name.endswith(".zip"):
         with zipfile.ZipFile(archive_path, "r") as zf:
-            data = zf.read(bin_name)
+            info = zf.getinfo(bin_name)
+            if info.is_dir():
+                raise ValueError(f"archive entry {bin_name} in {archive_path} is a directory")
+            if info.file_size > max_bytes:
+                raise ValueError(
+                    f"archive entry {bin_name} ({info.file_size} bytes) exceeds limit ({max_bytes} bytes)"
+                )
+            with zf.open(info, "r") as fobj:
+                data = fobj.read(max_bytes + 1)
     elif archive_path.name.endswith(".tar.gz"):
         with tarfile.open(archive_path, "r:gz") as tf:
             member = tf.getmember(bin_name)
+            if not member.isfile():
+                raise ValueError(f"archive entry {bin_name} in {archive_path} is not a regular file")
+            if member.size > max_bytes:
+                raise ValueError(
+                    f"archive entry {bin_name} ({member.size} bytes) exceeds limit ({max_bytes} bytes)"
+                )
             fobj = tf.extractfile(member)
             if fobj is None:
                 raise RuntimeError(f"failed to extract {bin_name} from {archive_path}")
-            data = fobj.read()
+            data = fobj.read(max_bytes + 1)
     else:
         raise ValueError(f"unsupported archive format: {archive_path}")
+
+    if len(data) > max_bytes:
+        raise ValueError(
+            f"extracted payload for {bin_name} exceeds limit ({max_bytes} bytes)"
+        )
 
     dest_bin.write_bytes(data)
     if not bin_name.endswith(".exe"):
@@ -215,6 +243,24 @@ def run_self_test() -> None:
                 )
                 parsed = json.loads(proc.stdout)
                 assert parsed["name"] == "tdl"
+
+        oversized_tar = tmp_path / "oversized.tar.gz"
+        _make_mock_archive(oversized_tar, "tdl", b"x" * 64)
+        try:
+            extract_binary(oversized_tar, "tdl", tmp_path / "out_tdl", max_bytes=32)
+        except ValueError as exc:
+            assert "exceeds limit" in str(exc)
+        else:
+            raise AssertionError("expected oversized tar member to be rejected")
+
+        oversized_zip = tmp_path / "oversized.zip"
+        _make_mock_archive(oversized_zip, "tdl.exe", b"x" * 64)
+        try:
+            extract_binary(oversized_zip, "tdl.exe", tmp_path / "out_tdl.exe", max_bytes=32)
+        except ValueError as exc:
+            assert "exceeds limit" in str(exc)
+        else:
+            raise AssertionError("expected oversized zip member to be rejected")
     print("stage-npm self-test OK")
 
 

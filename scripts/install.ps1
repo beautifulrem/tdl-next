@@ -81,10 +81,15 @@ switch ($env:PROCESSOR_ARCHITECTURE) {
     }
 }
 
+$ApiHeaders = @{
+    "User-Agent" = "tdl-next-installer"
+    "Accept"     = "application/vnd.github+json"
+}
+
 if (-not $Version) {
     $ReleaseUri = "$ApiBaseUrl/repos/$Owner/$Repo/releases/latest"
     try {
-        $ReleaseInfo = Invoke-RestMethod -Uri $ReleaseUri
+        $ReleaseInfo = Invoke-RestMethod -Uri $ReleaseUri -Headers $ApiHeaders
         $Version = $ReleaseInfo.tag_name
     } catch {
         $StatusCode = $null
@@ -98,7 +103,7 @@ if (-not $Version) {
         # Fall back to the newest published release; anonymous API calls never list drafts.
         Write-Host "No stable release found; falling back to the newest pre-release." -ForegroundColor Yellow
         $ListUri = "$ApiBaseUrl/repos/$Owner/$Repo/releases?per_page=1"
-        $ReleaseList = @(Invoke-RestMethod -Uri $ListUri)
+        $ReleaseList = @(Invoke-RestMethod -Uri $ListUri -Headers $ApiHeaders)
         if ($ReleaseList.Count -gt 0) {
             $Version = $ReleaseList[0].tag_name
         }
