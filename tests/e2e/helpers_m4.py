@@ -3,18 +3,18 @@ from __future__ import annotations
 import hashlib
 import re
 import socket
-import struct
 import time
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
-from harness.fixtures import (
-    build_gotd_session_json,
-    make_deterministic_bytes,
-    write_backup_tdl,
+from harness.fixtures import make_deterministic_bytes
+from harness.mock_dc_client import (
+    MockChannel,
+    MockFile,
+    MockMessage,
+    MultiDcMockCluster,
 )
-from harness.mock_mtproto import MockChannel, MockFile, MockMessage, MultiDcMockCluster
 from harness.pty_driver import PtySession
 
 if TYPE_CHECKING:
@@ -239,67 +239,60 @@ def seed_download_files(
     return seeded
 
 
-def _cluster_dc_options(cluster: MultiDcMockCluster) -> list[dict[str, object]]:
-    opts: list[dict[str, object]] = []
-    for (dc_id, media_only), port in sorted(cluster.state.dc_ports.items()):
-        flags = 0
-        if media_only:
-            flags |= 1 << 1
-        if dc_id == 203:
-            flags |= 1 << 3
-        opts.append(
-            {
-                "Flags": flags,
-                "Ipv6": False,
-                "MediaOnly": media_only,
-                "TcpoOnly": False,
-                "Cdn": dc_id == 203,
-                "Static": False,
-                "ThisPortOnly": False,
-                "ID": dc_id,
-                "IPAddress": cluster.host,
-                "Port": port,
-                "Secret": None,
-            }
-        )
-    return opts
-
-
 def provision_mock_session(
     runner: TdlRunner,
     sandbox: Sandbox,
-    cluster: MultiDcMockCluster,
+    cluster: MultiDcMockCluster | None = None,
     *,
-    namespaces: Sequence[str] = ("default",),
+    namespace: str = "default",
+    namespaces: Sequence[str] | None = None,
     seed_base: int = 100,
 ) -> dict[str, bytes]:
-    """Register auth keys on the mock cluster and import them via opaque-box `tdl recover`."""
-    dc_opts = _cluster_dc_options(cluster)
-    meta: dict[str, dict[str, bytes]] = {}
-    auth_keys_by_ns: dict[str, bytes] = {}
-    for idx, ns in enumerate(namespaces):
-        auth_key = make_deterministic_bytes(256, seed=seed_base + idx)
-        auth_key_id = struct.unpack("<q", hashlib.sha1(auth_key).digest()[12:20])[0]
-        cluster.state.auth_keys[auth_key_id] = auth_key
-        cluster.state.authorized_keys.add(auth_key_id)
-        sess_bytes = build_gotd_session_json(
-            1,
-            cluster.dc1_endpoint,
-            auth_key,
-            dc_options=dc_opts,
-        )
-        meta[ns] = {
-            "app": b"desktop",
-            "session": sess_bytes,
-        }
-        auth_keys_by_ns[ns] = auth_key
+    """Provision native SQLite sessions via `tdl login -T code` (keyring disabled)."""
+    del sandbox
+    if cluster is None:
+        with MultiDcMockCluster() as temp_cluster:
+            return provision_mock_session(
+                runner,
+                runner.sandbox,
+                temp_cluster,
+                namespace=namespace,
+                namespaces=namespaces,
+                seed_base=seed_base,
+            )
 
-    backup_path = sandbox.root / f"provision_{seed_base}.backup.tdl"
-    write_backup_tdl(backup_path, meta)
-    runner.run(
-        ["recover", "-f", str(backup_path)],
-        env=cluster.dc_map_env(),
-    ).assert_ok()
+    ns_list = tuple(namespaces) if namespaces is not None else (namespace,)
+    auth_keys_by_ns: dict[str, bytes] = {}
+    code = cluster.state.expected_phone_code
+    raw_phone = cluster.state.self_user.phone.lstrip("+") or "8613858528382"
+    phone = f"+{raw_phone}"
+
+    for idx, ns in enumerate(ns_list):
+        before_ids = set(cluster.state.auth_keys.keys())
+        env = cluster.dc_map_env()
+        env["DBUS_SESSION_BUS_ADDRESS"] = ""
+        args = ["login", "-T", "code"]
+        if ns != "default":
+            args = ["-n", ns, *args]
+            env["TDL_NS"] = ns
+
+        runner.run(
+            args,
+            input_text=f"{phone}\n{code}\n",
+            env=env,
+            timeout=20.0,
+            check=True,
+        )
+
+        after_keys = cluster.state.auth_keys
+        new_ids = [kid for kid in after_keys if kid not in before_ids]
+        if new_ids:
+            auth_keys_by_ns[ns] = after_keys[new_ids[0]]
+        elif after_keys:
+            auth_keys_by_ns[ns] = next(iter(after_keys.values()))
+        else:
+            auth_keys_by_ns[ns] = make_deterministic_bytes(256, seed=seed_base + idx)
+
     return auth_keys_by_ns
 
 

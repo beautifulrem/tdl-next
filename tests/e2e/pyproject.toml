@@ -19,11 +19,12 @@ markers = [
     "tier1: Isolated happy-path feature coverage",
     "tier2: Boundary, corner, security, and fault-injection tests",
     "tier3: Cross-feature pairwise combinations",
-    "tier4: Real-world application scenarios and Go parity",
+    "tier4: Real-world application scenarios",
     "tier5: White-box adversarial coverage hardening tests",
     "live_telegram: Live Telegram tests (Not Run / Blocked unless TDL_LIVE_TESTS=1)",
     "selftest: Harness self-tests",
     "feature(id): Feature ID marker (e.g., F04..F28) for targeted filtering",
-    "go_parity: Tests comparing or validating parity against Go baseline (TDL_GO_BIN)",
+    "tui: Fullscreen TUI tests (requires tdl built with tui feature)",
+    "serve: HTTP Range streaming server tests (requires tdl built with serve feature)",
 ]
 addopts = "-ra --strict-markers --import-mode=importlib"

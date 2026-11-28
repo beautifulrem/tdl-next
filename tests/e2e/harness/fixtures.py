@@ -6,16 +6,67 @@ import json
 import os
 import secrets
 import struct
-import subprocess
-import tempfile
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
 import zstandard as zstd
+from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes
 
-from harness.mock_mtproto import aes_ige_encrypt
+_BLK_STRUCT = struct.Struct("<QQ")
+
+
+def aes_ige_encrypt(plaintext: bytes, key: bytes, iv: bytes) -> bytes:
+    if len(key) != 32 or len(iv) != 32:
+        raise ValueError("AES-256-IGE requires 32-byte key and 32-byte iv")
+    if len(plaintext) % 16 != 0:
+        raise ValueError("AES-IGE plaintext length must be multiple of 16")
+    ecb = Cipher(algorithms.AES(key), modes.ECB()).encryptor()
+    blk = _BLK_STRUCT
+    unpack_from = blk.unpack_from
+    unpack = blk.unpack
+    pack = blk.pack
+    pack_into = blk.pack_into
+    update = ecb.update
+    c0, c1 = unpack_from(iv, 0)
+    m0, m1 = unpack_from(iv, 16)
+    out = bytearray(len(plaintext))
+    for i in range(0, len(plaintext), 16):
+        mi0, mi1 = unpack_from(plaintext, i)
+        e0, e1 = unpack(update(pack(mi0 ^ c0, mi1 ^ c1)))
+        ci0, ci1 = e0 ^ m0, e1 ^ m1
+        pack_into(out, i, ci0, ci1)
+        c0, c1 = ci0, ci1
+        m0, m1 = mi0, mi1
+    ecb.finalize()
+    return bytes(out)
+
+
+def aes_ige_decrypt(ciphertext: bytes, key: bytes, iv: bytes) -> bytes:
+    if len(key) != 32 or len(iv) != 32:
+        raise ValueError("AES-256-IGE requires 32-byte key and 32-byte iv")
+    if len(ciphertext) % 16 != 0:
+        raise ValueError("AES-IGE ciphertext length must be multiple of 16")
+    ecb = Cipher(algorithms.AES(key), modes.ECB()).decryptor()
+    blk = _BLK_STRUCT
+    unpack_from = blk.unpack_from
+    unpack = blk.unpack
+    pack = blk.pack
+    pack_into = blk.pack_into
+    update = ecb.update
+    c0, c1 = unpack_from(iv, 0)
+    m0, m1 = unpack_from(iv, 16)
+    out = bytearray(len(ciphertext))
+    for i in range(0, len(ciphertext), 16):
+        ci0, ci1 = unpack_from(ciphertext, i)
+        d0, d1 = unpack(update(pack(ci0 ^ m0, ci1 ^ m1)))
+        mi0, mi1 = d0 ^ c0, d1 ^ c1
+        pack_into(out, i, mi0, mi1)
+        c0, c1 = ci0, ci1
+        m0, m1 = mi0, mi1
+    ecb.finalize()
+    return bytes(out)
 
 
 def make_deterministic_bytes(size: int, seed: int = 0) -> bytes:
@@ -96,61 +147,6 @@ def create_symlink_escape_fixture(
     return secret_file, link_path
 
 
-def build_gotd_session_json(
-    dc: int,
-    addr: str,
-    auth_key: bytes,
-    *,
-    test_mode: bool = False,
-    dc_options: list[dict[str, Any]] | None = None,
-    salt: int = 0,
-) -> bytes:
-    if len(auth_key) != 256:
-        raise ValueError(f"gotd session AuthKey must be 256 bytes, got {len(auth_key)}")
-    auth_key_id = hashlib.sha1(auth_key).digest()[12:20]
-    host, _, port_s = addr.rpartition(":")
-    port = int(port_s) if port_s else 443
-    if dc_options is None:
-        dc_options = [
-            {
-                "Flags": 0,
-                "Ipv6": False,
-                "MediaOnly": False,
-                "TcpoOnly": False,
-                "Cdn": False,
-                "Static": False,
-                "ThisPortOnly": False,
-                "ID": dc,
-                "IPAddress": host or "127.0.0.1",
-                "Port": port,
-                "Secret": None,
-            }
-        ]
-    session_obj = {
-        "Version": 1,
-        "Data": {
-            "Config": {
-                "BlockedMode": False,
-                "ForceTryIpv6": False,
-                "Date": 1700000000,
-                "Expires": 1700003600,
-                "TestMode": test_mode,
-                "ThisDC": dc,
-                "DCOptions": dc_options,
-                "DCTxtDomainName": "",
-                "TmpSessions": 0,
-                "WebfileDCID": dc,
-            },
-            "DC": dc,
-            "Addr": addr,
-            "AuthKey": base64.b64encode(auth_key).decode("ascii"),
-            "AuthKeyID": base64.b64encode(auth_key_id).decode("ascii"),
-            "Salt": salt,
-        },
-    }
-    return json.dumps(session_obj, separators=(",", ":")).encode("utf-8")
-
-
 def _encode_kv_meta(meta: Mapping[str, Mapping[str, bytes]]) -> bytes:
     serializable: dict[str, dict[str, str]] = {}
     for ns, entries in meta.items():
@@ -160,136 +156,15 @@ def _encode_kv_meta(meta: Mapping[str, Mapping[str, bytes]]) -> bytes:
     return json.dumps(serializable, separators=(",", ":")).encode("utf-8")
 
 
-def write_file_kv(path: Path, meta: Mapping[str, Mapping[str, bytes]]) -> Path:
+def write_backup_tdl(
+    path: Path,
+    meta: Mapping[str, Mapping[str, bytes]] | bytes,
+) -> Path:
     path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_bytes(_encode_kv_meta(meta))
-    os.chmod(path, 0o644)
-    return path
-
-
-def write_backup_tdl(path: Path, meta: Mapping[str, Mapping[str, bytes]]) -> Path:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    raw_json = _encode_kv_meta(meta)
+    raw_json = meta if isinstance(meta, (bytes, bytearray)) else _encode_kv_meta(meta)
     cctx = zstd.ZstdCompressor(level=3)
-    path.write_bytes(cctx.compress(raw_json))
+    path.write_bytes(cctx.compress(bytes(raw_json)))
     return path
-
-
-def _fnv1a_64(data: bytes) -> int:
-    h = 0xCBF29CE484222325
-    for b in data:
-        h ^= b
-        h = (h * 0x0100000001B3) & 0xFFFFFFFFFFFFFFFF
-    return h
-
-
-def _write_bbolt_meta_page(
-    buf: bytearray,
-    offset: int,
-    pgid: int,
-    page_size: int,
-    root_pgid: int,
-    pgid_hwm: int,
-    txid: int,
-) -> None:
-    # Page header: id(u64), flags=0x04(u16), count=0(u16), overflow=0(u32)
-    struct.pack_into("<QHHI", buf, offset, pgid, 0x04, 0, 0)
-    meta_body = bytearray(56)
-    struct.pack_into(
-        "<IIIIQQQQQ",
-        meta_body,
-        0,
-        0xED0CDAED,  # magic
-        2,  # version
-        page_size,
-        0,  # flags
-        root_pgid,
-        0,  # root sequence
-        2,  # freelist pgid
-        pgid_hwm,
-        txid,
-    )
-    csum = _fnv1a_64(bytes(meta_body))
-    buf[offset + 16 : offset + 72] = meta_body
-    struct.pack_into("<Q", buf, offset + 72, csum)
-
-
-def _encode_bbolt_leaf_span(
-    pgid: int,
-    items: list[tuple[int, bytes, bytes]],
-    page_size: int = 4096,
-) -> tuple[bytes, int]:
-    table_end = 16 + 16 * len(items)
-    payload_bytes = sum(len(k) + len(v) for _, k, v in items)
-    total_needed = table_end + payload_bytes
-    span_pages = max(1, (total_needed + page_size - 1) // page_size)
-    span = bytearray(span_pages * page_size)
-    struct.pack_into("<QHHI", span, 0, pgid, 0x02, len(items), span_pages - 1)
-    cursor = table_end
-    for idx, (flags, k, v) in enumerate(items):
-        elem_off = 16 + idx * 16
-        pos = cursor - elem_off
-        struct.pack_into("<IIII", span, elem_off, flags, pos, len(k), len(v))
-        span[cursor : cursor + len(k)] = k
-        cursor += len(k)
-        span[cursor : cursor + len(v)] = v
-        cursor += len(v)
-    return bytes(span), span_pages
-
-
-def build_bbolt_v2(buckets: Mapping[str, Mapping[str, bytes]]) -> bytes:
-    """Build a valid `go.etcd.io/bbolt` v2 database file in pure Python."""
-    page_size = 4096
-    sorted_buckets = sorted(buckets.items(), key=lambda kv: kv[0].encode("utf-8"))
-    root_table_end = 16 + 16 * len(sorted_buckets)
-    root_payload = sum(len(name.encode("utf-8")) + 16 for name, _ in sorted_buckets)
-    root_span_pages = max(1, (root_table_end + root_payload + page_size - 1) // page_size)
-
-    next_pgid = 3 + root_span_pages
-    sub_spans: list[bytes] = []
-    root_items: list[tuple[int, bytes, bytes]] = []
-    for bucket_name, entries in sorted_buckets:
-        sorted_kv = sorted(
-            ((0, k.encode("utf-8"), bytes(v)) for k, v in entries.items()),
-            key=lambda item: item[1],
-        )
-        sub_pgid = next_pgid
-        sub_bytes, sub_pages = _encode_bbolt_leaf_span(sub_pgid, sorted_kv, page_size)
-        sub_spans.append(sub_bytes)
-        next_pgid += sub_pages
-        bucket_header = struct.pack("<QQ", sub_pgid, len(sorted_kv))
-        root_items.append((0x01, bucket_name.encode("utf-8"), bucket_header))
-
-    root_bytes, _ = _encode_bbolt_leaf_span(3, root_items, page_size)
-    total_pages = next_pgid
-    db = bytearray(3 * page_size)
-    _write_bbolt_meta_page(db, 0, 0, page_size, 3, total_pages, 1)
-    _write_bbolt_meta_page(db, page_size, 1, page_size, 3, total_pages, 2)
-    # Page 2 is zeroed freelist
-    return bytes(db) + root_bytes + b"".join(sub_spans)
-
-
-def write_bolt_kv(
-    dir_path: Path,
-    meta: Mapping[str, Mapping[str, bytes]],
-    go_bin: Path | None = None,
-) -> Path:
-    del go_bin
-    dir_path.mkdir(parents=True, exist_ok=True)
-    for ns, entries in meta.items():
-        (dir_path / ns).write_bytes(build_bbolt_v2({ns: entries}))
-    return dir_path
-
-
-def write_legacy_kv(
-    db_path: Path,
-    meta: Mapping[str, Mapping[str, bytes]],
-    go_bin: Path | None = None,
-) -> Path:
-    del go_bin
-    db_path.parent.mkdir(parents=True, exist_ok=True)
-    db_path.write_bytes(build_bbolt_v2(meta))
-    return db_path
 
 
 # Telegram Desktop tdata builder (verified against gotd/td/session/tdesktop)
