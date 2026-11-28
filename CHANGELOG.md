@@ -6,8 +6,12 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+## [0.1.0-rc.2] - 2026-11-28
+
 ### Changed
 
+- The binary now reports its full pre-release version (`0.1.0-rc.2` instead of `0.1.0`), so `tdl update` can offer later release candidates.
+- npm packages are published on npmjs.org: `tdl-next` plus platform packages `tdl-next-darwin-arm64`, `tdl-next-darwin-x64`, `tdl-next-linux-x64-gnu`, `tdl-next-linux-arm64-gnu`, and `tdl-next-windows-x64` (renamed from `tdl-next-win32-x64-msvc`, which npm's spam filter rejects).
 - npm publishing moved to a dedicated `npm-publish.yml` workflow using npm trusted publishing (GitHub OIDC, no stored token). It builds packages from a GitHub Release's checksum-verified assets, is dispatched automatically after each `v*` release, can be run manually to backfill, skips versions already on the registry, and gives pre-releases the `latest` dist-tag while no stable version exists. `scripts/npm-bootstrap.sh` performs the one-time first publish and `npm trust` setup.
 
 ### Fixed

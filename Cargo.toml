@@ -13,7 +13,7 @@ members = [
 ]
 
 [workspace.package]
-version = "0.1.0"
+version = "0.1.0-rc.2"
 edition = "2024"
 rust-version = "1.96"
 license = "AGPL-3.0-only"
@@ -32,13 +32,13 @@ unimplemented = "deny"
 unwrap_used = "warn"
 
 [workspace.dependencies]
-tdl-core = { path = "crates/tdl-core", version = "0.1.0" }
-tdl-protocol = { path = "crates/tdl-protocol", version = "0.1.0" }
-tdl-storage = { path = "crates/tdl-storage", version = "0.1.0" }
-tdl-engine = { path = "crates/tdl-engine", version = "0.1.0" }
-tdl-serve = { path = "crates/tdl-serve", version = "0.1.0" }
-tdl-tui = { path = "crates/tdl-tui", version = "0.1.0" }
-tdl-testkit = { path = "crates/tdl-testkit", version = "0.1.0" }
+tdl-core = { path = "crates/tdl-core", version = "0.1.0-rc.2" }
+tdl-protocol = { path = "crates/tdl-protocol", version = "0.1.0-rc.2" }
+tdl-storage = { path = "crates/tdl-storage", version = "0.1.0-rc.2" }
+tdl-engine = { path = "crates/tdl-engine", version = "0.1.0-rc.2" }
+tdl-serve = { path = "crates/tdl-serve", version = "0.1.0-rc.2" }
+tdl-tui = { path = "crates/tdl-tui", version = "0.1.0-rc.2" }
+tdl-testkit = { path = "crates/tdl-testkit", version = "0.1.0-rc.2" }
 bytes = "1"
 
 # Storage, keychain & persistence
