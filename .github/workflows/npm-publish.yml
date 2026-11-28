@@ -130,7 +130,16 @@ jobs:
             fi
             echo "Publishing $pkg@$VERSION (dist-tag: $DIST_TAG)..."
             # Trusted publishing authenticates via OIDC and adds provenance automatically.
-            npm publish "./npm_stage/$pkg" --access public --tag "$DIST_TAG" "${extra[@]}"
+            if ! out="$(npm publish "./npm_stage/$pkg" --access public --tag "$DIST_TAG" "${extra[@]}" 2>&1)"; then
+              echo "$out"
+              # `npm view` can lag a fresh publish by minutes; the registry is authoritative.
+              if grep -q "cannot publish over the previously published version" <<<"$out"; then
+                echo "$pkg@$VERSION is already on the registry; skipping."
+                continue
+              fi
+              exit 1
+            fi
+            echo "$out"
           done
 
       - name: Verify registry state
