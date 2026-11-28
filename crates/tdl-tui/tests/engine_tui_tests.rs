@@ -317,3 +317,127 @@ async fn offline_closed_endpoint_degrades_gracefully_across_all_views() {
     cancel.cancel();
     let _ = worker.join_handle.await;
 }
+
+#[tokio::test]
+async fn switch_namespace_clears_stale_dialogs_and_rebinds_worker_engine() {
+    let cluster_a = MockTelegramCluster::start().await;
+    cluster_a
+        .seed_channel(MockChannelSpec {
+            id: 2001,
+            access_hash: 111,
+            title: "Default Private Chat".to_string(),
+            username: Some("defaultchat".to_string()),
+            broadcast: true,
+            megagroup: false,
+            forum: false,
+            noforwards: false,
+            photo_id: None,
+        })
+        .await;
+
+    let cluster_b = MockTelegramCluster::start().await;
+    cluster_b
+        .seed_channel(MockChannelSpec {
+            id: 3002,
+            access_hash: 222,
+            title: "Work Secret Channel".to_string(),
+            username: Some("workchat".to_string()),
+            broadcast: true,
+            megagroup: false,
+            forum: false,
+            noforwards: false,
+            photo_id: None,
+        })
+        .await;
+
+    let (tmp, engine, storage) = setup_test_engine(Some(&cluster_a)).await;
+    let ns_work = Namespace::new("work").expect("work ns");
+
+    // Persist authenticated session for `work` pointing at `cluster_b` in the shared store.
+    storage
+        .save_session_split(
+            engine.secrets(),
+            &ns_work,
+            &tdl_core::AppProfile::builtin(),
+            Some(9002),
+            &cluster_b.build_client_session().export_snapshot(),
+            1_700_000_000,
+        )
+        .await
+        .expect("persist work session");
+
+    let cfg = TuiConfig {
+        download_dir: tmp.path().join("downloads"),
+        ..TuiConfig::default()
+    };
+    let cancel = CancelToken::new();
+    let mut worker = spawn_worker(
+        Arc::clone(&engine),
+        storage.clone(),
+        cfg.clone(),
+        cancel.clone(),
+    );
+    let mut app = TuiApp::new(cfg, TuiTheme::from_mode(TuiColorMode::Ansi16));
+
+    // 1. Load dialogs on initial `default` namespace -> sees `cluster_a`'s chat.
+    worker
+        .cmd_tx
+        .send(UiCommand::LoadDialogs)
+        .await
+        .expect("send load dialogs");
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    while app.dialogs.is_empty() && tokio::time::Instant::now() < deadline {
+        if let Ok(Some(upd)) =
+            tokio::time::timeout(Duration::from_millis(100), worker.update_rx.recv()).await
+        {
+            app.apply_worker_update(upd);
+        }
+    }
+    assert_eq!(app.dialogs.len(), 1);
+    assert_eq!(app.dialogs[0].dialog.title, "Default Private Chat");
+
+    // 2. Switch to `work`: `TuiApp` immediately purges `default`'s dialogs, and `worker`
+    // rebinds its `EngineHandle` to `work` (`cluster_b`) and loads `Work Secret Channel`.
+    let sw_cmd = app.switch_namespace(ns_work.clone());
+    assert!(
+        app.dialogs.is_empty(),
+        "stale dialogs must clear immediately"
+    );
+    assert_eq!(app.active_namespace, ns_work);
+
+    worker.cmd_tx.send(sw_cmd).await.expect("send switch ns");
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    while app.dialogs.is_empty() && tokio::time::Instant::now() < deadline {
+        if let Ok(Some(upd)) =
+            tokio::time::timeout(Duration::from_millis(100), worker.update_rx.recv()).await
+        {
+            app.apply_worker_update(upd);
+        }
+    }
+    assert_eq!(app.dialogs.len(), 1);
+    assert_eq!(app.dialogs[0].dialog.title, "Work Secret Channel");
+
+    // 3. Logging out `work` purges `work` without touching `default`.
+    worker
+        .cmd_tx
+        .send(UiCommand::Logout(None))
+        .await
+        .expect("send logout");
+    let mut saw_logout = false;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    while !saw_logout && tokio::time::Instant::now() < deadline {
+        if let Ok(Some(upd)) =
+            tokio::time::timeout(Duration::from_millis(100), worker.update_rx.recv()).await
+        {
+            if let WorkerUpdate::LoggedOut(ref summary) = upd {
+                assert_eq!(summary.namespace, ns_work);
+                saw_logout = true;
+            }
+            app.apply_worker_update(upd);
+        }
+    }
+    assert!(saw_logout, "expected LoggedOut for work namespace");
+
+    cancel.cancel();
+    let _ = worker.join_handle.await;
+}

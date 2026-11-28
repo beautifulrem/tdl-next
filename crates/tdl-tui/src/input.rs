@@ -271,19 +271,7 @@ impl TuiApp {
                     .filtered_accounts()
                     .get(self.accounts_selected)
                     .map(|a| a.namespace.clone());
-                if let Some(ns) = target_ns {
-                    self.active_namespace = ns.clone();
-                    self.transfers_selected = 0;
-                    self.queue_selected = 0;
-                    self.history_selected = 0;
-                    self.status = Some(StatusBanner {
-                        is_error: false,
-                        message: format!("Switched active namespace to '{ns}'"),
-                    });
-                    Some(UiCommand::SwitchNamespace(ns))
-                } else {
-                    None
-                }
+                target_ns.map(|ns| self.switch_namespace(ns))
             }
             TuiView::History | TuiView::Network => None,
         }

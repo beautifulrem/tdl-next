@@ -1,13 +1,16 @@
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use tdl_core::{MediaDescriptor, Namespace, TransferKind, sanitize_filename_component};
-use tdl_engine::{
-    CancelToken, EngineEvent, EngineHandle, KernelDownloadRequest, TdataAccountSelector,
-    TdataImportOptions, inspect_tdata,
+use tdl_core::{
+    AppProfile, DESKTOP_APP_HASH, DESKTOP_APP_ID, MediaDescriptor, Namespace, TransferKind,
+    sanitize_filename_component,
 };
-use tdl_protocol::HistoryQuery;
-use tdl_storage::StorageHandle;
+use tdl_engine::{
+    CancelToken, EngineConfig, EngineEvent, EngineHandle, KernelDownloadRequest,
+    TdataAccountSelector, TdataImportOptions, inspect_tdata,
+};
+use tdl_protocol::{GrammersBackend, HistoryQuery, MediaPool, MtprotoBackend, TdlSession};
+use tdl_storage::{SecretStore, StorageHandle};
 use tokio::sync::{broadcast, mpsc};
 use tokio::task::JoinSet;
 
@@ -48,7 +51,7 @@ pub fn spawn_worker(
 }
 
 async fn run_worker_loop(
-    engine: Arc<EngineHandle>,
+    mut engine: Arc<EngineHandle>,
     storage: StorageHandle,
     config: TuiConfig,
     cancel: CancelToken,
@@ -56,6 +59,8 @@ async fn run_worker_loop(
     update_tx: mpsc::Sender<WorkerUpdate>,
 ) {
     let mut active_ns = config.namespace.clone();
+    let base_app_profile = engine.config().app.app_profile.clone();
+    let mut switched_backend: Option<Arc<GrammersBackend>> = None;
     let mut event_rx = engine.subscribe();
     let mut bg_tasks: JoinSet<()> = JoinSet::new();
 
@@ -154,14 +159,52 @@ async fn run_worker_loop(
                     }
                     UiCommand::SwitchNamespace(ns) => {
                         active_ns = ns.clone();
-                        let eng = Arc::clone(&engine);
-                        let st = storage.clone();
-                        let tx = update_tx.clone();
-                        let limit = config.history_limit;
-                        bg_tasks.spawn(async move {
-                            refresh_tasks_and_history(&eng, &st, &ns, limit, &tx).await;
-                            refresh_accounts(&eng, &st, &tx).await;
-                        });
+                        bg_tasks.abort_all();
+                        while bg_tasks.join_next().await.is_some() {}
+                        engine.cancel_all().await;
+                        let _ = storage.flush().await;
+                        if let Some(prev_backend) = switched_backend.take() {
+                            prev_backend.shutdown().await;
+                        }
+
+                        match build_engine_for_namespace(
+                            engine.config(),
+                            &base_app_profile,
+                            &storage,
+                            engine.secrets(),
+                            &ns,
+                        )
+                        .await
+                        {
+                            Ok((new_eng, new_backend)) => {
+                                engine = new_eng;
+                                event_rx = engine.subscribe();
+                                switched_backend = Some(new_backend);
+
+                                let eng = Arc::clone(&engine);
+                                let st = storage.clone();
+                                let tx = update_tx.clone();
+                                let limit = config.history_limit;
+                                bg_tasks.spawn(async move {
+                                    let snap = eng.snapshot().await;
+                                    let _ =
+                                        tx.send(WorkerUpdate::EngineSnapshot(Box::new(snap))).await;
+                                    refresh_tasks_and_history(&eng, &st, &ns, limit, &tx).await;
+                                    refresh_accounts(&eng, &st, &tx).await;
+                                    load_dialogs(&eng, &tx).await;
+                                });
+                            }
+                            Err(err) => {
+                                let _ = update_tx
+                                    .send(WorkerUpdate::StatusBanner {
+                                        is_error: true,
+                                        message: format!(
+                                            "Failed to switch engine to '{ns}': {err}"
+                                        ),
+                                    })
+                                    .await;
+                            }
+                        }
                     }
                     UiCommand::PauseTask(id) => {
                         let eng = Arc::clone(&engine);
@@ -529,75 +572,106 @@ async fn run_worker_loop(
                         passcode,
                         account_index,
                     } => {
-                        let eng = Arc::clone(&engine);
-                        let st = storage.clone();
-                        let tx = update_tx.clone();
-                        bg_tasks.spawn(async move {
-                            let pass_str = String::from_utf8_lossy(&passcode).into_owned();
-                            if let Some(dir) = path.as_deref()
-                                && let Some(idx) = account_index
-                            {
-                                match eng
-                                    .import_tdata_account(
-                                        dir,
-                                        &passcode,
-                                        TdataAccountSelector::ByIndex(idx),
-                                        false,
+                        let pass_str = String::from_utf8_lossy(&passcode).into_owned();
+                        let import_res = if let Some(dir) = path.as_deref()
+                            && let Some(idx) = account_index
+                        {
+                            engine
+                                .import_tdata_account(
+                                    dir,
+                                    &passcode,
+                                    TdataAccountSelector::ByIndex(idx),
+                                    false,
+                                )
+                                .await
+                        } else {
+                            let opts = TdataImportOptions {
+                                desktop_path: path,
+                                passcode: pass_str.into(),
+                                account_index,
+                                user_id: None,
+                                logout_desktop: false,
+                            };
+                            engine.import_tdata(opts).await
+                        };
+                        match import_res {
+                            Ok(out) => {
+                                if let Ok((new_eng, new_backend)) = build_engine_for_namespace(
+                                    engine.config(),
+                                    &base_app_profile,
+                                    &storage,
+                                    engine.secrets(),
+                                    &active_ns,
+                                )
+                                .await
+                                {
+                                    if let Some(prev_backend) = switched_backend.replace(new_backend)
+                                    {
+                                        prev_backend.shutdown().await;
+                                    }
+                                    engine = new_eng;
+                                    event_rx = engine.subscribe();
+                                }
+                                let _ = update_tx.send(WorkerUpdate::TdataImported(out)).await;
+                                let eng = Arc::clone(&engine);
+                                let st = storage.clone();
+                                let tx = update_tx.clone();
+                                bg_tasks.spawn(async move {
+                                    refresh_accounts(&eng, &st, &tx).await;
+                                    load_dialogs(&eng, &tx).await;
+                                });
+                            }
+                            Err(err) => {
+                                let _ = update_tx
+                                    .send(WorkerUpdate::StatusBanner {
+                                        is_error: true,
+                                        message: format!("tdata import failed: {err}"),
+                                    })
+                                    .await;
+                            }
+                        }
+                    }
+                    UiCommand::Logout(ns) => {
+                        let target_is_active = ns.as_ref().is_none_or(|n| n == &active_ns);
+                        match engine.logout(ns.as_ref()).await {
+                            Ok(summary) => {
+                                if target_is_active
+                                    && let Ok((new_eng, new_backend)) = build_engine_for_namespace(
+                                        engine.config(),
+                                        &base_app_profile,
+                                        &storage,
+                                        engine.secrets(),
+                                        &active_ns,
                                     )
                                     .await
                                 {
-                                    Ok(out) => {
-                                        let _ = tx.send(WorkerUpdate::TdataImported(out)).await;
-                                        refresh_accounts(&eng, &st, &tx).await;
+                                    if let Some(prev_backend) = switched_backend.replace(new_backend)
+                                    {
+                                        prev_backend.shutdown().await;
                                     }
-                                    Err(err) => {
-                                        let _ = tx.send(WorkerUpdate::StatusBanner {
-                                            is_error: true,
-                                            message: format!("tdata import failed: {err}"),
-                                        }).await;
-                                    }
+                                    engine = new_eng;
+                                    event_rx = engine.subscribe();
                                 }
-                            } else {
-                                let opts = TdataImportOptions {
-                                    desktop_path: path,
-                                    passcode: pass_str.into(),
-                                    account_index,
-                                    user_id: None,
-                                    logout_desktop: false,
-                                };
-                                match eng.import_tdata(opts).await {
-                                    Ok(out) => {
-                                        let _ = tx.send(WorkerUpdate::TdataImported(out)).await;
-                                        refresh_accounts(&eng, &st, &tx).await;
-                                    }
-                                    Err(err) => {
-                                        let _ = tx.send(WorkerUpdate::StatusBanner {
-                                            is_error: true,
-                                            message: format!("tdata import failed: {err}"),
-                                        }).await;
-                                    }
-                                }
-                            }
-                        });
-                    }
-                    UiCommand::Logout(ns) => {
-                        let eng = Arc::clone(&engine);
-                        let st = storage.clone();
-                        let tx = update_tx.clone();
-                        bg_tasks.spawn(async move {
-                            match eng.logout(ns.as_ref()).await {
-                                Ok(summary) => {
-                                    let _ = tx.send(WorkerUpdate::LoggedOut(summary)).await;
+                                let _ = update_tx.send(WorkerUpdate::LoggedOut(summary)).await;
+                                let eng = Arc::clone(&engine);
+                                let st = storage.clone();
+                                let tx = update_tx.clone();
+                                bg_tasks.spawn(async move {
                                     refresh_accounts(&eng, &st, &tx).await;
-                                }
-                                Err(err) => {
-                                    let _ = tx.send(WorkerUpdate::StatusBanner {
+                                    if target_is_active {
+                                        load_dialogs(&eng, &tx).await;
+                                    }
+                                });
+                            }
+                            Err(err) => {
+                                let _ = update_tx
+                                    .send(WorkerUpdate::StatusBanner {
                                         is_error: true,
                                         message: format!("Logout failed: {err}"),
-                                    }).await;
-                                }
+                                    })
+                                    .await;
                             }
-                        });
+                        }
                     }
                 }
             }
@@ -607,6 +681,75 @@ async fn run_worker_loop(
 
     bg_tasks.abort_all();
     while bg_tasks.join_next().await.is_some() {}
+    if let Some(sb) = switched_backend {
+        engine.cancel_all().await;
+        let _ = storage.flush().await;
+        sb.shutdown().await;
+    }
+}
+
+async fn build_engine_for_namespace(
+    template_cfg: &EngineConfig,
+    base_app_profile: &AppProfile,
+    storage: &StorageHandle,
+    secrets: &SecretStore,
+    ns: &Namespace,
+) -> Result<(Arc<EngineHandle>, Arc<GrammersBackend>), String> {
+    let loaded = storage
+        .load_session_rehydrated(secrets, ns)
+        .await
+        .map_err(|e| e.to_string())?;
+
+    let mut cfg = template_cfg.clone();
+    cfg.app.namespace = ns.clone();
+    cfg.app.app_profile = base_app_profile.clone();
+    cfg.app.ntp_server = None;
+
+    let session = match loaded {
+        Some((snapshot, creds)) => {
+            if matches!(cfg.app.app_profile, AppProfile::Builtin { .. })
+                && creds.app_id > 0
+                && !creds.app_hash.trim().is_empty()
+            {
+                if creds.app_id == DESKTOP_APP_ID && creds.app_hash.as_str() == DESKTOP_APP_HASH {
+                    cfg.app.app_profile = AppProfile::desktop();
+                } else if let Ok(profile) =
+                    AppProfile::custom(creds.app_id, creds.app_hash.as_str())
+                {
+                    cfg.app.app_profile = profile;
+                }
+            }
+            Arc::new(TdlSession::from_snapshot(snapshot))
+        }
+        None => {
+            if let Some(addr) = cfg.app.mtproto_endpoint {
+                let s = TdlSession::new(1);
+                s.set_dc_endpoint(1, addr, None, false, false);
+                Arc::new(s)
+            } else {
+                Arc::new(TdlSession::default())
+            }
+        }
+    };
+
+    let backend_cfg = cfg.to_backend_config();
+    let backend = Arc::new(
+        GrammersBackend::connect(session, backend_cfg)
+            .await
+            .map_err(|e| e.to_string())?,
+    );
+    let new_engine = Arc::new(
+        EngineHandle::open(
+            cfg,
+            storage.clone(),
+            secrets.clone(),
+            Arc::clone(&backend) as Arc<dyn MtprotoBackend>,
+            Arc::clone(&backend) as Arc<dyn MediaPool>,
+        )
+        .await
+        .map_err(|e| e.to_string())?,
+    );
+    Ok((new_engine, backend))
 }
 
 async fn refresh_tasks_and_history(

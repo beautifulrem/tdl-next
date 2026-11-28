@@ -338,6 +338,34 @@ impl TuiApp {
         }
     }
 
+    /// Switches the active account namespace, purging cached per-account UI state
+    /// (`dialogs`, `messages`, `history`, `persisted_tasks`, modals) so private data
+    /// from the previous namespace never leaks across accounts.
+    pub fn switch_namespace(&mut self, ns: Namespace) -> UiCommand {
+        self.active_namespace = ns.clone();
+        self.live_snapshots.retain(|_, s| s.namespace == ns);
+        self.persisted_tasks.clear();
+        self.history.clear();
+        self.dialogs.clear();
+        self.dialogs_loading = true;
+        self.dialogs_error = None;
+        self.chats_focus = ChatsPaneFocus::ChatsList;
+        self.auth_modal = None;
+        self.doctor_report = None;
+        self.network_error = None;
+        self.transfers_selected = 0;
+        self.queue_selected = 0;
+        self.history_selected = 0;
+        self.chats_selected = 0;
+        self.media_selected = 0;
+        self.status = Some(StatusBanner {
+            is_error: false,
+            message: format!("Switched active namespace to '{ns}'"),
+        });
+        self.clamp_selections();
+        UiCommand::SwitchNamespace(ns)
+    }
+
     /// Periodic tick hook: samples aggregate throughput for the Network sparkline.
     pub fn on_tick(&mut self) {
         let total_bps: u64 = self
