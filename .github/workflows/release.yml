@@ -31,34 +31,34 @@ jobs:
         include:
           - os: macos-latest
             target: aarch64-apple-darwin
+            zigbuild_target: ""
             asset: tdl_MacOS_arm64.tar.gz
             bin: tdl
             archive: tar.gz
-            cross_gcc: false
           - os: macos-latest
             target: x86_64-apple-darwin
+            zigbuild_target: ""
             asset: tdl_MacOS_64bit.tar.gz
             bin: tdl
             archive: tar.gz
-            cross_gcc: false
           - os: ubuntu-24.04
             target: x86_64-unknown-linux-gnu
+            zigbuild_target: x86_64-unknown-linux-gnu.2.28
             asset: tdl_Linux_64bit.tar.gz
             bin: tdl
             archive: tar.gz
-            cross_gcc: false
           - os: ubuntu-24.04
             target: aarch64-unknown-linux-gnu
+            zigbuild_target: aarch64-unknown-linux-gnu.2.28
             asset: tdl_Linux_arm64.tar.gz
             bin: tdl
             archive: tar.gz
-            cross_gcc: true
           - os: windows-latest
             target: x86_64-pc-windows-msvc
+            zigbuild_target: ""
             asset: tdl_Windows_64bit.zip
             bin: tdl.exe
             archive: zip
-            cross_gcc: false
     steps:
       - name: Checkout
         uses: actions/checkout@v4
@@ -71,18 +71,34 @@ jobs:
       - name: Rust cache
         uses: Swatinem/rust-cache@v2
         with:
-          key: release-${{ matrix.target }}
+          shared-key: "release-${{ matrix.target }}"
 
-      - name: Install aarch64 Linux cross-compiler
-        if: matrix.cross_gcc
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y gcc-aarch64-linux-gnu
+      - name: Setup Zig for glibc 2.28 Linux builds
+        if: matrix.zigbuild_target != ''
+        uses: mlugg/setup-zig@v2
+        with:
+          version: 0.13.0
 
-      - name: Build release binary
+      - name: Install cargo-zigbuild
+        if: matrix.zigbuild_target != ''
+        uses: taiki-e/install-action@cargo-zigbuild
+
+      - name: Build release binary (Linux glibc 2.28)
+        if: matrix.zigbuild_target != ''
+        shell: bash
         env:
-          CC_aarch64_unknown_linux_gnu: aarch64-linux-gnu-gcc
-          CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER: aarch64-linux-gnu-gcc
+          ZSTD_SYS_USE_PKG_CONFIG: "0"
+        run: |
+          set -euo pipefail
+          cargo zigbuild --release --locked --target "${{ matrix.zigbuild_target }}" --bin tdl
+          if readelf --version-info "target/${{ matrix.target }}/release/${{ matrix.bin }}" | grep -Eq 'GLIBC_2\.(29|[3-9][0-9])'; then
+            echo "::error::Binary requires glibc > 2.28"
+            readelf --version-info "target/${{ matrix.target }}/release/${{ matrix.bin }}"
+            exit 1
+          fi
+
+      - name: Build release binary (macOS / Windows)
+        if: matrix.zigbuild_target == ''
         run: cargo build --release --locked --target "${{ matrix.target }}" --bin tdl
 
       - name: Stage and package archive (Unix)
@@ -134,7 +150,9 @@ jobs:
         env:
           EVENT_NAME: ${{ github.event_name }}
           INPUT_TAG: ${{ inputs.tag }}
+          REPO_NAME: ${{ github.repository }}
         run: |
+          set -euo pipefail
           if [[ "$EVENT_NAME" == "push" && "${GITHUB_REF:-}" == refs/tags/v* ]]; then
             TAG="${GITHUB_REF#refs/tags/}"
           elif [[ -n "${INPUT_TAG:-}" ]]; then
@@ -147,8 +165,12 @@ jobs:
           else
             PRERELEASE="false"
           fi
-          echo "version_tag=$TAG" >> "$GITHUB_OUTPUT"
-          echo "is_prerelease=$PRERELEASE" >> "$GITHUB_OUTPUT"
+          REPO_LC="$(printf '%s' "$REPO_NAME" | tr '[:upper:]' '[:lower:]')"
+          {
+            echo "version_tag=$TAG"
+            echo "is_prerelease=$PRERELEASE"
+            echo "image_repo=ghcr.io/${REPO_LC}"
+          } >> "$GITHUB_OUTPUT"
 
       - name: Download all build artifacts
         uses: actions/download-artifact@v4
@@ -189,11 +211,20 @@ jobs:
           tar -xzf dist/tdl_Linux_arm64.tar.gz -C docker_bins/arm64 tdl
           chmod 0755 docker_bins/amd64/tdl docker_bins/arm64/tdl
 
-      - name: Set up QEMU
-        uses: docker/setup-qemu-action@v3
-
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@v3
+
+      - name: Build linux/amd64 image for smoke test
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: scripts/Dockerfile.release
+          platforms: linux/amd64
+          load: true
+          tags: ${{ steps.meta.outputs.image_repo }}:smoke
+
+      - name: Smoke-test GHCR container binary and glibc ABI
+        run: docker run --rm "${{ steps.meta.outputs.image_repo }}:smoke" version
 
       - name: Log in to GitHub Container Registry
         if: startsWith(github.ref, 'refs/tags/v')
@@ -211,8 +242,8 @@ jobs:
           platforms: linux/amd64,linux/arm64
           push: ${{ startsWith(github.ref, 'refs/tags/v') }}
           tags: |
-            ghcr.io/${{ github.repository }}:${{ steps.meta.outputs.version_tag }}
-            ${{ steps.meta.outputs.is_prerelease == 'false' && format('ghcr.io/{0}:latest', github.repository) || '' }}
+            ${{ steps.meta.outputs.image_repo }}:${{ steps.meta.outputs.version_tag }}
+            ${{ steps.meta.outputs.is_prerelease == 'false' && format('{0}:latest', steps.meta.outputs.image_repo) || '' }}
           labels: |
             org.opencontainers.image.source=https://github.com/${{ github.repository }}
             org.opencontainers.image.version=${{ steps.meta.outputs.version_tag }}

@@ -4,7 +4,6 @@ FROM rust:1.96-bookworm AS builder
 WORKDIR /src
 COPY Cargo.toml Cargo.lock ./
 COPY crates ./crates
-COPY benches ./benches
 
 RUN --mount=type=cache,target=/usr/local/cargo/registry \
     --mount=type=cache,target=/usr/local/cargo/git \
@@ -22,7 +21,7 @@ RUN apt-get update && \
     mkdir -p /data /downloads && \
     chown -R 10001:10001 /data /downloads /home/tdl
 
-COPY --from=builder /usr/local/bin/tdl /usr/local/bin/tdl
+COPY --from=builder --chmod=0755 /usr/local/bin/tdl /usr/local/bin/tdl
 
 USER 10001:10001
 WORKDIR /downloads

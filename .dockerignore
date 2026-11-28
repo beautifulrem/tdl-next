@@ -5,6 +5,15 @@
 /downloads
 /.git
 /.tdl
+/benches
+/npm
+/scripts
 /tests
 /docs
 *.md
+.venv
+**/.venv
+.ruff_cache
+**/.ruff_cache
+.pytest_cache
+**/.pytest_cache
