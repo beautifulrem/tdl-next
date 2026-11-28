@@ -1,0 +1,201 @@
+use grammers_mtsender::{InvocationError, RpcError};
+use thiserror::Error;
+
+use crate::types::CdnRedirectInfo;
+
+/// Typed MTProto and transport errors exposed by `tdl-protocol`.
+#[derive(Debug, Clone, PartialEq, Eq, Error)]
+pub enum ProtocolError {
+    #[error("flood wait of {seconds}s required (premium_throttle={premium})")]
+    FloodWait { seconds: u32, premium: bool },
+
+    #[error("flood wait of {seconds}s required on DC {dc_id} (premium_throttle={premium})")]
+    DcFloodWait {
+        dc_id: i32,
+        seconds: u32,
+        premium: bool,
+    },
+
+    #[error("slowmode wait of {seconds}s required")]
+    SlowmodeWait { seconds: u32 },
+
+    #[error("file stored on DC {dc_id}")]
+    FileMigrate { dc_id: i32 },
+
+    #[error("phone account belongs on DC {dc_id}")]
+    PhoneMigrate { dc_id: i32 },
+
+    #[error("network redirect to DC {dc_id}")]
+    NetworkMigrate { dc_id: i32 },
+
+    #[error("user belongs on DC {dc_id}")]
+    UserMigrate { dc_id: i32 },
+
+    #[error("file reference expired")]
+    FileReferenceExpired,
+
+    #[error("CDN redirect to DC {}", .0.dc_id)]
+    CdnRedirect(Box<CdnRedirectInfo>),
+
+    #[error("CDN reupload needed (token len={})", request_token.len())]
+    CdnReuploadNeeded { request_token: Vec<u8> },
+
+    #[error("CDN file hash mismatch at offset {offset} (limit {limit})")]
+    CdnHashMismatch { offset: u64, limit: usize },
+
+    #[error("auth key duplicated; re-authentication required")]
+    AuthKeyDuplicated,
+
+    #[error("takeout initialization delayed for {seconds}s")]
+    TakeoutInitDelay { seconds: u32 },
+
+    #[error("sign-up with an official client is required")]
+    SignUpRequired,
+
+    #[error("two-factor password required")]
+    PasswordRequired { hint: Option<String> },
+
+    #[error("invalid verification code")]
+    InvalidCode,
+
+    #[error("invalid two-factor password")]
+    InvalidPassword { hint: Option<String> },
+
+    #[error("invalid chunk specification: {0}")]
+    InvalidChunkSpec(String),
+
+    #[error("invalid Telegram link: {0}")]
+    InvalidLink(String),
+
+    #[error("proxy error: {0}")]
+    ProxyError(String),
+
+    #[error("transient disconnect: {0}")]
+    TransientDisconnect(String),
+
+    #[error("permission denied: {0}")]
+    PermissionDenied(String),
+
+    #[error("forwarding restricted in source chat")]
+    ForwardsRestricted,
+
+    #[error("dropping author is forbidden when forwarding")]
+    DropAuthorForbidden,
+
+    #[error("not found: {0}")]
+    NotFound(String),
+
+    #[error("protocol violation: {0}")]
+    ProtocolViolation(String),
+}
+
+impl ProtocolError {
+    pub(crate) fn from_rpc_error(err: &RpcError) -> Self {
+        match err.name.as_str() {
+            "FLOOD_WAIT" => Self::FloodWait {
+                seconds: err.value.unwrap_or(1),
+                premium: false,
+            },
+            "FLOOD_PREMIUM_WAIT" => Self::FloodWait {
+                seconds: err.value.unwrap_or(1),
+                premium: true,
+            },
+            "SLOWMODE_WAIT" => Self::SlowmodeWait {
+                seconds: err.value.unwrap_or(1),
+            },
+            "TAKEOUT_INIT_DELAY" => Self::TakeoutInitDelay {
+                seconds: err.value.unwrap_or(1),
+            },
+            "FILE_MIGRATE" => Self::FileMigrate {
+                dc_id: err.value.unwrap_or(0) as i32,
+            },
+            "PHONE_MIGRATE" => Self::PhoneMigrate {
+                dc_id: err.value.unwrap_or(0) as i32,
+            },
+            "NETWORK_MIGRATE" => Self::NetworkMigrate {
+                dc_id: err.value.unwrap_or(0) as i32,
+            },
+            "USER_MIGRATE" => Self::UserMigrate {
+                dc_id: err.value.unwrap_or(0) as i32,
+            },
+            "FILE_REFERENCE_EXPIRED" => Self::FileReferenceExpired,
+            name if name.starts_with("FILE_REFERENCE_") && name.ends_with("_INVALID") => {
+                Self::FileReferenceExpired
+            }
+            "AUTH_KEY_DUPLICATED" => Self::AuthKeyDuplicated,
+            "SESSION_PASSWORD_NEEDED" => Self::PasswordRequired { hint: None },
+            "PHONE_CODE_INVALID" | "PHONE_CODE_EXPIRED" | "PHONE_CODE_EMPTY" => Self::InvalidCode,
+            "PASSWORD_HASH_INVALID" => Self::InvalidPassword { hint: None },
+            "FILE_TOKEN_INVALID" | "REQUEST_TOKEN_INVALID" | "CDN_METHOD_INVALID" => {
+                Self::ProtocolViolation(format!("CDN token/method error: {}", err.name))
+            }
+            "CHAT_FORWARDS_RESTRICTED" => Self::ForwardsRestricted,
+            "DROP_AUTHOR_FORBIDDEN" => Self::DropAuthorForbidden,
+            "CHANNEL_INVALID"
+            | "CHANNEL_PRIVATE"
+            | "USER_NOT_PARTICIPANT"
+            | "CHAT_ADMIN_REQUIRED"
+            | "CHAT_WRITE_FORBIDDEN"
+            | "AUTH_KEY_UNREGISTERED" => {
+                if err.code == 401
+                    || err.code == 403
+                    || matches!(
+                        err.name.as_str(),
+                        "CHAT_ADMIN_REQUIRED" | "CHAT_WRITE_FORBIDDEN"
+                    )
+                {
+                    Self::PermissionDenied(err.to_string())
+                } else {
+                    Self::NotFound(err.to_string())
+                }
+            }
+            "USERNAME_NOT_OCCUPIED"
+            | "USERNAME_INVALID"
+            | "MESSAGE_ID_INVALID"
+            | "MSG_ID_INVALID"
+            | "PEER_ID_INVALID"
+            | "LOCATION_INVALID"
+            | "CHAT_ID_INVALID"
+            | "USER_ID_INVALID" => Self::NotFound(err.to_string()),
+            _ => match err.code {
+                401 | 403 => Self::PermissionDenied(err.to_string()),
+                404 => Self::NotFound(err.to_string()),
+                303 => Self::NetworkMigrate {
+                    dc_id: err.value.unwrap_or(0) as i32,
+                },
+                420 => Self::FloodWait {
+                    seconds: err.value.unwrap_or(1),
+                    premium: false,
+                },
+                _ => Self::ProtocolViolation(err.to_string()),
+            },
+        }
+    }
+
+    pub(crate) fn from_invocation_error(err: InvocationError) -> Self {
+        match err {
+            InvocationError::Rpc(rpc) => Self::from_rpc_error(&rpc),
+            InvocationError::Io(io_err) => Self::TransientDisconnect(io_err.to_string()),
+            InvocationError::Transport(t_err) => Self::TransientDisconnect(t_err.to_string()),
+            InvocationError::Deserialize(d_err) => Self::ProtocolViolation(d_err.to_string()),
+            InvocationError::Dropped(msg) => Self::TransientDisconnect(msg.to_string()),
+            InvocationError::InvalidDc => Self::NotFound("invalid datacenter ID".to_string()),
+            InvocationError::Authentication(a_err) => Self::ProtocolViolation(a_err.to_string()),
+            InvocationError::Session(s_err) => Self::ProtocolViolation(s_err.to_string()),
+        }
+    }
+
+    /// Returns true if the error is retryable after backoff or state refresh.
+    pub fn is_retryable(&self) -> bool {
+        matches!(
+            self,
+            Self::FloodWait { .. }
+                | Self::DcFloodWait { .. }
+                | Self::SlowmodeWait { .. }
+                | Self::TransientDisconnect(_)
+                | Self::FileReferenceExpired
+                | Self::FileMigrate { .. }
+                | Self::CdnReuploadNeeded { .. }
+        )
+    }
+}

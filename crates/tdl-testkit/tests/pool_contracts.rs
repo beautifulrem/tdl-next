@@ -1,0 +1,346 @@
+use std::sync::Arc;
+
+use sha2::{Digest as _, Sha256};
+use tdl_protocol::{
+    BackendConfig, FileLocation, ForwardRequest, GrammersBackend, MediaLanePurpose, MediaPool,
+    MtprotoBackend, OriginRef, PeerIdKind, PeerRefData, ProtocolError, SendMediaRequest,
+    SendTextRequest, UploadedFileDescriptor,
+};
+use tdl_testkit::{MockChannelSpec, MockChatSpec, MockTelegramCluster, MockUserSpec};
+
+#[tokio::test]
+async fn unauthed_harness_preauth_discovers_non_static_dcs_and_downloads_cdn() {
+    let cluster = MockTelegramCluster::start().await;
+    let payload = MockTelegramCluster::deterministic_bytes(256 * 1024, 0x42);
+    let loc = cluster.seed_file(9101, payload.clone()).await;
+    cluster
+        .faults
+        .update(|f| {
+            f.non_static_dc_options = true;
+            f.cdn_redirect_files.insert(9101);
+        })
+        .await;
+
+    let session = cluster.build_unauthed_client_session();
+    let backend = GrammersBackend::connect(
+        Arc::clone(&session),
+        BackendConfig {
+            endpoint_override: Some((1, cluster.dc1_primary.addr)),
+            test_dc_pubkey_pem: Some(cluster.dc_public_key_pem().to_string()),
+            test_cdn_pubkey_pem: Some(cluster.cdn_public_key_pem().to_string()),
+            ..BackendConfig::default()
+        },
+    )
+    .await
+    .expect("connect lazy");
+
+    let table = backend
+        .refresh_dc_config()
+        .await
+        .expect("refresh_dc_config");
+    assert!(table.primary_addr(2, false).is_some());
+    assert!(table.preferred_media_addr(1, false).is_some());
+    assert!(table.cdn_addr(203, false).is_some());
+
+    let lease = backend
+        .acquire_lane(1, MediaLanePurpose::Download)
+        .await
+        .expect("acquire DC1 media lane");
+    assert!(lease.is_media_only);
+
+    let err = backend
+        .get_file_chunk(&lease, &loc, 0, 262_144, false, true, None)
+        .await
+        .expect_err("expected CdnRedirect");
+    let ProtocolError::CdnRedirect(redirect) = err else {
+        panic!("expected CdnRedirect, got {err:?}");
+    };
+    let cdn_chunk = backend
+        .get_cdn_file_chunk(&redirect, 1, 0, 262_144, false)
+        .await
+        .expect("CDN download with test_cdn_pubkey_pem");
+    assert_eq!(Sha256::digest(&cdn_chunk.bytes), Sha256::digest(&payload));
+
+    // Also verify DC2 media lane pre-auth + export/import auth works with non_static_dc_options.
+    let lease2 = backend
+        .acquire_lane(2, MediaLanePurpose::Download)
+        .await
+        .expect("acquire DC2 media lane");
+    assert!(lease2.is_media_only);
+
+    backend.shutdown().await;
+}
+
+#[tokio::test]
+async fn user_profile_and_chat_photo_refresh_and_download() {
+    let cluster = MockTelegramCluster::start().await;
+    let user_photo_bytes = MockTelegramCluster::deterministic_bytes(16_384, 0x11);
+    let chat_photo_bytes = MockTelegramCluster::deterministic_bytes(20_480, 0x22);
+    let chan_photo_bytes = MockTelegramCluster::deterministic_bytes(24_576, 0x33);
+
+    cluster
+        .seed_peer_photo(7001, user_photo_bytes.clone())
+        .await;
+    cluster
+        .seed_peer_photo(7002, chat_photo_bytes.clone())
+        .await;
+    cluster
+        .seed_peer_photo(7003, chan_photo_bytes.clone())
+        .await;
+
+    cluster
+        .seed_user(MockUserSpec {
+            id: 101,
+            access_hash: 555,
+            username: Some("alice".into()),
+            first_name: Some("Alice".into()),
+            last_name: None,
+            phone: Some("+10001".into()),
+            photo_id: Some((7001, 1)),
+        })
+        .await;
+    cluster
+        .seed_chat(MockChatSpec {
+            id: 202,
+            title: "Legacy Group".into(),
+            noforwards: false,
+            photo_id: Some((7002, 1)),
+        })
+        .await;
+    cluster
+        .seed_channel(MockChannelSpec {
+            id: 303,
+            access_hash: 777,
+            title: "Supergroup".into(),
+            username: Some("sg303".into()),
+            broadcast: false,
+            megagroup: true,
+            forum: false,
+            noforwards: false,
+            photo_id: Some((7003, 1)),
+        })
+        .await;
+
+    let session = cluster.build_client_session();
+    let backend = GrammersBackend::connect(session, BackendConfig::default())
+        .await
+        .expect("connect");
+
+    let user_media = backend
+        .refresh_file_reference(&OriginRef::UserProfile {
+            user: PeerRefData {
+                id: 101,
+                kind: PeerIdKind::User,
+                access_hash: Some(555),
+            },
+        })
+        .await
+        .expect("UserProfile refresh");
+    assert_eq!(user_media.len(), 1);
+    assert!(matches!(
+        user_media[0].location,
+        FileLocation::PeerPhoto { photo_id: 7001, .. }
+    ));
+
+    let chat_media = backend
+        .refresh_file_reference(&OriginRef::ChatPhoto {
+            chat: PeerRefData {
+                id: 202,
+                kind: PeerIdKind::Chat,
+                access_hash: None,
+            },
+        })
+        .await
+        .expect("ChatPhoto (Chat) refresh");
+    assert_eq!(chat_media.len(), 1);
+
+    let chan_media = backend
+        .refresh_file_reference(&OriginRef::ChatPhoto {
+            chat: PeerRefData {
+                id: 303,
+                kind: PeerIdKind::Channel,
+                access_hash: Some(777),
+            },
+        })
+        .await
+        .expect("ChatPhoto (Channel) refresh");
+    assert_eq!(chan_media.len(), 1);
+
+    let lease = backend
+        .acquire_lane(1, MediaLanePurpose::Download)
+        .await
+        .expect("lane");
+    let got_user = backend
+        .get_file_chunk(
+            &lease,
+            &user_media[0].location,
+            0,
+            65_536,
+            false,
+            false,
+            None,
+        )
+        .await
+        .expect("download user photo");
+    assert_eq!(got_user.bytes, user_photo_bytes);
+
+    let got_chat = backend
+        .get_file_chunk(
+            &lease,
+            &chat_media[0].location,
+            0,
+            65_536,
+            false,
+            false,
+            None,
+        )
+        .await
+        .expect("download chat photo");
+    assert_eq!(got_chat.bytes, chat_photo_bytes);
+
+    let got_chan = backend
+        .get_file_chunk(
+            &lease,
+            &chan_media[0].location,
+            0,
+            65_536,
+            false,
+            false,
+            None,
+        )
+        .await
+        .expect("download channel photo");
+    assert_eq!(got_chan.bytes, chan_photo_bytes);
+
+    backend.shutdown().await;
+}
+
+#[tokio::test]
+async fn thread_zero_reply_to_guard_and_m4_rpcs() {
+    let cluster = MockTelegramCluster::start().await;
+    let session = cluster.build_client_session();
+    let backend = GrammersBackend::connect(session, BackendConfig::default())
+        .await
+        .expect("connect");
+
+    let target = PeerRefData {
+        id: 500,
+        kind: PeerIdKind::Channel,
+        access_hash: Some(1234),
+    };
+
+    // thread=0 and reply_to_msg_id=0 must NOT emit InputReplyTo or top_msg_id=Some(0).
+    let _ = backend
+        .send_text_message(SendTextRequest {
+            target: target.clone(),
+            text: "hello".to_string(),
+            entities: Vec::new(),
+            reply_to_msg_id: Some(0),
+            reply_to_topic_id: Some(0),
+            silent: false,
+            no_webpage: true,
+        })
+        .await
+        .expect("send_text_message");
+
+    let _ = backend
+        .send_media(SendMediaRequest {
+            target: target.clone(),
+            reply_to_msg_id: Some(0),
+            reply_to_topic_id: Some(0),
+            silent: false,
+            items: vec![UploadedFileDescriptor {
+                file_id: 42,
+                parts: 1,
+                name: "a.bin".into(),
+                md5_checksum: "d41d8cd98f00b204e9800998ecf8427e".into(),
+                is_big: false,
+                mime_type: "application/octet-stream".into(),
+                is_photo: false,
+                caption: "cap".into(),
+                caption_entities: Vec::new(),
+                thumb: None,
+                video_meta: None,
+                nosound_video: false,
+                audio_meta: None,
+                force_file: false,
+            }],
+        })
+        .await
+        .expect("send_media");
+
+    let _ = backend
+        .forward_messages(ForwardRequest {
+            from: target.clone(),
+            to: target.clone(),
+            message_ids: vec![10],
+            drop_author: false,
+            drop_captions: false,
+            silent: false,
+            reply_to_topic_id: Some(0),
+        })
+        .await
+        .expect("forward_messages");
+
+    let records = cluster.sent_records().await;
+    assert_eq!(records.len(), 3);
+    for rec in &records {
+        assert!(!rec.has_reply_to, "thread=0 must omit reply_to/top_msg_id");
+        assert!(!rec.has_entities, "empty entities must remain None");
+    }
+
+    // Check SLOWMODE_WAIT, TAKEOUT_INIT_DELAY, CHAT_FORWARDS_RESTRICTED, get_self_user, log_out.
+    cluster
+        .faults
+        .update(|f| {
+            f.next_takeout_init_delay = Some(7);
+            f.next_slowmode_wait = Some(9);
+            f.chat_forwards_restricted = true;
+        })
+        .await;
+
+    let td_err = backend
+        .init_takeout(&Default::default())
+        .await
+        .expect_err("takeout init delay");
+    assert_eq!(td_err, ProtocolError::TakeoutInitDelay { seconds: 7 });
+
+    let sm_err = backend
+        .send_text_message(SendTextRequest {
+            target: target.clone(),
+            text: "slow".into(),
+            entities: Vec::new(),
+            reply_to_msg_id: None,
+            reply_to_topic_id: None,
+            silent: false,
+            no_webpage: false,
+        })
+        .await
+        .expect_err("slowmode wait");
+    assert_eq!(sm_err, ProtocolError::SlowmodeWait { seconds: 9 });
+
+    let fwd_err = backend
+        .forward_messages(ForwardRequest {
+            from: target.clone(),
+            to: target,
+            message_ids: vec![1],
+            drop_author: false,
+            drop_captions: false,
+            silent: false,
+            reply_to_topic_id: None,
+        })
+        .await
+        .expect_err("forwards restricted");
+    assert_eq!(fwd_err, ProtocolError::ForwardsRestricted);
+
+    let me = backend
+        .get_self_user()
+        .await
+        .expect("get_self_user")
+        .expect("some self");
+    assert_eq!(me.id, 42_001);
+    assert_eq!(me.phone.as_deref(), Some("10000000001"));
+
+    backend.log_out().await.expect("log_out");
+    backend.shutdown().await;
+}
