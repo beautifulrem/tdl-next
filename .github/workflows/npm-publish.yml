@@ -139,16 +139,18 @@ jobs:
           VERSION: ${{ steps.meta.outputs.version }}
         run: |
           set -euo pipefail
+          # New versions can take several minutes to appear ("Your package is being
+          # processed"), so poll with one shared 10-minute budget for all packages.
+          deadline=$(( $(date +%s) + 600 ))
           for pkg in tdl-next-darwin-arm64 tdl-next-darwin-x64 tdl-next-linux-x64-gnu \
                      tdl-next-linux-arm64-gnu tdl-next-windows-x64 tdl-next; do
-            for _ in 1 2 3 4 5 6; do
-              if [[ "$(npm view "$pkg@$VERSION" version 2>/dev/null || true)" == "$VERSION" ]]; then
-                echo "ok $pkg@$VERSION"
-                continue 2
+            until [[ "$(npm view "$pkg@$VERSION" version 2>/dev/null || true)" == "$VERSION" ]]; do
+              if (( $(date +%s) >= deadline )); then
+                echo "::error::$pkg@$VERSION not visible on the registry after 10 minutes"
+                exit 1
               fi
-              sleep 10
+              sleep 15
             done
-            echo "::error::$pkg@$VERSION not visible on the registry"
-            exit 1
+            echo "ok $pkg@$VERSION"
           done
           npm view tdl-next dist-tags
