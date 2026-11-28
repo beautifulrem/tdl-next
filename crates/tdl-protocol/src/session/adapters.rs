@@ -2,7 +2,9 @@ use std::fmt;
 use std::net::SocketAddr;
 use std::sync::{Arc, RwLock};
 
-use grammers_session::types::{ChannelState, DcOption, PeerId, PeerInfo, UpdateState, UpdatesState};
+use grammers_session::types::{
+    ChannelState, DcOption, PeerId, PeerInfo, UpdateState, UpdatesState,
+};
 use grammers_session::{BoxFuture, Session};
 
 use super::{TdlSession, TdlSessionInner, split_v4_v6};

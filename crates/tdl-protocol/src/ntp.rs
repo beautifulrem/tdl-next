@@ -99,7 +99,10 @@ pub async fn query_ntp_offset_ms(
     Ok(offset)
 }
 
-async fn resolve_ntp_target(server: &str, request_timeout: Duration) -> Result<SocketAddr, ProtocolError> {
+async fn resolve_ntp_target(
+    server: &str,
+    request_timeout: Duration,
+) -> Result<SocketAddr, ProtocolError> {
     let trimmed = server.trim();
     if trimmed.is_empty() {
         return Err(ProtocolError::InvalidLink("empty NTP server".to_string()));

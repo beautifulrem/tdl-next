@@ -524,6 +524,72 @@ impl MediaLanePool {
         res
     }
 
+    /// Invokes a CDN master-DC control/fallback RPC on the primary `dc_id` connection,
+    /// ensuring foreign primary DC `auth_key` + `export/importAuthorization` first even
+    /// when download lanes used `media_only` endpoints (`media_auth_exported`).
+    pub(crate) async fn invoke_primary_dc<R: tl::RemoteCall>(
+        &self,
+        dc_id: i32,
+        request: &R,
+    ) -> Result<R::Return, ProtocolError> {
+        let home_dc = self.session.home_dc_id();
+        if dc_id != home_dc && !self.auth_exported.read().await.contains(&dc_id) {
+            let lock = self.dc_auth_lock(dc_id).await;
+            let _guard = lock.lock().await;
+            if !self.auth_exported.read().await.contains(&dc_id) {
+                if self.config.test_dc_key.is_some() && self.session.auth_key(dc_id).is_none() {
+                    let proxy_url = self.proxy_url.read().await.clone();
+                    let primary_addr = self
+                        .session
+                        .dc_endpoint_table()
+                        .primary_addr(dc_id, self.config.use_ipv6);
+                    ensure_dc_auth_key(
+                        &self.session,
+                        dc_id,
+                        primary_addr,
+                        proxy_url.as_deref(),
+                        self.config.test_dc_key.as_ref(),
+                        self.config.use_ipv6,
+                        self.config.reconnect_timeout,
+                    )
+                    .await?;
+                }
+                let main_handle = self.main_handle.read().await.clone();
+                let tl::enums::auth::ExportedAuthorization::Authorization(exported) =
+                    invoke_dc_with_timeout(
+                        &main_handle,
+                        home_dc,
+                        &tl::functions::auth::ExportAuthorization { dc_id },
+                        self.config.reconnect_timeout,
+                    )
+                    .await
+                    .map_err(|e| tag_flood_dc(e, home_dc))?;
+                let _auth: tl::enums::auth::Authorization = invoke_dc_with_timeout(
+                    &main_handle,
+                    dc_id,
+                    &tl::functions::auth::ImportAuthorization {
+                        id: exported.id,
+                        bytes: exported.bytes,
+                    },
+                    self.config.reconnect_timeout,
+                )
+                .await
+                .map_err(|e| tag_flood_dc(e, dc_id))?;
+                self.auth_exported.write().await.insert(dc_id);
+            }
+        }
+
+        let main_handle = self.main_handle.read().await.clone();
+        let res =
+            invoke_dc_with_timeout(&main_handle, dc_id, request, self.config.reconnect_timeout)
+                .await
+                .map_err(|e| tag_flood_dc(e, dc_id));
+        if matches!(res, Err(ProtocolError::TransientDisconnect(_))) {
+            let _ = main_handle.disconnect_from_dc(dc_id);
+        }
+        res
+    }
+
     pub(crate) async fn metrics(&self) -> MediaPoolMetrics {
         let guard = self.lanes.read().await;
         let mut total_lanes = 0usize;

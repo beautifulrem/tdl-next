@@ -125,8 +125,14 @@ pub fn verify_cdn_hashes(
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum HashCoverage {
-    Complete { fetch_start: u64, fetch_end: u64 },
-    Partial { fetch_start: u64, covered_until: u64 },
+    Complete {
+        fetch_start: u64,
+        fetch_end: u64,
+    },
+    Partial {
+        fetch_start: u64,
+        covered_until: u64,
+    },
     Missing,
 }
 

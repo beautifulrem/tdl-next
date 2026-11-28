@@ -19,7 +19,7 @@ use crate::error::ProtocolError;
 use crate::fileref::to_input_file_location;
 use crate::grammers_backend::{invoke_dc_with_timeout, tag_flood_dc};
 use crate::lanes::MediaLanePool;
-use crate::types::{CdnRedirectInfo, DownloadChunk, FileHashEntry, FileLocation, MediaLanePurpose};
+use crate::types::{CdnRedirectInfo, DownloadChunk, FileHashEntry, FileLocation};
 
 type CdnSenderPoolKey = (i32, SocketAddr, Option<String>);
 type CdnSender = Sender<transport::Full, mtp::Encrypted>;
@@ -591,13 +591,7 @@ async fn invoke_master_dc<R: tl::RemoteCall>(
     master_dc_id: i32,
     req: &R,
 ) -> Result<R::Return, ProtocolError> {
-    let (_lane, lease) = lane_pool
-        .acquire_lane(master_dc_id, MediaLanePurpose::Download)
-        .await?;
-    lane_pool
-        .invoke_on_lease(&lease, req)
-        .await
-        .map_err(|e| tag_flood_dc(e, master_dc_id))
+    lane_pool.invoke_primary_dc(master_dc_id, req).await
 }
 
 async fn fetch_from_master_dc(
