@@ -12,10 +12,11 @@ pub mod error;
 pub mod input;
 pub mod state;
 pub mod terminal;
-pub mod text;
 pub mod theme;
 pub mod ui;
 pub mod worker;
+
+pub use tdl_core::text;
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -112,12 +113,17 @@ async fn run_event_loop(
         stop: Arc<AtomicBool>,
         handle: Option<std::thread::JoinHandle<()>>,
     }
-    impl Drop for StopOnDrop {
-        fn drop(&mut self) {
+    impl StopOnDrop {
+        fn join_now(&mut self) {
             self.stop.store(true, Ordering::Release);
             if let Some(handle) = self.handle.take() {
                 let _ = handle.join();
             }
+        }
+    }
+    impl Drop for StopOnDrop {
+        fn drop(&mut self) {
+            self.join_now();
         }
     }
     // Declared before `run_event_loop_with_terminal` consumes `ev_rx`, so `ev_rx`
@@ -172,7 +178,7 @@ async fn run_event_loop(
         },
     )
     .await;
-    drop(stop_guard);
+    stop_guard.join_now();
     exit
 }
 
@@ -246,7 +252,7 @@ where
                                 if matches!(cmd, UiCommand::Quit) {
                                     return Ok(TuiExit::Clean);
                                 }
-                                let _ = worker.cmd_tx.try_send(cmd);
+                                dispatch_user_command(worker, app, &mut worker_closed, cmd).await;
                             }
                             draw_now = true;
                         }
@@ -255,7 +261,7 @@ where
                                 if matches!(cmd, UiCommand::Quit) {
                                     return Ok(TuiExit::Clean);
                                 }
-                                let _ = worker.cmd_tx.try_send(cmd);
+                                dispatch_user_command(worker, app, &mut worker_closed, cmd).await;
                             }
                             draw_now = true;
                         }
@@ -322,6 +328,35 @@ where
                 .map_err(|err| TuiError::Io(std::io::Error::other(err.to_string())))?;
             dirty = false;
             last_draw = Instant::now();
+        }
+    }
+}
+
+async fn dispatch_user_command(
+    worker: &WorkerHandle,
+    app: &mut TuiApp,
+    worker_closed: &mut bool,
+    cmd: UiCommand,
+) {
+    if *worker_closed {
+        return;
+    }
+    match worker.cmd_tx.try_send(cmd) {
+        Ok(()) => {}
+        Err(tokio::sync::mpsc::error::TrySendError::Full(cmd)) => {
+            match tokio::time::timeout(Duration::from_millis(100), worker.cmd_tx.send(cmd)).await {
+                Ok(Ok(())) => {}
+                Ok(Err(_)) => *worker_closed = true,
+                Err(_) => {
+                    app.status = Some(StatusBanner {
+                        is_error: true,
+                        message: "Worker queue busy; please retry action".to_string(),
+                    });
+                }
+            }
+        }
+        Err(tokio::sync::mpsc::error::TrySendError::Closed(_)) => {
+            *worker_closed = true;
         }
     }
 }

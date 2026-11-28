@@ -1,0 +1,364 @@
+use std::fmt;
+use std::path::PathBuf;
+
+use ratatui::layout::Rect;
+use tdl_core::{Namespace, TransferId, TransferKind, TransferTask};
+use tdl_engine::{
+    AccountSummary, AuthSessionInfo, DcPoolTelemetry, DoctorReport, EngineEvent, EngineSnapshot,
+    LogoutSummary, QrStepOutcome, RateLimitKind, TdataImportOutcome, TdataInspection,
+    TwoFactorChallenge,
+};
+use tdl_protocol::{
+    CodeToken, DialogSummary, FileLocation, ForumTopicSummary, MessageSummary, PeerRefData,
+};
+use tdl_storage::{NamespaceRecord, TransferHistoryEntry};
+use zeroize::Zeroizing;
+
+use crate::config::TuiView;
+use crate::text::sanitize_single_line;
+
+/// Active pane focus inside split views (`Chats`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ChatsPaneFocus {
+    #[default]
+    ChatsList,
+    MediaList,
+}
+
+/// Interactive authentication modal state for the `Accounts` view.
+#[derive(Clone)]
+pub enum AuthModal {
+    PhoneInput {
+        phone: String,
+    },
+    CodeInput {
+        token: CodeToken,
+        code: Zeroizing<String>,
+    },
+    PasswordInput {
+        challenge: TwoFactorChallenge,
+        password: Zeroizing<String>,
+    },
+    QrLogin {
+        login_url: String,
+        expires_unix: i32,
+        status: String,
+    },
+    TdataImport {
+        path: String,
+        passcode: Zeroizing<String>,
+        editing_passcode: bool,
+        inspection: Option<TdataInspection>,
+        selected_account: usize,
+    },
+}
+
+impl fmt::Debug for AuthModal {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::PhoneInput { phone } => {
+                f.debug_struct("PhoneInput").field("phone", phone).finish()
+            }
+            Self::CodeInput { token, .. } => f
+                .debug_struct("CodeInput")
+                .field("token", token)
+                .field("code", &"[REDACTED]")
+                .finish(),
+            Self::PasswordInput { challenge, .. } => f
+                .debug_struct("PasswordInput")
+                .field("challenge", challenge)
+                .field("password", &"[REDACTED]")
+                .finish(),
+            Self::QrLogin {
+                login_url,
+                expires_unix,
+                status,
+            } => f
+                .debug_struct("QrLogin")
+                .field("login_url", login_url)
+                .field("expires_unix", expires_unix)
+                .field("status", status)
+                .finish(),
+            Self::TdataImport {
+                path,
+                editing_passcode,
+                inspection,
+                selected_account,
+                ..
+            } => f
+                .debug_struct("TdataImport")
+                .field("path", path)
+                .field("passcode", &"[REDACTED]")
+                .field("editing_passcode", editing_passcode)
+                .field("inspection", inspection)
+                .field("selected_account", selected_account)
+                .finish(),
+        }
+    }
+}
+
+/// Cached dialog entry with lazy-loaded forum topics and message history.
+#[derive(Debug, Clone)]
+pub struct ChatEntry {
+    pub dialog: DialogSummary,
+    pub topics: Vec<ForumTopicSummary>,
+    pub messages: Vec<MessageSummary>,
+    pub loaded: bool,
+    pub loading: bool,
+    pub error: Option<String>,
+}
+
+impl ChatEntry {
+    /// Returns messages in this dialog that carry media attachments.
+    pub fn media_messages(&self) -> Vec<&MessageSummary> {
+        self.messages.iter().filter(|m| m.media.is_some()).collect()
+    }
+}
+
+/// Merged account/namespace entry displayed in the `Accounts` view.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AccountEntry {
+    pub namespace: Namespace,
+    pub authenticated: bool,
+    pub app_kind: String,
+    pub home_dc: i32,
+    pub user_id: Option<i64>,
+    pub username: Option<String>,
+}
+
+/// Recorded rate-limit wait event for the `Network` diagnostics view.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RateLimitRecord {
+    pub task_id: Option<TransferId>,
+    pub dc_id: Option<i32>,
+    pub peer_id: Option<i64>,
+    pub wait_seconds: u32,
+    pub premium: bool,
+    pub kind: RateLimitKind,
+    pub until_ms: i64,
+}
+
+/// Transient footer status message.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StatusBanner {
+    pub is_error: bool,
+    pub message: String,
+}
+
+/// Recorded widget hitboxes from the most recent [`crate::render`] pass for mouse handling.
+#[derive(Debug, Clone, Default)]
+pub struct RenderHitboxes {
+    pub header_tabs: [Option<(Rect, TuiView)>; 6],
+    pub primary_list_area: Option<Rect>,
+    pub primary_list_offset: usize,
+    pub secondary_list_area: Option<Rect>,
+    pub secondary_list_offset: usize,
+}
+
+/// Commands emitted synchronously by [`crate::TuiApp`] for asynchronous execution by the worker.
+#[derive(Clone)]
+pub enum UiCommand {
+    Quit,
+    RefreshAll,
+    PauseTask(TransferId),
+    ResumeTask(TransferId),
+    CancelTask(TransferId),
+    LoadDialogs,
+    LoadChatMedia {
+        peer: PeerRefData,
+        is_forum: bool,
+    },
+    StartMediaDownload {
+        peer_title: String,
+        message: Box<MessageSummary>,
+    },
+    RefreshNetworkMetrics,
+    RefreshNetworkDiagnostics,
+    SwitchNamespace(Namespace),
+    LoginCodeStart {
+        phone: String,
+    },
+    LoginCodeComplete {
+        token: CodeToken,
+        code: Zeroizing<String>,
+    },
+    LoginPassword {
+        challenge: TwoFactorChallenge,
+        password: Zeroizing<Vec<u8>>,
+    },
+    LoginQrStart,
+    LoginQrStep,
+    InspectTdata {
+        path: Option<PathBuf>,
+        passcode: Zeroizing<Vec<u8>>,
+    },
+    ImportTdata {
+        path: Option<PathBuf>,
+        passcode: Zeroizing<Vec<u8>>,
+        account_index: Option<u32>,
+    },
+    Logout(Option<Namespace>),
+}
+
+impl fmt::Debug for UiCommand {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Quit => f.write_str("Quit"),
+            Self::RefreshAll => f.write_str("RefreshAll"),
+            Self::PauseTask(id) => f.debug_tuple("PauseTask").field(id).finish(),
+            Self::ResumeTask(id) => f.debug_tuple("ResumeTask").field(id).finish(),
+            Self::CancelTask(id) => f.debug_tuple("CancelTask").field(id).finish(),
+            Self::LoadDialogs => f.write_str("LoadDialogs"),
+            Self::LoadChatMedia { peer, is_forum } => f
+                .debug_struct("LoadChatMedia")
+                .field("peer", peer)
+                .field("is_forum", is_forum)
+                .finish(),
+            Self::StartMediaDownload {
+                peer_title,
+                message,
+            } => f
+                .debug_struct("StartMediaDownload")
+                .field("peer_title", peer_title)
+                .field("message", message)
+                .finish(),
+            Self::RefreshNetworkMetrics => f.write_str("RefreshNetworkMetrics"),
+            Self::RefreshNetworkDiagnostics => f.write_str("RefreshNetworkDiagnostics"),
+            Self::SwitchNamespace(ns) => f.debug_tuple("SwitchNamespace").field(ns).finish(),
+            Self::LoginCodeStart { phone } => f
+                .debug_struct("LoginCodeStart")
+                .field("phone", phone)
+                .finish(),
+            Self::LoginCodeComplete { token, .. } => f
+                .debug_struct("LoginCodeComplete")
+                .field("token", token)
+                .field("code", &"[REDACTED]")
+                .finish(),
+            Self::LoginPassword { challenge, .. } => f
+                .debug_struct("LoginPassword")
+                .field("challenge", challenge)
+                .field("password", &"[REDACTED]")
+                .finish(),
+            Self::LoginQrStart => f.write_str("LoginQrStart"),
+            Self::LoginQrStep => f.write_str("LoginQrStep"),
+            Self::InspectTdata { path, .. } => f
+                .debug_struct("InspectTdata")
+                .field("path", path)
+                .field("passcode", &"[REDACTED]")
+                .finish(),
+            Self::ImportTdata {
+                path,
+                account_index,
+                ..
+            } => f
+                .debug_struct("ImportTdata")
+                .field("path", path)
+                .field("passcode", &"[REDACTED]")
+                .field("account_index", account_index)
+                .finish(),
+            Self::Logout(ns) => f.debug_tuple("Logout").field(ns).finish(),
+        }
+    }
+}
+
+/// Updates delivered asynchronously from the background worker to [`crate::TuiApp`].
+#[derive(Debug, Clone)]
+pub enum WorkerUpdate {
+    EngineEvent(Box<EngineEvent>),
+    EngineSnapshot(Box<EngineSnapshot>),
+    TasksLoaded {
+        namespace: Namespace,
+        tasks: Vec<TransferTask>,
+    },
+    HistoryLoaded {
+        namespace: Namespace,
+        history: Vec<TransferHistoryEntry>,
+    },
+    DialogsLoaded {
+        dialogs: Vec<DialogSummary>,
+        error: Option<String>,
+    },
+    ChatMediaLoaded {
+        peer: PeerRefData,
+        topics: Vec<ForumTopicSummary>,
+        messages: Vec<MessageSummary>,
+        error: Option<String>,
+    },
+    NetworkMetricsLoaded {
+        pool: DcPoolTelemetry,
+        ntp_offset_ms: Option<i64>,
+    },
+    NetworkDiagnosticsLoaded {
+        pool: DcPoolTelemetry,
+        ntp_offset_ms: Option<i64>,
+        doctor: Option<Box<DoctorReport>>,
+        error: Option<String>,
+    },
+    AccountsLoaded {
+        accounts: Vec<AccountSummary>,
+        namespaces: Vec<NamespaceRecord>,
+        error: Option<String>,
+    },
+    AuthCodeSent(CodeToken),
+    AuthPasswordRequired(TwoFactorChallenge),
+    AuthQrStep(QrStepOutcome),
+    AuthCompleted(AuthSessionInfo),
+    TdataInspected(TdataInspection),
+    TdataImported(TdataImportOutcome),
+    LoggedOut(LogoutSummary),
+    StatusBanner {
+        is_error: bool,
+        message: String,
+    },
+}
+
+/// Derives a safe display name for a [`TransferTask`].
+pub fn task_name(task: &TransferTask) -> String {
+    if let Some(ref media) = task.media
+        && let Some(ref name) = media.file_name
+        && !name.trim().is_empty()
+    {
+        return sanitize_single_line(name);
+    }
+    if let Some(ref dest) = task.destination
+        && let Some(name) = dest.file_name().and_then(|s| s.to_str())
+        && !name.is_empty()
+    {
+        return sanitize_single_line(name);
+    }
+    if let Some(ref dest) = task.destination {
+        return sanitize_single_line(&dest.display().to_string());
+    }
+    match task.kind {
+        TransferKind::Download => format!("dl-{}", &task.id.to_string()[..8]),
+        TransferKind::Upload => format!("up-{}", &task.id.to_string()[..8]),
+        TransferKind::Forward => format!("fwd-{}", &task.id.to_string()[..8]),
+    }
+}
+
+/// Derives a display filename for a [`MessageSummary`] attachment.
+pub fn message_media_name(msg: &MessageSummary) -> String {
+    let Some(media) = &msg.media else {
+        return format!("msg_{}", msg.id);
+    };
+    if let Some(name) = &media.file_name
+        && !name.trim().is_empty()
+    {
+        return sanitize_single_line(name);
+    }
+    match &media.location {
+        FileLocation::Photo { id, .. } => format!("photo_{id}.jpg"),
+        FileLocation::Document { id, .. } => {
+            let ext = match media.mime_type.as_deref() {
+                Some("video/mp4") => ".mp4",
+                Some("image/jpeg") => ".jpg",
+                Some("image/png") => ".png",
+                Some("audio/mpeg") => ".mp3",
+                Some("application/pdf") => ".pdf",
+                _ => ".bin",
+            };
+            format!("{id}{ext}")
+        }
+        FileLocation::PeerPhoto { photo_id, .. } => format!("peer_photo_{photo_id}.jpg"),
+    }
+}

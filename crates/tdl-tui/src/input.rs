@@ -258,11 +258,9 @@ impl TuiApp {
                         .filter(|d| !d.loading)
                         .map(|d| (d.dialog.peer.clone(), d.dialog.is_forum));
                     if let Some((peer, is_forum)) = selected_peer {
-                        if let Some(entry) = self
-                            .dialogs
-                            .iter_mut()
-                            .find(|d| d.dialog.peer.id == peer.id)
-                        {
+                        if let Some(entry) = self.dialogs.iter_mut().find(|d| {
+                            d.dialog.peer.kind == peer.kind && d.dialog.peer.id == peer.id
+                        }) {
                             entry.loading = true;
                             entry.error = None;
                         }

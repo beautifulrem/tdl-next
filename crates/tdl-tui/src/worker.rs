@@ -2,14 +2,16 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use tdl_core::{
-    AppProfile, DESKTOP_APP_HASH, DESKTOP_APP_ID, MediaDescriptor, Namespace, TransferKind,
-    sanitize_filename_component,
+    AppProfile, DESKTOP_APP_HASH, DESKTOP_APP_ID, MediaDescriptor, Namespace, OriginRef,
+    TransferKind, TransferState, sanitize_filename_component,
 };
 use tdl_engine::{
-    CancelToken, EngineConfig, EngineEvent, EngineHandle, KernelDownloadRequest,
-    TdataAccountSelector, TdataImportOptions, inspect_tdata,
+    CancelToken, EngineConfig, EngineEvent, EngineHandle, ForwardMode, ForwardOptions,
+    KernelDownloadRequest, TdataAccountSelector, TdataImportOptions, UploadOptions, inspect_tdata,
 };
-use tdl_protocol::{GrammersBackend, HistoryQuery, MediaPool, MtprotoBackend, TdlSession};
+use tdl_protocol::{
+    GrammersBackend, HistoryQuery, LinkTarget, MediaPool, MtprotoBackend, ParsedLink, TdlSession,
+};
 use tdl_storage::{SecretStore, StorageHandle};
 use tokio::sync::{broadcast, mpsc};
 use tokio::task::JoinSet;
@@ -248,12 +250,9 @@ async fn run_worker_loop(
                             refresh_tasks_and_history(&eng, &st, &ns, limit, &tx).await;
 
                             match st.get_task(id).await {
-                                Ok(Some(task))
-                                    if task.kind == TransferKind::Download
-                                        && task.media.is_some()
-                                        && task.destination.is_some() =>
-                                {
-                                    if let (Some(media), Some(dest)) = (task.media, task.destination) {
+                                Ok(Some(task)) if task.kind == TransferKind::Download => {
+                                    if let (Some(media), Some(dest)) = (task.media, task.destination)
+                                    {
                                         let base_dir = dest
                                             .parent()
                                             .filter(|p| !p.as_os_str().is_empty())
@@ -263,10 +262,12 @@ async fn run_worker_loop(
                                             .file_name()
                                             .map(PathBuf::from)
                                             .unwrap_or_else(|| PathBuf::from("download.bin"));
-                                        let _ = tx.send(WorkerUpdate::StatusBanner {
-                                            is_error: false,
-                                            message: format!("Resumed download {id}"),
-                                        }).await;
+                                        let _ = tx
+                                            .send(WorkerUpdate::StatusBanner {
+                                                is_error: false,
+                                                message: format!("Resumed download {id}"),
+                                            })
+                                            .await;
                                         if let Err(err) = eng
                                             .run_download(
                                                 KernelDownloadRequest {
@@ -275,7 +276,7 @@ async fn run_worker_loop(
                                                     media,
                                                     base_dir,
                                                     relative_path: rel,
-                                                    create_base_dir: false,
+                                                    create_base_dir: true,
                                                     overwrite: false,
                                                     restart: false,
                                                     pause_on_cancel: true,
@@ -285,25 +286,143 @@ async fn run_worker_loop(
                                             )
                                             .await
                                         {
-                                            let _ = tx.send(WorkerUpdate::StatusBanner {
-                                                is_error: true,
-                                                message: format!("Download stopped ({id}): {err}"),
-                                            }).await;
+                                            let _ = tx
+                                                .send(WorkerUpdate::StatusBanner {
+                                                    is_error: true,
+                                                    message: format!("Download stopped ({id}): {err}"),
+                                                })
+                                                .await;
                                         }
                                         refresh_tasks_and_history(&eng, &st, &ns, limit, &tx).await;
+                                    } else {
+                                        let _ = tx
+                                            .send(WorkerUpdate::StatusBanner {
+                                                is_error: false,
+                                                message: format!("Task {id} queued"),
+                                            })
+                                            .await;
+                                    }
+                                }
+                                Ok(Some(task)) if task.kind == TransferKind::Upload => {
+                                    if let Some(src_path) = task.destination {
+                                        let _ = tx
+                                            .send(WorkerUpdate::StatusBanner {
+                                                is_error: false,
+                                                message: format!("Resumed upload {id}"),
+                                            })
+                                            .await;
+                                        match eng
+                                            .submit_upload(
+                                                UploadOptions {
+                                                    namespace: task.namespace.clone(),
+                                                    paths: vec![src_path],
+                                                    include_exts: Vec::new(),
+                                                    exclude_exts: Vec::new(),
+                                                    chat: None,
+                                                    topic_id: None,
+                                                    caption: None,
+                                                    photo: false,
+                                                    group: false,
+                                                    remove: false,
+                                                    restart: false,
+                                                },
+                                                dl_cancel,
+                                            )
+                                            .await
+                                        {
+                                            Ok(_) => {
+                                                mark_task_completed_if_still_queued(&st, task.id)
+                                                    .await;
+                                            }
+                                            Err(err) => {
+                                                let _ = tx
+                                                    .send(WorkerUpdate::StatusBanner {
+                                                        is_error: true,
+                                                        message: format!(
+                                                            "Upload stopped ({id}): {err}"
+                                                        ),
+                                                    })
+                                                    .await;
+                                            }
+                                        }
+                                        refresh_tasks_and_history(&eng, &st, &ns, limit, &tx).await;
+                                    } else {
+                                        let _ = tx
+                                            .send(WorkerUpdate::StatusBanner {
+                                                is_error: false,
+                                                message: format!("Upload task {id} queued"),
+                                            })
+                                            .await;
+                                    }
+                                }
+                                Ok(Some(task)) if task.kind == TransferKind::Forward => {
+                                    if let Some(from_url) = forward_resume_url(&task) {
+                                        let _ = tx
+                                            .send(WorkerUpdate::StatusBanner {
+                                                is_error: false,
+                                                message: format!("Resumed forward {id}"),
+                                            })
+                                            .await;
+                                        match eng
+                                            .submit_forward(
+                                                ForwardOptions {
+                                                    namespace: task.namespace.clone(),
+                                                    from: vec![from_url],
+                                                    to: None,
+                                                    topic_id: None,
+                                                    edit: None,
+                                                    mode: ForwardMode::Direct,
+                                                    silent: false,
+                                                    dry_run: false,
+                                                    single: true,
+                                                    desc: false,
+                                                    drop_author: false,
+                                                    drop_captions: false,
+                                                },
+                                                dl_cancel,
+                                            )
+                                            .await
+                                        {
+                                            Ok(_) => {
+                                                mark_task_completed_if_still_queued(&st, task.id)
+                                                    .await;
+                                            }
+                                            Err(err) => {
+                                                let _ = tx
+                                                    .send(WorkerUpdate::StatusBanner {
+                                                        is_error: true,
+                                                        message: format!(
+                                                            "Forward stopped ({id}): {err}"
+                                                        ),
+                                                    })
+                                                    .await;
+                                            }
+                                        }
+                                        refresh_tasks_and_history(&eng, &st, &ns, limit, &tx).await;
+                                    } else {
+                                        let _ = tx
+                                            .send(WorkerUpdate::StatusBanner {
+                                                is_error: false,
+                                                message: format!("Forward task {id} queued"),
+                                            })
+                                            .await;
                                     }
                                 }
                                 Ok(_) => {
-                                    let _ = tx.send(WorkerUpdate::StatusBanner {
-                                        is_error: false,
-                                        message: format!("Task {id} queued"),
-                                    }).await;
+                                    let _ = tx
+                                        .send(WorkerUpdate::StatusBanner {
+                                            is_error: false,
+                                            message: format!("Task {id} queued"),
+                                        })
+                                        .await;
                                 }
                                 Err(err) => {
-                                    let _ = tx.send(WorkerUpdate::StatusBanner {
-                                        is_error: true,
-                                        message: format!("Failed to load task {id}: {err}"),
-                                    }).await;
+                                    let _ = tx
+                                        .send(WorkerUpdate::StatusBanner {
+                                            is_error: true,
+                                            message: format!("Failed to load task {id}: {err}"),
+                                        })
+                                        .await;
                                 }
                             }
                         });
@@ -354,20 +473,24 @@ async fn run_worker_loop(
                             };
                             match eng.backend().get_history(&peer, query).await {
                                 Ok(messages) => {
-                                    let _ = tx.send(WorkerUpdate::ChatMediaLoaded {
-                                        peer_id: peer.id,
-                                        topics,
-                                        messages,
-                                        error: None,
-                                    }).await;
+                                    let _ = tx
+                                        .send(WorkerUpdate::ChatMediaLoaded {
+                                            peer,
+                                            topics,
+                                            messages,
+                                            error: None,
+                                        })
+                                        .await;
                                 }
                                 Err(err) => {
-                                    let _ = tx.send(WorkerUpdate::ChatMediaLoaded {
-                                        peer_id: peer.id,
-                                        topics,
-                                        messages: Vec::new(),
-                                        error: Some(err.to_string()),
-                                    }).await;
+                                    let _ = tx
+                                        .send(WorkerUpdate::ChatMediaLoaded {
+                                            peer,
+                                            topics,
+                                            messages: Vec::new(),
+                                            error: Some(err.to_string()),
+                                        })
+                                        .await;
                                 }
                             }
                         });
@@ -758,6 +881,46 @@ async fn build_engine_for_namespace(
         .map_err(|e| e.to_string())?,
     );
     Ok((new_engine, backend))
+}
+
+async fn mark_task_completed_if_still_queued(storage: &StorageHandle, id: tdl_core::TransferId) {
+    if let Ok(Some(cur)) = storage.get_task(id).await
+        && cur.state == TransferState::Queued
+    {
+        let now_ms = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(cur.updated_at_ms, |d| {
+                i64::try_from(d.as_millis()).unwrap_or(cur.updated_at_ms)
+            });
+        let _ = storage
+            .update_task_state(id, TransferState::Completed, None, None, now_ms)
+            .await;
+    }
+}
+
+fn forward_resume_url(task: &tdl_core::TransferTask) -> Option<String> {
+    if let Some(ParsedLink {
+        ref target,
+        message_id,
+        ..
+    }) = task.source_link
+    {
+        return Some(match target {
+            LinkTarget::Username(u) => format!("https://t.me/{u}/{message_id}"),
+            LinkTarget::ChannelId(c) | LinkTarget::NumericId(c) => {
+                format!("https://t.me/c/{c}/{message_id}")
+            }
+        });
+    }
+    if let Some(ref media) = task.media
+        && let OriginRef::Message {
+            ref peer,
+            message_id,
+        } = media.origin
+    {
+        return Some(format!("https://t.me/c/{}/{message_id}", peer.id.abs()));
+    }
+    None
 }
 
 async fn refresh_tasks_and_history(
