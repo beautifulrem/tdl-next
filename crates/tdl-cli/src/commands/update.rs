@@ -6,7 +6,7 @@ use tdl_engine::{CancelToken, UpdateOptions};
 
 use crate::cli::UpdateArgs;
 use crate::commands::{run_cancellable, shutdown_after_run, spawn_cancel_watcher};
-use crate::config::{BootstrapMode, bootstrap_engine_cancellable};
+use crate::config::bootstrap_ephemeral_engine_cancellable;
 use crate::exit_code::{CliError, CliExit};
 use crate::output::{
     OutputConfig, write_stdout_json_pretty, write_stdout_jsonl_item, write_stdout_line,
@@ -21,16 +21,9 @@ pub async fn run(
 ) -> Result<CliExit, CliError> {
     let cancel = CancelToken::new();
     let local_sig = spawn_cancel_watcher(cancel.clone(), sig_num);
-    let boot = bootstrap_engine_cancellable(
-        app,
-        BootstrapMode::AllowUnauthenticated,
-        true,
-        &cancel,
-        &local_sig,
-    )
-    .await?;
+    let boot = bootstrap_ephemeral_engine_cancellable(app, &cancel, &local_sig).await?;
 
-    let opts = UpdateOptions {
+    let mut opts = UpdateOptions {
         target_version: args.version,
         force: args.force,
         current_version: Some(env!("CARGO_PKG_VERSION").to_string()),
@@ -79,7 +72,7 @@ pub async fn run(
                     }
                     false
                 } else {
-                    prompt_confirm_cancellable(
+                    let confirmed = prompt_confirm_cancellable(
                         &format!(
                             "Update tdl {} -> {}? [y/N]: ",
                             check.current_version, check.latest_version
@@ -88,7 +81,12 @@ pub async fn run(
                         &cancel,
                         &local_sig,
                     )
-                    .await?
+                    .await?;
+                    if confirmed {
+                        // Pin exact confirmed tag to avoid TOCTOU release drift and `/releases` fallback.
+                        opts.target_version = Some(check.latest_version);
+                    }
+                    confirmed
                 }
             };
 

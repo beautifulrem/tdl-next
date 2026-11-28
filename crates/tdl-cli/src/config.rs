@@ -139,18 +139,54 @@ fn parse_positive_api_id(raw: &str) -> Result<i32, CliError> {
 /// Maximum time spent flushing storage and closing backend connections when exiting on `SIGINT`/`SIGTERM`.
 pub const SIGNAL_SHUTDOWN_TIMEOUT: Duration = Duration::from_millis(500);
 
+#[derive(Debug)]
+struct EphemeralStateDir {
+    path: std::path::PathBuf,
+}
+
+impl EphemeralStateDir {
+    fn create() -> Result<Self, CliError> {
+        let dir = std::env::temp_dir().join(format!(
+            "tdl-ephemeral-{}-{}",
+            std::process::id(),
+            tdl_core::TransferId::new()
+        ));
+        std::fs::create_dir_all(&dir)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700))?;
+        }
+        Ok(Self { path: dir })
+    }
+}
+
+impl Drop for EphemeralStateDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.path);
+    }
+}
+
 /// Active bootstrapped engine and backend handles for clean shutdown.
 #[derive(Debug)]
 pub struct BootstrappedEngine {
     pub engine: EngineHandle,
     pub backend: Arc<GrammersBackend>,
     pub app: AppConfig,
+    _ephemeral_dir: Option<EphemeralStateDir>,
 }
 
 impl BootstrappedEngine {
     pub async fn shutdown(self) -> Result<(), CliError> {
-        let res = self.engine.shutdown().await;
-        self.backend.shutdown().await;
+        let Self {
+            engine,
+            backend,
+            app: _,
+            _ephemeral_dir,
+        } = self;
+        let res = engine.shutdown().await;
+        backend.shutdown().await;
+        drop(_ephemeral_dir);
         res?;
         Ok(())
     }
@@ -161,6 +197,60 @@ impl BootstrappedEngine {
             Err(_) => Ok(()),
         }
     }
+}
+
+/// Opens a lightweight ephemeral [`BootstrappedEngine`] without touching `app.data_dir`,
+/// OS keychain, stored sessions, or `tdl.transfer.lock` (ideal for `update`).
+pub async fn bootstrap_ephemeral_engine_cancellable(
+    app: AppConfig,
+    cancel: &CancelToken,
+    sig_num: &AtomicI32,
+) -> Result<BootstrappedEngine, CliError> {
+    let boot = tokio::select! {
+        biased;
+        () = cancel.cancelled() => {
+            return Err(match crate::commands::interrupted_signal(sig_num) {
+                Some(sig) => CliError::Signal(sig),
+                None => CliError::Engine(EngineError::Canceled),
+            });
+        }
+        res = async {
+            let ephemeral = EphemeralStateDir::create()?;
+            let mut opts = StorageOptions::in_data_dir(&ephemeral.path);
+            opts.read_pool_size = 1;
+            let storage = StorageHandle::open(opts).await?;
+            let secrets = SecretStore::open(&ephemeral.path, SecretBackendMode::EncryptedFileOnly)?;
+            let mut cfg = EngineConfig::from_app_config(app.clone())?;
+            cfg.app.ntp_server = None;
+            let backend = Arc::new(
+                GrammersBackend::connect(Arc::new(TdlSession::default()), cfg.to_backend_config())
+                    .await?,
+            );
+            let engine = EngineHandle::open(
+                cfg,
+                storage,
+                secrets,
+                Arc::clone(&backend) as Arc<dyn MtprotoBackend>,
+                Arc::clone(&backend) as Arc<dyn MediaPool>,
+            )
+            .await?;
+            Ok::<BootstrappedEngine, CliError>(BootstrappedEngine {
+                engine,
+                backend,
+                app,
+                _ephemeral_dir: Some(ephemeral),
+            })
+        } => res?,
+    };
+
+    let eng_cancel = boot.engine.cancel_token();
+    let caller_cancel = cancel.clone();
+    tokio::spawn(async move {
+        caller_cancel.cancelled().await;
+        eng_cancel.cancel();
+    });
+
+    Ok(boot)
 }
 
 /// Opens `StorageHandle`, `SecretStore`, performs startup reconciliation,
@@ -298,5 +388,6 @@ pub async fn bootstrap_engine_with_reconcile(
         engine,
         backend,
         app: app_for_engine,
+        _ephemeral_dir: None,
     })
 }

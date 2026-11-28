@@ -1,7 +1,7 @@
 use std::ffi::OsString;
 use std::path::PathBuf;
 
-use clap::{ArgAction, Args, Parser, Subcommand, ValueEnum};
+use clap::{ArgAction, Args, Parser, Subcommand, ValueEnum, ValueHint};
 
 /// TDL Next — Telegram transfer toolkit (`beautifulrem/tdl-next`).
 #[derive(Debug, Parser)]
@@ -43,11 +43,23 @@ pub struct GlobalArgs {
     pub storage: Option<String>,
 
     /// Proxy URL (socks5://, http://, https://) (env: TDL_PROXY)
-    #[arg(long = "proxy", global = true, env = "TDL_PROXY", value_name = "URL")]
+    #[arg(
+        long = "proxy",
+        global = true,
+        env = "TDL_PROXY",
+        value_name = "URL",
+        value_hint = ValueHint::Url
+    )]
     pub proxy: Option<String>,
 
     /// NTP server host[:port] for clock offset sync (env: TDL_NTP)
-    #[arg(long = "ntp", global = true, env = "TDL_NTP", value_name = "HOST")]
+    #[arg(
+        long = "ntp",
+        global = true,
+        env = "TDL_NTP",
+        value_name = "HOST",
+        value_hint = ValueHint::Hostname
+    )]
     pub ntp: Option<String>,
 
     /// Reconnect timeout duration, e.g. 5m, 30s, 0 (env: TDL_RECONNECT_TIMEOUT)
@@ -79,7 +91,7 @@ pub struct GlobalArgs {
     )]
     pub limit: Option<usize>,
 
-    /// DC media connection pool size (0 = unlimited) (env: TDL_POOL)
+    /// DC media connection pool size (1..=64) (env: TDL_POOL)
     #[arg(long = "pool", global = true, env = "TDL_POOL", value_name = "N")]
     pub pool: Option<usize>,
 
@@ -240,7 +252,12 @@ pub struct LoginArgs {
     pub code_alias: bool,
 
     /// Telegram Desktop root directory, tdata directory, or executable path
-    #[arg(short = 'd', long = "desktop", value_name = "PATH")]
+    #[arg(
+        short = 'd',
+        long = "desktop",
+        value_name = "PATH",
+        value_hint = ValueHint::AnyPath
+    )]
     pub desktop: Option<PathBuf>,
 
     /// Telegram Desktop local passcode
@@ -301,11 +318,23 @@ pub struct LogoutArgs {
 #[derive(Debug, Args)]
 pub struct DownloadArgs {
     /// Telegram message URL(s)
-    #[arg(short = 'u', long = "url", value_name = "URL", value_delimiter = ',')]
+    #[arg(
+        short = 'u',
+        long = "url",
+        value_name = "URL",
+        value_delimiter = ',',
+        value_hint = ValueHint::Url
+    )]
     pub urls: Vec<String>,
 
     /// Exported chat JSON file(s)
-    #[arg(short = 'f', long = "file", value_name = "FILE", value_delimiter = ',')]
+    #[arg(
+        short = 'f',
+        long = "file",
+        value_name = "FILE",
+        value_delimiter = ',',
+        value_hint = ValueHint::FilePath
+    )]
     pub files: Vec<PathBuf>,
 
     /// Output directory for downloaded files
@@ -313,7 +342,8 @@ pub struct DownloadArgs {
         short = 'd',
         long = "dir",
         default_value = "downloads",
-        value_name = "DIR"
+        value_name = "DIR",
+        value_hint = ValueHint::DirPath
     )]
     pub dir: PathBuf,
 
@@ -408,7 +438,8 @@ pub struct UploadArgs {
         long = "path",
         required = true,
         value_name = "PATH",
-        value_delimiter = ','
+        value_delimiter = ',',
+        value_hint = ValueHint::AnyPath
     )]
     pub paths: Vec<PathBuf>,
 
@@ -607,7 +638,8 @@ pub struct ChatExportArgs {
         short = 'o',
         long = "output",
         default_value = "tdl-export.json",
-        value_name = "FILE"
+        value_name = "FILE",
+        value_hint = ValueHint::FilePath
     )]
     pub output: PathBuf,
 
@@ -644,7 +676,8 @@ pub struct ChatUsersArgs {
         short = 'o',
         long = "output",
         default_value = "tdl-users.json",
-        value_name = "FILE"
+        value_name = "FILE",
+        value_hint = ValueHint::FilePath
     )]
     pub output: PathBuf,
 
@@ -656,7 +689,12 @@ pub struct ChatUsersArgs {
 #[derive(Debug, Args)]
 pub struct BackupArgs {
     /// Destination backup file path (defaults to YYYY-MM-DD-HH_MM_SS.backup.tdl)
-    #[arg(short = 'd', long = "dst", value_name = "FILE")]
+    #[arg(
+        short = 'd',
+        long = "dst",
+        value_name = "FILE",
+        value_hint = ValueHint::FilePath
+    )]
     pub dst: Option<PathBuf>,
 
     /// Encrypt backup archive using a passphrase (.backup.tdl.enc)
@@ -671,7 +709,13 @@ pub struct BackupArgs {
 #[derive(Debug, Args)]
 pub struct RecoverArgs {
     /// Backup archive file (.backup.tdl or .backup.tdl.enc)
-    #[arg(short = 'f', long = "file", required = true, value_name = "FILE")]
+    #[arg(
+        short = 'f',
+        long = "file",
+        required = true,
+        value_name = "FILE",
+        value_hint = ValueHint::FilePath
+    )]
     pub file: PathBuf,
 
     /// Decryption passphrase for encrypted backups
@@ -752,7 +796,11 @@ pub struct ExtensionRemoveArgs {
 #[derive(Debug, Args)]
 pub struct DoctorArgs {
     /// Optional SNTP server host[:port] to probe live
-    #[arg(long = "ntp-probe", value_name = "HOST")]
+    #[arg(
+        long = "ntp-probe",
+        value_name = "HOST",
+        value_hint = ValueHint::Hostname
+    )]
     pub ntp_probe: Option<String>,
 }
 

@@ -812,3 +812,38 @@ fn extension_subcommands_honor_json_and_jsonl_output_contracts() {
         assert_eq!(parsed["deprecated"], true);
     }
 }
+
+#[test]
+fn pool_help_and_update_skip_user_data_dir_sqlite_init() {
+    let mut cmd = Cli::command();
+    let mut help_buf = Vec::new();
+    cmd.write_long_help(&mut help_buf).expect("render help");
+    let help_str = String::from_utf8(help_buf).expect("utf8 help");
+    assert!(
+        help_str.contains("(1..=64)") && !help_str.contains("0 = unlimited"),
+        "expected updated --pool help range in: {help_str}"
+    );
+
+    let tdl_bin = env!("CARGO_BIN_EXE_tdl");
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let untouched_data_dir = tmp.path().join("untouched_state");
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind ephemeral");
+    let closed_port = listener.local_addr().expect("addr").port();
+    drop(listener);
+
+    let _out = Command::new(tdl_bin)
+        .args(["update", "--dry-run"])
+        .env("HOME", tmp.path())
+        .env("TDL_DATA_DIR", &untouched_data_dir)
+        .env("TDL_DISABLE_KEYRING", "1")
+        .env(
+            "TDL_UPDATE_BASE_URL",
+            format!("http://127.0.0.1:{closed_port}"),
+        )
+        .output()
+        .expect("run update --dry-run");
+    assert!(
+        !untouched_data_dir.exists(),
+        "tdl update should not initialize user data_dir SQLite DB"
+    );
+}
