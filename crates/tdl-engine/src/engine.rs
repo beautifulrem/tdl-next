@@ -3,10 +3,10 @@ use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
 
-use tdl_core::{ExprEnvKind, Namespace, TransferId, TransferState, TransferTask};
+use tdl_core::{Namespace, TransferId, TransferState, TransferTask};
 use tdl_protocol::{CodeToken, MediaPool, MtprotoBackend, TakeoutConfig, TakeoutSessionId};
 use tdl_storage::{
-    MigrationReport, ReconcileReport, SecretStore, StorageHandle, TransferHistoryEntry,
+    ReconcileReport, RecoverReport, SecretStore, StorageHandle, TransferHistoryEntry,
 };
 use tokio::sync::{Mutex, RwLock, broadcast};
 
@@ -25,13 +25,13 @@ use crate::services::auth::{
     AuthSessionInfo, LoginStepOutcome, QrStepOutcome, TdataAccountSelector, TdataImportOptions,
     TdataImportOutcome, TdataInspection, TwoFactorChallenge,
 };
+use crate::services::backup::{BackupOptions, BackupSummary, RecoverOptions};
 use crate::services::chat::{
     ChatDialogRecord, ChatExportOptions, ChatExportSummary, ChatUsersOptions, ChatUsersSummary,
 };
 use crate::services::dl::{DownloadOptions, DownloadSummary, ServeSession};
 use crate::services::doctor::DoctorReport;
 use crate::services::forward::{ForwardOptions, ForwardSummary};
-use crate::services::migrate::{BackupOptions, BackupSummary, MigrateOptions, RecoverOptions};
 use crate::services::up::{UploadOptions, UploadSummary};
 use crate::services::update::{UpdateApplyResult, UpdateCheckResult, UpdateOptions};
 use crate::takeout::{TakeoutLease, TakeoutManager};
@@ -509,11 +509,6 @@ impl EngineHandle {
         )
     }
 
-    /// Returns Go-compatible `-` introspection field descriptions for `kind`.
-    pub fn introspect_fields(kind: ExprEnvKind) -> String {
-        crate::services::introspect_fields(kind)
-    }
-
     /// Executes the headless `dl` pipeline (URLs, JSON exports, `--group`, filters, templates,
     /// `--rewrite-ext`, post-rewrite `--skip-same`, `--continue`/`--restart`, takeout).
     pub async fn submit_download(
@@ -550,7 +545,7 @@ impl EngineHandle {
     }
 
     /// Executes the headless `up` pipeline (directory walk, `.thumb` pairing/validation, MP4 metadata,
-    /// `--to`/`--caption` expressions, `--group` albums <= 10, idempotency, post-confirm `--rm`).
+    /// `--chat`/`--topic`/`--caption`, `--group` albums <= 10, idempotency, post-confirm `--rm`).
     pub async fn submit_upload(
         &self,
         opts: UploadOptions,
@@ -579,13 +574,12 @@ impl EngineHandle {
         crate::services::forward::submit_forward(self, opts, cancel).await
     }
 
-    /// Lists non-blocked, accessible dialogs with optional `expr` filter and forum topics.
+    /// Lists non-blocked, accessible dialogs and forum topics.
     pub async fn list_chats(
         &self,
-        filter_expr: Option<&str>,
         cancel: &CancelToken,
     ) -> Result<Vec<ChatDialogRecord>, EngineError> {
-        crate::services::chat::list_chats(self, filter_expr, cancel).await
+        crate::services::chat::list_chats(self, cancel).await
     }
 
     /// Streams chat history/replies to an atomic JSON export (`time`/`id`/`last`, `--topic`/`--reply`,
@@ -709,32 +703,17 @@ impl EngineHandle {
         crate::services::account::logout(self, namespace).await
     }
 
-    /// Migrates legacy Go `tdl` storage (`bolt`, `file`, `data.kv`, `.backup.tdl`) into SQLite + `SecretStore`.
-    pub async fn migrate_legacy(
-        &self,
-        opts: MigrateOptions,
-    ) -> Result<MigrationReport, EngineError> {
-        crate::services::migrate::migrate_legacy(self, opts).await
-    }
-
-    /// Exports all namespaces into a Go-compatible `.backup.tdl` or encrypted `.backup.tdl.enc` archive.
+    /// Exports all namespaces into a native `.backup.tdl` or encrypted `.backup.tdl.enc` archive.
     pub async fn backup(&self, opts: BackupOptions) -> Result<BackupSummary, EngineError> {
-        crate::services::migrate::backup(self, opts).await
+        crate::services::backup::backup(self, opts).await
     }
 
     /// Restores a `.backup.tdl` or encrypted `.backup.tdl.enc` archive into SQLite + `SecretStore`.
-    pub async fn recover(&self, opts: RecoverOptions) -> Result<MigrationReport, EngineError> {
-        crate::services::migrate::recover(self, opts).await
+    pub async fn recover(&self, opts: RecoverOptions) -> Result<RecoverReport, EngineError> {
+        crate::services::backup::recover(self, opts).await
     }
 
-    /// Idempotently auto-imports legacy `bolt`/`data.kv` data on startup when storage is empty.
-    pub async fn auto_import_legacy_on_startup(
-        &self,
-    ) -> Result<Option<MigrationReport>, EngineError> {
-        crate::services::migrate::auto_import_legacy_on_startup(self).await
-    }
-
-    /// Collects secret-free diagnostics across config, SQLite, secrets, legacy sources, pool, NTP, and DCs.
+    /// Collects secret-free diagnostics across config, SQLite, secrets, pool, NTP, and DCs.
     pub async fn doctor_diagnostics(
         &self,
         ntp_probe: Option<&str>,

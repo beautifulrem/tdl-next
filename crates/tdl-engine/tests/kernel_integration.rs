@@ -2579,7 +2579,7 @@ async fn cancellation_cleans_staging_and_releases_pool_slots() {
         .submit_forward(
             tdl_engine::ForwardOptions {
                 from: vec!["https://t.me/restr7703/1".into()],
-                to_expr: Some("\"dst7704\"".into()),
+                to: Some("dst7704".into()),
                 mode: tdl_engine::ForwardMode::Clone,
                 ..Default::default()
             },

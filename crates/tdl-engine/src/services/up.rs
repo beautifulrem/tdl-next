@@ -4,13 +4,8 @@ use std::time::UNIX_EPOCH;
 
 use serde::{Deserialize, Serialize};
 use sha2::{Digest as _, Sha256};
-use tdl_core::{
-    CompiledExpr, ExprEnvKind, ExprEvaluator, ExprInputMode, Namespace, TransferId, UploadEnv,
-    resolve_expr_input,
-};
-use tdl_protocol::{
-    AudioMeta, MessageEntityData, PeerRefData, ProtocolError, SendMediaRequest, VideoMeta,
-};
+use tdl_core::{Namespace, TransferId};
+use tdl_protocol::{AudioMeta, MessageEntityData, PeerRefData, SendMediaRequest, VideoMeta};
 
 use crate::cancel::CancelToken;
 use crate::engine::EngineHandle;
@@ -18,8 +13,8 @@ use crate::error::EngineError;
 use crate::mp4;
 use crate::scheduler::{KernelUploadRequest, now_unix_ms};
 use crate::services::{
-    compile_destination_expr, deterministic_transfer_id, html, matches_ext_filters, mime,
-    normalize_ext_filters, peer_kind_tag, resolve_peer_str, retry_on_flood, retry_on_flood_raw,
+    deterministic_transfer_id, html, matches_ext_filters, mime, normalize_ext_filters,
+    peer_kind_tag, resolve_peer_str, retry_on_flood,
 };
 
 const MAX_GROUP_SIZE: usize = 10;
@@ -33,8 +28,7 @@ pub struct UploadOptions {
     pub exclude_exts: Vec<String>,
     pub chat: Option<String>,
     pub topic_id: Option<i32>,
-    pub to_expr: Option<String>,
-    pub caption_expr: Option<String>,
+    pub caption: Option<String>,
     pub photo: bool,
     pub group: bool,
     pub remove: bool,
@@ -120,14 +114,15 @@ pub(crate) async fn submit_upload(
             "missing upload paths".to_string(),
         ));
     }
-    if opts.topic_id.is_some_and(|t| t != 0) && opts.chat.is_none() {
+    if opts.topic_id.is_some_and(|t| t < 0) {
         return Err(EngineError::InvalidInput(
-            "--chat should be set when --topic is set".to_string(),
+            "--topic must be positive".to_string(),
         ));
     }
-    if opts.chat.is_some() && opts.to_expr.is_some() {
+    let topic_id = opts.topic_id.filter(|&t| t > 0);
+    if topic_id.is_some() && opts.chat.is_none() {
         return Err(EngineError::InvalidInput(
-            "conflicting flags: --chat and --to cannot be set at the same time".to_string(),
+            "--chat should be set when --topic is set".to_string(),
         ));
     }
     let include_exts = normalize_ext_filters(&opts.include_exts);
@@ -145,45 +140,25 @@ pub(crate) async fn submit_upload(
         ));
     }
 
-    let known_peers = build_known_peer_set(engine, &opts.namespace, &cancel).await?;
-    let mut peer_cache: HashMap<String, PeerRefData> = HashMap::new();
-    let compiled_to = compile_destination_expr(
-        engine,
-        opts.to_expr.as_deref(),
-        ExprEnvKind::UploadEnv,
-        &known_peers,
-        &mut peer_cache,
-        &cancel,
-    )
-    .await?;
-    let compiled_caption: Option<CompiledExpr> = match opts.caption_expr.as_deref() {
-        Some(raw) if !raw.trim().is_empty() => {
-            let resolved = resolve_expr_input(raw, ExprInputMode::Caption, |_| false)?
-                .unwrap_or_else(|| r#""""#.to_string());
-            Some(ExprEvaluator::compile(&resolved)?)
-        }
-        _ => None,
-    };
-
-    let fixed_chat_peer: Option<PeerRefData> = match opts.chat.as_deref() {
-        Some(c) => Some(resolve_peer_str(engine, c, &cancel).await?),
-        None => None,
+    let target_peer = resolve_peer_str(engine, opts.chat.as_deref().unwrap_or(""), &cancel).await?;
+    let (caption, caption_entities) = match opts.caption.as_deref() {
+        Some(raw) if !raw.trim().is_empty() => html::parse_telegram_html(raw)?,
+        _ => (String::new(), Vec::new()),
     };
 
     let mut prepared = Vec::with_capacity(discovered.len());
-    let mut routing_ctx = UploadRoutingCtx {
-        opts: &opts,
-        fixed_chat_peer: fixed_chat_peer.as_ref(),
-        compiled_to: compiled_to.as_ref(),
-        compiled_caption: compiled_caption.as_ref(),
-        peer_cache: &mut peer_cache,
-        cancel: &cancel,
-    };
     for file in discovered {
         if cancel.is_cancelled() {
             return Err(EngineError::Canceled);
         }
-        let item = prepare_upload_item(engine, file, &mut routing_ctx).await?;
+        let item = prepare_upload_item(
+            file,
+            &opts,
+            &target_peer,
+            topic_id,
+            &caption,
+            &caption_entities,
+        )?;
         prepared.push(item);
     }
 
@@ -540,68 +515,14 @@ fn find_and_validate_thumb(file_path: &Path) -> Result<Option<PathBuf>, EngineEr
     Ok(Some(thumb_path))
 }
 
-async fn build_known_peer_set(
-    engine: &EngineHandle,
-    ns: &Namespace,
-    cancel: &CancelToken,
-) -> Result<HashSet<String>, EngineError> {
-    let mut peers = HashSet::new();
-    match retry_on_flood_raw(engine, cancel, || engine.backend().list_dialogs()).await? {
-        Ok(dialogs) => {
-            for d in dialogs {
-                peers.insert(d.peer.id.to_string());
-                if let Some(u) = d.username
-                    && !u.is_empty()
-                {
-                    peers.insert(u.clone());
-                    peers.insert(format!("@{u}"));
-                }
-            }
-        }
-        Err(err)
-            if matches!(
-                err,
-                ProtocolError::FloodWait { .. } | ProtocolError::DcFloodWait { .. }
-            ) =>
-        {
-            return Err(EngineError::from(err));
-        }
-        Err(_) => {}
-    }
-    if let Ok(cached) = engine.storage().list_peers(ns).await {
-        for p in cached {
-            peers.insert(p.id.to_string());
-            if let Some(u) = p.username
-                && !u.is_empty()
-            {
-                peers.insert(u.clone());
-                peers.insert(format!("@{u}"));
-            }
-        }
-    }
-    Ok(peers)
-}
-
-struct UploadRoutingCtx<'a> {
-    opts: &'a UploadOptions,
-    fixed_chat_peer: Option<&'a PeerRefData>,
-    compiled_to: Option<&'a CompiledExpr>,
-    compiled_caption: Option<&'a CompiledExpr>,
-    peer_cache: &'a mut HashMap<String, PeerRefData>,
-    cancel: &'a CancelToken,
-}
-
-async fn prepare_upload_item(
-    engine: &EngineHandle,
+fn prepare_upload_item(
     file: DiscoveredFile,
-    ctx: &mut UploadRoutingCtx<'_>,
+    opts: &UploadOptions,
+    target: &PeerRefData,
+    topic_id: Option<i32>,
+    caption: &str,
+    caption_entities: &[MessageEntityData],
 ) -> Result<PreparedUploadItem, EngineError> {
-    let opts = ctx.opts;
-    let fixed_chat_peer = ctx.fixed_chat_peer;
-    let compiled_to = ctx.compiled_to;
-    let compiled_caption = ctx.compiled_caption;
-    let peer_cache = &mut *ctx.peer_cache;
-    let cancel = ctx.cancel;
     let upload_name = file
         .path
         .file_name()
@@ -654,49 +575,6 @@ async fn prepare_upload_item(
             (UploadKind::Document, None)
         };
 
-    let env = UploadEnv {
-        file_path: file.path.display().to_string(),
-        file_name: stem.clone(),
-        file_ext: dot_ext,
-        thumb_path: file
-            .thumb_path
-            .as_ref()
-            .map(|p| p.display().to_string())
-            .unwrap_or_default(),
-        mime: mime_type.clone(),
-    };
-
-    let (target, topic_id) = if let Some(peer) = fixed_chat_peer {
-        (peer.clone(), opts.topic_id.filter(|&t| t > 0))
-    } else if let Some(to_prog) = compiled_to {
-        let route = to_prog.eval_route_target_env(&env)?;
-        let peer_key = route.peer.trim().to_string();
-        let peer = if let Some(cached) = peer_cache.get(&peer_key) {
-            cached.clone()
-        } else {
-            let resolved = resolve_peer_str(engine, &peer_key, cancel).await?;
-            peer_cache.insert(peer_key, resolved.clone());
-            resolved
-        };
-        (peer, route.thread.filter(|&t| t > 0))
-    } else {
-        let peer = if let Some(cached) = peer_cache.get("") {
-            cached.clone()
-        } else {
-            let resolved = resolve_peer_str(engine, "", cancel).await?;
-            peer_cache.insert(String::new(), resolved.clone());
-            resolved
-        };
-        (peer, None)
-    };
-
-    let (caption, caption_entities) = if let Some(cap_prog) = compiled_caption {
-        let html_str = cap_prog.eval_string_env(&env)?;
-        html::parse_telegram_html(&html_str)?
-    } else {
-        (String::new(), Vec::new())
-    };
-
     Ok(PreparedUploadItem {
         file,
         upload_name,
@@ -704,10 +582,10 @@ async fn prepare_upload_item(
         mime_type,
         kind,
         audio_meta,
-        target,
+        target: target.clone(),
         topic_id,
-        caption,
-        caption_entities,
+        caption: caption.to_string(),
+        caption_entities: caption_entities.to_vec(),
     })
 }
 
@@ -726,7 +604,7 @@ fn group_upload_batches(
             current.len() < MAX_GROUP_SIZE
                 && first.target.kind == item.target.kind
                 && first.target.id == item.target.id
-                && first.topic_id == item.topic_id
+                && first.topic_id.filter(|&t| t > 0) == item.topic_id.filter(|&t| t > 0)
                 && first.kind.can_group_with(item.kind)
         } else {
             false

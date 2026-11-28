@@ -3,9 +3,7 @@ use std::path::PathBuf;
 use serde::{Deserialize, Serialize};
 use tdl_core::StorageKind;
 use tdl_protocol::ProxyConfig;
-use tdl_storage::{
-    LegacyMigrator, LegacySourceKind, SecretBackendKind, verify_strict_existing_file,
-};
+use tdl_storage::{SecretBackendKind, verify_strict_existing_file};
 
 use crate::engine::EngineHandle;
 use crate::error::EngineError;
@@ -68,13 +66,6 @@ pub struct SecretDiagnostics {
     pub stored_accounts_count: usize,
 }
 
-/// Detected legacy Go `tdl` storage source info.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct LegacySourceInfo {
-    pub kind: String,
-    pub path: PathBuf,
-}
-
 /// SNTP clock synchronization diagnostics.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct NtpDiagnostics {
@@ -104,7 +95,6 @@ pub struct DoctorReport {
     pub config: RedactedConfigReport,
     pub storage: StorageDiagnostics,
     pub secrets: SecretDiagnostics,
-    pub legacy_sources: Vec<LegacySourceInfo>,
     pub pool: DcPoolTelemetry,
     pub ntp: NtpDiagnostics,
     pub connectivity: ConnectivityDiagnostics,
@@ -178,8 +168,6 @@ pub(crate) async fn doctor_diagnostics(
 
     let storage_kind = match app.storage.kind {
         StorageKind::Sqlite => "sqlite",
-        StorageKind::Bolt => "bolt",
-        StorageKind::File => "file",
     }
     .to_string();
 
@@ -242,28 +230,6 @@ pub(crate) async fn doctor_diagnostics(
         stored_accounts_count,
     };
 
-    let legacy_sources = LegacyMigrator::detect_sources(&app.data_dir)
-        .into_iter()
-        .map(|src| match src {
-            LegacySourceKind::BoltDir(path) => LegacySourceInfo {
-                kind: "bolt_dir".to_string(),
-                path,
-            },
-            LegacySourceKind::LegacyBboltFile(path) => LegacySourceInfo {
-                kind: "legacy_bbolt".to_string(),
-                path,
-            },
-            LegacySourceKind::FileKv(path) => LegacySourceInfo {
-                kind: "file_kv".to_string(),
-                path,
-            },
-            LegacySourceKind::BackupArchive(path) => LegacySourceInfo {
-                kind: "backup_archive".to_string(),
-                path,
-            },
-        })
-        .collect();
-
     let pool = engine.pool_metrics().await;
 
     let (probe_server, probe_offset_ms, probe_error) = match ntp_probe {
@@ -315,7 +281,6 @@ pub(crate) async fn doctor_diagnostics(
         config,
         storage,
         secrets,
-        legacy_sources,
         pool,
         ntp,
         connectivity,

@@ -6,9 +6,10 @@ use async_trait::async_trait;
 use sha2::{Digest as _, Sha256};
 use tdl_core::{AppConfig, LinkTarget, MediaDescriptor, Namespace, OriginRef, PeerIdKind};
 use tdl_engine::{
-    CancelToken, ChatExportOptions, ChatExportType, ChatUsersOptions, DownloadOptions,
-    EngineConfig, EngineError, EngineEvent, EngineHandle, ForwardMode, ForwardOptions,
-    KernelDownloadRequest, KernelUploadRequest, ServeMediaEntry, UploadOptions,
+    AdaptiveConcurrencyController, AdaptiveConfig, CancelToken, ChatExportOptions, ChatExportType,
+    ChatUsersOptions, DownloadOptions, EngineConfig, EngineError, EngineEvent, EngineHandle,
+    ForwardMode, ForwardOptions, KernelDownloadRequest, KernelUploadRequest, ServeMediaEntry,
+    UploadOptions,
 };
 use tdl_protocol::{
     AppConfigHints, AuthOutcome, BackendConfig, CdnRedirectInfo, CodeToken, DcEndpointTable,
@@ -886,7 +887,7 @@ async fn g06_dl_and_chat_metadata_rpcs_retry_on_flood_and_preserve_permission_sk
 
     // 2. list_chats: hits FloodWait on list_dialogs and list_forum_topics
     let chats = engine
-        .list_chats(None, &cancel)
+        .list_chats(&cancel)
         .await
         .expect("list_chats should retry flood waits");
     assert_eq!(chats.len(), 1);
@@ -1492,7 +1493,7 @@ async fn g07_and_g08_real_cluster_protocol_tagging_numeric_resolve_and_noforward
         .submit_forward(
             ForwardOptions {
                 from: vec!["https://t.me/restr2001/11".to_string()],
-                to_expr: Some("\"restr2001\"".to_string()),
+                to: Some("restr2001".to_string()),
                 dry_run: true,
                 ..ForwardOptions::default()
             },
@@ -1508,7 +1509,7 @@ async fn g07_and_g08_real_cluster_protocol_tagging_numeric_resolve_and_noforward
 }
 
 #[tokio::test]
-async fn g11_compile_destination_expr_propagates_peer_errors_and_preserves_valid_exprs() {
+async fn g11_resolve_peer_propagates_errors_and_rejects_invalid_targets() {
     let payload = vec![0x42u8; 4096];
     let mock = Arc::new(AdversarialMock {
         payload: payload.clone(),
@@ -1535,7 +1536,7 @@ async fn g11_compile_destination_expr_propagates_peer_errors_and_preserves_valid
             .submit_forward(
                 ForwardOptions {
                     from: vec!["https://t.me/advchan/11".to_string()],
-                    to_expr: Some(to_target.to_string()),
+                    to: Some(to_target.to_string()),
                     dry_run: true,
                     ..ForwardOptions::default()
                 },
@@ -1549,7 +1550,7 @@ async fn g11_compile_destination_expr_propagates_peer_errors_and_preserves_valid
         );
     }
 
-    // 2. upload --to nonexistent_peer under USERNAME_NOT_OCCUPIED -> NotFound
+    // 2. upload --chat nonexistent_peer under USERNAME_NOT_OCCUPIED -> NotFound
     let up_file = tmp.path().join("advchan.bin");
     std::fs::write(&up_file, &payload).expect("write upload sample");
     mock.resolve_peer_errors
@@ -1560,7 +1561,7 @@ async fn g11_compile_destination_expr_propagates_peer_errors_and_preserves_valid
         .submit_upload(
             UploadOptions {
                 paths: vec![up_file.clone()],
-                to_expr: Some("nonexistent_peer".to_string()),
+                chat: Some("nonexistent_peer".to_string()),
                 ..UploadOptions::default()
             },
             cancel.clone(),
@@ -1569,67 +1570,58 @@ async fn g11_compile_destination_expr_propagates_peer_errors_and_preserves_valid
         .expect_err("USERNAME_NOT_OCCUPIED must propagate as NotFound");
     assert!(
         matches!(not_found_err, EngineError::NotFound(_)),
-        "expected NotFound for upload --to nonexistent_peer, got {not_found_err:?}"
+        "expected NotFound for upload --chat nonexistent_peer, got {not_found_err:?}"
     );
 
-    // 3. Legitimate --to expressions still compile and route correctly:
-    //    - bare UploadEnv identifier `FileName` (evaluates to "advchan" from `advchan.bin`)
-    //    - `From.ID` expression in forward
-    //    - `{Peer: ...}` map expression in forward
-    //    - expression file path
+    // 3. Valid typed upload --chat and forward --to --topic succeed
     let up_ok = engine
         .submit_upload(
             UploadOptions {
                 paths: vec![up_file],
-                to_expr: Some("FileName".to_string()),
+                chat: Some("advchan".to_string()),
                 ..UploadOptions::default()
             },
             cancel.clone(),
         )
         .await
-        .expect("upload --to FileName should compile and route");
+        .expect("upload --chat advchan should succeed");
     assert_eq!(up_ok.uploaded.len(), 1);
 
-    let expr_file = tmp.path().join("dest_router.expr");
-    std::fs::write(&expr_file, r#"From.ID == 2001 ? "advchan" : """#).expect("write expr file");
+    let fwd_ok = engine
+        .submit_forward(
+            ForwardOptions {
+                from: vec!["https://t.me/advchan/11".to_string()],
+                to: Some("advchan".to_string()),
+                topic_id: Some(4),
+                dry_run: true,
+                ..ForwardOptions::default()
+            },
+            cancel.clone(),
+        )
+        .await
+        .expect("forward --to advchan --topic 4 should succeed");
+    assert_eq!(fwd_ok.dry_run_count, 1);
+    assert_eq!(fwd_ok.dry_run_items[0].topic_id, Some(4));
 
-    for valid_expr in [
-        r#"From.ID == 2001 ? "advchan" : """#,
-        r#"{ Peer: "advchan", Thread: 4 }"#,
-        expr_file.to_str().expect("utf8 path"),
-    ] {
-        let fwd_ok = engine
+    // Malformed / expression-like peer strings fail fast with InvalidInput (not NotFound)
+    for bad_target in ["1 + ", r#"{ Peer: "advchan" }"#, "From.ID", "@bad peer"] {
+        let bad_err = engine
             .submit_forward(
                 ForwardOptions {
                     from: vec!["https://t.me/advchan/11".to_string()],
-                    to_expr: Some(valid_expr.to_string()),
+                    to: Some(bad_target.to_string()),
                     dry_run: true,
                     ..ForwardOptions::default()
                 },
                 cancel.clone(),
             )
             .await
-            .unwrap_or_else(|e| panic!("forward --to '{valid_expr}' should succeed: {e}"));
-        assert_eq!(fwd_ok.dry_run_count, 1);
+            .expect_err("malformed peer target must fail");
+        assert!(
+            matches!(bad_err, EngineError::InvalidInput(_)),
+            "expected InvalidInput for '{bad_target}', got {bad_err:?}"
+        );
     }
-
-    // Bare `From.ID` evaluates to int (InvalidInput), confirming it wasn't swallowed as a peer
-    let from_id_err = engine
-        .submit_forward(
-            ForwardOptions {
-                from: vec!["https://t.me/advchan/11".to_string()],
-                to_expr: Some("From.ID".to_string()),
-                dry_run: true,
-                ..ForwardOptions::default()
-            },
-            cancel,
-        )
-        .await
-        .expect_err("From.ID returns int, not route string");
-    assert!(
-        matches!(from_id_err, EngineError::InvalidInput(_)),
-        "expected InvalidInput for bare From.ID, got {from_id_err:?}"
-    );
 
     engine.shutdown().await.expect("shutdown");
 }
@@ -1703,4 +1695,38 @@ async fn g12_dl_export_file_propagates_auth_required_without_numeric_id_fallback
     );
 
     engine.shutdown().await.expect("shutdown");
+}
+
+#[test]
+fn tier5_adaptive_sub_4ms_min_rtt_backs_off_on_spikes_and_ignores_loopback_jitter() {
+    let cfg = AdaptiveConfig {
+        enabled: true,
+        min_workers: 1,
+        max_workers: 12,
+        rtt_spike_factor_num: 5,
+        rtt_spike_factor_den: 2,
+        increase_streak: 4,
+    };
+    let ctrl = AdaptiveConcurrencyController::new(cfg);
+
+    // 1. Sub-4ms loopback jitter (0ms..=3ms) must never falsely trigger RTT-spike backoff.
+    for i in 0..28u64 {
+        ctrl.on_chunk_success(1, Duration::from_millis(i % 4), 524_288);
+    }
+    assert_eq!(ctrl.target_workers(1, 12), 9);
+
+    // 2. Ramp up on steady 2ms RTT (min_rtt == 2), then feed sustained 1000ms RTT spikes.
+    for _ in 0..28 {
+        ctrl.on_chunk_success(2, Duration::from_millis(2), 524_288);
+    }
+    let before = ctrl.target_workers(2, 12);
+    assert_eq!(before, 9);
+    for _ in 0..5 {
+        ctrl.on_chunk_success(2, Duration::from_millis(1000), 524_288);
+    }
+    let after = ctrl.target_workers(2, 12);
+    assert!(
+        after < before,
+        "expected target_workers to decrease from {before} after 1000ms spikes with min_rtt=2ms, got {after}"
+    );
 }

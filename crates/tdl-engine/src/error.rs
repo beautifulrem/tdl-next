@@ -103,7 +103,6 @@ impl From<CoreError> for EngineError {
             CoreError::InvalidConfig(msg)
             | CoreError::InvalidNamespace(msg)
             | CoreError::InvalidLink(msg)
-            | CoreError::ExprError(msg)
             | CoreError::TemplateError(msg)
             | CoreError::InvalidExport(msg)
             | CoreError::TdataError(msg)

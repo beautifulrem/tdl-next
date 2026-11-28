@@ -6,9 +6,8 @@ use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use tdl_core::{
-    CompiledExpr, ExportStreamParser, ExprEvaluator, FileTemplateContext, LinkTarget,
-    MediaDescriptor, MessageSourceInput, Namespace, SafePath, TemplateRenderer, TransferId,
-    parse_message_source,
+    CompiledTemplate, ExportStreamParser, FileTemplateContext, LinkTarget, MediaDescriptor,
+    MessageSourceInput, Namespace, SafePath, TemplateRenderer, TransferId, parse_message_source,
 };
 use tdl_protocol::{MessageSummary, PeerIdKind, PeerRefData};
 use tokio::task::JoinSet;
@@ -21,7 +20,7 @@ use crate::scheduler::{KernelDownloadRequest, KernelDownloadResult};
 use crate::serve_stream::{ServeAllowlist, ServeMediaEntry};
 use crate::services::{
     deterministic_transfer_id, expand_grouped_messages, matches_ext_filters, media_display_name,
-    message_to_env_message, normalize_ext_filters, peer_kind_tag, retry_on_flood,
+    normalize_ext_filters, peer_kind_tag, retry_on_flood,
 };
 use crate::takeout::TakeoutLease;
 
@@ -39,7 +38,6 @@ pub struct DownloadOptions {
     pub mime_filters: Vec<String>,
     pub min_size: Option<u64>,
     pub max_size: Option<u64>,
-    pub filter_expr: Option<String>,
     pub rewrite_ext: bool,
     pub skip_same: bool,
     pub desc: bool,
@@ -62,7 +60,6 @@ impl Default for DownloadOptions {
             mime_filters: Vec::new(),
             min_size: None,
             max_size: None,
-            filter_expr: None,
             rewrite_ext: false,
             skip_same: false,
             desc: false,
@@ -133,11 +130,6 @@ pub(crate) async fn submit_download(
         )));
     }
 
-    let compiled_filter: Option<CompiledExpr> = match opts.filter_expr.as_deref() {
-        Some(expr) if !expr.trim().is_empty() => Some(ExprEvaluator::compile(expr)?),
-        _ => None,
-    };
-
     let template_str = if opts.template.trim().is_empty() {
         engine.config().app.dl_template.clone()
     } else {
@@ -164,7 +156,6 @@ pub(crate) async fn submit_download(
         &opts,
         &include_exts,
         &exclude_exts,
-        compiled_filter.as_ref(),
         &compiled_template,
         dialog_specs,
         takeout_lease.clone(),
@@ -189,8 +180,7 @@ async fn execute_download_plan(
     opts: &DownloadOptions,
     include_exts: &[String],
     exclude_exts: &[String],
-    compiled_filter: Option<&CompiledExpr>,
-    compiled_template: &tdl_core::CompiledTemplate,
+    compiled_template: &CompiledTemplate,
     dialog_specs: Vec<DialogSourceSpec>,
     takeout_lease: Option<Arc<TakeoutLease>>,
     cancel: &CancelToken,
@@ -309,13 +299,6 @@ async fn execute_download_plan(
                         summary.skipped_filtered += 1;
                         continue;
                     }
-                    if let Some(expr) = compiled_filter {
-                        let env = message_to_env_message(&m);
-                        if !expr.eval_bool_env(&env)? {
-                            summary.skipped_filtered += 1;
-                            continue;
-                        }
-                    }
 
                     let ctx = FileTemplateContext::from_raw(
                         spec.peer.id,
@@ -326,7 +309,7 @@ async fn execute_download_plan(
                         size_opt.unwrap_or(0),
                         now_secs,
                     );
-                    let rendered = compiled_template.render(&ctx.to_value())?;
+                    let rendered = compiled_template.render(&ctx)?;
                     let rel_path = PathBuf::from(&rendered);
                     let final_safe =
                         SafePath::resolve_contained_or_create_base(&opts.dir, &rel_path)?;

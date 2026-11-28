@@ -47,20 +47,18 @@ pub use services::auth::{
     AuthSessionInfo, LoginStepOutcome, QrStepOutcome, TdataAccountSelector, TdataAccountSummary,
     TdataImportOptions, TdataImportOutcome, TdataInspection, TwoFactorChallenge, inspect_tdata,
 };
+pub use services::backup::{BackupOptions, BackupSummary, RecoverOptions};
 pub use services::chat::{
     ChatDialogRecord, ChatExportOptions, ChatExportSummary, ChatExportType, ChatTopicRecord,
     ChatUsersOptions, ChatUsersSummary, format_chats_json, format_chats_jsonl, format_chats_table,
 };
 pub use services::dl::{DownloadOptions, DownloadSummary, ServeSession};
 pub use services::doctor::{
-    ConnectivityDiagnostics, DoctorReport, LegacySourceInfo, NtpDiagnostics, RedactedConfigReport,
+    ConnectivityDiagnostics, DoctorReport, NtpDiagnostics, RedactedConfigReport,
     RedactedProxyReport, SecretDiagnostics, StorageDiagnostics, format_doctor_json,
     format_doctor_table,
 };
 pub use services::forward::{ForwardDryRunItem, ForwardMode, ForwardOptions, ForwardSummary};
-pub use services::migrate::{
-    BackupOptions, BackupSummary, MigrateOptions, MigrateSource, RecoverOptions,
-};
 pub use services::up::{UploadOptions, UploadSummary, UploadedItemResult};
 pub use services::update::{
     UpdateApplyResult, UpdateCheckResult, UpdateOptions, UpdatePublicKey, VersionCompare,
@@ -68,3 +66,4 @@ pub use services::update::{
     parse_checksums_txt,
 };
 pub use takeout::{TakeoutLease, TakeoutManager};
+pub use tdl_storage::RecoverReport;

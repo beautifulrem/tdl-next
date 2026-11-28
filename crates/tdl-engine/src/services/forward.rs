@@ -4,9 +4,8 @@ use std::io::BufReader;
 use std::path::PathBuf;
 
 use tdl_core::{
-    CompiledExpr, EnvMessage, ExportStreamParser, ExprEnvKind, ExprEvaluator, ExprInputMode,
-    ForwardEnv, ForwardFrom, LinkTarget, MediaDescriptor, MessageSourceInput, Namespace, SafePath,
-    TransferId, parse_message_source, resolve_expr_input, sanitize_filename_component,
+    ExportStreamParser, LinkTarget, MediaDescriptor, MessageSourceInput, Namespace, SafePath,
+    TransferId, parse_message_source, sanitize_filename_component,
 };
 use tdl_protocol::{
     DialogSummary, ForwardRequest, MessageEntityData, MessageSummary, PeerIdKind, PeerRefData,
@@ -20,8 +19,8 @@ use crate::error::EngineError;
 use crate::events::{EngineEvent, NoticeLevel};
 use crate::scheduler::{KernelDownloadRequest, KernelUploadRequest};
 use crate::services::{
-    compile_destination_expr, expand_grouped_messages, html, media_display_name,
-    message_to_env_message, peer_kind_tag, resolve_peer_str, retry_on_flood, retry_on_flood_raw,
+    expand_grouped_messages, html, media_display_name, peer_kind_tag, resolve_peer_str,
+    retry_on_flood, retry_on_flood_raw,
 };
 
 const MAX_GROUP_SIZE: usize = 10;
@@ -39,8 +38,9 @@ pub enum ForwardMode {
 pub struct ForwardOptions {
     pub namespace: Namespace,
     pub from: Vec<String>,
-    pub to_expr: Option<String>,
-    pub edit_expr: Option<String>,
+    pub to: Option<String>,
+    pub topic_id: Option<i32>,
+    pub edit: Option<String>,
     pub mode: ForwardMode,
     pub silent: bool,
     pub dry_run: bool,
@@ -55,8 +55,9 @@ impl Default for ForwardOptions {
         Self {
             namespace: Namespace::default(),
             from: Vec::new(),
-            to_expr: None,
-            edit_expr: None,
+            to: None,
+            topic_id: None,
+            edit: None,
             mode: ForwardMode::Direct,
             silent: false,
             dry_run: false,
@@ -111,7 +112,6 @@ struct ForwardSourceSpec {
 #[derive(Debug, Clone)]
 struct ForwardUnit {
     from_peer: PeerRefData,
-    from_meta: ForwardFrom,
     from_noforwards: bool,
     msgs: Vec<MessageSummary>,
 }
@@ -126,24 +126,17 @@ pub(crate) async fn submit_forward(
             "no --from sources provided".to_string(),
         ));
     }
+    if opts.topic_id.is_some_and(|t| t < 0) {
+        return Err(EngineError::InvalidInput(
+            "--topic must be positive".to_string(),
+        ));
+    }
 
-    let known_peers = build_known_peer_set(engine, &opts.namespace, &cancel).await?;
-    let mut peer_cache: HashMap<String, PeerRefData> = HashMap::new();
-    let compiled_to = compile_destination_expr(
-        engine,
-        opts.to_expr.as_deref(),
-        ExprEnvKind::ForwardEnv,
-        &known_peers,
-        &mut peer_cache,
-        &cancel,
-    )
-    .await?;
-    let compiled_edit: Option<CompiledExpr> = match opts.edit_expr.as_deref() {
-        Some(raw) if !raw.trim().is_empty() => {
-            resolve_expr_input(raw, ExprInputMode::Edit, |_| false)?
-                .map(|src| ExprEvaluator::compile(&src))
-                .transpose()?
-        }
+    let raw_to = opts.to.as_deref().unwrap_or("").trim();
+    let target_peer = resolve_peer_str(engine, raw_to, &cancel).await?;
+    let topic_id = opts.topic_id.filter(|&t| t > 0);
+    let edited_caption: EditedCaption = match opts.edit.as_deref() {
+        Some(raw) if !raw.trim().is_empty() => Some(html::parse_telegram_html(raw)?),
         _ => None,
     };
 
@@ -160,6 +153,7 @@ pub(crate) async fn submit_forward(
             .into_iter()
             .map(|d| ((d.peer.kind, d.peer.id), d))
             .collect();
+    let to_peer_label = resolve_target_label(raw_to, &target_peer, &dialogs_map);
 
     let mut summary = ForwardSummary::default();
     let mut seen_msgs: HashSet<(PeerIdKind, i64, i32)> = HashSet::new();
@@ -172,11 +166,6 @@ pub(crate) async fn submit_forward(
 
         let dlg_opt = dialogs_map.get(&(spec.peer.kind, spec.peer.id));
         let from_noforwards = dlg_opt.is_some_and(|d| d.noforwards);
-        let from_meta = ForwardFrom {
-            id: spec.peer.id,
-            username: dlg_opt.and_then(|d| d.username.clone()).unwrap_or_default(),
-            visible_name: dlg_opt.map(|d| d.title.clone()).unwrap_or_default(),
-        };
 
         let mut single_by_id: BTreeMap<i32, bool> = BTreeMap::new();
         for (id, single) in spec.items {
@@ -226,7 +215,6 @@ pub(crate) async fn submit_forward(
                 if !group_msgs.is_empty() {
                     units.push(ForwardUnit {
                         from_peer: spec.peer.clone(),
-                        from_meta: from_meta.clone(),
                         from_noforwards,
                         msgs: group_msgs,
                     });
@@ -247,7 +235,7 @@ pub(crate) async fn submit_forward(
         });
     }
 
-    let base_mode = if compiled_edit.is_some() {
+    let base_mode = if edited_caption.is_some() {
         ForwardMode::Clone
     } else {
         opts.mode
@@ -256,44 +244,6 @@ pub(crate) async fn submit_forward(
     for unit in units {
         if cancel.is_cancelled() {
             return Err(EngineError::Canceled);
-        }
-
-        let first_env = build_forward_env(&unit.from_meta, &unit.msgs[0]);
-        let (target_peer, to_peer_label, topic_id) = if let Some(ref to_prog) = compiled_to {
-            let route = to_prog.eval_route_target_env(&first_env)?;
-            let key = route.peer.trim().to_string();
-            let resolved = if let Some(cached) = peer_cache.get(&key) {
-                cached.clone()
-            } else {
-                let p = resolve_peer_str(engine, &key, &cancel).await?;
-                peer_cache.insert(key.clone(), p.clone());
-                p
-            };
-            let label = resolve_target_label(&key, &resolved, &dialogs_map);
-            (resolved, label, route.thread.filter(|&t| t > 0))
-        } else {
-            let resolved = if let Some(cached) = peer_cache.get("") {
-                cached.clone()
-            } else {
-                let p = resolve_peer_str(engine, "", &cancel).await?;
-                peer_cache.insert(String::new(), p.clone());
-                p
-            };
-            let label = resolve_target_label("", &resolved, &dialogs_map);
-            (resolved, label, None)
-        };
-
-        let mut edited_captions: Vec<Option<(String, Vec<MessageEntityData>)>> =
-            Vec::with_capacity(unit.msgs.len());
-        if let Some(ref edit_prog) = compiled_edit {
-            for m in &unit.msgs {
-                let env = build_forward_env(&unit.from_meta, m);
-                let rendered_html = edit_prog.eval_string_env(&env)?;
-                let parsed = html::parse_telegram_html(&rendered_html)?;
-                edited_captions.push(Some(parsed));
-            }
-        } else {
-            edited_captions.resize(unit.msgs.len(), None);
         }
 
         let has_protected = unit.from_noforwards || unit.msgs.iter().any(|m| m.noforwards);
@@ -305,7 +255,7 @@ pub(crate) async fn submit_forward(
                     from_peer_id: unit.from_peer.id,
                     message_ids: unit.msgs.iter().map(|m| m.id).collect(),
                     to_peer_id: target_peer.id,
-                    to_peer_label,
+                    to_peer_label: to_peer_label.clone(),
                     topic_id,
                     mode: ForwardMode::Direct,
                     silent: opts.silent,
@@ -345,7 +295,7 @@ pub(crate) async fn submit_forward(
                 from_peer_id: unit.from_peer.id,
                 message_ids: unit.msgs.iter().map(|m| m.id).collect(),
                 to_peer_id: target_peer.id,
-                to_peer_label,
+                to_peer_label: to_peer_label.clone(),
                 topic_id,
                 mode: ForwardMode::Clone,
                 silent: opts.silent,
@@ -359,7 +309,7 @@ pub(crate) async fn submit_forward(
             &unit,
             &target_peer,
             topic_id,
-            &edited_captions,
+            edited_caption.as_ref(),
             has_protected,
             &cancel,
         )
@@ -381,15 +331,15 @@ async fn clone_unit(
     unit: &ForwardUnit,
     target_peer: &PeerRefData,
     topic_id: Option<i32>,
-    edited_captions: &[EditedCaption],
+    edited_caption: Option<&(String, Vec<MessageEntityData>)>,
     has_protected: bool,
     cancel: &CancelToken,
 ) -> Result<Vec<i32>, EngineError> {
     let all_text_only = unit.msgs.iter().all(|m| m.media.is_none());
     if all_text_only {
         let mut sent = Vec::new();
-        for (m, edited) in unit.msgs.iter().zip(edited_captions.iter()) {
-            let (text, entities) = resolve_cloned_text(m, edited.as_ref(), opts.drop_captions);
+        for m in &unit.msgs {
+            let (text, entities) = resolve_cloned_text(m, edited_caption, opts.drop_captions);
             if text.is_empty() {
                 return Err(EngineError::InvalidInput(format!(
                     "cannot clone empty text-only message {}/{}",
@@ -415,19 +365,14 @@ async fn clone_unit(
     }
 
     // Separate or check if all items have media suitable for existing-media copy
-    let media_msgs: Vec<(&MessageSummary, &EditedCaption)> = unit
-        .msgs
-        .iter()
-        .zip(edited_captions.iter())
-        .filter(|(m, _)| m.media.is_some())
-        .collect();
+    let media_msgs: Vec<&MessageSummary> = unit.msgs.iter().filter(|m| m.media.is_some()).collect();
 
     let mut existing_sent_ids = Vec::new();
     let mut remaining_start_idx = 0usize;
 
     if !has_protected
         && !media_msgs.is_empty()
-        && media_msgs.iter().all(|(m, _)| {
+        && media_msgs.iter().all(|m| {
             m.media.as_ref().is_some_and(|med| {
                 matches!(
                     med.location,
@@ -444,10 +389,10 @@ async fn clone_unit(
             }
             let mut items: Vec<SendExistingMediaItem> = chunk
                 .iter()
-                .filter_map(|(m, edited)| {
+                .filter_map(|m| {
                     let med = m.media.as_ref()?;
                     let (caption, caption_entities) =
-                        resolve_cloned_text(m, edited.as_ref(), opts.drop_captions);
+                        resolve_cloned_text(m, edited_caption, opts.drop_captions);
                     Some(SendExistingMediaItem {
                         location: med.location.clone(),
                         caption,
@@ -508,7 +453,7 @@ async fn clone_unit(
     {
         let mut descriptors = Vec::with_capacity(chunk.len());
         let in_album = chunk.len() > 1;
-        for (local_idx, (m, edited)) in chunk.iter().enumerate() {
+        for (local_idx, m) in chunk.iter().enumerate() {
             if cancel.is_cancelled() {
                 return Err(EngineError::Canceled);
             }
@@ -547,7 +492,7 @@ async fn clone_unit(
                 tdl_protocol::FileLocation::Photo { .. }
             );
             let (mut caption, mut caption_entities) =
-                resolve_cloned_text(m, edited.as_ref(), opts.drop_captions);
+                resolve_cloned_text(m, edited_caption, opts.drop_captions);
             if in_album && local_idx > 0 {
                 caption.clear();
                 caption_entities.clear();
@@ -605,14 +550,6 @@ fn resolve_cloned_text(
         return (String::new(), Vec::new());
     }
     (msg.text.clone(), msg.entities.clone())
-}
-
-fn build_forward_env(from: &ForwardFrom, msg: &MessageSummary) -> ForwardEnv {
-    let env_msg: EnvMessage = message_to_env_message(msg);
-    ForwardEnv {
-        from: from.clone(),
-        message: env_msg,
-    }
 }
 
 async fn collect_forward_sources(
@@ -703,48 +640,6 @@ async fn collect_forward_sources(
         .into_values()
         .map(|(peer, items)| ForwardSourceSpec { peer, items })
         .collect())
-}
-
-async fn build_known_peer_set(
-    engine: &EngineHandle,
-    ns: &Namespace,
-    cancel: &CancelToken,
-) -> Result<HashSet<String>, EngineError> {
-    let mut peers = HashSet::new();
-    match retry_on_flood_raw(engine, cancel, || engine.backend().list_dialogs()).await? {
-        Ok(dialogs) => {
-            for d in dialogs {
-                peers.insert(d.peer.id.to_string());
-                if let Some(u) = d.username
-                    && !u.is_empty()
-                {
-                    peers.insert(u.clone());
-                    peers.insert(format!("@{u}"));
-                }
-            }
-        }
-        Err(err)
-            if matches!(
-                err,
-                ProtocolError::FloodWait { .. } | ProtocolError::DcFloodWait { .. }
-            ) =>
-        {
-            return Err(EngineError::from(err));
-        }
-        Err(_) => {}
-    }
-    if let Ok(cached) = engine.storage().list_peers(ns).await {
-        for p in cached {
-            peers.insert(p.id.to_string());
-            if let Some(u) = p.username
-                && !u.is_empty()
-            {
-                peers.insert(u.clone());
-                peers.insert(format!("@{u}"));
-            }
-        }
-    }
-    Ok(peers)
 }
 
 fn resolve_target_label(

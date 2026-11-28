@@ -1,62 +1,29 @@
 //! Headless application service modules (`dl`, `up`, `forward`, `chat`, `auth`, `account`,
-//! `migrate`, `doctor`, `update`, MIME, Telegram HTML).
+//! `backup`, `doctor`, `update`, MIME, Telegram HTML).
 
 pub mod account;
 pub mod auth;
+pub mod backup;
 pub mod chat;
 pub mod dl;
 pub mod doctor;
 pub mod forward;
 pub mod html;
-pub mod migrate;
 pub mod mime;
 pub mod up;
 pub mod update;
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 use std::path::Path;
 
 use sha2::{Digest as _, Sha256};
-use tdl_core::{
-    CompiledExpr, EnvMessage, EnvMessageMedia, ExprEnvKind, ExprEvaluator, ExprInputMode,
-    FieldsIntrospector, LinkTarget, TransferId, parse_peer_url, peer_set_lookup,
-    resolve_expr_input,
-};
+use tdl_core::{LinkTarget, TransferId, parse_peer_url};
 use tdl_protocol::{MessageSummary, PeerIdKind, PeerRefData, ProtocolError};
 use uuid::Uuid;
 
 use crate::cancel::CancelToken;
 use crate::engine::EngineHandle;
 use crate::error::EngineError;
-
-/// Returns Go-compatible `-` field introspection output for `kind`.
-pub fn introspect_fields(kind: ExprEnvKind) -> String {
-    FieldsIntrospector::format_fields(&FieldsIntrospector::fields_for(kind))
-}
-
-pub(crate) fn message_to_env_message(msg: &MessageSummary) -> EnvMessage {
-    let media = match &msg.media {
-        Some(m) => EnvMessageMedia {
-            name: m.file_name.clone().unwrap_or_default(),
-            size: m.size.and_then(|s| i64::try_from(s).ok()).unwrap_or(0),
-            dc: m.location.dc_id(),
-        },
-        None => EnvMessageMedia::default(),
-    };
-    EnvMessage {
-        mentioned: msg.mentioned,
-        silent: msg.silent,
-        from_scheduled: msg.from_scheduled,
-        pinned: msg.pinned,
-        id: msg.id,
-        from_id: msg.from_id.unwrap_or(0),
-        date: msg.date,
-        message: msg.text.clone(),
-        media,
-        views: msg.views.unwrap_or(0),
-        forwards: msg.forwards.unwrap_or(0),
-    }
-}
 
 /// Retries a home-DC RPC on `ProtocolError::FloodWait` using the engine's `CooldownRegistry`,
 /// returning non-`FloodWait` protocol errors (or `FloodWait` once retries are exhausted) intact.
@@ -174,135 +141,13 @@ pub(crate) async fn resolve_peer_str(
     if clean.is_empty() {
         return Err(EngineError::InvalidInput("empty peer target".to_string()));
     }
+    if !clean.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') {
+        return Err(EngineError::InvalidInput(format!(
+            "invalid peer target '{trimmed}'"
+        )));
+    }
     let target = LinkTarget::Username(clean.to_string());
     retry_on_flood(engine, cancel, || engine.backend().resolve_peer(&target)).await
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum PeerTargetClass {
-    /// Expression syntax, whitespace, or boolean/nil literals.
-    NotPeer,
-    /// Unambiguous peer reference (`@username`, Telegram/http URL, or numeric `i64` ID).
-    UnambiguousPeer,
-    /// Bare identifier (`[A-Za-z0-9_]+`) that may be an env field or an uncached username.
-    BareIdent,
-}
-
-fn classify_peer_target(trimmed: &str) -> PeerTargetClass {
-    if trimmed.is_empty() || trimmed.chars().any(char::is_whitespace) {
-        return PeerTargetClass::NotPeer;
-    }
-    if trimmed.contains(['"', '\'', '`', '{', '}', '(', ')', '[', ']']) {
-        return PeerTargetClass::NotPeer;
-    }
-    let lower = trimmed.to_ascii_lowercase();
-    if lower.starts_with("https://")
-        || lower.starts_with("http://")
-        || lower.starts_with("tg://")
-        || lower.starts_with("t.me/")
-        || lower.starts_with("telegram.me/")
-        || lower.starts_with("telegram.dog/")
-    {
-        return PeerTargetClass::UnambiguousPeer;
-    }
-    if matches!(lower.as_str(), "true" | "false" | "nil" | "null") {
-        return PeerTargetClass::NotPeer;
-    }
-    if let Some(rest) = trimmed.strip_prefix('@') {
-        return if !rest.is_empty() && rest.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') {
-            PeerTargetClass::UnambiguousPeer
-        } else {
-            PeerTargetClass::NotPeer
-        };
-    }
-    if trimmed.parse::<i64>().is_ok() {
-        return PeerTargetClass::UnambiguousPeer;
-    }
-    if trimmed
-        .chars()
-        .all(|c| c.is_ascii_alphanumeric() || c == '_')
-    {
-        PeerTargetClass::BareIdent
-    } else {
-        PeerTargetClass::NotPeer
-    }
-}
-
-fn is_known_dest_env_ident(ident: &str, env_kind: ExprEnvKind) -> bool {
-    match env_kind {
-        ExprEnvKind::UploadEnv => matches!(
-            ident,
-            "FilePath" | "FileName" | "FileExt" | "ThumbPath" | "MIME"
-        ),
-        ExprEnvKind::ForwardEnv => matches!(ident, "From" | "Message"),
-        ExprEnvKind::ChatDialog => {
-            matches!(ident, "ID" | "Type" | "VisibleName" | "Username" | "Topics")
-        }
-        ExprEnvKind::EnvMessage => matches!(
-            ident,
-            "Mentioned"
-                | "Silent"
-                | "FromScheduled"
-                | "Pinned"
-                | "ID"
-                | "FromID"
-                | "Date"
-                | "Message"
-                | "Media"
-                | "Views"
-                | "Forwards"
-        ),
-    }
-}
-
-pub(crate) async fn compile_destination_expr(
-    engine: &EngineHandle,
-    raw: Option<&str>,
-    env_kind: ExprEnvKind,
-    known_peers: &HashSet<String>,
-    peer_cache: &mut HashMap<String, PeerRefData>,
-    cancel: &CancelToken,
-) -> Result<Option<CompiledExpr>, EngineError> {
-    let Some(raw) = raw else {
-        return Ok(None);
-    };
-    let trimmed = raw.trim();
-    if trimmed.is_empty() {
-        return Ok(None);
-    }
-
-    if !Path::new(raw).is_file()
-        && !Path::new(trimmed).is_file()
-        && !known_peers.contains(raw)
-        && !known_peers.contains(trimmed)
-    {
-        let should_resolve = match classify_peer_target(trimmed) {
-            PeerTargetClass::UnambiguousPeer => true,
-            PeerTargetClass::BareIdent => !is_known_dest_env_ident(trimmed, env_kind),
-            PeerTargetClass::NotPeer => false,
-        };
-        if should_resolve {
-            let peer = resolve_peer_str(engine, trimmed, cancel).await?;
-            peer_cache.insert(trimmed.to_string(), peer);
-            let escaped = serde_json::to_string(trimmed).map_err(|e| {
-                EngineError::InvalidInput(format!("failed to quote peer '{trimmed}': {e}"))
-            })?;
-            return Ok(Some(ExprEvaluator::compile(&escaped)?));
-        }
-    }
-
-    let expr_input = if Path::new(raw).is_file() {
-        raw
-    } else {
-        trimmed
-    };
-    let resolved = resolve_expr_input(
-        expr_input,
-        ExprInputMode::Destination,
-        peer_set_lookup(known_peers),
-    )?
-    .unwrap_or_else(|| r#""""#.to_string());
-    Ok(Some(ExprEvaluator::compile(&resolved)?))
 }
 
 pub(crate) fn normalize_ext_filters(exts: &[String]) -> Vec<String> {

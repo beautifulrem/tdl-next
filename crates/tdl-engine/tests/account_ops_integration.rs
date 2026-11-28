@@ -11,10 +11,9 @@ use tdl_core::{
 };
 use tdl_engine::{
     BackupOptions, EngineConfig, EngineError, EngineEvent, EngineHandle, LoginStepOutcome,
-    MigrateOptions, MigrateSource, NoticeLevel, QrStepOutcome, RecoverOptions,
-    TdataAccountSelector, TdataImportOptions, UpdateOptions, UpdatePublicKey,
-    extract_binary_from_zip, format_accounts_json, format_accounts_jsonl, format_accounts_table,
-    format_doctor_json, format_doctor_table,
+    NoticeLevel, QrStepOutcome, RecoverOptions, TdataAccountSelector, TdataImportOptions,
+    UpdateOptions, UpdatePublicKey, extract_binary_from_zip, format_accounts_json,
+    format_accounts_jsonl, format_accounts_table, format_doctor_json, format_doctor_table,
 };
 use tdl_protocol::{BackendConfig, GrammersBackend, MediaPool, MtprotoBackend, TdlSession};
 use tdl_storage::{NamespaceRecord, SecretBackendMode, SecretStore, StorageHandle, StorageOptions};
@@ -25,13 +24,6 @@ use tempfile::tempdir;
 use zeroize::Zeroizing;
 use zip::CompressionMethod;
 use zip::write::{SimpleFileOptions, ZipWriter};
-
-fn storage_fixtures_dir() -> PathBuf {
-    Path::new(env!("CARGO_MANIFEST_DIR"))
-        .parent()
-        .expect("crates dir")
-        .join("tdl-storage/tests/fixtures")
-}
 
 async fn setup_engine_with_session(
     session: Arc<TdlSession>,
@@ -620,54 +612,31 @@ async fn account_list_namespaces_and_logout_isolation_and_unreachable_graceful()
 }
 
 #[tokio::test]
-async fn migrate_backup_recover_and_startup_auto_import_idempotent() {
+async fn backup_and_recover_roundtrip_and_safety() {
     let cluster = MockTelegramCluster::start().await;
-    let fix = storage_fixtures_dir();
+    cluster
+        .configure_auth(|cfg| {
+            cfg.qr_polls_before_success = 1;
+            cfg.require_2fa = false;
+            cfg.user_id = 44_004;
+            cfg.username = Some("bak_user".to_string());
+        })
+        .await;
     let (tmp, engine, backend) = setup_engine_with_session(
-        cluster.build_client_session(),
+        cluster.build_unauthed_client_session(),
         &cluster,
         AppConfig::default(),
     )
     .await;
 
-    // 1. Place legacy_data.kv into data_dir/data.kv and run auto_import_legacy_on_startup twice
-    let data_kv = engine.config().app.data_dir.join("data.kv");
-    fs::copy(fix.join("legacy_data.kv"), &data_kv).expect("copy data.kv");
+    // 1. Seed a stored namespace session + credentials via QR login so backup/recover has real state.
+    let step1 = engine.login_qr_start(&[]).await.expect("qr start");
+    assert!(matches!(step1, QrStepOutcome::Token { .. }));
+    let step2 = engine.login_qr_step(&[]).await.expect("qr step");
+    assert!(matches!(step2, QrStepOutcome::Success(_)));
+    assert!(!engine.list_accounts().await.expect("list").is_empty());
 
-    let first_auto = engine
-        .auto_import_legacy_on_startup()
-        .await
-        .expect("auto import 1")
-        .expect("imported report");
-    assert_eq!(first_auto.sessions_imported, 1);
-    assert!(
-        first_auto
-            .namespaces_imported
-            .contains(&Namespace::default())
-    );
-
-    // Second startup auto-import is idempotent (Ok(None)), even after logout!
-    engine.logout(None).await.expect("logout default");
-    let second_auto = engine
-        .auto_import_legacy_on_startup()
-        .await
-        .expect("auto import 2");
-    assert!(
-        second_auto.is_none(),
-        "auto_import_legacy_on_startup must not re-import after marker set"
-    );
-
-    // 2. Explicit migrate_legacy from FileKv
-    let file_rep = engine
-        .migrate_legacy(MigrateOptions {
-            source: Some(MigrateSource::FileKv(fix.join("file_kv.json"))),
-            ..Default::default()
-        })
-        .await
-        .expect("migrate file_kv");
-    assert!(file_rep.extras_imported > 0);
-
-    // 3. Encrypted backup + recover (wrong passphrase rejected, right passphrase restores)
+    // 2. Encrypted backup + recover (wrong passphrase rejected, right passphrase restores)
     let enc_bak = tmp.path().join("archive.backup.tdl.enc");
     let bak_sum = engine
         .backup(BackupOptions {
@@ -679,6 +648,7 @@ async fn migrate_backup_recover_and_startup_auto_import_idempotent() {
         .expect("encrypted backup");
     assert!(bak_sum.encrypted);
     assert!(bak_sum.bytes_written > 0);
+    assert_eq!(bak_sum.namespaces_exported, 1);
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
@@ -720,6 +690,8 @@ async fn migrate_backup_recover_and_startup_auto_import_idempotent() {
     for acc in engine.list_accounts().await.expect("list") {
         let _ = engine.logout(Some(&acc.namespace)).await;
     }
+    assert!(engine.list_accounts().await.expect("list empty").is_empty());
+
     let rec_rep = engine
         .recover(RecoverOptions {
             file: enc_bak,
@@ -728,9 +700,14 @@ async fn migrate_backup_recover_and_startup_auto_import_idempotent() {
         })
         .await
         .expect("recover encrypted backup");
-    assert!(!rec_rep.namespaces_imported.is_empty());
+    assert_eq!(rec_rep.namespaces_imported, vec![Namespace::default()]);
+    assert_eq!(rec_rep.sessions_imported, 1);
+    assert_eq!(
+        engine.list_accounts().await.expect("list restored").len(),
+        1
+    );
 
-    // 4. Verify bare relative dst backup in an isolated CWD subprocess (no parent() ENOENT!)
+    // 3. Verify bare relative dst backup in an isolated CWD subprocess (no parent() ENOENT!)
     let rel_tmp = tempdir().expect("rel tempdir");
     let exe = std::env::current_exe().expect("current_exe");
     let status = Command::new(exe)

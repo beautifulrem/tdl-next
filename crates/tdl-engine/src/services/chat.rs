@@ -3,17 +3,14 @@ use std::io::{BufWriter, Write};
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
-use tdl_core::{ChatDialog, ChatTopic, CompiledExpr, ExprEvaluator, TransferId};
+use tdl_core::TransferId;
 use tdl_protocol::{HistoryQuery, ParticipantFilter, PeerIdKind, ProtocolError, UserSummary};
 
 use crate::cancel::CancelToken;
 use crate::engine::EngineHandle;
 use crate::error::EngineError;
 use crate::events::{EngineEvent, NoticeLevel};
-use crate::services::{
-    media_display_name, message_to_env_message, resolve_peer_str, retry_on_flood,
-    retry_on_flood_raw,
-};
+use crate::services::{media_display_name, resolve_peer_str, retry_on_flood, retry_on_flood_raw};
 use crate::takeout::TakeoutLease;
 
 /// Forum topic descriptor returned by `list_chats`.
@@ -35,26 +32,6 @@ pub struct ChatDialogRecord {
     pub username: String,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub topics: Vec<ChatTopicRecord>,
-}
-
-impl ChatDialogRecord {
-    /// Converts to `tdl_core::ChatDialog` for `expr` filter evaluation.
-    pub fn to_expr_dialog(&self) -> ChatDialog {
-        ChatDialog {
-            id: self.id,
-            dialog_type: self.dialog_type.clone(),
-            visible_name: self.visible_name.clone(),
-            username: self.username.clone(),
-            topics: self
-                .topics
-                .iter()
-                .map(|t| ChatTopic {
-                    id: t.id,
-                    title: t.title.clone(),
-                })
-                .collect(),
-        }
-    }
 }
 
 /// Export range mode for `EngineHandle::export_chat`.
@@ -79,7 +56,6 @@ pub struct ChatExportOptions {
     pub chat: Option<String>,
     pub export_type: ChatExportType,
     pub thread: Option<i32>,
-    pub filter_expr: Option<String>,
     pub output: PathBuf,
     pub with_content: bool,
     pub raw: bool,
@@ -96,7 +72,6 @@ impl Default for ChatExportOptions {
                 end: None,
             },
             thread: None,
-            filter_expr: None,
             output: PathBuf::from("tdl-export.json"),
             with_content: false,
             raw: false,
@@ -192,16 +167,11 @@ impl Drop for PartFileGuard {
 
 pub(crate) async fn list_chats(
     engine: &EngineHandle,
-    filter_expr: Option<&str>,
     cancel: &CancelToken,
 ) -> Result<Vec<ChatDialogRecord>, EngineError> {
     if cancel.is_cancelled() {
         return Err(EngineError::Canceled);
     }
-    let compiled_filter: Option<CompiledExpr> = match filter_expr {
-        Some(expr) if !expr.trim().is_empty() => Some(ExprEvaluator::compile(expr)?),
-        _ => None,
-    };
 
     let dialogs = retry_on_flood(engine, cancel, || engine.backend().list_dialogs()).await?;
     let mut out = Vec::new();
@@ -256,12 +226,6 @@ pub(crate) async fn list_chats(
             topics,
         };
 
-        if let Some(ref expr) = compiled_filter {
-            let env = record.to_expr_dialog();
-            if !expr.eval_bool_env(&env)? {
-                continue;
-            }
-        }
         out.push(record);
     }
 
@@ -329,11 +293,12 @@ pub(crate) async fn export_chat(
     opts: ChatExportOptions,
     cancel: &CancelToken,
 ) -> Result<ChatExportSummary, EngineError> {
+    if opts.thread.is_some_and(|t| t < 0) {
+        return Err(EngineError::InvalidInput(
+            "--topic must be positive".to_string(),
+        ));
+    }
     let export_type = normalize_export_type(opts.export_type)?;
-    let compiled_filter: Option<CompiledExpr> = match opts.filter_expr.as_deref() {
-        Some(expr) if !expr.trim().is_empty() => Some(ExprEvaluator::compile(expr)?),
-        _ => None,
-    };
 
     let peer = resolve_peer_str(engine, opts.chat.as_deref().unwrap_or(""), cancel).await?;
 
@@ -400,7 +365,6 @@ pub(crate) async fn export_chat(
         json_chat_id,
         export_type,
         thread_id,
-        compiled_filter.as_ref(),
         &opts,
         takeout_lease.as_ref().map(TakeoutLease::id),
         cancel,
@@ -421,7 +385,6 @@ async fn stream_export_chat_to_file(
     json_chat_id: i64,
     export_type: ChatExportType,
     thread_id: Option<i32>,
-    compiled_filter: Option<&CompiledExpr>,
     opts: &ChatExportOptions,
     takeout_id: Option<tdl_protocol::TakeoutSessionId>,
     cancel: &CancelToken,
@@ -511,13 +474,6 @@ async fn stream_export_chat_to_file(
 
             if !opts.all && msg.media.is_none() {
                 continue;
-            }
-
-            if let Some(expr) = compiled_filter {
-                let env = message_to_env_message(&msg);
-                if !expr.eval_bool_env(&env)? {
-                    continue;
-                }
             }
 
             let file_str = if msg.media.is_some() {
