@@ -70,6 +70,23 @@ pub fn run(
             for target in &inst.targets {
                 validate_extension_target_no_traversal(target)?;
             }
+            if output.json || output.jsonl {
+                let payload = serde_json::json!({
+                    "action": "install",
+                    "targets": inst.targets,
+                    "dry_run": args.dry_run,
+                    "deprecated": true,
+                    "execution_blocked": true,
+                    "blocked": true,
+                    "guidance": DEPRECATION_NOTICE,
+                });
+                write_extension_json(output, &payload)?;
+                return Ok(if args.dry_run {
+                    CliExit::Ok
+                } else {
+                    CliExit::General
+                });
+            }
             if args.dry_run {
                 write_stdout_line(&format!(
                     "[dry-run] Extension install is blocked/deprecated in TDL Next ({}). No files modified. {DEPRECATION_NOTICE}",
@@ -87,6 +104,23 @@ pub fn run(
             for name in &upg.names {
                 validate_extension_name_segment(name)?;
             }
+            if output.json || output.jsonl {
+                let payload = serde_json::json!({
+                    "action": "upgrade",
+                    "names": upg.names,
+                    "dry_run": args.dry_run,
+                    "deprecated": true,
+                    "execution_blocked": true,
+                    "blocked": true,
+                    "guidance": DEPRECATION_NOTICE,
+                });
+                write_extension_json(output, &payload)?;
+                return Ok(if args.dry_run {
+                    CliExit::Ok
+                } else {
+                    CliExit::General
+                });
+            }
             if args.dry_run {
                 write_stdout_line(&format!(
                     "[dry-run] Extension upgrade is blocked/deprecated in TDL Next. No files modified. {DEPRECATION_NOTICE}"
@@ -102,6 +136,23 @@ pub fn run(
             for name in &rem.names {
                 validate_extension_name_segment(name)?;
             }
+            if !args.dry_run {
+                for name in &rem.names {
+                    remove_legacy_extension_dir(&ext_root, name)?;
+                }
+            }
+            if output.json || output.jsonl {
+                let payload = serde_json::json!({
+                    "action": "remove",
+                    "names": rem.names,
+                    "dry_run": args.dry_run,
+                    "removed": !args.dry_run,
+                    "deprecated": true,
+                    "guidance": DEPRECATION_NOTICE,
+                });
+                write_extension_json(output, &payload)?;
+                return Ok(CliExit::Ok);
+            }
             if args.dry_run {
                 write_stdout_line(&format!(
                     "[dry-run] Would remove legacy extension(s): {}. {DEPRECATION_NOTICE}",
@@ -109,15 +160,20 @@ pub fn run(
                 ))?;
                 return Ok(CliExit::Ok);
             }
-            for name in &rem.names {
-                remove_legacy_extension_dir(&ext_root, name)?;
-            }
             write_stdout_line(&format!(
                 "Removed legacy extension(s): {}. {DEPRECATION_NOTICE}",
                 rem.names.join(", ")
             ))?;
             Ok(CliExit::Ok)
         }
+    }
+}
+
+fn write_extension_json(output: OutputConfig, payload: &serde_json::Value) -> Result<(), CliError> {
+    if output.json {
+        write_stdout_json_pretty(payload)
+    } else {
+        write_stdout_jsonl_item(payload)
     }
 }
 

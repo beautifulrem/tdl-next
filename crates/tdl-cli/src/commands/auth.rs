@@ -1,4 +1,5 @@
 use std::io::{self, IsTerminal};
+use std::sync::Arc;
 use std::sync::atomic::AtomicI32;
 use std::time::Duration;
 
@@ -14,9 +15,11 @@ use crate::cli::{
     AccountArgs, AccountCommands, LoginArgs, LoginTypeArg, LogoutArgs, TableOutputFormat,
 };
 use crate::commands::{
-    interrupted_signal, run_cancellable, shutdown_after_run, spawn_signal_cancel_listener,
+    interrupted_signal, run_cancellable, shutdown_after_run, spawn_cancel_watcher,
 };
-use crate::config::{BootstrapMode, bootstrap_engine, bootstrap_engine_with_reconcile};
+use crate::config::{
+    BootstrapMode, bootstrap_engine_cancellable, bootstrap_engine_with_reconcile_cancellable,
+};
 use crate::exit_code::{CliError, CliExit};
 use crate::output::{
     OutputConfig, write_stderr_line, write_stdout_json_pretty, write_stdout_jsonl_item,
@@ -40,7 +43,7 @@ pub async fn run_login(
     args: LoginArgs,
     app: AppConfig,
     output: OutputConfig,
-    _sig_num: &AtomicI32,
+    sig_num: Arc<AtomicI32>,
 ) -> Result<CliExit, CliError> {
     let method = if let Some(explicit) = args.login_type {
         explicit
@@ -50,9 +53,16 @@ pub async fn run_login(
         LoginTypeArg::Desktop
     };
 
-    let boot = bootstrap_engine(app.clone(), BootstrapMode::AllowUnauthenticated, true).await?;
-    let cancel = boot.engine.cancel_token();
-    let local_sig = spawn_signal_cancel_listener(cancel.clone());
+    let cancel = CancelToken::new();
+    let local_sig = spawn_cancel_watcher(cancel.clone(), sig_num);
+    let boot = bootstrap_engine_cancellable(
+        app.clone(),
+        BootstrapMode::AllowUnauthenticated,
+        true,
+        &cancel,
+        &local_sig,
+    )
+    .await?;
 
     let res: Result<CliExit, CliError> = match method {
         LoginTypeArg::Desktop => {
@@ -276,18 +286,23 @@ pub async fn run_account(
     args: AccountArgs,
     app: AppConfig,
     output: OutputConfig,
+    sig_num: Arc<AtomicI32>,
 ) -> Result<CliExit, CliError> {
     match args.command {
         AccountCommands::Ls(ls_args) => {
-            let boot = bootstrap_engine_with_reconcile(
+            let cancel = CancelToken::new();
+            let local_sig = spawn_cancel_watcher(cancel.clone(), sig_num);
+            let boot = bootstrap_engine_with_reconcile_cancellable(
                 app,
                 BootstrapMode::AllowUnauthenticated,
                 true,
                 false,
+                &cancel,
+                &local_sig,
             )
             .await?;
-            let accounts = boot.engine.list_accounts().await?;
-            boot.shutdown().await?;
+            let res = run_cancellable(&cancel, &local_sig, boot.engine.list_accounts()).await;
+            let accounts = shutdown_after_run(boot, &local_sig, res).await?;
 
             let fmt = if output.json {
                 TableOutputFormat::Json
@@ -311,7 +326,7 @@ pub async fn run_account(
             }
             Ok(CliExit::Ok)
         }
-        AccountCommands::Logout(logout_args) => run_logout(logout_args, app, output).await,
+        AccountCommands::Logout(logout_args) => run_logout(logout_args, app, output, sig_num).await,
     }
 }
 
@@ -319,12 +334,22 @@ pub async fn run_logout(
     args: LogoutArgs,
     app: AppConfig,
     output: OutputConfig,
+    sig_num: Arc<AtomicI32>,
 ) -> Result<CliExit, CliError> {
     let target_ns = args.namespace.as_deref().map(Namespace::new).transpose()?;
 
-    let boot = bootstrap_engine(app, BootstrapMode::AllowUnauthenticated, true).await?;
-    let summary = boot.engine.logout(target_ns.as_ref()).await?;
-    boot.shutdown().await?;
+    let cancel = CancelToken::new();
+    let local_sig = spawn_cancel_watcher(cancel.clone(), sig_num);
+    let boot = bootstrap_engine_cancellable(
+        app,
+        BootstrapMode::AllowUnauthenticated,
+        true,
+        &cancel,
+        &local_sig,
+    )
+    .await?;
+    let res = run_cancellable(&cancel, &local_sig, boot.engine.logout(target_ns.as_ref())).await;
+    let summary = shutdown_after_run(boot, &local_sig, res).await?;
 
     if output.json {
         write_stdout_json_pretty(&summary)?;

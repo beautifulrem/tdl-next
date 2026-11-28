@@ -1,11 +1,12 @@
+use std::sync::Arc;
 use std::sync::atomic::AtomicI32;
 
 use tdl_core::AppConfig;
-use tdl_engine::UpdateOptions;
+use tdl_engine::{CancelToken, UpdateOptions};
 
 use crate::cli::UpdateArgs;
-use crate::commands::{run_cancellable, shutdown_after_run, spawn_signal_cancel_listener};
-use crate::config::{BootstrapMode, bootstrap_engine};
+use crate::commands::{run_cancellable, shutdown_after_run, spawn_cancel_watcher};
+use crate::config::{BootstrapMode, bootstrap_engine_cancellable};
 use crate::exit_code::{CliError, CliExit};
 use crate::output::{
     OutputConfig, write_stdout_json_pretty, write_stdout_jsonl_item, write_stdout_line,
@@ -16,11 +17,18 @@ pub async fn run(
     args: UpdateArgs,
     app: AppConfig,
     output: OutputConfig,
-    _sig_num: &AtomicI32,
+    sig_num: Arc<AtomicI32>,
 ) -> Result<CliExit, CliError> {
-    let boot = bootstrap_engine(app, BootstrapMode::AllowUnauthenticated, true).await?;
-    let cancel = boot.engine.cancel_token();
-    let local_sig = spawn_signal_cancel_listener(cancel.clone());
+    let cancel = CancelToken::new();
+    let local_sig = spawn_cancel_watcher(cancel.clone(), sig_num);
+    let boot = bootstrap_engine_cancellable(
+        app,
+        BootstrapMode::AllowUnauthenticated,
+        true,
+        &cancel,
+        &local_sig,
+    )
+    .await?;
 
     let opts = UpdateOptions {
         target_version: args.version,

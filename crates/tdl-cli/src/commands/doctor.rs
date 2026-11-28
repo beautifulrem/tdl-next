@@ -1,14 +1,17 @@
 use std::net::SocketAddr;
+use std::sync::Arc;
+use std::sync::atomic::AtomicI32;
 use std::time::Duration;
 
 use serde::Serialize;
 use tdl_core::AppConfig;
-use tdl_engine::format_doctor_table;
+use tdl_engine::{CancelToken, format_doctor_table};
 use tdl_protocol::ProxyConfig;
 use tokio::net::TcpStream;
 
 use crate::cli::DoctorArgs;
-use crate::config::{BootstrapMode, bootstrap_engine_with_reconcile};
+use crate::commands::{run_cancellable, shutdown_after_run, spawn_cancel_watcher};
+use crate::config::{BootstrapMode, bootstrap_engine_with_reconcile_cancellable};
 use crate::exit_code::{CliError, CliExit};
 use crate::output::{
     OutputConfig, write_stdout_json_pretty, write_stdout_jsonl_item, write_stdout_line,
@@ -51,49 +54,64 @@ pub async fn run(
     args: DoctorArgs,
     app: AppConfig,
     output: OutputConfig,
+    sig_num: Arc<AtomicI32>,
 ) -> Result<CliExit, CliError> {
+    let cancel = CancelToken::new();
+    let local_sig = spawn_cancel_watcher(cancel.clone(), sig_num);
     let skip_ntp_sync = true;
-    let boot = bootstrap_engine_with_reconcile(
+    let boot = bootstrap_engine_with_reconcile_cancellable(
         app.clone(),
         BootstrapMode::AllowUnauthenticated,
         skip_ntp_sync,
         false,
+        &cancel,
+        &local_sig,
     )
     .await?;
-    let mut report = boot
-        .engine
-        .doctor_diagnostics(args.ntp_probe.as_deref())
+
+    let diag_res: Result<(tdl_engine::DoctorReport, NetworkProbeSummary), CliError> = async {
+        let mut report = run_cancellable(
+            &cancel,
+            &local_sig,
+            boot.engine.doctor_diagnostics(args.ntp_probe.as_deref()),
+        )
         .await?;
 
-    let mtproto_probe = match boot.app.mtproto_endpoint {
-        Some(addr) => Some(probe_tcp(&addr.to_string()).await),
-        None => None,
-    };
+        let mtproto_probe = match boot.app.mtproto_endpoint {
+            Some(addr) => Some(probe_tcp(&addr.to_string()).await),
+            None => None,
+        };
 
-    let proxy_probe = match &boot.app.proxy {
-        ProxyConfig::Direct => None,
-        ProxyConfig::Socks5 { host, port, .. } | ProxyConfig::HttpConnect { host, port, .. } => {
-            let target = if let Ok(ip) = host.parse::<std::net::IpAddr>() {
-                SocketAddr::new(ip, *port).to_string()
-            } else {
-                format!("{host}:{port}")
-            };
-            Some(probe_tcp(&target).await)
+        let proxy_probe = match &boot.app.proxy {
+            ProxyConfig::Direct => None,
+            ProxyConfig::Socks5 { host, port, .. }
+            | ProxyConfig::HttpConnect { host, port, .. } => {
+                let target = if let Ok(ip) = host.parse::<std::net::IpAddr>() {
+                    SocketAddr::new(ip, *port).to_string()
+                } else {
+                    format!("{host}:{port}")
+                };
+                Some(probe_tcp(&target).await)
+            }
+        };
+
+        if mtproto_probe.as_ref().is_some_and(|p| !p.reachable)
+            || proxy_probe.as_ref().is_some_and(|p| !p.reachable)
+        {
+            report.healthy = false;
         }
-    };
 
-    if mtproto_probe.as_ref().is_some_and(|p| !p.reachable)
-        || proxy_probe.as_ref().is_some_and(|p| !p.reachable)
-    {
-        report.healthy = false;
+        Ok((
+            report,
+            NetworkProbeSummary {
+                mtproto_endpoint: mtproto_probe,
+                proxy_endpoint: proxy_probe,
+            },
+        ))
     }
+    .await;
 
-    let probe_summary = NetworkProbeSummary {
-        mtproto_endpoint: mtproto_probe,
-        proxy_endpoint: proxy_probe,
-    };
-
-    boot.shutdown().await?;
+    let (report, probe_summary) = shutdown_after_run(boot, &local_sig, diag_res).await?;
 
     if output.json || output.jsonl {
         let mut val = serde_json::to_value(&report)

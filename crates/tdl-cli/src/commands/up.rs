@@ -1,12 +1,13 @@
+use std::sync::Arc;
 use std::sync::atomic::AtomicI32;
 
 use serde::Serialize;
 use tdl_core::AppConfig;
-use tdl_engine::UploadOptions;
+use tdl_engine::{CancelToken, UploadOptions};
 
 use crate::cli::UploadArgs;
-use crate::commands::{run_cancellable, shutdown_after_run, spawn_signal_cancel_listener};
-use crate::config::{BootstrapMode, bootstrap_engine};
+use crate::commands::{run_cancellable, shutdown_after_run, spawn_cancel_watcher};
+use crate::config::{BootstrapMode, bootstrap_engine_cancellable};
 use crate::exit_code::{CliError, CliExit};
 use crate::output::{
     OutputConfig, write_stdout_json_pretty, write_stdout_jsonl_item, write_stdout_line,
@@ -32,7 +33,7 @@ pub async fn run(
     args: UploadArgs,
     app: AppConfig,
     output: OutputConfig,
-    _sig_num: &AtomicI32,
+    sig_num: Arc<AtomicI32>,
 ) -> Result<CliExit, CliError> {
     if args.paths.is_empty() {
         return Err(CliError::Usage(
@@ -40,9 +41,16 @@ pub async fn run(
         ));
     }
 
-    let boot = bootstrap_engine(app.clone(), BootstrapMode::RequireAuth, false).await?;
-    let cancel = boot.engine.cancel_token();
-    let local_sig = spawn_signal_cancel_listener(cancel.clone());
+    let cancel = CancelToken::new();
+    let local_sig = spawn_cancel_watcher(cancel.clone(), sig_num);
+    let boot = bootstrap_engine_cancellable(
+        app.clone(),
+        BootstrapMode::RequireAuth,
+        false,
+        &cancel,
+        &local_sig,
+    )
+    .await?;
 
     let progress = InlineProgressTask::spawn(
         boot.engine.clone(),

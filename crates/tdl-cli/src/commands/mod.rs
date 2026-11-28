@@ -25,12 +25,11 @@ use crate::logging::init_logging;
 use crate::output::OutputConfig;
 
 /// Spawns OS signal listeners (`SIGINT`, `SIGTERM`) that cooperatively cancel `cancel`
-/// and record the received signal number (`2` or `15`).
+/// and record the received signal number (`2` or `15`) into `sig_num`.
 ///
 /// Signal handlers are registered synchronously before returning so signals arriving
 /// immediately after (e.g. right after an interactive prompt prints) are never lost.
-pub fn spawn_signal_cancel_listener(cancel: CancelToken) -> Arc<AtomicI32> {
-    let sig_num = Arc::new(AtomicI32::new(0));
+pub fn spawn_cancel_watcher(cancel: CancelToken, sig_num: Arc<AtomicI32>) -> Arc<AtomicI32> {
     let sig_out = Arc::clone(&sig_num);
 
     #[cfg(unix)]
@@ -67,6 +66,11 @@ pub fn spawn_signal_cancel_listener(cancel: CancelToken) -> Arc<AtomicI32> {
     });
 
     sig_num
+}
+
+/// Spawns OS signal listeners with a newly allocated [`AtomicI32`].
+pub fn spawn_signal_cancel_listener(cancel: CancelToken) -> Arc<AtomicI32> {
+    spawn_cancel_watcher(cancel, Arc::new(AtomicI32::new(0)))
 }
 
 pub fn interrupted_signal(sig_num: &AtomicI32) -> Option<i32> {
@@ -128,7 +132,7 @@ pub async fn shutdown_after_run<T>(
 }
 
 /// Top-level async dispatcher for parsed `Cli` commands.
-pub async fn dispatch(cli: Cli, sig_num: &AtomicI32) -> Result<CliExit, CliError> {
+pub async fn dispatch(cli: Cli, sig_num: Arc<AtomicI32>) -> Result<CliExit, CliError> {
     let output = OutputConfig::detect(cli.global.json, cli.global.jsonl, cli.global.no_color);
     let debug = cli.global.debug || cli.global.verbose;
 
@@ -155,8 +159,8 @@ pub async fn dispatch(cli: Cli, sig_num: &AtomicI32) -> Result<CliExit, CliError
 
             match other {
                 Commands::Login(args) => auth::run_login(args, app, output, sig_num).await,
-                Commands::Account(args) => auth::run_account(args, app, output).await,
-                Commands::Logout(args) => auth::run_logout(args, app, output).await,
+                Commands::Account(args) => auth::run_account(args, app, output, sig_num).await,
+                Commands::Logout(args) => auth::run_logout(args, app, output, sig_num).await,
                 Commands::Download(args) => dl::run(args, app, output, sig_num).await,
                 Commands::Upload(args) => up::run(args, app, output, sig_num).await,
                 Commands::Forward(args) => forward::run(args, app, output, sig_num).await,
@@ -164,7 +168,7 @@ pub async fn dispatch(cli: Cli, sig_num: &AtomicI32) -> Result<CliExit, CliError
                 Commands::Backup(args) => backup::run_backup(args, app, output, sig_num).await,
                 Commands::Recover(args) => backup::run_recover(args, app, output, sig_num).await,
                 Commands::Update(args) => update::run(args, app, output, sig_num).await,
-                Commands::Doctor(args) => doctor::run(args, app, output).await,
+                Commands::Doctor(args) => doctor::run(args, app, output, sig_num).await,
                 #[cfg(feature = "tui")]
                 Commands::Tui(args) => tui::run(args, app).await,
                 Commands::Version

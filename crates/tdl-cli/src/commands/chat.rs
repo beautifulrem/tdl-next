@@ -1,15 +1,16 @@
+use std::sync::Arc;
 use std::sync::atomic::AtomicI32;
 
 use serde::Serialize;
 use tdl_core::AppConfig;
 use tdl_engine::{
-    ChatExportOptions, ChatExportType, ChatUsersOptions, format_chats_json, format_chats_jsonl,
-    format_chats_table,
+    CancelToken, ChatExportOptions, ChatExportType, ChatUsersOptions, format_chats_json,
+    format_chats_jsonl, format_chats_table,
 };
 
 use crate::cli::{ChatArgs, ChatCommands, ChatExportArgs, ChatExportTypeArg, TableOutputFormat};
-use crate::commands::{run_cancellable, shutdown_after_run, spawn_signal_cancel_listener};
-use crate::config::{BootstrapMode, bootstrap_engine};
+use crate::commands::{run_cancellable, shutdown_after_run, spawn_cancel_watcher};
+use crate::config::{BootstrapMode, bootstrap_engine_cancellable};
 use crate::exit_code::{CliError, CliExit};
 use crate::output::{
     OutputConfig, write_stdout_json_pretty, write_stdout_jsonl_item, write_stdout_line,
@@ -39,13 +40,20 @@ pub async fn run(
     args: ChatArgs,
     app: AppConfig,
     output: OutputConfig,
-    _sig_num: &AtomicI32,
+    sig_num: Arc<AtomicI32>,
 ) -> Result<CliExit, CliError> {
     match args.command {
         ChatCommands::Ls(ls_args) => {
-            let boot = bootstrap_engine(app, BootstrapMode::RequireAuth, false).await?;
-            let cancel = boot.engine.cancel_token();
-            let local_sig = spawn_signal_cancel_listener(cancel.clone());
+            let cancel = CancelToken::new();
+            let local_sig = spawn_cancel_watcher(cancel.clone(), sig_num);
+            let boot = bootstrap_engine_cancellable(
+                app,
+                BootstrapMode::RequireAuth,
+                false,
+                &cancel,
+                &local_sig,
+            )
+            .await?;
             let res = run_cancellable(&cancel, &local_sig, boot.engine.list_chats(&cancel)).await;
             let chats = shutdown_after_run(boot, &local_sig, res).await?;
 
@@ -75,9 +83,16 @@ pub async fn run(
             let export_type = parse_export_type(&exp_args)?;
             let thread = exp_args.topic.or(exp_args.reply);
 
-            let boot = bootstrap_engine(app, BootstrapMode::RequireAuth, false).await?;
-            let cancel = boot.engine.cancel_token();
-            let local_sig = spawn_signal_cancel_listener(cancel.clone());
+            let cancel = CancelToken::new();
+            let local_sig = spawn_cancel_watcher(cancel.clone(), sig_num);
+            let boot = bootstrap_engine_cancellable(
+                app,
+                BootstrapMode::RequireAuth,
+                false,
+                &cancel,
+                &local_sig,
+            )
+            .await?;
             let opts = ChatExportOptions {
                 chat: exp_args.chat,
                 export_type,
@@ -124,9 +139,16 @@ pub async fn run(
                 .ok_or_else(|| CliError::Usage("missing domain id (-c/--chat is required)".into()))?
                 .to_string();
 
-            let boot = bootstrap_engine(app, BootstrapMode::RequireAuth, false).await?;
-            let cancel = boot.engine.cancel_token();
-            let local_sig = spawn_signal_cancel_listener(cancel.clone());
+            let cancel = CancelToken::new();
+            let local_sig = spawn_cancel_watcher(cancel.clone(), sig_num);
+            let boot = bootstrap_engine_cancellable(
+                app,
+                BootstrapMode::RequireAuth,
+                false,
+                &cancel,
+                &local_sig,
+            )
+            .await?;
             let res = run_cancellable(
                 &cancel,
                 &local_sig,

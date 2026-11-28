@@ -1,11 +1,12 @@
 use std::sync::Arc;
+use std::sync::atomic::AtomicI32;
 use std::time::Duration;
 
 use tdl_core::{
     AppConfig, AppProfile, DESKTOP_APP_HASH, DESKTOP_APP_ID, Namespace, ProxyConfig, StorageConfig,
     parse_go_duration,
 };
-use tdl_engine::{EngineConfig, EngineError, EngineHandle};
+use tdl_engine::{CancelToken, EngineConfig, EngineError, EngineHandle};
 use tdl_protocol::{GrammersBackend, MediaPool, MtprotoBackend, TdlSession};
 use tdl_storage::{
     SecretBackendKind, SecretBackendMode, SecretStore, StorageError, StorageHandle, StorageOptions,
@@ -160,6 +161,51 @@ impl BootstrappedEngine {
             Err(_) => Ok(()),
         }
     }
+}
+
+/// Opens `StorageHandle`, `SecretStore`, performs startup reconciliation,
+/// rehydrates any stored session for `app.namespace`, and opens `EngineHandle`,
+/// aborting cooperatively if `cancel` triggers during SQLite/SNTP/backend startup.
+pub async fn bootstrap_engine_cancellable(
+    app: AppConfig,
+    mode: BootstrapMode,
+    skip_ntp_sync: bool,
+    cancel: &CancelToken,
+    sig_num: &AtomicI32,
+) -> Result<BootstrappedEngine, CliError> {
+    bootstrap_engine_with_reconcile_cancellable(app, mode, skip_ntp_sync, true, cancel, sig_num)
+        .await
+}
+
+/// Cancellable variant of [`bootstrap_engine_with_reconcile`] linking `cancel` to the
+/// opened engine's root cancellation token.
+pub async fn bootstrap_engine_with_reconcile_cancellable(
+    app: AppConfig,
+    mode: BootstrapMode,
+    skip_ntp_sync: bool,
+    run_reconcile: bool,
+    cancel: &CancelToken,
+    sig_num: &AtomicI32,
+) -> Result<BootstrappedEngine, CliError> {
+    let boot = tokio::select! {
+        biased;
+        () = cancel.cancelled() => {
+            return Err(match crate::commands::interrupted_signal(sig_num) {
+                Some(sig) => CliError::Signal(sig),
+                None => CliError::Engine(EngineError::Canceled),
+            });
+        }
+        res = bootstrap_engine_with_reconcile(app, mode, skip_ntp_sync, run_reconcile) => res?,
+    };
+
+    let eng_cancel = boot.engine.cancel_token();
+    let caller_cancel = cancel.clone();
+    tokio::spawn(async move {
+        caller_cancel.cancelled().await;
+        eng_cancel.cancel();
+    });
+
+    Ok(boot)
 }
 
 /// Opens `StorageHandle`, `SecretStore`, performs startup reconciliation,

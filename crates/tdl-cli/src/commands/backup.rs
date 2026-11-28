@@ -1,3 +1,4 @@
+use std::sync::Arc;
 use std::sync::atomic::AtomicI32;
 
 use tdl_core::{AppConfig, Namespace};
@@ -6,9 +7,9 @@ use zeroize::Zeroizing;
 
 use crate::cli::{BackupArgs, RecoverArgs};
 use crate::commands::{
-    interrupted_signal, run_cancellable, shutdown_after_run, spawn_signal_cancel_listener,
+    interrupted_signal, run_cancellable, shutdown_after_run, spawn_cancel_watcher,
 };
-use crate::config::{BootstrapMode, bootstrap_engine};
+use crate::config::{BootstrapMode, bootstrap_engine_cancellable};
 use crate::exit_code::{CliError, CliExit};
 use crate::output::{
     OutputConfig, write_stdout_json_pretty, write_stdout_jsonl_item, write_stdout_line,
@@ -19,10 +20,10 @@ pub async fn run_backup(
     args: BackupArgs,
     app: AppConfig,
     output: OutputConfig,
-    _sig_num: &AtomicI32,
+    sig_num: Arc<AtomicI32>,
 ) -> Result<CliExit, CliError> {
     let cancel = CancelToken::new();
-    let local_sig = spawn_signal_cancel_listener(cancel.clone());
+    let local_sig = spawn_cancel_watcher(cancel.clone(), sig_num);
 
     let passphrase = match (args.passphrase, args.encrypt) {
         (Some(p), _) => Some(Zeroizing::new(p)),
@@ -41,13 +42,14 @@ pub async fn run_backup(
         return Err(CliError::Signal(sig));
     }
 
-    let boot = bootstrap_engine(app, BootstrapMode::AllowUnauthenticated, true).await?;
-    let eng_cancel = boot.engine.cancel_token();
-    let cancel_fwd = cancel.clone();
-    let fwd_handle = tokio::spawn(async move {
-        cancel_fwd.cancelled().await;
-        eng_cancel.cancel();
-    });
+    let boot = bootstrap_engine_cancellable(
+        app,
+        BootstrapMode::AllowUnauthenticated,
+        true,
+        &cancel,
+        &local_sig,
+    )
+    .await?;
 
     let res: Result<CliExit, CliError> = async {
         let summary = run_cancellable(
@@ -78,7 +80,6 @@ pub async fn run_backup(
     }
     .await;
 
-    fwd_handle.abort();
     shutdown_after_run(boot, &local_sig, res).await
 }
 
@@ -86,12 +87,19 @@ pub async fn run_recover(
     args: RecoverArgs,
     app: AppConfig,
     output: OutputConfig,
-    _sig_num: &AtomicI32,
+    sig_num: Arc<AtomicI32>,
 ) -> Result<CliExit, CliError> {
+    let cancel = CancelToken::new();
+    let local_sig = spawn_cancel_watcher(cancel.clone(), sig_num);
     let passphrase = args.passphrase.map(Zeroizing::new);
-    let boot = bootstrap_engine(app, BootstrapMode::AllowUnauthenticated, true).await?;
-    let cancel = boot.engine.cancel_token();
-    let local_sig = spawn_signal_cancel_listener(cancel.clone());
+    let boot = bootstrap_engine_cancellable(
+        app,
+        BootstrapMode::AllowUnauthenticated,
+        true,
+        &cancel,
+        &local_sig,
+    )
+    .await?;
 
     let res: Result<CliExit, CliError> = async {
         let report = run_cancellable(

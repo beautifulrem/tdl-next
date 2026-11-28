@@ -773,3 +773,42 @@ fn negative_topic_and_reply_flags_fail_with_usage_exit_code_2() {
     );
     assert!(parse_cli_from(["tdl", "chat", "export", "-c", "testchat", "--topic=0"]).is_ok());
 }
+
+#[test]
+fn extension_subcommands_honor_json_and_jsonl_output_contracts() {
+    let tdl_bin = env!("CARGO_BIN_EXE_tdl");
+    let tmp = tempfile::tempdir().expect("tempdir");
+
+    for (args, expected_code, expected_action) in [
+        (
+            vec!["ext", "install", "--dry-run", "owner/repo", "--json"],
+            0,
+            "install",
+        ),
+        (vec!["ext", "install", "owner/repo", "--json"], 1, "install"),
+        (vec!["ext", "upgrade", "--dry-run", "--jsonl"], 0, "upgrade"),
+        (
+            vec!["ext", "remove", "--dry-run", "foo", "--jsonl"],
+            0,
+            "remove",
+        ),
+    ] {
+        let out = Command::new(tdl_bin)
+            .args(&args)
+            .env("HOME", tmp.path())
+            .env("TDL_DATA_DIR", tmp.path())
+            .env("TDL_DISABLE_KEYRING", "1")
+            .output()
+            .expect("run ext json");
+        assert_eq!(
+            out.status.code(),
+            Some(expected_code),
+            "unexpected exit for {args:?}: stderr={}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let parsed: serde_json::Value =
+            serde_json::from_slice(&out.stdout).expect("valid JSON stdout for ext command");
+        assert_eq!(parsed["action"], expected_action);
+        assert_eq!(parsed["deprecated"], true);
+    }
+}

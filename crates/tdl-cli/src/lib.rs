@@ -13,6 +13,7 @@ pub mod prompt;
 
 use std::ffi::OsString;
 use std::io::{self, ErrorKind, Write};
+use std::sync::Arc;
 use std::sync::atomic::AtomicI32;
 
 use clap::error::ErrorKind as ClapErrorKind;
@@ -55,11 +56,18 @@ where
         Err(err) => return handle_clap_error(err),
     };
 
-    let sig_num = AtomicI32::new(0);
-    match commands::dispatch(cli, &sig_num).await {
+    let sig_num = Arc::new(AtomicI32::new(0));
+    match commands::dispatch(cli, Arc::clone(&sig_num)).await {
         Ok(code) => code,
         Err(err) => {
-            let code = err.exit_code(commands::interrupted_signal(&sig_num));
+            let sig = commands::interrupted_signal(&sig_num);
+            let err = match (err, sig) {
+                (CliError::Engine(tdl_engine::EngineError::Canceled), Some(s)) => {
+                    CliError::Signal(s)
+                }
+                (other, _) => other,
+            };
+            let code = err.exit_code(sig);
             if !err.is_silent() {
                 let mut stderr = io::stderr().lock();
                 let _ = writeln!(stderr, "error: {err}");

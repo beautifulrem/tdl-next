@@ -1,12 +1,14 @@
 use std::io::{self, ErrorKind, Write};
 #[cfg(feature = "serve")]
 use std::net::SocketAddr;
+use std::sync::Arc;
 use std::sync::atomic::AtomicI32;
 #[cfg(feature = "serve")]
 use std::time::Duration;
 
 use serde::Serialize;
 use tdl_core::AppConfig;
+use tdl_engine::CancelToken;
 #[cfg(feature = "serve")]
 use tdl_engine::EngineError;
 use tdl_engine::{DownloadOptions, DownloadSummary};
@@ -16,10 +18,10 @@ use tdl_serve::{ServeConfig, start_serve_session};
 use crate::cli::DownloadArgs;
 #[cfg(feature = "serve")]
 use crate::commands::interrupted_signal;
-use crate::commands::{run_cancellable, shutdown_after_run, spawn_signal_cancel_listener};
+use crate::commands::{run_cancellable, shutdown_after_run, spawn_cancel_watcher};
 #[cfg(feature = "serve")]
 use crate::config::SIGNAL_SHUTDOWN_TIMEOUT;
-use crate::config::{BootstrapMode, bootstrap_engine};
+use crate::config::{BootstrapMode, bootstrap_engine_cancellable};
 use crate::exit_code::{CliError, CliExit};
 use crate::output::OutputConfig;
 #[cfg(feature = "serve")]
@@ -62,7 +64,7 @@ pub async fn run(
     args: DownloadArgs,
     app: AppConfig,
     output: OutputConfig,
-    _sig_num: &AtomicI32,
+    sig_num: Arc<AtomicI32>,
 ) -> Result<CliExit, CliError> {
     let mut sources = args.urls.clone();
     for f in &args.files {
@@ -74,12 +76,19 @@ pub async fn run(
 
     #[cfg(feature = "serve")]
     if args.serve {
-        return run_serve(args, sources, app, output).await;
+        return run_serve(args, sources, app, output, sig_num).await;
     }
 
-    let boot = bootstrap_engine(app.clone(), BootstrapMode::RequireAuth, false).await?;
-    let cancel = boot.engine.cancel_token();
-    let local_sig = spawn_signal_cancel_listener(cancel.clone());
+    let cancel = CancelToken::new();
+    let local_sig = spawn_cancel_watcher(cancel.clone(), sig_num);
+    let boot = bootstrap_engine_cancellable(
+        app.clone(),
+        BootstrapMode::RequireAuth,
+        false,
+        &cancel,
+        &local_sig,
+    )
+    .await?;
 
     let progress = InlineProgressTask::spawn(
         boot.engine.clone(),
@@ -239,10 +248,18 @@ async fn run_serve(
     sources: Vec<String>,
     app: AppConfig,
     output: OutputConfig,
+    sig_num: Arc<AtomicI32>,
 ) -> Result<CliExit, CliError> {
-    let boot = bootstrap_engine(app.clone(), BootstrapMode::RequireAuth, false).await?;
-    let cancel = boot.engine.cancel_token();
-    let local_sig = spawn_signal_cancel_listener(cancel.clone());
+    let cancel = CancelToken::new();
+    let local_sig = spawn_cancel_watcher(cancel.clone(), sig_num);
+    let boot = bootstrap_engine_cancellable(
+        app.clone(),
+        BootstrapMode::RequireAuth,
+        false,
+        &cancel,
+        &local_sig,
+    )
+    .await?;
 
     let session = match run_cancellable(
         &cancel,
