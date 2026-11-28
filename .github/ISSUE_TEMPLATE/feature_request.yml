@@ -1,5 +1,5 @@
 name: Feature request
-description: Suggest a new command, flag or improvement
+description: Suggest a new command, flag, or improvement for tdl-next
 labels: ["enhancement"]
 body:
   - type: markdown
@@ -10,14 +10,14 @@ body:
     id: problem
     attributes:
       label: Problem
-      description: What are you trying to do, and why is it hard or impossible today?
+      description: What workflow or environment requirement is difficult or unsupported today?
     validations:
       required: true
   - type: textarea
     id: proposal
     attributes:
       label: Proposal
-      description: How would you like tdl-next to handle it? Example commands help.
+      description: How should tdl-next behave? Include example CLI invocations or expected output if applicable.
     validations:
       required: true
   - type: textarea

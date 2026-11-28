@@ -13,8 +13,9 @@
 *.backup.tdl.enc
 tdl_bench_results.json
 tdl_bench_summary.md
+.venv/
 tests/e2e/.venv
-tests/e2e/.pytest_cache
-tests/e2e/.ruff_cache
+.pytest_cache/
+.ruff_cache/
 __pycache__/
 node_modules/

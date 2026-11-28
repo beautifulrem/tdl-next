@@ -7,7 +7,7 @@ body:
       value: |
         Thanks for reporting a bug. Please search [existing issues](https://github.com/beautifulrem/tdl-next/issues?q=is%3Aissue) first.
 
-        Do not post API credentials, session files, phone numbers or private chat links. Security issues go through [SECURITY.md](https://github.com/beautifulrem/tdl-next/blob/main/SECURITY.md), not here.
+        Do not post API credentials, session files, phone numbers, or private chat links. Report security vulnerabilities via [SECURITY.md](https://github.com/beautifulrem/tdl-next/blob/main/SECURITY.md), not here.
 
         Issues in English are preferred. 中文用户也可以用中文提交。
   - type: textarea
@@ -21,9 +21,9 @@ body:
     id: reproduction
     attributes:
       label: Steps to reproduce
-      description: The exact command you ran, with private values replaced.
+      description: Exact command and arguments run, with private values redacted.
       placeholder: |
-        1. tdl dl -u https://t.me/<channel>/<id> -d ./downloads
+        1. Run `dl -u https://t.me/<channel>/<id> -d ./downloads`
         2. ...
       render: text
     validations:
@@ -31,12 +31,12 @@ body:
   - type: textarea
     id: version
     attributes:
-      label: Version
-      description: Output of `tdl version`.
+      label: Version and environment
+      description: Output of the `version` subcommand, OS/architecture, and Rust toolchain (if built from source).
       placeholder: |
         Version: 0.1.0
         OS/Arch: linux/x86_64
-        Repository: https://github.com/beautifulrem/tdl-next
+        Rustc: 1.96.0 (if built from source)
       render: text
     validations:
       required: true
@@ -46,9 +46,9 @@ body:
       label: How did you install tdl-next?
       options:
         - Install script (install.sh / install.ps1)
-        - npm, pnpm or bun
+        - npm, pnpm, or bun
         - Cargo
-        - Docker
+        - Docker / GHCR
         - Built from source
     validations:
       required: true
@@ -56,5 +56,5 @@ body:
     id: logs
     attributes:
       label: Logs
-      description: Relevant output, for example from running with `--debug`. Remove anything private.
+      description: Relevant diagnostic output (for example with `--debug`), with private identifiers removed.
       render: text
