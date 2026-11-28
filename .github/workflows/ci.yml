@@ -40,16 +40,16 @@ jobs:
       - name: Check licenses and advisories (cargo-deny)
         uses: EmbarkStudios/cargo-deny-action@v2
 
-      - name: Install cargo-audit and actionlint
-        uses: taiki-e/install-action@v2
-        with:
-          tool: cargo-audit,actionlint
+      - name: Install cargo-audit
+        uses: taiki-e/install-action@cargo-audit
 
       - name: Check RustSec advisories (cargo-audit)
         run: cargo audit
 
       - name: Validate install scripts, npm stager, and GitHub workflows
+        shell: bash
         run: |
+          set -euo pipefail
           bash -n scripts/install.sh
           sh -n scripts/install.sh
           shellcheck scripts/install.sh
@@ -62,7 +62,8 @@ jobs:
           }
           PS1
           python3 scripts/stage-npm.py --self-test
-          actionlint .github/workflows/ci.yml .github/workflows/release.yml
+          bash <(curl -fsSL https://raw.githubusercontent.com/rhysd/actionlint/main/scripts/download-actionlint.bash) latest /tmp
+          /tmp/actionlint -color .github/workflows/ci.yml .github/workflows/release.yml
 
   rust-test:
     name: Rust Test (${{ matrix.os }})
