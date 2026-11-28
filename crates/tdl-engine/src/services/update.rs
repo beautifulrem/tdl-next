@@ -1,6 +1,7 @@
 use std::collections::HashMap;
 use std::fs::{File, OpenOptions};
 use std::io::{ErrorKind, Read, Seek, Write};
+use std::net::IpAddr;
 use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
@@ -241,8 +242,21 @@ pub(crate) async fn check_update(
     if cancel.is_cancelled() {
         return Err(EngineError::Canceled);
     }
+    let has_custom_base = has_custom_update_base(engine, opts.base_url.as_deref());
+    let client = build_update_http_client(engine, has_custom_base)?;
+    check_update_with_client(engine, &client, &opts, cancel).await
+}
 
-    let client = build_update_http_client(engine)?;
+async fn check_update_with_client(
+    engine: &EngineHandle,
+    client: &reqwest::Client,
+    opts: &UpdateOptions,
+    cancel: &CancelToken,
+) -> Result<UpdateCheckResult, EngineError> {
+    if cancel.is_cancelled() {
+        return Err(EngineError::Canceled);
+    }
+
     let (asset_name, _) = asset_name_for(std::env::consts::OS, std::env::consts::ARCH)?;
     let release_url = build_release_url(
         engine,
@@ -255,7 +269,7 @@ pub(crate) async fn check_update(
         .or_else(|| std::env::var("GITHUB_TOKEN").ok().filter(|s| !s.is_empty()));
 
     let release = match fetch_release_metadata::<GithubRelease>(
-        &client,
+        client,
         &release_url,
         token.as_deref(),
         cancel,
@@ -267,7 +281,7 @@ pub(crate) async fn check_update(
         Err(EngineError::NotFound(_)) if opts.target_version.is_none() => {
             let list_url = build_release_list_url(engine, opts.base_url.as_deref())?;
             let releases = fetch_release_metadata::<Vec<GithubRelease>>(
-                &client,
+                client,
                 &list_url,
                 token.as_deref(),
                 cancel,
@@ -339,9 +353,16 @@ pub(crate) async fn apply_update(
         return Err(EngineError::Canceled);
     }
 
-    let (exe_path, parent_dir) =
-        resolve_and_preflight_executable(opts.target_executable.as_deref())?;
-    let check = check_update(engine, opts.clone(), cancel).await?;
+    let target_exe_opt = opts.target_executable.clone();
+    let (exe_path, parent_dir) = tokio::task::spawn_blocking(move || {
+        resolve_and_preflight_executable(target_exe_opt.as_deref())
+    })
+    .await
+    .map_err(|e| EngineError::Io(format!("preflight executable task panicked: {e}")))??;
+
+    let has_custom_base = has_custom_update_base(engine, opts.base_url.as_deref());
+    let client = build_update_http_client(engine, has_custom_base)?;
+    let check = check_update_with_client(engine, &client, &opts, cancel).await?;
 
     if !check.update_available && !opts.force {
         return Ok(UpdateApplyResult {
@@ -353,9 +374,7 @@ pub(crate) async fn apply_update(
         });
     }
 
-    let client = build_update_http_client(engine)?;
-    let checksums_url = Url::parse(&check.checksum_url)
-        .map_err(|e| EngineError::Protocol(format!("invalid checksum asset URL: {e}")))?;
+    let checksums_url = parse_and_validate_asset_url(&check.checksum_url, has_custom_base)?;
     let checksums_bytes =
         download_bounded_bytes(&client, &checksums_url, MAX_CHECKSUM_BYTES, cancel).await?;
 
@@ -366,6 +385,7 @@ pub(crate) async fn apply_update(
         check.signature_url.as_deref(),
         opts.signing_public_key.as_ref(),
         opts.require_signature,
+        has_custom_base,
         cancel,
     )
     .await?;
@@ -380,11 +400,16 @@ pub(crate) async fn apply_update(
         ))
     })?;
 
-    let asset_url = Url::parse(&check.asset_url)
-        .map_err(|e| EngineError::Protocol(format!("invalid asset URL: {e}")))?;
+    let asset_url = parse_and_validate_asset_url(&check.asset_url, has_custom_base)?;
 
-    let mut archive_tmp = NamedTempFile::new_in(&parent_dir)
-        .map_err(|e| EngineError::from_io_with_path(parent_dir.display().to_string(), e))?;
+    let parent_for_tmp = parent_dir.clone();
+    let mut archive_tmp = tokio::task::spawn_blocking(move || {
+        NamedTempFile::new_in(&parent_for_tmp)
+            .map_err(|e| EngineError::from_io_with_path(parent_for_tmp.display().to_string(), e))
+    })
+    .await
+    .map_err(|e| EngineError::Io(format!("create temp archive task panicked: {e}")))??;
+
     let actual_sha256 = stream_download_and_hash(
         &client,
         &asset_url,
@@ -401,42 +426,47 @@ pub(crate) async fn apply_update(
         )));
     }
 
-    archive_tmp
-        .as_file_mut()
-        .rewind()
-        .map_err(|e| EngineError::from_io_with_path(archive_tmp.path().display().to_string(), e))?;
-
     let (_, bin_name) = asset_name_for(std::env::consts::OS, std::env::consts::ARCH)?;
-    let mut staged_bin = NamedTempFile::new_in(&parent_dir)
-        .map_err(|e| EngineError::from_io_with_path(parent_dir.display().to_string(), e))?;
+    let asset_name_owned = check.asset_name.clone();
+    let exe_for_swap = exe_path.clone();
+    let parent_for_swap = parent_dir.clone();
 
-    if check.asset_name.ends_with(".zip") {
-        extract_binary_from_zip(archive_tmp.as_file(), bin_name, staged_bin.as_file_mut())?;
-    } else if check.asset_name.ends_with(".tar.gz") {
-        extract_binary_from_targz(archive_tmp.as_file(), bin_name, staged_bin.as_file_mut())?;
-    } else {
-        return Err(EngineError::InvalidInput(format!(
-            "unsupported update archive format '{}'",
-            check.asset_name
-        )));
-    }
+    tokio::task::spawn_blocking(move || -> Result<(), EngineError> {
+        archive_tmp.as_file_mut().rewind().map_err(|e| {
+            EngineError::from_io_with_path(archive_tmp.path().display().to_string(), e)
+        })?;
+        let mut staged_bin = NamedTempFile::new_in(&parent_for_swap).map_err(|e| {
+            EngineError::from_io_with_path(parent_for_swap.display().to_string(), e)
+        })?;
 
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        staged_bin
-            .as_file()
-            .set_permissions(std::fs::Permissions::from_mode(0o755))
-            .map_err(|e| {
-                EngineError::from_io_with_path(staged_bin.path().display().to_string(), e)
-            })?;
-    }
-    staged_bin
-        .as_file()
-        .sync_all()
-        .map_err(|e| EngineError::from_io_with_path(staged_bin.path().display().to_string(), e))?;
+        if asset_name_owned.ends_with(".zip") {
+            extract_binary_from_zip(archive_tmp.as_file(), bin_name, staged_bin.as_file_mut())?;
+        } else if asset_name_owned.ends_with(".tar.gz") {
+            extract_binary_from_targz(archive_tmp.as_file(), bin_name, staged_bin.as_file_mut())?;
+        } else {
+            return Err(EngineError::InvalidInput(format!(
+                "unsupported update archive format '{asset_name_owned}'"
+            )));
+        }
 
-    swap_executable_atomically(staged_bin, &exe_path, &parent_dir)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            staged_bin
+                .as_file()
+                .set_permissions(std::fs::Permissions::from_mode(0o755))
+                .map_err(|e| {
+                    EngineError::from_io_with_path(staged_bin.path().display().to_string(), e)
+                })?;
+        }
+        staged_bin.as_file().sync_all().map_err(|e| {
+            EngineError::from_io_with_path(staged_bin.path().display().to_string(), e)
+        })?;
+
+        swap_executable_atomically(staged_bin, &exe_for_swap, &parent_for_swap)
+    })
+    .await
+    .map_err(|e| EngineError::Io(format!("update archive extract/swap task panicked: {e}")))??;
 
     Ok(UpdateApplyResult {
         check,
@@ -447,7 +477,65 @@ pub(crate) async fn apply_update(
     })
 }
 
-fn build_update_http_client(engine: &EngineHandle) -> Result<reqwest::Client, EngineError> {
+fn has_custom_update_base(engine: &EngineHandle, override_base: Option<&str>) -> bool {
+    override_base.is_some_and(|s| !s.trim().is_empty())
+        || engine.config().test_harness.update_base_url.is_some()
+        || engine.config().app.update_base_url.is_some()
+}
+
+fn is_disallowed_update_host(url: &Url) -> bool {
+    let Some(host) = url.host_str() else {
+        return true;
+    };
+    let clean = host.trim_matches(['[', ']']);
+    if clean.eq_ignore_ascii_case("localhost") || clean.ends_with(".localhost") {
+        return true;
+    }
+    if let Ok(ip) = clean.parse::<IpAddr>() {
+        return match ip {
+            IpAddr::V4(v4) => {
+                v4.is_loopback()
+                    || v4.is_private()
+                    || v4.is_link_local()
+                    || v4.is_unspecified()
+                    || v4.is_broadcast()
+            }
+            IpAddr::V6(v6) => {
+                v6.is_loopback()
+                    || v6.is_unspecified()
+                    || v6.is_unicast_link_local()
+                    || v6.is_unique_local()
+                    || v6
+                        .to_ipv4_mapped()
+                        .is_some_and(|v4| v4.is_loopback() || v4.is_private() || v4.is_link_local())
+            }
+        };
+    }
+    false
+}
+
+fn parse_and_validate_asset_url(raw: &str, allow_custom_base: bool) -> Result<Url, EngineError> {
+    let url = Url::parse(raw)
+        .map_err(|e| EngineError::Protocol(format!("invalid release asset URL '{raw}': {e}")))?;
+    if !allow_custom_base {
+        if url.scheme() != "https" {
+            return Err(EngineError::Protocol(format!(
+                "refusing non-HTTPS release asset URL '{url}'"
+            )));
+        }
+        if is_disallowed_update_host(&url) {
+            return Err(EngineError::Protocol(format!(
+                "refusing private/loopback release asset URL '{url}'"
+            )));
+        }
+    }
+    Ok(url)
+}
+
+fn build_update_http_client(
+    engine: &EngineHandle,
+    allow_custom_base: bool,
+) -> Result<reqwest::Client, EngineError> {
     let app = &engine.config().app;
 
     if let ProxyConfig::HttpConnect {
@@ -502,6 +590,12 @@ fn build_update_http_client(engine: &EngineHandle) -> Result<reqwest::Client, En
         }
     }
 
+    if root_store.is_empty() {
+        return Err(EngineError::Protocol(
+            "no trusted TLS root certificates available for self-update".to_string(),
+        ));
+    }
+
     let tls_cfg = rustls::ClientConfig::builder_with_provider(Arc::new(
         rustls::crypto::ring::default_provider(),
     ))
@@ -510,10 +604,35 @@ fn build_update_http_client(engine: &EngineHandle) -> Result<reqwest::Client, En
     .with_root_certificates(root_store)
     .with_no_client_auth();
 
+    let redirect_policy = reqwest::redirect::Policy::custom(move |attempt| {
+        if attempt.previous().len() >= 10 {
+            return attempt.error("too many HTTP redirects during self-update");
+        }
+        if attempt
+            .previous()
+            .last()
+            .is_some_and(|prev| prev.scheme() == "https")
+            && attempt.url().scheme() != "https"
+        {
+            return attempt.error("refusing HTTPS to HTTP redirect downgrade");
+        }
+        if !allow_custom_base {
+            if attempt.url().scheme() != "https" {
+                return attempt.error("refusing non-HTTPS redirect target during self-update");
+            }
+            if is_disallowed_update_host(attempt.url()) {
+                return attempt.error("refusing redirect to loopback or private host");
+            }
+        }
+        attempt.follow()
+    });
+
     let mut builder = reqwest::Client::builder()
         .user_agent(format!("tdl-next/{}", env!("CARGO_PKG_VERSION")))
         .use_preconfigured_tls(tls_cfg)
+        .redirect(redirect_policy)
         .connect_timeout(Duration::from_secs(15))
+        .read_timeout(Duration::from_secs(30))
         .timeout(Duration::from_secs(600));
 
     match &app.proxy {
@@ -689,10 +808,10 @@ async fn fetch_release_metadata<T: serde::de::DeserializeOwned>(
         req = req.bearer_auth(tok.trim());
     }
 
-    let resp = req
-        .send()
-        .await
-        .map_err(|e| EngineError::Protocol(format!("update metadata request failed: {e}")))?;
+    let resp = tokio::select! {
+        r = req.send() => r.map_err(|e| EngineError::Protocol(format!("update metadata request failed: {e}")))?,
+        () = cancel.cancelled() => return Err(EngineError::Canceled),
+    };
 
     let status = resp.status();
     if status == reqwest::StatusCode::NOT_FOUND {
@@ -718,12 +837,11 @@ async fn download_bounded_bytes(
     if cancel.is_cancelled() {
         return Err(EngineError::Canceled);
     }
-    let resp = client
-        .get(url.clone())
-        .timeout(Duration::from_secs(30))
-        .send()
-        .await
-        .map_err(|e| EngineError::Protocol(format!("download '{url}' failed: {e}")))?;
+    let req = client.get(url.clone()).timeout(Duration::from_secs(30));
+    let resp = tokio::select! {
+        r = req.send() => r.map_err(|e| EngineError::Protocol(format!("download '{url}' failed: {e}")))?,
+        () = cancel.cancelled() => return Err(EngineError::Canceled),
+    };
 
     let status = resp.status();
     if status == reqwest::StatusCode::NOT_FOUND {
@@ -751,10 +869,14 @@ async fn read_bounded_response(
     }
     let mut out = Vec::new();
     let mut stream = resp.bytes_stream();
-    while let Some(chunk_res) = stream.next().await {
-        if cancel.is_cancelled() {
-            return Err(EngineError::Canceled);
-        }
+    loop {
+        let next_item = tokio::select! {
+            item = stream.next() => item,
+            () = cancel.cancelled() => return Err(EngineError::Canceled),
+        };
+        let Some(chunk_res) = next_item else {
+            break;
+        };
         let chunk = chunk_res
             .map_err(|e| EngineError::Protocol(format!("error reading HTTP body: {e}")))?;
         if out.len().saturating_add(chunk.len()) > max_bytes {
@@ -777,11 +899,11 @@ async fn stream_download_and_hash(
     if cancel.is_cancelled() {
         return Err(EngineError::Canceled);
     }
-    let resp = client
-        .get(url.clone())
-        .send()
-        .await
-        .map_err(|e| EngineError::Protocol(format!("archive download '{url}' failed: {e}")))?;
+    let req = client.get(url.clone());
+    let resp = tokio::select! {
+        r = req.send() => r.map_err(|e| EngineError::Protocol(format!("archive download '{url}' failed: {e}")))?,
+        () = cancel.cancelled() => return Err(EngineError::Canceled),
+    };
 
     let status = resp.status();
     if status == reqwest::StatusCode::NOT_FOUND {
@@ -803,10 +925,14 @@ async fn stream_download_and_hash(
     let mut hasher = Sha256::new();
     let mut written: u64 = 0;
     let mut stream = resp.bytes_stream();
-    while let Some(chunk_res) = stream.next().await {
-        if cancel.is_cancelled() {
-            return Err(EngineError::Canceled);
-        }
+    loop {
+        let next_item = tokio::select! {
+            item = stream.next() => item,
+            () = cancel.cancelled() => return Err(EngineError::Canceled),
+        };
+        let Some(chunk_res) = next_item else {
+            break;
+        };
         let chunk =
             chunk_res.map_err(|e| EngineError::Protocol(format!("archive stream error: {e}")))?;
         written = written.saturating_add(chunk.len() as u64);
@@ -823,6 +949,7 @@ async fn stream_download_and_hash(
     Ok(encode_hex_lower(&digest))
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn verify_release_signature(
     engine: &EngineHandle,
     client: &reqwest::Client,
@@ -830,6 +957,7 @@ async fn verify_release_signature(
     signature_url: Option<&str>,
     signing_key: Option<&UpdatePublicKey>,
     require_signature: bool,
+    allow_custom_base: bool,
     cancel: &CancelToken,
 ) -> Result<bool, EngineError> {
     if require_signature && signing_key.is_none() {
@@ -855,8 +983,7 @@ async fn verify_release_signature(
         ));
     };
 
-    let sig_url = Url::parse(sig_url_str)
-        .map_err(|e| EngineError::Protocol(format!("invalid signature URL: {e}")))?;
+    let sig_url = parse_and_validate_asset_url(sig_url_str, allow_custom_base)?;
     let sig_raw = download_bounded_bytes(client, &sig_url, MAX_SIG_BYTES, cancel).await?;
     let sig_64 = decode_signature_bytes(&sig_raw, sig_url_str)?;
     let pk_32 = key.to_raw_32()?;

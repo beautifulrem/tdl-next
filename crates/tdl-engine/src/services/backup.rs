@@ -77,11 +77,16 @@ pub(crate) async fn backup(
         passphrase: opts.passphrase,
         compression_level: opts.compression_level,
     };
-    BackupManager::write_backup(&bundle, &resolved_dst, &storage_opts)?;
-
-    let bytes_written = fs::symlink_metadata(&resolved_dst)
-        .map_err(|e| EngineError::from_io_with_path(resolved_dst.display().to_string(), e))?
-        .len();
+    let dst_for_write = resolved_dst.clone();
+    let bytes_written = tokio::task::spawn_blocking(move || -> Result<u64, EngineError> {
+        BackupManager::write_backup(&bundle, &dst_for_write, &storage_opts)?;
+        let len = fs::symlink_metadata(&dst_for_write)
+            .map_err(|e| EngineError::from_io_with_path(dst_for_write.display().to_string(), e))?
+            .len();
+        Ok(len)
+    })
+    .await
+    .map_err(|e| EngineError::Io(format!("backup write task panicked: {e}")))??;
 
     Ok(BackupSummary {
         output_path: resolved_dst,
@@ -99,11 +104,17 @@ pub(crate) async fn recover(
         .max_uncompressed_bytes
         .unwrap_or(MAX_BACKUP_UNCOMPRESSED_BYTES)
         .min(MAX_BACKUP_UNCOMPRESSED_BYTES);
-    let bundle = BackupManager::read_backup(
-        &opts.file,
-        opts.passphrase.as_deref().map(String::as_str),
-        cap_bytes,
-    )?;
+    let file_path = opts.file.clone();
+    let passphrase = opts.passphrase.clone();
+    let bundle = tokio::task::spawn_blocking(move || -> Result<_, EngineError> {
+        Ok(BackupManager::read_backup(
+            &file_path,
+            passphrase.as_deref().map(String::as_str),
+            cap_bytes,
+        )?)
+    })
+    .await
+    .map_err(|e| EngineError::Io(format!("backup read task panicked: {e}")))??;
     let report =
         BackupManager::import_bundle(engine.storage(), engine.secrets(), &bundle, now_unix_ms())
             .await?;

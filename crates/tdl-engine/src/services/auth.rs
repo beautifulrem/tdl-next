@@ -418,9 +418,16 @@ pub(crate) async fn import_tdata_account(
     selector: TdataAccountSelector,
     logout_desktop: bool,
 ) -> Result<TdataImportOutcome, EngineError> {
-    let tdata_dir = resolve_tdata_dir(Some(tdata_dir))?;
-    let accounts = read_tdata_accounts_safe(&tdata_dir, passcode)?;
-    let selected = select_tdata_account(accounts, selector)?;
+    let raw_tdata = tdata_dir.to_path_buf();
+    let passcode_owned = Zeroizing::new(passcode.to_vec());
+    let (tdata_dir, selected) = tokio::task::spawn_blocking(move || {
+        let dir = resolve_tdata_dir(Some(&raw_tdata))?;
+        let accounts = read_tdata_accounts_safe(&dir, &passcode_owned)?;
+        let sel = select_tdata_account(accounts, selector)?;
+        Ok::<_, EngineError>((dir, sel))
+    })
+    .await
+    .map_err(|e| EngineError::Io(format!("tdata read task panicked: {e}")))??;
 
     if selected.main_auth_key().is_none() {
         return Err(EngineError::InvalidInput(format!(
@@ -455,7 +462,11 @@ pub(crate) async fn import_tdata_account(
     .await?;
 
     let desktop_logged_out = if logout_desktop {
-        remove_tdata_account_files_safe(&tdata_dir, &selected.file_key)?;
+        let dir_for_rm = tdata_dir.clone();
+        let key_for_rm = selected.file_key.clone();
+        tokio::task::spawn_blocking(move || remove_tdata_account_files_safe(&dir_for_rm, &key_for_rm))
+            .await
+            .map_err(|e| EngineError::Io(format!("tdata cleanup task panicked: {e}")))??;
         true
     } else {
         false
@@ -765,8 +776,10 @@ fn remove_dir_no_symlinks(dir: &Path) -> Result<(), EngineError> {
 
 fn tdata_account_to_snapshot(account: &TdataAccount) -> SessionSnapshot {
     let mut dc_map: BTreeMap<i32, SnapshotDcOption> = BTreeMap::new();
-    let mut media_only_endpoints: HashMap<i32, SocketAddr> = HashMap::new();
-    let mut cdn_endpoints: HashMap<i32, SocketAddr> = HashMap::new();
+    let mut media_v4: HashMap<i32, SocketAddr> = HashMap::new();
+    let mut media_v6: HashMap<i32, SocketAddr> = HashMap::new();
+    let mut cdn_v4: HashMap<i32, SocketAddr> = HashMap::new();
+    let mut cdn_v6: HashMap<i32, SocketAddr> = HashMap::new();
 
     if let Some(cfg) = &account.config {
         for opt in &cfg.dc_options {
@@ -781,9 +794,27 @@ fn tdata_account_to_snapshot(account: &TdataAccount) -> SessionSnapshot {
             };
             let addr = SocketAddr::new(ip, port);
             if opt.cdn() {
-                cdn_endpoints.entry(opt.id).or_insert(addr);
+                let target = if addr.is_ipv6() {
+                    &mut cdn_v6
+                } else {
+                    &mut cdn_v4
+                };
+                if opt.is_static() {
+                    target.insert(opt.id, addr);
+                } else {
+                    target.entry(opt.id).or_insert(addr);
+                }
             } else if opt.media_only() {
-                media_only_endpoints.entry(opt.id).or_insert(addr);
+                let target = if addr.is_ipv6() {
+                    &mut media_v6
+                } else {
+                    &mut media_v4
+                };
+                if opt.is_static() {
+                    target.insert(opt.id, addr);
+                } else {
+                    target.entry(opt.id).or_insert(addr);
+                }
             } else {
                 let entry = dc_map.entry(opt.id).or_insert_with(|| SnapshotDcOption {
                     id: opt.id,
@@ -809,15 +840,36 @@ fn tdata_account_to_snapshot(account: &TdataAccount) -> SessionSnapshot {
 
     for (&dc_id, key) in &account.authorization.keys {
         let hex = encode_hex_bytes(key.as_bytes());
-        dc_map
-            .entry(dc_id)
-            .and_modify(|dc| dc.auth_key_hex = Some(hex.clone()))
-            .or_insert_with(|| SnapshotDcOption {
-                id: dc_id,
-                ipv4: SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, 0),
-                ipv6: SocketAddrV6::new(Ipv6Addr::UNSPECIFIED, 0, 0, 0),
-                auth_key_hex: Some(hex),
-            });
+        match dc_map.entry(dc_id) {
+            std::collections::btree_map::Entry::Occupied(mut occ) => {
+                occ.get_mut().auth_key_hex = Some(hex);
+            }
+            std::collections::btree_map::Entry::Vacant(vac) => {
+                vac.insert(SnapshotDcOption {
+                    id: dc_id,
+                    ipv4: SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, 0),
+                    ipv6: SocketAddrV6::new(Ipv6Addr::UNSPECIFIED, 0, 0, 0),
+                    auth_key_hex: Some(hex),
+                });
+            }
+        }
+    }
+
+    let mut media_only_endpoints = media_v4;
+    for (dc_id, v6_addr) in media_v6 {
+        if media_only_endpoints.contains_key(&dc_id) {
+            media_only_endpoints.insert(-dc_id.saturating_abs(), v6_addr);
+        } else {
+            media_only_endpoints.insert(dc_id, v6_addr);
+        }
+    }
+    let mut cdn_endpoints = cdn_v4;
+    for (dc_id, v6_addr) in cdn_v6 {
+        if cdn_endpoints.contains_key(&dc_id) {
+            cdn_endpoints.insert(-dc_id.saturating_abs(), v6_addr);
+        } else {
+            cdn_endpoints.insert(dc_id, v6_addr);
+        }
     }
 
     SessionSnapshot {
