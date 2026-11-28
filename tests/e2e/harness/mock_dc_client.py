@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import atexit
 import base64
 import hashlib
 import http.client
@@ -1462,7 +1463,54 @@ class MultiDcMockCluster:
         self.stop()
 
 
+_SHARED_NET_LOCK = threading.Lock()
+_SHARED_NET_CLUSTER: MultiDcMockCluster | None = None
+
+
+def _shutdown_shared_net_cluster() -> None:
+    global _SHARED_NET_CLUSTER
+    with _SHARED_NET_LOCK:
+        cluster = _SHARED_NET_CLUSTER
+        _SHARED_NET_CLUSTER = None
+    if cluster is not None:
+        cluster.stop()
+
+
+atexit.register(_shutdown_shared_net_cluster)
+
+
+def _get_shared_net_http() -> _ControlHttpClient:
+    global _SHARED_NET_CLUSTER
+    with _SHARED_NET_LOCK:
+        if (
+            _SHARED_NET_CLUSTER is None
+            or _SHARED_NET_CLUSTER._proc is None
+            or _SHARED_NET_CLUSTER._proc.poll() is not None
+            or _SHARED_NET_CLUSTER._http is None
+        ):
+            if _SHARED_NET_CLUSTER is not None:
+                _SHARED_NET_CLUSTER.stop()
+            cluster = MultiDcMockCluster()
+            cluster.start()
+            _SHARED_NET_CLUSTER = cluster
+        assert _SHARED_NET_CLUSTER._http is not None
+        return _SHARED_NET_CLUSTER._http
+
+
+from harness.net_client import (
+    NTP_EPOCH_OFFSET,
+    MockHttpProxyServer,
+    MockNtpServer,
+    MockSocks5Server,
+    MockUpdateServer,
+    register_net_http_provider,
+)
+
+register_net_http_provider(_get_shared_net_http)
+
+
 __all__ = [
+    "NTP_EPOCH_OFFSET",
     "AuditEntry",
     "FaultInjector",
     "FaultRule",
@@ -1470,7 +1518,11 @@ __all__ = [
     "MockClusterState",
     "MockFile",
     "MockForumTopic",
+    "MockHttpProxyServer",
     "MockMessage",
+    "MockNtpServer",
+    "MockSocks5Server",
+    "MockUpdateServer",
     "MockUser",
     "MultiDcMockCluster",
     "resolve_mock_dc_bin",

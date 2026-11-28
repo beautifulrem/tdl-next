@@ -9,7 +9,7 @@ from typing import TYPE_CHECKING
 
 import pytest
 from harness.cli import TdlRunner
-from harness.mock_net import MockSocks5Server, MockUpdateServer
+from harness.mock_dc_client import MockSocks5Server, MockUpdateServer
 from helpers_cluster import sha256_file
 from helpers_m4 import has_ansi_csi
 

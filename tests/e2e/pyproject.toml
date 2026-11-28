@@ -6,11 +6,11 @@ requires-python = ">=3.13"
 dependencies = [
     "pytest>=8.3",
     "cryptography>=49.0",
-    "aiohttp>=3.14",
     "zstandard>=0.25",
 ]
 
 [tool.pytest.ini_options]
+strict_xfail = true
 pythonpath = ["."]
 testpaths = ["harness_selftest", "tier1", "tier2", "tier3", "tier4", "tier5", "live"]
 python_files = ["test_*.py"]

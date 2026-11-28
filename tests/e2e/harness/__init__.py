@@ -19,15 +19,13 @@ from harness.mock_dc_client import (
     MockChannel,
     MockFile,
     MockForumTopic,
-    MockMessage,
-    MockUser,
-    MultiDcMockCluster,
-)
-from harness.mock_net import (
     MockHttpProxyServer,
+    MockMessage,
     MockNtpServer,
     MockSocks5Server,
     MockUpdateServer,
+    MockUser,
+    MultiDcMockCluster,
 )
 from harness.pty_driver import PtySession, VirtualScreen
 

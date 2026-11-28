@@ -6,8 +6,12 @@ from typing import TYPE_CHECKING
 
 import pytest
 from harness.fixtures import write_media_file
-from harness.mock_dc_client import MultiDcMockCluster
-from harness.mock_net import MockHttpProxyServer, MockNtpServer, MockSocks5Server
+from harness.mock_dc_client import (
+    MockHttpProxyServer,
+    MockNtpServer,
+    MockSocks5Server,
+    MultiDcMockCluster,
+)
 from helpers_cluster import (
     bootstrap_authenticated_cluster,
     reassemble_uploaded_parts,

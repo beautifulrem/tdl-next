@@ -7,8 +7,12 @@ from pathlib import Path
 from typing import TYPE_CHECKING
 
 import pytest
-from harness.mock_dc_client import MultiDcMockCluster
-from harness.mock_net import MockHttpProxyServer, MockNtpServer, MockSocks5Server
+from harness.mock_dc_client import (
+    MockHttpProxyServer,
+    MockNtpServer,
+    MockSocks5Server,
+    MultiDcMockCluster,
+)
 from helpers_m2 import seed_authenticated_env, seed_mock_media
 
 if TYPE_CHECKING:

@@ -12,8 +12,7 @@ from harness.fixtures import (
     write_corrupted_file,
     write_corrupted_sqlite,
 )
-from harness.mock_dc_client import MultiDcMockCluster
-from harness.mock_net import MockHttpProxyServer
+from harness.mock_dc_client import MockHttpProxyServer, MultiDcMockCluster
 from helpers_cluster import sha256_file
 from helpers_m2 import (
     assert_no_secrets_in_tree,
