@@ -8,11 +8,11 @@ pub mod config;
 pub mod domain;
 pub mod error;
 pub mod export;
-pub mod expr;
 pub mod links;
 pub mod path;
 pub mod tdata;
 pub mod template;
+pub mod text;
 
 // Curated pure-domain value types from `tdl-protocol` (no `grammers-*` or backend traits).
 pub use tdl_protocol::{
@@ -34,12 +34,6 @@ pub use error::CoreError;
 pub use export::{
     ExportParseOptions, ExportStreamParser, ExportStreamSummary, ExportedMessageMeta,
 };
-pub use expr::{
-    ChatDialog, ChatTopic, CompiledExpr, EnvMessage, EnvMessageMedia, ExprEnv, ExprEnvKind,
-    ExprEvaluator, ExprInputMode, ExprValue, FieldEntry, FieldSchemaNode, FieldsIntrospector,
-    ForwardEnv, ForwardFrom, RouteTarget, UploadEnv, decode_route_target, peer_set_lookup,
-    resolve_expr_input,
-};
 pub use links::{
     LinkTarget, MessageSourceInput, ParsedLink, parse_link, parse_message_source, parse_peer_url,
 };
@@ -56,6 +50,9 @@ pub use tdata::{
     parse_mtp_dc_option_bytes, tdesktop_file_key, tdesktop_md5, telegram_file_hash,
 };
 pub use template::{
-    CompiledTemplate, FileTemplateContext, TemplateRenderer, TemplateValue, format_binary_bytes,
-    format_go_date, tpl_camelcase, tpl_filenamify, tpl_kebabcase, tpl_replace, tpl_snakecase,
+    CompiledTemplate, FileTemplateContext, TemplateRenderer, format_binary_bytes, tpl_filenamify,
+};
+pub use text::{
+    display_width, format_duration_secs, format_rate, is_bidi_control, pad_to_width,
+    sanitize_single_line, truncate_to_width, truncate_with_ellipsis,
 };

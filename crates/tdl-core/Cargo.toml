@@ -5,7 +5,7 @@ edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
-description = "Pure domain models, task state machine, expr and template compatibility engines, path safety, streaming export parser, config, and TDesktop tdata reader for TDL Next."
+description = "Pure domain models, task state machine, filename template formatter, path safety, streaming export parser, config, and TDesktop tdata reader for TDL Next."
 
 [lints]
 workspace = true
@@ -14,19 +14,15 @@ workspace = true
 tdl-protocol.workspace = true
 
 aes.workspace = true
-base64.workspace = true
-getrandom.workspace = true
-hmac.workspace = true
-jiff.workspace = true
 md5.workspace = true
 pbkdf2.workspace = true
-regex.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 sha1.workspace = true
 sha2.workspace = true
 thiserror.workspace = true
-tracing.workspace = true
+unicode-segmentation.workspace = true
+unicode-width.workspace = true
 url.workspace = true
 uuid.workspace = true
 zeroize.workspace = true

@@ -27,9 +27,6 @@ pub enum CoreError {
     #[error("invalid namespace: {0}")]
     InvalidNamespace(String),
 
-    #[error("expression error: {0}")]
-    ExprError(String),
-
     #[error("template error: {0}")]
     TemplateError(String),
 

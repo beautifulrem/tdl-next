@@ -4,8 +4,9 @@ use std::time::Duration;
 
 use proptest::prelude::*;
 use tdl_core::{
-    AppConfig, AppProfile, DEFAULT_DL_TEMPLATE, FileTemplateContext, Namespace, ProxyConfig,
-    SafePath, TemplateRenderer, parse_go_duration,
+    AppConfig, AppProfile, CoreError, DEFAULT_DL_TEMPLATE, FileTemplateContext, Namespace,
+    ProxyConfig, SafePath, TemplateRenderer, is_bidi_control, parse_go_duration,
+    sanitize_filename_component, tpl_filenamify, validate_path_segment,
 };
 use tempfile::tempdir;
 
@@ -35,6 +36,21 @@ fn rendered_template_traversal_is_blocked_by_safepath() {
         TemplateRenderer::render_file_template(DEFAULT_DL_TEMPLATE, &ctx).expect("default tpl");
     let sp = SafePath::resolve_contained(&dl_dir, Path::new(&safe_rel)).expect("contained");
     assert!(sp.as_path().starts_with(sp.base_dir()));
+}
+
+#[test]
+fn simplified_template_rejects_control_blocks_and_unknown_helpers() {
+    for bad in [
+        "{{ if .FileName }}a{{ end }}",
+        "{{ range .FileName }}{{ end }}",
+        "{{ formatDate .MessageDate \"2006-01-02\" }}",
+        "{{ .UnknownField }}",
+        "{{ filenamify }}",
+        "{{ .FileName",
+    ] {
+        let err = TemplateRenderer::compile(bad).expect_err(bad);
+        assert!(matches!(err, CoreError::TemplateError(_)));
+    }
 }
 
 proptest! {
@@ -80,4 +96,63 @@ proptest! {
         cfg.apply_env_with(|k| env.get(k).cloned()).expect("env");
         prop_assert_eq!(cfg.reconnect_timeout, None);
     }
+}
+
+#[test]
+fn bidi_control_filename_spoofing_is_rejected_and_stripped() {
+    let tmp = tempdir().expect("tempdir");
+    let dl_dir = tmp.path().join("downloads");
+    std::fs::create_dir_all(&dl_dir).expect("mkdir");
+
+    assert!(is_bidi_control('\u{202E}'));
+    assert!(is_bidi_control('\u{2066}'));
+    assert!(is_bidi_control('\u{061C}'));
+    assert!(!is_bidi_control('a'));
+
+    let rlo_name = "invoice_\u{202E}fdp.exe";
+    assert!(matches!(
+        validate_path_segment(rlo_name),
+        Err(CoreError::InvalidFilename(_))
+    ));
+    assert!(SafePath::resolve_contained(&dl_dir, Path::new(rlo_name)).is_err());
+
+    let filenamified = tpl_filenamify(rlo_name, None);
+    assert!(!filenamified.contains('\u{202E}'));
+    assert!(validate_path_segment(&filenamified).is_ok());
+
+    let lri_sanitized = sanitize_filename_component("a\u{2066}b.exe", 64).expect("sanitize");
+    assert!(!lri_sanitized.contains('\u{2066}'));
+    assert!(validate_path_segment(&lri_sanitized).is_ok());
+
+    // Pure bidi input safely falls back without empty/dot segment bugs.
+    let pure_bidi_tpl = tpl_filenamify("\u{202E}\u{2066}", None);
+    assert_eq!(pure_bidi_tpl, "invalid-filename");
+    assert!(validate_path_segment(&pure_bidi_tpl).is_ok());
+    assert!(matches!(
+        sanitize_filename_component("\u{202E}\u{2066}", 64),
+        Err(CoreError::InvalidFilename(_))
+    ));
+    assert!(matches!(
+        sanitize_filename_component("\u{202E}..\u{2066}", 64),
+        Err(CoreError::InvalidFilename(_))
+    ));
+
+    // Template rendering with bidi-spoofed FileCaption produces a safe segment for SafePath.
+    let ctx = FileTemplateContext::from_raw(
+        123,
+        456,
+        1_700_000_000,
+        rlo_name,
+        "\u{202E}fdp.exe",
+        1024,
+        1_700_000_001,
+    );
+    let rendered = TemplateRenderer::render_file_template(
+        "{{ .DialogID }}_{{ .MessageID }}_{{- filenamify .FileCaption -}}",
+        &ctx,
+    )
+    .expect("render");
+    assert!(!rendered.chars().any(is_bidi_control));
+    let sp = SafePath::resolve_contained(&dl_dir, Path::new(&rendered)).expect("contained");
+    assert!(sp.as_path().starts_with(sp.base_dir()));
 }

@@ -9,7 +9,7 @@ use tdl_protocol::{ProxyConfig, validate_download_chunk};
 
 use crate::error::CoreError;
 
-/// Default download filename template matching Go `cmd/dl.go`.
+/// Default download filename template.
 pub const DEFAULT_DL_TEMPLATE: &str = "{{ .DialogID }}_{{ .MessageID }}_{{ filenamify .FileName }}";
 
 /// Built-in TDL API ID (`pkg/tclient/app.go`).
@@ -208,11 +208,10 @@ impl fmt::Debug for AppProfile {
 }
 
 /// Storage backend kind (`--storage type=...`).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum StorageKind {
+    #[default]
     Sqlite,
-    Bolt,
-    File,
 }
 
 /// Storage configuration parsed from `--storage` / `TDL_STORAGE`.
@@ -232,7 +231,7 @@ impl Default for StorageConfig {
 }
 
 impl StorageConfig {
-    /// Parses Go-compatible `--storage` driver strings like `"type=bolt,path=/tmp/tdl"` or `"sqlite"`.
+    /// Parses `--storage` driver strings like `"type=sqlite,path=/tmp/tdl.sqlite"` or `"sqlite"`.
     pub fn parse(raw: &str) -> Result<Self, CoreError> {
         let trimmed = raw.trim();
         if trimmed.is_empty() {
@@ -281,10 +280,8 @@ impl StorageConfig {
 fn parse_storage_kind(s: &str) -> Result<StorageKind, CoreError> {
     match s.to_ascii_lowercase().as_str() {
         "sqlite" => Ok(StorageKind::Sqlite),
-        "bolt" | "bbolt" => Ok(StorageKind::Bolt),
-        "file" => Ok(StorageKind::File),
         other => Err(CoreError::InvalidConfig(format!(
-            "unsupported storage type '{other}'"
+            "unsupported storage type '{other}' (only 'sqlite' is supported)"
         ))),
     }
 }
@@ -934,5 +931,32 @@ mod tests {
                 .apply_env_with(|k| bad_ep_env.get(k).cloned())
                 .is_err()
         );
+    }
+
+    #[test]
+    fn storage_config_accepts_sqlite_and_rejects_legacy_kinds() {
+        let bare = StorageConfig::parse("sqlite").expect("bare sqlite");
+        assert_eq!(bare.kind, StorageKind::Sqlite);
+        assert_eq!(bare.path, None);
+
+        let typed = StorageConfig::parse("type=sqlite,path=/tmp/tdl.sqlite").expect("typed sqlite");
+        assert_eq!(typed.kind, StorageKind::Sqlite);
+        assert_eq!(typed.path, Some(PathBuf::from("/tmp/tdl.sqlite")));
+
+        for legacy in [
+            "bolt",
+            "bbolt",
+            "file",
+            "type=bolt,path=/tmp/x",
+            "type=bbolt",
+            "type=file,path=/tmp/y",
+        ] {
+            let err =
+                StorageConfig::parse(legacy).expect_err("legacy storage kind must be rejected");
+            assert!(
+                matches!(err, CoreError::InvalidConfig(_)),
+                "expected InvalidConfig for {legacy}, got {err:?}"
+            );
+        }
     }
 }
