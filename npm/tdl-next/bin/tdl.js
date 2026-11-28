@@ -10,7 +10,7 @@ const PLATFORM_PACKAGES = {
   "darwin-x64": { pkg: "tdl-next-darwin-x64", bin: "tdl" },
   "linux-x64": { pkg: "tdl-next-linux-x64-gnu", bin: "tdl" },
   "linux-arm64": { pkg: "tdl-next-linux-arm64-gnu", bin: "tdl" },
-  "win32-x64": { pkg: "tdl-next-win32-x64-msvc", bin: "tdl.exe" }
+  "win32-x64": { pkg: "tdl-next-windows-x64", bin: "tdl.exe" }
 };
 
 function resolveBinaryPath() {

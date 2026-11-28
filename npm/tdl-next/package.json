@@ -39,6 +39,6 @@
     "tdl-next-darwin-x64": "0.1.0",
     "tdl-next-linux-x64-gnu": "0.1.0",
     "tdl-next-linux-arm64-gnu": "0.1.0",
-    "tdl-next-win32-x64-msvc": "0.1.0"
+    "tdl-next-windows-x64": "0.1.0"
   }
 }

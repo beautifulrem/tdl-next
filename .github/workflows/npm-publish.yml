@@ -122,7 +122,7 @@ jobs:
             tdl-next-darwin-x64 \
             tdl-next-linux-x64-gnu \
             tdl-next-linux-arm64-gnu \
-            tdl-next-win32-x64-msvc \
+            tdl-next-windows-x64 \
             tdl-next; do
             if [[ "$(npm view "$pkg@$VERSION" version 2>/dev/null || true)" == "$VERSION" ]]; then
               echo "$pkg@$VERSION is already published; skipping."
@@ -140,7 +140,7 @@ jobs:
         run: |
           set -euo pipefail
           for pkg in tdl-next-darwin-arm64 tdl-next-darwin-x64 tdl-next-linux-x64-gnu \
-                     tdl-next-linux-arm64-gnu tdl-next-win32-x64-msvc tdl-next; do
+                     tdl-next-linux-arm64-gnu tdl-next-windows-x64 tdl-next; do
             for _ in 1 2 3 4 5 6; do
               if [[ "$(npm view "$pkg@$VERSION" version 2>/dev/null || true)" == "$VERSION" ]]; then
                 echo "ok $pkg@$VERSION"

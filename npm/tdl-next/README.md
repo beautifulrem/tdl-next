@@ -14,6 +14,6 @@ tdl tui
 npx tdl-next doctor
 ```
 
-This package resolves the precompiled native binary for your OS and CPU via `optionalDependencies` (`darwin-arm64`, `darwin-x64`, `linux-x64-gnu`, `linux-arm64-gnu`, `win32-x64-msvc`) with zero post-install scripts or compilation.
+This package resolves the precompiled native binary for your OS and CPU via `optionalDependencies` (`darwin-arm64`, `darwin-x64`, `linux-x64-gnu`, `linux-arm64-gnu`, `windows-x64`) with zero post-install scripts or compilation.
 
 Full documentation: <https://github.com/beautifulrem/tdl-next>

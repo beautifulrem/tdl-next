@@ -17,7 +17,7 @@ from typing import Any, Self
 
 from harness.cli import CliResult, TdlRunner
 from harness.fixtures import make_deterministic_bytes
-from harness.mock_mtproto import MockFile, MultiDcMockCluster
+from harness.mock_dc_client import MockFile, MultiDcMockCluster
 
 __all__ = [
     "ServeHandle",

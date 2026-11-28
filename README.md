@@ -55,7 +55,7 @@ irm https://raw.githubusercontent.com/beautifulrem/tdl-next/main/scripts/install
 
 ### npm / pnpm / bun
 
-Installs the precompiled native binary for your platform (`darwin-arm64`, `darwin-x64`, `linux-x64-gnu`, `linux-arm64-gnu`, `win32-x64-msvc`) via `optionalDependencies` with zero compilation:
+Installs the precompiled native binary for your platform (`darwin-arm64`, `darwin-x64`, `linux-x64-gnu`, `linux-arm64-gnu`, `windows-x64`) via `optionalDependencies` with zero compilation:
 
 ```sh
 npm install -g tdl-next

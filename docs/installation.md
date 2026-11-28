@@ -43,7 +43,7 @@ $script = irm https://raw.githubusercontent.com/beautifulrem/tdl-next/main/scrip
 
 ## 2. npm / pnpm / bun
 
-`tdl-next` uses platform-specific `optionalDependencies` (`tdl-next-darwin-arm64`, `tdl-next-darwin-x64`, `tdl-next-linux-x64-gnu`, `tdl-next-linux-arm64-gnu`, `tdl-next-win32-x64-msvc`) so package managers download only the native binary for your OS and CPU:
+`tdl-next` uses platform-specific `optionalDependencies` (`tdl-next-darwin-arm64`, `tdl-next-darwin-x64`, `tdl-next-linux-x64-gnu`, `tdl-next-linux-arm64-gnu`, `tdl-next-windows-x64`) so package managers download only the native binary for your OS and CPU:
 
 ```sh
 # Latest stable release (or newest pre-release while no stable exists)

@@ -63,7 +63,7 @@ PLATFORMS: tuple[PlatformSpec, ...] = (
         libc_name="glibc",
     ),
     PlatformSpec(
-        pkg_name="tdl-next-win32-x64-msvc",
+        pkg_name="tdl-next-windows-x64",
         archive_name="tdl_Windows_64bit.zip",
         bin_name="tdl.exe",
         os_name="win32",

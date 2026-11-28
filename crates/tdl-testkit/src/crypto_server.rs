@@ -582,13 +582,12 @@ impl PlainDhState {
                 }
                 let inner_padded = rsa_key.decrypt_rsa_pad(&req.encrypted_data)?;
                 let mut inner_cur = Cursor::from_slice(&inner_padded);
-                let tl::enums::PQInnerData::Data(inner) =
-                    tl::enums::PQInnerData::deserialize(&mut inner_cur)
-                        .map_err(|e| format!("PQInnerData deserialize: {e}"))?
-                else {
-                    return Err("unsupported PQInnerData variant".to_string());
-                };
-                self.new_nonce = inner.new_nonce;
+                let inner = tl::enums::PQInnerData::deserialize(&mut inner_cur)
+                    .map_err(|e| format!("PQInnerData deserialize: {e}"))?;
+                if inner.nonce() != self.nonce || inner.server_nonce() != self.server_nonce {
+                    return Err("PQInnerData nonce mismatch".to_string());
+                }
+                self.new_nonce = inner.new_nonce();
 
                 let mut rand_a = [0u8; 256];
                 getrandom::fill(&mut rand_a).map_err(|e| e.to_string())?;

@@ -57,7 +57,7 @@ On every `v*` tag push, `release.yml` builds multi-architecture (`linux/amd64`, 
 | `tdl-next-darwin-x64` | `darwin` | `x64` | — | `bin/tdl` |
 | `tdl-next-linux-x64-gnu` | `linux` | `x64` | `glibc` | `bin/tdl` |
 | `tdl-next-linux-arm64-gnu` | `linux` | `arm64` | `glibc` | `bin/tdl` |
-| `tdl-next-win32-x64-msvc` | `win32` | `x64` | — | `bin/tdl.exe` |
+| `tdl-next-windows-x64` | `win32` | `x64` | — | `bin/tdl.exe` |
 
 ### Automated npm Publishing (Trusted Publishing, no tokens)
 

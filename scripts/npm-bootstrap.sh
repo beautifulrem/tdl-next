@@ -23,7 +23,7 @@ PACKAGES=(
   tdl-next-darwin-x64
   tdl-next-linux-x64-gnu
   tdl-next-linux-arm64-gnu
-  tdl-next-win32-x64-msvc
+  tdl-next-windows-x64
   tdl-next
 )
 
