@@ -48,48 +48,33 @@ where
             res = op() => res,
             () = cancel.cancelled() => return Err(EngineError::Canceled),
         };
-        match outcome {
+        let (dc_id, seconds, premium, err) = match outcome {
             Ok(val) => return Ok(Ok(val)),
-            Err(ProtocolError::FloodWait { seconds, premium }) => {
-                flood_attempts += 1;
-                if flood_attempts > max_flood_retries {
-                    return Ok(Err(ProtocolError::FloodWait { seconds, premium }));
-                }
-                engine
-                    .pool()
-                    .cooldowns()
-                    .record_dc_flood(home_dc, seconds, premium);
-                engine
-                    .pool()
-                    .cooldowns()
-                    .wait_dc_ready(home_dc, None, cancel, engine.bus())
-                    .await?;
+            Err(err @ ProtocolError::FloodWait { seconds, premium }) => {
+                (home_dc, seconds, premium, err)
             }
-            Err(ProtocolError::DcFloodWait {
-                dc_id,
-                seconds,
-                premium,
-            }) => {
-                flood_attempts += 1;
-                if flood_attempts > max_flood_retries {
-                    return Ok(Err(ProtocolError::DcFloodWait {
-                        dc_id,
-                        seconds,
-                        premium,
-                    }));
-                }
-                engine
-                    .pool()
-                    .cooldowns()
-                    .record_dc_flood(dc_id, seconds, premium);
-                engine
-                    .pool()
-                    .cooldowns()
-                    .wait_dc_ready(dc_id, None, cancel, engine.bus())
-                    .await?;
-            }
+            Err(
+                err @ ProtocolError::DcFloodWait {
+                    dc_id,
+                    seconds,
+                    premium,
+                },
+            ) => (dc_id, seconds, premium, err),
             Err(other) => return Ok(Err(other)),
+        };
+        flood_attempts += 1;
+        if flood_attempts > max_flood_retries {
+            return Ok(Err(err));
         }
+        engine
+            .pool()
+            .cooldowns()
+            .record_dc_flood(dc_id, seconds, premium);
+        engine
+            .pool()
+            .cooldowns()
+            .wait_dc_ready(dc_id, None, cancel, engine.bus())
+            .await?;
     }
 }
 

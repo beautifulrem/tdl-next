@@ -84,35 +84,10 @@ impl EngineHandle {
             req.create_base_dir,
         )?;
         let _dest_guard = self.acquire_active_dest_guard(resolved_paths.final_path.as_path())?;
-
-        let task_cancel = self.inner.root_cancel.child_token();
-        let ctrl = Arc::new(TaskControl {
-            cancel: task_cancel.clone(),
-            force_cancel_terminal: AtomicBool::new(false),
-        });
-        self.inner
-            .active_tasks
-            .write()
-            .await
-            .insert(task_id, Arc::clone(&ctrl));
-
-        let forward_cancel = tokio::spawn({
-            let caller = cancel.clone();
-            let tc = task_cancel.clone();
-            async move {
-                caller.cancelled().await;
-                tc.cancel();
-            }
-        });
-
-        let res = self.inner.kernel.execute_download(req, task_cancel).await;
-        forward_cancel.abort();
-        self.inner.active_tasks.write().await.remove(&task_id);
-
-        if matches!(res, Err(EngineError::Canceled)) {
-            self.finalize_forced_cancel(task_id, &ctrl).await;
-        }
-        res
+        self.run_tracked_task(task_id, cancel, |task_cancel| {
+            self.inner.kernel.execute_download(req, task_cancel)
+        })
+        .await
     }
 
     /// Executes a kernel chunked upload with streaming bounded disk reads and persistent progress.
@@ -123,7 +98,22 @@ impl EngineHandle {
     ) -> Result<UploadedFileHandle, EngineError> {
         let task_id = req.task_id.unwrap_or_default();
         req.task_id = Some(task_id);
+        self.run_tracked_task(task_id, cancel, |task_cancel| {
+            self.inner.kernel.execute_upload(req, task_cancel)
+        })
+        .await
+    }
 
+    async fn run_tracked_task<F, Fut, T>(
+        &self,
+        task_id: TransferId,
+        cancel: CancelToken,
+        op: F,
+    ) -> Result<T, EngineError>
+    where
+        F: FnOnce(CancelToken) -> Fut,
+        Fut: std::future::Future<Output = Result<T, EngineError>>,
+    {
         let task_cancel = self.inner.root_cancel.child_token();
         let ctrl = Arc::new(TaskControl {
             cancel: task_cancel.clone(),
@@ -144,7 +134,7 @@ impl EngineHandle {
             }
         });
 
-        let res = self.inner.kernel.execute_upload(req, task_cancel).await;
+        let res = op(task_cancel).await;
         forward_cancel.abort();
         self.inner.active_tasks.write().await.remove(&task_id);
 

@@ -1,7 +1,7 @@
 mod rewrite;
-mod sources;
+pub(super) mod sources;
 
-use std::collections::{BTreeMap, HashSet};
+use std::collections::HashSet;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -20,12 +20,11 @@ use crate::events::{EngineEvent, NoticeLevel};
 use crate::scheduler::{KernelDownloadRequest, KernelDownloadResult};
 use crate::serve_stream::{ServeAllowlist, ServeMediaEntry};
 use crate::services::{
-    expand_grouped_messages, matches_ext_filters, media_display_name, normalize_ext_filters,
-    retry_on_flood,
+    matches_ext_filters, media_display_name, normalize_ext_filters, retry_on_flood,
 };
 use crate::takeout::TakeoutLease;
 use rewrite::{compute_dl_task_id, matches_existing_post_rewrite, maybe_rewrite_ext};
-use sources::{DialogSourceSpec, collect_download_sources};
+use sources::{DialogSourceSpec, collect_message_sources, fetch_dialog_message_groups};
 
 /// Headless options for `EngineHandle::submit_download`.
 #[derive(Debug, Clone)]
@@ -133,7 +132,7 @@ pub(crate) async fn submit_download(
     let compiled_template = TemplateRenderer::compile(&template_str)?;
 
     let (dialog_specs, initial_failed) =
-        collect_download_sources(engine, &opts.sources, true, &cancel).await?;
+        collect_message_sources(engine, &opts.sources, true, true, "downloaded", &cancel).await?;
     if dialog_specs.is_empty() {
         return Err(EngineError::InvalidInput(
             "you must specify at least one message".to_string(),
@@ -209,135 +208,94 @@ async fn execute_download_plan(
             return Err(EngineError::Canceled);
         }
 
-        let mut single_by_id: BTreeMap<i32, bool> = BTreeMap::new();
-        for (id, single) in spec.items {
-            single_by_id
-                .entry(id)
-                .and_modify(|s| *s = *s && single)
-                .or_insert(single);
-        }
-        let mut req_ids: Vec<i32> = single_by_id.keys().copied().collect();
-        if opts.desc {
-            req_ids.reverse();
-        }
+        let fetched = fetch_dialog_message_groups(
+            engine,
+            &spec,
+            opts.desc,
+            opts.group,
+            takeout_lease.as_deref().map(TakeoutLease::id),
+            &mut seen_messages,
+            cancel,
+        )
+        .await?;
+        summary.skipped_deleted += fetched.deleted_ids.len();
+        summary.deleted_ids.extend(fetched.deleted_ids);
 
-        for chunk in req_ids.chunks(100) {
-            if cancel.is_cancelled() {
-                return Err(EngineError::Canceled);
-            }
-            let fetched = retry_on_flood(engine, cancel, || {
-                engine.backend().get_messages(&spec.peer, chunk)
-            })
-            .await?;
-            let by_id: BTreeMap<i32, MessageSummary> =
-                fetched.into_iter().map(|m| (m.id, m)).collect();
-
-            for &req_id in chunk {
-                let Some(msg) = by_id.get(&req_id).cloned() else {
-                    summary.skipped_deleted += 1;
-                    summary
-                        .deleted_ids
-                        .push(format!("{}/{}", spec.peer.id, req_id));
+        for group_msgs in fetched.groups {
+            for m in group_msgs {
+                if m.media.is_none() {
+                    summary.skipped_filtered += 1;
                     continue;
-                };
-
-                let is_single = single_by_id.get(&req_id).copied().unwrap_or(false);
-                let mut group_msgs = if opts.group && !is_single && msg.grouped_id.is_some() {
-                    let mut expanded = expand_grouped_messages(
-                        engine,
-                        &spec.peer,
-                        &msg,
-                        takeout_lease.as_deref().map(TakeoutLease::id),
-                        cancel,
-                    )
-                    .await?;
-                    if opts.desc {
-                        expanded.reverse();
-                    }
-                    expanded
-                } else {
-                    vec![msg]
-                };
-
-                for m in group_msgs.drain(..) {
-                    if !seen_messages.insert((spec.peer.kind, spec.peer.id, m.id)) {
-                        continue;
-                    }
-                    if m.media.is_none() {
-                        summary.skipped_filtered += 1;
-                        continue;
-                    }
-                    let display_name = media_display_name(&m);
-                    if !matches_ext_filters(&display_name, include_exts, exclude_exts) {
-                        summary.skipped_filtered += 1;
-                        continue;
-                    }
-                    let mime_str = m
-                        .media
-                        .as_ref()
-                        .and_then(|med| med.mime_type.as_deref())
-                        .unwrap_or("application/octet-stream");
-                    if !opts.mime_filters.is_empty()
-                        && !opts.mime_filters.iter().any(|pat| {
-                            let p = pat.trim().to_ascii_lowercase();
-                            mime_str.to_ascii_lowercase().starts_with(&p)
-                        })
-                    {
-                        summary.skipped_filtered += 1;
-                        continue;
-                    }
-                    let size_opt = m.media.as_ref().and_then(|med| med.size);
-                    if let Some(min_sz) = opts.min_size
-                        && size_opt.is_some_and(|s| s < min_sz)
-                    {
-                        summary.skipped_filtered += 1;
-                        continue;
-                    }
-                    if let Some(max_sz) = opts.max_size
-                        && size_opt.is_some_and(|s| s > max_sz)
-                    {
-                        summary.skipped_filtered += 1;
-                        continue;
-                    }
-
-                    let ctx = FileTemplateContext::from_raw(
-                        spec.peer.id,
-                        m.id,
-                        i64::from(m.date),
-                        &display_name,
-                        &m.text,
-                        size_opt.unwrap_or(0),
-                        now_secs,
-                    );
-                    let rendered = compiled_template.render(&ctx)?;
-                    let rel_path = PathBuf::from(&rendered);
-                    let final_safe =
-                        SafePath::resolve_contained_or_create_base(&opts.dir, &rel_path)?;
-
-                    if opts.skip_same
-                        && matches_existing_post_rewrite(
-                            &final_safe,
-                            m.media.as_ref().and_then(|med| med.mime_type.as_deref()),
-                            size_opt,
-                            opts.rewrite_ext,
-                        )?
-                    {
-                        summary.skipped_existing += 1;
-                        continue;
-                    }
-
-                    let media_desc = MediaDescriptor::try_from(m.clone())?;
-                    let det_id =
-                        compute_dl_task_id(&opts.namespace, &spec.peer, m.id, final_safe.as_path());
-                    candidates.push(CandidateItem {
-                        peer: spec.peer.clone(),
-                        msg: m,
-                        media: media_desc,
-                        rel_path,
-                        final_safe,
-                        det_id,
-                    });
                 }
+                let display_name = media_display_name(&m);
+                if !matches_ext_filters(&display_name, include_exts, exclude_exts) {
+                    summary.skipped_filtered += 1;
+                    continue;
+                }
+                let mime_str = m
+                    .media
+                    .as_ref()
+                    .and_then(|med| med.mime_type.as_deref())
+                    .unwrap_or("application/octet-stream");
+                if !opts.mime_filters.is_empty()
+                    && !opts.mime_filters.iter().any(|pat| {
+                        let p = pat.trim().to_ascii_lowercase();
+                        mime_str.to_ascii_lowercase().starts_with(&p)
+                    })
+                {
+                    summary.skipped_filtered += 1;
+                    continue;
+                }
+                let size_opt = m.media.as_ref().and_then(|med| med.size);
+                if let Some(min_sz) = opts.min_size
+                    && size_opt.is_some_and(|s| s < min_sz)
+                {
+                    summary.skipped_filtered += 1;
+                    continue;
+                }
+                if let Some(max_sz) = opts.max_size
+                    && size_opt.is_some_and(|s| s > max_sz)
+                {
+                    summary.skipped_filtered += 1;
+                    continue;
+                }
+
+                let ctx = FileTemplateContext::from_raw(
+                    spec.peer.id,
+                    m.id,
+                    i64::from(m.date),
+                    &display_name,
+                    &m.text,
+                    size_opt.unwrap_or(0),
+                    now_secs,
+                );
+                let rendered = compiled_template.render(&ctx)?;
+                let rel_path = PathBuf::from(&rendered);
+                let final_safe = SafePath::resolve_contained_or_create_base(&opts.dir, &rel_path)?;
+
+                if opts.skip_same
+                    && matches_existing_post_rewrite(
+                        &final_safe,
+                        m.media.as_ref().and_then(|med| med.mime_type.as_deref()),
+                        size_opt,
+                        opts.rewrite_ext,
+                    )?
+                {
+                    summary.skipped_existing += 1;
+                    continue;
+                }
+
+                let media_desc = MediaDescriptor::try_from(m.clone())?;
+                let det_id =
+                    compute_dl_task_id(&opts.namespace, &spec.peer, m.id, final_safe.as_path());
+                candidates.push(CandidateItem {
+                    peer: spec.peer.clone(),
+                    msg: m,
+                    media: media_desc,
+                    rel_path,
+                    final_safe,
+                    det_id,
+                });
             }
         }
     }
@@ -562,7 +520,8 @@ pub(crate) async fn prepare_serve_session(
         ));
     }
 
-    let (dialog_specs, _) = collect_download_sources(engine, sources, false, cancel).await?;
+    let (dialog_specs, _) =
+        collect_message_sources(engine, sources, false, true, "downloaded", cancel).await?;
     if dialog_specs.is_empty() {
         return Err(EngineError::InvalidInput(
             "you must specify at least one message for serve".to_string(),

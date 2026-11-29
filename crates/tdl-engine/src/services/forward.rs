@@ -1,12 +1,7 @@
-use std::collections::{BTreeMap, HashMap, HashSet};
-use std::fs::File;
-use std::io::BufReader;
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 
-use tdl_core::{
-    ExportStreamParser, LinkTarget, MediaDescriptor, MessageSourceInput, Namespace, SafePath,
-    TransferId, parse_message_source, sanitize_filename_component,
-};
+use tdl_core::{MediaDescriptor, Namespace, SafePath, TransferId, sanitize_filename_component};
 use tdl_protocol::{
     DialogSummary, ForwardRequest, MessageEntityData, MessageSummary, PeerIdKind, PeerRefData,
     ProtocolError, SendExistingMediaItem, SendExistingMediaRequest, SendMediaRequest,
@@ -18,9 +13,9 @@ use crate::engine::EngineHandle;
 use crate::error::EngineError;
 use crate::events::{EngineEvent, NoticeLevel};
 use crate::scheduler::{KernelDownloadRequest, KernelUploadRequest};
+use crate::services::dl::sources::{collect_message_sources, fetch_dialog_message_groups};
 use crate::services::{
-    expand_grouped_messages, html, media_display_name, peer_kind_tag, resolve_peer_str,
-    retry_on_flood, retry_on_flood_raw,
+    html, media_display_name, resolve_peer_str, retry_on_flood, retry_on_flood_raw,
 };
 
 const MAX_GROUP_SIZE: usize = 10;
@@ -104,12 +99,6 @@ impl Drop for StagingCleanupGuard {
 }
 
 #[derive(Debug, Clone)]
-struct ForwardSourceSpec {
-    peer: PeerRefData,
-    items: Vec<(i32, bool)>,
-}
-
-#[derive(Debug, Clone)]
 struct ForwardUnit {
     from_peer: PeerRefData,
     from_noforwards: bool,
@@ -140,7 +129,8 @@ pub(crate) async fn submit_forward(
         _ => None,
     };
 
-    let source_specs = collect_forward_sources(engine, &opts.from, &cancel).await?;
+    let (source_specs, _) =
+        collect_message_sources(engine, &opts.from, false, false, "forwarded", &cancel).await?;
     if source_specs.is_empty() {
         return Err(EngineError::InvalidInput(
             "no messages resolved from --from sources".to_string(),
@@ -187,59 +177,25 @@ pub(crate) async fn submit_forward(
             false
         };
 
-        let mut single_by_id: BTreeMap<i32, bool> = BTreeMap::new();
-        for (id, single) in spec.items {
-            single_by_id
-                .entry(id)
-                .and_modify(|s| *s = *s && single)
-                .or_insert(single);
-        }
-        let mut req_ids: Vec<i32> = single_by_id.keys().copied().collect();
-        if opts.desc {
-            req_ids.reverse();
-        }
+        let fetched = fetch_dialog_message_groups(
+            engine,
+            &spec,
+            opts.desc,
+            !opts.single,
+            None,
+            &mut seen_msgs,
+            &cancel,
+        )
+        .await?;
+        summary.skipped_deleted += fetched.deleted_ids.len();
+        summary.deleted_ids.extend(fetched.deleted_ids);
 
-        for chunk in req_ids.chunks(100) {
-            if cancel.is_cancelled() {
-                return Err(EngineError::Canceled);
-            }
-            let fetched = retry_on_flood(engine, &cancel, || {
-                engine.backend().get_messages(&spec.peer, chunk)
-            })
-            .await?;
-            let by_id: BTreeMap<i32, MessageSummary> =
-                fetched.into_iter().map(|m| (m.id, m)).collect();
-
-            for &req_id in chunk {
-                let Some(msg) = by_id.get(&req_id).cloned() else {
-                    summary.skipped_deleted += 1;
-                    summary
-                        .deleted_ids
-                        .push(format!("{}/{}", spec.peer.id, req_id));
-                    continue;
-                };
-
-                let link_single = single_by_id.get(&req_id).copied().unwrap_or(false);
-                let mut group_msgs = if !opts.single && !link_single && msg.grouped_id.is_some() {
-                    let mut expanded =
-                        expand_grouped_messages(engine, &spec.peer, &msg, None, &cancel).await?;
-                    if opts.desc {
-                        expanded.reverse();
-                    }
-                    expanded
-                } else {
-                    vec![msg]
-                };
-
-                group_msgs.retain(|m| seen_msgs.insert((spec.peer.kind, spec.peer.id, m.id)));
-                if !group_msgs.is_empty() {
-                    units.push(ForwardUnit {
-                        from_peer: spec.peer.clone(),
-                        from_noforwards,
-                        msgs: group_msgs,
-                    });
-                }
-            }
+        for group_msgs in fetched.groups {
+            units.push(ForwardUnit {
+                from_peer: spec.peer.clone(),
+                from_noforwards,
+                msgs: group_msgs,
+            });
         }
     }
 
@@ -342,7 +298,6 @@ pub(crate) async fn submit_forward(
 }
 
 type EditedCaption = Option<(String, Vec<MessageEntityData>)>;
-type GroupedForwardSources = BTreeMap<(i64, u8), (PeerRefData, Vec<(i32, bool)>)>;
 
 #[allow(clippy::too_many_arguments)]
 async fn clone_unit(
@@ -355,42 +310,6 @@ async fn clone_unit(
     has_protected: bool,
     cancel: &CancelToken,
 ) -> Result<(Vec<i32>, usize), EngineError> {
-    let all_text_only = unit.msgs.iter().all(|m| m.media.is_none());
-    if all_text_only {
-        let mut sent = Vec::new();
-        let mut cloned_msgs = 0usize;
-        for m in &unit.msgs {
-            let (text, entities) = resolve_cloned_text(m, edited_caption, opts.drop_captions);
-            if text.is_empty() {
-                engine.bus().emit(EngineEvent::LogNotice {
-                    level: NoticeLevel::Warn,
-                    task_id: None,
-                    message: format!(
-                        "skipping unsupported empty/service message {}/{} during clone",
-                        unit.from_peer.id, m.id
-                    ),
-                });
-                continue;
-            }
-            let req = SendTextRequest {
-                target: target_peer.clone(),
-                text,
-                entities,
-                reply_to_msg_id: None,
-                reply_to_topic_id: topic_id,
-                silent: opts.silent,
-                no_webpage: false,
-            };
-            let ids = retry_on_flood(engine, cancel, || {
-                engine.backend().send_text_message(req.clone())
-            })
-            .await?;
-            cloned_msgs += 1;
-            sent.extend(ids);
-        }
-        return Ok((sent, cloned_msgs));
-    }
-
     let mut text_sent_ids = Vec::new();
     let mut text_cloned_count = 0usize;
     for m in unit.msgs.iter().filter(|m| m.media.is_none()) {
@@ -425,12 +344,14 @@ async fn clone_unit(
 
     // Separate or check if all items have media suitable for existing-media copy
     let media_msgs: Vec<&MessageSummary> = unit.msgs.iter().filter(|m| m.media.is_some()).collect();
+    if media_msgs.is_empty() {
+        return Ok((text_sent_ids, text_cloned_count));
+    }
 
     let mut existing_sent_ids = text_sent_ids;
     let mut remaining_start_idx = 0usize;
 
     if !has_protected
-        && !media_msgs.is_empty()
         && media_msgs.iter().all(|m| {
             m.media.as_ref().is_some_and(|med| {
                 matches!(
@@ -610,100 +531,4 @@ fn resolve_cloned_text(
         return (String::new(), Vec::new());
     }
     (msg.text.clone(), msg.entities.clone())
-}
-
-async fn collect_forward_sources(
-    engine: &EngineHandle,
-    sources: &[String],
-    cancel: &CancelToken,
-) -> Result<Vec<ForwardSourceSpec>, EngineError> {
-    let mut grouped: GroupedForwardSources = BTreeMap::new();
-
-    for raw in sources {
-        if cancel.is_cancelled() {
-            return Err(EngineError::Canceled);
-        }
-        match parse_message_source(raw)? {
-            MessageSourceInput::Link(link) => {
-                let mut peer = retry_on_flood(engine, cancel, || {
-                    engine.backend().resolve_peer(&link.target)
-                })
-                .await?;
-                let msg_id = if let Some(comment_id) = link.comment_id {
-                    peer =
-                        retry_on_flood(engine, cancel, || engine.backend().get_linked_chat(&peer))
-                            .await?
-                            .ok_or_else(|| {
-                                EngineError::NotFound(
-                                    "channel has no linked discussion group".to_string(),
-                                )
-                            })?;
-                    comment_id
-                } else {
-                    link.message_id
-                };
-                let key = (peer.id, peer_kind_tag(peer.kind));
-                grouped
-                    .entry(key)
-                    .or_insert_with(|| (peer, Vec::new()))
-                    .1
-                    .push((msg_id, link.single));
-            }
-            MessageSourceInput::ExportFile(path) => {
-                let (chat_id, ids) = tokio::task::spawn_blocking(move || {
-                    let p_str = path.display().to_string();
-                    let meta = std::fs::symlink_metadata(&path)
-                        .map_err(|e| EngineError::from_io_with_path(&p_str, e))?;
-                    if meta.file_type().is_symlink() || !meta.is_file() {
-                        return Err(EngineError::UnsafePath(format!(
-                            "export file '{}' must be a regular non-symlink file",
-                            path.display()
-                        )));
-                    }
-                    let file =
-                        File::open(&path).map_err(|e| EngineError::from_io_with_path(&p_str, e))?;
-                    Ok(ExportStreamParser::collect_message_ids(
-                        BufReader::new(file),
-                        false,
-                    )?)
-                })
-                .await
-                .map_err(|e| EngineError::Io(format!("export parser task panicked: {e}")))??;
-                if ids.is_empty() {
-                    continue;
-                }
-                let channel_target = LinkTarget::ChannelId(chat_id);
-                let peer = match retry_on_flood(engine, cancel, || {
-                    engine.backend().resolve_peer(&channel_target)
-                })
-                .await
-                {
-                    Ok(p) => p,
-                    Err(EngineError::NotFound(_) | EngineError::PermissionDenied(_)) => {
-                        let numeric_target = LinkTarget::NumericId(chat_id);
-                        retry_on_flood(engine, cancel, || {
-                            engine.backend().resolve_peer(&numeric_target)
-                        })
-                        .await?
-                    }
-                    Err(err) => return Err(err),
-                };
-                let key = (peer.id, peer_kind_tag(peer.kind));
-                let entry = grouped.entry(key).or_insert_with(|| (peer, Vec::new()));
-                for id in ids {
-                    entry.1.push((id, false));
-                }
-            }
-            MessageSourceInput::Peer(p) => {
-                return Err(EngineError::InvalidInput(format!(
-                    "bare peer '@{p}' without a message ID cannot be forwarded directly"
-                )));
-            }
-        }
-    }
-
-    Ok(grouped
-        .into_values()
-        .map(|(peer, items)| ForwardSourceSpec { peer, items })
-        .collect())
 }

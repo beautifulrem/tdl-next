@@ -1,27 +1,57 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::fs::File;
 use std::io::BufReader;
 
 use tdl_core::{ExportStreamParser, LinkTarget, MessageSourceInput, parse_message_source};
-use tdl_protocol::PeerRefData;
+use tdl_protocol::{MessageSummary, PeerIdKind, PeerRefData, TakeoutSessionId};
 
 use crate::cancel::CancelToken;
 use crate::engine::EngineHandle;
 use crate::error::EngineError;
-use crate::services::{peer_kind_tag, retry_on_flood};
+use crate::services::{expand_grouped_messages, peer_kind_tag, retry_on_flood};
 
 #[derive(Debug, Clone)]
-pub(super) struct DialogSourceSpec {
-    pub(super) peer: PeerRefData,
-    pub(super) items: Vec<(i32, bool)>,
+pub(crate) struct DialogSourceSpec {
+    pub(crate) peer: PeerRefData,
+    pub(crate) items: Vec<(i32, bool)>,
+}
+
+pub(crate) struct FetchedDialogGroups {
+    pub(crate) groups: Vec<Vec<MessageSummary>>,
+    pub(crate) deleted_ids: Vec<String>,
 }
 
 type GroupedDialogSources = BTreeMap<(i64, u8), (PeerRefData, Vec<(i32, bool)>)>;
 
-pub(super) async fn collect_download_sources(
+fn record_or_fail_source(
+    err: EngineError,
+    raw: &str,
+    partial: bool,
+    failed_sources: &mut Vec<(String, String)>,
+    first_recoverable_err: &mut Option<EngineError>,
+) -> Result<(), EngineError> {
+    if partial
+        && matches!(
+            err,
+            EngineError::NotFound(_) | EngineError::PermissionDenied(_)
+        )
+    {
+        failed_sources.push((raw.to_string(), err.to_string()));
+        if first_recoverable_err.is_none() {
+            *first_recoverable_err = Some(err);
+        }
+        Ok(())
+    } else {
+        Err(err)
+    }
+}
+
+pub(crate) async fn collect_message_sources(
     engine: &EngineHandle,
     sources: &[String],
     allow_partial: bool,
+    export_media_only: bool,
+    bare_peer_verb: &str,
     cancel: &CancelToken,
 ) -> Result<(Vec<DialogSourceSpec>, Vec<(String, String)>), EngineError> {
     let mut grouped: GroupedDialogSources = BTreeMap::new();
@@ -41,16 +71,16 @@ pub(super) async fn collect_download_sources(
                 .await
                 {
                     Ok(p) => p,
-                    Err(err @ (EngineError::NotFound(_) | EngineError::PermissionDenied(_)))
-                        if partial =>
-                    {
-                        failed_sources.push((raw.clone(), err.to_string()));
-                        if first_recoverable_err.is_none() {
-                            first_recoverable_err = Some(err);
-                        }
+                    Err(err) => {
+                        record_or_fail_source(
+                            err,
+                            raw,
+                            partial,
+                            &mut failed_sources,
+                            &mut first_recoverable_err,
+                        )?;
                         continue;
                     }
-                    Err(err) => return Err(err),
                 };
                 let msg_id = if let Some(comment_id) = link.comment_id {
                     let linked_res =
@@ -65,16 +95,16 @@ pub(super) async fn collect_download_sources(
                             });
                     match linked_res {
                         Ok(linked) => peer = linked,
-                        Err(
-                            err @ (EngineError::NotFound(_) | EngineError::PermissionDenied(_)),
-                        ) if partial => {
-                            failed_sources.push((raw.clone(), err.to_string()));
-                            if first_recoverable_err.is_none() {
-                                first_recoverable_err = Some(err);
-                            }
+                        Err(err) => {
+                            record_or_fail_source(
+                                err,
+                                raw,
+                                partial,
+                                &mut failed_sources,
+                                &mut first_recoverable_err,
+                            )?;
                             continue;
                         }
-                        Err(err) => return Err(err),
                     }
                     comment_id
                 } else {
@@ -102,7 +132,7 @@ pub(super) async fn collect_download_sources(
                         File::open(&path).map_err(|e| EngineError::from_io_with_path(&p_str, e))?;
                     Ok(ExportStreamParser::collect_message_ids(
                         BufReader::new(file),
-                        true,
+                        export_media_only,
                     )?)
                 })
                 .await
@@ -128,16 +158,16 @@ pub(super) async fn collect_download_sources(
                 };
                 let peer = match peer_res {
                     Ok(p) => p,
-                    Err(err @ (EngineError::NotFound(_) | EngineError::PermissionDenied(_)))
-                        if partial =>
-                    {
-                        failed_sources.push((raw.clone(), err.to_string()));
-                        if first_recoverable_err.is_none() {
-                            first_recoverable_err = Some(err);
-                        }
+                    Err(err) => {
+                        record_or_fail_source(
+                            err,
+                            raw,
+                            partial,
+                            &mut failed_sources,
+                            &mut first_recoverable_err,
+                        )?;
                         continue;
                     }
-                    Err(err) => return Err(err),
                 };
                 let key = (peer.id, peer_kind_tag(peer.kind));
                 let entry = grouped.entry(key).or_insert_with(|| (peer, Vec::new()));
@@ -147,7 +177,7 @@ pub(super) async fn collect_download_sources(
             }
             MessageSourceInput::Peer(p) => {
                 return Err(EngineError::InvalidInput(format!(
-                    "bare peer '@{p}' without a message ID cannot be downloaded directly"
+                    "bare peer '@{p}' without a message ID cannot be {bare_peer_verb} directly"
                 )));
             }
         }
@@ -166,4 +196,69 @@ pub(super) async fn collect_download_sources(
             .collect(),
         failed_sources,
     ))
+}
+
+pub(crate) async fn fetch_dialog_message_groups(
+    engine: &EngineHandle,
+    spec: &DialogSourceSpec,
+    desc: bool,
+    expand_groups: bool,
+    takeout_id: Option<TakeoutSessionId>,
+    seen_messages: &mut HashSet<(PeerIdKind, i64, i32)>,
+    cancel: &CancelToken,
+) -> Result<FetchedDialogGroups, EngineError> {
+    let mut single_by_id: BTreeMap<i32, bool> = BTreeMap::new();
+    for &(id, single) in &spec.items {
+        single_by_id
+            .entry(id)
+            .and_modify(|s| *s = *s && single)
+            .or_insert(single);
+    }
+    let mut req_ids: Vec<i32> = single_by_id.keys().copied().collect();
+    if desc {
+        req_ids.reverse();
+    }
+
+    let mut groups = Vec::new();
+    let mut deleted_ids = Vec::new();
+
+    for chunk in req_ids.chunks(100) {
+        if cancel.is_cancelled() {
+            return Err(EngineError::Canceled);
+        }
+        let fetched = retry_on_flood(engine, cancel, || {
+            engine.backend().get_messages(&spec.peer, chunk)
+        })
+        .await?;
+        let by_id: BTreeMap<i32, MessageSummary> = fetched.into_iter().map(|m| (m.id, m)).collect();
+
+        for &req_id in chunk {
+            let Some(msg) = by_id.get(&req_id).cloned() else {
+                deleted_ids.push(format!("{}/{}", spec.peer.id, req_id));
+                continue;
+            };
+
+            let link_single = single_by_id.get(&req_id).copied().unwrap_or(false);
+            let mut group_msgs = if expand_groups && !link_single && msg.grouped_id.is_some() {
+                let mut expanded =
+                    expand_grouped_messages(engine, &spec.peer, &msg, takeout_id, cancel).await?;
+                if desc {
+                    expanded.reverse();
+                }
+                expanded
+            } else {
+                vec![msg]
+            };
+
+            group_msgs.retain(|m| seen_messages.insert((spec.peer.kind, spec.peer.id, m.id)));
+            if !group_msgs.is_empty() {
+                groups.push(group_msgs);
+            }
+        }
+    }
+
+    Ok(FetchedDialogGroups {
+        groups,
+        deleted_ids,
+    })
 }

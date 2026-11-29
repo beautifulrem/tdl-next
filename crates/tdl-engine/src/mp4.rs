@@ -228,12 +228,13 @@ fn read_box_payload<R: Read + Seek>(
     Ok(buf)
 }
 
-fn parse_moov<R: Read + Seek>(
+fn walk_child_boxes<R: Read + Seek>(
     reader: &mut R,
     start: u64,
     end: u64,
     depth: usize,
     state: &mut Mp4ParseState,
+    mut on_box: impl FnMut(&mut R, BoxHeader, &mut Mp4ParseState) -> Result<(), EngineError>,
 ) -> Result<(), EngineError> {
     if depth > MAX_DEPTH {
         return Err(EngineError::InvalidInput(
@@ -246,7 +247,21 @@ fn parse_moov<R: Read + Seek>(
             break;
         };
         state.step_box()?;
+        let box_end = hdr.box_end;
+        on_box(reader, hdr, state)?;
+        pos = box_end;
+    }
+    Ok(())
+}
 
+fn parse_moov<R: Read + Seek>(
+    reader: &mut R,
+    start: u64,
+    end: u64,
+    depth: usize,
+    state: &mut Mp4ParseState,
+) -> Result<(), EngineError> {
+    walk_child_boxes(reader, start, end, depth, state, |reader, hdr, state| {
         match &hdr.box_type {
             b"mvhd" => {
                 let payload = read_box_payload(reader, &hdr)?;
@@ -268,10 +283,8 @@ fn parse_moov<R: Read + Seek>(
             }
             _ => {}
         }
-
-        pos = hdr.box_end;
-    }
-    Ok(())
+        Ok(())
+    })
 }
 
 fn parse_trak<R: Read + Seek>(
@@ -282,18 +295,7 @@ fn parse_trak<R: Read + Seek>(
     state: &mut Mp4ParseState,
     track: &mut TrackAccum,
 ) -> Result<(), EngineError> {
-    if depth > MAX_DEPTH {
-        return Err(EngineError::InvalidInput(
-            "MP4 container exceeds maximum nesting depth".to_string(),
-        ));
-    }
-    let mut pos = start;
-    while pos < end {
-        let Some(hdr) = read_box_header(reader, pos, end)? else {
-            break;
-        };
-        state.step_box()?;
-
+    walk_child_boxes(reader, start, end, depth, state, |reader, hdr, state| {
         match &hdr.box_type {
             b"tkhd" => {
                 let payload = read_box_payload(reader, &hdr)?;
@@ -314,10 +316,8 @@ fn parse_trak<R: Read + Seek>(
             }
             _ => {}
         }
-
-        pos = hdr.box_end;
-    }
-    Ok(())
+        Ok(())
+    })
 }
 
 fn parse_mdia<R: Read + Seek>(
@@ -328,18 +328,7 @@ fn parse_mdia<R: Read + Seek>(
     state: &mut Mp4ParseState,
     track: &mut TrackAccum,
 ) -> Result<(), EngineError> {
-    if depth > MAX_DEPTH {
-        return Err(EngineError::InvalidInput(
-            "MP4 container exceeds maximum nesting depth".to_string(),
-        ));
-    }
-    let mut pos = start;
-    while pos < end {
-        let Some(hdr) = read_box_header(reader, pos, end)? else {
-            break;
-        };
-        state.step_box()?;
-
+    walk_child_boxes(reader, start, end, depth, state, |reader, hdr, state| {
         match &hdr.box_type {
             b"mdhd" => {
                 let payload = read_box_payload(reader, &hdr)?;
@@ -365,10 +354,8 @@ fn parse_mdia<R: Read + Seek>(
             }
             _ => {}
         }
-
-        pos = hdr.box_end;
-    }
-    Ok(())
+        Ok(())
+    })
 }
 
 fn parse_minf<R: Read + Seek>(
@@ -379,18 +366,7 @@ fn parse_minf<R: Read + Seek>(
     state: &mut Mp4ParseState,
     track: &mut TrackAccum,
 ) -> Result<(), EngineError> {
-    if depth > MAX_DEPTH {
-        return Err(EngineError::InvalidInput(
-            "MP4 container exceeds maximum nesting depth".to_string(),
-        ));
-    }
-    let mut pos = start;
-    while pos < end {
-        let Some(hdr) = read_box_header(reader, pos, end)? else {
-            break;
-        };
-        state.step_box()?;
-
+    walk_child_boxes(reader, start, end, depth, state, |reader, hdr, state| {
         if &hdr.box_type == b"stbl" {
             parse_stbl(
                 reader,
@@ -401,10 +377,8 @@ fn parse_minf<R: Read + Seek>(
                 track,
             )?;
         }
-
-        pos = hdr.box_end;
-    }
-    Ok(())
+        Ok(())
+    })
 }
 
 fn parse_stbl<R: Read + Seek>(
@@ -415,26 +389,13 @@ fn parse_stbl<R: Read + Seek>(
     state: &mut Mp4ParseState,
     track: &mut TrackAccum,
 ) -> Result<(), EngineError> {
-    if depth > MAX_DEPTH {
-        return Err(EngineError::InvalidInput(
-            "MP4 container exceeds maximum nesting depth".to_string(),
-        ));
-    }
-    let mut pos = start;
-    while pos < end {
-        let Some(hdr) = read_box_header(reader, pos, end)? else {
-            break;
-        };
-        state.step_box()?;
-
+    walk_child_boxes(reader, start, end, depth, state, |reader, hdr, _state| {
         if &hdr.box_type == b"stsd" {
             let payload = read_box_payload(reader, &hdr)?;
             parse_stsd(&payload, track)?;
         }
-
-        pos = hdr.box_end;
-    }
-    Ok(())
+        Ok(())
+    })
 }
 
 fn parse_mvhd_duration_ms(payload: &[u8]) -> Result<Option<u64>, EngineError> {

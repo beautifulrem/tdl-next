@@ -1,4 +1,5 @@
 use std::collections::HashMap;
+use std::hash::Hash;
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
@@ -52,28 +53,24 @@ impl CooldownRegistry {
         insert_monotonic(&mut guard, peer_id, seconds, RateLimitKind::SlowmodeWait)
     }
 
-    /// Waits cooperatively until `dc_id` has no active flood cooldown, or returns `Canceled`.
-    pub async fn wait_dc_ready(
-        &self,
-        dc_id: i32,
-        task_id: Option<TransferId>,
+    async fn wait_cooldown_ready<K: Eq + Hash + Copy>(
+        map: &Mutex<HashMap<K, CooldownEntry>>,
+        key: K,
         cancel: &CancelToken,
         bus: &EngineEventBus,
+        make_event: impl Fn(&CooldownEntry, u32) -> EngineEvent,
     ) -> Result<(), EngineError> {
         loop {
             if cancel.is_cancelled() {
                 return Err(EngineError::Canceled);
             }
             let wait_entry = {
-                let mut guard = self
-                    .dc_cooldowns
-                    .lock()
-                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                let mut guard = map.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
                 let now = Instant::now();
-                match guard.get(&dc_id).cloned() {
+                match guard.get(&key).cloned() {
                     Some(entry) if entry.deadline > now => Some(entry),
                     Some(_) => {
-                        guard.remove(&dc_id);
+                        guard.remove(&key);
                         None
                     }
                     None => None,
@@ -87,20 +84,39 @@ impl CooldownRegistry {
             if remaining.is_zero() {
                 continue;
             }
-            bus.emit(EngineEvent::RateLimitWait {
-                task_id,
-                dc_id: Some(dc_id),
-                peer_id: None,
-                wait_seconds: remaining.as_secs().min(u64::from(u32::MAX)) as u32,
-                premium: matches!(entry.kind, RateLimitKind::FloodPremiumWait),
-                kind: entry.kind,
-                until_ms: entry.until_ms,
-            });
+            let wait_seconds = remaining.as_secs().min(u64::from(u32::MAX)) as u32;
+            bus.emit(make_event(&entry, wait_seconds));
             tokio::select! {
                 () = tokio::time::sleep(remaining) => {}
                 () = cancel.cancelled() => return Err(EngineError::Canceled),
             }
         }
+    }
+
+    /// Waits cooperatively until `dc_id` has no active flood cooldown, or returns `Canceled`.
+    pub async fn wait_dc_ready(
+        &self,
+        dc_id: i32,
+        task_id: Option<TransferId>,
+        cancel: &CancelToken,
+        bus: &EngineEventBus,
+    ) -> Result<(), EngineError> {
+        Self::wait_cooldown_ready(
+            &self.dc_cooldowns,
+            dc_id,
+            cancel,
+            bus,
+            |entry, wait_seconds| EngineEvent::RateLimitWait {
+                task_id,
+                dc_id: Some(dc_id),
+                peer_id: None,
+                wait_seconds,
+                premium: matches!(entry.kind, RateLimitKind::FloodPremiumWait),
+                kind: entry.kind,
+                until_ms: entry.until_ms,
+            },
+        )
+        .await
     }
 
     /// Waits cooperatively until `peer_id` has no active slowmode cooldown, or returns `Canceled`.
@@ -111,47 +127,22 @@ impl CooldownRegistry {
         cancel: &CancelToken,
         bus: &EngineEventBus,
     ) -> Result<(), EngineError> {
-        loop {
-            if cancel.is_cancelled() {
-                return Err(EngineError::Canceled);
-            }
-            let wait_entry = {
-                let mut guard = self
-                    .peer_cooldowns
-                    .lock()
-                    .unwrap_or_else(|poisoned| poisoned.into_inner());
-                let now = Instant::now();
-                match guard.get(&peer_id).cloned() {
-                    Some(entry) if entry.deadline > now => Some(entry),
-                    Some(_) => {
-                        guard.remove(&peer_id);
-                        None
-                    }
-                    None => None,
-                }
-            };
-
-            let Some(entry) = wait_entry else {
-                return Ok(());
-            };
-            let remaining = entry.deadline.saturating_duration_since(Instant::now());
-            if remaining.is_zero() {
-                continue;
-            }
-            bus.emit(EngineEvent::RateLimitWait {
+        Self::wait_cooldown_ready(
+            &self.peer_cooldowns,
+            peer_id,
+            cancel,
+            bus,
+            |entry, wait_seconds| EngineEvent::RateLimitWait {
                 task_id,
                 dc_id: None,
                 peer_id: Some(peer_id),
-                wait_seconds: remaining.as_secs().min(u64::from(u32::MAX)) as u32,
+                wait_seconds,
                 premium: false,
                 kind: RateLimitKind::SlowmodeWait,
                 until_ms: entry.until_ms,
-            });
-            tokio::select! {
-                () = tokio::time::sleep(remaining) => {}
-                () = cancel.cancelled() => return Err(EngineError::Canceled),
-            }
-        }
+            },
+        )
+        .await
     }
 
     /// Returns currently active cooldowns across DCs and peers.
