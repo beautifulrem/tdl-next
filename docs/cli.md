@@ -274,7 +274,7 @@ Unsigned binary extensions are blocked for security. `list` (`ls`) inspects `~/.
 |---:|---|---|
 | `0` | Success | Clean completion, `--help`, `version`, or closed downstream stdout pipe (`EPIPE`). |
 | `1` | General failure | Partial failure in batch `dl`; blocked `extension install` / `extension upgrade`. |
-| `2` | Usage / config | Invalid flags or `TDLN_*` values, invalid template/HTML syntax, prompt EOF, `tdln tui` on non-TTY, unknown subcommand. |
+| `2` | Usage / config | Invalid flags or `TDLN_*` values, invalid template/HTML syntax, prompt EOF, `tdln tui` on non-TTY, unknown subcommand, input rejected by the server (unclassified HTTP 400 RPC errors). |
 | `3` | Authentication | Unauthenticated namespace, missing secret-store entry, invalid login code or 2FA password, `AUTH_KEY_DUPLICATED`. |
 | `4` | Network | Connection/RPC timeout, proxy or TLS error, SNTP failure, `--serve` bind failure. |
 | `5` | Storage / permission | SQLite or filesystem I/O error, disk full, `SafePath` rejection, `PermissionDenied`, restricted chat forwards. |

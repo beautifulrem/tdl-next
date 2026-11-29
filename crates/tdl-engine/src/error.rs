@@ -141,9 +141,9 @@ impl From<ProtocolError> for EngineError {
             | ProtocolError::PasswordRequired { .. }
             | ProtocolError::InvalidCode => Self::AuthError(err.to_string()),
             ProtocolError::InvalidPassword { hint } => Self::InvalidPassword { hint },
-            ProtocolError::InvalidChunkSpec(msg) | ProtocolError::InvalidLink(msg) => {
-                Self::InvalidInput(msg)
-            }
+            ProtocolError::InvalidChunkSpec(msg)
+            | ProtocolError::InvalidLink(msg)
+            | ProtocolError::InvalidInput(msg) => Self::InvalidInput(msg),
             ProtocolError::FileMigrate { .. }
             | ProtocolError::PhoneMigrate { .. }
             | ProtocolError::NetworkMigrate { .. }

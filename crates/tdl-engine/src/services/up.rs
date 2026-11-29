@@ -560,36 +560,43 @@ fn prepare_upload_item(
     let (detected_mime, _) = mime::detect_mime_and_ext(&prefix, Some(&upload_name));
     let mime_type = detected_mime.to_string();
 
-    let (kind, audio_meta) =
-        if opts.photo && mime::is_image_mime(&mime_type) && mime_type != "image/webp" {
-            (UploadKind::Photo, None)
-        } else if mime::is_video_mime(&mime_type) {
-            match mp4::parse_mp4_info_path(&file.path) {
-                Ok(info) => (
-                    UploadKind::Video(VideoMeta {
-                        duration_ms: info.duration_ms,
-                        width: info.width,
-                        height: info.height,
-                        supports_streaming: true,
-                        round_message: false,
-                    }),
-                    None,
-                ),
-                Err(_) => (UploadKind::Document, None),
-            }
-        } else if mime::is_audio_mime(&mime_type) {
-            (
-                UploadKind::Audio,
-                Some(AudioMeta {
-                    duration_secs: 0,
-                    title: Some(stem.clone()),
-                    performer: None,
-                    voice: false,
+    let (kind, audio_meta) = if opts.photo
+        && mime::is_image_mime(&mime_type)
+        && mime_type != "image/webp"
+    {
+        if file.size > 10 * 1024 * 1024 {
+            return Err(EngineError::InvalidInput(format!(
+                "{upload_name}: Telegram rejects photos larger than 10 MiB; drop --photo to send it as a document"
+            )));
+        }
+        (UploadKind::Photo, None)
+    } else if mime::is_video_mime(&mime_type) {
+        match mp4::parse_mp4_info_path(&file.path) {
+            Ok(info) => (
+                UploadKind::Video(VideoMeta {
+                    duration_ms: info.duration_ms,
+                    width: info.width,
+                    height: info.height,
+                    supports_streaming: true,
+                    round_message: false,
                 }),
-            )
-        } else {
-            (UploadKind::Document, None)
-        };
+                None,
+            ),
+            Err(_) => (UploadKind::Document, None),
+        }
+    } else if mime::is_audio_mime(&mime_type) {
+        (
+            UploadKind::Audio,
+            Some(AudioMeta {
+                duration_secs: 0,
+                title: Some(stem.clone()),
+                performer: None,
+                voice: false,
+            }),
+        )
+    } else {
+        (UploadKind::Document, None)
+    };
 
     Ok(PreparedUploadItem {
         file,

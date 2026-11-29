@@ -82,6 +82,9 @@ pub enum ProtocolError {
     #[error("not found: {0}")]
     NotFound(String),
 
+    #[error("server rejected input: {0}")]
+    InvalidInput(String),
+
     #[error("protocol violation: {0}")]
     ProtocolViolation(String),
 }
@@ -156,6 +159,7 @@ impl ProtocolError {
             | "CHAT_ID_INVALID"
             | "USER_ID_INVALID" => Self::NotFound(err.to_string()),
             _ => match err.code {
+                400 => Self::InvalidInput(err.to_string()),
                 401 | 403 => Self::PermissionDenied(err.to_string()),
                 404 => Self::NotFound(err.to_string()),
                 303 => Self::NetworkMigrate {
@@ -198,3 +202,45 @@ impl ProtocolError {
 }
 
 const _: () = assert!(std::mem::size_of::<ProtocolError>() <= 128);
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn rpc(code: i32, name: &str) -> RpcError {
+        RpcError {
+            code,
+            name: name.to_string(),
+            value: None,
+            caused_by: None,
+        }
+    }
+
+    #[test]
+    fn unclassified_400_maps_to_invalid_input() {
+        for name in [
+            "PHOTO_SAVE_FILE_INVALID",
+            "MEDIA_CAPTION_TOO_LONG",
+            "SOME_NEW_400",
+        ] {
+            let err = ProtocolError::from_rpc_error(&rpc(400, name));
+            assert!(
+                matches!(err, ProtocolError::InvalidInput(_)),
+                "{name} must map to InvalidInput, got {err:?}"
+            );
+            assert!(err.to_string().contains(name));
+        }
+    }
+
+    #[test]
+    fn other_error_codes_keep_existing_mapping() {
+        assert!(matches!(
+            ProtocolError::from_rpc_error(&rpc(403, "WHATEVER")),
+            ProtocolError::PermissionDenied(_)
+        ));
+        assert!(matches!(
+            ProtocolError::from_rpc_error(&rpc(500, "INTERNAL")),
+            ProtocolError::ProtocolViolation(_)
+        ));
+    }
+}

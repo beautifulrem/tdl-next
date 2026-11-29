@@ -11,6 +11,60 @@ use tdl_testkit::{
 };
 
 #[tokio::test]
+async fn up_photo_over_10mib_fails_fast_before_upload() {
+    let cluster = MockTelegramCluster::start().await;
+    cluster
+        .seed_channel(MockChannelSpec {
+            id: 3002,
+            access_hash: 300_222,
+            title: "Upload Target".into(),
+            username: Some("upchan2".into()),
+            broadcast: false,
+            megagroup: true,
+            forum: false,
+            noforwards: false,
+            photo_id: None,
+        })
+        .await;
+
+    let (tmp, engine, backend) = setup_engine(&cluster, AppConfig::default()).await;
+    let big_png = tmp.path().join("big.png");
+    let mut bytes = minimal_png_bytes();
+    bytes.resize(10 * 1024 * 1024 + 1, 0);
+    std::fs::write(&big_png, &bytes).expect("write");
+
+    let err = engine
+        .submit_upload(
+            UploadOptions {
+                paths: vec![big_png.clone()],
+                chat: Some("upchan2".into()),
+                photo: true,
+                ..Default::default()
+            },
+            engine.cancel_token(),
+        )
+        .await
+        .expect_err("oversized photo must be rejected");
+    match err {
+        EngineError::InvalidInput(msg) => {
+            assert!(msg.contains("10 MiB"), "message must name the limit: {msg}");
+            assert!(
+                msg.contains("--photo"),
+                "message must suggest dropping --photo: {msg}"
+            );
+        }
+        other => panic!("expected InvalidInput, got {other:?}"),
+    }
+    assert!(
+        cluster.sent_records().await.is_empty(),
+        "nothing may be uploaded or sent"
+    );
+
+    engine.shutdown().await.expect("shutdown");
+    backend.shutdown().await;
+}
+
+#[tokio::test]
 async fn up_thumb_mp4_group_11_album_idempotency_and_post_confirm_rm() {
     let cluster = MockTelegramCluster::start().await;
     cluster
