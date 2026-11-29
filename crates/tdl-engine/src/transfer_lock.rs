@@ -10,6 +10,14 @@ pub(crate) struct TransferLockGuard {
     _file: std::fs::File,
 }
 
+impl Drop for TransferLockGuard {
+    fn drop(&mut self) {
+        // Explicitly release `flock` (`LOCK_UN`) before closing the FD so a concurrent `fork()`
+        // in another thread (prior to `execve` `O_CLOEXEC`) never prolongs the kernel file lock.
+        let _ = self._file.unlock();
+    }
+}
+
 pub(crate) fn transfer_lock_path(storage: &StorageHandle, config: &EngineConfig) -> PathBuf {
     let db_path = storage.db_path();
     if db_path.as_os_str() != ":memory:"

@@ -654,6 +654,7 @@ async fn reconcile_on_startup_skips_active_tasks_while_transfer_lock_held() {
         .expect("exists");
     assert_eq!(still_running.state, TransferState::Running);
 
+    shared_lock.unlock().expect("unlock shared transfer lock");
     drop(shared_lock);
 
     let report_unlocked = engine

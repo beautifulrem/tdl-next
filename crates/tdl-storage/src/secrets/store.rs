@@ -15,6 +15,14 @@ use super::{
 use crate::error::StorageError;
 use crate::fs_sec::{ensure_secure_dir, open_secure_rw, verify_strict_existing_file};
 
+struct VaultFileLock(File);
+
+impl Drop for VaultFileLock {
+    fn drop(&mut self) {
+        let _ = self.0.unlock();
+    }
+}
+
 /// Namespace-scoped secret store backed by OS keychain (`keyring 4.2` `v1`) with an explicit
 /// `ChaCha20Poly1305` `0o600`/`0o700` encrypted vault fallback for headless/sandboxed environments.
 #[derive(Clone)]
@@ -80,16 +88,16 @@ impl SecretStore {
         })
     }
 
-    fn lock_file_exclusive(&self) -> Result<File, StorageError> {
+    fn lock_file_exclusive(&self) -> Result<VaultFileLock, StorageError> {
         let file = open_secure_rw(&self.vault_lock_path)?;
         file.lock()?;
-        Ok(file)
+        Ok(VaultFileLock(file))
     }
 
-    fn lock_file_shared(&self) -> Result<File, StorageError> {
+    fn lock_file_shared(&self) -> Result<VaultFileLock, StorageError> {
         let file = open_secure_rw(&self.vault_lock_path)?;
         file.lock_shared()?;
-        Ok(file)
+        Ok(VaultFileLock(file))
     }
 
     /// Returns diagnostic backend selection status for `doctor --json` and telemetry.
