@@ -26,6 +26,24 @@ pub(super) async fn resume_task(
     dl_cancel: CancelToken,
     id: TransferId,
 ) {
+    if let Ok(Some(task)) = st.get_task(id).await
+        && matches!(task.kind, TransferKind::Upload | TransferKind::Forward)
+    {
+        let cmd = if task.kind == TransferKind::Upload {
+            "up"
+        } else {
+            "fwd"
+        };
+        let _ = tx
+                .send(WorkerUpdate::StatusBanner {
+                    is_error: true,
+                    message: format!(
+                        "Resuming uploads/forwards from the TUI isn't supported (target chat is not stored); re-run the original `tdln {cmd}` command"
+                    ),
+                })
+                .await;
+        return;
+    }
     if let Err(err) = eng.resume_task(id).await {
         let _ = tx
             .send(WorkerUpdate::StatusBanner {

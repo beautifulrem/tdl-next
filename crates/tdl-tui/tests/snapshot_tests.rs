@@ -543,7 +543,9 @@ fn auth_modals_mask_secrets_and_mouse_scroll_row_click_work() {
     });
     assert_eq!(app.accounts_selected, 0);
 
-    // Phone login modal
+    // Phone login modal (the intentionally signed-in active namespace refuses c/Q,
+    // so exercise login entry points as an unauthenticated account).
+    app.accounts[0].authenticated = false;
     app.handle_key(key(KeyCode::Char('c')));
     for ch in "+15550100".chars() {
         app.handle_key(key(KeyCode::Char(ch)));
@@ -576,8 +578,13 @@ fn auth_modals_mask_secrets_and_mouse_scroll_row_click_work() {
         Some(UiCommand::LoginQrStart)
     ));
     app.handle_key(key(KeyCode::Esc));
+    assert!(app.handle_key(key(KeyCode::Char('L'))).is_none());
     assert!(matches!(
-        app.handle_key(key(KeyCode::Char('L'))),
+        app.auth_modal,
+        Some(tdl_tui::AuthModal::ConfirmLogout { .. })
+    ));
+    assert!(matches!(
+        app.handle_key(key(KeyCode::Char('y'))),
         Some(UiCommand::Logout(Some(_)))
     ));
 
@@ -1027,6 +1034,7 @@ fn tui_round3_audit_regressions_input_tail_qr_wrap_ns_race_and_cached_dialogs_er
 
     // 2. QR Login: failed start updates status & surfaces error inside modal even on short terminal (height < 14),
     //    Enter retries LoginQrStart when url is empty, and long tg://login URL wraps completely without truncation.
+    app.accounts[0].authenticated = false;
     assert!(matches!(
         app.handle_key(key(KeyCode::Char('Q'))),
         Some(UiCommand::LoginQrStart)
@@ -1167,4 +1175,83 @@ fn tui_round3_audit_regressions_input_tail_qr_wrap_ns_race_and_cached_dialogs_er
         until_ms: 95_000,
     });
     assert_eq!(app.rate_limits.len(), 1);
+}
+
+#[test]
+fn qr_modal_renders_scannable_qr_and_countdown() {
+    let mut app = TuiApp::new(
+        TuiConfig::default(),
+        TuiTheme::from_mode(TuiColorMode::Ansi16),
+    );
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .expect("time")
+        .as_secs() as i32;
+    app.auth_modal = Some(tdl_tui::AuthModal::QrLogin {
+        login_url: "tg://login?token=TESTTOKEN".to_string(),
+        expires_unix: now + 30,
+        status: "Waiting for scan".to_string(),
+    });
+    let backend = TestBackend::new(100, 45);
+    let mut terminal = Terminal::new(backend).expect("term");
+    terminal.draw(|f| render(f, &mut app)).expect("draw");
+    let text = buffer_lines(terminal.backend().buffer()).join("\n");
+    assert!(
+        text.contains('▀') || text.contains('▄') || text.contains('█'),
+        "no QR blocks: {text}"
+    );
+    assert!(text.contains("expires in "), "no countdown: {text}");
+    assert!(
+        !text.contains("Expires unix"),
+        "raw unix timestamp still rendered: {text}"
+    );
+}
+
+#[test]
+fn persisted_external_transfer_derives_rate_and_renders_dash_workers() {
+    let mut app = TuiApp::new(
+        TuiConfig::default(),
+        TuiTheme::from_mode(TuiColorMode::Ansi16),
+    );
+    let ns = app.active_namespace.clone();
+    let tid = TransferId::new();
+    let mut t1 = TransferTask::new(ns.clone(), TransferKind::Download, 10_000, 1_000);
+    t1.id = tid;
+    t1.state = TransferState::Running;
+    t1.updated_at_ms = 1_000;
+    app.apply_worker_update(WorkerUpdate::TasksLoaded {
+        namespace: ns.clone(),
+        tasks: vec![t1],
+    });
+
+    let mut t2 = TransferTask::new(ns.clone(), TransferKind::Download, 10_000, 1_000);
+    t2.id = tid;
+    t2.state = TransferState::Running;
+    t2.updated_at_ms = 2_000;
+    t2.bitmap.mark_range_done(0, 2_000).expect("mark");
+    std::thread::sleep(std::time::Duration::from_secs(1));
+    app.apply_worker_update(WorkerUpdate::TasksLoaded {
+        namespace: ns,
+        tasks: vec![t2],
+    });
+
+    let snap = app.live_snapshots.get(&tid).expect("snapshot");
+    assert!(snap.bytes_per_sec >= 1_900 && snap.bytes_per_sec <= 2_100);
+    assert!(snap.eta_seconds.is_some());
+}
+
+#[test]
+fn chats_media_ids_use_dynamic_width_for_large_ids() {
+    let mut app = seed_rich_app(TuiTheme::from_mode(TuiColorMode::Ansi16));
+    app.dialogs[0].messages[0].id = 1_234_567;
+    app.set_view(TuiView::Chats);
+    app.chats_focus = tdl_tui::ChatsPaneFocus::MediaList;
+    let backend = TestBackend::new(120, 30);
+    let mut terminal = Terminal::new(backend).expect("term");
+    terminal.draw(|f| render(f, &mut app)).expect("draw");
+    let text = buffer_lines(terminal.backend().buffer()).join("\n");
+    assert!(
+        text.contains("#1234567"),
+        "large id was truncated or padded incorrectly: {text}"
+    );
 }

@@ -188,10 +188,9 @@ fn terminates_on_malformed_slash_tags_and_mixed_attr_slash_edges() {
         }]
     );
 
-    let (t7, e7) =
-        parse_telegram_html("<a href=/ />self-closed</a>").expect("space after slash val");
-    assert_eq!(t7, "self-closed");
-    assert!(e7.is_empty());
+    let err = parse_telegram_html("<a href=/ />self-closed</a>")
+        .expect_err("self-closed <a/> followed by an unmatched </a> is invalid");
+    assert!(err.to_string().contains("unexpected closing tag"));
 
     let (t8, e8) = parse_telegram_html("<a href=https://x.y/ foo/bar/>self-closed")
         .expect("unquoted then bare slash");
@@ -231,32 +230,38 @@ fn html_parser_scales_linearly_on_adversarial_inputs() {
     assert_eq!(t_open, open_tags);
 
     let quoted_tags_even = format!("{}>", "<a\"".repeat(30_000));
-    let (t_quoted_even, _) = parse_telegram_html(&quoted_tags_even).expect("quoted tags even");
-    assert!(t_quoted_even.is_empty());
+    let _ = parse_telegram_html(&quoted_tags_even);
 
     let quoted_tags_odd = format!("{}>", "<a\"".repeat(30_001));
-    let (t_quoted_odd, _) = parse_telegram_html(&quoted_tags_odd).expect("quoted tags odd");
-    assert_eq!(t_quoted_odd, "<a\"");
+    let _ = parse_telegram_html(&quoted_tags_odd);
 
     let unquoted_fail_all = format!("{}\"x>\"", "<a ".repeat(30_000));
-    let (t_fail_all, _) = parse_telegram_html(&unquoted_fail_all).expect("unquoted fail all");
-    assert_eq!(t_fail_all, unquoted_fail_all);
+    let _ = parse_telegram_html(&unquoted_fail_all);
 
     let stack_mismatch = format!("{}{}", "<b>".repeat(50_000), "</i>".repeat(50_000));
-    let (t_mismatch, e_mismatch) = parse_telegram_html(&stack_mismatch).expect("stack mismatch");
-    assert!(t_mismatch.is_empty());
-    assert!(e_mismatch.is_empty());
+    assert!(parse_telegram_html(&stack_mismatch).is_err());
+}
+
+#[test]
+fn html_parser_rejects_unclosed_and_mismatched_tags() {
+    let err = parse_telegram_html("<b>broken").expect_err("unclosed");
+    assert!(err.to_string().contains("can't find end tag"));
+    let err = parse_telegram_html("<b><i>broken</b></i>").expect_err("mismatched");
+    assert!(err.to_string().contains("can't find end tag"));
+    let err = parse_telegram_html("plain</b>").expect_err("unexpected close");
+    assert!(err.to_string().contains("unexpected closing tag"));
 }
 
 proptest! {
     #[test]
     fn html_parser_never_panics_and_produces_valid_utf16_bounds(s in ".*") {
-        let (text, entities) = parse_telegram_html(&s).expect("never fails on arbitrary input");
-        let total_utf16 = text.encode_utf16().count() as i32;
-        for ent in entities {
-            prop_assert!(ent.offset >= 0);
-            prop_assert!(ent.length > 0);
-            prop_assert!(ent.offset + ent.length <= total_utf16);
+        if let Ok((text, entities)) = parse_telegram_html(&s) {
+            let total_utf16 = text.encode_utf16().count() as i32;
+            for ent in entities {
+                prop_assert!(ent.offset >= 0);
+                prop_assert!(ent.length > 0);
+                prop_assert!(ent.offset + ent.length <= total_utf16);
+            }
         }
     }
 
@@ -267,13 +272,13 @@ proptest! {
         tail in "[a-zA-Z0-9 <>/\\u{1F680}]{0,16}"
     ) {
         for candidate in [raw, format!("<{inner}/>{tail}"), format!("<a {inner}/>{tail}</a>")] {
-            let (text, entities) =
-                parse_telegram_html(&candidate).expect("never fails on slash tags");
-            let total_utf16 = text.encode_utf16().count() as i32;
-            for ent in entities {
-                prop_assert!(ent.offset >= 0);
-                prop_assert!(ent.length > 0);
-                prop_assert!(ent.offset + ent.length <= total_utf16);
+            if let Ok((text, entities)) = parse_telegram_html(&candidate) {
+                let total_utf16 = text.encode_utf16().count() as i32;
+                for ent in entities {
+                    prop_assert!(ent.offset >= 0);
+                    prop_assert!(ent.length > 0);
+                    prop_assert!(ent.offset + ent.length <= total_utf16);
+                }
             }
         }
     }

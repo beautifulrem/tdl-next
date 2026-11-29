@@ -6,6 +6,14 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+### Fixed
+
+- Refused QR and SMS-code login (CLI and TUI) on namespaces that are already signed in, so no `auth.exportLoginToken` / `auth.sendCode` is ever sent over an authorized session.
+- Required `y` confirmation before TUI logout (`L`), made `Enter` on the already-active namespace a no-op, and stopped TUI resume of upload/forward tasks from re-sending to Saved Messages.
+- Rendered a scannable QR code with countdown and automatic polling in the TUI QR modal, showed full message IDs in the Chats media list, and derived speed/ETA for transfers owned by other processes.
+- Uploaded album items via `messages.uploadMedia` before `messages.sendMultiMedia` (fixes `MEDIA_INVALID` for `up --group`), rejected unclosed/mismatched HTML in `--caption`/`--edit` with exit `2`, and persisted peers resolved during a run so `fwd --from`/`dl -f` exports resolve in later processes.
+- Returned exit `130`/`143` when `dl --serve` is interrupted after startup.
+
 ## [0.1.1] - 2026-11-29
 
 ### Changed

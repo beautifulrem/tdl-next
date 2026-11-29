@@ -263,6 +263,13 @@ fn render_media_pane(frame: &mut Frame<'_>, app: &mut TuiApp, area: Rect, compac
         ))));
     }
 
+    let id_width = media_msgs[start..end]
+        .iter()
+        .map(|msg| msg.id.to_string().len())
+        .max()
+        .unwrap_or(5)
+        .max(5);
+
     for (rel_idx, msg) in media_msgs[start..end].iter().enumerate() {
         let idx = start + rel_idx;
         let selected = focused && idx == app.media_selected;
@@ -274,10 +281,10 @@ fn render_media_pane(frame: &mut Frame<'_>, app: &mut TuiApp, area: Rect, compac
             .map_or_else(|| "?".to_string(), format_binary_bytes);
 
         let line = if inner_w >= 44 {
-            let name_w = inner_w.saturating_sub(19).max(10);
+            let name_w = inner_w.saturating_sub(id_width + 14).max(10);
             format!(
                 "#{} {} {}",
-                pad_to_width(&msg.id.to_string(), 5),
+                pad_to_width(&msg.id.to_string(), id_width),
                 pad_to_width(&name, name_w),
                 pad_to_width(&size, 10),
             )

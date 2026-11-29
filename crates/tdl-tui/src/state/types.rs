@@ -44,6 +44,9 @@ pub enum AuthModal {
         expires_unix: i32,
         status: String,
     },
+    ConfirmLogout {
+        namespace: Namespace,
+    },
     TdataImport {
         path: String,
         passcode: Zeroizing<String>,
@@ -78,6 +81,10 @@ impl fmt::Debug for AuthModal {
                 .field("login_url", login_url)
                 .field("expires_unix", expires_unix)
                 .field("status", status)
+                .finish(),
+            Self::ConfirmLogout { namespace } => f
+                .debug_struct("ConfirmLogout")
+                .field("namespace", namespace)
                 .finish(),
             Self::TdataImport {
                 path,

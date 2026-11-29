@@ -6,7 +6,8 @@ use std::sync::{Arc, Mutex as StdMutex};
 use tdl_core::{Namespace, TransferId, TransferState, TransferTask};
 use tdl_protocol::{CodeToken, MediaPool, MtprotoBackend, TakeoutConfig, TakeoutSessionId};
 use tdl_storage::{
-    ReconcileReport, RecoverReport, SecretStore, StorageHandle, TransferHistoryEntry,
+    CachedPeerRecord, ReconcileReport, RecoverReport, SecretStore, StorageHandle,
+    TransferHistoryEntry,
 };
 use tokio::sync::{Mutex, RwLock, broadcast};
 
@@ -193,9 +194,62 @@ impl EngineHandle {
         self.inner.pool.telemetry().await
     }
 
+    /// Best-effort persistence of peers resolved into the backend session during this process.
+    ///
+    /// This never fails the caller: errors are logged and swallowed. It is intentionally skipped
+    /// for namespaces without an authorized account record.
+    pub async fn persist_resolved_peers(&self) {
+        let ns = &self.inner.config.app.namespace;
+        let authorized = match self.inner.storage.get_namespace(ns).await {
+            Ok(Some(record)) => record.user_id.is_some(),
+            Ok(None) => false,
+            Err(err) => {
+                tracing::debug!(error = %err, "failed to inspect namespace before peer persistence");
+                false
+            }
+        };
+        if !authorized {
+            return;
+        }
+        let snapshot = match self.inner.backend.snapshot_session().await {
+            Ok(snapshot) => snapshot,
+            Err(err) => {
+                tracing::debug!(error = %err, "failed to snapshot session for peer persistence");
+                return;
+            }
+        };
+        if snapshot.peers.is_empty() {
+            return;
+        }
+        let peers: Vec<CachedPeerRecord> = snapshot
+            .peers
+            .iter()
+            .map(|p| CachedPeerRecord {
+                kind: p.kind,
+                id: p.id,
+                access_hash: p.access_hash,
+                bot: p.bot,
+                is_self: p.is_self,
+                username: None,
+                title: None,
+                phone: None,
+                contacts_hash: None,
+            })
+            .collect();
+        if let Err(err) = self
+            .inner
+            .storage
+            .upsert_peers(ns, &peers, now_unix_ms())
+            .await
+        {
+            tracing::debug!(error = %err, "failed to persist resolved peers");
+        }
+    }
+
     /// Cancels active transfers, finishes any active takeout session, flushes storage,
     /// and shuts down storage if this is the last handle.
     pub async fn shutdown(self) -> Result<(), EngineError> {
+        self.persist_resolved_peers().await;
         self.inner.root_cancel.cancel();
         let takeout_mgr = self
             .inner

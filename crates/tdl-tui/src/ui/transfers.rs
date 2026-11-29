@@ -73,16 +73,20 @@ pub fn render(frame: &mut Frame<'_>, app: &mut TuiApp, area: Rect, compact_title
                     let eta = snap
                         .eta_seconds
                         .map_or_else(|| "--".to_string(), format_duration_secs);
+                    let workers = if snap.active_workers == 0 && snap.target_workers == 0 {
+                        "-".to_string()
+                    } else {
+                        format!("{}/{}", snap.active_workers, snap.target_workers)
+                    };
                     format!(
-                        "{} {:>3}% {}/{} {} ETA:{} w:{}/{}",
+                        "{} {:>3}% {}/{} {} ETA:{} w:{}",
                         pad_to_width(&name, name_w),
                         pct,
                         snap.chunks_done,
                         snap.total_chunks,
                         pad_to_width(&format_rate(snap.bytes_per_sec), 11),
                         pad_to_width(&eta, 6),
-                        snap.active_workers,
-                        snap.target_workers,
+                        workers,
                     )
                 } else if inner_w >= 40 {
                     let name_w = inner_w.saturating_sub(20).max(8);
@@ -134,15 +138,18 @@ pub fn render(frame: &mut Frame<'_>, app: &mut TuiApp, area: Rect, compact_title
                 .split(d_inner);
 
             let info = format!(
-                "{} | state={} | {}/{} ({}/{}) | workers={}/{}",
+                "{} | state={} | {}/{} ({}/{}) | workers={}",
                 app.task_display_name(snap.task_id),
                 snap.state,
                 format_binary_bytes(snap.bytes_done),
                 format_binary_bytes(snap.total_bytes),
                 snap.chunks_done,
                 snap.total_chunks,
-                snap.active_workers,
-                snap.target_workers
+                if snap.active_workers == 0 && snap.target_workers == 0 {
+                    "-".to_string()
+                } else {
+                    format!("{}/{}", snap.active_workers, snap.target_workers)
+                }
             );
             frame.render_widget(
                 Paragraph::new(truncate_to_width(&info, d_inner_w)).style(app.theme.base),

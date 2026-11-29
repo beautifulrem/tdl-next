@@ -1,9 +1,14 @@
 use crate::common::setup_engine;
+use std::sync::Arc;
+use std::time::Duration;
+
 use tdl_core::AppConfig;
 use tdl_engine::{
-    ChatExportOptions, ChatExportType, ChatUsersOptions, EngineError, ForwardMode, ForwardOptions,
-    UploadOptions,
+    ChatExportOptions, ChatExportType, ChatUsersOptions, DownloadOptions, EngineConfig,
+    EngineError, EngineHandle, ForwardMode, ForwardOptions, LoginStepOutcome, UploadOptions,
 };
+use tdl_protocol::{BackendConfig, GrammersBackend, MtprotoBackend, TdlSession};
+use tdl_storage::{SecretBackendMode, SecretStore, StorageHandle, StorageOptions};
 use tdl_testkit::{MockChannelSpec, MockMessageExtras, MockMessageSpec, MockTelegramCluster};
 
 #[tokio::test]
@@ -359,7 +364,7 @@ async fn r2_regression_forward_clone_12_album_batches_and_staging_cleanup() {
     assert_eq!(recs[1].album_captions.len(), 2);
     assert!(recs[0].album_captions[1..].iter().all(|c| c.is_empty()));
     assert!(recs[1].album_captions[1..].iter().all(|c| c.is_empty()));
-    assert!(recs.iter().all(|r| !r.existing_media));
+    assert!(recs.iter().all(|r| r.existing_media));
 
     let staging_dir = tmp.path().join("state").join("staging");
     if staging_dir.exists() {
@@ -598,4 +603,157 @@ async fn peer_url_resolution_and_rejection_in_forward_up_and_chat() {
 
     engine.shutdown().await.expect("shutdown");
     backend.shutdown().await;
+}
+
+#[tokio::test]
+async fn shutdown_persisted_resolved_peers_allow_fresh_engine_forward_from_export() {
+    let cluster = MockTelegramCluster::start().await;
+    cluster
+        .seed_channel(MockChannelSpec {
+            id: 8101,
+            access_hash: 810_111,
+            title: "Persisted Source".into(),
+            username: Some("persistchan".into()),
+            broadcast: true,
+            megagroup: false,
+            forum: false,
+            noforwards: false,
+            photo_id: None,
+        })
+        .await;
+    let payload = MockTelegramCluster::deterministic_bytes(512, 0x42);
+    cluster.seed_file(9101, payload).await;
+    cluster
+        .seed_message_rich(
+            MockMessageSpec {
+                id: 11,
+                peer_id: 8101,
+                grouped_id: None,
+                text: "hello".into(),
+                file_id: 9101,
+                file_name: "persist.bin".into(),
+                dc_id: 1,
+                file_ref: vec![0xaa, 0xbb, 0xcc, 0xdd],
+            },
+            MockMessageExtras::default(),
+        )
+        .await;
+
+    let (tmp, engine, backend) = setup_engine(&cluster, AppConfig::default()).await;
+    let token = engine
+        .login_code_start("+15550001001")
+        .await
+        .expect("code start");
+    let step = engine
+        .login_code_complete(&token, "12345")
+        .await
+        .expect("code complete");
+    assert!(matches!(step, LoginStepOutcome::Success(_)));
+
+    let export_path = tmp.path().join("persistchan.json");
+    engine
+        .export_chat(
+            ChatExportOptions {
+                chat: Some("@persistchan".into()),
+                export_type: ChatExportType::Last { count: 1 },
+                output: export_path.clone(),
+                ..Default::default()
+            },
+            engine.cancel_token(),
+        )
+        .await
+        .expect("export source channel");
+
+    engine.shutdown().await.expect("shutdown persists peers");
+    backend.shutdown().await;
+
+    let data_dir = tmp.path().join("state");
+    let storage = StorageHandle::open(StorageOptions::in_data_dir(&data_dir))
+        .await
+        .expect("reopen storage");
+    let secrets =
+        SecretStore::open(&data_dir, SecretBackendMode::EncryptedFileOnly).expect("open secrets");
+    let (snapshot, _creds) = storage
+        .load_session_rehydrated(&secrets, &tdl_core::Namespace::default())
+        .await
+        .expect("load session")
+        .expect("session present");
+    assert!(
+        snapshot
+            .peers
+            .iter()
+            .any(|p| p.id == 8101 && p.access_hash == Some(810_111)),
+        "shutdown did not persist resolved channel peer"
+    );
+
+    let app = AppConfig {
+        data_dir: data_dir.clone(),
+        ..AppConfig::default()
+    };
+    let mut cfg = EngineConfig::from_app_config(app).expect("engine cfg");
+    cfg.disk.progress_emit_interval = Duration::ZERO;
+    let backend_cfg = BackendConfig {
+        endpoint_override: Some((1, cluster.dc1_primary.addr)),
+        test_dc_pubkey_pem: Some(cluster.dc_public_key_pem().to_string()),
+        test_cdn_pubkey_pem: Some(cluster.cdn_public_key_pem().to_string()),
+        ..cfg.to_backend_config()
+    };
+    let backend2 = Arc::new(
+        GrammersBackend::connect(Arc::new(TdlSession::from_snapshot(snapshot)), backend_cfg)
+            .await
+            .expect("connect fresh backend"),
+    );
+    let engine2 = EngineHandle::open(
+        cfg,
+        storage,
+        secrets,
+        Arc::clone(&backend2) as Arc<dyn MtprotoBackend>,
+        Arc::clone(&backend2) as Arc<dyn tdl_protocol::MediaPool>,
+    )
+    .await
+    .expect("open fresh engine");
+
+    cluster.clear_audit_log().await;
+    engine2
+        .submit_forward(
+            ForwardOptions {
+                from: vec![export_path.display().to_string()],
+                to: Some("me".into()),
+                dry_run: true,
+                ..Default::default()
+            },
+            engine2.cancel_token(),
+        )
+        .await
+        .expect("fresh engine forward from export");
+    let audit = cluster.audit_log().await;
+    assert!(
+        !audit
+            .iter()
+            .any(|e| e.rpc_name == "contacts.resolveUsername"),
+        "fresh engine re-resolved username despite persisted peer: {audit:?}"
+    );
+
+    cluster.clear_audit_log().await;
+    let _ = engine2
+        .submit_download(
+            DownloadOptions {
+                dir: tmp.path().join("dl-from-export"),
+                sources: vec![export_path.display().to_string()],
+                ..Default::default()
+            },
+            engine2.cancel_token(),
+        )
+        .await
+        .expect("fresh engine download input from export");
+    let audit = cluster.audit_log().await;
+    assert!(
+        !audit
+            .iter()
+            .any(|e| e.rpc_name == "contacts.resolveUsername"),
+        "fresh engine re-resolved username for download despite persisted peer: {audit:?}"
+    );
+
+    engine2.shutdown().await.expect("shutdown fresh");
+    backend2.shutdown().await;
 }

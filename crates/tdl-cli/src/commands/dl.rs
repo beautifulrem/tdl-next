@@ -303,7 +303,7 @@ async fn run_serve(
     }
 
     cancel.cancelled().await;
-    if interrupted_signal(&local_sig).is_some() {
+    if let Some(sig) = interrupted_signal(&local_sig) {
         let stop_res =
             tokio::time::timeout(Duration::from_millis(400), serve_handle.shutdown()).await;
         let engine_res = boot.shutdown_bounded(Duration::from_millis(400)).await;
@@ -311,12 +311,12 @@ async fn run_serve(
             res?;
         }
         engine_res?;
-    } else {
-        let stop_res = serve_handle.shutdown().await;
-        let engine_res = boot.shutdown().await;
-        stop_res?;
-        engine_res?;
+        return Err(CliError::Signal(sig));
     }
+    let stop_res = serve_handle.shutdown().await;
+    let engine_res = boot.shutdown().await;
+    stop_res?;
+    engine_res?;
     Ok(CliExit::Ok)
 }
 

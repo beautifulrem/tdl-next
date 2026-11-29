@@ -137,7 +137,7 @@ tdln dl (-u URL | -f FILE)... [OPTIONS]
 | `--takeout` | | Wrap download calls in a Telegram Takeout session. |
 | `--group` | | Expand grouped media albums automatically. |
 | `--continue` | | Resume incomplete `.part` downloads (conflicts with `--restart`). |
-| `--restart` | | Discard saved progress and restart from byte 0 (conflicts with `--continue`). |
+| `--restart` | | Discard saved progress and restart from byte 0 (conflicts with `--continue`). An already-completed destination remains overwrite-protected; use `--overwrite` to replace it. |
 | `--overwrite` | | Overwrite existing destination files. |
 | `--serve` | | Serve allowlisted media over HTTP on `127.0.0.1` instead of saving (`serve` feature). |
 | `--port <PORT>` | `8080` | Loopback TCP port for `--serve` (`serve` feature). |

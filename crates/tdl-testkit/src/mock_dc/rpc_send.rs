@@ -17,6 +17,68 @@ pub(super) async fn try_dispatch_send(
     shared: &Arc<MockClusterShared>,
 ) -> Option<RpcDispatchOutcome> {
     let out = match cid {
+        tl::functions::messages::UploadMedia::CONSTRUCTOR_ID => {
+            let Ok(req) = tl::functions::messages::UploadMedia::deserialize(cur) else {
+                return Some(RpcDispatchOutcome::Reply(encode_rpc_error(
+                    req_msg_id,
+                    400,
+                    "BAD_REQUEST",
+                )));
+            };
+            let media = match req.media {
+                tl::enums::InputMedia::UploadedPhoto(_) => {
+                    tl::enums::MessageMedia::Photo(tl::types::MessageMediaPhoto {
+                        spoiler: false,
+                        live_photo: false,
+                        photo: Some(tl::enums::Photo::Photo(tl::types::Photo {
+                            has_stickers: false,
+                            id: 9_000_000_001,
+                            access_hash: 1,
+                            file_reference: vec![1, 2, 3],
+                            date: 1_700_000_000,
+                            sizes: Vec::new(),
+                            video_sizes: None,
+                            dc_id: 1,
+                        })),
+                        ttl_seconds: None,
+                        video: None,
+                    })
+                }
+                tl::enums::InputMedia::UploadedDocument(_) => {
+                    tl::enums::MessageMedia::Document(tl::types::MessageMediaDocument {
+                        nopremium: false,
+                        spoiler: false,
+                        video: false,
+                        round: false,
+                        voice: false,
+                        document: Some(tl::enums::Document::Document(tl::types::Document {
+                            id: 9_000_000_002,
+                            access_hash: 1,
+                            file_reference: vec![1, 2, 3],
+                            date: 1_700_000_000,
+                            mime_type: "application/octet-stream".to_string(),
+                            size: 1,
+                            thumbs: None,
+                            video_thumbs: None,
+                            dc_id: 1,
+                            attributes: Vec::new(),
+                        })),
+                        alt_documents: None,
+                        video_cover: None,
+                        video_timestamp: None,
+                        ttl_seconds: None,
+                    })
+                }
+                _ => {
+                    return Some(RpcDispatchOutcome::Reply(encode_rpc_error(
+                        req_msg_id,
+                        400,
+                        "MEDIA_INVALID",
+                    )));
+                }
+            };
+            RpcDispatchOutcome::Reply(encode_rpc_result(req_msg_id, &media.to_bytes()))
+        }
         tl::functions::messages::SendMessage::CONSTRUCTOR_ID => {
             let Ok(req) = tl::functions::messages::SendMessage::deserialize(cur) else {
                 return Some(RpcDispatchOutcome::Reply(encode_rpc_error(
@@ -122,6 +184,20 @@ pub(super) async fn try_dispatch_send(
                     "BAD_REQUEST",
                 )));
             };
+            if req.multi_media.iter().any(|item| {
+                let tl::enums::InputSingleMedia::Media(m) = item;
+                matches!(
+                    m.media,
+                    tl::enums::InputMedia::UploadedPhoto(_)
+                        | tl::enums::InputMedia::UploadedDocument(_)
+                )
+            }) {
+                return Some(RpcDispatchOutcome::Reply(encode_rpc_error(
+                    req_msg_id,
+                    400,
+                    "MEDIA_INVALID",
+                )));
+            }
             let self_uid = shared.auth_cfg.read().await.user_id;
             let (to_peer_kind, target_peer_id) =
                 extract_input_peer_kind_and_id(&req.peer, self_uid);

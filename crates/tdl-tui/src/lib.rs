@@ -245,6 +245,7 @@ where
     let mut dirty = false;
     let mut worker_closed = false;
     let mut last_draw = Instant::now();
+    let mut last_qr_poll: Option<Instant> = None;
 
     loop {
         let mut draw_now = false;
@@ -350,6 +351,15 @@ where
             }
             _ = tick_interval.tick() => {
                 app.on_tick();
+                if matches!(app.auth_modal, Some(AuthModal::QrLogin { ref login_url, .. }) if !login_url.is_empty())
+                    && last_qr_poll.is_none_or(|at| at.elapsed() >= Duration::from_secs(3))
+                    && !worker_closed
+                {
+                    if worker.cmd_tx.try_send(UiCommand::LoginQrStep).is_ok() {
+                        last_qr_poll = Some(Instant::now());
+                    }
+                    draw_now = true;
+                }
                 if dirty || app.active_view == TuiView::Network {
                     draw_now = true;
                 }

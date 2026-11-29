@@ -11,6 +11,22 @@ use crate::state::{AuthModal, ChatsPaneFocus, StatusBanner, TuiApp, UiCommand};
 use crate::text::sanitize_single_line;
 
 impl TuiApp {
+    fn active_account_authenticated(&self) -> bool {
+        self.accounts
+            .iter()
+            .any(|a| a.namespace == self.active_namespace && a.authenticated)
+    }
+
+    fn already_signed_in_banner(&mut self) {
+        self.status = Some(StatusBanner {
+            is_error: true,
+            message: format!(
+                "namespace '{}' is already signed in; use `tdln -n <new> tui` to add another account or `tdln logout` first",
+                self.active_namespace
+            ),
+        });
+    }
+
     /// Processes a synchronous terminal [`KeyEvent`], updating UI state and optionally
     /// returning a [`UiCommand`] for the async worker.
     pub fn handle_key(&mut self, key: KeyEvent) -> Option<UiCommand> {
@@ -154,20 +170,29 @@ impl TuiApp {
             KeyCode::Char('d') => self.trigger_selected_chat_download(),
             KeyCode::Enter => self.handle_enter(),
             KeyCode::Char('c') if self.active_view == TuiView::Accounts => {
-                self.status = None;
-                self.auth_modal = Some(AuthModal::PhoneInput {
-                    phone: String::new(),
-                });
+                if self.active_account_authenticated() {
+                    self.already_signed_in_banner();
+                } else {
+                    self.status = None;
+                    self.auth_modal = Some(AuthModal::PhoneInput {
+                        phone: String::new(),
+                    });
+                }
                 None
             }
             KeyCode::Char('Q') if self.active_view == TuiView::Accounts => {
-                self.status = None;
-                self.auth_modal = Some(AuthModal::QrLogin {
-                    login_url: String::new(),
-                    expires_unix: 0,
-                    status: "Starting QR login…".to_string(),
-                });
-                Some(UiCommand::LoginQrStart)
+                if self.active_account_authenticated() {
+                    self.already_signed_in_banner();
+                    None
+                } else {
+                    self.status = None;
+                    self.auth_modal = Some(AuthModal::QrLogin {
+                        login_url: String::new(),
+                        expires_unix: 0,
+                        status: "Starting QR login…".to_string(),
+                    });
+                    Some(UiCommand::LoginQrStart)
+                }
             }
             KeyCode::Char('i') if self.active_view == TuiView::Accounts => {
                 self.status = None;
@@ -186,7 +211,9 @@ impl TuiApp {
                     .get(self.accounts_selected)
                     .map(|a| a.namespace.clone())
                     .unwrap_or_else(|| self.active_namespace.clone());
-                Some(UiCommand::Logout(Some(ns)))
+                self.status = None;
+                self.auth_modal = Some(AuthModal::ConfirmLogout { namespace: ns });
+                None
             }
             _ => None,
         }
@@ -227,7 +254,7 @@ impl TuiApp {
                     }
                     return true;
                 }
-                AuthModal::QrLogin { .. } => return false,
+                AuthModal::QrLogin { .. } | AuthModal::ConfirmLogout { .. } => return false,
             }
         }
         if self.show_help {
@@ -356,7 +383,7 @@ impl TuiApp {
                 if target_ns == self.active_namespace {
                     self.status = Some(StatusBanner {
                         is_error: false,
-                        message: format!("Already on namespace '{target_ns}'"),
+                        message: format!("'{target_ns}' is already the active namespace"),
                     });
                     return None;
                 }
@@ -389,6 +416,17 @@ impl TuiApp {
         }
         let modal = self.auth_modal.as_mut()?;
         match modal {
+            AuthModal::ConfirmLogout { namespace } => match key.code {
+                KeyCode::Char('y') | KeyCode::Char('Y') => {
+                    let ns = namespace.clone();
+                    self.auth_modal = None;
+                    Some(UiCommand::Logout(Some(ns)))
+                }
+                _ => {
+                    self.auth_modal = None;
+                    None
+                }
+            },
             AuthModal::PhoneInput { phone } => match key.code {
                 KeyCode::Backspace => {
                     phone.pop();
@@ -619,5 +657,84 @@ mod tests {
         assert!(!cmd_dbg.contains("super-secret-passcode"));
         assert!(!cmd_dbg.contains("115, 117, 112"));
         assert!(cmd_dbg.contains("[REDACTED]"));
+    }
+
+    #[test]
+    fn authenticated_accounts_keys_do_not_start_login_flows() {
+        let mut app = TuiApp::new(
+            TuiConfig::default(),
+            TuiTheme::from_mode(TuiColorMode::Mono),
+        );
+        app.set_view(TuiView::Accounts);
+        app.accounts[0].authenticated = true;
+
+        for code in [KeyCode::Char('c'), KeyCode::Char('Q')] {
+            app.auth_modal = None;
+            app.status = None;
+            let cmd = app.handle_key(KeyEvent::new(code, KeyModifiers::NONE));
+            assert!(cmd.is_none());
+            assert!(app.auth_modal.is_none());
+            let status = app.status.as_ref().expect("guidance banner");
+            assert!(status.is_error);
+            assert!(status.message.contains("already signed in"));
+        }
+    }
+
+    #[test]
+    fn logout_requires_y_confirmation() {
+        let mut app = TuiApp::new(
+            TuiConfig::default(),
+            TuiTheme::from_mode(TuiColorMode::Mono),
+        );
+        app.set_view(TuiView::Accounts);
+        let ns = app.active_namespace.clone();
+        assert!(
+            app.handle_key(KeyEvent::new(KeyCode::Char('L'), KeyModifiers::NONE))
+                .is_none()
+        );
+        assert!(matches!(
+            app.auth_modal,
+            Some(AuthModal::ConfirmLogout { .. })
+        ));
+
+        let cancelled = app.handle_key(KeyEvent::new(KeyCode::Char('n'), KeyModifiers::NONE));
+        assert!(cancelled.is_none());
+        assert!(app.auth_modal.is_none());
+
+        app.auth_modal = Some(AuthModal::ConfirmLogout {
+            namespace: ns.clone(),
+        });
+        let confirmed = app.handle_key(KeyEvent::new(KeyCode::Char('y'), KeyModifiers::NONE));
+        assert!(matches!(confirmed, Some(UiCommand::Logout(Some(target))) if target == ns));
+    }
+
+    #[test]
+    fn enter_on_active_namespace_is_noop_with_banner() {
+        use crate::state::AccountEntry;
+        use tdl_core::Namespace;
+
+        let mut app = TuiApp::new(
+            TuiConfig::default(),
+            TuiTheme::from_mode(TuiColorMode::Mono),
+        );
+        app.set_view(TuiView::Accounts);
+        let cmd = app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        assert!(cmd.is_none());
+        let status = app.status.as_ref().expect("active namespace banner");
+        assert!(!status.is_error);
+        assert!(status.message.contains("already the active namespace"));
+
+        let other = Namespace::new("other").expect("namespace");
+        app.accounts.push(AccountEntry {
+            namespace: other.clone(),
+            authenticated: false,
+            app_kind: "builtin".to_string(),
+            home_dc: 0,
+            user_id: None,
+            username: None,
+        });
+        app.accounts_selected = 1;
+        let cmd = app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        assert!(matches!(cmd, Some(UiCommand::SwitchNamespace(target)) if target == other));
     }
 }

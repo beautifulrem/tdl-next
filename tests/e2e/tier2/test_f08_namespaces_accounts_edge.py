@@ -63,7 +63,7 @@ def test_f08_t2_logout_when_server_unreachable_still_clears_or_handles_gracefull
     assert acct_res.json() is not None
 
 
-def test_f08_t2_namespace_relogin_overwrites_previous_session(
+def test_f08_t2_namespace_relogin_rejected_while_signed_in(
     tdl_bin: Path,
     runner: TdlRunner,
     sandbox: Sandbox,
@@ -76,14 +76,18 @@ def test_f08_t2_namespace_relogin_overwrites_previous_session(
         assert rc1 == 0, out1
 
         cluster.state.self_user = MockUser(id=2002, username="user2", phone="8613800000022")
-        rc2, out2 = login_via_code_pty(
-            tdl_bin, sandbox, cluster, phone="+8613800000022", ns="reuse"
+        relogin = runner.run(
+            ["-n", "reuse", "login", "-T", "code"],
+            input_text="+8613800000022\n",
+            env=cluster.dc_map_env(),
         )
-        assert rc2 == 0, out2
+        relogin.assert_exit(2)
+        assert "already signed in" in relogin.stderr
 
         res = runner.run(["account", "ls", "--json"]).assert_ok()
         parsed = res.json()
-        assert "user2" in res.stdout or "2002" in res.stdout
+        assert "user1" in res.stdout or "1001" in res.stdout
+        assert "user2" not in res.stdout and "2002" not in res.stdout
         if isinstance(parsed, list):
             reuse_rows = [
                 row

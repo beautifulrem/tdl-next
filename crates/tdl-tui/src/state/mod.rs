@@ -2,6 +2,7 @@ mod selection;
 pub mod types;
 
 use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::time::Instant;
 
 use tdl_core::{Namespace, TransferId, TransferState, TransferTask};
 use tdl_engine::{DcPoolTelemetry, DoctorReport, EngineEvent, QrStepOutcome, TaskProgressSnapshot};
@@ -43,6 +44,7 @@ pub struct TuiApp {
     // View 1 & 2: Transfers & Queue
     pub live_snapshots: HashMap<TransferId, TaskProgressSnapshot>,
     pub persisted_tasks: HashMap<TransferId, TransferTask>,
+    external_transfer_samples: HashMap<TransferId, (u64, Instant)>,
     pub transfers_selected: usize,
     pub queue_selected: usize,
 
@@ -106,6 +108,7 @@ impl TuiApp {
             show_transfer_detail: true,
             live_snapshots: HashMap::new(),
             persisted_tasks: HashMap::new(),
+            external_transfer_samples: HashMap::new(),
             transfers_selected: 0,
             queue_selected: 0,
             history: Vec::new(),
@@ -163,6 +166,7 @@ impl TuiApp {
         let ns = &self.active_namespace;
         self.live_snapshots.retain(|_, s| &s.namespace == ns);
         self.persisted_tasks.clear();
+        self.external_transfer_samples.clear();
         self.history.clear();
         self.dialogs.clear();
         self.dialogs_loading = loading_dialogs;
@@ -329,6 +333,86 @@ impl TuiApp {
         }
     }
 
+    /// Applies a persisted-task refresh using local receipt time for cross-process rate sampling.
+    fn apply_tasks_loaded_at(
+        &mut self,
+        namespace: Namespace,
+        tasks: Vec<TransferTask>,
+        now: Instant,
+    ) {
+        if namespace != self.active_namespace {
+            return;
+        }
+        self.pending_namespace_switch = false;
+
+        let mut sampled_rates = HashMap::new();
+        let mut next_samples = HashMap::new();
+        for task in &tasks {
+            if !task.state.is_active() {
+                continue;
+            }
+            let completed_bytes = task.bitmap.completed_bytes();
+            let mut sample = (completed_bytes, now);
+            if let Some(&(prev_bytes, prev_at)) = self.external_transfer_samples.get(&task.id) {
+                let delta_bytes = completed_bytes.saturating_sub(prev_bytes);
+                match now.checked_duration_since(prev_at) {
+                    Some(elapsed) if delta_bytes > 0 && !elapsed.is_zero() => {
+                        sampled_rates.insert(task.id, delta_bytes as f64 / elapsed.as_secs_f64());
+                    }
+                    _ if delta_bytes == 0 => sample = (prev_bytes, prev_at),
+                    _ => {}
+                }
+            }
+            next_samples.insert(task.id, sample);
+        }
+        self.external_transfer_samples = next_samples;
+
+        self.persisted_tasks = tasks.into_iter().map(|t| (t.id, t)).collect();
+        for task in self.persisted_tasks.values() {
+            if let Some(snap) = self.live_snapshots.get_mut(&task.id) {
+                let external_snapshot = snap.active_workers == 0 && snap.target_workers == 0;
+                if external_snapshot {
+                    snap.bytes_done = task.bitmap.completed_bytes();
+                    snap.total_bytes = task.bitmap.total_size();
+                }
+                if task.updated_at_ms >= snap.updated_at_ms || !task.state.is_active() {
+                    snap.state = task.state;
+                    snap.updated_at_ms = snap.updated_at_ms.max(task.updated_at_ms);
+                }
+                if external_snapshot && let Some(sample) = sampled_rates.get(&task.id) {
+                    snap.bytes_per_sec = if snap.bytes_per_sec == 0 {
+                        *sample as u64
+                    } else {
+                        (snap.bytes_per_sec as f64 * 0.65 + sample * 0.35) as u64
+                    };
+                    if snap.bytes_per_sec > 0 {
+                        let remaining = snap.total_bytes.saturating_sub(snap.bytes_done);
+                        snap.eta_seconds = Some(remaining / snap.bytes_per_sec.max(1));
+                    }
+                }
+            } else if task.state.is_active() {
+                self.live_snapshots.insert(
+                    task.id,
+                    TaskProgressSnapshot {
+                        task_id: task.id,
+                        namespace: task.namespace.clone(),
+                        kind: task.kind,
+                        state: task.state,
+                        bytes_done: task.bitmap.completed_bytes(),
+                        total_bytes: task.bitmap.total_size(),
+                        chunks_done: 0,
+                        total_chunks: 0,
+                        bytes_per_sec: 0,
+                        eta_seconds: None,
+                        active_workers: 0,
+                        target_workers: 0,
+                        updated_at_ms: task.updated_at_ms,
+                    },
+                );
+            }
+        }
+    }
+
     /// Applies an asynchronous [`WorkerUpdate`] to the UI state.
     pub fn apply_worker_update(&mut self, upd: WorkerUpdate) {
         if let WorkerUpdate::EngineEvent(ev) = upd {
@@ -348,37 +432,7 @@ impl TuiApp {
                 }
             }
             WorkerUpdate::TasksLoaded { namespace, tasks } => {
-                if namespace == self.active_namespace {
-                    self.pending_namespace_switch = false;
-                    self.persisted_tasks = tasks.into_iter().map(|t| (t.id, t)).collect();
-                    for task in self.persisted_tasks.values() {
-                        if let Some(snap) = self.live_snapshots.get_mut(&task.id) {
-                            if task.updated_at_ms >= snap.updated_at_ms || !task.state.is_active() {
-                                snap.state = task.state;
-                                snap.updated_at_ms = snap.updated_at_ms.max(task.updated_at_ms);
-                            }
-                        } else if task.state.is_active() {
-                            self.live_snapshots.insert(
-                                task.id,
-                                TaskProgressSnapshot {
-                                    task_id: task.id,
-                                    namespace: task.namespace.clone(),
-                                    kind: task.kind,
-                                    state: task.state,
-                                    bytes_done: task.bitmap.completed_bytes(),
-                                    total_bytes: task.bitmap.total_size(),
-                                    chunks_done: 0,
-                                    total_chunks: 0,
-                                    bytes_per_sec: 0,
-                                    eta_seconds: None,
-                                    active_workers: 0,
-                                    target_workers: 0,
-                                    updated_at_ms: task.updated_at_ms,
-                                },
-                            );
-                        }
-                    }
-                }
+                self.apply_tasks_loaded_at(namespace, tasks, Instant::now());
             }
             WorkerUpdate::HistoryLoaded { namespace, history } => {
                 if namespace == self.active_namespace {
@@ -761,6 +815,97 @@ mod tests {
         assert!(app.dialogs[1].loaded, "Channel 2001 must receive messages");
         assert_eq!(app.dialogs[1].messages.len(), 1);
         assert_eq!(app.dialogs[1].dialog.peer, user_peer_or_chan(true));
+    }
+
+    #[test]
+    fn external_transfer_rates_use_local_receipt_time_and_leave_engine_stats_untouched() {
+        use std::time::Duration;
+
+        use tdl_core::TransferKind;
+
+        let mut app = TuiApp::new(
+            TuiConfig::default(),
+            TuiTheme::from_mode(TuiColorMode::Mono),
+        );
+        let ns = Namespace::default();
+        let total = 40 * 1024 * 1024;
+        let ten_mib = 10 * 1024 * 1024;
+        let task_id = TransferId::new();
+        let mut first = TransferTask::new(ns.clone(), TransferKind::Download, total, 10_000);
+        first.id = task_id;
+        first.state = TransferState::Running;
+        first
+            .bitmap
+            .mark_range_done(0, ten_mib)
+            .expect("mark first");
+
+        let t0 = Instant::now();
+        app.apply_tasks_loaded_at(ns.clone(), vec![first.clone()], t0);
+        assert_eq!(app.live_snapshots[&task_id].bytes_per_sec, 0);
+
+        let mut second = first.clone();
+        second
+            .bitmap
+            .mark_range_done(ten_mib, ten_mib)
+            .expect("mark second");
+        assert_eq!(second.updated_at_ms, first.updated_at_ms);
+        app.apply_tasks_loaded_at(
+            ns.clone(),
+            vec![second.clone()],
+            t0 + Duration::from_secs(2),
+        );
+
+        let snap = &app.live_snapshots[&task_id];
+        let expected_bps = 5 * 1024 * 1024;
+        assert!(
+            snap.bytes_per_sec.abs_diff(expected_bps) <= 1024,
+            "bps={} expected≈{}",
+            snap.bytes_per_sec,
+            expected_bps
+        );
+        assert_eq!(snap.eta_seconds, Some(4));
+
+        let mut completed = second;
+        completed.state = TransferState::Completed;
+        app.apply_tasks_loaded_at(ns.clone(), vec![completed], t0 + Duration::from_secs(3));
+        assert!(!app.external_transfer_samples.contains_key(&task_id));
+
+        let engine_task_id = TransferId::new();
+        let mut engine_task = TransferTask::new(ns, TransferKind::Download, total, 20_000);
+        engine_task.id = engine_task_id;
+        engine_task.state = TransferState::Running;
+        engine_task
+            .bitmap
+            .mark_range_done(0, ten_mib)
+            .expect("mark engine task");
+        app.live_snapshots.insert(
+            engine_task_id,
+            TaskProgressSnapshot {
+                task_id: engine_task_id,
+                namespace: engine_task.namespace.clone(),
+                kind: engine_task.kind,
+                state: TransferState::Running,
+                bytes_done: 111,
+                total_bytes: total,
+                chunks_done: 7,
+                total_chunks: 40,
+                bytes_per_sec: 123_456,
+                eta_seconds: Some(9),
+                active_workers: 4,
+                target_workers: 4,
+                updated_at_ms: 99_999,
+            },
+        );
+        app.apply_tasks_loaded_at(
+            Namespace::default(),
+            vec![engine_task],
+            t0 + Duration::from_secs(4),
+        );
+        let engine_snap = &app.live_snapshots[&engine_task_id];
+        assert_eq!(engine_snap.bytes_done, 111);
+        assert_eq!(engine_snap.chunks_done, 7);
+        assert_eq!(engine_snap.bytes_per_sec, 123_456);
+        assert_eq!(engine_snap.eta_seconds, Some(9));
     }
 
     const fn user_peer_or_chan(is_chan: bool) -> PeerRefData {

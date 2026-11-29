@@ -88,7 +88,7 @@ fn write_synthetic_tdata(dir: &Path, passcode: &[u8], accounts: &[(u32, u64, i32
 }
 
 #[tokio::test]
-async fn auth_phone_code_migrate_2fa_srp_and_relogin_profile_overwrite() {
+async fn auth_phone_code_migrate_2fa_srp_and_relogin_guard() {
     let cluster = MockTelegramCluster::start().await;
     let secret_pwd = b"SuperSecret2FA!Pass";
     cluster
@@ -190,30 +190,26 @@ async fn auth_phone_code_migrate_2fa_srp_and_relogin_profile_overwrite() {
     assert_eq!(creds.user_id, Some(11_001));
     assert_eq!(creds.app_id, 2040);
 
-    // Re-login on same namespace with a DIFFERENT user overwrites user_id & profile cleanly!
-    cluster
-        .configure_auth(|cfg| {
-            cfg.phone_migrate_dc = None;
-            cfg.require_2fa = false;
-            cfg.user_id = 22_002;
-            cfg.username = Some("bob_new".to_string());
-            cfg.first_name = Some("Bob".to_string());
-            cfg.last_name = None;
-        })
-        .await;
-    let tok2 = engine
+    // Re-login attempts on the already-authenticated namespace are rejected before any RPC.
+    cluster.clear_audit_log().await;
+    let err = engine
         .login_code_start("+15550002222")
         .await
-        .expect("relogin code start");
-    let step2 = engine
-        .login_code_complete(&tok2, "54321")
+        .expect_err("relogin code start must be rejected");
+    assert!(matches!(err, EngineError::InvalidInput(_)));
+    assert!(err.to_string().contains("already signed in"));
+    let qr_err = engine
+        .login_qr_start(&[])
         .await
-        .expect("relogin code complete");
-    let LoginStepOutcome::Success(info2) = step2 else {
-        panic!("expected immediate Success");
-    };
-    assert_eq!(info2.user_id, 22_002);
-    assert_eq!(info2.username.as_deref(), Some("bob_new"));
+        .expect_err("QR relogin must be rejected");
+    assert!(matches!(qr_err, EngineError::InvalidInput(_)));
+    let audit = cluster.audit_log().await;
+    assert!(
+        !audit
+            .iter()
+            .any(|e| e.rpc_name == "auth.sendCode" || e.rpc_name == "auth.exportLoginToken"),
+        "guarded login attempts must not send login RPCs: {audit:?}"
+    );
 
     let ns_rec2 = engine
         .storage()
@@ -221,9 +217,8 @@ async fn auth_phone_code_migrate_2fa_srp_and_relogin_profile_overwrite() {
         .await
         .expect("get_namespace")
         .expect("namespace exists");
-    assert_eq!(ns_rec2.user_id, Some(22_002));
-    assert_eq!(ns_rec2.username.as_deref(), Some("bob_new"));
-    assert_eq!(ns_rec2.last_name, None);
+    assert_eq!(ns_rec2.user_id, Some(11_001));
+    assert_eq!(ns_rec2.username.as_deref(), Some("alice_old"));
 
     engine.shutdown().await.expect("shutdown");
     backend.shutdown().await;

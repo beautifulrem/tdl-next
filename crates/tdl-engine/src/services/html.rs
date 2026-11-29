@@ -79,9 +79,11 @@ pub fn parse_telegram_html(input: &str) -> Result<(String, Vec<MessageEntityData
         i += ch.len_utf8();
     }
 
-    // Close any unclosed tags at EOF deterministically
-    while let Some(frame) = stack.pop() {
-        finalize_frame(frame, utf16_len, &mut entities_with_seq);
+    if let Some(frame) = stack.last() {
+        return Err(EngineError::InvalidInput(format!(
+            "can't find end tag corresponding to start tag <{}>",
+            frame.tag_name
+        )));
     }
 
     entities_with_seq.sort_by_key(|(seq, e)| (e.offset, *seq));
@@ -175,16 +177,29 @@ fn process_tag(
             .unwrap_or("")
             .to_ascii_lowercase();
         if open_counts.get(&name).copied().unwrap_or(0) == 0 {
-            return Ok(());
+            return Err(EngineError::InvalidInput(format!(
+                "unexpected closing tag </{name}> without a matching start tag"
+            )));
         }
-        if let Some(pos) = stack.iter().rposition(|f| f.tag_name == name) {
-            while stack.len() > pos {
+        match stack.last() {
+            Some(frame) if frame.tag_name == name => {
                 if let Some(frame) = stack.pop() {
                     if let Some(count) = open_counts.get_mut(&frame.tag_name) {
                         *count = count.saturating_sub(1);
                     }
                     finalize_frame(frame, *utf16_len, entities);
                 }
+            }
+            Some(frame) => {
+                return Err(EngineError::InvalidInput(format!(
+                    "can't find end tag corresponding to start tag <{}>",
+                    frame.tag_name
+                )));
+            }
+            None => {
+                return Err(EngineError::InvalidInput(format!(
+                    "unexpected closing tag </{name}> without a matching start tag"
+                )));
             }
         }
         return Ok(());

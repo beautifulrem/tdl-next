@@ -674,3 +674,46 @@ async fn worker_exit_flushes_storage_without_managed_backend() {
         .await
         .expect("shutdown slow storage");
 }
+
+#[tokio::test]
+async fn worker_rejects_upload_and_forward_resume_without_mutating_task() {
+    let (_tmp, engine, storage) = setup_test_engine(None).await;
+    let cancel = CancelToken::new();
+    let mut worker = spawn_worker(
+        Arc::clone(&engine),
+        storage.clone(),
+        TuiConfig::default(),
+        cancel.clone(),
+    );
+
+    for kind in [TransferKind::Upload, TransferKind::Forward] {
+        let mut task = TransferTask::new(Namespace::default(), kind, 100, 1_700_000_010);
+        task.state = TransferState::Paused;
+        task.destination = Some(PathBuf::from("source.bin"));
+        storage.upsert_task(&task).await.expect("upsert task");
+        worker
+            .cmd_tx
+            .send(UiCommand::ResumeTask(task.id))
+            .await
+            .expect("send resume");
+
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(4);
+        let mut saw_rejection = false;
+        while !saw_rejection && tokio::time::Instant::now() < deadline {
+            if let Ok(Some(WorkerUpdate::StatusBanner { is_error, message })) =
+                tokio::time::timeout(Duration::from_millis(200), worker.update_rx.recv()).await
+            {
+                saw_rejection = is_error && message.contains("isn't supported");
+            }
+        }
+        assert!(
+            saw_rejection,
+            "missing unsupported-resume banner for {kind:?}"
+        );
+        let after = storage.get_task(task.id).await.expect("get").expect("task");
+        assert_eq!(after.state, TransferState::Paused);
+    }
+
+    cancel.cancel();
+    let _ = worker.join_handle.await;
+}

@@ -124,6 +124,22 @@ pub struct TdataImportOutcome {
     pub session: AuthSessionInfo,
 }
 
+async fn ensure_namespace_not_signed_in(engine: &EngineHandle) -> Result<(), EngineError> {
+    let ns = &engine.config().app.namespace;
+    let signed_in = engine
+        .storage()
+        .get_namespace(ns)
+        .await?
+        .and_then(|record| record.user_id)
+        .is_some();
+    if signed_in {
+        return Err(EngineError::InvalidInput(format!(
+            "namespace '{ns}' is already signed in; use `-n <other-namespace>` to add another account or `tdln logout` first"
+        )));
+    }
+    Ok(())
+}
+
 pub(crate) async fn login_code_start(
     engine: &EngineHandle,
     phone: &str,
@@ -134,6 +150,7 @@ pub(crate) async fn login_code_start(
             "phone number must not be empty".to_string(),
         ));
     }
+    ensure_namespace_not_signed_in(engine).await?;
     let api_hash = engine.config().app.app_profile.api_hash();
     Ok(engine
         .backend()
@@ -198,6 +215,7 @@ async fn execute_qr_step(
     engine: &EngineHandle,
     except_ids: &[i64],
 ) -> Result<QrStepOutcome, EngineError> {
+    ensure_namespace_not_signed_in(engine).await?;
     let api_hash = engine.config().app.app_profile.api_hash();
     let mut step = match engine
         .backend()

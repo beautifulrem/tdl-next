@@ -5,8 +5,10 @@ pub mod network;
 pub mod queue;
 pub mod transfers;
 
+use qrcode::QrCode;
 use ratatui::Frame;
 use ratatui::layout::{Constraint, Direction, Layout, Rect};
+use ratatui::style::{Color, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Borders, Clear, Paragraph};
 
@@ -308,7 +310,27 @@ fn render_auth_modal(frame: &mut Frame<'_>, app: &TuiApp, area: Rect) {
     let Some(ref modal_state) = app.auth_modal else {
         return;
     };
-    let modal = centered_rect(area, 76, 15);
+    let qr_rows = if let AuthModal::QrLogin { login_url, .. } = modal_state {
+        qr_render_lines(login_url)
+    } else {
+        Vec::new()
+    };
+    let qr_w = qr_rows.first().map_or(0, |row| display_width(row));
+    let qr_h = qr_rows.len();
+    let qr_fits = qr_w > 0
+        && usize::from(area.width.saturating_sub(6)) >= qr_w
+        && usize::from(area.height.saturating_sub(6)) >= qr_h;
+    let desired_w = if qr_fits {
+        u16::try_from(qr_w + 4).unwrap_or(u16::MAX).max(76)
+    } else {
+        76
+    };
+    let desired_h = if qr_fits {
+        u16::try_from(qr_h + 8).unwrap_or(u16::MAX).max(15)
+    } else {
+        15
+    };
+    let modal = centered_rect(area, desired_w, desired_h);
     frame.render_widget(Clear, modal);
     let inner_w = usize::from(modal.width.saturating_sub(2));
     let ns_tag = format!("[ns:{}]", app.active_namespace);
@@ -398,6 +420,13 @@ fn render_auth_modal(frame: &mut Frame<'_>, app: &TuiApp, area: Rect) {
                     truncate_to_width("URL: (pending)", inner_w),
                     app.theme.muted,
                 )));
+            } else if qr_fits {
+                lines.extend(qr_rows.into_iter().map(|row| {
+                    Line::from(Span::styled(
+                        row,
+                        Style::default().fg(Color::Black).bg(Color::White),
+                    ))
+                }));
             } else {
                 for (idx, chunk) in wrap_to_width(login_url, inner_w.saturating_sub(5).max(1))
                     .into_iter()
@@ -410,8 +439,12 @@ fn render_auth_modal(frame: &mut Frame<'_>, app: &TuiApp, area: Rect) {
                     )));
                 }
             }
+            let now = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |d| d.as_secs() as i64);
+            let remaining = i64::from(*expires_unix).saturating_sub(now).max(0);
             lines.push(Line::from(Span::styled(
-                truncate_to_width(&format!("Expires unix: {expires_unix}"), inner_w),
+                truncate_to_width(&format!("expires in {remaining}s"), inner_w),
                 app.theme.base,
             )));
             let action_hint = if login_url.is_empty() {
@@ -425,6 +458,23 @@ fn render_auth_modal(frame: &mut Frame<'_>, app: &TuiApp, area: Rect) {
             )));
             (format!("QR Login {ns_tag}"), lines)
         }
+        AuthModal::ConfirmLogout { namespace } => (
+            format!("Confirm Logout {ns_tag}"),
+            vec![
+                Line::from(Span::styled(
+                    truncate_to_width(&format!("Log out '{namespace}'?"), inner_w),
+                    app.theme.base,
+                )),
+                Line::from(Span::styled(
+                    truncate_to_width("This revokes the session on Telegram's servers.", inner_w),
+                    app.theme.base,
+                )),
+                Line::from(Span::styled(
+                    truncate_to_width("y: confirm  Esc/n: cancel", inner_w),
+                    app.theme.muted,
+                )),
+            ],
+        ),
         AuthModal::TdataImport {
             path,
             passcode,
@@ -530,6 +580,23 @@ fn render_auth_modal(frame: &mut Frame<'_>, app: &TuiApp, area: Rect) {
         .style(app.theme.modal_bg);
 
     frame.render_widget(Paragraph::new(body_lines).block(block), modal);
+}
+
+fn qr_render_lines(login_url: &str) -> Vec<String> {
+    if login_url.is_empty() {
+        return Vec::new();
+    }
+    let Ok(code) = QrCode::new(login_url.as_bytes()) else {
+        return Vec::new();
+    };
+    code.render::<qrcode::render::unicode::Dense1x2>()
+        .quiet_zone(true)
+        .dark_color(qrcode::render::unicode::Dense1x2::Dark)
+        .light_color(qrcode::render::unicode::Dense1x2::Light)
+        .build()
+        .lines()
+        .map(ToString::to_string)
+        .collect()
 }
 
 pub(crate) fn centered_rect(area: Rect, max_w: u16, max_h: u16) -> Rect {

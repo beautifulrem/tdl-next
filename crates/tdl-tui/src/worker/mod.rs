@@ -3,7 +3,7 @@ mod queries;
 mod rebind;
 
 use std::sync::Arc;
-use std::sync::atomic::AtomicBool;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use tdl_engine::{
     CancelToken, EngineEvent, EngineHandle, TdataAccountSelector, TdataImportOptions, inspect_tdata,
@@ -23,6 +23,16 @@ use rebind::build_engine_for_namespace;
 
 const CMD_CHANNEL_CAP: usize = 128;
 const UPDATE_CHANNEL_CAP: usize = 256;
+
+fn scopeguard(flag: Arc<AtomicBool>) -> impl Drop {
+    struct Guard(Arc<AtomicBool>);
+    impl Drop for Guard {
+        fn drop(&mut self) {
+            self.0.store(false, Ordering::Release);
+        }
+    }
+    Guard(flag)
+}
 
 /// Handle to the non-blocking background TUI worker.
 #[derive(Debug)]
@@ -92,6 +102,7 @@ async fn run_worker_loop(
     let mut event_rx = engine.subscribe();
     let mut bg_tasks: JoinSet<()> = JoinSet::new();
     let tasks_refresh_in_flight = Arc::new(AtomicBool::new(false));
+    let qr_poll_in_flight = Arc::new(AtomicBool::new(false));
 
     // Initial startup reconciliation + data load in background so first frame never blocks.
     {
@@ -199,6 +210,7 @@ async fn run_worker_loop(
                         });
                     }
                     UiCommand::SwitchNamespace(ns) => {
+                        engine.persist_resolved_peers().await;
                         let _ = storage.flush().await;
                         match build_engine_for_namespace(
                             engine.config(),
@@ -436,10 +448,10 @@ async fn run_worker_loop(
                         });
                     }
                     UiCommand::LoginQrStart => {
-                        spawn_qr_step(&mut bg_tasks, &engine, &storage, &active_ns, &update_tx, true);
+                        spawn_qr_step(&mut bg_tasks, &engine, &storage, &active_ns, &update_tx, true, &qr_poll_in_flight);
                     }
                     UiCommand::LoginQrStep => {
-                        spawn_qr_step(&mut bg_tasks, &engine, &storage, &active_ns, &update_tx, false);
+                        spawn_qr_step(&mut bg_tasks, &engine, &storage, &active_ns, &update_tx, false, &qr_poll_in_flight);
                     }
                     UiCommand::InspectTdata { path, passcode } => {
                         let tx = update_tx.clone();
@@ -504,6 +516,7 @@ async fn run_worker_loop(
                         };
                         match import_res {
                             Ok(out) => {
+                                engine.persist_resolved_peers().await;
                                 let _ = storage.flush().await;
                                 if let Ok((new_eng, new_backend)) = build_engine_for_namespace(
                                     engine.config(),
@@ -638,6 +651,7 @@ async fn quiesce_worker_tasks(
     engine: &EngineHandle,
     storage: &StorageHandle,
 ) {
+    engine.persist_resolved_peers().await;
     bg_tasks.shutdown().await;
     engine.cancel_all().await;
     let _ = storage.flush().await;
@@ -727,6 +741,7 @@ fn spawn_task_control(
     });
 }
 
+#[allow(clippy::too_many_arguments)]
 fn spawn_qr_step(
     bg_tasks: &mut JoinSet<()>,
     engine: &Arc<EngineHandle>,
@@ -734,12 +749,22 @@ fn spawn_qr_step(
     ns: &tdl_core::Namespace,
     update_tx: &mpsc::Sender<WorkerUpdate>,
     is_start: bool,
+    qr_poll_in_flight: &Arc<AtomicBool>,
 ) {
+    let poll_guard = if is_start {
+        None
+    } else {
+        match qr_poll_in_flight.compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire) {
+            Ok(_) => Some(Arc::clone(qr_poll_in_flight)),
+            Err(_) => return,
+        }
+    };
     let eng = Arc::clone(engine);
     let st = storage.clone();
     let ns = ns.clone();
     let tx = update_tx.clone();
     bg_tasks.spawn(async move {
+        let _poll_guard = poll_guard.map(scopeguard);
         let res = if is_start {
             eng.login_qr_start(&[]).await
         } else {

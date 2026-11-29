@@ -152,9 +152,29 @@ impl GrammersBackend {
         if items.len() > 1 {
             let mut multi = Vec::with_capacity(items.len());
             for item in items {
+                let media = if matches!(
+                    item.media,
+                    tl::enums::InputMedia::UploadedPhoto(_)
+                        | tl::enums::InputMedia::UploadedDocument(_)
+                ) {
+                    let uploaded = invoke_dc_with_timeout(
+                        &handle,
+                        home_dc,
+                        &tl::functions::messages::UploadMedia {
+                            business_connection_id: None,
+                            peer: peer.clone(),
+                            media: item.media.clone(),
+                        },
+                        self.config.reconnect_timeout,
+                    )
+                    .await?;
+                    input_media_from_uploaded_media(uploaded)?
+                } else {
+                    item.media
+                };
                 multi.push(tl::enums::InputSingleMedia::Media(
                     tl::types::InputSingleMedia {
-                        media: item.media,
+                        media,
                         random_id: next_random_i64()?,
                         message: item.caption,
                         entities: item.entities,
@@ -412,6 +432,55 @@ fn build_input_media(desc: &UploadedFileDescriptor) -> tl::enums::InputMedia {
             video_timestamp: None,
             ttl_seconds: None,
         })
+    }
+}
+
+fn input_media_from_uploaded_media(
+    media: tl::enums::MessageMedia,
+) -> Result<tl::enums::InputMedia, ProtocolError> {
+    match media {
+        tl::enums::MessageMedia::Photo(msg_media) => {
+            let Some(tl::enums::Photo::Photo(photo)) = msg_media.photo else {
+                return Err(ProtocolError::ProtocolViolation(
+                    "messages.uploadMedia returned no photo".to_string(),
+                ));
+            };
+            Ok(tl::enums::InputMedia::Photo(tl::types::InputMediaPhoto {
+                spoiler: false,
+                live_photo: false,
+                id: tl::enums::InputPhoto::Photo(tl::types::InputPhoto {
+                    id: photo.id,
+                    access_hash: photo.access_hash,
+                    file_reference: photo.file_reference,
+                }),
+                ttl_seconds: None,
+                video: None,
+            }))
+        }
+        tl::enums::MessageMedia::Document(msg_media) => {
+            let Some(tl::enums::Document::Document(document)) = msg_media.document else {
+                return Err(ProtocolError::ProtocolViolation(
+                    "messages.uploadMedia returned no document".to_string(),
+                ));
+            };
+            Ok(tl::enums::InputMedia::Document(
+                tl::types::InputMediaDocument {
+                    spoiler: false,
+                    id: tl::enums::InputDocument::Document(tl::types::InputDocument {
+                        id: document.id,
+                        access_hash: document.access_hash,
+                        file_reference: document.file_reference,
+                    }),
+                    video_cover: None,
+                    video_timestamp: None,
+                    ttl_seconds: None,
+                    query: None,
+                },
+            ))
+        }
+        _ => Err(ProtocolError::ProtocolViolation(
+            "messages.uploadMedia returned unsupported media".to_string(),
+        )),
     }
 }
 
