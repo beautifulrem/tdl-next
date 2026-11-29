@@ -228,7 +228,7 @@ pub async fn prompt_line_cancellable(
         }
         let (tx, rx) = tokio::sync::oneshot::channel::<Result<String, CliError>>();
         std::thread::Builder::new()
-            .name("tdl-prompt-line".to_string())
+            .name("tdln-prompt-line".to_string())
             .spawn(move || {
                 let res = (|| -> Result<String, CliError> {
                     let mut buf = String::new();
@@ -367,7 +367,7 @@ pub async fn prompt_password_cancellable(
         }
         let (tx, rx) = tokio::sync::oneshot::channel::<Result<Zeroizing<String>, CliError>>();
         std::thread::Builder::new()
-            .name("tdl-prompt-password".to_string())
+            .name("tdln-prompt-password".to_string())
             .spawn(move || {
                 let res = (|| -> Result<Zeroizing<String>, CliError> {
                     let mut buf = Zeroizing::new(String::new());
@@ -452,7 +452,7 @@ pub async fn select_tdata_account_cancellable(
 
         let (tx, rx) = tokio::sync::oneshot::channel::<Result<TdataAccountSelector, CliError>>();
         std::thread::Builder::new()
-            .name("tdl-prompt-tdata".to_string())
+            .name("tdln-prompt-tdata".to_string())
             .spawn(move || {
                 let res = (|| -> Result<TdataAccountSelector, CliError> {
                     let mut buf = String::new();

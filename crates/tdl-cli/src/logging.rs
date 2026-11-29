@@ -6,7 +6,7 @@ use tracing_subscriber::EnvFilter;
 ///
 /// In normal mode (`debug == false`), `tracing` output is suppressed on terminal streams
 /// so raw RPC names, `DEBUG`, and `TRACE` tokens never leak into normal CLI or progress output.
-/// When `debug == true` (via `--debug`, `--verbose`, or `TDL_DEBUG=1`), diagnostic logs are
+/// When `debug == true` (via `--debug`, `--verbose`, or `TDLN_DEBUG=1`), diagnostic logs are
 /// emitted to `stderr` at `debug` level without ANSI color codes when `no_color` is active.
 pub fn init_logging(debug: bool, no_color: bool) {
     if !debug {

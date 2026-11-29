@@ -6,6 +6,7 @@ use std::sync::atomic::AtomicI32;
 
 use tdl_core::{AppConfig, Namespace};
 use tdl_engine::{BackupOptions, CancelToken, RecoverOptions};
+use tdl_storage::has_encrypted_backup_magic;
 use zeroize::Zeroizing;
 
 use crate::cli::{BackupArgs, RecoverArgs};
@@ -86,8 +87,6 @@ pub async fn run_backup(
     shutdown_after_run(boot, &local_sig, res).await
 }
 
-const ENCRYPTED_BACKUP_MAGIC: &[u8; 8] = b"TDLBK1\0\0";
-
 fn is_encrypted_backup_file(path: &Path) -> bool {
     let Ok(meta) = std::fs::symlink_metadata(path) else {
         return false;
@@ -100,7 +99,7 @@ fn is_encrypted_backup_file(path: &Path) -> bool {
     };
     let mut prefix = [0u8; 8];
     file.read(&mut prefix)
-        .is_ok_and(|n| n == 8 && &prefix == ENCRYPTED_BACKUP_MAGIC)
+        .is_ok_and(|n| n == 8 && has_encrypted_backup_magic(&prefix))
 }
 
 pub async fn run_recover(

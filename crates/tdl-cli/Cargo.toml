@@ -16,7 +16,7 @@ tui = ["dep:tdl-tui"]
 serve = ["dep:tdl-serve"]
 
 [[bin]]
-name = "tdl"
+name = "tdln"
 path = "src/main.rs"
 
 [dependencies]

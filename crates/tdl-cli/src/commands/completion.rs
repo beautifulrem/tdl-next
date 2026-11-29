@@ -15,7 +15,7 @@ pub fn generate_completion_bytes(shell: CompletionShell) -> Vec<u8> {
         CompletionShell::Elvish => Shell::Elvish,
     };
     let mut buf = Vec::new();
-    clap_complete::generate(clap_shell, &mut cmd, "tdl", &mut buf);
+    clap_complete::generate(clap_shell, &mut cmd, "tdln", &mut buf);
     buf
 }
 

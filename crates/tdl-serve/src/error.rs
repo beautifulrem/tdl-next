@@ -19,10 +19,6 @@ pub enum ServeError {
     #[error("invalid serve configuration: {0}")]
     InvalidConfig(String),
 
-    /// Authentication setup or token resolution error (never embeds secret material).
-    #[error("serve authentication error: {0}")]
-    Auth(String),
-
     /// Underlying transfer engine error.
     #[error(transparent)]
     Engine(#[from] EngineError),

@@ -11,7 +11,7 @@ use crate::output::{
     write_stdout_line,
 };
 
-const DEPRECATION_NOTICE: &str = "Legacy Go `tdl` binary extensions are deprecated and unsigned binary execution is blocked in TDL Next for security (eliminating /tmp raw-session leaks and arbitrary code execution). Use native `tdl` commands (`--json`, `--jsonl`, `chat export`, `dl`, `up`, `forward`) or see `docs/compatibility.md` and `docs/migration.md`.";
+const DEPRECATION_NOTICE: &str = "Legacy Go `tdl` binary extensions are deprecated and unsigned binary execution is blocked in TDL Next for security (eliminating /tmp raw-session leaks and arbitrary code execution). Use native `tdln` commands (`--json`, `--jsonl`, `chat export`, `dl`, `up`, `forward`) or see `docs/migration.md`.";
 
 pub fn run(
     args: ExtensionArgs,
@@ -185,7 +185,9 @@ pub fn handle_external_subcommand(ext_args: &[OsString], app: &AppConfig) -> Cli
     let ext_root = app.data_dir.join("extensions");
     let has_legacy_dir = !cmd_name.contains(['/', '\\'])
         && !cmd_name.contains("..")
-        && (ext_root.join(format!("tdl-{cmd_name}")).exists() || ext_root.join(cmd_name).exists());
+        && (ext_root.join(format!("tdln-{cmd_name}")).exists()
+            || ext_root.join(format!("tdl-{cmd_name}")).exists()
+            || ext_root.join(cmd_name).exists());
 
     if has_legacy_dir {
         CliError::Usage(format!(
@@ -193,7 +195,7 @@ pub fn handle_external_subcommand(ext_args: &[OsString], app: &AppConfig) -> Cli
         ))
     } else {
         CliError::Usage(format!(
-            "unrecognized subcommand '{cmd_name}'. Run `tdl --help` for supported commands."
+            "unrecognized subcommand '{cmd_name}'. Run `tdln --help` for supported commands."
         ))
     }
 }
@@ -225,7 +227,11 @@ fn validate_extension_target_no_traversal(target: &str) -> Result<(), CliError> 
 }
 
 fn remove_legacy_extension_dir(ext_root: &Path, name: &str) -> Result<(), CliError> {
-    let candidates = [ext_root.join(format!("tdl-{name}")), ext_root.join(name)];
+    let candidates = [
+        ext_root.join(format!("tdln-{name}")),
+        ext_root.join(format!("tdl-{name}")),
+        ext_root.join(name),
+    ];
     let mut removed = false;
     for dir in candidates {
         if let Ok(meta) = fs::symlink_metadata(&dir) {

@@ -74,7 +74,7 @@ pub async fn run(
                 } else {
                     let confirmed = prompt_confirm_cancellable(
                         &format!(
-                            "Update tdl {} -> {}? [y/N]: ",
+                            "Update tdln {} -> {}? [y/N]: ",
                             check.current_version, check.latest_version
                         ),
                         false,

@@ -137,7 +137,7 @@ async fn run_event_loop(
     let (ev_tx, ev_rx) = tokio::sync::mpsc::channel::<std::io::Result<Event>>(128);
     let input_stop_thread = Arc::clone(&input_stop);
     let input_thread = std::thread::Builder::new()
-        .name("tdl-tui-input".to_string())
+        .name("tdln-tui-input".to_string())
         .spawn(move || {
             while !input_stop_thread.load(Ordering::Acquire) {
                 match crossterm::event::poll(Duration::from_millis(25)) {

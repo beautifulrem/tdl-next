@@ -32,20 +32,20 @@ fn clap_command_tree_passes_debug_assert() {
 
 #[test]
 fn go_command_and_flag_aliases_parse() {
-    let dl = parse_cli_from(["tdl", "dl", "-u", "https://t.me/c/2001/11", "--continue"])
+    let dl = parse_cli_from(["tdln", "dl", "-u", "https://t.me/c/2001/11", "--continue"])
         .expect("dl alias");
     assert!(matches!(dl.command, Commands::Download(_)));
 
-    let download =
-        parse_cli_from(["tdl", "download", "-f", "exp.json", "--restart"]).expect("download alias");
+    let download = parse_cli_from(["tdln", "download", "-f", "exp.json", "--restart"])
+        .expect("download alias");
     assert!(matches!(download.command, Commands::Download(_)));
 
-    let up =
-        parse_cli_from(["tdl", "up", "-p", "a.bin", "-c", "me", "--topic", "5"]).expect("up alias");
+    let up = parse_cli_from(["tdln", "up", "-p", "a.bin", "-c", "me", "--topic", "5"])
+        .expect("up alias");
     assert!(matches!(up.command, Commands::Upload(_)));
 
     let fwd = parse_cli_from([
-        "tdl",
+        "tdln",
         "fwd",
         "--from",
         "https://t.me/c/1/1",
@@ -55,45 +55,45 @@ fn go_command_and_flag_aliases_parse() {
     .expect("fwd alias");
     assert!(matches!(fwd.command, Commands::Forward(_)));
 
-    let upg = parse_cli_from(["tdl", "upgrade", "--dry-run"]).expect("upgrade alias");
+    let upg = parse_cli_from(["tdln", "upgrade", "--dry-run"]).expect("upgrade alias");
     assert!(matches!(upg.command, Commands::Update(_)));
 
-    let ext = parse_cli_from(["tdl", "ext", "ls"]).expect("ext alias");
+    let ext = parse_cli_from(["tdln", "ext", "ls"]).expect("ext alias");
     assert!(matches!(ext.command, Commands::Extension(_)));
 
-    let exts = parse_cli_from(["tdl", "extensions", "install", "--dry-run", "owner/repo"])
+    let exts = parse_cli_from(["tdln", "extensions", "install", "--dry-run", "owner/repo"])
         .expect("extensions alias");
     assert!(matches!(exts.command, Commands::Extension(_)));
 
-    let login_code = parse_cli_from(["tdl", "login", "--code"]).expect("login --code");
+    let login_code = parse_cli_from(["tdln", "login", "--code"]).expect("login --code");
     match login_code.command {
         Commands::Login(l) => assert!(l.code_alias),
         other => panic!("unexpected: {other:?}"),
     }
 
-    let login_qr = parse_cli_from(["tdl", "login", "-T", "QR"]).expect("login -T QR");
+    let login_qr = parse_cli_from(["tdln", "login", "-T", "QR"]).expect("login -T QR");
     match login_qr.command {
         Commands::Login(l) => assert_eq!(l.login_type, Some(LoginTypeArg::Qr)),
         other => panic!("unexpected: {other:?}"),
     }
 
-    let logout_top = parse_cli_from(["tdl", "-n", "work", "logout"]).expect("logout alias");
+    let logout_top = parse_cli_from(["tdln", "-n", "work", "logout"]).expect("logout alias");
     assert_eq!(logout_top.global.ns.as_deref(), Some("work"));
     assert!(matches!(logout_top.command, Commands::Logout(_)));
 }
 
 #[test]
 fn mutually_exclusive_and_missing_required_flags_fail() {
-    assert!(parse_cli_from(["tdl", "dl", "-u", "u", "--continue", "--restart"]).is_err());
-    assert!(parse_cli_from(["tdl", "dl", "-u", "u", "-i", "mp4", "-e", "jpg"]).is_err());
-    assert!(parse_cli_from(["tdl", "up"]).is_err());
-    assert!(parse_cli_from(["tdl", "up", "-p", "a.bin", "--to", "x"]).is_err());
-    assert!(parse_cli_from(["tdl", "up", "-p", "a.bin", "--topic", "5"]).is_err());
-    assert!(parse_cli_from(["tdl", "dl", "-u", "u", "--filter", "x"]).is_err());
-    assert!(parse_cli_from(["tdl", "chat", "ls", "--filter", "x"]).is_err());
-    assert!(parse_cli_from(["tdl", "chat", "export", "--filter", "x"]).is_err());
+    assert!(parse_cli_from(["tdln", "dl", "-u", "u", "--continue", "--restart"]).is_err());
+    assert!(parse_cli_from(["tdln", "dl", "-u", "u", "-i", "mp4", "-e", "jpg"]).is_err());
+    assert!(parse_cli_from(["tdln", "up"]).is_err());
+    assert!(parse_cli_from(["tdln", "up", "-p", "a.bin", "--to", "x"]).is_err());
+    assert!(parse_cli_from(["tdln", "up", "-p", "a.bin", "--topic", "5"]).is_err());
+    assert!(parse_cli_from(["tdln", "dl", "-u", "u", "--filter", "x"]).is_err());
+    assert!(parse_cli_from(["tdln", "chat", "ls", "--filter", "x"]).is_err());
+    assert!(parse_cli_from(["tdln", "chat", "export", "--filter", "x"]).is_err());
     let fwd_topic = parse_cli_from([
-        "tdl",
+        "tdln",
         "forward",
         "--from",
         "https://t.me/c/1/1",
@@ -110,32 +110,32 @@ fn mutually_exclusive_and_missing_required_flags_fail() {
         }
         other => panic!("unexpected command: {other:?}"),
     }
-    assert!(parse_cli_from(["tdl", "recover"]).is_err());
+    assert!(parse_cli_from(["tdln", "recover"]).is_err());
     assert!(Cli::command().find_subcommand("migrate").is_none());
-    let migrate_parsed = parse_cli_from(["tdl", "migrate"]).expect("external fallback");
+    let migrate_parsed = parse_cli_from(["tdln", "migrate"]).expect("external fallback");
     assert!(matches!(migrate_parsed.command, Commands::External(_)));
-    assert!(parse_cli_from(["tdl", "dl", "-u", "u", "--json", "--jsonl"]).is_err());
-    assert!(parse_cli_from(["tdl", "completion", "invalid_shell"]).is_err());
+    assert!(parse_cli_from(["tdln", "dl", "-u", "u", "--json", "--jsonl"]).is_err());
+    assert!(parse_cli_from(["tdln", "completion", "invalid_shell"]).is_err());
 }
 
 #[test]
 fn env_and_cli_precedence_with_api_profile_override() {
     let env_map: HashMap<&str, &str> = HashMap::from([
-        ("TDL_NS", "env_ns"),
-        ("TDL_STORAGE", "type=sqlite,path=/tmp/tdl.sqlite"),
-        ("TDL_PROXY", "socks5://u:p@127.0.0.1:1080"),
-        ("TDL_THREADS", "6"),
-        ("TDL_LIMIT", "4"),
-        ("TDL_POOL", "12"),
-        ("TDL_DELAY", "250ms"),
-        ("TDL_RECONNECT_TIMEOUT", "0"),
-        ("TDL_SIZE", "262144"),
-        ("TDL_TEMPLATE", "{{ .FileName }}"),
-        ("TDL_DEBUG", "1"),
-        ("TDL_DISABLE_PROGRESS_PS", "true"),
-        ("TDL_API_ID", "123456"),
-        ("TDL_API_HASH", "custom_hash_abc"),
-        ("TDL_MTPROTO_ENDPOINT", "127.0.0.1:19999"),
+        ("TDLN_NS", "env_ns"),
+        ("TDLN_STORAGE", "type=sqlite,path=/tmp/tdln.sqlite"),
+        ("TDLN_PROXY", "socks5://u:p@127.0.0.1:1080"),
+        ("TDLN_THREADS", "6"),
+        ("TDLN_LIMIT", "4"),
+        ("TDLN_POOL", "12"),
+        ("TDLN_DELAY", "250ms"),
+        ("TDLN_RECONNECT_TIMEOUT", "0"),
+        ("TDLN_SIZE", "262144"),
+        ("TDLN_TEMPLATE", "{{ .FileName }}"),
+        ("TDLN_DEBUG", "1"),
+        ("TDLN_DISABLE_PROGRESS_PS", "true"),
+        ("TDLN_API_ID", "123456"),
+        ("TDLN_API_HASH", "custom_hash_abc"),
+        ("TDLN_MTPROTO_ENDPOINT", "127.0.0.1:19999"),
     ]);
 
     let globals = GlobalArgs {
@@ -159,7 +159,7 @@ fn env_and_cli_precedence_with_api_profile_override() {
     assert!(app.debug);
     assert!(app.disable_progress_ps);
     assert_eq!(app.storage.kind, StorageKind::Sqlite);
-    assert_eq!(app.storage.path, Some(PathBuf::from("/tmp/tdl.sqlite")));
+    assert_eq!(app.storage.path, Some(PathBuf::from("/tmp/tdln.sqlite")));
     assert!(matches!(app.proxy, ProxyConfig::Socks5 { port: 1080, .. }));
     assert_eq!(
         app.app_profile,
@@ -307,13 +307,13 @@ fn deterministic_exit_code_mappings() {
 #[test]
 fn shell_completions_contain_expected_markers() {
     let bash = String::from_utf8(generate_completion_bytes(CompletionShell::Bash)).expect("utf8");
-    assert!(bash.contains("complete") && bash.contains("_tdl"));
+    assert!(bash.contains("complete") && bash.contains("_tdln"));
 
     let zsh = String::from_utf8(generate_completion_bytes(CompletionShell::Zsh)).expect("utf8");
     assert!(zsh.contains("#compdef") || zsh.contains("compdef"));
 
     let fish = String::from_utf8(generate_completion_bytes(CompletionShell::Fish)).expect("utf8");
-    assert!(fish.contains("complete -c tdl"));
+    assert!(fish.contains("complete -c tdln"));
 
     let ps =
         String::from_utf8(generate_completion_bytes(CompletionShell::Powershell)).expect("utf8");
@@ -321,29 +321,29 @@ fn shell_completions_contain_expected_markers() {
 
     let elvish =
         String::from_utf8(generate_completion_bytes(CompletionShell::Elvish)).expect("utf8");
-    assert!(elvish.contains("tdl"));
+    assert!(elvish.contains("tdln"));
 }
 
 #[test]
 fn debug_and_disable_progress_ps_flags_parse_with_boolish_values() {
-    let dbg_before = parse_cli_from(["tdl", "--debug", "version"]).expect("--debug version");
+    let dbg_before = parse_cli_from(["tdln", "--debug", "version"]).expect("--debug version");
     assert!(dbg_before.global.debug);
     assert!(matches!(dbg_before.command, Commands::Version));
 
-    let dbg_after = parse_cli_from(["tdl", "version", "--debug"]).expect("version --debug");
+    let dbg_after = parse_cli_from(["tdln", "version", "--debug"]).expect("version --debug");
     assert!(dbg_after.global.debug);
 
-    let ps_before = parse_cli_from(["tdl", "--disable-progress-ps", "version"])
+    let ps_before = parse_cli_from(["tdln", "--disable-progress-ps", "version"])
         .expect("--disable-progress-ps version");
     assert!(ps_before.global.disable_progress_ps);
     assert!(matches!(ps_before.command, Commands::Version));
 
-    let ps_after = parse_cli_from(["tdl", "version", "--disable-progress-ps"])
+    let ps_after = parse_cli_from(["tdln", "version", "--disable-progress-ps"])
         .expect("version --disable-progress-ps");
     assert!(ps_after.global.disable_progress_ps);
 
     // ArgAction::SetTrue takes no positional CLI argument
-    let no_pos = parse_cli_from(["tdl", "--debug", "doctor"]).expect("--debug doctor");
+    let no_pos = parse_cli_from(["tdln", "--debug", "doctor"]).expect("--debug doctor");
     assert!(no_pos.global.debug);
     assert!(matches!(no_pos.command, Commands::Doctor(_)));
 }
@@ -353,15 +353,15 @@ fn partial_or_malformed_api_id_and_hash_return_usage_error() {
     let globals = GlobalArgs::default();
 
     for bad_env in [
-        HashMap::from([("TDL_API_ID", "not_an_int")]),
-        HashMap::from([("TDL_API_ID", "12345")]),
-        HashMap::from([("TDL_API_ID", "12345"), ("TDL_API_HASH", "   ")]),
-        HashMap::from([("TDL_API_HASH", "custom_hash_only")]),
-        HashMap::from([("TDL_API_ID", "0"), ("TDL_API_HASH", "custom_hash")]),
-        HashMap::from([("TDL_API_ID", "-5"), ("TDL_API_HASH", "custom_hash")]),
+        HashMap::from([("TDLN_API_ID", "not_an_int")]),
+        HashMap::from([("TDLN_API_ID", "12345")]),
+        HashMap::from([("TDLN_API_ID", "12345"), ("TDLN_API_HASH", "   ")]),
+        HashMap::from([("TDLN_API_HASH", "custom_hash_only")]),
+        HashMap::from([("TDLN_API_ID", "0"), ("TDLN_API_HASH", "custom_hash")]),
+        HashMap::from([("TDLN_API_ID", "-5"), ("TDLN_API_HASH", "custom_hash")]),
     ] {
         let err = build_app_config_with(&globals, |k| bad_env.get(k).map(|s| (*s).to_string()))
-            .expect_err("partial or malformed TDL_API_ID/HASH must fail");
+            .expect_err("partial or malformed TDLN_API_ID/HASH must fail");
         assert_eq!(
             err.exit_code(None),
             CliExit::Usage,
@@ -369,7 +369,7 @@ fn partial_or_malformed_api_id_and_hash_return_usage_error() {
         );
     }
 
-    let blank_env = HashMap::from([("TDL_API_ID", "   "), ("TDL_API_HASH", "   ")]);
+    let blank_env = HashMap::from([("TDLN_API_ID", "   "), ("TDLN_API_HASH", "   ")]);
     let app = build_app_config_with(&globals, |k| blank_env.get(k).map(|s| (*s).to_string()))
         .expect("whitespace-only API env should fall back to builtin");
     assert!(matches!(app.app_profile, AppProfile::Builtin { .. }));
@@ -391,14 +391,14 @@ fn explicit_empty_or_whitespace_namespace_flag_returns_usage_error() {
         );
     }
 
-    let tdl_bin = env!("CARGO_BIN_EXE_tdl");
+    let tdl_bin = env!("CARGO_BIN_EXE_tdln");
     let tmp = tempfile::tempdir().expect("tempdir");
     for bad_ns in ["", "   "] {
         let out = Command::new(tdl_bin)
             .args(["-n", bad_ns, "account", "ls"])
             .env("HOME", tmp.path())
-            .env("TDL_DATA_DIR", tmp.path())
-            .env("TDL_DISABLE_KEYRING", "1")
+            .env("TDLN_DATA_DIR", tmp.path())
+            .env("TDLN_DISABLE_KEYRING", "1")
             .output()
             .expect("run tdl -n '' account ls");
         assert_eq!(
@@ -414,36 +414,40 @@ fn explicit_empty_or_whitespace_namespace_flag_returns_usage_error() {
 fn has_cli_no_color_flag_respects_double_dash_separator() {
     let to_os = |items: &[&str]| -> Vec<OsString> { items.iter().map(OsString::from).collect() };
     assert!(has_cli_no_color_flag(&to_os(&[
-        "tdl",
+        "tdln",
         "--no-color",
         "--help"
     ])));
     assert!(has_cli_no_color_flag(&to_os(&[
-        "tdl",
+        "tdln",
         "--help",
         "--no-color"
     ])));
-    assert!(!has_cli_no_color_flag(&to_os(&["tdl", "--", "--no-color"])));
-    assert!(!has_cli_no_color_flag(&to_os(&["tdl", "--help"])));
+    assert!(!has_cli_no_color_flag(&to_os(&[
+        "tdln",
+        "--",
+        "--no-color"
+    ])));
+    assert!(!has_cli_no_color_flag(&to_os(&["tdln", "--help"])));
 }
 
 #[test]
 fn binary_honors_boolish_envs_jsonl_single_line_and_api_id_validation() {
-    let tdl_bin = env!("CARGO_BIN_EXE_tdl");
+    let tdl_bin = env!("CARGO_BIN_EXE_tdln");
     let tmp = tempfile::tempdir().expect("tempdir");
 
     for (key, val) in [
-        ("TDL_DEBUG", "1"),
-        ("TDL_DEBUG", "0"),
-        ("TDL_DISABLE_PROGRESS_PS", "1"),
-        ("TDL_DISABLE_PROGRESS_PS", "0"),
+        ("TDLN_DEBUG", "1"),
+        ("TDLN_DEBUG", "0"),
+        ("TDLN_DISABLE_PROGRESS_PS", "1"),
+        ("TDLN_DISABLE_PROGRESS_PS", "0"),
     ] {
         let out = Command::new(tdl_bin)
             .arg("version")
             .env("HOME", tmp.path())
-            .env("TDL_DISABLE_KEYRING", "1")
-            .env_remove("TDL_DEBUG")
-            .env_remove("TDL_DISABLE_PROGRESS_PS")
+            .env("TDLN_DISABLE_KEYRING", "1")
+            .env_remove("TDLN_DEBUG")
+            .env_remove("TDLN_DISABLE_PROGRESS_PS")
             .env(key, val)
             .output()
             .expect("run tdl version with boolish env");
@@ -455,12 +459,12 @@ fn binary_honors_boolish_envs_jsonl_single_line_and_api_id_validation() {
         );
     }
 
-    for key in ["TDL_DEBUG", "TDL_DISABLE_PROGRESS_PS"] {
+    for key in ["TDLN_DEBUG", "TDLN_DISABLE_PROGRESS_PS"] {
         let bad = Command::new(tdl_bin)
             .arg("version")
             .env("HOME", tmp.path())
-            .env_remove("TDL_DEBUG")
-            .env_remove("TDL_DISABLE_PROGRESS_PS")
+            .env_remove("TDLN_DEBUG")
+            .env_remove("TDLN_DISABLE_PROGRESS_PS")
             .env(key, "not_a_bool")
             .output()
             .expect("run tdl version with invalid boolish env");
@@ -476,8 +480,8 @@ fn binary_honors_boolish_envs_jsonl_single_line_and_api_id_validation() {
         let out = Command::new(tdl_bin)
             .args(&args)
             .env("HOME", tmp.path())
-            .env("TDL_DATA_DIR", tmp.path())
-            .env("TDL_DISABLE_KEYRING", "1")
+            .env("TDLN_DATA_DIR", tmp.path())
+            .env("TDLN_DISABLE_KEYRING", "1")
             .output()
             .expect("run jsonl command");
         assert!(
@@ -498,19 +502,19 @@ fn binary_honors_boolish_envs_jsonl_single_line_and_api_id_validation() {
         assert!(parsed.is_object(), "expected JSON object in {parsed}");
     }
 
-    // Partial / malformed TDL_API_ID / TDL_API_HASH must exit 2
+    // Partial / malformed TDLN_API_ID / TDLN_API_HASH must exit 2
     for envs in [
-        vec![("TDL_API_ID", "not_an_int")],
-        vec![("TDL_API_ID", "12345")],
-        vec![("TDL_API_HASH", "custom_hash_only")],
+        vec![("TDLN_API_ID", "not_an_int")],
+        vec![("TDLN_API_ID", "12345")],
+        vec![("TDLN_API_HASH", "custom_hash_only")],
     ] {
         let mut cmd = Command::new(tdl_bin);
         cmd.args(["doctor", "--json"])
             .env("HOME", tmp.path())
-            .env("TDL_DATA_DIR", tmp.path())
-            .env("TDL_DISABLE_KEYRING", "1")
-            .env_remove("TDL_API_ID")
-            .env_remove("TDL_API_HASH");
+            .env("TDLN_DATA_DIR", tmp.path())
+            .env("TDLN_DISABLE_KEYRING", "1")
+            .env_remove("TDLN_API_ID")
+            .env_remove("TDLN_API_HASH");
         for (k, v) in &envs {
             cmd.env(k, v);
         }
@@ -529,14 +533,14 @@ fn binary_honors_boolish_envs_jsonl_single_line_and_api_id_validation() {
 #[test]
 fn negative_peer_ids_parse_without_swallowing_flags() {
     let up_chat =
-        parse_cli_from(["tdl", "up", "-p", "a.bin", "-c", "-1000000002001"]).expect("up -c");
+        parse_cli_from(["tdln", "up", "-p", "a.bin", "-c", "-1000000002001"]).expect("up -c");
     match up_chat.command {
         Commands::Upload(u) => assert_eq!(u.chat.as_deref(), Some("-1000000002001")),
         other => panic!("unexpected command: {other:?}"),
     }
 
     let fwd_to = parse_cli_from([
-        "tdl",
+        "tdln",
         "forward",
         "--from",
         "https://t.me/c/2001/11",
@@ -550,7 +554,7 @@ fn negative_peer_ids_parse_without_swallowing_flags() {
     }
 
     let chat_export =
-        parse_cli_from(["tdl", "chat", "export", "-c", "-1000000002001"]).expect("chat export -c");
+        parse_cli_from(["tdln", "chat", "export", "-c", "-1000000002001"]).expect("chat export -c");
     match chat_export.command {
         Commands::Chat(c) => match c.command {
             ChatCommands::Export(e) => assert_eq!(e.chat.as_deref(), Some("-1000000002001")),
@@ -560,7 +564,7 @@ fn negative_peer_ids_parse_without_swallowing_flags() {
     }
 
     let chat_users =
-        parse_cli_from(["tdl", "chat", "users", "-c", "-3001"]).expect("chat users -c");
+        parse_cli_from(["tdln", "chat", "users", "-c", "-3001"]).expect("chat users -c");
     match chat_users.command {
         Commands::Chat(c) => match c.command {
             ChatCommands::Users(u) => assert_eq!(u.chat.as_deref(), Some("-3001")),
@@ -572,7 +576,7 @@ fn negative_peer_ids_parse_without_swallowing_flags() {
     // `allow_negative_numbers = true` must NOT swallow subsequent long/short flags.
     assert!(
         parse_cli_from([
-            "tdl",
+            "tdln",
             "forward",
             "--from",
             "https://t.me/c/2001/11",
@@ -581,9 +585,9 @@ fn negative_peer_ids_parse_without_swallowing_flags() {
         ])
         .is_err()
     );
-    assert!(parse_cli_from(["tdl", "up", "-p", "a.bin", "-c", "--photo"]).is_err());
-    assert!(parse_cli_from(["tdl", "chat", "export", "-c", "--raw"]).is_err());
-    assert!(parse_cli_from(["tdl", "chat", "users", "-c", "--raw"]).is_err());
+    assert!(parse_cli_from(["tdln", "up", "-p", "a.bin", "-c", "--photo"]).is_err());
+    assert!(parse_cli_from(["tdln", "chat", "export", "-c", "--raw"]).is_err());
+    assert!(parse_cli_from(["tdln", "chat", "users", "-c", "--raw"]).is_err());
 }
 
 #[test]
@@ -596,23 +600,23 @@ fn legacy_storage_specs_and_removed_migrate_command_are_rejected() {
         "type=bolt,path=/tmp/legacy_bolt",
         "type=file,path=/tmp/legacy_file.json",
     ] {
-        let env_map: HashMap<&str, &str> = HashMap::from([("TDL_STORAGE", bad_spec)]);
+        let env_map: HashMap<&str, &str> = HashMap::from([("TDLN_STORAGE", bad_spec)]);
         let err = build_app_config_with(&globals, |k| env_map.get(k).map(|s| (*s).to_string()))
             .expect_err("legacy storage spec must fail");
         assert_eq!(
             err.exit_code(None),
             CliExit::Usage,
-            "expected CliExit::Usage for TDL_STORAGE={bad_spec}"
+            "expected CliExit::Usage for TDLN_STORAGE={bad_spec}"
         );
     }
 
-    let tdl_bin = env!("CARGO_BIN_EXE_tdl");
+    let tdl_bin = env!("CARGO_BIN_EXE_tdln");
     let tmp = tempfile::tempdir().expect("tempdir");
     let migrate_out = Command::new(tdl_bin)
         .arg("migrate")
         .env("HOME", tmp.path())
-        .env("TDL_DATA_DIR", tmp.path())
-        .env("TDL_DISABLE_KEYRING", "1")
+        .env("TDLN_DATA_DIR", tmp.path())
+        .env("TDLN_DISABLE_KEYRING", "1")
         .output()
         .expect("run tdl migrate");
     assert!(
@@ -626,19 +630,20 @@ fn optional_tui_and_serve_feature_gates_match_compiled_cli() {
     #[cfg(feature = "tui")]
     {
         assert!(Cli::command().find_subcommand("tui").is_some());
-        let parsed = parse_cli_from(["tdl", "tui"]).expect("tui subcommand enabled");
+        let parsed = parse_cli_from(["tdln", "tui"]).expect("tui subcommand enabled");
         assert!(matches!(parsed.command, Commands::Tui(_)));
     }
     #[cfg(not(feature = "tui"))]
     {
         assert!(Cli::command().find_subcommand("tui").is_none());
-        let parsed = parse_cli_from(["tdl", "tui"]).expect("external fallback without tui feature");
+        let parsed =
+            parse_cli_from(["tdln", "tui"]).expect("external fallback without tui feature");
         assert!(matches!(parsed.command, Commands::External(_)));
     }
 
     #[cfg(feature = "serve")]
     {
-        let parsed = parse_cli_from(["tdl", "dl", "-u", "u", "--serve", "--port", "9090"])
+        let parsed = parse_cli_from(["tdln", "dl", "-u", "u", "--serve", "--port", "9090"])
             .expect("dl --serve enabled");
         match parsed.command {
             Commands::Download(dl) => {
@@ -650,20 +655,20 @@ fn optional_tui_and_serve_feature_gates_match_compiled_cli() {
     }
     #[cfg(not(feature = "serve"))]
     {
-        assert!(parse_cli_from(["tdl", "dl", "-u", "u", "--serve"]).is_err());
-        assert!(parse_cli_from(["tdl", "dl", "-u", "u", "--port", "9090"]).is_err());
+        assert!(parse_cli_from(["tdln", "dl", "-u", "u", "--serve"]).is_err());
+        assert!(parse_cli_from(["tdln", "dl", "-u", "u", "--port", "9090"]).is_err());
     }
 }
 
 #[test]
 fn negative_topic_and_reply_flags_fail_with_usage_exit_code_2() {
     let bad_cases: [&[&str]; 6] = [
-        &["tdl", "up", "-p", "a.txt", "-c", "testchat", "--topic=-1"],
+        &["tdln", "up", "-p", "a.txt", "-c", "testchat", "--topic=-1"],
         &[
-            "tdl", "up", "-p", "a.txt", "-c", "testchat", "--topic", "-1",
+            "tdln", "up", "-p", "a.txt", "-c", "testchat", "--topic", "-1",
         ],
         &[
-            "tdl",
+            "tdln",
             "forward",
             "--from",
             "https://t.me/testchat/1",
@@ -672,7 +677,7 @@ fn negative_topic_and_reply_flags_fail_with_usage_exit_code_2() {
             "--topic=-1",
         ],
         &[
-            "tdl",
+            "tdln",
             "forward",
             "--from",
             "https://t.me/testchat/1",
@@ -682,7 +687,7 @@ fn negative_topic_and_reply_flags_fail_with_usage_exit_code_2() {
             "-1",
         ],
         &[
-            "tdl",
+            "tdln",
             "chat",
             "export",
             "-c",
@@ -692,7 +697,7 @@ fn negative_topic_and_reply_flags_fail_with_usage_exit_code_2() {
             "out.json",
         ],
         &[
-            "tdl",
+            "tdln",
             "chat",
             "export",
             "-c",
@@ -710,7 +715,7 @@ fn negative_topic_and_reply_flags_fail_with_usage_exit_code_2() {
     }
 
     // Binary invocation must exit with code 2 (Usage), never proceed to auth/engine (code 3).
-    let tdl_bin = env!("CARGO_BIN_EXE_tdl");
+    let tdl_bin = env!("CARGO_BIN_EXE_tdln");
     let tmp = tempfile::tempdir().expect("tempdir");
     for cli_args in [
         vec!["up", "-p", "a.txt", "-c", "testchat", "--topic=-1"],
@@ -744,8 +749,8 @@ fn negative_topic_and_reply_flags_fail_with_usage_exit_code_2() {
         let out = Command::new(tdl_bin)
             .args(&cli_args)
             .env("HOME", tmp.path())
-            .env("TDL_DATA_DIR", tmp.path())
-            .env("TDL_DISABLE_KEYRING", "1")
+            .env("TDLN_DATA_DIR", tmp.path())
+            .env("TDLN_DISABLE_KEYRING", "1")
             .output()
             .expect("run tdl with negative topic");
         assert_eq!(
@@ -758,10 +763,10 @@ fn negative_topic_and_reply_flags_fail_with_usage_exit_code_2() {
     }
 
     // --topic=0 remains accepted on CLI for Go-compat omission (still requires --chat on `up`).
-    assert!(parse_cli_from(["tdl", "up", "-p", "a.txt", "-c", "testchat", "--topic=0"]).is_ok());
+    assert!(parse_cli_from(["tdln", "up", "-p", "a.txt", "-c", "testchat", "--topic=0"]).is_ok());
     assert!(
         parse_cli_from([
-            "tdl",
+            "tdln",
             "forward",
             "--from",
             "https://t.me/testchat/1",
@@ -771,12 +776,12 @@ fn negative_topic_and_reply_flags_fail_with_usage_exit_code_2() {
         ])
         .is_ok()
     );
-    assert!(parse_cli_from(["tdl", "chat", "export", "-c", "testchat", "--topic=0"]).is_ok());
+    assert!(parse_cli_from(["tdln", "chat", "export", "-c", "testchat", "--topic=0"]).is_ok());
 }
 
 #[test]
 fn extension_subcommands_honor_json_and_jsonl_output_contracts() {
-    let tdl_bin = env!("CARGO_BIN_EXE_tdl");
+    let tdl_bin = env!("CARGO_BIN_EXE_tdln");
     let tmp = tempfile::tempdir().expect("tempdir");
 
     for (args, expected_code, expected_action) in [
@@ -796,8 +801,8 @@ fn extension_subcommands_honor_json_and_jsonl_output_contracts() {
         let out = Command::new(tdl_bin)
             .args(&args)
             .env("HOME", tmp.path())
-            .env("TDL_DATA_DIR", tmp.path())
-            .env("TDL_DISABLE_KEYRING", "1")
+            .env("TDLN_DATA_DIR", tmp.path())
+            .env("TDLN_DISABLE_KEYRING", "1")
             .output()
             .expect("run ext json");
         assert_eq!(
@@ -824,7 +829,7 @@ fn pool_help_and_update_skip_user_data_dir_sqlite_init() {
         "expected updated --pool help range in: {help_str}"
     );
 
-    let tdl_bin = env!("CARGO_BIN_EXE_tdl");
+    let tdl_bin = env!("CARGO_BIN_EXE_tdln");
     let tmp = tempfile::tempdir().expect("tempdir");
     let untouched_data_dir = tmp.path().join("untouched_state");
     let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind ephemeral");
@@ -834,10 +839,10 @@ fn pool_help_and_update_skip_user_data_dir_sqlite_init() {
     let _out = Command::new(tdl_bin)
         .args(["update", "--dry-run"])
         .env("HOME", tmp.path())
-        .env("TDL_DATA_DIR", &untouched_data_dir)
-        .env("TDL_DISABLE_KEYRING", "1")
+        .env("TDLN_DATA_DIR", &untouched_data_dir)
+        .env("TDLN_DISABLE_KEYRING", "1")
         .env(
-            "TDL_UPDATE_BASE_URL",
+            "TDLN_UPDATE_BASE_URL",
             format!("http://127.0.0.1:{closed_port}"),
         )
         .output()

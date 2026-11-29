@@ -6,7 +6,8 @@ use clap::{ArgAction, Args, Parser, Subcommand, ValueEnum, ValueHint};
 /// TDL Next — Telegram transfer toolkit (`beautifulrem/tdl-next`).
 #[derive(Debug, Parser)]
 #[command(
-    name = "tdl",
+    name = "tdln",
+    bin_name = "tdln",
     about = "Telegram transfer toolkit (TDL Next)",
     long_about = "TDL Next — pure-Rust Telegram downloader, uploader, forwarder, chat exporter, HTTP range server, and fullscreen TUI.",
     disable_version_flag = true,
@@ -23,111 +24,111 @@ pub struct Cli {
 
 #[derive(Debug, Clone, Default, Args)]
 pub struct GlobalArgs {
-    /// Account/storage namespace (env: TDL_NS)
+    /// Account/storage namespace (env: TDLN_NS)
     #[arg(
         short = 'n',
         long = "ns",
         global = true,
-        env = "TDL_NS",
+        env = "TDLN_NS",
         value_name = "NS"
     )]
     pub ns: Option<String>,
 
-    /// Storage backend spec, e.g. sqlite or type=sqlite,path=... (env: TDL_STORAGE)
+    /// Storage backend spec, e.g. sqlite or type=sqlite,path=... (env: TDLN_STORAGE)
     #[arg(
         long = "storage",
         global = true,
-        env = "TDL_STORAGE",
+        env = "TDLN_STORAGE",
         value_name = "SPEC"
     )]
     pub storage: Option<String>,
 
-    /// Proxy URL (socks5://, http://, https://) (env: TDL_PROXY)
+    /// Proxy URL (socks5://, http://, https://) (env: TDLN_PROXY)
     #[arg(
         long = "proxy",
         global = true,
-        env = "TDL_PROXY",
+        env = "TDLN_PROXY",
         value_name = "URL",
         value_hint = ValueHint::Url
     )]
     pub proxy: Option<String>,
 
-    /// NTP server host[:port] for clock offset sync (env: TDL_NTP)
+    /// NTP server host[:port] for clock offset sync (env: TDLN_NTP)
     #[arg(
         long = "ntp",
         global = true,
-        env = "TDL_NTP",
+        env = "TDLN_NTP",
         value_name = "HOST",
         value_hint = ValueHint::Hostname
     )]
     pub ntp: Option<String>,
 
-    /// Reconnect timeout duration, e.g. 5m, 30s, 0 (env: TDL_RECONNECT_TIMEOUT)
+    /// Reconnect timeout duration, e.g. 5m, 30s, 0 (env: TDLN_RECONNECT_TIMEOUT)
     #[arg(
         long = "reconnect-timeout",
         global = true,
-        env = "TDL_RECONNECT_TIMEOUT",
+        env = "TDLN_RECONNECT_TIMEOUT",
         value_name = "DURATION"
     )]
     pub reconnect_timeout: Option<String>,
 
-    /// Max transfer workers per item (1..=64) (env: TDL_THREADS)
+    /// Max transfer workers per item (1..=64) (env: TDLN_THREADS)
     #[arg(
         short = 't',
         long = "threads",
         global = true,
-        env = "TDL_THREADS",
+        env = "TDLN_THREADS",
         value_name = "N"
     )]
     pub threads: Option<usize>,
 
-    /// Max concurrent transfer tasks (1..=64) (env: TDL_LIMIT)
+    /// Max concurrent transfer tasks (1..=64) (env: TDLN_LIMIT)
     #[arg(
         short = 'l',
         long = "limit",
         global = true,
-        env = "TDL_LIMIT",
+        env = "TDLN_LIMIT",
         value_name = "N"
     )]
     pub limit: Option<usize>,
 
-    /// DC media connection pool size (1..=64) (env: TDL_POOL)
-    #[arg(long = "pool", global = true, env = "TDL_POOL", value_name = "N")]
+    /// DC media connection pool size (1..=64) (env: TDLN_POOL)
+    #[arg(long = "pool", global = true, env = "TDLN_POOL", value_name = "N")]
     pub pool: Option<usize>,
 
-    /// Delay between tasks, e.g. 500ms, 1s (env: TDL_DELAY)
+    /// Delay between tasks, e.g. 500ms, 1s (env: TDLN_DELAY)
     #[arg(
         long = "delay",
         global = true,
-        env = "TDL_DELAY",
+        env = "TDLN_DELAY",
         value_name = "DURATION"
     )]
     pub delay: Option<String>,
 
-    /// Download/upload chunk size in bytes (env: TDL_SIZE)
+    /// Download/upload chunk size in bytes (env: TDLN_SIZE)
     #[arg(
         short = 's',
         long = "size",
         global = true,
-        env = "TDL_SIZE",
+        env = "TDLN_SIZE",
         value_name = "BYTES"
     )]
     pub size: Option<i32>,
 
-    /// Output filename template (env: TDL_TEMPLATE)
+    /// Output filename template (env: TDLN_TEMPLATE)
     #[arg(
         long = "template",
         global = true,
-        env = "TDL_TEMPLATE",
+        env = "TDLN_TEMPLATE",
         value_name = "TEMPLATE"
     )]
     pub template: Option<String>,
 
-    /// Enable diagnostic debug logging and verbose progress details (env: TDL_DEBUG)
+    /// Enable diagnostic debug logging and verbose progress details (env: TDLN_DEBUG)
     #[arg(
         long = "debug",
         global = true,
-        env = "TDL_DEBUG",
+        env = "TDLN_DEBUG",
         action = ArgAction::SetTrue,
         value_parser = clap::builder::BoolishValueParser::new()
     )]
@@ -137,11 +138,11 @@ pub struct GlobalArgs {
     #[arg(long = "verbose", global = true, action = ArgAction::SetTrue)]
     pub verbose: bool,
 
-    /// Disable CPU/Memory/RSS process stats line in inline progress (env: TDL_DISABLE_PROGRESS_PS)
+    /// Disable CPU/Memory/RSS process stats line in inline progress (env: TDLN_DISABLE_PROGRESS_PS)
     #[arg(
         long = "disable-progress-ps",
         global = true,
-        env = "TDL_DISABLE_PROGRESS_PS",
+        env = "TDLN_DISABLE_PROGRESS_PS",
         action = ArgAction::SetTrue,
         value_parser = clap::builder::BoolishValueParser::new()
     )]
@@ -199,7 +200,7 @@ pub enum Commands {
     /// Create a zstd backup archive of all stored namespaces
     Backup(BackupArgs),
 
-    /// Restore namespaces from a .backup.tdl or .backup.tdl.enc archive
+    /// Restore namespaces from a .backup.tdln or .backup.tdln.enc archive
     Recover(RecoverArgs),
 
     /// Check for and apply verified updates from beautifulrem/tdl-next (alias: upgrade)
@@ -209,7 +210,7 @@ pub enum Commands {
     /// Legacy extensions (deprecated; unsigned execution and /tmp leaks are blocked)
     #[command(
         aliases = ["extensions", "ext"],
-        long_about = "Legacy Go tdl extensions are deprecated and unsigned binary execution is blocked in TDL Next for security.\nSee `docs/compatibility.md` and `docs/migration.md` for native CLI/JSON/TUI alternatives."
+        long_about = "Legacy Go tdl extensions are deprecated and unsigned binary execution is blocked in TDL Next for security.\nSee `docs/migration.md` for native `tdln` CLI/JSON/TUI alternatives."
     )]
     Extension(ExtensionArgs),
 
@@ -637,7 +638,7 @@ pub struct ChatExportArgs {
     #[arg(
         short = 'o',
         long = "output",
-        default_value = "tdl-export.json",
+        default_value = "tdln-export.json",
         value_name = "FILE",
         value_hint = ValueHint::FilePath
     )]
@@ -675,7 +676,7 @@ pub struct ChatUsersArgs {
     #[arg(
         short = 'o',
         long = "output",
-        default_value = "tdl-users.json",
+        default_value = "tdln-users.json",
         value_name = "FILE",
         value_hint = ValueHint::FilePath
     )]
@@ -688,7 +689,7 @@ pub struct ChatUsersArgs {
 
 #[derive(Debug, Args)]
 pub struct BackupArgs {
-    /// Destination backup file path (defaults to YYYY-MM-DD-HH_MM_SS.backup.tdl)
+    /// Destination backup file path (defaults to YYYY-MM-DD-HH_MM_SS.backup.tdln)
     #[arg(
         short = 'd',
         long = "dst",
@@ -697,7 +698,7 @@ pub struct BackupArgs {
     )]
     pub dst: Option<PathBuf>,
 
-    /// Encrypt backup archive using a passphrase (.backup.tdl.enc)
+    /// Encrypt backup archive using a passphrase (.backup.tdln.enc)
     #[arg(long = "passphrase", value_name = "PASSPHRASE")]
     pub passphrase: Option<String>,
 
@@ -708,7 +709,7 @@ pub struct BackupArgs {
 
 #[derive(Debug, Args)]
 pub struct RecoverArgs {
-    /// Backup archive file (.backup.tdl or .backup.tdl.enc)
+    /// Backup archive file (.backup.tdln or .backup.tdln.enc)
     #[arg(
         short = 'f',
         long = "file",

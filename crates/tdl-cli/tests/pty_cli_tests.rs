@@ -5,7 +5,7 @@
 fn pty_split_stdout_json_stderr_inline_and_no_color_and_sigint_restore() {
     use std::process::Command;
 
-    let tdl_bin = env!("CARGO_BIN_EXE_tdl");
+    let tdl_bin = env!("CARGO_BIN_EXE_tdln");
     let script = r#"
 import fcntl
 import os
@@ -115,7 +115,7 @@ def check_termios_after_sigint_on_login_password():
     env = os.environ.copy()
     with tempfile.TemporaryDirectory() as home:
         env["HOME"] = home
-        env["TDL_DISABLE_KEYRING"] = "1"
+        env["TDLN_DISABLE_KEYRING"] = "1"
         proc = subprocess.Popen(
             [TDL, "tui"],
             stdin=slave_fd,
@@ -220,7 +220,7 @@ async fn split_stream_narrow_stderr_pty_clamps_width_and_rows() {
     std::fs::create_dir_all(&data_dir).expect("create state dir");
     std::fs::create_dir_all(&out_dir).expect("create out dir");
 
-    let tdl_bin = env!("CARGO_BIN_EXE_tdl");
+    let tdl_bin = env!("CARGO_BIN_EXE_tdln");
     let endpoint = cluster.dc1_primary.addr.to_string();
     let dc_pem = cluster.dc_public_key_pem();
     let cdn_pem = cluster.cdn_public_key_pem();
@@ -232,11 +232,11 @@ async fn split_stream_narrow_stderr_pty_clamps_width_and_rows() {
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .env("HOME", tmp.path())
-        .env("TDL_DATA_DIR", &data_dir)
-        .env("TDL_DISABLE_KEYRING", "1")
-        .env("TDL_MTPROTO_ENDPOINT", &endpoint)
-        .env("TDL_TEST_DC_PUBKEY", dc_pem)
-        .env("TDL_TEST_CDN_PUBKEY", cdn_pem)
+        .env("TDLN_DATA_DIR", &data_dir)
+        .env("TDLN_DISABLE_KEYRING", "1")
+        .env("TDLN_MTPROTO_ENDPOINT", &endpoint)
+        .env("TDLN_TEST_DC_PUBKEY", dc_pem)
+        .env("TDLN_TEST_CDN_PUBKEY", cdn_pem)
         .spawn()
         .expect("spawn tdl login");
     if let Some(mut stdin) = login.stdin.take() {
@@ -287,13 +287,13 @@ master_fd, slave_fd = pty.openpty()
 fcntl.ioctl(slave_fd, termios.TIOCSWINSZ, struct.pack("HHHH", 12, 30, 0, 0))
 
 env = os.environ.copy()
-env["TDL_DATA_DIR"] = DATA_DIR
-env["TDL_DISABLE_KEYRING"] = "1"
-env["TDL_MTPROTO_ENDPOINT"] = ENDPOINT
-env["TDL_TEST_DC_PUBKEY"] = DC_PEM
-env["TDL_TEST_CDN_PUBKEY"] = CDN_PEM
-env["TDL_LIMIT"] = "8"
-env["TDL_SIZE"] = "131072"
+env["TDLN_DATA_DIR"] = DATA_DIR
+env["TDLN_DISABLE_KEYRING"] = "1"
+env["TDLN_MTPROTO_ENDPOINT"] = ENDPOINT
+env["TDLN_TEST_DC_PUBKEY"] = DC_PEM
+env["TDLN_TEST_CDN_PUBKEY"] = CDN_PEM
+env["TDLN_LIMIT"] = "8"
+env["TDLN_SIZE"] = "131072"
 env["TERM"] = "xterm-256color"
 
 cmd = [TDL, "dl", "-d", OUT_DIR, "--template", "{{ .FileName }}", "--json"]
@@ -382,7 +382,7 @@ async fn blackhole_endpoint_sigint_and_sigterm_exit_promptly() {
     std::fs::create_dir_all(&data_dir).expect("create state dir");
     std::fs::create_dir_all(&out_dir).expect("create out dir");
 
-    let tdl_bin = env!("CARGO_BIN_EXE_tdl");
+    let tdl_bin = env!("CARGO_BIN_EXE_tdln");
     let endpoint = cluster.dc1_primary.addr.to_string();
     let dc_pem = cluster.dc_public_key_pem();
     let cdn_pem = cluster.cdn_public_key_pem();
@@ -393,11 +393,11 @@ async fn blackhole_endpoint_sigint_and_sigterm_exit_promptly() {
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .env("HOME", tmp.path())
-        .env("TDL_DATA_DIR", &data_dir)
-        .env("TDL_DISABLE_KEYRING", "1")
-        .env("TDL_MTPROTO_ENDPOINT", &endpoint)
-        .env("TDL_TEST_DC_PUBKEY", dc_pem)
-        .env("TDL_TEST_CDN_PUBKEY", cdn_pem)
+        .env("TDLN_DATA_DIR", &data_dir)
+        .env("TDLN_DISABLE_KEYRING", "1")
+        .env("TDLN_MTPROTO_ENDPOINT", &endpoint)
+        .env("TDLN_TEST_DC_PUBKEY", dc_pem)
+        .env("TDLN_TEST_CDN_PUBKEY", cdn_pem)
         .spawn()
         .expect("spawn tdl login");
     if let Some(mut stdin) = login.stdin.take() {
@@ -462,10 +462,10 @@ def run_probe(cmd, sig, expected_rc):
     try:
         env = os.environ.copy()
         env["HOME"] = HOME
-        env["TDL_DATA_DIR"] = DATA_DIR
-        env["TDL_DISABLE_KEYRING"] = "1"
-        env["TDL_MTPROTO_ENDPOINT"] = f"127.0.0.1:{bh_port}"
-        env["TDL_RECONNECT_TIMEOUT"] = "30s"
+        env["TDLN_DATA_DIR"] = DATA_DIR
+        env["TDLN_DISABLE_KEYRING"] = "1"
+        env["TDLN_MTPROTO_ENDPOINT"] = f"127.0.0.1:{bh_port}"
+        env["TDLN_RECONNECT_TIMEOUT"] = "30s"
 
         proc = subprocess.Popen(
             cmd,
@@ -541,7 +541,7 @@ run_probe(
 fn nontty_open_pipe_sigterm_and_sigint_exit_promptly_and_eof_exits_usage() {
     use std::process::Command;
 
-    let tdl_bin = env!("CARGO_BIN_EXE_tdl");
+    let tdl_bin = env!("CARGO_BIN_EXE_tdln");
     let py_script = r#"
 import os
 import select
@@ -556,8 +556,8 @@ TDL = sys.argv[1]
 with tempfile.TemporaryDirectory() as home:
     env = os.environ.copy()
     env["HOME"] = home
-    env["TDL_DATA_DIR"] = home
-    env["TDL_DISABLE_KEYRING"] = "1"
+    env["TDLN_DATA_DIR"] = home
+    env["TDLN_DISABLE_KEYRING"] = "1"
     env["NO_COLOR"] = "1"
 
     def wait_prompt(proc, timeout=3.0):
@@ -710,7 +710,7 @@ async fn dl_partial_failure_json_jsonl_text_and_total_failure_exit_codes() {
     let out_total_dir = tmp.path().join("dl_total");
     std::fs::create_dir_all(&data_dir).expect("mkdir state");
 
-    let tdl_bin = env!("CARGO_BIN_EXE_tdl");
+    let tdl_bin = env!("CARGO_BIN_EXE_tdln");
     let endpoint = cluster.dc1_primary.addr.to_string();
     let dc_pem = cluster.dc_public_key_pem();
     let cdn_pem = cluster.cdn_public_key_pem();
@@ -721,11 +721,11 @@ async fn dl_partial_failure_json_jsonl_text_and_total_failure_exit_codes() {
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .env("HOME", tmp.path())
-        .env("TDL_DATA_DIR", &data_dir)
-        .env("TDL_DISABLE_KEYRING", "1")
-        .env("TDL_MTPROTO_ENDPOINT", &endpoint)
-        .env("TDL_TEST_DC_PUBKEY", dc_pem)
-        .env("TDL_TEST_CDN_PUBKEY", cdn_pem)
+        .env("TDLN_DATA_DIR", &data_dir)
+        .env("TDLN_DISABLE_KEYRING", "1")
+        .env("TDLN_MTPROTO_ENDPOINT", &endpoint)
+        .env("TDLN_TEST_DC_PUBKEY", dc_pem)
+        .env("TDLN_TEST_CDN_PUBKEY", cdn_pem)
         .spawn()
         .expect("spawn tdl login");
     if let Some(mut stdin) = login.stdin.take() {
@@ -741,11 +741,11 @@ async fn dl_partial_failure_json_jsonl_text_and_total_failure_exit_codes() {
             .args(extra_args)
             .stdin(Stdio::null())
             .env("HOME", tmp.path())
-            .env("TDL_DATA_DIR", &data_dir)
-            .env("TDL_DISABLE_KEYRING", "1")
-            .env("TDL_MTPROTO_ENDPOINT", &endpoint)
-            .env("TDL_TEST_DC_PUBKEY", dc_pem)
-            .env("TDL_TEST_CDN_PUBKEY", cdn_pem)
+            .env("TDLN_DATA_DIR", &data_dir)
+            .env("TDLN_DISABLE_KEYRING", "1")
+            .env("TDLN_MTPROTO_ENDPOINT", &endpoint)
+            .env("TDLN_TEST_DC_PUBKEY", dc_pem)
+            .env("TDLN_TEST_CDN_PUBKEY", cdn_pem)
             .env("NO_COLOR", "1")
             .output()
             .expect("run tdl dl")
@@ -851,7 +851,7 @@ async fn dl_partial_failure_json_jsonl_text_and_total_failure_exit_codes() {
 fn pty_recover_encrypted_backup_prompts_interactively_without_passphrase_flag() {
     use std::process::Command;
 
-    let tdl_bin = env!("CARGO_BIN_EXE_tdl");
+    let tdl_bin = env!("CARGO_BIN_EXE_tdln");
     let py_script = r#"
 import os
 import pty
@@ -869,15 +869,15 @@ TDL = sys.argv[1]
 with tempfile.TemporaryDirectory() as root:
     src_data = os.path.join(root, "src_data")
     dst_data = os.path.join(root, "dst_data")
-    enc_file = os.path.join(root, "vault.backup.tdl.enc")
+    enc_file = os.path.join(root, "vault.backup.tdln.enc")
     env = os.environ.copy()
     env["HOME"] = root
-    env["TDL_DISABLE_KEYRING"] = "1"
+    env["TDLN_DISABLE_KEYRING"] = "1"
     env["NO_COLOR"] = "1"
 
     # Create an encrypted backup non-interactively
     env_src = env.copy()
-    env_src["TDL_DATA_DIR"] = src_data
+    env_src["TDLN_DATA_DIR"] = src_data
     res_bk = subprocess.run(
         [TDL, "backup", "-d", enc_file, "--passphrase", "s3cr3t-pass"],
         capture_output=True,
@@ -890,7 +890,7 @@ with tempfile.TemporaryDirectory() as root:
     master_fd, slave_fd = pty.openpty()
     fcntl.ioctl(slave_fd, termios.TIOCSWINSZ, struct.pack("HHHH", 24, 100, 0, 0))
     env_dst = env.copy()
-    env_dst["TDL_DATA_DIR"] = dst_data
+    env_dst["TDLN_DATA_DIR"] = dst_data
 
     proc = subprocess.Popen(
         [TDL, "recover", "-f", enc_file, "--json"],

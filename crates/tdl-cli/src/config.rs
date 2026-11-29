@@ -26,7 +26,7 @@ pub enum BootstrapMode {
     RequireAuth,
 }
 
-/// Builds a validated [`AppConfig`] with precedence: `CLI > TDL_* env > defaults`.
+/// Builds a validated [`AppConfig`] with precedence: `CLI > TDLN_* env > defaults`.
 pub fn build_app_config(globals: &GlobalArgs) -> Result<AppConfig, CliError> {
     build_app_config_with(globals, |k| std::env::var(k).ok())
 }
@@ -39,8 +39,8 @@ where
     let mut app = AppConfig::default();
     app.apply_env_with(&get_env)?;
 
-    let api_id_env = get_env("TDL_API_ID");
-    let api_hash_env = get_env("TDL_API_HASH");
+    let api_id_env = get_env("TDLN_API_ID");
+    let api_hash_env = get_env("TDLN_API_HASH");
     let id_trimmed = api_id_env.as_deref().map(str::trim).unwrap_or("");
     let hash_trimmed = api_hash_env.as_deref().map(str::trim).unwrap_or("");
 
@@ -49,12 +49,12 @@ where
         (true, false) => {
             let _ = parse_positive_api_id(id_trimmed)?;
             return Err(CliError::Usage(
-                "TDL_API_HASH must be set and non-empty when TDL_API_ID is set".to_string(),
+                "TDLN_API_HASH must be set and non-empty when TDLN_API_ID is set".to_string(),
             ));
         }
         (false, true) => {
             return Err(CliError::Usage(
-                "TDL_API_ID must be set and non-empty when TDL_API_HASH is set".to_string(),
+                "TDLN_API_ID must be set and non-empty when TDLN_API_HASH is set".to_string(),
             ));
         }
         (true, true) => {
@@ -127,10 +127,10 @@ where
 fn parse_positive_api_id(raw: &str) -> Result<i32, CliError> {
     let api_id: i32 = raw
         .parse()
-        .map_err(|e| CliError::Usage(format!("invalid TDL_API_ID '{raw}': {e}")))?;
+        .map_err(|e| CliError::Usage(format!("invalid TDLN_API_ID '{raw}': {e}")))?;
     if api_id <= 0 {
         return Err(CliError::Usage(format!(
-            "invalid TDL_API_ID '{raw}': must be > 0"
+            "invalid TDLN_API_ID '{raw}': must be > 0"
         )));
     }
     Ok(api_id)
@@ -147,7 +147,7 @@ struct EphemeralStateDir {
 impl EphemeralStateDir {
     fn create() -> Result<Self, CliError> {
         let dir = std::env::temp_dir().join(format!(
-            "tdl-ephemeral-{}-{}",
+            "tdln-ephemeral-{}-{}",
             std::process::id(),
             tdl_core::TransferId::new()
         ));
@@ -200,7 +200,7 @@ impl BootstrappedEngine {
 }
 
 /// Opens a lightweight ephemeral [`BootstrappedEngine`] without touching `app.data_dir`,
-/// OS keychain, stored sessions, or `tdl.transfer.lock` (ideal for `update`).
+/// OS keychain, stored sessions, or `tdln.transfer.lock` (ideal for `update`).
 pub async fn bootstrap_ephemeral_engine_cancellable(
     app: AppConfig,
     cancel: &CancelToken,
@@ -346,7 +346,7 @@ pub async fn bootstrap_engine_with_reconcile(
             if mode == BootstrapMode::RequireAuth {
                 let _ = storage.shutdown().await;
                 return Err(CliError::Engine(EngineError::AuthError(format!(
-                    "not logged in for namespace '{}'; run `tdl login` first",
+                    "not logged in for namespace '{}'; run `tdln login` first",
                     app_for_engine.namespace
                 ))));
             }

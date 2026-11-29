@@ -10,7 +10,7 @@ use tdl_storage::StorageError;
 use tdl_tui::{TuiError, TuiExit};
 use thiserror::Error;
 
-/// Deterministic process exit codes for `tdl` (`F26`).
+/// Deterministic process exit codes for `tdln` (`F26`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[repr(u8)]
 pub enum CliExit {
@@ -126,7 +126,6 @@ impl CliError {
             Self::Serve(err) => match err {
                 ServeError::Engine(e) => engine_error_exit(e, interrupted_signal),
                 ServeError::InvalidConfig(_) => CliExit::Usage,
-                ServeError::Auth(_) => CliExit::Auth,
                 ServeError::Storage(_) => CliExit::Storage,
                 ServeError::Bind { .. } | ServeError::Io(_) | ServeError::Http(_) => {
                     CliExit::Network

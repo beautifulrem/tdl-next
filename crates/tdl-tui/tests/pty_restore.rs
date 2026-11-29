@@ -189,7 +189,7 @@ def spawn_pty(mode: str, cols: int = 80, rows: int = 24, extra_env=None):
     set_winsize(slave_fd, rows, cols)
     os.set_blocking(master_fd, False)
     env = os.environ.copy()
-    env["TDL_TUI_PTY_CHILD"] = mode
+    env["TDLN_TUI_PTY_CHILD"] = mode
     env.setdefault("TERM", "xterm-256color")
     if extra_env:
         env.update(extra_env)
@@ -295,7 +295,7 @@ assert not has_sgr_color(raw), f"NO_COLOR emitted SGR color codes: {raw!r}"
 
 # 7. Non-TTY stdin/stdout -> clean NotATty non-zero exit with zero ANSI escapes
 env = os.environ.copy()
-env["TDL_TUI_PTY_CHILD"] = "non_tty"
+env["TDLN_TUI_PTY_CHILD"] = "non_tty"
 res = subprocess.run([EXE], input=b"", capture_output=True, env=env, timeout=10)
 assert res.returncode != 0, f"non_tty must fail, got {res.returncode}"
 assert b"\x1b[" not in res.stdout and b"\x1b[" not in res.stderr, "non_tty leaked ANSI escapes"
@@ -322,7 +322,7 @@ print("pty_restore: all 7 PTY and terminal-restore checks passed")
 }
 
 fn main() -> ExitCode {
-    if let Ok(mode) = std::env::var("TDL_TUI_PTY_CHILD") {
+    if let Ok(mode) = std::env::var("TDLN_TUI_PTY_CHILD") {
         return run_child(&mode);
     }
     #[cfg(unix)]
