@@ -1,19 +1,19 @@
 <div align="center">
-  <img src="https://raw.githubusercontent.com/beautifulrem/tdl-next/main/docs/assets/img/logo.png" width="128" alt="tdl-next logo: a crab in a hard hat riding a paper plane">
+  <img src="https://raw.githubusercontent.com/beautifulrem/tdl-next/main/docs/assets/img/logo.png" width="128" alt="tdl-next logo">
   <h1>tdl-next</h1>
-  <p>A fast, resumable Telegram downloader, uploader and exporter, written in Rust.</p>
+  <p>Fast, resumable Telegram media transfers, chat exports, and streaming in Rust.</p>
 </div>
 
-This package installs the `tdl` command (also available as `tdl-next`). It downloads media from Telegram links or exported chats, uploads files and albums, forwards messages and exports chat history, with resumable transfers over multiple connections.
+Installs the **`tdln`** CLI (also exposed as `tdl-next`), coexisting cleanly alongside legacy Go `tdl` with isolated storage (`~/.tdl-next`) and `TDLN_*` environment variables.
 
 ## Install
 
 ```sh
 npm install -g tdl-next
-tdl version
+tdln version
 ```
 
-Or run it without installing:
+Or run without installing globally:
 
 ```sh
 npx tdl-next doctor
@@ -21,35 +21,32 @@ pnpm dlx tdl-next version
 bunx tdl-next tui
 ```
 
-npm installs only the prebuilt binary for your platform, through one of these optional dependencies. Nothing is compiled and no install scripts run.
+npm downloads only the prebuilt native binary matching your platform via `optionalDependencies` — no compiler or postinstall network script is required:
 
 | Platform | Package |
 |---|---|
-| macOS, Apple Silicon | `tdl-next-darwin-arm64` |
-| macOS, Intel | `tdl-next-darwin-x64` |
-| Linux x64 (glibc) | `tdl-next-linux-x64-gnu` |
-| Linux arm64 (glibc) | `tdl-next-linux-arm64-gnu` |
+| macOS (Apple Silicon) | `tdl-next-darwin-arm64` |
+| macOS (Intel) | `tdl-next-darwin-x64` |
+| Linux x64 (glibc >= 2.28) | `tdl-next-linux-x64-gnu` |
+| Linux arm64 (glibc >= 2.28) | `tdl-next-linux-arm64-gnu` |
 | Windows x64 | `tdl-next-windows-x64` |
 
-The `latest` tag always points to a stable release. Release candidates are published under `next`:
-
-```sh
-npm install -g tdl-next@next
-```
+`latest` always tracks the newest stable release; pre-releases publish under `next` (`npm install -g tdl-next@next`).
 
 ## Quick start
 
 ```sh
-tdl login -T qr
-tdl dl -u https://t.me/telegram/458 -d ./downloads
+tdln login -T qr
+tdln dl -u https://t.me/telegram/458 -d ./downloads
 ```
 
-Update tdl-next with npm (`npm update -g tdl-next`), not with `tdl update`.
+Upgrade npm installations with `npm update -g tdl-next` rather than `tdln update`.
 
 ## Links
 
 - [Documentation and source](https://github.com/beautifulrem/tdl-next)
+- [CLI reference](https://github.com/beautifulrem/tdl-next/blob/main/docs/cli.md)
 - [Changelog](https://github.com/beautifulrem/tdl-next/blob/main/CHANGELOG.md)
-- [Report an issue](https://github.com/beautifulrem/tdl-next/issues)
+- [Issue tracker](https://github.com/beautifulrem/tdl-next/issues)
 
 Licensed under [AGPL-3.0-only](https://github.com/beautifulrem/tdl-next/blob/main/LICENSE).
