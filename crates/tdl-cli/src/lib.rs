@@ -56,6 +56,7 @@ where
         Err(err) => return handle_clap_error(err),
     };
 
+    let proxy_hint = cli.global.proxy.as_deref().and_then(proxy_endpoint_hint);
     let sig_num = Arc::new(AtomicI32::new(0));
     match commands::dispatch(cli, Arc::clone(&sig_num)).await {
         Ok(code) => code,
@@ -70,12 +71,36 @@ where
             let code = err.exit_code(sig);
             if !err.is_silent() {
                 let mut stderr = io::stderr().lock();
-                let _ = writeln!(stderr, "error: {err}");
+                let hint = proxy_hint
+                    .filter(|_| code == CliExit::Network)
+                    .map(|endpoint| format!(" (via proxy {endpoint})"))
+                    .unwrap_or_default();
+                let _ = writeln!(stderr, "error: {err}{hint}");
                 let _ = stderr.flush();
             }
             code
         }
     }
+}
+
+/// Formats the configured proxy as `scheme://host:port` (never credentials),
+/// or `None` when unset, empty, direct, or unparsable.
+fn proxy_endpoint_hint(raw: &str) -> Option<String> {
+    if raw.trim().is_empty() {
+        return None;
+    }
+    let (scheme, host, port) = match tdl_protocol::ProxyConfig::from_url(raw).ok()? {
+        tdl_protocol::ProxyConfig::Direct => return None,
+        tdl_protocol::ProxyConfig::Socks5 { host, port, .. } => ("socks5", host, port),
+        tdl_protocol::ProxyConfig::HttpConnect {
+            host, port, tls, ..
+        } => (if tls { "https" } else { "http" }, host, port),
+    };
+    Some(if host.contains(':') {
+        format!("{scheme}://[{host}]:{port}")
+    } else {
+        format!("{scheme}://{host}:{port}")
+    })
 }
 
 fn handle_clap_error(err: clap::Error) -> CliExit {

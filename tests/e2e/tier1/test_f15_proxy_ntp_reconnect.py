@@ -205,3 +205,27 @@ def test_f15_t1_reconnect_timeout_recovers_from_single_transient_disconnect(
         files = [p for p in dl_dir.iterdir() if p.is_file()]
         assert len(files) == 1
         assert hashlib.sha256(files[0].read_bytes()).hexdigest() == sha_expected
+
+
+def test_f15_t1_unreachable_proxy_error_names_endpoint_without_credentials(
+    tdl_bin: Path,
+    runner: TdlRunner,
+    sandbox: Sandbox,
+) -> None:
+    with MultiDcMockCluster() as cluster:
+        env = seed_authenticated_env(cluster, sandbox, tdl_bin)
+        res = runner.run(
+            [
+                "chat",
+                "ls",
+                "--json",
+                "--proxy",
+                "socks5://secretuser:secretpass@127.0.0.1:1",
+            ],
+            env=env,
+            check=False,
+        )
+        assert res.returncode == 4, f"expect exit 4, got {res.returncode}: {res.stderr}"
+        assert "via proxy socks5://127.0.0.1:1" in res.stderr, res.stderr
+        assert "secretuser" not in res.stderr
+        assert "secretpass" not in res.stderr
