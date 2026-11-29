@@ -160,6 +160,7 @@ pub struct RenderHitboxes {
 pub enum UiCommand {
     Quit,
     RefreshAll,
+    RefreshTasks,
     PauseTask(TransferId),
     ResumeTask(TransferId),
     CancelTask(TransferId),
@@ -205,6 +206,7 @@ impl fmt::Debug for UiCommand {
         match self {
             Self::Quit => f.write_str("Quit"),
             Self::RefreshAll => f.write_str("RefreshAll"),
+            Self::RefreshTasks => f.write_str("RefreshTasks"),
             Self::PauseTask(id) => f.debug_tuple("PauseTask").field(id).finish(),
             Self::ResumeTask(id) => f.debug_tuple("ResumeTask").field(id).finish(),
             Self::CancelTask(id) => f.debug_tuple("CancelTask").field(id).finish(),

@@ -1,12 +1,48 @@
 //! Read-side refresh helpers that publish namespace-tagged `WorkerUpdate`s.
 
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+
 use tdl_core::{Namespace, OriginRef, TransferState};
 use tdl_engine::EngineHandle;
 use tdl_protocol::{LinkTarget, ParsedLink};
 use tdl_storage::StorageHandle;
 use tokio::sync::mpsc;
+use tokio::task::JoinSet;
 
 use crate::state::WorkerUpdate;
+
+struct InFlightReset(Arc<AtomicBool>);
+
+impl Drop for InFlightReset {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::Release);
+    }
+}
+
+pub(super) fn spawn_coalesced_tasks_refresh(
+    bg_tasks: &mut JoinSet<()>,
+    in_flight: &Arc<AtomicBool>,
+    engine: Arc<EngineHandle>,
+    storage: StorageHandle,
+    ns: Namespace,
+    history_limit: usize,
+    tx: mpsc::Sender<WorkerUpdate>,
+) {
+    if in_flight
+        .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+        .is_err()
+    {
+        return;
+    }
+    let flag = Arc::clone(in_flight);
+    bg_tasks.spawn(async move {
+        let _reset = InFlightReset(flag);
+        let snap = engine.snapshot().await;
+        let _ = tx.send(WorkerUpdate::EngineSnapshot(Box::new(snap))).await;
+        refresh_tasks_and_history(&engine, &storage, &ns, history_limit, &tx).await;
+    });
+}
 
 pub(super) async fn mark_task_completed_if_still_queued(
     storage: &StorageHandle,

@@ -345,11 +345,12 @@ where
                 }
             }
             _ = metrics_interval.tick(), if !worker_closed => {
-                if app.active_view == TuiView::Network {
-                    let _ = worker.cmd_tx.try_send(UiCommand::RefreshNetworkMetrics);
-                } else {
-                    let _ = worker.cmd_tx.try_send(UiCommand::RefreshAll);
-                }
+                let cmd = match app.active_view {
+                    TuiView::Network => UiCommand::RefreshNetworkMetrics,
+                    TuiView::Accounts => UiCommand::RefreshAll,
+                    _ => UiCommand::RefreshTasks,
+                };
+                let _ = worker.cmd_tx.try_send(cmd);
             }
         }
 

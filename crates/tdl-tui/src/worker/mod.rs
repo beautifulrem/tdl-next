@@ -3,6 +3,7 @@ mod queries;
 mod rebind;
 
 use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
 
 use tdl_engine::{
     CancelToken, EngineEvent, EngineHandle, TdataAccountSelector, TdataImportOptions, inspect_tdata,
@@ -16,7 +17,7 @@ use crate::config::{TuiConfig, TuiView};
 use crate::state::{UiCommand, WorkerUpdate};
 use queries::{
     load_dialogs, refresh_accounts, refresh_network, refresh_network_metrics,
-    refresh_tasks_and_history,
+    refresh_tasks_and_history, spawn_coalesced_tasks_refresh,
 };
 use rebind::build_engine_for_namespace;
 
@@ -90,6 +91,7 @@ async fn run_worker_loop(
     let mut managed_backend: Option<Arc<GrammersBackend>> = initial_backend;
     let mut event_rx = engine.subscribe();
     let mut bg_tasks: JoinSet<()> = JoinSet::new();
+    let tasks_refresh_in_flight = Arc::new(AtomicBool::new(false));
 
     // Initial startup reconciliation + data load in background so first frame never blocks.
     {
@@ -172,6 +174,17 @@ async fn run_worker_loop(
                 };
                 match cmd {
                     UiCommand::Quit => break,
+                    UiCommand::RefreshTasks => {
+                        spawn_coalesced_tasks_refresh(
+                            &mut bg_tasks,
+                            &tasks_refresh_in_flight,
+                            Arc::clone(&engine),
+                            storage.clone(),
+                            active_ns.clone(),
+                            config.history_limit,
+                            update_tx.clone(),
+                        );
+                    }
                     UiCommand::RefreshAll => {
                         let eng = Arc::clone(&engine);
                         let st = storage.clone();

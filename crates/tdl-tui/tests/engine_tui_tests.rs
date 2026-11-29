@@ -569,3 +569,64 @@ async fn switch_namespace_clears_stale_dialogs_and_rebinds_worker_engine() {
     cancel.cancel();
     let _ = worker.join_handle.await;
 }
+
+#[tokio::test]
+async fn refresh_tasks_updates_tasks_without_reloading_accounts() {
+    let (_tmp, engine, storage) = setup_test_engine(None).await;
+    let cancel = CancelToken::new();
+    let cfg = TuiConfig::default();
+    let mut worker = spawn_worker(Arc::clone(&engine), storage, cfg, cancel.clone());
+
+    let mut saw_initial_accounts = false;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    while !saw_initial_accounts && tokio::time::Instant::now() < deadline {
+        if let Ok(Some(upd)) =
+            tokio::time::timeout(Duration::from_millis(100), worker.update_rx.recv()).await
+            && matches!(upd, WorkerUpdate::AccountsLoaded { .. })
+        {
+            saw_initial_accounts = true;
+        }
+    }
+    assert!(saw_initial_accounts, "expected startup AccountsLoaded");
+    while tokio::time::timeout(Duration::from_millis(50), worker.update_rx.recv())
+        .await
+        .is_ok_and(|o| o.is_some())
+    {}
+
+    for _ in 0..6 {
+        worker
+            .cmd_tx
+            .send(UiCommand::RefreshTasks)
+            .await
+            .expect("send RefreshTasks");
+    }
+
+    let mut saw_snapshot = false;
+    let mut saw_tasks = false;
+    let mut saw_history = false;
+    let mut extra_accounts = 0usize;
+    let collect_until = tokio::time::Instant::now() + Duration::from_millis(250);
+    while tokio::time::Instant::now() < collect_until {
+        match tokio::time::timeout(Duration::from_millis(50), worker.update_rx.recv()).await {
+            Ok(Some(WorkerUpdate::EngineSnapshot(_))) => saw_snapshot = true,
+            Ok(Some(WorkerUpdate::TasksLoaded { .. })) => saw_tasks = true,
+            Ok(Some(WorkerUpdate::HistoryLoaded { .. })) => saw_history = true,
+            Ok(Some(WorkerUpdate::AccountsLoaded { .. })) => extra_accounts += 1,
+            Ok(Some(_)) => {}
+            Err(_) | Ok(None) => {
+                if saw_snapshot && saw_tasks && saw_history {
+                    break;
+                }
+            }
+        }
+    }
+
+    assert!(saw_snapshot && saw_tasks && saw_history);
+    assert_eq!(
+        extra_accounts, 0,
+        "periodic RefreshTasks must skip SecretStore refresh_accounts()"
+    );
+
+    cancel.cancel();
+    let _ = worker.join_handle.await;
+}
