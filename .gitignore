@@ -19,3 +19,4 @@ tests/e2e/.venv
 .ruff_cache/
 __pycache__/
 node_modules/
+.codegraph/
