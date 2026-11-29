@@ -464,3 +464,46 @@ async fn negative_topic_id_is_rejected_while_zero_preserves_omission_compat() {
     engine.shutdown().await.expect("shutdown");
     backend.shutdown().await;
 }
+
+#[tokio::test]
+async fn chat_users_hidden_participant_list_marks_buckets_skipped() {
+    let cluster = MockTelegramCluster::start().await;
+    cluster
+        .seed_channel(MockChannelSpec {
+            id: 5003,
+            access_hash: 500_333,
+            title: "Hidden Broadcast".into(),
+            username: Some("hidden5003".into()),
+            broadcast: true,
+            megagroup: false,
+            forum: false,
+            noforwards: false,
+            photo_id: None,
+        })
+        .await;
+
+    let (tmp, engine, backend) = setup_engine(&cluster, AppConfig::default()).await;
+    let users_out = tmp.path().join("users_hidden.json");
+    let u_sum = engine
+        .export_users(
+            ChatUsersOptions {
+                chat: "5003".into(),
+                output: users_out,
+                raw: false,
+            },
+            engine.cancel_token(),
+        )
+        .await
+        .expect("export users hidden");
+    assert_eq!(u_sum.users_count, 0);
+    assert_eq!(u_sum.admins_count, 0);
+    assert_eq!(
+        u_sum.skipped_buckets,
+        vec!["users", "admins"],
+        "empty broadcast buckets must be marked skipped, got {:?}",
+        u_sum.skipped_buckets
+    );
+
+    engine.shutdown().await.expect("shutdown");
+    backend.shutdown().await;
+}

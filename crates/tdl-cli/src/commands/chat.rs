@@ -172,21 +172,28 @@ pub async fn run(
                 kicked_count: summary.kicked_count,
                 banned_count: summary.banned_count,
                 bots_count: summary.bots_count,
-                skipped_buckets: summary.skipped_buckets,
+                skipped_buckets: summary.skipped_buckets.clone(),
             };
             if output.json {
                 write_stdout_json_pretty(&users_summary)?;
             } else if output.jsonl {
                 write_stdout_jsonl_item(&users_summary)?;
             } else {
-                write_stdout_line(&format!(
+                let mut line = format!(
                     "Exported users for chat {} to '{}' (users={}, admins={}, bots={})",
                     summary.chat_id,
                     summary.output_path.display(),
                     summary.users_count,
                     summary.admins_count,
                     summary.bots_count
-                ))?;
+                );
+                if !summary.skipped_buckets.is_empty() {
+                    line.push_str(&format!(
+                        "; skipped buckets: {} (not visible or permission denied)",
+                        summary.skipped_buckets.join(", ")
+                    ));
+                }
+                write_stdout_line(&line)?;
             }
             Ok(CliExit::Ok)
         }

@@ -598,6 +598,31 @@ pub(crate) async fn export_users(
         }
     }
 
+    // Telegram answers participant queries with empty lists (no error) when the
+    // list is hidden from us, e.g. broadcast channels where we are not admin.
+    // Every channel or group has at least one admin, so an empty admins bucket
+    // without a permission error means the list is not visible.
+    if peer.kind == PeerIdKind::Channel {
+        let mut hidden = Vec::new();
+        for (idx, bucket_name) in [(0usize, "users"), (1usize, "admins")] {
+            if buckets[idx].2.is_empty() && !skipped_buckets.iter().any(|b| b == bucket_name) {
+                hidden.push(bucket_name);
+            }
+        }
+        if !hidden.is_empty() {
+            engine.bus().emit(EngineEvent::LogNotice {
+                level: NoticeLevel::Warn,
+                task_id: None,
+                message: format!(
+                    "participant list for chat {} is not visible (empty response without error); exported buckets may be incomplete",
+                    peer.id
+                ),
+            });
+            // `users`/`admins` lead the canonical bucket order, so prepending keeps it.
+            skipped_buckets.splice(0..0, hidden.iter().map(|b| (*b).to_string()));
+        }
+    }
+
     let payload = serde_json::json!({
         "id": peer.id,
         "users": format_user_bucket(&buckets[0].2, opts.raw),
