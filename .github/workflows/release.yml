@@ -61,7 +61,7 @@ jobs:
             archive: zip
     steps:
       - name: Checkout
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
 
       - name: Setup Rust toolchain
         uses: dtolnay/rust-toolchain@stable
@@ -75,9 +75,23 @@ jobs:
 
       - name: Setup Zig for glibc 2.28 Linux builds
         if: matrix.zigbuild_target != ''
-        uses: mlugg/setup-zig@v2
-        with:
-          version: 0.13.0
+        shell: bash
+        run: |
+          set -euo pipefail
+          ZIG_VERSION="0.13.0"
+          ARCHIVE="zig-linux-x86_64-${ZIG_VERSION}.tar.xz"
+          SHA256="d45312e61ebcc48032b77bc4cf7fd6915c11fa16e4aad116b66c9468211230ea"
+          INSTALL_DIR="/usr/local/lib/zig-${ZIG_VERSION}"
+          if ! curl -fsSL --retry 3 -o "/tmp/${ARCHIVE}" "https://pkg.hexops.org/zig/${ARCHIVE}"; then
+            curl -fsSL --retry 3 -o "/tmp/${ARCHIVE}" "https://ziglang.org/download/${ZIG_VERSION}/${ARCHIVE}"
+          fi
+          echo "${SHA256}  /tmp/${ARCHIVE}" | sha256sum -c -
+          sudo rm -rf "${INSTALL_DIR}"
+          sudo mkdir -p "${INSTALL_DIR}"
+          sudo tar -xJf "/tmp/${ARCHIVE}" --strip-components=1 -C "${INSTALL_DIR}"
+          rm -f "/tmp/${ARCHIVE}"
+          echo "${INSTALL_DIR}" >> "$GITHUB_PATH"
+          "${INSTALL_DIR}/zig" version
 
       - name: Install cargo-zigbuild
         if: matrix.zigbuild_target != ''
@@ -126,7 +140,7 @@ jobs:
           Compress-Archive -Path dist_stage\* -DestinationPath "dist\${{ matrix.asset }}" -Force
 
       - name: Upload release artifact
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: release-${{ matrix.target }}
           path: dist/${{ matrix.asset }}
@@ -141,7 +155,7 @@ jobs:
       is_prerelease: ${{ steps.meta.outputs.is_prerelease }}
     steps:
       - name: Checkout
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
 
       - name: Compute release metadata
         id: meta
@@ -171,7 +185,7 @@ jobs:
           } >> "$GITHUB_OUTPUT"
 
       - name: Download all build artifacts
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@v8
         with:
           pattern: release-*
           path: dist
@@ -188,13 +202,13 @@ jobs:
 
       - name: Attest build provenance
         if: startsWith(github.ref, 'refs/tags/v')
-        uses: actions/attest-build-provenance@v2
+        uses: actions/attest-build-provenance@v4
         with:
           subject-path: dist/tdln_*
 
       - name: Publish GitHub Release
         if: startsWith(github.ref, 'refs/tags/v')
-        uses: softprops/action-gh-release@v2
+        uses: softprops/action-gh-release@v3
         with:
           generate_release_notes: true
           prerelease: ${{ steps.meta.outputs.is_prerelease == 'true' }}
@@ -210,10 +224,10 @@ jobs:
           chmod 0755 docker_bins/amd64/tdln docker_bins/arm64/tdln
 
       - name: Set up Docker Buildx
-        uses: docker/setup-buildx-action@v3
+        uses: docker/setup-buildx-action@v4
 
       - name: Build linux/amd64 image for smoke test
-        uses: docker/build-push-action@v6
+        uses: docker/build-push-action@v7
         with:
           context: .
           file: scripts/Dockerfile.release
@@ -226,14 +240,14 @@ jobs:
 
       - name: Log in to GitHub Container Registry
         if: startsWith(github.ref, 'refs/tags/v')
-        uses: docker/login-action@v3
+        uses: docker/login-action@v4
         with:
           registry: ghcr.io
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
 
       - name: Build and push multi-arch GHCR image
-        uses: docker/build-push-action@v6
+        uses: docker/build-push-action@v7
         with:
           context: .
           file: scripts/Dockerfile.release

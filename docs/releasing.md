@@ -39,7 +39,7 @@ Pushing a `v*` tag triggers `release.yml` (manual `workflow_dispatch` runs execu
    - macOS (`aarch64-apple-darwin`, `x86_64-apple-darwin`) and Windows (`x86_64-pc-windows-msvc`) build with `cargo build --release --locked --bin tdln`.
    - Linux (`x86_64-unknown-linux-gnu.2.28`, `aarch64-unknown-linux-gnu.2.28`) builds via `cargo-zigbuild` targeting **glibc 2.28** and verifies with `readelf --version-info` that no symbol requires `GLIBC_ > 2.28`.
 2. **Packaging & checksums:** Bundles `tdln` (or `tdln.exe`) with `README.md`, `README_zh.md`, `LICENSE`, and `NOTICE`, then generates and verifies `tdln_checksums.txt`.
-3. **Provenance & GitHub Release:** Generates SLSA build provenance attestations (`actions/attest-build-provenance@v2`) for `dist/tdln_*` and publishes the GitHub Release.
+3. **Provenance & GitHub Release:** Generates SLSA build provenance attestations (`actions/attest-build-provenance@v4`) for `dist/tdln_*` and publishes the GitHub Release.
 4. **Multi-arch GHCR container:** Builds `linux/amd64` and `linux/arm64` images from [`scripts/Dockerfile.release`](../scripts/Dockerfile.release) (using native `$BUILDPLATFORM` rootfs preparation without QEMU emulation and single-layer `COPY --chmod=0755`), runs `docker run --rm <image>:smoke version` to verify binary and glibc ABI compatibility on `debian:bookworm-slim`, and pushes to GHCR.
 5. **npm dispatch:** Triggers `npm-publish.yml` via `gh workflow run` so `npm-publish.yml` runs as the top-level workflow required by npm OIDC trusted publishing.
 

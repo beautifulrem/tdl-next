@@ -26,6 +26,9 @@ ignore = []
 # High confidence threshold for inferred LICENSE file matching;
 # missing/undetected licenses are denied by default.
 confidence-threshold = 0.93
+# Keep the full AGPL-3.0-compatible license policy allowlist without emitting
+# license-not-encountered warnings when a permitted license is currently unused.
+unused-allowed-license = "allow"
 allow = [
     # Project license
     "AGPL-3.0-only",
@@ -65,7 +68,14 @@ deny = [
     { crate = "openssl", use-instead = "rustls" },
     { crate = "openssl-sys", use-instead = "rustls" },
 ]
-skip = []
+skip = [
+    { crate = "base64:0.22", reason = "reqwest 0.12 uses base64 0.22 while hyper-util 0.1.21 uses 0.23" },
+    { crate = "getrandom:0.2", reason = "ring 0.17 uses getrandom 0.2 while workspace and RustCrypto use 0.4" },
+    { crate = "num-bigint:0.4", reason = "keyring Linux secret-service backend uses num 0.4 / num-bigint 0.4 while grammers-crypto uses 0.5" },
+    { crate = "syn:2", reason = "proc-macro ecosystem split across syn 2 (tracing, zeroize, strum, derive_more) and syn 3" },
+    { crate = "thiserror:1", reason = "tokio-socks 0.5 (via grammers-mtsender) uses thiserror 1 while workspace uses 2" },
+    { crate = "thiserror-impl:1", reason = "pulled by thiserror 1 via tokio-socks 0.5" },
+]
 skip-tree = []
 
 [sources]

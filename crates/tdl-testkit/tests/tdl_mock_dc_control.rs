@@ -1,7 +1,6 @@
 use std::io::{BufRead as _, BufReader};
 use std::process::{Command, Stdio};
 use std::sync::Arc;
-use std::time::Duration;
 
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
@@ -412,6 +411,8 @@ async fn spawned_tdl_mock_dc_control_plane_and_mtproto_end_to_end() {
     // 6. Graceful shutdown via SIGTERM on Unix
     #[cfg(unix)]
     {
+        use std::time::Duration;
+
         let pid = child.id().to_string();
         let kill_status = Command::new("kill")
             .args(["-TERM", &pid])

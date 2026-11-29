@@ -43,4 +43,4 @@ if ! command -v uv >/dev/null 2>&1; then
     exit 2
 fi
 
-exec uv run --locked --project "$SCRIPT_DIR" pytest "$SCRIPT_DIR" "$@"
+exec uv run --locked --no-active --project "$SCRIPT_DIR" pytest "$SCRIPT_DIR" "$@"

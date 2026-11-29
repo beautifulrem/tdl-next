@@ -1,12 +1,10 @@
 use std::fs;
-use std::path::PathBuf;
 
 use proptest::prelude::*;
 use tdl_core::{
     AppConfig, AppProfile, ChunkBitmap, Namespace, ProxyConfig, TransferKind, TransferState,
     TransferTask,
 };
-use tdl_protocol::{PeerIdKind, SnapshotUpdatesState};
 use tdl_storage::{
     LATEST_SCHEMA_VERSION, StorageError, StorageHandle, StorageOptions, compute_part_header_crc32,
 };
@@ -363,6 +361,8 @@ async fn get_tasks_by_ids_batches_and_merges_overlay() {
 #[tokio::test]
 async fn immediate_metadata_writes_enforce_sidecar_permissions_after_checkpoint() {
     use std::os::unix::fs::PermissionsExt;
+    use std::path::PathBuf;
+    use tdl_protocol::{PeerIdKind, SnapshotUpdatesState};
     use tdl_storage::{CachedPeerRecord, DcEndpointRecord, TransferHistoryEntry};
 
     let tmp = tempdir().expect("tempdir");
