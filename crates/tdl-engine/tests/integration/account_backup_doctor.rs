@@ -82,6 +82,19 @@ async fn backup_and_recover_roundtrip_and_safety() {
         assert!(matches!(sym_err, EngineError::UnsafePath(_)));
     }
 
+    // Directory dst writes the default-named backup file inside it
+    let dir_dst = tmp.path().join("backup-dir");
+    std::fs::create_dir(&dir_dst).expect("create dir dst");
+    let dir_sum = engine
+        .backup(BackupOptions {
+            dst: Some(dir_dst.clone()),
+            ..Default::default()
+        })
+        .await
+        .expect("directory backup");
+    assert_eq!(dir_sum.output_path.parent(), Some(dir_dst.as_path()));
+    assert!(dir_sum.output_path.is_file());
+
     // Wrong passphrase fails
     let bad_rec = engine
         .recover(RecoverOptions {

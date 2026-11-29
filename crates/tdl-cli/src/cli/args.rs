@@ -461,11 +461,11 @@ pub struct ChatUsersArgs {
 
 #[derive(Debug, Args)]
 pub struct BackupArgs {
-    /// Destination backup file path (defaults to YYYY-MM-DD-HH_MM_SS.backup.tdln)
+    /// Destination backup file path, or a directory to write the default-named file into
     #[arg(
         short = 'd',
         long = "dst",
-        value_name = "FILE",
+        value_name = "FILE|DIR",
         value_hint = ValueHint::FilePath
     )]
     pub dst: Option<PathBuf>,

@@ -197,11 +197,11 @@ tdln chat users -c CHAT [OPTIONS]
 ### tdln backup and tdln recover
 
 ```text
-tdln backup [-d FILE] [--passphrase PASSPHRASE | --encrypt]
+tdln backup [-d FILE|DIR] [--passphrase PASSPHRASE | --encrypt]
 tdln recover -f FILE [--passphrase PASSPHRASE]
 ```
 
-`backup` writes all namespaces into a zstd-compressed JSON snapshot (`YYYY-MM-DD-HH_MM_SS.backup.tdln` by default, or `.backup.tdln.enc` encrypted with `Argon2id` + `ChaCha20-Poly1305` when `--passphrase` or interactive `--encrypt` is used). `recover` restores a `.backup.tdln` or `.backup.tdln.enc` archive atomically.
+`backup` writes all namespaces into a zstd-compressed JSON snapshot (`YYYY-MM-DD-HH_MM_SS.backup.tdln` by default or when `-d` names an existing directory, or `.backup.tdln.enc` encrypted with `Argon2id` + `ChaCha20-Poly1305` when `--passphrase` or interactive `--encrypt` is used). `recover` restores a `.backup.tdln` or `.backup.tdln.enc` archive atomically.
 
 ### tdln update
 

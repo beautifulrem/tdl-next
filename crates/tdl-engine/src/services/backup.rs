@@ -66,7 +66,10 @@ pub(crate) async fn backup(
         None => default_backup_filename(opts.passphrase.is_some()),
     };
 
-    let resolved_dst = resolve_backup_dst(&raw_dst)?;
+    let mut resolved_dst = resolve_backup_dst(&raw_dst)?;
+    if resolved_dst.is_dir() {
+        resolved_dst = resolved_dst.join(default_backup_filename(opts.passphrase.is_some()));
+    }
     reject_symlink_entry(&resolved_dst)?;
 
     let bundle = BackupManager::export_bundle(engine.storage(), engine.secrets()).await?;
