@@ -41,7 +41,7 @@ def test_f24_t1_update_dry_run_targets_beautifulrem_latest(
         )
 
         combined = f"{res.stdout}\n{res.stderr}"
-        assert "v9.9.9" in combined
+        assert "Latest: 9.9.9" in combined
         paths = [path for _method, path in srv.requests]
         assert "/repos/beautifulrem/tdl-next/releases/latest" in paths
         assert not any(p.startswith("/downloads/") for p in paths)

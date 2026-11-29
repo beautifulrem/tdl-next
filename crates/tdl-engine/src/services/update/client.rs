@@ -262,8 +262,14 @@ pub(super) fn build_release_url(
     let endpoint = match tag {
         Some(raw_tag) => {
             let validated_tag = validate_release_tag(raw_tag)?;
+            // Release tags for this repository are `v`-prefixed; accept bare versions too.
+            let normalized_tag = if validated_tag.starts_with('v') {
+                validated_tag.to_string()
+            } else {
+                format!("v{validated_tag}")
+            };
             format!(
-                "{base_trimmed}/repos/{UPDATE_REPO_OWNER}/{UPDATE_REPO_NAME}/releases/tags/{validated_tag}"
+                "{base_trimmed}/repos/{UPDATE_REPO_OWNER}/{UPDATE_REPO_NAME}/releases/tags/{normalized_tag}"
             )
         }
         None => {

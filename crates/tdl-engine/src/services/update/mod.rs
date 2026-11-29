@@ -216,7 +216,11 @@ async fn check_update_with_client(
 
     Ok(UpdateCheckResult {
         current_version,
-        latest_version: release.tag_name,
+        latest_version: release
+            .tag_name
+            .strip_prefix('v')
+            .unwrap_or(&release.tag_name)
+            .to_string(),
         asset_name: asset_name.to_string(),
         asset_url: asset.browser_download_url.clone(),
         checksum_url: checksum.browser_download_url.clone(),

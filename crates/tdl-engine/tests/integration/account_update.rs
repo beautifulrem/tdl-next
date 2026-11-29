@@ -45,7 +45,7 @@ async fn update_check_falls_back_to_newest_prerelease_when_latest_404s() {
         .await
         .expect("check_update falls back to pre-release list");
     assert!(check.update_available);
-    assert_eq!(check.latest_version, "v0.2.0-rc.1");
+    assert_eq!(check.latest_version, "0.2.0-rc.1");
     let paths = http_srv.requested_paths().await;
     assert!(paths.contains(&"/repos/beautifulrem/tdl-next/releases/latest".to_string()));
     assert!(paths.contains(&"/repos/beautifulrem/tdl-next/releases".to_string()));
@@ -110,7 +110,7 @@ async fn update_check_and_apply_with_ed25519_tls_proxy_and_faults() {
         .await
         .expect("check_update latest");
     assert!(check.update_available);
-    assert_eq!(check.latest_version, "v9.9.9");
+    assert_eq!(check.latest_version, "9.9.9");
     assert!(!http_srv.saw_authorization_header(), "GITHUB_TOKEN leaked!");
     let paths = http_srv.requested_paths().await;
     assert!(paths.contains(&"/repos/beautifulrem/tdl-next/releases/latest".to_string()));
@@ -119,7 +119,7 @@ async fn update_check_and_apply_with_ed25519_tls_proxy_and_faults() {
         .check_update(
             UpdateOptions {
                 base_url: Some(http_srv.base_url().to_string()),
-                target_version: Some("v9.9.9".to_string()),
+                target_version: Some("9.9.9".to_string()),
                 current_version: Some("v9.9.9".to_string()),
                 ..Default::default()
             },

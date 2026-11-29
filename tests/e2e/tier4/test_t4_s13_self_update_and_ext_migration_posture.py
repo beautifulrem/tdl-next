@@ -44,7 +44,7 @@ def test_t4_s13_self_update_verified_and_ext_deprecation_posture(
                 env={"TDLN_UPDATE_BASE_URL": srv.base_url},
                 check=True,
             )
-            assert "v9.9.9" in f"{dry_res.stdout}\n{dry_res.stderr}"
+            assert "Latest: 9.9.9" in f"{dry_res.stdout}\n{dry_res.stderr}"
             dry_paths = [p for _m, p in srv.requests]
             assert "/repos/beautifulrem/tdl-next/releases/latest" in dry_paths
             assert not any(p.startswith("/downloads/") for p in dry_paths)
