@@ -26,6 +26,7 @@ pub struct Cli {
 }
 
 #[derive(Debug, Clone, Default, Args)]
+#[command(next_help_heading = "Global Options")]
 pub struct GlobalArgs {
     /// Account/storage namespace
     #[arg(
