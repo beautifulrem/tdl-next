@@ -3,14 +3,14 @@ set -eu
 
 OWNER="beautifulrem"
 REPO="tdl-next"
-BIN_NAME="tdl"
-CHECKSUM_FILE="tdl_checksums.txt"
+BIN_NAME="tdln"
+CHECKSUM_FILE="tdln_checksums.txt"
 DEFAULT_PROXY="https://mirror.ghproxy.com/"
-DOWNLOAD_BASE_URL="${TDL_DOWNLOAD_BASE_URL:-https://github.com}"
-API_BASE_URL="${TDL_API_BASE_URL:-https://api.github.com}"
-PROXY="${TDL_GITHUB_PROXY:-}"
+DOWNLOAD_BASE_URL="${TDLN_DOWNLOAD_BASE_URL:-https://github.com}"
+API_BASE_URL="${TDLN_API_BASE_URL:-https://api.github.com}"
+PROXY="${TDLN_GITHUB_PROXY:-}"
 VERSION=""
-CUSTOM_DIR="${TDL_INSTALL_DIR:-}"
+CUSTOM_DIR="${TDLN_INSTALL_DIR:-}"
 
 if [ -t 1 ] && [ -z "${NO_COLOR:-}" ] && [ "${TERM:-}" != "dumb" ]; then
     C_GREEN='\033[32m'
@@ -44,7 +44,7 @@ echo_yellow() {
 
 usage() {
     cat <<'EOF'
-Install tdl (TDL Next) from verified GitHub Releases (beautifulrem/tdl-next).
+Install tdln (TDL Next) from verified GitHub Releases (beautifulrem/tdl-next).
 
 Usage:
   install.sh [--version <TAG>] [--dir <PATH>] [--proxy [URL]] [--help]
@@ -58,10 +58,10 @@ Options:
   -h, --help        Show this help message
 
 Environment:
-  TDL_INSTALL_DIR        Default target installation directory
-  TDL_GITHUB_PROXY       Default GitHub proxy prefix URL
-  TDL_DOWNLOAD_BASE_URL  Override download base URL (default: https://github.com)
-  TDL_API_BASE_URL       Override GitHub API base URL (default: https://api.github.com)
+  TDLN_INSTALL_DIR        Default target installation directory
+  TDLN_GITHUB_PROXY       Default GitHub proxy prefix URL
+  TDLN_DOWNLOAD_BASE_URL  Override download base URL (default: https://github.com)
+  TDLN_API_BASE_URL       Override GitHub API base URL (default: https://api.github.com)
 EOF
 }
 
@@ -185,7 +185,7 @@ elif [ -n "${HOME:-}" ]; then
     LOCATION="${HOME}/.local/bin"
 else
     echo_red "Neither HOME nor XDG_BIN_HOME is set, and /usr/local/bin is not writable."
-    echo_red "Specify a user-writable target directory with '--dir <PATH>' or set TDL_INSTALL_DIR."
+    echo_red "Specify a user-writable target directory with '--dir <PATH>' or set TDLN_INSTALL_DIR."
     exit 1
 fi
 

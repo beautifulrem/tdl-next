@@ -4,9 +4,9 @@ FROM --platform=$BUILDPLATFORM debian:bookworm-slim AS prep
 RUN apt-get update && \
     apt-get install -y --no-install-recommends ca-certificates && \
     rm -rf /var/lib/apt/lists/* && \
-    groupadd -g 10001 tdl && \
-    useradd -u 10001 -g 10001 -M -d /home/tdl -s /usr/sbin/nologin tdl && \
-    mkdir -p /rootfs/data /rootfs/downloads /rootfs/home/tdl
+    groupadd -g 10001 tdln && \
+    useradd -u 10001 -g 10001 -M -d /home/tdln -s /usr/sbin/nologin tdln && \
+    mkdir -p /rootfs/data /rootfs/downloads /rootfs/home/tdln
 
 FROM debian:bookworm-slim
 
@@ -17,16 +17,16 @@ COPY --from=prep /etc/passwd /etc/passwd
 COPY --from=prep /etc/group /etc/group
 COPY --from=prep --chown=10001:10001 /rootfs/data /data
 COPY --from=prep --chown=10001:10001 /rootfs/downloads /downloads
-COPY --from=prep --chown=10001:10001 /rootfs/home/tdl /home/tdl
-COPY --chmod=0755 docker_bins/${TARGETARCH}/tdl /usr/local/bin/tdl
+COPY --from=prep --chown=10001:10001 /rootfs/home/tdln /home/tdln
+COPY --chmod=0755 docker_bins/${TARGETARCH}/tdln /usr/local/bin/tdln
 
 USER 10001:10001
 WORKDIR /downloads
-ENV HOME=/home/tdl \
+ENV HOME=/home/tdln \
     SSL_CERT_FILE=/etc/ssl/certs/ca-certificates.crt \
-    TDL_DATA_DIR=/data \
-    TDL_DISABLE_KEYRING=1
+    TDLN_DATA_DIR=/data \
+    TDLN_DISABLE_KEYRING=1
 
 VOLUME ["/data", "/downloads"]
-ENTRYPOINT ["tdl"]
+ENTRYPOINT ["tdln"]
 CMD ["--help"]

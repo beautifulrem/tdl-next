@@ -6,15 +6,15 @@ const fs = require("node:fs");
 const path = require("node:path");
 
 const PLATFORM_PACKAGES = {
-  "darwin-arm64": { pkg: "tdl-next-darwin-arm64", bin: "tdl" },
-  "darwin-x64": { pkg: "tdl-next-darwin-x64", bin: "tdl" },
-  "linux-x64": { pkg: "tdl-next-linux-x64-gnu", bin: "tdl" },
-  "linux-arm64": { pkg: "tdl-next-linux-arm64-gnu", bin: "tdl" },
-  "win32-x64": { pkg: "tdl-next-windows-x64", bin: "tdl.exe" }
+  "darwin-arm64": { pkg: "tdl-next-darwin-arm64", bin: "tdln" },
+  "darwin-x64": { pkg: "tdl-next-darwin-x64", bin: "tdln" },
+  "linux-x64": { pkg: "tdl-next-linux-x64-gnu", bin: "tdln" },
+  "linux-arm64": { pkg: "tdl-next-linux-arm64-gnu", bin: "tdln" },
+  "win32-x64": { pkg: "tdl-next-windows-x64", bin: "tdln.exe" }
 };
 
 function resolveBinaryPath() {
-  const override = process.env.TDL_BINARY_PATH;
+  const override = process.env.TDLN_BINARY_PATH;
   if (override && fs.existsSync(override)) {
     return override;
   }

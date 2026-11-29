@@ -14,11 +14,11 @@ if ($PSVersionTable.PSVersion.Major -lt 6) {
 
 $Owner = "beautifulrem"
 $Repo = "tdl-next"
-$BinName = "tdl"
-$ChecksumFile = "tdl_checksums.txt"
+$BinName = "tdln"
+$ChecksumFile = "tdln_checksums.txt"
 $DefaultProxy = "https://mirror.ghproxy.com/"
-$DownloadBaseUrl = if ($env:TDL_DOWNLOAD_BASE_URL) { $env:TDL_DOWNLOAD_BASE_URL.TrimEnd('/') } else { "https://github.com" }
-$ApiBaseUrl = if ($env:TDL_API_BASE_URL) { $env:TDL_API_BASE_URL.TrimEnd('/') } else { "https://api.github.com" }
+$DownloadBaseUrl = if ($env:TDLN_DOWNLOAD_BASE_URL) { $env:TDLN_DOWNLOAD_BASE_URL.TrimEnd('/') } else { "https://github.com" }
+$ApiBaseUrl = if ($env:TDLN_API_BASE_URL) { $env:TDLN_API_BASE_URL.TrimEnd('/') } else { "https://api.github.com" }
 
 $Principal = New-Object Security.Principal.WindowsPrincipal([Security.Principal.WindowsIdentity]::GetCurrent())
 $IsAdmin = $Principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
@@ -28,13 +28,13 @@ $ProxyPrefix = ""
 if ($ProxyUrl) {
     $ProxyPrefix = $ProxyUrl
 } elseif ($Proxy) {
-    if ($env:TDL_GITHUB_PROXY) {
-        $ProxyPrefix = $env:TDL_GITHUB_PROXY
+    if ($env:TDLN_GITHUB_PROXY) {
+        $ProxyPrefix = $env:TDLN_GITHUB_PROXY
     } else {
         $ProxyPrefix = $DefaultProxy
     }
-} elseif ($env:TDL_GITHUB_PROXY) {
-    $ProxyPrefix = $env:TDL_GITHUB_PROXY
+} elseif ($env:TDLN_GITHUB_PROXY) {
+    $ProxyPrefix = $env:TDLN_GITHUB_PROXY
 }
 if ($ProxyPrefix -and -not $ProxyPrefix.EndsWith("/")) {
     $ProxyPrefix = "$ProxyPrefix/"
@@ -46,8 +46,8 @@ if ($ProxyPrefix) {
 # Resolve target install directory without forcing Administrator
 $Location = if ($InstallDir) {
     $InstallDir
-} elseif ($env:TDL_INSTALL_DIR) {
-    $env:TDL_INSTALL_DIR
+} elseif ($env:TDLN_INSTALL_DIR) {
+    $env:TDLN_INSTALL_DIR
 } elseif ($IsAdmin) {
     Join-Path $Env:ProgramFiles $BinName
 } else {
@@ -59,7 +59,7 @@ if (-not (Test-Path -LiteralPath $Location)) {
 }
 
 # Verify writability
-$ProbeFile = Join-Path $Location (".tdl-write-probe-" + [Guid]::NewGuid().ToString("N"))
+$ProbeFile = Join-Path $Location (".tdln-write-probe-" + [Guid]::NewGuid().ToString("N"))
 try {
     [IO.File]::WriteAllText($ProbeFile, "probe")
     Remove-Item -LiteralPath $ProbeFile -Force
@@ -119,7 +119,7 @@ $ArchiveName = "${BinName}_Windows_${Arch}.zip"
 $ArchiveUrl = "${ProxyPrefix}${DownloadBaseUrl}/${Owner}/${Repo}/releases/download/${Version}/${ArchiveName}"
 $ChecksumUrl = "${ProxyPrefix}${DownloadBaseUrl}/${Owner}/${Repo}/releases/download/${Version}/${ChecksumFile}"
 
-$TempDir = Join-Path ([System.IO.Path]::GetTempPath()) ("tdl-install-" + [Guid]::NewGuid().ToString("N"))
+$TempDir = Join-Path ([System.IO.Path]::GetTempPath()) ("tdln-install-" + [Guid]::NewGuid().ToString("N"))
 New-Item -ItemType Directory -Path $TempDir -Force | Out-Null
 
 try {

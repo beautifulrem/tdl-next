@@ -4,7 +4,8 @@
   "description": "A fast, resumable Telegram downloader, uploader and exporter, written in Rust.",
   "keywords": [
     "telegram",
-    "tdl",
+    "tdln",
+    "tdl-next",
     "mtproto",
     "downloader",
     "uploader",
@@ -25,8 +26,8 @@
     "node": ">=18"
   },
   "bin": {
-    "tdl": "bin/tdl.js",
-    "tdl-next": "bin/tdl.js"
+    "tdln": "bin/tdln.js",
+    "tdl-next": "bin/tdln.js"
   },
   "files": [
     "bin/",

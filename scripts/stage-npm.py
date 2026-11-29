@@ -34,38 +34,38 @@ class PlatformSpec:
 PLATFORMS: tuple[PlatformSpec, ...] = (
     PlatformSpec(
         pkg_name="tdl-next-darwin-arm64",
-        archive_name="tdl_MacOS_arm64.tar.gz",
-        bin_name="tdl",
+        archive_name="tdln_MacOS_arm64.tar.gz",
+        bin_name="tdln",
         os_name="darwin",
         cpu_name="arm64",
     ),
     PlatformSpec(
         pkg_name="tdl-next-darwin-x64",
-        archive_name="tdl_MacOS_64bit.tar.gz",
-        bin_name="tdl",
+        archive_name="tdln_MacOS_64bit.tar.gz",
+        bin_name="tdln",
         os_name="darwin",
         cpu_name="x64",
     ),
     PlatformSpec(
         pkg_name="tdl-next-linux-x64-gnu",
-        archive_name="tdl_Linux_64bit.tar.gz",
-        bin_name="tdl",
+        archive_name="tdln_Linux_64bit.tar.gz",
+        bin_name="tdln",
         os_name="linux",
         cpu_name="x64",
         libc_name="glibc",
     ),
     PlatformSpec(
         pkg_name="tdl-next-linux-arm64-gnu",
-        archive_name="tdl_Linux_arm64.tar.gz",
-        bin_name="tdl",
+        archive_name="tdln_Linux_arm64.tar.gz",
+        bin_name="tdln",
         os_name="linux",
         cpu_name="arm64",
         libc_name="glibc",
     ),
     PlatformSpec(
         pkg_name="tdl-next-windows-x64",
-        archive_name="tdl_Windows_64bit.zip",
-        bin_name="tdl.exe",
+        archive_name="tdln_Windows_64bit.zip",
+        bin_name="tdln.exe",
         os_name="win32",
         cpu_name="x64",
     ),
@@ -73,9 +73,7 @@ PLATFORMS: tuple[PlatformSpec, ...] = (
 
 
 def normalize_version(raw: str) -> str:
-    ver = raw.strip()
-    if ver.startswith("v"):
-        ver = ver[1:]
+    ver = raw.strip().removeprefix("v")
     if not ver:
         raise ValueError("version must not be empty")
     return ver
@@ -180,7 +178,7 @@ def stage_packages(version: str, artifacts_dir: Path, out_dir: Path) -> list[Pat
     root_template = REPO_ROOT / "npm" / "tdl-next"
     root_dir = out_dir / "tdl-next"
     shutil.copytree(root_template, root_dir)
-    launcher = root_dir / "bin" / "tdl.js"
+    launcher = root_dir / "bin" / "tdln.js"
     launcher.chmod(launcher.stat().st_mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)
 
     root_pkg = json.loads((root_dir / "package.json").read_text(encoding="utf-8"))
@@ -208,11 +206,11 @@ def _make_mock_archive(path: Path, bin_name: str, payload: bytes) -> None:
 
 
 def run_self_test() -> None:
-    with tempfile.TemporaryDirectory(prefix="tdl_npm_selftest_") as tmp:
+    with tempfile.TemporaryDirectory(prefix="tdln_npm_selftest_") as tmp:
         tmp_path = Path(tmp)
         artifacts = tmp_path / "dist"
         artifacts.mkdir()
-        stub_sh = b"#!/usr/bin/env sh\necho '{\"name\":\"tdl\",\"version\":\"0.1.0-rc.1\"}'\n"
+        stub_sh = b"#!/usr/bin/env sh\necho '{\"name\":\"tdln\",\"version\":\"0.1.0\"}'\n"
         stub_exe = b"MZ_STUB"
 
         for spec in PLATFORMS:
@@ -220,11 +218,13 @@ def run_self_test() -> None:
             _make_mock_archive(artifacts / spec.archive_name, spec.bin_name, payload)
 
         out_dir = tmp_path / "npm_stage"
-        staged = stage_packages("v0.1.0-rc.1", artifacts, out_dir)
+        staged = stage_packages("v0.1.0", artifacts, out_dir)
         assert len(staged) == 6
 
         root_pkg = json.loads((out_dir / "tdl-next" / "package.json").read_text(encoding="utf-8"))
-        assert root_pkg["version"] == "0.1.0-rc.1"
+        assert root_pkg["version"] == "0.1.0"
+        assert "tdl" not in root_pkg["bin"]
+        assert root_pkg["bin"]["tdln"] == "bin/tdln.js"
         assert len(root_pkg["optionalDependencies"]) == 5
 
         if os.name != "nt" and shutil.which("node"):
@@ -236,27 +236,27 @@ def run_self_test() -> None:
             sys_os = platform.system().lower()
             if sys_os in ("darwin", "linux"):
                 proc = subprocess.run(
-                    ["node", str(out_dir / "tdl-next" / "bin" / "tdl.js"), "version", "--json"],
+                    ["node", str(out_dir / "tdl-next" / "bin" / "tdln.js"), "version", "--json"],
                     capture_output=True,
                     text=True,
                     check=True,
                 )
                 parsed = json.loads(proc.stdout)
-                assert parsed["name"] == "tdl"
+                assert parsed["name"] == "tdln"
 
         oversized_tar = tmp_path / "oversized.tar.gz"
-        _make_mock_archive(oversized_tar, "tdl", b"x" * 64)
+        _make_mock_archive(oversized_tar, "tdln", b"x" * 64)
         try:
-            extract_binary(oversized_tar, "tdl", tmp_path / "out_tdl", max_bytes=32)
+            extract_binary(oversized_tar, "tdln", tmp_path / "out_tdln", max_bytes=32)
         except ValueError as exc:
             assert "exceeds limit" in str(exc)
         else:
             raise AssertionError("expected oversized tar member to be rejected")
 
         oversized_zip = tmp_path / "oversized.zip"
-        _make_mock_archive(oversized_zip, "tdl.exe", b"x" * 64)
+        _make_mock_archive(oversized_zip, "tdln.exe", b"x" * 64)
         try:
-            extract_binary(oversized_zip, "tdl.exe", tmp_path / "out_tdl.exe", max_bytes=32)
+            extract_binary(oversized_zip, "tdln.exe", tmp_path / "out_tdln.exe", max_bytes=32)
         except ValueError as exc:
             assert "exceeds limit" in str(exc)
         else:

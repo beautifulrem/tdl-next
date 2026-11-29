@@ -8,27 +8,27 @@ COPY crates ./crates
 RUN --mount=type=cache,target=/usr/local/cargo/registry \
     --mount=type=cache,target=/usr/local/cargo/git \
     --mount=type=cache,target=/src/target \
-    cargo build --release --locked --bin tdl && \
-    cp /src/target/release/tdl /usr/local/bin/tdl
+    cargo build --release --locked --bin tdln && \
+    cp /src/target/release/tdln /usr/local/bin/tdln
 
 FROM debian:bookworm-slim
 
 RUN apt-get update && \
     apt-get install -y --no-install-recommends ca-certificates && \
     rm -rf /var/lib/apt/lists/* && \
-    groupadd -g 10001 tdl && \
-    useradd -u 10001 -g 10001 -m -d /home/tdl -s /usr/sbin/nologin tdl && \
+    groupadd -g 10001 tdln && \
+    useradd -u 10001 -g 10001 -m -d /home/tdln -s /usr/sbin/nologin tdln && \
     mkdir -p /data /downloads && \
-    chown -R 10001:10001 /data /downloads /home/tdl
+    chown -R 10001:10001 /data /downloads /home/tdln
 
-COPY --from=builder --chmod=0755 /usr/local/bin/tdl /usr/local/bin/tdl
+COPY --from=builder --chmod=0755 /usr/local/bin/tdln /usr/local/bin/tdln
 
 USER 10001:10001
 WORKDIR /downloads
-ENV HOME=/home/tdl \
-    TDL_DATA_DIR=/data \
-    TDL_DISABLE_KEYRING=1
+ENV HOME=/home/tdln \
+    TDLN_DATA_DIR=/data \
+    TDLN_DISABLE_KEYRING=1
 
 VOLUME ["/data", "/downloads"]
-ENTRYPOINT ["tdl"]
+ENTRYPOINT ["tdln"]
 CMD ["--help"]
