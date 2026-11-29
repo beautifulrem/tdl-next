@@ -5,6 +5,7 @@ use std::path::{Path, PathBuf};
 use serde::{Deserialize, Serialize};
 use tdl_core::TransferId;
 use tdl_protocol::{HistoryQuery, ParticipantFilter, PeerIdKind, ProtocolError, UserSummary};
+use tokio::io::AsyncWriteExt;
 
 use crate::cancel::CancelToken;
 use crate::engine::EngineHandle;
@@ -366,10 +367,18 @@ async fn stream_export_chat_to_file(
     takeout_id: Option<tdl_protocol::TakeoutSessionId>,
     cancel: &CancelToken,
 ) -> Result<ChatExportSummary, EngineError> {
-    let (part_path, mut writer, mut guard) = open_atomic_json_part(&opts.output)?;
+    let out_path = opts.output.clone();
+    let (part_path, std_file, guard) =
+        tokio::task::spawn_blocking(move || open_atomic_json_part_raw(&out_path))
+            .await
+            .map_err(|e| EngineError::Io(format!("open chat export file task panicked: {e}")))??;
     let out_str = opts.output.display().to_string();
+    let mut async_file = tokio::fs::File::from_std(std_file);
 
-    write!(writer, "{{\"id\":{json_chat_id},\"messages\":[")
+    let header = format!("{{\"id\":{json_chat_id},\"messages\":[");
+    async_file
+        .write_all(header.as_bytes())
+        .await
         .map_err(|e| EngineError::from_io_with_path(&out_str, e))?;
 
     let (mut offset_id, mut offset_date) = match export_type {
@@ -420,6 +429,7 @@ async fn stream_export_chat_to_file(
 
         let last_msg_id = batch.last().map(|m| m.id);
         let mut stop_pagination = false;
+        let mut page_buf = Vec::new();
 
         for msg in batch {
             match export_type {
@@ -472,11 +482,9 @@ async fn stream_export_chat_to_file(
             };
 
             if exported_count > 0 {
-                writer
-                    .write_all(b",")
-                    .map_err(|e| EngineError::from_io_with_path(&out_str, e))?;
+                page_buf.push(b',');
             }
-            serde_json::to_writer(&mut writer, &item)
+            serde_json::to_writer(&mut page_buf, &item)
                 .map_err(|e| EngineError::Io(format!("serialize export message: {e}")))?;
             exported_count += 1;
 
@@ -484,6 +492,13 @@ async fn stream_export_chat_to_file(
                 stop_pagination = true;
                 break;
             }
+        }
+
+        if !page_buf.is_empty() {
+            async_file
+                .write_all(&page_buf)
+                .await
+                .map_err(|e| EngineError::from_io_with_path(&out_str, e))?;
         }
 
         if stop_pagination {
@@ -503,10 +518,22 @@ async fn stream_export_chat_to_file(
         offset_id = next_id;
     }
 
-    writer
+    async_file
         .write_all(b"]}")
+        .await
         .map_err(|e| EngineError::from_io_with_path(&out_str, e))?;
-    finalize_atomic_json_part(writer, &part_path, &opts.output, &mut guard)?;
+    async_file
+        .flush()
+        .await
+        .map_err(|e| EngineError::from_io_with_path(&out_str, e))?;
+    let std_file = async_file.into_std().await;
+    let target_out = opts.output.clone();
+    tokio::task::spawn_blocking(move || {
+        let mut guard = guard;
+        finalize_atomic_json_file(std_file, &part_path, &target_out, &mut guard)
+    })
+    .await
+    .map_err(|e| EngineError::Io(format!("finalize chat export task panicked: {e}")))??;
 
     Ok(ChatExportSummary {
         chat_id: json_chat_id,
@@ -579,9 +606,6 @@ pub(crate) async fn export_users(
         }
     }
 
-    let (part_path, mut writer, mut guard) = open_atomic_json_part(&opts.output)?;
-    let out_str = opts.output.display().to_string();
-
     let payload = serde_json::json!({
         "id": peer.id,
         "users": format_user_bucket(&buckets[0].2, opts.raw),
@@ -591,12 +615,19 @@ pub(crate) async fn export_users(
         "bots": format_user_bucket(&buckets[4].2, opts.raw),
     });
 
-    serde_json::to_writer_pretty(&mut writer, &payload)
-        .map_err(|e| EngineError::Io(format!("serialize users JSON: {e}")))?;
-    writer
-        .write_all(b"\n")
-        .map_err(|e| EngineError::from_io_with_path(&out_str, e))?;
-    finalize_atomic_json_part(writer, &part_path, &opts.output, &mut guard)?;
+    let target_out = opts.output.clone();
+    tokio::task::spawn_blocking(move || -> Result<(), EngineError> {
+        let (part_path, mut writer, mut guard) = open_atomic_json_part(&target_out)?;
+        let out_str = target_out.display().to_string();
+        serde_json::to_writer_pretty(&mut writer, &payload)
+            .map_err(|e| EngineError::Io(format!("serialize users JSON: {e}")))?;
+        writer
+            .write_all(b"\n")
+            .map_err(|e| EngineError::from_io_with_path(&out_str, e))?;
+        finalize_atomic_json_part(writer, &part_path, &target_out, &mut guard)
+    })
+    .await
+    .map_err(|e| EngineError::Io(format!("export users write task panicked: {e}")))??;
 
     Ok(ChatUsersSummary {
         chat_id: peer.id,
@@ -669,6 +700,11 @@ fn normalize_export_type(ty: ChatExportType) -> Result<ChatExportType, EngineErr
 fn open_atomic_json_part(
     output: &Path,
 ) -> Result<(PathBuf, BufWriter<File>, PartFileGuard), EngineError> {
+    let (part_path, file, guard) = open_atomic_json_part_raw(output)?;
+    Ok((part_path, BufWriter::new(file), guard))
+}
+
+fn open_atomic_json_part_raw(output: &Path) -> Result<(PathBuf, File, PartFileGuard), EngineError> {
     if let Some(parent) = output.parent()
         && !parent.as_os_str().is_empty()
         && !parent.exists()
@@ -715,7 +751,7 @@ fn open_atomic_json_part(
 
     Ok((
         part_path.clone(),
-        BufWriter::new(file),
+        file,
         PartFileGuard {
             path: part_path,
             active: true,
@@ -747,6 +783,16 @@ fn finalize_atomic_json_part(
     let file = writer
         .into_inner()
         .map_err(|e| EngineError::Io(e.to_string()))?;
+    finalize_atomic_json_file(file, part_path, target_path, guard)
+}
+
+fn finalize_atomic_json_file(
+    file: File,
+    part_path: &Path,
+    target_path: &Path,
+    guard: &mut PartFileGuard,
+) -> Result<(), EngineError> {
+    let part_str = part_path.display().to_string();
     file.sync_all()
         .map_err(|e| EngineError::from_io_with_path(&part_str, e))?;
     drop(file);

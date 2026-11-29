@@ -1,7 +1,6 @@
 use std::fs::File;
-use std::io::Write;
 use std::net::IpAddr;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
 use futures_util::StreamExt;
@@ -9,6 +8,7 @@ use rustls_pki_types::CertificateDer;
 use rustls_pki_types::pem::PemObject as _;
 use sha2::{Digest as _, Sha256};
 use tdl_protocol::ProxyConfig;
+use tokio::io::AsyncWriteExt;
 use url::Url;
 
 use super::verify::encode_hex_lower;
@@ -75,7 +75,29 @@ pub(super) fn parse_and_validate_asset_url(
     Ok(url)
 }
 
-pub(super) fn build_update_http_client(
+static UPDATE_NATIVE_ROOTS: OnceLock<Arc<rustls::RootCertStore>> = OnceLock::new();
+
+fn init_update_native_roots() -> Arc<rustls::RootCertStore> {
+    Arc::clone(UPDATE_NATIVE_ROOTS.get_or_init(|| {
+        let mut store = rustls::RootCertStore::empty();
+        let native = rustls_native_certs::load_native_certs();
+        for cert in native.certs {
+            let _ = store.add(cert);
+        }
+        Arc::new(store)
+    }))
+}
+
+async fn load_update_native_roots() -> Result<Arc<rustls::RootCertStore>, EngineError> {
+    if let Some(cached) = UPDATE_NATIVE_ROOTS.get() {
+        return Ok(Arc::clone(cached));
+    }
+    tokio::task::spawn_blocking(init_update_native_roots)
+        .await
+        .map_err(|e| EngineError::Io(format!("native TLS root loader panicked: {e}")))
+}
+
+pub(super) async fn build_update_http_client(
     engine: &EngineHandle,
     allow_custom_base: bool,
 ) -> Result<reqwest::Client, EngineError> {
@@ -92,11 +114,7 @@ pub(super) fn build_update_http_client(
         ));
     }
 
-    let mut root_store = rustls::RootCertStore::empty();
-    let native = rustls_native_certs::load_native_certs();
-    for cert in native.certs {
-        let _ = root_store.add(cert);
-    }
+    let native_roots = load_update_native_roots().await?;
 
     let mut custom_pem: Option<Vec<u8>> = match &app.proxy {
         ProxyConfig::HttpConnect {
@@ -108,14 +126,16 @@ pub(super) fn build_update_http_client(
     if custom_pem.is_none()
         && let Some(ref ca_path) = app.custom_ca_pem_path
     {
-        custom_pem = Some(std::fs::read(ca_path).map_err(|e| {
+        let ca_path_owned = ca_path.clone();
+        custom_pem = Some(tokio::fs::read(&ca_path_owned).await.map_err(|e| {
             EngineError::InvalidInput(format!(
                 "failed to read custom CA PEM '{}': {e}",
-                ca_path.display()
+                ca_path_owned.display()
             ))
         })?);
     }
-    if let Some(pem_bytes) = custom_pem {
+    let root_store_arc: Arc<rustls::RootCertStore> = if let Some(pem_bytes) = custom_pem {
+        let mut root_store = (*native_roots).clone();
         let mut added = 0usize;
         for cert_res in CertificateDer::pem_slice_iter(&pem_bytes) {
             let cert = cert_res.map_err(|e| {
@@ -131,9 +151,12 @@ pub(super) fn build_update_http_client(
                 "custom CA PEM contained zero certificates".to_string(),
             ));
         }
-    }
+        Arc::new(root_store)
+    } else {
+        native_roots
+    };
 
-    if root_store.is_empty() {
+    if root_store_arc.is_empty() {
         return Err(EngineError::Protocol(
             "no trusted TLS root certificates available for self-update".to_string(),
         ));
@@ -144,7 +167,7 @@ pub(super) fn build_update_http_client(
     ))
     .with_safe_default_protocol_versions()
     .map_err(|e| EngineError::Protocol(format!("rustls TLS version setup failed: {e}")))?
-    .with_root_certificates(root_store)
+    .with_root_certificates(root_store_arc)
     .with_no_client_auth();
 
     let redirect_policy = reqwest::redirect::Policy::custom(move |attempt| {
@@ -451,6 +474,7 @@ pub(super) async fn stream_download_and_hash(
         )));
     }
 
+    let mut async_file = tokio::fs::File::from_std(out_file.try_clone()?);
     let mut hasher = Sha256::new();
     let mut written: u64 = 0;
     let mut stream = resp.bytes_stream();
@@ -471,9 +495,13 @@ pub(super) async fn stream_download_and_hash(
             )));
         }
         hasher.update(&chunk);
-        out_file.write_all(&chunk)?;
+        async_file.write_all(&chunk).await?;
     }
-    out_file.flush()?;
+    async_file.flush().await?;
+    let std_file = async_file.into_std().await;
+    tokio::task::spawn_blocking(move || std_file.sync_data())
+        .await
+        .map_err(|e| EngineError::Io(format!("archive fsync task panicked: {e}")))??;
     let digest: [u8; 32] = hasher.finalize().into();
     Ok(encode_hex_lower(&digest))
 }

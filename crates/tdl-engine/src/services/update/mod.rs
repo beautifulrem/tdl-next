@@ -126,7 +126,7 @@ pub(crate) async fn check_update(
         return Err(EngineError::Canceled);
     }
     let has_custom_base = has_custom_update_base(engine, opts.base_url.as_deref());
-    let client = build_update_http_client(engine, has_custom_base)?;
+    let client = build_update_http_client(engine, has_custom_base).await?;
     check_update_with_client(engine, &client, &opts, cancel).await
 }
 
@@ -242,7 +242,7 @@ pub(crate) async fn apply_update(
     .map_err(|e| EngineError::Io(format!("preflight executable task panicked: {e}")))??;
 
     let has_custom_base = has_custom_update_base(engine, opts.base_url.as_deref());
-    let client = build_update_http_client(engine, has_custom_base)?;
+    let client = build_update_http_client(engine, has_custom_base).await?;
     let check = check_update_with_client(engine, &client, &opts, cancel).await?;
 
     if !check.update_available && !opts.force {

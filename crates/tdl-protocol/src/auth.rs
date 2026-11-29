@@ -204,7 +204,14 @@ pub(crate) async fn check_password_rpc(
         ProtocolError::ProtocolViolation("account.password missing current_algo".to_string())
     })?;
     let (_s1, _s2, p, g) = extract_algo_params(algo)?;
-    if !check_p_and_g(p, g) {
+    let initial_p = p.clone();
+    let initial_g = *g;
+    let initial_valid = tokio::task::spawn_blocking(move || check_p_and_g(&initial_p, &initial_g))
+        .await
+        .map_err(|e| {
+            ProtocolError::ProtocolViolation(format!("2FA DH validation task panicked: {e}"))
+        })?;
+    if !initial_valid {
         let fresh = fetch_password_challenge(handle, home_dc, reconnect_timeout).await?;
         pwd = *fresh.password_tl;
     }
@@ -213,12 +220,6 @@ pub(crate) async fn check_password_rpc(
         ProtocolError::ProtocolViolation("account.password missing current_algo".to_string())
     })?;
     let (s1, s2, p, g) = extract_algo_params(algo)?;
-    if !check_p_and_g(p, g) {
-        return Err(ProtocolError::ProtocolViolation(
-            "invalid 2FA DH parameters from server".to_string(),
-        ));
-    }
-
     let g_b = pwd.srp_b.as_ref().ok_or_else(|| {
         ProtocolError::ProtocolViolation("account.password missing srp_b".to_string())
     })?;
@@ -226,15 +227,34 @@ pub(crate) async fn check_password_rpc(
         ProtocolError::ProtocolViolation("account.password missing srp_id".to_string())
     })?;
 
-    let (m1, g_a) = calculate_2fa(
-        s1,
-        s2,
-        p,
-        g,
-        g_b.clone(),
-        pwd.secure_random.clone(),
-        password,
-    );
+    let s1_owned = s1.clone();
+    let s2_owned = s2.clone();
+    let p_owned = p.clone();
+    let g_val = *g;
+    let g_b_owned = g_b.clone();
+    let secure_random = pwd.secure_random.clone();
+    let mut pw_owned = password.to_vec();
+    let (m1, g_a) = tokio::task::spawn_blocking(move || {
+        let res = if !check_p_and_g(&p_owned, &g_val) {
+            Err(ProtocolError::ProtocolViolation(
+                "invalid 2FA DH parameters from server".to_string(),
+            ))
+        } else {
+            Ok(calculate_2fa(
+                &s1_owned,
+                &s2_owned,
+                &p_owned,
+                &g_val,
+                g_b_owned,
+                secure_random,
+                &pw_owned,
+            ))
+        };
+        pw_owned.fill(0);
+        res
+    })
+    .await
+    .map_err(|e| ProtocolError::ProtocolViolation(format!("2FA SRP task panicked: {e}")))??;
     let req = tl::functions::auth::CheckPassword {
         password: tl::enums::InputCheckPasswordSrp::Srp(tl::types::InputCheckPasswordSrp {
             srp_id,
