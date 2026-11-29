@@ -7,11 +7,10 @@ use futures_util::StreamExt;
 use rustls_pki_types::CertificateDer;
 use rustls_pki_types::pem::PemObject as _;
 use sha2::{Digest as _, Sha256};
-use tdl_protocol::ProxyConfig;
+use tdl_protocol::{ProxyConfig, encode_hex_lower};
 use tokio::io::AsyncWriteExt;
 use url::Url;
 
-use super::verify::encode_hex_lower;
 use super::{DEFAULT_UPDATE_BASE_URL, MAX_RELEASE_JSON_BYTES, UPDATE_REPO_NAME, UPDATE_REPO_OWNER};
 use crate::cancel::CancelToken;
 use crate::engine::EngineHandle;

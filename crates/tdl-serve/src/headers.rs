@@ -1,5 +1,6 @@
 use http::HeaderValue;
 use percent_encoding::{AsciiSet, CONTROLS, utf8_percent_encode};
+use tdl_core::is_bidi_control;
 
 const MAX_DISPOSITION_FILENAME_BYTES: usize = 255;
 
@@ -27,24 +28,6 @@ const RFC5987_ENCODE_SET: &AsciiSet = &CONTROLS
     .add(b'{')
     .add(b'}');
 
-fn is_bidi_control(ch: char) -> bool {
-    matches!(
-        ch,
-        '\u{200E}' | '\u{200F}' | '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}'
-    )
-}
-
-fn floor_utf8_prefix(s: &str, max_bytes: usize) -> &str {
-    if s.len() <= max_bytes {
-        return s;
-    }
-    let mut end = max_bytes;
-    while end > 0 && !s.is_char_boundary(end) {
-        end -= 1;
-    }
-    &s[..end]
-}
-
 fn cap_filename_utf8(name: String, max_bytes: usize) -> String {
     if name.len() <= max_bytes {
         return name;
@@ -53,13 +36,14 @@ fn cap_filename_utf8(name: String, max_bytes: usize) -> String {
         let ext = &name[dot_idx..];
         if dot_idx > 0 && ext.len() > 1 && ext.len() <= 16 && ext.len() < max_bytes {
             let stem_budget = max_bytes - ext.len();
-            let stem = floor_utf8_prefix(&name[..dot_idx], stem_budget);
+            let raw_stem = &name[..dot_idx];
+            let stem = &raw_stem[..raw_stem.floor_char_boundary(stem_budget)];
             if !stem.is_empty() {
                 return format!("{stem}{ext}");
             }
         }
     }
-    let truncated = floor_utf8_prefix(&name, max_bytes).trim();
+    let truncated = name[..name.floor_char_boundary(max_bytes)].trim();
     if truncated.is_empty() || truncated == "." || truncated == ".." {
         "download.bin".to_string()
     } else {

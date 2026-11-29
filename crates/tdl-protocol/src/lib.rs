@@ -44,3 +44,26 @@ pub use types::{
     SendExistingMediaItem, SendExistingMediaRequest, SendMediaRequest, SendTextRequest,
     TakeoutConfig, TakeoutSessionId, UploadedFileDescriptor, UserSummary, VideoMeta,
 };
+
+/// Encodes `bytes` as lowercase hexadecimal ASCII without separators.
+pub fn encode_hex_lower(bytes: &[u8]) -> String {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for &b in bytes {
+        out.push(HEX[(b >> 4) as usize] as char);
+        out.push(HEX[(b & 0x0f) as usize] as char);
+    }
+    out
+}
+
+/// Constant-time byte-slice equality comparison (returns `false` when lengths differ).
+pub fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for (&x, &y) in a.iter().zip(b.iter()) {
+        diff |= x ^ y;
+    }
+    diff == 0
+}

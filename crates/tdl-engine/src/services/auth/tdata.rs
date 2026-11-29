@@ -9,7 +9,7 @@ use tdl_core::{
     AppProfile, TdataAccount, TdataReader, account_data_prefix, discover_tdata_paths,
     open_tdf_file, parse_key_data, tdesktop_file_key,
 };
-use tdl_protocol::{SessionSnapshot, SnapshotDcOption, SnapshotUpdatesState};
+use tdl_protocol::{SessionSnapshot, SnapshotDcOption, SnapshotUpdatesState, encode_hex_lower};
 use zeroize::Zeroizing;
 
 use super::{
@@ -495,7 +495,7 @@ fn tdata_account_to_snapshot(account: &TdataAccount) -> SessionSnapshot {
     }
 
     for (&dc_id, key) in &account.authorization.keys {
-        let hex = encode_hex_bytes(key.as_bytes());
+        let hex = encode_hex_lower(key.as_bytes());
         match dc_map.entry(dc_id) {
             std::collections::btree_map::Entry::Occupied(mut occ) => {
                 occ.get_mut().auth_key_hex = Some(hex);
@@ -536,14 +536,4 @@ fn tdata_account_to_snapshot(account: &TdataAccount) -> SessionSnapshot {
         media_only_endpoints,
         cdn_endpoints,
     }
-}
-
-fn encode_hex_bytes(bytes: &[u8; 256]) -> String {
-    const HEX: &[u8; 16] = b"0123456789abcdef";
-    let mut out = String::with_capacity(512);
-    for &b in bytes {
-        out.push(HEX[(b >> 4) as usize] as char);
-        out.push(HEX[(b & 0x0f) as usize] as char);
-    }
-    out
 }

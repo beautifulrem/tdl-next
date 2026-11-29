@@ -240,15 +240,6 @@ where
         .map_err(|e| StorageError::Io(format!("secret task panicked: {e}")))?
 }
 
-pub(crate) fn encode_hex_256(bytes: &[u8; 256]) -> String {
-    let mut s = String::with_capacity(512);
-    for b in bytes {
-        use std::fmt::Write as _;
-        let _ = write!(s, "{b:02x}");
-    }
-    s
-}
-
 pub(crate) fn decode_hex_256_zeroizing(hex: &str) -> Result<Zeroizing<[u8; 256]>, StorageError> {
     if hex.len() != 512 {
         return Err(StorageError::VaultCorrupted(format!(

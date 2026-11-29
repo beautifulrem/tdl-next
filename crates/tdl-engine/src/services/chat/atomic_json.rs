@@ -51,7 +51,7 @@ pub(super) fn open_atomic_json_part_raw(
         .ok_or_else(|| EngineError::UnsafePath("output path missing file name".to_string()))?;
     let suffix = format!(".{}.part", TransferId::new().as_uuid().simple());
     let max_prefix_bytes = 255usize.saturating_sub(1 + suffix.len());
-    let bounded_prefix = truncate_utf8_boundary(file_name, max_prefix_bytes);
+    let bounded_prefix = &file_name[..file_name.floor_char_boundary(max_prefix_bytes)];
     let part_name = if bounded_prefix.is_empty() {
         format!(".export{suffix}")
     } else {
@@ -81,17 +81,6 @@ pub(super) fn open_atomic_json_part_raw(
             active: true,
         },
     ))
-}
-
-fn truncate_utf8_boundary(s: &str, max_bytes: usize) -> &str {
-    if s.len() <= max_bytes {
-        return s;
-    }
-    let mut end = max_bytes;
-    while end > 0 && !s.is_char_boundary(end) {
-        end -= 1;
-    }
-    &s[..end]
 }
 
 pub(super) fn finalize_atomic_json_part(

@@ -3,12 +3,11 @@ use std::collections::{BTreeMap, HashMap};
 use tdl_core::{AppProfile, Namespace};
 use tdl_protocol::{
     PeerIdKind, SessionSnapshot, SnapshotDcOption, SnapshotPeer, SnapshotUpdatesState,
+    encode_hex_lower,
 };
 use zeroize::Zeroizing;
 
-use super::{
-    AccountCredentials, SecretStore, decode_hex_256_zeroizing, encode_hex_256, run_secret_blocking,
-};
+use super::{AccountCredentials, SecretStore, decode_hex_256_zeroizing, run_secret_blocking};
 use crate::error::StorageError;
 use crate::handle::StorageHandle;
 use crate::models::{CachedPeerRecord, DcEndpointRecord};
@@ -162,7 +161,10 @@ pub fn rehydrate_session_snapshot(
             cdn_endpoints.insert(ep.dc_id, parsed);
         }
 
-        let auth_key_hex = creds.dc_auth_keys.get(&ep.dc_id).map(|k| encode_hex_256(k));
+        let auth_key_hex = creds
+            .dc_auth_keys
+            .get(&ep.dc_id)
+            .map(|k| encode_hex_lower(&k[..]));
         let has_addr = !ipv4.ip().is_unspecified() && ipv4.port() != 0
             || !ipv6.ip().is_unspecified() && ipv6.port() != 0;
         if has_addr || auth_key_hex.is_some() {

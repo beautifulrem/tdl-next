@@ -7,6 +7,7 @@ use aes::cipher::{Array, BlockCipherDecrypt, BlockCipherEncrypt, KeyInit};
 use pbkdf2::pbkdf2_hmac;
 use sha1::{Digest as _, Sha1};
 use sha2::Sha512;
+use tdl_protocol::constant_time_eq;
 use zeroize::Zeroizing;
 
 use super::{MAX_TDF_FILE_BYTES, STRONG_ITERATIONS_COUNT, TDF_MAGIC};
@@ -326,15 +327,4 @@ pub fn compute_auth_key_id(auth_key: &[u8; 256]) -> i64 {
     let mut tail = [0u8; 8];
     tail.copy_from_slice(&digest[12..20]);
     i64::from_le_bytes(tail)
-}
-
-fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
-    if a.len() != b.len() {
-        return false;
-    }
-    let mut diff = 0u8;
-    for (&x, &y) in a.iter().zip(b.iter()) {
-        diff |= x ^ y;
-    }
-    diff == 0
 }

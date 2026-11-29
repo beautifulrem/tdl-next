@@ -22,7 +22,8 @@ use client::{
     fetch_release_metadata, has_custom_update_base, parse_and_validate_asset_url,
     stream_download_and_hash,
 };
-use verify::{constant_time_eq_ascii, verify_release_signature};
+use tdl_protocol::constant_time_eq;
+use verify::verify_release_signature;
 
 pub const UPDATE_REPO_OWNER: &str = "beautifulrem";
 pub const UPDATE_REPO_NAME: &str = "tdl-next";
@@ -300,7 +301,7 @@ pub(crate) async fn apply_update(
     )
     .await?;
 
-    if !constant_time_eq_ascii(&actual_sha256, expected_sha256) {
+    if !constant_time_eq(actual_sha256.as_bytes(), expected_sha256.as_bytes()) {
         return Err(EngineError::Integrity(format!(
             "SHA-256 mismatch for '{}': expected {expected_sha256}, got {actual_sha256}",
             check.asset_name

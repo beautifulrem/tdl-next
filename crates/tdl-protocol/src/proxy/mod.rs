@@ -226,8 +226,8 @@ impl LoopbackSocksBridge {
         let mut secret = [0u8; 32];
         getrandom::fill(&mut secret)
             .map_err(|e| ProtocolError::ProxyError(format!("RNG failed: {e}")))?;
-        let username = hex_encode(&secret[..16]);
-        let password = hex_encode(&secret[16..]);
+        let username = crate::encode_hex_lower(&secret[..16]);
+        let password = crate::encode_hex_lower(&secret[16..]);
 
         let tls_connector = build_tls_connector(&config).await?;
         let listener = TcpListener::bind("127.0.0.1:0")
@@ -330,24 +330,4 @@ fn format_authority(host: &str, port: u16) -> String {
     } else {
         format!("{host}:{port}")
     }
-}
-
-fn hex_encode(bytes: &[u8]) -> String {
-    let mut s = String::with_capacity(bytes.len() * 2);
-    for b in bytes {
-        use std::fmt::Write as _;
-        let _ = write!(s, "{b:02x}");
-    }
-    s
-}
-
-fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
-    if a.len() != b.len() {
-        return false;
-    }
-    let mut diff = 0u8;
-    for (x, y) in a.iter().zip(b.iter()) {
-        diff |= x ^ y;
-    }
-    diff == 0
 }

@@ -135,14 +135,7 @@ pub fn sanitize_filename_component(input: &str, max_bytes: usize) -> Result<Stri
 }
 
 pub(crate) fn truncate_utf8_floor(s: &str, max_bytes: usize) -> &str {
-    if s.len() <= max_bytes {
-        return s;
-    }
-    let mut idx = max_bytes;
-    while idx > 0 && !s.is_char_boundary(idx) {
-        idx -= 1;
-    }
-    &s[..idx]
+    &s[..s.floor_char_boundary(max_bytes)]
 }
 
 fn truncate_utf8_preserving_ext(s: &str, max_bytes: usize) -> String {

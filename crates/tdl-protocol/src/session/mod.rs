@@ -239,7 +239,7 @@ impl TdlSession {
                 id: dc.id,
                 ipv4: dc.ipv4,
                 ipv6: dc.ipv6,
-                auth_key_hex: dc.auth_key.as_ref().map(encode_hex_256),
+                auth_key_hex: dc.auth_key.as_ref().map(|k| crate::encode_hex_lower(k)),
             })
             .collect();
         dc_options.sort_by_key(|d| d.id);
@@ -697,15 +697,6 @@ pub(super) fn split_v4_v6(addr: SocketAddr) -> (SocketAddrV4, SocketAddrV6) {
         ),
         SocketAddr::V6(v6) => (SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, 0), v6),
     }
-}
-
-fn encode_hex_256(bytes: &[u8; 256]) -> String {
-    let mut s = String::with_capacity(512);
-    for b in bytes {
-        use std::fmt::Write as _;
-        let _ = write!(s, "{b:02x}");
-    }
-    s
 }
 
 fn decode_hex_256(hex: &str) -> Option<[u8; 256]> {

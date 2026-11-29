@@ -3,6 +3,7 @@ use std::path::Path;
 
 use tdl_core::CoreError;
 use tdl_core::tdata::*;
+use tdl_protocol::encode_hex_lower as hex_encode;
 use tempfile::tempdir;
 
 fn hex_decode(s: &str) -> Vec<u8> {
@@ -11,15 +12,6 @@ fn hex_decode(s: &str) -> Vec<u8> {
         .step_by(2)
         .map(|i| u8::from_str_radix(&s[i..i + 2], 16).expect("hex"))
         .collect()
-}
-
-fn hex_encode(bytes: &[u8]) -> String {
-    let mut s = String::with_capacity(bytes.len() * 2);
-    for b in bytes {
-        use std::fmt::Write as _;
-        let _ = write!(s, "{b:02x}");
-    }
-    s
 }
 
 fn write_array_be(out: &mut Vec<u8>, data: &[u8]) {

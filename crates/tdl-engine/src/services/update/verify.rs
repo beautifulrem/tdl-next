@@ -239,24 +239,3 @@ fn decode_pem_block(pem: &str, label: &str) -> Result<Vec<u8>, EngineError> {
         .decode(body)
         .map_err(|e| EngineError::InvalidInput(format!("invalid PEM base64 body: {e}")))
 }
-
-pub(super) fn encode_hex_lower(bytes: &[u8]) -> String {
-    const HEX: &[u8; 16] = b"0123456789abcdef";
-    let mut out = String::with_capacity(bytes.len() * 2);
-    for &b in bytes {
-        out.push(HEX[(b >> 4) as usize] as char);
-        out.push(HEX[(b & 0x0f) as usize] as char);
-    }
-    out
-}
-
-pub(super) fn constant_time_eq_ascii(a: &str, b: &str) -> bool {
-    if a.len() != b.len() {
-        return false;
-    }
-    let mut diff = 0u8;
-    for (x, y) in a.bytes().zip(b.bytes()) {
-        diff |= x ^ y;
-    }
-    diff == 0
-}

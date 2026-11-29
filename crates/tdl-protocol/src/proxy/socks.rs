@@ -6,7 +6,8 @@ use tokio::net::TcpStream;
 use tokio_rustls::TlsConnector;
 
 use super::http_connect::dial_upstream;
-use super::{ProxyConfig, constant_time_eq, format_authority};
+use super::{ProxyConfig, format_authority};
+use crate::constant_time_eq;
 use crate::error::ProtocolError;
 
 pub(super) async fn handle_socks5_client(

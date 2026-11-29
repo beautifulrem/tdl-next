@@ -333,7 +333,7 @@ async fn handle_http(req: Request<Incoming>, state: Arc<MockUpdateState>) -> Res
             let mut checksums_txt = String::new();
             for &(asset_name, _) in SUPPORTED_ASSETS {
                 if let Some(bytes) = archives.get(asset_name) {
-                    let mut digest = encode_hex(&Sha256::digest(bytes));
+                    let mut digest = tdl_protocol::encode_hex_lower(&Sha256::digest(bytes));
                     if faults.tamper_checksum {
                         digest = "0".repeat(64);
                     }
@@ -485,14 +485,4 @@ fn build_zip_archive(bin_name: &str, payload: &[u8], faults: &MockUpdateFaults) 
         let _ = zw.finish();
     }
     buf.into_inner()
-}
-
-fn encode_hex(bytes: &[u8]) -> String {
-    const HEX: &[u8; 16] = b"0123456789abcdef";
-    let mut out = String::with_capacity(bytes.len() * 2);
-    for &b in bytes {
-        out.push(HEX[(b >> 4) as usize] as char);
-        out.push(HEX[(b & 0x0f) as usize] as char);
-    }
-    out
 }
