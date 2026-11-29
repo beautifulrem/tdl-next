@@ -34,6 +34,7 @@ const TASK_LOCK_SHARDS: usize = 64;
 pub(super) struct StorageInner {
     pub(super) db_path: PathBuf,
     pub(super) writer_tx: mpsc::Sender<WriteCommand>,
+    pub(super) writer_join: tokio::sync::Mutex<Option<tokio::task::JoinHandle<()>>>,
     pub(super) read_pool: WalReadPool,
     pub(super) overlay: OverlayMap,
     pub(super) flush_seq: Arc<AtomicU64>,
@@ -95,7 +96,7 @@ impl StorageHandle {
             metrics: Arc::clone(&metrics),
         };
 
-        tokio::task::spawn_blocking(move || {
+        let writer_join = tokio::task::spawn_blocking(move || {
             run_writer_actor(rt, writer_conn, writer_rx, cfg);
         });
 
@@ -107,6 +108,7 @@ impl StorageHandle {
             inner: Arc::new(StorageInner {
                 db_path,
                 writer_tx,
+                writer_join: tokio::sync::Mutex::new(Some(writer_join)),
                 read_pool,
                 overlay,
                 flush_seq,
@@ -456,11 +458,24 @@ impl StorageHandle {
         reconcile_storage(self, now_ms).await
     }
 
-    /// Gracefully flushes all pending writes, checkpoints WAL (`TRUNCATE`), enforces `0o600` on
-    /// database files, and shuts down the writer actor.
+    /// Gracefully drains pooled WAL readers, flushes pending writes, checkpoints WAL (`TRUNCATE`),
+    /// closes the writer SQLite handle, and awaits writer thread termination.
     pub async fn shutdown(self) -> Result<(), StorageError> {
-        self.send_write(|reply| WriteCommand::Shutdown { reply })
+        self.inner.read_pool.shutdown().await;
+        let join_opt = self.inner.writer_join.lock().await.take();
+        let Some(join) = join_opt else {
+            return Ok(());
+        };
+        let res = match self
+            .send_write(|reply| WriteCommand::Shutdown { reply })
             .await
+        {
+            Ok(()) => Ok(()),
+            Err(StorageError::ActorClosed) => Ok(()),
+            Err(e) => Err(e),
+        };
+        let _ = join.await;
+        res
     }
 
     pub(crate) fn app_kind_label(profile: &AppProfile) -> &'static str {

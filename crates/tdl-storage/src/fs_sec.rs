@@ -9,9 +9,32 @@ use crate::error::StorageError;
 #[cfg(unix)]
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
 
+#[cfg(not(windows))]
+fn symlink_metadata_stable(path: &Path) -> std::io::Result<std::fs::Metadata> {
+    std::fs::symlink_metadata(path)
+}
+
+#[cfg(windows)]
+fn symlink_metadata_stable(path: &Path) -> std::io::Result<std::fs::Metadata> {
+    let mut attempt = 0u32;
+    loop {
+        match std::fs::symlink_metadata(path) {
+            Ok(meta) => return Ok(meta),
+            Err(e) if e.kind() == ErrorKind::PermissionDenied && attempt < 25 => {
+                // On Windows NTFS, recently unlinked SQLite `-wal`/`-shm` sidecars can briefly
+                // sit in `STATUS_DELETE_PENDING` (`PermissionDenied`, os error 5) while an
+                // external filter driver (e.g. Windows Defender) releases its scan handle.
+                attempt += 1;
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            Err(e) => return Err(e),
+        }
+    }
+}
+
 /// Rejects `path` if `symlink_metadata` reveals it is a symlink.
 pub fn reject_symlink_entry(path: &Path) -> Result<(), StorageError> {
-    match std::fs::symlink_metadata(path) {
+    match symlink_metadata_stable(path) {
         Ok(meta) => {
             if meta.file_type().is_symlink() {
                 return Err(StorageError::UnsafePath(format!(
@@ -46,7 +69,7 @@ pub fn ensure_secure_dir(dir: &Path) -> Result<(), StorageError> {
         }
     }
 
-    let meta = std::fs::symlink_metadata(dir)?;
+    let meta = symlink_metadata_stable(dir)?;
     if meta.file_type().is_symlink() {
         return Err(StorageError::UnsafePath(format!(
             "directory '{}' is a symlink",
@@ -69,7 +92,7 @@ pub fn ensure_secure_dir(dir: &Path) -> Result<(), StorageError> {
 
 /// Enforces that `path` (if it exists) is a regular non-symlink file with `0o600` permissions on Unix.
 pub fn enforce_secure_file(path: &Path) -> Result<(), StorageError> {
-    match std::fs::symlink_metadata(path) {
+    match symlink_metadata_stable(path) {
         Ok(meta) => {
             if meta.file_type().is_symlink() {
                 return Err(StorageError::UnsafePath(format!(
@@ -96,7 +119,7 @@ pub fn enforce_secure_file(path: &Path) -> Result<(), StorageError> {
 
 /// Verifies that an existing file is a non-symlink regular file and has no group/other permissions on Unix.
 pub fn verify_strict_existing_file(path: &Path) -> Result<(), StorageError> {
-    let meta = std::fs::symlink_metadata(path)?;
+    let meta = symlink_metadata_stable(path)?;
     if meta.file_type().is_symlink() {
         return Err(StorageError::UnsafePath(format!(
             "refusing symlink file '{}'",

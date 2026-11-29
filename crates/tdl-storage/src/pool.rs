@@ -43,6 +43,7 @@ impl WalReadPool {
             .map_err(|_| StorageError::ActorClosed)?;
         let db_path = self.db_path.clone();
         let idle = Arc::clone(&self.idle);
+        let sem = Arc::clone(&self.semaphore);
         let max_conns = self.max_conns;
 
         tokio::task::spawn_blocking(move || {
@@ -69,7 +70,10 @@ impl WalReadPool {
                 true
             };
 
-            if healthy && !matches!(res, Err(StorageError::DatabaseCorrupted(_))) {
+            if healthy
+                && !sem.is_closed()
+                && !matches!(res, Err(StorageError::DatabaseCorrupted(_)))
+            {
                 let mut guard = idle.lock().unwrap_or_else(|p| p.into_inner());
                 if guard.len() < max_conns {
                     guard.push(conn);
@@ -79,6 +83,32 @@ impl WalReadPool {
         })
         .await
         .map_err(|e| StorageError::Sqlite(format!("read task panicked: {e}")))?
+    }
+
+    /// Drains all in-flight queries and synchronously closes every pooled reader connection so no
+    /// `-wal` / `-shm` file handles outlive the writer connection on Windows.
+    pub(crate) async fn shutdown(&self) {
+        let permits = u32::try_from(self.max_conns).unwrap_or(16);
+        let acquired = if !self.semaphore.is_closed() {
+            self.semaphore
+                .clone()
+                .acquire_many_owned(permits)
+                .await
+                .ok()
+        } else {
+            None
+        };
+        self.semaphore.close();
+        let idle = Arc::clone(&self.idle);
+        let _ = tokio::task::spawn_blocking(move || {
+            let conns: Vec<Connection> = {
+                let mut guard = idle.lock().unwrap_or_else(|p| p.into_inner());
+                std::mem::take(&mut *guard)
+            };
+            drop(conns);
+            drop(acquired);
+        })
+        .await;
     }
 }
 
@@ -120,5 +150,38 @@ mod tests {
         assert!(is_storage_busy(&StorageError::Sqlite(
             "database schema is locked".to_string()
         )));
+    }
+
+    #[tokio::test]
+    async fn shutdown_closes_readers_before_writer_unlinking_wal_sidecars() {
+        use crate::fs_sec::sidecar_path;
+        use crate::handle::StorageHandle;
+        use crate::models::StorageOptions;
+        use tdl_core::Namespace;
+
+        let tmp = tempfile::tempdir().expect("tempdir");
+        for round in 0..15i64 {
+            let st = StorageHandle::open(StorageOptions::in_data_dir(tmp.path()))
+                .await
+                .expect("open storage");
+            let db_path = st.db_path().to_path_buf();
+            let ns = Namespace::new(format!("ns_{round}")).expect("ns");
+            st.ensure_namespace(&ns, "builtin", None, 2, 1000 + round)
+                .await
+                .expect("write");
+            let listed = st.list_namespaces().await.expect("read");
+            assert_eq!(listed.len(), (round + 1) as usize);
+            let extra_clone = st.clone();
+            st.shutdown().await.expect("primary shutdown");
+            assert!(
+                !sidecar_path(&db_path, "-wal").exists()
+                    && !sidecar_path(&db_path, "-shm").exists(),
+                "closing readers before writer must let SQLite unlink -wal/-shm before reopen"
+            );
+            extra_clone
+                .shutdown()
+                .await
+                .expect("idempotent clone shutdown");
+        }
     }
 }

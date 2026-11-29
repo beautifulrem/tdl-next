@@ -164,6 +164,7 @@ pub(crate) fn run_writer_actor(
                 match other {
                     WriteCommand::Shutdown { reply } => {
                         let res = checkpoint_truncate_impl(&conn, &cfg, &mut sidecar_ready);
+                        drop(conn);
                         let _ = reply.send(res);
                         return;
                     }
