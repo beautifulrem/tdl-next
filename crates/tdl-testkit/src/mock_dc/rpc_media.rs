@@ -59,11 +59,24 @@ pub(super) async fn try_dispatch_media(
                     f.require_reupload_once = false;
                 })
                 .await;
-            let custom = shared.faults.snapshot().await.custom_cdn_hashes;
-            let hashes = if let Some(custom_entries) = custom {
+            let (omit, max_blocks, custom) = {
+                let faults = shared.faults.snapshot().await;
+                (
+                    faults.omit_cdn_hashes,
+                    faults.partial_cdn_hashes_max_blocks,
+                    faults.custom_cdn_hashes,
+                )
+            };
+            let hashes = if omit {
+                Vec::new()
+            } else if let Some(custom_entries) = custom {
                 custom_entries.into_iter().map(entry_to_tl_hash).collect()
             } else {
-                build_cdn_hashes_for_token(&req.file_token, shared).await
+                let mut all = build_cdn_hashes_for_token(&req.file_token, shared).await;
+                if let Some(cap) = max_blocks {
+                    all.truncate(cap);
+                }
+                all
             };
             RpcDispatchOutcome::Reply(encode_rpc_result(req_msg_id, &hashes.to_bytes()))
         }
