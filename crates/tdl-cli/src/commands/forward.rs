@@ -3,16 +3,14 @@ use std::sync::atomic::AtomicI32;
 
 use serde::Serialize;
 use tdl_core::AppConfig;
-use tdl_engine::{CancelToken, ForwardMode, ForwardOptions};
+use tdl_engine::{ForwardMode, ForwardOptions};
 
 use crate::cli::{ForwardArgs, ForwardModeArg};
-use crate::commands::{run_cancellable, shutdown_after_run, spawn_cancel_watcher};
-use crate::config::{BootstrapMode, bootstrap_engine_cancellable};
+use crate::commands::run_with_inline_progress;
 use crate::exit_code::{CliError, CliExit};
 use crate::output::{
     OutputConfig, write_stdout_json_pretty, write_stdout_jsonl_item, write_stdout_line,
 };
-use crate::progress::{InlineProgressTask, InlineRenderOptions};
 
 #[derive(Debug, Serialize)]
 struct ForwardDryRunItemJson {
@@ -48,55 +46,29 @@ pub async fn run(
         return Err(CliError::Usage("no --from sources provided".to_string()));
     }
 
-    let cancel = CancelToken::new();
-    let local_sig = spawn_cancel_watcher(cancel.clone(), sig_num);
-    let boot = bootstrap_engine_cancellable(
-        app.clone(),
-        BootstrapMode::RequireAuth,
-        false,
-        &cancel,
-        &local_sig,
-    )
-    .await?;
-
-    let progress = InlineProgressTask::spawn(
-        boot.engine.clone(),
-        output,
-        InlineRenderOptions {
-            color: output.color_stderr(),
-            debug: boot.app.debug,
-            disable_progress_ps: boot.app.disable_progress_ps,
-        },
-    );
-
     let mode = match args.mode {
         ForwardModeArg::Direct => ForwardMode::Direct,
         ForwardModeArg::Clone => ForwardMode::Clone,
     };
 
-    let opts = ForwardOptions {
-        namespace: boot.app.namespace.clone(),
-        from: args.from,
-        to: args.to,
-        topic_id: args.topic,
-        edit: args.edit,
-        mode,
-        silent: args.silent,
-        dry_run: args.dry_run,
-        single: args.single,
-        desc: args.desc,
-        drop_author: args.drop_author,
-        drop_captions: args.drop_captions,
-    };
-
-    let res = run_cancellable(
-        &cancel,
-        &local_sig,
-        boot.engine.submit_forward(opts, cancel.clone()),
-    )
-    .await;
-    progress.finish().await;
-    let summary = shutdown_after_run(boot, &local_sig, res).await?;
+    let summary = run_with_inline_progress(app, output, sig_num, |engine, boot_app, cancel| {
+        let opts = ForwardOptions {
+            namespace: boot_app.namespace,
+            from: args.from,
+            to: args.to,
+            topic_id: args.topic,
+            edit: args.edit,
+            mode,
+            silent: args.silent,
+            dry_run: args.dry_run,
+            single: args.single,
+            desc: args.desc,
+            drop_author: args.drop_author,
+            drop_captions: args.drop_captions,
+        };
+        async move { engine.submit_forward(opts, cancel).await }
+    })
+    .await?;
 
     let dry_run_items = summary
         .dry_run_items

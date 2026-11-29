@@ -199,13 +199,14 @@ impl BootstrappedEngine {
     }
 }
 
-/// Opens a lightweight ephemeral [`BootstrappedEngine`] without touching `app.data_dir`,
-/// OS keychain, stored sessions, or `tdln.transfer.lock` (ideal for `update`).
-pub async fn bootstrap_ephemeral_engine_cancellable(
-    app: AppConfig,
+async fn await_bootstrap_cancellable<F>(
+    boot_fut: F,
     cancel: &CancelToken,
     sig_num: &AtomicI32,
-) -> Result<BootstrappedEngine, CliError> {
+) -> Result<BootstrappedEngine, CliError>
+where
+    F: std::future::Future<Output = Result<BootstrappedEngine, CliError>>,
+{
     let boot = tokio::select! {
         biased;
         () = cancel.cancelled() => {
@@ -214,7 +215,28 @@ pub async fn bootstrap_ephemeral_engine_cancellable(
                 None => CliError::Engine(EngineError::Canceled),
             });
         }
-        res = async {
+        res = boot_fut => res?,
+    };
+
+    let eng_cancel = boot.engine.cancel_token();
+    let caller_cancel = cancel.clone();
+    tokio::spawn(async move {
+        caller_cancel.cancelled().await;
+        eng_cancel.cancel();
+    });
+
+    Ok(boot)
+}
+
+/// Opens a lightweight ephemeral [`BootstrappedEngine`] without touching `app.data_dir`,
+/// OS keychain, stored sessions, or `tdln.transfer.lock` (ideal for `update`).
+pub async fn bootstrap_ephemeral_engine_cancellable(
+    app: AppConfig,
+    cancel: &CancelToken,
+    sig_num: &AtomicI32,
+) -> Result<BootstrappedEngine, CliError> {
+    await_bootstrap_cancellable(
+        async {
             let (ephemeral, secrets) = tokio::task::spawn_blocking(|| {
                 let ephemeral = EphemeralStateDir::create()?;
                 let secrets =
@@ -244,23 +266,17 @@ pub async fn bootstrap_ephemeral_engine_cancellable(
                 Arc::clone(&backend) as Arc<dyn MediaPool>,
             )
             .await?;
-            Ok::<BootstrappedEngine, CliError>(BootstrappedEngine {
+            Ok(BootstrappedEngine {
                 engine,
                 backend,
                 app,
                 _ephemeral_dir: Some(ephemeral),
             })
-        } => res?,
-    };
-
-    let eng_cancel = boot.engine.cancel_token();
-    let caller_cancel = cancel.clone();
-    tokio::spawn(async move {
-        caller_cancel.cancelled().await;
-        eng_cancel.cancel();
-    });
-
-    Ok(boot)
+        },
+        cancel,
+        sig_num,
+    )
+    .await
 }
 
 /// Opens `StorageHandle`, `SecretStore`, performs startup reconciliation,
@@ -287,25 +303,12 @@ pub async fn bootstrap_engine_with_reconcile_cancellable(
     cancel: &CancelToken,
     sig_num: &AtomicI32,
 ) -> Result<BootstrappedEngine, CliError> {
-    let boot = tokio::select! {
-        biased;
-        () = cancel.cancelled() => {
-            return Err(match crate::commands::interrupted_signal(sig_num) {
-                Some(sig) => CliError::Signal(sig),
-                None => CliError::Engine(EngineError::Canceled),
-            });
-        }
-        res = bootstrap_engine_with_reconcile(app, mode, skip_ntp_sync, run_reconcile) => res?,
-    };
-
-    let eng_cancel = boot.engine.cancel_token();
-    let caller_cancel = cancel.clone();
-    tokio::spawn(async move {
-        caller_cancel.cancelled().await;
-        eng_cancel.cancel();
-    });
-
-    Ok(boot)
+    await_bootstrap_cancellable(
+        bootstrap_engine_with_reconcile(app, mode, skip_ntp_sync, run_reconcile),
+        cancel,
+        sig_num,
+    )
+    .await
 }
 
 /// Opens `StorageHandle`, `SecretStore`, performs optional startup reconciliation,

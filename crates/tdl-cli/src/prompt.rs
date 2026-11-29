@@ -111,13 +111,19 @@ fn map_cancel_err(err: CliError, sig_num: &AtomicI32) -> CliError {
     }
 }
 
-/// Prompts for a single line on `stderr` and reads from `stdin` (works in both PTY and pipe),
-/// aborting cooperatively when `cancel` is triggered or `Ctrl-C`/`Ctrl-D` is pressed.
-pub async fn prompt_line_cancellable(
+fn finish_raw_tty_prompt(raw: RawModeGuard) {
+    drop(raw);
+    let mut err = io::stderr().lock();
+    let _ = err.write_all(b"\n");
+    let _ = err.flush();
+}
+
+async fn prompt_input_cancellable(
     prompt: &str,
+    echo: bool,
     cancel: &CancelToken,
     sig_num: &AtomicI32,
-) -> Result<String, CliError> {
+) -> Result<Zeroizing<String>, CliError> {
     if cancel.is_cancelled() {
         return Err(cancelled_cli_error(sig_num));
     }
@@ -126,20 +132,17 @@ pub async fn prompt_line_cancellable(
 
     if io::stdin().is_terminal() {
         let cancel_token = cancel.clone();
-        let res = tokio::task::spawn_blocking(move || -> Result<String, CliError> {
+        let res = tokio::task::spawn_blocking(move || -> Result<Zeroizing<String>, CliError> {
             let raw = RawModeGuard::enter()?;
             {
                 let mut err = io::stderr().lock();
                 err.write_all(prompt_owned.as_bytes())?;
                 err.flush()?;
             }
-            let mut buf = String::new();
+            let mut buf = Zeroizing::new(String::new());
             loop {
                 if cancel_token.is_cancelled() {
-                    drop(raw);
-                    let mut err = io::stderr().lock();
-                    let _ = err.write_all(b"\n");
-                    let _ = err.flush();
+                    finish_raw_tty_prompt(raw);
                     return Err(CliError::Engine(EngineError::Canceled));
                 }
                 if !event::poll(Duration::from_millis(50))? {
@@ -150,17 +153,11 @@ pub async fn prompt_line_cancellable(
                         if key.modifiers.contains(KeyModifiers::CONTROL) {
                             match key.code {
                                 KeyCode::Char('c' | 'C') => {
-                                    drop(raw);
-                                    let mut err = io::stderr().lock();
-                                    let _ = err.write_all(b"\n");
-                                    let _ = err.flush();
+                                    finish_raw_tty_prompt(raw);
                                     return Err(CliError::Signal(2));
                                 }
                                 KeyCode::Char('d' | 'D') if buf.is_empty() => {
-                                    drop(raw);
-                                    let mut err = io::stderr().lock();
-                                    let _ = err.write_all(b"\n");
-                                    let _ = err.flush();
+                                    finish_raw_tty_prompt(raw);
                                     return Err(CliError::Usage(
                                         "unexpected EOF while reading interactive input"
                                             .to_string(),
@@ -175,14 +172,13 @@ pub async fn prompt_line_cancellable(
                         }
                         match key.code {
                             KeyCode::Enter => {
-                                drop(raw);
-                                let mut err = io::stderr().lock();
-                                let _ = err.write_all(b"\n");
-                                let _ = err.flush();
+                                finish_raw_tty_prompt(raw);
                                 return Ok(buf);
                             }
                             KeyCode::Backspace => {
-                                if let Some(ch) = buf.pop() {
+                                if let Some(ch) = buf.pop()
+                                    && echo
+                                {
                                     let cols = backspace_erase_cols(ch);
                                     let mut err = io::stderr().lock();
                                     for _ in 0..cols {
@@ -193,23 +189,35 @@ pub async fn prompt_line_cancellable(
                             }
                             KeyCode::Char(c) => {
                                 buf.push(c);
-                                let mut encoded = [0u8; 4];
-                                let bytes = c.encode_utf8(&mut encoded).as_bytes();
-                                let mut err = io::stderr().lock();
-                                err.write_all(bytes)?;
-                                err.flush()?;
+                                if echo {
+                                    let mut encoded = [0u8; 4];
+                                    let bytes = c.encode_utf8(&mut encoded).as_bytes();
+                                    let mut err = io::stderr().lock();
+                                    err.write_all(bytes)?;
+                                    err.flush()?;
+                                }
+                            }
+                            KeyCode::Esc if !echo => {
+                                finish_raw_tty_prompt(raw);
+                                return Err(CliError::Signal(2));
                             }
                             _ => {}
                         }
                     }
                     Event::Paste(text) => {
-                        let cleaned: String =
-                            text.chars().filter(|&c| c != '\r' && c != '\n').collect();
-                        if !cleaned.is_empty() {
-                            buf.push_str(&cleaned);
-                            let mut err = io::stderr().lock();
-                            err.write_all(cleaned.as_bytes())?;
-                            err.flush()?;
+                        if echo {
+                            let cleaned: String =
+                                text.chars().filter(|&c| c != '\r' && c != '\n').collect();
+                            if !cleaned.is_empty() {
+                                buf.push_str(&cleaned);
+                                let mut err = io::stderr().lock();
+                                err.write_all(cleaned.as_bytes())?;
+                                err.flush()?;
+                            }
+                        } else {
+                            for ch in text.chars().filter(|&c| c != '\r' && c != '\n') {
+                                buf.push(ch);
+                            }
                         }
                     }
                     _ => {}
@@ -226,18 +234,26 @@ pub async fn prompt_line_cancellable(
             err.write_all(prompt_owned.as_bytes())?;
             err.flush()?;
         }
-        let (tx, rx) = tokio::sync::oneshot::channel::<Result<String, CliError>>();
+        let thread_name = if echo {
+            "tdln-prompt-line"
+        } else {
+            "tdln-prompt-password"
+        };
+        let eof_msg = if echo {
+            "unexpected EOF while reading interactive input"
+        } else {
+            "unexpected EOF while reading password input"
+        };
+        let (tx, rx) = tokio::sync::oneshot::channel::<Result<Zeroizing<String>, CliError>>();
         std::thread::Builder::new()
-            .name("tdln-prompt-line".to_string())
+            .name(thread_name.to_string())
             .spawn(move || {
-                let res = (|| -> Result<String, CliError> {
-                    let mut buf = String::new();
+                let res = (|| -> Result<Zeroizing<String>, CliError> {
+                    let mut buf = Zeroizing::new(String::new());
                     let mut stdin = io::stdin().lock();
                     let n = stdin.read_line(&mut buf)?;
                     if n == 0 && buf.is_empty() {
-                        return Err(CliError::Usage(
-                            "unexpected EOF while reading interactive input".to_string(),
-                        ));
+                        return Err(CliError::Usage(eof_msg.to_string()));
                     }
                     while buf.ends_with('\n') || buf.ends_with('\r') {
                         buf.pop();
@@ -260,6 +276,17 @@ pub async fn prompt_line_cancellable(
     }
 }
 
+/// Prompts for a single line on `stderr` and reads from `stdin` (works in both PTY and pipe),
+/// aborting cooperatively when `cancel` is triggered or `Ctrl-C`/`Ctrl-D` is pressed.
+pub async fn prompt_line_cancellable(
+    prompt: &str,
+    cancel: &CancelToken,
+    sig_num: &AtomicI32,
+) -> Result<String, CliError> {
+    let mut val = prompt_input_cancellable(prompt, true, cancel, sig_num).await?;
+    Ok(std::mem::take(&mut *val))
+}
+
 /// Prompts for a secret/password on `stderr` with terminal echo suppressed on TTYs,
 /// aborting cooperatively when `cancel` is triggered or `Ctrl-C`/`Ctrl-D` is pressed.
 pub async fn prompt_password_cancellable(
@@ -267,136 +294,7 @@ pub async fn prompt_password_cancellable(
     cancel: &CancelToken,
     sig_num: &AtomicI32,
 ) -> Result<Zeroizing<String>, CliError> {
-    if cancel.is_cancelled() {
-        return Err(cancelled_cli_error(sig_num));
-    }
-
-    let prompt_owned = prompt.to_string();
-
-    if io::stdin().is_terminal() {
-        let cancel_token = cancel.clone();
-        let res = tokio::task::spawn_blocking(move || -> Result<Zeroizing<String>, CliError> {
-            let raw = RawModeGuard::enter()?;
-            {
-                let mut err = io::stderr().lock();
-                err.write_all(prompt_owned.as_bytes())?;
-                err.flush()?;
-            }
-            let mut pwd = Zeroizing::new(String::new());
-            loop {
-                if cancel_token.is_cancelled() {
-                    drop(raw);
-                    let mut err = io::stderr().lock();
-                    let _ = err.write_all(b"\n");
-                    let _ = err.flush();
-                    return Err(CliError::Engine(EngineError::Canceled));
-                }
-                if !event::poll(Duration::from_millis(50))? {
-                    continue;
-                }
-                match event::read()? {
-                    Event::Key(key) if key.kind != KeyEventKind::Release => {
-                        if key.modifiers.contains(KeyModifiers::CONTROL) {
-                            match key.code {
-                                KeyCode::Char('c' | 'C') => {
-                                    drop(raw);
-                                    let mut err = io::stderr().lock();
-                                    let _ = err.write_all(b"\n");
-                                    let _ = err.flush();
-                                    return Err(CliError::Signal(2));
-                                }
-                                KeyCode::Char('d' | 'D') if pwd.is_empty() => {
-                                    drop(raw);
-                                    let mut err = io::stderr().lock();
-                                    let _ = err.write_all(b"\n");
-                                    let _ = err.flush();
-                                    return Err(CliError::Usage(
-                                        "unexpected EOF while reading interactive input"
-                                            .to_string(),
-                                    ));
-                                }
-                                _ => {}
-                            }
-                            continue;
-                        }
-                        if key.modifiers.contains(KeyModifiers::ALT) {
-                            continue;
-                        }
-                        match key.code {
-                            KeyCode::Enter => {
-                                drop(raw);
-                                let mut err = io::stderr().lock();
-                                let _ = err.write_all(b"\n");
-                                let _ = err.flush();
-                                return Ok(pwd);
-                            }
-                            KeyCode::Backspace => {
-                                pwd.pop();
-                            }
-                            KeyCode::Char(c) => {
-                                pwd.push(c);
-                            }
-                            KeyCode::Esc => {
-                                drop(raw);
-                                let mut err = io::stderr().lock();
-                                let _ = err.write_all(b"\n");
-                                let _ = err.flush();
-                                return Err(CliError::Signal(2));
-                            }
-                            _ => {}
-                        }
-                    }
-                    Event::Paste(text) => {
-                        for ch in text.chars().filter(|&c| c != '\r' && c != '\n') {
-                            pwd.push(ch);
-                        }
-                    }
-                    _ => {}
-                }
-            }
-        })
-        .await
-        .map_err(|e| CliError::General(format!("interactive prompt task failed: {e}")))?;
-
-        res.map_err(|e| map_cancel_err(e, sig_num))
-    } else {
-        {
-            let mut err = io::stderr().lock();
-            err.write_all(prompt_owned.as_bytes())?;
-            err.flush()?;
-        }
-        let (tx, rx) = tokio::sync::oneshot::channel::<Result<Zeroizing<String>, CliError>>();
-        std::thread::Builder::new()
-            .name("tdln-prompt-password".to_string())
-            .spawn(move || {
-                let res = (|| -> Result<Zeroizing<String>, CliError> {
-                    let mut buf = Zeroizing::new(String::new());
-                    let mut stdin = io::stdin().lock();
-                    let n = stdin.read_line(&mut buf)?;
-                    if n == 0 && buf.is_empty() {
-                        return Err(CliError::Usage(
-                            "unexpected EOF while reading password input".to_string(),
-                        ));
-                    }
-                    while buf.ends_with('\n') || buf.ends_with('\r') {
-                        buf.pop();
-                    }
-                    Ok(buf)
-                })();
-                let _ = tx.send(res);
-            })?;
-
-        tokio::select! {
-            biased;
-            () = cancel.cancelled() => Err(cancelled_cli_error(sig_num)),
-            recv = rx => match recv {
-                Ok(res) => res.map_err(|e| map_cancel_err(e, sig_num)),
-                Err(_) => Err(CliError::General(
-                    "interactive prompt thread terminated unexpectedly".to_string(),
-                )),
-            },
-        }
-    }
+    prompt_input_cancellable(prompt, false, cancel, sig_num).await
 }
 
 /// Prompts for a yes/no confirmation (`[y/N]` or `[Y/n]`) on `stderr`,

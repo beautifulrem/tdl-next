@@ -16,13 +16,18 @@ use std::future::Future;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicI32, Ordering};
 
-use tdl_engine::{CancelToken, EngineError};
+use tdl_core::AppConfig;
+use tdl_engine::{CancelToken, EngineError, EngineHandle};
 
 use crate::cli::{Cli, Commands};
-use crate::config::{BootstrappedEngine, SIGNAL_SHUTDOWN_TIMEOUT, build_app_config};
+use crate::config::{
+    BootstrapMode, BootstrappedEngine, SIGNAL_SHUTDOWN_TIMEOUT, bootstrap_engine_cancellable,
+    build_app_config,
+};
 use crate::exit_code::{CliError, CliExit};
 use crate::logging::init_logging;
 use crate::output::OutputConfig;
+use crate::progress::{InlineProgressTask, InlineRenderOptions};
 
 /// Spawns OS signal listeners (`SIGINT`, `SIGTERM`) that cooperatively cancel `cancel`
 /// and record the received signal number (`2` or `15`) into `sig_num`.
@@ -124,6 +129,44 @@ pub async fn shutdown_after_run<T>(
     let val = res?;
     shutdown_res?;
     Ok(val)
+}
+
+/// Bootstraps an authenticated engine with signal cancellation and inline stderr progress,
+/// runs `op`, flushes progress, and shuts down cleanly.
+pub async fn run_with_inline_progress<F, Fut, T>(
+    app: AppConfig,
+    output: OutputConfig,
+    sig_num: Arc<AtomicI32>,
+    op: F,
+) -> Result<T, CliError>
+where
+    F: FnOnce(EngineHandle, AppConfig, CancelToken) -> Fut,
+    Fut: Future<Output = Result<T, EngineError>>,
+{
+    let cancel = CancelToken::new();
+    let local_sig = spawn_cancel_watcher(cancel.clone(), sig_num);
+    let boot =
+        bootstrap_engine_cancellable(app, BootstrapMode::RequireAuth, false, &cancel, &local_sig)
+            .await?;
+
+    let progress = InlineProgressTask::spawn(
+        boot.engine.clone(),
+        output,
+        InlineRenderOptions {
+            color: output.color_stderr(),
+            debug: boot.app.debug,
+            disable_progress_ps: boot.app.disable_progress_ps,
+        },
+    );
+
+    let res = run_cancellable(
+        &cancel,
+        &local_sig,
+        op(boot.engine.clone(), boot.app.clone(), cancel.clone()),
+    )
+    .await;
+    progress.finish().await;
+    shutdown_after_run(boot, &local_sig, res).await
 }
 
 /// Top-level async dispatcher for parsed `Cli` commands.

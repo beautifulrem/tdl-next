@@ -8,25 +8,22 @@ use std::time::Duration;
 
 use serde::Serialize;
 use tdl_core::AppConfig;
-use tdl_engine::CancelToken;
 #[cfg(feature = "serve")]
-use tdl_engine::EngineError;
+use tdl_engine::{CancelToken, EngineError};
 use tdl_engine::{DownloadOptions, DownloadSummary};
 #[cfg(feature = "serve")]
 use tdl_serve::{ServeConfig, start_serve_session};
 
 use crate::cli::DownloadArgs;
+use crate::commands::run_with_inline_progress;
 #[cfg(feature = "serve")]
-use crate::commands::interrupted_signal;
-use crate::commands::{run_cancellable, shutdown_after_run, spawn_cancel_watcher};
+use crate::commands::{interrupted_signal, run_cancellable, spawn_cancel_watcher};
 #[cfg(feature = "serve")]
-use crate::config::SIGNAL_SHUTDOWN_TIMEOUT;
-use crate::config::{BootstrapMode, bootstrap_engine_cancellable};
+use crate::config::{BootstrapMode, SIGNAL_SHUTDOWN_TIMEOUT, bootstrap_engine_cancellable};
 use crate::exit_code::{CliError, CliExit};
 use crate::output::OutputConfig;
 #[cfg(feature = "serve")]
 use crate::output::write_stdout_line;
-use crate::progress::{InlineProgressTask, InlineRenderOptions};
 
 #[derive(Debug, Serialize)]
 struct DlItemJson {
@@ -79,55 +76,29 @@ pub async fn run(
         return run_serve(args, sources, app, output, sig_num).await;
     }
 
-    let cancel = CancelToken::new();
-    let local_sig = spawn_cancel_watcher(cancel.clone(), sig_num);
-    let boot = bootstrap_engine_cancellable(
-        app.clone(),
-        BootstrapMode::RequireAuth,
-        false,
-        &cancel,
-        &local_sig,
-    )
+    let summary = run_with_inline_progress(app, output, sig_num, |engine, boot_app, cancel| {
+        let opts = DownloadOptions {
+            namespace: boot_app.namespace,
+            dir: args.dir,
+            template: boot_app.dl_template,
+            sources,
+            include_exts: args.include,
+            exclude_exts: args.exclude,
+            mime_filters: args.mime,
+            min_size: args.min_size,
+            max_size: args.max_size,
+            rewrite_ext: args.rewrite_ext,
+            skip_same: args.skip_same,
+            desc: args.desc,
+            takeout: args.takeout,
+            group: args.group,
+            continue_resume: args.continue_resume,
+            restart: args.restart,
+            overwrite: args.overwrite,
+        };
+        async move { engine.submit_download(opts, cancel).await }
+    })
     .await?;
-
-    let progress = InlineProgressTask::spawn(
-        boot.engine.clone(),
-        output,
-        InlineRenderOptions {
-            color: output.color_stderr(),
-            debug: boot.app.debug,
-            disable_progress_ps: boot.app.disable_progress_ps,
-        },
-    );
-
-    let opts = DownloadOptions {
-        namespace: boot.app.namespace.clone(),
-        dir: args.dir,
-        template: boot.app.dl_template.clone(),
-        sources,
-        include_exts: args.include,
-        exclude_exts: args.exclude,
-        mime_filters: args.mime,
-        min_size: args.min_size,
-        max_size: args.max_size,
-        rewrite_ext: args.rewrite_ext,
-        skip_same: args.skip_same,
-        desc: args.desc,
-        takeout: args.takeout,
-        group: args.group,
-        continue_resume: args.continue_resume,
-        restart: args.restart,
-        overwrite: args.overwrite,
-    };
-
-    let res = run_cancellable(
-        &cancel,
-        &local_sig,
-        boot.engine.submit_download(opts, cancel.clone()),
-    )
-    .await;
-    progress.finish().await;
-    let summary = shutdown_after_run(boot, &local_sig, res).await?;
     let mut stdout = io::stdout().lock();
     let mut stderr = io::stderr().lock();
     render_dl_summary_to(summary, output, &mut stdout, &mut stderr)

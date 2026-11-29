@@ -3,16 +3,14 @@ use std::sync::atomic::AtomicI32;
 
 use serde::Serialize;
 use tdl_core::AppConfig;
-use tdl_engine::{CancelToken, UploadOptions};
+use tdl_engine::UploadOptions;
 
 use crate::cli::UploadArgs;
-use crate::commands::{run_cancellable, shutdown_after_run, spawn_cancel_watcher};
-use crate::config::{BootstrapMode, bootstrap_engine_cancellable};
+use crate::commands::run_with_inline_progress;
 use crate::exit_code::{CliError, CliExit};
 use crate::output::{
     OutputConfig, write_stdout_json_pretty, write_stdout_jsonl_item, write_stdout_line,
 };
-use crate::progress::{InlineProgressTask, InlineRenderOptions};
 
 #[derive(Debug, Serialize)]
 struct UpItemJson {
@@ -41,49 +39,23 @@ pub async fn run(
         ));
     }
 
-    let cancel = CancelToken::new();
-    let local_sig = spawn_cancel_watcher(cancel.clone(), sig_num);
-    let boot = bootstrap_engine_cancellable(
-        app.clone(),
-        BootstrapMode::RequireAuth,
-        false,
-        &cancel,
-        &local_sig,
-    )
+    let summary = run_with_inline_progress(app, output, sig_num, |engine, boot_app, cancel| {
+        let opts = UploadOptions {
+            namespace: boot_app.namespace,
+            paths: args.paths,
+            include_exts: args.include,
+            exclude_exts: args.exclude,
+            chat: args.chat,
+            topic_id: args.topic,
+            caption: args.caption,
+            photo: args.photo,
+            group: args.group,
+            remove: args.rm,
+            restart: args.restart,
+        };
+        async move { engine.submit_upload(opts, cancel).await }
+    })
     .await?;
-
-    let progress = InlineProgressTask::spawn(
-        boot.engine.clone(),
-        output,
-        InlineRenderOptions {
-            color: output.color_stderr(),
-            debug: boot.app.debug,
-            disable_progress_ps: boot.app.disable_progress_ps,
-        },
-    );
-
-    let opts = UploadOptions {
-        namespace: boot.app.namespace.clone(),
-        paths: args.paths,
-        include_exts: args.include,
-        exclude_exts: args.exclude,
-        chat: args.chat,
-        topic_id: args.topic,
-        caption: args.caption,
-        photo: args.photo,
-        group: args.group,
-        remove: args.rm,
-        restart: args.restart,
-    };
-
-    let res = run_cancellable(
-        &cancel,
-        &local_sig,
-        boot.engine.submit_upload(opts, cancel.clone()),
-    )
-    .await;
-    progress.finish().await;
-    let summary = shutdown_after_run(boot, &local_sig, res).await?;
 
     let json_summary = UpSummaryJson {
         uploaded: summary

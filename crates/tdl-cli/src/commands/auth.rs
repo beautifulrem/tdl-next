@@ -6,8 +6,8 @@ use std::time::Duration;
 use serde::Serialize;
 use tdl_core::{AppConfig, Namespace};
 use tdl_engine::{
-    CancelToken, EngineError, EngineHandle, LoginStepOutcome, QrStepOutcome, TdataAccountSelector,
-    format_accounts_json, format_accounts_jsonl, format_accounts_table,
+    AuthSessionInfo, CancelToken, EngineError, EngineHandle, LoginStepOutcome, QrStepOutcome,
+    TdataAccountSelector, format_accounts_json, format_accounts_jsonl, format_accounts_table,
 };
 use zeroize::Zeroizing;
 
@@ -208,12 +208,20 @@ async fn run_login_code(
         }
     };
 
+    emit_login_summary(&info, "code", output)
+}
+
+fn emit_login_summary(
+    info: &AuthSessionInfo,
+    method: &'static str,
+    output: OutputConfig,
+) -> Result<CliExit, CliError> {
     let login_summary = LoginJsonSummary {
         namespace: info.namespace.to_string(),
         user_id: info.user_id,
         username: info.username.clone(),
         home_dc: info.home_dc,
-        method: "code",
+        method,
     };
     if output.json {
         write_stdout_json_pretty(&login_summary)?;
@@ -299,25 +307,7 @@ async fn run_login_qr(
         }
     };
 
-    let login_summary = LoginJsonSummary {
-        namespace: info.namespace.to_string(),
-        user_id: info.user_id,
-        username: info.username.clone(),
-        home_dc: info.home_dc,
-        method: "qr",
-    };
-    if output.json {
-        write_stdout_json_pretty(&login_summary)?;
-    } else if output.jsonl {
-        write_stdout_jsonl_item(&login_summary)?;
-    } else {
-        let uname = info.username.as_deref().unwrap_or("-");
-        write_stdout_line(&format!(
-            "Logged in namespace '{}' (user_id={}, username={}, home_dc={})",
-            info.namespace, info.user_id, uname, info.home_dc
-        ))?;
-    }
-    Ok(CliExit::Ok)
+    emit_login_summary(&info, "qr", output)
 }
 
 pub async fn run_account(
