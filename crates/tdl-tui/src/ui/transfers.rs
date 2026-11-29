@@ -17,7 +17,7 @@ pub fn render(frame: &mut Frame<'_>, app: &mut TuiApp, area: Rect, compact_title
     };
 
     let show_detail =
-        area.width >= 60 && area.height >= 12 && (app.show_transfer_detail || !items.is_empty());
+        area.width >= 60 && area.height >= 12 && app.show_transfer_detail && !items.is_empty();
 
     let (list_area, detail_area) = if show_detail {
         let chunks = Layout::default()

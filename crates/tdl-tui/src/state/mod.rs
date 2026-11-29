@@ -100,7 +100,7 @@ impl TuiApp {
             filter_query: String::new(),
             auth_modal: None,
             status: None,
-            show_transfer_detail: false,
+            show_transfer_detail: true,
             live_snapshots: HashMap::new(),
             persisted_tasks: HashMap::new(),
             transfers_selected: 0,
@@ -509,6 +509,7 @@ impl TuiApp {
                 if namespace != self.active_namespace {
                     return;
                 }
+                self.show_help = false;
                 self.auth_modal = Some(AuthModal::CodeInput {
                     token,
                     code: Zeroizing::new(String::new()),
@@ -525,6 +526,7 @@ impl TuiApp {
                 if namespace != self.active_namespace {
                     return;
                 }
+                self.show_help = false;
                 self.auth_modal = Some(AuthModal::PasswordInput {
                     challenge,
                     password: Zeroizing::new(String::new()),
@@ -544,6 +546,7 @@ impl TuiApp {
                         expires_unix,
                         ..
                     } => {
+                        self.show_help = false;
                         self.auth_modal = Some(AuthModal::QrLogin {
                             login_url,
                             expires_unix,
@@ -552,6 +555,7 @@ impl TuiApp {
                         });
                     }
                     QrStepOutcome::PasswordRequired(challenge) => {
+                        self.show_help = false;
                         self.auth_modal = Some(AuthModal::PasswordInput {
                             challenge,
                             password: Zeroizing::new(String::new()),

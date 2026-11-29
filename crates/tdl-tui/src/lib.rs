@@ -305,9 +305,7 @@ where
                             draw_now = true;
                         }
                         Event::Paste(text) => {
-                            if app.filter_active {
-                                app.filter_query.push_str(&sanitize_single_line(&text));
-                                app.clamp_selections();
+                            if app.handle_paste(&text) {
                                 draw_now = true;
                             }
                         }

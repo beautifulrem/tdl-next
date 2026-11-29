@@ -741,3 +741,92 @@ fn chats_enter_ignores_duplicate_when_loading_and_tasks_loaded_syncs_snapshots()
         "completed task should no longer appear in active transfers"
     );
 }
+
+#[test]
+fn tui_audit_regressions_chats_refresh_detail_toggle_overlay_paste_and_tdata_passcode() {
+    let mut app = seed_rich_app(TuiTheme::from_mode(TuiColorMode::Ansi16));
+    let mut terminal = Terminal::new(TestBackend::new(100, 28)).expect("term");
+
+    // 1. Transfers & Queue: Enter toggles detail pane visibly off and back on.
+    terminal.draw(|f| render(f, &mut app)).expect("draw1");
+    assert!(
+        buffer_lines(terminal.backend().buffer())
+            .join("\n")
+            .contains("Selected Transfer")
+    );
+    app.handle_key(key(KeyCode::Enter));
+    terminal.draw(|f| render(f, &mut app)).expect("draw2");
+    assert!(
+        !buffer_lines(terminal.backend().buffer())
+            .join("\n")
+            .contains("Selected Transfer"),
+        "Enter must collapse Transfers detail pane"
+    );
+    app.handle_key(key(KeyCode::Enter));
+    app.handle_key(key(KeyCode::Char('2')));
+    terminal.draw(|f| render(f, &mut app)).expect("draw queue");
+    assert!(
+        buffer_lines(terminal.backend().buffer())
+            .join("\n")
+            .contains("Selected Task")
+    );
+    app.handle_key(key(KeyCode::Enter));
+    terminal
+        .draw(|f| render(f, &mut app))
+        .expect("draw queue collapsed");
+    assert!(
+        !buffer_lines(terminal.backend().buffer())
+            .join("\n")
+            .contains("Selected Task")
+    );
+
+    // 2. Chats: pressing 'R' triggers LoadDialogs and sets dialogs_loading.
+    app.handle_key(key(KeyCode::Char('4')));
+    app.dialogs_error = Some("temporary offline".to_string());
+    let refresh_cmd = app.handle_key(key(KeyCode::Char('R')));
+    assert!(matches!(refresh_cmd, Some(UiCommand::LoadDialogs)));
+    assert!(app.dialogs_loading);
+    assert!(app.dialogs_error.is_none());
+
+    // 3. Accounts: Enter on already-active namespace does not emit SwitchNamespace.
+    app.handle_key(key(KeyCode::Char('6')));
+    assert_eq!(app.accounts_selected, 0);
+    assert!(app.handle_key(key(KeyCode::Enter)).is_none());
+
+    // 4. AuthModal renders above Help overlay even if both flags are set, and accepts Paste.
+    app.show_help = true;
+    app.auth_modal = Some(tdl_tui::AuthModal::PhoneInput {
+        phone: String::new(),
+    });
+    assert!(app.handle_paste("+1555\n0199"));
+    terminal
+        .draw(|f| render(f, &mut app))
+        .expect("draw auth over help");
+    let frame_txt = buffer_lines(terminal.backend().buffer()).join("\n");
+    assert!(frame_txt.contains("Phone Login"));
+    assert!(frame_txt.contains("+1555 0199"));
+    app.show_help = false;
+    app.handle_key(key(KeyCode::Esc));
+
+    // 5. TdataImport allows typing '?' in passcode; F2 triggers InspectTdata.
+    app.handle_key(key(KeyCode::Char('i')));
+    app.handle_key(key(KeyCode::Tab));
+    assert!(app.handle_key(key(KeyCode::Char('?'))).is_none());
+    assert!(app.handle_paste("pass!"));
+    assert!(matches!(
+        app.handle_key(key(KeyCode::F(2))),
+        Some(UiCommand::InspectTdata { ref passcode, .. }) if passcode.as_slice() == b"?pass!"
+    ));
+    app.handle_key(key(KeyCode::Esc));
+
+    // 6. Ultra-narrow (<30 cols) terminal still displays active filter bar.
+    app.handle_key(key(KeyCode::Char('/')));
+    app.handle_key(key(KeyCode::Char('w')));
+    let mut narrow = Terminal::new(TestBackend::new(24, 10)).expect("narrow");
+    narrow.draw(|f| render(f, &mut app)).expect("draw narrow");
+    assert!(
+        buffer_lines(narrow.backend().buffer())
+            .join("\n")
+            .contains("Filter: /w_")
+    );
+}

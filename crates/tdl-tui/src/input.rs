@@ -8,6 +8,7 @@ use zeroize::Zeroizing;
 
 use crate::config::TuiView;
 use crate::state::{AuthModal, ChatsPaneFocus, StatusBanner, TuiApp, UiCommand};
+use crate::text::sanitize_single_line;
 
 impl TuiApp {
     /// Processes a synchronous terminal [`KeyEvent`], updating UI state and optionally
@@ -131,13 +132,15 @@ impl TuiApp {
                 });
                 None
             }
-            KeyCode::Char('R') => {
-                if self.active_view == TuiView::Network {
-                    Some(UiCommand::RefreshNetworkDiagnostics)
-                } else {
-                    Some(UiCommand::RefreshAll)
+            KeyCode::Char('R') => match self.active_view {
+                TuiView::Network => Some(UiCommand::RefreshNetworkDiagnostics),
+                TuiView::Chats => {
+                    self.dialogs_loading = true;
+                    self.dialogs_error = None;
+                    Some(UiCommand::LoadDialogs)
                 }
-            }
+                _ => Some(UiCommand::RefreshAll),
+            },
             KeyCode::Char('p') => self.selected_task_id().map(UiCommand::PauseTask),
             KeyCode::Char('r') => self.selected_task_id().map(UiCommand::ResumeTask),
             KeyCode::Char('x') => self.selected_task_id().map(UiCommand::CancelTask),
@@ -177,6 +180,52 @@ impl TuiApp {
             }
             _ => None,
         }
+    }
+
+    /// Processes pasted text into an active auth modal field or the filter bar.
+    ///
+    /// Returns `true` when UI state changed and a redraw is needed.
+    pub fn handle_paste(&mut self, text: &str) -> bool {
+        let clean = sanitize_single_line(text);
+        if clean.is_empty() {
+            return false;
+        }
+        if let Some(modal) = self.auth_modal.as_mut() {
+            match modal {
+                AuthModal::PhoneInput { phone } => {
+                    phone.push_str(&clean);
+                    return true;
+                }
+                AuthModal::CodeInput { code, .. } => {
+                    code.push_str(&clean);
+                    return true;
+                }
+                AuthModal::PasswordInput { password, .. } => {
+                    password.push_str(&clean);
+                    return true;
+                }
+                AuthModal::TdataImport {
+                    path,
+                    passcode,
+                    editing_passcode,
+                    ..
+                } => {
+                    if *editing_passcode {
+                        passcode.push_str(&clean);
+                    } else {
+                        path.push_str(&clean);
+                    }
+                    return true;
+                }
+                AuthModal::QrLogin { .. } => return false,
+            }
+        }
+        if self.filter_active {
+            self.filter_query.push_str(&clean);
+            self.clamp_selections();
+            return true;
+        }
+        false
     }
 
     /// Processes a synchronous terminal [`MouseEvent`] using layout hitboxes recorded by [`crate::render`].
@@ -275,8 +324,15 @@ impl TuiApp {
                 let target_ns = self
                     .filtered_accounts()
                     .get(self.accounts_selected)
-                    .map(|a| a.namespace.clone());
-                target_ns.map(|ns| self.switch_namespace(ns))
+                    .map(|a| a.namespace.clone())?;
+                if target_ns == self.active_namespace {
+                    self.status = Some(StatusBanner {
+                        is_error: false,
+                        message: format!("Already on namespace '{target_ns}'"),
+                    });
+                    return None;
+                }
+                Some(self.switch_namespace(target_ns))
             }
             TuiView::History | TuiView::Network => None,
         }
@@ -377,7 +433,7 @@ impl TuiApp {
                     *editing_passcode = !*editing_passcode;
                     None
                 }
-                KeyCode::Char('?') | KeyCode::F(2) => {
+                KeyCode::F(2) => {
                     let p = (!path.trim().is_empty()).then(|| PathBuf::from(path.trim()));
                     Some(UiCommand::InspectTdata {
                         path: p,

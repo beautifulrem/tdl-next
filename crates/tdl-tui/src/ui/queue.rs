@@ -1,5 +1,5 @@
 use ratatui::Frame;
-use ratatui::layout::Rect;
+use ratatui::layout::{Constraint, Direction, Layout, Rect};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{List, ListItem, Paragraph};
 use tdl_core::{TransferState, format_binary_bytes};
@@ -19,22 +19,34 @@ pub fn render(frame: &mut Frame<'_>, app: &mut TuiApp, area: Rect, compact_title
         )
     };
 
-    let inner_w = usize::from(area.width.saturating_sub(2));
-    let inner_h = usize::from(area.height.saturating_sub(2));
+    let show_detail =
+        area.width >= 60 && area.height >= 12 && app.show_transfer_detail && !tasks.is_empty();
+    let (list_area, detail_area) = if show_detail {
+        let chunks = Layout::default()
+            .direction(Direction::Vertical)
+            .constraints([Constraint::Min(5), Constraint::Length(5)])
+            .split(area);
+        (chunks[0], Some(chunks[1]))
+    } else {
+        (area, None)
+    };
+
+    let inner_w = usize::from(list_area.width.saturating_sub(2));
+    let inner_h = usize::from(list_area.height.saturating_sub(2));
     let block = make_block(app, &title, inner_w, true);
 
-    if area.height < 3 || area.width < 4 {
-        frame.render_widget(block, area);
+    if list_area.height < 3 || list_area.width < 4 {
+        frame.render_widget(block, list_area);
         return;
     }
 
-    let inner_rect = block.inner(area);
+    let inner_rect = block.inner(list_area);
 
     if tasks.is_empty() {
         let msg = truncate_to_width("Queue is empty for active namespace.", inner_w);
         frame.render_widget(
             Paragraph::new(Line::from(Span::styled(msg, app.theme.muted))).block(block),
-            area,
+            list_area,
         );
         app.hitboxes.primary_list_area = Some(inner_rect);
         return;
@@ -100,7 +112,58 @@ pub fn render(frame: &mut Frame<'_>, app: &mut TuiApp, area: Rect, compact_title
         })
         .collect();
 
-    frame.render_widget(List::new(rows).block(block), area);
+    frame.render_widget(List::new(rows).block(block), list_area);
+
+    if let Some(d_area) = detail_area
+        && let Some(task) = tasks.get(app.queue_selected)
+    {
+        let d_inner_w = usize::from(d_area.width.saturating_sub(2));
+        let d_block = make_block(app, "Selected Task", d_inner_w, false);
+        let done = task.bitmap.completed_bytes();
+        let total = task.bitmap.total_size();
+        let dest = task.destination.as_ref().map_or_else(
+            || "-".to_string(),
+            |p| sanitize_single_line(&p.display().to_string()),
+        );
+        let second_line = if let Some(ref err) = task.last_error {
+            Line::from(Span::styled(
+                truncate_to_width(&format!("Error: {}", sanitize_single_line(err)), d_inner_w),
+                app.theme.err,
+            ))
+        } else {
+            Line::from(Span::styled(
+                truncate_to_width(&format!("Dest: {dest}"), d_inner_w),
+                app.theme.base,
+            ))
+        };
+        let detail_lines = vec![
+            Line::from(Span::styled(
+                truncate_to_width(
+                    &format!(
+                        "{} | {} | {} | {}/{} | attempts={}",
+                        task_name(task),
+                        task.kind,
+                        task.state,
+                        format_binary_bytes(done),
+                        format_binary_bytes(total),
+                        task.attempt,
+                    ),
+                    d_inner_w,
+                ),
+                app.theme.base,
+            )),
+            second_line,
+            Line::from(Span::styled(
+                truncate_to_width(
+                    "Actions: [p] Pause  [r] Resume  [x] Cancel  [Enter] Toggle detail",
+                    d_inner_w,
+                ),
+                app.theme.muted,
+            )),
+        ];
+        frame.render_widget(Paragraph::new(detail_lines).block(d_block), d_area);
+    }
+
     app.hitboxes.primary_list_area = Some(inner_rect);
     app.hitboxes.primary_list_offset = start;
 }

@@ -27,14 +27,19 @@ pub fn render(frame: &mut Frame<'_>, app: &mut TuiApp) {
         return;
     }
 
-    // Ultra-narrow (< 30 cols): single bordered pane with view title in border, no split/footer clutter.
+    // Ultra-narrow (< 30 cols): single bordered pane with view title in border, plus filter bar if active.
     if area.width < 30 {
-        render_active_view(frame, app, area, true);
-        if app.show_help {
-            render_help_overlay(frame, app, area);
-        } else if app.auth_modal.is_some() {
-            render_auth_modal(frame, app, area);
+        if app.filter_active && area.height >= 4 {
+            let chunks = Layout::default()
+                .direction(Direction::Vertical)
+                .constraints([Constraint::Min(3), Constraint::Length(1)])
+                .split(area);
+            render_active_view(frame, app, chunks[0], true);
+            render_footer(frame, app, chunks[1]);
+        } else {
+            render_active_view(frame, app, area, true);
         }
+        render_active_overlay(frame, app, area);
         return;
     }
 
@@ -60,10 +65,15 @@ pub fn render(frame: &mut Frame<'_>, app: &mut TuiApp) {
         render_footer(frame, app, chunks[2]);
     }
 
-    if app.show_help {
-        render_help_overlay(frame, app, area);
-    } else if app.auth_modal.is_some() {
+    render_active_overlay(frame, app, area);
+}
+
+fn render_active_overlay(frame: &mut Frame<'_>, app: &TuiApp, area: Rect) {
+    // Matches `input.rs` priority: auth modal captures input before help overlay.
+    if app.auth_modal.is_some() {
         render_auth_modal(frame, app, area);
+    } else if app.show_help {
+        render_help_overlay(frame, app, area);
     }
 }
 
