@@ -6,14 +6,13 @@ use async_trait::async_trait;
 use tdl_core::{AppConfig, LinkTarget, OriginRef, PeerIdKind};
 use tdl_engine::{EngineConfig, EngineHandle};
 use tdl_protocol::{
-    AppConfigHints, AuthOutcome, CdnRedirectInfo, CodeToken, DcEndpointTable, DialogSummary,
-    DownloadChunk, ExportedAuth, FileLocation, ForumTopicSummary, ForwardRequest, HistoryQuery,
-    LaneLease, MediaLanePurpose, MediaPool, MediaPoolMetrics, MediaSummary, MessageSummary,
-    MtprotoBackend, ParsedLink, ParticipantFilter, PasswordChallenge, PeerRefData as ProtoPeerRef,
-    ProtocolError, ProxyConfig, QrLoginStep, SendExistingMediaRequest, SendMediaRequest,
-    SendTextRequest, SessionSnapshot, TakeoutConfig, TakeoutSessionId, TdlSession, UserSummary,
+    CdnRedirectInfo, DialogSummary, DownloadChunk, FileLocation, ForumTopicSummary, HistoryQuery,
+    LaneLease, MediaLanePurpose, MediaPool, MediaSummary, MessageSummary, MtprotoBackend,
+    ParsedLink, ParticipantFilter, PeerRefData as ProtoPeerRef, ProtocolError, TakeoutConfig,
+    TakeoutSessionId, UserSummary,
 };
 use tdl_storage::{SecretBackendMode, SecretStore, StorageHandle, StorageOptions};
+use tdl_testkit::{InMemBackend, InMemHooks};
 use tempfile::tempdir;
 use tokio::sync::{Mutex as TokioMutex, Notify};
 
@@ -115,142 +114,126 @@ impl AdversarialMock {
             raw_json: None,
         }
     }
+
+    async fn pop_error(queue: &TokioMutex<Vec<ProtocolError>>) -> Option<ProtocolError> {
+        let mut guard = queue.lock().await;
+        if guard.is_empty() {
+            None
+        } else {
+            Some(guard.remove(0))
+        }
+    }
+    pub fn as_backend(self: &Arc<Self>) -> Arc<InMemBackend<Arc<Self>>> {
+        Arc::new(InMemBackend::with_hooks(1, Arc::clone(self)))
+    }
 }
 
 #[async_trait]
-impl MtprotoBackend for AdversarialMock {
-    fn home_dc(&self) -> i32 {
-        1
-    }
-
-    async fn dc_options(&self) -> Result<DcEndpointTable, ProtocolError> {
-        Ok(DcEndpointTable::default())
-    }
-
-    async fn refresh_dc_config(&self) -> Result<DcEndpointTable, ProtocolError> {
-        Ok(DcEndpointTable::default())
-    }
-
-    async fn app_config_hints(&self) -> Result<AppConfigHints, ProtocolError> {
-        Ok(AppConfigHints::default())
-    }
-
-    async fn export_auth(&self, _dc_id: i32) -> Result<ExportedAuth, ProtocolError> {
-        Ok(ExportedAuth {
-            id: 1,
-            bytes: vec![1],
-        })
-    }
-
-    async fn import_auth(&self, _dc_id: i32, _auth: ExportedAuth) -> Result<(), ProtocolError> {
-        Ok(())
-    }
-
-    async fn resolve_peer(&self, target: &LinkTarget) -> Result<ProtoPeerRef, ProtocolError> {
+impl InMemHooks for AdversarialMock {
+    async fn on_resolve_peer(
+        &self,
+        target: &LinkTarget,
+    ) -> Option<Result<ProtoPeerRef, ProtocolError>> {
         self.resolve_peer_targets.lock().await.push(target.clone());
         let call_idx = self.resolve_peer_calls.fetch_add(1, Ordering::AcqRel);
         if !self.skip_initial_faults && call_idx == 0 {
-            return Err(ProtocolError::FloodWait {
+            return Some(Err(ProtocolError::FloodWait {
                 seconds: 1,
                 premium: false,
-            });
+            }));
         }
-        let next_err = {
-            let mut guard = self.resolve_peer_errors.lock().await;
-            if guard.is_empty() {
-                None
-            } else {
-                Some(guard.remove(0))
-            }
-        };
-        if let Some(err) = next_err {
-            return Err(err);
+        if let Some(err) = AdversarialMock::pop_error(&self.resolve_peer_errors).await {
+            return Some(Err(err));
         }
-        match target {
-            LinkTarget::ChannelId(2002) => Ok(Self::linked_peer()),
-            _ => Ok(Self::channel_peer()),
-        }
+        Some(match target {
+            LinkTarget::ChannelId(2002) => Ok(AdversarialMock::linked_peer()),
+            _ => Ok(AdversarialMock::channel_peer()),
+        })
     }
 
-    async fn resolve_link(&self, link: &ParsedLink) -> Result<Vec<MessageSummary>, ProtocolError> {
-        Ok(vec![
-            self.sample_message(&Self::channel_peer(), link.message_id),
-        ])
+    async fn on_resolve_link(
+        &self,
+        link: &ParsedLink,
+    ) -> Option<Result<Vec<MessageSummary>, ProtocolError>> {
+        Some(Ok(vec![self.sample_message(
+            &AdversarialMock::channel_peer(),
+            link.message_id,
+        )]))
     }
 
-    async fn get_messages(
+    async fn on_get_messages(
         &self,
         peer: &ProtoPeerRef,
         ids: &[i32],
-    ) -> Result<Vec<MessageSummary>, ProtocolError> {
+    ) -> Option<Result<Vec<MessageSummary>, ProtocolError>> {
         if !self.skip_initial_faults && self.get_messages_calls.fetch_add(1, Ordering::AcqRel) == 0
         {
-            return Err(ProtocolError::FloodWait {
+            return Some(Err(ProtocolError::FloodWait {
                 seconds: 1,
                 premium: false,
-            });
+            }));
         }
-        Ok(ids
+        Some(Ok(ids
             .iter()
             .map(|&id| self.sample_message(peer, id))
-            .collect())
+            .collect()))
     }
 
-    async fn get_history(
+    async fn on_get_history(
         &self,
         peer: &ProtoPeerRef,
-        query: HistoryQuery,
-    ) -> Result<Vec<MessageSummary>, ProtocolError> {
+        query: &HistoryQuery,
+    ) -> Option<Result<Vec<MessageSummary>, ProtocolError>> {
         if self.get_history_calls.fetch_add(1, Ordering::AcqRel) == 0 {
-            return Err(ProtocolError::FloodWait {
+            return Some(Err(ProtocolError::FloodWait {
                 seconds: 1,
                 premium: false,
-            });
+            }));
         }
-        if query.offset_id == 0 {
+        Some(if query.offset_id == 0 {
             Ok(vec![self.sample_message(peer, 11)])
         } else {
             Ok(Vec::new())
-        }
+        })
     }
 
-    async fn get_replies(
+    async fn on_get_replies(
         &self,
         peer: &ProtoPeerRef,
         _msg_id: i32,
-        query: HistoryQuery,
-    ) -> Result<Vec<MessageSummary>, ProtocolError> {
+        query: &HistoryQuery,
+    ) -> Option<Result<Vec<MessageSummary>, ProtocolError>> {
         if self.get_replies_calls.fetch_add(1, Ordering::AcqRel) == 0 {
-            return Err(ProtocolError::FloodWait {
+            return Some(Err(ProtocolError::FloodWait {
                 seconds: 1,
                 premium: false,
-            });
+            }));
         }
-        if query.offset_id == 0 {
+        Some(if query.offset_id == 0 {
             Ok(vec![self.sample_message(peer, 21)])
         } else {
             Ok(Vec::new())
-        }
+        })
     }
 
-    async fn get_linked_chat(
+    async fn on_get_linked_chat(
         &self,
         _peer: &ProtoPeerRef,
-    ) -> Result<Option<ProtoPeerRef>, ProtocolError> {
+    ) -> Option<Result<Option<ProtoPeerRef>, ProtocolError>> {
         if self.get_linked_chat_calls.fetch_add(1, Ordering::AcqRel) == 0 {
-            return Err(ProtocolError::FloodWait {
+            return Some(Err(ProtocolError::FloodWait {
                 seconds: 1,
                 premium: false,
-            });
+            }));
         }
-        Ok(Some(Self::linked_peer()))
+        Some(Ok(Some(AdversarialMock::linked_peer())))
     }
 
-    async fn get_channel_summary(
+    async fn on_get_channel_summary(
         &self,
         peer: &ProtoPeerRef,
-    ) -> Result<Option<DialogSummary>, ProtocolError> {
-        Ok(Some(DialogSummary {
+    ) -> Option<Result<Option<DialogSummary>, ProtocolError>> {
+        Some(Ok(Some(DialogSummary {
             peer: peer.clone(),
             title: "AdvChan".to_string(),
             username: Some("advchan".to_string()),
@@ -259,46 +242,38 @@ impl MtprotoBackend for AdversarialMock {
             is_megagroup: false,
             noforwards: false,
             top_message: 11,
-        }))
+        })))
     }
 
-    async fn refresh_file_reference(
+    async fn on_refresh_file_reference(
         &self,
         origin: &OriginRef,
-    ) -> Result<Vec<MediaSummary>, ProtocolError> {
+    ) -> Option<Result<Vec<MediaSummary>, ProtocolError>> {
         self.refresh_file_ref_calls.fetch_add(1, Ordering::AcqRel);
-        let next_err = {
-            let mut guard = self.refresh_file_ref_errors.lock().await;
-            if guard.is_empty() {
-                None
-            } else {
-                Some(guard.remove(0))
-            }
-        };
-        if let Some(err) = next_err {
-            return Err(err);
+        if let Some(err) = AdversarialMock::pop_error(&self.refresh_file_ref_errors).await {
+            return Some(Err(err));
         }
         let (peer, msg_id) = match origin {
             OriginRef::Message { peer, message_id } => (peer.clone(), *message_id),
-            _ => (Self::channel_peer(), 11),
+            _ => (AdversarialMock::channel_peer(), 11),
         };
-        if let Some(media) = self.sample_message(&peer, msg_id).media {
-            Ok(vec![media])
-        } else {
-            Ok(Vec::new())
-        }
+        Some(Ok(self
+            .sample_message(&peer, msg_id)
+            .media
+            .into_iter()
+            .collect()))
     }
 
-    async fn list_dialogs(&self) -> Result<Vec<DialogSummary>, ProtocolError> {
+    async fn on_list_dialogs(&self) -> Option<Result<Vec<DialogSummary>, ProtocolError>> {
         if !self.skip_initial_faults && self.list_dialogs_calls.fetch_add(1, Ordering::AcqRel) == 0
         {
-            return Err(ProtocolError::FloodWait {
+            return Some(Err(ProtocolError::FloodWait {
                 seconds: 1,
                 premium: false,
-            });
+            }));
         }
-        Ok(vec![DialogSummary {
-            peer: Self::channel_peer(),
+        Some(Ok(vec![DialogSummary {
+            peer: AdversarialMock::channel_peer(),
             title: "AdvChan".to_string(),
             username: Some("advchan".to_string()),
             is_forum: true,
@@ -306,20 +281,20 @@ impl MtprotoBackend for AdversarialMock {
             is_megagroup: false,
             noforwards: false,
             top_message: 11,
-        }])
+        }]))
     }
 
-    async fn list_forum_topics(
+    async fn on_list_forum_topics(
         &self,
         _peer: &ProtoPeerRef,
-    ) -> Result<Vec<ForumTopicSummary>, ProtocolError> {
+    ) -> Option<Result<Vec<ForumTopicSummary>, ProtocolError>> {
         if self.list_topics_calls.fetch_add(1, Ordering::AcqRel) == 0 {
-            return Err(ProtocolError::FloodWait {
+            return Some(Err(ProtocolError::FloodWait {
                 seconds: 1,
                 premium: false,
-            });
+            }));
         }
-        Ok(vec![ForumTopicSummary {
+        Some(Ok(vec![ForumTopicSummary {
             id: 1,
             title: "General".to_string(),
             icon_color: 0,
@@ -328,26 +303,26 @@ impl MtprotoBackend for AdversarialMock {
             closed: false,
             pinned: false,
             hidden: false,
-        }])
+        }]))
     }
 
-    async fn list_participants(
+    async fn on_list_participants(
         &self,
         _peer: &ProtoPeerRef,
-        filter: ParticipantFilter,
-    ) -> Result<Vec<UserSummary>, ProtocolError> {
+        filter: &ParticipantFilter,
+    ) -> Option<Result<Vec<UserSummary>, ProtocolError>> {
         if self.list_participants_calls.fetch_add(1, Ordering::AcqRel) == 0 {
-            return Err(ProtocolError::FloodWait {
+            return Some(Err(ProtocolError::FloodWait {
                 seconds: 1,
                 premium: false,
-            });
+            }));
         }
         if matches!(filter, ParticipantFilter::Kicked { .. }) {
-            return Err(ProtocolError::PermissionDenied(
+            return Some(Err(ProtocolError::PermissionDenied(
                 "CHAT_ADMIN_REQUIRED".to_string(),
-            ));
+            )));
         }
-        Ok(vec![UserSummary {
+        Some(Ok(vec![UserSummary {
             id: 77,
             access_hash: Some(777),
             username: Some("member".to_string()),
@@ -355,136 +330,34 @@ impl MtprotoBackend for AdversarialMock {
             first_name: Some("Alice".to_string()),
             last_name: None,
             is_bot: false,
-        }])
+        }]))
     }
 
-    async fn send_text_message(&self, _req: SendTextRequest) -> Result<Vec<i32>, ProtocolError> {
-        Ok(vec![1])
-    }
-
-    async fn send_media(&self, _req: SendMediaRequest) -> Result<Vec<i32>, ProtocolError> {
-        Ok(vec![1])
-    }
-
-    async fn send_existing_media(
-        &self,
-        _req: SendExistingMediaRequest,
-    ) -> Result<Vec<i32>, ProtocolError> {
-        Ok(vec![1])
-    }
-
-    async fn forward_messages(&self, _req: ForwardRequest) -> Result<Vec<i32>, ProtocolError> {
-        Ok(vec![1])
-    }
-
-    async fn init_takeout(
+    async fn on_init_takeout(
         &self,
         _config: &TakeoutConfig,
-    ) -> Result<TakeoutSessionId, ProtocolError> {
-        Ok(TakeoutSessionId(42))
+    ) -> Option<Result<TakeoutSessionId, ProtocolError>> {
+        Some(Ok(TakeoutSessionId(42)))
     }
 
-    async fn finish_takeout(
-        &self,
-        _id: TakeoutSessionId,
-        _success: bool,
-    ) -> Result<(), ProtocolError> {
-        Ok(())
-    }
-
-    async fn get_self_user(&self) -> Result<Option<UserSummary>, ProtocolError> {
-        Ok(None)
-    }
-
-    async fn log_out(&self) -> Result<(), ProtocolError> {
-        Ok(())
-    }
-
-    async fn request_login_code(
-        &self,
-        _phone: &str,
-        _api_hash: &str,
-    ) -> Result<CodeToken, ProtocolError> {
-        Err(ProtocolError::NotFound("unused".into()))
-    }
-
-    async fn sign_in_code(
-        &self,
-        _token: &CodeToken,
-        _code: &str,
-    ) -> Result<AuthOutcome, ProtocolError> {
-        Err(ProtocolError::NotFound("unused".into()))
-    }
-
-    async fn password_challenge(&self) -> Result<PasswordChallenge, ProtocolError> {
-        Err(ProtocolError::NotFound("unused".into()))
-    }
-
-    async fn check_password(
-        &self,
-        _challenge: &PasswordChallenge,
-        _password: &[u8],
-    ) -> Result<AuthOutcome, ProtocolError> {
-        Err(ProtocolError::NotFound("unused".into()))
-    }
-
-    async fn export_login_token(
-        &self,
-        _api_hash: &str,
-        _except_ids: &[i64],
-    ) -> Result<QrLoginStep, ProtocolError> {
-        Err(ProtocolError::NotFound("unused".into()))
-    }
-
-    async fn import_login_token(
-        &self,
-        _dc_id: i32,
-        _token: &[u8],
-    ) -> Result<QrLoginStep, ProtocolError> {
-        Err(ProtocolError::NotFound("unused".into()))
-    }
-
-    async fn set_proxy(&self, _proxy: ProxyConfig) -> Result<(), ProtocolError> {
-        Ok(())
-    }
-
-    async fn ntp_offset(&self, _server: &str) -> Result<i64, ProtocolError> {
-        Ok(0)
-    }
-
-    async fn snapshot_session(&self) -> Result<SessionSnapshot, ProtocolError> {
-        Ok(TdlSession::new(1).export_snapshot())
-    }
-}
-
-#[async_trait]
-impl MediaPool for AdversarialMock {
-    async fn acquire_lane(
+    async fn on_acquire_lane(
         &self,
         dc_id: i32,
         _purpose: MediaLanePurpose,
-    ) -> Result<LaneLease, ProtocolError> {
-        let next_err = {
-            let mut guard = self.acquire_lane_errors.lock().await;
-            if guard.is_empty() {
-                None
-            } else {
-                Some(guard.remove(0))
-            }
-        };
-        if let Some(err) = next_err {
-            return Err(err);
+    ) -> Option<Result<LaneLease, ProtocolError>> {
+        if let Some(err) = AdversarialMock::pop_error(&self.acquire_lane_errors).await {
+            return Some(Err(err));
         }
-        Ok(LaneLease::new(
+        Some(Ok(LaneLease::new(
             dc_id,
             0,
             true,
             1,
             Arc::new(AtomicUsize::new(0)),
-        ))
+        )))
     }
 
-    async fn get_file_chunk(
+    async fn on_get_file_chunk(
         &self,
         _lease: &LaneLease,
         location: &FileLocation,
@@ -493,115 +366,82 @@ impl MediaPool for AdversarialMock {
         _precise: bool,
         cdn_supported: bool,
         _takeout_id: Option<TakeoutSessionId>,
-    ) -> Result<DownloadChunk, ProtocolError> {
-        let next_err = {
-            let mut guard = self.get_file_errors.lock().await;
-            if guard.is_empty() {
-                None
-            } else {
-                Some(guard.remove(0))
-            }
-        };
-        if let Some(err) = next_err {
-            return Err(err);
+    ) -> Option<Result<DownloadChunk, ProtocolError>> {
+        if let Some(err) = AdversarialMock::pop_error(&self.get_file_errors).await {
+            return Some(Err(err));
         }
         if cdn_supported && !self.disable_cdn_redirect {
-            return Err(ProtocolError::CdnRedirect(Box::new(CdnRedirectInfo {
+            return Some(Err(ProtocolError::CdnRedirect(Box::new(CdnRedirectInfo {
                 dc_id: 203,
                 file_token: vec![7, 8, 9],
                 encryption_key: [0x11; 32],
                 encryption_iv: [0x22; 16],
                 file_hashes: Vec::new(),
                 location: Some(location.clone()),
-            })));
+            }))));
         }
         let start = offset as usize;
         if start >= self.payload.len() {
-            return Ok(DownloadChunk {
+            return Some(Ok(DownloadChunk {
                 offset,
                 bytes: Vec::new(),
                 file_type: "bin".to_string(),
                 mtime: 1_700_000_000,
-            });
+            }));
         }
         let end = (start + limit as usize).min(self.payload.len());
-        Ok(DownloadChunk {
+        Some(Ok(DownloadChunk {
             offset,
             bytes: self.payload[start..end].to_vec(),
             file_type: "bin".to_string(),
             mtime: 1_700_000_000,
-        })
+        }))
     }
 
-    async fn get_cdn_file_chunk(
+    async fn on_get_cdn_file_chunk(
         &self,
         _redirect: &CdnRedirectInfo,
         _master_dc_id: i32,
         offset: u64,
         limit: i32,
         _precise: bool,
-    ) -> Result<DownloadChunk, ProtocolError> {
+    ) -> Option<Result<DownloadChunk, ProtocolError>> {
         if self.cdn_calls.fetch_add(1, Ordering::AcqRel) == 0 {
             match self.cdn_flood_dc {
                 MutexFloodMode::None => {}
                 MutexFloodMode::CdnDc203Tagged => {
                     self.cdn_flood_notify.notify_waiters();
-                    return Err(ProtocolError::DcFloodWait {
+                    return Some(Err(ProtocolError::DcFloodWait {
                         dc_id: 203,
                         seconds: 1,
                         premium: false,
-                    });
+                    }));
                 }
                 MutexFloodMode::CdnPlainFlood => {
                     self.cdn_flood_notify.notify_waiters();
-                    return Err(ProtocolError::FloodWait {
+                    return Some(Err(ProtocolError::FloodWait {
                         seconds: 1,
                         premium: false,
-                    });
+                    }));
                 }
                 MutexFloodMode::MasterDc2Tagged => {
                     self.cdn_flood_notify.notify_waiters();
-                    return Err(ProtocolError::DcFloodWait {
+                    return Some(Err(ProtocolError::DcFloodWait {
                         dc_id: 2,
                         seconds: 1,
                         premium: false,
-                    });
+                    }));
                 }
             }
         }
         let start = offset as usize;
         let end = (start + limit as usize).min(self.payload.len());
-        Ok(DownloadChunk {
+        Some(Ok(DownloadChunk {
             offset,
             bytes: self.payload[start..end].to_vec(),
             file_type: "cdn".to_string(),
             mtime: 0,
-        })
-    }
-
-    async fn save_file_part(
-        &self,
-        _lease: &LaneLease,
-        _file_id: i64,
-        _part_index: i32,
-        _bytes: Vec<u8>,
-    ) -> Result<(), ProtocolError> {
-        Ok(())
-    }
-
-    async fn save_big_file_part(
-        &self,
-        _lease: &LaneLease,
-        _file_id: i64,
-        _part_index: i32,
-        _total_parts: i32,
-        _bytes: Vec<u8>,
-    ) -> Result<(), ProtocolError> {
-        Ok(())
-    }
-
-    async fn pool_metrics(&self) -> MediaPoolMetrics {
-        MediaPoolMetrics::default()
+        }))
     }
 }
 
@@ -620,12 +460,13 @@ pub async fn open_mock_engine(mock: Arc<AdversarialMock>) -> (tempfile::TempDir,
     let mut cfg = EngineConfig::from_app_config(app).expect("engine cfg");
     cfg.disk.progress_emit_interval = Duration::ZERO;
 
+    let backend = mock.as_backend();
     let engine = EngineHandle::open(
         cfg,
         storage,
         secrets,
-        mock.clone() as Arc<dyn MtprotoBackend>,
-        mock as Arc<dyn MediaPool>,
+        Arc::clone(&backend) as Arc<dyn MtprotoBackend>,
+        backend as Arc<dyn MediaPool>,
     )
     .await
     .expect("open engine");

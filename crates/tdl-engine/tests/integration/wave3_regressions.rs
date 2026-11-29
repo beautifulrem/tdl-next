@@ -1,6 +1,5 @@
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::sync::atomic::AtomicUsize;
 use std::time::Duration;
 
 use async_trait::async_trait;
@@ -11,11 +10,11 @@ use tdl_core::{
 };
 use tdl_engine::{EngineConfig, EngineError, EngineHandle, KernelDownloadRequest};
 use tdl_protocol::{
-    BackendConfig, CdnRedirectInfo, DownloadChunk, FileLocation, GrammersBackend, LaneLease,
-    MediaLanePurpose, MediaPool, MediaPoolMetrics, MtprotoBackend, ProtocolError, TakeoutSessionId,
+    BackendConfig, DownloadChunk, FileLocation, GrammersBackend, LaneLease, MediaPool,
+    MtprotoBackend, ProtocolError, TakeoutSessionId,
 };
 use tdl_storage::{SecretBackendMode, SecretStore, StorageHandle, StorageOptions};
-use tdl_testkit::MockTelegramCluster;
+use tdl_testkit::{InMemBackend, InMemHooks, MockTelegramCluster};
 use tempfile::tempdir;
 use tokio::sync::Barrier;
 
@@ -34,37 +33,13 @@ enum ChunkFaultMode {
     },
 }
 
-struct FaultMediaPool {
+struct FaultChunkHook {
     mode: ChunkFaultMode,
-    in_flight: Arc<AtomicUsize>,
-}
-
-impl FaultMediaPool {
-    fn new(mode: ChunkFaultMode) -> Self {
-        Self {
-            mode,
-            in_flight: Arc::new(AtomicUsize::new(0)),
-        }
-    }
 }
 
 #[async_trait]
-impl MediaPool for FaultMediaPool {
-    async fn acquire_lane(
-        &self,
-        dc_id: i32,
-        _purpose: MediaLanePurpose,
-    ) -> Result<LaneLease, ProtocolError> {
-        Ok(LaneLease::new(
-            dc_id,
-            0,
-            false,
-            1,
-            Arc::clone(&self.in_flight),
-        ))
-    }
-
-    async fn get_file_chunk(
+impl InMemHooks for FaultChunkHook {
+    async fn on_get_file_chunk(
         &self,
         _lease: &LaneLease,
         _location: &FileLocation,
@@ -73,8 +48,8 @@ impl MediaPool for FaultMediaPool {
         _precise: bool,
         _cdn_supported: bool,
         _takeout_id: Option<TakeoutSessionId>,
-    ) -> Result<DownloadChunk, ProtocolError> {
-        match &self.mode {
+    ) -> Option<Result<DownloadChunk, ProtocolError>> {
+        let res = match &self.mode {
             ChunkFaultMode::PadTrailing { real_bytes, pad_to } => {
                 let start = (offset as usize).min(real_bytes.len());
                 let end = (start + limit as usize).min(real_bytes.len());
@@ -106,43 +81,8 @@ impl MediaPool for FaultMediaPool {
                     mtime: 0,
                 })
             }
-        }
-    }
-
-    async fn get_cdn_file_chunk(
-        &self,
-        _redirect: &CdnRedirectInfo,
-        _master_dc_id: i32,
-        _offset: u64,
-        _limit: i32,
-        _precise: bool,
-    ) -> Result<DownloadChunk, ProtocolError> {
-        Err(ProtocolError::ProtocolViolation("unused".into()))
-    }
-
-    async fn save_file_part(
-        &self,
-        _lease: &LaneLease,
-        _file_id: i64,
-        _part_index: i32,
-        _bytes: Vec<u8>,
-    ) -> Result<(), ProtocolError> {
-        Ok(())
-    }
-
-    async fn save_big_file_part(
-        &self,
-        _lease: &LaneLease,
-        _file_id: i64,
-        _part_index: i32,
-        _total_parts: i32,
-        _bytes: Vec<u8>,
-    ) -> Result<(), ProtocolError> {
-        Ok(())
-    }
-
-    async fn pool_metrics(&self) -> MediaPoolMetrics {
-        MediaPoolMetrics::default()
+        };
+        Some(res)
     }
 }
 
@@ -169,7 +109,7 @@ async fn setup_fault_engine(
     let mut cfg = EngineConfig::from_app_config(app).expect("engine cfg");
     cfg.disk.progress_emit_interval = Duration::ZERO;
     cfg.max_chunk_retries = 0;
-    let pool = Arc::new(FaultMediaPool::new(mode));
+    let pool = Arc::new(InMemBackend::with_hooks(1, FaultChunkHook { mode })) as Arc<dyn MediaPool>;
     let engine = EngineHandle::open(
         cfg,
         storage,

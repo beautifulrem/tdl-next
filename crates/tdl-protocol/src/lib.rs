@@ -19,6 +19,8 @@ pub mod takeout;
 pub mod traits;
 pub mod types;
 
+#[doc(hidden)]
+pub use async_trait::async_trait;
 pub use auth::{AuthOutcome, CodeToken, PasswordChallenge, QrLoginStep, format_qr_login_url};
 pub use cdn::{compute_rsa_fingerprint, decrypt_cdn_chunk, verify_cdn_hashes};
 pub use chunk::{

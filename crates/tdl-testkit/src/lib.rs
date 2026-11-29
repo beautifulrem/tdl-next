@@ -3,12 +3,17 @@
 
 pub mod control_http;
 pub mod crypto_server;
+pub mod in_mem_backend;
 pub mod mock_dc;
 pub mod mock_ntp;
 pub mod mock_proxy;
 pub mod mock_update;
 
 pub use control_http::{ControlServer, ControlStartupInfo};
+pub use in_mem_backend::{
+    InMemBackend, InMemFaultConfig, InMemHooks, NoopInMemHooks, deterministic_byte,
+    fill_deterministic,
+};
 pub use mock_dc::{
     FaultRule, FaultScript, GenericFaultAction, GenericFaultRule, MockAuditEntry, MockAuthConfig,
     MockChannelSpec, MockChannelStateDto, MockChatSpec, MockClusterStateSnapshot, MockDcHandle,

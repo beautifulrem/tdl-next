@@ -376,12 +376,13 @@ async fn g07_file_ref_refresh_flood_wait_recovers_without_burning_refresh_budget
         let mut cfg = EngineConfig::from_app_config(app).expect("cfg");
         cfg.disk.progress_emit_interval = Duration::ZERO;
         cfg.max_file_ref_refreshes = 1;
+        let backend = mock.as_backend();
         let engine = EngineHandle::open(
             cfg,
             storage,
             secrets,
-            mock.clone() as Arc<dyn MtprotoBackend>,
-            mock.clone() as Arc<dyn MediaPool>,
+            Arc::clone(&backend) as Arc<dyn MtprotoBackend>,
+            backend as Arc<dyn MediaPool>,
         )
         .await
         .expect("open");
