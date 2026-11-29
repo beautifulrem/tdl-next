@@ -6,18 +6,22 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+## [0.1.1] - 2026-11-29
+
 ### Changed
 
 - **Side-by-side coexistence with Go `tdl`**: Renamed the CLI binary and npm command to `tdln` (`bin`: `tdln` and `tdl-next`), moved default state to `~/.tdl-next` (`tdln.sqlite`, `vault.enc`, `tdln.transfer.lock`), prefixed all environment variables with `TDLN_*`, and updated release/export/backup filenames (`tdln_<OS>_<ARCH>`, `tdln_checksums.txt`, `tdln-export.json`, `tdln-users.json`, `.backup.tdln`, `.backup.tdln.enc`).
 - **Focused native CLI and template engine**: Standardized `dl` on explicit filter flags (`--include`, `--exclude`, `--mime`, `--min-size`, `--max-size`), added `--topic` routing on `up` and `fwd` with literal Telegram HTML `--caption`/`--edit`, and scoped `--template` to safe single-helper placeholders (`.DialogID`, `.MessageID`, `.MessageDate`, `.FileName`, `.FileCaption`, `.FileSize`, `.DownloadDate` with `filenamify`, `lower`, `upper`, and `{{- ... -}}`).
-- **Workspace & build hardening**: Enabled thin LTO, symbol stripping, and single codegen unit in `[profile.release]`; built Linux release binaries against glibc 2.28 via `cargo-zigbuild`; gated `tui` and `serve` behind optional `tdl-cli` Cargo features (`default = ["tui", "serve"]`); and isolated `benches/rust_baseline` as a standalone workspace.
-- **Testkit & E2E consolidation**: Unified mock MTProto, SOCKS5/HTTP(S) proxy, SNTP, and update servers in `tdl-testkit` (`tdl-mock-dc` HTTP control API) with `/v1/reset` fixture pooling and locked `uv` execution.
+- **Workspace & build hardening**: Enabled thin LTO, symbol stripping, and single codegen unit in `[profile.release]`; built Linux release binaries against glibc 2.28 via `cargo-zigbuild` with GHCR `:smoke` verification; gated `tui` and `serve` behind optional `tdl-cli` Cargo features (`default = ["tui", "serve"]`); and isolated `benches/rust_baseline` as a standalone workspace.
+- **Documentation & testkit consolidation**: Rewrote `README.md`, `README_zh.md`, CLI reference, user guides, and architecture/ops docs for `tdln`; unified mock MTProto, SOCKS5/HTTP(S) proxy, SNTP, and update servers in `tdl-testkit` (`tdl-mock-dc` HTTP control API) with `/v1/reset` fixture pooling and locked `uv` execution.
 
 ### Fixed
 
-- Authorized foreign master DCs through the media connection pool before CDN `GetCdnFileHashes`, `ReuploadCdnFile`, and fallback `GetFile` calls, preventing `AUTH_KEY_UNREGISTERED` on cross-DC CDN downloads.
-- Enforced exact media ID matching on `FILE_REFERENCE_EXPIRED` refreshes and destination `.part` collision checks in batch downloads.
-- Hardened SQLite WAL writer error backoff, `WalReadPool` autocommit checks, namespace-scoped peer caches, TUI namespace switching, secret redaction, and HTTP Range singleflight caching.
+- Authorized foreign master DCs through the media connection pool before CDN `GetCdnFileHashes`, `ReuploadCdnFile`, and fallback `GetFile` calls, added LRU CDN hash caching and overlap merge, and fixed `MediaLanePool` acquire races.
+- Enforced exact media ID matching on `FILE_REFERENCE_EXPIRED` refreshes, active/case-folded `.part` destination collision guards, download history deduplication, chunk bound clamping, and bounded streaming/write probes during self-update.
+- Hardened SQLite WAL shutdown sequencing (close WAL readers before writer, serialize `StorageHandle::shutdown`, exit writer on flush errors, unlock `flock` before close), writer error backoff, `WalReadPool` autocommit checks, namespace-scoped peer caches, and HTTP Range singleflight caching.
+- Hardened TUI namespace isolation, worker shutdown/rebind cancellation, coalesced `RefreshTasks` polling, `--no-color`/TTY/signal handling, secret redaction, and offloaded blocking I/O (2FA SRP, native certs, `SecretStore`, `tdata` inspection, export fsync) off async workers.
+- Hardened CI/packaging scripts (`shellcheck`, pinned `actionlint`, WoW64 arch detection in `install.ps1`, and bounded archive extraction in `stage-npm.py`).
 
 ### Removed
 
