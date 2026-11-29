@@ -61,9 +61,16 @@ jobs:
         uses: EmbarkStudios/cargo-deny-action@v2
 
       - name: Install actionlint
-        uses: taiki-e/install-action@v2
-        with:
-          tool: actionlint@1.7.7
+        shell: bash
+        run: |
+          set -euo pipefail
+          ARCHIVE="actionlint_1.7.7_linux_amd64.tar.gz"
+          curl -fsSL --retry 3 -o "/tmp/${ARCHIVE}" \
+            "https://github.com/rhysd/actionlint/releases/download/v1.7.7/${ARCHIVE}"
+          echo "023070a287cd8cccd71515fedc843f1985bf96c436b7effaecce67290e7e0757  /tmp/${ARCHIVE}" | sha256sum -c -
+          sudo tar -xzf "/tmp/${ARCHIVE}" -C /usr/local/bin actionlint
+          rm -f "/tmp/${ARCHIVE}"
+          actionlint -version
 
       - name: Validate install scripts, npm stager, and GitHub workflows
         shell: bash
