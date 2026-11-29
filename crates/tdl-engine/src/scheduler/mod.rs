@@ -9,13 +9,12 @@ pub(crate) use resume::{now_unix_ms, select_matching_media};
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::Instant;
 
 use tdl_core::{
     ChunkBitmap, MediaDescriptor, Namespace, TransferId, TransferKind, TransferState, TransferTask,
 };
 use tdl_protocol::UploadedFileDescriptor;
-use tdl_storage::{StorageHandle, TransferHistoryEntry};
+use tdl_storage::StorageHandle;
 
 use crate::cancel::CancelToken;
 use crate::config::EngineConfig;
@@ -160,7 +159,6 @@ impl TransferKernel {
 
         self.transition_to_running(&mut task).await?;
 
-        let started = Instant::now();
         let outcome = match known_total {
             Some(total_size) => {
                 self.run_known_size_download(&req, &mut task, &paths, total_size, &cancel)
@@ -174,7 +172,6 @@ impl TransferKernel {
 
         match outcome {
             Ok(res) => {
-                let elapsed_ms = started.elapsed().as_millis() as i64;
                 let completed_at = now_unix_ms();
                 if task.state != TransferState::Completed {
                     let _updated = self
@@ -195,21 +192,6 @@ impl TransferKernel {
                         at_ms: completed_at,
                     });
                 }
-                let _ = self
-                    .storage
-                    .record_history(TransferHistoryEntry {
-                        id: 0,
-                        task_id,
-                        namespace: req.namespace,
-                        kind: TransferKind::Download,
-                        final_state: TransferState::Completed,
-                        destination: Some(res.destination.clone()),
-                        total_bytes: res.total_bytes,
-                        duration_ms: elapsed_ms,
-                        completed_at_ms: completed_at,
-                        error_summary: None,
-                    })
-                    .await;
                 Ok(res)
             }
             Err(EngineError::Canceled) => {

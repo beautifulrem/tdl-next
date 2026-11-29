@@ -331,6 +331,21 @@ async fn batch_download_duplicate_template_and_missing_item_do_not_corrupt_or_ab
     let saved_mix = std::fs::read(mix_dir.join("b.bin")).expect("b.bin");
     assert_eq!(Sha256::digest(&saved_mix), Sha256::digest(&p2));
 
+    let dl_history = engine
+        .query_history(&Namespace::default(), 10)
+        .await
+        .expect("query download history");
+    assert_eq!(
+        dl_history.len(),
+        2,
+        "each completed download must record exactly one transfer_history row"
+    );
+    assert!(
+        dl_history
+            .iter()
+            .all(|h| h.kind == TransferKind::Download && h.final_state == TransferState::Completed)
+    );
+
     engine.shutdown().await.expect("shutdown");
     backend.shutdown().await;
 }

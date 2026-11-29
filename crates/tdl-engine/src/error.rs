@@ -168,3 +168,5 @@ impl From<StorageError> for EngineError {
         }
     }
 }
+
+const _: () = assert!(std::mem::size_of::<EngineError>() <= 128);

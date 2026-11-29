@@ -116,7 +116,13 @@ impl TransferKernel {
                     }
                     let got_len = chunk.bytes.len();
                     if got_len > 0 {
-                        let write_off = chunk.offset;
+                        if chunk.offset != offset {
+                            return Err(EngineError::Protocol(format!(
+                                "unexpected stream chunk offset {} (expected {offset})",
+                                chunk.offset
+                            )));
+                        }
+                        let write_off = offset;
                         let writer = writer_opt
                             .as_ref()
                             .ok_or_else(|| EngineError::Io("disk writer closed".into()))?;

@@ -196,3 +196,5 @@ impl ProtocolError {
         )
     }
 }
+
+const _: () = assert!(std::mem::size_of::<ProtocolError>() <= 128);

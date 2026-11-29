@@ -383,10 +383,25 @@ impl TransferKernel {
                             return Ok(());
                         }
 
-                        let written_len = chunk.bytes.len() as u64;
-                        let write_offset = chunk.offset;
+                        if chunk.offset != spec.offset {
+                            return Err(EngineError::Protocol(format!(
+                                "unexpected download chunk offset {} (expected {})",
+                                chunk.offset, spec.offset
+                            )));
+                        }
+                        let max_expected_len = (spec_end - spec.offset) as usize;
+                        let mut payload = chunk.bytes;
+                        if payload.len() > max_expected_len {
+                            payload.truncate(max_expected_len);
+                        }
+                        if payload.is_empty() {
+                            return Ok(());
+                        }
+
+                        let written_len = payload.len() as u64;
+                        let write_offset = spec.offset;
                         let crc_opt = writer
-                            .write_chunk(write_offset, Bytes::from(chunk.bytes))
+                            .write_chunk(write_offset, Bytes::from(payload))
                             .await?;
 
                         let now_ms = now_unix_ms();

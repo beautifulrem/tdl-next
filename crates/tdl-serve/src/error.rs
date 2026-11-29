@@ -35,3 +35,5 @@ pub enum ServeError {
     #[error("HTTP serve error: {0}")]
     Http(String),
 }
+
+const _: () = assert!(std::mem::size_of::<ServeError>() <= 128);
