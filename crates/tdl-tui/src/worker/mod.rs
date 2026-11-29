@@ -207,6 +207,7 @@ async fn run_worker_loop(
                             &storage,
                             engine.secrets(),
                             &ns,
+                            &cancel,
                         )
                         .await
                         {
@@ -235,6 +236,7 @@ async fn run_worker_loop(
                                     load_dialogs(&eng, &ns, &tx).await;
                                 });
                             }
+                            Err(_) if cancel.is_cancelled() => break,
                             Err(err) => {
                                 let _ = update_tx
                                     .send(WorkerUpdate::NamespaceSwitchFailed {
@@ -579,6 +581,7 @@ async fn run_worker_loop(
                                     &storage,
                                     engine.secrets(),
                                     &active_ns,
+                                    &cancel,
                                 )
                                 .await
                                 {
@@ -592,6 +595,8 @@ async fn run_worker_loop(
                                     }
                                     engine = new_eng;
                                     event_rx = engine.subscribe();
+                                } else if cancel.is_cancelled() {
+                                    break;
                                 }
                                 let _ = update_tx.send(WorkerUpdate::TdataImported(out)).await;
                                 let eng = Arc::clone(&engine);
@@ -623,23 +628,30 @@ async fn run_worker_loop(
                         }
                         match engine.logout(ns.as_ref()).await {
                             Ok(summary) => {
-                                if target_is_active
-                                    && let Ok((new_eng, new_backend)) = build_engine_for_namespace(
+                                if target_is_active {
+                                    match build_engine_for_namespace(
                                         engine.config(),
                                         &base_app_profile,
                                         configured_ntp.as_deref(),
                                         &storage,
                                         engine.secrets(),
                                         &active_ns,
+                                        &cancel,
                                     )
                                     .await
-                                {
-                                    if let Some(prev_backend) = managed_backend.replace(new_backend)
                                     {
-                                        prev_backend.shutdown().await;
+                                        Ok((new_eng, new_backend)) => {
+                                            if let Some(prev_backend) =
+                                                managed_backend.replace(new_backend)
+                                            {
+                                                prev_backend.shutdown().await;
+                                            }
+                                            engine = new_eng;
+                                            event_rx = engine.subscribe();
+                                        }
+                                        Err(_) if cancel.is_cancelled() => break,
+                                        Err(_) => {}
                                     }
-                                    engine = new_eng;
-                                    event_rx = engine.subscribe();
                                 }
                                 let _ = update_tx.send(WorkerUpdate::LoggedOut(summary)).await;
                                 let eng = Arc::clone(&engine);
@@ -679,9 +691,9 @@ async fn run_worker_loop(
 
     bg_tasks.abort_all();
     while bg_tasks.join_next().await.is_some() {}
+    engine.cancel_all().await;
+    let _ = storage.flush().await;
     if let Some(sb) = managed_backend {
-        engine.cancel_all().await;
-        let _ = storage.flush().await;
         sb.shutdown().await;
     }
 }

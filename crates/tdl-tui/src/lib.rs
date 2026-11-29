@@ -125,10 +125,23 @@ async fn run_tui_inner(
     )
     .await;
 
-    worker_cancel.cancel();
-    let _ = tokio::time::timeout(Duration::from_millis(400), worker.join_handle).await;
     guard.restore();
+    shutdown_worker(&worker_cancel, &mut worker.join_handle).await;
     exit
+}
+
+async fn shutdown_worker(
+    worker_cancel: &CancelToken,
+    join_handle: &mut tokio::task::JoinHandle<()>,
+) {
+    worker_cancel.cancel();
+    if tokio::time::timeout(Duration::from_millis(400), &mut *join_handle)
+        .await
+        .is_err()
+    {
+        join_handle.abort();
+        let _ = join_handle.await;
+    }
 }
 
 async fn run_event_loop(
@@ -467,5 +480,24 @@ mod tests {
         assert!(cmd_rx.try_recv().is_err());
         drop(ev_tx);
         Ok(())
+    }
+
+    #[tokio::test]
+    async fn shutdown_worker_aborts_and_awaits_timed_out_task() {
+        let held = Arc::new(());
+        let held_in_worker = Arc::clone(&held);
+        let worker_cancel = CancelToken::new();
+        let mut join_handle = tokio::spawn(async move {
+            let _keep = held_in_worker;
+            std::future::pending::<()>().await;
+        });
+
+        shutdown_worker(&worker_cancel, &mut join_handle).await;
+        assert!(worker_cancel.is_cancelled());
+        assert_eq!(
+            Arc::strong_count(&held),
+            1,
+            "stalled worker task must be aborted and dropped before shutdown_worker returns"
+        );
     }
 }

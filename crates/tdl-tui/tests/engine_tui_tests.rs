@@ -630,3 +630,47 @@ async fn refresh_tasks_updates_tasks_without_reloading_accounts() {
     cancel.cancel();
     let _ = worker.join_handle.await;
 }
+
+#[tokio::test]
+async fn worker_exit_flushes_storage_without_managed_backend() {
+    let (tmp, engine, _default_storage) = setup_test_engine(None).await;
+    let mut opts = StorageOptions::in_data_dir(&tmp.path().join("slow_flush"));
+    opts.bitmap_flush_interval = Duration::from_secs(60);
+    opts.bitmap_flush_batch_size = 1000;
+    let slow_storage = StorageHandle::open(opts).await.expect("open slow storage");
+
+    let mut task = TransferTask::new(
+        Namespace::default(),
+        TransferKind::Download,
+        1_048_576,
+        1_700_000_000,
+    );
+    task.state = TransferState::Paused;
+    slow_storage.upsert_task(&task).await.expect("seed task");
+
+    let cancel = CancelToken::new();
+    let worker = spawn_worker(
+        Arc::clone(&engine),
+        slow_storage.clone(),
+        TuiConfig::default(),
+        cancel.clone(),
+    );
+
+    slow_storage
+        .mark_chunk_done(task.id, 1_048_576, 0, 262_144, None, 1_700_000_010)
+        .await
+        .expect("mark chunk");
+    assert_eq!(slow_storage.metrics().pending_overlay_bitmaps, 1);
+
+    cancel.cancel();
+    worker.join_handle.await.expect("worker join");
+    assert_eq!(
+        slow_storage.metrics().pending_overlay_bitmaps,
+        0,
+        "worker shutdown must flush pending storage writes even when managed_backend is None"
+    );
+    slow_storage
+        .shutdown()
+        .await
+        .expect("shutdown slow storage");
+}
