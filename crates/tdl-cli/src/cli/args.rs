@@ -145,11 +145,11 @@ pub struct DownloadArgs {
     pub mime: Vec<String>,
 
     /// Minimum media size in bytes
-    #[arg(long = "min-size", value_name = "BYTES")]
+    #[arg(long = "min-size", value_name = "BYTES", allow_negative_numbers = true)]
     pub min_size: Option<u64>,
 
     /// Maximum media size in bytes
-    #[arg(long = "max-size", value_name = "BYTES")]
+    #[arg(long = "max-size", value_name = "BYTES", allow_negative_numbers = true)]
     pub max_size: Option<u64>,
 
     /// Rewrite file extension based on detected content MIME type
@@ -199,7 +199,12 @@ pub struct DownloadArgs {
 
     /// Port for `--serve` HTTP server (bound to 127.0.0.1)
     #[cfg(feature = "serve")]
-    #[arg(long = "port", default_value_t = 8080, value_name = "PORT")]
+    #[arg(
+        long = "port",
+        default_value_t = 8080,
+        value_name = "PORT",
+        allow_negative_numbers = true
+    )]
     pub port: u16,
 }
 
@@ -403,7 +408,13 @@ pub struct ChatExportArgs {
     pub reply: Option<i32>,
 
     /// Range bounds (`start,end` for time/id; `count` for last)
-    #[arg(short = 'i', long = "input", value_name = "INT", value_delimiter = ',')]
+    #[arg(
+        short = 'i',
+        long = "input",
+        value_name = "INT",
+        value_delimiter = ',',
+        allow_negative_numbers = true
+    )]
     pub input: Vec<i64>,
 
     /// Output JSON file path

@@ -24,6 +24,39 @@ use tdl_cli::output::OutputConfig;
 use tdl_cli::{has_cli_no_color_flag, parse_cli_from};
 
 #[test]
+fn negative_numeric_values_parse_through_to_validators() {
+    // Before allow_negative_numbers, `--threads -5` failed at the clap level with
+    // "unexpected argument '-5'". Now `-5` is treated as the value: usize args reject
+    // it with a clear invalid-value error naming the flag, while signed/string args
+    // parse through to their validators.
+    let err = parse_cli_from(["tdln", "dl", "-u", "https://t.me/c/1/1", "--threads", "-5"])
+        .expect_err("usize rejects negative");
+    let msg = err.to_string();
+    assert!(
+        msg.contains("--threads") && msg.contains("-5") && !msg.contains("unexpected argument"),
+        "error must name the flag and value, got: {msg}"
+    );
+
+    let cli = parse_cli_from(["tdln", "dl", "-u", "https://t.me/c/1/1", "--delay", "-5"])
+        .expect("delay parses as string");
+    let err = build_app_config_with(&cli.global, |_| None)
+        .expect_err("negative delay must be rejected by validator");
+    assert!(
+        err.to_string().contains("-5") && err.to_string().contains("negative"),
+        "validator message must quote the bad value, got: {err}"
+    );
+
+    let cli = parse_cli_from(["tdln", "dl", "-u", "https://t.me/c/1/1", "--size", "-5"])
+        .expect("size is i32 and parses");
+    let err = build_app_config_with(&cli.global, |_| None)
+        .expect_err("negative size must be rejected by validator");
+    assert!(
+        err.to_string().contains("size") || err.to_string().contains("chunk"),
+        "validator message must mention size/chunk, got: {err}"
+    );
+}
+
+#[test]
 fn clap_command_tree_passes_debug_assert() {
     Cli::command().debug_assert();
 }

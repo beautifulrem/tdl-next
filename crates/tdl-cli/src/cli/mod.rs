@@ -73,7 +73,8 @@ pub struct GlobalArgs {
         long = "reconnect-timeout",
         global = true,
         env = "TDLN_RECONNECT_TIMEOUT",
-        value_name = "DURATION"
+        value_name = "DURATION",
+        allow_negative_numbers = true
     )]
     pub reconnect_timeout: Option<String>,
 
@@ -83,7 +84,8 @@ pub struct GlobalArgs {
         long = "threads",
         global = true,
         env = "TDLN_THREADS",
-        value_name = "N"
+        value_name = "N",
+        allow_negative_numbers = true
     )]
     pub threads: Option<usize>,
 
@@ -93,12 +95,19 @@ pub struct GlobalArgs {
         long = "limit",
         global = true,
         env = "TDLN_LIMIT",
-        value_name = "N"
+        value_name = "N",
+        allow_negative_numbers = true
     )]
     pub limit: Option<usize>,
 
     /// DC media connection pool size (1..=64)
-    #[arg(long = "pool", global = true, env = "TDLN_POOL", value_name = "N")]
+    #[arg(
+        long = "pool",
+        global = true,
+        env = "TDLN_POOL",
+        value_name = "N",
+        allow_negative_numbers = true
+    )]
     pub pool: Option<usize>,
 
     /// Delay between tasks, e.g. 500ms, 1s
@@ -106,7 +115,8 @@ pub struct GlobalArgs {
         long = "delay",
         global = true,
         env = "TDLN_DELAY",
-        value_name = "DURATION"
+        value_name = "DURATION",
+        allow_negative_numbers = true
     )]
     pub delay: Option<String>,
 
@@ -116,7 +126,8 @@ pub struct GlobalArgs {
         long = "size",
         global = true,
         env = "TDLN_SIZE",
-        value_name = "BYTES"
+        value_name = "BYTES",
+        allow_negative_numbers = true
     )]
     pub size: Option<i32>,
 
