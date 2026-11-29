@@ -1,4 +1,4 @@
-"""Tier 3 Pair 1: Auth (code/2FA, QR, tdata) + Namespaces (`-n`, `TDL_NS`) + Keychain/0600 Storage."""
+"""Tier 3 Pair 1: Auth (code/2FA, QR, tdata) + Namespaces (`-n`, `TDLN_NS`) + Keychain/0600 Storage."""
 
 from __future__ import annotations
 
@@ -71,7 +71,7 @@ def test_t3_code_login_two_namespaces_0600_headless_isolation(
             sandbox.xdg_data,
             sandbox.xdg_config,
             sandbox.xdg_state,
-            sandbox.home / ".tdl",
+            sandbox.home / ".tdl-next",
         ):
             if not root.exists():
                 continue
@@ -205,7 +205,7 @@ def test_t3_cli_ns_flag_overrides_tdl_ns_env_across_auth_and_dl(
     runner: TdlRunner,
     sandbox: Sandbox,
 ) -> None:
-    """`-n flag_ns` overrides `TDL_NS=env_ns` for both login and subsequent media download."""
+    """`-n flag_ns` overrides `TDLN_NS=env_ns` for both login and subsequent media download."""
     out_dir = sandbox.workdir / "ns_dl_out"
     out_dir.mkdir(parents=True, exist_ok=True)
 
@@ -224,11 +224,11 @@ def test_t3_cli_ns_flag_overrides_tdl_ns_env_across_auth_and_dl(
             sandbox,
             cluster,
             ns="flag_ns",
-            extra_env={"DBUS_SESSION_BUS_ADDRESS": "", "TDL_NS": "env_ns"},
+            extra_env={"DBUS_SESSION_BUS_ADDRESS": "", "TDLN_NS": "env_ns"},
         )
         assert rc == 0, f"login -n flag_ns failed ({rc}):\n{out}"
 
-        dl_env = headless_env(sandbox, {**cluster.dc_map_env(), "TDL_NS": "env_ns"})
+        dl_env = headless_env(sandbox, {**cluster.dc_map_env(), "TDLN_NS": "env_ns"})
         runner.run(
             ["-n", "flag_ns", "dl", "-u", "https://t.me/c/2001/11", "-d", str(out_dir)],
             env=dl_env,

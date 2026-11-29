@@ -26,7 +26,7 @@ def test_f25_t2_no_tmp_raw_session_leak_when_invoking_extension_commands(
     isolated_tmp = sandbox.root / "isolated_tmp"
     isolated_tmp.mkdir(parents=True, exist_ok=True)
 
-    ext_dir = sandbox.home / ".tdl" / "extensions" / "tdl-leak"
+    ext_dir = sandbox.home / ".tdl-next" / "extensions" / "tdl-leak"
     ext_dir.mkdir(parents=True, exist_ok=True)
     leak_marker = sandbox.workdir / "leaked_env.txt"
     ext_bin = ext_dir / "tdl-leak"
@@ -75,7 +75,7 @@ def test_f25_t2_blocks_unsigned_remote_github_extension_install(
         )
         assert res.returncode != 0
         assert len(proxy.accepted_targets) == 0
-        assert not (sandbox.home / ".tdl" / "extensions" / "tdl-whoami").exists()
+        assert not (sandbox.home / ".tdl-next" / "extensions" / "tdl-whoami").exists()
 
 
 def test_f25_t2_blocks_local_arbitrary_binary_extension_install_and_execution(
@@ -93,7 +93,7 @@ def test_f25_t2_blocks_local_arbitrary_binary_extension_install_and_execution(
     res_install = runner.run(["extension", "install", str(evil_bin)])
     assert res_install.returncode != 0
     assert not pwned_marker.exists()
-    assert not (sandbox.home / ".tdl" / "extensions" / "tdl-evil_ext").exists()
+    assert not (sandbox.home / ".tdl-next" / "extensions" / "tdl-evil_ext").exists()
 
     res_exec = runner.run(["evil_ext"])
     assert res_exec.returncode != 0
@@ -104,7 +104,7 @@ def test_f25_t2_blocks_extension_upgrade_and_preserves_filesystem(
     runner: TdlRunner,
     sandbox: Sandbox,
 ) -> None:
-    sample_dir = sandbox.home / ".tdl" / "extensions" / "tdl-sample"
+    sample_dir = sandbox.home / ".tdl-next" / "extensions" / "tdl-sample"
     sample_dir.mkdir(parents=True, exist_ok=True)
     sample_bin = sample_dir / "tdl-sample"
     sample_bin.write_bytes(b"#!/bin/sh\necho sample\n")

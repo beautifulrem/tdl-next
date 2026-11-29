@@ -67,7 +67,7 @@ def test_t4_s05_backup_recover_and_resumed_dl(
         )
 
         # 2. Export backup from primary sandbox and verify strict 0600 permissions.
-        backup_out = sandbox.workdir / "native.backup.tdl"
+        backup_out = sandbox.workdir / "native.backup.tdln"
         runner.run(["backup", "-d", str(backup_out)], env=env, check=True)
         assert_mode_secure(backup_out, expected_file_mode=0o600, expected_dir_mode=None)
         decoded = json.loads(

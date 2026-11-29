@@ -32,7 +32,7 @@ def test_t3_recover_backup_tdl_then_sigkill_dl_continue_and_rebackup(
     """`login` -> `backup` -> fresh `recover` -> mid-`dl` `SIGKILL` -> `dl --continue` -> `backup` keeps 0600 & WAL integrity."""
     out_dir = sandbox.workdir / "recover_dl"
     out_dir.mkdir(parents=True, exist_ok=True)
-    seed_backup = sandbox.workdir / "seed.backup.tdl"
+    seed_backup = sandbox.workdir / "seed.backup.tdln"
 
     with MultiDcMockCluster() as cluster:
         seed_sb = Sandbox.create(sandbox.root / "seed_sb")
@@ -100,7 +100,7 @@ def test_t3_recover_backup_tdl_then_sigkill_dl_continue_and_rebackup(
         assert len(files) == 1
         assert sha256_file(files[0]) == expected_sha
 
-        rebackup = sandbox.workdir / "after.backup.tdl"
+        rebackup = sandbox.workdir / "after.backup.tdln"
         runner.run(["backup", "-d", str(rebackup)], env=env, check=True)
         assert_mode_secure(rebackup, expected_file_mode=0o600, expected_dir_mode=None)
         raw_backup = zstd.ZstdDecompressor().decompress(rebackup.read_bytes())

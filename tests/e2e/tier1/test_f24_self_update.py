@@ -36,7 +36,7 @@ def test_f24_t1_update_dry_run_targets_beautifulrem_latest(
     with MockUpdateServer(tag_name="v9.9.9") as srv:
         res = runner.run(
             ["update", "--dry-run"],
-            env={"TDL_UPDATE_BASE_URL": srv.base_url},
+            env={"TDLN_UPDATE_BASE_URL": srv.base_url},
             check=True,
         )
 
@@ -57,13 +57,13 @@ def test_f24_t1_upgrade_alias_updates_user_writable_binary_without_root(
         with MockUpdateServer(tag_name="v9.9.9", payload_bytes=new_payload) as srv:
             local_runner.run(
                 ["upgrade", "--yes"],
-                env={"TDL_UPDATE_BASE_URL": srv.base_url},
+                env={"TDLN_UPDATE_BASE_URL": srv.base_url},
                 check=True,
             )
 
             paths = [path for _method, path in srv.requests]
             assert "/repos/beautifulrem/tdl-next/releases/latest" in paths
-            assert "/downloads/tdl_checksums.txt" in paths
+            assert "/downloads/tdln_checksums.txt" in paths
             assert local_bin.read_bytes() == new_payload
     finally:
         local_runner.cleanup()
@@ -79,13 +79,13 @@ def test_f24_t1_version_flag_fetches_specific_tag(
         with MockUpdateServer(tag_name="v1.2.3", payload_bytes=tagged_payload) as srv:
             local_runner.run(
                 ["update", "--version", "v1.2.3", "--yes"],
-                env={"TDL_UPDATE_BASE_URL": srv.base_url},
+                env={"TDLN_UPDATE_BASE_URL": srv.base_url},
                 check=True,
             )
 
             paths = [path for _method, path in srv.requests]
             assert "/repos/beautifulrem/tdl-next/releases/tags/v1.2.3" in paths
-            assert "/downloads/tdl_checksums.txt" in paths
+            assert "/downloads/tdln_checksums.txt" in paths
             assert local_bin.read_bytes() == tagged_payload
     finally:
         local_runner.cleanup()
@@ -101,14 +101,14 @@ def test_f24_t1_force_flag_reinstalls_verified_release(
         with MockUpdateServer(tag_name="v9.9.9", payload_bytes=forced_payload) as srv:
             local_runner.run(
                 ["update", "--force", "--yes"],
-                env={"TDL_UPDATE_BASE_URL": srv.base_url},
+                env={"TDLN_UPDATE_BASE_URL": srv.base_url},
                 check=True,
             )
 
             paths = [path for _method, path in srv.requests]
-            assert "/downloads/tdl_checksums.txt" in paths
+            assert "/downloads/tdln_checksums.txt" in paths
             assert any(
-                p.startswith("/downloads/tdl_") and p != "/downloads/tdl_checksums.txt"
+                p.startswith("/downloads/tdln_") and p != "/downloads/tdln_checksums.txt"
                 for p in paths
             )
             assert local_bin.read_bytes() == forced_payload
@@ -120,7 +120,7 @@ def test_f24_t1_install_scripts_syntax_and_f24_contract() -> None:
     """`scripts/install.{sh,ps1}` pass syntax checks, target `beautifulrem/tdl-next`, and verify SHA-256.
 
     Note: `scripts/install.sh` and `scripts/install.ps1` remain on the Go baseline (`iyear/tdl`)
-    for F24 (`beautifulrem/tdl-next` + `tdl_checksums.txt` SHA-256).
+    for F24 (`beautifulrem/tdl-next` + `tdln_checksums.txt` SHA-256).
     """
     install_sh = _REPO_ROOT / "scripts" / "install.sh"
     install_ps1 = _REPO_ROOT / "scripts" / "install.ps1"
@@ -138,10 +138,10 @@ def test_f24_t1_install_scripts_syntax_and_f24_contract() -> None:
     sh_text = install_sh.read_text(encoding="utf-8")
     ps1_text = install_ps1.read_text(encoding="utf-8")
 
-    assert "beautifulrem" in sh_text and "tdl" in sh_text
-    assert "tdl_checksums.txt" in sh_text
+    assert "beautifulrem" in sh_text and "tdln" in sh_text
+    assert "tdln_checksums.txt" in sh_text
     assert "sha256" in sh_text.lower() or "shasum" in sh_text.lower()
 
-    assert "beautifulrem" in ps1_text and "tdl" in ps1_text
-    assert "tdl_checksums.txt" in ps1_text
+    assert "beautifulrem" in ps1_text and "tdln" in ps1_text
+    assert "tdln_checksums.txt" in ps1_text
     assert "sha256" in ps1_text.lower()

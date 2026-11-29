@@ -88,6 +88,12 @@ def test_mock_dc_client_dto_and_helpers_unit(tmp_path: Path, monkeypatch: pytest
     assert _decode_bytes(list(raw)) == raw
 
     missing_bin = tmp_path / "missing-tdl-mock-dc"
+    monkeypatch.setenv("TDLN_MOCK_DC_BIN", str(missing_bin))
+    monkeypatch.delenv("TDL_MOCK_DC_BIN", raising=False)
+    with pytest.raises(FileNotFoundError):
+        resolve_mock_dc_bin()
+
+    monkeypatch.delenv("TDLN_MOCK_DC_BIN", raising=False)
     monkeypatch.setenv("TDL_MOCK_DC_BIN", str(missing_bin))
     with pytest.raises(FileNotFoundError):
         resolve_mock_dc_bin()
@@ -106,9 +112,9 @@ def test_mock_dc_cluster_lifecycle_health_env_and_reset(tdl_mock_dc_bin: Path) -
 
         env = cluster.dc_map_env()
         assert env == {
-            "TDL_MTPROTO_ENDPOINT": cluster.dc1_endpoint,
-            "TDL_TEST_DC_PUBKEY": cluster.public_key_pem,
-            "TDL_TEST_CDN_PUBKEY": cluster.cdn_public_key_pem,
+            "TDLN_MTPROTO_ENDPOINT": cluster.dc1_endpoint,
+            "TDLN_TEST_DC_PUBKEY": cluster.public_key_pem,
+            "TDLN_TEST_CDN_PUBKEY": cluster.cdn_public_key_pem,
         }
 
         # dc_ports parsed into (dc_id, media_only) -> port
@@ -340,7 +346,7 @@ def test_net_proxy_socks5_http_and_https_tls_pinning() -> None:
 
         with MockHttpProxyServer(use_tls=True) as https_proxy:
             assert https_proxy.cert_path is not None
-            assert https_proxy.proxy_ca_env() == {"TDL_PROXY_CA": str(https_proxy.cert_path)}
+            assert https_proxy.proxy_ca_env() == {"TDLN_PROXY_CA": str(https_proxy.cert_path)}
             cert = x509.load_pem_x509_certificate(https_proxy.ca_cert_pem.encode("ascii"))
             bc_ext = cert.extensions.get_extension_for_class(x509.BasicConstraints)
             assert bc_ext.critical is True and bc_ext.value.ca is True
@@ -384,11 +390,11 @@ def test_net_ntp_and_update_ed25519_endpoints() -> None:
         assert 358.0 <= (tx_sec - NTP_EPOCH_OFFSET - time.time()) <= 362.0
         assert len(ntp.requests_received) == 1
 
-    payload = b"#!/bin/sh\necho tdl-v9.9.9\n"
+    payload = b"#!/bin/sh\necho tdln-v9.9.9\n"
     with MockUpdateServer(tag_name="v9.9.9", payload_bytes=payload) as plain_srv:
         with pytest.raises(urllib.error.HTTPError) as exc_info:
             urllib.request.urlopen(
-                f"{plain_srv.base_url}/downloads/tdl_checksums.txt.sig", timeout=5
+                f"{plain_srv.base_url}/downloads/tdln_checksums.txt.sig", timeout=5
             )
         assert exc_info.value.code == 404
 
@@ -400,21 +406,21 @@ def test_net_ntp_and_update_ed25519_endpoints() -> None:
         ) as r_meta:
             meta = json.loads(r_meta.read().decode("utf-8"))
         assets = {a["name"]: a["browser_download_url"] for a in meta["assets"]}
-        with urllib.request.urlopen(assets["tdl_MacOS_arm64.tar.gz"], timeout=5) as r_tar:
+        with urllib.request.urlopen(assets["tdln_MacOS_arm64.tar.gz"], timeout=5) as r_tar:
             tar_bytes = r_tar.read()
-        with urllib.request.urlopen(assets["tdl_checksums.txt"], timeout=5) as r_cs:
+        with urllib.request.urlopen(assets["tdln_checksums.txt"], timeout=5) as r_cs:
             cs_bytes = r_cs.read()
-        with urllib.request.urlopen(assets["tdl_checksums.txt.sig"], timeout=5) as r_sig:
+        with urllib.request.urlopen(assets["tdln_checksums.txt.sig"], timeout=5) as r_sig:
             sig_bytes = r_sig.read()
 
         expected_sha = {
             parts[1]: parts[0]
             for line in cs_bytes.decode("utf-8").strip().splitlines()
             for parts in [line.split()]
-        }["tdl_MacOS_arm64.tar.gz"]
+        }["tdln_MacOS_arm64.tar.gz"]
         assert hashlib.sha256(tar_bytes).hexdigest() == expected_sha
         with tarfile.open(fileobj=io.BytesIO(tar_bytes), mode="r:gz") as tf:
-            extracted = tf.extractfile("tdl")
+            extracted = tf.extractfile("tdln")
             assert extracted is not None and extracted.read() == payload
 
         pub = ed25519.Ed25519PublicKey.from_public_bytes(sig_srv.signature_public_key_bytes)
@@ -425,11 +431,11 @@ def test_net_ntp_and_update_ed25519_endpoints() -> None:
         tag_name="v9.9.9", include_signature=True, tamper_signature=True
     ) as bad_srv:
         with urllib.request.urlopen(
-            f"{bad_srv.base_url}/downloads/tdl_checksums.txt", timeout=5
+            f"{bad_srv.base_url}/downloads/tdln_checksums.txt", timeout=5
         ) as r_cs:
             cs_bytes = r_cs.read()
         with urllib.request.urlopen(
-            f"{bad_srv.base_url}/downloads/tdl_checksums.txt.sig", timeout=5
+            f"{bad_srv.base_url}/downloads/tdln_checksums.txt.sig", timeout=5
         ) as r_sig:
             bad_sig = r_sig.read()
         pub = ed25519.Ed25519PublicKey.from_public_bytes(bad_srv.signature_public_key_bytes)

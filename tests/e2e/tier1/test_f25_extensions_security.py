@@ -55,7 +55,7 @@ def test_f25_t1_legacy_installed_extension_directory_is_surfaced_safely(
     runner: TdlRunner,
     sandbox: Sandbox,
 ) -> None:
-    ext_dir = sandbox.home / ".tdl" / "extensions" / "tdl-whoami"
+    ext_dir = sandbox.home / ".tdl-next" / "extensions" / "tdl-whoami"
     ext_dir.mkdir(parents=True, exist_ok=True)
     marker = sandbox.workdir / "whoami_executed.marker"
     ext_bin = ext_dir / "tdl-whoami"
@@ -81,7 +81,7 @@ def test_f25_t1_extension_dry_run_flags_accepted_without_side_effects(
     sandbox: Sandbox,
     tdl_target: str,
 ) -> None:
-    ext_root = sandbox.home / ".tdl" / "extensions"
+    ext_root = sandbox.home / ".tdl-next" / "extensions"
     res_install = runner.run(["ext", "install", "--dry-run", "owner/tdl-whoami"])
     combined_install = res_install.stdout + res_install.stderr
     assert combined_install.strip(), "Expected non-empty output from `ext install --dry-run`"

@@ -83,16 +83,16 @@ def test_f26_t1_go_command_and_flag_aliases(runner) -> None:
 
 def test_f26_t1_completion_all_supported_shells(runner) -> None:
     shell_markers = {
-        "bash": ("complete", "_tdl"),
+        "bash": ("complete", "_tdln"),
         "zsh": ("#compdef", "compdef"),
-        "fish": ("complete -c tdl",),
+        "fish": ("complete -c tdln",),
         "powershell": ("Register-ArgumentCompleter",),
     }
     for shell, markers in shell_markers.items():
         res = runner.run(["completion", shell]).assert_ok()
         assert res.stderr == ""
         assert res.stdout.strip() != ""
-        assert "tdl" in res.stdout
+        assert "tdln" in res.stdout
         assert any(m in res.stdout for m in markers), (
             f"Completion for {shell!r} missing expected markers {markers!r}"
         )

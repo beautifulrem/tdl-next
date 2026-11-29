@@ -216,7 +216,7 @@ def test_f28_t2_offline_or_unauthenticated_tui_graceful_degradation(
     closed_port = find_unused_localhost_port()
     env = make_clean_pty_env(
         sandbox,
-        {"TDL_MTPROTO_ENDPOINT": f"127.0.0.1:{closed_port}"},
+        {"TDLN_MTPROTO_ENDPOINT": f"127.0.0.1:{closed_port}"},
     )
     with PtySession(
         [str(tdl_bin), "tui"],

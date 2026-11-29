@@ -34,9 +34,9 @@ def test_f08_t1_namespace_flag_and_tdl_ns_env_isolation(
             sandbox,
             cluster,
             phone="+8613800000002",
-            extra_env={"TDL_NS": "personal"},
+            extra_env={"TDLN_NS": "personal"},
         )
-        assert rc2 == 0, f"personal login via TDL_NS failed:\n{out2}"
+        assert rc2 == 0, f"personal login via TDLN_NS failed:\n{out2}"
 
         res = runner.run(["account", "ls", "--json"]).assert_ok()
         data = res.json()
@@ -130,7 +130,7 @@ def test_f08_t1_cli_ns_flag_overrides_tdl_ns_env(
             sandbox,
             cluster,
             ns="flag_ns",
-            extra_env={"TDL_NS": "env_ns"},
+            extra_env={"TDLN_NS": "env_ns"},
         )
         assert rc == 0, f"login with -n flag_ns failed:\n{output}"
 

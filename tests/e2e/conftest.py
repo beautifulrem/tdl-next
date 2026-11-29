@@ -75,7 +75,7 @@ class Sandbox:
         env = os.environ.copy()
         if strip_tdl:
             for k in list(env.keys()):
-                if k.startswith("TDL_"):
+                if k.startswith(("TDLN_", "TDL_")):
                     del env[k]
         env.update(
             {
@@ -102,23 +102,23 @@ def sandbox(tmp_path: Path) -> Sandbox:
 
 @pytest.fixture(scope="session")
 def tdl_target() -> str:
-    target = os.environ.get("TDL_E2E_TARGET", "rust").strip().lower()
+    target = os.environ.get("TDLN_E2E_TARGET", "rust").strip().lower()
     if target != "rust":
-        pytest.fail(f"Invalid TDL_E2E_TARGET={target!r}; expected 'rust'")
+        pytest.fail(f"Invalid TDLN_E2E_TARGET={target!r}; expected 'rust'")
     return target
 
 
 @pytest.fixture(scope="session")
 def tdl_bin(tdl_target: str) -> Path:
     del tdl_target
-    explicit = os.environ.get("TDL_BIN")
+    explicit = os.environ.get("TDLN_BIN")
     if explicit:
         p = Path(explicit).expanduser().resolve()
         if not (p.is_file() and os.access(p, os.X_OK)):
-            pytest.fail(f"TDL_BIN={explicit!r} does not exist or is not executable")
+            pytest.fail(f"TDLN_BIN={explicit!r} does not exist or is not executable")
         return p
 
-    exe_name = "tdl.exe" if os.name == "nt" else "tdl"
+    exe_name = "tdln.exe" if os.name == "nt" else "tdln"
     candidates = [
         REPO_ROOT / "target" / "debug" / exe_name,
         REPO_ROOT / "target" / "release" / exe_name,
@@ -128,16 +128,16 @@ def tdl_bin(tdl_target: str) -> Path:
             return cand
 
     pytest.fail(
-        "TDL_BIN is not set and no Rust binary was found at "
+        "TDLN_BIN is not set and no Rust binary was found at "
         f"{candidates[0]} or {candidates[1]}. "
-        "Build the Rust binary (`cargo build`) or set TDL_BIN=/path/to/tdl."
+        "Build the Rust binary (`cargo build --bin tdln`) or set TDLN_BIN=/path/to/tdln."
     )
 
 
 @pytest.fixture(scope="session")
 def tdl_mock_dc_bin(tdl_target: str) -> Path:
     del tdl_target
-    explicit = os.environ.get("TDL_MOCK_DC_BIN")
+    explicit = os.environ.get("TDLN_MOCK_DC_BIN") or os.environ.get("TDL_MOCK_DC_BIN")
     if explicit:
         p = Path(explicit).expanduser().resolve()
         if not (p.is_file() and os.access(p, os.X_OK)):
@@ -188,17 +188,17 @@ def pytest_sessionfinish(session: pytest.Session, exitstatus: int) -> None:
 
 def pytest_runtest_setup(item: pytest.Item) -> None:
     if "live_telegram" in item.keywords:
-        live_enabled = os.environ.get("TDL_LIVE_TESTS") == "1"
-        has_creds = bool(os.environ.get("TDL_API_ID")) and bool(
-            os.environ.get("TDL_API_HASH")
+        live_enabled = os.environ.get("TDLN_LIVE_TESTS") == "1"
+        has_creds = bool(os.environ.get("TDLN_API_ID")) and bool(
+            os.environ.get("TDLN_API_HASH")
         )
         if not (live_enabled and has_creds):
             blocked = item.config.stash.get(_BLOCKED_LIVE_KEY, None)
             if blocked is not None:
                 blocked.append(item.nodeid)
             pytest.skip(
-                "Not Run / Blocked: set TDL_LIVE_TESTS=1, TDL_API_ID, and "
-                "TDL_API_HASH to run live Telegram tests"
+                "Not Run / Blocked: set TDLN_LIVE_TESTS=1, TDLN_API_ID, and "
+                "TDLN_API_HASH to run live Telegram tests"
             )
 
 

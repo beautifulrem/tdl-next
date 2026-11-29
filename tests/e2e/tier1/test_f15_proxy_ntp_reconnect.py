@@ -126,7 +126,7 @@ def test_f15_t1_http_connect_proxy_with_basic_auth_and_env_var(
         before = len(http_proxy.accepted_targets)
         dl_dir_env = sandbox.workdir / "dl_http_env"
         dl_dir_env.mkdir(parents=True, exist_ok=True)
-        env_with_proxy = {**env, "TDL_PROXY": http_proxy.url}
+        env_with_proxy = {**env, "TDLN_PROXY": http_proxy.url}
         runner.run(
             ["dl", "-u", "https://t.me/testchannel/11", "-d", str(dl_dir_env)],
             env=env_with_proxy,

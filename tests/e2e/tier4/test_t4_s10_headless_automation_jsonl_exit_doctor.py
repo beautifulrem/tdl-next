@@ -92,7 +92,7 @@ def test_t4_s10_headless_automation_piped_nocolor_jsonl_doctor_and_exit_codes(
         res_unauth = unauth_runner.run(
             ["chat", "ls", "-o", "json"],
             input_text="",
-            env={**pipe_base, "TDL_MTPROTO_ENDPOINT": f"127.0.0.1:{closed_port}"},
+            env={**pipe_base, "TDLN_MTPROTO_ENDPOINT": f"127.0.0.1:{closed_port}"},
         )
         assert res_unauth.returncode != 0
         assert res_unauth.returncode != usage_code
@@ -103,7 +103,7 @@ def test_t4_s10_headless_automation_piped_nocolor_jsonl_doctor_and_exit_codes(
     res_net = runner.run(
         ["chat", "ls", "-o", "json", "--reconnect-timeout", "2s"],
         input_text="",
-        env={**pipe_base, "TDL_MTPROTO_ENDPOINT": f"127.0.0.1:{closed_port}"},
+        env={**pipe_base, "TDLN_MTPROTO_ENDPOINT": f"127.0.0.1:{closed_port}"},
         timeout=15.0,
     )
     assert res_net.returncode != 0

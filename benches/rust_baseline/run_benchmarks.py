@@ -78,7 +78,7 @@ SCENARIOS: list[BenchSpec] = [
         rust_target="version",
         warmup=2,
         runs=9,
-        description="`tdl version` with pre-warmed isolated temp HOME",
+        description="`tdln version` with pre-warmed isolated temp HOME",
     ),
     BenchSpec(
         id="S2_cli_help_cold",
@@ -87,7 +87,7 @@ SCENARIOS: list[BenchSpec] = [
         rust_target="--help",
         warmup=1,
         runs=7,
-        description="`tdl --help` with fresh empty temp HOME per run",
+        description="`tdln --help` with fresh empty temp HOME per run",
     ),
     BenchSpec(
         id="S3_cli_help_warm",
@@ -96,7 +96,7 @@ SCENARIOS: list[BenchSpec] = [
         rust_target="--help",
         warmup=2,
         runs=9,
-        description="`tdl --help` with pre-warmed isolated temp HOME",
+        description="`tdln --help` with pre-warmed isolated temp HOME",
     ),
     BenchSpec(
         id="S3b_cli_dl_help_warm",
@@ -105,7 +105,7 @@ SCENARIOS: list[BenchSpec] = [
         rust_target="dl --help",
         warmup=2,
         runs=9,
-        description="`tdl dl --help` with pre-warmed isolated temp HOME",
+        description="`tdln dl --help` with pre-warmed isolated temp HOME",
     ),
     # --- Synthetic Local Tier (S4-S13) ---
     BenchSpec(
@@ -756,8 +756,9 @@ def run_timed_subprocess(cmd: list[str], env: dict[str, str], cwd: Path) -> dict
 
 def make_clean_env(home_dir: Path) -> dict[str, str]:
     env = os.environ.copy()
-    env.pop("TDL_DATA_DIR", None)
-    env.pop("TDL_NS", None)
+    for k in list(env.keys()):
+        if k.startswith(("TDLN_", "TDL_")):
+            env.pop(k, None)
     env["HOME"] = str(home_dir)
     env["TMPDIR"] = str(home_dir)
     return env
@@ -1082,12 +1083,12 @@ def main() -> int:
         return 1
 
     exe_ext = ".exe" if os.name == "nt" else ""
-    rust_tdl = repo_root / "target" / "release" / f"tdl{exe_ext}"
+    rust_tdl = repo_root / "target" / "release" / f"tdln{exe_ext}"
     rust_bench = repo_root / "target" / "release" / f"tdl-bench{exe_ext}"
     if not args.skip_build:
-        print("[build] Building release binaries: tdl + tdl-bench", file=sys.stderr, flush=True)
+        print("[build] Building release binaries: tdln + tdl-bench", file=sys.stderr, flush=True)
         subprocess.run(
-            ["cargo", "build", "--release", "--locked", "--bin", "tdl"],
+            ["cargo", "build", "--release", "--locked", "--bin", "tdln"],
             cwd=repo_root,
             check=True,
         )

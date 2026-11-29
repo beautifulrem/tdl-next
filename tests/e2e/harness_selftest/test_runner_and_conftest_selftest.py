@@ -22,12 +22,14 @@ pytestmark = pytest.mark.selftest
 
 
 def test_sandbox_strips_ambient_tdl_env_and_isolates_paths(sandbox, monkeypatch) -> None:
-    monkeypatch.setenv("TDL_NS", "leaked_prod_ns")
-    monkeypatch.setenv("TDL_PROXY", "socks5://leaked:1080")
-    env = sandbox.env({"TDL_MTPROTO_ENDPOINT": "127.0.0.1:9999"})
+    monkeypatch.setenv("TDLN_NS", "leaked_prod_ns")
+    monkeypatch.setenv("TDL_NS", "leaked_legacy_ns")
+    monkeypatch.setenv("TDLN_PROXY", "socks5://leaked:1080")
+    env = sandbox.env({"TDLN_MTPROTO_ENDPOINT": "127.0.0.1:9999"})
+    assert "TDLN_NS" not in env
     assert "TDL_NS" not in env
-    assert "TDL_PROXY" not in env
-    assert env["TDL_MTPROTO_ENDPOINT"] == "127.0.0.1:9999"
+    assert "TDLN_PROXY" not in env
+    assert env["TDLN_MTPROTO_ENDPOINT"] == "127.0.0.1:9999"
     assert env["HOME"] == str(sandbox.home)
     assert env["XDG_CONFIG_HOME"] == str(sandbox.xdg_config)
     assert env["XDG_DATA_HOME"] == str(sandbox.xdg_data)
@@ -93,9 +95,9 @@ def test_live_telegram_marker_reports_not_run_blocked(tmp_path: Path) -> None:
     )
     e2e_dir = Path(__file__).resolve().parent.parent
     env = os.environ.copy()
-    env.pop("TDL_LIVE_TESTS", None)
-    env.pop("TDL_API_ID", None)
-    env.pop("TDL_API_HASH", None)
+    env.pop("TDLN_LIVE_TESTS", None)
+    env.pop("TDLN_API_ID", None)
+    env.pop("TDLN_API_HASH", None)
     env["PYTHONPATH"] = str(e2e_dir)
     proc = subprocess.run(
         [

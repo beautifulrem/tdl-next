@@ -18,14 +18,14 @@ _XDG_ENV_KEYS = (
 
 def _live_env(sandbox) -> dict[str, str]:
     env = sandbox.env(strip_tdl=False)
-    for key in ("TDL_API_ID", "TDL_API_HASH", "TDL_PROXY"):
+    for key in ("TDLN_API_ID", "TDLN_API_HASH", "TDLN_PROXY"):
         val = os.environ.get(key)
         if val:
             env[key] = val
-    live_data_dir = os.environ.get("TDL_LIVE_DATA_DIR")
+    live_data_dir = os.environ.get("TDLN_LIVE_DATA_DIR")
     if live_data_dir:
-        env["TDL_DATA_DIR"] = live_data_dir
-    live_home = os.environ.get("TDL_LIVE_HOME")
+        env["TDLN_DATA_DIR"] = live_data_dir
+    live_home = os.environ.get("TDLN_LIVE_HOME")
     if live_home:
         env["HOME"] = live_home
         host_home = os.environ.get("HOME")
@@ -43,7 +43,7 @@ def _live_env(sandbox) -> dict[str, str]:
 
 def _common_live_flags() -> list[str]:
     flags: list[str] = []
-    ns = os.environ.get("TDL_LIVE_NS")
+    ns = os.environ.get("TDLN_LIVE_NS")
     if ns:
         flags.extend(["-n", ns])
     return flags
@@ -80,7 +80,7 @@ def test_live_small_download_and_upload(runner, sandbox) -> None:
     common = _common_live_flags()
 
     up_path, _ = write_media_file(sandbox.workdir / "tdl_live_probe.bin", 4096, seed=777)
-    upload_chat = os.environ.get("TDL_LIVE_UPLOAD_CHAT", "me")
+    upload_chat = os.environ.get("TDLN_LIVE_UPLOAD_CHAT", "me")
     up_res = runner.run(
         ["up", "-p", str(up_path), "-c", upload_chat, "--json", *common],
         env=env,
@@ -96,7 +96,7 @@ def test_live_small_download_and_upload(runner, sandbox) -> None:
             up_payload = up_res.jsonl()
         assert up_payload is not None
 
-    dl_url = os.environ.get("TDL_LIVE_DL_URL")
+    dl_url = os.environ.get("TDLN_LIVE_DL_URL")
     if dl_url:
         dl_dir = sandbox.workdir / "live_dl"
         dl_dir.mkdir(parents=True, exist_ok=True)
@@ -108,16 +108,16 @@ def test_live_small_download_and_upload(runner, sandbox) -> None:
         assert "panicked at" not in dl_res.stderr
         files = [p for p in dl_dir.iterdir() if p.is_file() and not p.name.endswith(".part")]
         assert files and files[0].stat().st_size > 0
-        expected_sha = os.environ.get("TDL_LIVE_DL_SHA256")
+        expected_sha = os.environ.get("TDLN_LIVE_DL_SHA256")
         if expected_sha:
             actual_sha = hashlib.sha256(files[0].read_bytes()).hexdigest()
             assert actual_sha == expected_sha.strip().lower()
 
 
 def test_live_forward_dry_run(runner, sandbox) -> None:
-    from_url = os.environ.get("TDL_LIVE_FORWARD_FROM")
+    from_url = os.environ.get("TDLN_LIVE_FORWARD_FROM")
     if not from_url:
-        pytest.skip("Set TDL_LIVE_FORWARD_FROM=<t.me/...> to run live forward dry-run")
+        pytest.skip("Set TDLN_LIVE_FORWARD_FROM=<t.me/...> to run live forward dry-run")
     env = _live_env(sandbox)
     res = runner.run(
         [

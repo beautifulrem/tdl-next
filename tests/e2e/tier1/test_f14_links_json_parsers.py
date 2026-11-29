@@ -191,7 +191,7 @@ def test_f14_t1_downloads_from_tdl_chat_export_json(
         )
 
         export_json = write_chat_export_json(
-            sandbox.workdir / "tdl-export.json",
+            sandbox.workdir / "tdln-export.json",
             chat_id=2001,
             desktop_format=False,
             messages=[

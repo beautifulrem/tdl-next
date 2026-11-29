@@ -58,7 +58,7 @@ def test_f09_t2_loose_umask_does_not_leak_world_readable_secrets(
         assert dbs
         for db in dbs:
             assert_mode_secure(db, expected_file_mode=0o600, expected_dir_mode=0o700)
-        for root in (sandbox.xdg_data, sandbox.xdg_config, sandbox.xdg_state, sandbox.home / ".tdl"):
+        for root in (sandbox.xdg_data, sandbox.xdg_config, sandbox.xdg_state, sandbox.home / ".tdl-next"):
             if not root.exists():
                 continue
             for p in root.rglob("*"):
@@ -75,7 +75,7 @@ def test_f09_t2_rejects_or_warns_symlink_credential_file(
     outside_target.write_bytes(b"DO_NOT_OVERWRITE_SECRET")
 
     # Materialize storage paths and a native backup first, then replace DB/credential files with symlinks
-    backup = sandbox.workdir / "sym_recover.backup.tdl"
+    backup = sandbox.workdir / "sym_recover.backup.tdln"
     with MultiDcMockCluster() as cluster:
         seed_authenticated_env(cluster, sandbox, tdl_bin)
         runner.run(
@@ -125,7 +125,7 @@ def test_f09_t2_corrupted_credential_fallback_file_fails_closed(
         env = seed_authenticated_env(cluster, sandbox, tdl_bin, ns="bad_cred")
 
         storage_files: list[Path] = []
-        for root in (sandbox.xdg_data, sandbox.xdg_config, sandbox.xdg_state, sandbox.home / ".tdl"):
+        for root in (sandbox.xdg_data, sandbox.xdg_config, sandbox.xdg_state, sandbox.home / ".tdl-next"):
             if root.exists():
                 storage_files.extend(
                     p for p in root.rglob("*") if p.is_file() and not p.is_symlink()
@@ -177,7 +177,7 @@ def test_f09_t2_read_only_storage_dir_returns_explicit_error(
         sandbox.xdg_data,
         sandbox.xdg_config,
         sandbox.xdg_state,
-        sandbox.home / ".tdl",
+        sandbox.home / ".tdl-next",
     ]
     for d in ro_dirs:
         d.mkdir(parents=True, exist_ok=True)

@@ -66,7 +66,7 @@ def _run_update_unwritable(
         try:
             return local_runner.run(
                 ["update", "--yes"],
-                env={"TDL_UPDATE_BASE_URL": base_url},
+                env={"TDLN_UPDATE_BASE_URL": base_url},
             )
         finally:
             os.chmod(ro_dir, 0o755)
@@ -76,7 +76,7 @@ def _run_update_unwritable(
         try:
             return local_runner.run(
                 ["update", "--yes"],
-                env={"TDL_UPDATE_BASE_URL": base_url},
+                env={"TDLN_UPDATE_BASE_URL": base_url},
             )
         finally:
             os.chflags(local_bin, 0)
@@ -89,7 +89,7 @@ def _run_update_unwritable(
             proc = subprocess.run(
                 argv,
                 cwd=str(sandbox.workdir),
-                env=sandbox.env({"TDL_UPDATE_BASE_URL": base_url}),
+                env=sandbox.env({"TDLN_UPDATE_BASE_URL": base_url}),
                 capture_output=True,
                 timeout=30.0,
                 preexec_fn=_drop_dac_override_preexec,
@@ -108,7 +108,7 @@ def _run_update_unwritable(
     try:
         return local_runner.run(
             ["update", "--yes"],
-            env={"TDL_UPDATE_BASE_URL": base_url},
+            env={"TDLN_UPDATE_BASE_URL": base_url},
         )
     finally:
         os.chmod(ro_dir, 0o755)
@@ -135,7 +135,7 @@ def test_f24_t2_tampered_archive_rejected_binary_preserved(
         with MockUpdateServer(tag_name="v9.9.9", tamper_archive=True) as srv:
             res = local_runner.run(
                 ["update", "--yes"],
-                env={"TDL_UPDATE_BASE_URL": srv.base_url},
+                env={"TDLN_UPDATE_BASE_URL": srv.base_url},
             )
             assert res.returncode != 0
             assert "panicked at" not in res.stderr
@@ -147,14 +147,14 @@ def test_f24_t2_tampered_archive_rejected_binary_preserved(
 def test_f24_t2_tampered_checksum_rejected_binary_preserved(
     runner: TdlRunner, sandbox: Sandbox
 ) -> None:
-    """Tampered `tdl_checksums.txt` fails verification and preserves existing binary."""
+    """Tampered `tdln_checksums.txt` fails verification and preserves existing binary."""
     local_bin, local_runner = _copy_tdl_to_sandbox(runner, sandbox, "tamper_sum")
     orig_sha = sha256_file(local_bin)
     try:
         with MockUpdateServer(tag_name="v9.9.9", tamper_checksum=True) as srv:
             res = local_runner.run(
                 ["update", "--yes"],
-                env={"TDL_UPDATE_BASE_URL": srv.base_url},
+                env={"TDLN_UPDATE_BASE_URL": srv.base_url},
             )
             assert res.returncode != 0
             assert "panicked at" not in res.stderr
@@ -173,7 +173,7 @@ def test_f24_t2_http_404_release_fails_cleanly_binary_preserved(
         with MockUpdateServer(return_404=True) as srv:
             res = local_runner.run(
                 ["update", "--yes"],
-                env={"TDL_UPDATE_BASE_URL": srv.base_url},
+                env={"TDLN_UPDATE_BASE_URL": srv.base_url},
             )
             assert res.returncode != 0
             assert "panicked at" not in res.stderr
@@ -207,7 +207,7 @@ def test_f24_t2_self_signed_tls_server_rejected_strict_tls(
     with MockUpdateServer(tag_name="v9.9.9", use_tls=True) as srv:
         res = runner.run(
             ["update", "--dry-run"],
-            env={"TDL_UPDATE_BASE_URL": srv.base_url},
+            env={"TDLN_UPDATE_BASE_URL": srv.base_url},
         )
         assert res.returncode != 0
         assert "panicked at" not in res.stderr

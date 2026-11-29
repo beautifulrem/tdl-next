@@ -49,7 +49,7 @@ def test_f26_t2_unauthenticated_and_unreachable_endpoint_exit_codes(runner, sand
     closed_port = find_unused_localhost_port()
     res_unauth = runner.run(
         ["chat", "ls", "-o", "json"],
-        env={"TDL_MTPROTO_ENDPOINT": f"127.0.0.1:{closed_port}"},
+        env={"TDLN_MTPROTO_ENDPOINT": f"127.0.0.1:{closed_port}"},
     )
     assert res_unauth.returncode != 0
     assert res_unauth.returncode != usage_code
@@ -62,7 +62,7 @@ def test_f26_t2_unauthenticated_and_unreachable_endpoint_exit_codes(runner, sand
 
     res_net = runner.run(
         ["chat", "ls", "-o", "json", "--reconnect-timeout", "2s"],
-        env={"TDL_MTPROTO_ENDPOINT": f"127.0.0.1:{closed_port}"},
+        env={"TDLN_MTPROTO_ENDPOINT": f"127.0.0.1:{closed_port}"},
         timeout=15.0,
     )
     assert res_net.returncode != 0
@@ -127,8 +127,8 @@ def test_f26_t2_doctor_redacts_proxy_secrets_and_reports_degraded_endpoint(runne
     res = runner.run(
         ["doctor", "--json"],
         env={
-            "TDL_PROXY": "socks5://docuser:supersecretpw99@127.0.0.1:1",
-            "TDL_MTPROTO_ENDPOINT": f"127.0.0.1:{closed_port}",
+            "TDLN_PROXY": "socks5://docuser:supersecretpw99@127.0.0.1:1",
+            "TDLN_MTPROTO_ENDPOINT": f"127.0.0.1:{closed_port}",
         },
         timeout=15.0,
     )

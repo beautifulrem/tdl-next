@@ -187,7 +187,7 @@ def write_corrupted_tdata(root_dir: Path, mode: str) -> Path:
 
 
 def write_custom_zstd_backup(path: Path, payload: bytes) -> Path:
-    """Compress arbitrary raw bytes into a `.backup.tdl` zstd archive."""
+    """Compress arbitrary raw bytes into a `.backup.tdln` zstd archive."""
     path.parent.mkdir(parents=True, exist_ok=True)
     cctx = zstd.ZstdCompressor(level=3)
     path.write_bytes(cctx.compress(payload))
@@ -199,7 +199,7 @@ def write_zstd_bomb_backup_tdl(
     *,
     uncompressed_bytes: int = 128 * 1024 * 1024,
 ) -> Path:
-    """Write a small zstd-compressed `.backup.tdl` expanding to `uncompressed_bytes`."""
+    """Write a small zstd-compressed `.backup.tdln` expanding to `uncompressed_bytes`."""
     if uncompressed_bytes < 64:
         raise ValueError("uncompressed_bytes must be >= 64")
     path.parent.mkdir(parents=True, exist_ok=True)

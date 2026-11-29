@@ -132,7 +132,7 @@ def test_fixtures_media_json_kv_and_tdata_roundtrip(tmp_path: Path) -> None:
     )
     assert json.loads(exp_path.read_text())["id"] == 123456
 
-    # 2. AES-256-IGE roundtrip + .backup.tdl zstd roundtrip
+    # 2. AES-256-IGE roundtrip + .backup.tdln zstd roundtrip
     auth_key = make_deterministic_bytes(256, seed=99)
     ige_key = make_deterministic_bytes(32, seed=101)
     ige_iv = make_deterministic_bytes(32, seed=102)
@@ -140,7 +140,7 @@ def test_fixtures_media_json_kv_and_tdata_roundtrip(tmp_path: Path) -> None:
     assert aes_ige_decrypt(aes_ige_encrypt(ige_pt, ige_key, ige_iv), ige_key, ige_iv) == ige_pt
 
     meta = {"default": {"app": b"tdl", "payload": b"native-backup-fixture"}}
-    backup_tdl = write_backup_tdl(tmp_path / "test.backup.tdl", meta)
+    backup_tdl = write_backup_tdl(tmp_path / "test.backup.tdln", meta)
     decompressed = json.loads(zstd.ZstdDecompressor().decompress(backup_tdl.read_bytes()))
     assert "default" in decompressed and "payload" in decompressed["default"]
 

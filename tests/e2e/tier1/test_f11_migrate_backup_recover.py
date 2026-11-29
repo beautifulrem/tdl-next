@@ -34,7 +34,7 @@ def test_f11_t1_backup_creates_valid_archive_at_custom_dst(
     with MultiDcMockCluster() as cluster:
         provision_mock_session(runner, sandbox, cluster, namespace="default")
 
-        out_path = sandbox.workdir / "exports" / "custom.backup.tdl"
+        out_path = sandbox.workdir / "exports" / "custom.backup.tdln"
         out_path.parent.mkdir(parents=True, exist_ok=True)
         runner.run(["backup", "-d", str(out_path)], env=headless_env(sandbox)).assert_ok()
 
@@ -54,9 +54,9 @@ def test_f11_t1_backup_default_filename_in_workdir(
 
         runner.run(["backup"], env=headless_env(sandbox)).assert_ok()
 
-    backups = list(sandbox.workdir.glob("*.backup.tdl"))
+    backups = list(sandbox.workdir.glob("*.backup.tdln"))
     assert len(backups) == 1, f"Expected 1 default backup file, found {backups}"
-    assert re.match(r"^\d{4}-\d{2}-\d{2}-\d{2}_\d{2}_\d{2}\.backup\.tdl$", backups[0].name)
+    assert re.match(r"^\d{4}-\d{2}-\d{2}-\d{2}_\d{2}_\d{2}\.backup\.tdln$", backups[0].name)
     decoded = _decode_backup(backups[0])
     assert "default" in json.dumps(decoded)
 
@@ -70,7 +70,7 @@ def test_f11_t1_recover_restores_multiple_namespaces_from_backup(
             runner, sandbox, cluster, namespaces=("default", "alt")
         )
 
-        in_backup = sandbox.workdir / "multi.backup.tdl"
+        in_backup = sandbox.workdir / "multi.backup.tdln"
         runner.run(["backup", "-d", str(in_backup)], env=headless_env(sandbox)).assert_ok()
 
         clean_sb = Sandbox.create(sandbox.root / "recovered")
@@ -100,7 +100,7 @@ def test_f11_t1_recover_restores_multiple_namespaces_from_backup(
             cwd=clean_sb.workdir,
         ).assert_ok()
 
-        verify_backup = clean_sb.workdir / "roundtrip.backup.tdl"
+        verify_backup = clean_sb.workdir / "roundtrip.backup.tdln"
         runner.run(
             ["backup", "-d", str(verify_backup)],
             env=clean_env,

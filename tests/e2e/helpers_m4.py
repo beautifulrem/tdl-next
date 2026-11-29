@@ -271,7 +271,7 @@ def provision_mock_session(
         args = ["login", "-T", "code"]
         if ns != "default":
             args = ["-n", ns, *args]
-            env["TDL_NS"] = ns
+            env["TDLN_NS"] = ns
 
         runner.run(
             args,

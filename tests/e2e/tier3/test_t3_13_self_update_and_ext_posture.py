@@ -48,7 +48,7 @@ def test_t3_self_update_verified_via_socks5_proxy_and_tamper_rejected(
         ):
             bad_res = local_runner.run(
                 ["update", "--yes", "--proxy", socks2.url],
-                env={"TDL_UPDATE_BASE_URL": bad_srv.base_url},
+                env={"TDLN_UPDATE_BASE_URL": bad_srv.base_url},
                 timeout=20.0,
             )
             assert bad_res.returncode != 0
@@ -62,13 +62,13 @@ def test_t3_self_update_verified_via_socks5_proxy_and_tamper_rejected(
         ):
             local_runner.run(
                 ["update", "--yes", "--proxy", socks.url],
-                env={"TDL_UPDATE_BASE_URL": srv.base_url},
+                env={"TDLN_UPDATE_BASE_URL": srv.base_url},
                 timeout=20.0,
                 check=True,
             )
             paths = [path for _method, path in srv.requests]
             assert "/repos/beautifulrem/tdl-next/releases/latest" in paths
-            assert "/downloads/tdl_checksums.txt" in paths
+            assert "/downloads/tdln_checksums.txt" in paths
             assert len(socks.accepted_targets) >= 1
             assert local_bin.read_bytes() == new_payload
     finally:
@@ -89,7 +89,7 @@ def test_t3_update_dry_run_and_ext_deprecation_posture_under_no_color_pipe(
         upd_res = runner.run(
             ["update", "--dry-run"],
             input_text="",
-            env={**pipe_env, "TDL_UPDATE_BASE_URL": srv.base_url},
+            env={**pipe_env, "TDLN_UPDATE_BASE_URL": srv.base_url},
             check=True,
         )
         assert not has_ansi_csi(upd_res.stdout)
@@ -120,5 +120,5 @@ def test_t3_update_dry_run_and_ext_deprecation_posture_under_no_color_pipe(
         kw in inst_combined.lower()
         for kw in ("deprecat", "migrat", "unsupported", "blocked", "security", "extension")
     ), f"Expected security/deprecation guidance from `ext install`, got:\n{inst_combined}"
-    assert not (sandbox.home / ".tdl" / "extensions" / "tdl-evil").exists()
+    assert not (sandbox.home / ".tdl-next" / "extensions" / "tdl-evil").exists()
     assert list(isolated_tmp.iterdir()) == []

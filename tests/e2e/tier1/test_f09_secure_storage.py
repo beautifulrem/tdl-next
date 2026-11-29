@@ -40,7 +40,7 @@ def test_f09_t1_headless_fallback_creates_0700_dir_and_0600_files(
 
         dbs = find_sqlite_dbs(sandbox)
         created_files: list[Path] = []
-        for root in (sandbox.xdg_data, sandbox.xdg_config, sandbox.xdg_state, sandbox.home / ".tdl"):
+        for root in (sandbox.xdg_data, sandbox.xdg_config, sandbox.xdg_state, sandbox.home / ".tdl-next"):
             if not root.exists():
                 continue
             for p in root.rglob("*"):

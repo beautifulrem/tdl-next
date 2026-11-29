@@ -158,7 +158,7 @@ class MockHttpProxyServer:
 
     def proxy_ca_env(self) -> dict[str, str]:
         if self.use_tls and self.cert_path is not None:
-            return {"TDL_PROXY_CA": str(self.cert_path)}
+            return {"TDLN_PROXY_CA": str(self.cert_path)}
         return {}
 
     def _refresh_state(self) -> None:
@@ -294,7 +294,7 @@ class MockUpdateServer:
         host: str = "127.0.0.1",
         port: int = 0,
         tag_name: str = "v9.9.9",
-        payload_bytes: bytes = b"#!/bin/sh\necho mock-tdl-v9.9.9\n",
+        payload_bytes: bytes = b"#!/bin/sh\necho mock-tdln-v9.9.9\n",
         tamper_checksum: bool = False,
         tamper_archive: bool = False,
         include_signature: bool = False,

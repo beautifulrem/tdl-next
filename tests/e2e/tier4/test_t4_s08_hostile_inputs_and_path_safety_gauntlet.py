@@ -107,7 +107,7 @@ def test_t4_s08_hostile_inputs_path_safety_corrupt_dbs_bomb_and_untrusted_tls_ga
 
         # 4. Zstd decompression bomb rejected cleanly without OOM or corrupting state.
         bomb_tdl = write_zstd_bomb_backup_tdl(
-            sandbox.workdir / "bomb.backup.tdl",
+            sandbox.workdir / "bomb.backup.tdln",
             uncompressed_bytes=128 * 1024 * 1024,
         )
         res_bomb = runner.run(["recover", "-f", str(bomb_tdl)], timeout=15.0)

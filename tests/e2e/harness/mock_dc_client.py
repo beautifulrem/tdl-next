@@ -72,7 +72,7 @@ def resolve_mock_dc_bin(binary_path: Path | str | None = None) -> Path:
             )
         return p
 
-    explicit = os.environ.get("TDL_MOCK_DC_BIN")
+    explicit = os.environ.get("TDLN_MOCK_DC_BIN") or os.environ.get("TDL_MOCK_DC_BIN")
     if explicit:
         p = Path(explicit).expanduser().resolve()
         if not (p.is_file() and os.access(p, os.X_OK)):
@@ -1318,9 +1318,9 @@ class MultiDcMockCluster:
 
     def dc_map_env(self) -> dict[str, str]:
         return {
-            "TDL_MTPROTO_ENDPOINT": self.dc1_endpoint,
-            "TDL_TEST_DC_PUBKEY": self.public_key_pem,
-            "TDL_TEST_CDN_PUBKEY": self.cdn_public_key_pem,
+            "TDLN_MTPROTO_ENDPOINT": self.dc1_endpoint,
+            "TDLN_TEST_DC_PUBKEY": self.public_key_pem,
+            "TDLN_TEST_CDN_PUBKEY": self.cdn_public_key_pem,
         }
 
     def _attach_daemon(self, daemon: _PooledMockDaemon, *, leased: bool) -> None:

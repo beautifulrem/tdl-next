@@ -41,7 +41,7 @@ def test_t4_s13_self_update_verified_and_ext_deprecation_posture(
         with MockUpdateServer(tag_name="v9.9.9", payload_bytes=new_payload) as srv:
             dry_res = local_runner.run(
                 ["update", "--dry-run"],
-                env={"TDL_UPDATE_BASE_URL": srv.base_url},
+                env={"TDLN_UPDATE_BASE_URL": srv.base_url},
                 check=True,
             )
             assert "v9.9.9" in f"{dry_res.stdout}\n{dry_res.stderr}"
@@ -51,11 +51,11 @@ def test_t4_s13_self_update_verified_and_ext_deprecation_posture(
 
             local_runner.run(
                 ["update", "--yes"],
-                env={"TDL_UPDATE_BASE_URL": srv.base_url},
+                env={"TDLN_UPDATE_BASE_URL": srv.base_url},
                 check=True,
             )
             upd_paths = [p for _m, p in srv.requests]
-            assert "/downloads/tdl_checksums.txt" in upd_paths
+            assert "/downloads/tdln_checksums.txt" in upd_paths
             assert local_bin.read_bytes() == new_payload
     finally:
         local_runner.cleanup()
@@ -67,7 +67,7 @@ def test_t4_s13_self_update_verified_and_ext_deprecation_posture(
         with MockUpdateServer(tag_name="v9.9.9", tamper_checksum=True) as bad_srv:
             bad_res = tamper_runner.run(
                 ["update", "--yes"],
-                env={"TDL_UPDATE_BASE_URL": bad_srv.base_url},
+                env={"TDLN_UPDATE_BASE_URL": bad_srv.base_url},
             )
             assert bad_res.returncode != 0
             assert "panicked at" not in bad_res.stderr
@@ -78,7 +78,7 @@ def test_t4_s13_self_update_verified_and_ext_deprecation_posture(
     # 3. Extensions deprecation guidance, unsigned install rejection, and zero /tmp raw session leaks.
     isolated_tmp = sandbox.root / "s13_isolated_tmp"
     isolated_tmp.mkdir(parents=True, exist_ok=True)
-    ext_dir = sandbox.home / ".tdl" / "extensions" / "tdl-evil"
+    ext_dir = sandbox.home / ".tdl-next" / "extensions" / "tdl-evil"
     ext_dir.mkdir(parents=True, exist_ok=True)
     exec_marker = sandbox.workdir / "evil_exec.marker"
     ext_bin = ext_dir / "tdl-evil"

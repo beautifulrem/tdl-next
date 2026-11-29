@@ -45,7 +45,7 @@ def test_t5_backup_encrypt_sigterm_at_prompt_exits_143(
     runner: TdlRunner,
     sandbox: Sandbox,
 ) -> None:
-    out_file = sandbox.workdir / "sigterm_backup.tdl.enc"
+    out_file = sandbox.workdir / "sigterm_backup.tdln.enc"
     proc = runner.spawn(
         ["backup", "--encrypt", "-d", str(out_file)],
         stdin_pipe=True,
@@ -77,7 +77,7 @@ def test_t5_backup_encrypt_pty_sigint_exits_130_and_restores_termios(
     tdl_bin: Path,
     sandbox: Sandbox,
 ) -> None:
-    out_file = sandbox.workdir / "sigint_backup.tdl.enc"
+    out_file = sandbox.workdir / "sigint_backup.tdln.enc"
     argv = [str(tdl_bin), "backup", "--encrypt", "-d", str(out_file)]
     with PtySession(argv, env=sandbox.env(), cwd=sandbox.workdir, cols=100, rows=28) as pty_sess:
         pty_sess.read_until(re.compile(r"passphrase", re.IGNORECASE), timeout=10.0)

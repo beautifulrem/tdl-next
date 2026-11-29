@@ -245,7 +245,7 @@ def test_t3_doctor_json_proxy_redaction_and_deterministic_exit_codes(
         closed_port = find_unused_localhost_port()
         unauth_res = runner.run(
             ["chat", "ls", "-o", "json"],
-            env={"TDL_MTPROTO_ENDPOINT": f"127.0.0.1:{closed_port}"},
+            env={"TDLN_MTPROTO_ENDPOINT": f"127.0.0.1:{closed_port}"},
         )
         assert unauth_res.returncode != 0
         assert unauth_res.returncode != usage_code
@@ -256,7 +256,7 @@ def test_t3_doctor_json_proxy_redaction_and_deterministic_exit_codes(
 
     net_res = runner.run(
         ["chat", "ls", "-o", "json", "--reconnect-timeout", "2s"],
-        env={"TDL_MTPROTO_ENDPOINT": f"127.0.0.1:{closed_port}"},
+        env={"TDLN_MTPROTO_ENDPOINT": f"127.0.0.1:{closed_port}"},
         timeout=15.0,
     )
     assert net_res.returncode != 0

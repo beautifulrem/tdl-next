@@ -72,7 +72,7 @@ def bootstrap_authenticated_cluster(
 ) -> dict[str, str]:
     """Authenticate ``runner``'s sandbox against ``cluster`` and return env vars.
 
-    Merges ``cluster.dc_map_env()`` (plus ``TDL_NS`` when ``ns != "default"``)
+    Merges ``cluster.dc_map_env()`` (plus ``TDLN_NS`` when ``ns != "default"``)
     and runs ``tdl login -T code`` non-interactively using the cluster's
     expected phone code so downstream feature tests start with a valid session.
     """
@@ -80,7 +80,7 @@ def bootstrap_authenticated_cluster(
     args = ["login", "-T", "code"]
     if ns != "default":
         args = ["-n", ns, *args]
-        env["TDL_NS"] = ns
+        env["TDLN_NS"] = ns
     code = cluster.state.expected_phone_code
     runner.run(
         args,
