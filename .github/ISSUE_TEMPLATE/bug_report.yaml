@@ -23,7 +23,7 @@ body:
       label: Steps to reproduce
       description: Exact command and arguments run, with private values redacted.
       placeholder: |
-        1. Run `dl -u https://t.me/<channel>/<id> -d ./downloads`
+        1. Run `tdln dl -u https://t.me/<channel>/<id> -d ./downloads`
         2. ...
       render: text
     validations:
@@ -32,7 +32,7 @@ body:
     id: version
     attributes:
       label: Version and environment
-      description: Output of the `version` subcommand, OS/architecture, and Rust toolchain (if built from source).
+      description: Output of `tdln version`, OS/architecture, and Rust toolchain (if built from source).
       placeholder: |
         Version: 0.1.0
         OS/Arch: linux/x86_64

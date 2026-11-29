@@ -179,17 +179,17 @@ jobs:
           enable-cache: true
           cache-dependency-glob: "tests/e2e/uv.lock"
 
-      - name: Build tdl and tdl-mock-dc binaries
-        run: cargo build --locked --bin tdl --bin tdl-mock-dc
+      - name: Build tdln and tdl-mock-dc binaries
+        run: cargo build --locked --bin tdln --bin tdl-mock-dc
 
       - name: Run E2E harness selftests
         env:
-          TDL_BIN: ${{ github.workspace }}/target/debug/tdl
+          TDLN_BIN: ${{ github.workspace }}/target/debug/tdln
           TDL_MOCK_DC_BIN: ${{ github.workspace }}/target/debug/tdl-mock-dc
         run: ./tests/e2e/run_e2e.sh -m selftest -v
 
       - name: Run E2E offline product suite (Tiers 1-5)
         env:
-          TDL_BIN: ${{ github.workspace }}/target/debug/tdl
+          TDLN_BIN: ${{ github.workspace }}/target/debug/tdln
           TDL_MOCK_DC_BIN: ${{ github.workspace }}/target/debug/tdl-mock-dc
         run: ./tests/e2e/run_e2e.sh -m "not live_telegram and not selftest" -v

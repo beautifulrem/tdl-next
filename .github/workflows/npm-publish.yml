@@ -75,10 +75,10 @@ jobs:
           TAG: ${{ inputs.tag }}
         run: |
           set -euo pipefail
-          gh release download "$TAG" --repo "$GITHUB_REPOSITORY" --dir dist --pattern 'tdl_*'
+          gh release download "$TAG" --repo "$GITHUB_REPOSITORY" --dir dist --pattern 'tdln_*'
           cd dist
           ls -la
-          sha256sum -c tdl_checksums.txt
+          sha256sum -c tdln_checksums.txt
 
       - name: Stage packages and smoke-test the launcher
         env:
@@ -89,7 +89,7 @@ jobs:
           python3 scripts/stage-npm.py --version "$TAG" --artifacts-dir dist --out-dir npm_stage
           mkdir -p npm_stage/tdl-next/node_modules
           cp -R npm_stage/tdl-next-linux-x64-gnu npm_stage/tdl-next/node_modules/
-          OUT="$(node npm_stage/tdl-next/bin/tdl.js version --json)"
+          OUT="$(node npm_stage/tdl-next/bin/tdln.js version --json)"
           echo "$OUT"
           # Binaries report the Cargo version, which may omit the pre-release suffix.
           grep -Eq "\"(${VERSION}|${VERSION%%-*})\"" <<<"$OUT"
