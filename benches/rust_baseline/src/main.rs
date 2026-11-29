@@ -105,3 +105,12 @@ fn main() -> ExitCode {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn bench_error_types_fit_within_clippy_result_large_err_budget() {
+        assert!(std::mem::size_of::<tdl_protocol::ProtocolError>() <= 128);
+        assert!(std::mem::size_of::<Box<dyn std::error::Error>>() <= 128);
+    }
+}
