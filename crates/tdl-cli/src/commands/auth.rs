@@ -64,12 +64,15 @@ pub async fn run_login(
     )
     .await?;
 
-    let res: Result<CliExit, CliError> = match method {
-        LoginTypeArg::Desktop => {
-            run_login_desktop(&boot.engine, &args, output, &cancel, &local_sig).await
-        }
-        LoginTypeArg::Code => run_login_code(&boot.engine, output, &cancel, &local_sig).await,
-        LoginTypeArg::Qr => run_login_qr(&boot.engine, output, &cancel, &local_sig).await,
+    let res: Result<CliExit, CliError> = match boot.engine.ensure_namespace_not_signed_in().await {
+        Err(err) => Err(err.into()),
+        Ok(()) => match method {
+            LoginTypeArg::Desktop => {
+                run_login_desktop(&boot.engine, &args, output, &cancel, &local_sig).await
+            }
+            LoginTypeArg::Code => run_login_code(&boot.engine, output, &cancel, &local_sig).await,
+            LoginTypeArg::Qr => run_login_qr(&boot.engine, output, &cancel, &local_sig).await,
+        },
     };
 
     shutdown_after_run(boot, &local_sig, res).await

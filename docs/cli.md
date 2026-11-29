@@ -98,6 +98,8 @@ tdln login [-T desktop|code|qr] [OPTIONS]
 | `--user-id <USER_ID>` | Non-interactive `tdata` user ID selector. |
 | `--logout-desktop` | Log out Telegram Desktop after importing without interactive confirmation. |
 
+All login methods (`desktop`/`tdata` import, `code`, `qr`) refuse to run when the active namespace is already signed in; use `-n <other-namespace>` or `tdln logout` first.
+
 ### tdln account
 
 ```text

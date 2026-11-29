@@ -195,14 +195,18 @@ impl TuiApp {
                 }
             }
             KeyCode::Char('i') if self.active_view == TuiView::Accounts => {
-                self.status = None;
-                self.auth_modal = Some(AuthModal::TdataImport {
-                    path: String::new(),
-                    passcode: Zeroizing::new(String::new()),
-                    editing_passcode: false,
-                    inspection: None,
-                    selected_account: 0,
-                });
+                if self.active_account_authenticated() {
+                    self.already_signed_in_banner();
+                } else {
+                    self.status = None;
+                    self.auth_modal = Some(AuthModal::TdataImport {
+                        path: String::new(),
+                        passcode: Zeroizing::new(String::new()),
+                        editing_passcode: false,
+                        inspection: None,
+                        selected_account: 0,
+                    });
+                }
                 None
             }
             KeyCode::Char('L') if self.active_view == TuiView::Accounts => {
@@ -668,7 +672,7 @@ mod tests {
         app.set_view(TuiView::Accounts);
         app.accounts[0].authenticated = true;
 
-        for code in [KeyCode::Char('c'), KeyCode::Char('Q')] {
+        for code in [KeyCode::Char('c'), KeyCode::Char('Q'), KeyCode::Char('i')] {
             app.auth_modal = None;
             app.status = None;
             let cmd = app.handle_key(KeyEvent::new(code, KeyModifiers::NONE));

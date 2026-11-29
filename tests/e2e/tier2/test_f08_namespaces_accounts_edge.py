@@ -83,6 +83,8 @@ def test_f08_t2_namespace_relogin_rejected_while_signed_in(
         )
         relogin.assert_exit(2)
         assert "already signed in" in relogin.stderr
+        assert "phone number" not in relogin.stderr.lower()
+        assert "phone number" not in relogin.stdout.lower()
 
         res = runner.run(["account", "ls", "--json"]).assert_ok()
         parsed = res.json()

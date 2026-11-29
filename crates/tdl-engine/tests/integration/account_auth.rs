@@ -290,7 +290,7 @@ async fn auth_tdata_passcode_multi_account_symlink_rejection_and_logout() {
             app_kind: "builtin".to_string(),
             api_id: Some(15_055_931),
             home_dc: 1,
-            user_id: Some(999),
+            user_id: None,
             username: Some("stale_user".to_string()),
             first_name: Some("Stale".to_string()),
             last_name: Some("Name".to_string()),
@@ -386,6 +386,84 @@ async fn auth_tdata_passcode_multi_account_symlink_rejection_and_logout() {
         .expect("present");
     assert_eq!(snap.home_dc, 4);
     assert_eq!(creds.dc_auth_keys.get(&4).expect("dc4 key").as_ref(), &key1);
+
+    engine.shutdown().await.expect("shutdown");
+    backend.shutdown().await;
+}
+
+#[tokio::test]
+async fn auth_tdata_import_refused_when_namespace_already_signed_in() {
+    let cluster = MockTelegramCluster::start().await;
+    let (_tmp, engine, backend) = setup_engine_with_session(
+        cluster.build_client_session(),
+        &cluster,
+        AppConfig::default(),
+    )
+    .await;
+
+    engine
+        .storage()
+        .upsert_namespace_profile(NamespaceRecord {
+            namespace: Namespace::default(),
+            app_kind: "builtin".to_string(),
+            api_id: Some(15_055_931),
+            home_dc: 1,
+            user_id: Some(42_001),
+            username: Some("signed_in_user".to_string()),
+            first_name: None,
+            last_name: None,
+            is_bot: false,
+            secret_ref: None,
+            created_at_ms: 100,
+            updated_at_ms: 100,
+        })
+        .await
+        .expect("seed signed-in profile");
+
+    let td_tmp = tempdir().expect("tempdir");
+    let tdata_dir = td_tmp.path().join("tdata");
+    fs::create_dir_all(&tdata_dir).expect("mkdir tdata");
+    write_synthetic_tdata(&tdata_dir, b"desk-pass", &[(0, 100_001, 2, [0x12u8; 256])]);
+
+    let err = engine
+        .import_tdata(TdataImportOptions {
+            desktop_path: Some(tdata_dir.clone()),
+            passcode: Zeroizing::new("desk-pass".to_string()),
+            ..Default::default()
+        })
+        .await
+        .expect_err("import over signed-in namespace must fail");
+    assert!(matches!(err, EngineError::InvalidInput(_)));
+    assert!(err.to_string().contains("already signed in"));
+
+    let err2 = engine
+        .import_tdata_account(
+            &tdata_dir,
+            b"desk-pass",
+            TdataAccountSelector::ByIndex(0),
+            false,
+        )
+        .await
+        .expect_err("import_tdata_account over signed-in namespace must fail");
+    assert!(matches!(err2, EngineError::InvalidInput(_)));
+
+    let ns_rec = engine
+        .storage()
+        .get_namespace(&Namespace::default())
+        .await
+        .expect("get_namespace")
+        .expect("exists");
+    assert_eq!(ns_rec.user_id, Some(42_001));
+    assert_eq!(ns_rec.username.as_deref(), Some("signed_in_user"));
+    assert!(
+        engine
+            .storage()
+            .load_session_rehydrated(engine.secrets(), &Namespace::default())
+            .await
+            .expect("rehydrate")
+            .is_none(),
+        "no session must be persisted by the refused import"
+    );
 
     engine.shutdown().await.expect("shutdown");
     backend.shutdown().await;

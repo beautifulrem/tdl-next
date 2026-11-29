@@ -818,6 +818,8 @@ fn tui_audit_regressions_chats_refresh_detail_toggle_overlay_paste_and_tdata_pas
     app.handle_key(key(KeyCode::Esc));
 
     // 5. TdataImport allows typing '?' in passcode; F2 triggers InspectTdata.
+    // (the signed-in active namespace refuses import, so exercise as unauthenticated)
+    app.accounts[0].authenticated = false;
     app.handle_key(key(KeyCode::Char('i')));
     app.handle_key(key(KeyCode::Tab));
     assert!(app.handle_key(key(KeyCode::Char('?'))).is_none());
@@ -993,6 +995,8 @@ fn tui_round3_audit_regressions_input_tail_qr_wrap_ns_race_and_cached_dialogs_er
     let mut terminal = Terminal::new(TestBackend::new(80, 24)).expect("term");
 
     // 1. Long TdataImport path and narrow filter keep trailing text & cursor '_' visible.
+    // (the signed-in active namespace refuses import, so exercise as unauthenticated)
+    app.accounts[0].authenticated = false;
     app.handle_key(key(KeyCode::Char('6')));
     app.apply_engine_event(EngineEvent::Error {
         task_id: None,

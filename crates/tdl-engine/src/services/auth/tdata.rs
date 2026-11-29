@@ -46,6 +46,7 @@ pub(crate) async fn import_tdata(
     engine: &EngineHandle,
     opts: TdataImportOptions,
 ) -> Result<TdataImportOutcome, EngineError> {
+    crate::services::auth::ensure_namespace_not_signed_in(engine).await?;
     let desktop_opt = opts.desktop_path.clone();
     let tdata_dir = tokio::task::spawn_blocking(move || resolve_tdata_dir(desktop_opt.as_deref()))
         .await
@@ -72,6 +73,7 @@ pub(crate) async fn import_tdata_account(
     selector: TdataAccountSelector,
     logout_desktop: bool,
 ) -> Result<TdataImportOutcome, EngineError> {
+    crate::services::auth::ensure_namespace_not_signed_in(engine).await?;
     let raw_tdata = tdata_dir.to_path_buf();
     let passcode_owned = Zeroizing::new(passcode.to_vec());
     let (tdata_dir, selected) = tokio::task::spawn_blocking(move || {

@@ -124,7 +124,9 @@ pub struct TdataImportOutcome {
     pub session: AuthSessionInfo,
 }
 
-async fn ensure_namespace_not_signed_in(engine: &EngineHandle) -> Result<(), EngineError> {
+pub(crate) async fn ensure_namespace_not_signed_in(
+    engine: &EngineHandle,
+) -> Result<(), EngineError> {
     let ns = &engine.config().app.namespace;
     let signed_in = engine
         .storage()

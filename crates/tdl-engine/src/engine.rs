@@ -575,6 +575,11 @@ impl EngineHandle {
             .then(|| self.inner.ntp_offset_ms.load(Ordering::Acquire))
     }
 
+    /// Refuses login/import when the active namespace is already signed in.
+    pub async fn ensure_namespace_not_signed_in(&self) -> Result<(), EngineError> {
+        crate::services::auth::ensure_namespace_not_signed_in(self).await
+    }
+
     /// Starts phone/SMS code login (`auth.sendCode`, handling `PHONE_MIGRATE_X`).
     pub async fn login_code_start(&self, phone: &str) -> Result<CodeToken, EngineError> {
         crate::services::auth::login_code_start(self, phone).await
