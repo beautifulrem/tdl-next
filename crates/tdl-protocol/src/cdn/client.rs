@@ -272,6 +272,35 @@ impl CdnClient {
         }
     }
 
+    fn lock_hash_cache(&self) -> std::sync::MutexGuard<'_, CdnHashCache> {
+        self.cdn_hash_cache
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    async fn invoke_cdn_with_timeout<R: tl::RemoteCall>(
+        &self,
+        sender: &mut CdnSender,
+        req: &R,
+    ) -> Result<R::Return, CdnInvokeFailure> {
+        let invoke_fut = sender.invoke(req);
+        match self.reconnect_timeout.filter(|d| !d.is_zero()) {
+            Some(dur) => match tokio::time::timeout(dur, invoke_fut).await {
+                Ok(res) => res.map_err(CdnInvokeFailure::Invocation),
+                Err(_) => Err(CdnInvokeFailure::TimedOut(dur)),
+            },
+            None => invoke_fut.await.map_err(CdnInvokeFailure::Invocation),
+        }
+    }
+
+    async fn return_cdn_sender(&self, pool_key: CdnSenderPoolKey, sender: CdnSender) {
+        let mut pool = self.cdn_senders.lock().await;
+        let entry = pool.entry(pool_key).or_default();
+        if entry.len() < 16 {
+            entry.push(sender);
+        }
+    }
+
     #[allow(clippy::too_many_arguments)]
     async fn try_cdn_fetch(
         &self,
@@ -287,9 +316,7 @@ impl CdnClient {
     ) -> Result<DownloadChunk, ProtocolError> {
         let token_key: [u8; 32] = Sha256::digest(&redirect.file_token).into();
         let mut hashes = self
-            .cdn_hash_cache
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .lock_hash_cache()
             .seed_and_load(token_key, &redirect.file_hashes);
         let mut queried_hashes = false;
         let req_end = offset.checked_add(limit as u64).ok_or_else(|| {
@@ -309,20 +336,18 @@ impl CdnClient {
                         "offset {query_offset} exceeds i64::MAX"
                     ))
                 })?;
-                let fetched = invoke_master_dc(
-                    lane_pool,
-                    master_dc_id,
-                    &tl::functions::upload::GetCdnFileHashes {
-                        file_token: redirect.file_token.clone(),
-                        offset: query_offset_i64,
-                    },
-                )
-                .await?;
+                let fetched = lane_pool
+                    .invoke_primary_dc(
+                        master_dc_id,
+                        &tl::functions::upload::GetCdnFileHashes {
+                            file_token: redirect.file_token.clone(),
+                            offset: query_offset_i64,
+                        },
+                    )
+                    .await?;
                 queried_hashes = true;
                 hashes = self
-                    .cdn_hash_cache
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .lock_hash_cache()
                     .merge_fetched(token_key, convert_tl_hashes(fetched));
                 coverage = classify_hash_coverage(offset, req_end, &hashes);
             }
@@ -419,23 +444,10 @@ impl CdnClient {
                             query: get_cdn_req,
                         },
                     };
-                    let invoke_fut = sender.invoke(&wrapped);
-                    match self.reconnect_timeout.filter(|d| !d.is_zero()) {
-                        Some(dur) => match tokio::time::timeout(dur, invoke_fut).await {
-                            Ok(res) => res.map_err(CdnInvokeFailure::Invocation),
-                            Err(_) => Err(CdnInvokeFailure::TimedOut(dur)),
-                        },
-                        None => invoke_fut.await.map_err(CdnInvokeFailure::Invocation),
-                    }
+                    self.invoke_cdn_with_timeout(&mut sender, &wrapped).await
                 } else {
-                    let invoke_fut = sender.invoke(&get_cdn_req);
-                    match self.reconnect_timeout.filter(|d| !d.is_zero()) {
-                        Some(dur) => match tokio::time::timeout(dur, invoke_fut).await {
-                            Ok(res) => res.map_err(CdnInvokeFailure::Invocation),
-                            Err(_) => Err(CdnInvokeFailure::TimedOut(dur)),
-                        },
-                        None => invoke_fut.await.map_err(CdnInvokeFailure::Invocation),
-                    }
+                    self.invoke_cdn_with_timeout(&mut sender, &get_cdn_req)
+                        .await
                 };
 
                 let cdn_resp = match invoke_res {
@@ -495,19 +507,17 @@ impl CdnClient {
 
                 match cdn_resp {
                     tl::enums::upload::CdnFile::ReuploadNeeded(needed) => {
-                        let reup = invoke_master_dc(
-                            lane_pool,
-                            master_dc_id,
-                            &tl::functions::upload::ReuploadCdnFile {
-                                file_token: redirect.file_token.clone(),
-                                request_token: needed.request_token,
-                            },
-                        )
-                        .await?;
+                        let reup = lane_pool
+                            .invoke_primary_dc(
+                                master_dc_id,
+                                &tl::functions::upload::ReuploadCdnFile {
+                                    file_token: redirect.file_token.clone(),
+                                    request_token: needed.request_token,
+                                },
+                            )
+                            .await?;
                         hashes = self
-                            .cdn_hash_cache
-                            .lock()
-                            .unwrap_or_else(std::sync::PoisonError::into_inner)
+                            .lock_hash_cache()
                             .merge_fetched(token_key, convert_tl_hashes(reup));
                         retry_needed = true;
                         break;
@@ -535,21 +545,13 @@ impl CdnClient {
 
             if retry_needed {
                 if initialized && keep_sender {
-                    let mut pool = self.cdn_senders.lock().await;
-                    let entry = pool.entry(pool_key).or_default();
-                    if entry.len() < 16 {
-                        entry.push(sender);
-                    }
+                    self.return_cdn_sender(pool_key, sender).await;
                 }
                 continue;
             }
 
             if keep_sender {
-                let mut pool = self.cdn_senders.lock().await;
-                let entry = pool.entry(pool_key).or_default();
-                if entry.len() < 16 {
-                    entry.push(sender);
-                }
+                self.return_cdn_sender(pool_key, sender).await;
             }
 
             let max_expected_len = (fetch_end - fetch_start) as usize;
@@ -605,14 +607,6 @@ impl CdnClient {
     }
 }
 
-async fn invoke_master_dc<R: tl::RemoteCall>(
-    lane_pool: &MediaLanePool,
-    master_dc_id: i32,
-    req: &R,
-) -> Result<R::Return, ProtocolError> {
-    lane_pool.invoke_primary_dc(master_dc_id, req).await
-}
-
 async fn fetch_from_master_dc(
     lane_pool: &MediaLanePool,
     master_dc_id: i32,
@@ -632,7 +626,7 @@ async fn fetch_from_master_dc(
         offset: offset_i64,
         limit,
     };
-    let resp = invoke_master_dc(lane_pool, master_dc_id, &req).await?;
+    let resp = lane_pool.invoke_primary_dc(master_dc_id, &req).await?;
     match resp {
         tl::enums::upload::File::File(f) => Ok(DownloadChunk {
             offset,

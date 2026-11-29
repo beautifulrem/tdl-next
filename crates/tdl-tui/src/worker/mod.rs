@@ -139,14 +139,14 @@ async fn run_worker_loop(
                             break;
                         }
                         if refresh_needed {
-                            let eng = Arc::clone(&engine);
-                            let st = storage.clone();
-                            let ns = active_ns.clone();
-                            let tx = update_tx.clone();
-                            let limit = config.history_limit;
-                            bg_tasks.spawn(async move {
-                                refresh_tasks_and_history(&eng, &st, &ns, limit, &tx).await;
-                            });
+                            spawn_tasks_refresh(
+                                &mut bg_tasks,
+                                &engine,
+                                &storage,
+                                &active_ns,
+                                config.history_limit,
+                                &update_tx,
+                            );
                         }
                     }
                     Err(broadcast::error::RecvError::Lagged(_)) => {
@@ -154,14 +154,14 @@ async fn run_worker_loop(
                         if update_tx.send(WorkerUpdate::EngineSnapshot(Box::new(snap))).await.is_err() {
                             break;
                         }
-                        let eng = Arc::clone(&engine);
-                        let st = storage.clone();
-                        let ns = active_ns.clone();
-                        let tx = update_tx.clone();
-                        let limit = config.history_limit;
-                        bg_tasks.spawn(async move {
-                            refresh_tasks_and_history(&eng, &st, &ns, limit, &tx).await;
-                        });
+                        spawn_tasks_refresh(
+                            &mut bg_tasks,
+                            &engine,
+                            &storage,
+                            &active_ns,
+                            config.history_limit,
+                            &update_tx,
+                        );
                     }
                     Err(broadcast::error::RecvError::Closed) => {
                         break;
@@ -212,29 +212,24 @@ async fn run_worker_loop(
                         .await
                         {
                             Ok((new_eng, new_backend)) => {
-                                bg_tasks.abort_all();
-                                while bg_tasks.join_next().await.is_some() {}
-                                engine.cancel_all().await;
-                                let _ = storage.flush().await;
-                                if let Some(prev_backend) = managed_backend.replace(new_backend) {
-                                    prev_backend.shutdown().await;
-                                }
-                                active_ns = ns.clone();
-                                engine = new_eng;
-                                event_rx = engine.subscribe();
-
-                                let eng = Arc::clone(&engine);
-                                let st = storage.clone();
-                                let tx = update_tx.clone();
-                                let limit = config.history_limit;
-                                bg_tasks.spawn(async move {
-                                    let snap = eng.snapshot().await;
-                                    let _ =
-                                        tx.send(WorkerUpdate::EngineSnapshot(Box::new(snap))).await;
-                                    refresh_tasks_and_history(&eng, &st, &ns, limit, &tx).await;
-                                    refresh_accounts(&eng, &st, &tx).await;
-                                    load_dialogs(&eng, &ns, &tx).await;
-                                });
+                                quiesce_worker_tasks(&mut bg_tasks, &engine, &storage).await;
+                                swap_engine_backend(
+                                    &mut managed_backend,
+                                    &mut engine,
+                                    &mut event_rx,
+                                    new_eng,
+                                    new_backend,
+                                )
+                                .await;
+                                active_ns = ns;
+                                spawn_namespace_refresh(
+                                    &mut bg_tasks,
+                                    &engine,
+                                    &storage,
+                                    &active_ns,
+                                    config.history_limit,
+                                    &update_tx,
+                                );
                             }
                             Err(_) if cancel.is_cancelled() => break,
                             Err(err) => {
@@ -246,46 +241,28 @@ async fn run_worker_loop(
                                         ),
                                     })
                                     .await;
-                                let eng = Arc::clone(&engine);
-                                let st = storage.clone();
-                                let revert_ns = active_ns.clone();
-                                let tx = update_tx.clone();
-                                let limit = config.history_limit;
-                                bg_tasks.spawn(async move {
-                                    let snap = eng.snapshot().await;
-                                    let _ =
-                                        tx.send(WorkerUpdate::EngineSnapshot(Box::new(snap))).await;
-                                    refresh_tasks_and_history(&eng, &st, &revert_ns, limit, &tx)
-                                        .await;
-                                    refresh_accounts(&eng, &st, &tx).await;
-                                    load_dialogs(&eng, &revert_ns, &tx).await;
-                                });
+                                spawn_namespace_refresh(
+                                    &mut bg_tasks,
+                                    &engine,
+                                    &storage,
+                                    &active_ns,
+                                    config.history_limit,
+                                    &update_tx,
+                                );
                             }
                         }
                     }
                     UiCommand::PauseTask(id) => {
-                        let eng = Arc::clone(&engine);
-                        let st = storage.clone();
-                        let ns = active_ns.clone();
-                        let tx = update_tx.clone();
-                        let limit = config.history_limit;
-                        bg_tasks.spawn(async move {
-                            match eng.pause_task(id).await {
-                                Ok(()) => {
-                                    let _ = tx.send(WorkerUpdate::StatusBanner {
-                                        is_error: false,
-                                        message: format!("Paused task {id}"),
-                                    }).await;
-                                }
-                                Err(err) => {
-                                    let _ = tx.send(WorkerUpdate::StatusBanner {
-                                        is_error: true,
-                                        message: format!("Pause failed: {err}"),
-                                    }).await;
-                                }
-                            }
-                            refresh_tasks_and_history(&eng, &st, &ns, limit, &tx).await;
-                        });
+                        spawn_task_control(
+                            &mut bg_tasks,
+                            &engine,
+                            &storage,
+                            &active_ns,
+                            config.history_limit,
+                            &update_tx,
+                            id,
+                            TaskControlAction::Pause,
+                        );
                     }
                     UiCommand::ResumeTask(id) => {
                         let eng = Arc::clone(&engine);
@@ -297,28 +274,16 @@ async fn run_worker_loop(
                         bg_tasks.spawn(commands::resume_task(eng, st, ns, tx, limit, dl_cancel, id));
                     }
                     UiCommand::CancelTask(id) => {
-                        let eng = Arc::clone(&engine);
-                        let st = storage.clone();
-                        let ns = active_ns.clone();
-                        let tx = update_tx.clone();
-                        let limit = config.history_limit;
-                        bg_tasks.spawn(async move {
-                            match eng.cancel_task(id).await {
-                                Ok(()) => {
-                                    let _ = tx.send(WorkerUpdate::StatusBanner {
-                                        is_error: false,
-                                        message: format!("Canceled task {id}"),
-                                    }).await;
-                                }
-                                Err(err) => {
-                                    let _ = tx.send(WorkerUpdate::StatusBanner {
-                                        is_error: true,
-                                        message: format!("Cancel failed: {err}"),
-                                    }).await;
-                                }
-                            }
-                            refresh_tasks_and_history(&eng, &st, &ns, limit, &tx).await;
-                        });
+                        spawn_task_control(
+                            &mut bg_tasks,
+                            &engine,
+                            &storage,
+                            &active_ns,
+                            config.history_limit,
+                            &update_tx,
+                            id,
+                            TaskControlAction::Cancel,
+                        );
                     }
                     UiCommand::LoadDialogs => {
                         let eng = Arc::clone(&engine);
@@ -468,54 +433,10 @@ async fn run_worker_loop(
                         });
                     }
                     UiCommand::LoginQrStart => {
-                        let eng = Arc::clone(&engine);
-                        let st = storage.clone();
-                        let ns = active_ns.clone();
-                        let tx = update_tx.clone();
-                        bg_tasks.spawn(async move {
-                            match eng.login_qr_start(&[]).await {
-                                Ok(step) => {
-                                    let _ = tx
-                                        .send(WorkerUpdate::AuthQrStep {
-                                            namespace: ns,
-                                            step,
-                                        })
-                                        .await;
-                                    refresh_accounts(&eng, &st, &tx).await;
-                                }
-                                Err(err) => {
-                                    let _ = tx.send(WorkerUpdate::StatusBanner {
-                                        is_error: true,
-                                        message: format!("QR login start failed: {err}"),
-                                    }).await;
-                                }
-                            }
-                        });
+                        spawn_qr_step(&mut bg_tasks, &engine, &storage, &active_ns, &update_tx, true);
                     }
                     UiCommand::LoginQrStep => {
-                        let eng = Arc::clone(&engine);
-                        let st = storage.clone();
-                        let ns = active_ns.clone();
-                        let tx = update_tx.clone();
-                        bg_tasks.spawn(async move {
-                            match eng.login_qr_step(&[]).await {
-                                Ok(step) => {
-                                    let _ = tx
-                                        .send(WorkerUpdate::AuthQrStep {
-                                            namespace: ns,
-                                            step,
-                                        })
-                                        .await;
-                                    refresh_accounts(&eng, &st, &tx).await;
-                                }
-                                Err(err) => {
-                                    let _ = tx.send(WorkerUpdate::StatusBanner {
-                                        is_error: true,
-                                        message: format!("QR login step failed: {err}"),
-                                    }).await;
-                                }
-                            }
-                        });
+                        spawn_qr_step(&mut bg_tasks, &engine, &storage, &active_ns, &update_tx, false);
                     }
                     UiCommand::InspectTdata { path, passcode } => {
                         let tx = update_tx.clone();
@@ -585,16 +506,15 @@ async fn run_worker_loop(
                                 )
                                 .await
                                 {
-                                    bg_tasks.abort_all();
-                                    while bg_tasks.join_next().await.is_some() {}
-                                    engine.cancel_all().await;
-                                    let _ = storage.flush().await;
-                                    if let Some(prev_backend) = managed_backend.replace(new_backend)
-                                    {
-                                        prev_backend.shutdown().await;
-                                    }
-                                    engine = new_eng;
-                                    event_rx = engine.subscribe();
+                                    quiesce_worker_tasks(&mut bg_tasks, &engine, &storage).await;
+                                    swap_engine_backend(
+                                        &mut managed_backend,
+                                        &mut engine,
+                                        &mut event_rx,
+                                        new_eng,
+                                        new_backend,
+                                    )
+                                    .await;
                                 } else if cancel.is_cancelled() {
                                     break;
                                 }
@@ -621,10 +541,7 @@ async fn run_worker_loop(
                     UiCommand::Logout(ns) => {
                         let target_is_active = ns.as_ref().is_none_or(|n| n == &active_ns);
                         if target_is_active {
-                            bg_tasks.abort_all();
-                            while bg_tasks.join_next().await.is_some() {}
-                            engine.cancel_all().await;
-                            let _ = storage.flush().await;
+                            quiesce_worker_tasks(&mut bg_tasks, &engine, &storage).await;
                         }
                         match engine.logout(ns.as_ref()).await {
                             Ok(summary) => {
@@ -641,13 +558,14 @@ async fn run_worker_loop(
                                     .await
                                     {
                                         Ok((new_eng, new_backend)) => {
-                                            if let Some(prev_backend) =
-                                                managed_backend.replace(new_backend)
-                                            {
-                                                prev_backend.shutdown().await;
-                                            }
-                                            engine = new_eng;
-                                            event_rx = engine.subscribe();
+                                            swap_engine_backend(
+                                                &mut managed_backend,
+                                                &mut engine,
+                                                &mut event_rx,
+                                                new_eng,
+                                                new_backend,
+                                            )
+                                            .await;
                                         }
                                         Err(_) if cancel.is_cancelled() => break,
                                         Err(_) => {}
@@ -689,11 +607,151 @@ async fn run_worker_loop(
         }
     }
 
-    bg_tasks.abort_all();
-    while bg_tasks.join_next().await.is_some() {}
-    engine.cancel_all().await;
-    let _ = storage.flush().await;
+    quiesce_worker_tasks(&mut bg_tasks, &engine, &storage).await;
     if let Some(sb) = managed_backend {
         sb.shutdown().await;
     }
+}
+
+enum TaskControlAction {
+    Pause,
+    Cancel,
+}
+
+async fn quiesce_worker_tasks(
+    bg_tasks: &mut JoinSet<()>,
+    engine: &EngineHandle,
+    storage: &StorageHandle,
+) {
+    bg_tasks.shutdown().await;
+    engine.cancel_all().await;
+    let _ = storage.flush().await;
+}
+
+async fn swap_engine_backend(
+    managed_backend: &mut Option<Arc<GrammersBackend>>,
+    engine: &mut Arc<EngineHandle>,
+    event_rx: &mut broadcast::Receiver<EngineEvent>,
+    new_eng: Arc<EngineHandle>,
+    new_backend: Arc<GrammersBackend>,
+) {
+    if let Some(prev_backend) = managed_backend.replace(new_backend) {
+        prev_backend.shutdown().await;
+    }
+    *engine = new_eng;
+    *event_rx = engine.subscribe();
+}
+
+fn spawn_tasks_refresh(
+    bg_tasks: &mut JoinSet<()>,
+    engine: &Arc<EngineHandle>,
+    storage: &StorageHandle,
+    ns: &tdl_core::Namespace,
+    limit: usize,
+    update_tx: &mpsc::Sender<WorkerUpdate>,
+) {
+    let eng = Arc::clone(engine);
+    let st = storage.clone();
+    let ns = ns.clone();
+    let tx = update_tx.clone();
+    bg_tasks.spawn(async move {
+        refresh_tasks_and_history(&eng, &st, &ns, limit, &tx).await;
+    });
+}
+
+fn spawn_namespace_refresh(
+    bg_tasks: &mut JoinSet<()>,
+    engine: &Arc<EngineHandle>,
+    storage: &StorageHandle,
+    ns: &tdl_core::Namespace,
+    limit: usize,
+    update_tx: &mpsc::Sender<WorkerUpdate>,
+) {
+    let eng = Arc::clone(engine);
+    let st = storage.clone();
+    let ns = ns.clone();
+    let tx = update_tx.clone();
+    bg_tasks.spawn(async move {
+        let snap = eng.snapshot().await;
+        let _ = tx.send(WorkerUpdate::EngineSnapshot(Box::new(snap))).await;
+        refresh_tasks_and_history(&eng, &st, &ns, limit, &tx).await;
+        refresh_accounts(&eng, &st, &tx).await;
+        load_dialogs(&eng, &ns, &tx).await;
+    });
+}
+
+#[allow(clippy::too_many_arguments)]
+fn spawn_task_control(
+    bg_tasks: &mut JoinSet<()>,
+    engine: &Arc<EngineHandle>,
+    storage: &StorageHandle,
+    ns: &tdl_core::Namespace,
+    limit: usize,
+    update_tx: &mpsc::Sender<WorkerUpdate>,
+    id: tdl_core::TransferId,
+    action: TaskControlAction,
+) {
+    let eng = Arc::clone(engine);
+    let st = storage.clone();
+    let ns = ns.clone();
+    let tx = update_tx.clone();
+    bg_tasks.spawn(async move {
+        let (res, ok_verb, err_verb) = match action {
+            TaskControlAction::Pause => (eng.pause_task(id).await, "Paused", "Pause"),
+            TaskControlAction::Cancel => (eng.cancel_task(id).await, "Canceled", "Cancel"),
+        };
+        let (is_error, message) = match res {
+            Ok(()) => (false, format!("{ok_verb} task {id}")),
+            Err(err) => (true, format!("{err_verb} failed: {err}")),
+        };
+        let _ = tx
+            .send(WorkerUpdate::StatusBanner { is_error, message })
+            .await;
+        refresh_tasks_and_history(&eng, &st, &ns, limit, &tx).await;
+    });
+}
+
+fn spawn_qr_step(
+    bg_tasks: &mut JoinSet<()>,
+    engine: &Arc<EngineHandle>,
+    storage: &StorageHandle,
+    ns: &tdl_core::Namespace,
+    update_tx: &mpsc::Sender<WorkerUpdate>,
+    is_start: bool,
+) {
+    let eng = Arc::clone(engine);
+    let st = storage.clone();
+    let ns = ns.clone();
+    let tx = update_tx.clone();
+    bg_tasks.spawn(async move {
+        let res = if is_start {
+            eng.login_qr_start(&[]).await
+        } else {
+            eng.login_qr_step(&[]).await
+        };
+        match res {
+            Ok(step) => {
+                let _ = tx
+                    .send(WorkerUpdate::AuthQrStep {
+                        namespace: ns,
+                        step,
+                    })
+                    .await;
+                refresh_accounts(&eng, &st, &tx).await;
+            }
+            Err(err) => {
+                let label = if is_start {
+                    "QR login start failed"
+                } else {
+                    "QR login step failed"
+                };
+                let _ = tx
+                    .send(WorkerUpdate::StatusBanner {
+                        is_error: true,
+                        message: format!("{label}: {err}"),
+                    })
+                    .await;
+            }
+        }
+    });
 }

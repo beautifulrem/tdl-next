@@ -237,6 +237,19 @@ impl BoundedDiskWriter {
         &self.paths.final_path
     }
 
+    async fn request<T>(
+        &self,
+        make_cmd: impl FnOnce(oneshot::Sender<Result<T, EngineError>>) -> DiskCmd,
+    ) -> Result<T, EngineError> {
+        let (reply, rx) = oneshot::channel();
+        self.sender()?
+            .send(make_cmd(reply))
+            .await
+            .map_err(|_| EngineError::Io("disk writer channel closed".into()))?;
+        rx.await
+            .map_err(|_| EngineError::Io("disk writer actor dropped reply".into()))?
+    }
+
     /// Writes `data` at `offset` in the `.part` file, applying byte-bounded backpressure.
     ///
     /// Returns `Some(crc32)` once `[0, 4096.min(total_size))` has been fully written.
@@ -248,41 +261,25 @@ impl BoundedDiskWriter {
             .await
             .map_err(|_| EngineError::Io("disk writer semaphore closed".into()))?;
 
-        let (reply, rx) = oneshot::channel();
-        self.sender()?
-            .send(DiskCmd::Write {
-                offset,
-                data,
-                _permit: permit,
-                reply,
-            })
-            .await
-            .map_err(|_| EngineError::Io("disk writer channel closed".into()))?;
-        rx.await
-            .map_err(|_| EngineError::Io("disk writer actor dropped reply".into()))?
+        self.request(|reply| DiskCmd::Write {
+            offset,
+            data,
+            _permit: permit,
+            reply,
+        })
+        .await
     }
 
     /// Updates file size after discovering total length (unknown-size streaming downloads)
     /// and returns the computed `part_header_crc32`.
     pub async fn set_total_size(&self, total_size: u64) -> Result<Option<u32>, EngineError> {
-        let (reply, rx) = oneshot::channel();
-        self.sender()?
-            .send(DiskCmd::SetTotalSize { total_size, reply })
+        self.request(|reply| DiskCmd::SetTotalSize { total_size, reply })
             .await
-            .map_err(|_| EngineError::Io("disk writer channel closed".into()))?;
-        rx.await
-            .map_err(|_| EngineError::Io("disk writer actor dropped reply".into()))?
     }
 
     /// Flushes OS buffers to disk.
     pub async fn flush(&self) -> Result<(), EngineError> {
-        let (reply, rx) = oneshot::channel();
-        self.sender()?
-            .send(DiskCmd::Flush { reply })
-            .await
-            .map_err(|_| EngineError::Io("disk writer channel closed".into()))?;
-        rx.await
-            .map_err(|_| EngineError::Io("disk writer actor dropped reply".into()))?
+        self.request(|reply| DiskCmd::Flush { reply }).await
     }
 
     /// Closes the `.part` file handle and joins the dedicated writer thread without renaming.
@@ -407,6 +404,33 @@ fn disk_writer_actor(
     }
 }
 
+fn ensure_regular_staging_file(meta: &std::fs::Metadata, part_p: &Path) -> Result<(), EngineError> {
+    if meta.file_type().is_symlink() || !meta.is_file() {
+        return Err(EngineError::UnsafePath(format!(
+            "staging path '{}' is not a regular file",
+            part_p.display()
+        )));
+    }
+    Ok(())
+}
+
+fn create_and_preallocate_staging(
+    paths: &StagingPaths,
+    part_str: &str,
+    total_size: u64,
+    preallocate: bool,
+) -> Result<File, EngineError> {
+    let f = paths
+        .part_path
+        .open_staged_new()
+        .map_err(|err| map_core_open_err(part_str, err))?;
+    if preallocate && total_size > 0 {
+        f.set_len(total_size)
+            .map_err(|e| EngineError::from_io_with_path(part_str, e))?;
+    }
+    Ok(f)
+}
+
 fn open_staging_file(
     paths: &StagingPaths,
     total_size: u64,
@@ -422,12 +446,7 @@ fn open_staging_file(
     let file = if resume {
         match std::fs::symlink_metadata(part_p) {
             Ok(meta) => {
-                if meta.file_type().is_symlink() || !meta.is_file() {
-                    return Err(EngineError::UnsafePath(format!(
-                        "staging path '{}' is not a regular file",
-                        part_p.display()
-                    )));
-                }
+                ensure_regular_staging_file(&meta, part_p)?;
                 let mut f = OpenOptions::new()
                     .read(true)
                     .write(true)
@@ -441,42 +460,21 @@ fn open_staging_file(
                 f
             }
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                let f = paths
-                    .part_path
-                    .open_staged_new()
-                    .map_err(|err| map_core_open_err(&part_str, err))?;
-                if preallocate && total_size > 0 {
-                    f.set_len(total_size)
-                        .map_err(|e| EngineError::from_io_with_path(&part_str, e))?;
-                }
-                f
+                create_and_preallocate_staging(paths, &part_str, total_size, preallocate)?
             }
             Err(e) => return Err(EngineError::from_io_with_path(&part_str, e)),
         }
     } else {
         match std::fs::symlink_metadata(part_p) {
             Ok(meta) => {
-                if meta.file_type().is_symlink() || !meta.is_file() {
-                    return Err(EngineError::UnsafePath(format!(
-                        "staging path '{}' is not a regular file",
-                        part_p.display()
-                    )));
-                }
+                ensure_regular_staging_file(&meta, part_p)?;
                 std::fs::remove_file(part_p)
                     .map_err(|e| EngineError::from_io_with_path(&part_str, e))?;
             }
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
             Err(e) => return Err(EngineError::from_io_with_path(&part_str, e)),
         }
-        let f = paths
-            .part_path
-            .open_staged_new()
-            .map_err(|err| map_core_open_err(&part_str, err))?;
-        if preallocate && total_size > 0 {
-            f.set_len(total_size)
-                .map_err(|e| EngineError::from_io_with_path(&part_str, e))?;
-        }
-        f
+        create_and_preallocate_staging(paths, &part_str, total_size, preallocate)?
     };
 
     Ok((file, header))
@@ -545,6 +543,18 @@ fn finalize_file(
     Ok(final_p.to_path_buf())
 }
 
+#[cfg(unix)]
+fn read_file_at(file: &File, buf: &mut [u8], offset: u64) -> std::io::Result<usize> {
+    use std::os::unix::fs::FileExt;
+    file.read_at(buf, offset)
+}
+
+#[cfg(windows)]
+fn read_file_at(file: &File, buf: &mut [u8], offset: u64) -> std::io::Result<usize> {
+    use std::os::windows::fs::FileExt;
+    file.seek_read(buf, offset)
+}
+
 /// Bounded streaming disk reader for upload chunks and MD5 verification without loading whole files into RAM.
 #[derive(Debug, Clone, Default)]
 pub struct BoundedDiskReader;
@@ -576,35 +586,15 @@ impl BoundedDiskReader {
             let p_str = path.display().to_string();
             let mut buf = vec![0u8; len];
             let mut total = 0usize;
-            #[cfg(unix)]
+            #[cfg(any(unix, windows))]
             {
-                use std::os::unix::fs::FileExt;
                 while total < len {
                     let read_offset = offset.checked_add(total as u64).ok_or_else(|| {
                         EngineError::Io(format!(
                             "disk read offset overflow at {p_str}: offset={offset} total={total}"
                         ))
                     })?;
-                    let n = file
-                        .read_at(&mut buf[total..], read_offset)
-                        .map_err(|e| EngineError::from_io_with_path(&p_str, e))?;
-                    if n == 0 {
-                        break;
-                    }
-                    total += n;
-                }
-            }
-            #[cfg(windows)]
-            {
-                use std::os::windows::fs::FileExt;
-                while total < len {
-                    let read_offset = offset.checked_add(total as u64).ok_or_else(|| {
-                        EngineError::Io(format!(
-                            "disk read offset overflow at {p_str}: offset={offset} total={total}"
-                        ))
-                    })?;
-                    let n = file
-                        .seek_read(&mut buf[total..], read_offset)
+                    let n = read_file_at(&file, &mut buf[total..], read_offset)
                         .map_err(|e| EngineError::from_io_with_path(&p_str, e))?;
                     if n == 0 {
                         break;
