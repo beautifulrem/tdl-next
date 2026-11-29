@@ -9,9 +9,9 @@ use tdl_testkit::MockTelegramCluster;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 
-mod common;
-
-use common::{make_entry, read_http_response_head_and_prefix, setup_engine, test_serve_config};
+use crate::common::{
+    make_entry, read_http_response_head_and_prefix, setup_engine, test_serve_config,
+};
 
 #[tokio::test]
 async fn serve_max_in_flight_requests_serializes_concurrent_streams_and_releases_on_disconnect() {

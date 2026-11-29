@@ -12,9 +12,9 @@ use tdl_testkit::{MockChannelSpec, MockMessageSpec, MockTelegramCluster};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 
-mod common;
-
-use common::{make_entry, read_http_response_head_and_prefix, setup_engine, test_serve_config};
+use crate::common::{
+    make_entry, read_http_response_head_and_prefix, setup_engine, test_serve_config,
+};
 
 #[tokio::test]
 async fn serve_fault_injection_refresh_migrate_flood_cdn_and_midstream_abort() {

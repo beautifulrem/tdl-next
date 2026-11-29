@@ -4,9 +4,7 @@ use tdl_engine::ServeAllowlist;
 use tdl_serve::start_serve;
 use tdl_testkit::{MockChannelSpec, MockTelegramCluster};
 
-mod common;
-
-use common::{make_entry, setup_engine, test_serve_config};
+use crate::common::{make_entry, setup_engine, test_serve_config};
 
 #[tokio::test]
 async fn serve_auth_idor_methods_index_xss_head_and_cache_isolation() {

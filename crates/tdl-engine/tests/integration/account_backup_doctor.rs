@@ -16,9 +16,7 @@ use tdl_testkit::{MockNtpServer, MockTelegramCluster};
 use tempfile::tempdir;
 use zeroize::Zeroizing;
 
-mod common;
-
-use common::setup_engine_with_session;
+use crate::common::setup_engine_with_session;
 
 #[tokio::test]
 async fn backup_and_recover_roundtrip_and_safety() {
@@ -122,7 +120,7 @@ async fn backup_and_recover_roundtrip_and_safety() {
     let status = Command::new(exe)
         .args([
             "--exact",
-            "backup_bare_relative_child_worker",
+            "account_backup_doctor::backup_bare_relative_child_worker",
             "--nocapture",
         ])
         .current_dir(rel_tmp.path())

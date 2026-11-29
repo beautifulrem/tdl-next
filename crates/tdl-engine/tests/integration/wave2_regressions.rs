@@ -1,9 +1,7 @@
-mod common;
-
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use common::{setup_engine, setup_engine_with_session, synthetic_mp4_bytes};
+use crate::common::{setup_engine, setup_engine_with_session, synthetic_mp4_bytes};
 use sha2::{Digest as _, Sha256};
 use tdl_core::{
     AppConfig, MediaDescriptor, Namespace, OriginRef, PeerIdKind, PeerRefData, TransferKind,

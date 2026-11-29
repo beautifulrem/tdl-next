@@ -1,6 +1,3 @@
-#[cfg(any(target_os = "macos", windows))]
-mod common;
-
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::AtomicUsize;
@@ -383,7 +380,7 @@ async fn concurrent_active_destination_guard_and_case_folded_batch_collision() {
 
     #[cfg(any(target_os = "macos", windows))]
     {
-        use common::setup_engine;
+        use crate::common::setup_engine;
         use tdl_engine::DownloadOptions;
         use tdl_testkit::{MockChannelSpec, MockMessageSpec};
 

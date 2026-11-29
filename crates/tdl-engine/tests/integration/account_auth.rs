@@ -15,9 +15,7 @@ use tdl_testkit::MockTelegramCluster;
 use tempfile::tempdir;
 use zeroize::Zeroizing;
 
-mod common;
-
-use common::setup_engine_with_session;
+use crate::common::setup_engine_with_session;
 
 fn wrap_inner_le_padded(payload: &[u8]) -> Vec<u8> {
     let total = 4 + payload.len();

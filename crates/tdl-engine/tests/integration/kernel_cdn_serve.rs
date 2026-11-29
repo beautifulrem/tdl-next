@@ -18,9 +18,7 @@ use tdl_storage::{SecretBackendMode, SecretStore, StorageHandle, StorageOptions}
 use tdl_testkit::MockTelegramCluster;
 use tempfile::tempdir;
 
-mod common;
-
-use common::setup_engine;
+use crate::common::setup_engine;
 
 #[tokio::test]
 async fn unknown_size_cdn_download_with_partial_hashes_and_unaligned_length() {

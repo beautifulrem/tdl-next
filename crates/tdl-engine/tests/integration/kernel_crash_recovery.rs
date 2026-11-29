@@ -3,16 +3,16 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use sha2::{Digest as _, Sha256};
-use tdl_core::{AppConfig, MediaDescriptor, Namespace, OriginRef, TransferId, TransferState};
-use tdl_engine::{EngineConfig, EngineError, EngineEvent, EngineHandle, KernelDownloadRequest};
+use tdl_core::{AppConfig, Namespace, TransferId, TransferState};
+use tdl_engine::{EngineConfig, EngineError, EngineEvent, EngineHandle};
 use tdl_protocol::{BackendConfig, FileLocation, GrammersBackend, MtprotoBackend};
 use tdl_storage::{SecretBackendMode, SecretStore, StorageHandle, StorageOptions};
 use tdl_testkit::MockTelegramCluster;
 use tempfile::tempdir;
 
-mod common;
-
-use common::setup_engine;
+use crate::common::{
+    download_request_for_file, open_engine_in_dir, setup_engine, spawn_cancel_after_bytes,
+};
 
 #[tokio::test]
 async fn disk_full_and_finalize_rename_failure_preserve_part_and_surface_error() {
@@ -86,27 +86,15 @@ async fn disk_full_and_finalize_rename_failure_preserve_part_and_surface_error()
 
     let err = engine
         .run_download(
-            KernelDownloadRequest {
-                task_id: Some(task_id),
-                namespace: Namespace::default(),
-                media: MediaDescriptor {
-                    file_name: Some("blocked_target.bin".into()),
-                    mime_type: Some("application/octet-stream".into()),
-                    size: Some(payload.len() as u64),
-                    location: loc,
-                    origin: OriginRef::Unknown,
-                    message_date: None,
-                    grouped_id: None,
-                    caption: None,
-                },
-                base_dir: out_dir.clone(),
-                relative_path: PathBuf::from("blocked_target.bin"),
-                create_base_dir: false,
-                overwrite: true,
-                restart: false,
-                pause_on_cancel: true,
-                takeout: None,
-            },
+            download_request_for_file(
+                Some(task_id),
+                out_dir.clone(),
+                "blocked_target.bin",
+                payload.len() as u64,
+                loc,
+                true,
+                true,
+            ),
             engine.cancel_token(),
         )
         .await
@@ -196,42 +184,18 @@ async fn cancellation_cleans_staging_and_releases_pool_slots() {
     // 1. Download cancel with pause_on_cancel = false transitions to Canceled and releases pool slots.
     let tid = TransferId::new();
     let cancel = engine.cancel_token();
-    let c_trig = cancel.clone();
-    let mut rx = engine.subscribe();
-    tokio::spawn(async move {
-        while let Ok(ev) = rx.recv().await {
-            if let EngineEvent::TransferProgress(snap) = ev
-                && snap.task_id == tid
-                && snap.bytes_done >= 524_288
-            {
-                c_trig.cancel();
-                break;
-            }
-        }
-    });
+    spawn_cancel_after_bytes(&engine, tid, 524_288, cancel.clone());
     let err = engine
         .run_download(
-            KernelDownloadRequest {
-                task_id: Some(tid),
-                namespace: Namespace::default(),
-                media: MediaDescriptor {
-                    file_name: Some("cancel_me.bin".into()),
-                    mime_type: None,
-                    size: Some(payload.len() as u64),
-                    location: loc,
-                    origin: OriginRef::Unknown,
-                    message_date: None,
-                    grouped_id: None,
-                    caption: None,
-                },
-                base_dir: out_dir,
-                relative_path: PathBuf::from("cancel_me.bin"),
-                create_base_dir: false,
-                overwrite: true,
-                restart: false,
-                pause_on_cancel: false,
-                takeout: None,
-            },
+            download_request_for_file(
+                Some(tid),
+                out_dir,
+                "cancel_me.bin",
+                payload.len() as u64,
+                loc,
+                true,
+                false,
+            ),
             cancel,
         )
         .await
@@ -370,7 +334,11 @@ async fn real_sigkill_mid_transfer_reconciles_wal_and_resumes_cleanly() {
     let task_id = TransferId::new();
     let exe = std::env::current_exe().expect("current_exe");
     let mut child = Command::new(exe)
-        .args(["--exact", "sigkill_child_download_worker", "--nocapture"])
+        .args([
+            "--exact",
+            "kernel_crash_recovery::sigkill_child_download_worker",
+            "--nocapture",
+        ])
         .env("TDLN_SIGKILL_CHILD", "1")
         .env("TDLN_SIGKILL_DATA_DIR", &data_dir)
         .env("TDLN_SIGKILL_OUT_DIR", &out_dir)
@@ -412,30 +380,7 @@ async fn real_sigkill_mid_transfer_reconciles_wal_and_resumes_cleanly() {
 
     // Reopen SQLite WAL + reconcile + resume to completion.
     cluster.faults.update(|f| f.chunk_delay = None).await;
-    let storage = StorageHandle::open(StorageOptions::in_data_dir(&data_dir))
-        .await
-        .expect("reopen storage after SIGKILL");
-    let secrets =
-        SecretStore::open(&data_dir, SecretBackendMode::EncryptedFileOnly).expect("open secrets");
-    let backend = Arc::new(
-        GrammersBackend::connect(cluster.build_client_session(), BackendConfig::default())
-            .await
-            .expect("connect"),
-    );
-    let cfg = EngineConfig::from_app_config(AppConfig {
-        data_dir: data_dir.clone(),
-        ..AppConfig::default()
-    })
-    .expect("cfg");
-    let engine = EngineHandle::open(
-        cfg,
-        storage,
-        secrets,
-        Arc::clone(&backend) as Arc<dyn MtprotoBackend>,
-        Arc::clone(&backend) as Arc<dyn tdl_protocol::MediaPool>,
-    )
-    .await
-    .expect("reopen engine");
+    let (engine, backend) = open_engine_in_dir(&cluster, &data_dir, AppConfig::default()).await;
 
     let report = engine.reconcile_on_startup().await.expect("reconcile");
     assert!(
@@ -449,27 +394,15 @@ async fn real_sigkill_mid_transfer_reconciles_wal_and_resumes_cleanly() {
 
     let res = engine
         .run_download(
-            KernelDownloadRequest {
-                task_id: Some(task_id),
-                namespace: Namespace::default(),
-                media: MediaDescriptor {
-                    file_name: Some("sigkill_resume.bin".into()),
-                    mime_type: Some("application/octet-stream".into()),
-                    size: Some(payload.len() as u64),
-                    location: loc,
-                    origin: OriginRef::Unknown,
-                    message_date: None,
-                    grouped_id: None,
-                    caption: None,
-                },
-                base_dir: out_dir,
-                relative_path: PathBuf::from("sigkill_resume.bin"),
-                create_base_dir: false,
-                overwrite: true,
-                restart: false,
-                pause_on_cancel: true,
-                takeout: None,
-            },
+            download_request_for_file(
+                Some(task_id),
+                out_dir,
+                "sigkill_resume.bin",
+                payload.len() as u64,
+                loc,
+                true,
+                true,
+            ),
             engine.cancel_token(),
         )
         .await
@@ -559,27 +492,15 @@ async fn sigkill_child_download_worker() {
 
     let _ = engine
         .run_download(
-            KernelDownloadRequest {
-                task_id: Some(task_id),
-                namespace: Namespace::default(),
-                media: MediaDescriptor {
-                    file_name: Some("sigkill_resume.bin".into()),
-                    mime_type: Some("application/octet-stream".into()),
-                    size: Some(total_len),
-                    location: loc,
-                    origin: OriginRef::Unknown,
-                    message_date: None,
-                    grouped_id: None,
-                    caption: None,
-                },
-                base_dir: out_dir,
-                relative_path: PathBuf::from("sigkill_resume.bin"),
-                create_base_dir: false,
-                overwrite: true,
-                restart: false,
-                pause_on_cancel: true,
-                takeout: None,
-            },
+            download_request_for_file(
+                Some(task_id),
+                out_dir,
+                "sigkill_resume.bin",
+                total_len,
+                loc,
+                true,
+                true,
+            ),
             engine.cancel_token(),
         )
         .await;
@@ -592,30 +513,7 @@ async fn reconcile_on_startup_skips_active_tasks_while_transfer_lock_held() {
     let data_dir = tmp.path().join("data");
     std::fs::create_dir_all(&data_dir).expect("mkdir");
 
-    let storage = StorageHandle::open(StorageOptions::in_data_dir(&data_dir))
-        .await
-        .expect("open storage");
-    let secrets =
-        SecretStore::open(&data_dir, SecretBackendMode::EncryptedFileOnly).expect("secrets");
-    let backend = Arc::new(
-        GrammersBackend::connect(cluster.build_client_session(), BackendConfig::default())
-            .await
-            .expect("connect"),
-    );
-    let cfg = EngineConfig::from_app_config(AppConfig {
-        data_dir: data_dir.clone(),
-        ..AppConfig::default()
-    })
-    .expect("cfg");
-    let engine = EngineHandle::open(
-        cfg,
-        storage,
-        secrets,
-        Arc::clone(&backend) as Arc<dyn MtprotoBackend>,
-        Arc::clone(&backend) as Arc<dyn tdl_protocol::MediaPool>,
-    )
-    .await
-    .expect("open engine");
+    let (engine, backend) = open_engine_in_dir(&cluster, &data_dir, AppConfig::default()).await;
 
     let mut task = tdl_core::TransferTask::new(
         Namespace::default(),

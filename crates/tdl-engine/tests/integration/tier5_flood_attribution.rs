@@ -13,9 +13,7 @@ use tdl_storage::{SecretBackendMode, SecretStore, StorageHandle, StorageOptions}
 use tempfile::tempdir;
 use tokio::sync::{Mutex as TokioMutex, Notify};
 
-mod tier5_support;
-
-use tier5_support::{AdversarialMock, MutexFloodMode, open_mock_engine};
+use crate::tier5_support::{AdversarialMock, MutexFloodMode, open_mock_engine};
 
 #[tokio::test]
 async fn g02_scheduler_cdn_flood_wait_attributes_cooldown_and_aimd_to_redirect_dc() {

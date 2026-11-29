@@ -8,9 +8,7 @@ use tdl_engine::{CancelToken, EngineEvent, KernelDownloadRequest};
 use tdl_testkit::MockTelegramCluster;
 use tokio::task::JoinSet;
 
-mod common;
-
-use common::setup_engine;
+use crate::common::setup_engine;
 
 #[tokio::test]
 async fn bounded_concurrency_pool_limits_and_app_config_hints() {

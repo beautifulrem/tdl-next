@@ -1,8 +1,6 @@
-mod common;
-
 use std::time::Duration;
 
-use common::{minimal_png_bytes, setup_engine};
+use crate::common::{minimal_png_bytes, setup_engine};
 use sha2::{Digest as _, Sha256};
 use tdl_core::AppConfig;
 use tdl_engine::{

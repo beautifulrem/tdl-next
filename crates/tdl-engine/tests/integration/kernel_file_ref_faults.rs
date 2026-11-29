@@ -10,9 +10,7 @@ use tdl_engine::{EngineEvent, KernelDownloadRequest};
 use tdl_protocol::FileLocation;
 use tdl_testkit::{MockChannelSpec, MockMessageSpec, MockTelegramCluster, MockUserSpec};
 
-mod common;
-
-use common::setup_engine;
+use crate::common::setup_engine;
 
 #[tokio::test]
 async fn single_flight_file_reference_refresh_for_message_user_and_chat_photos() {

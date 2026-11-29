@@ -14,9 +14,7 @@ use tempfile::tempdir;
 use zip::CompressionMethod;
 use zip::write::{SimpleFileOptions, ZipWriter};
 
-mod common;
-
-use common::setup_engine_with_session;
+use crate::common::setup_engine_with_session;
 
 #[tokio::test]
 async fn update_check_falls_back_to_newest_prerelease_when_latest_404s() {

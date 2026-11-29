@@ -3,20 +3,17 @@ use std::sync::Arc;
 use std::time::{Duration, UNIX_EPOCH};
 
 use sha2::{Digest as _, Sha256};
-use tdl_core::{AppConfig, MediaDescriptor, Namespace, OriginRef, TransferId, TransferState};
-use tdl_engine::{
-    DiskIoConfig, EngineConfig, EngineError, EngineEvent, EngineHandle, KernelDownloadRequest,
-    KernelUploadRequest,
-};
-use tdl_protocol::{BackendConfig, GrammersBackend, MtprotoBackend};
-use tdl_storage::{SecretBackendMode, SecretStore, StorageHandle, StorageOptions};
+use tdl_core::{AppConfig, Namespace, TransferId, TransferState};
+use tdl_engine::{DiskIoConfig, EngineConfig, EngineError, KernelUploadRequest};
+use tdl_storage::{StorageHandle, StorageOptions};
 use tdl_testkit::MockTelegramCluster;
 use tempfile::tempdir;
 use tokio::task::JoinSet;
 
-mod common;
-
-use common::setup_engine;
+use crate::common::{
+    download_request_for_file, open_engine_in_dir, open_engine_with_config_in_dir, setup_engine,
+    spawn_cancel_after_bytes,
+};
 
 #[tokio::test]
 async fn crash_resume_part_header_crc32_mismatch_and_mtime() {
@@ -34,73 +31,33 @@ async fn crash_resume_part_header_crc32_mismatch_and_mtime() {
     std::fs::create_dir_all(&out_dir).expect("mkdir");
 
     let task_id = TransferId::new();
-    let media = MediaDescriptor {
-        file_name: Some("resume.bin".into()),
-        mime_type: Some("application/octet-stream".into()),
-        size: Some(payload.len() as u64),
-        location: loc.clone(),
-        origin: OriginRef::Unknown,
-        message_date: None,
-        grouped_id: None,
-        caption: None,
-    };
 
     // Phase 1: Start download with threads=1 and cancel mid-transfer after >=1 chunk finishes.
     {
-        let storage = StorageHandle::open(StorageOptions::in_data_dir(&data_dir))
-            .await
-            .expect("open storage");
-        let secrets =
-            SecretStore::open(&data_dir, SecretBackendMode::EncryptedFileOnly).expect("secrets");
-        let backend = Arc::new(
-            GrammersBackend::connect(cluster.build_client_session(), BackendConfig::default())
-                .await
-                .expect("connect"),
-        );
-        let cfg = EngineConfig::from_app_config(AppConfig {
-            data_dir: data_dir.clone(),
-            threads: 1,
-            ..AppConfig::default()
-        })
-        .expect("cfg");
-        let engine = EngineHandle::open(
-            cfg,
-            storage,
-            secrets,
-            Arc::clone(&backend) as Arc<dyn MtprotoBackend>,
-            Arc::clone(&backend) as Arc<dyn tdl_protocol::MediaPool>,
+        let (engine, backend) = open_engine_in_dir(
+            &cluster,
+            &data_dir,
+            AppConfig {
+                threads: 1,
+                ..AppConfig::default()
+            },
         )
-        .await
-        .expect("open");
+        .await;
 
-        let mut rx = engine.subscribe();
         let cancel = engine.cancel_token();
-        let c_wait = cancel.clone();
-        tokio::spawn(async move {
-            while let Ok(ev) = rx.recv().await {
-                if let EngineEvent::TransferProgress(snap) = ev
-                    && snap.bytes_done >= 524_288
-                {
-                    c_wait.cancel();
-                    break;
-                }
-            }
-        });
+        spawn_cancel_after_bytes(&engine, task_id, 524_288, cancel.clone());
 
         let err = engine
             .run_download(
-                KernelDownloadRequest {
-                    task_id: Some(task_id),
-                    namespace: Namespace::default(),
-                    media: media.clone(),
-                    base_dir: out_dir.clone(),
-                    relative_path: PathBuf::from("resume.bin"),
-                    create_base_dir: false,
-                    overwrite: true,
-                    restart: false,
-                    pause_on_cancel: true,
-                    takeout: None,
-                },
+                download_request_for_file(
+                    Some(task_id),
+                    out_dir.clone(),
+                    "resume.bin",
+                    payload.len() as u64,
+                    loc.clone(),
+                    true,
+                    true,
+                ),
                 cancel,
             )
             .await
@@ -113,30 +70,7 @@ async fn crash_resume_part_header_crc32_mismatch_and_mtime() {
     // Phase 2: Reopen storage & reconcile -> verify preserved_for_resume and finish download!
     cluster.faults.update(|f| f.chunk_delay = None).await;
     {
-        let storage = StorageHandle::open(StorageOptions::in_data_dir(&data_dir))
-            .await
-            .expect("reopen storage");
-        let secrets =
-            SecretStore::open(&data_dir, SecretBackendMode::EncryptedFileOnly).expect("secrets");
-        let backend = Arc::new(
-            GrammersBackend::connect(cluster.build_client_session(), BackendConfig::default())
-                .await
-                .expect("connect"),
-        );
-        let cfg = EngineConfig::from_app_config(AppConfig {
-            data_dir: data_dir.clone(),
-            ..AppConfig::default()
-        })
-        .expect("cfg");
-        let engine = EngineHandle::open(
-            cfg,
-            storage,
-            secrets,
-            Arc::clone(&backend) as Arc<dyn MtprotoBackend>,
-            Arc::clone(&backend) as Arc<dyn tdl_protocol::MediaPool>,
-        )
-        .await
-        .expect("reopen");
+        let (engine, backend) = open_engine_in_dir(&cluster, &data_dir, AppConfig::default()).await;
 
         let report = engine.reconcile_on_startup().await.expect("reconcile");
         assert!(
@@ -146,18 +80,15 @@ async fn crash_resume_part_header_crc32_mismatch_and_mtime() {
 
         let res = engine
             .run_download(
-                KernelDownloadRequest {
-                    task_id: Some(task_id),
-                    namespace: Namespace::default(),
-                    media: media.clone(),
-                    base_dir: out_dir.clone(),
-                    relative_path: PathBuf::from("resume.bin"),
-                    create_base_dir: false,
-                    overwrite: true,
-                    restart: false,
-                    pause_on_cancel: true,
-                    takeout: None,
-                },
+                download_request_for_file(
+                    Some(task_id),
+                    out_dir.clone(),
+                    "resume.bin",
+                    payload.len() as u64,
+                    loc,
+                    true,
+                    true,
+                ),
                 engine.cancel_token(),
             )
             .await
@@ -233,27 +164,7 @@ async fn disk_error_not_swallowed_and_upload_small_and_big() {
     let loc = cluster.seed_file(6100, vec![1u8; 4096]).await;
     let err = engine
         .run_download(
-            KernelDownloadRequest {
-                task_id: None,
-                namespace: Namespace::default(),
-                media: MediaDescriptor {
-                    file_name: Some("exists.bin".into()),
-                    mime_type: None,
-                    size: Some(4096),
-                    location: loc,
-                    origin: OriginRef::Unknown,
-                    message_date: None,
-                    grouped_id: None,
-                    caption: None,
-                },
-                base_dir: out_dir,
-                relative_path: PathBuf::from("exists.bin"),
-                create_base_dir: false,
-                overwrite: false,
-                restart: false,
-                pause_on_cancel: true,
-                takeout: None,
-            },
+            download_request_for_file(None, out_dir, "exists.bin", 4096, loc, false, true),
             engine.cancel_token(),
         )
         .await
@@ -386,17 +297,6 @@ async fn bounded_disk_writer_backpressure_and_upload_fault_resume() {
 
     let tmp = tempdir().expect("tempdir");
     let data_dir = tmp.path().join("state");
-    let storage = StorageHandle::open(StorageOptions::in_data_dir(&data_dir))
-        .await
-        .expect("open");
-    let secrets =
-        SecretStore::open(&data_dir, SecretBackendMode::EncryptedFileOnly).expect("secrets");
-    let backend = Arc::new(
-        GrammersBackend::connect(cluster.build_client_session(), BackendConfig::default())
-            .await
-            .expect("connect"),
-    );
-
     let cfg = EngineConfig {
         app: AppConfig {
             data_dir: data_dir.clone(),
@@ -411,43 +311,22 @@ async fn bounded_disk_writer_backpressure_and_upload_fault_resume() {
         max_chunk_retries: 0,
         ..EngineConfig::default()
     };
-    let engine = EngineHandle::open(
-        cfg,
-        storage,
-        secrets,
-        Arc::clone(&backend) as Arc<dyn MtprotoBackend>,
-        Arc::clone(&backend) as Arc<dyn tdl_protocol::MediaPool>,
-    )
-    .await
-    .expect("engine");
+    let (engine, backend) = open_engine_with_config_in_dir(&cluster, &data_dir, cfg).await;
 
     // 1. Real BoundedDiskWriter slow-disk / bounded-queue backpressure download (8 workers, queue=2, cap=512 KiB)
     let out_dir = tmp.path().join("bounded_dl");
+    let mut bounded_req = download_request_for_file(
+        None,
+        out_dir,
+        "bounded_4m.bin",
+        payload.len() as u64,
+        loc,
+        true,
+        true,
+    );
+    bounded_req.create_base_dir = true;
     let dl_res = engine
-        .run_download(
-            KernelDownloadRequest {
-                task_id: None,
-                namespace: Namespace::default(),
-                media: MediaDescriptor {
-                    file_name: Some("bounded_4m.bin".into()),
-                    mime_type: None,
-                    size: Some(payload.len() as u64),
-                    location: loc,
-                    origin: OriginRef::Unknown,
-                    message_date: None,
-                    grouped_id: None,
-                    caption: None,
-                },
-                base_dir: out_dir,
-                relative_path: PathBuf::from("bounded_4m.bin"),
-                create_base_dir: true,
-                overwrite: true,
-                restart: false,
-                pause_on_cancel: true,
-                takeout: None,
-            },
-            engine.cancel_token(),
-        )
+        .run_download(bounded_req, engine.cancel_token())
         .await
         .expect("bounded backpressure download");
     assert_eq!(
@@ -509,16 +388,6 @@ async fn bounded_disk_writer_backpressure_and_upload_fault_resume() {
         .update(|f| f.drop_tcp_after_save_part_requests = Some(2))
         .await;
     {
-        let storage = StorageHandle::open(StorageOptions::in_data_dir(&data_dir))
-            .await
-            .expect("open");
-        let secrets =
-            SecretStore::open(&data_dir, SecretBackendMode::EncryptedFileOnly).expect("secrets");
-        let backend1 = Arc::new(
-            GrammersBackend::connect(cluster.build_client_session(), BackendConfig::default())
-                .await
-                .expect("connect"),
-        );
         let cfg1 = EngineConfig {
             app: AppConfig {
                 data_dir: data_dir.clone(),
@@ -528,15 +397,7 @@ async fn bounded_disk_writer_backpressure_and_upload_fault_resume() {
             max_chunk_retries: 0,
             ..EngineConfig::default()
         };
-        let eng1 = EngineHandle::open(
-            cfg1,
-            storage,
-            secrets,
-            Arc::clone(&backend1) as Arc<dyn MtprotoBackend>,
-            Arc::clone(&backend1) as Arc<dyn tdl_protocol::MediaPool>,
-        )
-        .await
-        .expect("open");
+        let (eng1, backend1) = open_engine_with_config_in_dir(&cluster, &data_dir, cfg1).await;
         let err = eng1
             .run_upload(
                 KernelUploadRequest {
@@ -575,30 +436,7 @@ async fn bounded_disk_writer_backpressure_and_upload_fault_resume() {
         .filter(|r| r.constructor_id == 0xb304_a621)
         .count();
     {
-        let storage = StorageHandle::open(StorageOptions::in_data_dir(&data_dir))
-            .await
-            .expect("open");
-        let secrets =
-            SecretStore::open(&data_dir, SecretBackendMode::EncryptedFileOnly).expect("secrets");
-        let backend2 = Arc::new(
-            GrammersBackend::connect(cluster.build_client_session(), BackendConfig::default())
-                .await
-                .expect("connect"),
-        );
-        let cfg2 = EngineConfig::from_app_config(AppConfig {
-            data_dir: data_dir.clone(),
-            ..AppConfig::default()
-        })
-        .expect("cfg2");
-        let eng2 = EngineHandle::open(
-            cfg2,
-            storage,
-            secrets,
-            Arc::clone(&backend2) as Arc<dyn MtprotoBackend>,
-            Arc::clone(&backend2) as Arc<dyn tdl_protocol::MediaPool>,
-        )
-        .await
-        .expect("open");
+        let (eng2, backend2) = open_engine_in_dir(&cluster, &data_dir, AppConfig::default()).await;
         let up_res = eng2
             .run_upload(
                 KernelUploadRequest {

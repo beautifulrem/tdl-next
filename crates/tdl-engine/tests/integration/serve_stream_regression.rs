@@ -1,9 +1,7 @@
-mod common;
-
 use std::sync::Arc;
 use std::time::Duration;
 
-use common::setup_engine;
+use crate::common::setup_engine;
 use sha2::{Digest as _, Sha256};
 use tdl_core::{AppConfig, MediaDescriptor, OriginRef, PeerIdKind, PeerRefData};
 use tdl_engine::{EngineError, ServeMediaEntry};

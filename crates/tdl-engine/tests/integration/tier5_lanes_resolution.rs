@@ -16,9 +16,7 @@ use tdl_testkit::{MockChannelSpec, MockMessageSpec, MockTelegramCluster};
 use tempfile::tempdir;
 use tokio::sync::Mutex as TokioMutex;
 
-mod tier5_support;
-
-use tier5_support::{AdversarialMock, open_mock_engine};
+use crate::tier5_support::{AdversarialMock, open_mock_engine};
 
 #[tokio::test]
 async fn g07_acquire_lane_dc_flood_wait_recovers_in_download_upload_and_serve() {

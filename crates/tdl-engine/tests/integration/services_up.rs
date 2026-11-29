@@ -1,6 +1,4 @@
-mod common;
-
-use common::{minimal_jpeg_bytes, minimal_png_bytes, setup_engine, synthetic_mp4_bytes};
+use crate::common::{minimal_jpeg_bytes, minimal_png_bytes, setup_engine, synthetic_mp4_bytes};
 use tdl_core::AppConfig;
 use tdl_engine::{
     ChatExportOptions, ChatExportType, EngineError, EngineEvent, ForwardMode, ForwardOptions,

@@ -1,33 +1,32 @@
-#![allow(dead_code)]
-
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
-use tdl_core::AppConfig;
-use tdl_engine::{EngineConfig, EngineHandle};
-use tdl_protocol::{BackendConfig, GrammersBackend, MediaPool, MtprotoBackend, TdlSession};
+use tdl_core::{AppConfig, MediaDescriptor, Namespace, OriginRef, TransferId};
+use tdl_engine::{CancelToken, EngineConfig, EngineEvent, EngineHandle, KernelDownloadRequest};
+use tdl_protocol::{
+    BackendConfig, FileLocation, GrammersBackend, MediaPool, MtprotoBackend, TdlSession,
+};
 use tdl_storage::{SecretBackendMode, SecretStore, StorageHandle, StorageOptions};
 use tdl_testkit::MockTelegramCluster;
 use tempfile::tempdir;
 
-pub async fn setup_engine(
+pub async fn open_engine_with_config_in_dir(
     cluster: &MockTelegramCluster,
-    mut app: AppConfig,
-) -> (tempfile::TempDir, EngineHandle, Arc<GrammersBackend>) {
-    let tmp = tempdir().expect("tempdir");
-    let data_dir = tmp.path().join("state");
-    app.data_dir = data_dir.clone();
-    let storage = StorageHandle::open(StorageOptions::in_data_dir(&data_dir))
+    data_dir: &Path,
+    cfg: EngineConfig,
+) -> (EngineHandle, Arc<GrammersBackend>) {
+    let storage = StorageHandle::open(StorageOptions::in_data_dir(data_dir))
         .await
         .expect("open storage");
     let secrets =
-        SecretStore::open(&data_dir, SecretBackendMode::EncryptedFileOnly).expect("open secrets");
+        SecretStore::open(data_dir, SecretBackendMode::EncryptedFileOnly).expect("open secrets");
 
     let backend = Arc::new(
         GrammersBackend::connect(
             cluster.build_client_session(),
             BackendConfig {
-                max_lanes_per_dc: app.pool_size,
+                max_lanes_per_dc: cfg.app.pool_size,
                 ..BackendConfig::default()
             },
         )
@@ -35,8 +34,6 @@ pub async fn setup_engine(
         .expect("connect backend"),
     );
 
-    let mut cfg = EngineConfig::from_app_config(app).expect("engine config");
-    cfg.disk.progress_emit_interval = Duration::ZERO;
     let engine = EngineHandle::open(
         cfg,
         storage,
@@ -47,7 +44,80 @@ pub async fn setup_engine(
     .await
     .expect("open engine");
 
+    (engine, backend)
+}
+
+pub async fn open_engine_in_dir(
+    cluster: &MockTelegramCluster,
+    data_dir: &Path,
+    mut app: AppConfig,
+) -> (EngineHandle, Arc<GrammersBackend>) {
+    app.data_dir = data_dir.to_path_buf();
+    let mut cfg = EngineConfig::from_app_config(app).expect("engine config");
+    cfg.disk.progress_emit_interval = Duration::ZERO;
+    open_engine_with_config_in_dir(cluster, data_dir, cfg).await
+}
+
+pub async fn setup_engine(
+    cluster: &MockTelegramCluster,
+    app: AppConfig,
+) -> (tempfile::TempDir, EngineHandle, Arc<GrammersBackend>) {
+    let tmp = tempdir().expect("tempdir");
+    let data_dir = tmp.path().join("state");
+    let (engine, backend) = open_engine_in_dir(cluster, &data_dir, app).await;
     (tmp, engine, backend)
+}
+
+pub fn download_request_for_file(
+    task_id: Option<TransferId>,
+    base_dir: PathBuf,
+    file_name: &str,
+    size: u64,
+    location: FileLocation,
+    overwrite: bool,
+    pause_on_cancel: bool,
+) -> KernelDownloadRequest {
+    KernelDownloadRequest {
+        task_id,
+        namespace: Namespace::default(),
+        media: MediaDescriptor {
+            file_name: Some(file_name.to_string()),
+            mime_type: Some("application/octet-stream".to_string()),
+            size: Some(size),
+            location,
+            origin: OriginRef::Unknown,
+            message_date: None,
+            grouped_id: None,
+            caption: None,
+        },
+        base_dir,
+        relative_path: PathBuf::from(file_name),
+        create_base_dir: false,
+        overwrite,
+        restart: false,
+        pause_on_cancel,
+        takeout: None,
+    }
+}
+
+pub fn spawn_cancel_after_bytes(
+    engine: &EngineHandle,
+    task_id: TransferId,
+    min_bytes: u64,
+    cancel: CancelToken,
+) {
+    let mut rx = engine.subscribe();
+    tokio::spawn(async move {
+        while let Ok(ev) = rx.recv().await {
+            if let EngineEvent::TransferProgress(snap) = ev
+                && snap.task_id == task_id
+                && snap.bytes_done >= min_bytes
+            {
+                cancel.cancel();
+                break;
+            }
+        }
+    });
 }
 
 pub async fn setup_engine_with_session(
