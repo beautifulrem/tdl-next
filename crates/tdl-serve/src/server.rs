@@ -169,7 +169,16 @@ async fn start_serve_internal(
     config: ServeConfig,
 ) -> Result<ServeHandle, ServeError> {
     config.validate()?;
-    let token = resolve_serve_token(engine.secrets(), &config.namespace, &config.auth_mode)?;
+    let secrets = engine.secrets().clone();
+    let ns = config.namespace.clone();
+    let auth_mode = config.auth_mode.clone();
+    let token = tokio::task::spawn_blocking(move || resolve_serve_token(&secrets, &ns, &auth_mode))
+        .await
+        .map_err(|e| {
+            ServeError::from(std::io::Error::other(format!(
+                "serve token task panicked: {e}"
+            )))
+        })??;
 
     let listener = TcpListener::bind(config.bind_addr)
         .await

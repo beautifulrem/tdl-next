@@ -104,12 +104,36 @@ pub(crate) async fn doctor_diagnostics(
     engine: &EngineHandle,
     ntp_probe: Option<&str>,
 ) -> Result<DoctorReport, EngineError> {
-    let app = &engine.config().app;
+    let ca_path = engine.config().app.custom_ca_pem_path.clone();
+    let db_path_probe = engine.storage().db_path().to_path_buf();
+    let secrets_handle = engine.secrets().clone();
+    let (custom_ca_readable, (db_strict_perms_ok, db_perm_error), secrets) =
+        tokio::task::spawn_blocking(move || {
+            let ca_ok = ca_path.as_ref().map(|p| std::fs::read(p).is_ok());
+            let db_perms = match verify_strict_existing_file(&db_path_probe) {
+                Ok(()) => (true, None),
+                Err(e) => (false, Some(e.to_string())),
+            };
+            let secret_status = secrets_handle.status();
+            let stored_accounts_count = secrets_handle
+                .list_account_namespaces()
+                .map(|v| v.len())
+                .unwrap_or(0);
+            let secret_diag = SecretDiagnostics {
+                active_backend: match secret_status.active_backend {
+                    SecretBackendKind::OsKeyring => "os_keyring".to_string(),
+                    SecretBackendKind::EncryptedFile => "encrypted_file".to_string(),
+                },
+                keyring_probe_ok: secret_status.keyring_probe_ok,
+                fallback_reason: secret_status.reason.clone(),
+                stored_accounts_count,
+            };
+            (ca_ok, db_perms, secret_diag)
+        })
+        .await
+        .map_err(|e| EngineError::Io(format!("doctor blocking probe panicked: {e}")))?;
 
-    let custom_ca_readable = app
-        .custom_ca_pem_path
-        .as_ref()
-        .map(|p| std::fs::read(p).is_ok());
+    let app = &engine.config().app;
 
     let proxy = match &app.proxy {
         ProxyConfig::Direct => RedactedProxyReport {
@@ -191,10 +215,6 @@ pub(crate) async fn doctor_diagnostics(
     };
 
     let db_path = engine.storage().db_path().to_path_buf();
-    let (db_strict_perms_ok, db_perm_error) = match verify_strict_existing_file(&db_path) {
-        Ok(()) => (true, None),
-        Err(e) => (false, Some(e.to_string())),
-    };
     let integrity_check = engine.storage().integrity_check().await?;
     let journal_mode = engine.storage().journal_mode().await?;
     let schema_version = engine.storage().schema_version().await?;
@@ -212,22 +232,6 @@ pub(crate) async fn doctor_diagnostics(
         total_writes: storage_metrics.total_writes,
         wal_checkpoint_count: storage_metrics.wal_checkpoint_count,
         namespaces_count,
-    };
-
-    let secret_status = engine.secrets().status();
-    let stored_accounts_count = engine
-        .secrets()
-        .list_account_namespaces()
-        .map(|v| v.len())
-        .unwrap_or(0);
-    let secrets = SecretDiagnostics {
-        active_backend: match secret_status.active_backend {
-            SecretBackendKind::OsKeyring => "os_keyring".to_string(),
-            SecretBackendKind::EncryptedFile => "encrypted_file".to_string(),
-        },
-        keyring_probe_ok: secret_status.keyring_probe_ok,
-        fallback_reason: secret_status.reason.clone(),
-        stored_accounts_count,
     };
 
     let pool = engine.pool_metrics().await;

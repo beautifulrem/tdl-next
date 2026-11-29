@@ -74,13 +74,15 @@ impl StorageHandle {
         let now_ms = current_unix_ms();
         let db_path = options.db_path.clone();
         let db_path_open = db_path.clone();
+        let read_pool_size = options.read_pool_size;
 
-        let writer_conn =
-            tokio::task::spawn_blocking(move || open_writer_connection(&db_path_open, now_ms))
-                .await
-                .map_err(|e| StorageError::Sqlite(format!("open writer task panicked: {e}")))??;
-
-        let read_pool = WalReadPool::new(db_path.clone(), options.read_pool_size)?;
+        let (writer_conn, read_pool) = tokio::task::spawn_blocking(move || {
+            let writer = open_writer_connection(&db_path_open, now_ms)?;
+            let pool = WalReadPool::new(db_path_open, read_pool_size)?;
+            Ok::<_, StorageError>((writer, pool))
+        })
+        .await
+        .map_err(|e| StorageError::Sqlite(format!("open storage task panicked: {e}")))??;
         let overlay: OverlayMap = Arc::new(RwLock::new(HashMap::new()));
         let flush_seq = Arc::new(AtomicU64::new(0));
         let metrics = Arc::new(AtomicMetrics::default());

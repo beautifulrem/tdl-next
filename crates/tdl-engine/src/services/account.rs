@@ -37,11 +37,13 @@ pub(crate) async fn list_accounts(
     engine: &EngineHandle,
 ) -> Result<Vec<AccountSummary>, EngineError> {
     let records = engine.storage().list_namespaces().await?;
-    let secret_namespaces: HashSet<Namespace> = engine
-        .secrets()
-        .list_account_namespaces()?
-        .into_iter()
-        .collect();
+    let secrets = engine.secrets().clone();
+    let secret_namespaces: HashSet<Namespace> =
+        tokio::task::spawn_blocking(move || secrets.list_account_namespaces())
+            .await
+            .map_err(|e| EngineError::Io(format!("secret store task panicked: {e}")))??
+            .into_iter()
+            .collect();
 
     let mut out = Vec::new();
     for rec in records {
@@ -120,7 +122,11 @@ pub(crate) async fn logout(
         .unwrap_or_else(|| engine.config().app.namespace.clone());
 
     let in_sqlite = engine.storage().get_namespace(&target_ns).await?.is_some();
-    let in_secrets = engine.secrets().load_account(&target_ns).is_ok();
+    let secrets = engine.secrets().clone();
+    let ns_probe = target_ns.clone();
+    let in_secrets = tokio::task::spawn_blocking(move || secrets.load_account(&ns_probe).is_ok())
+        .await
+        .map_err(|e| EngineError::Io(format!("secret store task panicked: {e}")))?;
     if !in_sqlite && !in_secrets {
         return Err(EngineError::NotFound(format!(
             "account namespace '{}' not found",

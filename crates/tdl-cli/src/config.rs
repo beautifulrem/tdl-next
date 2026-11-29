@@ -215,11 +215,21 @@ pub async fn bootstrap_ephemeral_engine_cancellable(
             });
         }
         res = async {
-            let ephemeral = EphemeralStateDir::create()?;
+            let (ephemeral, secrets) = tokio::task::spawn_blocking(|| {
+                let ephemeral = EphemeralStateDir::create()?;
+                let secrets =
+                    SecretStore::open(&ephemeral.path, SecretBackendMode::EncryptedFileOnly)?;
+                Ok::<_, CliError>((ephemeral, secrets))
+            })
+            .await
+            .map_err(|e| {
+                CliError::Engine(EngineError::Io(format!(
+                    "ephemeral state init panicked: {e}"
+                )))
+            })??;
             let mut opts = StorageOptions::in_data_dir(&ephemeral.path);
             opts.read_pool_size = 1;
             let storage = StorageHandle::open(opts).await?;
-            let secrets = SecretStore::open(&ephemeral.path, SecretBackendMode::EncryptedFileOnly)?;
             let mut cfg = EngineConfig::from_app_config(app.clone())?;
             cfg.app.ntp_server = None;
             let backend = Arc::new(
@@ -319,22 +329,22 @@ pub async fn bootstrap_engine_with_reconcile(
     let mut app_for_engine = app;
     let storage =
         StorageHandle::open(StorageOptions::in_data_dir(&app_for_engine.data_dir)).await?;
-    let secrets = {
-        let auto = SecretStore::open_auto(&app_for_engine.data_dir)?;
+    let data_dir_secrets = app_for_engine.data_dir.clone();
+    let secrets = tokio::task::spawn_blocking(move || -> Result<SecretStore, StorageError> {
+        let auto = SecretStore::open_auto(&data_dir_secrets)?;
         if auto.status().active_backend == SecretBackendKind::OsKeyring
             && matches!(
                 auto.list_account_namespaces(),
                 Err(StorageError::SecretStoreUnavailable(_))
             )
         {
-            SecretStore::open(
-                &app_for_engine.data_dir,
-                SecretBackendMode::EncryptedFileOnly,
-            )?
+            SecretStore::open(&data_dir_secrets, SecretBackendMode::EncryptedFileOnly)
         } else {
-            auto
+            Ok(auto)
         }
-    };
+    })
+    .await
+    .map_err(|e| CliError::Engine(EngineError::Io(format!("secret store init panicked: {e}"))))??;
 
     let loaded = storage
         .load_session_rehydrated(&secrets, &app_for_engine.namespace)

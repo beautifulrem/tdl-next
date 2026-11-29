@@ -650,19 +650,25 @@ async fn collect_forward_sources(
                     .push((msg_id, link.single));
             }
             MessageSourceInput::ExportFile(path) => {
-                let p_str = path.display().to_string();
-                let meta = std::fs::symlink_metadata(&path)
-                    .map_err(|e| EngineError::from_io_with_path(&p_str, e))?;
-                if meta.file_type().is_symlink() || !meta.is_file() {
-                    return Err(EngineError::UnsafePath(format!(
-                        "export file '{}' must be a regular non-symlink file",
-                        path.display()
-                    )));
-                }
-                let file =
-                    File::open(&path).map_err(|e| EngineError::from_io_with_path(&p_str, e))?;
-                let (chat_id, ids) =
-                    ExportStreamParser::collect_message_ids(BufReader::new(file), false)?;
+                let (chat_id, ids) = tokio::task::spawn_blocking(move || {
+                    let p_str = path.display().to_string();
+                    let meta = std::fs::symlink_metadata(&path)
+                        .map_err(|e| EngineError::from_io_with_path(&p_str, e))?;
+                    if meta.file_type().is_symlink() || !meta.is_file() {
+                        return Err(EngineError::UnsafePath(format!(
+                            "export file '{}' must be a regular non-symlink file",
+                            path.display()
+                        )));
+                    }
+                    let file =
+                        File::open(&path).map_err(|e| EngineError::from_io_with_path(&p_str, e))?;
+                    Ok(ExportStreamParser::collect_message_ids(
+                        BufReader::new(file),
+                        false,
+                    )?)
+                })
+                .await
+                .map_err(|e| EngineError::Io(format!("export parser task panicked: {e}")))??;
                 if ids.is_empty() {
                     continue;
                 }
