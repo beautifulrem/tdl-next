@@ -1,13 +1,29 @@
 use std::sync::Arc;
+use std::sync::atomic::AtomicI32;
 
 use tdl_core::AppConfig;
-use tdl_tui::{TuiColorMode, TuiConfig, TuiError, TuiExit, TuiView, run_tui_with_engine};
+use tdl_engine::CancelToken;
+use tdl_tui::{
+    TuiColorMode, TuiConfig, TuiError, TuiExit, TuiView, ensure_tty, run_tui_with_backend,
+};
 
 use crate::cli::{TuiArgs, TuiColorArg, TuiViewArg};
-use crate::config::{BootstrapMode, SIGNAL_SHUTDOWN_TIMEOUT, bootstrap_engine_with_reconcile};
+use crate::commands::{interrupted_signal, spawn_cancel_watcher};
+use crate::config::{
+    BootstrapMode, SIGNAL_SHUTDOWN_TIMEOUT, bootstrap_engine_with_reconcile_cancellable,
+};
 use crate::exit_code::{CliError, CliExit, tui_exit_to_cli};
+use crate::output::OutputConfig;
 
-pub async fn run(args: TuiArgs, app: AppConfig) -> Result<CliExit, CliError> {
+pub async fn run(
+    args: TuiArgs,
+    app: AppConfig,
+    output: OutputConfig,
+    sig_num: Arc<AtomicI32>,
+) -> Result<CliExit, CliError> {
+    // Validate interactive TTY upfront before opening SQLite, OS keychain, or MTProto sockets.
+    ensure_tty()?;
+
     let initial_view = match args.view {
         Some(TuiViewArg::Transfers) | None => TuiView::Transfers,
         Some(TuiViewArg::Queue) => TuiView::Queue,
@@ -18,6 +34,7 @@ pub async fn run(args: TuiArgs, app: AppConfig) -> Result<CliExit, CliError> {
     };
 
     let color_mode = match args.color {
+        TuiColorArg::Auto if output.no_color => TuiColorMode::Mono,
         TuiColorArg::Auto => TuiColorMode::Auto,
         TuiColorArg::Mono => TuiColorMode::Mono,
         TuiColorArg::Ansi16 => TuiColorMode::Ansi16,
@@ -25,13 +42,26 @@ pub async fn run(args: TuiArgs, app: AppConfig) -> Result<CliExit, CliError> {
         TuiColorArg::Truecolor => TuiColorMode::TrueColor,
     };
 
-    let boot = bootstrap_engine_with_reconcile(
+    let configured_ntp = app.ntp_server.clone();
+    let boot_cancel = CancelToken::new();
+    let local_sig = spawn_cancel_watcher(boot_cancel.clone(), sig_num);
+    let boot = bootstrap_engine_with_reconcile_cancellable(
         app.clone(),
         BootstrapMode::AllowUnauthenticated,
         true,
         false,
+        &boot_cancel,
+        &local_sig,
     )
     .await?;
+    // Retire the bootstrap signal watcher task so `run_tui`'s own signal handlers own SIGINT/SIGTERM.
+    boot_cancel.cancel();
+
+    if let Some(sig) = interrupted_signal(&local_sig) {
+        let _ = boot.shutdown_bounded(SIGNAL_SHUTDOWN_TIMEOUT).await;
+        return Err(CliError::Signal(sig));
+    }
+
     let tui_cfg = TuiConfig {
         namespace: app.namespace,
         initial_view,
@@ -41,25 +71,43 @@ pub async fn run(args: TuiArgs, app: AppConfig) -> Result<CliExit, CliError> {
     };
 
     let engine_arc = Arc::new(boot.engine);
+    let backend_arc = boot.backend;
     let cancel = engine_arc.cancel_token();
-    let res = run_tui_with_engine(Arc::clone(&engine_arc), tui_cfg, cancel).await;
+    let res = run_tui_with_backend(
+        Arc::clone(&engine_arc),
+        Some(Arc::clone(&backend_arc)),
+        configured_ntp,
+        tui_cfg,
+        cancel,
+    )
+    .await;
 
-    if matches!(res, Ok(TuiExit::Interrupted { .. })) {
-        let _ = tokio::time::timeout(SIGNAL_SHUTDOWN_TIMEOUT, async {
-            if let Ok(engine_owned) = Arc::try_unwrap(engine_arc) {
-                let _ = engine_owned.shutdown().await;
-            }
-            boot.backend.shutdown().await;
-        })
-        .await;
-    } else {
+    let shutdown_fut = async {
+        engine_arc.cancel_all().await;
+        let storage = engine_arc.storage().clone();
         if let Ok(engine_owned) = Arc::try_unwrap(engine_arc) {
             let _ = engine_owned.shutdown().await;
+        } else {
+            let _ = storage.flush().await;
         }
-        boot.backend.shutdown().await;
+        let _ = storage.shutdown().await;
+        backend_arc.shutdown().await;
+    };
+
+    if matches!(res, Ok(TuiExit::Interrupted { .. })) || interrupted_signal(&local_sig).is_some() {
+        let _ = tokio::time::timeout(SIGNAL_SHUTDOWN_TIMEOUT, shutdown_fut).await;
+    } else {
+        shutdown_fut.await;
     }
 
     match res {
+        Ok(TuiExit::Clean) => {
+            if let Some(sig) = interrupted_signal(&local_sig) {
+                Ok(CliExit::from_signal(sig))
+            } else {
+                Ok(CliExit::Ok)
+            }
+        }
         Ok(exit) => Ok(tui_exit_to_cli(exit)),
         Err(TuiError::NotATty) => Err(CliError::Tui(TuiError::NotATty)),
         Err(err) => Err(CliError::Tui(err)),
