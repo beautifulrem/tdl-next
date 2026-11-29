@@ -597,6 +597,24 @@ impl TuiApp {
                     message: sanitize_single_line(&message),
                 });
             }
+            WorkerUpdate::AuthFailed { namespace, message } => {
+                if namespace != self.active_namespace {
+                    return;
+                }
+                match &mut self.auth_modal {
+                    Some(AuthModal::CodeInput { code, .. }) => {
+                        code.clear();
+                    }
+                    Some(AuthModal::PasswordInput { password, .. }) => {
+                        password.clear();
+                    }
+                    _ => {}
+                }
+                self.status = Some(StatusBanner {
+                    is_error: true,
+                    message: sanitize_single_line(&message),
+                });
+            }
             WorkerUpdate::AuthCodeSent { namespace, token } => {
                 if namespace != self.active_namespace {
                     return;
@@ -815,6 +833,41 @@ mod tests {
         assert!(app.dialogs[1].loaded, "Channel 2001 must receive messages");
         assert_eq!(app.dialogs[1].messages.len(), 1);
         assert_eq!(app.dialogs[1].dialog.peer, user_peer_or_chan(true));
+    }
+
+    #[test]
+    fn auth_failed_clears_modal_input_and_sets_single_banner() {
+        let mut app = TuiApp::new(
+            TuiConfig::default(),
+            TuiTheme::from_mode(TuiColorMode::Mono),
+        );
+        let token = tdl_protocol::CodeToken {
+            phone: "+1000".to_string(),
+            phone_code_hash: "h".to_string(),
+        };
+        app.apply_worker_update(WorkerUpdate::AuthCodeSent {
+            namespace: Namespace::default(),
+            token,
+        });
+        match &mut app.auth_modal {
+            Some(AuthModal::CodeInput { code, .. }) => {
+                code.push_str("99999");
+            }
+            other => panic!("expected CodeInput modal, got {other:?}"),
+        }
+        app.apply_worker_update(WorkerUpdate::AuthFailed {
+            namespace: Namespace::default(),
+            message: "Login failed: invalid login code".to_string(),
+        });
+        match &app.auth_modal {
+            Some(AuthModal::CodeInput { code, .. }) => {
+                assert!(code.is_empty(), "wrong code must be cleared for retype");
+            }
+            other => panic!("modal must stay open at CodeInput, got {other:?}"),
+        }
+        let banner = app.status.as_ref().expect("banner");
+        assert!(banner.is_error);
+        assert_eq!(banner.message, "Login failed: invalid login code");
     }
 
     #[test]

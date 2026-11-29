@@ -419,10 +419,12 @@ async fn run_worker_loop(
                                         .await;
                                 }
                                 Err(err) => {
-                                    let _ = tx.send(WorkerUpdate::StatusBanner {
-                                        is_error: true,
-                                        message: format!("Login code sign-in failed: {err}"),
-                                    }).await;
+                                    let _ = tx
+                                        .send(WorkerUpdate::AuthFailed {
+                                            namespace: ns,
+                                            message: login_error_message(&err),
+                                        })
+                                        .await;
                                 }
                             }
                         });
@@ -440,10 +442,12 @@ async fn run_worker_loop(
                                     load_dialogs(&eng, &ns, &tx).await;
                                 }
                                 Err(err) => {
-                                    let _ = tx.send(WorkerUpdate::StatusBanner {
-                                        is_error: true,
-                                        message: format!("2FA password failed: {err}"),
-                                    }).await;
+                                    let _ = tx
+                                        .send(WorkerUpdate::AuthFailed {
+                                            namespace: ns,
+                                            message: login_error_message(&err),
+                                        })
+                                        .await;
                                 }
                             }
                         });
@@ -675,6 +679,13 @@ enum TaskControlAction {
 /// Bounded wait for in-flight tasks to wind down after cancellation before
 /// remaining tasks are aborted during namespace switch, logout, or shutdown.
 const QUIESCE_DRAIN: Duration = Duration::from_secs(2);
+
+fn login_error_message(err: &tdl_engine::EngineError) -> String {
+    match err {
+        tdl_engine::EngineError::AuthError(inner) => format!("Login failed: {inner}"),
+        other => format!("Login failed: {other}"),
+    }
+}
 
 async fn quiesce_worker_tasks(
     bg_tasks: &mut JoinSet<()>,

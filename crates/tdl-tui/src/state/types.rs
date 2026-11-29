@@ -316,6 +316,10 @@ pub enum WorkerUpdate {
         active_namespace: Namespace,
         message: String,
     },
+    AuthFailed {
+        namespace: Namespace,
+        message: String,
+    },
     AuthCodeSent {
         namespace: Namespace,
         token: CodeToken,
