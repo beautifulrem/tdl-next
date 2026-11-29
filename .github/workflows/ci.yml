@@ -69,9 +69,15 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          bash -n scripts/install.sh
+          SH_SCRIPTS=(
+            scripts/install.sh
+            scripts/npm-bootstrap.sh
+            tests/e2e/run_e2e.sh
+            benches/rust_baseline/run_benchmarks.sh
+          )
+          bash -n "${SH_SCRIPTS[@]}"
           sh -n scripts/install.sh
-          shellcheck scripts/install.sh
+          shellcheck "${SH_SCRIPTS[@]}"
           pwsh -NoProfile -Command - <<'PS1'
           $e = $null
           [System.Management.Automation.Language.Parser]::ParseFile("scripts/install.ps1", [ref]$null, [ref]$e) > $null

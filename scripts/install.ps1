@@ -69,14 +69,15 @@ try {
     exit 1
 }
 
-# Map architecture matching crates/tdl-engine/src/services/update.rs
+# Map architecture matching crates/tdl-engine/src/services/update (prefer native OS arch under WoW64)
+$RawArch = if ($env:PROCESSOR_ARCHITEW6432) { $env:PROCESSOR_ARCHITEW6432 } else { $env:PROCESSOR_ARCHITECTURE }
 $Arch = ""
-switch ($env:PROCESSOR_ARCHITECTURE) {
+switch ($RawArch) {
     "AMD64" { $Arch = "64bit" }
     "x86" { $Arch = "32bit" }
     "ARM64" { $Arch = "arm64" }
     default {
-        Write-Host "Unsupported system architecture: $env:PROCESSOR_ARCHITECTURE" -ForegroundColor Red
+        Write-Host "Unsupported system architecture: $RawArch" -ForegroundColor Red
         exit 1
     }
 }
