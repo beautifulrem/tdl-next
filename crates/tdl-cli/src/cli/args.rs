@@ -568,7 +568,7 @@ pub struct ExtensionRemoveArgs {
 
 #[derive(Debug, Args)]
 pub struct DoctorArgs {
-    /// Optional SNTP server host[:port] to probe live
+    /// Optional SNTP server (host or host:port) to probe live
     #[arg(
         long = "ntp-probe",
         value_name = "HOST",

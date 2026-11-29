@@ -56,7 +56,7 @@ pub struct GlobalArgs {
     )]
     pub proxy: Option<String>,
 
-    /// NTP server host[:port] for clock offset sync (env: TDLN_NTP)
+    /// NTP server (host or host:port) for clock offset sync (env: TDLN_NTP)
     #[arg(
         long = "ntp",
         global = true,

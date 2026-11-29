@@ -17,7 +17,7 @@ use crate::grammers_backend::{invoke_dc_with_timeout, tag_flood_dc};
 use crate::session::{MediaLaneSession, TdlSession};
 use crate::types::{LaneLease, MediaLanePurpose, MediaPoolMetrics};
 
-/// Configuration for [`MediaLanePool`].
+/// Configuration for the per-DC media lane pool.
 #[derive(Debug, Clone)]
 pub struct MediaLaneConfig {
     pub api_id: i32,
