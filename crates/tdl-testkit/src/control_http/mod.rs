@@ -180,7 +180,7 @@ async fn handle_http(
 
     let body_bytes = match collect_bounded_body(req.into_body(), MAX_CONTROL_BODY_BYTES).await {
         Ok(bytes) => bytes,
-        Err(resp) => return resp,
+        Err(err) => return err.into_response(),
     };
 
     if method != Method::POST {
@@ -297,25 +297,37 @@ pub(super) fn bad_request(msg: String) -> Response<Full<Bytes>> {
     json_resp(StatusCode::BAD_REQUEST, &json!({ "error": msg }))
 }
 
-fn payload_too_large(msg: String) -> Response<Full<Bytes>> {
-    json_resp(StatusCode::PAYLOAD_TOO_LARGE, &json!({ "error": msg }))
+#[derive(Debug)]
+struct ControlBodyError {
+    status: StatusCode,
+    message: String,
+}
+
+impl ControlBodyError {
+    fn into_response(self) -> Response<Full<Bytes>> {
+        json_resp(self.status, &json!({ "error": self.message }))
+    }
 }
 
 pub(super) fn not_found() -> Response<Full<Bytes>> {
     json_resp(StatusCode::NOT_FOUND, &json!({ "error": "not found" }))
 }
 
-async fn collect_bounded_body<B>(body: B, max_bytes: usize) -> Result<Bytes, Response<Full<Bytes>>>
+async fn collect_bounded_body<B>(body: B, max_bytes: usize) -> Result<Bytes, ControlBodyError>
 where
     B: hyper::body::Body<Data = Bytes>,
     B::Error: Into<Box<dyn std::error::Error + Send + Sync>>,
 {
     match Limited::new(body, max_bytes).collect().await {
         Ok(collected) => Ok(collected.to_bytes()),
-        Err(e) if e.downcast_ref::<LengthLimitError>().is_some() => Err(payload_too_large(
-            format!("request body exceeds {max_bytes} bytes"),
-        )),
-        Err(e) => Err(bad_request(format!("failed to read body: {e}"))),
+        Err(e) if e.downcast_ref::<LengthLimitError>().is_some() => Err(ControlBodyError {
+            status: StatusCode::PAYLOAD_TOO_LARGE,
+            message: format!("request body exceeds {max_bytes} bytes"),
+        }),
+        Err(e) => Err(ControlBodyError {
+            status: StatusCode::BAD_REQUEST,
+            message: format!("failed to read body: {e}"),
+        }),
     }
 }
 
@@ -330,6 +342,14 @@ pub(super) fn method_not_allowed() -> Response<Full<Bytes>> {
 mod tests {
     use super::*;
 
+    #[test]
+    fn error_types_fit_within_clippy_result_large_err_budget() {
+        assert!(std::mem::size_of::<ControlBodyError>() <= 32);
+        assert!(std::mem::size_of::<ControlBodyError>() <= 128);
+        assert!(std::mem::size_of::<String>() <= 128);
+        assert!(std::mem::size_of::<std::io::Error>() <= 128);
+    }
+
     #[tokio::test]
     async fn bounded_body_rejects_oversized_payload_with_413() {
         let ok = collect_bounded_body(Full::new(Bytes::from_static(b"{}")), 16)
@@ -339,7 +359,8 @@ mod tests {
 
         let err_resp = collect_bounded_body(Full::new(Bytes::from(vec![b'x'; 32])), 16)
             .await
-            .expect_err("exceeds limit");
+            .expect_err("exceeds limit")
+            .into_response();
         assert_eq!(err_resp.status(), StatusCode::PAYLOAD_TOO_LARGE);
     }
 }
