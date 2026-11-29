@@ -1,0 +1,96 @@
+//! Rebuilds `EngineHandle` + `GrammersBackend` for a namespace without stranding the worker.
+
+use std::sync::Arc;
+
+use tdl_core::{AppProfile, DESKTOP_APP_HASH, DESKTOP_APP_ID, Namespace};
+use tdl_engine::{EngineConfig, EngineHandle};
+use tdl_protocol::{GrammersBackend, MediaPool, MtprotoBackend, TdlSession};
+use tdl_storage::{SecretStore, StorageHandle};
+
+pub(super) async fn build_engine_for_namespace(
+    template_cfg: &EngineConfig,
+    base_app_profile: &AppProfile,
+    configured_ntp: Option<&str>,
+    storage: &StorageHandle,
+    secrets: &SecretStore,
+    ns: &Namespace,
+) -> Result<(Arc<EngineHandle>, Arc<GrammersBackend>), String> {
+    let loaded = storage
+        .load_session_rehydrated(secrets, ns)
+        .await
+        .map_err(|e| e.to_string())?;
+
+    let mut cfg = template_cfg.clone();
+    cfg.app.namespace = ns.clone();
+    cfg.app.app_profile = base_app_profile.clone();
+    cfg.app.ntp_server = configured_ntp.map(str::to_owned);
+
+    let session = match loaded {
+        Some((snapshot, creds)) => {
+            if matches!(cfg.app.app_profile, AppProfile::Builtin { .. })
+                && creds.app_id > 0
+                && !creds.app_hash.trim().is_empty()
+            {
+                if creds.app_id == DESKTOP_APP_ID && creds.app_hash.as_str() == DESKTOP_APP_HASH {
+                    cfg.app.app_profile = AppProfile::desktop();
+                } else if let Ok(profile) =
+                    AppProfile::custom(creds.app_id, creds.app_hash.as_str())
+                {
+                    cfg.app.app_profile = profile;
+                }
+            }
+            Arc::new(TdlSession::from_snapshot(snapshot))
+        }
+        None => {
+            if let Some(addr) = cfg.app.mtproto_endpoint {
+                let s = TdlSession::new(1);
+                s.set_dc_endpoint(1, addr, None, false, false);
+                Arc::new(s)
+            } else {
+                Arc::new(TdlSession::default())
+            }
+        }
+    };
+
+    let backend_cfg = cfg.to_backend_config();
+    let backend = Arc::new(
+        GrammersBackend::connect(session, backend_cfg)
+            .await
+            .map_err(|e| e.to_string())?,
+    );
+    let open_res = EngineHandle::open(
+        cfg.clone(),
+        storage.clone(),
+        secrets.clone(),
+        Arc::clone(&backend) as Arc<dyn MtprotoBackend>,
+        Arc::clone(&backend) as Arc<dyn MediaPool>,
+    )
+    .await;
+    let new_engine = match open_res {
+        Ok(eng) => Arc::new(eng),
+        Err(_) if cfg.app.ntp_server.is_some() => {
+            let mut fallback_cfg = cfg;
+            fallback_cfg.app.ntp_server = None;
+            match EngineHandle::open(
+                fallback_cfg,
+                storage.clone(),
+                secrets.clone(),
+                Arc::clone(&backend) as Arc<dyn MtprotoBackend>,
+                Arc::clone(&backend) as Arc<dyn MediaPool>,
+            )
+            .await
+            {
+                Ok(eng) => Arc::new(eng),
+                Err(err) => {
+                    backend.shutdown().await;
+                    return Err(err.to_string());
+                }
+            }
+        }
+        Err(err) => {
+            backend.shutdown().await;
+            return Err(err.to_string());
+        }
+    };
+    Ok((new_engine, backend))
+}
