@@ -43,7 +43,7 @@ KEY_F12 = b"\x1b[24~"
 
 
 @dataclass(frozen=True)
-class SeededFile:
+class _SeededFile:
     msg_id: int
     file_id: int
     file_name: str
@@ -208,8 +208,8 @@ def seed_download_files(
     chat_id: int = 2001,
     username: str = "testchannel",
     dc_id: int = 2,
-) -> list[SeededFile]:
-    seeded: list[SeededFile] = []
+) -> list[_SeededFile]:
+    seeded: list[_SeededFile] = []
     for msg_id, file_name, size, seed in specs:
         file_id = 10_000 + msg_id + (chat_id * 100)
         _mf, sha = seed_file(
@@ -223,7 +223,7 @@ def seed_download_files(
             msg_id=msg_id,
         )
         seeded.append(
-            SeededFile(
+            _SeededFile(
                 msg_id=msg_id,
                 file_id=file_id,
                 file_name=file_name,

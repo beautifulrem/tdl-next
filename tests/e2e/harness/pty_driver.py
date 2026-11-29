@@ -40,7 +40,7 @@ _KEY_SEQUENCES: dict[str, bytes] = {
 }
 
 
-def char_display_width(ch: str) -> int:
+def _char_display_width(ch: str) -> int:
     if not ch or ord(ch) < 32 or ord(ch) == 0x7F:
         return 0
     if unicodedata.combining(ch):
@@ -50,7 +50,7 @@ def char_display_width(ch: str) -> int:
 
 
 def str_display_width(text: str) -> int:
-    return sum(char_display_width(ch) for ch in text)
+    return sum(_char_display_width(ch) for ch in text)
 
 
 class _Cell:
@@ -125,7 +125,7 @@ class VirtualScreen:
                     new[r][c] = _Cell(old[r][c].ch, old[r][c].cont)
                 if new_cols < len(old[r]) and new_cols > 0:
                     last = new[r][new_cols - 1]
-                    if not last.cont and char_display_width(last.ch) == 2:
+                    if not last.cont and _char_display_width(last.ch) == 2:
                         new[r][new_cols - 1] = _Cell(" ", False)
             return new
 
@@ -155,7 +155,7 @@ class VirtualScreen:
             self._cursor_row += 1
 
     def _put_char(self, ch: str) -> None:
-        w = char_display_width(ch)
+        w = _char_display_width(ch)
         if w == 0:
             return
         if self._wrap_pending:
