@@ -318,6 +318,7 @@ pub struct TdataMtpConfig {
     pub dc_options: Vec<TdataDcOption>,
     pub internal_links_domain: String,
     pub web_file_dc_id: i32,
+    /// TDesktop wire-format DNS TXT domain field parsed sequentially in `parse_mtp_config`.
     pub txt_domain_string: String,
     pub caption_length_max: i32,
 }

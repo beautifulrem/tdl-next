@@ -5,10 +5,10 @@ use sha2::{Digest as _, Sha256};
 use tdl_protocol::{
     BackendConfig, FileLocation, ForwardRequest, GrammersBackend, HistoryQuery, MediaLanePurpose,
     MediaPool, MessageEntityData, MessageEntityKind, MtprotoBackend, OriginRef, ParticipantFilter,
-    PeerIdKind, PeerRefData, ProtocolError, SendMediaRequest, SendTextRequest, TdlSession,
+    PeerIdKind, PeerRefData, ProtocolError, SendMediaRequest, SendTextRequest,
     UploadedFileDescriptor,
 };
-use tdl_testkit::crypto_server::{decode_plain_packet, encode_plain_packet, server_decrypt_v2};
+use tdl_testkit::crypto_server::{decode_plain_packet, encode_plain_packet};
 use tdl_testkit::{
     GenericFaultAction, GenericFaultRule, MockChannelSpec, MockChatSpec, MockFileSeedOptions,
     MockForumTopicSpec, MockMessageExtras, MockMessageSpec, MockTelegramCluster, MockUserSpec,
@@ -337,9 +337,6 @@ async fn check_password_accepts_non_empty_srp_when_password_none_and_arbitrary_a
     let (mid, body) = decode_plain_packet(&plain).expect("decode plain");
     assert_eq!(mid, 1);
     assert_eq!(body, b"hello");
-
-    let _ = server_decrypt_v2;
-    let _ = TdlSession::new(1);
 
     backend.shutdown().await;
 }

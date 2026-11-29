@@ -17,9 +17,23 @@ use crate::server::{ServeBody, ServerState};
 
 const BLOCK_SIZE: u64 = 524_288; // 512 KiB aligned with ServeMediaRangeReader
 
+/// RAII guard holding concurrency permit and active-request lifetime for an HTTP stream.
+///
+/// Rust drops struct fields in declaration order: `_in_flight` releases the semaphore permit
+/// before `activity` decrements active-request tracking.
+#[must_use = "holds in-flight semaphore permit and active-request guard until dropped"]
 pub(crate) struct StreamHold {
-    pub(crate) _in_flight: OwnedSemaphorePermit,
-    pub(crate) activity: Arc<ActiveRequestGuard>,
+    _in_flight: OwnedSemaphorePermit,
+    activity: Arc<ActiveRequestGuard>,
+}
+
+impl StreamHold {
+    pub(crate) fn new(in_flight: OwnedSemaphorePermit, activity: Arc<ActiveRequestGuard>) -> Self {
+        Self {
+            _in_flight: in_flight,
+            activity,
+        }
+    }
 }
 
 struct ChannelBodyStream {
@@ -42,6 +56,29 @@ impl Stream for ChannelBodyStream {
     }
 }
 
+fn spawn_stream_body<F, Fut>(state: &ServerState, hold: StreamHold, producer: F) -> ServeBody
+where
+    F: FnOnce(mpsc::Sender<Result<Frame<Bytes>, ServeError>>, CancelToken) -> Fut + Send + 'static,
+    Fut: std::future::Future<Output = ()> + Send + 'static,
+{
+    let activity = Arc::clone(&hold.activity);
+    let (tx, rx) = mpsc::channel(state.config.limits.stream_channel_chunks);
+    let stream_cancel = state.request_cancel.child_token();
+    let body_cancel = stream_cancel.clone();
+
+    tokio::spawn(async move {
+        let _hold = hold;
+        producer(tx, stream_cancel).await;
+    });
+
+    StreamBody::new(ChannelBodyStream {
+        rx,
+        stream_cancel: body_cancel,
+        _activity: activity,
+    })
+    .boxed()
+}
+
 pub(crate) fn spawn_single_range_stream(
     dialog_id: i64,
     message_id: i32,
@@ -51,20 +88,15 @@ pub(crate) fn spawn_single_range_stream(
     state: Arc<ServerState>,
     hold: StreamHold,
 ) -> ServeBody {
-    let activity = Arc::clone(&hold.activity);
-    let (tx, rx) = mpsc::channel(state.config.limits.stream_channel_chunks);
-    let stream_cancel = state.request_cancel.child_token();
-    let body_cancel = stream_cancel.clone();
-
-    tokio::spawn(async move {
-        let _hold = hold;
+    let state_for_spawn = Arc::clone(&state);
+    spawn_stream_body(&state, hold, move |tx, stream_cancel| async move {
         if let Err(err) = stream_range_slice(
             dialog_id,
             message_id,
             total_size,
             range,
             &reader,
-            &state,
+            &state_for_spawn,
             &tx,
             &stream_cancel,
         )
@@ -72,14 +104,7 @@ pub(crate) fn spawn_single_range_stream(
         {
             let _ = tx.send(Err(err)).await;
         }
-    });
-
-    StreamBody::new(ChannelBodyStream {
-        rx,
-        stream_cancel: body_cancel,
-        _activity: activity,
     })
-    .boxed()
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -94,13 +119,8 @@ pub(crate) fn spawn_multi_range_stream(
     state: Arc<ServerState>,
     hold: StreamHold,
 ) -> ServeBody {
-    let activity = Arc::clone(&hold.activity);
-    let (tx, rx) = mpsc::channel(state.config.limits.stream_channel_chunks);
-    let stream_cancel = state.request_cancel.child_token();
-    let body_cancel = stream_cancel.clone();
-
-    tokio::spawn(async move {
-        let _hold = hold;
+    let state_for_spawn = Arc::clone(&state);
+    spawn_stream_body(&state, hold, move |tx, stream_cancel| async move {
         for (hdr, range) in part_headers.into_iter().zip(ranges) {
             if !send_frame(&tx, hdr, &stream_cancel).await {
                 return;
@@ -111,7 +131,7 @@ pub(crate) fn spawn_multi_range_stream(
                 total_size,
                 range,
                 &reader,
-                &state,
+                &state_for_spawn,
                 &tx,
                 &stream_cancel,
             )
@@ -122,14 +142,7 @@ pub(crate) fn spawn_multi_range_stream(
             }
         }
         let _ = send_frame(&tx, epilogue, &stream_cancel).await;
-    });
-
-    StreamBody::new(ChannelBodyStream {
-        rx,
-        stream_cancel: body_cancel,
-        _activity: activity,
     })
-    .boxed()
 }
 
 #[allow(clippy::too_many_arguments)]

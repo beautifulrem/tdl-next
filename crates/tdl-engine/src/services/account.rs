@@ -3,12 +3,16 @@ use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 use tdl_core::Namespace;
+use tdl_storage::NamespaceRecord;
 
 use crate::engine::EngineHandle;
 use crate::error::EngineError;
 use crate::events::{EngineEvent, NoticeLevel};
 
 /// Non-secret persisted account summary for a namespace.
+///
+/// Intentionally separate from [`NamespaceRecord`] so internal persistence fields
+/// (`secret_ref`, `created_at_ms`) cannot serialize into CLI/JSON output.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AccountSummary {
     pub namespace: Namespace,
@@ -21,6 +25,37 @@ pub struct AccountSummary {
     pub last_name: Option<String>,
     pub is_bot: bool,
     pub updated_at_ms: i64,
+}
+
+impl From<NamespaceRecord> for AccountSummary {
+    fn from(rec: NamespaceRecord) -> Self {
+        let NamespaceRecord {
+            namespace,
+            app_kind,
+            api_id,
+            home_dc,
+            user_id,
+            username,
+            first_name,
+            last_name,
+            is_bot,
+            secret_ref: _,
+            created_at_ms: _,
+            updated_at_ms,
+        } = rec;
+        Self {
+            namespace,
+            app_kind,
+            api_id,
+            home_dc,
+            user_id,
+            username,
+            first_name,
+            last_name,
+            is_bot,
+            updated_at_ms,
+        }
+    }
 }
 
 /// Result of logging out and purging a namespace.
@@ -45,25 +80,11 @@ pub(crate) async fn list_accounts(
             .into_iter()
             .collect();
 
-    let mut out = Vec::new();
-    for rec in records {
-        if !secret_namespaces.contains(&rec.namespace) {
-            continue;
-        }
-        out.push(AccountSummary {
-            namespace: rec.namespace,
-            app_kind: rec.app_kind,
-            api_id: rec.api_id,
-            home_dc: rec.home_dc,
-            user_id: rec.user_id,
-            username: rec.username,
-            first_name: rec.first_name,
-            last_name: rec.last_name,
-            is_bot: rec.is_bot,
-            updated_at_ms: rec.updated_at_ms,
-        });
-    }
-    Ok(out)
+    Ok(records
+        .into_iter()
+        .filter(|rec| secret_namespaces.contains(&rec.namespace))
+        .map(AccountSummary::from)
+        .collect())
 }
 
 /// Formats account summaries as a plain-text table without ANSI escapes.
@@ -179,4 +200,28 @@ pub(crate) async fn logout(
         remote_logged_out,
         local_purged: true,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{AccountSummary, format_accounts_json};
+    use tdl_core::Namespace;
+    use tdl_storage::NamespaceRecord;
+
+    #[test]
+    fn account_summary_projection_excludes_secret_ref() {
+        let mut rec = NamespaceRecord::new(
+            Namespace::new("work").expect("ns"),
+            "desktop",
+            Some(2040),
+            2,
+            1_700_000_000_000,
+        );
+        rec.secret_ref = Some("secret://sensitive-keyring-id".to_string());
+        let summary = AccountSummary::from(rec);
+        let json = format_accounts_json(&[summary]).expect("json");
+        assert!(!json.contains("secret_ref"));
+        assert!(!json.contains("sensitive-keyring-id"));
+        assert!(json.contains("\"namespace\": \"work\""));
+    }
 }

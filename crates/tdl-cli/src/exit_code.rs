@@ -90,17 +90,10 @@ impl CliError {
             Self::Usage(_) => CliExit::Usage,
             Self::General(_) => CliExit::General,
             Self::Engine(err) => engine_error_exit(err, interrupted_signal),
-            Self::Core(err) => match err {
-                CoreError::UnsafePath(_) | CoreError::InvalidFilename(_) => CliExit::Storage,
-                CoreError::Io(_) => CliExit::Storage,
-                _ => CliExit::Usage,
-            },
+            Self::Core(err) => core_error_exit(err),
             Self::Storage(err) => match err {
                 StorageError::SecretNotFound(_) => CliExit::Auth,
-                StorageError::Domain(c) => match c {
-                    CoreError::UnsafePath(_) | CoreError::InvalidFilename(_) => CliExit::Storage,
-                    _ => CliExit::Usage,
-                },
+                StorageError::Domain(c) => core_error_exit(c),
                 _ => CliExit::Storage,
             },
             Self::Protocol(err) => match err {
@@ -149,6 +142,15 @@ impl CliError {
     }
 }
 
+fn core_error_exit(err: &CoreError) -> CliExit {
+    match err {
+        CoreError::UnsafePath(_) | CoreError::InvalidFilename(_) | CoreError::Io(_) => {
+            CliExit::Storage
+        }
+        _ => CliExit::Usage,
+    }
+}
+
 pub fn engine_error_exit(err: &EngineError, interrupted_signal: Option<i32>) -> CliExit {
     match err {
         EngineError::Canceled => match interrupted_signal {
@@ -179,10 +181,24 @@ pub fn tui_exit_to_cli(exit: TuiExit) -> CliExit {
 
 #[cfg(test)]
 mod tests {
-    use super::CliError;
+    use super::{CliError, CliExit};
+    use tdl_core::CoreError;
+    use tdl_storage::StorageError;
 
     #[test]
     fn cli_error_fits_clippy_result_large_err_limit() {
         assert!(std::mem::size_of::<CliError>() <= 128);
+    }
+
+    #[test]
+    fn core_error_from_conversion_preserves_exit_codes() {
+        let usage = CliError::from(CoreError::InvalidNamespace("bad".into()));
+        assert_eq!(usage.exit_code(None), CliExit::Usage);
+
+        let unsafe_path = CliError::from(CoreError::UnsafePath("../escape".into()));
+        assert_eq!(unsafe_path.exit_code(None), CliExit::Storage);
+
+        let wrapped_io = CliError::from(StorageError::from(CoreError::Io("disk".into())));
+        assert_eq!(wrapped_io.exit_code(None), CliExit::Storage);
     }
 }

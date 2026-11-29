@@ -154,15 +154,17 @@ impl MockTelegramCluster {
 
     /// Returns a map of DC role labels (`"1"`, `"1_media"`, `"2"`, `"2_media"`, `"4"`, `"4_media"`, `"203"`) to TCP ports.
     pub fn dc_ports(&self) -> HashMap<String, u16> {
-        let mut map = HashMap::new();
-        map.insert("1".to_string(), self.dc1_primary.addr.port());
-        map.insert("1_media".to_string(), self.dc1_media.addr.port());
-        map.insert("2".to_string(), self.dc2_primary.addr.port());
-        map.insert("2_media".to_string(), self.dc2_media.addr.port());
-        map.insert("4".to_string(), self.dc4_primary.addr.port());
-        map.insert("4_media".to_string(), self.dc4_media.addr.port());
-        map.insert("203".to_string(), self.dc203_cdn.addr.port());
-        map
+        self.all_handles()
+            .into_iter()
+            .map(|h| {
+                let key = if h.is_media_only {
+                    format!("{}_media", h.dc_id)
+                } else {
+                    h.dc_id.to_string()
+                };
+                (key, h.addr.port())
+            })
+            .collect()
     }
 
     /// Returns the PEM-encoded test RSA public key for primary/media DCs.
@@ -410,31 +412,17 @@ impl MockTelegramCluster {
     /// (CDN DC203 has NO pre-seeded key so real RSA+DH runs over the wire).
     pub fn build_client_session(&self) -> Arc<TdlSession> {
         let session = TdlSession::new(1);
-        session.set_dc_endpoint(
-            1,
-            self.dc1_primary.addr,
-            Some(self.dc1_key_bytes),
-            false,
-            false,
-        );
-        session.set_dc_endpoint(1, self.dc1_media.addr, None, true, false);
-        session.set_dc_endpoint(
-            2,
-            self.dc2_primary.addr,
-            Some(self.dc2_key_bytes),
-            false,
-            false,
-        );
-        session.set_dc_endpoint(2, self.dc2_media.addr, None, true, false);
-        session.set_dc_endpoint(
-            4,
-            self.dc4_primary.addr,
-            Some(self.dc4_key_bytes),
-            false,
-            false,
-        );
-        session.set_dc_endpoint(4, self.dc4_media.addr, None, true, false);
-        session.set_dc_endpoint(203, self.dc203_cdn.addr, None, false, true);
+        for (h, key) in [
+            (&self.dc1_primary, Some(self.dc1_key_bytes)),
+            (&self.dc1_media, None),
+            (&self.dc2_primary, Some(self.dc2_key_bytes)),
+            (&self.dc2_media, None),
+            (&self.dc4_primary, Some(self.dc4_key_bytes)),
+            (&self.dc4_media, None),
+            (&self.dc203_cdn, None),
+        ] {
+            session.set_dc_endpoint(h.dc_id, h.addr, key, h.is_media_only, h.is_cdn);
+        }
         Arc::new(session)
     }
 

@@ -211,6 +211,7 @@ pub struct ClientMessage {
     pub salt: i64,
     pub session_id: i64,
     pub msg_id: i64,
+    /// MTProto 2.0 encrypted-envelope message sequence number (content-related odd/even parity).
     pub seq_no: i32,
     pub body: Vec<u8>,
 }

@@ -463,10 +463,7 @@ async fn handle_media_request(
                     start: 0,
                     end_inclusive: total_size - 1,
                 };
-                let hold = StreamHold {
-                    _in_flight: in_flight,
-                    activity: Arc::new(request_guard),
-                };
+                let hold = StreamHold::new(in_flight, Arc::new(request_guard));
                 Response::new(spawn_single_range_stream(
                     entry.dialog_id,
                     entry.message_id,
@@ -497,10 +494,7 @@ async fn handle_media_request(
                     .readers
                     .get_or_open(&entry, &state.engine, state.takeout_id)
                     .await;
-                let hold = StreamHold {
-                    _in_flight: in_flight,
-                    activity: Arc::new(request_guard),
-                };
+                let hold = StreamHold::new(in_flight, Arc::new(request_guard));
                 Response::new(spawn_single_range_stream(
                     entry.dialog_id,
                     entry.message_id,
@@ -566,10 +560,7 @@ async fn handle_media_request(
                     .readers
                     .get_or_open(&entry, &state.engine, state.takeout_id)
                     .await;
-                let hold = StreamHold {
-                    _in_flight: in_flight,
-                    activity: Arc::new(request_guard),
-                };
+                let hold = StreamHold::new(in_flight, Arc::new(request_guard));
                 Response::new(spawn_multi_range_stream(
                     entry.dialog_id,
                     entry.message_id,
