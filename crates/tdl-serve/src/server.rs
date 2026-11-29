@@ -7,7 +7,7 @@ use std::time::{Duration, UNIX_EPOCH};
 use bytes::Bytes;
 use http::{HeaderMap, Method, Request, Response, StatusCode, header};
 use http_body_util::combinators::BoxBody;
-use http_body_util::{BodyExt as _, Empty, Full};
+use http_body_util::{BodyExt as _, Full};
 use hyper::body::Incoming;
 use hyper::server::conn::http1;
 use hyper::service::service_fn;
@@ -29,6 +29,14 @@ use crate::headers::{content_disposition_attachment, escape_html, sanitize_conte
 use crate::idle_io::{ActiveRequestGuard, ConnActivity, IdleTimeoutStream};
 use crate::range::{ByteRange, RangeOutcome, parse_range_header};
 use crate::stream::{StreamHold, spawn_multi_range_stream, spawn_single_range_stream};
+
+mod responses;
+
+pub use responses::parse_media_route;
+use responses::{
+    apply_common_media_headers, empty_body, exceeded_header_budget, if_range_matches,
+    plain_error_response, unsatisfiable_response,
+};
 
 pub(crate) type ServeBody = BoxBody<Bytes, ServeError>;
 
@@ -602,163 +610,4 @@ async fn handle_media_request(
             resp
         }
     }
-}
-
-fn apply_common_media_headers(
-    headers: &mut HeaderMap,
-    content_type: &http::HeaderValue,
-    content_disposition: &http::HeaderValue,
-    etag: &str,
-    last_modified: Option<&str>,
-    content_length: u64,
-) {
-    headers.insert(
-        header::ACCEPT_RANGES,
-        http::HeaderValue::from_static("bytes"),
-    );
-    headers.insert(header::CONTENT_TYPE, content_type.clone());
-    headers.insert(header::CONTENT_DISPOSITION, content_disposition.clone());
-    headers.insert(
-        header::CACHE_CONTROL,
-        http::HeaderValue::from_static("private, no-store"),
-    );
-    headers.insert(
-        header::X_CONTENT_TYPE_OPTIONS,
-        http::HeaderValue::from_static("nosniff"),
-    );
-    if let Ok(val) = http::HeaderValue::from_str(etag) {
-        headers.insert(header::ETAG, val);
-    }
-    if let Some(lm) = last_modified
-        && let Ok(val) = http::HeaderValue::from_str(lm)
-    {
-        headers.insert(header::LAST_MODIFIED, val);
-    }
-    if let Ok(val) = http::HeaderValue::from_str(&content_length.to_string()) {
-        headers.insert(header::CONTENT_LENGTH, val);
-    }
-}
-
-fn unsatisfiable_response(total_size: u64) -> Response<ServeBody> {
-    let mut resp = Response::new(empty_body());
-    *resp.status_mut() = StatusCode::RANGE_NOT_SATISFIABLE;
-    resp.headers_mut().insert(
-        header::ACCEPT_RANGES,
-        http::HeaderValue::from_static("bytes"),
-    );
-    resp.headers_mut().insert(
-        header::CACHE_CONTROL,
-        http::HeaderValue::from_static("private, no-store"),
-    );
-    resp.headers_mut().insert(
-        header::X_CONTENT_TYPE_OPTIONS,
-        http::HeaderValue::from_static("nosniff"),
-    );
-    resp.headers_mut()
-        .insert(header::CONTENT_LENGTH, http::HeaderValue::from_static("0"));
-    if let Ok(val) = http::HeaderValue::from_str(&format!("bytes */{total_size}")) {
-        resp.headers_mut().insert(header::CONTENT_RANGE, val);
-    }
-    resp
-}
-
-fn plain_error_response(status: StatusCode, msg: &'static str) -> Response<ServeBody> {
-    let body = Full::new(Bytes::from_static(msg.as_bytes()))
-        .map_err(|never| match never {})
-        .boxed();
-    let mut resp = Response::new(body);
-    *resp.status_mut() = status;
-    resp.headers_mut().insert(
-        header::CACHE_CONTROL,
-        http::HeaderValue::from_static("private, no-store"),
-    );
-    resp.headers_mut().insert(
-        header::CONTENT_TYPE,
-        http::HeaderValue::from_static("text/plain; charset=utf-8"),
-    );
-    resp.headers_mut().insert(
-        header::X_CONTENT_TYPE_OPTIONS,
-        http::HeaderValue::from_static("nosniff"),
-    );
-    resp
-}
-
-fn empty_body() -> ServeBody {
-    Empty::<Bytes>::new()
-        .map_err(|never| match never {})
-        .boxed()
-}
-
-/// Parses a canonical `/{dialog_id}/{message_id}` media route, rejecting leading zeros,
-/// `-0`, `+`, non-numeric segments, traversal tokens, or non-positive message IDs.
-pub fn parse_media_route(path: &str) -> Option<(i64, i32)> {
-    let trimmed = path.strip_prefix('/')?;
-    if trimmed.contains("..") {
-        return None;
-    }
-    let mut parts = trimmed.split('/');
-    let peer_seg = parts.next()?;
-    let msg_seg = parts.next()?;
-    if parts.next().is_some() {
-        return None;
-    }
-    if !is_canonical_signed_int(peer_seg) || !is_canonical_positive_int(msg_seg) {
-        return None;
-    }
-    let dialog_id = peer_seg.parse::<i64>().ok()?;
-    let message_id = msg_seg.parse::<i32>().ok()?;
-    if message_id <= 0 {
-        return None;
-    }
-    Some((dialog_id, message_id))
-}
-
-fn is_canonical_signed_int(s: &str) -> bool {
-    if s == "0" {
-        return true;
-    }
-    let digits = s.strip_prefix('-').unwrap_or(s);
-    is_canonical_positive_int(digits)
-}
-
-fn is_canonical_positive_int(s: &str) -> bool {
-    let bytes = s.as_bytes();
-    !bytes.is_empty()
-        && matches!(bytes[0], b'1'..=b'9')
-        && bytes[1..].iter().all(u8::is_ascii_digit)
-}
-
-fn if_range_matches(if_range: &http::HeaderValue, etag: &str, last_modified: Option<&str>) -> bool {
-    let Ok(raw) = if_range.to_str() else {
-        return false;
-    };
-    let trimmed = raw.trim();
-    if trimmed.starts_with('"') {
-        return trimmed == etag;
-    }
-    if trimmed.starts_with("W/") {
-        return false;
-    }
-    if let Some(lm) = last_modified
-        && let (Ok(req_dt), Ok(cur_dt)) = (
-            httpdate::parse_http_date(trimmed),
-            httpdate::parse_http_date(lm),
-        )
-    {
-        return req_dt == cur_dt;
-    }
-    false
-}
-
-fn exceeded_header_budget(req: &Request<Incoming>, max_bytes: usize) -> bool {
-    let mut total = req.method().as_str().len()
-        + req.uri().path_and_query().map_or(0, |pq| pq.as_str().len())
-        + 16;
-    for (name, val) in req.headers() {
-        total = total.saturating_add(name.as_str().len() + val.as_bytes().len() + 4);
-        if total > max_bytes {
-            return true;
-        }
-    }
-    false
 }

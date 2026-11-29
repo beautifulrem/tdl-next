@@ -1,0 +1,128 @@
+use std::num::NonZeroU32;
+use std::sync::Arc;
+use std::time::Duration;
+
+use grammers_client::Client;
+use grammers_mtproto::transport;
+use grammers_mtsender::{
+    AutoSleep, ConnectionParams, InvocationError, NoRetries, SenderPool, SenderPoolHandle,
+};
+use grammers_tl_types as tl;
+use tokio::task::JoinHandle;
+
+use super::BackendConfig;
+use crate::error::ProtocolError;
+use crate::proxy::{LoopbackSocksBridge, ProxyConfig};
+use crate::session::TdlSession;
+
+pub(crate) async fn invoke_dc_raw_with_timeout<R: tl::RemoteCall>(
+    handle: &SenderPoolHandle,
+    dc_id: i32,
+    request: &R,
+    timeout: Option<Duration>,
+) -> Result<R::Return, InvocationError> {
+    let fut = handle.invoke_in_dc(dc_id, request);
+    match timeout.filter(|d| !d.is_zero()) {
+        Some(dur) => match tokio::time::timeout(dur, fut).await {
+            Ok(res) => res,
+            Err(_) => Err(InvocationError::Io(std::io::Error::new(
+                std::io::ErrorKind::TimedOut,
+                format!("MTProto RPC to DC {dc_id} timed out after {dur:?}"),
+            ))),
+        },
+        None => fut.await,
+    }
+}
+
+pub(crate) async fn invoke_dc_with_timeout<R: tl::RemoteCall>(
+    handle: &SenderPoolHandle,
+    dc_id: i32,
+    request: &R,
+    timeout: Option<Duration>,
+) -> Result<R::Return, ProtocolError> {
+    invoke_dc_raw_with_timeout(handle, dc_id, request, timeout)
+        .await
+        .map_err(ProtocolError::from_invocation_error)
+}
+
+pub(crate) fn tag_flood_dc(err: ProtocolError, dc_id: i32) -> ProtocolError {
+    match err {
+        ProtocolError::FloodWait { seconds, premium } => ProtocolError::DcFloodWait {
+            dc_id,
+            seconds,
+            premium,
+        },
+        other => other,
+    }
+}
+
+pub(crate) struct MainConnection {
+    _client: Client,
+    pub(super) handle: SenderPoolHandle,
+    _bridge: Option<LoopbackSocksBridge>,
+    runner_task: JoinHandle<()>,
+    updates_task: JoinHandle<()>,
+}
+
+impl Drop for MainConnection {
+    fn drop(&mut self) {
+        self.handle.quit();
+        self.runner_task.abort();
+        self.updates_task.abort();
+    }
+}
+
+pub(super) async fn spawn_main_connection(
+    session: &Arc<TdlSession>,
+    config: &BackendConfig,
+    proxy: &ProxyConfig,
+) -> Result<(MainConnection, Option<String>), ProtocolError> {
+    let bridge = if proxy.is_proxied() {
+        Some(
+            LoopbackSocksBridge::start_with_timeout(proxy.clone(), config.reconnect_timeout)
+                .await?,
+        )
+    } else {
+        None
+    };
+    let proxy_url = bridge.as_ref().map(LoopbackSocksBridge::socks5_url);
+
+    let mut params = ConnectionParams {
+        device_model: config.device_model.clone(),
+        system_version: config.system_version.clone(),
+        app_version: config.app_version.clone(),
+        system_lang_code: config.lang_code.clone(),
+        lang_code: config.lang_code.clone(),
+        use_ipv6: config.use_ipv6,
+        transport: Box::new(|| Box::new(transport::Full::new())),
+        ..ConnectionParams::default()
+    };
+    params.proxy_url = proxy_url.clone();
+    params.retry_policy = match config.auto_sleep_threshold {
+        Some(threshold) => Box::new(AutoSleep {
+            tries: NonZeroU32::new(3).unwrap_or(NonZeroU32::MIN),
+            threshold,
+            io_errors_as_flood_of: Some(Duration::from_secs(1)),
+        }),
+        None => Box::new(NoRetries),
+    };
+
+    let adapter = Arc::new(session.adapter());
+    let pool = SenderPool::with_configuration(adapter, config.api_id, params);
+    let client = Client::new(pool.handle.clone());
+    let handle = pool.handle.thin.clone();
+    let mut updates = pool.updates;
+    let runner_task = tokio::spawn(pool.runner.run());
+    let updates_task = tokio::spawn(async move { while updates.recv().await.is_some() {} });
+
+    Ok((
+        MainConnection {
+            _client: client,
+            handle,
+            _bridge: bridge,
+            runner_task,
+            updates_task,
+        },
+        proxy_url,
+    ))
+}
