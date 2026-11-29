@@ -35,9 +35,9 @@ pub(super) fn spawn_coalesced_tasks_refresh(
     {
         return;
     }
-    let flag = Arc::clone(in_flight);
+    let reset = InFlightReset(Arc::clone(in_flight));
     bg_tasks.spawn(async move {
-        let _reset = InFlightReset(flag);
+        let _reset = reset;
         let snap = engine.snapshot().await;
         let _ = tx.send(WorkerUpdate::EngineSnapshot(Box::new(snap))).await;
         refresh_tasks_and_history(&engine, &storage, &ns, history_limit, &tx).await;
@@ -263,5 +263,102 @@ pub(super) async fn refresh_accounts(
                 })
                 .await;
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tdl_core::AppConfig;
+    use tdl_engine::EngineConfig;
+    use tdl_protocol::{BackendConfig, GrammersBackend, MediaPool, MtprotoBackend, TdlSession};
+    use tdl_storage::{SecretBackendMode, SecretStore, StorageOptions};
+
+    #[tokio::test]
+    async fn aborting_unpolled_tasks_refresh_resets_in_flight_guard() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let data_dir = tmp.path().join("state");
+        let storage = StorageHandle::open(StorageOptions::in_data_dir(&data_dir))
+            .await
+            .expect("open storage");
+        let secrets = SecretStore::open(&data_dir, SecretBackendMode::EncryptedFileOnly)
+            .expect("open secrets");
+
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind ephemeral");
+        let closed_addr = listener.local_addr().expect("addr");
+        drop(listener);
+
+        let app = AppConfig {
+            data_dir,
+            mtproto_endpoint: Some(closed_addr),
+            ..AppConfig::default()
+        };
+        let session = Arc::new(TdlSession::new(1));
+        session.set_dc_endpoint(1, closed_addr, None, false, false);
+        let backend = Arc::new(
+            GrammersBackend::connect(
+                session,
+                BackendConfig {
+                    endpoint_override: Some((1, closed_addr)),
+                    ..BackendConfig::default()
+                },
+            )
+            .await
+            .expect("connect offline backend"),
+        );
+        let engine = Arc::new(
+            EngineHandle::open(
+                EngineConfig::from_app_config(app).expect("engine cfg"),
+                storage.clone(),
+                secrets,
+                Arc::clone(&backend) as Arc<dyn MtprotoBackend>,
+                Arc::clone(&backend) as Arc<dyn MediaPool>,
+            )
+            .await
+            .expect("open engine"),
+        );
+
+        let mut bg_tasks = JoinSet::new();
+        let in_flight = Arc::new(AtomicBool::new(false));
+        let (tx, mut rx) = mpsc::channel(16);
+
+        // Spawn and immediately abort on the current_thread runtime with zero `.await` yields,
+        // guaranteeing the task is still in `Unresumed` state when aborted.
+        spawn_coalesced_tasks_refresh(
+            &mut bg_tasks,
+            &in_flight,
+            Arc::clone(&engine),
+            storage.clone(),
+            Namespace::default(),
+            16,
+            tx.clone(),
+        );
+        assert!(in_flight.load(Ordering::Acquire));
+        bg_tasks.abort_all();
+        while bg_tasks.join_next().await.is_some() {}
+        assert!(
+            !in_flight.load(Ordering::Acquire),
+            "unpolled task abort must still drop InFlightReset and clear in_flight"
+        );
+
+        // Verify a subsequent RefreshTasks tick can still spawn and complete cleanly.
+        spawn_coalesced_tasks_refresh(
+            &mut bg_tasks,
+            &in_flight,
+            Arc::clone(&engine),
+            storage.clone(),
+            Namespace::default(),
+            16,
+            tx,
+        );
+        while let Some(res) = bg_tasks.join_next().await {
+            res.expect("refresh task succeeds");
+        }
+        assert!(!in_flight.load(Ordering::Acquire));
+        assert!(rx.try_recv().is_ok(), "subsequent refresh must emit update");
+
+        drop(engine);
+        storage.shutdown().await.expect("shutdown storage");
+        backend.shutdown().await;
     }
 }
