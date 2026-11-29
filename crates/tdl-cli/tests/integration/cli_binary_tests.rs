@@ -296,3 +296,16 @@ fn pool_help_and_update_skip_user_data_dir_sqlite_init() {
         "tdl update should not initialize user data_dir SQLite DB"
     );
 }
+
+#[test]
+fn help_does_not_print_proxy_credentials_from_env() {
+    let out = Command::new(env!("CARGO_BIN_EXE_tdln"))
+        .args(["dl", "--help"])
+        .env("TDLN_PROXY", "socks5://user:hunter2@127.0.0.1:1080")
+        .output()
+        .expect("run tdln dl --help");
+    assert!(out.status.success());
+    let help = String::from_utf8_lossy(&out.stdout);
+    assert!(help.contains("[env: TDLN_PROXY]"), "{help}");
+    assert!(!help.contains("hunter2"), "{help}");
+}

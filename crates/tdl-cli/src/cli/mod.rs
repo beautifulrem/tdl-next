@@ -51,6 +51,7 @@ pub struct GlobalArgs {
         long = "proxy",
         global = true,
         env = "TDLN_PROXY",
+        hide_env_values = true,
         value_name = "URL",
         value_hint = ValueHint::Url
     )]
