@@ -2,36 +2,31 @@
 
 ## Supported versions
 
-Security fixes go into the latest release. Please upgrade before reporting.
+Security fixes ship in the latest stable release on `main`. Please upgrade before reporting.
 
 | Version | Supported |
 |---|---|
-| 0.1.x | Yes |
-| Pre-releases older than the latest release | No |
-| Go `tdl` (the [`Go`](https://github.com/beautifulrem/tdl-next/tree/Go) branch) | No |
+| `0.1.x` (`tdln`) | Yes |
+| Older pre-releases | No |
+| Archived Go `tdl` ([`Go`](https://github.com/beautifulrem/tdl-next/tree/Go) branch) | No |
 
 ## Reporting a vulnerability
 
-Please do not report security issues in public issues, discussions or pull requests.
+Do **not** open public GitHub issues, discussions, or pull requests for security vulnerabilities.
 
-Report them privately through GitHub instead: [open a private advisory](https://github.com/beautifulrem/tdl-next/security/advisories/new).
+Report vulnerabilities privately via [GitHub Security Advisories](https://github.com/beautifulrem/tdl-next/security/advisories/new) and include:
 
-A useful report includes:
+- `tdln version` output and operating system;
+- minimal reproduction steps using synthetic inputs or `tdl-testkit` (`tdl-mock-dc`);
+- concrete impact (for example credential disclosure, `SafePath` directory escape, or `dl --serve` authentication bypass).
 
-- the tdl-next version (`tdl version`) and your operating system;
-- steps to reproduce, ideally with synthetic data or the mock servers in `tdl-testkit`;
-- what an attacker could achieve, for example reading session keys, writing outside the download directory or bypassing the `--serve` token.
+Never attach real Telegram credentials, `tdata` folders, `.backup.tdln` archives, or phone numbers. We aim to acknowledge reports within 72 hours and coordinate disclosure once a fix is released.
 
-Never include real Telegram credentials, session files or phone numbers in a report.
+## Built-in security controls
 
-We aim to acknowledge reports within 72 hours, and to agree on a fix and a disclosure date with you before anything is made public. We are happy to credit you in the advisory.
+- **Zero-secret SQLite:** Auth keys and bearer tokens live in the OS keychain or an `0600` encrypted vault (`~/.tdl-next/vault.enc` using `Argon2id`/`HKDF` + `ChaCha20-Poly1305`), never in `tdln.sqlite`.
+- **Contained disk writes:** `SafePath` blocks path traversal, symlink swaps, reserved Windows device names, and Unicode bidirectional spoofing across downloads and templates.
+- **Authenticated loopback streaming:** `tdln dl --serve` binds `127.0.0.1`, requires constant-time `Authorization: Bearer <token>` checks, and serves only allowlisted `(dialog_id, message_id)` items.
+- **Verified transport & updates:** HTTPS proxies enforce `rustls` certificate validation, CDN blocks verify SHA-256 `FileHash` digests from the origin DC, and installers/`tdln update` verify SHA-256 digests against `tdln_checksums.txt`.
 
-## How tdl-next protects your data
-
-- Session keys are kept in the OS keychain or in an encrypted vault file (Argon2id and ChaCha20-Poly1305), never in the SQLite database.
-- Every output path is checked so that file names and naming templates cannot write outside the target directory.
-- `tdl dl --serve` listens on `127.0.0.1` by default, requires a bearer token and only serves the messages you selected.
-- HTTPS proxies always verify certificates, and files from Telegram's CDN are checked against the hashes from the main data center.
-- Release archives carry SHA-256 checksums and GitHub build provenance. The install scripts and `tdl update` refuse to install an archive whose checksum does not match.
-
-[docs/security.md](docs/security.md) describes the threat model and each of these protections in detail.
+Full threat model and implementation details: [docs/security.md](docs/security.md).

@@ -1,8 +1,8 @@
 tdl-next (`beautifulrem/tdl-next`) — Copyright & Third-Party Attribution Notice
 ================================================================================
 
-`tdl-next` is licensed under the GNU Affero General Public License v3.0
-(`AGPL-3.0-only`). See `LICENSE` for the full license text.
+`tdl-next` (CLI binary `tdln`) is licensed under the GNU Affero General Public
+License v3.0 (`AGPL-3.0-only`). See `LICENSE` for the full license text.
 
 1. Project Lineage & Archived Go Baseline Attribution
 -----------------------------------------------------
@@ -17,8 +17,8 @@ architectural modernization inspired by:
 2. Key Direct & Ecosystem Rust Dependencies
 -------------------------------------------
 `tdl-next` incorporates the following third-party open-source libraries via Cargo
-(full transitive license and advisory compliance is enforced by `deny.toml` and
-`cargo-audit`):
+(full transitive license and RustSec advisory compliance is enforced in CI via
+`deny.toml` and `cargo-deny`):
 
 - `grammers` (`grammers-client`, `grammers-mtsender`, `grammers-mtproto`,
   `grammers-session`, `grammers-crypto`, `grammers-tl-types` 0.12.0)
@@ -26,12 +26,12 @@ architectural modernization inspired by:
   License: `MIT OR Apache-2.0`
   Repository: https://codeberg.org/Lonami/grammers
 
-- `ratatui` (0.30.2)
+- `ratatui` (0.30.x)
   Author/Project: Ratatui Developers
   License: `MIT`
   Repository: https://github.com/ratatui/ratatui
 
-- `crossterm` (0.29.0)
+- `crossterm` (0.29.x)
   Author/Project: Timon Post and Crossterm contributors
   License: `MIT`
   Repository: https://github.com/crossterm-rs/crossterm
@@ -56,12 +56,12 @@ architectural modernization inspired by:
   License: `Apache-2.0 OR ISC OR MIT`
   Repository: https://github.com/rustls/rustls
 
-- `rusqlite` (0.43.0)
-  Author/Project: Rusqlite contributors
-  License: `MIT`
+- `rusqlite` (0.43.x) & `hashlink` (0.12.x)
+  Author/Project: Rusqlite & hashlink contributors
+  License: `MIT` (`rusqlite`), `MIT OR Apache-2.0` (`hashlink`)
   Repository: https://github.com/rusqlite/rusqlite
 
-- `keyring` (4.2.0)
+- `keyring` (4.2.x)
   Author/Project: keyring-rs contributors
   License: `MIT OR Apache-2.0`
   Repository: https://github.com/open-source-cooperative/keyring-rs
