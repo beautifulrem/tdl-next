@@ -29,8 +29,8 @@ use crate::logging::init_logging;
 use crate::output::OutputConfig;
 use crate::progress::{InlineProgressTask, InlineRenderOptions};
 
-/// Spawns OS signal listeners (`SIGINT`, `SIGTERM`) that cooperatively cancel `cancel`
-/// and record the received signal number (`2` or `15`) into `sig_num`.
+/// Spawns OS signal listeners (`SIGHUP`, `SIGINT`, `SIGTERM`) that cooperatively cancel `cancel`
+/// and record the received signal number (`1`, `2`, or `15`) into `sig_num`.
 ///
 /// Signal handlers are registered synchronously before returning so signals arriving
 /// immediately after (e.g. right after an interactive prompt prints) are never lost.
@@ -42,7 +42,8 @@ pub fn spawn_cancel_watcher(cancel: CancelToken, sig_num: Arc<AtomicI32>) -> Arc
         use tokio::signal::unix::{SignalKind, signal};
         let sigint = signal(SignalKind::interrupt()).ok();
         let sigterm = signal(SignalKind::terminate()).ok();
-        if let (Some(mut sigint), Some(mut sigterm)) = (sigint, sigterm) {
+        let sighup = signal(SignalKind::hangup()).ok();
+        if let (Some(mut sigint), Some(mut sigterm), Some(mut sighup)) = (sigint, sigterm, sighup) {
             tokio::spawn(async move {
                 tokio::select! {
                     _ = sigint.recv() => {
@@ -51,6 +52,10 @@ pub fn spawn_cancel_watcher(cancel: CancelToken, sig_num: Arc<AtomicI32>) -> Arc
                     }
                     _ = sigterm.recv() => {
                         let _ = sig_out.compare_exchange(0, 15, Ordering::AcqRel, Ordering::Acquire);
+                        cancel.cancel();
+                    }
+                    _ = sighup.recv() => {
+                        let _ = sig_out.compare_exchange(0, 1, Ordering::AcqRel, Ordering::Acquire);
                         cancel.cancel();
                     }
                     _ = cancel.cancelled() => {}

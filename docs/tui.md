@@ -65,5 +65,5 @@ Pressing `Enter` on a namespace rebinds the background transfer engine to that a
 ## Color & terminal safety
 
 - `--color auto` honors `NO_COLOR` (`mono`), `COLORTERM=truecolor|24bit` (`truecolor`), `*256color*` (`ansi256`), and falls back to `ansi16`.
-- Alternate screen, raw mode, cursor visibility, and mouse capture are restored by RAII drop guards, panic hooks, and `SIGINT`/`SIGTERM` handlers (`130`/`143`).
+- Alternate screen, raw mode, cursor visibility, and mouse capture are restored by RAII drop guards, panic hooks, and `SIGHUP`/`SIGINT`/`SIGTERM` handlers (`129`/`130`/`143`).
 - Display widths use UAX #29 grapheme segmentation (`tdl-core::text`) so CJK characters and ZWJ emoji never tear borders, and Unicode bidi overrides are stripped.

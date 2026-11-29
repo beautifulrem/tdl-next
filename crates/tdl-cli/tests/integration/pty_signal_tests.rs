@@ -198,10 +198,21 @@ if sys.argv[5] == "1":
         signal.SIGTERM,
         143,
     )
+    serve_port_3 = free_port()
+    run_ready_serve_probe(
+        [TDL, "dl", "-u", "https://t.me/c/2001/1", "--serve", "--port", str(serve_port_3), "--jsonl"],
+        signal.SIGHUP,
+        129,
+    )
 run_probe(
     [TDL, "dl", "-u", "https://t.me/c/2001/1", "-d", OUT_DIR],
     signal.SIGINT,
     130,
+)
+run_probe(
+    [TDL, "dl", "-u", "https://t.me/c/2001/1", "-d", OUT_DIR],
+    signal.SIGHUP,
+    129,
 )
 "#;
 

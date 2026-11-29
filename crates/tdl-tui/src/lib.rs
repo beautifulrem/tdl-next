@@ -83,6 +83,8 @@ async fn run_tui_inner(
     let sigint = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::interrupt())?;
     #[cfg(unix)]
     let sigterm = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
+    #[cfg(unix)]
+    let sighup = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::hangup())?;
 
     let theme = TuiTheme::from_mode(config.color_mode);
     let mut guard = TerminalGuard::enter(config.mouse_enabled)?;
@@ -102,18 +104,15 @@ async fn run_tui_inner(
 
     guard.terminal_mut().draw(|f| render(f, &mut app))?;
 
-    let exit = run_event_loop(
-        &mut guard,
-        &mut app,
-        &mut worker,
-        &config,
-        &cancel,
+    let signals = EventSignals {
         #[cfg(unix)]
-        sigint,
+        sigint: Some(sigint),
         #[cfg(unix)]
-        sigterm,
-    )
-    .await;
+        sigterm: Some(sigterm),
+        #[cfg(unix)]
+        sighup: Some(sighup),
+    };
+    let exit = run_event_loop(&mut guard, &mut app, &mut worker, &config, &cancel, signals).await;
 
     guard.restore();
     shutdown_worker(&worker_cancel, &mut worker.join_handle).await;
@@ -140,8 +139,7 @@ async fn run_event_loop(
     worker: &mut WorkerHandle,
     config: &TuiConfig,
     cancel: &CancelToken,
-    #[cfg(unix)] sigint: tokio::signal::unix::Signal,
-    #[cfg(unix)] sigterm: tokio::signal::unix::Signal,
+    signals: EventSignals,
 ) -> Result<TuiExit, TuiError> {
     let input_stop = Arc::new(AtomicBool::new(false));
     struct StopOnDrop {
@@ -205,12 +203,7 @@ async fn run_event_loop(
         config,
         cancel,
         ev_rx,
-        EventSignals {
-            #[cfg(unix)]
-            sigint: Some(sigint),
-            #[cfg(unix)]
-            sigterm: Some(sigterm),
-        },
+        signals,
     )
     .await;
     stop_guard.join_now();
@@ -222,6 +215,18 @@ struct EventSignals {
     sigint: Option<tokio::signal::unix::Signal>,
     #[cfg(unix)]
     sigterm: Option<tokio::signal::unix::Signal>,
+    #[cfg(unix)]
+    sighup: Option<tokio::signal::unix::Signal>,
+}
+
+#[cfg(unix)]
+async fn recv_signal(sig: Option<&mut tokio::signal::unix::Signal>) {
+    match sig {
+        Some(sig) => {
+            sig.recv().await;
+        }
+        None => std::future::pending().await,
+    }
 }
 
 async fn run_event_loop_with_terminal<B>(
@@ -251,24 +256,17 @@ where
         let mut draw_now = false;
 
         #[cfg(unix)]
-        let wait_sigint = async {
-            match signals.sigint.as_mut() {
-                Some(sig) => sig.recv().await,
-                None => std::future::pending::<Option<()>>().await,
-            }
-        };
+        let (wait_sigint, wait_sigterm, wait_sighup) = (
+            recv_signal(signals.sigint.as_mut()),
+            recv_signal(signals.sigterm.as_mut()),
+            recv_signal(signals.sighup.as_mut()),
+        );
         #[cfg(not(unix))]
-        let wait_sigint = tokio::signal::ctrl_c();
-
-        #[cfg(unix)]
-        let wait_sigterm = async {
-            match signals.sigterm.as_mut() {
-                Some(sig) => sig.recv().await,
-                None => std::future::pending::<Option<()>>().await,
-            }
-        };
-        #[cfg(not(unix))]
-        let wait_sigterm = std::future::pending::<Option<()>>();
+        let (wait_sigint, wait_sigterm, wait_sighup) = (
+            tokio::signal::ctrl_c(),
+            std::future::pending::<()>(),
+            std::future::pending::<()>(),
+        );
 
         tokio::select! {
             _ = wait_sigint => {
@@ -276,6 +274,9 @@ where
             }
             _ = wait_sigterm => {
                 return Ok(TuiExit::Interrupted { signal: 15 });
+            }
+            _ = wait_sighup => {
+                return Ok(TuiExit::Interrupted { signal: 1 });
             }
             _ = cancel.cancelled() => {
                 return Ok(TuiExit::Clean);
@@ -474,6 +475,8 @@ mod tests {
                     sigint: None,
                     #[cfg(unix)]
                     sigterm: None,
+                    #[cfg(unix)]
+                    sighup: None,
                 },
             ),
         )

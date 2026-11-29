@@ -276,6 +276,17 @@ assert rc != 0, f"sigterm must exit non-zero, got {rc}"
 assert ok_t, "sigterm: termios not restored"
 assert_alt_and_cursor_restored(raw, "sigterm")
 
+# 4b. SIGHUP -> 129 exit + restore
+proc, fd = spawn_pty("sighup", 80, 24)
+out = read_until(fd, rb"Transfers")
+os.killpg(os.getpgid(proc.pid), signal.SIGHUP)
+rc, rest, ok_t = drain_after_exit(fd, proc)
+os.close(fd)
+raw = out + rest
+assert rc == 129, f"sighup must exit 129, got {rc}"
+assert ok_t, "sighup: termios not restored"
+assert_alt_and_cursor_restored(raw, "sighup")
+
 # 5. Panic hook restore
 proc, fd = spawn_pty("panic", 80, 24)
 rc, raw, ok_t = drain_after_exit(fd, proc)
@@ -303,7 +314,7 @@ env["TDLN_TUI_PTY_CHILD"] = "non_tty"
 res = subprocess.run([EXE], input=b"", capture_output=True, env=env, timeout=10)
 assert res.returncode != 0, f"non_tty must fail, got {res.returncode}"
 assert b"\x1b[" not in res.stdout and b"\x1b[" not in res.stderr, "non_tty leaked ANSI escapes"
-print("pty_restore: all 7 PTY and terminal-restore checks passed")
+print("pty_restore: all 8 PTY and terminal-restore checks passed")
 "#;
 
     let status = std::process::Command::new("python3")

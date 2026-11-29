@@ -21,6 +21,7 @@ pub enum CliExit {
     Network = 4,
     Storage = 5,
     Integrity = 6,
+    SigHup = 129,
     SigInt = 130,
     SigTerm = 143,
 }
@@ -36,6 +37,7 @@ impl CliExit {
 
     pub const fn from_signal(sig: i32) -> Self {
         match sig {
+            1 => Self::SigHup,
             2 => Self::SigInt,
             15 => Self::SigTerm,
             _ => Self::General,

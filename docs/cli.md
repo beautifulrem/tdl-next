@@ -277,6 +277,7 @@ Unsigned binary extensions are blocked for security. `list` (`ls`) inspects `~/.
 | `4` | Network | Connection/RPC timeout, proxy or TLS error, SNTP failure, `--serve` bind failure. |
 | `5` | Storage / permission | SQLite or filesystem I/O error, disk full, `SafePath` rejection, `PermissionDenied`, restricted chat forwards. |
 | `6` | Integrity | SHA-256/CRC mismatch, missing message or peer (`NotFound`), invalid transfer state. |
+| `129` | `SIGHUP` | Terminated via `SIGHUP`. |
 | `130` | `SIGINT` | Interrupted via `Ctrl+C` (flushes state within bounded shutdown budget). |
 | `143` | `SIGTERM` | Terminated via `SIGTERM`. |
 
