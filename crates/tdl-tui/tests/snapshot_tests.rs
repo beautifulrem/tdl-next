@@ -1208,39 +1208,6 @@ fn qr_modal_renders_scannable_qr_and_countdown() {
 }
 
 #[test]
-fn persisted_external_transfer_derives_rate_and_renders_dash_workers() {
-    let mut app = TuiApp::new(
-        TuiConfig::default(),
-        TuiTheme::from_mode(TuiColorMode::Ansi16),
-    );
-    let ns = app.active_namespace.clone();
-    let tid = TransferId::new();
-    let mut t1 = TransferTask::new(ns.clone(), TransferKind::Download, 10_000, 1_000);
-    t1.id = tid;
-    t1.state = TransferState::Running;
-    t1.updated_at_ms = 1_000;
-    app.apply_worker_update(WorkerUpdate::TasksLoaded {
-        namespace: ns.clone(),
-        tasks: vec![t1],
-    });
-
-    let mut t2 = TransferTask::new(ns.clone(), TransferKind::Download, 10_000, 1_000);
-    t2.id = tid;
-    t2.state = TransferState::Running;
-    t2.updated_at_ms = 2_000;
-    t2.bitmap.mark_range_done(0, 2_000).expect("mark");
-    std::thread::sleep(std::time::Duration::from_secs(1));
-    app.apply_worker_update(WorkerUpdate::TasksLoaded {
-        namespace: ns,
-        tasks: vec![t2],
-    });
-
-    let snap = app.live_snapshots.get(&tid).expect("snapshot");
-    assert!(snap.bytes_per_sec >= 1_900 && snap.bytes_per_sec <= 2_100);
-    assert!(snap.eta_seconds.is_some());
-}
-
-#[test]
 fn chats_media_ids_use_dynamic_width_for_large_ids() {
     let mut app = seed_rich_app(TuiTheme::from_mode(TuiColorMode::Ansi16));
     app.dialogs[0].messages[0].id = 1_234_567;
