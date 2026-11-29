@@ -105,7 +105,8 @@ pub fn render(frame: &mut Frame<'_>, app: &mut TuiApp, area: Rect, compact_title
             ),
             !doc.connectivity.dc_options_ok,
         ));
-    } else if let Some(ref err) = app.network_error {
+    }
+    if let Some(ref err) = app.network_error {
         lines.push((
             format!("Diagnostics warning: {}", sanitize_single_line(err)),
             true,

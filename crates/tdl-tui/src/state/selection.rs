@@ -19,7 +19,10 @@ impl TuiApp {
             }
         }
         for (id, task) in &self.persisted_tasks {
-            if task.namespace == self.active_namespace && task.state.is_active() {
+            if !self.live_snapshots.contains_key(id)
+                && task.namespace == self.active_namespace
+                && task.state.is_active()
+            {
                 by_id.entry(*id).or_insert_with(|| TaskProgressSnapshot {
                     task_id: task.id,
                     namespace: task.namespace.clone(),
@@ -118,6 +121,7 @@ impl TuiApp {
     /// Moves selection in the active view by `delta` (`+1`, `-1`, etc.).
     pub fn move_selection(&mut self, delta: isize) {
         let len = self.current_list_len();
+        let prev = *self.current_selection_mut();
         let cur = self.current_selection_mut();
         if len == 0 {
             *cur = 0;
@@ -125,7 +129,10 @@ impl TuiApp {
         }
         let next = (*cur as isize + delta).clamp(0, (len - 1) as isize) as usize;
         *cur = next;
-        if self.active_view == TuiView::Chats && self.chats_focus == ChatsPaneFocus::ChatsList {
+        if next != prev
+            && self.active_view == TuiView::Chats
+            && self.chats_focus == ChatsPaneFocus::ChatsList
+        {
             self.media_selected = 0;
         }
     }
@@ -133,23 +140,24 @@ impl TuiApp {
     /// Jumps to top (`0`) or bottom (`len - 1`) of the active list.
     pub fn jump_selection(&mut self, to_end: bool) {
         let len = self.current_list_len();
+        let prev = *self.current_selection_mut();
         let cur = self.current_selection_mut();
-        *cur = if to_end && len > 0 { len - 1 } else { 0 };
-        if self.active_view == TuiView::Chats && self.chats_focus == ChatsPaneFocus::ChatsList {
+        let next = if to_end && len > 0 { len - 1 } else { 0 };
+        *cur = next;
+        if next != prev
+            && self.active_view == TuiView::Chats
+            && self.chats_focus == ChatsPaneFocus::ChatsList
+        {
             self.media_selected = 0;
         }
     }
 
     /// Total rendered diagnostic lines in the `Network` view, matching `ui::network::render`.
     pub fn network_line_count(&self) -> usize {
-        let diag_lines = if self.doctor_report.is_some() {
-            3
-        } else if self.network_error.is_some() {
-            1
-        } else {
-            0
-        };
-        2 + diag_lines
+        let doctor_lines = if self.doctor_report.is_some() { 3 } else { 0 };
+        let error_lines = usize::from(self.network_error.is_some());
+        2 + doctor_lines
+            + error_lines
             + self.pool_telemetry.lanes_per_dc.len()
             + self.pool_telemetry.active_cooldowns.len()
             + self.rate_limits.len()

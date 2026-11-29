@@ -602,6 +602,7 @@ fn bidi_controls_and_zwj_emoji_are_safe_in_rendered_buffers() {
     }
     for item in &mut app.history {
         item.destination = Some(PathBuf::from(format!("downloads/{nasty}")));
+        item.error_summary = Some(nasty.to_string());
     }
     for chat in &mut app.dialogs {
         chat.dialog.title = nasty.to_string();
@@ -612,6 +613,7 @@ fn bidi_controls_and_zwj_emoji_are_safe_in_rendered_buffers() {
         }
     }
     app.network_error = Some(nasty.to_string());
+    app.accounts_error = Some(nasty.to_string());
     app.apply_engine_event(EngineEvent::Error {
         task_id: None,
         message: nasty.to_string(),
@@ -829,4 +831,151 @@ fn tui_audit_regressions_chats_refresh_detail_toggle_overlay_paste_and_tdata_pas
             .join("\n")
             .contains("Filter: /w_")
     );
+}
+
+#[test]
+fn tui_deep_audit_regressions_modifiers_filter_status_isolation_errors_and_mouse() {
+    let mut app = seed_rich_app(TuiTheme::from_mode(TuiColorMode::Ansi16));
+    let mut terminal = Terminal::new(TestBackend::new(100, 28)).expect("term");
+
+    // 1. Normal mode ignores Ctrl/Alt-modified character shortcuts (except Ctrl+C -> Quit).
+    assert!(
+        app.handle_key(KeyEvent::new(KeyCode::Char('x'), KeyModifiers::CONTROL))
+            .is_none()
+    );
+    assert!(
+        app.handle_key(KeyEvent::new(KeyCode::Char('p'), KeyModifiers::CONTROL))
+            .is_none()
+    );
+    assert!(
+        app.handle_key(KeyEvent::new(KeyCode::Char('r'), KeyModifiers::CONTROL))
+            .is_none()
+    );
+    assert!(
+        app.handle_key(KeyEvent::new(KeyCode::Char('q'), KeyModifiers::CONTROL))
+            .is_none()
+    );
+    assert!(
+        app.handle_key(KeyEvent::new(KeyCode::Char('q'), KeyModifiers::ALT))
+            .is_none()
+    );
+    assert!(matches!(
+        app.handle_key(KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL)),
+        Some(UiCommand::Quit)
+    ));
+
+    // 2. Active filter_query does NOT suppress footer StatusBanner errors/messages.
+    app.filter_query = "work".to_string();
+    app.apply_engine_event(EngineEvent::Error {
+        task_id: None,
+        message: "auth failed".to_string(),
+        retryable: false,
+    });
+    terminal
+        .draw(|f| render(f, &mut app))
+        .expect("draw filter+status");
+    let footer_frame = buffer_lines(terminal.backend().buffer()).join("\n");
+    assert!(
+        footer_frame.contains("[/work] auth failed"),
+        "expected combined filter+error footer, got:\n{footer_frame}"
+    );
+    app.filter_query.clear();
+
+    // 3. Transfer >100% clamps to 100%, and TaskStateChanged to Paused zeroes speed & prevents stale resurrection.
+    let active_id = app.filtered_active_transfers()[0].task_id;
+    app.live_snapshots
+        .get_mut(&active_id)
+        .expect("snap")
+        .bytes_done = 15_000;
+    terminal
+        .draw(|f| render(f, &mut app))
+        .expect("draw clamped pct");
+    let pct_frame = buffer_lines(terminal.backend().buffer()).join("\n");
+    assert!(pct_frame.contains("100%"));
+    assert!(!pct_frame.contains("150%"));
+
+    app.apply_engine_event(EngineEvent::TaskStateChanged {
+        task_id: active_id,
+        from: Some(TransferState::Running),
+        to: TransferState::Paused,
+        reason: None,
+        at_ms: 2_000,
+    });
+    let paused_snap = app.live_snapshots.get(&active_id).expect("snap");
+    assert_eq!(paused_snap.bytes_per_sec, 0);
+    assert_eq!(paused_snap.active_workers, 0);
+    // Simulate stale persisted task still claiming Running: filtered_active_transfers must NOT resurrect it.
+    app.persisted_tasks.get_mut(&active_id).expect("task").state = TransferState::Running;
+    assert!(app.filtered_active_transfers().is_empty());
+
+    // 4. History detail pane shows error_summary and toggles on Enter.
+    app.history[0].final_state = TransferState::Failed;
+    app.history[0].error_summary = Some("network reset by peer".to_string());
+    app.handle_key(key(KeyCode::Char('3')));
+    terminal
+        .draw(|f| render(f, &mut app))
+        .expect("draw history");
+    let hist_txt = buffer_lines(terminal.backend().buffer()).join("\n");
+    assert!(hist_txt.contains("Selected History"));
+    assert!(hist_txt.contains("network reset by peer"));
+    app.handle_key(key(KeyCode::Enter));
+    terminal
+        .draw(|f| render(f, &mut app))
+        .expect("draw history collapsed");
+    assert!(
+        !buffer_lines(terminal.backend().buffer())
+            .join("\n")
+            .contains("Selected History")
+    );
+    app.handle_key(key(KeyCode::Enter));
+
+    // 5. Chats: mouse scroll over right-hand Media pane scrolls MediaList, and no-op chat movement preserves media_selected.
+    let mut second_media = app.dialogs[0].messages[0].clone();
+    second_media.id = 11;
+    app.dialogs[0].messages.push(second_media);
+    app.handle_key(key(KeyCode::Char('4')));
+    terminal.draw(|f| render(f, &mut app)).expect("draw chats");
+    let media_rect = app.hitboxes.secondary_list_area.expect("media hitbox");
+    app.handle_mouse(MouseEvent {
+        kind: MouseEventKind::ScrollDown,
+        column: media_rect.x + 1,
+        row: media_rect.y,
+        modifiers: KeyModifiers::NONE,
+    });
+    assert_eq!(app.chats_focus, tdl_tui::ChatsPaneFocus::MediaList);
+    assert_eq!(app.media_selected, 1);
+    assert_eq!(app.chats_selected, 0);
+    // Focus back to ChatsList and press 'k' at row 0 -> chats_selected unchanged, so media_selected stays 1.
+    app.handle_key(key(KeyCode::Char('h')));
+    app.handle_key(key(KeyCode::Char('k')));
+    assert_eq!(app.media_selected, 1);
+
+    // 6. Accounts renders accounts_error visibly, and switch_namespace purges rate_limits & pool_telemetry.
+    app.apply_engine_event(EngineEvent::RateLimitWait {
+        task_id: None,
+        dc_id: Some(2),
+        peer_id: Some(987_654_321),
+        wait_seconds: 30,
+        premium: false,
+        kind: RateLimitKind::FloodWait,
+        until_ms: 50_000,
+    });
+    app.accounts_error = Some("keyring locked".to_string());
+    app.handle_key(key(KeyCode::Char('6')));
+    terminal
+        .draw(|f| render(f, &mut app))
+        .expect("draw accounts err");
+    assert!(
+        buffer_lines(terminal.backend().buffer())
+            .join("\n")
+            .contains("keyring locked")
+    );
+
+    let _ = app.switch_namespace(Namespace::new("work").expect("work"));
+    assert!(app.rate_limits.is_empty());
+    assert_eq!(app.pool_telemetry.total_lanes, 0);
+    assert!(app.ntp_offset_ms.is_none());
+    assert!(app.accounts_error.is_none());
+    assert_eq!(app.throughput_history.len(), 1);
+    assert_eq!(app.throughput_history[0], 0);
 }

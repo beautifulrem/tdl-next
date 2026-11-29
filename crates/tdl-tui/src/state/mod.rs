@@ -153,7 +153,8 @@ impl TuiApp {
     }
 
     /// Clears cached per-account data (`dialogs`, `messages`, `history`, `persisted_tasks`,
-    /// `live_snapshots`, `doctor_report`, modals) for the active namespace.
+    /// `live_snapshots`, `pool_telemetry`, `rate_limits`, `doctor_report`, modals) for the
+    /// active namespace so private metadata never leaks across accounts.
     fn clear_active_account_data(&mut self, loading_dialogs: bool) {
         let ns = &self.active_namespace;
         self.live_snapshots.retain(|_, s| &s.namespace == ns);
@@ -164,13 +165,19 @@ impl TuiApp {
         self.dialogs_error = None;
         self.chats_focus = ChatsPaneFocus::ChatsList;
         self.auth_modal = None;
+        self.pool_telemetry = DcPoolTelemetry::default();
+        self.ntp_offset_ms = None;
         self.doctor_report = None;
         self.network_error = None;
+        self.throughput_history = VecDeque::from([0]);
+        self.rate_limits.clear();
+        self.accounts_error = None;
         self.transfers_selected = 0;
         self.queue_selected = 0;
         self.history_selected = 0;
         self.chats_selected = 0;
         self.media_selected = 0;
+        self.network_selected = 0;
     }
 
     /// Switches the active account namespace, purging cached per-account UI state
@@ -192,7 +199,7 @@ impl TuiApp {
         let total_bps: u64 = self
             .live_snapshots
             .values()
-            .filter(|s| s.state.is_active())
+            .filter(|s| s.namespace == self.active_namespace && s.state.is_active())
             .map(|s| s.bytes_per_sec)
             .fold(0u64, u64::saturating_add);
         if self.throughput_history.len() >= MAX_THROUGHPUT_SAMPLES {
@@ -239,6 +246,10 @@ impl TuiApp {
                 if let Some(snap) = self.live_snapshots.get_mut(&task_id) {
                     snap.state = to;
                     snap.updated_at_ms = at_ms;
+                    if to != TransferState::Running {
+                        snap.bytes_per_sec = 0;
+                        snap.active_workers = 0;
+                    }
                 }
                 if let Some(task) = self.persisted_tasks.get_mut(&task_id) {
                     task.state = to;
@@ -563,6 +574,7 @@ impl TuiApp {
                     }
                     QrStepOutcome::Success(info) => {
                         self.auth_modal = None;
+                        self.dialogs_error = None;
                         self.status = Some(StatusBanner {
                             is_error: false,
                             message: format!(
@@ -576,6 +588,7 @@ impl TuiApp {
             WorkerUpdate::AuthCompleted(info) => {
                 if info.namespace == self.active_namespace {
                     self.auth_modal = None;
+                    self.dialogs_error = None;
                 }
                 self.status = Some(StatusBanner {
                     is_error: false,

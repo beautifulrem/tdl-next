@@ -63,7 +63,11 @@ pub fn render(frame: &mut Frame<'_>, app: &mut TuiApp, area: Rect, compact_title
             let name = task_name(task);
             let total = task.bitmap.total_size();
             let done = task.bitmap.completed_bytes();
-            let pct = done.saturating_mul(100).checked_div(total).unwrap_or(0);
+            let pct = done
+                .saturating_mul(100)
+                .checked_div(total)
+                .unwrap_or(0)
+                .min(100);
 
             let row_str = if inner_w >= 72 {
                 let name_w = inner_w.saturating_sub(42).max(10);

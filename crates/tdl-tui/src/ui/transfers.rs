@@ -65,7 +65,8 @@ pub fn render(frame: &mut Frame<'_>, app: &mut TuiApp, area: Rect, compact_title
                     .bytes_done
                     .saturating_mul(100)
                     .checked_div(snap.total_bytes)
-                    .unwrap_or(0);
+                    .unwrap_or(0)
+                    .min(100);
 
                 let line_str = if inner_w >= 74 {
                     let name_w = inner_w.saturating_sub(48).max(10);

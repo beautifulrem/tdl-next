@@ -190,27 +190,35 @@ fn render_footer(frame: &mut Frame<'_>, app: &TuiApp, area: Rect) {
     let hint_w = display_width(hint);
 
     let left_budget = width.saturating_sub(hint_w + 1);
-    let (left_text, left_style) = if !app.filter_query.is_empty() {
-        (
+    let (left_text, left_style) = match (!app.filter_query.is_empty(), app.status.as_ref()) {
+        (true, Some(banner)) => {
+            let style = if banner.is_error {
+                app.theme.err
+            } else {
+                app.theme.ok
+            };
+            (format!("[/{}] {}", app.filter_query, banner.message), style)
+        }
+        (true, None) => (
             format!("Filter='{}' (Esc:clear)", app.filter_query),
             app.theme.key_hint,
-        )
-    } else if let Some(ref banner) = app.status {
-        let style = if banner.is_error {
-            app.theme.err
-        } else {
-            app.theme.ok
-        };
-        (banner.message.clone(), style)
-    } else {
-        (
+        ),
+        (false, Some(banner)) => {
+            let style = if banner.is_error {
+                app.theme.err
+            } else {
+                app.theme.ok
+            };
+            (banner.message.clone(), style)
+        }
+        (false, None) => (
             format!(
                 "ns:{} | mode:{}",
                 app.active_namespace,
                 app.theme.color_mode.label()
             ),
             app.theme.muted,
-        )
+        ),
     };
 
     let left_fitted = truncate_to_width(&left_text, left_budget);

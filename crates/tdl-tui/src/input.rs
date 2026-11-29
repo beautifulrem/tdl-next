@@ -67,7 +67,14 @@ impl TuiApp {
             return None;
         }
 
-        // 4. Normal mode keybindings.
+        // 4. Normal mode keybindings (ignore Ctrl/Alt-modified character shortcuts).
+        if matches!(key.code, KeyCode::Char(_))
+            && key
+                .modifiers
+                .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT)
+        {
+            return None;
+        }
         match key.code {
             KeyCode::Char('q') => Some(UiCommand::Quit),
             KeyCode::Char('?') => {
@@ -220,6 +227,9 @@ impl TuiApp {
                 AuthModal::QrLogin { .. } => return false,
             }
         }
+        if self.show_help {
+            return false;
+        }
         if self.filter_active {
             self.filter_query.push_str(&clean);
             self.clamp_selections();
@@ -266,12 +276,26 @@ impl TuiApp {
                 }
                 None
             }
-            MouseEventKind::ScrollDown => {
-                self.move_selection(1);
-                None
-            }
-            MouseEventKind::ScrollUp => {
-                self.move_selection(-1);
+            MouseEventKind::ScrollDown | MouseEventKind::ScrollUp => {
+                if self.active_view == TuiView::Chats {
+                    let col = mouse.column;
+                    let row = mouse.row;
+                    if let Some(area) = self.hitboxes.secondary_list_area
+                        && point_in_rect(col, row, area)
+                    {
+                        self.chats_focus = ChatsPaneFocus::MediaList;
+                    } else if let Some(area) = self.hitboxes.primary_list_area
+                        && point_in_rect(col, row, area)
+                    {
+                        self.chats_focus = ChatsPaneFocus::ChatsList;
+                    }
+                }
+                let delta = if matches!(mouse.kind, MouseEventKind::ScrollDown) {
+                    1
+                } else {
+                    -1
+                };
+                self.move_selection(delta);
                 None
             }
             _ => None,
@@ -279,23 +303,24 @@ impl TuiApp {
     }
 
     fn select_primary_index(&mut self, idx: usize) {
+        let prev_chat = self.chats_selected;
         match self.active_view {
             TuiView::Transfers => self.transfers_selected = idx,
             TuiView::Queue => self.queue_selected = idx,
             TuiView::History => self.history_selected = idx,
-            TuiView::Chats => {
-                self.chats_selected = idx;
-                self.media_selected = 0;
-            }
+            TuiView::Chats => self.chats_selected = idx,
             TuiView::Network => self.network_selected = idx,
             TuiView::Accounts => self.accounts_selected = idx,
         }
         self.clamp_selections();
+        if self.active_view == TuiView::Chats && self.chats_selected != prev_chat {
+            self.media_selected = 0;
+        }
     }
 
     fn handle_enter(&mut self) -> Option<UiCommand> {
         match self.active_view {
-            TuiView::Transfers | TuiView::Queue => {
+            TuiView::Transfers | TuiView::Queue | TuiView::History => {
                 self.show_transfer_detail = !self.show_transfer_detail;
                 None
             }
@@ -334,7 +359,7 @@ impl TuiApp {
                 }
                 Some(self.switch_namespace(target_ns))
             }
-            TuiView::History | TuiView::Network => None,
+            TuiView::Network => None,
         }
     }
 
@@ -429,7 +454,7 @@ impl TuiApp {
                 inspection,
                 selected_account,
             } => match key.code {
-                KeyCode::Tab => {
+                KeyCode::Tab | KeyCode::BackTab => {
                     *editing_passcode = !*editing_passcode;
                     None
                 }

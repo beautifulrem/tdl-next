@@ -21,7 +21,19 @@ pub fn render(frame: &mut Frame<'_>, app: &mut TuiApp, area: Rect, compact_title
 
     let accounts = app.filtered_accounts();
     let title = if compact_title {
-        format!("Accounts ({})", accounts.len())
+        if app.accounts_error.is_some() {
+            format!("Accounts ({}) [!]", accounts.len())
+        } else {
+            format!("Accounts ({})", accounts.len())
+        }
+    } else if let Some(ref err) = app.accounts_error
+        && settings_area.is_none()
+    {
+        format!(
+            "Accounts ({}) — Error: {}",
+            accounts.len(),
+            sanitize_single_line(err)
+        )
     } else {
         format!("Accounts & Namespaces ({}) [Enter:Switch]", accounts.len())
     };
@@ -37,9 +49,22 @@ pub fn render(frame: &mut Frame<'_>, app: &mut TuiApp, area: Rect, compact_title
     let inner_rect = block.inner(list_area);
 
     if accounts.is_empty() {
-        let msg = truncate_to_width("No accounts/namespaces configured.", inner_w);
+        let (msg, style) = if let Some(ref err) = app.accounts_error {
+            (
+                truncate_to_width(
+                    &format!("Account load error: {}", sanitize_single_line(err)),
+                    inner_w,
+                ),
+                app.theme.err,
+            )
+        } else {
+            (
+                truncate_to_width("No accounts/namespaces configured.", inner_w),
+                app.theme.muted,
+            )
+        };
         frame.render_widget(
-            Paragraph::new(Line::from(Span::styled(msg, app.theme.muted))).block(block),
+            Paragraph::new(Line::from(Span::styled(msg, style))).block(block),
             list_area,
         );
         app.hitboxes.primary_list_area = Some(inner_rect);
@@ -99,21 +124,35 @@ pub fn render(frame: &mut Frame<'_>, app: &mut TuiApp, area: Rect, compact_title
         let s_inner_w = usize::from(s_area.width.saturating_sub(2));
         let s_block = make_block(app, "Settings & Auth Actions", s_inner_w, false);
         let dl_dir = sanitize_single_line(&app.config.download_dir.display().to_string());
-        let doc_line = if let Some(ref doc) = app.doctor_report {
-            format!(
-                "Engine: threads={} limit={} pool={} part_size={}KiB",
-                doc.config.threads,
-                doc.config.limit,
-                doc.config.pool_size,
-                doc.config.part_size / 1024
-            )
+        let second_line = if let Some(ref err) = app.accounts_error {
+            Line::from(Span::styled(
+                truncate_to_width(
+                    &format!("Account load error: {}", sanitize_single_line(err)),
+                    s_inner_w,
+                ),
+                app.theme.err,
+            ))
         } else {
-            format!(
-                "Active ns: {} | history_limit={} | tick={}ms",
-                app.active_namespace,
-                app.config.history_limit,
-                app.config.tick_rate.as_millis()
-            )
+            let doc_line = if let Some(ref doc) = app.doctor_report {
+                format!(
+                    "Engine: threads={} limit={} pool={} part_size={}KiB",
+                    doc.config.threads,
+                    doc.config.limit,
+                    doc.config.pool_size,
+                    doc.config.part_size / 1024
+                )
+            } else {
+                format!(
+                    "Active ns: {} | history_limit={} | tick={}ms",
+                    app.active_namespace,
+                    app.config.history_limit,
+                    app.config.tick_rate.as_millis()
+                )
+            };
+            Line::from(Span::styled(
+                truncate_to_width(&doc_line, s_inner_w),
+                app.theme.base,
+            ))
         };
         let lines = vec![
             Line::from(Span::styled(
@@ -128,10 +167,7 @@ pub fn render(frame: &mut Frame<'_>, app: &mut TuiApp, area: Rect, compact_title
                 ),
                 app.theme.base,
             )),
-            Line::from(Span::styled(
-                truncate_to_width(&doc_line, s_inner_w),
-                app.theme.base,
-            )),
+            second_line,
             Line::from(Span::styled(
                 truncate_to_width(
                     "Actions: [c] Phone Login  [Q] QR Login  [i] Import tdata  [L] Logout",

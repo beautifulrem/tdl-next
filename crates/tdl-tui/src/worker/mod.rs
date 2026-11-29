@@ -395,6 +395,7 @@ async fn run_worker_loop(
                                 Ok(tdl_engine::LoginStepOutcome::Success(info)) => {
                                     let _ = tx.send(WorkerUpdate::AuthCompleted(info)).await;
                                     refresh_accounts(&eng, &st, &tx).await;
+                                    load_dialogs(&eng, &ns, &tx).await;
                                 }
                                 Ok(tdl_engine::LoginStepOutcome::PasswordRequired(ch)) => {
                                     let _ = tx
@@ -416,12 +417,14 @@ async fn run_worker_loop(
                     UiCommand::LoginPassword { challenge, password } => {
                         let eng = Arc::clone(&engine);
                         let st = storage.clone();
+                        let ns = active_ns.clone();
                         let tx = update_tx.clone();
                         bg_tasks.spawn(async move {
                             match eng.login_password(&challenge, &password).await {
                                 Ok(info) => {
                                     let _ = tx.send(WorkerUpdate::AuthCompleted(info)).await;
                                     refresh_accounts(&eng, &st, &tx).await;
+                                    load_dialogs(&eng, &ns, &tx).await;
                                 }
                                 Err(err) => {
                                     let _ = tx.send(WorkerUpdate::StatusBanner {
@@ -471,26 +474,33 @@ async fn run_worker_loop(
                     } => {
                         let pass_str =
                             zeroize::Zeroizing::new(String::from_utf8_lossy(&passcode).into_owned());
-                        let import_res = if let Some(dir) = path.as_deref()
-                            && let Some(idx) = account_index
-                        {
-                            engine
-                                .import_tdata_account(
-                                    dir,
-                                    &passcode,
-                                    TdataAccountSelector::ByIndex(idx),
-                                    false,
-                                )
-                                .await
-                        } else {
-                            let opts = TdataImportOptions {
-                                desktop_path: path,
-                                passcode: pass_str,
-                                account_index,
-                                user_id: None,
-                                logout_desktop: false,
-                            };
-                            engine.import_tdata(opts).await
+                        let import_fut = async {
+                            if let Some(dir) = path.as_deref()
+                                && let Some(idx) = account_index
+                            {
+                                engine
+                                    .import_tdata_account(
+                                        dir,
+                                        &passcode,
+                                        TdataAccountSelector::ByIndex(idx),
+                                        false,
+                                    )
+                                    .await
+                            } else {
+                                let opts = TdataImportOptions {
+                                    desktop_path: path,
+                                    passcode: pass_str,
+                                    account_index,
+                                    user_id: None,
+                                    logout_desktop: false,
+                                };
+                                engine.import_tdata(opts).await
+                            }
+                        };
+                        let import_res = tokio::select! {
+                            biased;
+                            () = cancel.cancelled() => break,
+                            res = import_fut => res,
                         };
                         match import_res {
                             Ok(out) => {
@@ -543,7 +553,12 @@ async fn run_worker_loop(
                         if target_is_active {
                             quiesce_worker_tasks(&mut bg_tasks, &engine, &storage).await;
                         }
-                        match engine.logout(ns.as_ref()).await {
+                        let logout_res = tokio::select! {
+                            biased;
+                            () = cancel.cancelled() => break,
+                            res = engine.logout(ns.as_ref()) => res,
+                        };
+                        match logout_res {
                             Ok(summary) => {
                                 if target_is_active {
                                     match build_engine_for_namespace(
@@ -731,13 +746,17 @@ fn spawn_qr_step(
         };
         match res {
             Ok(step) => {
+                let succeeded = matches!(step, tdl_engine::QrStepOutcome::Success(_));
                 let _ = tx
                     .send(WorkerUpdate::AuthQrStep {
-                        namespace: ns,
+                        namespace: ns.clone(),
                         step,
                     })
                     .await;
                 refresh_accounts(&eng, &st, &tx).await;
+                if succeeded {
+                    load_dialogs(&eng, &ns, &tx).await;
+                }
             }
             Err(err) => {
                 let label = if is_start {

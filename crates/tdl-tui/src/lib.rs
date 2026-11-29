@@ -283,13 +283,22 @@ where
                 match maybe_ev {
                     Some(Ok(ev)) => match ev {
                         Event::Key(key) => {
-                            if let Some(cmd) = app.handle_key(key) {
-                                if matches!(cmd, UiCommand::Quit) {
-                                    return Ok(TuiExit::Clean);
+                            if key.kind != crossterm::event::KeyEventKind::Release
+                                && key.modifiers.contains(crossterm::event::KeyModifiers::CONTROL)
+                                && matches!(key.code, crossterm::event::KeyCode::Char('l'))
+                            {
+                                let _ = terminal.clear();
+                                draw_now = true;
+                            } else {
+                                if let Some(cmd) = app.handle_key(key) {
+                                    if matches!(cmd, UiCommand::Quit) {
+                                        return Ok(TuiExit::Clean);
+                                    }
+                                    dispatch_user_command(worker, app, &mut worker_closed, cmd)
+                                        .await;
                                 }
-                                dispatch_user_command(worker, app, &mut worker_closed, cmd).await;
+                                draw_now = true;
                             }
-                            draw_now = true;
                         }
                         Event::Mouse(mouse) => {
                             if let Some(cmd) = app.handle_mouse(mouse) {
@@ -348,7 +357,6 @@ where
             _ = metrics_interval.tick(), if !worker_closed => {
                 let cmd = match app.active_view {
                     TuiView::Network => UiCommand::RefreshNetworkMetrics,
-                    TuiView::Accounts => UiCommand::RefreshAll,
                     _ => UiCommand::RefreshTasks,
                 };
                 let _ = worker.cmd_tx.try_send(cmd);
