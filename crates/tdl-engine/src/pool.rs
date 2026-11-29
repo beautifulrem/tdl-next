@@ -279,19 +279,6 @@ impl DcPoolCoordinator {
         Ok(res)
     }
 
-    /// Waits for any active DC flood cooldown and acquires an isolated [`LaneLease`].
-    pub async fn acquire_media_lane(
-        &self,
-        dc_id: i32,
-        purpose: MediaLanePurpose,
-        task_id: Option<TransferId>,
-        cancel: &CancelToken,
-    ) -> Result<LaneLease, EngineError> {
-        self.acquire_media_lane_proto(dc_id, purpose, task_id, cancel)
-            .await?
-            .map_err(EngineError::from)
-    }
-
     /// Returns current queue limits (`(small_limit, large_limit)`).
     pub fn queue_limits(&self) -> (usize, usize) {
         (

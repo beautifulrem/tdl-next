@@ -72,15 +72,6 @@ fn verify_tdf_header_and_hash(raw: &[u8]) -> Result<[u8; 4], CoreError> {
     Ok(version)
 }
 
-/// Parses and MD5-verifies a `TDF$` container from raw bytes.
-pub fn decode_tdf_file(raw: &[u8]) -> Result<TdfFile, CoreError> {
-    let version = verify_tdf_header_and_hash(raw)?;
-    Ok(TdfFile {
-        version,
-        data: raw[8..raw.len() - 16].to_vec(),
-    })
-}
-
 fn decode_tdf_owned(mut raw: Vec<u8>) -> Result<TdfFile, CoreError> {
     let version = verify_tdf_header_and_hash(&raw)?;
     raw.truncate(raw.len() - 16);

@@ -43,15 +43,6 @@ impl CooldownRegistry {
         insert_monotonic(&mut guard, dc_id, seconds, kind)
     }
 
-    /// Records a `TAKEOUT_INIT_DELAY_X` cooldown on `dc_id`.
-    pub fn record_takeout_delay(&self, dc_id: i32, seconds: u32) -> i64 {
-        let mut guard = self
-            .dc_cooldowns
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        insert_monotonic(&mut guard, dc_id, seconds, RateLimitKind::TakeoutInitDelay)
-    }
-
     /// Records a per-peer `SLOWMODE_WAIT_X` cooldown.
     pub fn record_slowmode(&self, peer_id: i64, seconds: u32) -> i64 {
         let mut guard = self

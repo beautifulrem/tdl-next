@@ -8,8 +8,8 @@ use crate::error::CoreError;
 
 pub use crypto::{
     TdfFile, account_data_prefix, compute_auth_key_id, create_legacy_local_key, create_local_key,
-    decode_tdf_file, decrypt_local, encode_tdf_file, encrypt_local, open_tdf_file,
-    tdesktop_file_key, tdesktop_md5, telegram_file_hash,
+    decrypt_local, encode_tdf_file, encrypt_local, open_tdf_file, tdesktop_file_key, tdesktop_md5,
+    telegram_file_hash,
 };
 pub use discover::{TargetOs, discover_tdata_paths, discover_tdata_paths_for};
 pub use qt::{

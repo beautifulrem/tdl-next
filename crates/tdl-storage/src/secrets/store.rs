@@ -251,12 +251,6 @@ impl SecretStore {
         }
     }
 
-    /// Deletes [`AccountCredentials`] for `namespace`.
-    pub fn delete_account(&self, namespace: &Namespace) -> Result<(), StorageError> {
-        let _guard = self.lock.lock().unwrap_or_else(|p| p.into_inner());
-        self.delete_account_locked(namespace)
-    }
-
     pub(crate) fn delete_account_returning_previous(
         &self,
         namespace: &Namespace,
@@ -406,12 +400,6 @@ impl SecretStore {
                 ServeAuthToken::new(raw.clone())
             }
         }
-    }
-
-    /// Deletes a `tdl-serve` bearer token scoped to `namespace`.
-    pub fn delete_serve_token(&self, namespace: &Namespace) -> Result<(), StorageError> {
-        let _guard = self.lock.lock().unwrap_or_else(|p| p.into_inner());
-        self.delete_serve_token_locked(namespace)
     }
 
     fn delete_serve_token_locked(&self, namespace: &Namespace) -> Result<(), StorageError> {

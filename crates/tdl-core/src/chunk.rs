@@ -42,11 +42,6 @@ impl ChunkSpec {
         let validated = validate_download_chunk(offset, limit, precise)?;
         Ok(Self::from(validated))
     }
-
-    /// Converts into [`tdl_protocol::ChunkSpec`] with validation.
-    pub fn to_protocol(self) -> Result<tdl_protocol::ChunkSpec, CoreError> {
-        self.try_into()
-    }
 }
 
 impl From<tdl_protocol::ChunkSpec> for ChunkSpec {
@@ -107,32 +102,6 @@ impl ChunkBitmap {
             total_size,
             ranges: Vec::new(),
         }
-    }
-
-    /// Reconstructs a [`ChunkBitmap`] from explicit ranges, normalizing and validating bounds.
-    pub fn from_ranges(
-        total_size: u64,
-        ranges: impl IntoIterator<Item = ByteRange>,
-    ) -> Result<Self, CoreError> {
-        let mut bm = Self::new(total_size);
-        for r in ranges {
-            if r.start > r.end {
-                return Err(CoreError::InvalidChunkSpec(format!(
-                    "inverted byte range [{}, {})",
-                    r.start, r.end
-                )));
-            }
-            if r.end > total_size {
-                return Err(CoreError::InvalidChunkSpec(format!(
-                    "range [{}, {}) exceeds total_size {}",
-                    r.start, r.end, total_size
-                )));
-            }
-            if r.start < r.end {
-                bm.mark_range_done(r.start, r.end - r.start)?;
-            }
-        }
-        Ok(bm)
     }
 
     /// Returns the total expected file size in bytes.

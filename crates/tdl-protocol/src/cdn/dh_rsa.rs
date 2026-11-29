@@ -1,6 +1,6 @@
 use std::net::SocketAddr;
 use std::sync::{Arc, OnceLock};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::Duration;
 
 use base64::Engine as _;
 use grammers_crypto::{AuthKey, check_dh_prime, factorize, rsa};
@@ -463,10 +463,6 @@ async fn generate_auth_key_with_rsa_inner(
     let pad_len = (16 - (client_buf.len() % 16)) % 16;
     client_buf.extend_from_slice(&rand_step3[256..256 + pad_len]);
     grammers_crypto::aes::ige_encrypt(&mut client_buf, &aes_key, &aes_iv);
-
-    let _now = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_default();
 
     let answer = dh_step_with_timeout(
         timeout,
