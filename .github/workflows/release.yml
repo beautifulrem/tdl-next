@@ -277,10 +277,10 @@ jobs:
 
           LAST_STABLE="$(git tag -l 'v*' --sort=-v:refname | awk '!/[-]/{print; exit}')"
           if [[ -n "$LAST_STABLE" ]]; then
-            COMMIT_LOG="$(git log --no-merges --format='- `%h` %s' "${LAST_STABLE}..${TARGET_SHA}" -n 25)"
+            COMMIT_LOG="$(git log --no-merges --format="- \`%h\` %s" "${LAST_STABLE}..${TARGET_SHA}" -n 25)"
             LOG_HEADING="### Changes since \`${LAST_STABLE}\`"
           else
-            COMMIT_LOG="$(git log --no-merges --format='- `%h` %s' "${TARGET_SHA}" -n 25)"
+            COMMIT_LOG="$(git log --no-merges --format="- \`%h\` %s" "${TARGET_SHA}" -n 25)"
             LOG_HEADING="### Recent commits"
           fi
           if [[ -z "$COMMIT_LOG" ]]; then
