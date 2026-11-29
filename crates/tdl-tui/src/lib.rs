@@ -24,6 +24,7 @@ use std::time::{Duration, Instant};
 
 use crossterm::event::Event;
 use tdl_engine::{CancelToken, EngineHandle};
+use tdl_protocol::GrammersBackend;
 use tdl_storage::StorageHandle;
 
 pub use config::{TuiColorMode, TuiConfig, TuiView};
@@ -39,7 +40,7 @@ pub use text::{
 };
 pub use theme::TuiTheme;
 pub use ui::render;
-pub use worker::{WorkerHandle, spawn_worker};
+pub use worker::{WorkerHandle, spawn_worker, spawn_worker_with_backend};
 
 /// Launches the fullscreen TUI using `engine` and an explicit `storage` handle.
 ///
@@ -48,6 +49,40 @@ pub use worker::{WorkerHandle, spawn_worker};
 /// handles `SIGINT`/`SIGTERM` cleanly, and restores terminal state before returning.
 pub async fn run_tui(
     engine: Arc<EngineHandle>,
+    storage: StorageHandle,
+    config: TuiConfig,
+    cancel: CancelToken,
+) -> Result<TuiExit, TuiError> {
+    run_tui_inner(engine, None, None, storage, config, cancel).await
+}
+
+/// Convenience wrapper for [`run_tui`] deriving `storage` from `engine.storage().clone()`.
+pub async fn run_tui_with_engine(
+    engine: Arc<EngineHandle>,
+    config: TuiConfig,
+    cancel: CancelToken,
+) -> Result<TuiExit, TuiError> {
+    let storage = engine.storage().clone();
+    run_tui_inner(engine, None, None, storage, config, cancel).await
+}
+
+/// Launches the fullscreen TUI while transferring lifecycle ownership of `initial_backend`
+/// and preserving `ntp_server` across runtime namespace switches.
+pub async fn run_tui_with_backend(
+    engine: Arc<EngineHandle>,
+    initial_backend: Option<Arc<GrammersBackend>>,
+    ntp_server: Option<String>,
+    config: TuiConfig,
+    cancel: CancelToken,
+) -> Result<TuiExit, TuiError> {
+    let storage = engine.storage().clone();
+    run_tui_inner(engine, initial_backend, ntp_server, storage, config, cancel).await
+}
+
+async fn run_tui_inner(
+    engine: Arc<EngineHandle>,
+    initial_backend: Option<Arc<GrammersBackend>>,
+    ntp_server: Option<String>,
     storage: StorageHandle,
     config: TuiConfig,
     cancel: CancelToken,
@@ -66,7 +101,14 @@ pub async fn run_tui(
     app.on_resize(size.width, size.height);
 
     let worker_cancel = cancel.child_token();
-    let mut worker = spawn_worker(engine, storage, config.clone(), worker_cancel.clone());
+    let mut worker = spawn_worker_with_backend(
+        engine,
+        initial_backend,
+        ntp_server,
+        storage,
+        config.clone(),
+        worker_cancel.clone(),
+    );
 
     guard.terminal_mut().draw(|f| render(f, &mut app))?;
 
@@ -87,16 +129,6 @@ pub async fn run_tui(
     let _ = tokio::time::timeout(Duration::from_millis(400), worker.join_handle).await;
     guard.restore();
     exit
-}
-
-/// Convenience wrapper for [`run_tui`] deriving `storage` from `engine.storage().clone()`.
-pub async fn run_tui_with_engine(
-    engine: Arc<EngineHandle>,
-    config: TuiConfig,
-    cancel: CancelToken,
-) -> Result<TuiExit, TuiError> {
-    let storage = engine.storage().clone();
-    run_tui(engine, storage, config, cancel).await
 }
 
 async fn run_event_loop(

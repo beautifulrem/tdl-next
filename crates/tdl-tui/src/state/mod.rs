@@ -152,16 +152,15 @@ impl TuiApp {
         }
     }
 
-    /// Switches the active account namespace, purging cached per-account UI state
-    /// (`dialogs`, `messages`, `history`, `persisted_tasks`, modals) so private data
-    /// from the previous namespace never leaks across accounts.
-    pub fn switch_namespace(&mut self, ns: Namespace) -> UiCommand {
-        self.active_namespace = ns.clone();
-        self.live_snapshots.retain(|_, s| s.namespace == ns);
+    /// Clears cached per-account data (`dialogs`, `messages`, `history`, `persisted_tasks`,
+    /// `live_snapshots`, `doctor_report`, modals) for the active namespace.
+    fn clear_active_account_data(&mut self, loading_dialogs: bool) {
+        let ns = &self.active_namespace;
+        self.live_snapshots.retain(|_, s| &s.namespace == ns);
         self.persisted_tasks.clear();
         self.history.clear();
         self.dialogs.clear();
-        self.dialogs_loading = true;
+        self.dialogs_loading = loading_dialogs;
         self.dialogs_error = None;
         self.chats_focus = ChatsPaneFocus::ChatsList;
         self.auth_modal = None;
@@ -172,6 +171,14 @@ impl TuiApp {
         self.history_selected = 0;
         self.chats_selected = 0;
         self.media_selected = 0;
+    }
+
+    /// Switches the active account namespace, purging cached per-account UI state
+    /// (`dialogs`, `messages`, `history`, `persisted_tasks`, modals) so private data
+    /// from the previous namespace never leaks across accounts.
+    pub fn switch_namespace(&mut self, ns: Namespace) -> UiCommand {
+        self.active_namespace = ns.clone();
+        self.clear_active_account_data(true);
         self.status = Some(StatusBanner {
             is_error: false,
             message: format!("Switched active namespace to '{ns}'"),
@@ -205,6 +212,9 @@ impl TuiApp {
                 total_bytes,
                 destination: _,
             } => {
+                if namespace != self.active_namespace {
+                    return;
+                }
                 self.live_snapshots
                     .entry(task_id)
                     .or_insert(TaskProgressSnapshot {
@@ -237,6 +247,9 @@ impl TuiApp {
                 needs_clamp = true;
             }
             EngineEvent::TransferProgress(snap) => {
+                if snap.namespace != self.active_namespace {
+                    return;
+                }
                 let state_changed = self
                     .live_snapshots
                     .get(&snap.task_id)
@@ -302,7 +315,9 @@ impl TuiApp {
             WorkerUpdate::EngineEvent(_) => unreachable!(),
             WorkerUpdate::EngineSnapshot(snap) => {
                 for t in snap.tasks {
-                    self.live_snapshots.insert(t.task_id, t);
+                    if t.namespace == self.active_namespace {
+                        self.live_snapshots.insert(t.task_id, t);
+                    }
                 }
                 self.pool_telemetry = snap.pool;
             }
@@ -343,7 +358,14 @@ impl TuiApp {
                     self.history = history;
                 }
             }
-            WorkerUpdate::DialogsLoaded { dialogs, error } => {
+            WorkerUpdate::DialogsLoaded {
+                namespace,
+                dialogs,
+                error,
+            } => {
+                if namespace != self.active_namespace {
+                    return;
+                }
                 self.dialogs_loading = false;
                 self.dialogs_error = error;
                 if !dialogs.is_empty() || self.dialogs_error.is_none() {
@@ -375,11 +397,15 @@ impl TuiApp {
                 }
             }
             WorkerUpdate::ChatMediaLoaded {
+                namespace,
                 peer,
                 topics,
                 messages,
                 error,
             } => {
+                if namespace != self.active_namespace {
+                    return;
+                }
                 if let Some(entry) = self
                     .dialogs
                     .iter_mut()
@@ -393,18 +419,26 @@ impl TuiApp {
                 }
             }
             WorkerUpdate::NetworkMetricsLoaded {
+                namespace,
                 pool,
                 ntp_offset_ms,
             } => {
+                if namespace != self.active_namespace {
+                    return;
+                }
                 self.pool_telemetry = pool;
                 self.ntp_offset_ms = ntp_offset_ms;
             }
             WorkerUpdate::NetworkDiagnosticsLoaded {
+                namespace,
                 pool,
                 ntp_offset_ms,
                 doctor,
                 error,
             } => {
+                if namespace != self.active_namespace {
+                    return;
+                }
                 self.pool_telemetry = pool;
                 self.ntp_offset_ms = ntp_offset_ms;
                 if let Some(rep) = doctor {
@@ -460,7 +494,21 @@ impl TuiApp {
                 }
                 self.accounts = merged.into_values().collect();
             }
-            WorkerUpdate::AuthCodeSent(token) => {
+            WorkerUpdate::NamespaceSwitchFailed {
+                active_namespace,
+                message,
+            } => {
+                self.active_namespace = active_namespace;
+                self.dialogs_loading = false;
+                self.status = Some(StatusBanner {
+                    is_error: true,
+                    message: sanitize_single_line(&message),
+                });
+            }
+            WorkerUpdate::AuthCodeSent { namespace, token } => {
+                if namespace != self.active_namespace {
+                    return;
+                }
                 self.auth_modal = Some(AuthModal::CodeInput {
                     token,
                     code: Zeroizing::new(String::new()),
@@ -470,7 +518,13 @@ impl TuiApp {
                     message: "Login code requested; enter code to complete sign-in".to_string(),
                 });
             }
-            WorkerUpdate::AuthPasswordRequired(challenge) => {
+            WorkerUpdate::AuthPasswordRequired {
+                namespace,
+                challenge,
+            } => {
+                if namespace != self.active_namespace {
+                    return;
+                }
                 self.auth_modal = Some(AuthModal::PasswordInput {
                     challenge,
                     password: Zeroizing::new(String::new()),
@@ -480,37 +534,45 @@ impl TuiApp {
                     message: "2FA password required".to_string(),
                 });
             }
-            WorkerUpdate::AuthQrStep(step) => match step {
-                QrStepOutcome::Token {
-                    login_url,
-                    expires_unix,
-                    ..
-                } => {
-                    self.auth_modal = Some(AuthModal::QrLogin {
+            WorkerUpdate::AuthQrStep { namespace, step } => {
+                if namespace != self.active_namespace {
+                    return;
+                }
+                match step {
+                    QrStepOutcome::Token {
                         login_url,
                         expires_unix,
-                        status: "Waiting for scan (press Enter to poll, Esc to cancel)".to_string(),
-                    });
+                        ..
+                    } => {
+                        self.auth_modal = Some(AuthModal::QrLogin {
+                            login_url,
+                            expires_unix,
+                            status: "Waiting for scan (press Enter to poll, Esc to cancel)"
+                                .to_string(),
+                        });
+                    }
+                    QrStepOutcome::PasswordRequired(challenge) => {
+                        self.auth_modal = Some(AuthModal::PasswordInput {
+                            challenge,
+                            password: Zeroizing::new(String::new()),
+                        });
+                    }
+                    QrStepOutcome::Success(info) => {
+                        self.auth_modal = None;
+                        self.status = Some(StatusBanner {
+                            is_error: false,
+                            message: format!(
+                                "QR login succeeded for ns '{}' (user {})",
+                                info.namespace, info.user_id
+                            ),
+                        });
+                    }
                 }
-                QrStepOutcome::PasswordRequired(challenge) => {
-                    self.auth_modal = Some(AuthModal::PasswordInput {
-                        challenge,
-                        password: Zeroizing::new(String::new()),
-                    });
-                }
-                QrStepOutcome::Success(info) => {
-                    self.auth_modal = None;
-                    self.status = Some(StatusBanner {
-                        is_error: false,
-                        message: format!(
-                            "QR login succeeded for ns '{}' (user {})",
-                            info.namespace, info.user_id
-                        ),
-                    });
-                }
-            },
+            }
             WorkerUpdate::AuthCompleted(info) => {
-                self.auth_modal = None;
+                if info.namespace == self.active_namespace {
+                    self.auth_modal = None;
+                }
                 self.status = Some(StatusBanner {
                     is_error: false,
                     message: format!(
@@ -531,7 +593,9 @@ impl TuiApp {
                 }
             }
             WorkerUpdate::TdataImported(outcome) => {
-                self.auth_modal = None;
+                if outcome.session.namespace == self.active_namespace {
+                    self.auth_modal = None;
+                }
                 self.status = Some(StatusBanner {
                     is_error: false,
                     message: format!(
@@ -541,6 +605,10 @@ impl TuiApp {
                 });
             }
             WorkerUpdate::LoggedOut(summary) => {
+                if summary.namespace == self.active_namespace {
+                    self.live_snapshots.clear();
+                    self.clear_active_account_data(false);
+                }
                 self.status = Some(StatusBanner {
                     is_error: false,
                     message: format!(
@@ -585,6 +653,7 @@ mod tests {
         };
 
         app.apply_worker_update(WorkerUpdate::DialogsLoaded {
+            namespace: Namespace::default(),
             dialogs: vec![
                 DialogSummary {
                     peer: user_peer.clone(),
@@ -611,6 +680,7 @@ mod tests {
         });
 
         app.apply_worker_update(WorkerUpdate::ChatMediaLoaded {
+            namespace: Namespace::default(),
             peer: chan_peer.clone(),
             topics: Vec::new(),
             messages: vec![MessageSummary {

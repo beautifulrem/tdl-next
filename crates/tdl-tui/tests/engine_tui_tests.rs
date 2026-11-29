@@ -14,13 +14,18 @@ use tdl_storage::{SecretBackendMode, SecretStore, StorageHandle, StorageOptions}
 use tdl_testkit::{MockChannelSpec, MockMessageSpec, MockTelegramCluster};
 use tdl_tui::{
     TuiApp, TuiColorMode, TuiConfig, TuiTheme, TuiView, UiCommand, WorkerUpdate, render,
-    spawn_worker,
+    spawn_worker, spawn_worker_with_backend,
 };
 use tempfile::tempdir;
 
-async fn setup_test_engine(
+async fn setup_test_engine_with_backend(
     cluster: Option<&MockTelegramCluster>,
-) -> (tempfile::TempDir, Arc<EngineHandle>, StorageHandle) {
+) -> (
+    tempfile::TempDir,
+    Arc<EngineHandle>,
+    Arc<GrammersBackend>,
+    StorageHandle,
+) {
     let tmp = tempdir().expect("tempdir");
     let data_dir = tmp.path().join("state");
     let storage = StorageHandle::open(StorageOptions::in_data_dir(&data_dir))
@@ -82,6 +87,13 @@ async fn setup_test_engine(
         .await
         .expect("open engine"),
     );
+    (tmp, engine, backend, storage)
+}
+
+async fn setup_test_engine(
+    cluster: Option<&MockTelegramCluster>,
+) -> (tempfile::TempDir, Arc<EngineHandle>, StorageHandle) {
+    let (tmp, engine, _backend, storage) = setup_test_engine_with_backend(cluster).await;
     (tmp, engine, storage)
 }
 
@@ -350,7 +362,8 @@ async fn switch_namespace_clears_stale_dialogs_and_rebinds_worker_engine() {
         })
         .await;
 
-    let (tmp, engine, storage) = setup_test_engine(Some(&cluster_a)).await;
+    let (tmp, engine, initial_backend, storage) =
+        setup_test_engine_with_backend(Some(&cluster_a)).await;
     let ns_work = Namespace::new("work").expect("work ns");
 
     // Persist authenticated session for `work` pointing at `cluster_b` in the shared store.
@@ -371,8 +384,10 @@ async fn switch_namespace_clears_stale_dialogs_and_rebinds_worker_engine() {
         ..TuiConfig::default()
     };
     let cancel = CancelToken::new();
-    let mut worker = spawn_worker(
+    let mut worker = spawn_worker_with_backend(
         Arc::clone(&engine),
+        Some(initial_backend),
+        Some("127.0.0.1:1".to_string()),
         storage.clone(),
         cfg.clone(),
         cancel.clone(),
@@ -417,7 +432,106 @@ async fn switch_namespace_clears_stale_dialogs_and_rebinds_worker_engine() {
     assert_eq!(app.dialogs.len(), 1);
     assert_eq!(app.dialogs[0].dialog.title, "Work Secret Channel");
 
-    // 3. Logging out `work` purges `work` without touching `default`.
+    // 2b. Stale updates from `default` must be ignored while `work` is active.
+    app.apply_worker_update(WorkerUpdate::DialogsLoaded {
+        namespace: Namespace::default(),
+        dialogs: vec![],
+        error: None,
+    });
+    app.apply_engine_event(EngineEvent::TaskAdded {
+        task_id: tdl_core::TransferId::new(),
+        namespace: Namespace::default(),
+        kind: TransferKind::Download,
+        total_bytes: 4096,
+        destination: None,
+    });
+    assert_eq!(
+        app.dialogs[0].dialog.title, "Work Secret Channel",
+        "stale default DialogsLoaded must not overwrite work dialogs"
+    );
+    assert!(
+        app.live_snapshots.is_empty(),
+        "stale default TaskAdded must not leak into work live_snapshots"
+    );
+
+    // 2c. Failed switch to a corrupt namespace must NOT kill `work`'s backend or strand the worker.
+    let ns_broken = Namespace::new("broken").expect("broken ns");
+    storage
+        .save_session_split(
+            engine.secrets(),
+            &ns_broken,
+            &tdl_core::AppProfile::builtin(),
+            Some(9999),
+            &cluster_b.build_client_session().export_snapshot(),
+            1_700_000_100,
+        )
+        .await
+        .expect("seed broken session");
+    storage
+        .save_dc_endpoints(
+            &ns_broken,
+            &[tdl_storage::DcEndpointRecord {
+                dc_id: 1,
+                ipv4: "invalid_ipv4_addr".to_string(),
+                ipv6: "[::]:0".to_string(),
+                media_only_addr: None,
+                cdn_addr: None,
+            }],
+            1_700_000_101,
+        )
+        .await
+        .expect("corrupt broken dc endpoint");
+
+    let fail_cmd = app.switch_namespace(ns_broken);
+    worker
+        .cmd_tx
+        .send(fail_cmd)
+        .await
+        .expect("send failing switch");
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    while (app.active_namespace != ns_work || app.dialogs.is_empty())
+        && tokio::time::Instant::now() < deadline
+    {
+        if let Ok(Some(upd)) =
+            tokio::time::timeout(Duration::from_millis(100), worker.update_rx.recv()).await
+        {
+            app.apply_worker_update(upd);
+        }
+    }
+    assert_eq!(
+        app.active_namespace, ns_work,
+        "failed namespace switch must revert TuiApp active_namespace"
+    );
+    assert_eq!(
+        app.dialogs.len(),
+        1,
+        "previous namespace backend must remain live after failed switch"
+    );
+    assert_eq!(app.dialogs[0].dialog.title, "Work Secret Channel");
+
+    // 2d. Verify `configured_ntp` was preserved across namespace switches.
+    worker
+        .cmd_tx
+        .send(UiCommand::RefreshNetworkDiagnostics)
+        .await
+        .expect("refresh net");
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    while app.doctor_report.is_none() && tokio::time::Instant::now() < deadline {
+        if let Ok(Some(upd)) =
+            tokio::time::timeout(Duration::from_millis(100), worker.update_rx.recv()).await
+        {
+            app.apply_worker_update(upd);
+        }
+    }
+    assert_eq!(
+        app.doctor_report
+            .as_ref()
+            .and_then(|r| r.ntp.configured_server.as_deref()),
+        Some("127.0.0.1:1"),
+        "configured ntp_server must survive SwitchNamespace"
+    );
+
+    // 3. Logging out `work` purges `work` private UI state immediately and keeps it empty.
     worker
         .cmd_tx
         .send(UiCommand::Logout(None))
@@ -437,6 +551,20 @@ async fn switch_namespace_clears_stale_dialogs_and_rebinds_worker_engine() {
         }
     }
     assert!(saw_logout, "expected LoggedOut for work namespace");
+    assert!(
+        app.dialogs.is_empty(),
+        "LoggedOut must purge active namespace private dialogs"
+    );
+    assert!(app.persisted_tasks.is_empty());
+    assert!(app.live_snapshots.is_empty());
+
+    // Drain any follow-up worker updates (AccountsLoaded, TasksLoaded) and confirm dialogs stay empty.
+    while let Ok(Some(upd)) =
+        tokio::time::timeout(Duration::from_millis(80), worker.update_rx.recv()).await
+    {
+        app.apply_worker_update(upd);
+    }
+    assert!(app.dialogs.is_empty());
 
     cancel.cancel();
     let _ = worker.join_handle.await;

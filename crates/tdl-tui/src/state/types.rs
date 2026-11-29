@@ -275,20 +275,24 @@ pub enum WorkerUpdate {
         history: Vec<TransferHistoryEntry>,
     },
     DialogsLoaded {
+        namespace: Namespace,
         dialogs: Vec<DialogSummary>,
         error: Option<String>,
     },
     ChatMediaLoaded {
+        namespace: Namespace,
         peer: PeerRefData,
         topics: Vec<ForumTopicSummary>,
         messages: Vec<MessageSummary>,
         error: Option<String>,
     },
     NetworkMetricsLoaded {
+        namespace: Namespace,
         pool: DcPoolTelemetry,
         ntp_offset_ms: Option<i64>,
     },
     NetworkDiagnosticsLoaded {
+        namespace: Namespace,
         pool: DcPoolTelemetry,
         ntp_offset_ms: Option<i64>,
         doctor: Option<Box<DoctorReport>>,
@@ -299,9 +303,22 @@ pub enum WorkerUpdate {
         namespaces: Vec<NamespaceRecord>,
         error: Option<String>,
     },
-    AuthCodeSent(CodeToken),
-    AuthPasswordRequired(TwoFactorChallenge),
-    AuthQrStep(QrStepOutcome),
+    NamespaceSwitchFailed {
+        active_namespace: Namespace,
+        message: String,
+    },
+    AuthCodeSent {
+        namespace: Namespace,
+        token: CodeToken,
+    },
+    AuthPasswordRequired {
+        namespace: Namespace,
+        challenge: TwoFactorChallenge,
+    },
+    AuthQrStep {
+        namespace: Namespace,
+        step: QrStepOutcome,
+    },
     AuthCompleted(AuthSessionInfo),
     TdataInspected(TdataInspection),
     TdataImported(TdataImportOutcome),

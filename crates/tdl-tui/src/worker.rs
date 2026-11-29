@@ -38,11 +38,31 @@ pub fn spawn_worker(
     config: TuiConfig,
     cancel: CancelToken,
 ) -> WorkerHandle {
+    spawn_worker_with_backend(engine, None, None, storage, config, cancel)
+}
+
+/// Spawns the background TUI worker with optional startup `GrammersBackend` lifecycle
+/// ownership and preserved `ntp_server` configuration across namespace switches.
+pub fn spawn_worker_with_backend(
+    engine: Arc<EngineHandle>,
+    initial_backend: Option<Arc<GrammersBackend>>,
+    ntp_server: Option<String>,
+    storage: StorageHandle,
+    config: TuiConfig,
+    cancel: CancelToken,
+) -> WorkerHandle {
     let (cmd_tx, cmd_rx) = mpsc::channel(CMD_CHANNEL_CAP);
     let (update_tx, update_rx) = mpsc::channel(UPDATE_CHANNEL_CAP);
 
     let join_handle = tokio::spawn(run_worker_loop(
-        engine, storage, config, cancel, cmd_rx, update_tx,
+        engine,
+        initial_backend,
+        ntp_server,
+        storage,
+        config,
+        cancel,
+        cmd_rx,
+        update_tx,
     ));
 
     WorkerHandle {
@@ -52,8 +72,11 @@ pub fn spawn_worker(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn run_worker_loop(
     mut engine: Arc<EngineHandle>,
+    initial_backend: Option<Arc<GrammersBackend>>,
+    ntp_server: Option<String>,
     storage: StorageHandle,
     config: TuiConfig,
     cancel: CancelToken,
@@ -62,7 +85,8 @@ async fn run_worker_loop(
 ) {
     let mut active_ns = config.namespace.clone();
     let base_app_profile = engine.config().app.app_profile.clone();
-    let mut switched_backend: Option<Arc<GrammersBackend>> = None;
+    let configured_ntp = ntp_server.or_else(|| engine.config().app.ntp_server.clone());
+    let mut managed_backend: Option<Arc<GrammersBackend>> = initial_backend;
     let mut event_rx = engine.subscribe();
     let mut bg_tasks: JoinSet<()> = JoinSet::new();
 
@@ -71,6 +95,7 @@ async fn run_worker_loop(
         let eng = Arc::clone(&engine);
         let st = storage.clone();
         let ns = active_ns.clone();
+        let ntp = configured_ntp.clone();
         let tx = update_tx.clone();
         let hist_limit = config.history_limit;
         let initial_view = config.initial_view;
@@ -88,9 +113,9 @@ async fn run_worker_loop(
             refresh_tasks_and_history(&eng, &st, &ns, hist_limit, &tx).await;
             refresh_accounts(&eng, &st, &tx).await;
             if initial_view == TuiView::Chats {
-                load_dialogs(&eng, &tx).await;
+                load_dialogs(&eng, &ns, &tx).await;
             } else if initial_view == TuiView::Network {
-                refresh_network(&eng, &tx).await;
+                refresh_network(&eng, &ns, ntp.as_deref(), &tx).await;
             }
         });
     }
@@ -160,18 +185,11 @@ async fn run_worker_loop(
                         });
                     }
                     UiCommand::SwitchNamespace(ns) => {
-                        active_ns = ns.clone();
-                        bg_tasks.abort_all();
-                        while bg_tasks.join_next().await.is_some() {}
-                        engine.cancel_all().await;
                         let _ = storage.flush().await;
-                        if let Some(prev_backend) = switched_backend.take() {
-                            prev_backend.shutdown().await;
-                        }
-
                         match build_engine_for_namespace(
                             engine.config(),
                             &base_app_profile,
+                            configured_ntp.as_deref(),
                             &storage,
                             engine.secrets(),
                             &ns,
@@ -179,9 +197,16 @@ async fn run_worker_loop(
                         .await
                         {
                             Ok((new_eng, new_backend)) => {
+                                bg_tasks.abort_all();
+                                while bg_tasks.join_next().await.is_some() {}
+                                engine.cancel_all().await;
+                                let _ = storage.flush().await;
+                                if let Some(prev_backend) = managed_backend.replace(new_backend) {
+                                    prev_backend.shutdown().await;
+                                }
+                                active_ns = ns.clone();
                                 engine = new_eng;
                                 event_rx = engine.subscribe();
-                                switched_backend = Some(new_backend);
 
                                 let eng = Arc::clone(&engine);
                                 let st = storage.clone();
@@ -193,18 +218,32 @@ async fn run_worker_loop(
                                         tx.send(WorkerUpdate::EngineSnapshot(Box::new(snap))).await;
                                     refresh_tasks_and_history(&eng, &st, &ns, limit, &tx).await;
                                     refresh_accounts(&eng, &st, &tx).await;
-                                    load_dialogs(&eng, &tx).await;
+                                    load_dialogs(&eng, &ns, &tx).await;
                                 });
                             }
                             Err(err) => {
                                 let _ = update_tx
-                                    .send(WorkerUpdate::StatusBanner {
-                                        is_error: true,
+                                    .send(WorkerUpdate::NamespaceSwitchFailed {
+                                        active_namespace: active_ns.clone(),
                                         message: format!(
                                             "Failed to switch engine to '{ns}': {err}"
                                         ),
                                     })
                                     .await;
+                                let eng = Arc::clone(&engine);
+                                let st = storage.clone();
+                                let revert_ns = active_ns.clone();
+                                let tx = update_tx.clone();
+                                let limit = config.history_limit;
+                                bg_tasks.spawn(async move {
+                                    let snap = eng.snapshot().await;
+                                    let _ =
+                                        tx.send(WorkerUpdate::EngineSnapshot(Box::new(snap))).await;
+                                    refresh_tasks_and_history(&eng, &st, &revert_ns, limit, &tx)
+                                        .await;
+                                    refresh_accounts(&eng, &st, &tx).await;
+                                    load_dialogs(&eng, &revert_ns, &tx).await;
+                                });
                             }
                         }
                     }
@@ -453,13 +492,15 @@ async fn run_worker_loop(
                     }
                     UiCommand::LoadDialogs => {
                         let eng = Arc::clone(&engine);
+                        let ns = active_ns.clone();
                         let tx = update_tx.clone();
                         bg_tasks.spawn(async move {
-                            load_dialogs(&eng, &tx).await;
+                            load_dialogs(&eng, &ns, &tx).await;
                         });
                     }
                     UiCommand::LoadChatMedia { peer, is_forum } => {
                         let eng = Arc::clone(&engine);
+                        let ns = active_ns.clone();
                         let tx = update_tx.clone();
                         bg_tasks.spawn(async move {
                             let topics = if is_forum {
@@ -475,6 +516,7 @@ async fn run_worker_loop(
                                 Ok(messages) => {
                                     let _ = tx
                                         .send(WorkerUpdate::ChatMediaLoaded {
+                                            namespace: ns,
                                             peer,
                                             topics,
                                             messages,
@@ -485,6 +527,7 @@ async fn run_worker_loop(
                                 Err(err) => {
                                     let _ = tx
                                         .send(WorkerUpdate::ChatMediaLoaded {
+                                            namespace: ns,
                                             peer,
                                             topics,
                                             messages: Vec::new(),
@@ -563,25 +606,34 @@ async fn run_worker_loop(
                     }
                     UiCommand::RefreshNetworkMetrics => {
                         let eng = Arc::clone(&engine);
+                        let ns = active_ns.clone();
                         let tx = update_tx.clone();
                         bg_tasks.spawn(async move {
-                            refresh_network_metrics(&eng, &tx).await;
+                            refresh_network_metrics(&eng, &ns, &tx).await;
                         });
                     }
                     UiCommand::RefreshNetworkDiagnostics => {
                         let eng = Arc::clone(&engine);
+                        let ns = active_ns.clone();
+                        let ntp = configured_ntp.clone();
                         let tx = update_tx.clone();
                         bg_tasks.spawn(async move {
-                            refresh_network(&eng, &tx).await;
+                            refresh_network(&eng, &ns, ntp.as_deref(), &tx).await;
                         });
                     }
                     UiCommand::LoginCodeStart { phone } => {
                         let eng = Arc::clone(&engine);
+                        let ns = active_ns.clone();
                         let tx = update_tx.clone();
                         bg_tasks.spawn(async move {
                             match eng.login_code_start(&phone).await {
                                 Ok(token) => {
-                                    let _ = tx.send(WorkerUpdate::AuthCodeSent(token)).await;
+                                    let _ = tx
+                                        .send(WorkerUpdate::AuthCodeSent {
+                                            namespace: ns,
+                                            token,
+                                        })
+                                        .await;
                                 }
                                 Err(err) => {
                                     let _ = tx.send(WorkerUpdate::StatusBanner {
@@ -595,6 +647,7 @@ async fn run_worker_loop(
                     UiCommand::LoginCodeComplete { token, code } => {
                         let eng = Arc::clone(&engine);
                         let st = storage.clone();
+                        let ns = active_ns.clone();
                         let tx = update_tx.clone();
                         bg_tasks.spawn(async move {
                             match eng.login_code_complete(&token, &code).await {
@@ -603,7 +656,12 @@ async fn run_worker_loop(
                                     refresh_accounts(&eng, &st, &tx).await;
                                 }
                                 Ok(tdl_engine::LoginStepOutcome::PasswordRequired(ch)) => {
-                                    let _ = tx.send(WorkerUpdate::AuthPasswordRequired(ch)).await;
+                                    let _ = tx
+                                        .send(WorkerUpdate::AuthPasswordRequired {
+                                            namespace: ns,
+                                            challenge: ch,
+                                        })
+                                        .await;
                                 }
                                 Err(err) => {
                                     let _ = tx.send(WorkerUpdate::StatusBanner {
@@ -636,11 +694,17 @@ async fn run_worker_loop(
                     UiCommand::LoginQrStart => {
                         let eng = Arc::clone(&engine);
                         let st = storage.clone();
+                        let ns = active_ns.clone();
                         let tx = update_tx.clone();
                         bg_tasks.spawn(async move {
                             match eng.login_qr_start(&[]).await {
                                 Ok(step) => {
-                                    let _ = tx.send(WorkerUpdate::AuthQrStep(step)).await;
+                                    let _ = tx
+                                        .send(WorkerUpdate::AuthQrStep {
+                                            namespace: ns,
+                                            step,
+                                        })
+                                        .await;
                                     refresh_accounts(&eng, &st, &tx).await;
                                 }
                                 Err(err) => {
@@ -655,11 +719,17 @@ async fn run_worker_loop(
                     UiCommand::LoginQrStep => {
                         let eng = Arc::clone(&engine);
                         let st = storage.clone();
+                        let ns = active_ns.clone();
                         let tx = update_tx.clone();
                         bg_tasks.spawn(async move {
                             match eng.login_qr_step(&[]).await {
                                 Ok(step) => {
-                                    let _ = tx.send(WorkerUpdate::AuthQrStep(step)).await;
+                                    let _ = tx
+                                        .send(WorkerUpdate::AuthQrStep {
+                                            namespace: ns,
+                                            step,
+                                        })
+                                        .await;
                                     refresh_accounts(&eng, &st, &tx).await;
                                 }
                                 Err(err) => {
@@ -727,16 +797,22 @@ async fn run_worker_loop(
                         };
                         match import_res {
                             Ok(out) => {
+                                let _ = storage.flush().await;
                                 if let Ok((new_eng, new_backend)) = build_engine_for_namespace(
                                     engine.config(),
                                     &base_app_profile,
+                                    configured_ntp.as_deref(),
                                     &storage,
                                     engine.secrets(),
                                     &active_ns,
                                 )
                                 .await
                                 {
-                                    if let Some(prev_backend) = switched_backend.replace(new_backend)
+                                    bg_tasks.abort_all();
+                                    while bg_tasks.join_next().await.is_some() {}
+                                    engine.cancel_all().await;
+                                    let _ = storage.flush().await;
+                                    if let Some(prev_backend) = managed_backend.replace(new_backend)
                                     {
                                         prev_backend.shutdown().await;
                                     }
@@ -746,10 +822,11 @@ async fn run_worker_loop(
                                 let _ = update_tx.send(WorkerUpdate::TdataImported(out)).await;
                                 let eng = Arc::clone(&engine);
                                 let st = storage.clone();
+                                let ns = active_ns.clone();
                                 let tx = update_tx.clone();
                                 bg_tasks.spawn(async move {
                                     refresh_accounts(&eng, &st, &tx).await;
-                                    load_dialogs(&eng, &tx).await;
+                                    load_dialogs(&eng, &ns, &tx).await;
                                 });
                             }
                             Err(err) => {
@@ -764,19 +841,26 @@ async fn run_worker_loop(
                     }
                     UiCommand::Logout(ns) => {
                         let target_is_active = ns.as_ref().is_none_or(|n| n == &active_ns);
+                        if target_is_active {
+                            bg_tasks.abort_all();
+                            while bg_tasks.join_next().await.is_some() {}
+                            engine.cancel_all().await;
+                            let _ = storage.flush().await;
+                        }
                         match engine.logout(ns.as_ref()).await {
                             Ok(summary) => {
                                 if target_is_active
                                     && let Ok((new_eng, new_backend)) = build_engine_for_namespace(
                                         engine.config(),
                                         &base_app_profile,
+                                        configured_ntp.as_deref(),
                                         &storage,
                                         engine.secrets(),
                                         &active_ns,
                                     )
                                     .await
                                 {
-                                    if let Some(prev_backend) = switched_backend.replace(new_backend)
+                                    if let Some(prev_backend) = managed_backend.replace(new_backend)
                                     {
                                         prev_backend.shutdown().await;
                                     }
@@ -786,11 +870,20 @@ async fn run_worker_loop(
                                 let _ = update_tx.send(WorkerUpdate::LoggedOut(summary)).await;
                                 let eng = Arc::clone(&engine);
                                 let st = storage.clone();
+                                let active_clone = active_ns.clone();
+                                let limit = config.history_limit;
                                 let tx = update_tx.clone();
                                 bg_tasks.spawn(async move {
                                     refresh_accounts(&eng, &st, &tx).await;
                                     if target_is_active {
-                                        load_dialogs(&eng, &tx).await;
+                                        refresh_tasks_and_history(
+                                            &eng,
+                                            &st,
+                                            &active_clone,
+                                            limit,
+                                            &tx,
+                                        )
+                                        .await;
                                     }
                                 });
                             }
@@ -812,7 +905,7 @@ async fn run_worker_loop(
 
     bg_tasks.abort_all();
     while bg_tasks.join_next().await.is_some() {}
-    if let Some(sb) = switched_backend {
+    if let Some(sb) = managed_backend {
         engine.cancel_all().await;
         let _ = storage.flush().await;
         sb.shutdown().await;
@@ -822,6 +915,7 @@ async fn run_worker_loop(
 async fn build_engine_for_namespace(
     template_cfg: &EngineConfig,
     base_app_profile: &AppProfile,
+    configured_ntp: Option<&str>,
     storage: &StorageHandle,
     secrets: &SecretStore,
     ns: &Namespace,
@@ -834,7 +928,7 @@ async fn build_engine_for_namespace(
     let mut cfg = template_cfg.clone();
     cfg.app.namespace = ns.clone();
     cfg.app.app_profile = base_app_profile.clone();
-    cfg.app.ntp_server = None;
+    cfg.app.ntp_server = configured_ntp.map(str::to_owned);
 
     let session = match loaded {
         Some((snapshot, creds)) => {
@@ -869,17 +963,40 @@ async fn build_engine_for_namespace(
             .await
             .map_err(|e| e.to_string())?,
     );
-    let new_engine = Arc::new(
-        EngineHandle::open(
-            cfg,
-            storage.clone(),
-            secrets.clone(),
-            Arc::clone(&backend) as Arc<dyn MtprotoBackend>,
-            Arc::clone(&backend) as Arc<dyn MediaPool>,
-        )
-        .await
-        .map_err(|e| e.to_string())?,
-    );
+    let open_res = EngineHandle::open(
+        cfg.clone(),
+        storage.clone(),
+        secrets.clone(),
+        Arc::clone(&backend) as Arc<dyn MtprotoBackend>,
+        Arc::clone(&backend) as Arc<dyn MediaPool>,
+    )
+    .await;
+    let new_engine = match open_res {
+        Ok(eng) => Arc::new(eng),
+        Err(_) if cfg.app.ntp_server.is_some() => {
+            let mut fallback_cfg = cfg;
+            fallback_cfg.app.ntp_server = None;
+            match EngineHandle::open(
+                fallback_cfg,
+                storage.clone(),
+                secrets.clone(),
+                Arc::clone(&backend) as Arc<dyn MtprotoBackend>,
+                Arc::clone(&backend) as Arc<dyn MediaPool>,
+            )
+            .await
+            {
+                Ok(eng) => Arc::new(eng),
+                Err(err) => {
+                    backend.shutdown().await;
+                    return Err(err.to_string());
+                }
+            }
+        }
+        Err(err) => {
+            backend.shutdown().await;
+            return Err(err.to_string());
+        }
+    };
     Ok((new_engine, backend))
 }
 
@@ -971,11 +1088,12 @@ async fn refresh_tasks_and_history(
     let _ = engine.pool_metrics().await;
 }
 
-async fn load_dialogs(engine: &EngineHandle, tx: &mpsc::Sender<WorkerUpdate>) {
+async fn load_dialogs(engine: &EngineHandle, ns: &Namespace, tx: &mpsc::Sender<WorkerUpdate>) {
     match engine.backend().list_dialogs().await {
         Ok(dialogs) => {
             let _ = tx
                 .send(WorkerUpdate::DialogsLoaded {
+                    namespace: ns.clone(),
                     dialogs,
                     error: None,
                 })
@@ -984,6 +1102,7 @@ async fn load_dialogs(engine: &EngineHandle, tx: &mpsc::Sender<WorkerUpdate>) {
         Err(err) => {
             let _ = tx
                 .send(WorkerUpdate::DialogsLoaded {
+                    namespace: ns.clone(),
                     dialogs: Vec::new(),
                     error: Some(err.to_string()),
                 })
@@ -992,24 +1111,42 @@ async fn load_dialogs(engine: &EngineHandle, tx: &mpsc::Sender<WorkerUpdate>) {
     }
 }
 
-async fn refresh_network_metrics(engine: &EngineHandle, tx: &mpsc::Sender<WorkerUpdate>) {
+async fn refresh_network_metrics(
+    engine: &EngineHandle,
+    ns: &Namespace,
+    tx: &mpsc::Sender<WorkerUpdate>,
+) {
     let pool = engine.pool_metrics().await;
     let ntp_offset_ms = engine.ntp_offset_ms();
     let _ = tx
         .send(WorkerUpdate::NetworkMetricsLoaded {
+            namespace: ns.clone(),
             pool,
             ntp_offset_ms,
         })
         .await;
 }
 
-async fn refresh_network(engine: &EngineHandle, tx: &mpsc::Sender<WorkerUpdate>) {
+async fn refresh_network(
+    engine: &EngineHandle,
+    ns: &Namespace,
+    ntp_probe: Option<&str>,
+    tx: &mpsc::Sender<WorkerUpdate>,
+) {
     let pool = engine.pool_metrics().await;
     let ntp_offset_ms = engine.ntp_offset_ms();
-    match engine.doctor_diagnostics(None).await {
-        Ok(report) => {
+    let effective_probe = ntp_probe.or(engine.config().app.ntp_server.as_deref());
+    match engine.doctor_diagnostics(effective_probe).await {
+        Ok(mut report) => {
+            if report.config.ntp_server.is_none()
+                && let Some(server) = ntp_probe
+            {
+                report.config.ntp_server = Some(server.to_string());
+                report.ntp.configured_server = Some(server.to_string());
+            }
             let _ = tx
                 .send(WorkerUpdate::NetworkDiagnosticsLoaded {
+                    namespace: ns.clone(),
                     pool,
                     ntp_offset_ms,
                     doctor: Some(Box::new(report)),
@@ -1020,6 +1157,7 @@ async fn refresh_network(engine: &EngineHandle, tx: &mpsc::Sender<WorkerUpdate>)
         Err(err) => {
             let _ = tx
                 .send(WorkerUpdate::NetworkDiagnosticsLoaded {
+                    namespace: ns.clone(),
                     pool,
                     ntp_offset_ms,
                     doctor: None,
