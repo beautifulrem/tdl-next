@@ -184,4 +184,82 @@ mod tests {
                 .expect("idempotent clone shutdown");
         }
     }
+
+    #[tokio::test]
+    async fn concurrent_clone_shutdown_serializes_and_unlinks_wal_sidecars() {
+        use std::time::Duration;
+
+        use crate::fs_sec::sidecar_path;
+        use crate::handle::StorageHandle;
+        use crate::models::StorageOptions;
+        use tdl_core::Namespace;
+
+        let tmp = tempfile::tempdir().expect("tempdir");
+        for round in 0..10i64 {
+            let st = StorageHandle::open(StorageOptions::in_data_dir(tmp.path()))
+                .await
+                .expect("open storage");
+            let db_path = st.db_path().to_path_buf();
+            let ns = Namespace::new(format!("cns_{round}")).expect("ns");
+            st.ensure_namespace(&ns, "builtin", None, 2, 2000 + round)
+                .await
+                .expect("write");
+
+            let (entered_tx, entered_rx) = tokio::sync::oneshot::channel::<()>();
+            let (release_tx, release_rx) = std::sync::mpsc::sync_channel::<()>(1);
+            let st_reader = st.clone();
+            let reader_task = tokio::spawn(async move {
+                st_reader
+                    .inner
+                    .read_pool
+                    .query(move |conn| {
+                        let count: i64 = conn
+                            .query_row("SELECT COUNT(*) FROM namespaces;", [], |r| r.get(0))
+                            .expect("reader query");
+                        assert!(count >= 1);
+                        let _ = entered_tx.send(());
+                        let _ = release_rx.recv();
+                        Ok(())
+                    })
+                    .await
+            });
+
+            entered_rx.await.expect("reader entered");
+
+            let s1 = st.clone();
+            let s2 = st;
+            let mut sd1 = tokio::spawn(async move { s1.shutdown().await });
+            let mut sd2 = tokio::spawn(async move { s2.shutdown().await });
+
+            tokio::time::sleep(Duration::from_millis(15)).await;
+            assert!(
+                !sd1.is_finished() && !sd2.is_finished(),
+                "neither clone may complete shutdown while a reader query is in flight"
+            );
+
+            release_tx.send(()).expect("release reader");
+            reader_task.await.expect("reader join").expect("reader ok");
+
+            tokio::select! {
+                r1 = &mut sd1 => {
+                    r1.expect("sd1 join").expect("sd1 ok");
+                    assert!(
+                        !sidecar_path(&db_path, "-wal").exists()
+                            && !sidecar_path(&db_path, "-shm").exists(),
+                        "first shutdown clone must finish only after WAL sidecars are unlinked"
+                    );
+                    sd2.await.expect("sd2 join").expect("sd2 ok");
+                }
+                r2 = &mut sd2 => {
+                    r2.expect("sd2 join").expect("sd2 ok");
+                    assert!(
+                        !sidecar_path(&db_path, "-wal").exists()
+                            && !sidecar_path(&db_path, "-shm").exists(),
+                        "first shutdown clone must finish only after WAL sidecars are unlinked"
+                    );
+                    sd1.await.expect("sd1 join").expect("sd1 ok");
+                }
+            }
+        }
+    }
 }
