@@ -75,6 +75,17 @@ pub async fn run_login(
     shutdown_after_run(boot, &local_sig, res).await
 }
 
+async fn inspect_tdata_blocking(
+    desktop: Option<&std::path::Path>,
+    passcode: &[u8],
+) -> Result<tdl_engine::TdataInspection, EngineError> {
+    let path = desktop.map(std::path::Path::to_path_buf);
+    let pass = Zeroizing::new(passcode.to_vec());
+    tokio::task::spawn_blocking(move || EngineHandle::inspect_tdata(path.as_deref(), &pass))
+        .await
+        .map_err(|e| EngineError::Io(format!("tdata inspect task panicked: {e}")))?
+}
+
 async fn run_login_desktop(
     engine: &EngineHandle,
     args: &LoginArgs,
@@ -83,10 +94,15 @@ async fn run_login_desktop(
     local_sig: &AtomicI32,
 ) -> Result<CliExit, CliError> {
     let mut passcode = Zeroizing::new(args.passcode.clone().unwrap_or_default());
-    let inspection = match EngineHandle::inspect_tdata(args.desktop.as_deref(), passcode.as_bytes())
+    let inspection = match run_cancellable(
+        cancel,
+        local_sig,
+        inspect_tdata_blocking(args.desktop.as_deref(), passcode.as_bytes()),
+    )
+    .await
     {
         Ok(insp) => insp,
-        Err(EngineError::InvalidInput(ref msg))
+        Err(CliError::Engine(EngineError::InvalidInput(ref msg)))
             if args.passcode.is_none()
                 && io::stdin().is_terminal()
                 && msg.contains("wrong passcode") =>
@@ -97,9 +113,14 @@ async fn run_login_desktop(
                 local_sig,
             )
             .await?;
-            EngineHandle::inspect_tdata(args.desktop.as_deref(), passcode.as_bytes())?
+            run_cancellable(
+                cancel,
+                local_sig,
+                inspect_tdata_blocking(args.desktop.as_deref(), passcode.as_bytes()),
+            )
+            .await?
         }
-        Err(err) => return Err(CliError::Engine(err)),
+        Err(err) => return Err(err),
     };
 
     let selector = if let Some(idx) = args.account_index {

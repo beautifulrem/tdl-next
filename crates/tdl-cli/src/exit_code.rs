@@ -180,3 +180,13 @@ pub fn tui_exit_to_cli(exit: TuiExit) -> CliExit {
         TuiExit::Interrupted { signal } => CliExit::from_signal(signal),
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::CliError;
+
+    #[test]
+    fn cli_error_fits_clippy_result_large_err_limit() {
+        assert!(std::mem::size_of::<CliError>() <= 128);
+    }
+}
