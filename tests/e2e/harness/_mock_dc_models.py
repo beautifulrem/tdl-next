@@ -471,8 +471,10 @@ class MockMessage:
         return payload
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, slots=True)
 class _AuditEntry:
+    """Mirrors `tdl_testkit::mock_dc::state::AuditEntry` JSON fields."""
+
     dc_id: int
     port: int = 0
     is_media_only: bool = False

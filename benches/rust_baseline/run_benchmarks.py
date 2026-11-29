@@ -27,7 +27,7 @@ import subprocess
 import sys
 import tempfile
 import time
-from dataclasses import asdict
+from dataclasses import asdict, replace
 from pathlib import Path
 from typing import Any
 
@@ -575,7 +575,7 @@ def main() -> int:
 
         for idx, s in enumerate(selected, 1):
             if s.id in iters_overrides:
-                s = BenchSpec(**{**asdict(s), "iters": iters_overrides[s.id]})
+                s = replace(s, iters=iters_overrides[s.id])
             print(
                 f"[rust {idx}/{len(selected)}] {s.id} "
                 f"(iters={s.iters}, warmup={s.warmup}, runs={s.runs})...",

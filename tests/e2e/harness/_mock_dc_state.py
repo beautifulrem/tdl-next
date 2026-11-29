@@ -2,7 +2,8 @@ from __future__ import annotations
 
 import hashlib
 import struct
-from collections.abc import Iterable, Mapping, Sequence
+from collections import UserDict
+from collections.abc import Iterable, Mapping
 from typing import Any
 
 from harness._mock_dc_models import (
@@ -87,32 +88,33 @@ class _AuthorizedKeysProxy(set[int]):
             )
 
 
-class _AuthKeysProxy(dict[int, bytes]):
+class _AuthKeysProxy(UserDict[int, bytes]):
     def __init__(self, state: _MockClusterState, items: Mapping[int, bytes]) -> None:
-        super().__init__(items)
         self._state = state
+        super().__init__()
+        self.data.update(items)
 
     def __setitem__(self, key_id: int, auth_key: bytes) -> None:
         kid = int(key_id)
         raw = bytes(auth_key)
-        super().__setitem__(kid, raw)
+        self.data[kid] = raw
         self._state._local_auth_keys[kid] = raw
         self._state._seed_auth_key_remote(raw, auth_key_id=kid, authorized=True)
 
 
-class _ChannelDictProxy(dict[int, MockChannel]):
+class _ChannelDictProxy(UserDict[int, MockChannel]):
     def __init__(self, state: _MockClusterState) -> None:
-        super().__init__()
         self._state = state
+        super().__init__()
 
     def set_local(self, cid: int, ch: MockChannel) -> None:
         ch._state = self._state
-        super().__setitem__(int(cid), ch)
+        self.data[int(cid)] = ch
 
     def __setitem__(self, key: int, value: MockChannel) -> None:
         cid = int(key)
         value._state = self._state
-        super().__setitem__(cid, value)
+        self.data[cid] = value
         self._state._sync_channel(value)
         if (
             value.participants
@@ -126,60 +128,33 @@ class _ChannelDictProxy(dict[int, MockChannel]):
             self._state._sync_channel_topics(value)
 
 
-class _MessageDictProxy(dict[int, _TrackedList]):
+class _MessageDictProxy(UserDict[int, _TrackedList]):
     def __init__(self, state: _MockClusterState) -> None:
-        super().__init__()
         self._state = state
-
-    def _wrap_messages(self, chat_id: int, msgs: Iterable[MockMessage]) -> _TrackedList:
-        def _attach(m: MockMessage) -> None:
-            m._state = self._state
-            if m.peer_channel_id is None and m.peer_user_id is None:
-                m._state = None
-                m.peer_channel_id = chat_id
-                m._state = self._state
-
-        return _TrackedList(
-            msgs,
-            on_change=lambda: self._state._sync_messages_for_chat(chat_id),
-            on_item=_attach,
-        )
-
-    def set_local(self, chat_id: int, msgs: Iterable[MockMessage]) -> None:
-        cid = int(chat_id)
-        for m in msgs:
-            m._state = self._state
-        super().__setitem__(
-            cid,
-            _TrackedList(
-                msgs,
-                on_change=lambda c=cid: self._state._sync_messages_for_chat(c),
-                on_item=lambda m, c=cid: self._attach_single(c, m),
-            ),
-        )
+        super().__init__()
 
     def _attach_single(self, chat_id: int, msg: MockMessage) -> None:
         msg._state = self._state
         if msg.peer_channel_id is None and msg.peer_user_id is None:
             object.__setattr__(msg, "peer_channel_id", chat_id)
 
-    def __setitem__(self, key: int, value: Sequence[MockMessage]) -> None:
-        cid = int(key)
-        wrapped = self._wrap_messages(cid, value)
-        super().__setitem__(cid, wrapped)
-        self._state._sync_messages_for_chat(cid)
+    def _wrap_messages(self, chat_id: int, msgs: Iterable[MockMessage]) -> _TrackedList:
+        return _TrackedList(
+            msgs,
+            on_change=lambda c=chat_id: self._state._sync_messages_for_chat(c),
+            on_item=lambda m, c=chat_id: self._attach_single(c, m),
+        )
 
-    def setdefault(
-        self, key: int, default: Iterable[MockMessage] | None = None
-    ) -> _TrackedList:
+    def set_local(self, chat_id: int, msgs: Iterable[MockMessage]) -> None:
+        cid = int(chat_id)
+        self.data[cid] = self._wrap_messages(cid, msgs)
+
+    def __setitem__(self, key: int, value: Iterable[MockMessage] | None) -> None:
         cid = int(key)
-        if cid in self:
-            return self[cid]
-        wrapped = self._wrap_messages(cid, default or ())
-        super().__setitem__(cid, wrapped)
+        wrapped = self._wrap_messages(cid, value or ())
+        self.data[cid] = wrapped
         if wrapped:
             self._state._sync_messages_for_chat(cid)
-        return wrapped
 
 
 def _normalize_sent_record(rec: Mapping[str, Any]) -> dict[str, Any]:
@@ -235,8 +210,8 @@ class _MockClusterState:
         self._qr_migrate_dc = None
         self._local_auth_keys.clear()
         self.files.clear()
-        dict.clear(self.channels)
-        dict.clear(self.messages)
+        self.channels.data.clear()
+        self.messages.data.clear()
         self._populate_local_defaults()
 
     def _populate_local_defaults(self) -> None:
@@ -405,7 +380,7 @@ class _MockClusterState:
             file=f,
         )
         msg._state = self
-        bucket = dict.get(self.messages, chat_id)
+        bucket = self.messages.data.get(chat_id)
         if bucket is None:
             self.messages.set_local(chat_id, [msg])
         else:

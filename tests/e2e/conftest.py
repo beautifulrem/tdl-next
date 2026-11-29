@@ -108,17 +108,19 @@ def tdl_target() -> str:
     return target
 
 
-@pytest.fixture(scope="session")
-def tdl_bin(tdl_target: str) -> Path:
-    del tdl_target
-    explicit = os.environ.get("TDLN_BIN")
-    if explicit:
-        p = Path(explicit).expanduser().resolve()
-        if not (p.is_file() and os.access(p, os.X_OK)):
-            pytest.fail(f"TDLN_BIN={explicit!r} does not exist or is not executable")
-        return p
+def _resolve_rust_binary(
+    env_vars: tuple[str, ...],
+    bin_name: str,
+) -> Path:
+    for var in env_vars:
+        explicit = os.environ.get(var)
+        if explicit:
+            p = Path(explicit).expanduser().resolve()
+            if not (p.is_file() and os.access(p, os.X_OK)):
+                pytest.fail(f"{var}={explicit!r} does not exist or is not executable")
+            return p
 
-    exe_name = "tdln.exe" if os.name == "nt" else "tdln"
+    exe_name = f"{bin_name}.exe" if os.name == "nt" else bin_name
     candidates = [
         REPO_ROOT / "target" / "debug" / exe_name,
         REPO_ROOT / "target" / "release" / exe_name,
@@ -127,39 +129,24 @@ def tdl_bin(tdl_target: str) -> Path:
         if cand.is_file() and os.access(cand, os.X_OK):
             return cand
 
+    primary_env = env_vars[-1]
     pytest.fail(
-        "TDLN_BIN is not set and no Rust binary was found at "
+        f"{primary_env} is not set and no binary was found at "
         f"{candidates[0]} or {candidates[1]}. "
-        "Build the Rust binary (`cargo build --bin tdln`) or set TDLN_BIN=/path/to/tdln."
+        f"Build it (`cargo build --bin {bin_name}`) or set {primary_env}=/path/to/{bin_name}."
     )
+
+
+@pytest.fixture(scope="session")
+def tdl_bin(tdl_target: str) -> Path:
+    del tdl_target
+    return _resolve_rust_binary(("TDLN_BIN",), "tdln")
 
 
 @pytest.fixture(scope="session")
 def tdl_mock_dc_bin(tdl_target: str) -> Path:
     del tdl_target
-    explicit = os.environ.get("TDLN_MOCK_DC_BIN") or os.environ.get("TDL_MOCK_DC_BIN")
-    if explicit:
-        p = Path(explicit).expanduser().resolve()
-        if not (p.is_file() and os.access(p, os.X_OK)):
-            pytest.fail(
-                f"TDL_MOCK_DC_BIN={explicit!r} does not exist or is not executable"
-            )
-        return p
-
-    exe_name = "tdl-mock-dc.exe" if os.name == "nt" else "tdl-mock-dc"
-    candidates = [
-        REPO_ROOT / "target" / "debug" / exe_name,
-        REPO_ROOT / "target" / "release" / exe_name,
-    ]
-    for cand in candidates:
-        if cand.is_file() and os.access(cand, os.X_OK):
-            return cand
-
-    pytest.fail(
-        "TDL_MOCK_DC_BIN is not set and no binary was found at "
-        f"{candidates[0]} or {candidates[1]}. "
-        "Build it (`cargo build --bin tdl-mock-dc`) or set TDL_MOCK_DC_BIN=/path/to/tdl-mock-dc."
-    )
+    return _resolve_rust_binary(("TDLN_MOCK_DC_BIN", "TDL_MOCK_DC_BIN"), "tdl-mock-dc")
 
 
 @pytest.fixture
@@ -177,15 +164,18 @@ def cluster() -> Iterator[MultiDcMockCluster]:
         yield c
 
 
+@pytest.hookimpl
 def pytest_configure(config: pytest.Config) -> None:
     config.stash[_BLOCKED_LIVE_KEY] = []
 
 
+@pytest.hookimpl
 def pytest_sessionfinish(session: pytest.Session, exitstatus: int) -> None:
     del session, exitstatus
     shutdown_mock_dc_pool()
 
 
+@pytest.hookimpl
 def pytest_runtest_setup(item: pytest.Item) -> None:
     if "live_telegram" in item.keywords:
         live_enabled = os.environ.get("TDLN_LIVE_TESTS") == "1"
@@ -202,6 +192,7 @@ def pytest_runtest_setup(item: pytest.Item) -> None:
             )
 
 
+@pytest.hookimpl
 def pytest_terminal_summary(
     terminalreporter: pytest.TerminalReporter,
     exitstatus: int,
