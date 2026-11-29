@@ -242,8 +242,11 @@ pub fn parse_export_type(args: &ChatExportArgs) -> Result<ChatExportType, CliErr
                     .map_err(|_| CliError::Usage(format!("invalid -i/--input count '{n}'")))?;
                 Ok(ChatExportType::Last { count })
             }
+            [n] => Err(CliError::Usage(format!(
+                "-T last expects a positive -i/--input count, got {n}"
+            ))),
             other => Err(CliError::Usage(format!(
-                "-T last expects exactly 1 positive -i/--input value, got {}",
+                "-T last expects exactly 1 -i/--input value, got {}",
                 other.len()
             ))),
         },

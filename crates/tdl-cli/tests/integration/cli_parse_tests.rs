@@ -235,9 +235,20 @@ fn chat_export_range_validation_rules() {
     let last_two = ChatExportArgs {
         export_type: ChatExportTypeArg::Last,
         input: vec![1, 2],
-        ..base
+        ..base.clone()
     };
     assert!(parse_export_type(&last_two).is_err());
+
+    let last_zero = ChatExportArgs {
+        export_type: ChatExportTypeArg::Last,
+        input: vec![0],
+        ..base
+    };
+    let err = parse_export_type(&last_zero).expect_err("last 0");
+    assert!(
+        err.to_string().contains("got 0"),
+        "error should name the offending value: {err}"
+    );
 }
 
 #[test]
