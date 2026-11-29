@@ -1,0 +1,271 @@
+use std::sync::Arc;
+use std::time::Duration;
+
+use tdl_core::{Namespace, TransferKind, TransferTask};
+use tdl_storage::{StorageHandle, StorageOptions};
+use tempfile::tempdir;
+
+#[tokio::test]
+async fn late_mark_chunk_done_on_deleted_task_never_poisons_writer_actor() {
+    let tmp = tempdir().expect("tempdir");
+    let opts = StorageOptions {
+        bitmap_flush_interval: Duration::from_secs(60),
+        bitmap_flush_batch_size: 64,
+        ..StorageOptions::in_data_dir(tmp.path())
+    };
+    let storage = StorageHandle::open(opts).await.expect("open");
+    let ns = Namespace::default();
+
+    let t1 = TransferTask::new(ns.clone(), TransferKind::Download, 8192, 100);
+    let t2 = TransferTask::new(ns.clone(), TransferKind::Download, 8192, 101);
+    let t3 = TransferTask::new(ns.clone(), TransferKind::Download, 8192, 102);
+
+    storage.upsert_task(&t1).await.expect("upsert t1");
+    storage.upsert_task(&t3).await.expect("upsert t3");
+    storage.delete_task(t1.id).await.expect("delete t1");
+
+    // Mix a late mark_chunk_done on deleted t1 with a healthy mark_chunk_done on t3.
+    storage
+        .mark_chunk_done(t1.id, 8192, 0, 4096, None, 200)
+        .await
+        .expect("late mark_chunk_done queued");
+    storage
+        .mark_chunk_done(t3.id, 8192, 0, 4096, None, 201)
+        .await
+        .expect("healthy mark_chunk_done queued");
+
+    storage
+        .flush()
+        .await
+        .expect("flush must succeed despite stale t1 update");
+    storage
+        .upsert_task(&t2)
+        .await
+        .expect("upsert t2 must succeed after stale t1 update");
+
+    // Stale overlay/DB entry for t1 must be gone, while t3's update committed cleanly.
+    assert!(
+        storage
+            .get_resume_bitmap(t1.id)
+            .await
+            .expect("get t1 bm")
+            .is_none(),
+        "deleted task t1 must not remain in overlay or SQLite"
+    );
+    let t3_bm = storage
+        .get_resume_bitmap(t3.id)
+        .await
+        .expect("get t3 bm")
+        .expect("t3 bm exists");
+    assert_eq!(t3_bm.completed_bytes(), 4096);
+
+    storage.shutdown().await.expect("shutdown must succeed");
+}
+
+#[tokio::test]
+async fn concurrent_mark_chunk_done_and_reset_bitmap_always_converge() {
+    let tmp = tempdir().expect("tempdir");
+    let opts = StorageOptions {
+        bitmap_flush_interval: Duration::from_millis(2),
+        bitmap_flush_batch_size: 2,
+        ..StorageOptions::in_data_dir(tmp.path())
+    };
+    let storage = StorageHandle::open(opts).await.expect("open");
+    let task = TransferTask::new(Namespace::default(), TransferKind::Download, 16_384, 100);
+    storage.upsert_task(&task).await.expect("upsert");
+
+    for iter in 0..80i64 {
+        storage
+            .reset_bitmap(task.id, 16_384, 200 + iter * 10)
+            .await
+            .expect("initial reset");
+        storage
+            .mark_chunk_done(task.id, 16_384, 0, 4096, None, 201 + iter * 10)
+            .await
+            .expect("seed chunk 0");
+        storage.flush().await.expect("flush seed");
+
+        let h1 = storage.clone();
+        let h2 = storage.clone();
+        let id = task.id;
+        let ts = 202 + iter * 10;
+
+        let mark_fut =
+            tokio::spawn(async move { h1.mark_chunk_done(id, 16_384, 4096, 4096, None, ts).await });
+        let reset_fut = tokio::spawn(async move { h2.reset_bitmap(id, 16_384, ts + 1).await });
+
+        mark_fut.await.expect("join mark").expect("mark");
+        reset_fut.await.expect("join reset").expect("reset");
+
+        let overlay_bytes = storage
+            .get_resume_bitmap(task.id)
+            .await
+            .expect("overlay")
+            .expect("bm")
+            .completed_bytes();
+        storage.flush().await.expect("flush end");
+        let sqlite_bytes = storage
+            .get_resume_bitmap(task.id)
+            .await
+            .expect("sqlite")
+            .expect("bm")
+            .completed_bytes();
+
+        assert_eq!(
+            overlay_bytes, sqlite_bytes,
+            "overlay/SQLite diverged on iter {iter}: overlay={overlay_bytes} vs sqlite={sqlite_bytes}"
+        );
+    }
+
+    storage.shutdown().await.expect("shutdown");
+}
+
+#[tokio::test]
+async fn get_task_and_list_tasks_remain_strictly_monotonic_during_batch1_flushes() {
+    let tmp = tempdir().expect("tempdir");
+    let opts = StorageOptions {
+        bitmap_flush_interval: Duration::from_millis(2),
+        bitmap_flush_batch_size: 1,
+        read_pool_size: 4,
+        ..StorageOptions::in_data_dir(tmp.path())
+    };
+    let storage = StorageHandle::open(opts).await.expect("open");
+
+    const CHUNK_COUNT: u64 = 1200;
+    const CHUNK_LEN: u64 = 4096;
+    let total_size = CHUNK_COUNT * CHUNK_LEN;
+
+    let task = TransferTask::new(
+        Namespace::default(),
+        TransferKind::Download,
+        total_size,
+        100,
+    );
+    storage.upsert_task(&task).await.expect("upsert");
+
+    let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let mut readers = Vec::new();
+
+    for r_idx in 0..8usize {
+        let h = storage.clone();
+        let id = task.id;
+        let stop_flag = Arc::clone(&stop);
+        readers.push(tokio::spawn(async move {
+            let mut max_seen = 0u64;
+            while !stop_flag.load(std::sync::atomic::Ordering::Relaxed) {
+                let got = if r_idx % 4 == 0 {
+                    h.get_task(id).await.expect("get_task").map(|t| t.bitmap)
+                } else if r_idx % 4 == 1 {
+                    h.list_tasks(None, None)
+                        .await
+                        .expect("list_tasks")
+                        .into_iter()
+                        .find(|t| t.id == id)
+                        .map(|t| t.bitmap)
+                } else if r_idx % 4 == 2 {
+                    h.get_resume_bitmap(id).await.expect("get_resume_bitmap")
+                } else {
+                    h.get_bitmap_with_crc(id)
+                        .await
+                        .expect("get_bitmap_with_crc")
+                        .map(|(bm, _)| bm)
+                };
+                if let Some(bm) = got {
+                    let cur = bm.completed_bytes();
+                    assert!(
+                        cur >= max_seen,
+                        "reader {r_idx} observed non-monotonic bitmap: saw {max_seen} then {cur}"
+                    );
+                    max_seen = cur;
+                }
+                tokio::task::yield_now().await;
+            }
+        }));
+    }
+
+    for i in 0..CHUNK_COUNT {
+        storage
+            .mark_chunk_done(
+                task.id,
+                total_size,
+                i * CHUNK_LEN,
+                CHUNK_LEN,
+                None,
+                200 + i as i64,
+            )
+            .await
+            .expect("mark_chunk_done");
+        if i % 4 == 0 {
+            tokio::time::sleep(Duration::from_micros(150)).await;
+        }
+    }
+
+    stop.store(true, std::sync::atomic::Ordering::Relaxed);
+    for r in readers {
+        r.await.expect("reader join");
+    }
+
+    storage.flush().await.expect("flush");
+    let final_task = storage
+        .get_task(task.id)
+        .await
+        .expect("get final")
+        .expect("exists");
+    assert_eq!(final_task.bitmap.completed_bytes(), total_size);
+    storage.shutdown().await.expect("shutdown");
+}
+
+#[tokio::test]
+async fn writer_actor_recovers_after_transient_flush_failure_without_spinning() {
+    let tmp = tempdir().expect("tempdir");
+    let opts = StorageOptions {
+        bitmap_flush_interval: Duration::from_millis(15),
+        bitmap_flush_batch_size: 64,
+        ..StorageOptions::in_data_dir(tmp.path())
+    };
+    let storage = StorageHandle::open(opts).await.expect("open");
+    let task = TransferTask::new(Namespace::default(), TransferKind::Download, 8192, 100);
+    storage.upsert_task(&task).await.expect("upsert");
+
+    // Stage chunk into overlay & writer actor before temporarily breaking chunk_bitmaps.
+    storage
+        .mark_chunk_done(task.id, 8192, 0, 4096, None, 200)
+        .await
+        .expect("mark_chunk_done");
+
+    let ext_conn = rusqlite::Connection::open(storage.db_path()).expect("ext open");
+    ext_conn
+        .execute_batch(
+            "PRAGMA busy_timeout = 5000;
+             PRAGMA legacy_alter_table = ON;
+             ALTER TABLE chunk_bitmaps RENAME TO chunk_bitmaps_paused;",
+        )
+        .expect("rename table to force transient flush failure");
+
+    // Allow the background flush timer to fire and hit transient failure + backoff.
+    tokio::time::sleep(Duration::from_millis(55)).await;
+    assert!(
+        storage.flush().await.is_err(),
+        "explicit flush must report error while table is unavailable"
+    );
+
+    // Restore table and verify pending bitmap flushes cleanly and clears overlay.
+    ext_conn
+        .execute_batch("ALTER TABLE chunk_bitmaps_paused RENAME TO chunk_bitmaps;")
+        .expect("restore chunk_bitmaps");
+    drop(ext_conn);
+
+    storage
+        .flush()
+        .await
+        .expect("flush must recover once transient SQLite failure clears");
+    assert_eq!(storage.metrics().pending_overlay_bitmaps, 0);
+    let bm = storage
+        .get_resume_bitmap(task.id)
+        .await
+        .expect("get_resume_bitmap")
+        .expect("bitmap exists");
+    assert_eq!(bm.completed_bytes(), 4096);
+
+    storage.shutdown().await.expect("shutdown");
+}
