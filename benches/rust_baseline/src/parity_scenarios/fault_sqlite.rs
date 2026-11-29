@@ -1,17 +1,14 @@
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use tdl_core::{
-    AppConfig, PeerIdKind, PeerRefData, TransferId, TransferKind, TransferState, TransferTask,
-};
-use tdl_engine::DownloadOptions;
+use tdl_core::{AppConfig, TransferId, TransferKind, TransferState, TransferTask};
 use tdl_storage::StorageHandle;
 use tempfile::tempdir;
 use tokio::task::JoinSet;
 
 use crate::bench_backend::{
-    BenchFaultConfig, BenchInMemBackend, bench_download_request, default_ns, fill_deterministic,
-    open_bench_engine,
+    BenchFaultConfig, BenchInMemBackend, bench_download_options, bench_download_request,
+    default_ns, fill_deterministic, open_bench_engine, seed_bench_messages,
 };
 
 use super::BenchOutput;
@@ -129,24 +126,10 @@ pub(super) async fn run_f1_error_propagation(
             fail_offset: 0,
             ..BenchFaultConfig::default()
         });
-    let peer = PeerRefData {
-        id: 1000,
-        kind: PeerIdKind::Channel,
-        access_hash: Some(555),
-    };
-    let mut sources = Vec::with_capacity(NUM_FILES);
-    for j in 0..NUM_FILES {
-        let msg_id = (j + 1) as i32;
-        backend_inner.seed_message(
-            peer.clone(),
-            msg_id,
-            (j + 1) as i64,
-            FILE_SIZE,
-            &format!("f1_{j:02}.bin"),
-        );
-        sources.push(format!("https://t.me/bench/{msg_id}"));
-    }
-    let backend = Arc::new(backend_inner);
+    let specs: Vec<(u64, String)> = (0..NUM_FILES)
+        .map(|j| (FILE_SIZE, format!("f1_{j:02}.bin")))
+        .collect();
+    let sources = seed_bench_messages(&mut backend_inner, &specs);
     let engine = open_bench_engine(
         &state_dir,
         AppConfig {
@@ -154,7 +137,7 @@ pub(super) async fn run_f1_error_propagation(
             limit: 2,
             ..AppConfig::default()
         },
-        backend,
+        Arc::new(backend_inner),
     )
     .await?;
 
@@ -164,15 +147,7 @@ pub(super) async fn run_f1_error_propagation(
         std::fs::create_dir_all(&iter_dir)?;
         let res = engine
             .submit_download(
-                DownloadOptions {
-                    namespace: default_ns(),
-                    dir: iter_dir.clone(),
-                    template: "{{ .MessageID }}_{{ .FileName }}".to_string(),
-                    sources: sources.clone(),
-                    overwrite: true,
-                    restart: true,
-                    ..DownloadOptions::default()
-                },
+                bench_download_options(iter_dir.clone(), sources.clone()),
                 engine.cancel_token(),
             )
             .await;

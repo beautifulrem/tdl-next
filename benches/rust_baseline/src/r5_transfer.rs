@@ -5,8 +5,8 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use sha2::{Digest as _, Sha256};
-use tdl_core::{AppConfig, Namespace, PeerIdKind, PeerRefData, TransferState};
-use tdl_engine::{DownloadOptions, EngineConfig, EngineHandle, KernelUploadRequest};
+use tdl_core::{AppConfig, Namespace, TransferState};
+use tdl_engine::{EngineConfig, EngineHandle, KernelUploadRequest};
 use tdl_protocol::{BackendConfig, GrammersBackend, MtprotoBackend, ProxyConfig};
 use tdl_storage::{SecretBackendMode, SecretStore, StorageHandle, StorageOptions};
 use tdl_testkit::MockTelegramCluster;
@@ -14,10 +14,11 @@ use tempfile::tempdir;
 use tokio::task::JoinSet;
 
 use crate::bench_backend::{
-    BenchInMemBackend, bench_download_request, default_ns, deterministic_byte, fill_deterministic,
-    open_bench_engine, sha256_file_stream,
+    BenchInMemBackend, bench_download_options, bench_download_request, default_ns,
+    deterministic_byte, fill_deterministic, open_bench_engine, seed_bench_messages,
+    sha256_file_stream,
 };
-use crate::parity_scenarios::{BenchOutput, run_serve_ranges};
+use crate::parity_scenarios::{BenchOutput, run_batch_dl, run_serve_ranges};
 
 pub async fn run_r5_transfer_scenario(
     scenario: &str,
@@ -34,9 +35,13 @@ pub async fn run_r5_transfer_scenario(
         "R5_1b_dl_1gib" => run_large_inmem_dl(scenario, 1u64 << 30, 4, iters, true).await?,
         "R5_1b_ul_1gib" => run_large_inmem_ul(scenario, 1u64 << 30, 4, iters).await?,
         "R5_1c_dl_4gib" => run_large_inmem_dl(scenario, 4u64 << 30, 8, iters, false).await?,
-        "R5_2a_small_50x64kib" => run_small_batch(scenario, 50, 64 * 1024, 4, 2, iters).await?,
-        "R5_2b_small_100x64kib" => run_small_batch(scenario, 100, 64 * 1024, 4, 4, iters).await?,
-        "R5_2c_small_100x128kib" => run_small_batch(scenario, 100, 128 * 1024, 4, 8, iters).await?,
+        "R5_2a_small_50x64kib" => run_batch_dl(scenario, 50, 64 * 1024, 4, 2, iters, true).await?,
+        "R5_2b_small_100x64kib" => {
+            run_batch_dl(scenario, 100, 64 * 1024, 4, 4, iters, true).await?
+        }
+        "R5_2c_small_100x128kib" => {
+            run_batch_dl(scenario, 100, 128 * 1024, 4, 8, iters, true).await?
+        }
         "R5_3_mixed_sizes" => run_mixed_sizes(scenario, iters).await?,
         "R5_4a_multi_dc" => run_multi_dc(scenario, iters).await?,
         "R5_4b_multi_ns" => run_multi_ns(scenario, iters).await?,
@@ -304,90 +309,6 @@ async fn run_large_inmem_ul(
     })
 }
 
-async fn run_small_batch(
-    scenario: &str,
-    num_files: usize,
-    file_size: u64,
-    threads: usize,
-    limit: usize,
-    iters: usize,
-) -> Result<BenchOutput, Box<dyn std::error::Error>> {
-    let tmp = tempdir()?;
-    let state_dir = tmp.path().join("state");
-    let out_dir = tmp.path().join("out");
-    std::fs::create_dir_all(&out_dir)?;
-
-    let mut payload = vec![0u8; file_size as usize];
-    fill_deterministic(&mut payload, 0);
-    let expected_hash: [u8; 32] = Sha256::digest(&payload).into();
-    let mut backend_inner =
-        BenchInMemBackend::new(file_size).with_shared_payload(Arc::new(payload));
-    let peer = PeerRefData {
-        id: 1000,
-        kind: PeerIdKind::Channel,
-        access_hash: Some(555),
-    };
-    let mut sources = Vec::with_capacity(num_files);
-    for j in 0..num_files {
-        let msg_id = (j + 1) as i32;
-        backend_inner.seed_message(
-            peer.clone(),
-            msg_id,
-            (j + 1) as i64,
-            file_size,
-            &format!("small_{j:03}.bin"),
-        );
-        sources.push(format!("https://t.me/bench/{msg_id}"));
-    }
-    let backend = Arc::new(backend_inner);
-    let engine = open_bench_engine(
-        &state_dir,
-        AppConfig {
-            threads,
-            limit,
-            ..AppConfig::default()
-        },
-        backend,
-    )
-    .await?;
-
-    let start = Instant::now();
-    for i in 0..iters {
-        let iter_dir = out_dir.join(format!("iter_{i}"));
-        std::fs::create_dir_all(&iter_dir)?;
-        let summary = engine
-            .submit_download(
-                DownloadOptions {
-                    namespace: default_ns(),
-                    dir: iter_dir.clone(),
-                    template: "{{ .MessageID }}_{{ .FileName }}".to_string(),
-                    sources: sources.clone(),
-                    overwrite: true,
-                    restart: true,
-                    ..DownloadOptions::default()
-                },
-                engine.cancel_token(),
-            )
-            .await?;
-        assert_eq!(summary.completed.len(), num_files);
-        for item in &summary.completed {
-            assert_eq!(sha256_file_stream(&item.destination)?, expected_hash);
-        }
-        std::fs::remove_dir_all(&iter_dir)?;
-    }
-    let elapsed = start.elapsed();
-    engine.shutdown().await?;
-
-    Ok(BenchOutput {
-        scenario: scenario.to_string(),
-        iters,
-        ns_per_op: elapsed.as_nanos() as f64 / iters as f64,
-        bytes_per_op: num_files as u64 * file_size,
-        ops_per_iter: num_files as u64,
-        extra: serde_json::json!({ "num_files": num_files, "threads": threads, "limit": limit }),
-    })
-}
-
 async fn run_mixed_sizes(
     scenario: &str,
     iters: usize,
@@ -410,18 +331,7 @@ async fn run_mixed_sizes(
     std::fs::create_dir_all(&out_dir)?;
 
     let mut backend_inner = BenchInMemBackend::new(0);
-    let peer = PeerRefData {
-        id: 1000,
-        kind: PeerIdKind::Channel,
-        access_hash: Some(555),
-    };
-    let mut sources = Vec::with_capacity(specs.len());
-    for (idx, (sz, name)) in specs.iter().enumerate() {
-        let msg_id = (idx + 1) as i32;
-        backend_inner.seed_message(peer.clone(), msg_id, (idx + 1) as i64, *sz, name);
-        sources.push(format!("https://t.me/bench/{msg_id}"));
-    }
-    let backend = Arc::new(backend_inner);
+    let sources = seed_bench_messages(&mut backend_inner, &specs);
     let engine = open_bench_engine(
         &state_dir,
         AppConfig {
@@ -429,7 +339,7 @@ async fn run_mixed_sizes(
             limit: 4,
             ..AppConfig::default()
         },
-        backend,
+        Arc::new(backend_inner),
     )
     .await?;
 
@@ -439,15 +349,7 @@ async fn run_mixed_sizes(
         std::fs::create_dir_all(&iter_dir)?;
         let summary = engine
             .submit_download(
-                DownloadOptions {
-                    namespace: default_ns(),
-                    dir: iter_dir.clone(),
-                    template: "{{ .MessageID }}_{{ .FileName }}".to_string(),
-                    sources: sources.clone(),
-                    overwrite: true,
-                    restart: true,
-                    ..DownloadOptions::default()
-                },
+                bench_download_options(iter_dir.clone(), sources.clone()),
                 engine.cancel_token(),
             )
             .await?;

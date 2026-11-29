@@ -1,14 +1,19 @@
 use std::fs::File;
 use std::io::Read;
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use sha2::{Digest as _, Sha256};
 use tdl_core::{AppConfig, MediaDescriptor, Namespace, PeerIdKind, PeerRefData};
-use tdl_engine::{EngineConfig, EngineHandle, KernelDownloadRequest};
+use tdl_engine::{
+    DownloadOptions, EngineConfig, EngineHandle, KernelDownloadRequest, ServeAllowlist,
+    ServeMediaEntry,
+};
 use tdl_protocol::{
     FileLocation, MediaPool, MediaSummary, MessageSummary, MtprotoBackend, OriginRef,
 };
+use tdl_serve::{ServeAuthMode, ServeConfig, ServeHandle, start_serve};
 use tdl_storage::{SecretBackendMode, SecretStore, StorageHandle, StorageOptions};
 
 pub use tdl_testkit::{
@@ -64,6 +69,87 @@ pub async fn open_bench_engine(
     )
     .await?;
     Ok(engine)
+}
+
+/// Seeds `specs` (`(size, file_name)`) on the standard benchmark channel (`https://t.me/bench/{id}`)
+/// and returns the corresponding source URLs.
+pub fn seed_bench_messages(
+    backend: &mut BenchInMemBackend,
+    specs: &[(u64, String)],
+) -> Vec<String> {
+    let peer = PeerRefData {
+        id: 1000,
+        kind: PeerIdKind::Channel,
+        access_hash: Some(555),
+    };
+    let mut sources = Vec::with_capacity(specs.len());
+    for (idx, (size, name)) in specs.iter().enumerate() {
+        let msg_id = (idx + 1) as i32;
+        backend.seed_message(peer.clone(), msg_id, (idx + 1) as i64, *size, name);
+        sources.push(format!("https://t.me/bench/{msg_id}"));
+    }
+    sources
+}
+
+/// Builds standard benchmark [`DownloadOptions`] for batch download scenarios.
+pub fn bench_download_options(dir: PathBuf, sources: Vec<String>) -> DownloadOptions {
+    DownloadOptions {
+        namespace: default_ns(),
+        dir,
+        template: "{{ .MessageID }}_{{ .FileName }}".to_string(),
+        sources,
+        overwrite: true,
+        restart: true,
+        ..DownloadOptions::default()
+    }
+}
+
+/// Starts a loopback `tdl-serve` instance exposing one deterministic in-memory document.
+pub async fn start_bench_serve(
+    state_dir: &Path,
+    backend: Arc<BenchInMemBackend>,
+    dialog_id: i64,
+    message_id: i32,
+    file_name: &str,
+    file_id: i64,
+    total_size: u64,
+) -> Result<(EngineHandle, ServeHandle, String, String, reqwest::Client), Box<dyn std::error::Error>>
+{
+    let loc = backend.doc_location(file_id);
+    let engine = open_bench_engine(state_dir, AppConfig::default(), backend).await?;
+    let allowlist = ServeAllowlist::new([ServeMediaEntry {
+        dialog_id,
+        message_id,
+        file_name: file_name.to_string(),
+        mime_type: "application/octet-stream".to_string(),
+        total_size,
+        mtime: Some(1_700_000_000),
+        media: MediaDescriptor {
+            file_name: Some(file_name.to_string()),
+            mime_type: Some("application/octet-stream".to_string()),
+            size: Some(total_size),
+            location: loc,
+            origin: OriginRef::Unknown,
+            message_date: Some(1_700_000_000),
+            grouped_id: None,
+            caption: None,
+        },
+    }]);
+    let srv = start_serve(
+        engine.clone(),
+        allowlist,
+        ServeConfig {
+            bind_addr: SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0),
+            allow_non_loopback: false,
+            auth_mode: ServeAuthMode::GenerateEphemeral,
+            ..ServeConfig::default()
+        },
+    )
+    .await?;
+    let url = format!("{}/{dialog_id}/{message_id}", srv.base_url());
+    let token = srv.token().as_str().to_string();
+    let client = reqwest::Client::new();
+    Ok((engine, srv, url, token, client))
 }
 
 /// Builds a synthetic `result.json` matching Go's `writeSyntheticDesktopExport`.

@@ -2,22 +2,18 @@ mod fault_sqlite;
 
 use std::fs::File;
 use std::io::{BufWriter, Write};
-use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::sync::Arc;
 use std::time::Instant;
 
 use serde::Serialize;
-use tdl_core::{
-    AppConfig, ExportStreamParser, FileTemplateContext, MediaDescriptor, OriginRef, PeerIdKind,
-    PeerRefData, TemplateRenderer,
-};
-use tdl_engine::{DownloadOptions, ServeAllowlist, ServeMediaEntry};
-use tdl_serve::{ServeAuthMode, ServeConfig, start_serve};
+use sha2::{Digest as _, Sha256};
+use tdl_core::{AppConfig, ExportStreamParser, FileTemplateContext, TemplateRenderer};
 use tempfile::tempdir;
 
 use crate::bench_backend::{
-    BenchInMemBackend, bench_download_request, default_ns, fill_deterministic,
-    make_synthetic_messages, open_bench_engine, write_synthetic_desktop_export,
+    BenchInMemBackend, bench_download_options, bench_download_request, fill_deterministic,
+    make_synthetic_messages, open_bench_engine, seed_bench_messages, sha256_file_stream,
+    start_bench_serve, write_synthetic_desktop_export,
 };
 
 use fault_sqlite::{
@@ -41,7 +37,7 @@ pub async fn run_parity_scenario(
 ) -> Result<Option<BenchOutput>, Box<dyn std::error::Error>> {
     let out = match scenario {
         "S4_dl_1mib" => run_single_dl(scenario, 1 << 20, 4, 2, iters).await?,
-        "S5_dl_50x64kib" => run_batch_dl(scenario, 50, 64 * 1024, 4, 2, iters).await?,
+        "S5_dl_50x64kib" => run_batch_dl(scenario, 50, 64 * 1024, 4, 2, iters, false).await?,
         "S6_dl_64mib" => run_single_dl(scenario, 64 << 20, 4, 2, iters).await?,
         "S7_dl_100mib_plus_tail" => {
             run_single_dl(scenario, (100 << 20) + (512 << 10), 8, 2, iters).await?
@@ -60,13 +56,13 @@ pub async fn run_parity_scenario(
         "F2a_slow_stalled_chunks_threads1" => run_f2_stalled(scenario, 1, iters).await?,
         "F2b_slow_stalled_chunks_threads4" => run_f2_stalled(scenario, 4, iters).await?,
         "F3a_small_file_200ms_stall_limit1" => {
-            run_batch_dl(scenario, 20, 64 * 1024, 4, 1, iters).await?
+            run_batch_dl(scenario, 20, 64 * 1024, 4, 1, iters, false).await?
         }
         "F3b_small_file_200ms_stall_limit2" => {
-            run_batch_dl(scenario, 20, 64 * 1024, 4, 2, iters).await?
+            run_batch_dl(scenario, 20, 64 * 1024, 4, 2, iters, false).await?
         }
         "F3c_small_file_200ms_stall_limit8" => {
-            run_batch_dl(scenario, 20, 64 * 1024, 4, 8, iters).await?
+            run_batch_dl(scenario, 20, 64 * 1024, 4, 8, iters, false).await?
         }
         "F4a_kv_file_rewrite_50keys" => run_sqlite_overwrite_at_keys(scenario, 50, iters).await?,
         "F4b_kv_file_rewrite_250keys" => run_sqlite_overwrite_at_keys(scenario, 250, iters).await?,
@@ -133,13 +129,14 @@ async fn run_single_dl(
     })
 }
 
-async fn run_batch_dl(
+pub async fn run_batch_dl(
     scenario: &str,
     num_files: usize,
     file_size: u64,
     threads: usize,
     limit: usize,
     iters: usize,
+    verify_sha256: bool,
 ) -> Result<BenchOutput, Box<dyn std::error::Error>> {
     let tmp = tempdir()?;
     let state_dir = tmp.path().join("state");
@@ -148,26 +145,13 @@ async fn run_batch_dl(
 
     let mut payload = vec![0u8; file_size as usize];
     fill_deterministic(&mut payload, 0);
+    let expected_hash: Option<[u8; 32]> = verify_sha256.then(|| Sha256::digest(&payload).into());
     let mut backend_inner =
         BenchInMemBackend::new(file_size).with_shared_payload(Arc::new(payload));
-    let peer = PeerRefData {
-        id: 1000,
-        kind: PeerIdKind::Channel,
-        access_hash: Some(555),
-    };
-    let mut sources = Vec::with_capacity(num_files);
-    for j in 0..num_files {
-        let msg_id = (j + 1) as i32;
-        backend_inner.seed_message(
-            peer.clone(),
-            msg_id,
-            (j + 1) as i64,
-            file_size,
-            &format!("small_{j:03}.bin"),
-        );
-        sources.push(format!("https://t.me/bench/{msg_id}"));
-    }
-    let backend = Arc::new(backend_inner);
+    let specs: Vec<(u64, String)> = (0..num_files)
+        .map(|j| (file_size, format!("small_{j:03}.bin")))
+        .collect();
+    let sources = seed_bench_messages(&mut backend_inner, &specs);
     let engine = open_bench_engine(
         &state_dir,
         AppConfig {
@@ -175,7 +159,7 @@ async fn run_batch_dl(
             limit,
             ..AppConfig::default()
         },
-        backend,
+        Arc::new(backend_inner),
     )
     .await?;
 
@@ -185,19 +169,16 @@ async fn run_batch_dl(
         std::fs::create_dir_all(&iter_dir)?;
         let summary = engine
             .submit_download(
-                DownloadOptions {
-                    namespace: default_ns(),
-                    dir: iter_dir.clone(),
-                    template: "{{ .MessageID }}_{{ .FileName }}".to_string(),
-                    sources: sources.clone(),
-                    overwrite: true,
-                    restart: true,
-                    ..DownloadOptions::default()
-                },
+                bench_download_options(iter_dir.clone(), sources.clone()),
                 engine.cancel_token(),
             )
             .await?;
         assert_eq!(summary.completed.len(), num_files);
+        if let Some(expected) = expected_hash {
+            for item in &summary.completed {
+                assert_eq!(sha256_file_stream(&item.destination)?, expected);
+            }
+        }
         std::fs::remove_dir_all(&iter_dir)?;
     }
     let elapsed = start.elapsed();
@@ -222,42 +203,8 @@ async fn run_serve_full(
     let mut payload = vec![0u8; size as usize];
     fill_deterministic(&mut payload, 0);
     let backend = Arc::new(BenchInMemBackend::new(size).with_shared_payload(Arc::new(payload)));
-    let loc = backend.doc_location(1);
-    let engine = open_bench_engine(tmp.path(), AppConfig::default(), backend).await?;
-    let allowlist = ServeAllowlist::new([ServeMediaEntry {
-        dialog_id: 1,
-        message_id: 1,
-        file_name: "bench_16m.bin".to_string(),
-        mime_type: "application/octet-stream".to_string(),
-        total_size: size,
-        mtime: Some(1_700_000_000),
-        media: MediaDescriptor {
-            file_name: Some("bench_16m.bin".to_string()),
-            mime_type: Some("application/octet-stream".to_string()),
-            size: Some(size),
-            location: loc,
-            origin: OriginRef::Unknown,
-            message_date: Some(1_700_000_000),
-            grouped_id: None,
-            caption: None,
-        },
-    }]);
-
-    let srv = start_serve(
-        engine.clone(),
-        allowlist,
-        ServeConfig {
-            bind_addr: SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0),
-            allow_non_loopback: false,
-            auth_mode: ServeAuthMode::GenerateEphemeral,
-            ..ServeConfig::default()
-        },
-    )
-    .await?;
-
-    let url = format!("{}/1/1", srv.base_url());
-    let token = srv.token().as_str().to_string();
-    let client = reqwest::Client::new();
+    let (engine, srv, url, token, client) =
+        start_bench_serve(tmp.path(), backend, 1, 1, "bench_16m.bin", 1, size).await?;
 
     let start = Instant::now();
     for _ in 0..iters {
@@ -294,42 +241,8 @@ pub async fn run_serve_ranges(
     fill_deterministic(&mut payload, 0);
     let backend =
         Arc::new(BenchInMemBackend::new(total_size).with_shared_payload(Arc::new(payload)));
-    let loc = backend.doc_location(1);
-    let engine = open_bench_engine(tmp.path(), AppConfig::default(), backend).await?;
-    let allowlist = ServeAllowlist::new([ServeMediaEntry {
-        dialog_id: 1,
-        message_id: 1,
-        file_name: "bench_range.bin".to_string(),
-        mime_type: "application/octet-stream".to_string(),
-        total_size,
-        mtime: Some(1_700_000_000),
-        media: MediaDescriptor {
-            file_name: Some("bench_range.bin".to_string()),
-            mime_type: Some("application/octet-stream".to_string()),
-            size: Some(total_size),
-            location: loc,
-            origin: OriginRef::Unknown,
-            message_date: Some(1_700_000_000),
-            grouped_id: None,
-            caption: None,
-        },
-    }]);
-
-    let srv = start_serve(
-        engine.clone(),
-        allowlist,
-        ServeConfig {
-            bind_addr: SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0),
-            allow_non_loopback: false,
-            auth_mode: ServeAuthMode::GenerateEphemeral,
-            ..ServeConfig::default()
-        },
-    )
-    .await?;
-
-    let url = format!("{}/1/1", srv.base_url());
-    let token = srv.token().as_str().to_string();
-    let client = reqwest::Client::new();
+    let (engine, srv, url, token, client) =
+        start_bench_serve(tmp.path(), backend, 1, 1, "bench_range.bin", 1, total_size).await?;
 
     let headers: Vec<String> = (0..num_ranges)
         .map(|i| {

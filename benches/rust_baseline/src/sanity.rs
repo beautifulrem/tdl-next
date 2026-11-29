@@ -1,23 +1,18 @@
 use std::fs::File;
-use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::sync::Arc;
 use std::time::Duration;
 
 use sha2::{Digest as _, Sha256};
-use tdl_core::{
-    AppConfig, ExportStreamParser, FileTemplateContext, MediaDescriptor, OriginRef,
-    TemplateRenderer,
-};
-use tdl_engine::{ServeAllowlist, ServeMediaEntry};
+use tdl_core::{AppConfig, ExportStreamParser, FileTemplateContext, TemplateRenderer};
 use tdl_protocol::ProxyConfig;
-use tdl_serve::{ServeAuthMode, ServeConfig, start_serve};
 use tdl_storage::StorageHandle;
 use tdl_testkit::MockTelegramCluster;
 use tempfile::tempdir;
 
 use crate::bench_backend::{
     BenchInMemBackend, bench_download_request, deterministic_byte, open_bench_engine,
-    sha256_deterministic_stream, sha256_file_stream, write_synthetic_desktop_export,
+    sha256_deterministic_stream, sha256_file_stream, start_bench_serve,
+    write_synthetic_desktop_export,
 };
 use crate::r5_transfer::open_mtproto_engine_in;
 
@@ -80,41 +75,8 @@ pub async fn run_sanity() -> Result<(), Box<dyn std::error::Error>> {
         let serve_size = 2 * 1024 * 1024u64;
         let dir = tmp.path().join("serve_sanity");
         let backend = Arc::new(BenchInMemBackend::new(serve_size));
-        let loc = backend.doc_location(77);
-        let engine = open_bench_engine(&dir, AppConfig::default(), backend).await?;
-        let entry = ServeMediaEntry {
-            dialog_id: 100,
-            message_id: 1,
-            file_name: "serve_test.bin".to_string(),
-            mime_type: "application/octet-stream".to_string(),
-            total_size: serve_size,
-            mtime: Some(1_700_000_000),
-            media: MediaDescriptor {
-                file_name: Some("serve_test.bin".to_string()),
-                mime_type: Some("application/octet-stream".to_string()),
-                size: Some(serve_size),
-                location: loc,
-                origin: OriginRef::Unknown,
-                message_date: Some(1_700_000_000),
-                grouped_id: None,
-                caption: None,
-            },
-        };
-        let allowlist = ServeAllowlist::new([entry]);
-        let srv = start_serve(
-            engine.clone(),
-            allowlist,
-            ServeConfig {
-                bind_addr: SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0),
-                allow_non_loopback: false,
-                auth_mode: ServeAuthMode::GenerateEphemeral,
-                ..ServeConfig::default()
-            },
-        )
-        .await?;
-        let url = format!("{}/100/1", srv.base_url());
-        let token = srv.token().as_str().to_string();
-        let client = reqwest::Client::new();
+        let (engine, srv, url, token, client) =
+            start_bench_serve(&dir, backend, 100, 1, "serve_test.bin", 77, serve_size).await?;
 
         // Full GET
         let full_resp = client.get(&url).bearer_auth(&token).send().await?;
