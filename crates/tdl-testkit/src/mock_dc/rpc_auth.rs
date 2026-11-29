@@ -242,24 +242,7 @@ pub(super) async fn try_dispatch_auth(
                     &res.to_bytes(),
                 )));
             }
-            if auth_cfg.qr_requires_2fa
-                && !shared
-                    .authorized_key_ids
-                    .read()
-                    .await
-                    .contains(&auth_key_id)
-            {
-                return Some(RpcDispatchOutcome::Reply(encode_rpc_error(
-                    req_msg_id,
-                    401,
-                    "SESSION_PASSWORD_NEEDED",
-                )));
-            }
-            shared.authorized_key_ids.write().await.insert(auth_key_id);
-            let res = tl::enums::auth::LoginToken::Success(tl::types::auth::LoginTokenSuccess {
-                authorization: mock_authorization_with(&auth_cfg),
-            });
-            RpcDispatchOutcome::Reply(encode_rpc_result(req_msg_id, &res.to_bytes()))
+            finish_qr_login_token(shared, &auth_cfg, auth_key_id, req_msg_id).await
         }
         tl::functions::auth::ImportLoginToken::CONSTRUCTOR_ID => {
             let Ok(req) = tl::functions::auth::ImportLoginToken::deserialize(cur) else {
@@ -277,24 +260,7 @@ pub(super) async fn try_dispatch_auth(
                 )));
             }
             let auth_cfg = shared.auth_cfg.read().await.clone();
-            if auth_cfg.qr_requires_2fa
-                && !shared
-                    .authorized_key_ids
-                    .read()
-                    .await
-                    .contains(&auth_key_id)
-            {
-                return Some(RpcDispatchOutcome::Reply(encode_rpc_error(
-                    req_msg_id,
-                    401,
-                    "SESSION_PASSWORD_NEEDED",
-                )));
-            }
-            shared.authorized_key_ids.write().await.insert(auth_key_id);
-            let res = tl::enums::auth::LoginToken::Success(tl::types::auth::LoginTokenSuccess {
-                authorization: mock_authorization_with(&auth_cfg),
-            });
-            RpcDispatchOutcome::Reply(encode_rpc_result(req_msg_id, &res.to_bytes()))
+            finish_qr_login_token(shared, &auth_cfg, auth_key_id, req_msg_id).await
         }
         tl::functions::auth::ExportAuthorization::CONSTRUCTOR_ID => {
             let Ok(req) = tl::functions::auth::ExportAuthorization::deserialize(cur) else {
@@ -578,9 +544,31 @@ fn srp_verify_m1(
     let h_s2 = srp_sha256(&[salt2]);
     let expected_m1 = srp_sha256(&[&p_xor_g, &h_s1, &h_s2, &g_a_pad, &g_b_pad, &k_b]);
 
-    let mut diff = 0u8;
-    for (x, y) in expected_m1.iter().zip(m1_bytes.iter()) {
-        diff |= x ^ y;
+    tdl_protocol::constant_time_eq(&expected_m1, m1_bytes)
+}
+
+async fn finish_qr_login_token(
+    shared: &Arc<MockClusterShared>,
+    auth_cfg: &MockAuthConfig,
+    auth_key_id: i64,
+    req_msg_id: i64,
+) -> RpcDispatchOutcome {
+    if auth_cfg.qr_requires_2fa
+        && !shared
+            .authorized_key_ids
+            .read()
+            .await
+            .contains(&auth_key_id)
+    {
+        return RpcDispatchOutcome::Reply(encode_rpc_error(
+            req_msg_id,
+            401,
+            "SESSION_PASSWORD_NEEDED",
+        ));
     }
-    diff == 0
+    shared.authorized_key_ids.write().await.insert(auth_key_id);
+    let res = tl::enums::auth::LoginToken::Success(tl::types::auth::LoginTokenSuccess {
+        authorization: mock_authorization_with(auth_cfg),
+    });
+    RpcDispatchOutcome::Reply(encode_rpc_result(req_msg_id, &res.to_bytes()))
 }

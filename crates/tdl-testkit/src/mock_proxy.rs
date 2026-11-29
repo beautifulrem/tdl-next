@@ -66,15 +66,91 @@ pub(crate) fn generate_ca_and_server_cert() -> (
     (ca_cert_pem, cert_chain, key_der)
 }
 
-/// Local mock SOCKS5 proxy server (`127.0.0.1:0`).
 #[derive(Debug)]
-pub struct MockSocks5Proxy {
+struct ProxyServerCore {
     addr: SocketAddr,
     connections: Arc<AtomicUsize>,
     accepted_targets: Arc<Mutex<Vec<(String, u16)>>>,
-    auth_attempts: Arc<Mutex<Vec<(String, String, bool)>>>,
     shutdown_tx: watch::Sender<bool>,
     task: JoinHandle<()>,
+}
+
+impl ProxyServerCore {
+    async fn spawn<F, Fut>(bind_addr: &str, mut handle_conn: F) -> io::Result<Self>
+    where
+        F: FnMut(TcpStream, Arc<Mutex<Vec<(String, u16)>>>, watch::Receiver<bool>) -> Fut
+            + Send
+            + 'static,
+        Fut: std::future::Future<Output = bool> + Send + 'static,
+    {
+        let listener = TcpListener::bind(bind_addr).await?;
+        let addr = listener.local_addr()?;
+        let connections = Arc::new(AtomicUsize::new(0));
+        let accepted_targets = Arc::new(Mutex::new(Vec::new()));
+        let (shutdown_tx, shutdown_rx) = watch::channel(false);
+
+        let counter = Arc::clone(&connections);
+        let targets_clone = Arc::clone(&accepted_targets);
+
+        let task = tokio::spawn(async move {
+            let mut rx_accept = shutdown_rx.clone();
+            loop {
+                tokio::select! {
+                    _ = rx_accept.changed() => break,
+                    res = listener.accept() => {
+                        let Ok((stream, _)) = res else { break };
+                        let c = Arc::clone(&counter);
+                        let mut rx_conn = shutdown_rx.clone();
+                        let fut = handle_conn(stream, Arc::clone(&targets_clone), shutdown_rx.clone());
+                        tokio::spawn(async move {
+                            tokio::select! {
+                                _ = rx_conn.changed() => {}
+                                ok = fut => {
+                                    if ok {
+                                        c.fetch_add(1, Ordering::Relaxed);
+                                    }
+                                }
+                            }
+                        });
+                    }
+                }
+            }
+        });
+
+        Ok(Self {
+            addr,
+            connections,
+            accepted_targets,
+            shutdown_tx,
+            task,
+        })
+    }
+
+    fn addr(&self) -> SocketAddr {
+        self.addr
+    }
+
+    fn tunneled_connections(&self) -> usize {
+        self.connections.load(Ordering::Relaxed)
+    }
+
+    async fn accepted_targets(&self) -> Vec<(String, u16)> {
+        self.accepted_targets.lock().await.clone()
+    }
+}
+
+impl Drop for ProxyServerCore {
+    fn drop(&mut self) {
+        let _ = self.shutdown_tx.send(true);
+        self.task.abort();
+    }
+}
+
+/// Local mock SOCKS5 proxy server (`127.0.0.1:0`).
+#[derive(Debug)]
+pub struct MockSocks5Proxy {
+    core: ProxyServerCore,
+    auth_attempts: Arc<Mutex<Vec<(String, String, bool)>>>,
 }
 
 impl MockSocks5Proxy {
@@ -90,65 +166,35 @@ impl MockSocks5Proxy {
         bind_addr: &str,
         credentials: Option<(String, String)>,
     ) -> io::Result<Self> {
-        let listener = TcpListener::bind(bind_addr).await?;
-        let addr = listener.local_addr()?;
-        let connections = Arc::new(AtomicUsize::new(0));
-        let accepted_targets = Arc::new(Mutex::new(Vec::new()));
         let auth_attempts = Arc::new(Mutex::new(Vec::new()));
-        let (shutdown_tx, shutdown_rx) = watch::channel(false);
-
-        let counter = Arc::clone(&connections);
-        let targets_clone = Arc::clone(&accepted_targets);
         let auth_clone = Arc::clone(&auth_attempts);
-
-        let task = tokio::spawn(async move {
-            let mut rx_accept = shutdown_rx.clone();
-            loop {
-                tokio::select! {
-                    _ = rx_accept.changed() => break,
-                    res = listener.accept() => {
-                        let Ok((stream, _)) = res else { break };
-                        let creds = credentials.clone();
-                        let c = Arc::clone(&counter);
-                        let tgts = Arc::clone(&targets_clone);
-                        let auths = Arc::clone(&auth_clone);
-                        let mut rx_conn = shutdown_rx.clone();
-                        let rx_relay = shutdown_rx.clone();
-                        tokio::spawn(async move {
-                            tokio::select! {
-                                _ = rx_conn.changed() => {}
-                                res = handle_socks5(stream, creds, tgts, auths, rx_relay) => {
-                                    if res.is_ok() {
-                                        c.fetch_add(1, Ordering::Relaxed);
-                                    }
-                                }
-                            }
-                        });
-                    }
-                }
+        let core = ProxyServerCore::spawn(bind_addr, move |stream, tgts, rx_relay| {
+            let creds = credentials.clone();
+            let auths = Arc::clone(&auth_clone);
+            async move {
+                handle_socks5(stream, creds, tgts, auths, rx_relay)
+                    .await
+                    .is_ok()
             }
-        });
+        })
+        .await?;
 
         Ok(Self {
-            addr,
-            connections,
-            accepted_targets,
+            core,
             auth_attempts,
-            shutdown_tx,
-            task,
         })
     }
 
     pub fn addr(&self) -> SocketAddr {
-        self.addr
+        self.core.addr()
     }
 
     pub fn tunneled_connections(&self) -> usize {
-        self.connections.load(Ordering::Relaxed)
+        self.core.tunneled_connections()
     }
 
     pub async fn accepted_targets(&self) -> Vec<(String, u16)> {
-        self.accepted_targets.lock().await.clone()
+        self.core.accepted_targets().await
     }
 
     pub async fn auth_attempts(&self) -> Vec<(String, String, bool)> {
@@ -156,21 +202,10 @@ impl MockSocks5Proxy {
     }
 }
 
-impl Drop for MockSocks5Proxy {
-    fn drop(&mut self) {
-        let _ = self.shutdown_tx.send(true);
-        self.task.abort();
-    }
-}
-
 /// Local mock plain HTTP `CONNECT` proxy server (`127.0.0.1:0`).
 #[derive(Debug)]
 pub struct MockHttpProxy {
-    addr: SocketAddr,
-    connections: Arc<AtomicUsize>,
-    accepted_targets: Arc<Mutex<Vec<(String, u16)>>>,
-    shutdown_tx: watch::Sender<bool>,
-    task: JoinHandle<()>,
+    core: ProxyServerCore,
 }
 
 impl MockHttpProxy {
@@ -184,80 +219,36 @@ impl MockHttpProxy {
         bind_addr: &str,
         credentials: Option<(String, String)>,
     ) -> io::Result<Self> {
-        let listener = TcpListener::bind(bind_addr).await?;
-        let addr = listener.local_addr()?;
-        let connections = Arc::new(AtomicUsize::new(0));
-        let accepted_targets = Arc::new(Mutex::new(Vec::new()));
-        let (shutdown_tx, shutdown_rx) = watch::channel(false);
-
-        let counter = Arc::clone(&connections);
-        let targets_clone = Arc::clone(&accepted_targets);
-
-        let task = tokio::spawn(async move {
-            let mut rx_accept = shutdown_rx.clone();
-            loop {
-                tokio::select! {
-                    _ = rx_accept.changed() => break,
-                    res = listener.accept() => {
-                        let Ok((stream, _)) = res else { break };
-                        let creds = credentials.clone();
-                        let c = Arc::clone(&counter);
-                        let tgts = Arc::clone(&targets_clone);
-                        let mut rx_conn = shutdown_rx.clone();
-                        let rx_relay = shutdown_rx.clone();
-                        tokio::spawn(async move {
-                            tokio::select! {
-                                _ = rx_conn.changed() => {}
-                                res = handle_http_connect(stream, creds, tgts, rx_relay) => {
-                                    if res.is_ok() {
-                                        c.fetch_add(1, Ordering::Relaxed);
-                                    }
-                                }
-                            }
-                        });
-                    }
-                }
+        let core = ProxyServerCore::spawn(bind_addr, move |stream, tgts, rx_relay| {
+            let creds = credentials.clone();
+            async move {
+                handle_http_connect(stream, creds, tgts, rx_relay)
+                    .await
+                    .is_ok()
             }
-        });
-
-        Ok(Self {
-            addr,
-            connections,
-            accepted_targets,
-            shutdown_tx,
-            task,
         })
+        .await?;
+        Ok(Self { core })
     }
 
     pub fn addr(&self) -> SocketAddr {
-        self.addr
+        self.core.addr()
     }
 
     pub fn tunneled_connections(&self) -> usize {
-        self.connections.load(Ordering::Relaxed)
+        self.core.tunneled_connections()
     }
 
     pub async fn accepted_targets(&self) -> Vec<(String, u16)> {
-        self.accepted_targets.lock().await.clone()
-    }
-}
-
-impl Drop for MockHttpProxy {
-    fn drop(&mut self) {
-        let _ = self.shutdown_tx.send(true);
-        self.task.abort();
+        self.core.accepted_targets().await
     }
 }
 
 /// Local mock HTTPS `CONNECT` proxy server (`127.0.0.1:0`) using an `rcgen` TLS certificate.
 #[derive(Debug)]
 pub struct MockHttpsProxy {
-    addr: SocketAddr,
+    core: ProxyServerCore,
     ca_cert_pem: Vec<u8>,
-    connections: Arc<AtomicUsize>,
-    accepted_targets: Arc<Mutex<Vec<(String, u16)>>>,
-    shutdown_tx: watch::Sender<bool>,
-    task: JoinHandle<()>,
 }
 
 impl MockHttpsProxy {
@@ -283,57 +274,25 @@ impl MockHttpsProxy {
         .expect("tls server config");
 
         let acceptor = TlsAcceptor::from(Arc::new(server_cfg));
-        let listener = TcpListener::bind(bind_addr).await?;
-        let addr = listener.local_addr()?;
-        let connections = Arc::new(AtomicUsize::new(0));
-        let accepted_targets = Arc::new(Mutex::new(Vec::new()));
-        let (shutdown_tx, shutdown_rx) = watch::channel(false);
-
-        let counter = Arc::clone(&connections);
-        let targets_clone = Arc::clone(&accepted_targets);
-
-        let task = tokio::spawn(async move {
-            let mut rx_accept = shutdown_rx.clone();
-            loop {
-                tokio::select! {
-                    _ = rx_accept.changed() => break,
-                    res = listener.accept() => {
-                        let Ok((tcp, _)) = res else { break };
-                        let acc = acceptor.clone();
-                        let creds = credentials.clone();
-                        let c = Arc::clone(&counter);
-                        let tgts = Arc::clone(&targets_clone);
-                        let mut rx_conn = shutdown_rx.clone();
-                        let rx_relay = shutdown_rx.clone();
-                        tokio::spawn(async move {
-                            tokio::select! {
-                                _ = rx_conn.changed() => {}
-                                accepted = acc.accept(tcp) => {
-                                    if let Ok(tls) = accepted
-                                        && handle_http_connect(tls, creds, tgts, rx_relay).await.is_ok()
-                                    {
-                                        c.fetch_add(1, Ordering::Relaxed);
-                                    }
-                                }
-                            }
-                        });
-                    }
+        let core = ProxyServerCore::spawn(bind_addr, move |tcp, tgts, rx_relay| {
+            let acc = acceptor.clone();
+            let creds = credentials.clone();
+            async move {
+                match acc.accept(tcp).await {
+                    Ok(tls) => handle_http_connect(tls, creds, tgts, rx_relay)
+                        .await
+                        .is_ok(),
+                    Err(_) => false,
                 }
             }
-        });
-
-        Ok(Self {
-            addr,
-            ca_cert_pem,
-            connections,
-            accepted_targets,
-            shutdown_tx,
-            task,
         })
+        .await?;
+
+        Ok(Self { core, ca_cert_pem })
     }
 
     pub fn addr(&self) -> SocketAddr {
-        self.addr
+        self.core.addr()
     }
 
     pub fn ca_cert_pem(&self) -> &[u8] {
@@ -341,18 +300,11 @@ impl MockHttpsProxy {
     }
 
     pub fn tunneled_connections(&self) -> usize {
-        self.connections.load(Ordering::Relaxed)
+        self.core.tunneled_connections()
     }
 
     pub async fn accepted_targets(&self) -> Vec<(String, u16)> {
-        self.accepted_targets.lock().await.clone()
-    }
-}
-
-impl Drop for MockHttpsProxy {
-    fn drop(&mut self) {
-        let _ = self.shutdown_tx.send(true);
-        self.task.abort();
+        self.core.accepted_targets().await
     }
 }
 
