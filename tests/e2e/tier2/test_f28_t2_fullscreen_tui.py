@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import re
 import signal
+import time
 from pathlib import Path
 
 import pytest
@@ -279,4 +280,44 @@ def test_f28_t2_rapid_key_burst_across_views(
             assert "panicked at" not in raw_text
             assert pty_sess.screen.exited_alt_screen_cleanly is True
             assert pty_sess.screen.showed_cursor_cleanly is True
+            assert pty_sess.slave_termios_is_canonical_echo() is True
+
+
+def test_f28_t2_namespace_switch_keeps_tui_alive(
+    runner, tdl_bin: Path, sandbox
+) -> None:
+    with MultiDcMockCluster() as cluster:
+        seed_m4_channels(cluster)
+        provision_mock_session(
+            runner, sandbox, cluster, namespaces=("default", "zzzz")
+        )
+        env = make_clean_pty_env(sandbox, cluster.dc_map_env())
+        with PtySession(
+            [str(tdl_bin), "tui", "--view", "accounts"],
+            env=env,
+            cwd=sandbox.workdir,
+            cols=100,
+            rows=30,
+        ) as pty_sess:
+            pty_sess.read_until(re.compile(r"zzzz"), timeout=10.0, on_screen=True)
+            pty_sess.drain(idle_ms=150.0, max_s=1.0)
+            pty_sess.send_key("j")
+            pty_sess.drain(idle_ms=100.0, max_s=0.5)
+            pty_sess.send_key("Enter")
+            # Namespace rows are sorted; active is `default`, so j+Enter selects `zzzz`.
+            # The TUI must stay alive through the engine rebind and show the new namespace.
+            pty_sess.read_until(re.compile(r"ns:zzzz"), timeout=15.0, on_screen=True)
+            # The switched frame can render moments before an erroneous shutdown,
+            # so let the worker settle before asserting the process is still alive.
+            time.sleep(2.0)
+            pty_sess.drain(idle_ms=150.0, max_s=1.0)
+            assert pty_sess._proc is not None and pty_sess._proc.poll() is None, (
+                "TUI process exited during namespace switch"
+            )
+            assert "ns:zzzz" in pty_sess.screen.text()
+            _assert_tui_frame_layout_intact(pty_sess, 30)
+            pty_sess.send_key("q")
+            rc = pty_sess.wait(timeout=5.0)
+            assert rc == 0
+            assert pty_sess.screen.exited_alt_screen_cleanly is True
             assert pty_sess.slave_termios_is_canonical_echo() is True

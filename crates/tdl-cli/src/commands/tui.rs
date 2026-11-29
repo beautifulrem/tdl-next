@@ -70,7 +70,8 @@ pub async fn run(
 
     let engine_arc = Arc::new(boot.engine);
     let backend_arc = boot.backend;
-    let cancel = engine_arc.cancel_token();
+    // Independent token: engine `cancel_all` during namespace switches must not end the TUI.
+    let cancel = CancelToken::new();
     let res = run_tui_with_backend(
         Arc::clone(&engine_arc),
         Some(Arc::clone(&backend_arc)),
