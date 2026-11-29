@@ -1,143 +1,58 @@
 # Security design
 
-This page describes how tdl-next protects credentials, files on disk, the local HTTP server, network traffic and its own updates. It is for contributors and security reviewers. To report a vulnerability, follow the [security policy](../SECURITY.md) instead.
+How **tdl-next** (`tdln`) protects credentials, disk paths, local HTTP streaming, network transport, backups, and binary updates. To report a vulnerability, follow [SECURITY.md](../SECURITY.md).
 
-## Credentials and sessions
+## Credential isolation & secret storage
 
-Code: `crates/tdl-storage` (`secrets.rs`, `fs_sec.rs`, `schema.sql`).
+Code: `crates/tdl-storage/src/secrets/` (`mod.rs`, `store.rs`, `vault.rs`, `snapshot.rs`), `fs_sec.rs`, `schema.sql`.
 
-### What goes where
+`split_session_snapshot` strips MTProto `auth_key` material and tokens before writing session metadata to `$TDLN_DATA_DIR/tdln.sqlite` (default `~/.tdl-next/tdln.sqlite`). The SQLite schema contains no columns for keys or bearer tokens.
 
-Session state is split before it is stored. `split_session_snapshot` removes auth keys and other secrets from a `SessionSnapshot`. The rest (account metadata and DC options, for example) goes into SQLite, alongside non-secret data such as transfer state. The SQLite schema has no column for auth keys or tokens.
+Secrets are stored in `SecretStore` using one of two backends:
 
-Secrets go into a `SecretStore`, which uses one of two backends:
-
-| Backend | When it is used |
+| Backend | Selection rule |
 |---|---|
-| OS keychain, through the `keyring` crate: the native store on macOS and Windows, D-Bus Secret Service on Linux | Default, when a keychain is reachable |
-| Encrypted vault file, `vault.enc` | When no keychain is reachable (common on headless Linux and in containers), or when `TDL_DISABLE_KEYRING=1` is set |
+| **OS keychain** (`keyring`, service `tdl-next`: macOS Keychain, Windows Credential Manager, Linux Secret Service) | Default whenever an OS keychain is reachable and functional. |
+| **Encrypted vault** (`~/.tdl-next/vault.enc`) | Used automatically on headless systems/containers without a keychain, or when `TDLN_DISABLE_KEYRING=1` is set. |
 
-### The vault
+### Encrypted vault (`vault.enc`)
 
-The vault lives in the data directory (`$TDL_DATA_DIR`, default `~/.tdl`) with two companion files:
+- **Cipher:** Authenticated `ChaCha20-Poly1305` with atomic writes coordinated via `vault.lock`.
+- **Key derivation:** Derived via `Argon2id` (`m = 19456 KiB`, `t = 2`, `p = 1`) when `TDLN_VAULT_PASSPHRASE` is set, or `HKDF-SHA256` from a `0600` local `vault.key` file otherwise.
+- **Filesystem & memory hygiene:** Directories are created `0700` and secret files `0600`; symlinks and group/world-accessible files (`mode & 0o077 != 0`) are rejected before I/O. Decrypted keys, passphrases, and TUI auth inputs live in `zeroize` buffers with custom `[REDACTED]` `Debug` formatting.
 
-| File | Purpose |
-|---|---|
-| `vault.enc` | Secrets, encrypted with ChaCha20-Poly1305 |
-| `vault.key` | Random key material, used when no passphrase is set |
-| `vault.lock` | Shared and exclusive file locks so that several `tdl` processes do not corrupt the vault |
+## Contained filesystem writes (`SafePath`)
 
-The encryption key comes from one of two sources:
+Code: `crates/tdl-core/src/path.rs`, `crates/tdl-core/src/text.rs`, `crates/tdl-engine/src/disk.rs`, `crates/tdl-engine/src/scheduler/`.
 
-- By default, from `vault.key` through HKDF-SHA256.
-- If `TDL_VAULT_PASSPHRASE` is set, from the passphrase through Argon2id (`m = 19456 KiB`, `t = 2`, `p = 1`). Such a vault cannot be opened without the passphrase.
+Every output path — including rendered `--template` paths and staging `.part` files — passes through `SafePath::resolve_contained(base_dir, relative_path)`:
 
-The vault directory is created as `0700` and the files as `0600`. Before reading or writing, tdl-next refuses symlinks and any file that is group- or world-accessible (`mode & 0o077 != 0`). Key material and decrypted secrets are held in `zeroize` buffers and wiped when dropped.
+1. Canonicalizes `base_dir` and verifies every resolved segment stays strictly inside `base_dir`.
+2. Rejects `..`, absolute paths, Windows drive/UNC prefixes, NUL/control bytes, Unicode bidirectional overrides/isolates (`U+061C`, `U+200E`, `U+200F`, `U+202A`–`U+202E`, `U+2066`–`U+2069`), reserved Windows device names (`CON`, `PRN`, `AUX`, `NUL`, `COM1`–`COM9`, `LPT1`–`LPT9`), and trailing dots or spaces.
+3. Rejects symlinks (including dangling symlinks) anywhere beneath `base_dir`, and checks each created parent directory against symlink swaps.
 
-## Files written to disk
+Downloads stage into `<filename>.part` (or `.tdln.<uuid>.part` when `<filename>.part` would exceed 255 bytes) opened with `O_CREAT | O_EXCL`, guard against duplicate destination path collisions within a batch, verify exact media IDs on `FILE_REFERENCE_EXPIRED` refreshes (preventing cross-file splice if a message attachment was replaced), `fsync` on completion, re-verify `SafePath`, and atomically rename into place.
 
-Code: `crates/tdl-core/src/path.rs` (`SafePath`), `crates/tdl-core/src/text.rs`, `crates/tdl-engine/src/disk.rs`.
+## Local HTTP Range server (`tdln dl --serve`)
 
-Every output path, including paths rendered from `--template` and the `.part` files used while downloading, goes through `SafePath::resolve_contained(base_dir, relative_path)`. It:
+Code: `crates/tdl-serve/` (`server.rs`, `stream.rs`, `idle_io.rs`, `auth.rs`, `range.rs`, `headers.rs`, `cache.rs`).
 
-1. canonicalizes `base_dir` and checks that every component of the result stays inside it;
-2. rejects `..`, absolute paths, Windows drive prefixes (`C:\`), UNC paths (`\\server\share`), backslash tricks, NUL or control characters, Unicode bidirectional override/isolate characters (`U+061C`, `U+200E`, `U+200F`, `U+202A`–`U+202E`, `U+2066`–`U+2069`), Windows reserved device names (`CON`, `PRN`, `AUX`, `NUL`, `COM1` to `COM9`, `LPT1` to `LPT9`), and segments with trailing dots or spaces;
-3. rejects symlinks, including dangling ones, anywhere under `base_dir`.
+- **Loopback only:** The CLI binds `127.0.0.1:<port>` exclusively.
+- **Constant-time Bearer auth:** Every request must present `Authorization: Bearer <token>` (256-bit random token stored in `SecretStore`). SHA-256 digests of the presented and expected tokens are compared in constant time (`subtle`) before routing.
+- **Allowlist & method gating:** Accepts only `GET` and `HEAD`, and serves only the `(dialog_id, message_id)` pairs resolved from `-u` / `-f` at startup.
+- **Header & Range hardening:** Validates RFC 9110 MIME tokens (falling back to `application/octet-stream`), caps `Content-Disposition` filenames to 255 bytes with RFC 5987 encoding and bidi/CRLF stripping, emits `X-Content-Type-Options: nosniff`, coalesces cold-cache block fetches via singleflight watches, and caps multi-range requests (`<= 16` ranges, `<= 2×` file-size amplification, `16 MiB` total cache, `128` max connections, `10 s` header / `30 s` chunk / `60 s` idle timeouts).
 
-`SafePath::create_parent_dirs_checked` then creates missing parent directories one at a time, checking each for a symlink swap.
+## Network, proxy, and CDN verification
 
-Where a filename is built directly from Telegram data (for example in `forward --mode clone`, `filenamify`, and TUI downloads), it is first cleaned with `sanitize_filename_component`, which strips Unicode bidi controls, replaces characters that are illegal on Windows, trims trailing dots and spaces, and prefixes reserved device names with `_` (so `CON.txt` becomes `_CON.txt`).
+Code: `crates/tdl-protocol/src/proxy.rs`, `crates/tdl-protocol/src/cdn/`, `crates/tdl-protocol/src/ntp.rs`.
 
-Downloads are written to a `.part` file. A new `.part` file is created with `O_CREAT | O_EXCL`, so an existing file or symlink at that path is never followed. A resumed download reopens its `.part` file only after checking that it is a regular file and not a symlink. Before the final rename, the path is checked again (`reverify`) to catch symlinks swapped in during the download. The file is then synced and atomically renamed into place.
+- **Proxies:** `https://` `CONNECT` proxies verify certificates and SANs via `tokio-rustls` (`ring` + `rustls-native-certs`, plus optional `TDLN_PROXY_CA` / `TDLN_PROXY_CA_PEM`), failing closed if the root store is empty or `tls_verify = false`. `LoopbackSocksBridge` requires random 128-bit credentials per instance and aborts active tunnel tasks on drop.
+- **Telegram CDN:** Treats CDN edges as untrusted — verifies RSA key fingerprints against `help.getCdnConfig`, sends zero user RPCs to CDN DCs, decrypts AES-256-CTR, and checks every block against origin-DC SHA-256 `FileHash` digests before returning plaintext (falling back to `upload.getFile` on mismatch).
+- **SNTP:** Uses random 64-bit transmit nonces and rejects unsynchronized (`LI == 3`), Kiss-o'-Death (`stratum == 0`), or nonce-mismatched replies.
 
-## Local HTTP server (`dl --serve`)
+## Backups, extensions, updates, and supply chain
 
-Code: `crates/tdl-serve`.
-
-`tdl dl --serve` streams media to local players over HTTP. It is built to avoid exposing the account on the network or letting a client fetch arbitrary messages.
-
-The CLI always binds `127.0.0.1:<port>`. The library refuses non-loopback addresses unless `allow_non_loopback` is set, and the CLI never sets it.
-
-Each request must carry `Authorization: Bearer <token>`. The token is 256 random bits. It is generated on first use, stored in the `SecretStore` for the namespace, and reused on later runs. The server compares SHA-256 digests of the presented and expected tokens in constant time (`subtle`). This check runs before the method, route or allowlist are looked at.
-
-After authentication:
-
-- Only `GET` and `HEAD` are accepted. Other methods return `405`.
-- Only the `(dialog_id, message_id)` pairs resolved from `-u`/`-f` at startup can be fetched. Any other path returns `403` or `404`.
-- `Content-Type` falls back to `application/octet-stream` if the MIME type is not safe.
-- `Content-Disposition` contains no CR, LF or NUL bytes and no Unicode bidi controls. It uses an ASCII fallback name plus an RFC 5987 `filename*=` value for non-ASCII names.
-
-Resource limits (defaults in `ServeLimits` and `ServeTimeouts`):
-
-| Limit | Default |
-|---|---|
-| Concurrent connections | 128 |
-| Concurrent in-flight requests | 64 |
-| Request header size | 16 KiB |
-| Ranges per request | 16 |
-| Chunk cache, across all files | 16 MiB |
-| Header read timeout | 10 s |
-| Chunk fetch timeout | 30 s |
-| Idle connection timeout | 60 s |
-
-## Network traffic
-
-Code: `crates/tdl-protocol` (`proxy.rs`, `cdn.rs`).
-
-### Proxies
-
-`--proxy` accepts `socks5://`, `socks5h://`, `http://` and `https://` URLs.
-
-- For `https://` proxies, the server certificate and hostname are always verified, using `tokio-rustls` (with `ring`) and the OS root store (`rustls-native-certs`). Extra CA certificates can be added with `TDL_PROXY_CA` or `TDL_PROXY_CA_PEM`. A configuration with verification turned off (`tls_verify = false`) is rejected.
-- The MTProto library only speaks SOCKS5, so tdl-next runs a local SOCKS5 bridge (`LoopbackSocksBridge`) on an ephemeral `127.0.0.1` port and forwards through the real proxy. The bridge requires a username and password, each 128 random bits, generated for every bridge instance.
-- Proxy passwords are redacted from debug output.
-
-### Telegram CDN
-
-Telegram can redirect file downloads to CDN servers. tdl-next treats CDN servers as untrusted:
-
-1. It checks the CDN's RSA public key fingerprint against the keys returned by `help.getCdnConfig`.
-2. It performs the key exchange with the CDN without sending any user RPC, and without calling `help.getConfig` there.
-3. It decrypts AES-256-CTR data by replacing `iv[12..16]` with `((offset / 16) as u32).to_be_bytes()`.
-4. It checks every block against the SHA-256 `FileHash` values from Telegram's origin (non-CDN) DC (fetching them with `upload.getCdnFileHashes` if needed) before returning any plaintext.
-5. On a hash mismatch or token error, it stops using the CDN and downloads from the main DC with `upload.getFile`.
-
-## Backups
-
-Code: `crates/tdl-storage/src/backup.rs`.
-
-- `tdl recover` caps decompressed archive size at 64 MiB (`MAX_BACKUP_UNCOMPRESSED_BYTES`) so a crafted archive cannot exhaust memory, and rolls back `SecretStore` changes if SQLite import fails.
-- `tdl backup` writes native zstd JSON snapshot archives atomically with mode `0600`. With `--encrypt` or `--passphrase`, the archive is encrypted with ChaCha20-Poly1305 under an Argon2id-derived key (`.backup.tdl.enc`).
-
-## Extensions
-
-Go tdl extensions were unsigned binaries that received session data through `/tmp`. tdl-next blocks `tdl ext install`, `tdl ext upgrade` and running extension binaries. Only `tdl ext ls` and `tdl ext remove` remain, for cleanup.
-
-## Updates and installers
-
-Code: `crates/tdl-engine/src/services/update.rs`, `scripts/install.sh`, `scripts/install.ps1`.
-
-`tdl update` fetches releases from `beautifulrem/tdl-next` and fails closed:
-
-- `GITHUB_TOKEN`, if set, is only sent over HTTPS to `api.github.com`.
-- The release archive's SHA-256 is checked against `tdl_checksums.txt` before anything is extracted.
-- Archive entries that are symlinks, hard links or path traversals are rejected.
-- The new binary is swapped in atomically. If the swap fails, the previous binary is restored.
-
-The update code can also verify an Ed25519 signature over `tdl_checksums.txt` (`.sig` or `.asc`), but `tdl` does not ship with a signing key configured, so in practice `tdl update` relies on the SHA-256 check.
-
-The install scripts (`install.sh`, `install.ps1`) download `tdl_checksums.txt` and check the archive's SHA-256 before installing.
-
-## Build and supply chain
-
-- `unsafe` code is forbidden across the workspace (`unsafe_code = "forbid"` in the workspace lints).
-- `cargo-deny` runs in CI with `deny.toml`. It allows only licenses compatible with AGPL-3.0, bans `openssl` and `openssl-sys`, denies yanked crates, and only accepts crates from crates.io (no git sources).
-- `cargo audit` runs in CI against the RustSec advisory database.
-- Release artifacts get GitHub build provenance attestations (`actions/attest-build-provenance`). [Installation](installation.md) shows how to verify them.
-
-## See also
-
-- [Security policy](../SECURITY.md): supported versions and how to report a vulnerability
-- [Architecture](architecture.md)
-- [ADR 0001: protocol backend](adr/0001-protocol-backend.md)
-- [Migration guide](migration.md)
+- **Backups (`crates/tdl-storage/src/backup.rs`):** `.backup.tdln` and `Argon2id` + `ChaCha20-Poly1305` `.backup.tdln.enc` archives are written `0600`; `tdln recover` enforces a 64 MiB decompressed cap and rolls back `SecretStore` writes if SQLite import fails.
+- **Legacy extensions blocked:** `tdln ext install`, `upgrade`, and external binary execution are blocked so unsigned binaries never receive session secrets via `/tmp`.
+- **Verified updates (`crates/tdl-engine/src/services/update/`):** `tdln update` and `scripts/install.{sh,ps1}` verify archive SHA-256 digests against `tdln_checksums.txt` before extraction, reject archive symlinks/hardlinks/path traversal, enforce a 30 s read timeout and a 10-hop redirect policy blocking `https -> http` downgrades and private-IP redirects, and send `GITHUB_TOKEN` only over HTTPS to `api.github.com`.
+- **Supply chain:** Workspace lints forbid `unsafe`; `cargo-deny` (`deny.toml`, `all-features = true`) enforces `AGPL-3.0`-compatible licenses, RustSec advisory checks, `openssl-sys` bans, and crates.io-only sources; GitHub Releases include SLSA provenance attestations (`actions/attest-build-provenance`) and OIDC npm provenance.

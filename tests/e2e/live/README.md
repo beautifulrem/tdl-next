@@ -1,77 +1,56 @@
-# Live Telegram tests
+# Live Telegram E2E tests
 
-The tests in this directory run the real `tdl` binary against the live Telegram network. This page is for contributors who have a Telegram test account and want to check tdl-next end to end.
+The tests in this directory run the compiled **`tdln`** binary against production Telegram data centers. Because the repository stores zero credentials or live sessions, [`tests/e2e/conftest.py`](../conftest.py) skips all `live_telegram` tests unless explicitly enabled.
 
-The repository contains no Telegram API credentials or test accounts. Every test marked `live_telegram` is therefore skipped by [`tests/e2e/conftest.py`](../conftest.py) and reported as `Not Run / Blocked` unless you enable it.
+## Test cases
 
-## What the tests do
-
-| Test | What it runs |
+| Test | Actions |
 |---|---|
-| `test_live_auth_and_doctor` | `tdl doctor --json` and `tdl account ls --json` |
-| `test_live_chat_ls_json` | `tdl chat ls -o json` |
-| `test_live_small_download_and_upload` | Uploads a 4 KiB deterministic file to Saved Messages (or `TDL_LIVE_UPLOAD_CHAT`). If `TDL_LIVE_DL_URL` is set, also downloads that message and checks the file. |
-| `test_live_forward_dry_run` | `tdl forward --dry-run` from `TDL_LIVE_FORWARD_FROM` to Saved Messages. Skipped if the variable is not set. |
+| `test_live_auth_and_doctor` | Runs `tdln doctor --json` and `tdln account ls --json`. |
+| `test_live_chat_ls_json` | Runs `tdln chat ls -o json`. |
+| `test_live_small_download_and_upload` | Uploads a deterministic 4 KiB file to Saved Messages (or `TDLN_LIVE_UPLOAD_CHAT`), and downloads/verifies `TDLN_LIVE_DL_URL` when set. |
+| `test_live_forward_dry_run` | Runs `tdln forward --dry-run` from `TDLN_LIVE_FORWARD_FROM` to Saved Messages (skipped when unset). |
 
-The only message the tests send is the 4 KiB upload. The forward test always uses `--dry-run`.
+Only the 4 KiB upload writes to Telegram; forwarding always uses `--dry-run`.
 
-## Requirements
+## Required environment variables
 
-1. A dedicated Telegram test account. Do not use your personal account.
-2. Telegram API credentials for that account.
-3. A session that is already logged in, found either through `TDL_LIVE_HOME` or through `TDL_LIVE_DATA_DIR`.
-
-The tests run only when all three of these variables are set:
+Use a **dedicated test account** (never a personal account) with an already-authenticated session in `TDLN_LIVE_HOME` or `TDLN_LIVE_DATA_DIR`:
 
 | Variable | Value |
 |---|---|
-| `TDL_LIVE_TESTS` | `1` |
-| `TDL_API_ID` | Your numeric API ID |
-| `TDL_API_HASH` | Your API hash |
+| `TDLN_LIVE_TESTS` | `1` |
+| `TDLN_API_ID` | Numeric Telegram API ID |
+| `TDLN_API_HASH` | Telegram API hash |
 
-## Optional variables
+## Optional environment variables
 
 | Variable | Purpose | Default |
 |---|---|---|
-| `TDL_BIN` | Path to the `tdl` binary to test | `target/debug/tdl`, then `target/release/tdl` |
-| `TDL_LIVE_HOME` | `HOME` directory that holds a logged-in session. The sandbox's `XDG_*_HOME` overrides are cleared; if it equals your own `$HOME`, your `XDG_*_HOME` values are passed through. | The isolated pytest sandbox home |
-| `TDL_LIVE_NS` | Namespace, passed as `-n <ns>` | `default` |
-| `TDL_LIVE_DATA_DIR` | Data directory forwarded via `TDL_DATA_DIR`. Takes precedence over the session found through `HOME` or XDG. | The binary's default |
-| `TDL_LIVE_UPLOAD_CHAT` | Chat that receives the 4 KiB upload | `me` (Saved Messages) |
-| `TDL_LIVE_DL_URL` | `t.me/...` message link to download | Unset: upload only |
-| `TDL_LIVE_DL_SHA256` | Expected SHA-256 (hex) of the file downloaded from `TDL_LIVE_DL_URL` | Unset: only checks that the file is not empty |
-| `TDL_LIVE_FORWARD_FROM` | `t.me/...` message link for the `forward --dry-run` test | Unset: test skipped |
-| `TDL_PROXY` | Proxy URL (`socks5://...` or `http://...`) | Direct connection |
+| `TDLN_BIN` | Path to the `tdln` binary under test | `target/debug/tdln`, then `target/release/tdln` |
+| `TDLN_LIVE_HOME` | `HOME` containing an authenticated `~/.tdl-next` session | Isolated pytest sandbox `HOME` |
+| `TDLN_LIVE_NS` | Account namespace passed as `-n <ns>` | `default` |
+| `TDLN_LIVE_DATA_DIR` | Data directory forwarded via `TDLN_DATA_DIR` | Binary default (`~/.tdl-next`) |
+| `TDLN_LIVE_UPLOAD_CHAT` | Target chat for the 4 KiB upload | `me` (Saved Messages) |
+| `TDLN_LIVE_DL_URL` | `t.me/...` message URL to download | Unset (upload only) |
+| `TDLN_LIVE_DL_SHA256` | Expected hex SHA-256 of `TDLN_LIVE_DL_URL` | Unset (checks non-empty output) |
+| `TDLN_LIVE_FORWARD_FROM` | `t.me/...` message URL for `forward --dry-run` | Unset (test skipped) |
+| `TDLN_PROXY` | Upstream proxy URL (`socks5://...`, `http://...`, `https://...`) | Direct connection |
 
-## Running
-
-Check that the tests are skipped without credentials:
+## Running from repository root
 
 ```sh
-env -u TDL_LIVE_TESTS -u TDL_API_ID -u TDL_API_HASH ./tests/e2e/run_e2e.sh -m live_telegram -v
-```
+# Verify tests skip cleanly when credentials are absent
+env -u TDLN_LIVE_TESTS -u TDLN_API_ID -u TDLN_API_HASH ./tests/e2e/run_e2e.sh -m live_telegram -v
 
-All four tests are skipped, and the summary includes this line:
-
-```text
------------------ LIVE_TELEGRAM: Not Run / Blocked (4 test(s)) -----------------
-```
-
-Run the tests with your test account's credentials and session:
-
-```sh
-TDL_LIVE_TESTS=1 TDL_API_ID=<id> TDL_API_HASH=<hash> TDL_LIVE_HOME="$HOME" \
+# Execute against a dedicated test session
+TDLN_LIVE_TESTS=1 TDLN_API_ID=<id> TDLN_API_HASH=<hash> TDLN_LIVE_HOME="/path/to/test-home" \
   ./tests/e2e/run_e2e.sh -m live_telegram -v
 ```
 
-Run these commands from the repository root.
-
 ## Safety
 
-- Never commit `TDL_API_ID`, `TDL_API_HASH`, session files, `.backup.tdl` files or phone numbers.
-- Point `TDL_LIVE_HOME` or `TDL_LIVE_DATA_DIR` at the test account's session only.
+- Never commit `TDLN_API_ID`, `TDLN_API_HASH`, `tdata` directories, `.backup.tdln` archives, or phone numbers.
+- Point `TDLN_LIVE_HOME` or `TDLN_LIVE_DATA_DIR` strictly at an isolated test account.
 
-## See also
-
-- [Testing](../../../docs/testing.md)
-- [Security](../../../docs/security.md)
+See [Testing](../../../docs/testing.md) and [Security design](../../../docs/security.md).
