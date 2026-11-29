@@ -1,0 +1,268 @@
+mod common;
+
+use common::{minimal_png_bytes, setup_engine};
+use sha2::{Digest as _, Sha256};
+use tdl_core::AppConfig;
+use tdl_engine::{DownloadOptions, EngineError};
+use tdl_testkit::{MockChannelSpec, MockMessageExtras, MockMessageSpec, MockTelegramCluster};
+
+#[tokio::test]
+async fn r2_regression_dl_rewrite_ext_orphan_cleanup_and_20_item_group_from_anchor_1() {
+    let cluster = MockTelegramCluster::start().await;
+    cluster
+        .seed_channel(MockChannelSpec {
+            id: 7201,
+            access_hash: 720_111,
+            title: "DL Reg Chan".into(),
+            username: Some("dlreg7201".into()),
+            broadcast: true,
+            megagroup: false,
+            forum: false,
+            noforwards: false,
+            photo_id: None,
+        })
+        .await;
+
+    // Seed PNG disguised as media.bin (msg 50)
+    let png = minimal_png_bytes();
+    let png_hash = Sha256::digest(&png).to_vec();
+    cluster.seed_file(7250, png).await;
+    cluster
+        .seed_message_rich(
+            MockMessageSpec {
+                id: 50,
+                peer_id: 7201,
+                grouped_id: None,
+                text: "png".into(),
+                file_id: 7250,
+                file_name: "media.bin".into(),
+                dc_id: 1,
+                file_ref: vec![1, 2],
+            },
+            MockMessageExtras {
+                mime_type: Some("image/png".into()),
+                ..Default::default()
+            },
+        )
+        .await;
+
+    // Seed 20-item album (1..=20) in separate channel 7202 to test anchor #1 >16 discovery
+    cluster
+        .seed_channel(MockChannelSpec {
+            id: 7202,
+            access_hash: 720_222,
+            title: "DL Album 20".into(),
+            username: Some("dlalb20".into()),
+            broadcast: true,
+            megagroup: false,
+            forum: false,
+            noforwards: false,
+            photo_id: None,
+        })
+        .await;
+    for i in 1..=20i32 {
+        let payload = MockTelegramCluster::deterministic_bytes(2048, i as u8);
+        cluster.seed_file(7300 + i64::from(i), payload).await;
+        cluster
+            .seed_message(MockMessageSpec {
+                id: i,
+                peer_id: 7202,
+                grouped_id: Some(720_220),
+                text: format!("alb20 {i}"),
+                file_id: 7300 + i64::from(i),
+                file_name: format!("alb_{i}.bin"),
+                dc_id: 1,
+                file_ref: vec![9, 9],
+            })
+            .await;
+    }
+
+    let (tmp, engine, backend) = setup_engine(&cluster, AppConfig::default()).await;
+    let dl_dir = tmp.path().join("dl_reg");
+    std::fs::create_dir_all(&dl_dir).expect("mkdir");
+
+    // 1. Pre-populate mismatched 7-byte rewritten target 7201_50_media.png
+    let target_png = dl_dir.join("7201_50_media.png");
+    let orphan_bin = dl_dir.join("7201_50_media.bin");
+    std::fs::write(&target_png, b"corrupt").expect("write corrupt");
+    // Run --rewrite-ext --skip-same with overwrite=false: must fail with InvalidInput AND clean orphan
+    let err = engine
+        .submit_download(
+            DownloadOptions {
+                dir: dl_dir.clone(),
+                sources: vec!["https://t.me/c/7201/50".to_string()],
+                rewrite_ext: true,
+                skip_same: true,
+                overwrite: false,
+                ..Default::default()
+            },
+            engine.cancel_token(),
+        )
+        .await;
+    assert!(
+        matches!(err, Err(EngineError::InvalidInput(_))),
+        "expected typed InvalidInput, got {err:?}"
+    );
+    assert!(
+        !orphan_bin.exists(),
+        "orphaned pre-rewrite .bin must be cleaned up on maybe_rewrite_ext failure"
+    );
+    assert_eq!(std::fs::read(&target_png).expect("read"), b"corrupt");
+
+    // Subsequent run with overwrite=true must re-download and replace stale .png!
+    let ok = engine
+        .submit_download(
+            DownloadOptions {
+                dir: dl_dir.clone(),
+                sources: vec!["https://t.me/c/7201/50".to_string()],
+                rewrite_ext: true,
+                skip_same: true,
+                overwrite: true,
+                ..Default::default()
+            },
+            engine.cancel_token(),
+        )
+        .await
+        .expect("overwrite stale rewritten target");
+    assert_eq!(ok.completed.len(), 1);
+    assert_eq!(ok.skipped_existing, 0);
+    assert!(!orphan_bin.exists());
+    assert_eq!(
+        Sha256::digest(std::fs::read(&target_png).expect("read")).to_vec(),
+        png_hash
+    );
+
+    // 2. 20-item --group from anchor #1 discovers all 20 items and passes takeout_id on get_history
+    let alb_dir = tmp.path().join("dl_alb20");
+    let sum20 = engine
+        .submit_download(
+            DownloadOptions {
+                dir: alb_dir.clone(),
+                sources: vec!["https://t.me/c/7202/1".to_string()],
+                group: true,
+                takeout: true,
+                ..Default::default()
+            },
+            engine.cancel_token(),
+        )
+        .await
+        .expect("20-item album from anchor #1");
+    assert_eq!(sum20.completed.len(), 20);
+    for i in 1..=20 {
+        assert!(alb_dir.join(format!("7202_{i}_alb_{i}.bin")).exists());
+    }
+    // messages.getHistory constructor_id = 0x4423e6c5
+    let rpc_log = cluster.dc1_primary.metrics().await.request_log;
+    assert!(
+        rpc_log
+            .iter()
+            .any(|r| r.constructor_id == 0x4423_e6c5 && r.takeout_id.is_some()),
+        "expand_grouped_messages should propagate takeout_id to get_history"
+    );
+
+    engine.shutdown().await.expect("shutdown");
+    backend.shutdown().await;
+}
+
+#[tokio::test]
+async fn dl_mixed_partial_batch_returns_summary_while_total_failure_errors() {
+    let cluster = MockTelegramCluster::start().await;
+    cluster
+        .seed_channel(MockChannelSpec {
+            id: 7301,
+            access_hash: 730_111,
+            title: "Partial Batch".into(),
+            username: Some("partialbatch".into()),
+            broadcast: true,
+            megagroup: false,
+            forum: false,
+            noforwards: false,
+            photo_id: None,
+        })
+        .await;
+
+    let ok_bytes = MockTelegramCluster::deterministic_bytes(64 * 1024, 0x33);
+    let ok_hash = Sha256::digest(&ok_bytes).to_vec();
+    cluster.seed_file(73_010, ok_bytes).await;
+    cluster
+        .seed_message(MockMessageSpec {
+            id: 10,
+            peer_id: 7301,
+            grouped_id: None,
+            text: "ok item".into(),
+            file_id: 73_010,
+            file_name: "ok.bin".into(),
+            dc_id: 1,
+            file_ref: vec![1, 2, 3],
+        })
+        .await;
+    cluster
+        .seed_message(MockMessageSpec {
+            id: 20,
+            peer_id: 7301,
+            grouped_id: None,
+            text: "missing item".into(),
+            file_id: 999_999, // unseeded -> LOCATION_INVALID
+            file_name: "broken.bin".into(),
+            dc_id: 1,
+            file_ref: vec![4, 5, 6],
+        })
+        .await;
+
+    let (tmp, engine, backend) = setup_engine(&cluster, AppConfig::default()).await;
+    let mixed_dir = tmp.path().join("mixed");
+    let total_fail_dir = tmp.path().join("total_fail");
+
+    // 1. Mixed partial batch (1 success + 1 failure) returns Ok(summary) with both completed & failed
+    let mixed = engine
+        .submit_download(
+            DownloadOptions {
+                dir: mixed_dir.clone(),
+                sources: vec![
+                    "https://t.me/c/7301/10".to_string(),
+                    "https://t.me/c/7301/20".to_string(),
+                ],
+                ..Default::default()
+            },
+            engine.cancel_token(),
+        )
+        .await
+        .expect("mixed partial batch must return Ok(DownloadSummary)");
+
+    assert_eq!(mixed.completed.len(), 1);
+    assert_eq!(mixed.failed.len(), 1);
+    assert_eq!(mixed.failed[0].0, "7301/20");
+    assert!(
+        mixed.failed[0].1.contains("LOCATION_INVALID") || mixed.failed[0].1.contains("not found"),
+        "unexpected failure reason: {}",
+        mixed.failed[0].1
+    );
+    let ok_dest = mixed_dir.join("7301_10_ok.bin");
+    assert!(ok_dest.exists());
+    assert_eq!(
+        Sha256::digest(std::fs::read(&ok_dest).expect("read ok")).to_vec(),
+        ok_hash
+    );
+    assert!(!mixed_dir.join("7301_20_broken.bin").exists());
+
+    // 2. Total failure (0 completed, 1 failed) still propagates Err(EngineError)
+    let total_err = engine
+        .submit_download(
+            DownloadOptions {
+                dir: total_fail_dir.clone(),
+                sources: vec!["https://t.me/c/7301/20".to_string()],
+                ..Default::default()
+            },
+            engine.cancel_token(),
+        )
+        .await
+        .expect_err("total failure must return Err(EngineError)");
+    assert!(
+        matches!(total_err, EngineError::NotFound(_)),
+        "expected EngineError::NotFound, got {total_err:?}"
+    );
+    assert!(!total_fail_dir.join("7301_20_broken.bin").exists());
+
+    engine.shutdown().await.expect("shutdown");
+    backend.shutdown().await;
+}

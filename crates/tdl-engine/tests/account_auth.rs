@@ -1,0 +1,563 @@
+use std::fs;
+use std::path::Path;
+
+use tdl_core::{
+    AppConfig, AppProfile, DBI_MTP_AUTHORIZATION, LOCAL_ENCRYPT_SALT_SIZE, Namespace,
+    account_data_prefix, create_local_key, encode_tdf_file, encrypt_local, tdesktop_file_key,
+};
+use tdl_engine::{
+    EngineError, EngineEvent, EngineHandle, LoginStepOutcome, NoticeLevel, QrStepOutcome,
+    TdataAccountSelector, TdataImportOptions, format_accounts_json, format_accounts_jsonl,
+    format_accounts_table,
+};
+use tdl_storage::NamespaceRecord;
+use tdl_testkit::MockTelegramCluster;
+use tempfile::tempdir;
+use zeroize::Zeroizing;
+
+mod common;
+
+use common::setup_engine_with_session;
+
+fn wrap_inner_le_padded(payload: &[u8]) -> Vec<u8> {
+    let total = 4 + payload.len();
+    let padded_len = (total + 15) & !15;
+    let mut out = vec![0u8; padded_len];
+    let inner_len = (padded_len - 4) as u32;
+    out[0..4].copy_from_slice(&inner_len.to_le_bytes());
+    out[4..4 + payload.len()].copy_from_slice(payload);
+    out
+}
+
+fn write_array_be(out: &mut Vec<u8>, bytes: &[u8]) {
+    out.extend_from_slice(&(bytes.len() as u32).to_be_bytes());
+    out.extend_from_slice(bytes);
+}
+
+fn write_synthetic_tdata(dir: &Path, passcode: &[u8], accounts: &[(u32, u64, i32, [u8; 256])]) {
+    let salt = [0x42u8; LOCAL_ENCRYPT_SALT_SIZE];
+    let passcode_key = create_local_key(passcode, &salt);
+    let local_key = create_local_key(b"synthetic_local_master", &salt);
+
+    let key_inner = wrap_inner_le_padded(local_key.as_slice());
+    let key_encrypted = encrypt_local(&key_inner, &passcode_key).expect("encrypt key");
+
+    let mut info_payload = Vec::new();
+    info_payload.extend_from_slice(&(accounts.len() as u32).to_be_bytes());
+    for (idx, _, _, _) in accounts {
+        info_payload.extend_from_slice(&idx.to_be_bytes());
+    }
+    let info_inner = wrap_inner_le_padded(&info_payload);
+    let info_encrypted = encrypt_local(&info_inner, &local_key).expect("encrypt info");
+
+    let mut key_data_buf = Vec::new();
+    write_array_be(&mut key_data_buf, &salt);
+    write_array_be(&mut key_data_buf, &key_encrypted);
+    write_array_be(&mut key_data_buf, &info_encrypted);
+    fs::write(
+        dir.join("key_datas"),
+        encode_tdf_file(&key_data_buf, [1, 0, 0, 0]),
+    )
+    .expect("write key_datas");
+
+    for (idx, user_id, main_dc, key) in accounts {
+        let mut auth_body = Vec::new();
+        auth_body.extend_from_slice(&DBI_MTP_AUTHORIZATION.to_be_bytes());
+        auth_body.extend_from_slice(&0u32.to_be_bytes());
+        auth_body.extend_from_slice(&u32::MAX.to_be_bytes());
+        auth_body.extend_from_slice(&u32::MAX.to_be_bytes());
+        auth_body.extend_from_slice(&user_id.to_be_bytes());
+        auth_body.extend_from_slice(&(*main_dc as u32).to_be_bytes());
+        auth_body.extend_from_slice(&1u32.to_be_bytes());
+        auth_body.extend_from_slice(&(*main_dc as u32).to_be_bytes());
+        auth_body.extend_from_slice(key);
+
+        let auth_inner = wrap_inner_le_padded(&auth_body);
+        let auth_encrypted = encrypt_local(&auth_inner, &local_key).expect("encrypt auth");
+        let mut auth_file_payload = Vec::new();
+        write_array_be(&mut auth_file_payload, &auth_encrypted);
+
+        let file_key = tdesktop_file_key(&account_data_prefix(*idx));
+        fs::write(
+            dir.join(format!("{file_key}s")),
+            encode_tdf_file(&auth_file_payload, [1, 0, 0, 0]),
+        )
+        .expect("write auth");
+
+        // Also create <tdata>/<file_key>/ directory to test logout_desktop cleanup.
+        fs::create_dir_all(dir.join(&file_key)).expect("mkdir account dir");
+    }
+}
+
+#[tokio::test]
+async fn auth_phone_code_migrate_2fa_srp_and_relogin_profile_overwrite() {
+    let cluster = MockTelegramCluster::start().await;
+    let secret_pwd = b"SuperSecret2FA!Pass";
+    cluster
+        .configure_auth(|cfg| {
+            cfg.expected_phone_code = "54321".to_string();
+            cfg.phone_migrate_dc = Some(2);
+            cfg.require_2fa = true;
+            cfg.srp_password = Some(secret_pwd.to_vec());
+            cfg.srp_hint = Some("my-hint".to_string());
+            cfg.enforce_auth_for_self = true;
+            cfg.user_id = 11_001;
+            cfg.username = Some("alice_old".to_string());
+            cfg.first_name = Some("Alice".to_string());
+            cfg.last_name = Some("Old".to_string());
+        })
+        .await;
+
+    let session = cluster.build_unauthed_client_session();
+    let (_tmp, engine, backend) = setup_engine_with_session(
+        session,
+        &cluster,
+        AppConfig {
+            app_profile: AppProfile::desktop(),
+            ..AppConfig::default()
+        },
+    )
+    .await;
+
+    assert_eq!(engine.backend().home_dc(), 1);
+    let token = engine
+        .login_code_start("+15550001111")
+        .await
+        .expect("login_code_start with PHONE_MIGRATE_2");
+    assert_eq!(
+        engine.backend().home_dc(),
+        2,
+        "PHONE_MIGRATE_2 must update home_dc to 2"
+    );
+
+    // Wrong SMS code -> AuthError without leaking code
+    let bad_code = engine
+        .login_code_complete(&token, "99999")
+        .await
+        .expect_err("wrong SMS code");
+    assert!(matches!(bad_code, EngineError::AuthError(_)));
+    assert!(!bad_code.to_string().contains("99999"));
+
+    // Correct SMS code -> PasswordRequired
+    let step = engine
+        .login_code_complete(&token, "54321")
+        .await
+        .expect("code complete");
+    let LoginStepOutcome::PasswordRequired(challenge) = step else {
+        panic!("expected PasswordRequired");
+    };
+    assert_eq!(challenge.hint.as_deref(), Some("my-hint"));
+
+    // Wrong 2FA password -> InvalidPassword with zero leaked secrets
+    let wrong_pwd = b"WrongPasswordXYZ";
+    let bad_pwd_err = engine
+        .login_password(&challenge, wrong_pwd)
+        .await
+        .expect_err("wrong password");
+    assert!(
+        matches!(bad_pwd_err, EngineError::InvalidPassword { ref hint } if hint.as_deref() == Some("my-hint")),
+        "expected InvalidPassword, got {bad_pwd_err:?}"
+    );
+    let err_msg = bad_pwd_err.to_string();
+    assert!(!err_msg.contains("WrongPasswordXYZ"));
+    assert!(!err_msg.contains("SuperSecret2FA"));
+
+    // Correct 2FA password -> persisted session & profile
+    let info = engine
+        .login_password(&challenge, secret_pwd)
+        .await
+        .expect("login_password succeeds");
+    assert_eq!(info.user_id, 11_001);
+    assert_eq!(info.username.as_deref(), Some("alice_old"));
+    assert_eq!(info.home_dc, 2);
+
+    let ns_rec = engine
+        .storage()
+        .get_namespace(&Namespace::default())
+        .await
+        .expect("get_namespace")
+        .expect("namespace exists");
+    assert_eq!(ns_rec.api_id, Some(2040));
+    assert_eq!(ns_rec.user_id, Some(11_001));
+    assert_eq!(ns_rec.username.as_deref(), Some("alice_old"));
+    assert_eq!(ns_rec.home_dc, 2);
+
+    let (rehydrated, creds) = engine
+        .storage()
+        .load_session_rehydrated(engine.secrets(), &Namespace::default())
+        .await
+        .expect("rehydrate")
+        .expect("session stored");
+    assert_eq!(rehydrated.home_dc, 2);
+    assert_eq!(creds.user_id, Some(11_001));
+    assert_eq!(creds.app_id, 2040);
+
+    // Re-login on same namespace with a DIFFERENT user overwrites user_id & profile cleanly!
+    cluster
+        .configure_auth(|cfg| {
+            cfg.phone_migrate_dc = None;
+            cfg.require_2fa = false;
+            cfg.user_id = 22_002;
+            cfg.username = Some("bob_new".to_string());
+            cfg.first_name = Some("Bob".to_string());
+            cfg.last_name = None;
+        })
+        .await;
+    let tok2 = engine
+        .login_code_start("+15550002222")
+        .await
+        .expect("relogin code start");
+    let step2 = engine
+        .login_code_complete(&tok2, "54321")
+        .await
+        .expect("relogin code complete");
+    let LoginStepOutcome::Success(info2) = step2 else {
+        panic!("expected immediate Success");
+    };
+    assert_eq!(info2.user_id, 22_002);
+    assert_eq!(info2.username.as_deref(), Some("bob_new"));
+
+    let ns_rec2 = engine
+        .storage()
+        .get_namespace(&Namespace::default())
+        .await
+        .expect("get_namespace")
+        .expect("namespace exists");
+    assert_eq!(ns_rec2.user_id, Some(22_002));
+    assert_eq!(ns_rec2.username.as_deref(), Some("bob_new"));
+    assert_eq!(ns_rec2.last_name, None);
+
+    engine.shutdown().await.expect("shutdown");
+    backend.shutdown().await;
+}
+
+#[tokio::test]
+async fn auth_qr_poll_migrate_to_and_2fa() {
+    let cluster = MockTelegramCluster::start().await;
+    let qr_pwd = b"qr-2fa-secret";
+    cluster
+        .configure_auth(|cfg| {
+            cfg.qr_polls_before_success = 1;
+            cfg.qr_migrate_dc = Some(2);
+            cfg.qr_requires_2fa = true;
+            cfg.srp_password = Some(qr_pwd.to_vec());
+            cfg.srp_hint = Some("qr-hint".to_string());
+            cfg.enforce_auth_for_self = true;
+            cfg.user_id = 33_003;
+            cfg.username = Some("qr_user".to_string());
+        })
+        .await;
+
+    let session = cluster.build_unauthed_client_session();
+    let (_tmp, engine, backend) =
+        setup_engine_with_session(session, &cluster, AppConfig::default()).await;
+
+    // Poll 1 -> QR Token URL
+    let step1 = engine.login_qr_start(&[]).await.expect("qr start");
+    let QrStepOutcome::Token { login_url, .. } = step1 else {
+        panic!("expected QrStepOutcome::Token");
+    };
+    assert!(login_url.starts_with("tg://login?token="));
+
+    // Poll 2 -> MigrateTo(DC 2) -> ImportLoginToken -> SESSION_PASSWORD_NEEDED -> PasswordRequired
+    let step2 = engine.login_qr_step(&[]).await.expect("qr step");
+    let QrStepOutcome::PasswordRequired(challenge) = step2 else {
+        panic!("expected PasswordRequired after MigrateTo");
+    };
+    assert_eq!(engine.backend().home_dc(), 2);
+    assert_eq!(challenge.hint.as_deref(), Some("qr-hint"));
+
+    let info = engine
+        .login_password(&challenge, qr_pwd)
+        .await
+        .expect("qr 2fa password");
+    assert_eq!(info.user_id, 33_003);
+    assert_eq!(info.username.as_deref(), Some("qr_user"));
+    assert_eq!(info.home_dc, 2);
+
+    engine.shutdown().await.expect("shutdown");
+    backend.shutdown().await;
+}
+
+#[tokio::test]
+async fn auth_tdata_passcode_multi_account_symlink_rejection_and_logout() {
+    let cluster = MockTelegramCluster::start().await;
+    let (_tmp, engine, backend) = setup_engine_with_session(
+        cluster.build_client_session(),
+        &cluster,
+        AppConfig::default(),
+    )
+    .await;
+
+    // Seed an existing stale profile in default namespace to prove import_tdata clears stale username!
+    engine
+        .storage()
+        .upsert_namespace_profile(NamespaceRecord {
+            namespace: Namespace::default(),
+            app_kind: "builtin".to_string(),
+            api_id: Some(15_055_931),
+            home_dc: 1,
+            user_id: Some(999),
+            username: Some("stale_user".to_string()),
+            first_name: Some("Stale".to_string()),
+            last_name: Some("Name".to_string()),
+            is_bot: true,
+            secret_ref: None,
+            created_at_ms: 100,
+            updated_at_ms: 100,
+        })
+        .await
+        .expect("seed stale");
+
+    let td_tmp = tempdir().expect("tempdir");
+    let tdata_dir = td_tmp.path().join("tdata");
+    fs::create_dir_all(&tdata_dir).expect("mkdir tdata");
+
+    let key0 = [0x12u8; 256];
+    let key1 = [0x34u8; 256];
+    write_synthetic_tdata(
+        &tdata_dir,
+        b"desk-pass",
+        &[(0, 100_001, 2, key0), (1, 200_002, 4, key1)],
+    );
+
+    // Inspect multi-account tdata without exposing keys
+    let inspection =
+        EngineHandle::inspect_tdata(Some(td_tmp.path()), b"desk-pass").expect("inspect tdata");
+    assert_eq!(inspection.accounts.len(), 2);
+    assert_eq!(inspection.accounts[1].user_id, 200_002);
+
+    // Ambiguous import without selector must fail cleanly
+    let ambig = engine
+        .import_tdata(TdataImportOptions {
+            desktop_path: Some(tdata_dir.clone()),
+            passcode: Zeroizing::new("desk-pass".to_string()),
+            ..Default::default()
+        })
+        .await
+        .expect_err("multiple accounts without selector");
+    assert!(matches!(ambig, EngineError::InvalidInput(_)));
+
+    // Symlink rejection on key_data0 / <file_key>0 even if key_datas exists
+    #[cfg(unix)]
+    {
+        let outside = td_tmp.path().join("outside_secret");
+        fs::write(&outside, b"secret").expect("write outside");
+        let fk0 = tdesktop_file_key(&account_data_prefix(0));
+        let sym_fk = tdata_dir.join(format!("{fk0}0"));
+        std::os::unix::fs::symlink(&outside, &sym_fk).expect("symlink");
+
+        let sym_err = EngineHandle::inspect_tdata(Some(&tdata_dir), b"desk-pass")
+            .expect_err("must reject symlink inside tdata");
+        assert!(matches!(sym_err, EngineError::UnsafePath(_)));
+        fs::remove_file(&sym_fk).expect("rm symlink");
+    }
+
+    // Import account index 1 with logout_desktop = true
+    let fk1 = tdesktop_file_key(&account_data_prefix(1));
+    assert!(tdata_dir.join(format!("{fk1}s")).exists());
+    assert!(tdata_dir.join(&fk1).exists());
+
+    let imported = engine
+        .import_tdata_account(
+            &tdata_dir,
+            b"desk-pass",
+            TdataAccountSelector::ByIndex(1),
+            true,
+        )
+        .await
+        .expect("import account 1");
+    assert_eq!(imported.session.user_id, 200_002);
+    assert_eq!(imported.session.home_dc, 4);
+    assert!(imported.desktop_logged_out);
+    assert!(!tdata_dir.join(format!("{fk1}s")).exists());
+    assert!(!tdata_dir.join(&fk1).exists());
+
+    // Verify stale profile cleared and DC4 key persisted
+    let ns_rec = engine
+        .storage()
+        .get_namespace(&Namespace::default())
+        .await
+        .expect("get_namespace")
+        .expect("exists");
+    assert_eq!(ns_rec.user_id, Some(200_002));
+    assert_eq!(ns_rec.username, None);
+    assert_eq!(ns_rec.first_name, None);
+    assert!(!ns_rec.is_bot);
+
+    let (snap, creds) = engine
+        .storage()
+        .load_session_rehydrated(engine.secrets(), &Namespace::default())
+        .await
+        .expect("rehydrate")
+        .expect("present");
+    assert_eq!(snap.home_dc, 4);
+    assert_eq!(creds.dc_auth_keys.get(&4).expect("dc4 key").as_ref(), &key1);
+
+    engine.shutdown().await.expect("shutdown");
+    backend.shutdown().await;
+}
+
+#[tokio::test]
+async fn account_list_namespaces_and_logout_isolation_and_unreachable_graceful() {
+    let cluster = MockTelegramCluster::start().await;
+    cluster
+        .configure_auth(|cfg| {
+            cfg.enforce_auth_for_self = true;
+            cfg.user_id = 42_001;
+            cfg.username = Some("active_ns".to_string());
+        })
+        .await;
+
+    let (_tmp, engine, backend) = setup_engine_with_session(
+        cluster.build_client_session(),
+        &cluster,
+        AppConfig::default(),
+    )
+    .await;
+
+    // Empty initially
+    let empty_list = engine.list_accounts().await.expect("list empty");
+    assert!(empty_list.is_empty());
+    assert_eq!(format_accounts_json(&empty_list).expect("json"), "[]");
+
+    // Persist active namespace ("default") + secondary namespace ("work") + secretless placeholder ("ghost")
+    let snap = engine.backend().snapshot_session().await.expect("snap");
+    let default_ns = Namespace::default();
+    let work_ns = Namespace::new("work").expect("work ns");
+    let ghost_ns = Namespace::new("ghost").expect("ghost ns");
+    let profile = AppProfile::desktop();
+
+    engine
+        .storage()
+        .save_session_split_with_proxy(
+            engine.secrets(),
+            &default_ns,
+            &profile,
+            (Some(42_001), None),
+            &snap,
+            1000,
+        )
+        .await
+        .expect("save default");
+    engine
+        .storage()
+        .upsert_namespace_profile(NamespaceRecord {
+            namespace: default_ns.clone(),
+            app_kind: "desktop".to_string(),
+            api_id: Some(2040),
+            home_dc: 1,
+            user_id: Some(42_001),
+            username: Some("active_ns".to_string()),
+            first_name: Some("Active".to_string()),
+            last_name: None,
+            is_bot: false,
+            secret_ref: Some(engine.secrets().secret_ref_for(&default_ns)),
+            created_at_ms: 1000,
+            updated_at_ms: 1000,
+        })
+        .await
+        .expect("upsert default");
+
+    engine
+        .storage()
+        .save_session_split_with_proxy(
+            engine.secrets(),
+            &work_ns,
+            &profile,
+            (Some(99_009), None),
+            &snap,
+            2000,
+        )
+        .await
+        .expect("save work");
+    engine
+        .storage()
+        .ensure_namespace(&ghost_ns, "desktop", Some(2040), 1, 3000)
+        .await
+        .expect("seed ghost");
+
+    let list = engine.list_accounts().await.expect("list");
+    assert_eq!(list.len(), 2, "secretless ghost must be excluded");
+    assert_eq!(list[0].namespace, default_ns);
+    assert_eq!(list[1].namespace, work_ns);
+    assert!(format_accounts_table(&list).contains("active_ns"));
+    assert_eq!(
+        format_accounts_jsonl(&list).expect("jsonl").lines().count(),
+        2
+    );
+
+    // Logout non-active namespace ("work"): does NOT revoke active backend session
+    let out_work = engine.logout(Some(&work_ns)).await.expect("logout work");
+    assert!(!out_work.remote_logged_out);
+    assert!(out_work.local_purged);
+    assert!(
+        engine
+            .backend()
+            .get_self_user()
+            .await
+            .expect("self ok")
+            .is_some()
+    );
+    assert_eq!(engine.list_accounts().await.expect("list").len(), 1);
+
+    // Logout missing namespace -> NotFound
+    let missing_err = engine
+        .logout(Some(&Namespace::new("nope").expect("ns")))
+        .await
+        .expect_err("missing ns");
+    assert!(matches!(missing_err, EngineError::NotFound(_)));
+
+    // Logout active namespace ("default"): calls auth.logOut -> revokes key on mock server & purges local
+    let out_def = engine.logout(None).await.expect("logout default");
+    assert!(out_def.remote_logged_out);
+    assert!(out_def.local_purged);
+    assert!(engine.list_accounts().await.expect("list").is_empty());
+    let self_after = engine.backend().get_self_user().await;
+    assert!(
+        self_after.is_err(),
+        "AUTH_KEY_UNREGISTERED expected after auth.logOut, got {self_after:?}"
+    );
+
+    // Re-save default, shut down backend so remote log_out fails/unreachable -> logout still succeeds gracefully + emits LogNotice(Warn)!
+    engine
+        .storage()
+        .save_session_split_with_proxy(
+            engine.secrets(),
+            &default_ns,
+            &profile,
+            (Some(42_001), None),
+            &snap,
+            4000,
+        )
+        .await
+        .expect("resave default");
+    let mut rx = engine.subscribe();
+    backend.shutdown().await;
+    drop(cluster);
+
+    let out_offline = engine
+        .logout(None)
+        .await
+        .expect("logout must succeed locally when remote unreachable");
+    assert!(!out_offline.remote_logged_out);
+    assert!(out_offline.local_purged);
+    assert!(engine.list_accounts().await.expect("list").is_empty());
+
+    let mut saw_warn = false;
+    while let Ok(ev) = rx.try_recv() {
+        if let EngineEvent::LogNotice {
+            level: NoticeLevel::Warn,
+            ..
+        } = ev
+        {
+            saw_warn = true;
+        }
+    }
+    assert!(
+        saw_warn,
+        "expected LogNotice(Warn) when remote logOut failed"
+    );
+
+    engine.shutdown().await.expect("shutdown");
+}
