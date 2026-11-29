@@ -65,7 +65,7 @@ async fn serve_max_in_flight_requests_serializes_concurrent_streams_and_releases
     let addr = handle.local_addr();
     let base = handle.base_url();
     let token = handle.token().as_str().to_string();
-    let client = reqwest::Client::new();
+    let client = crate::common::http_client();
 
     // Part A: With max_in_flight_requests = 1 and FLOOD_WAIT(1s) on request 1,
     // request 2 MUST wait until request 1 finishes streaming before starting.
@@ -206,7 +206,7 @@ async fn serve_singleflight_coalesces_concurrent_cold_ranges_and_sets_nosniff() 
         .expect("start serve");
     let base = handle.base_url();
     let token = handle.token().as_str().to_string();
-    let client = reqwest::Client::new();
+    let client = crate::common::http_client();
 
     // 6 concurrent cold-cache Range requests hitting the same 512 KiB block [0, 524288).
     let ranges = [

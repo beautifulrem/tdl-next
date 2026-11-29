@@ -194,7 +194,7 @@ pub(super) async fn build_update_http_client(
 
     let mut builder = reqwest::Client::builder()
         .user_agent(format!("tdl-next/{}", env!("CARGO_PKG_VERSION")))
-        .use_preconfigured_tls(tls_cfg)
+        .tls_backend_preconfigured(tls_cfg)
         .redirect(redirect_policy)
         .connect_timeout(Duration::from_secs(15))
         .read_timeout(Duration::from_secs(30))

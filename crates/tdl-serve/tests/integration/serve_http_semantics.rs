@@ -90,7 +90,7 @@ async fn serve_auth_idor_methods_index_xss_head_and_cache_isolation() {
     let token = handle.token().as_str().to_string();
     assert!(token.len() >= 16);
 
-    let client = reqwest::Client::new();
+    let client = crate::common::http_client();
 
     // 1. 401 on all paths when unauthenticated, Basic, wrong token, or query ?token=
     for path in ["/", "/2001/11", "/unknown"] {
@@ -284,7 +284,7 @@ async fn serve_rfc9110_ranges_multi_chunk_multipart_if_range_and_zero_byte_file(
         .expect("start serve");
     let base = handle.base_url();
     let token = handle.token().as_str().to_string();
-    let client = reqwest::Client::new();
+    let client = crate::common::http_client();
 
     // 1. Full GET (> 1 MiB)
     let full = client

@@ -114,7 +114,7 @@ async fn serve_fault_injection_refresh_migrate_flood_cdn_and_midstream_abort() {
         .expect("start serve");
     let base = handle.base_url();
     let token = handle.token().as_str().to_string();
-    let client = reqwest::Client::new();
+    let client = crate::common::http_client();
 
     // 1. Recover across FILE_REFERENCE_EXPIRED + FILE_MIGRATE_2 + FLOOD_WAIT_1 + CDN + TCP drop
     let ok = client
@@ -253,7 +253,7 @@ async fn serve_slowloris_timeout_oversized_headers_client_drop_bounded_cache_and
     assert!(matches!(idle_res, Ok(0) | Err(_)), "expected idle close");
 
     // 2. Oversized header rejected with 431
-    let client = reqwest::Client::new();
+    let client = crate::common::http_client();
     let r_431 = client
         .get(format!("{base}/"))
         .bearer_auth(&token)
@@ -411,7 +411,7 @@ async fn serve_idle_timeout_does_not_abort_active_stream_and_closes_idle_keepali
         .faults
         .update(|f| f.next_flood_wait = Some((1, false)))
         .await;
-    let client = reqwest::Client::new();
+    let client = crate::common::http_client();
     let resp = client
         .get(format!("{base}/2001/11"))
         .bearer_auth(&token)
