@@ -7,8 +7,8 @@ from pathlib import Path
 import pytest
 from harness.mock_dc_client import MultiDcMockCluster
 from harness.pty_driver import PtySession
+from helpers_cluster import free_tcp_port
 from helpers_m4 import (
-    find_unused_localhost_port,
     has_high_color_sgr,
     has_sgr_color,
     make_clean_pty_env,
@@ -213,7 +213,7 @@ def test_f28_t2_sigint_and_sigterm_restore_raw_mode_and_alt_screen(
 def test_f28_t2_offline_or_unauthenticated_tui_graceful_degradation(
     tdl_bin: Path, sandbox
 ) -> None:
-    closed_port = find_unused_localhost_port()
+    closed_port = free_tcp_port()
     env = make_clean_pty_env(
         sandbox,
         {"TDLN_MTPROTO_ENDPOINT": f"127.0.0.1:{closed_port}"},

@@ -6,9 +6,8 @@ import pytest
 from conftest import Sandbox
 from harness.cli import TdlRunner
 from harness.mock_dc_client import MultiDcMockCluster
-from helpers_cluster import sha256_file
+from helpers_cluster import free_tcp_port, sha256_file
 from helpers_m4 import (
-    find_unused_localhost_port,
     has_ansi_csi,
     has_inline_redraw_ansi,
     provision_mock_session,
@@ -85,7 +84,7 @@ def test_t4_s10_headless_automation_piped_nocolor_jsonl_doctor_and_exit_codes(
     assert len(usage_codes) == 1
     usage_code = next(iter(usage_codes))
 
-    closed_port = find_unused_localhost_port()
+    closed_port = free_tcp_port()
     unauth_sb = Sandbox.create(sandbox.root / "s10_unauth")
     unauth_runner = TdlRunner(tdl_bin, unauth_sb)
     try:

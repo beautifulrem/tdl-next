@@ -46,11 +46,7 @@ pub fn run(
                     "legacy_entries": found,
                     "guidance": DEPRECATION_NOTICE,
                 });
-                if output.json {
-                    write_stdout_json_pretty(&payload)?;
-                } else {
-                    write_stdout_jsonl_item(&payload)?;
-                }
+                write_extension_json(output, &payload)?;
             } else {
                 write_stdout_line(DEPRECATION_NOTICE)?;
                 if found.is_empty() {

@@ -1,5 +1,5 @@
 use std::fs;
-use std::io::{ErrorKind, Read};
+use std::io::Read;
 use std::path::Path;
 
 use aes::Aes256;
@@ -88,10 +88,6 @@ pub fn open_tdf_file(dir: &Path, logical_name: &str) -> Result<TdfFile, CoreErro
         let candidate = dir.join(format!("{logical_name}{suffix}"));
         let file = match fs::File::open(&candidate) {
             Ok(f) => f,
-            Err(e) if matches!(e.kind(), ErrorKind::NotFound | ErrorKind::PermissionDenied) => {
-                last_err = Some(CoreError::Io(e.to_string()));
-                continue;
-            }
             Err(e) => {
                 last_err = Some(CoreError::Io(e.to_string()));
                 continue;

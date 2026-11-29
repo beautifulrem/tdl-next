@@ -3,9 +3,7 @@ use std::sync::atomic::AtomicI32;
 
 use tdl_core::AppConfig;
 use tdl_engine::CancelToken;
-use tdl_tui::{
-    TuiColorMode, TuiConfig, TuiError, TuiExit, TuiView, ensure_tty, run_tui_with_backend,
-};
+use tdl_tui::{TuiColorMode, TuiConfig, TuiExit, TuiView, ensure_tty, run_tui_with_backend};
 
 use crate::cli::{TuiArgs, TuiColorArg, TuiViewArg};
 use crate::commands::{interrupted_signal, spawn_cancel_watcher};
@@ -109,7 +107,6 @@ pub async fn run(
             }
         }
         Ok(exit) => Ok(tui_exit_to_cli(exit)),
-        Err(TuiError::NotATty) => Err(CliError::Tui(TuiError::NotATty)),
         Err(err) => Err(CliError::Tui(err)),
     }
 }

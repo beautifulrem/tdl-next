@@ -8,8 +8,8 @@ from pathlib import Path
 import pytest
 from harness.mock_dc_client import MultiDcMockCluster
 from harness.pty_driver import PtySession
+from helpers_cluster import free_tcp_port
 from helpers_m4 import (
-    find_unused_localhost_port,
     has_sgr_color,
     provision_mock_session,
     seed_download_files,
@@ -46,7 +46,7 @@ def test_f26_t2_unauthenticated_and_unreachable_endpoint_exit_codes(runner, sand
     usage_code = usage_res.returncode
     assert usage_code != 0
 
-    closed_port = find_unused_localhost_port()
+    closed_port = free_tcp_port()
     res_unauth = runner.run(
         ["chat", "ls", "-o", "json"],
         env={"TDLN_MTPROTO_ENDPOINT": f"127.0.0.1:{closed_port}"},
@@ -123,7 +123,7 @@ def test_f26_t2_invalid_completion_shell_and_broken_pipe(
 
 
 def test_f26_t2_doctor_redacts_proxy_secrets_and_reports_degraded_endpoint(runner) -> None:
-    closed_port = find_unused_localhost_port()
+    closed_port = free_tcp_port()
     res = runner.run(
         ["doctor", "--json"],
         env={

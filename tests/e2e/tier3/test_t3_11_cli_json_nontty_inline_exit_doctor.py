@@ -8,9 +8,8 @@ from typing import TYPE_CHECKING
 
 import pytest
 from harness.mock_dc_client import MockSocks5Server, MultiDcMockCluster
-from helpers_cluster import sha256_file
+from helpers_cluster import free_tcp_port, sha256_file
 from helpers_m4 import (
-    find_unused_localhost_port,
     has_ansi_csi,
     has_sgr_color,
     make_clean_pty_env,
@@ -114,7 +113,7 @@ def test_t3_doctor_json_proxy_redaction_and_deterministic_exit_codes(
         assert usage_res.stdout == "" and usage_res.stderr.strip() != ""
         assert "panicked at" not in usage_res.stderr
 
-        closed_port = find_unused_localhost_port()
+        closed_port = free_tcp_port()
         unauth_res = runner.run(
             ["chat", "ls", "-o", "json"],
             env={"TDLN_MTPROTO_ENDPOINT": f"127.0.0.1:{closed_port}"},

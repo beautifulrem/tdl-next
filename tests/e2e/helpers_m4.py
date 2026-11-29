@@ -21,7 +21,7 @@ from harness.mock_dc_client import (
     MultiDcMockCluster,
 )
 from harness.pty_driver import PtySession, VirtualScreen
-from helpers_cluster import free_tcp_port, seed_file
+from helpers_cluster import seed_file
 
 if TYPE_CHECKING:
     from conftest import Sandbox
@@ -57,10 +57,6 @@ def make_clean_pty_env(
     if not keep_no_color and (extra is None or "NO_COLOR" not in extra):
         env.pop("NO_COLOR", None)
     return env
-
-
-def find_unused_localhost_port() -> int:
-    return free_tcp_port()
 
 
 def strip_ansi(text: str) -> str:
