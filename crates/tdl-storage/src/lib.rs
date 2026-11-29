@@ -1,5 +1,5 @@
 //! Transactional SQLite WAL storage, crash reconciliation, OS keychain/encrypted vault secrets,
-//! and native `.backup.tdl` / `.backup.tdl.enc` backup/recovery for TDL Next.
+//! and native `.backup.tdln` / `.backup.tdln.enc` backup/recovery for TDL Next.
 //!
 //! Contains zero UI (`clap`, `ratatui`, `crossterm`), HTTP (`axum`, `hyper`, `reqwest`),
 //! `libsql`, `openssl`, or `grammers-*` dependencies.
@@ -17,8 +17,9 @@ pub mod secrets;
 pub mod writer;
 
 pub use backup::{
-    BACKUP_BUNDLE_VERSION, BackupManager, BackupOptions, MAX_BACKUP_UNCOMPRESSED_BYTES,
-    NamespaceBackupBundle, NamespaceBackupEntry, RecoverReport,
+    BACKUP_BUNDLE_VERSION, BackupManager, BackupOptions, ENCRYPTED_BACKUP_MAGIC,
+    MAX_BACKUP_UNCOMPRESSED_BYTES, NamespaceBackupBundle, NamespaceBackupEntry, RecoverReport,
+    has_encrypted_backup_magic,
 };
 pub use error::StorageError;
 pub use fs_sec::{

@@ -22,7 +22,7 @@ pub const DESKTOP_APP_ID: i32 = 2040;
 /// Telegram Desktop API hash (`pkg/tclient/app.go`).
 pub const DESKTOP_APP_HASH: &str = "b18441a1ff607e10a989891a5462e627";
 
-/// Validated account/storage namespace (`-n` / `--ns`, `TDL_NS`).
+/// Validated account/storage namespace (`-n` / `--ns`, `TDLN_NS`).
 ///
 /// Must start with `[A-Za-z0-9]`, contain only `[A-Za-z0-9._-]`, be 1..=64 bytes,
 /// and never contain `..`, `/`, `\`, NUL, or whitespace.
@@ -214,7 +214,7 @@ pub enum StorageKind {
     Sqlite,
 }
 
-/// Storage configuration parsed from `--storage` / `TDL_STORAGE`.
+/// Storage configuration parsed from `--storage` / `TDLN_STORAGE`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct StorageConfig {
     pub kind: StorageKind,
@@ -231,7 +231,7 @@ impl Default for StorageConfig {
 }
 
 impl StorageConfig {
-    /// Parses `--storage` driver strings like `"type=sqlite,path=/tmp/tdl.sqlite"` or `"sqlite"`.
+    /// Parses `--storage` driver strings like `"type=sqlite,path=/tmp/tdln.sqlite"` or `"sqlite"`.
     pub fn parse(raw: &str) -> Result<Self, CoreError> {
         let trimmed = raw.trim();
         if trimmed.is_empty() {
@@ -460,32 +460,32 @@ impl AppConfig {
         Ok(())
     }
 
-    /// Applies `TDL_*` environment overrides via a pure lookup closure and validates the result.
+    /// Applies `TDLN_*` environment overrides via a pure lookup closure and validates the result.
     pub fn apply_env_with<F>(&mut self, get_env: F) -> Result<(), CoreError>
     where
         F: Fn(&str) -> Option<String>,
     {
-        if let Some(v) = get_env("TDL_NS")
+        if let Some(v) = get_env("TDLN_NS")
             && !v.trim().is_empty()
         {
             self.namespace = Namespace::new(v.trim())?;
         }
-        if let Some(v) = get_env("TDL_DATA_DIR")
+        if let Some(v) = get_env("TDLN_DATA_DIR")
             && !v.trim().is_empty()
         {
             self.data_dir = PathBuf::from(v.trim());
         }
-        if let Some(v) = get_env("TDL_STORAGE")
+        if let Some(v) = get_env("TDLN_STORAGE")
             && !v.trim().is_empty()
         {
             self.storage = StorageConfig::parse(&v)?;
         }
-        if let Some(v) = get_env("TDL_PROXY") {
+        if let Some(v) = get_env("TDLN_PROXY") {
             self.proxy = ProxyConfig::from_url(&v)?;
         }
-        let ca_env = match get_env("TDL_PROXY_CA") {
-            Some(v) => Some(("TDL_PROXY_CA", v)),
-            None => get_env("TDL_PROXY_CA_PEM").map(|v| ("TDL_PROXY_CA_PEM", v)),
+        let ca_env = match get_env("TDLN_PROXY_CA") {
+            Some(v) => Some(("TDLN_PROXY_CA", v)),
+            None => get_env("TDLN_PROXY_CA_PEM").map(|v| ("TDLN_PROXY_CA_PEM", v)),
         };
         if let Some((var_name, v)) = ca_env {
             let trimmed = v.trim();
@@ -502,31 +502,31 @@ impl AppConfig {
                 self.custom_ca_pem_path = Some(path);
             }
         }
-        if let Some(v) = get_env("TDL_MTPROTO_ENDPOINT") {
+        if let Some(v) = get_env("TDLN_MTPROTO_ENDPOINT") {
             let trimmed = v.trim();
             self.mtproto_endpoint = if trimmed.is_empty() {
                 None
             } else {
                 Some(SocketAddr::from_str(trimmed).map_err(|e| {
                     CoreError::InvalidConfig(format!(
-                        "invalid TDL_MTPROTO_ENDPOINT '{trimmed}': {e}"
+                        "invalid TDLN_MTPROTO_ENDPOINT '{trimmed}': {e}"
                     ))
                 })?)
             };
         }
-        if let Some(v) = get_env("TDL_TEST_DC_PUBKEY") {
+        if let Some(v) = get_env("TDLN_TEST_DC_PUBKEY") {
             let trimmed = v.trim();
             self.test_dc_pubkey = (!trimmed.is_empty()).then(|| trimmed.to_string());
         }
-        if let Some(v) = get_env("TDL_TEST_CDN_PUBKEY") {
+        if let Some(v) = get_env("TDLN_TEST_CDN_PUBKEY") {
             let trimmed = v.trim();
             self.test_cdn_pubkey = (!trimmed.is_empty()).then(|| trimmed.to_string());
         }
-        if let Some(v) = get_env("TDL_UPDATE_BASE_URL") {
+        if let Some(v) = get_env("TDLN_UPDATE_BASE_URL") {
             let trimmed = v.trim();
             self.update_base_url = (!trimmed.is_empty()).then(|| trimmed.to_string());
         }
-        if let Some(v) = get_env("TDL_NTP") {
+        if let Some(v) = get_env("TDLN_NTP") {
             let trimmed = v.trim();
             self.ntp_server = if trimmed.is_empty() {
                 None
@@ -534,63 +534,62 @@ impl AppConfig {
                 Some(trimmed.to_string())
             };
         }
-        if let Some(v) = get_env("TDL_RECONNECT_TIMEOUT")
+        if let Some(v) = get_env("TDLN_RECONNECT_TIMEOUT")
             && !v.trim().is_empty()
         {
             let dur = parse_go_duration(&v)?;
             self.reconnect_timeout = if dur.is_zero() { None } else { Some(dur) };
         }
-        if let Some(v) = get_env("TDL_THREADS")
+        if let Some(v) = get_env("TDLN_THREADS")
             && !v.trim().is_empty()
         {
-            self.threads = v
-                .trim()
-                .parse()
-                .map_err(|e| CoreError::InvalidConfig(format!("invalid TDL_THREADS '{v}': {e}")))?;
+            self.threads = v.trim().parse().map_err(|e| {
+                CoreError::InvalidConfig(format!("invalid TDLN_THREADS '{v}': {e}"))
+            })?;
         }
-        if let Some(v) = get_env("TDL_LIMIT")
+        if let Some(v) = get_env("TDLN_LIMIT")
             && !v.trim().is_empty()
         {
             self.limit = v
                 .trim()
                 .parse()
-                .map_err(|e| CoreError::InvalidConfig(format!("invalid TDL_LIMIT '{v}': {e}")))?;
+                .map_err(|e| CoreError::InvalidConfig(format!("invalid TDLN_LIMIT '{v}': {e}")))?;
         }
-        if let Some(v) = get_env("TDL_POOL")
+        if let Some(v) = get_env("TDLN_POOL")
             && !v.trim().is_empty()
         {
             self.pool_size = v
                 .trim()
                 .parse()
-                .map_err(|e| CoreError::InvalidConfig(format!("invalid TDL_POOL '{v}': {e}")))?;
+                .map_err(|e| CoreError::InvalidConfig(format!("invalid TDLN_POOL '{v}': {e}")))?;
         }
-        if let Some(v) = get_env("TDL_DELAY")
+        if let Some(v) = get_env("TDLN_DELAY")
             && !v.trim().is_empty()
         {
             self.delay = parse_go_duration(&v)?;
         }
-        if let Some(v) = get_env("TDL_SIZE")
+        if let Some(v) = get_env("TDLN_SIZE")
             && !v.trim().is_empty()
         {
             self.part_size = v
                 .trim()
                 .parse()
-                .map_err(|e| CoreError::InvalidConfig(format!("invalid TDL_SIZE '{v}': {e}")))?;
+                .map_err(|e| CoreError::InvalidConfig(format!("invalid TDLN_SIZE '{v}': {e}")))?;
         }
-        if let Some(v) = get_env("TDL_TEMPLATE")
+        if let Some(v) = get_env("TDLN_TEMPLATE")
             && !v.trim().is_empty()
         {
             self.dl_template = v;
         }
-        if let Some(v) = get_env("TDL_DEBUG")
+        if let Some(v) = get_env("TDLN_DEBUG")
             && !v.trim().is_empty()
         {
-            self.debug = parse_env_bool(&v, "TDL_DEBUG")?;
+            self.debug = parse_env_bool(&v, "TDLN_DEBUG")?;
         }
-        if let Some(v) = get_env("TDL_DISABLE_PROGRESS_PS")
+        if let Some(v) = get_env("TDLN_DISABLE_PROGRESS_PS")
             && !v.trim().is_empty()
         {
-            self.disable_progress_ps = parse_env_bool(&v, "TDL_DISABLE_PROGRESS_PS")?;
+            self.disable_progress_ps = parse_env_bool(&v, "TDLN_DISABLE_PROGRESS_PS")?;
         }
 
         self.sync_proxy_ca()?;
@@ -600,8 +599,8 @@ impl AppConfig {
 
 fn default_data_dir() -> PathBuf {
     home_dir()
-        .map(|h| h.join(".tdl"))
-        .unwrap_or_else(|| PathBuf::from(".tdl"))
+        .map(|h| h.join(".tdl-next"))
+        .unwrap_or_else(|| PathBuf::from(".tdl-next"))
 }
 
 pub(crate) fn home_dir() -> Option<PathBuf> {
@@ -797,16 +796,16 @@ mod tests {
         assert!(parse_go_duration("-5s").is_err());
 
         let env: HashMap<&str, &str> = HashMap::from([
-            ("TDL_NS", "prod.account"),
-            ("TDL_RECONNECT_TIMEOUT", "0"),
-            ("TDL_THREADS", "8"),
-            ("TDL_LIMIT", "4"),
-            ("TDL_POOL", "16"),
-            ("TDL_DELAY", "250ms"),
-            ("TDL_SIZE", "262144"),
-            ("TDL_DEBUG", "true"),
-            ("TDL_PROXY", "https://proxy.example:8443"),
-            ("TDL_STORAGE", "type=sqlite,path=/tmp/tdl.db"),
+            ("TDLN_NS", "prod.account"),
+            ("TDLN_RECONNECT_TIMEOUT", "0"),
+            ("TDLN_THREADS", "8"),
+            ("TDLN_LIMIT", "4"),
+            ("TDLN_POOL", "16"),
+            ("TDLN_DELAY", "250ms"),
+            ("TDLN_SIZE", "262144"),
+            ("TDLN_DEBUG", "true"),
+            ("TDLN_PROXY", "https://proxy.example:8443"),
+            ("TDLN_STORAGE", "type=sqlite,path=/tmp/tdln.db"),
         ]);
         let mut cfg = AppConfig::default();
         cfg.apply_env_with(|k| env.get(k).map(|v| (*v).to_string()))
@@ -821,7 +820,7 @@ mod tests {
         assert_eq!(cfg.part_size, 262_144);
         assert!(cfg.debug);
         assert_eq!(cfg.storage.kind, StorageKind::Sqlite);
-        assert_eq!(cfg.storage.path, Some(PathBuf::from("/tmp/tdl.db")));
+        assert_eq!(cfg.storage.path, Some(PathBuf::from("/tmp/tdln.db")));
         assert!(matches!(
             cfg.proxy,
             ProxyConfig::HttpConnect {
@@ -857,15 +856,15 @@ mod tests {
         std::fs::write(&ca_primary, b"PRIMARY_CA_BYTES").expect("write primary");
         std::fs::write(&ca_fallback, b"FALLBACK_CA_BYTES").expect("write fallback");
 
-        // 1. TDL_PROXY_CA takes precedence over TDL_PROXY_CA_PEM and propagates regardless of ordering.
+        // 1. TDLN_PROXY_CA takes precedence over TDLN_PROXY_CA_PEM and propagates regardless of ordering.
         let env1: HashMap<&str, String> = HashMap::from([
-            ("TDL_PROXY", "https://127.0.0.1:8443".to_string()),
-            ("TDL_PROXY_CA", ca_primary.display().to_string()),
-            ("TDL_PROXY_CA_PEM", ca_fallback.display().to_string()),
-            ("TDL_MTPROTO_ENDPOINT", "127.0.0.1:19443".to_string()),
-            ("TDL_TEST_DC_PUBKEY", "DC_PEM".to_string()),
-            ("TDL_TEST_CDN_PUBKEY", "CDN_PEM".to_string()),
-            ("TDL_UPDATE_BASE_URL", "http://127.0.0.1:9000".to_string()),
+            ("TDLN_PROXY", "https://127.0.0.1:8443".to_string()),
+            ("TDLN_PROXY_CA", ca_primary.display().to_string()),
+            ("TDLN_PROXY_CA_PEM", ca_fallback.display().to_string()),
+            ("TDLN_MTPROTO_ENDPOINT", "127.0.0.1:19443".to_string()),
+            ("TDLN_TEST_DC_PUBKEY", "DC_PEM".to_string()),
+            ("TDLN_TEST_CDN_PUBKEY", "CDN_PEM".to_string()),
+            ("TDLN_UPDATE_BASE_URL", "http://127.0.0.1:9000".to_string()),
         ]);
         let mut cfg1 = AppConfig::default();
         cfg1.apply_env_with(|k| env1.get(k).cloned())
@@ -890,9 +889,9 @@ mod tests {
             } if bytes == b"PRIMARY_CA_BYTES"
         ));
 
-        // 2. Fallback to TDL_PROXY_CA_PEM and subsequent CLI set_proxy() retains CA while keeping tls_verify=true.
+        // 2. Fallback to TDLN_PROXY_CA_PEM and subsequent CLI set_proxy() retains CA while keeping tls_verify=true.
         let env2: HashMap<&str, String> =
-            HashMap::from([("TDL_PROXY_CA_PEM", ca_fallback.display().to_string())]);
+            HashMap::from([("TDLN_PROXY_CA_PEM", ca_fallback.display().to_string())]);
         let mut cfg2 = AppConfig::default();
         cfg2.apply_env_with(|k| env2.get(k).cloned())
             .expect("apply env2");
@@ -910,7 +909,7 @@ mod tests {
 
         // 3. Rejects invalid update_base_url and invalid mtproto_endpoint.
         let bad_url_env: HashMap<&str, String> =
-            HashMap::from([("TDL_UPDATE_BASE_URL", "ftp://bad.example/rel".to_string())]);
+            HashMap::from([("TDLN_UPDATE_BASE_URL", "ftp://bad.example/rel".to_string())]);
         let mut bad_cfg = AppConfig::default();
         assert!(
             bad_cfg
@@ -919,7 +918,7 @@ mod tests {
         );
 
         let bad_ep_env: HashMap<&str, String> =
-            HashMap::from([("TDL_MTPROTO_ENDPOINT", "not-an-addr".to_string())]);
+            HashMap::from([("TDLN_MTPROTO_ENDPOINT", "not-an-addr".to_string())]);
         assert!(
             bad_cfg
                 .apply_env_with(|k| bad_ep_env.get(k).cloned())
@@ -933,9 +932,10 @@ mod tests {
         assert_eq!(bare.kind, StorageKind::Sqlite);
         assert_eq!(bare.path, None);
 
-        let typed = StorageConfig::parse("type=sqlite,path=/tmp/tdl.sqlite").expect("typed sqlite");
+        let typed =
+            StorageConfig::parse("type=sqlite,path=/tmp/tdln.sqlite").expect("typed sqlite");
         assert_eq!(typed.kind, StorageKind::Sqlite);
-        assert_eq!(typed.path, Some(PathBuf::from("/tmp/tdl.sqlite")));
+        assert_eq!(typed.path, Some(PathBuf::from("/tmp/tdln.sqlite")));
 
         for legacy in [
             "bolt",

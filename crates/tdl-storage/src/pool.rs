@@ -90,7 +90,7 @@ mod tests {
     #[tokio::test]
     async fn reader_pool_rolls_back_dangling_transaction_before_reuse() {
         let tmp = tempfile::tempdir().expect("tempdir");
-        let db_path = tmp.path().join("tdl.sqlite");
+        let db_path = tmp.path().join("tdln.sqlite");
         let writer = open_writer_connection(&db_path, 100).expect("open writer");
         let pool = WalReadPool::new(db_path, 1).expect("open pool");
 

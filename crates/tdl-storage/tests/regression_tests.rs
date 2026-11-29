@@ -339,7 +339,7 @@ async fn import_bundle_and_save_session_split_rollback_atomically_and_roundtrip_
     assert_eq!(exported.version, BACKUP_BUNDLE_VERSION);
     assert_eq!(exported.namespaces["existing_ns"].app_kind, "custom");
 
-    let enc_bak = tmp.path().join("custom.backup.tdl.enc");
+    let enc_bak = tmp.path().join("custom.backup.tdln.enc");
     BackupManager::write_backup(
         &exported,
         &enc_bak,
@@ -840,7 +840,7 @@ fn oversized_encrypted_backup_returns_backup_too_large_instead_of_auth_failed() 
         )]),
     };
 
-    let enc_path = tmp.path().join("big.backup.tdl.enc");
+    let enc_path = tmp.path().join("big.backup.tdln.enc");
     BackupManager::write_backup(
         &bundle,
         &enc_path,

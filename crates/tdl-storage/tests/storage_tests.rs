@@ -184,7 +184,7 @@ async fn corrupt_sqlite_db_fails_closed_and_symlinks_rejected() {
         fs::create_dir_all(&sym_dir).expect("mkdir");
         let real_target = tmp.path().join("outside.sqlite");
         fs::write(&real_target, b"").expect("create target");
-        let link_db = sym_dir.join("tdl.sqlite");
+        let link_db = sym_dir.join("tdln.sqlite");
         symlink(&real_target, &link_db).expect("symlink");
         let err = StorageHandle::open_in_dir(&sym_dir)
             .await
@@ -391,7 +391,7 @@ async fn sqlite_v1_to_v2_migration_drops_legacy_tables_and_preserves_data() {
         use std::os::unix::fs::PermissionsExt;
         fs::set_permissions(&data_dir, fs::Permissions::from_mode(0o700)).expect("chmod dir");
     }
-    let db_path = data_dir.join("tdl.sqlite");
+    let db_path = data_dir.join("tdln.sqlite");
     {
         let conn = rusqlite::Connection::open(&db_path).expect("open v1 db");
         conn.execute_batch(
@@ -451,8 +451,8 @@ async fn sqlite_v1_to_v2_migration_drops_legacy_tables_and_preserves_data() {
         use std::os::unix::fs::PermissionsExt;
         for path in [
             &db_path,
-            &data_dir.join("tdl.sqlite-wal"),
-            &data_dir.join("tdl.sqlite-shm"),
+            &data_dir.join("tdln.sqlite-wal"),
+            &data_dir.join("tdln.sqlite-shm"),
         ] {
             if path.exists() {
                 fs::set_permissions(path, fs::Permissions::from_mode(0o600)).expect("chmod db");
@@ -669,16 +669,16 @@ async fn native_backup_recover_multi_dc_custom_profile_encrypted_and_rollback() 
     assert!(!dbg_str.contains("proxy_pw_secret"));
     assert!(!dbg_str.contains(&STANDARD.encode(synthetic_auth_key(0x22).as_ref())));
 
-    let plain_bak = tmp.path().join("out.backup.tdl");
+    let plain_bak = tmp.path().join("out.backup.tdln");
     BackupManager::write_backup(&exported, &plain_bak, &BackupOptions::default())
         .expect("write plain backup");
     let plain_bytes = fs::read(&plain_bak).expect("read plain backup");
     let fcs = zstd::zstd_safe::get_frame_content_size(&plain_bytes)
         .expect("valid zstd frame header")
-        .expect("Frame_Content_Size must be present in .backup.tdl header");
+        .expect("Frame_Content_Size must be present in .backup.tdln header");
     assert!(fcs > 0, "Frame_Content_Size must be > 0");
 
-    let enc_bak = tmp.path().join("out.backup.tdl.enc");
+    let enc_bak = tmp.path().join("out.backup.tdln.enc");
     BackupManager::write_backup(
         &exported,
         &enc_bak,
@@ -846,7 +846,7 @@ async fn native_backup_recover_multi_dc_custom_profile_encrypted_and_rollback() 
 #[test]
 fn recover_rejects_zstd_decompression_bomb_without_oom() {
     let tmp = tempdir().expect("tempdir");
-    let bomb_path = tmp.path().join("bomb.backup.tdl");
+    let bomb_path = tmp.path().join("bomb.backup.tdln");
 
     // Compress 8 MiB of zeros and enforce a 1 MiB cap to verify bounded streaming rejection.
     {

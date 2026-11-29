@@ -12,7 +12,7 @@ pub struct ExportParseOptions {
     pub include_content: bool,
 }
 
-/// Metadata extracted for a single filtered message from `result.json` or `tdl-export.json`.
+/// Metadata extracted for a single filtered message from `result.json` or `tdln-export.json`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ExportedMessageMeta {
     pub id: i32,
@@ -35,7 +35,7 @@ pub struct ExportStreamSummary {
 }
 
 /// Single-pass O(1)-per-message streaming parser for Telegram Desktop `result.json`
-/// and `tdl chat export` `tdl-export.json`.
+/// and `tdln chat export` `tdln-export.json`.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct ExportStreamParser;
 

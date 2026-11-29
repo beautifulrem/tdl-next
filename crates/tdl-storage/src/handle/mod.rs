@@ -117,7 +117,7 @@ impl StorageHandle {
         })
     }
 
-    /// Opens SQLite storage at `<data_dir>/tdl.sqlite` with default options.
+    /// Opens SQLite storage at `<data_dir>/tdln.sqlite` with default options.
     pub async fn open_in_dir(data_dir: &Path) -> Result<Self, StorageError> {
         Self::open(StorageOptions::in_data_dir(data_dir)).await
     }

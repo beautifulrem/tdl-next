@@ -24,16 +24,23 @@ use crate::writer::{PreparedNamespaceImport, PreparedSessionMeta};
 /// Native backup JSON bundle format version.
 pub const BACKUP_BUNDLE_VERSION: u32 = 1;
 
-/// Default hard cap on uncompressed `.backup.tdl` archive payload (64 MiB).
+/// Default hard cap on uncompressed `.backup.tdln` archive payload (64 MiB).
 pub const MAX_BACKUP_UNCOMPRESSED_BYTES: usize = 64 * 1024 * 1024;
 
-const ENCRYPTED_BACKUP_MAGIC: &[u8; 8] = b"TDLBK1\0\0";
+/// Header magic written at byte 0 of encrypted `.backup.tdln.enc` archives.
+pub const ENCRYPTED_BACKUP_MAGIC: &[u8; 8] = b"TDLNBK01";
+const LEGACY_ENCRYPTED_BACKUP_MAGIC: &[u8; 8] = b"TDLBK1\0\0";
 const ENCRYPTED_BACKUP_HEADER_LEN: usize = 8 + 32 + 12; // magic(8) + salt(32) + nonce(12)
 
-/// Options controlling `.backup.tdl` / `.backup.tdl.enc` archive creation.
+/// Returns `true` if `prefix` matches the encrypted `.backup.tdln.enc` magic (or legacy `TDLBK1\0\0`).
+pub fn has_encrypted_backup_magic(prefix: &[u8; 8]) -> bool {
+    prefix == ENCRYPTED_BACKUP_MAGIC || prefix == LEGACY_ENCRYPTED_BACKUP_MAGIC
+}
+
+/// Options controlling `.backup.tdln` / `.backup.tdln.enc` archive creation.
 #[derive(Clone, Default)]
 pub struct BackupOptions {
-    /// Optional passphrase producing an `Argon2id` + `ChaCha20Poly1305` encrypted `.backup.tdl.enc` envelope.
+    /// Optional passphrase producing an `Argon2id` + `ChaCha20Poly1305` encrypted `.backup.tdln.enc` envelope.
     pub passphrase: Option<Zeroizing<String>>,
     /// Zstd compression level (`0` uses zstd default `3`; `1..=22` explicit).
     pub compression_level: i32,
@@ -56,7 +63,7 @@ pub struct RecoverReport {
     pub peers_imported: usize,
 }
 
-/// Native TDL Next JSON backup bundle serialized inside `.backup.tdl` / `.backup.tdl.enc`.
+/// Native TDL Next JSON backup bundle serialized inside `.backup.tdln` / `.backup.tdln.enc`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct NamespaceBackupBundle {
     pub version: u32,
@@ -134,7 +141,7 @@ impl Drop for NamespaceBackupEntry {
     }
 }
 
-/// Native `.backup.tdl` / `.backup.tdl.enc` exporter, importer, and archive codec.
+/// Native `.backup.tdln` / `.backup.tdln.enc` exporter, importer, and archive codec.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct BackupManager;
 
@@ -164,7 +171,7 @@ impl BackupManager {
             .map_err(|e| StorageError::BackupFormat(format!("failed to encode backup JSON: {e}")))
     }
 
-    /// Reads a `.backup.tdl` (raw zstd) or encrypted `.backup.tdl.enc` archive
+    /// Reads a `.backup.tdln` (raw zstd) or encrypted `.backup.tdln.enc` archive
     /// with strict bounded zstd decompression (`max_uncompressed_bytes`).
     pub fn read_backup(
         path: &Path,
@@ -185,7 +192,7 @@ impl BackupManager {
         let mut prefix = [0u8; 8];
         let n = file.read(&mut prefix)?;
 
-        if n == 8 && &prefix == ENCRYPTED_BACKUP_MAGIC {
+        if n == 8 && has_encrypted_backup_magic(&prefix) {
             let pass = passphrase
                 .filter(|s| !s.is_empty())
                 .ok_or(StorageError::BackupAuthFailed)?;

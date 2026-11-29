@@ -11,7 +11,7 @@ pub enum MessageSourceInput {
     Link(ParsedLink),
     /// A bare `@username` peer reference without a message ID.
     Peer(String),
-    /// A local JSON export file path (`result.json` or `tdl-export.json`).
+    /// A local JSON export file path (`result.json` or `tdln-export.json`).
     ExportFile(PathBuf),
 }
 

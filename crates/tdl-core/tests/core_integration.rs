@@ -92,7 +92,7 @@ proptest! {
         let expected_secs = hours * 3600 + mins * 60 + secs;
         prop_assert_eq!(parsed, Duration::from_secs(expected_secs));
 
-        let env = HashMap::from([("TDL_RECONNECT_TIMEOUT", "0".to_string())]);
+        let env = HashMap::from([("TDLN_RECONNECT_TIMEOUT", "0".to_string())]);
         cfg.apply_env_with(|k| env.get(k).cloned()).expect("env");
         prop_assert_eq!(cfg.reconnect_timeout, None);
     }

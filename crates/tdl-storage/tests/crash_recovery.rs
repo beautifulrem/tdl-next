@@ -54,15 +54,15 @@ fn spawn_crash_child_and_kill(
     let exe = std::env::current_exe().expect("current_exe");
     let mut cmd = Command::new(exe);
     cmd.args(["--exact", "crash_child_driver", "--nocapture"])
-        .env("TDL_STORAGE_CRASH_CHILD", "1")
-        .env("TDL_CRASH_DATA_DIR", data_dir)
-        .env("TDL_CRASH_PART_PATH", part_path)
-        .env("TDL_CRASH_DEST_PATH", dest_path)
-        .env("TDL_CRASH_MODE", mode)
+        .env("TDLN_STORAGE_CRASH_CHILD", "1")
+        .env("TDLN_CRASH_DATA_DIR", data_dir)
+        .env("TDLN_CRASH_PART_PATH", part_path)
+        .env("TDLN_CRASH_DEST_PATH", dest_path)
+        .env("TDLN_CRASH_MODE", mode)
         .stdout(Stdio::piped())
         .stderr(Stdio::inherit());
     if let Some(id) = task_id {
-        cmd.env("TDL_CRASH_TASK_ID", id.to_string());
+        cmd.env("TDLN_CRASH_TASK_ID", id.to_string());
     }
 
     let mut child = cmd.spawn().expect("spawn crash child");
@@ -94,14 +94,14 @@ fn spawn_crash_child_and_kill(
 
 #[test]
 fn crash_child_driver() {
-    if std::env::var_os("TDL_STORAGE_CRASH_CHILD").is_none() {
+    if std::env::var_os("TDLN_STORAGE_CRASH_CHILD").is_none() {
         return;
     }
 
-    let data_dir = PathBuf::from(std::env::var_os("TDL_CRASH_DATA_DIR").expect("data_dir"));
-    let part_path = PathBuf::from(std::env::var_os("TDL_CRASH_PART_PATH").expect("part_path"));
-    let dest_path = PathBuf::from(std::env::var_os("TDL_CRASH_DEST_PATH").expect("dest_path"));
-    let mode = std::env::var("TDL_CRASH_MODE").expect("mode");
+    let data_dir = PathBuf::from(std::env::var_os("TDLN_CRASH_DATA_DIR").expect("data_dir"));
+    let part_path = PathBuf::from(std::env::var_os("TDLN_CRASH_PART_PATH").expect("part_path"));
+    let dest_path = PathBuf::from(std::env::var_os("TDLN_CRASH_DEST_PATH").expect("dest_path"));
+    let mode = std::env::var("TDLN_CRASH_MODE").expect("mode");
 
     let rt = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
@@ -117,7 +117,7 @@ fn crash_child_driver() {
         .await
         .expect("open storage");
 
-        let task_id = match std::env::var("TDL_CRASH_TASK_ID") {
+        let task_id = match std::env::var("TDLN_CRASH_TASK_ID") {
             Ok(id_str) => {
                 let id: TransferId = id_str.parse().expect("parse task_id");
                 let existing = storage
@@ -198,12 +198,12 @@ fn crash_child_driver() {
 #[cfg(unix)]
 #[test]
 fn umask_child_driver() {
-    if std::env::var_os("TDL_STORAGE_UMASK_CHILD").is_none() {
+    if std::env::var_os("TDLN_STORAGE_UMASK_CHILD").is_none() {
         return;
     }
     use std::os::unix::fs::PermissionsExt;
 
-    let dir = PathBuf::from(std::env::var_os("TDL_UMASK_DIR").expect("dir"));
+    let dir = PathBuf::from(std::env::var_os("TDLN_UMASK_DIR").expect("dir"));
     let rt = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
@@ -217,7 +217,7 @@ fn umask_child_driver() {
         assert_eq!(
             secrets.status().active_backend,
             SecretBackendKind::EncryptedFile,
-            "headless DBUS='' / TDL_DISABLE_KEYRING=1 must select EncryptedFile even on macOS"
+            "headless DBUS='' / TDLN_DISABLE_KEYRING=1 must select EncryptedFile even on macOS"
         );
 
         let ns = Namespace::default();
@@ -243,7 +243,7 @@ fn umask_child_driver() {
         };
         secrets.store_account(&creds).expect("store creds");
 
-        let bak_path = dir.join("test.backup.tdl");
+        let bak_path = dir.join("test.backup.tdln");
         let bundle = BackupManager::export_bundle(&storage, &secrets)
             .await
             .expect("export bundle");
@@ -256,9 +256,9 @@ fn umask_child_driver() {
             0o700
         );
         for file_path in [
-            dir.join("tdl.sqlite"),
-            dir.join("tdl.sqlite-wal"),
-            dir.join("tdl.sqlite-shm"),
+            dir.join("tdln.sqlite"),
+            dir.join("tdln.sqlite-wal"),
+            dir.join("tdln.sqlite-shm"),
             dir.join("vault.enc"),
             dir.join("vault.key"),
             bak_path,
@@ -571,22 +571,22 @@ fn umask_0000_and_headless_dbus_env_enforces_strict_permissions_and_encrypted_va
         .arg("umask 0000 && exec \"$1\" --exact umask_child_driver --nocapture")
         .arg("sh")
         .arg(&exe)
-        .env("TDL_STORAGE_UMASK_CHILD", "1")
-        .env("TDL_UMASK_DIR", &dir)
+        .env("TDLN_STORAGE_UMASK_CHILD", "1")
+        .env("TDLN_UMASK_DIR", &dir)
         .env("DBUS_SESSION_BUS_ADDRESS", "")
-        .env_remove("TDL_DISABLE_KEYRING")
+        .env_remove("TDLN_DISABLE_KEYRING")
         .status()
         .expect("spawn umask child");
     assert!(status.success(), "umask child failed: {status}");
 
-    // Also test TDL_DISABLE_KEYRING=1 + TDL_VAULT_PASSPHRASE Argon2id vault in subprocess.
+    // Also test TDLN_DISABLE_KEYRING=1 + TDLN_VAULT_PASSPHRASE Argon2id vault in subprocess.
     let argon_dir = tmp.path().join("argon_sandbox");
     let status2 = Command::new(&exe)
         .args(["--exact", "argon_vault_child_driver", "--nocapture"])
-        .env("TDL_STORAGE_ARGON_CHILD", "1")
-        .env("TDL_ARGON_DIR", &argon_dir)
-        .env("TDL_DISABLE_KEYRING", "1")
-        .env("TDL_VAULT_PASSPHRASE", "my-strong-vault-pass")
+        .env("TDLN_STORAGE_ARGON_CHILD", "1")
+        .env("TDLN_ARGON_DIR", &argon_dir)
+        .env("TDLN_DISABLE_KEYRING", "1")
+        .env("TDLN_VAULT_PASSPHRASE", "my-strong-vault-pass")
         .status()
         .expect("spawn argon child");
     assert!(status2.success(), "argon child failed: {status2}");
@@ -594,10 +594,10 @@ fn umask_0000_and_headless_dbus_env_enforces_strict_permissions_and_encrypted_va
 
 #[test]
 fn argon_vault_child_driver() {
-    if std::env::var_os("TDL_STORAGE_ARGON_CHILD").is_none() {
+    if std::env::var_os("TDLN_STORAGE_ARGON_CHILD").is_none() {
         return;
     }
-    let dir = PathBuf::from(std::env::var_os("TDL_ARGON_DIR").expect("dir"));
+    let dir = PathBuf::from(std::env::var_os("TDLN_ARGON_DIR").expect("dir"));
     let store = SecretStore::open_auto(&dir).expect("open auto");
     assert_eq!(
         store.status().active_backend,

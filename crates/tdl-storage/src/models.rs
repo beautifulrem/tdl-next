@@ -18,10 +18,10 @@ pub struct StorageOptions {
 }
 
 impl StorageOptions {
-    /// Creates default storage options pointing to `<data_dir>/tdl.sqlite`.
+    /// Creates default storage options pointing to `<data_dir>/tdln.sqlite`.
     pub fn in_data_dir(data_dir: &std::path::Path) -> Self {
         Self {
-            db_path: data_dir.join("tdl.sqlite"),
+            db_path: data_dir.join("tdln.sqlite"),
             read_pool_size: 4,
             writer_queue_capacity: 1024,
             bitmap_flush_interval: Duration::from_millis(50),

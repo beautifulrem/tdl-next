@@ -59,7 +59,7 @@ impl SecretStore {
             KDF_ARGON2ID_PASSPHRASE => {
                 let pass = read_vault_passphrase()?.ok_or_else(|| {
                     StorageError::VaultCorrupted(
-                        "vault requires TDL_VAULT_PASSPHRASE to unlock".to_string(),
+                        "vault requires TDLN_VAULT_PASSPHRASE to unlock".to_string(),
                     )
                 })?;
                 derive_argon2_key(pass.as_bytes(), salt)?
@@ -241,14 +241,14 @@ pub(super) fn resolve_backend(
         });
     }
 
-    let disabled_by_env = std::env::var("TDL_DISABLE_KEYRING")
+    let disabled_by_env = std::env::var("TDLN_DISABLE_KEYRING")
         .map(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes"))
         .unwrap_or(false);
     let empty_dbus = std::env::var_os("DBUS_SESSION_BUS_ADDRESS").is_some_and(|v| v.is_empty());
 
     if (disabled_by_env || empty_dbus) && mode == SecretBackendMode::Auto {
         let reason = if disabled_by_env {
-            "TDL_DISABLE_KEYRING is set".to_string()
+            "TDLN_DISABLE_KEYRING is set".to_string()
         } else {
             "DBUS_SESSION_BUS_ADDRESS is empty (headless sandbox)".to_string()
         };
@@ -262,7 +262,7 @@ pub(super) fn resolve_backend(
 
     let probe_err = match keyring::Entry::store_status() {
         Err(err) => Some(err.to_string()),
-        Ok(()) => match keyring::Entry::new(KEYRING_SERVICE, "__tdl_keyring_probe__") {
+        Ok(()) => match keyring::Entry::new(KEYRING_SERVICE, "__tdln_keyring_probe__") {
             Ok(entry) => match entry.get_password() {
                 Ok(_) | Err(keyring::Error::NoEntry) => None,
                 Err(err) => Some(err.to_string()),
@@ -292,7 +292,7 @@ pub(super) fn resolve_backend(
 }
 
 fn read_vault_passphrase() -> Result<Option<Zeroizing<String>>, StorageError> {
-    match std::env::var("TDL_VAULT_PASSPHRASE") {
+    match std::env::var("TDLN_VAULT_PASSPHRASE") {
         Ok(val) if !val.is_empty() => Ok(Some(Zeroizing::new(val))),
         _ => Ok(None),
     }

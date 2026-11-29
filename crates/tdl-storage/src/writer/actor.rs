@@ -461,7 +461,7 @@ mod tests {
     #[tokio::test]
     async fn writer_actor_decrements_overlay_when_stage_chunk_done_fails() {
         let tmp = tempfile::tempdir().expect("tempdir");
-        let db_path = tmp.path().join("tdl.sqlite");
+        let db_path = tmp.path().join("tdln.sqlite");
         let conn = crate::migrations::open_writer_connection(&db_path, 100).expect("open");
         let task = TransferTask::new(Namespace::default(), TransferKind::Download, 8192, 100);
         let overlay: OverlayMap = Arc::new(RwLock::new(HashMap::new()));
