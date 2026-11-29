@@ -6,7 +6,9 @@ use tdl_protocol::{
 };
 use zeroize::Zeroizing;
 
-use super::{AccountCredentials, SecretStore, decode_hex_256_zeroizing, encode_hex_256};
+use super::{
+    AccountCredentials, SecretStore, decode_hex_256_zeroizing, encode_hex_256, run_secret_blocking,
+};
 use crate::error::StorageError;
 use crate::handle::StorageHandle;
 use crate::models::{CachedPeerRecord, DcEndpointRecord};
@@ -242,7 +244,11 @@ impl StorageHandle {
             proxy_password,
             snapshot,
         )?;
-        let prev_creds = secrets.store_account_returning_previous(&creds)?;
+        let secret_ref = secrets.secret_ref_for(namespace);
+        let secrets_store = secrets.clone();
+        let prev_creds =
+            run_secret_blocking(move || secrets_store.store_account_returning_previous(&creds))
+                .await?;
 
         let prepared = PreparedSessionMeta {
             app_kind: Self::app_kind_label(app_profile).to_string(),
@@ -254,7 +260,7 @@ impl StorageHandle {
             last_name: None,
             is_bot: false,
             overwrite_profile_fields: false,
-            secret_ref: secrets.secret_ref_for(namespace),
+            secret_ref,
             dc_endpoints: meta.dc_endpoints,
             updates_state: meta.updates_state,
         };
@@ -263,7 +269,11 @@ impl StorageHandle {
             .save_session_split_atomic(namespace, prepared, meta.peers, now_ms)
             .await
         {
-            if let Err(rb_err) = secrets.restore_account(namespace, prev_creds) {
+            let secrets_rb = secrets.clone();
+            let ns_rb = namespace.clone();
+            if let Err(rb_err) =
+                run_secret_blocking(move || secrets_rb.restore_account(&ns_rb, prev_creds)).await
+            {
                 tracing::warn!(
                     %namespace,
                     error = %rb_err,
@@ -284,7 +294,9 @@ impl StorageHandle {
         let Some(ns_rec) = self.get_namespace(namespace).await? else {
             return Ok(None);
         };
-        let creds = match secrets.load_account(namespace) {
+        let secrets_load = secrets.clone();
+        let ns_load = namespace.clone();
+        let creds = match run_secret_blocking(move || secrets_load.load_account(&ns_load)).await {
             Ok(c) => c,
             Err(StorageError::SecretNotFound(_)) => return Ok(None),
             Err(e) => return Err(e),
@@ -312,7 +324,9 @@ impl StorageHandle {
         secrets: &SecretStore,
         namespace: &Namespace,
     ) -> Result<(), StorageError> {
-        secrets.purge_namespace(namespace)?;
+        let secrets_purge = secrets.clone();
+        let ns_purge = namespace.clone();
+        run_secret_blocking(move || secrets_purge.purge_namespace(&ns_purge)).await?;
         self.delete_namespace(namespace).await?;
         Ok(())
     }

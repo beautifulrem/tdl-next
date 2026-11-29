@@ -18,7 +18,7 @@ use crate::error::StorageError;
 use crate::fs_sec::{atomic_write_secure, reject_symlink_entry};
 use crate::handle::StorageHandle;
 use crate::models::{CachedPeerRecord, DcEndpointRecord};
-use crate::secrets::{AccountCredentials, SecretStore, derive_argon2_key};
+use crate::secrets::{AccountCredentials, SecretStore, derive_argon2_key, run_secret_blocking};
 use crate::writer::{PreparedNamespaceImport, PreparedSessionMeta};
 
 /// Native backup JSON bundle format version.
@@ -299,15 +299,28 @@ impl BackupManager {
         secrets: &SecretStore,
     ) -> Result<NamespaceBackupBundle, StorageError> {
         let namespaces = storage.list_namespaces().await?;
+        let ns_list: Vec<Namespace> = namespaces.iter().map(|r| r.namespace.clone()).collect();
+        let secrets_export = secrets.clone();
+        let mut creds_by_ns = run_secret_blocking(move || {
+            let mut loaded = BTreeMap::new();
+            for ns in ns_list {
+                match secrets_export.load_account(&ns) {
+                    Ok(c) => {
+                        loaded.insert(ns, c);
+                    }
+                    Err(StorageError::SecretNotFound(_)) => {}
+                    Err(e) => return Err(e),
+                }
+            }
+            Ok(loaded)
+        })
+        .await?;
+
         let mut entries = BTreeMap::new();
 
         for ns_rec in namespaces {
             let ns = &ns_rec.namespace;
-            let creds_opt = match secrets.load_account(ns) {
-                Ok(c) => Some(c),
-                Err(StorageError::SecretNotFound(_)) => None,
-                Err(e) => return Err(e),
-            };
+            let creds_opt = creds_by_ns.remove(ns);
 
             let mut dc_auth_keys_b64 = BTreeMap::new();
             let mut app_hash = None;
@@ -376,77 +389,93 @@ impl BackupManager {
         now_ms: i64,
     ) -> Result<RecoverReport, StorageError> {
         let staged = stage_bundle_import(bundle)?;
-        let mut report = RecoverReport::default();
-        let mut rollback_snapshots: Vec<(Namespace, Option<AccountCredentials>)> = Vec::new();
-        let mut prepared_items: Vec<PreparedNamespaceImport> = Vec::with_capacity(staged.len());
+        let secrets_import = secrets.clone();
+        let (report, prepared_items, rollback_snapshots) = run_secret_blocking(move || {
+            let mut report = RecoverReport::default();
+            let mut rollback_snapshots: Vec<(Namespace, Option<AccountCredentials>)> = Vec::new();
+            let mut prepared_items: Vec<PreparedNamespaceImport> = Vec::with_capacity(staged.len());
 
-        for item in staged {
-            let ns = item.namespace.clone();
-            let prepared_session = if let Some(creds) = item.credentials {
-                match secrets.store_account_returning_previous(&creds) {
-                    Ok(prev) => rollback_snapshots.push((ns.clone(), prev)),
-                    Err(e) => {
-                        rollback_secrets(secrets, rollback_snapshots);
-                        return Err(e);
+            for item in staged {
+                let ns = item.namespace.clone();
+                let prepared_session = if let Some(creds) = item.credentials {
+                    match secrets_import.store_account_returning_previous(&creds) {
+                        Ok(prev) => rollback_snapshots.push((ns.clone(), prev)),
+                        Err(e) => {
+                            rollback_secrets(&secrets_import, rollback_snapshots);
+                            return Err(e);
+                        }
                     }
-                }
-                report.sessions_imported += 1;
-                Some(PreparedSessionMeta {
-                    app_kind: item.app_kind.clone(),
+                    report.sessions_imported += 1;
+                    Some(PreparedSessionMeta {
+                        app_kind: item.app_kind.clone(),
+                        api_id: item.api_id,
+                        home_dc: item.home_dc,
+                        user_id: item.user_id,
+                        username: item.username.clone(),
+                        first_name: item.first_name.clone(),
+                        last_name: item.last_name.clone(),
+                        is_bot: item.is_bot,
+                        overwrite_profile_fields: true,
+                        secret_ref: secrets_import.secret_ref_for(&ns),
+                        dc_endpoints: item.dc_endpoints.clone(),
+                        updates_state: item.updates_state.clone().unwrap_or_default(),
+                    })
+                } else {
+                    match secrets_import.delete_account_returning_previous(&ns) {
+                        Ok(prev) => {
+                            if prev.is_some() {
+                                rollback_snapshots.push((ns.clone(), prev));
+                            }
+                        }
+                        Err(e) => {
+                            rollback_secrets(&secrets_import, rollback_snapshots);
+                            return Err(e);
+                        }
+                    }
+                    None
+                };
+
+                report.peers_imported += item.peers.len();
+                report.namespaces_imported.push(ns.clone());
+
+                prepared_items.push(PreparedNamespaceImport {
+                    namespace: ns,
+                    app_kind: item.app_kind,
                     api_id: item.api_id,
                     home_dc: item.home_dc,
                     user_id: item.user_id,
-                    username: item.username.clone(),
-                    first_name: item.first_name.clone(),
-                    last_name: item.last_name.clone(),
+                    username: item.username,
+                    first_name: item.first_name,
+                    last_name: item.last_name,
                     is_bot: item.is_bot,
-                    overwrite_profile_fields: true,
-                    secret_ref: secrets.secret_ref_for(&ns),
-                    dc_endpoints: item.dc_endpoints.clone(),
-                    updates_state: item.updates_state.clone().unwrap_or_default(),
-                })
-            } else {
-                match secrets.delete_account_returning_previous(&ns) {
-                    Ok(prev) => {
-                        if prev.is_some() {
-                            rollback_snapshots.push((ns.clone(), prev));
-                        }
-                    }
-                    Err(e) => {
-                        rollback_secrets(secrets, rollback_snapshots);
-                        return Err(e);
-                    }
-                }
-                None
-            };
+                    session: prepared_session,
+                    dc_endpoints: item.dc_endpoints,
+                    peers: item.peers,
+                    updates_state: item.updates_state,
+                });
+            }
 
-            report.peers_imported += item.peers.len();
-            report.namespaces_imported.push(ns.clone());
-
-            prepared_items.push(PreparedNamespaceImport {
-                namespace: ns,
-                app_kind: item.app_kind,
-                api_id: item.api_id,
-                home_dc: item.home_dc,
-                user_id: item.user_id,
-                username: item.username,
-                first_name: item.first_name,
-                last_name: item.last_name,
-                is_bot: item.is_bot,
-                session: prepared_session,
-                dc_endpoints: item.dc_endpoints,
-                peers: item.peers,
-                updates_state: item.updates_state,
-            });
-        }
+            Ok((report, prepared_items, rollback_snapshots))
+        })
+        .await?;
 
         if let Err(err) = storage.import_prepared_atomic(prepared_items, now_ms).await {
-            rollback_secrets(secrets, rollback_snapshots);
+            let secrets_rb = secrets.clone();
+            let _ = run_secret_blocking(move || {
+                rollback_secrets(&secrets_rb, rollback_snapshots);
+                Ok(())
+            })
+            .await;
             return Err(err);
         }
 
         if let Err(err) = storage.flush().await {
-            rollback_secrets(secrets, rollback_snapshots);
+            let secrets_rb = secrets.clone();
+            let _ = run_secret_blocking(move || {
+                rollback_secrets(&secrets_rb, rollback_snapshots);
+                Ok(())
+            })
+            .await;
             return Err(err);
         }
 

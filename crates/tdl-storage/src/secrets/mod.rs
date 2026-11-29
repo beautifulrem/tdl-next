@@ -230,6 +230,16 @@ impl AccountCredentialsDto {
     }
 }
 
+pub(crate) async fn run_secret_blocking<F, T>(f: F) -> Result<T, StorageError>
+where
+    F: FnOnce() -> Result<T, StorageError> + Send + 'static,
+    T: Send + 'static,
+{
+    tokio::task::spawn_blocking(f)
+        .await
+        .map_err(|e| StorageError::Io(format!("secret task panicked: {e}")))?
+}
+
 pub(crate) fn encode_hex_256(bytes: &[u8; 256]) -> String {
     let mut s = String::with_capacity(512);
     for b in bytes {

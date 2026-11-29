@@ -56,3 +56,13 @@ impl From<rusqlite::Error> for StorageError {
         Self::Sqlite(err.to_string())
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::StorageError;
+
+    #[test]
+    fn storage_error_fits_clippy_result_large_err_limit() {
+        assert!(std::mem::size_of::<StorageError>() <= 128);
+    }
+}
