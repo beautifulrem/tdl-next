@@ -123,20 +123,13 @@ pub(crate) async fn refresh_origin_media(
                         kind: PeerIdKind::User,
                         access_hash: u.access_hash.or(user.access_hash),
                     };
-                    return Ok(vec![MediaSummary {
-                        file_name: Some(format!("user_{}_{}.jpg", u.id, p.photo_id)),
-                        mime_type: Some("image/jpeg".to_string()),
-                        size: None,
-                        location: FileLocation::PeerPhoto {
-                            dc_id: p.dc_id,
-                            peer: updated_peer,
-                            photo_id: p.photo_id,
-                            big: true,
-                        },
-                        origin: origin.clone(),
-                        video_meta: None,
-                        audio_meta: None,
-                    }]);
+                    return Ok(vec![peer_photo_summary(
+                        format!("user_{}_{}.jpg", u.id, p.photo_id),
+                        p.dc_id,
+                        updated_peer,
+                        p.photo_id,
+                        origin,
+                    )]);
                 }
             }
             Err(ProtocolError::NotFound(format!(
@@ -157,20 +150,13 @@ pub(crate) async fn refresh_origin_media(
                         && c.id == chat.id
                         && let tl::enums::ChatPhoto::Photo(p) = c.photo
                     {
-                        return Ok(vec![MediaSummary {
-                            file_name: Some(format!("chat_{}_{}.jpg", c.id, p.photo_id)),
-                            mime_type: Some("image/jpeg".to_string()),
-                            size: None,
-                            location: FileLocation::PeerPhoto {
-                                dc_id: p.dc_id,
-                                peer: chat.clone(),
-                                photo_id: p.photo_id,
-                                big: true,
-                            },
-                            origin: origin.clone(),
-                            video_meta: None,
-                            audio_meta: None,
-                        }]);
+                        return Ok(vec![peer_photo_summary(
+                            format!("chat_{}_{}.jpg", c.id, p.photo_id),
+                            p.dc_id,
+                            chat.clone(),
+                            p.photo_id,
+                            origin,
+                        )]);
                     }
                 }
                 Err(ProtocolError::NotFound(format!(
@@ -197,20 +183,13 @@ pub(crate) async fn refresh_origin_media(
                             kind: PeerIdKind::Channel,
                             access_hash: c.access_hash.or(chat.access_hash),
                         };
-                        return Ok(vec![MediaSummary {
-                            file_name: Some(format!("channel_{}_{}.jpg", c.id, p.photo_id)),
-                            mime_type: Some("image/jpeg".to_string()),
-                            size: None,
-                            location: FileLocation::PeerPhoto {
-                                dc_id: p.dc_id,
-                                peer: updated_peer,
-                                photo_id: p.photo_id,
-                                big: true,
-                            },
-                            origin: origin.clone(),
-                            video_meta: None,
-                            audio_meta: None,
-                        }]);
+                        return Ok(vec![peer_photo_summary(
+                            format!("channel_{}_{}.jpg", c.id, p.photo_id),
+                            p.dc_id,
+                            updated_peer,
+                            p.photo_id,
+                            origin,
+                        )]);
                     }
                 }
                 Err(ProtocolError::NotFound(format!(
@@ -223,6 +202,29 @@ pub(crate) async fn refresh_origin_media(
             )),
         },
         OriginRef::Unknown => Err(ProtocolError::FileReferenceExpired),
+    }
+}
+
+fn peer_photo_summary(
+    file_name: String,
+    dc_id: i32,
+    peer: PeerRefData,
+    photo_id: i64,
+    origin: &OriginRef,
+) -> MediaSummary {
+    MediaSummary {
+        file_name: Some(file_name),
+        mime_type: Some("image/jpeg".to_string()),
+        size: None,
+        location: FileLocation::PeerPhoto {
+            dc_id,
+            peer,
+            photo_id,
+            big: true,
+        },
+        origin: origin.clone(),
+        video_meta: None,
+        audio_meta: None,
     }
 }
 

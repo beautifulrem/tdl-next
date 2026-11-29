@@ -212,6 +212,41 @@ impl MediaLanePool {
         })
     }
 
+    /// Exports authorization from home DC and imports it onto `target_handle` for `dc_id`.
+    /// Caller must hold `dc_auth_lock(dc_id)`.
+    async fn export_and_import_auth(
+        &self,
+        dc_id: i32,
+        target_handle: &SenderPoolHandle,
+    ) -> Result<(), ProtocolError> {
+        let home_dc = self.session.home_dc_id();
+        let main_handle = self.main_handle.read().await.clone();
+        let tl::enums::auth::ExportedAuthorization::Authorization(exported) =
+            invoke_dc_with_timeout(
+                &main_handle,
+                home_dc,
+                &tl::functions::auth::ExportAuthorization { dc_id },
+                self.config.reconnect_timeout,
+            )
+            .await
+            .map_err(|e| tag_flood_dc(e, home_dc))?;
+
+        let _auth: tl::enums::auth::Authorization = invoke_dc_with_timeout(
+            target_handle,
+            dc_id,
+            &tl::functions::auth::ImportAuthorization {
+                id: exported.id,
+                bytes: exported.bytes,
+            },
+            self.config.reconnect_timeout,
+        )
+        .await
+        .map_err(|e| tag_flood_dc(e, dc_id))?;
+
+        self.auth_exported.write().await.insert(dc_id);
+        Ok(())
+    }
+
     /// Ensures foreign DC authorization (`exportAuthorization` -> `importAuthorization`)
     /// is serialized per `dc_id` without blocking other DCs.
     async fn ensure_dc_authorized(
@@ -233,31 +268,7 @@ impl MediaLanePool {
             return Ok(());
         }
 
-        let main_handle = self.main_handle.read().await.clone();
-        let tl::enums::auth::ExportedAuthorization::Authorization(exported) =
-            invoke_dc_with_timeout(
-                &main_handle,
-                home_dc,
-                &tl::functions::auth::ExportAuthorization { dc_id },
-                self.config.reconnect_timeout,
-            )
-            .await
-            .map_err(|e| tag_flood_dc(e, home_dc))?;
-
-        let _auth: tl::enums::auth::Authorization = invoke_dc_with_timeout(
-            &first_lane.handle,
-            dc_id,
-            &tl::functions::auth::ImportAuthorization {
-                id: exported.id,
-                bytes: exported.bytes,
-            },
-            self.config.reconnect_timeout,
-        )
-        .await
-        .map_err(|e| tag_flood_dc(e, dc_id))?;
-
-        self.auth_exported.write().await.insert(dc_id);
-        Ok(())
+        self.export_and_import_auth(dc_id, &first_lane.handle).await
     }
 
     pub(crate) async fn acquire_lane(
@@ -411,31 +422,8 @@ impl MediaLanePool {
                 }
             };
             if !self.auth_exported.read().await.contains(&dc_id) {
-                let home_dc = self.session.home_dc_id();
-                let main_handle = self.main_handle.read().await.clone();
-                let tl::enums::auth::ExportedAuthorization::Authorization(exported) =
-                    invoke_dc_with_timeout(
-                        &main_handle,
-                        home_dc,
-                        &tl::functions::auth::ExportAuthorization { dc_id },
-                        self.config.reconnect_timeout,
-                    )
-                    .await
-                    .map_err(|e| tag_flood_dc(e, home_dc))?;
-
-                let _auth: tl::enums::auth::Authorization = invoke_dc_with_timeout(
-                    &first_lane.handle,
-                    dc_id,
-                    &tl::functions::auth::ImportAuthorization {
-                        id: exported.id,
-                        bytes: exported.bytes,
-                    },
-                    self.config.reconnect_timeout,
-                )
-                .await
-                .map_err(|e| tag_flood_dc(e, dc_id))?;
-
-                self.auth_exported.write().await.insert(dc_id);
+                self.export_and_import_auth(dc_id, &first_lane.handle)
+                    .await?;
             }
         }
 
@@ -555,27 +543,7 @@ impl MediaLanePool {
                     .await?;
                 }
                 let main_handle = self.main_handle.read().await.clone();
-                let tl::enums::auth::ExportedAuthorization::Authorization(exported) =
-                    invoke_dc_with_timeout(
-                        &main_handle,
-                        home_dc,
-                        &tl::functions::auth::ExportAuthorization { dc_id },
-                        self.config.reconnect_timeout,
-                    )
-                    .await
-                    .map_err(|e| tag_flood_dc(e, home_dc))?;
-                let _auth: tl::enums::auth::Authorization = invoke_dc_with_timeout(
-                    &main_handle,
-                    dc_id,
-                    &tl::functions::auth::ImportAuthorization {
-                        id: exported.id,
-                        bytes: exported.bytes,
-                    },
-                    self.config.reconnect_timeout,
-                )
-                .await
-                .map_err(|e| tag_flood_dc(e, dc_id))?;
-                self.auth_exported.write().await.insert(dc_id);
+                self.export_and_import_auth(dc_id, &main_handle).await?;
             }
         }
 

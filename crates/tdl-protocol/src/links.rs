@@ -99,16 +99,12 @@ pub fn parse_peer_url(input: &str) -> Result<LinkTarget, ProtocolError> {
     }
 }
 
-fn validate_tg_authority(url: &Url, raw: &str) -> Result<String, ProtocolError> {
-    let host_raw = url.host_str().unwrap_or_default();
-    let host = host_raw.to_ascii_lowercase();
-    if !matches!(host.as_str(), "resolve" | "privatepost") {
-        return Err(ProtocolError::InvalidLink(format!(
-            "unsupported tg:// host '{host_raw}' in '{raw}'"
-        )));
-    }
-    let raw_authority = raw
-        .trim()
+fn reject_port_or_userinfo(
+    url: &Url,
+    authority_source: &str,
+    raw: &str,
+) -> Result<(), ProtocolError> {
+    let raw_authority = authority_source
         .split_once("://")
         .map(|(_, rest)| rest.split(['/', '?', '#', '\\']).next().unwrap_or_default())
         .unwrap_or_default();
@@ -127,6 +123,18 @@ fn validate_tg_authority(url: &Url, raw: &str) -> Result<String, ProtocolError> 
             "unexpected port or userinfo in Telegram URL '{raw}'"
         )));
     }
+    Ok(())
+}
+
+fn validate_tg_authority(url: &Url, raw: &str) -> Result<String, ProtocolError> {
+    let host_raw = url.host_str().unwrap_or_default();
+    let host = host_raw.to_ascii_lowercase();
+    if !matches!(host.as_str(), "resolve" | "privatepost") {
+        return Err(ProtocolError::InvalidLink(format!(
+            "unsupported tg:// host '{host_raw}' in '{raw}'"
+        )));
+    }
+    reject_port_or_userinfo(url, raw.trim(), raw)?;
     Ok(host)
 }
 
@@ -187,26 +195,7 @@ fn validate_http_tme_authority(
             "unsupported Telegram host '{host}' in '{raw}'"
         )));
     }
-    let raw_authority = normalized
-        .split_once("://")
-        .map(|(_, rest)| rest.split(['/', '?', '#', '\\']).next().unwrap_or_default())
-        .unwrap_or_default();
-    let has_raw_userinfo = raw_authority.contains('@');
-    let raw_host_port = raw_authority
-        .rsplit_once('@')
-        .map_or(raw_authority, |(_, hp)| hp);
-    let has_raw_port = raw_host_port.contains(':');
-    if url.port().is_some()
-        || !url.username().is_empty()
-        || url.password().is_some()
-        || has_raw_userinfo
-        || has_raw_port
-    {
-        return Err(ProtocolError::InvalidLink(format!(
-            "unexpected port or userinfo in Telegram URL '{raw}'"
-        )));
-    }
-    Ok(())
+    reject_port_or_userinfo(url, normalized, raw)
 }
 
 fn parse_http_peer_tme(
