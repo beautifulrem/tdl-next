@@ -36,10 +36,15 @@ pub fn render(frame: &mut Frame<'_>, app: &mut TuiApp, area: Rect, compact_title
 fn render_chats_pane(frame: &mut Frame<'_>, app: &mut TuiApp, area: Rect, compact_title: bool) {
     let dialogs = app.filtered_dialogs();
     let focused = app.chats_focus == ChatsPaneFocus::ChatsList;
-    let title = if compact_title {
-        format!("Chats ({})", dialogs.len())
+    let err_suffix = if app.dialogs_error.is_some() && !dialogs.is_empty() {
+        " [!]"
     } else {
-        format!("Chats ({}) [Enter:Load]", dialogs.len())
+        ""
+    };
+    let title = if compact_title {
+        format!("Chats ({}){err_suffix}", dialogs.len())
+    } else {
+        format!("Chats ({}){err_suffix} [Enter:Load]", dialogs.len())
     };
 
     let inner_w = usize::from(area.width.saturating_sub(2));

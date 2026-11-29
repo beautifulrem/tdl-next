@@ -12,12 +12,13 @@ pub const fn is_bidi_control(ch: char) -> bool {
 }
 
 /// Sanitizes untrusted strings for single-line terminal/UI display by replacing `\r`, `\n`,
-/// and `\t` with spaces and stripping control and Unicode bidi format characters.
+/// `\t`, and Unicode line/paragraph separators (`U+2028`, `U+2029`) with spaces and stripping
+/// control and Unicode bidi format characters.
 pub fn sanitize_single_line(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
     for ch in s.chars() {
         match ch {
-            '\r' | '\n' | '\t' => out.push(' '),
+            '\r' | '\n' | '\t' | '\u{2028}' | '\u{2029}' => out.push(' '),
             c if c.is_control() || is_bidi_control(c) => {}
             c => out.push(c),
         }
@@ -105,6 +106,86 @@ pub fn pad_to_width(s: &str, target_width: usize) -> String {
         out.push_str(&" ".repeat(target_width - current));
     }
     out
+}
+
+/// Keeps the trailing portion of `s` within `max_width` display columns (prefixing `'…'`
+/// when truncated on the left), without splitting UTF-8 codepoints, grapheme clusters,
+/// or 2-column CJK glyphs. Ideal for active single-line text inputs so the cursor stays visible.
+pub fn tail_to_width(s: &str, max_width: usize) -> String {
+    if max_width == 0 {
+        return String::new();
+    }
+    let clean = sanitize_single_line(s);
+    if display_width(&clean) <= max_width {
+        return clean;
+    }
+    if max_width == 1 {
+        return "…".to_string();
+    }
+
+    let budget = max_width - 1;
+    let graphemes: Vec<&str> = clean.graphemes(true).collect();
+    let mut kept_rev: Vec<&str> = Vec::new();
+    let mut used_width = 0usize;
+
+    for &g in graphemes.iter().rev() {
+        let gw = UnicodeWidthStr::width(g);
+        if used_width + gw > budget {
+            break;
+        }
+        kept_rev.push(g);
+        used_width += gw;
+    }
+
+    while kept_rev.last().is_some_and(|g| g.starts_with('\u{200D}')) {
+        kept_rev.pop();
+    }
+
+    let mut out = String::with_capacity(max_width.saturating_mul(4));
+    out.push('…');
+    for g in kept_rev.into_iter().rev() {
+        out.push_str(g);
+    }
+    out
+}
+
+/// Splits `s` into grapheme-safe lines whose terminal display width never exceeds `max_width`,
+/// preserving full content (such as `tg://login?token=...` QR URLs) without ellipsis truncation.
+pub fn wrap_to_width(s: &str, max_width: usize) -> Vec<String> {
+    if max_width == 0 {
+        return Vec::new();
+    }
+    let clean = sanitize_single_line(s);
+    if clean.is_empty() {
+        return vec![String::new()];
+    }
+
+    let mut lines = Vec::new();
+    let mut cur = String::new();
+    let mut cur_w = 0usize;
+
+    for g in clean.graphemes(true) {
+        let gw = UnicodeWidthStr::width(g);
+        if gw > max_width {
+            if !cur.is_empty() {
+                lines.push(std::mem::take(&mut cur));
+                cur_w = 0;
+            }
+            lines.push("…".to_string());
+            continue;
+        }
+        if cur_w + gw > max_width && !cur.is_empty() {
+            lines.push(std::mem::take(&mut cur));
+            cur_w = 0;
+        }
+        cur.push_str(g);
+        cur_w += gw;
+    }
+
+    if !cur.is_empty() || lines.is_empty() {
+        lines.push(cur);
+    }
+    lines
 }
 
 /// Formats a duration in seconds as a compact human-readable string (`1h02m`, `3m05s`, `42s`).
@@ -231,5 +312,31 @@ mod tests {
         assert_eq!(truncate_to_width("a\u{200D}中", 1), "a");
         assert_eq!(truncate_to_width("a\u{200D}b", 1), "a");
         assert_eq!(truncate_to_width("a\u{200D}\u{200D}中", 1), "a");
+    }
+
+    #[test]
+    fn tail_wrap_and_unicode_line_separators_preserve_width_invariants() {
+        assert_eq!(sanitize_single_line("a\u{2028}b\u{2029}c"), "a b c");
+
+        let long_path = "/Users/alice/Library/Application Support/Telegram Desktop/中文tdata";
+        for w in 0..=40 {
+            let tailed = tail_to_width(long_path, w);
+            assert!(
+                display_width(&tailed) <= w,
+                "tail_to_width exceeded {w}: {tailed:?}"
+            );
+            if w >= 6 {
+                assert!(tailed.ends_with("tdata"), "lost tail at w={w}: {tailed:?}");
+            }
+        }
+        assert_eq!(tail_to_width("short", 10), "short");
+
+        let url = "tg://login?token=ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789abcdefg";
+        let wrapped = wrap_to_width(url, 32);
+        assert!(wrapped.len() >= 2);
+        for line in &wrapped {
+            assert!(display_width(line) <= 32);
+        }
+        assert_eq!(wrapped.concat(), url);
     }
 }

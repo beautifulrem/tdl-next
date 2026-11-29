@@ -154,12 +154,14 @@ impl TuiApp {
             KeyCode::Char('d') => self.trigger_selected_chat_download(),
             KeyCode::Enter => self.handle_enter(),
             KeyCode::Char('c') if self.active_view == TuiView::Accounts => {
+                self.status = None;
                 self.auth_modal = Some(AuthModal::PhoneInput {
                     phone: String::new(),
                 });
                 None
             }
             KeyCode::Char('Q') if self.active_view == TuiView::Accounts => {
+                self.status = None;
                 self.auth_modal = Some(AuthModal::QrLogin {
                     login_url: String::new(),
                     expires_unix: 0,
@@ -168,6 +170,7 @@ impl TuiApp {
                 Some(UiCommand::LoginQrStart)
             }
             KeyCode::Char('i') if self.active_view == TuiView::Accounts => {
+                self.status = None;
                 self.auth_modal = Some(AuthModal::TdataImport {
                     path: String::new(),
                     passcode: Zeroizing::new(String::new()),
@@ -433,18 +436,33 @@ impl TuiApp {
                     password.pop();
                     None
                 }
-                KeyCode::Enter => Some(UiCommand::LoginPassword {
-                    challenge: challenge.clone(),
-                    password: Zeroizing::new(password.as_bytes().to_vec()),
-                }),
+                KeyCode::Enter => {
+                    if password.is_empty() {
+                        return None;
+                    }
+                    Some(UiCommand::LoginPassword {
+                        challenge: challenge.clone(),
+                        password: Zeroizing::new(password.as_bytes().to_vec()),
+                    })
+                }
                 KeyCode::Char(ch) if !key.modifiers.contains(KeyModifiers::CONTROL) => {
                     password.push(ch);
                     None
                 }
                 _ => None,
             },
-            AuthModal::QrLogin { .. } => match key.code {
-                KeyCode::Enter => Some(UiCommand::LoginQrStep),
+            AuthModal::QrLogin {
+                login_url, status, ..
+            } => match key.code {
+                KeyCode::Enter => {
+                    if login_url.is_empty() {
+                        *status = "Starting QR login…".to_string();
+                        Some(UiCommand::LoginQrStart)
+                    } else {
+                        *status = "Polling QR login status…".to_string();
+                        Some(UiCommand::LoginQrStep)
+                    }
+                }
                 _ => None,
             },
             AuthModal::TdataImport {

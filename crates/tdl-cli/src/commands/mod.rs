@@ -193,7 +193,14 @@ pub async fn dispatch(cli: Cli, sig_num: Arc<AtomicI32>) -> Result<CliExit, CliE
         }
         other => {
             let app = build_app_config(&cli.global)?;
-            init_logging(app.debug || debug, output.no_color);
+            #[cfg(feature = "tui")]
+            let suppress_tty_logs = matches!(other, Commands::Tui(_))
+                && std::io::IsTerminal::is_terminal(&std::io::stderr());
+            #[cfg(not(feature = "tui"))]
+            let suppress_tty_logs = false;
+            if !suppress_tty_logs {
+                init_logging(app.debug || debug, output.no_color);
+            }
 
             match other {
                 Commands::Login(args) => auth::run_login(args, app, output, sig_num).await,

@@ -687,9 +687,10 @@ fn spawn_namespace_refresh(
     let ns = ns.clone();
     let tx = update_tx.clone();
     bg_tasks.spawn(async move {
+        refresh_tasks_and_history(&eng, &st, &ns, limit, &tx).await;
+        refresh_network_metrics(&eng, &ns, &tx).await;
         let snap = eng.snapshot().await;
         let _ = tx.send(WorkerUpdate::EngineSnapshot(Box::new(snap))).await;
-        refresh_tasks_and_history(&eng, &st, &ns, limit, &tx).await;
         refresh_accounts(&eng, &st, &tx).await;
         load_dialogs(&eng, &ns, &tx).await;
     });

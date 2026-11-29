@@ -12,7 +12,9 @@ use ratatui::widgets::{Block, Borders, Clear, Paragraph};
 
 use crate::config::TuiView;
 use crate::state::{AuthModal, RenderHitboxes, TuiApp};
-use crate::text::{display_width, sanitize_single_line, truncate_to_width};
+use crate::text::{
+    display_width, sanitize_single_line, tail_to_width, truncate_to_width, wrap_to_width,
+};
 
 /// Pure synchronous frame renderer for [`TuiApp`].
 pub fn render(frame: &mut Frame<'_>, app: &mut TuiApp) {
@@ -173,11 +175,24 @@ fn render_footer(frame: &mut Frame<'_>, app: &TuiApp, area: Rect) {
     }
 
     if app.filter_active {
-        let prompt = format!("/{}", app.filter_query);
-        let text = truncate_to_width(
-            &format!("Filter: {prompt}_  (Enter:apply Esc:clear)"),
-            width,
-        );
+        let prefix = "Filter: /";
+        let suffix = "  (Enter:apply Esc:clear)";
+        let prefix_w = display_width(prefix);
+        let input_with_cursor = format!("{}_", sanitize_single_line(&app.filter_query));
+        let full = format!("{prefix}{input_with_cursor}{suffix}");
+        let text = if display_width(&full) <= width {
+            full
+        } else {
+            let input_budget = width.saturating_sub(prefix_w);
+            let visible_input = tail_to_width(&input_with_cursor, input_budget);
+            let core = format!("{prefix}{visible_input}");
+            let rem = width.saturating_sub(display_width(&core));
+            if rem >= 4 {
+                format!("{core}{}", truncate_to_width(suffix, rem))
+            } else {
+                truncate_to_width(&core, width)
+            }
+        };
         frame.render_widget(Paragraph::new(text).style(app.theme.key_hint), area);
         return;
     }
@@ -249,7 +264,7 @@ fn render_help_overlay(frame: &mut Frame<'_>, app: &TuiApp, area: Rect) {
         "  p / r / x           : Pause / Resume / Cancel task",
         "  d                   : Download selected media in Chats",
         "  c / Q / i / L       : Auth Code / QR / tdata / Logout",
-        "  R / t               : Refresh data / Cycle color theme",
+        "  R / t / Ctrl+L      : Refresh / Cycle theme / Redraw",
         "  ? / Esc             : Toggle or close Help",
         "  q                   : Quit TUI cleanly",
     ];
@@ -270,29 +285,73 @@ fn render_help_overlay(frame: &mut Frame<'_>, app: &TuiApp, area: Rect) {
     frame.render_widget(Paragraph::new(rendered).block(block), modal);
 }
 
+fn format_input_field(prefix: &str, value: &str, show_cursor: bool, max_width: usize) -> String {
+    let prefix_w = display_width(prefix);
+    let content = if show_cursor {
+        format!("{}_", sanitize_single_line(value))
+    } else {
+        sanitize_single_line(value)
+    };
+    if prefix_w >= max_width {
+        return tail_to_width(&content, max_width);
+    }
+    let val_budget = max_width - prefix_w;
+    let fitted = if show_cursor {
+        tail_to_width(&content, val_budget)
+    } else {
+        truncate_to_width(&content, val_budget)
+    };
+    format!("{prefix}{fitted}")
+}
+
 fn render_auth_modal(frame: &mut Frame<'_>, app: &TuiApp, area: Rect) {
     let Some(ref modal_state) = app.auth_modal else {
         return;
     };
-    let modal = centered_rect(area, 66, 14);
+    let modal = centered_rect(area, 76, 15);
     frame.render_widget(Clear, modal);
     let inner_w = usize::from(modal.width.saturating_sub(2));
+    let ns_tag = format!("[ns:{}]", app.active_namespace);
 
-    let (title, body_lines): (&str, Vec<String>) = match modal_state {
+    let (title, mut body_lines): (String, Vec<Line<'static>>) = match modal_state {
         AuthModal::PhoneInput { phone } => (
-            "Phone Login",
+            format!("Phone Login {ns_tag}"),
             vec![
-                "Enter phone number in international format (e.g. +15550100):".to_string(),
-                format!("> {phone}_"),
-                "Enter: Send code   Esc: Cancel".to_string(),
+                Line::from(Span::styled(
+                    truncate_to_width(
+                        "Enter phone number in international format (e.g. +15550100):",
+                        inner_w,
+                    ),
+                    app.theme.base,
+                )),
+                Line::from(Span::styled(
+                    format_input_field("> ", phone, true, inner_w),
+                    app.theme.key_hint,
+                )),
+                Line::from(Span::styled(
+                    truncate_to_width("Enter: Send code   Esc: Cancel", inner_w),
+                    app.theme.muted,
+                )),
             ],
         ),
         AuthModal::CodeInput { token, code } => (
-            "Enter Login Code",
+            format!("Enter Login Code {ns_tag}"),
             vec![
-                format!("Code sent to {}", sanitize_single_line(&token.phone)),
-                format!("> {}_", code.as_str()),
-                "Enter: Sign in   Esc: Cancel".to_string(),
+                Line::from(Span::styled(
+                    truncate_to_width(
+                        &format!("Code sent to {}", sanitize_single_line(&token.phone)),
+                        inner_w,
+                    ),
+                    app.theme.base,
+                )),
+                Line::from(Span::styled(
+                    format_input_field("> ", code.as_str(), true, inner_w),
+                    app.theme.key_hint,
+                )),
+                Line::from(Span::styled(
+                    truncate_to_width("Enter: Sign in   Esc: Cancel", inner_w),
+                    app.theme.muted,
+                )),
             ],
         ),
         AuthModal::PasswordInput {
@@ -302,11 +361,23 @@ fn render_auth_modal(frame: &mut Frame<'_>, app: &TuiApp, area: Rect) {
             let hint = challenge.hint.as_deref().unwrap_or("none");
             let masked = "*".repeat(password.chars().count());
             (
-                "2FA Password Required",
+                format!("2FA Password Required {ns_tag}"),
                 vec![
-                    format!("Password hint: {}", sanitize_single_line(hint)),
-                    format!("> {masked}_"),
-                    "Enter: Verify password   Esc: Cancel".to_string(),
+                    Line::from(Span::styled(
+                        truncate_to_width(
+                            &format!("Password hint: {}", sanitize_single_line(hint)),
+                            inner_w,
+                        ),
+                        app.theme.base,
+                    )),
+                    Line::from(Span::styled(
+                        format_input_field("> ", &masked, true, inner_w),
+                        app.theme.key_hint,
+                    )),
+                    Line::from(Span::styled(
+                        truncate_to_width("Enter: Verify password   Esc: Cancel", inner_w),
+                        app.theme.muted,
+                    )),
                 ],
             )
         }
@@ -314,15 +385,46 @@ fn render_auth_modal(frame: &mut Frame<'_>, app: &TuiApp, area: Rect) {
             login_url,
             expires_unix,
             status,
-        } => (
-            "QR Login",
-            vec![
-                format!("Status: {}", sanitize_single_line(status)),
-                format!("URL: {}", sanitize_single_line(login_url)),
-                format!("Expires unix: {expires_unix}"),
-                "Enter: Poll status   Esc: Cancel".to_string(),
-            ],
-        ),
+        } => {
+            let mut lines = vec![Line::from(Span::styled(
+                truncate_to_width(
+                    &format!("Status: {}", sanitize_single_line(status)),
+                    inner_w,
+                ),
+                app.theme.base,
+            ))];
+            if login_url.is_empty() {
+                lines.push(Line::from(Span::styled(
+                    truncate_to_width("URL: (pending)", inner_w),
+                    app.theme.muted,
+                )));
+            } else {
+                for (idx, chunk) in wrap_to_width(login_url, inner_w.saturating_sub(5).max(1))
+                    .into_iter()
+                    .enumerate()
+                {
+                    let prefix = if idx == 0 { "URL: " } else { "     " };
+                    lines.push(Line::from(Span::styled(
+                        truncate_to_width(&format!("{prefix}{chunk}"), inner_w),
+                        app.theme.key_hint,
+                    )));
+                }
+            }
+            lines.push(Line::from(Span::styled(
+                truncate_to_width(&format!("Expires unix: {expires_unix}"), inner_w),
+                app.theme.base,
+            )));
+            let action_hint = if login_url.is_empty() {
+                "Enter: Retry QR start   Esc: Cancel"
+            } else {
+                "Enter: Poll status   Esc: Cancel"
+            };
+            lines.push(Line::from(Span::styled(
+                truncate_to_width(action_hint, inner_w),
+                app.theme.muted,
+            )));
+            (format!("QR Login {ns_tag}"), lines)
+        }
         AuthModal::TdataImport {
             path,
             passcode,
@@ -331,53 +433,103 @@ fn render_auth_modal(frame: &mut Frame<'_>, app: &TuiApp, area: Rect) {
             selected_account,
         } => {
             let masked = "*".repeat(passcode.chars().count());
+            let path_line = format_input_field(
+                if *editing_passcode {
+                    "  Path (blank=auto): "
+                } else {
+                    "> Path (blank=auto): "
+                },
+                path,
+                !*editing_passcode,
+                inner_w,
+            );
+            let pass_line = format_input_field(
+                if *editing_passcode {
+                    "> Passcode: "
+                } else {
+                    "  Passcode: "
+                },
+                &masked,
+                *editing_passcode,
+                inner_w,
+            );
             let mut lines = vec![
-                format!(
-                    "{} Path (blank=auto): {}",
-                    if *editing_passcode { " " } else { ">" },
-                    sanitize_single_line(path)
-                ),
-                format!(
-                    "{} Passcode: {}",
-                    if *editing_passcode { ">" } else { " " },
-                    masked
-                ),
+                Line::from(Span::styled(
+                    path_line,
+                    if *editing_passcode {
+                        app.theme.base
+                    } else {
+                        app.theme.key_hint
+                    },
+                )),
+                Line::from(Span::styled(
+                    pass_line,
+                    if *editing_passcode {
+                        app.theme.key_hint
+                    } else {
+                        app.theme.base
+                    },
+                )),
             ];
             if let Some(insp) = inspection {
-                lines.push(format!("Found {} account(s):", insp.accounts.len()));
+                lines.push(Line::from(Span::styled(
+                    truncate_to_width(
+                        &format!("Found {} account(s):", insp.accounts.len()),
+                        inner_w,
+                    ),
+                    app.theme.base,
+                )));
                 for (idx, acc) in insp.accounts.iter().enumerate() {
                     let marker = if idx == *selected_account { "*" } else { " " };
-                    lines.push(format!(
-                        " {marker} idx={} uid={} dc={}",
-                        acc.index, acc.user_id, acc.main_dc
-                    ));
+                    lines.push(Line::from(Span::styled(
+                        truncate_to_width(
+                            &format!(
+                                " {marker} idx={} uid={} dc={}",
+                                acc.index, acc.user_id, acc.main_dc
+                            ),
+                            inner_w,
+                        ),
+                        if idx == *selected_account {
+                            app.theme.selection
+                        } else {
+                            app.theme.base
+                        },
+                    )));
                 }
             }
-            lines.push("Tab:Switch field  F2:Inspect  Enter:Import  Esc:Cancel".to_string());
-            ("Import Telegram Desktop tdata", lines)
+            lines.push(Line::from(Span::styled(
+                truncate_to_width(
+                    "Tab:Switch field  F2:Inspect  Enter:Import  Esc:Cancel",
+                    inner_w,
+                ),
+                app.theme.muted,
+            )));
+            (format!("Import Telegram Desktop tdata {ns_tag}"), lines)
         }
     };
 
-    let rendered: Vec<Line<'static>> = body_lines
-        .into_iter()
-        .map(|ln| {
-            Line::from(Span::styled(
-                truncate_to_width(&ln, inner_w),
-                app.theme.base,
-            ))
-        })
-        .collect();
+    if let Some(ref banner) = app.status
+        && banner.is_error
+    {
+        body_lines.push(Line::from(Span::styled(
+            truncate_to_width(
+                &format!("Error: {}", sanitize_single_line(&banner.message)),
+                inner_w,
+            ),
+            app.theme.err,
+        )));
+    }
 
     let block = Block::default()
         .borders(Borders::ALL)
         .border_style(app.theme.focused_border)
         .title(Span::styled(
-            truncate_to_width(title, inner_w),
+            truncate_to_width(&title, inner_w),
             app.theme.title,
         ))
         .style(app.theme.modal_bg);
 
-    frame.render_widget(Paragraph::new(rendered).block(block), modal);
+    frame.render_widget(Paragraph::new(body_lines).block(block), modal);
 }
 
 pub(crate) fn centered_rect(area: Rect, max_w: u16, max_h: u16) -> Rect {

@@ -979,3 +979,192 @@ fn tui_deep_audit_regressions_modifiers_filter_status_isolation_errors_and_mouse
     assert_eq!(app.throughput_history.len(), 1);
     assert_eq!(app.throughput_history[0], 0);
 }
+
+#[test]
+fn tui_round3_audit_regressions_input_tail_qr_wrap_ns_race_and_cached_dialogs_err() {
+    let mut app = seed_rich_app(TuiTheme::from_mode(TuiColorMode::Ansi16));
+    let mut terminal = Terminal::new(TestBackend::new(80, 24)).expect("term");
+
+    // 1. Long TdataImport path and narrow filter keep trailing text & cursor '_' visible.
+    app.handle_key(key(KeyCode::Char('6')));
+    app.apply_engine_event(EngineEvent::Error {
+        task_id: None,
+        message: "stale prior error".to_string(),
+        retryable: false,
+    });
+    app.handle_key(key(KeyCode::Char('i')));
+    assert!(
+        app.status.is_none(),
+        "opening auth modal must clear stale status banner"
+    );
+    let long_path =
+        "/Users/alice/Library/Application Support/Telegram Desktop/very/long/path/final_tdata_dir";
+    assert!(app.handle_paste(long_path));
+    terminal
+        .draw(|f| render(f, &mut app))
+        .expect("draw long tdata path");
+    let tdata_frame = buffer_lines(terminal.backend().buffer()).join("\n");
+    assert!(tdata_frame.contains("[ns:default]"));
+    assert!(
+        tdata_frame.contains("final_tdata_dir_"),
+        "long input must scroll left so tail & cursor stay visible:\n{tdata_frame}"
+    );
+    app.handle_key(key(KeyCode::Esc));
+
+    // Narrow filter tail keeps cursor & end of query visible.
+    app.handle_key(key(KeyCode::Char('/')));
+    assert!(app.handle_paste("abcdefghijklmnopqrstuvwxyz_end"));
+    let mut narrow = Terminal::new(TestBackend::new(24, 10)).expect("narrow");
+    narrow
+        .draw(|f| render(f, &mut app))
+        .expect("draw narrow filter tail");
+    let narrow_frame = buffer_lines(narrow.backend().buffer()).join("\n");
+    assert!(
+        narrow_frame.contains("_end_"),
+        "narrow filter must keep trailing chars and cursor visible:\n{narrow_frame}"
+    );
+    app.handle_key(key(KeyCode::Esc));
+
+    // 2. QR Login: failed start updates status & surfaces error inside modal even on short terminal (height < 14),
+    //    Enter retries LoginQrStart when url is empty, and long tg://login URL wraps completely without truncation.
+    assert!(matches!(
+        app.handle_key(key(KeyCode::Char('Q'))),
+        Some(UiCommand::LoginQrStart)
+    ));
+    app.apply_worker_update(WorkerUpdate::StatusBanner {
+        is_error: true,
+        message: "QR login start failed: network down".to_string(),
+    });
+    let mut short_term = Terminal::new(TestBackend::new(60, 11)).expect("short");
+    short_term
+        .draw(|f| render(f, &mut app))
+        .expect("draw short qr err");
+    let short_qr = buffer_lines(short_term.backend().buffer()).join("\n");
+    assert!(
+        short_qr.contains("network down"),
+        "modal must display error directly when footer is hidden:\n{short_qr}"
+    );
+    assert!(
+        matches!(
+            app.handle_key(key(KeyCode::Enter)),
+            Some(UiCommand::LoginQrStart)
+        ),
+        "Enter on empty QR url must retry LoginQrStart"
+    );
+
+    let full_qr_url = "tg://login?token=ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789abcdefghijk";
+    app.apply_worker_update(WorkerUpdate::AuthQrStep {
+        namespace: Namespace::default(),
+        step: tdl_engine::QrStepOutcome::Token {
+            token: vec![1, 2, 3],
+            login_url: full_qr_url.to_string(),
+            expires_unix: 1_800_000_000,
+        },
+    });
+    let mut med_term = Terminal::new(TestBackend::new(50, 16)).expect("med");
+    med_term
+        .draw(|f| render(f, &mut app))
+        .expect("draw wrapped qr url");
+    let qr_frame = buffer_lines(med_term.backend().buffer()).join("\n");
+    assert!(
+        qr_frame.contains("tg://login?token=") && qr_frame.contains("ghijk"),
+        "QR URL must wrap intact without truncating token suffix:\n{qr_frame}"
+    );
+    assert!(matches!(
+        app.handle_key(key(KeyCode::Enter)),
+        Some(UiCommand::LoginQrStep)
+    ));
+    app.handle_key(key(KeyCode::Esc));
+
+    // 3. PhoneInput ignores Enter when empty and TdataImport supports Shift+Tab (BackTab).
+    app.handle_key(key(KeyCode::Char('c')));
+    assert!(app.handle_key(key(KeyCode::Enter)).is_none());
+    app.handle_key(key(KeyCode::Esc));
+    app.handle_key(key(KeyCode::Char('i')));
+    app.handle_key(key(KeyCode::BackTab));
+    assert!(matches!(
+        app.auth_modal,
+        Some(tdl_tui::AuthModal::TdataImport {
+            editing_passcode: true,
+            ..
+        })
+    ));
+    app.handle_key(key(KeyCode::Esc));
+
+    // 4. Cached Chats refresh error preserves dialogs, marks title [!], and surfaces status banner.
+    app.handle_key(key(KeyCode::Char('4')));
+    app.apply_worker_update(WorkerUpdate::DialogsLoaded {
+        namespace: Namespace::default(),
+        dialogs: Vec::new(),
+        error: Some("dc timeout".to_string()),
+    });
+    assert_eq!(app.dialogs.len(), 2);
+    assert!(
+        app.status
+            .as_ref()
+            .is_some_and(|s| s.is_error && s.message.contains("dc timeout"))
+    );
+    terminal
+        .draw(|f| render(f, &mut app))
+        .expect("draw chats err marker");
+    assert!(
+        buffer_lines(terminal.backend().buffer())
+            .join("\n")
+            .contains("Chats (2) [!]")
+    );
+
+    // 5. Namespace switch drops stale un-namespaced pool/rate-limit updates until new namespace confirms.
+    let ns_work = Namespace::new("work").expect("work");
+    let _ = app.switch_namespace(ns_work.clone());
+    app.apply_engine_event(EngineEvent::RateLimitWait {
+        task_id: None,
+        dc_id: Some(2),
+        peer_id: Some(111_222_333),
+        wait_seconds: 20,
+        premium: false,
+        kind: RateLimitKind::FloodWait,
+        until_ms: 90_000,
+    });
+    app.apply_engine_event(EngineEvent::DcPoolMetrics(DcPoolTelemetry {
+        total_lanes: 9,
+        ..DcPoolTelemetry::default()
+    }));
+    app.apply_worker_update(WorkerUpdate::EngineSnapshot(Box::new(
+        tdl_engine::EngineSnapshot {
+            tasks: Vec::new(),
+            pool: DcPoolTelemetry {
+                total_lanes: 8,
+                ..DcPoolTelemetry::default()
+            },
+        },
+    )));
+    assert!(
+        app.rate_limits.is_empty(),
+        "stale RateLimitWait must be ignored while switch is pending"
+    );
+    assert_eq!(
+        app.pool_telemetry.total_lanes, 0,
+        "stale pool telemetry must be ignored while switch is pending"
+    );
+
+    // Once a `work`-tagged update arrives, subsequent updates are accepted normally.
+    app.apply_worker_update(WorkerUpdate::NetworkMetricsLoaded {
+        namespace: ns_work,
+        pool: DcPoolTelemetry {
+            total_lanes: 3,
+            ..DcPoolTelemetry::default()
+        },
+        ntp_offset_ms: Some(5),
+    });
+    assert_eq!(app.pool_telemetry.total_lanes, 3);
+    app.apply_engine_event(EngineEvent::RateLimitWait {
+        task_id: None,
+        dc_id: Some(4),
+        peer_id: Some(444),
+        wait_seconds: 5,
+        premium: false,
+        kind: RateLimitKind::FloodWait,
+        until_ms: 95_000,
+    });
+    assert_eq!(app.rate_limits.len(), 1);
+}

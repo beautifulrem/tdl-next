@@ -74,6 +74,9 @@ pub struct TuiApp {
 
     // Hitboxes recorded by `render()`
     pub hitboxes: RenderHitboxes,
+
+    // Suppresses un-namespaced telemetry from the previous engine until the switched namespace confirms.
+    pending_namespace_switch: bool,
 }
 
 impl TuiApp {
@@ -124,6 +127,7 @@ impl TuiApp {
             accounts_error: None,
             accounts_selected: 0,
             hitboxes: RenderHitboxes::default(),
+            pending_namespace_switch: false,
         }
     }
 
@@ -185,6 +189,7 @@ impl TuiApp {
     /// from the previous namespace never leaks across accounts.
     pub fn switch_namespace(&mut self, ns: Namespace) -> UiCommand {
         self.active_namespace = ns.clone();
+        self.pending_namespace_switch = true;
         self.clear_active_account_data(true);
         self.status = Some(StatusBanner {
             is_error: false,
@@ -222,6 +227,7 @@ impl TuiApp {
                 if namespace != self.active_namespace {
                     return;
                 }
+                self.pending_namespace_switch = false;
                 self.live_snapshots
                     .entry(task_id)
                     .or_insert(TaskProgressSnapshot {
@@ -261,6 +267,7 @@ impl TuiApp {
                 if snap.namespace != self.active_namespace {
                     return;
                 }
+                self.pending_namespace_switch = false;
                 let state_changed = self
                     .live_snapshots
                     .get(&snap.task_id)
@@ -281,6 +288,9 @@ impl TuiApp {
                 kind,
                 until_ms,
             } => {
+                if self.pending_namespace_switch {
+                    return;
+                }
                 if self.rate_limits.len() >= MAX_RATE_LIMIT_EVENTS {
                     self.rate_limits.pop_front();
                 }
@@ -295,6 +305,9 @@ impl TuiApp {
                 });
             }
             EngineEvent::DcPoolMetrics(pool) => {
+                if self.pending_namespace_switch {
+                    return;
+                }
                 self.pool_telemetry = pool;
                 needs_clamp = self.active_view == TuiView::Network;
             }
@@ -330,10 +343,13 @@ impl TuiApp {
                         self.live_snapshots.insert(t.task_id, t);
                     }
                 }
-                self.pool_telemetry = snap.pool;
+                if !self.pending_namespace_switch {
+                    self.pool_telemetry = snap.pool;
+                }
             }
             WorkerUpdate::TasksLoaded { namespace, tasks } => {
                 if namespace == self.active_namespace {
+                    self.pending_namespace_switch = false;
                     self.persisted_tasks = tasks.into_iter().map(|t| (t.id, t)).collect();
                     for task in self.persisted_tasks.values() {
                         if let Some(snap) = self.live_snapshots.get_mut(&task.id) {
@@ -366,6 +382,7 @@ impl TuiApp {
             }
             WorkerUpdate::HistoryLoaded { namespace, history } => {
                 if namespace == self.active_namespace {
+                    self.pending_namespace_switch = false;
                     self.history = history;
                 }
             }
@@ -377,6 +394,7 @@ impl TuiApp {
                 if namespace != self.active_namespace {
                     return;
                 }
+                self.pending_namespace_switch = false;
                 self.dialogs_loading = false;
                 self.dialogs_error = error;
                 if !dialogs.is_empty() || self.dialogs_error.is_none() {
@@ -405,6 +423,11 @@ impl TuiApp {
                             }
                         })
                         .collect();
+                } else if let Some(ref err) = self.dialogs_error {
+                    self.status = Some(StatusBanner {
+                        is_error: true,
+                        message: format!("Refresh dialogs failed: {}", sanitize_single_line(err)),
+                    });
                 }
             }
             WorkerUpdate::ChatMediaLoaded {
@@ -417,6 +440,7 @@ impl TuiApp {
                 if namespace != self.active_namespace {
                     return;
                 }
+                self.pending_namespace_switch = false;
                 if let Some(entry) = self
                     .dialogs
                     .iter_mut()
@@ -437,6 +461,7 @@ impl TuiApp {
                 if namespace != self.active_namespace {
                     return;
                 }
+                self.pending_namespace_switch = false;
                 self.pool_telemetry = pool;
                 self.ntp_offset_ms = ntp_offset_ms;
             }
@@ -450,6 +475,7 @@ impl TuiApp {
                 if namespace != self.active_namespace {
                     return;
                 }
+                self.pending_namespace_switch = false;
                 self.pool_telemetry = pool;
                 self.ntp_offset_ms = ntp_offset_ms;
                 if let Some(rep) = doctor {
@@ -510,6 +536,7 @@ impl TuiApp {
                 message,
             } => {
                 self.active_namespace = active_namespace;
+                self.pending_namespace_switch = false;
                 self.dialogs_loading = false;
                 self.status = Some(StatusBanner {
                     is_error: true,
@@ -635,9 +662,15 @@ impl TuiApp {
                 });
             }
             WorkerUpdate::StatusBanner { is_error, message } => {
+                let clean = sanitize_single_line(&message);
+                if is_error
+                    && let Some(AuthModal::QrLogin { status, .. }) = self.auth_modal.as_mut()
+                {
+                    *status = clean.clone();
+                }
                 self.status = Some(StatusBanner {
                     is_error,
-                    message: sanitize_single_line(&message),
+                    message: clean,
                 });
             }
         }
