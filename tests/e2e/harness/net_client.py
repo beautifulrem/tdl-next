@@ -329,7 +329,6 @@ class MockUpdateServer:
         self._ca_cert_pem: str | None = None
         self._tmp_dir: tempfile.TemporaryDirectory[str] | None = None
         self.signature_public_key_b64: str = ""
-        self.signature_public_key_pem: str = ""
         self.signature_public_key_bytes: bytes = b""
 
         self._http: _NetControlHttp | None = None
@@ -385,7 +384,6 @@ class MockUpdateServer:
         self.port = int(resp["port"])
         self.base_url = str(resp["base_url"])
         self.signature_public_key_b64 = str(resp["public_key_b64"])
-        self.signature_public_key_pem = str(resp["public_key_pem"])
         self.signature_public_key_bytes = base64.b64decode(self.signature_public_key_b64)
 
         ca_pem = resp.get("ca_cert_pem")

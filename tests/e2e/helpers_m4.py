@@ -26,21 +26,6 @@ _INLINE_REDRAW_ANSI_RE = re.compile(
     r"\x1b\[(?:[0-9;]*[ABCDEFGHJKf]|\?(?:25|47|1047|1049)[hl])"
 )
 
-KEY_CTRL_L = b"\x0c"
-KEY_CTRL_Q = b"\x11"
-KEY_F1 = b"\x1bOP"
-KEY_F2 = b"\x1bOQ"
-KEY_F3 = b"\x1bOR"
-KEY_F4 = b"\x1bOS"
-KEY_F5 = b"\x1b[15~"
-KEY_F6 = b"\x1b[17~"
-KEY_F7 = b"\x1b[18~"
-KEY_F8 = b"\x1b[19~"
-KEY_F9 = b"\x1b[20~"
-KEY_F10 = b"\x1b[21~"
-KEY_F11 = b"\x1b[23~"
-KEY_F12 = b"\x1b[24~"
-
 
 @dataclass(frozen=True)
 class _SeededFile:

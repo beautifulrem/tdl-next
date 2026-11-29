@@ -427,10 +427,6 @@ class VirtualScreen:
     def contains(self, needle: str) -> bool:
         return needle in self.text()
 
-    @property
-    def max_line_display_width(self) -> int:
-        return max((str_display_width(line) for line in self.lines()), default=0)
-
 
 class PtySession:
     """Real POSIX PTY session spawner with resize, ANSI screen buffer, and termios checks."""
