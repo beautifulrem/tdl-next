@@ -11,7 +11,7 @@ use tokio::sync::{Mutex, RwLock};
 
 use super::dh_rsa::{RsaPublicKeyEntry, generate_auth_key_with_rsa};
 use super::verify::{
-    HashCoverage, classify_hash_coverage, decrypt_cdn_chunk_in_place, merge_unique_hashes,
+    HashCoverage, classify_hash_coverage, decrypt_cdn_chunk_in_place, merge_authoritative_hashes,
     plan_cdn_fetch_subchunks, verify_cdn_hashes,
 };
 use crate::chunk::validate_download_chunk;
@@ -28,31 +28,22 @@ const MAX_CACHED_CDN_TOKENS: usize = 64;
 
 #[derive(Default)]
 struct CdnHashCache {
-    entries: HashMap<[u8; 32], Vec<FileHashEntry>>,
+    entries: HashMap<[u8; 32], Arc<Vec<FileHashEntry>>>,
     order: VecDeque<[u8; 32]>,
 }
 
 impl CdnHashCache {
-    fn seed_and_load(&mut self, key: [u8; 32], seed: &[FileHashEntry]) -> Vec<FileHashEntry> {
-        if !self.entries.contains_key(&key) {
-            while self.entries.len() >= MAX_CACHED_CDN_TOKENS {
-                if let Some(evicted) = self.order.pop_front() {
-                    self.entries.remove(&evicted);
-                } else {
-                    break;
-                }
-            }
-            self.order.push_back(key);
+    fn touch_existing(&mut self, key: &[u8; 32]) {
+        if let Some(pos) = self.order.iter().position(|k| k == key) {
+            self.order.remove(pos);
+            self.order.push_back(*key);
         }
-        let stored = self.entries.entry(key).or_default();
-        if !seed.is_empty() {
-            merge_unique_hashes(stored, seed.to_vec());
-        }
-        stored.clone()
     }
 
-    fn merge_fetched(&mut self, key: [u8; 32], incoming: Vec<FileHashEntry>) -> Vec<FileHashEntry> {
-        if !self.entries.contains_key(&key) {
+    fn ensure_slot(&mut self, key: [u8; 32]) {
+        if self.entries.contains_key(&key) {
+            self.touch_existing(&key);
+        } else {
             while self.entries.len() >= MAX_CACHED_CDN_TOKENS {
                 if let Some(evicted) = self.order.pop_front() {
                     self.entries.remove(&evicted);
@@ -62,9 +53,37 @@ impl CdnHashCache {
             }
             self.order.push_back(key);
         }
-        let stored = self.entries.entry(key).or_default();
-        merge_unique_hashes(stored, incoming);
-        stored.clone()
+    }
+
+    fn seed_and_load(&mut self, key: [u8; 32], seed: &[FileHashEntry]) -> Arc<Vec<FileHashEntry>> {
+        if let Some(existing) = self.entries.get(&key).cloned() {
+            self.touch_existing(&key);
+            return existing;
+        }
+        self.ensure_slot(key);
+        let mut initial = Vec::with_capacity(seed.len());
+        if !seed.is_empty() {
+            merge_authoritative_hashes(&mut initial, seed.iter().cloned());
+        }
+        let arc = Arc::new(initial);
+        self.entries.insert(key, Arc::clone(&arc));
+        arc
+    }
+
+    fn merge_fetched(
+        &mut self,
+        key: [u8; 32],
+        incoming: Vec<FileHashEntry>,
+    ) -> Arc<Vec<FileHashEntry>> {
+        self.ensure_slot(key);
+        let entry = self
+            .entries
+            .entry(key)
+            .or_insert_with(|| Arc::new(Vec::new()));
+        if !incoming.is_empty() {
+            merge_authoritative_hashes(Arc::make_mut(entry), incoming);
+        }
+        Arc::clone(entry)
     }
 }
 
@@ -656,7 +675,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn cdn_hash_cache_reuses_fetched_ranges_and_bounds_entries() {
+    fn cdn_hash_cache_reuses_arc_promotes_lru_and_replaces_overlapping_hashes() {
         let mut cache = CdnHashCache::default();
         let token_key = [0x42u8; 32];
         let seed = vec![FileHashEntry {
@@ -667,6 +686,12 @@ mod tests {
         let loaded = cache.seed_and_load(token_key, &seed);
         assert_eq!(loaded.len(), 1);
 
+        let loaded_again = cache.seed_and_load(token_key, &seed);
+        assert!(
+            Arc::ptr_eq(&loaded, &loaded_again),
+            "hit must be O(1) Arc clone"
+        );
+
         let fetched = vec![FileHashEntry {
             offset: 131_072,
             limit: 131_072,
@@ -675,16 +700,46 @@ mod tests {
         let merged = cache.merge_fetched(token_key, fetched);
         assert_eq!(merged.len(), 2);
 
-        let reloaded = cache.seed_and_load(token_key, &seed);
-        assert_eq!(reloaded.len(), 2);
+        // ReuploadCdnFile returning a refreshed hash for offset 0 must replace the stale hash.
+        let new_block0 = vec![0x7au8; 131_072];
+        let new_hash0: [u8; 32] = Sha256::digest(&new_block0).into();
+        let reuploaded = cache.merge_fetched(
+            token_key,
+            vec![FileHashEntry {
+                offset: 0,
+                limit: 131_072,
+                hash: new_hash0,
+            }],
+        );
+        assert_eq!(reuploaded.len(), 2);
+        assert_eq!(reuploaded[0].hash, new_hash0);
+        assert!(verify_cdn_hashes(0, &new_block0, &reuploaded).is_ok());
 
-        for idx in 0..MAX_CACHED_CDN_TOKENS {
+        // Insert MAX_CACHED_CDN_TOKENS - 1 other keys, touch `token_key` (promoting it to MRU),
+        // then insert one more key: the oldest untouched key (`idx == 0`) must be evicted while
+        // `token_key` remains cached.
+        let mut first_other = [0u8; 32];
+        for idx in 0..(MAX_CACHED_CDN_TOKENS - 1) {
             let mut k = [0u8; 32];
             k[0] = (idx as u8).wrapping_add(1);
             k[1] = 0x99;
+            if idx == 0 {
+                first_other = k;
+            }
             let _ = cache.seed_and_load(k, &seed);
         }
+        let _ = cache.seed_and_load(token_key, &seed);
+        let overflow_key = [0xfe; 32];
+        let _ = cache.seed_and_load(overflow_key, &seed);
+
         assert_eq!(cache.entries.len(), MAX_CACHED_CDN_TOKENS);
-        assert!(!cache.entries.contains_key(&token_key));
+        assert!(
+            cache.entries.contains_key(&token_key),
+            "LRU promotion must retain active token_key"
+        );
+        assert!(
+            !cache.entries.contains_key(&first_other),
+            "LRU eviction must drop least-recently-used key"
+        );
     }
 }

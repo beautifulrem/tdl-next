@@ -182,15 +182,29 @@ pub(super) fn classify_hash_coverage(
     }
 }
 
-pub(super) fn merge_unique_hashes(hashes: &mut Vec<FileHashEntry>, incoming: Vec<FileHashEntry>) {
+/// Merges `incoming` CDN `FileHashEntry` ranges into `hashes`, replacing any existing
+/// entry whose byte interval `[offset, offset + limit)` overlaps an incoming authoritative
+/// entry, and keeps `hashes` sorted by `(offset, limit)`.
+pub(super) fn merge_authoritative_hashes(
+    hashes: &mut Vec<FileHashEntry>,
+    incoming: impl IntoIterator<Item = FileHashEntry>,
+) {
     for entry in incoming {
-        if !hashes
-            .iter()
-            .any(|h| h.offset == entry.offset && h.limit == entry.limit && h.hash == entry.hash)
-        {
-            hashes.push(entry);
+        if entry.limit <= 0 {
+            continue;
         }
+        let inc_start = entry.offset;
+        let inc_end = entry.offset.saturating_add(entry.limit as u64);
+        hashes.retain(|h| {
+            if h.limit <= 0 {
+                return false;
+            }
+            let h_end = h.offset.saturating_add(h.limit as u64);
+            h_end <= inc_start || h.offset >= inc_end
+        });
+        hashes.push(entry);
     }
+    hashes.sort_by_key(|h| (h.offset, h.limit));
 }
 
 /// Splits `[fetch_start, fetch_end)` into `upload.getCdnFile` requests that strictly
