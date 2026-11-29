@@ -1,7 +1,7 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::Path;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
+use std::sync::{Arc, Mutex as StdMutex};
 
 use tdl_core::{Namespace, TransferId, TransferState, TransferTask};
 use tdl_protocol::{CodeToken, MediaPool, MtprotoBackend, TakeoutConfig, TakeoutSessionId};
@@ -45,6 +45,40 @@ struct TaskControl {
     force_cancel_terminal: AtomicBool,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub(crate) enum DestCollisionKey {
+    #[cfg(any(target_os = "macos", windows))]
+    Folded(String),
+    #[cfg(not(any(target_os = "macos", windows)))]
+    Exact(std::path::PathBuf),
+}
+
+pub(crate) fn dest_collision_key(path: &Path) -> DestCollisionKey {
+    #[cfg(any(target_os = "macos", windows))]
+    {
+        DestCollisionKey::Folded(path.to_string_lossy().to_lowercase())
+    }
+    #[cfg(not(any(target_os = "macos", windows)))]
+    {
+        DestCollisionKey::Exact(path.to_path_buf())
+    }
+}
+
+struct ActiveDestGuard {
+    inner: Arc<EngineInner>,
+    key: DestCollisionKey,
+}
+
+impl Drop for ActiveDestGuard {
+    fn drop(&mut self) {
+        self.inner
+            .active_destinations
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&self.key);
+    }
+}
+
 pub(crate) struct EngineInner {
     pub(crate) config: EngineConfig,
     pub(crate) storage: StorageHandle,
@@ -55,6 +89,7 @@ pub(crate) struct EngineInner {
     pub(crate) bus: EngineEventBus,
     pub(crate) root_cancel: CancelToken,
     active_tasks: RwLock<HashMap<TransferId, Arc<TaskControl>>>,
+    active_destinations: StdMutex<HashSet<DestCollisionKey>>,
     takeout_manager: Mutex<Option<(TakeoutConfig, Arc<TakeoutManager>)>>,
     ntp_offset_ms: AtomicI64,
     ntp_synced: AtomicBool,
@@ -108,6 +143,7 @@ impl EngineHandle {
                 bus,
                 root_cancel: CancelToken::new(),
                 active_tasks: RwLock::new(HashMap::new()),
+                active_destinations: StdMutex::new(HashSet::new()),
                 takeout_manager: Mutex::new(None),
                 ntp_offset_ms: AtomicI64::new(0),
                 ntp_synced: AtomicBool::new(false),
@@ -360,6 +396,26 @@ impl EngineHandle {
         }
     }
 
+    fn acquire_active_dest_guard(&self, dest: &Path) -> Result<ActiveDestGuard, EngineError> {
+        let key = dest_collision_key(dest);
+        let inserted = self
+            .inner
+            .active_destinations
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(key.clone());
+        if !inserted {
+            return Err(EngineError::InvalidInput(format!(
+                "destination '{}' already has an active download in progress",
+                dest.display()
+            )));
+        }
+        Ok(ActiveDestGuard {
+            inner: Arc::clone(&self.inner),
+            key,
+        })
+    }
+
     /// Executes a kernel download with cooperative cancellation and persistent `.part` / bitmap tracking.
     pub async fn run_download(
         &self,
@@ -368,6 +424,14 @@ impl EngineHandle {
     ) -> Result<KernelDownloadResult, EngineError> {
         let task_id = req.task_id.unwrap_or_default();
         req.task_id = Some(task_id);
+
+        let resolved_paths = crate::disk::resolve_download_paths(
+            &req.base_dir,
+            &req.relative_path,
+            task_id,
+            req.create_base_dir,
+        )?;
+        let _dest_guard = self.acquire_active_dest_guard(resolved_paths.final_path.as_path())?;
 
         let task_cancel = self.inner.root_cancel.child_token();
         let ctrl = Arc::new(TaskControl {

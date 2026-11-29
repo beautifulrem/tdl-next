@@ -14,7 +14,7 @@ use tdl_protocol::{MessageSummary, PeerIdKind, PeerRefData};
 use tokio::task::JoinSet;
 
 use crate::cancel::CancelToken;
-use crate::engine::EngineHandle;
+use crate::engine::{DestCollisionKey, EngineHandle, dest_collision_key};
 use crate::error::EngineError;
 use crate::events::{EngineEvent, NoticeLevel};
 use crate::scheduler::{KernelDownloadRequest, KernelDownloadResult};
@@ -350,7 +350,7 @@ async fn execute_download_plan(
     };
 
     let mut first_err: Option<EngineError> = None;
-    let mut seen_dest_paths: HashSet<PathBuf> = HashSet::new();
+    let mut seen_dest_paths: HashSet<DestCollisionKey> = HashSet::new();
 
     for cand in candidates {
         let (task_id, restart) = if opts.restart {
@@ -382,7 +382,7 @@ async fn execute_download_plan(
             (cand.det_id, false)
         };
 
-        if !seen_dest_paths.insert(cand.final_safe.as_path().to_path_buf()) {
+        if !seen_dest_paths.insert(dest_collision_key(cand.final_safe.as_path())) {
             let err = EngineError::InvalidInput(format!(
                 "duplicate destination '{}' in download batch; include '{{{{ .MessageID }}}}' in template",
                 cand.final_safe.as_path().display()
