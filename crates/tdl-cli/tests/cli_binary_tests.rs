@@ -1,0 +1,300 @@
+#![forbid(unsafe_code)]
+
+use std::process::Command;
+
+use clap::CommandFactory;
+
+use tdl_cli::cli::Cli;
+use tdl_cli::parse_cli_from;
+
+#[test]
+fn binary_honors_boolish_envs_jsonl_single_line_and_api_id_validation() {
+    let tdl_bin = env!("CARGO_BIN_EXE_tdln");
+    let tmp = tempfile::tempdir().expect("tempdir");
+
+    for (key, val) in [
+        ("TDLN_DEBUG", "1"),
+        ("TDLN_DEBUG", "0"),
+        ("TDLN_DISABLE_PROGRESS_PS", "1"),
+        ("TDLN_DISABLE_PROGRESS_PS", "0"),
+    ] {
+        let out = Command::new(tdl_bin)
+            .arg("version")
+            .env("HOME", tmp.path())
+            .env("TDLN_DISABLE_KEYRING", "1")
+            .env_remove("TDLN_DEBUG")
+            .env_remove("TDLN_DISABLE_PROGRESS_PS")
+            .env(key, val)
+            .output()
+            .expect("run tdl version with boolish env");
+        assert!(
+            out.status.success(),
+            "{key}={val} failed: status={} stderr={}",
+            out.status,
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+
+    for key in ["TDLN_DEBUG", "TDLN_DISABLE_PROGRESS_PS"] {
+        let bad = Command::new(tdl_bin)
+            .arg("version")
+            .env("HOME", tmp.path())
+            .env_remove("TDLN_DEBUG")
+            .env_remove("TDLN_DISABLE_PROGRESS_PS")
+            .env(key, "not_a_bool")
+            .output()
+            .expect("run tdl version with invalid boolish env");
+        assert_eq!(bad.status.code(), Some(2), "invalid {key} should exit 2");
+    }
+
+    // doctor --jsonl, version --jsonl, and ext ls --jsonl must emit single-line JSONL
+    for args in [
+        vec!["doctor", "--jsonl"],
+        vec!["version", "--jsonl"],
+        vec!["ext", "ls", "--jsonl"],
+    ] {
+        let out = Command::new(tdl_bin)
+            .args(&args)
+            .env("HOME", tmp.path())
+            .env("TDLN_DATA_DIR", tmp.path())
+            .env("TDLN_DISABLE_KEYRING", "1")
+            .output()
+            .expect("run jsonl command");
+        assert!(
+            out.status.success(),
+            "args={args:?} failed: stderr={}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let stdout_str = String::from_utf8(out.stdout).expect("utf8 stdout");
+        let lines: Vec<&str> = stdout_str.lines().collect();
+        assert_eq!(
+            lines.len(),
+            1,
+            "expected single-line JSONL for {args:?}, got {} lines: {stdout_str:?}",
+            lines.len()
+        );
+        let parsed: serde_json::Value =
+            serde_json::from_str(lines[0]).expect("valid JSON on JSONL line");
+        assert!(parsed.is_object(), "expected JSON object in {parsed}");
+    }
+
+    // Partial / malformed TDLN_API_ID / TDLN_API_HASH must exit 2
+    for envs in [
+        vec![("TDLN_API_ID", "not_an_int")],
+        vec![("TDLN_API_ID", "12345")],
+        vec![("TDLN_API_HASH", "custom_hash_only")],
+    ] {
+        let mut cmd = Command::new(tdl_bin);
+        cmd.args(["doctor", "--json"])
+            .env("HOME", tmp.path())
+            .env("TDLN_DATA_DIR", tmp.path())
+            .env("TDLN_DISABLE_KEYRING", "1")
+            .env_remove("TDLN_API_ID")
+            .env_remove("TDLN_API_HASH");
+        for (k, v) in &envs {
+            cmd.env(k, v);
+        }
+        let out = cmd.output().expect("run doctor with invalid API env");
+        assert_eq!(
+            out.status.code(),
+            Some(2),
+            "expected exit 2 for {envs:?}, got {:?}",
+            out.status.code()
+        );
+        assert!(out.stdout.is_empty(), "expected empty stdout on exit 2");
+        assert!(!out.stderr.is_empty(), "expected diagnostic on stderr");
+    }
+}
+
+#[test]
+fn negative_topic_and_reply_flags_fail_with_usage_exit_code_2() {
+    let bad_cases: [&[&str]; 6] = [
+        &["tdln", "up", "-p", "a.txt", "-c", "testchat", "--topic=-1"],
+        &[
+            "tdln", "up", "-p", "a.txt", "-c", "testchat", "--topic", "-1",
+        ],
+        &[
+            "tdln",
+            "forward",
+            "--from",
+            "https://t.me/testchat/1",
+            "--to",
+            "testchat",
+            "--topic=-1",
+        ],
+        &[
+            "tdln",
+            "forward",
+            "--from",
+            "https://t.me/testchat/1",
+            "--to",
+            "testchat",
+            "--topic",
+            "-1",
+        ],
+        &[
+            "tdln",
+            "chat",
+            "export",
+            "-c",
+            "testchat",
+            "--topic=-1",
+            "-o",
+            "out.json",
+        ],
+        &[
+            "tdln",
+            "chat",
+            "export",
+            "-c",
+            "testchat",
+            "--reply=-1",
+            "-o",
+            "out.json",
+        ],
+    ];
+    for args in bad_cases {
+        assert!(
+            parse_cli_from(args.iter().copied()).is_err(),
+            "expected parse error for {args:?}"
+        );
+    }
+
+    // Binary invocation must exit with code 2 (Usage), never proceed to auth/engine (code 3).
+    let tdl_bin = env!("CARGO_BIN_EXE_tdln");
+    let tmp = tempfile::tempdir().expect("tempdir");
+    for cli_args in [
+        vec!["up", "-p", "a.txt", "-c", "testchat", "--topic=-1"],
+        vec![
+            "forward",
+            "--from",
+            "https://t.me/testchat/1",
+            "--to",
+            "testchat",
+            "--topic=-1",
+        ],
+        vec![
+            "chat",
+            "export",
+            "-c",
+            "testchat",
+            "--topic=-1",
+            "-o",
+            "out.json",
+        ],
+        vec![
+            "chat",
+            "export",
+            "-c",
+            "testchat",
+            "--reply=-1",
+            "-o",
+            "out.json",
+        ],
+    ] {
+        let out = Command::new(tdl_bin)
+            .args(&cli_args)
+            .env("HOME", tmp.path())
+            .env("TDLN_DATA_DIR", tmp.path())
+            .env("TDLN_DISABLE_KEYRING", "1")
+            .output()
+            .expect("run tdl with negative topic");
+        assert_eq!(
+            out.status.code(),
+            Some(2),
+            "expected exit code 2 for {cli_args:?}, got {:?} (stderr={})",
+            out.status.code(),
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+
+    // --topic=0 remains accepted on CLI for Go-compat omission (still requires --chat on `up`).
+    assert!(parse_cli_from(["tdln", "up", "-p", "a.txt", "-c", "testchat", "--topic=0"]).is_ok());
+    assert!(
+        parse_cli_from([
+            "tdln",
+            "forward",
+            "--from",
+            "https://t.me/testchat/1",
+            "--to",
+            "testchat",
+            "--topic=0",
+        ])
+        .is_ok()
+    );
+    assert!(parse_cli_from(["tdln", "chat", "export", "-c", "testchat", "--topic=0"]).is_ok());
+}
+
+#[test]
+fn extension_subcommands_honor_json_and_jsonl_output_contracts() {
+    let tdl_bin = env!("CARGO_BIN_EXE_tdln");
+    let tmp = tempfile::tempdir().expect("tempdir");
+
+    for (args, expected_code, expected_action) in [
+        (
+            vec!["ext", "install", "--dry-run", "owner/repo", "--json"],
+            0,
+            "install",
+        ),
+        (vec!["ext", "install", "owner/repo", "--json"], 1, "install"),
+        (vec!["ext", "upgrade", "--dry-run", "--jsonl"], 0, "upgrade"),
+        (
+            vec!["ext", "remove", "--dry-run", "foo", "--jsonl"],
+            0,
+            "remove",
+        ),
+    ] {
+        let out = Command::new(tdl_bin)
+            .args(&args)
+            .env("HOME", tmp.path())
+            .env("TDLN_DATA_DIR", tmp.path())
+            .env("TDLN_DISABLE_KEYRING", "1")
+            .output()
+            .expect("run ext json");
+        assert_eq!(
+            out.status.code(),
+            Some(expected_code),
+            "unexpected exit for {args:?}: stderr={}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let parsed: serde_json::Value =
+            serde_json::from_slice(&out.stdout).expect("valid JSON stdout for ext command");
+        assert_eq!(parsed["action"], expected_action);
+        assert_eq!(parsed["deprecated"], true);
+    }
+}
+
+#[test]
+fn pool_help_and_update_skip_user_data_dir_sqlite_init() {
+    let mut cmd = Cli::command();
+    let mut help_buf = Vec::new();
+    cmd.write_long_help(&mut help_buf).expect("render help");
+    let help_str = String::from_utf8(help_buf).expect("utf8 help");
+    assert!(
+        help_str.contains("(1..=64)") && !help_str.contains("0 = unlimited"),
+        "expected updated --pool help range in: {help_str}"
+    );
+
+    let tdl_bin = env!("CARGO_BIN_EXE_tdln");
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let untouched_data_dir = tmp.path().join("untouched_state");
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind ephemeral");
+    let closed_port = listener.local_addr().expect("addr").port();
+    drop(listener);
+
+    let _out = Command::new(tdl_bin)
+        .args(["update", "--dry-run"])
+        .env("HOME", tmp.path())
+        .env("TDLN_DATA_DIR", &untouched_data_dir)
+        .env("TDLN_DISABLE_KEYRING", "1")
+        .env(
+            "TDLN_UPDATE_BASE_URL",
+            format!("http://127.0.0.1:{closed_port}"),
+        )
+        .output()
+        .expect("run update --dry-run");
+    assert!(
+        !untouched_data_dir.exists(),
+        "tdl update should not initialize user data_dir SQLite DB"
+    );
+}
