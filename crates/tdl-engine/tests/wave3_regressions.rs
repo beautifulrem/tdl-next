@@ -1,3 +1,4 @@
+#[cfg(any(target_os = "macos", windows))]
 mod common;
 
 use std::path::PathBuf;
@@ -6,19 +7,18 @@ use std::sync::atomic::AtomicUsize;
 use std::time::Duration;
 
 use async_trait::async_trait;
-use common::setup_engine;
 use sha2::{Digest as _, Sha256};
 use tdl_core::{
     AppConfig, MediaDescriptor, Namespace, OriginRef, PeerIdKind, PeerRefData, TransferKind,
     TransferState,
 };
-use tdl_engine::{DownloadOptions, EngineConfig, EngineError, EngineHandle, KernelDownloadRequest};
+use tdl_engine::{EngineConfig, EngineError, EngineHandle, KernelDownloadRequest};
 use tdl_protocol::{
     BackendConfig, CdnRedirectInfo, DownloadChunk, FileLocation, GrammersBackend, LaneLease,
     MediaLanePurpose, MediaPool, MediaPoolMetrics, MtprotoBackend, ProtocolError, TakeoutSessionId,
 };
 use tdl_storage::{SecretBackendMode, SecretStore, StorageHandle, StorageOptions};
-use tdl_testkit::{MockChannelSpec, MockMessageSpec, MockTelegramCluster};
+use tdl_testkit::MockTelegramCluster;
 use tempfile::tempdir;
 use tokio::sync::Barrier;
 
@@ -383,6 +383,10 @@ async fn concurrent_active_destination_guard_and_case_folded_batch_collision() {
 
     #[cfg(any(target_os = "macos", windows))]
     {
+        use common::setup_engine;
+        use tdl_engine::DownloadOptions;
+        use tdl_testkit::{MockChannelSpec, MockMessageSpec};
+
         cluster
             .seed_channel(MockChannelSpec {
                 id: 2001,
