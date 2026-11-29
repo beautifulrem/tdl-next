@@ -42,7 +42,7 @@ Global flags may appear before or after the subcommand name.
 | `--jsonl` | | off | Emit compact JSON Lines on `stdout` (conflicts with `--json`). |
 | `--no-color` | `NO_COLOR` | off | Disable ANSI color (also disabled when `NO_COLOR` is non-empty or `TERM=dumb`). |
 
-Default `--template`:
+An empty `--template` falls back to the default. Default `--template`:
 
 ```text
 {{ .DialogID }}_{{ .MessageID }}_{{ filenamify .FileName }}
