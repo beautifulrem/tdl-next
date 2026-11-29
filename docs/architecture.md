@@ -44,7 +44,7 @@ Design rationale and framing measurements live in [ADR 0001](adr/0001-protocol-b
 
 - **Isolated media pool (`lanes.rs`, `grammers_backend/media_pool.rs`):** Control RPCs run on the main `SenderPool`, while file chunks lease dedicated TCP connections (`LaneLease`) from `MediaLanePool` (`1..=64` lanes per DC via `--pool`, default `8`). Each lane uses its own MTProto `session_id` over CRC32-checked `transport::Full` framing and pins `media_only` endpoints when available, running a `PQInnerDataDc` (`dc = -|dc_id|`) handshake and `exportAuthorization` / `importAuthorization` on foreign DCs.
 - **512 KiB chunk discipline (`chunk.rs`):** `upload.getFile` enforces `4096`-byte alignment, single `1 MiB` boundary containment, and `MAX_DOWNLOAD_CHUNK_SIZE = 524_288` (512 KiB). Uploads switch from `upload.saveFilePart` to `upload.saveBigFilePart` above 10 MiB.
-- **CDN, proxies, and resilience (`cdn/`, `proxy.rs`, `fileref.rs`, `takeout.rs`, `ntp.rs`):** `cdn/` verifies RSA fingerprints from `help.getCdnConfig`, decrypts AES-256-CTR in place, caches and verifies SHA-256 `FileHash` blocks via authorized primary-DC lanes, and falls back to `upload.getFile` on mismatch. `proxy.rs` bridges `socks5://`, `socks5h://`, `http://`, and `https://` (`rustls`-verified) through an authenticated `127.0.0.1:0` SOCKS5 listener.
+- **CDN, proxies, and resilience (`cdn/`, `proxy/`, `fileref.rs`, `takeout.rs`, `ntp.rs`):** `cdn/` verifies RSA fingerprints from `help.getCdnConfig`, decrypts AES-256-CTR in place, caches and verifies SHA-256 `FileHash` blocks via authorized primary-DC lanes, and falls back to `upload.getFile` on mismatch. `proxy/` bridges `socks5://`, `socks5h://`, `http://`, and `https://` (`rustls`-verified) through an authenticated `127.0.0.1:0` SOCKS5 listener.
 
 ## Domain & storage (`tdl-core`, `tdl-storage`)
 
@@ -55,7 +55,7 @@ Design rationale and framing measurements live in [ADR 0001](adr/0001-protocol-b
 
 - **Adaptive scheduling (`scheduler/`, `adaptive.rs`, `rate_limit.rs`):** Enforces `--limit`, `--threads`, `--pool`, and Telegram `appConfig` caps simultaneously. An AIMD controller adjusts per-DC concurrency using EWMA RTT tracking, `CooldownRegistry` tracks per-DC/peer `FLOOD_WAIT` windows, and `plan_gap_chunks` fetches only missing byte ranges on resume.
 - **Bounded disk I/O (`disk.rs`, `transfer_lock.rs`):** Coordinates single-instance transfer locks (`tdln.transfer.lock`), writes chunks positionally (`pwrite` on Unix, `seek_read` on Windows) into `<filename>.part` (or `.tdln.<uuid>.part` for near-255-byte names), prevents duplicate target path collisions across batch runs, `fsync`s, re-verifies `SafePath`, and atomically renames into place.
-- **Event bus & UIs (`events.rs`):** Broadcasts coalesced `EngineEvent` updates to `tdl-cli` inline progress and `tdl-tui` (`state/`, `worker.rs`), while `tdl-serve` (`server.rs`, `stream.rs`, `cache.rs`) streams allowlisted media with per-block singleflight coalescing.
+- **Event bus & UIs (`events.rs`):** Broadcasts coalesced `EngineEvent` updates to `tdl-cli` inline progress and `tdl-tui` (`state/`, `worker/`), while `tdl-serve` (`server.rs`, `stream.rs`, `cache.rs`) streams allowlisted media with per-block singleflight coalescing.
 
 ## See also
 

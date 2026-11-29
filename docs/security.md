@@ -44,7 +44,7 @@ Code: `crates/tdl-serve/` (`server.rs`, `stream.rs`, `idle_io.rs`, `auth.rs`, `r
 
 ## Network, proxy, and CDN verification
 
-Code: `crates/tdl-protocol/src/proxy.rs`, `crates/tdl-protocol/src/cdn/`, `crates/tdl-protocol/src/ntp.rs`.
+Code: `crates/tdl-protocol/src/proxy/`, `crates/tdl-protocol/src/cdn/`, `crates/tdl-protocol/src/ntp.rs`.
 
 - **Proxies:** `https://` `CONNECT` proxies verify certificates and SANs via `tokio-rustls` (`ring` + `rustls-native-certs`, plus optional `TDLN_PROXY_CA` / `TDLN_PROXY_CA_PEM`), failing closed if the root store is empty or `tls_verify = false`. `LoopbackSocksBridge` requires random 128-bit credentials per instance and aborts active tunnel tasks on drop.
 - **Telegram CDN:** Treats CDN edges as untrusted — verifies RSA key fingerprints against `help.getCdnConfig`, sends zero user RPCs to CDN DCs, decrypts AES-256-CTR, and checks every block against origin-DC SHA-256 `FileHash` digests before returning plaintext (falling back to `upload.getFile` on mismatch).

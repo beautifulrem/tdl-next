@@ -195,7 +195,7 @@ if ! mkdir -p "$LOCATION" 2>/dev/null || [ ! -w "$LOCATION" ]; then
     exit 1
 fi
 
-# Map OS matching crates/tdl-engine/src/services/update.rs
+# Map OS matching crates/tdl-engine/src/services/update/
 RAW_OS=$(uname -s)
 case "$RAW_OS" in
     Linux)
@@ -210,7 +210,7 @@ case "$RAW_OS" in
         ;;
 esac
 
-# Map architecture matching crates/tdl-engine/src/services/update.rs
+# Map architecture matching crates/tdl-engine/src/services/update/
 RAW_ARCH=$(uname -m)
 case "$RAW_ARCH" in
     x86_64|amd64)
