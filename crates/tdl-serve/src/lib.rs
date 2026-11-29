@@ -27,4 +27,4 @@ pub use headers::{
     sanitize_disposition_filename,
 };
 pub use range::{ByteRange, RangeOutcome, parse_range_header};
-pub use server::{ServeHandle, ServeServer, parse_media_route, start_serve, start_serve_session};
+pub use server::{ServeHandle, parse_media_route, start_serve, start_serve_session};

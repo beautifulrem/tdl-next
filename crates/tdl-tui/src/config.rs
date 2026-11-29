@@ -43,19 +43,6 @@ impl TuiView {
         self.index() + 1
     }
 
-    /// Looks up a view by 0-based index (`0..6`).
-    pub const fn from_index(idx: usize) -> Option<Self> {
-        match idx {
-            0 => Some(Self::Transfers),
-            1 => Some(Self::Queue),
-            2 => Some(Self::History),
-            3 => Some(Self::Chats),
-            4 => Some(Self::Network),
-            5 => Some(Self::Accounts),
-            _ => None,
-        }
-    }
-
     /// Canonical English view title matching E2E header assertions.
     pub const fn title(self) -> &'static str {
         match self {

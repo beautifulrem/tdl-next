@@ -106,9 +106,3 @@ pub fn write_stderr_line(line: &str) -> Result<(), CliError> {
         Err(e) => Err(CliError::Io(e)),
     }
 }
-
-pub fn write_stderr_raw(bytes: &[u8]) {
-    let mut err = io::stderr().lock();
-    let _ = err.write_all(bytes);
-    let _ = err.flush();
-}

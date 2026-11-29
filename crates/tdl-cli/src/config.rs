@@ -15,7 +15,7 @@ use tdl_storage::{
 use crate::cli::GlobalArgs;
 use crate::exit_code::CliError;
 
-/// Controls whether `bootstrap_engine` allows unauthenticated namespaces.
+/// Controls whether `bootstrap_engine_with_reconcile` allows unauthenticated namespaces.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BootstrapMode {
     /// Opens SQLite + SecretStore + lazy GrammersBackend without requiring an existing session.
@@ -306,16 +306,6 @@ pub async fn bootstrap_engine_with_reconcile_cancellable(
     });
 
     Ok(boot)
-}
-
-/// Opens `StorageHandle`, `SecretStore`, performs startup reconciliation,
-/// rehydrates any stored session for `app.namespace`, and opens `EngineHandle`.
-pub async fn bootstrap_engine(
-    app: AppConfig,
-    mode: BootstrapMode,
-    skip_ntp_sync: bool,
-) -> Result<BootstrappedEngine, CliError> {
-    bootstrap_engine_with_reconcile(app, mode, skip_ntp_sync, true).await
 }
 
 /// Opens `StorageHandle`, `SecretStore`, performs optional startup reconciliation,

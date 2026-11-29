@@ -68,11 +68,6 @@ pub fn spawn_cancel_watcher(cancel: CancelToken, sig_num: Arc<AtomicI32>) -> Arc
     sig_num
 }
 
-/// Spawns OS signal listeners with a newly allocated [`AtomicI32`].
-pub fn spawn_signal_cancel_listener(cancel: CancelToken) -> Arc<AtomicI32> {
-    spawn_cancel_watcher(cancel, Arc::new(AtomicI32::new(0)))
-}
-
 pub fn interrupted_signal(sig_num: &AtomicI32) -> Option<i32> {
     let v = sig_num.load(Ordering::Acquire);
     (v != 0).then_some(v)

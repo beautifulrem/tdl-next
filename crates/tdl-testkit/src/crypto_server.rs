@@ -1,4 +1,4 @@
-use std::io::{Read, Write};
+use std::io::Read;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use base64::Engine as _;
@@ -504,17 +504,6 @@ pub fn encode_rpc_error(req_msg_id: i64, error_code: i32, error_message: &str) -
     })
     .to_bytes();
     encode_rpc_result(req_msg_id, &err)
-}
-
-/// Wraps a gzipped response body inside `gzip_packed#3072cfa1`.
-pub fn gzip_pack(raw: &[u8]) -> Vec<u8> {
-    let mut encoder = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
-    let _ = encoder.write_all(raw);
-    let compressed = encoder.finish().unwrap_or_default();
-    let mut out = Vec::with_capacity(8 + compressed.len());
-    out.extend_from_slice(&GZIP_PACKED_CONSTRUCTOR_ID.to_le_bytes());
-    compressed.serialize(&mut |b| out.extend_from_slice(b));
-    out
 }
 
 /// Unpacks an unencrypted MTProto plain packet: `[auth_key_id=0 (8B), msg_id (8B), len (4B), body]`.

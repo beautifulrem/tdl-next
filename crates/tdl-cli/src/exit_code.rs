@@ -30,10 +30,6 @@ impl CliExit {
         self as u8
     }
 
-    pub const fn as_i32(self) -> i32 {
-        self as u8 as i32
-    }
-
     pub fn into_exit_code(self) -> ExitCode {
         ExitCode::from(self.as_u8())
     }

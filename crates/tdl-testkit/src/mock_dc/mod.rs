@@ -15,7 +15,7 @@ use grammers_crypto::AuthKey;
 use grammers_tl_types::{self as tl, Identifiable};
 use tokio::net::TcpListener;
 
-use tdl_protocol::{FileLocation, MediaSummary, OriginRef, PeerRefData, TdlSession};
+use tdl_protocol::{FileLocation, TdlSession};
 
 pub use faults::{FaultRule, FaultScript, GenericFaultAction, GenericFaultRule};
 pub use state::{MockAuditEntry, MockRequestRecord, TcpMetricsSnapshot};
@@ -590,22 +590,5 @@ impl MockTelegramCluster {
             out.push(((i.wrapping_mul(37) ^ (i >> 8) ^ (seed as usize)) & 0xff) as u8);
         }
         out
-    }
-
-    pub fn media_summary_for(
-        peer: PeerRefData,
-        message_id: i32,
-        location: FileLocation,
-        size: u64,
-    ) -> MediaSummary {
-        MediaSummary {
-            file_name: Some(format!("file_{message_id}.bin")),
-            mime_type: Some("application/octet-stream".to_string()),
-            size: Some(size),
-            location,
-            origin: OriginRef::Message { peer, message_id },
-            video_meta: None,
-            audio_meta: None,
-        }
     }
 }

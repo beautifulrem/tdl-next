@@ -56,16 +56,6 @@ pub async fn run_tui(
     run_tui_inner(engine, None, None, storage, config, cancel).await
 }
 
-/// Convenience wrapper for [`run_tui`] deriving `storage` from `engine.storage().clone()`.
-pub async fn run_tui_with_engine(
-    engine: Arc<EngineHandle>,
-    config: TuiConfig,
-    cancel: CancelToken,
-) -> Result<TuiExit, TuiError> {
-    let storage = engine.storage().clone();
-    run_tui_inner(engine, None, None, storage, config, cancel).await
-}
-
 /// Launches the fullscreen TUI while transferring lifecycle ownership of `initial_backend`
 /// and preserving `ntp_server` across runtime namespace switches.
 pub async fn run_tui_with_backend(

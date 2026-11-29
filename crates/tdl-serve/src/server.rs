@@ -106,31 +106,6 @@ impl ServeHandle {
     }
 }
 
-/// Entrypoint builder for the authenticated HTTP byte-range server.
-#[derive(Debug, Clone, Copy, Default)]
-pub struct ServeServer;
-
-impl ServeServer {
-    /// Binds the TCP listener, starts serving `allowlist`, and returns a [`ServeHandle`].
-    pub async fn start(
-        engine: EngineHandle,
-        allowlist: ServeAllowlist,
-        config: ServeConfig,
-    ) -> Result<ServeHandle, ServeError> {
-        start_serve(engine, allowlist, config).await
-    }
-
-    /// Binds the TCP listener, starts serving a [`ServeSession`] (retaining its [`TakeoutLease`]),
-    /// and returns a [`ServeHandle`].
-    pub async fn start_session(
-        engine: EngineHandle,
-        session: ServeSession,
-        config: ServeConfig,
-    ) -> Result<ServeHandle, ServeError> {
-        start_serve_session(engine, session, config).await
-    }
-}
-
 /// Starts the authenticated HTTP byte-range server for `allowlist`.
 pub async fn start_serve(
     engine: EngineHandle,

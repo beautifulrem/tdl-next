@@ -86,7 +86,7 @@ impl Default for ServeLimits {
     }
 }
 
-/// Configuration for [`crate::ServeServer`] / [`crate::start_serve`].
+/// Configuration for [`crate::start_serve`] / [`crate::start_serve_session`].
 #[derive(Debug, Clone)]
 pub struct ServeConfig {
     /// Local listen address (`127.0.0.1:8080` by default; port `0` selects an ephemeral OS port).
