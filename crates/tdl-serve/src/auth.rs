@@ -72,7 +72,7 @@ pub(crate) fn unauthorized_response() -> Response<ServeBody> {
     *resp.status_mut() = StatusCode::UNAUTHORIZED;
     resp.headers_mut().insert(
         header::WWW_AUTHENTICATE,
-        http::HeaderValue::from_static("Bearer realm=\"tdl-serve\""),
+        http::HeaderValue::from_static("Bearer realm=\"tdln-serve\""),
     );
     resp.headers_mut().insert(
         header::CACHE_CONTROL,

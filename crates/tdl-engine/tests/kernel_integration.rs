@@ -2613,13 +2613,13 @@ async fn real_sigkill_mid_transfer_reconciles_wal_and_resumes_cleanly() {
     let exe = std::env::current_exe().expect("current_exe");
     let mut child = Command::new(exe)
         .args(["--exact", "sigkill_child_download_worker", "--nocapture"])
-        .env("TDL_SIGKILL_CHILD", "1")
-        .env("TDL_SIGKILL_DATA_DIR", &data_dir)
-        .env("TDL_SIGKILL_OUT_DIR", &out_dir)
-        .env("TDL_SIGKILL_SESSION_JSON", &session_json_path)
-        .env("TDL_SIGKILL_LOC_JSON", &loc_json_path)
-        .env("TDL_SIGKILL_TASK_ID", task_id.to_string())
-        .env("TDL_SIGKILL_TOTAL_LEN", payload.len().to_string())
+        .env("TDLN_SIGKILL_CHILD", "1")
+        .env("TDLN_SIGKILL_DATA_DIR", &data_dir)
+        .env("TDLN_SIGKILL_OUT_DIR", &out_dir)
+        .env("TDLN_SIGKILL_SESSION_JSON", &session_json_path)
+        .env("TDLN_SIGKILL_LOC_JSON", &loc_json_path)
+        .env("TDLN_SIGKILL_TASK_ID", task_id.to_string())
+        .env("TDLN_SIGKILL_TOTAL_LEN", payload.len().to_string())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
@@ -2733,24 +2733,24 @@ async fn real_sigkill_mid_transfer_reconciles_wal_and_resumes_cleanly() {
 
 #[tokio::test]
 async fn sigkill_child_download_worker() {
-    if std::env::var("TDL_SIGKILL_CHILD").is_err() {
+    if std::env::var("TDLN_SIGKILL_CHILD").is_err() {
         return;
     }
-    let data_dir = PathBuf::from(std::env::var("TDL_SIGKILL_DATA_DIR").expect("data_dir"));
-    let out_dir = PathBuf::from(std::env::var("TDL_SIGKILL_OUT_DIR").expect("out_dir"));
+    let data_dir = PathBuf::from(std::env::var("TDLN_SIGKILL_DATA_DIR").expect("data_dir"));
+    let out_dir = PathBuf::from(std::env::var("TDLN_SIGKILL_OUT_DIR").expect("out_dir"));
     let session_bytes =
-        std::fs::read(std::env::var("TDL_SIGKILL_SESSION_JSON").expect("session json"))
+        std::fs::read(std::env::var("TDLN_SIGKILL_SESSION_JSON").expect("session json"))
             .expect("read session");
     let snapshot: tdl_protocol::SessionSnapshot =
         serde_json::from_slice(&session_bytes).expect("parse session");
     let loc_bytes =
-        std::fs::read(std::env::var("TDL_SIGKILL_LOC_JSON").expect("loc json")).expect("read loc");
+        std::fs::read(std::env::var("TDLN_SIGKILL_LOC_JSON").expect("loc json")).expect("read loc");
     let loc: FileLocation = serde_json::from_slice(&loc_bytes).expect("parse loc");
-    let task_id: TransferId = std::env::var("TDL_SIGKILL_TASK_ID")
+    let task_id: TransferId = std::env::var("TDLN_SIGKILL_TASK_ID")
         .expect("task_id")
         .parse()
         .expect("parse task_id");
-    let total_len: u64 = std::env::var("TDL_SIGKILL_TOTAL_LEN")
+    let total_len: u64 = std::env::var("TDLN_SIGKILL_TOTAL_LEN")
         .expect("total_len")
         .parse()
         .expect("parse total_len");
@@ -2918,7 +2918,7 @@ async fn reconcile_on_startup_skips_active_tasks_while_transfer_lock_held() {
         .expect("running");
     assert_eq!(task.state, TransferState::Running);
 
-    let lock_path = data_dir.join("tdl.transfer.lock");
+    let lock_path = data_dir.join("tdln.transfer.lock");
     let shared_lock = std::fs::OpenOptions::new()
         .read(true)
         .write(true)

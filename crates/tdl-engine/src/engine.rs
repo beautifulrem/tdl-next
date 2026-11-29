@@ -160,7 +160,7 @@ impl EngineHandle {
         let lock_path = transfer_lock_path(&self.inner.storage, &self.inner.config);
         let Some(_lock_guard) = try_exclusive_transfer_lock(lock_path).await? else {
             tracing::debug!(
-                "skipping startup reconciliation while an active transfer session holds tdl.transfer.lock"
+                "skipping startup reconciliation while an active transfer session holds tdln.transfer.lock"
             );
             return Ok(ReconcileReport::default());
         };
@@ -706,12 +706,12 @@ impl EngineHandle {
         crate::services::account::logout(self, namespace).await
     }
 
-    /// Exports all namespaces into a native `.backup.tdl` or encrypted `.backup.tdl.enc` archive.
+    /// Exports all namespaces into a native `.backup.tdln` or encrypted `.backup.tdln.enc` archive.
     pub async fn backup(&self, opts: BackupOptions) -> Result<BackupSummary, EngineError> {
         crate::services::backup::backup(self, opts).await
     }
 
-    /// Restores a `.backup.tdl` or encrypted `.backup.tdl.enc` archive into SQLite + `SecretStore`.
+    /// Restores a `.backup.tdln` or encrypted `.backup.tdln.enc` archive into SQLite + `SecretStore`.
     pub async fn recover(&self, opts: RecoverOptions) -> Result<RecoverReport, EngineError> {
         crate::services::backup::recover(self, opts).await
     }
@@ -724,7 +724,7 @@ impl EngineHandle {
         crate::services::doctor::doctor_diagnostics(self, ntp_probe).await
     }
 
-    /// Checks `beautifulrem/tdl-next` releases (or `TDL_UPDATE_BASE_URL`) for an available update.
+    /// Checks `beautifulrem/tdl-next` releases (or `TDLN_UPDATE_BASE_URL`) for an available update.
     pub async fn check_update(
         &self,
         opts: UpdateOptions,

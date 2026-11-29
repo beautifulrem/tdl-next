@@ -72,7 +72,7 @@ impl Default for ChatExportOptions {
                 end: None,
             },
             thread: None,
-            output: PathBuf::from("tdl-export.json"),
+            output: PathBuf::from("tdln-export.json"),
             with_content: false,
             raw: false,
             all: false,

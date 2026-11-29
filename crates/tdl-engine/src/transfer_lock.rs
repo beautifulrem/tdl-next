@@ -15,9 +15,9 @@ pub(crate) fn transfer_lock_path(storage: &StorageHandle, config: &EngineConfig)
     if db_path.as_os_str() != ":memory:"
         && db_path.parent().is_some_and(|p| !p.as_os_str().is_empty())
     {
-        db_path.with_file_name("tdl.transfer.lock")
+        db_path.with_file_name("tdln.transfer.lock")
     } else {
-        config.app.data_dir.join("tdl.transfer.lock")
+        config.app.data_dir.join("tdln.transfer.lock")
     }
 }
 

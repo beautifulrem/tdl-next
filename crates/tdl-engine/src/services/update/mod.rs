@@ -27,9 +27,9 @@ use verify::{constant_time_eq_ascii, verify_release_signature};
 pub const UPDATE_REPO_OWNER: &str = "beautifulrem";
 pub const UPDATE_REPO_NAME: &str = "tdl-next";
 pub const DEFAULT_UPDATE_BASE_URL: &str = "https://api.github.com";
-pub const CHECKSUM_ASSET_NAME: &str = "tdl_checksums.txt";
-pub const SIG_ASSET_NAME: &str = "tdl_checksums.txt.sig";
-pub const ASC_ASSET_NAME: &str = "tdl_checksums.txt.asc";
+pub const CHECKSUM_ASSET_NAME: &str = "tdln_checksums.txt";
+pub const SIG_ASSET_NAME: &str = "tdln_checksums.txt.sig";
+pub const ASC_ASSET_NAME: &str = "tdln_checksums.txt.asc";
 
 pub(super) const MAX_RELEASE_JSON_BYTES: usize = 2 * 1024 * 1024;
 const MAX_CHECKSUM_BYTES: usize = 1024 * 1024;

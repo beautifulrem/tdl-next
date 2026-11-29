@@ -12,7 +12,7 @@ use crate::engine::EngineHandle;
 use crate::error::EngineError;
 use crate::scheduler::now_unix_ms;
 
-/// Options for writing a native `.backup.tdl` or encrypted `.backup.tdl.enc` archive.
+/// Options for writing a native `.backup.tdln` or encrypted `.backup.tdln.enc` archive.
 #[derive(Clone, Default)]
 pub struct BackupOptions {
     pub dst: Option<PathBuf>,
@@ -39,7 +39,7 @@ pub struct BackupSummary {
     pub bytes_written: u64,
 }
 
-/// Options for recovering a `.backup.tdl` or `.backup.tdl.enc` archive.
+/// Options for recovering a `.backup.tdln` or `.backup.tdln.enc` archive.
 #[derive(Clone)]
 pub struct RecoverOptions {
     pub file: PathBuf,
@@ -138,9 +138,9 @@ fn resolve_backup_dst(raw: &Path) -> Result<PathBuf, EngineError> {
 fn default_backup_filename(encrypted: bool) -> PathBuf {
     let stamp = jiff::Zoned::now().strftime("%Y-%m-%d-%H_%M_%S");
     let ext = if encrypted {
-        "backup.tdl.enc"
+        "backup.tdln.enc"
     } else {
-        "backup.tdl"
+        "backup.tdln"
     };
     PathBuf::from(format!("{stamp}.{ext}"))
 }

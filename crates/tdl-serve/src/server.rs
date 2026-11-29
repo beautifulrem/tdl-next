@@ -366,7 +366,7 @@ async fn handle_request(
 async fn handle_index(allowlist: &ServeAllowlist, is_head: bool) -> Response<ServeBody> {
     let entries = allowlist.list().await;
     let mut html = String::from(
-        "<!DOCTYPE html><html><head><meta charset=\"utf-8\"><title>TDL Serve</title></head><body><h1>Allowed Media</h1><ul>",
+        "<!DOCTYPE html><html><head><meta charset=\"utf-8\"><title>TDLN Serve</title></head><body><h1>Allowed Media</h1><ul>",
     );
     for entry in entries {
         let escaped_name = escape_html(&entry.file_name);
@@ -419,7 +419,7 @@ async fn handle_media_request(
 ) -> Response<ServeBody> {
     let total_size = entry.total_size;
     let etag = format!(
-        "\"tdl-{}-{}-{}-{}\"",
+        "\"tdln-{}-{}-{}-{}\"",
         entry.dialog_id,
         entry.message_id,
         total_size,
@@ -538,7 +538,7 @@ async fn handle_media_request(
         }
         RangeOutcome::Multiple { ranges, total_size } => {
             let seq = BOUNDARY_SEQ.fetch_add(1, Ordering::Relaxed);
-            let boundary = format!("tdlserve_boundary_{seq:016x}");
+            let boundary = format!("tdlnserve_boundary_{seq:016x}");
             let part_ct = content_type.to_str().unwrap_or("application/octet-stream");
 
             let mut part_headers = Vec::with_capacity(ranges.len());

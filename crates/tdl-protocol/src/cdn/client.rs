@@ -389,7 +389,7 @@ impl CdnClient {
                         layer: tl::LAYER,
                         query: tl::functions::InitConnection {
                             api_id: self.api_id,
-                            device_model: "TDL".to_string(),
+                            device_model: "TDLN".to_string(),
                             system_version: "1.0".to_string(),
                             app_version: env!("CARGO_PKG_VERSION").to_string(),
                             system_lang_code: "en".to_string(),

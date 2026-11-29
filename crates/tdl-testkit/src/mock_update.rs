@@ -31,16 +31,16 @@ const ED25519_SPKI_PREFIX: &[u8] = &[
 ];
 
 const SUPPORTED_ASSETS: &[(&str, &str)] = &[
-    ("tdl_MacOS_arm64.tar.gz", "tdl"),
-    ("tdl_MacOS_64bit.tar.gz", "tdl"),
-    ("tdl_Linux_64bit.tar.gz", "tdl"),
-    ("tdl_Linux_arm64.tar.gz", "tdl"),
-    ("tdl_Linux_32bit.tar.gz", "tdl"),
-    ("tdl_Linux_riscv64.tar.gz", "tdl"),
-    ("tdl_Linux_loong64.tar.gz", "tdl"),
-    ("tdl_Windows_64bit.zip", "tdl.exe"),
-    ("tdl_Windows_32bit.zip", "tdl.exe"),
-    ("tdl_Windows_arm64.zip", "tdl.exe"),
+    ("tdln_MacOS_arm64.tar.gz", "tdln"),
+    ("tdln_MacOS_64bit.tar.gz", "tdln"),
+    ("tdln_Linux_64bit.tar.gz", "tdln"),
+    ("tdln_Linux_arm64.tar.gz", "tdln"),
+    ("tdln_Linux_32bit.tar.gz", "tdln"),
+    ("tdln_Linux_riscv64.tar.gz", "tdln"),
+    ("tdln_Linux_loong64.tar.gz", "tdln"),
+    ("tdln_Windows_64bit.zip", "tdln.exe"),
+    ("tdln_Windows_32bit.zip", "tdln.exe"),
+    ("tdln_Windows_arm64.zip", "tdln.exe"),
 ];
 
 /// Configurable fault-injection flags for [`MockUpdateServer`].
@@ -314,9 +314,9 @@ async fn handle_http(req: Request<Incoming>, state: Arc<MockUpdateState>) -> Res
 
         if matches!(
             filename,
-            "tdl_checksums.txt" | "tdl_checksums.txt.sig" | "tdl_checksums.txt.asc"
+            "tdln_checksums.txt" | "tdln_checksums.txt.sig" | "tdln_checksums.txt.asc"
         ) {
-            if filename != "tdl_checksums.txt"
+            if filename != "tdln_checksums.txt"
                 && (!faults.include_signature || faults.omit_signature_asset)
             {
                 return text_resp(StatusCode::NOT_FOUND, "signature omitted");
@@ -341,7 +341,7 @@ async fn handle_http(req: Request<Incoming>, state: Arc<MockUpdateState>) -> Res
                 }
             }
 
-            if filename == "tdl_checksums.txt" {
+            if filename == "tdln_checksums.txt" {
                 return Response::builder()
                     .status(StatusCode::OK)
                     .header(http::header::CONTENT_TYPE, "text/plain")
@@ -356,7 +356,7 @@ async fn handle_http(req: Request<Incoming>, state: Arc<MockUpdateState>) -> Res
             if faults.tamper_signature && !sig_bytes.is_empty() {
                 sig_bytes[0] ^= 0xff;
             }
-            if filename == "tdl_checksums.txt.sig" {
+            if filename == "tdln_checksums.txt.sig" {
                 return Response::builder()
                     .status(StatusCode::OK)
                     .body(Full::new(Bytes::from(sig_bytes)))
@@ -366,7 +366,7 @@ async fn handle_http(req: Request<Incoming>, state: Arc<MockUpdateState>) -> Res
             }
             let b64 = STANDARD.encode(&sig_bytes);
             let asc = format!(
-                "-----BEGIN TDL ED25519 SIGNATURE-----\n{b64}\n-----END TDL ED25519 SIGNATURE-----\n"
+                "-----BEGIN TDLN ED25519 SIGNATURE-----\n{b64}\n-----END TDLN ED25519 SIGNATURE-----\n"
             );
             return Response::builder()
                 .status(StatusCode::OK)
@@ -393,19 +393,19 @@ fn release_json(
         }));
     }
     assets.push(serde_json::json!({
-        "name": "tdl_checksums.txt",
-        "browser_download_url": format!("{base_url}/downloads/tdl_checksums.txt"),
+        "name": "tdln_checksums.txt",
+        "browser_download_url": format!("{base_url}/downloads/tdln_checksums.txt"),
     }));
     if faults.include_signature && !faults.omit_signature_asset {
         if !faults.use_asc_only {
             assets.push(serde_json::json!({
-                "name": "tdl_checksums.txt.sig",
-                "browser_download_url": format!("{base_url}/downloads/tdl_checksums.txt.sig"),
+                "name": "tdln_checksums.txt.sig",
+                "browser_download_url": format!("{base_url}/downloads/tdln_checksums.txt.sig"),
             }));
         }
         assets.push(serde_json::json!({
-            "name": "tdl_checksums.txt.asc",
-            "browser_download_url": format!("{base_url}/downloads/tdl_checksums.txt.asc"),
+            "name": "tdln_checksums.txt.asc",
+            "browser_download_url": format!("{base_url}/downloads/tdln_checksums.txt.asc"),
         }));
     }
     serde_json::json!({

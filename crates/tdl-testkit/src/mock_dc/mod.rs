@@ -327,7 +327,7 @@ impl MockTelegramCluster {
             .insert(photo_id, bytes);
     }
 
-    /// Registers an arbitrary 256-byte MTProto auth key (for `tdl recover` / external session pre-seeding).
+    /// Registers an arbitrary 256-byte MTProto auth key (for `tdln recover` / external session pre-seeding).
     pub async fn register_auth_key(
         &self,
         bytes: [u8; 256],

@@ -45,7 +45,7 @@ pub fn resolve_download_paths(
     let part_name = if candidate.len() <= 255 && validate_path_segment(&candidate).is_ok() {
         candidate
     } else {
-        format!(".tdl.{}.part", task_id.as_uuid().simple())
+        format!(".tdln.{}.part", task_id.as_uuid().simple())
     };
 
     let part_rel = match rel.parent() {
@@ -200,7 +200,7 @@ impl BoundedDiskWriter {
         let paths_clone = paths.clone();
 
         let join = std::thread::Builder::new()
-            .name("tdl-disk-writer".to_string())
+            .name("tdln-disk-writer".to_string())
             .spawn(move || {
                 disk_writer_actor(paths_clone, total_size, resume, preallocate, rx, init_tx);
             })

@@ -68,16 +68,16 @@ pub enum VersionCompare {
 /// Maps `(os, arch)` to `(release_archive_name, inner_binary_name)`.
 pub fn asset_name_for(os: &str, arch: &str) -> Result<(&'static str, &'static str), EngineError> {
     match (os, arch) {
-        ("macos", "aarch64") => Ok(("tdl_MacOS_arm64.tar.gz", "tdl")),
-        ("macos", "x86_64") => Ok(("tdl_MacOS_64bit.tar.gz", "tdl")),
-        ("linux", "x86_64") => Ok(("tdl_Linux_64bit.tar.gz", "tdl")),
-        ("linux", "aarch64") => Ok(("tdl_Linux_arm64.tar.gz", "tdl")),
-        ("linux", "x86") => Ok(("tdl_Linux_32bit.tar.gz", "tdl")),
-        ("linux", "riscv64") => Ok(("tdl_Linux_riscv64.tar.gz", "tdl")),
-        ("linux", "loongarch64") => Ok(("tdl_Linux_loong64.tar.gz", "tdl")),
-        ("windows", "x86_64") => Ok(("tdl_Windows_64bit.zip", "tdl.exe")),
-        ("windows", "x86") => Ok(("tdl_Windows_32bit.zip", "tdl.exe")),
-        ("windows", "aarch64") => Ok(("tdl_Windows_arm64.zip", "tdl.exe")),
+        ("macos", "aarch64") => Ok(("tdln_MacOS_arm64.tar.gz", "tdln")),
+        ("macos", "x86_64") => Ok(("tdln_MacOS_64bit.tar.gz", "tdln")),
+        ("linux", "x86_64") => Ok(("tdln_Linux_64bit.tar.gz", "tdln")),
+        ("linux", "aarch64") => Ok(("tdln_Linux_arm64.tar.gz", "tdln")),
+        ("linux", "x86") => Ok(("tdln_Linux_32bit.tar.gz", "tdln")),
+        ("linux", "riscv64") => Ok(("tdln_Linux_riscv64.tar.gz", "tdln")),
+        ("linux", "loongarch64") => Ok(("tdln_Linux_loong64.tar.gz", "tdln")),
+        ("windows", "x86_64") => Ok(("tdln_Windows_64bit.zip", "tdln.exe")),
+        ("windows", "x86") => Ok(("tdln_Windows_32bit.zip", "tdln.exe")),
+        ("windows", "aarch64") => Ok(("tdln_Windows_arm64.zip", "tdln.exe")),
         _ => Err(EngineError::InvalidInput(format!(
             "unsupported platform for self-update: {os}/{arch}"
         ))),
@@ -103,7 +103,7 @@ pub fn compare_update_versions(current: &str, target: &str) -> Result<VersionCom
     }
 }
 
-/// Parses `tdl_checksums.txt` (`<64-hex>  [*]<filename>`).
+/// Parses `tdln_checksums.txt` (`<64-hex>  [*]<filename>`).
 pub fn parse_checksums_txt(raw: &str) -> Result<HashMap<String, String>, EngineError> {
     let mut map = HashMap::new();
     for (idx, line) in raw.lines().enumerate() {
@@ -195,9 +195,9 @@ fn decode_signature_bytes(raw: &[u8], source_hint: &str) -> Result<[u8; 64], Eng
     }
 
     if let Ok(text) = std::str::from_utf8(raw)
-        && text.contains("-----BEGIN TDL ED25519 SIGNATURE-----")
+        && text.contains("-----BEGIN TDLN ED25519 SIGNATURE-----")
     {
-        let decoded = decode_pem_block(text, "TDL ED25519 SIGNATURE")?;
+        let decoded = decode_pem_block(text, "TDLN ED25519 SIGNATURE")?;
         if decoded.len() != 64 {
             return Err(EngineError::Integrity(format!(
                 "armored Ed25519 signature must decode to 64 bytes, got {}",

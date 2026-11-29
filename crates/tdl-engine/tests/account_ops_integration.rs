@@ -598,7 +598,7 @@ async fn backup_and_recover_roundtrip_and_safety() {
     assert!(!engine.list_accounts().await.expect("list").is_empty());
 
     // 2. Encrypted backup + recover (wrong passphrase rejected, right passphrase restores)
-    let enc_bak = tmp.path().join("archive.backup.tdl.enc");
+    let enc_bak = tmp.path().join("archive.backup.tdln.enc");
     let bak_sum = engine
         .backup(BackupOptions {
             dst: Some(enc_bak.clone()),
@@ -622,9 +622,9 @@ async fn backup_and_recover_roundtrip_and_safety() {
     // Symlink dst rejected
     #[cfg(unix)]
     {
-        let target = tmp.path().join("real_target.tdl");
+        let target = tmp.path().join("real_target.tdln");
         fs::write(&target, b"x").expect("write");
-        let sym_bak = tmp.path().join("sym.backup.tdl");
+        let sym_bak = tmp.path().join("sym.backup.tdln");
         std::os::unix::fs::symlink(&target, &sym_bak).expect("symlink");
         let sym_err = engine
             .backup(BackupOptions {
@@ -678,11 +678,11 @@ async fn backup_and_recover_roundtrip_and_safety() {
             "--nocapture",
         ])
         .current_dir(rel_tmp.path())
-        .env("TDL_BACKUP_REL_CHILD", "1")
+        .env("TDLN_BACKUP_REL_CHILD", "1")
         .status()
         .expect("spawn relative backup worker");
     assert!(status.success(), "bare relative backup child failed");
-    assert!(rel_tmp.path().join("bare_rel.backup.tdl").exists());
+    assert!(rel_tmp.path().join("bare_rel.backup.tdln").exists());
 
     engine.shutdown().await.expect("shutdown");
     backend.shutdown().await;
@@ -690,7 +690,7 @@ async fn backup_and_recover_roundtrip_and_safety() {
 
 #[tokio::test]
 async fn backup_bare_relative_child_worker() {
-    if std::env::var("TDL_BACKUP_REL_CHILD").is_err() {
+    if std::env::var("TDLN_BACKUP_REL_CHILD").is_err() {
         return;
     }
     let cwd = std::env::current_dir().expect("cwd");
@@ -723,12 +723,12 @@ async fn backup_bare_relative_child_worker() {
 
     let sum = engine
         .backup(BackupOptions {
-            dst: Some(PathBuf::from("bare_rel.backup.tdl")),
+            dst: Some(PathBuf::from("bare_rel.backup.tdln")),
             ..Default::default()
         })
         .await
         .expect("bare relative backup succeeds");
-    assert_eq!(sum.output_path, cwd.join("bare_rel.backup.tdl"));
+    assert_eq!(sum.output_path, cwd.join("bare_rel.backup.tdln"));
     engine.shutdown().await.expect("shutdown");
     backend.shutdown().await;
 }
@@ -914,7 +914,7 @@ async fn update_check_and_apply_with_ed25519_tls_proxy_and_faults() {
     let payload_v9 = b"#!/bin/sh\necho upgraded-v9.9.9\n".to_vec();
     http_srv.set_binary_payload(payload_v9.clone()).await;
 
-    // 1. check_update targets beautifulrem/tdl-next, validates tags, and NEVER leaks GITHUB_TOKEN to TDL_UPDATE_BASE_URL
+    // 1. check_update targets beautifulrem/tdl-next, validates tags, and NEVER leaks GITHUB_TOKEN to TDLN_UPDATE_BASE_URL
     let check = engine
         .check_update(
             UpdateOptions {
@@ -970,8 +970,8 @@ async fn update_check_and_apply_with_ed25519_tls_proxy_and_faults() {
     let exe_tmp = tempdir().expect("exe tmp");
     let exe_dir = exe_tmp.path().join("bin");
     fs::create_dir_all(&exe_dir).expect("mkdir bin");
-    let exe_path = exe_dir.join("tdl");
-    let original_bytes = b"original-tdl-binary".to_vec();
+    let exe_path = exe_dir.join("tdln");
+    let original_bytes = b"original-tdln-binary".to_vec();
     fs::write(&exe_path, &original_bytes).expect("write exe");
 
     let apply_sha_only = engine
@@ -1151,7 +1151,7 @@ async fn update_check_and_apply_with_ed25519_tls_proxy_and_faults() {
     http_srv.configure_faults(|f| f.return_404 = false).await;
 
     // Homebrew /Cellar/ guard
-    let cellar_exe = exe_tmp.path().join("Cellar/tdl/0.1.0/bin/tdl");
+    let cellar_exe = exe_tmp.path().join("Cellar/tdl-next/0.1.0/bin/tdln");
     fs::create_dir_all(cellar_exe.parent().expect("parent")).expect("mkdir cellar");
     fs::write(&cellar_exe, b"brew").expect("write cellar");
     let err_cellar = engine
@@ -1174,7 +1174,7 @@ async fn update_check_and_apply_with_ed25519_tls_proxy_and_faults() {
         use std::os::unix::fs::PermissionsExt;
         let ro_dir = exe_tmp.path().join("ro_bin");
         fs::create_dir_all(&ro_dir).expect("mkdir ro");
-        let ro_exe = ro_dir.join("tdl");
+        let ro_exe = ro_dir.join("tdln");
         fs::write(&ro_exe, &original_bytes).expect("write ro_exe");
         fs::set_permissions(&ro_dir, fs::Permissions::from_mode(0o555)).expect("chmod 0555");
         let err_ro = engine
@@ -1195,7 +1195,7 @@ async fn update_check_and_apply_with_ed25519_tls_proxy_and_faults() {
         );
     }
 
-    // 5. Strict TLS HTTPS MockUpdateServer + TDL_PROXY_CA + MockHttpsProxy + MockSocks5Proxy
+    // 5. Strict TLS HTTPS MockUpdateServer + TDLN_PROXY_CA + MockHttpsProxy + MockSocks5Proxy
     let https_srv = MockUpdateServer::start(true).await;
     https_srv.set_binary_payload(payload_v9.clone()).await;
 
@@ -1331,14 +1331,14 @@ async fn update_check_and_apply_with_ed25519_tls_proxy_and_faults() {
     {
         let mut zw = ZipWriter::new(fs::File::create(&good_zip_path).expect("create"));
         let opts = SimpleFileOptions::default().compression_method(CompressionMethod::Deflated);
-        zw.start_file("tdl.exe", opts).expect("start");
+        zw.start_file("tdln.exe", opts).expect("start");
         zw.write_all(b"windows-pe-payload").expect("write");
         zw.finish().expect("finish");
     }
     let mut out_zip_bin = tempfile::NamedTempFile::new_in(zip_tmp.path()).expect("tmp");
     extract_binary_from_zip(
         &fs::File::open(&good_zip_path).expect("open"),
-        "tdl.exe",
+        "tdln.exe",
         out_zip_bin.as_file_mut(),
     )
     .expect("extract good zip");
@@ -1353,14 +1353,14 @@ async fn update_check_and_apply_with_ed25519_tls_proxy_and_faults() {
         let opts = SimpleFileOptions::default();
         zw.add_symlink("evil_sym", "/etc/passwd", opts)
             .expect("add symlink");
-        zw.start_file("tdl.exe", opts).expect("start");
+        zw.start_file("tdln.exe", opts).expect("start");
         zw.write_all(b"x").expect("write");
         zw.finish().expect("finish");
     }
     let mut dummy_out = tempfile::NamedTempFile::new_in(zip_tmp.path()).expect("tmp");
     let zip_sym_err = extract_binary_from_zip(
         &fs::File::open(&sym_zip_path).expect("open"),
-        "tdl.exe",
+        "tdln.exe",
         dummy_out.as_file_mut(),
     )
     .expect_err("zip symlink rejected");
@@ -1376,7 +1376,7 @@ async fn update_check_and_apply_with_ed25519_tls_proxy_and_faults() {
     }
     let zip_trav_err = extract_binary_from_zip(
         &fs::File::open(&trav_zip_path).expect("open"),
-        "tdl.exe",
+        "tdln.exe",
         dummy_out.as_file_mut(),
     )
     .expect_err("zip traversal rejected");

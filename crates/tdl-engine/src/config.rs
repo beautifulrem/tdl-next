@@ -53,7 +53,7 @@ impl Default for DiskIoConfig {
     }
 }
 
-/// Optional test-harness endpoint & RSA public key overrides (`TDL_MTPROTO_ENDPOINT`, etc.).
+/// Optional test-harness endpoint & RSA public key overrides (`TDLN_MTPROTO_ENDPOINT`, etc.).
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct TestHarnessConfig {
     pub mtproto_endpoint: Option<SocketAddr>,
@@ -63,17 +63,17 @@ pub struct TestHarnessConfig {
 }
 
 impl TestHarnessConfig {
-    /// Parses `TDL_MTPROTO_ENDPOINT`, `TDL_TEST_DC_PUBKEY`, `TDL_TEST_CDN_PUBKEY`,
-    /// and `TDL_UPDATE_BASE_URL` via a pure lookup closure.
+    /// Parses `TDLN_MTPROTO_ENDPOINT`, `TDLN_TEST_DC_PUBKEY`, `TDLN_TEST_CDN_PUBKEY`,
+    /// and `TDLN_UPDATE_BASE_URL` via a pure lookup closure.
     pub fn from_env_with<F>(get_env: F) -> Result<Self, EngineError>
     where
         F: Fn(&str) -> Option<String>,
     {
-        let mtproto_endpoint = match get_env("TDL_MTPROTO_ENDPOINT") {
+        let mtproto_endpoint = match get_env("TDLN_MTPROTO_ENDPOINT") {
             Some(v) if !v.trim().is_empty() => {
                 let addr = SocketAddr::from_str(v.trim()).map_err(|e| {
                     EngineError::InvalidInput(format!(
-                        "invalid TDL_MTPROTO_ENDPOINT '{}': {e}",
+                        "invalid TDLN_MTPROTO_ENDPOINT '{}': {e}",
                         v.trim()
                     ))
                 })?;
@@ -81,13 +81,13 @@ impl TestHarnessConfig {
             }
             _ => None,
         };
-        let test_dc_pubkey_pem = get_env("TDL_TEST_DC_PUBKEY")
+        let test_dc_pubkey_pem = get_env("TDLN_TEST_DC_PUBKEY")
             .map(|v| v.trim().to_string())
             .filter(|v| !v.is_empty());
-        let test_cdn_pubkey_pem = get_env("TDL_TEST_CDN_PUBKEY")
+        let test_cdn_pubkey_pem = get_env("TDLN_TEST_CDN_PUBKEY")
             .map(|v| v.trim().to_string())
             .filter(|v| !v.is_empty());
-        let update_base_url = get_env("TDL_UPDATE_BASE_URL")
+        let update_base_url = get_env("TDLN_UPDATE_BASE_URL")
             .map(|v| v.trim().to_string())
             .filter(|v| !v.is_empty());
 
@@ -186,10 +186,10 @@ mod tests {
     #[test]
     fn test_harness_config_parses_env_and_app_config() {
         let env: HashMap<&str, &str> = HashMap::from([
-            ("TDL_MTPROTO_ENDPOINT", "127.0.0.1:12345"),
-            ("TDL_TEST_DC_PUBKEY", "DC_KEY"),
-            ("TDL_TEST_CDN_PUBKEY", "CDN_KEY"),
-            ("TDL_UPDATE_BASE_URL", "http://127.0.0.1:8888"),
+            ("TDLN_MTPROTO_ENDPOINT", "127.0.0.1:12345"),
+            ("TDLN_TEST_DC_PUBKEY", "DC_KEY"),
+            ("TDLN_TEST_CDN_PUBKEY", "CDN_KEY"),
+            ("TDLN_UPDATE_BASE_URL", "http://127.0.0.1:8888"),
         ]);
         let parsed = TestHarnessConfig::from_env_with(|k| env.get(k).map(|v| (*v).to_string()))
             .expect("parse harness env");
