@@ -1,39 +1,25 @@
-#![forbid(unsafe_code)]
+use crate::common::login_mock_cluster;
+#[cfg(unix)]
+use crate::common::run_python_pty_script;
 
 #[cfg(unix)]
 #[test]
 fn pty_split_stdout_json_stderr_inline_and_no_color_and_sigint_restore() {
-    use std::process::Command;
-
-    let tdl_bin = env!("CARGO_BIN_EXE_tdln");
     let script = r#"
-import fcntl
-import os
-import pty
-import re
-import select
 import signal
-import struct
-import subprocess
-import sys
-import tempfile
-import termios
-import time
 
 TDL = sys.argv[1]
 
-def check_no_color_help_pty():
-    master_fd, slave_fd = pty.openpty()
-    fcntl.ioctl(slave_fd, termios.TIOCSWINSZ, struct.pack("HHHH", 24, 100, 0, 0))
+def check_help_no_ansi(args, env_overrides, pop_keys=()):
+    master_fd, slave_fd = open_sized_pty(24, 100)
     env = os.environ.copy()
-    env["NO_COLOR"] = "1"
-    env["CLICOLOR_FORCE"] = "1"
-    env["FORCE_COLOR"] = "1"
-    env["TERM"] = "xterm-256color"
+    for k in pop_keys:
+        env.pop(k, None)
+    env.update(env_overrides)
     with tempfile.TemporaryDirectory() as home:
         env["HOME"] = home
         proc = subprocess.Popen(
-            [TDL, "--help"],
+            [TDL, *args],
             stdin=slave_fd,
             stdout=slave_fd,
             stderr=slave_fd,
@@ -41,56 +27,11 @@ def check_no_color_help_pty():
             close_fds=True,
         )
         os.close(slave_fd)
-        out = bytearray()
-        while True:
-            r, _, _ = select.select([master_fd], [], [], 2.0)
-            if not r:
-                break
-            try:
-                chunk = os.read(master_fd, 4096)
-            except OSError:
-                break
-            if not chunk:
-                break
-            out.extend(chunk)
+        out = drain_pty(master_fd, timeout=2.0)
         rc = proc.wait(timeout=5.0)
         os.close(master_fd)
-        assert rc == 0, f"help rc={rc}"
-        assert b"\x1b[" not in out, f"ANSI leaked under NO_COLOR=1: {out!r}"
-
-def check_explicit_no_color_flag_help_pty():
-    master_fd, slave_fd = pty.openpty()
-    fcntl.ioctl(slave_fd, termios.TIOCSWINSZ, struct.pack("HHHH", 24, 100, 0, 0))
-    env = os.environ.copy()
-    env.pop("NO_COLOR", None)
-    env["TERM"] = "xterm-256color"
-    with tempfile.TemporaryDirectory() as home:
-        env["HOME"] = home
-        proc = subprocess.Popen(
-            [TDL, "--no-color", "--help"],
-            stdin=slave_fd,
-            stdout=slave_fd,
-            stderr=slave_fd,
-            env=env,
-            close_fds=True,
-        )
-        os.close(slave_fd)
-        out = bytearray()
-        while True:
-            r, _, _ = select.select([master_fd], [], [], 2.0)
-            if not r:
-                break
-            try:
-                chunk = os.read(master_fd, 4096)
-            except OSError:
-                break
-            if not chunk:
-                break
-            out.extend(chunk)
-        rc = proc.wait(timeout=5.0)
-        os.close(master_fd)
-        assert rc == 0, f"--no-color --help rc={rc}"
-        assert b"\x1b[" not in out, f"ANSI leaked under --no-color --help: {out!r}"
+        assert rc == 0, f"{args} rc={rc}"
+        assert b"\x1b[" not in out, f"ANSI leaked under {args}: {out!r}"
 
 def check_tui_non_tty_error():
     with tempfile.TemporaryDirectory() as home:
@@ -110,8 +51,7 @@ def check_tui_non_tty_error():
 
 def check_termios_after_sigint_on_login_password():
     # Ensure raw mode / cursor / termios stays clean if SIGINT hits during prompt
-    master_fd, slave_fd = pty.openpty()
-    fcntl.ioctl(slave_fd, termios.TIOCSWINSZ, struct.pack("HHHH", 24, 100, 0, 0))
+    master_fd, slave_fd = open_sized_pty(24, 100)
     env = os.environ.copy()
     with tempfile.TemporaryDirectory() as home:
         env["HOME"] = home
@@ -147,36 +87,31 @@ def check_termios_after_sigint_on_login_password():
                 except OSError:
                     break
         rc = proc.wait(timeout=5.0)
-        iflag, oflag, _cflag, lflag = termios.tcgetattr(master_fd)[:4]
+        assert_termios_restored(master_fd, check_opost=True)
         os.close(master_fd)
         assert rc == 130, f"expected 130 after SIGINT in TUI, got {rc}"
-        req = termios.ICANON | termios.ECHO | termios.ISIG
-        assert (lflag & req) == req, f"termios lflag not restored: {lflag:#x}"
-        assert (oflag & termios.OPOST) == termios.OPOST
 
-check_no_color_help_pty()
-check_explicit_no_color_flag_help_pty()
+check_help_no_ansi(
+    ["--help"],
+    {"NO_COLOR": "1", "CLICOLOR_FORCE": "1", "FORCE_COLOR": "1", "TERM": "xterm-256color"},
+)
+check_help_no_ansi(
+    ["--no-color", "--help"],
+    {"TERM": "xterm-256color"},
+    pop_keys=("NO_COLOR",),
+)
 if sys.argv[2] == "1":
     check_tui_non_tty_error()
     check_termios_after_sigint_on_login_password()
 "#;
 
-    let status = Command::new("python3")
-        .arg("-c")
-        .arg(script)
-        .arg(tdl_bin)
-        .arg(if cfg!(feature = "tui") { "1" } else { "0" })
-        .status()
-        .expect("run python3 PTY suite");
-    assert!(status.success(), "PTY CLI tests failed: {status}");
+    let tui_flag = if cfg!(feature = "tui") { "1" } else { "0" };
+    run_python_pty_script(script, &[tui_flag], "PTY CLI tests");
 }
 
 #[cfg(unix)]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn split_stream_narrow_stderr_pty_clamps_width_and_rows() {
-    use std::io::Write;
-    use std::process::{Command, Stdio};
-
     use tdl_testkit::{MockChannelSpec, MockMessageSpec, MockTelegramCluster};
 
     let cluster = MockTelegramCluster::start().await;
@@ -220,50 +155,16 @@ async fn split_stream_narrow_stderr_pty_clamps_width_and_rows() {
     std::fs::create_dir_all(&data_dir).expect("create state dir");
     std::fs::create_dir_all(&out_dir).expect("create out dir");
 
-    let tdl_bin = env!("CARGO_BIN_EXE_tdln");
+    login_mock_cluster(&cluster, tmp.path(), &data_dir);
+
     let endpoint = cluster.dc1_primary.addr.to_string();
     let dc_pem = cluster.dc_public_key_pem();
     let cdn_pem = cluster.cdn_public_key_pem();
 
-    // Authenticate against mock cluster via real `tdl login -T code`
-    let mut login = Command::new(tdl_bin)
-        .args(["login", "-T", "code"])
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .env("HOME", tmp.path())
-        .env("TDLN_DATA_DIR", &data_dir)
-        .env("TDLN_DISABLE_KEYRING", "1")
-        .env("TDLN_MTPROTO_ENDPOINT", &endpoint)
-        .env("TDLN_TEST_DC_PUBKEY", dc_pem)
-        .env("TDLN_TEST_CDN_PUBKEY", cdn_pem)
-        .spawn()
-        .expect("spawn tdl login");
-    if let Some(mut stdin) = login.stdin.take() {
-        stdin
-            .write_all(b"+1234567890\n12345\n")
-            .expect("write login code");
-    }
-    let login_out = login.wait_with_output().expect("wait login");
-    assert!(
-        login_out.status.success(),
-        "login failed: status={} stderr={}",
-        login_out.status,
-        String::from_utf8_lossy(&login_out.stderr)
-    );
-
     // Run `tdl dl` in split-stream configuration: stdin=DEVNULL, stdout=PIPE (--json), stderr=PTY (30x12)
     let py_script = r#"
-import fcntl
 import json
-import os
-import pty
 import re
-import select
-import struct
-import subprocess
-import sys
-import termios
 import unicodedata
 
 TDL = sys.argv[1]
@@ -283,8 +184,7 @@ def display_width(s):
         w += 2 if ea in ("W", "F") else 1
     return w
 
-master_fd, slave_fd = pty.openpty()
-fcntl.ioctl(slave_fd, termios.TIOCSWINSZ, struct.pack("HHHH", 12, 30, 0, 0))
+master_fd, slave_fd = open_sized_pty(12, 30)
 
 env = os.environ.copy()
 env["TDLN_DATA_DIR"] = DATA_DIR
@@ -310,21 +210,7 @@ proc = subprocess.Popen(
 )
 os.close(slave_fd)
 
-stderr_raw = bytearray()
-while True:
-    r, _, _ = select.select([master_fd], [], [], 10.0)
-    if not r:
-        if proc.poll() is not None:
-            break
-        continue
-    try:
-        chunk = os.read(master_fd, 65536)
-    except OSError:
-        break
-    if not chunk:
-        break
-    stderr_raw.extend(chunk)
-
+stderr_raw = drain_pty(master_fd, timeout=10.0, proc=proc, chunk_size=65536)
 stdout_bytes, _ = proc.communicate(timeout=15.0)
 os.close(master_fd)
 
@@ -350,26 +236,15 @@ for frame in clean_frames:
         assert w <= 30, f"line width {w} > 30: {l!r}"
 "#;
 
-    let mut py_cmd = Command::new("python3");
-    py_cmd
-        .arg("-c")
-        .arg(py_script)
-        .arg(tdl_bin)
-        .arg(&data_dir)
-        .arg(&out_dir)
-        .arg(&endpoint)
-        .arg(dc_pem)
-        .arg(cdn_pem);
-    for u in &urls {
-        py_cmd.arg(u);
-    }
-    let status = py_cmd.status().expect("run split-stream PTY test");
-    assert!(status.success(), "split-stream narrow PTY test failed");
+    let data_dir_str = data_dir.to_str().expect("utf8 data_dir");
+    let out_dir_str = out_dir.to_str().expect("utf8 out_dir");
+    let mut args = vec![data_dir_str, out_dir_str, &endpoint, dc_pem, cdn_pem];
+    args.extend(urls.iter().map(String::as_str));
+    run_python_pty_script(py_script, &args, "split-stream narrow PTY test");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn dl_partial_failure_json_jsonl_text_and_total_failure_exit_codes() {
-    use std::io::Write;
     use std::process::{Command, Stdio};
 
     use tdl_testkit::{MockChannelSpec, MockMessageSpec, MockTelegramCluster};
@@ -424,31 +299,12 @@ async fn dl_partial_failure_json_jsonl_text_and_total_failure_exit_codes() {
     let out_total_dir = tmp.path().join("dl_total");
     std::fs::create_dir_all(&data_dir).expect("mkdir state");
 
+    login_mock_cluster(&cluster, tmp.path(), &data_dir);
+
     let tdl_bin = env!("CARGO_BIN_EXE_tdln");
     let endpoint = cluster.dc1_primary.addr.to_string();
     let dc_pem = cluster.dc_public_key_pem();
     let cdn_pem = cluster.cdn_public_key_pem();
-
-    let mut login = Command::new(tdl_bin)
-        .args(["login", "-T", "code"])
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .env("HOME", tmp.path())
-        .env("TDLN_DATA_DIR", &data_dir)
-        .env("TDLN_DISABLE_KEYRING", "1")
-        .env("TDLN_MTPROTO_ENDPOINT", &endpoint)
-        .env("TDLN_TEST_DC_PUBKEY", dc_pem)
-        .env("TDLN_TEST_CDN_PUBKEY", cdn_pem)
-        .spawn()
-        .expect("spawn tdl login");
-    if let Some(mut stdin) = login.stdin.take() {
-        stdin
-            .write_all(b"+1234567890\n12345\n")
-            .expect("write login code");
-    }
-    let login_out = login.wait_with_output().expect("wait login");
-    assert!(login_out.status.success(), "login failed");
 
     let run_dl = |extra_args: &[&str]| {
         Command::new(tdl_bin)
@@ -563,21 +419,7 @@ async fn dl_partial_failure_json_jsonl_text_and_total_failure_exit_codes() {
 #[cfg(unix)]
 #[test]
 fn pty_recover_encrypted_backup_prompts_interactively_without_passphrase_flag() {
-    use std::process::Command;
-
-    let tdl_bin = env!("CARGO_BIN_EXE_tdln");
     let py_script = r#"
-import os
-import pty
-import select
-import struct
-import subprocess
-import sys
-import tempfile
-import termios
-import time
-import fcntl
-
 TDL = sys.argv[1]
 
 with tempfile.TemporaryDirectory() as root:
@@ -601,8 +443,7 @@ with tempfile.TemporaryDirectory() as root:
     assert res_bk.returncode == 0, f"backup failed: {res_bk.stderr!r}"
 
     # Recover interactively over PTY WITHOUT --passphrase flag
-    master_fd, slave_fd = pty.openpty()
-    fcntl.ioctl(slave_fd, termios.TIOCSWINSZ, struct.pack("HHHH", 24, 100, 0, 0))
+    master_fd, slave_fd = open_sized_pty(24, 100)
     env_dst = env.copy()
     env_dst["TDLN_DATA_DIR"] = dst_data
 
@@ -636,21 +477,13 @@ with tempfile.TemporaryDirectory() as root:
             break
 
     stdout_b, _ = proc.communicate(timeout=10.0)
-    iflag, oflag, _cflag, lflag = termios.tcgetattr(master_fd)[:4]
+    assert_termios_restored(master_fd)
     os.close(master_fd)
 
     assert prompted, f"recover did not prompt for passphrase on PTY: {buf!r}"
     assert proc.returncode == 0, f"recover failed rc={proc.returncode} stderr={buf!r}"
     assert b"s3cr3t-pass" not in buf, f"passphrase echoed onto PTY: {buf!r}"
-    req = termios.ICANON | termios.ECHO | termios.ISIG
-    assert (lflag & req) == req, "termios not restored after password prompt"
 "#;
 
-    let status = Command::new("python3")
-        .arg("-c")
-        .arg(py_script)
-        .arg(tdl_bin)
-        .status()
-        .expect("run pty recover prompt test");
-    assert!(status.success(), "pty recover prompt test failed: {status}");
+    run_python_pty_script(py_script, &[], "pty recover prompt test");
 }

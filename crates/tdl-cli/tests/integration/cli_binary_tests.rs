@@ -1,5 +1,3 @@
-#![forbid(unsafe_code)]
-
 use std::process::Command;
 
 use clap::CommandFactory;

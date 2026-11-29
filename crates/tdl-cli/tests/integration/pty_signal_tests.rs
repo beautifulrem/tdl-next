@@ -1,11 +1,9 @@
-#![forbid(unsafe_code)]
+#[cfg(unix)]
+use crate::common::{login_mock_cluster, run_python_pty_script};
 
 #[cfg(unix)]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn blackhole_endpoint_sigint_and_sigterm_exit_promptly() {
-    use std::io::Write;
-    use std::process::{Command, Stdio};
-
     use tdl_testkit::MockTelegramCluster;
 
     let cluster = MockTelegramCluster::start().await;
@@ -15,45 +13,12 @@ async fn blackhole_endpoint_sigint_and_sigterm_exit_promptly() {
     std::fs::create_dir_all(&data_dir).expect("create state dir");
     std::fs::create_dir_all(&out_dir).expect("create out dir");
 
-    let tdl_bin = env!("CARGO_BIN_EXE_tdln");
-    let endpoint = cluster.dc1_primary.addr.to_string();
-    let dc_pem = cluster.dc_public_key_pem();
-    let cdn_pem = cluster.cdn_public_key_pem();
-
-    let mut login = Command::new(tdl_bin)
-        .args(["login", "-T", "code"])
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .env("HOME", tmp.path())
-        .env("TDLN_DATA_DIR", &data_dir)
-        .env("TDLN_DISABLE_KEYRING", "1")
-        .env("TDLN_MTPROTO_ENDPOINT", &endpoint)
-        .env("TDLN_TEST_DC_PUBKEY", dc_pem)
-        .env("TDLN_TEST_CDN_PUBKEY", cdn_pem)
-        .spawn()
-        .expect("spawn tdl login");
-    if let Some(mut stdin) = login.stdin.take() {
-        stdin
-            .write_all(b"+1234567890\n12345\n")
-            .expect("write login code");
-    }
-    let login_out = login.wait_with_output().expect("wait login");
-    assert!(
-        login_out.status.success(),
-        "login failed: status={} stderr={}",
-        login_out.status,
-        String::from_utf8_lossy(&login_out.stderr)
-    );
+    login_mock_cluster(&cluster, tmp.path(), &data_dir);
 
     let py_script = r#"
-import os
 import signal
 import socket
-import subprocess
-import sys
 import threading
-import time
 
 TDL = sys.argv[1]
 HOME = sys.argv[2]
@@ -153,36 +118,22 @@ run_probe(
 )
 "#;
 
-    let status = Command::new("python3")
-        .arg("-c")
-        .arg(py_script)
-        .arg(tdl_bin)
-        .arg(tmp.path())
-        .arg(&data_dir)
-        .arg(&out_dir)
-        .arg(if cfg!(feature = "serve") { "1" } else { "0" })
-        .status()
-        .expect("run blackhole signal regression test");
-    assert!(
-        status.success(),
-        "blackhole endpoint signal regression test failed: {status}"
+    let home_str = tmp.path().to_str().expect("utf8 home");
+    let data_dir_str = data_dir.to_str().expect("utf8 data_dir");
+    let out_dir_str = out_dir.to_str().expect("utf8 out_dir");
+    let serve_flag = if cfg!(feature = "serve") { "1" } else { "0" };
+    run_python_pty_script(
+        py_script,
+        &[home_str, data_dir_str, out_dir_str, serve_flag],
+        "blackhole endpoint signal regression test",
     );
 }
 
 #[cfg(unix)]
 #[test]
 fn nontty_open_pipe_sigterm_and_sigint_exit_promptly_and_eof_exits_usage() {
-    use std::process::Command;
-
-    let tdl_bin = env!("CARGO_BIN_EXE_tdln");
     let py_script = r#"
-import os
-import select
 import signal
-import subprocess
-import sys
-import tempfile
-import time
 
 TDL = sys.argv[1]
 
@@ -208,8 +159,7 @@ with tempfile.TemporaryDirectory() as home:
                     return buf
         raise AssertionError(f"timed out waiting for prompt, got {buf!r}")
 
-    # 1. Open pipe + SIGTERM -> must exit 143 promptly (< 2.0s) across 5 runs
-    for i in range(5):
+    def check_open_pipe_signal(sig, expected_rc, label):
         proc = subprocess.Popen(
             [TDL, "login", "-T", "code"],
             stdin=subprocess.PIPE,
@@ -220,48 +170,23 @@ with tempfile.TemporaryDirectory() as home:
         try:
             wait_prompt(proc)
             t0 = time.monotonic()
-            proc.send_signal(signal.SIGTERM)
+            proc.send_signal(sig)
             rc = proc.wait(timeout=2.0)
             dt = time.monotonic() - t0
-            assert rc == 143, f"iter {i}: expected 143 on SIGTERM, got {rc}"
-            assert dt < 2.0, f"iter {i}: SIGTERM took {dt:.3f}s"
+            assert rc == expected_rc, f"{label}: expected {expected_rc}, got {rc}"
+            assert dt < 2.0, f"{label}: signal handling took {dt:.3f}s"
         finally:
-            for stream in (proc.stdin, proc.stdout, proc.stderr):
-                if stream is not None:
-                    try:
-                        stream.close()
-                    except OSError:
-                        pass
+            close_streams(proc.stdin, proc.stdout, proc.stderr)
             if proc.poll() is None:
                 proc.kill()
                 proc.wait()
 
+    # 1. Open pipe + SIGTERM -> must exit 143 promptly (< 2.0s) across 5 runs
+    for i in range(5):
+        check_open_pipe_signal(signal.SIGTERM, 143, f"SIGTERM iter {i}")
+
     # 2. Open pipe + SIGINT -> must exit 130 promptly (< 2.0s)
-    proc = subprocess.Popen(
-        [TDL, "login", "-T", "code"],
-        stdin=subprocess.PIPE,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
-        env=env,
-    )
-    try:
-        wait_prompt(proc)
-        t0 = time.monotonic()
-        proc.send_signal(signal.SIGINT)
-        rc = proc.wait(timeout=2.0)
-        dt = time.monotonic() - t0
-        assert rc == 130, f"expected 130 on SIGINT, got {rc}"
-        assert dt < 2.0, f"SIGINT took {dt:.3f}s"
-    finally:
-        for stream in (proc.stdin, proc.stdout, proc.stderr):
-            if stream is not None:
-                try:
-                    stream.close()
-                except OSError:
-                    pass
-        if proc.poll() is None:
-            proc.kill()
-            proc.wait()
+    check_open_pipe_signal(signal.SIGINT, 130, "SIGINT")
 
     # 3. Closed pipe EOF -> must exit 2 (CliExit::Usage)
     res = subprocess.run(
@@ -274,14 +199,5 @@ with tempfile.TemporaryDirectory() as home:
     assert res.returncode == 2, f"expected 2 on EOF, got {res.returncode}: {res.stderr!r}"
 "#;
 
-    let status = Command::new("python3")
-        .arg("-c")
-        .arg(py_script)
-        .arg(tdl_bin)
-        .status()
-        .expect("run nontty open-pipe signal test");
-    assert!(
-        status.success(),
-        "nontty open-pipe signal test failed: {status}"
-    );
+    run_python_pty_script(py_script, &[], "nontty open-pipe signal test");
 }
