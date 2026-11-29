@@ -1,38 +1,28 @@
 # Documentation
 
-This is the documentation for tdl-next, a Telegram transfer CLI written in Rust (binary `tdl`). Start with installation and the quickstart if you are new; the other pages are reference material.
+Documentation for **tdl-next**, the Rust Telegram transfer toolkit (CLI binary **`tdln`**).
 
 ## Getting started
 
-- [Installation](installation.md): install `tdl` with the install scripts, npm, Cargo or Docker, and verify what you downloaded.
-- [Quickstart](quickstart.md): log in and run your first downloads, uploads and forwards.
+- [Installation](installation.md) — Install `tdln` via shell scripts, npm, Cargo, Docker, or release archives, verify provenance, and set up shell completions.
+- [Quickstart](quickstart.md) — Authenticate accounts and run downloads, chat exports, uploads, forwards, and local HTTP streaming.
+- [Migrating from Go `tdl`](migration.md) — Side-by-side coexistence with `iyear/tdl`, onboarding accounts, flag mappings, and intentional security differences.
 
-## Using tdl
+## Reference
 
-- [CLI reference](cli.md): every command, flag, environment variable, exit code and JSON output format.
-- [TUI guide](tui.md): the fullscreen terminal interface, its views and key bindings.
-- [Filtering and templates](filtering-and-templates.md): filter media with native CLI flags, route topics, format HTML captions and customize output filenames.
+- [CLI reference](cli.md) — Complete subcommand, flag, `TDLN_*` environment variable, JSON/JSONL output, and exit-code specification.
+- [Fullscreen TUI](tui.md) — Interactive six-view terminal UI (`tdln tui`), keybindings, account management, and color modes.
+- [Filtering and templates](filtering-and-templates.md) — Media filter flags, forum `--topic` routing, Telegram HTML captions, and safe `--template` placeholders.
 
-## Coming from Go tdl
+## Internals & engineering
 
-- [Migration guide](migration.md): transition accounts, backups and scripts from `iyear/tdl` to tdl-next.
-- [Compatibility](compatibility.md): what behaves the same as Go tdl, what changed on purpose, and which Go bugs are fixed.
+- [Architecture](architecture.md) — Cargo workspace crates, dependency boundaries, multi-lane MTProto pool, SQLite WAL, and scheduler design.
+- [ADR 0001: protocol backend](adr/0001-protocol-backend.md) — Why `tdl-protocol` wraps `grammers` 0.12 and standardizes on a 512 KiB download chunk ceiling.
+- [Security design](security.md) — Credential isolation (`vault.enc` / OS keychain), `SafePath` containment, CDN verification, and `--serve` controls.
+- [Benchmarks](benchmarks.md) — Reproducible benchmark harness (`tdl-bench`) and throughput/memory measurements.
+- [Testing](testing.md) — Unit, integration, offline `tdl-mock-dc` E2E, and opt-in live Telegram test suites.
+- [Releasing](releasing.md) — Tagging, Linux glibc 2.28 builds, GHCR multi-arch images, SLSA attestations, and OIDC npm publishing.
 
-## Internals
+## Project policies
 
-- [Architecture](architecture.md): how the Cargo workspace is split into crates and how data moves between them.
-- [Security design](security.md): how tdl-next protects credentials, files on disk, the local HTTP server and network traffic.
-- [ADR 0001: protocol backend](adr/0001-protocol-backend.md): why tdl-next builds on `grammers` and caps download chunks at 512 KiB.
-
-## Project
-
-- [Testing](testing.md): the test suites and how to run them.
-- [Benchmarks](benchmarks.md): benchmark method and results against Go tdl.
-- [Releasing](releasing.md): how releases are cut and published.
-- [Contributing](../CONTRIBUTING.md): how to set up a development environment and send changes.
-- [Security policy](../SECURITY.md): supported versions and how to report a vulnerability.
-- [Changelog](../CHANGELOG.md): what changed in each release.
-
-## See also
-
-- [Project README](../README.md): what tdl-next is and a short tour of its features.
+- [Contributing](../CONTRIBUTING.md) · [Security policy](../SECURITY.md) · [Changelog](../CHANGELOG.md) · [English README](../README.md) · [简体中文 README](../README_zh.md)

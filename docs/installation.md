@@ -1,21 +1,18 @@
 # Installation
 
-This page covers every supported way to install `tdl`, how to verify a download, and how to keep it up to date. tdl-next ships as a single native binary named `tdl` with SQLite and TLS built in, so there is no separate database or OpenSSL package to install.
+**tdl-next** ships as a single self-contained binary named **`tdln`** with SQLite and `rustls` compiled in — no external database or OpenSSL runtime is required. Because the binary, data directory (`~/.tdl-next`), and environment variables (`TDLN_*`) are distinct, `tdln` installs cleanly alongside legacy Go `tdl`.
 
 - [Install script (macOS, Linux, Windows)](#install-script)
 - [npm, pnpm, bun](#npm-pnpm-bun)
 - [Cargo](#cargo)
 - [Docker](#docker)
-- [Prebuilt archives](#prebuilt-archives)
-- [Verifying a download](#verifying-a-download)
+- [Prebuilt archives & verification](#prebuilt-archives--verification)
 - [Shell completions](#shell-completions)
 - [Updating](#updating)
 
 ## Install script
 
-The install scripts download a release archive from GitHub, check its SHA-256 digest against `tdl_checksums.txt` before extracting anything, and install the binary. They do not need root or Administrator rights.
-
-By default they install the latest stable release. If no stable release exists, they fall back to the newest pre-release.
+Both installers verify the archive SHA-256 digest against `tdln_checksums.txt` before extracting and work without root or Administrator privileges.
 
 ### macOS and Linux
 
@@ -23,7 +20,7 @@ By default they install the latest stable release. If no stable release exists, 
 curl -fsSL https://raw.githubusercontent.com/beautifulrem/tdl-next/main/scripts/install.sh | sh
 ```
 
-To pin a version or choose the install directory, pass options after `sh -s --`:
+Pass flags after `sh -s --` to pin a release or choose a custom directory:
 
 ```sh
 curl -fsSL https://raw.githubusercontent.com/beautifulrem/tdl-next/main/scripts/install.sh | sh -s -- \
@@ -31,200 +28,145 @@ curl -fsSL https://raw.githubusercontent.com/beautifulrem/tdl-next/main/scripts/
   --dir "$HOME/.local/bin"
 ```
 
-| Option | Description |
+| Option / Variable | Description |
 |---|---|
-| `--version <TAG>` | Install a specific release tag, including pre-releases. |
-| `--dir <PATH>` | Install directory. |
-| `--proxy [URL]` | Prefix GitHub URLs with a mirror. Without a URL, uses `https://mirror.ghproxy.com/`. |
-| `-h`, `--help` | Show help. |
+| `--version <TAG>` | Install a specific release tag (default: latest stable release). |
+| `--dir <PATH>` / `TDLN_INSTALL_DIR` | Target directory (`/usr/local/bin` if writable, else `$XDG_BIN_HOME` or `$HOME/.local/bin`). |
+| `--proxy [URL]` / `TDLN_GITHUB_PROXY` | Prefix GitHub URLs with a mirror (defaults to `https://mirror.ghproxy.com/` when `--proxy` has no value). |
+| `TDLN_DOWNLOAD_BASE_URL` | Override GitHub download base URL (default `https://github.com`). |
+| `TDLN_API_BASE_URL` | Override GitHub API base URL (default `https://api.github.com`). |
 
-The default directory is `/usr/local/bin` when you run as root or it is writable, otherwise `$XDG_BIN_HOME`, otherwise `$HOME/.local/bin`. The script prints a hint if that directory is not on your `PATH`.
-
-The script also reads these environment variables:
-
-| Variable | Description |
-|---|---|
-| `TDL_INSTALL_DIR` | Default install directory. |
-| `TDL_GITHUB_PROXY` | Default GitHub proxy prefix. |
-| `TDL_DOWNLOAD_BASE_URL` | Download base URL (default `https://github.com`). |
-| `TDL_API_BASE_URL` | GitHub API base URL (default `https://api.github.com`). |
-
-### Windows
-
-Run in PowerShell 5.1 or later:
+### Windows (PowerShell 5.1+)
 
 ```powershell
 irm https://raw.githubusercontent.com/beautifulrem/tdl-next/main/scripts/install.ps1 | iex
 ```
 
-To pass options, load the script as a script block:
+To pass parameters:
 
 ```powershell
 $script = irm https://raw.githubusercontent.com/beautifulrem/tdl-next/main/scripts/install.ps1
-& ([scriptblock]::Create($script)) -Version "v0.1.0" -InstallDir "$Env:LOCALAPPDATA\Programs\tdl"
+& ([scriptblock]::Create($script)) -Version "v0.1.0" -InstallDir "$Env:LOCALAPPDATA\Programs\tdln"
 ```
 
 | Parameter | Description |
 |---|---|
 | `-Version <TAG>` | Install a specific release tag. |
-| `-InstallDir <PATH>` | Install directory. |
-| `-Proxy $true` | Use `TDL_GITHUB_PROXY`, or `https://mirror.ghproxy.com/` if it is unset. |
-| `-ProxyUrl <URL>` | Use this GitHub proxy prefix. |
+| `-InstallDir <PATH>` | Install directory (default `%LOCALAPPDATA%\Programs\tdln`, or `%ProgramFiles%\tdln` when elevated). |
+| `-Proxy $true` | Use `TDLN_GITHUB_PROXY`, falling back to `https://mirror.ghproxy.com/`. |
+| `-ProxyUrl <URL>` | Prefix GitHub URLs with `<URL>`. |
 
-The default directory is `%LOCALAPPDATA%\Programs\tdl`, or `%ProgramFiles%\tdl` when run as Administrator. The script adds the directory to your user `PATH` (the machine `PATH` for an Administrator install into `%ProgramFiles%`). Open a new terminal afterwards. The `TDL_INSTALL_DIR`, `TDL_GITHUB_PROXY`, `TDL_DOWNLOAD_BASE_URL` and `TDL_API_BASE_URL` environment variables work as on macOS and Linux.
+The script adds the install directory to your user `PATH` (or machine `PATH` for `%ProgramFiles%\tdln`); open a new terminal session afterwards.
 
 ## npm, pnpm, bun
 
-The `tdl-next` package pulls in one platform package that contains the native binary for your system:
+`tdl-next` resolves a single prebuilt native binary via `optionalDependencies` and exposes two commands: `tdln` and `tdl-next` (never overwriting `tdl`):
 
 | Platform | Package |
 |---|---|
-| macOS, Apple Silicon | `tdl-next-darwin-arm64` |
-| macOS, Intel | `tdl-next-darwin-x64` |
-| Linux x86-64 (glibc) | `tdl-next-linux-x64-gnu` |
-| Linux arm64 (glibc) | `tdl-next-linux-arm64-gnu` |
+| macOS (Apple Silicon) | `tdl-next-darwin-arm64` |
+| macOS (Intel) | `tdl-next-darwin-x64` |
+| Linux x86-64 (glibc >= 2.28) | `tdl-next-linux-x64-gnu` |
+| Linux arm64 (glibc >= 2.28) | `tdl-next-linux-arm64-gnu` |
 | Windows x86-64 | `tdl-next-windows-x64` |
 
-Install globally:
-
 ```sh
+# Install globally (`latest` = stable, `next` = pre-release)
 npm install -g tdl-next
-```
-
-The `latest` dist-tag always points at the newest stable release. Pre-releases are published only under the `next` dist-tag:
-
-```sh
 npm install -g tdl-next@next
-```
 
-The package provides two commands, `tdl` and `tdl-next`. You can also run it without installing:
-
-```sh
+# Or run ephemerally without global install
 npx tdl-next version
 pnpm dlx tdl-next doctor
 bunx tdl-next tui
 ```
 
+Set `TDLN_BINARY_PATH` if you want the npm launcher to invoke a custom local `tdln` binary.
+
 ## Cargo
 
-Building from source needs Rust 1.96 or newer.
+Requires Rust 1.96 or newer:
 
 ```sh
-cargo install --git https://github.com/beautifulrem/tdl-next.git --tag v0.1.0 --locked tdl-cli
+cargo install --git https://github.com/beautifulrem/tdl-next.git tdl-cli --locked
 ```
 
-This installs the `tdl` binary into `~/.cargo/bin`. To build from a clone instead:
+This installs `~/.cargo/bin/tdln`. To build from a local checkout:
 
 ```sh
 git clone https://github.com/beautifulrem/tdl-next.git
 cd tdl-next
-cargo build --release --locked --bin tdl
-./target/release/tdl version
+cargo build --release --locked --bin tdln
+./target/release/tdln version
 ```
 
-`tdl-cli` enables `default = ["tui", "serve"]`. Pass `--no-default-features` (and optionally `--features tui` or `--features serve`) to build a minimal headless binary without the fullscreen TUI and/or HTTP Range server.
+`tdl-cli` enables `default = ["tui", "serve"]`. Pass `--no-default-features` (optionally adding `--features tui` or `--features serve`) to omit `tdl-tui`, `tdl-serve`, and `ratatui` for minimal headless deployments.
 
 ## Docker
 
-Images for `linux/amd64` and `linux/arm64` are published to `ghcr.io/beautifulrem/tdl-next`. Every release is tagged with its version (for example `:v0.1.0`), and `:latest` points at the newest stable release.
-
-The image runs as a non-root user, keeps its data in `/data` and uses `/downloads` as the working directory. The OS keychain is not available in a container, so the image stores session secrets in an encrypted vault file under `/data`. Set `TDL_VAULT_PASSPHRASE` to derive the vault key from a passphrase instead of a key file stored next to the vault.
-
-Log in once, then run commands against the same volume:
+Multi-arch images (`linux/amd64`, `linux/arm64`) are published to `ghcr.io/beautifulrem/tdl-next` (`:latest` and `:vX.Y.Z`). The container runs as non-root UID `10001` (`tdln`) with `TDLN_DATA_DIR=/data` and `TDLN_DISABLE_KEYRING=1`. Pass `TDLN_VAULT_PASSPHRASE` to protect `/data/vault.enc` with an Argon2id-derived key:
 
 ```sh
 docker run --rm -it \
-  -e TDL_VAULT_PASSPHRASE="your-strong-passphrase" \
-  -v "$HOME/.tdl-docker:/data" \
+  -e TDLN_VAULT_PASSPHRASE="your-strong-passphrase" \
+  -v "$HOME/.tdl-next-docker:/data" \
   ghcr.io/beautifulrem/tdl-next:latest login -T qr
 
 docker run --rm -it \
-  -e TDL_VAULT_PASSPHRASE="your-strong-passphrase" \
-  -v "$HOME/.tdl-docker:/data" \
+  -e TDLN_VAULT_PASSPHRASE="your-strong-passphrase" \
+  -v "$HOME/.tdl-next-docker:/data" \
   -v "$PWD/downloads:/downloads" \
   ghcr.io/beautifulrem/tdl-next:latest dl -u https://t.me/telegram/458 -d /downloads
 ```
 
-## Prebuilt archives
+## Prebuilt archives & verification
 
-Each [GitHub release](https://github.com/beautifulrem/tdl-next/releases) contains:
+Every [GitHub Release](https://github.com/beautifulrem/tdl-next/releases) includes:
 
 | Asset | Target |
 |---|---|
-| `tdl_MacOS_arm64.tar.gz` | `aarch64-apple-darwin` (Apple Silicon) |
-| `tdl_MacOS_64bit.tar.gz` | `x86_64-apple-darwin` (Intel) |
-| `tdl_Linux_64bit.tar.gz` | `x86_64-unknown-linux-gnu` |
-| `tdl_Linux_arm64.tar.gz` | `aarch64-unknown-linux-gnu` |
-| `tdl_Windows_64bit.zip` | `x86_64-pc-windows-msvc` |
-| `tdl_checksums.txt` | SHA-256 digests of the archives |
+| `tdln_MacOS_arm64.tar.gz` | `aarch64-apple-darwin` |
+| `tdln_MacOS_64bit.tar.gz` | `x86_64-apple-darwin` |
+| `tdln_Linux_64bit.tar.gz` | `x86_64-unknown-linux-gnu` (glibc >= 2.28) |
+| `tdln_Linux_arm64.tar.gz` | `aarch64-unknown-linux-gnu` (glibc >= 2.28) |
+| `tdln_Windows_64bit.zip` | `x86_64-pc-windows-msvc` |
+| `tdln_checksums.txt` | SHA-256 digests of all release archives |
 
-Each archive contains the `tdl` (or `tdl.exe`) binary at its root. Extract it and put it somewhere on your `PATH`.
-
-## Verifying a download
-
-Check the SHA-256 digest of the archives you downloaded:
+Verify SHA-256 digests and GitHub SLSA build provenance before extracting:
 
 ```sh
-# Linux
-sha256sum -c tdl_checksums.txt --ignore-missing
+# Linux / macOS checksum check
+sha256sum -c tdln_checksums.txt --ignore-missing
+shasum -a 256 -c tdln_checksums.txt --ignore-missing
 
-# macOS
-shasum -a 256 -c tdl_checksums.txt --ignore-missing
-```
-
-Releases also carry GitHub build provenance attestations. Verify one with the [GitHub CLI](https://cli.github.com/):
-
-```sh
-gh attestation verify tdl_MacOS_arm64.tar.gz --repo beautifulrem/tdl-next
+# GitHub CLI provenance attestation verification
+gh attestation verify tdln_MacOS_arm64.tar.gz --repo beautifulrem/tdl-next
 ```
 
 ## Shell completions
 
-`tdl completion <SHELL>` prints a completion script to stdout. Supported shells are `bash`, `zsh`, `fish`, `powershell` and `elvish`.
+`tdln completion <SHELL>` emits completion scripts scoped to `tdln` (`_tdln`), never colliding with `_tdl`:
 
 ```sh
-# Bash
-tdl completion bash > ~/.local/share/bash-completion/completions/tdl
-
-# Zsh (any directory on your $fpath)
-tdl completion zsh > "${fpath[1]}/_tdl"
-
-# Fish
-tdl completion fish > ~/.config/fish/completions/tdl.fish
-
-# Elvish
-tdl completion elvish > ~/.config/elvish/lib/tdl.elv
+tdln completion bash > ~/.local/share/bash-completion/completions/tdln
+tdln completion zsh > "${fpath[1]}/_tdln"
+tdln completion fish > ~/.config/fish/completions/tdln.fish
+tdln completion elvish > ~/.config/elvish/lib/tdln.elv
 ```
 
 ```powershell
-tdl completion powershell >> $PROFILE
+tdln completion powershell >> $PROFILE
 ```
 
 ## Updating
 
-If you installed with the install script or a prebuilt archive, `tdl update` (alias `upgrade`) replaces the binary in place. It downloads the release archive for your platform, checks its SHA-256 digest against `tdl_checksums.txt`, then swaps the binary atomically. The directory that holds `tdl` must be writable.
+For standalone or script-installed binaries, `tdln update` (alias `upgrade`) verifies `tdln_checksums.txt` and atomically replaces the binary in place:
 
 ```sh
-# Show the current and latest version without changing anything
-tdl update --dry-run
-
-# Update after a confirmation prompt
-tdl update
-
-# Update without prompting
-tdl update --yes
-
-# Install a specific release, even if it is the version you already have
-tdl update --version v0.1.0 --force
+tdln update --dry-run                 # Check available version without modifying disk
+tdln update                           # Prompt and apply latest stable release
+tdln update --yes                     # Apply non-interactively
+tdln update --version v0.1.0 --force  # Pin or reinstall a specific tag
 ```
 
-Without `--version`, `tdl update` picks the latest stable release. It only falls back to the newest pre-release if no stable release exists.
-
-If you installed with npm, Cargo or Docker, update through that tool instead (for example `npm install -g tdl-next` or `docker pull ghcr.io/beautifulrem/tdl-next:latest`).
-
-## See also
-
-- [Quickstart](quickstart.md)
-- [CLI reference](cli.md)
-- [Security](security.md)
-- [Migrating from Go tdl](migration.md)
+For npm, Cargo, or Docker installations, upgrade with `npm update -g tdl-next`, `cargo install`, or `docker pull`.
