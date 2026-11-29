@@ -3,9 +3,8 @@
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use tdl_core::{Namespace, OriginRef, TransferState};
+use tdl_core::Namespace;
 use tdl_engine::EngineHandle;
-use tdl_protocol::{LinkTarget, ParsedLink};
 use tdl_storage::StorageHandle;
 use tokio::sync::mpsc;
 use tokio::task::JoinSet;
@@ -42,49 +41,6 @@ pub(super) fn spawn_coalesced_tasks_refresh(
         let _ = tx.send(WorkerUpdate::EngineSnapshot(Box::new(snap))).await;
         refresh_tasks_and_history(&engine, &storage, &ns, history_limit, &tx).await;
     });
-}
-
-pub(super) async fn mark_task_completed_if_still_queued(
-    storage: &StorageHandle,
-    id: tdl_core::TransferId,
-) {
-    if let Ok(Some(cur)) = storage.get_task(id).await
-        && cur.state == TransferState::Queued
-    {
-        let now_ms = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map_or(cur.updated_at_ms, |d| {
-                i64::try_from(d.as_millis()).unwrap_or(cur.updated_at_ms)
-            });
-        let _ = storage
-            .update_task_state(id, TransferState::Completed, None, None, now_ms)
-            .await;
-    }
-}
-
-pub(super) fn forward_resume_url(task: &tdl_core::TransferTask) -> Option<String> {
-    if let Some(ParsedLink {
-        ref target,
-        message_id,
-        ..
-    }) = task.source_link
-    {
-        return Some(match target {
-            LinkTarget::Username(u) => format!("https://t.me/{u}/{message_id}"),
-            LinkTarget::ChannelId(c) | LinkTarget::NumericId(c) => {
-                format!("https://t.me/c/{c}/{message_id}")
-            }
-        });
-    }
-    if let Some(ref media) = task.media
-        && let OriginRef::Message {
-            ref peer,
-            message_id,
-        } = media.origin
-    {
-        return Some(format!("https://t.me/c/{}/{message_id}", peer.id.abs()));
-    }
-    None
 }
 
 pub(super) async fn refresh_tasks_and_history(
