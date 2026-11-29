@@ -269,3 +269,47 @@ async fn writer_actor_recovers_after_transient_flush_failure_without_spinning() 
 
     storage.shutdown().await.expect("shutdown");
 }
+
+#[tokio::test]
+async fn shutdown_returns_err_promptly_without_hanging_when_pending_flush_fails() {
+    let tmp = tempdir().expect("tempdir");
+    let opts = StorageOptions {
+        bitmap_flush_interval: Duration::from_secs(60),
+        bitmap_flush_batch_size: 64,
+        ..StorageOptions::in_data_dir(tmp.path())
+    };
+    let storage = StorageHandle::open(opts).await.expect("open");
+    let clone_handle = storage.clone();
+    let task = TransferTask::new(Namespace::default(), TransferKind::Download, 8192, 100);
+    storage.upsert_task(&task).await.expect("upsert");
+
+    // Stage a pending chunk in the writer actor without triggering batch/timer flush yet.
+    storage
+        .mark_chunk_done(task.id, 8192, 0, 4096, None, 200)
+        .await
+        .expect("mark_chunk_done");
+
+    {
+        let ext_conn = rusqlite::Connection::open(storage.db_path()).expect("ext open");
+        ext_conn
+            .execute_batch(
+                "PRAGMA busy_timeout = 5000;
+                 PRAGMA legacy_alter_table = ON;
+                 ALTER TABLE chunk_bitmaps RENAME TO chunk_bitmaps_broken;",
+            )
+            .expect("break chunk_bitmaps before shutdown");
+    }
+
+    let shutdown_res = tokio::time::timeout(Duration::from_secs(2), storage.shutdown())
+        .await
+        .expect("shutdown must not deadlock waiting on writer_join when flush fails");
+    assert!(
+        shutdown_res.is_err(),
+        "shutdown must surface the pending bitmap flush error"
+    );
+
+    tokio::time::timeout(Duration::from_secs(2), clone_handle.shutdown())
+        .await
+        .expect("secondary clone shutdown must not hang")
+        .expect("already-closed handle shutdown returns Ok");
+}

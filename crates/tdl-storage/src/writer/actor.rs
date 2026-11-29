@@ -151,6 +151,11 @@ pub(crate) fn run_writer_actor(
                             flush_deadline = Instant::now() + cfg.flush_interval;
                         }
                         Err(e) => {
+                            if let WriteCommand::Shutdown { reply } = other {
+                                drop(conn);
+                                let _ = reply.send(Err(e));
+                                return;
+                            }
                             consecutive_flush_errors = consecutive_flush_errors.saturating_add(1);
                             let backoff =
                                 next_flush_backoff(cfg.flush_interval, consecutive_flush_errors);
