@@ -1,16 +1,12 @@
 use std::fs::File;
 use std::io::{Seek, SeekFrom, Write};
-use std::path::PathBuf;
+use std::path::Path;
 use std::sync::Arc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use sha2::{Digest as _, Sha256};
-use tdl_core::{
-    AppConfig, MediaDescriptor, Namespace, OriginRef, PeerIdKind, PeerRefData, TransferState,
-};
-use tdl_engine::{
-    DownloadOptions, EngineConfig, EngineHandle, KernelDownloadRequest, KernelUploadRequest,
-};
+use tdl_core::{AppConfig, Namespace, PeerIdKind, PeerRefData, TransferState};
+use tdl_engine::{DownloadOptions, EngineConfig, EngineHandle, KernelUploadRequest};
 use tdl_protocol::{BackendConfig, GrammersBackend, MtprotoBackend, ProxyConfig};
 use tdl_storage::{SecretBackendMode, SecretStore, StorageHandle, StorageOptions};
 use tdl_testkit::MockTelegramCluster;
@@ -18,8 +14,8 @@ use tempfile::tempdir;
 use tokio::task::JoinSet;
 
 use crate::bench_backend::{
-    BenchInMemBackend, default_ns, deterministic_byte, fill_deterministic, open_bench_engine,
-    sha256_file_stream,
+    BenchInMemBackend, bench_download_request, default_ns, deterministic_byte, fill_deterministic,
+    open_bench_engine, sha256_file_stream,
 };
 use crate::parity_scenarios::{BenchOutput, run_serve_ranges};
 
@@ -49,29 +45,31 @@ pub async fn run_r5_transfer_scenario(
     Ok(Some(out))
 }
 
-pub(crate) async fn setup_mtproto_engine(
+pub(crate) async fn open_mtproto_engine_in(
     cluster: &MockTelegramCluster,
-    app: AppConfig,
+    state_dir: &Path,
+    mut app: AppConfig,
     proxy: ProxyConfig,
-) -> Result<(tempfile::TempDir, EngineHandle, Arc<GrammersBackend>), Box<dyn std::error::Error>> {
-    let tmp = tempdir()?;
-    let state_dir = tmp.path().join("state");
-    let mut app_cfg = app;
-    app_cfg.data_dir = state_dir.clone();
-    let storage = StorageHandle::open(StorageOptions::in_data_dir(&state_dir)).await?;
-    let secrets = SecretStore::open(&state_dir, SecretBackendMode::EncryptedFileOnly)?;
+    progress_emit_interval: Option<Duration>,
+) -> Result<(EngineHandle, Arc<GrammersBackend>), Box<dyn std::error::Error>> {
+    app.data_dir = state_dir.to_path_buf();
+    let storage = StorageHandle::open(StorageOptions::in_data_dir(state_dir)).await?;
+    let secrets = SecretStore::open(state_dir, SecretBackendMode::EncryptedFileOnly)?;
     let backend = Arc::new(
         GrammersBackend::connect(
             cluster.build_client_session(),
             BackendConfig {
-                max_lanes_per_dc: app_cfg.pool_size,
+                max_lanes_per_dc: app.pool_size,
                 proxy,
                 ..BackendConfig::default()
             },
         )
         .await?,
     );
-    let cfg = EngineConfig::from_app_config(app_cfg)?;
+    let mut cfg = EngineConfig::from_app_config(app)?;
+    if let Some(interval) = progress_emit_interval {
+        cfg.disk.progress_emit_interval = interval;
+    }
     let engine = EngineHandle::open(
         cfg,
         storage,
@@ -80,6 +78,17 @@ pub(crate) async fn setup_mtproto_engine(
         Arc::clone(&backend) as Arc<dyn tdl_protocol::MediaPool>,
     )
     .await?;
+    Ok((engine, backend))
+}
+
+pub(crate) async fn setup_mtproto_engine(
+    cluster: &MockTelegramCluster,
+    app: AppConfig,
+    proxy: ProxyConfig,
+) -> Result<(tempfile::TempDir, EngineHandle, Arc<GrammersBackend>), Box<dyn std::error::Error>> {
+    let tmp = tempdir()?;
+    let state_dir = tmp.path().join("state");
+    let (engine, backend) = open_mtproto_engine_in(cluster, &state_dir, app, proxy, None).await?;
     Ok((tmp, engine, backend))
 }
 
@@ -111,30 +120,9 @@ async fn run_mtproto_dl(
 
     let start = Instant::now();
     for i in 0..iters {
-        let name = format!("mtp_{i}.bin");
         let res = engine
             .run_download(
-                KernelDownloadRequest {
-                    task_id: None,
-                    namespace: default_ns(),
-                    media: MediaDescriptor {
-                        file_name: Some(name.clone()),
-                        mime_type: Some("application/octet-stream".into()),
-                        size: Some(size),
-                        location: loc.clone(),
-                        origin: OriginRef::Unknown,
-                        message_date: None,
-                        grouped_id: None,
-                        caption: None,
-                    },
-                    base_dir: out_dir.clone(),
-                    relative_path: PathBuf::from(&name),
-                    create_base_dir: false,
-                    overwrite: true,
-                    restart: true,
-                    pause_on_cancel: true,
-                    takeout: None,
-                },
+                bench_download_request(out_dir.clone(), format!("mtp_{i}.bin"), size, loc.clone()),
                 engine.cancel_token(),
             )
             .await?;
@@ -184,30 +172,14 @@ async fn run_large_inmem_dl(
 
     let start = Instant::now();
     for i in 0..iters {
-        let name = format!("large_{i}.bin");
         let res = engine
             .run_download(
-                KernelDownloadRequest {
-                    task_id: None,
-                    namespace: default_ns(),
-                    media: MediaDescriptor {
-                        file_name: Some(name.clone()),
-                        mime_type: Some("application/octet-stream".into()),
-                        size: Some(size),
-                        location: backend.doc_location((i + 1) as i64),
-                        origin: OriginRef::Unknown,
-                        message_date: None,
-                        grouped_id: None,
-                        caption: None,
-                    },
-                    base_dir: out_dir.clone(),
-                    relative_path: PathBuf::from(&name),
-                    create_base_dir: false,
-                    overwrite: true,
-                    restart: true,
-                    pause_on_cancel: true,
-                    takeout: None,
-                },
+                bench_download_request(
+                    out_dir.clone(),
+                    format!("large_{i}.bin"),
+                    size,
+                    backend.doc_location((i + 1) as i64),
+                ),
                 engine.cancel_token(),
             )
             .await?;
@@ -529,27 +501,7 @@ async fn run_multi_dc(
             let name = format!("dc_{i}_{idx}.bin");
             set.spawn(async move {
                 eng.run_download(
-                    KernelDownloadRequest {
-                        task_id: None,
-                        namespace: default_ns(),
-                        media: MediaDescriptor {
-                            file_name: Some(name.clone()),
-                            mime_type: Some("application/octet-stream".into()),
-                            size: Some(SIZE),
-                            location: loc,
-                            origin: OriginRef::Unknown,
-                            message_date: None,
-                            grouped_id: None,
-                            caption: None,
-                        },
-                        base_dir: dir,
-                        relative_path: PathBuf::from(name),
-                        create_base_dir: false,
-                        overwrite: true,
-                        restart: true,
-                        pause_on_cancel: true,
-                        takeout: None,
-                    },
+                    bench_download_request(dir, name, SIZE, loc),
                     eng.cancel_token(),
                 )
                 .await
@@ -623,31 +575,9 @@ async fn run_multi_ns(
             let l = loc.clone();
             let name = format!("{ns_name}_{i}.bin");
             set.spawn(async move {
-                eng.run_download(
-                    KernelDownloadRequest {
-                        task_id: None,
-                        namespace: ns,
-                        media: MediaDescriptor {
-                            file_name: Some(name.clone()),
-                            mime_type: Some("application/octet-stream".into()),
-                            size: Some(SIZE),
-                            location: l,
-                            origin: OriginRef::Unknown,
-                            message_date: None,
-                            grouped_id: None,
-                            caption: None,
-                        },
-                        base_dir: dir,
-                        relative_path: PathBuf::from(name),
-                        create_base_dir: false,
-                        overwrite: true,
-                        restart: true,
-                        pause_on_cancel: true,
-                        takeout: None,
-                    },
-                    eng.cancel_token(),
-                )
-                .await
+                let mut req = bench_download_request(dir, name, SIZE, l);
+                req.namespace = ns;
+                eng.run_download(req, eng.cancel_token()).await
             });
         }
         while let Some(res) = set.join_next().await {

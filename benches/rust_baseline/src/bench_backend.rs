@@ -2,15 +2,15 @@ use std::collections::HashMap;
 use std::fs::File;
 use std::io::Read;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::time::Duration;
 
 use async_trait::async_trait;
 use sha2::{Digest as _, Sha256};
-use tdl_core::{AppConfig, Namespace, PeerIdKind, PeerRefData};
-use tdl_engine::{EngineConfig, EngineHandle};
+use tdl_core::{AppConfig, MediaDescriptor, Namespace, PeerIdKind, PeerRefData};
+use tdl_engine::{EngineConfig, EngineHandle, KernelDownloadRequest};
 use tdl_protocol::{
     AppConfigHints, AuthOutcome, CdnRedirectInfo, CodeToken, DcEndpointTable, DcOptionInfo,
     DialogSummary, DownloadChunk, ExportedAuth, FileLocation, ForumTopicSummary, ForwardRequest,
@@ -678,4 +678,35 @@ pub fn make_synthetic_messages(n: usize) -> Vec<MessageSummary> {
 /// Default `Namespace` helper.
 pub fn default_ns() -> Namespace {
     Namespace::default()
+}
+
+/// Builds a standard benchmark [`KernelDownloadRequest`] for `name` inside `base_dir`.
+pub fn bench_download_request(
+    base_dir: PathBuf,
+    name: impl Into<String>,
+    size: u64,
+    location: FileLocation,
+) -> KernelDownloadRequest {
+    let name = name.into();
+    KernelDownloadRequest {
+        task_id: None,
+        namespace: default_ns(),
+        media: MediaDescriptor {
+            file_name: Some(name.clone()),
+            mime_type: Some("application/octet-stream".into()),
+            size: Some(size),
+            location,
+            origin: OriginRef::Unknown,
+            message_date: None,
+            grouped_id: None,
+            caption: None,
+        },
+        base_dir,
+        relative_path: PathBuf::from(name),
+        create_base_dir: false,
+        overwrite: true,
+        restart: true,
+        pause_on_cancel: true,
+        takeout: None,
+    }
 }

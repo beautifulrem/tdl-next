@@ -1,6 +1,5 @@
 use std::fs::File;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
-use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -9,19 +8,18 @@ use tdl_core::{
     AppConfig, ExportStreamParser, FileTemplateContext, MediaDescriptor, OriginRef,
     TemplateRenderer,
 };
-use tdl_engine::{
-    EngineConfig, EngineHandle, KernelDownloadRequest, ServeAllowlist, ServeMediaEntry,
-};
-use tdl_protocol::{BackendConfig, GrammersBackend, MtprotoBackend};
+use tdl_engine::{ServeAllowlist, ServeMediaEntry};
+use tdl_protocol::ProxyConfig;
 use tdl_serve::{ServeAuthMode, ServeConfig, start_serve};
-use tdl_storage::{SecretBackendMode, SecretStore, StorageHandle, StorageOptions};
+use tdl_storage::StorageHandle;
 use tdl_testkit::MockTelegramCluster;
 use tempfile::tempdir;
 
 use crate::bench_backend::{
-    BenchInMemBackend, default_ns, deterministic_byte, open_bench_engine,
+    BenchInMemBackend, bench_download_request, deterministic_byte, open_bench_engine,
     sha256_deterministic_stream, sha256_file_stream, write_synthetic_desktop_export,
 };
+use crate::r5_transfer::open_mtproto_engine_in;
 
 pub async fn run_sanity() -> Result<(), Box<dyn std::error::Error>> {
     let tmp = tempdir()?;
@@ -47,27 +45,12 @@ pub async fn run_sanity() -> Result<(), Box<dyn std::error::Error>> {
 
         let res = engine
             .run_download(
-                KernelDownloadRequest {
-                    task_id: None,
-                    namespace: default_ns(),
-                    media: MediaDescriptor {
-                        file_name: Some(format!("sanity_{size}.bin")),
-                        mime_type: Some("application/octet-stream".into()),
-                        size: Some(size as u64),
-                        location: loc,
-                        origin: OriginRef::Unknown,
-                        message_date: None,
-                        grouped_id: None,
-                        caption: None,
-                    },
-                    base_dir: out_dir.clone(),
-                    relative_path: PathBuf::from(format!("sanity_{size}.bin")),
-                    create_base_dir: false,
-                    overwrite: true,
-                    restart: true,
-                    pause_on_cancel: true,
-                    takeout: None,
-                },
+                bench_download_request(
+                    out_dir.clone(),
+                    format!("sanity_{size}.bin"),
+                    size as u64,
+                    loc,
+                ),
                 engine.cancel_token(),
             )
             .await?;
@@ -231,56 +214,22 @@ pub async fn run_sanity() -> Result<(), Box<dyn std::error::Error>> {
         let out_dir = dir.join("out");
         std::fs::create_dir_all(&out_dir)?;
 
-        let storage = StorageHandle::open(StorageOptions::in_data_dir(&state_dir)).await?;
-        let secrets = SecretStore::open(&state_dir, SecretBackendMode::EncryptedFileOnly)?;
-        let backend = Arc::new(
-            GrammersBackend::connect(
-                cluster.build_client_session(),
-                BackendConfig {
-                    max_lanes_per_dc: 4,
-                    ..BackendConfig::default()
-                },
-            )
-            .await?,
-        );
-        let mut cfg = EngineConfig::from_app_config(AppConfig {
-            threads: 4,
-            pool_size: 4,
-            ..AppConfig::default()
-        })?;
-        cfg.disk.progress_emit_interval = Duration::from_millis(50);
-        let engine = EngineHandle::open(
-            cfg,
-            storage,
-            secrets,
-            Arc::clone(&backend) as Arc<dyn MtprotoBackend>,
-            Arc::clone(&backend) as Arc<dyn tdl_protocol::MediaPool>,
+        let (engine, backend) = open_mtproto_engine_in(
+            &cluster,
+            &state_dir,
+            AppConfig {
+                threads: 4,
+                pool_size: 4,
+                ..AppConfig::default()
+            },
+            ProxyConfig::Direct,
+            Some(Duration::from_millis(50)),
         )
         .await?;
 
         let res = engine
             .run_download(
-                KernelDownloadRequest {
-                    task_id: None,
-                    namespace: default_ns(),
-                    media: MediaDescriptor {
-                        file_name: Some("mtproto_sanity.bin".into()),
-                        mime_type: Some("application/octet-stream".into()),
-                        size: Some(1 << 20),
-                        location: loc,
-                        origin: OriginRef::Unknown,
-                        message_date: None,
-                        grouped_id: None,
-                        caption: None,
-                    },
-                    base_dir: out_dir,
-                    relative_path: PathBuf::from("mtproto_sanity.bin"),
-                    create_base_dir: false,
-                    overwrite: true,
-                    restart: true,
-                    pause_on_cancel: true,
-                    takeout: None,
-                },
+                bench_download_request(out_dir, "mtproto_sanity.bin", 1 << 20, loc),
                 engine.cancel_token(),
             )
             .await?;

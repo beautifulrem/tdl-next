@@ -1,18 +1,16 @@
 mod resume_tui;
 
-use std::path::PathBuf;
 use std::time::Instant;
 
 use sha2::{Digest as _, Sha256};
-use tdl_core::{AppConfig, MediaDescriptor, OriginRef, PeerIdKind, PeerRefData};
-use tdl_engine::KernelDownloadRequest;
+use tdl_core::{AppConfig, OriginRef, PeerIdKind, PeerRefData};
 use tdl_protocol::ProxyConfig;
 use tdl_testkit::{
-    MockChannelSpec, MockHttpProxy, MockHttpsProxy, MockMessageSpec, MockSocks5Proxy,
+    FaultRule, MockChannelSpec, MockHttpProxy, MockHttpsProxy, MockMessageSpec, MockSocks5Proxy,
     MockTelegramCluster,
 };
 
-use crate::bench_backend::{default_ns, sha256_file_stream};
+use crate::bench_backend::{bench_download_request, sha256_file_stream};
 use crate::parity_scenarios::BenchOutput;
 use crate::r5_transfer::setup_mtproto_engine;
 
@@ -26,10 +24,26 @@ pub async fn run_r5_resilience_tui_scenario(
         "R5_5a_proxy_socks5" => run_proxy_dl(scenario, ProxyKind::Socks5, iters).await?,
         "R5_5b_proxy_http_connect" => run_proxy_dl(scenario, ProxyKind::Http, iters).await?,
         "R5_5c_proxy_https_connect" => run_proxy_dl(scenario, ProxyKind::Https, iters).await?,
-        "R5_6a_fault_tcp_drop" => run_fault_tcp_drop(scenario, iters).await?,
-        "R5_6b_fault_flood_wait" => run_fault_flood_wait(scenario, iters).await?,
+        "R5_6a_fault_tcp_drop" => {
+            run_fault_download_bench(scenario, iters, 0x74, 53_001, "drop", |f| {
+                f.drop_tcp_after_get_file_requests = Some(8);
+            })
+            .await?
+        }
+        "R5_6b_fault_flood_wait" => {
+            run_fault_download_bench(scenario, iters, 0x75, 53_002, "flood", |f| {
+                f.next_flood_wait = Some((1, false));
+            })
+            .await?
+        }
         "R5_6c_fault_file_ref_expired" => run_fault_file_ref(scenario, iters).await?,
-        "R5_6d_fault_cdn_filehash" => run_fault_cdn(scenario, iters).await?,
+        "R5_6d_fault_cdn_filehash" => {
+            run_fault_download_bench(scenario, iters, 0x77, 53_004, "cdn", |f| {
+                f.cdn_redirect_files.insert(53_004);
+                f.require_reupload_once = true;
+            })
+            .await?
+        }
         "R5_6e_fault_crash_resume" => run_fault_crash_resume(scenario, iters).await?,
         "R5_7_tui_render_burst" => run_tui_burst(scenario, iters).await?,
         _ => return Ok(None),
@@ -121,30 +135,14 @@ async fn run_proxy_dl(
 
     let start = Instant::now();
     for i in 0..iters {
-        let name = format!("proxy_{i}.bin");
         let res = engine
             .run_download(
-                KernelDownloadRequest {
-                    task_id: None,
-                    namespace: default_ns(),
-                    media: MediaDescriptor {
-                        file_name: Some(name.clone()),
-                        mime_type: Some("application/octet-stream".into()),
-                        size: Some(SIZE),
-                        location: loc.clone(),
-                        origin: OriginRef::Unknown,
-                        message_date: None,
-                        grouped_id: None,
-                        caption: None,
-                    },
-                    base_dir: out_dir.clone(),
-                    relative_path: PathBuf::from(&name),
-                    create_base_dir: false,
-                    overwrite: true,
-                    restart: true,
-                    pause_on_cancel: true,
-                    takeout: None,
-                },
+                bench_download_request(
+                    out_dir.clone(),
+                    format!("proxy_{i}.bin"),
+                    SIZE,
+                    loc.clone(),
+                ),
                 engine.cancel_token(),
             )
             .await?;
@@ -173,15 +171,22 @@ async fn run_proxy_dl(
     })
 }
 
-async fn run_fault_tcp_drop(
+async fn run_fault_download_bench<F>(
     scenario: &str,
     iters: usize,
-) -> Result<BenchOutput, Box<dyn std::error::Error>> {
+    seed: u8,
+    file_id: i64,
+    file_prefix: &str,
+    mut per_iter_fault: F,
+) -> Result<BenchOutput, Box<dyn std::error::Error>>
+where
+    F: FnMut(&mut FaultRule),
+{
     const SIZE: u64 = 16 << 20;
     let cluster = MockTelegramCluster::start().await;
-    let payload = MockTelegramCluster::deterministic_bytes(SIZE as usize, 0x74);
+    let payload = MockTelegramCluster::deterministic_bytes(SIZE as usize, seed);
     let expected_hash: [u8; 32] = Sha256::digest(&payload).into();
-    let loc = cluster.seed_file(53_001, payload).await;
+    let loc = cluster.seed_file(file_id, payload).await;
     let (tmp, engine, backend) = setup_mtproto_engine(
         &cluster,
         AppConfig {
@@ -197,109 +202,15 @@ async fn run_fault_tcp_drop(
 
     let start = Instant::now();
     for i in 0..iters {
-        cluster
-            .faults
-            .update(|f| f.drop_tcp_after_get_file_requests = Some(8))
-            .await;
-        let name = format!("drop_{i}.bin");
-        let res = engine
-            .run_download(
-                KernelDownloadRequest {
-                    task_id: None,
-                    namespace: default_ns(),
-                    media: MediaDescriptor {
-                        file_name: Some(name.clone()),
-                        mime_type: None,
-                        size: Some(SIZE),
-                        location: loc.clone(),
-                        origin: OriginRef::Unknown,
-                        message_date: None,
-                        grouped_id: None,
-                        caption: None,
-                    },
-                    base_dir: out_dir.clone(),
-                    relative_path: PathBuf::from(&name),
-                    create_base_dir: false,
-                    overwrite: true,
-                    restart: true,
-                    pause_on_cancel: true,
-                    takeout: None,
-                },
-                engine.cancel_token(),
-            )
-            .await?;
-        assert_eq!(sha256_file_stream(&res.destination)?, expected_hash);
-        std::fs::remove_file(&res.destination)?;
-    }
-    let elapsed = start.elapsed();
-    engine.shutdown().await?;
-    backend.shutdown().await;
-
-    Ok(BenchOutput {
-        scenario: scenario.to_string(),
-        iters,
-        ns_per_op: elapsed.as_nanos() as f64 / iters as f64,
-        bytes_per_op: SIZE,
-        ops_per_iter: 1,
-        extra: serde_json::json!({}),
-    })
-}
-
-async fn run_fault_flood_wait(
-    scenario: &str,
-    iters: usize,
-) -> Result<BenchOutput, Box<dyn std::error::Error>> {
-    const SIZE: u64 = 16 << 20;
-    let cluster = MockTelegramCluster::start().await;
-    let payload = MockTelegramCluster::deterministic_bytes(SIZE as usize, 0x75);
-    let expected_hash: [u8; 32] = Sha256::digest(&payload).into();
-    let loc = cluster.seed_file(53_002, payload).await;
-    let (tmp, engine, backend) = setup_mtproto_engine(
-        &cluster,
-        AppConfig {
-            threads: 4,
-            pool_size: 4,
-            ..AppConfig::default()
-        },
-        ProxyConfig::Direct,
-    )
-    .await?;
-    let out_dir = tmp.path().join("out");
-    std::fs::create_dir_all(&out_dir)?;
-
-    let start = Instant::now();
-    for i in 0..iters {
-        cluster
-            .faults
-            .update(|f| f.next_flood_wait = Some((1, false)))
-            .await;
-        let name = format!("flood_{i}.bin");
-        let res = engine
-            .run_download(
-                KernelDownloadRequest {
-                    task_id: None,
-                    namespace: default_ns(),
-                    media: MediaDescriptor {
-                        file_name: Some(name.clone()),
-                        mime_type: None,
-                        size: Some(SIZE),
-                        location: loc.clone(),
-                        origin: OriginRef::Unknown,
-                        message_date: None,
-                        grouped_id: None,
-                        caption: None,
-                    },
-                    base_dir: out_dir.clone(),
-                    relative_path: PathBuf::from(&name),
-                    create_base_dir: false,
-                    overwrite: true,
-                    restart: true,
-                    pause_on_cancel: true,
-                    takeout: None,
-                },
-                engine.cancel_token(),
-            )
-            .await?;
+        cluster.faults.update(&mut per_iter_fault).await;
+        let mut req = bench_download_request(
+            out_dir.clone(),
+            format!("{file_prefix}_{i}.bin"),
+            SIZE,
+            loc.clone(),
+        );
+        req.media.mime_type = None;
+        let res = engine.run_download(req, engine.cancel_token()).await?;
         assert_eq!(sha256_file_stream(&res.destination)?, expected_hash);
         std::fs::remove_file(&res.destination)?;
     }
@@ -379,111 +290,18 @@ async fn run_fault_file_ref(
 
     let start = Instant::now();
     for i in 0..iters {
-        let name = format!("fref_{i}.bin");
-        let res = engine
-            .run_download(
-                KernelDownloadRequest {
-                    task_id: None,
-                    namespace: default_ns(),
-                    media: MediaDescriptor {
-                        file_name: Some(name.clone()),
-                        mime_type: None,
-                        size: Some(SIZE),
-                        location: stale_loc.clone(),
-                        origin: OriginRef::Message {
-                            peer: peer.clone(),
-                            message_id: 1,
-                        },
-                        message_date: None,
-                        grouped_id: None,
-                        caption: None,
-                    },
-                    base_dir: out_dir.clone(),
-                    relative_path: PathBuf::from(&name),
-                    create_base_dir: false,
-                    overwrite: true,
-                    restart: true,
-                    pause_on_cancel: true,
-                    takeout: None,
-                },
-                engine.cancel_token(),
-            )
-            .await?;
-        assert_eq!(sha256_file_stream(&res.destination)?, expected_hash);
-        std::fs::remove_file(&res.destination)?;
-    }
-    let elapsed = start.elapsed();
-    engine.shutdown().await?;
-    backend.shutdown().await;
-
-    Ok(BenchOutput {
-        scenario: scenario.to_string(),
-        iters,
-        ns_per_op: elapsed.as_nanos() as f64 / iters as f64,
-        bytes_per_op: SIZE,
-        ops_per_iter: 1,
-        extra: serde_json::json!({}),
-    })
-}
-
-async fn run_fault_cdn(
-    scenario: &str,
-    iters: usize,
-) -> Result<BenchOutput, Box<dyn std::error::Error>> {
-    const SIZE: u64 = 16 << 20;
-    let cluster = MockTelegramCluster::start().await;
-    let payload = MockTelegramCluster::deterministic_bytes(SIZE as usize, 0x77);
-    let expected_hash: [u8; 32] = Sha256::digest(&payload).into();
-    let loc = cluster.seed_file(53_004, payload).await;
-    let (tmp, engine, backend) = setup_mtproto_engine(
-        &cluster,
-        AppConfig {
-            threads: 4,
-            pool_size: 4,
-            ..AppConfig::default()
-        },
-        ProxyConfig::Direct,
-    )
-    .await?;
-    let out_dir = tmp.path().join("out");
-    std::fs::create_dir_all(&out_dir)?;
-
-    let start = Instant::now();
-    for i in 0..iters {
-        cluster
-            .faults
-            .update(|f| {
-                f.cdn_redirect_files.insert(53_004);
-                f.require_reupload_once = true;
-            })
-            .await;
-        let name = format!("cdn_{i}.bin");
-        let res = engine
-            .run_download(
-                KernelDownloadRequest {
-                    task_id: None,
-                    namespace: default_ns(),
-                    media: MediaDescriptor {
-                        file_name: Some(name.clone()),
-                        mime_type: None,
-                        size: Some(SIZE),
-                        location: loc.clone(),
-                        origin: OriginRef::Unknown,
-                        message_date: None,
-                        grouped_id: None,
-                        caption: None,
-                    },
-                    base_dir: out_dir.clone(),
-                    relative_path: PathBuf::from(&name),
-                    create_base_dir: false,
-                    overwrite: true,
-                    restart: true,
-                    pause_on_cancel: true,
-                    takeout: None,
-                },
-                engine.cancel_token(),
-            )
-            .await?;
+        let mut req = bench_download_request(
+            out_dir.clone(),
+            format!("fref_{i}.bin"),
+            SIZE,
+            stale_loc.clone(),
+        );
+        req.media.mime_type = None;
+        req.media.origin = OriginRef::Message {
+            peer: peer.clone(),
+            message_id: 1,
+        };
+        let res = engine.run_download(req, engine.cancel_token()).await?;
         assert_eq!(sha256_file_stream(&res.destination)?, expected_hash);
         std::fs::remove_file(&res.destination)?;
     }

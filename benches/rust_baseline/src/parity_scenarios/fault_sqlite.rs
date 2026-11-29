@@ -1,18 +1,17 @@
-use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use tdl_core::{
-    AppConfig, MediaDescriptor, OriginRef, PeerIdKind, PeerRefData, TransferId, TransferKind,
-    TransferState, TransferTask,
+    AppConfig, PeerIdKind, PeerRefData, TransferId, TransferKind, TransferState, TransferTask,
 };
-use tdl_engine::{DownloadOptions, KernelDownloadRequest};
+use tdl_engine::DownloadOptions;
 use tdl_storage::StorageHandle;
 use tempfile::tempdir;
 use tokio::task::JoinSet;
 
 use crate::bench_backend::{
-    BenchFaultConfig, BenchInMemBackend, default_ns, fill_deterministic, open_bench_engine,
+    BenchFaultConfig, BenchInMemBackend, bench_download_request, default_ns, fill_deterministic,
+    open_bench_engine,
 };
 
 use super::BenchOutput;
@@ -234,30 +233,14 @@ pub(super) async fn run_f2_stalled(
 
     let start = Instant::now();
     for i in 0..iters {
-        let name = format!("f2_{i}.bin");
         let res = engine
             .run_download(
-                KernelDownloadRequest {
-                    task_id: None,
-                    namespace: default_ns(),
-                    media: MediaDescriptor {
-                        file_name: Some(name.clone()),
-                        mime_type: Some("application/octet-stream".into()),
-                        size: Some(FILE_SIZE),
-                        location: backend.doc_location(1),
-                        origin: OriginRef::Unknown,
-                        message_date: None,
-                        grouped_id: None,
-                        caption: None,
-                    },
-                    base_dir: out_dir.clone(),
-                    relative_path: PathBuf::from(&name),
-                    create_base_dir: false,
-                    overwrite: true,
-                    restart: true,
-                    pause_on_cancel: true,
-                    takeout: None,
-                },
+                bench_download_request(
+                    out_dir.clone(),
+                    format!("f2_{i}.bin"),
+                    FILE_SIZE,
+                    backend.doc_location(1),
+                ),
                 engine.cancel_token(),
             )
             .await?;

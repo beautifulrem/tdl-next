@@ -5,21 +5,20 @@ use std::time::{Duration, Instant};
 use ratatui::Terminal;
 use ratatui::backend::TestBackend;
 use sha2::{Digest as _, Sha256};
-use tdl_core::{AppConfig, MediaDescriptor, OriginRef, TransferId, TransferKind, TransferState};
-use tdl_engine::{
-    CancelToken, EngineConfig, EngineEvent, EngineHandle, KernelDownloadRequest,
-    TaskProgressSnapshot,
-};
-use tdl_protocol::{BackendConfig, GrammersBackend, MtprotoBackend};
-use tdl_storage::{SecretBackendMode, SecretStore, StorageHandle, StorageOptions};
+use tdl_core::{AppConfig, TransferId, TransferKind, TransferState};
+use tdl_engine::{CancelToken, EngineEvent, TaskProgressSnapshot};
+use tdl_protocol::ProxyConfig;
 use tdl_testkit::MockTelegramCluster;
 use tdl_tui::{
     TuiApp, TuiColorMode, TuiConfig, TuiTheme, TuiView, WorkerUpdate, render, spawn_worker,
 };
 use tempfile::tempdir;
 
-use crate::bench_backend::{BenchInMemBackend, default_ns, open_bench_engine, sha256_file_stream};
+use crate::bench_backend::{
+    BenchInMemBackend, bench_download_request, default_ns, open_bench_engine, sha256_file_stream,
+};
 use crate::parity_scenarios::BenchOutput;
+use crate::r5_transfer::open_mtproto_engine_in;
 
 pub(super) async fn run_fault_crash_resume(
     scenario: &str,
@@ -41,36 +40,29 @@ pub(super) async fn run_fault_crash_resume(
         let task_id = TransferId::new();
         let name = format!("resume_{i}.bin");
 
+        let make_resume_req = || {
+            let mut req = bench_download_request(out_dir.clone(), name.clone(), SIZE, loc.clone());
+            req.task_id = Some(task_id);
+            req.media.mime_type = None;
+            req.restart = false;
+            req
+        };
+
         cluster
             .faults
             .update(|f| f.chunk_delay = Some(Duration::from_millis(20)))
             .await;
         {
-            let storage = StorageHandle::open(StorageOptions::in_data_dir(&state_dir)).await?;
-            let secrets = SecretStore::open(&state_dir, SecretBackendMode::EncryptedFileOnly)?;
-            let backend = Arc::new(
-                GrammersBackend::connect(
-                    cluster.build_client_session(),
-                    BackendConfig {
-                        max_lanes_per_dc: 4,
-                        ..BackendConfig::default()
-                    },
-                )
-                .await?,
-            );
-            let mut cfg = EngineConfig::from_app_config(AppConfig {
-                data_dir: state_dir.clone(),
-                threads: 4,
-                pool_size: 4,
-                ..AppConfig::default()
-            })?;
-            cfg.disk.progress_emit_interval = Duration::ZERO;
-            let engine = EngineHandle::open(
-                cfg,
-                storage,
-                secrets,
-                Arc::clone(&backend) as Arc<dyn MtprotoBackend>,
-                Arc::clone(&backend) as Arc<dyn tdl_protocol::MediaPool>,
+            let (engine, backend) = open_mtproto_engine_in(
+                &cluster,
+                &state_dir,
+                AppConfig {
+                    threads: 4,
+                    pool_size: 4,
+                    ..AppConfig::default()
+                },
+                ProxyConfig::Direct,
+                Some(Duration::ZERO),
             )
             .await?;
 
@@ -88,32 +80,7 @@ pub(super) async fn run_fault_crash_resume(
                 }
             });
 
-            let _ = engine
-                .run_download(
-                    KernelDownloadRequest {
-                        task_id: Some(task_id),
-                        namespace: default_ns(),
-                        media: MediaDescriptor {
-                            file_name: Some(name.clone()),
-                            mime_type: None,
-                            size: Some(SIZE),
-                            location: loc.clone(),
-                            origin: OriginRef::Unknown,
-                            message_date: None,
-                            grouped_id: None,
-                            caption: None,
-                        },
-                        base_dir: out_dir.clone(),
-                        relative_path: PathBuf::from(&name),
-                        create_base_dir: false,
-                        overwrite: true,
-                        restart: false,
-                        pause_on_cancel: true,
-                        takeout: None,
-                    },
-                    cancel,
-                )
-                .await;
+            let _ = engine.run_download(make_resume_req(), cancel).await;
             engine.shutdown().await?;
             backend.shutdown().await;
         }
@@ -121,59 +88,22 @@ pub(super) async fn run_fault_crash_resume(
         cluster.faults.update(|f| f.chunk_delay = None).await;
         let t0 = Instant::now();
         {
-            let storage = StorageHandle::open(StorageOptions::in_data_dir(&state_dir)).await?;
-            let secrets = SecretStore::open(&state_dir, SecretBackendMode::EncryptedFileOnly)?;
-            let backend = Arc::new(
-                GrammersBackend::connect(
-                    cluster.build_client_session(),
-                    BackendConfig {
-                        max_lanes_per_dc: 4,
-                        ..BackendConfig::default()
-                    },
-                )
-                .await?,
-            );
-            let cfg = EngineConfig::from_app_config(AppConfig {
-                data_dir: state_dir.clone(),
-                threads: 4,
-                pool_size: 4,
-                ..AppConfig::default()
-            })?;
-            let engine = EngineHandle::open(
-                cfg,
-                storage,
-                secrets,
-                Arc::clone(&backend) as Arc<dyn MtprotoBackend>,
-                Arc::clone(&backend) as Arc<dyn tdl_protocol::MediaPool>,
+            let (engine, backend) = open_mtproto_engine_in(
+                &cluster,
+                &state_dir,
+                AppConfig {
+                    threads: 4,
+                    pool_size: 4,
+                    ..AppConfig::default()
+                },
+                ProxyConfig::Direct,
+                None,
             )
             .await?;
             engine.reconcile_on_startup().await?;
 
             let res = engine
-                .run_download(
-                    KernelDownloadRequest {
-                        task_id: Some(task_id),
-                        namespace: default_ns(),
-                        media: MediaDescriptor {
-                            file_name: Some(name.clone()),
-                            mime_type: None,
-                            size: Some(SIZE),
-                            location: loc.clone(),
-                            origin: OriginRef::Unknown,
-                            message_date: None,
-                            grouped_id: None,
-                            caption: None,
-                        },
-                        base_dir: out_dir.clone(),
-                        relative_path: PathBuf::from(&name),
-                        create_base_dir: false,
-                        overwrite: true,
-                        restart: false,
-                        pause_on_cancel: true,
-                        takeout: None,
-                    },
-                    engine.cancel_token(),
-                )
+                .run_download(make_resume_req(), engine.cancel_token())
                 .await?;
             total_ns += t0.elapsed().as_nanos();
             last_resumed = res.resumed_bytes;

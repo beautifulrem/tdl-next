@@ -3,7 +3,6 @@ mod fault_sqlite;
 use std::fs::File;
 use std::io::{BufWriter, Write};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
-use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Instant;
 
@@ -12,13 +11,13 @@ use tdl_core::{
     AppConfig, ExportStreamParser, FileTemplateContext, MediaDescriptor, OriginRef, PeerIdKind,
     PeerRefData, TemplateRenderer,
 };
-use tdl_engine::{DownloadOptions, KernelDownloadRequest, ServeAllowlist, ServeMediaEntry};
+use tdl_engine::{DownloadOptions, ServeAllowlist, ServeMediaEntry};
 use tdl_serve::{ServeAuthMode, ServeConfig, start_serve};
 use tempfile::tempdir;
 
 use crate::bench_backend::{
-    BenchInMemBackend, default_ns, fill_deterministic, make_synthetic_messages, open_bench_engine,
-    write_synthetic_desktop_export,
+    BenchInMemBackend, bench_download_request, default_ns, fill_deterministic,
+    make_synthetic_messages, open_bench_engine, write_synthetic_desktop_export,
 };
 
 use fault_sqlite::{
@@ -107,30 +106,14 @@ async fn run_single_dl(
 
     let start = Instant::now();
     for i in 0..iters {
-        let name = format!("f_{i}.bin");
         let res = engine
             .run_download(
-                KernelDownloadRequest {
-                    task_id: None,
-                    namespace: default_ns(),
-                    media: MediaDescriptor {
-                        file_name: Some(name.clone()),
-                        mime_type: Some("application/octet-stream".into()),
-                        size: Some(file_size),
-                        location: backend.doc_location((i + 1) as i64),
-                        origin: OriginRef::Unknown,
-                        message_date: None,
-                        grouped_id: None,
-                        caption: None,
-                    },
-                    base_dir: out_dir.clone(),
-                    relative_path: PathBuf::from(&name),
-                    create_base_dir: false,
-                    overwrite: true,
-                    restart: true,
-                    pause_on_cancel: true,
-                    takeout: None,
-                },
+                bench_download_request(
+                    out_dir.clone(),
+                    format!("f_{i}.bin"),
+                    file_size,
+                    backend.doc_location((i + 1) as i64),
+                ),
                 engine.cancel_token(),
             )
             .await?;
