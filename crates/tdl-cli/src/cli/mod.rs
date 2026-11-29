@@ -27,7 +27,7 @@ pub struct Cli {
 
 #[derive(Debug, Clone, Default, Args)]
 pub struct GlobalArgs {
-    /// Account/storage namespace (env: TDLN_NS)
+    /// Account/storage namespace
     #[arg(
         short = 'n',
         long = "ns",
@@ -37,7 +37,7 @@ pub struct GlobalArgs {
     )]
     pub ns: Option<String>,
 
-    /// Storage backend spec, e.g. sqlite or type=sqlite,path=... (env: TDLN_STORAGE)
+    /// Storage backend spec, e.g. sqlite or type=sqlite,path=...
     #[arg(
         long = "storage",
         global = true,
@@ -46,7 +46,7 @@ pub struct GlobalArgs {
     )]
     pub storage: Option<String>,
 
-    /// Proxy URL (socks5://, http://, https://) (env: TDLN_PROXY)
+    /// Proxy URL (socks5://, http://, https://)
     #[arg(
         long = "proxy",
         global = true,
@@ -57,7 +57,7 @@ pub struct GlobalArgs {
     )]
     pub proxy: Option<String>,
 
-    /// NTP server (host or host:port) for clock offset sync (env: TDLN_NTP)
+    /// NTP server (host or host:port) for clock offset sync
     #[arg(
         long = "ntp",
         global = true,
@@ -67,7 +67,7 @@ pub struct GlobalArgs {
     )]
     pub ntp: Option<String>,
 
-    /// Reconnect timeout duration, e.g. 5m, 30s, 0 (env: TDLN_RECONNECT_TIMEOUT)
+    /// Reconnect timeout duration, e.g. 5m, 30s, 0
     #[arg(
         long = "reconnect-timeout",
         global = true,
@@ -76,7 +76,7 @@ pub struct GlobalArgs {
     )]
     pub reconnect_timeout: Option<String>,
 
-    /// Max transfer workers per item (1..=64) (env: TDLN_THREADS)
+    /// Max transfer workers per item (1..=64)
     #[arg(
         short = 't',
         long = "threads",
@@ -86,7 +86,7 @@ pub struct GlobalArgs {
     )]
     pub threads: Option<usize>,
 
-    /// Max concurrent transfer tasks (1..=64) (env: TDLN_LIMIT)
+    /// Max concurrent transfer tasks (1..=64)
     #[arg(
         short = 'l',
         long = "limit",
@@ -96,11 +96,11 @@ pub struct GlobalArgs {
     )]
     pub limit: Option<usize>,
 
-    /// DC media connection pool size (1..=64) (env: TDLN_POOL)
+    /// DC media connection pool size (1..=64)
     #[arg(long = "pool", global = true, env = "TDLN_POOL", value_name = "N")]
     pub pool: Option<usize>,
 
-    /// Delay between tasks, e.g. 500ms, 1s (env: TDLN_DELAY)
+    /// Delay between tasks, e.g. 500ms, 1s
     #[arg(
         long = "delay",
         global = true,
@@ -109,7 +109,7 @@ pub struct GlobalArgs {
     )]
     pub delay: Option<String>,
 
-    /// Download/upload chunk size in bytes (env: TDLN_SIZE)
+    /// Download/upload chunk size in bytes
     #[arg(
         short = 's',
         long = "size",
@@ -119,7 +119,7 @@ pub struct GlobalArgs {
     )]
     pub size: Option<i32>,
 
-    /// Output filename template (env: TDLN_TEMPLATE)
+    /// Output filename template
     #[arg(
         long = "template",
         global = true,
@@ -128,7 +128,7 @@ pub struct GlobalArgs {
     )]
     pub template: Option<String>,
 
-    /// Enable diagnostic debug logging and verbose progress details (env: TDLN_DEBUG)
+    /// Enable diagnostic debug logging and verbose progress details
     #[arg(
         long = "debug",
         global = true,
@@ -142,7 +142,7 @@ pub struct GlobalArgs {
     #[arg(long = "verbose", global = true, action = ArgAction::SetTrue)]
     pub verbose: bool,
 
-    /// Disable CPU/Memory/RSS process stats line in inline progress (env: TDLN_DISABLE_PROGRESS_PS)
+    /// Disable CPU/Memory/RSS process stats line in inline progress
     #[arg(
         long = "disable-progress-ps",
         global = true,
