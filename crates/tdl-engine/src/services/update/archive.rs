@@ -1,5 +1,5 @@
-use std::fs::{File, OpenOptions};
-use std::io::{ErrorKind, Read, Seek, Write};
+use std::fs::File;
+use std::io::{Read, Seek, Write};
 use std::path::{Component, Path, PathBuf};
 
 use flate2::read::GzDecoder;
@@ -58,73 +58,92 @@ pub(super) fn resolve_and_preflight_executable(
         .map(Path::to_path_buf)
         .unwrap_or(parent_dir);
 
-    probe_dir_writable(&resolved_parent, file_name)?;
+    probe_dir_writable(&resolved_parent)?;
 
     Ok((resolved_exe, resolved_parent))
 }
 
-fn probe_dir_writable(dir: &Path, file_name: &std::ffi::OsStr) -> Result<(), EngineError> {
-    let pid = std::process::id();
-    let probe_name = format!(".{}.write_probe.{pid}", file_name.to_string_lossy());
-    let probe_path = dir.join(probe_name);
-    let mut opts = OpenOptions::new();
-    opts.write(true).create_new(true);
-    match opts.open(&probe_path) {
-        Ok(file) => {
-            drop(file);
-            let _ = std::fs::remove_file(&probe_path);
-            Ok(())
-        }
-        Err(e) if e.kind() == ErrorKind::AlreadyExists => Ok(()),
-        Err(e) => Err(EngineError::from_io_with_path(dir.display().to_string(), e)),
-    }
+fn probe_dir_writable(dir: &Path) -> Result<(), EngineError> {
+    let probe = NamedTempFile::new_in(dir)
+        .map_err(|e| EngineError::from_io_with_path(dir.display().to_string(), e))?;
+    probe
+        .close()
+        .map_err(|e| EngineError::from_io_with_path(dir.display().to_string(), e))
 }
 
+const MAX_TARGZ_DECOMPRESSED_BYTES: u64 = MAX_BINARY_BYTES.saturating_mul(2);
+
 /// Extracts `bin_name` from a `.tar.gz` file into `out_file`, rejecting traversal, symlinks,
-/// hardlinks, and oversized payloads.
+/// hardlinks, and oversized payloads or decompression bombs.
 pub fn extract_binary_from_targz(
     archive_file: &File,
     bin_name: &str,
     out_file: &mut File,
 ) -> Result<(), EngineError> {
+    extract_binary_from_targz_bounded(
+        archive_file,
+        bin_name,
+        out_file,
+        MAX_BINARY_BYTES,
+        MAX_TARGZ_DECOMPRESSED_BYTES,
+    )
+}
+
+fn extract_binary_from_targz_bounded(
+    archive_file: &File,
+    bin_name: &str,
+    out_file: &mut File,
+    max_binary_bytes: u64,
+    max_stream_bytes: u64,
+) -> Result<(), EngineError> {
     let mut cloned = archive_file.try_clone()?;
     cloned.rewind()?;
-    let gz = GzDecoder::new(cloned);
+    let gz = GzDecoder::new(cloned).take(max_stream_bytes.saturating_add(1));
     let mut archive = Archive::new(gz);
     let mut found = false;
 
-    let entries = archive
-        .entries()
-        .map_err(|e| EngineError::Integrity(format!("invalid tar.gz archive: {e}")))?;
+    let scan_res: Result<(), EngineError> = (|| {
+        let entries = archive
+            .entries()
+            .map_err(|e| EngineError::Integrity(format!("invalid tar.gz archive: {e}")))?;
 
-    for entry_res in entries {
-        let mut entry =
-            entry_res.map_err(|e| EngineError::Integrity(format!("corrupt tar entry: {e}")))?;
-        let entry_type = entry.header().entry_type();
-        if entry_type.is_symlink() || entry_type.is_hard_link() {
-            return Err(EngineError::UnsafePath(
-                "update archive contains forbidden symlink or hardlink entry".to_string(),
-            ));
-        }
-
-        let path = entry
-            .path()
-            .map_err(|e| EngineError::UnsafePath(format!("invalid tar entry path: {e}")))?;
-        let single_name = validate_archive_entry_path(&path)?;
-
-        if !entry_type.is_file() {
-            continue;
-        }
-        if single_name.as_deref() == Some(bin_name) {
-            if found {
-                return Err(EngineError::Integrity(format!(
-                    "archive contains duplicate '{bin_name}' entries"
-                )));
+        for entry_res in entries {
+            let mut entry =
+                entry_res.map_err(|e| EngineError::Integrity(format!("corrupt tar entry: {e}")))?;
+            let entry_type = entry.header().entry_type();
+            if entry_type.is_symlink() || entry_type.is_hard_link() {
+                return Err(EngineError::UnsafePath(
+                    "update archive contains forbidden symlink or hardlink entry".to_string(),
+                ));
             }
-            copy_bounded(&mut entry, out_file, MAX_BINARY_BYTES)?;
-            found = true;
+
+            let path = entry
+                .path()
+                .map_err(|e| EngineError::UnsafePath(format!("invalid tar entry path: {e}")))?;
+            let single_name = validate_archive_entry_path(&path)?;
+
+            if !entry_type.is_file() {
+                continue;
+            }
+            if single_name.as_deref() == Some(bin_name) {
+                if found {
+                    return Err(EngineError::Integrity(format!(
+                        "archive contains duplicate '{bin_name}' entries"
+                    )));
+                }
+                copy_bounded(&mut entry, out_file, max_binary_bytes)?;
+                found = true;
+            }
         }
+        Ok(())
+    })();
+
+    if archive.into_inner().limit() == 0 {
+        return Err(EngineError::Integrity(format!(
+            "tar.gz decompressed stream exceeds size limit of {max_stream_bytes} bytes"
+        )));
     }
+    scan_res?;
 
     if !found {
         return Err(EngineError::NotFound(format!(
@@ -292,5 +311,54 @@ pub(super) fn swap_executable_atomically(
         }
         let _ = std::fs::remove_file(&old_path);
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use flate2::Compression;
+    use flate2::write::GzEncoder;
+
+    #[test]
+    fn targz_rejects_oversized_preceding_dummy_entry_stream_bomb() {
+        let mut tar_gz = NamedTempFile::new().expect("tmp targz");
+        {
+            let enc = GzEncoder::new(tar_gz.as_file_mut(), Compression::fast());
+            let mut builder = tar::Builder::new(enc);
+
+            // Preceding non-matching entry (256 KiB of zeros compresses tiny, exceeds 64 KiB cap).
+            let dummy = vec![0u8; 256 * 1024];
+            let mut hdr = tar::Header::new_gnu();
+            hdr.set_size(dummy.len() as u64);
+            hdr.set_mode(0o644);
+            hdr.set_cksum();
+            builder
+                .append_data(&mut hdr, "padding.bin", dummy.as_slice())
+                .expect("append dummy");
+
+            let bin_bytes = b"real-binary";
+            let mut bhdr = tar::Header::new_gnu();
+            bhdr.set_size(bin_bytes.len() as u64);
+            bhdr.set_mode(0o755);
+            bhdr.set_cksum();
+            builder
+                .append_data(&mut bhdr, "tdln", &bin_bytes[..])
+                .expect("append tdln");
+
+            let enc = builder.into_inner().expect("finish tar");
+            enc.finish().expect("finish gz");
+        }
+
+        let mut out = NamedTempFile::new().expect("tmp out");
+        let err = extract_binary_from_targz_bounded(
+            tar_gz.as_file(),
+            "tdln",
+            out.as_file_mut(),
+            32 * 1024,
+            64 * 1024,
+        )
+        .expect_err("must reject stream exceeding max_stream_bytes");
+        assert!(matches!(err, EngineError::Integrity(_)), "got {err:?}");
     }
 }
