@@ -119,6 +119,37 @@ def test_f08_t1_logout_single_namespace_preserves_siblings(
         ), f"Expected auth/session failure after logout, got:\n{unauth_err}"
 
 
+def test_f08_t1_positional_logout_non_active_namespace_revokes_remote(
+    tdl_bin: Path,
+    runner: TdlRunner,
+    sandbox: Sandbox,
+) -> None:
+    with MultiDcMockCluster() as cluster:
+        seed_authenticated_env(cluster, sandbox, tdl_bin, ns="work")
+        cluster.state.self_user = MockUser(id=2002, username="pers_u", phone="8613800000002")
+        seed_authenticated_env(
+            cluster, sandbox, tdl_bin, ns="personal", phone="+8613800000002"
+        )
+
+        cluster.clear_audit()
+        # Positional NAMESPACE without -n: the engine is not bound to the active
+        # session for that namespace, but logout must still revoke it remotely.
+        res = runner.run(
+            ["logout", "personal", "--json"], env=cluster.dc_map_env()
+        ).assert_ok()
+        payload = res.json()
+        assert payload is not None
+        assert payload.get("remote_logged_out") is True, payload
+        assert payload.get("local_purged") is True, payload
+        assert any(
+            e.rpc_name == "auth.logOut" for e in cluster.state.audit_log
+        ), "mock DC must record auth.logOut for positional non-active logout"
+
+        acct_res = runner.run(["account", "ls", "--json"]).assert_ok()
+        assert "personal" not in acct_res.stdout
+        assert "work" in acct_res.stdout
+
+
 def test_f08_t1_cli_ns_flag_overrides_tdl_ns_env(
     tdl_bin: Path,
     runner: TdlRunner,

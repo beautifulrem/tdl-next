@@ -369,6 +369,13 @@ pub async fn run_logout(
 ) -> Result<CliExit, CliError> {
     let target_ns = args.namespace.as_deref().map(Namespace::new).transpose()?;
 
+    // Bind the engine to the logout target so the session is revoked remotely
+    // (remote auth.logOut only runs for the engine's bound namespace).
+    let mut app = app;
+    if let Some(ns) = &target_ns {
+        app.namespace = ns.clone();
+    }
+
     let cancel = CancelToken::new();
     let local_sig = spawn_cancel_watcher(cancel.clone(), sig_num);
     let boot = bootstrap_engine_cancellable(
@@ -379,7 +386,7 @@ pub async fn run_logout(
         &local_sig,
     )
     .await?;
-    let res = run_cancellable(&cancel, &local_sig, boot.engine.logout(target_ns.as_ref())).await;
+    let res = run_cancellable(&cancel, &local_sig, boot.engine.logout(None)).await;
     let summary = shutdown_after_run(boot, &local_sig, res).await?;
 
     if output.json {

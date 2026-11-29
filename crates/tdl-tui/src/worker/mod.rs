@@ -567,11 +567,36 @@ async fn run_worker_loop(
                         if target_is_active {
                             quiesce_worker_tasks(&mut bg_tasks, &engine, &storage).await;
                         }
+                        let temp = if target_is_active {
+                            None
+                        } else if let Some(target) = ns.as_ref() {
+                            build_engine_for_namespace(
+                                engine.config(),
+                                &base_app_profile,
+                                configured_ntp.as_deref(),
+                                &storage,
+                                engine.secrets(),
+                                target,
+                                &cancel,
+                            )
+                            .await
+                            .ok()
+                        } else {
+                            None
+                        };
+                        let (logout_eng, logout_ns) = match &temp {
+                            Some((e, _)) => (e, None),
+                            None => (&engine, ns.as_ref()),
+                        };
                         let logout_res = tokio::select! {
                             biased;
                             () = cancel.cancelled() => break,
-                            res = engine.logout(ns.as_ref()) => res,
+                            res = logout_eng.logout(logout_ns) => res,
                         };
+                        if let Some((temp_eng, temp_backend)) = temp {
+                            temp_eng.persist_resolved_peers().await;
+                            temp_backend.shutdown().await;
+                        }
                         match logout_res {
                             Ok(summary) => {
                                 if target_is_active {

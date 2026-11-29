@@ -187,6 +187,14 @@ pub(crate) async fn logout(
                 });
             }
         }
+    } else {
+        engine.bus().emit(EngineEvent::LogNotice {
+            level: NoticeLevel::Warn,
+            task_id: None,
+            message: format!(
+                "remote session for namespace '{target_ns}' was not revoked; purging local state"
+            ),
+        });
     }
 
     engine

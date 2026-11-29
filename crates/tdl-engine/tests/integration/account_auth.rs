@@ -558,10 +558,26 @@ async fn account_list_namespaces_and_logout_isolation_and_unreachable_graceful()
         2
     );
 
-    // Logout non-active namespace ("work"): does NOT revoke active backend session
+    // Logout non-active namespace ("work"): does NOT revoke active backend session,
+    // and emits a warning that the remote session was not revoked
+    let mut rx_work = engine.subscribe();
     let out_work = engine.logout(Some(&work_ns)).await.expect("logout work");
     assert!(!out_work.remote_logged_out);
     assert!(out_work.local_purged);
+    let mut saw_not_revoked_warn = false;
+    while let Ok(ev) = rx_work.try_recv() {
+        if let EngineEvent::LogNotice { level, message, .. } = ev
+            && level == NoticeLevel::Warn
+            && message.contains("was not revoked")
+            && message.contains("work")
+        {
+            saw_not_revoked_warn = true;
+        }
+    }
+    assert!(
+        saw_not_revoked_warn,
+        "non-active logout must warn that the remote session was not revoked"
+    );
     assert!(
         engine
             .backend()

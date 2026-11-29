@@ -115,7 +115,7 @@ tdln logout [NAMESPACE]
 tdln account logout [NAMESPACE]
 ```
 
-Logs out of `NAMESPACE` (defaulting to `-n` / `TDLN_NS`) and deletes its session snapshot and secret-store credentials.
+Logs out of `NAMESPACE` (defaulting to `-n` / `TDLN_NS`) and deletes its session snapshot and secret-store credentials. Logout revokes the session on Telegram (`auth.logOut`) and falls back to local purge with a warning if the remote revocation fails.
 
 ### tdln download
 
