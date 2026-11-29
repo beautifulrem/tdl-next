@@ -2,7 +2,9 @@ use std::io::{self, BufWriter, IsTerminal, Stdout, Write};
 use std::sync::Once;
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use crossterm::event::{DisableMouseCapture, EnableMouseCapture};
+use crossterm::event::{
+    DisableBracketedPaste, DisableMouseCapture, EnableBracketedPaste, EnableMouseCapture,
+};
 use crossterm::execute;
 use crossterm::terminal::{
     EnterAlternateScreen, LeaveAlternateScreen, disable_raw_mode, enable_raw_mode,
@@ -31,7 +33,12 @@ pub fn restore_terminal_best_effort(mouse_enabled: bool) {
     if mouse_enabled {
         let _ = execute!(stdout, DisableMouseCapture);
     }
-    let _ = execute!(stdout, crossterm::cursor::Show, LeaveAlternateScreen);
+    let _ = execute!(
+        stdout,
+        DisableBracketedPaste,
+        crossterm::cursor::Show,
+        LeaveAlternateScreen
+    );
     let _ = stdout.flush();
     let _ = disable_raw_mode();
 }
@@ -49,8 +56,8 @@ fn install_panic_hook_once() {
     });
 }
 
-/// Crash-safe RAII guard managing raw mode, alternate screen, cursor visibility,
-/// optional mouse capture, and chained panic-hook restoration.
+/// Crash-safe RAII guard managing raw mode, alternate screen, bracketed paste, cursor
+/// visibility, optional mouse capture, and chained panic-hook restoration.
 #[derive(Debug)]
 pub struct TerminalGuard {
     terminal: Terminal<CrosstermBackend<BufWriter<Stdout>>>,
@@ -67,7 +74,12 @@ impl TerminalGuard {
 
         let mut stdout = io::stdout();
         let setup_res = (|| -> io::Result<()> {
-            execute!(stdout, EnterAlternateScreen, crossterm::cursor::Hide)?;
+            execute!(
+                stdout,
+                EnterAlternateScreen,
+                EnableBracketedPaste,
+                crossterm::cursor::Hide
+            )?;
             if mouse_enabled {
                 execute!(stdout, EnableMouseCapture)?;
             }

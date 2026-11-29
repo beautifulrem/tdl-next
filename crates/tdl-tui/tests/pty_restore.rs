@@ -215,6 +215,7 @@ def assert_alt_and_cursor_restored(raw: bytes, label: str):
     assert b"\x1b[?25l" in raw, f"{label}: missing hide cursor"
     assert b"\x1b[?1049l" in raw, f"{label}: missing leave alt screen"
     assert b"\x1b[?25h" in raw, f"{label}: missing show cursor"
+    assert raw.rfind(b"\x1b[?2004l") > raw.rfind(b"\x1b[?2004h") >= 0, f"{label}: bracketed paste not restored"
     assert raw.rfind(b"\x1b[?1049l") > raw.rfind(b"\x1b[?1049h"), f"{label}: alt screen not restored last"
     assert raw.rfind(b"\x1b[?25h") > raw.rfind(b"\x1b[?25l"), f"{label}: cursor not shown last"
 
@@ -223,6 +224,9 @@ proc, fd = spawn_pty("quit", 90, 26)
 out = read_until(fd, rb"Transfers")
 os.write(fd, b"\t\t?\x1b\x1b[<0;18;1M\x1b[<0;18;1m\x1b[<65;20;10M")
 time.sleep(0.15)
+os.write(fd, b"\x1b[200~q\r\x1b[201~")
+time.sleep(0.3)
+assert proc.poll() is None, "pasted 'q' must not be treated as the quit key"
 os.write(fd, b"q")
 rc, rest, ok_t = drain_after_exit(fd, proc)
 os.close(fd)
