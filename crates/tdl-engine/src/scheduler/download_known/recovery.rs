@@ -1,13 +1,13 @@
 use std::sync::atomic::Ordering;
 
-use tdl_core::{ChunkBitmap, TransferKind, TransferState};
-use tdl_protocol::ProtocolError;
+use tdl_core::{ChunkBitmap, TransferState};
 
 use super::{DownloadSharedState, QueuedChunk};
 use crate::cancel::CancelToken;
 use crate::disk::BoundedDiskWriter;
 use crate::error::EngineError;
-use crate::events::{EngineEvent, NoticeLevel, TaskProgressSnapshot};
+use crate::events::{EngineEvent, NoticeLevel};
+use crate::scheduler::download_common::{DownloadProgressParams, FloodStateTarget};
 use crate::scheduler::{TransferKernel, now_unix_ms, select_matching_media};
 
 impl TransferKernel {
@@ -30,48 +30,20 @@ impl TransferKernel {
             )));
         }
 
-        let home_dc = self.pool.backend().home_dc();
         let max_flood_retries = shared.max_chunk_retries.max(3);
-        let mut flood_attempts = 0u32;
-        let refreshed = loop {
-            if cancel.is_cancelled() {
-                return Err(EngineError::Canceled);
-            }
-            self.pool
-                .cooldowns()
-                .wait_dc_ready(home_dc, Some(shared.task_id), cancel, self.pool.bus())
-                .await?;
-            let res = tokio::select! {
-                r = self.pool.backend().refresh_file_reference(&shared.origin) => r,
-                () = cancel.cancelled() => return Err(EngineError::Canceled),
-            };
-            match res {
-                Ok(items) => break items,
-                Err(ProtocolError::DcFloodWait {
-                    dc_id: flood_dc,
-                    seconds,
-                    premium,
-                }) => {
-                    flood_attempts += 1;
-                    if flood_attempts > max_flood_retries {
-                        return Err(EngineError::RateLimited { seconds, premium });
-                    }
-                    self.pool.adaptive().on_rate_limit_or_error(flood_dc, true);
-                    self.handle_flood_wait(shared, flood_dc, seconds, premium, cancel)
-                        .await?;
-                }
-                Err(ProtocolError::FloodWait { seconds, premium }) => {
-                    flood_attempts += 1;
-                    if flood_attempts > max_flood_retries {
-                        return Err(EngineError::RateLimited { seconds, premium });
-                    }
-                    self.pool.adaptive().on_rate_limit_or_error(home_dc, true);
-                    self.handle_flood_wait(shared, home_dc, seconds, premium, cancel)
-                        .await?;
-                }
-                Err(other) => return Err(EngineError::from(other)),
-            }
+        let mut flood_target = FloodStateTarget::Shared {
+            rate_limit_lock: &shared.rate_limit_lock,
+            task_state: &shared.task_state,
         };
+        let refreshed = self
+            .refresh_file_reference_with_flood_retry(
+                shared.task_id,
+                &shared.origin,
+                max_flood_retries,
+                &mut flood_target,
+                cancel,
+            )
+            .await?;
         let current_loc = shared.location.read().await.clone();
         let chosen = select_matching_media(&refreshed, &current_loc).ok_or_else(|| {
             EngineError::NotFound("refreshed origin returned no matching media".into())
@@ -145,67 +117,19 @@ impl TransferKernel {
         premium: bool,
         cancel: &CancelToken,
     ) -> Result<(), EngineError> {
-        let until_ms = self
-            .pool
-            .cooldowns()
-            .record_dc_flood(dc_id, seconds, premium);
-        {
-            let _rl_guard = shared.rate_limit_lock.lock().await;
-            let mut state_guard = shared.task_state.lock().await;
-            if *state_guard == TransferState::Running {
-                let now = now_unix_ms();
-                if self
-                    .storage
-                    .update_task_state(
-                        shared.task_id,
-                        TransferState::WaitingRateLimit,
-                        None,
-                        Some(until_ms),
-                        now,
-                    )
-                    .await
-                    .is_ok()
-                {
-                    *state_guard = TransferState::WaitingRateLimit;
-                    self.pool.bus().emit(EngineEvent::TaskStateChanged {
-                        task_id: shared.task_id,
-                        from: Some(TransferState::Running),
-                        to: TransferState::WaitingRateLimit,
-                        reason: Some(format!("flood wait {seconds}s (premium={premium})")),
-                        at_ms: now,
-                    });
-                }
-            }
-        }
-
-        self.pool
-            .cooldowns()
-            .wait_dc_ready(dc_id, Some(shared.task_id), cancel, self.pool.bus())
-            .await?;
-
-        {
-            let _rl_guard = shared.rate_limit_lock.lock().await;
-            let mut state_guard = shared.task_state.lock().await;
-            if *state_guard == TransferState::WaitingRateLimit {
-                let now = now_unix_ms();
-                if self
-                    .storage
-                    .update_task_state(shared.task_id, TransferState::Running, None, None, now)
-                    .await
-                    .is_ok()
-                {
-                    *state_guard = TransferState::Running;
-                    self.pool.bus().emit(EngineEvent::TaskStateChanged {
-                        task_id: shared.task_id,
-                        from: Some(TransferState::WaitingRateLimit),
-                        to: TransferState::Running,
-                        reason: None,
-                        at_ms: now,
-                    });
-                }
-            }
-        }
-        Ok(())
+        let mut target = FloodStateTarget::Shared {
+            rate_limit_lock: &shared.rate_limit_lock,
+            task_state: &shared.task_state,
+        };
+        self.handle_download_flood_wait(
+            shared.task_id,
+            &mut target,
+            dc_id,
+            seconds,
+            premium,
+            cancel,
+        )
+        .await
     }
 
     pub(super) async fn emit_progress_snapshot(
@@ -216,31 +140,24 @@ impl TransferKernel {
         force: bool,
     ) {
         let total_bytes = shared.total_size.load(Ordering::Acquire);
-        let elapsed_secs = shared.started_at.elapsed().as_secs_f64().max(0.001);
-        let newly_downloaded = bytes_done.saturating_sub(shared.resumed_bytes);
-        let bps = (newly_downloaded as f64 / elapsed_secs) as u64;
-        let eta = (bps > 0 && bytes_done < total_bytes).then(|| (total_bytes - bytes_done) / bps);
         let dc_id = shared.location.read().await.dc_id();
-        self.pool.bus().emit_progress(
-            TaskProgressSnapshot {
-                task_id: shared.task_id,
-                namespace: shared.namespace.clone(),
-                kind: TransferKind::Download,
-                state,
-                bytes_done,
-                total_bytes,
-                chunks_done: shared.chunks_done.load(Ordering::Acquire),
-                total_chunks: shared.total_chunks.load(Ordering::Acquire),
-                bytes_per_sec: bps,
-                eta_seconds: eta,
-                active_workers: shared.active_workers.load(Ordering::Acquire) as usize,
-                target_workers: self
-                    .pool
-                    .adaptive()
-                    .target_workers(dc_id, self.config.app.threads),
-                updated_at_ms: now_unix_ms(),
-            },
+        self.emit_download_progress(DownloadProgressParams {
+            task_id: shared.task_id,
+            namespace: &shared.namespace,
+            state,
+            bytes_done,
+            resumed_bytes: shared.resumed_bytes,
+            total_bytes,
+            chunks_done: shared.chunks_done.load(Ordering::Acquire),
+            total_chunks: shared.total_chunks.load(Ordering::Acquire),
+            started_at: shared.started_at,
+            eta_seconds: None,
+            active_workers: shared.active_workers.load(Ordering::Acquire) as usize,
+            target_workers: self
+                .pool
+                .adaptive()
+                .target_workers(dc_id, self.config.app.threads),
             force,
-        );
+        });
     }
 }

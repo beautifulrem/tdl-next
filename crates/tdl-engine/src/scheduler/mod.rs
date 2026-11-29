@@ -1,3 +1,4 @@
+mod download_common;
 mod download_known;
 mod download_stream;
 mod resume;
@@ -140,7 +141,7 @@ impl TransferKernel {
 
         if cancel.is_cancelled() {
             return self
-                .handle_download_cancel(&mut task, req.pause_on_cancel)
+                .handle_transfer_cancel(&mut task, req.pause_on_cancel)
                 .await;
         }
 
@@ -148,7 +149,7 @@ impl TransferKernel {
             Ok(slot) => slot,
             Err(EngineError::Canceled) => {
                 return self
-                    .handle_download_cancel(&mut task, req.pause_on_cancel)
+                    .handle_transfer_cancel(&mut task, req.pause_on_cancel)
                     .await;
             }
             Err(err) => {
@@ -195,7 +196,7 @@ impl TransferKernel {
                 Ok(res)
             }
             Err(EngineError::Canceled) => {
-                self.handle_download_cancel(&mut task, req.pause_on_cancel)
+                self.handle_transfer_cancel(&mut task, req.pause_on_cancel)
                     .await
             }
             Err(err) => {
@@ -311,11 +312,11 @@ impl TransferKernel {
         Ok(())
     }
 
-    pub(super) async fn handle_download_cancel(
+    pub(super) async fn handle_transfer_cancel<T>(
         &self,
         task: &mut TransferTask,
         pause_on_cancel: bool,
-    ) -> Result<KernelDownloadResult, EngineError> {
+    ) -> Result<T, EngineError> {
         let target = if pause_on_cancel {
             TransferState::Paused
         } else {
@@ -345,37 +346,6 @@ impl TransferKernel {
                 task_id: task.id,
                 from: Some(prev),
                 to: target,
-                reason: Some("canceled".to_string()),
-                at_ms: now_ms,
-            });
-        }
-        Err(EngineError::Canceled)
-    }
-
-    pub(super) async fn handle_upload_cancel<T>(
-        &self,
-        task: &mut TransferTask,
-    ) -> Result<T, EngineError> {
-        let now_ms = now_unix_ms();
-        let prev = task.state;
-        if !prev.is_terminal()
-            && prev != TransferState::Paused
-            && let Ok(updated) = self
-                .storage
-                .update_task_state(
-                    task.id,
-                    TransferState::Paused,
-                    Some("paused by cancellation".to_string()),
-                    None,
-                    now_ms,
-                )
-                .await
-        {
-            *task = updated;
-            self.pool.bus().emit(EngineEvent::TaskStateChanged {
-                task_id: task.id,
-                from: Some(prev),
-                to: TransferState::Paused,
                 reason: Some("canceled".to_string()),
                 at_ms: now_ms,
             });

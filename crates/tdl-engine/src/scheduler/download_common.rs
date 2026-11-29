@@ -1,0 +1,377 @@
+use std::time::{Duration, Instant};
+
+use tdl_core::{
+    Namespace, OriginRef, TakeoutSessionId, TransferId, TransferKind, TransferState, TransferTask,
+};
+use tdl_protocol::{
+    CdnRedirectInfo, DownloadChunk, FileLocation, MediaLanePurpose, MediaSummary, ProtocolError,
+};
+use tokio::sync::Mutex;
+
+use super::TransferKernel;
+use super::resume::now_unix_ms;
+use crate::cancel::CancelToken;
+use crate::error::EngineError;
+use crate::events::{EngineEvent, RateLimitKind, TaskProgressSnapshot};
+
+/// Parameters for a single download chunk fetch (CDN or master DC).
+pub(super) struct ChunkFetchParams<'a> {
+    pub(super) task_id: TransferId,
+    pub(super) location: &'a FileLocation,
+    pub(super) cdn_redirect: Option<&'a CdnRedirectInfo>,
+    pub(super) offset: u64,
+    pub(super) limit: i32,
+    pub(super) precise: bool,
+    pub(super) force_master: bool,
+    pub(super) takeout_id: Option<TakeoutSessionId>,
+}
+
+/// Target state handle updated around a DC flood wait.
+///
+/// For `Shared`, `rate_limit_lock` is always acquired before `task_state` and both guards are
+/// dropped before awaiting DC cooldown completion.
+pub(super) enum FloodStateTarget<'a> {
+    Shared {
+        rate_limit_lock: &'a Mutex<()>,
+        task_state: &'a Mutex<TransferState>,
+    },
+    Task(&'a mut TransferTask),
+}
+
+/// Parameters for emitting a download progress snapshot.
+pub(super) struct DownloadProgressParams<'a> {
+    pub(super) task_id: TransferId,
+    pub(super) namespace: &'a Namespace,
+    pub(super) state: TransferState,
+    pub(super) bytes_done: u64,
+    pub(super) resumed_bytes: u64,
+    pub(super) total_bytes: u64,
+    pub(super) chunks_done: u64,
+    pub(super) total_chunks: u64,
+    pub(super) started_at: Instant,
+    pub(super) eta_seconds: Option<Option<u64>>,
+    pub(super) active_workers: usize,
+    pub(super) target_workers: usize,
+    pub(super) force: bool,
+}
+
+/// Extracts `(flood_dc, seconds, premium)` from either `DcFloodWait` or `FloodWait`.
+pub(super) fn extract_flood_wait(err: &ProtocolError, default_dc: i32) -> Option<(i32, u32, bool)> {
+    match *err {
+        ProtocolError::DcFloodWait {
+            dc_id,
+            seconds,
+            premium,
+        } => Some((dc_id, seconds, premium)),
+        ProtocolError::FloodWait { seconds, premium } => Some((default_dc, seconds, premium)),
+        _ => None,
+    }
+}
+
+impl TransferKernel {
+    /// Fetches a single download chunk from either a CDN redirect or a master DC media lane,
+    /// honouring DC cooldowns and cancellation.
+    pub(super) async fn fetch_download_chunk(
+        &self,
+        params: ChunkFetchParams<'_>,
+        cancel: &CancelToken,
+    ) -> Result<Result<DownloadChunk, ProtocolError>, EngineError> {
+        let dc_id = params.location.dc_id();
+        if !params.force_master
+            && let Some(redirect) = params.cdn_redirect
+        {
+            self.pool
+                .cooldowns()
+                .wait_dc_ready(
+                    redirect.dc_id,
+                    Some(params.task_id),
+                    cancel,
+                    self.pool.bus(),
+                )
+                .await?;
+            tokio::select! {
+                r = self.pool.media_pool().get_cdn_file_chunk(
+                    redirect,
+                    dc_id,
+                    params.offset,
+                    params.limit,
+                    params.precise,
+                ) => Ok(r),
+                () = cancel.cancelled() => Err(EngineError::Canceled),
+            }
+        } else {
+            match self
+                .pool
+                .acquire_media_lane_proto(
+                    dc_id,
+                    MediaLanePurpose::Download,
+                    Some(params.task_id),
+                    cancel,
+                )
+                .await?
+            {
+                Ok(lease) => {
+                    tokio::select! {
+                        r = self.pool.media_pool().get_file_chunk(
+                            &lease,
+                            params.location,
+                            params.offset,
+                            params.limit,
+                            params.precise,
+                            !params.force_master,
+                            params.takeout_id,
+                        ) => Ok(r),
+                        () = cancel.cancelled() => Err(EngineError::Canceled),
+                    }
+                }
+                Err(proto_err) => Ok(Err(proto_err)),
+            }
+        }
+    }
+
+    /// Increments the flood retry budget, reports adaptive rate-limit feedback, and fails with
+    /// [`EngineError::RateLimited`] once `max_flood_retries` is exceeded.
+    pub(super) fn record_and_check_flood_retry(
+        &self,
+        flood_retries: &mut u32,
+        max_flood_retries: u32,
+        flood_dc: i32,
+        seconds: u32,
+        premium: bool,
+    ) -> Result<(), EngineError> {
+        *flood_retries += 1;
+        if *flood_retries > max_flood_retries {
+            return Err(EngineError::RateLimited { seconds, premium });
+        }
+        self.pool.adaptive().on_rate_limit_or_error(flood_dc, true);
+        Ok(())
+    }
+
+    async fn transition_rate_limit_state(
+        &self,
+        task_id: TransferId,
+        from: TransferState,
+        to: TransferState,
+        retry_after_ms: Option<i64>,
+        reason: Option<String>,
+    ) -> Option<TransferTask> {
+        let now = now_unix_ms();
+        let updated = self
+            .storage
+            .update_task_state(task_id, to, None, retry_after_ms, now)
+            .await
+            .ok()?;
+        self.pool.bus().emit(EngineEvent::TaskStateChanged {
+            task_id,
+            from: Some(from),
+            to,
+            reason,
+            at_ms: now,
+        });
+        Some(updated)
+    }
+
+    async fn apply_rate_limit_transition(
+        &self,
+        task_id: TransferId,
+        target: &mut FloodStateTarget<'_>,
+        from: TransferState,
+        to: TransferState,
+        retry_after_ms: Option<i64>,
+        reason: Option<String>,
+    ) {
+        match target {
+            FloodStateTarget::Shared {
+                rate_limit_lock,
+                task_state,
+            } => {
+                let _rl_guard = rate_limit_lock.lock().await;
+                let mut state_guard = task_state.lock().await;
+                if *state_guard == from
+                    && self
+                        .transition_rate_limit_state(task_id, from, to, retry_after_ms, reason)
+                        .await
+                        .is_some()
+                {
+                    *state_guard = to;
+                }
+            }
+            FloodStateTarget::Task(task) => {
+                if task.state == from
+                    && let Some(updated) = self
+                        .transition_rate_limit_state(task_id, from, to, retry_after_ms, reason)
+                        .await
+                {
+                    **task = updated;
+                }
+            }
+        }
+    }
+
+    /// Records a DC flood wait, transitions the task into `WaitingRateLimit`, awaits cooldown
+    /// completion (or cancellation), and transitions the task back to `Running`.
+    pub(super) async fn handle_download_flood_wait(
+        &self,
+        task_id: TransferId,
+        target: &mut FloodStateTarget<'_>,
+        dc_id: i32,
+        seconds: u32,
+        premium: bool,
+        cancel: &CancelToken,
+    ) -> Result<(), EngineError> {
+        let until_ms = self
+            .pool
+            .cooldowns()
+            .record_dc_flood(dc_id, seconds, premium);
+        self.apply_rate_limit_transition(
+            task_id,
+            target,
+            TransferState::Running,
+            TransferState::WaitingRateLimit,
+            Some(until_ms),
+            Some(format!("flood wait {seconds}s (premium={premium})")),
+        )
+        .await;
+
+        self.pool
+            .cooldowns()
+            .wait_dc_ready(dc_id, Some(task_id), cancel, self.pool.bus())
+            .await?;
+
+        self.apply_rate_limit_transition(
+            task_id,
+            target,
+            TransferState::WaitingRateLimit,
+            TransferState::Running,
+            None,
+            None,
+        )
+        .await;
+        Ok(())
+    }
+
+    /// Calls `refresh_file_reference` on the home DC, retrying DC/generic flood waits while
+    /// updating task rate-limit state consistently for both parallel and streaming downloads.
+    pub(super) async fn refresh_file_reference_with_flood_retry(
+        &self,
+        task_id: TransferId,
+        origin: &OriginRef,
+        max_flood_retries: u32,
+        target: &mut FloodStateTarget<'_>,
+        cancel: &CancelToken,
+    ) -> Result<Vec<MediaSummary>, EngineError> {
+        let home_dc = self.pool.backend().home_dc();
+        let mut flood_attempts = 0u32;
+        loop {
+            if cancel.is_cancelled() {
+                return Err(EngineError::Canceled);
+            }
+            self.pool
+                .cooldowns()
+                .wait_dc_ready(home_dc, Some(task_id), cancel, self.pool.bus())
+                .await?;
+            let res = tokio::select! {
+                r = self.pool.backend().refresh_file_reference(origin) => r,
+                () = cancel.cancelled() => return Err(EngineError::Canceled),
+            };
+            match res {
+                Ok(items) => return Ok(items),
+                Err(err) => {
+                    if let Some((flood_dc, seconds, premium)) = extract_flood_wait(&err, home_dc) {
+                        self.record_and_check_flood_retry(
+                            &mut flood_attempts,
+                            max_flood_retries,
+                            flood_dc,
+                            seconds,
+                            premium,
+                        )?;
+                        self.handle_download_flood_wait(
+                            task_id, target, flood_dc, seconds, premium, cancel,
+                        )
+                        .await?;
+                    } else {
+                        return Err(EngineError::from(err));
+                    }
+                }
+            }
+        }
+    }
+
+    /// Records a slowmode wait, emits `RateLimitWait`, and awaits cooldown completion.
+    pub(super) async fn handle_slowmode_wait(
+        &self,
+        task_id: TransferId,
+        effective_dc: i32,
+        seconds: u32,
+        cancel: &CancelToken,
+    ) -> Result<(), EngineError> {
+        let until_ms = self.pool.cooldowns().record_slowmode(0, seconds);
+        self.pool.bus().emit(EngineEvent::RateLimitWait {
+            task_id: Some(task_id),
+            dc_id: Some(effective_dc),
+            peer_id: None,
+            wait_seconds: seconds,
+            premium: false,
+            kind: RateLimitKind::SlowmodeWait,
+            until_ms,
+        });
+        self.pool
+            .cooldowns()
+            .wait_slowmode_ready(0, Some(task_id), cancel, self.pool.bus())
+            .await?;
+        Ok(())
+    }
+
+    /// Records adaptive disconnect feedback and sleeps with capped exponential backoff
+    /// (50ms..=2000ms), or fails once `max_retries` is exceeded.
+    pub(super) async fn handle_transient_disconnect(
+        &self,
+        effective_dc: i32,
+        retries: &mut u32,
+        max_retries: u32,
+        exhausted_message: impl FnOnce() -> String,
+        cancel: &CancelToken,
+    ) -> Result<(), EngineError> {
+        self.pool
+            .adaptive()
+            .on_rate_limit_or_error(effective_dc, false);
+        *retries += 1;
+        if *retries > max_retries {
+            return Err(EngineError::Protocol(exhausted_message()));
+        }
+        let backoff_ms = (50u64 << (*retries - 1).min(5)).min(2000);
+        tokio::select! {
+            () = tokio::time::sleep(Duration::from_millis(backoff_ms)) => Ok(()),
+            () = cancel.cancelled() => Err(EngineError::Canceled),
+        }
+    }
+
+    /// Emits a download [`TaskProgressSnapshot`] with consistent rate and ETA calculations.
+    pub(super) fn emit_download_progress(&self, params: DownloadProgressParams<'_>) {
+        let elapsed_secs = params.started_at.elapsed().as_secs_f64().max(0.001);
+        let newly_downloaded = params.bytes_done.saturating_sub(params.resumed_bytes);
+        let bps = (newly_downloaded as f64 / elapsed_secs) as u64;
+        let eta_seconds = params.eta_seconds.unwrap_or_else(|| {
+            (bps > 0 && params.bytes_done < params.total_bytes)
+                .then(|| (params.total_bytes - params.bytes_done) / bps)
+        });
+        self.pool.bus().emit_progress(
+            TaskProgressSnapshot {
+                task_id: params.task_id,
+                namespace: params.namespace.clone(),
+                kind: TransferKind::Download,
+                state: params.state,
+                bytes_done: params.bytes_done,
+                total_bytes: params.total_bytes,
+                chunks_done: params.chunks_done,
+                total_chunks: params.total_chunks,
+                bytes_per_sec: bps,
+                eta_seconds,
+                active_workers: params.active_workers,
+                target_workers: params.target_workers,
+                updated_at_ms: now_unix_ms(),
+            },
+            params.force,
+        );
+    }
+}

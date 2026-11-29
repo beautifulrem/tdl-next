@@ -3,22 +3,22 @@ mod recovery;
 use std::collections::VecDeque;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
 use bytes::Bytes;
 use tdl_core::{
     ChunkAlign, ChunkBitmap, ChunkSpec, Namespace, TransferId, TransferState, TransferTask,
 };
-use tdl_protocol::{CdnRedirectInfo, FileLocation, MediaLanePurpose, ProtocolError};
+use tdl_protocol::{CdnRedirectInfo, FileLocation, ProtocolError};
 use tokio::sync::{Mutex, RwLock};
 use tokio::task::JoinSet;
 
+use super::download_common::{ChunkFetchParams, extract_flood_wait};
 use super::resume::{now_unix_ms, plan_gap_chunks};
 use super::{ActiveWorkerGuard, KernelDownloadRequest, KernelDownloadResult, TransferKernel};
 use crate::cancel::CancelToken;
 use crate::disk::{BoundedDiskWriter, StagingPaths};
 use crate::error::EngineError;
-use crate::events::EngineEvent;
 
 #[derive(Debug, Clone, Copy)]
 struct QueuedChunk {
@@ -26,6 +26,11 @@ struct QueuedChunk {
     force_master: bool,
 }
 
+/// Shared concurrent state for a multi-worker known-size download.
+///
+/// Lock acquisition order (strictly preserved to prevent deadlocks):
+/// 1. `refresh_lock` -> `size_epoch_lock` -> `bitmap` -> `queue`
+/// 2. `rate_limit_lock` -> `task_state` (always released before awaiting DC cooldowns)
 struct DownloadSharedState {
     task_id: TransferId,
     namespace: Namespace,
@@ -216,8 +221,7 @@ impl TransferKernel {
         }
 
         if let Some(err) = first_err {
-            workers.abort_all();
-            while workers.join_next().await.is_some() {}
+            workers.shutdown().await;
             let _ = writer.flush().await;
             if let Ok(raw_writer) = Arc::try_unwrap(writer) {
                 raw_writer.close().await;
@@ -298,54 +302,21 @@ impl TransferKernel {
             };
 
             let req_start = Instant::now();
-            let fetch_res = if !force_master && let Some(ref redirect) = redirect_opt {
-                self.pool
-                    .cooldowns()
-                    .wait_dc_ready(
-                        redirect.dc_id,
-                        Some(shared.task_id),
-                        &cancel,
-                        self.pool.bus(),
-                    )
-                    .await?;
-                tokio::select! {
-                    r = self.pool.media_pool().get_cdn_file_chunk(
-                        redirect,
-                        dc_id,
-                        spec.offset,
-                        spec.limit,
-                        spec.precise,
-                    ) => r,
-                    () = cancel.cancelled() => return Err(EngineError::Canceled),
-                }
-            } else {
-                match self
-                    .pool
-                    .acquire_media_lane_proto(
-                        dc_id,
-                        MediaLanePurpose::Download,
-                        Some(shared.task_id),
-                        &cancel,
-                    )
-                    .await?
-                {
-                    Ok(lease) => {
-                        tokio::select! {
-                            r = self.pool.media_pool().get_file_chunk(
-                                &lease,
-                                &loc,
-                                spec.offset,
-                                spec.limit,
-                                spec.precise,
-                                !force_master,
-                                shared.takeout_id,
-                            ) => r,
-                            () = cancel.cancelled() => return Err(EngineError::Canceled),
-                        }
-                    }
-                    Err(proto_err) => Err(proto_err),
-                }
-            };
+            let fetch_res = self
+                .fetch_download_chunk(
+                    ChunkFetchParams {
+                        task_id: shared.task_id,
+                        location: &loc,
+                        cdn_redirect: redirect_opt.as_ref(),
+                        offset: spec.offset,
+                        limit: spec.limit,
+                        precise: spec.precise,
+                        force_master,
+                        takeout_id: shared.takeout_id,
+                    },
+                    &cancel,
+                )
+                .await?;
 
             match fetch_res {
                 Ok(chunk) => {
@@ -499,68 +470,44 @@ impl TransferKernel {
                     }
                     continue;
                 }
-                Err(ProtocolError::DcFloodWait {
-                    dc_id: flood_dc,
-                    seconds,
-                    premium,
-                }) => {
-                    flood_retries += 1;
-                    if flood_retries > max_flood_retries {
-                        return Err(EngineError::RateLimited { seconds, premium });
-                    }
-                    self.pool.adaptive().on_rate_limit_or_error(flood_dc, true);
-                    self.handle_flood_wait(&shared, flood_dc, seconds, premium, &cancel)
-                        .await?;
-                    continue;
-                }
-                Err(ProtocolError::FloodWait { seconds, premium }) => {
-                    flood_retries += 1;
-                    if flood_retries > max_flood_retries {
-                        return Err(EngineError::RateLimited { seconds, premium });
-                    }
-                    self.pool
-                        .adaptive()
-                        .on_rate_limit_or_error(effective_dc, true);
-                    self.handle_flood_wait(&shared, effective_dc, seconds, premium, &cancel)
-                        .await?;
-                    continue;
-                }
                 Err(ProtocolError::SlowmodeWait { seconds }) => {
-                    let until_ms = self.pool.cooldowns().record_slowmode(0, seconds);
-                    self.pool.bus().emit(EngineEvent::RateLimitWait {
-                        task_id: Some(shared.task_id),
-                        dc_id: Some(effective_dc),
-                        peer_id: None,
-                        wait_seconds: seconds,
-                        premium: false,
-                        kind: crate::events::RateLimitKind::SlowmodeWait,
-                        until_ms,
-                    });
-                    self.pool
-                        .cooldowns()
-                        .wait_slowmode_ready(0, Some(shared.task_id), &cancel, self.pool.bus())
+                    self.handle_slowmode_wait(shared.task_id, effective_dc, seconds, &cancel)
                         .await?;
                     continue;
                 }
                 Err(ProtocolError::TransientDisconnect(msg)) => {
-                    self.pool
-                        .adaptive()
-                        .on_rate_limit_or_error(effective_dc, false);
-                    transient_retries += 1;
-                    if transient_retries > shared.max_chunk_retries {
-                        return Err(EngineError::Protocol(format!(
-                            "chunk at offset {} failed after {} retries: {msg}",
-                            spec.offset, shared.max_chunk_retries
-                        )));
-                    }
-                    let backoff_ms = (50u64 << (transient_retries - 1).min(5)).min(2000);
-                    tokio::select! {
-                        () = tokio::time::sleep(Duration::from_millis(backoff_ms)) => {}
-                        () = cancel.cancelled() => return Err(EngineError::Canceled),
-                    }
+                    self.handle_transient_disconnect(
+                        effective_dc,
+                        &mut transient_retries,
+                        shared.max_chunk_retries,
+                        || {
+                            format!(
+                                "chunk at offset {} failed after {} retries: {msg}",
+                                spec.offset, shared.max_chunk_retries
+                            )
+                        },
+                        &cancel,
+                    )
+                    .await?;
                     continue;
                 }
-                Err(other) => return Err(EngineError::from(other)),
+                Err(err) => {
+                    if let Some((flood_dc, seconds, premium)) =
+                        extract_flood_wait(&err, effective_dc)
+                    {
+                        self.record_and_check_flood_retry(
+                            &mut flood_retries,
+                            max_flood_retries,
+                            flood_dc,
+                            seconds,
+                            premium,
+                        )?;
+                        self.handle_flood_wait(&shared, flood_dc, seconds, premium, &cancel)
+                            .await?;
+                        continue;
+                    }
+                    return Err(EngineError::from(err));
+                }
             }
         }
     }

@@ -2,7 +2,7 @@ use std::collections::VecDeque;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
 use tdl_core::{
     ChunkBitmap, Namespace, TransferId, TransferKind, TransferState, TransferTask,
@@ -15,6 +15,7 @@ use tdl_protocol::{
 use tokio::sync::Mutex;
 use tokio::task::JoinSet;
 
+use super::download_common::extract_flood_wait;
 use super::resume::{now_unix_ms, random_positive_i64};
 use super::{ActiveWorkerGuard, KernelUploadRequest, TransferKernel, UploadedFileHandle};
 use crate::cancel::CancelToken;
@@ -175,7 +176,7 @@ impl TransferKernel {
         let _slot = match self.pool.acquire_task_slot(Some(total_size), &cancel).await {
             Ok(slot) => slot,
             Err(EngineError::Canceled) => {
-                return self.handle_upload_cancel(&mut task).await;
+                return self.handle_transfer_cancel(&mut task, true).await;
             }
             Err(err) => {
                 let _ = self.mark_task_failed(&mut task, &err.to_string()).await;
@@ -274,11 +275,10 @@ impl TransferKernel {
         }
 
         if let Some(err) = first_err {
-            workers.abort_all();
-            while workers.join_next().await.is_some() {}
+            workers.shutdown().await;
             let _ = self.storage.flush().await;
             if err.is_canceled() {
-                return self.handle_upload_cancel(&mut task).await;
+                return self.handle_transfer_cancel(&mut task, true).await;
             }
             let _ = self.mark_task_failed(&mut task, &err.to_string()).await;
             self.pool.bus().emit(EngineEvent::Error {
@@ -485,54 +485,41 @@ impl TransferKernel {
                     );
                     return Ok(());
                 }
-                Err(ProtocolError::DcFloodWait {
-                    dc_id: flood_dc,
-                    seconds,
-                    premium,
-                }) => {
-                    flood_retries += 1;
-                    if flood_retries > max_flood_retries {
-                        return Err(EngineError::RateLimited { seconds, premium });
-                    }
-                    self.pool.adaptive().on_rate_limit_or_error(flood_dc, true);
-                    self.pool
-                        .cooldowns()
-                        .record_dc_flood(flood_dc, seconds, premium);
-                    self.pool
-                        .cooldowns()
-                        .wait_dc_ready(flood_dc, Some(shared.task_id), &cancel, self.pool.bus())
-                        .await?;
-                }
-                Err(ProtocolError::FloodWait { seconds, premium }) => {
-                    flood_retries += 1;
-                    if flood_retries > max_flood_retries {
-                        return Err(EngineError::RateLimited { seconds, premium });
-                    }
-                    self.pool.adaptive().on_rate_limit_or_error(dc_id, true);
-                    self.pool
-                        .cooldowns()
-                        .record_dc_flood(dc_id, seconds, premium);
-                    self.pool
-                        .cooldowns()
-                        .wait_dc_ready(dc_id, Some(shared.task_id), &cancel, self.pool.bus())
-                        .await?;
-                }
                 Err(ProtocolError::TransientDisconnect(msg)) => {
-                    self.pool.adaptive().on_rate_limit_or_error(dc_id, false);
-                    retries += 1;
-                    if retries > shared.max_chunk_retries {
-                        return Err(EngineError::Protocol(format!(
-                            "upload part {part_index} failed after {} retries: {msg}",
-                            shared.max_chunk_retries
-                        )));
-                    }
-                    let backoff_ms = (50u64 << (retries - 1).min(5)).min(2000);
-                    tokio::select! {
-                        () = tokio::time::sleep(Duration::from_millis(backoff_ms)) => {}
-                        () = cancel.cancelled() => return Err(EngineError::Canceled),
+                    self.handle_transient_disconnect(
+                        dc_id,
+                        &mut retries,
+                        shared.max_chunk_retries,
+                        || {
+                            format!(
+                                "upload part {part_index} failed after {} retries: {msg}",
+                                shared.max_chunk_retries
+                            )
+                        },
+                        &cancel,
+                    )
+                    .await?;
+                }
+                Err(err) => {
+                    if let Some((flood_dc, seconds, premium)) = extract_flood_wait(&err, dc_id) {
+                        self.record_and_check_flood_retry(
+                            &mut flood_retries,
+                            max_flood_retries,
+                            flood_dc,
+                            seconds,
+                            premium,
+                        )?;
+                        self.pool
+                            .cooldowns()
+                            .record_dc_flood(flood_dc, seconds, premium);
+                        self.pool
+                            .cooldowns()
+                            .wait_dc_ready(flood_dc, Some(shared.task_id), &cancel, self.pool.bus())
+                            .await?;
+                    } else {
+                        return Err(EngineError::from(err));
                     }
                 }
-                Err(other) => return Err(EngineError::from(other)),
             }
         }
     }
