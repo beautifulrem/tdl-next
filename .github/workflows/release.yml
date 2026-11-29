@@ -10,6 +10,13 @@ on:
   push:
     tags:
       - 'v*'
+  workflow_run:
+    workflows:
+      - ci
+    types:
+      - completed
+    branches:
+      - main
 
 permissions:
   contents: write
@@ -18,12 +25,19 @@ permissions:
   attestations: write
 
 concurrency:
-  group: ${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: false
+  group: ${{ github.workflow }}-${{ github.event_name == 'workflow_run' && 'nightly' || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'workflow_run' }}
 
 jobs:
   build:
     name: Build (${{ matrix.asset }})
+    if: >-
+      github.event_name != 'workflow_run' || (
+        github.event.workflow_run.event == 'push' &&
+        github.event.workflow_run.conclusion == 'success' &&
+        github.event.workflow_run.head_branch == 'main' &&
+        github.event.workflow_run.head_repository.full_name == github.repository
+      )
     runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
@@ -62,6 +76,8 @@ jobs:
     steps:
       - name: Checkout
         uses: actions/checkout@v7
+        with:
+          ref: ${{ github.event_name == 'workflow_run' && github.event.workflow_run.head_sha || github.ref }}
 
       - name: Setup Rust toolchain
         uses: dtolnay/rust-toolchain@stable
@@ -151,11 +167,15 @@ jobs:
     runs-on: ubuntu-24.04
     needs: [build]
     outputs:
+      mode: ${{ steps.meta.outputs.mode }}
       version_tag: ${{ steps.meta.outputs.version_tag }}
       is_prerelease: ${{ steps.meta.outputs.is_prerelease }}
     steps:
       - name: Checkout
         uses: actions/checkout@v7
+        with:
+          ref: ${{ github.event_name == 'workflow_run' && github.event.workflow_run.head_sha || github.ref }}
+          fetch-depth: 0
 
       - name: Compute release metadata
         id: meta
@@ -163,25 +183,62 @@ jobs:
           EVENT_NAME: ${{ github.event_name }}
           INPUT_TAG: ${{ inputs.tag }}
           REPO_NAME: ${{ github.repository }}
+          WORKFLOW_RUN_SHA: ${{ github.event.workflow_run.head_sha }}
+          EVENT_SHA: ${{ github.sha }}
         run: |
           set -euo pipefail
+          REPO_LC="$(printf '%s' "$REPO_NAME" | tr '[:upper:]' '[:lower:]')"
+          IMAGE_REPO="ghcr.io/${REPO_LC}"
+
           if [[ "$EVENT_NAME" == "push" && "${GITHUB_REF:-}" == refs/tags/v* ]]; then
             TAG="${GITHUB_REF#refs/tags/}"
-          elif [[ -n "${INPUT_TAG:-}" ]]; then
-            TAG="$INPUT_TAG"
-          else
-            TAG="v0.1.1"
-          fi
-          if [[ "$TAG" == *-* ]]; then
+            TARGET_SHA="$EVENT_SHA"
+            if [[ "$TAG" == *-* ]]; then
+              MODE="prerelease-tag"
+              PRERELEASE="true"
+              GHCR_TAGS="${IMAGE_REPO}:${TAG}"
+            else
+              MODE="stable"
+              PRERELEASE="false"
+              GHCR_TAGS="$(printf '%s:%s\n%s:latest' "$IMAGE_REPO" "$TAG" "$IMAGE_REPO")"
+            fi
+            SHOULD_PUBLISH="true"
+            OCI_VERSION="$TAG"
+          elif [[ "$EVENT_NAME" == "workflow_run" ]]; then
+            MODE="nightly"
+            TAG="nightly"
+            TARGET_SHA="$WORKFLOW_RUN_SHA"
             PRERELEASE="true"
+            SHOULD_PUBLISH="true"
+            GHCR_TAGS="${IMAGE_REPO}:edge"
+            OCI_VERSION="nightly-${TARGET_SHA:0:7}"
           else
-            PRERELEASE="false"
+            MODE="dry-run"
+            TAG="${INPUT_TAG:-v0.1.1}"
+            TARGET_SHA="$EVENT_SHA"
+            if [[ "$TAG" == *-* || "$TAG" == "nightly" ]]; then
+              PRERELEASE="true"
+            else
+              PRERELEASE="false"
+            fi
+            SHOULD_PUBLISH="false"
+            GHCR_TAGS="${IMAGE_REPO}:${TAG}"
+            OCI_VERSION="$TAG"
           fi
-          REPO_LC="$(printf '%s' "$REPO_NAME" | tr '[:upper:]' '[:lower:]')"
+
+          SHORT_SHA="${TARGET_SHA:0:7}"
           {
+            echo "mode=$MODE"
             echo "version_tag=$TAG"
             echo "is_prerelease=$PRERELEASE"
-            echo "image_repo=ghcr.io/${REPO_LC}"
+            echo "should_publish=$SHOULD_PUBLISH"
+            echo "target_sha=$TARGET_SHA"
+            echo "short_sha=$SHORT_SHA"
+            echo "oci_version=$OCI_VERSION"
+            echo "image_repo=$IMAGE_REPO"
+            echo "ghcr_tags<<EOF"
+            printf '%s\n' "$GHCR_TAGS"
+            echo "EOF"
           } >> "$GITHUB_OUTPUT"
 
       - name: Download all build artifacts
@@ -201,18 +258,78 @@ jobs:
           sha256sum -c tdln_checksums.txt
 
       - name: Attest build provenance
-        if: startsWith(github.ref, 'refs/tags/v')
+        if: steps.meta.outputs.should_publish == 'true'
         uses: actions/attest-build-provenance@v4
         with:
           subject-path: dist/tdln_*
 
-      - name: Publish GitHub Release
-        if: startsWith(github.ref, 'refs/tags/v')
+      - name: Update rolling nightly tag and build release notes
+        if: steps.meta.outputs.mode == 'nightly'
+        env:
+          TARGET_SHA: ${{ steps.meta.outputs.target_sha }}
+          SHORT_SHA: ${{ steps.meta.outputs.short_sha }}
+          CI_RUN_URL: ${{ github.event.workflow_run.html_url }}
+          IMAGE_REPO: ${{ steps.meta.outputs.image_repo }}
+        run: |
+          set -euo pipefail
+          git tag -f nightly "$TARGET_SHA"
+          git push -f origin refs/tags/nightly
+
+          LAST_STABLE="$(git tag -l 'v*' --sort=-v:refname | awk '!/[-]/{print; exit}')"
+          if [[ -n "$LAST_STABLE" ]]; then
+            COMMIT_LOG="$(git log --no-merges --format='- `%h` %s' "${LAST_STABLE}..${TARGET_SHA}" -n 25)"
+            LOG_HEADING="### Changes since \`${LAST_STABLE}\`"
+          else
+            COMMIT_LOG="$(git log --no-merges --format='- `%h` %s' "${TARGET_SHA}" -n 25)"
+            LOG_HEADING="### Recent commits"
+          fi
+          if [[ -z "$COMMIT_LOG" ]]; then
+            COMMIT_LOG="- No commits beyond \`${LAST_STABLE}\`."
+          fi
+
+          {
+            printf '%s\n' "Automated rolling pre-release built from \`main\` after CI passed."
+            printf '\n'
+            printf '%s\n' "- **Commit:** \`${TARGET_SHA}\` (\`${SHORT_SHA}\`)"
+            printf '%s\n' "- **Built at (UTC):** $(date -u +'%Y-%m-%dT%H:%M:%SZ')"
+            printf '%s\n' "- **CI run:** ${CI_RUN_URL}"
+            printf '%s\n' "- **Docker:** \`${IMAGE_REPO}:edge\`"
+            printf '%s\n' "- **npm:** Not published (npm only publishes tagged stable \`vX.Y.Z\` releases)"
+            printf '\n'
+            printf '%s\n' "### Install this pre-release"
+            printf '\n'
+            printf '%s\n' '```sh'
+            printf '%s\n' 'curl -fsSL https://raw.githubusercontent.com/beautifulrem/tdl-next/main/scripts/install.sh | sh -s -- --version nightly'
+            printf '%s\n' '```'
+            printf '\n'
+            printf '%s\n' "$LOG_HEADING"
+            printf '\n'
+            printf '%s\n' "$COMMIT_LOG"
+          } > nightly-notes.md
+          cat nightly-notes.md
+
+      - name: Publish GitHub Release (tagged)
+        if: steps.meta.outputs.mode == 'stable' || steps.meta.outputs.mode == 'prerelease-tag'
         uses: softprops/action-gh-release@v3
         with:
           generate_release_notes: true
           prerelease: ${{ steps.meta.outputs.is_prerelease == 'true' }}
           make_latest: ${{ steps.meta.outputs.is_prerelease == 'false' && 'true' || 'false' }}
+          fail_on_unmatched_files: true
+          files: dist/tdln_*
+
+      - name: Publish GitHub Pre-release (rolling nightly)
+        if: steps.meta.outputs.mode == 'nightly'
+        uses: softprops/action-gh-release@v3
+        with:
+          tag_name: nightly
+          target_commitish: ${{ steps.meta.outputs.target_sha }}
+          name: "Nightly Pre-release (${{ steps.meta.outputs.short_sha }})"
+          body_path: nightly-notes.md
+          prerelease: true
+          make_latest: "false"
+          overwrite_files: true
+          fail_on_unmatched_files: true
           files: dist/tdln_*
 
       - name: Extract Linux binaries for multi-arch GHCR container
@@ -239,7 +356,7 @@ jobs:
         run: docker run --rm "${{ steps.meta.outputs.image_repo }}:smoke" version
 
       - name: Log in to GitHub Container Registry
-        if: startsWith(github.ref, 'refs/tags/v')
+        if: steps.meta.outputs.should_publish == 'true'
         uses: docker/login-action@v4
         with:
           registry: ghcr.io
@@ -252,20 +369,22 @@ jobs:
           context: .
           file: scripts/Dockerfile.release
           platforms: linux/amd64,linux/arm64
-          push: ${{ startsWith(github.ref, 'refs/tags/v') }}
-          tags: |
-            ${{ steps.meta.outputs.image_repo }}:${{ steps.meta.outputs.version_tag }}
-            ${{ steps.meta.outputs.is_prerelease == 'false' && format('{0}:latest', steps.meta.outputs.image_repo) || '' }}
+          push: ${{ steps.meta.outputs.should_publish == 'true' }}
+          tags: ${{ steps.meta.outputs.ghcr_tags }}
           labels: |
             org.opencontainers.image.source=https://github.com/${{ github.repository }}
-            org.opencontainers.image.version=${{ steps.meta.outputs.version_tag }}
+            org.opencontainers.image.version=${{ steps.meta.outputs.oci_version }}
+            org.opencontainers.image.revision=${{ steps.meta.outputs.target_sha }}
             org.opencontainers.image.licenses=AGPL-3.0-only
 
   publish-npm:
     name: Dispatch npm Publish
     needs: [publish-github-and-ghcr]
-    # Needs the GitHub Release created above; manual dry-run builds have none.
-    if: startsWith(github.ref, 'refs/tags/v')
+    # Only tagged stable `vX.Y.Z` releases publish to npm; nightly and pre-release tags never do.
+    if: >-
+      startsWith(github.ref, 'refs/tags/v') &&
+      needs.publish-github-and-ghcr.outputs.mode == 'stable' &&
+      needs.publish-github-and-ghcr.outputs.is_prerelease == 'false'
     runs-on: ubuntu-24.04
     permissions:
       actions: write

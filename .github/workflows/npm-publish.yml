@@ -1,13 +1,14 @@
 name: npm-publish
 
 # Publishes the 5 platform packages + the `tdl-next` launcher to npmjs.org from the
-# assets of an existing GitHub Release, using npm trusted publishing (GitHub OIDC).
+# assets of an existing stable GitHub Release, using npm trusted publishing (GitHub OIDC).
 # No npm token is stored anywhere.
 #
-# - release.yml dispatches this workflow after each `v*` tag release, so this file is
-#   always the top-level workflow npm sees. Configure it as the trusted publisher
-#   (workflow `npm-publish.yml`) on every package; see docs/releasing.md.
-# - Run it manually to backfill or retry a release:
+# - release.yml dispatches this workflow ONLY after stable `vX.Y.Z` tag releases (never for
+#   rolling `nightly` or `vX.Y.Z-*` pre-releases), so this file is always the top-level
+#   workflow npm sees. Configure it as the trusted publisher (workflow `npm-publish.yml`)
+#   on every package; see docs/releasing.md.
+# - Run it manually to backfill or retry a stable release:
 #   `gh workflow run npm-publish.yml -f tag=v0.1.1`
 #
 # Versions already on the registry are skipped, so re-runs are safe.
@@ -16,7 +17,7 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: "Release tag to publish (e.g. v0.1.1)"
+        description: "Stable release tag to publish (e.g. v0.1.1; pre-releases are rejected)"
         required: true
         type: string
       dry_run:
@@ -51,23 +52,27 @@ jobs:
       - name: Upgrade npm (trusted publishing needs npm >= 11.5.1)
         run: npm install -g npm@11 && npm --version
 
-      - name: Resolve version and dist-tag
+      - name: Validate stable release tag and dist-tag
         id: meta
         env:
+          GH_TOKEN: ${{ github.token }}
           TAG: ${{ inputs.tag }}
         run: |
           set -euo pipefail
-          if [[ ! "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]]; then
-            echo "::error::'$TAG' is not a vMAJOR.MINOR.PATCH[-PRE] tag"
+          if [[ ! "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "::error::'$TAG' is not a stable vMAJOR.MINOR.PATCH tag (pre-releases are never published to npm)"
+            exit 1
+          fi
+          RELEASE_FLAGS="$(gh release view "$TAG" --repo "$GITHUB_REPOSITORY" --json isDraft,isPrerelease --jq '"\(.isDraft) \(.isPrerelease)"')"
+          if [[ "$RELEASE_FLAGS" != "false false" ]]; then
+            echo "::error::Refusing to publish '$TAG' to npm (isDraft/isPrerelease = $RELEASE_FLAGS)"
             exit 1
           fi
           VERSION="${TAG#v}"
-          # `latest` only ever points at stable releases; pre-releases go to `next`
-          # (`npm i -g tdl-next@next`).
-          if [[ "$VERSION" == *-* ]]; then DIST_TAG="next"; else DIST_TAG="latest"; fi
+          DIST_TAG="latest"
           echo "version=$VERSION" >> "$GITHUB_OUTPUT"
           echo "dist_tag=$DIST_TAG" >> "$GITHUB_OUTPUT"
-          echo "Publishing $VERSION with dist-tag '$DIST_TAG'"
+          echo "Publishing stable $VERSION with dist-tag '$DIST_TAG'"
 
       - name: Download and verify release assets
         env:

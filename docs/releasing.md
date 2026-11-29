@@ -4,14 +4,15 @@ How **tdl-next** (`tdln`) releases are versioned, built, attested, and published
 
 ## Versioning & release channels
 
-`tdl-next` follows [Semantic Versioning](https://semver.org/). Any tag containing `-` after `vX.Y.Z` (such as `v0.2.0-rc.1`) is treated as a pre-release:
+`tdl-next` follows [Semantic Versioning](https://semver.org/). Stable `vX.Y.Z` tags publish across GitHub Releases, GHCR, and npm; pre-releases (both automated rolling `nightly` builds from `main` and manual `vX.Y.Z-rc.N` tags) are published to GitHub Releases and GHCR only and are **never published to npm**:
 
-| Channel | Stable tag (`vX.Y.Z`) | Pre-release tag (`vX.Y.Z-rc.N`) |
-|---|---|---|
-| GitHub Release | Marked as `latest` | Flagged as `prerelease` |
-| GHCR (`ghcr.io/beautifulrem/tdl-next`) | `:vX.Y.Z` and `:latest` | `:vX.Y.Z-rc.N` only |
-| npm dist-tag (`tdl-next`) | `latest` | `next` (`npm i -g tdl-next@next`) |
-| `install.{sh,ps1}` & `tdln update` | Default target | Installed only when requested via `--version` (or if no stable release exists) |
+| Channel | Stable tag (`vX.Y.Z`) | Rolling nightly (`main` after CI) | Pre-release tag (`vX.Y.Z-rc.N`) |
+|---|---|---|---|
+| GitHub Release | Marked as `latest` | Rolling `nightly` (`prerelease`, overwrites assets) | Flagged as `prerelease` |
+| GHCR (`ghcr.io/beautifulrem/tdl-next`) | `:vX.Y.Z` and `:latest` | `:edge` | `:vX.Y.Z-rc.N` only |
+| npm (`tdl-next`) | Published (`latest`) | Not published | Not published |
+| `install.{sh,ps1}` | Default target | Opt-in via `--version nightly` / `-Version nightly` | Opt-in via `--version` / `-Version` |
+| `tdln update` | Default target | Not targeted automatically | Opt-in via `--version` (or fallback if no stable release exists) |
 
 ## Cutting a release
 
@@ -33,15 +34,18 @@ How **tdl-next** (`tdln`) releases are versioned, built, attested, and published
 
 ## Release pipeline (`release.yml`)
 
-Pushing a `v*` tag triggers `release.yml` (manual `workflow_dispatch` runs execute build, checksum, and container smoke checks as a dry run without publishing):
+`release.yml` runs on three triggers:
+- **Push to `main` (after `ci` succeeds via `workflow_run`):** Builds the exact tested commit, force-updates the rolling `nightly` tag and GitHub Pre-release with fresh 5-platform archives, `tdln_checksums.txt`, and SLSA provenance, and pushes `ghcr.io/beautifulrem/tdl-next:edge`. Never dispatches `npm-publish.yml`.
+- **Push of a `v*` tag:** Publishes a tagged GitHub Release (`prerelease` if the tag contains `-`, otherwise `latest`), SLSA provenance, and GHCR images (`:vX.Y.Z` plus `:latest` for stable tags). Dispatches `npm-publish.yml` **only** for stable `vX.Y.Z` tags.
+- **Manual `workflow_dispatch`:** Executes build, checksum, and container smoke checks as a dry run without publishing.
 
 1. **Cross-platform builds (`[profile.release]`: `lto = "thin"`, `strip = "symbols"`, `codegen-units = 1`):**
    - macOS (`aarch64-apple-darwin`, `x86_64-apple-darwin`) and Windows (`x86_64-pc-windows-msvc`) build with `cargo build --release --locked --bin tdln`.
    - Linux (`x86_64-unknown-linux-gnu.2.28`, `aarch64-unknown-linux-gnu.2.28`) builds via `cargo-zigbuild` targeting **glibc 2.28** and verifies with `readelf --version-info` that no symbol requires `GLIBC_ > 2.28`.
 2. **Packaging & checksums:** Bundles `tdln` (or `tdln.exe`) with `README.md`, `README_zh.md`, `LICENSE`, and `NOTICE`, then generates and verifies `tdln_checksums.txt`.
-3. **Provenance & GitHub Release:** Generates SLSA build provenance attestations (`actions/attest-build-provenance@v4`) for `dist/tdln_*` and publishes the GitHub Release.
+3. **Provenance & GitHub Release:** Generates SLSA build provenance attestations (`actions/attest-build-provenance@v4`) for `dist/tdln_*` and publishes or updates the GitHub Release.
 4. **Multi-arch GHCR container:** Builds `linux/amd64` and `linux/arm64` images from [`scripts/Dockerfile.release`](../scripts/Dockerfile.release) (using native `$BUILDPLATFORM` rootfs preparation without QEMU emulation and single-layer `COPY --chmod=0755`), runs `docker run --rm <image>:smoke version` to verify binary and glibc ABI compatibility on `debian:bookworm-slim`, and pushes to GHCR.
-5. **npm dispatch:** Triggers `npm-publish.yml` via `gh workflow run` so `npm-publish.yml` runs as the top-level workflow required by npm OIDC trusted publishing.
+5. **npm dispatch (stable releases only):** For stable `vX.Y.Z` tags, triggers `npm-publish.yml` via `gh workflow run` so `npm-publish.yml` runs as the top-level workflow required by npm OIDC trusted publishing.
 
 | Release asset | Target |
 |---|---|
@@ -65,7 +69,7 @@ Pushing a `v*` tag triggers `release.yml` (manual `workflow_dispatch` runs execu
 | `tdl-next-linux-arm64-gnu` | `linux` / `arm64` / `glibc` | `bin/tdln` |
 | `tdl-next-windows-x64` | `win32` / `x64` | `bin/tdln.exe` |
 
-`npm-publish.yml` downloads `tdln_*` from the GitHub Release, verifies `tdln_checksums.txt`, stages packages with `scripts/stage-npm.py`, smoke-tests `bin/tdln.js` on Linux x64, publishes any unpublished platform packages followed by `tdl-next` (`--tag latest` or `--tag next`), and waits for registry propagation. Re-running `gh workflow run npm-publish.yml -f tag=v0.1.0` (or `-f dry_run=true`) safely skips already-published versions. If a new platform package is ever added, run `scripts/npm-bootstrap.sh` once as a 2FA-authenticated owner to create the package and register `npm trust github`.
+`npm-publish.yml` strictly validates that `tag` is a stable `vX.Y.Z` GitHub Release (neither draft nor pre-release), downloads `tdln_*`, verifies `tdln_checksums.txt`, stages packages with `scripts/stage-npm.py`, smoke-tests `bin/tdln.js` on Linux x64, publishes any unpublished platform packages followed by `tdl-next` (`--tag latest`), and waits for registry propagation. Re-running `gh workflow run npm-publish.yml -f tag=v0.1.0` (or `-f dry_run=true`) safely skips already-published versions. If a new platform package is ever added, run `scripts/npm-bootstrap.sh` once as a 2FA-authenticated owner to create the package and register `npm trust github`.
 
 ## Post-release verification
 

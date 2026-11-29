@@ -71,9 +71,8 @@ The script adds the install directory to your user `PATH` (or machine `PATH` for
 | Windows x86-64 | `tdl-next-windows-x64` |
 
 ```sh
-# Install globally (`latest` = stable, `next` = pre-release)
+# Install globally (stable releases only; pre-releases are on GitHub Releases / GHCR :edge)
 npm install -g tdl-next
-npm install -g tdl-next@next
 
 # Or run ephemerally without global install
 npx tdl-next version
@@ -82,6 +81,8 @@ bunx tdl-next tui
 ```
 
 Set `TDLN_BINARY_PATH` if you want the npm launcher to invoke a custom local `tdln` binary.
+
+To try the latest automated pre-release from `main`, pass `--version nightly` to `install.sh` (or `-Version "nightly"` to `install.ps1`).
 
 ## Cargo
 
@@ -104,7 +105,7 @@ cargo build --release --locked --bin tdln
 
 ## Docker
 
-Multi-arch images (`linux/amd64`, `linux/arm64`) are published to `ghcr.io/beautifulrem/tdl-next` (`:latest` and `:vX.Y.Z`). The container runs as non-root UID `10001` (`tdln`) with `TDLN_DATA_DIR=/data` and `TDLN_DISABLE_KEYRING=1`. Pass `TDLN_VAULT_PASSPHRASE` to protect `/data/vault.enc` with an Argon2id-derived key:
+Multi-arch images (`linux/amd64`, `linux/arm64`) are published to `ghcr.io/beautifulrem/tdl-next` (`:latest`, `:vX.Y.Z`, and `:edge` for automated `main` pre-releases). The container runs as non-root UID `10001` (`tdln`) with `TDLN_DATA_DIR=/data` and `TDLN_DISABLE_KEYRING=1`. Pass `TDLN_VAULT_PASSPHRASE` to protect `/data/vault.enc` with an Argon2id-derived key:
 
 ```sh
 docker run --rm -it \
