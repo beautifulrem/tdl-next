@@ -3937,7 +3937,7 @@ dependencies = [
 
 [[package]]
 name = "tdl-cli"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "clap",
  "clap_complete",
@@ -3964,7 +3964,7 @@ dependencies = [
 
 [[package]]
 name = "tdl-core"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "aes",
  "md5",
@@ -3986,7 +3986,7 @@ dependencies = [
 
 [[package]]
 name = "tdl-engine"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "async-trait",
  "base64 0.22.1",
@@ -4022,7 +4022,7 @@ dependencies = [
 
 [[package]]
 name = "tdl-protocol"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "aes",
  "async-trait",
@@ -4054,7 +4054,7 @@ dependencies = [
 
 [[package]]
 name = "tdl-serve"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "bytes",
  "futures-util",
@@ -4082,7 +4082,7 @@ dependencies = [
 
 [[package]]
 name = "tdl-storage"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "argon2",
  "base64 0.22.1",
@@ -4109,7 +4109,7 @@ dependencies = [
 
 [[package]]
 name = "tdl-testkit"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "aes",
  "base64 0.22.1",
@@ -4144,7 +4144,7 @@ dependencies = [
 
 [[package]]
 name = "tdl-tui"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "crossterm",
  "ratatui",
