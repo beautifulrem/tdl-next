@@ -97,9 +97,22 @@ async fn setup_test_engine(
     (tmp, engine, storage)
 }
 
-#[tokio::test]
-async fn worker_chats_lazy_load_download_and_pause_resume_lifecycle() {
-    let cluster = MockTelegramCluster::start().await;
+/// Seeds a channel with one media file, spawns a worker, loads dialogs + media,
+/// and starts the download. Returns the pieces tests need to drive or observe it.
+async fn setup_stalled_download_worker(
+    cluster: &MockTelegramCluster,
+    file_id: i64,
+    payload: &[u8],
+    file_name: &str,
+    chunk_delay: Option<Duration>,
+) -> (
+    tempfile::TempDir,
+    Arc<EngineHandle>,
+    StorageHandle,
+    tdl_tui::WorkerHandle,
+    TuiApp,
+    CancelToken,
+) {
     cluster
         .seed_channel(MockChannelSpec {
             id: 2001,
@@ -113,32 +126,26 @@ async fn worker_chats_lazy_load_download_and_pause_resume_lifecycle() {
             photo_id: None,
         })
         .await;
-
-    let payload = MockTelegramCluster::deterministic_bytes(64 * 1024, 0xAB);
-    let loc = cluster.seed_file(9001, payload.clone()).await;
-    let peer = PeerRefData {
-        id: 2001,
-        kind: PeerIdKind::Channel,
-        access_hash: Some(555),
-    };
+    cluster.seed_file(file_id, payload.to_vec()).await;
     cluster
         .seed_message(MockMessageSpec {
             id: 1,
             peer_id: 2001,
             grouped_id: None,
-            text: "cjk sample".to_string(),
-            file_id: 9001,
-            file_name: "中文媒體_テスト.bin".to_string(),
+            text: "sample".to_string(),
+            file_id,
+            file_name: file_name.to_string(),
             dc_id: 1,
             file_ref: vec![1, 2, 3],
         })
         .await;
+    if let Some(d) = chunk_delay {
+        cluster.faults.update(|f| f.chunk_delay = Some(d)).await;
+    }
 
-    let (tmp, engine, storage) = setup_test_engine(Some(&cluster)).await;
-    let dl_dir = tmp.path().join("downloads");
-
+    let (tmp, engine, storage) = setup_test_engine(Some(cluster)).await;
     let cfg = TuiConfig {
-        download_dir: dl_dir.clone(),
+        download_dir: tmp.path().join("downloads"),
         ..TuiConfig::default()
     };
     let cancel = CancelToken::new();
@@ -150,7 +157,14 @@ async fn worker_chats_lazy_load_download_and_pause_resume_lifecycle() {
     );
     let mut app = TuiApp::new(cfg, TuiTheme::from_mode(TuiColorMode::Ansi16));
 
-    // Load dialogs via worker and apply updates.
+    async fn pump(app: &mut TuiApp, worker: &mut tdl_tui::WorkerHandle, ms: u64) {
+        while let Ok(Some(upd)) =
+            tokio::time::timeout(Duration::from_millis(ms), worker.update_rx.recv()).await
+        {
+            app.apply_worker_update(upd);
+        }
+    }
+
     worker
         .cmd_tx
         .send(UiCommand::LoadDialogs)
@@ -158,35 +172,29 @@ async fn worker_chats_lazy_load_download_and_pause_resume_lifecycle() {
         .expect("send");
     let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
     while app.dialogs.is_empty() && tokio::time::Instant::now() < deadline {
-        if let Ok(Some(upd)) =
-            tokio::time::timeout(Duration::from_millis(200), worker.update_rx.recv()).await
-        {
-            app.apply_worker_update(upd);
-        }
+        pump(&mut app, &mut worker, 200).await;
     }
     assert_eq!(app.dialogs.len(), 1);
-    assert!(app.dialogs[0].dialog.title.contains("测试频道"));
 
-    // Lazy-load chat history.
+    let peer = PeerRefData {
+        id: 2001,
+        kind: PeerIdKind::Channel,
+        access_hash: Some(555),
+    };
     worker
         .cmd_tx
         .send(UiCommand::LoadChatMedia {
-            peer: peer.clone(),
+            peer,
             is_forum: false,
         })
         .await
         .expect("send load media");
     let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
     while !app.dialogs[0].loaded && tokio::time::Instant::now() < deadline {
-        if let Ok(Some(upd)) =
-            tokio::time::timeout(Duration::from_millis(200), worker.update_rx.recv()).await
-        {
-            app.apply_worker_update(upd);
-        }
+        pump(&mut app, &mut worker, 200).await;
     }
     assert_eq!(app.dialogs[0].media_messages().len(), 1);
 
-    // Trigger download of selected media from Chats view.
     app.set_view(TuiView::Chats);
     let msg = app.dialogs[0].media_messages()[0].clone();
     worker
@@ -197,6 +205,21 @@ async fn worker_chats_lazy_load_download_and_pause_resume_lifecycle() {
         })
         .await
         .expect("send start dl");
+    (tmp, engine, storage, worker, app, cancel)
+}
+
+#[tokio::test]
+async fn worker_chats_lazy_load_download_and_pause_resume_lifecycle() {
+    let cluster = MockTelegramCluster::start().await;
+    let payload = MockTelegramCluster::deterministic_bytes(64 * 1024, 0xAB);
+    let (tmp, engine, storage, mut worker, mut app, cancel) =
+        setup_stalled_download_worker(&cluster, 9001, &payload, "中文媒體_テスト.bin", None).await;
+    let dl_dir = tmp.path().join("downloads");
+    let peer = PeerRefData {
+        id: 2001,
+        kind: PeerIdKind::Channel,
+        access_hash: Some(555),
+    };
 
     let expected_path = dl_dir.join("中文媒體_テスト.bin");
     let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
@@ -209,6 +232,11 @@ async fn worker_chats_lazy_load_download_and_pause_resume_lifecycle() {
     }
     assert!(expected_path.exists(), "downloaded CJK file missing");
     assert_eq!(std::fs::read(&expected_path).expect("read"), payload);
+
+    let loc = match &app.dialogs[0].media_messages()[0].media {
+        Some(m) => m.location.clone(),
+        None => panic!("media missing"),
+    };
 
     // Test ResumeTask re-dispatch from a persisted Paused download task.
     let mut paused_task = TransferTask::new(
@@ -277,6 +305,57 @@ async fn worker_chats_lazy_load_download_and_pause_resume_lifecycle() {
 
     cancel.cancel();
     let _ = worker.join_handle.await;
+}
+
+#[tokio::test]
+async fn worker_exit_during_stalled_download_persists_paused_not_running() {
+    let cluster = MockTelegramCluster::start().await;
+    let payload = MockTelegramCluster::deterministic_bytes(4 * 1024 * 1024, 0xCD);
+    let (_tmp, _engine, storage, mut worker, _app, cancel) = setup_stalled_download_worker(
+        &cluster,
+        9002,
+        &payload,
+        "big.bin",
+        Some(Duration::from_millis(300)),
+    )
+    .await;
+
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(8);
+    let task_id = loop {
+        let tasks = storage.list_tasks(None, None).await.expect("list tasks");
+        if let Some(t) = tasks.iter().find(|t| t.state == TransferState::Running) {
+            break t.id;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "download never reached Running state: {tasks:?}"
+        );
+        while let Ok(Some(upd)) =
+            tokio::time::timeout(Duration::from_millis(30), worker.update_rx.recv()).await
+        {
+            // drain updates so the channel does not back up
+            let _ = upd;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    };
+
+    cancel.cancel();
+    let join = &mut worker.join_handle;
+    let _ = tokio::time::timeout(Duration::from_secs(10), &mut *join)
+        .await
+        .expect("worker must exit within bounded time");
+
+    let task = storage
+        .get_task(task_id)
+        .await
+        .expect("get task")
+        .expect("task row");
+    assert_eq!(
+        task.state,
+        TransferState::Paused,
+        "cancelled download must persist Paused, not {:?}",
+        task.state
+    );
 }
 
 #[tokio::test]

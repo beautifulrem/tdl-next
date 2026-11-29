@@ -4,6 +4,7 @@ mod rebind;
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Duration;
 
 use tdl_engine::{
     CancelToken, EngineEvent, EngineHandle, TdataAccountSelector, TdataImportOptions, inspect_tdata,
@@ -646,14 +647,22 @@ enum TaskControlAction {
     Cancel,
 }
 
+/// Bounded wait for in-flight tasks to wind down after cancellation before
+/// remaining tasks are aborted during namespace switch, logout, or shutdown.
+const QUIESCE_DRAIN: Duration = Duration::from_secs(2);
+
 async fn quiesce_worker_tasks(
     bg_tasks: &mut JoinSet<()>,
     engine: &EngineHandle,
     storage: &StorageHandle,
 ) {
     engine.persist_resolved_peers().await;
-    bg_tasks.shutdown().await;
     engine.cancel_all().await;
+    let _ = tokio::time::timeout(QUIESCE_DRAIN, async {
+        while bg_tasks.join_next().await.is_some() {}
+    })
+    .await;
+    bg_tasks.shutdown().await;
     let _ = storage.flush().await;
 }
 
