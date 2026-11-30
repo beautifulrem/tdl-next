@@ -55,21 +55,24 @@ pub fn reject_symlink_entry(path: &Path) -> Result<(), StorageError> {
 /// Ensures `dir` exists as a non-symlink directory with strict `0o700` permissions on Unix.
 pub fn ensure_secure_dir(dir: &Path) -> Result<(), StorageError> {
     reject_symlink_entry(dir)?;
+    let io_err = |e: std::io::Error| {
+        StorageError::Io(format!("cannot prepare directory '{}': {e}", dir.display()))
+    };
 
     if !dir.exists() {
         #[cfg(unix)]
         {
             let mut builder = std::fs::DirBuilder::new();
             builder.recursive(true).mode(0o700);
-            builder.create(dir)?;
+            builder.create(dir).map_err(io_err)?;
         }
         #[cfg(not(unix))]
         {
-            std::fs::create_dir_all(dir)?;
+            std::fs::create_dir_all(dir).map_err(io_err)?;
         }
     }
 
-    let meta = symlink_metadata_stable(dir)?;
+    let meta = symlink_metadata_stable(dir).map_err(io_err)?;
     if meta.file_type().is_symlink() {
         return Err(StorageError::UnsafePath(format!(
             "directory '{}' is a symlink",
@@ -85,7 +88,7 @@ pub fn ensure_secure_dir(dir: &Path) -> Result<(), StorageError> {
 
     #[cfg(unix)]
     {
-        std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700))?;
+        std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700)).map_err(io_err)?;
     }
     Ok(())
 }
