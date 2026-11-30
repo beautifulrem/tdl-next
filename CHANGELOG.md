@@ -6,6 +6,29 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+### Added
+
+- TUI: an animated TDL-NEXT startup banner (skipped by any key or `--no-animation`), view-switch scanlines, typed-in toasts, fireworks when the queue drains, and a drifting texture behind empty views; all motion stops when idle.
+- TUI: the Network throughput chart is a photon trace, a braille curve at one dot per 100 ms sample over a faint particle afterglow, colored with the same screen-wide gradient as the borders.
+- CLI: `tdln version` draws the banner with a short reveal (`--no-animation` skips it), and `--help` opens with the wordmark and styled headings.
+- README and user guides in Simplified Chinese (`README_zh.md`, `docs/zh/`), with recorded TUI and CLI demos.
+
+### Changed
+
+- TUI: views share one panel and list layout; neighboring panels join into a single rounded frame, and every border carries the accent (the brand gradient on truecolor terminals); unfocused borders fade out from the focused panel, or are dimmed without truecolor.
+- TUI: colors follow the terminal's own light or dark theme with named ANSI colors instead of a fixed dark RGB palette; confirmation toasts fade after five seconds.
+- CLI: inline progress matches the TUI (spinner, gradient bar with a light sweep, per-file rows, finished files scrolling above the block), and commands end with a one-line receipt; `doctor`, `update`, and `version` print aligned field blocks.
+- TUI downloads land in `downloads/` like `tdln dl`; switching views clears the list filter.
+
+### Fixed
+
+- TUI: paused or canceled downloads are no longer reported as failed, canceled tasks leave the Queue, banners name the task, help exit keys stay visible on short terminals, file names get room at 80 columns, and effects no longer draw through the selection bar.
+- CLI: inline progress no longer loses the last character of rows that fill the terminal width.
+- Canceling a download deletes its `.part` file unless another task still stages into it.
+- `doctor` probes the home DC, so an unreachable network is no longer reported healthy; direct connection failures suggest a proxy.
+- `dl` suggests `--skip-same` or `--overwrite` when a destination already exists; confirmation prompts take the default answer at end of input; `chat ls` aligns columns by display width.
+- Desktop-imported accounts record their username and name.
+
 ## [0.1.2] - 2026-11-30
 
 ### Security
