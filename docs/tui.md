@@ -6,7 +6,7 @@
 
 ```sh
 tdln tui
-tdln -n work tui --view chats --color truecolor
+tdln -n work tui --view chats --color mono
 ```
 
 Requires an interactive terminal on both `stdin` and `stdout` (exits with code `2` if redirected) and the default `tui` Cargo feature on `tdl-cli`.
@@ -15,7 +15,7 @@ Requires an interactive terminal on both `stdin` and `stdout` (exits with code `
 |---|---|---|
 | `--view <VIEW>` | `transfers` | Initial view: `transfers`, `queue`, `history`, `chats`, `network`, or `accounts`. |
 | `--no-mouse` | | Disable mouse capture so native terminal selection stays active. |
-| `--color <MODE>` | `auto` | Palette mode: `auto`, `mono`, `ansi16`, `ansi256`, or `truecolor`. |
+| `--color <MODE>` | `auto` | `color`, `mono`, or `auto` (`mono` when `NO_COLOR` is set). `ansi16`, `ansi256`, and `truecolor` are accepted as aliases for `color`. |
 
 ## Views
 
@@ -58,12 +58,12 @@ Pressing `Enter` on a namespace rebinds the background transfer engine to that a
 | `/` | Incremental filter on the active list (`Enter` keeps filter, `Esc` clears; switching views clears it). |
 | `p` / `r` / `x` | Pause / resume / cancel the selected task in Transfers or Queue. Canceling a download deletes its `.part` file. |
 | `R` | Force immediate refresh (views also auto-refresh ~1 Hz without blocking input). |
-| `t` | Cycle color mode (`truecolor` -> `ansi256` -> `ansi16` -> `mono`). |
+| `t` | Toggle between color and mono. |
 | `?` | Toggle keybinding help overlay. |
 | `q` / `Ctrl+C` | Quit cleanly. |
 
 ## Color & terminal safety
 
-- `--color auto` honors `NO_COLOR` (`mono`), `COLORTERM=truecolor|24bit` (`truecolor`), `*256color*` (`ansi256`), and falls back to `ansi16`.
+- Color mode uses only the terminal's named ANSI colors and never paints a background, so the UI follows your dark or light terminal theme. Secondary text is dimmed rather than gray. `NO_COLOR` switches `--color auto` to `mono`, which keeps bold, dim, and reverse video but emits no color codes.
 - Alternate screen, raw mode, cursor visibility, and mouse capture are restored by RAII drop guards, panic hooks, and `SIGHUP`/`SIGINT`/`SIGTERM` handlers (`129`/`130`/`143`).
 - Display widths use UAX #29 grapheme segmentation (`tdl-core::text`) so CJK characters and ZWJ emoji never tear borders, and Unicode bidi overrides are stripped.

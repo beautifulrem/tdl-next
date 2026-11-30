@@ -15,7 +15,7 @@ fn run_child(mode: &str) -> ExitCode {
         let mut guard = TerminalGuard::enter(true).expect("enter guard");
         let mut app = tdl_tui::TuiApp::new(
             TuiConfig::default(),
-            TuiTheme::from_mode(TuiColorMode::Ansi16),
+            TuiTheme::from_mode(TuiColorMode::Color),
         );
         guard
             .terminal_mut()

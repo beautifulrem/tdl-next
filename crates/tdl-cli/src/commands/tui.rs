@@ -34,10 +34,8 @@ pub async fn run(
     let color_mode = match args.color {
         TuiColorArg::Auto if output.no_color => TuiColorMode::Mono,
         TuiColorArg::Auto => TuiColorMode::Auto,
+        TuiColorArg::Color => TuiColorMode::Color,
         TuiColorArg::Mono => TuiColorMode::Mono,
-        TuiColorArg::Ansi16 => TuiColorMode::Ansi16,
-        TuiColorArg::Ansi256 => TuiColorMode::Ansi256,
-        TuiColorArg::Truecolor => TuiColorMode::TrueColor,
     };
 
     let configured_ntp = app.ntp_server.clone();

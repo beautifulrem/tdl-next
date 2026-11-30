@@ -68,20 +68,19 @@ impl TuiView {
     }
 }
 
-/// Terminal color capability mode for the TUI.
+/// Color mode for the TUI.
+///
+/// Color mode only uses the terminal's named ANSI colors and never paints a
+/// background, so the UI follows the user's own dark or light theme.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 pub enum TuiColorMode {
-    /// Detect from `NO_COLOR`, `TERM`, and `COLORTERM`.
+    /// `Mono` when `NO_COLOR` is set, `Color` otherwise.
     #[default]
     Auto,
-    /// Monochrome (`NO_COLOR`): zero SGR foreground/background color codes.
+    /// Named ANSI colors plus bold/dim/reverse.
+    Color,
+    /// No SGR color codes at all (`NO_COLOR`); bold/dim/reverse carry the hierarchy.
     Mono,
-    /// Basic 16 named ANSI colors (safe for `vt100`/`dumb`/empty `COLORTERM`).
-    Ansi16,
-    /// 256-color indexed palette.
-    Ansi256,
-    /// 24-bit RGB palette.
-    TrueColor,
 }
 
 impl TuiColorMode {
@@ -91,22 +90,10 @@ impl TuiColorMode {
         F: Fn(&str) -> Option<String>,
     {
         if get_env("NO_COLOR").is_some_and(|v| !v.is_empty()) {
-            return Self::Mono;
+            Self::Mono
+        } else {
+            Self::Color
         }
-        let term = get_env("TERM").unwrap_or_default();
-        let term_lower = term.trim().to_ascii_lowercase();
-        if matches!(term_lower.as_str(), "vt100" | "dumb" | "linux" | "ansi") {
-            return Self::Ansi16;
-        }
-        let colorterm = get_env("COLORTERM").unwrap_or_default();
-        let ct_lower = colorterm.trim().to_ascii_lowercase();
-        if ct_lower.contains("truecolor") || ct_lower.contains("24bit") {
-            return Self::TrueColor;
-        }
-        if term_lower.contains("256color") {
-            return Self::Ansi256;
-        }
-        Self::Ansi16
     }
 
     /// Resolves `Auto` from the current process environment.
@@ -117,20 +104,11 @@ impl TuiColorMode {
         }
     }
 
-    /// Cycles manually through concrete color modes (`TrueColor -> Ansi256 -> Ansi16 -> Mono`).
-    pub const fn cycle(self) -> Self {
-        match self.resolve_const() {
-            Self::TrueColor => Self::Ansi256,
-            Self::Ansi256 => Self::Ansi16,
-            Self::Ansi16 => Self::Mono,
-            Self::Mono | Self::Auto => Self::TrueColor,
-        }
-    }
-
-    const fn resolve_const(self) -> Self {
+    /// Toggles between `Color` and `Mono`.
+    pub const fn toggle(self) -> Self {
         match self {
-            Self::Auto => Self::Ansi16,
-            other => other,
+            Self::Mono => Self::Color,
+            Self::Auto | Self::Color => Self::Mono,
         }
     }
 
@@ -138,10 +116,8 @@ impl TuiColorMode {
     pub const fn label(self) -> &'static str {
         match self {
             Self::Auto => "auto",
+            Self::Color => "color",
             Self::Mono => "mono",
-            Self::Ansi16 => "ansi16",
-            Self::Ansi256 => "ansi256",
-            Self::TrueColor => "truecolor",
         }
     }
 }
@@ -179,40 +155,26 @@ mod tests {
     use super::TuiColorMode;
 
     #[test]
-    fn detect_from_env_checks_256color_before_empty_colorterm() {
-        let mode = TuiColorMode::detect_from_env(|k| match k {
-            "TERM" => Some("xterm-256color".to_string()),
-            _ => None,
-        });
-        assert_eq!(mode, TuiColorMode::Ansi256);
-
-        let mode_empty_ct = TuiColorMode::detect_from_env(|k| match k {
-            "TERM" => Some("xterm-256color".to_string()),
-            "COLORTERM" => Some(String::new()),
-            _ => None,
-        });
-        assert_eq!(mode_empty_ct, TuiColorMode::Ansi256);
-
-        let mode_truecolor = TuiColorMode::detect_from_env(|k| match k {
-            "TERM" => Some("xterm-256color".to_string()),
-            "COLORTERM" => Some("truecolor".to_string()),
-            _ => None,
-        });
-        assert_eq!(mode_truecolor, TuiColorMode::TrueColor);
-
-        let mode_vt100 = TuiColorMode::detect_from_env(|k| match k {
-            "TERM" => Some("vt100".to_string()),
-            "COLORTERM" => Some("truecolor".to_string()),
-            _ => None,
-        });
-        assert_eq!(mode_vt100, TuiColorMode::Ansi16);
-
-        let mode_no_color = TuiColorMode::detect_from_env(|k| match k {
-            "NO_COLOR" => Some("1".to_string()),
-            "TERM" => Some("xterm-256color".to_string()),
-            "COLORTERM" => Some("truecolor".to_string()),
-            _ => None,
-        });
-        assert_eq!(mode_no_color, TuiColorMode::Mono);
+    fn detect_from_env_only_drops_color_for_non_empty_no_color() {
+        let env = |pairs: &'static [(&'static str, &'static str)]| {
+            move |k: &str| {
+                pairs
+                    .iter()
+                    .find(|(key, _)| *key == k)
+                    .map(|(_, v)| (*v).to_string())
+            }
+        };
+        assert_eq!(
+            TuiColorMode::detect_from_env(env(&[("TERM", "vt100")])),
+            TuiColorMode::Color
+        );
+        assert_eq!(
+            TuiColorMode::detect_from_env(env(&[("NO_COLOR", "")])),
+            TuiColorMode::Color
+        );
+        assert_eq!(
+            TuiColorMode::detect_from_env(env(&[("NO_COLOR", "1"), ("COLORTERM", "truecolor")])),
+            TuiColorMode::Mono
+        );
     }
 }

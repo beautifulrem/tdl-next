@@ -1,7 +1,8 @@
 use ratatui::Frame;
 use ratatui::layout::{Constraint, Layout, Rect};
+use ratatui::symbols;
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{Gauge, List, ListItem, Paragraph};
+use ratatui::widgets::{LineGauge, List, ListItem, Paragraph};
 use tdl_core::format_binary_bytes;
 
 use crate::state::TuiApp;
@@ -152,10 +153,11 @@ pub fn render(frame: &mut Frame<'_>, app: &mut TuiApp, area: Rect, compact_title
                 rows[0],
             );
 
-            let gauge = Gauge::default()
+            let gauge = LineGauge::default()
                 .ratio(ratio)
-                .gauge_style(app.theme.gauge)
-                .style(app.theme.gauge_bg);
+                .filled_symbol(symbols::line::THICK_HORIZONTAL)
+                .filled_style(app.theme.accent)
+                .unfilled_style(app.theme.muted);
             frame.render_widget(gauge, rows[1]);
 
             if rows.len() >= 3 {

@@ -612,10 +612,10 @@ pub enum TuiViewArg {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
 pub enum TuiColorArg {
     Auto,
+    /// Named ANSI colors on the terminal's own background
+    #[value(alias = "ansi16", alias = "ansi256", alias = "truecolor")]
+    Color,
     Mono,
-    Ansi16,
-    Ansi256,
-    Truecolor,
 }
 
 #[cfg(feature = "tui")]

@@ -27,7 +27,7 @@ pub fn render(frame: &mut Frame<'_>, app: &mut TuiApp) {
 
     if area.width < 4 || area.height < 3 {
         let minimal = truncate_to_width(app.active_view.title(), usize::from(area.width));
-        frame.render_widget(Paragraph::new(minimal).style(app.theme.header), area);
+        frame.render_widget(Paragraph::new(minimal).style(app.theme.accent), area);
         return;
     }
 
@@ -91,7 +91,7 @@ fn render_header(frame: &mut Frame<'_>, app: &mut TuiApp, area: Rect) {
             let style = if view == app.active_view {
                 app.theme.active_tab
             } else {
-                app.theme.inactive_tab
+                app.theme.base
             };
             if cursor_x.saturating_add(w) <= area.x.saturating_add(area.width) {
                 app.hitboxes.header_tabs[view.index()] = Some((
@@ -107,7 +107,7 @@ fn render_header(frame: &mut Frame<'_>, app: &mut TuiApp, area: Rect) {
             cursor_x = cursor_x.saturating_add(w);
             spans.push(Span::styled(label, style));
             if view != TuiView::Accounts {
-                spans.push(Span::styled("│", app.theme.border));
+                spans.push(Span::styled("│", app.theme.muted));
                 cursor_x = cursor_x.saturating_add(1);
             }
         }
@@ -117,7 +117,7 @@ fn render_header(frame: &mut Frame<'_>, app: &mut TuiApp, area: Rect) {
         if rem >= 4 {
             let ns_badge = format!(" [ns:{}]", app.active_namespace);
             let fitted = truncate_to_width(&ns_badge, rem);
-            spans.push(Span::styled(fitted, app.theme.header));
+            spans.push(Span::styled(fitted, app.theme.accent));
         }
 
         frame.render_widget(
@@ -136,7 +136,7 @@ fn render_header(frame: &mut Frame<'_>, app: &mut TuiApp, area: Rect) {
         let mut used = title_w;
 
         if used + badge_w <= width {
-            spans.push(Span::styled(badge, app.theme.header));
+            spans.push(Span::styled(badge, app.theme.accent));
             used += badge_w;
         }
         let rem = width.saturating_sub(used);
@@ -189,7 +189,7 @@ fn render_footer(frame: &mut Frame<'_>, app: &TuiApp, area: Rect) {
                 truncate_to_width(&core, width)
             }
         };
-        frame.render_widget(Paragraph::new(text).style(app.theme.key_hint), area);
+        frame.render_widget(Paragraph::new(text).style(app.theme.key), area);
         return;
     }
 
@@ -212,7 +212,7 @@ fn render_footer(frame: &mut Frame<'_>, app: &TuiApp, area: Rect) {
         }
         (true, None) => (
             format!("Filter='{}' (Esc:clear)", app.filter_query),
-            app.theme.key_hint,
+            app.theme.key,
         ),
         (false, Some(banner)) => {
             let style = if banner.is_error {
@@ -270,12 +270,12 @@ fn render_help_overlay(frame: &mut Frame<'_>, app: &TuiApp, area: Rect) {
         .collect();
 
     let block = Block::bordered()
-        .border_style(app.theme.focused_border)
+        .border_style(app.theme.accent)
         .title(Span::styled(
             truncate_to_width("Help — Keybindings", inner_w),
             app.theme.title,
         ))
-        .style(app.theme.modal_bg);
+        .style(app.theme.base);
 
     frame.render_widget(Paragraph::new(rendered).block(block), modal);
 }
@@ -348,7 +348,7 @@ fn render_auth_modal(frame: &mut Frame<'_>, app: &TuiApp, area: Rect) {
                 )),
                 Line::from(Span::styled(
                     format_input_field("> ", phone, true, inner_w),
-                    app.theme.key_hint,
+                    app.theme.key,
                 )),
                 Line::from(Span::styled(
                     truncate_to_width(step_hint("Enter: Send code   Esc: Cancel"), inner_w),
@@ -368,7 +368,7 @@ fn render_auth_modal(frame: &mut Frame<'_>, app: &TuiApp, area: Rect) {
                 )),
                 Line::from(Span::styled(
                     format_input_field("> ", code.as_str(), true, inner_w),
-                    app.theme.key_hint,
+                    app.theme.key,
                 )),
                 Line::from(Span::styled(
                     truncate_to_width(step_hint("Enter: Sign in   Esc: Cancel"), inner_w),
@@ -394,7 +394,7 @@ fn render_auth_modal(frame: &mut Frame<'_>, app: &TuiApp, area: Rect) {
                     )),
                     Line::from(Span::styled(
                         format_input_field("> ", &masked, true, inner_w),
-                        app.theme.key_hint,
+                        app.theme.key,
                     )),
                     Line::from(Span::styled(
                         truncate_to_width(
@@ -438,7 +438,7 @@ fn render_auth_modal(frame: &mut Frame<'_>, app: &TuiApp, area: Rect) {
                     let prefix = if idx == 0 { "URL: " } else { "     " };
                     lines.push(Line::from(Span::styled(
                         truncate_to_width(&format!("{prefix}{chunk}"), inner_w),
-                        app.theme.key_hint,
+                        app.theme.key,
                     )));
                 }
             }
@@ -512,13 +512,13 @@ fn render_auth_modal(frame: &mut Frame<'_>, app: &TuiApp, area: Rect) {
                     if *editing_passcode {
                         app.theme.base
                     } else {
-                        app.theme.key_hint
+                        app.theme.key
                     },
                 )),
                 Line::from(Span::styled(
                     pass_line,
                     if *editing_passcode {
-                        app.theme.key_hint
+                        app.theme.key
                     } else {
                         app.theme.base
                     },
@@ -571,12 +571,12 @@ fn render_auth_modal(frame: &mut Frame<'_>, app: &TuiApp, area: Rect) {
     }
 
     let block = Block::bordered()
-        .border_style(app.theme.focused_border)
+        .border_style(app.theme.accent)
         .title(Span::styled(
             truncate_to_width(&title, inner_w),
             app.theme.title,
         ))
-        .style(app.theme.modal_bg);
+        .style(app.theme.base);
 
     frame.render_widget(Paragraph::new(body_lines).block(block), modal);
 }
@@ -618,9 +618,9 @@ pub(crate) fn make_block<'a>(
     focused: bool,
 ) -> Block<'a> {
     let border_style = if focused {
-        app.theme.focused_border
+        app.theme.accent
     } else {
-        app.theme.border
+        app.theme.muted
     };
     Block::bordered()
         .border_style(border_style)

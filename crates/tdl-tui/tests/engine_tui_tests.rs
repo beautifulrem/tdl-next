@@ -155,7 +155,7 @@ async fn setup_stalled_download_worker(
         cfg.clone(),
         cancel.clone(),
     );
-    let mut app = TuiApp::new(cfg, TuiTheme::from_mode(TuiColorMode::Ansi16));
+    let mut app = TuiApp::new(cfg, TuiTheme::from_mode(TuiColorMode::Color));
 
     async fn pump(app: &mut TuiApp, worker: &mut tdl_tui::WorkerHandle, ms: u64) {
         while let Ok(Some(upd)) =
@@ -601,7 +601,7 @@ async fn switch_namespace_clears_stale_dialogs_and_rebinds_worker_engine() {
         cfg.clone(),
         cancel.clone(),
     );
-    let mut app = TuiApp::new(cfg, TuiTheme::from_mode(TuiColorMode::Ansi16));
+    let mut app = TuiApp::new(cfg, TuiTheme::from_mode(TuiColorMode::Color));
 
     // 1. Load dialogs on initial `default` namespace -> sees `cluster_a`'s chat.
     worker

@@ -148,7 +148,7 @@ impl TuiApp {
                 None
             }
             KeyCode::Char('t') => {
-                self.theme = self.theme.cycle();
+                self.theme = self.theme.toggled();
                 self.status = Some(StatusBanner {
                     is_error: false,
                     message: format!("Theme switched to {}", self.theme.color_mode.label()),

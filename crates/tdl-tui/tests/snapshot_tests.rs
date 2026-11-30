@@ -315,7 +315,7 @@ fn seed_rich_app(theme: TuiTheme) -> TuiApp {
 #[test]
 fn all_six_views_render_distinctly_and_resize_cjk_safely() {
     let sizes = [(24, 10), (30, 12), (44, 18), (48, 20), (80, 24), (160, 48)];
-    let mut app = seed_rich_app(TuiTheme::from_mode(TuiColorMode::TrueColor));
+    let mut app = seed_rich_app(TuiTheme::from_mode(TuiColorMode::Color));
 
     let mut frames_at_100x30 = Vec::new();
     for view in TuiView::ALL {
@@ -348,7 +348,7 @@ fn all_six_views_render_distinctly_and_resize_cjk_safely() {
 }
 
 #[test]
-fn no_color_mono_emits_zero_fg_bg_colors_and_vt100_uses_ansi16_only() {
+fn no_color_mono_emits_zero_colors_and_color_mode_never_paints_backgrounds() {
     let mono_theme = TuiTheme::detect_from_env(|k| match k {
         "NO_COLOR" => Some("1".to_string()),
         "TERM" => Some("xterm-256color".to_string()),
@@ -386,13 +386,14 @@ fn no_color_mono_emits_zero_fg_bg_colors_and_vt100_uses_ansi16_only() {
         assert_eq!(cell.bg, Color::Reset);
     }
 
-    // TERM=vt100 / empty COLORTERM -> Ansi16 (no Indexed/Rgb colors).
+    // Color mode sticks to named ANSI colors and never paints a background,
+    // whatever COLORTERM advertises, so it follows dark and light themes alike.
     let ansi_theme = TuiTheme::detect_from_env(|k| match k {
-        "TERM" => Some("vt100".to_string()),
-        "COLORTERM" => Some(String::new()),
+        "TERM" => Some("xterm-256color".to_string()),
+        "COLORTERM" => Some("truecolor".to_string()),
         _ => None,
     });
-    assert_eq!(ansi_theme.color_mode, TuiColorMode::Ansi16);
+    assert_eq!(ansi_theme.color_mode, TuiColorMode::Color);
     let mut ansi_app = seed_rich_app(ansi_theme);
     for view in TuiView::ALL {
         ansi_app.set_view(view);
@@ -401,14 +402,14 @@ fn no_color_mono_emits_zero_fg_bg_colors_and_vt100_uses_ansi16_only() {
         terminal.draw(|f| render(f, &mut ansi_app)).expect("draw");
         for cell in &terminal.backend().buffer().content {
             assert!(!matches!(cell.fg, Color::Indexed(_) | Color::Rgb(_, _, _)));
-            assert!(!matches!(cell.bg, Color::Indexed(_) | Color::Rgb(_, _, _)));
+            assert_eq!(cell.bg, Color::Reset, "painted background on {view:?}");
         }
     }
 }
 
 #[test]
 fn keybindings_mouse_help_filter_chats_and_accounts_interactions() {
-    let mut app = seed_rich_app(TuiTheme::from_mode(TuiColorMode::Ansi16));
+    let mut app = seed_rich_app(TuiTheme::from_mode(TuiColorMode::Color));
 
     // Render initial header so mouse tab hitboxes are populated.
     let backend = TestBackend::new(100, 28);
@@ -506,7 +507,7 @@ fn keybindings_mouse_help_filter_chats_and_accounts_interactions() {
 
 #[test]
 fn auth_modals_mask_secrets_and_mouse_scroll_row_click_work() {
-    let mut app = seed_rich_app(TuiTheme::from_mode(TuiColorMode::Ansi256));
+    let mut app = seed_rich_app(TuiTheme::from_mode(TuiColorMode::Color));
     let backend = TestBackend::new(100, 30);
     let mut terminal = Terminal::new(backend).expect("term");
 
@@ -604,7 +605,7 @@ fn auth_modals_mask_secrets_and_mouse_scroll_row_click_work() {
 
 #[test]
 fn bidi_controls_and_zwj_emoji_are_safe_in_rendered_buffers() {
-    let mut app = seed_rich_app(TuiTheme::from_mode(TuiColorMode::Ansi16));
+    let mut app = seed_rich_app(TuiTheme::from_mode(TuiColorMode::Color));
     let nasty =
         "\u{202E}fdp.exe\u{202C}_\u{2066}rtl\u{2069}_\u{200E}l\u{200F}r\u{061C}_👨‍👩‍👧‍👦_family_🏳️‍🌈_👩🏽‍🔬";
 
@@ -671,7 +672,7 @@ fn network_view_scrolling_reaches_bottom_empty_and_populated() {
     // 1. Empty lanes_per_dc with network_error -> 3 rendered lines (DC Pool, NTP Offset, Diagnostics warning)
     let mut app = TuiApp::new(
         TuiConfig::default(),
-        TuiTheme::from_mode(TuiColorMode::Ansi16),
+        TuiTheme::from_mode(TuiColorMode::Color),
     );
     app.set_view(TuiView::Network);
     app.network_error = Some("offline warning".to_string());
@@ -692,7 +693,7 @@ fn network_view_scrolling_reaches_bottom_empty_and_populated() {
     );
 
     // 2. Populated lanes_per_dc + cooldown + rate_limit
-    let mut rich = seed_rich_app(TuiTheme::from_mode(TuiColorMode::Ansi16));
+    let mut rich = seed_rich_app(TuiTheme::from_mode(TuiColorMode::Color));
     rich.set_view(TuiView::Network);
     rich.apply_engine_event(EngineEvent::RateLimitWait {
         task_id: None,
@@ -722,7 +723,7 @@ fn network_view_scrolling_reaches_bottom_empty_and_populated() {
 
 #[test]
 fn chats_enter_ignores_duplicate_when_loading_and_tasks_loaded_syncs_snapshots() {
-    let mut app = seed_rich_app(TuiTheme::from_mode(TuiColorMode::Ansi16));
+    let mut app = seed_rich_app(TuiTheme::from_mode(TuiColorMode::Color));
     app.set_view(TuiView::Chats);
 
     // First Enter triggers LoadChatMedia and sets entry.loading = true.
@@ -761,7 +762,7 @@ fn chats_enter_ignores_duplicate_when_loading_and_tasks_loaded_syncs_snapshots()
 
 #[test]
 fn tui_audit_regressions_chats_refresh_detail_toggle_overlay_paste_and_tdata_passcode() {
-    let mut app = seed_rich_app(TuiTheme::from_mode(TuiColorMode::Ansi16));
+    let mut app = seed_rich_app(TuiTheme::from_mode(TuiColorMode::Color));
     let mut terminal = Terminal::new(TestBackend::new(100, 28)).expect("term");
 
     // 1. Transfers & Queue: Enter toggles detail pane visibly off and back on.
@@ -852,7 +853,7 @@ fn tui_audit_regressions_chats_refresh_detail_toggle_overlay_paste_and_tdata_pas
 
 #[test]
 fn tui_deep_audit_regressions_modifiers_filter_status_isolation_errors_and_mouse() {
-    let mut app = seed_rich_app(TuiTheme::from_mode(TuiColorMode::Ansi16));
+    let mut app = seed_rich_app(TuiTheme::from_mode(TuiColorMode::Color));
     let mut terminal = Terminal::new(TestBackend::new(100, 28)).expect("term");
 
     // 1. Normal mode ignores Ctrl/Alt-modified character shortcuts (except Ctrl+C -> Quit).
@@ -999,7 +1000,7 @@ fn tui_deep_audit_regressions_modifiers_filter_status_isolation_errors_and_mouse
 
 #[test]
 fn tui_round3_audit_regressions_input_tail_qr_wrap_ns_race_and_cached_dialogs_err() {
-    let mut app = seed_rich_app(TuiTheme::from_mode(TuiColorMode::Ansi16));
+    let mut app = seed_rich_app(TuiTheme::from_mode(TuiColorMode::Color));
     let mut terminal = Terminal::new(TestBackend::new(80, 24)).expect("term");
 
     // 1. Long TdataImport path and narrow filter keep trailing text & cursor '_' visible.
@@ -1193,7 +1194,7 @@ fn tui_round3_audit_regressions_input_tail_qr_wrap_ns_race_and_cached_dialogs_er
 fn qr_modal_renders_scannable_qr_and_countdown() {
     let mut app = TuiApp::new(
         TuiConfig::default(),
-        TuiTheme::from_mode(TuiColorMode::Ansi16),
+        TuiTheme::from_mode(TuiColorMode::Color),
     );
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -1221,7 +1222,7 @@ fn qr_modal_renders_scannable_qr_and_countdown() {
 
 #[test]
 fn chats_media_ids_use_dynamic_width_for_large_ids() {
-    let mut app = seed_rich_app(TuiTheme::from_mode(TuiColorMode::Ansi16));
+    let mut app = seed_rich_app(TuiTheme::from_mode(TuiColorMode::Color));
     app.dialogs[0].messages[0].id = 1_234_567;
     app.set_view(TuiView::Chats);
     app.chats_focus = tdl_tui::ChatsPaneFocus::MediaList;
@@ -1239,7 +1240,7 @@ fn chats_media_ids_use_dynamic_width_for_large_ids() {
 fn tdata_modal_error_banner_wraps_instead_of_truncating() {
     use tdl_tui::StatusBanner;
 
-    let mut app = seed_rich_app(TuiTheme::from_mode(TuiColorMode::Ansi16));
+    let mut app = seed_rich_app(TuiTheme::from_mode(TuiColorMode::Color));
     let backend = TestBackend::new(100, 30);
     let mut terminal = Terminal::new(backend).expect("terminal");
 

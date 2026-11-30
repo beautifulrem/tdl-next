@@ -236,7 +236,7 @@ Writes completion scripts for `tdln` to `stdout`. See [Shell completions](instal
 tdln tui [--view VIEW] [--no-mouse] [--color MODE]
 ```
 
-Opens the fullscreen terminal UI (`--view transfers|queue|history|chats|network|accounts`, `--no-mouse`, `--color auto|mono|ansi16|ansi256|truecolor`). Requires an interactive TTY and the `tui` Cargo feature. See [Fullscreen TUI](tui.md).
+Opens the fullscreen terminal UI (`--view transfers|queue|history|chats|network|accounts`, `--no-mouse`, `--color auto|color|mono`). Requires an interactive TTY and the `tui` Cargo feature. See [Fullscreen TUI](tui.md).
 
 ### tdln extension
 

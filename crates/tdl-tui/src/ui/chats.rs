@@ -199,7 +199,7 @@ fn render_media_pane(frame: &mut Frame<'_>, app: &mut TuiApp, area: Rect, compac
                 .join(", ");
             lines.push(Line::from(Span::styled(
                 truncate_to_width(&format!("Topics: {topics_str}"), inner_w),
-                app.theme.header,
+                app.theme.accent,
             )));
         }
         lines.push(Line::from(Span::styled(
@@ -253,7 +253,7 @@ fn render_media_pane(frame: &mut Frame<'_>, app: &mut TuiApp, area: Rect, compac
             .join(", ");
         items.push(ListItem::new(Line::from(Span::styled(
             truncate_to_width(&format!("Topics: {topics_str}"), inner_w),
-            app.theme.header,
+            app.theme.accent,
         ))));
     }
 

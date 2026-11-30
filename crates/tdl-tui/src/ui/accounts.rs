@@ -171,7 +171,7 @@ pub fn render(frame: &mut Frame<'_>, app: &mut TuiApp, area: Rect, compact_title
                     "Actions: [c] Phone Login  [Q] QR Login  [i] Import tdata  [L] Logout",
                     s_inner_w,
                 ),
-                app.theme.key_hint,
+                app.theme.key,
             )),
             Line::from(Span::styled(
                 truncate_to_width(
