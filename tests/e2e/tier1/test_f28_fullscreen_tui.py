@@ -5,6 +5,7 @@ import signal
 from pathlib import Path
 
 import pytest
+
 from harness.mock_dc_client import MultiDcMockCluster
 from harness.pty_driver import PtySession
 from helpers_m4 import (

@@ -7,6 +7,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING
 
 import pytest
+
 from harness.fixtures import make_deterministic_bytes
 from harness.mock_dc_client import MockFile, MultiDcMockCluster
 from helpers_m2 import seed_authenticated_env, seed_mock_media

@@ -8,6 +8,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING
 
 import pytest
+
 from harness.fixtures import create_symlink_escape_fixture
 from harness.mock_dc_client import MultiDcMockCluster
 from helpers_m2 import seed_authenticated_env, seed_mock_media

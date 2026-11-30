@@ -8,6 +8,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING
 
 import pytest
+
 from harness.mock_dc_client import FaultRule, MultiDcMockCluster
 from harness.pty_driver import PtySession
 from helpers_m2 import assert_no_secrets_in_tree

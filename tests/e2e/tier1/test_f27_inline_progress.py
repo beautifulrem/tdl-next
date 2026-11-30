@@ -5,6 +5,7 @@ import json
 from pathlib import Path
 
 import pytest
+
 from harness.fixtures import write_media_file
 from harness.mock_dc_client import MultiDcMockCluster
 from harness.pty_driver import PtySession

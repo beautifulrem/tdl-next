@@ -6,6 +6,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING
 
 import pytest
+
 from harness.mock_dc_client import MockUser, MultiDcMockCluster
 from helpers_cluster import (
     bootstrap_authenticated_cluster,

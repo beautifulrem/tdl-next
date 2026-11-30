@@ -3,6 +3,7 @@ from __future__ import annotations
 from typing import TYPE_CHECKING
 
 import pytest
+
 from harness.fixtures import write_media_file
 from harness.mock_dc_client import FaultRule, MultiDcMockCluster
 from helpers_cluster import (

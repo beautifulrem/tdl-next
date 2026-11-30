@@ -8,6 +8,7 @@ import sys
 from pathlib import Path
 
 import pytest
+
 from harness.cli import TdlRunner
 from harness.pty_driver import PtySession
 from helpers_media import (

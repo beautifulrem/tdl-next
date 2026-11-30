@@ -4,6 +4,7 @@ import hashlib
 import os
 
 import pytest
+
 from harness.fixtures import write_media_file
 
 pytestmark = pytest.mark.live_telegram

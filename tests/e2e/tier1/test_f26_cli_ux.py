@@ -3,6 +3,7 @@ from __future__ import annotations
 import base64
 
 import pytest
+
 from harness.mock_dc_client import MultiDcMockCluster
 from helpers_m4 import has_ansi_csi, provision_mock_session, seed_m4_channels
 

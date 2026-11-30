@@ -9,6 +9,7 @@ from typing import TYPE_CHECKING
 
 import pytest
 import zstandard as zstd
+
 from harness.fixtures import (
     write_backup_tdl,
     write_corrupted_file,

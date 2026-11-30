@@ -9,6 +9,7 @@ from pathlib import Path
 
 import pytest
 import zstandard as zstd
+
 from harness.fixtures import (
     TdataAccount,
     _tdesktop_create_local_key,

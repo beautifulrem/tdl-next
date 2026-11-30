@@ -20,6 +20,7 @@ import pytest
 from cryptography import x509
 from cryptography.exceptions import InvalidSignature
 from cryptography.hazmat.primitives.asymmetric import ed25519
+
 from harness.mock_dc_client import (
     NTP_EPOCH_OFFSET,
     FaultRule,

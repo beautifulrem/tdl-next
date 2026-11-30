@@ -9,6 +9,7 @@ from typing import TYPE_CHECKING
 
 import pytest
 import zstandard as zstd
+
 from conftest import Sandbox
 from harness.mock_dc_client import MultiDcMockCluster
 from helpers_m2 import assert_mode_secure, find_sqlite_dbs, headless_env

@@ -6,6 +6,7 @@ import json
 from typing import TYPE_CHECKING
 
 import pytest
+
 from harness.fixtures import create_symlink_escape_fixture, write_chat_export_json
 from harness.mock_dc_client import MockChannel, MockMessage, MultiDcMockCluster
 from helpers_cluster import bootstrap_authenticated_cluster, seed_file, sha256_file

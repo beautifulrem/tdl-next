@@ -9,6 +9,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING
 
 import pytest
+
 from harness.mock_dc_client import MultiDcMockCluster
 from helpers_m2 import (
     find_sqlite_dbs,

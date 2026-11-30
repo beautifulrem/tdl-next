@@ -4,6 +4,7 @@ import json
 from typing import TYPE_CHECKING
 
 import pytest
+
 from harness.mock_dc_client import (
     MockChannel,
     MockForumTopic,

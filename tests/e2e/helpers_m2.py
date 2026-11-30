@@ -8,6 +8,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING
 
 import zstandard as zstd
+
 from harness.fixtures import (
     TdataAccount,
     write_tdata,

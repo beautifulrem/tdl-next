@@ -6,6 +6,7 @@ import json
 from typing import TYPE_CHECKING
 
 import pytest
+
 from harness.mock_dc_client import MockForumTopic, MockUser, MultiDcMockCluster
 from helpers_cluster import bootstrap_authenticated_cluster, seed_file
 from helpers_m4 import seed_m4_channels
