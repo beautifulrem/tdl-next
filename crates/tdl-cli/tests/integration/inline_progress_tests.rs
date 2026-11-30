@@ -177,7 +177,13 @@ fn disable_progress_ps_and_normal_vs_debug_separation() {
         disable_progress_ps: true,
     };
     let colored = format_buffer_lines(&render_inline_to_buffer(&state, area, &color_opts), true);
-    assert!(colored[0].starts_with("\x1b[1m\x1b[36m") && colored[0].ends_with("\x1b[0m"));
+    assert!(colored[0].contains("\x1b[") && colored[0].ends_with("\x1b[0m"));
+    assert!(
+        !colored
+            .iter()
+            .any(|l| l.contains("\x1b[90m") || l.contains("\x1b[4")),
+        "no gray and no backgrounds: {colored:?}"
+    );
 }
 
 #[test]
@@ -218,5 +224,8 @@ fn lagged_recovery_via_snapshot_updates_state() {
         },
     );
     let lines = format_buffer_lines(&buf, false);
-    assert!(lines[0].contains("[1/1] 100%"));
+    assert!(
+        lines[0].starts_with("✓ 1/1") && lines[0].contains("100%"),
+        "{lines:?}"
+    );
 }

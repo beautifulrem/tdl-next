@@ -11,7 +11,10 @@ use tdl_core::{TransferId, TransferState, format_binary_bytes};
 use tdl_engine::{DcPoolTelemetry, EngineEvent, EngineHandle, NoticeLevel, TaskProgressSnapshot};
 use tokio::sync::broadcast::error::RecvError;
 
+use tdl_core::brand;
+
 use crate::output::OutputConfig;
+use crate::style::{Ink, Paint};
 
 static CURSOR_HIDDEN_GLOBAL: AtomicBool = AtomicBool::new(false);
 static PANIC_HOOK_INIT: Once = Once::new();
@@ -39,6 +42,84 @@ pub struct InlineRenderOptions {
     pub disable_progress_ps: bool,
 }
 
+/// What a [`LogLine`] reports.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LogKind {
+    Done,
+    Failed,
+    Canceled,
+    Wait,
+    Warn,
+    Error,
+    Debug,
+}
+
+/// A finished transfer or notice, printed once above the live progress.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LogLine {
+    pub kind: LogKind,
+    pub text: String,
+    pub detail: Option<String>,
+}
+
+impl LogLine {
+    pub fn new(kind: LogKind, text: String, detail: Option<String>) -> Self {
+        Self { kind, text, detail }
+    }
+
+    /// The line for logs and pipes, e.g. `done: a.mp4 (1.0 MiB)`.
+    pub fn plain(&self) -> String {
+        let prefix = match self.kind {
+            LogKind::Done => "done: ",
+            LogKind::Failed => "failed: ",
+            LogKind::Canceled => "canceled: ",
+            LogKind::Wait => "",
+            LogKind::Warn => "warn: ",
+            LogKind::Error => "error: ",
+            LogKind::Debug => "debug: ",
+        };
+        match (&self.detail, self.kind) {
+            (Some(d), LogKind::Done) => format!("{prefix}{} ({d})", self.text),
+            (Some(d), _) => format!("{prefix}{}: {d}", self.text),
+            (None, _) => format!("{prefix}{}", self.text),
+        }
+    }
+
+    /// The styled line printed above live progress, fitted to `width` columns.
+    fn row(&self, width: usize) -> Row {
+        let (glyph, ink) = match self.kind {
+            LogKind::Done => ("✓", Ink::Ok),
+            LogKind::Failed | LogKind::Error => ("✗", Ink::Err),
+            LogKind::Canceled => ("⊘", Ink::Dim),
+            LogKind::Wait => ("◷", Ink::Warn),
+            LogKind::Warn => ("!", Ink::Warn),
+            LogKind::Debug => ("·", Ink::Dim),
+        };
+        let mut row = Row::default();
+        row.push(glyph, Some(ink));
+        row.push(" ", None);
+        let text_ink = match self.kind {
+            LogKind::Error | LogKind::Warn | LogKind::Wait => Some(ink),
+            LogKind::Canceled | LogKind::Debug => Some(Ink::Dim),
+            LogKind::Done | LogKind::Failed => None,
+        };
+        row.push(&self.text, text_ink);
+        if let Some(d) = &self.detail {
+            row.push("  ", None);
+            let detail_ink = if self.kind == LogKind::Failed {
+                Ink::Err
+            } else {
+                Ink::Dim
+            };
+            row.push(d, Some(detail_ink));
+        }
+        if self.kind == LogKind::Canceled {
+            row.push("  canceled", Some(Ink::Dim));
+        }
+        row.fit(width)
+    }
+}
+
 /// Coalesced in-memory state tracked by the inline progress renderer.
 #[derive(Debug, Clone, Default)]
 pub struct InlineProgressState {
@@ -48,11 +129,13 @@ pub struct InlineProgressState {
     pub notices: VecDeque<String>,
     pub last_diag: Option<String>,
     pub total_added: usize,
+    /// Animation frame, advanced by the draw loop so spinners turn between events.
+    pub frame: u64,
     rate_limit_last: HashMap<(Option<i32>, tdl_engine::RateLimitKind), Instant>,
 }
 
 impl InlineProgressState {
-    pub fn apply_event(&mut self, event: EngineEvent, debug: bool) -> Option<String> {
+    pub fn apply_event(&mut self, event: EngineEvent, debug: bool) -> Option<LogLine> {
         match event {
             EngineEvent::TaskAdded {
                 task_id,
@@ -111,13 +194,21 @@ impl InlineProgressState {
                 match to {
                     TransferState::Completed => {
                         let bytes = self.tasks.get(&task_id).map(|t| t.total_bytes).unwrap_or(0);
-                        Some(format!("done: {name} ({})", format_binary_bytes(bytes)))
+                        Some(LogLine::new(
+                            LogKind::Done,
+                            name,
+                            Some(format_binary_bytes(bytes)),
+                        ))
                     }
                     TransferState::Failed => {
                         let why = reason.as_deref().unwrap_or("failed");
-                        Some(format!("failed: {name}: {}", sanitize_single_line(why)))
+                        Some(LogLine::new(
+                            LogKind::Failed,
+                            name,
+                            Some(sanitize_single_line(why)),
+                        ))
                     }
-                    TransferState::Canceled => Some(format!("canceled: {name}")),
+                    TransferState::Canceled => Some(LogLine::new(LogKind::Canceled, name, None)),
                     _ => None,
                 }
             }
@@ -161,7 +252,7 @@ impl InlineProgressState {
                 } else {
                     self.rate_limit_last.insert(key, now);
                     self.push_notice(msg.clone());
-                    Some(msg)
+                    Some(LogLine::new(LogKind::Wait, msg, None))
                 }
             }
             EngineEvent::DcPoolMetrics(pool) => {
@@ -180,18 +271,18 @@ impl InlineProgressState {
                 let clean = sanitize_single_line(&message);
                 if matches!(level, NoticeLevel::Warn) {
                     self.push_notice(format!("warn: {clean}"));
-                    Some(format!("warn: {clean}"))
+                    Some(LogLine::new(LogKind::Warn, clean, None))
                 } else if debug {
                     self.last_diag = Some(format!("debug: {clean}"));
-                    Some(format!("debug: {clean}"))
+                    Some(LogLine::new(LogKind::Debug, clean, None))
                 } else {
                     None
                 }
             }
             EngineEvent::Error { message, .. } => {
-                let clean = format!("error: {}", sanitize_single_line(&message));
-                self.push_notice(clean.clone());
-                Some(clean)
+                let clean = sanitize_single_line(&message);
+                self.push_notice(format!("error: {clean}"));
+                Some(LogLine::new(LogKind::Error, clean, None))
             }
         }
     }
@@ -231,23 +322,97 @@ impl InlineArea {
     }
 }
 
+/// One rendered line: plain text, which all width math runs on, plus inked byte ranges.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct Row {
+    text: String,
+    inks: Vec<(usize, usize, Ink)>,
+}
+
+impl Row {
+    fn push(&mut self, s: &str, ink: Option<Ink>) {
+        let start = self.text.len();
+        self.text.push_str(s);
+        if let Some(ink) = ink {
+            self.inks.push((start, self.text.len(), ink));
+        }
+    }
+
+    fn width(&self) -> usize {
+        display_width(&self.text)
+    }
+
+    /// Truncates to `width` columns, clipping inks to the text that survives.
+    fn fit(mut self, width: usize) -> Self {
+        let text = truncate_to_width(&self.text, width);
+        if text != self.text {
+            let keep = text
+                .char_indices()
+                .zip(self.text.chars())
+                .find(|((_, a), b)| a != b)
+                .map_or(text.len(), |((i, _), _)| i);
+            self.inks.retain_mut(|(start, end, _)| {
+                *end = (*end).min(keep);
+                *start < *end
+            });
+            self.text = text;
+        }
+        self
+    }
+
+    /// The line with trailing blanks trimmed and inks applied through `paint`.
+    fn render(&self, paint: &Paint) -> String {
+        let text = self.text.trim_end_matches(' ');
+        if !paint.color {
+            return text.to_string();
+        }
+        let mut out = String::new();
+        let mut at = 0;
+        for &(start, end, ink) in &self.inks {
+            let end = end.min(text.len());
+            if start < at || start >= end {
+                continue;
+            }
+            out.push_str(&text[at..start]);
+            out.push_str(&paint.ink(&text[start..end], ink));
+            at = end;
+        }
+        out.push_str(&text[at..]);
+        out
+    }
+}
+
 /// Offscreen line buffer for inline progress rendering without any `ratatui` dependency.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct InlineBuffer {
     pub area: InlineArea,
-    rows: Vec<(String, Option<&'static str>)>,
+    rows: Vec<Row>,
 }
-
-const SGR_HEADER: &str = "\x1b[1m\x1b[36m";
-const SGR_ACTIVE: &str = "\x1b[32m";
-const SGR_FAILED: &str = "\x1b[31m";
-const SGR_MUTED: &str = "\x1b[90m";
 
 /// Computes bounded inline viewport height from terminal rows (`1..=8`, leaving headroom).
 pub fn clamp_inline_area(cols: u16, rows: u16) -> InlineArea {
     let width = cols.max(1);
     let height = rows.saturating_sub(2).clamp(1, 8);
     InlineArea::new(0, 0, width, height)
+}
+
+fn percent(done: u64, total: u64, complete: bool) -> u64 {
+    match done.saturating_mul(100).checked_div(total) {
+        Some(p) => p.min(100),
+        None if complete => 100,
+        None => 0,
+    }
+}
+
+/// Ink for a transfer state's glyph, matching the TUI's list.
+fn state_ink(state: TransferState) -> Ink {
+    match state {
+        TransferState::Running | TransferState::Resolving => Ink::Accent,
+        TransferState::Completed => Ink::Ok,
+        TransferState::Failed => Ink::Err,
+        TransferState::WaitingRateLimit => Ink::Warn,
+        TransferState::Queued | TransferState::Paused | TransferState::Canceled => Ink::Dim,
+    }
 }
 
 /// Renders `InlineProgressState` into an offscreen [`InlineBuffer`] without
@@ -258,82 +423,114 @@ pub fn render_inline_to_buffer(
     opts: &InlineRenderOptions,
 ) -> InlineBuffer {
     let height = usize::from(area.height);
-    let mut rows = vec![(String::new(), None); height];
+    let mut rows = vec![Row::default(); height];
     if area.width == 0 || height == 0 {
         return InlineBuffer { area, rows };
     }
     let width = usize::from(area.width);
 
+    let tasks = || state.tasks.values();
     let total_tasks = state.tasks.len().max(state.total_added);
-    let done_tasks = state
-        .tasks
-        .values()
+    let done_tasks = tasks()
         .filter(|t| t.state == TransferState::Completed)
         .count();
-    let total_bytes: u64 = state.tasks.values().map(|t| t.total_bytes).sum();
-    let done_bytes: u64 = state
-        .tasks
-        .values()
+    let failed = tasks().any(|t| t.state == TransferState::Failed);
+    let total_bytes: u64 = tasks().map(|t| t.total_bytes).sum();
+    let done_bytes: u64 = tasks()
         .map(|t| t.bytes_done.min(t.total_bytes.max(t.bytes_done)))
         .sum();
-    let total_rate: u64 = state
-        .tasks
-        .values()
+    let total_rate: u64 = tasks()
         .filter(|t| t.state == TransferState::Running)
         .map(|t| t.bytes_per_sec)
         .sum();
-    let pct = if let Some(p) = done_bytes.saturating_mul(100).checked_div(total_bytes) {
-        p.min(100)
-    } else if total_tasks > 0 && done_tasks == total_tasks {
-        100
-    } else {
-        0
-    };
+    let finished = total_tasks > 0 && tasks().all(|t| t.state.is_terminal());
+    let pct = percent(
+        done_bytes,
+        total_bytes,
+        total_tasks > 0 && done_tasks == total_tasks,
+    );
 
-    let header_style = opts.color.then_some(SGR_HEADER);
-    let active_style = opts.color.then_some(SGR_ACTIVE);
-    let failed_style = opts.color.then_some(SGR_FAILED);
-    let muted_style = opts.color.then_some(SGR_MUTED);
-
-    // Reserve optional footer lines only when height allows.
-    let mut footer_lines: Vec<(String, Option<&'static str>)> = Vec::new();
+    let mut footer: Vec<String> = Vec::new();
     if opts.debug && height >= 2 {
-        let diag = state.last_diag.clone().unwrap_or_else(|| {
+        footer.push(state.last_diag.clone().unwrap_or_else(|| {
             format!(
                 "debug: tasks={} lanes={} inflight={}",
                 state.tasks.len(),
                 state.pool.total_lanes,
                 state.pool.total_in_flight,
             )
-        });
-        footer_lines.push((diag, muted_style));
+        }));
     }
     if !opts.disable_progress_ps
-        && height >= (2 + footer_lines.len())
+        && height >= 2 + footer.len()
         && let Some(ps) = read_process_stats_line()
     {
-        footer_lines.push((ps, muted_style));
+        footer.push(ps);
     }
 
-    let summary_text = if width < 26 {
-        format!("[{done_tasks}/{total_tasks}] {pct}%")
-    } else {
-        format!(
-            "[{done_tasks}/{total_tasks}] {pct}% {}",
-            format_rate(total_rate)
-        )
+    // Header: spinner, file count, overall bar, percent, speed, and time left.
+    let mut head = Row::default();
+    let (glyph, ink) = match (finished, failed) {
+        (true, false) => ("✓", Ink::Ok),
+        (true, true) => ("✗", Ink::Err),
+        // The spinner drifts along the brand gradient while work is in flight.
+        _ => (
+            brand::spinner(state.frame),
+            Ink::grad(((state.frame % 40) as f32 / 20.0 - 1.0).abs()),
+        ),
     };
-    rows[0] = (truncate_to_width(&summary_text, width), header_style);
+    head.push(glyph, Some(ink));
+    head.push(" ", None);
+    head.push(&format!("{done_tasks}/{total_tasks}"), Some(Ink::Key));
+    let rate = if finished {
+        format_binary_bytes(total_bytes)
+    } else {
+        format_rate(total_rate)
+    };
+    let eta = (!finished && total_rate > 0)
+        .then(|| format_duration_secs(total_bytes.saturating_sub(done_bytes) / total_rate));
+    let tail = |head: &mut Row, full: bool| {
+        head.push(&format!("  {pct:>3}%"), Some(Ink::Bold));
+        if full || width >= 26 {
+            head.push("  ", None);
+            head.push(&rate, Some(Ink::Accent));
+        }
+        if full && let Some(eta) = &eta {
+            head.push(&format!("  {eta} left"), Some(Ink::Dim));
+        }
+    };
+    if width >= 50 {
+        head.push(" files", Some(Ink::Dim));
+        let mut probe = head.clone();
+        tail(&mut probe, true);
+        let bar = (width.saturating_sub(probe.width() + 2)).min(32);
+        if bar >= 8 {
+            head.push("  ", None);
+            let ratio = pct as f64 / 100.0;
+            let (full, half, rest) = brand::bar_cells(ratio, bar);
+            let fill = brand::BAR_FULL.repeat(full) + if half { brand::BAR_HALF } else { "" };
+            for (i, g) in fill.chars().enumerate() {
+                head.push(&g.to_string(), Some(Ink::fill(i, bar)));
+            }
+            head.push(&brand::BAR_EMPTY.repeat(rest), Some(Ink::Dim));
+        }
+        tail(&mut head, true);
+    } else {
+        tail(&mut head, false);
+    }
+    rows[0] = head.fit(width);
 
-    let remaining_rows = height.saturating_sub(1 + footer_lines.len());
+    // Once everything settles the files are already logged above; keep just the summary.
+    let remaining_rows = if finished {
+        0
+    } else {
+        height.saturating_sub(1 + footer.len())
+    };
     if remaining_rows > 0 && !state.tasks.is_empty() {
-        let mut active: Vec<&TaskProgressSnapshot> = state
-            .tasks
-            .values()
-            .filter(|t| !t.state.is_terminal())
-            .collect();
+        let mut active: Vec<&TaskProgressSnapshot> =
+            tasks().filter(|t| !t.state.is_terminal()).collect();
         if active.is_empty() {
-            active = state.tasks.values().collect();
+            active = tasks().collect();
         }
         active.sort_by_key(|t| (t.state.is_terminal(), std::cmp::Reverse(t.updated_at_ms)));
 
@@ -350,71 +547,85 @@ pub fn render_inline_to_buffer(
                 .get(&snap.task_id)
                 .cloned()
                 .unwrap_or_else(|| format!("task-{}", &snap.task_id.to_string()[..6]));
-            let line = format_task_row(&label, snap, width);
-            let style = if snap.state == TransferState::Failed {
-                failed_style
-            } else {
-                active_style
-            };
-            rows[1 + idx] = (line, style);
+            rows[1 + idx] = task_row(&label, snap, width, state.frame);
         }
 
         if overflow > 0 && remaining_rows > display_count {
             let hidden = active.len().saturating_sub(display_count);
-            let more_line = truncate_to_width(&format!("... +{hidden} more"), width);
-            rows[1 + display_count] = (more_line, muted_style);
+            let mut more = Row::default();
+            more.push(&format!("  … +{hidden} more"), Some(Ink::Dim));
+            rows[1 + display_count] = more.fit(width);
         }
     }
 
-    let footer_start = height.saturating_sub(footer_lines.len());
-    for (idx, (text, style)) in footer_lines.into_iter().enumerate() {
-        rows[footer_start + idx] = (truncate_to_width(&text, width), style);
+    let footer_start = height.saturating_sub(footer.len());
+    for (idx, text) in footer.into_iter().enumerate() {
+        let mut row = Row::default();
+        row.push(&text, Some(Ink::Dim));
+        rows[footer_start + idx] = row.fit(width);
     }
 
     InlineBuffer { area, rows }
 }
 
-fn format_task_row(label: &str, snap: &TaskProgressSnapshot, width: usize) -> String {
-    let pct = if let Some(p) = snap
-        .bytes_done
-        .saturating_mul(100)
-        .checked_div(snap.total_bytes)
-    {
-        p.min(100)
-    } else if snap.state == TransferState::Completed {
-        100
-    } else {
-        0
-    };
-    let icon = match snap.state {
-        TransferState::Completed => "✓",
-        TransferState::Failed => "✗",
-        TransferState::WaitingRateLimit => "⏳",
-        TransferState::Paused => "⏸",
-        _ => "▶",
-    };
-
-    let suffix = if width < 28 {
-        format!(" {pct}%")
-    } else if width < 50 {
-        format!(" {pct}% {}", format_rate(snap.bytes_per_sec))
-    } else {
+/// `  ⠙ name   ━━━━╸────   42%  3.1 MB/s  12s`, dropping the bar, then speed and time
+/// as the terminal narrows. Fixed-width columns keep bars lined up across rows.
+fn task_row(label: &str, snap: &TaskProgressSnapshot, width: usize, frame: u64) -> Row {
+    let pct = percent(
+        snap.bytes_done,
+        snap.total_bytes,
+        snap.state == TransferState::Completed,
+    );
+    let mut suffix = Row::default();
+    let bar = if width >= 64 { 12 } else { 0 };
+    if bar > 0 {
+        suffix.push("  ", None);
+        let (full, half, rest) = brand::bar_cells(pct as f64 / 100.0, bar);
+        let fill = brand::BAR_FULL.repeat(full) + if half { brand::BAR_HALF } else { "" };
+        suffix.push(&fill, Some(state_ink(snap.state)));
+        suffix.push(&brand::BAR_EMPTY.repeat(rest), Some(Ink::Dim));
+    }
+    suffix.push(&format!("  {pct:>3}%"), None);
+    if width >= 40 {
+        suffix.push(
+            &format!("  {:>11}", format_rate(snap.bytes_per_sec)),
+            Some(Ink::Dim),
+        );
+    }
+    if width >= 56 {
         let eta = snap
             .eta_seconds
-            .map(|s| format!(" {}", format_duration_secs(s)))
+            .map(format_duration_secs)
             .unwrap_or_default();
-        format!(" {pct}% {}{}", format_rate(snap.bytes_per_sec), eta)
-    };
-
-    let prefix = format!("{icon} ");
-    let reserved = display_width(&prefix).saturating_add(display_width(&suffix));
-    if width <= reserved {
-        return truncate_to_width(&format!("{prefix}{label}{suffix}"), width);
+        suffix.push(&format!("  {eta:>7}"), Some(Ink::Dim));
     }
-    let name_budget = width - reserved;
-    let short_name = truncate_to_width(label, name_budget);
-    let combined = format!("{prefix}{short_name}{suffix}");
-    truncate_to_width(&combined, width)
+
+    let mut row = Row::default();
+    row.push("  ", None);
+    row.push(
+        brand::state_glyph(snap.state, frame),
+        Some(state_ink(snap.state)),
+    );
+    row.push(" ", None);
+    let budget = width.saturating_sub(row.width() + suffix.width());
+    if budget < 4 {
+        row.push(label, None);
+        return row.fit(width);
+    }
+    let name = truncate_to_width(label, budget);
+    let pad = budget.saturating_sub(display_width(&name));
+    let ink = (snap.state == TransferState::Failed).then_some(Ink::Err);
+    row.push(&name, ink);
+    row.push(&" ".repeat(pad), None);
+    let offset = row.text.len();
+    row.text.push_str(&suffix.text);
+    row.inks.extend(
+        suffix
+            .inks
+            .into_iter()
+            .map(|(s, e, i)| (s + offset, e + offset, i)),
+    );
+    row.fit(width)
 }
 
 #[cfg(any(target_os = "linux", test))]
@@ -465,20 +676,9 @@ const fn read_process_stats_line() -> Option<String> {
 /// Formats an [`InlineBuffer`] into terminal lines, stripping trailing empty rows
 /// and emitting SGR color codes only when `color == true`.
 pub fn format_buffer_lines(buf: &InlineBuffer, color: bool) -> Vec<String> {
-    let mut rows = Vec::with_capacity(buf.rows.len());
-    for (text, style) in &buf.rows {
-        let trimmed = text.trim_end_matches(' ');
-        if color
-            && !trimmed.is_empty()
-            && let Some(sgr) = style
-        {
-            rows.push(format!("{sgr}{trimmed}\x1b[0m"));
-        } else {
-            rows.push(trimmed.to_string());
-        }
-    }
-
-    while rows.last().is_some_and(|l| l.is_empty()) {
+    let paint = Paint::new(color);
+    let mut rows: Vec<String> = buf.rows.iter().map(|r| r.render(&paint)).collect();
+    while rows.last().is_some_and(String::is_empty) {
         rows.pop();
     }
     if rows.is_empty() {
@@ -547,8 +747,9 @@ impl InlineProgressTask {
             let mut state = InlineProgressState::default();
             let mut cursor_guard = InlineCursorGuard::enter(tty_inline);
             let mut last_rendered: Vec<String> = Vec::new();
+            let mut log: Vec<LogLine> = Vec::new();
             let mut last_draw = Instant::now() - Duration::from_millis(200);
-            let tick_dur = Duration::from_millis(140);
+            let tick_dur = Duration::from_millis(100);
             let mut interval = tokio::time::interval(tick_dur);
             let mut dirty = false;
 
@@ -557,14 +758,12 @@ impl InlineProgressTask {
                     biased;
                     _ = &mut stop_rx => {
                         while let Ok(ev) = rx.try_recv() {
-                            if let Some(msg) = state.apply_event(ev, opts.debug)
-                                && !tty_inline
-                            {
-                                let _ = write_plain_stderr(&msg);
+                            if let Some(line) = state.apply_event(ev, opts.debug) {
+                                emit(line, tty_inline, &mut log);
                             }
                         }
-                        if tty_inline && !state.tasks.is_empty() {
-                            draw_tty_frame(&state, &opts, &mut cursor_guard, &mut last_rendered);
+                        if tty_inline {
+                            draw_or_flush(&state, &opts, &mut cursor_guard, &mut last_rendered, &mut log);
                         }
                         cursor_guard.finish();
                         break;
@@ -572,14 +771,12 @@ impl InlineProgressTask {
                     recv = rx.recv() => {
                         match recv {
                             Ok(ev) => {
-                                if let Some(msg) = state.apply_event(ev, opts.debug)
-                                    && !tty_inline
-                                {
-                                    let _ = write_plain_stderr(&msg);
+                                if let Some(line) = state.apply_event(ev, opts.debug) {
+                                    emit(line, tty_inline, &mut log);
                                 }
                                 dirty = true;
                                 if tty_inline && last_draw.elapsed() >= tick_dur {
-                                    draw_tty_frame(&state, &opts, &mut cursor_guard, &mut last_rendered);
+                                    draw_or_flush(&state, &opts, &mut cursor_guard, &mut last_rendered, &mut log);
                                     dirty = false;
                                     last_draw = Instant::now();
                                 }
@@ -590,8 +787,8 @@ impl InlineProgressTask {
                                 dirty = true;
                             }
                             Err(RecvError::Closed) => {
-                                if tty_inline && !state.tasks.is_empty() {
-                                    draw_tty_frame(&state, &opts, &mut cursor_guard, &mut last_rendered);
+                                if tty_inline {
+                                    draw_or_flush(&state, &opts, &mut cursor_guard, &mut last_rendered, &mut log);
                                 }
                                 cursor_guard.finish();
                                 break;
@@ -599,8 +796,10 @@ impl InlineProgressTask {
                         }
                     }
                     _ = interval.tick() => {
-                        if tty_inline && dirty && !state.tasks.is_empty() {
-                            draw_tty_frame(&state, &opts, &mut cursor_guard, &mut last_rendered);
+                        state.frame = state.frame.wrapping_add(1);
+                        let moving = state.tasks.values().any(|t| !t.state.is_terminal());
+                        if tty_inline && (dirty || moving || !log.is_empty()) {
+                            draw_or_flush(&state, &opts, &mut cursor_guard, &mut last_rendered, &mut log);
                             dirty = false;
                             last_draw = Instant::now();
                         }
@@ -660,12 +859,13 @@ fn draw_tty_frame(
     opts: &InlineRenderOptions,
     guard: &mut InlineCursorGuard,
     last_rendered: &mut Vec<String>,
+    log: &mut Vec<LogLine>,
 ) {
     let (cols, rows) = stderr_terminal_size();
     let area = clamp_inline_area(cols, rows);
     let buf = render_inline_to_buffer(state, area, opts);
     let lines = format_buffer_lines(&buf, opts.color);
-    if &lines == last_rendered {
+    if &lines == last_rendered && log.is_empty() {
         return;
     }
 
@@ -677,6 +877,13 @@ fn draw_tty_frame(
         out.push('\r');
     }
 
+    // Finished files scroll up above the live rows, so they stay in the terminal history.
+    let paint = Paint::new(opts.color);
+    for line in log.drain(..) {
+        out.push_str("\x1b[2K");
+        out.push_str(&line.row(usize::from(area.width)).render(&paint));
+        out.push('\n');
+    }
     for (idx, line) in lines.iter().enumerate() {
         if idx > 0 {
             out.push('\n');
@@ -684,9 +891,7 @@ fn draw_tty_frame(
         out.push_str("\x1b[2K");
         out.push_str(line);
     }
-    if prev > lines.len() {
-        out.push_str("\x1b[J");
-    }
+    out.push_str("\x1b[J");
 
     let mut err = io::stderr().lock();
     let _ = err.write_all(out.as_bytes());
@@ -694,6 +899,35 @@ fn draw_tty_frame(
 
     guard.drawn_lines = lines.len();
     *last_rendered = lines;
+}
+
+/// Draws the progress rows, or with no transfers yet just prints the queued log lines.
+fn draw_or_flush(
+    state: &InlineProgressState,
+    opts: &InlineRenderOptions,
+    guard: &mut InlineCursorGuard,
+    last_rendered: &mut Vec<String>,
+    log: &mut Vec<LogLine>,
+) {
+    if !state.tasks.is_empty() {
+        draw_tty_frame(state, opts, guard, last_rendered, log);
+    } else if !log.is_empty() {
+        let width = usize::from(stderr_terminal_size().0);
+        let paint = Paint::new(opts.color);
+        for line in log.drain(..) {
+            let _ = write_plain_stderr(&line.row(width).render(&paint));
+        }
+    }
+}
+
+/// Prints `line` plainly when stderr is not a live terminal, or queues it to scroll up
+/// above the progress rows. Debug notices stay in the progress footer on a terminal.
+fn emit(line: LogLine, tty_inline: bool, log: &mut Vec<LogLine>) {
+    if !tty_inline {
+        let _ = write_plain_stderr(&line.plain());
+    } else if line.kind != LogKind::Debug {
+        log.push(line);
+    }
 }
 
 fn write_plain_stderr(msg: &str) -> io::Result<()> {

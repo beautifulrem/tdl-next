@@ -227,10 +227,13 @@ assert "\x1b[6n" not in stdout_bytes.decode("utf-8", errors="replace")
 # Strip non-layout ANSI sequences and split on cursor-up redraws/newlines to check every rendered line
 clean_frames = re.split(r"\x1b\[\d+A\r?", text)
 ansi_re = re.compile(r"\x1b\[[0-9;?]*[A-Za-z]")
+# Finished files scroll up above the live rows; the live viewport starts at the header.
+header_re = re.compile(r"^\S \d+/\d+")
 for frame in clean_frames:
     lines = [ansi_re.sub("", l).replace("\r", "") for l in frame.split("\n")]
     non_empty = [l for l in lines if l]
-    assert len(non_empty) <= 8, f"frame exceeded 8 rows ({len(non_empty)}): {non_empty!r}"
+    live = next((non_empty[i:] for i, l in enumerate(non_empty) if header_re.match(l)), non_empty)
+    assert len(live) <= 8, f"frame exceeded 8 rows ({len(live)}): {live!r}"
     for l in non_empty:
         w = display_width(l)
         assert w <= 30, f"line width {w} > 30: {l!r}"

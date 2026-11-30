@@ -18,12 +18,24 @@ pub enum Ink {
     Err,
     /// Brand gradient position, `0` Telegram blue to `255` Rust orange.
     Grad(u8),
+    /// Progress fill: the gradient at this position on truecolor, plain accent otherwise,
+    /// as the TUI draws its bars.
+    Fill(u8),
 }
 
 impl Ink {
     /// Gradient ink for `t` in `0..=1`.
     pub fn grad(t: f32) -> Self {
-        Self::Grad((t.clamp(0.0, 1.0) * 255.0).round() as u8)
+        Self::Grad(Self::byte(t))
+    }
+
+    /// Fill ink for cell `i` of a `width`-cell bar.
+    pub fn fill(i: usize, width: usize) -> Self {
+        Self::Fill(Self::byte(i as f32 / width.saturating_sub(1).max(1) as f32))
+    }
+
+    fn byte(t: f32) -> u8 {
+        (t.clamp(0.0, 1.0) * 255.0).round() as u8
     }
 }
 
@@ -69,7 +81,8 @@ impl Paint {
             Ink::Ok => "\x1b[32m".into(),
             Ink::Warn => "\x1b[33m".into(),
             Ink::Err => "\x1b[1;31m".into(),
-            Ink::Grad(t) => {
+            Ink::Fill(_) if !self.truecolor => "\x1b[36m".into(),
+            Ink::Grad(t) | Ink::Fill(t) => {
                 let t = f32::from(t) / 255.0;
                 if self.truecolor {
                     let (r, g, b) = brand::gradient(t);
@@ -123,9 +136,8 @@ impl Paint {
             .collect();
         let mut out = String::new();
         if self.truecolor {
-            let span = width.saturating_sub(1).max(1) as f32;
             for (i, g) in filled.iter().enumerate() {
-                out.push_str(&self.ink(g, Ink::grad(i as f32 / span)));
+                out.push_str(&self.ink(g, Ink::fill(i, width)));
             }
         } else {
             out.push_str(&self.ink(&filled.concat(), Ink::Accent));
