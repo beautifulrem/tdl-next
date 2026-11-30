@@ -6,6 +6,13 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+### Fixed
+
+- `tdln update` and the install scripts report unsupported platforms up front instead of fetching release assets that are never published.
+- CLI: paused transfers are shown in the same warning color as in the TUI.
+- Resumed uploads report their real transfer rate and ETA instead of counting already-uploaded bytes.
+- `fwd` caps the deleted-message notice at five ids like `dl` instead of listing every id.
+
 ## [0.1.5] - 2026-12-01
 
 ### Added
