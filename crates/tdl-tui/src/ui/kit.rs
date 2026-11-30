@@ -11,12 +11,25 @@ use tdl_core::TransferState;
 use tdl_core::brand;
 
 use crate::fx::Fx;
+use crate::state::TuiApp;
 use crate::text::{display_width, truncate_to_width};
 use crate::theme::{Gradient, TuiTheme};
 use crate::ui::visible_window;
 
 /// Gap between table columns.
 pub(crate) const GAP: usize = 2;
+
+/// Runs a list view's `draw` and records the clickable rows hitbox it reports.
+pub(crate) fn render_list_view(
+    frame: &mut Frame<'_>,
+    app: &mut TuiApp,
+    area: Rect,
+    draw: impl FnOnce(&mut Frame<'_>, &TuiApp, Rect) -> (Option<Rect>, usize),
+) {
+    let (rows, offset) = draw(frame, app, area);
+    app.hitboxes.primary_list_area = rows;
+    app.hitboxes.primary_list_offset = offset;
+}
 
 /// Rounded panel whose border shows focus: every border carries the accent (the brand
 /// gradient on truecolor), dimmed unless focused, so joined panels read as one lit frame.

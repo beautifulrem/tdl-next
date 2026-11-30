@@ -9,9 +9,7 @@ use crate::text::{sanitize_single_line, truncate_to_width};
 use crate::ui::kit::{self, Align, ListRender};
 
 pub fn render(frame: &mut Frame<'_>, app: &mut TuiApp, area: Rect, _compact_title: bool) {
-    let (rows, offset) = draw(frame, app, area);
-    app.hitboxes.primary_list_area = rows;
-    app.hitboxes.primary_list_offset = offset;
+    kit::render_list_view(frame, app, area, draw);
 }
 
 /// Draws the view and returns the clickable rows area with its first visible index.

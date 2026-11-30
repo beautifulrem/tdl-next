@@ -427,22 +427,20 @@ impl TuiApp {
                 self.pool_telemetry = pool;
                 needs_clamp = self.active_view == TuiView::Network;
             }
-            EngineEvent::LogNotice { message, .. } => {
-                self.status = Some(StatusBanner {
-                    is_error: false,
-                    message: sanitize_single_line(&message),
-                });
-            }
-            EngineEvent::Error { message, .. } => {
-                self.status = Some(StatusBanner {
-                    is_error: true,
-                    message: sanitize_single_line(&message),
-                });
-            }
+            EngineEvent::LogNotice { message, .. } => self.set_status(false, &message),
+            EngineEvent::Error { message, .. } => self.set_status(true, &message),
         }
         if needs_clamp {
             self.clamp_selections();
         }
+    }
+
+    /// Single-line status banner shared by notice and error events.
+    fn set_status(&mut self, is_error: bool, message: &str) {
+        self.status = Some(StatusBanner {
+            is_error,
+            message: sanitize_single_line(message),
+        });
     }
 
     /// Applies a persisted-task refresh using local receipt time for cross-process rate sampling.
@@ -527,12 +525,13 @@ impl TuiApp {
 
     /// Applies an asynchronous [`WorkerUpdate`] to the UI state.
     pub fn apply_worker_update(&mut self, upd: WorkerUpdate) {
-        if let WorkerUpdate::EngineEvent(ev) = upd {
-            self.apply_engine_event(*ev);
-            return;
-        }
         match upd {
-            WorkerUpdate::EngineEvent(_) => unreachable!(),
+            WorkerUpdate::EngineEvent(ev) => return self.apply_engine_event(*ev),
+            upd @ (WorkerUpdate::AuthFailed { .. }
+            | WorkerUpdate::AuthCodeSent { .. }
+            | WorkerUpdate::AuthPasswordRequired { .. }
+            | WorkerUpdate::AuthQrStep { .. }
+            | WorkerUpdate::AuthCompleted(_)) => self.apply_auth_update(upd),
             WorkerUpdate::EngineSnapshot(snap) => {
                 for t in snap.tasks {
                     if t.namespace == self.active_namespace {
@@ -560,41 +559,7 @@ impl TuiApp {
                 if namespace != self.active_namespace {
                     return;
                 }
-                self.pending_namespace_switch = false;
-                self.dialogs_loading = false;
-                self.dialogs_error = error;
-                if !dialogs.is_empty() || self.dialogs_error.is_none() {
-                    let prev_by_peer: HashMap<(PeerIdKind, i64), ChatEntry> = self
-                        .dialogs
-                        .drain(..)
-                        .map(|e| ((e.dialog.peer.kind, e.dialog.peer.id), e))
-                        .collect();
-                    self.dialogs = dialogs
-                        .into_iter()
-                        .map(|d| {
-                            if let Some(mut existing) =
-                                prev_by_peer.get(&(d.peer.kind, d.peer.id)).cloned()
-                            {
-                                existing.dialog = d;
-                                existing
-                            } else {
-                                ChatEntry {
-                                    dialog: d,
-                                    topics: Vec::new(),
-                                    messages: Vec::new(),
-                                    loaded: false,
-                                    loading: false,
-                                    error: None,
-                                }
-                            }
-                        })
-                        .collect();
-                } else if let Some(ref err) = self.dialogs_error {
-                    self.status = Some(StatusBanner {
-                        is_error: true,
-                        message: format!("Refresh dialogs failed: {}", sanitize_single_line(err)),
-                    });
-                }
+                self.apply_dialogs_loaded(dialogs, error);
             }
             WorkerUpdate::ChatMediaLoaded {
                 namespace,
@@ -606,18 +571,7 @@ impl TuiApp {
                 if namespace != self.active_namespace {
                     return;
                 }
-                self.pending_namespace_switch = false;
-                if let Some(entry) = self
-                    .dialogs
-                    .iter_mut()
-                    .find(|d| d.dialog.peer.kind == peer.kind && d.dialog.peer.id == peer.id)
-                {
-                    entry.loading = false;
-                    entry.loaded = error.is_none();
-                    entry.topics = topics;
-                    entry.messages = messages;
-                    entry.error = error;
-                }
+                self.apply_chat_media_loaded(peer, topics, messages, error);
             }
             WorkerUpdate::NetworkMetricsLoaded {
                 namespace,
@@ -654,48 +608,7 @@ impl TuiApp {
                 namespaces,
                 error,
             } => {
-                self.accounts_error = error;
-                let mut merged: BTreeMap<Namespace, AccountEntry> = BTreeMap::new();
-                for ns in namespaces {
-                    merged.insert(
-                        ns.namespace.clone(),
-                        AccountEntry {
-                            namespace: ns.namespace,
-                            authenticated: false,
-                            app_kind: ns.app_kind,
-                            home_dc: ns.home_dc,
-                            user_id: ns.user_id,
-                            username: ns.username,
-                        },
-                    );
-                }
-                for acc in accounts {
-                    merged.insert(
-                        acc.namespace.clone(),
-                        AccountEntry {
-                            namespace: acc.namespace,
-                            authenticated: true,
-                            app_kind: acc.app_kind,
-                            home_dc: acc.home_dc,
-                            user_id: acc.user_id,
-                            username: acc.username,
-                        },
-                    );
-                }
-                if !merged.contains_key(&self.active_namespace) {
-                    merged.insert(
-                        self.active_namespace.clone(),
-                        AccountEntry {
-                            namespace: self.active_namespace.clone(),
-                            authenticated: false,
-                            app_kind: "builtin".to_string(),
-                            home_dc: 0,
-                            user_id: None,
-                            username: None,
-                        },
-                    );
-                }
-                self.accounts = merged.into_values().collect();
+                self.apply_accounts_loaded(accounts, namespaces, error);
             }
             WorkerUpdate::NamespaceSwitchFailed {
                 active_namespace,
@@ -704,11 +617,179 @@ impl TuiApp {
                 self.active_namespace = active_namespace;
                 self.pending_namespace_switch = false;
                 self.dialogs_loading = false;
+                self.set_status(true, &message);
+            }
+            WorkerUpdate::TdataInspected(inspection) => {
+                if let Some(AuthModal::TdataImport {
+                    inspection: slot,
+                    selected_account,
+                    ..
+                }) = self.auth_modal.as_mut()
+                {
+                    *slot = Some(inspection);
+                    *selected_account = 0;
+                }
+            }
+            WorkerUpdate::TdataImported(outcome) => {
+                if outcome.session.namespace == self.active_namespace {
+                    self.auth_modal = None;
+                }
                 self.status = Some(StatusBanner {
-                    is_error: true,
-                    message: sanitize_single_line(&message),
+                    is_error: false,
+                    message: format!(
+                        "Imported tdata account {} into ns '{}'",
+                        outcome.session.user_id, outcome.session.namespace
+                    ),
                 });
             }
+            WorkerUpdate::LoggedOut(summary) => {
+                if summary.namespace == self.active_namespace {
+                    self.live_snapshots.clear();
+                    self.clear_active_account_data(false);
+                }
+                self.status = Some(StatusBanner {
+                    is_error: false,
+                    message: format!(
+                        "Logged out ns '{}' (remote={}, local_purged={})",
+                        summary.namespace, summary.remote_logged_out, summary.local_purged
+                    ),
+                });
+            }
+            WorkerUpdate::StatusBanner { is_error, message } => {
+                let clean = sanitize_single_line(&message);
+                if is_error
+                    && let Some(AuthModal::QrLogin { status, .. }) = self.auth_modal.as_mut()
+                {
+                    *status = clean.clone();
+                }
+                self.status = Some(StatusBanner {
+                    is_error,
+                    message: clean,
+                });
+            }
+        }
+        self.clamp_selections();
+    }
+
+    /// Dialog refresh: keeps per-chat topics/messages of entries that survive the reload,
+    /// moving them out of the previous list instead of cloning.
+    fn apply_dialogs_loaded(
+        &mut self,
+        dialogs: Vec<tdl_protocol::DialogSummary>,
+        error: Option<String>,
+    ) {
+        self.pending_namespace_switch = false;
+        self.dialogs_loading = false;
+        self.dialogs_error = error;
+        if !dialogs.is_empty() || self.dialogs_error.is_none() {
+            let mut prev_by_peer: HashMap<(PeerIdKind, i64), ChatEntry> = self
+                .dialogs
+                .drain(..)
+                .map(|e| ((e.dialog.peer.kind, e.dialog.peer.id), e))
+                .collect();
+            self.dialogs = dialogs
+                .into_iter()
+                .map(|d| {
+                    if let Some(mut existing) = prev_by_peer.remove(&(d.peer.kind, d.peer.id)) {
+                        existing.dialog = d;
+                        existing
+                    } else {
+                        ChatEntry {
+                            dialog: d,
+                            topics: Vec::new(),
+                            messages: Vec::new(),
+                            loaded: false,
+                            loading: false,
+                            error: None,
+                        }
+                    }
+                })
+                .collect();
+        } else if let Some(ref err) = self.dialogs_error {
+            self.status = Some(StatusBanner {
+                is_error: true,
+                message: format!("Refresh dialogs failed: {}", sanitize_single_line(err)),
+            });
+        }
+    }
+
+    fn apply_chat_media_loaded(
+        &mut self,
+        peer: tdl_protocol::PeerRefData,
+        topics: Vec<tdl_protocol::ForumTopicSummary>,
+        messages: Vec<tdl_protocol::MessageSummary>,
+        error: Option<String>,
+    ) {
+        self.pending_namespace_switch = false;
+        if let Some(entry) = self
+            .dialogs
+            .iter_mut()
+            .find(|d| d.dialog.peer.kind == peer.kind && d.dialog.peer.id == peer.id)
+        {
+            entry.loading = false;
+            entry.loaded = error.is_none();
+            entry.topics = topics;
+            entry.messages = messages;
+            entry.error = error;
+        }
+    }
+
+    /// Merges the engine's authenticated accounts with the stored namespace list, keeping a
+    /// synthetic entry for the active namespace even when nothing is stored for it.
+    fn apply_accounts_loaded(
+        &mut self,
+        accounts: Vec<tdl_engine::AccountSummary>,
+        namespaces: Vec<tdl_storage::NamespaceRecord>,
+        error: Option<String>,
+    ) {
+        self.accounts_error = error;
+        let mut merged: BTreeMap<Namespace, AccountEntry> = BTreeMap::new();
+        for ns in namespaces {
+            merged.insert(
+                ns.namespace.clone(),
+                AccountEntry {
+                    namespace: ns.namespace,
+                    authenticated: false,
+                    app_kind: ns.app_kind,
+                    home_dc: ns.home_dc,
+                    user_id: ns.user_id,
+                    username: ns.username,
+                },
+            );
+        }
+        for acc in accounts {
+            merged.insert(
+                acc.namespace.clone(),
+                AccountEntry {
+                    namespace: acc.namespace,
+                    authenticated: true,
+                    app_kind: acc.app_kind,
+                    home_dc: acc.home_dc,
+                    user_id: acc.user_id,
+                    username: acc.username,
+                },
+            );
+        }
+        if !merged.contains_key(&self.active_namespace) {
+            merged.insert(
+                self.active_namespace.clone(),
+                AccountEntry {
+                    namespace: self.active_namespace.clone(),
+                    authenticated: false,
+                    app_kind: "builtin".to_string(),
+                    home_dc: 0,
+                    user_id: None,
+                    username: None,
+                },
+            );
+        }
+        self.accounts = merged.into_values().collect();
+    }
+
+    /// The auth-modal arms: failures clear the pending input, code/password steps open their
+    /// input modal, QR steps drive the QR modal, and completion closes it.
+    fn apply_auth_update(&mut self, upd: WorkerUpdate) {
+        match upd {
             WorkerUpdate::AuthFailed { namespace, message } => {
                 if namespace != self.active_namespace {
                     return;
@@ -723,25 +804,19 @@ impl TuiApp {
                     }
                     _ => {}
                 }
-                self.status = Some(StatusBanner {
-                    is_error: true,
-                    message: sanitize_single_line(&message),
-                });
+                self.set_status(true, &message);
             }
             WorkerUpdate::AuthCodeSent { namespace, token } => {
                 if namespace != self.active_namespace {
                     return;
                 }
-                self.auth_pending = false;
-                self.show_help = false;
-                self.auth_modal = Some(AuthModal::CodeInput {
-                    token,
-                    code: Zeroizing::new(String::new()),
-                });
-                self.status = Some(StatusBanner {
-                    is_error: false,
-                    message: "Login code requested; enter code to complete sign-in".to_string(),
-                });
+                self.auth_input_required(
+                    AuthModal::CodeInput {
+                        token,
+                        code: Zeroizing::new(String::new()),
+                    },
+                    "Login code requested; enter code to complete sign-in",
+                );
             }
             WorkerUpdate::AuthPasswordRequired {
                 namespace,
@@ -750,16 +825,13 @@ impl TuiApp {
                 if namespace != self.active_namespace {
                     return;
                 }
-                self.auth_pending = false;
-                self.show_help = false;
-                self.auth_modal = Some(AuthModal::PasswordInput {
-                    challenge,
-                    password: Zeroizing::new(String::new()),
-                });
-                self.status = Some(StatusBanner {
-                    is_error: false,
-                    message: "2FA password required".to_string(),
-                });
+                self.auth_input_required(
+                    AuthModal::PasswordInput {
+                        challenge,
+                        password: Zeroizing::new(String::new()),
+                    },
+                    "2FA password required",
+                );
             }
             WorkerUpdate::AuthQrStep { namespace, step } => {
                 if namespace != self.active_namespace {
@@ -813,56 +885,19 @@ impl TuiApp {
                     ),
                 });
             }
-            WorkerUpdate::TdataInspected(inspection) => {
-                if let Some(AuthModal::TdataImport {
-                    inspection: slot,
-                    selected_account,
-                    ..
-                }) = self.auth_modal.as_mut()
-                {
-                    *slot = Some(inspection);
-                    *selected_account = 0;
-                }
-            }
-            WorkerUpdate::TdataImported(outcome) => {
-                if outcome.session.namespace == self.active_namespace {
-                    self.auth_modal = None;
-                }
-                self.status = Some(StatusBanner {
-                    is_error: false,
-                    message: format!(
-                        "Imported tdata account {} into ns '{}'",
-                        outcome.session.user_id, outcome.session.namespace
-                    ),
-                });
-            }
-            WorkerUpdate::LoggedOut(summary) => {
-                if summary.namespace == self.active_namespace {
-                    self.live_snapshots.clear();
-                    self.clear_active_account_data(false);
-                }
-                self.status = Some(StatusBanner {
-                    is_error: false,
-                    message: format!(
-                        "Logged out ns '{}' (remote={}, local_purged={})",
-                        summary.namespace, summary.remote_logged_out, summary.local_purged
-                    ),
-                });
-            }
-            WorkerUpdate::StatusBanner { is_error, message } => {
-                let clean = sanitize_single_line(&message);
-                if is_error
-                    && let Some(AuthModal::QrLogin { status, .. }) = self.auth_modal.as_mut()
-                {
-                    *status = clean.clone();
-                }
-                self.status = Some(StatusBanner {
-                    is_error,
-                    message: clean,
-                });
-            }
+            _ => unreachable!("apply_auth_update only receives auth updates"),
         }
-        self.clamp_selections();
+    }
+
+    /// Shared tail of the code-sent and password-required steps: open the input modal.
+    fn auth_input_required(&mut self, modal: AuthModal, message: &str) {
+        self.auth_pending = false;
+        self.show_help = false;
+        self.auth_modal = Some(modal);
+        self.status = Some(StatusBanner {
+            is_error: false,
+            message: message.to_string(),
+        });
     }
 }
 

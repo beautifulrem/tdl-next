@@ -304,44 +304,13 @@ where
             }
             maybe_ev = ev_rx.recv() => {
                 match maybe_ev {
-                    Some(Ok(ev)) => match ev {
-                        Event::Key(key) => {
-                            if key.kind != crossterm::event::KeyEventKind::Release
-                                && key.modifiers.contains(crossterm::event::KeyModifiers::CONTROL)
-                                && matches!(key.code, crossterm::event::KeyCode::Char('l'))
-                            {
-                                let _ = terminal.clear();
-                                draw_now = true;
-                            } else {
-                                if let Some(cmd) = app.handle_key(key) {
-                                    if matches!(cmd, UiCommand::Quit) {
-                                        return Ok(TuiExit::Clean);
-                                    }
-                                    dispatch_user_command(worker, app, &mut worker_closed, cmd)
-                                        .await;
-                                }
-                                draw_now = true;
-                            }
+                    Some(Ok(ev)) => {
+                        match handle_terminal_event(terminal, app, worker, &mut worker_closed, ev).await {
+                            EventOutcome::Exit(exit) => return Ok(exit),
+                            EventOutcome::Draw => draw_now = true,
+                            EventOutcome::Idle => {}
                         }
-                        Event::Mouse(mouse) => {
-                            if let Some(cmd) = app.handle_mouse(mouse) {
-                                if matches!(cmd, UiCommand::Quit) {
-                                    return Ok(TuiExit::Clean);
-                                }
-                                dispatch_user_command(worker, app, &mut worker_closed, cmd).await;
-                            }
-                            draw_now = true;
-                        }
-                        Event::Resize(..) => {
-                            draw_now = true;
-                        }
-                        Event::Paste(text) => {
-                            if app.handle_paste(&text) {
-                                draw_now = true;
-                            }
-                        }
-                        Event::FocusGained | Event::FocusLost => {}
-                    },
+                    }
                     Some(Err(err)) => return Err(TuiError::Io(err)),
                     None => return Ok(TuiExit::Clean),
                 }
@@ -350,16 +319,7 @@ where
                 match maybe_upd {
                     Some(upd) => {
                         app.apply_worker_update(upd);
-                        for _ in 0..64 {
-                            match worker.update_rx.try_recv() {
-                                Ok(more) => app.apply_worker_update(more),
-                                Err(tokio::sync::mpsc::error::TryRecvError::Empty) => break,
-                                Err(tokio::sync::mpsc::error::TryRecvError::Disconnected) => {
-                                    worker_closed = true;
-                                    break;
-                                }
-                            }
-                        }
+                        drain_worker_updates(app, worker, &mut worker_closed);
                         dirty = true;
                         if last_draw.elapsed() >= tick_dur {
                             draw_now = true;
@@ -421,6 +381,80 @@ where
                 .map_err(|err| TuiError::Io(std::io::Error::other(err.to_string())))?;
             dirty = false;
             last_draw = Instant::now();
+        }
+    }
+}
+
+/// What a terminal event leaves the event loop doing next.
+enum EventOutcome {
+    Idle,
+    Draw,
+    Exit(TuiExit),
+}
+
+/// Handles one terminal event: app input dispatch, ctrl-l repaint, and resize/paste redraws.
+async fn handle_terminal_event<B>(
+    terminal: &mut ratatui::Terminal<B>,
+    app: &mut TuiApp,
+    worker: &mut WorkerHandle,
+    worker_closed: &mut bool,
+    ev: Event,
+) -> EventOutcome
+where
+    B: ratatui::backend::Backend,
+    B::Error: std::fmt::Display,
+{
+    match ev {
+        Event::Key(key) => {
+            if key.kind != crossterm::event::KeyEventKind::Release
+                && key
+                    .modifiers
+                    .contains(crossterm::event::KeyModifiers::CONTROL)
+                && matches!(key.code, crossterm::event::KeyCode::Char('l'))
+            {
+                let _ = terminal.clear();
+                return EventOutcome::Draw;
+            }
+            if let Some(cmd) = app.handle_key(key) {
+                if matches!(cmd, UiCommand::Quit) {
+                    return EventOutcome::Exit(TuiExit::Clean);
+                }
+                dispatch_user_command(worker, app, worker_closed, cmd).await;
+            }
+            EventOutcome::Draw
+        }
+        Event::Mouse(mouse) => {
+            if let Some(cmd) = app.handle_mouse(mouse) {
+                if matches!(cmd, UiCommand::Quit) {
+                    return EventOutcome::Exit(TuiExit::Clean);
+                }
+                dispatch_user_command(worker, app, worker_closed, cmd).await;
+            }
+            EventOutcome::Draw
+        }
+        Event::Resize(..) => EventOutcome::Draw,
+        Event::Paste(text) => {
+            if app.handle_paste(&text) {
+                EventOutcome::Draw
+            } else {
+                EventOutcome::Idle
+            }
+        }
+        Event::FocusGained | Event::FocusLost => EventOutcome::Idle,
+    }
+}
+
+/// Applies up to 64 queued worker updates after the first one, so a burst coalesces into a
+/// single redraw.
+fn drain_worker_updates(app: &mut TuiApp, worker: &mut WorkerHandle, worker_closed: &mut bool) {
+    for _ in 0..64 {
+        match worker.update_rx.try_recv() {
+            Ok(more) => app.apply_worker_update(more),
+            Err(tokio::sync::mpsc::error::TryRecvError::Empty) => break,
+            Err(tokio::sync::mpsc::error::TryRecvError::Disconnected) => {
+                *worker_closed = true;
+                break;
+            }
         }
     }
 }

@@ -129,12 +129,7 @@ impl TuiApp {
         }
         let next = (*cur as isize + delta).clamp(0, (len - 1) as isize) as usize;
         *cur = next;
-        if next != prev
-            && self.active_view == TuiView::Chats
-            && self.chats_focus == ChatsPaneFocus::ChatsList
-        {
-            self.media_selected = 0;
-        }
+        self.reset_media_selection_on_chats_move(next != prev);
     }
 
     /// Jumps to top (`0`) or bottom (`len - 1`) of the active list.
@@ -144,7 +139,12 @@ impl TuiApp {
         let cur = self.current_selection_mut();
         let next = if to_end && len > 0 { len - 1 } else { 0 };
         *cur = next;
-        if next != prev
+        self.reset_media_selection_on_chats_move(next != prev);
+    }
+
+    /// Moving the chats-list cursor resets the media pane cursor back to its first row.
+    fn reset_media_selection_on_chats_move(&mut self, moved: bool) {
+        if moved
             && self.active_view == TuiView::Chats
             && self.chats_focus == ChatsPaneFocus::ChatsList
         {
