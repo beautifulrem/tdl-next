@@ -15,7 +15,6 @@ use zeroize::{Zeroize, Zeroizing};
 
 use crate::error::StorageError;
 
-pub use snapshot::{SessionNonSecretMetadata, rehydrate_session_snapshot, split_session_snapshot};
 pub use store::SecretStore;
 pub(crate) use vault::derive_argon2_key;
 

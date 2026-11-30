@@ -1,5 +1,5 @@
 use serde::{Deserialize, Serialize};
-use tdl_protocol::chunk::MAX_PLANNED_CHUNKS;
+use tdl_protocol::MAX_PLANNED_CHUNKS;
 use tdl_protocol::{MAX_DOWNLOAD_CHUNK_SIZE, ONE_MIB, validate_download_chunk};
 
 use crate::error::CoreError;

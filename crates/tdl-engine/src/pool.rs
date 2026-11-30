@@ -194,7 +194,7 @@ impl DcPoolCoordinator {
     }
 
     /// Returns the shared [`CooldownRegistry`].
-    pub fn cooldowns(&self) -> &Arc<CooldownRegistry> {
+    pub(crate) fn cooldowns(&self) -> &Arc<CooldownRegistry> {
         &self.cooldowns
     }
 

@@ -8,18 +8,18 @@
 //! enforces RFC 9110 §14 byte-range streaming, and preserves `TakeoutLease` across the
 //! server lifetime.
 
-pub mod auth;
-pub mod cache;
-pub mod config;
-pub mod error;
-pub mod headers;
+mod auth;
+mod cache;
+mod config;
+mod error;
+mod headers;
 mod idle_io;
-pub mod range;
-pub mod server;
+mod range;
+mod server;
 mod stream;
 
 pub use auth::{authorize_request, resolve_serve_token};
-pub use cache::{ReaderRegistry, ServerChunkCache};
+pub use cache::ServerChunkCache;
 pub use config::{ServeAuthMode, ServeConfig, ServeLimits, ServeTimeouts};
 pub use error::ServeError;
 pub use headers::{

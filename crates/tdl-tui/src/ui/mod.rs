@@ -33,7 +33,6 @@ pub fn render(frame: &mut Frame<'_>, app: &mut TuiApp) {
 fn render_ui(frame: &mut Frame<'_>, app: &mut TuiApp) {
     app.clamp_selections();
     let area = frame.area();
-    app.terminal_size = (area.width, area.height);
     app.hitboxes = RenderHitboxes::default();
     app.fx_regions = crate::fx::Regions {
         body: area,

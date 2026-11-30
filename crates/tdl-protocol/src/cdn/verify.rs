@@ -11,7 +11,8 @@ type Aes256Ctr = ctr::Ctr128BE<aes::Aes256>;
 ///
 /// Per <https://core.telegram.org/cdn>: the last 4 bytes of `base_iv` (`iv[12..16]`)
 /// are **replaced** (not added) with the big-endian 32-bit block counter `(offset / 16)`.
-pub fn decrypt_cdn_chunk(
+#[cfg(test)]
+fn decrypt_cdn_chunk(
     key: &[u8; 32],
     base_iv: &[u8; 16],
     offset: u64,

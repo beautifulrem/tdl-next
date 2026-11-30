@@ -163,7 +163,7 @@ impl ServerChunkCache {
     }
 
     /// Looks up a cached aligned block for `(dialog_id, message_id, block_start)`.
-    pub async fn get(&self, dialog_id: i64, message_id: i32, block_start: u64) -> Option<Bytes> {
+    pub fn get(&self, dialog_id: i64, message_id: i32, block_start: u64) -> Option<Bytes> {
         self.state
             .lock()
             .unwrap_or_else(|e| e.into_inner())
@@ -172,7 +172,7 @@ impl ServerChunkCache {
     }
 
     /// Inserts an aligned block, evicting LRU entries if needed to stay within `cap_bytes`.
-    pub async fn insert(&self, dialog_id: i64, message_id: i32, block_start: u64, data: Bytes) {
+    pub fn insert(&self, dialog_id: i64, message_id: i32, block_start: u64, data: Bytes) {
         self.state
             .lock()
             .unwrap_or_else(|e| e.into_inner())
@@ -181,32 +181,12 @@ impl ServerChunkCache {
     }
 
     /// Returns the total cached payload bytes currently retained.
-    pub async fn total_bytes(&self) -> usize {
+    pub fn total_bytes(&self) -> usize {
         self.state
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .lru
             .total_bytes
-    }
-
-    /// Returns the number of cached blocks currently retained.
-    pub async fn len(&self) -> usize {
-        self.state
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .lru
-            .map
-            .len()
-    }
-
-    /// Returns `true` when no blocks are cached.
-    pub async fn is_empty(&self) -> bool {
-        self.state
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .lru
-            .map
-            .is_empty()
     }
 }
 

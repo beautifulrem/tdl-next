@@ -333,7 +333,6 @@ fn all_six_views_render_distinctly_and_resize_cjk_safely() {
     for (w, h) in sizes {
         for view in TuiView::ALL {
             app.set_view(view);
-            app.on_resize(w, h);
             let backend = TestBackend::new(w, h);
             let mut terminal = Terminal::new(backend).expect("terminal");
             terminal.draw(|f| render(f, &mut app)).expect("draw");

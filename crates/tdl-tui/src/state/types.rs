@@ -136,13 +136,11 @@ pub struct AccountEntry {
 /// Recorded rate-limit wait event for the `Network` diagnostics view.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RateLimitRecord {
-    pub task_id: Option<TransferId>,
     pub dc_id: Option<i32>,
     pub peer_id: Option<i64>,
     pub wait_seconds: u32,
     pub premium: bool,
     pub kind: RateLimitKind,
-    pub until_ms: i64,
 }
 
 /// Transient footer status message.

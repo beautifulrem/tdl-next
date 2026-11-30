@@ -89,10 +89,12 @@ fn debug_redacts_proxy_passwords() {
 
 #[tokio::test]
 async fn debug_redacts_loopback_bridge_password_and_connect_preserves_early_payload() {
-    let bridge =
-        LoopbackSocksBridge::start(ProxyConfig::from_url("socks5://127.0.0.1:1080").expect("url"))
-            .await
-            .expect("bridge start");
+    let bridge = LoopbackSocksBridge::start_with_timeout(
+        ProxyConfig::from_url("socks5://127.0.0.1:1080").expect("url"),
+        None,
+    )
+    .await
+    .expect("bridge start");
     let bridge_dbg = format!("{bridge:?}");
     assert!(bridge_dbg.contains("[REDACTED]"));
     assert!(!bridge_dbg.contains(&bridge.password));

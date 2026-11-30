@@ -17,23 +17,13 @@ use tokio::task::JoinSet;
 use crate::config::{TuiConfig, TuiView};
 use crate::state::{UiCommand, WorkerUpdate, task_name};
 use queries::{
-    load_dialogs, refresh_accounts, refresh_network, refresh_network_metrics,
+    InFlightReset, load_dialogs, refresh_accounts, refresh_network, refresh_network_metrics,
     refresh_tasks_and_history, spawn_coalesced_tasks_refresh,
 };
 use rebind::build_engine_for_namespace;
 
 const CMD_CHANNEL_CAP: usize = 128;
 const UPDATE_CHANNEL_CAP: usize = 256;
-
-fn scopeguard(flag: Arc<AtomicBool>) -> impl Drop {
-    struct Guard(Arc<AtomicBool>);
-    impl Drop for Guard {
-        fn drop(&mut self) {
-            self.0.store(false, Ordering::Release);
-        }
-    }
-    Guard(flag)
-}
 
 /// Handle to the non-blocking background TUI worker.
 #[derive(Debug)]
@@ -816,7 +806,7 @@ fn spawn_qr_step(
     let ns = ns.clone();
     let tx = update_tx.clone();
     bg_tasks.spawn(async move {
-        let _poll_guard = poll_guard.map(scopeguard);
+        let _poll_guard = poll_guard.map(InFlightReset);
         let res = if is_start {
             eng.login_qr_start(&[]).await
         } else {

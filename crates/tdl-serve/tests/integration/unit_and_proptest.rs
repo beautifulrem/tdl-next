@@ -282,19 +282,19 @@ async fn server_chunk_cache_evicts_lru_and_never_collides_keys() {
     let c = Bytes::from(vec![0x33u8; 512]);
 
     // (200, 111) vs (2001, 11) must not collide!
-    cache.insert(200, 111, 0, a.clone()).await;
-    cache.insert(2001, 11, 0, b.clone()).await;
-    assert_eq!(cache.total_bytes().await, 1024);
-    assert_eq!(cache.get(200, 111, 0).await.as_ref(), Some(&a));
-    assert_eq!(cache.get(2001, 11, 0).await.as_ref(), Some(&b));
+    cache.insert(200, 111, 0, a.clone());
+    cache.insert(2001, 11, 0, b.clone());
+    assert_eq!(cache.total_bytes(), 1024);
+    assert_eq!(cache.get(200, 111, 0).as_ref(), Some(&a));
+    assert_eq!(cache.get(2001, 11, 0).as_ref(), Some(&b));
 
     // Touch (200, 111, 0) so (2001, 11, 0) is LRU and gets evicted on next insert.
-    let _ = cache.get(200, 111, 0).await;
-    cache.insert(3000, 1, 0, c.clone()).await;
-    assert!(cache.total_bytes().await <= 1024);
-    assert_eq!(cache.get(200, 111, 0).await.as_ref(), Some(&a));
-    assert!(cache.get(2001, 11, 0).await.is_none());
-    assert_eq!(cache.get(3000, 1, 0).await.as_ref(), Some(&c));
+    let _ = cache.get(200, 111, 0);
+    cache.insert(3000, 1, 0, c.clone());
+    assert!(cache.total_bytes() <= 1024);
+    assert_eq!(cache.get(200, 111, 0).as_ref(), Some(&a));
+    assert!(cache.get(2001, 11, 0).is_none());
+    assert_eq!(cache.get(3000, 1, 0).as_ref(), Some(&c));
 }
 
 #[test]

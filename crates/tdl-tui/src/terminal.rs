@@ -28,7 +28,7 @@ pub fn ensure_tty() -> Result<(), TuiError> {
 }
 
 /// Restores terminal state best-effort without returning errors (used in `Drop` and panic hook).
-pub fn restore_terminal_best_effort(mouse_enabled: bool) {
+pub(crate) fn restore_terminal_best_effort(mouse_enabled: bool) {
     let mut stdout = io::stdout();
     if mouse_enabled {
         let _ = execute!(stdout, DisableMouseCapture);

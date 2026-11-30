@@ -7,15 +7,15 @@
 //! `Chats`, `Network`, `Accounts`), CJK-safe Unicode width handling, `NO_COLOR`/low-color
 //! theme support, Vim/arrow keyboard navigation, and SGR mouse support.
 
-pub mod config;
-pub mod error;
+mod config;
+mod error;
 mod fx;
-pub mod input;
-pub mod state;
-pub mod terminal;
-pub mod theme;
-pub mod ui;
-pub mod worker;
+mod input;
+mod state;
+mod terminal;
+mod theme;
+mod ui;
+mod worker;
 
 use tdl_core::text;
 
@@ -34,7 +34,7 @@ pub use state::{
     AccountEntry, AuthModal, ChatEntry, ChatsPaneFocus, RateLimitRecord, RenderHitboxes,
     StatusBanner, TuiApp, UiCommand, WorkerUpdate,
 };
-pub use terminal::{TerminalGuard, ensure_tty, restore_terminal_best_effort};
+pub use terminal::{TerminalGuard, ensure_tty};
 pub use theme::{Gradient, TuiTheme};
 pub use ui::render;
 pub use worker::{WorkerHandle, spawn_worker, spawn_worker_with_backend};
@@ -91,7 +91,6 @@ async fn run_tui_inner(
     let mut guard = TerminalGuard::enter(config.mouse_enabled)?;
     let mut app = TuiApp::new(config.clone(), theme);
     let size = guard.terminal_mut().size()?;
-    app.on_resize(size.width, size.height);
     if config.animations {
         app.enable_effects();
         if fx::splash_fits(ratatui::layout::Rect::new(0, 0, size.width, size.height)) {
@@ -333,8 +332,7 @@ where
                             }
                             draw_now = true;
                         }
-                        Event::Resize(cols, rows) => {
-                            app.on_resize(cols, rows);
+                        Event::Resize(..) => {
                             draw_now = true;
                         }
                         Event::Paste(text) => {

@@ -206,11 +206,6 @@ impl std::fmt::Debug for LoopbackSocksBridge {
 }
 
 impl LoopbackSocksBridge {
-    /// Starts the loopback SOCKS5 bridge forwarding to `config` without an explicit connect timeout.
-    pub async fn start(config: ProxyConfig) -> Result<Self, ProtocolError> {
-        Self::start_with_timeout(config, None).await
-    }
-
     /// Starts the loopback SOCKS5 bridge forwarding to `config` with an optional upstream
     /// TCP/TLS/SOCKS5/HTTP CONNECT timeout.
     pub async fn start_with_timeout(

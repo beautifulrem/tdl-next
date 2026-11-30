@@ -6,7 +6,7 @@ use rusqlite::{Connection, ErrorCode, OpenFlags, params};
 use crate::error::StorageError;
 use crate::fs_sec::{enforce_db_sidecar_permissions, ensure_secure_dir, reject_db_symlinks};
 
-/// Latest schema migration version applied by [`run_migrations`].
+/// Latest schema migration version applied when opening storage.
 pub const LATEST_SCHEMA_VERSION: u32 = 3;
 
 const SCHEMA_V1_SQL: &str = include_str!("schema.sql");

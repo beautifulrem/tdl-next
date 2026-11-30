@@ -11,7 +11,7 @@ use tokio::task::JoinSet;
 
 use crate::state::WorkerUpdate;
 
-struct InFlightReset(Arc<AtomicBool>);
+pub(super) struct InFlightReset(pub(super) Arc<AtomicBool>);
 
 impl Drop for InFlightReset {
     fn drop(&mut self) {

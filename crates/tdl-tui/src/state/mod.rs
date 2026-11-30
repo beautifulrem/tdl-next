@@ -34,7 +34,6 @@ pub struct TuiApp {
     pub theme: TuiTheme,
     pub active_view: TuiView,
     pub active_namespace: Namespace,
-    pub terminal_size: (u16, u16),
 
     // Overlay & filter state
     pub show_help: bool,
@@ -115,7 +114,6 @@ impl TuiApp {
             theme,
             active_view,
             active_namespace,
-            terminal_size: (80, 24),
             show_help: false,
             filter_active: false,
             filter_query: String::new(),
@@ -160,11 +158,6 @@ impl TuiApp {
     /// Returns the currently selected top-level view.
     pub const fn active_view(&self) -> TuiView {
         self.active_view
-    }
-
-    /// Records terminal resize dimensions.
-    pub fn on_resize(&mut self, cols: u16, rows: u16) {
-        self.terminal_size = (cols, rows);
     }
 
     /// Switches to `view`, dropping the previous view's list filter, and clamps selection indices.
@@ -403,13 +396,12 @@ impl TuiApp {
                 needs_clamp = state_changed;
             }
             EngineEvent::RateLimitWait {
-                task_id,
                 dc_id,
                 peer_id,
                 wait_seconds,
                 premium,
                 kind,
-                until_ms,
+                ..
             } => {
                 if self.pending_namespace_switch {
                     return;
@@ -421,13 +413,11 @@ impl TuiApp {
                     self.rate_limits.pop_front();
                 }
                 self.rate_limits.push_back(RateLimitRecord {
-                    task_id,
                     dc_id,
                     peer_id,
                     wait_seconds,
                     premium,
                     kind,
-                    until_ms,
                 });
             }
             EngineEvent::DcPoolMetrics(pool) => {

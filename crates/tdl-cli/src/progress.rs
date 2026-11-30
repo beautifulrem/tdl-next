@@ -63,12 +63,12 @@ pub struct LogLine {
 }
 
 impl LogLine {
-    pub fn new(kind: LogKind, text: String, detail: Option<String>) -> Self {
+    fn new(kind: LogKind, text: String, detail: Option<String>) -> Self {
         Self { kind, text, detail }
     }
 
     /// The line for logs and pipes, e.g. `done: a.mp4 (1.0 MiB)`.
-    pub fn plain(&self) -> String {
+    fn plain(&self) -> String {
         let prefix = match self.kind {
             LogKind::Done => "done: ",
             LogKind::Failed => "failed: ",
@@ -388,7 +388,7 @@ impl Row {
 /// Offscreen line buffer for inline progress rendering without any `ratatui` dependency.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct InlineBuffer {
-    pub area: InlineArea,
+    area: InlineArea,
     rows: Vec<Row>,
 }
 
@@ -838,7 +838,7 @@ impl InlineProgressTask {
 
 /// Queries terminal dimensions from `stderr` first so split-stream invocations
 /// (`stdout` piped via `--json`/`--jsonl`, `stderr` on a PTY) respect `stderr`'s PTY width/height.
-pub fn stderr_terminal_size() -> (u16, u16) {
+pub(crate) fn stderr_terminal_size() -> (u16, u16) {
     if let Some((terminal_size::Width(cols), terminal_size::Height(rows))) =
         terminal_size::terminal_size_of(io::stderr())
     {
