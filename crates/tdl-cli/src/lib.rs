@@ -10,6 +10,7 @@ pub mod logging;
 pub mod output;
 pub mod progress;
 pub mod prompt;
+pub mod style;
 
 use std::ffi::OsString;
 use std::io::{self, ErrorKind, Write};
@@ -79,7 +80,13 @@ where
                     }
                     _ => String::new(),
                 };
-                let _ = writeln!(stderr, "error: {err}{hint}");
+                let paint = style::Paint::stderr(&out_cfg);
+                let _ = writeln!(
+                    stderr,
+                    "{} {err}{}",
+                    paint.ink("error:", style::Ink::Err),
+                    paint.ink(&hint, style::Ink::Dim)
+                );
                 let _ = stderr.flush();
             }
             code

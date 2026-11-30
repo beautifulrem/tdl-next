@@ -487,17 +487,6 @@ pub fn format_buffer_lines(buf: &InlineBuffer, color: bool) -> Vec<String> {
     rows
 }
 
-fn stderr_vt_supported() -> bool {
-    #[cfg(windows)]
-    {
-        crossterm::ansi_support::supports_ansi()
-    }
-    #[cfg(not(windows))]
-    {
-        true
-    }
-}
-
 /// RAII cursor-hide guard for TTY inline progress on `stderr`.
 struct InlineCursorGuard {
     active: bool,
@@ -549,7 +538,8 @@ pub struct InlineProgressTask {
 impl InlineProgressTask {
     pub fn spawn(engine: EngineHandle, output: OutputConfig, opts: InlineRenderOptions) -> Self {
         let (stop_tx, mut stop_rx) = tokio::sync::oneshot::channel::<()>();
-        let tty_inline = io::stderr().is_terminal() && !output.term_dumb && stderr_vt_supported();
+        let tty_inline =
+            io::stderr().is_terminal() && !output.term_dumb && crate::style::vt_supported();
         let rx = engine.subscribe();
 
         let join = tokio::spawn(async move {
@@ -737,7 +727,7 @@ mod tests {
     #[cfg(not(windows))]
     #[test]
     fn non_windows_stderr_vt_supported_is_true() {
-        assert!(stderr_vt_supported());
+        assert!(crate::style::vt_supported());
     }
 
     fn rate_limit_event(wait_seconds: u32, dc_id: i32) -> EngineEvent {
