@@ -1,5 +1,7 @@
 # Security design
 
+**English** · [简体中文](zh/security.md)
+
 How **tdl-next** (`tdln`) protects credentials, disk paths, local HTTP streaming, network transport, backups, and binary updates. To report a vulnerability, follow [SECURITY.md](../SECURITY.md).
 
 ## Credential isolation & secret storage

@@ -1,5 +1,7 @@
 # Fullscreen TUI
 
+**English** · [简体中文](zh/tui.md)
+
 `tdln tui` launches an interactive six-view terminal UI for monitoring transfers, browsing chat media, inspecting DC pools, and switching accounts.
 
 ![tdln tui: startup banner, queueing downloads from Chats, live Transfers, the Network chart, Accounts, History, and the keyboard overlay](assets/demo/tui.gif)

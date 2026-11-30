@@ -1,6 +1,8 @@
 # Documentation
 
-Documentation for **tdl-next**, the Rust Telegram transfer toolkit (CLI binary **`tdln`**).
+**English** · [简体中文](zh/README.md)
+
+Documentation for **tdl-next**, the Rust Telegram transfer toolkit (CLI binary **`tdln`**). The user guides are also available in [Simplified Chinese](zh/README.md).
 
 ## Getting started
 
@@ -11,7 +13,7 @@ Documentation for **tdl-next**, the Rust Telegram transfer toolkit (CLI binary *
 ## Reference
 
 - [CLI reference](cli.md) — Complete subcommand, flag, `TDLN_*` environment variable, JSON/JSONL output, and exit-code specification.
-- [Fullscreen TUI](tui.md) — Interactive six-view terminal UI (`tdln tui`), keybindings, account management, and color modes.
+- [Fullscreen TUI](tui.md) — Interactive six-view terminal UI (`tdln tui`), keybindings, account management, and color modes, with a recorded session.
 - [Filtering and templates](filtering-and-templates.md) — Media filter flags, forum `--topic` routing, Telegram HTML captions, and safe `--template` placeholders.
 
 ## Internals & engineering

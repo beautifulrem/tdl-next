@@ -1,5 +1,7 @@
 # Installation
 
+**English** · [简体中文](zh/installation.md)
+
 **tdl-next** ships as a single self-contained binary named **`tdln`** with SQLite and `rustls` compiled in — no external database or OpenSSL runtime is required. Because the binary, data directory (`~/.tdl-next`), and environment variables (`TDLN_*`) are distinct, `tdln` installs cleanly alongside legacy Go `tdl`.
 
 - [Install script (macOS, Linux, Windows)](#install-script)

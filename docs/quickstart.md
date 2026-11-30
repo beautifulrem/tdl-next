@@ -1,5 +1,7 @@
 # Quickstart
 
+**English** · [简体中文](zh/quickstart.md)
+
 Common workflows with **`tdln`**. If `tdln` is not installed yet, start with [Installation](installation.md).
 
 ![tdln version, tdln chat ls, and tdln dl with inline progress](assets/demo/cli.gif)

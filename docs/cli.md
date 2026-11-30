@@ -1,5 +1,7 @@
 # CLI reference
 
+**English** · [简体中文](zh/cli.md)
+
 Complete specification for **`tdln`**: options, `TDLN_*` environment variables, subcommands, JSON output shapes, and exit codes. Run `tdln <command> --help` for built-in terminal help.
 
 - [Conventions](#conventions)

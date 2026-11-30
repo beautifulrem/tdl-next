@@ -1,5 +1,7 @@
 # Migrating from Go `tdl`
 
+**English** · [简体中文](zh/migration.md)
+
 **tdl-next** (`tdln`) is designed for zero-collision coexistence with [`iyear/tdl`](https://github.com/iyear/tdl) (archived at commit `77cb441be6` on the [`Go`](https://github.com/beautifulrem/tdl-next/tree/Go) branch). You can install and run both tools on the same machine without touching each other's binaries, sessions, environment variables, or shell completions.
 
 ## Side-by-side isolation & account onboarding

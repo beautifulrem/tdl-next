@@ -1,5 +1,7 @@
 # Filtering and templates
 
+**English** · [简体中文](zh/filtering-and-templates.md)
+
 `tdln` uses explicit CLI flags for media filtering and forum topic routing, literal Telegram HTML for captions, and a non-Turing-complete placeholder formatter (`TemplateRenderer`) for output filenames.
 
 - [Download and upload filters](#download-and-upload-filters)
