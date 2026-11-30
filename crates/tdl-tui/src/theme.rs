@@ -57,7 +57,15 @@ impl TuiTheme {
             base: Style::new(),
             accent: fg(Color::Cyan),
             muted: Style::new().add_modifier(Modifier::DIM),
-            title: Style::new().add_modifier(Modifier::BOLD),
+            // Reset and un-dim so a title on an edge shared with another panel keeps its
+            // own look instead of that panel's border style.
+            title: if color {
+                Style::new().fg(Color::Reset)
+            } else {
+                Style::new()
+            }
+            .add_modifier(Modifier::BOLD)
+            .remove_modifier(Modifier::DIM),
             active_tab: fg(Color::Cyan).add_modifier(Modifier::REVERSED | Modifier::BOLD),
             // Reset clears per-span colors so the reversed row reads as one bar.
             selection: if color {

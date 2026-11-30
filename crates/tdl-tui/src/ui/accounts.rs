@@ -16,8 +16,9 @@ pub fn render(frame: &mut Frame<'_>, app: &mut TuiApp, area: Rect, _compact_titl
 fn draw(frame: &mut Frame<'_>, app: &TuiApp, area: Rect) -> (Option<Rect>, usize) {
     let theme = &app.theme;
     let (list_area, settings_area) = if area.width >= 48 && area.height >= 12 {
-        let [list, settings] =
-            Layout::vertical([Constraint::Min(5), Constraint::Length(4)]).areas(area);
+        let [list, settings] = Layout::vertical([Constraint::Min(5), Constraint::Length(4)])
+            .spacing(kit::JOIN)
+            .areas(area);
         (list, Some(settings))
     } else {
         (area, None)

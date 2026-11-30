@@ -36,6 +36,7 @@ Effects draw only into blank cells and never paint backgrounds. They run on thei
 
 - The header lists the six views (led by a gradient TDL-NEXT wordmark from 112 columns), the combined transfer speed, and the active namespace. Narrow terminals keep only the current view's name, then drop the speed.
 - The footer shows the keys that act on the current view, with `? help` on the right. Confirmations replace the hints for about five seconds and errors stay until replaced; a kept `/` filter stays visible beside them.
+- Neighboring panels (a list and its Details, the two Chats panes, Throughput and Connections) share one rounded frame joined with `├ ┤ ┬ ┴`; the focused panel's whole outline takes the accent color.
 - Lists share one layout: a dim column header, a state glyph (spinner while running, `○` queued, `‖` paused, `◷` waiting on a rate limit, `✓` done, `✗` failed, `⊘` canceled), and reverse-video selection.
 
 ## Views

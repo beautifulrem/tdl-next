@@ -1,8 +1,10 @@
 //! Shared building blocks so every view speaks the same visual language.
 
 use ratatui::Frame;
-use ratatui::layout::{Alignment, Constraint, Layout, Rect};
-use ratatui::style::Style;
+use ratatui::buffer::Buffer;
+use ratatui::layout::{Alignment, Constraint, Layout, Rect, Spacing};
+use ratatui::style::{Modifier, Style};
+use ratatui::symbols::merge::MergeStrategy;
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, BorderType, Paragraph};
 use tdl_core::TransferState;
@@ -17,6 +19,7 @@ use crate::ui::visible_window;
 pub(crate) const GAP: usize = 2;
 
 /// Rounded panel whose border shows focus; the title is the name plus a dim count.
+/// Panels laid out with [`JOIN`] share one edge, joined with tees where they meet.
 pub(crate) fn panel<'a>(
     theme: &TuiTheme,
     title: &str,
@@ -37,18 +40,52 @@ pub(crate) fn panel<'a>(
     );
     Block::bordered()
         .border_type(BorderType::Rounded)
-        .border_style(if focused { theme.accent } else { theme.muted })
+        .merge_borders(MergeStrategy::Fuzzy)
+        .border_style(if focused { focus(theme) } else { theme.muted })
         .title(Line::from(vec![
             Span::styled(name, theme.title),
             Span::styled(count, theme.muted),
         ]))
 }
 
+/// Layout spacing for neighboring panels: they overlap by one cell so their borders merge.
+pub(crate) const JOIN: Spacing = Spacing::Overlap(1);
+
+/// Repaints the box-drawing cells on `area`'s edge with `style`, so a focused panel keeps
+/// its whole outline where a neighbor drawn after it shares an edge. Titles are untouched.
+pub(crate) fn outline(buf: &mut Buffer, area: Rect, theme: &TuiTheme) {
+    let style = focus(theme);
+    let area = area.intersection(buf.area);
+    for y in area.top()..area.bottom() {
+        for x in area.left()..area.right() {
+            let edge = y == area.top()
+                || y + 1 == area.bottom()
+                || x == area.left()
+                || x + 1 == area.right();
+            let cell = &mut buf[(x, y)];
+            let boxed = cell
+                .symbol()
+                .chars()
+                .next()
+                .is_some_and(|c| ('\u{2500}'..='\u{257F}').contains(&c));
+            if edge && boxed {
+                cell.set_style(style);
+            }
+        }
+    }
+}
+
+/// Focused border style; it clears the dim a neighbor's border leaves on a shared edge.
+fn focus(theme: &TuiTheme) -> Style {
+    theme.accent.remove_modifier(Modifier::DIM)
+}
+
 /// Splits off a bottom detail pane of `height` rows when there is room for both.
 pub(crate) fn split_detail(area: Rect, want: bool, height: u16) -> (Rect, Option<Rect>) {
     if want && area.width >= 60 && area.height >= 12 {
-        let [list, detail] =
-            Layout::vertical([Constraint::Min(5), Constraint::Length(height)]).areas(area);
+        let [list, detail] = Layout::vertical([Constraint::Min(5), Constraint::Length(height)])
+            .spacing(JOIN)
+            .areas(area);
         (list, Some(detail))
     } else {
         (area, None)
@@ -265,6 +302,31 @@ mod tests {
                 "{glyph:?} must not request emoji presentation"
             );
         }
+    }
+
+    #[test]
+    fn neighboring_panels_share_one_joined_edge() {
+        use ratatui::widgets::Widget;
+        let theme = TuiTheme::from_mode(TuiColorMode::Color);
+        let area = Rect::new(0, 0, 60, 12);
+        let mut buf = Buffer::empty(area);
+        let (list, detail) = split_detail(area, true, 5);
+        let detail = detail.expect("room for both");
+        panel(&theme, "List", None, true, list.width).render(list, &mut buf);
+        panel(&theme, "Details", None, false, detail.width).render(detail, &mut buf);
+        outline(&mut buf, list, &theme);
+        let y = detail.y;
+        assert_eq!(y + 1, list.bottom());
+        assert_eq!(buf[(0, y)].symbol(), "├");
+        assert_eq!(buf[(59, y)].symbol(), "┤");
+        assert_eq!(buf[(0, 0)].symbol(), "╭");
+        assert_eq!(buf[(10, y)].fg, ratatui::style::Color::Cyan);
+        assert!(!buf[(10, y)].modifier.contains(Modifier::DIM));
+        assert!(
+            buf[(2, y)].modifier.contains(Modifier::BOLD),
+            "the Details title stays"
+        );
+        assert_eq!(buf[(2, y)].symbol(), "D");
     }
 
     #[test]

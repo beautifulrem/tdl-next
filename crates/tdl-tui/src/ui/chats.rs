@@ -15,12 +15,14 @@ pub fn render(frame: &mut Frame<'_>, app: &mut TuiApp, area: Rect, _compact_titl
             ChatsPaneFocus::MediaList => (None, Some(area)),
         }
     } else if area.width >= 72 {
-        let [a, b] = Layout::horizontal([Constraint::Percentage(40), Constraint::Percentage(60)])
+        let [a, b] = Layout::horizontal([Constraint::Fill(2), Constraint::Fill(3)])
+            .spacing(kit::JOIN)
             .areas(area);
         (Some(a), Some(b))
     } else {
-        let [a, b] =
-            Layout::vertical([Constraint::Percentage(45), Constraint::Percentage(55)]).areas(area);
+        let [a, b] = Layout::vertical([Constraint::Fill(9), Constraint::Fill(11)])
+            .spacing(kit::JOIN)
+            .areas(area);
         (Some(a), Some(b))
     };
     if let Some(a) = chats_area {
@@ -32,6 +34,11 @@ pub fn render(frame: &mut Frame<'_>, app: &mut TuiApp, area: Rect, _compact_titl
         let (rows, offset) = draw_media(frame, app, b);
         app.hitboxes.secondary_list_area = rows;
         app.hitboxes.secondary_list_offset = offset;
+    }
+    if let (Some(a), Some(_)) = (chats_area, media_area)
+        && app.chats_focus == ChatsPaneFocus::ChatsList
+    {
+        kit::outline(frame.buffer_mut(), a, &app.theme);
     }
 }
 

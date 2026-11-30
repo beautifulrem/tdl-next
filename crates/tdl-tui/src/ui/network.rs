@@ -48,8 +48,9 @@ pub fn render(frame: &mut Frame<'_>, app: &mut TuiApp, area: Rect, _compact_titl
 fn draw(frame: &mut Frame<'_>, app: &TuiApp, area: Rect) -> (Option<Rect>, usize) {
     let theme = &app.theme;
     let body_area = if area.width >= 30 && area.height >= 12 {
-        let [spark, body] =
-            Layout::vertical([Constraint::Length(6), Constraint::Min(4)]).areas(area);
+        let [spark, body] = Layout::vertical([Constraint::Length(6), Constraint::Min(4)])
+            .spacing(kit::JOIN)
+            .areas(area);
         let now = app.throughput_history.back().copied().unwrap_or(0);
         let peak = app.throughput_history.iter().copied().max().unwrap_or(0);
         let block = kit::panel(theme, "Throughput", None, false, spark.width).title(

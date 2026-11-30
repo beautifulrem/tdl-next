@@ -130,6 +130,7 @@ fn draw(frame: &mut Frame<'_>, app: &TuiApp, area: Rect) -> (Option<Rect>, usize
     let block = kit::panel(theme, "Details", None, false, d_area.width);
     let d_inner = block.inner(d_area);
     frame.render_widget(block, d_area);
+    kit::outline(frame.buffer_mut(), list_area, theme);
     let dw = usize::from(d_inner.width);
     let last = item.error_summary.as_ref().map_or_else(
         || {
