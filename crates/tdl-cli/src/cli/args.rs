@@ -38,7 +38,7 @@ pub struct LoginArgs {
     pub passcode: Option<String>,
 
     /// Non-interactive tdata account index (0-based)
-    #[arg(long = "account-index", value_name = "INDEX")]
+    #[arg(long = "account-index", value_name = "INDEX", value_parser = super::parse_count::<u32>)]
     pub account_index: Option<u32>,
 
     /// Non-interactive tdata user ID
@@ -145,11 +145,11 @@ pub struct DownloadArgs {
     pub mime: Vec<String>,
 
     /// Minimum media size in bytes
-    #[arg(long = "min-size", value_name = "BYTES", allow_negative_numbers = true)]
+    #[arg(long = "min-size", value_name = "BYTES", allow_negative_numbers = true, value_parser = super::parse_count::<u64>)]
     pub min_size: Option<u64>,
 
     /// Maximum media size in bytes
-    #[arg(long = "max-size", value_name = "BYTES", allow_negative_numbers = true)]
+    #[arg(long = "max-size", value_name = "BYTES", allow_negative_numbers = true, value_parser = super::parse_count::<u64>)]
     pub max_size: Option<u64>,
 
     /// Rewrite file extension based on detected content MIME type
@@ -203,7 +203,8 @@ pub struct DownloadArgs {
         long = "port",
         default_value_t = 8080,
         value_name = "PORT",
-        allow_negative_numbers = true
+        allow_negative_numbers = true,
+        value_parser = super::parse_count::<u16>
     )]
     pub port: u16,
 }

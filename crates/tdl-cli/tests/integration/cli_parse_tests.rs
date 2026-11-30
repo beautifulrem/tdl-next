@@ -36,6 +36,39 @@ fn negative_numeric_values_parse_through_to_validators() {
         msg.contains("--threads") && msg.contains("-5") && !msg.contains("unexpected argument"),
         "error must name the flag and value, got: {msg}"
     );
+    assert!(
+        msg.contains("expected a non-negative integer"),
+        "error must use the clear count wording, got: {msg}"
+    );
+
+    // Same clear wording across the other unsigned count flags.
+    for args in [
+        vec!["tdln", "dl", "-u", "https://t.me/c/1/1", "--limit", "-2"],
+        vec!["tdln", "dl", "-u", "https://t.me/c/1/1", "--pool", "-3"],
+        vec![
+            "tdln",
+            "dl",
+            "-u",
+            "https://t.me/c/1/1",
+            "--max-size",
+            "-100",
+        ],
+        vec![
+            "tdln",
+            "dl",
+            "-u",
+            "https://t.me/c/1/1",
+            "--min-size",
+            "abc",
+        ],
+    ] {
+        let err = parse_cli_from(args.clone()).expect_err("must reject");
+        let msg = err.to_string();
+        assert!(
+            msg.contains("expected a non-negative integer") && !msg.contains("unexpected argument"),
+            "args {args:?} produced: {msg}"
+        );
+    }
 
     let cli = parse_cli_from(["tdln", "dl", "-u", "https://t.me/c/1/1", "--delay", "-5"])
         .expect("delay parses as string");

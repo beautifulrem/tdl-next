@@ -25,6 +25,15 @@ pub struct Cli {
     pub command: Commands,
 }
 
+/// Parses unsigned integer flags with a clear error message for negatives/garbage.
+fn parse_count<T>(s: &str) -> Result<T, String>
+where
+    T: std::str::FromStr,
+{
+    s.parse::<T>()
+        .map_err(|_| format!("expected a non-negative integer, got '{s}'"))
+}
+
 #[derive(Debug, Clone, Default, Args)]
 #[command(next_help_heading = "Global Options")]
 pub struct GlobalArgs {
@@ -85,7 +94,8 @@ pub struct GlobalArgs {
         global = true,
         env = "TDLN_THREADS",
         value_name = "N",
-        allow_negative_numbers = true
+        allow_negative_numbers = true,
+        value_parser = parse_count::<usize>
     )]
     pub threads: Option<usize>,
 
@@ -96,7 +106,8 @@ pub struct GlobalArgs {
         global = true,
         env = "TDLN_LIMIT",
         value_name = "N",
-        allow_negative_numbers = true
+        allow_negative_numbers = true,
+        value_parser = parse_count::<usize>
     )]
     pub limit: Option<usize>,
 
@@ -106,7 +117,8 @@ pub struct GlobalArgs {
         global = true,
         env = "TDLN_POOL",
         value_name = "N",
-        allow_negative_numbers = true
+        allow_negative_numbers = true,
+        value_parser = parse_count::<usize>
     )]
     pub pool: Option<usize>,
 
