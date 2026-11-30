@@ -11,6 +11,7 @@ use crate::exit_code::{CliError, CliExit};
 use crate::output::{
     OutputConfig, write_stdout_json_pretty, write_stdout_jsonl_item, write_stdout_line,
 };
+use crate::style::{Outcome, Paint, count, nonzero};
 
 #[derive(Debug, Serialize)]
 struct UpItemJson {
@@ -84,11 +85,17 @@ pub async fn run(
         }
         write_stdout_jsonl_item(&json_summary)?;
     } else {
-        write_stdout_line(&format!(
-            "Uploaded {} file(s) (skipped_idempotent={}, removed={})",
-            json_summary.uploaded.len(),
-            json_summary.skipped_idempotent,
-            json_summary.removed_files.len()
+        write_stdout_line(&Paint::stdout(&output).receipt(
+            Outcome::Ok,
+            &format!("Uploaded {}", count(json_summary.uploaded.len(), "file")),
+            &[
+                nonzero(json_summary.skipped_idempotent, |n| {
+                    format!("{n} already uploaded")
+                }),
+                nonzero(json_summary.removed_files.len(), |n| {
+                    format!("{} removed locally", count(n, "file"))
+                }),
+            ],
         ))?;
     }
 

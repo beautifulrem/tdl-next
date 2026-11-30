@@ -4,7 +4,7 @@ use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::AtomicI32;
 
-use tdl_core::{AppConfig, Namespace};
+use tdl_core::{AppConfig, Namespace, format_binary_bytes};
 use tdl_engine::{BackupOptions, CancelToken, RecoverOptions};
 use tdl_storage::has_encrypted_backup_magic;
 use zeroize::Zeroizing;
@@ -19,6 +19,7 @@ use crate::output::{
     OutputConfig, write_stdout_json_pretty, write_stdout_jsonl_item, write_stdout_line,
 };
 use crate::prompt::prompt_password_cancellable;
+use crate::style::{Outcome, Paint, count};
 
 pub async fn run_backup(
     args: BackupArgs,
@@ -72,13 +73,22 @@ pub async fn run_backup(
         } else if output.jsonl {
             write_stdout_jsonl_item(&summary)?;
         } else {
-            write_stdout_line(&format!(
-                "Backup written to '{}' ({} namespaces, {} bytes, encrypted={})",
-                summary.output_path.display(),
-                summary.namespaces_exported,
-                summary.bytes_written,
-                summary.encrypted
-            ))?;
+            write_stdout_line(
+                &Paint::stdout(&output).receipt(
+                    Outcome::Ok,
+                    &format!("Backup written to '{}'", summary.output_path.display()),
+                    &[
+                        count(summary.namespaces_exported, "namespace"),
+                        format_binary_bytes(summary.bytes_written),
+                        if summary.encrypted {
+                            "encrypted"
+                        } else {
+                            "not encrypted"
+                        }
+                        .into(),
+                    ],
+                ),
+            )?;
         }
         Ok(CliExit::Ok)
     }
@@ -158,10 +168,10 @@ pub async fn run_recover(
                 .iter()
                 .map(Namespace::as_str)
                 .collect();
-            write_stdout_line(&format!(
-                "Recovered {} namespace(s): {}",
-                joined.len(),
-                joined.join(", ")
+            write_stdout_line(&Paint::stdout(&output).receipt(
+                Outcome::Ok,
+                &format!("Recovered {}", count(joined.len(), "namespace")),
+                &[joined.join(", ")],
             ))?;
         }
         Ok(CliExit::Ok)

@@ -29,6 +29,7 @@ use crate::prompt::{
     QrTerminalRenderer, prompt_confirm_cancellable, prompt_line_cancellable,
     prompt_password_cancellable, select_tdata_account_cancellable,
 };
+use crate::style::{Outcome, Paint};
 
 #[derive(Debug, Serialize)]
 struct LoginJsonSummary {
@@ -169,12 +170,18 @@ async fn run_login_desktop(
     } else if output.jsonl {
         write_stdout_jsonl_item(&login_summary)?;
     } else {
-        write_stdout_line(&format!(
-            "Logged in namespace '{}' (user_id={}, home_dc={}, desktop_logged_out={})",
-            outcome.session.namespace,
-            outcome.session.user_id,
-            outcome.session.home_dc,
-            outcome.desktop_logged_out
+        write_stdout_line(&Paint::stdout(&output).receipt(
+            Outcome::Ok,
+            &format!("Logged in to namespace '{}'", outcome.session.namespace),
+            &[
+                format!("user {}", outcome.session.user_id),
+                format!("home DC {}", outcome.session.home_dc),
+                if outcome.desktop_logged_out {
+                    "Telegram Desktop signed out".into()
+                } else {
+                    String::new()
+                },
+            ],
         ))?;
     }
     Ok(CliExit::Ok)
@@ -230,11 +237,20 @@ fn emit_login_summary(
     } else if output.jsonl {
         write_stdout_jsonl_item(&login_summary)?;
     } else {
-        let uname = info.username.as_deref().unwrap_or("-");
-        write_stdout_line(&format!(
-            "Logged in namespace '{}' (user_id={}, username={}, home_dc={})",
-            info.namespace, info.user_id, uname, info.home_dc
-        ))?;
+        write_stdout_line(
+            &Paint::stdout(&output).receipt(
+                Outcome::Ok,
+                &format!("Logged in to namespace '{}'", info.namespace),
+                &[
+                    format!("user {}", info.user_id),
+                    info.username
+                        .as_deref()
+                        .map(|u| format!("@{u}"))
+                        .unwrap_or_default(),
+                    format!("home DC {}", info.home_dc),
+                ],
+            ),
+        )?;
     }
     Ok(CliExit::Ok)
 }
@@ -393,9 +409,21 @@ pub async fn run_logout(
     } else if output.jsonl {
         write_stdout_jsonl_item(&summary)?;
     } else {
-        write_stdout_line(&format!(
-            "Logged out namespace '{}' (remote={}, local_purged={})",
-            summary.namespace, summary.remote_logged_out, summary.local_purged
+        write_stdout_line(&Paint::stdout(&output).receipt(
+            Outcome::Ok,
+            &format!("Logged out of namespace '{}'", summary.namespace),
+            &[
+                if summary.remote_logged_out {
+                    "Telegram session ended".into()
+                } else {
+                    "local only".into()
+                },
+                if summary.local_purged {
+                    "local data removed".into()
+                } else {
+                    String::new()
+                },
+            ],
         ))?;
     }
     Ok(CliExit::Ok)

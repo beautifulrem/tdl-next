@@ -147,6 +147,67 @@ impl Paint {
     }
 }
 
+/// How a command ended, shown as the glyph in front of its receipt.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Outcome {
+    Ok,
+    Partial,
+}
+
+impl Paint {
+    /// One result line: a status glyph on color terminals, a bold headline, and dim
+    /// details joined with ` · `; empty details are dropped. Plain:
+    /// `Downloaded 4 files · 2 already downloaded`.
+    pub fn receipt(&self, outcome: Outcome, headline: &str, details: &[String]) -> String {
+        let mut out = String::new();
+        if self.color {
+            let (glyph, ink) = match outcome {
+                Outcome::Ok => ("✓", Ink::Ok),
+                Outcome::Partial => ("!", Ink::Warn),
+            };
+            out.push_str(&self.ink(glyph, ink));
+            out.push(' ');
+        }
+        out.push_str(&self.ink(headline, Ink::Bold));
+        for detail in details.iter().filter(|d| !d.is_empty()) {
+            out.push_str(&self.ink(&format!(" · {detail}"), Ink::Dim));
+        }
+        out
+    }
+
+    /// `Key: value` lines as an aligned block with dim keys; other lines pass through.
+    pub fn fields(&self, text: &str) -> String {
+        if !self.color {
+            return text.to_string();
+        }
+        let key_width = text
+            .lines()
+            .filter_map(|l| l.split_once(": ").map(|(k, _)| k.chars().count()))
+            .max()
+            .unwrap_or(0);
+        text.lines()
+            .map(|line| match line.split_once(": ") {
+                Some((key, value)) => {
+                    let pad = " ".repeat(key_width - key.chars().count());
+                    format!("{pad}{}  {value}", self.ink(key, Ink::Dim))
+                }
+                None => line.to_string(),
+            })
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+}
+
+/// `n noun`, adding `s` unless `n` is one.
+pub fn count(n: usize, noun: &str) -> String {
+    format!("{n} {noun}{}", if n == 1 { "" } else { "s" })
+}
+
+/// `text` when `n` is non-zero, for optional receipt details.
+pub fn nonzero(n: usize, text: impl FnOnce(usize) -> String) -> String {
+    if n == 0 { String::new() } else { text(n) }
+}
+
 /// Whether the console understands ANSI escapes; always true outside Windows.
 pub fn vt_supported() -> bool {
     #[cfg(windows)]
@@ -169,6 +230,18 @@ mod tests {
         assert_eq!(p.ink("error:", Ink::Err), "error:");
         assert_eq!(p.word("TDL-NEXT"), "TDL-NEXT");
         assert_eq!(p.bar(0.5, 4), "━━──");
+    }
+
+    #[test]
+    fn receipts_read_plainly_without_color() {
+        let p = Paint::PLAIN;
+        let line = p.receipt(
+            Outcome::Ok,
+            &format!("Downloaded {}", count(1, "file")),
+            &[nonzero(0, |n| format!("{n} skipped")), "2.0 MiB".into()],
+        );
+        assert_eq!(line, "Downloaded 1 file · 2.0 MiB");
+        assert_eq!(p.fields("Status: OK"), "Status: OK");
     }
 
     #[test]

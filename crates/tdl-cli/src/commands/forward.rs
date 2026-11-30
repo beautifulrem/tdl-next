@@ -11,6 +11,7 @@ use crate::exit_code::{CliError, CliExit};
 use crate::output::{
     OutputConfig, write_stdout_json_pretty, write_stdout_jsonl_item, write_stdout_line,
 };
+use crate::style::{Ink, Outcome, Paint, count, nonzero};
 
 #[derive(Debug, Serialize)]
 struct ForwardDryRunItemJson {
@@ -102,6 +103,7 @@ pub async fn run(
     } else if output.jsonl {
         write_stdout_jsonl_item(&json_summary)?;
     } else {
+        let paint = Paint::stdout(&output);
         for item in &json_summary.dry_run_items {
             let ids = item
                 .message_ids
@@ -114,22 +116,33 @@ pub async fn run(
                 .map(|t| format!(", thread={t}"))
                 .unwrap_or_default();
             write_stdout_line(&format!(
-                "dry-run: from={} msgs=[{}] -> {} (peer={}{}, mode={}, silent={})",
+                "{} from={} msgs=[{}] -> {} {}",
+                paint.ink("dry-run:", Ink::Dim),
                 item.from_peer_id,
                 ids,
-                item.to_peer_label,
-                item.to_peer_id,
-                thread_part,
-                item.mode,
-                item.silent
+                paint.ink(&item.to_peer_label, Ink::Key),
+                paint.ink(
+                    &format!(
+                        "(peer={}{}, mode={}, silent={})",
+                        item.to_peer_id, thread_part, item.mode, item.silent
+                    ),
+                    Ink::Dim
+                )
             ))?;
         }
-        write_stdout_line(&format!(
-            "Forward complete (forwarded={}, cloned={}, dry_run={}, skipped_deleted={})",
-            json_summary.forwarded_count,
-            json_summary.cloned_count,
-            json_summary.dry_run_count,
-            json_summary.skipped_deleted
+        let sent = json_summary.forwarded_count + json_summary.cloned_count;
+        write_stdout_line(&paint.receipt(
+            Outcome::Ok,
+            &format!("Forwarded {}", count(sent, "message")),
+            &[
+                nonzero(json_summary.cloned_count, |n| format!("{n} cloned")),
+                nonzero(json_summary.dry_run_count, |n| {
+                    format!("{n} planned in dry run")
+                }),
+                nonzero(json_summary.skipped_deleted, |n| {
+                    format!("{n} deleted in Telegram")
+                }),
+            ],
         ))?;
     }
 

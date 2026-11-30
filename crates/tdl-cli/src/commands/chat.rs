@@ -16,6 +16,7 @@ use crate::output::{
     OutputConfig, write_stdout_json_pretty, write_stdout_jsonl_item, write_stdout_line,
     write_stdout_str,
 };
+use crate::style::{Ink, Outcome, Paint, count};
 
 #[derive(Debug, Serialize)]
 struct ChatExportJsonSummary {
@@ -66,7 +67,17 @@ pub async fn run(
             };
 
             let rendered = match fmt {
-                TableOutputFormat::Table => format_chats_table(&chats),
+                TableOutputFormat::Table => {
+                    // Dim the header row on a color terminal; pipes keep the plain table.
+                    let table = format_chats_table(&chats);
+                    let paint = Paint::stdout(&output);
+                    match table.split_once('\n') {
+                        Some((head, rest)) if paint.color => {
+                            format!("{}\n{rest}", paint.ink(head, Ink::Dim))
+                        }
+                        _ => table,
+                    }
+                }
                 TableOutputFormat::Json => format_chats_json(&chats)?,
                 TableOutputFormat::Jsonl => format_chats_jsonl(&chats)?,
             };
@@ -121,11 +132,14 @@ pub async fn run(
             } else if output.jsonl {
                 write_stdout_jsonl_item(&export_summary)?;
             } else {
-                write_stdout_line(&format!(
-                    "Exported {} message(s) from chat {} to '{}'",
-                    summary.exported_count,
-                    summary.chat_id,
-                    summary.output_path.display()
+                write_stdout_line(&Paint::stdout(&output).receipt(
+                    Outcome::Ok,
+                    &format!(
+                        "Exported {} from chat {}",
+                        count(summary.exported_count, "message"),
+                        summary.chat_id
+                    ),
+                    &[summary.output_path.display().to_string()],
                 ))?;
             }
             Ok(CliExit::Ok)

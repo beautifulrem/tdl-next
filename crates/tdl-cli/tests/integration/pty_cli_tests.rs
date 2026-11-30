@@ -387,11 +387,11 @@ async fn dl_partial_failure_json_jsonl_text_and_total_failure_exit_codes() {
     let stdout_text = String::from_utf8_lossy(&res_text.stdout);
     let stderr_text = String::from_utf8_lossy(&res_text.stderr);
     assert!(
-        stdout_text.contains("Downloaded 1 file(s)") && stdout_text.contains("failed=1"),
+        stdout_text.contains("Downloaded 1 file") && stdout_text.contains("1 failed"),
         "unexpected stdout: {stdout_text}"
     );
     assert!(
-        stderr_text.contains("1 download(s) failed") && stderr_text.contains("2001/2"),
+        stderr_text.contains("1 download failed") && stderr_text.contains("2001/2"),
         "unexpected stderr: {stderr_text}"
     );
 

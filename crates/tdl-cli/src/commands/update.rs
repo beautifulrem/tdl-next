@@ -12,6 +12,7 @@ use crate::output::{
     OutputConfig, write_stdout_json_pretty, write_stdout_jsonl_item, write_stdout_line,
 };
 use crate::prompt::prompt_confirm_cancellable;
+use crate::style::{Outcome, Paint};
 
 pub async fn run(
     args: UpdateArgs,
@@ -40,12 +41,27 @@ pub async fn run(
             } else if output.jsonl {
                 write_stdout_jsonl_item(&check)?;
             } else {
-                write_stdout_line(&format!(
-                    "Current: {} | Latest: {} | Update available: {} | Asset: {}",
-                    check.current_version,
-                    check.latest_version,
-                    check.update_available,
-                    check.asset_name
+                let paint = Paint::stdout(&output);
+                let headline = if check.update_available {
+                    format!(
+                        "Update available: {} -> {}",
+                        check.current_version, check.latest_version
+                    )
+                } else {
+                    format!("Up to date at {}", check.current_version)
+                };
+                let outcome = if check.update_available {
+                    Outcome::Partial
+                } else {
+                    Outcome::Ok
+                };
+                write_stdout_line(&paint.receipt(
+                    outcome,
+                    &headline,
+                    &[
+                        format!("latest {}", check.latest_version),
+                        check.asset_name.clone(),
+                    ],
                 ))?;
             }
             Ok(CliExit::Ok)
@@ -65,9 +81,10 @@ pub async fn run(
                     } else if output.jsonl {
                         write_stdout_jsonl_item(&check)?;
                     } else {
-                        write_stdout_line(&format!(
-                            "Already up to date (current={}, latest={})",
-                            check.current_version, check.latest_version
+                        write_stdout_line(&Paint::stdout(&output).receipt(
+                            Outcome::Ok,
+                            &format!("Already up to date at {}", check.current_version),
+                            &[format!("latest {}", check.latest_version)],
                         ))?;
                     }
                     false
@@ -100,11 +117,14 @@ pub async fn run(
                 } else if output.jsonl {
                     write_stdout_jsonl_item(&apply)?;
                 } else if apply.updated {
-                    write_stdout_line(&format!(
-                        "Updated {} to {} (sha256={})",
-                        apply.binary_path.display(),
-                        apply.check.latest_version,
-                        apply.sha256_hex
+                    write_stdout_line(&Paint::stdout(&output).receipt(
+                        Outcome::Ok,
+                        &format!(
+                            "Updated {} to {}",
+                            apply.binary_path.display(),
+                            apply.check.latest_version
+                        ),
+                        &[format!("sha256 {}", apply.sha256_hex)],
                     ))?;
                 } else {
                     write_stdout_line(&format!(

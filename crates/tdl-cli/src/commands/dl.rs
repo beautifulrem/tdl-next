@@ -7,7 +7,7 @@ use std::sync::atomic::AtomicI32;
 use std::time::Duration;
 
 use serde::Serialize;
-use tdl_core::AppConfig;
+use tdl_core::{AppConfig, format_binary_bytes};
 #[cfg(feature = "serve")]
 use tdl_engine::{CancelToken, EngineError};
 use tdl_engine::{DownloadOptions, DownloadSummary};
@@ -24,6 +24,7 @@ use crate::exit_code::{CliError, CliExit};
 use crate::output::OutputConfig;
 #[cfg(feature = "serve")]
 use crate::output::write_stdout_line;
+use crate::style::{Ink, Outcome, Paint, count, nonzero};
 
 #[derive(Debug, Serialize)]
 struct DlItemJson {
@@ -175,27 +176,57 @@ fn render_dl_summary_to<W1: Write, W2: Write>(
             .map_err(|e| CliError::General(format!("failed to serialize JSONL output: {e}")))?;
         write_out_line(stdout, &line)?;
     } else {
-        let failed_count = match json_summary.failed.len() {
-            0 => String::new(),
-            n => format!(", failed={n}"),
+        let paint = Paint::stdout(&output);
+        let failed = json_summary.failed.len();
+        let outcome = if failed == 0 {
+            Outcome::Ok
+        } else {
+            Outcome::Partial
         };
         write_out_line(
             stdout,
-            &format!(
-                "Downloaded {} file(s) (skipped_existing={}, skipped_filtered={}, skipped_deleted={}{failed_count})",
-                json_summary.completed.len(),
-                json_summary.skipped_existing,
-                json_summary.skipped_filtered,
-                json_summary.skipped_deleted,
+            &paint.receipt(
+                outcome,
+                &format!("Downloaded {}", count(json_summary.completed.len(), "file")),
+                &[
+                    nonzero(json_summary.completed.len(), |_| {
+                        format_binary_bytes(
+                            json_summary.completed.iter().map(|c| c.total_bytes).sum(),
+                        )
+                    }),
+                    nonzero(json_summary.skipped_existing, |n| {
+                        format!("{n} already downloaded")
+                    }),
+                    nonzero(json_summary.skipped_filtered, |n| {
+                        format!("{n} filtered out")
+                    }),
+                    nonzero(json_summary.skipped_deleted, |n| {
+                        format!("{n} deleted in Telegram")
+                    }),
+                    nonzero(failed, |n| format!("{n} failed")),
+                ],
             ),
         )?;
-        if !json_summary.failed.is_empty() {
+        if failed > 0 {
+            let paint = Paint::stderr(&output);
             write_err_line(
                 stderr,
-                &format!("error: {} download(s) failed:", json_summary.failed.len()),
+                &format!(
+                    "{} {} failed:",
+                    paint.ink("error:", Ink::Err),
+                    count(failed, "download")
+                ),
             )?;
-            for failed in &json_summary.failed {
-                write_err_line(stderr, &format!("  - {}: {}", failed.source, failed.error))?;
+            for item in &json_summary.failed {
+                write_err_line(
+                    stderr,
+                    &format!(
+                        "  {} {}  {}",
+                        paint.ink(if paint.color { "✗" } else { "-" }, Ink::Err),
+                        item.source,
+                        paint.ink(&item.error, Ink::Dim)
+                    ),
+                )?;
             }
         }
     }
@@ -400,9 +431,9 @@ mod tests {
         assert_eq!(exit, CliExit::General);
         let out_str = String::from_utf8(stdout).expect("utf8");
         let err_str = String::from_utf8(stderr).expect("utf8");
-        assert!(out_str.contains("Downloaded 1 file(s)"));
-        assert!(out_str.contains("failed=1"));
-        assert!(err_str.contains("1 download(s) failed"));
+        assert!(out_str.contains("Downloaded 1 file"));
+        assert!(out_str.contains("1 failed"));
+        assert!(err_str.contains("error: 1 download failed"));
         assert!(err_str.contains("2001/20"));
         assert!(err_str.contains("LOCATION_INVALID"));
     }
@@ -431,9 +462,6 @@ mod tests {
         assert_eq!(exit, CliExit::Ok);
         assert!(stderr.is_empty());
         let out_str = String::from_utf8(stdout).expect("utf8");
-        assert_eq!(
-            out_str.trim(),
-            "Downloaded 1 file(s) (skipped_existing=0, skipped_filtered=0, skipped_deleted=0)"
-        );
+        assert_eq!(out_str.trim(), "Downloaded 1 file · 1.00 KB");
     }
 }

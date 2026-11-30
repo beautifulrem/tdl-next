@@ -16,6 +16,7 @@ use crate::exit_code::{CliError, CliExit};
 use crate::output::{
     OutputConfig, write_stdout_json_pretty, write_stdout_jsonl_item, write_stdout_line,
 };
+use crate::style::{Ink, Paint};
 
 #[derive(Debug, Serialize)]
 struct EndpointProbe {
@@ -146,7 +147,7 @@ pub async fn run(
     let mut text = format_doctor_table(&report);
     if let Some(ref ep) = probe_summary.mtproto_endpoint {
         text.push_str(&format!(
-            "\nMTProto Endpoint ({}): reachable={}{}",
+            "\nReach MTProto: {} reachable={}{}",
             ep.target,
             ep.reachable,
             ep.error
@@ -157,7 +158,7 @@ pub async fn run(
     }
     if let Some(ref pp) = probe_summary.proxy_endpoint {
         text.push_str(&format!(
-            "\nProxy Endpoint ({}): reachable={}{}",
+            "\nReach proxy: {} reachable={}{}",
             pp.target,
             pp.reachable,
             pp.error
@@ -166,6 +167,26 @@ pub async fn run(
                 .unwrap_or_default()
         ));
     }
-    write_stdout_line(&text)?;
+    let paint = Paint::stdout(&output);
+    if paint.color {
+        let status = if report.healthy {
+            paint.ink("✓ healthy", Ink::Ok)
+        } else {
+            paint.ink("! needs attention", Ink::Warn)
+        };
+        text = text
+            .replacen(
+                &format!("TDL Next Doctor v{}", report.version),
+                &format!(
+                    "{} doctor {}",
+                    paint.word("TDL-NEXT"),
+                    paint.ink(&format!("v{}", report.version), Ink::Dim)
+                ),
+                1,
+            )
+            .replacen("Status: OK", &format!("Status: {status}"), 1)
+            .replacen("Status: WARN", &format!("Status: {status}"), 1);
+    }
+    write_stdout_line(&paint.fields(&text))?;
     Ok(CliExit::Ok)
 }
