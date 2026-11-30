@@ -38,6 +38,8 @@ pub struct TuiTheme {
     pub gradient: Gradient,
     /// Whether the terminal advertises 24-bit color; kept across color toggles.
     truecolor: bool,
+    /// Whether the terminal background is light, so faded borders blend toward white.
+    light: bool,
 }
 
 impl TuiTheme {
@@ -85,6 +87,26 @@ impl TuiTheme {
                 Gradient::Off
             },
             truecolor: false,
+            light: false,
+        }
+    }
+
+    /// Records a light terminal background, as `COLORFGBG` reports it (`fg;bg` with the
+    /// background as an ANSI index, `7` or `15` for white). Dark is assumed otherwise.
+    #[must_use]
+    pub fn with_background(mut self, colorfgbg: Option<&str>) -> Self {
+        self.light = colorfgbg
+            .and_then(|v| v.rsplit(';').next())
+            .is_some_and(|bg| matches!(bg.trim(), "7" | "15"));
+        self
+    }
+
+    /// The color a faded border blends toward: the terminal's black or white.
+    pub fn backdrop(&self) -> (u8, u8, u8) {
+        if self.light {
+            (255, 255, 255)
+        } else {
+            (0, 0, 0)
         }
     }
 
@@ -144,6 +166,9 @@ impl TuiTheme {
 
     /// Switches between color and mono.
     pub fn toggled(&self) -> Self {
-        Self::from_mode(self.color_mode.toggle()).with_truecolor(self.truecolor)
+        Self {
+            light: self.light,
+            ..Self::from_mode(self.color_mode.toggle()).with_truecolor(self.truecolor)
+        }
     }
 }

@@ -5,8 +5,8 @@ use std::time::Duration;
 
 use ratatui::buffer::Buffer;
 use ratatui::layout::Rect;
-use ratatui::style::{Modifier, Style};
-use tdl_core::brand::{Banner, Ink};
+use ratatui::style::{Color, Modifier, Style};
+use tdl_core::brand::{self, Banner, Ink};
 
 use crate::theme::TuiTheme;
 
@@ -171,21 +171,124 @@ impl Fx {
 
 /// Rim light: on truecolor terminals every accent cell (focused borders, keys, the active
 /// tab, bars) takes the brand gradient by column, so the whole frame shares one light.
+/// Dimmed borders fade with their distance along the frame from a lit one, so an
+/// unfocused panel brightens into the joint it shares with the focused panel.
 pub fn rim_light(buf: &mut Buffer, theme: &TuiTheme) {
     if theme.gradient != crate::theme::Gradient::Rgb {
         return;
     }
+    let glow = border_glow(buf);
+    let back = theme.backdrop();
     let area = buf.area;
     let span = f32::from(area.width.max(2) - 1);
     for y in area.top()..area.bottom() {
         for x in area.left()..area.right() {
+            let i = buf.index_of(x, y);
             let cell = &mut buf[(x, y)];
-            if cell.fg == ratatui::style::Color::Cyan {
-                let style = cell.style().patch(theme.ink(f32::from(x - area.x) / span));
-                cell.set_style(style);
+            if cell.fg != Color::Cyan {
+                continue;
+            }
+            let t = f32::from(x - area.x) / span;
+            let style = match glow[i] {
+                Some(k) => {
+                    let (r, g, b) = brand::gradient(t);
+                    let mix =
+                        |a: u8, b: u8| (f32::from(a) + (f32::from(b) - f32::from(a)) * k) as u8;
+                    cell.style()
+                        .fg(Color::Rgb(mix(back.0, r), mix(back.1, g), mix(back.2, b)))
+                        .remove_modifier(Modifier::DIM)
+                }
+                None => cell.style().patch(theme.ink(t)),
+            };
+            cell.set_style(style);
+        }
+    }
+}
+
+/// Which ways a panel-frame glyph connects: up, right, down, left. Heavy lines belong to
+/// progress bars and are left out.
+fn arms(cell: &ratatui::buffer::Cell) -> Option<[bool; 4]> {
+    if cell.fg != Color::Cyan {
+        return None;
+    }
+    Some(match cell.symbol() {
+        "─" => [false, true, false, true],
+        "│" => [true, false, true, false],
+        "╭" => [false, true, true, false],
+        "╮" => [false, false, true, true],
+        "╰" => [true, true, false, false],
+        "╯" => [true, false, false, true],
+        "├" => [true, true, true, false],
+        "┤" => [true, false, true, true],
+        "┬" => [false, true, true, true],
+        "┴" => [true, true, false, true],
+        "┼" => [true; 4],
+        _ => return None,
+    })
+}
+
+/// Brightness in `0..=1` for each dimmed frame cell, from its path length along the frame
+/// to the nearest lit one (a column costs 1, a row 2, titles on an edge are stepped over).
+/// Cells that are not dimmed frame glyphs get `None`.
+fn border_glow(buf: &Buffer) -> Vec<Option<f32>> {
+    const REACH: f32 = 40.0;
+    const FLOOR: f32 = 0.18;
+    let area = buf.area;
+    let arms: Vec<Option<[bool; 4]>> = buf.content.iter().map(arms).collect();
+    let mut dist = vec![u32::MAX; arms.len()];
+    let mut queue = std::collections::BinaryHeap::new();
+    for (i, cell) in buf.content.iter().enumerate() {
+        if arms[i].is_some() && !cell.modifier.contains(Modifier::DIM) {
+            dist[i] = 0;
+            queue.push(std::cmp::Reverse((0, i)));
+        }
+    }
+    while let Some(std::cmp::Reverse((d, i))) = queue.pop() {
+        if d > dist[i] {
+            continue;
+        }
+        let Some([up, right, down, left]) = arms[i] else {
+            continue;
+        };
+        let (x, y) = buf.pos_of(i);
+        let mut step = |j: usize, cost: u32, arm: usize| {
+            if arms[j].is_some_and(|a| a[arm]) && d + cost < dist[j] {
+                dist[j] = d + cost;
+                queue.push(std::cmp::Reverse((d + cost, j)));
+            }
+        };
+        if up && y > area.top() {
+            step(buf.index_of(x, y - 1), 2, 2);
+        }
+        if down && y + 1 < area.bottom() {
+            step(buf.index_of(x, y + 1), 2, 0);
+        }
+        // Along an edge, skip over a title to the frame glyph on its far side.
+        for (go, dir, arm) in [(right, 1i32, 3), (left, -1, 1)] {
+            if !go {
+                continue;
+            }
+            let mut nx = i32::from(x) + dir;
+            while (i32::from(area.left())..i32::from(area.right())).contains(&nx) {
+                let j = buf.index_of(nx as u16, y);
+                if arms[j].is_some() {
+                    step(j, nx.abs_diff(i32::from(x)), arm);
+                    break;
+                }
+                nx += dir;
             }
         }
     }
+    buf.content
+        .iter()
+        .enumerate()
+        .map(|(i, cell)| {
+            (arms[i].is_some() && cell.modifier.contains(Modifier::DIM)).then(|| {
+                let near = (1.0 - dist[i] as f32 / REACH).clamp(0.0, 1.0);
+                FLOOR + (1.0 - FLOOR) * near * near * (3.0 - 2.0 * near)
+            })
+        })
+        .collect()
 }
 
 /// A space with nothing drawn in it; a reversed space belongs to a selection bar.
@@ -549,6 +652,36 @@ mod tests {
 
     use super::*;
     use crate::config::TuiColorMode;
+
+    #[test]
+    fn dim_borders_brighten_toward_the_lit_panel() {
+        use ratatui::symbols::merge::MergeStrategy;
+        use ratatui::widgets::{Block, BorderType, Widget};
+        let theme = TuiTheme::from_mode(TuiColorMode::Color).with_truecolor(true);
+        let area = Rect::new(0, 0, 80, 6);
+        let mut buf = Buffer::empty(area);
+        let block = |style: Style| {
+            Block::bordered()
+                .border_type(BorderType::Rounded)
+                .merge_borders(MergeStrategy::Fuzzy)
+                .border_style(style)
+        };
+        block(theme.accent.add_modifier(Modifier::DIM)).render(Rect::new(0, 0, 41, 6), &mut buf);
+        block(theme.accent).render(Rect::new(40, 0, 40, 6), &mut buf);
+        let glow = border_glow(&buf);
+        let k = |x: u16| glow[buf.index_of(x, 5)].expect("dim frame cell");
+        assert!(k(39) > 0.9, "bright at the joint: {}", k(39));
+        assert!(k(39) > k(20) && k(20) > k(1), "fades with distance");
+        assert!(
+            glow[buf.index_of(60, 5)].is_none(),
+            "the lit panel keeps its own light"
+        );
+        rim_light(&mut buf, &theme);
+        assert!(
+            !buf[(1, 5)].modifier.contains(Modifier::DIM),
+            "the fade replaces dim"
+        );
+    }
 
     #[test]
     fn fireworks_leave_the_selection_bar_alone() {

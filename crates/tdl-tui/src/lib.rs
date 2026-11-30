@@ -83,9 +83,11 @@ async fn run_tui_inner(
     #[cfg(unix)]
     let sighup = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::hangup())?;
 
-    let theme = TuiTheme::from_mode(config.color_mode).with_truecolor(tdl_core::brand::truecolor(
-        std::env::var("COLORTERM").ok().as_deref(),
-    ));
+    let theme = TuiTheme::from_mode(config.color_mode)
+        .with_truecolor(tdl_core::brand::truecolor(
+            std::env::var("COLORTERM").ok().as_deref(),
+        ))
+        .with_background(std::env::var("COLORFGBG").ok().as_deref());
     let mut guard = TerminalGuard::enter(config.mouse_enabled)?;
     let mut app = TuiApp::new(config.clone(), theme);
     let size = guard.terminal_mut().size()?;
