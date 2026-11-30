@@ -90,6 +90,7 @@ pub(super) async fn resume_task(
             dl_cancel,
         )
         .await
+        && !err.is_canceled()
     {
         let _ = tx
             .send(banner(true, format!("Download stopped ({id}): {err}")))
@@ -164,6 +165,8 @@ pub(super) async fn start_media_download(
                 })
                 .await;
         }
+        // Pause/cancel report their own banner; don't overwrite it with the cancellation error.
+        Err(err) if err.is_canceled() => {}
         Err(err) => {
             let _ = tx
                 .send(WorkerUpdate::StatusBanner {

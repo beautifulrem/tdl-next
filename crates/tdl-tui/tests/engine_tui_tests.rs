@@ -307,24 +307,17 @@ async fn worker_chats_lazy_load_download_and_pause_resume_lifecycle() {
     let _ = worker.join_handle.await;
 }
 
-#[tokio::test]
-async fn worker_exit_during_stalled_download_persists_paused_not_running() {
-    let cluster = MockTelegramCluster::start().await;
-    let payload = MockTelegramCluster::deterministic_bytes(4 * 1024 * 1024, 0xCD);
-    let (_tmp, _engine, storage, mut worker, _app, cancel) = setup_stalled_download_worker(
-        &cluster,
-        9002,
-        &payload,
-        "big.bin",
-        Some(Duration::from_millis(300)),
-    )
-    .await;
-
+/// Waits until the started download is `Running`, applying worker updates meanwhile.
+async fn wait_for_running_task(
+    storage: &StorageHandle,
+    worker: &mut tdl_tui::WorkerHandle,
+    app: &mut TuiApp,
+) -> tdl_core::TransferId {
     let deadline = tokio::time::Instant::now() + Duration::from_secs(8);
-    let task_id = loop {
+    loop {
         let tasks = storage.list_tasks(None, None).await.expect("list tasks");
         if let Some(t) = tasks.iter().find(|t| t.state == TransferState::Running) {
-            break t.id;
+            return t.id;
         }
         assert!(
             tokio::time::Instant::now() < deadline,
@@ -333,11 +326,74 @@ async fn worker_exit_during_stalled_download_persists_paused_not_running() {
         while let Ok(Some(upd)) =
             tokio::time::timeout(Duration::from_millis(30), worker.update_rx.recv()).await
         {
-            // drain updates so the channel does not back up
-            let _ = upd;
+            app.apply_worker_update(upd);
         }
         tokio::time::sleep(Duration::from_millis(50)).await;
-    };
+    }
+}
+
+#[tokio::test]
+async fn pausing_a_running_download_reports_paused_not_failed() {
+    let cluster = MockTelegramCluster::start().await;
+    let payload = MockTelegramCluster::deterministic_bytes(4 * 1024 * 1024, 0xCE);
+    let (_tmp, _engine, storage, mut worker, mut app, cancel) = setup_stalled_download_worker(
+        &cluster,
+        9003,
+        &payload,
+        "slow.bin",
+        Some(Duration::from_millis(300)),
+    )
+    .await;
+    let task_id = wait_for_running_task(&storage, &mut worker, &mut app).await;
+
+    worker
+        .cmd_tx
+        .send(UiCommand::PauseTask(task_id))
+        .await
+        .expect("send pause");
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(8);
+    loop {
+        while let Ok(Some(upd)) =
+            tokio::time::timeout(Duration::from_millis(100), worker.update_rx.recv()).await
+        {
+            app.apply_worker_update(upd);
+        }
+        let task = storage.get_task(task_id).await.expect("get").expect("row");
+        if task.state == TransferState::Paused {
+            break;
+        }
+        assert!(tokio::time::Instant::now() < deadline, "task never paused");
+    }
+    // Let the stopped download report back before checking the final banner.
+    while let Ok(Some(upd)) =
+        tokio::time::timeout(Duration::from_millis(500), worker.update_rx.recv()).await
+    {
+        app.apply_worker_update(upd);
+    }
+    let banner = app.status.as_ref().expect("status banner");
+    assert!(
+        !banner.is_error && banner.message.starts_with("Paused"),
+        "pause must not be reported as a failure: {banner:?}"
+    );
+
+    cancel.cancel();
+    let _ = worker.join_handle.await;
+}
+
+#[tokio::test]
+async fn worker_exit_during_stalled_download_persists_paused_not_running() {
+    let cluster = MockTelegramCluster::start().await;
+    let payload = MockTelegramCluster::deterministic_bytes(4 * 1024 * 1024, 0xCD);
+    let (_tmp, _engine, storage, mut worker, mut app, cancel) = setup_stalled_download_worker(
+        &cluster,
+        9002,
+        &payload,
+        "big.bin",
+        Some(Duration::from_millis(300)),
+    )
+    .await;
+
+    let task_id = wait_for_running_task(&storage, &mut worker, &mut app).await;
 
     cancel.cancel();
     let join = &mut worker.join_handle;
