@@ -393,8 +393,10 @@ pub struct InlineBuffer {
 }
 
 /// Computes bounded inline viewport height from terminal rows (`1..=8`, leaving headroom).
+/// The last column stays free: a line that fills it leaves the cursor there, and the
+/// erase that follows each frame would wipe its final character.
 pub fn clamp_inline_area(cols: u16, rows: u16) -> InlineArea {
-    let width = cols.max(1);
+    let width = cols.saturating_sub(1).max(1);
     let height = rows.saturating_sub(2).clamp(1, 8);
     InlineArea::new(0, 0, width, height)
 }
