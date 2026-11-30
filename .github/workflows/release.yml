@@ -6,7 +6,7 @@ on:
       tag:
         description: "Tag or version to build (dry-run when triggered manually)"
         required: false
-        default: "v0.1.2"
+        default: "v0.1.5"
   push:
     tags:
       - 'v*'
@@ -214,7 +214,7 @@ jobs:
             OCI_VERSION="nightly-${TARGET_SHA:0:7}"
           else
             MODE="dry-run"
-            TAG="${INPUT_TAG:-v0.1.2}"
+            TAG="${INPUT_TAG:-v0.1.5}"
             TARGET_SHA="$EVENT_SHA"
             if [[ "$TAG" == *-* || "$TAG" == "nightly" ]]; then
               PRERELEASE="true"

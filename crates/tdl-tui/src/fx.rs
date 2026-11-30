@@ -703,7 +703,7 @@ mod tests {
         let mut fx = Fx::default();
         fx.start_splash(
             "Telegram × Rust",
-            "v0.1.2",
+            "v0.1.5",
             "Fast, resumable Telegram transfers",
         );
         fx.advance(Duration::from_millis(t));

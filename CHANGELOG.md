@@ -6,6 +6,8 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+## [0.1.5] - 2026-12-01
+
 ### Added
 
 - TUI: an animated TDL-NEXT startup banner (skipped by any key or `--no-animation`), view-switch scanlines, typed-in toasts, fireworks when the queue drains, and a drifting texture behind empty views; all motion stops when idle.

@@ -9,7 +9,7 @@ name: npm-publish
 #   workflow npm sees. Configure it as the trusted publisher (workflow `npm-publish.yml`)
 #   on every package; see docs/releasing.md.
 # - Run it manually to backfill or retry a stable release:
-#   `gh workflow run npm-publish.yml -f tag=v0.1.2`
+#   `gh workflow run npm-publish.yml -f tag=v0.1.5`
 #
 # Versions already on the registry are skipped, so re-runs are safe.
 
@@ -17,7 +17,7 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: "Stable release tag to publish (e.g. v0.1.2; pre-releases are rejected)"
+        description: "Stable release tag to publish (e.g. v0.1.5; pre-releases are rejected)"
         required: true
         type: string
       dry_run:

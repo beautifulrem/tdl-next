@@ -319,7 +319,7 @@ mod tests {
     #[test]
     fn banner_glyphs_are_single_cells_and_stay_inside_its_box() {
         for width in [Banner::word_width() + 2, 80, 120] {
-            let banner = Banner::new(width, "Telegram × Rust", "v0.1.2", "subtitle").expect("fits");
+            let banner = Banner::new(width, "Telegram × Rust", "v0.1.5", "subtitle").expect("fits");
             for cell in &banner.cells {
                 assert_eq!(display_width(&cell.ch.to_string()), 1, "{:?}", cell.ch);
                 assert!(cell.x < banner.width && cell.y < banner.height);
