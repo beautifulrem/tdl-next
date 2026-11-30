@@ -1,6 +1,6 @@
 use ratatui::Frame;
 use ratatui::layout::{Constraint, Layout, Rect};
-use ratatui::text::{Line, Span};
+use ratatui::text::Line;
 use ratatui::widgets::Paragraph;
 
 use crate::state::TuiApp;
@@ -165,11 +165,7 @@ fn draw(frame: &mut Frame<'_>, app: &TuiApp, area: Rect) -> (Option<Rect>, usize
                     theme.muted,
                 ));
             }
-            let mut line = kit::row(cells);
-            if active {
-                line.spans.push(Span::styled("  active", theme.accent));
-            }
-            line
+            kit::row(cells)
         },
     }
     .render(frame, inner);
