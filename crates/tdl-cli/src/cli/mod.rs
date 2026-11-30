@@ -56,7 +56,7 @@ pub struct GlobalArgs {
     )]
     pub storage: Option<String>,
 
-    /// Proxy URL (socks5://, http://, https://)
+    /// Proxy URL (socks5://, socks5h://, http://, https://)
     #[arg(
         long = "proxy",
         global = true,
