@@ -30,7 +30,7 @@ Global flags may appear before or after the subcommand name.
 |---|---|---|---|
 | `-n`, `--ns <NS>` | `TDLN_NS` | `default` | Account namespace (`1..=64` ASCII chars `[A-Za-z0-9._-]`, starting alphanumeric, no `..`). |
 | `--storage <SPEC>` | `TDLN_STORAGE` | `sqlite` | Storage spec: `sqlite` or `type=sqlite,path=<PATH>`. |
-| `--proxy <URL>` | `TDLN_PROXY` | none | Upstream proxy URL (`socks5://`, `socks5h://`, `http://`, `https://`). |
+| `--proxy <URL>` | `TDLN_PROXY` | system proxy | Upstream proxy URL (`socks5://`, `socks5h://`, `http://`, `https://`), or `direct` for none. Unset, `tdln` uses `ALL_PROXY` / `HTTPS_PROXY` / `HTTP_PROXY` or the OS proxy setting when its port is listening; `TDLN_NO_SYSTEM_PROXY=1` turns that off. |
 | `--ntp <HOST>` | `TDLN_NTP` | none | SNTP server `host[:port]` for clock-skew synchronization. |
 | `--reconnect-timeout <DURATION>` | `TDLN_RECONNECT_TIMEOUT` | `5m` | Reconnect timeout (`30s`, `5m`, `1h30m`; `0` disables). |
 | `-t`, `--threads <N>` | `TDLN_THREADS` | `4` | Concurrent chunk workers per transfer (`1..=64`). |

@@ -28,7 +28,34 @@ pub enum BootstrapMode {
 
 /// Builds a validated [`AppConfig`] with precedence: `CLI > TDLN_* env > defaults`.
 pub fn build_app_config(globals: &GlobalArgs) -> Result<AppConfig, CliError> {
-    build_app_config_with(globals, |k| std::env::var(k).ok())
+    let get_env = |k: &str| std::env::var(k).ok();
+    let mut app = build_app_config_with(globals, get_env)?;
+    if should_detect_system_proxy(globals, get_env)
+        && let Some(found) = crate::system_proxy::detect(get_env, true)
+        && let Ok(proxy) = ProxyConfig::from_url(&found.url)
+    {
+        app.set_proxy(proxy)?;
+        crate::system_proxy::remember(found);
+    }
+    Ok(app)
+}
+
+/// System proxy detection runs only when no proxy was asked for (`--proxy`, `TDLN_PROXY`,
+/// both of which also accept `direct`) and no test harness redirects traffic to loopback.
+fn should_detect_system_proxy<F>(globals: &GlobalArgs, get_env: F) -> bool
+where
+    F: Fn(&str) -> Option<String>,
+{
+    globals.proxy.is_none()
+        && get_env("TDLN_PROXY").is_none()
+        && get_env("TDLN_NO_SYSTEM_PROXY").is_none_or(|v| v.trim().is_empty() || v.trim() == "0")
+        && [
+            "TDLN_MTPROTO_ENDPOINT",
+            "TDLN_UPDATE_BASE_URL",
+            "TDLN_TEST_DC_PUBKEY",
+        ]
+        .iter()
+        .all(|key| get_env(key).is_none())
 }
 
 /// Pure testable variant of [`build_app_config`] using a custom env lookup closure.

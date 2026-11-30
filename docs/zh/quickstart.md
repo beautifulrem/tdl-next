@@ -32,7 +32,7 @@ tdln login -T qr
 tdln login -T code
 ```
 
-用 `-n` / `--ns`（或 `TDLN_NS`）隔离多个账号，用 `--proxy`（或 `TDLN_PROXY`）配置代理：
+用 `-n` / `--ns`（或 `TDLN_NS`）隔离多个账号。本机已在用的代理会被自动识别（依次检查 `ALL_PROXY` / `HTTPS_PROXY` / `HTTP_PROXY` 环境变量和 Windows、macOS、GNOME 系统代理，且端口确实在监听时才使用）；也可以用 `--proxy`（或 `TDLN_PROXY`）显式指定，或用 `--proxy direct` 直连：
 
 ```sh
 tdln -n work login -T qr
