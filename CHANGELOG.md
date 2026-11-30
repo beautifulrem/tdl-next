@@ -6,13 +6,34 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+## [0.1.2] - 2026-11-30
+
+### Security
+
+- Refused every login method (`qr`, `code`, `desktop`/`tdata` import; CLI and TUI) on a namespace that is already signed in, before any prompt or RPC, so `auth.exportLoginToken` / `auth.sendCode` are never sent over an authorized session and imports no longer orphan an existing authorization.
+- Revoked the Telegram session (`auth.logOut`) when logging out a namespace other than the bound one (`tdln logout <ns>`, TUI `L`); the local-only fallback now warns.
+- Stopped `--help` from printing proxy credentials taken from `TDLN_PROXY`.
+
+### Changed
+
+- Grouped global flags under a `Global Options` heading in help output.
+- `backup -d` accepts a directory and writes the default-named archive into it.
+- `update --json` reports `latest_version` without the tag's `v` prefix, matching `current_version`; `-v` accepts either form.
+- Unclassified RPC `400` errors (e.g. `MEDIA_CAPTION_TOO_LONG`) exit with `2` instead of `4`; `up --photo` rejects files over Telegram's 10 MiB photo limit before uploading.
+- `SIGHUP` is handled like `SIGTERM` and exits with `129`.
+- Upgraded `reqwest` to 0.13 (ring-backed rustls, no `aws-lc`) and `base64` to 0.23.
+
 ### Fixed
 
-- Refused QR and SMS-code login (CLI and TUI) on namespaces that are already signed in, so no `auth.exportLoginToken` / `auth.sendCode` is ever sent over an authorized session.
-- Required `y` confirmation before TUI logout (`L`), made `Enter` on the already-active namespace a no-op, and stopped TUI resume of upload/forward tasks from re-sending to Saved Messages.
-- Rendered a scannable QR code with countdown and automatic polling in the TUI QR modal, showed full message IDs in the Chats media list, and derived speed/ETA for transfers owned by other processes.
-- Uploaded album items via `messages.uploadMedia` before `messages.sendMultiMedia` (fixes `MEDIA_INVALID` for `up --group`), rejected unclosed/mismatched HTML in `--caption`/`--edit` with exit `2`, and persisted peers resolved during a run so `fwd --from`/`dl -f` exports resolve in later processes.
-- Returned exit `130`/`143` when `dl --serve` is interrupted after startup.
+- TUI: confirmed logout with `y`, made `Enter` on the active namespace a no-op, refused upload/forward resume instead of re-sending to Saved Messages, rendered a scannable QR code with countdown and auto-polling, showed full message IDs, and derived speed/ETA for transfers owned by other processes.
+- TUI: namespace switches no longer exit the TUI; interrupted downloads are persisted as `paused` when switching, logging out, or quitting; bracketed paste is enabled so pasted text no longer triggers hotkeys; a rejected code or password is cleared for retyping; auth modal errors wrap instead of being truncated; a vanished terminal no longer leaves the process spinning at 100% CPU.
+- Uploaded album items via `messages.uploadMedia` before `messages.sendMultiMedia` (fixes `MEDIA_INVALID` for `up --group`).
+- Rejected unclosed or mismatched HTML in `--caption` / `--edit` with exit `2`.
+- Persisted peers resolved during a run so `fwd --from` / `dl -f` exports resolve in later processes.
+- `dl --serve` exits `130` / `143` when interrupted after startup.
+- `chat users` marks hidden participant lists as skipped instead of reporting empty buckets.
+- Clearer errors: network failures name the configured proxy, negative numbers reach flag validators, `chat export -T last` names the bad count, and tdata lookup accepts directories under any name.
+- Fixed rustdoc warnings (now denied in CI) and a flaky wall-clock TUI test.
 
 ## [0.1.1] - 2026-11-29
 
