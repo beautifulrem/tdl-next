@@ -367,22 +367,10 @@ async fn execute_download_plan(
     }
 
     if summary.skipped_deleted > 0 {
-        let preview = if summary.deleted_ids.len() <= 5 {
-            summary.deleted_ids.join(", ")
-        } else {
-            format!(
-                "{} ... and {} more",
-                summary.deleted_ids[..5].join(", "),
-                summary.deleted_ids.len() - 5
-            )
-        };
         engine.bus().emit(EngineEvent::LogNotice {
             level: NoticeLevel::Warn,
             task_id: None,
-            message: format!(
-                "{} message(s) were skipped because they were deleted: [{}]",
-                summary.skipped_deleted, preview
-            ),
+            message: super::deleted_messages_notice(summary.skipped_deleted, &summary.deleted_ids),
         });
     }
 

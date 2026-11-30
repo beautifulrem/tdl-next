@@ -25,6 +25,18 @@ use crate::cancel::CancelToken;
 use crate::engine::EngineHandle;
 use crate::error::EngineError;
 
+/// The user-facing notice for messages skipped because they were deleted, capping the id
+/// list at a five-item preview (`a, b, c, d, e ... and N more`) so long deletions do not
+/// flood the log.
+pub(crate) fn deleted_messages_notice(skipped: usize, ids: &[String]) -> String {
+    let preview = if ids.len() <= 5 {
+        ids.join(", ")
+    } else {
+        format!("{} ... and {} more", ids[..5].join(", "), ids.len() - 5)
+    };
+    format!("{skipped} message(s) were skipped because they were deleted: [{preview}]")
+}
+
 /// Retries a home-DC RPC on `ProtocolError::FloodWait` using the engine's `CooldownRegistry`,
 /// returning non-`FloodWait` protocol errors (or `FloodWait` once retries are exhausted) intact.
 pub(crate) async fn retry_on_flood_raw<F, Fut, T>(
@@ -321,4 +333,32 @@ pub(crate) async fn expand_grouped_messages(
     }
 
     Ok(by_id.into_values().collect())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::deleted_messages_notice;
+
+    #[test]
+    fn notice_lists_all_ids_when_five_or_fewer() {
+        let ids: Vec<String> = (1..=5).map(|i| i.to_string()).collect();
+        assert_eq!(
+            deleted_messages_notice(5, &ids),
+            "5 message(s) were skipped because they were deleted: [1, 2, 3, 4, 5]"
+        );
+        let one = vec!["42".to_string()];
+        assert_eq!(
+            deleted_messages_notice(1, &one),
+            "1 message(s) were skipped because they were deleted: [42]"
+        );
+    }
+
+    #[test]
+    fn notice_truncates_to_a_five_item_preview_beyond_five() {
+        let ids: Vec<String> = (1..=8).map(|i| i.to_string()).collect();
+        assert_eq!(
+            deleted_messages_notice(8, &ids),
+            "8 message(s) were skipped because they were deleted: [1, 2, 3, 4, 5 ... and 3 more]"
+        );
+    }
 }

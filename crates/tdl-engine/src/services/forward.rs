@@ -192,11 +192,7 @@ pub(crate) async fn submit_forward(
         engine.bus().emit(EngineEvent::LogNotice {
             level: NoticeLevel::Warn,
             task_id: None,
-            message: format!(
-                "{} message(s) were skipped because they were deleted: [{}]",
-                summary.skipped_deleted,
-                summary.deleted_ids.join(", ")
-            ),
+            message: super::deleted_messages_notice(summary.skipped_deleted, &summary.deleted_ids),
         });
     }
 
