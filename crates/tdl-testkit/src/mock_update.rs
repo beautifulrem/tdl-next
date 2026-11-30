@@ -30,17 +30,13 @@ const ED25519_SPKI_PREFIX: &[u8] = &[
     0x30, 0x2a, 0x30, 0x05, 0x06, 0x03, 0x2b, 0x65, 0x70, 0x03, 0x21, 0x00,
 ];
 
+// Mirrors the assets published by `.github/workflows/release.yml`; a unit test asserts equality.
 const SUPPORTED_ASSETS: &[(&str, &str)] = &[
     ("tdln_MacOS_arm64.tar.gz", "tdln"),
     ("tdln_MacOS_64bit.tar.gz", "tdln"),
     ("tdln_Linux_64bit.tar.gz", "tdln"),
     ("tdln_Linux_arm64.tar.gz", "tdln"),
-    ("tdln_Linux_32bit.tar.gz", "tdln"),
-    ("tdln_Linux_riscv64.tar.gz", "tdln"),
-    ("tdln_Linux_loong64.tar.gz", "tdln"),
     ("tdln_Windows_64bit.zip", "tdln.exe"),
-    ("tdln_Windows_32bit.zip", "tdln.exe"),
-    ("tdln_Windows_arm64.zip", "tdln.exe"),
 ];
 
 /// Configurable fault-injection flags for [`MockUpdateServer`].
@@ -485,4 +481,38 @@ fn build_zip_archive(bin_name: &str, payload: &[u8], faults: &MockUpdateFaults) 
         let _ = zw.finish();
     }
     buf.into_inner()
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeSet;
+
+    use super::SUPPORTED_ASSETS;
+
+    #[test]
+    fn supported_assets_match_release_workflow_matrix() {
+        let path = concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../.github/workflows/release.yml"
+        );
+        let raw = std::fs::read_to_string(path).expect("release.yml must be readable");
+        let mut workflow_pairs = BTreeSet::new();
+        let mut pending_asset: Option<String> = None;
+        for line in raw.lines() {
+            let trimmed = line.trim();
+            if let Some(value) = trimmed.strip_prefix("asset:") {
+                pending_asset = Some(value.trim().to_string());
+            } else if let Some(value) = trimmed.strip_prefix("bin:") {
+                let bin = value.trim().to_string();
+                if let Some(asset) = pending_asset.take() {
+                    workflow_pairs.insert((asset, bin));
+                }
+            }
+        }
+        let assets_pairs: BTreeSet<(String, String)> = SUPPORTED_ASSETS
+            .iter()
+            .map(|(archive, binary)| (archive.to_string(), binary.to_string()))
+            .collect();
+        assert_eq!(assets_pairs, workflow_pairs);
+    }
 }
