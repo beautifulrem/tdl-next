@@ -22,16 +22,19 @@ pub(crate) async fn invoke_dc_raw_with_timeout<R: tl::RemoteCall>(
     timeout: Option<Duration>,
 ) -> Result<R::Return, InvocationError> {
     let fut = handle.invoke_in_dc(dc_id, request);
-    match timeout.filter(|d| !d.is_zero()) {
-        Some(dur) => match tokio::time::timeout(dur, fut).await {
-            Ok(res) => res,
-            Err(_) => Err(InvocationError::Io(std::io::Error::new(
-                std::io::ErrorKind::TimedOut,
-                format!("MTProto RPC to DC {dc_id} timed out after {dur:?}"),
-            ))),
-        },
-        None => fut.await,
-    }
+    let fut = async move {
+        match timeout.filter(|d| !d.is_zero()) {
+            Some(dur) => match tokio::time::timeout(dur, fut).await {
+                Ok(res) => res,
+                Err(_) => Err(InvocationError::Io(std::io::Error::new(
+                    std::io::ErrorKind::TimedOut,
+                    format!("MTProto RPC to DC {dc_id} timed out after {dur:?}"),
+                ))),
+            },
+            None => fut.await,
+        }
+    };
+    crate::net_status::track(dc_id, fut).await
 }
 
 pub(crate) async fn invoke_dc_with_timeout<R: tl::RemoteCall>(

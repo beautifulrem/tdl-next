@@ -30,7 +30,7 @@ tdln login -T qr
 tdln login -T code
 ```
 
-Isolate multiple accounts with `-n` / `--ns` (or `TDLN_NS`), and configure proxies with `--proxy` (or `TDLN_PROXY`):
+Isolate multiple accounts with `-n` / `--ns` (or `TDLN_NS`). A proxy the machine already uses is picked up automatically (`ALL_PROXY` / `HTTPS_PROXY` / `HTTP_PROXY`, then the Windows, macOS or GNOME system proxy, if its port is listening); set one explicitly with `--proxy` (or `TDLN_PROXY`), or bypass it with `--proxy direct`:
 
 ```sh
 tdln -n work login -T qr

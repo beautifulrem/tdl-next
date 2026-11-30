@@ -24,6 +24,7 @@ use crate::config::{
     BootstrapMode, BootstrappedEngine, SIGNAL_SHUTDOWN_TIMEOUT, bootstrap_engine_cancellable,
     build_app_config,
 };
+use crate::connecting::ConnectIndicator;
 use crate::exit_code::{CliError, CliExit};
 use crate::logging::init_logging;
 use crate::output::OutputConfig;
@@ -207,7 +208,18 @@ pub async fn dispatch(cli: Cli, sig_num: Arc<AtomicI32>) -> Result<CliExit, CliE
                 init_logging(app.debug || debug, output.no_color);
             }
 
-            match other {
+            #[cfg(feature = "tui")]
+            let fullscreen = matches!(other, Commands::Tui(_));
+            #[cfg(not(feature = "tui"))]
+            let fullscreen = false;
+            let indicator = (!fullscreen && !(app.debug || debug)).then(|| {
+                ConnectIndicator::spawn(
+                    &output,
+                    crate::connecting::route_label(cli.global.proxy.as_deref()),
+                )
+            });
+
+            let res = match other {
                 Commands::Login(args) => auth::run_login(args, app, output, sig_num).await,
                 Commands::Account(args) => auth::run_account(args, app, output, sig_num).await,
                 Commands::Logout(args) => auth::run_logout(args, app, output, sig_num).await,
@@ -225,7 +237,11 @@ pub async fn dispatch(cli: Cli, sig_num: Arc<AtomicI32>) -> Result<CliExit, CliE
                 | Commands::Completion(_)
                 | Commands::Extension(_)
                 | Commands::External(_) => unreachable!(),
+            };
+            if let Some(indicator) = indicator {
+                indicator.finish().await;
             }
+            res
         }
     }
 }

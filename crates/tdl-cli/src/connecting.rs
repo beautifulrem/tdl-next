@@ -1,0 +1,217 @@
+//! A one-line stderr status shown while the first reply from Telegram is outstanding:
+//! "connecting…" with the route and elapsed time, "retrying…" after a failed attempt, and
+//! a hint once it has taken long enough that the network or proxy is the likely cause.
+//!
+//! It stays quiet for fast connections, exits for good once Telegram first answers (so it
+//! never competes with inline progress), and draws nothing when stderr is not a terminal.
+
+use std::io::{self, IsTerminal, Write};
+use std::time::{Duration, Instant};
+
+use tdl_core::brand;
+use tdl_protocol::net_status::{self, NetStatus};
+use tokio::sync::oneshot;
+use tokio::task::JoinHandle;
+
+use crate::output::OutputConfig;
+use crate::style::{Ink, Paint};
+
+/// Waits shorter than this never draw, so healthy connections show nothing.
+const SHOW_AFTER: Duration = Duration::from_millis(700);
+/// After this long without an answer, suggest checking the network or proxy.
+const SLOW_AFTER: Duration = Duration::from_secs(12);
+const FRAME: Duration = Duration::from_millis(80);
+
+/// Running indicator; call [`ConnectIndicator::finish`] before printing results.
+#[derive(Debug)]
+pub struct ConnectIndicator {
+    stop: Option<oneshot::Sender<()>>,
+    task: Option<JoinHandle<()>>,
+}
+
+impl ConnectIndicator {
+    /// Starts the indicator. `route` names how Telegram is reached (`direct`, or the
+    /// proxy and where it came from).
+    pub fn spawn(output: &OutputConfig, route: String) -> Self {
+        if !io::stderr().is_terminal() || output.term_dumb || !crate::style::vt_supported() {
+            return Self {
+                stop: None,
+                task: None,
+            };
+        }
+        let paint = Paint::stderr(output);
+        let (stop_tx, mut stop_rx) = oneshot::channel();
+        let task = tokio::spawn(async move {
+            let mut status = net_status::subscribe();
+            let mut tick = tokio::time::interval(FRAME);
+            let mut frame = 0u64;
+            let mut drawn = false;
+            let mut first_wait: Option<Instant> = None;
+            loop {
+                tokio::select! {
+                    _ = &mut stop_rx => break,
+                    _ = tick.tick() => {}
+                    changed = status.changed() => if changed.is_err() { break },
+                }
+                let snapshot = status.borrow().clone();
+                if snapshot.connected {
+                    break;
+                }
+                let waiting = snapshot.in_flight > 0 || snapshot.failures > 0;
+                if !waiting {
+                    if drawn {
+                        clear_line();
+                        drawn = false;
+                    }
+                    continue;
+                }
+                let since = *first_wait.get_or_insert_with(Instant::now);
+                let elapsed = since.elapsed();
+                if elapsed < SHOW_AFTER && snapshot.failures == 0 {
+                    continue;
+                }
+                frame += 1;
+                let line = status_line(&snapshot, &route, elapsed, frame, &paint);
+                let mut err = io::stderr().lock();
+                let _ = write!(err, "\r\x1b[2K{line}");
+                let _ = err.flush();
+                drawn = true;
+            }
+            if drawn {
+                clear_line();
+            }
+        });
+        Self {
+            stop: Some(stop_tx),
+            task: Some(task),
+        }
+    }
+
+    /// Stops the indicator and clears its line.
+    pub async fn finish(mut self) {
+        if let Some(stop) = self.stop.take() {
+            let _ = stop.send(());
+        }
+        if let Some(task) = self.task.take() {
+            let _ = task.await;
+        }
+    }
+}
+
+impl Drop for ConnectIndicator {
+    fn drop(&mut self) {
+        if let Some(stop) = self.stop.take() {
+            let _ = stop.send(());
+        }
+    }
+}
+
+fn clear_line() {
+    let mut err = io::stderr().lock();
+    let _ = write!(err, "\r\x1b[2K");
+    let _ = err.flush();
+}
+
+/// The status text for one frame; separated out so tests can check the wording.
+fn status_line(s: &NetStatus, route: &str, elapsed: Duration, frame: u64, paint: &Paint) -> String {
+    let secs = elapsed.as_secs();
+    let dc = if s.dc_id > 0 {
+        format!(" DC{}", s.dc_id)
+    } else {
+        String::new()
+    };
+    let head = if s.failures == 0 {
+        format!("Connecting to Telegram{dc} {route}")
+    } else {
+        let reason = s
+            .last_error
+            .as_deref()
+            .map(short_reason)
+            .unwrap_or_default();
+        format!(
+            "Retrying Telegram{dc} {route} · attempt {} failed{reason}",
+            s.failures
+        )
+    };
+    let mut tail = format!(" · {secs}s");
+    if elapsed >= SLOW_AFTER {
+        tail.push_str(" · slow network? check --proxy · Ctrl+C to stop");
+    }
+    format!(
+        "{} {}{}",
+        paint.ink(brand::spinner(frame), Ink::Accent),
+        head,
+        paint.ink(&tail, Ink::Dim)
+    )
+}
+
+fn short_reason(err: &str) -> String {
+    let first = err.lines().next().unwrap_or(err).trim();
+    let cut: String = first.chars().take(48).collect();
+    if cut.is_empty() {
+        String::new()
+    } else if cut.len() < first.len() {
+        format!(": {cut}…")
+    } else {
+        format!(": {cut}")
+    }
+}
+
+/// How Telegram is reached, for the status line: the proxy and its source, or `direct`.
+pub fn route_label(proxy_flag: Option<&str>) -> String {
+    if let Some(found) = crate::system_proxy::active() {
+        return format!("via {} ({})", found.url, found.source);
+    }
+    match proxy_flag
+        .filter(|p| !p.trim().is_empty())
+        .and_then(|p| tdl_protocol::ProxyConfig::from_url(p).ok())
+    {
+        Some(cfg) if cfg.is_proxied() => "via proxy".to_string(),
+        _ => "directly".to_string(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::output::OutputConfig;
+
+    fn plain() -> Paint {
+        let out = OutputConfig::detect_with(false, false, true, false, false, |_| None);
+        Paint::stderr(&out)
+    }
+
+    #[test]
+    fn wording_moves_from_connecting_to_retrying_to_hint() {
+        let mut s = NetStatus {
+            in_flight: 1,
+            dc_id: 2,
+            ..NetStatus::default()
+        };
+        let line = status_line(&s, "directly", Duration::from_secs(3), 0, &plain());
+        assert!(
+            line.contains("Connecting to Telegram DC2 directly · 3s"),
+            "{line}"
+        );
+        assert!(!line.contains("Ctrl+C"));
+
+        s.failures = 2;
+        s.last_error = Some("request error: connection refused\nmore".into());
+        let line = status_line(
+            &s,
+            "via http://127.0.0.1:7890 (HTTPS_PROXY)",
+            Duration::from_secs(20),
+            1,
+            &plain(),
+        );
+        assert!(
+            line.contains("Retrying Telegram DC2 via http://127.0.0.1:7890"),
+            "{line}"
+        );
+        assert!(
+            line.contains("attempt 2 failed: request error: connection refused"),
+            "{line}"
+        );
+        assert!(line.contains("check --proxy"), "{line}");
+    }
+}
