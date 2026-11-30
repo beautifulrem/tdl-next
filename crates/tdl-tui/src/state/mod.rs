@@ -295,6 +295,9 @@ impl TuiApp {
                 if self.pending_namespace_switch {
                     return;
                 }
+                if wait_seconds == 0 {
+                    return;
+                }
                 if self.rate_limits.len() >= MAX_RATE_LIMIT_EVENTS {
                     self.rate_limits.pop_front();
                 }

@@ -48,6 +48,7 @@ pub struct InlineProgressState {
     pub notices: VecDeque<String>,
     pub last_diag: Option<String>,
     pub total_added: usize,
+    rate_limit_last: HashMap<(Option<i32>, tdl_engine::RateLimitKind), Instant>,
 }
 
 impl InlineProgressState {
@@ -149,8 +150,19 @@ impl InlineProgressState {
                 if debug {
                     self.last_diag = Some(format!("debug: {msg}"));
                 }
-                self.push_notice(msg.clone());
-                Some(msg)
+                let key = (dc_id, kind);
+                let now = Instant::now();
+                let recent = self
+                    .rate_limit_last
+                    .get(&key)
+                    .is_some_and(|at| now.duration_since(*at) < Duration::from_secs(5));
+                if wait_seconds == 0 || recent {
+                    None
+                } else {
+                    self.rate_limit_last.insert(key, now);
+                    self.push_notice(msg.clone());
+                    Some(msg)
+                }
             }
             EngineEvent::DcPoolMetrics(pool) => {
                 if debug {
@@ -726,5 +738,51 @@ mod tests {
     #[test]
     fn non_windows_stderr_vt_supported_is_true() {
         assert!(stderr_vt_supported());
+    }
+
+    fn rate_limit_event(wait_seconds: u32, dc_id: i32) -> EngineEvent {
+        EngineEvent::RateLimitWait {
+            task_id: None,
+            dc_id: Some(dc_id),
+            peer_id: None,
+            wait_seconds,
+            premium: false,
+            kind: tdl_engine::RateLimitKind::FloodWait,
+            until_ms: 0,
+        }
+    }
+
+    #[test]
+    fn zero_second_rate_limit_notices_are_suppressed() {
+        let mut state = InlineProgressState::default();
+        assert!(state.apply_event(rate_limit_event(0, 4), false).is_none());
+        assert!(state.notices.is_empty());
+        // ... but still visible in the debug diag line.
+        let mut state = InlineProgressState::default();
+        assert!(state.apply_event(rate_limit_event(0, 4), true).is_none());
+        assert!(
+            state
+                .last_diag
+                .as_deref()
+                .is_some_and(|d| d.contains("rate-limit")),
+            "debug diag must still record zero-second waits"
+        );
+    }
+
+    #[test]
+    fn repeated_rate_limit_notices_coalesce_within_window() {
+        let mut state = InlineProgressState::default();
+        let first = state.apply_event(rate_limit_event(2, 4), false);
+        assert!(first.is_some(), "first notice must print");
+        for _ in 0..10 {
+            assert!(
+                state.apply_event(rate_limit_event(2, 4), false).is_none(),
+                "repeats within 5s must be suppressed"
+            );
+        }
+        assert_eq!(state.notices.len(), 1);
+        // a different (dc, kind) pair is independent and still prints.
+        let other = state.apply_event(rate_limit_event(2, 5), false);
+        assert!(other.is_some(), "other DC must print its own notice");
     }
 }
