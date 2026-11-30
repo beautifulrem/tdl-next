@@ -441,6 +441,14 @@ fn keybindings_mouse_help_filter_chats_and_accounts_interactions() {
     assert!(help_text.contains("Help"));
     assert!(help_text.contains("Keybindings"));
     assert!(help_text.contains("Quit"));
+    // On a short terminal the overlay clips, but the exit keys must stay visible.
+    let mut short = Terminal::new(TestBackend::new(60, 10)).expect("short term");
+    short
+        .draw(|f| render(f, &mut app))
+        .expect("draw short help");
+    let short_text = buffer_lines(short.backend().buffer()).join("\n");
+    assert!(short_text.contains("close Help") && short_text.contains("Quit"));
+    terminal.draw(|f| render(f, &mut app)).expect("redraw help");
     assert!(app.handle_key(key(KeyCode::Esc)).is_none());
     assert!(!app.show_help);
 

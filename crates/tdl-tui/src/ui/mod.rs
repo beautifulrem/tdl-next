@@ -245,12 +245,14 @@ fn render_footer(frame: &mut Frame<'_>, app: &TuiApp, area: Rect) {
 }
 
 fn render_help_overlay(frame: &mut Frame<'_>, app: &TuiApp, area: Rect) {
-    let modal = centered_rect(area, 64, 18);
+    let modal = centered_rect(area, 64, 14);
     frame.render_widget(Clear, modal);
 
     let inner_w = usize::from(modal.width.saturating_sub(2));
+    // Exit keys first: short terminals clip the bottom of the overlay.
     let lines = [
-        "Keybindings",
+        "  ? / Esc             : Toggle or close Help",
+        "  q                   : Quit TUI cleanly",
         "  1-6 / Tab / BackTab : Switch Views (Transfers..Accounts)",
         "  j/k or Up/Down      : Move selection",
         "  h/l or Left/Right   : Switch pane (Chats / Media)",
@@ -261,8 +263,6 @@ fn render_help_overlay(frame: &mut Frame<'_>, app: &TuiApp, area: Rect) {
         "  d                   : Download selected media in Chats",
         "  c / Q / i / L       : Auth Code / QR / tdata / Logout",
         "  R / t / Ctrl+L      : Refresh / Cycle theme / Redraw",
-        "  ? / Esc             : Toggle or close Help",
-        "  q                   : Quit TUI cleanly",
     ];
     let rendered: Vec<Line<'static>> = lines
         .into_iter()
