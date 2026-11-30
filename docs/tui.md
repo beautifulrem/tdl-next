@@ -32,7 +32,7 @@ On terminals at least 60×14, `tdln tui` opens with a 1.6-second banner while th
 - **Toasts:** confirmations and errors type themselves in.
 - **Queue drained:** fireworks burst over empty space when the last running transfer finishes.
 - **Empty views:** a slow plasma texture drifts behind the message for a few seconds, then holds still.
-- **Truecolor terminals:** focused borders, keys, the active tab, and progress bars share one blue-to-orange gradient across the screen, and the Network throughput chart takes the same gradient.
+- **Truecolor terminals:** focused borders, keys, the active tab, and progress bars share one blue-to-orange gradient across the screen (progress bars take a lighter tone of it, so they stand out from the borders), and the Network throughput chart takes the same gradient.
 
 Effects draw only into blank cells and never paint backgrounds. They run on their own 33 ms frame clock and stop when finished, so an idle screen costs nothing. `--no-animation` turns all motion off.
 

@@ -177,7 +177,8 @@ impl<F: Fn(usize, usize) -> Line<'static>> ListRender<'_, F> {
 }
 
 /// Thick progress line with half-cell resolution: `━━━━╸────`. On truecolor terminals the
-/// fill runs along the brand gradient.
+/// fill runs along the brand gradient lifted toward white, so it glows apart from the
+/// borders that share its hues; elsewhere it is bold.
 pub(crate) fn bar(theme: &TuiTheme, ratio: f64, width: usize) -> Vec<Span<'static>> {
     let (full, half, rest) = brand::bar_cells(ratio, width);
     let mut spans = Vec::with_capacity(full + 2);
@@ -189,10 +190,11 @@ pub(crate) fn bar(theme: &TuiTheme, ratio: f64, width: usize) -> Vec<Span<'stati
         spans.extend(
             filled
                 .enumerate()
-                .map(|(i, g)| Span::styled(g, theme.ink(i as f32 / span))),
+                .map(|(i, g)| Span::styled(g, theme.glow(i as f32 / span, 1.35))),
         );
     } else {
-        spans.push(Span::styled(filled.collect::<String>(), theme.accent));
+        let style = theme.accent.add_modifier(Modifier::BOLD);
+        spans.push(Span::styled(filled.collect::<String>(), style));
     }
     spans.push(Span::styled(brand::BAR_EMPTY.repeat(rest), theme.muted));
     spans
