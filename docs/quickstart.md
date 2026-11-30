@@ -2,6 +2,8 @@
 
 Common workflows with **`tdln`**. If `tdln` is not installed yet, start with [Installation](installation.md).
 
+![tdln version, tdln chat ls, and tdln dl with inline progress](assets/demo/cli.gif)
+
 - [Authenticate an account](#authenticate-an-account)
 - [Download media](#download-media)
 - [Export chat history & batch download](#export-chat-history--batch-download)

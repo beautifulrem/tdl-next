@@ -287,6 +287,8 @@ Unsigned binary extensions are blocked for security. `list` (`ls`) inspects `~/.
 
 ## Inline progress
 
+![tdln version, tdln chat ls, and tdln dl with inline progress](assets/demo/cli.gif)
+
 Transfer commands (`dl`, `up`, `fwd`) render an ANSI progress block of at most 8 lines on `stderr` (~100 ms refresh, UAX #29 CJK/emoji display-width truncation, automatic plain-line fallback on non-TTY or `TERM=dumb`, and guaranteed cursor restoration on exit).
 
 - The first row is the summary: a spinner, finished/total files, an overall `━╸─` bar (gradient fill on truecolor, accent otherwise, with a band of light sweeping along it while transfers run), percent, combined speed, and time left. Each active transfer follows with the TUI's state glyph, its name, a bar from 64 columns, percent, speed, and ETA; columns drop as the terminal narrows.

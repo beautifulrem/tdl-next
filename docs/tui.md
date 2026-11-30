@@ -2,6 +2,8 @@
 
 `tdln tui` launches an interactive six-view terminal UI for monitoring transfers, browsing chat media, inspecting DC pools, and switching accounts.
 
+![tdln tui: startup banner, queueing downloads from Chats, live Transfers, the Network chart, Accounts, History, and the keyboard overlay](assets/demo/tui.gif)
+
 ## Launching
 
 ```sh
@@ -52,7 +54,11 @@ Press `1`–`6` or `Tab` / `Shift+Tab` (or click the header tabs) to switch view
 | `5` | **Network** | Throughput trace (one dot per 100 ms sample) with current and peak speed, connection pool, clock offset, proxy, storage, per-DC lanes, and flood-wait cooldowns. |
 | `6` | **Accounts** | Stored namespaces (`●` marks active), account switching (`Enter`), login modals (`c`, `Q`, `i`), and logout (`L`). |
 
+![Transfers view with two running downloads and the Details panel](assets/demo/transfers.png)
+
 ### Queueing downloads from Chats (`4`)
+
+![Chats view with the media pane focused](assets/demo/chats.png)
 
 1. Select a dialog with `j`/`k` and press `Enter` to load its media list.
 2. Press `l` (or `Right`) to focus the media pane, select a message, and press `d` or `Enter` to start the download. Files land in `downloads/` under the working directory, the same default as `tdln dl`.
@@ -69,6 +75,12 @@ Pressing `Enter` on a namespace rebinds the background transfer engine to that a
 | `i` | Import Telegram Desktop `tdata` (`Tab` toggles path/passcode, `F2` inspects accounts, `Up`/`Down` selects, `Enter` imports). |
 | `L` | Ask for confirmation, then log out of the selected namespace and purge local credentials (`y` confirms; any other key cancels). |
 | `Esc` | Dismiss any active modal. |
+
+### Network (`5`)
+
+The throughput chart is a photon trace: a one-dot braille curve with one dot column per 100 ms sample, newest on the right, where the live dot burns a little brighter. A sparse afterglow of particles fades out below the curve and the rest of the panel stays empty. The curve takes the frame's gradient across the screen, and idle stretches show a faint dotted baseline.
+
+![Network view with the throughput chart above the connection pool](assets/demo/network.png)
 
 ## Keyboard & mouse reference
 
