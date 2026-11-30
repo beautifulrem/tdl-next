@@ -231,6 +231,9 @@ impl TuiApp {
         if clean.is_empty() {
             return false;
         }
+        if self.auth_pending {
+            return false;
+        }
         if let Some(modal) = self.auth_modal.as_mut() {
             match modal {
                 AuthModal::PhoneInput { phone } => {
@@ -416,10 +419,14 @@ impl TuiApp {
     fn handle_auth_modal_key(&mut self, key: KeyEvent) -> Option<UiCommand> {
         if key.code == KeyCode::Esc {
             self.auth_modal = None;
+            self.auth_pending = false;
+            return None;
+        }
+        if self.auth_pending {
             return None;
         }
         let modal = self.auth_modal.as_mut()?;
-        match modal {
+        let cmd = match modal {
             AuthModal::ConfirmLogout { namespace } => match key.code {
                 KeyCode::Char('y') | KeyCode::Char('Y') => {
                     let ns = namespace.clone();
@@ -567,7 +574,18 @@ impl TuiApp {
                 }
                 _ => None,
             },
-        }
+        };
+        // Network round trips take seconds; drop input until the worker answers so a second
+        // Enter cannot resend the step (or send text typed into a field that is about to change).
+        self.auth_pending = matches!(
+            cmd,
+            Some(
+                UiCommand::LoginCodeStart { .. }
+                    | UiCommand::LoginCodeComplete { .. }
+                    | UiCommand::LoginPassword { .. }
+            )
+        );
+        cmd
     }
 }
 
@@ -581,11 +599,48 @@ const fn point_in_rect(col: u16, row: u16, rect: Rect) -> bool {
 #[cfg(test)]
 mod tests {
     use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+    use tdl_core::Namespace;
     use tdl_engine::{TdataAccountSummary, TdataInspection};
 
     use super::*;
     use crate::config::{TuiColorMode, TuiConfig};
+    use crate::state::WorkerUpdate;
     use crate::theme::TuiTheme;
+
+    #[test]
+    fn login_step_ignores_input_until_the_worker_answers() {
+        let mut app = TuiApp::new(
+            TuiConfig::default(),
+            TuiTheme::from_mode(TuiColorMode::Mono),
+        );
+        let key = |code| KeyEvent::new(code, KeyModifiers::NONE);
+        app.auth_modal = Some(AuthModal::PhoneInput {
+            phone: "+15550100".to_string(),
+        });
+        assert!(matches!(
+            app.handle_key(key(KeyCode::Enter)),
+            Some(UiCommand::LoginCodeStart { .. })
+        ));
+        assert!(
+            app.handle_key(key(KeyCode::Enter)).is_none(),
+            "Enter resent the step"
+        );
+        app.handle_key(key(KeyCode::Char('9')));
+        assert!(!app.handle_paste("123"));
+        assert!(matches!(
+            &app.auth_modal,
+            Some(AuthModal::PhoneInput { phone }) if phone == "+15550100"
+        ));
+
+        app.apply_worker_update(WorkerUpdate::AuthFailed {
+            namespace: Namespace::default(),
+            message: "Login code start failed: flood".to_string(),
+        });
+        assert!(matches!(
+            app.handle_key(key(KeyCode::Enter)),
+            Some(UiCommand::LoginCodeStart { .. })
+        ));
+    }
 
     #[test]
     fn switching_views_drops_the_list_filter() {

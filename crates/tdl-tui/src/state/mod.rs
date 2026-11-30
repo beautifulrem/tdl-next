@@ -35,6 +35,8 @@ pub struct TuiApp {
 
     // Overlay & filter state
     pub show_help: bool,
+    /// A submitted login step awaits the worker; the auth modal ignores input until it answers.
+    pub auth_pending: bool,
     pub filter_active: bool,
     pub filter_query: String,
     pub auth_modal: Option<AuthModal>,
@@ -106,6 +108,7 @@ impl TuiApp {
             auth_modal: None,
             status: None,
             show_transfer_detail: true,
+            auth_pending: false,
             live_snapshots: HashMap::new(),
             persisted_tasks: HashMap::new(),
             external_transfer_samples: HashMap::new(),
@@ -608,6 +611,7 @@ impl TuiApp {
                 if namespace != self.active_namespace {
                     return;
                 }
+                self.auth_pending = false;
                 match &mut self.auth_modal {
                     Some(AuthModal::CodeInput { code, .. }) => {
                         code.clear();
@@ -626,6 +630,7 @@ impl TuiApp {
                 if namespace != self.active_namespace {
                     return;
                 }
+                self.auth_pending = false;
                 self.show_help = false;
                 self.auth_modal = Some(AuthModal::CodeInput {
                     token,
@@ -643,6 +648,7 @@ impl TuiApp {
                 if namespace != self.active_namespace {
                     return;
                 }
+                self.auth_pending = false;
                 self.show_help = false;
                 self.auth_modal = Some(AuthModal::PasswordInput {
                     challenge,
@@ -693,6 +699,7 @@ impl TuiApp {
             }
             WorkerUpdate::AuthCompleted(info) => {
                 if info.namespace == self.active_namespace {
+                    self.auth_pending = false;
                     self.auth_modal = None;
                     self.dialogs_error = None;
                 }

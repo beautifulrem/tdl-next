@@ -390,10 +390,12 @@ async fn run_worker_loop(
                                         .await;
                                 }
                                 Err(err) => {
-                                    let _ = tx.send(WorkerUpdate::StatusBanner {
-                                        is_error: true,
-                                        message: format!("Login code start failed: {err}"),
-                                    }).await;
+                                    let _ = tx
+                                        .send(WorkerUpdate::AuthFailed {
+                                            namespace: ns,
+                                            message: format!("Login code start failed: {err}"),
+                                        })
+                                        .await;
                                 }
                             }
                         });

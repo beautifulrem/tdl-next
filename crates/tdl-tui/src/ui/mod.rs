@@ -330,6 +330,13 @@ fn render_auth_modal(frame: &mut Frame<'_>, app: &TuiApp, area: Rect) {
     } else {
         15
     };
+    let step_hint = |idle: &'static str| {
+        if app.auth_pending {
+            "Waiting for Telegram…   Esc: Close"
+        } else {
+            idle
+        }
+    };
     let modal = centered_rect(area, desired_w, desired_h);
     frame.render_widget(Clear, modal);
     let inner_w = usize::from(modal.width.saturating_sub(2));
@@ -351,7 +358,7 @@ fn render_auth_modal(frame: &mut Frame<'_>, app: &TuiApp, area: Rect) {
                     app.theme.key_hint,
                 )),
                 Line::from(Span::styled(
-                    truncate_to_width("Enter: Send code   Esc: Cancel", inner_w),
+                    truncate_to_width(step_hint("Enter: Send code   Esc: Cancel"), inner_w),
                     app.theme.muted,
                 )),
             ],
@@ -371,7 +378,7 @@ fn render_auth_modal(frame: &mut Frame<'_>, app: &TuiApp, area: Rect) {
                     app.theme.key_hint,
                 )),
                 Line::from(Span::styled(
-                    truncate_to_width("Enter: Sign in   Esc: Cancel", inner_w),
+                    truncate_to_width(step_hint("Enter: Sign in   Esc: Cancel"), inner_w),
                     app.theme.muted,
                 )),
             ],
@@ -397,7 +404,10 @@ fn render_auth_modal(frame: &mut Frame<'_>, app: &TuiApp, area: Rect) {
                         app.theme.key_hint,
                     )),
                     Line::from(Span::styled(
-                        truncate_to_width("Enter: Verify password   Esc: Cancel", inner_w),
+                        truncate_to_width(
+                            step_hint("Enter: Verify password   Esc: Cancel"),
+                            inner_w,
+                        ),
                         app.theme.muted,
                     )),
                 ],
