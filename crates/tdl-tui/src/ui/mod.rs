@@ -9,7 +9,7 @@ pub mod transfers;
 use qrcode::QrCode;
 use ratatui::Frame;
 use ratatui::layout::{Constraint, Layout, Rect};
-use ratatui::style::{Color, Style};
+use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Clear, Padding, Paragraph};
 
@@ -22,8 +22,12 @@ use crate::text::{
 
 /// Pure synchronous frame renderer for [`TuiApp`].
 pub fn render(frame: &mut Frame<'_>, app: &mut TuiApp) {
+    app.observe_for_effects();
     render_ui(frame, app);
-    app.fx.render(frame.buffer_mut(), &app.theme);
+    crate::fx::rim_light(frame.buffer_mut(), &app.theme);
+    app.fx
+        .render(frame.buffer_mut(), &app.theme, app.fx_regions);
+    app.fx.end_frame();
 }
 
 fn render_ui(frame: &mut Frame<'_>, app: &mut TuiApp) {
@@ -31,6 +35,10 @@ fn render_ui(frame: &mut Frame<'_>, app: &mut TuiApp) {
     let area = frame.area();
     app.terminal_size = (area.width, area.height);
     app.hitboxes = RenderHitboxes::default();
+    app.fx_regions = crate::fx::Regions {
+        body: area,
+        ..Default::default()
+    };
 
     if area.width < 4 || area.height < 3 {
         let minimal = truncate_to_width(app.active_view.title(), usize::from(area.width));
@@ -66,8 +74,10 @@ fn render_ui(frame: &mut Frame<'_>, app: &mut TuiApp) {
 
     render_header(frame, app, chunks[0]);
     render_active_view(frame, app, chunks[1], false);
+    app.fx_regions.body = chunks[1];
     if show_footer && chunks.len() >= 3 {
         render_footer(frame, app, chunks[2]);
+        app.fx_regions.footer = Some(chunks[2]);
     }
 
     render_active_overlay(frame, app, area);
@@ -90,6 +100,27 @@ fn render_header(frame: &mut Frame<'_>, app: &mut TuiApp, area: Rect) {
     let theme = &app.theme;
     let mut spans: Vec<Span<'static>> = Vec::new();
     let mut used = 0usize;
+
+    // Wide terminals lead with the gradient wordmark.
+    if width >= 112 {
+        let word = "TDL-NEXT";
+        spans.push(Span::raw(" "));
+        for (i, ch) in word.chars().enumerate() {
+            let t = i as f32 / (word.len() - 1) as f32;
+            spans.push(Span::styled(
+                ch.to_string(),
+                theme.ink(t).add_modifier(Modifier::BOLD),
+            ));
+        }
+        spans.push(Span::styled("  │ ", theme.muted));
+        app.fx_regions.brand = Some(Rect {
+            x: area.x + 1,
+            y: area.y,
+            width: 8,
+            height: 1,
+        });
+        used = 13;
+    }
 
     if width >= 72 {
         for view in TuiView::ALL {

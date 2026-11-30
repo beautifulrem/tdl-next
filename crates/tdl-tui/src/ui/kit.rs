@@ -8,6 +8,7 @@ use ratatui::widgets::{Block, BorderType, Paragraph};
 use tdl_core::TransferState;
 use tdl_core::brand;
 
+use crate::fx::Fx;
 use crate::text::{display_width, truncate_to_width};
 use crate::theme::{Gradient, TuiTheme};
 use crate::ui::visible_window;
@@ -226,12 +227,21 @@ pub(crate) fn fields(theme: &TuiTheme, pairs: &[(&str, String)], width: usize) -
 pub(crate) fn empty_state(
     frame: &mut Frame<'_>,
     inner: Rect,
+    fx: &Fx,
     theme: &TuiTheme,
     headline: &str,
     hint: Line<'static>,
 ) {
     let width = usize::from(inner.width);
     let top = usize::from(inner.height.saturating_sub(2) / 3);
+    // Plasma backdrop around, never under, the message rows.
+    let first = inner.y + top as u16;
+    fx.plasma(
+        frame.buffer_mut(),
+        theme,
+        inner,
+        (first.saturating_sub(1), first + 2),
+    );
     let mut lines = vec![Line::raw(""); top];
     lines.push(Line::styled(truncate_to_width(headline, width), theme.base));
     lines.push(hint);

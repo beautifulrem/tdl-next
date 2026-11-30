@@ -82,7 +82,7 @@ fn draw_chats(frame: &mut Frame<'_>, app: &TuiApp, area: Rect) -> (Option<Rect>,
                 kit::key_hints(theme, &[("R", "reload")], w).centered(),
             )
         };
-        kit::empty_state(frame, inner, theme, &headline, hint);
+        kit::empty_state(frame, inner, &app.fx, theme, &headline, hint);
         return (Some(inner), 0);
     }
 
@@ -150,23 +150,37 @@ fn draw_media(frame: &mut Frame<'_>, app: &TuiApp, area: Rect) -> (Option<Rect>,
 
     let Some(entry) = entry else {
         let hint = kit::key_hints(theme, &[("Enter", "open the selected chat")], w).centered();
-        kit::empty_state(frame, inner, theme, "Pick a chat to see its files.", hint);
+        kit::empty_state(
+            frame,
+            inner,
+            &app.fx,
+            theme,
+            "Pick a chat to see its files.",
+            hint,
+        );
         return (None, 0);
     };
     if entry.loading {
         let headline = format!("{} Loading messages…", kit::spinner(app.ticks));
-        kit::empty_state(frame, inner, theme, &headline, Line::default());
+        kit::empty_state(frame, inner, &app.fx, theme, &headline, Line::default());
         return (None, 0);
     }
     if let Some(err) = &entry.error {
         let hint =
             Line::styled(truncate_to_width(&sanitize_single_line(err), w), theme.err).centered();
-        kit::empty_state(frame, inner, theme, "Couldn't load this chat.", hint);
+        kit::empty_state(
+            frame,
+            inner,
+            &app.fx,
+            theme,
+            "Couldn't load this chat.",
+            hint,
+        );
         return (None, 0);
     }
     if !entry.loaded {
         let hint = kit::key_hints(theme, &[("Enter", "load messages")], w).centered();
-        kit::empty_state(frame, inner, theme, "Not loaded yet.", hint);
+        kit::empty_state(frame, inner, &app.fx, theme, "Not loaded yet.", hint);
         return (None, 0);
     }
 
@@ -193,7 +207,7 @@ fn draw_media(frame: &mut Frame<'_>, app: &TuiApp, area: Rect) -> (Option<Rect>,
     if media.is_empty() {
         let headline = format!("No files in the last {} messages.", entry.messages.len());
         let hint = kit::key_hints(theme, &[("R", "reload")], w).centered();
-        kit::empty_state(frame, list_area, theme, &headline, hint);
+        kit::empty_state(frame, list_area, &app.fx, theme, &headline, hint);
         return (None, 0);
     }
 

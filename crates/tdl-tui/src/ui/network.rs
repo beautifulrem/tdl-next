@@ -72,6 +72,24 @@ fn draw(frame: &mut Frame<'_>, app: &TuiApp, area: Rect) -> (Option<Rect>, usize
                 .style(theme.accent),
             spark,
         );
+        // Heat shading: low bars in Telegram blue, peaks in Rust orange.
+        let inner = Rect {
+            x: spark.x + 1,
+            y: spark.y + 1,
+            width: spark.width.saturating_sub(2),
+            height: spark.height.saturating_sub(2),
+        };
+        let rows = f32::from(inner.height.max(2) - 1);
+        let buf = frame.buffer_mut();
+        for y in inner.top()..inner.bottom() {
+            let heat = theme.ink(1.0 - f32::from(y - inner.y) / rows);
+            for x in inner.left()..inner.right() {
+                if buf[(x, y)].symbol() != " " {
+                    let style = buf[(x, y)].style().patch(heat);
+                    buf[(x, y)].set_style(style);
+                }
+            }
+        }
         body
     } else {
         area

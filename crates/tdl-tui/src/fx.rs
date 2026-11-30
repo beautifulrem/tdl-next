@@ -32,24 +32,58 @@ pub const SPLASH_MIN: (u16, u16) = (60, 14);
 
 const SCRAMBLE_GLYPHS: [char; 12] = ['▖', '▗', '▘', '▝', '▚', '▞', '▙', '▛', '▜', '▟', '▓', '▒'];
 
+const TRANSITION: f32 = 280.0;
+const TOAST: f32 = 300.0;
+const FIREWORKS: f32 = 2000.0;
+/// Empty-state plasma drifts this long, then holds its last frame as a still backdrop.
+const PLASMA: f32 = 6000.0;
+
+/// Screen regions the in-app effects act on, recorded while the UI renders.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Regions {
+    pub body: Rect,
+    pub footer: Option<Rect>,
+    pub brand: Option<Rect>,
+}
+
 /// Running effects and their clock.
 #[derive(Debug, Default)]
 pub struct Fx {
+    /// In-app effects run only when the run loop enables them (not in tests, not with
+    /// `--no-animation`).
+    enabled: bool,
     now: Duration,
     splash: Option<Duration>,
     banner_text: (String, String, String),
+    transition: Option<Duration>,
+    toast: Option<Duration>,
+    fireworks: Option<Duration>,
+    plasma: Option<Duration>,
+    /// Set by empty states drawn this frame; read back after the frame.
+    plasma_wanted: std::cell::Cell<bool>,
 }
 
 impl Fx {
+    pub fn enable(&mut self) {
+        self.enabled = true;
+    }
+
+    fn age(&self, start: Option<Duration>) -> Option<f32> {
+        start.map(|s| ms(self.now - s))
+    }
+
     /// Advances the effect clock and retires finished effects.
     pub fn advance(&mut self, dt: Duration) {
         self.now += dt;
-        if self
-            .splash
-            .is_some_and(|start| ms(self.now - start) >= SPLASH_END)
-        {
-            self.splash = None;
-        }
+        let over = |start: &mut Option<Duration>, len: f32, now: Duration| {
+            if start.is_some_and(|s| ms(now - s) >= len) {
+                *start = None;
+            }
+        };
+        over(&mut self.splash, SPLASH_END, self.now);
+        over(&mut self.transition, TRANSITION, self.now);
+        over(&mut self.toast, TOAST, self.now);
+        over(&mut self.fireworks, FIREWORKS, self.now);
     }
 
     /// Starts the startup banner with its label, version and subtitle.
@@ -63,16 +97,246 @@ impl Fx {
         self.splash.take().is_some()
     }
 
+    /// A scanline sweeps down the new view, decrypting it.
+    pub fn view_changed(&mut self) {
+        if self.enabled && self.splash.is_none() {
+            self.transition = Some(self.now);
+        }
+    }
+
+    /// A new toast types itself in.
+    pub fn toast_shown(&mut self) {
+        if self.enabled {
+            self.toast = Some(self.now);
+        }
+    }
+
+    /// Celebrates a drained queue.
+    pub fn fireworks(&mut self) {
+        if self.enabled {
+            self.fireworks = Some(self.now);
+        }
+    }
+
+    /// Called after each frame: starts the plasma when an empty state appeared and drops
+    /// it when none is on screen.
+    pub fn end_frame(&mut self) {
+        if self.plasma_wanted.replace(false) {
+            if self.enabled && self.plasma.is_none() {
+                self.plasma = Some(self.now);
+            }
+        } else {
+            self.plasma = None;
+        }
+    }
+
     /// Whether an effect needs frames at [`FRAME`] pace.
     pub fn is_live(&self) -> bool {
         self.splash.is_some()
+            || self.transition.is_some()
+            || self.toast.is_some()
+            || self.fireworks.is_some()
+            || self.age(self.plasma).is_some_and(|t| t < PLASMA)
     }
 
     /// Paints running effects over the finished UI frame.
-    pub fn render(&self, buf: &mut Buffer, theme: &TuiTheme) {
+    pub fn render(&self, buf: &mut Buffer, theme: &TuiTheme, regions: Regions) {
+        if let Some(t) = self.age(self.transition) {
+            scanline(buf, theme, regions.body, t / TRANSITION);
+            if let Some(brand) = regions.brand {
+                sweep(buf, theme, brand, t / TRANSITION);
+            }
+        }
+        if let (Some(t), Some(footer)) = (self.age(self.toast), regions.footer) {
+            decrypt_row(buf, theme, footer, t / TOAST, (t / 40.0) as u32);
+        }
+        if let Some(t) = self.age(self.fireworks) {
+            fireworks(buf, theme, regions.body, t);
+        }
         if let Some(start) = self.splash {
             let (label, version, subtitle) = &self.banner_text;
             splash(buf, theme, ms(self.now - start), label, version, subtitle);
+        }
+    }
+
+    /// Paints the empty-state plasma into the blank cells of `area`, keeping `keep` rows
+    /// clear for the message.
+    pub fn plasma(&self, buf: &mut Buffer, theme: &TuiTheme, area: Rect, keep: (u16, u16)) {
+        self.plasma_wanted.set(true);
+        if let Some(t) = self.age(self.plasma) {
+            plasma(buf, theme, area, keep, t.min(PLASMA) / 1000.0);
+        }
+    }
+}
+
+/// Rim light: on truecolor terminals every accent cell (focused borders, keys, the active
+/// tab, bars) takes the brand gradient by column, so the whole frame shares one light.
+pub fn rim_light(buf: &mut Buffer, theme: &TuiTheme) {
+    if theme.gradient != crate::theme::Gradient::Rgb {
+        return;
+    }
+    let area = buf.area;
+    let span = f32::from(area.width.max(2) - 1);
+    for y in area.top()..area.bottom() {
+        for x in area.left()..area.right() {
+            let cell = &mut buf[(x, y)];
+            if cell.fg == ratatui::style::Color::Cyan {
+                let style = cell.style().patch(theme.ink(f32::from(x - area.x) / span));
+                cell.set_style(style);
+            }
+        }
+    }
+}
+
+/// A blank cell with blank neighbors, so effects never land inside a line of text.
+fn open(buf: &Buffer, x: u16, y: u16) -> bool {
+    let blank = |x: u16| !buf.area.contains((x, y).into()) || buf[(x, y)].symbol() == " ";
+    buf.area.contains((x, y).into()) && blank(x) && blank(x.wrapping_sub(1)) && blank(x + 1)
+}
+
+fn scramble(x: u16, y: u16, frame: u32) -> char {
+    let pick = (noise(x, y, frame) * SCRAMBLE_GLYPHS.len() as f32) as usize;
+    SCRAMBLE_GLYPHS[pick.min(SCRAMBLE_GLYPHS.len() - 1)]
+}
+
+/// Hologram boot: rows below a bright scanline still show encrypted noise.
+fn scanline(buf: &mut Buffer, theme: &TuiTheme, area: Rect, p: f32) {
+    let scan = area.y + (ease_out(p) * f32::from(area.height)) as u16;
+    let frame = (p * 12.0) as u32;
+    let span = f32::from(area.width.max(2) - 1);
+    for y in scan..area.bottom() {
+        for x in area.left()..area.right() {
+            let hue = f32::from(x - area.x) / span;
+            let cell = &mut buf[(x, y)];
+            if y == scan {
+                if cell.symbol() == " " {
+                    cell.set_char('─');
+                }
+                cell.set_style(Style::reset().patch(theme.shine(hue, 0.8)));
+            } else if cell.symbol() == " " || noise(x, y, frame) < 0.45 {
+                cell.reset();
+            } else {
+                cell.set_char(scramble(x, y, frame))
+                    .set_style(Style::reset().patch(theme.ink(hue).add_modifier(Modifier::DIM)));
+            }
+        }
+    }
+}
+
+/// A light band crossing `area` once.
+fn sweep(buf: &mut Buffer, theme: &TuiTheme, area: Rect, p: f32) {
+    let band = p * f32::from(area.width + 6) - 3.0;
+    let span = f32::from(area.width.max(2) - 1);
+    for x in area.left()..area.right() {
+        let strength = 1.0 - (f32::from(x - area.x) - band).abs() / 2.5;
+        if strength > 0.0 {
+            let hue = f32::from(x - area.x) / span;
+            let cell = &mut buf[(x, area.y)];
+            let style = cell.style().patch(theme.shine(hue, strength));
+            cell.set_style(style);
+        }
+    }
+}
+
+/// Text left of the reveal point shows; the rest flickers as noise.
+fn decrypt_row(buf: &mut Buffer, theme: &TuiTheme, area: Rect, p: f32, frame: u32) {
+    let reveal = area.x + (ease_out(p) * f32::from(area.width)) as u16;
+    for x in reveal..area.right() {
+        let cell = &mut buf[(x, area.y)];
+        if cell.symbol() != " " {
+            cell.set_char(scramble(x, area.y, frame))
+                .set_style(Style::reset().patch(theme.muted));
+        }
+    }
+}
+
+/// Three rockets rise and burst into sparks that fall under gravity, drawn only into blank
+/// cells so no data is covered.
+fn fireworks(buf: &mut Buffer, theme: &TuiTheme, area: Rect, t: f32) {
+    const BURSTS: [(f32, f32, f32, f32); 3] = [
+        (0.0, 0.28, 0.35, 0.1),
+        (330.0, 0.62, 0.25, 0.55),
+        (650.0, 0.82, 0.42, 0.9),
+    ];
+    const RISE: f32 = 260.0;
+    const PARTICLES: u16 = 30;
+    let (w, h) = (f32::from(area.width), f32::from(area.height));
+    // Judge free space on the UI as drawn, not on sparks placed this frame.
+    let ui = buf.clone();
+    let mut dot = |x: f32, y: f32, ch: char, style: Style| {
+        if x < f32::from(area.left()) || y < f32::from(area.top()) {
+            return;
+        }
+        let (x, y) = (x as u16, y as u16);
+        if area.contains((x, y).into()) && open(&ui, x, y) {
+            buf[(x, y)]
+                .set_char(ch)
+                .set_style(Style::reset().patch(style));
+        }
+    };
+    for (k, &(at, fx, fy, hue)) in BURSTS.iter().enumerate() {
+        let age = t - at;
+        let (cx, cy) = (f32::from(area.x) + w * fx, f32::from(area.y) + h * fy);
+        if (0.0..RISE).contains(&age) {
+            let y =
+                f32::from(area.bottom()) - (f32::from(area.bottom()) - cy) * ease_out(age / RISE);
+            dot(cx, y, '•', theme.shine(hue, 0.6));
+            dot(cx, y + 1.0, '·', theme.ink(hue).add_modifier(Modifier::DIM));
+            continue;
+        }
+        let age = (age - RISE) / 1000.0;
+        if !(0.0..1.2).contains(&age) {
+            continue;
+        }
+        for i in 0..PARTICLES {
+            let angle = std::f32::consts::TAU * f32::from(i) / f32::from(PARTICLES)
+                + noise(i, k as u16, 5) * 0.3;
+            let speed = 9.0 + noise(i, k as u16, 6) * 7.0;
+            // Cells are about twice as tall as wide.
+            let x = cx + angle.cos() * speed * 2.0 * age;
+            let y = cy + angle.sin() * speed * age + 7.0 * age * age;
+            let life = age / 1.2;
+            let ch = if life < 0.3 {
+                '*'
+            } else if life < 0.6 {
+                '+'
+            } else {
+                '·'
+            };
+            let mut style = theme.shine((hue + f32::from(i) / 120.0).min(1.0), 1.0 - life * 1.6);
+            if life > 0.6 {
+                style = theme.ink(hue).add_modifier(Modifier::DIM);
+            }
+            dot(x, y, ch, style);
+        }
+    }
+}
+
+/// Classic demoscene plasma, sampled sparsely into dots so it reads as texture, not noise.
+fn plasma(buf: &mut Buffer, theme: &TuiTheme, area: Rect, keep: (u16, u16), t: f32) {
+    let (cx, cy) = (f32::from(area.width) / 2.0, f32::from(area.height) / 2.0);
+    for y in area.top()..area.bottom() {
+        if (keep.0..=keep.1).contains(&y) {
+            continue;
+        }
+        for x in area.left()..area.right() {
+            let (fx, fy) = (f32::from(x - area.x), f32::from(y - area.y) * 2.0);
+            let v = (fx * 0.11 + t * 0.9).sin()
+                + (fy * 0.17 - t * 0.6).sin()
+                + ((fx + fy) * 0.07 + t * 0.4).sin()
+                + (((fx - cx).powi(2) + (fy - cy * 2.0).powi(2)).sqrt() * 0.12 - t).sin();
+            let v = (v + 4.0) / 8.0;
+            let ch = match v {
+                v if v > 0.82 => '•',
+                v if v > 0.72 => '∙',
+                v if v > 0.64 => '·',
+                _ => continue,
+            };
+            if open(buf, x, y) {
+                buf[(x, y)]
+                    .set_char(ch)
+                    .set_style(Style::reset().patch(theme.ink(v).add_modifier(Modifier::DIM)));
+            }
         }
     }
 }
@@ -289,7 +553,7 @@ mod tests {
         );
         fx.advance(Duration::from_millis(t));
         let mut buf = Buffer::empty(Rect::new(0, 0, 90, 24));
-        fx.render(&mut buf, theme);
+        fx.render(&mut buf, theme, Regions::default());
         buf
     }
 
@@ -324,11 +588,50 @@ mod tests {
         assert!(!fx.is_live(), "the splash must end on its own");
         let mut buf = Buffer::empty(Rect::new(0, 0, 90, 24));
         buf.set_string(0, 0, "ui", Style::new());
-        fx.render(&mut buf, &theme);
+        fx.render(&mut buf, &theme, Regions::default());
         assert_eq!(
             buf[(0, 0)].symbol(),
             "u",
             "a finished splash leaves the UI alone"
         );
+    }
+
+    #[test]
+    fn in_app_effects_wait_for_enable_and_never_cover_text() {
+        let mut fx = Fx::default();
+        fx.view_changed();
+        fx.fireworks();
+        assert!(!fx.is_live(), "effects stay off until enabled");
+
+        fx.enable();
+        fx.fireworks();
+        let area = Rect::new(0, 0, 60, 16);
+        let regions = Regions {
+            body: area,
+            ..Regions::default()
+        };
+        for (mode, truecolor) in [(TuiColorMode::Color, true), (TuiColorMode::Mono, false)] {
+            let theme = TuiTheme::from_mode(mode).with_truecolor(truecolor);
+            let mut fx = Fx::default();
+            fx.enable();
+            fx.fireworks();
+            for step in 0..60 {
+                fx.advance(Duration::from_millis(33));
+                let mut buf = Buffer::empty(area);
+                buf.set_string(2, 5, "keep me", Style::new());
+                fx.plasma(&mut buf, &theme, area, (0, 0));
+                fx.render(&mut buf, &theme, regions);
+                fx.end_frame();
+                let row: String = (2..9).map(|x| buf[(x, 5)].symbol().to_string()).collect();
+                assert_eq!(row, "keep me", "step {step}");
+                for cell in buf.content() {
+                    assert_eq!(cell.bg, Color::Reset);
+                    if mode == TuiColorMode::Mono {
+                        assert_eq!(cell.fg, Color::Reset);
+                    }
+                }
+            }
+            assert!(fx.is_live(), "plasma keeps drifting for a while");
+        }
     }
 }

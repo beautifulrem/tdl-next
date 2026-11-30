@@ -59,7 +59,14 @@ fn draw(frame: &mut Frame<'_>, app: &TuiApp, area: Rect) -> (Option<Rect>, usize
             theme.muted,
         )
         .centered();
-        kit::empty_state(frame, inner, theme, "No finished transfers yet.", hint);
+        kit::empty_state(
+            frame,
+            inner,
+            &app.fx,
+            theme,
+            "No finished transfers yet.",
+            hint,
+        );
         return (Some(inner), 0);
     }
 

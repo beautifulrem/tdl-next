@@ -95,7 +95,7 @@ fn draw(frame: &mut Frame<'_>, app: &TuiApp, area: Rect) -> (Option<Rect>, usize
             w,
         )
         .centered();
-        kit::empty_state(frame, inner, theme, "No accounts yet.", hint);
+        kit::empty_state(frame, inner, &app.fx, theme, "No accounts yet.", hint);
         return (Some(inner), 0);
     }
 

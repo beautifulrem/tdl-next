@@ -22,9 +22,19 @@ Requires an interactive terminal on both `stdin` and `stdout` (exits with code `
 
 On terminals at least 60×14, `tdln tui` opens with a 1.6-second banner while the first data loads. The TDL-NEXT letters start as dim noise. A laser then crosses them, forging each column white-hot and throwing sparks. A light band sweeps over the finished word as the Telegram-blue-to-Rust-orange gradient settles, and the screen dissolves into the UI. Any key or click skips it and still does its job. `--no-animation` turns it off.
 
+## Motion and light
+
+- **View switch:** a scanline sweeps down the new view, decrypting it row by row, while a light band crosses the header wordmark.
+- **Toasts:** confirmations and errors type themselves in.
+- **Queue drained:** fireworks burst over empty space when the last running transfer finishes.
+- **Empty views:** a slow plasma texture drifts behind the message for a few seconds, then holds still.
+- **Truecolor terminals:** focused borders, keys, the active tab, and progress bars share one blue-to-orange gradient across the screen, and the Network throughput chart shades from blue lows to orange peaks.
+
+Effects draw only into blank cells and never paint backgrounds. They run on their own 33 ms frame clock and stop when finished, so an idle screen costs nothing. `--no-animation` turns all motion off.
+
 ## Layout
 
-- The header lists the six views, the combined transfer speed, and the active namespace. Narrow terminals keep only the current view's name, then drop the speed.
+- The header lists the six views (led by a gradient TDL-NEXT wordmark from 112 columns), the combined transfer speed, and the active namespace. Narrow terminals keep only the current view's name, then drop the speed.
 - The footer shows the keys that act on the current view, with `? help` on the right. Confirmations replace the hints for about five seconds and errors stay until replaced; a kept `/` filter stays visible beside them.
 - Lists share one layout: a dim column header, a state glyph (spinner while running, `○` queued, `‖` paused, `◷` waiting on a rate limit, `✓` done, `✗` failed, `⊘` canceled), and reverse-video selection.
 

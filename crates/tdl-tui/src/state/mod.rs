@@ -86,6 +86,11 @@ pub struct TuiApp {
     /// Ticks since start; drives spinners.
     pub ticks: u64,
     pub(crate) fx: crate::fx::Fx,
+    pub(crate) fx_regions: crate::fx::Regions,
+    /// The last status message an effect has seen, to spot new toasts.
+    fx_toast_seen: Option<String>,
+    /// A transfer finished since the queue was last idle.
+    fx_completed: bool,
 
     // Suppresses un-namespaced telemetry from the previous engine until the switched namespace confirms.
     pending_namespace_switch: bool,
@@ -120,6 +125,9 @@ impl TuiApp {
             auth_pending: false,
             ticks: 0,
             fx: crate::fx::Fx::default(),
+            fx_regions: crate::fx::Regions::default(),
+            fx_toast_seen: None,
+            fx_completed: false,
             live_snapshots: HashMap::new(),
             persisted_tasks: HashMap::new(),
             external_transfer_samples: HashMap::new(),
@@ -163,6 +171,7 @@ impl TuiApp {
         if view != self.active_view {
             self.filter_active = false;
             self.filter_query.clear();
+            self.fx.view_changed();
         }
         self.active_view = view;
         self.clamp_selections();
@@ -247,6 +256,15 @@ impl TuiApp {
             self.throughput_history.pop_front();
         }
         self.throughput_history.push_back(total_bps);
+        if self.fx_completed
+            && !self
+                .live_snapshots
+                .values()
+                .any(|s| s.namespace == self.active_namespace && s.state.is_active())
+        {
+            self.fx_completed = false;
+            self.fx.fireworks();
+        }
         expired
     }
 
@@ -257,6 +275,22 @@ impl TuiApp {
             concat!("v", env!("CARGO_PKG_VERSION")),
             "Fast, resumable Telegram media transfers",
         );
+    }
+
+    /// Turns on in-app motion (view transitions, toasts, fireworks, plasma).
+    pub fn enable_effects(&mut self) {
+        self.fx.enable();
+    }
+
+    /// Notes effect triggers that only show up in rendered state; called once per frame.
+    pub(crate) fn observe_for_effects(&mut self) {
+        let msg = self.status.as_ref().map(|b| &b.message);
+        if msg != self.fx_toast_seen.as_ref() {
+            self.fx_toast_seen = msg.cloned();
+            if msg.is_some() {
+                self.fx.toast_shown();
+            }
+        }
     }
 
     /// Moves effect time forward; the run loop calls this at frame pace while
@@ -335,6 +369,7 @@ impl TuiApp {
             EngineEvent::TaskStateChanged {
                 task_id, to, at_ms, ..
             } => {
+                self.fx_completed |= to == TransferState::Completed;
                 if let Some(snap) = self.live_snapshots.get_mut(&task_id) {
                     snap.state = to;
                     snap.updated_at_ms = at_ms;
@@ -362,6 +397,7 @@ impl TuiApp {
                     task.state = snap.state;
                     task.updated_at_ms = snap.updated_at_ms;
                 }
+                self.fx_completed |= snap.state == TransferState::Completed;
                 self.live_snapshots.insert(snap.task_id, snap);
                 needs_clamp = state_changed;
             }

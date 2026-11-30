@@ -40,7 +40,14 @@ fn draw(frame: &mut Frame<'_>, app: &TuiApp, area: Rect) -> (Option<Rect>, usize
             usize::from(inner.width),
         )
         .centered();
-        kit::empty_state(frame, inner, &app.theme, "Nothing is downloading.", hint);
+        kit::empty_state(
+            frame,
+            inner,
+            &app.fx,
+            &app.theme,
+            "Nothing is downloading.",
+            hint,
+        );
         return (Some(inner), 0);
     }
 
