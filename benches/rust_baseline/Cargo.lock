@@ -3876,6 +3876,7 @@ dependencies = [
  "tokio-socks",
  "tracing",
  "url",
+ "zeroize",
 ]
 
 [[package]]
