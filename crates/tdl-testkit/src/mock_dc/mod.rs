@@ -199,7 +199,10 @@ impl MockTelegramCluster {
     }
 
     /// Upserts a participant user from partial fields without clobbering existing metadata when omitted.
-    #[allow(clippy::too_many_arguments)]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "call shape mirrors the service/protocol layer; a parameter struct would be forwarding boilerplate"
+    )]
     pub async fn upsert_participant_user(
         &self,
         id: i64,

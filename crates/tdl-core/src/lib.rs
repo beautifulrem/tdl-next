@@ -1,7 +1,9 @@
 //! Pure-domain core library for TDL Next.
 //!
 //! Contains zero UI (`clap`, `ratatui`, `crossterm`), HTTP (`axum`, `hyper`, `reqwest`),
-//! SQLite, or MTProto-backend-specific (`grammers-*`) dependencies or exports.
+//! or SQLite dependencies. Wire-level value types are re-exported from `tdl-protocol`
+//! (so this crate links the protocol stack), while `grammers-*` backend types stay
+//! private to `tdl-protocol`.
 
 pub mod brand;
 pub mod chunk;

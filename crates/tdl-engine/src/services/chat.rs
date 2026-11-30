@@ -354,7 +354,10 @@ pub(crate) async fn export_chat(
     res
 }
 
-#[allow(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "call shape mirrors the service/protocol layer; a parameter struct would be forwarding boilerplate"
+)]
 async fn stream_export_chat_to_file(
     engine: &EngineHandle,
     peer: &tdl_protocol::PeerRefData,

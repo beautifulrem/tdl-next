@@ -14,7 +14,6 @@ use super::state::MockClusterShared;
 use super::transport::RpcDispatchOutcome;
 use super::types::{MockAuthConfig, MockUserSpec};
 
-#[allow(clippy::too_many_arguments)]
 pub(super) async fn try_dispatch_auth(
     cid: u32,
     cur: &mut Cursor<'_>,
@@ -499,7 +498,10 @@ fn srp_compute_g_b(
     srp_pad256(&g_b.to_bytes_be()).to_vec()
 }
 
-#[allow(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "call shape mirrors the service/protocol layer; a parameter struct would be forwarding boilerplate"
+)]
 fn srp_verify_m1(
     password: &[u8],
     salt1: &[u8],

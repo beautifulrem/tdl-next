@@ -174,7 +174,10 @@ pub(super) struct MockClusterShared {
 }
 
 impl MockClusterShared {
-    #[allow(clippy::too_many_arguments)]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "call shape mirrors the service/protocol layer; a parameter struct would be forwarding boilerplate"
+    )]
     pub(super) fn new(
         dc1_addr: SocketAddr,
         dc1_media_addr: SocketAddr,
@@ -263,7 +266,10 @@ impl MockClusterShared {
         }
     }
 
-    #[allow(clippy::too_many_arguments)]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "call shape mirrors the service/protocol layer; a parameter struct would be forwarding boilerplate"
+    )]
     pub(super) async fn upsert_participant_user(
         &self,
         id: i64,

@@ -251,7 +251,15 @@ async fn run_event_loop_with_terminal<B>(
     config: &TuiConfig,
     cancel: &CancelToken,
     mut ev_rx: tokio::sync::mpsc::Receiver<std::io::Result<Event>>,
-    #[cfg_attr(not(unix), allow(unused_mut, unused_variables))] mut signals: EventSignals,
+    #[cfg_attr(
+        not(unix),
+        expect(
+            unused_mut,
+            unused_variables,
+            reason = "signal stream is only consumed on unix"
+        )
+    )]
+    mut signals: EventSignals,
 ) -> Result<TuiExit, TuiError>
 where
     B: ratatui::backend::Backend,

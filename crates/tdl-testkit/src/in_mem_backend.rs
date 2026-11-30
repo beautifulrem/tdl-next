@@ -136,7 +136,10 @@ pub trait InMemHooks: Send + Sync {
         None
     }
 
-    #[allow(clippy::too_many_arguments)]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "call shape mirrors the service/protocol layer; a parameter struct would be forwarding boilerplate"
+    )]
     async fn on_get_file_chunk(
         &self,
         _lease: &LaneLease,

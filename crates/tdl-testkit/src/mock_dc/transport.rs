@@ -337,7 +337,10 @@ async fn handle_dc_connection(
     Ok(())
 }
 
-#[allow(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "call shape mirrors the service/protocol layer; a parameter struct would be forwarding boilerplate"
+)]
 async fn dispatch_rpc(
     dc_id: i32,
     port: u16,

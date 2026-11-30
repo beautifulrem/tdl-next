@@ -188,7 +188,10 @@ pub trait MediaPool: Send + Sync {
 
     /// Downloads an aligned file chunk over the leased media lane (`upload.getFile`),
     /// optionally wrapped in `invokeWithTakeout`.
-    #[allow(clippy::too_many_arguments)]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "call shape mirrors the service/protocol layer; a parameter struct would be forwarding boilerplate"
+    )]
     async fn get_file_chunk(
         &self,
         lease: &LaneLease,

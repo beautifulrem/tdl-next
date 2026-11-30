@@ -14,7 +14,10 @@ use super::tl_builders::{
     extract_input_peer_id_with_self,
 };
 
-#[allow(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "call shape mirrors the service/protocol layer; a parameter struct would be forwarding boilerplate"
+)]
 pub(super) async fn handle_history_or_replies(
     req_msg_id: i64,
     peer: &tl::enums::InputPeer,
@@ -135,7 +138,10 @@ pub(super) async fn build_mock_messages_any_peer(
     render_mock_messages_with_peers(&specs, shared).await
 }
 
-#[allow(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "call shape mirrors the service/protocol layer; a parameter struct would be forwarding boilerplate"
+)]
 async fn query_mock_history(
     peer_id: Option<i64>,
     reply_thread_id: Option<i32>,

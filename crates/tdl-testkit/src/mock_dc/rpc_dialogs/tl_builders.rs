@@ -45,7 +45,10 @@ pub(super) fn build_forbidden_channel(id: i64, title: String) -> tl::enums::Chat
     })
 }
 
-#[allow(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "call shape mirrors the service/protocol layer; a parameter struct would be forwarding boilerplate"
+)]
 pub(super) fn build_tl_message(
     id: i32,
     peer_id: tl::enums::Peer,

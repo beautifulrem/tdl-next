@@ -107,7 +107,10 @@ pub(crate) fn spawn_single_range_stream(
     })
 }
 
-#[allow(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "call shape mirrors the service/protocol layer; a parameter struct would be forwarding boilerplate"
+)]
 pub(crate) fn spawn_multi_range_stream(
     dialog_id: i64,
     message_id: i32,
@@ -145,7 +148,10 @@ pub(crate) fn spawn_multi_range_stream(
     })
 }
 
-#[allow(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "call shape mirrors the service/protocol layer; a parameter struct would be forwarding boilerplate"
+)]
 async fn stream_range_slice(
     dialog_id: i64,
     message_id: i32,

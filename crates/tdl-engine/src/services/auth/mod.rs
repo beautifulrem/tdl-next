@@ -315,7 +315,10 @@ async fn persist_auth_session(
     })
 }
 
-#[allow(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "call shape mirrors the service/protocol layer; a parameter struct would be forwarding boilerplate"
+)]
 pub(super) async fn persist_snapshot_and_profile(
     engine: &EngineHandle,
     ns: &Namespace,

@@ -142,7 +142,10 @@ pub fn parse_checksums_txt(raw: &str) -> Result<HashMap<String, String>, EngineE
     Ok(map)
 }
 
-#[allow(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "call shape mirrors the service/protocol layer; a parameter struct would be forwarding boilerplate"
+)]
 pub(super) async fn verify_release_signature(
     engine: &EngineHandle,
     client: &reqwest::Client,

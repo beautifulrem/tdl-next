@@ -170,7 +170,10 @@ pub(crate) async fn submit_download(
     res
 }
 
-#[allow(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "call shape mirrors the service/protocol layer; a parameter struct would be forwarding boilerplate"
+)]
 async fn execute_download_plan(
     engine: &EngineHandle,
     opts: &DownloadOptions,

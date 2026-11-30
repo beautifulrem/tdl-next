@@ -1,5 +1,5 @@
-//! Coalesced inline progress rendering for `stderr` (`F27`): event state in [`state`],
-//! offscreen rendering in [`render`], platform probes in [`sys`], and the live draw loop
+//! Coalesced inline progress rendering for `stderr` (`F27`): event state in `state`,
+//! offscreen rendering in `render`, platform probes in `sys`, and the live draw loop
 //! here.
 
 mod render;

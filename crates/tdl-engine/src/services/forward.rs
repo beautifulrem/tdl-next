@@ -284,7 +284,10 @@ pub(crate) async fn submit_forward(
 
 type EditedCaption = Option<(String, Vec<MessageEntityData>)>;
 
-#[allow(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "call shape mirrors the service/protocol layer; a parameter struct would be forwarding boilerplate"
+)]
 async fn clone_unit(
     engine: &EngineHandle,
     opts: &ForwardOptions,

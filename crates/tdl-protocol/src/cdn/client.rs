@@ -221,7 +221,10 @@ impl CdnClient {
     /// Downloads, decrypts, and SHA-256 verifies a CDN chunk, handling
     /// `cdnFileReuploadNeeded`, missing `FileHash`es, and automatic fallback to
     /// the master DC on hash mismatch or CDN token errors.
-    #[allow(clippy::too_many_arguments)]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "call shape mirrors the service/protocol layer; a parameter struct would be forwarding boilerplate"
+    )]
     pub(crate) async fn fetch_cdn_chunk_with_fallback(
         &self,
         main_handle: &SenderPoolHandle,
@@ -300,7 +303,10 @@ impl CdnClient {
         }
     }
 
-    #[allow(clippy::too_many_arguments)]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "call shape mirrors the service/protocol layer; a parameter struct would be forwarding boilerplate"
+    )]
     async fn try_cdn_fetch(
         &self,
         main_handle: &SenderPoolHandle,
