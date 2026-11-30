@@ -149,7 +149,8 @@ def test_f26_t1_doctor_human_and_json_diagnostics(runner, sandbox) -> None:
 
 
 def test_f26_t1_no_color_and_non_tty_stdout_stderr_separation(runner) -> None:
-    pipe_env = {"NO_COLOR": "1", "TERM": "dumb"}
+    # The closed local endpoint keeps doctor's DC probe off real Telegram DCs.
+    pipe_env = {"NO_COLOR": "1", "TERM": "dumb", "TDLN_MTPROTO_ENDPOINT": "127.0.0.1:9"}
     for args in (["--help"], ["version"], ["doctor", "--json"]):
         res = runner.run(args, input_text="", env=pipe_env).assert_ok()
         assert not has_ansi_csi(res.stdout), f"Unexpected ANSI CSI in stdout for {args!r}"

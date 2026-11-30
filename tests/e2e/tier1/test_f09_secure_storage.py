@@ -161,7 +161,9 @@ def test_f09_t1_doctor_reports_storage_and_keyring_status(
     runner: TdlRunner,
     sandbox: Sandbox,
 ) -> None:
-    res = runner.run(["doctor", "--json"], env=headless_env(sandbox)).assert_ok()
+    # The closed local endpoint keeps doctor's DC probe off real Telegram DCs.
+    env = headless_env(sandbox, {"TDLN_MTPROTO_ENDPOINT": "127.0.0.1:9"})
+    res = runner.run(["doctor", "--json"], env=env).assert_ok()
     payload = res.json()
     assert isinstance(payload, (dict, list))
     lower_out = res.stdout.lower()

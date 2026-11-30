@@ -56,6 +56,8 @@ fn binary_honors_boolish_envs_jsonl_single_line_and_api_id_validation() {
             .env("HOME", tmp.path())
             .env("TDLN_DATA_DIR", tmp.path())
             .env("TDLN_DISABLE_KEYRING", "1")
+            // Keep doctor's DC probe on a closed local port instead of a real DC.
+            .env("TDLN_MTPROTO_ENDPOINT", "127.0.0.1:9")
             .output()
             .expect("run jsonl command");
         assert!(

@@ -31,7 +31,7 @@ struct NetworkProbeSummary {
 }
 
 async fn probe_tcp(target: &str) -> EndpointProbe {
-    match tokio::time::timeout(Duration::from_millis(350), TcpStream::connect(target)).await {
+    match tokio::time::timeout(Duration::from_secs(3), TcpStream::connect(target)).await {
         Ok(Ok(_stream)) => EndpointProbe {
             target: target.to_string(),
             reachable: true,
@@ -77,7 +77,21 @@ pub async fn run(
         )
         .await?;
 
-        let mtproto_probe = match boot.app.mtproto_endpoint {
+        // Without a proxy, probe the home DC itself so an unreachable network is not
+        // reported as healthy; behind a proxy the proxy probe below stands in for it.
+        let mtproto_target = match (boot.app.mtproto_endpoint, &boot.app.proxy) {
+            (Some(addr), _) => Some(addr),
+            (None, ProxyConfig::Direct) => {
+                let backend = boot.engine.backend();
+                backend
+                    .dc_options()
+                    .await
+                    .ok()
+                    .and_then(|table| table.primary_addr(backend.home_dc(), false))
+            }
+            (None, _) => None,
+        };
+        let mtproto_probe = match mtproto_target {
             Some(addr) => Some(probe_tcp(&addr.to_string()).await),
             None => None,
         };
