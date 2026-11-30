@@ -428,7 +428,7 @@ async fn pausing_a_running_download_reports_paused_not_failed() {
     }
     let banner = app.status.as_ref().expect("status banner");
     assert!(
-        !banner.is_error && banner.message.starts_with("Paused"),
+        !banner.is_error && banner.message == "Paused 'slow.bin'",
         "pause must not be reported as a failure: {banner:?}"
     );
     let part = tmp.path().join("downloads").join("slow.bin.part");

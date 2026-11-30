@@ -15,7 +15,7 @@ use tokio::sync::{broadcast, mpsc};
 use tokio::task::JoinSet;
 
 use crate::config::{TuiConfig, TuiView};
-use crate::state::{UiCommand, WorkerUpdate};
+use crate::state::{UiCommand, WorkerUpdate, task_name};
 use queries::{
     load_dialogs, refresh_accounts, refresh_network, refresh_network_metrics,
     refresh_tasks_and_history, spawn_coalesced_tasks_refresh,
@@ -772,13 +772,17 @@ fn spawn_task_control(
     let ns = ns.clone();
     let tx = update_tx.clone();
     bg_tasks.spawn(async move {
+        let name = match st.get_task(id).await {
+            Ok(Some(task)) => task_name(&task),
+            _ => id.to_string(),
+        };
         let (res, ok_verb, err_verb) = match action {
             TaskControlAction::Pause => (eng.pause_task(id).await, "Paused", "Pause"),
             TaskControlAction::Cancel => (eng.cancel_task(id).await, "Canceled", "Cancel"),
         };
         let (is_error, message) = match res {
-            Ok(()) => (false, format!("{ok_verb} task {id}")),
-            Err(err) => (true, format!("{err_verb} failed: {err}")),
+            Ok(()) => (false, format!("{ok_verb} '{name}'")),
+            Err(err) => (true, format!("{err_verb} '{name}' failed: {err}")),
         };
         let _ = tx
             .send(WorkerUpdate::StatusBanner { is_error, message })

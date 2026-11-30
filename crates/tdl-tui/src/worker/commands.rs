@@ -10,7 +10,7 @@ use tdl_storage::StorageHandle;
 use tokio::sync::mpsc;
 
 use super::queries::refresh_tasks_and_history;
-use crate::state::{WorkerUpdate, message_media_name};
+use crate::state::{WorkerUpdate, message_media_name, task_name};
 
 /// Resumes a persisted `Paused`/`Failed` download; uploads and forwards are refused because
 /// their target chat is not stored with the task.
@@ -57,8 +57,9 @@ pub(super) async fn resume_task(
             return;
         }
     };
+    let name = task_name(&task);
     let (Some(media), Some(dest)) = (task.media, task.destination) else {
-        let _ = tx.send(banner(false, format!("Task {id} queued"))).await;
+        let _ = tx.send(banner(false, format!("Queued '{name}'"))).await;
         return;
     };
     let base_dir = dest
@@ -70,9 +71,7 @@ pub(super) async fn resume_task(
         .file_name()
         .map(PathBuf::from)
         .unwrap_or_else(|| PathBuf::from("download.bin"));
-    let _ = tx
-        .send(banner(false, format!("Resumed download {id}")))
-        .await;
+    let _ = tx.send(banner(false, format!("Resumed '{name}'"))).await;
     if let Err(err) = eng
         .run_download(
             KernelDownloadRequest {
@@ -93,7 +92,7 @@ pub(super) async fn resume_task(
         && !err.is_canceled()
     {
         let _ = tx
-            .send(banner(true, format!("Download stopped ({id}): {err}")))
+            .send(banner(true, format!("Download '{name}' failed: {err}")))
             .await;
     }
     refresh_tasks_and_history(&eng, &st, &ns, limit, &tx).await;
