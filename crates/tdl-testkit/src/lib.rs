@@ -23,4 +23,4 @@ pub use mock_dc::{
 };
 pub use mock_ntp::MockNtpServer;
 pub use mock_proxy::{MockHttpProxy, MockHttpsProxy, MockSocks5Proxy};
-pub use mock_update::{MockUpdateFaults, MockUpdateServer};
+pub use mock_update::{MockUpdateFaults, MockUpdateServer, release_workflow_assets};

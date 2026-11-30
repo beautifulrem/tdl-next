@@ -74,8 +74,6 @@ $RawArch = if ($env:PROCESSOR_ARCHITEW6432) { $env:PROCESSOR_ARCHITEW6432 } else
 $Arch = ""
 switch ($RawArch) {
     "AMD64" { $Arch = "64bit" }
-    "x86" { $Arch = "32bit" }
-    "ARM64" { $Arch = "arm64" }
     default {
         Write-Host "Unsupported system architecture: $RawArch" -ForegroundColor Red
         exit 1
