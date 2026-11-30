@@ -289,6 +289,6 @@ Unsigned binary extensions are blocked for security. `list` (`ls`) inspects `~/.
 
 Transfer commands (`dl`, `up`, `fwd`) render an ANSI progress block of at most 8 lines on `stderr` (~100 ms refresh, UAX #29 CJK/emoji display-width truncation, automatic plain-line fallback on non-TTY or `TERM=dumb`, and guaranteed cursor restoration on exit).
 
-- The first row is the summary: a spinner, finished/total files, an overall `━╸─` bar (gradient fill on truecolor, accent otherwise), percent, combined speed, and time left. Each active transfer follows with the TUI's state glyph, its name, a bar from 64 columns, percent, speed, and ETA; columns drop as the terminal narrows.
+- The first row is the summary: a spinner, finished/total files, an overall `━╸─` bar (gradient fill on truecolor, accent otherwise, with a band of light sweeping along it while transfers run), percent, combined speed, and time left. Each active transfer follows with the TUI's state glyph, its name, a bar from 64 columns, percent, speed, and ETA; columns drop as the terminal narrows.
 - Finished, failed, and canceled files and rate-limit notices scroll up above the block as `✓` / `✗` / `⊘` / `◷` lines, so they stay in the terminal history. On a pipe they print as plain `done:`, `failed:`, and `canceled:` lines instead.
 - When every transfer settles, the block collapses to the summary row with the total size.
