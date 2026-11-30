@@ -391,6 +391,35 @@ async fn auth_tdata_passcode_multi_account_symlink_rejection_and_logout() {
     backend.shutdown().await;
 }
 
+#[test]
+fn inspect_tdata_accepts_directory_containing_key_files_regardless_of_name() {
+    let td_tmp = tempdir().expect("tempdir");
+    // Directory NOT named "tdata" but containing valid tdata files must be accepted.
+    let bare = td_tmp.path().join("my-desktop-export");
+    fs::create_dir_all(&bare).expect("mkdir bare");
+    write_synthetic_tdata(&bare, b"desk-pass", &[(0, 100_001, 2, [0xabu8; 256])]);
+
+    let inspection =
+        EngineHandle::inspect_tdata(Some(&bare), b"desk-pass").expect("inspect bare tdata dir");
+    assert_eq!(inspection.accounts.len(), 1);
+    assert_eq!(inspection.accounts[0].user_id, 100_001);
+    assert_eq!(inspection.tdata_dir, bare);
+
+    // A directory with neither key files nor a tdata/ child must explain what was expected.
+    let empty = td_tmp.path().join("empty-dir");
+    fs::create_dir_all(&empty).expect("mkdir empty");
+    let err = EngineHandle::inspect_tdata(Some(&empty), b"").expect_err("empty dir must fail");
+    match err {
+        EngineError::NotFound(msg) => {
+            assert!(
+                msg.contains("key_datas"),
+                "expected key_datas hint, got: {msg}"
+            );
+        }
+        other => panic!("expected NotFound, got: {other:?}"),
+    }
+}
+
 #[tokio::test]
 async fn auth_tdata_import_refused_when_namespace_already_signed_in() {
     let cluster = MockTelegramCluster::start().await;

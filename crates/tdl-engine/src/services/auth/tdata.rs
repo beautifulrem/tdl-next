@@ -232,17 +232,19 @@ fn resolve_tdata_dir(desktop_path: Option<&Path>) -> Result<PathBuf, EngineError
         )));
     };
 
-    let tdata_dir = if base.file_name() == Some(OsStr::new("tdata")) {
-        base.to_path_buf()
-    } else {
-        base.join("tdata")
-    };
+    let tdata_dir =
+        if base.file_name() == Some(OsStr::new("tdata")) || is_valid_non_symlink_tdata_dir(base)? {
+            base.to_path_buf()
+        } else {
+            base.join("tdata")
+        };
 
     let tdata_meta = match fs::symlink_metadata(&tdata_dir) {
         Ok(m) => m,
         Err(e) if e.kind() == ErrorKind::NotFound => {
             return Err(EngineError::NotFound(format!(
-                "tdata directory '{}' not found",
+                "no Telegram Desktop data (key_datas) under '{}' (looked for '{}')",
+                base.display(),
                 tdata_dir.display()
             )));
         }
