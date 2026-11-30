@@ -55,14 +55,11 @@ pub async fn run(
                 } else {
                     Outcome::Ok
                 };
-                write_stdout_line(&paint.receipt(
-                    outcome,
-                    &headline,
-                    &[
-                        format!("latest {}", check.latest_version),
-                        check.asset_name.clone(),
-                    ],
-                ))?;
+                write_stdout_line(&paint.receipt(outcome, &headline, &[]))?;
+                write_stdout_line(&paint.fields(&format!(
+                    "Current: {}\nLatest: {}\nAsset: {}",
+                    check.current_version, check.latest_version, check.asset_name
+                )))?;
             }
             Ok(CliExit::Ok)
         } else {
