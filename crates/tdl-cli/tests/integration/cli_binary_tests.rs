@@ -306,6 +306,8 @@ fn help_does_not_print_proxy_credentials_from_env() {
         .expect("run tdln dl --help");
     assert!(out.status.success());
     let help = String::from_utf8_lossy(&out.stdout);
-    assert!(help.contains("[env: TDLN_PROXY]"), "{help}");
+    // clap may wrap the help text mid-tag, so compare with whitespace collapsed.
+    let flat = help.split_whitespace().collect::<Vec<_>>().join(" ");
+    assert!(flat.contains("[env: TDLN_PROXY]"), "{help}");
     assert!(!help.contains("hunter2"), "{help}");
 }
