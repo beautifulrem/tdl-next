@@ -17,18 +17,24 @@ Requires an interactive terminal on both `stdin` and `stdout` (exits with code `
 | `--no-mouse` | | Disable mouse capture so native terminal selection stays active. |
 | `--color <MODE>` | `auto` | `color`, `mono`, or `auto` (`mono` when `NO_COLOR` is set). `ansi16`, `ansi256`, and `truecolor` are accepted as aliases for `color`. |
 
+## Layout
+
+- The header lists the six views, the combined transfer speed, and the active namespace. Narrow terminals keep only the current view's name, then drop the speed.
+- The footer shows the keys that act on the current view, with `? help` on the right. Confirmations and errors replace the hints; a kept `/` filter stays visible beside them.
+- Lists share one layout: a dim column header, a state glyph (spinner while running, `○` queued, `‖` paused, `◷` waiting on a rate limit, `✓` done, `✗` failed, `⊘` canceled), and reverse-video selection.
+
 ## Views
 
 Press `1`–`6` or `Tab` / `Shift+Tab` (or click the header tabs) to switch views:
 
 | Key | View | Contents |
 |---|---|---|
-| `1` | **Transfers** | Live transfers with progress bar, speed, ETA, and worker count (`Enter` toggles the detail pane). |
-| `2` | **Queue** | Persisted unfinished tasks with state, progress, retry count, and last error. |
+| `1` | **Transfers** | Live transfers with progress bar, size, speed, and ETA; `Enter` toggles the Details panel (bytes done, workers). |
+| `2` | **Queue** | Persisted tasks in creation order with state, progress, retry count, and last error. |
 | `3` | **History** | Up to 200 recent completed, failed, or canceled transfers. |
 | `4` | **Chats** | Split pane: accessible dialogs on the left (`h`/`Left`) and forum topics/media messages on the right (`l`/`Right`). |
-| `5` | **Network** | Throughput sparkline, per-DC lane counts, SNTP offset, proxy/secret status, and `FLOOD_WAIT` cooldowns. |
-| `6` | **Accounts** | Stored namespaces (`*` marks active), account switching (`Enter`), login modals (`c`, `Q`, `i`), and logout (`L`). |
+| `5` | **Network** | Throughput sparkline with current and peak speed, connection pool, clock offset, proxy, storage, per-DC lanes, and flood-wait cooldowns. |
+| `6` | **Accounts** | Stored namespaces (`●` marks active), account switching (`Enter`), login modals (`c`, `Q`, `i`), and logout (`L`). |
 
 ### Queueing downloads from Chats (`4`)
 
@@ -59,7 +65,7 @@ Pressing `Enter` on a namespace rebinds the background transfer engine to that a
 | `p` / `r` / `x` | Pause / resume / cancel the selected task in Transfers or Queue. Canceling a download deletes its `.part` file. |
 | `R` | Force immediate refresh (views also auto-refresh ~1 Hz without blocking input). |
 | `t` | Toggle between color and mono. |
-| `?` | Toggle keybinding help overlay. |
+| `?` | Toggle the Keyboard overlay. |
 | `q` / `Ctrl+C` | Quit cleanly. |
 
 ## Color & terminal safety

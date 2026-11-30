@@ -1,175 +1,190 @@
 use ratatui::Frame;
-use ratatui::layout::{Constraint, Layout, Rect};
-use ratatui::symbols;
+use ratatui::layout::Rect;
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{LineGauge, List, ListItem, Paragraph};
+use ratatui::widgets::Paragraph;
 use tdl_core::format_binary_bytes;
 
 use crate::state::TuiApp;
-use crate::text::{format_duration_secs, format_rate, pad_to_width, truncate_to_width};
-use crate::ui::{make_block, visible_window};
+use crate::text::{format_duration_secs, format_rate, truncate_to_width};
+use crate::ui::kit::{self, Align, ListRender};
 
-pub fn render(frame: &mut Frame<'_>, app: &mut TuiApp, area: Rect, compact_title: bool) {
+pub fn render(frame: &mut Frame<'_>, app: &mut TuiApp, area: Rect, _compact_title: bool) {
+    let (rows, offset) = draw(frame, app, area);
+    app.hitboxes.primary_list_area = rows;
+    app.hitboxes.primary_list_offset = offset;
+}
+
+/// Draws the view and returns the clickable rows area with its first visible index.
+fn draw(frame: &mut Frame<'_>, app: &TuiApp, area: Rect) -> (Option<Rect>, usize) {
     let items = app.filtered_active_transfers();
-    let title = if compact_title {
-        format!("Transfers ({})", items.len())
-    } else {
-        format!("Transfers — Active ({})", items.len())
-    };
+    let (list_area, detail_area) =
+        kit::split_detail(area, app.show_transfer_detail && !items.is_empty(), 5);
 
-    let show_detail =
-        area.width >= 60 && area.height >= 12 && app.show_transfer_detail && !items.is_empty();
-
-    let (list_area, detail_area) = if show_detail {
-        let [list, detail] =
-            Layout::vertical([Constraint::Min(5), Constraint::Length(5)]).areas(area);
-        (list, Some(detail))
-    } else {
-        (area, None)
-    };
-
-    let inner_w = usize::from(list_area.width.saturating_sub(2));
-    let inner_h = usize::from(list_area.height.saturating_sub(2));
-    let block = make_block(app, &title, inner_w, true);
-
-    if list_area.height < 3 || list_area.width < 4 {
-        frame.render_widget(block, list_area);
-        return;
+    let block = kit::panel(
+        &app.theme,
+        "Transfers",
+        Some(items.len()),
+        true,
+        list_area.width,
+    );
+    let inner = block.inner(list_area);
+    frame.render_widget(block, list_area);
+    if inner.height == 0 || inner.width == 0 {
+        return (None, 0);
     }
-
-    let inner_rect = block.inner(list_area);
-    app.hitboxes.primary_list_area = Some(inner_rect);
 
     if items.is_empty() {
-        let msg = truncate_to_width(
-            "No active transfers. Press 4 (Chats) or 2 (Queue).",
-            inner_w,
-        );
-        frame.render_widget(
-            Paragraph::new(Line::from(Span::styled(msg, app.theme.muted))).block(block),
-            list_area,
-        );
+        let hint = kit::key_hints(
+            &app.theme,
+            &[("4", "browse chats"), ("2", "open queue")],
+            usize::from(inner.width),
+        )
+        .centered();
+        kit::empty_state(frame, inner, &app.theme, "Nothing is downloading.", hint);
+        return (Some(inner), 0);
+    }
+
+    let theme = &app.theme;
+    let w = usize::from(inner.width);
+    // Wide: name, bar, %, size, speed, ETA. Medium: name, bar, %, speed. Narrow: name, %.
+    let tier = if w >= 76 {
+        2
+    } else if w >= 52 {
+        1
     } else {
-        let (start, end) = visible_window(app.transfers_selected, items.len(), inner_h);
-        app.hitboxes.primary_list_offset = start;
-
-        let rows: Vec<ListItem<'static>> = items[start..end]
-            .iter()
-            .enumerate()
-            .map(|(rel_idx, snap)| {
-                let idx = start + rel_idx;
-                let selected = idx == app.transfers_selected;
-                let name = app.task_display_name(snap.task_id);
-                let pct = snap
-                    .bytes_done
-                    .saturating_mul(100)
-                    .checked_div(snap.total_bytes)
-                    .unwrap_or(0)
-                    .min(100);
-
-                let line_str = if inner_w >= 74 {
-                    let name_w = inner_w.saturating_sub(48).max(10);
-                    let eta = snap
-                        .eta_seconds
-                        .map_or_else(|| "--".to_string(), format_duration_secs);
-                    let workers = if snap.active_workers == 0 && snap.target_workers == 0 {
-                        "-".to_string()
-                    } else {
-                        format!("{}/{}", snap.active_workers, snap.target_workers)
-                    };
-                    format!(
-                        "{} {:>3}% {}/{} {} ETA:{} w:{}",
-                        pad_to_width(&name, name_w),
-                        pct,
-                        snap.chunks_done,
-                        snap.total_chunks,
-                        pad_to_width(&format_rate(snap.bytes_per_sec), 11),
-                        pad_to_width(&eta, 6),
-                        workers,
-                    )
-                } else if inner_w >= 40 {
-                    let name_w = inner_w.saturating_sub(20).max(8);
-                    format!(
-                        "{} {:>3}% {}",
-                        pad_to_width(&name, name_w),
-                        pct,
-                        pad_to_width(&format_rate(snap.bytes_per_sec), 11),
-                    )
-                } else {
-                    format!(
-                        "{} {pct}%",
-                        truncate_to_width(&name, inner_w.saturating_sub(5))
-                    )
-                };
-
-                let fitted = pad_to_width(&line_str, inner_w);
-                let style = if selected {
-                    app.theme.selection
-                } else {
-                    app.theme.base
-                };
-                ListItem::new(Line::from(Span::styled(fitted, style)))
-            })
-            .collect();
-
-        frame.render_widget(List::new(rows).block(block), list_area);
-    }
-
-    if let Some(d_area) = detail_area {
-        let d_inner_w = usize::from(d_area.width.saturating_sub(2));
-        let d_block = make_block(app, "Selected Transfer", d_inner_w, false);
-        let d_inner = d_block.inner(d_area);
-        frame.render_widget(d_block, d_area);
-
-        if let Some(snap) = items.get(app.transfers_selected) {
-            let ratio = if snap.total_bytes > 0 {
-                (snap.bytes_done as f64 / snap.total_bytes as f64).clamp(0.0, 1.0)
-            } else {
-                0.0
-            };
-            let rows = Layout::vertical([
-                Constraint::Length(1),
-                Constraint::Length(1),
-                Constraint::Min(1),
-            ])
-            .split(d_inner);
-
-            let info = format!(
-                "{} | state={} | {}/{} ({}/{}) | workers={}",
-                app.task_display_name(snap.task_id),
-                snap.state,
-                format_binary_bytes(snap.bytes_done),
-                format_binary_bytes(snap.total_bytes),
-                snap.chunks_done,
-                snap.total_chunks,
-                if snap.active_workers == 0 && snap.target_workers == 0 {
-                    "-".to_string()
-                } else {
-                    format!("{}/{}", snap.active_workers, snap.target_workers)
-                }
-            );
-            frame.render_widget(
-                Paragraph::new(truncate_to_width(&info, d_inner_w)).style(app.theme.base),
-                rows[0],
-            );
-
-            let gauge = LineGauge::default()
-                .ratio(ratio)
-                .filled_symbol(symbols::line::THICK_HORIZONTAL)
-                .filled_style(app.theme.accent)
-                .unfilled_style(app.theme.muted);
-            frame.render_widget(gauge, rows[1]);
-
-            if rows.len() >= 3 {
-                let actions = truncate_to_width(
-                    "Actions: [p] Pause  [r] Resume  [x] Cancel  [Enter] Toggle detail",
-                    d_inner_w,
-                );
-                frame.render_widget(Paragraph::new(actions).style(app.theme.muted), rows[2]);
-            }
-        } else {
-            let empty = truncate_to_width("No active transfer selected.", d_inner_w);
-            frame.render_widget(Paragraph::new(empty).style(app.theme.muted), d_inner);
+        0
+    };
+    let bar_w = match tier {
+        2 => (w / 5).clamp(12, 24),
+        1 => 10,
+        _ => 0,
+    };
+    let fixed: &[usize] = match tier {
+        2 => &[1, bar_w, 4, 9, 11, 6],
+        1 => &[1, bar_w, 4, 11],
+        _ => &[1, 4],
+    };
+    let name_w = kit::flex_width(w, fixed);
+    let header = {
+        let mut cells = vec![
+            (String::new(), 1, Align::Left, theme.muted),
+            ("Name".to_string(), name_w, Align::Left, theme.muted),
+        ];
+        if tier >= 1 {
+            cells.push(("Progress".to_string(), bar_w, Align::Left, theme.muted));
         }
+        cells.push(("".to_string(), 4, Align::Right, theme.muted));
+        if tier == 2 {
+            cells.push(("Size".to_string(), 9, Align::Right, theme.muted));
+        }
+        if tier >= 1 {
+            cells.push(("Speed".to_string(), 11, Align::Right, theme.muted));
+        }
+        if tier == 2 {
+            cells.push(("ETA".to_string(), 6, Align::Right, theme.muted));
+        }
+        kit::row(cells)
+    };
+
+    let ticks = app.ticks;
+    let names: Vec<String> = items
+        .iter()
+        .map(|s| app.task_display_name(s.task_id))
+        .collect();
+    let (rows_area, start) = ListRender {
+        header: Some(header),
+        total: items.len(),
+        selected: app.transfers_selected,
+        highlight: Some(theme.selection),
+        theme,
+        row: |idx: usize, _width: usize| {
+            let snap = &items[idx];
+            let ratio = kit::ratio(snap.bytes_done, snap.total_bytes);
+            let pct = format!("{:.0}%", ratio * 100.0);
+            let mut spans = vec![kit::state_glyph(theme, snap.state, ticks), Span::raw("  ")];
+            spans.extend(
+                kit::row(vec![(names[idx].clone(), name_w, Align::Left, theme.base)]).spans,
+            );
+            if tier >= 1 {
+                spans.push(Span::raw("  "));
+                spans.extend(kit::bar(theme, ratio, bar_w));
+            }
+            let speed = if snap.bytes_per_sec == 0 {
+                "–".to_string()
+            } else {
+                format_rate(snap.bytes_per_sec)
+            };
+            let eta = snap
+                .eta_seconds
+                .map_or_else(|| "–".to_string(), format_duration_secs);
+            let mut tail = vec![(pct, 4, Align::Right, theme.base)];
+            if tier == 2 {
+                tail.push((
+                    format_binary_bytes(snap.total_bytes),
+                    9,
+                    Align::Right,
+                    theme.muted,
+                ));
+            }
+            if tier >= 1 {
+                tail.push((speed, 11, Align::Right, theme.base));
+            }
+            if tier == 2 {
+                tail.push((eta, 6, Align::Right, theme.muted));
+            }
+            spans.push(Span::raw("  "));
+            spans.extend(kit::row(tail).spans);
+            Line::from(spans)
+        },
     }
+    .render(frame, inner);
+    let hit = (Some(rows_area), start);
+
+    let (Some(d_area), Some(snap)) = (detail_area, items.get(app.transfers_selected)) else {
+        return hit;
+    };
+    let block = kit::panel(theme, "Details", None, false, d_area.width);
+    let d_inner = block.inner(d_area);
+    frame.render_widget(block, d_area);
+    let dw = usize::from(d_inner.width);
+    let ratio = kit::ratio(snap.bytes_done, snap.total_bytes);
+    let pct = format!(" {:>3.0}%", ratio * 100.0);
+    let mut bar_line = kit::bar(theme, ratio, dw.saturating_sub(pct.len()));
+    bar_line.push(Span::styled(pct, theme.base));
+    let workers = if snap.target_workers == 0 {
+        "–".to_string()
+    } else {
+        format!("{}/{}", snap.active_workers, snap.target_workers)
+    };
+    let lines = vec![
+        Line::styled(
+            truncate_to_width(&names[app.transfers_selected], dw),
+            theme.title,
+        ),
+        Line::from(bar_line),
+        kit::fields(
+            theme,
+            &[
+                ("State", kit::state_label(snap.state).to_string()),
+                (
+                    "Done",
+                    format!(
+                        "{} of {}",
+                        format_binary_bytes(snap.bytes_done),
+                        format_binary_bytes(snap.total_bytes)
+                    ),
+                ),
+                ("Speed", format_rate(snap.bytes_per_sec)),
+                (
+                    "ETA",
+                    snap.eta_seconds
+                        .map_or_else(|| "–".to_string(), format_duration_secs),
+                ),
+                ("Workers", workers),
+            ],
+            dw,
+        ),
+    ];
+    frame.render_widget(Paragraph::new(lines), d_inner);
+    hit
 }

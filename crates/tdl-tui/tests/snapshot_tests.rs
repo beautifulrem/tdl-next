@@ -440,7 +440,7 @@ fn keybindings_mouse_help_filter_chats_and_accounts_interactions() {
     terminal.draw(|f| render(f, &mut app)).expect("draw help");
     let help_text = buffer_lines(terminal.backend().buffer()).join("\n");
     assert!(help_text.contains("Help"));
-    assert!(help_text.contains("Keybindings"));
+    assert!(help_text.contains("Keyboard"));
     assert!(help_text.contains("Quit"));
     // On a short terminal the overlay clips, but the exit keys must stay visible.
     let mut short = Terminal::new(TestBackend::new(60, 10)).expect("short term");
@@ -578,7 +578,7 @@ fn auth_modals_mask_secrets_and_mouse_scroll_row_click_work() {
         .expect("draw tdata modal");
     let modal_text = buffer_lines(terminal.backend().buffer()).join("\n");
     assert!(!modal_text.contains("s3cr3t!"), "passcode must be masked");
-    assert!(modal_text.contains("*******"));
+    assert!(modal_text.contains("•••••••"));
     app.handle_key(key(KeyCode::Esc));
 
     // QR login & Logout
@@ -688,7 +688,7 @@ fn network_view_scrolling_reaches_bottom_empty_and_populated() {
         .expect("draw net empty");
     let frame_text = buffer_lines(terminal.backend().buffer()).join("\n");
     assert!(
-        frame_text.contains("Diagnostics warning: offline warning"),
+        frame_text.contains("Warning  offline warning"),
         "expected bottom diagnostic row visible on G: {frame_text}"
     );
 
@@ -716,7 +716,7 @@ fn network_view_scrolling_reaches_bottom_empty_and_populated() {
         .expect("draw net populated");
     let pop_text = buffer_lines(terminal2.backend().buffer()).join("\n");
     assert!(
-        pop_text.contains("RateLimit:"),
+        pop_text.contains("◷ "),
         "expected bottom RateLimit row visible on G: {pop_text}"
     );
 }
@@ -770,14 +770,14 @@ fn tui_audit_regressions_chats_refresh_detail_toggle_overlay_paste_and_tdata_pas
     assert!(
         buffer_lines(terminal.backend().buffer())
             .join("\n")
-            .contains("Selected Transfer")
+            .contains("Details")
     );
     app.handle_key(key(KeyCode::Enter));
     terminal.draw(|f| render(f, &mut app)).expect("draw2");
     assert!(
         !buffer_lines(terminal.backend().buffer())
             .join("\n")
-            .contains("Selected Transfer"),
+            .contains("Details"),
         "Enter must collapse Transfers detail pane"
     );
     app.handle_key(key(KeyCode::Enter));
@@ -786,7 +786,7 @@ fn tui_audit_regressions_chats_refresh_detail_toggle_overlay_paste_and_tdata_pas
     assert!(
         buffer_lines(terminal.backend().buffer())
             .join("\n")
-            .contains("Selected Task")
+            .contains("Details")
     );
     app.handle_key(key(KeyCode::Enter));
     terminal
@@ -795,7 +795,7 @@ fn tui_audit_regressions_chats_refresh_detail_toggle_overlay_paste_and_tdata_pas
     assert!(
         !buffer_lines(terminal.backend().buffer())
             .join("\n")
-            .contains("Selected Task")
+            .contains("Details")
     );
 
     // 2. Chats: pressing 'R' triggers LoadDialogs and sets dialogs_loading.
@@ -821,7 +821,7 @@ fn tui_audit_regressions_chats_refresh_detail_toggle_overlay_paste_and_tdata_pas
         .draw(|f| render(f, &mut app))
         .expect("draw auth over help");
     let frame_txt = buffer_lines(terminal.backend().buffer()).join("\n");
-    assert!(frame_txt.contains("Phone Login"));
+    assert!(frame_txt.contains("Sign in"));
     assert!(frame_txt.contains("+1555 0199"));
     app.show_help = false;
     app.handle_key(key(KeyCode::Esc));
@@ -847,7 +847,7 @@ fn tui_audit_regressions_chats_refresh_detail_toggle_overlay_paste_and_tdata_pas
     assert!(
         buffer_lines(narrow.backend().buffer())
             .join("\n")
-            .contains("Filter: /w_")
+            .contains("/ w▏")
     );
 }
 
@@ -894,7 +894,7 @@ fn tui_deep_audit_regressions_modifiers_filter_status_isolation_errors_and_mouse
         .expect("draw filter+status");
     let footer_frame = buffer_lines(terminal.backend().buffer()).join("\n");
     assert!(
-        footer_frame.contains("[/work] auth failed"),
+        footer_frame.contains("/work   ✗ auth failed"),
         "expected combined filter+error footer, got:\n{footer_frame}"
     );
     app.filter_query.clear();
@@ -934,7 +934,7 @@ fn tui_deep_audit_regressions_modifiers_filter_status_isolation_errors_and_mouse
         .draw(|f| render(f, &mut app))
         .expect("draw history");
     let hist_txt = buffer_lines(terminal.backend().buffer()).join("\n");
-    assert!(hist_txt.contains("Selected History"));
+    assert!(hist_txt.contains("Details"));
     assert!(hist_txt.contains("network reset by peer"));
     app.handle_key(key(KeyCode::Enter));
     terminal
@@ -943,7 +943,7 @@ fn tui_deep_audit_regressions_modifiers_filter_status_isolation_errors_and_mouse
     assert!(
         !buffer_lines(terminal.backend().buffer())
             .join("\n")
-            .contains("Selected History")
+            .contains("Details")
     );
     app.handle_key(key(KeyCode::Enter));
 
@@ -1024,9 +1024,9 @@ fn tui_round3_audit_regressions_input_tail_qr_wrap_ns_race_and_cached_dialogs_er
         .draw(|f| render(f, &mut app))
         .expect("draw long tdata path");
     let tdata_frame = buffer_lines(terminal.backend().buffer()).join("\n");
-    assert!(tdata_frame.contains("[ns:default]"));
+    assert!(tdata_frame.contains(" default "));
     assert!(
-        tdata_frame.contains("final_tdata_dir_"),
+        tdata_frame.contains("final_tdata_dir▏"),
         "long input must scroll left so tail & cursor stay visible:\n{tdata_frame}"
     );
     app.handle_key(key(KeyCode::Esc));
@@ -1040,7 +1040,7 @@ fn tui_round3_audit_regressions_input_tail_qr_wrap_ns_race_and_cached_dialogs_er
         .expect("draw narrow filter tail");
     let narrow_frame = buffer_lines(narrow.backend().buffer()).join("\n");
     assert!(
-        narrow_frame.contains("_end_"),
+        narrow_frame.contains("_end▏"),
         "narrow filter must keep trailing chars and cursor visible:\n{narrow_frame}"
     );
     app.handle_key(key(KeyCode::Esc));
@@ -1131,7 +1131,7 @@ fn tui_round3_audit_regressions_input_tail_qr_wrap_ns_race_and_cached_dialogs_er
     assert!(
         buffer_lines(terminal.backend().buffer())
             .join("\n")
-            .contains("Chats (2) [!]")
+            .contains("Chats [!] 2")
     );
 
     // 5. Namespace switch drops stale un-namespaced pool/rate-limit updates until new namespace confirms.

@@ -21,7 +21,7 @@ impl TuiApp {
         self.status = Some(StatusBanner {
             is_error: true,
             message: format!(
-                "namespace '{}' is already signed in; use `tdln -n <new> tui` to add another account or `tdln logout` first",
+                "{} is already signed in. Add another account with `tdln -n <name> tui`.",
                 self.active_namespace
             ),
         });

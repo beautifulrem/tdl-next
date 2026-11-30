@@ -1,0 +1,302 @@
+//! Shared building blocks so every view speaks the same visual language.
+
+use ratatui::Frame;
+use ratatui::layout::{Alignment, Constraint, Layout, Rect};
+use ratatui::style::Style;
+use ratatui::text::{Line, Span};
+use ratatui::widgets::{Block, BorderType, Paragraph};
+use tdl_core::TransferState;
+
+use crate::text::{display_width, truncate_to_width};
+use crate::theme::TuiTheme;
+use crate::ui::visible_window;
+
+/// Gap between table columns.
+pub(crate) const GAP: usize = 2;
+
+const SPINNER: [&str; 10] = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
+
+/// Rounded panel whose border shows focus; the title is the name plus a dim count.
+pub(crate) fn panel<'a>(
+    theme: &TuiTheme,
+    title: &str,
+    count: Option<usize>,
+    focused: bool,
+    outer_width: u16,
+) -> Block<'a> {
+    let budget = usize::from(outer_width.saturating_sub(4));
+    let count = count.map(|n| format!("{n} ")).unwrap_or_default();
+    let count = if display_width(&count) + 4 <= budget {
+        count
+    } else {
+        String::new()
+    };
+    let name = truncate_to_width(
+        &format!(" {title} "),
+        budget.saturating_sub(display_width(&count)),
+    );
+    Block::bordered()
+        .border_type(BorderType::Rounded)
+        .border_style(if focused { theme.accent } else { theme.muted })
+        .title(Line::from(vec![
+            Span::styled(name, theme.title),
+            Span::styled(count, theme.muted),
+        ]))
+}
+
+/// Splits off a bottom detail pane of `height` rows when there is room for both.
+pub(crate) fn split_detail(area: Rect, want: bool, height: u16) -> (Rect, Option<Rect>) {
+    if want && area.width >= 60 && area.height >= 12 {
+        let [list, detail] =
+            Layout::vertical([Constraint::Min(5), Constraint::Length(height)]).areas(area);
+        (list, Some(detail))
+    } else {
+        (area, None)
+    }
+}
+
+/// Column alignment inside a table row.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Align {
+    Left,
+    Right,
+}
+
+/// Lays out cells at fixed widths separated by [`GAP`]; the result never exceeds the widths.
+pub(crate) fn row(cells: Vec<(String, usize, Align, Style)>) -> Line<'static> {
+    let mut spans = Vec::with_capacity(cells.len() * 2);
+    for (idx, (text, width, align, style)) in cells.into_iter().enumerate() {
+        if width == 0 {
+            continue;
+        }
+        if idx > 0 {
+            spans.push(Span::raw(" ".repeat(GAP)));
+        }
+        let fitted = truncate_to_width(&text, width);
+        let pad = " ".repeat(width.saturating_sub(display_width(&fitted)));
+        let text = match align {
+            Align::Left => format!("{fitted}{pad}"),
+            Align::Right => format!("{pad}{fitted}"),
+        };
+        spans.push(Span::styled(text, style));
+    }
+    Line::from(spans)
+}
+
+/// Width left for the flexible column once `fixed` columns and their gaps are placed.
+pub(crate) fn flex_width(total: usize, fixed: &[usize]) -> usize {
+    let used: usize = fixed.iter().sum::<usize>() + GAP * fixed.len();
+    total.saturating_sub(used)
+}
+
+/// Renders an optional dim header row and a scrolled window of rows with the selection
+/// drawn as a full-width reversed bar. Records the row area for mouse hit-testing.
+pub(crate) struct ListRender<'a, F> {
+    pub header: Option<Line<'static>>,
+    pub total: usize,
+    pub selected: usize,
+    /// Style laid over the selected row; `None` hides the selection.
+    pub highlight: Option<Style>,
+    pub row: F,
+    pub theme: &'a TuiTheme,
+}
+
+impl<F: Fn(usize, usize) -> Line<'static>> ListRender<'_, F> {
+    /// Returns the rows area and the first visible index.
+    pub(crate) fn render(self, frame: &mut Frame<'_>, inner: Rect) -> (Rect, usize) {
+        let mut area = inner;
+        let width = usize::from(inner.width);
+        if let Some(header) = self.header
+            && inner.height >= 3
+        {
+            let head = Rect { height: 1, ..inner };
+            frame.render_widget(Paragraph::new(header).style(self.theme.muted), head);
+            area.y += 1;
+            area.height -= 1;
+        }
+        let (start, end) = visible_window(self.selected, self.total, usize::from(area.height));
+        for (offset, idx) in (start..end).enumerate() {
+            let rect = Rect {
+                y: area.y + u16::try_from(offset).unwrap_or(u16::MAX),
+                height: 1,
+                ..area
+            };
+            frame.render_widget(Paragraph::new((self.row)(idx, width)), rect);
+            if let Some(style) = self.highlight
+                && idx == self.selected
+            {
+                frame.buffer_mut().set_style(rect, style);
+            }
+        }
+        (area, start)
+    }
+}
+
+/// Thick progress line with half-cell resolution: `━━━━╸────`.
+pub(crate) fn bar(theme: &TuiTheme, ratio: f64, width: usize) -> Vec<Span<'static>> {
+    let halves = (ratio.clamp(0.0, 1.0) * (width * 2) as f64).round() as usize;
+    let full = halves / 2;
+    let half = halves % 2;
+    let mut filled = "━".repeat(full);
+    if half == 1 {
+        filled.push('╸');
+    }
+    let rest = width.saturating_sub(full + half);
+    vec![
+        Span::styled(filled, theme.accent),
+        Span::styled("─".repeat(rest), theme.muted),
+    ]
+}
+
+/// Percentage of `done` over `total`, `0` when the total is unknown.
+pub(crate) fn ratio(done: u64, total: u64) -> f64 {
+    if total == 0 {
+        0.0
+    } else {
+        (done as f64 / total as f64).clamp(0.0, 1.0)
+    }
+}
+
+/// Current spinner frame for loading indicators.
+pub(crate) fn spinner(ticks: u64) -> &'static str {
+    SPINNER[(ticks % SPINNER.len() as u64) as usize]
+}
+
+/// One-cell state glyph; running tasks animate with the tick counter.
+pub(crate) fn state_glyph(theme: &TuiTheme, state: TransferState, ticks: u64) -> Span<'static> {
+    let (glyph, style) = match state {
+        TransferState::Running | TransferState::Resolving => (spinner(ticks), theme.accent),
+        TransferState::Queued => ("○", theme.muted),
+        TransferState::Paused => ("‖", theme.warn),
+        TransferState::WaitingRateLimit => ("◷", theme.warn),
+        TransferState::Failed => ("✗", theme.err),
+        TransferState::Completed => ("✓", theme.ok),
+        TransferState::Canceled => ("⊘", theme.muted),
+    };
+    Span::styled(glyph, style)
+}
+
+/// Plain-language state name for tables and details.
+pub(crate) const fn state_label(state: TransferState) -> &'static str {
+    match state {
+        TransferState::Queued => "queued",
+        TransferState::Resolving => "starting",
+        TransferState::Running => "running",
+        TransferState::Paused => "paused",
+        TransferState::WaitingRateLimit => "rate limited",
+        TransferState::Failed => "failed",
+        TransferState::Completed => "done",
+        TransferState::Canceled => "canceled",
+    }
+}
+
+/// `key label  key label` hints; pairs that do not fit in `width` are dropped from the end.
+pub(crate) fn key_hints(theme: &TuiTheme, pairs: &[(&str, &str)], width: usize) -> Line<'static> {
+    let mut spans = Vec::new();
+    let mut used = 0;
+    for (key, label) in pairs {
+        let sep = if spans.is_empty() { 0 } else { 3 };
+        let w = sep + display_width(key) + 1 + display_width(label);
+        if used + w > width {
+            break;
+        }
+        if sep > 0 {
+            spans.push(Span::raw("   "));
+        }
+        spans.push(Span::styled((*key).to_string(), theme.key));
+        spans.push(Span::styled(format!(" {label}"), theme.muted));
+        used += w;
+    }
+    Line::from(spans)
+}
+
+/// Dim `label` followed by its value; pairs are separated by wide gaps.
+pub(crate) fn fields(theme: &TuiTheme, pairs: &[(&str, String)], width: usize) -> Line<'static> {
+    let mut spans = Vec::new();
+    let mut used = 0;
+    for (label, value) in pairs {
+        let sep = if spans.is_empty() { 0 } else { 3 };
+        let room = width.saturating_sub(used + sep + display_width(label) + 1);
+        if room == 0 {
+            break;
+        }
+        let value = truncate_to_width(value, room);
+        if sep > 0 {
+            spans.push(Span::raw("   "));
+        }
+        used += sep + display_width(label) + 1 + display_width(&value);
+        spans.push(Span::styled(format!("{label} "), theme.muted));
+        spans.push(Span::styled(value, theme.base));
+    }
+    Line::from(spans)
+}
+
+/// Centered empty state: a plain headline and a dim hint that teaches the next step.
+pub(crate) fn empty_state(
+    frame: &mut Frame<'_>,
+    inner: Rect,
+    theme: &TuiTheme,
+    headline: &str,
+    hint: Line<'static>,
+) {
+    let width = usize::from(inner.width);
+    let top = usize::from(inner.height.saturating_sub(2) / 3);
+    let mut lines = vec![Line::raw(""); top];
+    lines.push(Line::styled(truncate_to_width(headline, width), theme.base));
+    lines.push(hint);
+    frame.render_widget(Paragraph::new(lines).alignment(Alignment::Center), inner);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::TuiColorMode;
+
+    #[test]
+    fn glyphs_are_single_cell_text_presentation() {
+        for glyph in SPINNER
+            .iter()
+            .chain(["○", "‖", "◷", "✗", "✓", "⊘", "━", "╸", "─", "↓", "↑", "●"].iter())
+        {
+            assert_eq!(display_width(glyph), 1, "{glyph:?} must occupy one cell");
+            assert!(
+                !glyph.contains('\u{FE0F}'),
+                "{glyph:?} must not request emoji presentation"
+            );
+        }
+    }
+
+    #[test]
+    fn bar_fills_half_cells_and_keeps_its_width() {
+        let theme = TuiTheme::from_mode(TuiColorMode::Mono);
+        let text = |r: f64| {
+            bar(&theme, r, 10)
+                .iter()
+                .map(|s| s.content.to_string())
+                .collect::<String>()
+        };
+        assert_eq!(text(0.0), "──────────");
+        assert_eq!(text(0.25), "━━╸───────");
+        assert_eq!(text(1.0), "━━━━━━━━━━");
+        for step in 0..=20 {
+            assert_eq!(display_width(&text(f64::from(step) / 20.0)), 10);
+        }
+    }
+
+    #[test]
+    fn rows_and_hints_never_exceed_their_width() {
+        let theme = TuiTheme::from_mode(TuiColorMode::Color);
+        let line = row(vec![
+            ("中文文件_テスト.mp4".into(), 7, Align::Left, theme.base),
+            ("1.50 GB".into(), 5, Align::Right, theme.muted),
+        ]);
+        assert_eq!(line.width(), 7 + GAP + 5);
+        let hints = key_hints(
+            &theme,
+            &[("p", "pause"), ("r", "resume"), ("x", "cancel")],
+            20,
+        );
+        assert!(hints.width() <= 20);
+        assert_eq!(hints.to_string(), "p pause   r resume");
+    }
+}

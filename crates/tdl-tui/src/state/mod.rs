@@ -79,6 +79,9 @@ pub struct TuiApp {
     // Hitboxes recorded by `render()`
     pub hitboxes: RenderHitboxes,
 
+    /// Ticks since start; drives spinners.
+    pub ticks: u64,
+
     // Suppresses un-namespaced telemetry from the previous engine until the switched namespace confirms.
     pending_namespace_switch: bool,
 }
@@ -109,6 +112,7 @@ impl TuiApp {
             status: None,
             show_transfer_detail: true,
             auth_pending: false,
+            ticks: 0,
             live_snapshots: HashMap::new(),
             persisted_tasks: HashMap::new(),
             external_transfer_samples: HashMap::new(),
@@ -210,18 +214,43 @@ impl TuiApp {
         UiCommand::SwitchNamespace(ns)
     }
 
-    /// Periodic tick hook: samples aggregate throughput for the Network sparkline.
+    /// Periodic tick hook: advances spinners and samples throughput for the Network sparkline.
     pub fn on_tick(&mut self) {
-        let total_bps: u64 = self
-            .live_snapshots
-            .values()
-            .filter(|s| s.namespace == self.active_namespace && s.state.is_active())
-            .map(|s| s.bytes_per_sec)
-            .fold(0u64, u64::saturating_add);
+        self.ticks = self.ticks.wrapping_add(1);
+        let total_bps = self.total_speed();
         if self.throughput_history.len() >= MAX_THROUGHPUT_SAMPLES {
             self.throughput_history.pop_front();
         }
         self.throughput_history.push_back(total_bps);
+    }
+
+    /// Bytes done and total for a task, preferring live progress over the persisted bitmap.
+    pub fn task_progress(&self, task: &TransferTask) -> (u64, u64) {
+        self.live_snapshots.get(&task.id).map_or_else(
+            || (task.bitmap.completed_bytes(), task.bitmap.total_size()),
+            |s| (s.bytes_done, s.total_bytes),
+        )
+    }
+
+    /// Aggregate speed of the active namespace's transfers.
+    pub fn total_speed(&self) -> u64 {
+        self.live_snapshots
+            .values()
+            .filter(|s| s.namespace == self.active_namespace && s.state.is_active())
+            .map(|s| s.bytes_per_sec)
+            .fold(0u64, u64::saturating_add)
+    }
+
+    /// Whether the visible screen shows a spinner that needs a redraw every tick.
+    pub fn is_animating(&self) -> bool {
+        match self.active_view {
+            TuiView::Transfers | TuiView::Queue => self.live_snapshots.values().any(|s| {
+                s.namespace == self.active_namespace
+                    && matches!(s.state, TransferState::Running | TransferState::Resolving)
+            }),
+            TuiView::Chats => self.dialogs_loading || self.dialogs.iter().any(|d| d.loading),
+            _ => self.auth_pending,
+        }
     }
 
     /// Applies an [`EngineEvent`] directly (useful in `TestBackend` tests and worker updates).

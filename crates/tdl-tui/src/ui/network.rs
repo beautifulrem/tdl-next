@@ -2,179 +2,228 @@ use std::collections::BTreeMap;
 
 use ratatui::Frame;
 use ratatui::layout::{Constraint, Layout, Rect};
+use ratatui::style::Style;
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{List, ListItem, Paragraph, Sparkline};
+use ratatui::widgets::Sparkline;
+use tdl_engine::RateLimitKind;
 
 use crate::state::TuiApp;
-use crate::text::{format_rate, pad_to_width, sanitize_single_line, truncate_to_width};
-use crate::ui::{make_block, visible_window};
+use crate::text::{format_rate, sanitize_single_line};
+use crate::theme::TuiTheme;
+use crate::ui::kit::{self, ListRender};
 
-pub fn render(frame: &mut Frame<'_>, app: &mut TuiApp, area: Rect, compact_title: bool) {
-    let show_sparkline = area.width >= 30 && area.height >= 12;
-    let (spark_area, body_area) = if show_sparkline {
+const LABEL_W: usize = 9;
+
+const fn wait_label(kind: RateLimitKind) -> &'static str {
+    match kind {
+        RateLimitKind::FloodWait => "flood wait",
+        RateLimitKind::FloodPremiumWait => "premium flood wait",
+        RateLimitKind::SlowmodeWait => "slow mode",
+        RateLimitKind::TakeoutInitDelay => "takeout delay",
+    }
+}
+
+const fn on_off(flag: bool) -> &'static str {
+    if flag { "on" } else { "off" }
+}
+
+/// A dim fixed-width label followed by the value.
+fn info(theme: &TuiTheme, label: &str, value: String, style: Style) -> Line<'static> {
+    Line::from(vec![
+        Span::styled(format!("{label:<LABEL_W$}"), theme.muted),
+        Span::styled(value, style),
+    ])
+}
+
+fn dc_label(dc: Option<i32>) -> String {
+    dc.map_or_else(|| "–".to_string(), |dc| format!("DC {dc}"))
+}
+
+pub fn render(frame: &mut Frame<'_>, app: &mut TuiApp, area: Rect, _compact_title: bool) {
+    let (rows, offset) = draw(frame, app, area);
+    app.hitboxes.primary_list_area = rows;
+    app.hitboxes.primary_list_offset = offset;
+}
+
+fn draw(frame: &mut Frame<'_>, app: &TuiApp, area: Rect) -> (Option<Rect>, usize) {
+    let theme = &app.theme;
+    let body_area = if area.width >= 30 && area.height >= 12 {
         let [spark, body] =
-            Layout::vertical([Constraint::Length(5), Constraint::Min(4)]).areas(area);
-        (Some(spark), body)
-    } else {
-        (None, area)
-    };
-
-    if let Some(sp_area) = spark_area {
-        let sp_inner_w = usize::from(sp_area.width.saturating_sub(2));
-        let current_bps = app.throughput_history.back().copied().unwrap_or(0);
-        let sp_title = format!("Network Throughput ({})", format_rate(current_bps));
-        let sp_block = make_block(app, &sp_title, sp_inner_w, false);
+            Layout::vertical([Constraint::Length(6), Constraint::Min(4)]).areas(area);
+        let now = app.throughput_history.back().copied().unwrap_or(0);
+        let peak = app.throughput_history.iter().copied().max().unwrap_or(0);
+        let block = kit::panel(theme, "Throughput", None, false, spark.width).title(
+            Line::from(vec![
+                Span::styled(" now ", theme.muted),
+                Span::styled(format_rate(now), theme.accent),
+                Span::styled("  peak ", theme.muted),
+                Span::styled(format!("{} ", format_rate(peak)), theme.base),
+            ])
+            .right_aligned(),
+        );
         let data: Vec<u64> = app.throughput_history.iter().copied().collect();
-        let spark = Sparkline::default()
-            .block(sp_block)
-            .data(&data)
-            .style(app.theme.ok);
-        frame.render_widget(spark, sp_area);
-    }
-
-    let title = if compact_title {
-        "Network".to_string()
+        // Show the newest samples when the history is wider than the panel.
+        let inner_w = usize::from(spark.width.saturating_sub(2));
+        let data = &data[data.len().saturating_sub(inner_w)..];
+        frame.render_widget(
+            Sparkline::default()
+                .block(block)
+                .data(data)
+                .style(theme.accent),
+            spark,
+        );
+        body
     } else {
-        "Network — DC Pool & Diagnostics".to_string()
+        area
     };
-    let inner_w = usize::from(body_area.width.saturating_sub(2));
-    let inner_h = usize::from(body_area.height.saturating_sub(2));
-    let block = make_block(app, &title, inner_w, true);
 
-    if body_area.height < 3 || body_area.width < 4 {
-        frame.render_widget(block, body_area);
-        return;
+    let block = kit::panel(theme, "Connections", None, true, body_area.width);
+    let inner = block.inner(body_area);
+    frame.render_widget(block, body_area);
+    if inner.height == 0 || inner.width == 0 {
+        return (None, 0);
     }
 
-    let inner_rect = block.inner(body_area);
-    app.hitboxes.primary_list_area = Some(inner_rect);
-
-    let mut lines: Vec<(String, bool)> = Vec::new();
     let pool = &app.pool_telemetry;
-    lines.push((
-        format!(
-            "DC Pool: lanes={} in_flight={} hints=({},{}) media_dcs={:?}",
-            pool.total_lanes,
-            pool.total_in_flight,
-            pool.app_hints.small_queue_max_active_operations_count,
-            pool.app_hints.large_queue_max_active_operations_count,
-            pool.media_only_dcs,
-        ),
-        false,
-    ));
-
-    let ntp_str = app
-        .ntp_offset_ms
-        .map_or_else(|| "not synced".to_string(), |ms| format!("{ms} ms"));
-    lines.push((format!("NTP Offset: {ntp_str}"), false));
-
-    if let Some(ref doc) = app.doctor_report {
-        lines.push((
+    let mut lines = vec![
+        info(
+            theme,
+            "Pool",
             format!(
-                "Proxy: {} host={} port={} tls_verify={}",
-                doc.config.proxy.kind,
-                doc.config.proxy.host.as_deref().unwrap_or("-"),
-                doc.config
-                    .proxy
-                    .port
-                    .map_or_else(|| "-".to_string(), |p| p.to_string()),
-                doc.config.proxy.tls_verify
+                "{} lanes · {} in flight · queue limits {}/{}",
+                pool.total_lanes,
+                pool.total_in_flight,
+                pool.app_hints.small_queue_max_active_operations_count,
+                pool.app_hints.large_queue_max_active_operations_count,
             ),
-            false,
-        ));
-        lines.push((
+            theme.base,
+        ),
+        info(
+            theme,
+            "Clock",
+            app.ntp_offset_ms.map_or_else(
+                || "not synced yet".to_string(),
+                |ms| format!("{ms:+} ms from Telegram"),
+            ),
+            theme.base,
+        ),
+    ];
+    if let Some(doc) = &app.doctor_report {
+        let proxy = &doc.config.proxy;
+        let proxy_text = match (&proxy.host, proxy.port) {
+            (Some(host), Some(port)) => format!(
+                "{} {host}:{port} · TLS verify {}",
+                proxy.kind,
+                on_off(proxy.tls_verify)
+            ),
+            _ => proxy.kind.clone(),
+        };
+        lines.push(info(theme, "Proxy", proxy_text, theme.base));
+        let storage_ok = doc.storage.db_strict_perms_ok;
+        lines.push(info(
+            theme,
+            "Storage",
             format!(
-                "Storage: {} integrity={} strict_perms={} schema=v{}",
+                "{} · integrity {} · permissions {} · schema v{}",
                 doc.storage.journal_mode,
                 doc.storage.integrity_check,
-                doc.storage.db_strict_perms_ok,
+                if storage_ok { "ok" } else { "too open" },
                 doc.storage.schema_version
             ),
-            !doc.storage.db_strict_perms_ok,
+            if storage_ok { theme.base } else { theme.warn },
         ));
-        lines.push((
-            format!(
-                "Connectivity: home_dc={} dcs={} media_dcs={} cdn_dcs={}{}",
-                doc.connectivity.home_dc,
-                doc.connectivity.primary_dc_count,
-                doc.connectivity.media_only_dc_count,
-                doc.connectivity.cdn_dc_count,
-                doc.connectivity
-                    .dc_options_error
-                    .as_deref()
-                    .map(|e| format!(" error={}", sanitize_single_line(e)))
-                    .unwrap_or_default()
-            ),
-            !doc.connectivity.dc_options_ok,
-        ));
-    }
-    if let Some(ref err) = app.network_error {
-        lines.push((
-            format!("Diagnostics warning: {}", sanitize_single_line(err)),
-            true,
+        let conn = &doc.connectivity;
+        let mut text = format!(
+            "home DC {} · {} DCs · {} media · {} CDN",
+            conn.home_dc, conn.primary_dc_count, conn.media_only_dc_count, conn.cdn_dc_count
+        );
+        if let Some(err) = &conn.dc_options_error {
+            text.push_str(&format!(" · {}", sanitize_single_line(err)));
+        }
+        lines.push(info(
+            theme,
+            "Network",
+            text,
+            if conn.dc_options_ok {
+                theme.base
+            } else {
+                theme.warn
+            },
         ));
     }
-
-    let sorted_dcs: BTreeMap<i32, usize> =
-        pool.lanes_per_dc.iter().map(|(&k, &v)| (k, v)).collect();
-    for (dc, lanes) in sorted_dcs {
-        let media_tag = if pool.media_only_dcs.contains(&dc) {
-            " [media_only]"
+    if let Some(err) = &app.network_error {
+        lines.push(info(
+            theme,
+            "Warning",
+            sanitize_single_line(err),
+            theme.warn,
+        ));
+    }
+    let dcs: BTreeMap<i32, usize> = pool.lanes_per_dc.iter().map(|(&k, &v)| (k, v)).collect();
+    for (dc, lanes) in dcs {
+        let media = if pool.media_only_dcs.contains(&dc) {
+            " · media only"
         } else {
             ""
         };
-        lines.push((format!("  DC {dc}: {lanes} lane(s){media_tag}"), false));
+        lines.push(info(
+            theme,
+            &format!("DC {dc}"),
+            format!("{lanes} lane{}{media}", if lanes == 1 { "" } else { "s" }),
+            theme.base,
+        ));
     }
-
     for cd in &pool.active_cooldowns {
-        lines.push((
-            format!(
-                "  Cooldown: {:?} dc={:?} peer={:?} rem={}s",
-                cd.kind, cd.dc_id, cd.peer_id, cd.remaining_seconds
+        let peer = cd
+            .peer_id
+            .map(|p| format!(" · peer {p}"))
+            .unwrap_or_default();
+        lines.push(Line::from(vec![
+            Span::styled("◷ ", theme.warn),
+            Span::styled(
+                format!("{:<w$}", dc_label(cd.dc_id), w = LABEL_W - 2),
+                theme.muted,
             ),
-            true,
-        ));
+            Span::styled(
+                format!(
+                    "{}{peer} · {}s left",
+                    wait_label(cd.kind),
+                    cd.remaining_seconds
+                ),
+                theme.warn,
+            ),
+        ]));
     }
-
     for rl in app.rate_limits.iter().rev() {
-        lines.push((
-            format!(
-                "  RateLimit: {:?} dc={:?} wait={}s premium={}",
-                rl.kind, rl.dc_id, rl.wait_seconds, rl.premium
+        lines.push(Line::from(vec![
+            Span::styled("◷ ", theme.warn),
+            Span::styled(
+                format!("{:<w$}", dc_label(rl.dc_id), w = LABEL_W - 2),
+                theme.muted,
             ),
-            true,
-        ));
+            Span::styled(
+                format!(
+                    "{} {}s{}",
+                    wait_label(rl.kind),
+                    rl.wait_seconds,
+                    if rl.premium { " · premium" } else { "" }
+                ),
+                theme.warn,
+            ),
+        ]));
     }
 
-    if lines.is_empty() {
-        let msg = truncate_to_width("No network diagnostics yet (press R to refresh).", inner_w);
-        frame.render_widget(
-            Paragraph::new(Line::from(Span::styled(msg, app.theme.muted))).block(block),
-            body_area,
-        );
-        return;
+    let selected = app.network_selected.min(lines.len().saturating_sub(1));
+    let (rows, start) = ListRender {
+        header: None,
+        total: lines.len(),
+        selected,
+        // Rows are read-only facts; j/k only scrolls.
+        highlight: None,
+        theme,
+        // Paragraph clips anything wider than the panel.
+        row: |idx: usize, _width: usize| lines[idx].clone(),
     }
-
-    let selected_idx = app.network_selected.min(lines.len().saturating_sub(1));
-    let (start, end) = visible_window(selected_idx, lines.len(), inner_h);
-    app.hitboxes.primary_list_offset = start;
-
-    let items: Vec<ListItem<'static>> = lines[start..end]
-        .iter()
-        .enumerate()
-        .map(|(rel_idx, (text, is_warn))| {
-            let idx = start + rel_idx;
-            let fitted = pad_to_width(text, inner_w);
-            let style = if idx == selected_idx {
-                app.theme.selection
-            } else if *is_warn {
-                app.theme.warn
-            } else {
-                app.theme.base
-            };
-            ListItem::new(Line::from(Span::styled(fitted, style)))
-        })
-        .collect();
-
-    frame.render_widget(List::new(items).block(block), body_area);
+    .render(frame, inner);
+    (Some(rows), start)
 }

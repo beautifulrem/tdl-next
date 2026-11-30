@@ -366,7 +366,7 @@ where
                     }
                     draw_now = true;
                 }
-                if dirty || app.active_view == TuiView::Network {
+                if dirty || app.active_view == TuiView::Network || app.is_animating() {
                     draw_now = true;
                 }
             }

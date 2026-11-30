@@ -1,171 +1,144 @@
 use ratatui::Frame;
-use ratatui::layout::{Constraint, Layout, Rect};
+use ratatui::layout::Rect;
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{List, ListItem, Paragraph};
+use ratatui::widgets::Paragraph;
 use tdl_core::{TransferState, format_binary_bytes};
 
 use crate::state::{TuiApp, task_name};
-use crate::text::{pad_to_width, sanitize_single_line, truncate_to_width};
-use crate::ui::{make_block, visible_window};
+use crate::text::{sanitize_single_line, truncate_to_width};
+use crate::ui::kit::{self, Align, ListRender};
 
-pub fn render(frame: &mut Frame<'_>, app: &mut TuiApp, area: Rect, compact_title: bool) {
+pub fn render(frame: &mut Frame<'_>, app: &mut TuiApp, area: Rect, _compact_title: bool) {
+    let (rows, offset) = draw(frame, app, area);
+    app.hitboxes.primary_list_area = rows;
+    app.hitboxes.primary_list_offset = offset;
+}
+
+/// Draws the view and returns the clickable rows area with its first visible index.
+fn draw(frame: &mut Frame<'_>, app: &TuiApp, area: Rect) -> (Option<Rect>, usize) {
     let tasks = app.filtered_queue_tasks();
-    let title = if compact_title {
-        format!("Queue ({})", tasks.len())
-    } else {
-        format!(
-            "Queue — Tasks ({}) [p:Pause r:Resume x:Cancel]",
-            tasks.len()
-        )
-    };
+    let (list_area, detail_area) =
+        kit::split_detail(area, app.show_transfer_detail && !tasks.is_empty(), 5);
 
-    let show_detail =
-        area.width >= 60 && area.height >= 12 && app.show_transfer_detail && !tasks.is_empty();
-    let (list_area, detail_area) = if show_detail {
-        let [list, detail] =
-            Layout::vertical([Constraint::Min(5), Constraint::Length(5)]).areas(area);
-        (list, Some(detail))
-    } else {
-        (area, None)
-    };
-
-    let inner_w = usize::from(list_area.width.saturating_sub(2));
-    let inner_h = usize::from(list_area.height.saturating_sub(2));
-    let block = make_block(app, &title, inner_w, true);
-
-    if list_area.height < 3 || list_area.width < 4 {
-        frame.render_widget(block, list_area);
-        return;
+    let theme = &app.theme;
+    let block = kit::panel(theme, "Queue", Some(tasks.len()), true, list_area.width);
+    let inner = block.inner(list_area);
+    frame.render_widget(block, list_area);
+    if inner.height == 0 || inner.width == 0 {
+        return (None, 0);
     }
-
-    let inner_rect = block.inner(list_area);
 
     if tasks.is_empty() {
-        let msg = truncate_to_width("Queue is empty for active namespace.", inner_w);
-        frame.render_widget(
-            Paragraph::new(Line::from(Span::styled(msg, app.theme.muted))).block(block),
-            list_area,
-        );
-        app.hitboxes.primary_list_area = Some(inner_rect);
-        return;
+        let hint = kit::key_hints(
+            theme,
+            &[("4", "pick media to download")],
+            usize::from(inner.width),
+        )
+        .centered();
+        kit::empty_state(frame, inner, theme, "No unfinished tasks.", hint);
+        return (Some(inner), 0);
     }
 
-    let (start, end) = visible_window(app.queue_selected, tasks.len(), inner_h);
-
-    let rows: Vec<ListItem<'static>> = tasks[start..end]
-        .iter()
-        .enumerate()
-        .map(|(rel_idx, task)| {
-            let idx = start + rel_idx;
-            let selected = idx == app.queue_selected;
-            let name = task_name(task);
-            let total = task.bitmap.total_size();
-            let done = task.bitmap.completed_bytes();
-            let pct = done
-                .saturating_mul(100)
-                .checked_div(total)
-                .unwrap_or(0)
-                .min(100);
-
-            let row_str = if inner_w >= 72 {
-                let name_w = inner_w.saturating_sub(42).max(10);
-                let err_part = task
-                    .last_error
-                    .as_deref()
-                    .map(|e| format!(" err:{}", sanitize_single_line(e)))
-                    .unwrap_or_default();
-                format!(
-                    "{} {} {:>3}% {:>9} att:{}{}",
-                    pad_to_width(&name, name_w),
-                    pad_to_width(&task.state.to_string(), 14),
-                    pct,
-                    pad_to_width(&format_binary_bytes(total), 9),
-                    task.attempt,
-                    err_part,
-                )
-            } else if inner_w >= 36 {
-                let name_w = inner_w.saturating_sub(18).max(8);
-                format!(
-                    "{} {} {:>3}%",
-                    pad_to_width(&name, name_w),
-                    pad_to_width(&task.state.to_string(), 11),
-                    pct,
-                )
-            } else {
-                format!(
-                    "{} {pct}%",
-                    truncate_to_width(&name, inner_w.saturating_sub(5))
-                )
-            };
-
-            let fitted = pad_to_width(&row_str, inner_w);
-            let style = if selected {
-                app.theme.selection
-            } else {
-                match task.state {
-                    TransferState::Failed => app.theme.err,
-                    TransferState::Paused | TransferState::WaitingRateLimit => app.theme.warn,
-                    TransferState::Running | TransferState::Resolving => app.theme.ok,
-                    TransferState::Canceled => app.theme.muted,
-                    TransferState::Queued | TransferState::Completed => app.theme.base,
-                }
-            };
-            ListItem::new(Line::from(Span::styled(fitted, style)))
-        })
-        .collect();
-
-    frame.render_widget(List::new(rows).block(block), list_area);
-
-    if let Some(d_area) = detail_area
-        && let Some(task) = tasks.get(app.queue_selected)
-    {
-        let d_inner_w = usize::from(d_area.width.saturating_sub(2));
-        let d_block = make_block(app, "Selected Task", d_inner_w, false);
-        let done = task.bitmap.completed_bytes();
-        let total = task.bitmap.total_size();
-        let dest = task.destination.as_ref().map_or_else(
-            || "-".to_string(),
-            |p| sanitize_single_line(&p.display().to_string()),
-        );
-        let second_line = if let Some(ref err) = task.last_error {
-            Line::from(Span::styled(
-                truncate_to_width(&format!("Error: {}", sanitize_single_line(err)), d_inner_w),
-                app.theme.err,
-            ))
-        } else {
-            Line::from(Span::styled(
-                truncate_to_width(&format!("Dest: {dest}"), d_inner_w),
-                app.theme.base,
-            ))
-        };
-        let detail_lines = vec![
-            Line::from(Span::styled(
-                truncate_to_width(
-                    &format!(
-                        "{} | {} | {} | {}/{} | attempts={}",
-                        task_name(task),
-                        task.kind,
-                        task.state,
-                        format_binary_bytes(done),
-                        format_binary_bytes(total),
-                        task.attempt,
-                    ),
-                    d_inner_w,
-                ),
-                app.theme.base,
-            )),
-            second_line,
-            Line::from(Span::styled(
-                truncate_to_width(
-                    "Actions: [p] Pause  [r] Resume  [x] Cancel  [Enter] Toggle detail",
-                    d_inner_w,
-                ),
-                app.theme.muted,
-            )),
+    let w = usize::from(inner.width);
+    let wide = w >= 56;
+    let fixed: &[usize] = if wide { &[1, 12, 4, 9] } else { &[1, 12] };
+    let name_w = kit::flex_width(w, fixed);
+    let header = {
+        let mut cells = vec![
+            (String::new(), 1, Align::Left, theme.muted),
+            ("Name".to_string(), name_w, Align::Left, theme.muted),
+            ("State".to_string(), 12, Align::Left, theme.muted),
         ];
-        frame.render_widget(Paragraph::new(detail_lines).block(d_block), d_area);
-    }
+        if wide {
+            cells.push(("Done".to_string(), 4, Align::Right, theme.muted));
+            cells.push(("Size".to_string(), 9, Align::Right, theme.muted));
+        }
+        kit::row(cells)
+    };
 
-    app.hitboxes.primary_list_area = Some(inner_rect);
-    app.hitboxes.primary_list_offset = start;
+    let ticks = app.ticks;
+    let (rows_area, start) = ListRender {
+        header: Some(header),
+        total: tasks.len(),
+        selected: app.queue_selected,
+        highlight: Some(theme.selection),
+        theme,
+        row: |idx: usize, _width: usize| {
+            let task = tasks[idx];
+            let state_style = match task.state {
+                TransferState::Failed => theme.err,
+                TransferState::Paused | TransferState::WaitingRateLimit => theme.warn,
+                _ => theme.muted,
+            };
+            let (done, total) = app.task_progress(task);
+            let ratio = kit::ratio(done, total);
+            let mut cells = vec![
+                (task_name(task), name_w, Align::Left, theme.base),
+                (
+                    kit::state_label(task.state).to_string(),
+                    12,
+                    Align::Left,
+                    state_style,
+                ),
+            ];
+            if wide {
+                cells.push((
+                    format!("{:.0}%", ratio * 100.0),
+                    4,
+                    Align::Right,
+                    theme.base,
+                ));
+                cells.push((format_binary_bytes(total), 9, Align::Right, theme.muted));
+            }
+            let mut spans = vec![kit::state_glyph(theme, task.state, ticks), Span::raw("  ")];
+            spans.extend(kit::row(cells).spans);
+            Line::from(spans)
+        },
+    }
+    .render(frame, inner);
+    let hit = (Some(rows_area), start);
+
+    let (Some(d_area), Some(task)) = (detail_area, tasks.get(app.queue_selected)) else {
+        return hit;
+    };
+    let block = kit::panel(theme, "Details", None, false, d_area.width);
+    let d_inner = block.inner(d_area);
+    frame.render_widget(block, d_area);
+    let dw = usize::from(d_inner.width);
+    let mut stats = vec![
+        ("State", kit::state_label(task.state).to_string()),
+        ("Done", {
+            let (done, total) = app.task_progress(task);
+            format!(
+                "{} of {}",
+                format_binary_bytes(done),
+                format_binary_bytes(total)
+            )
+        }),
+    ];
+    if task.attempt > 0 {
+        stats.push(("Attempts", task.attempt.to_string()));
+    }
+    let last = task.last_error.as_ref().map_or_else(
+        || {
+            let dest = task.destination.as_ref().map_or_else(
+                || "–".to_string(),
+                |p| sanitize_single_line(&p.display().to_string()),
+            );
+            kit::fields(theme, &[("Saving to", dest)], dw)
+        },
+        |err| {
+            Line::styled(
+                truncate_to_width(&format!("✗ {}", sanitize_single_line(err)), dw),
+                theme.err,
+            )
+        },
+    );
+    let lines = vec![
+        Line::styled(truncate_to_width(&task_name(task), dw), theme.title),
+        kit::fields(theme, &stats, dw),
+        last,
+    ];
+    frame.render_widget(Paragraph::new(lines), d_inner);
+    hit
 }
