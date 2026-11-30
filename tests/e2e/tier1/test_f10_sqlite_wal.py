@@ -11,7 +11,7 @@ from typing import TYPE_CHECKING
 import pytest
 
 from harness.mock_dc_client import MultiDcMockCluster
-from helpers_m2 import (
+from helpers_state import (
     find_sqlite_dbs,
     inspect_sqlite_wal_and_integrity,
     seed_authenticated_env,

@@ -12,7 +12,7 @@ import pytest
 from harness.cli import TdlRunner
 from harness.mock_dc_client import MockSocks5Server, MockUpdateServer
 from helpers_cluster import sha256_file
-from helpers_m4 import has_ansi_csi
+from helpers_pty import has_ansi_csi
 
 if TYPE_CHECKING:
     from conftest import Sandbox

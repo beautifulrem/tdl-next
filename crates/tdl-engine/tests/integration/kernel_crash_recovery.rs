@@ -110,7 +110,10 @@ async fn disk_full_and_finalize_rename_failure_preserve_part_and_surface_error()
         let blocker = out_dir.join("blocked_target.bin");
         if let Ok(meta) = std::fs::metadata(&blocker) {
             let mut perms = meta.permissions();
-            #[allow(clippy::permissions_set_readonly_false)]
+            #[expect(
+                clippy::permissions_set_readonly_false,
+                reason = "test deliberately re-permissions the blocker for cleanup on non-unix"
+            )]
             perms.set_readonly(false);
             let _ = std::fs::set_permissions(&blocker, perms);
         }

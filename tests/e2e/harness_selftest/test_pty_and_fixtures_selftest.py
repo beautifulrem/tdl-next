@@ -25,7 +25,7 @@ from harness.fixtures import (
     write_tdata,
 )
 from harness.pty_driver import PtySession, VirtualScreen, str_display_width
-from helpers_m2 import headless_env
+from helpers_state import headless_env
 
 pytestmark = pytest.mark.selftest
 

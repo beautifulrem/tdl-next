@@ -14,7 +14,7 @@ from helpers_cluster import (
     sha256_bytes,
     sha256_file,
 )
-from helpers_m4 import seed_m4_channels
+from helpers_pty import seed_m4_channels
 from helpers_media import make_minimal_h264_mp4, make_minimal_jpeg
 
 if TYPE_CHECKING:

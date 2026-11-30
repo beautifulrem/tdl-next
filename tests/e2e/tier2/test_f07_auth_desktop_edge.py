@@ -12,7 +12,7 @@ import pytest
 
 from harness.fixtures import TdataAccount, tdesktop_file_key, write_tdata
 from harness.pty_driver import PtySession
-from helpers_m2 import find_sqlite_dbs, write_corrupted_tdata
+from helpers_state import find_sqlite_dbs, write_corrupted_tdata
 
 if TYPE_CHECKING:
     from conftest import Sandbox

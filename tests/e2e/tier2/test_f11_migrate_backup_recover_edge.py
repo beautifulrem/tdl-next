@@ -15,13 +15,13 @@ from harness.fixtures import (
     write_corrupted_file,
 )
 from harness.mock_dc_client import MultiDcMockCluster
-from helpers_m2 import (
+from helpers_state import (
     assert_mode_secure,
     headless_env,
     write_custom_zstd_backup,
     write_zstd_bomb_backup_tdl,
 )
-from helpers_m4 import provision_mock_session
+from helpers_pty import provision_mock_session
 
 if TYPE_CHECKING:
     from conftest import Sandbox

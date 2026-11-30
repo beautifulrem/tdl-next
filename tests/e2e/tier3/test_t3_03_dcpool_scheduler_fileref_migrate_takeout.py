@@ -10,7 +10,7 @@ import pytest
 
 from harness.mock_dc_client import MultiDcMockCluster
 from helpers_cluster import bootstrap_authenticated_cluster, seed_file, sha256_file
-from helpers_m4 import wait_for_cluster_rpc
+from helpers_pty import wait_for_cluster_rpc
 from helpers_media import non_part_files
 
 if TYPE_CHECKING:

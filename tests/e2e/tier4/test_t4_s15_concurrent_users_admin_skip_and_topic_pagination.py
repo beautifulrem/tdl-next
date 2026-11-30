@@ -9,7 +9,7 @@ import pytest
 
 from harness.mock_dc_client import MockForumTopic, MockUser, MultiDcMockCluster
 from helpers_cluster import bootstrap_authenticated_cluster, seed_file
-from helpers_m4 import seed_m4_channels
+from helpers_pty import seed_m4_channels
 
 if TYPE_CHECKING:
     from conftest import Sandbox

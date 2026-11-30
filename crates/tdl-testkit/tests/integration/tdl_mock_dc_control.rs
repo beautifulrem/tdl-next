@@ -1,5 +1,3 @@
-mod common;
-
 #[cfg(unix)]
 use std::process::Command;
 use std::sync::Arc;
@@ -12,7 +10,7 @@ use tdl_protocol::{
     ProtocolError, SendTextRequest, TdlSession,
 };
 
-use common::{http_request, spawn_mock_dc_control};
+use crate::common::{http_request, spawn_mock_dc_control};
 
 #[tokio::test]
 async fn spawned_tdl_mock_dc_control_plane_and_mtproto_end_to_end() {

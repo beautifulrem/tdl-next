@@ -14,7 +14,7 @@ from harness.mock_dc_client import (
     MultiDcMockCluster,
 )
 from helpers_cluster import bootstrap_authenticated_cluster, seed_file, sha256_file
-from helpers_m4 import seed_m4_channels
+from helpers_pty import seed_m4_channels
 from helpers_media import non_part_files
 
 if TYPE_CHECKING:

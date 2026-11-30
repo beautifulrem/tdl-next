@@ -10,7 +10,7 @@ import pytest
 
 from harness.mock_dc_client import MockSocks5Server, MultiDcMockCluster
 from helpers_cluster import free_tcp_port, sha256_file
-from helpers_m4 import (
+from helpers_pty import (
     has_ansi_csi,
     has_sgr_color,
     make_clean_pty_env,

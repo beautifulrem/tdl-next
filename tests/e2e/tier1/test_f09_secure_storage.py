@@ -10,7 +10,7 @@ import pytest
 from harness.fixtures import TdataAccount, write_tdata
 from harness.mock_dc_client import MultiDcMockCluster
 from harness.pty_driver import PtySession
-from helpers_m2 import (
+from helpers_state import (
     assert_mode_secure,
     assert_no_secrets_in_tree,
     find_sqlite_dbs,

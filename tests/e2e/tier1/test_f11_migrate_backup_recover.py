@@ -12,8 +12,8 @@ import zstandard as zstd
 
 from conftest import Sandbox
 from harness.mock_dc_client import MultiDcMockCluster
-from helpers_m2 import assert_mode_secure, find_sqlite_dbs, headless_env
-from helpers_m4 import provision_mock_session
+from helpers_state import assert_mode_secure, find_sqlite_dbs, headless_env
+from helpers_pty import provision_mock_session
 
 if TYPE_CHECKING:
     from harness.cli import TdlRunner

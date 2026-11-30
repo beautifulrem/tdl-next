@@ -8,7 +8,7 @@ import pytest
 
 from harness.mock_dc_client import MultiDcMockCluster
 from harness.pty_driver import PtySession
-from helpers_m4 import (
+from helpers_pty import (
     make_clean_pty_env,
     provision_mock_session,
     seed_download_files,

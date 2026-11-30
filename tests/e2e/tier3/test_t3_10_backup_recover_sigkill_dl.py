@@ -13,7 +13,7 @@ from conftest import Sandbox
 from harness.cli import TdlRunner
 from harness.mock_dc_client import MultiDcMockCluster
 from helpers_cluster import seed_file, sha256_file
-from helpers_m2 import (
+from helpers_state import (
     assert_mode_secure,
     find_sqlite_dbs,
     headless_env,

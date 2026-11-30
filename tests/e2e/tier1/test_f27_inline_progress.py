@@ -9,7 +9,7 @@ import pytest
 from harness.fixtures import write_media_file
 from harness.mock_dc_client import MultiDcMockCluster
 from harness.pty_driver import PtySession
-from helpers_m4 import (
+from helpers_pty import (
     has_ansi_csi,
     make_clean_pty_env,
     provision_mock_session,

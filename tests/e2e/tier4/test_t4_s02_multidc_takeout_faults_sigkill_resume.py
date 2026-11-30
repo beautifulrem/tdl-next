@@ -10,7 +10,7 @@ import pytest
 
 from harness.mock_dc_client import FaultRule, MultiDcMockCluster
 from helpers_cluster import bootstrap_authenticated_cluster, seed_file, sha256_file
-from helpers_m2 import find_sqlite_dbs, inspect_sqlite_wal_and_integrity
+from helpers_state import find_sqlite_dbs, inspect_sqlite_wal_and_integrity
 from helpers_media import non_part_files, part_files
 
 if TYPE_CHECKING:

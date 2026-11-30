@@ -10,7 +10,7 @@ import pytest
 
 from harness.mock_dc_client import FaultRule, MultiDcMockCluster
 from harness.pty_driver import PtySession
-from helpers_m2 import (
+from helpers_state import (
     assert_no_secrets_in_tree,
     login_via_code_pty,
     seed_authenticated_env,

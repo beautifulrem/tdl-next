@@ -1,5 +1,3 @@
-mod common;
-
 #[cfg(unix)]
 use std::process::Command;
 use std::sync::Arc;
@@ -13,7 +11,7 @@ use tdl_protocol::{
     TdlSession,
 };
 
-use common::{http_request, spawn_mock_dc_control};
+use crate::common::{http_request, spawn_mock_dc_control};
 
 fn loc_file_ref(loc: &FileLocation) -> &[u8] {
     match loc {

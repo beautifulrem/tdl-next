@@ -11,7 +11,7 @@ import pytest
 
 from harness.fixtures import create_symlink_escape_fixture
 from harness.mock_dc_client import MultiDcMockCluster
-from helpers_m2 import seed_authenticated_env, seed_mock_media
+from helpers_state import seed_authenticated_env, seed_mock_media
 
 if TYPE_CHECKING:
     from conftest import Sandbox

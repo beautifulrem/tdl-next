@@ -10,7 +10,7 @@ import pytest
 from harness.mock_dc_client import MultiDcMockCluster
 from harness.pty_driver import PtySession
 from helpers_cluster import free_tcp_port
-from helpers_m4 import (
+from helpers_pty import (
     has_sgr_color,
     provision_mock_session,
     seed_download_files,

@@ -8,7 +8,7 @@ from conftest import Sandbox
 from harness.cli import TdlRunner
 from harness.mock_dc_client import MultiDcMockCluster
 from helpers_cluster import free_tcp_port, sha256_file
-from helpers_m4 import (
+from helpers_pty import (
     has_ansi_csi,
     has_inline_redraw_ansi,
     provision_mock_session,

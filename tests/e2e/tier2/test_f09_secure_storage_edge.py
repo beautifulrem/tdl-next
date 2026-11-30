@@ -17,7 +17,7 @@ from harness.fixtures import (
 )
 from harness.mock_dc_client import MultiDcMockCluster
 from harness.pty_driver import PtySession
-from helpers_m2 import (
+from helpers_state import (
     assert_mode_secure,
     find_sqlite_dbs,
     headless_env,

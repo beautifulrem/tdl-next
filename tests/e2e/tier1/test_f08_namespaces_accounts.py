@@ -8,7 +8,7 @@ from typing import TYPE_CHECKING
 import pytest
 
 from harness.mock_dc_client import MockUser, MultiDcMockCluster
-from helpers_m2 import login_via_code_pty, seed_authenticated_env
+from helpers_state import login_via_code_pty, seed_authenticated_env
 
 if TYPE_CHECKING:
     from conftest import Sandbox

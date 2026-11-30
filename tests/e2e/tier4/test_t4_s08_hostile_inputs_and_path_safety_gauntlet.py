@@ -15,7 +15,7 @@ from harness.fixtures import (
 )
 from harness.mock_dc_client import MockHttpProxyServer, MultiDcMockCluster
 from helpers_cluster import sha256_file
-from helpers_m2 import (
+from helpers_state import (
     assert_no_secrets_in_tree,
     find_sqlite_dbs,
     headless_env,

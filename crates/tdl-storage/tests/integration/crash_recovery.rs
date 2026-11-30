@@ -6,7 +6,13 @@ use std::time::Duration;
 
 use sha2::{Digest, Sha256};
 use tdl_core::{Namespace, TransferId, TransferKind, TransferState, TransferTask};
-#[cfg_attr(not(unix), allow(unused_imports))]
+#[cfg_attr(
+    not(unix),
+    expect(
+        unused_imports,
+        reason = "crash-recovery storage types are only used by the unix-only test bodies"
+    )
+)]
 use tdl_storage::{
     BackupManager, BackupOptions, SecretBackendKind, SecretStore, StorageHandle, StorageOptions,
     compute_part_header_crc32,
@@ -53,14 +59,18 @@ fn spawn_crash_child_and_kill(
 ) {
     let exe = std::env::current_exe().expect("current_exe");
     let mut cmd = Command::new(exe);
-    cmd.args(["--exact", "crash_child_driver", "--nocapture"])
-        .env("TDLN_STORAGE_CRASH_CHILD", "1")
-        .env("TDLN_CRASH_DATA_DIR", data_dir)
-        .env("TDLN_CRASH_PART_PATH", part_path)
-        .env("TDLN_CRASH_DEST_PATH", dest_path)
-        .env("TDLN_CRASH_MODE", mode)
-        .stdout(Stdio::piped())
-        .stderr(Stdio::inherit());
+    cmd.args([
+        "--exact",
+        "crash_recovery::crash_child_driver",
+        "--nocapture",
+    ])
+    .env("TDLN_STORAGE_CRASH_CHILD", "1")
+    .env("TDLN_CRASH_DATA_DIR", data_dir)
+    .env("TDLN_CRASH_PART_PATH", part_path)
+    .env("TDLN_CRASH_DEST_PATH", dest_path)
+    .env("TDLN_CRASH_MODE", mode)
+    .stdout(Stdio::piped())
+    .stderr(Stdio::inherit());
     if let Some(id) = task_id {
         cmd.env("TDLN_CRASH_TASK_ID", id.to_string());
     }
@@ -568,7 +578,7 @@ fn umask_0000_and_headless_dbus_env_enforces_strict_permissions_and_encrypted_va
 
     let status = Command::new("sh")
         .arg("-c")
-        .arg("umask 0000 && exec \"$1\" --exact umask_child_driver --nocapture")
+        .arg("umask 0000 && exec \"$1\" --exact crash_recovery::umask_child_driver --nocapture")
         .arg("sh")
         .arg(&exe)
         .env("TDLN_STORAGE_UMASK_CHILD", "1")
@@ -582,7 +592,11 @@ fn umask_0000_and_headless_dbus_env_enforces_strict_permissions_and_encrypted_va
     // Also test TDLN_DISABLE_KEYRING=1 + TDLN_VAULT_PASSPHRASE Argon2id vault in subprocess.
     let argon_dir = tmp.path().join("argon_sandbox");
     let status2 = Command::new(&exe)
-        .args(["--exact", "argon_vault_child_driver", "--nocapture"])
+        .args([
+            "--exact",
+            "crash_recovery::argon_vault_child_driver",
+            "--nocapture",
+        ])
         .env("TDLN_STORAGE_ARGON_CHILD", "1")
         .env("TDLN_ARGON_DIR", &argon_dir)
         .env("TDLN_DISABLE_KEYRING", "1")

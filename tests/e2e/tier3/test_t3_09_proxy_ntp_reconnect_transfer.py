@@ -20,7 +20,7 @@ from helpers_cluster import (
     sha256_bytes,
     sha256_file,
 )
-from helpers_m2 import assert_no_secrets_in_tree
+from helpers_state import assert_no_secrets_in_tree
 from helpers_media import non_part_files
 
 if TYPE_CHECKING:
