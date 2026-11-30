@@ -1,28 +1,21 @@
 //! Long-running per-task worker command handlers (resume and media download).
 
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 
-use tdl_core::{MediaDescriptor, Namespace, TransferId, TransferKind, sanitize_filename_component};
-use tdl_engine::{CancelToken, EngineHandle, KernelDownloadRequest};
+use tdl_core::{MediaDescriptor, TransferId, TransferKind, sanitize_filename_component};
+use tdl_engine::{CancelToken, KernelDownloadRequest};
 use tdl_protocol::MessageSummary;
-use tdl_storage::StorageHandle;
-use tokio::sync::mpsc;
 
+use super::Ctx;
 use super::queries::refresh_tasks_and_history;
 use crate::state::{WorkerUpdate, message_media_name, task_name};
 
 /// Resumes a persisted `Paused`/`Failed` download; uploads and forwards are refused because
 /// their target chat is not stored with the task.
-pub(super) async fn resume_task(
-    eng: Arc<EngineHandle>,
-    st: StorageHandle,
-    ns: Namespace,
-    tx: mpsc::Sender<WorkerUpdate>,
-    limit: usize,
-    dl_cancel: CancelToken,
-    id: TransferId,
-) {
+pub(super) async fn resume_task(c: Ctx, dl_cancel: CancelToken, id: TransferId) {
+    let eng = &c.engine;
+    let st = &c.storage;
+    let tx = &c.tx;
     let banner = |is_error: bool, message: String| WorkerUpdate::StatusBanner { is_error, message };
     if let Ok(Some(task)) = st.get_task(id).await
         && task.kind != TransferKind::Download
@@ -42,7 +35,7 @@ pub(super) async fn resume_task(
         let _ = tx.send(banner(true, format!("Resume failed: {err}"))).await;
         return;
     }
-    refresh_tasks_and_history(&eng, &st, &ns, limit, &tx).await;
+    refresh_tasks_and_history(&c).await;
 
     let task = match st.get_task(id).await {
         Ok(Some(task)) => task,
@@ -95,22 +88,20 @@ pub(super) async fn resume_task(
             .send(banner(true, format!("Download '{name}' failed: {err}")))
             .await;
     }
-    refresh_tasks_and_history(&eng, &st, &ns, limit, &tx).await;
+    refresh_tasks_and_history(&c).await;
 }
 
 /// Downloads a single chat media `message` into `dl_dir` under the active namespace.
-#[allow(clippy::too_many_arguments)]
 pub(super) async fn start_media_download(
-    eng: Arc<EngineHandle>,
-    st: StorageHandle,
-    ns: Namespace,
-    tx: mpsc::Sender<WorkerUpdate>,
-    limit: usize,
+    c: Ctx,
     dl_dir: PathBuf,
     dl_cancel: CancelToken,
     peer_title: String,
     message: Box<MessageSummary>,
 ) {
+    let eng = &c.engine;
+    let ns = &c.ns;
+    let tx = &c.tx;
     let raw_name = message_media_name(&message);
     let rel_name = sanitize_filename_component(&raw_name, 255)
         .ok()
@@ -175,5 +166,5 @@ pub(super) async fn start_media_download(
                 .await;
         }
     }
-    refresh_tasks_and_history(&eng, &st, &ns, limit, &tx).await;
+    refresh_tasks_and_history(&c).await;
 }
