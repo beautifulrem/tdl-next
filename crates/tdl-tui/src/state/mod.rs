@@ -144,8 +144,12 @@ impl TuiApp {
         self.terminal_size = (cols, rows);
     }
 
-    /// Switches to `view` and clamps selection indices.
+    /// Switches to `view`, dropping the previous view's list filter, and clamps selection indices.
     pub fn set_view(&mut self, view: TuiView) -> Option<UiCommand> {
+        if view != self.active_view {
+            self.filter_active = false;
+            self.filter_query.clear();
+        }
         self.active_view = view;
         self.clamp_selections();
         match view {

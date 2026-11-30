@@ -55,7 +55,7 @@ Pressing `Enter` on a namespace rebinds the background transfer engine to that a
 | `1`–`6`, `Tab` / `Shift+Tab` | Jump or cycle between views. |
 | `j` / `Down`, `k` / `Up` | Move selection (mouse wheel also scrolls). |
 | `g` / `Home`, `G` / `End` | Jump to top / bottom row. |
-| `/` | Incremental filter on the active list (`Enter` keeps filter, `Esc` clears). |
+| `/` | Incremental filter on the active list (`Enter` keeps filter, `Esc` clears; switching views clears it). |
 | `p` / `r` / `x` | Pause / resume / cancel the selected task in Transfers or Queue. |
 | `R` | Force immediate refresh (views also auto-refresh ~1 Hz without blocking input). |
 | `t` | Cycle color mode (`truecolor` -> `ansi256` -> `ansi16` -> `mono`). |

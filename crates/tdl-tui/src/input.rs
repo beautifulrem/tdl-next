@@ -588,6 +588,24 @@ mod tests {
     use crate::theme::TuiTheme;
 
     #[test]
+    fn switching_views_drops_the_list_filter() {
+        let mut app = TuiApp::new(
+            TuiConfig::default(),
+            TuiTheme::from_mode(TuiColorMode::Mono),
+        );
+        let key = |c| KeyEvent::new(KeyCode::Char(c), KeyModifiers::NONE);
+        app.handle_key(key('4'));
+        for c in "/remi".chars() {
+            app.handle_key(key(c));
+        }
+        app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        assert_eq!(app.filter_query, "remi");
+        app.handle_key(key('3'));
+        assert!(app.filter_query.is_empty());
+        assert!(!app.filter_active);
+    }
+
+    #[test]
     fn tdata_import_modal_allows_typing_j_and_k_after_inspection() {
         let mut app = TuiApp::new(
             TuiConfig::default(),
