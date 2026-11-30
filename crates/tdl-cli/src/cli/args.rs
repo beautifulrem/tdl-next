@@ -2,7 +2,7 @@
 
 use std::path::PathBuf;
 
-use clap::{ArgAction, Args, Subcommand, ValueEnum, ValueHint};
+use clap::{Args, Subcommand, ValueEnum, ValueHint};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
 pub enum LoginTypeArg {
@@ -21,7 +21,7 @@ pub struct LoginArgs {
     pub login_type: Option<LoginTypeArg>,
 
     /// Deprecated alias for `-T code`
-    #[arg(long = "code", hide = true, action = ArgAction::SetTrue)]
+    #[arg(long = "code", hide = true)]
     pub code_alias: bool,
 
     /// Telegram Desktop root directory, tdata directory, or executable path
@@ -46,7 +46,7 @@ pub struct LoginArgs {
     pub user_id: Option<i64>,
 
     /// Log out of Telegram Desktop after importing tdata without prompting
-    #[arg(long = "logout-desktop", action = ArgAction::SetTrue)]
+    #[arg(long = "logout-desktop")]
     pub logout_desktop: bool,
 }
 
@@ -153,48 +153,40 @@ pub struct DownloadArgs {
     pub max_size: Option<u64>,
 
     /// Rewrite file extension based on detected content MIME type
-    #[arg(long = "rewrite-ext", action = ArgAction::SetTrue)]
+    #[arg(long = "rewrite-ext")]
     pub rewrite_ext: bool,
 
     /// Skip files whose size/name already matches an existing file
-    #[arg(long = "skip-same", action = ArgAction::SetTrue)]
+    #[arg(long = "skip-same")]
     pub skip_same: bool,
 
     /// Download in descending message ID order
-    #[arg(long = "desc", action = ArgAction::SetTrue)]
+    #[arg(long = "desc")]
     pub desc: bool,
 
     /// Use Telegram Takeout session
-    #[arg(long = "takeout", action = ArgAction::SetTrue)]
+    #[arg(long = "takeout")]
     pub takeout: bool,
 
     /// Automatically expand grouped media albums
-    #[arg(long = "group", action = ArgAction::SetTrue)]
+    #[arg(long = "group")]
     pub group: bool,
 
     /// Resume incomplete downloads
-    #[arg(
-        long = "continue",
-        conflicts_with = "restart",
-        action = ArgAction::SetTrue
-    )]
+    #[arg(long = "continue", conflicts_with = "restart")]
     pub continue_resume: bool,
 
     /// Restart downloads from scratch
-    #[arg(
-        long = "restart",
-        conflicts_with = "continue_resume",
-        action = ArgAction::SetTrue
-    )]
+    #[arg(long = "restart", conflicts_with = "continue_resume")]
     pub restart: bool,
 
     /// Overwrite existing destination files
-    #[arg(long = "overwrite", action = ArgAction::SetTrue)]
+    #[arg(long = "overwrite")]
     pub overwrite: bool,
 
     /// Serve resolved media over authenticated localhost HTTP byte-range server
     #[cfg(feature = "serve")]
-    #[arg(long = "serve", action = ArgAction::SetTrue)]
+    #[arg(long = "serve")]
     pub serve: bool,
 
     /// Port for `--serve` HTTP server (bound to 127.0.0.1)
@@ -261,19 +253,19 @@ pub struct UploadArgs {
     pub exclude: Vec<String>,
 
     /// Upload images as compressed photos instead of documents
-    #[arg(long = "photo", action = ArgAction::SetTrue)]
+    #[arg(long = "photo")]
     pub photo: bool,
 
     /// Upload files in grouped albums (<= 10 per album)
-    #[arg(long = "group", action = ArgAction::SetTrue)]
+    #[arg(long = "group")]
     pub group: bool,
 
     /// Remove local source files only after server send confirmation
-    #[arg(long = "rm", action = ArgAction::SetTrue)]
+    #[arg(long = "rm")]
     pub rm: bool,
 
     /// Restart upload from scratch instead of reusing upload state
-    #[arg(long = "restart", action = ArgAction::SetTrue)]
+    #[arg(long = "restart")]
     pub restart: bool,
 
     /// Caption text (supports Telegram HTML formatting)
@@ -317,27 +309,27 @@ pub struct ForwardArgs {
     pub mode: ForwardModeArg,
 
     /// Send messages silently without notification sound
-    #[arg(long = "silent", action = ArgAction::SetTrue)]
+    #[arg(long = "silent")]
     pub silent: bool,
 
     /// Preview planned forwarding operations without sending messages
-    #[arg(long = "dry-run", action = ArgAction::SetTrue)]
+    #[arg(long = "dry-run")]
     pub dry_run: bool,
 
     /// Split media albums and forward items individually
-    #[arg(long = "single", action = ArgAction::SetTrue)]
+    #[arg(long = "single")]
     pub single: bool,
 
     /// Forward messages in descending ID order
-    #[arg(long = "desc", action = ArgAction::SetTrue)]
+    #[arg(long = "desc")]
     pub desc: bool,
 
     /// Drop original author attribution when forwarding
-    #[arg(long = "drop-author", action = ArgAction::SetTrue)]
+    #[arg(long = "drop-author")]
     pub drop_author: bool,
 
     /// Drop original media captions when forwarding
-    #[arg(long = "drop-captions", action = ArgAction::SetTrue)]
+    #[arg(long = "drop-captions")]
     pub drop_captions: bool,
 }
 
@@ -429,19 +421,19 @@ pub struct ChatExportArgs {
     pub output: PathBuf,
 
     /// Include message text content in exported records
-    #[arg(long = "with-content", action = ArgAction::SetTrue)]
+    #[arg(long = "with-content")]
     pub with_content: bool,
 
     /// Include raw message metadata in exported records
-    #[arg(long = "raw", action = ArgAction::SetTrue)]
+    #[arg(long = "raw")]
     pub raw: bool,
 
     /// Include text-only and non-media messages
-    #[arg(long = "all", action = ArgAction::SetTrue)]
+    #[arg(long = "all")]
     pub all: bool,
 
     /// Use Telegram Takeout session
-    #[arg(long = "takeout", action = ArgAction::SetTrue)]
+    #[arg(long = "takeout")]
     pub takeout: bool,
 }
 
@@ -467,7 +459,7 @@ pub struct ChatUsersArgs {
     pub output: PathBuf,
 
     /// Include raw user fields
-    #[arg(long = "raw", action = ArgAction::SetTrue)]
+    #[arg(long = "raw")]
     pub raw: bool,
 }
 
@@ -487,7 +479,7 @@ pub struct BackupArgs {
     pub passphrase: Option<String>,
 
     /// Prompt for an encryption passphrase interactively
-    #[arg(long = "encrypt", action = ArgAction::SetTrue)]
+    #[arg(long = "encrypt")]
     pub encrypt: bool,
 }
 
@@ -511,11 +503,11 @@ pub struct RecoverArgs {
 #[derive(Debug, Args)]
 pub struct UpdateArgs {
     /// Skip interactive confirmation and apply update immediately
-    #[arg(short = 'y', long = "yes", action = ArgAction::SetTrue)]
+    #[arg(short = 'y', long = "yes")]
     pub yes: bool,
 
     /// Check for available releases without downloading or replacing binary
-    #[arg(long = "dry-run", action = ArgAction::SetTrue)]
+    #[arg(long = "dry-run")]
     pub dry_run: bool,
 
     /// Target release tag (e.g. v1.2.3)
@@ -523,14 +515,14 @@ pub struct UpdateArgs {
     pub version: Option<String>,
 
     /// Force reinstall even if current version matches latest
-    #[arg(short = 'f', long = "force", action = ArgAction::SetTrue)]
+    #[arg(short = 'f', long = "force")]
     pub force: bool,
 }
 
 #[derive(Debug, Args)]
 pub struct ExtensionArgs {
     /// Preview extension action without modifying the filesystem
-    #[arg(long = "dry-run", global = true, action = ArgAction::SetTrue)]
+    #[arg(long = "dry-run", global = true)]
     pub dry_run: bool,
 
     #[command(subcommand)]
@@ -556,7 +548,7 @@ pub enum ExtensionCommands {
 #[derive(Debug, Args)]
 pub struct ExtensionInstallArgs {
     /// Force flag (still blocked for unsigned extensions)
-    #[arg(long = "force", action = ArgAction::SetTrue)]
+    #[arg(long = "force")]
     pub force: bool,
 
     /// Extension repository or path(s)
@@ -634,7 +626,7 @@ pub struct TuiArgs {
     pub view: Option<TuiViewArg>,
 
     /// Disable mouse capture
-    #[arg(long = "no-mouse", action = ArgAction::SetTrue)]
+    #[arg(long = "no-mouse")]
     pub no_mouse: bool,
 
     /// Terminal color palette mode

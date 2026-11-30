@@ -1,6 +1,6 @@
 use std::ffi::OsString;
 
-use clap::{ArgAction, Args, Parser, Subcommand, ValueHint};
+use clap::{Args, Parser, Subcommand, ValueHint};
 
 mod args;
 
@@ -157,13 +157,12 @@ pub struct GlobalArgs {
         long = "debug",
         global = true,
         env = "TDLN_DEBUG",
-        action = ArgAction::SetTrue,
         value_parser = clap::builder::BoolishValueParser::new()
     )]
     pub debug: bool,
 
     /// Alias for --debug diagnostic output
-    #[arg(long = "verbose", global = true, action = ArgAction::SetTrue)]
+    #[arg(long = "verbose", global = true)]
     pub verbose: bool,
 
     /// Disable CPU/Memory/RSS process stats line in inline progress
@@ -171,31 +170,20 @@ pub struct GlobalArgs {
         long = "disable-progress-ps",
         global = true,
         env = "TDLN_DISABLE_PROGRESS_PS",
-        action = ArgAction::SetTrue,
         value_parser = clap::builder::BoolishValueParser::new()
     )]
     pub disable_progress_ps: bool,
 
     /// Emit machine-readable JSON to stdout
-    #[arg(
-        long = "json",
-        global = true,
-        conflicts_with = "jsonl",
-        action = ArgAction::SetTrue
-    )]
+    #[arg(long = "json", global = true, conflicts_with = "jsonl")]
     pub json: bool,
 
     /// Emit machine-readable JSON Lines (one JSON object per line) to stdout
-    #[arg(
-        long = "jsonl",
-        global = true,
-        conflicts_with = "json",
-        action = ArgAction::SetTrue
-    )]
+    #[arg(long = "jsonl", global = true, conflicts_with = "json")]
     pub jsonl: bool,
 
     /// Disable ANSI color output (also honors NO_COLOR and TERM=dumb)
-    #[arg(long = "no-color", global = true, action = ArgAction::SetTrue)]
+    #[arg(long = "no-color", global = true)]
     pub no_color: bool,
 }
 
