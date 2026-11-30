@@ -13,7 +13,7 @@ pub fn render(frame: &mut Frame<'_>, app: &mut TuiApp, area: Rect, compact_title
     let title = if compact_title {
         format!("History ({})", entries.len())
     } else {
-        format!("History — Completed Transfers ({})", entries.len())
+        format!("History — Finished Transfers ({})", entries.len())
     };
 
     let show_detail =
