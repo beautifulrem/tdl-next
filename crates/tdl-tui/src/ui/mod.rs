@@ -11,7 +11,7 @@ use ratatui::Frame;
 use ratatui::layout::{Constraint, Layout, Rect};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{Clear, Padding, Paragraph};
+use ratatui::widgets::{Clear, Paragraph};
 
 use crate::config::TuiView;
 use crate::state::{AuthModal, ChatsPaneFocus, RenderHitboxes, TuiApp};
@@ -355,8 +355,7 @@ fn render_help_overlay(frame: &mut Frame<'_>, app: &TuiApp, area: Rect) {
     let modal = centered_rect(area, w, u16::try_from(h).unwrap_or(u16::MAX));
     frame.render_widget(Clear, modal);
     let block = kit::panel(&app.theme, "Keyboard", None, true, modal.width)
-        .title_bottom(kit::key_hints(&app.theme, &[("Esc", "close")], 12).right_aligned())
-        .padding(Padding::horizontal(1));
+        .title_bottom(kit::key_hints(&app.theme, &[("Esc", "close")], 12).right_aligned());
     let inner = block.inner(modal);
     frame.render_widget(block, modal);
     if two_columns {
@@ -600,8 +599,7 @@ fn render_auth_modal(frame: &mut Frame<'_>, app: &TuiApp, area: Rect) {
     let modal = centered_rect(area, modal_w, modal_h);
     frame.render_widget(Clear, modal);
     let block = kit::panel(theme, title, None, true, modal.width)
-        .title(Line::styled(format!(" {ns} "), theme.muted).right_aligned())
-        .padding(Padding::horizontal(1));
+        .title(Line::styled(format!(" {ns} "), theme.muted).right_aligned());
     frame.render_widget(Paragraph::new(lines).block(block), modal);
 }
 

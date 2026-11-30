@@ -6,7 +6,7 @@ use ratatui::layout::{Alignment, Constraint, Layout, Rect, Spacing};
 use ratatui::style::{Modifier, Style};
 use ratatui::symbols::merge::MergeStrategy;
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{Block, BorderType, Paragraph};
+use ratatui::widgets::{Block, BorderType, Padding, Paragraph};
 use tdl_core::TransferState;
 use tdl_core::brand;
 
@@ -20,7 +20,7 @@ pub(crate) const GAP: usize = 2;
 
 /// Rounded panel whose border shows focus: every border carries the accent (the brand
 /// gradient on truecolor), dimmed unless focused, so joined panels read as one lit frame.
-/// The title is the name plus a dim count.
+/// The title is the name plus a dim count, and content sits a column in from either side.
 /// Panels laid out with [`JOIN`] share one edge, joined with tees where they meet.
 pub(crate) fn panel<'a>(
     theme: &TuiTheme,
@@ -43,6 +43,7 @@ pub(crate) fn panel<'a>(
     Block::bordered()
         .border_type(BorderType::Rounded)
         .merge_borders(MergeStrategy::Fuzzy)
+        .padding(Padding::horizontal(1))
         .border_style(if focused {
             focus(theme)
         } else {
