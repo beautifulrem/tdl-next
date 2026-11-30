@@ -168,7 +168,7 @@ impl Default for TuiConfig {
             tick_rate: Duration::from_millis(100),
             metrics_poll_rate: Duration::from_millis(1000),
             history_limit: 200,
-            download_dir: PathBuf::from("."),
+            download_dir: PathBuf::from("downloads"),
             mouse_enabled: true,
         }
     }

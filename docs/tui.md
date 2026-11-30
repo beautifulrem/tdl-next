@@ -33,7 +33,7 @@ Press `1`–`6` or `Tab` / `Shift+Tab` (or click the header tabs) to switch view
 ### Queueing downloads from Chats (`4`)
 
 1. Select a dialog with `j`/`k` and press `Enter` to load its media list.
-2. Press `l` (or `Right`) to focus the media pane, select a message, and press `d` or `Enter` to start the download.
+2. Press `l` (or `Right`) to focus the media pane, select a message, and press `d` or `Enter` to start the download. Files land in `downloads/` under the working directory, the same default as `tdln dl`.
 
 ### Managing accounts (`6`)
 
