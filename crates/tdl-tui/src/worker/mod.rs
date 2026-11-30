@@ -594,13 +594,14 @@ async fn run_worker_loop(
                         };
                         let logout_res = tokio::select! {
                             biased;
-                            () = cancel.cancelled() => break,
-                            res = logout_eng.logout(logout_ns) => res,
+                            () = cancel.cancelled() => None,
+                            res = logout_eng.logout(logout_ns) => Some(res),
                         };
                         if let Some((temp_eng, temp_backend)) = temp {
                             temp_eng.persist_resolved_peers().await;
                             temp_backend.shutdown().await;
                         }
+                        let Some(logout_res) = logout_res else { break };
                         match logout_res {
                             Ok(summary) => {
                                 if target_is_active {
