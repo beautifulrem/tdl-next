@@ -561,13 +561,10 @@ fn render_auth_modal(frame: &mut Frame<'_>, app: &TuiApp, area: Rect) {
     if let Some(ref banner) = app.status
         && banner.is_error
     {
-        body_lines.push(Line::from(Span::styled(
-            truncate_to_width(
-                &format!("Error: {}", sanitize_single_line(&banner.message)),
-                inner_w,
-            ),
-            app.theme.err,
-        )));
+        let msg = format!("Error: {}", sanitize_single_line(&banner.message));
+        for chunk in wrap_to_width(&msg, inner_w.max(1)) {
+            body_lines.push(Line::from(Span::styled(chunk, app.theme.err)));
+        }
     }
 
     let block = Block::default()

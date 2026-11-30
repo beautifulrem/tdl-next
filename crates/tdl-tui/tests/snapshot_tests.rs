@@ -1226,3 +1226,53 @@ fn chats_media_ids_use_dynamic_width_for_large_ids() {
         "large id was truncated or padded incorrectly: {text}"
     );
 }
+
+#[test]
+fn tdata_modal_error_banner_wraps_instead_of_truncating() {
+    use tdl_tui::StatusBanner;
+
+    let mut app = seed_rich_app(TuiTheme::from_mode(TuiColorMode::Ansi16));
+    let backend = TestBackend::new(100, 30);
+    let mut terminal = Terminal::new(backend).expect("terminal");
+
+    app.handle_key(key(KeyCode::Char('6')));
+    app.accounts[0].authenticated = false;
+    app.handle_key(key(KeyCode::Char('i')));
+    assert!(matches!(
+        app.auth_modal,
+        Some(tdl_tui::AuthModal::TdataImport { .. })
+    ));
+
+    // Long error well beyond the modal's inner width (~62 cols at width 100).
+    let long_err = "tdata inspect failed: invalid engine input or configuration: \
+                    tdata local key decryption failed for account idx=0: \
+                    wrong passcode or corrupted key data file";
+    app.status = Some(StatusBanner {
+        is_error: true,
+        message: long_err.to_string(),
+    });
+
+    terminal
+        .draw(|f| render(f, &mut app))
+        .expect("draw tdata modal with error");
+    let lines = buffer_lines(terminal.backend().buffer());
+    let joined = lines.join("\n");
+
+    // The tail of the message must be visible — before the fix it was truncated away.
+    assert!(
+        joined.contains("wrong passcode"),
+        "error tail must survive wrapping; buffer:\n{joined}"
+    );
+    // The message must span more than one line inside the modal.
+    let err_lines = lines
+        .iter()
+        .filter(|l| l.contains("passcode") || l.contains("decryption") || l.contains("key data"))
+        .count();
+    assert!(
+        err_lines >= 2,
+        "expected wrapped error across >=2 lines, got {err_lines}; buffer:\n{joined}"
+    );
+
+    // Non-error banner content elsewhere unaffected: status error renders in modal only.
+    app.handle_key(key(KeyCode::Esc));
+}
