@@ -18,7 +18,9 @@ use crate::ui::visible_window;
 /// Gap between table columns.
 pub(crate) const GAP: usize = 2;
 
-/// Rounded panel whose border shows focus; the title is the name plus a dim count.
+/// Rounded panel whose border shows focus: every border carries the accent (the brand
+/// gradient on truecolor), dimmed unless focused, so joined panels read as one lit frame.
+/// The title is the name plus a dim count.
 /// Panels laid out with [`JOIN`] share one edge, joined with tees where they meet.
 pub(crate) fn panel<'a>(
     theme: &TuiTheme,
@@ -41,7 +43,11 @@ pub(crate) fn panel<'a>(
     Block::bordered()
         .border_type(BorderType::Rounded)
         .merge_borders(MergeStrategy::Fuzzy)
-        .border_style(if focused { focus(theme) } else { theme.muted })
+        .border_style(if focused {
+            focus(theme)
+        } else {
+            theme.accent.add_modifier(Modifier::DIM)
+        })
         .title(Line::from(vec![
             Span::styled(name, theme.title),
             Span::styled(count, theme.muted),
@@ -322,6 +328,16 @@ mod tests {
         assert_eq!(buf[(0, 0)].symbol(), "╭");
         assert_eq!(buf[(10, y)].fg, ratatui::style::Color::Cyan);
         assert!(!buf[(10, y)].modifier.contains(Modifier::DIM));
+        let bottom = detail.bottom() - 1;
+        assert_eq!(
+            buf[(10, bottom)].fg,
+            ratatui::style::Color::Cyan,
+            "unfocused edges keep the accent"
+        );
+        assert!(
+            buf[(10, bottom)].modifier.contains(Modifier::DIM),
+            "but dimmed"
+        );
         assert!(
             buf[(2, y)].modifier.contains(Modifier::BOLD),
             "the Details title stays"
