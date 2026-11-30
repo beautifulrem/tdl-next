@@ -138,6 +138,21 @@ impl CliError {
         }
     }
 
+    /// Returns `true` when Telegram (or the update host) could not be reached, which is
+    /// when naming the connection route helps; rate limits and local bind errors do not qualify.
+    pub fn is_connection_failure(&self) -> bool {
+        match self {
+            Self::Engine(EngineError::Protocol(_)) => true,
+            Self::Protocol(err) => matches!(
+                err,
+                ProtocolError::TransientDisconnect(_) | ProtocolError::ProxyError(_)
+            ),
+            #[cfg(feature = "serve")]
+            Self::Serve(ServeError::Engine(EngineError::Protocol(_))) => true,
+            _ => false,
+        }
+    }
+
     pub fn is_silent(&self) -> bool {
         matches!(self, Self::BrokenPipe)
             || matches!(self, Self::Io(e) if e.kind() == std::io::ErrorKind::BrokenPipe)

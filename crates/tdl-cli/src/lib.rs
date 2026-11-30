@@ -71,9 +71,9 @@ where
             let code = err.exit_code(sig);
             if !err.is_silent() {
                 let mut stderr = io::stderr().lock();
-                let hint = match (code, proxy_hint) {
-                    (CliExit::Network, Some(endpoint)) => format!(" (via proxy {endpoint})"),
-                    (CliExit::Network, None) => {
+                let hint = match (err.is_connection_failure(), proxy_hint) {
+                    (true, Some(endpoint)) => format!(" (via proxy {endpoint})"),
+                    (true, None) => {
                         " (direct connection; set --proxy or TDLN_PROXY if this network needs one)"
                             .to_string()
                     }
