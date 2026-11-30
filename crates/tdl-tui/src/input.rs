@@ -33,6 +33,8 @@ impl TuiApp {
         if key.kind == KeyEventKind::Release {
             return None;
         }
+        // Any key ends the splash and still does its job.
+        self.fx.skip_splash();
         if key.modifiers.contains(KeyModifiers::CONTROL) && matches!(key.code, KeyCode::Char('c')) {
             return Some(UiCommand::Quit);
         }
@@ -277,6 +279,9 @@ impl TuiApp {
 
     /// Processes a synchronous terminal [`MouseEvent`] using layout hitboxes recorded by [`crate::render`].
     pub fn handle_mouse(&mut self, mouse: MouseEvent) -> Option<UiCommand> {
+        if !matches!(mouse.kind, MouseEventKind::Moved) {
+            self.fx.skip_splash();
+        }
         if self.show_help || self.auth_modal.is_some() {
             return None;
         }

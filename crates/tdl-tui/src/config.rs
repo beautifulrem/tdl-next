@@ -133,6 +133,8 @@ pub struct TuiConfig {
     pub history_limit: usize,
     pub download_dir: PathBuf,
     pub mouse_enabled: bool,
+    /// Startup banner and transitions; off for reduced motion.
+    pub animations: bool,
 }
 
 impl Default for TuiConfig {
@@ -146,6 +148,7 @@ impl Default for TuiConfig {
             history_limit: 200,
             download_dir: PathBuf::from("downloads"),
             mouse_enabled: true,
+            animations: true,
         }
     }
 }

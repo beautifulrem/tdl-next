@@ -63,6 +63,7 @@ pub async fn run(
         initial_view,
         color_mode,
         mouse_enabled: !args.no_mouse,
+        animations: !args.no_animation,
         ..TuiConfig::default()
     };
 

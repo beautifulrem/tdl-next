@@ -85,6 +85,7 @@ pub struct TuiApp {
 
     /// Ticks since start; drives spinners.
     pub ticks: u64,
+    pub(crate) fx: crate::fx::Fx,
 
     // Suppresses un-namespaced telemetry from the previous engine until the switched namespace confirms.
     pending_namespace_switch: bool,
@@ -118,6 +119,7 @@ impl TuiApp {
             show_transfer_detail: true,
             auth_pending: false,
             ticks: 0,
+            fx: crate::fx::Fx::default(),
             live_snapshots: HashMap::new(),
             persisted_tasks: HashMap::new(),
             external_transfer_samples: HashMap::new(),
@@ -246,6 +248,26 @@ impl TuiApp {
         }
         self.throughput_history.push_back(total_bps);
         expired
+    }
+
+    /// Starts the startup banner animation.
+    pub fn start_splash(&mut self) {
+        self.fx.start_splash(
+            "Telegram × Rust",
+            concat!("v", env!("CARGO_PKG_VERSION")),
+            "Fast, resumable Telegram media transfers",
+        );
+    }
+
+    /// Moves effect time forward; the run loop calls this at frame pace while
+    /// [`Self::effects_live`] holds.
+    pub fn advance_effects(&mut self, dt: std::time::Duration) {
+        self.fx.advance(dt);
+    }
+
+    /// Whether an effect is running and wants frames.
+    pub fn effects_live(&self) -> bool {
+        self.fx.is_live()
     }
 
     /// Bytes done and total for a task, preferring live progress over the persisted bitmap.

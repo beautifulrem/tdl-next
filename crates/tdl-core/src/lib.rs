@@ -3,6 +3,7 @@
 //! Contains zero UI (`clap`, `ratatui`, `crossterm`), HTTP (`axum`, `hyper`, `reqwest`),
 //! SQLite, or MTProto-backend-specific (`grammers-*`) dependencies or exports.
 
+pub mod brand;
 pub mod chunk;
 pub mod config;
 pub mod domain;

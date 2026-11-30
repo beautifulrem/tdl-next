@@ -629,6 +629,10 @@ pub struct TuiArgs {
     #[arg(long = "no-mouse")]
     pub no_mouse: bool,
 
+    /// Skip the startup banner and other motion
+    #[arg(long = "no-animation")]
+    pub no_animation: bool,
+
     /// Terminal color palette mode
     #[arg(long = "color", value_enum, default_value_t = TuiColorArg::Auto, value_name = "MODE")]
     pub color: TuiColorArg,

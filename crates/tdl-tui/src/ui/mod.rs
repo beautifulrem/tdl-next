@@ -22,6 +22,11 @@ use crate::text::{
 
 /// Pure synchronous frame renderer for [`TuiApp`].
 pub fn render(frame: &mut Frame<'_>, app: &mut TuiApp) {
+    render_ui(frame, app);
+    app.fx.render(frame.buffer_mut(), &app.theme);
+}
+
+fn render_ui(frame: &mut Frame<'_>, app: &mut TuiApp) {
     app.clamp_selections();
     let area = frame.area();
     app.terminal_size = (area.width, area.height);

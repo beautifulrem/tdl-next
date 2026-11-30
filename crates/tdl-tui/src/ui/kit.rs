@@ -6,15 +6,14 @@ use ratatui::style::Style;
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, BorderType, Paragraph};
 use tdl_core::TransferState;
+use tdl_core::brand;
 
 use crate::text::{display_width, truncate_to_width};
-use crate::theme::TuiTheme;
+use crate::theme::{Gradient, TuiTheme};
 use crate::ui::visible_window;
 
 /// Gap between table columns.
 pub(crate) const GAP: usize = 2;
-
-const SPINNER: [&str; 10] = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
 
 /// Rounded panel whose border shows focus; the title is the name plus a dim count.
 pub(crate) fn panel<'a>(
@@ -132,20 +131,26 @@ impl<F: Fn(usize, usize) -> Line<'static>> ListRender<'_, F> {
     }
 }
 
-/// Thick progress line with half-cell resolution: `━━━━╸────`.
+/// Thick progress line with half-cell resolution: `━━━━╸────`. On truecolor terminals the
+/// fill runs along the brand gradient.
 pub(crate) fn bar(theme: &TuiTheme, ratio: f64, width: usize) -> Vec<Span<'static>> {
-    let halves = (ratio.clamp(0.0, 1.0) * (width * 2) as f64).round() as usize;
-    let full = halves / 2;
-    let half = halves % 2;
-    let mut filled = "━".repeat(full);
-    if half == 1 {
-        filled.push('╸');
+    let (full, half, rest) = brand::bar_cells(ratio, width);
+    let mut spans = Vec::with_capacity(full + 2);
+    let filled = (0..full)
+        .map(|_| brand::BAR_FULL)
+        .chain(half.then_some(brand::BAR_HALF));
+    if theme.gradient == Gradient::Rgb {
+        let span = width.saturating_sub(1).max(1) as f32;
+        spans.extend(
+            filled
+                .enumerate()
+                .map(|(i, g)| Span::styled(g, theme.ink(i as f32 / span))),
+        );
+    } else {
+        spans.push(Span::styled(filled.collect::<String>(), theme.accent));
     }
-    let rest = width.saturating_sub(full + half);
-    vec![
-        Span::styled(filled, theme.accent),
-        Span::styled("─".repeat(rest), theme.muted),
-    ]
+    spans.push(Span::styled(brand::BAR_EMPTY.repeat(rest), theme.muted));
+    spans
 }
 
 /// Percentage of `done` over `total`, `0` when the total is unknown.
@@ -159,36 +164,22 @@ pub(crate) fn ratio(done: u64, total: u64) -> f64 {
 
 /// Current spinner frame for loading indicators.
 pub(crate) fn spinner(ticks: u64) -> &'static str {
-    SPINNER[(ticks % SPINNER.len() as u64) as usize]
+    brand::spinner(ticks)
 }
 
 /// One-cell state glyph; running tasks animate with the tick counter.
 pub(crate) fn state_glyph(theme: &TuiTheme, state: TransferState, ticks: u64) -> Span<'static> {
-    let (glyph, style) = match state {
-        TransferState::Running | TransferState::Resolving => (spinner(ticks), theme.accent),
-        TransferState::Queued => ("○", theme.muted),
-        TransferState::Paused => ("‖", theme.warn),
-        TransferState::WaitingRateLimit => ("◷", theme.warn),
-        TransferState::Failed => ("✗", theme.err),
-        TransferState::Completed => ("✓", theme.ok),
-        TransferState::Canceled => ("⊘", theme.muted),
+    let style = match state {
+        TransferState::Running | TransferState::Resolving => theme.accent,
+        TransferState::Paused | TransferState::WaitingRateLimit => theme.warn,
+        TransferState::Failed => theme.err,
+        TransferState::Completed => theme.ok,
+        TransferState::Queued | TransferState::Canceled => theme.muted,
     };
-    Span::styled(glyph, style)
+    Span::styled(brand::state_glyph(state, ticks), style)
 }
 
-/// Plain-language state name for tables and details.
-pub(crate) const fn state_label(state: TransferState) -> &'static str {
-    match state {
-        TransferState::Queued => "queued",
-        TransferState::Resolving => "starting",
-        TransferState::Running => "running",
-        TransferState::Paused => "paused",
-        TransferState::WaitingRateLimit => "rate limited",
-        TransferState::Failed => "failed",
-        TransferState::Completed => "done",
-        TransferState::Canceled => "canceled",
-    }
-}
+pub(crate) use brand::state_label;
 
 /// `key label  key label` hints; pairs that do not fit in `width` are dropped from the end.
 pub(crate) fn key_hints(theme: &TuiTheme, pairs: &[(&str, &str)], width: usize) -> Line<'static> {
@@ -254,9 +245,9 @@ mod tests {
 
     #[test]
     fn glyphs_are_single_cell_text_presentation() {
-        for glyph in SPINNER
+        for glyph in brand::SPINNER
             .iter()
-            .chain(["○", "‖", "◷", "✗", "✓", "⊘", "━", "╸", "─", "↓", "↑", "●"].iter())
+            .chain(["↓", "↑", "→", "●", "›", "▏", "·"].iter())
         {
             assert_eq!(display_width(glyph), 1, "{glyph:?} must occupy one cell");
             assert!(

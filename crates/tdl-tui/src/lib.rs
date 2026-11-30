@@ -9,6 +9,7 @@
 
 pub mod config;
 pub mod error;
+mod fx;
 pub mod input;
 pub mod state;
 pub mod terminal;
@@ -34,7 +35,7 @@ pub use state::{
     StatusBanner, TuiApp, UiCommand, WorkerUpdate,
 };
 pub use terminal::{TerminalGuard, ensure_tty, restore_terminal_best_effort};
-pub use theme::TuiTheme;
+pub use theme::{Gradient, TuiTheme};
 pub use ui::render;
 pub use worker::{WorkerHandle, spawn_worker, spawn_worker_with_backend};
 
@@ -82,11 +83,18 @@ async fn run_tui_inner(
     #[cfg(unix)]
     let sighup = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::hangup())?;
 
-    let theme = TuiTheme::from_mode(config.color_mode);
+    let theme = TuiTheme::from_mode(config.color_mode).with_truecolor(tdl_core::brand::truecolor(
+        std::env::var("COLORTERM").ok().as_deref(),
+    ));
     let mut guard = TerminalGuard::enter(config.mouse_enabled)?;
     let mut app = TuiApp::new(config.clone(), theme);
     let size = guard.terminal_mut().size()?;
     app.on_resize(size.width, size.height);
+    if config.animations
+        && fx::splash_fits(ratatui::layout::Rect::new(0, 0, size.width, size.height))
+    {
+        app.start_splash();
+    }
 
     let worker_cancel = cancel.child_token();
     let mut worker = spawn_worker_with_backend(
@@ -256,9 +264,15 @@ where
     let mut worker_closed = false;
     let mut last_draw = Instant::now();
     let mut last_qr_poll: Option<Instant> = None;
+    // Effects get their own frame clock so the 100 ms tick that feeds throughput history
+    // and toasts keeps its pace.
+    let mut frame_interval = tokio::time::interval(fx::FRAME);
+    frame_interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    let mut last_fx = Instant::now();
 
     loop {
         let mut draw_now = false;
+        let was_live = app.effects_live();
 
         #[cfg(unix)]
         let (wait_sigint, wait_sigterm, wait_sighup) = (
@@ -355,8 +369,17 @@ where
                     }
                 }
             }
+            _ = frame_interval.tick(), if app.effects_live() => {
+                let now = Instant::now();
+                app.advance_effects(now.saturating_duration_since(last_fx).min(Duration::from_millis(100)));
+                last_fx = now;
+                draw_now = true;
+            }
             _ = tick_interval.tick() => {
                 dirty |= app.on_tick();
+                if !app.effects_live() {
+                    last_fx = Instant::now();
+                }
                 if matches!(app.auth_modal, Some(AuthModal::QrLogin { ref login_url, .. }) if !login_url.is_empty())
                     && last_qr_poll.is_none_or(|at| at.elapsed() >= Duration::from_secs(3))
                     && !worker_closed
@@ -379,6 +402,17 @@ where
             }
         }
 
+        if was_live && !app.effects_live() {
+            // Repaint everything once so the UI lands whole rather than in dissolve-sized
+            // pieces. `Terminal::clear` would query the cursor position, so clear by hand and
+            // reset both buffers.
+            let _ = terminal
+                .backend_mut()
+                .clear_region(ratatui::backend::ClearType::All);
+            terminal.swap_buffers();
+            terminal.swap_buffers();
+            draw_now = true;
+        }
         if draw_now {
             app.clamp_selections();
             terminal

@@ -15,7 +15,12 @@ Requires an interactive terminal on both `stdin` and `stdout` (exits with code `
 |---|---|---|
 | `--view <VIEW>` | `transfers` | Initial view: `transfers`, `queue`, `history`, `chats`, `network`, or `accounts`. |
 | `--no-mouse` | | Disable mouse capture so native terminal selection stays active. |
+| `--no-animation` | | Skip the startup banner and other motion. |
 | `--color <MODE>` | `auto` | `color`, `mono`, or `auto` (`mono` when `NO_COLOR` is set). `ansi16`, `ansi256`, and `truecolor` are accepted as aliases for `color`. |
+
+## Startup banner
+
+On terminals at least 60×14, `tdln tui` opens with a 1.6-second banner while the first data loads. The TDL-NEXT letters start as dim noise. A laser then crosses them, forging each column white-hot and throwing sparks. A light band sweeps over the finished word as the Telegram-blue-to-Rust-orange gradient settles, and the screen dissolves into the UI. Any key or click skips it and still does its job. `--no-animation` turns it off.
 
 ## Layout
 
@@ -70,6 +75,6 @@ Pressing `Enter` on a namespace rebinds the background transfer engine to that a
 
 ## Color & terminal safety
 
-- Color mode uses only the terminal's named ANSI colors and never paints a background, so the UI follows your dark or light terminal theme. Secondary text is dimmed rather than gray. `NO_COLOR` switches `--color auto` to `mono`, which keeps bold, dim, and reverse video but emits no color codes.
+- Color mode uses the terminal's named ANSI colors and never paints a background, so the UI follows your dark or light terminal theme. Secondary text is dimmed rather than gray. `NO_COLOR` switches `--color auto` to `mono`, which keeps bold, dim, and reverse video but emits no color codes. When `COLORTERM` is `truecolor` or `24bit`, the brand gradient (banner, progress bars) uses 24-bit color; otherwise it falls back to cyan, blue, magenta, and red.
 - Alternate screen, raw mode, cursor visibility, and mouse capture are restored by RAII drop guards, panic hooks, and `SIGHUP`/`SIGINT`/`SIGTERM` handlers (`129`/`130`/`143`).
 - Display widths use UAX #29 grapheme segmentation (`tdl-core::text`) so CJK characters and ZWJ emoji never tear borders, and Unicode bidi overrides are stripped.

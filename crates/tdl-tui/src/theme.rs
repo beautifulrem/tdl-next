@@ -1,6 +1,17 @@
 use ratatui::style::{Color, Modifier, Style};
 
+use tdl_core::brand::{self, Named};
+
 use crate::config::TuiColorMode;
+
+/// How brand gradients render: not at all in mono, as named colors, or as 24-bit color
+/// when the terminal advertises it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Gradient {
+    Off,
+    Named,
+    Rgb,
+}
 
 /// Semantic styles shared by every TUI widget.
 ///
@@ -24,6 +35,9 @@ pub struct TuiTheme {
     pub ok: Style,
     pub warn: Style,
     pub err: Style,
+    pub gradient: Gradient,
+    /// Whether the terminal advertises 24-bit color; kept across color toggles.
+    truecolor: bool,
 }
 
 impl TuiTheme {
@@ -57,6 +71,58 @@ impl TuiTheme {
             ok: fg(Color::Green),
             warn: fg(Color::Yellow),
             err: fg(Color::Red).add_modifier(Modifier::BOLD),
+            gradient: if color {
+                Gradient::Named
+            } else {
+                Gradient::Off
+            },
+            truecolor: false,
+        }
+    }
+
+    /// Upgrades the gradient to 24-bit color when `truecolor` and colors are on.
+    #[must_use]
+    pub fn with_truecolor(mut self, truecolor: bool) -> Self {
+        self.truecolor = truecolor;
+        if truecolor && self.gradient == Gradient::Named {
+            self.gradient = Gradient::Rgb;
+        }
+        self
+    }
+
+    /// [`Self::ink`] brightened toward white by `strength` in `0..=1`, for light sweeps.
+    pub fn shine(&self, t: f32, strength: f32) -> Style {
+        let s = strength.clamp(0.0, 1.0);
+        match self.gradient {
+            Gradient::Off => Style::new().add_modifier(Modifier::BOLD),
+            Gradient::Rgb => {
+                let (r, g, b) = brand::gradient(t);
+                let lift = |c: u8| (f32::from(c) + (255.0 - f32::from(c)) * s * 0.7) as u8;
+                Style::new().fg(Color::Rgb(lift(r), lift(g), lift(b)))
+            }
+            Gradient::Named => Style::new().fg(match brand::gradient_named(t) {
+                Named::Cyan => Color::LightCyan,
+                Named::Blue => Color::LightBlue,
+                Named::Magenta => Color::LightMagenta,
+                Named::Red => Color::LightRed,
+            }),
+        }
+    }
+
+    /// Foreground style at `t` along the Telegram-blue-to-Rust-orange gradient.
+    pub fn ink(&self, t: f32) -> Style {
+        match self.gradient {
+            Gradient::Off => Style::new(),
+            Gradient::Rgb => {
+                let (r, g, b) = brand::gradient(t);
+                Style::new().fg(Color::Rgb(r, g, b))
+            }
+            Gradient::Named => Style::new().fg(match brand::gradient_named(t) {
+                Named::Cyan => Color::Cyan,
+                Named::Blue => Color::Blue,
+                Named::Magenta => Color::Magenta,
+                Named::Red => Color::Red,
+            }),
         }
     }
 
@@ -70,6 +136,6 @@ impl TuiTheme {
 
     /// Switches between color and mono.
     pub fn toggled(&self) -> Self {
-        Self::from_mode(self.color_mode.toggle())
+        Self::from_mode(self.color_mode.toggle()).with_truecolor(self.truecolor)
     }
 }
