@@ -21,6 +21,8 @@ pub enum Ink {
     /// Progress fill: the gradient at this position on truecolor, plain accent otherwise,
     /// as the TUI draws its bars.
     Fill(u8),
+    /// A bold [`Ink::Fill`], for the light band that sweeps across a running bar.
+    Glint(u8),
 }
 
 impl Ink {
@@ -81,6 +83,7 @@ impl Paint {
             Ink::Ok => "\x1b[32m".into(),
             Ink::Warn => "\x1b[33m".into(),
             Ink::Err => "\x1b[1;31m".into(),
+            Ink::Glint(t) => format!("\x1b[1m{}", self.sgr(Ink::Fill(t)).unwrap_or_default()),
             Ink::Fill(_) if !self.truecolor => "\x1b[36m".into(),
             Ink::Grad(t) | Ink::Fill(t) => {
                 let t = f32::from(t) / 255.0;

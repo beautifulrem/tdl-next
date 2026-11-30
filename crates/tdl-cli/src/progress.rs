@@ -512,8 +512,14 @@ pub fn render_inline_to_buffer(
             let ratio = pct as f64 / 100.0;
             let (full, half, rest) = brand::bar_cells(ratio, bar);
             let fill = brand::BAR_FULL.repeat(full) + if half { brand::BAR_HALF } else { "" };
+            // A short band of light sweeps along the fill while transfers run.
+            let glint = (state.frame % (full as u64 + 8)) as i64 - 4;
             for (i, g) in fill.chars().enumerate() {
-                head.push(&g.to_string(), Some(Ink::fill(i, bar)));
+                let ink = match Ink::fill(i, bar) {
+                    Ink::Fill(t) if !finished && (i as i64 - glint).abs() <= 1 => Ink::Glint(t),
+                    ink => ink,
+                };
+                head.push(&g.to_string(), Some(ink));
             }
             head.push(&brand::BAR_EMPTY.repeat(rest), Some(Ink::Dim));
         }
