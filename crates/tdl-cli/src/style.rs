@@ -125,26 +125,6 @@ impl Paint {
         out.push_str("\x1b[0m");
         out
     }
-
-    /// A `width`-cell progress bar like the TUI's: gradient fill on truecolor, accent
-    /// otherwise, and a dim track.
-    pub fn bar(&self, ratio: f64, width: usize) -> String {
-        let (full, half, rest) = brand::bar_cells(ratio, width);
-        let filled: Vec<&str> = (0..full)
-            .map(|_| brand::BAR_FULL)
-            .chain(half.then_some(brand::BAR_HALF))
-            .collect();
-        let mut out = String::new();
-        if self.truecolor {
-            for (i, g) in filled.iter().enumerate() {
-                out.push_str(&self.ink(g, Ink::fill(i, width)));
-            }
-        } else {
-            out.push_str(&self.ink(&filled.concat(), Ink::Accent));
-        }
-        out.push_str(&self.ink(&brand::BAR_EMPTY.repeat(rest), Ink::Dim));
-        out
-    }
 }
 
 /// How a command ended, shown as the glyph in front of its receipt.
@@ -229,7 +209,6 @@ mod tests {
         let p = Paint::PLAIN;
         assert_eq!(p.ink("error:", Ink::Err), "error:");
         assert_eq!(p.word("TDL-NEXT"), "TDL-NEXT");
-        assert_eq!(p.bar(0.5, 4), "━━──");
     }
 
     #[test]
@@ -257,6 +236,7 @@ mod tests {
             truecolor: true,
         };
         assert_eq!(rgb.ink("x", Ink::Grad(0)), "\x1b[38;2;42;171;238mx\x1b[0m");
-        assert!(!rgb.bar(1.0, 6).contains("\x1b[4"), "no backgrounds");
+        assert_eq!(rgb.ink("x", Ink::Fill(0)), "\x1b[38;2;42;171;238mx\x1b[0m");
+        assert_eq!(named.ink("x", Ink::Fill(255)), "\x1b[36mx\x1b[0m");
     }
 }
