@@ -298,22 +298,20 @@ pub async fn prompt_password_cancellable(
         .ok_or_else(|| eof_error("password"))
 }
 
-/// Prompts for a yes/no confirmation (`[y/N]` or `[Y/n]`) on `stderr`, taking the default
-/// on an empty answer or end of input and aborting cooperatively when `cancel` is triggered.
+/// Prompts for a `[y/N]` confirmation on `stderr`, answering no on an empty answer or end of
+/// input and aborting cooperatively when `cancel` is triggered.
 pub async fn prompt_confirm_cancellable(
     prompt: &str,
-    default_yes: bool,
     cancel: &CancelToken,
     sig_num: &AtomicI32,
 ) -> Result<bool, CliError> {
     let answer = prompt_input_cancellable(prompt, true, cancel, sig_num)
         .await?
         .unwrap_or_default();
-    let trimmed = answer.trim();
-    if trimmed.is_empty() {
-        return Ok(default_yes);
-    }
-    Ok(matches!(trimmed.to_ascii_lowercase().as_str(), "y" | "yes"))
+    Ok(matches!(
+        answer.trim().to_ascii_lowercase().as_str(),
+        "y" | "yes"
+    ))
 }
 
 /// Interactive account selector for Telegram Desktop `tdata` import with cooperative cancellation.

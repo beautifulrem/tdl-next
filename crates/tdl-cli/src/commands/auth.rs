@@ -139,7 +139,6 @@ async fn run_login_desktop(
     } else {
         prompt_confirm_cancellable(
             "Do you want to logout from Desktop client? [y/N]: ",
-            false,
             cancel,
             local_sig,
         )

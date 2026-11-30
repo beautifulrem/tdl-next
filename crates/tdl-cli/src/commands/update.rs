@@ -77,7 +77,6 @@ pub async fn run(
                             "Update tdln {} -> {}? [y/N]: ",
                             check.current_version, check.latest_version
                         ),
-                        false,
                         &cancel,
                         &local_sig,
                     )
