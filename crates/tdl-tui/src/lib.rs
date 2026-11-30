@@ -16,7 +16,7 @@ pub mod theme;
 pub mod ui;
 pub mod worker;
 
-pub use tdl_core::text;
+use tdl_core::text;
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -34,10 +34,6 @@ pub use state::{
     StatusBanner, TuiApp, UiCommand, WorkerUpdate,
 };
 pub use terminal::{TerminalGuard, ensure_tty, restore_terminal_best_effort};
-pub use text::{
-    display_width, format_duration_secs, format_rate, pad_to_width, sanitize_single_line,
-    truncate_to_width, truncate_with_ellipsis,
-};
 pub use theme::TuiTheme;
 pub use ui::render;
 pub use worker::{WorkerHandle, spawn_worker, spawn_worker_with_backend};

@@ -6,6 +6,7 @@ use ratatui::Terminal;
 use ratatui::backend::TestBackend;
 use ratatui::buffer::Buffer;
 use ratatui::style::Color;
+use tdl_core::text::display_width;
 use tdl_core::{
     ChunkBitmap, MediaDescriptor, Namespace, OriginRef, PeerIdKind, PeerRefData, TransferId,
     TransferKind, TransferState, TransferTask,
@@ -19,8 +20,7 @@ use tdl_protocol::{
 };
 use tdl_storage::{NamespaceRecord, TransferHistoryEntry};
 use tdl_tui::{
-    ChatEntry, TuiApp, TuiColorMode, TuiConfig, TuiTheme, TuiView, UiCommand, WorkerUpdate,
-    display_width, render,
+    ChatEntry, TuiApp, TuiColorMode, TuiConfig, TuiTheme, TuiView, UiCommand, WorkerUpdate, render,
 };
 
 fn key(code: KeyCode) -> KeyEvent {
