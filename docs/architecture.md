@@ -34,6 +34,8 @@ The repository contains an eight-crate Cargo workspace under `crates/`, plus an 
                 tdl-protocol ---> grammers-* (pub(crate))
 ```
 
+The chain is a layering: each crate may depend on any crate below it, not just the next one down. `tdl-core` re-exports `tdl-protocol`'s wire-level value types, so it links the protocol stack, while `grammers-*` types stay private to `tdl-protocol`.
+
 - **Headless core:** `tdl-protocol`, `tdl-core`, `tdl-storage`, and `tdl-engine` never depend on `clap`, `ratatui`, `crossterm`, or an HTTP server crate. Building `tdl-cli` with `--no-default-features` drops `tdl-tui`, `tdl-serve`, and `ratatui` completely.
 - **No `grammers-*` leakage:** Upstream `grammers-*` types stay `pub(crate)` inside `tdl-protocol`; downstream crates program against `MtprotoBackend`, `MediaPool`, `TdlSession`, `SessionSnapshot`, `ProxyConfig`, and domain DTOs.
 - **Pure-Rust TLS & SQLite:** `openssl` / `openssl-sys` are banned in `deny.toml` (`rustls` + `ring` + `rustls-native-certs` handle TLS; `grammers-session` disables `default-features` to omit `libsql`).

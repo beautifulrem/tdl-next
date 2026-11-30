@@ -51,6 +51,8 @@ See [docs/architecture.md](docs/architecture.md) for crate boundaries and data f
 - **Encapsulated protocol.** `grammers-*` types stay `pub(crate)` inside `tdl-protocol`.
 - **Supply-chain discipline.** New dependencies must pass `cargo deny check` (`AGPL-3.0-only` compatibility, `rustls` instead of `openssl-sys`, crates.io sources only).
 - **Synthetic test fixtures only.** Never commit real Telegram API keys, phone numbers, sessions, or chat exports.
+- **Lint overrides carry a reason.** Use `#[expect(lint, reason = "...")]` rather than `#[allow(...)]` so overrides cannot silently outlive the code they were written for (enforced by `clippy::allow_attributes`).
+- **Release platforms have one source of truth.** The `release.yml` build matrix defines the published archives; unit tests keep the self-update service and the mock update server in sync with it.
 
 ## Local verification
 
