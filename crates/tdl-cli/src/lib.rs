@@ -47,14 +47,29 @@ where
         ColorChoice::Auto
     };
 
-    let cmd = Cli::command().color(color_choice);
+    let wordmark = format!(
+        "{} {}",
+        style::Paint::stdout(&out_cfg).word("TDL-NEXT"),
+        style::Paint::stdout(&out_cfg).ink(
+            &format!(
+                "{} · v{}",
+                commands::version::LABEL,
+                env!("CARGO_PKG_VERSION")
+            ),
+            style::Ink::Dim
+        )
+    );
+    let cmd = Cli::command()
+        .color(color_choice)
+        .styles(help_styles())
+        .before_help(wordmark);
     let matches = match cmd.try_get_matches_from(raw_args) {
         Ok(m) => m,
-        Err(err) => return handle_clap_error(err),
+        Err(err) => return handle_clap_error(err, &out_cfg),
     };
     let cli = match <Cli as clap::FromArgMatches>::from_arg_matches(&matches) {
         Ok(c) => c,
-        Err(err) => return handle_clap_error(err),
+        Err(err) => return handle_clap_error(err, &out_cfg),
     };
 
     let proxy_hint = cli.global.proxy.as_deref().and_then(proxy_endpoint_hint);
@@ -119,10 +134,39 @@ fn proxy_endpoint_hint(raw: &str) -> Option<String> {
     })
 }
 
-fn handle_clap_error(err: clap::Error) -> CliExit {
+/// Help colors in the TUI's vocabulary: bold headings, bold accent for commands and flags
+/// (as the TUI shows keys), dim placeholders, and a bold red error label.
+fn help_styles() -> clap::builder::Styles {
+    use clap::builder::styling::{AnsiColor, Effects, Style};
+    let key = Style::new()
+        .fg_color(Some(AnsiColor::Cyan.into()))
+        .effects(Effects::BOLD);
+    clap::builder::Styles::styled()
+        .header(Style::new().effects(Effects::BOLD))
+        .usage(Style::new().effects(Effects::BOLD))
+        .literal(key)
+        .placeholder(Style::new().effects(Effects::DIMMED))
+        .valid(Style::new().fg_color(Some(AnsiColor::Green.into())))
+        .invalid(Style::new().fg_color(Some(AnsiColor::Yellow.into())))
+        .error(
+            Style::new()
+                .fg_color(Some(AnsiColor::Red.into()))
+                .effects(Effects::BOLD),
+        )
+}
+
+fn handle_clap_error(err: clap::Error, out_cfg: &OutputConfig) -> CliExit {
+    let render = |color: bool| {
+        let styled = err.render();
+        if color && style::vt_supported() {
+            styled.ansi().to_string()
+        } else {
+            styled.to_string()
+        }
+    };
     match err.kind() {
         ClapErrorKind::DisplayHelp | ClapErrorKind::DisplayVersion => {
-            let rendered = err.render().to_string();
+            let rendered = render(out_cfg.color_stdout());
             let mut stdout = io::stdout().lock();
             match stdout
                 .write_all(rendered.as_bytes())
@@ -137,7 +181,7 @@ fn handle_clap_error(err: clap::Error) -> CliExit {
             }
         }
         _ => {
-            let rendered = err.render().to_string();
+            let rendered = render(out_cfg.color_stderr());
             let mut stderr = io::stderr().lock();
             let _ = stderr.write_all(rendered.as_bytes());
             let _ = stderr.flush();

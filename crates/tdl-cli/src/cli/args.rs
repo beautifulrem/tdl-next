@@ -637,3 +637,10 @@ pub struct TuiArgs {
     #[arg(long = "color", value_enum, default_value_t = TuiColorArg::Auto, value_name = "MODE")]
     pub color: TuiColorArg,
 }
+
+#[derive(Debug, Clone, Default, Args)]
+pub struct VersionArgs {
+    /// Print the banner without its reveal animation
+    #[arg(long = "no-animation")]
+    pub no_animation: bool,
+}

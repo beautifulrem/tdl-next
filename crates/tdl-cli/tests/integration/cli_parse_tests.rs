@@ -403,7 +403,7 @@ fn shell_completions_contain_expected_markers() {
 fn debug_and_disable_progress_ps_flags_parse_with_boolish_values() {
     let dbg_before = parse_cli_from(["tdln", "--debug", "version"]).expect("--debug version");
     assert!(dbg_before.global.debug);
-    assert!(matches!(dbg_before.command, Commands::Version));
+    assert!(matches!(dbg_before.command, Commands::Version(_)));
 
     let dbg_after = parse_cli_from(["tdln", "version", "--debug"]).expect("version --debug");
     assert!(dbg_after.global.debug);
@@ -411,7 +411,7 @@ fn debug_and_disable_progress_ps_flags_parse_with_boolish_values() {
     let ps_before = parse_cli_from(["tdln", "--disable-progress-ps", "version"])
         .expect("--disable-progress-ps version");
     assert!(ps_before.global.disable_progress_ps);
-    assert!(matches!(ps_before.command, Commands::Version));
+    assert!(matches!(ps_before.command, Commands::Version(_)));
 
     let ps_after = parse_cli_from(["tdln", "version", "--disable-progress-ps"])
         .expect("version --disable-progress-ps");

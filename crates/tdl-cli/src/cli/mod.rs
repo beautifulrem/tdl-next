@@ -241,7 +241,7 @@ pub enum Commands {
     Tui(TuiArgs),
 
     /// Print version and build metadata
-    Version,
+    Version(VersionArgs),
 
     /// Fallback for unknown subcommands (including blocked legacy extensions)
     #[command(external_subcommand)]

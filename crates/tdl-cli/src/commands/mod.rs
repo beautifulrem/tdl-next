@@ -180,8 +180,8 @@ pub async fn dispatch(cli: Cli, sig_num: Arc<AtomicI32>) -> Result<CliExit, CliE
     let debug = cli.global.debug || cli.global.verbose;
 
     match cli.command {
-        Commands::Version => {
-            version::run(output)?;
+        Commands::Version(args) => {
+            version::run(args, output)?;
             Ok(CliExit::Ok)
         }
         Commands::Completion(args) => {
@@ -221,7 +221,7 @@ pub async fn dispatch(cli: Cli, sig_num: Arc<AtomicI32>) -> Result<CliExit, CliE
                 Commands::Doctor(args) => doctor::run(args, app, output, sig_num).await,
                 #[cfg(feature = "tui")]
                 Commands::Tui(args) => tui::run(args, app, output, sig_num).await,
-                Commands::Version
+                Commands::Version(_)
                 | Commands::Completion(_)
                 | Commands::Extension(_)
                 | Commands::External(_) => unreachable!(),
