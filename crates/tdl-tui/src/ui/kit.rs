@@ -216,12 +216,12 @@ pub(crate) fn spinner(ticks: u64) -> &'static str {
 
 /// One-cell state glyph; running tasks animate with the tick counter.
 pub(crate) fn state_glyph(theme: &TuiTheme, state: TransferState, ticks: u64) -> Span<'static> {
-    let style = match state {
-        TransferState::Running | TransferState::Resolving => theme.accent,
-        TransferState::Paused | TransferState::WaitingRateLimit => theme.warn,
-        TransferState::Failed => theme.err,
-        TransferState::Completed => theme.ok,
-        TransferState::Queued | TransferState::Canceled => theme.muted,
+    let style = match brand::state_tone(state) {
+        brand::StateTone::Active => theme.accent,
+        brand::StateTone::Warn => theme.warn,
+        brand::StateTone::Error => theme.err,
+        brand::StateTone::Ok => theme.ok,
+        brand::StateTone::Muted => theme.muted,
     };
     Span::styled(brand::state_glyph(state, ticks), style)
 }
