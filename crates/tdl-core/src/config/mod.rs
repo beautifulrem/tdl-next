@@ -18,10 +18,14 @@ pub use duration::parse_go_duration;
 /// Default download filename template.
 pub const DEFAULT_DL_TEMPLATE: &str = "{{ .DialogID }}_{{ .MessageID }}_{{ filenamify .FileName }}";
 
-/// Built-in TDL API ID (`pkg/tclient/app.go`).
-pub const BUILTIN_APP_ID: i32 = 15_055_931;
-/// Built-in TDL API hash (`pkg/tclient/app.go`).
-pub const BUILTIN_APP_HASH: &str = "021d433426cbb920eeb95164498fe3d3";
+/// Built-in TDL Next API ID, registered by beautifulrem. Telegram shows the app title
+/// registered for this ID in the active-sessions list.
+pub const BUILTIN_APP_ID: i32 = 32_190_320;
+/// Built-in TDL Next API hash.
+///
+/// Sessions created with an earlier built-in app (Go `tdl`'s 15055931) keep the credentials
+/// stored with them, since an authorization stays bound to the app that created it.
+pub const BUILTIN_APP_HASH: &str = "9ed80f256cff03113bf4055ef13fdd18";
 
 /// Telegram Desktop API ID (`pkg/tclient/app.go`).
 pub const DESKTOP_APP_ID: i32 = 2040;
