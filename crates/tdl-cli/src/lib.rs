@@ -71,10 +71,14 @@ where
             let code = err.exit_code(sig);
             if !err.is_silent() {
                 let mut stderr = io::stderr().lock();
-                let hint = proxy_hint
-                    .filter(|_| code == CliExit::Network)
-                    .map(|endpoint| format!(" (via proxy {endpoint})"))
-                    .unwrap_or_default();
+                let hint = match (code, proxy_hint) {
+                    (CliExit::Network, Some(endpoint)) => format!(" (via proxy {endpoint})"),
+                    (CliExit::Network, None) => {
+                        " (direct connection; set --proxy or TDLN_PROXY if this network needs one)"
+                            .to_string()
+                    }
+                    _ => String::new(),
+                };
                 let _ = writeln!(stderr, "error: {err}{hint}");
                 let _ = stderr.flush();
             }
