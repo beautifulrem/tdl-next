@@ -47,7 +47,7 @@ fn draw(frame: &mut Frame<'_>, app: &TuiApp, area: Rect) -> (Option<Rect>, usize
     let theme = &app.theme;
     let w = usize::from(inner.width);
     // Wide: name, bar, %, size, speed, ETA. Medium: name, bar, %, speed. Narrow: name, %.
-    let tier = if w >= 76 {
+    let tier = if w >= 92 {
         2
     } else if w >= 52 {
         1
