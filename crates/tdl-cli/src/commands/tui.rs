@@ -62,6 +62,7 @@ pub async fn run(
         namespace: app.namespace,
         initial_view,
         color_mode,
+        download_dir: args.dir,
         mouse_enabled: !args.no_mouse,
         animations: !args.no_animation,
         ..TuiConfig::default()

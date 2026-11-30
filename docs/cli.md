@@ -60,6 +60,7 @@ Boolean `TDLN_*` variables accept `1`/`true`/`yes`/`on` and `0`/`false`/`no`/`of
 | `TDLN_DATA_DIR` | State directory (default `~/.tdl-next`, or `%USERPROFILE%\.tdl-next` on Windows). |
 | `TDLN_API_ID`, `TDLN_API_HASH` | Custom Telegram API credentials (must be set together). |
 | `TDLN_PROXY_CA` / `TDLN_PROXY_CA_PEM` | Custom PEM CA bundle trusted for `https://` `CONNECT` proxies. |
+| `TDLN_DOWNLOAD_DIR` | Default download directory for `tdln dl` and `tdln tui` (`downloads` under the current directory when unset); `-d` / `--dir` overrides it. |
 | `TDLN_DISABLE_KEYRING` | Force encrypted `vault.enc` secret storage instead of OS keychain. |
 | `TDLN_VAULT_PASSPHRASE` | Derive the `vault.enc` encryption key from this passphrase via Argon2id. |
 | `TDLN_UPDATE_BASE_URL` | Override GitHub API base URL for `tdln update`. |
@@ -130,7 +131,7 @@ tdln dl (-u URL | -f FILE)... [OPTIONS]
 |---|---|---|
 | `-u`, `--url <URL>` | | Telegram message URL(s), comma-separated or repeated. |
 | `-f`, `--file <FILE>` | | Exported chat JSON file(s), comma-separated or repeated. |
-| `-d`, `--dir <DIR>` | `downloads` | Destination directory. |
+| `-d`, `--dir <DIR>` | `downloads` | Destination directory, relative to the current directory unless absolute (env `TDLN_DOWNLOAD_DIR`). |
 | `-i`, `--include <EXT>` | | Include only these extensions (conflicts with `--exclude`). |
 | `-e`, `--exclude <EXT>` | | Exclude these extensions (conflicts with `--include`). |
 | `--mime <MIME>` | | Match MIME type prefixes (for example `image/`, `video/mp4`). |
@@ -236,10 +237,10 @@ Writes completion scripts for `tdln` to `stdout`. See [Shell completions](instal
 ### tdln tui
 
 ```text
-tdln tui [--view VIEW] [--no-mouse] [--no-animation] [--color MODE]
+tdln tui [--view VIEW] [-d DIR] [--no-mouse] [--no-animation] [--color MODE]
 ```
 
-Opens the fullscreen terminal UI (`--view transfers|queue|history|chats|network|accounts`, `--no-mouse`, `--no-animation`, `--color auto|color|mono`). Requires an interactive TTY and the `tui` Cargo feature. See [Fullscreen TUI](tui.md).
+Opens the fullscreen terminal UI (`--view transfers|queue|history|chats|network|accounts`, `-d`/`--dir` for where its downloads land, `--no-mouse`, `--no-animation`, `--color auto|color|mono`). Requires an interactive TTY and the `tui` Cargo feature. See [Fullscreen TUI](tui.md).
 
 ### tdln extension
 

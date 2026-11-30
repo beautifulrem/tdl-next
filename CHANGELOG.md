@@ -11,6 +11,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 - TUI: an animated TDL-NEXT startup banner (skipped by any key or `--no-animation`), view-switch scanlines, typed-in toasts, fireworks when the queue drains, and a drifting texture behind empty views; all motion stops when idle.
 - TUI: the Network throughput chart is a photon trace, a braille curve at one dot per 100 ms sample over a faint particle afterglow, colored with the same screen-wide gradient as the borders.
 - CLI: `tdln version` draws the banner with a short reveal (`--no-animation` skips it), and `--help` opens with the wordmark and styled headings.
+- `TDLN_DOWNLOAD_DIR` sets the default download directory for `tdln dl` and `tdln tui`, and `tdln tui -d` / `--dir` picks one per session.
 - README and user guides in Simplified Chinese (`README_zh.md`, `docs/zh/`), with recorded TUI and CLI demos.
 
 ### Changed

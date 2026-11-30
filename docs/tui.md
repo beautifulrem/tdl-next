@@ -19,6 +19,7 @@ Requires an interactive terminal on both `stdin` and `stdout` (exits with code `
 |---|---|---|
 | `--view <VIEW>` | `transfers` | Initial view: `transfers`, `queue`, `history`, `chats`, `network`, or `accounts`. |
 | `--no-mouse` | | Disable mouse capture so native terminal selection stays active. |
+| `-d`, `--dir <DIR>` | `downloads` | Where downloads queued from Chats land, relative to the current directory unless absolute. Also read from `TDLN_DOWNLOAD_DIR`. |
 | `--no-animation` | | Skip the startup banner and other motion. |
 | `--color <MODE>` | `auto` | `color`, `mono`, or `auto` (`mono` when `NO_COLOR` is set). `ansi16`, `ansi256`, and `truecolor` are accepted as aliases for `color`. |
 
@@ -63,7 +64,7 @@ Press `1`–`6` or `Tab` / `Shift+Tab` (or click the header tabs) to switch view
 ![Chats view with the media pane focused](assets/demo/chats.png)
 
 1. Select a dialog with `j`/`k` and press `Enter` to load its media list.
-2. Press `l` (or `Right`) to focus the media pane, select a message, and press `d` or `Enter` to start the download. Files land in `downloads/` under the working directory, the same default as `tdln dl`.
+2. Press `l` (or `Right`) to focus the media pane, select a message, and press `d` or `Enter` to start the download. Files land in `downloads/` under the working directory, the same default as `tdln dl`; pick another folder with `--dir` or `TDLN_DOWNLOAD_DIR`.
 
 ### Managing accounts (`6`)
 

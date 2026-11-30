@@ -21,6 +21,7 @@ tdln -n work tui --view chats --color mono
 |---|---|---|
 | `--view <VIEW>` | `transfers` | 初始视图：`transfers`、`queue`、`history`、`chats`、`network` 或 `accounts`。 |
 | `--no-mouse` | | 关闭鼠标捕获，保留终端原生的文本选择。 |
+| `-d`, `--dir <DIR>` | `downloads` | 在 Chats 中排队的下载保存到哪里；非绝对路径时相对于当前目录。也可通过 `TDLN_DOWNLOAD_DIR` 设置。 |
 | `--no-animation` | | 跳过启动横幅和其他动效。 |
 | `--color <MODE>` | `auto` | `color`、`mono` 或 `auto`（设置了 `NO_COLOR` 时为 `mono`）。`ansi16`、`ansi256` 和 `truecolor` 也可使用，均视为 `color` 的别名。 |
 
@@ -65,7 +66,7 @@ tdln -n work tui --view chats --color mono
 ![Chats 视图，焦点位于媒体窗格](../assets/demo/chats.png)
 
 1. 用 `j`/`k` 选择会话，按 `Enter` 加载其媒体列表。
-2. 按 `l`（或 `Right`）把焦点移到媒体窗格，选中一条消息，按 `d` 或 `Enter` 开始下载。文件保存在工作目录下的 `downloads/` 中，与 `tdln dl` 的默认位置相同。
+2. 按 `l`（或 `Right`）把焦点移到媒体窗格，选中一条消息，按 `d` 或 `Enter` 开始下载。文件保存在工作目录下的 `downloads/` 中，与 `tdln dl` 的默认位置相同；可用 `--dir` 或 `TDLN_DOWNLOAD_DIR` 改到别的目录。
 
 ### 管理账号（`6`）
 

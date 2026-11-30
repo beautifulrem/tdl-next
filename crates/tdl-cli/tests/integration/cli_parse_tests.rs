@@ -239,6 +239,32 @@ fn env_and_cli_precedence_with_api_profile_override() {
 }
 
 #[test]
+fn download_dir_comes_from_the_flag_or_tdln_download_dir() {
+    let cmd = Cli::command();
+    let mut subs = vec!["download"];
+    if cfg!(feature = "tui") {
+        subs.push("tui");
+    }
+    for sub in subs {
+        let dir = cmd
+            .find_subcommand(sub)
+            .and_then(|c| c.get_arguments().find(|a| a.get_id() == "dir"))
+            .unwrap_or_else(|| panic!("{sub} has --dir"));
+        assert_eq!(
+            dir.get_env().and_then(|e| e.to_str()),
+            Some("TDLN_DOWNLOAD_DIR"),
+            "{sub}"
+        );
+        assert_eq!(dir.get_short(), Some('d'), "{sub}");
+    }
+    #[cfg(feature = "tui")]
+    match parse_cli_from(["tdln", "tui", "-d", "/tmp/media"]).map(|c| c.command) {
+        Ok(Commands::Tui(args)) => assert_eq!(args.dir, PathBuf::from("/tmp/media")),
+        other => panic!("unexpected parse: {other:?}"),
+    }
+}
+
+#[test]
 fn chat_export_range_validation_rules() {
     let base = ChatExportArgs {
         chat: Some("c".to_string()),

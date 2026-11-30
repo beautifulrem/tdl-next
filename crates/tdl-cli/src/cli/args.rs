@@ -114,6 +114,7 @@ pub struct DownloadArgs {
     #[arg(
         short = 'd',
         long = "dir",
+        env = "TDLN_DOWNLOAD_DIR",
         default_value = "downloads",
         value_name = "DIR",
         value_hint = ValueHint::DirPath
@@ -624,6 +625,17 @@ pub struct TuiArgs {
     /// Initial TUI view
     #[arg(long = "view", value_enum, value_name = "VIEW")]
     pub view: Option<TuiViewArg>,
+
+    /// Directory that downloads queued from the TUI land in
+    #[arg(
+        short = 'd',
+        long = "dir",
+        env = "TDLN_DOWNLOAD_DIR",
+        default_value = "downloads",
+        value_name = "DIR",
+        value_hint = ValueHint::DirPath
+    )]
+    pub dir: PathBuf,
 
     /// Disable mouse capture
     #[arg(long = "no-mouse")]

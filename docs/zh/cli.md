@@ -62,6 +62,7 @@
 | `TDLN_DATA_DIR` | 状态目录（默认 `~/.tdl-next`，Windows 上为 `%USERPROFILE%\.tdl-next`）。 |
 | `TDLN_API_ID`, `TDLN_API_HASH` | 自定义 Telegram API 凭据（必须同时设置）。 |
 | `TDLN_PROXY_CA` / `TDLN_PROXY_CA_PEM` | `https://` `CONNECT` 代理所信任的自定义 PEM CA 证书包。 |
+| `TDLN_DOWNLOAD_DIR` | `tdln dl` 和 `tdln tui` 的默认下载目录（未设置时为当前目录下的 `downloads`）；`-d` / `--dir` 优先于它。 |
 | `TDLN_DISABLE_KEYRING` | 强制使用加密的 `vault.enc` 存放密钥，不使用系统钥匙串。 |
 | `TDLN_VAULT_PASSPHRASE` | 通过 Argon2id 从该口令派生 `vault.enc` 的加密密钥。 |
 | `TDLN_UPDATE_BASE_URL` | 覆盖 `tdln update` 使用的 GitHub API 基础 URL。 |
@@ -132,7 +133,7 @@ tdln dl (-u URL | -f FILE)... [OPTIONS]
 |---|---|---|
 | `-u`, `--url <URL>` | | Telegram 消息 URL，可用逗号分隔或重复指定。 |
 | `-f`, `--file <FILE>` | | 导出的聊天 JSON 文件，可用逗号分隔或重复指定。 |
-| `-d`, `--dir <DIR>` | `downloads` | 目标目录。 |
+| `-d`, `--dir <DIR>` | `downloads` | 目标目录，非绝对路径时相对于当前目录（环境变量 `TDLN_DOWNLOAD_DIR`）。 |
 | `-i`, `--include <EXT>` | | 只包含这些扩展名（与 `--exclude` 互斥）。 |
 | `-e`, `--exclude <EXT>` | | 排除这些扩展名（与 `--include` 互斥）。 |
 | `--mime <MIME>` | | 匹配 MIME 类型前缀（例如 `image/`、`video/mp4`）。 |
@@ -238,10 +239,10 @@ tdln completion bash|zsh|fish|powershell|elvish
 ### tdln tui
 
 ```text
-tdln tui [--view VIEW] [--no-mouse] [--no-animation] [--color MODE]
+tdln tui [--view VIEW] [-d DIR] [--no-mouse] [--no-animation] [--color MODE]
 ```
 
-打开全屏终端界面（`--view transfers|queue|history|chats|network|accounts`、`--no-mouse`、`--no-animation`、`--color auto|color|mono`）。需要交互式 TTY 和 `tui` Cargo feature。参见[全屏 TUI](tui.md)。
+打开全屏终端界面（`--view transfers|queue|history|chats|network|accounts`、指定下载位置的 `-d`/`--dir`、`--no-mouse`、`--no-animation`、`--color auto|color|mono`）。需要交互式 TTY 和 `tui` Cargo feature。参见[全屏 TUI](tui.md)。
 
 ### tdln extension
 
