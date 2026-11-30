@@ -149,7 +149,7 @@ impl EngineHandle {
             && let Ok(Some(t)) = self.inner.storage.get_task(task_id).await
             && !t.state.is_terminal()
         {
-            discard_staging(&t);
+            self.discard_staging(&t).await;
             let now_ms = now_unix_ms();
             let _ = self
                 .inner
@@ -173,13 +173,31 @@ impl EngineHandle {
     }
 }
 
-/// Deletes a canceled download's `.part`: a terminal task can never resume it, and startup
-/// reconciliation skips terminal tasks, so the (possibly preallocated) file would stay forever.
-pub(super) fn discard_staging(task: &TransferTask) {
-    if task.kind == TransferKind::Download
-        && let Some(part) = task.staging_path.as_deref()
-        && std::fs::symlink_metadata(part).is_ok_and(|m| m.is_file())
-    {
-        let _ = std::fs::remove_file(part);
+impl EngineHandle {
+    /// Deletes a canceled download's `.part`: a terminal task can never resume it, and startup
+    /// reconciliation skips terminal tasks, so the (possibly preallocated) file would stay forever.
+    /// Kept when another unfinished task (e.g. a re-download of the same file) stages into it.
+    pub(super) async fn discard_staging(&self, task: &TransferTask) {
+        if task.kind != TransferKind::Download {
+            return;
+        }
+        let Some(part) = task.staging_path.as_deref() else {
+            return;
+        };
+        let shared = self
+            .inner
+            .storage
+            .list_tasks(None, None)
+            .await
+            .map_or(true, |tasks| {
+                tasks.iter().any(|t| {
+                    t.id != task.id
+                        && !t.state.is_terminal()
+                        && t.staging_path.as_deref() == Some(part)
+                })
+            });
+        if !shared && std::fs::symlink_metadata(part).is_ok_and(|m| m.is_file()) {
+            let _ = std::fs::remove_file(part);
+        }
     }
 }

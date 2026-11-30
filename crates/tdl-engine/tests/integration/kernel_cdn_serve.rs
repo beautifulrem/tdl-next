@@ -418,6 +418,17 @@ async fn bounded_disk_writer_memory_bound_under_slow_disk_and_serve_allowlist() 
             .state,
         TransferState::Queued
     );
+    // A re-download of the same file stages into the same `.part`; canceling the older task
+    // must leave it alone, and canceling the last owner deletes it.
+    let part = tmp.path().join("ctrl.bin.part");
+    std::fs::write(&part, b"partial").expect("write part");
+    let mut sibling = task.clone();
+    sibling.id = tdl_core::TransferId::new();
+    engine
+        .storage()
+        .upsert_task(&sibling)
+        .await
+        .expect("upsert sibling");
     engine.cancel_task(ctrl_id).await.expect("cancel");
     assert_eq!(
         engine
@@ -427,6 +438,26 @@ async fn bounded_disk_writer_memory_bound_under_slow_disk_and_serve_allowlist() 
             .expect("some")
             .state,
         TransferState::Canceled
+    );
+    assert!(
+        part.exists(),
+        "cancel deleted a .part another task still uses"
+    );
+    engine
+        .cancel_task(sibling.id)
+        .await
+        .expect("cancel sibling");
+    assert!(!part.exists(), "canceled download left its .part behind");
+    let history = engine
+        .storage()
+        .query_history(&Namespace::default(), 10)
+        .await
+        .expect("history");
+    assert!(
+        history
+            .iter()
+            .any(|h| h.task_id == ctrl_id && h.final_state == TransferState::Canceled),
+        "canceling a persisted task must record history"
     );
 
     engine.shutdown().await.expect("shutdown");

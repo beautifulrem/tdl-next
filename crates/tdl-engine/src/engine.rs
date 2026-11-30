@@ -379,9 +379,9 @@ impl EngineHandle {
         if !task.can_transition_to(TransferState::Canceled) {
             return Err(EngineError::InvalidState(id, task.state));
         }
-        // A `Running` row with no in-process control may belong to another live process.
-        if task.state != TransferState::Running {
-            transfers::discard_staging(&task);
+        // An active row with no in-process control may belong to another live process.
+        if !task.state.is_active() {
+            self.discard_staging(&task).await;
         }
         let now_ms = now_unix_ms();
         self.inner
