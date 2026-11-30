@@ -215,6 +215,19 @@ async fn get_task_and_list_tasks_remain_strictly_monotonic_during_batch1_flushes
     storage.shutdown().await.expect("shutdown");
 }
 
+/// Makes `chunk_bitmaps` upserts fail with a plain SQLite error (a trigger naming a missing table)
+/// while reads keep working, so the failure lands on the flush whether or not the writer actor
+/// has already staged the queued chunk update. (`RAISE` would yield a constraint error, which the
+/// writer treats as a deleted task and drops.)
+fn block_bitmap_writes(conn: &rusqlite::Connection) {
+    conn.execute_batch(
+        "PRAGMA busy_timeout = 5000;
+         CREATE TRIGGER block_bitmap_writes BEFORE INSERT ON chunk_bitmaps
+         BEGIN DELETE FROM missing_table; END;",
+    )
+    .expect("block chunk_bitmaps writes");
+}
+
 #[tokio::test]
 async fn writer_actor_recovers_after_transient_flush_failure_without_spinning() {
     let tmp = tempdir().expect("tempdir");
@@ -227,20 +240,12 @@ async fn writer_actor_recovers_after_transient_flush_failure_without_spinning() 
     let task = TransferTask::new(Namespace::default(), TransferKind::Download, 8192, 100);
     storage.upsert_task(&task).await.expect("upsert");
 
-    // Stage chunk into overlay & writer actor before temporarily breaking chunk_bitmaps.
+    let ext_conn = rusqlite::Connection::open(storage.db_path()).expect("ext open");
+    block_bitmap_writes(&ext_conn);
     storage
         .mark_chunk_done(task.id, 8192, 0, 4096, None, 200)
         .await
         .expect("mark_chunk_done");
-
-    let ext_conn = rusqlite::Connection::open(storage.db_path()).expect("ext open");
-    ext_conn
-        .execute_batch(
-            "PRAGMA busy_timeout = 5000;
-             PRAGMA legacy_alter_table = ON;
-             ALTER TABLE chunk_bitmaps RENAME TO chunk_bitmaps_paused;",
-        )
-        .expect("rename table to force transient flush failure");
 
     // Allow the background flush timer to fire and hit transient failure + backoff.
     tokio::time::sleep(Duration::from_millis(55)).await;
@@ -251,8 +256,8 @@ async fn writer_actor_recovers_after_transient_flush_failure_without_spinning() 
 
     // Restore table and verify pending bitmap flushes cleanly and clears overlay.
     ext_conn
-        .execute_batch("ALTER TABLE chunk_bitmaps_paused RENAME TO chunk_bitmaps;")
-        .expect("restore chunk_bitmaps");
+        .execute_batch("DROP TRIGGER block_bitmap_writes;")
+        .expect("unblock chunk_bitmaps writes");
     drop(ext_conn);
 
     storage
@@ -283,22 +288,12 @@ async fn shutdown_returns_err_promptly_without_hanging_when_pending_flush_fails(
     let task = TransferTask::new(Namespace::default(), TransferKind::Download, 8192, 100);
     storage.upsert_task(&task).await.expect("upsert");
 
+    block_bitmap_writes(&rusqlite::Connection::open(storage.db_path()).expect("ext open"));
     // Stage a pending chunk in the writer actor without triggering batch/timer flush yet.
     storage
         .mark_chunk_done(task.id, 8192, 0, 4096, None, 200)
         .await
         .expect("mark_chunk_done");
-
-    {
-        let ext_conn = rusqlite::Connection::open(storage.db_path()).expect("ext open");
-        ext_conn
-            .execute_batch(
-                "PRAGMA busy_timeout = 5000;
-                 PRAGMA legacy_alter_table = ON;
-                 ALTER TABLE chunk_bitmaps RENAME TO chunk_bitmaps_broken;",
-            )
-            .expect("break chunk_bitmaps before shutdown");
-    }
 
     let shutdown_res = tokio::time::timeout(Duration::from_secs(2), storage.shutdown())
         .await
