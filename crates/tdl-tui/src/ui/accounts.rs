@@ -25,7 +25,7 @@ fn draw(frame: &mut Frame<'_>, app: &TuiApp, area: Rect) -> (Option<Rect>, usize
     };
 
     if let Some(s_area) = settings_area {
-        let block = kit::panel(theme, "Settings", None, false, s_area.width);
+        let block = kit::panel(theme, "Settings", None, true, s_area.width);
         let inner = block.inner(s_area);
         frame.render_widget(block, s_area);
         let w = usize::from(inner.width);

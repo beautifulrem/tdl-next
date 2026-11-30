@@ -40,7 +40,7 @@ Effects draw only into blank cells and never paint backgrounds. They run on thei
 
 - The header lists the six views (led by a gradient TDL-NEXT wordmark from 112 columns), the combined transfer speed, and the active namespace. Narrow terminals keep only the current view's name, then drop the speed.
 - The footer shows the keys that act on the current view, with `? help` on the right. Confirmations replace the hints for about five seconds and errors stay until replaced; a kept `/` filter stays visible beside them.
-- Neighboring panels (a list and its Details, the two Chats panes, Throughput and Connections) share one rounded frame joined with `├ ┤ ┬ ┴`, and content sits one column in from every border. Every border carries the accent (the brand gradient on truecolor terminals). The focused panel's whole outline is lit; on truecolor terminals the other borders fade from that brightness at the joints they share with it to nearly dark far away, and elsewhere they are dimmed.
+- Neighboring panels (a list and its Details, the two Chats panes, Throughput and Connections) share one rounded frame joined with `├ ┤ ┬ ┴`, and content sits one column in from every border. Every border carries the accent (the brand gradient on truecolor terminals), so a list and the panel stacked under it read as one evenly lit frame. The two Chats panes show which one has focus: its outline is lit, and on truecolor terminals the other pane's border fades from that brightness at the shared joint to nearly dark far away (elsewhere it is dimmed).
 - Lists share one layout: a dim column header, a state glyph (spinner while running, `○` queued, `‖` paused, `◷` waiting on a rate limit, `✓` done, `✗` failed, `⊘` canceled), and reverse-video selection.
 
 ## Views

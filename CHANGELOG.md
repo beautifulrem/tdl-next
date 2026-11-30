@@ -15,7 +15,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ### Changed
 
-- TUI: views share one panel and list layout; neighboring panels join into a single rounded frame, and every border carries the accent (the brand gradient on truecolor terminals); unfocused borders fade out from the focused panel, or are dimmed without truecolor.
+- TUI: views share one panel and list layout; neighboring panels join into a single rounded frame, and every border carries the accent (the brand gradient on truecolor terminals), and panel content keeps a column clear of the borders. Stacked panels share one evenly lit frame; in Chats the unfocused pane fades out from the focused one, or is dimmed without truecolor.
 - TUI: colors follow the terminal's own light or dark theme with named ANSI colors instead of a fixed dark RGB palette; confirmation toasts fade after five seconds.
 - CLI: inline progress matches the TUI (spinner, gradient bar with a light sweep, per-file rows, finished files scrolling above the block), and commands end with a one-line receipt; `doctor`, `update`, and `version` print aligned field blocks.
 - TUI downloads land in `downloads/` like `tdln dl`; switching views clears the list filter.

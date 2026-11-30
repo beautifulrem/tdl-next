@@ -164,7 +164,7 @@ fn draw(frame: &mut Frame<'_>, app: &TuiApp, area: Rect) -> (Option<Rect>, usize
             .areas(area);
         let now = app.throughput_history.back().copied().unwrap_or(0);
         let peak = app.throughput_history.iter().copied().max().unwrap_or(0);
-        let block = kit::panel(theme, "Throughput", None, false, spark.width).title(
+        let block = kit::panel(theme, "Throughput", None, true, spark.width).title(
             Line::from(vec![
                 Span::styled(" now ", theme.muted),
                 Span::styled(format_rate(now), theme.accent),
