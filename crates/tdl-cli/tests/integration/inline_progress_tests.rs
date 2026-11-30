@@ -213,6 +213,7 @@ fn lagged_recovery_via_snapshot_updates_state() {
     state.reconcile_snapshot(vec![snap], pool);
     assert_eq!(state.tasks.len(), 1);
     assert_eq!(state.pool.total_lanes, 3);
+    state.settled = true;
     let area = clamp_inline_area(80, 24);
     let buf = render_inline_to_buffer(
         &state,

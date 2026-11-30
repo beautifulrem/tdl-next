@@ -178,7 +178,7 @@ fn render_dl_summary_to<W1: Write, W2: Write>(
     } else {
         let paint = Paint::stdout(&output);
         let failed = json_summary.failed.len();
-        let outcome = if failed == 0 {
+        let outcome = if failed == 0 && !json_summary.completed.is_empty() {
             Outcome::Ok
         } else {
             Outcome::Partial

@@ -155,26 +155,35 @@ impl Paint {
         out
     }
 
-    /// `Key: value` lines as an aligned block with dim keys; other lines pass through.
+    /// `Key: value` lines as a block of right-aligned dim keys; other lines, and keys too
+    /// long to align, pass through. A trailing newline is kept.
     pub fn fields(&self, text: &str) -> String {
+        const KEY_MAX: usize = 14;
         if !self.color {
             return text.to_string();
         }
+        let len = |k: &str| k.chars().count();
         let key_width = text
             .lines()
-            .filter_map(|l| l.split_once(": ").map(|(k, _)| k.chars().count()))
+            .filter_map(|l| l.split_once(": ").map(|(k, _)| len(k)))
+            .filter(|&n| n <= KEY_MAX)
             .max()
             .unwrap_or(0);
-        text.lines()
+        let mut out = text
+            .lines()
             .map(|line| match line.split_once(": ") {
                 Some((key, value)) => {
-                    let pad = " ".repeat(key_width - key.chars().count());
+                    let pad = " ".repeat(key_width.saturating_sub(len(key)));
                     format!("{pad}{}  {value}", self.ink(key, Ink::Dim))
                 }
                 None => line.to_string(),
             })
             .collect::<Vec<_>>()
-            .join("\n")
+            .join("\n");
+        if text.ends_with('\n') {
+            out.push('\n');
+        }
+        out
     }
 }
 
@@ -221,6 +230,13 @@ mod tests {
         );
         assert_eq!(line, "Downloaded 1 file · 2.0 MiB");
         assert_eq!(p.fields("Status: OK"), "Status: OK");
+        let color = Paint {
+            color: true,
+            truecolor: false,
+        };
+        let block = color.fields("Version: 1\nOS/Arch: x\n");
+        assert!(block.ends_with('\n'), "keeps the final newline: {block:?}");
+        assert!(block.starts_with("\x1b[2mVersion"));
     }
 
     #[test]

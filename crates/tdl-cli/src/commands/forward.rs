@@ -133,10 +133,17 @@ pub async fn run(
         let sent = json_summary.forwarded_count + json_summary.cloned_count;
         write_stdout_line(&paint.receipt(
             Outcome::Ok,
-            &format!("Forwarded {}", count(sent, "message")),
+            &if sent == 0 && json_summary.dry_run_count > 0 {
+                format!(
+                    "Dry run: {} would be forwarded",
+                    count(json_summary.dry_run_count, "message")
+                )
+            } else {
+                format!("Forwarded {}", count(sent, "message"))
+            },
             &[
                 nonzero(json_summary.cloned_count, |n| format!("{n} cloned")),
-                nonzero(json_summary.dry_run_count, |n| {
+                nonzero(json_summary.dry_run_count * usize::from(sent > 0), |n| {
                     format!("{n} planned in dry run")
                 }),
                 nonzero(json_summary.skipped_deleted, |n| {

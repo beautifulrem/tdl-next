@@ -131,6 +131,9 @@ pub struct InlineProgressState {
     pub total_added: usize,
     /// Animation frame, advanced by the draw loop so spinners turn between events.
     pub frame: u64,
+    /// Set by the draw loop once the command is done, so a pause between batches of
+    /// transfers never reads as finished.
+    pub settled: bool,
     rate_limit_last: HashMap<(Option<i32>, tdl_engine::RateLimitKind), Instant>,
 }
 
@@ -443,7 +446,7 @@ pub fn render_inline_to_buffer(
         .filter(|t| t.state == TransferState::Running)
         .map(|t| t.bytes_per_sec)
         .sum();
-    let finished = total_tasks > 0 && tasks().all(|t| t.state.is_terminal());
+    let finished = state.settled && total_tasks > 0 && tasks().all(|t| t.state.is_terminal());
     let pct = percent(
         done_bytes,
         total_bytes,
@@ -762,6 +765,7 @@ impl InlineProgressTask {
                                 emit(line, tty_inline, &mut log);
                             }
                         }
+                        state.settled = true;
                         if tty_inline {
                             draw_or_flush(&state, &opts, &mut cursor_guard, &mut last_rendered, &mut log);
                         }
@@ -787,6 +791,7 @@ impl InlineProgressTask {
                                 dirty = true;
                             }
                             Err(RecvError::Closed) => {
+                                state.settled = true;
                                 if tty_inline {
                                     draw_or_flush(&state, &opts, &mut cursor_guard, &mut last_rendered, &mut log);
                                 }
@@ -797,8 +802,7 @@ impl InlineProgressTask {
                     }
                     _ = interval.tick() => {
                         state.frame = state.frame.wrapping_add(1);
-                        let moving = state.tasks.values().any(|t| !t.state.is_terminal());
-                        if tty_inline && (dirty || moving || !log.is_empty()) {
+                        if tty_inline && (dirty || !state.tasks.is_empty() || !log.is_empty()) {
                             draw_or_flush(&state, &opts, &mut cursor_guard, &mut last_rendered, &mut log);
                             dirty = false;
                             last_draw = Instant::now();
