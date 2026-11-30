@@ -332,13 +332,17 @@ pub fn format_doctor_table(report: &DoctorReport) -> String {
         report.pool.total_in_flight,
         report.pool.active_cooldowns.len()
     ));
+    let conn = &report.connectivity;
     lines.push(format!(
-        "Connectivity: home_dc={}, primary_dcs={}, media_dcs={}, cdn_dcs={}, ok={}",
-        report.connectivity.home_dc,
-        report.connectivity.primary_dc_count,
-        report.connectivity.media_only_dc_count,
-        report.connectivity.cdn_dc_count,
-        report.connectivity.dc_options_ok
+        "Connectivity: home_dc={}, primary_dcs={}, media_dcs={}, cdn_dcs={}{}",
+        conn.home_dc,
+        conn.primary_dc_count,
+        conn.media_only_dc_count,
+        conn.cdn_dc_count,
+        conn.dc_options_error
+            .as_deref()
+            .map(|e| format!(", error={e}"))
+            .unwrap_or_default()
     ));
     if let Some(ref srv) = report.ntp.probe_server {
         lines.push(format!(

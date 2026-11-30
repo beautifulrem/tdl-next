@@ -96,12 +96,16 @@ pub fn render(frame: &mut Frame<'_>, app: &mut TuiApp, area: Rect, compact_title
         ));
         lines.push((
             format!(
-                "Connectivity: home_dc={} dcs={} media_dcs={} cdn_dcs={} ok={}",
+                "Connectivity: home_dc={} dcs={} media_dcs={} cdn_dcs={}{}",
                 doc.connectivity.home_dc,
                 doc.connectivity.primary_dc_count,
                 doc.connectivity.media_only_dc_count,
                 doc.connectivity.cdn_dc_count,
-                doc.connectivity.dc_options_ok
+                doc.connectivity
+                    .dc_options_error
+                    .as_deref()
+                    .map(|e| format!(" error={}", sanitize_single_line(e)))
+                    .unwrap_or_default()
             ),
             !doc.connectivity.dc_options_ok,
         ));
