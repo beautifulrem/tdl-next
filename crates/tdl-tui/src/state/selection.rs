@@ -45,7 +45,14 @@ impl TuiApp {
             .into_values()
             .filter(|snap| self.task_matches_filter(&q, snap.task_id, snap.state))
             .collect();
-        items.sort_by_key(|s| (std::cmp::Reverse(s.updated_at_ms), s.task_id));
+        // Creation order keeps rows still while progress updates stream in.
+        items.sort_by_key(|s| {
+            let created = self
+                .persisted_tasks
+                .get(&s.task_id)
+                .map_or(i64::MAX, |t| t.created_at_ms);
+            (created, s.task_id)
+        });
         items
     }
 
@@ -57,7 +64,7 @@ impl TuiApp {
             .values()
             .filter(|t| self.queue_task_matches(t, &q))
             .collect();
-        items.sort_by_key(|t| (std::cmp::Reverse(t.updated_at_ms), t.id));
+        items.sort_by_key(|t| (t.created_at_ms, t.id));
         items
     }
 

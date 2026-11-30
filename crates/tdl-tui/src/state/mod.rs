@@ -810,6 +810,43 @@ mod tests {
     }
 
     #[test]
+    fn state_changes_keep_queue_rows_in_place() {
+        let mut app = TuiApp::new(
+            TuiConfig::default(),
+            TuiTheme::from_mode(TuiColorMode::Mono),
+        );
+        let tasks: Vec<TransferTask> = (0..3)
+            .map(|i| {
+                let mut task =
+                    TransferTask::new(Namespace::default(), TransferKind::Download, 10, 1_000 + i);
+                task.state = TransferState::Queued;
+                task
+            })
+            .collect();
+        let ids: Vec<_> = tasks.iter().map(|t| t.id).collect();
+        app.apply_worker_update(WorkerUpdate::TasksLoaded {
+            namespace: Namespace::default(),
+            tasks,
+        });
+        app.set_view(TuiView::Queue);
+        app.move_selection(2);
+        app.apply_engine_event(EngineEvent::TaskStateChanged {
+            task_id: ids[2],
+            from: Some(TransferState::Queued),
+            to: TransferState::Paused,
+            reason: None,
+            at_ms: 9_999,
+        });
+        let order: Vec<_> = app.filtered_queue_tasks().iter().map(|t| t.id).collect();
+        assert_eq!(order, ids, "rows stay in creation order");
+        assert_eq!(
+            app.selected_task_id(),
+            Some(ids[2]),
+            "cursor stays on the paused task"
+        );
+    }
+
+    #[test]
     fn dialogs_and_chat_media_key_by_peer_kind_and_id() {
         let mut app = TuiApp::new(
             TuiConfig::default(),
