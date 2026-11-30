@@ -275,6 +275,7 @@ where
     loop {
         let mut draw_now = false;
         let was_live = app.effects_live();
+        let was_splash = app.fx.splash_showing();
 
         #[cfg(unix)]
         let (wait_sigint, wait_sigterm, wait_sighup) = (
@@ -403,7 +404,7 @@ where
             }
         }
 
-        if was_live && !app.effects_live() {
+        if (was_live && !app.effects_live()) || (was_splash && !app.fx.splash_showing()) {
             // Repaint everything once so the UI lands whole rather than in dissolve-sized
             // pieces. `Terminal::clear` would query the cursor position, so clear by hand and
             // reset both buffers.

@@ -35,8 +35,6 @@ const SCRAMBLE_GLYPHS: [char; 12] = ['▖', '▗', '▘', '▝', '▚', '▞', '
 const TRANSITION: f32 = 280.0;
 const TOAST: f32 = 300.0;
 const FIREWORKS: f32 = 2000.0;
-/// Empty-state plasma drifts this long, then holds its last frame as a still backdrop.
-const PLASMA: f32 = 6000.0;
 
 /// Screen regions the in-app effects act on, recorded while the UI renders.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -130,13 +128,18 @@ impl Fx {
         }
     }
 
+    /// Whether the startup banner is still on screen.
+    pub fn splash_showing(&self) -> bool {
+        self.splash.is_some()
+    }
+
     /// Whether an effect needs frames at [`FRAME`] pace.
     pub fn is_live(&self) -> bool {
         self.splash.is_some()
             || self.transition.is_some()
             || self.toast.is_some()
             || self.fireworks.is_some()
-            || self.age(self.plasma).is_some_and(|t| t < PLASMA)
+            || self.plasma.is_some()
     }
 
     /// Paints running effects over the finished UI frame.
@@ -164,7 +167,7 @@ impl Fx {
     pub fn plasma(&self, buf: &mut Buffer, theme: &TuiTheme, area: Rect, keep: (u16, u16)) {
         self.plasma_wanted.set(true);
         if let Some(t) = self.age(self.plasma) {
-            plasma(buf, theme, area, keep, t.min(PLASMA) / 1000.0);
+            plasma(buf, theme, area, keep, t / 1000.0);
         }
     }
 }
@@ -703,7 +706,7 @@ mod tests {
         let mut fx = Fx::default();
         fx.start_splash(
             "Telegram × Rust",
-            "v0.1.5",
+            "v0.1.6",
             "Fast, resumable Telegram transfers",
         );
         fx.advance(Duration::from_millis(t));
