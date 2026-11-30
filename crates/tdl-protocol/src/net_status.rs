@@ -1,7 +1,7 @@
 //! Process-wide view of whether Telegram is answering, for front ends that want to tell
 //! the user "connecting…" or "retrying…" while an RPC is stuck on the network.
 //!
-//! Every MTProto RPC passes through [`track`]. A reply of any kind (including an RPC
+//! Every MTProto RPC is recorded from send to reply. A reply of any kind (including an RPC
 //! error such as `FLOOD_WAIT`) proves the server is reachable; an I/O, transport or
 //! timeout failure counts as a failed attempt.
 
