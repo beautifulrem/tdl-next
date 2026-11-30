@@ -8,6 +8,7 @@ use grammers_mtsender::{Sender, SenderPoolHandle, ServerAddr, connect_with_auth}
 use grammers_tl_types as tl;
 use sha2::{Digest as _, Sha256};
 use tokio::sync::{Mutex, RwLock};
+use zeroize::Zeroize;
 
 use super::dh_rsa::{RsaPublicKeyEntry, generate_auth_key_with_rsa};
 use super::verify::{
@@ -103,6 +104,14 @@ pub(crate) struct CdnClient {
     cdn_init_locks: Mutex<HashMap<i32, Arc<Mutex<()>>>>,
     cdn_senders: Mutex<HashMap<CdnSenderPoolKey, Vec<CdnSender>>>,
     cdn_hash_cache: std::sync::Mutex<CdnHashCache>,
+}
+
+impl Drop for CdnClient {
+    fn drop(&mut self) {
+        for key in self.cdn_auth_keys.get_mut().values_mut() {
+            key.zeroize();
+        }
+    }
 }
 
 impl CdnClient {

@@ -6,6 +6,7 @@ use grammers_crypto::two_factor_auth::{calculate_2fa, check_p_and_g};
 use grammers_mtsender::{InvocationError, SenderPoolHandle};
 use grammers_tl_types as tl;
 use serde::{Deserialize, Serialize};
+use zeroize::Zeroize;
 
 use crate::cdn::{RsaPublicKeyEntry, ensure_dc_auth_key};
 use crate::error::ProtocolError;
@@ -250,7 +251,7 @@ pub(crate) async fn check_password_rpc(
                 &pw_owned,
             ))
         };
-        pw_owned.fill(0);
+        pw_owned.zeroize();
         res
     })
     .await

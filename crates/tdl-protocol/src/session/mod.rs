@@ -13,6 +13,7 @@ use grammers_session::types::{
 };
 use grammers_tl_types as tl;
 use serde::{Deserialize, Serialize};
+use zeroize::Zeroize;
 
 use crate::types::{DcEndpointTable, DcOptionInfo, PeerIdKind, PeerRefData};
 
@@ -28,9 +29,7 @@ pub struct SnapshotDcOption {
 impl Drop for SnapshotDcOption {
     fn drop(&mut self) {
         if let Some(s) = self.auth_key_hex.take() {
-            let mut bytes = s.into_bytes();
-            bytes.fill(0);
-            std::hint::black_box(bytes.as_mut_slice());
+            s.into_bytes().zeroize();
         }
     }
 }
@@ -96,13 +95,11 @@ impl fmt::Debug for TdlSessionInner {
 impl Drop for TdlSessionInner {
     fn drop(&mut self) {
         for key in self.media_only_auth_keys.values_mut() {
-            key.fill(0);
-            std::hint::black_box(key.as_mut_slice());
+            key.zeroize();
         }
         for dc in self.data.dc_options.values_mut() {
             if let Some(ref mut key) = dc.auth_key {
-                key.fill(0);
-                std::hint::black_box(key.as_mut_slice());
+                key.zeroize();
             }
         }
     }
