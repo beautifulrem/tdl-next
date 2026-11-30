@@ -137,19 +137,8 @@ pub(crate) async fn submit_forward(
         ));
     }
 
-    let to_peer_label = if !raw_to.is_empty() {
-        raw_to.to_string()
-    } else if opts.dry_run && target_peer.kind == PeerIdKind::Channel {
-        retry_on_flood(engine, &cancel, || {
-            engine.backend().get_channel_summary(&target_peer)
-        })
-        .await?
-        .and_then(|d| d.username.filter(|u| !u.is_empty()).or(Some(d.title)))
-        .filter(|s| !s.is_empty())
-        .unwrap_or_else(|| "self".to_string())
-    } else {
-        "self".to_string()
-    };
+    // An empty `--to` resolves to Saved Messages.
+    let to_peer_label = if raw_to.is_empty() { "self" } else { raw_to }.to_string();
 
     let mut channel_summaries: HashMap<i64, Option<DialogSummary>> = HashMap::new();
     let mut summary = ForwardSummary::default();
