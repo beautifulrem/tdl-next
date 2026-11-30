@@ -18,6 +18,7 @@ Complete specification for **`tdln`**: options, `TDLN_*` environment variables, 
 - **`stderr`** carries interactive prompts, QR codes, bounded progress bars, `--debug` traces, and `error: ...` diagnostics.
 - **Precedence:** command-line flags override `TDLN_*` environment variables, which override built-in defaults.
 - **Version subcommand:** use `tdln version` (`--version` is disabled so `-v` stays available on subcommands such as `update`).
+- **Look:** on a color terminal the CLI shares the TUI's palette: named ANSI colors, dim secondary text, no backgrounds, and the blue-to-orange brand gradient in 24-bit color when `COLORTERM` is `truecolor` or `24bit`. Results print as one receipt line, a status glyph, a bold headline, and dim details such as `✓ Downloaded 4 files · 6.50 MB · 1 already downloaded`. Pipes, `NO_COLOR`, `--no-color`, and `TERM=dumb` get the same wording without glyphs or escape codes, and `--json` / `--jsonl` output never changes.
 
 ## Global options
 
@@ -80,7 +81,7 @@ Boolean `TDLN_*` variables accept `1`/`true`/`yes`/`on` and `0`/`false`/`no`/`of
 | [`completion`](#tdln-completion) | | Generate shell completion scripts. |
 | [`tui`](#tdln-tui) | | Launch the fullscreen terminal UI (`tui` feature, enabled by default). |
 | [`extension`](#tdln-extension) | `extensions`, `ext` | Inspect or remove legacy extension directories (execution blocked). |
-| `version` | | Print version and target metadata. |
+| `version` | | Print version and target metadata; on a color terminal, after the TDL-NEXT banner with a short laser reveal (`--no-animation` skips the reveal). |
 | `help` | | Print global or subcommand help. |
 
 ### tdln login
@@ -286,4 +287,8 @@ Unsigned binary extensions are blocked for security. `list` (`ls`) inspects `~/.
 
 ## Inline progress
 
-Transfer commands (`dl`, `up`, `fwd`) render an ANSI progress block of at most 8 lines on `stderr` (~140 ms refresh, UAX #29 CJK/emoji display-width truncation, automatic plain-line fallback on non-TTY or `TERM=dumb`, and guaranteed cursor restoration on exit).
+Transfer commands (`dl`, `up`, `fwd`) render an ANSI progress block of at most 8 lines on `stderr` (~100 ms refresh, UAX #29 CJK/emoji display-width truncation, automatic plain-line fallback on non-TTY or `TERM=dumb`, and guaranteed cursor restoration on exit).
+
+- The first row is the summary: a spinner, finished/total files, an overall `━╸─` bar (gradient fill on truecolor, accent otherwise), percent, combined speed, and time left. Each active transfer follows with the TUI's state glyph, its name, a bar from 64 columns, percent, speed, and ETA; columns drop as the terminal narrows.
+- Finished, failed, and canceled files and rate-limit notices scroll up above the block as `✓` / `✗` / `⊘` / `◷` lines, so they stay in the terminal history. On a pipe they print as plain `done:`, `failed:`, and `canceled:` lines instead.
+- When every transfer settles, the block collapses to the summary row with the total size.
