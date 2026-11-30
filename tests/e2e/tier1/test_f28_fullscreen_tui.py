@@ -180,7 +180,7 @@ def test_f28_t1_help_overlay_open_and_dismiss(
 
             pty_sess.send_key("?")
             pty_sess.read_until(
-                re.compile(r"(?i)(keybindings|toggle or close help|switch views)"),
+                re.compile(r"(?i)(keyboard|close help|switch view)"),
                 timeout=5.0,
                 on_screen=True,
             )
