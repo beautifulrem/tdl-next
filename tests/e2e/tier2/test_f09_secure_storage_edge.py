@@ -173,14 +173,11 @@ def test_f09_t2_read_only_storage_dir_returns_explicit_error(
         suffix="s",
     )
 
-    ro_dirs = [
-        sandbox.xdg_data,
-        sandbox.xdg_config,
-        sandbox.xdg_state,
-        sandbox.home / ".tdl-next",
-    ]
+    # tdln re-applies 0700 to its own data dir, so make the parent read-only instead
+    # and leave `~/.tdl-next` to be created (and fail) on first use.
+    ro_dirs = [sandbox.home]
+    assert not (sandbox.home / ".tdl-next").exists()
     for d in ro_dirs:
-        d.mkdir(parents=True, exist_ok=True)
         d.chmod(0o500)
 
     try:

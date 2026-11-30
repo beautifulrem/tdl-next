@@ -118,12 +118,15 @@ fn finish_raw_tty_prompt(raw: RawModeGuard) {
     let _ = err.flush();
 }
 
+/// One line of prompt input, or `None` on end of input (`Ctrl-D` or a closed pipe).
+type PromptLine = Option<Zeroizing<String>>;
+
 async fn prompt_input_cancellable(
     prompt: &str,
     echo: bool,
     cancel: &CancelToken,
     sig_num: &AtomicI32,
-) -> Result<Zeroizing<String>, CliError> {
+) -> Result<PromptLine, CliError> {
     if cancel.is_cancelled() {
         return Err(cancelled_cli_error(sig_num));
     }
@@ -132,7 +135,7 @@ async fn prompt_input_cancellable(
 
     if io::stdin().is_terminal() {
         let cancel_token = cancel.clone();
-        let res = tokio::task::spawn_blocking(move || -> Result<Zeroizing<String>, CliError> {
+        let res = tokio::task::spawn_blocking(move || -> Result<PromptLine, CliError> {
             let raw = RawModeGuard::enter()?;
             {
                 let mut err = io::stderr().lock();
@@ -158,10 +161,7 @@ async fn prompt_input_cancellable(
                                 }
                                 KeyCode::Char('d' | 'D') if buf.is_empty() => {
                                     finish_raw_tty_prompt(raw);
-                                    return Err(CliError::Usage(
-                                        "unexpected EOF while reading interactive input"
-                                            .to_string(),
-                                    ));
+                                    return Ok(None);
                                 }
                                 _ => {}
                             }
@@ -173,7 +173,7 @@ async fn prompt_input_cancellable(
                         match key.code {
                             KeyCode::Enter => {
                                 finish_raw_tty_prompt(raw);
-                                return Ok(buf);
+                                return Ok(Some(buf));
                             }
                             KeyCode::Backspace => {
                                 if let Some(ch) = buf.pop()
@@ -239,26 +239,19 @@ async fn prompt_input_cancellable(
         } else {
             "tdln-prompt-password"
         };
-        let eof_msg = if echo {
-            "unexpected EOF while reading interactive input"
-        } else {
-            "unexpected EOF while reading password input"
-        };
-        let (tx, rx) = tokio::sync::oneshot::channel::<Result<Zeroizing<String>, CliError>>();
+        let (tx, rx) = tokio::sync::oneshot::channel::<Result<PromptLine, CliError>>();
         std::thread::Builder::new()
             .name(thread_name.to_string())
             .spawn(move || {
-                let res = (|| -> Result<Zeroizing<String>, CliError> {
+                let res = (|| -> Result<PromptLine, CliError> {
                     let mut buf = Zeroizing::new(String::new());
-                    let mut stdin = io::stdin().lock();
-                    let n = stdin.read_line(&mut buf)?;
-                    if n == 0 && buf.is_empty() {
-                        return Err(CliError::Usage(eof_msg.to_string()));
+                    if io::stdin().lock().read_line(&mut buf)? == 0 {
+                        return Ok(None);
                     }
                     while buf.ends_with('\n') || buf.ends_with('\r') {
                         buf.pop();
                     }
-                    Ok(buf)
+                    Ok(Some(buf))
                 })();
                 let _ = tx.send(res);
             })?;
@@ -283,8 +276,14 @@ pub async fn prompt_line_cancellable(
     cancel: &CancelToken,
     sig_num: &AtomicI32,
 ) -> Result<String, CliError> {
-    let mut val = prompt_input_cancellable(prompt, true, cancel, sig_num).await?;
+    let mut val = prompt_input_cancellable(prompt, true, cancel, sig_num)
+        .await?
+        .ok_or_else(|| eof_error("interactive"))?;
     Ok(std::mem::take(&mut *val))
+}
+
+fn eof_error(what: &str) -> CliError {
+    CliError::Usage(format!("unexpected EOF while reading {what} input"))
 }
 
 /// Prompts for a secret/password on `stderr` with terminal echo suppressed on TTYs,
@@ -294,18 +293,22 @@ pub async fn prompt_password_cancellable(
     cancel: &CancelToken,
     sig_num: &AtomicI32,
 ) -> Result<Zeroizing<String>, CliError> {
-    prompt_input_cancellable(prompt, false, cancel, sig_num).await
+    prompt_input_cancellable(prompt, false, cancel, sig_num)
+        .await?
+        .ok_or_else(|| eof_error("password"))
 }
 
-/// Prompts for a yes/no confirmation (`[y/N]` or `[Y/n]`) on `stderr`,
-/// aborting cooperatively when `cancel` is triggered.
+/// Prompts for a yes/no confirmation (`[y/N]` or `[Y/n]`) on `stderr`, taking the default
+/// on an empty answer or end of input and aborting cooperatively when `cancel` is triggered.
 pub async fn prompt_confirm_cancellable(
     prompt: &str,
     default_yes: bool,
     cancel: &CancelToken,
     sig_num: &AtomicI32,
 ) -> Result<bool, CliError> {
-    let answer = prompt_line_cancellable(prompt, cancel, sig_num).await?;
+    let answer = prompt_input_cancellable(prompt, true, cancel, sig_num)
+        .await?
+        .unwrap_or_default();
     let trimmed = answer.trim();
     if trimmed.is_empty() {
         return Ok(default_yes);
@@ -344,47 +347,24 @@ pub async fn select_tdata_account_cancellable(
                     acc.index
                 )?;
             }
-            writeln!(err, "Select account [1-{}]: ", accounts_owned.len())?;
-            err.flush()?;
         }
-
-        let (tx, rx) = tokio::sync::oneshot::channel::<Result<TdataAccountSelector, CliError>>();
-        std::thread::Builder::new()
-            .name("tdln-prompt-tdata".to_string())
-            .spawn(move || {
-                let res = (|| -> Result<TdataAccountSelector, CliError> {
-                    let mut buf = String::new();
-                    let mut stdin = io::stdin().lock();
-                    let n = stdin.read_line(&mut buf)?;
-                    if n == 0 || buf.trim().is_empty() {
-                        return Ok(TdataAccountSelector::ByIndex(accounts_owned[0].index));
-                    }
-                    let val: i64 = buf.trim().parse().map_err(|_| {
-                        CliError::Usage(format!("invalid account selection '{}'", buf.trim()))
-                    })?;
-                    if val >= 1
-                        && usize::try_from(val)
-                            .ok()
-                            .is_some_and(|idx| idx <= accounts_owned.len())
-                    {
-                        let idx = (val - 1) as usize;
-                        return Ok(TdataAccountSelector::ByIndex(accounts_owned[idx].index));
-                    }
-                    Ok(TdataAccountSelector::ByUserId(val))
-                })();
-                let _ = tx.send(res);
-            })?;
-
-        return tokio::select! {
-            biased;
-            () = cancel.cancelled() => Err(cancelled_cli_error(sig_num)),
-            recv = rx => match recv {
-                Ok(res) => res.map_err(|e| map_cancel_err(e, sig_num)),
-                Err(_) => Err(CliError::General(
-                    "interactive prompt thread terminated unexpectedly".to_string(),
-                )),
-            },
-        };
+        let prompt = format!("Select account [1-{}]: ", accounts_owned.len());
+        let answer = prompt_input_cancellable(&prompt, true, cancel, sig_num)
+            .await?
+            .unwrap_or_default();
+        let answer = answer.trim();
+        if answer.is_empty() {
+            return Ok(TdataAccountSelector::ByIndex(accounts_owned[0].index));
+        }
+        let val: i64 = answer
+            .parse()
+            .map_err(|_| CliError::Usage(format!("invalid account selection '{answer}'")))?;
+        return Ok(match usize::try_from(val) {
+            Ok(n) if (1..=accounts_owned.len()).contains(&n) => {
+                TdataAccountSelector::ByIndex(accounts_owned[n - 1].index)
+            }
+            _ => TdataAccountSelector::ByUserId(val),
+        });
     }
 
     let cancel_token = cancel.clone();
