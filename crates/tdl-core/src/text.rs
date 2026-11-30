@@ -92,11 +92,6 @@ pub fn truncate_to_width(s: &str, max_width: usize) -> String {
     out
 }
 
-/// Alias for [`truncate_to_width`] preserving descriptive naming.
-pub fn truncate_with_ellipsis(s: &str, max_width: usize) -> String {
-    truncate_to_width(s, max_width)
-}
-
 /// Truncates `s` to `target_width` and right-pads with ASCII spaces to reach exact
 /// `target_width` display columns (safe for CJK/emoji table columns).
 pub fn pad_to_width(s: &str, target_width: usize) -> String {

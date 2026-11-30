@@ -5,7 +5,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use tdl_core::text::{
-    display_width, format_duration_secs, format_rate, sanitize_single_line, truncate_with_ellipsis,
+    display_width, format_duration_secs, format_rate, sanitize_single_line, truncate_to_width,
 };
 use tdl_core::{TransferId, TransferState, format_binary_bytes};
 use tdl_engine::{DcPoolTelemetry, EngineEvent, EngineHandle, NoticeLevel, TaskProgressSnapshot};
@@ -323,7 +323,7 @@ pub fn render_inline_to_buffer(
             format_rate(total_rate)
         )
     };
-    rows[0] = (truncate_with_ellipsis(&summary_text, width), header_style);
+    rows[0] = (truncate_to_width(&summary_text, width), header_style);
 
     let remaining_rows = height.saturating_sub(1 + footer_lines.len());
     if remaining_rows > 0 && !state.tasks.is_empty() {
@@ -361,14 +361,14 @@ pub fn render_inline_to_buffer(
 
         if overflow > 0 && remaining_rows > display_count {
             let hidden = active.len().saturating_sub(display_count);
-            let more_line = truncate_with_ellipsis(&format!("... +{hidden} more"), width);
+            let more_line = truncate_to_width(&format!("... +{hidden} more"), width);
             rows[1 + display_count] = (more_line, muted_style);
         }
     }
 
     let footer_start = height.saturating_sub(footer_lines.len());
     for (idx, (text, style)) in footer_lines.into_iter().enumerate() {
-        rows[footer_start + idx] = (truncate_with_ellipsis(&text, width), style);
+        rows[footer_start + idx] = (truncate_to_width(&text, width), style);
     }
 
     InlineBuffer { area, rows }
@@ -409,12 +409,12 @@ fn format_task_row(label: &str, snap: &TaskProgressSnapshot, width: usize) -> St
     let prefix = format!("{icon} ");
     let reserved = display_width(&prefix).saturating_add(display_width(&suffix));
     if width <= reserved {
-        return truncate_with_ellipsis(&format!("{prefix}{label}{suffix}"), width);
+        return truncate_to_width(&format!("{prefix}{label}{suffix}"), width);
     }
     let name_budget = width - reserved;
-    let short_name = truncate_with_ellipsis(label, name_budget);
+    let short_name = truncate_to_width(label, name_budget);
     let combined = format!("{prefix}{short_name}{suffix}");
-    truncate_with_ellipsis(&combined, width)
+    truncate_to_width(&combined, width)
 }
 
 #[cfg(any(target_os = "linux", test))]

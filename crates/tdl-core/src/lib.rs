@@ -54,5 +54,5 @@ pub use template::{
 };
 pub use text::{
     display_width, format_duration_secs, format_rate, is_bidi_control, pad_to_width,
-    sanitize_single_line, truncate_to_width, truncate_with_ellipsis,
+    sanitize_single_line, truncate_to_width,
 };
