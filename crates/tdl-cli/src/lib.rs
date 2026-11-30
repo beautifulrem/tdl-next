@@ -91,7 +91,12 @@ fn proxy_endpoint_hint(raw: &str) -> Option<String> {
     }
     let (scheme, host, port) = match tdl_protocol::ProxyConfig::from_url(raw).ok()? {
         tdl_protocol::ProxyConfig::Direct => return None,
-        tdl_protocol::ProxyConfig::Socks5 { host, port, .. } => ("socks5", host, port),
+        tdl_protocol::ProxyConfig::Socks5 {
+            host,
+            port,
+            remote_dns,
+            ..
+        } => (if remote_dns { "socks5h" } else { "socks5" }, host, port),
         tdl_protocol::ProxyConfig::HttpConnect {
             host, port, tls, ..
         } => (if tls { "https" } else { "http" }, host, port),
