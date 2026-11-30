@@ -218,8 +218,7 @@ fn draw(frame: &mut Frame<'_>, app: &TuiApp, area: Rect) -> (Option<Rect>, usize
         header: None,
         total: lines.len(),
         selected,
-        // Rows are read-only facts; j/k only scrolls.
-        highlight: None,
+        highlight: Some(theme.selection),
         theme,
         // Paragraph clips anything wider than the panel.
         row: |idx: usize, _width: usize| lines[idx].clone(),
