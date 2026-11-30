@@ -759,10 +759,48 @@ impl TuiApp {
 
 #[cfg(test)]
 mod tests {
+    use tdl_core::TransferKind;
     use tdl_protocol::{DialogSummary, MessageSummary, PeerIdKind, PeerRefData};
 
     use super::*;
     use crate::config::TuiColorMode;
+
+    #[test]
+    fn queue_lists_only_unfinished_tasks() {
+        let mut app = TuiApp::new(
+            TuiConfig::default(),
+            TuiTheme::from_mode(TuiColorMode::Mono),
+        );
+        let tasks = [
+            TransferState::Paused,
+            TransferState::Failed,
+            TransferState::Completed,
+            TransferState::Canceled,
+        ]
+        .map(|state| {
+            let mut task = TransferTask::new(
+                Namespace::default(),
+                TransferKind::Download,
+                10,
+                1_700_000_000,
+            );
+            task.state = state;
+            task
+        });
+        app.apply_worker_update(WorkerUpdate::TasksLoaded {
+            namespace: Namespace::default(),
+            tasks: tasks.to_vec(),
+        });
+        app.set_view(TuiView::Queue);
+        let mut shown: Vec<_> = app.filtered_queue_tasks().iter().map(|t| t.state).collect();
+        shown.sort_by_key(|s| format!("{s:?}"));
+        assert_eq!(shown, [TransferState::Failed, TransferState::Paused]);
+        app.move_selection(10);
+        assert_eq!(
+            app.queue_selected, 1,
+            "selection must clamp to the shown rows"
+        );
+    }
 
     #[test]
     fn dialogs_and_chat_media_key_by_peer_kind_and_id() {

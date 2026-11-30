@@ -55,14 +55,7 @@ impl TuiApp {
         let mut items: Vec<&TransferTask> = self
             .persisted_tasks
             .values()
-            .filter(|t| {
-                t.namespace == self.active_namespace
-                    && t.state != TransferState::Completed
-                    && (q.is_empty()
-                        || contains_ascii_ci(&task_name(t), &q)
-                        || contains_ascii_ci(state_label(t.state), &q)
-                        || contains_ascii_ci(&t.id.to_string(), &q))
-            })
+            .filter(|t| self.queue_task_matches(t, &q))
             .collect();
         items.sort_by_key(|t| (std::cmp::Reverse(t.updated_at_ms), t.id));
         items
@@ -229,15 +222,18 @@ impl TuiApp {
     fn queue_task_count(&self, q_lower: &str) -> usize {
         self.persisted_tasks
             .values()
-            .filter(|t| {
-                t.namespace == self.active_namespace
-                    && t.state != TransferState::Completed
-                    && (q_lower.is_empty()
-                        || contains_ascii_ci(&task_name(t), q_lower)
-                        || contains_ascii_ci(state_label(t.state), q_lower)
-                        || contains_ascii_ci(&t.id.to_string(), q_lower))
-            })
+            .filter(|t| self.queue_task_matches(t, q_lower))
             .count()
+    }
+
+    /// Queue lists unfinished tasks only; completed and canceled ones live in History.
+    fn queue_task_matches(&self, t: &TransferTask, q_lower: &str) -> bool {
+        t.namespace == self.active_namespace
+            && !t.state.is_terminal()
+            && (q_lower.is_empty()
+                || contains_ascii_ci(&task_name(t), q_lower)
+                || contains_ascii_ci(state_label(t.state), q_lower)
+                || contains_ascii_ci(&t.id.to_string(), q_lower))
     }
 
     fn history_count(&self, q_lower: &str) -> usize {
