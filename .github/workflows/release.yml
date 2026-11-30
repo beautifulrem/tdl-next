@@ -42,6 +42,9 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
+        # The asset/bin pairs below are the single source of truth for published release
+        # assets; unit tests in crates/tdl-engine/src/services/update/verify.rs and
+        # crates/tdl-testkit/src/mock_update.rs assert their asset lists equal this set.
         include:
           - os: macos-latest
             target: aarch64-apple-darwin

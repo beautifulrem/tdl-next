@@ -219,15 +219,6 @@ case "$RAW_ARCH" in
     arm64|aarch64*)
         ARCH="arm64"
         ;;
-    i686|i386)
-        ARCH="32bit"
-        ;;
-    riscv64)
-        ARCH="riscv64"
-        ;;
-    loongarch64)
-        ARCH="loong64"
-        ;;
     *)
         echo_red "Unsupported architecture: $RAW_ARCH"
         exit 1

@@ -112,6 +112,29 @@ pub fn state_glyph(state: TransferState, frame: u64) -> &'static str {
     }
 }
 
+/// How strongly a transfer state should be emphasized. Front ends map these tones onto
+/// their own color types so the CLI and the TUI never disagree about semantics.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StateTone {
+    Active,
+    Ok,
+    Error,
+    Warn,
+    Muted,
+}
+
+/// The tone of a transfer state: running states are active, completion is ok, failure is
+/// an error, paused and rate-limited are warnings, and queued or canceled are muted.
+pub fn state_tone(state: TransferState) -> StateTone {
+    match state {
+        TransferState::Running | TransferState::Resolving => StateTone::Active,
+        TransferState::Completed => StateTone::Ok,
+        TransferState::Failed => StateTone::Error,
+        TransferState::Paused | TransferState::WaitingRateLimit => StateTone::Warn,
+        TransferState::Queued | TransferState::Canceled => StateTone::Muted,
+    }
+}
+
 /// Plain-language state name.
 pub const fn state_label(state: TransferState) -> &'static str {
     match state {
@@ -327,6 +350,24 @@ mod tests {
             assert!(banner.cells.iter().any(|c| c.ink == Ink::Word));
         }
         assert!(Banner::new(Banner::word_width(), "", "", "").is_none());
+    }
+
+    #[test]
+    fn state_tone_covers_every_transfer_state() {
+        let cases = [
+            (TransferState::Queued, StateTone::Muted),
+            (TransferState::Resolving, StateTone::Active),
+            (TransferState::Running, StateTone::Active),
+            (TransferState::Paused, StateTone::Warn),
+            (TransferState::WaitingRateLimit, StateTone::Warn),
+            (TransferState::Failed, StateTone::Error),
+            (TransferState::Completed, StateTone::Ok),
+            (TransferState::Canceled, StateTone::Muted),
+        ];
+        assert_eq!(cases.len(), 8);
+        for (state, tone) in cases {
+            assert_eq!(state_tone(state), tone, "{state:?}");
+        }
     }
 
     #[test]

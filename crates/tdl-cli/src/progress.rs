@@ -409,14 +409,15 @@ fn percent(done: u64, total: u64, complete: bool) -> u64 {
     }
 }
 
-/// Ink for a transfer state's glyph, matching the TUI's list.
+/// Ink for a transfer state's glyph; tones come from [`brand::state_tone`] so the CLI
+/// and the TUI agree on semantics and only differ in palette.
 fn state_ink(state: TransferState) -> Ink {
-    match state {
-        TransferState::Running | TransferState::Resolving => Ink::Accent,
-        TransferState::Completed => Ink::Ok,
-        TransferState::Failed => Ink::Err,
-        TransferState::WaitingRateLimit => Ink::Warn,
-        TransferState::Queued | TransferState::Paused | TransferState::Canceled => Ink::Dim,
+    match brand::state_tone(state) {
+        brand::StateTone::Active => Ink::Accent,
+        brand::StateTone::Ok => Ink::Ok,
+        brand::StateTone::Error => Ink::Err,
+        brand::StateTone::Warn => Ink::Warn,
+        brand::StateTone::Muted => Ink::Dim,
     }
 }
 
@@ -442,7 +443,13 @@ pub fn render_inline_to_buffer(
     let failed = tasks().any(|t| t.state == TransferState::Failed);
     let total_bytes: u64 = tasks().map(|t| t.total_bytes).sum();
     let done_bytes: u64 = tasks()
-        .map(|t| t.bytes_done.min(t.total_bytes.max(t.bytes_done)))
+        .map(|t| {
+            if t.total_bytes > 0 {
+                t.bytes_done.min(t.total_bytes)
+            } else {
+                t.bytes_done
+            }
+        })
         .sum();
     let total_rate: u64 = tasks()
         .filter(|t| t.state == TransferState::Running)

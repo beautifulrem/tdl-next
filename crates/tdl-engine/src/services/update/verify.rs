@@ -65,23 +65,28 @@ pub enum VersionCompare {
     UnknownCurrent,
 }
 
+/// `(os, arch, release_archive_name, inner_binary_name)` for every asset the release
+/// workflow actually publishes. Kept in sync with `.github/workflows/release.yml` and
+/// `tdl-testkit`'s `SUPPORTED_ASSETS`; unit tests in both crates assert equality.
+const RELEASE_ASSETS: &[(&str, &str, &str, &str)] = &[
+    ("macos", "aarch64", "tdln_MacOS_arm64.tar.gz", "tdln"),
+    ("macos", "x86_64", "tdln_MacOS_64bit.tar.gz", "tdln"),
+    ("linux", "x86_64", "tdln_Linux_64bit.tar.gz", "tdln"),
+    ("linux", "aarch64", "tdln_Linux_arm64.tar.gz", "tdln"),
+    ("windows", "x86_64", "tdln_Windows_64bit.zip", "tdln.exe"),
+];
+
 /// Maps `(os, arch)` to `(release_archive_name, inner_binary_name)`.
 pub fn asset_name_for(os: &str, arch: &str) -> Result<(&'static str, &'static str), EngineError> {
-    match (os, arch) {
-        ("macos", "aarch64") => Ok(("tdln_MacOS_arm64.tar.gz", "tdln")),
-        ("macos", "x86_64") => Ok(("tdln_MacOS_64bit.tar.gz", "tdln")),
-        ("linux", "x86_64") => Ok(("tdln_Linux_64bit.tar.gz", "tdln")),
-        ("linux", "aarch64") => Ok(("tdln_Linux_arm64.tar.gz", "tdln")),
-        ("linux", "x86") => Ok(("tdln_Linux_32bit.tar.gz", "tdln")),
-        ("linux", "riscv64") => Ok(("tdln_Linux_riscv64.tar.gz", "tdln")),
-        ("linux", "loongarch64") => Ok(("tdln_Linux_loong64.tar.gz", "tdln")),
-        ("windows", "x86_64") => Ok(("tdln_Windows_64bit.zip", "tdln.exe")),
-        ("windows", "x86") => Ok(("tdln_Windows_32bit.zip", "tdln.exe")),
-        ("windows", "aarch64") => Ok(("tdln_Windows_arm64.zip", "tdln.exe")),
-        _ => Err(EngineError::InvalidInput(format!(
-            "unsupported platform for self-update: {os}/{arch}"
-        ))),
-    }
+    RELEASE_ASSETS
+        .iter()
+        .find(|(asset_os, asset_arch, _, _)| *asset_os == os && *asset_arch == arch)
+        .map(|(_, _, archive, binary)| (*archive, *binary))
+        .ok_or_else(|| {
+            EngineError::InvalidInput(format!(
+                "unsupported platform for self-update: {os}/{arch}"
+            ))
+        })
 }
 
 /// Compares `current` vs `target` semver versions (ignoring optional leading `'v'`).
@@ -238,4 +243,59 @@ fn decode_pem_block(pem: &str, label: &str) -> Result<Vec<u8>, EngineError> {
     STANDARD
         .decode(body)
         .map_err(|e| EngineError::InvalidInput(format!("invalid PEM base64 body: {e}")))
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeSet;
+
+    use super::*;
+
+    fn release_yml_asset_pairs() -> BTreeSet<(String, String)> {
+        let path = concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../.github/workflows/release.yml"
+        );
+        let raw = std::fs::read_to_string(path).expect("release.yml must be readable");
+        let mut pairs = BTreeSet::new();
+        let mut pending_asset: Option<String> = None;
+        for line in raw.lines() {
+            let trimmed = line.trim();
+            if let Some(value) = trimmed.strip_prefix("asset:") {
+                pending_asset = Some(value.trim().to_string());
+            } else if let Some(value) = trimmed.strip_prefix("bin:") {
+                let bin = value.trim().to_string();
+                if let Some(asset) = pending_asset.take() {
+                    pairs.insert((asset, bin));
+                }
+            }
+        }
+        pairs
+    }
+
+    #[test]
+    fn release_assets_match_release_workflow_matrix() {
+        let workflow_pairs = release_yml_asset_pairs();
+        let assets_pairs: BTreeSet<(String, String)> = RELEASE_ASSETS
+            .iter()
+            .map(|(_, _, archive, binary)| (archive.to_string(), binary.to_string()))
+            .collect();
+        assert_eq!(assets_pairs, workflow_pairs);
+    }
+
+    #[test]
+    fn asset_name_for_supports_exactly_the_published_platforms() {
+        for (os, arch, archive, binary) in RELEASE_ASSETS {
+            assert_eq!(asset_name_for(os, arch).unwrap(), (*archive, *binary));
+        }
+        for (os, arch) in [
+            ("linux", "x86"),
+            ("linux", "riscv64"),
+            ("linux", "loongarch64"),
+            ("windows", "x86"),
+            ("windows", "aarch64"),
+        ] {
+            assert!(asset_name_for(os, arch).is_err(), "{os}/{arch}");
+        }
+    }
 }

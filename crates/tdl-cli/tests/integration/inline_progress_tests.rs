@@ -235,3 +235,36 @@ fn lagged_recovery_via_snapshot_updates_state() {
         "{lines:?}"
     );
 }
+
+#[test]
+fn aggregate_bytes_clamp_overreported_task_to_its_total() {
+    // One task over-reports bytes_done beyond total_bytes while a second task has made no
+    // progress: the aggregate must clamp each task at its own total (50% here), not let the
+    // over-reported bytes mask the unfinished one (which would read 100%).
+    let mut state = InlineProgressState::default();
+    let over = TransferId::new();
+    let (added, prog) = sample_task(over, "over.bin", 2048, 1024, 1024);
+    state.apply_event(added, false);
+    state.apply_event(prog, false);
+    let idle = TransferId::new();
+    let (added, prog) = sample_task(idle, "idle.bin", 0, 1024, 0);
+    state.apply_event(added, false);
+    state.apply_event(prog, false);
+
+    let area = InlineArea::new(0, 0, 100, 8);
+    let opts = InlineRenderOptions {
+        color: false,
+        debug: false,
+        disable_progress_ps: true,
+    };
+    let text = format_buffer_lines(&render_inline_to_buffer(&state, area, &opts), false).join("\n");
+    let head = text.lines().next().expect("header line");
+    assert!(
+        head.contains(" 50%") || head.contains("  50%"),
+        "expected aggregate 50% in header {head:?}"
+    );
+    assert!(
+        !head.contains("100%"),
+        "over-reported bytes must not mask the idle task: {head:?}"
+    );
+}
