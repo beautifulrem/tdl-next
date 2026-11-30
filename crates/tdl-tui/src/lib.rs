@@ -90,10 +90,11 @@ async fn run_tui_inner(
     let mut app = TuiApp::new(config.clone(), theme);
     let size = guard.terminal_mut().size()?;
     app.on_resize(size.width, size.height);
-    if config.animations
-        && fx::splash_fits(ratatui::layout::Rect::new(0, 0, size.width, size.height))
-    {
-        app.start_splash();
+    if config.animations {
+        app.enable_effects();
+        if fx::splash_fits(ratatui::layout::Rect::new(0, 0, size.width, size.height)) {
+            app.start_splash();
+        }
     }
 
     let worker_cancel = cancel.child_token();
