@@ -716,7 +716,7 @@ fn network_view_scrolling_reaches_bottom_empty_and_populated() {
         .expect("draw net populated");
     let pop_text = buffer_lines(terminal2.backend().buffer()).join("\n");
     assert!(
-        pop_text.contains("◷ "),
+        pop_text.contains("flood wait 15s"),
         "expected bottom RateLimit row visible on G: {pop_text}"
     );
 }
@@ -1024,7 +1024,7 @@ fn tui_round3_audit_regressions_input_tail_qr_wrap_ns_race_and_cached_dialogs_er
         .draw(|f| render(f, &mut app))
         .expect("draw long tdata path");
     let tdata_frame = buffer_lines(terminal.backend().buffer()).join("\n");
-    assert!(tdata_frame.contains(" default "));
+    assert!(tdata_frame.contains("Import Telegram Desktop"));
     assert!(
         tdata_frame.contains("final_tdata_dir▏"),
         "long input must scroll left so tail & cursor stay visible:\n{tdata_frame}"
