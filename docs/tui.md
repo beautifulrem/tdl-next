@@ -44,7 +44,7 @@ Pressing `Enter` on a namespace rebinds the background transfer engine to that a
 | `Enter` | Switch active namespace. |
 | `c` | Sign in with phone number, SMS/app code, and optional 2FA password. |
 | `Q` | Sign in via QR code (`Enter` polls token status). |
-| `i` | Import Telegram Desktop `tdata` (`Tab` toggles path/passcode, `F2`/`?` inspects accounts, `Up`/`Down` selects, `Enter` imports). |
+| `i` | Import Telegram Desktop `tdata` (`Tab` toggles path/passcode, `F2` inspects accounts, `Up`/`Down` selects, `Enter` imports). |
 | `L` | Ask for confirmation, then log out of the selected namespace and purge local credentials (`y` confirms; any other key cancels). |
 | `Esc` | Dismiss any active modal. |
 
