@@ -179,7 +179,7 @@ pub async fn run(
                 &format!("TDL Next Doctor v{}", report.version),
                 &format!(
                     "{} doctor {}",
-                    paint.word("TDL-NEXT"),
+                    paint.word(tdl_core::brand::WORDMARK),
                     paint.ink(&format!("v{}", report.version), Ink::Dim)
                 ),
                 1,

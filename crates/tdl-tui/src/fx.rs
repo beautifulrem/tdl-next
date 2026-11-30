@@ -523,12 +523,7 @@ fn splash(buf: &mut Buffer, theme: &TuiTheme, t: f32, label: &str, version: &str
         if gone(x, y) {
             continue;
         }
-        // Letters span the whole gradient; the hatching runs it across the banner.
-        let base = if cell.ink == Ink::Hatch {
-            banner.hue(cell.x)
-        } else {
-            (f32::from(cell.x.saturating_sub(w0)) / word_w).min(1.0)
-        };
+        let base = banner.cell_hue(cell);
         let hue_t = (base + flow).min(1.0);
         let hue = theme.ink(hue_t);
         let col = f32::from(cell.x) - f32::from(w0);

@@ -98,11 +98,7 @@ fn banner_row(banner: &Banner, paint: &Paint, y: u16, laser: Option<i32>) -> Str
         if laser.is_some_and(|l| x > l) {
             continue;
         }
-        // Letters span the whole gradient; the hatching runs it across the banner.
-        let t = match cell.ink {
-            Part::Hatch => banner.hue(cell.x),
-            _ => (f32::from(cell.x.saturating_sub(w0)) / word_w).min(1.0),
-        };
+        let t = banner.cell_hue(cell);
         let hue = paint.sgr(Ink::grad(t)).unwrap_or_default();
         let dim = paint.sgr(Ink::Dim).unwrap_or_default();
         let bold = paint.sgr(Ink::Bold).unwrap_or_default();

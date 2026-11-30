@@ -102,7 +102,7 @@ fn render_header(frame: &mut Frame<'_>, app: &mut TuiApp, area: Rect) {
 
     // Wide terminals lead with the gradient wordmark.
     if width >= 112 {
-        let word = "TDL-NEXT";
+        let word = tdl_core::brand::WORDMARK;
         spans.push(Span::raw(" "));
         for (i, ch) in word.chars().enumerate() {
             let t = i as f32 / (word.len() - 1) as f32;

@@ -41,7 +41,7 @@ impl OutputConfig {
     where
         F: Fn(&str) -> Option<String>,
     {
-        let env_no_color = get_env("NO_COLOR").is_some_and(|v| !v.is_empty());
+        let env_no_color = tdl_core::brand::no_color(get_env("NO_COLOR").as_deref());
         let term_dumb = get_env("TERM").is_some_and(|v| v.trim().eq_ignore_ascii_case("dumb"));
         Self {
             json,

@@ -1,0 +1,348 @@
+use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::time::{Duration, Instant};
+
+use tdl_core::text::{format_rate, sanitize_single_line};
+use tdl_core::{TransferId, TransferState, format_binary_bytes};
+use tdl_engine::{DcPoolTelemetry, EngineEvent, NoticeLevel, TaskProgressSnapshot};
+
+use super::render::Row;
+use crate::style::Ink;
+
+/// What a [`LogLine`] reports.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LogKind {
+    Done,
+    Failed,
+    Canceled,
+    Wait,
+    Warn,
+    Error,
+    Debug,
+}
+
+/// A finished transfer or notice, printed once above the live progress.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LogLine {
+    pub kind: LogKind,
+    pub text: String,
+    pub detail: Option<String>,
+}
+
+impl LogLine {
+    pub(super) fn new(kind: LogKind, text: String, detail: Option<String>) -> Self {
+        Self { kind, text, detail }
+    }
+
+    /// The line for logs and pipes, e.g. `done: a.mp4 (1.0 MiB)`.
+    pub(super) fn plain(&self) -> String {
+        let prefix = match self.kind {
+            LogKind::Done => "done: ",
+            LogKind::Failed => "failed: ",
+            LogKind::Canceled => "canceled: ",
+            LogKind::Wait => "",
+            LogKind::Warn => "warn: ",
+            LogKind::Error => "error: ",
+            LogKind::Debug => "debug: ",
+        };
+        match (&self.detail, self.kind) {
+            (Some(d), LogKind::Done) => format!("{prefix}{} ({d})", self.text),
+            (Some(d), _) => format!("{prefix}{}: {d}", self.text),
+            (None, _) => format!("{prefix}{}", self.text),
+        }
+    }
+
+    /// The styled line printed above live progress, fitted to `width` columns.
+    pub(super) fn row(&self, width: usize) -> Row {
+        let (glyph, ink) = match self.kind {
+            LogKind::Done => ("✓", Ink::Ok),
+            LogKind::Failed | LogKind::Error => ("✗", Ink::Err),
+            LogKind::Canceled => ("⊘", Ink::Dim),
+            LogKind::Wait => ("◷", Ink::Warn),
+            LogKind::Warn => ("!", Ink::Warn),
+            LogKind::Debug => ("·", Ink::Dim),
+        };
+        let mut row = Row::default();
+        row.push(glyph, Some(ink));
+        row.push(" ", None);
+        let text_ink = match self.kind {
+            LogKind::Error | LogKind::Warn | LogKind::Wait => Some(ink),
+            LogKind::Canceled | LogKind::Debug => Some(Ink::Dim),
+            LogKind::Done | LogKind::Failed => None,
+        };
+        row.push(&self.text, text_ink);
+        if let Some(d) = &self.detail {
+            row.push("  ", None);
+            let detail_ink = if self.kind == LogKind::Failed {
+                Ink::Err
+            } else {
+                Ink::Dim
+            };
+            row.push(d, Some(detail_ink));
+        }
+        if self.kind == LogKind::Canceled {
+            row.push("  canceled", Some(Ink::Dim));
+        }
+        row.fit(width)
+    }
+}
+
+/// Coalesced in-memory state tracked by the inline progress renderer.
+#[derive(Debug, Clone, Default)]
+pub struct InlineProgressState {
+    pub tasks: BTreeMap<TransferId, TaskProgressSnapshot>,
+    pub labels: HashMap<TransferId, String>,
+    pub pool: DcPoolTelemetry,
+    pub notices: VecDeque<String>,
+    pub last_diag: Option<String>,
+    pub total_added: usize,
+    /// Animation frame, advanced by the draw loop so spinners turn between events.
+    pub frame: u64,
+    /// Set by the draw loop once the command is done, so a pause between batches of
+    /// transfers never reads as finished.
+    pub settled: bool,
+    rate_limit_last: HashMap<(Option<i32>, tdl_engine::RateLimitKind), Instant>,
+}
+
+impl InlineProgressState {
+    pub fn apply_event(&mut self, event: EngineEvent, debug: bool) -> Option<LogLine> {
+        match event {
+            EngineEvent::TaskAdded {
+                task_id,
+                destination,
+                kind,
+                total_bytes,
+                namespace,
+            } => self.on_task_added(task_id, destination, kind, total_bytes, namespace),
+            EngineEvent::TaskStateChanged {
+                task_id,
+                to,
+                reason,
+                at_ms,
+                ..
+            } => self.on_task_state_changed(task_id, to, reason.as_deref(), at_ms),
+            EngineEvent::TransferProgress(snap) => {
+                if debug {
+                    self.last_diag = Some(format!(
+                        "debug: chunk={}/{} workers={}/{} rate={}",
+                        snap.chunks_done,
+                        snap.total_chunks,
+                        snap.active_workers,
+                        snap.target_workers,
+                        format_rate(snap.bytes_per_sec),
+                    ));
+                }
+                self.tasks.insert(snap.task_id, snap);
+                None
+            }
+            EngineEvent::RateLimitWait {
+                dc_id,
+                wait_seconds,
+                kind,
+                ..
+            } => self.on_rate_limit_wait(dc_id, wait_seconds, kind, debug),
+            EngineEvent::DcPoolMetrics(pool) => {
+                if debug {
+                    self.last_diag = Some(format!(
+                        "debug: rpc pool lanes={} inflight={} cooldowns={}",
+                        pool.total_lanes,
+                        pool.total_in_flight,
+                        pool.active_cooldowns.len()
+                    ));
+                }
+                self.pool = pool;
+                None
+            }
+            EngineEvent::LogNotice { level, message, .. } => {
+                let clean = sanitize_single_line(&message);
+                if matches!(level, NoticeLevel::Warn) {
+                    self.push_notice(format!("warn: {clean}"));
+                    Some(LogLine::new(LogKind::Warn, clean, None))
+                } else if debug {
+                    self.last_diag = Some(format!("debug: {clean}"));
+                    Some(LogLine::new(LogKind::Debug, clean, None))
+                } else {
+                    None
+                }
+            }
+            EngineEvent::Error { message, .. } => {
+                let clean = sanitize_single_line(&message);
+                self.push_notice(format!("error: {clean}"));
+                Some(LogLine::new(LogKind::Error, clean, None))
+            }
+        }
+    }
+
+    fn on_task_added(
+        &mut self,
+        task_id: TransferId,
+        destination: Option<std::path::PathBuf>,
+        kind: tdl_core::TransferKind,
+        total_bytes: u64,
+        namespace: tdl_core::Namespace,
+    ) -> Option<LogLine> {
+        self.total_added += 1;
+        let label = destination
+            .as_ref()
+            .and_then(|p| p.file_name())
+            .and_then(|s| s.to_str())
+            .map(sanitize_single_line)
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| format!("{kind:?} {}", &task_id.to_string()[..8]));
+        self.labels.insert(task_id, label);
+        self.tasks
+            .entry(task_id)
+            .or_insert_with(|| TaskProgressSnapshot {
+                task_id,
+                namespace,
+                kind,
+                state: TransferState::Queued,
+                bytes_done: 0,
+                total_bytes,
+                chunks_done: 0,
+                total_chunks: 0,
+                bytes_per_sec: 0,
+                eta_seconds: None,
+                active_workers: 0,
+                target_workers: 0,
+                updated_at_ms: 0,
+            });
+        None
+    }
+
+    fn on_rate_limit_wait(
+        &mut self,
+        dc_id: Option<i32>,
+        wait_seconds: u32,
+        kind: tdl_engine::RateLimitKind,
+        debug: bool,
+    ) -> Option<LogLine> {
+        let msg = format!(
+            "rate-limit {:?} on DC {} ({}s)",
+            kind,
+            dc_id.unwrap_or(0),
+            wait_seconds
+        );
+        if debug {
+            self.last_diag = Some(format!("debug: {msg}"));
+        }
+        let key = (dc_id, kind);
+        let now = Instant::now();
+        let recent = self
+            .rate_limit_last
+            .get(&key)
+            .is_some_and(|at| now.duration_since(*at) < Duration::from_secs(5));
+        if wait_seconds == 0 || recent {
+            None
+        } else {
+            self.rate_limit_last.insert(key, now);
+            self.push_notice(msg.clone());
+            Some(LogLine::new(LogKind::Wait, msg, None))
+        }
+    }
+
+    fn on_task_state_changed(
+        &mut self,
+        task_id: TransferId,
+        to: TransferState,
+        reason: Option<&str>,
+        at_ms: i64,
+    ) -> Option<LogLine> {
+        if let Some(snap) = self.tasks.get_mut(&task_id) {
+            snap.state = to;
+            snap.updated_at_ms = at_ms;
+            if to == TransferState::Completed && snap.total_bytes > 0 {
+                snap.bytes_done = snap.total_bytes;
+            }
+        }
+        let name = self
+            .labels
+            .get(&task_id)
+            .cloned()
+            .unwrap_or_else(|| task_id.to_string());
+        match to {
+            TransferState::Completed => {
+                let bytes = self.tasks.get(&task_id).map(|t| t.total_bytes).unwrap_or(0);
+                Some(LogLine::new(
+                    LogKind::Done,
+                    name,
+                    Some(format_binary_bytes(bytes)),
+                ))
+            }
+            TransferState::Failed => {
+                let why = reason.unwrap_or("failed");
+                Some(LogLine::new(
+                    LogKind::Failed,
+                    name,
+                    Some(sanitize_single_line(why)),
+                ))
+            }
+            TransferState::Canceled => Some(LogLine::new(LogKind::Canceled, name, None)),
+            _ => None,
+        }
+    }
+
+    pub fn reconcile_snapshot(&mut self, tasks: Vec<TaskProgressSnapshot>, pool: DcPoolTelemetry) {
+        for snap in tasks {
+            self.tasks.insert(snap.task_id, snap);
+        }
+        self.pool = pool;
+    }
+
+    fn push_notice(&mut self, line: String) {
+        if self.notices.len() >= 4 {
+            self.notices.pop_front();
+        }
+        self.notices.push_back(line);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn rate_limit_event(wait_seconds: u32, dc_id: i32) -> EngineEvent {
+        EngineEvent::RateLimitWait {
+            task_id: None,
+            dc_id: Some(dc_id),
+            peer_id: None,
+            wait_seconds,
+            premium: false,
+            kind: tdl_engine::RateLimitKind::FloodWait,
+            until_ms: 0,
+        }
+    }
+
+    #[test]
+    fn zero_second_rate_limit_notices_are_suppressed() {
+        let mut state = InlineProgressState::default();
+        assert!(state.apply_event(rate_limit_event(0, 4), false).is_none());
+        assert!(state.notices.is_empty());
+        // ... but still visible in the debug diag line.
+        let mut state = InlineProgressState::default();
+        assert!(state.apply_event(rate_limit_event(0, 4), true).is_none());
+        assert!(
+            state
+                .last_diag
+                .as_deref()
+                .is_some_and(|d| d.contains("rate-limit")),
+            "debug diag must still record zero-second waits"
+        );
+    }
+
+    #[test]
+    fn repeated_rate_limit_notices_coalesce_within_window() {
+        let mut state = InlineProgressState::default();
+        let first = state.apply_event(rate_limit_event(2, 4), false);
+        assert!(first.is_some(), "first notice must print");
+        for _ in 0..10 {
+            assert!(
+                state.apply_event(rate_limit_event(2, 4), false).is_none(),
+                "repeats within 5s must be suppressed"
+            );
+        }
+        assert_eq!(state.notices.len(), 1);
+        // a different (dc, kind) pair is independent and still prints.
+        let other = state.apply_event(rate_limit_event(2, 5), false);
+        assert!(other.is_some(), "other DC must print its own notice");
+    }
+}

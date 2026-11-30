@@ -89,7 +89,7 @@ impl TuiColorMode {
     where
         F: Fn(&str) -> Option<String>,
     {
-        if get_env("NO_COLOR").is_some_and(|v| !v.is_empty()) {
+        if tdl_core::brand::no_color(get_env("NO_COLOR").as_deref()) {
             Self::Mono
         } else {
             Self::Color

@@ -11,6 +11,7 @@ pub mod output;
 pub mod progress;
 pub mod prompt;
 pub mod style;
+mod term;
 
 use std::ffi::OsString;
 use std::io::{self, ErrorKind, Write};
@@ -49,7 +50,7 @@ where
 
     let wordmark = format!(
         "{} {}",
-        style::Paint::stdout(&out_cfg).word("TDL-NEXT"),
+        style::Paint::stdout(&out_cfg).word(tdl_core::brand::WORDMARK),
         style::Paint::stdout(&out_cfg).ink(
             &format!(
                 "{} · v{}",

@@ -1,10 +1,8 @@
 use std::io::{self, BufRead, IsTerminal, Write};
-use std::sync::Once;
-use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
+use std::sync::atomic::AtomicI32;
 use std::time::Duration;
 
 use crossterm::event::{self, Event, KeyCode, KeyEventKind, KeyModifiers};
-use crossterm::terminal;
 use qrcode::QrCode;
 use qrcode::render::unicode;
 use tdl_core::text::display_width;
@@ -13,87 +11,12 @@ use zeroize::Zeroizing;
 
 use crate::commands::interrupted_signal;
 use crate::exit_code::CliError;
-
-static PROMPT_PANIC_HOOK_ONCE: Once = Once::new();
-static PROMPT_RAW_ACTIVE: AtomicBool = AtomicBool::new(false);
-static PROMPT_CURSOR_HIDDEN: AtomicBool = AtomicBool::new(false);
-
-fn install_prompt_panic_hook() {
-    PROMPT_PANIC_HOOK_ONCE.call_once(|| {
-        let prev = std::panic::take_hook();
-        std::panic::set_hook(Box::new(move |info| {
-            if PROMPT_RAW_ACTIVE.swap(false, Ordering::AcqRel) {
-                let _ = terminal::disable_raw_mode();
-            }
-            if PROMPT_CURSOR_HIDDEN.swap(false, Ordering::AcqRel) {
-                let mut err = io::stderr().lock();
-                let _ = err.write_all(b"\x1b[?25h");
-                let _ = err.flush();
-            }
-            prev(info);
-        }));
-    });
-}
+use crate::term::{CursorHideGuard, RawModeGuard};
 
 /// Returns the number of terminal columns to erase when backspacing `ch`.
 fn backspace_erase_cols(ch: char) -> usize {
     let mut tmp = [0u8; 4];
     display_width(ch.encode_utf8(&mut tmp)).max(1)
-}
-
-/// RAII guard that disables raw mode unconditionally on drop and panic.
-struct RawModeGuard {
-    active: bool,
-}
-
-impl RawModeGuard {
-    fn enter() -> Result<Self, CliError> {
-        install_prompt_panic_hook();
-        terminal::enable_raw_mode()?;
-        PROMPT_RAW_ACTIVE.store(true, Ordering::Release);
-        Ok(Self { active: true })
-    }
-}
-
-impl Drop for RawModeGuard {
-    fn drop(&mut self) {
-        if self.active {
-            self.active = false;
-            PROMPT_RAW_ACTIVE.store(false, Ordering::Release);
-            let _ = terminal::disable_raw_mode();
-        }
-    }
-}
-
-/// RAII guard that hides the terminal cursor on `stderr` and restores it on drop and panic.
-#[derive(Debug)]
-struct CursorHideGuard {
-    active: bool,
-}
-
-impl CursorHideGuard {
-    fn new(is_tty: bool) -> Self {
-        if is_tty {
-            install_prompt_panic_hook();
-            PROMPT_CURSOR_HIDDEN.store(true, Ordering::Release);
-            let mut err = io::stderr().lock();
-            let _ = err.write_all(b"\x1b[?25l");
-            let _ = err.flush();
-        }
-        Self { active: is_tty }
-    }
-}
-
-impl Drop for CursorHideGuard {
-    fn drop(&mut self) {
-        if self.active {
-            self.active = false;
-            PROMPT_CURSOR_HIDDEN.store(false, Ordering::Release);
-            let mut err = io::stderr().lock();
-            let _ = err.write_all(b"\x1b[?25h");
-            let _ = err.flush();
-        }
-    }
 }
 
 fn cancelled_cli_error(sig_num: &AtomicI32) -> CliError {

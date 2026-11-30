@@ -41,6 +41,11 @@ pub fn gradient_named(t: f32) -> Named {
     }
 }
 
+/// Whether a `NO_COLOR` value disables color: any non-empty value does.
+pub fn no_color(value: Option<&str>) -> bool {
+    value.is_some_and(|v| !v.is_empty())
+}
+
 /// Whether a `COLORTERM` value promises 24-bit color.
 pub fn truecolor(colorterm: Option<&str>) -> bool {
     colorterm
@@ -177,7 +182,8 @@ const FONT: [(char, [&str; 6]); 7] = [
         ["##..##", "##..##", ".####.", ".####.", "##..##", "##..##"],
     ),
 ];
-const WORD: &str = "TDL-NEXT";
+/// The block-letter wordmark spelled out by the banner font.
+pub const WORDMARK: &str = "TDL-NEXT";
 const HATCH_LEFT: u16 = 5;
 const MARGIN: u16 = 2;
 
@@ -214,7 +220,7 @@ pub struct Banner {
 /// Word pixels plus a shadow one pixel right and one down: `#` ink, `s` shadow.
 fn word_pixels() -> Vec<Vec<u8>> {
     let mut rows = vec![Vec::new(); 6];
-    for ch in WORD.chars() {
+    for ch in WORDMARK.chars() {
         let glyph = FONT
             .iter()
             .find(|(c, _)| *c == ch)
@@ -321,6 +327,17 @@ impl Banner {
     pub fn hue(&self, x: u16) -> f32 {
         f32::from(x) / f32::from(self.width.max(2) - 1)
     }
+
+    /// Gradient position of a cell: letters span the whole gradient across the word,
+    /// while the hatching runs it across the banner.
+    pub fn cell_hue(&self, cell: &BannerCell) -> f32 {
+        let (w0, w1) = self.word;
+        let word_w = f32::from(w1.saturating_sub(w0).max(1));
+        match cell.ink {
+            Ink::Hatch => self.hue(cell.x),
+            _ => (f32::from(cell.x.saturating_sub(w0)) / word_w).min(1.0),
+        }
+    }
 }
 
 #[cfg(test)]
@@ -368,6 +385,14 @@ mod tests {
         for (state, tone) in cases {
             assert_eq!(state_tone(state), tone, "{state:?}");
         }
+    }
+
+    #[test]
+    fn no_color_is_set_only_by_a_non_empty_value() {
+        assert!(no_color(Some("1")));
+        assert!(no_color(Some("anything")));
+        assert!(!no_color(Some("")));
+        assert!(!no_color(None));
     }
 
     #[test]
