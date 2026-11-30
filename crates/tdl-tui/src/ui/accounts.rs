@@ -1,5 +1,5 @@
 use ratatui::Frame;
-use ratatui::layout::{Constraint, Direction, Layout, Rect};
+use ratatui::layout::{Constraint, Layout, Rect};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{List, ListItem, Paragraph};
 
@@ -10,11 +10,9 @@ use crate::ui::{make_block, visible_window};
 pub fn render(frame: &mut Frame<'_>, app: &mut TuiApp, area: Rect, compact_title: bool) {
     let show_settings = area.width >= 48 && area.height >= 14;
     let (list_area, settings_area) = if show_settings {
-        let chunks = Layout::default()
-            .direction(Direction::Vertical)
-            .constraints([Constraint::Min(5), Constraint::Length(6)])
-            .split(area);
-        (chunks[0], Some(chunks[1]))
+        let [list, settings] =
+            Layout::vertical([Constraint::Min(5), Constraint::Length(6)]).areas(area);
+        (list, Some(settings))
     } else {
         (area, None)
     };

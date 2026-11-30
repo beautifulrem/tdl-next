@@ -7,10 +7,10 @@ pub mod transfers;
 
 use qrcode::QrCode;
 use ratatui::Frame;
-use ratatui::layout::{Constraint, Direction, Layout, Rect};
+use ratatui::layout::{Constraint, Layout, Rect};
 use ratatui::style::{Color, Style};
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{Block, Borders, Clear, Paragraph};
+use ratatui::widgets::{Block, Clear, Paragraph};
 
 use crate::config::TuiView;
 use crate::state::{AuthModal, RenderHitboxes, TuiApp};
@@ -34,10 +34,7 @@ pub fn render(frame: &mut Frame<'_>, app: &mut TuiApp) {
     // Ultra-narrow (< 30 cols): single bordered pane with view title in border, plus filter bar if active.
     if area.width < 30 {
         if app.filter_active && area.height >= 4 {
-            let chunks = Layout::default()
-                .direction(Direction::Vertical)
-                .constraints([Constraint::Min(3), Constraint::Length(1)])
-                .split(area);
+            let chunks = Layout::vertical([Constraint::Min(3), Constraint::Length(1)]).split(area);
             render_active_view(frame, app, chunks[0], true);
             render_footer(frame, app, chunks[1]);
         } else {
@@ -58,10 +55,7 @@ pub fn render(frame: &mut Frame<'_>, app: &mut TuiApp) {
         vec![Constraint::Length(1), Constraint::Min(3)]
     };
 
-    let chunks = Layout::default()
-        .direction(Direction::Vertical)
-        .constraints(constraints)
-        .split(area);
+    let chunks = Layout::vertical(constraints).split(area);
 
     render_header(frame, app, chunks[0]);
     render_active_view(frame, app, chunks[1], false);
@@ -275,8 +269,7 @@ fn render_help_overlay(frame: &mut Frame<'_>, app: &TuiApp, area: Rect) {
         .map(|ln| Line::from(Span::styled(truncate_to_width(ln, inner_w), app.theme.base)))
         .collect();
 
-    let block = Block::default()
-        .borders(Borders::ALL)
+    let block = Block::bordered()
         .border_style(app.theme.focused_border)
         .title(Span::styled(
             truncate_to_width("Help — Keybindings", inner_w),
@@ -577,8 +570,7 @@ fn render_auth_modal(frame: &mut Frame<'_>, app: &TuiApp, area: Rect) {
         }
     }
 
-    let block = Block::default()
-        .borders(Borders::ALL)
+    let block = Block::bordered()
         .border_style(app.theme.focused_border)
         .title(Span::styled(
             truncate_to_width(&title, inner_w),
@@ -630,8 +622,7 @@ pub(crate) fn make_block<'a>(
     } else {
         app.theme.border
     };
-    Block::default()
-        .borders(Borders::ALL)
+    Block::bordered()
         .border_style(border_style)
         .title(Span::styled(
             truncate_to_width(title, inner_width),

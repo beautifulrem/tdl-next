@@ -1,7 +1,7 @@
 use std::collections::BTreeMap;
 
 use ratatui::Frame;
-use ratatui::layout::{Constraint, Direction, Layout, Rect};
+use ratatui::layout::{Constraint, Layout, Rect};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{List, ListItem, Paragraph, Sparkline};
 
@@ -12,11 +12,9 @@ use crate::ui::{make_block, visible_window};
 pub fn render(frame: &mut Frame<'_>, app: &mut TuiApp, area: Rect, compact_title: bool) {
     let show_sparkline = area.width >= 30 && area.height >= 12;
     let (spark_area, body_area) = if show_sparkline {
-        let chunks = Layout::default()
-            .direction(Direction::Vertical)
-            .constraints([Constraint::Length(5), Constraint::Min(4)])
-            .split(area);
-        (Some(chunks[0]), chunks[1])
+        let [spark, body] =
+            Layout::vertical([Constraint::Length(5), Constraint::Min(4)]).areas(area);
+        (Some(spark), body)
     } else {
         (None, area)
     };

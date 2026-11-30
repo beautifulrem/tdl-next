@@ -1,5 +1,5 @@
 use ratatui::Frame;
-use ratatui::layout::{Constraint, Direction, Layout, Rect};
+use ratatui::layout::{Constraint, Layout, Rect};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{List, ListItem, Paragraph};
 use tdl_core::format_binary_bytes;
@@ -18,15 +18,9 @@ pub fn render(frame: &mut Frame<'_>, app: &mut TuiApp, area: Rect, compact_title
     }
 
     let chunks = if area.width >= 72 {
-        Layout::default()
-            .direction(Direction::Horizontal)
-            .constraints([Constraint::Percentage(42), Constraint::Percentage(58)])
-            .split(area)
+        Layout::horizontal([Constraint::Percentage(42), Constraint::Percentage(58)]).split(area)
     } else {
-        Layout::default()
-            .direction(Direction::Vertical)
-            .constraints([Constraint::Percentage(45), Constraint::Percentage(55)])
-            .split(area)
+        Layout::vertical([Constraint::Percentage(45), Constraint::Percentage(55)]).split(area)
     };
 
     render_chats_pane(frame, app, chunks[0], compact_title);

@@ -1,5 +1,5 @@
 use ratatui::Frame;
-use ratatui::layout::{Constraint, Direction, Layout, Rect};
+use ratatui::layout::{Constraint, Layout, Rect};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Gauge, List, ListItem, Paragraph};
 use tdl_core::format_binary_bytes;
@@ -20,11 +20,9 @@ pub fn render(frame: &mut Frame<'_>, app: &mut TuiApp, area: Rect, compact_title
         area.width >= 60 && area.height >= 12 && app.show_transfer_detail && !items.is_empty();
 
     let (list_area, detail_area) = if show_detail {
-        let chunks = Layout::default()
-            .direction(Direction::Vertical)
-            .constraints([Constraint::Min(5), Constraint::Length(5)])
-            .split(area);
-        (chunks[0], Some(chunks[1]))
+        let [list, detail] =
+            Layout::vertical([Constraint::Min(5), Constraint::Length(5)]).areas(area);
+        (list, Some(detail))
     } else {
         (area, None)
     };
@@ -128,14 +126,12 @@ pub fn render(frame: &mut Frame<'_>, app: &mut TuiApp, area: Rect, compact_title
             } else {
                 0.0
             };
-            let rows = Layout::default()
-                .direction(Direction::Vertical)
-                .constraints([
-                    Constraint::Length(1),
-                    Constraint::Length(1),
-                    Constraint::Min(1),
-                ])
-                .split(d_inner);
+            let rows = Layout::vertical([
+                Constraint::Length(1),
+                Constraint::Length(1),
+                Constraint::Min(1),
+            ])
+            .split(d_inner);
 
             let info = format!(
                 "{} | state={} | {}/{} ({}/{}) | workers={}",
