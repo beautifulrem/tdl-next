@@ -174,35 +174,29 @@ fn render_dl_summary_to<W1: Write, W2: Write>(
         let line = serde_json::to_string(&json_summary)
             .map_err(|e| CliError::General(format!("failed to serialize JSONL output: {e}")))?;
         write_out_line(stdout, &line)?;
-    } else if json_summary.failed.is_empty() {
-        write_out_line(
-            stdout,
-            &format!(
-                "Downloaded {} file(s) (skipped_existing={}, skipped_filtered={}, skipped_deleted={})",
-                json_summary.completed.len(),
-                json_summary.skipped_existing,
-                json_summary.skipped_filtered,
-                json_summary.skipped_deleted
-            ),
-        )?;
     } else {
+        let failed_count = match json_summary.failed.len() {
+            0 => String::new(),
+            n => format!(", failed={n}"),
+        };
         write_out_line(
             stdout,
             &format!(
-                "Downloaded {} file(s) (skipped_existing={}, skipped_filtered={}, skipped_deleted={}, failed={})",
+                "Downloaded {} file(s) (skipped_existing={}, skipped_filtered={}, skipped_deleted={}{failed_count})",
                 json_summary.completed.len(),
                 json_summary.skipped_existing,
                 json_summary.skipped_filtered,
                 json_summary.skipped_deleted,
-                json_summary.failed.len()
             ),
         )?;
-        write_err_line(
-            stderr,
-            &format!("error: {} download(s) failed:", json_summary.failed.len()),
-        )?;
-        for failed in &json_summary.failed {
-            write_err_line(stderr, &format!("  - {}: {}", failed.source, failed.error))?;
+        if !json_summary.failed.is_empty() {
+            write_err_line(
+                stderr,
+                &format!("error: {} download(s) failed:", json_summary.failed.len()),
+            )?;
+            for failed in &json_summary.failed {
+                write_err_line(stderr, &format!("  - {}: {}", failed.source, failed.error))?;
+            }
         }
     }
 
