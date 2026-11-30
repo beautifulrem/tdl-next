@@ -188,9 +188,15 @@ pub fn rim_light(buf: &mut Buffer, theme: &TuiTheme) {
     }
 }
 
-/// A blank cell with blank neighbors, so effects never land inside a line of text.
+/// A space with nothing drawn in it; a reversed space belongs to a selection bar.
+fn empty(buf: &Buffer, x: u16, y: u16) -> bool {
+    let cell = &buf[(x, y)];
+    cell.symbol() == " " && !cell.modifier.contains(Modifier::REVERSED)
+}
+
+/// An empty cell with empty neighbors, so effects never land inside a line of text.
 fn open(buf: &Buffer, x: u16, y: u16) -> bool {
-    let blank = |x: u16| !buf.area.contains((x, y).into()) || buf[(x, y)].symbol() == " ";
+    let blank = |x: u16| !buf.area.contains((x, y).into()) || empty(buf, x, y);
     buf.area.contains((x, y).into()) && blank(x) && blank(x.wrapping_sub(1)) && blank(x + 1)
 }
 
@@ -526,7 +532,7 @@ fn splash(buf: &mut Buffer, theme: &TuiTheme, t: f32, label: &str, version: &str
         } else {
             '.'
         };
-        if !gone(sx, sy) && buf.area.contains((sx, sy).into()) && buf[(sx, sy)].symbol() == " " {
+        if !gone(sx, sy) && buf.area.contains((sx, sy).into()) && empty(buf, sx, sy) {
             put(buf, sx, sy, glyph, theme.shine(1.0 - life, 1.0 - life));
         }
     }
@@ -543,6 +549,22 @@ mod tests {
 
     use super::*;
     use crate::config::TuiColorMode;
+
+    #[test]
+    fn fireworks_leave_the_selection_bar_alone() {
+        let theme = TuiTheme::from_mode(TuiColorMode::Color);
+        let area = Rect::new(0, 0, 60, 20);
+        let mut buf = Buffer::empty(area);
+        buf.set_style(area, Style::new().add_modifier(Modifier::REVERSED));
+        let before = buf.clone();
+        for t in (0..2000).step_by(50) {
+            fireworks(&mut buf, &theme, area, t as f32);
+        }
+        assert_eq!(
+            buf, before,
+            "reversed spaces are a selection, not free space"
+        );
+    }
 
     fn frame_at(theme: &TuiTheme, t: u64) -> Buffer {
         let mut fx = Fx::default();
