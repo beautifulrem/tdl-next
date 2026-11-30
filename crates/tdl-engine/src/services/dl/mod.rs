@@ -322,7 +322,8 @@ async fn execute_download_plan(
                     continue;
                 } else {
                     let err = EngineError::InvalidInput(format!(
-                        "destination '{}' already exists and overwrite is disabled",
+                        "destination '{}' already exists; pass --skip-same to skip it or \
+                         --overwrite to replace it",
                         cand.final_safe.as_path().display()
                     ));
                     summary
