@@ -1,7 +1,8 @@
 <div align="center">
-  <img src="docs/assets/img/logo.png" width="150" alt="tdl-next logo">
+  <img src="docs/assets/img/logo.png" width="120" alt="tdl-next logo">
   <h1>tdl-next</h1>
-  <p>用 Rust 编写的高速、可断点续传 Telegram 媒体传输、聊天导出与流式播放工具。</p>
+  <p><b>在终端里高速、可续传地收发 Telegram 媒体。</b><br>
+  用 <code>tdln</code> 下载、上传、转发、导出和流式播放；它是 <a href="https://github.com/iyear/tdl">tdl</a> 的 Rust 重写版。</p>
   <p>
     <a href="https://github.com/beautifulrem/tdl-next/actions/workflows/ci.yml"><img src="https://img.shields.io/github/actions/workflow/status/beautifulrem/tdl-next/ci.yml?branch=main&style=flat-square&label=CI" alt="CI"></a>
     <a href="https://github.com/beautifulrem/tdl-next/releases/latest"><img src="https://img.shields.io/github/v/release/beautifulrem/tdl-next?style=flat-square&color=blue" alt="最新版本"></a>
@@ -9,48 +10,51 @@
     <a href="LICENSE"><img src="https://img.shields.io/badge/license-AGPL--3.0-green?style=flat-square" alt="许可证：AGPL-3.0-only"></a>
   </p>
   <p>
-    <a href="README.md">English</a> · <b>简体中文</b> · <a href="docs/README.md">文档</a> · <a href="CHANGELOG.md">更新日志</a>
+    <a href="README.md">English</a> · <b>简体中文</b> · <a href="docs/zh/README.md">文档</a> · <a href="CHANGELOG.md">更新日志</a>
   </p>
+  <img src="docs/assets/demo/tui.gif" width="100%" alt="tdln tui：启动横幅、在 Chats 视图中排队下载三张壁纸、Transfers 实时进度、Network 吞吐量图、Accounts、History 与快捷键面板">
+  <p><sub>真实的 <code>tdln tui</code> 会话，录制时连接的是测试套件自带的离线 Telegram 模拟集群。</sub></p>
 </div>
 
-**tdl-next** 提供 **`tdln`** 命令行工具，用于在终端中下载、上传、转发、流式播放和导出 Telegram 媒体。项目受 [iyear/tdl](https://github.com/iyear/tdl) 启发并以 Rust 全新重写，使用独立数据目录（`~/.tdl-next`）与 `TDLN_*` 环境变量，可与旧版 `tdl` 零冲突并存。
+## 为什么是 tdl-next
 
-## 特性
+[iyear/tdl](https://github.com/iyear/tdl) 让 Telegram 下载可以写进脚本。tdl-next 保留了它的命令形态，用 Rust 重新实现了引擎：每个数据中心都有自己的媒体连接池；进度按分块写入 SQLite，进程被杀掉后能从断点继续；同一个引擎同时驱动可编排的 CLI 和全屏 TUI。它与 Go 版 `tdl` 并存安装，不共用任何路径或环境变量。
 
-- **多数据中心并行传输** — 每个数据中心建立多条专用媒体连接，并根据限流信号自适应调节并发度。
-- **崩溃安全的断点续传** — 基于 SQLite WAL 记录分块进度，中断或进程异常退出后无需重传已完成分块。
-- **CLI、JSON 与全屏 TUI** — 支持 `--json` / `--jsonl` 与固定退出码编排脚本、终端行内进度，或通过 `tdln tui` 打开全屏界面。
-- **本地鉴权流式播放** — `tdln dl --serve` 在 `127.0.0.1` 启动带令牌校验的 HTTP Range 服务，供 `mpv`、VLC 直接拖动播放。
-- **原生过滤与安全命名模板** — 按扩展名、MIME 前缀与文件大小过滤媒体，支持论坛 `--topic` 路由与安全占位符命名。
-- **加固凭据存储** — 会话密钥保存在系统钥匙串或 `Argon2id` + `ChaCha20-Poly1305` 加密保险库（`vault.enc`）中，绝不写入 SQLite。
+## 亮点
+
+- **多数据中心并行传输**：每个数据中心有专属的媒体通道，遇到 flood wait 自动降速，之后自行恢复。
+- **崩溃安全的续传**：分块进度记录在 SQLite WAL 中，下载中断后只补拉没写完的分块。
+- **一个引擎，两种界面**：终端里有行内进度和结果回执，脚本可用 `--json` / `--jsonl` 与固定退出码，另有六个视图的[全屏 TUI](docs/zh/tui.md)。
+- **边下边播**：`tdln dl --serve` 在 `127.0.0.1` 上提供带令牌校验、支持 Range 拖动的媒体服务，`mpv` 或 VLC 可直接打开。
+- **过滤与安全命名**：按扩展名、MIME 前缀和大小筛选，上传可投递到论坛话题，文件名[模板](docs/zh/filtering-and-templates.md)不会越出目标目录。
+- **密钥不进数据库**：会话密钥保存在系统钥匙串或 `Argon2id` + `ChaCha20-Poly1305` 加密保险库中，从不写入 SQLite。
 
 ## 安装
 
-**macOS 与 Linux**（自动根据 `tdln_checksums.txt` 校验 SHA-256，无需 root 权限）：
-
 ```sh
+# macOS 与 Linux（按发布校验和核对 SHA-256，无需 root）
 curl -fsSL https://raw.githubusercontent.com/beautifulrem/tdl-next/main/scripts/install.sh | sh
-```
 
-**Windows（PowerShell）**：
-
-```powershell
+# Windows（PowerShell）
 irm https://raw.githubusercontent.com/beautifulrem/tdl-next/main/scripts/install.ps1 | iex
-```
 
-**npm、pnpm 或 bun**（安装预编译 `tdln` 与 `tdl-next` 命令；也可直接运行 `npx tdl-next`）：
-
-```sh
+# npm、pnpm 或 bun（也可以直接运行：npx tdl-next）
 npm install -g tdl-next
 ```
 
-**Cargo**（需 Rust 1.96+；传入 `--no-default-features` 可构建不含 `tui`/`serve` 的精简无界面版本）：
+<details>
+<summary><b>Cargo</b></summary>
+
+需要 Rust 1.96 或更新版本。加上 `--no-default-features` 可构建不含 TUI 与 `--serve` 的精简无界面版本。
 
 ```sh
 cargo install --git https://github.com/beautifulrem/tdl-next.git tdl-cli --locked
 ```
 
-**Docker**：
+</details>
+
+<details>
+<summary><b>Docker</b></summary>
 
 ```sh
 docker run --rm -it \
@@ -60,59 +64,82 @@ docker run --rm -it \
   ghcr.io/beautifulrem/tdl-next:latest doctor
 ```
 
-预编译压缩包、构建来源证明校验、代理配置与 Shell 自动补全见 [docs/installation.md](docs/installation.md)。
+</details>
+
+预编译压缩包、来源证明校验、代理和 Shell 补全见[安装指南](docs/zh/installation.md)。
 
 ## 快速上手
 
+<img src="docs/assets/demo/cli.gif" width="100%" alt="tdln version 绘制横幅，tdln chat ls 列出五个会话，tdln dl 带实时进度下载三个文件并输出结果回执">
+
 ```sh
-# 1. 登录账号（导入本机 Telegram Desktop tdata、扫码登录或短信验证码登录）
+# 1. 登录：导入 Telegram Desktop、扫描二维码，或使用登录验证码
 tdln login -T desktop
 tdln login -T qr
 
-# 2. 从消息链接下载单个媒体或整组相册
+# 2. 下载一条消息或整个相册
 tdln dl -u https://t.me/telegram/458 -d ./downloads --group
 
-# 3. 导出聊天记录，并断点续传下载 500 MiB 以内的视频文件
+# 3. 导出聊天记录，再下载其中不超过 500 MiB 的视频，未完成的自动续传
 tdln chat export -c @telegram -T last -i 200 -o tdln-export.json
 tdln dl -f tdln-export.json -d ./downloads --mime video/ --max-size 524288000 --continue --skip-same
 
-# 4. 启动本地 HTTP Range 服务，边下边播无需等待完整下载
+# 4. 不必先下载，直接串流到本地播放器
 tdln dl -u https://t.me/telegram/459 --serve --port 8080
 
-# 5. 以相册形式上传目录、转发消息，或启动全屏终端界面
+# 5. 把照片按相册上传、转发一条消息，或打开 TUI
 tdln up -p ./photos -c me --photo --group
 tdln fwd --from https://t.me/telegram/458 --to me
 tdln tui
 ```
 
-附加 `-n <命名空间>` 可隔离多个账号，运行 `tdln doctor` 可自检网络与存储状态。全部子命令与参数见[快速上手](docs/quickstart.md)与 [CLI 参考](docs/cli.md)。
+用 `-n <namespace>` 隔离多个账号，用 `tdln doctor` 检查网络与存储。[快速上手](docs/zh/quickstart.md)逐步讲解每个环节，[CLI 参考](docs/zh/cli.md)列出全部命令和参数。
+
+## 全屏 TUI
+
+`tdln tui` 让你不离开终端就能盯传输、翻聊天里的媒体、切换账号。按 `1`–`6` 切换视图，按 `?` 查看全部快捷键。
+
+<table>
+  <tr>
+    <td width="50%"><img src="docs/assets/demo/chats.png" alt="Chats 视图：左侧是会话列表，右侧是所选会话的媒体"></td>
+    <td width="50%"><img src="docs/assets/demo/network.png" alt="Network 视图：上方是吞吐量图，下方是连接池信息"></td>
+  </tr>
+  <tr>
+    <td align="center"><sub><b>Chats</b>：选中文件，按 <code>d</code> 下载</sub></td>
+    <td align="center"><sub><b>Network</b>：吞吐量、连接通道、代理与存储状态</sub></td>
+  </tr>
+</table>
+
+界面跟随终端的深色或浅色主题，在真彩色终端上使用从蓝到橙的品牌渐变，设置 `NO_COLOR` 时退回纯文本样式。详见 [TUI 文档](docs/zh/tui.md)。
 
 ## 性能
 
-Apple M4 本地回环基准测试（全部通过逐字节 SHA-256 校验，测试方法见 [docs/benchmarks.md](docs/benchmarks.md)）：
+在 Apple M4 上的本地回环基准测试，所有结果都逐字节核对 SHA-256。测试方法与原始数据见 [docs/benchmarks.md](docs/benchmarks.md)（英文）。
 
-| 场景 | `tdln`（Rust） | 旧版 Go `tdl` | `tdln` 峰值内存 |
+| 场景 | `tdln`（Rust） | Go `tdl` | 峰值内存（`tdln`） |
 |---|---:|---:|---:|
 | 50 × 64 KiB 小文件批量下载 | 309.5 ms | 5,057.7 ms | 13.9 MiB |
-| 100 MiB 多连接并行下载 | 89.0 ms | 247.1 ms | 120.0 MiB |
-| 200 次状态与进度持久化写入 | 26.2 ms | 1,636.1 ms | 10.4 MiB |
-| 4 GiB 流式下载（8,192 个分块） | 3,056.2 ms (1.34 GiB/s) | — | 23.5 MiB |
-| CLI `--help` 冷启动（`hyperfine`） | 4.6–12.0 ms | 19.7–34.6 ms | 8.9 MiB |
+| 100 MiB 多连接下载 | 89.0 ms | 247.1 ms | 120.0 MiB |
+| 200 次状态与进度写入 | 26.2 ms | 1,636.1 ms | 10.4 MiB |
+| 4 GiB 流式下载（8,192 个分块） | 3,056.2 ms（1.34 GiB/s） | — | 23.5 MiB |
+| 冷启动 `--help`（`hyperfine`） | 4.6–12.0 ms | 19.7–34.6 ms | 8.9 MiB |
 
 ## 从 Go 版 `tdl` 迁移
 
-`tdln` 可与旧版 `tdl` 同时安装，不会读写 `~/.tdl`、`TDL_*` 环境变量或 `_tdl` 补全脚本。请使用 `tdln login -T desktop|qr|code` 接入账号，并通过 `tdln backup` / `tdln recover`（`.backup.tdln` / `.backup.tdln.enc`）备份与恢复状态。命令行参数对照与安全策略变更见 [docs/migration.md](docs/migration.md)；原 Go 实现归档于 [`Go`](https://github.com/beautifulrem/tdl-next/tree/Go) 分支。
+`tdln` 不会碰 `~/.tdl`、`TDL_*` 环境变量和 `_tdl` 补全；它自己的数据放在 `~/.tdl-next`，变量统一用 `TDLN_*` 前缀。用 `tdln login -T desktop|qr|code` 导入账号，用 `tdln backup` / `tdln recover` 在机器之间迁移。参数对照和有意为之的安全差异见[迁移指南](docs/zh/migration.md)。原 Go 源码存档在 [`Go`](https://github.com/beautifulrem/tdl-next/tree/Go) 分支。
 
 ## 文档
 
-- **入门指南：** [安装说明](docs/installation.md) · [快速上手](docs/quickstart.md) · [从 Go 版 `tdl` 迁移](docs/migration.md)
-- **使用参考：** [CLI 参考](docs/cli.md) · [全屏 TUI 指南](docs/tui.md) · [过滤与命名模板](docs/filtering-and-templates.md)
-- **工程设计：** [系统架构](docs/architecture.md) · [ADR 0001](docs/adr/0001-protocol-backend.md) · [安全设计](docs/security.md) · [基准测试](docs/benchmarks.md) · [测试指南](docs/testing.md) · [发布流程](docs/releasing.md)
+| | |
+|---|---|
+| **入门** | [安装](docs/zh/installation.md) · [快速上手](docs/zh/quickstart.md) · [从 Go 版 `tdl` 迁移](docs/zh/migration.md) |
+| **参考** | [CLI](docs/zh/cli.md) · [全屏 TUI](docs/zh/tui.md) · [过滤与模板](docs/zh/filtering-and-templates.md) · [安全设计](docs/zh/security.md) |
+| **工程（英文）** | [架构](docs/architecture.md) · [ADR 0001](docs/adr/0001-protocol-backend.md) · [基准测试](docs/benchmarks.md) · [测试](docs/testing.md) · [发布流程](docs/releasing.md) |
 
-## 参与贡献与安全
+## 参与贡献
 
-提交 Pull Request 前请阅读 [CONTRIBUTING.md](CONTRIBUTING.md)。如发现安全漏洞，请遵循 [SECURITY.md](SECURITY.md) 私下报告。
+提交 Pull Request 前请先阅读 [CONTRIBUTING.md](CONTRIBUTING.md)。安全漏洞请按 [SECURITY.md](SECURITY.md) 私下报告。
 
-## 致谢与许可证
+## 致谢
 
-受 [iyear/tdl](https://github.com/iyear/tdl) 启发，基于 [grammers](https://codeberg.org/Lonami/grammers) 与 [ratatui](https://github.com/ratatui/ratatui) 构建（第三方声明见 [NOTICE](NOTICE)）。遵循 [AGPL-3.0-only](LICENSE) 许可证开源。
+tdl-next 源自 [iyear/tdl](https://github.com/iyear/tdl) 的思路，基于 [grammers](https://codeberg.org/Lonami/grammers) 与 [ratatui](https://github.com/ratatui/ratatui) 构建，详见 [NOTICE](NOTICE)。以 [AGPL-3.0-only](LICENSE) 许可证发布。
