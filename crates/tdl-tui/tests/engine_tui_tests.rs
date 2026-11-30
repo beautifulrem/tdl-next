@@ -332,11 +332,72 @@ async fn wait_for_running_task(
     }
 }
 
+async fn wait_for_state(
+    storage: &StorageHandle,
+    worker: &mut tdl_tui::WorkerHandle,
+    app: &mut TuiApp,
+    id: tdl_core::TransferId,
+    want: TransferState,
+) {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(8);
+    loop {
+        while let Ok(Some(upd)) =
+            tokio::time::timeout(Duration::from_millis(100), worker.update_rx.recv()).await
+        {
+            app.apply_worker_update(upd);
+        }
+        let task = storage.get_task(id).await.expect("get").expect("row");
+        if task.state == want {
+            return;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "task stuck in {:?}, wanted {want:?}",
+            task.state
+        );
+    }
+}
+
+#[tokio::test]
+async fn canceling_a_running_download_discards_its_part_file() {
+    let cluster = MockTelegramCluster::start().await;
+    let payload = MockTelegramCluster::deterministic_bytes(4 * 1024 * 1024, 0xCF);
+    let (tmp, _engine, storage, mut worker, mut app, cancel) = setup_stalled_download_worker(
+        &cluster,
+        9004,
+        &payload,
+        "doomed.bin",
+        Some(Duration::from_millis(300)),
+    )
+    .await;
+    let task_id = wait_for_running_task(&storage, &mut worker, &mut app).await;
+    let part = tmp.path().join("downloads").join("doomed.bin.part");
+    assert!(part.exists(), "running download has no .part");
+
+    worker
+        .cmd_tx
+        .send(UiCommand::CancelTask(task_id))
+        .await
+        .expect("send cancel");
+    wait_for_state(
+        &storage,
+        &mut worker,
+        &mut app,
+        task_id,
+        TransferState::Canceled,
+    )
+    .await;
+    assert!(!part.exists(), "canceled download left {}", part.display());
+
+    cancel.cancel();
+    let _ = worker.join_handle.await;
+}
+
 #[tokio::test]
 async fn pausing_a_running_download_reports_paused_not_failed() {
     let cluster = MockTelegramCluster::start().await;
     let payload = MockTelegramCluster::deterministic_bytes(4 * 1024 * 1024, 0xCE);
-    let (_tmp, _engine, storage, mut worker, mut app, cancel) = setup_stalled_download_worker(
+    let (tmp, _engine, storage, mut worker, mut app, cancel) = setup_stalled_download_worker(
         &cluster,
         9003,
         &payload,
@@ -351,19 +412,14 @@ async fn pausing_a_running_download_reports_paused_not_failed() {
         .send(UiCommand::PauseTask(task_id))
         .await
         .expect("send pause");
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(8);
-    loop {
-        while let Ok(Some(upd)) =
-            tokio::time::timeout(Duration::from_millis(100), worker.update_rx.recv()).await
-        {
-            app.apply_worker_update(upd);
-        }
-        let task = storage.get_task(task_id).await.expect("get").expect("row");
-        if task.state == TransferState::Paused {
-            break;
-        }
-        assert!(tokio::time::Instant::now() < deadline, "task never paused");
-    }
+    wait_for_state(
+        &storage,
+        &mut worker,
+        &mut app,
+        task_id,
+        TransferState::Paused,
+    )
+    .await;
     // Let the stopped download report back before checking the final banner.
     while let Ok(Some(upd)) =
         tokio::time::timeout(Duration::from_millis(500), worker.update_rx.recv()).await
@@ -375,6 +431,24 @@ async fn pausing_a_running_download_reports_paused_not_failed() {
         !banner.is_error && banner.message.starts_with("Paused"),
         "pause must not be reported as a failure: {banner:?}"
     );
+    let part = tmp.path().join("downloads").join("slow.bin.part");
+    assert!(part.exists(), "pause must keep the .part for resume");
+
+    // Canceling the paused task discards its staging file.
+    worker
+        .cmd_tx
+        .send(UiCommand::CancelTask(task_id))
+        .await
+        .expect("send cancel");
+    wait_for_state(
+        &storage,
+        &mut worker,
+        &mut app,
+        task_id,
+        TransferState::Canceled,
+    )
+    .await;
+    assert!(!part.exists(), "canceled download left {}", part.display());
 
     cancel.cancel();
     let _ = worker.join_handle.await;

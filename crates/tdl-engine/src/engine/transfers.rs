@@ -2,7 +2,7 @@ use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use tdl_core::{TransferId, TransferState};
+use tdl_core::{TransferId, TransferKind, TransferState, TransferTask};
 
 use super::{EngineHandle, EngineInner, TaskControl};
 use crate::cancel::CancelToken;
@@ -149,6 +149,7 @@ impl EngineHandle {
             && let Ok(Some(t)) = self.inner.storage.get_task(task_id).await
             && !t.state.is_terminal()
         {
+            discard_staging(&t);
             let now_ms = now_unix_ms();
             let _ = self
                 .inner
@@ -169,5 +170,16 @@ impl EngineHandle {
                 at_ms: now_ms,
             });
         }
+    }
+}
+
+/// Deletes a canceled download's `.part`: a terminal task can never resume it, and startup
+/// reconciliation skips terminal tasks, so the (possibly preallocated) file would stay forever.
+pub(super) fn discard_staging(task: &TransferTask) {
+    if task.kind == TransferKind::Download
+        && let Some(part) = task.staging_path.as_deref()
+        && std::fs::symlink_metadata(part).is_ok_and(|m| m.is_file())
+    {
+        let _ = std::fs::remove_file(part);
     }
 }

@@ -56,7 +56,7 @@ Pressing `Enter` on a namespace rebinds the background transfer engine to that a
 | `j` / `Down`, `k` / `Up` | Move selection (mouse wheel also scrolls). |
 | `g` / `Home`, `G` / `End` | Jump to top / bottom row. |
 | `/` | Incremental filter on the active list (`Enter` keeps filter, `Esc` clears; switching views clears it). |
-| `p` / `r` / `x` | Pause / resume / cancel the selected task in Transfers or Queue. |
+| `p` / `r` / `x` | Pause / resume / cancel the selected task in Transfers or Queue. Canceling a download deletes its `.part` file. |
 | `R` | Force immediate refresh (views also auto-refresh ~1 Hz without blocking input). |
 | `t` | Cycle color mode (`truecolor` -> `ansi256` -> `ansi16` -> `mono`). |
 | `?` | Toggle keybinding help overlay. |
