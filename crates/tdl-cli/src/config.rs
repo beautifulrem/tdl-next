@@ -386,6 +386,9 @@ pub async fn bootstrap_engine_with_reconcile(
     if run_reconcile {
         let _ = engine.reconcile_on_startup().await;
     }
+    if mode == BootstrapMode::RequireAuth {
+        let _ = engine.backfill_profile().await;
+    }
 
     Ok(BootstrappedEngine {
         engine,

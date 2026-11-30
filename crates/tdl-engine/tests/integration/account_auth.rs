@@ -10,6 +10,7 @@ use tdl_engine::{
     TdataAccountSelector, TdataImportOptions, format_accounts_json, format_accounts_jsonl,
     format_accounts_table,
 };
+use tdl_protocol::MtprotoBackend;
 use tdl_storage::NamespaceRecord;
 use tdl_testkit::MockTelegramCluster;
 use tempfile::tempdir;
@@ -377,6 +378,38 @@ async fn auth_tdata_passcode_multi_account_symlink_rejection_and_logout() {
     assert_eq!(ns_rec.username, None);
     assert_eq!(ns_rec.first_name, None);
     assert!(!ns_rec.is_bot);
+
+    // Profile backfill only trusts a signed-in user that matches the stored record.
+    engine
+        .backfill_profile()
+        .await
+        .expect("backfill mismatched user");
+    let get_ns = || async {
+        engine
+            .storage()
+            .get_namespace(&Namespace::default())
+            .await
+            .expect("get_namespace")
+            .expect("exists")
+    };
+    assert_eq!(get_ns().await.first_name, None);
+    let me = backend
+        .get_self_user()
+        .await
+        .expect("self")
+        .expect("self user");
+    let mut rec = get_ns().await;
+    rec.user_id = Some(me.id);
+    engine
+        .storage()
+        .upsert_namespace_profile(rec)
+        .await
+        .expect("rebind user");
+    engine.backfill_profile().await.expect("backfill");
+    let filled = get_ns().await;
+    assert_eq!(filled.first_name, me.first_name);
+    assert_eq!(filled.username, me.username);
+    assert!(filled.first_name.is_some() || filled.username.is_some());
 
     let (snap, creds) = engine
         .storage()

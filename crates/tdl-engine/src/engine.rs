@@ -653,6 +653,11 @@ impl EngineHandle {
         crate::services::account::list_accounts(self).await
     }
 
+    /// Records the active account's username and name if they are missing (best effort).
+    pub async fn backfill_profile(&self) -> Result<(), EngineError> {
+        crate::services::account::backfill_profile(self).await
+    }
+
     /// Logs out a namespace (calling bounded `auth.logOut` when targeting the active namespace)
     /// and purges its local SQLite and `SecretStore` records.
     pub async fn logout(
