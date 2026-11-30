@@ -4,6 +4,8 @@ use std::path::Path;
 
 use tdl_core::{TransferKind, TransferState};
 
+use tdl_core::TransferId;
+
 use crate::error::StorageError;
 use crate::handle::StorageHandle;
 use crate::models::{ReconcileReport, compute_part_header_crc32};
@@ -107,16 +109,7 @@ pub(crate) async fn reconcile_storage(
                 }
                 FsInspection::ResetBitmap => {
                     if task.state.is_active() {
-                        storage
-                            .update_task_state(
-                                task.id,
-                                TransferState::Paused,
-                                Some("interrupted by unexpected shutdown".to_string()),
-                                None,
-                                now_ms,
-                            )
-                            .await?;
-                        report.paused_interrupted.push(task.id);
+                        pause_interrupted(storage, &mut report, task.id, now_ms).await?;
                     }
                     storage
                         .reset_bitmap(task.id, task.bitmap.total_size(), now_ms)
@@ -126,16 +119,7 @@ pub(crate) async fn reconcile_storage(
                 }
                 FsInspection::KeepBitmap => {
                     if task.state.is_active() {
-                        storage
-                            .update_task_state(
-                                task.id,
-                                TransferState::Paused,
-                                Some("interrupted by unexpected shutdown".to_string()),
-                                None,
-                                now_ms,
-                            )
-                            .await?;
-                        report.paused_interrupted.push(task.id);
+                        pause_interrupted(storage, &mut report, task.id, now_ms).await?;
                     }
                     report.preserved_for_resume.push(task.id);
                     continue;
@@ -145,21 +129,32 @@ pub(crate) async fn reconcile_storage(
         }
 
         if task.state.is_active() {
-            storage
-                .update_task_state(
-                    task.id,
-                    TransferState::Paused,
-                    Some("interrupted by unexpected shutdown".to_string()),
-                    None,
-                    now_ms,
-                )
-                .await?;
-            report.paused_interrupted.push(task.id);
+            pause_interrupted(storage, &mut report, task.id, now_ms).await?;
         }
     }
 
     storage.flush().await?;
     Ok(report)
+}
+
+/// Pauses a still-active task as interrupted by the unexpected shutdown and records it.
+async fn pause_interrupted(
+    storage: &StorageHandle,
+    report: &mut ReconcileReport,
+    task_id: TransferId,
+    now_ms: i64,
+) -> Result<(), StorageError> {
+    storage
+        .update_task_state(
+            task_id,
+            TransferState::Paused,
+            Some("interrupted by unexpected shutdown".to_string()),
+            None,
+            now_ms,
+        )
+        .await?;
+    report.paused_interrupted.push(task_id);
+    Ok(())
 }
 
 fn inspect_download_paths(

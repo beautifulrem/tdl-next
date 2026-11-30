@@ -139,17 +139,7 @@ impl SecretStore {
                     Err(StorageError::SecretNotFound(_)) => None,
                     Err(e) => return Err(e),
                 };
-                let json = Zeroizing::new(
-                    serde_json::to_vec(&dto)
-                        .map_err(|e| StorageError::VaultCorrupted(e.to_string()))?,
-                );
-                let user = self.keyring_user("account", creds.namespace.as_str());
-                let entry = keyring::Entry::new(KEYRING_SERVICE, &user)
-                    .map_err(|e| StorageError::SecretStoreUnavailable(e.to_string()))?;
-                entry
-                    .set_secret(&json)
-                    .map_err(|e| StorageError::SecretStoreUnavailable(e.to_string()))?;
-                self.keyring_index_add(creds.namespace.as_str())?;
+                self.keyring_store_account(&creds.namespace, &dto)?;
                 Ok(prev)
             }
             SecretBackendKind::EncryptedFile => {
@@ -182,22 +172,31 @@ impl SecretStore {
         }
     }
 
+    /// Writes one account secret to the OS keyring and records it in the keyring index.
+    fn keyring_store_account(
+        &self,
+        namespace: &Namespace,
+        dto: &AccountCredentialsDto,
+    ) -> Result<(), StorageError> {
+        let json = Zeroizing::new(
+            serde_json::to_vec(dto).map_err(|e| StorageError::VaultCorrupted(e.to_string()))?,
+        );
+        let user = self.keyring_user("account", namespace.as_str());
+        let entry = keyring::Entry::new(KEYRING_SERVICE, &user)
+            .map_err(|e| StorageError::SecretStoreUnavailable(e.to_string()))?;
+        entry
+            .set_secret(&json)
+            .map_err(|e| StorageError::SecretStoreUnavailable(e.to_string()))?;
+        self.keyring_index_add(namespace.as_str())?;
+        Ok(())
+    }
+
     fn store_account_locked(&self, creds: &AccountCredentials) -> Result<(), StorageError> {
         let dto = AccountCredentialsDto::from_domain(creds);
         match self.status.active_backend {
             SecretBackendKind::OsKeyring => {
                 let _flock = self.lock_file_exclusive()?;
-                let json = Zeroizing::new(
-                    serde_json::to_vec(&dto)
-                        .map_err(|e| StorageError::VaultCorrupted(e.to_string()))?,
-                );
-                let user = self.keyring_user("account", creds.namespace.as_str());
-                let entry = keyring::Entry::new(KEYRING_SERVICE, &user)
-                    .map_err(|e| StorageError::SecretStoreUnavailable(e.to_string()))?;
-                entry
-                    .set_secret(&json)
-                    .map_err(|e| StorageError::SecretStoreUnavailable(e.to_string()))?;
-                self.keyring_index_add(creds.namespace.as_str())?;
+                self.keyring_store_account(&creds.namespace, &dto)?;
                 Ok(())
             }
             SecretBackendKind::EncryptedFile => {

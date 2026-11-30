@@ -77,6 +77,23 @@ pub(crate) struct PreparedNamespaceImport {
     pub(crate) updates_state: Option<SnapshotUpdatesState>,
 }
 
+/// Upsert of a task's chunk bitmap, preserving any part-header CRC already stored.
+pub(super) const CHUNK_BITMAP_UPSERT_SQL: &str =
+    "INSERT INTO chunk_bitmaps (task_id, total_size, completed_bytes, compact_ranges, part_header_crc32, updated_at_ms)
+     VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+     ON CONFLICT(task_id) DO UPDATE SET
+         total_size = excluded.total_size,
+         completed_bytes = excluded.completed_bytes,
+         compact_ranges = excluded.compact_ranges,
+         part_header_crc32 = COALESCE(excluded.part_header_crc32, chunk_bitmaps.part_header_crc32),
+         updated_at_ms = excluded.updated_at_ms;";
+
+/// Append-only transfer-history row written when a task reaches a terminal state.
+pub(super) const TRANSFER_HISTORY_INSERT_SQL: &str = "INSERT INTO transfer_history (
+         task_id, namespace, kind, final_state, destination, total_bytes,
+         duration_ms, completed_at_ms, error_summary
+     ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9);";
+
 pub(crate) enum WriteCommand {
     EnsureNamespace {
         namespace: Namespace,

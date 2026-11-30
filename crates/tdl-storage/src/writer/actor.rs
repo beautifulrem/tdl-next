@@ -312,15 +312,7 @@ fn flush_pending_bitmaps(
         }
     }
 
-    let upsert_sql =
-        "INSERT INTO chunk_bitmaps (task_id, total_size, completed_bytes, compact_ranges, part_header_crc32, updated_at_ms)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6)
-         ON CONFLICT(task_id) DO UPDATE SET
-           total_size = excluded.total_size,
-           completed_bytes = excluded.completed_bytes,
-           compact_ranges = excluded.compact_ranges,
-           part_header_crc32 = COALESCE(excluded.part_header_crc32, chunk_bitmaps.part_header_crc32),
-           updated_at_ms = excluded.updated_at_ms;";
+    let upsert_sql = super::CHUNK_BITMAP_UPSERT_SQL;
 
     if existing_entries.len() == 1 {
         let (task_id, entry) = existing_entries[0];

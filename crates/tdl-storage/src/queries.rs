@@ -42,6 +42,14 @@ pub(crate) fn query_all_namespaces(
     Ok(out)
 }
 
+/// Canonical task-row SELECT prefix: all task columns plus the chunk-bitmap ranges,
+/// shared by every task query so the column list can never drift between them.
+macro_rules! task_select {
+    () => {
+        "SELECT t.id, t.namespace, t.kind, t.state, t.total_size, t.media_json, t.source_link_json, t.destination, t.staging_path, t.created_at_ms, t.updated_at_ms, t.rate_limit_until_ms, t.attempt, t.last_error, b.compact_ranges FROM tasks t LEFT JOIN chunk_bitmaps b ON b.task_id = t.id"
+    };
+}
+
 pub(crate) fn query_tasks_by_ids(
     conn: &Connection,
     id_strings: &[String],
@@ -51,15 +59,7 @@ pub(crate) fn query_tasks_by_ids(
         let placeholders = std::iter::repeat_n("?", chunk.len())
             .collect::<Vec<_>>()
             .join(",");
-        let sql = format!(
-            "SELECT t.id, t.namespace, t.kind, t.state, t.total_size, t.media_json,
-                    t.source_link_json, t.destination, t.staging_path, t.created_at_ms,
-                    t.updated_at_ms, t.rate_limit_until_ms, t.attempt, t.last_error,
-                    b.compact_ranges
-             FROM tasks t
-             LEFT JOIN chunk_bitmaps b ON b.task_id = t.id
-             WHERE t.id IN ({placeholders});"
-        );
+        let sql = format!("{} WHERE t.id IN ({placeholders});", task_select!());
         let mut stmt = conn.prepare(&sql)?;
         let params_refs: Vec<&dyn rusqlite::ToSql> =
             chunk.iter().map(|s| s as &dyn rusqlite::ToSql).collect();
@@ -78,39 +78,19 @@ pub(crate) fn query_list_tasks(
     ns_q: Option<&str>,
     st_q: Option<&str>,
 ) -> Result<Vec<TransferTask>, StorageError> {
-    const SQL_ALL: &str = "SELECT t.id, t.namespace, t.kind, t.state, t.total_size, t.media_json,
-                t.source_link_json, t.destination, t.staging_path, t.created_at_ms,
-                t.updated_at_ms, t.rate_limit_until_ms, t.attempt, t.last_error,
-                b.compact_ranges
-         FROM tasks t
-         LEFT JOIN chunk_bitmaps b ON b.task_id = t.id
-         ORDER BY t.created_at_ms ASC, t.id ASC;";
-    const SQL_BY_NS: &str = "SELECT t.id, t.namespace, t.kind, t.state, t.total_size, t.media_json,
-                t.source_link_json, t.destination, t.staging_path, t.created_at_ms,
-                t.updated_at_ms, t.rate_limit_until_ms, t.attempt, t.last_error,
-                b.compact_ranges
-         FROM tasks t
-         LEFT JOIN chunk_bitmaps b ON b.task_id = t.id
-         WHERE t.namespace = ?1
-         ORDER BY t.created_at_ms ASC, t.id ASC;";
-    const SQL_BY_STATE: &str =
-        "SELECT t.id, t.namespace, t.kind, t.state, t.total_size, t.media_json,
-                t.source_link_json, t.destination, t.staging_path, t.created_at_ms,
-                t.updated_at_ms, t.rate_limit_until_ms, t.attempt, t.last_error,
-                b.compact_ranges
-         FROM tasks t
-         LEFT JOIN chunk_bitmaps b ON b.task_id = t.id
-         WHERE t.state = ?1
-         ORDER BY t.created_at_ms ASC, t.id ASC;";
-    const SQL_BY_NS_STATE: &str =
-        "SELECT t.id, t.namespace, t.kind, t.state, t.total_size, t.media_json,
-                t.source_link_json, t.destination, t.staging_path, t.created_at_ms,
-                t.updated_at_ms, t.rate_limit_until_ms, t.attempt, t.last_error,
-                b.compact_ranges
-         FROM tasks t
-         LEFT JOIN chunk_bitmaps b ON b.task_id = t.id
-         WHERE t.namespace = ?1 AND t.state = ?2
-         ORDER BY t.created_at_ms ASC, t.id ASC;";
+    const SQL_ALL: &str = concat!(task_select!(), " ORDER BY t.created_at_ms ASC, t.id ASC;");
+    const SQL_BY_NS: &str = concat!(
+        task_select!(),
+        " WHERE t.namespace = ?1 ORDER BY t.created_at_ms ASC, t.id ASC;"
+    );
+    const SQL_BY_STATE: &str = concat!(
+        task_select!(),
+        " WHERE t.state = ?1 ORDER BY t.created_at_ms ASC, t.id ASC;"
+    );
+    const SQL_BY_NS_STATE: &str = concat!(
+        task_select!(),
+        " WHERE t.namespace = ?1 AND t.state = ?2 ORDER BY t.created_at_ms ASC, t.id ASC;"
+    );
 
     let sql = match (ns_q, st_q) {
         (None, None) => SQL_ALL,
@@ -372,15 +352,7 @@ pub(crate) fn load_task_row(
     task_id: TransferId,
 ) -> Result<Option<TransferTask>, StorageError> {
     let row: Option<TaskRawRow> = {
-        let mut stmt = conn.prepare_cached(
-            "SELECT t.id, t.namespace, t.kind, t.state, t.total_size, t.media_json, t.source_link_json,
-                    t.destination, t.staging_path, t.created_at_ms, t.updated_at_ms,
-                    t.rate_limit_until_ms, t.attempt, t.last_error,
-                    b.compact_ranges
-             FROM tasks t
-             LEFT JOIN chunk_bitmaps b ON b.task_id = t.id
-             WHERE t.id = ?1;",
-        )?;
+        let mut stmt = conn.prepare_cached(concat!(task_select!(), " WHERE t.id = ?1;"))?;
         stmt.query_row(params![task_id.to_string()], row_to_raw_task)
             .optional()?
     };

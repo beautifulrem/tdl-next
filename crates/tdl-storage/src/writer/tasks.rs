@@ -115,16 +115,7 @@ pub(super) fn upsert_task_tx(
     }
 
     {
-        let mut stmt = tx.prepare_cached(
-            "INSERT INTO chunk_bitmaps (task_id, total_size, completed_bytes, compact_ranges, part_header_crc32, updated_at_ms)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6)
-             ON CONFLICT(task_id) DO UPDATE SET
-                 total_size = excluded.total_size,
-                 completed_bytes = excluded.completed_bytes,
-                 compact_ranges = excluded.compact_ranges,
-                 part_header_crc32 = COALESCE(excluded.part_header_crc32, chunk_bitmaps.part_header_crc32),
-                 updated_at_ms = excluded.updated_at_ms;",
-        )?;
+        let mut stmt = tx.prepare_cached(super::CHUNK_BITMAP_UPSERT_SQL)?;
         stmt.execute(params![
             task.id.to_string(),
             total_size_i64,
@@ -195,12 +186,7 @@ pub(super) fn update_task_state_tx(
             .destination
             .as_ref()
             .map(|p| p.to_string_lossy().into_owned());
-        let mut stmt = tx.prepare_cached(
-            "INSERT INTO transfer_history (
-                 task_id, namespace, kind, final_state, destination, total_bytes,
-                 duration_ms, completed_at_ms, error_summary
-             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9);",
-        )?;
+        let mut stmt = tx.prepare_cached(super::TRANSFER_HISTORY_INSERT_SQL)?;
         stmt.execute(params![
             task.id.to_string(),
             task.namespace.as_str(),
@@ -289,12 +275,7 @@ pub(super) fn record_history_tx(
         entry.completed_at_ms,
     )?;
     {
-        let mut stmt = tx.prepare_cached(
-            "INSERT INTO transfer_history (
-                 task_id, namespace, kind, final_state, destination, total_bytes,
-                 duration_ms, completed_at_ms, error_summary
-             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9);",
-        )?;
+        let mut stmt = tx.prepare_cached(super::TRANSFER_HISTORY_INSERT_SQL)?;
         stmt.execute(params![
             entry.task_id.to_string(),
             entry.namespace.as_str(),

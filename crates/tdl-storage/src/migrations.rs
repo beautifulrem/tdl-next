@@ -48,6 +48,22 @@ pub fn open_writer_connection(db_path: &Path, now_ms: i64) -> Result<Connection,
         | OpenFlags::SQLITE_OPEN_CREATE
         | OpenFlags::SQLITE_OPEN_NO_MUTEX;
 
+    open_with_busy_retry(db_path, flags, |conn| {
+        configure_writer_pragmas(conn)?;
+        verify_quick_check(conn)?;
+        run_migrations(conn, now_ms)?;
+        enforce_db_sidecar_permissions(db_path)?;
+        Ok(())
+    })
+}
+
+/// Opens a connection with `flags`, retrying both the open and `init` while SQLite
+/// reports busy/locked (WAL checkpoint or schema contention) with jittered backoff.
+fn open_with_busy_retry(
+    db_path: &Path,
+    flags: OpenFlags,
+    init: impl Fn(&mut Connection) -> Result<(), StorageError>,
+) -> Result<Connection, StorageError> {
     const MAX_ATTEMPTS: u32 = 40;
     let mut attempt = 0u32;
     loop {
@@ -61,15 +77,7 @@ pub fn open_writer_connection(db_path: &Path, now_ms: i64) -> Result<Connection,
             Err(e) => return Err(e.into()),
         };
 
-        let init_res = (|| -> Result<(), StorageError> {
-            configure_writer_pragmas(&conn)?;
-            verify_quick_check(&conn)?;
-            run_migrations(&mut conn, now_ms)?;
-            enforce_db_sidecar_permissions(db_path)?;
-            Ok(())
-        })();
-
-        match init_res {
+        match init(&mut conn) {
             Ok(()) => return Ok(conn),
             Err(e) if is_storage_busy(&e) && attempt < MAX_ATTEMPTS => {
                 drop(conn);
@@ -86,28 +94,7 @@ pub fn open_reader_connection(db_path: &Path) -> Result<Connection, StorageError
     reject_db_symlinks(db_path)?;
     let flags = OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX;
 
-    const MAX_ATTEMPTS: u32 = 40;
-    let mut attempt = 0u32;
-    loop {
-        let conn = match Connection::open_with_flags(db_path, flags) {
-            Ok(c) => c,
-            Err(e) if is_rusqlite_busy(&e) && attempt < MAX_ATTEMPTS => {
-                attempt += 1;
-                std::thread::sleep(busy_backoff(attempt));
-                continue;
-            }
-            Err(e) => return Err(e.into()),
-        };
-        match configure_reader_pragmas(&conn) {
-            Ok(()) => return Ok(conn),
-            Err(e) if is_storage_busy(&e) && attempt < MAX_ATTEMPTS => {
-                drop(conn);
-                attempt += 1;
-                std::thread::sleep(busy_backoff(attempt));
-            }
-            Err(e) => return Err(e),
-        }
-    }
+    open_with_busy_retry(db_path, flags, |conn| configure_reader_pragmas(conn))
 }
 
 /// Applies required WAL, foreign-key, synchronous, and busy-timeout PRAGMAs to a writer connection.
@@ -155,33 +142,25 @@ pub fn verify_integrity(conn: &Connection) -> Result<String, StorageError> {
     run_pragma_check(conn, "PRAGMA integrity_check;")
 }
 
+/// Busy/locked errors stay retryable `Sqlite`; anything else during an integrity
+/// check means the database is corrupted.
+fn pragma_check_err(e: rusqlite::Error) -> StorageError {
+    if is_rusqlite_busy(&e) {
+        StorageError::Sqlite(e.to_string())
+    } else {
+        StorageError::DatabaseCorrupted(e.to_string())
+    }
+}
+
 fn run_pragma_check(conn: &Connection, sql: &str) -> Result<String, StorageError> {
-    let mut stmt = conn.prepare(sql).map_err(|e| {
-        if is_rusqlite_busy(&e) {
-            StorageError::Sqlite(e.to_string())
-        } else {
-            StorageError::DatabaseCorrupted(e.to_string())
-        }
-    })?;
+    let mut stmt = conn.prepare(sql).map_err(pragma_check_err)?;
     let rows = stmt
         .query_map([], |row| row.get::<_, String>(0))
-        .map_err(|e| {
-            if is_rusqlite_busy(&e) {
-                StorageError::Sqlite(e.to_string())
-            } else {
-                StorageError::DatabaseCorrupted(e.to_string())
-            }
-        })?;
+        .map_err(pragma_check_err)?;
 
     let mut messages = Vec::new();
     for item in rows {
-        let val = item.map_err(|e| {
-            if is_rusqlite_busy(&e) {
-                StorageError::Sqlite(e.to_string())
-            } else {
-                StorageError::DatabaseCorrupted(e.to_string())
-            }
-        })?;
+        let val = item.map_err(pragma_check_err)?;
         messages.push(val);
     }
 
