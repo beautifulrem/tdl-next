@@ -101,7 +101,7 @@ pub(crate) struct CdnClient {
     reconnect_timeout: Option<Duration>,
     cdn_keys: RwLock<HashMap<i32, Vec<Arc<RsaPublicKeyEntry>>>>,
     cdn_auth_keys: RwLock<HashMap<i32, [u8; 256]>>,
-    cdn_init_locks: Mutex<HashMap<i32, Arc<Mutex<()>>>>,
+    cdn_init_locks: crate::dc_locks::DcLocks,
     cdn_senders: Mutex<HashMap<CdnSenderPoolKey, Vec<CdnSender>>>,
     cdn_hash_cache: std::sync::Mutex<CdnHashCache>,
 }
@@ -126,7 +126,7 @@ impl CdnClient {
             reconnect_timeout,
             cdn_keys: RwLock::new(HashMap::new()),
             cdn_auth_keys: RwLock::new(HashMap::new()),
-            cdn_init_locks: Mutex::new(HashMap::new()),
+            cdn_init_locks: crate::dc_locks::DcLocks::new(),
             cdn_senders: Mutex::new(HashMap::new()),
             cdn_hash_cache: std::sync::Mutex::new(CdnHashCache::default()),
         }
@@ -183,15 +183,6 @@ impl CdnClient {
         })
     }
 
-    async fn dc_lock(&self, cdn_dc_id: i32) -> Arc<Mutex<()>> {
-        let mut locks = self.cdn_init_locks.lock().await;
-        Arc::clone(
-            locks
-                .entry(cdn_dc_id)
-                .or_insert_with(|| Arc::new(Mutex::new(()))),
-        )
-    }
-
     async fn get_or_generate_auth_key(
         &self,
         main_handle: &SenderPoolHandle,
@@ -207,8 +198,7 @@ impl CdnClient {
             }
         }
 
-        let dc_lock = self.dc_lock(cdn_dc_id).await;
-        let _guard = dc_lock.lock().await;
+        let _guard = self.cdn_init_locks.lock(cdn_dc_id).await;
         {
             let guard = self.cdn_auth_keys.read().await;
             if let Some(&key) = guard.get(&cdn_dc_id) {

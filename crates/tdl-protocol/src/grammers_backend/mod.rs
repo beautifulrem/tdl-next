@@ -1,10 +1,9 @@
-mod connection;
+pub(crate) mod connection;
 mod dialogs;
 mod media_pool;
 mod messaging;
 mod peers;
 
-use std::collections::HashMap;
 use std::net::SocketAddr;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -12,7 +11,7 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use grammers_tl_types as tl;
-use tokio::sync::{Mutex, RwLock};
+use tokio::sync::RwLock;
 
 use crate::auth::{
     AuthOutcome, AuthPreauthContext, CodeToken, PasswordChallenge, QrLoginStep, check_password_rpc,
@@ -90,7 +89,7 @@ pub struct GrammersBackend {
     pub(super) cdn_client: CdnClient,
     pub(super) proxy_url: RwLock<Option<String>>,
     pub(super) test_dc_key: Option<Arc<RsaPublicKeyEntry>>,
-    dc_auth_locks: Mutex<HashMap<i32, Arc<Mutex<()>>>>,
+    dc_auth_locks: crate::dc_locks::DcLocks,
     pub(super) config_refreshed: AtomicBool,
 }
 
@@ -161,18 +160,9 @@ impl GrammersBackend {
             cdn_client,
             proxy_url: RwLock::new(proxy_url),
             test_dc_key,
-            dc_auth_locks: Mutex::new(HashMap::new()),
+            dc_auth_locks: crate::dc_locks::DcLocks::new(),
             config_refreshed: AtomicBool::new(false),
         })
-    }
-
-    async fn dc_auth_lock(&self, dc_id: i32) -> Arc<Mutex<()>> {
-        let mut guard = self.dc_auth_locks.lock().await;
-        Arc::clone(
-            guard
-                .entry(dc_id)
-                .or_insert_with(|| Arc::new(Mutex::new(()))),
-        )
     }
 
     pub(super) async fn ensure_dc_ready(&self, dc_id: i32) -> Result<(), ProtocolError> {
@@ -185,8 +175,7 @@ impl GrammersBackend {
         if self.session.auth_key(dc_id).is_some() {
             return Ok(());
         }
-        let lock = self.dc_auth_lock(dc_id).await;
-        let _guard = lock.lock().await;
+        let _guard = self.dc_auth_locks.lock(dc_id).await;
         let proxy_url = self.proxy_url.read().await.clone();
         ensure_dc_auth_key(
             &self.session,
@@ -209,8 +198,7 @@ impl GrammersBackend {
     pub async fn refresh_dc_config(&self) -> Result<DcEndpointTable, ProtocolError> {
         let home_dc = self.session.home_dc_id();
         if self.test_dc_key.is_some() && self.session.auth_key(home_dc).is_none() {
-            let lock = self.dc_auth_lock(home_dc).await;
-            let _guard = lock.lock().await;
+            let _guard = self.dc_auth_locks.lock(home_dc).await;
             let proxy_url = self.proxy_url.read().await.clone();
             ensure_dc_auth_key(
                 &self.session,

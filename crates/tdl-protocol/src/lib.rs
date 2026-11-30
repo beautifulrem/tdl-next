@@ -7,6 +7,7 @@
 mod auth;
 mod cdn;
 mod chunk;
+mod dc_locks;
 mod error;
 mod fileref;
 mod grammers_backend;

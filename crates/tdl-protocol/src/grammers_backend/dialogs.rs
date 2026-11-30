@@ -386,21 +386,7 @@ impl GrammersBackend {
                     } else {
                         batch.users.len()
                     };
-                    for u in batch.users {
-                        if let tl::enums::User::User(user) = u
-                            && seen_user_ids.insert(user.id)
-                        {
-                            out.push(UserSummary {
-                                id: user.id,
-                                access_hash: user.access_hash,
-                                username: user.username,
-                                phone: user.phone,
-                                first_name: user.first_name,
-                                last_name: user.last_name,
-                                is_bot: user.bot,
-                            });
-                        }
-                    }
+                    push_new_users(batch.users, &mut seen_user_ids, &mut out);
                     if step == 0 {
                         break;
                     }
@@ -418,24 +404,33 @@ impl GrammersBackend {
                     self.config.reconnect_timeout,
                 )
                 .await?;
-                for u in full.users {
-                    if let tl::enums::User::User(user) = u
-                        && seen_user_ids.insert(user.id)
-                    {
-                        out.push(UserSummary {
-                            id: user.id,
-                            access_hash: user.access_hash,
-                            username: user.username,
-                            phone: user.phone,
-                            first_name: user.first_name,
-                            last_name: user.last_name,
-                            is_bot: user.bot,
-                        });
-                    }
-                }
+                push_new_users(full.users, &mut seen_user_ids, &mut out);
             }
             PeerIdKind::User => {}
         }
         Ok(out)
+    }
+}
+
+/// Appends a [`UserSummary`] for every full `User` in `users` whose id was not seen yet.
+fn push_new_users(
+    users: Vec<tl::enums::User>,
+    seen_user_ids: &mut std::collections::HashSet<i64>,
+    out: &mut Vec<UserSummary>,
+) {
+    for u in users {
+        if let tl::enums::User::User(user) = u
+            && seen_user_ids.insert(user.id)
+        {
+            out.push(UserSummary {
+                id: user.id,
+                access_hash: user.access_hash,
+                username: user.username,
+                phone: user.phone,
+                first_name: user.first_name,
+                last_name: user.last_name,
+                is_bot: user.bot,
+            });
+        }
     }
 }

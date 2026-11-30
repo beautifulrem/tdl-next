@@ -1,14 +1,13 @@
 use std::collections::{HashMap, HashSet};
 use std::net::SocketAddr;
-use std::num::NonZeroU32;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::time::Duration;
 
 use grammers_mtproto::transport;
-use grammers_mtsender::{AutoSleep, ConnectionParams, NoRetries, SenderPool, SenderPoolHandle};
+use grammers_mtsender::{ConnectionParams, SenderPool, SenderPoolHandle};
 use grammers_tl_types as tl;
-use tokio::sync::{Mutex, RwLock};
+use tokio::sync::RwLock;
 use tokio::task::JoinHandle;
 
 use crate::cdn::{RsaPublicKeyEntry, ensure_dc_auth_key, generate_media_only_auth_key};
@@ -77,7 +76,7 @@ pub(crate) struct MediaLanePool {
     main_handle: RwLock<SenderPoolHandle>,
     proxy_url: RwLock<Option<String>>,
     lanes: RwLock<HashMap<i32, Vec<Arc<MediaLane>>>>,
-    auth_locks: Mutex<HashMap<i32, Arc<Mutex<()>>>>,
+    auth_locks: crate::dc_locks::DcLocks,
     auth_exported: RwLock<HashSet<i32>>,
     media_auth_exported: RwLock<HashSet<i32>>,
     media_only_disabled: RwLock<HashSet<i32>>,
@@ -97,7 +96,7 @@ impl MediaLanePool {
             main_handle: RwLock::new(main_handle),
             proxy_url: RwLock::new(proxy_url),
             lanes: RwLock::new(HashMap::new()),
-            auth_locks: Mutex::new(HashMap::new()),
+            auth_locks: crate::dc_locks::DcLocks::new(),
             auth_exported: RwLock::new(HashSet::new()),
             media_auth_exported: RwLock::new(HashSet::new()),
             media_only_disabled: RwLock::new(HashSet::new()),
@@ -120,15 +119,6 @@ impl MediaLanePool {
                 lane.handle.quit();
             }
         }
-    }
-
-    async fn dc_auth_lock(&self, dc_id: i32) -> Arc<Mutex<()>> {
-        let mut locks = self.auth_locks.lock().await;
-        Arc::clone(
-            locks
-                .entry(dc_id)
-                .or_insert_with(|| Arc::new(Mutex::new(()))),
-        )
     }
 
     async fn resolve_lane_addr(&self, dc_id: i32) -> Result<(SocketAddr, bool), ProtocolError> {
@@ -184,14 +174,8 @@ impl MediaLanePool {
             ..ConnectionParams::default()
         };
         params.proxy_url = self.proxy_url.read().await.clone();
-        params.retry_policy = match self.config.auto_sleep_threshold {
-            Some(threshold) => Box::new(AutoSleep {
-                tries: NonZeroU32::new(3).unwrap_or(NonZeroU32::MIN),
-                threshold,
-                io_errors_as_flood_of: Some(Duration::from_secs(1)),
-            }),
-            None => Box::new(NoRetries),
-        };
+        params.retry_policy =
+            crate::grammers_backend::connection::retry_policy(self.config.auto_sleep_threshold);
 
         let pool = SenderPool::with_configuration(lane_session, self.config.api_id, params);
         let handle = pool.handle.thin.clone();
@@ -213,7 +197,7 @@ impl MediaLanePool {
     }
 
     /// Exports authorization from home DC and imports it onto `target_handle` for `dc_id`.
-    /// Caller must hold `dc_auth_lock(dc_id)`.
+    /// Caller must hold `auth_locks.lock(dc_id)`.
     async fn export_and_import_auth(
         &self,
         dc_id: i32,
@@ -262,8 +246,7 @@ impl MediaLanePool {
             return Ok(());
         }
 
-        let lock = self.dc_auth_lock(dc_id).await;
-        let _guard = lock.lock().await;
+        let _guard = self.auth_locks.lock(dc_id).await;
         if self.auth_exported.read().await.contains(&dc_id) {
             return Ok(());
         }
@@ -281,8 +264,7 @@ impl MediaLanePool {
 
         // Pre-authenticate target DC using explicit test RSA key if configured and no auth_key exists yet.
         if self.config.test_dc_key.is_some() && self.session.auth_key(dc_id).is_none() {
-            let lock = self.dc_auth_lock(dc_id).await;
-            let _guard = lock.lock().await;
+            let _guard = self.auth_locks.lock(dc_id).await;
             let proxy_url = self.proxy_url.read().await.clone();
             let preauth_addr = self
                 .session
@@ -307,8 +289,7 @@ impl MediaLanePool {
         if self.uses_live_media_keyspace(pinned_addr, is_media_only)
             && !self.media_auth_exported.read().await.contains(&dc_id)
         {
-            let lock = self.dc_auth_lock(dc_id).await;
-            let _auth_guard = lock.lock().await;
+            let _auth_guard = self.auth_locks.lock(dc_id).await;
             if self.media_only_disabled.read().await.contains(&dc_id) {
                 (pinned_addr, is_media_only) = self.resolve_lane_addr(dc_id).await?;
             } else if !self.media_auth_exported.read().await.contains(&dc_id) {
@@ -408,8 +389,7 @@ impl MediaLanePool {
             && !self.auth_exported.read().await.contains(&dc_id);
 
         if need_auth {
-            let lock = self.dc_auth_lock(dc_id).await;
-            let _auth_guard = lock.lock().await;
+            let _auth_guard = self.auth_locks.lock(dc_id).await;
             let first_lane = {
                 let mut map = self.lanes.write().await;
                 let vec = map.entry(dc_id).or_default();
@@ -522,8 +502,7 @@ impl MediaLanePool {
     ) -> Result<R::Return, ProtocolError> {
         let home_dc = self.session.home_dc_id();
         if dc_id != home_dc && !self.auth_exported.read().await.contains(&dc_id) {
-            let lock = self.dc_auth_lock(dc_id).await;
-            let _guard = lock.lock().await;
+            let _guard = self.auth_locks.lock(dc_id).await;
             if !self.auth_exported.read().await.contains(&dc_id) {
                 if self.config.test_dc_key.is_some() && self.session.auth_key(dc_id).is_none() {
                     let proxy_url = self.proxy_url.read().await.clone();

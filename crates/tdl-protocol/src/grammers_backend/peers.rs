@@ -111,6 +111,21 @@ impl GrammersBackend {
         &self,
         target: &LinkTarget,
     ) -> Result<PeerRefData, ProtocolError> {
+        macro_rules! try_probe {
+            ($probe:expr) => {
+                match $probe {
+                    Ok(Some(peer)) => {
+                        self.session.seed_peer(peer.clone());
+                        return Ok(peer);
+                    }
+                    Ok(None)
+                    | Err(ProtocolError::NotFound(_))
+                    | Err(ProtocolError::PermissionDenied(_)) => {}
+                    Err(err) => return Err(err),
+                }
+            };
+        }
+
         self.ensure_home_ready().await?;
         let handle = self.main.read().await.handle.clone();
         let home_dc = self.session.home_dc_id();
@@ -190,16 +205,7 @@ impl GrammersBackend {
                     if let Some(cached) = self.session.cached_peer(PeerIdKind::Channel, ch_id) {
                         return Ok(cached);
                     }
-                    match self.probe_channel_peer(&handle, home_dc, ch_id).await {
-                        Ok(Some(peer)) => {
-                            self.session.seed_peer(peer.clone());
-                            return Ok(peer);
-                        }
-                        Ok(None)
-                        | Err(ProtocolError::NotFound(_))
-                        | Err(ProtocolError::PermissionDenied(_)) => {}
-                        Err(err) => return Err(err),
-                    }
+                    try_probe!(self.probe_channel_peer(&handle, home_dc, ch_id).await);
                     let dialogs = self.list_dialogs_impl().await?;
                     if let Some(d) = dialogs
                         .into_iter()
@@ -218,16 +224,7 @@ impl GrammersBackend {
                     if let Some(cached) = self.session.cached_peer(PeerIdKind::Chat, chat_id) {
                         return Ok(cached);
                     }
-                    match self.probe_chat_peer(&handle, home_dc, chat_id).await {
-                        Ok(Some(peer)) => {
-                            self.session.seed_peer(peer.clone());
-                            return Ok(peer);
-                        }
-                        Ok(None)
-                        | Err(ProtocolError::NotFound(_))
-                        | Err(ProtocolError::PermissionDenied(_)) => {}
-                        Err(err) => return Err(err),
-                    }
+                    try_probe!(self.probe_chat_peer(&handle, home_dc, chat_id).await);
                     let dialogs = self.list_dialogs_impl().await?;
                     if let Some(d) = dialogs
                         .into_iter()
@@ -245,36 +242,9 @@ impl GrammersBackend {
                 if let Some(cached) = self.session.cached_peer_by_id(raw_id) {
                     return Ok(cached);
                 }
-                match self.probe_channel_peer(&handle, home_dc, raw_id).await {
-                    Ok(Some(peer)) => {
-                        self.session.seed_peer(peer.clone());
-                        return Ok(peer);
-                    }
-                    Ok(None)
-                    | Err(ProtocolError::NotFound(_))
-                    | Err(ProtocolError::PermissionDenied(_)) => {}
-                    Err(err) => return Err(err),
-                }
-                match self.probe_chat_peer(&handle, home_dc, raw_id).await {
-                    Ok(Some(peer)) => {
-                        self.session.seed_peer(peer.clone());
-                        return Ok(peer);
-                    }
-                    Ok(None)
-                    | Err(ProtocolError::NotFound(_))
-                    | Err(ProtocolError::PermissionDenied(_)) => {}
-                    Err(err) => return Err(err),
-                }
-                match self.probe_user_peer(&handle, home_dc, raw_id).await {
-                    Ok(Some(peer)) => {
-                        self.session.seed_peer(peer.clone());
-                        return Ok(peer);
-                    }
-                    Ok(None)
-                    | Err(ProtocolError::NotFound(_))
-                    | Err(ProtocolError::PermissionDenied(_)) => {}
-                    Err(err) => return Err(err),
-                }
+                try_probe!(self.probe_channel_peer(&handle, home_dc, raw_id).await);
+                try_probe!(self.probe_chat_peer(&handle, home_dc, raw_id).await);
+                try_probe!(self.probe_user_peer(&handle, home_dc, raw_id).await);
                 let dialogs = self.list_dialogs_impl().await?;
                 if let Some(d) = dialogs.into_iter().find(|d| d.peer.id == raw_id) {
                     return Ok(d.peer);
