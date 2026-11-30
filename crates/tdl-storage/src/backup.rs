@@ -469,15 +469,10 @@ impl BackupManager {
             return Err(err);
         }
 
-        if let Err(err) = storage.flush().await {
-            let secrets_rb = secrets.clone();
-            let _ = run_secret_blocking(move || {
-                rollback_secrets(&secrets_rb, rollback_snapshots);
-                Ok(())
-            })
-            .await;
-            return Err(err);
-        }
+        // The SQLite transaction has already committed at this point: rolling the secrets
+        // back to the old credentials while the database holds the imported sessions would
+        // leave the two stores inconsistent, so a flush failure is only propagated.
+        storage.flush().await?;
 
         Ok(report)
     }
