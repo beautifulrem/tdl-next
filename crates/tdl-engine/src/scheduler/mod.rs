@@ -1,4 +1,4 @@
-mod download_common;
+pub(crate) mod download_common;
 mod download_known;
 mod download_stream;
 mod resume;

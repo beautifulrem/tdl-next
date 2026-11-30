@@ -72,8 +72,13 @@ pub(super) fn rate_and_eta(
     (bps, eta)
 }
 
+/// Capped exponential backoff for transient disconnects: 50ms doubling up to 2s.
+pub(crate) fn disconnect_backoff(retries: u32) -> Duration {
+    Duration::from_millis((50u64 << (retries - 1).min(5)).min(2000))
+}
+
 /// Extracts `(flood_dc, seconds, premium)` from either `DcFloodWait` or `FloodWait`.
-pub(super) fn extract_flood_wait(err: &ProtocolError, default_dc: i32) -> Option<(i32, u32, bool)> {
+pub(crate) fn extract_flood_wait(err: &ProtocolError, default_dc: i32) -> Option<(i32, u32, bool)> {
     match *err {
         ProtocolError::DcFloodWait {
             dc_id,
@@ -356,9 +361,8 @@ impl TransferKernel {
         if *retries > max_retries {
             return Err(EngineError::Protocol(exhausted_message()));
         }
-        let backoff_ms = (50u64 << (*retries - 1).min(5)).min(2000);
         tokio::select! {
-            () = tokio::time::sleep(Duration::from_millis(backoff_ms)) => Ok(()),
+            () = tokio::time::sleep(disconnect_backoff(*retries)) => Ok(()),
             () = cancel.cancelled() => Err(EngineError::Canceled),
         }
     }

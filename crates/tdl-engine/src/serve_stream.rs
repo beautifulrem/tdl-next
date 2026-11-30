@@ -1,7 +1,6 @@
 use std::collections::{HashMap, VecDeque};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::Duration;
 
 use bytes::Bytes;
 use serde::{Deserialize, Serialize};
@@ -402,11 +401,17 @@ impl ServeMediaRangeReader {
                             };
                             match res {
                                 Ok(items) => break items,
-                                Err(ProtocolError::DcFloodWait {
-                                    dc_id: flood_dc,
-                                    seconds,
-                                    premium,
-                                }) => {
+                                Err(
+                                    err @ (ProtocolError::DcFloodWait { .. }
+                                    | ProtocolError::FloodWait { .. }),
+                                ) => {
+                                    let Some((flood_dc, seconds, premium)) =
+                                        crate::scheduler::download_common::extract_flood_wait(
+                                            &err, home_dc,
+                                        )
+                                    else {
+                                        return Err(EngineError::from(err));
+                                    };
                                     refresh_floods += 1;
                                     if refresh_floods > MAX_SERVE_FLOOD_RETRIES {
                                         return Err(EngineError::RateLimited { seconds, premium });
@@ -417,19 +422,6 @@ impl ServeMediaRangeReader {
                                     self.pool
                                         .cooldowns()
                                         .wait_dc_ready(flood_dc, None, cancel, self.pool.bus())
-                                        .await?;
-                                }
-                                Err(ProtocolError::FloodWait { seconds, premium }) => {
-                                    refresh_floods += 1;
-                                    if refresh_floods > MAX_SERVE_FLOOD_RETRIES {
-                                        return Err(EngineError::RateLimited { seconds, premium });
-                                    }
-                                    self.pool
-                                        .cooldowns()
-                                        .record_dc_flood(home_dc, seconds, premium);
-                                    self.pool
-                                        .cooldowns()
-                                        .wait_dc_ready(home_dc, None, cancel, self.pool.bus())
                                         .await?;
                                 }
                                 Err(other) => return Err(EngineError::from(other)),
@@ -453,11 +445,14 @@ impl ServeMediaRangeReader {
                         self.refresh_epoch.fetch_add(1, Ordering::Release);
                     }
                 }
-                Err(ProtocolError::DcFloodWait {
-                    dc_id: flood_dc,
-                    seconds,
-                    premium,
-                }) => {
+                Err(
+                    err @ (ProtocolError::DcFloodWait { .. } | ProtocolError::FloodWait { .. }),
+                ) => {
+                    let Some((flood_dc, seconds, premium)) =
+                        crate::scheduler::download_common::extract_flood_wait(&err, effective_dc)
+                    else {
+                        return Err(EngineError::from(err));
+                    };
                     flood_retries += 1;
                     if flood_retries > MAX_SERVE_FLOOD_RETRIES {
                         return Err(EngineError::RateLimited { seconds, premium });
@@ -470,27 +465,13 @@ impl ServeMediaRangeReader {
                         .wait_dc_ready(flood_dc, None, cancel, self.pool.bus())
                         .await?;
                 }
-                Err(ProtocolError::FloodWait { seconds, premium }) => {
-                    flood_retries += 1;
-                    if flood_retries > MAX_SERVE_FLOOD_RETRIES {
-                        return Err(EngineError::RateLimited { seconds, premium });
-                    }
-                    self.pool
-                        .cooldowns()
-                        .record_dc_flood(effective_dc, seconds, premium);
-                    self.pool
-                        .cooldowns()
-                        .wait_dc_ready(effective_dc, None, cancel, self.pool.bus())
-                        .await?;
-                }
                 Err(ProtocolError::TransientDisconnect(msg)) => {
                     retries += 1;
                     if retries > 5 {
                         return Err(EngineError::Protocol(msg));
                     }
-                    let backoff = Duration::from_millis((50u64 << (retries - 1).min(5)).min(2000));
                     tokio::select! {
-                        () = tokio::time::sleep(backoff) => {}
+                        () = tokio::time::sleep(crate::scheduler::download_common::disconnect_backoff(retries)) => {}
                         () = cancel.cancelled() => return Err(EngineError::Canceled),
                     }
                 }
