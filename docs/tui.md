@@ -28,7 +28,7 @@ On terminals at least 60×14, `tdln tui` opens with a 1.6-second banner while th
 - **Toasts:** confirmations and errors type themselves in.
 - **Queue drained:** fireworks burst over empty space when the last running transfer finishes.
 - **Empty views:** a slow plasma texture drifts behind the message for a few seconds, then holds still.
-- **Truecolor terminals:** focused borders, keys, the active tab, and progress bars share one blue-to-orange gradient across the screen, and the Network throughput chart shades from blue lows to orange peaks.
+- **Truecolor terminals:** focused borders, keys, the active tab, and progress bars share one blue-to-orange gradient across the screen, and the Network throughput chart takes the same gradient.
 
 Effects draw only into blank cells and never paint backgrounds. They run on their own 33 ms frame clock and stop when finished, so an idle screen costs nothing. `--no-animation` turns all motion off.
 
@@ -49,7 +49,7 @@ Press `1`–`6` or `Tab` / `Shift+Tab` (or click the header tabs) to switch view
 | `2` | **Queue** | Persisted tasks in creation order with state, progress, retry count, and last error. |
 | `3` | **History** | Up to 200 recent completed, failed, or canceled transfers. |
 | `4` | **Chats** | Split pane: accessible dialogs on the left (`h`/`Left`) and forum topics/media messages on the right (`l`/`Right`). |
-| `5` | **Network** | Throughput sparkline with current and peak speed, connection pool, clock offset, proxy, storage, per-DC lanes, and flood-wait cooldowns. |
+| `5` | **Network** | Throughput trace (one dot per 100 ms sample) with current and peak speed, connection pool, clock offset, proxy, storage, per-DC lanes, and flood-wait cooldowns. |
 | `6` | **Accounts** | Stored namespaces (`●` marks active), account switching (`Enter`), login modals (`c`, `Q`, `i`), and logout (`L`). |
 
 ### Queueing downloads from Chats (`4`)

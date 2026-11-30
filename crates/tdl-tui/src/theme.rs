@@ -139,6 +139,33 @@ impl TuiTheme {
         }
     }
 
+    /// [`Self::ink`] at brightness `k`: below `1` it fades toward the backdrop, above `1`
+    /// it lifts away from it. Without 24-bit color the fade is `DIM` and the lift `BOLD`.
+    pub fn glow(&self, t: f32, k: f32) -> Style {
+        if self.gradient == Gradient::Rgb {
+            let (from, to, a) = if k <= 1.0 {
+                (self.backdrop(), brand::gradient(t), k.max(0.0))
+            } else {
+                let far = if self.light { 0 } else { 255 };
+                (brand::gradient(t), (far, far, far), (k - 1.0).min(1.0))
+            };
+            let mix = |a0: u8, b0: u8| (f32::from(a0) + (f32::from(b0) - f32::from(a0)) * a) as u8;
+            return Style::new().fg(Color::Rgb(
+                mix(from.0, to.0),
+                mix(from.1, to.1),
+                mix(from.2, to.2),
+            ));
+        }
+        let ink = self.ink(t);
+        if k < 0.5 {
+            ink.add_modifier(Modifier::DIM)
+        } else if k > 1.0 {
+            ink.add_modifier(Modifier::BOLD)
+        } else {
+            ink
+        }
+    }
+
     /// Foreground style at `t` along the Telegram-blue-to-Rust-orange gradient.
     pub fn ink(&self, t: f32) -> Style {
         match self.gradient {

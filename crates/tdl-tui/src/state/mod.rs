@@ -19,8 +19,9 @@ pub use types::{
     StatusBanner, UiCommand, WorkerUpdate, message_media_name, task_name,
 };
 
-/// Maximum number of throughput samples retained for the Network sparkline.
-const MAX_THROUGHPUT_SAMPLES: usize = 60;
+/// Throughput samples kept for the Network chart, one per tick: enough to fill a wide
+/// terminal at two samples per cell.
+const MAX_THROUGHPUT_SAMPLES: usize = 600;
 /// Info toasts stay for about five seconds at the default 100 ms tick; errors stay until replaced.
 const TOAST_TICKS: u64 = 50;
 /// Maximum number of rate-limit events retained in diagnostics history.

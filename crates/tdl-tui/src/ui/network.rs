@@ -1,10 +1,10 @@
 use std::collections::BTreeMap;
 
 use ratatui::Frame;
+use ratatui::buffer::Buffer;
 use ratatui::layout::{Constraint, Layout, Rect};
 use ratatui::style::Style;
 use ratatui::text::{Line, Span};
-use ratatui::widgets::Sparkline;
 use tdl_engine::RateLimitKind;
 
 use crate::state::TuiApp;
@@ -39,6 +39,116 @@ fn dc_label(dc: Option<i32>) -> String {
     dc.map_or_else(|| "–".to_string(), |dc| format!("DC {dc}"))
 }
 
+/// Braille dot bits by dot column and row within a cell.
+const DOTS: [[u8; 4]; 2] = [[0x01, 0x02, 0x04, 0x40], [0x08, 0x10, 0x20, 0x80]];
+/// How many dot rows the afterglow reaches below the curve.
+const GLOW_DEPTH: usize = 12;
+/// Brightness of the oldest stretch of curve; anything fainter is afterglow.
+const CURVE: f32 = 0.6;
+const IDLE: f32 = 0.3;
+/// The live endpoint: the newest dot, a little brighter than the curve.
+const TIP: f32 = 1.25;
+
+/// Stable pseudo-random value in `0..1` for a particle, so the afterglow travels with its
+/// sample instead of flickering between frames.
+fn particle(sample: u64, depth: usize) -> f32 {
+    let mut z = sample
+        .wrapping_mul(0x9E37_79B9_7F4A_7C15)
+        .wrapping_add(depth as u64)
+        .wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    z ^= z >> 29;
+    z = z.wrapping_mul(0x94D0_49BB_1331_11EB);
+    ((z >> 40) as f32) / (1u64 << 24) as f32
+}
+
+/// Photon trace: a one-dot braille curve with one 100 ms sample per dot column, newest at
+/// the right edge, where the live dot is a little brighter. A sparse afterglow of particles
+/// thins and fades below it; the rest stays empty. Hue runs across the screen as the
+/// frame's rim light does. `newest` numbers the last sample; samples keep their cell
+/// partner as they scroll, so nothing shimmers. Idle stretches and columns before the
+/// first sample are a faint dotted baseline.
+fn draw_throughput(buf: &mut Buffer, area: Rect, data: &[u64], newest: u64, theme: &TuiTheme) {
+    let cols = usize::from(area.width);
+    let rows = usize::from(area.height);
+    if cols == 0 || rows == 0 {
+        return;
+    }
+    let (w, h) = (cols * 2, rows * 4);
+    // An even sample is the left dot of its cell and waits there for its partner.
+    let w_used = w - usize::from(newest.is_multiple_of(2));
+    let first = data.len().saturating_sub(w_used);
+    let values: Vec<f64> = (first..data.len())
+        .map(|i| {
+            let win = &data[i.saturating_sub(5)..=i];
+            win.iter().sum::<u64>() as f64 / win.len() as f64
+        })
+        .collect();
+    let peak = values.iter().copied().fold(0.0, f64::max).max(1.0);
+    let height = |v: f64| h - 1 - (v / peak * (h - 2) as f64).round() as usize;
+
+    // Per cell: its braille bits and the brightest thing drawn in it.
+    let mut cells = vec![(0u8, 0f32); cols * rows];
+    let mut dot = |x: usize, y: usize, k: f32| {
+        let cell = &mut cells[y / 4 * cols + x / 2];
+        // A cell has one color, so particles stay out of cells the curve runs through.
+        if k >= CURVE || cell.1 < CURVE {
+            cell.0 |= DOTS[x % 2][y % 4];
+            cell.1 = cell.1.max(k);
+        }
+    };
+    let lead = w_used - values.len();
+    for x in (0..lead).step_by(2) {
+        dot(x, h - 1, IDLE);
+    }
+    let age = |x: usize| CURVE + (1.0 - CURVE) * x as f32 / (w - 1) as f32;
+    let mut prev = None;
+    let mut floor = Vec::with_capacity(values.len());
+    for (i, &v) in values.iter().enumerate() {
+        let y = height(v);
+        // Reach toward the previous sample so steep slopes stay joined.
+        let (top, bottom) = match prev {
+            Some(p) if p > y + 1 => (y, p - 1),
+            Some(p) if p + 1 < y => (p + 1, y),
+            _ => (y, y),
+        };
+        let idle = top == h - 1;
+        prev = Some(y);
+        floor.push(bottom);
+        for y in top..=bottom {
+            if !idle {
+                dot(lead + i, y, age(lead + i));
+            } else if (lead + i).is_multiple_of(2) {
+                dot(lead + i, y, IDLE);
+            }
+        }
+    }
+    if let Some(y) = prev {
+        dot(lead + values.len() - 1, y, TIP);
+    }
+    for (i, &bottom) in floor.iter().enumerate() {
+        let sample = newest.wrapping_sub((floor.len() - 1 - i) as u64);
+        for depth in 2..=GLOW_DEPTH.min(h - 1 - bottom) {
+            let fade = 1.0 - depth as f32 / (GLOW_DEPTH + 1) as f32;
+            if particle(sample, depth) < 0.35 * fade * fade {
+                dot(lead + i, bottom + depth, 0.1 + 0.4 * fade);
+            }
+        }
+    }
+
+    let span = f32::from(buf.area.width.max(2) - 1);
+    for (i, &(bits, k)) in cells.iter().enumerate() {
+        if bits == 0 {
+            continue;
+        }
+        let x = area.x + (i % cols) as u16;
+        let y = area.y + (i / cols) as u16;
+        let t = f32::from(x - buf.area.x) / span;
+        if let Some(ch) = char::from_u32(0x2800 + u32::from(bits)) {
+            buf[(x, y)].set_char(ch).set_style(theme.glow(t, k));
+        }
+    }
+}
+
 pub fn render(frame: &mut Frame<'_>, app: &mut TuiApp, area: Rect, _compact_title: bool) {
     let (rows, offset) = draw(frame, app, area);
     app.hitboxes.primary_list_area = rows;
@@ -48,7 +158,8 @@ pub fn render(frame: &mut Frame<'_>, app: &mut TuiApp, area: Rect, _compact_titl
 fn draw(frame: &mut Frame<'_>, app: &TuiApp, area: Rect) -> (Option<Rect>, usize) {
     let theme = &app.theme;
     let body_area = if area.width >= 30 && area.height >= 12 {
-        let [spark, body] = Layout::vertical([Constraint::Length(6), Constraint::Min(4)])
+        let chart = if area.height >= 24 { 8 } else { 6 };
+        let [spark, body] = Layout::vertical([Constraint::Length(chart), Constraint::Min(4)])
             .spacing(kit::JOIN)
             .areas(area);
         let now = app.throughput_history.back().copied().unwrap_or(0);
@@ -62,35 +173,10 @@ fn draw(frame: &mut Frame<'_>, app: &TuiApp, area: Rect) -> (Option<Rect>, usize
             ])
             .right_aligned(),
         );
+        let inner = block.inner(spark);
+        frame.render_widget(block, spark);
         let data: Vec<u64> = app.throughput_history.iter().copied().collect();
-        // Show the newest samples when the history is wider than the panel.
-        let inner_w = usize::from(spark.width.saturating_sub(2));
-        let data = &data[data.len().saturating_sub(inner_w)..];
-        frame.render_widget(
-            Sparkline::default()
-                .block(block)
-                .data(data)
-                .style(theme.accent),
-            spark,
-        );
-        // Heat shading: low bars in Telegram blue, peaks in Rust orange.
-        let inner = Rect {
-            x: spark.x + 1,
-            y: spark.y + 1,
-            width: spark.width.saturating_sub(2),
-            height: spark.height.saturating_sub(2),
-        };
-        let rows = f32::from(inner.height.max(2) - 1);
-        let buf = frame.buffer_mut();
-        for y in inner.top()..inner.bottom() {
-            let heat = theme.ink(1.0 - f32::from(y - inner.y) / rows);
-            for x in inner.left()..inner.right() {
-                if buf[(x, y)].symbol() != " " {
-                    let style = buf[(x, y)].style().patch(heat);
-                    buf[(x, y)].set_style(style);
-                }
-            }
-        }
+        draw_throughput(frame.buffer_mut(), inner, &data, app.ticks, theme);
         body
     } else {
         area
@@ -244,4 +330,72 @@ fn draw(frame: &mut Frame<'_>, app: &TuiApp, area: Rect) -> (Option<Rect>, usize
     }
     .render(frame, inner);
     (Some(rows), start)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::TuiColorMode;
+    use ratatui::style::Color;
+
+    fn chart(theme: &TuiTheme, w: u16, h: u16, data: &[u64], newest: u64) -> Buffer {
+        let area = Rect::new(0, 0, w, h);
+        let mut buf = Buffer::empty(area);
+        draw_throughput(&mut buf, area, data, newest, theme);
+        buf
+    }
+
+    #[test]
+    fn throughput_chart_is_a_braille_trace() {
+        let theme = TuiTheme::from_mode(TuiColorMode::Color).with_truecolor(true);
+        let buf = chart(&theme, 4, 3, &[8; 4], 5);
+        let sym = |x, y| buf[(x, y)].symbol().to_string();
+        assert_eq!(
+            sym(0, 2),
+            "⡀",
+            "columns before the data are a dotted baseline"
+        );
+        assert_eq!(Some(buf[(0, 2)].fg), theme.glow(0.0, IDLE).fg);
+        assert_eq!(sym(2, 0), "⠒", "the curve is one dot thick");
+        assert_eq!(sym(3, 0), "⠒", "the newest sample stays on the curve");
+        assert_eq!(Some(buf[(3, 0)].fg), theme.glow(1.0, TIP).fg);
+
+        let idle = chart(&theme, 4, 3, &[0; 40], 5);
+        assert_eq!(idle[(1, 2)].symbol(), "⡀", "an idle stretch is dotted too");
+        assert_eq!(
+            idle[(3, 2)].symbol(),
+            "⣀",
+            "the live dot sits on the baseline"
+        );
+    }
+
+    #[test]
+    fn afterglow_is_faint_and_travels_with_its_samples() {
+        let theme = TuiTheme::from_mode(TuiColorMode::Mono);
+        let data: Vec<u64> = (0..90u64).map(|i| 500 + i * i % 97).collect();
+        let before = chart(&theme, 30, 6, &data[..88], 88);
+        let after = chart(&theme, 30, 6, &data, 90);
+        let dim = |c: &ratatui::buffer::Cell| c.modifier.contains(ratatui::style::Modifier::DIM);
+        assert!((0..30).any(|x| dim(&before[(x, 2)])), "no afterglow");
+        assert!(
+            (0..30).all(|x| !dim(&before[(x, 5)])),
+            "afterglow reaches the floor"
+        );
+        for y in 0..6 {
+            for x in 1..28 {
+                assert_eq!(after[(x, y)], before[(x + 1, y)], "cell {x},{y} changed");
+            }
+        }
+    }
+
+    #[test]
+    fn throughput_chart_reads_without_color_at_any_size() {
+        let theme = TuiTheme::from_mode(TuiColorMode::Mono);
+        let data: Vec<u64> = (0..700).map(|i| i * i % 977).collect();
+        for (w, h, n) in [(1, 1, 700), (30, 3, 700), (118, 4, 40), (118, 6, 0)] {
+            let buf = chart(&theme, w, h, &data[..n], n as u64);
+            assert!(buf.content().iter().all(|c| c.fg == Color::Reset));
+            assert!(buf.content().iter().any(|c| c.symbol() != " ") || n == 0);
+        }
+    }
 }
