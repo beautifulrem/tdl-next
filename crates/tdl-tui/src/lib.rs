@@ -150,7 +150,16 @@ async fn run_event_loop(
         fn join_now(&mut self) {
             self.stop.store(true, Ordering::Release);
             if let Some(handle) = self.handle.take() {
-                let _ = handle.join();
+                // crossterm 0.29 never returns from `poll` once the tty fd hits EOF/EIO
+                // (dead terminal), so join only briefly; a stuck input thread is detached
+                // and dies with the process instead of blocking exit forever.
+                let deadline = Instant::now() + Duration::from_millis(250);
+                while !handle.is_finished() && Instant::now() < deadline {
+                    std::thread::sleep(Duration::from_millis(2));
+                }
+                if handle.is_finished() {
+                    let _ = handle.join();
+                }
             }
         }
     }
@@ -161,7 +170,7 @@ async fn run_event_loop(
     }
     // Declared before `run_event_loop_with_terminal` consumes `ev_rx`, so `ev_rx`
     // drops first (unblocking any `blocking_send`), then `stop_guard` joins the
-    // input thread before `run_tui` calls `guard.restore()`.
+    // input thread (bounded wait, see `join_now`) before `run_tui` calls `guard.restore()`.
     let mut stop_guard = StopOnDrop {
         stop: Arc::clone(&input_stop),
         handle: None,

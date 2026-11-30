@@ -184,7 +184,7 @@ def drain_after_exit(master_fd: int, proc: subprocess.Popen, timeout: float = 8.
     proc.kill()
     raise AssertionError(f"child did not exit before timeout; buf={bytes(buf)!r}")
 
-def spawn_pty(mode: str, cols: int = 80, rows: int = 24, extra_env=None):
+def spawn_pty(mode: str, cols: int = 80, rows: int = 24, extra_env=None, ign_sighup: bool = False):
     master_fd, slave_fd = pty.openpty()
     set_winsize(slave_fd, rows, cols)
     os.set_blocking(master_fd, False)
@@ -197,6 +197,8 @@ def spawn_pty(mode: str, cols: int = 80, rows: int = 24, extra_env=None):
     def preexec():
         os.setsid()
         fcntl.ioctl(slave_fd, termios.TIOCSCTTY, 0)
+        if ign_sighup:
+            signal.signal(signal.SIGHUP, signal.SIG_IGN)
 
     proc = subprocess.Popen(
         [EXE],
@@ -308,13 +310,33 @@ assert rc == 0, f"no_color rc={rc}"
 assert ok_t, "no_color: termios not restored"
 assert not has_sgr_color(raw), f"NO_COLOR emitted SGR color codes: {raw!r}"
 
+# 8. Dead tty: master fd closed while child ignores SIGHUP -> child must exit
+# promptly instead of spinning in the crossterm input read.
+proc, fd = spawn_pty("dead_tty", 80, 24, ign_sighup=True)
+out = read_until(fd, rb"Transfers")
+os.close(fd)
+deadline = time.monotonic() + 5.0
+rc = None
+while time.monotonic() < deadline:
+    rc = proc.poll()
+    if rc is not None:
+        break
+    time.sleep(0.05)
+if rc is None:
+    proc.kill()
+    proc.wait()
+    raise AssertionError("dead tty: child did not exit within 5s of master close")
+# Give a reaper moment and confirm the process is really gone (no lingering spinner).
+time.sleep(0.3)
+assert proc.poll() is not None, "dead tty: child still running after exit report"
+
 # 7. Non-TTY stdin/stdout -> clean NotATty non-zero exit with zero ANSI escapes
 env = os.environ.copy()
 env["TDLN_TUI_PTY_CHILD"] = "non_tty"
 res = subprocess.run([EXE], input=b"", capture_output=True, env=env, timeout=10)
 assert res.returncode != 0, f"non_tty must fail, got {res.returncode}"
 assert b"\x1b[" not in res.stdout and b"\x1b[" not in res.stderr, "non_tty leaked ANSI escapes"
-print("pty_restore: all 8 PTY and terminal-restore checks passed")
+print("pty_restore: all PTY and terminal-restore checks passed")
 "#;
 
     let status = std::process::Command::new("python3")
