@@ -15,7 +15,7 @@ use tdl_protocol::{
 use tokio::sync::Mutex;
 use tokio::task::JoinSet;
 
-use super::download_common::extract_flood_wait;
+use super::download_common::{extract_flood_wait, rate_and_eta};
 use super::resume::{now_unix_ms, random_positive_i64};
 use super::{ActiveWorkerGuard, KernelUploadRequest, TransferKernel, UploadedFileHandle};
 use crate::cancel::CancelToken;
@@ -47,6 +47,9 @@ struct UploadSharedState {
     total_chunks: AtomicU64,
     active_workers: AtomicU64,
     started_at: Instant,
+    /// Bytes already present in the bitmap when this upload started; excluded from the
+    /// reported rate so resumed uploads do not inflate it.
+    resumed_bytes: u64,
     max_chunk_retries: u32,
 }
 
@@ -215,6 +218,7 @@ impl TransferKernel {
             total_chunks: AtomicU64::new(total_parts_u64),
             active_workers: AtomicU64::new(0),
             started_at: Instant::now(),
+            resumed_bytes: task.bitmap.completed_bytes(),
             max_chunk_retries: self.config.max_chunk_retries,
         });
 
@@ -305,8 +309,13 @@ impl TransferKernel {
             .storage
             .update_task_state(task_id, TransferState::Completed, None, None, completed_at)
             .await?;
-        let elapsed_secs = upload_shared.started_at.elapsed().as_secs_f64().max(0.001);
-        let bps = (total_size as f64 / elapsed_secs) as u64;
+        let elapsed_secs = upload_shared.started_at.elapsed().as_secs_f64();
+        let (bps, _) = rate_and_eta(
+            total_size,
+            upload_shared.resumed_bytes,
+            total_size,
+            elapsed_secs,
+        );
         self.pool.bus().emit_progress(
             TaskProgressSnapshot {
                 task_id,
@@ -459,8 +468,9 @@ impl TransferKernel {
                         bm.completed_bytes()
                     };
                     let done_chunks = shared.chunks_done.fetch_add(1, Ordering::Relaxed) + 1;
-                    let elapsed = shared.started_at.elapsed().as_secs_f64().max(0.001);
-                    let bps = (bytes_done as f64 / elapsed) as u64;
+                    let elapsed = shared.started_at.elapsed().as_secs_f64();
+                    let (bps, eta_seconds) =
+                        rate_and_eta(bytes_done, shared.resumed_bytes, shared.total_size, elapsed);
                     self.pool.bus().emit_progress(
                         TaskProgressSnapshot {
                             task_id: shared.task_id,
@@ -472,8 +482,7 @@ impl TransferKernel {
                             chunks_done: done_chunks,
                             total_chunks: shared.total_chunks.load(Ordering::Acquire),
                             bytes_per_sec: bps,
-                            eta_seconds: (bps > 0)
-                                .then(|| shared.total_size.saturating_sub(bytes_done) / bps),
+                            eta_seconds,
                             active_workers: shared.active_workers.load(Ordering::Acquire) as usize,
                             target_workers: self
                                 .pool

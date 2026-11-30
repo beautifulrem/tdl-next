@@ -55,6 +55,23 @@ pub(super) struct DownloadProgressParams<'a> {
     pub(super) force: bool,
 }
 
+/// Transfer rate and ETA excluding bytes that were already present when the transfer
+/// started: `bps` counts only bytes moved since `started_at`, so resumed transfers report
+/// their real rate instead of an inflated average. ETA is `None` once done or when the
+/// rate is zero.
+pub(super) fn rate_and_eta(
+    bytes_done: u64,
+    resumed_bytes: u64,
+    total_bytes: u64,
+    elapsed_secs: f64,
+) -> (u64, Option<u64>) {
+    let elapsed_secs = elapsed_secs.max(0.001);
+    let newly_transferred = bytes_done.saturating_sub(resumed_bytes);
+    let bps = (newly_transferred as f64 / elapsed_secs) as u64;
+    let eta = (bps > 0 && bytes_done < total_bytes).then(|| (total_bytes - bytes_done) / bps);
+    (bps, eta)
+}
+
 /// Extracts `(flood_dc, seconds, premium)` from either `DcFloodWait` or `FloodWait`.
 pub(super) fn extract_flood_wait(err: &ProtocolError, default_dc: i32) -> Option<(i32, u32, bool)> {
     match *err {
@@ -348,13 +365,14 @@ impl TransferKernel {
 
     /// Emits a download [`TaskProgressSnapshot`] with consistent rate and ETA calculations.
     pub(super) fn emit_download_progress(&self, params: DownloadProgressParams<'_>) {
-        let elapsed_secs = params.started_at.elapsed().as_secs_f64().max(0.001);
-        let newly_downloaded = params.bytes_done.saturating_sub(params.resumed_bytes);
-        let bps = (newly_downloaded as f64 / elapsed_secs) as u64;
-        let eta_seconds = params.eta_seconds.unwrap_or_else(|| {
-            (bps > 0 && params.bytes_done < params.total_bytes)
-                .then(|| (params.total_bytes - params.bytes_done) / bps)
-        });
+        let elapsed_secs = params.started_at.elapsed().as_secs_f64();
+        let (bps, eta) = rate_and_eta(
+            params.bytes_done,
+            params.resumed_bytes,
+            params.total_bytes,
+            elapsed_secs,
+        );
+        let eta_seconds = params.eta_seconds.unwrap_or(eta);
         self.pool.bus().emit_progress(
             TaskProgressSnapshot {
                 task_id: params.task_id,
@@ -373,5 +391,43 @@ impl TransferKernel {
             },
             params.force,
         );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::rate_and_eta;
+
+    #[test]
+    fn resumed_bytes_are_excluded_from_the_rate() {
+        // 1000 bytes done, 600 of them resumed, over 2 seconds: only the 400 freshly
+        // transferred bytes count.
+        let (bps, eta) = rate_and_eta(1000, 600, 2000, 2.0);
+        assert_eq!(bps, 200);
+        assert_eq!(eta, Some(5));
+    }
+
+    #[test]
+    fn zero_elapsed_is_guarded() {
+        let (bps, _) = rate_and_eta(100, 0, 200, 0.0);
+        assert_eq!(bps, 100_000);
+    }
+
+    #[test]
+    fn eta_is_none_when_done_or_rate_is_zero() {
+        let (_, eta_done) = rate_and_eta(2000, 0, 2000, 2.0);
+        assert_eq!(eta_done, None);
+        let (bps, eta_zero) = rate_and_eta(0, 0, 2000, 2.0);
+        assert_eq!(bps, 0);
+        assert_eq!(eta_zero, None);
+    }
+
+    #[test]
+    fn fully_resumed_transfer_does_not_inflate_rate() {
+        // Everything resumed so far: nothing transferred yet, so the rate is zero even
+        // though bytes_done is large.
+        let (bps, eta) = rate_and_eta(900, 900, 1000, 3.0);
+        assert_eq!(bps, 0);
+        assert_eq!(eta, None);
     }
 }
