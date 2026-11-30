@@ -232,6 +232,19 @@ async fn chat_ls_export_short_batch_replies_and_users_admin_skip() {
     assert_eq!(forum.topics[0].title, "Topic 77");
     let tbl = format_chats_table(&all_chats);
     assert!(tbl.contains("Topic 77"));
+    let wide = format_chats_table(&[tdl_engine::ChatDialogRecord {
+        id: 1,
+        dialog_type: "group".into(),
+        visible_name: "中文群组\n名称".into(),
+        username: String::new(),
+        topics: Vec::new(),
+    }]);
+    let row = wide.lines().nth(1).expect("row");
+    assert_eq!(
+        tdl_core::text::display_width(row),
+        12 + 1 + 8 + 1 + 20 + 1 + 20 + 1 + 1
+    );
+    assert!(row.contains("中文群组 名称"));
     assert!(format_chats_json(&all_chats).is_ok());
     assert!(format_chats_jsonl(&all_chats).is_ok());
 

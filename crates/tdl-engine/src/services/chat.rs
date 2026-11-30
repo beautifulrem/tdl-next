@@ -234,38 +234,44 @@ pub(crate) async fn list_chats(
 }
 
 /// Formats dialogs as a fixed-width table matching Go `app/chat/ls.go`.
+///
+/// Columns are padded by terminal display width, so CJK and emoji titles stay aligned,
+/// and untrusted titles are sanitized for single-line display.
 pub fn format_chats_table(dialogs: &[ChatDialogRecord]) -> String {
-    let mut out = String::new();
     use std::fmt::Write as _;
+    use tdl_core::text::{pad_to_width, sanitize_single_line};
+
+    let or_dash = |s: &str| {
+        if s.is_empty() {
+            "-".to_string()
+        } else {
+            s.to_string()
+        }
+    };
+    let mut out = String::new();
     let _ = writeln!(
         out,
         "{:<12} {:<8} {:<20} {:<20} Topics",
         "ID", "Type", "VisibleName", "Username"
     );
     for d in dialogs {
-        let name = if d.visible_name.is_empty() {
-            "-"
-        } else {
-            d.visible_name.as_str()
-        };
-        let uname = if d.username.is_empty() {
-            "-"
-        } else {
-            d.username.as_str()
-        };
         let topics_str = if d.topics.is_empty() {
             "-".to_string()
         } else {
             d.topics
                 .iter()
-                .map(|t| format!("{}:{}", t.id, t.title))
+                .map(|t| format!("{}:{}", t.id, sanitize_single_line(&t.title)))
                 .collect::<Vec<_>>()
                 .join(", ")
         };
         let _ = writeln!(
             out,
-            "{:<12} {:<8} {:<20} {:<20} {}",
-            d.id, d.dialog_type, name, uname, topics_str
+            "{:<12} {:<8} {} {} {}",
+            d.id,
+            d.dialog_type,
+            pad_to_width(&or_dash(&d.visible_name), 20),
+            pad_to_width(&or_dash(&d.username), 20),
+            topics_str
         );
     }
     out
