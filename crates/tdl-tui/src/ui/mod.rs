@@ -274,6 +274,9 @@ fn view_actions(app: &TuiApp) -> Vec<(&'static str, &'static str)> {
             ("L", "log out"),
         ],
     };
+    if app.active_view != TuiView::Accounts && !app.active_account_authenticated() {
+        actions.insert(0, ("c", "sign in"));
+    }
     if app.active_view != TuiView::Network {
         actions.push(("/", "filter"));
     }
@@ -318,8 +321,8 @@ const HELP_RIGHT: [HelpSection; 3] = [
         "Accounts",
         &[
             ("Enter", "switch account"),
-            ("c Q", "sign in / with QR"),
-            ("i", "import Telegram Desktop"),
+            ("c Q", "sign in / with QR (any view)"),
+            ("i", "import Telegram Desktop (any view)"),
             ("L", "log out"),
         ],
     ),

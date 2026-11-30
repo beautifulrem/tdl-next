@@ -11,7 +11,7 @@ use crate::state::{AuthModal, ChatsPaneFocus, StatusBanner, TuiApp, UiCommand};
 use crate::text::sanitize_single_line;
 
 impl TuiApp {
-    fn active_account_authenticated(&self) -> bool {
+    pub(crate) fn active_account_authenticated(&self) -> bool {
         self.accounts
             .iter()
             .any(|a| a.namespace == self.active_namespace && a.authenticated)
@@ -171,7 +171,10 @@ impl TuiApp {
             KeyCode::Char('x') => self.selected_task_id().map(UiCommand::CancelTask),
             KeyCode::Char('d') => self.trigger_selected_chat_download(),
             KeyCode::Enter => self.handle_enter(),
-            KeyCode::Char('c') if self.active_view == TuiView::Accounts => {
+            // Sign-in keys work from every view: they bring the Accounts view forward and
+            // open the flow there, so a signed-out user never has to find view 6 first.
+            KeyCode::Char('c') => {
+                let refresh = self.set_view(TuiView::Accounts);
                 if self.active_account_authenticated() {
                     self.already_signed_in_banner();
                 } else {
@@ -180,12 +183,13 @@ impl TuiApp {
                         phone: String::new(),
                     });
                 }
-                None
+                refresh
             }
-            KeyCode::Char('Q') if self.active_view == TuiView::Accounts => {
+            KeyCode::Char('Q') => {
+                let refresh = self.set_view(TuiView::Accounts);
                 if self.active_account_authenticated() {
                     self.already_signed_in_banner();
-                    None
+                    refresh
                 } else {
                     self.status = None;
                     self.auth_modal = Some(AuthModal::QrLogin {
@@ -196,7 +200,8 @@ impl TuiApp {
                     Some(UiCommand::LoginQrStart)
                 }
             }
-            KeyCode::Char('i') if self.active_view == TuiView::Accounts => {
+            KeyCode::Char('i') => {
+                let refresh = self.set_view(TuiView::Accounts);
                 if self.active_account_authenticated() {
                     self.already_signed_in_banner();
                 } else {
@@ -209,7 +214,7 @@ impl TuiApp {
                         selected_account: 0,
                     });
                 }
-                None
+                refresh
             }
             KeyCode::Char('L') if self.active_view == TuiView::Accounts => {
                 let ns = self
@@ -754,11 +759,44 @@ mod tests {
             app.auth_modal = None;
             app.status = None;
             let cmd = app.handle_key(KeyEvent::new(code, KeyModifiers::NONE));
-            assert!(cmd.is_none());
+            assert!(matches!(cmd, None | Some(UiCommand::RefreshAll)));
             assert!(app.auth_modal.is_none());
             let status = app.status.as_ref().expect("guidance banner");
             assert!(status.is_error);
             assert!(status.message.contains("already signed in"));
+        }
+    }
+
+    #[test]
+    fn sign_in_keys_work_from_any_view() {
+        for view in [
+            TuiView::Transfers,
+            TuiView::Queue,
+            TuiView::Chats,
+            TuiView::Network,
+        ] {
+            let mut app = TuiApp::new(
+                TuiConfig::default(),
+                TuiTheme::from_mode(TuiColorMode::Mono),
+            );
+            app.set_view(view);
+            app.handle_key(KeyEvent::new(KeyCode::Char('c'), KeyModifiers::NONE));
+            assert_eq!(app.active_view, TuiView::Accounts);
+            assert!(matches!(app.auth_modal, Some(AuthModal::PhoneInput { .. })));
+
+            app.auth_modal = None;
+            app.set_view(view);
+            let cmd = app.handle_key(KeyEvent::new(KeyCode::Char('Q'), KeyModifiers::SHIFT));
+            assert!(matches!(cmd, Some(UiCommand::LoginQrStart)));
+            assert!(matches!(app.auth_modal, Some(AuthModal::QrLogin { .. })));
+
+            app.auth_modal = None;
+            app.set_view(view);
+            app.handle_key(KeyEvent::new(KeyCode::Char('i'), KeyModifiers::NONE));
+            assert!(matches!(
+                app.auth_modal,
+                Some(AuthModal::TdataImport { .. })
+            ));
         }
     }
 
