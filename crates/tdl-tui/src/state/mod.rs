@@ -21,6 +21,8 @@ pub use types::{
 
 /// Maximum number of throughput samples retained for the Network sparkline.
 const MAX_THROUGHPUT_SAMPLES: usize = 60;
+/// Info toasts stay for about five seconds at the default 100 ms tick; errors stay until replaced.
+const TOAST_TICKS: u64 = 50;
 /// Maximum number of rate-limit events retained in diagnostics history.
 const MAX_RATE_LIMIT_EVENTS: usize = 50;
 
@@ -41,6 +43,8 @@ pub struct TuiApp {
     pub filter_query: String,
     pub auth_modal: Option<AuthModal>,
     pub status: Option<StatusBanner>,
+    /// The info toast on screen and the tick it appeared on.
+    toast: Option<(String, u64)>,
     pub show_transfer_detail: bool,
 
     // View 1 & 2: Transfers & Queue
@@ -110,6 +114,7 @@ impl TuiApp {
             filter_query: String::new(),
             auth_modal: None,
             status: None,
+            toast: None,
             show_transfer_detail: true,
             auth_pending: false,
             ticks: 0,
@@ -215,13 +220,32 @@ impl TuiApp {
     }
 
     /// Periodic tick hook: advances spinners and samples throughput for the Network sparkline.
-    pub fn on_tick(&mut self) {
+    /// Advances animation time and the throughput history. Returns true when an info
+    /// toast expired, so the caller redraws.
+    pub fn on_tick(&mut self) -> bool {
         self.ticks = self.ticks.wrapping_add(1);
+        let info = self
+            .status
+            .as_ref()
+            .filter(|b| !b.is_error)
+            .map(|b| &b.message);
+        let mut expired = false;
+        match (&self.toast, info) {
+            (Some((shown, since)), Some(msg)) if shown == msg => {
+                if self.ticks.wrapping_sub(*since) >= TOAST_TICKS {
+                    self.status = None;
+                    self.toast = None;
+                    expired = true;
+                }
+            }
+            (_, msg) => self.toast = msg.map(|m| (m.clone(), self.ticks)),
+        }
         let total_bps = self.total_speed();
         if self.throughput_history.len() >= MAX_THROUGHPUT_SAMPLES {
             self.throughput_history.pop_front();
         }
         self.throughput_history.push_back(total_bps);
+        expired
     }
 
     /// Bytes done and total for a task, preferring live progress over the persisted bitmap.
@@ -836,6 +860,23 @@ mod tests {
             app.queue_selected, 1,
             "selection must clamp to the shown rows"
         );
+    }
+
+    #[test]
+    fn info_toasts_expire_and_errors_stay() {
+        let mut app = TuiApp::new(
+            TuiConfig::default(),
+            TuiTheme::from_mode(TuiColorMode::Mono),
+        );
+        for is_error in [false, true] {
+            app.status = Some(StatusBanner {
+                is_error,
+                message: "saved".into(),
+            });
+            let expired = (0..=TOAST_TICKS).any(|_| app.on_tick());
+            assert_eq!(expired, !is_error);
+            assert_eq!(app.status.is_none(), !is_error);
+        }
     }
 
     #[test]

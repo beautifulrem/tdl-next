@@ -20,7 +20,7 @@ Requires an interactive terminal on both `stdin` and `stdout` (exits with code `
 ## Layout
 
 - The header lists the six views, the combined transfer speed, and the active namespace. Narrow terminals keep only the current view's name, then drop the speed.
-- The footer shows the keys that act on the current view, with `? help` on the right. Confirmations and errors replace the hints; a kept `/` filter stays visible beside them.
+- The footer shows the keys that act on the current view, with `? help` on the right. Confirmations replace the hints for about five seconds and errors stay until replaced; a kept `/` filter stays visible beside them.
 - Lists share one layout: a dim column header, a state glyph (spinner while running, `○` queued, `‖` paused, `◷` waiting on a rate limit, `✓` done, `✗` failed, `⊘` canceled), and reverse-video selection.
 
 ## Views

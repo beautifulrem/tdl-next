@@ -356,7 +356,7 @@ where
                 }
             }
             _ = tick_interval.tick() => {
-                app.on_tick();
+                dirty |= app.on_tick();
                 if matches!(app.auth_modal, Some(AuthModal::QrLogin { ref login_url, .. }) if !login_url.is_empty())
                     && last_qr_poll.is_none_or(|at| at.elapsed() >= Duration::from_secs(3))
                     && !worker_closed
