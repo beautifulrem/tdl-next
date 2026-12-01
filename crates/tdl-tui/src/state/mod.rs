@@ -1227,6 +1227,22 @@ mod tests {
         );
     }
 
+    #[test]
+    fn tasks_without_a_name_show_the_same_label_in_every_view() {
+        for kind in [
+            TransferKind::Download,
+            TransferKind::Upload,
+            TransferKind::Forward,
+        ] {
+            let task = TransferTask::new(Namespace::default(), kind, 10, 1_700_000_000);
+            assert_eq!(
+                task_name(&task),
+                format!("task-{}", &task.id.to_string()[..8]),
+                "{kind:?}"
+            );
+        }
+    }
+
     /// One update of each namespaced kind, tagged with `ns`. `AuthPasswordRequired` is left
     /// out: its 2FA challenge can only be built by the engine.
     fn namespaced_updates(ns: &Namespace) -> Vec<WorkerUpdate> {

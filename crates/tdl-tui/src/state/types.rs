@@ -425,11 +425,7 @@ pub fn task_name(task: &TransferTask) -> String {
     if let Some(ref dest) = task.destination {
         return sanitize_single_line(&dest.display().to_string());
     }
-    match task.kind {
-        TransferKind::Download => format!("dl-{}", &task.id.to_string()[..8]),
-        TransferKind::Upload => format!("up-{}", &task.id.to_string()[..8]),
-        TransferKind::Forward => format!("fwd-{}", &task.id.to_string()[..8]),
-    }
+    task_label(task.id)
 }
 
 /// Label for a task with nothing better to show: `task-` and the first eight characters of
