@@ -254,6 +254,7 @@ impl ServeMediaRangeReader {
         let mut total_expirations = 0u32;
         let mut retries = 0u32;
         let mut flood_retries = 0u32;
+        let mut migrates = 0u32;
         const MAX_SERVE_FLOOD_RETRIES: u32 = 5;
         let mut force_master = false;
         let align_bytes = ChunkAlign::Standard4KiB.bytes();
@@ -316,6 +317,7 @@ impl ServeMediaRangeReader {
                 Ok(chunk) => {
                     retries = 0;
                     flood_retries = 0;
+                    migrates = 0;
                     if chunk.bytes.is_empty() {
                         if redirect_opt.is_some() && !force_master {
                             force_master = true;
@@ -366,6 +368,7 @@ impl ServeMediaRangeReader {
                     *self.cdn_redirect.write().await = Some(*redirect);
                 }
                 Err(ProtocolError::FileMigrate { dc_id: target_dc }) => {
+                    crate::scheduler::download_common::count_file_migrate(&mut migrates, cur)?;
                     let mut guard = self.location.write().await;
                     *guard = guard.with_dc_id(target_dc);
                 }

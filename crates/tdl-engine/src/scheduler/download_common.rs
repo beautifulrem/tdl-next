@@ -70,6 +70,24 @@ pub(super) fn rate_and_eta(
     (bps, eta)
 }
 
+/// How many `FILE_MIGRATE_X` answers one chunk request may follow before it fails: a
+/// migration moves the file to its home DC once, so more than this is a DC that keeps
+/// redirecting and would otherwise be retried forever.
+const MAX_FILE_MIGRATES: u32 = 3;
+
+/// Counts one `FILE_MIGRATE_X` answer for the request at `offset`, failing once
+/// [`MAX_FILE_MIGRATES`] is exceeded.
+pub(crate) fn count_file_migrate(migrates: &mut u32, offset: u64) -> Result<(), EngineError> {
+    *migrates += 1;
+    if *migrates > MAX_FILE_MIGRATES {
+        return Err(EngineError::Protocol(format!(
+            "request at offset {offset} was redirected by FILE_MIGRATE more than \
+             {MAX_FILE_MIGRATES} times"
+        )));
+    }
+    Ok(())
+}
+
 /// Capped exponential backoff for transient disconnects: 50ms doubling up to 2s.
 pub(crate) fn disconnect_backoff(retries: u32) -> Duration {
     Duration::from_millis((50u64 << retries.saturating_sub(1).min(5)).min(2000))

@@ -5,7 +5,8 @@ use tdl_core::{ChunkBitmap, TransferState, TransferTask};
 use tdl_protocol::{CdnRedirectInfo, ProtocolError};
 
 use super::download_common::{
-    ChunkFetchParams, DownloadProgressParams, FloodStateTarget, extract_flood_wait,
+    ChunkFetchParams, DownloadProgressParams, FloodStateTarget, count_file_migrate,
+    extract_flood_wait,
 };
 use super::resume::{clamp_unknown_size_limit, now_unix_ms, select_matching_media};
 use super::{KernelDownloadRequest, KernelDownloadResult, TransferKernel};
@@ -47,6 +48,7 @@ impl TransferKernel {
         let mut refreshes = 0u32;
         let mut retries = 0u32;
         let mut flood_retries = 0u32;
+        let mut migrates = 0u32;
         let max_flood_retries = self.config.max_chunk_retries.max(3);
         let mut chunks_done = 0u64;
         let started_at = Instant::now();
@@ -80,6 +82,7 @@ impl TransferKernel {
                 Ok(chunk) => {
                     retries = 0;
                     flood_retries = 0;
+                    migrates = 0;
                     self.pool.adaptive().on_chunk_success(
                         effective_dc,
                         req_start.elapsed(),
@@ -172,6 +175,7 @@ impl TransferKernel {
                     cdn_redirect = Some(*redirect);
                 }
                 Err(ProtocolError::FileMigrate { dc_id: target_dc }) => {
+                    count_file_migrate(&mut migrates, offset)?;
                     loc = loc.with_dc_id(target_dc);
                 }
                 Err(ProtocolError::FileReferenceExpired) => {

@@ -13,7 +13,7 @@ use tdl_protocol::{CdnRedirectInfo, FileLocation, ProtocolError};
 use tokio::sync::{Mutex, RwLock};
 use tokio::task::JoinSet;
 
-use super::download_common::{ChunkFetchParams, extract_flood_wait};
+use super::download_common::{ChunkFetchParams, count_file_migrate, extract_flood_wait};
 use super::resume::{now_unix_ms, plan_gap_chunks};
 use super::{ActiveWorkerGuard, KernelDownloadRequest, KernelDownloadResult, TransferKernel};
 use crate::cancel::CancelToken;
@@ -282,6 +282,7 @@ impl TransferKernel {
         let max_flood_retries = shared.max_chunk_retries.max(3);
         let mut transient_retries = 0u32;
         let mut flood_retries = 0u32;
+        let mut migrates = 0u32;
         loop {
             if cancel.is_cancelled() {
                 return Err(EngineError::Canceled);
@@ -446,6 +447,7 @@ impl TransferKernel {
                     continue;
                 }
                 Err(ProtocolError::FileMigrate { dc_id: target_dc }) => {
+                    count_file_migrate(&mut migrates, spec.offset)?;
                     let mut loc_guard = shared.location.write().await;
                     let updated = loc_guard.with_dc_id(target_dc);
                     *loc_guard = updated.clone();

@@ -8,7 +8,9 @@ use tdl_core::{
     AppConfig, MediaDescriptor, Namespace, OriginRef, PeerIdKind, PeerRefData, TransferKind,
     TransferState,
 };
-use tdl_engine::{EngineConfig, EngineError, EngineHandle, KernelDownloadRequest};
+use tdl_engine::{
+    CancelToken, EngineConfig, EngineError, EngineHandle, KernelDownloadRequest, ServeMediaEntry,
+};
 use tdl_protocol::{
     BackendConfig, DownloadChunk, FileLocation, GrammersBackend, LaneLease, MediaPool,
     MtprotoBackend, ProtocolError, TakeoutSessionId,
@@ -36,6 +38,10 @@ enum ChunkFaultMode {
     /// Answers every request with at most `max_len` bytes, never 4 KiB aligned.
     Short {
         max_len: usize,
+    },
+    /// Answers every request with `FILE_MIGRATE_X`.
+    Migrate {
+        dc_id: i32,
     },
 }
 
@@ -99,6 +105,7 @@ impl InMemHooks for FaultChunkHook {
                 file_type: "application/octet-stream".into(),
                 mtime: 0,
             }),
+            ChunkFaultMode::Migrate { dc_id } => Err(ProtocolError::FileMigrate { dc_id: *dc_id }),
         };
         Some(res)
     }
@@ -338,6 +345,80 @@ async fn premature_eof_and_short_master_chunks_are_integrity_errors() {
     );
     eng_short.shutdown().await.expect("shutdown");
     back_short.shutdown().await;
+}
+
+/// Awaits `op` on the runtime, canceling `cancel` and failing if it has not finished in time.
+async fn finish_or_cancel<T: Send + 'static>(
+    what: &str,
+    cancel: &CancelToken,
+    op: impl std::future::Future<Output = T> + Send + 'static,
+) -> T {
+    let handle = tokio::spawn(op);
+    match tokio::time::timeout(Duration::from_secs(10), handle).await {
+        Ok(joined) => joined.expect("join"),
+        Err(_) => {
+            cancel.cancel();
+            panic!("{what} kept following FILE_MIGRATE instead of failing");
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn endless_file_migrate_fails_instead_of_looping() {
+    let cluster = MockTelegramCluster::start().await;
+    let (tmp, engine, backend) =
+        setup_fault_engine(&cluster, ChunkFaultMode::Migrate { dc_id: 1 }).await;
+    let out_dir = tmp.path().join("out");
+
+    for (name, size) in [("known.bin", Some(8_192)), ("stream.bin", None)] {
+        let cancel = engine.cancel_token();
+        let eng = engine.clone();
+        let req = KernelDownloadRequest {
+            task_id: None,
+            namespace: Namespace::default(),
+            media: dummy_media(size, name),
+            base_dir: out_dir.clone(),
+            relative_path: PathBuf::from(name),
+            create_base_dir: true,
+            overwrite: true,
+            restart: false,
+            pause_on_cancel: true,
+            takeout: None,
+        };
+        let op_cancel = cancel.clone();
+        let res = finish_or_cancel(name, &cancel, async move {
+            eng.run_download(req, op_cancel).await
+        })
+        .await;
+        assert!(
+            matches!(res, Err(EngineError::Protocol(ref msg)) if msg.contains("FILE_MIGRATE")),
+            "{name}: got {res:?}"
+        );
+    }
+
+    let entry = ServeMediaEntry {
+        dialog_id: 2001,
+        message_id: 1,
+        file_name: "serve.bin".into(),
+        mime_type: "application/octet-stream".into(),
+        total_size: 8_192,
+        mtime: None,
+        media: dummy_media(Some(8_192), "serve.bin"),
+    };
+    let reader = engine.open_serve_reader(entry);
+    let cancel = engine.cancel_token();
+    let op_cancel = cancel.clone();
+    let res = finish_or_cancel("serve reader", &cancel, async move {
+        reader.read_range(0, 4_096, &op_cancel).await
+    })
+    .await;
+    assert!(
+        matches!(res, Err(EngineError::Protocol(ref msg)) if msg.contains("FILE_MIGRATE")),
+        "serve: got {res:?}"
+    );
+
+    engine.shutdown().await.expect("shutdown");
+    backend.shutdown().await;
 }
 
 #[tokio::test]
