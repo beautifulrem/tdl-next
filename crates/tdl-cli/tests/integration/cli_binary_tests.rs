@@ -486,3 +486,68 @@ fn json_and_jsonl_output_keep_their_exact_bytes() {
         serde_json::to_string_pretty(&value).expect("pretty") + "\n"
     );
 }
+
+/// `login -T code` on an account with a 2FA password prints the password hint on stderr,
+/// reads the password after the code, and prints the login receipt or JSON summary.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn code_login_with_a_two_factor_password_shows_the_hint_and_signs_in() {
+    use std::io::Write as _;
+    use std::process::Stdio;
+
+    let cluster = tdl_testkit::MockTelegramCluster::start().await;
+    cluster
+        .configure_auth(|cfg| {
+            cfg.require_2fa = true;
+            cfg.srp_password = Some(b"hunter2".to_vec());
+            cfg.srp_hint = Some("pet name".to_string());
+        })
+        .await;
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let login = |extra: &[&str]| {
+        let mut child = Command::new(env!("CARGO_BIN_EXE_tdln"))
+            .args(["login", "-T", "code"])
+            .args(extra)
+            .env("HOME", tmp.path())
+            .env("TDLN_DATA_DIR", tmp.path())
+            .env("TDLN_DISABLE_KEYRING", "1")
+            .env(
+                "TDLN_MTPROTO_ENDPOINT",
+                cluster.dc1_primary.addr.to_string(),
+            )
+            .env("TDLN_TEST_DC_PUBKEY", cluster.dc_public_key_pem())
+            .env("TDLN_TEST_CDN_PUBKEY", cluster.cdn_public_key_pem())
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("spawn tdln login");
+        child
+            .stdin
+            .take()
+            .expect("stdin")
+            .write_all(b"+1234567890\n12345\nhunter2\n")
+            .expect("write login answers");
+        let out = child.wait_with_output().expect("wait login");
+        let stderr = String::from_utf8_lossy(&out.stderr).into_owned();
+        assert!(out.status.success(), "{stderr}");
+        assert!(stderr.contains("2FA password hint: pet name"), "{stderr}");
+        String::from_utf8(out.stdout).expect("utf8 stdout")
+    };
+
+    assert_eq!(
+        login(&[]),
+        "Logged in to namespace 'default' · user 42001 · @mock_user · home DC 1\n"
+    );
+    let summary: serde_json::Value =
+        serde_json::from_str(&login(&["-n", "second", "--jsonl"])).expect("json summary");
+    assert_eq!(
+        summary,
+        serde_json::json!({
+            "namespace": "second",
+            "user_id": 42001,
+            "username": "mock_user",
+            "home_dc": 1,
+            "method": "code",
+        })
+    );
+}
