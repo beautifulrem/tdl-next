@@ -378,6 +378,53 @@ async fn cancel_all_stops_active_transfers_but_not_later_ones() {
 }
 
 #[tokio::test]
+async fn dropping_a_running_download_lets_cancel_task_reach_its_row() {
+    let cluster = MockTelegramCluster::start().await;
+    let payload = MockTelegramCluster::deterministic_bytes(2 * 1024 * 1024, 0x4D);
+    let loc = cluster.seed_file(5201, payload.clone()).await;
+    cluster
+        .faults
+        .update(|f| f.chunk_delay = Some(Duration::from_millis(60)))
+        .await;
+    let app = AppConfig {
+        threads: 1,
+        ..AppConfig::default()
+    };
+    let (tmp, engine, backend) = setup_engine(&cluster, app).await;
+    let out_dir = tmp.path().join("out");
+    std::fs::create_dir_all(&out_dir).expect("mkdir");
+
+    let id = TransferId::new();
+    let req = download_request_for_file(
+        Some(id),
+        out_dir,
+        "dropped.bin",
+        payload.len() as u64,
+        loc,
+        true,
+        true,
+    );
+    let mut rx = engine.subscribe();
+    let eng = engine.clone();
+    let running = tokio::spawn(async move { eng.run_download(req, eng.cancel_token()).await });
+    while let Ok(ev) = rx.recv().await {
+        if matches!(ev, EngineEvent::TransferProgress(ref p) if p.task_id == id) {
+            break;
+        }
+    }
+    // Aborting drops the transfer future mid-chunk, leaving its row Running.
+    running.abort();
+    assert!(running.await.is_err_and(|e| e.is_cancelled()));
+
+    engine.cancel_task(id).await.expect("cancel_task");
+    let task = engine.get_task(id).await.expect("get_task").expect("task");
+    assert_eq!(task.state, TransferState::Canceled);
+
+    engine.shutdown().await.expect("shutdown");
+    backend.shutdown().await;
+}
+
+#[tokio::test]
 async fn bounded_disk_writer_backpressure_and_upload_fault_resume() {
     let cluster = MockTelegramCluster::start().await;
     let payload = MockTelegramCluster::deterministic_bytes(4 * 1024 * 1024, 0x88);

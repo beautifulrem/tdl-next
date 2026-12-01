@@ -9,7 +9,7 @@ use tdl_storage::{
     CachedPeerRecord, ReconcileReport, RecoverReport, SecretStore, StorageHandle,
     TransferHistoryEntry,
 };
-use tokio::sync::{Mutex, RwLock, broadcast};
+use tokio::sync::{Mutex, broadcast};
 
 use crate::cancel::CancelToken;
 use crate::config::EngineConfig;
@@ -55,7 +55,7 @@ pub(crate) struct EngineInner {
     pub(crate) kernel: TransferKernel,
     pub(crate) bus: EngineEventBus,
     pub(crate) root_cancel: CancelToken,
-    active_tasks: RwLock<HashMap<TransferId, Arc<TaskControl>>>,
+    active_tasks: StdMutex<HashMap<TransferId, Arc<TaskControl>>>,
     active_destinations: StdMutex<HashSet<DestCollisionKey>>,
     takeout_manager: Mutex<Option<(TakeoutConfig, Arc<TakeoutManager>)>>,
     ntp_offset_ms: AtomicI64,
@@ -109,7 +109,7 @@ impl EngineHandle {
                 kernel,
                 bus,
                 root_cancel: CancelToken::new(),
-                active_tasks: RwLock::new(HashMap::new()),
+                active_tasks: StdMutex::new(HashMap::new()),
                 active_destinations: StdMutex::new(HashSet::new()),
                 takeout_manager: Mutex::new(None),
                 ntp_offset_ms: AtomicI64::new(0),
@@ -279,7 +279,7 @@ impl EngineHandle {
 
     /// Pauses an active or queued task so it can be resumed later.
     pub async fn pause_task(&self, id: TransferId) -> Result<(), EngineError> {
-        if let Some(ctrl) = self.inner.active_tasks.read().await.get(&id).cloned() {
+        if let Some(ctrl) = self.active_task(id) {
             ctrl.force_cancel_terminal.store(false, Ordering::Release);
             ctrl.cancel.cancel();
             return Ok(());
@@ -348,7 +348,7 @@ impl EngineHandle {
 
     /// Permanently cancels a task (transitioning to `Canceled`).
     pub async fn cancel_task(&self, id: TransferId) -> Result<(), EngineError> {
-        if let Some(ctrl) = self.inner.active_tasks.read().await.get(&id).cloned() {
+        if let Some(ctrl) = self.active_task(id) {
             ctrl.force_cancel_terminal.store(true, Ordering::Release);
             ctrl.cancel.cancel();
             return Ok(());
@@ -398,14 +398,23 @@ impl EngineHandle {
         let controls: Vec<Arc<TaskControl>> = self
             .inner
             .active_tasks
-            .read()
-            .await
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
             .values()
             .cloned()
             .collect();
         for ctrl in controls {
             ctrl.cancel.cancel();
         }
+    }
+
+    fn active_task(&self, id: TransferId) -> Option<Arc<TaskControl>> {
+        self.inner
+            .active_tasks
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&id)
+            .cloned()
     }
 
     /// Acquires an RAII [`TakeoutLease`] for `config`, cooperatively handling `TAKEOUT_INIT_DELAY_X`.

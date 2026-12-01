@@ -47,6 +47,46 @@ impl Drop for ActiveDestGuard {
     }
 }
 
+/// Keeps a running transfer's [`TaskControl`] registered until the transfer ends or its future is
+/// dropped, so pause/cancel never reach a control nothing listens to.
+struct ActiveTaskGuard<'a> {
+    inner: &'a EngineInner,
+    task_id: TransferId,
+    ctrl: Arc<TaskControl>,
+}
+
+impl<'a> ActiveTaskGuard<'a> {
+    fn register(inner: &'a EngineInner, task_id: TransferId, ctrl: Arc<TaskControl>) -> Self {
+        inner
+            .active_tasks
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(task_id, Arc::clone(&ctrl));
+        Self {
+            inner,
+            task_id,
+            ctrl,
+        }
+    }
+}
+
+impl Drop for ActiveTaskGuard<'_> {
+    fn drop(&mut self) {
+        let mut tasks = self
+            .inner
+            .active_tasks
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        // A later run of the same task may have replaced this registration.
+        if tasks
+            .get(&self.task_id)
+            .is_some_and(|ctrl| Arc::ptr_eq(ctrl, &self.ctrl))
+        {
+            tasks.remove(&self.task_id);
+        }
+    }
+}
+
 impl EngineHandle {
     fn acquire_active_dest_guard(&self, dest: &Path) -> Result<ActiveDestGuard, EngineError> {
         let key = dest_collision_key(dest);
@@ -119,24 +159,18 @@ impl EngineHandle {
             cancel: task_cancel.clone(),
             force_cancel_terminal: AtomicBool::new(false),
         });
-        self.inner
-            .active_tasks
-            .write()
-            .await
-            .insert(task_id, Arc::clone(&ctrl));
+        let registration = ActiveTaskGuard::register(&self.inner, task_id, Arc::clone(&ctrl));
 
-        let forward_cancel = tokio::spawn({
-            let caller = cancel.clone();
-            let tc = task_cancel.clone();
-            async move {
-                caller.cancelled().await;
-                tc.cancel();
+        let mut op = std::pin::pin!(op(task_cancel.clone()));
+        let res = tokio::select! {
+            res = op.as_mut() => res,
+            () = cancel.cancelled() => {
+                // Let the transfer persist its paused or canceled state before returning.
+                task_cancel.cancel();
+                op.await
             }
-        });
-
-        let res = op(task_cancel).await;
-        forward_cancel.abort();
-        self.inner.active_tasks.write().await.remove(&task_id);
+        };
+        drop(registration);
 
         if matches!(res, Err(EngineError::Canceled)) {
             self.finalize_forced_cancel(task_id, &ctrl).await;
