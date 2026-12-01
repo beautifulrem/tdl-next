@@ -40,6 +40,9 @@ pub struct TuiApp {
     pub show_help: bool,
     /// A submitted login step awaits the worker; the auth modal ignores input until it answers.
     pub auth_pending: bool,
+    /// A login step whose dialog was closed with Esc still awaits its answer. Answers carry
+    /// no request id, so that answer is dropped when it arrives and a new step waits for it.
+    pub(crate) auth_step_abandoned: bool,
     pub filter_active: bool,
     pub filter_query: String,
     pub auth_modal: Option<AuthModal>,
@@ -118,6 +121,7 @@ impl TuiApp {
             toast: None,
             show_transfer_detail: true,
             auth_pending: false,
+            auth_step_abandoned: false,
             ticks: 0,
             fx: crate::fx::Fx::default(),
             fx_regions: crate::fx::Regions::default(),
@@ -190,6 +194,8 @@ impl TuiApp {
         self.dialogs_error = None;
         self.chats_focus = ChatsPaneFocus::ChatsList;
         self.auth_modal = None;
+        // The abandoned step's answer is tagged with the account left behind and never arrives.
+        self.auth_step_abandoned = false;
         self.pool_telemetry = DcPoolTelemetry::default();
         self.ntp_offset_ms = None;
         self.doctor_report = None;
@@ -495,6 +501,13 @@ impl TuiApp {
         }
         match upd {
             WorkerUpdate::EngineEvent(ev) => return self.apply_engine_event(*ev),
+            WorkerUpdate::AuthFailed { .. }
+            | WorkerUpdate::AuthCodeSent { .. }
+            | WorkerUpdate::AuthPasswordRequired { .. }
+                if self.auth_step_abandoned =>
+            {
+                self.auth_step_abandoned = false;
+            }
             WorkerUpdate::AuthFailed { message, .. } => {
                 self.auth_pending = false;
                 match &mut self.auth_modal {
@@ -530,6 +543,7 @@ impl TuiApp {
             WorkerUpdate::AuthCompleted(info) => {
                 if info.namespace == self.active_namespace {
                     self.auth_pending = false;
+                    self.auth_step_abandoned = false;
                     self.auth_modal = None;
                     self.dialogs_error = None;
                 }

@@ -406,6 +406,7 @@ impl TuiApp {
     fn handle_auth_modal_key(&mut self, key: KeyEvent) -> Option<UiCommand> {
         if key.code == KeyCode::Esc {
             self.auth_modal = None;
+            self.auth_step_abandoned |= self.auth_pending;
             self.auth_pending = false;
             return None;
         }
@@ -535,9 +536,7 @@ impl TuiApp {
                 _ => None,
             },
         };
-        // Network round trips take seconds; drop input until the worker answers so a second
-        // Enter cannot resend the step (or send text typed into a field that is about to change).
-        self.auth_pending = matches!(
+        let sends_step = matches!(
             cmd,
             Some(
                 UiCommand::LoginCodeStart { .. }
@@ -545,6 +544,17 @@ impl TuiApp {
                     | UiCommand::LoginPassword { .. }
             )
         );
+        // One step at a time: the next answer must belong to the step that is on screen.
+        if sends_step && self.auth_step_abandoned {
+            self.set_status(
+                false,
+                "Telegram has not answered the closed sign-in step yet; try again in a moment",
+            );
+            return None;
+        }
+        // Network round trips take seconds; drop input until the worker answers so a second
+        // Enter cannot resend the step (or send text typed into a field that is about to change).
+        self.auth_pending = sends_step;
         cmd
     }
 }
@@ -866,6 +876,65 @@ mod tests {
             app.auth_modal,
             Some(AuthModal::PhoneInput { ref phone }) if phone.is_empty()
         ));
+    }
+
+    #[test]
+    fn a_step_sent_again_after_esc_gets_its_own_answer() {
+        let key = |code| KeyEvent::new(code, KeyModifiers::NONE);
+        let token = |hash: &str| tdl_protocol::CodeToken {
+            phone: "+15550100".to_string(),
+            phone_code_hash: hash.to_string(),
+        };
+        let late_answers = [
+            WorkerUpdate::AuthCodeSent {
+                namespace: Namespace::default(),
+                token: token("abandoned"),
+            },
+            WorkerUpdate::AuthFailed {
+                namespace: Namespace::default(),
+                message: "Login failed: answer to the abandoned step".to_string(),
+            },
+        ];
+        for late in late_answers {
+            let label = format!("{late:?}");
+            let mut app = TuiApp::new(
+                TuiConfig::default(),
+                TuiTheme::from_mode(TuiColorMode::Mono),
+            );
+            app.handle_key(key(KeyCode::Char('c')));
+            assert!(app.handle_paste("+15550100"));
+            assert!(app.handle_key(key(KeyCode::Enter)).is_some(), "{label}");
+            app.handle_key(key(KeyCode::Esc));
+
+            // Sending again waits for the closed step's answer, keeping what was typed.
+            app.handle_key(key(KeyCode::Char('c')));
+            assert!(app.handle_paste("+15550100"));
+            assert!(app.handle_key(key(KeyCode::Enter)).is_none(), "{label}");
+            assert!(!app.auth_pending, "{label}");
+
+            app.apply_worker_update(late);
+            assert!(
+                matches!(app.auth_modal, Some(AuthModal::PhoneInput { ref phone }) if phone == "+15550100"),
+                "{label}"
+            );
+            assert!(!app.status.as_ref().is_some_and(|s| s.is_error), "{label}");
+
+            assert!(matches!(
+                app.handle_key(key(KeyCode::Enter)),
+                Some(UiCommand::LoginCodeStart { .. })
+            ));
+            app.apply_worker_update(WorkerUpdate::AuthCodeSent {
+                namespace: Namespace::default(),
+                token: token("current"),
+            });
+            assert!(
+                matches!(
+                    app.auth_modal,
+                    Some(AuthModal::CodeInput { ref token, .. }) if token.phone_code_hash == "current"
+                ),
+                "{label}"
+            );
+        }
     }
 
     #[test]

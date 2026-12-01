@@ -43,6 +43,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 - TUI: an account switch the busy background worker could not take returns the screen to the current account instead of showing the new one while commands still ran on the old one.
 - TUI: list filters match the state words shown on screen (`/done` finds completed transfers).
 - TUI: a sign-in dialog closed with Esc stays closed when Telegram answers late.
+- TUI: a sign-in step sent again after closing its dialog waits for the closed step's answer, so that answer can no longer take the place of the new one.
 - TUI: quitting while a Telegram request hangs lets the background worker save its state and close connections instead of cutting it off.
 - TUI: the background worker shuts down when the first frame fails to draw.
 - TUI: a task with no file name shows the same `task-xxxxxxxx` label in every view.
