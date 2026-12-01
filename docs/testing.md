@@ -27,7 +27,7 @@ cargo test -p tdl-cli --no-default-features --features tui --locked
 cargo test -p tdl-cli --no-default-features --features serve --locked
 cargo deny check
 
-# Offline E2E harness selftests & Tiers 1-5
+# Offline E2E harness selftests & Tiers 1-4
 cargo build --locked --bin tdln --bin tdl-mock-dc
 TDLN_BIN="$PWD/target/debug/tdln" TDL_MOCK_DC_BIN="$PWD/target/debug/tdl-mock-dc" \
   ./tests/e2e/run_e2e.sh -m selftest -v
@@ -64,10 +64,9 @@ Target a single crate with `cargo test -p <crate> --locked` (for example `cargo 
 | Pytest marker | Directory | Scope |
 |---|---|---|
 | `tier1` | `tier1/` | Happy-path contracts across login, transfers, chat export, `--serve`, backups, CLI JSON, and TUI. |
-| `tier2` | `tier2/` | Boundary, security, and fault injection (`SIGKILL` resume, `ENOSPC`, tampered CDN `FileHash`, symlink/path traversal, untrusted proxy TLS, `FILE_REFERENCE_EXPIRED`, `FLOOD_WAIT`). |
+| `tier2` | `tier2/` | Boundary, security, and fault injection (`SIGKILL` resume, `ENOSPC`, tampered CDN `FileHash`, symlink/path traversal, untrusted proxy TLS, `FILE_REFERENCE_EXPIRED`, `FLOOD_WAIT`, `SIGINT`/`SIGTERM` during an encrypted `backup` prompt). |
 | `tier3` | `tier3/` | Pairwise feature combinations (filters, templates, proxies, namespaces, Takeout). |
-| `tier4` | `tier4/` | Multi-step real-world workflows and self-update/extension posture. |
-| `tier5` | `tier5/` | Encrypted backup PTY signal (`SIGINT` / `SIGTERM`) terminal-state restoration. |
+| `tier4` | `tier4/` | Multi-step real-world workflows. |
 | `selftest` | `harness_selftest/` | Self-tests for `tdl-mock-dc` control endpoints, `tdata` builders, and PTY driver. |
 | `live_telegram` | `live/` | Opt-in tests against production Telegram DCs (skipped unless enabled). |
 
@@ -98,4 +97,4 @@ Full live environment variable reference: [`tests/e2e/live/README.md`](../tests/
 | `lint-and-policy` | `ubuntu-24.04` | `cargo fmt --check`, `cargo clippy --locked -D warnings` (workspace, CLI feature subsets, `benches/rust_baseline`), `cargo-deny`, `shellcheck`, PowerShell AST parse, `stage-npm.py --self-test`, `actionlint`. |
 | `rust-test` | `ubuntu-24.04`, `macos-latest`, `windows-latest` | `cargo test --workspace --locked`, plus `tdl-cli` feature-subset tests on Linux. |
 | `cross-check` | `macos-latest`, `ubuntu-24.04` | `cargo check --workspace --all-targets --locked` for cross targets `x86_64-apple-darwin` and `aarch64-unknown-linux-gnu`. |
-| `e2e-offline` | `ubuntu-24.04` | Parallel build of `tdln` + `tdl-mock-dc`, followed by locked `uv` pytest runs of `selftest` and offline Tiers 1–5. |
+| `e2e-offline` | `ubuntu-24.04` | Parallel build of `tdln` + `tdl-mock-dc`, followed by locked `uv` pytest runs of `selftest` and offline Tiers 1–4. |

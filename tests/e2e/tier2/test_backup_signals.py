@@ -1,4 +1,4 @@
-"""Tier 5: `backup` handles SIGINT/SIGTERM cleanly with deterministic exit codes."""
+"""`backup --encrypt` exits 143/130 on SIGTERM/SIGINT at its passphrase prompt."""
 
 from __future__ import annotations
 
@@ -17,7 +17,7 @@ if TYPE_CHECKING:
     from conftest import Sandbox
     from harness.cli import TdlRunner
 
-pytestmark = pytest.mark.tier5
+pytestmark = pytest.mark.tier2
 
 
 def _read_stderr_until(proc: object, needle: bytes, timeout: float = 10.0) -> bytes:
@@ -42,7 +42,7 @@ def _read_stderr_until(proc: object, needle: bytes, timeout: float = 10.0) -> by
     )
 
 
-def test_t5_backup_encrypt_sigterm_at_prompt_exits_143(
+def test_backup_encrypt_sigterm_at_prompt_exits_143(
     runner: TdlRunner,
     sandbox: Sandbox,
 ) -> None:
@@ -74,7 +74,7 @@ def test_t5_backup_encrypt_sigterm_at_prompt_exits_143(
     assert not out_file.exists()
 
 
-def test_t5_backup_encrypt_pty_sigint_exits_130_and_restores_termios(
+def test_backup_encrypt_pty_sigint_exits_130_and_restores_termios(
     tdl_bin: Path,
     sandbox: Sandbox,
 ) -> None:

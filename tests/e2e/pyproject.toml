@@ -12,7 +12,7 @@ dependencies = [
 [tool.pytest.ini_options]
 strict_xfail = true
 pythonpath = ["."]
-testpaths = ["harness_selftest", "tier1", "tier2", "tier3", "tier4", "tier5", "live"]
+testpaths = ["harness_selftest", "tier1", "tier2", "tier3", "tier4", "live"]
 python_files = ["test_*.py"]
 norecursedirs = [".venv", "__pycache__", ".pytest_cache"]
 markers = [
@@ -20,7 +20,6 @@ markers = [
     "tier2: Boundary, corner, security, and fault-injection tests",
     "tier3: Cross-feature pairwise combinations",
     "tier4: Real-world application scenarios",
-    "tier5: White-box adversarial coverage hardening tests",
     "live_telegram: Live Telegram tests (Not Run / Blocked unless TDLN_LIVE_TESTS=1)",
     "selftest: Harness self-tests",
     "feature(id): Feature ID marker (e.g., F04..F28) for targeted filtering",
