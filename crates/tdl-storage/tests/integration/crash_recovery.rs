@@ -164,7 +164,7 @@ fn crash_child_driver() {
         };
 
         let chunk_offset: u64 = match mode.as_str() {
-            "cycle_0" | "single_kill" => 0,
+            "cycle_0" => 0,
             "cycle_1" => CHUNK_SIZE,
             "cycle_2" => CHUNK_SIZE * 2,
             other => panic!("unknown crash mode {other}"),
@@ -290,83 +290,31 @@ fn umask_child_driver() {
 }
 
 #[tokio::test]
-async fn sigkill_mid_transfer_preserves_wal_and_reconciles() {
-    let tmp = tempdir().expect("tempdir");
-    let data_dir = tmp.path().join("data");
-    let part_path = tmp.path().join("download.bin.part");
-    let dest_path = tmp.path().join("download.bin");
-
-    spawn_crash_child_and_kill(&data_dir, &part_path, &dest_path, "single_kill", None);
-
-    let storage = StorageHandle::open_in_dir(&data_dir)
-        .await
-        .expect("reopen after SIGKILL");
-    assert_eq!(storage.journal_mode().await.expect("wal"), "wal");
-    assert_eq!(storage.integrity_check().await.expect("integrity"), "ok");
-
-    let report = storage
-        .reconcile_on_startup(10_000)
-        .await
-        .expect("reconcile");
-    assert_eq!(report.paused_interrupted.len(), 1);
-    assert_eq!(report.preserved_for_resume.len(), 1);
-
-    let task_id = report.paused_interrupted[0];
-    let task = storage
-        .get_task(task_id)
-        .await
-        .expect("get")
-        .expect("exists");
-    assert_eq!(task.state, TransferState::Paused);
-    assert!(
-        task.last_error
-            .as_deref()
-            .unwrap_or("")
-            .contains("unexpected shutdown")
-    );
-    assert!(task.bitmap.completed_bytes() >= CHUNK_SIZE);
-
-    // Complete missing ranges from .part and verify SHA-256.
-    for gap in task.bitmap.missing_ranges() {
-        let len = usize::try_from(gap.len()).expect("len");
-        let buf = fill_deterministic(gap.start, len);
-        write_part_range(&part_path, gap.start, &buf);
-        storage
-            .mark_chunk_done(task.id, TOTAL_SIZE, gap.start, gap.len(), None, 11_000)
-            .await
-            .expect("mark remaining");
-    }
-    storage
-        .update_task_state(task.id, TransferState::Running, None, None, 11_500)
-        .await
-        .expect("resume");
-    fs::rename(&part_path, &dest_path).expect("finalize");
-    storage
-        .update_task_state(task.id, TransferState::Completed, None, None, 12_000)
-        .await
-        .expect("complete");
-
-    let actual_hash: [u8; 32] = Sha256::digest(fs::read(&dest_path).expect("read dest")).into();
-    assert_eq!(actual_hash, expected_sha256());
-
-    storage.shutdown().await.expect("shutdown");
-}
-
-#[tokio::test]
 async fn sigkill_repeated_cycles_preserve_integrity_to_completion() {
     let tmp = tempdir().expect("tempdir");
     let data_dir = tmp.path().join("data_cycles");
     let part_path = tmp.path().join("multi.bin.part");
     let dest_path = tmp.path().join("multi.bin");
 
-    // Cycle 0
+    // Cycle 0: the killed task survives in the WAL and reconciles to Paused with its part kept.
     spawn_crash_child_and_kill(&data_dir, &part_path, &dest_path, "cycle_0", None);
     let task_id = {
         let storage = StorageHandle::open_in_dir(&data_dir).await.expect("open 0");
+        assert_eq!(storage.journal_mode().await.expect("wal"), "wal");
         assert_eq!(storage.integrity_check().await.expect("ok 0"), "ok");
         let rep = storage.reconcile_on_startup(5_000).await.expect("rec 0");
         assert_eq!(rep.paused_interrupted.len(), 1);
+        assert_eq!(rep.preserved_for_resume.len(), 1);
         let id = rep.paused_interrupted[0];
+        let t = storage.get_task(id).await.expect("get").expect("exists");
+        assert_eq!(t.state, TransferState::Paused);
+        assert!(
+            t.last_error
+                .as_deref()
+                .unwrap_or("")
+                .contains("unexpected shutdown")
+        );
+        assert!(t.bitmap.completed_bytes() >= CHUNK_SIZE);
         storage.shutdown().await.expect("sd 0");
         id
     };
