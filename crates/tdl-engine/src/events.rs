@@ -1,6 +1,6 @@
 use std::collections::{HashMap, VecDeque};
 use std::path::PathBuf;
-use std::sync::{Arc, RwLock};
+use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
@@ -14,9 +14,17 @@ const fn is_finished_task_state(state: TransferState) -> bool {
     state.is_terminal() || matches!(state, TransferState::Failed)
 }
 
+/// The latest snapshot of a task and when its progress was last broadcast.
+#[derive(Debug)]
+struct CachedTask {
+    snapshot: TaskProgressSnapshot,
+    /// `None` once the task finishes, so its next progress (after a restart) is sent at once.
+    last_sent: Option<Instant>,
+}
+
 #[derive(Debug, Default)]
 struct TaskSnapshotCache {
-    entries: HashMap<TransferId, TaskProgressSnapshot>,
+    entries: HashMap<TransferId, CachedTask>,
     finished_order: VecDeque<TransferId>,
 }
 
@@ -33,7 +41,7 @@ impl TaskSnapshotCache {
             if self
                 .entries
                 .get(&evicted_id)
-                .is_some_and(|s| is_finished_task_state(s.state))
+                .is_some_and(|cached| is_finished_task_state(cached.snapshot.state))
             {
                 self.entries.remove(&evicted_id);
             }
@@ -153,8 +161,7 @@ pub struct EngineSnapshot {
 #[derive(Debug, Clone)]
 pub struct EngineEventBus {
     tx: broadcast::Sender<EngineEvent>,
-    tasks: Arc<RwLock<TaskSnapshotCache>>,
-    last_progress_emit: Arc<RwLock<HashMap<TransferId, Instant>>>,
+    tasks: Arc<Mutex<TaskSnapshotCache>>,
     emit_interval: Duration,
 }
 
@@ -165,8 +172,7 @@ impl EngineEventBus {
         let (tx, _rx) = broadcast::channel(cap);
         Self {
             tx,
-            tasks: Arc::new(RwLock::new(TaskSnapshotCache::default())),
-            last_progress_emit: Arc::new(RwLock::new(HashMap::new())),
+            tasks: Arc::new(Mutex::new(TaskSnapshotCache::default())),
             emit_interval,
         }
     }
@@ -182,34 +188,17 @@ impl EngineEventBus {
             task_id, to, at_ms, ..
         } = &event
         {
-            let mut guard = self
-                .tasks
-                .write()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
-            let mut now_finished = false;
-            let mut now_active = false;
-            if let Some(snap) = guard.entries.get_mut(task_id) {
-                let was_finished = is_finished_task_state(snap.state);
-                snap.state = *to;
-                snap.updated_at_ms = *at_ms;
+            let mut cache = self.lock_tasks();
+            if let Some(cached) = cache.entries.get_mut(task_id) {
+                let was_finished = is_finished_task_state(cached.snapshot.state);
+                cached.snapshot.state = *to;
+                cached.snapshot.updated_at_ms = *at_ms;
                 if is_finished_task_state(*to) {
-                    now_finished = true;
+                    cached.last_sent = None;
+                    cache.record_finished(*task_id);
                 } else if was_finished {
-                    now_active = true;
+                    cache.clear_finished(*task_id);
                 }
-            }
-            if now_finished {
-                guard.record_finished(*task_id);
-            } else if now_active {
-                guard.clear_finished(*task_id);
-            }
-            drop(guard);
-            if is_finished_task_state(*to) {
-                let mut times = self
-                    .last_progress_emit
-                    .write()
-                    .unwrap_or_else(|poisoned| poisoned.into_inner());
-                times.remove(task_id);
             }
         }
         let _ = self.tx.send(event);
@@ -220,66 +209,58 @@ impl EngineEventBus {
     pub fn emit_progress(&self, snapshot: TaskProgressSnapshot, force: bool) {
         let task_id = snapshot.task_id;
         let finished = is_finished_task_state(snapshot.state);
-        {
-            let mut guard = self
-                .tasks
-                .write()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
-            let was_finished = guard
-                .entries
-                .get(&task_id)
-                .is_some_and(|s| is_finished_task_state(s.state));
-            guard.entries.insert(task_id, snapshot.clone());
-            if finished {
-                guard.record_finished(task_id);
-            } else if was_finished {
-                guard.clear_finished(task_id);
-            }
-        }
-
         let now = Instant::now();
-        let should_send = if finished {
-            let mut times = self
-                .last_progress_emit
-                .write()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
-            times.remove(&task_id);
-            true
-        } else if force || self.emit_interval.is_zero() {
-            let mut times = self
-                .last_progress_emit
-                .write()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
-            times.insert(task_id, now);
-            true
+        let mut cache = self.lock_tasks();
+        let (was_finished, prev_sent) = cache.entries.get(&task_id).map_or((false, None), |c| {
+            (is_finished_task_state(c.snapshot.state), c.last_sent)
+        });
+        let should_send = finished
+            || force
+            || self.emit_interval.is_zero()
+            || prev_sent.is_none_or(|prev| now.duration_since(prev) >= self.emit_interval);
+        let last_sent = if finished {
+            None
+        } else if should_send {
+            Some(now)
         } else {
-            let mut times = self
-                .last_progress_emit
-                .write()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
-            match times.get(&task_id) {
-                Some(prev) if now.duration_since(*prev) < self.emit_interval => false,
-                _ => {
-                    times.insert(task_id, now);
-                    true
-                }
-            }
+            prev_sent
         };
+        let event = should_send.then(|| EngineEvent::TransferProgress(snapshot.clone()));
+        cache.entries.insert(
+            task_id,
+            CachedTask {
+                snapshot,
+                last_sent,
+            },
+        );
+        if finished {
+            cache.record_finished(task_id);
+        } else if was_finished {
+            cache.clear_finished(task_id);
+        }
+        drop(cache);
 
-        if should_send {
-            let _ = self.tx.send(EngineEvent::TransferProgress(snapshot));
+        if let Some(event) = event {
+            let _ = self.tx.send(event);
         }
     }
 
     /// Returns all currently tracked [`TaskProgressSnapshot`]s sorted by `(updated_at_ms, task_id)`.
     pub fn task_snapshots(&self) -> Vec<TaskProgressSnapshot> {
-        let guard = self
-            .tasks
-            .read()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        let mut out: Vec<TaskProgressSnapshot> = guard.entries.values().cloned().collect();
+        let mut out: Vec<TaskProgressSnapshot> = self
+            .lock_tasks()
+            .entries
+            .values()
+            .map(|cached| cached.snapshot.clone())
+            .collect();
         out.sort_by_key(|s| (s.updated_at_ms, s.task_id));
         out
+    }
+
+    fn lock_tasks(&self) -> MutexGuard<'_, TaskSnapshotCache> {
+        self.tasks
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
     }
 }
 
@@ -353,12 +334,13 @@ mod tests {
 
         let failed_id = TransferId::new();
         bus.emit_progress(sample_progress(failed_id, 10), false);
-        assert!(
-            bus.last_progress_emit
-                .read()
-                .expect("read")
-                .contains_key(&failed_id)
-        );
+        let last_sent = |id: TransferId| {
+            bus.lock_tasks()
+                .entries
+                .get(&id)
+                .and_then(|cached| cached.last_sent)
+        };
+        assert!(last_sent(failed_id).is_some());
         bus.emit(EngineEvent::TaskStateChanged {
             task_id: failed_id,
             from: Some(TransferState::Running),
@@ -367,11 +349,8 @@ mod tests {
             at_ms: 99,
         });
         assert!(
-            !bus.last_progress_emit
-                .read()
-                .expect("read")
-                .contains_key(&failed_id),
-            "Failed transition must prune last_progress_emit"
+            last_sent(failed_id).is_none(),
+            "Failed transition must clear the last progress send time"
         );
 
         let mut first_completed = None;
