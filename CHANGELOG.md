@@ -6,8 +6,24 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+### Changed
+
+- `--storage type=sqlite,path=<PATH>` prints a warning that `path` is ignored: the database has always lived in the data directory (`TDLN_DATA_DIR`), and the docs no longer claim otherwise.
+- The desktop (`tdata`) login receipt shows `@username` like the other login methods.
+- The "Connecting to Telegram…" line names the endpoint of an explicit `--proxy` instead of just "via proxy".
+
 ### Fixed
 
+- The "Connecting to Telegram…" line and proxy error hints never show the user name or password of a proxy URL; a detected proxy with credentials used to print them.
+- An unparsable `--proxy` exits with code 2 like an invalid `TDLN_PROXY`, without the misleading direct-connection hint.
+- A flag overrides its `TDLN_*` variable even when the variable holds an invalid value (`TDLN_THREADS=100 tdln -t 8 …` no longer fails).
+- `TDLN_NO_SYSTEM_PROXY` is read like every other boolean variable: `0`, `false`, `no` and `off` keep system-proxy detection on, and an unknown value is rejected with exit code 2.
+- `TDLN_UPDATE_BASE_URL` turns off system-proxy detection only for `tdln update`, not for every command.
+- `dl --serve` shuts the stream server and the engine down on every exit path, including a closed stdout.
+- `--debug` logs written to a file or pipe carry no color escape codes.
+- The connection status line is erased before a command prints, so a result can no longer land on a "Retrying…" line.
+- Input the server rejects exits with code 2 and a CDN hash mismatch with code 6, as `docs/cli.md` documents (both exited with 4).
+- TUI: progress percentages round down like the CLI, so an unfinished transfer never reads 100%.
 - Resumed uploads report their real transfer rate and ETA instead of counting already-uploaded bytes.
 - `fwd` caps the deleted-message notice at five ids like `dl` instead of listing every id.
 - Recovering a backup keeps the imported credentials when the final flush fails after the database import has committed, instead of restoring the old secrets.
