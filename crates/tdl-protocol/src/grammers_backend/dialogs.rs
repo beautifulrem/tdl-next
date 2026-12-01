@@ -214,7 +214,7 @@ impl GrammersBackend {
             let Some(last_peer) = last_peer_ref else {
                 break;
             };
-            let next_date = top_message_date(&messages, last_top_msg).unwrap_or(0);
+            let next_date = top_message_date(&messages, &last_peer, last_top_msg).unwrap_or(0);
             let next_id = last_top_msg;
             if !seen_cursors.insert((next_date, next_id, last_peer.kind, last_peer.id)) {
                 break;
@@ -403,16 +403,17 @@ fn peer_key(peer: &tl::enums::Peer) -> (PeerIdKind, i64) {
     }
 }
 
-/// Date of message `id` among a `messages.getDialogs` page's top messages, which
-/// `getDialogs` takes back as the next page's `offset_date`.
-fn top_message_date(messages: &[tl::enums::Message], id: i32) -> Option<i32> {
-    messages.iter().rev().find_map(|m| {
-        let (msg_id, date) = match m {
-            tl::enums::Message::Message(m) => (m.id, m.date),
-            tl::enums::Message::Service(m) => (m.id, m.date),
+/// Date of `peer`'s message `id` among a `messages.getDialogs` page's top messages, which
+/// `getDialogs` takes back as the next page's `offset_date`. Channel message ids are only
+/// unique within their channel, so the message must match the peer as well as the id.
+fn top_message_date(messages: &[tl::enums::Message], peer: &PeerRefData, id: i32) -> Option<i32> {
+    messages.iter().find_map(|m| {
+        let (msg_id, msg_peer, date) = match m {
+            tl::enums::Message::Message(m) => (m.id, &m.peer_id, m.date),
+            tl::enums::Message::Service(m) => (m.id, &m.peer_id, m.date),
             tl::enums::Message::Empty(_) => return None,
         };
-        (msg_id == id).then_some(date)
+        (msg_id == id && peer_key(msg_peer) == (peer.kind, peer.id)).then_some(date)
     })
 }
 
@@ -436,5 +437,61 @@ fn push_new_users(
                 is_bot: user.bot,
             });
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn service_message(peer_id: tl::enums::Peer, id: i32, date: i32) -> tl::enums::Message {
+        tl::enums::Message::Service(tl::types::MessageService {
+            out: false,
+            mentioned: false,
+            media_unread: false,
+            reactions_are_possible: false,
+            silent: false,
+            post: false,
+            legacy: false,
+            id,
+            from_id: None,
+            peer_id,
+            saved_peer_id: None,
+            reply_to: None,
+            date,
+            action: tl::enums::MessageAction::Empty,
+            reactions: None,
+            ttl_period: None,
+        })
+    }
+
+    #[test]
+    fn dialog_offset_date_matches_the_peer_when_message_ids_collide() {
+        let user = PeerRefData {
+            id: 7,
+            kind: PeerIdKind::User,
+            access_hash: Some(1),
+        };
+        let channel = PeerRefData {
+            id: 9,
+            kind: PeerIdKind::Channel,
+            access_hash: Some(2),
+        };
+        // A private chat and a channel whose top messages share id 100, the channel's last.
+        let messages = vec![
+            service_message(
+                tl::enums::Peer::User(tl::types::PeerUser { user_id: 7 }),
+                100,
+                1_000,
+            ),
+            service_message(
+                tl::enums::Peer::Channel(tl::types::PeerChannel { channel_id: 9 }),
+                100,
+                2_000,
+            ),
+        ];
+        assert_eq!(top_message_date(&messages, &user, 100), Some(1_000));
+        assert_eq!(top_message_date(&messages, &channel, 100), Some(2_000));
+        assert_eq!(top_message_date(&messages, &channel, 101), None);
     }
 }
