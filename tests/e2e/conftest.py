@@ -11,7 +11,7 @@ from pathlib import Path
 import pytest
 
 from harness.cli import TdlRunner
-from harness.mock_dc_client import MultiDcMockCluster, shutdown_mock_dc_pool
+from harness.mock_dc_client import shutdown_mock_dc_pool
 
 E2E_ROOT = Path(__file__).resolve().parent
 REPO_ROOT = E2E_ROOT.parent.parent
@@ -217,12 +217,6 @@ def runner(tdl_bin: Path, sandbox: Sandbox) -> Iterator[TdlRunner]:
         yield r
     finally:
         r.cleanup()
-
-
-@pytest.fixture
-def cluster() -> Iterator[MultiDcMockCluster]:
-    with MultiDcMockCluster() as c:
-        yield c
 
 
 @pytest.hookimpl
