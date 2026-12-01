@@ -8,7 +8,7 @@ use crate::error::StorageError;
 use crate::migrations::open_reader_connection;
 
 /// Concurrent read-only WAL connection pool (`SQLITE_OPEN_READ_ONLY | SQLITE_OPEN_NO_MUTEX`).
-#[derive(Debug, Clone)]
+#[derive(Debug)]
 pub(crate) struct WalReadPool {
     db_path: PathBuf,
     max_conns: usize,

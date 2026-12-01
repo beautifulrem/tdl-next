@@ -38,7 +38,10 @@ fn busy_backoff(attempt: u32) -> Duration {
 
 /// Opens the single-writer SQLite connection with strict WAL PRAGMAs, integrity verification,
 /// versioned migrations, and `0o600` sidecar permissions.
-pub fn open_writer_connection(db_path: &Path, now_ms: i64) -> Result<Connection, StorageError> {
+pub(crate) fn open_writer_connection(
+    db_path: &Path,
+    now_ms: i64,
+) -> Result<Connection, StorageError> {
     if let Some(parent) = db_path.parent() {
         ensure_secure_dir(parent)?;
     }
@@ -90,7 +93,7 @@ fn open_with_busy_retry(
 }
 
 /// Opens a read-only WAL SQLite connection (`SQLITE_OPEN_READ_ONLY | SQLITE_OPEN_NO_MUTEX`).
-pub fn open_reader_connection(db_path: &Path) -> Result<Connection, StorageError> {
+pub(crate) fn open_reader_connection(db_path: &Path) -> Result<Connection, StorageError> {
     reject_db_symlinks(db_path)?;
     let flags = OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX;
 
@@ -98,7 +101,7 @@ pub fn open_reader_connection(db_path: &Path) -> Result<Connection, StorageError
 }
 
 /// Applies required WAL, foreign-key, synchronous, and busy-timeout PRAGMAs to a writer connection.
-pub fn configure_writer_pragmas(conn: &Connection) -> Result<(), StorageError> {
+fn configure_writer_pragmas(conn: &Connection) -> Result<(), StorageError> {
     conn.execute_batch(
         "PRAGMA busy_timeout = 5000;
          PRAGMA journal_mode = WAL;
@@ -117,7 +120,7 @@ pub fn configure_writer_pragmas(conn: &Connection) -> Result<(), StorageError> {
 }
 
 /// Applies required WAL, foreign-key, busy-timeout, and `query_only = ON` PRAGMAs to a reader connection.
-pub fn configure_reader_pragmas(conn: &Connection) -> Result<(), StorageError> {
+fn configure_reader_pragmas(conn: &Connection) -> Result<(), StorageError> {
     conn.execute_batch(
         "PRAGMA busy_timeout = 5000;
          PRAGMA synchronous = NORMAL;
@@ -128,7 +131,7 @@ pub fn configure_reader_pragmas(conn: &Connection) -> Result<(), StorageError> {
 }
 
 /// Runs fast `PRAGMA quick_check(1)` on startup and fails closed on structural corruption.
-pub fn verify_quick_check(conn: &Connection) -> Result<(), StorageError> {
+fn verify_quick_check(conn: &Connection) -> Result<(), StorageError> {
     let msg = run_pragma_check(conn, "PRAGMA quick_check(1);")?;
     if msg.eq_ignore_ascii_case("ok") {
         Ok(())
@@ -138,7 +141,7 @@ pub fn verify_quick_check(conn: &Connection) -> Result<(), StorageError> {
 }
 
 /// Runs full `PRAGMA integrity_check` for explicit diagnostics and fails closed if not `"ok"`.
-pub fn verify_integrity(conn: &Connection) -> Result<String, StorageError> {
+pub(crate) fn verify_integrity(conn: &Connection) -> Result<String, StorageError> {
     run_pragma_check(conn, "PRAGMA integrity_check;")
 }
 
@@ -172,7 +175,7 @@ fn run_pragma_check(conn: &Connection, sql: &str) -> Result<String, StorageError
 }
 
 /// Applies pending schema migrations inside immediate transactions and updates `PRAGMA user_version`.
-pub fn run_migrations(conn: &mut Connection, now_ms: i64) -> Result<(), StorageError> {
+fn run_migrations(conn: &mut Connection, now_ms: i64) -> Result<(), StorageError> {
     conn.execute_batch(
         "CREATE TABLE IF NOT EXISTS schema_migrations (
              version       INTEGER PRIMARY KEY,

@@ -28,7 +28,7 @@ pub const BACKUP_BUNDLE_VERSION: u32 = 1;
 pub const MAX_BACKUP_UNCOMPRESSED_BYTES: usize = 64 * 1024 * 1024;
 
 /// Header magic written at byte 0 of encrypted `.backup.tdln.enc` archives.
-pub const ENCRYPTED_BACKUP_MAGIC: &[u8; 8] = b"TDLNBK01";
+const ENCRYPTED_BACKUP_MAGIC: &[u8; 8] = b"TDLNBK01";
 const LEGACY_ENCRYPTED_BACKUP_MAGIC: &[u8; 8] = b"TDLBK1\0\0";
 const ENCRYPTED_BACKUP_HEADER_LEN: usize = 8 + 32 + 12; // magic(8) + salt(32) + nonce(12)
 

@@ -53,7 +53,7 @@ pub fn reject_symlink_entry(path: &Path) -> Result<(), StorageError> {
 }
 
 /// Ensures `dir` exists as a non-symlink directory with strict `0o700` permissions on Unix.
-pub fn ensure_secure_dir(dir: &Path) -> Result<(), StorageError> {
+pub(crate) fn ensure_secure_dir(dir: &Path) -> Result<(), StorageError> {
     reject_symlink_entry(dir)?;
     let io_err = |e: std::io::Error| {
         StorageError::Io(format!("cannot prepare directory '{}': {e}", dir.display()))
@@ -94,7 +94,7 @@ pub fn ensure_secure_dir(dir: &Path) -> Result<(), StorageError> {
 }
 
 /// Enforces that `path` (if it exists) is a regular non-symlink file with `0o600` permissions on Unix.
-pub fn enforce_secure_file(path: &Path) -> Result<(), StorageError> {
+pub(crate) fn enforce_secure_file(path: &Path) -> Result<(), StorageError> {
     match symlink_metadata_stable(path) {
         Ok(meta) => {
             if meta.file_type().is_symlink() {
@@ -149,7 +149,7 @@ pub fn verify_strict_existing_file(path: &Path) -> Result<(), StorageError> {
 }
 
 /// Enforces `0o600` permissions on a SQLite database and its `-wal` / `-shm` sidecar files.
-pub fn enforce_db_sidecar_permissions(db_path: &Path) -> Result<(), StorageError> {
+pub(crate) fn enforce_db_sidecar_permissions(db_path: &Path) -> Result<(), StorageError> {
     enforce_secure_file(db_path)?;
     let wal_path = sidecar_path(db_path, "-wal");
     let shm_path = sidecar_path(db_path, "-shm");
@@ -159,7 +159,7 @@ pub fn enforce_db_sidecar_permissions(db_path: &Path) -> Result<(), StorageError
 }
 
 /// Rejects symlinks on `db_path` and its `-wal` / `-shm` sidecar files before opening SQLite.
-pub fn reject_db_symlinks(db_path: &Path) -> Result<(), StorageError> {
+pub(crate) fn reject_db_symlinks(db_path: &Path) -> Result<(), StorageError> {
     reject_symlink_entry(db_path)?;
     reject_symlink_entry(&sidecar_path(db_path, "-wal"))?;
     reject_symlink_entry(&sidecar_path(db_path, "-shm"))?;
@@ -167,14 +167,14 @@ pub fn reject_db_symlinks(db_path: &Path) -> Result<(), StorageError> {
 }
 
 /// Returns the path with `suffix` appended to the filename (e.g., `"-wal"`, `"-shm"`).
-pub fn sidecar_path(db_path: &Path, suffix: &str) -> std::path::PathBuf {
+pub(crate) fn sidecar_path(db_path: &Path, suffix: &str) -> std::path::PathBuf {
     let mut os = db_path.as_os_str().to_os_string();
     os.push(suffix);
     std::path::PathBuf::from(os)
 }
 
 /// Opens or creates a regular file with `0o600` permissions (never following symlinks on creation).
-pub fn open_secure_rw(path: &Path) -> Result<File, StorageError> {
+pub(crate) fn open_secure_rw(path: &Path) -> Result<File, StorageError> {
     if let Some(parent) = path.parent() {
         ensure_secure_dir(parent)?;
     }
@@ -190,7 +190,7 @@ pub fn open_secure_rw(path: &Path) -> Result<File, StorageError> {
 
 /// Atomically writes `bytes` to `target` with `0o600` file permissions and `0o700` parent directory,
 /// `fsync`ing both the temporary file and parent directory (where supported).
-pub fn atomic_write_secure(target: &Path, bytes: &[u8]) -> Result<(), StorageError> {
+pub(crate) fn atomic_write_secure(target: &Path, bytes: &[u8]) -> Result<(), StorageError> {
     let parent = target.parent().ok_or_else(|| {
         StorageError::UnsafePath(format!("target path '{}' has no parent", target.display()))
     })?;
@@ -213,7 +213,7 @@ pub fn atomic_write_secure(target: &Path, bytes: &[u8]) -> Result<(), StorageErr
 }
 
 /// Best-effort directory `fsync` for rename durability.
-pub fn sync_dir(dir: &Path) {
+pub(crate) fn sync_dir(dir: &Path) {
     if let Ok(d) = File::open(dir) {
         let _ = d.sync_all();
     }

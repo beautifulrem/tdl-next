@@ -15,17 +15,17 @@ use crate::writer::PreparedSessionMeta;
 
 /// Non-secret session metadata split out of [`SessionSnapshot`] for SQLite persistence.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct SessionNonSecretMetadata {
-    pub home_dc: i32,
-    pub dc_endpoints: Vec<DcEndpointRecord>,
-    pub updates_state: SnapshotUpdatesState,
-    pub peers: Vec<CachedPeerRecord>,
+struct SessionNonSecretMetadata {
+    home_dc: i32,
+    dc_endpoints: Vec<DcEndpointRecord>,
+    updates_state: SnapshotUpdatesState,
+    peers: Vec<CachedPeerRecord>,
 }
 
 /// Splits a [`SessionSnapshot`] into secret [`AccountCredentials`] (for [`SecretStore`])
 /// and non-secret [`SessionNonSecretMetadata`] (for SQLite), guaranteeing zero `auth_key`
 /// material touches SQLite or logs.
-pub fn split_session_snapshot(
+fn split_session_snapshot(
     namespace: Namespace,
     app_profile: &AppProfile,
     user_id: Option<i64>,
@@ -121,7 +121,7 @@ pub fn split_session_snapshot(
 
 /// Rehydrates a [`SessionSnapshot`] by combining secret `auth_key`s from [`SecretStore`]
 /// with non-secret metadata from SQLite.
-pub fn rehydrate_session_snapshot(
+fn rehydrate_session_snapshot(
     creds: &AccountCredentials,
     meta: SessionNonSecretMetadata,
 ) -> Result<SessionSnapshot, StorageError> {
