@@ -13,6 +13,9 @@ use tokio::sync::{Mutex, RwLock};
 use crate::cancel::CancelToken;
 use crate::error::EngineError;
 use crate::pool::DcPoolCoordinator;
+use crate::scheduler::download_common::{
+    extract_flood_wait, try_refresh_file_reference, wait_out_flood,
+};
 
 const SERVE_CHUNK_SIZE: i32 = MAX_DOWNLOAD_CHUNK_SIZE; // 512 KiB
 
@@ -167,7 +170,6 @@ impl ServeMediaRangeReader {
         let mut retries = 0u32;
         let mut flood_retries = 0u32;
         let mut migrates = 0u32;
-        const MAX_SERVE_FLOOD_RETRIES: u32 = 5;
         let mut force_master = false;
         let align_bytes = ChunkAlign::Standard4KiB.bytes();
 
@@ -299,47 +301,19 @@ impl ServeMediaRangeReader {
                                 "file reference expired during serve stream".into(),
                             ));
                         }
-                        let home_dc = self.pool.backend().home_dc();
                         let mut refresh_floods = 0u32;
                         let refreshed = loop {
-                            if cancel.is_cancelled() {
-                                return Err(EngineError::Canceled);
-                            }
-                            self.pool
-                                .cooldowns()
-                                .wait_dc_ready(home_dc, None, cancel, self.pool.bus())
+                            let origin = &self.entry.media.origin;
+                            let (flood_dc, seconds, premium) =
+                                match try_refresh_file_reference(&self.pool, origin, None, cancel)
+                                    .await?
+                                {
+                                    Ok(items) => break items,
+                                    Err(flood) => flood,
+                                };
+                            count_serve_flood(&mut refresh_floods, seconds, premium)?;
+                            wait_out_flood(&self.pool, flood_dc, seconds, premium, None, cancel)
                                 .await?;
-                            let res = tokio::select! {
-                                r = self.pool.backend().refresh_file_reference(&self.entry.media.origin) => r,
-                                () = cancel.cancelled() => return Err(EngineError::Canceled),
-                            };
-                            match res {
-                                Ok(items) => break items,
-                                Err(
-                                    err @ (ProtocolError::DcFloodWait { .. }
-                                    | ProtocolError::FloodWait { .. }),
-                                ) => {
-                                    let Some((flood_dc, seconds, premium)) =
-                                        crate::scheduler::download_common::extract_flood_wait(
-                                            &err, home_dc,
-                                        )
-                                    else {
-                                        return Err(EngineError::from(err));
-                                    };
-                                    refresh_floods += 1;
-                                    if refresh_floods > MAX_SERVE_FLOOD_RETRIES {
-                                        return Err(EngineError::RateLimited { seconds, premium });
-                                    }
-                                    self.pool
-                                        .cooldowns()
-                                        .record_dc_flood(flood_dc, seconds, premium);
-                                    self.pool
-                                        .cooldowns()
-                                        .wait_dc_ready(flood_dc, None, cancel, self.pool.bus())
-                                        .await?;
-                                }
-                                Err(other) => return Err(EngineError::from(other)),
-                            }
                         };
                         let current_loc = self.location.read().await.clone();
                         let chosen =
@@ -359,26 +333,6 @@ impl ServeMediaRangeReader {
                         self.refresh_epoch.fetch_add(1, Ordering::Release);
                     }
                 }
-                Err(
-                    err @ (ProtocolError::DcFloodWait { .. } | ProtocolError::FloodWait { .. }),
-                ) => {
-                    let Some((flood_dc, seconds, premium)) =
-                        crate::scheduler::download_common::extract_flood_wait(&err, effective_dc)
-                    else {
-                        return Err(EngineError::from(err));
-                    };
-                    flood_retries += 1;
-                    if flood_retries > MAX_SERVE_FLOOD_RETRIES {
-                        return Err(EngineError::RateLimited { seconds, premium });
-                    }
-                    self.pool
-                        .cooldowns()
-                        .record_dc_flood(flood_dc, seconds, premium);
-                    self.pool
-                        .cooldowns()
-                        .wait_dc_ready(flood_dc, None, cancel, self.pool.bus())
-                        .await?;
-                }
                 Err(ProtocolError::TransientDisconnect(msg)) => {
                     retries += 1;
                     if retries > 5 {
@@ -389,12 +343,29 @@ impl ServeMediaRangeReader {
                         () = cancel.cancelled() => return Err(EngineError::Canceled),
                     }
                 }
-                Err(other) => return Err(EngineError::from(other)),
+                Err(err) => {
+                    let Some((flood_dc, seconds, premium)) = extract_flood_wait(&err, effective_dc)
+                    else {
+                        return Err(EngineError::from(err));
+                    };
+                    count_serve_flood(&mut flood_retries, seconds, premium)?;
+                    wait_out_flood(&self.pool, flood_dc, seconds, premium, None, cancel).await?;
+                }
             }
         }
 
         Ok(assembled.map_or_else(Bytes::new, Bytes::from))
     }
+}
+
+/// Counts a flood wait against a serve read's budget, giving up once it is spent.
+fn count_serve_flood(floods: &mut u32, seconds: u32, premium: bool) -> Result<(), EngineError> {
+    const MAX_SERVE_FLOOD_RETRIES: u32 = 5;
+    *floods += 1;
+    if *floods > MAX_SERVE_FLOOD_RETRIES {
+        return Err(EngineError::RateLimited { seconds, premium });
+    }
+    Ok(())
 }
 
 fn aligned_request_for(cur: u64, block_end: u64) -> Result<(u64, i32, bool), EngineError> {

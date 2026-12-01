@@ -11,6 +11,7 @@ use super::resume::now_unix_ms;
 use crate::cancel::CancelToken;
 use crate::error::EngineError;
 use crate::events::{EngineEvent, RateLimitKind, TaskProgressSnapshot};
+use crate::pool::DcPoolCoordinator;
 
 /// Parameters for a single download chunk fetch (CDN or master DC).
 pub(super) struct ChunkFetchParams<'a> {
@@ -103,6 +104,49 @@ pub(crate) fn extract_flood_wait(err: &ProtocolError, default_dc: i32) -> Option
         } => Some((dc_id, seconds, premium)),
         ProtocolError::FloodWait { seconds, premium } => Some((default_dc, seconds, premium)),
         _ => None,
+    }
+}
+
+/// Records a flood wait on `dc_id` and sleeps it out, or until `cancel`.
+pub(crate) async fn wait_out_flood(
+    pool: &DcPoolCoordinator,
+    dc_id: i32,
+    seconds: u32,
+    premium: bool,
+    task_id: Option<TransferId>,
+    cancel: &CancelToken,
+) -> Result<(), EngineError> {
+    pool.cooldowns().record_dc_flood(dc_id, seconds, premium);
+    pool.cooldowns()
+        .wait_dc_ready(dc_id, task_id, cancel, pool.bus())
+        .await
+}
+
+/// Asks the home DC once for fresh file references of `origin`'s media, after any cooldown on
+/// it. A flood wait comes back as `Ok(Err((flood_dc, seconds, premium)))` for the caller to wait
+/// out (or give up on) before trying again.
+pub(crate) async fn try_refresh_file_reference(
+    pool: &DcPoolCoordinator,
+    origin: &OriginRef,
+    task_id: Option<TransferId>,
+    cancel: &CancelToken,
+) -> Result<Result<Vec<MediaSummary>, (i32, u32, bool)>, EngineError> {
+    if cancel.is_cancelled() {
+        return Err(EngineError::Canceled);
+    }
+    let home_dc = pool.backend().home_dc();
+    pool.cooldowns()
+        .wait_dc_ready(home_dc, task_id, cancel, pool.bus())
+        .await?;
+    let res = tokio::select! {
+        r = pool.backend().refresh_file_reference(origin) => r,
+        () = cancel.cancelled() => return Err(EngineError::Canceled),
+    };
+    match res {
+        Ok(items) => Ok(Ok(items)),
+        Err(err) => extract_flood_wait(&err, home_dc)
+            .ok_or_else(|| EngineError::from(err))
+            .map(Err),
     }
 }
 
@@ -269,40 +313,28 @@ impl TransferKernel {
         target: &mut FloodStateTarget<'_>,
         cancel: &CancelToken,
     ) -> Result<Vec<MediaSummary>, EngineError> {
-        let home_dc = self.pool.backend().home_dc();
         let mut flood_attempts = 0u32;
         loop {
-            if cancel.is_cancelled() {
-                return Err(EngineError::Canceled);
-            }
-            self.pool
-                .cooldowns()
-                .wait_dc_ready(home_dc, Some(task_id), cancel, self.pool.bus())
-                .await?;
-            let res = tokio::select! {
-                r = self.pool.backend().refresh_file_reference(origin) => r,
-                () = cancel.cancelled() => return Err(EngineError::Canceled),
-            };
-            match res {
+            let (flood_dc, seconds, premium) = match try_refresh_file_reference(
+                &self.pool,
+                origin,
+                Some(task_id),
+                cancel,
+            )
+            .await?
+            {
                 Ok(items) => return Ok(items),
-                Err(err) => {
-                    if let Some((flood_dc, seconds, premium)) = extract_flood_wait(&err, home_dc) {
-                        self.record_and_check_flood_retry(
-                            &mut flood_attempts,
-                            max_flood_retries,
-                            flood_dc,
-                            seconds,
-                            premium,
-                        )?;
-                        self.handle_download_flood_wait(
-                            task_id, target, flood_dc, seconds, premium, cancel,
-                        )
-                        .await?;
-                    } else {
-                        return Err(EngineError::from(err));
-                    }
-                }
-            }
+                Err(flood) => flood,
+            };
+            self.record_and_check_flood_retry(
+                &mut flood_attempts,
+                max_flood_retries,
+                flood_dc,
+                seconds,
+                premium,
+            )?;
+            self.handle_download_flood_wait(task_id, target, flood_dc, seconds, premium, cancel)
+                .await?;
         }
     }
 

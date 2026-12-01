@@ -14,7 +14,7 @@ use tdl_protocol::{
 use tokio::sync::Mutex;
 use tokio::task::JoinSet;
 
-use super::download_common::{extract_flood_wait, rate_and_eta};
+use super::download_common::{extract_flood_wait, rate_and_eta, wait_out_flood};
 use super::resume::{now_unix_ms, random_positive_i64};
 use super::{ActiveWorkerGuard, KernelUploadRequest, TransferKernel, UploadedFileHandle};
 use crate::cancel::CancelToken;
@@ -510,13 +510,15 @@ impl TransferKernel {
                             seconds,
                             premium,
                         )?;
-                        self.pool
-                            .cooldowns()
-                            .record_dc_flood(flood_dc, seconds, premium);
-                        self.pool
-                            .cooldowns()
-                            .wait_dc_ready(flood_dc, Some(shared.task_id), &cancel, self.pool.bus())
-                            .await?;
+                        wait_out_flood(
+                            &self.pool,
+                            flood_dc,
+                            seconds,
+                            premium,
+                            Some(shared.task_id),
+                            &cancel,
+                        )
+                        .await?;
                     } else {
                         return Err(EngineError::from(err));
                     }

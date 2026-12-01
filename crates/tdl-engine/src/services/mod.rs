@@ -24,6 +24,7 @@ use uuid::Uuid;
 use crate::cancel::CancelToken;
 use crate::engine::EngineHandle;
 use crate::error::EngineError;
+use crate::scheduler::download_common::{extract_flood_wait, wait_out_flood};
 
 /// The user-facing notice for messages skipped because they were deleted, capping the id
 /// list at a five-item preview (`a, b, c, d, e ... and N more`) so long deletions do not
@@ -60,33 +61,18 @@ where
             res = op() => res,
             () = cancel.cancelled() => return Err(EngineError::Canceled),
         };
-        let (dc_id, seconds, premium, err) = match outcome {
+        let err = match outcome {
             Ok(val) => return Ok(Ok(val)),
-            Err(err @ ProtocolError::FloodWait { seconds, premium }) => {
-                (home_dc, seconds, premium, err)
-            }
-            Err(
-                err @ ProtocolError::DcFloodWait {
-                    dc_id,
-                    seconds,
-                    premium,
-                },
-            ) => (dc_id, seconds, premium, err),
-            Err(other) => return Ok(Err(other)),
+            Err(err) => err,
+        };
+        let Some((dc_id, seconds, premium)) = extract_flood_wait(&err, home_dc) else {
+            return Ok(Err(err));
         };
         flood_attempts += 1;
         if flood_attempts > max_flood_retries {
             return Ok(Err(err));
         }
-        engine
-            .pool()
-            .cooldowns()
-            .record_dc_flood(dc_id, seconds, premium);
-        engine
-            .pool()
-            .cooldowns()
-            .wait_dc_ready(dc_id, None, cancel, engine.bus())
-            .await?;
+        wait_out_flood(engine.pool(), dc_id, seconds, premium, None, cancel).await?;
     }
 }
 
