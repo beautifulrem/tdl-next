@@ -12,6 +12,9 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 - CLI: paused transfers are shown in the same warning color as in the TUI.
 - Resumed uploads report their real transfer rate and ETA instead of counting already-uploaded bytes.
 - `fwd` caps the deleted-message notice at five ids like `dl` instead of listing every id.
+- CLI: the aggregate progress line no longer counts bytes a transfer reports beyond its total size.
+- Recovering a backup keeps the imported credentials when the final flush fails after the database import has committed, instead of restoring the old secrets.
+- TUI: aborting a pending QR-login poll (for example by switching accounts) no longer blocks later QR polls.
 
 ## [0.1.5] - 2026-12-01
 
