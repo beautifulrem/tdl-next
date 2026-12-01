@@ -284,126 +284,59 @@ fn flush_pending_bitmaps(
     }
 
     let mut tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-    let mut flushed_counts: Vec<(TransferId, usize)> = Vec::with_capacity(pending.len());
-    let mut dropped_counts: Vec<(TransferId, usize)> = Vec::new();
-    let mut existing_entries: Vec<(TransferId, &PendingBitmap)> = Vec::with_capacity(pending.len());
-    {
-        let mut check_stmt = tx.prepare_cached("SELECT 1 FROM tasks WHERE id = ?1;")?;
-        for (task_id, entry) in pending.iter() {
-            let task_id_str = task_id.to_string();
-            let exists = check_stmt
-                .query_row(params![&task_id_str], |_| Ok(()))
-                .optional()?
-                .is_some();
-            if !exists {
-                tracing::warn!(%task_id, "dropping pending chunk bitmap for deleted/missing task");
-                dropped_counts.push((*task_id, entry.ops));
-            } else {
-                existing_entries.push((*task_id, entry));
-            }
-        }
-    }
-
-    let upsert_sql = super::CHUNK_BITMAP_UPSERT_SQL;
-
-    if existing_entries.len() == 1 {
-        let (task_id, entry) = existing_entries[0];
+    let mut flushed: u64 = 0;
+    for (task_id, entry) in pending.iter() {
         let task_id_str = task_id.to_string();
+        let exists = tx
+            .prepare_cached("SELECT 1 FROM tasks WHERE id = ?1;")?
+            .query_row(params![&task_id_str], |_| Ok(()))
+            .optional()?
+            .is_some();
+        if !exists {
+            tracing::warn!(%task_id, "dropping pending chunk bitmap for deleted/missing task");
+            continue;
+        }
         let total_i64 = u64_to_i64(entry.bitmap.total_size(), "total_size")?;
         let done_i64 = u64_to_i64(entry.bitmap.completed_bytes(), "completed_bytes")?;
-        let compact = entry.bitmap.to_compact_bytes();
-        let crc_i64 = entry.part_header_crc32.map(i64::from);
-        let exec_res = {
-            let mut upsert_stmt = tx.prepare_cached(upsert_sql)?;
-            upsert_stmt.execute(params![
+
+        let sp = tx.savepoint()?;
+        let res = sp
+            .prepare_cached(super::CHUNK_BITMAP_UPSERT_SQL)?
+            .execute(params![
                 &task_id_str,
                 total_i64,
                 done_i64,
-                compact,
-                crc_i64,
+                entry.bitmap.to_compact_bytes(),
+                entry.part_header_crc32.map(i64::from),
                 entry.updated_at_ms
-            ])
-        };
-        match exec_res {
-            Ok(_) => flushed_counts.push((task_id, entry.ops)),
-            Err(rusqlite::Error::SqliteFailure(ffi, _))
-                if ffi.code == ErrorCode::ConstraintViolation =>
-            {
+            ]);
+        match res {
+            Ok(_) => {
+                sp.commit()?;
+                flushed += 1;
+            }
+            // Dropping `sp` rolls this entry back without touching the rest of the batch.
+            Err(e) if e.sqlite_error_code() == Some(ErrorCode::ConstraintViolation) => {
                 tracing::warn!(%task_id, "dropping chunk bitmap flush on foreign-key/constraint failure");
-                dropped_counts.push((task_id, entry.ops));
             }
             Err(e) => return Err(e.into()),
         }
-    } else {
-        for (task_id, entry) in existing_entries {
-            let task_id_str = task_id.to_string();
-            let total_i64 = u64_to_i64(entry.bitmap.total_size(), "total_size")?;
-            let done_i64 = u64_to_i64(entry.bitmap.completed_bytes(), "completed_bytes")?;
-            let compact = entry.bitmap.to_compact_bytes();
-            let crc_i64 = entry.part_header_crc32.map(i64::from);
-
-            let mut sp = tx.savepoint()?;
-            let exec_res = {
-                let mut upsert_stmt = sp.prepare_cached(upsert_sql)?;
-                upsert_stmt.execute(params![
-                    &task_id_str,
-                    total_i64,
-                    done_i64,
-                    compact,
-                    crc_i64,
-                    entry.updated_at_ms
-                ])
-            };
-            match exec_res {
-                Ok(_) => {
-                    sp.commit()?;
-                    flushed_counts.push((task_id, entry.ops));
-                }
-                Err(rusqlite::Error::SqliteFailure(ffi, _))
-                    if ffi.code == ErrorCode::ConstraintViolation =>
-                {
-                    let _ = sp.rollback();
-                    tracing::warn!(%task_id, "dropping chunk bitmap flush on foreign-key/constraint failure");
-                    dropped_counts.push((task_id, entry.ops));
-                }
-                Err(e) => return Err(e.into()),
-            }
-        }
     }
 
-    let _seq_guard = SeqGuard::begin(&cfg.flush_seq);
+    // Every entry leaves `pending` below, so each one settles its overlay ops.
+    let seq_guard = SeqGuard::begin(&cfg.flush_seq);
     tx.commit()?;
-
-    {
-        let mut overlay = cfg.overlay.write().unwrap_or_else(|p| p.into_inner());
-        for (task_id, ops_dropped) in dropped_counts {
-            if let Some(slot) = overlay.get_mut(&task_id) {
-                if slot.0 <= ops_dropped {
-                    overlay.remove(&task_id);
-                } else {
-                    slot.0 -= ops_dropped;
-                }
-            }
-        }
-        for (task_id, ops_flushed) in &flushed_counts {
-            if let Some(slot) = overlay.get_mut(task_id) {
-                if slot.0 <= *ops_flushed {
-                    overlay.remove(task_id);
-                } else {
-                    slot.0 -= *ops_flushed;
-                }
-            }
-        }
+    for (task_id, entry) in pending.iter() {
+        decrement_or_remove_overlay(&cfg.overlay, *task_id, entry.ops);
     }
-    drop(_seq_guard);
+    drop(seq_guard);
 
-    let flushed_len = flushed_counts.len() as u64;
     pending.clear();
     *pending_ops = 0;
-    if flushed_len > 0 {
+    if flushed > 0 {
         cfg.metrics
             .total_bitmap_flushes
-            .fetch_add(flushed_len, Ordering::Relaxed);
+            .fetch_add(flushed, Ordering::Relaxed);
         cfg.metrics
             .total_bitmap_batches
             .fetch_add(1, Ordering::Relaxed);
