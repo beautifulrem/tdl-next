@@ -419,12 +419,12 @@ impl Worker {
                 Ordering::AcqRel,
                 Ordering::Acquire,
             ) {
-                Ok(_) => Some(Arc::clone(&self.qr_poll_in_flight)),
+                Ok(_) => Some(InFlightReset(Arc::clone(&self.qr_poll_in_flight))),
                 Err(_) => return,
             }
         };
         self.spawn(move |c| async move {
-            let _poll_guard = poll_guard.map(InFlightReset);
+            let _poll_guard = poll_guard;
             let res = if is_start {
                 c.engine.login_qr_start(&[]).await
             } else {
