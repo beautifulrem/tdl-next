@@ -135,22 +135,9 @@ impl GrammersBackend {
 
         let (main_conn, proxy_url) =
             spawn_main_connection(&session, &config, &config.proxy).await?;
-        let lane_cfg = MediaLaneConfig {
-            api_id: config.api_id,
-            max_lanes_per_dc: config.max_lanes_per_dc,
-            use_ipv6: config.use_ipv6,
-            prefer_media_only: config.prefer_media_only,
-            auto_sleep_threshold: config.auto_sleep_threshold,
-            reconnect_timeout: config.reconnect_timeout,
-            device_model: config.device_model.clone(),
-            system_version: config.system_version.clone(),
-            app_version: config.app_version.clone(),
-            lang_code: config.lang_code.clone(),
-            test_dc_key: test_dc_key.clone(),
-        };
         let dc_auth_locks = Arc::new(DcLocks::new());
         let lane_pool = MediaLanePool::new(
-            lane_cfg,
+            MediaLaneConfig::new(&config, test_dc_key.clone()),
             Arc::clone(&session),
             main_conn.handle.clone(),
             proxy_url.clone(),
@@ -172,13 +159,18 @@ impl GrammersBackend {
     }
 
     pub(super) async fn ensure_dc_ready(&self, dc_id: i32) -> Result<(), ProtocolError> {
-        if self.test_dc_key.is_none() {
-            return Ok(());
-        }
-        if !self.session.has_dc_endpoint(dc_id) && dc_id != self.session.home_dc_id() {
+        if self.test_dc_key.is_some()
+            && !self.session.has_dc_endpoint(dc_id)
+            && dc_id != self.session.home_dc_id()
+        {
             self.refresh_dc_config().await?;
         }
-        if self.session.auth_key(dc_id).is_some() {
+        self.ensure_test_dc_auth_key(dc_id).await
+    }
+
+    /// With a test DC key configured, generates `dc_id`'s auth key if it has none yet.
+    async fn ensure_test_dc_auth_key(&self, dc_id: i32) -> Result<(), ProtocolError> {
+        if self.test_dc_key.is_none() || self.session.auth_key(dc_id).is_some() {
             return Ok(());
         }
         let _guard = self.dc_auth_locks.lock(dc_id).await;
@@ -220,20 +212,7 @@ impl GrammersBackend {
     /// primary, `media_only`, and `cdn` DC tables.
     pub async fn refresh_dc_config(&self) -> Result<DcEndpointTable, ProtocolError> {
         let home_dc = self.session.home_dc_id();
-        if self.test_dc_key.is_some() && self.session.auth_key(home_dc).is_none() {
-            let _guard = self.dc_auth_locks.lock(home_dc).await;
-            let proxy_url = self.proxy_url.read().await.clone();
-            ensure_dc_auth_key(
-                &self.session,
-                home_dc,
-                None,
-                proxy_url.as_deref(),
-                self.test_dc_key.as_ref(),
-                self.config.use_ipv6,
-                self.config.reconnect_timeout,
-            )
-            .await?;
-        }
+        self.ensure_test_dc_auth_key(home_dc).await?;
         let handle = self.main.read().await.handle.clone();
         let tl::enums::Config::Config(cfg) = invoke_dc_with_timeout(
             &handle,

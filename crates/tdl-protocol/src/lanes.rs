@@ -13,41 +13,41 @@ use tokio::task::JoinHandle;
 use crate::cdn::{RsaPublicKeyEntry, ensure_dc_auth_key, generate_media_only_auth_key};
 use crate::dc_locks::DcLocks;
 use crate::error::ProtocolError;
-use crate::grammers_backend::{invoke_dc_with_timeout, tag_flood_dc};
+use crate::grammers_backend::{BackendConfig, invoke_dc_with_timeout, tag_flood_dc};
 use crate::session::{MediaLaneSession, TdlSession};
 use crate::timeout::capped;
 use crate::types::{LaneLease, MediaPoolMetrics};
 
-/// Configuration for the per-DC media lane pool.
-#[derive(Debug, Clone)]
-pub struct MediaLaneConfig {
-    pub api_id: i32,
-    pub max_lanes_per_dc: usize,
-    pub use_ipv6: bool,
-    pub prefer_media_only: bool,
-    pub auto_sleep_threshold: Option<Duration>,
-    pub reconnect_timeout: Option<Duration>,
-    pub device_model: String,
-    pub system_version: String,
-    pub app_version: String,
-    pub lang_code: String,
-    pub(crate) test_dc_key: Option<Arc<RsaPublicKeyEntry>>,
+/// The [`BackendConfig`] settings the per-DC media lane pool reads, plus the parsed test
+/// DC key.
+pub(crate) struct MediaLaneConfig {
+    api_id: i32,
+    max_lanes_per_dc: usize,
+    use_ipv6: bool,
+    prefer_media_only: bool,
+    auto_sleep_threshold: Option<Duration>,
+    reconnect_timeout: Option<Duration>,
+    device_model: String,
+    system_version: String,
+    app_version: String,
+    lang_code: String,
+    test_dc_key: Option<Arc<RsaPublicKeyEntry>>,
 }
 
-impl Default for MediaLaneConfig {
-    fn default() -> Self {
+impl MediaLaneConfig {
+    pub(crate) fn new(config: &BackendConfig, test_dc_key: Option<Arc<RsaPublicKeyEntry>>) -> Self {
         Self {
-            api_id: 2040,
-            max_lanes_per_dc: 4,
-            use_ipv6: false,
-            prefer_media_only: true,
-            auto_sleep_threshold: None,
-            reconnect_timeout: Some(Duration::from_secs(300)),
-            device_model: "Desktop".to_string(),
-            system_version: "1.0".to_string(),
-            app_version: env!("CARGO_PKG_VERSION").to_string(),
-            lang_code: "en".to_string(),
-            test_dc_key: None,
+            api_id: config.api_id,
+            max_lanes_per_dc: config.max_lanes_per_dc,
+            use_ipv6: config.use_ipv6,
+            prefer_media_only: config.prefer_media_only,
+            auto_sleep_threshold: config.auto_sleep_threshold,
+            reconnect_timeout: config.reconnect_timeout,
+            device_model: config.device_model.clone(),
+            system_version: config.system_version.clone(),
+            app_version: config.app_version.clone(),
+            lang_code: config.lang_code.clone(),
+            test_dc_key,
         }
     }
 }
@@ -587,10 +587,13 @@ mod tests {
         drop(main_sender.runner);
         drop(main_sender.updates);
 
-        let cfg = MediaLaneConfig {
-            max_lanes_per_dc,
-            ..MediaLaneConfig::default()
-        };
+        let cfg = MediaLaneConfig::new(
+            &BackendConfig {
+                max_lanes_per_dc,
+                ..BackendConfig::default()
+            },
+            None,
+        );
         MediaLanePool::new(cfg, session, main_handle, None, Arc::new(DcLocks::new()))
     }
 
