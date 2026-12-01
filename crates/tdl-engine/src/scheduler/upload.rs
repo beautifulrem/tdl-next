@@ -11,7 +11,6 @@ use tdl_core::{
 use tdl_protocol::{
     MAX_UPLOAD_PART_SIZE, ProtocolError, UploadedFileDescriptor, should_use_big_file,
 };
-use tokio::sync::Mutex;
 use tokio::task::JoinSet;
 
 use super::download_common::{extract_flood_wait, rate_and_eta, wait_out_flood};
@@ -45,10 +44,10 @@ struct UploadSharedState {
     total_parts: i32,
     is_big: bool,
     total_size: u64,
-    bitmap: Mutex<ChunkBitmap>,
-    queue: Mutex<VecDeque<(i32, u64, usize)>>,
+    /// Bytes sent so far, including `resumed_bytes`; parts never overlap.
+    bytes_done: AtomicU64,
     chunks_done: AtomicU64,
-    total_chunks: AtomicU64,
+    total_chunks: u64,
     active_workers: AtomicU64,
     started_at: Instant,
     /// Bytes already present in the bitmap when this upload started; excluded from the
@@ -218,10 +217,9 @@ impl TransferKernel {
             total_parts,
             is_big,
             total_size,
-            bitmap: Mutex::new(task.bitmap.clone()),
-            queue: Mutex::new(pending_parts),
+            bytes_done: AtomicU64::new(task.bitmap.completed_bytes()),
             chunks_done: AtomicU64::new(0),
-            total_chunks: AtomicU64::new(total_parts_u64),
+            total_chunks: total_parts_u64,
             active_workers: AtomicU64::new(0),
             started_at: Instant::now(),
             resumed_bytes: task.bitmap.completed_bytes(),
@@ -242,11 +240,7 @@ impl TransferKernel {
                 .adaptive()
                 .target_workers(home_dc, self.config.app.threads);
             while workers.len() < desired {
-                let next_part = {
-                    let mut q = upload_shared.queue.lock().await;
-                    q.pop_front()
-                };
-                let Some((part_idx, off, len)) = next_part else {
+                let Some((part_idx, off, len)) = pending_parts.pop_front() else {
                     break;
                 };
                 let kernel = self.clone();
@@ -459,11 +453,8 @@ impl TransferKernel {
                             now_ms,
                         )
                         .await?;
-                    let bytes_done = {
-                        let mut bm = shared.bitmap.lock().await;
-                        bm.mark_range_done(offset, len as u64)?;
-                        bm.completed_bytes()
-                    };
+                    let bytes_done =
+                        shared.bytes_done.fetch_add(len as u64, Ordering::Relaxed) + len as u64;
                     let done_chunks = shared.chunks_done.fetch_add(1, Ordering::Relaxed) + 1;
                     let elapsed = shared.started_at.elapsed().as_secs_f64();
                     let (bps, eta_seconds) =
@@ -477,7 +468,7 @@ impl TransferKernel {
                             bytes_done,
                             total_bytes: shared.total_size,
                             chunks_done: done_chunks,
-                            total_chunks: shared.total_chunks.load(Ordering::Acquire),
+                            total_chunks: shared.total_chunks,
                             bytes_per_sec: bps,
                             eta_seconds,
                             active_workers: shared.active_workers.load(Ordering::Acquire) as usize,
