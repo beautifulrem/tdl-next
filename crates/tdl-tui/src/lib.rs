@@ -388,7 +388,6 @@ where
             draw_now = true;
         }
         if draw_now {
-            app.clamp_selections();
             terminal
                 .draw(|f| render(f, app))
                 .map_err(|err| TuiError::Io(std::io::Error::other(err.to_string())))?;
