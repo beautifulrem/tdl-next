@@ -17,7 +17,6 @@ from helpers_cluster import seed_file, sha256_file
 from helpers_state import (
     assert_mode_secure,
     find_sqlite_dbs,
-    headless_env,
     inspect_sqlite_wal_and_integrity,
 )
 from helpers_media import non_part_files, part_files
@@ -43,7 +42,7 @@ def test_t4_s05_backup_recover_and_resumed_dl(
         )
 
         # 1. Seed 2 namespaces (`default` and `work`) via `tdl login -T code`.
-        env = headless_env(sandbox, cluster.dc_map_env())
+        env = sandbox.env(cluster.dc_map_env())
         code = cluster.state.expected_phone_code
         cluster.state.self_user = MockUser(
             id=1001, username="def_user", phone="8613800001001"
@@ -85,7 +84,7 @@ def test_t4_s05_backup_recover_and_resumed_dl(
         clean_sb = Sandbox.create(sandbox.root / "clean_recovered")
         clean_runner = TdlRunner(tdl_bin, clean_sb)
         try:
-            clean_env = headless_env(clean_sb, cluster.dc_map_env())
+            clean_env = clean_sb.env(cluster.dc_map_env())
             clean_runner.run(
                 ["recover", "-f", str(backup_out)], env=clean_env, check=True
             )

@@ -18,7 +18,7 @@ _XDG_ENV_KEYS = (
 
 
 def _live_env(sandbox) -> dict[str, str]:
-    env = sandbox.env(strip_tdl=False)
+    env = sandbox.env(hermetic=False)
     for key in ("TDLN_API_ID", "TDLN_API_HASH", "TDLN_PROXY"):
         val = os.environ.get(key)
         if val:

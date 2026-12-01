@@ -12,7 +12,7 @@ import zstandard as zstd
 
 from conftest import Sandbox
 from harness.mock_dc_client import MultiDcMockCluster
-from helpers_state import assert_mode_secure, find_sqlite_dbs, headless_env
+from helpers_state import assert_mode_secure, find_sqlite_dbs
 from helpers_pty import provision_mock_session
 
 if TYPE_CHECKING:
@@ -37,7 +37,7 @@ def test_f11_t1_backup_creates_valid_archive_at_custom_dst(
 
         out_path = sandbox.workdir / "exports" / "custom.backup.tdln"
         out_path.parent.mkdir(parents=True, exist_ok=True)
-        runner.run(["backup", "-d", str(out_path)], env=headless_env(sandbox)).assert_ok()
+        runner.run(["backup", "-d", str(out_path)], env=sandbox.env()).assert_ok()
 
     assert out_path.is_file()
     assert_mode_secure(out_path, expected_file_mode=0o600, expected_dir_mode=None)
@@ -53,7 +53,7 @@ def test_f11_t1_backup_default_filename_in_workdir(
     with MultiDcMockCluster() as cluster:
         provision_mock_session(runner, sandbox, cluster, namespace="default")
 
-        runner.run(["backup"], env=headless_env(sandbox)).assert_ok()
+        runner.run(["backup"], env=sandbox.env()).assert_ok()
 
     backups = list(sandbox.workdir.glob("*.backup.tdln"))
     assert len(backups) == 1, f"Expected 1 default backup file, found {backups}"
@@ -72,10 +72,10 @@ def test_f11_t1_recover_restores_multiple_namespaces_from_backup(
         )
 
         in_backup = sandbox.workdir / "multi.backup.tdln"
-        runner.run(["backup", "-d", str(in_backup)], env=headless_env(sandbox)).assert_ok()
+        runner.run(["backup", "-d", str(in_backup)], env=sandbox.env()).assert_ok()
 
         clean_sb = Sandbox.create(sandbox.root / "recovered")
-        clean_env = headless_env(clean_sb, cluster.dc_map_env())
+        clean_env = clean_sb.env(cluster.dc_map_env())
         runner.run(
             ["recover", "-f", str(in_backup)],
             env=clean_env,

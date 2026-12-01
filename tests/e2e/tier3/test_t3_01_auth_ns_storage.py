@@ -16,7 +16,6 @@ from helpers_state import (
     assert_mode_secure,
     assert_no_secrets_in_tree,
     find_sqlite_dbs,
-    headless_env,
     inspect_sqlite_wal_and_integrity,
     login_via_code_pty,
 )
@@ -47,7 +46,6 @@ def test_t3_code_login_two_namespaces_0600_headless_isolation(
             phone="+8613800000001",
             password=secret_2fa,
             ns="work",
-            extra_env={"DBUS_SESSION_BUS_ADDRESS": ""},
         )
         assert rc1 == 0, f"work login with 2FA failed ({rc1}):\n{out1}"
 
@@ -59,11 +57,10 @@ def test_t3_code_login_two_namespaces_0600_headless_isolation(
             cluster,
             phone="+8613800000002",
             ns="personal",
-            extra_env={"DBUS_SESSION_BUS_ADDRESS": ""},
         )
         assert rc2 == 0, f"personal login failed ({rc2}):\n{out2}"
 
-        acct_res = runner.run(["account", "ls", "--json"], env=headless_env(sandbox)).assert_ok()
+        acct_res = runner.run(["account", "ls", "--json"], env=sandbox.env()).assert_ok()
         assert "work" in acct_res.stdout and "personal" in acct_res.stdout
 
         dbs = find_sqlite_dbs(sandbox)
@@ -94,19 +91,19 @@ def test_t3_code_login_two_namespaces_0600_headless_isolation(
 
         runner.run(
             ["-n", "work", "logout"],
-            env=headless_env(sandbox, cluster.dc_map_env()),
+            env=sandbox.env(cluster.dc_map_env()),
         ).assert_ok()
         assert any(e.rpc_name == "auth.logOut" for e in cluster.state.audit_log)
 
         pers_chat = runner.run(
             ["-n", "personal", "chat", "ls", "-o", "json"],
-            env=headless_env(sandbox, cluster.dc_map_env()),
+            env=sandbox.env(cluster.dc_map_env()),
         ).assert_ok()
         assert "2001" in pers_chat.stdout or "testchannel" in pers_chat.stdout
 
         work_chat = runner.run(
             ["-n", "work", "chat", "ls", "-o", "json"],
-            env=headless_env(sandbox, cluster.dc_map_env()),
+            env=sandbox.env(cluster.dc_map_env()),
         )
         assert work_chat.returncode != 0
         work_err = (work_chat.stdout + work_chat.stderr).lower()
@@ -138,7 +135,7 @@ def test_t3_qr_and_tdata_login_into_distinct_namespaces_sqlite_wal(
         qr_argv = [str(tdl_bin), "-n", "qrns", "login", "-T", "qr"]
         with PtySession(
             qr_argv,
-            env=headless_env(sandbox, cluster.dc_map_env()),
+            env=sandbox.env(cluster.dc_map_env()),
             cwd=sandbox.workdir,
             cols=80,
             rows=40,
@@ -165,7 +162,7 @@ def test_t3_qr_and_tdata_login_into_distinct_namespaces_sqlite_wal(
         ]
         with PtySession(
             tdata_argv,
-            env=headless_env(sandbox),
+            env=sandbox.env(),
             cwd=sandbox.workdir,
             cols=100,
             rows=28,
@@ -183,7 +180,7 @@ def test_t3_qr_and_tdata_login_into_distinct_namespaces_sqlite_wal(
         assert passcode not in tdata_out
 
     acct_res = runner.run(
-        ["account", "ls", "--jsonl"], env=headless_env(sandbox)
+        ["account", "ls", "--jsonl"], env=sandbox.env()
     ).assert_ok()
     rows = acct_res.jsonl()
     assert len(rows) >= 2
@@ -225,11 +222,11 @@ def test_t3_cli_ns_flag_overrides_tdl_ns_env_across_auth_and_dl(
             sandbox,
             cluster,
             ns="flag_ns",
-            extra_env={"DBUS_SESSION_BUS_ADDRESS": "", "TDLN_NS": "env_ns"},
+            extra_env={"TDLN_NS": "env_ns"},
         )
         assert rc == 0, f"login -n flag_ns failed ({rc}):\n{out}"
 
-        dl_env = headless_env(sandbox, {**cluster.dc_map_env(), "TDLN_NS": "env_ns"})
+        dl_env = sandbox.env({**cluster.dc_map_env(), "TDLN_NS": "env_ns"})
         runner.run(
             ["-n", "flag_ns", "dl", "-u", "https://t.me/c/2001/11", "-d", str(out_dir)],
             env=dl_env,
@@ -239,7 +236,7 @@ def test_t3_cli_ns_flag_overrides_tdl_ns_env_across_auth_and_dl(
         assert len(files) == 1
         assert sha256_file(files[0]) == expected_sha
 
-        acct_res = runner.run(["account", "ls", "--json"], env=headless_env(sandbox)).assert_ok()
+        acct_res = runner.run(["account", "ls", "--json"], env=sandbox.env()).assert_ok()
         assert "flag_ns" in acct_res.stdout
         assert "env_ns" not in acct_res.stdout
 

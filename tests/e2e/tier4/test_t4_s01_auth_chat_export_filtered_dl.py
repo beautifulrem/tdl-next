@@ -13,7 +13,6 @@ from helpers_state import (
     assert_mode_secure,
     assert_no_secrets_in_tree,
     find_sqlite_dbs,
-    headless_env,
     inspect_sqlite_wal_and_integrity,
     login_via_code_pty,
 )
@@ -85,12 +84,11 @@ def test_t4_s01_phone_2fa_login_chat_ls_export_filtered_dl_and_checksum(
             code="12345",
             password=secret_2fa,
             ns=ns,
-            extra_env={"DBUS_SESSION_BUS_ADDRESS": ""},
         )
         assert rc == 0, f"Phone/2FA login failed ({rc}):\n{login_out}"
         assert secret_2fa not in login_out
 
-        env = headless_env(sandbox, cluster.dc_map_env())
+        env = sandbox.env(cluster.dc_map_env())
 
         ls_res = runner.run(["-n", ns, "chat", "ls", "-o", "json"], env=env, check=True)
         dialogs = ls_res.json()

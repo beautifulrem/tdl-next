@@ -18,7 +18,6 @@ from helpers_cluster import sha256_file
 from helpers_state import (
     assert_no_secrets_in_tree,
     find_sqlite_dbs,
-    headless_env,
     seed_authenticated_env,
     seed_mock_media,
     write_zstd_bomb_backup_tdl,
@@ -144,7 +143,7 @@ def test_t4_s08_hostile_inputs_path_safety_corrupt_dbs_bomb_and_untrusted_tls_ga
         corrupt_sb = Sandbox.create(sandbox.root / "corrupt_db_sb")
         corrupt_runner = TdlRunner(tdl_bin, corrupt_sb)
         try:
-            corrupt_env = headless_env(corrupt_sb, cluster.dc_map_env())
+            corrupt_env = corrupt_sb.env(cluster.dc_map_env())
             seed_authenticated_env(cluster, corrupt_sb, tdl_bin)
             dbs = find_sqlite_dbs(corrupt_sb)
             assert dbs, "Expected SQLite DB before corruption"

@@ -17,7 +17,6 @@ from harness.fixtures import (
 from harness.mock_dc_client import MultiDcMockCluster
 from helpers_state import (
     assert_mode_secure,
-    headless_env,
     write_custom_zstd_backup,
     write_zstd_bomb_backup_tdl,
 )
@@ -47,7 +46,7 @@ def test_f11_t2_recover_rejects_zstd_decompression_bomb(
     )
     assert bomb_path.stat().st_size < 256 * 1024
 
-    res = runner.run(["recover", "-f", str(bomb_path)], env=headless_env(sandbox), timeout=15.0)
+    res = runner.run(["recover", "-f", str(bomb_path)], env=sandbox.env(), timeout=15.0)
     assert res.returncode != 0, "Expected zstd bomb backup to be rejected"
     combined = (res.stdout + res.stderr).lower()
     assert "panicked at" not in combined
@@ -55,7 +54,7 @@ def test_f11_t2_recover_rejects_zstd_decompression_bomb(
 
     # Existing state must remain uncorrupted
     verify_path = sandbox.workdir / "after_bomb.backup.tdln"
-    runner.run(["backup", "-d", str(verify_path)], env=headless_env(sandbox)).assert_ok()
+    runner.run(["backup", "-d", str(verify_path)], env=sandbox.env()).assert_ok()
     roundtrip = json.loads(zstd.ZstdDecompressor().decompress(verify_path.read_bytes()))
     assert "good" in json.dumps(roundtrip)
 
@@ -81,12 +80,12 @@ def test_f11_t2_recover_rejects_corrupt_and_truncated_zstd_archive(
     )
 
     for bad in (truncated, garbage):
-        res = runner.run(["recover", "-f", str(bad)], env=headless_env(sandbox))
+        res = runner.run(["recover", "-f", str(bad)], env=sandbox.env())
         assert res.returncode != 0, f"Expected failure recovering {bad}"
         assert "panicked at" not in (res.stdout + res.stderr).lower()
 
     verify_path = sandbox.workdir / "after_corrupt.backup.tdln"
-    runner.run(["backup", "-d", str(verify_path)], env=headless_env(sandbox)).assert_ok()
+    runner.run(["backup", "-d", str(verify_path)], env=sandbox.env()).assert_ok()
     roundtrip = json.loads(zstd.ZstdDecompressor().decompress(verify_path.read_bytes()))
     serialized = json.dumps(roundtrip)
     assert "good" in serialized
@@ -109,7 +108,7 @@ def test_f11_t2_recover_rejects_non_json_or_malformed_schema_inside_valid_zstd(
     )
 
     for bad in (non_json, bad_schema):
-        res = runner.run(["recover", "-f", str(bad)], env=headless_env(sandbox))
+        res = runner.run(["recover", "-f", str(bad)], env=sandbox.env())
         assert res.returncode != 0, f"Expected schema/JSON error on {bad}"
         assert "panicked at" not in (res.stdout + res.stderr).lower()
 
@@ -118,12 +117,12 @@ def test_f11_t2_recover_requires_file_flag_and_rejects_missing_file(
     runner: TdlRunner,
     sandbox: Sandbox,
 ) -> None:
-    res_no_flag = runner.run(["recover"], env=headless_env(sandbox))
+    res_no_flag = runner.run(["recover"], env=sandbox.env())
     assert res_no_flag.returncode != 0
     assert (res_no_flag.stdout + res_no_flag.stderr).strip()
 
     missing = sandbox.workdir / "does_not_exist.backup.tdln"
-    res_missing = runner.run(["recover", "-f", str(missing)], env=headless_env(sandbox))
+    res_missing = runner.run(["recover", "-f", str(missing)], env=sandbox.env())
     assert res_missing.returncode != 0
     assert "panicked at" not in (res_missing.stdout + res_missing.stderr).lower()
 
@@ -139,7 +138,7 @@ def test_f11_t2_backup_file_permissions_are_strict_0600(
     # Even under permissive umask 0000, Rust `tdl backup` must enforce 0600 on backup file
     proc = subprocess.run(
         [str(tdl_bin), "backup", "-d", str(dst)],
-        env=headless_env(sandbox),
+        env=sandbox.env(),
         cwd=str(sandbox.workdir),
         umask=0o000,
         capture_output=True,

@@ -16,7 +16,6 @@ from helpers_cluster import seed_file, sha256_file
 from helpers_state import (
     assert_mode_secure,
     find_sqlite_dbs,
-    headless_env,
     inspect_sqlite_wal_and_integrity,
 )
 from helpers_media import non_part_files, part_files
@@ -39,7 +38,7 @@ def test_t3_recover_backup_tdl_then_sigkill_dl_continue_and_rebackup(
         seed_sb = Sandbox.create(sandbox.root / "seed_sb")
         seed_runner = TdlRunner(tdl_bin, seed_sb)
         try:
-            seed_env = headless_env(seed_sb, cluster.dc_map_env())
+            seed_env = seed_sb.env(cluster.dc_map_env())
             code = cluster.state.expected_phone_code
             raw_phone = cluster.state.self_user.phone.lstrip("+") or "8613858528382"
             seed_runner.run(
@@ -53,7 +52,7 @@ def test_t3_recover_backup_tdl_then_sigkill_dl_continue_and_rebackup(
         finally:
             seed_runner.cleanup()
 
-        env = headless_env(sandbox, cluster.dc_map_env())
+        env = sandbox.env(cluster.dc_map_env())
         runner.run(["recover", "-f", str(seed_backup)], env=env, check=True)
 
         _, expected_sha = seed_file(

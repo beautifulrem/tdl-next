@@ -36,6 +36,32 @@ def _detect_utf8_locale() -> str:
 
 UTF8_LOCALE = _detect_utf8_locale()
 
+# Host variables that change what tdln (or a crate it uses) does: proxy discovery,
+# colour and terminal-size detection, log filtering, and GitHub API auth for `update`.
+# A test that needs one passes it explicitly.
+_HOST_ENV_STRIPPED = frozenset(
+    {
+        "ALL_PROXY",
+        "all_proxy",
+        "HTTPS_PROXY",
+        "https_proxy",
+        "HTTP_PROXY",
+        "http_proxy",
+        "NO_PROXY",
+        "no_proxy",
+        "CI",
+        "CLICOLOR",
+        "CLICOLOR_FORCE",
+        "COLORFGBG",
+        "COLORTERM",
+        "FORCE_COLOR",
+        "COLUMNS",
+        "LINES",
+        "RUST_LOG",
+        "GITHUB_TOKEN",
+    }
+)
+
 
 @dataclass(frozen=True)
 class Sandbox:
@@ -71,13 +97,25 @@ class Sandbox:
         self,
         extra: Mapping[str, str] | None = None,
         *,
-        strip_tdl: bool = True,
+        hermetic: bool = True,
     ) -> dict[str, str]:
+        """Return the environment for a `tdln` run inside this sandbox.
+
+        A hermetic environment (the default) drops every `TDLN_*`/`TDL_*` and host
+        variable that changes tdln's behaviour, keeps secrets in the encrypted file
+        vault instead of the OS keychain (`TDLN_DISABLE_KEYRING=1`), and turns off
+        system proxy discovery, so a run behaves the same on a developer machine as
+        on headless CI. A test that exercises the OS keyring or proxy discovery
+        overrides those two variables in `extra`. Live tests pass `hermetic=False`
+        to keep the host's account, keyring and proxy settings.
+        """
         env = os.environ.copy()
-        if strip_tdl:
+        if hermetic:
             for k in list(env.keys()):
-                if k.startswith(("TDLN_", "TDL_")):
+                if k.startswith(("TDLN_", "TDL_")) or k in _HOST_ENV_STRIPPED:
                     del env[k]
+            env["TDLN_DISABLE_KEYRING"] = "1"
+            env["TDLN_NO_SYSTEM_PROXY"] = "1"
         env.update(
             {
                 "HOME": str(self.home),
@@ -109,6 +147,19 @@ def tdl_target() -> str:
     return target
 
 
+# ELF, Mach-O (thin and universal, both byte orders) and PE executables.
+_NATIVE_EXECUTABLE_MAGIC = (
+    b"\x7fELF",
+    b"\xfe\xed\xfa\xce",
+    b"\xfe\xed\xfa\xcf",
+    b"\xce\xfa\xed\xfe",
+    b"\xcf\xfa\xed\xfe",
+    b"\xca\xfe\xba\xbe",
+    b"\xbe\xba\xfe\xca",
+    b"MZ",
+)
+
+
 def _resolve_rust_binary(
     env_vars: tuple[str, ...],
     bin_name: str,
@@ -119,6 +170,15 @@ def _resolve_rust_binary(
             p = Path(explicit).expanduser().resolve()
             if not (p.is_file() and os.access(p, os.X_OK)):
                 pytest.fail(f"{var}={explicit!r} does not exist or is not executable")
+            # Self-update tests copy the binary under test and let `tdln update`
+            # overwrite the copy; a wrapper script would point them at the build output.
+            with p.open("rb") as fh:
+                head = fh.read(4)
+            if not head.startswith(_NATIVE_EXECUTABLE_MAGIC):
+                pytest.fail(
+                    f"{var}={explicit!r} is not a compiled executable (starts with {head!r}); "
+                    f"point it at the {bin_name} binary itself, not a wrapper script"
+                )
             return p
 
     exe_name = f"{bin_name}.exe" if os.name == "nt" else bin_name

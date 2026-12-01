@@ -234,7 +234,7 @@ def provision_mock_session(
     namespaces: Sequence[str] | None = None,
     seed_base: int = 100,
 ) -> dict[str, bytes]:
-    """Provision native SQLite sessions via `tdl login -T code` (keyring disabled)."""
+    """Provision native SQLite sessions via `tdl login -T code`."""
     del sandbox
     if cluster is None:
         with MultiDcMockCluster() as temp_cluster:
@@ -256,7 +256,6 @@ def provision_mock_session(
     for idx, ns in enumerate(ns_list):
         before_ids = set(cluster.state.auth_keys.keys())
         env = cluster.dc_map_env()
-        env["DBUS_SESSION_BUS_ADDRESS"] = ""
         args = ["login", "-T", "code"]
         if ns != "default":
             args = ["-n", ns, *args]

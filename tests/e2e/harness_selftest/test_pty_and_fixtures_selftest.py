@@ -25,7 +25,6 @@ from harness.fixtures import (
     write_tdata,
 )
 from harness.pty_driver import PtySession, VirtualScreen, str_display_width
-from helpers_state import headless_env
 
 pytestmark = pytest.mark.selftest
 
@@ -201,7 +200,7 @@ def test_python_generated_tdata_imports_via_pty(tdl_bin: Path, sandbox) -> None:
         "secret",
     ]
     with PtySession(
-        argv, env=headless_env(sandbox), cwd=sandbox.workdir, cols=100, rows=28
+        argv, env=sandbox.env(), cwd=sandbox.workdir, cols=100, rows=28
     ) as pty_sess:
         pty_sess.read_until("778899", timeout=10.0)
         pty_sess.drain(idle_ms=100.0, max_s=0.5)

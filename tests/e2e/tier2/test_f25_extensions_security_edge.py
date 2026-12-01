@@ -66,7 +66,9 @@ def test_f25_t2_blocks_unsigned_remote_github_extension_install(
     with MockHttpProxyServer(use_tls=False) as proxy:
         res = runner.run(
             ["extension", "install", "iyear/tdl-whoami"],
+            # Proxy discovery stays on so any network attempt would reach the mock proxy.
             env={
+                "TDLN_NO_SYSTEM_PROXY": "0",
                 "HTTP_PROXY": proxy.url,
                 "HTTPS_PROXY": proxy.url,
                 "http_proxy": proxy.url,

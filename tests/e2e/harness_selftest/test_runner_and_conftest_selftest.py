@@ -9,6 +9,7 @@ from pathlib import Path
 
 import pytest
 
+from conftest import _resolve_rust_binary
 from harness.cli import TdlRunner
 from harness.pty_driver import PtySession
 from helpers_media import (
@@ -26,10 +27,18 @@ def test_sandbox_strips_ambient_tdl_env_and_isolates_paths(sandbox, monkeypatch)
     monkeypatch.setenv("TDLN_NS", "leaked_prod_ns")
     monkeypatch.setenv("TDL_NS", "leaked_legacy_ns")
     monkeypatch.setenv("TDLN_PROXY", "socks5://leaked:1080")
+    monkeypatch.setenv("TDLN_DISABLE_KEYRING", "0")
+    for host_var in ("HTTPS_PROXY", "all_proxy", "NO_PROXY", "COLORTERM", "CI", "RUST_LOG"):
+        monkeypatch.setenv(host_var, "leaked")
     env = sandbox.env({"TDLN_MTPROTO_ENDPOINT": "127.0.0.1:9999"})
     assert "TDLN_NS" not in env
     assert "TDL_NS" not in env
     assert "TDLN_PROXY" not in env
+    for host_var in ("HTTPS_PROXY", "all_proxy", "NO_PROXY", "COLORTERM", "CI", "RUST_LOG"):
+        assert host_var not in env
+    assert env["TDLN_DISABLE_KEYRING"] == "1"
+    assert env["TDLN_NO_SYSTEM_PROXY"] == "1"
+    assert sandbox.env({"TDLN_DISABLE_KEYRING": ""})["TDLN_DISABLE_KEYRING"] == ""
     assert env["TDLN_MTPROTO_ENDPOINT"] == "127.0.0.1:9999"
     assert env["HOME"] == str(sandbox.home)
     assert env["XDG_CONFIG_HOME"] == str(sandbox.xdg_config)
@@ -41,6 +50,29 @@ def test_sandbox_strips_ambient_tdl_env_and_isolates_paths(sandbox, monkeypatch)
         locale.setlocale(locale.LC_CTYPE, env["LC_ALL"])
     finally:
         locale.setlocale(locale.LC_CTYPE, prev_loc)
+
+
+def test_sandbox_non_hermetic_env_keeps_host_settings(sandbox, monkeypatch) -> None:
+    monkeypatch.setenv("TDLN_NS", "live_ns")
+    monkeypatch.setenv("HTTPS_PROXY", "http://127.0.0.1:3128")
+    monkeypatch.delenv("TDLN_DISABLE_KEYRING", raising=False)
+    env = sandbox.env(hermetic=False)
+    assert env["TDLN_NS"] == "live_ns"
+    assert env["HTTPS_PROXY"] == "http://127.0.0.1:3128"
+    assert "TDLN_DISABLE_KEYRING" not in env
+    assert env["HOME"] == str(sandbox.home)
+
+
+def test_binary_resolution_rejects_wrapper_scripts(tmp_path: Path, monkeypatch) -> None:
+    wrapper = tmp_path / "tdln"
+    wrapper.write_text("#!/bin/sh\nexec /usr/bin/true \"$@\"\n", encoding="utf-8")
+    os.chmod(wrapper, 0o755)
+    monkeypatch.setenv("TDLN_BIN", str(wrapper))
+    with pytest.raises(pytest.fail.Exception, match="not a compiled executable"):
+        _resolve_rust_binary(("TDLN_BIN",), "tdln")
+
+    monkeypatch.setenv("TDLN_BIN", sys.executable)
+    assert _resolve_rust_binary(("TDLN_BIN",), "tdln") == Path(sys.executable).resolve()
 
 
 def test_tdl_runner_json_jsonl_and_spawn_kill_cleanup(sandbox, tmp_path: Path) -> None:

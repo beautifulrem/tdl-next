@@ -14,7 +14,6 @@ from helpers_state import (
     assert_mode_secure,
     assert_no_secrets_in_tree,
     find_sqlite_dbs,
-    headless_env,
     login_via_code_pty,
     seed_authenticated_env,
 )
@@ -35,7 +34,6 @@ def test_f09_t1_headless_fallback_creates_0700_dir_and_0600_files(
             tdl_bin,
             sandbox,
             cluster,
-            extra_env={"DBUS_SESSION_BUS_ADDRESS": ""},
         )
         assert rc == 0, f"headless login failed:\n{output}"
 
@@ -64,7 +62,7 @@ def test_f09_t1_session_persists_and_authenticates_across_process_restart(
         env = seed_authenticated_env(cluster, sandbox, tdl_bin, ns="sec_ns")
         chat_res = runner.run(
             ["-n", "sec_ns", "chat", "ls", "-o", "json"],
-            env=headless_env(sandbox, env),
+            env=sandbox.env(env),
         ).assert_ok()
         assert "testchannel" in chat_res.stdout or "2001" in chat_res.stdout
         assert any(e.rpc_name == "messages.getDialogs" for e in cluster.state.audit_log)
@@ -85,7 +83,6 @@ def test_f09_t1_zero_secrets_in_stdout_stderr_and_debug_logs(
             cluster,
             password=secret_2fa,
             extra_args=["--debug"],
-            extra_env={"DBUS_SESSION_BUS_ADDRESS": ""},
         )
         assert rc == 0, f"login --debug failed:\n{code_out}"
         auth_key_hexes = [ak.hex() for ak in cluster.state.auth_keys.values()]
@@ -110,7 +107,7 @@ def test_f09_t1_zero_secrets_in_stdout_stderr_and_debug_logs(
         "-p",
         tdata_pass,
     ]
-    with PtySession(argv, env=headless_env(sandbox), cwd=sandbox.workdir) as pty_sess:
+    with PtySession(argv, env=sandbox.env(), cwd=sandbox.workdir) as pty_sess:
         pty_sess.read_until("665544", timeout=10.0)
         pty_sess.drain(idle_ms=80.0, max_s=0.4)
         pty_sess.send_key("Enter")
@@ -163,7 +160,7 @@ def test_f09_t1_doctor_reports_storage_and_keyring_status(
     sandbox: Sandbox,
 ) -> None:
     # The closed local endpoint keeps doctor's DC probe off real Telegram DCs.
-    env = headless_env(sandbox, {"TDLN_MTPROTO_ENDPOINT": "127.0.0.1:9"})
+    env = sandbox.env({"TDLN_MTPROTO_ENDPOINT": "127.0.0.1:9"})
     res = runner.run(["doctor", "--json"], env=env).assert_ok()
     payload = res.json()
     assert isinstance(payload, (dict, list))

@@ -15,7 +15,6 @@ from helpers_state import (
     assert_mode_secure,
     assert_no_secrets_in_tree,
     find_sqlite_dbs,
-    headless_env,
 )
 
 if TYPE_CHECKING:
@@ -43,7 +42,7 @@ def test_t4_s11_qr_2fa_and_tdata_passcode_account_lifecycle(
             id=1001, username="qr_user", phone="8613800001101"
         )
 
-        qr_env = headless_env(sandbox, cluster.dc_map_env())
+        qr_env = sandbox.env(cluster.dc_map_env())
         with PtySession(
             [str(tdl_bin), "-n", "qr_acc", "login", "-T", "qr"],
             env=qr_env,

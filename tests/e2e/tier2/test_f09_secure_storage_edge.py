@@ -20,7 +20,6 @@ from harness.pty_driver import PtySession
 from helpers_state import (
     assert_mode_secure,
     find_sqlite_dbs,
-    headless_env,
     seed_authenticated_env,
 )
 
@@ -39,7 +38,7 @@ def test_f09_t2_loose_umask_does_not_leak_world_readable_secrets(
         cmd = f"umask 0000 && exec {shlex.quote(str(tdl_bin))} login -T code"
         with PtySession(
             ["/bin/sh", "-c", cmd],
-            env=headless_env(sandbox, cluster.dc_map_env()),
+            env=sandbox.env(cluster.dc_map_env()),
             cwd=sandbox.workdir,
             cols=100,
             rows=30,
@@ -81,7 +80,7 @@ def test_f09_t2_rejects_or_warns_symlink_credential_file(
         seed_authenticated_env(cluster, sandbox, tdl_bin)
         runner.run(
             ["backup", "-d", str(backup)],
-            env=headless_env(sandbox),
+            env=sandbox.env(),
         ).assert_ok()
 
     targets = find_sqlite_dbs(sandbox)
@@ -98,7 +97,7 @@ def test_f09_t2_rejects_or_warns_symlink_credential_file(
 
     rec_res = runner.run(
         ["recover", "-f", str(backup)],
-        env=headless_env(sandbox),
+        env=sandbox.env(),
         input_text="",
     )
     assert "panicked at" not in (rec_res.stdout + rec_res.stderr).lower()
@@ -108,7 +107,7 @@ def test_f09_t2_rejects_or_warns_symlink_credential_file(
 
     acc_res = runner.run(
         ["account", "ls", "--json"],
-        env=headless_env(sandbox),
+        env=sandbox.env(),
         input_text="",
     )
     assert acc_res.returncode != 0
@@ -138,7 +137,7 @@ def test_f09_t2_corrupted_credential_fallback_file_fails_closed(
 
         res = runner.run(
             ["-n", "bad_cred", "chat", "ls", "-o", "json"],
-            env=headless_env(sandbox, env),
+            env=sandbox.env(env),
         )
         assert res.returncode != 0
         combined = (res.stdout + res.stderr).lower()
@@ -184,7 +183,7 @@ def test_f09_t2_read_only_storage_dir_returns_explicit_error(
     try:
         res = runner.run(
             ["login", "-T", "desktop", "-d", str(tg_root)],
-            env=headless_env(sandbox),
+            env=sandbox.env(),
             input_text="\n",
         )
         assert res.returncode != 0
@@ -211,7 +210,7 @@ def test_f09_t2_concurrent_secret_writes_no_lost_updates(
                 argv = [str(tdl_bin), "-n", ns_name, "login", "-T", "code"]
                 with PtySession(
                     argv,
-                    env=headless_env(sandbox, cluster.dc_map_env()),
+                    env=sandbox.env(cluster.dc_map_env()),
                     cwd=sandbox.workdir,
                     cols=100,
                     rows=30,
@@ -243,7 +242,7 @@ def test_f09_t2_concurrent_secret_writes_no_lost_updates(
             assert rc == 0, f"Concurrent login for {ns_name} failed ({rc}):\n{out}"
 
         acct_res = runner.run(
-            ["account", "ls", "--json"], env=headless_env(sandbox)
+            ["account", "ls", "--json"], env=sandbox.env()
         ).assert_ok()
         for idx in range(5):
             assert f"ns_{idx}" in acct_res.stdout

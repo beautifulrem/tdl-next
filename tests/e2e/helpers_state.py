@@ -24,7 +24,6 @@ __all__ = [
     "assert_mode_secure",
     "assert_no_secrets_in_tree",
     "find_sqlite_dbs",
-    "headless_env",
     "inspect_sqlite_wal_and_integrity",
     "login_via_code_pty",
     "seed_authenticated_env",
@@ -35,17 +34,6 @@ __all__ = [
 ]
 
 _SQLITE_MAGIC = b"SQLite format 3\x00"
-
-
-def headless_env(
-    sandbox: Sandbox,
-    extra: Mapping[str, str] | None = None,
-) -> dict[str, str]:
-    """Return a sandbox environment configured for headless (no D-Bus keyring) runs."""
-    merged: dict[str, str] = {"DBUS_SESSION_BUS_ADDRESS": ""}
-    if extra:
-        merged.update(extra)
-    return sandbox.env(merged)
 
 
 def assert_no_secrets_in_tree(root: Path, secrets: Sequence[str]) -> None:
