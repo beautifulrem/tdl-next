@@ -38,12 +38,7 @@ impl GrammersBackend {
                 break;
             }
             for tl::enums::PeerBlocked::Blocked(pb) in entries {
-                let key = match pb.peer_id {
-                    tl::enums::Peer::User(u) => (PeerIdKind::User, u.user_id),
-                    tl::enums::Peer::Chat(c) => (PeerIdKind::Chat, c.chat_id),
-                    tl::enums::Peer::Channel(ch) => (PeerIdKind::Channel, ch.channel_id),
-                };
-                blocked_peers.insert(key);
+                blocked_peers.insert(peer_key(&pb.peer_id));
             }
             block_offset += batch_len as i32;
             if !is_slice || total_count.is_some_and(|c| (block_offset as usize) >= c) {
@@ -114,19 +109,6 @@ impl GrammersBackend {
                     _ => {}
                 }
             }
-            let mut msg_dates = HashMap::new();
-            for m in messages {
-                match m {
-                    tl::enums::Message::Message(inner) => {
-                        msg_dates.insert(inner.id, inner.date);
-                    }
-                    tl::enums::Message::Service(inner) => {
-                        msg_dates.insert(inner.id, inner.date);
-                    }
-                    tl::enums::Message::Empty(_) => {}
-                }
-            }
-
             let mut last_peer_ref: Option<PeerRefData> = None;
             let mut last_top_msg = 0i32;
 
@@ -232,7 +214,7 @@ impl GrammersBackend {
             let Some(last_peer) = last_peer_ref else {
                 break;
             };
-            let next_date = msg_dates.get(&last_top_msg).copied().unwrap_or(0);
+            let next_date = top_message_date(&messages, last_top_msg).unwrap_or(0);
             let next_id = last_top_msg;
             if !seen_cursors.insert((next_date, next_id, last_peer.kind, last_peer.id)) {
                 break;
@@ -410,6 +392,28 @@ impl GrammersBackend {
         }
         Ok(out)
     }
+}
+
+/// The `(kind, id)` identity of a TL peer.
+fn peer_key(peer: &tl::enums::Peer) -> (PeerIdKind, i64) {
+    match peer {
+        tl::enums::Peer::User(u) => (PeerIdKind::User, u.user_id),
+        tl::enums::Peer::Chat(c) => (PeerIdKind::Chat, c.chat_id),
+        tl::enums::Peer::Channel(ch) => (PeerIdKind::Channel, ch.channel_id),
+    }
+}
+
+/// Date of message `id` among a `messages.getDialogs` page's top messages, which
+/// `getDialogs` takes back as the next page's `offset_date`.
+fn top_message_date(messages: &[tl::enums::Message], id: i32) -> Option<i32> {
+    messages.iter().rev().find_map(|m| {
+        let (msg_id, date) = match m {
+            tl::enums::Message::Message(m) => (m.id, m.date),
+            tl::enums::Message::Service(m) => (m.id, m.date),
+            tl::enums::Message::Empty(_) => return None,
+        };
+        (msg_id == id).then_some(date)
+    })
 }
 
 /// Appends a [`UserSummary`] for every full `User` in `users` whose id was not seen yet.
