@@ -207,9 +207,30 @@ pub fn format_rate(bytes_per_sec: u64) -> String {
     }
 }
 
+/// Whole percent of `done` out of `total`, rounded down so unfinished work never reads
+/// `100%`, and capped at 100. With `total == 0` (size unknown) it is 100 once `complete`
+/// and 0 before.
+pub fn percent(done: u64, total: u64, complete: bool) -> u64 {
+    match done.saturating_mul(100).checked_div(total) {
+        Some(p) => p.min(100),
+        None if complete => 100,
+        None => 0,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn percent_rounds_down_and_caps_at_100() {
+        assert_eq!(percent(1, 3, false), 33);
+        assert_eq!(percent(199, 200, false), 99);
+        assert_eq!(percent(200, 200, false), 100);
+        assert_eq!(percent(300, 200, false), 100);
+        assert_eq!(percent(0, 0, false), 0);
+        assert_eq!(percent(0, 0, true), 100);
+    }
 
     #[test]
     fn cjk_truncation_and_padding_respects_display_width() {

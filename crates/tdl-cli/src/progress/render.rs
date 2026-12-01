@@ -1,5 +1,7 @@
 use tdl_core::brand;
-use tdl_core::text::{display_width, format_duration_secs, format_rate, truncate_to_width};
+use tdl_core::text::{
+    display_width, format_duration_secs, format_rate, percent, truncate_to_width,
+};
 use tdl_core::{TransferState, format_binary_bytes};
 use tdl_engine::TaskProgressSnapshot;
 
@@ -94,14 +96,6 @@ pub fn clamp_inline_area(cols: u16, rows: u16) -> InlineArea {
     let width = cols.saturating_sub(1).max(1);
     let height = rows.saturating_sub(2).clamp(1, 8);
     InlineArea::new(width, height)
-}
-
-fn percent(done: u64, total: u64, complete: bool) -> u64 {
-    match done.saturating_mul(100).checked_div(total) {
-        Some(p) => p.min(100),
-        None if complete => 100,
-        None => 0,
-    }
 }
 
 /// Ink for a transfer state's glyph; tones come from [`brand::state_tone`] so the CLI
