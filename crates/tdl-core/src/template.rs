@@ -285,10 +285,7 @@ pub fn tpl_filenamify(input: &str, max_length: Option<i64>) -> String {
         if crate::text::is_bidi_control(ch) {
             continue;
         }
-        if matches!(ch, '<' | '>' | ':' | '"' | '/' | '\\' | '|' | '?' | '*')
-            || ch == '\0'
-            || ch.is_control()
-        {
+        if crate::path::is_reserved_filename_char(ch) || ch == '\0' || ch.is_control() {
             replaced.push('!');
         } else {
             replaced.push(ch);

@@ -52,7 +52,7 @@ pub fn validate_path_segment(seg: &str) -> Result<(), CoreError> {
                 "path segment contains Unicode bidirectional control character".to_string(),
             ));
         }
-        if matches!(ch, '/' | '\\' | '<' | '>' | ':' | '"' | '|' | '?' | '*') {
+        if is_reserved_filename_char(ch) {
             return Err(CoreError::InvalidFilename(format!(
                 "path segment '{seg}' contains illegal character '{ch}'"
             )));
@@ -64,6 +64,12 @@ pub fn validate_path_segment(seg: &str) -> Result<(), CoreError> {
         )));
     }
     Ok(())
+}
+
+/// Path separators and the characters Windows forbids in file names (`/ \ < > : " | ? *`),
+/// rejected in every path segment on every platform.
+pub(crate) fn is_reserved_filename_char(ch: char) -> bool {
+    matches!(ch, '/' | '\\' | '<' | '>' | ':' | '"' | '|' | '?' | '*')
 }
 
 /// Sanitizes a single filename component so it passes [`validate_path_segment`] and fits `max_bytes`.
@@ -84,10 +90,7 @@ pub fn sanitize_filename_component(input: &str, max_bytes: usize) -> Result<Stri
         if crate::text::is_bidi_control(ch) {
             continue;
         }
-        if ch == '\0'
-            || ch.is_control()
-            || matches!(ch, '/' | '\\' | '<' | '>' | ':' | '"' | '|' | '?' | '*')
-        {
+        if ch == '\0' || ch.is_control() || is_reserved_filename_char(ch) {
             cleaned.push('_');
         } else {
             cleaned.push(ch);
