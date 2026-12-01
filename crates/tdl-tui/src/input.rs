@@ -17,14 +17,23 @@ impl TuiApp {
             .any(|a| a.namespace == self.active_namespace && a.authenticated)
     }
 
-    fn already_signed_in_banner(&mut self) {
-        self.status = Some(StatusBanner {
-            is_error: true,
-            message: format!(
-                "{} is already signed in. Add another account with `tdln -n <name> tui`.",
-                self.active_namespace
-            ),
-        });
+    /// Brings the Accounts view forward and opens `modal` there, unless the active account is
+    /// already signed in. `start` is the command that kicks the flow off, if it needs one.
+    fn open_sign_in(&mut self, modal: AuthModal, start: Option<UiCommand>) -> Option<UiCommand> {
+        let refresh = self.set_view(TuiView::Accounts);
+        if self.active_account_authenticated() {
+            self.status = Some(StatusBanner {
+                is_error: true,
+                message: format!(
+                    "{} is already signed in. Add another account with `tdln -n <name> tui`.",
+                    self.active_namespace
+                ),
+            });
+            return refresh;
+        }
+        self.status = None;
+        self.auth_modal = Some(modal);
+        start.or(refresh)
     }
 
     /// Processes a synchronous terminal [`KeyEvent`], updating UI state and optionally
@@ -173,49 +182,30 @@ impl TuiApp {
             KeyCode::Enter => self.handle_enter(),
             // Sign-in keys work from every view: they bring the Accounts view forward and
             // open the flow there, so a signed-out user never has to find view 6 first.
-            KeyCode::Char('c') => {
-                let refresh = self.set_view(TuiView::Accounts);
-                if self.active_account_authenticated() {
-                    self.already_signed_in_banner();
-                } else {
-                    self.status = None;
-                    self.auth_modal = Some(AuthModal::PhoneInput {
-                        phone: String::new(),
-                    });
-                }
-                refresh
-            }
-            KeyCode::Char('Q') => {
-                let refresh = self.set_view(TuiView::Accounts);
-                if self.active_account_authenticated() {
-                    self.already_signed_in_banner();
-                    refresh
-                } else {
-                    self.status = None;
-                    self.auth_modal = Some(AuthModal::QrLogin {
-                        login_url: String::new(),
-                        expires_unix: 0,
-                        status: "Starting QR login…".to_string(),
-                    });
-                    Some(UiCommand::LoginQrStart)
-                }
-            }
-            KeyCode::Char('i') => {
-                let refresh = self.set_view(TuiView::Accounts);
-                if self.active_account_authenticated() {
-                    self.already_signed_in_banner();
-                } else {
-                    self.status = None;
-                    self.auth_modal = Some(AuthModal::TdataImport {
-                        path: String::new(),
-                        passcode: Zeroizing::new(String::new()),
-                        editing_passcode: false,
-                        inspection: None,
-                        selected_account: 0,
-                    });
-                }
-                refresh
-            }
+            KeyCode::Char('c') => self.open_sign_in(
+                AuthModal::PhoneInput {
+                    phone: String::new(),
+                },
+                None,
+            ),
+            KeyCode::Char('Q') => self.open_sign_in(
+                AuthModal::QrLogin {
+                    login_url: String::new(),
+                    expires_unix: 0,
+                    status: "Starting QR login…".to_string(),
+                },
+                Some(UiCommand::LoginQrStart),
+            ),
+            KeyCode::Char('i') => self.open_sign_in(
+                AuthModal::TdataImport {
+                    path: String::new(),
+                    passcode: Zeroizing::new(String::new()),
+                    editing_passcode: false,
+                    inspection: None,
+                    selected_account: 0,
+                },
+                None,
+            ),
             KeyCode::Char('L') if self.active_view == TuiView::Accounts => {
                 let ns = self
                     .filtered_accounts()
@@ -242,34 +232,11 @@ impl TuiApp {
             return false;
         }
         if let Some(modal) = self.auth_modal.as_mut() {
-            match modal {
-                AuthModal::PhoneInput { phone } => {
-                    phone.push_str(&clean);
-                    return true;
-                }
-                AuthModal::CodeInput { code, .. } => {
-                    code.push_str(&clean);
-                    return true;
-                }
-                AuthModal::PasswordInput { password, .. } => {
-                    password.push_str(&clean);
-                    return true;
-                }
-                AuthModal::TdataImport {
-                    path,
-                    passcode,
-                    editing_passcode,
-                    ..
-                } => {
-                    if *editing_passcode {
-                        passcode.push_str(&clean);
-                    } else {
-                        path.push_str(&clean);
-                    }
-                    return true;
-                }
-                AuthModal::QrLogin { .. } | AuthModal::ConfirmLogout { .. } => return false,
-            }
+            let Some(field) = modal.field_mut() else {
+                return false;
+            };
+            field.push_str(&clean);
+            return true;
         }
         if self.show_help {
             return false;
@@ -446,6 +413,19 @@ impl TuiApp {
             return None;
         }
         let modal = self.auth_modal.as_mut()?;
+        if let Some(field) = modal.field_mut() {
+            match key.code {
+                KeyCode::Backspace => {
+                    field.pop();
+                    return None;
+                }
+                KeyCode::Char(ch) if !key.modifiers.contains(KeyModifiers::CONTROL) => {
+                    field.push(ch);
+                    return None;
+                }
+                _ => {}
+            }
+        }
         let cmd = match modal {
             AuthModal::ConfirmLogout { namespace } => match key.code {
                 KeyCode::Char('y') | KeyCode::Char('Y') => {
@@ -459,10 +439,6 @@ impl TuiApp {
                 }
             },
             AuthModal::PhoneInput { phone } => match key.code {
-                KeyCode::Backspace => {
-                    phone.pop();
-                    None
-                }
                 KeyCode::Enter => {
                     let phone_val = phone.trim().to_string();
                     if phone_val.is_empty() {
@@ -470,17 +446,9 @@ impl TuiApp {
                     }
                     Some(UiCommand::LoginCodeStart { phone: phone_val })
                 }
-                KeyCode::Char(ch) if !key.modifiers.contains(KeyModifiers::CONTROL) => {
-                    phone.push(ch);
-                    None
-                }
                 _ => None,
             },
             AuthModal::CodeInput { token, code } => match key.code {
-                KeyCode::Backspace => {
-                    code.pop();
-                    None
-                }
                 KeyCode::Enter => {
                     let code_val = Zeroizing::new(code.trim().to_string());
                     if code_val.is_empty() {
@@ -491,20 +459,12 @@ impl TuiApp {
                         code: code_val,
                     })
                 }
-                KeyCode::Char(ch) if !key.modifiers.contains(KeyModifiers::CONTROL) => {
-                    code.push(ch);
-                    None
-                }
                 _ => None,
             },
             AuthModal::PasswordInput {
                 challenge,
                 password,
             } => match key.code {
-                KeyCode::Backspace => {
-                    password.pop();
-                    None
-                }
                 KeyCode::Enter => {
                     if password.is_empty() {
                         return None;
@@ -513,10 +473,6 @@ impl TuiApp {
                         challenge: challenge.clone(),
                         password: Zeroizing::new(password.as_bytes().to_vec()),
                     })
-                }
-                KeyCode::Char(ch) if !key.modifiers.contains(KeyModifiers::CONTROL) => {
-                    password.push(ch);
-                    None
                 }
                 _ => None,
             },
@@ -564,14 +520,6 @@ impl TuiApp {
                     *selected_account = selected_account.saturating_sub(1);
                     None
                 }
-                KeyCode::Backspace => {
-                    if *editing_passcode {
-                        passcode.pop();
-                    } else {
-                        path.pop();
-                    }
-                    None
-                }
                 KeyCode::Enter => {
                     let p = (!path.trim().is_empty()).then(|| PathBuf::from(path.trim()));
                     let acc_idx = inspection
@@ -583,14 +531,6 @@ impl TuiApp {
                         passcode: Zeroizing::new(passcode.as_bytes().to_vec()),
                         account_index: acc_idx,
                     })
-                }
-                KeyCode::Char(ch) if !key.modifiers.contains(KeyModifiers::CONTROL) => {
-                    if *editing_passcode {
-                        passcode.push(ch);
-                    } else {
-                        path.push(ch);
-                    }
-                    None
                 }
                 _ => None,
             },
@@ -975,5 +915,68 @@ mod tests {
             app.handle_key(enter()),
             Some(UiCommand::SwitchNamespace(target)) if target.as_str() == "c"
         ));
+    }
+
+    #[test]
+    fn typing_and_pasting_edit_the_open_dialogs_field() {
+        let mut app = TuiApp::new(
+            TuiConfig::default(),
+            TuiTheme::from_mode(TuiColorMode::Mono),
+        );
+        let press =
+            |app: &mut TuiApp, code| app.handle_key(KeyEvent::new(code, KeyModifiers::NONE));
+
+        app.auth_modal = Some(AuthModal::CodeInput {
+            token: tdl_protocol::CodeToken {
+                phone: "+1000".to_string(),
+                phone_code_hash: "h".to_string(),
+            },
+            code: Zeroizing::new(String::new()),
+        });
+        press(&mut app, KeyCode::Char('1'));
+        press(&mut app, KeyCode::Char('2'));
+        press(&mut app, KeyCode::Backspace);
+        assert!(app.handle_paste("34"));
+        match press(&mut app, KeyCode::Enter) {
+            Some(UiCommand::LoginCodeComplete { code, .. }) => assert_eq!(code.as_str(), "134"),
+            other => panic!("expected the typed code, got {other:?}"),
+        }
+        app.auth_pending = false;
+
+        app.auth_modal = Some(AuthModal::TdataImport {
+            path: String::new(),
+            passcode: Zeroizing::new(String::new()),
+            editing_passcode: false,
+            inspection: None,
+            selected_account: 0,
+        });
+        press(&mut app, KeyCode::Char('a'));
+        press(&mut app, KeyCode::Char('b'));
+        press(&mut app, KeyCode::Backspace);
+        press(&mut app, KeyCode::Tab);
+        press(&mut app, KeyCode::Char('x'));
+        assert!(app.handle_paste("yz"));
+        press(&mut app, KeyCode::Backspace);
+        match press(&mut app, KeyCode::Enter) {
+            Some(UiCommand::ImportTdata { path, passcode, .. }) => {
+                assert_eq!(path, Some(PathBuf::from("a")));
+                assert_eq!(passcode.as_slice(), b"xy");
+            }
+            other => panic!("expected the typed path and passcode, got {other:?}"),
+        }
+
+        for modal in [
+            AuthModal::QrLogin {
+                login_url: "tg://login?token=AQ".to_string(),
+                expires_unix: 1,
+                status: "waiting".to_string(),
+            },
+            AuthModal::ConfirmLogout {
+                namespace: Namespace::default(),
+            },
+        ] {
+            app.auth_modal = Some(modal);
+            assert!(!app.handle_paste("text"), "{:?}", app.auth_modal);
+        }
     }
 }

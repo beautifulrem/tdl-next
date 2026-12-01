@@ -56,6 +56,29 @@ pub enum AuthModal {
     },
 }
 
+impl AuthModal {
+    /// The text field that typing and pasting edit, if the dialog has one. Secret fields stay
+    /// in their `Zeroizing` wrapper; callers only borrow the text.
+    pub(crate) fn field_mut(&mut self) -> Option<&mut String> {
+        match self {
+            Self::PhoneInput { phone } => Some(phone),
+            Self::CodeInput { code, .. } => Some(&mut **code),
+            Self::PasswordInput { password, .. } => Some(&mut **password),
+            Self::TdataImport {
+                path,
+                passcode,
+                editing_passcode,
+                ..
+            } => Some(if *editing_passcode {
+                &mut **passcode
+            } else {
+                path
+            }),
+            Self::QrLogin { .. } | Self::ConfirmLogout { .. } => None,
+        }
+    }
+}
+
 impl fmt::Debug for AuthModal {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
