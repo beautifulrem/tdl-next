@@ -179,18 +179,16 @@ pub(crate) async fn submit_upload(
     .map_err(|e| EngineError::Io(format!("upload item preparation task panicked: {e}")))??;
 
     let batches = group_upload_batches(prepared, opts.group);
-    let mut thumb_ref_counts: HashMap<PathBuf, usize> = HashMap::new();
+    let mut thumbs = ThumbRefs::default();
     if opts.remove {
         for batch in &batches {
             for item in batch {
                 if let Some(ref thumb) = item.file.thumb_path {
-                    let key = thumb_ref_key(thumb);
-                    *thumb_ref_counts.entry(key).or_insert(0) += 1;
+                    *thumbs.counts.entry(thumb_ref_key(thumb)).or_insert(0) += 1;
                 }
             }
         }
     }
-    let mut confirmed_thumbs_this_run: HashSet<PathBuf> = HashSet::new();
     let mut summary = UploadSummary::default();
 
     for mut batch in batches {
@@ -214,19 +212,7 @@ pub(crate) async fn submit_upload(
             if opts.remove {
                 for item in &batch {
                     if let Some(ref thumb) = item.file.thumb_path {
-                        let key = thumb_ref_key(thumb);
-                        if let Some(rem) = thumb_ref_counts.get_mut(&key) {
-                            *rem = rem.saturating_sub(1);
-                            if *rem == 0
-                                && confirmed_thumbs_this_run.contains(&key)
-                                && thumb.exists()
-                            {
-                                std::fs::remove_file(thumb).map_err(|e| {
-                                    EngineError::from_io_with_path(thumb.display().to_string(), e)
-                                })?;
-                                summary.removed_files.push(thumb.clone());
-                            }
-                        }
+                        thumbs.release(thumb, false, &mut summary.removed_files)?;
                     }
                 }
             }
@@ -347,26 +333,52 @@ pub(crate) async fn submit_upload(
                 })?;
                 summary.removed_files.push(item.file.path.clone());
                 if let Some(ref thumb) = item.file.thumb_path {
-                    let key = thumb_ref_key(thumb);
-                    confirmed_thumbs_this_run.insert(key.clone());
-                    let should_remove = if let Some(rem) = thumb_ref_counts.get_mut(&key) {
-                        *rem = rem.saturating_sub(1);
-                        *rem == 0
-                    } else {
-                        true
-                    };
-                    if should_remove && thumb.exists() {
-                        std::fs::remove_file(thumb).map_err(|e| {
-                            EngineError::from_io_with_path(thumb.display().to_string(), e)
-                        })?;
-                        summary.removed_files.push(thumb.clone());
-                    }
+                    thumbs.release(thumb, true, &mut summary.removed_files)?;
                 }
             }
         }
     }
 
     Ok(summary)
+}
+
+/// `--rm` bookkeeping for `.thumb` sidecars that several batches of one run may share.
+#[derive(Default)]
+struct ThumbRefs {
+    /// Batches of the run still to release each thumb.
+    counts: HashMap<PathBuf, usize>,
+    /// Thumbs a batch of this run sent.
+    sent_this_run: HashSet<PathBuf>,
+}
+
+impl ThumbRefs {
+    /// Drops one batch's reference to `thumb` and deletes the file once no other batch of the
+    /// run still needs it. A batch skipped because an earlier run sent it (`sent == false`)
+    /// deletes it only if a batch of this run sent it, so a thumb nothing re-sent stays.
+    fn release(
+        &mut self,
+        thumb: &Path,
+        sent: bool,
+        removed_files: &mut Vec<PathBuf>,
+    ) -> Result<(), EngineError> {
+        let key = thumb_ref_key(thumb);
+        let remaining = self.counts.get_mut(&key).map(|rem| {
+            *rem = rem.saturating_sub(1);
+            *rem
+        });
+        let unused = if sent {
+            self.sent_this_run.insert(key);
+            remaining.is_none_or(|rem| rem == 0)
+        } else {
+            remaining == Some(0) && self.sent_this_run.contains(&key)
+        };
+        if unused && thumb.exists() {
+            std::fs::remove_file(thumb)
+                .map_err(|e| EngineError::from_io_with_path(thumb.display().to_string(), e))?;
+            removed_files.push(thumb.to_path_buf());
+        }
+        Ok(())
+    }
 }
 
 fn thumb_ref_key(path: &Path) -> PathBuf {
