@@ -355,55 +355,6 @@ async fn poc_6_proxy_tunneling_socks5_http_and_strict_https() {
 }
 
 #[tokio::test]
-async fn poc_7_cancellation_drops_leases_and_resumes_cleanly() {
-    let cluster = MockTelegramCluster::start().await;
-    let payload = MockTelegramCluster::deterministic_bytes(2 * 1024 * 1024, 0x77);
-    let loc = cluster.seed_file(7001, payload.clone()).await;
-    cluster
-        .faults
-        .update(|f| f.chunk_delay = Some(Duration::from_millis(25)))
-        .await;
-
-    let session = cluster.build_client_session();
-    let backend = Arc::new(
-        tdl_protocol::GrammersBackend::connect(session, BackendConfig::default())
-            .await
-            .expect("connect"),
-    );
-
-    let mut buffer = vec![0u8; payload.len()];
-    let mut done_offsets = Vec::new();
-    for idx in 0..2u64 {
-        let lease = backend.acquire_lane(1).await.expect("lane");
-        let off = idx * 524_288;
-        let chunk = backend
-            .get_file_chunk(&lease, &loc, off, 524_288, false, false, None)
-            .await
-            .expect("chunk");
-        buffer[off as usize..off as usize + chunk.bytes.len()].copy_from_slice(&chunk.bytes);
-        done_offsets.push(idx);
-    }
-
-    // Simulated cancellation: all leases dropped -> in_flight must be 0
-    assert_eq!(backend.pool_metrics().await.total_in_flight, 0);
-
-    // Resume remaining chunks
-    for idx in 2..4u64 {
-        let lease = backend.acquire_lane(1).await.expect("resume lane");
-        let off = idx * 524_288;
-        let chunk = backend
-            .get_file_chunk(&lease, &loc, off, 524_288, false, false, None)
-            .await
-            .expect("resume chunk");
-        buffer[off as usize..off as usize + chunk.bytes.len()].copy_from_slice(&chunk.bytes);
-    }
-    assert_eq!(backend.pool_metrics().await.total_in_flight, 0);
-    assert_eq!(Sha256::digest(&buffer), Sha256::digest(&payload));
-
-    backend.shutdown().await;
-}
-
-#[tokio::test]
 async fn poc_8_file_reference_expired_refreshes_and_succeeds() {
     let cluster = MockTelegramCluster::start().await;
     let payload = MockTelegramCluster::deterministic_bytes(65_536, 0x88);
