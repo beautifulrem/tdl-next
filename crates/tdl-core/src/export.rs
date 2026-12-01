@@ -5,64 +5,25 @@ use serde::de::{self, DeserializeSeed, IgnoredAny, MapAccess, SeqAccess, Visitor
 
 use crate::error::CoreError;
 
-/// Options controlling streaming JSON export parsing.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub struct ExportParseOptions {
-    pub only_media: bool,
-    pub include_content: bool,
-}
-
-/// Metadata extracted for a single filtered message from `result.json` or `tdln-export.json`.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ExportedMessageMeta {
-    pub id: i32,
-    pub date_unixtime: Option<i64>,
-    pub file: Option<String>,
-    pub photo: Option<String>,
-    pub from: Option<String>,
-    pub from_id: Option<String>,
-    pub text: Option<String>,
-}
-
-/// Summary returned after streaming an entire export JSON file.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ExportStreamSummary {
-    pub chat_id: i64,
-    pub chat_name: Option<String>,
-    pub chat_type: Option<String>,
-    pub total_seen: usize,
-    pub total_matched: usize,
-}
-
 /// Single-pass O(1)-per-message streaming parser for Telegram Desktop `result.json`
 /// and `tdln chat export` `tdln-export.json`.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct ExportStreamParser;
 
 impl ExportStreamParser {
-    /// Streams JSON from `reader`, invoking `on_message` for each matching message without
+    /// Streams the export JSON from `reader` and returns its chat id with the ids of its
+    /// `"message"` entries (only those with a file or photo when `only_media`), without
     /// buffering the message array or allocating a `serde_json::Value` tree for `"raw"` fields.
-    pub fn parse_reader<R, F>(
+    pub fn collect_message_ids<R: Read>(
         reader: R,
-        opts: ExportParseOptions,
-        mut on_message: F,
-    ) -> Result<ExportStreamSummary, CoreError>
-    where
-        R: Read,
-        F: FnMut(ExportedMessageMeta) -> Result<(), CoreError>,
-    {
-        let buf = BufReader::new(reader);
-        let mut de = serde_json::Deserializer::from_reader(buf);
-
+        only_media: bool,
+    ) -> Result<(i64, Vec<i32>), CoreError> {
+        let mut de = serde_json::Deserializer::from_reader(BufReader::new(reader));
         let mut state = StreamState {
             chat_id: None,
-            chat_name: None,
-            chat_type: None,
             saw_messages: false,
-            total_seen: 0,
-            total_matched: 0,
-            opts,
-            on_message: &mut on_message,
+            only_media,
+            ids: Vec::new(),
         };
 
         RootSeed { state: &mut state }
@@ -83,55 +44,22 @@ impl ExportStreamParser {
             ));
         }
 
-        Ok(ExportStreamSummary {
-            chat_id,
-            chat_name: state.chat_name,
-            chat_type: state.chat_type,
-            total_seen: state.total_seen,
-            total_matched: state.total_matched,
-        })
-    }
-
-    /// Convenience helper that streams the JSON export and collects only `(chat_id, Vec<i32>)`.
-    pub fn collect_message_ids<R: Read>(
-        reader: R,
-        only_media: bool,
-    ) -> Result<(i64, Vec<i32>), CoreError> {
-        let mut ids = Vec::new();
-        let summary = Self::parse_reader(
-            reader,
-            ExportParseOptions {
-                only_media,
-                include_content: false,
-            },
-            |msg| {
-                ids.push(msg.id);
-                Ok(())
-            },
-        )?;
-        Ok((summary.chat_id, ids))
+        Ok((chat_id, state.ids))
     }
 }
 
-struct StreamState<'cb, F> {
+struct StreamState {
     chat_id: Option<i64>,
-    chat_name: Option<String>,
-    chat_type: Option<String>,
     saw_messages: bool,
-    total_seen: usize,
-    total_matched: usize,
-    opts: ExportParseOptions,
-    on_message: &'cb mut F,
+    only_media: bool,
+    ids: Vec<i32>,
 }
 
-struct RootSeed<'s, 'cb, F> {
-    state: &'s mut StreamState<'cb, F>,
+struct RootSeed<'s> {
+    state: &'s mut StreamState,
 }
 
-impl<'de, 's, 'cb, F> DeserializeSeed<'de> for RootSeed<'s, 'cb, F>
-where
-    F: FnMut(ExportedMessageMeta) -> Result<(), CoreError>,
-{
+impl<'de> DeserializeSeed<'de> for RootSeed<'_> {
     type Value = ();
 
     fn deserialize<D>(self, deserializer: D) -> Result<(), D::Error>
@@ -184,9 +112,6 @@ enum MessageFieldKey {
     Photo,
     Date,
     DateUnixtime,
-    From,
-    FromId,
-    Text,
     Ignore,
 }
 
@@ -211,9 +136,6 @@ impl<'de> serde::Deserialize<'de> for MessageFieldKey {
                     "photo" => MessageFieldKey::Photo,
                     "date" => MessageFieldKey::Date,
                     "date_unixtime" => MessageFieldKey::DateUnixtime,
-                    "from" => MessageFieldKey::From,
-                    "from_id" => MessageFieldKey::FromId,
-                    "text" => MessageFieldKey::Text,
                     _ => MessageFieldKey::Ignore,
                 })
             }
@@ -222,14 +144,11 @@ impl<'de> serde::Deserialize<'de> for MessageFieldKey {
     }
 }
 
-struct RootVisitor<'s, 'cb, F> {
-    state: &'s mut StreamState<'cb, F>,
+struct RootVisitor<'s> {
+    state: &'s mut StreamState,
 }
 
-impl<'de, 's, 'cb, F> Visitor<'de> for RootVisitor<'s, 'cb, F>
-where
-    F: FnMut(ExportedMessageMeta) -> Result<(), CoreError>,
-{
+impl<'de> Visitor<'de> for RootVisitor<'_> {
     type Value = ();
 
     fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -248,11 +167,9 @@ where
                         self.state.chat_id = Some(v);
                     }
                 }
-                RootFieldKey::Name => {
-                    self.state.chat_name = map.next_value::<Option<String>>()?;
-                }
-                RootFieldKey::Type => {
-                    self.state.chat_type = map.next_value::<Option<String>>()?;
+                // Read but unused: a chat name or type that is not a string still rejects the export.
+                RootFieldKey::Name | RootFieldKey::Type => {
+                    map.next_value::<Option<String>>()?;
                 }
                 RootFieldKey::Messages => {
                     self.state.saw_messages = true;
@@ -269,14 +186,11 @@ where
     }
 }
 
-struct MessagesSeqSeed<'s, 'cb, F> {
-    state: &'s mut StreamState<'cb, F>,
+struct MessagesSeqSeed<'s> {
+    state: &'s mut StreamState,
 }
 
-impl<'de, 's, 'cb, F> DeserializeSeed<'de> for MessagesSeqSeed<'s, 'cb, F>
-where
-    F: FnMut(ExportedMessageMeta) -> Result<(), CoreError>,
-{
+impl<'de> DeserializeSeed<'de> for MessagesSeqSeed<'_> {
     type Value = ();
 
     fn deserialize<D>(self, deserializer: D) -> Result<(), D::Error>
@@ -287,14 +201,11 @@ where
     }
 }
 
-struct MessagesSeqVisitor<'s, 'cb, F> {
-    state: &'s mut StreamState<'cb, F>,
+struct MessagesSeqVisitor<'s> {
+    state: &'s mut StreamState,
 }
 
-impl<'de, 's, 'cb, F> Visitor<'de> for MessagesSeqVisitor<'s, 'cb, F>
-where
-    F: FnMut(ExportedMessageMeta) -> Result<(), CoreError>,
-{
+impl<'de> Visitor<'de> for MessagesSeqVisitor<'_> {
     type Value = ();
 
     fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -305,51 +216,41 @@ where
     where
         A: SeqAccess<'de>,
     {
-        while let Some(maybe_msg) = seq.next_element_seed(MessageSeed {
-            include_content: self.state.opts.include_content,
-        })? {
-            self.state.total_seen += 1;
+        while let Some(maybe_msg) = seq.next_element_seed(MessageSeed)? {
             let Some(msg) = maybe_msg else {
                 continue;
             };
-            if self.state.opts.only_media && !msg.has_media {
+            if self.state.only_media && !msg.has_media {
                 continue;
             }
-            self.state.total_matched += 1;
-            (self.state.on_message)(msg.meta).map_err(de::Error::custom)?;
+            self.state.ids.push(msg.id);
         }
         Ok(())
     }
 }
 
-struct ParsedMessageCandidate {
-    meta: ExportedMessageMeta,
+struct ParsedMessage {
+    id: i32,
     has_media: bool,
 }
 
-struct MessageSeed {
-    include_content: bool,
-}
+struct MessageSeed;
 
 impl<'de> DeserializeSeed<'de> for MessageSeed {
-    type Value = Option<ParsedMessageCandidate>;
+    type Value = Option<ParsedMessage>;
 
     fn deserialize<D>(self, deserializer: D) -> Result<Self::Value, D::Error>
     where
         D: serde::Deserializer<'de>,
     {
-        deserializer.deserialize_any(MessageVisitor {
-            include_content: self.include_content,
-        })
+        deserializer.deserialize_any(MessageVisitor)
     }
 }
 
-struct MessageVisitor {
-    include_content: bool,
-}
+struct MessageVisitor;
 
 impl<'de> Visitor<'de> for MessageVisitor {
-    type Value = Option<ParsedMessageCandidate>;
+    type Value = Option<ParsedMessage>;
 
     fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         formatter.write_str("a message JSON object or ignored non-object item")
@@ -363,11 +264,6 @@ impl<'de> Visitor<'de> for MessageVisitor {
         let mut msg_type: Option<String> = None;
         let mut file: Option<String> = None;
         let mut photo: Option<String> = None;
-        let mut date_int: Option<i64> = None;
-        let mut date_unixtime: Option<i64> = None;
-        let mut from: Option<String> = None;
-        let mut from_id: Option<String> = None;
-        let mut text: Option<String> = None;
 
         while let Some(key) = map.next_key::<MessageFieldKey>()? {
             match key {
@@ -383,28 +279,15 @@ impl<'de> Visitor<'de> for MessageVisitor {
                 MessageFieldKey::Photo => {
                     photo = map.next_value::<Option<String>>()?;
                 }
+                // Dates are not used, but a date of the wrong type still rejects the export.
                 MessageFieldKey::Date => {
-                    if let Some(FlexDate::Unix(ts)) = map.next_value::<Option<FlexDate>>()? {
-                        date_int = Some(ts);
-                    }
+                    map.next_value::<Option<FlexDate>>()?;
                 }
                 MessageFieldKey::DateUnixtime => {
-                    date_unixtime = map.next_value::<Option<FlexUnixTime>>()?.and_then(|v| v.0);
+                    map.next_value::<Option<FlexUnixTime>>()?;
                 }
-                MessageFieldKey::From if self.include_content => {
-                    from = map.next_value::<Option<String>>()?;
-                }
-                MessageFieldKey::FromId if self.include_content => {
-                    from_id = map.next_value::<Option<String>>()?;
-                }
-                MessageFieldKey::Text if self.include_content => {
-                    text = map.next_value::<Option<FlexText>>()?.map(|t| t.0);
-                }
-                MessageFieldKey::From
-                | MessageFieldKey::FromId
-                | MessageFieldKey::Text
-                | MessageFieldKey::Ignore => {
-                    // Zero-allocation skip for `"raw"`, `"text_entities"`, `"reactions"`, etc.
+                MessageFieldKey::Ignore => {
+                    // Zero-allocation skip for `"raw"`, `"text"`, `"text_entities"`, `"reactions"`, etc.
                     map.next_value::<IgnoredAny>()?;
                 }
             }
@@ -426,16 +309,8 @@ impl<'de> Visitor<'de> for MessageVisitor {
         let has_file = file.as_deref().is_some_and(|s| !s.is_empty());
         let has_photo = photo.as_deref().is_some_and(|s| !s.is_empty());
 
-        Ok(Some(ParsedMessageCandidate {
-            meta: ExportedMessageMeta {
-                id: msg_id,
-                date_unixtime: date_unixtime.or(date_int),
-                file: file.filter(|s| !s.is_empty()),
-                photo: photo.filter(|s| !s.is_empty()),
-                from,
-                from_id,
-                text,
-            },
+        Ok(Some(ParsedMessage {
+            id: msg_id,
             has_media: has_file || has_photo,
         }))
     }
@@ -465,10 +340,8 @@ impl<'de> Visitor<'de> for MessageVisitor {
     }
 }
 
-enum FlexDate {
-    Unix(i64),
-    IsoString,
-}
+/// `"date"` as a unix integer or an ISO string; the value itself is discarded.
+struct FlexDate;
 
 impl<'de> serde::Deserialize<'de> for FlexDate {
     fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
@@ -481,23 +354,24 @@ impl<'de> serde::Deserialize<'de> for FlexDate {
             fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
                 f.write_str("unix integer timestamp or ISO date string")
             }
-            fn visit_i64<E: de::Error>(self, v: i64) -> Result<Self::Value, E> {
-                Ok(FlexDate::Unix(v))
+            fn visit_i64<E: de::Error>(self, _v: i64) -> Result<Self::Value, E> {
+                Ok(FlexDate)
             }
             fn visit_u64<E: de::Error>(self, v: u64) -> Result<Self::Value, E> {
                 i64::try_from(v)
-                    .map(FlexDate::Unix)
+                    .map(|_| FlexDate)
                     .map_err(|_| de::Error::custom("date integer overflow"))
             }
             fn visit_str<E: de::Error>(self, _v: &str) -> Result<Self::Value, E> {
-                Ok(FlexDate::IsoString)
+                Ok(FlexDate)
             }
         }
         deserializer.deserialize_any(FlexDateVisitor)
     }
 }
 
-struct FlexUnixTime(Option<i64>);
+/// `"date_unixtime"` as a string or an integer; the value itself is discarded.
+struct FlexUnixTime;
 
 impl<'de> serde::Deserialize<'de> for FlexUnixTime {
     fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
@@ -510,82 +384,14 @@ impl<'de> serde::Deserialize<'de> for FlexUnixTime {
             fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
                 f.write_str("unix timestamp as string or integer")
             }
-            fn visit_i64<E: de::Error>(self, v: i64) -> Result<Self::Value, E> {
-                Ok(FlexUnixTime(Some(v)))
+            fn visit_i64<E: de::Error>(self, _v: i64) -> Result<Self::Value, E> {
+                Ok(FlexUnixTime)
             }
-            fn visit_u64<E: de::Error>(self, v: u64) -> Result<Self::Value, E> {
-                Ok(FlexUnixTime(i64::try_from(v).ok()))
+            fn visit_u64<E: de::Error>(self, _v: u64) -> Result<Self::Value, E> {
+                Ok(FlexUnixTime)
             }
-            fn visit_str<E: de::Error>(self, v: &str) -> Result<Self::Value, E> {
-                Ok(FlexUnixTime(v.trim().parse::<i64>().ok()))
-            }
-        }
-        deserializer.deserialize_any(V)
-    }
-}
-
-struct FlexText(String);
-
-impl<'de> serde::Deserialize<'de> for FlexText {
-    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
-    where
-        D: serde::Deserializer<'de>,
-    {
-        struct V;
-        impl<'de> Visitor<'de> for V {
-            type Value = FlexText;
-            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-                f.write_str("string or Telegram Desktop text entity array")
-            }
-            fn visit_str<E: de::Error>(self, v: &str) -> Result<Self::Value, E> {
-                Ok(FlexText(v.to_string()))
-            }
-            fn visit_string<E: de::Error>(self, v: String) -> Result<Self::Value, E> {
-                Ok(FlexText(v))
-            }
-            fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
-                let mut out = String::new();
-                while let Some(part) = seq.next_element::<TextEntityPart>()? {
-                    out.push_str(&part.0);
-                }
-                Ok(FlexText(out))
-            }
-        }
-        deserializer.deserialize_any(V)
-    }
-}
-
-struct TextEntityPart(String);
-
-impl<'de> serde::Deserialize<'de> for TextEntityPart {
-    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
-    where
-        D: serde::Deserializer<'de>,
-    {
-        struct V;
-        impl<'de> Visitor<'de> for V {
-            type Value = TextEntityPart;
-            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-                f.write_str("string or {text: ...} entity object")
-            }
-            fn visit_str<E: de::Error>(self, v: &str) -> Result<Self::Value, E> {
-                Ok(TextEntityPart(v.to_string()))
-            }
-            fn visit_string<E: de::Error>(self, v: String) -> Result<Self::Value, E> {
-                Ok(TextEntityPart(v))
-            }
-            fn visit_map<M: MapAccess<'de>>(self, mut map: M) -> Result<Self::Value, M::Error> {
-                let mut text = String::new();
-                while let Some(k) = map.next_key::<String>()? {
-                    if k == "text" {
-                        if let Some(v) = map.next_value::<Option<String>>()? {
-                            text = v;
-                        }
-                    } else {
-                        map.next_value::<IgnoredAny>()?;
-                    }
-                }
-                Ok(TextEntityPart(text))
+            fn visit_str<E: de::Error>(self, _v: &str) -> Result<Self::Value, E> {
+                Ok(FlexUnixTime)
             }
         }
         deserializer.deserialize_any(V)
@@ -616,23 +422,9 @@ mod tests {
         assert_eq!(chat_id, 12345);
         assert_eq!(media_ids, vec![2]);
 
-        let mut captured = Vec::new();
-        let summary = ExportStreamParser::parse_reader(
-            desktop_json.as_bytes(),
-            ExportParseOptions {
-                only_media: false,
-                include_content: true,
-            },
-            |m| {
-                captured.push(m);
-                Ok(())
-            },
-        )
-        .expect("all");
-        assert_eq!(summary.total_seen, 3);
-        assert_eq!(summary.total_matched, 2);
-        assert_eq!(captured[0].text.as_deref(), Some("Hello World!"));
-        assert_eq!(captured[0].date_unixtime, Some(1_704_067_200));
+        let (_, all_ids) =
+            ExportStreamParser::collect_message_ids(desktop_json.as_bytes(), false).expect("all");
+        assert_eq!(all_ids, vec![2, 3]);
 
         // tdl-export.json with integer date and nested raw field, and messages before id
         let tdl_export = r#"{
@@ -667,6 +459,25 @@ mod tests {
             ExportStreamParser::collect_message_ids(missing_id.as_bytes(), false),
             Err(CoreError::InvalidExport(_))
         ));
+    }
+
+    #[test]
+    fn rejects_wrongly_typed_dates_and_chat_metadata() {
+        for bad in [
+            r#"{"id": 1, "messages": [{"id": 2, "type": "message", "date": true}]}"#,
+            r#"{"id": 1, "messages": [{"id": 2, "type": "message", "date_unixtime": 1.5}]}"#,
+            r#"{"id": 1, "messages": [{"id": 2, "type": "message", "date": 18446744073709551615}]}"#,
+            r#"{"id": 1, "name": 5, "messages": []}"#,
+            r#"{"id": 1, "type": ["x"], "messages": []}"#,
+        ] {
+            assert!(
+                matches!(
+                    ExportStreamParser::collect_message_ids(bad.as_bytes(), false),
+                    Err(CoreError::InvalidExport(_))
+                ),
+                "{bad}"
+            );
+        }
     }
 
     proptest! {

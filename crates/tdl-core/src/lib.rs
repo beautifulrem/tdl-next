@@ -33,9 +33,7 @@ pub use config::{
 };
 pub use domain::{MediaDescriptor, TransferId, TransferKind, TransferState, TransferTask};
 pub use error::CoreError;
-pub use export::{
-    ExportParseOptions, ExportStreamParser, ExportStreamSummary, ExportedMessageMeta,
-};
+pub use export::ExportStreamParser;
 pub use links::{
     LinkTarget, MessageSourceInput, ParsedLink, parse_link, parse_message_source, parse_peer_url,
 };
