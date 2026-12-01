@@ -869,6 +869,66 @@ mod tests {
     }
 
     #[test]
+    fn sign_in_steps_answered_after_esc_do_not_reopen_the_dialog() {
+        let mut app = TuiApp::new(
+            TuiConfig::default(),
+            TuiTheme::from_mode(TuiColorMode::Mono),
+        );
+        let key = |code| KeyEvent::new(code, KeyModifiers::NONE);
+
+        assert!(matches!(
+            app.handle_key(key(KeyCode::Char('Q'))),
+            Some(UiCommand::LoginQrStart)
+        ));
+        app.handle_key(key(KeyCode::Esc));
+        app.apply_worker_update(WorkerUpdate::AuthQrStep {
+            namespace: Namespace::default(),
+            step: tdl_engine::QrStepOutcome::Token {
+                token: vec![1, 2, 3],
+                login_url: "tg://login?token=AQID".to_string(),
+                expires_unix: 1_800_000_000,
+            },
+        });
+        assert!(
+            app.auth_modal.is_none(),
+            "a late QR token reopened the dialog"
+        );
+
+        app.handle_key(key(KeyCode::Char('c')));
+        assert!(app.handle_paste("+15550100"));
+        assert!(matches!(
+            app.handle_key(key(KeyCode::Enter)),
+            Some(UiCommand::LoginCodeStart { .. })
+        ));
+        app.handle_key(key(KeyCode::Esc));
+        app.apply_worker_update(WorkerUpdate::AuthCodeSent {
+            namespace: Namespace::default(),
+            token: tdl_protocol::CodeToken {
+                phone: "+15550100".to_string(),
+                phone_code_hash: "h".to_string(),
+            },
+        });
+        assert!(
+            app.auth_modal.is_none(),
+            "a late code step reopened the dialog"
+        );
+
+        // Starting over does not pick up the answer to the abandoned request either.
+        app.handle_key(key(KeyCode::Char('c')));
+        app.apply_worker_update(WorkerUpdate::AuthCodeSent {
+            namespace: Namespace::default(),
+            token: tdl_protocol::CodeToken {
+                phone: "+15550100".to_string(),
+                phone_code_hash: "h".to_string(),
+            },
+        });
+        assert!(matches!(
+            app.auth_modal,
+            Some(AuthModal::PhoneInput { ref phone }) if phone.is_empty()
+        ));
+    }
+
+    #[test]
     fn enter_waits_for_a_pending_switch_before_starting_another() {
         use crate::state::AccountEntry;
 

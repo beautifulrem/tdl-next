@@ -818,7 +818,7 @@ impl TuiApp {
                 self.set_status(true, &message);
             }
             WorkerUpdate::AuthCodeSent { namespace, token } => {
-                if namespace != self.active_namespace {
+                if namespace != self.active_namespace || !self.awaiting_step_from_phone() {
                     return;
                 }
                 self.auth_input_required(
@@ -833,7 +833,7 @@ impl TuiApp {
                 namespace,
                 challenge,
             } => {
-                if namespace != self.active_namespace {
+                if namespace != self.active_namespace || !self.awaiting_step_from_code() {
                     return;
                 }
                 self.auth_input_required(
@@ -848,7 +848,10 @@ impl TuiApp {
                 if namespace != self.active_namespace {
                     return;
                 }
+                let qr_open = matches!(self.auth_modal, Some(AuthModal::QrLogin { .. }));
                 match step {
+                    QrStepOutcome::Token { .. } | QrStepOutcome::PasswordRequired(_)
+                        if !qr_open => {}
                     QrStepOutcome::Token {
                         login_url,
                         expires_unix,
@@ -898,6 +901,17 @@ impl TuiApp {
             }
             _ => unreachable!("apply_auth_update only receives auth updates"),
         }
+    }
+
+    /// The phone dialog sent its number and waits for the code step. A step that answers a
+    /// dialog the user closed (or reopened since) must not bring a dialog back.
+    fn awaiting_step_from_phone(&self) -> bool {
+        self.auth_pending && matches!(self.auth_modal, Some(AuthModal::PhoneInput { .. }))
+    }
+
+    /// The code dialog sent its code and waits for the next step.
+    fn awaiting_step_from_code(&self) -> bool {
+        self.auth_pending && matches!(self.auth_modal, Some(AuthModal::CodeInput { .. }))
     }
 
     /// Shared tail of the code-sent and password-required steps: open the input modal.
@@ -1099,6 +1113,10 @@ mod tests {
             phone: "+1000".to_string(),
             phone_code_hash: "h".to_string(),
         };
+        app.auth_modal = Some(AuthModal::PhoneInput {
+            phone: "+1000".to_string(),
+        });
+        app.auth_pending = true;
         app.apply_worker_update(WorkerUpdate::AuthCodeSent {
             namespace: Namespace::default(),
             token,
