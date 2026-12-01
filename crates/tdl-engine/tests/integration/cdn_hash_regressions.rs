@@ -1,7 +1,8 @@
-use std::path::PathBuf;
 use std::sync::Arc;
 
-use crate::common::{setup_engine, setup_engine_with_session, synthetic_mp4_bytes};
+use crate::common::{
+    download_request, setup_engine, setup_engine_with_session, synthetic_mp4_bytes,
+};
 use sha2::{Digest as _, Sha256};
 use tdl_core::{
     AppConfig, MediaDescriptor, Namespace, OriginRef, PeerIdKind, PeerRefData, TransferKind,
@@ -75,32 +76,27 @@ async fn foreign_dc_cdn_routes_hashes_via_media_lane_and_caches_ranges() {
     engine
         .run_download(
             KernelDownloadRequest {
-                task_id: None,
-                namespace: Namespace::default(),
-                media: MediaDescriptor {
-                    file_name: Some("foreign_cdn.bin".into()),
-                    mime_type: Some("application/octet-stream".into()),
-                    size: Some(payload.len() as u64),
-                    location: loc,
-                    origin: OriginRef::Message {
-                        peer: PeerRefData {
-                            id: 2001,
-                            kind: PeerIdKind::Channel,
-                            access_hash: Some(200_111),
-                        },
-                        message_id: 10,
-                    },
-                    message_date: None,
-                    grouped_id: None,
-                    caption: None,
-                },
-                base_dir: out_dir.clone(),
-                relative_path: PathBuf::from("foreign_cdn.bin"),
                 create_base_dir: false,
-                overwrite: true,
-                restart: false,
-                pause_on_cancel: true,
-                takeout: None,
+                ..download_request(
+                    out_dir.clone(),
+                    MediaDescriptor {
+                        file_name: Some("foreign_cdn.bin".into()),
+                        mime_type: Some("application/octet-stream".into()),
+                        size: Some(payload.len() as u64),
+                        location: loc,
+                        origin: OriginRef::Message {
+                            peer: PeerRefData {
+                                id: 2001,
+                                kind: PeerIdKind::Channel,
+                                access_hash: Some(200_111),
+                            },
+                            message_id: 10,
+                        },
+                        message_date: None,
+                        grouped_id: None,
+                        caption: None,
+                    },
+                )
             },
             engine.cancel_token(),
         )
@@ -186,32 +182,27 @@ async fn file_ref_refresh_rejects_mismatched_edited_document_without_splicing() 
     let err = engine
         .run_download(
             KernelDownloadRequest {
-                task_id: None,
-                namespace: Namespace::default(),
-                media: MediaDescriptor {
-                    file_name: Some("original.bin".into()),
-                    mime_type: Some("application/octet-stream".into()),
-                    size: Some(payload_a.len() as u64),
-                    location: loc_a,
-                    origin: OriginRef::Message {
-                        peer: PeerRefData {
-                            id: 2001,
-                            kind: PeerIdKind::Channel,
-                            access_hash: Some(200_111),
-                        },
-                        message_id: 41,
-                    },
-                    message_date: None,
-                    grouped_id: None,
-                    caption: None,
-                },
-                base_dir: out_dir.clone(),
-                relative_path: PathBuf::from("original.bin"),
                 create_base_dir: false,
-                overwrite: true,
-                restart: false,
-                pause_on_cancel: true,
-                takeout: None,
+                ..download_request(
+                    out_dir.clone(),
+                    MediaDescriptor {
+                        file_name: Some("original.bin".into()),
+                        mime_type: Some("application/octet-stream".into()),
+                        size: Some(payload_a.len() as u64),
+                        location: loc_a,
+                        origin: OriginRef::Message {
+                            peer: PeerRefData {
+                                id: 2001,
+                                kind: PeerIdKind::Channel,
+                                access_hash: Some(200_111),
+                            },
+                            message_id: 41,
+                        },
+                        message_date: None,
+                        grouped_id: None,
+                        caption: None,
+                    },
+                )
             },
             engine.cancel_token(),
         )

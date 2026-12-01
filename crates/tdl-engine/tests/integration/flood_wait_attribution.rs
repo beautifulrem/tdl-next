@@ -3,17 +3,17 @@ use std::sync::atomic::Ordering;
 use std::time::Duration;
 
 use sha2::{Digest as _, Sha256};
-use tdl_core::{AppConfig, MediaDescriptor, Namespace, OriginRef};
+use tdl_core::{AppConfig, MediaDescriptor, OriginRef};
 use tdl_engine::{
     CancelToken, ChatExportOptions, ChatExportType, ChatUsersOptions, DownloadOptions,
-    EngineConfig, EngineEvent, EngineHandle, KernelDownloadRequest, ServeMediaEntry,
+    EngineConfig, EngineEvent, ServeMediaEntry,
 };
-use tdl_protocol::{FileLocation, MediaPool, MtprotoBackend, ProtocolError};
-use tdl_storage::{SecretBackendMode, SecretStore, StorageHandle, StorageOptions};
+use tdl_protocol::{FileLocation, ProtocolError};
 use tempfile::tempdir;
 use tokio::sync::{Mutex as TokioMutex, Notify};
 
 use crate::adversarial_mock::{AdversarialMock, MutexFloodMode, open_mock_engine};
+use crate::common::{download_request, open_engine};
 
 #[tokio::test]
 async fn g02_scheduler_cdn_flood_wait_attributes_cooldown_and_aimd_to_redirect_dc() {
@@ -33,10 +33,9 @@ async fn g02_scheduler_cdn_flood_wait_attributes_cooldown_and_aimd_to_redirect_d
         let mut events = engine.subscribe();
 
         let dl_dir = tmp.path().join("dl");
-        let req = KernelDownloadRequest {
-            task_id: None,
-            namespace: Namespace::default(),
-            media: MediaDescriptor {
+        let req = download_request(
+            dl_dir,
+            MediaDescriptor {
                 file_name: Some("cdn_flood.bin".into()),
                 mime_type: Some("application/octet-stream".into()),
                 size: Some(payload.len() as u64),
@@ -52,14 +51,7 @@ async fn g02_scheduler_cdn_flood_wait_attributes_cooldown_and_aimd_to_redirect_d
                 grouped_id: None,
                 caption: None,
             },
-            base_dir: dl_dir,
-            relative_path: "cdn_flood.bin".into(),
-            create_base_dir: true,
-            overwrite: true,
-            restart: false,
-            pause_on_cancel: true,
-            takeout: None,
-        };
+        );
 
         let res = engine
             .run_download(req, engine.cancel_token())
@@ -106,10 +98,9 @@ async fn g02_scheduler_master_dc_hash_or_reupload_flood_targets_master_dc() {
     let (tmp, engine) = open_mock_engine(Arc::clone(&mock)).await;
     let mut events = engine.subscribe();
 
-    let req = KernelDownloadRequest {
-        task_id: None,
-        namespace: Namespace::default(),
-        media: MediaDescriptor {
+    let req = download_request(
+        tmp.path().join("dl"),
+        MediaDescriptor {
             file_name: Some("cdn_master_flood.bin".into()),
             mime_type: Some("application/octet-stream".into()),
             size: Some(payload.len() as u64),
@@ -125,14 +116,7 @@ async fn g02_scheduler_master_dc_hash_or_reupload_flood_targets_master_dc() {
             grouped_id: None,
             caption: None,
         },
-        base_dir: tmp.path().join("dl"),
-        relative_path: "cdn_master_flood.bin".into(),
-        create_base_dir: true,
-        overwrite: true,
-        restart: false,
-        pause_on_cancel: true,
-        takeout: None,
-    };
+    );
 
     let res = engine
         .run_download(req, engine.cancel_token())
@@ -368,32 +352,17 @@ async fn g07_file_ref_refresh_flood_wait_recovers_without_burning_refresh_budget
             data_dir: data_dir.clone(),
             ..AppConfig::default()
         };
-        let storage = StorageHandle::open(StorageOptions::in_data_dir(&data_dir))
-            .await
-            .expect("open storage");
-        let secrets = SecretStore::open(&data_dir, SecretBackendMode::EncryptedFileOnly)
-            .expect("open secrets");
         let mut cfg = EngineConfig::from_app_config(app).expect("cfg");
         cfg.disk.progress_emit_interval = Duration::ZERO;
         cfg.max_file_ref_refreshes = 1;
-        let backend = mock.as_backend();
-        let engine = EngineHandle::open(
-            cfg,
-            storage,
-            secrets,
-            Arc::clone(&backend) as Arc<dyn MtprotoBackend>,
-            backend as Arc<dyn MediaPool>,
-        )
-        .await
-        .expect("open");
+        let engine = open_engine(&data_dir, cfg, &mock.as_backend()).await;
         let mut events = engine.subscribe();
 
         let res = engine
             .run_download(
-                KernelDownloadRequest {
-                    task_id: None,
-                    namespace: Namespace::default(),
-                    media: MediaDescriptor {
+                download_request(
+                    tmp.path().join("dl"),
+                    MediaDescriptor {
                         file_name: Some("fr_flood.bin".into()),
                         mime_type: Some("application/octet-stream".into()),
                         size: Some(payload.len() as u64),
@@ -403,14 +372,7 @@ async fn g07_file_ref_refresh_flood_wait_recovers_without_burning_refresh_budget
                         grouped_id: None,
                         caption: None,
                     },
-                    base_dir: tmp.path().join("dl"),
-                    relative_path: "fr_flood.bin".into(),
-                    create_base_dir: true,
-                    overwrite: true,
-                    restart: false,
-                    pause_on_cancel: true,
-                    takeout: None,
-                },
+                ),
                 engine.cancel_token(),
             )
             .await
@@ -446,10 +408,9 @@ async fn g07_file_ref_refresh_flood_wait_recovers_without_burning_refresh_budget
         let (tmp, engine) = open_mock_engine(Arc::clone(&mock)).await;
         let res = engine
             .run_download(
-                KernelDownloadRequest {
-                    task_id: None,
-                    namespace: Namespace::default(),
-                    media: MediaDescriptor {
+                download_request(
+                    tmp.path().join("dl_unk"),
+                    MediaDescriptor {
                         file_name: Some("fr_unknown.bin".into()),
                         mime_type: Some("application/octet-stream".into()),
                         size: None,
@@ -459,14 +420,7 @@ async fn g07_file_ref_refresh_flood_wait_recovers_without_burning_refresh_budget
                         grouped_id: None,
                         caption: None,
                     },
-                    base_dir: tmp.path().join("dl_unk"),
-                    relative_path: "fr_unknown.bin".into(),
-                    create_base_dir: true,
-                    overwrite: true,
-                    restart: false,
-                    pause_on_cancel: true,
-                    takeout: None,
-                },
+                ),
                 engine.cancel_token(),
             )
             .await

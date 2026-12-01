@@ -1,4 +1,3 @@
-use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::time::Duration;
@@ -20,6 +19,8 @@ use tdl_storage::{SecretBackendMode, SecretStore, StorageHandle, StorageOptions}
 use tdl_testkit::{InMemBackend, InMemHooks, MockTelegramCluster};
 use tempfile::tempdir;
 use tokio::sync::{Barrier, Notify};
+
+use crate::common::{download_request, open_engine};
 
 #[derive(Clone)]
 enum ChunkFaultMode {
@@ -206,18 +207,10 @@ async fn known_and_stream_downloads_clamp_padded_chunks_and_reject_wrong_offsets
     let out_dir = tmp_pad.path().join("out");
     let res = eng_pad
         .run_download(
-            KernelDownloadRequest {
-                task_id: None,
-                namespace: Namespace::default(),
-                media: dummy_media(Some(real_payload.len() as u64), "clamped.bin"),
-                base_dir: out_dir.clone(),
-                relative_path: PathBuf::from("clamped.bin"),
-                create_base_dir: true,
-                overwrite: true,
-                restart: false,
-                pause_on_cancel: true,
-                takeout: None,
-            },
+            download_request(
+                out_dir.clone(),
+                dummy_media(Some(real_payload.len() as u64), "clamped.bin"),
+            ),
             eng_pad.cancel_token(),
         )
         .await
@@ -253,18 +246,7 @@ async fn known_and_stream_downloads_clamp_padded_chunks_and_reject_wrong_offsets
 
     let known_err = eng_bad
         .run_download(
-            KernelDownloadRequest {
-                task_id: None,
-                namespace: Namespace::default(),
-                media: dummy_media(Some(8_192), "bad_known.bin"),
-                base_dir: bad_dir.clone(),
-                relative_path: PathBuf::from("bad_known.bin"),
-                create_base_dir: true,
-                overwrite: true,
-                restart: false,
-                pause_on_cancel: true,
-                takeout: None,
-            },
+            download_request(bad_dir.clone(), dummy_media(Some(8_192), "bad_known.bin")),
             eng_bad.cancel_token(),
         )
         .await
@@ -276,18 +258,7 @@ async fn known_and_stream_downloads_clamp_padded_chunks_and_reject_wrong_offsets
 
     let stream_err = eng_bad
         .run_download(
-            KernelDownloadRequest {
-                task_id: None,
-                namespace: Namespace::default(),
-                media: dummy_media(None, "bad_stream.bin"),
-                base_dir: bad_dir.clone(),
-                relative_path: PathBuf::from("bad_stream.bin"),
-                create_base_dir: true,
-                overwrite: true,
-                restart: false,
-                pause_on_cancel: true,
-                takeout: None,
-            },
+            download_request(bad_dir.clone(), dummy_media(None, "bad_stream.bin")),
             eng_bad.cancel_token(),
         )
         .await
@@ -310,18 +281,10 @@ async fn premature_eof_and_short_master_chunks_are_integrity_errors() {
         setup_fault_engine(&cluster, ChunkFaultMode::Empty).await;
     let err = eng_empty
         .run_download(
-            KernelDownloadRequest {
-                task_id: None,
-                namespace: Namespace::default(),
-                media: dummy_media(Some(8_192), "empty.bin"),
-                base_dir: tmp_empty.path().join("out"),
-                relative_path: PathBuf::from("empty.bin"),
-                create_base_dir: true,
-                overwrite: true,
-                restart: false,
-                pause_on_cancel: true,
-                takeout: None,
-            },
+            download_request(
+                tmp_empty.path().join("out"),
+                dummy_media(Some(8_192), "empty.bin"),
+            ),
             eng_empty.cancel_token(),
         )
         .await
@@ -338,18 +301,10 @@ async fn premature_eof_and_short_master_chunks_are_integrity_errors() {
         setup_fault_engine(&cluster, ChunkFaultMode::Short { max_len: 1_000 }).await;
     let err = eng_short
         .run_download(
-            KernelDownloadRequest {
-                task_id: None,
-                namespace: Namespace::default(),
-                media: dummy_media(Some(8_192), "short.bin"),
-                base_dir: tmp_short.path().join("out"),
-                relative_path: PathBuf::from("short.bin"),
-                create_base_dir: true,
-                overwrite: true,
-                restart: false,
-                pause_on_cancel: true,
-                takeout: None,
-            },
+            download_request(
+                tmp_short.path().join("out"),
+                dummy_media(Some(8_192), "short.bin"),
+            ),
             eng_short.cancel_token(),
         )
         .await
@@ -413,15 +368,10 @@ async fn file_migrate_persists_the_new_dc_without_touching_the_state() {
     let task_id = tdl_core::TransferId::new();
     let req = KernelDownloadRequest {
         task_id: Some(task_id),
-        namespace: Namespace::default(),
-        media: dummy_media(Some(payload.len() as u64), "migrated.bin"),
-        base_dir: tmp.path().join("out"),
-        relative_path: PathBuf::from("migrated.bin"),
-        create_base_dir: true,
-        overwrite: true,
-        restart: false,
-        pause_on_cancel: true,
-        takeout: None,
+        ..download_request(
+            tmp.path().join("out"),
+            dummy_media(Some(payload.len() as u64), "migrated.bin"),
+        )
     };
     let eng = engine.clone();
     let download = tokio::spawn(async move { eng.run_download(req, eng.cancel_token()).await });
@@ -489,18 +439,7 @@ async fn endless_file_migrate_fails_instead_of_looping() {
     for (name, size) in [("known.bin", Some(8_192)), ("stream.bin", None)] {
         let cancel = engine.cancel_token();
         let eng = engine.clone();
-        let req = KernelDownloadRequest {
-            task_id: None,
-            namespace: Namespace::default(),
-            media: dummy_media(size, name),
-            base_dir: out_dir.clone(),
-            relative_path: PathBuf::from(name),
-            create_base_dir: true,
-            overwrite: true,
-            restart: false,
-            pause_on_cancel: true,
-            takeout: None,
-        };
+        let req = download_request(out_dir.clone(), dummy_media(size, name));
         let op_cancel = cancel.clone();
         let res = finish_or_cancel(name, &cancel, async move {
             eng.run_download(req, op_cancel).await
@@ -557,16 +496,11 @@ async fn concurrent_active_destination_guard_and_case_folded_batch_collision() {
     std::fs::create_dir_all(&out_dir).expect("mkdir");
 
     let req1 = KernelDownloadRequest {
-        task_id: None,
-        namespace: Namespace::default(),
-        media: dummy_media(Some(payload.len() as u64), "same.bin"),
-        base_dir: out_dir.clone(),
-        relative_path: PathBuf::from("same.bin"),
         create_base_dir: false,
-        overwrite: true,
-        restart: false,
-        pause_on_cancel: true,
-        takeout: None,
+        ..download_request(
+            out_dir.clone(),
+            dummy_media(Some(payload.len() as u64), "same.bin"),
+        )
     };
     let req2 = req1.clone();
     let eng1 = engine.clone();
@@ -749,21 +683,13 @@ async fn serve_read_through_refresh_floods(
         data_dir: data_dir.clone(),
         ..AppConfig::default()
     };
-    let storage = StorageHandle::open(StorageOptions::in_data_dir(&data_dir))
-        .await
-        .expect("open storage");
-    let secrets =
-        SecretStore::open(&data_dir, SecretBackendMode::EncryptedFileOnly).expect("open secrets");
     let backend = Arc::new(InMemBackend::with_hooks(1, Arc::clone(&hook)));
-    let engine = EngineHandle::open(
+    let engine = open_engine(
+        &data_dir,
         EngineConfig::from_app_config(app).expect("engine cfg"),
-        storage,
-        secrets,
-        Arc::clone(&backend) as Arc<dyn MtprotoBackend>,
-        backend as Arc<dyn MediaPool>,
+        &backend,
     )
-    .await
-    .expect("open engine");
+    .await;
 
     let entry = ServeMediaEntry {
         dialog_id: 2001,

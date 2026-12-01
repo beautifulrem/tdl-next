@@ -7,14 +7,14 @@ use tdl_core::{AppConfig, LinkTarget, OriginRef, PeerIdKind};
 use tdl_engine::{EngineConfig, EngineHandle};
 use tdl_protocol::{
     CdnRedirectInfo, DialogSummary, DownloadChunk, FileLocation, ForumTopicSummary, HistoryQuery,
-    LaneLease, MediaPool, MediaSummary, MessageSummary, MtprotoBackend, ParsedLink,
-    ParticipantFilter, PeerRefData as ProtoPeerRef, ProtocolError, TakeoutConfig, TakeoutSessionId,
-    UserSummary,
+    LaneLease, MediaSummary, MessageSummary, ParsedLink, ParticipantFilter,
+    PeerRefData as ProtoPeerRef, ProtocolError, TakeoutConfig, TakeoutSessionId, UserSummary,
 };
-use tdl_storage::{SecretBackendMode, SecretStore, StorageHandle, StorageOptions};
 use tdl_testkit::{InMemBackend, InMemHooks};
 use tempfile::tempdir;
 use tokio::sync::{Mutex as TokioMutex, Notify};
+
+use crate::common::open_engine;
 
 #[derive(Debug, Default)]
 pub struct AdversarialMock {
@@ -448,23 +448,8 @@ pub async fn open_mock_engine(mock: Arc<AdversarialMock>) -> (tempfile::TempDir,
         data_dir: data_dir.clone(),
         ..AppConfig::default()
     };
-    let storage = StorageHandle::open(StorageOptions::in_data_dir(&data_dir))
-        .await
-        .expect("open storage");
-    let secrets =
-        SecretStore::open(&data_dir, SecretBackendMode::EncryptedFileOnly).expect("open secrets");
     let mut cfg = EngineConfig::from_app_config(app).expect("engine cfg");
     cfg.disk.progress_emit_interval = Duration::ZERO;
-
-    let backend = mock.as_backend();
-    let engine = EngineHandle::open(
-        cfg,
-        storage,
-        secrets,
-        Arc::clone(&backend) as Arc<dyn MtprotoBackend>,
-        backend as Arc<dyn MediaPool>,
-    )
-    .await
-    .expect("open engine");
+    let engine = open_engine(&data_dir, cfg, &mock.as_backend()).await;
     (tmp, engine)
 }

@@ -1,14 +1,13 @@
-use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
 use sha2::{Digest as _, Sha256};
-use tdl_core::{AppConfig, MediaDescriptor, Namespace, OriginRef};
+use tdl_core::{AppConfig, MediaDescriptor, OriginRef};
 use tdl_engine::{CancelToken, EngineEvent, KernelDownloadRequest};
 use tdl_testkit::MockTelegramCluster;
 use tokio::task::JoinSet;
 
-use crate::common::setup_engine;
+use crate::common::{download_request, setup_engine};
 
 /// Waits until DC 1 has recorded `account.finishTakeoutSession` for takeout session `id`.
 async fn wait_for_takeout_finish(cluster: &MockTelegramCluster, id: i64) {
@@ -63,25 +62,20 @@ async fn bounded_concurrency_pool_limits_and_app_config_hints() {
         set.spawn(async move {
             eng.run_download(
                 KernelDownloadRequest {
-                    task_id: None,
-                    namespace: Namespace::default(),
-                    media: MediaDescriptor {
-                        file_name: Some(format!("f_{i}.bin")),
-                        mime_type: Some("application/octet-stream".into()),
-                        size: Some(1024 * 1024),
-                        location: loc,
-                        origin: OriginRef::Unknown,
-                        message_date: None,
-                        grouped_id: None,
-                        caption: None,
-                    },
-                    base_dir: dir,
-                    relative_path: PathBuf::from(format!("f_{i}.bin")),
                     create_base_dir: false,
-                    overwrite: true,
-                    restart: false,
-                    pause_on_cancel: true,
-                    takeout: None,
+                    ..download_request(
+                        dir,
+                        MediaDescriptor {
+                            file_name: Some(format!("f_{i}.bin")),
+                            mime_type: Some("application/octet-stream".into()),
+                            size: Some(1024 * 1024),
+                            location: loc,
+                            origin: OriginRef::Unknown,
+                            message_date: None,
+                            grouped_id: None,
+                            caption: None,
+                        },
+                    )
                 },
                 cancel,
             )
@@ -337,25 +331,20 @@ async fn acquire_takeout_lease_stays_alive_during_download_until_finish_or_drop(
     let res = engine
         .run_download(
             KernelDownloadRequest {
-                task_id: None,
-                namespace: Namespace::default(),
-                media: MediaDescriptor {
-                    file_name: Some("takeout.bin".into()),
-                    mime_type: None,
-                    size: Some(payload.len() as u64),
-                    location: loc,
-                    origin: OriginRef::Unknown,
-                    message_date: None,
-                    grouped_id: None,
-                    caption: None,
-                },
-                base_dir: out_dir,
-                relative_path: PathBuf::from("takeout.bin"),
-                create_base_dir: true,
-                overwrite: true,
-                restart: false,
-                pause_on_cancel: true,
                 takeout: Some(Arc::clone(&lease)),
+                ..download_request(
+                    out_dir,
+                    MediaDescriptor {
+                        file_name: Some("takeout.bin".into()),
+                        mime_type: None,
+                        size: Some(payload.len() as u64),
+                        location: loc,
+                        origin: OriginRef::Unknown,
+                        message_date: None,
+                        grouped_id: None,
+                        caption: None,
+                    },
+                )
             },
             engine.cancel_token(),
         )

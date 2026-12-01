@@ -8,7 +8,7 @@ use tdl_engine::{
     EngineConfig, EngineError, EngineEvent, EngineHandle, ForwardMode, ForwardOptions,
     LoginStepOutcome, UploadOptions,
 };
-use tdl_protocol::{BackendConfig, GrammersBackend, MtprotoBackend, TdlSession};
+use tdl_protocol::{GrammersBackend, MtprotoBackend, TdlSession};
 use tdl_storage::{SecretBackendMode, SecretStore, StorageHandle, StorageOptions};
 use tdl_testkit::{MockChannelSpec, MockMessageExtras, MockMessageSpec, MockTelegramCluster};
 
@@ -693,12 +693,7 @@ async fn shutdown_persisted_resolved_peers_allow_fresh_engine_forward_from_expor
     };
     let mut cfg = EngineConfig::from_app_config(app).expect("engine cfg");
     cfg.disk.progress_emit_interval = Duration::ZERO;
-    let backend_cfg = BackendConfig {
-        endpoint_override: Some((1, cluster.dc1_primary.addr)),
-        test_dc_pubkey_pem: Some(cluster.dc_public_key_pem().to_string()),
-        test_cdn_pubkey_pem: Some(cluster.cdn_public_key_pem().to_string()),
-        ..cfg.to_backend_config()
-    };
+    let backend_cfg = cluster.backend_config(cfg.to_backend_config());
     let backend2 = Arc::new(
         GrammersBackend::connect(Arc::new(TdlSession::from_snapshot(snapshot)), backend_cfg)
             .await

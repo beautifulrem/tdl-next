@@ -1,16 +1,14 @@
-use std::path::PathBuf;
 use std::time::Duration;
 
 use sha2::{Digest as _, Sha256};
 use tdl_core::{
-    AppConfig, MediaDescriptor, Namespace, OriginRef, PeerIdKind, PeerRefData, TransferId,
-    TransferState,
+    AppConfig, MediaDescriptor, OriginRef, PeerIdKind, PeerRefData, TransferId, TransferState,
 };
 use tdl_engine::{EngineEvent, KernelDownloadRequest};
 use tdl_protocol::FileLocation;
 use tdl_testkit::{MockChannelSpec, MockMessageSpec, MockTelegramCluster, MockUserSpec};
 
-use crate::common::setup_engine;
+use crate::common::{download_request, setup_engine};
 
 #[tokio::test]
 async fn single_flight_file_reference_refresh_for_message_user_and_chat_photos() {
@@ -54,10 +52,9 @@ async fn single_flight_file_reference_refresh_for_message_user_and_chat_photos()
 
     let res = engine
         .run_download(
-            KernelDownloadRequest {
-                task_id: None,
-                namespace: Namespace::default(),
-                media: MediaDescriptor {
+            download_request(
+                out_dir.clone(),
+                MediaDescriptor {
                     file_name: Some("big.bin".into()),
                     mime_type: Some("application/octet-stream".into()),
                     size: Some(payload.len() as u64),
@@ -76,14 +73,7 @@ async fn single_flight_file_reference_refresh_for_message_user_and_chat_photos()
                     grouped_id: None,
                     caption: None,
                 },
-                base_dir: out_dir.clone(),
-                relative_path: PathBuf::from("big.bin"),
-                create_base_dir: true,
-                overwrite: true,
-                restart: false,
-                pause_on_cancel: true,
-                takeout: None,
-            },
+            ),
             engine.cancel_token(),
         )
         .await
@@ -126,10 +116,9 @@ async fn single_flight_file_reference_refresh_for_message_user_and_chat_photos()
 
     let up_res = engine
         .run_download(
-            KernelDownloadRequest {
-                task_id: None,
-                namespace: Namespace::default(),
-                media: MediaDescriptor {
+            download_request(
+                out_dir.clone(),
+                MediaDescriptor {
                     file_name: Some("bob.jpg".into()),
                     mime_type: Some("image/jpeg".into()),
                     size: Some(user_photo.len() as u64),
@@ -154,14 +143,7 @@ async fn single_flight_file_reference_refresh_for_message_user_and_chat_photos()
                     grouped_id: None,
                     caption: None,
                 },
-                base_dir: out_dir.clone(),
-                relative_path: PathBuf::from("bob.jpg"),
-                create_base_dir: true,
-                overwrite: true,
-                restart: false,
-                pause_on_cancel: true,
-                takeout: None,
-            },
+            ),
             engine.cancel_token(),
         )
         .await
@@ -191,10 +173,9 @@ async fn single_flight_file_reference_refresh_for_message_user_and_chat_photos()
         .await;
     let ch_res = engine
         .run_download(
-            KernelDownloadRequest {
-                task_id: None,
-                namespace: Namespace::default(),
-                media: MediaDescriptor {
+            download_request(
+                out_dir,
+                MediaDescriptor {
                     file_name: Some("chan.jpg".into()),
                     mime_type: Some("image/jpeg".into()),
                     size: Some(chat_photo.len() as u64),
@@ -219,14 +200,7 @@ async fn single_flight_file_reference_refresh_for_message_user_and_chat_photos()
                     grouped_id: None,
                     caption: None,
                 },
-                base_dir: out_dir,
-                relative_path: PathBuf::from("chan.jpg"),
-                create_base_dir: true,
-                overwrite: true,
-                restart: false,
-                pause_on_cancel: true,
-                takeout: None,
-            },
+            ),
             engine.cancel_token(),
         )
         .await
@@ -258,10 +232,9 @@ async fn fault_injection_flood_migrate_cdn_partial_tamper_and_tcp_drop() {
 
     let res1 = engine
         .run_download(
-            KernelDownloadRequest {
-                task_id: None,
-                namespace: Namespace::default(),
-                media: MediaDescriptor {
+            download_request(
+                out_dir.clone(),
+                MediaDescriptor {
                     file_name: Some("migrate_flood.bin".into()),
                     mime_type: None,
                     size: Some(p1.len() as u64),
@@ -271,14 +244,7 @@ async fn fault_injection_flood_migrate_cdn_partial_tamper_and_tcp_drop() {
                     grouped_id: None,
                     caption: None,
                 },
-                base_dir: out_dir.clone(),
-                relative_path: PathBuf::from("migrate_flood.bin"),
-                create_base_dir: true,
-                overwrite: true,
-                restart: false,
-                pause_on_cancel: true,
-                takeout: None,
-            },
+            ),
             engine.cancel_token(),
         )
         .await
@@ -320,10 +286,9 @@ async fn fault_injection_flood_migrate_cdn_partial_tamper_and_tcp_drop() {
 
     let res2 = engine
         .run_download(
-            KernelDownloadRequest {
-                task_id: None,
-                namespace: Namespace::default(),
-                media: MediaDescriptor {
+            download_request(
+                out_dir.clone(),
+                MediaDescriptor {
                     file_name: Some("cdn_partial.bin".into()),
                     mime_type: None,
                     size: Some(p2.len() as u64),
@@ -333,14 +298,7 @@ async fn fault_injection_flood_migrate_cdn_partial_tamper_and_tcp_drop() {
                     grouped_id: None,
                     caption: None,
                 },
-                base_dir: out_dir.clone(),
-                relative_path: PathBuf::from("cdn_partial.bin"),
-                create_base_dir: true,
-                overwrite: true,
-                restart: false,
-                pause_on_cancel: true,
-                takeout: None,
-            },
+            ),
             engine.cancel_token(),
         )
         .await
@@ -364,10 +322,9 @@ async fn fault_injection_flood_migrate_cdn_partial_tamper_and_tcp_drop() {
 
     let res3 = engine
         .run_download(
-            KernelDownloadRequest {
-                task_id: None,
-                namespace: Namespace::default(),
-                media: MediaDescriptor {
+            download_request(
+                out_dir.clone(),
+                MediaDescriptor {
                     file_name: Some("cdn_fallback.bin".into()),
                     mime_type: None,
                     size: Some(p3.len() as u64),
@@ -377,14 +334,7 @@ async fn fault_injection_flood_migrate_cdn_partial_tamper_and_tcp_drop() {
                     grouped_id: None,
                     caption: None,
                 },
-                base_dir: out_dir.clone(),
-                relative_path: PathBuf::from("cdn_fallback.bin"),
-                create_base_dir: true,
-                overwrite: true,
-                restart: false,
-                pause_on_cancel: true,
-                takeout: None,
-            },
+            ),
             engine.cancel_token(),
         )
         .await
@@ -406,10 +356,9 @@ async fn fault_injection_flood_migrate_cdn_partial_tamper_and_tcp_drop() {
         .await;
     let res4 = engine
         .run_download(
-            KernelDownloadRequest {
-                task_id: None,
-                namespace: Namespace::default(),
-                media: MediaDescriptor {
+            download_request(
+                out_dir,
+                MediaDescriptor {
                     file_name: Some("unknown_size.bin".into()),
                     mime_type: None,
                     size: None,
@@ -419,14 +368,7 @@ async fn fault_injection_flood_migrate_cdn_partial_tamper_and_tcp_drop() {
                     grouped_id: None,
                     caption: None,
                 },
-                base_dir: out_dir,
-                relative_path: PathBuf::from("unknown_size.bin"),
-                create_base_dir: true,
-                overwrite: true,
-                restart: false,
-                pause_on_cancel: true,
-                takeout: None,
-            },
+            ),
             engine.cancel_token(),
         )
         .await
@@ -480,10 +422,9 @@ async fn file_reference_expired_total_size_shrink_and_grow() {
 
     let res_shrink = engine
         .run_download(
-            KernelDownloadRequest {
-                task_id: None,
-                namespace: Namespace::default(),
-                media: MediaDescriptor {
+            download_request(
+                out_dir.clone(),
+                MediaDescriptor {
                     file_name: Some("shrink.bin".into()),
                     mime_type: None,
                     size: Some(1_048_576),
@@ -502,14 +443,7 @@ async fn file_reference_expired_total_size_shrink_and_grow() {
                     grouped_id: None,
                     caption: None,
                 },
-                base_dir: out_dir.clone(),
-                relative_path: PathBuf::from("shrink.bin"),
-                create_base_dir: true,
-                overwrite: true,
-                restart: false,
-                pause_on_cancel: true,
-                takeout: None,
-            },
+            ),
             engine.cancel_token(),
         )
         .await
@@ -566,33 +500,28 @@ async fn file_reference_expired_total_size_shrink_and_grow() {
         .run_download(
             KernelDownloadRequest {
                 task_id: Some(grow_id),
-                namespace: Namespace::default(),
-                media: MediaDescriptor {
-                    file_name: Some("grow.bin".into()),
-                    mime_type: None,
-                    size: Some(1000),
-                    location: FileLocation::Document {
-                        dc_id: 1,
-                        id: 9302,
-                        access_hash: 9302 * 111,
-                        file_reference: stale_grow,
-                        thumb_size: None,
+                ..download_request(
+                    out_dir.clone(),
+                    MediaDescriptor {
+                        file_name: Some("grow.bin".into()),
+                        mime_type: None,
+                        size: Some(1000),
+                        location: FileLocation::Document {
+                            dc_id: 1,
+                            id: 9302,
+                            access_hash: 9302 * 111,
+                            file_reference: stale_grow,
+                            thumb_size: None,
+                        },
+                        origin: OriginRef::Message {
+                            peer: peer.clone(),
+                            message_id: 2,
+                        },
+                        message_date: None,
+                        grouped_id: None,
+                        caption: None,
                     },
-                    origin: OriginRef::Message {
-                        peer: peer.clone(),
-                        message_id: 2,
-                    },
-                    message_date: None,
-                    grouped_id: None,
-                    caption: None,
-                },
-                base_dir: out_dir.clone(),
-                relative_path: PathBuf::from("grow.bin"),
-                create_base_dir: true,
-                overwrite: true,
-                restart: false,
-                pause_on_cancel: true,
-                takeout: None,
+                )
             },
             cancel,
         )
@@ -626,33 +555,28 @@ async fn file_reference_expired_total_size_shrink_and_grow() {
         .run_download(
             KernelDownloadRequest {
                 task_id: Some(grow_id),
-                namespace: Namespace::default(),
-                media: MediaDescriptor {
-                    file_name: Some("grow.bin".into()),
-                    mime_type: None,
-                    size: Some(1_048_576),
-                    location: FileLocation::Document {
-                        dc_id: 1,
-                        id: 9302,
-                        access_hash: 9302 * 111,
-                        file_reference: fresh_ref,
-                        thumb_size: None,
+                ..download_request(
+                    out_dir,
+                    MediaDescriptor {
+                        file_name: Some("grow.bin".into()),
+                        mime_type: None,
+                        size: Some(1_048_576),
+                        location: FileLocation::Document {
+                            dc_id: 1,
+                            id: 9302,
+                            access_hash: 9302 * 111,
+                            file_reference: fresh_ref,
+                            thumb_size: None,
+                        },
+                        origin: OriginRef::Message {
+                            peer,
+                            message_id: 2,
+                        },
+                        message_date: None,
+                        grouped_id: None,
+                        caption: None,
                     },
-                    origin: OriginRef::Message {
-                        peer,
-                        message_id: 2,
-                    },
-                    message_date: None,
-                    grouped_id: None,
-                    caption: None,
-                },
-                base_dir: out_dir,
-                relative_path: PathBuf::from("grow.bin"),
-                create_base_dir: true,
-                overwrite: true,
-                restart: false,
-                pause_on_cancel: true,
-                takeout: None,
+                )
             },
             engine.cancel_token(),
         )

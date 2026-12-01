@@ -11,17 +11,33 @@ use tdl_storage::{SecretBackendMode, SecretStore, StorageHandle, StorageOptions}
 use tdl_testkit::MockTelegramCluster;
 use tempfile::tempdir;
 
-pub async fn open_engine_with_config_in_dir(
-    cluster: &MockTelegramCluster,
-    data_dir: &Path,
-    cfg: EngineConfig,
-) -> (EngineHandle, Arc<GrammersBackend>) {
+/// Opens storage and secrets in `data_dir`, then an engine that sends both MTProto calls and
+/// media chunks through `backend`.
+pub async fn open_engine<B>(data_dir: &Path, cfg: EngineConfig, backend: &Arc<B>) -> EngineHandle
+where
+    B: MtprotoBackend + MediaPool + 'static,
+{
     let storage = StorageHandle::open(StorageOptions::in_data_dir(data_dir))
         .await
         .expect("open storage");
     let secrets =
         SecretStore::open(data_dir, SecretBackendMode::EncryptedFileOnly).expect("open secrets");
+    EngineHandle::open(
+        cfg,
+        storage,
+        secrets,
+        Arc::clone(backend) as Arc<dyn MtprotoBackend>,
+        Arc::clone(backend) as Arc<dyn MediaPool>,
+    )
+    .await
+    .expect("open engine")
+}
 
+pub async fn open_engine_with_config_in_dir(
+    cluster: &MockTelegramCluster,
+    data_dir: &Path,
+    cfg: EngineConfig,
+) -> (EngineHandle, Arc<GrammersBackend>) {
     let backend = Arc::new(
         GrammersBackend::connect(
             cluster.build_client_session(),
@@ -33,17 +49,7 @@ pub async fn open_engine_with_config_in_dir(
         .await
         .expect("connect backend"),
     );
-
-    let engine = EngineHandle::open(
-        cfg,
-        storage,
-        secrets,
-        Arc::clone(&backend) as Arc<dyn MtprotoBackend>,
-        Arc::clone(&backend) as Arc<dyn MediaPool>,
-    )
-    .await
-    .expect("open engine");
-
+    let engine = open_engine(data_dir, cfg, &backend).await;
     (engine, backend)
 }
 
@@ -68,6 +74,25 @@ pub async fn setup_engine(
     (tmp, engine, backend)
 }
 
+/// Downloads `media` into `base_dir` under its file name with the settings most tests share:
+/// no task id, default namespace, create `base_dir`, overwrite, pause on cancel, no restart and
+/// no takeout. Tests override the rest with struct-update syntax.
+pub fn download_request(base_dir: PathBuf, media: MediaDescriptor) -> KernelDownloadRequest {
+    let relative_path = PathBuf::from(media.file_name.as_deref().expect("media has a file name"));
+    KernelDownloadRequest {
+        task_id: None,
+        namespace: Namespace::default(),
+        media,
+        base_dir,
+        relative_path,
+        create_base_dir: true,
+        overwrite: true,
+        restart: false,
+        pause_on_cancel: true,
+        takeout: None,
+    }
+}
+
 pub fn download_request_for_file(
     task_id: Option<TransferId>,
     base_dir: PathBuf,
@@ -79,24 +104,22 @@ pub fn download_request_for_file(
 ) -> KernelDownloadRequest {
     KernelDownloadRequest {
         task_id,
-        namespace: Namespace::default(),
-        media: MediaDescriptor {
-            file_name: Some(file_name.to_string()),
-            mime_type: Some("application/octet-stream".to_string()),
-            size: Some(size),
-            location,
-            origin: OriginRef::Unknown,
-            message_date: None,
-            grouped_id: None,
-            caption: None,
-        },
-        base_dir,
-        relative_path: PathBuf::from(file_name),
         create_base_dir: false,
         overwrite,
-        restart: false,
         pause_on_cancel,
-        takeout: None,
+        ..download_request(
+            base_dir,
+            MediaDescriptor {
+                file_name: Some(file_name.to_string()),
+                mime_type: Some("application/octet-stream".to_string()),
+                size: Some(size),
+                location,
+                origin: OriginRef::Unknown,
+                message_date: None,
+                grouped_id: None,
+                caption: None,
+            },
+        )
     }
 }
 
@@ -129,37 +152,16 @@ pub async fn setup_engine_with_session(
     let data_dir = tmp.path().join("state");
     app.data_dir = data_dir.clone();
 
-    let storage = StorageHandle::open(StorageOptions::in_data_dir(&data_dir))
-        .await
-        .expect("open storage");
-    let secrets =
-        SecretStore::open(&data_dir, SecretBackendMode::EncryptedFileOnly).expect("open secrets");
-
     let mut cfg = EngineConfig::from_app_config(app).expect("engine cfg");
     cfg.disk.progress_emit_interval = Duration::ZERO;
-    let backend_cfg = BackendConfig {
-        endpoint_override: Some((1, cluster.dc1_primary.addr)),
-        test_dc_pubkey_pem: Some(cluster.dc_public_key_pem().to_string()),
-        test_cdn_pubkey_pem: Some(cluster.cdn_public_key_pem().to_string()),
-        ..cfg.to_backend_config()
-    };
+    let backend_cfg = cluster.backend_config(cfg.to_backend_config());
 
     let backend = Arc::new(
         GrammersBackend::connect(session, backend_cfg)
             .await
             .expect("connect backend"),
     );
-
-    let engine = EngineHandle::open(
-        cfg,
-        storage,
-        secrets,
-        Arc::clone(&backend) as Arc<dyn MtprotoBackend>,
-        Arc::clone(&backend) as Arc<dyn MediaPool>,
-    )
-    .await
-    .expect("open engine");
-
+    let engine = open_engine(&data_dir, cfg, &backend).await;
     (tmp, engine, backend)
 }
 

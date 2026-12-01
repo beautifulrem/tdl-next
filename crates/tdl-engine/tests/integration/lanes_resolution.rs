@@ -4,19 +4,15 @@ use std::time::Duration;
 use tdl_core::{AppConfig, LinkTarget, MediaDescriptor, Namespace, OriginRef, PeerIdKind};
 use tdl_engine::{
     AdaptiveConcurrencyController, AdaptiveConfig, CancelToken, ChatExportOptions, ChatExportType,
-    DownloadOptions, EngineConfig, EngineError, EngineEvent, EngineHandle, ForwardMode,
-    ForwardOptions, KernelDownloadRequest, KernelUploadRequest, ServeMediaEntry, UploadOptions,
+    DownloadOptions, EngineError, EngineEvent, ForwardMode, ForwardOptions, KernelUploadRequest,
+    ServeMediaEntry, UploadOptions,
 };
-use tdl_protocol::{
-    BackendConfig, FileLocation, GrammersBackend, MediaPool, MtprotoBackend,
-    PeerRefData as ProtoPeerRef, ProtocolError,
-};
-use tdl_storage::{SecretBackendMode, SecretStore, StorageHandle, StorageOptions};
+use tdl_protocol::{FileLocation, PeerRefData as ProtoPeerRef, ProtocolError};
 use tdl_testkit::{MockChannelSpec, MockMessageSpec, MockTelegramCluster};
-use tempfile::tempdir;
 use tokio::sync::Mutex as TokioMutex;
 
 use crate::adversarial_mock::{AdversarialMock, open_mock_engine};
+use crate::common::{download_request, setup_engine_with_session};
 
 #[tokio::test]
 async fn g07_acquire_lane_dc_flood_wait_recovers_in_download_upload_and_serve() {
@@ -52,10 +48,9 @@ async fn g07_acquire_lane_dc_flood_wait_recovers_in_download_upload_and_serve() 
         let mut events = engine.subscribe();
         let res = engine
             .run_download(
-                KernelDownloadRequest {
-                    task_id: None,
-                    namespace: Namespace::default(),
-                    media: MediaDescriptor {
+                download_request(
+                    tmp.path().join("dl_acq"),
+                    MediaDescriptor {
                         file_name: Some("acq_dl.bin".into()),
                         mime_type: None,
                         size: Some(payload.len() as u64),
@@ -65,14 +60,7 @@ async fn g07_acquire_lane_dc_flood_wait_recovers_in_download_upload_and_serve() 
                         grouped_id: None,
                         caption: None,
                     },
-                    base_dir: tmp.path().join("dl_acq"),
-                    relative_path: "acq_dl.bin".into(),
-                    create_base_dir: true,
-                    overwrite: true,
-                    restart: false,
-                    pause_on_cancel: true,
-                    takeout: None,
-                },
+                ),
                 engine.cancel_token(),
             )
             .await
@@ -223,41 +211,12 @@ async fn g07_and_g08_real_cluster_protocol_tagging_numeric_resolve_and_noforward
         })
         .await;
 
-    let tmp = tempdir().expect("tempdir");
-    let data_dir = tmp.path().join("state");
-    let storage = StorageHandle::open(StorageOptions::in_data_dir(&data_dir))
-        .await
-        .expect("open storage");
-    let secrets =
-        SecretStore::open(&data_dir, SecretBackendMode::EncryptedFileOnly).expect("open secrets");
-    let app = AppConfig {
-        data_dir: data_dir.clone(),
-        ..AppConfig::default()
-    };
-    let mut cfg = EngineConfig::from_app_config(app).expect("cfg");
-    cfg.disk.progress_emit_interval = Duration::ZERO;
-    let backend = Arc::new(
-        GrammersBackend::connect(
-            cluster.build_client_session(),
-            BackendConfig {
-                endpoint_override: Some((1, cluster.dc1_primary.addr)),
-                test_dc_pubkey_pem: Some(cluster.dc_public_key_pem().to_string()),
-                test_cdn_pubkey_pem: Some(cluster.cdn_public_key_pem().to_string()),
-                ..cfg.to_backend_config()
-            },
-        )
-        .await
-        .expect("connect"),
-    );
-    let engine = EngineHandle::open(
-        cfg,
-        storage,
-        secrets,
-        Arc::clone(&backend) as Arc<dyn MtprotoBackend>,
-        Arc::clone(&backend) as Arc<dyn MediaPool>,
+    let (tmp, engine, backend) = setup_engine_with_session(
+        cluster.build_client_session(),
+        &cluster,
+        AppConfig::default(),
     )
-    .await
-    .expect("open engine");
+    .await;
     let mut events = engine.subscribe();
 
     // 1. real TL exportAuthorization (home DC 1) + importAuthorization (foreign DC 2) + help.getConfig (home DC 1)
@@ -275,10 +234,7 @@ async fn g07_and_g08_real_cluster_protocol_tagging_numeric_resolve_and_noforward
 
     let dl_res = engine
         .run_download(
-            KernelDownloadRequest {
-                task_id: None,
-                namespace: Namespace::default(),
-                media: MediaDescriptor {
+            download_request(tmp.path().join("dl_real_g07"), MediaDescriptor {
                     file_name: Some("real_g07.bin".into()),
                     mime_type: Some("application/octet-stream".into()),
                     size: Some(payload.len() as u64),
@@ -294,15 +250,7 @@ async fn g07_and_g08_real_cluster_protocol_tagging_numeric_resolve_and_noforward
                     message_date: None,
                     grouped_id: None,
                     caption: None,
-                },
-                base_dir: tmp.path().join("dl_real_g07"),
-                relative_path: "real_g07.bin".into(),
-                create_base_dir: true,
-                overwrite: true,
-                restart: false,
-                pause_on_cancel: true,
-                takeout: None,
-            },
+                }),
             engine.cancel_token(),
         )
         .await

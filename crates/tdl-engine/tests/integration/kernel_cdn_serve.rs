@@ -1,4 +1,3 @@
-use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -10,15 +9,14 @@ use tdl_core::{
     validate_download_chunk,
 };
 use tdl_engine::{
-    DiskIoConfig, EngineConfig, EngineError, EngineEvent, EngineHandle, KernelDownloadRequest,
-    ServeAllowlist, ServeMediaEntry, ServeMediaRangeReader, plan_gap_chunks,
+    DiskIoConfig, EngineConfig, EngineError, EngineEvent, KernelDownloadRequest, ServeAllowlist,
+    ServeMediaEntry, ServeMediaRangeReader, plan_gap_chunks,
 };
-use tdl_protocol::{BackendConfig, GrammersBackend, MtprotoBackend};
-use tdl_storage::{SecretBackendMode, SecretStore, StorageHandle, StorageOptions};
+use tdl_protocol::{BackendConfig, GrammersBackend};
 use tdl_testkit::MockTelegramCluster;
 use tempfile::tempdir;
 
-use crate::common::setup_engine;
+use crate::common::{download_request, open_engine, setup_engine};
 
 #[tokio::test]
 async fn unknown_size_cdn_download_with_partial_hashes_and_unaligned_length() {
@@ -40,10 +38,9 @@ async fn unknown_size_cdn_download_with_partial_hashes_and_unaligned_length() {
     let res = tokio::time::timeout(
         Duration::from_secs(30),
         engine.run_download(
-            KernelDownloadRequest {
-                task_id: None,
-                namespace: Namespace::default(),
-                media: MediaDescriptor {
+            download_request(
+                out_dir,
+                MediaDescriptor {
                     file_name: Some("stream_cdn.bin".into()),
                     mime_type: None,
                     size: None,
@@ -53,14 +50,7 @@ async fn unknown_size_cdn_download_with_partial_hashes_and_unaligned_length() {
                     grouped_id: None,
                     caption: None,
                 },
-                base_dir: out_dir,
-                relative_path: PathBuf::from("stream_cdn.bin"),
-                create_base_dir: true,
-                overwrite: true,
-                restart: false,
-                pause_on_cancel: true,
-                takeout: None,
-            },
+            ),
             engine.cancel_token(),
         ),
     )
@@ -120,10 +110,9 @@ async fn non_4kib_aligned_hash_coverage_partial_falls_back_cleanly() {
     let res = tokio::time::timeout(
         Duration::from_secs(30),
         engine.run_download(
-            KernelDownloadRequest {
-                task_id: None,
-                namespace: Namespace::default(),
-                media: MediaDescriptor {
+            download_request(
+                out_dir,
+                MediaDescriptor {
                     file_name: Some("unaligned.bin".into()),
                     mime_type: None,
                     size: Some(payload.len() as u64),
@@ -133,14 +122,7 @@ async fn non_4kib_aligned_hash_coverage_partial_falls_back_cleanly() {
                     grouped_id: None,
                     caption: None,
                 },
-                base_dir: out_dir,
-                relative_path: PathBuf::from("unaligned.bin"),
-                create_base_dir: true,
-                overwrite: true,
-                restart: false,
-                pause_on_cancel: true,
-                takeout: None,
-            },
+            ),
             engine.cancel_token(),
         ),
     )
@@ -261,25 +243,20 @@ async fn cdn_15mib_single_probe_deterministically_queries_remaining_hashes() {
     let res = engine
         .run_download(
             KernelDownloadRequest {
-                task_id: None,
-                namespace: Namespace::default(),
-                media: MediaDescriptor {
-                    file_name: Some("cdn_15mib.bin".into()),
-                    mime_type: Some("application/octet-stream".into()),
-                    size: Some(payload.len() as u64),
-                    location: loc,
-                    origin: OriginRef::Unknown,
-                    message_date: None,
-                    grouped_id: None,
-                    caption: None,
-                },
-                base_dir: out_dir,
-                relative_path: PathBuf::from("cdn_15mib.bin"),
                 create_base_dir: false,
-                overwrite: true,
-                restart: false,
-                pause_on_cancel: true,
-                takeout: None,
+                ..download_request(
+                    out_dir,
+                    MediaDescriptor {
+                        file_name: Some("cdn_15mib.bin".into()),
+                        mime_type: Some("application/octet-stream".into()),
+                        size: Some(payload.len() as u64),
+                        location: loc,
+                        origin: OriginRef::Unknown,
+                        message_date: None,
+                        grouped_id: None,
+                        caption: None,
+                    },
+                )
             },
             engine.cancel_token(),
         )
@@ -329,25 +306,12 @@ async fn bounded_disk_writer_memory_bound_under_slow_disk_and_serve_allowlist() 
         },
         ..EngineConfig::default()
     };
-    let storage = StorageHandle::open(StorageOptions::in_data_dir(&data_dir))
-        .await
-        .expect("open");
-    let secrets =
-        SecretStore::open(&data_dir, SecretBackendMode::EncryptedFileOnly).expect("secrets");
     let backend = Arc::new(
         GrammersBackend::connect(cluster.build_client_session(), BackendConfig::default())
             .await
             .expect("connect"),
     );
-    let engine = EngineHandle::open(
-        cfg,
-        storage,
-        secrets,
-        Arc::clone(&backend) as Arc<dyn MtprotoBackend>,
-        Arc::clone(&backend) as Arc<dyn tdl_protocol::MediaPool>,
-    )
-    .await
-    .expect("engine");
+    let engine = open_engine(&data_dir, cfg, &backend).await;
 
     // ServeAllowlist + ServeMediaRangeReader unaligned multi-chunk range reads
     let entry = ServeMediaEntry {

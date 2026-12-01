@@ -1,20 +1,16 @@
 use std::fs;
 use std::io::Write;
-use std::sync::Arc;
 
 use tdl_core::{AppConfig, ProxyConfig};
 use tdl_engine::{
-    EngineConfig, EngineError, EngineHandle, UpdateOptions, UpdatePublicKey,
-    extract_binary_from_zip,
+    EngineConfig, EngineError, UpdateOptions, UpdatePublicKey, extract_binary_from_zip,
 };
-use tdl_protocol::{MediaPool, MtprotoBackend};
-use tdl_storage::{SecretBackendMode, SecretStore, StorageHandle, StorageOptions};
 use tdl_testkit::{MockHttpsProxy, MockSocks5Proxy, MockTelegramCluster, MockUpdateServer};
 use tempfile::tempdir;
 use zip::CompressionMethod;
 use zip::write::{SimpleFileOptions, ZipWriter};
 
-use crate::common::setup_engine_with_session;
+use crate::common::{open_engine, setup_engine_with_session};
 
 #[tokio::test]
 async fn update_check_falls_back_to_newest_prerelease_when_latest_404s() {
@@ -406,13 +402,8 @@ async fn update_check_and_apply_with_ed25519_tls_proxy_and_faults() {
 
     let proxy_tmp = tempdir().expect("proxy tmp");
     let proxy_data_dir = proxy_tmp.path().join("state");
-    let proxy_storage = StorageHandle::open(StorageOptions::in_data_dir(&proxy_data_dir))
-        .await
-        .expect("storage");
-    let proxy_secrets =
-        SecretStore::open(&proxy_data_dir, SecretBackendMode::EncryptedFileOnly).expect("secrets");
     let mut proxy_app = AppConfig {
-        data_dir: proxy_data_dir,
+        data_dir: proxy_data_dir.clone(),
         custom_ca_pem_path: Some(combined_ca_path.clone()),
         proxy: ProxyConfig::HttpConnect {
             host: "127.0.0.1".to_string(),
@@ -427,15 +418,7 @@ async fn update_check_and_apply_with_ed25519_tls_proxy_and_faults() {
     };
     proxy_app.sync_proxy_ca().expect("sync ca");
     let proxy_cfg = EngineConfig::from_app_config(proxy_app).expect("proxy cfg");
-    let proxy_engine = EngineHandle::open(
-        proxy_cfg,
-        proxy_storage,
-        proxy_secrets,
-        Arc::clone(&backend) as Arc<dyn MtprotoBackend>,
-        Arc::clone(&backend) as Arc<dyn MediaPool>,
-    )
-    .await
-    .expect("proxy engine");
+    let proxy_engine = open_engine(&proxy_data_dir, proxy_cfg, &backend).await;
 
     fs::write(&exe_path, &original_bytes).expect("reset exe");
     let via_https_proxy = proxy_engine
@@ -462,13 +445,8 @@ async fn update_check_and_apply_with_ed25519_tls_proxy_and_faults() {
     let socks_proxy = MockSocks5Proxy::start(None).await;
     let socks_tmp = tempdir().expect("socks tmp");
     let socks_data_dir = socks_tmp.path().join("state");
-    let socks_storage = StorageHandle::open(StorageOptions::in_data_dir(&socks_data_dir))
-        .await
-        .expect("storage");
-    let socks_secrets =
-        SecretStore::open(&socks_data_dir, SecretBackendMode::EncryptedFileOnly).expect("secrets");
     let socks_app = AppConfig {
-        data_dir: socks_data_dir,
+        data_dir: socks_data_dir.clone(),
         proxy: ProxyConfig::Socks5 {
             host: "127.0.0.1".to_string(),
             port: socks_proxy.addr().port(),
@@ -479,15 +457,7 @@ async fn update_check_and_apply_with_ed25519_tls_proxy_and_faults() {
         ..AppConfig::default()
     };
     let socks_cfg = EngineConfig::from_app_config(socks_app).expect("socks cfg");
-    let socks_engine = EngineHandle::open(
-        socks_cfg,
-        socks_storage,
-        socks_secrets,
-        Arc::clone(&backend) as Arc<dyn MtprotoBackend>,
-        Arc::clone(&backend) as Arc<dyn MediaPool>,
-    )
-    .await
-    .expect("socks engine");
+    let socks_engine = open_engine(&socks_data_dir, socks_cfg, &backend).await;
 
     let via_socks = socks_engine
         .check_update(
