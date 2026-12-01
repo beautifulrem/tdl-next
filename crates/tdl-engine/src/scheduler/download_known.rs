@@ -347,7 +347,7 @@ impl TransferKernel {
 
                         if chunk.bytes.is_empty() {
                             if spec.offset < total_size {
-                                return Err(EngineError::Io(format!(
+                                return Err(EngineError::Integrity(format!(
                                     "unexpected empty chunk at offset {} (total_size={total_size})",
                                     spec.offset
                                 )));
@@ -403,7 +403,7 @@ impl TransferKernel {
                             let need_master_fallback = !covered_end.is_multiple_of(align_bytes)
                                 || covered_end <= spec.offset;
                             if need_master_fallback && force_master {
-                                return Err(EngineError::Io(format!(
+                                return Err(EngineError::Integrity(format!(
                                     "master DC returned short chunk at offset {} (covered_end={covered_end}, spec_end={spec_end})",
                                     spec.offset
                                 )));

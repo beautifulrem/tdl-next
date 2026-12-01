@@ -31,6 +31,12 @@ enum ChunkFaultMode {
         barrier: Arc<Barrier>,
         bytes: Vec<u8>,
     },
+    /// Answers every request with an empty chunk (premature EOF).
+    Empty,
+    /// Answers every request with at most `max_len` bytes, never 4 KiB aligned.
+    Short {
+        max_len: usize,
+    },
 }
 
 struct FaultChunkHook {
@@ -81,6 +87,18 @@ impl InMemHooks for FaultChunkHook {
                     mtime: 0,
                 })
             }
+            ChunkFaultMode::Empty => Ok(DownloadChunk {
+                offset,
+                bytes: Vec::new(),
+                file_type: "application/octet-stream".into(),
+                mtime: 0,
+            }),
+            ChunkFaultMode::Short { max_len } => Ok(DownloadChunk {
+                offset,
+                bytes: vec![0x5A; (limit as usize).min(*max_len)],
+                file_type: "application/octet-stream".into(),
+                mtime: 0,
+            }),
         };
         Some(res)
     }
@@ -259,6 +277,67 @@ async fn known_and_stream_downloads_clamp_padded_chunks_and_reject_wrong_offsets
 
     eng_bad.shutdown().await.expect("shutdown");
     back_bad.shutdown().await;
+}
+
+#[tokio::test]
+async fn premature_eof_and_short_master_chunks_are_integrity_errors() {
+    let cluster = MockTelegramCluster::start().await;
+
+    // An empty chunk before the known end of the file.
+    let (tmp_empty, eng_empty, back_empty) =
+        setup_fault_engine(&cluster, ChunkFaultMode::Empty).await;
+    let err = eng_empty
+        .run_download(
+            KernelDownloadRequest {
+                task_id: None,
+                namespace: Namespace::default(),
+                media: dummy_media(Some(8_192), "empty.bin"),
+                base_dir: tmp_empty.path().join("out"),
+                relative_path: PathBuf::from("empty.bin"),
+                create_base_dir: true,
+                overwrite: true,
+                restart: false,
+                pause_on_cancel: true,
+                takeout: None,
+            },
+            eng_empty.cancel_token(),
+        )
+        .await
+        .expect_err("premature EOF must fail the download");
+    assert!(
+        matches!(err, EngineError::Integrity(ref msg) if msg.contains("unexpected empty chunk")),
+        "got {err:?}"
+    );
+    eng_empty.shutdown().await.expect("shutdown");
+    back_empty.shutdown().await;
+
+    // A short, unaligned chunk is retried on the master DC; a short answer there fails.
+    let (tmp_short, eng_short, back_short) =
+        setup_fault_engine(&cluster, ChunkFaultMode::Short { max_len: 1_000 }).await;
+    let err = eng_short
+        .run_download(
+            KernelDownloadRequest {
+                task_id: None,
+                namespace: Namespace::default(),
+                media: dummy_media(Some(8_192), "short.bin"),
+                base_dir: tmp_short.path().join("out"),
+                relative_path: PathBuf::from("short.bin"),
+                create_base_dir: true,
+                overwrite: true,
+                restart: false,
+                pause_on_cancel: true,
+                takeout: None,
+            },
+            eng_short.cancel_token(),
+        )
+        .await
+        .expect_err("short master DC chunk must fail the download");
+    assert!(
+        matches!(err, EngineError::Integrity(ref msg) if msg.contains("master DC returned short chunk")),
+        "got {err:?}"
+    );
+    eng_short.shutdown().await.expect("shutdown");
+    back_short.shutdown().await;
 }
 
 #[tokio::test]
