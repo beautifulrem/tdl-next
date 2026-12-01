@@ -41,7 +41,9 @@ jobs:
       - name: Rust cache
         uses: Swatinem/rust-cache@v2
         with:
-          shared-key: "workspace"
+          # Clippy and rustdoc leave check metadata, not the rlibs the test and E2E jobs
+          # link against; a separate key keeps this job from claiming theirs first.
+          shared-key: "lint"
           save-if: ${{ github.ref == 'refs/heads/main' }}
 
       - name: Check formatting
@@ -187,8 +189,10 @@ jobs:
       - name: Rust cache
         uses: Swatinem/rust-cache@v2
         with:
+          # Restore what the Linux test job saves; that job builds a superset of these
+          # dependencies, so it is the one that should own the key.
           shared-key: "workspace"
-          save-if: ${{ github.ref == 'refs/heads/main' }}
+          save-if: false
 
       - name: Setup uv and Python 3.13
         uses: astral-sh/setup-uv@v10.4.0
