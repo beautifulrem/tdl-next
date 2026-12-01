@@ -222,7 +222,9 @@ def test_f24_t2_only_n_skips_a_release_and_notify_off_silences_notices(
     now = int(time.time())
     account_ls = [str(local_bin), "account", "ls"]
     try:
-        with MockUpdateServer(tag_name="v9.9.9") as srv:
+        # The last run starts a check: serving the release cached by then keeps the answer
+        # the same whichever of that check and the notice comes first.
+        with MockUpdateServer(tag_name="v9.9.11") as srv:
             env = notice_env(sandbox, data_dir, srv.base_url)
 
             seed_notice(data_dir, latest="9.9.9", checked_at=now)
