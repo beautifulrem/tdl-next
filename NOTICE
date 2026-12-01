@@ -20,8 +20,8 @@ architectural modernization inspired by:
 (full transitive license and RustSec advisory compliance is enforced in CI via
 `deny.toml` and `cargo-deny`):
 
-- `grammers` (`grammers-client`, `grammers-mtsender`, `grammers-mtproto`,
-  `grammers-session`, `grammers-crypto`, `grammers-tl-types` 0.12.0)
+- `grammers` (`grammers-mtsender`, `grammers-mtproto`, `grammers-session`,
+  `grammers-crypto`, `grammers-tl-types` 0.12.0)
   Author/Project: Lonami Exo and grammers contributors
   License: `MIT OR Apache-2.0`
   Repository: https://codeberg.org/Lonami/grammers

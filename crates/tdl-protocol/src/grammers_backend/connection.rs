@@ -2,7 +2,6 @@ use std::num::NonZeroU32;
 use std::sync::Arc;
 use std::time::Duration;
 
-use grammers_client::Client;
 use grammers_mtproto::transport;
 use grammers_mtsender::{
     AutoSleep, ConnectionParams, InvocationError, NoRetries, RetryPolicy, SenderPool,
@@ -74,7 +73,6 @@ pub(crate) fn tag_flood_dc(err: ProtocolError, dc_id: i32) -> ProtocolError {
 }
 
 pub(crate) struct MainConnection {
-    _client: Client,
     pub(super) handle: SenderPoolHandle,
     _bridge: Option<LoopbackSocksBridge>,
     runner_task: JoinHandle<()>,
@@ -119,7 +117,6 @@ pub(super) async fn spawn_main_connection(
 
     let adapter = Arc::new(session.adapter());
     let pool = SenderPool::with_configuration(adapter, config.api_id, params);
-    let client = Client::new(pool.handle.clone());
     let handle = pool.handle.thin.clone();
     let mut updates = pool.updates;
     let runner_task = tokio::spawn(pool.runner.run());
@@ -127,7 +124,6 @@ pub(super) async fn spawn_main_connection(
 
     Ok((
         MainConnection {
-            _client: client,
             handle,
             _bridge: bridge,
             runner_task,

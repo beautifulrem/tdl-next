@@ -52,7 +52,6 @@ argon2 = { version = "0.6", features = ["zeroize"] }
 hkdf = "0.13"
 
 # Grammers MTProto stack (MIT OR Apache-2.0; pure Rust with default-features = false on session)
-grammers-client = { version = "0.12.0", default-features = false, features = ["proxy"] }
 grammers-mtsender = { version = "0.12.0", features = ["proxy"] }
 grammers-mtproto = "0.12.0"
 grammers-session = { version = "0.12.0", default-features = false }
