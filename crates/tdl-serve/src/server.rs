@@ -28,7 +28,7 @@ use crate::error::ServeError;
 use crate::headers::{content_disposition_attachment, escape_html, sanitize_content_type};
 use crate::idle_io::{ActiveRequestGuard, ConnActivity, IdleTimeoutStream};
 use crate::range::{ByteRange, RangeOutcome, parse_range_header};
-use crate::stream::{StreamHold, spawn_multi_range_stream, spawn_single_range_stream};
+use crate::stream::{StreamHold, spawn_range_stream};
 
 mod responses;
 
@@ -464,11 +464,9 @@ async fn handle_media_request(
                     end_inclusive: total_size - 1,
                 };
                 let hold = StreamHold::new(in_flight, Arc::new(request_guard));
-                Response::new(spawn_single_range_stream(
-                    entry.dialog_id,
-                    entry.message_id,
-                    total_size,
-                    range,
+                Response::new(spawn_range_stream(
+                    vec![(Bytes::new(), range)],
+                    Bytes::new(),
                     reader,
                     Arc::clone(&state),
                     hold,
@@ -495,11 +493,9 @@ async fn handle_media_request(
                     .get_or_open(&entry, &state.engine, state.takeout_id)
                     .await;
                 let hold = StreamHold::new(in_flight, Arc::new(request_guard));
-                Response::new(spawn_single_range_stream(
-                    entry.dialog_id,
-                    entry.message_id,
-                    total_size,
-                    range,
+                Response::new(spawn_range_stream(
+                    vec![(Bytes::new(), range)],
+                    Bytes::new(),
                     reader,
                     Arc::clone(&state),
                     hold,
@@ -527,9 +523,9 @@ async fn handle_media_request(
             let boundary = format!("tdlnserve_boundary_{seq:016x}");
             let part_ct = content_type.to_str().unwrap_or("application/octet-stream");
 
-            let mut part_headers = Vec::with_capacity(ranges.len());
+            let mut parts = Vec::with_capacity(ranges.len());
             let mut total_body_len = 0u64;
-            for (idx, range) in ranges.iter().enumerate() {
+            for (idx, range) in ranges.into_iter().enumerate() {
                 let prefix = if idx == 0 {
                     format!(
                         "--{boundary}\r\nContent-Type: {part_ct}\r\nContent-Range: bytes {}-{}/{total_size}\r\n\r\n",
@@ -544,7 +540,7 @@ async fn handle_media_request(
                 total_body_len = total_body_len
                     .saturating_add(prefix.len() as u64)
                     .saturating_add(range.len());
-                part_headers.push(Bytes::from(prefix));
+                parts.push((Bytes::from(prefix), range));
             }
             let epilogue = Bytes::from(format!("\r\n--{boundary}--\r\n"));
             total_body_len = total_body_len.saturating_add(epilogue.len() as u64);
@@ -561,12 +557,8 @@ async fn handle_media_request(
                     .get_or_open(&entry, &state.engine, state.takeout_id)
                     .await;
                 let hold = StreamHold::new(in_flight, Arc::new(request_guard));
-                Response::new(spawn_multi_range_stream(
-                    entry.dialog_id,
-                    entry.message_id,
-                    total_size,
-                    ranges,
-                    part_headers,
+                Response::new(spawn_range_stream(
+                    parts,
                     epilogue,
                     reader,
                     Arc::clone(&state),
