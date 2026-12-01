@@ -2,7 +2,8 @@ use ratatui::Frame;
 use ratatui::layout::Rect;
 use ratatui::text::{Line, Span};
 use ratatui::widgets::Paragraph;
-use tdl_core::format_binary_bytes;
+use tdl_core::text::percent;
+use tdl_core::{TransferState, format_binary_bytes};
 
 use crate::state::TuiApp;
 use crate::text::{format_duration_secs, format_rate, truncate_to_width};
@@ -101,7 +102,8 @@ pub(super) fn draw(frame: &mut Frame<'_>, app: &TuiApp, area: Rect) -> (Option<R
         row: |idx: usize| {
             let snap = &items[idx];
             let ratio = kit::ratio(snap.bytes_done, snap.total_bytes);
-            let pct = format!("{:.0}%", ratio * 100.0);
+            let complete = snap.state == TransferState::Completed;
+            let pct = format!("{}%", percent(snap.bytes_done, snap.total_bytes, complete));
             let mut spans = vec![kit::state_glyph(theme, snap.state, ticks), Span::raw("  ")];
             spans.extend(
                 kit::row(vec![(names[idx].clone(), name_w, Align::Left, theme.base)]).spans,
@@ -149,7 +151,11 @@ pub(super) fn draw(frame: &mut Frame<'_>, app: &TuiApp, area: Rect) -> (Option<R
     frame.render_widget(block, d_area);
     let dw = usize::from(d_inner.width);
     let ratio = kit::ratio(snap.bytes_done, snap.total_bytes);
-    let pct = format!(" {:>3.0}%", ratio * 100.0);
+    let complete = snap.state == TransferState::Completed;
+    let pct = format!(
+        " {:>3}%",
+        percent(snap.bytes_done, snap.total_bytes, complete)
+    );
     let mut bar_line = kit::bar(theme, ratio, dw.saturating_sub(pct.len()));
     bar_line.push(Span::styled(pct, theme.base));
     let workers = if snap.target_workers == 0 {

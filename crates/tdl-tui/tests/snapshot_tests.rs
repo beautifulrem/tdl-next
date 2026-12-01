@@ -918,6 +918,18 @@ fn tui_deep_audit_regressions_modifiers_filter_status_isolation_errors_and_mouse
     assert!(pct_frame.contains("100%"));
     assert!(!pct_frame.contains("150%"));
 
+    // An unfinished transfer one byte short never reads 100% (the CLI rounds down too).
+    let snap = app.live_snapshots.get_mut(&active_id).expect("snap");
+    snap.bytes_done = snap.total_bytes - 1;
+    terminal
+        .draw(|f| render(f, &mut app))
+        .expect("draw almost done");
+    let almost_frame = buffer_lines(terminal.backend().buffer()).join("\n");
+    assert!(
+        almost_frame.contains("99%") && !almost_frame.contains("100%"),
+        "expected 99% for an unfinished transfer, got:\n{almost_frame}"
+    );
+
     app.apply_engine_event(EngineEvent::TaskStateChanged {
         task_id: active_id,
         from: Some(TransferState::Running),

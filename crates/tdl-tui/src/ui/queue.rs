@@ -2,6 +2,7 @@ use ratatui::Frame;
 use ratatui::layout::Rect;
 use ratatui::text::{Line, Span};
 use ratatui::widgets::Paragraph;
+use tdl_core::text::percent;
 use tdl_core::{TransferState, format_binary_bytes};
 
 use crate::state::{TuiApp, task_name};
@@ -65,7 +66,6 @@ pub(super) fn draw(frame: &mut Frame<'_>, app: &TuiApp, area: Rect) -> (Option<R
                 _ => theme.muted,
             };
             let (done, total) = app.task_progress(task);
-            let ratio = kit::ratio(done, total);
             let mut cells = vec![
                 (task_name(task), name_w, Align::Left, theme.base),
                 (
@@ -77,7 +77,10 @@ pub(super) fn draw(frame: &mut Frame<'_>, app: &TuiApp, area: Rect) -> (Option<R
             ];
             if wide {
                 cells.push((
-                    format!("{:.0}%", ratio * 100.0),
+                    format!(
+                        "{}%",
+                        percent(done, total, task.state == TransferState::Completed)
+                    ),
                     4,
                     Align::Right,
                     theme.base,
