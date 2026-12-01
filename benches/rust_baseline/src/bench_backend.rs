@@ -148,6 +148,10 @@ pub async fn start_bench_serve(
     .await?;
     let url = format!("{}/{dialog_id}/{message_id}", srv.base_url());
     let token = srv.token().as_str().to_string();
+    // reqwest is built with `rustls-no-provider` (the feature tdl-engine selects, because
+    // tdln hands its update client a preconfigured TLS config), so a plain client needs a
+    // process-wide provider. Installing it again is a harmless no-op.
+    let _ = rustls::crypto::ring::default_provider().install_default();
     let client = reqwest::Client::new();
     Ok((engine, srv, url, token, client))
 }
