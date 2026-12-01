@@ -16,7 +16,8 @@ use crate::theme::TuiTheme;
 
 pub use types::{
     AccountEntry, AuthModal, ChatEntry, ChatsPaneFocus, RateLimitRecord, RenderHitboxes,
-    StatusBanner, UiCommand, WorkerUpdate, message_media_name, task_name,
+    StatusBanner, UiCommand, UpdateOffer, UpdatePhase, UpdateState, WorkerUpdate,
+    message_media_name, task_name,
 };
 use types::{queued_progress, stored_progress};
 
@@ -44,6 +45,10 @@ pub struct TuiApp {
     pub filter_query: String,
     pub auth_modal: Option<AuthModal>,
     pub status: Option<StatusBanner>,
+    /// A newer release on offer; it outlives account switches.
+    pub update: Option<UpdateState>,
+    /// The update dialog is open.
+    pub show_update: bool,
     /// The info toast on screen and the tick it appeared on.
     toast: Option<(String, u64)>,
     pub show_transfer_detail: bool,
@@ -114,6 +119,8 @@ impl TuiApp {
             filter_query: String::new(),
             auth_modal: None,
             status: None,
+            update: None,
+            show_update: false,
             toast: None,
             show_transfer_detail: true,
             auth_pending: false,
@@ -304,6 +311,13 @@ impl TuiApp {
 
     /// Whether the visible screen shows a spinner that needs a redraw every tick.
     pub fn is_animating(&self) -> bool {
+        if self
+            .update
+            .as_ref()
+            .is_some_and(|u| u.phase == UpdatePhase::Installing)
+        {
+            return true;
+        }
         match self.active_view {
             TuiView::Transfers | TuiView::Queue => self.live_snapshots.values().any(|s| {
                 s.namespace == self.active_namespace
@@ -632,8 +646,37 @@ impl TuiApp {
                 }
                 self.set_status(is_error, &message);
             }
+            WorkerUpdate::UpdateAvailable(offer) => self.offer_update(offer),
+            WorkerUpdate::UpdateInstalled { version } => {
+                if let Some(update) = self.update.as_mut().filter(|u| u.offer.latest == version) {
+                    update.phase = UpdatePhase::Installed;
+                    update.dismissed = false;
+                }
+            }
+            WorkerUpdate::UpdateFailed { version, message } => {
+                if let Some(update) = self.update.as_mut().filter(|u| u.offer.latest == version) {
+                    update.phase = UpdatePhase::Failed(sanitize_single_line(&message));
+                    update.dismissed = false;
+                }
+            }
         }
         self.clamp_selections();
+    }
+
+    /// Shows the banner for `offer`, unless an install is already underway or done.
+    fn offer_update(&mut self, offer: UpdateOffer) {
+        let busy = self
+            .update
+            .as_ref()
+            .is_some_and(|u| matches!(u.phase, UpdatePhase::Installing | UpdatePhase::Installed));
+        if busy || self.update.as_ref().is_some_and(|u| u.offer == offer) {
+            return;
+        }
+        self.update = Some(UpdateState {
+            offer,
+            phase: UpdatePhase::Offered,
+            dismissed: false,
+        });
     }
 
     /// Dialog refresh: keeps per-chat topics/messages of entries that survive the reload,

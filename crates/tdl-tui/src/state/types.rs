@@ -187,6 +187,47 @@ pub struct StatusBanner {
     pub message: String,
 }
 
+/// A newer stable release of tdln, as the worker found it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UpdateOffer {
+    /// The running version (`0.1.6`).
+    pub current: String,
+    /// The newer release (`0.1.7`).
+    pub latest: String,
+    pub release_url: String,
+    /// How this copy was installed, e.g. `npm (global)`.
+    pub installed_with: String,
+    /// The command that updates this copy, when tdln leaves that to a package manager.
+    /// `None` means tdln replaces its own binary.
+    pub command: Option<String>,
+}
+
+/// How far the offered update has got.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum UpdatePhase {
+    Offered,
+    Installing,
+    /// The new binary is in place; this session still runs the old one.
+    Installed,
+    Failed(String),
+}
+
+/// The update the TUI offers: the release, how far installing it got, and whether the
+/// banner was put away for this session.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UpdateState {
+    pub offer: UpdateOffer,
+    pub phase: UpdatePhase,
+    pub dismissed: bool,
+}
+
+impl UpdateState {
+    /// Whether tdln can install this release itself, rather than pointing at a command.
+    pub fn installs_itself(&self) -> bool {
+        self.offer.command.is_none()
+    }
+}
+
 /// Recorded widget hitboxes from the most recent [`crate::render`] pass for mouse handling.
 #[derive(Debug, Clone, Default)]
 pub struct RenderHitboxes {
@@ -241,6 +282,14 @@ pub enum UiCommand {
         account_index: Option<u32>,
     },
     Logout(Option<Namespace>),
+    /// Replaces this binary with release `version`.
+    InstallUpdate {
+        version: String,
+    },
+    /// Stops offering release `version`.
+    SkipUpdate {
+        version: String,
+    },
 }
 
 impl fmt::Debug for UiCommand {
@@ -301,6 +350,14 @@ impl fmt::Debug for UiCommand {
                 .field("account_index", account_index)
                 .finish(),
             Self::Logout(ns) => f.debug_tuple("Logout").field(ns).finish(),
+            Self::InstallUpdate { version } => f
+                .debug_struct("InstallUpdate")
+                .field("version", version)
+                .finish(),
+            Self::SkipUpdate { version } => f
+                .debug_struct("SkipUpdate")
+                .field("version", version)
+                .finish(),
         }
     }
 }
@@ -377,6 +434,17 @@ pub enum WorkerUpdate {
         is_error: bool,
         message: String,
     },
+    /// A newer stable release is out.
+    UpdateAvailable(UpdateOffer),
+    /// Release `version` replaced this binary.
+    UpdateInstalled {
+        version: String,
+    },
+    /// Installing release `version` failed.
+    UpdateFailed {
+        version: String,
+        message: String,
+    },
 }
 
 impl WorkerUpdate {
@@ -403,7 +471,10 @@ impl WorkerUpdate {
             | Self::TdataInspected(_)
             | Self::TdataImported(_)
             | Self::LoggedOut(_)
-            | Self::StatusBanner { .. } => None,
+            | Self::StatusBanner { .. }
+            | Self::UpdateAvailable(_)
+            | Self::UpdateInstalled { .. }
+            | Self::UpdateFailed { .. } => None,
         }
     }
 }

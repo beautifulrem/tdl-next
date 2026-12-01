@@ -5,6 +5,7 @@ pub(crate) mod kit;
 pub mod network;
 pub mod queue;
 pub mod transfers;
+mod update;
 
 use qrcode::QrCode;
 use ratatui::Frame;
@@ -59,33 +60,40 @@ fn render_ui(frame: &mut Frame<'_>, app: &mut TuiApp) {
     }
 
     let show_footer = area.height >= 14 || app.filter_active;
-    let constraints = if show_footer {
-        vec![
-            Constraint::Length(1),
-            Constraint::Min(3),
-            Constraint::Length(1),
-        ]
-    } else {
-        vec![Constraint::Length(1), Constraint::Min(3)]
-    };
+    // The update banner takes a row only where the footer has room to spare.
+    let show_banner = area.height >= 14 && update::banner_state(app).is_some();
+    let mut constraints = vec![Constraint::Length(1), Constraint::Min(3)];
+    if show_banner {
+        constraints.push(Constraint::Length(1));
+    }
+    if show_footer {
+        constraints.push(Constraint::Length(1));
+    }
 
     let chunks = Layout::vertical(constraints).split(area);
 
     render_header(frame, app, chunks[0]);
     render_active_view(frame, app, chunks[1]);
     app.fx_regions.body = chunks[1];
-    if show_footer && chunks.len() >= 3 {
-        render_footer(frame, app, chunks[2]);
-        app.fx_regions.footer = Some(chunks[2]);
+    let mut next = 2;
+    if show_banner {
+        update::render_banner(frame, app, chunks[next]);
+        next += 1;
+    }
+    if show_footer && chunks.len() > next {
+        render_footer(frame, app, chunks[next]);
+        app.fx_regions.footer = Some(chunks[next]);
     }
 
     render_active_overlay(frame, app, area);
 }
 
 fn render_active_overlay(frame: &mut Frame<'_>, app: &TuiApp, area: Rect) {
-    // Matches `input.rs` priority: auth modal captures input before help overlay.
+    // Matches `input.rs` priority: auth modal, then the update dialog, then help.
     if app.auth_modal.is_some() {
         render_auth_modal(frame, app, area);
+    } else if app.show_update {
+        update::render_dialog(frame, app, area);
     } else if app.show_help {
         render_help_overlay(frame, app, area);
     }

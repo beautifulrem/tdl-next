@@ -1,6 +1,7 @@
 mod commands;
 mod queries;
 mod rebind;
+mod update;
 
 use std::future::Future;
 use std::ops::ControlFlow;
@@ -12,7 +13,7 @@ use std::time::Duration;
 use tdl_core::{AppProfile, Namespace, TransferId};
 use tdl_engine::{
     AuthSessionInfo, CancelToken, EngineEvent, EngineHandle, TdataAccountSelector,
-    TdataImportOptions, inspect_tdata,
+    TdataImportOptions, UpdateNotifier, UpdateRoute, inspect_tdata,
 };
 use tdl_protocol::{GrammersBackend, HistoryQuery};
 use tdl_storage::StorageHandle;
@@ -80,6 +81,8 @@ pub fn spawn_worker_with_backend(
         tasks: JoinSet::new(),
         refresh: Arc::new(RefreshGate::default()),
         qr_poll_in_flight: Arc::new(AtomicBool::new(false)),
+        update_notifier: config.update_notifier.clone(),
+        update_tasks: JoinSet::new(),
         cancel,
     };
 
@@ -133,6 +136,10 @@ struct Worker {
     tasks: JoinSet<()>,
     refresh: Arc<RefreshGate>,
     qr_poll_in_flight: Arc<AtomicBool>,
+    update_notifier: Option<UpdateNotifier>,
+    /// The release check and install. Kept apart from `tasks` so switching accounts, which
+    /// drains and aborts those, never cuts an install off; dropped (aborted) on exit.
+    update_tasks: JoinSet<()>,
     cancel: CancelToken,
 }
 
@@ -286,8 +293,31 @@ impl Worker {
                 return self.import_tdata(path, passcode, account_index).await;
             }
             UiCommand::Logout(ns) => return self.logout(ns).await,
+            UiCommand::InstallUpdate { version } => self.install_update(version),
+            UiCommand::SkipUpdate { version } => {
+                if let Some(notifier) = &self.update_notifier {
+                    notifier.skip(&version);
+                }
+            }
         }
         ControlFlow::Continue(())
+    }
+
+    /// Installs release `version` in the background, when this copy replaces itself.
+    fn install_update(&mut self, version: String) {
+        let Some(notifier) = &self.update_notifier else {
+            return;
+        };
+        if notifier.channel().route(&version) != UpdateRoute::SelfUpdate {
+            return;
+        }
+        self.update_tasks.spawn(update::install_update(
+            Arc::clone(&self.ctx.engine),
+            notifier.current().to_string(),
+            version,
+            self.ctx.tx.clone(),
+            self.cancel.child_token(),
+        ));
     }
 
     fn spawn_task_control(&mut self, id: TransferId, action: TaskControlAction) {
@@ -624,6 +654,13 @@ impl Worker {
                 }
             });
         }
+        if let Some(notifier) = self.update_notifier.clone() {
+            self.update_tasks.spawn(update::offer_update(
+                notifier,
+                self.ctx.tx.clone(),
+                self.cancel.child_token(),
+            ));
+        }
 
         loop {
             tokio::select! {
@@ -646,6 +683,7 @@ impl Worker {
                     }
                 }
                 Some(_) = self.tasks.join_next(), if !self.tasks.is_empty() => {}
+                Some(_) = self.update_tasks.join_next(), if !self.update_tasks.is_empty() => {}
             }
         }
 
