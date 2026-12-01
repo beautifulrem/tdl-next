@@ -12,6 +12,7 @@ use crate::cancel::CancelToken;
 use crate::error::EngineError;
 use crate::events::{EngineEvent, RateLimitKind, TaskProgressSnapshot};
 use crate::pool::DcPoolCoordinator;
+use crate::rate_limit::flood_retry_budget_exhausted;
 
 /// Parameters for a single download chunk fetch (CDN or master DC).
 pub(super) struct ChunkFetchParams<'a> {
@@ -205,8 +206,9 @@ impl TransferKernel {
         }
     }
 
-    /// Increments the flood retry budget, reports adaptive rate-limit feedback, and fails with
-    /// [`EngineError::RateLimited`] once `max_flood_retries` is exceeded.
+    /// Charges a `FLOOD_WAIT` against the retry budget, reports adaptive rate-limit feedback, and
+    /// fails with [`EngineError::RateLimited`] once `max_flood_retries` is exceeded.
+    /// `FLOOD_PREMIUM_WAIT` only reports feedback; see [`flood_retry_budget_exhausted`].
     pub(super) fn record_and_check_flood_retry(
         &self,
         flood_retries: &mut u32,
@@ -215,8 +217,7 @@ impl TransferKernel {
         seconds: u32,
         premium: bool,
     ) -> Result<(), EngineError> {
-        *flood_retries += 1;
-        if *flood_retries > max_flood_retries {
+        if flood_retry_budget_exhausted(flood_retries, max_flood_retries, premium) {
             return Err(EngineError::RateLimited { seconds, premium });
         }
         self.pool.adaptive().on_rate_limit_or_error(flood_dc);

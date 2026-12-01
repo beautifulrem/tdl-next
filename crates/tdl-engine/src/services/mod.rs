@@ -24,6 +24,7 @@ use uuid::Uuid;
 use crate::cancel::CancelToken;
 use crate::engine::EngineHandle;
 use crate::error::EngineError;
+use crate::rate_limit::flood_retry_budget_exhausted;
 use crate::scheduler::download_common::{extract_flood_wait, wait_out_flood};
 
 /// The user-facing notice for messages skipped because they were deleted, capping the id
@@ -40,6 +41,7 @@ pub(crate) fn deleted_messages_notice(skipped: usize, ids: &[String]) -> String 
 
 /// Retries a home-DC RPC on `ProtocolError::FloodWait` using the engine's `CooldownRegistry`,
 /// returning non-`FloodWait` protocol errors (or `FloodWait` once retries are exhausted) intact.
+/// `FLOOD_PREMIUM_WAIT` never exhausts the retries; see [`flood_retry_budget_exhausted`].
 pub(crate) async fn retry_on_flood_raw<F, Fut, T>(
     engine: &EngineHandle,
     cancel: &CancelToken,
@@ -68,8 +70,7 @@ where
         let Some((dc_id, seconds, premium)) = extract_flood_wait(&err, home_dc) else {
             return Ok(Err(err));
         };
-        flood_attempts += 1;
-        if flood_attempts > max_flood_retries {
+        if flood_retry_budget_exhausted(&mut flood_attempts, max_flood_retries, premium) {
             return Ok(Err(err));
         }
         wait_out_flood(engine.pool(), dc_id, seconds, premium, None, cancel).await?;

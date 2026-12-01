@@ -13,6 +13,7 @@ use tokio::sync::{Mutex, RwLock};
 use crate::cancel::CancelToken;
 use crate::error::EngineError;
 use crate::pool::DcPoolCoordinator;
+use crate::rate_limit::flood_retry_budget_exhausted;
 use crate::scheduler::download_common::{
     extract_flood_wait, try_refresh_file_reference, wait_out_flood,
 };
@@ -359,10 +360,10 @@ impl ServeMediaRangeReader {
 }
 
 /// Counts a flood wait against a serve read's budget, giving up once it is spent.
+/// `FLOOD_PREMIUM_WAIT` is never counted; see [`flood_retry_budget_exhausted`].
 fn count_serve_flood(floods: &mut u32, seconds: u32, premium: bool) -> Result<(), EngineError> {
     const MAX_SERVE_FLOOD_RETRIES: u32 = 5;
-    *floods += 1;
-    if *floods > MAX_SERVE_FLOOD_RETRIES {
+    if flood_retry_budget_exhausted(floods, MAX_SERVE_FLOOD_RETRIES, premium) {
         return Err(EngineError::RateLimited { seconds, premium });
     }
     Ok(())

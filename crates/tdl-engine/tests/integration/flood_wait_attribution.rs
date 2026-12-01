@@ -6,7 +6,7 @@ use sha2::{Digest as _, Sha256};
 use tdl_core::{AppConfig, MediaDescriptor, OriginRef};
 use tdl_engine::{
     CancelToken, ChatExportOptions, ChatExportType, ChatUsersOptions, DownloadOptions,
-    EngineConfig, EngineEvent, ServeMediaEntry,
+    EngineConfig, EngineError, EngineEvent, ServeMediaEntry,
 };
 use tdl_protocol::{FileLocation, ProtocolError};
 use tempfile::tempdir;
@@ -468,4 +468,108 @@ async fn g07_file_ref_refresh_flood_wait_recovers_without_burning_refresh_budget
         assert_eq!(got.as_ref(), payload.as_slice());
         engine.shutdown().await.expect("shutdown");
     }
+}
+
+/// Downloads a one-chunk file whose `upload.getFile` first answers with `floods` consecutive
+/// `FloodWait { seconds: 1, premium }` errors, under a chunk retry budget of 3.
+async fn download_through_chunk_floods(
+    premium: bool,
+    floods: usize,
+) -> (Vec<u8>, Result<Vec<u8>, EngineError>, Vec<EngineEvent>) {
+    let payload = vec![0x3Cu8; 65_536];
+    let mock = Arc::new(AdversarialMock {
+        payload: payload.clone(),
+        disable_cdn_redirect: true,
+        get_file_errors: TokioMutex::new(vec![
+            ProtocolError::FloodWait {
+                seconds: 1,
+                premium,
+            };
+            floods
+        ]),
+        ..AdversarialMock::default()
+    });
+    let tmp = tempdir().expect("tempdir");
+    let data_dir = tmp.path().join("state");
+    let app = AppConfig {
+        data_dir: data_dir.clone(),
+        ..AppConfig::default()
+    };
+    let mut cfg = EngineConfig::from_app_config(app).expect("cfg");
+    cfg.disk.progress_emit_interval = Duration::ZERO;
+    cfg.max_chunk_retries = 3;
+    let engine = open_engine(&data_dir, cfg, &mock.as_backend()).await;
+    let mut events = engine.subscribe();
+
+    let res = engine
+        .run_download(
+            download_request(
+                tmp.path().join("dl"),
+                MediaDescriptor {
+                    file_name: Some("chunk_flood.bin".into()),
+                    mime_type: Some("application/octet-stream".into()),
+                    size: Some(payload.len() as u64),
+                    location: FileLocation::Document {
+                        dc_id: 2,
+                        id: 9921,
+                        access_hash: 555_555,
+                        file_reference: vec![1, 2, 3],
+                        thumb_size: None,
+                    },
+                    origin: OriginRef::Unknown,
+                    message_date: None,
+                    grouped_id: None,
+                    caption: None,
+                },
+            ),
+            engine.cancel_token(),
+        )
+        .await
+        .map(|res| std::fs::read(&res.destination).expect("read download"));
+    assert!(
+        mock.get_file_errors.lock().await.is_empty(),
+        "every injected flood wait must have been answered"
+    );
+    let mut seen = Vec::new();
+    while let Ok(ev) = events.try_recv() {
+        seen.push(ev);
+    }
+    engine.shutdown().await.expect("shutdown");
+    (payload, res, seen)
+}
+
+#[tokio::test]
+async fn flood_premium_wait_on_one_chunk_never_exhausts_the_retry_budget() {
+    // Telegram's FLOOD_PREMIUM_WAIT_X throttles accounts without Premium and must be repeated
+    // after X seconds, so more consecutive waits than the budget allows still finish the file.
+    let (payload, res, events) = download_through_chunk_floods(true, 4).await;
+    let got = res.expect("FLOOD_PREMIUM_WAIT must be waited out, not charged to the budget");
+    assert_eq!(got, payload);
+    assert!(
+        events.iter().any(|ev| matches!(
+            ev,
+            EngineEvent::RateLimitWait {
+                dc_id: Some(2),
+                premium: true,
+                ..
+            }
+        )),
+        "the premium throttle must still be reported as a rate-limit wait"
+    );
+}
+
+#[tokio::test]
+async fn plain_flood_wait_on_one_chunk_still_exhausts_the_retry_budget() {
+    let (_payload, res, _events) = download_through_chunk_floods(false, 4).await;
+    let err = res.expect_err("a fourth FLOOD_WAIT on one chunk must exceed a budget of 3");
+    assert!(
+        matches!(
+            err,
+            EngineError::RateLimited {
+                seconds: 1,
+                premium: false
+            }
+        ),
+        "expected RateLimited, got {err:?}"
+    );
 }

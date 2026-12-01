@@ -234,9 +234,54 @@ fn insert_monotonic<K: Eq + std::hash::Hash>(
     }
 }
 
+/// Charges one flood wait against a retry budget and reports whether the budget is spent.
+///
+/// Only `FLOOD_WAIT_X` is charged. `FLOOD_PREMIUM_WAIT_X` is Telegram's transfer-speed
+/// throttle for accounts without Premium, and the API docs require clients to repeat the
+/// query after X seconds, so callers wait it out (for at least one second, see
+/// [`CooldownRegistry::record_dc_flood`]) and retry until the request succeeds or is canceled.
+pub(crate) fn flood_retry_budget_exhausted(attempts: &mut u32, max: u32, premium: bool) -> bool {
+    if premium {
+        return false;
+    }
+    *attempts += 1;
+    *attempts > max
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn premium_flood_waits_never_spend_the_retry_budget() {
+        let mut attempts = 0;
+        for _ in 0..1_000 {
+            assert!(!flood_retry_budget_exhausted(&mut attempts, 3, true));
+        }
+        assert_eq!(attempts, 0);
+
+        for _ in 0..3 {
+            assert!(!flood_retry_budget_exhausted(&mut attempts, 3, false));
+        }
+        assert!(flood_retry_budget_exhausted(&mut attempts, 3, false));
+
+        let mut mixed = 0;
+        for premium in [false, true, false, true, true, false] {
+            assert!(!flood_retry_budget_exhausted(&mut mixed, 3, premium));
+        }
+        assert!(flood_retry_budget_exhausted(&mut mixed, 3, false));
+    }
+
+    #[test]
+    fn premium_flood_wait_cooldown_lasts_at_least_one_second() {
+        let reg = CooldownRegistry::new();
+        let before = jiff::Timestamp::now().as_millisecond();
+        let until = reg.record_dc_flood(4, 0, true);
+        assert!(
+            until - before >= 1_000,
+            "FLOOD_PREMIUM_WAIT_0 must not busy-loop"
+        );
+    }
 
     #[tokio::test]
     async fn cooldown_monotonic_max_deadline_and_cancellation() {
