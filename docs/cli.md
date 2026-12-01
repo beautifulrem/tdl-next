@@ -29,7 +29,7 @@ Global flags may appear before or after the subcommand name.
 | Flag | Environment variable | Default | Description |
 |---|---|---|---|
 | `-n`, `--ns <NS>` | `TDLN_NS` | `default` | Account namespace (`1..=64` ASCII chars `[A-Za-z0-9._-]`, starting alphanumeric, no `..`). |
-| `--storage <SPEC>` | `TDLN_STORAGE` | `sqlite` | Storage spec: `sqlite` or `type=sqlite,path=<PATH>`. |
+| `--storage <SPEC>` | `TDLN_STORAGE` | `sqlite` | Storage backend: `sqlite`, the only one. `type=sqlite,path=<PATH>` is still accepted, but `path` is ignored with a warning: the database is always `tdln.sqlite` in the data directory (`TDLN_DATA_DIR`). |
 | `--proxy <URL>` | `TDLN_PROXY` | system proxy | Upstream proxy URL (`socks5://`, `socks5h://`, `http://`, `https://`), or `direct` for none. Unset, `tdln` uses `ALL_PROXY` / `HTTPS_PROXY` / `HTTP_PROXY` or the OS proxy setting when its port is listening; `TDLN_NO_SYSTEM_PROXY=1` turns that off. |
 | `--ntp <HOST>` | `TDLN_NTP` | none | SNTP server `host[:port]` for clock-skew synchronization. |
 | `--reconnect-timeout <DURATION>` | `TDLN_RECONNECT_TIMEOUT` | `5m` | Reconnect timeout (`30s`, `5m`, `1h30m`; `0` disables). |

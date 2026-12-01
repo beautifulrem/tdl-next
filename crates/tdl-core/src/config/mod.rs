@@ -228,6 +228,8 @@ pub enum StorageKind {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct StorageConfig {
     pub kind: StorageKind,
+    /// `path=` from the spec, kept so old specs still parse. Storage never reads it: the
+    /// database always lives in the data directory, and the CLI warns when it is set.
     pub path: Option<PathBuf>,
 }
 

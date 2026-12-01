@@ -27,7 +27,7 @@ On headless Linux servers or containers without a D-Bus keyring, set `TDLN_DISAB
 
 | Area | Legacy Go `tdl` | `tdln` |
 |---|---|---|
-| Storage flag | `--storage` JSON / `bbolt` / `file` | `--storage sqlite` or `type=sqlite,path=<PATH>` (`TDLN_STORAGE`) |
+| Storage flag | `--storage` JSON / `bbolt` / `file` | `--storage sqlite` (`TDLN_STORAGE`); the database lives in the data directory, chosen with `TDLN_DATA_DIR` (a `path=` in the spec is ignored with a warning) |
 | Chunk & pool bounds | `-s` up to `1048576`; `--pool 0` unlimited | `-s` max `524288` (512 KiB, [ADR 0001](adr/0001-protocol-backend.md)); `--pool` `1..=64` |
 | Download filters | `--filter <EXPR>` (`expr` VM) | `--include`, `--exclude`, `--mime`, `--min-size`, `--max-size` (or `jq` on exports) |
 | Upload & forward routing | `up --to <EXPR>`, `fwd --to/--edit <EXPR>` | `up -c/--chat <PEER> [--topic <ID>] [--caption <HTML>]`; `fwd --to <PEER> [--topic <ID>] [--edit <HTML>]` |

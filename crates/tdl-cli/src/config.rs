@@ -152,6 +152,18 @@ where
     Ok(app)
 }
 
+/// The stderr warning for `path=` in `--storage` / `TDLN_STORAGE`. The spec is still accepted
+/// for compatibility, but the database always lives in the data directory: opening it
+/// elsewhere would tighten the permissions of an arbitrary parent directory.
+pub(crate) fn storage_path_warning(app: &AppConfig) -> Option<String> {
+    let path = app.storage.path.as_ref()?;
+    Some(format!(
+        "--storage path={} is not supported; the database stays in the data directory {} (set TDLN_DATA_DIR to choose it)",
+        path.display(),
+        app.data_dir.display()
+    ))
+}
+
 fn parse_positive_api_id(raw: &str) -> Result<i32, CliError> {
     let api_id: i32 = raw
         .parse()

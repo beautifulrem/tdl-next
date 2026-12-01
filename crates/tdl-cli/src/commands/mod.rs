@@ -22,13 +22,14 @@ use tdl_engine::{CancelToken, EngineError, EngineHandle};
 use crate::cli::{Cli, Commands};
 use crate::config::{
     BootstrapMode, BootstrappedEngine, SIGNAL_SHUTDOWN_TIMEOUT, bootstrap_engine_cancellable,
-    build_app_config,
+    build_app_config, storage_path_warning,
 };
 use crate::connecting::ConnectIndicator;
 use crate::exit_code::{CliError, CliExit};
 use crate::logging::init_logging;
-use crate::output::OutputConfig;
+use crate::output::{OutputConfig, write_stderr_line};
 use crate::progress::{InlineProgressTask, InlineRenderOptions};
+use crate::style::{Ink, Paint};
 
 /// Spawns OS signal listeners (`SIGHUP`, `SIGINT`, `SIGTERM`) that cooperatively cancel `cancel`
 /// and record the received signal number (`1`, `2`, or `15`) into `sig_num`.
@@ -199,6 +200,10 @@ pub async fn dispatch(cli: Cli, sig_num: Arc<AtomicI32>) -> Result<CliExit, CliE
         }
         other => {
             let app = build_app_config(&cli.global)?;
+            if let Some(warning) = storage_path_warning(&app) {
+                let paint = Paint::stderr(&output);
+                write_stderr_line(&format!("{} {warning}", paint.ink("warning:", Ink::Warn)))?;
+            }
             #[cfg(feature = "tui")]
             let suppress_tty_logs = matches!(other, Commands::Tui(_))
                 && std::io::IsTerminal::is_terminal(&std::io::stderr());

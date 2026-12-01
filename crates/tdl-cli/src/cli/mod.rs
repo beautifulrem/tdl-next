@@ -47,7 +47,7 @@ pub struct GlobalArgs {
     )]
     pub ns: Option<String>,
 
-    /// Storage backend spec, e.g. sqlite or type=sqlite,path=...
+    /// Storage backend: sqlite (the database stays in the data directory)
     #[arg(
         long = "storage",
         global = true,

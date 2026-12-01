@@ -340,3 +340,33 @@ fn unparsable_proxy_is_a_usage_error_from_the_flag_and_the_env() {
         assert!(!stderr.contains("direct connection"), "{stderr}");
     }
 }
+
+#[test]
+fn storage_path_is_ignored_with_a_warning_and_the_database_stays_in_the_data_dir() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let data_dir = tmp.path().join("state");
+    let elsewhere = tmp.path().join("elsewhere").join("tdln.sqlite");
+    let spec = format!("type=sqlite,path={}", elsewhere.display());
+    let out = Command::new(env!("CARGO_BIN_EXE_tdln"))
+        .args(["--storage", &spec, "account", "ls", "--json"])
+        .env("HOME", tmp.path())
+        .env("TDLN_DATA_DIR", &data_dir)
+        .env("TDLN_DISABLE_KEYRING", "1")
+        .env("TDLN_NO_SYSTEM_PROXY", "1")
+        .output()
+        .expect("run tdln --storage path=");
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "{stderr}");
+    let stdout: serde_json::Value =
+        serde_json::from_slice(&out.stdout).expect("stdout stays clean JSON");
+    assert!(stdout.is_array(), "{stdout}");
+    assert!(
+        stderr.contains("warning:")
+            && stderr.contains("path=")
+            && stderr.contains(&data_dir.display().to_string())
+            && stderr.contains("TDLN_DATA_DIR"),
+        "{stderr}"
+    );
+    assert!(data_dir.join("tdln.sqlite").exists());
+    assert!(!elsewhere.exists() && !elsewhere.parent().expect("parent").exists());
+}
