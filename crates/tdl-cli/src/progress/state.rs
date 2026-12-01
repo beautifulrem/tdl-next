@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::collections::{BTreeMap, HashMap};
 use std::time::{Duration, Instant};
 
 use tdl_core::text::{format_rate, sanitize_single_line};
@@ -92,7 +92,6 @@ pub struct InlineProgressState {
     pub tasks: BTreeMap<TransferId, TaskProgressSnapshot>,
     pub labels: HashMap<TransferId, String>,
     pub pool: DcPoolTelemetry,
-    pub notices: VecDeque<String>,
     pub last_diag: Option<String>,
     pub total_added: usize,
     /// Animation frame, advanced by the draw loop so spinners turn between events.
@@ -155,7 +154,6 @@ impl InlineProgressState {
             EngineEvent::LogNotice { level, message, .. } => {
                 let clean = sanitize_single_line(&message);
                 if matches!(level, NoticeLevel::Warn) {
-                    self.push_notice(format!("warn: {clean}"));
                     Some(LogLine::new(LogKind::Warn, clean, None))
                 } else if debug {
                     self.last_diag = Some(format!("debug: {clean}"));
@@ -164,11 +162,11 @@ impl InlineProgressState {
                     None
                 }
             }
-            EngineEvent::Error { message, .. } => {
-                let clean = sanitize_single_line(&message);
-                self.push_notice(format!("error: {clean}"));
-                Some(LogLine::new(LogKind::Error, clean, None))
-            }
+            EngineEvent::Error { message, .. } => Some(LogLine::new(
+                LogKind::Error,
+                sanitize_single_line(&message),
+                None,
+            )),
         }
     }
 
@@ -235,7 +233,6 @@ impl InlineProgressState {
             None
         } else {
             self.rate_limit_last.insert(key, now);
-            self.push_notice(msg.clone());
             Some(LogLine::new(LogKind::Wait, msg, None))
         }
     }
@@ -287,13 +284,6 @@ impl InlineProgressState {
         }
         self.pool = pool;
     }
-
-    fn push_notice(&mut self, line: String) {
-        if self.notices.len() >= 4 {
-            self.notices.pop_front();
-        }
-        self.notices.push_back(line);
-    }
 }
 
 #[cfg(test)]
@@ -316,7 +306,6 @@ mod tests {
     fn zero_second_rate_limit_notices_are_suppressed() {
         let mut state = InlineProgressState::default();
         assert!(state.apply_event(rate_limit_event(0, 4), false).is_none());
-        assert!(state.notices.is_empty());
         // ... but still visible in the debug diag line.
         let mut state = InlineProgressState::default();
         assert!(state.apply_event(rate_limit_event(0, 4), true).is_none());
@@ -340,7 +329,6 @@ mod tests {
                 "repeats within 5s must be suppressed"
             );
         }
-        assert_eq!(state.notices.len(), 1);
         // a different (dc, kind) pair is independent and still prints.
         let other = state.apply_event(rate_limit_event(2, 5), false);
         assert!(other.is_some(), "other DC must print its own notice");

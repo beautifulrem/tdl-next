@@ -11,20 +11,13 @@ use crate::style::{Ink, Paint};
 /// Bounded viewport dimensions for inline progress rendering (`width` cols x `height` rows).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct InlineArea {
-    pub x: u16,
-    pub y: u16,
     pub width: u16,
     pub height: u16,
 }
 
 impl InlineArea {
-    pub const fn new(x: u16, y: u16, width: u16, height: u16) -> Self {
-        Self {
-            x,
-            y,
-            width,
-            height,
-        }
+    pub const fn new(width: u16, height: u16) -> Self {
+        Self { width, height }
     }
 }
 
@@ -91,7 +84,6 @@ impl Row {
 /// Offscreen line buffer for inline progress rendering without any `ratatui` dependency.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct InlineBuffer {
-    area: InlineArea,
     rows: Vec<Row>,
 }
 
@@ -101,7 +93,7 @@ pub struct InlineBuffer {
 pub fn clamp_inline_area(cols: u16, rows: u16) -> InlineArea {
     let width = cols.saturating_sub(1).max(1);
     let height = rows.saturating_sub(2).clamp(1, 8);
-    InlineArea::new(0, 0, width, height)
+    InlineArea::new(width, height)
 }
 
 fn percent(done: u64, total: u64, complete: bool) -> u64 {
@@ -280,7 +272,7 @@ pub fn render_inline_to_buffer(
     let height = usize::from(area.height);
     let mut rows = vec![Row::default(); height];
     if area.width == 0 || height == 0 {
-        return InlineBuffer { area, rows };
+        return InlineBuffer { rows };
     }
     let width = usize::from(area.width);
 
@@ -343,7 +335,7 @@ pub fn render_inline_to_buffer(
         rows[footer_start + idx] = row.fit(width);
     }
 
-    InlineBuffer { area, rows }
+    InlineBuffer { rows }
 }
 
 /// `  ⠙ name   ━━━━╸────   42%  3.1 MB/s  12s`, dropping the bar, then speed and time

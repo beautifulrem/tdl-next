@@ -119,7 +119,7 @@ fn disable_progress_ps_and_normal_vs_debug_separation() {
     state.apply_event(added, false);
     state.apply_event(prog, false);
 
-    let area = InlineArea::new(0, 0, 100, 8);
+    let area = InlineArea::new(100, 8);
 
     // Normal mode with --disable-progress-ps
     let normal_opts = InlineRenderOptions {
@@ -251,7 +251,7 @@ fn aggregate_bytes_clamp_overreported_task_to_its_total() {
     state.apply_event(added, false);
     state.apply_event(prog, false);
 
-    let area = InlineArea::new(0, 0, 100, 8);
+    let area = InlineArea::new(100, 8);
     let opts = InlineRenderOptions {
         color: false,
         debug: false,
