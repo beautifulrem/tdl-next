@@ -216,6 +216,51 @@ mod tests {
         }
     }
 
+    /// The wire error strings with a number in them, parsed the way grammers parses a server's
+    /// `rpc_error`, map to the wait or migration they name.
+    #[test]
+    fn wire_errors_with_a_value_map_to_their_wait_or_dc() {
+        for (code, message, want) in [
+            (
+                420,
+                "FLOOD_WAIT_5",
+                ProtocolError::FloodWait {
+                    seconds: 5,
+                    premium: false,
+                },
+            ),
+            (
+                420,
+                "FLOOD_PREMIUM_WAIT_12",
+                ProtocolError::FloodWait {
+                    seconds: 12,
+                    premium: true,
+                },
+            ),
+            (
+                420,
+                "SLOWMODE_WAIT_7",
+                ProtocolError::SlowmodeWait { seconds: 7 },
+            ),
+            (
+                420,
+                "TAKEOUT_INIT_DELAY_30",
+                ProtocolError::TakeoutInitDelay { seconds: 30 },
+            ),
+            (
+                303,
+                "FILE_MIGRATE_4",
+                ProtocolError::FileMigrate { dc_id: 4 },
+            ),
+        ] {
+            let err = RpcError::from(grammers_tl_types::types::RpcError {
+                error_code: code,
+                error_message: message.to_string(),
+            });
+            assert_eq!(ProtocolError::from_rpc_error(&err), want, "{message}");
+        }
+    }
+
     #[test]
     fn unclassified_400_maps_to_invalid_input() {
         for name in [

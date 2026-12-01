@@ -425,53 +425,6 @@ async fn poc_8_file_reference_expired_refreshes_and_succeeds() {
 }
 
 #[tokio::test]
-async fn poc_9_rate_limits_flood_wait_and_premium_wait() {
-    let cluster = MockTelegramCluster::start().await;
-    let payload = MockTelegramCluster::deterministic_bytes(65_536, 0x99);
-    let loc = cluster.seed_file(9001, payload).await;
-
-    let session = cluster.build_client_session();
-    let backend = tdl_protocol::GrammersBackend::connect(session, BackendConfig::default())
-        .await
-        .expect("connect");
-    let lease = backend.acquire_lane(1).await.expect("lane");
-
-    cluster
-        .faults
-        .update(|f| f.next_flood_wait = Some((5, false)))
-        .await;
-    let err1 = backend
-        .get_file_chunk(&lease, &loc, 0, 65_536, false, false, None)
-        .await
-        .expect_err("expected FLOOD_WAIT_5");
-    assert_eq!(
-        err1,
-        ProtocolError::FloodWait {
-            seconds: 5,
-            premium: false
-        }
-    );
-
-    cluster
-        .faults
-        .update(|f| f.next_flood_wait = Some((12, true)))
-        .await;
-    let err2 = backend
-        .get_file_chunk(&lease, &loc, 0, 65_536, false, false, None)
-        .await
-        .expect_err("expected FLOOD_PREMIUM_WAIT_12");
-    assert_eq!(
-        err2,
-        ProtocolError::FloodWait {
-            seconds: 12,
-            premium: true
-        }
-    );
-
-    backend.shutdown().await;
-}
-
-#[tokio::test]
 async fn poc_10_invoke_with_takeout_wraps_history_and_get_file() {
     let cluster = MockTelegramCluster::start().await;
     let payload = MockTelegramCluster::deterministic_bytes(65_536, 0xaa);
