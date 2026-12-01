@@ -603,6 +603,36 @@ mod tests {
         MediaLanePool::new(cfg, session, main_handle, None, Arc::new(DcLocks::new()))
     }
 
+    #[tokio::test]
+    async fn acquire_lane_expands_while_busy_then_reuses_the_least_loaded_lane() {
+        let pool = test_pool(1, 2, 2);
+
+        let (_, first) = pool.acquire_lane(1).await.expect("first");
+        let (_, second) = pool.acquire_lane(1).await.expect("second");
+        assert_eq!((first.lane_index, second.lane_index), (0, 1));
+
+        // At the cap every lane is busy: the first least-loaded lane is shared.
+        let (_, third) = pool.acquire_lane(1).await.expect("third");
+        assert_eq!(third.lane_index, 0);
+        assert_eq!(third.in_flight(), 2);
+
+        // An idle lane is reused before anything else.
+        drop(second);
+        let (_, fourth) = pool.acquire_lane(1).await.expect("fourth");
+        assert_eq!(fourth.lane_index, 1);
+        assert_eq!(fourth.in_flight(), 1);
+
+        drop((first, third, fourth));
+        let (_, idle) = pool.acquire_lane(1).await.expect("idle");
+        assert_eq!(idle.lane_index, 0);
+        let metrics = pool.metrics().await;
+        assert_eq!(metrics.total_lanes, 2);
+        assert_eq!(metrics.total_in_flight, 1);
+
+        drop(idle);
+        pool.shutdown().await;
+    }
+
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn concurrent_acquire_lane_on_idle_pool_assigns_distinct_lanes() {
         for _ in 0..10 {
