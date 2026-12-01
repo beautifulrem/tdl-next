@@ -663,3 +663,81 @@ async fn forward_and_upload_retry_on_flood_wait_and_bound_persistent_flood() {
     engine.shutdown().await.expect("shutdown");
     backend.shutdown().await;
 }
+
+#[tokio::test]
+async fn up_remove_keeps_a_shared_thumb_until_a_batch_of_this_run_sends_it() {
+    let cluster = MockTelegramCluster::start().await;
+    cluster
+        .seed_channel(MockChannelSpec {
+            id: 7601,
+            access_hash: 760_111,
+            title: "Up Skip".into(),
+            username: Some("upskip7601".into()),
+            broadcast: false,
+            megagroup: true,
+            forum: false,
+            noforwards: false,
+            photo_id: None,
+        })
+        .await;
+    let (tmp, engine, backend) = setup_engine(&cluster, AppConfig::default()).await;
+    let upload = |dir: std::path::PathBuf, remove: bool| {
+        engine.submit_upload(
+            UploadOptions {
+                paths: vec![dir],
+                chat: Some("upskip7601".to_string()),
+                remove,
+                ..Default::default()
+            },
+            engine.cancel_token(),
+        )
+    };
+
+    // Every batch was sent by an earlier run: the shared thumb outlives them all.
+    let all_sent = tmp.path().join("all_sent");
+    std::fs::create_dir_all(&all_sent).expect("mkdir");
+    let (c_bin, c_mp4, c_thumb) = (
+        all_sent.join("c.bin"),
+        all_sent.join("c.mp4"),
+        all_sent.join("c.thumb"),
+    );
+    std::fs::write(&c_bin, b"binary payload").expect("write bin");
+    std::fs::write(&c_mp4, synthetic_mp4_bytes(640, 360, 1000, 2000)).expect("write mp4");
+    std::fs::write(&c_thumb, minimal_jpeg_bytes()).expect("write thumb");
+    let first = upload(all_sent.clone(), false).await.expect("first run");
+    assert_eq!(first.uploaded.len(), 2);
+    let skipped = upload(all_sent, true).await.expect("skipping run");
+    assert_eq!(skipped.skipped_idempotent, 2);
+    assert!(skipped.uploaded.is_empty());
+    assert!(skipped.removed_files.is_empty());
+    assert!(c_bin.exists() && c_mp4.exists());
+    assert!(c_thumb.exists(), "no batch of this run sent the thumb");
+
+    // The batch sent now comes first and the skipped one last: the skip releases the thumb.
+    let one_sent = tmp.path().join("one_sent");
+    std::fs::create_dir_all(&one_sent).expect("mkdir");
+    let (d_bin, d_mp4, d_thumb) = (
+        one_sent.join("d.bin"),
+        one_sent.join("d.mp4"),
+        one_sent.join("d.thumb"),
+    );
+    std::fs::write(&d_mp4, synthetic_mp4_bytes(640, 360, 1000, 2000)).expect("write mp4");
+    std::fs::write(&d_thumb, minimal_jpeg_bytes()).expect("write thumb");
+    let first = upload(one_sent.clone(), false).await.expect("first run");
+    assert_eq!(first.uploaded.len(), 1);
+    std::fs::write(&d_bin, b"binary payload").expect("write bin");
+    let mixed = upload(one_sent, true).await.expect("mixed run");
+    assert_eq!(mixed.skipped_idempotent, 1);
+    assert_eq!(mixed.uploaded.len(), 1);
+    assert_eq!(mixed.uploaded[0].source_path, d_bin);
+    assert!(!d_bin.exists(), "the sent source is removed");
+    assert!(d_mp4.exists(), "a skipped source is kept");
+    assert!(
+        !d_thumb.exists(),
+        "the last batch using the thumb released it"
+    );
+    assert_eq!(mixed.removed_files, vec![d_bin, d_thumb]);
+
+    engine.shutdown().await.expect("shutdown");
+    backend.shutdown().await;
+}
