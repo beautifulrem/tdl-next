@@ -1,5 +1,6 @@
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::time::Duration;
 
 use async_trait::async_trait;
@@ -13,7 +14,7 @@ use tdl_engine::{
 };
 use tdl_protocol::{
     BackendConfig, DownloadChunk, FileLocation, GrammersBackend, LaneLease, MediaPool,
-    MtprotoBackend, ProtocolError, TakeoutSessionId,
+    MediaSummary, MtprotoBackend, ProtocolError, TakeoutSessionId,
 };
 use tdl_storage::{SecretBackendMode, SecretStore, StorageHandle, StorageOptions};
 use tdl_testkit::{InMemBackend, InMemHooks, MockTelegramCluster};
@@ -655,4 +656,140 @@ async fn concurrent_active_destination_guard_and_case_folded_batch_collision() {
         eng_ci.shutdown().await.expect("shutdown");
         back_ci.shutdown().await;
     }
+}
+
+/// Expires the file reference of the first chunk request, then makes the next `floods`
+/// reference refreshes fail with `FLOOD_WAIT_0`.
+struct RefreshFloodHook {
+    payload: Vec<u8>,
+    expired_once: AtomicBool,
+    floods: AtomicU32,
+    refreshes: AtomicU32,
+}
+
+#[async_trait]
+impl InMemHooks for RefreshFloodHook {
+    async fn on_get_file_chunk(
+        &self,
+        _lease: &LaneLease,
+        _location: &FileLocation,
+        offset: u64,
+        limit: i32,
+        _precise: bool,
+        _cdn_supported: bool,
+        _takeout_id: Option<TakeoutSessionId>,
+    ) -> Option<Result<DownloadChunk, ProtocolError>> {
+        if !self.expired_once.swap(true, Ordering::AcqRel) {
+            return Some(Err(ProtocolError::FileReferenceExpired));
+        }
+        let start = (offset as usize).min(self.payload.len());
+        let end = (start + limit as usize).min(self.payload.len());
+        Some(Ok(DownloadChunk {
+            offset,
+            bytes: self.payload[start..end].to_vec(),
+            file_type: "application/octet-stream".into(),
+            mtime: 0,
+        }))
+    }
+
+    async fn on_refresh_file_reference(
+        &self,
+        origin: &OriginRef,
+    ) -> Option<Result<Vec<MediaSummary>, ProtocolError>> {
+        self.refreshes.fetch_add(1, Ordering::AcqRel);
+        if self
+            .floods
+            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |n| n.checked_sub(1))
+            .is_ok()
+        {
+            return Some(Err(ProtocolError::FloodWait {
+                seconds: 0,
+                premium: false,
+            }));
+        }
+        let media = dummy_media(Some(self.payload.len() as u64), "serve.bin");
+        Some(Ok(vec![MediaSummary {
+            file_name: media.file_name,
+            mime_type: media.mime_type,
+            size: media.size,
+            location: media.location,
+            origin: origin.clone(),
+            video_meta: None,
+            audio_meta: None,
+        }]))
+    }
+}
+
+/// Reads all of `payload` through a serve reader whose first file-reference refreshes hit
+/// `floods` flood waits, returning the result and the number of refresh calls.
+async fn serve_read_through_refresh_floods(
+    payload: &[u8],
+    floods: u32,
+) -> (Result<bytes::Bytes, EngineError>, u32) {
+    let hook = Arc::new(RefreshFloodHook {
+        payload: payload.to_vec(),
+        expired_once: AtomicBool::new(false),
+        floods: AtomicU32::new(floods),
+        refreshes: AtomicU32::new(0),
+    });
+    let tmp = tempdir().expect("tempdir");
+    let data_dir = tmp.path().join("state");
+    let app = AppConfig {
+        data_dir: data_dir.clone(),
+        ..AppConfig::default()
+    };
+    let storage = StorageHandle::open(StorageOptions::in_data_dir(&data_dir))
+        .await
+        .expect("open storage");
+    let secrets =
+        SecretStore::open(&data_dir, SecretBackendMode::EncryptedFileOnly).expect("open secrets");
+    let backend = Arc::new(InMemBackend::with_hooks(1, Arc::clone(&hook)));
+    let engine = EngineHandle::open(
+        EngineConfig::from_app_config(app).expect("engine cfg"),
+        storage,
+        secrets,
+        Arc::clone(&backend) as Arc<dyn MtprotoBackend>,
+        backend as Arc<dyn MediaPool>,
+    )
+    .await
+    .expect("open engine");
+
+    let entry = ServeMediaEntry {
+        dialog_id: 2001,
+        message_id: 1,
+        file_name: "serve.bin".into(),
+        mime_type: "application/octet-stream".into(),
+        total_size: payload.len() as u64,
+        mtime: None,
+        media: dummy_media(Some(payload.len() as u64), "serve.bin"),
+    };
+    let reader = engine.open_serve_reader_with_options(entry, None);
+    let res = reader
+        .read_range(0, payload.len(), &engine.cancel_token())
+        .await;
+    engine.shutdown().await.expect("shutdown");
+    (res, hook.refreshes.load(Ordering::Acquire))
+}
+
+#[tokio::test]
+async fn serve_reader_waits_out_refresh_flood_waits_within_its_budget() {
+    let payload = MockTelegramCluster::deterministic_bytes(8_192, 0x6B);
+    // Each flood wait lasts at least a second, so both readers run at once.
+    let ((waited, waited_refreshes), (capped, capped_refreshes)) = tokio::join!(
+        serve_read_through_refresh_floods(&payload, 1),
+        serve_read_through_refresh_floods(&payload, 6),
+    );
+    assert_eq!(waited.expect("read after a refresh flood wait"), payload);
+    assert_eq!(waited_refreshes, 2);
+    assert!(
+        matches!(
+            capped,
+            Err(EngineError::RateLimited {
+                seconds: 0,
+                premium: false
+            })
+        ),
+        "got {capped:?}"
+    );
+    assert_eq!(capped_refreshes, 6);
 }
