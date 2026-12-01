@@ -1,17 +1,9 @@
 from __future__ import annotations
 
-import fcntl
-import os
-import pty
 import re
-import select
-import struct
-import subprocess
-import termios
 import time
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
-from pathlib import Path
 from typing import TYPE_CHECKING
 
 from harness.mock_dc_client import (
@@ -19,7 +11,7 @@ from harness.mock_dc_client import (
     MockMessage,
     MultiDcMockCluster,
 )
-from harness.pty_driver import PtySession, VirtualScreen
+from harness.pty_driver import PtySession
 from helpers_cluster import seed_file
 
 if TYPE_CHECKING:
@@ -240,126 +232,3 @@ def wait_for_cluster_rpc(
         else:
             time.sleep(0.03)
     return False
-
-
-def run_split_stdout_stderr_pty(
-    tdl_bin: Path,
-    sandbox: Sandbox,
-    args: Sequence[str],
-    env: Mapping[str, str],
-    *,
-    timeout: float = 25.0,
-) -> tuple[int, str, bytes, VirtualScreen, bool]:
-    """Run `tdl_bin` with piped stdout and a 100x24 PTY attached to stderr."""
-    master_fd, slave_fd = pty.openpty()
-    winsize = struct.pack("HHHH", 24, 100, 0, 0)
-    fcntl.ioctl(slave_fd, termios.TIOCSWINSZ, winsize)
-    fcntl.ioctl(master_fd, termios.TIOCSWINSZ, winsize)
-    flags = fcntl.fcntl(master_fd, fcntl.F_GETFL)
-    fcntl.fcntl(master_fd, fcntl.F_SETFL, flags | os.O_NONBLOCK)
-
-    screen = VirtualScreen(cols=100, rows=24)
-    stderr_raw = bytearray()
-    stdout_chunks: list[bytes] = []
-    proc: subprocess.Popen[bytes] | None = None
-    termios_restored = False
-
-    try:
-        proc = subprocess.Popen(
-            [str(tdl_bin), *args],
-            stdin=subprocess.DEVNULL,
-            stdout=subprocess.PIPE,
-            stderr=slave_fd,
-            cwd=str(sandbox.workdir),
-            env=dict(env),
-            close_fds=True,
-        )
-        os.close(slave_fd)
-        slave_fd = -1
-        assert proc.stdout is not None
-        stdout_fd = proc.stdout.fileno()
-        sflags = fcntl.fcntl(stdout_fd, fcntl.F_GETFL)
-        fcntl.fcntl(stdout_fd, fcntl.F_SETFL, sflags | os.O_NONBLOCK)
-
-        deadline = time.monotonic() + timeout
-        stdout_open = True
-        pty_open = True
-        while proc.poll() is None or stdout_open:
-            if time.monotonic() >= deadline:
-                proc.kill()
-                raise TimeoutError("Timed out waiting for split stdout/stderr-PTY download")
-            watch: list[int] = []
-            if pty_open:
-                watch.append(master_fd)
-            if stdout_open:
-                watch.append(stdout_fd)
-            if not watch:
-                break
-            rlist, _, _ = select.select(watch, [], [], 0.05)
-            if pty_open and master_fd in rlist:
-                try:
-                    chunk = os.read(master_fd, 65536)
-                    if chunk:
-                        stderr_raw.extend(chunk)
-                        screen.feed(chunk)
-                        for reply in screen.pop_replies():
-                            try:
-                                os.write(master_fd, reply)
-                            except OSError:
-                                break
-                    else:
-                        pty_open = False
-                except BlockingIOError:
-                    pass
-                except OSError:
-                    pty_open = False
-            if stdout_open and stdout_fd in rlist:
-                try:
-                    chunk = os.read(stdout_fd, 65536)
-                    if chunk:
-                        stdout_chunks.append(chunk)
-                    else:
-                        stdout_open = False
-                except BlockingIOError:
-                    pass
-                except OSError:
-                    stdout_open = False
-
-        while True:
-            try:
-                rem = os.read(master_fd, 65536)
-            except (BlockingIOError, OSError):
-                break
-            if not rem:
-                break
-            stderr_raw.extend(rem)
-            screen.feed(rem)
-
-        while stdout_open:
-            try:
-                rem_out = os.read(stdout_fd, 65536)
-            except (BlockingIOError, OSError):
-                break
-            if not rem_out:
-                stdout_open = False
-                break
-            stdout_chunks.append(rem_out)
-
-        rc = proc.wait(timeout=5.0)
-        iflag, oflag, _cflag, lflag = termios.tcgetattr(master_fd)[:4]
-        required_lflag = termios.ICANON | termios.ECHO | termios.ISIG
-        termios_restored = (
-            (lflag & required_lflag) == required_lflag
-            and (oflag & termios.OPOST) == termios.OPOST
-            and (iflag & termios.ICRNL) == termios.ICRNL
-        )
-    finally:
-        if slave_fd >= 0:
-            os.close(slave_fd)
-        os.close(master_fd)
-        if proc is not None and proc.stdout is not None:
-            proc.stdout.close()
-
-    stdout_text = b"".join(stdout_chunks).decode("utf-8", errors="replace")
-    return rc, stdout_text, bytes(stderr_raw), screen, termios_restored
-

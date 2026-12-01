@@ -9,12 +9,12 @@ from typing import TYPE_CHECKING
 import pytest
 
 from harness.mock_dc_client import MockSocks5Server, MultiDcMockCluster
+from harness.pty_driver import PtySession
 from helpers_cluster import bootstrap_authenticated_cluster, sha256_file
 from helpers_pty import (
     has_ansi_csi,
     has_sgr_color,
     make_clean_pty_env,
-    run_split_stdout_stderr_pty,
     seed_download_files,
     strip_ansi,
 )
@@ -54,14 +54,13 @@ def test_t3_split_stdout_jsonl_stderr_pty_inline_progress_and_no_color(
             ),
         ):
             cluster.faults.inject_stall("upload.getFile", stall_seconds=0.06, times=2)
-            rc, stdout_text, stderr_raw, screen, termios_ok = (
-                run_split_stdout_stderr_pty(
-                    tdl_bin,
-                    sandbox,
-                    ["dl", "-u", seeded.url, "-d", str(out_dir), "--jsonl"],
-                    extra_env,
-                )
-            )
+            argv = [str(tdl_bin), "dl", "-u", seeded.url, "-d", str(out_dir), "--jsonl"]
+            with PtySession(
+                argv, env=extra_env, cwd=sandbox.workdir, cols=100, rows=24, split_stdout=True
+            ) as pty_sess:
+                rc = pty_sess.wait(timeout=25.0)
+                termios_ok = pty_sess.slave_termios_is_canonical_echo()
+            stdout_text, stderr_raw, screen = pty_sess.stdout, pty_sess.raw_output, pty_sess.screen
             assert rc == 0
             assert termios_ok is True
             assert screen.showed_cursor_cleanly is True

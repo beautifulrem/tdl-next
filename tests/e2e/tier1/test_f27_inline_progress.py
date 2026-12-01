@@ -13,7 +13,6 @@ from helpers_cluster import bootstrap_authenticated_cluster
 from helpers_pty import (
     has_ansi_csi,
     make_clean_pty_env,
-    run_split_stdout_stderr_pty,
     seed_download_files,
     strip_ansi,
 )
@@ -72,16 +71,15 @@ def test_f27_t1_stdout_json_clean_while_stderr_pty_shows_progress(
         cluster.faults.inject_stall("upload.getFile", stall_seconds=0.06, times=2)
 
         env = make_clean_pty_env(sandbox, cluster.dc_map_env())
-        rc, stdout_raw, stderr_raw, _screen, _termios_ok = run_split_stdout_stderr_pty(
-            tdl_bin,
-            sandbox,
-            ["dl", "-u", seeded.url, "-d", str(out_dir), "--template", "{{ .FileName }}", "--json"],
-            env,
-            timeout=20.0,
-        )
+        argv = [str(tdl_bin), "dl", "-u", seeded.url, "-d", str(out_dir)]
+        argv += ["--template", "{{ .FileName }}", "--json"]
+        with PtySession(
+            argv, env=env, cwd=sandbox.workdir, cols=100, rows=24, split_stdout=True
+        ) as pty_sess:
+            rc = pty_sess.wait(timeout=20.0)
 
         assert rc == 0
-        stdout_text = stdout_raw.strip()
+        stdout_text = pty_sess.stdout.strip()
         assert stdout_text != ""
         assert not has_ansi_csi(stdout_text)
         try:
@@ -89,7 +87,7 @@ def test_f27_t1_stdout_json_clean_while_stderr_pty_shows_progress(
         except json.JSONDecodeError:
             parsed = [json.loads(line) for line in stdout_text.splitlines() if line.strip()]
         assert parsed is not None
-        assert len(stderr_raw) > 0
+        assert len(pty_sess.raw_output) > 0
 
     dest = out_dir / seeded.file_name
     assert dest.is_file()

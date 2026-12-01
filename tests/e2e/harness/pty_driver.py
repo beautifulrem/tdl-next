@@ -429,7 +429,12 @@ class VirtualScreen:
 
 
 class PtySession:
-    """Real POSIX PTY session spawner with resize, ANSI screen buffer, and termios checks."""
+    """Real POSIX PTY session spawner with resize, ANSI screen buffer, and termios checks.
+
+    With ``split_stdout`` only stderr is the terminal: stdin is ``/dev/null`` and
+    stdout is a pipe collected separately in ``stdout``, as when a script pipes
+    the JSON output of a command run from an interactive shell.
+    """
 
     def __init__(
         self,
@@ -439,6 +444,7 @@ class PtySession:
         cwd: Path | None = None,
         cols: int = 80,
         rows: int = 24,
+        split_stdout: bool = False,
     ) -> None:
         self.argv = [str(a) for a in argv]
         self.env = dict(env) if env is not None else os.environ.copy()
@@ -447,6 +453,8 @@ class PtySession:
         self.rows = rows
         self._screen = VirtualScreen(cols=cols, rows=rows)
         self._raw_chunks: list[bytes] = []
+        self._split_stdout = split_stdout
+        self._stdout_chunks: list[bytes] = []
         self._master_fd: int | None = None
         self._proc: subprocess.Popen[bytes] | None = None
         self._saved_termios: list[Any] | None = None
@@ -471,16 +479,26 @@ class PtySession:
             os.setsid()
             fcntl.ioctl(0, termios.TIOCSCTTY, 0)
 
+        stdio: dict[str, Any]
+        if self._split_stdout:
+            # A new session without a controlling terminal still lets signal() and
+            # close() reach the child through killpg.
+            stdio = {
+                "stdin": subprocess.DEVNULL,
+                "stdout": subprocess.PIPE,
+                "stderr": slave_fd,
+                "start_new_session": True,
+            }
+        else:
+            stdio = {
+                "stdin": slave_fd,
+                "stdout": slave_fd,
+                "stderr": slave_fd,
+                "preexec_fn": _setup_ctty,  # noqa: PLW1509  # TIOCSCTTY on slave_fd requires preexec_fn after setsid
+            }
         try:
             proc = subprocess.Popen(
-                self.argv,
-                stdin=slave_fd,
-                stdout=slave_fd,
-                stderr=slave_fd,
-                cwd=self.cwd,
-                env=self.env,
-                preexec_fn=_setup_ctty,  # noqa: PLW1509  # TIOCSCTTY on slave_fd requires preexec_fn after setsid
-                close_fds=True,
+                self.argv, cwd=self.cwd, env=self.env, close_fds=True, **stdio
             )
         except Exception:
             os.close(slave_fd)
@@ -488,6 +506,9 @@ class PtySession:
             raise
 
         os.close(slave_fd)
+        if proc.stdout is not None:
+            out_fd = proc.stdout.fileno()
+            fcntl.fcntl(out_fd, fcntl.F_SETFL, fcntl.fcntl(out_fd, fcntl.F_GETFL) | os.O_NONBLOCK)
         # Set master_fd non-blocking for responsive select/read
         flags = fcntl.fcntl(master_fd, fcntl.F_GETFL)
         fcntl.fcntl(master_fd, fcntl.F_SETFL, flags | os.O_NONBLOCK)
@@ -502,7 +523,26 @@ class PtySession:
     def raw_output(self) -> bytes:
         return b"".join(self._raw_chunks)
 
+    @property
+    def stdout(self) -> str:
+        """Piped stdout of a ``split_stdout`` session read so far."""
+        return b"".join(self._stdout_chunks).decode("utf-8", errors="replace")
+
+    def _read_stdout(self) -> None:
+        pipe = self._proc.stdout if self._proc is not None else None
+        if pipe is None or pipe.closed:
+            return
+        while True:
+            try:
+                chunk = os.read(pipe.fileno(), 65536)
+            except (BlockingIOError, OSError):
+                return
+            if not chunk:
+                return
+            self._stdout_chunks.append(chunk)
+
     def _read_available(self) -> bytes:
+        self._read_stdout()
         if self._master_fd is None:
             return b""
         buf = bytearray()
@@ -689,6 +729,9 @@ class PtySession:
             except subprocess.TimeoutExpired:
                 pass
         self._capture_termios()
+        self._read_stdout()
+        if self._proc is not None and self._proc.stdout is not None:
+            self._proc.stdout.close()
         if self._master_fd is not None:
             try:
                 os.close(self._master_fd)

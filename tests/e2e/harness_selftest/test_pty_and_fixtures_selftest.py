@@ -80,6 +80,25 @@ def test_pty_resize_cjk_screen_and_termios_check(sandbox) -> None:
         assert rc == 1
         assert pty_bad.slave_termios_is_canonical_echo() is False
 
+    # split_stdout: only stderr is the terminal, and stdout larger than a pipe buffer
+    # is collected whole instead of blocking the child.
+    split_script = (
+        "import os, sys\n"
+        "sys.stderr.write(f'TTY={os.isatty(0)}:{os.isatty(1)}:{os.isatty(2)}\\r\\n')\n"
+        "sys.stderr.flush()\n"
+        "sys.stdout.write('x' * 200000 + '\\nEND\\n')\n"
+    )
+    with PtySession(
+        [sys.executable, "-c", split_script],
+        env=sandbox.env(),
+        cwd=sandbox.workdir,
+        split_stdout=True,
+    ) as pty_split:
+        assert pty_split.wait(timeout=10.0) == 0
+    assert "TTY=False:False:True" in pty_split.raw_output.decode()
+    assert b"END" not in pty_split.raw_output
+    assert pty_split.stdout == "x" * 200000 + "\nEND\n"
+
     # VT100 charset designation sequences (\x1b(B, \x1b)0, \x1b*A, \x1b+2) must not leak designator bytes
     vs = VirtualScreen(cols=40, rows=5)
     vs.feed(b"\x1b(BHello\x1b)0 \x1b*AWorld\x1b+2!")
