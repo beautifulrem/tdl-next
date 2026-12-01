@@ -2,9 +2,10 @@
 against a mock Telegram cluster, so they can be re-shot after UI changes.
 
     cargo build -p tdl-cli -p tdl-testkit --bin tdln --bin tdl-mock-dc
-    uv run --project tests/e2e python scripts/demo/record.py [cli|tui|all]
+    uv run --project tests/e2e --with pillow python scripts/demo/record.py [cli|tui|all]
 
-Needs tmux, ffmpeg, Pillow, JetBrains Mono and WenQuanYi Zen Hei.
+Pillow is not an E2E dependency, so `--with pillow` adds it for this run only.
+Also needs tmux, ffmpeg, JetBrains Mono and WenQuanYi Zen Hei.
 """
 
 from __future__ import annotations

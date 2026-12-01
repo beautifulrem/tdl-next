@@ -12,7 +12,7 @@ Thanks for contributing to **tdl-next** (`tdln`). This guide covers prerequisite
 
 - **Rust 1.96+** with `rustfmt` and `clippy`
 - **Python 3.13+** and [`uv`](https://github.com/astral-sh/uv) (for `tests/e2e` and benchmark scripts)
-- Optional CI linters: [`cargo-deny`](https://github.com/EmbarkStudios/cargo-deny), `shellcheck`, `ruff`, and `actionlint`
+- The policy and script linters CI runs, listed in [docs/testing.md](docs/testing.md#prerequisites)
 
 Build and smoke-test the CLI:
 
@@ -56,30 +56,9 @@ See [docs/architecture.md](docs/architecture.md) for crate boundaries and data f
 
 ## Local verification
 
-Run these checks before opening a pull request:
+Before opening a pull request, run the checks CI runs. [docs/testing.md](docs/testing.md#full-local-check-suite) lists them job by job, from formatting and Clippy to the offline E2E suite (which never contacts live Telegram), and explains how to select single crates, tiers, or tests.
 
-```sh
-# Format and Clippy across workspace, CLI feature matrix, and benchmark workspace
-cargo fmt --all -- --check
-cargo fmt --manifest-path benches/rust_baseline/Cargo.toml -- --check
-cargo clippy --workspace --all-targets --locked -- -D warnings
-cargo clippy -p tdl-cli --no-default-features --all-targets --locked -- -D warnings
-cargo clippy -p tdl-cli --no-default-features --features tui --all-targets --locked -- -D warnings
-cargo clippy -p tdl-cli --no-default-features --features serve --all-targets --locked -- -D warnings
-cargo clippy --manifest-path benches/rust_baseline/Cargo.toml --locked --target-dir target --all-targets -- -D warnings
-
-# Unit/integration tests and license/advisory policy
-cargo test --workspace --locked
-cargo test -p tdl-cli --no-default-features --locked
-cargo deny check
-
-# Offline E2E suite (never contacts live Telegram)
-cargo build --locked --bin tdln --bin tdl-mock-dc
-./tests/e2e/run_e2e.sh -m selftest -v
-./tests/e2e/run_e2e.sh -m "not live_telegram and not selftest" -v
-```
-
-If you touch transfer, storage, or TUI rendering paths, also run `cargo run --release --manifest-path benches/rust_baseline/Cargo.toml --target-dir target -- --sanity`. See [docs/testing.md](docs/testing.md) for selective test filtering.
+If you touch transfer, storage, or TUI rendering paths, also run `cargo run --release --manifest-path benches/rust_baseline/Cargo.toml --target-dir target -- --sanity`.
 
 ## Pull request guidelines
 

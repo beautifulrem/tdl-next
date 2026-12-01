@@ -6,12 +6,14 @@ How **tdl-next** (`tdln`) is tested across unit, integration, offline E2E, and o
 
 - **Rust 1.96+** with `rustfmt` and `clippy`
 - **Python 3.13+** and [`uv`](https://github.com/astral-sh/uv) (`tests/e2e/run_e2e.sh` provisions from locked `tests/e2e/uv.lock`, or uses `TDLN_E2E_PYTHON` when set)
-- Optional policy & script linters: [`cargo-deny`](https://github.com/EmbarkStudios/cargo-deny), `shellcheck`, `ruff`, and `actionlint`
+- For the policy and script checks: [`cargo-deny`](https://github.com/EmbarkStudios/cargo-deny), `shellcheck`, PowerShell (`pwsh`), and [`actionlint`](https://github.com/rhysd/actionlint)
 
 ## Full local check suite
 
+These are the commands `ci.yml` runs, grouped by job:
+
 ```sh
-# Formatting & Clippy (workspace, CLI feature permutations, benchmark workspace)
+# lint-and-policy: formatting, Clippy (workspace, CLI feature subsets, benchmark workspace), rustdoc
 cargo fmt --all -- --check
 cargo fmt --manifest-path benches/rust_baseline/Cargo.toml -- --check
 cargo clippy --workspace --all-targets --locked -- -D warnings
@@ -19,20 +21,36 @@ cargo clippy -p tdl-cli --no-default-features --all-targets --locked -- -D warni
 cargo clippy -p tdl-cli --no-default-features --features tui --all-targets --locked -- -D warnings
 cargo clippy -p tdl-cli --no-default-features --features serve --all-targets --locked -- -D warnings
 cargo clippy --manifest-path benches/rust_baseline/Cargo.toml --locked --target-dir target --all-targets -- -D warnings
+RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps --locked
 
-# Rust unit/integration tests & supply-chain policy (licenses, bans, RustSec advisories)
+# lint-and-policy: supply-chain policy (licenses, bans, RustSec advisories)
+cargo deny check
+
+# lint-and-policy: install scripts, npm stager, and workflows
+bash -n scripts/install.sh scripts/npm-bootstrap.sh tests/e2e/run_e2e.sh benches/rust_baseline/run_benchmarks.sh
+sh -n scripts/install.sh
+shellcheck scripts/install.sh scripts/npm-bootstrap.sh tests/e2e/run_e2e.sh benches/rust_baseline/run_benchmarks.sh
+pwsh -NoProfile -Command '$e = $null; [System.Management.Automation.Language.Parser]::ParseFile("scripts/install.ps1", [ref]$null, [ref]$e) > $null; if ($e.Count -gt 0) { $e; exit 1 }'
+python3 scripts/stage-npm.py --self-test
+actionlint -color .github/workflows/ci.yml .github/workflows/release.yml .github/workflows/npm-publish.yml
+
+# rust-test: workspace tests (Linux, macOS, Windows), then the tdl-cli feature subsets (Linux only)
 cargo test --workspace --locked
 cargo test -p tdl-cli --no-default-features --locked
 cargo test -p tdl-cli --no-default-features --features tui --locked
 cargo test -p tdl-cli --no-default-features --features serve --locked
-cargo deny check
 
-# Offline E2E harness selftests & Tiers 1-4
+# cross-check: needs the target installed (`rustup target add <target>`) and, for
+# aarch64-unknown-linux-gnu, CC_aarch64_unknown_linux_gnu and
+# CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER set to aarch64-linux-gnu-gcc
+cargo check --workspace --all-targets --locked --target x86_64-apple-darwin
+cargo check --workspace --all-targets --locked --target aarch64-unknown-linux-gnu
+
+# e2e-offline: harness selftests, then Tiers 1-4
 cargo build --locked --bin tdln --bin tdl-mock-dc
-TDLN_BIN="$PWD/target/debug/tdln" TDLN_MOCK_DC_BIN="$PWD/target/debug/tdl-mock-dc" \
-  ./tests/e2e/run_e2e.sh -m selftest -v
-TDLN_BIN="$PWD/target/debug/tdln" TDLN_MOCK_DC_BIN="$PWD/target/debug/tdl-mock-dc" \
-  ./tests/e2e/run_e2e.sh -m "not live_telegram and not selftest" -v
+export TDLN_BIN="$PWD/target/debug/tdln" TDLN_MOCK_DC_BIN="$PWD/target/debug/tdl-mock-dc"
+./tests/e2e/run_e2e.sh -m selftest -v
+./tests/e2e/run_e2e.sh -m "not live_telegram and not selftest" -v
 ```
 
 Target a single crate with `cargo test -p <crate> --locked` (for example `cargo test -p tdl-engine --locked`).
@@ -55,6 +73,8 @@ Target a single crate with `cargo test -p <crate> --locked` (for example `cargo 
 ## Offline end-to-end suite (`tests/e2e`)
 
 `tests/e2e` tests the compiled `tdln` binary as an opaque process inside isolated temporary sandboxes, driving `tdl-mock-dc` over loopback TCP and PTYs while pooling mock clusters across tests via `POST /v1/reset`.
+
+`TDLN_BIN` and `TDLN_MOCK_DC_BIN` name the binaries under test; when unset, the harness uses `target/debug`, then `target/release`. Each sandbox gets its own `HOME` and XDG directories and runs `tdln` with `TDLN_DISABLE_KEYRING=1` and `TDLN_NO_SYSTEM_PROXY=1`, with the host's `TDLN_*`, proxy, color and terminal-size variables removed, so a run never touches the OS keychain and does not depend on the host's settings.
 
 ```sh
 ./tests/e2e/run_e2e.sh -m tier1 -v
@@ -94,7 +114,7 @@ Full live environment variable reference: [`tests/e2e/live/README.md`](../tests/
 
 | Job | Runner(s) | Checks |
 |---|---|---|
-| `lint-and-policy` | `ubuntu-24.04` | `cargo fmt --check`, `cargo clippy --locked -D warnings` (workspace, CLI feature subsets, `benches/rust_baseline`), `cargo-deny`, `shellcheck`, PowerShell AST parse, `stage-npm.py --self-test`, `actionlint`. |
+| `lint-and-policy` | `ubuntu-24.04` | `cargo fmt --check`, `cargo clippy --locked -D warnings` (workspace, CLI feature subsets, `benches/rust_baseline`), `cargo doc` with `-D warnings`, `cargo-deny`, `bash -n`/`sh -n`, `shellcheck`, PowerShell AST parse, `stage-npm.py --self-test`, `actionlint`. |
 | `rust-test` | `ubuntu-24.04`, `macos-latest`, `windows-latest` | `cargo test --workspace --locked`, plus `tdl-cli` feature-subset tests on Linux. |
 | `cross-check` | `macos-latest`, `ubuntu-24.04` | `cargo check --workspace --all-targets --locked` for cross targets `x86_64-apple-darwin` and `aarch64-unknown-linux-gnu`. |
 | `e2e-offline` | `ubuntu-24.04` | Parallel build of `tdln` + `tdl-mock-dc`, followed by locked `uv` pytest runs of `selftest` and offline Tiers 1–4. |
