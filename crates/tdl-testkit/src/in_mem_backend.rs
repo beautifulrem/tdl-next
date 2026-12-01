@@ -11,7 +11,7 @@ use tdl_protocol::{
     MtprotoBackend, OriginRef, ParsedLink, ParticipantFilter, PasswordChallenge, PeerIdKind,
     PeerRefData, ProtocolError, ProxyConfig, QrLoginStep, SendExistingMediaRequest,
     SendMediaRequest, SendTextRequest, SessionSnapshot, SnapshotUpdatesState, TakeoutConfig,
-    TakeoutSessionId, UserSummary, async_trait,
+    TakeoutSessionId, UserSummary, async_trait, validate_download_chunk,
 };
 
 /// Deterministic payload byte matching `((offset * 31 + 7) & 0xff)`.
@@ -759,6 +759,8 @@ impl<H: InMemHooks> MediaPool for InMemBackend<H> {
         cdn_supported: bool,
         takeout_id: Option<TakeoutSessionId>,
     ) -> Result<DownloadChunk, ProtocolError> {
+        // Same gate as `GrammersBackend::get_file_chunk`, so a planner bug fails here too.
+        validate_download_chunk(offset, limit, precise)?;
         if let Some(res) = self
             .hooks
             .on_get_file_chunk(
@@ -883,5 +885,45 @@ impl<H: InMemHooks> MediaPool for InMemBackend<H> {
             lanes_per_dc: HashMap::from([(self.home_dc, self.default_lanes)]),
             media_only_dcs: self.media_only_dcs.clone(),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn get_file_chunk_rejects_chunk_specs_the_real_backend_rejects() {
+        let backend = InMemBackend::new(4 * 1024 * 1024);
+        let lease = backend.acquire_lane(2).await.expect("lane");
+        let loc = FileLocation::Document {
+            id: 1,
+            access_hash: 0,
+            file_reference: Vec::new(),
+            dc_id: 2,
+            thumb_size: None,
+        };
+        for (offset, limit, precise) in [
+            (0, 1_048_576, false),
+            (0, 0, false),
+            (100, 4096, false),
+            (1_044_480, 8192, false),
+            (1_047_552, 2048, true),
+        ] {
+            let res = backend
+                .get_file_chunk(&lease, &loc, offset, limit, precise, false, None)
+                .await;
+            assert!(
+                matches!(res, Err(ProtocolError::InvalidChunkSpec(_))),
+                "({offset}, {limit}, precise={precise}) must be rejected, got {:?}",
+                res.map(|chunk| chunk.bytes.len())
+            );
+        }
+
+        let chunk = backend
+            .get_file_chunk(&lease, &loc, 524_288, 524_288, false, false, None)
+            .await
+            .expect("a valid 512 KiB chunk is served");
+        assert_eq!(chunk.bytes.len(), 524_288);
     }
 }
