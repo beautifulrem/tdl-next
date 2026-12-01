@@ -1,5 +1,4 @@
 use std::path::{Path, PathBuf};
-use std::time::{Duration, UNIX_EPOCH};
 
 use tdl_core::{Namespace, SafePath, TransferId};
 use tdl_protocol::PeerRefData;
@@ -102,7 +101,6 @@ pub(super) fn maybe_rewrite_ext(
     final_safe: &SafePath,
     downloaded_path: &Path,
     overwrite: bool,
-    mtime_unix: Option<i32>,
 ) -> Result<PathBuf, EngineError> {
     let prefix = mime::sniff_file_prefix(downloaded_path)?;
     let hint_name = downloaded_path.file_name().and_then(|s| s.to_str());
@@ -163,13 +161,6 @@ pub(super) fn maybe_rewrite_ext(
 
     std::fs::rename(downloaded_path, target_p)
         .map_err(|e| EngineError::from_io_with_path(target_p.display().to_string(), e))?;
-
-    if let Some(ts) = mtime_unix
-        && ts >= 0
-        && let Ok(f) = std::fs::OpenOptions::new().write(true).open(target_p)
-    {
-        let _ = f.set_modified(UNIX_EPOCH + Duration::from_secs(ts as u64));
-    }
 
     Ok(target_p.to_path_buf())
 }

@@ -224,7 +224,6 @@ impl TransferKernel {
 
         if let Some(err) = first_err {
             workers.shutdown().await;
-            let _ = writer.flush().await;
             if let Ok(raw_writer) = Arc::try_unwrap(writer) {
                 raw_writer.close().await;
             }

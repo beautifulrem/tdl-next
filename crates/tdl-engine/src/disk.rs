@@ -1,5 +1,5 @@
 use std::fs::{File, OpenOptions};
-use std::io::{Read, Seek, SeekFrom, Write};
+use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, UNIX_EPOCH};
@@ -70,9 +70,6 @@ enum DiskCmd {
     SetTotalSize {
         total_size: u64,
         reply: oneshot::Sender<Result<Option<u32>, EngineError>>,
-    },
-    Flush {
-        reply: oneshot::Sender<Result<(), EngineError>>,
     },
     Finalize {
         overwrite: bool,
@@ -171,20 +168,13 @@ impl HeaderTracker {
 /// `fsync`, `mtime`, TOCTOU reverification, and atomic rename.
 #[derive(Debug)]
 pub struct BoundedDiskWriter {
-    paths: StagingPaths,
-    tx: Option<mpsc::Sender<DiskCmd>>,
+    tx: mpsc::Sender<DiskCmd>,
     bytes_sem: Arc<Semaphore>,
     max_buffered_bytes: usize,
-    join: Option<std::thread::JoinHandle<()>>,
+    join: std::thread::JoinHandle<()>,
 }
 
 impl BoundedDiskWriter {
-    fn sender(&self) -> Result<&mpsc::Sender<DiskCmd>, EngineError> {
-        self.tx
-            .as_ref()
-            .ok_or_else(|| EngineError::Io("disk writer channel closed".into()))
-    }
-
     /// Opens or creates a `.part` staging file on a dedicated blocking thread.
     pub async fn open(
         paths: StagingPaths,
@@ -197,22 +187,20 @@ impl BoundedDiskWriter {
         let (tx, rx) = mpsc::channel::<DiskCmd>(queue_cap);
         let (init_tx, init_rx) = oneshot::channel::<Result<(), EngineError>>();
         let preallocate = cfg.preallocate_part;
-        let paths_clone = paths.clone();
 
         let join = std::thread::Builder::new()
             .name("tdln-disk-writer".to_string())
             .spawn(move || {
-                disk_writer_actor(paths_clone, total_size, resume, preallocate, rx, init_tx);
+                disk_writer_actor(paths, total_size, resume, preallocate, rx, init_tx);
             })
             .map_err(|e| EngineError::Io(format!("failed to spawn disk writer thread: {e}")))?;
 
         match init_rx.await {
             Ok(Ok(())) => Ok(Self {
-                paths,
-                tx: Some(tx),
+                tx,
                 bytes_sem: Arc::new(Semaphore::new(max_buffered_bytes)),
                 max_buffered_bytes,
-                join: Some(join),
+                join,
             }),
             Ok(Err(err)) => {
                 let _ = join.join();
@@ -227,22 +215,12 @@ impl BoundedDiskWriter {
         }
     }
 
-    /// Returns the staging `.part` path.
-    pub fn part_path(&self) -> &SafePath {
-        &self.paths.part_path
-    }
-
-    /// Returns the final destination path.
-    pub fn final_path(&self) -> &SafePath {
-        &self.paths.final_path
-    }
-
     async fn request<T>(
         &self,
         make_cmd: impl FnOnce(oneshot::Sender<Result<T, EngineError>>) -> DiskCmd,
     ) -> Result<T, EngineError> {
         let (reply, rx) = oneshot::channel();
-        self.sender()?
+        self.tx
             .send(make_cmd(reply))
             .await
             .map_err(|_| EngineError::Io("disk writer channel closed".into()))?;
@@ -277,53 +255,37 @@ impl BoundedDiskWriter {
             .await
     }
 
-    /// Flushes OS buffers to disk.
-    pub async fn flush(&self) -> Result<(), EngineError> {
-        self.request(|reply| DiskCmd::Flush { reply }).await
-    }
-
-    /// Closes the `.part` file handle and joins the dedicated writer thread without renaming.
-    pub async fn close(mut self) {
-        drop(self.tx.take());
-        if let Some(handle) = self.join.take() {
-            let _ = tokio::task::spawn_blocking(move || handle.join()).await;
-        }
+    /// Closes the `.part` file handle without renaming it, once every queued write has been
+    /// applied and the dedicated writer thread has exited.
+    pub async fn close(self) {
+        let Self { tx, join, .. } = self;
+        drop(tx);
+        let _ = tokio::task::spawn_blocking(move || join.join()).await;
     }
 
     /// Finalizes the `.part` file (`fsync`, `mtime`, TOCTOU `reverify`, atomic `rename`).
     pub async fn finalize(
-        mut self,
+        self,
         overwrite: bool,
         mtime_unix: Option<i32>,
         fsync: bool,
     ) -> Result<PathBuf, EngineError> {
+        let Self { tx, join, .. } = self;
         let (reply, rx) = oneshot::channel();
-        self.sender()?
-            .send(DiskCmd::Finalize {
-                overwrite,
-                mtime_unix,
-                fsync,
-                reply,
-            })
-            .await
-            .map_err(|_| EngineError::Io("disk writer channel closed".into()))?;
-        drop(self.tx.take());
+        tx.send(DiskCmd::Finalize {
+            overwrite,
+            mtime_unix,
+            fsync,
+            reply,
+        })
+        .await
+        .map_err(|_| EngineError::Io("disk writer channel closed".into()))?;
+        drop(tx);
         let res = rx
             .await
             .map_err(|_| EngineError::Io("disk writer actor dropped finalize reply".into()))?;
-        if let Some(handle) = self.join.take() {
-            let _ = tokio::task::spawn_blocking(move || handle.join()).await;
-        }
+        let _ = tokio::task::spawn_blocking(move || join.join()).await;
         res
-    }
-}
-
-impl Drop for BoundedDiskWriter {
-    fn drop(&mut self) {
-        drop(self.tx.take());
-        if let Some(handle) = self.join.take() {
-            drop(handle);
-        }
     }
 }
 
@@ -365,6 +327,7 @@ fn disk_writer_actor(
                     }
                     #[cfg(not(unix))]
                     {
+                        use std::io::Write as _;
                         file.seek(SeekFrom::Start(offset))
                             .map_err(|e| EngineError::from_io_with_path(&part_display, e))?;
                         file.write_all(&data)
@@ -378,16 +341,8 @@ fn disk_writer_actor(
                 let res = (|| -> Result<Option<u32>, EngineError> {
                     file.set_len(total_size)
                         .map_err(|e| EngineError::from_io_with_path(&part_display, e))?;
-                    file.flush()
-                        .map_err(|e| EngineError::from_io_with_path(&part_display, e))?;
                     Ok(header.reconfigure_from_file(&mut file, total_size))
                 })();
-                let _ = reply.send(res);
-            }
-            DiskCmd::Flush { reply } => {
-                let res = file
-                    .flush()
-                    .map_err(|e| EngineError::from_io_with_path(&part_display, e));
                 let _ = reply.send(res);
             }
             DiskCmd::Finalize {
@@ -488,7 +443,7 @@ fn map_core_open_err(path: &str, err: tdl_core::CoreError) -> EngineError {
 }
 
 fn finalize_file(
-    mut file: File,
+    file: File,
     paths: &StagingPaths,
     overwrite: bool,
     mtime_unix: Option<i32>,
@@ -499,8 +454,6 @@ fn finalize_file(
     let part_str = part_p.display().to_string();
     let final_str = final_p.display().to_string();
 
-    file.flush()
-        .map_err(|e| EngineError::from_io_with_path(&part_str, e))?;
     if fsync {
         file.sync_all()
             .map_err(|e| EngineError::from_io_with_path(&part_str, e))?;

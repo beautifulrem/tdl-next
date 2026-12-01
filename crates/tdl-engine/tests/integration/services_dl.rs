@@ -126,6 +126,14 @@ async fn dl_grouped_12_items_deadlock_free_post_rewrite_skip_same_deleted_and_se
         Sha256::digest(std::fs::read(&rewritten_path).expect("test")).to_vec(),
         png_hash
     );
+    // The rename to the sniffed extension keeps the server-provided mtime.
+    let rewritten_mtime = std::fs::metadata(&rewritten_path)
+        .and_then(|meta| meta.modified())
+        .expect("rewritten mtime")
+        .duration_since(std::time::UNIX_EPOCH)
+        .expect("epoch")
+        .as_secs();
+    assert_eq!(rewritten_mtime, 1_700_000_000);
 
     let mut saw_deleted_notice = false;
     while let Ok(ev) = rx.try_recv() {

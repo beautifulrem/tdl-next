@@ -433,7 +433,6 @@ async fn execute_download_plan(
                                 &item.final_safe,
                                 &dl_res.destination,
                                 overwrite,
-                                dl_res.mtime,
                             ) {
                                 Ok(new_dest) => dl_res.destination = new_dest,
                                 Err(err) => {
