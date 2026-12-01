@@ -515,9 +515,27 @@ pub struct UpdateArgs {
     #[arg(short = 'v', long = "version", value_name = "TAG")]
     pub version: Option<String>,
 
-    /// Force reinstall even if current version matches latest
+    /// Force reinstall even if current version matches latest, or replace a binary a package
+    /// manager installed
     #[arg(short = 'f', long = "force")]
     pub force: bool,
+
+    /// Turn the new-release notice after commands and in the TUI on or off (saved in the data
+    /// directory)
+    #[arg(
+        long = "notify",
+        value_enum,
+        value_name = "on|off",
+        conflicts_with_all = ["yes", "dry_run", "version", "force"]
+    )]
+    pub notify: Option<NotifySwitch>,
+}
+
+/// `tdln update --notify` value.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub enum NotifySwitch {
+    On,
+    Off,
 }
 
 #[derive(Debug, Args)]

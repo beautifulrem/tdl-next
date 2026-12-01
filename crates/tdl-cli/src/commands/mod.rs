@@ -27,6 +27,7 @@ use crate::config::{
 use crate::connecting::ConnectIndicator;
 use crate::exit_code::{CliError, CliExit};
 use crate::logging::init_logging;
+use crate::notice::NoticeRun;
 use crate::output::{OutputConfig, write_stderr_line};
 use crate::progress::{InlineProgressTask, InlineRenderOptions};
 use crate::style::{Ink, Paint};
@@ -169,8 +170,13 @@ where
     shutdown_after_run(boot, &local_sig, res).await
 }
 
-/// Top-level async dispatcher for parsed `Cli` commands.
-pub async fn dispatch(cli: Cli, sig_num: Arc<AtomicI32>) -> Result<CliExit, CliError> {
+/// Top-level async dispatcher for parsed `Cli` commands. A command that may end with an
+/// update notice leaves it in `notice`, for the caller to show once the result is printed.
+pub async fn dispatch(
+    cli: Cli,
+    sig_num: Arc<AtomicI32>,
+    notice: &mut Option<NoticeRun>,
+) -> Result<CliExit, CliError> {
     let output = OutputConfig::detect(cli.global.json, cli.global.jsonl, cli.global.no_color);
     // Extension commands only read local files, so they skip system proxy detection.
     let local_app = || build_app_config_with(&cli.global, |k| std::env::var(k).ok());
@@ -191,6 +197,7 @@ pub async fn dispatch(cli: Cli, sig_num: Arc<AtomicI32>) -> Result<CliExit, CliE
         )),
         other => {
             let app = build_app_config(&cli.global, matches!(other, Commands::Update(_)))?;
+            *notice = NoticeRun::start(&other, &output, &app);
             if let Some(warning) = storage_path_warning(&app) {
                 let paint = Paint::stderr(&output);
                 write_stderr_line(&format!("{} {warning}", paint.ink("warning:", Ink::Warn)))?;

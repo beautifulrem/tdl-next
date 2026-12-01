@@ -8,6 +8,7 @@ mod config;
 mod connecting;
 mod exit_code;
 mod logging;
+mod notice;
 mod output;
 mod progress;
 mod prompt;
@@ -51,6 +52,10 @@ where
     I: IntoIterator<Item = T>,
     T: Into<OsString> + Clone,
 {
+    if std::env::var_os(notice::CHECK_CHILD_ENV).is_some() {
+        notice::run_check_child().await;
+        return CliExit::Ok;
+    }
     let raw_args: Vec<OsString> = args.into_iter().map(Into::into).collect();
     let cli_no_color = has_cli_no_color_flag(&raw_args);
     let out_cfg = OutputConfig::detect(false, false, cli_no_color);
@@ -87,7 +92,8 @@ where
 
     let proxy_flag = cli.global.proxy.clone();
     let sig_num = Arc::new(AtomicI32::new(0));
-    match commands::dispatch(cli, Arc::clone(&sig_num)).await {
+    let mut notice = None;
+    let code = match commands::dispatch(cli, Arc::clone(&sig_num), &mut notice).await {
         Ok(code) => code,
         Err(err) => {
             let sig = commands::interrupted_signal(&sig_num);
@@ -116,7 +122,12 @@ where
             }
             code
         }
+    };
+    // After the result and any `error:` line, so the notice never splits them.
+    if let Some(notice) = notice {
+        notice.finish(code).await;
     }
+    code
 }
 
 /// Help colors in the TUI's vocabulary: bold headings, bold accent for commands and flags
