@@ -322,23 +322,18 @@ impl TransferKernel {
         } else {
             TransferState::Canceled
         };
+        let reason = if pause_on_cancel {
+            "paused by cancellation"
+        } else {
+            "canceled"
+        };
         let now_ms = now_unix_ms();
         let prev = task.state;
         if !prev.is_terminal()
             && prev != target
             && let Ok(updated) = self
                 .storage
-                .update_task_state(
-                    task.id,
-                    target,
-                    Some(if pause_on_cancel {
-                        "paused by cancellation".to_string()
-                    } else {
-                        "canceled".to_string()
-                    }),
-                    None,
-                    now_ms,
-                )
+                .update_task_state(task.id, target, Some(reason.to_string()), None, now_ms)
                 .await
         {
             *task = updated;
@@ -346,7 +341,7 @@ impl TransferKernel {
                 task_id: task.id,
                 from: Some(prev),
                 to: target,
-                reason: Some("canceled".to_string()),
+                reason: Some(reason.to_string()),
                 at_ms: now_ms,
             });
         }

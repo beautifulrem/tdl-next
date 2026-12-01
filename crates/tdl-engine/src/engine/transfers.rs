@@ -185,7 +185,7 @@ impl EngineHandle {
         {
             self.discard_staging(&t).await;
             let now_ms = now_unix_ms();
-            let _ = self
+            let stored = self
                 .inner
                 .storage
                 .update_task_state(
@@ -196,6 +196,9 @@ impl EngineHandle {
                     now_ms,
                 )
                 .await;
+            if stored.is_err() {
+                return;
+            }
             self.inner.bus.emit(EngineEvent::TaskStateChanged {
                 task_id,
                 from: Some(t.state),

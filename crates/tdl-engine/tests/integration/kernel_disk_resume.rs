@@ -498,7 +498,13 @@ async fn task_state_events_follow_each_transition() {
         let task = engine.get_task(id).await.expect("get_task").expect("task");
         task.last_error
     };
-    let paused_by = |from| (Some(from), Paused, Some("canceled".to_string()));
+    let paused_by = |from| {
+        (
+            Some(from),
+            Paused,
+            Some("paused by cancellation".to_string()),
+        )
+    };
     let canceled_from = |from| (Some(from), Canceled, Some("canceled".to_string()));
 
     // Paused by cancellation, paused again (no change), resumed, then completed past a flood wait.
