@@ -151,8 +151,17 @@ pub(super) async fn run_f1_error_propagation(
                 engine.cancel_token(),
             )
             .await;
-        // Rust must NOT swallow file #3's error and must NOT finalize 3_f1_02.bin!
-        assert!(res.is_err(), "expected submit_download to propagate error");
+        // File #3's error must not be swallowed: a partial batch returns a summary that
+        // lists it as failed (only a batch where every item fails is an Err), and the
+        // incomplete 3_f1_02.bin must never be finalized.
+        let summary = res.map_err(|err| format!("expected a partial-batch summary: {err}"))?;
+        assert_eq!(
+            summary.failed.len(),
+            1,
+            "file #3 must be reported as failed: {:?}",
+            summary.failed
+        );
+        assert_eq!(summary.completed.len(), NUM_FILES - 1);
         assert!(
             !iter_dir.join("3_f1_02.bin").exists(),
             "incomplete file #3 must NOT be finalized"
