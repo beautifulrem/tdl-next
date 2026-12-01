@@ -469,11 +469,6 @@ impl BackupManager {
             return Err(err);
         }
 
-        // The SQLite transaction has already committed at this point: rolling the secrets
-        // back to the old credentials while the database holds the imported sessions would
-        // leave the two stores inconsistent, so a flush failure is only propagated.
-        storage.flush().await?;
-
         Ok(report)
     }
 }

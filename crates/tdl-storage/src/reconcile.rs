@@ -22,6 +22,7 @@ pub(crate) async fn reconcile_storage(
     storage: &StorageHandle,
     now_ms: i64,
 ) -> Result<ReconcileReport, StorageError> {
+    // Batched marks carry the `.part` header CRC, which is only read back from SQLite.
     storage.flush().await?;
 
     let all_tasks = storage.list_tasks(None, None).await?;
@@ -133,7 +134,6 @@ pub(crate) async fn reconcile_storage(
         }
     }
 
-    storage.flush().await?;
     Ok(report)
 }
 

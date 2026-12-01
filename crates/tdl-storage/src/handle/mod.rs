@@ -377,7 +377,10 @@ impl StorageHandle {
         self.inner.read_pool.query(query_schema_version).await
     }
 
-    /// Flushes all pending batched chunk bitmap writes to SQLite immediately.
+    /// Drains the chunk bitmaps batched by [`Self::mark_chunk_done`] into SQLite.
+    ///
+    /// Only `mark_chunk_done` is batched: every other write has already committed by the time
+    /// its future resolves, so this is not needed as a barrier after them.
     pub async fn flush(&self) -> Result<(), StorageError> {
         self.send_write(|reply| WriteCommand::Flush { reply }).await
     }
