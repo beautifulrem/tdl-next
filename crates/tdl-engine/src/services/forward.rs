@@ -202,6 +202,19 @@ pub(crate) async fn submit_forward(
         opts.mode
     };
 
+    let record_dry_run = |summary: &mut ForwardSummary, unit: &ForwardUnit, mode| {
+        summary.dry_run_count += unit.msgs.len();
+        summary.dry_run_items.push(ForwardDryRunItem {
+            from_peer_id: unit.from_peer.id,
+            message_ids: unit.msgs.iter().map(|m| m.id).collect(),
+            to_peer_id: target_peer.id,
+            to_peer_label: to_peer_label.clone(),
+            topic_id,
+            mode,
+            silent: opts.silent,
+        });
+    };
+
     for unit in units {
         if cancel.is_cancelled() {
             return Err(EngineError::Canceled);
@@ -211,16 +224,7 @@ pub(crate) async fn submit_forward(
 
         if base_mode == ForwardMode::Direct && !has_protected {
             if opts.dry_run {
-                summary.dry_run_count += unit.msgs.len();
-                summary.dry_run_items.push(ForwardDryRunItem {
-                    from_peer_id: unit.from_peer.id,
-                    message_ids: unit.msgs.iter().map(|m| m.id).collect(),
-                    to_peer_id: target_peer.id,
-                    to_peer_label: to_peer_label.clone(),
-                    topic_id,
-                    mode: ForwardMode::Direct,
-                    silent: opts.silent,
-                });
+                record_dry_run(&mut summary, &unit, ForwardMode::Direct);
                 continue;
             }
             let message_ids: Vec<i32> = unit.msgs.iter().map(|m| m.id).collect();
@@ -251,16 +255,7 @@ pub(crate) async fn submit_forward(
         }
 
         if opts.dry_run {
-            summary.dry_run_count += unit.msgs.len();
-            summary.dry_run_items.push(ForwardDryRunItem {
-                from_peer_id: unit.from_peer.id,
-                message_ids: unit.msgs.iter().map(|m| m.id).collect(),
-                to_peer_id: target_peer.id,
-                to_peer_label: to_peer_label.clone(),
-                topic_id,
-                mode: ForwardMode::Clone,
-                silent: opts.silent,
-            });
+            record_dry_run(&mut summary, &unit, ForwardMode::Clone);
             continue;
         }
 
