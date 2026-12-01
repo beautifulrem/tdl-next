@@ -313,3 +313,100 @@ async fn shutdown_returns_err_promptly_without_hanging_when_pending_flush_fails(
         .expect("secondary clone shutdown must not hang")
         .expect("already-closed handle shutdown returns Ok");
 }
+
+/// Makes SQLite reject every `chunk_bitmaps` upsert for `task_id` with a constraint error
+/// (`RAISE(ABORT)`), the kind of failure that retrying can never clear.
+fn reject_bitmap_writes_for(conn: &rusqlite::Connection, task_id: tdl_core::TransferId) {
+    conn.execute_batch(&format!(
+        "PRAGMA busy_timeout = 5000;
+         CREATE TRIGGER reject_bitmap_writes BEFORE INSERT ON chunk_bitmaps
+         WHEN NEW.task_id = '{task_id}'
+         BEGIN SELECT RAISE(ABORT, 'chunk bitmap rejected'); END;"
+    ))
+    .expect("reject chunk_bitmaps writes");
+}
+
+#[tokio::test]
+async fn persistent_constraint_rejection_never_wedges_the_writer() {
+    let tmp = tempdir().expect("tempdir");
+    let opts = StorageOptions {
+        bitmap_flush_interval: Duration::from_secs(60),
+        bitmap_flush_batch_size: 64,
+        ..StorageOptions::in_data_dir(tmp.path())
+    };
+    let storage = StorageHandle::open(opts).await.expect("open");
+    let ns = Namespace::default();
+    let rejected = TransferTask::new(ns.clone(), TransferKind::Download, 8192, 100);
+    let healthy = TransferTask::new(ns.clone(), TransferKind::Download, 8192, 101);
+    storage
+        .upsert_task(&rejected)
+        .await
+        .expect("upsert rejected");
+    storage.upsert_task(&healthy).await.expect("upsert healthy");
+    reject_bitmap_writes_for(
+        &rusqlite::Connection::open(storage.db_path()).expect("ext open"),
+        rejected.id,
+    );
+
+    // A batch where one entry is rejected and another is fine.
+    storage
+        .mark_chunk_done(rejected.id, 8192, 0, 4096, None, 200)
+        .await
+        .expect("mark rejected");
+    storage
+        .mark_chunk_done(healthy.id, 8192, 0, 4096, None, 201)
+        .await
+        .expect("mark healthy");
+    assert!(
+        storage.flush().await.is_ok(),
+        "a rejected entry is dropped from the flush"
+    );
+    let healthy_bm = storage
+        .get_bitmap_with_crc(healthy.id)
+        .await
+        .expect("healthy bm")
+        .expect("healthy row");
+    assert_eq!(healthy_bm.0.completed_bytes(), 4096);
+
+    // A batch holding only the rejected entry.
+    storage
+        .mark_chunk_done(rejected.id, 8192, 4096, 4096, None, 202)
+        .await
+        .expect("mark rejected again");
+    assert!(
+        storage.flush().await.is_ok(),
+        "a lone rejected entry is dropped from the flush"
+    );
+
+    // The rejected progress is gone from the overlay and was never written.
+    assert_eq!(storage.metrics().pending_overlay_bitmaps, 0);
+    let rejected_bm = storage
+        .get_resume_bitmap(rejected.id)
+        .await
+        .expect("rejected bm")
+        .expect("rejected row");
+    assert_eq!(rejected_bm.completed_bytes(), 0);
+
+    // Nothing stays queued behind the rejection.
+    let later = TransferTask::new(ns, TransferKind::Download, 8192, 103);
+    tokio::time::timeout(Duration::from_secs(2), storage.upsert_task(&later))
+        .await
+        .expect("a write after the rejection must not hang")
+        .expect("a write after the rejection must succeed");
+    storage
+        .mark_chunk_done(healthy.id, 8192, 4096, 4096, None, 204)
+        .await
+        .expect("mark healthy again");
+    storage.flush().await.expect("flush after the rejection");
+    let healthy_bm = storage
+        .get_resume_bitmap(healthy.id)
+        .await
+        .expect("healthy bm")
+        .expect("healthy row");
+    assert_eq!(healthy_bm.completed_bytes(), 8192);
+
+    tokio::time::timeout(Duration::from_secs(2), storage.shutdown())
+        .await
+        .expect("shutdown must not hang")
+        .expect("shutdown");
+}
