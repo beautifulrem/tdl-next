@@ -1,4 +1,6 @@
--- Migration v1: Initial TDL Next SQLite WAL Schema
+-- Cumulative TDL Next SQLite WAL schema (see MIGRATIONS in migrations.rs).
+-- Only CREATE ... IF NOT EXISTS: re-running it never alters an existing table, so column
+-- changes need an explicit ALTER TABLE migration step.
 -- Note: ZERO auth_key or raw secret columns exist anywhere in SQLite!
 
 CREATE TABLE IF NOT EXISTS namespaces (

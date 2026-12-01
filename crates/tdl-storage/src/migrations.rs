@@ -9,7 +9,46 @@ use crate::fs_sec::{enforce_db_sidecar_permissions, ensure_secure_dir, reject_db
 /// Latest schema migration version applied when opening storage.
 pub const LATEST_SCHEMA_VERSION: u32 = 3;
 
-const SCHEMA_V1_SQL: &str = include_str!("schema.sql");
+/// The cumulative schema: every table and index as of [`LATEST_SCHEMA_VERSION`].
+const SCHEMA_SQL: &str = include_str!("schema.sql");
+
+/// Versioned migrations, applied in order to databases whose `user_version` is below
+/// `version`, each in its own `IMMEDIATE` transaction.
+///
+/// [`SCHEMA_SQL`] only uses `CREATE ... IF NOT EXISTS`, so re-running it creates missing tables
+/// and indexes but never alters an existing table: a column change needs its own explicit
+/// `ALTER TABLE` step in a new migration.
+const MIGRATIONS: &[Migration] = &[
+    Migration {
+        version: 1,
+        name: "initial_schema",
+        steps: &[SCHEMA_SQL],
+    },
+    Migration {
+        version: 2,
+        name: "drop_legacy_tables",
+        steps: &["DROP TABLE IF EXISTS legacy_kv_extras;
+                  DROP TABLE IF EXISTS legacy_resume;"],
+    },
+    Migration {
+        version: 3,
+        name: "task_and_audit_indexes",
+        steps: &[
+            SCHEMA_SQL,
+            "DROP INDEX IF EXISTS idx_tasks_ns_state_updated;
+             DELETE FROM config_audit
+                 WHERE namespace NOT IN (SELECT namespace FROM namespaces);",
+        ],
+    },
+];
+
+const _: () = assert!(MIGRATIONS[MIGRATIONS.len() - 1].version == LATEST_SCHEMA_VERSION);
+
+struct Migration {
+    version: u32,
+    name: &'static str,
+    steps: &'static [&'static str],
+}
 
 fn is_rusqlite_busy(err: &rusqlite::Error) -> bool {
     matches!(
@@ -191,44 +230,19 @@ fn run_migrations(conn: &mut Connection, now_ms: i64) -> Result<(), StorageError
         )));
     }
 
-    if current_version < 1 {
+    for migration in MIGRATIONS {
+        if current_version >= migration.version {
+            continue;
+        }
         let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-        tx.execute_batch(SCHEMA_V1_SQL)?;
+        for step in migration.steps {
+            tx.execute_batch(step)?;
+        }
         tx.execute(
             "INSERT OR IGNORE INTO schema_migrations (version, name, applied_at_ms) VALUES (?1, ?2, ?3);",
-            params![1i64, "initial_schema", now_ms],
+            params![i64::from(migration.version), migration.name, now_ms],
         )?;
-        tx.pragma_update(None, "user_version", 1u32)?;
-        tx.commit()?;
-    }
-
-    if current_version < 2 {
-        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-        tx.execute_batch(
-            "DROP TABLE IF EXISTS legacy_kv_extras;
-             DROP TABLE IF EXISTS legacy_resume;",
-        )?;
-        tx.execute(
-            "INSERT OR IGNORE INTO schema_migrations (version, name, applied_at_ms) VALUES (?1, ?2, ?3);",
-            params![2i64, "drop_legacy_tables", now_ms],
-        )?;
-        tx.pragma_update(None, "user_version", 2u32)?;
-        tx.commit()?;
-    }
-
-    if current_version < 3 {
-        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-        tx.execute_batch(SCHEMA_V1_SQL)?;
-        tx.execute_batch(
-            "DROP INDEX IF EXISTS idx_tasks_ns_state_updated;
-             DELETE FROM config_audit
-                 WHERE namespace NOT IN (SELECT namespace FROM namespaces);",
-        )?;
-        tx.execute(
-            "INSERT OR IGNORE INTO schema_migrations (version, name, applied_at_ms) VALUES (?1, ?2, ?3);",
-            params![3i64, "task_and_audit_indexes", now_ms],
-        )?;
-        tx.pragma_update(None, "user_version", 3u32)?;
+        tx.pragma_update(None, "user_version", migration.version)?;
         tx.commit()?;
     }
 
