@@ -289,7 +289,11 @@ fn every_global_flag_keeps_its_tdln_variable() {
     for (id, env) in expected {
         assert_eq!(bound.get(id).map(String::as_str), Some(env), "--{id}");
     }
-    assert_eq!(bound.len(), expected.len(), "unexpected bindings: {bound:?}");
+    assert_eq!(
+        bound.len(),
+        expected.len(),
+        "unexpected bindings: {bound:?}"
+    );
 }
 
 #[test]
