@@ -38,6 +38,7 @@ def test_sandbox_strips_ambient_tdl_env_and_isolates_paths(sandbox, monkeypatch)
         assert host_var not in env
     assert env["TDLN_DISABLE_KEYRING"] == "1"
     assert env["TDLN_NO_SYSTEM_PROXY"] == "1"
+    assert env["TDLN_NO_UPDATE_CHECK"] == "1"
     assert sandbox.env({"TDLN_DISABLE_KEYRING": ""})["TDLN_DISABLE_KEYRING"] == ""
     assert env["TDLN_MTPROTO_ENDPOINT"] == "127.0.0.1:9999"
     assert env["HOME"] == str(sandbox.home)

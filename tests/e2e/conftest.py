@@ -104,9 +104,10 @@ class Sandbox:
         A hermetic environment (the default) drops every `TDLN_*`/`TDL_*` and host
         variable that changes tdln's behaviour, keeps secrets in the encrypted file
         vault instead of the OS keychain (`TDLN_DISABLE_KEYRING=1`), and turns off
-        system proxy discovery, so a run behaves the same on a developer machine as
-        on headless CI. A test that exercises the OS keyring or proxy discovery
-        overrides those two variables in `extra`. Live tests pass `hermetic=False`
+        system proxy discovery and the daily new-release check (`CI` is dropped, so
+        PTY runs would otherwise ask GitHub), so a run behaves the same on a developer
+        machine as on headless CI. A test that exercises the OS keyring, proxy
+        discovery or the update notice overrides those variables in `extra`. Live tests pass `hermetic=False`
         to keep the host's account, keyring and proxy settings.
         """
         env = os.environ.copy()
@@ -116,6 +117,7 @@ class Sandbox:
                     del env[k]
             env["TDLN_DISABLE_KEYRING"] = "1"
             env["TDLN_NO_SYSTEM_PROXY"] = "1"
+            env["TDLN_NO_UPDATE_CHECK"] = "1"
         env.update(
             {
                 "HOME": str(self.home),
