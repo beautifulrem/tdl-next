@@ -4,7 +4,7 @@ use std::time::Duration;
 
 use tdl_core::{
     AppConfig, AppProfile, CoreError, DESKTOP_APP_HASH, DESKTOP_APP_ID, Namespace, ProxyConfig,
-    StorageConfig, parse_go_duration,
+    StorageConfig, parse_env_bool, parse_go_duration,
 };
 use tdl_engine::{CancelToken, EngineConfig, EngineError, EngineHandle};
 use tdl_protocol::{GrammersBackend, MediaPool, MtprotoBackend, TdlSession};
@@ -26,14 +26,16 @@ pub enum BootstrapMode {
     RequireAuth,
 }
 
-/// Builds a validated [`AppConfig`] with precedence: `CLI > TDLN_* env > defaults`.
+/// Builds a validated [`AppConfig`] with precedence: `CLI > TDLN_* env > defaults`, then
+/// adopts the system proxy when none was asked for.
 ///
 /// `globals` already holds each flag or, when it is absent, its `TDLN_*` variable (clap
-/// reads both); the environment supplies only the variables that have no flag.
-pub fn build_app_config(globals: &GlobalArgs) -> Result<AppConfig, CliError> {
+/// reads both); the environment supplies only the variables that have no flag. `update`
+/// says the command is `tdln update`, the only one `TDLN_UPDATE_BASE_URL` redirects.
+pub fn build_app_config(globals: &GlobalArgs, update: bool) -> Result<AppConfig, CliError> {
     let get_env = |k: &str| std::env::var(k).ok();
     let mut app = build_app_config_with(globals, get_env)?;
-    if should_detect_system_proxy(globals, get_env)
+    if should_detect_system_proxy(globals, get_env, update)?
         && let Some(found) = crate::system_proxy::detect(get_env, true)
         && let Ok(proxy) = ProxyConfig::from_url(&found.url)
     {
@@ -44,20 +46,27 @@ pub fn build_app_config(globals: &GlobalArgs) -> Result<AppConfig, CliError> {
 }
 
 /// System proxy detection runs only when no proxy was asked for (`--proxy`, `TDLN_PROXY`,
-/// both of which also accept `direct`) and no test harness redirects traffic to loopback.
-fn should_detect_system_proxy<F>(globals: &GlobalArgs, get_env: F) -> bool
+/// both of which also accept `direct`), `TDLN_NO_SYSTEM_PROXY` is not true, and no test
+/// harness points the traffic at loopback: `TDLN_MTPROTO_ENDPOINT` / `TDLN_TEST_DC_PUBKEY`
+/// for Telegram, or `TDLN_UPDATE_BASE_URL` for `tdln update` (which would otherwise send
+/// requests for its mock release server through the machine's proxy).
+fn should_detect_system_proxy<F>(
+    globals: &GlobalArgs,
+    get_env: F,
+    update: bool,
+) -> Result<bool, CliError>
 where
     F: Fn(&str) -> Option<String>,
 {
-    globals.proxy.is_none()
-        && get_env("TDLN_NO_SYSTEM_PROXY").is_none_or(|v| v.trim().is_empty() || v.trim() == "0")
-        && [
-            "TDLN_MTPROTO_ENDPOINT",
-            "TDLN_UPDATE_BASE_URL",
-            "TDLN_TEST_DC_PUBKEY",
-        ]
+    let opted_out = match get_env("TDLN_NO_SYSTEM_PROXY") {
+        Some(v) if !v.trim().is_empty() => parse_env_bool(&v, "TDLN_NO_SYSTEM_PROXY")?,
+        _ => false,
+    };
+    let harness = ["TDLN_MTPROTO_ENDPOINT", "TDLN_TEST_DC_PUBKEY"]
         .iter()
-        .all(|key| get_env(key).is_none())
+        .any(|key| get_env(key).is_some())
+        || (update && get_env("TDLN_UPDATE_BASE_URL").is_some());
+    Ok(globals.proxy.is_none() && !opted_out && !harness)
 }
 
 /// Pure testable variant of [`build_app_config`] using a custom env lookup closure for the
@@ -439,4 +448,71 @@ pub async fn bootstrap_engine_with_reconcile(
         app: app_for_engine,
         _ephemeral_dir: None,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn detects(globals: &GlobalArgs, env: &[(&str, &str)], update: bool) -> bool {
+        should_detect_system_proxy(
+            globals,
+            |k| {
+                env.iter()
+                    .find(|(key, _)| *key == k)
+                    .map(|(_, v)| v.to_string())
+            },
+            update,
+        )
+        .expect("valid environment")
+    }
+
+    #[test]
+    fn no_system_proxy_reads_like_every_other_boolean_variable() {
+        let globals = GlobalArgs::default();
+        for (value, detect) in [
+            ("", true),
+            ("0", true),
+            ("false", true),
+            ("off", true),
+            ("no", true),
+            ("1", false),
+            ("true", false),
+            ("ON", false),
+        ] {
+            assert_eq!(
+                detects(&globals, &[("TDLN_NO_SYSTEM_PROXY", value)], false),
+                detect,
+                "TDLN_NO_SYSTEM_PROXY={value:?}"
+            );
+        }
+        let err = should_detect_system_proxy(
+            &globals,
+            |k| (k == "TDLN_NO_SYSTEM_PROXY").then(|| "maybe".to_string()),
+            false,
+        )
+        .expect_err("not a boolean");
+        assert_eq!(err.exit_code(None), crate::exit_code::CliExit::Usage);
+    }
+
+    #[test]
+    fn system_proxy_detection_skips_explicit_proxies_and_test_harnesses() {
+        let none = GlobalArgs::default();
+        assert!(detects(&none, &[], false));
+        let direct = GlobalArgs {
+            proxy: Some("direct".to_string()),
+            ..GlobalArgs::default()
+        };
+        assert!(!detects(&direct, &[], false));
+        assert!(!detects(
+            &none,
+            &[("TDLN_MTPROTO_ENDPOINT", "127.0.0.1:1")],
+            false
+        ));
+        assert!(!detects(&none, &[("TDLN_TEST_DC_PUBKEY", "pem")], false));
+        // The update override only redirects `tdln update`; other commands keep the proxy.
+        let update_base = [("TDLN_UPDATE_BASE_URL", "http://127.0.0.1:9")];
+        assert!(!detects(&none, &update_base, true));
+        assert!(detects(&none, &update_base, false));
+    }
 }

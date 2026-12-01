@@ -62,10 +62,11 @@
 | `TDLN_DATA_DIR` | 状态目录（默认 `~/.tdl-next`，Windows 上为 `%USERPROFILE%\.tdl-next`）。 |
 | `TDLN_API_ID`, `TDLN_API_HASH` | 自定义 Telegram API 凭据（必须同时设置）。 |
 | `TDLN_PROXY_CA` / `TDLN_PROXY_CA_PEM` | `https://` `CONNECT` 代理所信任的自定义 PEM CA 证书包。 |
+| `TDLN_NO_SYSTEM_PROXY` | 布尔值；为真时不识别系统代理，除非 `--proxy` / `TDLN_PROXY` 指定了代理，否则直连。 |
 | `TDLN_DOWNLOAD_DIR` | `tdln dl` 和 `tdln tui` 的默认下载目录（未设置时为当前目录下的 `downloads`）；`-d` / `--dir` 优先于它。 |
 | `TDLN_DISABLE_KEYRING` | 强制使用加密的 `vault.enc` 存放密钥，不使用系统钥匙串。 |
 | `TDLN_VAULT_PASSPHRASE` | 通过 Argon2id 从该口令派生 `vault.enc` 的加密密钥。 |
-| `TDLN_UPDATE_BASE_URL` | 覆盖 `tdln update` 使用的 GitHub API 基础 URL。 |
+| `TDLN_UPDATE_BASE_URL` | 覆盖 `tdln update` 使用的 GitHub API 基础 URL；此时该命令不识别系统代理。 |
 | `TDLN_BINARY_PATH` | 覆盖 `tdl-next` npm 启动器解析到的原生二进制路径。 |
 | `GITHUB_TOKEN` | `tdln update` 访问 GitHub API 时使用的认证令牌（只通过 HTTPS 发送到 `api.github.com`）。 |
 

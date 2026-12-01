@@ -191,15 +191,15 @@ pub async fn dispatch(cli: Cli, sig_num: Arc<AtomicI32>) -> Result<CliExit, CliE
             Ok(CliExit::Ok)
         }
         Commands::Extension(args) => {
-            let app = build_app_config(&cli.global)?;
+            let app = build_app_config(&cli.global, false)?;
             extension::run(args, &app, output)
         }
         Commands::External(ext_args) => {
-            let app = build_app_config(&cli.global)?;
+            let app = build_app_config(&cli.global, false)?;
             Err(extension::handle_external_subcommand(&ext_args, &app))
         }
         other => {
-            let app = build_app_config(&cli.global)?;
+            let app = build_app_config(&cli.global, matches!(other, Commands::Update(_)))?;
             if let Some(warning) = storage_path_warning(&app) {
                 let paint = Paint::stderr(&output);
                 write_stderr_line(&format!("{} {warning}", paint.ink("warning:", Ink::Warn)))?;

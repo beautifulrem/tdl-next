@@ -60,10 +60,11 @@ Boolean `TDLN_*` variables accept `1`/`true`/`yes`/`on` and `0`/`false`/`no`/`of
 | `TDLN_DATA_DIR` | State directory (default `~/.tdl-next`, or `%USERPROFILE%\.tdl-next` on Windows). |
 | `TDLN_API_ID`, `TDLN_API_HASH` | Custom Telegram API credentials (must be set together). |
 | `TDLN_PROXY_CA` / `TDLN_PROXY_CA_PEM` | Custom PEM CA bundle trusted for `https://` `CONNECT` proxies. |
+| `TDLN_NO_SYSTEM_PROXY` | Boolean; when true, skip system proxy detection and connect directly unless `--proxy` / `TDLN_PROXY` names a proxy. |
 | `TDLN_DOWNLOAD_DIR` | Default download directory for `tdln dl` and `tdln tui` (`downloads` under the current directory when unset); `-d` / `--dir` overrides it. |
 | `TDLN_DISABLE_KEYRING` | Force encrypted `vault.enc` secret storage instead of OS keychain. |
 | `TDLN_VAULT_PASSPHRASE` | Derive the `vault.enc` encryption key from this passphrase via Argon2id. |
-| `TDLN_UPDATE_BASE_URL` | Override GitHub API base URL for `tdln update`. |
+| `TDLN_UPDATE_BASE_URL` | Override GitHub API base URL for `tdln update`; that command then skips system proxy detection. |
 | `TDLN_BINARY_PATH` | Override native binary path resolved by the `tdl-next` npm launcher. |
 | `GITHUB_TOKEN` | Authenticated GitHub API token for `tdln update` (sent only over HTTPS to `api.github.com`). |
 
