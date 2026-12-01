@@ -21,7 +21,7 @@ use tokio::net::TcpListener;
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, watch};
 use tokio::task::{JoinHandle, JoinSet};
 
-use crate::auth::{authorize_request, resolve_serve_token, unauthorized_response};
+use crate::auth::{authorize_request, resolve_serve_token};
 use crate::cache::{ReaderRegistry, ServerChunkCache};
 use crate::config::ServeConfig;
 use crate::error::ServeError;
@@ -35,7 +35,7 @@ mod responses;
 pub use responses::parse_media_route;
 use responses::{
     apply_common_media_headers, empty_body, exceeded_header_budget, if_range_matches,
-    plain_error_response, unsatisfiable_response,
+    insert_base_headers, plain_error_response, unauthorized_response, unsatisfiable_response,
 };
 
 pub(crate) type ServeBody = BoxBody<Bytes, ServeError>;
@@ -379,17 +379,9 @@ async fn handle_index(allowlist: &ServeAllowlist, is_head: bool) -> Response<Ser
         header::CONTENT_TYPE,
         http::HeaderValue::from_static("text/html; charset=utf-8"),
     );
-    resp.headers_mut().insert(
-        header::CACHE_CONTROL,
-        http::HeaderValue::from_static("private, no-store"),
-    );
-    resp.headers_mut().insert(
-        header::X_CONTENT_TYPE_OPTIONS,
-        http::HeaderValue::from_static("nosniff"),
-    );
-    if let Ok(val) = http::HeaderValue::from_str(&len.to_string()) {
-        resp.headers_mut().insert(header::CONTENT_LENGTH, val);
-    }
+    insert_base_headers(resp.headers_mut());
+    resp.headers_mut()
+        .insert(header::CONTENT_LENGTH, http::HeaderValue::from(len));
     resp
 }
 

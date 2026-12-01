@@ -1,9 +1,22 @@
 use bytes::Bytes;
-use http::{HeaderMap, Request, Response, StatusCode, header};
+use http::{HeaderMap, HeaderValue, Request, Response, StatusCode, header};
 use http_body_util::{BodyExt as _, Empty, Full};
 use hyper::body::Incoming;
 
 use super::ServeBody;
+
+/// Headers on every response: nothing served here may be cached, and browsers must not
+/// sniff a content type other than the one sent.
+pub(super) fn insert_base_headers(headers: &mut HeaderMap) {
+    headers.insert(
+        header::CACHE_CONTROL,
+        HeaderValue::from_static("private, no-store"),
+    );
+    headers.insert(
+        header::X_CONTENT_TYPE_OPTIONS,
+        HeaderValue::from_static("nosniff"),
+    );
+}
 
 pub(super) fn apply_common_media_headers(
     headers: &mut HeaderMap,
@@ -19,14 +32,7 @@ pub(super) fn apply_common_media_headers(
     );
     headers.insert(header::CONTENT_TYPE, content_type.clone());
     headers.insert(header::CONTENT_DISPOSITION, content_disposition.clone());
-    headers.insert(
-        header::CACHE_CONTROL,
-        http::HeaderValue::from_static("private, no-store"),
-    );
-    headers.insert(
-        header::X_CONTENT_TYPE_OPTIONS,
-        http::HeaderValue::from_static("nosniff"),
-    );
+    insert_base_headers(headers);
     if let Ok(val) = http::HeaderValue::from_str(etag) {
         headers.insert(header::ETAG, val);
     }
@@ -35,9 +41,7 @@ pub(super) fn apply_common_media_headers(
     {
         headers.insert(header::LAST_MODIFIED, val);
     }
-    if let Ok(val) = http::HeaderValue::from_str(&content_length.to_string()) {
-        headers.insert(header::CONTENT_LENGTH, val);
-    }
+    headers.insert(header::CONTENT_LENGTH, HeaderValue::from(content_length));
 }
 
 pub(super) fn unsatisfiable_response(total_size: u64) -> Response<ServeBody> {
@@ -47,14 +51,7 @@ pub(super) fn unsatisfiable_response(total_size: u64) -> Response<ServeBody> {
         header::ACCEPT_RANGES,
         http::HeaderValue::from_static("bytes"),
     );
-    resp.headers_mut().insert(
-        header::CACHE_CONTROL,
-        http::HeaderValue::from_static("private, no-store"),
-    );
-    resp.headers_mut().insert(
-        header::X_CONTENT_TYPE_OPTIONS,
-        http::HeaderValue::from_static("nosniff"),
-    );
+    insert_base_headers(resp.headers_mut());
     resp.headers_mut()
         .insert(header::CONTENT_LENGTH, http::HeaderValue::from_static("0"));
     if let Ok(val) = http::HeaderValue::from_str(&format!("bytes */{total_size}")) {
@@ -69,18 +66,24 @@ pub(super) fn plain_error_response(status: StatusCode, msg: &'static str) -> Res
         .boxed();
     let mut resp = Response::new(body);
     *resp.status_mut() = status;
-    resp.headers_mut().insert(
-        header::CACHE_CONTROL,
-        http::HeaderValue::from_static("private, no-store"),
-    );
+    insert_base_headers(resp.headers_mut());
     resp.headers_mut().insert(
         header::CONTENT_TYPE,
         http::HeaderValue::from_static("text/plain; charset=utf-8"),
     );
+    resp
+}
+
+/// `401 Unauthorized` with the bearer challenge. Its Cache-Control is a plain `no-store`, so
+/// no cache, shared or private, keeps an authentication failure.
+pub(super) fn unauthorized_response() -> Response<ServeBody> {
+    let mut resp = plain_error_response(StatusCode::UNAUTHORIZED, "unauthorized\n");
     resp.headers_mut().insert(
-        header::X_CONTENT_TYPE_OPTIONS,
-        http::HeaderValue::from_static("nosniff"),
+        header::WWW_AUTHENTICATE,
+        HeaderValue::from_static("Bearer realm=\"tdln-serve\""),
     );
+    resp.headers_mut()
+        .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
     resp
 }
 

@@ -1,6 +1,4 @@
-use bytes::Bytes;
-use http::{HeaderMap, Response, StatusCode, header};
-use http_body_util::{BodyExt as _, Full};
+use http::{HeaderMap, header};
 use sha2::{Digest as _, Sha256};
 use subtle::ConstantTimeEq as _;
 use tdl_core::Namespace;
@@ -8,7 +6,6 @@ use tdl_storage::{SecretStore, ServeAuthToken, StorageError};
 
 use crate::config::ServeAuthMode;
 use crate::error::ServeError;
-use crate::server::ServeBody;
 
 /// Resolves or generates the bearer authentication token according to `mode`.
 pub fn resolve_serve_token(
@@ -61,30 +58,4 @@ pub fn authorize_request(headers: &HeaderMap, expected: &ServeAuthToken) -> bool
     let expected_digest = Sha256::digest(expected.as_str().as_bytes());
     let presented_digest = Sha256::digest(presented.as_bytes());
     bool::from(expected_digest.ct_eq(&presented_digest))
-}
-
-/// Builds a standard `401 Unauthorized` response with `WWW-Authenticate` and `Cache-Control: no-store`.
-pub(crate) fn unauthorized_response() -> Response<ServeBody> {
-    let body = Full::new(Bytes::from_static(b"unauthorized\n"))
-        .map_err(|never| match never {})
-        .boxed();
-    let mut resp = Response::new(body);
-    *resp.status_mut() = StatusCode::UNAUTHORIZED;
-    resp.headers_mut().insert(
-        header::WWW_AUTHENTICATE,
-        http::HeaderValue::from_static("Bearer realm=\"tdln-serve\""),
-    );
-    resp.headers_mut().insert(
-        header::CACHE_CONTROL,
-        http::HeaderValue::from_static("no-store"),
-    );
-    resp.headers_mut().insert(
-        header::CONTENT_TYPE,
-        http::HeaderValue::from_static("text/plain; charset=utf-8"),
-    );
-    resp.headers_mut().insert(
-        header::X_CONTENT_TYPE_OPTIONS,
-        http::HeaderValue::from_static("nosniff"),
-    );
-    resp
 }
