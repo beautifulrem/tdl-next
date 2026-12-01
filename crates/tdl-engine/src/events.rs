@@ -8,10 +8,16 @@ use tdl_core::{Namespace, TransferId, TransferKind, TransferState};
 use tdl_protocol::AppConfigHints;
 use tokio::sync::broadcast;
 
-const MAX_FINISHED_TASK_SNAPSHOTS: usize = 256;
+const MAX_IDLE_TASK_SNAPSHOTS: usize = 256;
 
 const fn is_finished_task_state(state: TransferState) -> bool {
     state.is_terminal() || matches!(state, TransferState::Failed)
+}
+
+/// Finished or paused: nothing updates the snapshot until the task runs again, so only the most
+/// recent [`MAX_IDLE_TASK_SNAPSHOTS`] such snapshots are kept.
+const fn is_idle_task_state(state: TransferState) -> bool {
+    is_finished_task_state(state) || matches!(state, TransferState::Paused)
 }
 
 /// The latest snapshot of a task and when its progress was last broadcast.
@@ -25,32 +31,32 @@ struct CachedTask {
 #[derive(Debug, Default)]
 struct TaskSnapshotCache {
     entries: HashMap<TransferId, CachedTask>,
-    finished_order: VecDeque<TransferId>,
+    idle_order: VecDeque<TransferId>,
 }
 
 impl TaskSnapshotCache {
-    fn record_finished(&mut self, task_id: TransferId) {
-        if let Some(pos) = self.finished_order.iter().position(|id| *id == task_id) {
-            self.finished_order.remove(pos);
+    fn record_idle(&mut self, task_id: TransferId) {
+        if let Some(pos) = self.idle_order.iter().position(|id| *id == task_id) {
+            self.idle_order.remove(pos);
         }
-        self.finished_order.push_back(task_id);
-        while self.finished_order.len() > MAX_FINISHED_TASK_SNAPSHOTS {
-            let Some(evicted_id) = self.finished_order.pop_front() else {
+        self.idle_order.push_back(task_id);
+        while self.idle_order.len() > MAX_IDLE_TASK_SNAPSHOTS {
+            let Some(evicted_id) = self.idle_order.pop_front() else {
                 break;
             };
             if self
                 .entries
                 .get(&evicted_id)
-                .is_some_and(|cached| is_finished_task_state(cached.snapshot.state))
+                .is_some_and(|cached| is_idle_task_state(cached.snapshot.state))
             {
                 self.entries.remove(&evicted_id);
             }
         }
     }
 
-    fn clear_finished(&mut self, task_id: TransferId) {
-        if let Some(pos) = self.finished_order.iter().position(|id| *id == task_id) {
-            self.finished_order.remove(pos);
+    fn clear_idle(&mut self, task_id: TransferId) {
+        if let Some(pos) = self.idle_order.iter().position(|id| *id == task_id) {
+            self.idle_order.remove(pos);
         }
     }
 }
@@ -190,14 +196,16 @@ impl EngineEventBus {
         {
             let mut cache = self.lock_tasks();
             if let Some(cached) = cache.entries.get_mut(task_id) {
-                let was_finished = is_finished_task_state(cached.snapshot.state);
+                let was_idle = is_idle_task_state(cached.snapshot.state);
                 cached.snapshot.state = *to;
                 cached.snapshot.updated_at_ms = *at_ms;
                 if is_finished_task_state(*to) {
                     cached.last_sent = None;
-                    cache.record_finished(*task_id);
-                } else if was_finished {
-                    cache.clear_finished(*task_id);
+                }
+                if is_idle_task_state(*to) {
+                    cache.record_idle(*task_id);
+                } else if was_idle {
+                    cache.clear_idle(*task_id);
                 }
             }
         }
@@ -209,10 +217,11 @@ impl EngineEventBus {
     pub fn emit_progress(&self, snapshot: TaskProgressSnapshot, force: bool) {
         let task_id = snapshot.task_id;
         let finished = is_finished_task_state(snapshot.state);
+        let idle = is_idle_task_state(snapshot.state);
         let now = Instant::now();
         let mut cache = self.lock_tasks();
-        let (was_finished, prev_sent) = cache.entries.get(&task_id).map_or((false, None), |c| {
-            (is_finished_task_state(c.snapshot.state), c.last_sent)
+        let (was_idle, prev_sent) = cache.entries.get(&task_id).map_or((false, None), |c| {
+            (is_idle_task_state(c.snapshot.state), c.last_sent)
         });
         let should_send = finished
             || force
@@ -233,10 +242,10 @@ impl EngineEventBus {
                 last_sent,
             },
         );
-        if finished {
-            cache.record_finished(task_id);
-        } else if was_finished {
-            cache.clear_finished(task_id);
+        if idle {
+            cache.record_idle(task_id);
+        } else if was_idle {
+            cache.clear_idle(task_id);
         }
         drop(cache);
 
@@ -354,7 +363,7 @@ mod tests {
         );
 
         let mut first_completed = None;
-        for i in 0..(MAX_FINISHED_TASK_SNAPSHOTS + 20) {
+        for i in 0..(MAX_IDLE_TASK_SNAPSHOTS + 20) {
             let tid = TransferId::new();
             if i == 0 {
                 first_completed = Some(tid);
@@ -366,12 +375,53 @@ mod tests {
         }
 
         let snaps = bus.task_snapshots();
-        assert_eq!(snaps.len(), 1 + MAX_FINISHED_TASK_SNAPSHOTS);
+        assert_eq!(snaps.len(), 1 + MAX_IDLE_TASK_SNAPSHOTS);
         assert!(snaps.iter().any(|s| s.task_id == active_id));
         assert!(!snaps.iter().any(|s| s.task_id == failed_id));
         assert!(
             !snaps.iter().any(|s| Some(s.task_id) == first_completed),
             "oldest finished snapshot must be FIFO-evicted"
+        );
+    }
+
+    #[test]
+    fn caps_paused_snapshots_and_keeps_a_resumed_one() {
+        let bus = EngineEventBus::new(16, Duration::from_secs(60));
+        let pause = |task_id: TransferId, at_ms: i64| {
+            bus.emit(EngineEvent::TaskStateChanged {
+                task_id,
+                from: Some(TransferState::Running),
+                to: TransferState::Paused,
+                reason: Some("paused".into()),
+                at_ms,
+            });
+        };
+
+        let resumed_id = TransferId::new();
+        bus.emit_progress(sample_progress(resumed_id, 10), false);
+        pause(resumed_id, 1);
+        bus.emit(EngineEvent::TaskStateChanged {
+            task_id: resumed_id,
+            from: Some(TransferState::Paused),
+            to: TransferState::Queued,
+            reason: None,
+            at_ms: 2,
+        });
+
+        let mut first_paused = None;
+        for i in 0..(MAX_IDLE_TASK_SNAPSHOTS + 20) {
+            let tid = TransferId::new();
+            first_paused.get_or_insert(tid);
+            bus.emit_progress(sample_progress(tid, 10), false);
+            pause(tid, 100 + i as i64);
+        }
+
+        let snaps = bus.task_snapshots();
+        assert_eq!(snaps.len(), 1 + MAX_IDLE_TASK_SNAPSHOTS);
+        assert!(snaps.iter().any(|s| s.task_id == resumed_id));
+        assert!(
+            !snaps.iter().any(|s| Some(s.task_id) == first_paused),
+            "oldest paused snapshot must be FIFO-evicted"
         );
     }
 }
