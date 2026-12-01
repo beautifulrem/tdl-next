@@ -11,17 +11,12 @@ use crate::fileref::to_input_file_location;
 use crate::takeout::wrap_with_takeout;
 use crate::traits::MediaPool;
 use crate::types::{
-    CdnRedirectInfo, DownloadChunk, FileLocation, LaneLease, MediaLanePurpose, MediaPoolMetrics,
-    TakeoutSessionId,
+    CdnRedirectInfo, DownloadChunk, FileLocation, LaneLease, MediaPoolMetrics, TakeoutSessionId,
 };
 
 #[async_trait]
 impl MediaPool for GrammersBackend {
-    async fn acquire_lane(
-        &self,
-        dc_id: i32,
-        purpose: MediaLanePurpose,
-    ) -> Result<LaneLease, ProtocolError> {
+    async fn acquire_lane(&self, dc_id: i32) -> Result<LaneLease, ProtocolError> {
         let home_dc = self.session.home_dc_id();
         if (self.test_dc_key.is_some() && !self.config_refreshed.load(Ordering::Acquire))
             || (!self.session.has_dc_endpoint(dc_id) && dc_id != home_dc)
@@ -30,7 +25,7 @@ impl MediaPool for GrammersBackend {
                 .await
                 .map_err(|e| tag_flood_dc(e, home_dc))?;
         }
-        let (_lane, lease) = self.lane_pool.acquire_lane(dc_id, purpose).await?;
+        let (_lane, lease) = self.lane_pool.acquire_lane(dc_id).await?;
         Ok(lease)
     }
 

@@ -2,9 +2,9 @@ use std::sync::Arc;
 
 use sha2::{Digest as _, Sha256};
 use tdl_protocol::{
-    BackendConfig, FileLocation, ForwardRequest, GrammersBackend, MediaLanePurpose, MediaPool,
-    MtprotoBackend, OriginRef, PeerIdKind, PeerRefData, ProtocolError, SendMediaRequest,
-    SendTextRequest, UploadedFileDescriptor,
+    BackendConfig, FileLocation, ForwardRequest, GrammersBackend, MediaPool, MtprotoBackend,
+    OriginRef, PeerIdKind, PeerRefData, ProtocolError, SendMediaRequest, SendTextRequest,
+    UploadedFileDescriptor,
 };
 use tdl_testkit::{MockChannelSpec, MockChatSpec, MockTelegramCluster, MockUserSpec};
 
@@ -43,7 +43,7 @@ async fn unauthed_harness_preauth_discovers_non_static_dcs_and_downloads_cdn() {
     assert!(table.cdn_addr(203, false).is_some());
 
     let lease = backend
-        .acquire_lane(1, MediaLanePurpose::Download)
+        .acquire_lane(1)
         .await
         .expect("acquire DC1 media lane");
     assert!(lease.is_media_only);
@@ -63,7 +63,7 @@ async fn unauthed_harness_preauth_discovers_non_static_dcs_and_downloads_cdn() {
 
     // Also verify DC2 media lane pre-auth + export/import auth works with non_static_dc_options.
     let lease2 = backend
-        .acquire_lane(2, MediaLanePurpose::Download)
+        .acquire_lane(2)
         .await
         .expect("acquire DC2 media lane");
     assert!(lease2.is_media_only);
@@ -166,10 +166,7 @@ async fn user_profile_and_chat_photo_refresh_and_download() {
         .expect("ChatPhoto (Channel) refresh");
     assert_eq!(chan_media.len(), 1);
 
-    let lease = backend
-        .acquire_lane(1, MediaLanePurpose::Download)
-        .await
-        .expect("lane");
+    let lease = backend.acquire_lane(1).await.expect("lane");
     let got_user = backend
         .get_file_chunk(
             &lease,

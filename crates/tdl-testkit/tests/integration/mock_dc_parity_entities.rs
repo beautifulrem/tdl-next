@@ -3,10 +3,9 @@ use std::sync::Arc;
 use grammers_crypto::AuthKey;
 use sha2::{Digest as _, Sha256};
 use tdl_protocol::{
-    BackendConfig, FileLocation, ForwardRequest, GrammersBackend, HistoryQuery, MediaLanePurpose,
-    MediaPool, MessageEntityData, MessageEntityKind, MtprotoBackend, OriginRef, ParticipantFilter,
-    PeerIdKind, PeerRefData, ProtocolError, SendMediaRequest, SendTextRequest,
-    UploadedFileDescriptor,
+    BackendConfig, FileLocation, ForwardRequest, GrammersBackend, HistoryQuery, MediaPool,
+    MessageEntityData, MessageEntityKind, MtprotoBackend, OriginRef, ParticipantFilter, PeerIdKind,
+    PeerRefData, ProtocolError, SendMediaRequest, SendTextRequest, UploadedFileDescriptor,
 };
 use tdl_testkit::crypto_server::{decode_plain_packet, encode_plain_packet};
 use tdl_testkit::{
@@ -240,10 +239,7 @@ async fn peers_participants_q_filter_forum_topics_and_sent_entities() {
     // SendMedia populates media_kind and entities
     let up_file_id = 88_001i64;
     let payload = vec![0xab; 1024];
-    let up_lease = backend
-        .acquire_lane(1, MediaLanePurpose::Upload)
-        .await
-        .expect("upload lease");
+    let up_lease = backend.acquire_lane(1).await.expect("upload lease");
     backend
         .save_file_part(&up_lease, up_file_id, 0, payload)
         .await
@@ -362,10 +358,7 @@ async fn seed_file_with_options_cdn_corrupt_hash_and_messages_get_forum_topics_b
     let backend = GrammersBackend::connect(session, BackendConfig::default())
         .await
         .expect("connect");
-    let lease = backend
-        .acquire_lane(1, MediaLanePurpose::Download)
-        .await
-        .expect("lease");
+    let lease = backend.acquire_lane(1).await.expect("lease");
     let err = backend
         .get_file_chunk(&lease, &loc_bad, 0, 131_072, false, true, None)
         .await
@@ -418,10 +411,7 @@ async fn generic_fault_remaining_gt1_and_infinite_do_not_duplicate_then_rules() 
     let backend = GrammersBackend::connect(session, BackendConfig::default())
         .await
         .expect("connect");
-    let lease = backend
-        .acquire_lane(1, MediaLanePurpose::Download)
-        .await
-        .expect("lease");
+    let lease = backend.acquire_lane(1).await.expect("lease");
 
     // 1st and 2nd hits pass without enqueuing FLOOD_WAIT_9 yet.
     assert_eq!(
@@ -602,10 +592,7 @@ async fn mock_file_ref_expired_persists_until_get_file_rejects_and_legacy_chat_n
     let media = hist[0].media.as_ref().expect("media");
     assert_eq!(loc_file_ref(&media.location), ref_v1.as_slice());
 
-    let lease = backend
-        .acquire_lane(1, MediaLanePurpose::Download)
-        .await
-        .expect("lease");
+    let lease = backend.acquire_lane(1).await.expect("lease");
     let err = backend
         .get_file_chunk(&lease, &loc_v1, 0, 16_384, false, false, None)
         .await

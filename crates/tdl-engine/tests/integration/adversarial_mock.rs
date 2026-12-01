@@ -7,9 +7,9 @@ use tdl_core::{AppConfig, LinkTarget, OriginRef, PeerIdKind};
 use tdl_engine::{EngineConfig, EngineHandle};
 use tdl_protocol::{
     CdnRedirectInfo, DialogSummary, DownloadChunk, FileLocation, ForumTopicSummary, HistoryQuery,
-    LaneLease, MediaLanePurpose, MediaPool, MediaSummary, MessageSummary, MtprotoBackend,
-    ParsedLink, ParticipantFilter, PeerRefData as ProtoPeerRef, ProtocolError, TakeoutConfig,
-    TakeoutSessionId, UserSummary,
+    LaneLease, MediaPool, MediaSummary, MessageSummary, MtprotoBackend, ParsedLink,
+    ParticipantFilter, PeerRefData as ProtoPeerRef, ProtocolError, TakeoutConfig, TakeoutSessionId,
+    UserSummary,
 };
 use tdl_storage::{SecretBackendMode, SecretStore, StorageHandle, StorageOptions};
 use tdl_testkit::{InMemBackend, InMemHooks};
@@ -340,11 +340,7 @@ impl InMemHooks for AdversarialMock {
         Some(Ok(TakeoutSessionId(42)))
     }
 
-    async fn on_acquire_lane(
-        &self,
-        dc_id: i32,
-        _purpose: MediaLanePurpose,
-    ) -> Option<Result<LaneLease, ProtocolError>> {
+    async fn on_acquire_lane(&self, dc_id: i32) -> Option<Result<LaneLease, ProtocolError>> {
         if let Some(err) = AdversarialMock::pop_error(&self.acquire_lane_errors).await {
             return Some(Err(err));
         }

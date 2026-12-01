@@ -43,10 +43,10 @@ pub use traits::{MediaPool, MtprotoBackend};
 pub use types::{
     AppConfigHints, AudioMeta, CdnRedirectInfo, DcEndpointTable, DcOptionInfo, DialogSummary,
     DownloadChunk, ExportedAuth, FileHashEntry, FileLocation, ForumTopicSummary, ForwardRequest,
-    HistoryQuery, LaneLease, MediaLanePurpose, MediaPoolMetrics, MediaSummary, MessageEntityData,
-    MessageEntityKind, MessageSummary, OriginRef, ParticipantFilter, PeerIdKind, PeerRefData,
-    SendExistingMediaItem, SendExistingMediaRequest, SendMediaRequest, SendTextRequest,
-    TakeoutConfig, TakeoutSessionId, UploadedFileDescriptor, UserSummary, VideoMeta,
+    HistoryQuery, LaneLease, MediaPoolMetrics, MediaSummary, MessageEntityData, MessageEntityKind,
+    MessageSummary, OriginRef, ParticipantFilter, PeerIdKind, PeerRefData, SendExistingMediaItem,
+    SendExistingMediaRequest, SendMediaRequest, SendTextRequest, TakeoutConfig, TakeoutSessionId,
+    UploadedFileDescriptor, UserSummary, VideoMeta,
 };
 
 /// Encodes `bytes` as lowercase hexadecimal ASCII without separators.

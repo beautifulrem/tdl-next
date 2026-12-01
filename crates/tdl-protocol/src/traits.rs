@@ -7,8 +7,8 @@ use crate::proxy::ProxyConfig;
 use crate::session::SessionSnapshot;
 use crate::types::{
     AppConfigHints, CdnRedirectInfo, DcEndpointTable, DialogSummary, DownloadChunk, ExportedAuth,
-    FileLocation, ForumTopicSummary, ForwardRequest, HistoryQuery, LaneLease, MediaLanePurpose,
-    MediaPoolMetrics, MediaSummary, MessageSummary, OriginRef, ParticipantFilter, PeerRefData,
+    FileLocation, ForumTopicSummary, ForwardRequest, HistoryQuery, LaneLease, MediaPoolMetrics,
+    MediaSummary, MessageSummary, OriginRef, ParticipantFilter, PeerRefData,
     SendExistingMediaRequest, SendMediaRequest, SendTextRequest, TakeoutConfig, TakeoutSessionId,
     UserSummary,
 };
@@ -180,11 +180,7 @@ pub trait MtprotoBackend: Send + Sync {
 #[async_trait]
 pub trait MediaPool: Send + Sync {
     /// Acquires an RAII lease on an isolated media lane socket for `dc_id`.
-    async fn acquire_lane(
-        &self,
-        dc_id: i32,
-        purpose: MediaLanePurpose,
-    ) -> Result<LaneLease, ProtocolError>;
+    async fn acquire_lane(&self, dc_id: i32) -> Result<LaneLease, ProtocolError>;
 
     /// Downloads an aligned file chunk over the leased media lane (`upload.getFile`),
     /// optionally wrapped in `invokeWithTakeout`.

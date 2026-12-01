@@ -6,9 +6,8 @@ use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
 use serde_json::json;
 use tdl_protocol::{
-    BackendConfig, FileLocation, GrammersBackend, HistoryQuery, MediaLanePurpose, MediaPool,
-    MtprotoBackend, OriginRef, ParticipantFilter, PeerIdKind, PeerRefData, ProtocolError,
-    TdlSession,
+    BackendConfig, FileLocation, GrammersBackend, HistoryQuery, MediaPool, MtprotoBackend,
+    OriginRef, ParticipantFilter, PeerIdKind, PeerRefData, ProtocolError, TdlSession,
 };
 
 use crate::common::{http_request, spawn_mock_dc_control};
@@ -339,10 +338,7 @@ async fn python_mock_dc_client_schema_compatibility_and_validation_regressions()
     assert_eq!(loc_file_ref(&media.location), b"ref_v1");
 
     // First getFile with ref_v1 rejects; refresh returns ref_v2; second getFile succeeds
-    let dc1_lease = backend
-        .acquire_lane(1, MediaLanePurpose::Download)
-        .await
-        .expect("dc1 lease");
+    let dc1_lease = backend.acquire_lane(1).await.expect("dc1 lease");
     let exp_err = backend
         .get_file_chunk(&dc1_lease, &media.location, 0, 8192, false, false, None)
         .await
@@ -425,10 +421,7 @@ async fn python_mock_dc_client_schema_compatibility_and_validation_regressions()
     assert_eq!(c2_d.bytes, dc1_bytes);
 
     // Verify file_id=40201 on DC 2 returns FILE_MIGRATE_4, and DC 4 then serves it (not bouncing back to DC 2!)
-    let dc2_lease = backend
-        .acquire_lane(2, MediaLanePurpose::Download)
-        .await
-        .expect("dc2 lease");
+    let dc2_lease = backend.acquire_lane(2).await.expect("dc2 lease");
     let loc_40201 = FileLocation::Document {
         dc_id: 2,
         id: 40_201,
@@ -442,10 +435,7 @@ async fn python_mock_dc_client_schema_compatibility_and_validation_regressions()
         .expect_err("40201 triggers FILE_MIGRATE_4");
     assert_eq!(mig_err, ProtocolError::FileMigrate { dc_id: 4 });
 
-    let dc4_lease = backend
-        .acquire_lane(4, MediaLanePurpose::Download)
-        .await
-        .expect("dc4 lease");
+    let dc4_lease = backend.acquire_lane(4).await.expect("dc4 lease");
     let migrated_chunk = backend
         .get_file_chunk(&dc4_lease, &loc_40201, 0, 4096, false, false, None)
         .await

@@ -3,9 +3,8 @@ use std::time::Duration;
 
 use sha2::{Digest as _, Sha256};
 use tdl_protocol::{
-    BackendConfig, FileLocation, HistoryQuery, MediaLanePurpose, MediaPool, MtprotoBackend,
-    OriginRef, PeerIdKind, PeerRefData, ProtocolError, ProxyConfig, TakeoutConfig,
-    validate_download_chunk,
+    BackendConfig, FileLocation, HistoryQuery, MediaPool, MtprotoBackend, OriginRef, PeerIdKind,
+    PeerRefData, ProtocolError, ProxyConfig, TakeoutConfig, validate_download_chunk,
 };
 use tdl_testkit::mock_dc::MockMessageSpec;
 use tdl_testkit::{MockHttpProxy, MockHttpsProxy, MockSocks5Proxy, MockTelegramCluster};
@@ -33,10 +32,7 @@ async fn poc_1_true_multi_connection_same_dc_prefers_media_only() {
         let b = Arc::clone(&backend);
         let l = loc.clone();
         set.spawn(async move {
-            let lease = b
-                .acquire_lane(1, MediaLanePurpose::Download)
-                .await
-                .expect("acquire lane");
+            let lease = b.acquire_lane(1).await.expect("acquire lane");
             assert!(lease.is_media_only, "lane should target media_only DC");
             let offset = chunk_idx * 524_288;
             let chunk = b
@@ -96,10 +92,7 @@ async fn poc_2_multi_dc_file_migrate_exports_and_imports_auth() {
         .await
         .expect("connect");
 
-    let lease_dc1 = backend
-        .acquire_lane(1, MediaLanePurpose::Download)
-        .await
-        .expect("dc1 lane");
+    let lease_dc1 = backend.acquire_lane(1).await.expect("dc1 lane");
     let err = backend
         .get_file_chunk(&lease_dc1, &loc, 0, 524_288, false, false, None)
         .await
@@ -108,10 +101,7 @@ async fn poc_2_multi_dc_file_migrate_exports_and_imports_auth() {
     drop(lease_dc1);
 
     // Acquiring lane on foreign DC 2 automatically executes exportAuthorization + importAuthorization.
-    let lease_dc2 = backend
-        .acquire_lane(2, MediaLanePurpose::Download)
-        .await
-        .expect("dc2 lane");
+    let lease_dc2 = backend.acquire_lane(2).await.expect("dc2 lane");
     let migrated_loc = loc.with_dc_id(2);
     let chunk = backend
         .get_file_chunk(&lease_dc2, &migrated_loc, 0, 524_288, false, false, None)
@@ -159,12 +149,7 @@ async fn poc_4_pipelined_uploads_small_and_big_files() {
     // 4a. Small file (2 MiB <= 10 MiB) pipelined >= 2 in-flight parts on 1 lane via saveFilePart
     let small_data = MockTelegramCluster::deterministic_bytes(2 * 1024 * 1024, 0x33);
     let small_id = 3001i64;
-    let lease = Arc::new(
-        backend
-            .acquire_lane(1, MediaLanePurpose::Upload)
-            .await
-            .expect("upload lane"),
-    );
+    let lease = Arc::new(backend.acquire_lane(1).await.expect("upload lane"));
     let mut set = JoinSet::new();
     for (idx, part) in small_data.chunks(524_288).enumerate() {
         let b = Arc::clone(&backend);
@@ -201,10 +186,7 @@ async fn poc_4_pipelined_uploads_small_and_big_files() {
         let b = Arc::clone(&backend);
         let bytes = part.to_vec();
         big_set.spawn(async move {
-            let lease = b
-                .acquire_lane(1, MediaLanePurpose::Upload)
-                .await
-                .expect("big lane");
+            let lease = b.acquire_lane(1).await.expect("big lane");
             b.save_big_file_part(&lease, big_id, idx as i32, total_parts, bytes)
                 .await
                 .expect("save_big_file_part");
@@ -271,10 +253,7 @@ async fn poc_5_media_groups_concurrent_without_deadlock() {
         let b = Arc::clone(&backend);
         set.spawn(async move {
             let media = msg.media.expect("media");
-            let lease = b
-                .acquire_lane(media.location.dc_id(), MediaLanePurpose::Download)
-                .await
-                .expect("lane");
+            let lease = b.acquire_lane(media.location.dc_id()).await.expect("lane");
             let chunk = b
                 .get_file_chunk(&lease, &media.location, 0, 524_288, false, false, None)
                 .await
@@ -311,10 +290,7 @@ async fn poc_6_proxy_tunneling_socks5_http_and_strict_https() {
     )
     .await
     .expect("socks5 connect");
-    let lease = b_socks
-        .acquire_lane(1, MediaLanePurpose::Download)
-        .await
-        .expect("socks5 lane");
+    let lease = b_socks.acquire_lane(1).await.expect("socks5 lane");
     let chunk = b_socks
         .get_file_chunk(&lease, &loc, 0, 65_536, false, false, None)
         .await
@@ -335,10 +311,7 @@ async fn poc_6_proxy_tunneling_socks5_http_and_strict_https() {
     )
     .await
     .expect("http connect");
-    let lease = b_http
-        .acquire_lane(1, MediaLanePurpose::Download)
-        .await
-        .expect("http lane");
+    let lease = b_http.acquire_lane(1).await.expect("http lane");
     let chunk = b_http
         .get_file_chunk(&lease, &loc, 0, 65_536, false, false, None)
         .await
@@ -385,10 +358,7 @@ async fn poc_6_proxy_tunneling_socks5_http_and_strict_https() {
     )
     .await
     .expect("https trusted connect");
-    let lease = b_trusted
-        .acquire_lane(1, MediaLanePurpose::Download)
-        .await
-        .expect("https lane");
+    let lease = b_trusted.acquire_lane(1).await.expect("https lane");
     let chunk = b_trusted
         .get_file_chunk(&lease, &loc, 0, 65_536, false, false, None)
         .await
@@ -418,10 +388,7 @@ async fn poc_7_cancellation_drops_leases_and_resumes_cleanly() {
     let mut buffer = vec![0u8; payload.len()];
     let mut done_offsets = Vec::new();
     for idx in 0..2u64 {
-        let lease = backend
-            .acquire_lane(1, MediaLanePurpose::Download)
-            .await
-            .expect("lane");
+        let lease = backend.acquire_lane(1).await.expect("lane");
         let off = idx * 524_288;
         let chunk = backend
             .get_file_chunk(&lease, &loc, off, 524_288, false, false, None)
@@ -436,10 +403,7 @@ async fn poc_7_cancellation_drops_leases_and_resumes_cleanly() {
 
     // Resume remaining chunks
     for idx in 2..4u64 {
-        let lease = backend
-            .acquire_lane(1, MediaLanePurpose::Download)
-            .await
-            .expect("resume lane");
+        let lease = backend.acquire_lane(1).await.expect("resume lane");
         let off = idx * 524_288;
         let chunk = backend
             .get_file_chunk(&lease, &loc, off, 524_288, false, false, None)
@@ -498,10 +462,7 @@ async fn poc_8_file_reference_expired_refreshes_and_succeeds() {
         file_reference: stale_ref,
         thumb_size: None,
     };
-    let lease = backend
-        .acquire_lane(1, MediaLanePurpose::Download)
-        .await
-        .expect("lane");
+    let lease = backend.acquire_lane(1).await.expect("lane");
     let err = backend
         .get_file_chunk(&lease, &stale_loc, 0, 65_536, false, false, None)
         .await
@@ -536,10 +497,7 @@ async fn poc_9_rate_limits_flood_wait_and_premium_wait() {
     let backend = tdl_protocol::GrammersBackend::connect(session, BackendConfig::default())
         .await
         .expect("connect");
-    let lease = backend
-        .acquire_lane(1, MediaLanePurpose::Download)
-        .await
-        .expect("lane");
+    let lease = backend.acquire_lane(1).await.expect("lane");
 
     cluster
         .faults
@@ -622,10 +580,7 @@ async fn poc_10_invoke_with_takeout_wraps_history_and_get_file() {
         .expect("get_history with takeout");
     assert_eq!(hist.len(), 1);
 
-    let lease = backend
-        .acquire_lane(1, MediaLanePurpose::Download)
-        .await
-        .expect("lane");
+    let lease = backend.acquire_lane(1).await.expect("lane");
     let chunk = backend
         .get_file_chunk(&lease, &loc, 0, 65_536, false, false, Some(tid))
         .await

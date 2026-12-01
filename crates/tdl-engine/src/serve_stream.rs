@@ -6,8 +6,7 @@ use bytes::Bytes;
 use serde::{Deserialize, Serialize};
 use tdl_core::{ChunkAlign, MediaDescriptor, ONE_MIB, validate_download_chunk};
 use tdl_protocol::{
-    CdnRedirectInfo, FileLocation, MAX_DOWNLOAD_CHUNK_SIZE, MediaLanePurpose, ProtocolError,
-    TakeoutSessionId,
+    CdnRedirectInfo, FileLocation, MAX_DOWNLOAD_CHUNK_SIZE, ProtocolError, TakeoutSessionId,
 };
 use tokio::sync::{Mutex, RwLock};
 
@@ -292,7 +291,7 @@ impl ServeMediaRangeReader {
             } else {
                 match self
                     .pool
-                    .acquire_media_lane_proto(dc_id, MediaLanePurpose::Download, None, cancel)
+                    .acquire_media_lane_proto(dc_id, None, cancel)
                     .await?
                 {
                     Ok(lease) => {

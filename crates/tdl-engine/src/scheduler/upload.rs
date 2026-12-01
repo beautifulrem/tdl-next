@@ -9,8 +9,7 @@ use tdl_core::{
     validate_upload_part,
 };
 use tdl_protocol::{
-    MAX_UPLOAD_PART_SIZE, MediaLanePurpose, ProtocolError, UploadedFileDescriptor,
-    should_use_big_file,
+    MAX_UPLOAD_PART_SIZE, ProtocolError, UploadedFileDescriptor, should_use_big_file,
 };
 use tokio::sync::Mutex;
 use tokio::task::JoinSet;
@@ -411,12 +410,7 @@ impl TransferKernel {
             let started = Instant::now();
             let res = match self
                 .pool
-                .acquire_media_lane_proto(
-                    dc_id,
-                    MediaLanePurpose::Upload,
-                    Some(shared.task_id),
-                    &cancel,
-                )
+                .acquire_media_lane_proto(dc_id, Some(shared.task_id), &cancel)
                 .await?
             {
                 Ok(lease) => {

@@ -7,8 +7,7 @@ use grammers_crypto::AuthKey;
 use grammers_tl_types::{self as tl, Cursor, Deserializable, Identifiable, Serializable};
 use sha2::{Digest as _, Sha256};
 use tdl_protocol::{
-    BackendConfig, GrammersBackend, MediaLanePurpose, MediaPool, MtprotoBackend, ProtocolError,
-    TakeoutConfig,
+    BackendConfig, GrammersBackend, MediaPool, MtprotoBackend, ProtocolError, TakeoutConfig,
 };
 use tdl_testkit::crypto_server::{
     FullServerTransport, PlainDhState, TEST_DH_PRIME, TestRsaKeypair, server_decrypt_v2,
@@ -221,20 +220,14 @@ async fn dc4_discovery_migration_and_media_download() {
     assert!(table.preferred_media_addr(4, false).is_some());
 
     // Asking DC 1 media lane for a file seeded on DC 4 returns FILE_MIGRATE_4 and records triggered_history.
-    let dc1_lease = backend
-        .acquire_lane(1, MediaLanePurpose::Download)
-        .await
-        .expect("dc1 lease");
+    let dc1_lease = backend.acquire_lane(1).await.expect("dc1 lease");
     let err = backend
         .get_file_chunk(&dc1_lease, &loc, 0, 65_536, false, false, None)
         .await
         .expect_err("expected FILE_MIGRATE_4");
     assert_eq!(err, ProtocolError::FileMigrate { dc_id: 4 });
 
-    let dc4_lease = backend
-        .acquire_lane(4, MediaLanePurpose::Download)
-        .await
-        .expect("dc4 lease");
+    let dc4_lease = backend.acquire_lane(4).await.expect("dc4 lease");
     assert!(dc4_lease.is_media_only);
     let chunk = backend
         .get_file_chunk(&dc4_lease, &loc, 0, 65_536, false, false, None)
@@ -290,10 +283,7 @@ async fn generic_fault_fifo_pass_then_rules_and_clear_preserves_history() {
     let backend = GrammersBackend::connect(session, BackendConfig::default())
         .await
         .expect("connect");
-    let lease = backend
-        .acquire_lane(1, MediaLanePurpose::Download)
-        .await
-        .expect("lease");
+    let lease = backend.acquire_lane(1).await.expect("lease");
 
     // 1st call hits Pass -> succeeds AND enqueues FLOOD_WAIT_2
     let first = backend

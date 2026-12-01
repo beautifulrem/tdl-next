@@ -14,7 +14,7 @@ use crate::cdn::{RsaPublicKeyEntry, ensure_dc_auth_key, generate_media_only_auth
 use crate::error::ProtocolError;
 use crate::grammers_backend::{invoke_dc_with_timeout, tag_flood_dc};
 use crate::session::{MediaLaneSession, TdlSession};
-use crate::types::{LaneLease, MediaLanePurpose, MediaPoolMetrics};
+use crate::types::{LaneLease, MediaPoolMetrics};
 
 /// Configuration for the per-DC media lane pool.
 #[derive(Debug, Clone)]
@@ -257,7 +257,6 @@ impl MediaLanePool {
     pub(crate) async fn acquire_lane(
         &self,
         dc_id: i32,
-        _purpose: MediaLanePurpose,
     ) -> Result<(Arc<MediaLane>, LaneLease), ProtocolError> {
         let max_lanes = self.config.max_lanes_per_dc.max(1);
         let (mut pinned_addr, mut is_media_only) = self.resolve_lane_addr(dc_id).await?;
@@ -609,10 +608,7 @@ mod tests {
             pool.auth_exported.write().await.insert(2);
 
             // Seed idle lane 0 (`in_flight == 0`) just like after the initial probe chunk.
-            let (_, warmup_lease) = pool
-                .acquire_lane(2, MediaLanePurpose::Download)
-                .await
-                .expect("warmup acquire");
+            let (_, warmup_lease) = pool.acquire_lane(2).await.expect("warmup acquire");
             assert_eq!(warmup_lease.lane_index, 0);
             drop(warmup_lease);
 
@@ -625,14 +621,14 @@ mod tests {
             let b1 = Arc::clone(&barrier);
             let t1 = tokio::spawn(async move {
                 b1.wait().await;
-                p1.acquire_lane(2, MediaLanePurpose::Download).await
+                p1.acquire_lane(2).await
             });
 
             let p2 = Arc::clone(&pool);
             let b2 = Arc::clone(&barrier);
             let t2 = tokio::spawn(async move {
                 b2.wait().await;
-                p2.acquire_lane(2, MediaLanePurpose::Download).await
+                p2.acquire_lane(2).await
             });
 
             let ((lane_a, lease_a), (lane_b, lease_b)) = tokio::join!(

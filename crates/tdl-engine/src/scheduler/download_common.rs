@@ -3,9 +3,7 @@ use std::time::{Duration, Instant};
 use tdl_core::{
     Namespace, OriginRef, TakeoutSessionId, TransferId, TransferKind, TransferState, TransferTask,
 };
-use tdl_protocol::{
-    CdnRedirectInfo, DownloadChunk, FileLocation, MediaLanePurpose, MediaSummary, ProtocolError,
-};
+use tdl_protocol::{CdnRedirectInfo, DownloadChunk, FileLocation, MediaSummary, ProtocolError};
 use tokio::sync::Mutex;
 
 use super::TransferKernel;
@@ -124,12 +122,7 @@ impl TransferKernel {
         } else {
             match self
                 .pool
-                .acquire_media_lane_proto(
-                    dc_id,
-                    MediaLanePurpose::Download,
-                    Some(params.task_id),
-                    cancel,
-                )
+                .acquire_media_lane_proto(dc_id, Some(params.task_id), cancel)
                 .await?
             {
                 Ok(lease) => {

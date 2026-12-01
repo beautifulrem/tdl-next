@@ -4,9 +4,7 @@ use std::time::Instant;
 use grammers_mtproto::MAX_REQUEST_SIZE;
 use grammers_tl_types::{self as tl, Serializable};
 use sha2::{Digest as _, Sha256};
-use tdl_protocol::{
-    BackendConfig, GrammersBackend, MAX_DOWNLOAD_CHUNK_SIZE, MediaLanePurpose, MediaPool,
-};
+use tdl_protocol::{BackendConfig, GrammersBackend, MAX_DOWNLOAD_CHUNK_SIZE, MediaPool};
 use tdl_testkit::MockTelegramCluster;
 use tokio::task::JoinSet;
 
@@ -63,10 +61,7 @@ async fn poc_chunk_512kib_vs_1mib_framing_and_throughput() {
             let b = Arc::clone(&backend);
             let l = loc.clone();
             set.spawn(async move {
-                let lease = b
-                    .acquire_lane(1, MediaLanePurpose::Download)
-                    .await
-                    .expect("acquire lane");
+                let lease = b.acquire_lane(1).await.expect("acquire lane");
                 let offset = (idx * MAX_DOWNLOAD_CHUNK_SIZE as usize) as u64;
                 let chunk = b
                     .get_file_chunk(

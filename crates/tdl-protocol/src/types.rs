@@ -222,13 +222,6 @@ pub struct CdnRedirectInfo {
     pub location: Option<FileLocation>,
 }
 
-/// Purpose for acquiring a media connection lane.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum MediaLanePurpose {
-    Download,
-    Upload,
-}
-
 /// RAII lease on an isolated media lane socket.
 #[derive(Debug)]
 pub struct LaneLease {

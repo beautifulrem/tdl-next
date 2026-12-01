@@ -7,11 +7,11 @@ use std::time::Duration;
 use tdl_protocol::{
     AppConfigHints, AuthOutcome, CdnRedirectInfo, CodeToken, DcEndpointTable, DcOptionInfo,
     DialogSummary, DownloadChunk, ExportedAuth, FileLocation, ForumTopicSummary, ForwardRequest,
-    HistoryQuery, LaneLease, LinkTarget, MediaLanePurpose, MediaPool, MediaPoolMetrics,
-    MediaSummary, MessageSummary, MtprotoBackend, OriginRef, ParsedLink, ParticipantFilter,
-    PasswordChallenge, PeerIdKind, PeerRefData, ProtocolError, ProxyConfig, QrLoginStep,
-    SendExistingMediaRequest, SendMediaRequest, SendTextRequest, SessionSnapshot,
-    SnapshotUpdatesState, TakeoutConfig, TakeoutSessionId, UserSummary, async_trait,
+    HistoryQuery, LaneLease, LinkTarget, MediaPool, MediaPoolMetrics, MediaSummary, MessageSummary,
+    MtprotoBackend, OriginRef, ParsedLink, ParticipantFilter, PasswordChallenge, PeerIdKind,
+    PeerRefData, ProtocolError, ProxyConfig, QrLoginStep, SendExistingMediaRequest,
+    SendMediaRequest, SendTextRequest, SessionSnapshot, SnapshotUpdatesState, TakeoutConfig,
+    TakeoutSessionId, UserSummary, async_trait,
 };
 
 /// Deterministic payload byte matching `((offset * 31 + 7) & 0xff)`.
@@ -128,11 +128,7 @@ pub trait InMemHooks: Send + Sync {
         None
     }
 
-    async fn on_acquire_lane(
-        &self,
-        _dc_id: i32,
-        _purpose: MediaLanePurpose,
-    ) -> Option<Result<LaneLease, ProtocolError>> {
+    async fn on_acquire_lane(&self, _dc_id: i32) -> Option<Result<LaneLease, ProtocolError>> {
         None
     }
 
@@ -260,12 +256,8 @@ impl<H: InMemHooks> InMemHooks for Arc<H> {
         (**self).on_init_takeout(config).await
     }
 
-    async fn on_acquire_lane(
-        &self,
-        dc_id: i32,
-        purpose: MediaLanePurpose,
-    ) -> Option<Result<LaneLease, ProtocolError>> {
-        (**self).on_acquire_lane(dc_id, purpose).await
+    async fn on_acquire_lane(&self, dc_id: i32) -> Option<Result<LaneLease, ProtocolError>> {
+        (**self).on_acquire_lane(dc_id).await
     }
 
     async fn on_get_file_chunk(
@@ -738,12 +730,8 @@ impl<H: InMemHooks> MtprotoBackend for InMemBackend<H> {
 
 #[async_trait]
 impl<H: InMemHooks> MediaPool for InMemBackend<H> {
-    async fn acquire_lane(
-        &self,
-        dc_id: i32,
-        purpose: MediaLanePurpose,
-    ) -> Result<LaneLease, ProtocolError> {
-        if let Some(res) = self.hooks.on_acquire_lane(dc_id, purpose).await {
+    async fn acquire_lane(&self, dc_id: i32) -> Result<LaneLease, ProtocolError> {
+        if let Some(res) = self.hooks.on_acquire_lane(dc_id).await {
             return res;
         }
         let tag = self.lane_seq.fetch_add(1, Ordering::Relaxed);

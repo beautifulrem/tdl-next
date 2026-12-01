@@ -2,9 +2,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use tdl_core::{BIG_FILE_THRESHOLD, TransferId};
-use tdl_protocol::{
-    AppConfigHints, LaneLease, MediaLanePurpose, MediaPool, MtprotoBackend, ProtocolError,
-};
+use tdl_protocol::{AppConfigHints, LaneLease, MediaPool, MtprotoBackend, ProtocolError};
 use tokio::sync::{Notify, OnceCell, OwnedSemaphorePermit, RwLock, Semaphore};
 
 use crate::adaptive::AdaptiveConcurrencyController;
@@ -262,7 +260,6 @@ impl DcPoolCoordinator {
     pub async fn acquire_media_lane_proto(
         &self,
         dc_id: i32,
-        purpose: MediaLanePurpose,
         task_id: Option<TransferId>,
         cancel: &CancelToken,
     ) -> Result<Result<LaneLease, ProtocolError>, EngineError> {
@@ -273,7 +270,7 @@ impl DcPoolCoordinator {
             return Err(EngineError::Canceled);
         }
         let res = tokio::select! {
-            res = self.media_pool.acquire_lane(dc_id, purpose) => res,
+            res = self.media_pool.acquire_lane(dc_id) => res,
             () = cancel.cancelled() => return Err(EngineError::Canceled),
         };
         Ok(res)

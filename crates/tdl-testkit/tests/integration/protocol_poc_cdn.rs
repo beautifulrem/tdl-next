@@ -1,6 +1,6 @@
 use tdl_protocol::{
-    BackendConfig, CdnRedirectInfo, LinkTarget, MediaLanePurpose, MediaPool, MtprotoBackend,
-    PeerIdKind, PeerRefData, ProtocolError, ProxyConfig,
+    BackendConfig, CdnRedirectInfo, LinkTarget, MediaPool, MtprotoBackend, PeerIdKind, PeerRefData,
+    ProtocolError, ProxyConfig,
 };
 use tdl_testkit::{MockSocks5Proxy, MockTelegramCluster};
 
@@ -21,10 +21,7 @@ async fn poc_11_cdn_aes_ctr_file_hash_tamper_and_master_fallback() {
     let backend = tdl_protocol::GrammersBackend::connect(session, BackendConfig::default())
         .await
         .expect("connect");
-    let lease = backend
-        .acquire_lane(1, MediaLanePurpose::Download)
-        .await
-        .expect("lane");
+    let lease = backend.acquire_lane(1).await.expect("lane");
 
     // 11a. Redirect from master DC
     let err = backend
@@ -87,10 +84,7 @@ async fn poc_12_cdn_sub_block_and_straddling_verify_tamper_and_fallback() {
     let backend = tdl_protocol::GrammersBackend::connect(session, BackendConfig::default())
         .await
         .expect("connect");
-    let lease = backend
-        .acquire_lane(1, MediaLanePurpose::Download)
-        .await
-        .expect("lane");
+    let lease = backend.acquire_lane(1).await.expect("lane");
 
     let err = backend
         .get_file_chunk(&lease, &loc, 0, 524_288, false, true, None)
@@ -222,7 +216,7 @@ async fn poc_13_set_proxy_updates_media_lane_pool_main_handle_for_foreign_dc() {
     // Acquiring a foreign DC 2 lane after set_proxy must use the NEW proxied main_handle
     // for auth.exportAuthorization and dial DC 2 through the proxy.
     let lease_dc2 = backend
-        .acquire_lane(2, MediaLanePurpose::Download)
+        .acquire_lane(2)
         .await
         .expect("acquire foreign DC 2 lane after set_proxy");
     let chunk = backend
@@ -278,10 +272,7 @@ async fn poc_14_resolve_peer_channel_cache_and_upload_part_validation() {
         "cached channel peer should not call channels.getChannels"
     );
 
-    let lease = backend
-        .acquire_lane(1, MediaLanePurpose::Upload)
-        .await
-        .expect("upload lane");
+    let lease = backend.acquire_lane(1).await.expect("upload lane");
 
     let err_small = backend
         .save_file_part(&lease, 9001, -1, vec![1u8; 1024])
@@ -334,10 +325,7 @@ async fn poc_15_cdn_empty_and_block_aligned_truncation_fallback() {
     let backend = tdl_protocol::GrammersBackend::connect(session, BackendConfig::default())
         .await
         .expect("connect");
-    let lease = backend
-        .acquire_lane(1, MediaLanePurpose::Download)
-        .await
-        .expect("lane");
+    let lease = backend.acquire_lane(1).await.expect("lane");
 
     let err = backend
         .get_file_chunk(&lease, &loc, 0, 262_144, false, true, None)
@@ -464,10 +452,7 @@ async fn poc_16_cdn_missing_hashes_empty_response_fallback() {
     let backend = tdl_protocol::GrammersBackend::connect(session, BackendConfig::default())
         .await
         .expect("connect");
-    let lease = backend
-        .acquire_lane(1, MediaLanePurpose::Download)
-        .await
-        .expect("lane");
+    let lease = backend.acquire_lane(1).await.expect("lane");
 
     let err = backend
         .get_file_chunk(&lease, &loc, 0, 65_536, false, true, None)
@@ -553,10 +538,7 @@ async fn poc_13_cdn_pooled_socket_timeout_evicts_and_forces_fresh_retry() {
     )
     .await
     .expect("connect");
-    let lease = backend
-        .acquire_lane(1, MediaLanePurpose::Download)
-        .await
-        .expect("lane");
+    let lease = backend.acquire_lane(1).await.expect("lane");
 
     let err = backend
         .get_file_chunk(&lease, &loc, 0, 524_288, false, true, None)
