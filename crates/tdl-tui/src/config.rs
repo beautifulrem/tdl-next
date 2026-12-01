@@ -122,7 +122,7 @@ impl TuiColorMode {
     }
 }
 
-/// Configuration for [`crate::run_tui`] and [`crate::TuiApp`].
+/// Configuration for [`crate::run_tui_with_backend`] and [`crate::TuiApp`].
 #[derive(Debug, Clone)]
 pub struct TuiConfig {
     pub namespace: Namespace,

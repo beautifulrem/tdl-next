@@ -280,14 +280,9 @@ impl TuiApp {
     }
 
     /// Moves effect time forward; the run loop calls this at frame pace while
-    /// [`Self::effects_live`] holds.
+    /// an effect is live.
     pub fn advance_effects(&mut self, dt: std::time::Duration) {
         self.fx.advance(dt);
-    }
-
-    /// Whether an effect is running and wants frames.
-    pub fn effects_live(&self) -> bool {
-        self.fx.is_live()
     }
 
     /// Bytes done and total for a task, preferring live progress over the persisted bitmap.

@@ -26,51 +26,29 @@ use std::time::{Duration, Instant};
 use crossterm::event::Event;
 use tdl_engine::{CancelToken, EngineHandle};
 use tdl_protocol::GrammersBackend;
-use tdl_storage::StorageHandle;
 
 pub use config::{TuiColorMode, TuiConfig, TuiView};
 pub use error::{TuiError, TuiExit};
 pub use state::{
-    AccountEntry, AuthModal, ChatEntry, ChatsPaneFocus, RateLimitRecord, RenderHitboxes,
-    StatusBanner, TuiApp, UiCommand, WorkerUpdate,
+    AuthModal, ChatEntry, ChatsPaneFocus, RateLimitRecord, StatusBanner, TuiApp, UiCommand,
+    WorkerUpdate,
 };
 pub use terminal::{TerminalGuard, ensure_tty};
 pub use theme::{Gradient, TuiTheme};
 pub use ui::render;
 pub use worker::{WorkerHandle, spawn_worker, spawn_worker_with_backend};
 
-/// Launches the fullscreen TUI using `engine` and an explicit `storage` handle.
+/// Launches the fullscreen TUI over `engine` and its storage.
 ///
 /// Checks that stdin/stdout are interactive TTYs (`Err(TuiError::NotATty)` otherwise),
 /// enters raw mode & alternate screen via [`TerminalGuard`], installs a chained panic hook,
-/// handles `SIGINT`/`SIGTERM` cleanly, and restores terminal state before returning.
-pub async fn run_tui(
-    engine: Arc<EngineHandle>,
-    storage: StorageHandle,
-    config: TuiConfig,
-    cancel: CancelToken,
-) -> Result<TuiExit, TuiError> {
-    run_tui_inner(engine, None, None, storage, config, cancel).await
-}
-
-/// Launches the fullscreen TUI while transferring lifecycle ownership of `initial_backend`
-/// and preserving `ntp_server` across runtime namespace switches.
+/// handles `SIGINT`/`SIGTERM`/`SIGHUP` cleanly, and restores terminal state before returning.
+/// The worker takes over `initial_backend`'s lifecycle and keeps `ntp_server` across
+/// account switches.
 pub async fn run_tui_with_backend(
     engine: Arc<EngineHandle>,
     initial_backend: Option<Arc<GrammersBackend>>,
     ntp_server: Option<String>,
-    config: TuiConfig,
-    cancel: CancelToken,
-) -> Result<TuiExit, TuiError> {
-    let storage = engine.storage().clone();
-    run_tui_inner(engine, initial_backend, ntp_server, storage, config, cancel).await
-}
-
-async fn run_tui_inner(
-    engine: Arc<EngineHandle>,
-    initial_backend: Option<Arc<GrammersBackend>>,
-    ntp_server: Option<String>,
-    storage: StorageHandle,
     config: TuiConfig,
     cancel: CancelToken,
 ) -> Result<TuiExit, TuiError> {
@@ -99,12 +77,13 @@ async fn run_tui_inner(
     }
 
     let worker_cancel = cancel.child_token();
+    let storage = engine.storage().clone();
     let mut worker = spawn_worker_with_backend(
         engine,
         initial_backend,
         ntp_server,
         storage,
-        config.clone(),
+        config,
         worker_cancel.clone(),
     );
 
@@ -116,7 +95,7 @@ async fn run_tui_inner(
         #[cfg(unix)]
         sighup: Some(sighup),
     };
-    let exit = run_event_loop(&mut guard, &mut app, &mut worker, &config, &cancel, signals).await;
+    let exit = run_event_loop(&mut guard, &mut app, &mut worker, &cancel, signals).await;
 
     guard.restore();
     shutdown_worker(&worker_cancel, &mut worker.join_handle).await;
@@ -145,7 +124,6 @@ async fn run_event_loop(
     guard: &mut TerminalGuard,
     app: &mut TuiApp,
     worker: &mut WorkerHandle,
-    config: &TuiConfig,
     cancel: &CancelToken,
     signals: EventSignals,
 ) -> Result<TuiExit, TuiError> {
@@ -178,7 +156,7 @@ async fn run_event_loop(
     }
     // Declared before `run_event_loop_with_terminal` consumes `ev_rx`, so `ev_rx`
     // drops first (unblocking any `blocking_send`), then `stop_guard` joins the
-    // input thread (bounded wait, see `join_now`) before `run_tui` calls `guard.restore()`.
+    // input thread (bounded wait, see `join_now`) before the caller restores the terminal.
     let mut stop_guard = StopOnDrop {
         stop: Arc::clone(&input_stop),
         handle: None,
@@ -213,16 +191,9 @@ async fn run_event_loop(
         })?;
     stop_guard.handle = Some(input_thread);
 
-    let exit = run_event_loop_with_terminal(
-        guard.terminal_mut(),
-        app,
-        worker,
-        config,
-        cancel,
-        ev_rx,
-        signals,
-    )
-    .await;
+    let exit =
+        run_event_loop_with_terminal(guard.terminal_mut(), app, worker, cancel, ev_rx, signals)
+            .await;
     stop_guard.join_now();
     exit
 }
@@ -250,7 +221,6 @@ async fn run_event_loop_with_terminal<B>(
     terminal: &mut ratatui::Terminal<B>,
     app: &mut TuiApp,
     worker: &mut WorkerHandle,
-    config: &TuiConfig,
     cancel: &CancelToken,
     mut ev_rx: tokio::sync::mpsc::Receiver<std::io::Result<Event>>,
     #[cfg_attr(
@@ -267,8 +237,8 @@ where
     B: ratatui::backend::Backend,
     B::Error: std::fmt::Display,
 {
-    let tick_dur = config.tick_rate.max(Duration::from_millis(16));
-    let metrics_dur = config.metrics_poll_rate.max(Duration::from_millis(200));
+    let tick_dur = app.config.tick_rate.max(Duration::from_millis(16));
+    let metrics_dur = app.config.metrics_poll_rate.max(Duration::from_millis(200));
     let mut tick_interval = tokio::time::interval(tick_dur);
     let mut metrics_interval =
         tokio::time::interval_at(tokio::time::Instant::now() + metrics_dur, metrics_dur);
@@ -286,7 +256,7 @@ where
 
     loop {
         let mut draw_now = false;
-        let was_live = app.effects_live();
+        let was_live = app.fx.is_live();
         let was_splash = app.fx.splash_showing();
 
         #[cfg(unix)]
@@ -343,7 +313,7 @@ where
                     }
                 }
             }
-            _ = frame_interval.tick(), if app.effects_live() => {
+            _ = frame_interval.tick(), if app.fx.is_live() => {
                 let now = Instant::now();
                 app.advance_effects(now.saturating_duration_since(last_fx).min(Duration::from_millis(100)));
                 last_fx = now;
@@ -351,7 +321,7 @@ where
             }
             _ = tick_interval.tick() => {
                 dirty |= app.on_tick();
-                if !app.effects_live() {
+                if !app.fx.is_live() {
                     last_fx = Instant::now();
                 }
                 if matches!(app.auth_modal, Some(AuthModal::QrLogin { ref login_url, .. }) if !login_url.is_empty())
@@ -376,7 +346,7 @@ where
             }
         }
 
-        if (was_live && !app.effects_live()) || (was_splash && !app.fx.splash_showing()) {
+        if (was_live && !app.fx.is_live()) || (was_splash && !app.fx.splash_showing()) {
             // Repaint everything once so the UI lands whole rather than in dissolve-sized
             // pieces. `Terminal::clear` would query the cursor position, so clear by hand and
             // reset both buffers.
@@ -550,7 +520,6 @@ mod tests {
                 &mut terminal,
                 &mut app,
                 &mut worker,
-                &cfg,
                 &cancel,
                 ev_rx,
                 EventSignals {
@@ -604,7 +573,6 @@ mod tests {
             &mut terminal,
             &mut app,
             &mut worker,
-            &cfg,
             &cancel,
             ev_rx,
             EventSignals {
@@ -637,7 +605,7 @@ mod tests {
         use tdl_core::{AppConfig, TransferKind, TransferState, TransferTask};
         use tdl_engine::EngineConfig;
         use tdl_protocol::{BackendConfig, MediaPool, MtprotoBackend};
-        use tdl_storage::{SecretBackendMode, SecretStore, StorageOptions};
+        use tdl_storage::{SecretBackendMode, SecretStore, StorageHandle, StorageOptions};
         use tdl_testkit::{GenericFaultAction, GenericFaultRule, MockTelegramCluster};
 
         let cluster = MockTelegramCluster::start().await;

@@ -7,7 +7,9 @@ use tdl_engine::{CancelToken, EngineConfig, EngineHandle};
 use tdl_protocol::{BackendConfig, GrammersBackend, MtprotoBackend};
 use tdl_storage::{SecretBackendMode, SecretStore, StorageHandle, StorageOptions};
 use tdl_testkit::{MockChannelSpec, MockTelegramCluster};
-use tdl_tui::{TerminalGuard, TuiColorMode, TuiConfig, TuiError, TuiTheme, render, run_tui};
+use tdl_tui::{
+    TerminalGuard, TuiColorMode, TuiConfig, TuiError, TuiTheme, render, run_tui_with_backend,
+};
 use tempfile::tempdir;
 
 fn run_child(mode: &str) -> ExitCode {
@@ -84,14 +86,14 @@ fn run_child(mode: &str) -> ExitCode {
         };
         let cancel = CancelToken::new();
 
-        match run_tui(engine, storage, tui_cfg, cancel).await {
+        match run_tui_with_backend(engine, None, None, tui_cfg, cancel).await {
             Ok(exit) => {
                 let code = u8::try_from(exit.exit_code()).unwrap_or(1);
                 ExitCode::from(code)
             }
             Err(TuiError::NotATty) => ExitCode::from(2),
             Err(err) => {
-                eprintln!("run_tui failed: {err}");
+                eprintln!("run_tui_with_backend failed: {err}");
                 ExitCode::from(3)
             }
         }

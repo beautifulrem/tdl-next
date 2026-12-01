@@ -19,7 +19,7 @@ impl TuiExit {
     }
 }
 
-/// Errors returned by [`crate::run_tui`] and terminal lifecycle helpers.
+/// Errors returned by [`crate::run_tui_with_backend`] and terminal lifecycle helpers.
 #[derive(Debug, Error)]
 pub enum TuiError {
     #[error("standard input/output is not an interactive terminal (TTY)")]
