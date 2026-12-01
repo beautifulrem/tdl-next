@@ -24,7 +24,9 @@ use tdl_engine::{
     update_check_disabled_by_env,
 };
 
-use crate::cli::{Commands, UpdateArgs};
+use crate::cli::{
+    AccountArgs, AccountCommands, ChatArgs, ChatCommands, Commands, TableOutputFormat, UpdateArgs,
+};
 use crate::commands::spawn_cancel_watcher;
 use crate::exit_code::CliExit;
 use crate::output::{OutputConfig, write_stderr_line};
@@ -47,6 +49,13 @@ pub(crate) enum Quiet {
 /// Whether `cmd` may end with an update notice.
 pub(crate) fn command_allows_notice(cmd: &Commands) -> bool {
     match cmd {
+        // `ls -o json|jsonl` is output for a script, like the global `--json`.
+        Commands::Account(AccountArgs {
+            command: AccountCommands::Ls(ls),
+        }) => ls.output == TableOutputFormat::Table,
+        Commands::Chat(ChatArgs {
+            command: ChatCommands::Ls(ls),
+        }) => ls.output == TableOutputFormat::Table,
         Commands::Login(_)
         | Commands::Account(_)
         | Commands::Logout(_)
@@ -450,6 +459,8 @@ mod tests {
             &["tdln", "version"],
             &["tdln", "completion", "zsh"],
             &["tdln", "extension", "list"],
+            &["tdln", "account", "ls", "-o", "json"],
+            &["tdln", "chat", "ls", "--output", "jsonl"],
         ] {
             assert!(!command_allows_notice(&parse(args)), "{args:?}");
         }
