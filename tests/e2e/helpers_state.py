@@ -3,6 +3,7 @@ from __future__ import annotations
 import os
 import re
 import sqlite3
+import time
 from collections.abc import Mapping, Sequence
 from pathlib import Path
 from typing import TYPE_CHECKING
@@ -16,6 +17,7 @@ from harness.fixtures import (
 from harness.mock_dc_client import MockMessage, MultiDcMockCluster
 from harness.pty_driver import PtySession
 from helpers_cluster import seed_file
+from helpers_media import part_files
 
 if TYPE_CHECKING:
     from conftest import Sandbox
@@ -28,6 +30,7 @@ __all__ = [
     "login_via_code_pty",
     "seed_authenticated_env",
     "seed_mock_media",
+    "wait_chunks_committed",
     "write_corrupted_tdata",
     "write_custom_zstd_backup",
     "write_zstd_bomb_backup_tdl",
@@ -137,6 +140,53 @@ def inspect_sqlite_wal_and_integrity(db_path: Path) -> tuple[str, str]:
         return journal_mode, integrity
     finally:
         conn.close()
+
+
+def _committed_bytes(sandbox: Sandbox, out_dir: Path) -> int:
+    """Largest `chunk_bitmaps.completed_bytes` of a task staging its `.part` in `out_dir`."""
+    out_root = out_dir.resolve()
+    best = -1
+    for db in find_sqlite_dbs(sandbox):
+        conn = sqlite3.connect(f"file:{db}?mode=ro", uri=True, timeout=1.0)
+        try:
+            rows = conn.execute(
+                "SELECT t.staging_path, b.completed_bytes FROM chunk_bitmaps b "
+                "JOIN tasks t ON t.id = b.task_id"
+            ).fetchall()
+        except sqlite3.OperationalError:
+            continue
+        finally:
+            conn.close()
+        for staging_path, completed in rows:
+            if staging_path and Path(staging_path).resolve().is_relative_to(out_root):
+                best = max(best, int(completed))
+    return best
+
+
+def wait_chunks_committed(
+    sandbox: Sandbox,
+    out_dir: Path,
+    *,
+    min_bytes: int = 1,
+    timeout: float = 10.0,
+) -> int:
+    """Wait until a download into `out_dir` has `min_bytes` durably recorded, then return the count.
+
+    tdln flushes chunk bitmaps to SQLite in batches, so a chunk the mock has served
+    survives SIGKILL only once its `chunk_bitmaps` row says so. `min_bytes=0` waits
+    for the task row and its `.part` file alone. Raises `TimeoutError` otherwise.
+    """
+    deadline = time.monotonic() + timeout
+    while True:
+        committed = _committed_bytes(sandbox, out_dir)
+        if committed >= min_bytes and part_files(out_dir):
+            return committed
+        if time.monotonic() >= deadline:
+            raise TimeoutError(
+                f"Timed out after {timeout}s waiting for >= {min_bytes} committed bytes in "
+                f"{out_dir}: committed={committed}, part files={part_files(out_dir)}"
+            )
+        time.sleep(0.02)
 
 
 def write_corrupted_tdata(root_dir: Path, mode: str) -> Path:

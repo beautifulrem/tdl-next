@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import re
 import signal
-import time
 from pathlib import Path
 from typing import TYPE_CHECKING
 
@@ -20,6 +19,7 @@ from helpers_pty import (
     wait_for_cluster_rpc,
 )
 from helpers_media import assert_tui_clean_exit, part_files
+from helpers_state import wait_chunks_committed
 
 if TYPE_CHECKING:
     from conftest import Sandbox
@@ -146,7 +146,7 @@ def test_t3_tui_ns_flag_transfers_view_and_sigterm_raw_mode_restore(
             env=cluster.dc_map_env(),
         )
         assert wait_for_cluster_rpc(cluster, "upload.getFile", timeout=10.0)
-        time.sleep(0.15)
+        wait_chunks_committed(sandbox, out_dir, min_bytes=0)
         runner.kill_and_collect(proc, sig=signal.SIGKILL, timeout=5.0)
         assert part_files(out_dir)
         cluster.faults.clear()

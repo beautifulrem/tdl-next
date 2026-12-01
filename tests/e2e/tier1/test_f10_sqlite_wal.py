@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import hashlib
 import signal
-import time
 from pathlib import Path
 from typing import TYPE_CHECKING
 
@@ -16,6 +15,7 @@ from helpers_state import (
     inspect_sqlite_wal_and_integrity,
     seed_authenticated_env,
     seed_mock_media,
+    wait_chunks_committed,
 )
 
 if TYPE_CHECKING:
@@ -23,27 +23,6 @@ if TYPE_CHECKING:
     from harness.cli import TdlRunner
 
 pytestmark = pytest.mark.tier1
-
-
-def _wait_for_first_chunk_and_part(
-    cluster: MultiDcMockCluster,
-    out_dir: Path,
-    *,
-    min_chunks: int = 1,
-    timeout: float = 10.0,
-) -> None:
-    deadline = time.monotonic() + timeout
-    while time.monotonic() < deadline:
-        fetched = sum(
-            1 for e in cluster.state.audit_log if e.rpc_name == "upload.getFile"
-        )
-        parts = list(out_dir.rglob("*.part"))
-        if fetched >= min_chunks and parts:
-            return
-        time.sleep(0.03)
-    raise TimeoutError(
-        f"Timed out waiting for >= {min_chunks} upload.getFile calls and .part file in {out_dir}"
-    )
 
 
 def test_f10_t1_sqlite_uses_wal_mode_and_passes_integrity_check(
@@ -104,9 +83,7 @@ def test_f10_t1_sigkill_mid_download_leaves_part_and_resumes_only_remaining_chun
             ["dl", "-u", "https://t.me/testchannel/11", "-t", "1", "-d", str(out_dir)],
             env=env,
         )
-        _wait_for_first_chunk_and_part(cluster, out_dir, min_chunks=1, timeout=10.0)
-        # Give SQLite WAL a brief moment to commit chunk 1 bitmap before SIGKILL
-        time.sleep(0.15)
+        wait_chunks_committed(sandbox, out_dir)
         runner.kill_and_collect(proc, signal.SIGKILL)
 
         assert list(out_dir.rglob("*.part")), "Expected .part file after SIGKILL mid-download"
@@ -166,8 +143,7 @@ def test_f10_t1_restart_flag_discards_partial_bitmap_and_redownloads(
             ["dl", "-u", "https://t.me/testchannel/11", "-t", "1", "-d", str(out_dir)],
             env=env,
         )
-        _wait_for_first_chunk_and_part(cluster, out_dir, min_chunks=1, timeout=10.0)
-        time.sleep(0.15)
+        wait_chunks_committed(sandbox, out_dir)
         runner.kill_and_collect(proc, signal.SIGKILL)
 
         cluster.faults.clear()
@@ -256,10 +232,12 @@ def test_f10_t1_concurrent_read_while_active_transfer_writes_wal(
             ["dl", "-u", "https://t.me/testchannel/11", "-t", "1", "-d", str(out_dir)],
             env=env,
         )
-        _wait_for_first_chunk_and_part(cluster, out_dir, min_chunks=1, timeout=10.0)
+        wait_chunks_committed(sandbox, out_dir)
 
-        read_res = runner.run(["account", "ls", "--json"], timeout=5.0).assert_ok()
-        assert read_res.duration_s < 5.0
+        # The read must not queue behind the writer: it has to finish while the
+        # download is still parked in its 1.5s stall, not after the download exits.
+        runner.run(["account", "ls", "--json"], timeout=5.0).assert_ok()
+        assert proc.poll() is None, "account ls only returned after the download finished"
 
         stdout_b, stderr_b = proc.communicate(timeout=20.0)
         assert proc.returncode == 0, (

@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import hashlib
 import signal
-import time
 from pathlib import Path
 from typing import TYPE_CHECKING
 
@@ -17,6 +16,7 @@ from helpers_state import (
     inspect_sqlite_wal_and_integrity,
     seed_authenticated_env,
     seed_mock_media,
+    wait_chunks_committed,
 )
 
 if TYPE_CHECKING:
@@ -24,27 +24,6 @@ if TYPE_CHECKING:
     from harness.cli import TdlRunner
 
 pytestmark = pytest.mark.tier2
-
-
-def _wait_until_chunk_and_part(
-    cluster: MultiDcMockCluster,
-    out_dir: Path,
-    *,
-    min_chunks: int,
-    timeout: float = 10.0,
-) -> None:
-    deadline = time.monotonic() + timeout
-    while time.monotonic() < deadline:
-        fetched = sum(
-            1 for e in cluster.state.audit_log if e.rpc_name == "upload.getFile"
-        )
-        parts = list(out_dir.rglob("*.part"))
-        if fetched >= min_chunks and parts:
-            return
-        time.sleep(0.03)
-    raise TimeoutError(
-        f"Timed out waiting for >= {min_chunks} upload.getFile calls and .part file"
-    )
 
 
 def test_f10_t2_corrupted_sqlite_db_detected_without_panic(
@@ -118,8 +97,7 @@ def test_f10_t2_missing_part_file_on_continue_falls_back_cleanly(
             ["dl", "-u", "https://t.me/testchannel/11", "-t", "1", "-d", str(out_dir)],
             env=env,
         )
-        _wait_until_chunk_and_part(cluster, out_dir, min_chunks=1)
-        time.sleep(0.15)
+        wait_chunks_committed(sandbox, out_dir)
         runner.kill_and_collect(proc, signal.SIGKILL)
 
         # Delete .part files while SQLite chunk bitmap still records partial progress
@@ -172,8 +150,7 @@ def test_f10_t2_size_or_hash_mismatch_part_file_restarts_cleanly(
             ["dl", "-u", "https://t.me/testchannel/11", "-t", "1", "-d", str(out_dir)],
             env=env,
         )
-        _wait_until_chunk_and_part(cluster, out_dir, min_chunks=1)
-        time.sleep(0.15)
+        wait_chunks_committed(sandbox, out_dir)
         runner.kill_and_collect(proc, signal.SIGKILL)
 
         part_files = list(out_dir.rglob("*.part"))
@@ -227,15 +204,11 @@ def test_f10_t2_repeated_sigkill_cycles_preserve_db_integrity(
             ["dl", "-u", "https://t.me/testchannel/11", "-t", "1", "-d", str(out_dir)],
             env=env,
         )
-        _wait_until_chunk_and_part(cluster, out_dir, min_chunks=1)
-        time.sleep(0.15)
+        committed = wait_chunks_committed(sandbox, out_dir)
         runner.kill_and_collect(proc1, signal.SIGKILL)
 
         # Cycle 2: --continue, then SIGKILL after >= 1 more chunk
         cluster.faults.clear()
-        before_cycle2 = sum(
-            1 for e in cluster.state.audit_log if e.rpc_name == "upload.getFile"
-        )
         cluster.faults.inject_stall("upload.getFile", stall_seconds=0.0, times=1)
         cluster.faults.inject_stall("upload.getFile", stall_seconds=4.0, times=1)
         proc2 = runner.spawn(
@@ -251,8 +224,7 @@ def test_f10_t2_repeated_sigkill_cycles_preserve_db_integrity(
             ],
             env=env,
         )
-        _wait_until_chunk_and_part(cluster, out_dir, min_chunks=before_cycle2 + 1)
-        time.sleep(0.15)
+        wait_chunks_committed(sandbox, out_dir, min_bytes=committed + 1)
         runner.kill_and_collect(proc2, signal.SIGKILL)
 
         # Cycle 3: final --continue to completion

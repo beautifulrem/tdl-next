@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import signal
-import time
 from pathlib import Path
 
 import pytest
@@ -17,6 +16,7 @@ from helpers_state import (
     assert_mode_secure,
     find_sqlite_dbs,
     inspect_sqlite_wal_and_integrity,
+    wait_chunks_committed,
 )
 from helpers_media import non_part_files, part_files
 
@@ -71,19 +71,7 @@ def test_t3_recover_backup_tdl_then_sigkill_dl_continue_and_rebackup(
             ["dl", "-u", "https://t.me/c/2001/11", "-t", "1", "-d", str(out_dir)],
             env=env,
         )
-        deadline = time.monotonic() + 10.0
-        while time.monotonic() < deadline:
-            fetched = sum(
-                1 for e in cluster.state.audit_log if e.rpc_name == "upload.getFile"
-            )
-            if fetched >= 1 and part_files(out_dir):
-                break
-            time.sleep(0.03)
-        else:
-            runner.kill_and_collect(proc, signal.SIGKILL)
-            raise TimeoutError("Timed out waiting for initial chunk and .part file")
-
-        time.sleep(0.15)
+        wait_chunks_committed(sandbox, out_dir)
         runner.kill_and_collect(proc, signal.SIGKILL, timeout=5.0)
         assert part_files(out_dir)
 

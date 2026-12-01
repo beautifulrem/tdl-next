@@ -3,14 +3,17 @@
 from __future__ import annotations
 
 import signal
-import time
 from typing import TYPE_CHECKING
 
 import pytest
 
 from harness.mock_dc_client import MultiDcMockCluster
 from helpers_cluster import bootstrap_authenticated_cluster, seed_file, sha256_file
-from helpers_state import find_sqlite_dbs, inspect_sqlite_wal_and_integrity
+from helpers_state import (
+    find_sqlite_dbs,
+    inspect_sqlite_wal_and_integrity,
+    wait_chunks_committed,
+)
 from helpers_media import non_part_files, part_files
 
 if TYPE_CHECKING:
@@ -51,19 +54,7 @@ def test_t3_cdn_encrypted_sigkill_mid_transfer_wal_bitmap_continue_resume(
             ["dl", "-u", "https://t.me/c/2001/11", "-t", "1", "-d", str(out_dir)],
             env=env,
         )
-        deadline = time.monotonic() + 12.0
-        while time.monotonic() < deadline:
-            cdn_calls = sum(
-                1 for e in cluster.state.audit_log if e.rpc_name == "upload.getCdnFile"
-            )
-            if cdn_calls >= 1 and part_files(out_dir):
-                break
-            time.sleep(0.03)
-        else:
-            runner.kill_and_collect(proc, signal.SIGKILL)
-            raise TimeoutError("Timed out waiting for initial CDN chunk and .part staging file")
-
-        time.sleep(0.15)
+        wait_chunks_committed(sandbox, out_dir, timeout=12.0)
         runner.kill_and_collect(proc, signal.SIGKILL, timeout=5.0)
 
         assert part_files(out_dir), "Expected .part file after SIGKILL mid-CDN download"

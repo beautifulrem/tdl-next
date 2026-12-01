@@ -189,7 +189,8 @@ def test_t3_flood_premium_wait_throttles_media_without_rpc_lockup(
         )
         dialogs = json.loads(ls_res.stdout)
         assert any(d.get("id") == 2001 for d in dialogs)
-        assert ls_res.duration_s < 5.0
+        # The listing has to land inside the download's 2s flood wait, not after it.
+        assert proc.poll() is None, "chat ls only returned after the throttled download finished"
 
         stdout_b, stderr_b = proc.communicate(timeout=20.0)
         assert proc.returncode == 0, (

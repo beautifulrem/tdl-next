@@ -2,7 +2,6 @@ from __future__ import annotations
 
 import os
 import signal
-import time
 from pathlib import Path
 from typing import TYPE_CHECKING
 
@@ -11,6 +10,7 @@ import pytest
 from harness.fixtures import create_symlink_escape_fixture, write_corrupted_file
 from harness.mock_dc_client import FaultRule, MultiDcMockCluster
 from helpers_cluster import bootstrap_authenticated_cluster, seed_file, sha256_file
+from helpers_state import wait_chunks_committed
 
 if TYPE_CHECKING:
     from conftest import Sandbox
@@ -242,15 +242,7 @@ def test_f19_t2_sigkill_continue_and_restart_resume(
             ["dl", "-u", "https://t.me/c/2001/11", "-d", str(out_dir), "-t", "1"],
             env=env,
         )
-        deadline = time.monotonic() + 8.0
-        while time.monotonic() < deadline:
-            if _part_files(out_dir) or any(
-                e.rpc_name == "upload.getFile" for e in cluster.state.audit_log
-            ):
-                time.sleep(0.15)
-                break
-            time.sleep(0.05)
-
+        wait_chunks_committed(sandbox, out_dir)
         runner.kill_and_collect(proc1, sig=signal.SIGKILL, timeout=5.0)
         assert not _non_part_files(out_dir)
 
@@ -272,11 +264,7 @@ def test_f19_t2_sigkill_continue_and_restart_resume(
             ["dl", "-u", "https://t.me/c/2001/11", "-d", str(out_dir), "-t", "1"],
             env=env,
         )
-        deadline2 = time.monotonic() + 8.0
-        while time.monotonic() < deadline2:
-            if _part_files(out_dir):
-                break
-            time.sleep(0.05)
+        wait_chunks_committed(sandbox, out_dir)
         runner.kill_and_collect(proc2, sig=signal.SIGKILL, timeout=5.0)
 
         cluster.faults.clear()

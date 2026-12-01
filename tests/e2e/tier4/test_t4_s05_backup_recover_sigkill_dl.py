@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import json
 import signal
-import time
 from pathlib import Path
 
 import pytest
@@ -18,6 +17,7 @@ from helpers_state import (
     assert_mode_secure,
     find_sqlite_dbs,
     inspect_sqlite_wal_and_integrity,
+    wait_chunks_committed,
 )
 from helpers_media import non_part_files, part_files
 
@@ -106,19 +106,7 @@ def test_t4_s05_backup_recover_and_resumed_dl(
                 ["-n", "work", "dl", "-u", "https://t.me/c/2001/11", "-t", "1", "-d", str(dl_dir)],
                 env=clean_env,
             )
-            deadline = time.monotonic() + 15.0
-            while time.monotonic() < deadline:
-                if (
-                    sum(1 for e in cluster.state.audit_log if e.rpc_name == "upload.getFile") >= 1
-                    and part_files(dl_dir)
-                ):
-                    break
-                time.sleep(0.03)
-            else:
-                clean_runner.kill_and_collect(proc, sig=signal.SIGKILL, timeout=5.0)
-                raise AssertionError("Timed out waiting for chunk + .part before SIGKILL")
-
-            time.sleep(0.15)
+            wait_chunks_committed(clean_sb, dl_dir, timeout=15.0)
             clean_runner.kill_and_collect(proc, sig=signal.SIGKILL, timeout=5.0)
             cluster.faults.clear()
             assert part_files(dl_dir)

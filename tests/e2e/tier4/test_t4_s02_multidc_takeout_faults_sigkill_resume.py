@@ -3,14 +3,17 @@
 from __future__ import annotations
 
 import signal
-import time
 from typing import TYPE_CHECKING
 
 import pytest
 
 from harness.mock_dc_client import FaultRule, MultiDcMockCluster
 from helpers_cluster import bootstrap_authenticated_cluster, seed_file, sha256_file
-from helpers_state import find_sqlite_dbs, inspect_sqlite_wal_and_integrity
+from helpers_state import (
+    find_sqlite_dbs,
+    inspect_sqlite_wal_and_integrity,
+    wait_chunks_committed,
+)
 from helpers_media import non_part_files, part_files
 
 if TYPE_CHECKING:
@@ -83,24 +86,8 @@ def test_t4_s02_multidc_takeout_faults_sigkill_and_atomic_continue(
             env=env,
         )
 
-        deadline = time.monotonic() + 25.0
-        while time.monotonic() < deadline:
-            dc4_gets = sum(
-                1
-                for e in cluster.state.audit_log
-                if e.rpc_name == "upload.getFile" and e.dc_id == 4
-            )
-            has_part = bool(part_files(out_dir))
-            if dc4_gets >= 4 and has_part:
-                break
-            time.sleep(0.05)
-        else:
-            runner.kill_and_collect(proc, sig=signal.SIGKILL, timeout=5.0)
-            raise AssertionError(
-                f"Timed out waiting for DC4 chunk + .part; history={cluster.faults.triggered_history}"
-            )
-
-        time.sleep(0.15)
+        # Chunk 0 is the one DC4 serves after the expired reference and the flood wait.
+        wait_chunks_committed(sandbox, out_dir, timeout=25.0)
         runner.kill_and_collect(proc, sig=signal.SIGKILL, timeout=5.0)
         cluster.faults.clear()
 
