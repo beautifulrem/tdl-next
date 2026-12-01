@@ -137,7 +137,23 @@ pub(crate) async fn resolve_peer_str(
     retry_on_flood(engine, cancel, || engine.backend().resolve_peer(&target)).await
 }
 
-pub(crate) fn normalize_ext_filters(exts: &[String]) -> Vec<String> {
+/// Normalises the `--include` and `--exclude` extensions (lowercase, leading dot) and rejects
+/// a request that sets both.
+pub(crate) fn ext_filters(
+    include: &[String],
+    exclude: &[String],
+) -> Result<(Vec<String>, Vec<String>), EngineError> {
+    let include = normalize_ext_filters(include);
+    let exclude = normalize_ext_filters(exclude);
+    if !include.is_empty() && !exclude.is_empty() {
+        return Err(EngineError::InvalidInput(
+            "conflicting flags: --include and --exclude cannot be used together".to_string(),
+        ));
+    }
+    Ok((include, exclude))
+}
+
+fn normalize_ext_filters(exts: &[String]) -> Vec<String> {
     exts.iter()
         .filter_map(|raw| {
             let trimmed = raw.trim();
@@ -323,7 +339,25 @@ pub(crate) async fn expand_grouped_messages(
 
 #[cfg(test)]
 mod tests {
-    use super::deleted_messages_notice;
+    use super::{deleted_messages_notice, ext_filters};
+    use crate::error::EngineError;
+
+    #[test]
+    fn ext_filters_normalise_and_reject_include_with_exclude() {
+        let exts = |v: &[&str]| v.iter().map(|s| (*s).to_string()).collect::<Vec<_>>();
+        assert_eq!(
+            ext_filters(&exts(&["MP4", " .Jpg ", ""]), &[]).expect("include only"),
+            (exts(&[".mp4", ".jpg"]), Vec::new())
+        );
+        assert_eq!(
+            ext_filters(&exts(&["  "]), &exts(&["zip"])).expect("blank include is unset"),
+            (Vec::new(), exts(&[".zip"]))
+        );
+        assert!(matches!(
+            ext_filters(&exts(&["mp4"]), &exts(&["zip"])),
+            Err(EngineError::InvalidInput(msg)) if msg.contains("--include and --exclude")
+        ));
+    }
 
     #[test]
     fn notice_lists_all_ids_when_five_or_fewer() {

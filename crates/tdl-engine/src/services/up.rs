@@ -13,8 +13,8 @@ use crate::error::EngineError;
 use crate::mp4;
 use crate::scheduler::{KernelUploadRequest, now_unix_ms};
 use crate::services::{
-    deterministic_transfer_id, html, matches_ext_filters, mime, normalize_ext_filters,
-    peer_kind_tag, resolve_peer_str, retry_on_flood,
+    deterministic_transfer_id, ext_filters, html, matches_ext_filters, mime, peer_kind_tag,
+    resolve_peer_str, retry_on_flood,
 };
 
 const MAX_GROUP_SIZE: usize = 10;
@@ -125,13 +125,7 @@ pub(crate) async fn submit_upload(
             "--chat should be set when --topic is set".to_string(),
         ));
     }
-    let include_exts = normalize_ext_filters(&opts.include_exts);
-    let exclude_exts = normalize_ext_filters(&opts.exclude_exts);
-    if !include_exts.is_empty() && !exclude_exts.is_empty() {
-        return Err(EngineError::InvalidInput(
-            "conflicting flags: --include and --exclude cannot be used together".to_string(),
-        ));
-    }
+    let (include_exts, exclude_exts) = ext_filters(&opts.include_exts, &opts.exclude_exts)?;
 
     let paths_for_scan = opts.paths.clone();
     let inc_for_scan = include_exts.clone();

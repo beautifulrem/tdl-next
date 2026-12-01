@@ -19,9 +19,7 @@ use crate::error::EngineError;
 use crate::events::{EngineEvent, NoticeLevel};
 use crate::scheduler::{KernelDownloadRequest, KernelDownloadResult};
 use crate::serve_stream::{ServeAllowlist, ServeMediaEntry};
-use crate::services::{
-    matches_ext_filters, media_display_name, normalize_ext_filters, retry_on_flood,
-};
+use crate::services::{ext_filters, matches_ext_filters, media_display_name, retry_on_flood};
 use crate::takeout::TakeoutLease;
 use rewrite::{compute_dl_task_id, matches_existing_post_rewrite, maybe_rewrite_ext};
 use sources::{DialogSourceSpec, collect_message_sources, fetch_dialog_message_groups};
@@ -104,13 +102,7 @@ pub(crate) async fn submit_download(
             "no urls or files provided".to_string(),
         ));
     }
-    let include_exts = normalize_ext_filters(&opts.include_exts);
-    let exclude_exts = normalize_ext_filters(&opts.exclude_exts);
-    if !include_exts.is_empty() && !exclude_exts.is_empty() {
-        return Err(EngineError::InvalidInput(
-            "conflicting flags: --include and --exclude cannot be used together".to_string(),
-        ));
-    }
+    let (include_exts, exclude_exts) = ext_filters(&opts.include_exts, &opts.exclude_exts)?;
     if opts.continue_resume && opts.restart {
         return Err(EngineError::InvalidInput(
             "conflicting flags: --continue and --restart cannot be used together".to_string(),
