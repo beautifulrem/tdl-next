@@ -27,7 +27,8 @@ USER 10001:10001
 WORKDIR /downloads
 ENV HOME=/home/tdln \
     TDLN_DATA_DIR=/data \
-    TDLN_DISABLE_KEYRING=1
+    TDLN_DISABLE_KEYRING=1 \
+    TDLN_INSTALL_CHANNEL=docker
 
 VOLUME ["/data", "/downloads"]
 ENTRYPOINT ["tdln"]

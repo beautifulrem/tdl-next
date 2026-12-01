@@ -2,13 +2,14 @@ use std::sync::Arc;
 use std::sync::atomic::AtomicI32;
 
 use tdl_core::AppConfig;
-use tdl_engine::CancelToken;
+use tdl_engine::{CancelToken, UpdateNotifier, update_check_disabled_by_env};
 use tdl_tui::{TuiColorMode, TuiConfig, TuiExit, TuiView, ensure_tty, run_tui_with_backend};
 
 use crate::cli::{TuiArgs, TuiColorArg, TuiViewArg};
 use crate::commands::{interrupted_signal, spawn_cancel_watcher};
 use crate::config::{BootstrapPreset, SIGNAL_SHUTDOWN_TIMEOUT, bootstrap};
 use crate::exit_code::{CliError, CliExit, tui_exit_to_cli};
+use crate::notice::current_channel;
 use crate::output::OutputConfig;
 
 pub async fn run(
@@ -54,6 +55,11 @@ pub async fn run(
         return Err(CliError::Signal(sig));
     }
 
+    // The TUI checks in-process: a session outlives the check, unlike a one-shot command.
+    let update_notifier = (!update_check_disabled_by_env(|key| std::env::var(key).ok()))
+        .then(|| UpdateNotifier::new(app.clone(), env!("CARGO_PKG_VERSION"), current_channel()))
+        .filter(UpdateNotifier::applies);
+
     let tui_cfg = TuiConfig {
         namespace: app.namespace,
         initial_view,
@@ -61,6 +67,7 @@ pub async fn run(
         download_dir: args.dir,
         mouse_enabled: !args.no_mouse,
         animations: !args.no_animation,
+        update_notifier,
         ..TuiConfig::default()
     };
 

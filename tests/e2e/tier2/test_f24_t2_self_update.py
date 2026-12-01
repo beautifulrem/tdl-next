@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import ctypes
+import json
 import os
 import stat
 import subprocess
@@ -14,6 +15,14 @@ import pytest
 from harness.cli import CliResult, TdlRunner
 from harness.mock_dc_client import MockUpdateServer
 from helpers_cluster import copy_tdl_to_sandbox, sha256_file
+from helpers_update import (
+    LATEST_PATH,
+    notice_env,
+    read_notice,
+    request_paths,
+    run_pty,
+    seed_notice,
+)
 
 if TYPE_CHECKING:
     from conftest import Sandbox
@@ -200,3 +209,69 @@ def test_f24_t2_self_signed_tls_server_rejected_strict_tls(
         )
         assert res.returncode != 0
         assert "panicked at" not in res.stderr
+
+
+def test_f24_t2_only_n_skips_a_release_and_notify_off_silences_notices(
+    runner: TdlRunner, sandbox: Sandbox
+) -> None:
+    """Enter or end of input asks again tomorrow; `n` skips that release for good while a
+    newer one is still offered; `update --notify off` stops notices and checks until `on`."""
+    local_bin, local_runner = copy_tdl_to_sandbox(runner, "skip_bin")
+    orig_sha = sha256_file(local_bin)
+    data_dir = sandbox.root / "skip_data"
+    now = int(time.time())
+    account_ls = [str(local_bin), "account", "ls"]
+    try:
+        with MockUpdateServer(tag_name="v9.9.9") as srv:
+            env = notice_env(sandbox, data_dir, srv.base_url)
+
+            seed_notice(data_dir, latest="9.9.9", checked_at=now)
+            rc, out = run_pty(account_ls, env, sandbox.workdir, answer="\r")
+            assert rc == 0, out
+            assert "Asking again tomorrow" in out
+            state = read_notice(data_dir)
+            assert state["reminded"] == "9.9.9" and state.get("skipped") is None
+            rc, out = run_pty(account_ls, env, sandbox.workdir)
+            assert "is available" not in out
+
+            # End of input (Ctrl-D) is no answer either.
+            seed_notice(data_dir, latest="9.9.9", checked_at=now)
+            rc, out = run_pty(account_ls, env, sandbox.workdir, answer="\x04")
+            assert rc == 0, out
+            assert read_notice(data_dir).get("skipped") is None
+
+            seed_notice(data_dir, latest="9.9.9", checked_at=now)
+            rc, out = run_pty(account_ls, env, sandbox.workdir, answer="n\r")
+            assert rc == 0, out
+            assert "Not asking about 9.9.9 again" in out
+            assert read_notice(data_dir)["skipped"] == "9.9.9"
+            rc, out = run_pty(account_ls, env, sandbox.workdir)
+            assert "is available" not in out
+
+            seed_notice(data_dir, latest="9.9.10", skipped="9.9.9", checked_at=now)
+            rc, out = run_pty(account_ls, env, sandbox.workdir, answer="\r")
+            assert "tdln 9.9.10 is available" in out
+
+            res = local_runner.run(
+                ["update", "--notify", "off"], env={"TDLN_DATA_DIR": str(data_dir)}
+            ).assert_ok()
+            assert "Update notices off" in res.stdout
+            state = read_notice(data_dir)
+            assert state["disabled"] is True
+            # Off holds even with a newer release cached and a check overdue.
+            state.update(latest="9.9.11", checked_at=0, reminded=None)
+            (data_dir / "update-check.json").write_text(json.dumps(state), encoding="utf-8")
+            rc, out = run_pty(account_ls, env, sandbox.workdir)
+            assert rc == 0 and "is available" not in out, out
+            assert LATEST_PATH not in request_paths(srv)
+
+            res = local_runner.run(
+                ["--json", "update", "--notify", "on"], env={"TDLN_DATA_DIR": str(data_dir)}
+            ).assert_ok()
+            assert json.loads(res.stdout) == {"notify": True}
+            rc, out = run_pty(account_ls, env, sandbox.workdir, answer="\r")
+            assert "tdln 9.9.11 is available" in out
+        assert sha256_file(local_bin) == orig_sha
+    finally:
+        local_runner.cleanup()
+

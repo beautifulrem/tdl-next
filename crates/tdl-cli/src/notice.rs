@@ -1,0 +1,538 @@
+//! The update notice after a command.
+//!
+//! On an interactive terminal, a command that knows of a newer stable release (from the
+//! daily check cached in the data directory) says so once it is done. A standalone binary
+//! asks whether to update in place; anything a package manager installed shows that
+//! manager's command instead.
+//!
+//! The daily check itself runs in a detached `tdln` child process, so it never delays the
+//! command, its output, or its exit code, however quick the command or slow the network.
+//! Its answer is cached and shown from the next run on.
+
+use std::io::{self, IsTerminal, Read as _, Write as _};
+use std::path::PathBuf;
+use std::process::{Command, Stdio};
+use std::sync::Arc;
+use std::sync::atomic::AtomicI32;
+
+use serde::{Deserialize, Serialize};
+use tdl_core::ProxyConfig;
+
+use tdl_core::AppConfig;
+use tdl_engine::{
+    CancelToken, InstallChannel, UpdateNotice, UpdateNotifier, UpdateRoute, detect_install_channel,
+    update_check_disabled_by_env,
+};
+
+use crate::cli::{
+    AccountArgs, AccountCommands, ChatArgs, ChatCommands, Commands, TableOutputFormat, UpdateArgs,
+};
+use crate::commands::spawn_cancel_watcher;
+use crate::exit_code::CliExit;
+use crate::output::{OutputConfig, write_stderr_line};
+use crate::prompt::prompt_line_cancellable;
+use crate::style::{Ink, Paint};
+
+/// Why a run stays quiet about updates.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Quiet {
+    /// `update`, `tui` (it has its own banner), `dl --serve`, and the local-only commands.
+    Command,
+    /// `--json` / `--jsonl`: scripts read the output.
+    Json,
+    /// A pipe or file on stdin, stdout or stderr.
+    NotInteractive,
+    /// `TDLN_NO_UPDATE_CHECK` or `CI`.
+    Env,
+}
+
+/// Whether `cmd` may end with an update notice.
+pub(crate) fn command_allows_notice(cmd: &Commands) -> bool {
+    match cmd {
+        // `ls -o json|jsonl` is output for a script, like the global `--json`.
+        Commands::Account(AccountArgs {
+            command: AccountCommands::Ls(ls),
+        }) => ls.output == TableOutputFormat::Table,
+        Commands::Chat(ChatArgs {
+            command: ChatCommands::Ls(ls),
+        }) => ls.output == TableOutputFormat::Table,
+        Commands::Login(_)
+        | Commands::Account(_)
+        | Commands::Logout(_)
+        | Commands::Upload(_)
+        | Commands::Forward(_)
+        | Commands::Chat(_)
+        | Commands::Backup(_)
+        | Commands::Recover(_)
+        | Commands::Doctor(_) => true,
+        #[cfg(feature = "serve")]
+        Commands::Download(args) => !args.serve,
+        #[cfg(not(feature = "serve"))]
+        Commands::Download(_) => true,
+        Commands::Update(_)
+        | Commands::Version(_)
+        | Commands::Completion(_)
+        | Commands::Extension(_)
+        | Commands::External(_) => false,
+        #[cfg(feature = "tui")]
+        Commands::Tui(_) => false,
+    }
+}
+
+/// The reason this run shows no notice, or `None` when it may show one.
+pub(crate) fn quiet_reason<F>(
+    command_allows: bool,
+    output: &OutputConfig,
+    stdin_is_tty: bool,
+    get_env: F,
+) -> Option<Quiet>
+where
+    F: Fn(&str) -> Option<String>,
+{
+    if !command_allows {
+        Some(Quiet::Command)
+    } else if output.json || output.jsonl {
+        Some(Quiet::Json)
+    } else if !(stdin_is_tty && output.stdout_is_tty && output.stderr_is_tty) {
+        Some(Quiet::NotInteractive)
+    } else if update_check_disabled_by_env(get_env) {
+        Some(Quiet::Env)
+    } else {
+        None
+    }
+}
+
+/// How the running binary was installed.
+pub(crate) fn current_channel() -> InstallChannel {
+    let exe = std::env::current_exe()
+        .map(|p| std::fs::canonicalize(&p).unwrap_or(p))
+        .unwrap_or_else(|_| PathBuf::from("tdln"));
+    detect_install_channel(&exe, |k| std::env::var(k).ok())
+}
+
+/// A command's pending update notice.
+pub(crate) struct NoticeRun {
+    notifier: UpdateNotifier,
+    app: AppConfig,
+    output: OutputConfig,
+}
+
+impl NoticeRun {
+    /// Starts the notice for a command about to run with `app`: refreshes the cached check in
+    /// the background when it is a day old. `None` when this run stays quiet.
+    pub(crate) fn start(cmd: &Commands, output: &OutputConfig, app: &AppConfig) -> Option<Self> {
+        let env = |k: &str| std::env::var(k).ok();
+        if quiet_reason(
+            command_allows_notice(cmd),
+            output,
+            io::stdin().is_terminal(),
+            env,
+        )
+        .is_some()
+        {
+            return None;
+        }
+        let notifier =
+            UpdateNotifier::new(app.clone(), env!("CARGO_PKG_VERSION"), current_channel());
+        if !notifier.applies() {
+            return None;
+        }
+        if notifier.check_due() && spawn_check(app) {
+            notifier.mark_check_started();
+        }
+        Some(Self {
+            notifier,
+            app: app.clone(),
+            output: *output,
+        })
+    }
+
+    /// Shows the notice, if one is due, after a command that ended with `code`. Nothing here
+    /// changes `code`: a declined, interrupted or failed update leaves it as it was.
+    pub(crate) async fn finish(self, code: CliExit) {
+        if matches!(code, CliExit::SigHup | CliExit::SigInt | CliExit::SigTerm) {
+            return;
+        }
+        let Some(notice) = self.notifier.pending() else {
+            return;
+        };
+        let paint = Paint::stderr(&self.output);
+        match self.notifier.route(&notice) {
+            UpdateRoute::SelfUpdate => self.ask(&paint, &notice).await,
+            UpdateRoute::Command(cmd) => {
+                for line in notice_lines(&paint, &notice, Some(&cmd)) {
+                    let _ = write_stderr_line(&line);
+                }
+                self.notifier.remind_later(&notice.latest);
+            }
+            UpdateRoute::Silent => {}
+        }
+    }
+
+    async fn ask(self, paint: &Paint, notice: &UpdateNotice) {
+        for line in notice_lines(paint, notice, None) {
+            let _ = write_stderr_line(&line);
+        }
+        let cancel = CancelToken::new();
+        let sig_num = spawn_cancel_watcher(cancel.clone(), Arc::new(AtomicI32::new(0)));
+        let answer = prompt_line_cancellable(&prompt_text(paint), &cancel, &sig_num).await;
+        cancel.cancel();
+        match answer.as_deref().map(|a| a.trim().to_ascii_lowercase()) {
+            Ok(a) if a == "y" || a == "yes" => self.update(paint, notice).await,
+            Ok(a) if a == "n" || a == "no" => {
+                self.notifier.skip(&notice.latest);
+                let _ = write_stderr_line(&paint.ink(
+                    &format!(
+                        "  Not asking about {} again · tdln update installs it any time",
+                        notice.latest
+                    ),
+                    Ink::Dim,
+                ));
+            }
+            // Enter, or a line typed ahead for the shell: only an explicit `n` skips a
+            // release for good, so anything else asks again tomorrow.
+            Ok(_) => {
+                self.notifier.remind_later(&notice.latest);
+                let _ = write_stderr_line(&paint.ink(
+                    "  Asking again tomorrow · tdln update installs it any time",
+                    Ink::Dim,
+                ));
+            }
+            // End of input or Ctrl-C: no answer, so ask again tomorrow.
+            Err(_) => self.notifier.remind_later(&notice.latest),
+        }
+    }
+
+    async fn update(self, paint: &Paint, notice: &UpdateNotice) {
+        let args = UpdateArgs {
+            yes: true,
+            dry_run: false,
+            version: Some(notice.latest.clone()),
+            force: false,
+            notify: None,
+        };
+        let sig_num = Arc::new(AtomicI32::new(0));
+        if let Err(err) = crate::commands::update::run(args, self.app, self.output, sig_num).await {
+            self.notifier.remind_later(&notice.latest);
+            let _ = write_stderr_line(&format!(
+                "{} {err}{}",
+                paint.ink("error:", Ink::Err),
+                paint.ink(" · tdln update tries again", Ink::Dim)
+            ));
+        }
+    }
+}
+
+/// Set on the detached child that runs the daily check; never meant for users.
+pub(crate) const CHECK_CHILD_ENV: &str = "TDLN_UPDATE_CHECK_CHILD";
+
+/// What the check child needs from the command's configuration: where to cache the answer
+/// and how to reach GitHub. Sent over the child's stdin, never its arguments or environment.
+#[derive(Debug, Serialize, Deserialize)]
+struct CheckRequest {
+    data_dir: PathBuf,
+    proxy: ProxyConfig,
+    custom_ca_pem_path: Option<PathBuf>,
+    update_base_url: Option<String>,
+}
+
+impl CheckRequest {
+    fn from_app(app: &AppConfig) -> Self {
+        Self {
+            data_dir: app.data_dir.clone(),
+            proxy: app.proxy.clone(),
+            custom_ca_pem_path: app.custom_ca_pem_path.clone(),
+            update_base_url: app.update_base_url.clone(),
+        }
+    }
+
+    fn into_app(self) -> AppConfig {
+        AppConfig {
+            data_dir: self.data_dir,
+            proxy: self.proxy,
+            custom_ca_pem_path: self.custom_ca_pem_path,
+            update_base_url: self.update_base_url,
+            ..AppConfig::default()
+        }
+    }
+}
+
+/// Starts the daily check in a detached copy of this binary with no terminal attached: in
+/// its own process group, so `Ctrl-C` at the shell never reaches it, and with null stdio, so
+/// nothing waits on it. Returns whether it started.
+fn spawn_check(app: &AppConfig) -> bool {
+    let Ok(exe) = std::env::current_exe() else {
+        return false;
+    };
+    let Ok(request) = serde_json::to_vec(&CheckRequest::from_app(app)) else {
+        return false;
+    };
+    let mut cmd = Command::new(exe);
+    cmd.env(CHECK_CHILD_ENV, "1")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt as _;
+        cmd.process_group(0);
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt as _;
+        const DETACHED_PROCESS: u32 = 0x0000_0008;
+        const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
+        cmd.creation_flags(DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP);
+    }
+    let Ok(mut child) = cmd.spawn() else {
+        return false;
+    };
+    if let Some(mut stdin) = child.stdin.take() {
+        let _ = stdin.write_all(&request);
+    }
+    // Not waited for: the child outlives this process and is reaped by the system.
+    drop(child);
+    true
+}
+
+/// The body of the check child: reads its [`CheckRequest`] from stdin, asks GitHub for the
+/// latest stable release, and caches the answer. Prints nothing.
+pub(crate) async fn run_check_child() {
+    // Outlive a closing terminal: with a handler registered, SIGHUP no longer ends the check.
+    #[cfg(unix)]
+    let _hangup = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::hangup());
+    let read = tokio::task::spawn_blocking(|| {
+        let mut buf = Vec::new();
+        io::stdin()
+            .take(64 * 1024)
+            .read_to_end(&mut buf)
+            .map(|_| buf)
+    })
+    .await;
+    let Ok(Ok(bytes)) = read else {
+        return;
+    };
+    let Ok(request) = serde_json::from_slice::<CheckRequest>(&bytes) else {
+        return;
+    };
+    let notifier = UpdateNotifier::new(
+        request.into_app(),
+        env!("CARGO_PKG_VERSION"),
+        InstallChannel::Standalone,
+    );
+    notifier.refresh(&CancelToken::new()).await;
+}
+
+/// The notice block: a headline, then the channel's update command (when `tdln` cannot
+/// update itself) and the release notes, as right-aligned dim keys on a color terminal and
+/// `Key: value` lines otherwise.
+pub(crate) fn notice_lines(
+    paint: &Paint,
+    notice: &UpdateNotice,
+    command: Option<&str>,
+) -> Vec<String> {
+    let mut head = String::new();
+    if paint.color {
+        head.push_str(&paint.ink("↑", Ink::Accent));
+        head.push(' ');
+    }
+    head.push_str(&paint.ink(&format!("tdln {} is available", notice.latest), Ink::Bold));
+    head.push_str(&paint.ink(&format!(" · you have {}", notice.current), Ink::Dim));
+
+    let url = notice.release_url();
+    let mut fields: Vec<(&str, String, Ink)> = Vec::new();
+    if let Some(cmd) = command {
+        fields.push(("Update with", cmd.to_string(), Ink::Key));
+    }
+    fields.push(("Release notes", url, Ink::Accent));
+    let key_width = fields
+        .iter()
+        .map(|(k, _, _)| k.chars().count())
+        .max()
+        .unwrap_or(0);
+
+    let mut lines = vec![String::new(), head];
+    for (key, value, ink) in fields {
+        lines.push(if paint.color {
+            let pad = " ".repeat(key_width - key.chars().count());
+            format!(
+                "  {pad}{}  {}",
+                paint.ink(key, Ink::Dim),
+                paint.ink(&value, ink)
+            )
+        } else {
+            format!("  {key}: {value}")
+        });
+    }
+    lines
+}
+
+/// `  Update now? [y/N] `, with the question bold and the choices dim on a color terminal.
+pub(crate) fn prompt_text(paint: &Paint) -> String {
+    format!(
+        "  {} {} ",
+        paint.ink("Update now?", Ink::Bold),
+        paint.ink("[y/N]", Ink::Dim)
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn tty() -> OutputConfig {
+        OutputConfig::detect_with(false, false, false, true, true, |_| None)
+    }
+
+    fn no_env(_: &str) -> Option<String> {
+        None
+    }
+
+    fn notice() -> UpdateNotice {
+        UpdateNotice {
+            current: "0.1.6".to_string(),
+            latest: "0.1.7".to_string(),
+        }
+    }
+
+    #[test]
+    fn notices_need_an_eligible_command_on_an_interactive_terminal() {
+        assert_eq!(quiet_reason(true, &tty(), true, no_env), None);
+        assert_eq!(
+            quiet_reason(false, &tty(), true, no_env),
+            Some(Quiet::Command)
+        );
+
+        let json = OutputConfig::detect_with(true, false, false, true, true, |_| None);
+        assert_eq!(quiet_reason(true, &json, true, no_env), Some(Quiet::Json));
+        let jsonl = OutputConfig::detect_with(false, true, false, true, true, |_| None);
+        assert_eq!(quiet_reason(true, &jsonl, true, no_env), Some(Quiet::Json));
+
+        for (stdout, stderr, stdin) in [
+            (false, true, true),
+            (true, false, true),
+            (true, true, false),
+        ] {
+            let out = OutputConfig::detect_with(false, false, false, stdout, stderr, |_| None);
+            assert_eq!(
+                quiet_reason(true, &out, stdin, no_env),
+                Some(Quiet::NotInteractive),
+                "stdout={stdout} stderr={stderr} stdin={stdin}"
+            );
+        }
+
+        assert_eq!(
+            quiet_reason(true, &tty(), true, |k| (k == "CI")
+                .then(|| "true".to_string())),
+            Some(Quiet::Env)
+        );
+        assert_eq!(
+            quiet_reason(true, &tty(), true, |k| {
+                (k == "TDLN_NO_UPDATE_CHECK").then(|| "1".to_string())
+            }),
+            Some(Quiet::Env)
+        );
+        // NO_COLOR only drops the color; the notice still shows.
+        let plain = OutputConfig::detect_with(false, false, true, true, true, |_| None);
+        assert_eq!(quiet_reason(true, &plain, true, no_env), None);
+    }
+
+    #[test]
+    fn only_commands_with_a_result_to_read_end_with_a_notice() {
+        use clap::Parser;
+        let parse = |args: &[&str]| {
+            crate::cli::Cli::try_parse_from(args)
+                .expect("parse")
+                .command
+        };
+        for args in [
+            &["tdln", "account", "ls"][..],
+            &["tdln", "chat", "ls"],
+            &["tdln", "doctor"],
+            &["tdln", "dl", "-u", "https://t.me/c/1/2"],
+        ] {
+            assert!(command_allows_notice(&parse(args)), "{args:?}");
+        }
+        for args in [
+            &["tdln", "update"][..],
+            &["tdln", "update", "--dry-run"],
+            &["tdln", "version"],
+            &["tdln", "completion", "zsh"],
+            &["tdln", "extension", "list"],
+            &["tdln", "account", "ls", "-o", "json"],
+            &["tdln", "chat", "ls", "--output", "jsonl"],
+        ] {
+            assert!(!command_allows_notice(&parse(args)), "{args:?}");
+        }
+        #[cfg(feature = "serve")]
+        assert!(!command_allows_notice(&parse(&[
+            "tdln",
+            "dl",
+            "-u",
+            "https://t.me/c/1/2",
+            "--serve"
+        ])));
+        #[cfg(feature = "tui")]
+        assert!(!command_allows_notice(&parse(&["tdln", "tui"])));
+    }
+
+    #[test]
+    fn the_check_child_gets_only_what_the_check_needs() {
+        let app = AppConfig {
+            data_dir: PathBuf::from("/data"),
+            proxy: ProxyConfig::from_url("socks5://127.0.0.1:6153").expect("proxy"),
+            update_base_url: Some("http://127.0.0.1:9".to_string()),
+            app_profile: tdl_core::AppProfile::custom(12_345, "0123456789abcdef0123456789abcdef")
+                .expect("profile"),
+            ..AppConfig::default()
+        };
+        let wire = serde_json::to_string(&CheckRequest::from_app(&app)).expect("json");
+        assert!(
+            !wire.contains("0123456789abcdef"),
+            "no API credentials: {wire}"
+        );
+        let back = serde_json::from_str::<CheckRequest>(&wire)
+            .expect("parse")
+            .into_app();
+        assert_eq!(back.data_dir, app.data_dir);
+        assert_eq!(back.proxy, app.proxy);
+        assert_eq!(back.update_base_url, app.update_base_url);
+        assert_eq!(back.app_profile, AppConfig::default().app_profile);
+    }
+
+    #[test]
+    fn plain_notices_read_as_key_value_lines() {
+        let plain = Paint::new(false);
+        assert_eq!(
+            notice_lines(&plain, &notice(), Some("npm install -g tdl-next@latest")),
+            vec![
+                String::new(),
+                "tdln 0.1.7 is available · you have 0.1.6".to_string(),
+                "  Update with: npm install -g tdl-next@latest".to_string(),
+                "  Release notes: https://github.com/beautifulrem/tdl-next/releases/tag/v0.1.7"
+                    .to_string(),
+            ]
+        );
+        assert_eq!(
+            notice_lines(&plain, &notice(), None)[2],
+            "  Release notes: https://github.com/beautifulrem/tdl-next/releases/tag/v0.1.7"
+        );
+        assert_eq!(prompt_text(&plain), "  Update now? [y/N] ");
+    }
+
+    #[test]
+    fn color_notices_lead_with_a_glyph_and_align_their_keys() {
+        let color = Paint {
+            color: true,
+            truecolor: false,
+        };
+        let lines = notice_lines(&color, &notice(), Some("cargo install tdl-cli"));
+        assert!(lines[1].starts_with("\x1b[36m↑\x1b[0m \x1b[1mtdln 0.1.7 is available"));
+        assert!(
+            lines[2].starts_with("    \x1b[2mUpdate with\x1b[0m  \x1b[1;36mcargo install"),
+            "{:?}",
+            lines[2]
+        );
+        assert!(lines[3].starts_with("  \x1b[2mRelease notes\x1b[0m  "));
+    }
+}

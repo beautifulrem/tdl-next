@@ -65,6 +65,8 @@ Boolean `TDLN_*` variables accept `1`/`true`/`yes`/`on` and `0`/`false`/`no`/`of
 | `TDLN_DISABLE_KEYRING` | Force encrypted `vault.enc` secret storage instead of OS keychain. |
 | `TDLN_VAULT_PASSPHRASE` | Derive the `vault.enc` encryption key from this passphrase via Argon2id. |
 | `TDLN_UPDATE_BASE_URL` | Override GitHub API base URL for `tdln update`; that command then skips system proxy detection. |
+| `TDLN_NO_UPDATE_CHECK` | Boolean; when true, never check for or mention new releases ([Release notices](#release-notices)). A set `CI` has the same effect. |
+| `TDLN_INSTALL_CHANNEL` | How this copy was installed: `standalone`, `npm`, `pnpm`, `bun`, `yarn`, `cargo`, `homebrew`, `docker`, or `source`. Release notices and `tdln update` use it to name the right update command. The npm launcher and the container images set it; otherwise tdln works it out from the binary's path. |
 | `TDLN_BINARY_PATH` | Override native binary path resolved by the `tdl-next` npm launcher. |
 | `GITHUB_TOKEN` | Authenticated GitHub API token for `tdln update` (sent only over HTTPS to `api.github.com`). |
 
@@ -215,9 +217,31 @@ tdln recover -f FILE [--passphrase PASSPHRASE]
 
 ```text
 tdln update [--dry-run] [-y] [-v TAG] [-f]
+tdln update --notify on|off
 ```
 
-Checks or installs verified releases from `beautifulrem/tdl-next` (`--dry-run`, `-y`/`--yes`, `-v`/`--version <TAG>`, `-f`/`--force`).
+Checks or installs verified releases from `beautifulrem/tdl-next` (`--dry-run`, `-y`/`--yes`, `-v`/`--version <TAG>`, `-f`/`--force`). A copy installed by npm, pnpm, Bun, Yarn, Cargo, or Homebrew belongs to that tool: `tdln update` prints the tool's command instead of replacing the binary, and `--force` replaces it anyway. `--notify off` turns [release notices](#release-notices) off for the data directory and `--notify on` turns them back on (`--json` prints `{"notify": true|false}`).
+
+#### Release notices
+
+After a command that leaves a result to read (`login`, `account`, `logout`, `dl`, `up`, `fwd`, `chat`, `backup`, `recover`, `doctor`), tdln mentions a newer stable release when one is out. It asks GitHub at most once a day (an hour after a failed check) from a separate background process, so no command waits on the network, and the next command shows the answer. Only the latest stable release counts, never drafts or pre-releases. What the notice offers depends on how tdln was installed:
+
+| Installed with | Notice |
+|---|---|
+| Release archive or install script | Asks `Update now? [y/N]`. `y` installs that release with the same checks as `tdln update`, `n` stops asking about that release, and anything else asks again the next day. |
+| npm, pnpm, Bun, Yarn | Prints the tool's command, for example `npm install -g tdl-next@latest`. |
+| Cargo | Prints `cargo install --locked --git https://github.com/beautifulrem/tdl-next.git --tag vX.Y.Z tdl-cli`. |
+| Homebrew | Prints `brew upgrade <formula>`. |
+| Source build (`target/release`) | Prints `git pull && cargo build --release --locked --bin tdln`. |
+| Container image | Nothing; pull a newer image instead. |
+
+The same release is mentioned at most once a day. Nothing is shown or checked when:
+
+- stdin, stdout, or stderr is not a terminal, or the output is JSON (`--json`, `--jsonl`, `ls -o json|jsonl`);
+- the command is `update`, `version`, `completion`, `extension`, `tui` (which has [its own banner](tui.md#new-releases)), or `dl --serve`;
+- `TDLN_NO_UPDATE_CHECK` is true, `CI` is set to anything but `0`/`false`/`no`/`off`, or `tdln update --notify off` was run.
+
+A notice never changes a command's output or exit code. The check uses the command's proxy and CA settings and `TDLN_UPDATE_BASE_URL`, sends nothing from your accounts, and keeps its state in `update-check.json` in the data directory.
 
 ### tdln doctor
 
@@ -269,7 +293,7 @@ Unsigned binary extensions are blocked for security. `list` (`ls`) inspects `~/.
 | `chat export` | `chat_id`, `output_path`, `exported_count` |
 | `chat users` | `chat_id`, `output_path`, `users_count`, `admins_count`, `kicked_count`, `banned_count`, `bots_count`, `skipped_buckets` |
 | `backup` / `recover` | `output_path`, `encrypted`, `namespaces_exported`, `bytes_written` / `namespaces_imported`, `sessions_imported`, `peers_imported` |
-| `update` | `check` (`current_version`, `latest_version`, `asset_name`, `asset_url`, `checksum_url`, `signature_url`, `update_available`, `forced`), plus `updated`, `binary_path`, `sha256_hex`, `signature_verified` when applied |
+| `update` | `check` (`current_version`, `latest_version`, `asset_name`, `asset_url`, `checksum_url`, `signature_url`, `update_available`, `forced`), plus `updated`, `binary_path`, `sha256_hex`, `signature_verified` when applied; `notify` for `--notify` |
 | `doctor` | `version`, `healthy`, `config`, `storage`, `secrets`, `pool`, `ntp`, `connectivity`, `network_probe` |
 | `extension list` | `deprecated`, `execution_blocked`, `extensions_dir`, `legacy_entries`, `guidance` |
 | `version` | `name` (`"tdln"`), `version`, `os`, `arch`, `repository` |

@@ -89,6 +89,15 @@ tdln -n work tui --view chats --color mono
 
 ![Network 视图：吞吐量图位于连接池上方](../assets/demo/network.png)
 
+## 新版本
+
+TUI 启动时会在后台查找更新的稳定版，与 CLI 的[新版本提示](cli.md#新版本提示)一样每天最多一次。有新版本时，页脚上方会出现一行横幅 `↑ tdln X.Y.Z is available · you have A.B.C`：
+
+- `u` 打开 **Update tdln** 对话框。发布归档安装的副本按 `Enter` 即可下载、校验并安装该版本，传输照常进行；完成后横幅显示 `✓ tdln X.Y.Z installed · restart tdln to use it`，因为当前会话在退出前仍运行旧的二进制。通过 npm、Cargo、Homebrew 等工具安装的副本则显示该工具的更新命令。`s` 不再提示该版本，`Esc` 关闭对话框。
+- `U` 在本次会话中隐藏横幅。
+
+终端不足 14 行时不显示横幅行，但 `u` 仍可打开对话框。`TDLN_NO_UPDATE_CHECK`、`CI` 和 `tdln update --notify off` 会关闭检查，容器镜像从不显示。没有新版本时界面与原来完全一致。
+
 ## 键盘与鼠标参考
 
 | 按键 | 操作 |
@@ -100,6 +109,7 @@ tdln -n work tui --view chats --color mono
 | `p` / `r` / `x` | 暂停 / 恢复 / 取消 Transfers 或 Queue 中选中的任务。取消下载会删除对应的 `.part` 文件。 |
 | `R` | 立即强制刷新（各视图也会以约 1 Hz 的频率自动刷新，不阻塞输入）。 |
 | `t` | 在彩色和单色之间切换。 |
+| `u` / `U` | 打开更新对话框 / 隐藏更新横幅（仅在有[新版本](#新版本)时）。 |
 | `?` | 打开或关闭 Keyboard 快捷键面板。 |
 | `q` / `Ctrl+C` | 干净退出。 |
 

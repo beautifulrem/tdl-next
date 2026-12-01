@@ -11,14 +11,14 @@ use tdl_protocol::{ProxyConfig, encode_hex_lower};
 use tokio::io::AsyncWriteExt;
 use url::Url;
 
+use tdl_core::AppConfig;
+
 use super::{DEFAULT_UPDATE_BASE_URL, MAX_RELEASE_JSON_BYTES, UPDATE_REPO_NAME, UPDATE_REPO_OWNER};
 use crate::cancel::CancelToken;
-use crate::engine::EngineHandle;
 use crate::error::EngineError;
 
-pub(super) fn has_custom_update_base(engine: &EngineHandle, override_base: Option<&str>) -> bool {
-    override_base.is_some_and(|s| !s.trim().is_empty())
-        || engine.config().app.update_base_url.is_some()
+pub(super) fn has_custom_update_base(app: &AppConfig, override_base: Option<&str>) -> bool {
+    override_base.is_some_and(|s| !s.trim().is_empty()) || app.update_base_url.is_some()
 }
 
 fn is_disallowed_update_host(url: &Url) -> bool {
@@ -96,11 +96,9 @@ async fn load_update_native_roots() -> Result<Arc<rustls::RootCertStore>, Engine
 }
 
 pub(super) async fn build_update_http_client(
-    engine: &EngineHandle,
+    app: &AppConfig,
     allow_custom_base: bool,
 ) -> Result<reqwest::Client, EngineError> {
-    let app = &engine.config().app;
-
     if let ProxyConfig::HttpConnect {
         tls: true,
         tls_verify: false,
@@ -252,11 +250,11 @@ fn format_proxy_url(scheme: &str, host: &str, port: u16) -> String {
 }
 
 pub(super) fn build_release_url(
-    engine: &EngineHandle,
+    app: &AppConfig,
     override_base: Option<&str>,
     tag: Option<&str>,
 ) -> Result<Url, EngineError> {
-    let base_trimmed = resolve_update_base(engine, override_base)?;
+    let base_trimmed = resolve_update_base(app, override_base)?;
 
     let endpoint = match tag {
         Some(raw_tag) => {
@@ -280,10 +278,10 @@ pub(super) fn build_release_url(
 }
 
 pub(super) fn build_release_list_url(
-    engine: &EngineHandle,
+    app: &AppConfig,
     override_base: Option<&str>,
 ) -> Result<Url, EngineError> {
-    let base_trimmed = resolve_update_base(engine, override_base)?;
+    let base_trimmed = resolve_update_base(app, override_base)?;
     let endpoint =
         format!("{base_trimmed}/repos/{UPDATE_REPO_OWNER}/{UPDATE_REPO_NAME}/releases?per_page=30");
     Url::parse(&endpoint)
@@ -291,13 +289,13 @@ pub(super) fn build_release_list_url(
 }
 
 fn resolve_update_base<'a>(
-    engine: &'a EngineHandle,
+    app: &'a AppConfig,
     override_base: Option<&'a str>,
 ) -> Result<&'a str, EngineError> {
     let raw_base = override_base
         .map(str::trim)
         .filter(|s| !s.is_empty())
-        .or(engine.config().app.update_base_url.as_deref())
+        .or(app.update_base_url.as_deref())
         .unwrap_or(DEFAULT_UPDATE_BASE_URL);
 
     let parsed = Url::parse(raw_base).map_err(|e| {

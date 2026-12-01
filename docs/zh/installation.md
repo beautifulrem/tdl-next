@@ -174,4 +174,13 @@ tdln update --yes                     # 非交互方式直接更新
 tdln update --version v0.1.0 --force  # 固定或重新安装指定标签
 ```
 
-通过 npm、Cargo 或 Docker 安装的，分别用 `npm update -g tdl-next`、`cargo install` 或 `docker pull` 升级。
+其他安装方式通过安装它的工具更新。对这些工具管理的二进制，`tdln update` 只打印对应命令而不替换（加 `--force` 仍会替换）：
+
+| 安装方式 | 更新命令 |
+|---|---|
+| npm | `npm install -g tdl-next@latest` |
+| pnpm / Bun / Yarn | `pnpm add -g tdl-next@latest` / `bun add -g tdl-next@latest` / `yarn global add tdl-next@latest` |
+| Cargo | `cargo install --locked --git https://github.com/beautifulrem/tdl-next.git --tag vX.Y.Z tdl-cli` |
+| Docker | `docker pull ghcr.io/beautifulrem/tdl-next:latest` |
+
+在终端中，tdln 还会在命令结束后和 TUI 里提示更新的稳定版，每天最多一次，并给出上表中对应的命令（发布归档安装的会直接询问是否立即更新）。详见[新版本提示](cli.md#新版本提示)；`tdln update --notify off` 或 `TDLN_NO_UPDATE_CHECK=1` 可关闭提示。

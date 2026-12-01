@@ -87,6 +87,15 @@ The throughput chart is a photon trace: a one-dot braille curve with one dot col
 
 ![Network view with the throughput chart above the connection pool](assets/demo/network.png)
 
+## New releases
+
+When the TUI starts it looks for a newer stable release in the background, at most once a day like the CLI's [release notices](cli.md#release-notices). When one is out, a banner row above the footer reads `↑ tdln X.Y.Z is available · you have A.B.C`:
+
+- `u` opens the **Update tdln** dialog. For a release-archive install, `Enter` downloads, verifies, and installs that release while transfers keep running; the banner then reads `✓ tdln X.Y.Z installed · restart tdln to use it`, because this session runs the old binary until you quit. A copy installed by npm, Cargo, Homebrew, or a similar tool shows that tool's update command instead. `s` stops offering that release and `Esc` closes the dialog.
+- `U` hides the banner for this session.
+
+Terminals shorter than 14 rows skip the banner row; `u` still opens the dialog. `TDLN_NO_UPDATE_CHECK`, `CI`, and `tdln update --notify off` turn the check off, and container images never show it. Without a release on offer the screen is unchanged.
+
 ## Keyboard & mouse reference
 
 | Key | Action |
@@ -98,6 +107,7 @@ The throughput chart is a photon trace: a one-dot braille curve with one dot col
 | `p` / `r` / `x` | Pause / resume / cancel the selected task in Transfers or Queue. Canceling a download deletes its `.part` file. |
 | `R` | Force immediate refresh (views also auto-refresh ~1 Hz without blocking input). |
 | `t` | Toggle between color and mono. |
+| `u` / `U` | Open the update dialog / hide the update banner (while a [new release](#new-releases) is offered). |
 | `?` | Toggle the Keyboard overlay. |
 | `q` / `Ctrl+C` | Quit cleanly. |
 

@@ -7,7 +7,7 @@ use ratatui::layout::Rect;
 use zeroize::Zeroizing;
 
 use crate::config::TuiView;
-use crate::state::{AuthModal, ChatsPaneFocus, TuiApp, UiCommand};
+use crate::state::{AuthModal, ChatsPaneFocus, TuiApp, UiCommand, UpdatePhase};
 use crate::text::sanitize_single_line;
 
 impl TuiApp {
@@ -53,7 +53,12 @@ impl TuiApp {
             return self.handle_auth_modal_key(key);
         }
 
-        // 2. Help overlay captures `?`, `Esc`, and `q`.
+        // 2. The update dialog captures every key.
+        if self.show_update {
+            return self.handle_update_key(key);
+        }
+
+        // 3. Help overlay captures `?`, `Esc`, and `q`.
         if self.show_help {
             return match key.code {
                 KeyCode::Esc | KeyCode::Char('?') => {
@@ -65,7 +70,7 @@ impl TuiApp {
             };
         }
 
-        // 3. Filter input bar captures printable keys until Enter/Esc.
+        // 4. Filter input bar captures printable keys until Enter/Esc.
         if self.filter_active {
             match key.code {
                 KeyCode::Esc => {
@@ -94,7 +99,7 @@ impl TuiApp {
             return None;
         }
 
-        // 4. Normal mode keybindings (ignore Ctrl/Alt-modified character shortcuts).
+        // 5. Normal mode keybindings (ignore Ctrl/Alt-modified character shortcuts).
         if matches!(key.code, KeyCode::Char(_))
             && key
                 .modifiers
@@ -206,6 +211,20 @@ impl TuiApp {
                 },
                 None,
             ),
+            // Release notice: `u` opens it, `U` puts the banner away for this session.
+            KeyCode::Char('u') => {
+                if let Some(update) = self.update.as_mut() {
+                    update.dismissed = false;
+                    self.show_update = true;
+                }
+                None
+            }
+            KeyCode::Char('U') => {
+                if let Some(update) = self.update.as_mut() {
+                    update.dismissed = true;
+                }
+                None
+            }
             KeyCode::Char('L') if self.active_view == TuiView::Accounts => {
                 let ns = self
                     .filtered_accounts()
@@ -214,6 +233,44 @@ impl TuiApp {
                     .unwrap_or_else(|| self.active_namespace.clone());
                 self.status = None;
                 self.auth_modal = Some(AuthModal::ConfirmLogout { namespace: ns });
+                None
+            }
+            _ => None,
+        }
+    }
+
+    /// Keys in the update dialog: install or retry, skip this release, close, or quit.
+    fn handle_update_key(&mut self, key: KeyEvent) -> Option<UiCommand> {
+        if key
+            .modifiers
+            .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT)
+        {
+            return None;
+        }
+        let Some(update) = self.update.as_mut() else {
+            self.show_update = false;
+            return None;
+        };
+        let can_install = update.installs_itself()
+            && matches!(update.phase, UpdatePhase::Offered | UpdatePhase::Failed(_));
+        let can_skip = matches!(update.phase, UpdatePhase::Offered | UpdatePhase::Failed(_));
+        match key.code {
+            KeyCode::Char('q') => Some(UiCommand::Quit),
+            KeyCode::Enter | KeyCode::Char('y') if can_install => {
+                update.phase = UpdatePhase::Installing;
+                Some(UiCommand::InstallUpdate {
+                    version: update.offer.latest.clone(),
+                })
+            }
+            KeyCode::Char('s') if can_skip => {
+                let version = update.offer.latest.clone();
+                self.update = None;
+                self.show_update = false;
+                self.set_status(false, &format!("Not offering tdln {version} again"));
+                Some(UiCommand::SkipUpdate { version })
+            }
+            KeyCode::Esc | KeyCode::Enter | KeyCode::Char('u') => {
+                self.show_update = false;
                 None
             }
             _ => None,
@@ -238,7 +295,7 @@ impl TuiApp {
             field.push_str(&clean);
             return true;
         }
-        if self.show_help {
+        if self.show_help || self.show_update {
             return false;
         }
         if self.filter_active {
@@ -254,7 +311,7 @@ impl TuiApp {
         if !matches!(mouse.kind, MouseEventKind::Moved) {
             self.fx.skip_splash();
         }
-        if self.show_help || self.auth_modal.is_some() {
+        if self.show_help || self.show_update || self.auth_modal.is_some() {
             return None;
         }
         match mouse.kind {

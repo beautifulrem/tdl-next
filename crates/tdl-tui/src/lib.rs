@@ -31,7 +31,7 @@ pub use config::{TuiColorMode, TuiConfig, TuiView};
 pub use error::{TuiError, TuiExit};
 pub use state::{
     AuthModal, ChatEntry, ChatsPaneFocus, RateLimitRecord, StatusBanner, TuiApp, UiCommand,
-    WorkerUpdate,
+    UpdateOffer, UpdatePhase, UpdateState, WorkerUpdate,
 };
 pub use terminal::{TerminalGuard, ensure_tty};
 pub use theme::{Gradient, TuiTheme};
