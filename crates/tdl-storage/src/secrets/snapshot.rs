@@ -79,21 +79,7 @@ fn split_session_snapshot(
         proxy_password,
     };
 
-    let peers = snapshot
-        .peers
-        .iter()
-        .map(|p| CachedPeerRecord {
-            kind: p.kind,
-            id: p.id,
-            access_hash: p.access_hash,
-            bot: p.bot,
-            is_self: p.is_self,
-            username: None,
-            title: None,
-            phone: None,
-            contacts_hash: None,
-        })
-        .collect();
+    let peers = snapshot.peers.iter().map(CachedPeerRecord::from).collect();
 
     let meta = SessionNonSecretMetadata {
         home_dc: snapshot.home_dc,

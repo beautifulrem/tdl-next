@@ -243,12 +243,12 @@ impl StorageHandle {
     pub async fn upsert_peers(
         &self,
         namespace: &Namespace,
-        peers: &[CachedPeerRecord],
+        peers: Vec<CachedPeerRecord>,
         now_ms: i64,
     ) -> Result<(), StorageError> {
         self.send_write(|reply| WriteCommand::UpsertPeers {
             namespace: namespace.clone(),
-            peers: peers.to_vec(),
+            peers,
             now_ms,
             reply,
         })

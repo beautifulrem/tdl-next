@@ -239,7 +239,7 @@ impl EngineHandle {
         if let Err(err) = self
             .inner
             .storage
-            .upsert_peers(ns, &peers, now_unix_ms())
+            .upsert_peers(ns, peers, now_unix_ms())
             .await
         {
             tracing::debug!(error = %err, "failed to persist resolved peers");

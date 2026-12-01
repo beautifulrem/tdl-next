@@ -5,7 +5,7 @@ use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 use tdl_core::{Namespace, TransferId, TransferKind, TransferState};
-use tdl_protocol::PeerIdKind;
+use tdl_protocol::{PeerIdKind, SnapshotPeer};
 
 use crate::error::StorageError;
 
@@ -111,6 +111,23 @@ pub struct CachedPeerRecord {
     pub title: Option<String>,
     pub phone: Option<String>,
     pub contacts_hash: Option<i64>,
+}
+
+impl From<&SnapshotPeer> for CachedPeerRecord {
+    /// Keeps the session-level peer fields; the profile columns stay unknown (`None`).
+    fn from(peer: &SnapshotPeer) -> Self {
+        Self {
+            kind: peer.kind,
+            id: peer.id,
+            access_hash: peer.access_hash,
+            bot: peer.bot,
+            is_self: peer.is_self,
+            username: None,
+            title: None,
+            phone: None,
+            contacts_hash: None,
+        }
+    }
 }
 
 /// Non-secret DC endpoint entry persisted in SQLite (`auth_key` is NEVER stored here).

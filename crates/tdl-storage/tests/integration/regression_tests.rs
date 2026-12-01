@@ -291,7 +291,7 @@ async fn contacts_hash_does_not_inject_zero_id_peer_and_roundtrips_via_export() 
     storage
         .upsert_peers(
             &ns,
-            &[
+            vec![
                 CachedPeerRecord {
                     kind: PeerIdKind::User,
                     id: 0,
@@ -408,7 +408,7 @@ async fn user_switch_and_secretless_recover_purge_stale_peers_secrets_and_update
     storage
         .upsert_peers(
             &ns,
-            &[CachedPeerRecord {
+            vec![CachedPeerRecord {
                 kind: PeerIdKind::User,
                 id: 1001,
                 access_hash: Some(111_111),

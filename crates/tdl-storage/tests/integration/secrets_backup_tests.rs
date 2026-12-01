@@ -311,7 +311,7 @@ async fn native_backup_recover_multi_dc_custom_profile_encrypted_and_rollback() 
     storage
         .upsert_peers(
             &default_ns,
-            &[CachedPeerRecord {
+            vec![CachedPeerRecord {
                 kind: PeerIdKind::Channel,
                 id: 2001,
                 access_hash: Some(987_654),

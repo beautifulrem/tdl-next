@@ -391,7 +391,7 @@ async fn immediate_metadata_writes_enforce_sidecar_permissions() {
     check_write(tmp.path(), "upsert_peers", |s| async move {
         s.upsert_peers(
             &Namespace::default(),
-            &[CachedPeerRecord {
+            vec![CachedPeerRecord {
                 kind: PeerIdKind::User,
                 id: 42,
                 access_hash: Some(123),
