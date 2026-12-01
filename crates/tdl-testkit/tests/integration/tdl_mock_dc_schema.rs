@@ -21,7 +21,7 @@ fn loc_file_ref(loc: &FileLocation) -> &[u8] {
 }
 
 #[tokio::test]
-async fn python_mock_dc_client_schema_compatibility_and_validation_regressions() {
+async fn mock_dc_control_api_seed_fault_and_net_endpoints_contract() {
     let (mut child, ready) = spawn_mock_dc_control();
     let control_url = ready["control_url"]
         .as_str()

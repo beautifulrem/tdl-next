@@ -582,7 +582,7 @@ async fn poc_16_cdn_missing_hashes_empty_response_fallback() {
 }
 
 #[tokio::test]
-async fn poc_13_cdn_pooled_socket_timeout_evicts_and_forces_fresh_retry() {
+async fn cdn_pooled_socket_timeout_evicts_and_forces_fresh_retry() {
     let cluster = MockTelegramCluster::start().await;
     let payload = MockTelegramCluster::deterministic_bytes(1_048_576, 0xdd);
     let loc = cluster.seed_file(17_001, payload.clone()).await;
