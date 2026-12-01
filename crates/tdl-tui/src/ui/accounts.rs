@@ -7,13 +7,8 @@ use crate::state::TuiApp;
 use crate::text::{sanitize_single_line, truncate_to_width};
 use crate::ui::kit::{self, Align, ListRender};
 
-pub fn render(frame: &mut Frame<'_>, app: &mut TuiApp, area: Rect, _compact_title: bool) {
-    let (rows, offset) = draw(frame, app, area);
-    app.hitboxes.primary_list_area = rows;
-    app.hitboxes.primary_list_offset = offset;
-}
-
-fn draw(frame: &mut Frame<'_>, app: &TuiApp, area: Rect) -> (Option<Rect>, usize) {
+/// Draws the view and returns the clickable rows area with its first visible index.
+pub(super) fn draw(frame: &mut Frame<'_>, app: &TuiApp, area: Rect) -> (Option<Rect>, usize) {
     let theme = &app.theme;
     let (list_area, settings_area) = if area.width >= 48 && area.height >= 12 {
         let [list, settings] = Layout::vertical([Constraint::Min(5), Constraint::Length(4)])
@@ -126,7 +121,7 @@ fn draw(frame: &mut Frame<'_>, app: &TuiApp, area: Rect) -> (Option<Rect>, usize
         selected: app.accounts_selected,
         highlight: Some(theme.selection),
         theme,
-        row: |idx: usize, _width: usize| {
+        row: |idx: usize| {
             let acc = accounts[idx];
             let active = acc.namespace == app.active_namespace;
             let user = acc.username.as_deref().map_or_else(

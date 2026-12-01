@@ -49,10 +49,10 @@ fn render_ui(frame: &mut Frame<'_>, app: &mut TuiApp) {
     if area.width < 30 {
         if app.filter_active && area.height >= 4 {
             let chunks = Layout::vertical([Constraint::Min(3), Constraint::Length(1)]).split(area);
-            render_active_view(frame, app, chunks[0], true);
+            render_active_view(frame, app, chunks[0]);
             render_footer(frame, app, chunks[1]);
         } else {
-            render_active_view(frame, app, area, true);
+            render_active_view(frame, app, area);
         }
         render_active_overlay(frame, app, area);
         return;
@@ -72,7 +72,7 @@ fn render_ui(frame: &mut Frame<'_>, app: &mut TuiApp) {
     let chunks = Layout::vertical(constraints).split(area);
 
     render_header(frame, app, chunks[0]);
-    render_active_view(frame, app, chunks[1], false);
+    render_active_view(frame, app, chunks[1]);
     app.fx_regions.body = chunks[1];
     if show_footer && chunks.len() >= 3 {
         render_footer(frame, app, chunks[2]);
@@ -171,15 +171,20 @@ fn render_header(frame: &mut Frame<'_>, app: &mut TuiApp, area: Rect) {
     frame.render_widget(Paragraph::new(Line::from(spans)), area);
 }
 
-fn render_active_view(frame: &mut Frame<'_>, app: &mut TuiApp, area: Rect, compact_title: bool) {
-    match app.active_view {
-        TuiView::Transfers => transfers::render(frame, app, area, compact_title),
-        TuiView::Queue => queue::render(frame, app, area, compact_title),
-        TuiView::History => history::render(frame, app, area, compact_title),
-        TuiView::Chats => chats::render(frame, app, area, compact_title),
-        TuiView::Network => network::render(frame, app, area, compact_title),
-        TuiView::Accounts => accounts::render(frame, app, area, compact_title),
-    }
+/// Draws the active view and records the clickable rows of its list.
+fn render_active_view(frame: &mut Frame<'_>, app: &mut TuiApp, area: Rect) {
+    let draw = match app.active_view {
+        TuiView::Transfers => transfers::draw,
+        TuiView::Queue => queue::draw,
+        TuiView::History => history::draw,
+        TuiView::Network => network::draw,
+        TuiView::Accounts => accounts::draw,
+        // Two panes, each with its own rows.
+        TuiView::Chats => return chats::render(frame, app, area),
+    };
+    let (rows, offset) = draw(frame, app, area);
+    app.hitboxes.primary_list_area = rows;
+    app.hitboxes.primary_list_offset = offset;
 }
 
 fn render_footer(frame: &mut Frame<'_>, app: &TuiApp, area: Rect) {
@@ -580,7 +585,10 @@ fn render_auth_modal(frame: &mut Frame<'_>, app: &TuiApp, area: Rect) {
     lines.push(Line::default());
     lines.push(if app.auth_pending {
         Line::from(vec![
-            Span::styled(format!("{} ", kit::spinner(app.ticks)), theme.accent),
+            Span::styled(
+                format!("{} ", tdl_core::brand::spinner(app.ticks)),
+                theme.accent,
+            ),
             Span::styled("Waiting for Telegram…   ", theme.muted),
             Span::styled("Esc", theme.key),
             Span::styled(" close", theme.muted),

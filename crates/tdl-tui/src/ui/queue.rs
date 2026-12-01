@@ -5,15 +5,11 @@ use ratatui::widgets::Paragraph;
 use tdl_core::{TransferState, format_binary_bytes};
 
 use crate::state::{TuiApp, task_name};
-use crate::text::{sanitize_single_line, truncate_to_width};
+use crate::text::truncate_to_width;
 use crate::ui::kit::{self, Align, ListRender};
 
-pub fn render(frame: &mut Frame<'_>, app: &mut TuiApp, area: Rect, _compact_title: bool) {
-    kit::render_list_view(frame, app, area, draw);
-}
-
 /// Draws the view and returns the clickable rows area with its first visible index.
-fn draw(frame: &mut Frame<'_>, app: &TuiApp, area: Rect) -> (Option<Rect>, usize) {
+pub(super) fn draw(frame: &mut Frame<'_>, app: &TuiApp, area: Rect) -> (Option<Rect>, usize) {
     let tasks = app.filtered_queue_tasks();
     let (list_area, detail_area) =
         kit::split_detail(area, app.show_transfer_detail && !tasks.is_empty(), 5);
@@ -61,7 +57,7 @@ fn draw(frame: &mut Frame<'_>, app: &TuiApp, area: Rect) -> (Option<Rect>, usize
         selected: app.queue_selected,
         highlight: Some(theme.selection),
         theme,
-        row: |idx: usize, _width: usize| {
+        row: |idx: usize| {
             let task = tasks[idx];
             let state_style = match task.state {
                 TransferState::Failed => theme.err,
@@ -117,20 +113,12 @@ fn draw(frame: &mut Frame<'_>, app: &TuiApp, area: Rect) -> (Option<Rect>, usize
     if task.attempt > 0 {
         stats.push(("Attempts", task.attempt.to_string()));
     }
-    let last = task.last_error.as_ref().map_or_else(
-        || {
-            let dest = task.destination.as_ref().map_or_else(
-                || "–".to_string(),
-                |p| sanitize_single_line(&p.display().to_string()),
-            );
-            kit::fields(theme, &[("Saving to", dest)], dw)
-        },
-        |err| {
-            Line::styled(
-                truncate_to_width(&format!("✗ {}", sanitize_single_line(err)), dw),
-                theme.err,
-            )
-        },
+    let last = kit::outcome_line(
+        theme,
+        task.last_error.as_deref(),
+        "Saving to",
+        task.destination.as_deref(),
+        dw,
     );
     let lines = vec![
         Line::styled(truncate_to_width(&task_name(task), dw), theme.title),

@@ -1,5 +1,7 @@
 //! Shared building blocks so every view speaks the same visual language.
 
+use std::path::Path;
+
 use ratatui::Frame;
 use ratatui::buffer::Buffer;
 use ratatui::layout::{Alignment, Constraint, Layout, Rect, Spacing};
@@ -11,25 +13,12 @@ use tdl_core::TransferState;
 use tdl_core::brand;
 
 use crate::fx::Fx;
-use crate::state::TuiApp;
-use crate::text::{display_width, truncate_to_width};
+use crate::text::{display_width, sanitize_single_line, truncate_to_width};
 use crate::theme::{Gradient, TuiTheme};
 use crate::ui::visible_window;
 
 /// Gap between table columns.
 pub(crate) const GAP: usize = 2;
-
-/// Runs a list view's `draw` and records the clickable rows hitbox it reports.
-pub(crate) fn render_list_view(
-    frame: &mut Frame<'_>,
-    app: &mut TuiApp,
-    area: Rect,
-    draw: impl FnOnce(&mut Frame<'_>, &TuiApp, Rect) -> (Option<Rect>, usize),
-) {
-    let (rows, offset) = draw(frame, app, area);
-    app.hitboxes.primary_list_area = rows;
-    app.hitboxes.primary_list_offset = offset;
-}
 
 /// Rounded panel whose border shows focus: every border carries the accent (the brand
 /// gradient on truecolor), dimmed unless focused, so joined panels read as one lit frame.
@@ -158,11 +147,10 @@ pub(crate) struct ListRender<'a, F> {
     pub theme: &'a TuiTheme,
 }
 
-impl<F: Fn(usize, usize) -> Line<'static>> ListRender<'_, F> {
+impl<F: Fn(usize) -> Line<'static>> ListRender<'_, F> {
     /// Returns the rows area and the first visible index.
     pub(crate) fn render(self, frame: &mut Frame<'_>, inner: Rect) -> (Rect, usize) {
         let mut area = inner;
-        let width = usize::from(inner.width);
         if let Some(header) = self.header
             && inner.height >= 3
         {
@@ -178,7 +166,7 @@ impl<F: Fn(usize, usize) -> Line<'static>> ListRender<'_, F> {
                 height: 1,
                 ..area
             };
-            frame.render_widget(Paragraph::new((self.row)(idx, width)), rect);
+            frame.render_widget(Paragraph::new((self.row)(idx)), rect);
             if let Some(style) = self.highlight
                 && idx == self.selected
             {
@@ -220,11 +208,6 @@ pub(crate) fn ratio(done: u64, total: u64) -> f64 {
     } else {
         (done as f64 / total as f64).clamp(0.0, 1.0)
     }
-}
-
-/// Current spinner frame for loading indicators.
-pub(crate) fn spinner(ticks: u64) -> &'static str {
-    brand::spinner(ticks)
 }
 
 /// One-cell state glyph; running tasks animate with the tick counter.
@@ -280,6 +263,25 @@ pub(crate) fn fields(theme: &TuiTheme, pairs: &[(&str, String)], width: usize) -
         spans.push(Span::styled(value, theme.base));
     }
     Line::from(spans)
+}
+
+/// A detail pane's last line: the error in red when there is one, else where the file goes.
+pub(crate) fn outcome_line(
+    theme: &TuiTheme,
+    error: Option<&str>,
+    dest_label: &str,
+    dest: Option<&Path>,
+    width: usize,
+) -> Line<'static> {
+    if let Some(err) = error {
+        let text = truncate_to_width(&format!("✗ {}", sanitize_single_line(err)), width);
+        return Line::styled(text, theme.err);
+    }
+    let dest = dest.map_or_else(
+        || "–".to_string(),
+        |p| sanitize_single_line(&p.display().to_string()),
+    );
+    fields(theme, &[(dest_label, dest)], width)
 }
 
 /// Centered empty state: a plain headline and a dim hint that teaches the next step.

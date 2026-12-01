@@ -8,12 +8,8 @@ use crate::state::TuiApp;
 use crate::text::{format_duration_secs, format_rate, truncate_to_width};
 use crate::ui::kit::{self, Align, ListRender};
 
-pub fn render(frame: &mut Frame<'_>, app: &mut TuiApp, area: Rect, _compact_title: bool) {
-    kit::render_list_view(frame, app, area, draw);
-}
-
 /// Draws the view and returns the clickable rows area with its first visible index.
-fn draw(frame: &mut Frame<'_>, app: &TuiApp, area: Rect) -> (Option<Rect>, usize) {
+pub(super) fn draw(frame: &mut Frame<'_>, app: &TuiApp, area: Rect) -> (Option<Rect>, usize) {
     let items = app.filtered_active_transfers();
     let (list_area, detail_area) =
         kit::split_detail(area, app.show_transfer_detail && !items.is_empty(), 5);
@@ -102,7 +98,7 @@ fn draw(frame: &mut Frame<'_>, app: &TuiApp, area: Rect) -> (Option<Rect>, usize
         selected: app.transfers_selected,
         highlight: Some(theme.selection),
         theme,
-        row: |idx: usize, _width: usize| {
+        row: |idx: usize| {
             let snap = &items[idx];
             let ratio = kit::ratio(snap.bytes_done, snap.total_bytes);
             let pct = format!("{:.0}%", ratio * 100.0);

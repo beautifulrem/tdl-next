@@ -149,13 +149,8 @@ fn draw_throughput(buf: &mut Buffer, area: Rect, data: &[u64], newest: u64, them
     }
 }
 
-pub fn render(frame: &mut Frame<'_>, app: &mut TuiApp, area: Rect, _compact_title: bool) {
-    let (rows, offset) = draw(frame, app, area);
-    app.hitboxes.primary_list_area = rows;
-    app.hitboxes.primary_list_offset = offset;
-}
-
-fn draw(frame: &mut Frame<'_>, app: &TuiApp, area: Rect) -> (Option<Rect>, usize) {
+/// Draws the view and returns the clickable rows area with its first visible index.
+pub(super) fn draw(frame: &mut Frame<'_>, app: &TuiApp, area: Rect) -> (Option<Rect>, usize) {
     let theme = &app.theme;
     let body_area = if area.width >= 30 && area.height >= 12 {
         let chart = if area.height >= 24 { 8 } else { 6 };
@@ -326,7 +321,7 @@ fn draw(frame: &mut Frame<'_>, app: &TuiApp, area: Rect) -> (Option<Rect>, usize
         highlight: Some(theme.selection),
         theme,
         // Paragraph clips anything wider than the panel.
-        row: |idx: usize, _width: usize| lines[idx].clone(),
+        row: |idx: usize| lines[idx].clone(),
     }
     .render(frame, inner);
     (Some(rows), start)

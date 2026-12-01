@@ -34,14 +34,8 @@ const fn direction(kind: TransferKind) -> &'static str {
     }
 }
 
-pub fn render(frame: &mut Frame<'_>, app: &mut TuiApp, area: Rect, _compact_title: bool) {
-    let (rows, offset) = draw(frame, app, area);
-    app.hitboxes.primary_list_area = rows;
-    app.hitboxes.primary_list_offset = offset;
-}
-
 /// Draws the view and returns the clickable rows area with its first visible index.
-fn draw(frame: &mut Frame<'_>, app: &TuiApp, area: Rect) -> (Option<Rect>, usize) {
+pub(super) fn draw(frame: &mut Frame<'_>, app: &TuiApp, area: Rect) -> (Option<Rect>, usize) {
     let entries = app.filtered_history();
     let (list_area, detail_area) =
         kit::split_detail(area, app.show_transfer_detail && !entries.is_empty(), 5);
@@ -94,7 +88,7 @@ fn draw(frame: &mut Frame<'_>, app: &TuiApp, area: Rect) -> (Option<Rect>, usize
         selected: app.history_selected,
         highlight: Some(theme.selection),
         theme,
-        row: |idx: usize, _width: usize| {
+        row: |idx: usize| {
             let item = entries[idx];
             let mut cells = vec![
                 (
@@ -132,20 +126,12 @@ fn draw(frame: &mut Frame<'_>, app: &TuiApp, area: Rect) -> (Option<Rect>, usize
     let d_inner = block.inner(d_area);
     frame.render_widget(block, d_area);
     let dw = usize::from(d_inner.width);
-    let last = item.error_summary.as_ref().map_or_else(
-        || {
-            let dest = item.destination.as_ref().map_or_else(
-                || "–".to_string(),
-                |p| sanitize_single_line(&p.display().to_string()),
-            );
-            kit::fields(theme, &[("Saved to", dest)], dw)
-        },
-        |err| {
-            Line::styled(
-                truncate_to_width(&format!("✗ {}", sanitize_single_line(err)), dw),
-                theme.err,
-            )
-        },
+    let last = kit::outcome_line(
+        theme,
+        item.error_summary.as_deref(),
+        "Saved to",
+        item.destination.as_deref(),
+        dw,
     );
     let lines = vec![
         Line::styled(truncate_to_width(&entry_name(item), dw), theme.title),

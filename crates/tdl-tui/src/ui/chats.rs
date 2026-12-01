@@ -8,7 +8,7 @@ use crate::state::{ChatEntry, ChatsPaneFocus, TuiApp, message_media_name};
 use crate::text::{sanitize_single_line, truncate_to_width};
 use crate::ui::kit::{self, Align, ListRender};
 
-pub fn render(frame: &mut Frame<'_>, app: &mut TuiApp, area: Rect, _compact_title: bool) {
+pub(super) fn render(frame: &mut Frame<'_>, app: &mut TuiApp, area: Rect) {
     let (chats_area, media_area) = if area.width < 30 {
         match app.chats_focus {
             ChatsPaneFocus::ChatsList => (Some(area), None),
@@ -74,7 +74,7 @@ fn draw_chats(frame: &mut Frame<'_>, app: &TuiApp, area: Rect) -> (Option<Rect>,
     if dialogs.is_empty() {
         let (headline, hint) = if app.dialogs_loading {
             (
-                format!("{} Loading chats…", kit::spinner(app.ticks)),
+                format!("{} Loading chats…", tdl_core::brand::spinner(app.ticks)),
                 Line::default(),
             )
         } else if let Some(err) = &app.dialogs_error {
@@ -101,7 +101,7 @@ fn draw_chats(frame: &mut Frame<'_>, app: &TuiApp, area: Rect) -> (Option<Rect>,
         selected: app.chats_selected,
         highlight: Some(if focused { theme.selection } else { theme.key }),
         theme,
-        row: |idx: usize, _width: usize| {
+        row: |idx: usize| {
             let entry = dialogs[idx];
             let title = sanitize_single_line(&entry.dialog.title);
             let handle = entry
@@ -168,7 +168,7 @@ fn draw_media(frame: &mut Frame<'_>, app: &TuiApp, area: Rect) -> (Option<Rect>,
         return (None, 0);
     };
     if entry.loading {
-        let headline = format!("{} Loading messages…", kit::spinner(app.ticks));
+        let headline = format!("{} Loading messages…", tdl_core::brand::spinner(app.ticks));
         kit::empty_state(frame, inner, &app.fx, theme, &headline, Line::default());
         return (None, 0);
     }
@@ -232,7 +232,7 @@ fn draw_media(frame: &mut Frame<'_>, app: &TuiApp, area: Rect) -> (Option<Rect>,
         selected: app.media_selected,
         highlight: focused.then_some(theme.selection),
         theme,
-        row: |idx: usize, _width: usize| {
+        row: |idx: usize| {
             let msg = media[idx];
             let mut cells = vec![
                 (format!("#{}", msg.id), id_w, Align::Right, theme.muted),
