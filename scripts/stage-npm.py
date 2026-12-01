@@ -8,6 +8,7 @@ import io
 import json
 import os
 import platform
+import re
 import shutil
 import stat
 import subprocess
@@ -205,7 +206,65 @@ def _make_mock_archive(path: Path, bin_name: str, payload: bytes) -> None:
             tf.addfile(info, io.BytesIO(payload))
 
 
+def release_workflow_assets() -> set[tuple[str, str]]:
+    """`(archive, binary)` pairs from the release matrix, read the same way as
+    `tdl_testkit::release_workflow_assets` reads them."""
+    pairs: set[tuple[str, str]] = set()
+    pending_asset: str | None = None
+    workflow = REPO_ROOT / ".github" / "workflows" / "release.yml"
+    for line in workflow.read_text(encoding="utf-8").splitlines():
+        trimmed = line.strip()
+        if trimmed.startswith("asset:"):
+            pending_asset = trimmed.removeprefix("asset:").strip()
+        elif trimmed.startswith("bin:") and pending_asset is not None:
+            pairs.add((pending_asset, trimmed.removeprefix("bin:").strip()))
+            pending_asset = None
+    return pairs
+
+
+def check_platform_tables() -> None:
+    """Every hand-written platform list must name exactly the assets `release.yml` builds."""
+    released = release_workflow_assets()
+    assert released, "no asset/bin pairs found in release.yml"
+    staged = {(spec.archive_name, spec.bin_name) for spec in PLATFORMS}
+    assert staged == released, f"PLATFORMS {sorted(staged)} != release.yml {sorted(released)}"
+    pkg_bins = {(spec.pkg_name, spec.bin_name) for spec in PLATFORMS}
+
+    launcher = (REPO_ROOT / "npm" / "tdl-next" / "bin" / "tdln.js").read_text(encoding="utf-8")
+    table = launcher.split("const PLATFORM_PACKAGES = {", 1)[1].split("};", 1)[0]
+    launcher_pkgs = set(re.findall(r'pkg:\s*"([^"]+)",\s*bin:\s*"([^"]+)"', table))
+    assert launcher_pkgs == pkg_bins, f"tdln.js PLATFORM_PACKAGES {sorted(launcher_pkgs)} != {sorted(pkg_bins)}"
+
+    bootstrap = (REPO_ROOT / "scripts" / "npm-bootstrap.sh").read_text(encoding="utf-8")
+    listed = bootstrap.split("PACKAGES=(", 1)[1].split(")", 1)[0].split()
+    expected_pkgs = {spec.pkg_name for spec in PLATFORMS} | {"tdl-next"}
+    assert set(listed) == expected_pkgs, f"npm-bootstrap.sh PACKAGES {sorted(listed)} != {sorted(expected_pkgs)}"
+
+    committed = json.loads((REPO_ROOT / "npm" / "tdl-next" / "package.json").read_text(encoding="utf-8"))
+    optional = set(committed.get("optionalDependencies", {}))
+    assert optional == expected_pkgs - {"tdl-next"}, f"package.json optionalDependencies {sorted(optional)}"
+
+    # install.sh builds `tdln_${OS}_${ARCH}.tar.gz` from two case statements.
+    install_sh = (REPO_ROOT / "scripts" / "install.sh").read_text(encoding="utf-8")
+    unix_names = {
+        f"tdln_{os_name}_{arch}.tar.gz"
+        for os_name in re.findall(r'^\s*OS="([^"]+)"', install_sh, re.MULTILINE)
+        for arch in re.findall(r'^\s*ARCH="([^"]+)"', install_sh, re.MULTILINE)
+    }
+    released_tars = {archive for archive, _ in released if archive.endswith(".tar.gz")}
+    assert unix_names == released_tars, f"install.sh can fetch {sorted(unix_names)}, release.yml has {sorted(released_tars)}"
+
+    # install.ps1 builds `${BinName}_Windows_${Arch}.zip`.
+    install_ps1 = (REPO_ROOT / "scripts" / "install.ps1").read_text(encoding="utf-8")
+    bin_name = re.search(r'^\$BinName = "([^"]+)"', install_ps1, re.MULTILINE)
+    assert bin_name, "install.ps1 no longer sets $BinName"
+    win_names = {f"{bin_name.group(1)}_Windows_{arch}.zip" for arch in re.findall(r'\$Arch = "([^"]+)"', install_ps1) if arch}
+    released_zips = {archive for archive, _ in released if archive.endswith(".zip")}
+    assert win_names == released_zips, f"install.ps1 can fetch {sorted(win_names)}, release.yml has {sorted(released_zips)}"
+
+
 def run_self_test() -> None:
+    check_platform_tables()
     with tempfile.TemporaryDirectory(prefix="tdln_npm_selftest_") as tmp:
         tmp_path = Path(tmp)
         artifacts = tmp_path / "dist"
