@@ -10,6 +10,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use async_trait::async_trait;
+use grammers_mtsender::SenderPoolHandle;
 use grammers_tl_types as tl;
 use tokio::sync::RwLock;
 
@@ -198,6 +199,23 @@ impl GrammersBackend {
         self.ensure_dc_ready(self.session.home_dc_id()).await
     }
 
+    /// The main connection's handle, once the home DC is ready.
+    pub(super) async fn home_handle(&self) -> Result<SenderPoolHandle, ProtocolError> {
+        self.ensure_home_ready().await?;
+        Ok(self.main.read().await.handle.clone())
+    }
+
+    /// Sends `request` to the home DC on the main connection, bounded by the reconnect
+    /// timeout. FLOOD_WAIT is not tagged with the DC.
+    pub(super) async fn invoke_home<R: tl::RemoteCall>(
+        &self,
+        request: &R,
+    ) -> Result<R::Return, ProtocolError> {
+        let handle = self.home_handle().await?;
+        let home_dc = self.session.home_dc_id();
+        invoke_dc_with_timeout(&handle, home_dc, request, self.config.reconnect_timeout).await
+    }
+
     /// Queries `help.getConfig` on `home_dc` and updates `TdlSession`'s
     /// primary, `media_only`, and `cdn` DC tables.
     pub async fn refresh_dc_config(&self) -> Result<DcEndpointTable, ProtocolError> {
@@ -253,16 +271,9 @@ impl MtprotoBackend for GrammersBackend {
     }
 
     async fn app_config_hints(&self) -> Result<AppConfigHints, ProtocolError> {
-        self.ensure_home_ready().await?;
-        let handle = self.main.read().await.handle.clone();
-        let home_dc = self.session.home_dc_id();
-        let res = invoke_dc_with_timeout(
-            &handle,
-            home_dc,
-            &tl::functions::help::GetAppConfig { hash: 0 },
-            self.config.reconnect_timeout,
-        )
-        .await?;
+        let res = self
+            .invoke_home(&tl::functions::help::GetAppConfig { hash: 0 })
+            .await?;
         let mut hints = AppConfigHints::default();
         if let tl::enums::help::AppConfig::Config(cfg) = res
             && let tl::enums::Jsonvalue::JsonObject(obj) = cfg.config
@@ -291,8 +302,7 @@ impl MtprotoBackend for GrammersBackend {
     }
 
     async fn export_auth(&self, dc_id: i32) -> Result<ExportedAuth, ProtocolError> {
-        self.ensure_home_ready().await?;
-        let handle = self.main.read().await.handle.clone();
+        let handle = self.home_handle().await?;
         let home_dc = self.session.home_dc_id();
         let tl::enums::auth::ExportedAuthorization::Authorization(exp) = invoke_dc_with_timeout(
             &handle,
@@ -345,8 +355,7 @@ impl MtprotoBackend for GrammersBackend {
         peer: &PeerRefData,
         ids: &[i32],
     ) -> Result<Vec<MessageSummary>, ProtocolError> {
-        self.ensure_home_ready().await?;
-        let handle = self.main.read().await.handle.clone();
+        let handle = self.home_handle().await?;
         fetch_messages(
             &handle,
             self.session.home_dc_id(),
@@ -392,8 +401,7 @@ impl MtprotoBackend for GrammersBackend {
         &self,
         origin: &OriginRef,
     ) -> Result<Vec<MediaSummary>, ProtocolError> {
-        self.ensure_home_ready().await?;
-        let handle = self.main.read().await.handle.clone();
+        let handle = self.home_handle().await?;
         let home_dc = self.session.home_dc_id();
         refresh_origin_media(&handle, home_dc, origin, self.config.reconnect_timeout)
             .await
@@ -442,8 +450,7 @@ impl MtprotoBackend for GrammersBackend {
         &self,
         config: &TakeoutConfig,
     ) -> Result<TakeoutSessionId, ProtocolError> {
-        self.ensure_home_ready().await?;
-        let handle = self.main.read().await.handle.clone();
+        let handle = self.home_handle().await?;
         init_takeout_session(
             &handle,
             self.session.home_dc_id(),
@@ -458,8 +465,7 @@ impl MtprotoBackend for GrammersBackend {
         id: TakeoutSessionId,
         success: bool,
     ) -> Result<(), ProtocolError> {
-        self.ensure_home_ready().await?;
-        let handle = self.main.read().await.handle.clone();
+        let handle = self.home_handle().await?;
         finish_takeout_session(
             &handle,
             self.session.home_dc_id(),
@@ -475,16 +481,8 @@ impl MtprotoBackend for GrammersBackend {
     }
 
     async fn log_out(&self) -> Result<(), ProtocolError> {
-        self.ensure_home_ready().await?;
-        let handle = self.main.read().await.handle.clone();
-        let home_dc = self.session.home_dc_id();
-        let _res: tl::enums::auth::LoggedOut = invoke_dc_with_timeout(
-            &handle,
-            home_dc,
-            &tl::functions::auth::LogOut {},
-            self.config.reconnect_timeout,
-        )
-        .await?;
+        let _res: tl::enums::auth::LoggedOut =
+            self.invoke_home(&tl::functions::auth::LogOut {}).await?;
         Ok(())
     }
 
@@ -493,8 +491,7 @@ impl MtprotoBackend for GrammersBackend {
         phone: &str,
         api_hash: &str,
     ) -> Result<CodeToken, ProtocolError> {
-        self.ensure_home_ready().await?;
-        let handle = self.main.read().await.handle.clone();
+        let handle = self.home_handle().await?;
         let proxy_url = self.proxy_url.read().await.clone();
         request_login_code_rpc(
             &handle,
@@ -517,8 +514,7 @@ impl MtprotoBackend for GrammersBackend {
         token: &CodeToken,
         code: &str,
     ) -> Result<AuthOutcome, ProtocolError> {
-        self.ensure_home_ready().await?;
-        let handle = self.main.read().await.handle.clone();
+        let handle = self.home_handle().await?;
         sign_in_code_rpc(
             &handle,
             &self.session,
@@ -530,8 +526,7 @@ impl MtprotoBackend for GrammersBackend {
     }
 
     async fn password_challenge(&self) -> Result<PasswordChallenge, ProtocolError> {
-        self.ensure_home_ready().await?;
-        let handle = self.main.read().await.handle.clone();
+        let handle = self.home_handle().await?;
         fetch_password_challenge(
             &handle,
             self.session.home_dc_id(),
@@ -545,8 +540,7 @@ impl MtprotoBackend for GrammersBackend {
         challenge: &PasswordChallenge,
         password: &[u8],
     ) -> Result<AuthOutcome, ProtocolError> {
-        self.ensure_home_ready().await?;
-        let handle = self.main.read().await.handle.clone();
+        let handle = self.home_handle().await?;
         check_password_rpc(
             &handle,
             &self.session,
@@ -562,8 +556,7 @@ impl MtprotoBackend for GrammersBackend {
         api_hash: &str,
         except_ids: &[i64],
     ) -> Result<QrLoginStep, ProtocolError> {
-        self.ensure_home_ready().await?;
-        let handle = self.main.read().await.handle.clone();
+        let handle = self.home_handle().await?;
         export_login_token_rpc(
             &handle,
             &self.session,
@@ -580,8 +573,7 @@ impl MtprotoBackend for GrammersBackend {
         dc_id: i32,
         token: &[u8],
     ) -> Result<QrLoginStep, ProtocolError> {
-        self.ensure_home_ready().await?;
-        let handle = self.main.read().await.handle.clone();
+        let handle = self.home_handle().await?;
         let proxy_url = self.proxy_url.read().await.clone();
         import_login_token_rpc(
             &handle,

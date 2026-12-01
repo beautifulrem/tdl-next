@@ -126,8 +126,7 @@ impl GrammersBackend {
             };
         }
 
-        self.ensure_home_ready().await?;
-        let handle = self.main.read().await.handle.clone();
+        let handle = self.home_handle().await?;
         let home_dc = self.session.home_dc_id();
 
         match target {
@@ -261,18 +260,11 @@ impl GrammersBackend {
         if peer.kind != PeerIdKind::Channel {
             return Ok(None);
         }
-        self.ensure_home_ready().await?;
-        let handle = self.main.read().await.handle.clone();
-        let home_dc = self.session.home_dc_id();
-        let tl::enums::messages::ChatFull::Full(full) = invoke_dc_with_timeout(
-            &handle,
-            home_dc,
-            &tl::functions::channels::GetFullChannel {
+        let tl::enums::messages::ChatFull::Full(full) = self
+            .invoke_home(&tl::functions::channels::GetFullChannel {
                 channel: to_input_channel(peer)?,
-            },
-            self.config.reconnect_timeout,
-        )
-        .await?;
+            })
+            .await?;
         let Some(linked_id) = (match full.full_chat {
             tl::enums::ChatFull::ChannelFull(cf) => cf.linked_chat_id,
             _ => None,
@@ -309,18 +301,11 @@ impl GrammersBackend {
         if peer.kind != PeerIdKind::Channel {
             return Ok(None);
         }
-        self.ensure_home_ready().await?;
-        let handle = self.main.read().await.handle.clone();
-        let home_dc = self.session.home_dc_id();
-        let resp = invoke_dc_with_timeout(
-            &handle,
-            home_dc,
-            &tl::functions::channels::GetChannels {
+        let resp = self
+            .invoke_home(&tl::functions::channels::GetChannels {
                 id: vec![to_input_channel(peer)?],
-            },
-            self.config.reconnect_timeout,
-        )
-        .await?;
+            })
+            .await?;
         let chats = match resp {
             tl::enums::messages::Chats::Chats(c) => c.chats,
             tl::enums::messages::Chats::Slice(c) => c.chats,
@@ -351,18 +336,11 @@ impl GrammersBackend {
     }
 
     pub(super) async fn get_self_user_impl(&self) -> Result<Option<UserSummary>, ProtocolError> {
-        self.ensure_home_ready().await?;
-        let handle = self.main.read().await.handle.clone();
-        let home_dc = self.session.home_dc_id();
-        let users = invoke_dc_with_timeout(
-            &handle,
-            home_dc,
-            &tl::functions::users::GetUsers {
+        let users = self
+            .invoke_home(&tl::functions::users::GetUsers {
                 id: vec![tl::enums::InputUser::UserSelf],
-            },
-            self.config.reconnect_timeout,
-        )
-        .await?;
+            })
+            .await?;
         for entry in users {
             if let tl::enums::User::User(user) = entry {
                 self.session.seed_peer(PeerRefData {

@@ -11,8 +11,7 @@ use crate::types::{
 
 impl GrammersBackend {
     pub(super) async fn list_dialogs_impl(&self) -> Result<Vec<DialogSummary>, ProtocolError> {
-        self.ensure_home_ready().await?;
-        let handle = self.main.read().await.handle.clone();
+        let handle = self.home_handle().await?;
         let home_dc = self.session.home_dc_id();
 
         let mut blocked_peers: HashSet<(PeerIdKind, i64)> = HashSet::new();
@@ -231,8 +230,7 @@ impl GrammersBackend {
         &self,
         peer: &PeerRefData,
     ) -> Result<Vec<ForumTopicSummary>, ProtocolError> {
-        self.ensure_home_ready().await?;
-        let handle = self.main.read().await.handle.clone();
+        let handle = self.home_handle().await?;
         let home_dc = self.session.home_dc_id();
         let input_peer = to_input_peer(peer)?;
 
@@ -311,8 +309,7 @@ impl GrammersBackend {
         peer: &PeerRefData,
         filter: ParticipantFilter,
     ) -> Result<Vec<UserSummary>, ProtocolError> {
-        self.ensure_home_ready().await?;
-        let handle = self.main.read().await.handle.clone();
+        let handle = self.home_handle().await?;
         let home_dc = self.session.home_dc_id();
         let mut out = Vec::new();
         let mut seen_user_ids: HashSet<i64> = HashSet::new();

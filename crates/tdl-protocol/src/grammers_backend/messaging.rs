@@ -25,22 +25,9 @@ impl GrammersBackend {
     where
         R: tl::RemoteCall,
     {
-        self.ensure_home_ready().await?;
-        let handle = self.main.read().await.handle.clone();
-        let home_dc = self.session.home_dc_id();
         match takeout_id {
-            Some(tid) => {
-                invoke_dc_with_timeout(
-                    &handle,
-                    home_dc,
-                    &wrap_with_takeout(tid, req),
-                    self.config.reconnect_timeout,
-                )
-                .await
-            }
-            None => {
-                invoke_dc_with_timeout(&handle, home_dc, &req, self.config.reconnect_timeout).await
-            }
+            Some(tid) => self.invoke_home(&wrap_with_takeout(tid, req)).await,
+            None => self.invoke_home(&req).await,
         }
     }
 
@@ -92,17 +79,12 @@ impl GrammersBackend {
         &self,
         req: SendTextRequest,
     ) -> Result<Vec<i32>, ProtocolError> {
-        self.ensure_home_ready().await?;
-        let handle = self.main.read().await.handle.clone();
-        let home_dc = self.session.home_dc_id();
         let peer = to_input_peer(&req.target)?;
         let reply_to = build_input_reply_to(req.reply_to_msg_id, req.reply_to_topic_id);
         let entities = (!req.entities.is_empty()).then(|| to_tl_entities(&req.entities));
 
-        let updates = invoke_dc_with_timeout(
-            &handle,
-            home_dc,
-            &tl::functions::messages::SendMessage {
+        let updates = self
+            .invoke_home(&tl::functions::messages::SendMessage {
                 no_webpage: req.no_webpage,
                 silent: req.silent,
                 background: false,
@@ -125,10 +107,8 @@ impl GrammersBackend {
                 suggested_post: None,
                 schedule_repeat_period: None,
                 rich_message: None,
-            },
-            self.config.reconnect_timeout,
-        )
-        .await?;
+            })
+            .await?;
         let mut sent_ids = Vec::new();
         collect_update_msg_ids(updates, &mut sent_ids);
         Ok(sent_ids)
@@ -142,8 +122,7 @@ impl GrammersBackend {
         silent: bool,
         items: Vec<PreparedMediaItem>,
     ) -> Result<Vec<i32>, ProtocolError> {
-        self.ensure_home_ready().await?;
-        let handle = self.main.read().await.handle.clone();
+        let handle = self.home_handle().await?;
         let home_dc = self.session.home_dc_id();
         let peer = to_input_peer(target)?;
         let reply_to = build_input_reply_to(reply_to_msg_id, reply_to_topic_id);
@@ -294,17 +273,12 @@ impl GrammersBackend {
         &self,
         req: ForwardRequest,
     ) -> Result<Vec<i32>, ProtocolError> {
-        self.ensure_home_ready().await?;
-        let handle = self.main.read().await.handle.clone();
-        let home_dc = self.session.home_dc_id();
         let mut random_id = Vec::with_capacity(req.message_ids.len());
         for _ in &req.message_ids {
             random_id.push(next_random_i64()?);
         }
-        let updates = invoke_dc_with_timeout(
-            &handle,
-            home_dc,
-            &tl::functions::messages::ForwardMessages {
+        let updates = self
+            .invoke_home(&tl::functions::messages::ForwardMessages {
                 silent: req.silent,
                 background: false,
                 with_my_score: false,
@@ -327,10 +301,8 @@ impl GrammersBackend {
                 allow_paid_stars: None,
                 suggested_post: None,
                 schedule_repeat_period: None,
-            },
-            self.config.reconnect_timeout,
-        )
-        .await?;
+            })
+            .await?;
         let mut ids = Vec::new();
         collect_update_msg_ids(updates, &mut ids);
         Ok(ids)
