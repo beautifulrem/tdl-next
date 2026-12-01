@@ -74,7 +74,7 @@ pub(super) fn rate_and_eta(
 
 /// Capped exponential backoff for transient disconnects: 50ms doubling up to 2s.
 pub(crate) fn disconnect_backoff(retries: u32) -> Duration {
-    Duration::from_millis((50u64 << (retries - 1).min(5)).min(2000))
+    Duration::from_millis((50u64 << retries.saturating_sub(1).min(5)).min(2000))
 }
 
 /// Extracts `(flood_dc, seconds, premium)` from either `DcFloodWait` or `FloodWait`.
