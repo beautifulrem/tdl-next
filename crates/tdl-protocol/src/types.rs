@@ -543,3 +543,55 @@ impl Default for AppConfigHints {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn opt(id: i32, addr: &str, media_only: bool, cdn: bool, is_static: bool) -> DcOptionInfo {
+        DcOptionInfo {
+            id,
+            addr: addr.parse().expect("addr"),
+            media_only,
+            tcpo_only: false,
+            cdn,
+            is_static,
+        }
+    }
+
+    #[test]
+    fn from_options_routes_by_kind_and_family_and_lets_static_addresses_win() {
+        let tcpo = DcOptionInfo {
+            tcpo_only: true,
+            ..opt(5, "10.0.9.1:443", false, false, true)
+        };
+        let table = DcEndpointTable::from_options(&[
+            opt(2, "10.0.0.1:443", false, false, false),
+            opt(2, "10.0.0.2:443", false, false, false),
+            opt(4, "10.0.0.3:443", false, false, false),
+            opt(4, "10.0.0.4:443", false, false, true),
+            opt(2, "[2001:db8::1]:443", false, false, false),
+            opt(2, "10.0.1.1:443", true, false, false),
+            opt(2, "10.0.1.2:443", true, false, true),
+            opt(2, "[2001:db8::2]:443", true, false, false),
+            opt(203, "10.0.2.1:443", false, true, true),
+            opt(203, "10.0.2.2:443", false, true, false),
+            opt(203, "[2001:db8::3]:443", false, true, false),
+            tcpo,
+        ]);
+        let addr = |s: &str| s.parse::<SocketAddr>().expect("addr");
+
+        // A non-static address only fills a gap; a static one replaces what is there.
+        assert_eq!(table.primary_v4[&2], addr("10.0.0.1:443"));
+        assert_eq!(table.primary_v4[&4], addr("10.0.0.4:443"));
+        assert_eq!(table.primary_v6[&2], addr("[2001:db8::1]:443"));
+        assert_eq!(table.media_only_v4[&2], addr("10.0.1.2:443"));
+        assert_eq!(table.media_only_v6[&2], addr("[2001:db8::2]:443"));
+        assert_eq!(table.cdn_v4[&203], addr("10.0.2.1:443"));
+        assert_eq!(table.cdn_v6[&203], addr("[2001:db8::3]:443"));
+        assert!(!table.primary_v4.contains_key(&5), "tcpo_only is skipped");
+        assert_eq!(table.primary_v4.len(), 2);
+        assert_eq!(table.media_only_v4.len(), 1);
+        assert_eq!(table.cdn_v4.len(), 1);
+    }
+}
