@@ -161,38 +161,12 @@ impl GrammersBackend {
                 if let Some(cached) = self.session.cached_channel_peer(*ch_id) {
                     return Ok(cached);
                 }
-                let res = invoke_dc_with_timeout(
-                    &handle,
-                    home_dc,
-                    &tl::functions::channels::GetChannels {
-                        id: vec![tl::enums::InputChannel::Channel(tl::types::InputChannel {
-                            channel_id: *ch_id,
-                            access_hash: 0,
-                        })],
-                    },
-                    self.config.reconnect_timeout,
-                )
-                .await?;
-                let chats = match res {
-                    tl::enums::messages::Chats::Chats(c) => c.chats,
-                    tl::enums::messages::Chats::Slice(c) => c.chats,
-                };
-                for chat in chats {
-                    if let tl::enums::Chat::Channel(ch) = chat
-                        && ch.id == *ch_id
-                    {
-                        let peer = PeerRefData {
-                            id: ch.id,
-                            kind: PeerIdKind::Channel,
-                            access_hash: ch.access_hash,
-                        };
-                        self.session.seed_peer(peer.clone());
-                        return Ok(peer);
-                    }
-                }
-                Err(ProtocolError::NotFound(format!(
-                    "channel {ch_id} not found"
-                )))
+                let peer = self
+                    .probe_channel_peer(&handle, home_dc, *ch_id)
+                    .await?
+                    .ok_or_else(|| ProtocolError::NotFound(format!("channel {ch_id} not found")))?;
+                self.session.seed_peer(peer.clone());
+                Ok(peer)
             }
             LinkTarget::NumericId(id) => {
                 let raw_id = *id;
