@@ -23,8 +23,7 @@ pub use tdl_protocol::{
     FileLocation, ForumTopicSummary, HistoryQuery, MAX_DOWNLOAD_CHUNK_SIZE, MAX_UPLOAD_PART_SIZE,
     MediaSummary, MessageEntityData, MessageEntityKind, MessageSummary, ONE_MIB, OriginRef,
     ParticipantFilter, PeerIdKind, PeerRefData, ProxyConfig, TakeoutConfig, TakeoutSessionId,
-    UserSummary, VideoMeta, plan_download_chunks, should_use_big_file, validate_download_chunk,
-    validate_upload_part,
+    UserSummary, VideoMeta, should_use_big_file, validate_download_chunk, validate_upload_part,
 };
 
 pub use chunk::{ByteRange, ChunkAlign, ChunkBitmap, ChunkSpec};

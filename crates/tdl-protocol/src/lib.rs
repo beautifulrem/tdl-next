@@ -27,8 +27,8 @@ pub use auth::{AuthOutcome, CodeToken, PasswordChallenge, QrLoginStep};
 pub use cdn::compute_rsa_fingerprint;
 pub use chunk::{
     BIG_FILE_THRESHOLD, ChunkSpec, MAX_DOWNLOAD_CHUNK_SIZE, MAX_PLANNED_CHUNKS,
-    MAX_UPLOAD_PART_SIZE, ONE_MIB, plan_download_chunks, should_use_big_file,
-    validate_download_chunk, validate_upload_part,
+    MAX_UPLOAD_PART_SIZE, ONE_MIB, should_use_big_file, validate_download_chunk,
+    validate_upload_part,
 };
 pub use error::ProtocolError;
 pub use grammers_backend::{BackendConfig, GrammersBackend};

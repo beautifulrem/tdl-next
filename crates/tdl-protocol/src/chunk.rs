@@ -16,7 +16,7 @@ pub const BIG_FILE_THRESHOLD: u64 = 10_485_760;
 /// Single 1 MiB boundary alignment block size.
 pub const ONE_MIB: u64 = 1_048_576;
 
-/// Maximum number of chunks `plan_download_chunks` will materialize in memory at once.
+/// Maximum number of chunks a download planner may materialize in memory at once.
 pub const MAX_PLANNED_CHUNKS: usize = 2_097_152;
 
 /// Validated chunk request specification.
@@ -134,59 +134,6 @@ pub fn should_use_big_file(total_size: u64) -> bool {
     total_size > BIG_FILE_THRESHOLD
 }
 
-/// Plans aligned download chunks for a known `total_size`.
-pub fn plan_download_chunks(
-    total_size: u64,
-    chunk_size: i32,
-    precise: bool,
-) -> Result<Vec<ChunkSpec>, ProtocolError> {
-    if total_size == 0 {
-        return Ok(Vec::new());
-    }
-    if i64::try_from(total_size).is_err() {
-        return Err(ProtocolError::InvalidChunkSpec(format!(
-            "total_size {total_size} exceeds i64::MAX"
-        )));
-    }
-    // Validate base chunk size against offset 0 first.
-    validate_download_chunk(0, chunk_size, precise)?;
-
-    let step = chunk_size as u64;
-    let estimated_chunks = total_size.div_ceil(step);
-    if estimated_chunks > MAX_PLANNED_CHUNKS as u64 {
-        return Err(ProtocolError::InvalidChunkSpec(format!(
-            "total_size {total_size} with chunk_size {chunk_size} requires {estimated_chunks} chunks, exceeding planner cap {MAX_PLANNED_CHUNKS}"
-        )));
-    }
-
-    let mut chunks = Vec::with_capacity(estimated_chunks as usize);
-    let mut offset = 0u64;
-    while offset < total_size {
-        let remaining = total_size - offset;
-        let max_in_block = ONE_MIB - (offset % ONE_MIB);
-        let limit = if remaining >= step {
-            step.min(max_in_block) as i32
-        } else {
-            let align = if precise { 1024u64 } else { 4096u64 };
-            let aligned = remaining.div_ceil(align) * align;
-            // For non-precise mode, Telegram requires 1 MiB % limit == 0.
-            let final_limit = if precise {
-                aligned.min(step).min(max_in_block)
-            } else {
-                let mut cand = align;
-                while cand < aligned && cand < step {
-                    cand *= 2;
-                }
-                cand.min(step).min(max_in_block)
-            };
-            final_limit as i32
-        };
-        chunks.push(validate_download_chunk(offset, limit, precise)?);
-        offset += limit as u64;
-    }
-    Ok(chunks)
-}
-
 #[cfg(test)]
 mod tests {
     use proptest::prelude::*;
@@ -233,14 +180,6 @@ mod tests {
             validate_download_chunk((i64::MAX as u64) - 4095, 8192, false),
             Err(ProtocolError::InvalidChunkSpec(_))
         ));
-        assert!(matches!(
-            plan_download_chunks((i64::MAX as u64) + 1, 524_288, false),
-            Err(ProtocolError::InvalidChunkSpec(_))
-        ));
-        assert!(matches!(
-            plan_download_chunks(i64::MAX as u64, 524_288, false),
-            Err(ProtocolError::InvalidChunkSpec(_))
-        ));
     }
 
     proptest! {
@@ -255,23 +194,6 @@ mod tests {
             let same_block = offset / ONE_MIB == (offset + limit as u64 - 1) / ONE_MIB;
             let res = validate_download_chunk(offset, limit, false);
             prop_assert_eq!(res.is_ok(), same_block);
-        }
-
-        #[test]
-        fn planned_chunks_cover_entire_file_without_crossing_boundary(
-            total_size in 1u64..(20 * ONE_MIB),
-            shift in 2u32..=7u32,
-            precise in any::<bool>(),
-        ) {
-            let chunk_size = 1024i32 << shift;
-            let plan = plan_download_chunks(total_size, chunk_size, precise).expect("plan chunks");
-            let mut cursor = 0u64;
-            for spec in &plan {
-                prop_assert_eq!(spec.offset, cursor);
-                prop_assert!(validate_download_chunk(spec.offset, spec.limit, precise).is_ok());
-                cursor += spec.limit as u64;
-            }
-            prop_assert!(cursor >= total_size);
         }
     }
 }
