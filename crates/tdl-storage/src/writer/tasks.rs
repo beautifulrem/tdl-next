@@ -1,7 +1,7 @@
 use std::sync::atomic::AtomicU64;
 
 use rusqlite::{Connection, params};
-use tdl_core::{Namespace, TransferId, TransferState, TransferTask};
+use tdl_core::{MediaDescriptor, Namespace, TransferId, TransferState, TransferTask};
 
 use super::{OverlayMap, SeqGuard};
 use crate::error::StorageError;
@@ -193,6 +193,35 @@ pub(super) fn update_task_state_tx(
 
     tx.commit()?;
     Ok(task)
+}
+
+/// Replaces a task's media descriptor and total size, and its `.part` header CRC-32 when one is
+/// given, without touching its state, retry bookkeeping or chunk bitmap. A missing task is not an
+/// error: there is nothing to update.
+pub(super) fn update_task_media_tx(
+    conn: &mut Connection,
+    id: TransferId,
+    media: &MediaDescriptor,
+    total_size: u64,
+    part_header_crc32: Option<u32>,
+    now_ms: i64,
+) -> Result<(), StorageError> {
+    let media_json = serde_json::to_string(media)
+        .map_err(|e| StorageError::Sqlite(format!("serialize media_json: {e}")))?;
+    let total_size_i64 = u64_to_i64(total_size, "total_size")?;
+    let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+    tx.prepare_cached(
+        "UPDATE tasks SET media_json = ?1, total_size = ?2, updated_at_ms = ?3 WHERE id = ?4;",
+    )?
+    .execute(params![media_json, total_size_i64, now_ms, id.to_string()])?;
+    if let Some(crc) = part_header_crc32 {
+        tx.prepare_cached(
+            "UPDATE chunk_bitmaps SET part_header_crc32 = ?1, updated_at_ms = ?2 WHERE task_id = ?3;",
+        )?
+        .execute(params![i64::from(crc), now_ms, id.to_string()])?;
+    }
+    tx.commit()?;
+    Ok(())
 }
 
 pub(super) fn reset_bitmap_tx(

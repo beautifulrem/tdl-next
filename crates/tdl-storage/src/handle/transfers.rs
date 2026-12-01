@@ -1,6 +1,6 @@
 use std::collections::{HashMap, HashSet};
 
-use tdl_core::{ChunkBitmap, Namespace, TransferId, TransferState, TransferTask};
+use tdl_core::{ChunkBitmap, MediaDescriptor, Namespace, TransferId, TransferState, TransferTask};
 
 use super::StorageHandle;
 use crate::error::StorageError;
@@ -131,6 +131,31 @@ impl StorageHandle {
             next,
             last_error,
             rate_limit_until_ms,
+            now_ms,
+            reply,
+        })
+        .await
+    }
+
+    /// Replaces a task's media descriptor and total size, and its `.part` header CRC-32 when
+    /// `part_header_crc32` is `Some`.
+    ///
+    /// Unlike [`Self::upsert_task`] this leaves the state, attempt, rate-limit deadline, last error
+    /// and chunk bitmap alone, so it cannot undo a state change made concurrently by a transfer
+    /// worker. A task that no longer exists is skipped.
+    pub async fn update_task_media(
+        &self,
+        id: TransferId,
+        media: &MediaDescriptor,
+        total_size: u64,
+        part_header_crc32: Option<u32>,
+        now_ms: i64,
+    ) -> Result<(), StorageError> {
+        self.send_write(|reply| WriteCommand::UpdateTaskMedia {
+            id,
+            media: Box::new(media.clone()),
+            total_size,
+            part_header_crc32,
             now_ms,
             reply,
         })

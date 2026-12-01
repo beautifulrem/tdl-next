@@ -9,7 +9,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, RwLock};
 use std::time::Duration;
 
-use tdl_core::{ChunkBitmap, Namespace, TransferId, TransferState, TransferTask};
+use tdl_core::{ChunkBitmap, MediaDescriptor, Namespace, TransferId, TransferState, TransferTask};
 use tdl_protocol::SnapshotUpdatesState;
 use tokio::sync::oneshot;
 
@@ -113,6 +113,14 @@ pub(crate) enum WriteCommand {
         rate_limit_until_ms: Option<i64>,
         now_ms: i64,
         reply: oneshot::Sender<Result<TransferTask, StorageError>>,
+    },
+    UpdateTaskMedia {
+        id: TransferId,
+        media: Box<MediaDescriptor>,
+        total_size: u64,
+        part_header_crc32: Option<u32>,
+        now_ms: i64,
+        reply: oneshot::Sender<Result<(), StorageError>>,
     },
     MarkChunkDone {
         task_id: TransferId,

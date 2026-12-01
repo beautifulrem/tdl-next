@@ -474,3 +474,119 @@ proptest! {
         })?;
     }
 }
+
+fn document_media(dc_id: i32, size: u64) -> tdl_core::MediaDescriptor {
+    tdl_core::MediaDescriptor {
+        file_name: Some("doc.bin".into()),
+        mime_type: Some("application/octet-stream".into()),
+        size: Some(size),
+        location: tdl_protocol::FileLocation::Document {
+            id: 42,
+            access_hash: 7,
+            file_reference: vec![1, 2, 3],
+            dc_id,
+            thumb_size: None,
+        },
+        origin: tdl_core::OriginRef::Unknown,
+        message_date: None,
+        grouped_id: None,
+        caption: None,
+    }
+}
+
+#[tokio::test]
+async fn update_task_media_leaves_state_retry_fields_and_bitmap_alone() {
+    let tmp = tempdir().expect("tempdir");
+    let opts = StorageOptions {
+        bitmap_flush_interval: std::time::Duration::from_secs(60),
+        bitmap_flush_batch_size: 64,
+        ..StorageOptions::in_data_dir(tmp.path())
+    };
+    let storage = StorageHandle::open(opts).await.expect("open");
+    let mut task = TransferTask::new(Namespace::default(), TransferKind::Download, 8192, 100);
+    task.media = Some(document_media(1, 8192));
+    storage
+        .upsert_task_with_crc(&task, Some(0xAAAA))
+        .await
+        .expect("upsert");
+    storage
+        .update_task_state(task.id, TransferState::Running, None, None, 110)
+        .await
+        .expect("running");
+    storage
+        .update_task_state(
+            task.id,
+            TransferState::WaitingRateLimit,
+            Some("flood wait".into()),
+            Some(5_000),
+            120,
+        )
+        .await
+        .expect("waiting");
+    // Stays in the overlay: the flush interval is far away.
+    storage
+        .mark_chunk_done(task.id, 8192, 0, 4096, None, 130)
+        .await
+        .expect("mark");
+
+    // Same size, no CRC: only the media changes.
+    storage
+        .update_task_media(task.id, &document_media(4, 8192), 8192, None, 140)
+        .await
+        .expect("update media");
+    let got = storage.get_task(task.id).await.expect("get").expect("task");
+    assert_eq!(got.state, TransferState::WaitingRateLimit);
+    assert_eq!(got.attempt, 1);
+    assert_eq!(got.rate_limit_until_ms, Some(5_000));
+    assert_eq!(got.last_error.as_deref(), Some("flood wait"));
+    assert_eq!(got.media, Some(document_media(4, 8192)));
+    assert_eq!(got.bitmap.completed_bytes(), 4096);
+    assert_eq!(got.updated_at_ms, 140);
+    let (_, crc) = storage
+        .get_bitmap_with_crc(task.id)
+        .await
+        .expect("bitmap")
+        .expect("row");
+    assert_eq!(crc, Some(0xAAAA), "a missing CRC must keep the stored one");
+
+    // New size with a CRC, after the bitmap was reset for that size.
+    storage
+        .reset_bitmap(task.id, 16_384, 150)
+        .await
+        .expect("reset");
+    storage
+        .update_task_media(
+            task.id,
+            &document_media(4, 16_384),
+            16_384,
+            Some(0xBBBB),
+            160,
+        )
+        .await
+        .expect("update media and size");
+    let got = storage.get_task(task.id).await.expect("get").expect("task");
+    assert_eq!(got.state, TransferState::WaitingRateLimit);
+    assert_eq!(got.rate_limit_until_ms, Some(5_000));
+    assert_eq!(got.media, Some(document_media(4, 16_384)));
+    assert_eq!(got.bitmap.total_size(), 16_384);
+    assert_eq!(got.bitmap.completed_bytes(), 0);
+    let (_, crc) = storage
+        .get_bitmap_with_crc(task.id)
+        .await
+        .expect("bitmap")
+        .expect("row");
+    assert_eq!(crc, Some(0xBBBB));
+
+    // A task that is gone is skipped.
+    storage
+        .update_task_media(
+            tdl_core::TransferId::new(),
+            &document_media(1, 1),
+            1,
+            Some(1),
+            170,
+        )
+        .await
+        .expect("missing task is not an error");
+    storage.shutdown().await.expect("shutdown");
+}
