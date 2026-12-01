@@ -170,13 +170,22 @@ impl NoticeRun {
         cancel.cancel();
         match answer.as_deref().map(|a| a.trim().to_ascii_lowercase()) {
             Ok(a) if a == "y" || a == "yes" => self.update(paint, notice).await,
-            Ok(_) => {
+            Ok(a) if a == "n" || a == "no" => {
                 self.notifier.skip(&notice.latest);
                 let _ = write_stderr_line(&paint.ink(
                     &format!(
                         "  Not asking about {} again · tdln update installs it any time",
                         notice.latest
                     ),
+                    Ink::Dim,
+                ));
+            }
+            // Enter, or a line typed ahead for the shell: only an explicit `n` skips a
+            // release for good, so anything else asks again tomorrow.
+            Ok(_) => {
+                self.notifier.remind_later(&notice.latest);
+                let _ = write_stderr_line(&paint.ink(
+                    "  Asking again tomorrow · tdln update installs it any time",
                     Ink::Dim,
                 ));
             }
