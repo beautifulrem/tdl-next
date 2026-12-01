@@ -56,21 +56,53 @@ def close_streams(*streams):
                 pass
 "#;
 
+/// Proxy variables `tdln` reads when it looks for the machine's proxy.
+const PROXY_VARS: [&str; 8] = [
+    "ALL_PROXY",
+    "all_proxy",
+    "HTTPS_PROXY",
+    "https_proxy",
+    "HTTP_PROXY",
+    "http_proxy",
+    "NO_PROXY",
+    "no_proxy",
+];
+
+/// Keeps the developer's environment out of `cmd`: drops every inherited `TDLN_*` variable
+/// (`TDLN_PROXY`, `TDLN_POOL`, ...) and every proxy variable, and sets `TDLN_DISABLE_KEYRING=1`
+/// so nothing reaches the OS keychain. Tests set what they need on top.
+pub fn scrub_env(cmd: &mut Command) -> &mut Command {
+    for (key, _) in std::env::vars_os() {
+        if key.to_str().is_some_and(|k| k.starts_with("TDLN_")) {
+            cmd.env_remove(key);
+        }
+    }
+    for key in PROXY_VARS {
+        cmd.env_remove(key);
+    }
+    cmd.env("TDLN_DISABLE_KEYRING", "1")
+}
+
+/// The `tdln` binary under test, run with a [`scrub_env`] environment.
+pub fn tdln_cmd() -> Command {
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_tdln"));
+    scrub_env(&mut cmd);
+    cmd
+}
+
 /// Authenticates `tdln` against a local [`MockTelegramCluster`] using `login -T code`.
 pub fn login_mock_cluster(cluster: &MockTelegramCluster, home: &Path, data_dir: &Path) {
-    let tdl_bin = env!("CARGO_BIN_EXE_tdln");
     let endpoint = cluster.dc1_primary.addr.to_string();
     let dc_pem = cluster.dc_public_key_pem();
     let cdn_pem = cluster.cdn_public_key_pem();
 
-    let mut login = Command::new(tdl_bin)
+    let mut login = tdln_cmd()
         .args(["login", "-T", "code"])
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .env("HOME", home)
         .env("TDLN_DATA_DIR", data_dir)
-        .env("TDLN_DISABLE_KEYRING", "1")
         .env("TDLN_MTPROTO_ENDPOINT", &endpoint)
         .env("TDLN_TEST_DC_PUBKEY", dc_pem)
         .env("TDLN_TEST_CDN_PUBKEY", cdn_pem)
@@ -94,8 +126,10 @@ pub fn login_mock_cluster(cluster: &MockTelegramCluster, home: &Path, data_dir: 
 #[cfg(unix)]
 pub fn run_python_pty_script(script_body: &str, args: &[&str], label: &str) {
     let full_script = format!("{PYTHON_PTY_PREAMBLE}\n{script_body}");
+    // The script's `tdln` children inherit its environment.
     let mut cmd = Command::new("python3");
-    cmd.arg("-c")
+    scrub_env(&mut cmd)
+        .arg("-c")
         .arg(full_script)
         .arg(env!("CARGO_BIN_EXE_tdln"));
     for arg in args {

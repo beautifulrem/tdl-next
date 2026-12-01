@@ -1,21 +1,21 @@
-use std::process::{Command, Stdio};
+use std::process::Stdio;
 
 use tdl_core::{AppProfile, Namespace};
 use tdl_protocol::TdlSession;
 use tdl_storage::{SecretBackendMode, SecretStore, StorageHandle, StorageOptions};
 
+use crate::common::tdln_cmd;
+
 #[test]
 fn backup_encrypt_closed_stdin_eof_exits_usage_2() {
-    let tdl_bin = env!("CARGO_BIN_EXE_tdln");
     let tmp = tempfile::tempdir().expect("tempdir");
     let out_file = tmp.path().join("out.tdln.enc");
 
-    let output = Command::new(tdl_bin)
+    let output = tdln_cmd()
         .args(["backup", "--encrypt", "-d"])
         .arg(&out_file)
         .env("HOME", tmp.path())
         .env("TDLN_DATA_DIR", tmp.path().join("data"))
-        .env("TDLN_DISABLE_KEYRING", "1")
         .env("NO_COLOR", "1")
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
@@ -40,7 +40,6 @@ fn backup_encrypt_closed_stdin_eof_exits_usage_2() {
 
 #[tokio::test]
 async fn dl_rejects_userinfo_and_port_in_telegram_url_with_exit_2() {
-    let tdl_bin = env!("CARGO_BIN_EXE_tdln");
     let tmp = tempfile::tempdir().expect("tempdir");
     let data_dir = tmp.path().join("data");
 
@@ -76,12 +75,11 @@ async fn dl_rejects_userinfo_and_port_in_telegram_url_with_exit_2() {
         "https://t.me:443/c/12345/67",
         "https://user@telegram.me/s/durov/42",
     ] {
-        let output = Command::new(tdl_bin)
+        let output = tdln_cmd()
             .args(["dl", "-u", bad_url, "-d"])
             .arg(tmp.path().join("dl"))
             .env("HOME", tmp.path())
             .env("TDLN_DATA_DIR", &data_dir)
-            .env("TDLN_DISABLE_KEYRING", "1")
             .env("DBUS_SESSION_BUS_ADDRESS", "")
             .env("NO_COLOR", "1")
             .stdin(Stdio::null())

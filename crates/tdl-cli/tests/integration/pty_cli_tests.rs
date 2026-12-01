@@ -248,9 +248,11 @@ for frame in clean_frames:
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn dl_partial_failure_json_jsonl_text_and_total_failure_exit_codes() {
-    use std::process::{Command, Stdio};
+    use std::process::Stdio;
 
     use tdl_testkit::{MockChannelSpec, MockMessageSpec, MockTelegramCluster};
+
+    use crate::common::tdln_cmd;
 
     let cluster = MockTelegramCluster::start().await;
     cluster
@@ -304,18 +306,16 @@ async fn dl_partial_failure_json_jsonl_text_and_total_failure_exit_codes() {
 
     login_mock_cluster(&cluster, tmp.path(), &data_dir);
 
-    let tdl_bin = env!("CARGO_BIN_EXE_tdln");
     let endpoint = cluster.dc1_primary.addr.to_string();
     let dc_pem = cluster.dc_public_key_pem();
     let cdn_pem = cluster.cdn_public_key_pem();
 
     let run_dl = |extra_args: &[&str]| {
-        Command::new(tdl_bin)
+        tdln_cmd()
             .args(extra_args)
             .stdin(Stdio::null())
             .env("HOME", tmp.path())
             .env("TDLN_DATA_DIR", &data_dir)
-            .env("TDLN_DISABLE_KEYRING", "1")
             .env("TDLN_MTPROTO_ENDPOINT", &endpoint)
             .env("TDLN_TEST_DC_PUBKEY", dc_pem)
             .env("TDLN_TEST_CDN_PUBKEY", cdn_pem)

@@ -1,13 +1,12 @@
-use std::process::Command;
-
 use clap::CommandFactory;
 
 use tdl_cli::cli::Cli;
 use tdl_cli::parse_cli_from;
 
+use crate::common::tdln_cmd;
+
 #[test]
 fn binary_honors_boolish_envs_jsonl_single_line_and_api_id_validation() {
-    let tdl_bin = env!("CARGO_BIN_EXE_tdln");
     let tmp = tempfile::tempdir().expect("tempdir");
 
     for (key, val) in [
@@ -16,12 +15,9 @@ fn binary_honors_boolish_envs_jsonl_single_line_and_api_id_validation() {
         ("TDLN_DISABLE_PROGRESS_PS", "1"),
         ("TDLN_DISABLE_PROGRESS_PS", "0"),
     ] {
-        let out = Command::new(tdl_bin)
+        let out = tdln_cmd()
             .arg("version")
             .env("HOME", tmp.path())
-            .env("TDLN_DISABLE_KEYRING", "1")
-            .env_remove("TDLN_DEBUG")
-            .env_remove("TDLN_DISABLE_PROGRESS_PS")
             .env(key, val)
             .output()
             .expect("run tdl version with boolish env");
@@ -34,11 +30,9 @@ fn binary_honors_boolish_envs_jsonl_single_line_and_api_id_validation() {
     }
 
     for key in ["TDLN_DEBUG", "TDLN_DISABLE_PROGRESS_PS"] {
-        let bad = Command::new(tdl_bin)
+        let bad = tdln_cmd()
             .arg("version")
             .env("HOME", tmp.path())
-            .env_remove("TDLN_DEBUG")
-            .env_remove("TDLN_DISABLE_PROGRESS_PS")
             .env(key, "not_a_bool")
             .output()
             .expect("run tdl version with invalid boolish env");
@@ -51,11 +45,10 @@ fn binary_honors_boolish_envs_jsonl_single_line_and_api_id_validation() {
         vec!["version", "--jsonl"],
         vec!["ext", "ls", "--jsonl"],
     ] {
-        let out = Command::new(tdl_bin)
+        let out = tdln_cmd()
             .args(&args)
             .env("HOME", tmp.path())
             .env("TDLN_DATA_DIR", tmp.path())
-            .env("TDLN_DISABLE_KEYRING", "1")
             // Keep doctor's DC probe on a closed local port instead of a real DC.
             .env("TDLN_MTPROTO_ENDPOINT", "127.0.0.1:9")
             .output()
@@ -84,13 +77,10 @@ fn binary_honors_boolish_envs_jsonl_single_line_and_api_id_validation() {
         vec![("TDLN_API_ID", "12345")],
         vec![("TDLN_API_HASH", "custom_hash_only")],
     ] {
-        let mut cmd = Command::new(tdl_bin);
+        let mut cmd = tdln_cmd();
         cmd.args(["doctor", "--json"])
             .env("HOME", tmp.path())
-            .env("TDLN_DATA_DIR", tmp.path())
-            .env("TDLN_DISABLE_KEYRING", "1")
-            .env_remove("TDLN_API_ID")
-            .env_remove("TDLN_API_HASH");
+            .env("TDLN_DATA_DIR", tmp.path());
         for (k, v) in &envs {
             cmd.env(k, v);
         }
@@ -161,7 +151,6 @@ fn negative_topic_and_reply_flags_fail_with_usage_exit_code_2() {
     }
 
     // Binary invocation must exit with code 2 (Usage), never proceed to auth/engine (code 3).
-    let tdl_bin = env!("CARGO_BIN_EXE_tdln");
     let tmp = tempfile::tempdir().expect("tempdir");
     for cli_args in [
         vec!["up", "-p", "a.txt", "-c", "testchat", "--topic=-1"],
@@ -192,11 +181,10 @@ fn negative_topic_and_reply_flags_fail_with_usage_exit_code_2() {
             "out.json",
         ],
     ] {
-        let out = Command::new(tdl_bin)
+        let out = tdln_cmd()
             .args(&cli_args)
             .env("HOME", tmp.path())
             .env("TDLN_DATA_DIR", tmp.path())
-            .env("TDLN_DISABLE_KEYRING", "1")
             .output()
             .expect("run tdl with negative topic");
         assert_eq!(
@@ -227,7 +215,6 @@ fn negative_topic_and_reply_flags_fail_with_usage_exit_code_2() {
 
 #[test]
 fn extension_subcommands_honor_json_and_jsonl_output_contracts() {
-    let tdl_bin = env!("CARGO_BIN_EXE_tdln");
     let tmp = tempfile::tempdir().expect("tempdir");
 
     for (args, expected_code, expected_action) in [
@@ -244,11 +231,10 @@ fn extension_subcommands_honor_json_and_jsonl_output_contracts() {
             "remove",
         ),
     ] {
-        let out = Command::new(tdl_bin)
+        let out = tdln_cmd()
             .args(&args)
             .env("HOME", tmp.path())
             .env("TDLN_DATA_DIR", tmp.path())
-            .env("TDLN_DISABLE_KEYRING", "1")
             .output()
             .expect("run ext json");
         assert_eq!(
@@ -275,18 +261,16 @@ fn pool_help_and_update_skip_user_data_dir_sqlite_init() {
         "expected updated --pool help range in: {help_str}"
     );
 
-    let tdl_bin = env!("CARGO_BIN_EXE_tdln");
     let tmp = tempfile::tempdir().expect("tempdir");
     let untouched_data_dir = tmp.path().join("untouched_state");
     let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind ephemeral");
     let closed_port = listener.local_addr().expect("addr").port();
     drop(listener);
 
-    let _out = Command::new(tdl_bin)
+    let _out = tdln_cmd()
         .args(["update", "--dry-run"])
         .env("HOME", tmp.path())
         .env("TDLN_DATA_DIR", &untouched_data_dir)
-        .env("TDLN_DISABLE_KEYRING", "1")
         .env(
             "TDLN_UPDATE_BASE_URL",
             format!("http://127.0.0.1:{closed_port}"),
@@ -301,7 +285,7 @@ fn pool_help_and_update_skip_user_data_dir_sqlite_init() {
 
 #[test]
 fn help_does_not_print_proxy_credentials_from_env() {
-    let out = Command::new(env!("CARGO_BIN_EXE_tdln"))
+    let out = tdln_cmd()
         .args(["dl", "--help"])
         .env("TDLN_PROXY", "socks5://user:hunter2@127.0.0.1:1080")
         .output()
@@ -318,13 +302,11 @@ fn help_does_not_print_proxy_credentials_from_env() {
 fn unparsable_proxy_is_a_usage_error_from_the_flag_and_the_env() {
     let tmp = tempfile::tempdir().expect("tempdir");
     let run = |args: &[&str], env: &[(&str, &str)]| {
-        let mut cmd = Command::new(env!("CARGO_BIN_EXE_tdln"));
+        let mut cmd = tdln_cmd();
         cmd.args(args)
             .env("HOME", tmp.path())
             .env("TDLN_DATA_DIR", tmp.path())
-            .env("TDLN_DISABLE_KEYRING", "1")
-            .env("TDLN_NO_SYSTEM_PROXY", "1")
-            .env_remove("TDLN_PROXY");
+            .env("TDLN_NO_SYSTEM_PROXY", "1");
         for (k, v) in env {
             cmd.env(k, v);
         }
@@ -347,11 +329,10 @@ fn storage_path_is_ignored_with_a_warning_and_the_database_stays_in_the_data_dir
     let data_dir = tmp.path().join("state");
     let elsewhere = tmp.path().join("elsewhere").join("tdln.sqlite");
     let spec = format!("type=sqlite,path={}", elsewhere.display());
-    let out = Command::new(env!("CARGO_BIN_EXE_tdln"))
+    let out = tdln_cmd()
         .args(["--storage", &spec, "account", "ls", "--json"])
         .env("HOME", tmp.path())
         .env("TDLN_DATA_DIR", &data_dir)
-        .env("TDLN_DISABLE_KEYRING", "1")
         .env("TDLN_NO_SYSTEM_PROXY", "1")
         .output()
         .expect("run tdln --storage path=");
@@ -375,15 +356,11 @@ fn storage_path_is_ignored_with_a_warning_and_the_database_stays_in_the_data_dir
 fn flags_override_their_env_variables_even_when_the_env_value_is_invalid() {
     let tmp = tempfile::tempdir().expect("tempdir");
     let run = |args: &[&str], env: &[(&str, &str)]| {
-        let mut cmd = Command::new(env!("CARGO_BIN_EXE_tdln"));
+        let mut cmd = tdln_cmd();
         cmd.args(args)
             .env("HOME", tmp.path())
             .env("TDLN_DATA_DIR", tmp.path())
-            .env("TDLN_DISABLE_KEYRING", "1")
             .env("TDLN_NO_SYSTEM_PROXY", "1");
-        for key in ["TDLN_THREADS", "TDLN_DEBUG", "TDLN_STORAGE", "TDLN_NS"] {
-            cmd.env_remove(key);
-        }
         for (k, v) in env {
             cmd.env(k, v);
         }
@@ -417,11 +394,10 @@ fn flags_override_their_env_variables_even_when_the_env_value_is_invalid() {
 #[test]
 fn debug_logs_on_a_piped_stderr_carry_no_color_codes() {
     let tmp = tempfile::tempdir().expect("tempdir");
-    let out = Command::new(env!("CARGO_BIN_EXE_tdln"))
+    let out = tdln_cmd()
         .args(["--debug", "doctor"])
         .env("HOME", tmp.path())
         .env("TDLN_DATA_DIR", tmp.path())
-        .env("TDLN_DISABLE_KEYRING", "1")
         // Keep doctor's DC probe on a closed local port instead of a real DC.
         .env("TDLN_MTPROTO_ENDPOINT", "127.0.0.1:9")
         .env("TDLN_NO_SYSTEM_PROXY", "1")
@@ -446,11 +422,10 @@ fn debug_logs_on_a_piped_stderr_carry_no_color_codes() {
 fn json_and_jsonl_output_keep_their_exact_bytes() {
     let tmp = tempfile::tempdir().expect("tempdir");
     let run = |args: &[&str]| {
-        let out = Command::new(env!("CARGO_BIN_EXE_tdln"))
+        let out = tdln_cmd()
             .args(args)
             .env("HOME", tmp.path())
             .env("TDLN_DATA_DIR", tmp.path())
-            .env("TDLN_DISABLE_KEYRING", "1")
             .output()
             .expect("run tdln");
         assert!(out.status.success(), "{args:?}: {out:?}");
@@ -504,12 +479,11 @@ async fn code_login_with_a_two_factor_password_shows_the_hint_and_signs_in() {
         .await;
     let tmp = tempfile::tempdir().expect("tempdir");
     let login = |extra: &[&str]| {
-        let mut child = Command::new(env!("CARGO_BIN_EXE_tdln"))
+        let mut child = tdln_cmd()
             .args(["login", "-T", "code"])
             .args(extra)
             .env("HOME", tmp.path())
             .env("TDLN_DATA_DIR", tmp.path())
-            .env("TDLN_DISABLE_KEYRING", "1")
             .env(
                 "TDLN_MTPROTO_ENDPOINT",
                 cluster.dc1_primary.addr.to_string(),

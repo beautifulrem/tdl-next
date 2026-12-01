@@ -317,10 +317,12 @@ with tempfile.TemporaryDirectory() as home:
 #[cfg(feature = "serve")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn serve_with_closed_stdout_still_finishes_its_takeout_session() {
-    use std::process::{Command, Stdio};
+    use std::process::Stdio;
     use std::time::{Duration, Instant};
 
     use tdl_testkit::{MockChannelSpec, MockMessageSpec, MockTelegramCluster};
+
+    use crate::common::tdln_cmd;
 
     let cluster = MockTelegramCluster::start().await;
     cluster
@@ -359,12 +361,11 @@ async fn serve_with_closed_stdout_still_finishes_its_takeout_session() {
         .expect("free port")
         .port()
         .to_string();
-    let mut child = Command::new(env!("CARGO_BIN_EXE_tdln"))
+    let mut child = tdln_cmd()
         .args(["dl", "-u", "https://t.me/c/2001/1", "--serve", "--takeout"])
         .args(["--port", &port, "--jsonl"])
         .env("HOME", tmp.path())
         .env("TDLN_DATA_DIR", &data_dir)
-        .env("TDLN_DISABLE_KEYRING", "1")
         .env(
             "TDLN_MTPROTO_ENDPOINT",
             cluster.dc1_primary.addr.to_string(),

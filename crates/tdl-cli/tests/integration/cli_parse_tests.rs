@@ -1,7 +1,6 @@
 use std::collections::HashMap;
 use std::ffi::OsString;
 use std::path::PathBuf;
-use std::process::Command;
 use std::time::Duration;
 
 use clap::CommandFactory;
@@ -21,6 +20,8 @@ use tdl_cli::{
     CliError, CliExit, OutputConfig, build_app_config_with, generate_completion_bytes,
     has_cli_no_color_flag, parse_cli_from, parse_export_type,
 };
+
+use crate::common::tdln_cmd;
 
 #[test]
 fn negative_numeric_values_parse_through_to_validators() {
@@ -512,14 +513,12 @@ fn explicit_empty_or_whitespace_namespace_flag_returns_usage_error() {
         );
     }
 
-    let tdl_bin = env!("CARGO_BIN_EXE_tdln");
     let tmp = tempfile::tempdir().expect("tempdir");
     for bad_ns in ["", "   "] {
-        let out = Command::new(tdl_bin)
+        let out = tdln_cmd()
             .args(["-n", bad_ns, "account", "ls"])
             .env("HOME", tmp.path())
             .env("TDLN_DATA_DIR", tmp.path())
-            .env("TDLN_DISABLE_KEYRING", "1")
             .output()
             .expect("run tdl -n '' account ls");
         assert_eq!(
@@ -635,23 +634,20 @@ fn legacy_storage_specs_and_removed_migrate_command_are_rejected() {
         );
     }
 
-    let tdl_bin = env!("CARGO_BIN_EXE_tdln");
     let tmp = tempfile::tempdir().expect("tempdir");
-    let legacy_env = Command::new(tdl_bin)
+    let legacy_env = tdln_cmd()
         .args(["account", "ls"])
         .env("HOME", tmp.path())
         .env("TDLN_DATA_DIR", tmp.path())
-        .env("TDLN_DISABLE_KEYRING", "1")
         .env("TDLN_NO_SYSTEM_PROXY", "1")
         .env("TDLN_STORAGE", "type=bolt,path=/tmp/legacy_bolt")
         .output()
         .expect("run tdln with a legacy TDLN_STORAGE");
     assert_eq!(legacy_env.status.code(), Some(2));
-    let migrate_out = Command::new(tdl_bin)
+    let migrate_out = tdln_cmd()
         .arg("migrate")
         .env("HOME", tmp.path())
         .env("TDLN_DATA_DIR", tmp.path())
-        .env("TDLN_DISABLE_KEYRING", "1")
         .output()
         .expect("run tdl migrate");
     assert!(
