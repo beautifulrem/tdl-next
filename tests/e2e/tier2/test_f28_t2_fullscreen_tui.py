@@ -9,12 +9,11 @@ import pytest
 
 from harness.mock_dc_client import MultiDcMockCluster
 from harness.pty_driver import PtySession
-from helpers_cluster import free_tcp_port
+from helpers_cluster import bootstrap_authenticated_cluster, free_tcp_port
 from helpers_pty import (
     has_high_color_sgr,
     has_sgr_color,
     make_clean_pty_env,
-    provision_mock_session,
     seed_download_files,
     seed_m4_channels,
 )
@@ -66,7 +65,7 @@ def test_f28_t2_cjk_and_unicode_wide_char_layout_bounds(
             cluster,
             [(11, "中文文件_テスト.mp4", 64 * 1024, 121)],
         )[0]
-        provision_mock_session(runner, sandbox, cluster)
+        bootstrap_authenticated_cluster(runner, cluster)
         runner.run(
             ["dl", "-u", seeded.url, "-d", str(out_dir)],
             env=cluster.dc_map_env(),
@@ -114,7 +113,7 @@ def test_f28_t2_live_resize_narrow_wide_narrow(
 ) -> None:
     with MultiDcMockCluster() as cluster:
         seed_m4_channels(cluster)
-        provision_mock_session(runner, sandbox, cluster)
+        bootstrap_authenticated_cluster(runner, cluster)
         env = make_clean_pty_env(sandbox, cluster.dc_map_env())
         with PtySession(
             [str(tdl_bin), "tui"],
@@ -158,7 +157,7 @@ def test_f28_t2_no_color_and_low_color_term_compat(
     runner, tdl_bin: Path, sandbox
 ) -> None:
     with MultiDcMockCluster() as cluster:
-        provision_mock_session(runner, sandbox, cluster)
+        bootstrap_authenticated_cluster(runner, cluster)
         env = sandbox.env(
             {
                 **cluster.dc_map_env(),
@@ -192,7 +191,7 @@ def test_f28_t2_sigint_and_sigterm_restore_raw_mode_and_alt_screen(
     runner, tdl_bin: Path, sandbox, sig: signal.Signals
 ) -> None:
     with MultiDcMockCluster() as cluster:
-        provision_mock_session(runner, sandbox, cluster)
+        bootstrap_authenticated_cluster(runner, cluster)
         env = make_clean_pty_env(sandbox, cluster.dc_map_env())
         with PtySession(
             [str(tdl_bin), "tui"],
@@ -248,7 +247,7 @@ def test_f28_t2_rapid_key_burst_across_views(
 ) -> None:
     with MultiDcMockCluster() as cluster:
         seed_m4_channels(cluster)
-        provision_mock_session(runner, sandbox, cluster)
+        bootstrap_authenticated_cluster(runner, cluster)
         env = make_clean_pty_env(sandbox, cluster.dc_map_env())
         with PtySession(
             [str(tdl_bin), "tui"],
@@ -289,9 +288,8 @@ def test_f28_t2_namespace_switch_keeps_tui_alive(
 ) -> None:
     with MultiDcMockCluster() as cluster:
         seed_m4_channels(cluster)
-        provision_mock_session(
-            runner, sandbox, cluster, namespaces=("default", "zzzz")
-        )
+        for ns in ("default", "zzzz"):
+            bootstrap_authenticated_cluster(runner, cluster, ns=ns)
         env = make_clean_pty_env(sandbox, cluster.dc_map_env())
         with PtySession(
             [str(tdl_bin), "tui", "--view", "accounts"],

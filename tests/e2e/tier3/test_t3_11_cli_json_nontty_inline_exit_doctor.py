@@ -9,12 +9,11 @@ from typing import TYPE_CHECKING
 import pytest
 
 from harness.mock_dc_client import MockSocks5Server, MultiDcMockCluster
-from helpers_cluster import sha256_file
+from helpers_cluster import bootstrap_authenticated_cluster, sha256_file
 from helpers_pty import (
     has_ansi_csi,
     has_sgr_color,
     make_clean_pty_env,
-    provision_mock_session,
     run_split_stdout_stderr_pty,
     seed_download_files,
     strip_ansi,
@@ -44,7 +43,7 @@ def test_t3_split_stdout_jsonl_stderr_pty_inline_progress_and_no_color(
         seeded = seed_download_files(
             cluster, [(11, "split_jsonl.bin", 1024 * 1024, 395)]
         )[0]
-        provision_mock_session(runner, sandbox, cluster)
+        bootstrap_authenticated_cluster(runner, cluster)
 
         for out_dir, extra_env, expect_no_color in (
             (out_color, make_clean_pty_env(sandbox, cluster.dc_map_env()), False),

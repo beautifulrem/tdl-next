@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import hashlib
-from pathlib import Path
 from typing import TYPE_CHECKING
 
 import pytest
@@ -14,7 +13,8 @@ from harness.mock_dc_client import (
     MockSocks5Server,
     MultiDcMockCluster,
 )
-from helpers_state import seed_authenticated_env, seed_mock_media
+from helpers_cluster import bootstrap_authenticated_cluster
+from helpers_state import seed_mock_media
 
 if TYPE_CHECKING:
     from conftest import Sandbox
@@ -24,12 +24,11 @@ pytestmark = pytest.mark.tier1
 
 
 def test_f15_t1_socks5_no_auth_proxy_tunnels_mtproto_download(
-    tdl_bin: Path,
     runner: TdlRunner,
     sandbox: Sandbox,
 ) -> None:
     with MultiDcMockCluster() as cluster, MockSocks5Server() as socks:
-        env = seed_authenticated_env(cluster, sandbox, tdl_bin)
+        env = bootstrap_authenticated_cluster(runner, cluster, pty=True)
         _msg, _data, sha_expected = seed_mock_media(
             cluster, file_id=15101, file_name="socks_noauth.bin", size=8192, seed=71, msg_id=11
         )
@@ -56,7 +55,6 @@ def test_f15_t1_socks5_no_auth_proxy_tunnels_mtproto_download(
 
 
 def test_f15_t1_socks5_authenticated_proxy_tunnels_mtproto_download(
-    tdl_bin: Path,
     runner: TdlRunner,
     sandbox: Sandbox,
 ) -> None:
@@ -64,7 +62,7 @@ def test_f15_t1_socks5_authenticated_proxy_tunnels_mtproto_download(
         MultiDcMockCluster() as cluster,
         MockSocks5Server(auth_credentials=("tdluser", "tdlpass")) as socks,
     ):
-        env = seed_authenticated_env(cluster, sandbox, tdl_bin)
+        env = bootstrap_authenticated_cluster(runner, cluster, pty=True)
         _msg, _data, sha_expected = seed_mock_media(
             cluster, file_id=15102, file_name="socks_auth.bin", size=8192, seed=72, msg_id=11
         )
@@ -92,7 +90,6 @@ def test_f15_t1_socks5_authenticated_proxy_tunnels_mtproto_download(
 
 
 def test_f15_t1_http_connect_proxy_with_basic_auth_and_env_var(
-    tdl_bin: Path,
     runner: TdlRunner,
     sandbox: Sandbox,
 ) -> None:
@@ -100,7 +97,7 @@ def test_f15_t1_http_connect_proxy_with_basic_auth_and_env_var(
         MultiDcMockCluster() as cluster,
         MockHttpProxyServer(auth_credentials=("u1", "p1"), use_tls=False) as http_proxy,
     ):
-        env = seed_authenticated_env(cluster, sandbox, tdl_bin)
+        env = bootstrap_authenticated_cluster(runner, cluster, pty=True)
         _msg, _data, sha_expected = seed_mock_media(
             cluster, file_id=15103, file_name="http_proxy.bin", size=8192, seed=73, msg_id=11
         )
@@ -139,12 +136,11 @@ def test_f15_t1_http_connect_proxy_with_basic_auth_and_env_var(
 
 
 def test_f15_t1_ntp_clock_sync_queries_server_and_succeeds(
-    tdl_bin: Path,
     runner: TdlRunner,
     sandbox: Sandbox,
 ) -> None:
     with MultiDcMockCluster() as cluster, MockNtpServer(clock_skew_seconds=5.0) as ntp:
-        env = seed_authenticated_env(cluster, sandbox, tdl_bin)
+        env = bootstrap_authenticated_cluster(runner, cluster, pty=True)
         _msg, _data, sha_expected = seed_mock_media(
             cluster, file_id=15104, file_name="ntp_sync.bin", size=4096, seed=74, msg_id=11
         )
@@ -171,12 +167,11 @@ def test_f15_t1_ntp_clock_sync_queries_server_and_succeeds(
 
 
 def test_f15_t1_reconnect_timeout_recovers_from_single_transient_disconnect(
-    tdl_bin: Path,
     runner: TdlRunner,
     sandbox: Sandbox,
 ) -> None:
     with MultiDcMockCluster() as cluster:
-        env = seed_authenticated_env(cluster, sandbox, tdl_bin)
+        env = bootstrap_authenticated_cluster(runner, cluster, pty=True)
         _msg, _data, sha_expected = seed_mock_media(
             cluster,
             file_id=15105,
@@ -209,12 +204,11 @@ def test_f15_t1_reconnect_timeout_recovers_from_single_transient_disconnect(
 
 
 def test_f15_t1_unreachable_proxy_error_names_endpoint_without_credentials(
-    tdl_bin: Path,
     runner: TdlRunner,
     sandbox: Sandbox,
 ) -> None:
     with MultiDcMockCluster() as cluster:
-        env = seed_authenticated_env(cluster, sandbox, tdl_bin)
+        env = bootstrap_authenticated_cluster(runner, cluster, pty=True)
         res = runner.run(
             [
                 "chat",

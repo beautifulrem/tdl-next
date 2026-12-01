@@ -17,11 +17,8 @@ from harness.fixtures import (
 )
 from harness.mock_dc_client import MultiDcMockCluster
 from harness.pty_driver import PtySession
-from helpers_state import (
-    assert_mode_secure,
-    find_sqlite_dbs,
-    seed_authenticated_env,
-)
+from helpers_cluster import bootstrap_authenticated_cluster
+from helpers_state import assert_mode_secure, find_sqlite_dbs
 
 if TYPE_CHECKING:
     from conftest import Sandbox
@@ -67,7 +64,6 @@ def test_f09_t2_loose_umask_does_not_leak_world_readable_secrets(
 
 
 def test_f09_t2_rejects_or_warns_symlink_credential_file(
-    tdl_bin: Path,
     runner: TdlRunner,
     sandbox: Sandbox,
 ) -> None:
@@ -77,7 +73,7 @@ def test_f09_t2_rejects_or_warns_symlink_credential_file(
     # Materialize storage paths and a native backup first, then replace DB/credential files with symlinks
     backup = sandbox.workdir / "sym_recover.backup.tdln"
     with MultiDcMockCluster() as cluster:
-        seed_authenticated_env(cluster, sandbox, tdl_bin)
+        bootstrap_authenticated_cluster(runner, cluster, pty=True)
         runner.run(
             ["backup", "-d", str(backup)],
             env=sandbox.env(),
@@ -117,12 +113,12 @@ def test_f09_t2_rejects_or_warns_symlink_credential_file(
 
 
 def test_f09_t2_corrupted_credential_fallback_file_fails_closed(
-    tdl_bin: Path,
     runner: TdlRunner,
     sandbox: Sandbox,
 ) -> None:
     with MultiDcMockCluster() as cluster:
-        env = seed_authenticated_env(cluster, sandbox, tdl_bin, ns="bad_cred")
+        bootstrap_authenticated_cluster(runner, cluster, ns="bad_cred", pty=True)
+        env = cluster.dc_map_env()
 
         storage_files: list[Path] = []
         for root in (sandbox.xdg_data, sandbox.xdg_config, sandbox.xdg_state, sandbox.home / ".tdl-next"):

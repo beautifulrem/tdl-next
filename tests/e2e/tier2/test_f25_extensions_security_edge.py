@@ -8,7 +8,7 @@ from typing import TYPE_CHECKING
 import pytest
 
 from harness.mock_dc_client import MockHttpProxyServer, MultiDcMockCluster
-from helpers_pty import provision_mock_session
+from helpers_cluster import bootstrap_authenticated_cluster
 
 if TYPE_CHECKING:
     from conftest import Sandbox
@@ -22,7 +22,7 @@ def test_f25_t2_no_tmp_raw_session_leak_when_invoking_extension_commands(
     sandbox: Sandbox,
 ) -> None:
     with MultiDcMockCluster() as cluster:
-        provision_mock_session(runner, sandbox, cluster)
+        bootstrap_authenticated_cluster(runner, cluster)
 
     isolated_tmp = sandbox.root / "isolated_tmp"
     isolated_tmp.mkdir(parents=True, exist_ok=True)

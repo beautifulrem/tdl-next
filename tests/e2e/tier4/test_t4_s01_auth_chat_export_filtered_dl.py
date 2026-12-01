@@ -2,19 +2,17 @@
 
 from __future__ import annotations
 
-from pathlib import Path
 from typing import TYPE_CHECKING
 
 import pytest
 
 from harness.mock_dc_client import MultiDcMockCluster
-from helpers_cluster import seed_file, sha256_file
+from helpers_cluster import login, seed_file, sha256_file
 from helpers_state import (
     assert_mode_secure,
     assert_no_secrets_in_tree,
     find_sqlite_dbs,
     inspect_sqlite_wal_and_integrity,
-    login_via_code_pty,
 )
 from helpers_media import non_part_files, part_files
 
@@ -28,7 +26,6 @@ _PNG_MAGIC = b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR"
 
 
 def test_t4_s01_phone_2fa_login_chat_ls_export_filtered_dl_and_checksum(
-    tdl_bin: Path,
     runner: TdlRunner,
     sandbox: Sandbox,
 ) -> None:
@@ -76,16 +73,14 @@ def test_t4_s01_phone_2fa_login_chat_ls_export_filtered_dl_and_checksum(
             text="album photo two",
         )
 
-        rc, login_out = login_via_code_pty(
-            tdl_bin,
-            sandbox,
+        login_out = login(
+            runner,
             cluster,
-            phone="+8613858528382",
-            code="12345",
-            password=secret_2fa,
             ns=ns,
-        )
-        assert rc == 0, f"Phone/2FA login failed ({rc}):\n{login_out}"
+            phone="+8613858528382",
+            password=secret_2fa,
+            pty=True,
+        ).assert_ok().stdout
         assert secret_2fa not in login_out
 
         env = sandbox.env(cluster.dc_map_env())

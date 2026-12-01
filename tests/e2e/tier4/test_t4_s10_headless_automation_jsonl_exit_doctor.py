@@ -7,11 +7,10 @@ import pytest
 from conftest import Sandbox
 from harness.cli import TdlRunner
 from harness.mock_dc_client import MultiDcMockCluster
-from helpers_cluster import sha256_file
+from helpers_cluster import bootstrap_authenticated_cluster, sha256_file
 from helpers_pty import (
     has_ansi_csi,
     has_inline_redraw_ansi,
-    provision_mock_session,
     seed_download_files,
     seed_m4_channels,
 )
@@ -35,7 +34,7 @@ def test_t4_s10_headless_automation_piped_nocolor_jsonl_and_doctor(
             cluster,
             [(11, "auto_pipe.bin", 256 * 1024, 1001)],
         )[0]
-        provision_mock_session(runner, sandbox, cluster)
+        bootstrap_authenticated_cluster(runner, cluster)
 
         pipe_env = {**cluster.dc_map_env(), **pipe_base}
 

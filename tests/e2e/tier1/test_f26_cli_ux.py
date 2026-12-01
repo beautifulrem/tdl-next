@@ -5,7 +5,8 @@ import base64
 import pytest
 
 from harness.mock_dc_client import MultiDcMockCluster
-from helpers_pty import has_ansi_csi, provision_mock_session, seed_m4_channels
+from helpers_cluster import bootstrap_authenticated_cluster
+from helpers_pty import has_ansi_csi, seed_m4_channels
 
 pytestmark = pytest.mark.tier1
 
@@ -102,7 +103,7 @@ def test_f26_t1_completion_all_supported_shells(runner) -> None:
 def test_f26_t1_json_and_jsonl_stdout_machine_parseable(runner, sandbox) -> None:
     with MultiDcMockCluster() as cluster:
         seed_m4_channels(cluster)
-        provision_mock_session(runner, sandbox, cluster)
+        bootstrap_authenticated_cluster(runner, cluster)
 
         res_json = runner.run(
             ["chat", "ls", "-o", "json"],
@@ -131,22 +132,23 @@ def test_f26_t1_json_and_jsonl_stdout_machine_parseable(runner, sandbox) -> None
 
 def test_f26_t1_doctor_human_and_json_diagnostics(runner, sandbox) -> None:
     with MultiDcMockCluster() as cluster:
-        keys = provision_mock_session(runner, sandbox, cluster)
-        auth_b64 = base64.b64encode(keys["default"]).decode("ascii")
-        auth_hex = keys["default"].hex()
+        bootstrap_authenticated_cluster(runner, cluster)
+        auth_keys = list(cluster.state.auth_keys.values())
+        assert auth_keys, "login must leave an auth key on the mock DC"
+        key_texts = [base64.b64encode(k).decode("ascii") for k in auth_keys]
+        key_texts += [k.hex() for k in auth_keys]
 
         res_human = runner.run(["doctor"], env=cluster.dc_map_env()).assert_ok()
         assert res_human.stdout.strip() != ""
         assert not has_ansi_csi(res_human.stdout)
-        assert auth_b64 not in res_human.stdout and auth_hex not in res_human.stdout
+        assert not any(t in res_human.stdout for t in key_texts)
 
         res_json = runner.run(["doctor", "--json"], env=cluster.dc_map_env()).assert_ok()
         assert not has_ansi_csi(res_json.stdout)
         doc = res_json.json()
         assert isinstance(doc, dict)
         assert len(doc) > 0
-        assert auth_b64 not in res_json.stdout and auth_hex not in res_json.stdout
-        assert auth_b64 not in res_json.stderr and auth_hex not in res_json.stderr
+        assert not any(t in res_json.stdout or t in res_json.stderr for t in key_texts)
 
 
 def test_f26_t1_no_color_and_non_tty_stdout_stderr_separation(runner) -> None:

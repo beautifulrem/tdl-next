@@ -14,7 +14,6 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING
 
-from harness.fixtures import make_deterministic_bytes
 from harness.mock_dc_client import (
     MockChannel,
     MockMessage,
@@ -25,7 +24,6 @@ from helpers_cluster import seed_file
 
 if TYPE_CHECKING:
     from conftest import Sandbox
-    from harness.cli import TdlRunner
 
 _ANSI_CSI_RE = re.compile(r"\x1b\[[0-?]*[ -/]*[@-~]")
 _ANSI_OSC_RE = re.compile(r"\x1b\].*?(?:\x07|\x1b\\)", re.DOTALL)
@@ -223,62 +221,6 @@ def seed_download_files(
             )
         )
     return seeded
-
-
-def provision_mock_session(
-    runner: TdlRunner,
-    sandbox: Sandbox,
-    cluster: MultiDcMockCluster | None = None,
-    *,
-    namespace: str = "default",
-    namespaces: Sequence[str] | None = None,
-    seed_base: int = 100,
-) -> dict[str, bytes]:
-    """Provision native SQLite sessions via `tdl login -T code`."""
-    del sandbox
-    if cluster is None:
-        with MultiDcMockCluster() as temp_cluster:
-            return provision_mock_session(
-                runner,
-                runner.sandbox,
-                temp_cluster,
-                namespace=namespace,
-                namespaces=namespaces,
-                seed_base=seed_base,
-            )
-
-    ns_list = tuple(namespaces) if namespaces is not None else (namespace,)
-    auth_keys_by_ns: dict[str, bytes] = {}
-    code = cluster.state.expected_phone_code
-    raw_phone = cluster.state.self_user.phone.lstrip("+") or "8613858528382"
-    phone = f"+{raw_phone}"
-
-    for idx, ns in enumerate(ns_list):
-        before_ids = set(cluster.state.auth_keys.keys())
-        env = cluster.dc_map_env()
-        args = ["login", "-T", "code"]
-        if ns != "default":
-            args = ["-n", ns, *args]
-            env["TDLN_NS"] = ns
-
-        runner.run(
-            args,
-            input_text=f"{phone}\n{code}\n",
-            env=env,
-            timeout=20.0,
-            check=True,
-        )
-
-        after_keys = cluster.state.auth_keys
-        new_ids = [kid for kid in after_keys if kid not in before_ids]
-        if new_ids:
-            auth_keys_by_ns[ns] = after_keys[new_ids[0]]
-        elif after_keys:
-            auth_keys_by_ns[ns] = next(iter(after_keys.values()))
-        else:
-            auth_keys_by_ns[ns] = make_deterministic_bytes(256, seed=seed_base + idx)
-
-    return auth_keys_by_ns
 
 
 def wait_for_cluster_rpc(

@@ -11,13 +11,12 @@ import pytest
 from harness.fixtures import TdataAccount, write_tdata
 from harness.mock_dc_client import MockUser, MultiDcMockCluster
 from harness.pty_driver import PtySession
-from helpers_cluster import seed_file, sha256_file
+from helpers_cluster import login, seed_file, sha256_file
 from helpers_state import (
     assert_mode_secure,
     assert_no_secrets_in_tree,
     find_sqlite_dbs,
     inspect_sqlite_wal_and_integrity,
-    login_via_code_pty,
 )
 from helpers_media import non_part_files
 
@@ -30,7 +29,6 @@ pytestmark = pytest.mark.tier3
 
 @pytest.mark.feature("F05", "F08", "F09", "F22")
 def test_t3_code_login_two_namespaces_0600_headless_isolation(
-    tdl_bin: Path,
     runner: TdlRunner,
     sandbox: Sandbox,
 ) -> None:
@@ -39,26 +37,24 @@ def test_t3_code_login_two_namespaces_0600_headless_isolation(
     with MultiDcMockCluster() as cluster:
         cluster.state.require_2fa = True
         cluster.state.self_user = MockUser(id=1001, username="work_u", phone="8613800000001")
-        rc1, out1 = login_via_code_pty(
-            tdl_bin,
-            sandbox,
+        out1 = login(
+            runner,
             cluster,
+            ns="work",
             phone="+8613800000001",
             password=secret_2fa,
-            ns="work",
-        )
-        assert rc1 == 0, f"work login with 2FA failed ({rc1}):\n{out1}"
+            pty=True,
+        ).assert_ok().stdout
 
         cluster.state.require_2fa = False
         cluster.state.self_user = MockUser(id=2002, username="pers_u", phone="8613800000002")
-        rc2, out2 = login_via_code_pty(
-            tdl_bin,
-            sandbox,
+        out2 = login(
+            runner,
             cluster,
-            phone="+8613800000002",
             ns="personal",
-        )
-        assert rc2 == 0, f"personal login failed ({rc2}):\n{out2}"
+            phone="+8613800000002",
+            pty=True,
+        ).assert_ok().stdout
 
         acct_res = runner.run(["account", "ls", "--json"], env=sandbox.env()).assert_ok()
         assert "work" in acct_res.stdout and "personal" in acct_res.stdout
@@ -199,7 +195,6 @@ def test_t3_qr_and_tdata_login_into_distinct_namespaces_sqlite_wal(
 
 @pytest.mark.feature("F05", "F08", "F19")
 def test_t3_cli_ns_flag_overrides_tdl_ns_env_across_auth_and_dl(
-    tdl_bin: Path,
     runner: TdlRunner,
     sandbox: Sandbox,
 ) -> None:
@@ -217,14 +212,7 @@ def test_t3_cli_ns_flag_overrides_tdl_ns_env_across_auth_and_dl(
             msg_id=11,
             file_name="ns_override.bin",
         )
-        rc, out = login_via_code_pty(
-            tdl_bin,
-            sandbox,
-            cluster,
-            ns="flag_ns",
-            extra_env={"TDLN_NS": "env_ns"},
-        )
-        assert rc == 0, f"login -n flag_ns failed ({rc}):\n{out}"
+        login(runner, cluster, ns="flag_ns", env={"TDLN_NS": "env_ns"}, pty=True).assert_ok()
 
         dl_env = sandbox.env({**cluster.dc_map_env(), "TDLN_NS": "env_ns"})
         runner.run(

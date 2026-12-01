@@ -10,11 +10,8 @@ import pytest
 
 from harness.mock_dc_client import FaultRule, MultiDcMockCluster
 from harness.pty_driver import PtySession
-from helpers_state import (
-    assert_no_secrets_in_tree,
-    login_via_code_pty,
-    seed_authenticated_env,
-)
+from helpers_cluster import bootstrap_authenticated_cluster, login
+from helpers_state import assert_no_secrets_in_tree
 
 if TYPE_CHECKING:
     from conftest import Sandbox
@@ -54,35 +51,25 @@ def test_f05_t1_login_type_code_happy_path(tdl_bin: Path, sandbox: Sandbox) -> N
         assert any(e.rpc_name == "auth.signIn" for e in cluster.state.audit_log)
 
 
-def test_f05_t1_login_deprecated_code_flag_alias(tdl_bin: Path, sandbox: Sandbox) -> None:
+def test_f05_t1_login_deprecated_code_flag_alias(runner: TdlRunner, sandbox: Sandbox) -> None:
     with MultiDcMockCluster() as cluster:
         cluster.state.require_2fa = False
-        rc, output = login_via_code_pty(
-            tdl_bin,
-            sandbox,
-            cluster,
-            phone="+8613858528382",
-            code="12345",
-            extra_args=["--code"],
-        )
-        assert rc == 0, f"login --code alias failed ({rc}):\n{output}"
+        login(runner, cluster, phone="+8613858528382", extra_args=["--code"], pty=True).assert_ok()
         assert len(cluster.state.authorized_keys) >= 1
         assert any(e.rpc_name == "auth.signIn" for e in cluster.state.audit_log)
 
 
-def test_f05_t1_login_code_with_2fa_srp_password(tdl_bin: Path, sandbox: Sandbox) -> None:
+def test_f05_t1_login_code_with_2fa_srp_password(runner: TdlRunner, sandbox: Sandbox) -> None:
     secret_2fa = "super-secret-2fa"
     with MultiDcMockCluster() as cluster:
         cluster.state.require_2fa = True
-        rc, output = login_via_code_pty(
-            tdl_bin,
-            sandbox,
+        output = login(
+            runner,
             cluster,
             phone="+8613858528382",
-            code="12345",
             password=secret_2fa,
-        )
-        assert rc == 0, f"login -T code + 2FA failed ({rc}):\n{output}"
+            pty=True,
+        ).assert_ok().stdout
         rpcs = [e.rpc_name for e in cluster.state.audit_log]
         assert "auth.signIn" in rpcs
         assert "account.getPassword" in rpcs
@@ -93,12 +80,11 @@ def test_f05_t1_login_code_with_2fa_srp_password(tdl_bin: Path, sandbox: Sandbox
 
 
 def test_f05_t1_login_code_persists_session_across_commands(
-    tdl_bin: Path,
     runner: TdlRunner,
     sandbox: Sandbox,
 ) -> None:
     with MultiDcMockCluster() as cluster:
-        env = seed_authenticated_env(cluster, sandbox, tdl_bin)
+        env = bootstrap_authenticated_cluster(runner, cluster, pty=True)
         send_code_before = sum(
             1 for e in cluster.state.audit_log if e.rpc_name == "auth.sendCode"
         )
@@ -118,7 +104,7 @@ def test_f05_t1_login_code_persists_session_across_commands(
 
 
 def test_f05_t1_login_code_handles_phone_migrate_redirect(
-    tdl_bin: Path,
+    runner: TdlRunner,
     sandbox: Sandbox,
 ) -> None:
     with MultiDcMockCluster() as cluster:
@@ -133,14 +119,7 @@ def test_f05_t1_login_code_handles_phone_migrate_redirect(
             )
         )
 
-        rc, output = login_via_code_pty(
-            tdl_bin,
-            sandbox,
-            cluster,
-            phone="+8613858528382",
-            code="12345",
-        )
-        assert rc == 0, f"login -T code PHONE_MIGRATE_2 failed ({rc}):\n{output}"
+        login(runner, cluster, phone="+8613858528382", pty=True).assert_ok()
         send_dcs = [
             e.dc_id for e in cluster.state.audit_log if e.rpc_name == "auth.sendCode"
         ]

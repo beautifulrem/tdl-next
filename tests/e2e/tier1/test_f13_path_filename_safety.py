@@ -3,14 +3,14 @@
 from __future__ import annotations
 
 import hashlib
-from pathlib import Path
 from typing import TYPE_CHECKING
 
 import pytest
 
 from harness.fixtures import make_deterministic_bytes
 from harness.mock_dc_client import MockFile, MultiDcMockCluster
-from helpers_state import seed_authenticated_env, seed_mock_media
+from helpers_cluster import bootstrap_authenticated_cluster
+from helpers_state import seed_mock_media
 
 if TYPE_CHECKING:
     from conftest import Sandbox
@@ -20,12 +20,11 @@ pytestmark = pytest.mark.tier1
 
 
 def test_f13_t1_allows_normal_file_within_dir(
-    tdl_bin: Path,
     runner: TdlRunner,
     sandbox: Sandbox,
 ) -> None:
     with MultiDcMockCluster() as cluster:
-        env = seed_authenticated_env(cluster, sandbox, tdl_bin)
+        env = bootstrap_authenticated_cluster(runner, cluster, pty=True)
         _msg, _data, sha_expected = seed_mock_media(
             cluster, file_id=13101, file_name="normal_doc.bin", size=4096, seed=31, msg_id=11
         )
@@ -43,12 +42,11 @@ def test_f13_t1_allows_normal_file_within_dir(
 
 
 def test_f13_t1_allows_nested_subdir_template_within_dir(
-    tdl_bin: Path,
     runner: TdlRunner,
     sandbox: Sandbox,
 ) -> None:
     with MultiDcMockCluster() as cluster:
-        env = seed_authenticated_env(cluster, sandbox, tdl_bin)
+        env = bootstrap_authenticated_cluster(runner, cluster, pty=True)
         _msg, _data, sha_expected = seed_mock_media(
             cluster, file_id=13102, file_name="nested.bin", size=4096, seed=32, msg_id=11
         )
@@ -74,12 +72,11 @@ def test_f13_t1_allows_nested_subdir_template_within_dir(
 
 
 def test_f13_t1_creates_missing_output_dir_automatically(
-    tdl_bin: Path,
     runner: TdlRunner,
     sandbox: Sandbox,
 ) -> None:
     with MultiDcMockCluster() as cluster:
-        env = seed_authenticated_env(cluster, sandbox, tdl_bin)
+        env = bootstrap_authenticated_cluster(runner, cluster, pty=True)
         _msg, _data, sha_expected = seed_mock_media(
             cluster, file_id=13103, file_name="auto_dir.bin", size=4096, seed=33, msg_id=11
         )
@@ -97,12 +94,11 @@ def test_f13_t1_creates_missing_output_dir_automatically(
 
 
 def test_f13_t1_sanitizes_unicode_and_spaces_in_filename(
-    tdl_bin: Path,
     runner: TdlRunner,
     sandbox: Sandbox,
 ) -> None:
     with MultiDcMockCluster() as cluster:
-        env = seed_authenticated_env(cluster, sandbox, tdl_bin)
+        env = bootstrap_authenticated_cluster(runner, cluster, pty=True)
         _msg, _data, sha_expected = seed_mock_media(
             cluster,
             file_id=13104,
@@ -127,7 +123,6 @@ def test_f13_t1_sanitizes_unicode_and_spaces_in_filename(
 
 
 def test_f13_t1_skip_same_respects_rewrite_ext_and_containment(
-    tdl_bin: Path,
     runner: TdlRunner,
     sandbox: Sandbox,
 ) -> None:
@@ -136,7 +131,7 @@ def test_f13_t1_skip_same_respects_rewrite_ext_and_containment(
     sha_expected = hashlib.sha256(png_payload).hexdigest()
 
     with MultiDcMockCluster() as cluster:
-        env = seed_authenticated_env(cluster, sandbox, tdl_bin)
+        env = bootstrap_authenticated_cluster(runner, cluster, pty=True)
         mock_file = MockFile(
             file_id=13105,
             dc_id=1,

@@ -1,10 +1,9 @@
 from __future__ import annotations
 
 import os
-import re
 import sqlite3
 import time
-from collections.abc import Mapping, Sequence
+from collections.abc import Sequence
 from pathlib import Path
 from typing import TYPE_CHECKING
 
@@ -15,7 +14,6 @@ from harness.fixtures import (
     write_tdata,
 )
 from harness.mock_dc_client import MockMessage, MultiDcMockCluster
-from harness.pty_driver import PtySession
 from helpers_cluster import seed_file
 from helpers_media import part_files
 
@@ -27,8 +25,6 @@ __all__ = [
     "assert_no_secrets_in_tree",
     "find_sqlite_dbs",
     "inspect_sqlite_wal_and_integrity",
-    "login_via_code_pty",
-    "seed_authenticated_env",
     "seed_mock_media",
     "wait_chunks_committed",
     "write_corrupted_tdata",
@@ -289,79 +285,3 @@ def seed_mock_media(
     )
     msg = cluster.state.messages[chat_id][-1]
     return msg, mock_file.data, sha256_hex
-
-
-def login_via_code_pty(
-    tdl_bin: Path,
-    sandbox: Sandbox,
-    cluster: MultiDcMockCluster,
-    *,
-    phone: str = "+8613858528382",
-    code: str = "12345",
-    password: str | None = None,
-    ns: str | None = None,
-    extra_args: Sequence[str] = (),
-    extra_env: Mapping[str, str] | None = None,
-    timeout: float = 15.0,
-) -> tuple[int, str]:
-    """Execute interactive phone-code login over a real PTY and return `(rc, output)`."""
-    argv: list[str] = [str(tdl_bin)]
-    if ns is not None:
-        argv.extend(["-n", ns])
-    has_login_type = any(arg in ("--code", "-T", "--type") for arg in extra_args)
-    if has_login_type:
-        argv.extend(["login", *extra_args])
-    else:
-        argv.extend(["login", "-T", "code", *extra_args])
-
-    merged_extra: dict[str, str] = cluster.dc_map_env()
-    if extra_env:
-        merged_extra.update(extra_env)
-    env = sandbox.env(merged_extra)
-
-    with PtySession(argv, env=env, cwd=sandbox.workdir, cols=100, rows=30) as pty_sess:
-        pty_sess.read_until(re.compile(r"phone", re.IGNORECASE), timeout=timeout)
-        pty_sess.drain(idle_ms=50.0, max_s=0.3)
-        pty_sess.send(f"{phone}\r")
-
-        pty_sess.read_until(re.compile(r"code", re.IGNORECASE), timeout=timeout)
-        pty_sess.drain(idle_ms=50.0, max_s=0.3)
-        pty_sess.send(f"{code}\r")
-
-        if password is not None:
-            pty_sess.read_until(
-                re.compile(r"(password|2fa)", re.IGNORECASE), timeout=timeout
-            )
-            pty_sess.drain(idle_ms=50.0, max_s=0.3)
-            pty_sess.send(f"{password}\r")
-
-        rc = pty_sess.wait(timeout=timeout)
-        output = pty_sess.raw_output.decode("utf-8", errors="replace")
-    return rc, output
-
-
-def seed_authenticated_env(
-    cluster: MultiDcMockCluster,
-    sandbox: Sandbox,
-    tdl_bin: Path,
-    *,
-    ns: str | None = None,
-    phone: str = "+8613858528382",
-    code: str = "12345",
-    password: str | None = None,
-) -> dict[str, str]:
-    """Authenticate `sandbox` against `cluster` via phone login and return `dc_map_env()`."""
-    rc, output = login_via_code_pty(
-        tdl_bin,
-        sandbox,
-        cluster,
-        phone=phone,
-        code=code,
-        password=password,
-        ns=ns,
-    )
-    if rc != 0:
-        raise AssertionError(
-            f"seed_authenticated_env failed with exit code {rc}.\nOutput:\n{output}"
-        )
-    return cluster.dc_map_env()

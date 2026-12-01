@@ -9,10 +9,10 @@ import pytest
 from harness.fixtures import write_media_file
 from harness.mock_dc_client import MultiDcMockCluster
 from harness.pty_driver import PtySession
+from helpers_cluster import bootstrap_authenticated_cluster
 from helpers_pty import (
     has_ansi_csi,
     make_clean_pty_env,
-    provision_mock_session,
     run_split_stdout_stderr_pty,
     seed_download_files,
     strip_ansi,
@@ -31,7 +31,7 @@ def test_f27_t1_inline_progress_renders_during_pty_download(
             cluster,
             [(11, "sample_2m.bin", 2 * 1024 * 1024, 11)],
         )[0]
-        provision_mock_session(runner, sandbox, cluster)
+        bootstrap_authenticated_cluster(runner, cluster)
         cluster.faults.inject_stall("upload.getFile", stall_seconds=0.08, times=2)
 
         env = make_clean_pty_env(sandbox, cluster.dc_map_env())
@@ -68,7 +68,7 @@ def test_f27_t1_stdout_json_clean_while_stderr_pty_shows_progress(
             cluster,
             [(11, "split_1m.bin", 1024 * 1024, 22)],
         )[0]
-        provision_mock_session(runner, sandbox, cluster)
+        bootstrap_authenticated_cluster(runner, cluster)
         cluster.faults.inject_stall("upload.getFile", stall_seconds=0.06, times=2)
 
         env = make_clean_pty_env(sandbox, cluster.dc_map_env())
@@ -106,7 +106,7 @@ def test_f27_t1_disable_progress_ps_omits_process_stats(
             cluster,
             [(11, "nops_2m.bin", 2 * 1024 * 1024, 33)],
         )[0]
-        provision_mock_session(runner, sandbox, cluster)
+        bootstrap_authenticated_cluster(runner, cluster)
         cluster.faults.inject_stall("upload.getFile", stall_seconds=0.06, times=2)
 
         env = make_clean_pty_env(sandbox, cluster.dc_map_env())
@@ -154,7 +154,7 @@ def test_f27_t1_normal_vs_diagnostic_mode_separation(
             cluster,
             [(11, "mode_1m.bin", 1024 * 1024, 44)],
         )[0]
-        provision_mock_session(runner, sandbox, cluster)
+        bootstrap_authenticated_cluster(runner, cluster)
         env = make_clean_pty_env(sandbox, cluster.dc_map_env())
 
         with PtySession(
@@ -194,7 +194,7 @@ def test_f27_t1_upload_inline_progress_completes(
 ) -> None:
     up_path, up_sha = write_media_file(sandbox.workdir / "upload_sample.bin", 2 * 1024 * 1024, seed=55)
     with MultiDcMockCluster() as cluster:
-        provision_mock_session(runner, sandbox, cluster)
+        bootstrap_authenticated_cluster(runner, cluster)
         cluster.faults.inject_stall("upload.saveFilePart", stall_seconds=0.06, times=2)
 
         env = make_clean_pty_env(sandbox, cluster.dc_map_env())

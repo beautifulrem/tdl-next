@@ -11,10 +11,10 @@ import pytest
 
 from harness.fixtures import write_corrupted_sqlite
 from harness.mock_dc_client import MultiDcMockCluster
+from helpers_cluster import bootstrap_authenticated_cluster
 from helpers_state import (
     find_sqlite_dbs,
     inspect_sqlite_wal_and_integrity,
-    seed_authenticated_env,
     seed_mock_media,
     wait_chunks_committed,
 )
@@ -27,12 +27,11 @@ pytestmark = pytest.mark.tier2
 
 
 def test_f10_t2_corrupted_sqlite_db_detected_without_panic(
-    tdl_bin: Path,
     runner: TdlRunner,
     sandbox: Sandbox,
 ) -> None:
     with MultiDcMockCluster() as cluster:
-        env = seed_authenticated_env(cluster, sandbox, tdl_bin)
+        env = bootstrap_authenticated_cluster(runner, cluster, pty=True)
         dbs = find_sqlite_dbs(sandbox)
         assert dbs, "Expected SQLite DB to exist after login"
         for db in dbs:
@@ -51,12 +50,11 @@ def test_f10_t2_corrupted_sqlite_db_detected_without_panic(
 
 
 def test_f10_t2_truncated_or_garbage_wal_file_recovery(
-    tdl_bin: Path,
     runner: TdlRunner,
     sandbox: Sandbox,
 ) -> None:
     with MultiDcMockCluster() as cluster:
-        seed_authenticated_env(cluster, sandbox, tdl_bin)
+        bootstrap_authenticated_cluster(runner, cluster, pty=True)
 
     dbs = find_sqlite_dbs(sandbox)
     assert dbs
@@ -74,12 +72,11 @@ def test_f10_t2_truncated_or_garbage_wal_file_recovery(
 
 
 def test_f10_t2_missing_part_file_on_continue_falls_back_cleanly(
-    tdl_bin: Path,
     runner: TdlRunner,
     sandbox: Sandbox,
 ) -> None:
     with MultiDcMockCluster() as cluster:
-        env = seed_authenticated_env(cluster, sandbox, tdl_bin)
+        env = bootstrap_authenticated_cluster(runner, cluster, pty=True)
         _msg, _data, sha_expected = seed_mock_media(
             cluster,
             file_id=7203,
@@ -127,12 +124,11 @@ def test_f10_t2_missing_part_file_on_continue_falls_back_cleanly(
 
 
 def test_f10_t2_size_or_hash_mismatch_part_file_restarts_cleanly(
-    tdl_bin: Path,
     runner: TdlRunner,
     sandbox: Sandbox,
 ) -> None:
     with MultiDcMockCluster() as cluster:
-        env = seed_authenticated_env(cluster, sandbox, tdl_bin)
+        env = bootstrap_authenticated_cluster(runner, cluster, pty=True)
         _msg, _data, sha_expected = seed_mock_media(
             cluster,
             file_id=7204,
@@ -180,12 +176,11 @@ def test_f10_t2_size_or_hash_mismatch_part_file_restarts_cleanly(
 
 
 def test_f10_t2_repeated_sigkill_cycles_preserve_db_integrity(
-    tdl_bin: Path,
     runner: TdlRunner,
     sandbox: Sandbox,
 ) -> None:
     with MultiDcMockCluster() as cluster:
-        env = seed_authenticated_env(cluster, sandbox, tdl_bin)
+        env = bootstrap_authenticated_cluster(runner, cluster, pty=True)
         _msg, _data, sha_expected = seed_mock_media(
             cluster,
             file_id=7205,

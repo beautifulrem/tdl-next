@@ -20,7 +20,7 @@ from helpers_state import (
     write_custom_zstd_backup,
     write_zstd_bomb_backup_tdl,
 )
-from helpers_pty import provision_mock_session
+from helpers_cluster import bootstrap_authenticated_cluster
 
 if TYPE_CHECKING:
     from conftest import Sandbox
@@ -31,7 +31,7 @@ pytestmark = pytest.mark.tier2
 
 def _seed_good_namespace(runner: TdlRunner, sandbox: Sandbox) -> None:
     with MultiDcMockCluster() as cluster:
-        provision_mock_session(runner, sandbox, cluster, namespace="good")
+        bootstrap_authenticated_cluster(runner, cluster, ns="good")
 
 
 def test_f11_t2_recover_rejects_zstd_decompression_bomb(

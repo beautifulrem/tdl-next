@@ -11,9 +11,9 @@ import pytest
 
 from harness.mock_dc_client import MultiDcMockCluster
 from harness.pty_driver import PtySession
+from helpers_cluster import bootstrap_authenticated_cluster
 from helpers_pty import (
     make_clean_pty_env,
-    provision_mock_session,
     seed_download_files,
     seed_m4_channels,
     wait_for_cluster_rpc,
@@ -68,7 +68,8 @@ def test_t4_s09_fullscreen_tui_pty_6_views_cjk_media_live_resize_and_clean_exit(
             chat_id=2002,
             username="cjkchannel",
         )
-        provision_mock_session(runner, sandbox, cluster, namespaces=("default", "work"))
+        for ns in ("default", "work"):
+            bootstrap_authenticated_cluster(runner, cluster, ns=ns)
 
         # Populate History with a completed transfer.
         runner.run(

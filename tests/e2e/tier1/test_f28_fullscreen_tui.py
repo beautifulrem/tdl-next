@@ -8,9 +8,9 @@ import pytest
 
 from harness.mock_dc_client import MultiDcMockCluster
 from harness.pty_driver import PtySession
+from helpers_cluster import bootstrap_authenticated_cluster
 from helpers_pty import (
     make_clean_pty_env,
-    provision_mock_session,
     seed_download_files,
     seed_m4_channels,
     sgr_mouse_click,
@@ -27,7 +27,7 @@ def test_f28_t1_launch_alt_screen_and_clean_quit(
     runner, tdl_bin: Path, sandbox
 ) -> None:
     with MultiDcMockCluster() as cluster:
-        provision_mock_session(runner, sandbox, cluster)
+        bootstrap_authenticated_cluster(runner, cluster)
         env = make_clean_pty_env(sandbox, cluster.dc_map_env())
         with PtySession(
             [str(tdl_bin), "tui"],
@@ -62,9 +62,8 @@ def test_f28_t1_switch_across_all_6_views(
                 (12, "queued_resume.bin", 2 * 1024 * 1024, 82),
             ],
         )
-        provision_mock_session(
-            runner, sandbox, cluster, namespaces=("default", "work")
-        )
+        for ns in ("default", "work"):
+            bootstrap_authenticated_cluster(runner, cluster, ns=ns)
         # Seed History with a completed download
         runner.run(
             ["dl", "-u", seeded[0].url, "-d", str(out_dir)],
@@ -136,7 +135,7 @@ def test_f28_t1_vim_and_arrow_key_navigation(
                 (13, "nav_c.bin", 32 * 1024, 93),
             ],
         )
-        provision_mock_session(runner, sandbox, cluster)
+        bootstrap_authenticated_cluster(runner, cluster)
 
         env = make_clean_pty_env(sandbox, cluster.dc_map_env())
         with PtySession(
@@ -164,7 +163,7 @@ def test_f28_t1_help_overlay_open_and_dismiss(
     runner, tdl_bin: Path, sandbox
 ) -> None:
     with MultiDcMockCluster() as cluster:
-        provision_mock_session(runner, sandbox, cluster)
+        bootstrap_authenticated_cluster(runner, cluster)
         env = make_clean_pty_env(sandbox, cluster.dc_map_env())
         with PtySession(
             [str(tdl_bin), "tui"],
@@ -202,7 +201,7 @@ def test_f28_t1_mouse_click_and_scroll_support(
 ) -> None:
     with MultiDcMockCluster() as cluster:
         seed_m4_channels(cluster)
-        provision_mock_session(runner, sandbox, cluster)
+        bootstrap_authenticated_cluster(runner, cluster)
         env = make_clean_pty_env(sandbox, cluster.dc_map_env())
         with PtySession(
             [str(tdl_bin), "tui"],
@@ -244,7 +243,7 @@ def test_f28_t1_chats_media_browser_lazy_load(
             chat_id=2002,
             username="cjkchannel",
         )
-        provision_mock_session(runner, sandbox, cluster)
+        bootstrap_authenticated_cluster(runner, cluster)
 
         env = make_clean_pty_env(sandbox, cluster.dc_map_env())
         with PtySession(

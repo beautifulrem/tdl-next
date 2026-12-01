@@ -10,13 +10,8 @@ import pytest
 from harness.fixtures import TdataAccount, write_tdata
 from harness.mock_dc_client import MultiDcMockCluster
 from harness.pty_driver import PtySession
-from helpers_state import (
-    assert_mode_secure,
-    assert_no_secrets_in_tree,
-    find_sqlite_dbs,
-    login_via_code_pty,
-    seed_authenticated_env,
-)
+from helpers_cluster import bootstrap_authenticated_cluster, login
+from helpers_state import assert_mode_secure, assert_no_secrets_in_tree, find_sqlite_dbs
 
 if TYPE_CHECKING:
     from conftest import Sandbox
@@ -26,16 +21,11 @@ pytestmark = pytest.mark.tier1
 
 
 def test_f09_t1_headless_fallback_creates_0700_dir_and_0600_files(
-    tdl_bin: Path,
+    runner: TdlRunner,
     sandbox: Sandbox,
 ) -> None:
     with MultiDcMockCluster() as cluster:
-        rc, output = login_via_code_pty(
-            tdl_bin,
-            sandbox,
-            cluster,
-        )
-        assert rc == 0, f"headless login failed:\n{output}"
+        login(runner, cluster, pty=True).assert_ok()
 
         dbs = find_sqlite_dbs(sandbox)
         created_files: list[Path] = []
@@ -54,12 +44,12 @@ def test_f09_t1_headless_fallback_creates_0700_dir_and_0600_files(
 
 
 def test_f09_t1_session_persists_and_authenticates_across_process_restart(
-    tdl_bin: Path,
     runner: TdlRunner,
     sandbox: Sandbox,
 ) -> None:
     with MultiDcMockCluster() as cluster:
-        env = seed_authenticated_env(cluster, sandbox, tdl_bin, ns="sec_ns")
+        bootstrap_authenticated_cluster(runner, cluster, ns="sec_ns", pty=True)
+        env = cluster.dc_map_env()
         chat_res = runner.run(
             ["-n", "sec_ns", "chat", "ls", "-o", "json"],
             env=sandbox.env(env),
@@ -70,6 +60,7 @@ def test_f09_t1_session_persists_and_authenticates_across_process_restart(
 
 def test_f09_t1_zero_secrets_in_stdout_stderr_and_debug_logs(
     tdl_bin: Path,
+    runner: TdlRunner,
     sandbox: Sandbox,
 ) -> None:
     secret_2fa = "2FA_SECRET_XYZ"
@@ -77,14 +68,13 @@ def test_f09_t1_zero_secrets_in_stdout_stderr_and_debug_logs(
 
     with MultiDcMockCluster() as cluster:
         cluster.state.require_2fa = True
-        rc, code_out = login_via_code_pty(
-            tdl_bin,
-            sandbox,
+        code_out = login(
+            runner,
             cluster,
             password=secret_2fa,
             extra_args=["--debug"],
-        )
-        assert rc == 0, f"login --debug failed:\n{code_out}"
+            pty=True,
+        ).assert_ok().stdout
         auth_key_hexes = [ak.hex() for ak in cluster.state.auth_keys.values()]
 
     tg_root = sandbox.workdir / "tg_secret"
@@ -131,12 +121,12 @@ def test_f09_t1_zero_secrets_in_stdout_stderr_and_debug_logs(
 
 
 def test_f09_t1_logout_purges_stored_credentials(
-    tdl_bin: Path,
     runner: TdlRunner,
     sandbox: Sandbox,
 ) -> None:
     with MultiDcMockCluster() as cluster:
-        env = seed_authenticated_env(cluster, sandbox, tdl_bin, ns="purge_ns")
+        bootstrap_authenticated_cluster(runner, cluster, ns="purge_ns", pty=True)
+        env = cluster.dc_map_env()
         runner.run(["-n", "purge_ns", "chat", "ls", "-o", "json"], env=env).assert_ok()
 
         runner.run(["-n", "purge_ns", "logout"], env=env).assert_ok()

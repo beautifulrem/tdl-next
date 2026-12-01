@@ -13,7 +13,7 @@ import zstandard as zstd
 from conftest import Sandbox
 from harness.mock_dc_client import MultiDcMockCluster
 from helpers_state import assert_mode_secure, find_sqlite_dbs
-from helpers_pty import provision_mock_session
+from helpers_cluster import bootstrap_authenticated_cluster
 
 if TYPE_CHECKING:
     from harness.cli import TdlRunner
@@ -33,7 +33,7 @@ def test_f11_t1_backup_creates_valid_archive_at_custom_dst(
     sandbox: Sandbox,
 ) -> None:
     with MultiDcMockCluster() as cluster:
-        provision_mock_session(runner, sandbox, cluster, namespace="default")
+        bootstrap_authenticated_cluster(runner, cluster)
 
         out_path = sandbox.workdir / "exports" / "custom.backup.tdln"
         out_path.parent.mkdir(parents=True, exist_ok=True)
@@ -51,7 +51,7 @@ def test_f11_t1_backup_default_filename_in_workdir(
     sandbox: Sandbox,
 ) -> None:
     with MultiDcMockCluster() as cluster:
-        provision_mock_session(runner, sandbox, cluster, namespace="default")
+        bootstrap_authenticated_cluster(runner, cluster)
 
         runner.run(["backup"], env=sandbox.env()).assert_ok()
 
@@ -67,9 +67,8 @@ def test_f11_t1_recover_restores_multiple_namespaces_from_backup(
     sandbox: Sandbox,
 ) -> None:
     with MultiDcMockCluster() as cluster:
-        provision_mock_session(
-            runner, sandbox, cluster, namespaces=("default", "alt")
-        )
+        for ns in ("default", "alt"):
+            bootstrap_authenticated_cluster(runner, cluster, ns=ns)
 
         in_backup = sandbox.workdir / "multi.backup.tdln"
         runner.run(["backup", "-d", str(in_backup)], env=sandbox.env()).assert_ok()

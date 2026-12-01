@@ -9,11 +9,10 @@ import pytest
 
 from harness.mock_dc_client import MultiDcMockCluster
 from harness.pty_driver import PtySession
-from helpers_cluster import free_tcp_port
+from helpers_cluster import bootstrap_authenticated_cluster, free_tcp_port
 from helpers_pty import (
     has_ansi_csi,
     has_sgr_color,
-    provision_mock_session,
     seed_download_files,
     wait_for_cluster_rpc,
 )
@@ -62,7 +61,7 @@ def test_f26_t2_unauthenticated_and_unreachable_endpoint_exit_codes(runner, sand
     assert "panicked at" not in res_unauth.stderr
 
     with MultiDcMockCluster() as cluster:
-        provision_mock_session(runner, sandbox, cluster)
+        bootstrap_authenticated_cluster(runner, cluster)
 
     res_net = runner.run(
         ["chat", "ls", "-o", "json", "--reconnect-timeout", "2s"],
@@ -85,7 +84,7 @@ def test_f26_t2_sigint_exit_code_and_clean_teardown(runner, sandbox) -> None:
             cluster,
             [(11, "stall_test.bin", 4 * 1024 * 1024, 71)],
         )[0]
-        provision_mock_session(runner, sandbox, cluster)
+        bootstrap_authenticated_cluster(runner, cluster)
         cluster.faults.inject_stall("upload.getFile", stall_seconds=30.0, times=10)
 
         proc = runner.spawn(

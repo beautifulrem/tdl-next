@@ -3,14 +3,14 @@
 from __future__ import annotations
 
 import hashlib
-from pathlib import Path
 from typing import TYPE_CHECKING
 
 import pytest
 
 from harness.fixtures import write_chat_export_json, write_corrupted_file
 from harness.mock_dc_client import MultiDcMockCluster
-from helpers_state import seed_authenticated_env, seed_mock_media
+from helpers_cluster import bootstrap_authenticated_cluster
+from helpers_state import seed_mock_media
 
 if TYPE_CHECKING:
     from conftest import Sandbox
@@ -20,7 +20,6 @@ pytestmark = pytest.mark.tier2
 
 
 def test_f14_t2_rejects_malformed_and_non_telegram_urls(
-    tdl_bin: Path,
     runner: TdlRunner,
     sandbox: Sandbox,
 ) -> None:
@@ -34,7 +33,7 @@ def test_f14_t2_rejects_malformed_and_non_telegram_urls(
         "tg://resolve?domain=user",
     ]
     with MultiDcMockCluster() as cluster:
-        env = seed_authenticated_env(cluster, sandbox, tdl_bin)
+        env = bootstrap_authenticated_cluster(runner, cluster, pty=True)
         dl_dir = sandbox.workdir / "bad_urls"
         dl_dir.mkdir(parents=True, exist_ok=True)
 
@@ -47,7 +46,6 @@ def test_f14_t2_rejects_malformed_and_non_telegram_urls(
 
 
 def test_f14_t2_rejects_truncated_and_corrupt_json_export_files(
-    tdl_bin: Path,
     runner: TdlRunner,
     sandbox: Sandbox,
 ) -> None:
@@ -60,7 +58,7 @@ def test_f14_t2_rejects_truncated_and_corrupt_json_export_files(
         b"{corrupt\xff\xfe",
     )
     with MultiDcMockCluster() as cluster:
-        env = seed_authenticated_env(cluster, sandbox, tdl_bin)
+        env = bootstrap_authenticated_cluster(runner, cluster, pty=True)
         for bad_file in (truncated, corrupt):
             res = runner.run(
                 ["dl", "-f", str(bad_file), "-d", str(sandbox.workdir / "out")],
@@ -71,7 +69,6 @@ def test_f14_t2_rejects_truncated_and_corrupt_json_export_files(
 
 
 def test_f14_t2_rejects_json_with_missing_or_wrong_type_chat_id_without_panic(
-    tdl_bin: Path,
     runner: TdlRunner,
     sandbox: Sandbox,
 ) -> None:
@@ -84,7 +81,7 @@ def test_f14_t2_rejects_json_with_missing_or_wrong_type_chat_id_without_panic(
         ),
     ]
     with MultiDcMockCluster() as cluster:
-        env = seed_authenticated_env(cluster, sandbox, tdl_bin)
+        env = bootstrap_authenticated_cluster(runner, cluster, pty=True)
         for name, content in payloads:
             bad = write_corrupted_file(sandbox.workdir / name, content)
             res = runner.run(
@@ -96,12 +93,11 @@ def test_f14_t2_rejects_json_with_missing_or_wrong_type_chat_id_without_panic(
 
 
 def test_f14_t2_streams_large_2500_message_desktop_export(
-    tdl_bin: Path,
     runner: TdlRunner,
     sandbox: Sandbox,
 ) -> None:
     with MultiDcMockCluster() as cluster:
-        env = seed_authenticated_env(cluster, sandbox, tdl_bin)
+        env = bootstrap_authenticated_cluster(runner, cluster, pty=True)
         _, _, h_first = seed_mock_media(
             cluster, file_id=14201, file_name="first.bin", size=2048, seed=121, msg_id=11
         )
@@ -145,12 +141,11 @@ def test_f14_t2_streams_large_2500_message_desktop_export(
 
 
 def test_f14_t2_skips_negative_message_ids_and_non_message_types_in_json(
-    tdl_bin: Path,
     runner: TdlRunner,
     sandbox: Sandbox,
 ) -> None:
     with MultiDcMockCluster() as cluster:
-        env = seed_authenticated_env(cluster, sandbox, tdl_bin)
+        env = bootstrap_authenticated_cluster(runner, cluster, pty=True)
         _, _, h_ok = seed_mock_media(
             cluster, file_id=14203, file_name="ok.bin", size=2048, seed=123, msg_id=11
         )
@@ -179,12 +174,11 @@ def test_f14_t2_skips_negative_message_ids_and_non_message_types_in_json(
 
 
 def test_f14_t2_rejects_nonexistent_json_file_and_empty_inputs(
-    tdl_bin: Path,
     runner: TdlRunner,
     sandbox: Sandbox,
 ) -> None:
     with MultiDcMockCluster() as cluster:
-        env = seed_authenticated_env(cluster, sandbox, tdl_bin)
+        env = bootstrap_authenticated_cluster(runner, cluster, pty=True)
 
         missing_json = sandbox.workdir / "does_not_exist.json"
         res_missing = runner.run(["dl", "-f", str(missing_json)], env=env)

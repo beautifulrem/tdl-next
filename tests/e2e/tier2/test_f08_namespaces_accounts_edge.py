@@ -2,14 +2,12 @@
 
 from __future__ import annotations
 
-from pathlib import Path
 from typing import TYPE_CHECKING
 
 import pytest
 
 from harness.mock_dc_client import MockUser, MultiDcMockCluster
-from helpers_cluster import free_tcp_port
-from helpers_state import login_via_code_pty, seed_authenticated_env
+from helpers_cluster import bootstrap_authenticated_cluster, free_tcp_port, login
 
 if TYPE_CHECKING:
     from conftest import Sandbox
@@ -43,12 +41,12 @@ def test_f08_t2_logout_unauthenticated_namespace_returns_clean_error(
 
 
 def test_f08_t2_logout_when_server_unreachable_clears_local_session(
-    tdl_bin: Path,
     runner: TdlRunner,
     sandbox: Sandbox,
 ) -> None:
     with MultiDcMockCluster() as cluster:
-        env = seed_authenticated_env(cluster, sandbox, tdl_bin, ns="offline_ns")
+        bootstrap_authenticated_cluster(runner, cluster, ns="offline_ns", pty=True)
+        env = cluster.dc_map_env()
 
     # A released cluster returns its daemon to the pool still listening, so aim the
     # logout at a port nothing listens on to make the connection fail outright.
@@ -68,16 +66,12 @@ def test_f08_t2_logout_when_server_unreachable_clears_local_session(
 
 
 def test_f08_t2_namespace_relogin_rejected_while_signed_in(
-    tdl_bin: Path,
     runner: TdlRunner,
     sandbox: Sandbox,
 ) -> None:
     with MultiDcMockCluster() as cluster:
         cluster.state.self_user = MockUser(id=1001, username="user1", phone="8613800000011")
-        rc1, out1 = login_via_code_pty(
-            tdl_bin, sandbox, cluster, phone="+8613800000011", ns="reuse"
-        )
-        assert rc1 == 0, out1
+        login(runner, cluster, ns="reuse", phone="+8613800000011", pty=True).assert_ok()
 
         cluster.state.self_user = MockUser(id=2002, username="user2", phone="8613800000022")
         relogin = runner.run(
@@ -105,16 +99,14 @@ def test_f08_t2_namespace_relogin_rejected_while_signed_in(
 
 
 def test_f08_t2_concurrent_operations_across_distinct_namespaces(
-    tdl_bin: Path,
     runner: TdlRunner,
     sandbox: Sandbox,
 ) -> None:
     with MultiDcMockCluster() as cluster:
-        env = seed_authenticated_env(cluster, sandbox, tdl_bin, ns="ns1")
+        bootstrap_authenticated_cluster(runner, cluster, ns="ns1", pty=True)
+        env = cluster.dc_map_env()
         cluster.state.self_user = MockUser(id=2002, username="user_ns2", phone="8613800000002")
-        seed_authenticated_env(
-            cluster, sandbox, tdl_bin, ns="ns2", phone="+8613800000002"
-        )
+        bootstrap_authenticated_cluster(runner, cluster, ns="ns2", phone="+8613800000002", pty=True)
 
         p1 = runner.spawn(["-n", "ns1", "chat", "ls", "-o", "json"], env=env)
         p2 = runner.spawn(["-n", "ns2", "chat", "ls", "-o", "json"], env=env)

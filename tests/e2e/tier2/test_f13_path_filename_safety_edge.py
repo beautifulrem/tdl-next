@@ -4,14 +4,14 @@ from __future__ import annotations
 
 import hashlib
 import os
-from pathlib import Path
 from typing import TYPE_CHECKING
 
 import pytest
 
 from harness.fixtures import create_symlink_escape_fixture
 from harness.mock_dc_client import MultiDcMockCluster
-from helpers_state import seed_authenticated_env, seed_mock_media
+from helpers_cluster import bootstrap_authenticated_cluster
+from helpers_state import seed_mock_media
 
 if TYPE_CHECKING:
     from conftest import Sandbox
@@ -21,12 +21,11 @@ pytestmark = pytest.mark.tier2
 
 
 def test_f13_t2_rejects_dotdot_traversal_in_template(
-    tdl_bin: Path,
     runner: TdlRunner,
     sandbox: Sandbox,
 ) -> None:
     with MultiDcMockCluster() as cluster:
-        env = seed_authenticated_env(cluster, sandbox, tdl_bin)
+        env = bootstrap_authenticated_cluster(runner, cluster, pty=True)
         seed_mock_media(cluster, file_id=13201, file_name="doc.bin", size=4096, msg_id=11)
 
         dl_dir = sandbox.workdir / "contained"
@@ -54,12 +53,11 @@ def test_f13_t2_rejects_dotdot_traversal_in_template(
 
 
 def test_f13_t2_rejects_dotdot_and_slash_in_raw_filename_template(
-    tdl_bin: Path,
     runner: TdlRunner,
     sandbox: Sandbox,
 ) -> None:
     with MultiDcMockCluster() as cluster:
-        env = seed_authenticated_env(cluster, sandbox, tdl_bin)
+        env = bootstrap_authenticated_cluster(runner, cluster, pty=True)
         _, _, expected_sha = seed_mock_media(
             cluster,
             file_id=13202,
@@ -95,12 +93,11 @@ def test_f13_t2_rejects_dotdot_and_slash_in_raw_filename_template(
 
 
 def test_f13_t2_rejects_absolute_path_in_template_output(
-    tdl_bin: Path,
     runner: TdlRunner,
     sandbox: Sandbox,
 ) -> None:
     with MultiDcMockCluster() as cluster:
-        env = seed_authenticated_env(cluster, sandbox, tdl_bin)
+        env = bootstrap_authenticated_cluster(runner, cluster, pty=True)
         _, _, expected_sha = seed_mock_media(
             cluster, file_id=13203, file_name="abs.bin", size=4096, msg_id=11
         )
@@ -132,12 +129,11 @@ def test_f13_t2_rejects_absolute_path_in_template_output(
 
 
 def test_f13_t2_rejects_symlink_escape_directory_and_file(
-    tdl_bin: Path,
     runner: TdlRunner,
     sandbox: Sandbox,
 ) -> None:
     with MultiDcMockCluster() as cluster:
-        env = seed_authenticated_env(cluster, sandbox, tdl_bin)
+        env = bootstrap_authenticated_cluster(runner, cluster, pty=True)
         seed_mock_media(cluster, file_id=13204, file_name="evil.bin", size=4096, msg_id=11)
 
         dl_dir = sandbox.workdir / "sym_dl"
@@ -170,7 +166,6 @@ def test_f13_t2_rejects_symlink_escape_directory_and_file(
 
 
 def test_f13_t2_sanitizes_windows_reserved_chars_and_device_names(
-    tdl_bin: Path,
     runner: TdlRunner,
     sandbox: Sandbox,
 ) -> None:
@@ -181,7 +176,7 @@ def test_f13_t2_sanitizes_windows_reserved_chars_and_device_names(
         (14, 13208, "PRN", 104),
     ]
     with MultiDcMockCluster() as cluster:
-        env = seed_authenticated_env(cluster, sandbox, tdl_bin)
+        env = bootstrap_authenticated_cluster(runner, cluster, pty=True)
         expected: dict[int, str] = {}
         for mid, fid, fname, seed in cases:
             _, _, sha = seed_mock_media(
@@ -223,7 +218,6 @@ def test_f13_t2_sanitizes_windows_reserved_chars_and_device_names(
 
 
 def test_f13_t2_handles_null_bytes_trailing_dots_and_overlong_filenames(
-    tdl_bin: Path,
     runner: TdlRunner,
     sandbox: Sandbox,
 ) -> None:
@@ -233,7 +227,7 @@ def test_f13_t2_handles_null_bytes_trailing_dots_and_overlong_filenames(
         (13, 13210, ("x" * 320) + ".bin", 113, True),
     ]
     with MultiDcMockCluster() as cluster:
-        env = seed_authenticated_env(cluster, sandbox, tdl_bin)
+        env = bootstrap_authenticated_cluster(runner, cluster, pty=True)
         expected_hashes: dict[int, str] = {}
         for mid, fid, fname, seed, _ in cases:
             _, _, sha = seed_mock_media(
@@ -271,12 +265,11 @@ def test_f13_t2_handles_null_bytes_trailing_dots_and_overlong_filenames(
 
 
 def test_f13_t2_rejects_malformed_template_syntax(
-    tdl_bin: Path,
     runner: TdlRunner,
     sandbox: Sandbox,
 ) -> None:
     with MultiDcMockCluster() as cluster:
-        env = seed_authenticated_env(cluster, sandbox, tdl_bin)
+        env = bootstrap_authenticated_cluster(runner, cluster, pty=True)
         seed_mock_media(cluster, file_id=12201, file_name="bad_tmpl.bin", size=4096, msg_id=11)
 
         out_dir = sandbox.workdir / "bad_tmpl_out"
@@ -304,12 +297,11 @@ def test_f13_t2_rejects_malformed_template_syntax(
 
 
 def test_f13_t2_template_filenamify_edge_cases(
-    tdl_bin: Path,
     runner: TdlRunner,
     sandbox: Sandbox,
 ) -> None:
     with MultiDcMockCluster() as cluster:
-        env = seed_authenticated_env(cluster, sandbox, tdl_bin)
+        env = bootstrap_authenticated_cluster(runner, cluster, pty=True)
         _, _, h_dots = seed_mock_media(
             cluster, file_id=12204, file_name="...", size=2048, seed=91, msg_id=11
         )

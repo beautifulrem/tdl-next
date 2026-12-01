@@ -2,13 +2,12 @@
 
 from __future__ import annotations
 
-from pathlib import Path
 from typing import TYPE_CHECKING
 
 import pytest
 
 from harness.mock_dc_client import MockUser, MultiDcMockCluster
-from helpers_state import login_via_code_pty, seed_authenticated_env
+from helpers_cluster import bootstrap_authenticated_cluster, login
 
 if TYPE_CHECKING:
     from conftest import Sandbox
@@ -18,26 +17,21 @@ pytestmark = pytest.mark.tier1
 
 
 def test_f08_t1_namespace_flag_and_tdl_ns_env_isolation(
-    tdl_bin: Path,
     runner: TdlRunner,
     sandbox: Sandbox,
 ) -> None:
     with MultiDcMockCluster() as cluster:
         cluster.state.self_user = MockUser(id=1001, username="work_u", phone="8613800000001")
-        rc1, out1 = login_via_code_pty(
-            tdl_bin, sandbox, cluster, phone="+8613800000001", ns="work"
-        )
-        assert rc1 == 0, f"work login failed:\n{out1}"
+        login(runner, cluster, ns="work", phone="+8613800000001", pty=True).assert_ok()
 
         cluster.state.self_user = MockUser(id=2002, username="pers_u", phone="8613800000002")
-        rc2, out2 = login_via_code_pty(
-            tdl_bin,
-            sandbox,
+        login(
+            runner,
             cluster,
             phone="+8613800000002",
-            extra_env={"TDLN_NS": "personal"},
-        )
-        assert rc2 == 0, f"personal login via TDLN_NS failed:\n{out2}"
+            env={"TDLN_NS": "personal"},
+            pty=True,
+        ).assert_ok()
 
         res = runner.run(["account", "ls", "--json"]).assert_ok()
         data = res.json()
@@ -56,15 +50,18 @@ def test_f08_t1_namespace_flag_and_tdl_ns_env_isolation(
 
 
 def test_f08_t1_account_ls_table_json_and_jsonl_formats(
-    tdl_bin: Path,
     runner: TdlRunner,
     sandbox: Sandbox,
 ) -> None:
     with MultiDcMockCluster() as cluster:
-        seed_authenticated_env(cluster, sandbox, tdl_bin, ns=None)
+        bootstrap_authenticated_cluster(runner, cluster, pty=True)
         cluster.state.self_user = MockUser(id=2002, username="alpha_u", phone="8613800000002")
-        seed_authenticated_env(
-            cluster, sandbox, tdl_bin, ns="alpha", phone="+8613800000002"
+        bootstrap_authenticated_cluster(
+            runner,
+            cluster,
+            ns="alpha",
+            phone="+8613800000002",
+            pty=True,
         )
 
         table_res = runner.run(["account", "ls"]).assert_ok()
@@ -84,15 +81,18 @@ def test_f08_t1_account_ls_table_json_and_jsonl_formats(
 
 
 def test_f08_t1_logout_single_namespace_preserves_siblings(
-    tdl_bin: Path,
     runner: TdlRunner,
     sandbox: Sandbox,
 ) -> None:
     with MultiDcMockCluster() as cluster:
-        seed_authenticated_env(cluster, sandbox, tdl_bin, ns="work")
+        bootstrap_authenticated_cluster(runner, cluster, ns="work", pty=True)
         cluster.state.self_user = MockUser(id=2002, username="pers_u", phone="8613800000002")
-        seed_authenticated_env(
-            cluster, sandbox, tdl_bin, ns="personal", phone="+8613800000002"
+        bootstrap_authenticated_cluster(
+            runner,
+            cluster,
+            ns="personal",
+            phone="+8613800000002",
+            pty=True,
         )
 
         runner.run(["-n", "work", "logout"], env=cluster.dc_map_env()).assert_ok()
@@ -121,15 +121,18 @@ def test_f08_t1_logout_single_namespace_preserves_siblings(
 
 
 def test_f08_t1_positional_logout_non_active_namespace_revokes_remote(
-    tdl_bin: Path,
     runner: TdlRunner,
     sandbox: Sandbox,
 ) -> None:
     with MultiDcMockCluster() as cluster:
-        seed_authenticated_env(cluster, sandbox, tdl_bin, ns="work")
+        bootstrap_authenticated_cluster(runner, cluster, ns="work", pty=True)
         cluster.state.self_user = MockUser(id=2002, username="pers_u", phone="8613800000002")
-        seed_authenticated_env(
-            cluster, sandbox, tdl_bin, ns="personal", phone="+8613800000002"
+        bootstrap_authenticated_cluster(
+            runner,
+            cluster,
+            ns="personal",
+            phone="+8613800000002",
+            pty=True,
         )
 
         cluster.clear_audit()
@@ -152,19 +155,11 @@ def test_f08_t1_positional_logout_non_active_namespace_revokes_remote(
 
 
 def test_f08_t1_cli_ns_flag_overrides_tdl_ns_env(
-    tdl_bin: Path,
     runner: TdlRunner,
     sandbox: Sandbox,
 ) -> None:
     with MultiDcMockCluster() as cluster:
-        rc, output = login_via_code_pty(
-            tdl_bin,
-            sandbox,
-            cluster,
-            ns="flag_ns",
-            extra_env={"TDLN_NS": "env_ns"},
-        )
-        assert rc == 0, f"login with -n flag_ns failed:\n{output}"
+        login(runner, cluster, ns="flag_ns", env={"TDLN_NS": "env_ns"}, pty=True).assert_ok()
 
         res = runner.run(["account", "ls", "--json"]).assert_ok()
         assert "flag_ns" in res.stdout

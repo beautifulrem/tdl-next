@@ -11,12 +11,8 @@ import pytest
 
 from harness.mock_dc_client import MultiDcMockCluster
 from harness.pty_driver import PtySession
-from helpers_pty import (
-    make_clean_pty_env,
-    provision_mock_session,
-    seed_download_files,
-    wait_for_cluster_rpc,
-)
+from helpers_cluster import bootstrap_authenticated_cluster
+from helpers_pty import make_clean_pty_env, seed_download_files, wait_for_cluster_rpc
 from helpers_media import part_files
 from helpers_state import wait_chunks_committed
 
@@ -57,7 +53,7 @@ def test_t3_tui_ns_flag_transfers_view_and_sigterm_raw_mode_restore(
         seeded = seed_download_files(
             cluster, [(11, "tui_work_resume.bin", 2 * 1024 * 1024, 403)]
         )[0]
-        provision_mock_session(runner, sandbox, cluster, namespaces=("work",))
+        bootstrap_authenticated_cluster(runner, cluster, ns="work")
 
         cluster.faults.inject_stall("upload.getFile", stall_seconds=10.0, times=4)
         proc = runner.spawn(

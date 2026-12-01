@@ -12,7 +12,7 @@ import zstandard as zstd
 from conftest import Sandbox
 from harness.cli import TdlRunner
 from harness.mock_dc_client import MockUser, MultiDcMockCluster
-from helpers_cluster import seed_file, sha256_file
+from helpers_cluster import bootstrap_authenticated_cluster, seed_file, sha256_file
 from helpers_state import (
     assert_mode_secure,
     find_sqlite_dbs,
@@ -43,28 +43,15 @@ def test_t4_s05_backup_recover_and_resumed_dl(
 
         # 1. Seed 2 namespaces (`default` and `work`) via `tdl login -T code`.
         env = sandbox.env(cluster.dc_map_env())
-        code = cluster.state.expected_phone_code
         cluster.state.self_user = MockUser(
             id=1001, username="def_user", phone="8613800001001"
         )
-        runner.run(
-            ["login", "-T", "code"],
-            input_text=f"+8613800001001\n{code}\n",
-            env=env,
-            timeout=20.0,
-            check=True,
-        )
+        bootstrap_authenticated_cluster(runner, cluster, phone="+8613800001001")
 
         cluster.state.self_user = MockUser(
             id=1002, username="work_user", phone="8613800001002"
         )
-        runner.run(
-            ["-n", "work", "login", "-T", "code"],
-            input_text=f"+8613800001002\n{code}\n",
-            env=env,
-            timeout=20.0,
-            check=True,
-        )
+        bootstrap_authenticated_cluster(runner, cluster, ns="work", phone="+8613800001002")
 
         # 2. Export backup from primary sandbox and verify strict 0600 permissions.
         backup_out = sandbox.workdir / "native.backup.tdln"

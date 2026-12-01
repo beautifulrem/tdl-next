@@ -4,16 +4,15 @@ from __future__ import annotations
 
 import hashlib
 import signal
-from pathlib import Path
 from typing import TYPE_CHECKING
 
 import pytest
 
 from harness.mock_dc_client import MultiDcMockCluster
+from helpers_cluster import bootstrap_authenticated_cluster
 from helpers_state import (
     find_sqlite_dbs,
     inspect_sqlite_wal_and_integrity,
-    seed_authenticated_env,
     seed_mock_media,
     wait_chunks_committed,
 )
@@ -26,12 +25,11 @@ pytestmark = pytest.mark.tier1
 
 
 def test_f10_t1_sqlite_uses_wal_mode_and_passes_integrity_check(
-    tdl_bin: Path,
     runner: TdlRunner,
     sandbox: Sandbox,
 ) -> None:
     with MultiDcMockCluster() as cluster:
-        env = seed_authenticated_env(cluster, sandbox, tdl_bin)
+        env = bootstrap_authenticated_cluster(runner, cluster, pty=True)
         _msg, _data, sha_expected = seed_mock_media(
             cluster,
             file_id=7101,
@@ -59,12 +57,11 @@ def test_f10_t1_sqlite_uses_wal_mode_and_passes_integrity_check(
 
 
 def test_f10_t1_sigkill_mid_download_leaves_part_and_resumes_only_remaining_chunks(
-    tdl_bin: Path,
     runner: TdlRunner,
     sandbox: Sandbox,
 ) -> None:
     with MultiDcMockCluster() as cluster:
-        env = seed_authenticated_env(cluster, sandbox, tdl_bin)
+        env = bootstrap_authenticated_cluster(runner, cluster, pty=True)
         _msg, _data, sha_expected = seed_mock_media(
             cluster,
             file_id=7102,
@@ -120,12 +117,11 @@ def test_f10_t1_sigkill_mid_download_leaves_part_and_resumes_only_remaining_chun
 
 
 def test_f10_t1_restart_flag_discards_partial_bitmap_and_redownloads(
-    tdl_bin: Path,
     runner: TdlRunner,
     sandbox: Sandbox,
 ) -> None:
     with MultiDcMockCluster() as cluster:
-        env = seed_authenticated_env(cluster, sandbox, tdl_bin)
+        env = bootstrap_authenticated_cluster(runner, cluster, pty=True)
         _msg, _data, sha_expected = seed_mock_media(
             cluster,
             file_id=7103,
@@ -175,12 +171,11 @@ def test_f10_t1_restart_flag_discards_partial_bitmap_and_redownloads(
 
 
 def test_f10_t1_completed_download_leaves_zero_stale_part_files_and_marks_task_completed(
-    tdl_bin: Path,
     runner: TdlRunner,
     sandbox: Sandbox,
 ) -> None:
     with MultiDcMockCluster() as cluster:
-        env = seed_authenticated_env(cluster, sandbox, tdl_bin)
+        env = bootstrap_authenticated_cluster(runner, cluster, pty=True)
         _msg, _data, sha_expected = seed_mock_media(
             cluster,
             file_id=7104,
@@ -209,12 +204,11 @@ def test_f10_t1_completed_download_leaves_zero_stale_part_files_and_marks_task_c
 
 
 def test_f10_t1_concurrent_read_while_active_transfer_writes_wal(
-    tdl_bin: Path,
     runner: TdlRunner,
     sandbox: Sandbox,
 ) -> None:
     with MultiDcMockCluster() as cluster:
-        env = seed_authenticated_env(cluster, sandbox, tdl_bin)
+        env = bootstrap_authenticated_cluster(runner, cluster, pty=True)
         _msg, _data, sha_expected = seed_mock_media(
             cluster,
             file_id=7105,

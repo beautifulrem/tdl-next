@@ -19,6 +19,7 @@ from typing import Any, Self
 from harness.cli import CliResult, TdlRunner
 from harness.fixtures import make_deterministic_bytes
 from harness.mock_dc_client import MockFile, MultiDcMockCluster
+from harness.pty_driver import PtySession
 
 __all__ = [
     "ServeHandle",
@@ -26,6 +27,7 @@ __all__ = [
     "copy_tdl_to_sandbox",
     "free_tcp_port",
     "http_request",
+    "login",
     "reassemble_uploaded_parts",
     "seed_file",
     "sha256_bytes",
@@ -75,32 +77,83 @@ def copy_tdl_to_sandbox(runner: TdlRunner, subdir: str) -> tuple[Path, TdlRunner
     return target, TdlRunner(target, runner.sandbox)
 
 
+def login(
+    runner: TdlRunner,
+    cluster: MultiDcMockCluster,
+    *,
+    ns: str = "default",
+    phone: str = "+8613858528382",
+    password: str | None = None,
+    pty: bool = False,
+    extra_args: Sequence[str] = (),
+    env: Mapping[str, str] | None = None,
+    timeout: float | None = None,
+) -> CliResult:
+    """Run ``tdl login -T code`` against ``cluster`` and answer its prompts.
+
+    The phone, the cluster's expected code and ``password`` (for 2FA) are piped
+    to stdin, or typed at the prompts over a real terminal when ``pty`` is set;
+    a PTY merges stdout and stderr into ``stdout``. ``timeout`` bounds the
+    whole run when piped and each prompt under a PTY. The result is returned
+    unchecked so login tests can assert on failures.
+    """
+    args = ["login", *extra_args]
+    if not any(arg in ("--code", "-T", "--type") for arg in extra_args):
+        args[1:1] = ["-T", "code"]
+    if ns != "default":
+        args = ["-n", ns, *args]
+    run_env = {**cluster.dc_map_env(), **(env or {})}
+    answers = [phone, cluster.state.expected_phone_code]
+    if password is not None:
+        answers.append(password)
+
+    if not pty:
+        return runner.run(
+            args,
+            input_text="".join(f"{answer}\n" for answer in answers),
+            env=run_env,
+            timeout=20.0 if timeout is None else timeout,
+        )
+
+    prompt_timeout = 15.0 if timeout is None else timeout
+    argv = [str(runner.bin_path), *args]
+    started = time.monotonic()
+    with PtySession(
+        argv, env=runner.sandbox.env(run_env), cwd=runner.sandbox.workdir, cols=100, rows=30
+    ) as sess:
+        for prompt, answer in zip((r"phone", r"code", r"(password|2fa)"), answers):
+            sess.read_until(re.compile(prompt, re.IGNORECASE), timeout=prompt_timeout)
+            sess.drain(idle_ms=50.0, max_s=0.3)
+            sess.send(f"{answer}\r")
+        rc = sess.wait(timeout=prompt_timeout)
+        output = sess.raw_output.decode("utf-8", errors="replace")
+    return CliResult(
+        args=argv,
+        returncode=rc,
+        stdout=output,
+        stderr="",
+        duration_s=time.monotonic() - started,
+    )
+
+
 def bootstrap_authenticated_cluster(
     runner: TdlRunner,
     cluster: MultiDcMockCluster,
     *,
     ns: str = "default",
     phone: str = "+8613858528382",
+    password: str | None = None,
+    pty: bool = False,
 ) -> dict[str, str]:
-    """Authenticate ``runner``'s sandbox against ``cluster`` and return env vars.
+    """Log ``runner``'s sandbox in to ``cluster`` and return the env for later commands.
 
-    Merges ``cluster.dc_map_env()`` (plus ``TDLN_NS`` when ``ns != "default"``)
-    and runs ``tdl login -T code`` non-interactively using the cluster's
-    expected phone code so downstream feature tests start with a valid session.
+    The env is ``cluster.dc_map_env()`` plus ``TDLN_NS`` when ``ns`` is not the
+    default namespace. Fails the test when the login does not succeed.
     """
+    login(runner, cluster, ns=ns, phone=phone, password=password, pty=pty).assert_ok()
     env = cluster.dc_map_env()
-    args = ["login", "-T", "code"]
     if ns != "default":
-        args = ["-n", ns, *args]
         env["TDLN_NS"] = ns
-    code = cluster.state.expected_phone_code
-    runner.run(
-        args,
-        input_text=f"{phone}\n{code}\n",
-        env=env,
-        timeout=20.0,
-        check=True,
-    )
     return env
 
 

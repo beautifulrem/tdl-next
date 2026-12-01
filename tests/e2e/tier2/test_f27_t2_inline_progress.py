@@ -9,10 +9,10 @@ import pytest
 
 from harness.mock_dc_client import MultiDcMockCluster
 from harness.pty_driver import PtySession
+from helpers_cluster import bootstrap_authenticated_cluster
 from helpers_pty import (
     has_inline_redraw_ansi,
     make_clean_pty_env,
-    provision_mock_session,
     seed_download_files,
     strip_ansi,
     wait_for_cluster_rpc,
@@ -29,7 +29,7 @@ def test_f27_t2_non_tty_pipe_suppresses_inline_ansi_redraw(runner, sandbox) -> N
             cluster,
             [(11, "pipe_2m.bin", 2 * 1024 * 1024, 61)],
         )[0]
-        provision_mock_session(runner, sandbox, cluster)
+        bootstrap_authenticated_cluster(runner, cluster)
 
         res = runner.run(
             ["dl", "-u", seeded.url, "-d", str(out_dir), "--template", "{{ .FileName }}"],
@@ -55,7 +55,7 @@ def test_f27_t2_ultra_narrow_terminal_20_and_30_cols_no_underflow_panic(
             cluster,
             [(11, "narrow_2m.bin", 2 * 1024 * 1024, 62)],
         )[0]
-        provision_mock_session(runner, sandbox, cluster)
+        bootstrap_authenticated_cluster(runner, cluster)
         env = make_clean_pty_env(sandbox, cluster.dc_map_env())
 
         for cols in (20, 30):
@@ -101,7 +101,7 @@ def test_f27_t2_high_concurrency_bounded_rendering(
     specs = [(11 + i, f"batch_{i:02d}.bin", 256 * 1024, 100 + i) for i in range(20)]
     with MultiDcMockCluster() as cluster:
         seeded_files = seed_download_files(cluster, specs)
-        provision_mock_session(runner, sandbox, cluster)
+        bootstrap_authenticated_cluster(runner, cluster)
 
         args = ["dl", "-l", "8", "-t", "4", "-d", str(out_dir), "--template", "{{ .FileName }}"]
         for sf in seeded_files:
@@ -147,7 +147,7 @@ def test_f27_t2_live_terminal_resize_mid_transfer(
             cluster,
             [(11, "resize_3m.bin", 3 * 1024 * 1024, 63)],
         )[0]
-        provision_mock_session(runner, sandbox, cluster)
+        bootstrap_authenticated_cluster(runner, cluster)
         cluster.faults.inject_stall("upload.getFile", stall_seconds=0.15, times=4)
 
         env = make_clean_pty_env(sandbox, cluster.dc_map_env())
@@ -187,7 +187,7 @@ def test_f27_t2_sigint_and_error_mid_progress_restore_terminal(
             cluster,
             [(11, "sigint_2m.bin", 2 * 1024 * 1024, 64)],
         )[0]
-        provision_mock_session(runner, sandbox, cluster)
+        bootstrap_authenticated_cluster(runner, cluster)
         cluster.faults.inject_stall("upload.getFile", stall_seconds=30.0, times=5)
 
         env = make_clean_pty_env(sandbox, cluster.dc_map_env())
@@ -219,7 +219,7 @@ def test_f27_t2_cjk_filename_in_inline_progress(
             cluster,
             [(11, cjk_name, 1024 * 1024, 65)],
         )[0]
-        provision_mock_session(runner, sandbox, cluster)
+        bootstrap_authenticated_cluster(runner, cluster)
         cluster.faults.inject_stall("upload.getFile", stall_seconds=0.06, times=2)
 
         env = make_clean_pty_env(sandbox, cluster.dc_map_env())

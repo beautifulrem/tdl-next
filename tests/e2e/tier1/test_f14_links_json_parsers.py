@@ -11,7 +11,8 @@ import pytest
 
 from harness.fixtures import write_chat_export_json
 from harness.mock_dc_client import MockChannel, MockMessage, MultiDcMockCluster
-from helpers_state import seed_authenticated_env, seed_mock_media
+from helpers_cluster import bootstrap_authenticated_cluster
+from helpers_state import seed_mock_media
 
 if TYPE_CHECKING:
     from conftest import Sandbox
@@ -27,12 +28,11 @@ def _assert_downloaded_hashes(dl_dir: Path, expected_hashes: set[str]) -> None:
 
 
 def test_f14_t1_parses_public_username_and_preview_urls(
-    tdl_bin: Path,
     runner: TdlRunner,
     sandbox: Sandbox,
 ) -> None:
     with MultiDcMockCluster() as cluster:
-        env = seed_authenticated_env(cluster, sandbox, tdl_bin)
+        env = bootstrap_authenticated_cluster(runner, cluster, pty=True)
         _, _, h11 = seed_mock_media(
             cluster, file_id=14101, file_name="pub11.bin", size=4096, seed=41, msg_id=11
         )
@@ -58,12 +58,11 @@ def test_f14_t1_parses_public_username_and_preview_urls(
 
 
 def test_f14_t1_parses_private_channel_c_url_and_schemeless_telegram_domains(
-    tdl_bin: Path,
     runner: TdlRunner,
     sandbox: Sandbox,
 ) -> None:
     with MultiDcMockCluster() as cluster:
-        env = seed_authenticated_env(cluster, sandbox, tdl_bin)
+        env = bootstrap_authenticated_cluster(runner, cluster, pty=True)
         _, _, h11 = seed_mock_media(
             cluster, file_id=14103, file_name="priv11.bin", size=4096, seed=43, msg_id=11
         )
@@ -104,12 +103,11 @@ def test_f14_t1_parses_private_channel_c_url_and_schemeless_telegram_domains(
 
 
 def test_f14_t1_parses_topic_thread_and_comment_urls(
-    tdl_bin: Path,
     runner: TdlRunner,
     sandbox: Sandbox,
 ) -> None:
     with MultiDcMockCluster() as cluster:
-        env = seed_authenticated_env(cluster, sandbox, tdl_bin)
+        env = bootstrap_authenticated_cluster(runner, cluster, pty=True)
         _, _, h11 = seed_mock_media(
             cluster, file_id=14108, file_name="topic_pub.bin", size=4096, seed=48, msg_id=11
         )
@@ -178,12 +176,11 @@ def test_f14_t1_parses_topic_thread_and_comment_urls(
 
 
 def test_f14_t1_downloads_from_tdl_chat_export_json(
-    tdl_bin: Path,
     runner: TdlRunner,
     sandbox: Sandbox,
 ) -> None:
     with MultiDcMockCluster() as cluster:
-        env = seed_authenticated_env(cluster, sandbox, tdl_bin)
+        env = bootstrap_authenticated_cluster(runner, cluster, pty=True)
         _, _, h11 = seed_mock_media(
             cluster, file_id=14112, file_name="a.bin", size=4096, seed=52, msg_id=11
         )
@@ -208,12 +205,11 @@ def test_f14_t1_downloads_from_tdl_chat_export_json(
 
 
 def test_f14_t1_downloads_from_desktop_result_json(
-    tdl_bin: Path,
     runner: TdlRunner,
     sandbox: Sandbox,
 ) -> None:
     with MultiDcMockCluster() as cluster:
-        env = seed_authenticated_env(cluster, sandbox, tdl_bin)
+        env = bootstrap_authenticated_cluster(runner, cluster, pty=True)
         _, _, h_photo = seed_mock_media(
             cluster,
             file_id=14114,
@@ -251,12 +247,11 @@ def test_f14_t1_downloads_from_desktop_result_json(
 
 
 def test_f14_t1_chat_export_produces_valid_streaming_json_and_roundtrips_into_dl(
-    tdl_bin: Path,
     runner: TdlRunner,
     sandbox: Sandbox,
 ) -> None:
     with MultiDcMockCluster() as cluster:
-        env = seed_authenticated_env(cluster, sandbox, tdl_bin)
+        env = bootstrap_authenticated_cluster(runner, cluster, pty=True)
         expected_hashes: set[str] = set()
         for idx in range(5):
             mid = 11 + idx
