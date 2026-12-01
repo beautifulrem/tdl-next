@@ -4,7 +4,7 @@ use tdl_core::text::display_width;
 use tdl_core::{Namespace, TransferId, TransferKind, TransferState};
 use tdl_engine::{DcPoolTelemetry, EngineEvent, TaskProgressSnapshot};
 
-use tdl_cli::progress::{
+use tdl_cli::{
     InlineArea, InlineProgressState, InlineRenderOptions, clamp_inline_area, format_buffer_lines,
     render_inline_to_buffer,
 };

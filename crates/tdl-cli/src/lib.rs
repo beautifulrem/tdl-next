@@ -3,17 +3,29 @@
 //! TDL Next modern CLI, inline progress UI (`F27`), and fullscreen TUI launcher (`F28`).
 
 pub mod cli;
-pub mod commands;
-pub mod config;
-pub mod connecting;
-pub mod exit_code;
-pub mod logging;
-pub mod output;
-pub mod progress;
-pub mod prompt;
-pub mod style;
-pub mod system_proxy;
+mod commands;
+mod config;
+mod connecting;
+mod exit_code;
+mod logging;
+mod output;
+mod progress;
+mod prompt;
+mod style;
+mod system_proxy;
 mod term;
+
+pub use commands::chat::parse_export_type;
+pub use commands::completion::generate_completion_bytes;
+pub use config::build_app_config_with;
+#[cfg(feature = "tui")]
+pub use exit_code::tui_exit_to_cli;
+pub use exit_code::{CliError, CliExit};
+pub use output::OutputConfig;
+pub use progress::{
+    InlineArea, InlineBuffer, InlineProgressState, InlineRenderOptions, clamp_inline_area,
+    format_buffer_lines, render_inline_to_buffer,
+};
 
 use std::ffi::OsString;
 use std::io::{self, ErrorKind, Write};
@@ -24,8 +36,6 @@ use clap::error::ErrorKind as ClapErrorKind;
 use clap::{ColorChoice, CommandFactory, Parser};
 
 use crate::cli::Cli;
-use crate::exit_code::{CliError, CliExit};
-use crate::output::OutputConfig;
 
 /// Returns `true` if `"--no-color"` appears in `args` before `"--"`.
 pub fn has_cli_no_color_flag(args: &[OsString]) -> bool {

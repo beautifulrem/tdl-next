@@ -69,8 +69,9 @@ where
     Ok(globals.proxy.is_none() && !opted_out && !harness)
 }
 
-/// Pure testable variant of [`build_app_config`] using a custom env lookup closure for the
-/// variables that have no flag; flag-backed variables arrive through `globals`.
+/// Builds the [`AppConfig`] for a command from `globals` and `get_env`, the lookup for the
+/// variables that have no flag (flag-backed variables arrive through `globals`). Unlike the
+/// command path, it never probes for a system proxy.
 pub fn build_app_config_with<F>(globals: &GlobalArgs, get_env: F) -> Result<AppConfig, CliError>
 where
     F: Fn(&str) -> Option<String>,

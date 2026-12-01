@@ -49,11 +49,6 @@ pub struct Paint {
 }
 
 impl Paint {
-    pub const PLAIN: Self = Self {
-        color: false,
-        truecolor: false,
-    };
-
     pub fn new(color: bool) -> Self {
         let color = color && vt_supported();
         Self {
@@ -218,14 +213,14 @@ mod tests {
 
     #[test]
     fn plain_paint_returns_text_unchanged() {
-        let p = Paint::PLAIN;
+        let p = Paint::new(false);
         assert_eq!(p.ink("error:", Ink::Err), "error:");
         assert_eq!(p.word("TDL-NEXT"), "TDL-NEXT");
     }
 
     #[test]
     fn receipts_read_plainly_without_color() {
-        let p = Paint::PLAIN;
+        let p = Paint::new(false);
         let line = p.receipt(
             Outcome::Ok,
             &format!("Downloaded {}", count(1, "file")),

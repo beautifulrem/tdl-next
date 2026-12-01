@@ -15,14 +15,12 @@ use tdl_cli::cli::{
     ChatCommands, ChatExportArgs, ChatExportTypeArg, Cli, Commands, CompletionShell, GlobalArgs,
     LoginTypeArg,
 };
-use tdl_cli::commands::chat::parse_export_type;
-use tdl_cli::commands::completion::generate_completion_bytes;
-use tdl_cli::config::build_app_config_with;
 #[cfg(feature = "tui")]
-use tdl_cli::exit_code::tui_exit_to_cli;
-use tdl_cli::exit_code::{CliError, CliExit};
-use tdl_cli::output::OutputConfig;
-use tdl_cli::{has_cli_no_color_flag, parse_cli_from};
+use tdl_cli::tui_exit_to_cli;
+use tdl_cli::{
+    CliError, CliExit, OutputConfig, build_app_config_with, generate_completion_bytes,
+    has_cli_no_color_flag, parse_cli_from, parse_export_type,
+};
 
 #[test]
 fn negative_numeric_values_parse_through_to_validators() {
