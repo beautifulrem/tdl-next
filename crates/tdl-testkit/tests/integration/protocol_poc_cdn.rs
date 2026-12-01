@@ -2,7 +2,7 @@ use tdl_protocol::{
     BackendConfig, CdnRedirectInfo, LinkTarget, MediaPool, MtprotoBackend, PeerIdKind, PeerRefData,
     ProtocolError, ProxyConfig,
 };
-use tdl_testkit::{MockSocks5Proxy, MockTelegramCluster};
+use tdl_testkit::{MockChannelSpec, MockSocks5Proxy, MockTelegramCluster};
 
 #[tokio::test]
 async fn poc_11_cdn_aes_ctr_file_hash_tamper_and_master_fallback() {
@@ -266,9 +266,9 @@ async fn poc_14_resolve_peer_channel_cache_and_upload_part_validation() {
         .await
         .expect("resolve cached channel");
     assert_eq!(resolved, cached_peer);
-    let dc1_log = cluster.dc1_primary.metrics().await.request_log;
+    let audit = cluster.audit_log().await;
     assert!(
-        !dc1_log.iter().any(|r| r.constructor_id == 0x0a7f_c620),
+        !audit.iter().any(|e| e.rpc_name == "channels.getChannels"),
         "cached channel peer should not call channels.getChannels"
     );
 
@@ -300,6 +300,71 @@ async fn poc_14_resolve_peer_channel_cache_and_upload_part_validation() {
         .await
         .expect_err("part_index >= total_parts must fail");
     assert!(matches!(err_big_oob, ProtocolError::InvalidChunkSpec(_)));
+
+    backend.shutdown().await;
+}
+
+#[tokio::test]
+async fn resolve_peer_channel_id_fetches_and_caches_an_uncached_channel() {
+    let cluster = MockTelegramCluster::start().await;
+    cluster
+        .seed_channel(MockChannelSpec {
+            id: 777_001,
+            access_hash: 7_770,
+            title: "Probe".into(),
+            username: None,
+            broadcast: true,
+            megagroup: false,
+            forum: false,
+            noforwards: false,
+            photo_id: None,
+        })
+        .await;
+    let backend = tdl_protocol::GrammersBackend::connect(
+        cluster.build_client_session(),
+        BackendConfig::default(),
+    )
+    .await
+    .expect("connect");
+    let get_channels_calls = || async {
+        let audit = cluster.audit_log().await;
+        audit
+            .iter()
+            .filter(|e| e.rpc_name == "channels.getChannels")
+            .count()
+    };
+
+    let expected = PeerRefData {
+        id: 777_001,
+        kind: PeerIdKind::Channel,
+        access_hash: Some(7_770),
+    };
+    let resolved = backend
+        .resolve_peer(&LinkTarget::ChannelId(777_001))
+        .await
+        .expect("resolve channel");
+    assert_eq!(resolved, expected);
+    assert_eq!(get_channels_calls().await, 1);
+
+    let again = backend
+        .resolve_peer(&LinkTarget::ChannelId(777_001))
+        .await
+        .expect("resolve cached channel");
+    assert_eq!(again, expected);
+    assert_eq!(
+        get_channels_calls().await,
+        1,
+        "the first lookup seeds the cache"
+    );
+
+    let err = backend
+        .resolve_peer(&LinkTarget::ChannelId(777_002))
+        .await
+        .expect_err("unknown channel");
+    assert!(
+        matches!(&err, ProtocolError::NotFound(msg) if msg == "channel 777002 not found"),
+        "{err:?}"
+    );
 
     backend.shutdown().await;
 }
