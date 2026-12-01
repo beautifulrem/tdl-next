@@ -6,7 +6,7 @@ use std::time::Duration;
 use ratatui::buffer::Buffer;
 use ratatui::layout::Rect;
 use ratatui::style::{Color, Modifier, Style};
-use tdl_core::brand::{self, Banner, Ink};
+use tdl_core::brand::{Banner, Ink};
 
 use crate::theme::TuiTheme;
 
@@ -181,7 +181,6 @@ pub fn rim_light(buf: &mut Buffer, theme: &TuiTheme) {
         return;
     }
     let glow = border_glow(buf);
-    let back = theme.backdrop();
     let area = buf.area;
     let span = f32::from(area.width.max(2) - 1);
     for y in area.top()..area.bottom() {
@@ -193,14 +192,11 @@ pub fn rim_light(buf: &mut Buffer, theme: &TuiTheme) {
             }
             let t = f32::from(x - area.x) / span;
             let style = match glow[i] {
-                Some(k) => {
-                    let (r, g, b) = brand::gradient(t);
-                    let mix =
-                        |a: u8, b: u8| (f32::from(a) + (f32::from(b) - f32::from(a)) * k) as u8;
-                    cell.style()
-                        .fg(Color::Rgb(mix(back.0, r), mix(back.1, g), mix(back.2, b)))
-                        .remove_modifier(Modifier::DIM)
-                }
+                // `k` stays below 1, so the glow fades from the backdrop into the ink.
+                Some(k) => cell
+                    .style()
+                    .patch(theme.glow(t, k))
+                    .remove_modifier(Modifier::DIM),
                 None => cell.style().patch(theme.ink(t)),
             };
             cell.set_style(style);
@@ -381,9 +377,7 @@ fn fireworks(buf: &mut Buffer, theme: &TuiTheme, area: Rect, t: f32) {
         }
         let (x, y) = (x as u16, y as u16);
         if area.contains((x, y).into()) && open(&ui, x, y) {
-            buf[(x, y)]
-                .set_char(ch)
-                .set_style(Style::reset().patch(style));
+            put(buf, x, y, ch, style);
         }
     };
     for (k, &(at, fx, fy, hue)) in BURSTS.iter().enumerate() {
@@ -445,9 +439,7 @@ fn plasma(buf: &mut Buffer, theme: &TuiTheme, area: Rect, keep: (u16, u16), t: f
                 _ => continue,
             };
             if open(buf, x, y) {
-                buf[(x, y)]
-                    .set_char(ch)
-                    .set_style(Style::reset().patch(theme.ink(v).add_modifier(Modifier::DIM)));
+                put(buf, x, y, ch, theme.ink(v).add_modifier(Modifier::DIM));
             }
         }
     }
@@ -549,10 +541,10 @@ fn splash(buf: &mut Buffer, theme: &TuiTheme, t: f32, label: &str, version: &str
                     if shadow {
                         continue;
                     }
-                    let pick =
-                        (noise(cell.x, cell.y, frame) * SCRAMBLE_GLYPHS.len() as f32) as usize;
-                    let glyph = SCRAMBLE_GLYPHS[pick.min(SCRAMBLE_GLYPHS.len() - 1)];
-                    (glyph, hue.add_modifier(Modifier::DIM))
+                    (
+                        scramble(cell.x, cell.y, frame),
+                        hue.add_modifier(Modifier::DIM),
+                    )
                 } else if shadow {
                     (cell.ch, hue.add_modifier(Modifier::DIM))
                 } else {
