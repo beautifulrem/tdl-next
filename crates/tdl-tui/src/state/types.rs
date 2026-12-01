@@ -342,6 +342,35 @@ pub enum WorkerUpdate {
     },
 }
 
+impl WorkerUpdate {
+    /// The account the worker produced this update for, when it is tied to one. Only the
+    /// worker on the active account tags updates with it, so a mismatch means the UI has
+    /// switched away since; a match confirms a pending switch.
+    pub(crate) fn namespace(&self) -> Option<&Namespace> {
+        match self {
+            Self::TasksLoaded { namespace, .. }
+            | Self::HistoryLoaded { namespace, .. }
+            | Self::DialogsLoaded { namespace, .. }
+            | Self::ChatMediaLoaded { namespace, .. }
+            | Self::NetworkMetricsLoaded { namespace, .. }
+            | Self::NetworkDiagnosticsLoaded { namespace, .. }
+            | Self::AuthFailed { namespace, .. }
+            | Self::AuthCodeSent { namespace, .. }
+            | Self::AuthPasswordRequired { namespace, .. }
+            | Self::AuthQrStep { namespace, .. } => Some(namespace),
+            Self::NamespaceSwitchFailed { requested, .. } => Some(requested),
+            Self::EngineEvent(_)
+            | Self::EngineSnapshot(_)
+            | Self::AccountsLoaded { .. }
+            | Self::AuthCompleted(_)
+            | Self::TdataInspected(_)
+            | Self::TdataImported(_)
+            | Self::LoggedOut(_)
+            | Self::StatusBanner { .. } => None,
+        }
+    }
+}
+
 /// Derives a safe display name for a [`TransferTask`].
 pub fn task_name(task: &TransferTask) -> String {
     if let Some(ref media) = task.media
