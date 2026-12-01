@@ -846,6 +846,12 @@ async fn canceling_a_clone_forward_mid_upload_leaves_no_resumable_upload() {
         .collect::<Vec<_>>();
     assert_eq!(uploads.len(), 1);
     assert_eq!(uploads[0].state, TransferState::Canceled);
+    let resume_state = engine
+        .storage()
+        .get_app_metadata(&format!("upload_state:{}", uploads[0].id))
+        .await
+        .expect("get_app_metadata");
+    assert_eq!(resume_state, None);
     let staging_dir = tmp.path().join("state").join("staging");
     if staging_dir.exists() {
         assert_eq!(std::fs::read_dir(&staging_dir).expect("read").count(), 0);

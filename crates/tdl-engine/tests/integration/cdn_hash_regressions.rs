@@ -411,9 +411,8 @@ async fn grouped_video_album_upload_preserves_sound_and_records_history() {
             .await
             .expect("get_app_metadata");
         assert_eq!(
-            kv.as_deref(),
-            Some("null"),
-            "completed upload must clear upload_state metadata"
+            kv, None,
+            "completed upload must drop its upload_state metadata"
         );
     }
 

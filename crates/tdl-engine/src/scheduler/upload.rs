@@ -23,6 +23,11 @@ use crate::error::EngineError;
 use crate::events::{EngineEvent, TaskProgressSnapshot};
 use crate::transfer_lock::{acquire_shared_transfer_lock, transfer_lock_path};
 
+/// The `app_metadata` key of an upload's [`UploadResumeState`].
+pub(super) fn upload_state_key(id: TransferId) -> String {
+    format!("upload_state:{id}")
+}
+
 #[derive(Debug, serde::Serialize, serde::Deserialize)]
 struct UploadResumeState {
     file_id: i64,
@@ -95,7 +100,7 @@ impl TransferKernel {
         let is_big = should_use_big_file(total_size);
 
         let initial_id = req.task_id.unwrap_or_default();
-        let meta_key = format!("upload_state:{initial_id}");
+        let meta_key = upload_state_key(initial_id);
 
         let (mut task, file_id, effective_part_size) = if let Some(existing_id) = req.task_id
             && !req.restart
@@ -303,10 +308,6 @@ impl TransferKernel {
         };
 
         let completed_at = now_unix_ms();
-        let _ = self
-            .storage
-            .save_app_metadata(&meta_key, "null", completed_at)
-            .await;
         self.storage.flush().await?;
         let elapsed_secs = upload_shared.started_at.elapsed().as_secs_f64();
         let (bps, _) = rate_and_eta(

@@ -292,6 +292,12 @@ async fn cancel_task_on_active_upload_transitions_to_canceled() {
         .expect("get_task")
         .expect("task exists");
     assert_eq!(task.state, TransferState::Canceled);
+    let resume_state = engine
+        .storage()
+        .get_app_metadata(&format!("upload_state:{up_id}"))
+        .await
+        .expect("get_app_metadata");
+    assert_eq!(resume_state, None, "a canceled upload cannot resume");
 
     engine.shutdown().await.expect("shutdown");
     backend.shutdown().await;

@@ -280,7 +280,7 @@ impl TransferKernel {
     /// Stores `task_id` moving from `from` to `to`, walking through `via` in the same
     /// transaction, and announces the change with `reason`. A task that ends up paused, canceled
     /// or failed also keeps `reason` as its last error; `rate_limit_until_ms` only applies to
-    /// `WaitingRateLimit`.
+    /// `WaitingRateLimit`. An upload that ends for good drops its resume state.
     pub(crate) async fn persist_transition(
         &self,
         task_id: TransferId,
@@ -301,6 +301,12 @@ impl TransferKernel {
             .storage
             .update_task_state_via(task_id, via, to, last_error, rate_limit_until_ms, now_ms)
             .await?;
+        if task.kind == TransferKind::Upload && task.state.is_terminal() {
+            let _ = self
+                .storage
+                .delete_app_metadata(&upload::upload_state_key(task_id))
+                .await;
+        }
         self.pool.bus().emit(EngineEvent::TaskStateChanged {
             task_id,
             from: Some(from),
