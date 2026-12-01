@@ -435,6 +435,18 @@ async fn native_backup_recover_multi_dc_custom_profile_encrypted_and_rollback() 
     assert_eq!(creds.dc_auth_keys[&1], synthetic_auth_key(0x11));
     assert_eq!(creds.dc_auth_keys[&2], synthetic_auth_key(0x22));
     assert_eq!(creds.dc_auth_keys[&4], synthetic_auth_key(0x44));
+    let dc2_key_hex: String = synthetic_auth_key(0x22)
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect();
+    assert_eq!(
+        rehydrated
+            .dc_options
+            .iter()
+            .find(|o| o.id == 2)
+            .and_then(|o| o.auth_key_hex.as_deref()),
+        Some(dc2_key_hex.as_str())
+    );
     assert_eq!(rehydrated.updates_state.pts, 55);
     assert_eq!(rehydrated.updates_state.channels.len(), 1);
     assert_eq!(rehydrated.media_only_endpoints.len(), 3);
@@ -458,12 +470,18 @@ async fn native_backup_recover_multi_dc_custom_profile_encrypted_and_rollback() 
     assert!(restored_work_rec.is_bot);
     assert_eq!(restored_work_rec.username.as_deref(), Some("work_bot"));
     let work_creds = dst_secrets.load_account(&work_ns).expect("work creds");
+    assert_eq!(work_creds.app_kind, "custom");
     assert_eq!(work_creds.app_id, 99_999);
     assert_eq!(work_creds.app_hash.as_str(), "work_custom_hash");
     assert_eq!(
         work_creds.proxy_password.as_ref().map(|p| p.as_str()),
         Some("proxy_pw_secret")
     );
+    // The import keeps the custom app hash and the proxy password out of SQLite.
+    let dst_db = sqlite_file_bytes(dst_storage.db_path());
+    let dst_db = String::from_utf8_lossy(&dst_db);
+    assert!(!dst_db.contains("work_custom_hash"));
+    assert!(!dst_db.contains("proxy_pw_secret"));
 
     // 5. Invalid bundle must fail in-memory staging before mutating SQLite or SecretStore!
     let mut bad_bundle = NamespaceBackupBundle {

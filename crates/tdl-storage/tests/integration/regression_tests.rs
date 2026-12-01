@@ -1,5 +1,4 @@
 use std::collections::BTreeMap;
-use std::fs;
 use std::net::{Ipv4Addr, Ipv6Addr, SocketAddrV4, SocketAddrV6};
 use std::sync::{Arc, Barrier};
 
@@ -9,8 +8,8 @@ use tdl_protocol::{
 };
 use tdl_storage::{
     AccountCredentials, BACKUP_BUNDLE_VERSION, BackupManager, BackupOptions, CachedPeerRecord,
-    MAX_BACKUP_UNCOMPRESSED_BYTES, NamespaceBackupBundle, NamespaceBackupEntry, SecretBackendMode,
-    SecretStore, StorageError, StorageHandle,
+    NamespaceBackupBundle, NamespaceBackupEntry, SecretBackendMode, SecretStore, StorageError,
+    StorageHandle,
 };
 use tempfile::tempdir;
 use zeroize::Zeroizing;
@@ -82,7 +81,7 @@ fn concurrent_secret_store_eight_threads_barrier_never_corrupts_vault() {
 }
 
 #[tokio::test]
-async fn import_bundle_and_save_session_split_rollback_atomically_and_roundtrip_custom_profile() {
+async fn import_bundle_and_save_session_split_roll_back_secrets_on_a_closed_writer() {
     let tmp = tempdir().expect("tempdir");
     let dir1 = tmp.path().join("store1");
     let dir2 = tmp.path().join("store2");
@@ -121,56 +120,17 @@ async fn import_bundle_and_save_session_split_rollback_atomically_and_roundtrip_
         .await
         .expect("save initial custom session");
 
-    // Verify Custom profile export_bundle -> write_backup -> read_backup -> import_bundle round-trip.
+    // Seed store 2 with the custom profile through a bundle import (the backup round trip
+    // itself is pinned by secrets_backup_tests::native_backup_recover_multi_dc_custom_profile_encrypted_and_rollback).
     let exported = BackupManager::export_bundle(&storage1, &secrets1)
         .await
         .expect("export custom profile");
-    assert_eq!(exported.version, BACKUP_BUNDLE_VERSION);
-    assert_eq!(exported.namespaces["existing_ns"].app_kind, "custom");
-
-    let enc_bak = tmp.path().join("custom.backup.tdln.enc");
-    BackupManager::write_backup(
-        &exported,
-        &enc_bak,
-        &BackupOptions {
-            passphrase: Some(Zeroizing::new("custom-backup-pass".to_string())),
-            compression_level: 3,
-        },
-    )
-    .expect("write encrypted backup");
-    let read_back = BackupManager::read_backup(
-        &enc_bak,
-        Some("custom-backup-pass"),
-        MAX_BACKUP_UNCOMPRESSED_BYTES,
-    )
-    .expect("read encrypted backup");
-
     let storage2 = StorageHandle::open_in_dir(&dir2).await.expect("open2");
     let secrets2 = SecretStore::open(&dir2, SecretBackendMode::EncryptedFileOnly).expect("sec2");
-    BackupManager::import_bundle(&storage2, &secrets2, &read_back, 2000)
+    BackupManager::import_bundle(&storage2, &secrets2, &exported, 2000)
         .await
-        .expect("import Custom profile round-trip must succeed");
-
-    let (rehydrated2, creds2) = storage2
-        .load_session_rehydrated(&secrets2, &ns_existing)
-        .await
-        .expect("load2")
-        .expect("rehydrated2 exists");
-    assert_eq!(creds2.app_kind, "custom");
-    assert_eq!(creds2.app_id, 99_999);
-    assert_eq!(creds2.app_hash.as_str(), "my_custom_hash_secret");
-    assert_eq!(
-        rehydrated2.dc_options[0].auth_key_hex.as_deref(),
-        Some(old_key_hex.as_str())
-    );
-
-    // Ensure custom app_hash was NEVER leaked into plaintext SQLite (shutdown checkpoints the WAL
-    // into the main file).
-    let db_path2 = storage2.db_path().to_path_buf();
+        .expect("import custom profile");
     storage2.shutdown().await.expect("shutdown2");
-    let db_bytes = fs::read(&db_path2).expect("read sqlite");
-    let db_lossy = String::from_utf8_lossy(&db_bytes);
-    assert!(!db_lossy.contains("my_custom_hash_secret"));
 
     // Mid-import failure rollback test: with storage2 shut down while secrets2 is live, attempt
     // import_bundle updating existing_ns AND adding brand_new_ns, plus save_session_split on split_fail_ns.
