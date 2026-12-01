@@ -200,13 +200,28 @@ impl MediaLanePool {
         })
     }
 
-    /// Exports authorization from home DC and imports it onto `target_handle` for `dc_id`.
-    /// Caller must hold `auth_locks.lock(dc_id)`.
-    async fn export_and_import_auth(
+    /// Returns lane 0 for `dc_id`, spawning it when the DC has no lanes yet.
+    async fn first_lane(
         &self,
         dc_id: i32,
-        target_handle: &SenderPoolHandle,
-    ) -> Result<(), ProtocolError> {
+        pinned_addr: SocketAddr,
+        is_media_only: bool,
+    ) -> Arc<MediaLane> {
+        let mut map = self.lanes.write().await;
+        let vec = map.entry(dc_id).or_default();
+        if let Some(lane) = vec.first() {
+            return Arc::clone(lane);
+        }
+        let lane = self.spawn_lane(dc_id, 0, pinned_addr, is_media_only).await;
+        vec.push(Arc::clone(&lane));
+        lane
+    }
+
+    /// `auth.exportAuthorization` for `dc_id`, sent on the home DC connection.
+    async fn export_authorization(
+        &self,
+        dc_id: i32,
+    ) -> Result<tl::types::auth::ExportedAuthorization, ProtocolError> {
         let home_dc = self.session.home_dc_id();
         let main_handle = self.main_handle.read().await.clone();
         let tl::enums::auth::ExportedAuthorization::Authorization(exported) =
@@ -218,34 +233,56 @@ impl MediaLanePool {
             )
             .await
             .map_err(|e| tag_flood_dc(e, home_dc))?;
+        Ok(exported)
+    }
 
+    /// `auth.importAuthorization` of `exported` on a lane `handle` for `dc_id`.
+    async fn import_authorization(
+        handle: &SenderPoolHandle,
+        dc_id: i32,
+        exported: tl::types::auth::ExportedAuthorization,
+        timeout: Option<Duration>,
+    ) -> Result<(), ProtocolError> {
         let _auth: tl::enums::auth::Authorization = invoke_dc_with_timeout(
-            target_handle,
+            handle,
             dc_id,
             &tl::functions::auth::ImportAuthorization {
                 id: exported.id,
                 bytes: exported.bytes,
             },
-            self.config.reconnect_timeout,
+            timeout,
         )
         .await
         .map_err(|e| tag_flood_dc(e, dc_id))?;
+        Ok(())
+    }
 
+    /// Exports authorization from home DC and imports it onto `target_handle` for `dc_id`.
+    /// Caller must hold `auth_locks.lock(dc_id)`.
+    async fn export_and_import_auth(
+        &self,
+        dc_id: i32,
+        target_handle: &SenderPoolHandle,
+    ) -> Result<(), ProtocolError> {
+        let exported = self.export_authorization(dc_id).await?;
+        Self::import_authorization(
+            target_handle,
+            dc_id,
+            exported,
+            self.config.reconnect_timeout,
+        )
+        .await?;
         self.auth_exported.write().await.insert(dc_id);
         Ok(())
     }
 
     /// Ensures foreign DC authorization (`exportAuthorization` -> `importAuthorization`)
-    /// is serialized per `dc_id` without blocking other DCs.
+    /// is serialized per `dc_id` without blocking other DCs. `dc_id` is not the home DC.
     async fn ensure_dc_authorized(
         &self,
         dc_id: i32,
         first_lane: &MediaLane,
     ) -> Result<(), ProtocolError> {
-        let home_dc = self.session.home_dc_id();
-        if dc_id == home_dc {
-            return Ok(());
-        }
         if self.auth_exported.read().await.contains(&dc_id) {
             return Ok(());
         }
@@ -317,46 +354,18 @@ impl MediaLanePool {
                 }
                 .await;
 
-                let media_setup_res: Result<(), ProtocolError> = match dh_res {
+                let media_setup_res = match dh_res {
                     Err(e) => Err(e),
                     Ok(()) => {
-                        let home_dc = self.session.home_dc_id();
-                        let main_handle = self.main_handle.read().await.clone();
-                        let tl::enums::auth::ExportedAuthorization::Authorization(exported) =
-                            invoke_dc_with_timeout(
-                                &main_handle,
-                                home_dc,
-                                &tl::functions::auth::ExportAuthorization { dc_id },
-                                self.config.reconnect_timeout,
-                            )
-                            .await
-                            .map_err(|e| tag_flood_dc(e, home_dc))?;
-
-                        async {
-                            let first_lane = {
-                                let mut map = self.lanes.write().await;
-                                let vec = map.entry(dc_id).or_default();
-                                if vec.is_empty() {
-                                    let lane = self.spawn_lane(dc_id, 0, pinned_addr, true).await;
-                                    vec.push(Arc::clone(&lane));
-                                    lane
-                                } else {
-                                    Arc::clone(&vec[0])
-                                }
-                            };
-                            let _auth: tl::enums::auth::Authorization = invoke_dc_with_timeout(
-                                &first_lane.handle,
-                                dc_id,
-                                &tl::functions::auth::ImportAuthorization {
-                                    id: exported.id,
-                                    bytes: exported.bytes,
-                                },
-                                probe_timeout,
-                            )
-                            .await
-                            .map_err(|e| tag_flood_dc(e, dc_id))?;
-                            Ok(())
-                        }
+                        // A failed export on the home DC is returned, not a reason to fall back.
+                        let exported = self.export_authorization(dc_id).await?;
+                        let first_lane = self.first_lane(dc_id, pinned_addr, true).await;
+                        Self::import_authorization(
+                            &first_lane.handle,
+                            dc_id,
+                            exported,
+                            probe_timeout,
+                        )
                         .await
                     }
                 };
@@ -384,24 +393,13 @@ impl MediaLanePool {
             }
         }
 
-        // Ensure first lane + foreign DC auth if needed (serialized per-DC).
-        let need_auth = !self.uses_live_media_keyspace(pinned_addr, is_media_only)
-            && dc_id != self.session.home_dc_id()
-            && !self.auth_exported.read().await.contains(&dc_id);
-
-        if need_auth {
+        // Primary-keyspace lanes on a foreign DC need the home authorization imported once:
+        // open the first lane and import onto it (serialized per-DC).
+        let foreign_auth = !self.uses_live_media_keyspace(pinned_addr, is_media_only)
+            && dc_id != self.session.home_dc_id();
+        if foreign_auth && !self.auth_exported.read().await.contains(&dc_id) {
             let _auth_guard = self.auth_locks.lock(dc_id).await;
-            let first_lane = {
-                let mut map = self.lanes.write().await;
-                let vec = map.entry(dc_id).or_default();
-                if vec.is_empty() {
-                    let lane = self.spawn_lane(dc_id, 0, pinned_addr, is_media_only).await;
-                    vec.push(Arc::clone(&lane));
-                    lane
-                } else {
-                    Arc::clone(&vec[0])
-                }
-            };
+            let first_lane = self.first_lane(dc_id, pinned_addr, is_media_only).await;
             if !self.auth_exported.read().await.contains(&dc_id) {
                 self.export_and_import_auth(dc_id, &first_lane.handle)
                     .await?;
@@ -412,29 +410,25 @@ impl MediaLanePool {
             let mut map = self.lanes.write().await;
             let vec = map.entry(dc_id).or_default();
 
-            let idle_or_min = vec
+            // Reuse the least-loaded lane when it is idle or the DC is at its lane cap;
+            // otherwise open the next lane.
+            let least_loaded = vec
                 .iter()
                 .min_by_key(|l| l.in_flight.load(Ordering::Acquire))
                 .cloned();
-
-            let should_expand = match &idle_or_min {
-                None => true,
-                Some(best) => best.in_flight.load(Ordering::Acquire) > 0 && vec.len() < max_lanes,
-            };
-
-            let chosen = if should_expand {
-                let idx = vec.len();
-                let lane = self
-                    .spawn_lane(dc_id, idx, pinned_addr, is_media_only)
-                    .await;
-                vec.push(Arc::clone(&lane));
-                lane
-            } else if let Some(lane) = idle_or_min {
-                lane
-            } else {
-                let lane = self.spawn_lane(dc_id, 0, pinned_addr, is_media_only).await;
-                vec.push(Arc::clone(&lane));
-                lane
+            let chosen = match least_loaded {
+                Some(best)
+                    if best.in_flight.load(Ordering::Acquire) == 0 || vec.len() >= max_lanes =>
+                {
+                    best
+                }
+                _ => {
+                    let lane = self
+                        .spawn_lane(dc_id, vec.len(), pinned_addr, is_media_only)
+                        .await;
+                    vec.push(Arc::clone(&lane));
+                    lane
+                }
             };
 
             // Reserve `in_flight` atomically before releasing `self.lanes.write()` so
@@ -449,12 +443,9 @@ impl MediaLanePool {
             (chosen, lease)
         };
 
-        // Ensure auth if home_dc was not skipped above.
-        // If authorization fails, dropping `lease` decrements `chosen.in_flight` via `Drop`.
-        if !self.uses_live_media_keyspace(pinned_addr, is_media_only)
-            && dc_id != self.session.home_dc_id()
-            && !self.auth_exported.read().await.contains(&dc_id)
-        {
+        // Re-check after choosing: if authorization fails, dropping `lease` decrements
+        // `chosen.in_flight` via `Drop`.
+        if foreign_auth {
             self.ensure_dc_authorized(dc_id, &chosen).await?;
         }
 
