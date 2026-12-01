@@ -24,6 +24,14 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 - The connection status line is erased before a command prints, so a result can no longer land on a "Retrying…" line.
 - Input the server rejects exits with code 2 and a CDN hash mismatch with code 6, as `docs/cli.md` documents (both exited with 4).
 - TUI: progress percentages round down like the CLI, so an unfinished transfer never reads 100%.
+- TUI: after a failed logout or account switch, later downloads and resumes no longer pause the moment they start.
+- A chunk that ends early or arrives empty is reported as a data integrity error (exit code 6) instead of a disk I/O error (exit code 5).
+- A data center that keeps answering `FILE_MIGRATE` fails the download after a few redirects instead of retrying until it is canceled.
+- An upload whose source file shrinks while it is being read fails instead of sending a short file.
+- Canceling a `dl` batch pauses every item that was running, so each one resumes later, instead of leaving some marked as running until the next start.
+- Moving a download to another data center or refreshing its file reference no longer rewrites the task's state, so it cannot undo a rate-limit wait recorded at the same moment.
+- Canceling a `fwd` that re-uploads media no longer leaves a paused upload behind that can never resume, and finished uploads no longer leave their resume metadata in the database.
+- Long sessions no longer keep a progress snapshot for every task ever paused; the engine keeps the 256 most recent paused or finished ones.
 - Resumed uploads report their real transfer rate and ETA instead of counting already-uploaded bytes.
 - `fwd` caps the deleted-message notice at five ids like `dl` instead of listing every id.
 - Recovering a backup keeps the imported credentials when the final flush fails after the database import has committed, instead of restoring the old secrets.
