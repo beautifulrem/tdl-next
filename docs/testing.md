@@ -55,7 +55,7 @@ export TDLN_BIN="$PWD/target/debug/tdln" TDLN_MOCK_DC_BIN="$PWD/target/debug/tdl
 
 Target a single crate with `cargo test -p <crate> --locked` (for example `cargo test -p tdl-engine --locked`).
 
-`tdl-cli`, `tdl-engine`, `tdl-serve`, `tdl-storage`, and `tdl-testkit` each aggregate their integration tests into a single `tests/integration/main.rs` binary (one `mod` file per suite) so test builds link the dependency tree once per crate instead of once per file. Harness-isolated or opt-in suites keep their own binaries: `tdl-tui/tests/pty_restore.rs` (`harness = false`), `tdl-protocol/tests/live_poc.rs` and `tarpit_timeout.rs`, and the `tdl-core`, `tdl-tui` test files.
+`tdl-cli`, `tdl-core`, `tdl-engine`, `tdl-serve`, `tdl-storage`, `tdl-testkit`, and `tdl-tui` each aggregate their integration tests into a single `tests/integration/main.rs` binary (one `mod` file per suite) so test builds link the dependency tree once per crate instead of once per file. Harness-isolated or opt-in suites keep their own binaries: `tdl-tui/tests/pty_restore.rs` (`harness = false`), and `tdl-protocol/tests/live_poc.rs` and `tarpit_timeout.rs`.
 
 ## Rust crate suites
 
