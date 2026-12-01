@@ -6,19 +6,26 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+## [0.1.6] - 2026-12-01
+
 ### Added
 
 - On a terminal, a newer stable release is mentioned after a command, at most once a day. A release-archive install is asked whether to update now; npm, pnpm, Bun, Yarn, Cargo, Homebrew, and source builds get the exact command for how they were installed; containers stay quiet. The check runs in a background process and never changes a command's output or exit code. JSON output, pipes, CI, and `TDLN_NO_UPDATE_CHECK` turn it off, and `tdln update --notify off|on` saves the switch.
 - TUI: a banner offers a newer stable release. `u` opens a dialog that installs it while transfers keep running (and says a restart is needed) or shows the update command for the install channel; `U` hides the banner.
 - `TDLN_INSTALL_CHANNEL` names how tdln was installed. The npm launcher and the container images set it.
+- Network commands (`login`, `dl`, `up`, `chat`, …) show a live "Connecting to Telegram…" line with the route and elapsed time when the first reply is slow, switch to "Retrying…" with the last error after a failed attempt, and suggest checking the proxy after 12 seconds.
+- The proxy the machine already uses is picked up automatically when `--proxy` / `TDLN_PROXY` are unset: `ALL_PROXY` / `HTTPS_PROXY` / `HTTP_PROXY`, then the Windows, macOS or GNOME system proxy, used only if its port is listening. `--proxy direct` (or `TDLN_NO_SYSTEM_PROXY=1`) connects directly; connection errors name the detected proxy.
+- `scripts/demo/` records the README demos against the mock Telegram cluster.
 
 ### Changed
 
 - `tdln update` points npm, pnpm, Bun, Yarn, Cargo, and Homebrew installs at their own update command instead of replacing a binary that tool manages; `--force` still replaces it.
-
 - `--storage type=sqlite,path=<PATH>` prints a warning that `path` is ignored: the database has always lived in the data directory (`TDLN_DATA_DIR`), and the docs no longer claim otherwise.
 - The desktop (`tdata`) login receipt shows `@username` like the other login methods.
 - The "Connecting to Telegram…" line names the endpoint of an explicit `--proxy` instead of just "via proxy".
+- New sign-ins use TDL Next's own Telegram API app, so Telegram's active-sessions list names TDL Next instead of the Go `tdl` app. Existing sessions keep the app they were created with.
+- TUI: `c`, `Q` and `i` start sign-in from any view, and signed-out accounts see `c sign in` in every footer.
+- TUI: the empty-view plasma keeps drifting instead of freezing after six seconds.
 
 ### Fixed
 
@@ -55,26 +62,10 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 - TUI: quitting while a Telegram request hangs lets the background worker save its state and close connections instead of cutting it off.
 - TUI: the background worker shuts down when the first frame fails to draw.
 - TUI: a task with no file name shows the same `task-xxxxxxxx` label in every view.
-
-## [0.1.6] - 2026-12-01
-
-### Added
-
-- Network commands (`login`, `dl`, `up`, `chat`, …) show a live "Connecting to Telegram…" line with the route and elapsed time when the first reply is slow, switch to "Retrying…" with the last error after a failed attempt, and suggest checking the proxy after 12 seconds.
-- The proxy the machine already uses is picked up automatically when `--proxy` / `TDLN_PROXY` are unset: `ALL_PROXY` / `HTTPS_PROXY` / `HTTP_PROXY`, then the Windows, macOS or GNOME system proxy, used only if its port is listening. `--proxy direct` (or `TDLN_NO_SYSTEM_PROXY=1`) connects directly; connection errors name the detected proxy.
-- `scripts/demo/` records the README demos against the mock Telegram cluster.
-
-### Changed
-
-- New sign-ins use TDL Next's own Telegram API app, so Telegram's active-sessions list names TDL Next instead of the Go `tdl` app. Existing sessions keep the app they were created with.
-- TUI: `c`, `Q` and `i` start sign-in from any view, and signed-out accounts see `c sign in` in every footer.
-- TUI: the empty-view plasma keeps drifting instead of freezing after six seconds.
-
-### Fixed
-
 - CLI: the `RSS:` diagnostics line sits under the progress rows instead of below a gap of blank lines, and no longer lingers after the transfer.
 - The self-update asset table, `install.sh` and `install.ps1` list only the five platforms the release workflow publishes; tests keep them in sync with `release.yml`.
 - Inline progress clamps each file at its own size when totaling, so an over-reported file can no longer hide an unfinished one.
+- CLI: paused transfers show in the warning color like the TUI instead of dimmed.
 
 ## [0.1.5] - 2026-12-01
 
