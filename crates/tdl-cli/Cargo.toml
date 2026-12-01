@@ -5,6 +5,7 @@ edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
+publish.workspace = true
 description = "TDL Next modern CLI, inline progress UI, and fullscreen TUI launcher"
 
 [lints]

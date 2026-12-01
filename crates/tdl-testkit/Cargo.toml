@@ -5,6 +5,7 @@ edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
+publish.workspace = true
 description = "Offline synthetic MTProto TCP server, fault-injection harness, proxy mocks, and Protocol PoC suite for TDL Next."
 
 [lints]

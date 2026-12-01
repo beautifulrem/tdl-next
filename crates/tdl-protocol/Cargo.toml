@@ -5,6 +5,7 @@ edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
+publish.workspace = true
 description = "Clean-room Telegram MTProto protocol abstraction, multi-connection DC lanes, CDN verification, and proxy transport for TDL Next."
 
 [lints]

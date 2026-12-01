@@ -16,7 +16,7 @@ How **tdl-next** (`tdln`) releases are versioned, built, attested, and published
 
 ## Cutting a release
 
-1. Bump `version` in root `Cargo.toml` (`[workspace.package]` and internal `tdl-*` entries under `[workspace.dependencies]`) and `benches/rust_baseline/Cargo.toml` if needed, then refresh lockfiles:
+1. Bump `version` under `[workspace.package]` in root `Cargo.toml` and under `[package]` in `benches/rust_baseline/Cargo.toml`, the `version` and `optionalDependencies` strings in `npm/tdl-next/package.json`, and the dry-run tag default in `.github/workflows/release.yml` (the `workflow_dispatch` input and the `INPUT_TAG` fallback), then refresh lockfiles:
 
    ```sh
    cargo update -w

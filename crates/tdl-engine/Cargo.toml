@@ -5,6 +5,7 @@ edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
+publish.workspace = true
 description = "Headless adaptive MTProto transfer kernel, DC lane coordinator, bounded disk I/O, and application services for TDL Next."
 
 [lints]

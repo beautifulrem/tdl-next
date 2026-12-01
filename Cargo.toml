@@ -18,6 +18,9 @@ edition = "2024"
 rust-version = "1.96"
 license = "AGPL-3.0-only"
 repository = "https://github.com/beautifulrem/tdl-next"
+# Shipped as the `tdln` binary (release archives, npm, GHCR, `cargo install --git`);
+# the library crates are internal and never published to crates.io.
+publish = false
 
 [workspace.lints.rust]
 unsafe_code = "forbid"
@@ -34,13 +37,13 @@ unimplemented = "deny"
 unwrap_used = "warn"
 
 [workspace.dependencies]
-tdl-core = { path = "crates/tdl-core", version = "0.1.6" }
-tdl-protocol = { path = "crates/tdl-protocol", version = "0.1.6" }
-tdl-storage = { path = "crates/tdl-storage", version = "0.1.6" }
-tdl-engine = { path = "crates/tdl-engine", version = "0.1.6" }
-tdl-serve = { path = "crates/tdl-serve", version = "0.1.6" }
-tdl-tui = { path = "crates/tdl-tui", version = "0.1.6" }
-tdl-testkit = { path = "crates/tdl-testkit", version = "0.1.6" }
+tdl-core = { path = "crates/tdl-core" }
+tdl-protocol = { path = "crates/tdl-protocol" }
+tdl-storage = { path = "crates/tdl-storage" }
+tdl-engine = { path = "crates/tdl-engine" }
+tdl-serve = { path = "crates/tdl-serve" }
+tdl-tui = { path = "crates/tdl-tui" }
+tdl-testkit = { path = "crates/tdl-testkit" }
 bytes = "1"
 
 # Storage, keychain & persistence

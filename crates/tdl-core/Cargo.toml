@@ -5,6 +5,7 @@ edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
+publish.workspace = true
 description = "Pure domain models, task state machine, filename template formatter, path safety, streaming export parser, config, and TDesktop tdata reader for TDL Next."
 
 [lints]
