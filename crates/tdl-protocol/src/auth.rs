@@ -375,7 +375,7 @@ fn extract_auth_outcome(auth: tl::types::auth::Authorization) -> AuthOutcome {
 }
 
 /// Formats a `tg://login?token=...` URL from raw token bytes.
-pub fn format_qr_login_url(token: &[u8]) -> String {
+fn format_qr_login_url(token: &[u8]) -> String {
     let b64 = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(token);
     format!("tg://login?token={b64}")
 }

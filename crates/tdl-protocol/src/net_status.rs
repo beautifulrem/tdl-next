@@ -16,7 +16,8 @@ use tokio::sync::watch;
 pub struct NetStatus {
     /// RPCs waiting for a reply right now.
     pub in_flight: u32,
-    /// When the oldest RPC still waiting was sent, if any is waiting.
+    /// Start of the current wait: when an RPC was sent with none in flight, moved to the
+    /// latest completion while others are still waiting. `None` when nothing is waiting.
     pub waiting_since: Option<Instant>,
     /// DC of the most recent RPC.
     pub dc_id: i32,
@@ -36,11 +37,6 @@ fn channel() -> &'static watch::Sender<NetStatus> {
 /// Subscribes to connection status changes.
 pub fn subscribe() -> watch::Receiver<NetStatus> {
     channel().subscribe()
-}
-
-/// The current connection status.
-pub fn current() -> NetStatus {
-    channel().borrow().clone()
 }
 
 /// Records one RPC from send to reply.

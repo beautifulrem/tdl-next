@@ -1,8 +1,9 @@
-//! Clean-room AGPL-3.0 MTProto protocol abstraction for TDL Next.
+//! Clean-room AGPL-3.0 MTProto protocol layer for TDL Next, built on `grammers` 0.12.
 //!
-//! All `grammers-*` types are strictly crate-private (`pub(crate)`); downstream crates
-//! (`tdl-engine`, `tdl-testkit`) interact exclusively via [`MtprotoBackend`], [`MediaPool`],
-//! [`TdlSession`], [`ProxyConfig`], and pure-domain types.
+//! No `grammers-*` type appears in the public API. Other crates program against
+//! [`MtprotoBackend`] and [`MediaPool`] (implemented by [`GrammersBackend`]), [`TdlSession`]
+//! and its [`SessionSnapshot`], [`ProxyConfig`], the pure-domain value types, and
+//! [`net_status`] for connection progress.
 
 mod auth;
 mod cdn;

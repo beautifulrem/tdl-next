@@ -11,7 +11,7 @@ const NTP_TO_UNIX_SECONDS: u64 = 2_208_988_800;
 
 /// Queries an NTP server over UDP (SNTP v4, RFC 4330) and returns the signed clock offset
 /// in milliseconds (`server_time - local_time`).
-pub async fn query_ntp_offset_ms(
+pub(crate) async fn query_ntp_offset_ms(
     server: &str,
     request_timeout: Duration,
 ) -> Result<i64, ProtocolError> {

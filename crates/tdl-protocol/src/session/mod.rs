@@ -320,7 +320,7 @@ impl TdlSession {
     }
 
     /// Returns the home datacenter ID.
-    pub fn home_dc_id(&self) -> i32 {
+    pub(crate) fn home_dc_id(&self) -> i32 {
         self.inner
             .read()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
@@ -329,7 +329,7 @@ impl TdlSession {
     }
 
     /// Updates the home datacenter ID.
-    pub fn set_home_dc_id(&self, dc_id: i32) {
+    pub(crate) fn set_home_dc_id(&self, dc_id: i32) {
         self.inner
             .write()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
@@ -462,19 +462,19 @@ impl TdlSession {
     }
 
     /// Looks up a cached peer (`Channel`, `Chat`, or `User`) by raw `id` in the session.
-    pub fn cached_peer_by_id(&self, id: i64) -> Option<PeerRefData> {
+    pub(crate) fn cached_peer_by_id(&self, id: i64) -> Option<PeerRefData> {
         self.cached_peer(PeerIdKind::Channel, id)
             .or_else(|| self.cached_peer(PeerIdKind::Chat, id))
             .or_else(|| self.cached_peer(PeerIdKind::User, id))
     }
 
     /// Looks up a cached channel peer with a known `access_hash` in the session.
-    pub fn cached_channel_peer(&self, channel_id: i64) -> Option<PeerRefData> {
+    pub(crate) fn cached_channel_peer(&self, channel_id: i64) -> Option<PeerRefData> {
         self.cached_peer(PeerIdKind::Channel, channel_id)
     }
 
     /// Returns a [`DcEndpointTable`] built from the session's known primary, `media_only`, and `cdn` endpoints.
-    pub fn dc_endpoint_table(&self) -> DcEndpointTable {
+    pub(crate) fn dc_endpoint_table(&self) -> DcEndpointTable {
         let guard = self
             .inner
             .read()
@@ -516,7 +516,7 @@ impl TdlSession {
     }
 
     /// Returns true if an endpoint address is known for `dc_id`.
-    pub fn has_dc_endpoint(&self, dc_id: i32) -> bool {
+    pub(crate) fn has_dc_endpoint(&self, dc_id: i32) -> bool {
         let guard = self
             .inner
             .read()

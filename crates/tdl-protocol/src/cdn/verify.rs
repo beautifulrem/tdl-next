@@ -51,7 +51,7 @@ pub(crate) fn decrypt_cdn_chunk_in_place(
 /// Verifies decrypted CDN plaintext against Telegram `FileHash` SHA-256 blocks.
 ///
 /// Returns `Err(ProtocolError::CdnHashMismatch)` on any mismatch or missing block coverage.
-pub fn verify_cdn_hashes(
+pub(crate) fn verify_cdn_hashes(
     offset: u64,
     plaintext: &[u8],
     hashes: &[FileHashEntry],

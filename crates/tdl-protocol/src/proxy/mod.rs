@@ -162,30 +162,6 @@ impl ProxyConfig {
     pub fn is_proxied(&self) -> bool {
         !matches!(self, Self::Direct)
     }
-
-    /// Attaches or clears `custom_ca_pem` on [`ProxyConfig::HttpConnect`] without altering `tls_verify`.
-    pub fn with_custom_ca_pem(self, pem: Option<Vec<u8>>) -> Self {
-        match self {
-            Self::HttpConnect {
-                host,
-                port,
-                username,
-                password,
-                tls,
-                tls_verify,
-                ..
-            } => Self::HttpConnect {
-                host,
-                port,
-                username,
-                password,
-                tls,
-                tls_verify,
-                custom_ca_pem: pem,
-            },
-            other => other,
-        }
-    }
 }
 
 /// Authenticated ephemeral loopback SOCKS5 bridge (`127.0.0.1:0`).
@@ -277,11 +253,6 @@ impl LoopbackSocksBridge {
             "socks5://{}:{}@{}",
             self.username, self.password, self.listen_addr
         )
-    }
-
-    /// Returns the bound local socket address.
-    pub fn listen_addr(&self) -> SocketAddr {
-        self.listen_addr
     }
 }
 
