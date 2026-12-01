@@ -12,6 +12,16 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 - `fwd` caps the deleted-message notice at five ids like `dl` instead of listing every id.
 - Recovering a backup keeps the imported credentials when the final flush fails after the database import has committed, instead of restoring the old secrets.
 - TUI: aborting a pending QR-login poll (for example by switching accounts) no longer blocks later QR polls.
+- `chat ls` and the TUI chat list page from the right position when a private chat and a channel (or two channels) have last messages with the same id.
+- Connecting to a data center for the first time from two places at once (a media lane and a login or config refresh) creates one authorization key instead of two, one of which replaced the key the other had started using.
+- A task whose recorded size is out of range no longer makes every later database write fail until `tdln` restarts.
+- Startup recovery writes each task's state change in one transaction, so an error or crash during recovery can no longer leave a task queued that nothing asked to run.
+- TUI: two quick account switches no longer leave the screen on one account and background commands on another.
+- TUI: list filters match the state words shown on screen (`/done` finds completed transfers).
+- TUI: a sign-in dialog closed with Esc stays closed when Telegram answers late.
+- TUI: quitting while a Telegram request hangs lets the background worker save its state and close connections instead of cutting it off.
+- TUI: the background worker shuts down when the first frame fails to draw.
+- TUI: a task with no file name shows the same `task-xxxxxxxx` label in every view.
 
 ## [0.1.6] - 2026-12-01
 
