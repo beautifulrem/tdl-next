@@ -5,12 +5,14 @@
 pub mod cli;
 pub mod commands;
 pub mod config;
+pub mod connecting;
 pub mod exit_code;
 pub mod logging;
 pub mod output;
 pub mod progress;
 pub mod prompt;
 pub mod style;
+pub mod system_proxy;
 mod term;
 
 use std::ffi::OsString;
@@ -88,6 +90,11 @@ where
             let code = err.exit_code(sig);
             if !err.is_silent() {
                 let mut stderr = io::stderr().lock();
+                let proxy_hint = proxy_hint.or_else(|| {
+                    let found = system_proxy::active()?;
+                    let endpoint = proxy_endpoint_hint(&found.url)?;
+                    Some(format!("{endpoint}, detected from {}", found.source))
+                });
                 let hint = match (err.is_connection_failure(), proxy_hint) {
                     (true, Some(endpoint)) => format!(" (via proxy {endpoint})"),
                     (true, None) => {

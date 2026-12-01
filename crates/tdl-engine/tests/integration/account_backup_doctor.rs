@@ -276,7 +276,7 @@ async fn doctor_diagnostics_redacts_secrets_and_ntp_sync_works() {
         assert!(!output.contains('\x1b'), "no ANSI escapes in doctor output");
         assert!(!output.contains("proxypass_TOP_SECRET"));
         assert!(!output.contains("proxyuser_secret"));
-        assert!(!output.contains("021d433426cbb920eeb95164498fe3d3"));
+        assert!(!output.contains("9ed80f256cff03113bf4055ef13fdd18"));
     }
     let parsed_json: serde_json::Value = serde_json::from_str(&json).expect("valid JSON");
     assert!(parsed_json.is_object());

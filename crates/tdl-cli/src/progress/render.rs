@@ -285,7 +285,7 @@ pub fn render_inline_to_buffer(
     let width = usize::from(area.width);
 
     let totals = Totals::of(state);
-    let footer = footer_lines(state, opts, height);
+    let mut footer = footer_lines(state, opts, height);
     rows[0] = header_row(state, &totals, width).fit(width);
 
     // Once everything settles the files are already logged above; keep just the summary.
@@ -294,6 +294,7 @@ pub fn render_inline_to_buffer(
     } else {
         height.saturating_sub(1 + footer.len())
     };
+    let mut used = 1;
     if remaining_rows > 0 && !state.tasks.is_empty() {
         let mut active: Vec<&TaskProgressSnapshot> = state
             .tasks
@@ -320,16 +321,22 @@ pub fn render_inline_to_buffer(
                 .unwrap_or_else(|| format!("task-{}", &snap.task_id.to_string()[..6]));
             rows[1 + idx] = task_row(&label, snap, width, state.frame);
         }
+        used = 1 + display_count;
 
         if overflow > 0 && remaining_rows > display_count {
             let hidden = active.len().saturating_sub(display_count);
             let mut more = Row::default();
             more.push(&format!("  … +{hidden} more"), Some(Ink::Dim));
             rows[1 + display_count] = more.fit(width);
+            used += 1;
         }
     }
 
-    let footer_start = height.saturating_sub(footer.len());
+    // Diagnostics sit right under the rows they describe and leave with the transfer.
+    if totals.finished {
+        footer.clear();
+    }
+    let footer_start = used.min(height.saturating_sub(footer.len()));
     for (idx, text) in footer.into_iter().enumerate() {
         let mut row = Row::default();
         row.push(&text, Some(Ink::Dim));

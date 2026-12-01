@@ -86,12 +86,17 @@ impl std::fmt::Debug for ProxyConfig {
 }
 
 impl ProxyConfig {
-    /// Parses `socks5://`, `socks5h://`, `http://`, or `https://` proxy URLs.
+    /// Parses `socks5://`, `socks5h://`, `http://`, or `https://` proxy URLs; an empty
+    /// string or `direct` / `none` / `off` means no proxy.
     ///
     /// TLS verification is strictly enabled by default for `https://`.
     pub fn from_url(raw: &str) -> Result<Self, ProtocolError> {
         let trimmed = raw.trim();
-        if trimmed.is_empty() {
+        if trimmed.is_empty()
+            || ["direct", "none", "off"]
+                .iter()
+                .any(|word| trimmed.eq_ignore_ascii_case(word))
+        {
             return Ok(Self::Direct);
         }
         let parsed = Url::parse(trimmed)

@@ -8,13 +8,30 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ### Fixed
 
-- `tdln update` and the install scripts report unsupported platforms up front instead of fetching release assets that are never published.
-- CLI: paused transfers are shown in the same warning color as in the TUI.
 - Resumed uploads report their real transfer rate and ETA instead of counting already-uploaded bytes.
 - `fwd` caps the deleted-message notice at five ids like `dl` instead of listing every id.
-- CLI: the aggregate progress line no longer counts bytes a transfer reports beyond its total size.
 - Recovering a backup keeps the imported credentials when the final flush fails after the database import has committed, instead of restoring the old secrets.
 - TUI: aborting a pending QR-login poll (for example by switching accounts) no longer blocks later QR polls.
+
+## [0.1.6] - 2026-12-01
+
+### Added
+
+- Network commands (`login`, `dl`, `up`, `chat`, …) show a live "Connecting to Telegram…" line with the route and elapsed time when the first reply is slow, switch to "Retrying…" with the last error after a failed attempt, and suggest checking the proxy after 12 seconds.
+- The proxy the machine already uses is picked up automatically when `--proxy` / `TDLN_PROXY` are unset: `ALL_PROXY` / `HTTPS_PROXY` / `HTTP_PROXY`, then the Windows, macOS or GNOME system proxy, used only if its port is listening. `--proxy direct` (or `TDLN_NO_SYSTEM_PROXY=1`) connects directly; connection errors name the detected proxy.
+- `scripts/demo/` records the README demos against the mock Telegram cluster.
+
+### Changed
+
+- New sign-ins use TDL Next's own Telegram API app, so Telegram's active-sessions list names TDL Next instead of the Go `tdl` app. Existing sessions keep the app they were created with.
+- TUI: `c`, `Q` and `i` start sign-in from any view, and signed-out accounts see `c sign in` in every footer.
+- TUI: the empty-view plasma keeps drifting instead of freezing after six seconds.
+
+### Fixed
+
+- CLI: the `RSS:` diagnostics line sits under the progress rows instead of below a gap of blank lines, and no longer lingers after the transfer.
+- The self-update asset table, `install.sh` and `install.ps1` list only the five platforms the release workflow publishes; tests keep them in sync with `release.yml`.
+- Inline progress clamps each file at its own size when totaling, so an over-reported file can no longer hide an unfinished one.
 
 ## [0.1.5] - 2026-12-01
 

@@ -13,6 +13,7 @@ mod fileref;
 mod grammers_backend;
 mod lanes;
 mod links;
+pub mod net_status;
 mod ntp;
 mod proxy;
 mod session;
