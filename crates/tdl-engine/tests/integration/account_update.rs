@@ -4,8 +4,8 @@ use std::sync::Arc;
 
 use tdl_core::{AppConfig, ProxyConfig};
 use tdl_engine::{
-    EngineConfig, EngineError, EngineHandle, UpdateOptions, UpdatePublicKey,
-    extract_binary_from_zip,
+    CancelToken, EngineConfig, EngineError, EngineHandle, InstallChannel, UpdateNotifier,
+    UpdateOptions, UpdatePublicKey, extract_binary_from_zip, fetch_latest_stable,
 };
 use tdl_protocol::{MediaPool, MtprotoBackend};
 use tdl_storage::{SecretBackendMode, SecretStore, StorageHandle, StorageOptions};
@@ -15,6 +15,68 @@ use zip::CompressionMethod;
 use zip::write::{SimpleFileOptions, ZipWriter};
 
 use crate::common::setup_engine_with_session;
+
+/// Release notices only ever read `/releases/latest`: a repo with nothing but pre-releases
+/// offers nothing (where `tdln update` would fall back to the list), and a failed check
+/// waits out its backoff instead of asking again on the next command.
+#[tokio::test]
+async fn release_notices_read_only_the_latest_stable_release() {
+    let srv = MockUpdateServer::start(false).await;
+    srv.set_tag("v0.2.0-rc.1").await;
+    srv.configure_faults(|f| f.prerelease_only = true).await;
+    let tmp = tempdir().expect("tempdir");
+    let app = AppConfig {
+        data_dir: tmp.path().to_path_buf(),
+        update_base_url: Some(srv.base_url().to_string()),
+        ..AppConfig::default()
+    };
+
+    let notifier = UpdateNotifier::new(app.clone(), "0.1.6", InstallChannel::Standalone);
+    assert!(notifier.check_due());
+    let state = notifier.refresh(&CancelToken::new()).await;
+    assert_eq!(state.latest, None);
+    assert!(state.checked_at > 0 && state.failed_at == 0);
+    assert!(notifier.pending().is_none());
+    assert!(!notifier.check_due(), "a day passes before the next check");
+    assert_eq!(
+        srv.requested_paths().await,
+        ["/repos/beautifulrem/tdl-next/releases/latest"]
+    );
+
+    srv.configure_faults(|f| f.prerelease_only = false).await;
+    srv.set_tag("v0.2.0").await;
+    let found = fetch_latest_stable(&app, &CancelToken::new())
+        .await
+        .expect("stable release");
+    assert_eq!(found.as_deref(), Some("0.2.0"));
+
+    // Unreachable: the failure is recorded and the cached answer stays.
+    let down = UpdateNotifier::new(
+        AppConfig {
+            update_base_url: Some("http://127.0.0.1:9".to_string()),
+            ..app.clone()
+        },
+        "0.1.6",
+        InstallChannel::Standalone,
+    );
+    let state = down.refresh(&CancelToken::new()).await;
+    assert!(state.failed_at > 0);
+    assert!(
+        !down.check_due(),
+        "an hour passes before retrying a failed check"
+    );
+
+    // Canceled: nothing recorded.
+    let canceled = CancelToken::new();
+    canceled.cancel();
+    assert!(matches!(
+        fetch_latest_stable(&app, &canceled).await,
+        Err(EngineError::Canceled)
+    ));
+    let before = notifier.state();
+    assert_eq!(notifier.refresh(&canceled).await, before);
+    assert_eq!(notifier.state(), before);
+}
 
 #[tokio::test]
 async fn update_check_falls_back_to_newest_prerelease_when_latest_404s() {
