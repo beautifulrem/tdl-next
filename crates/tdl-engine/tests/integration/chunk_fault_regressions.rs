@@ -513,7 +513,7 @@ async fn endless_file_migrate_fails_instead_of_looping() {
         mtime: None,
         media: dummy_media(Some(8_192), "serve.bin"),
     };
-    let reader = engine.open_serve_reader(entry);
+    let reader = engine.open_serve_reader_with_options(entry, None);
     let cancel = engine.cancel_token();
     let op_cancel = cancel.clone();
     let res = finish_or_cancel("serve reader", &cancel, async move {

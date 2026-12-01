@@ -223,7 +223,7 @@ async fn dl_grouped_12_items_deadlock_free_post_rewrite_skip_same_deleted_and_se
     assert_eq!(entries.len(), 1);
     assert!(allowlist.get(2001, 50).await.is_some());
     assert!(allowlist.get(2001, 999).await.is_none());
-    let reader = engine.open_serve_reader(entries[0].clone());
+    let reader = engine.open_serve_reader_with_options(entries[0].clone(), None);
     let bytes = reader
         .read_range(0, 8, &engine.cancel_token())
         .await

@@ -1,4 +1,4 @@
-use std::collections::{HashMap, VecDeque};
+use std::collections::HashMap;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -15,7 +15,6 @@ use crate::error::EngineError;
 use crate::pool::DcPoolCoordinator;
 
 const SERVE_CHUNK_SIZE: i32 = MAX_DOWNLOAD_CHUNK_SIZE; // 512 KiB
-const MAX_CACHE_BYTES: usize = 16 * 1024 * 1024; // 16 MiB bounded FIFO/LRU cache
 
 /// Explicit allowlist entry exposed by `tdl-engine` for `tdl-serve` (eliminating IDOR).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -29,94 +28,34 @@ pub struct ServeMediaEntry {
     pub media: MediaDescriptor,
 }
 
-/// Thread-safe allowlist of `(dialog_id, message_id)` entries authorized for HTTP serve.
+/// Allowlist of `(dialog_id, message_id)` entries authorized for HTTP serve, fixed at creation.
 #[derive(Debug, Clone, Default)]
 pub struct ServeAllowlist {
-    entries: Arc<RwLock<HashMap<(i64, i32), ServeMediaEntry>>>,
+    entries: Arc<HashMap<(i64, i32), ServeMediaEntry>>,
 }
 
 impl ServeAllowlist {
-    /// Creates an allowlist seeded with `items`.
+    /// Creates an allowlist of `items`.
     pub fn new(items: impl IntoIterator<Item = ServeMediaEntry>) -> Self {
-        let mut map = HashMap::new();
-        for item in items {
-            map.insert((item.dialog_id, item.message_id), item);
-        }
+        let map = items
+            .into_iter()
+            .map(|item| ((item.dialog_id, item.message_id), item))
+            .collect();
         Self {
-            entries: Arc::new(RwLock::new(map)),
+            entries: Arc::new(map),
         }
-    }
-
-    /// Inserts or updates an authorized entry.
-    pub async fn insert(&self, entry: ServeMediaEntry) {
-        self.entries
-            .write()
-            .await
-            .insert((entry.dialog_id, entry.message_id), entry);
     }
 
     /// Looks up `(dialog_id, message_id)`; returns `None` if not explicitly allowlisted.
     pub async fn get(&self, dialog_id: i64, message_id: i32) -> Option<ServeMediaEntry> {
-        self.entries
-            .read()
-            .await
-            .get(&(dialog_id, message_id))
-            .cloned()
+        self.entries.get(&(dialog_id, message_id)).cloned()
     }
 
     /// Lists all authorized entries sorted deterministically by `(dialog_id, message_id)`.
     pub async fn list(&self) -> Vec<ServeMediaEntry> {
-        let guard = self.entries.read().await;
-        let mut out: Vec<ServeMediaEntry> = guard.values().cloned().collect();
+        let mut out: Vec<ServeMediaEntry> = self.entries.values().cloned().collect();
         out.sort_by_key(|e| (e.dialog_id, e.message_id));
         out
-    }
-}
-
-#[derive(Debug, Default)]
-struct BoundedChunkCache {
-    map: HashMap<u64, Bytes>,
-    order: VecDeque<u64>,
-    total_bytes: usize,
-    cap_bytes: usize,
-}
-
-impl BoundedChunkCache {
-    fn new(cap_bytes: usize) -> Self {
-        Self {
-            map: HashMap::new(),
-            order: VecDeque::new(),
-            total_bytes: 0,
-            cap_bytes,
-        }
-    }
-
-    fn get(&mut self, offset: u64) -> Option<Bytes> {
-        let val = self.map.get(&offset).cloned()?;
-        self.order.retain(|&k| k != offset);
-        self.order.push_back(offset);
-        Some(val)
-    }
-
-    fn insert(&mut self, offset: u64, data: Bytes) {
-        if data.is_empty() || data.len() > self.cap_bytes {
-            return;
-        }
-        if let Some(old) = self.map.remove(&offset) {
-            self.total_bytes = self.total_bytes.saturating_sub(old.len());
-            self.order.retain(|&k| k != offset);
-        }
-        while self.total_bytes + data.len() > self.cap_bytes {
-            let Some(evict_key) = self.order.pop_front() else {
-                break;
-            };
-            if let Some(evicted) = self.map.remove(&evict_key) {
-                self.total_bytes = self.total_bytes.saturating_sub(evicted.len());
-            }
-        }
-        self.total_bytes += data.len();
-        self.order.push_back(offset);
-        self.map.insert(offset, data);
     }
 }
 
@@ -130,25 +69,17 @@ pub struct ServeMediaRangeReader {
     pool: Arc<DcPoolCoordinator>,
     location: Arc<RwLock<FileLocation>>,
     cdn_redirect: Arc<RwLock<Option<CdnRedirectInfo>>>,
-    cache: Arc<Mutex<BoundedChunkCache>>,
-    cache_cap_bytes: usize,
     refresh_lock: Arc<Mutex<()>>,
     refresh_epoch: Arc<AtomicU64>,
     takeout_id: Option<TakeoutSessionId>,
 }
 
 impl ServeMediaRangeReader {
-    /// Creates a new bounded range reader for `entry` with the default 16 MiB cache and no takeout session.
-    pub fn new(entry: ServeMediaEntry, pool: Arc<DcPoolCoordinator>) -> Self {
-        Self::with_options(entry, pool, None, MAX_CACHE_BYTES)
-    }
-
-    /// Creates a bounded range reader with explicit `takeout_id` and per-reader `cache_cap_bytes`.
-    pub fn with_options(
+    /// Creates a range reader for `entry`, reading through the `takeout_id` session if given.
+    pub(crate) fn new(
         entry: ServeMediaEntry,
         pool: Arc<DcPoolCoordinator>,
         takeout_id: Option<TakeoutSessionId>,
-        cache_cap_bytes: usize,
     ) -> Self {
         let loc = entry.media.location.clone();
         Self {
@@ -156,17 +87,10 @@ impl ServeMediaRangeReader {
             pool,
             location: Arc::new(RwLock::new(loc)),
             cdn_redirect: Arc::new(RwLock::new(None)),
-            cache: Arc::new(Mutex::new(BoundedChunkCache::new(cache_cap_bytes))),
-            cache_cap_bytes,
             refresh_lock: Arc::new(Mutex::new(())),
             refresh_epoch: Arc::new(AtomicU64::new(0)),
             takeout_id,
         }
-    }
-
-    /// Returns the configured [`TakeoutSessionId`], if any.
-    pub fn takeout_id(&self) -> Option<TakeoutSessionId> {
-        self.takeout_id
     }
 
     /// Returns the underlying allowlisted metadata entry.
@@ -202,22 +126,10 @@ impl ServeMediaRangeReader {
                 return Err(EngineError::Canceled);
             }
             let block_start = (cursor / SERVE_CHUNK_SIZE as u64) * (SERVE_CHUNK_SIZE as u64);
-            let block_bytes = if self.cache_cap_bytes == 0 {
-                let fetched = self.fetch_aligned_block(block_start, cancel).await?;
-                if fetched.is_empty() {
-                    break;
-                }
-                fetched
-            } else if let Some(cached) = self.cache.lock().await.get(block_start) {
-                cached
-            } else {
-                let fetched = self.fetch_aligned_block(block_start, cancel).await?;
-                if fetched.is_empty() {
-                    break;
-                }
-                self.cache.lock().await.insert(block_start, fetched.clone());
-                fetched
-            };
+            let block_bytes = self.fetch_aligned_block(block_start, cancel).await?;
+            if block_bytes.is_empty() {
+                break;
+            }
 
             let rel_start = (cursor - block_start) as usize;
             if rel_start >= block_bytes.len() {

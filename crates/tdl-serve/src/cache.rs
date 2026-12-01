@@ -214,7 +214,7 @@ impl ReaderRegistry {
         let reader = readers
             .entry((entry.dialog_id, entry.message_id))
             .or_insert_with(|| {
-                Arc::new(engine.open_serve_reader_with_options(entry.clone(), takeout_id, 0))
+                Arc::new(engine.open_serve_reader_with_options(entry.clone(), takeout_id))
             });
         Arc::clone(reader)
     }

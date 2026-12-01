@@ -448,25 +448,14 @@ impl EngineHandle {
         mgr.acquire(cancel).await
     }
 
-    /// Opens a bounded byte-range reader over `MediaPool` for an allowlisted [`ServeMediaEntry`].
-    pub fn open_serve_reader(&self, entry: ServeMediaEntry) -> ServeMediaRangeReader {
-        ServeMediaRangeReader::new(entry, Arc::clone(&self.inner.pool))
-    }
-
-    /// Opens a bounded byte-range reader over `MediaPool` for an allowlisted [`ServeMediaEntry`]
-    /// with explicit takeout session and per-reader cache capacity options.
+    /// Opens a bounded byte-range reader over `MediaPool` for an allowlisted [`ServeMediaEntry`],
+    /// reading through the `takeout_id` session if given.
     pub fn open_serve_reader_with_options(
         &self,
         entry: ServeMediaEntry,
         takeout_id: Option<TakeoutSessionId>,
-        cache_cap_bytes: usize,
     ) -> ServeMediaRangeReader {
-        ServeMediaRangeReader::with_options(
-            entry,
-            Arc::clone(&self.inner.pool),
-            takeout_id,
-            cache_cap_bytes,
-        )
+        ServeMediaRangeReader::new(entry, Arc::clone(&self.inner.pool), takeout_id)
     }
 
     /// Executes the headless `dl` pipeline (URLs, JSON exports, `--group`, filters, templates,

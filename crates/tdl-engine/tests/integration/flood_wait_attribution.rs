@@ -203,7 +203,7 @@ async fn g02_serve_range_reader_cdn_flood_attributes_cooldown_to_redirect_dc() {
             caption: None,
         },
     };
-    let reader = engine.open_serve_reader(entry);
+    let reader = engine.open_serve_reader_with_options(entry, None);
     let data = reader
         .read_range(0, payload.len(), &engine.cancel_token())
         .await
@@ -506,7 +506,7 @@ async fn g07_file_ref_refresh_flood_wait_recovers_without_burning_refresh_budget
                 caption: None,
             },
         };
-        let reader = engine.open_serve_reader(entry);
+        let reader = engine.open_serve_reader_with_options(entry, None);
         let got = reader
             .read_range(0, payload.len(), &engine.cancel_token())
             .await

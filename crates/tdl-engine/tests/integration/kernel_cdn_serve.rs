@@ -195,7 +195,7 @@ async fn serve_reader_rejects_untrusted_cdn_empty_eof_and_truncated_master_strea
             caption: None,
         },
     };
-    let reader = engine.open_serve_reader(entry);
+    let reader = engine.open_serve_reader_with_options(entry, None);
     let full = reader
         .read_range(0, 262_144, &engine.cancel_token())
         .await
@@ -223,7 +223,7 @@ async fn serve_reader_rejects_untrusted_cdn_empty_eof_and_truncated_master_strea
             caption: None,
         },
     };
-    let bad_reader = engine.open_serve_reader(bad_entry);
+    let bad_reader = engine.open_serve_reader_with_options(bad_entry, None);
     let err = bad_reader
         .read_range(0, 262_144, &engine.cancel_token())
         .await
@@ -372,7 +372,7 @@ async fn bounded_disk_writer_memory_bound_under_slow_disk_and_serve_allowlist() 
     assert!(allowlist.get(99, 7).await.is_some());
     assert!(allowlist.get(99, 8).await.is_none());
 
-    let reader: ServeMediaRangeReader = engine.open_serve_reader(entry);
+    let reader: ServeMediaRangeReader = engine.open_serve_reader_with_options(entry, None);
     // Read spanning across 512 KiB boundary with unaligned start/len
     let slice = reader
         .read_range(500_000, 100_000, &engine.cancel_token())
@@ -520,7 +520,7 @@ fn prop_serve_range_reader_matches_ground_truth_for_arbitrary_ranges() {
                 caption: None,
             },
         };
-        let reader = engine.open_serve_reader(entry);
+        let reader = engine.open_serve_reader_with_options(entry, None);
 
         let mut runner = proptest::test_runner::TestRunner::default();
         let strat = (0u64..(file_size as u64 + 1000), 0usize..700_000);

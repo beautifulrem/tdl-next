@@ -172,7 +172,7 @@ async fn g07_acquire_lane_dc_flood_wait_recovers_in_download_upload_and_serve() 
                 caption: None,
             },
         };
-        let reader = engine.open_serve_reader(entry);
+        let reader = engine.open_serve_reader_with_options(entry, None);
         let got = reader
             .read_range(0, payload.len(), &engine.cancel_token())
             .await

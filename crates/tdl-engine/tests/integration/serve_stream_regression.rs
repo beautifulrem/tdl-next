@@ -55,7 +55,7 @@ async fn serve_reader_non_4kib_hash_coverage_partial_falls_back_to_master_dc() {
             caption: None,
         },
     };
-    let reader = engine.open_serve_reader(entry);
+    let reader = engine.open_serve_reader_with_options(entry, None);
 
     let full = tokio::time::timeout(
         Duration::from_secs(30),
@@ -157,7 +157,7 @@ async fn serve_reader_concurrent_file_reference_expired_single_flight_and_empty_
             caption: None,
         },
     };
-    let reader = Arc::new(engine.open_serve_reader_with_options(entry, None, 0));
+    let reader = Arc::new(engine.open_serve_reader_with_options(entry, None));
 
     let mut set = JoinSet::new();
     for i in 0..8usize {
@@ -213,7 +213,7 @@ async fn serve_reader_concurrent_file_reference_expired_single_flight_and_empty_
             caption: None,
         },
     };
-    let missing_reader = engine.open_serve_reader(missing_entry);
+    let missing_reader = engine.open_serve_reader_with_options(missing_entry, None);
     let err = missing_reader
         .read_range(0, 4096, &engine.cancel_token())
         .await
@@ -280,7 +280,7 @@ async fn prepare_serve_session_retains_takeout_lease_and_propagates_takeout_id()
         0
     );
 
-    let reader = engine.open_serve_reader_with_options(session.entries[0].clone(), Some(tid), 0);
+    let reader = engine.open_serve_reader_with_options(session.entries[0].clone(), Some(tid));
     let data = reader
         .read_range(0, payload.len(), &engine.cancel_token())
         .await
