@@ -27,7 +27,6 @@ if TYPE_CHECKING:
 pytestmark = pytest.mark.tier3
 
 
-@pytest.mark.feature("F05", "F08", "F09", "F22")
 def test_t3_code_login_two_namespaces_0600_headless_isolation(
     runner: TdlRunner,
     sandbox: Sandbox,
@@ -109,7 +108,6 @@ def test_t3_code_login_two_namespaces_0600_headless_isolation(
         ), f"Expected auth failure for logged-out namespace, got:\n{work_err}"
 
 
-@pytest.mark.feature("F06", "F07", "F08", "F09", "F10")
 def test_t3_qr_and_tdata_login_into_distinct_namespaces_sqlite_wal(
     tdl_bin: Path,
     runner: TdlRunner,
@@ -193,7 +191,6 @@ def test_t3_qr_and_tdata_login_into_distinct_namespaces_sqlite_wal(
     assert_no_secrets_in_tree(sandbox.root, [passcode])
 
 
-@pytest.mark.feature("F05", "F08", "F19")
 def test_t3_cli_ns_flag_overrides_tdl_ns_env_across_auth_and_dl(
     runner: TdlRunner,
     sandbox: Sandbox,

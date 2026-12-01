@@ -39,7 +39,6 @@ def _assert_clean_frame(pty_sess: PtySession) -> str:
     return txt
 
 
-@pytest.mark.feature("F08", "F10", "F28")
 def test_t3_tui_ns_flag_transfers_view_and_sigterm_raw_mode_restore(
     runner: TdlRunner,
     tdl_bin: Path,

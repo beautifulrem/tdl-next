@@ -17,7 +17,7 @@ if TYPE_CHECKING:
     from conftest import Sandbox
     from harness.cli import TdlRunner
 
-pytestmark = [pytest.mark.tier1, pytest.mark.feature("F23")]
+pytestmark = pytest.mark.tier1
 
 
 def test_f23_t1_serve_binds_localhost_and_authenticates_root(

@@ -22,7 +22,6 @@ if TYPE_CHECKING:
 pytestmark = pytest.mark.tier3
 
 
-@pytest.mark.feature("F21")
 def test_t3_forward_noforwards_clone_fallback_and_edit_silent_desc(
     runner: TdlRunner,
     sandbox: Sandbox,
@@ -150,7 +149,6 @@ def test_t3_forward_noforwards_clone_fallback_and_edit_silent_desc(
         assert sha256_bytes(reassemble_uploaded_parts(cluster, fid)) == sha21
 
 
-@pytest.mark.feature("F14", "F21")
 def test_t3_forward_to_topic_and_dry_run_no_rpc_mutation(
     runner: TdlRunner,
     sandbox: Sandbox,

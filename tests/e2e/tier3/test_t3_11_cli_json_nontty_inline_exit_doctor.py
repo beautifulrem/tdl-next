@@ -27,7 +27,6 @@ if TYPE_CHECKING:
 pytestmark = pytest.mark.tier3
 
 
-@pytest.mark.feature("F19", "F26", "F27")
 def test_t3_split_stdout_jsonl_stderr_pty_inline_progress_and_no_color(
     runner: TdlRunner,
     tdl_bin: Path,
@@ -83,7 +82,6 @@ def test_t3_split_stdout_jsonl_stderr_pty_inline_progress_and_no_color(
             assert sha256_file(files[0]) == seeded.sha256
 
 
-@pytest.mark.feature("F15", "F26")
 def test_t3_doctor_json_redacts_proxy_flag_credentials(
     runner: TdlRunner,
     sandbox: Sandbox,

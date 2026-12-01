@@ -23,7 +23,6 @@ if TYPE_CHECKING:
 pytestmark = pytest.mark.tier3
 
 
-@pytest.mark.feature("F10", "F16", "F18", "F19")
 def test_t3_cdn_encrypted_sigkill_mid_transfer_wal_bitmap_continue_resume(
     runner: TdlRunner,
     sandbox: Sandbox,
@@ -92,7 +91,6 @@ def test_t3_cdn_encrypted_sigkill_mid_transfer_wal_bitmap_continue_resume(
         assert sha256_file(files[0]) == expected_sha
 
 
-@pytest.mark.feature("F16", "F18", "F19")
 def test_t3_cdn_reupload_needed_and_corrupted_hash_master_fallback(
     runner: TdlRunner,
     sandbox: Sandbox,

@@ -20,7 +20,6 @@ if TYPE_CHECKING:
 pytestmark = pytest.mark.tier3
 
 
-@pytest.mark.feature("F04", "F16", "F17", "F19")
 def test_t3_media_rpc_isolation_under_file_migrate_and_fileref_expired(
     runner: TdlRunner,
     sandbox: Sandbox,
@@ -86,7 +85,6 @@ def test_t3_media_rpc_isolation_under_file_migrate_and_fileref_expired(
         assert refresh_rpcs and all(not e.is_media_only for e in refresh_rpcs)
 
 
-@pytest.mark.feature("F04", "F16", "F17", "F19")
 def test_t3_takeout_init_delay_and_flood_wait_concurrent_dc2_dc4(
     runner: TdlRunner,
     sandbox: Sandbox,
@@ -151,7 +149,6 @@ def test_t3_takeout_init_delay_and_flood_wait_concurrent_dc2_dc4(
         assert not cluster.state.active_takeouts
 
 
-@pytest.mark.feature("F04", "F16", "F19", "F22")
 def test_t3_flood_premium_wait_throttles_media_without_rpc_lockup(
     runner: TdlRunner,
     sandbox: Sandbox,

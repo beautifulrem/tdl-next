@@ -22,7 +22,6 @@ if TYPE_CHECKING:
 pytestmark = pytest.mark.tier3
 
 
-@pytest.mark.feature("F13", "F17", "F19", "F23")
 def test_t3_serve_sanitizes_content_disposition_with_takeout_stream(
     runner: TdlRunner,
     sandbox: Sandbox,

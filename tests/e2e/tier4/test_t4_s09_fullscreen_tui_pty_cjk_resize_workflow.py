@@ -24,7 +24,7 @@ if TYPE_CHECKING:
     from conftest import Sandbox
     from harness.cli import TdlRunner
 
-pytestmark = [pytest.mark.tier4, pytest.mark.feature("F28")]
+pytestmark = pytest.mark.tier4
 
 _TUI_READY_RE = re.compile(r"(?i)(transfers|queue|history|chats|network|accounts)")
 _VIEW_KEYWORDS = ("transfers", "queue", "history", "chats", "network", "accounts")

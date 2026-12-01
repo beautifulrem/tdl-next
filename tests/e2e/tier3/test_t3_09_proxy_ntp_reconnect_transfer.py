@@ -23,7 +23,6 @@ if TYPE_CHECKING:
 pytestmark = pytest.mark.tier3
 
 
-@pytest.mark.feature("F09", "F15", "F19")
 def test_t3_https_proxy_self_signed_tls_rejected_during_transfer(
     runner: TdlRunner,
     sandbox: Sandbox,

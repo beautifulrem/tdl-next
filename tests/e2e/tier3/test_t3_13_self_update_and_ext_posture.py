@@ -17,7 +17,6 @@ if TYPE_CHECKING:
 pytestmark = pytest.mark.tier3
 
 
-@pytest.mark.feature("F15", "F24")
 def test_t3_self_update_verified_via_socks5_proxy_and_tamper_rejected(
     runner: TdlRunner,
     sandbox: Sandbox,
@@ -60,7 +59,6 @@ def test_t3_self_update_verified_via_socks5_proxy_and_tamper_rejected(
         local_runner.cleanup()
 
 
-@pytest.mark.feature("F24", "F25", "F26")
 def test_t3_update_dry_run_and_ext_deprecation_posture_under_no_color_pipe(
     runner: TdlRunner,
     sandbox: Sandbox,

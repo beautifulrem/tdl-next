@@ -24,7 +24,6 @@ if TYPE_CHECKING:
 pytestmark = pytest.mark.tier3
 
 
-@pytest.mark.feature("F20")
 def test_t3_upload_group_album_thumb_mp4_photo_topic_caption_rm(
     runner: TdlRunner,
     sandbox: Sandbox,
@@ -124,7 +123,6 @@ def test_t3_upload_group_album_thumb_mp4_photo_topic_caption_rm(
             assert not local_file.exists(), f"Expected {local_file.name} removed after confirmed send"
 
 
-@pytest.mark.feature("F20")
 def test_t3_upload_rm_preserves_files_and_thumbs_on_send_failure(
     runner: TdlRunner,
     sandbox: Sandbox,
@@ -179,7 +177,6 @@ def test_t3_upload_rm_preserves_files_and_thumbs_on_send_failure(
         assert thumb.is_file() and sha256_file(thumb) == sha_thumb
 
 
-@pytest.mark.feature("F20")
 def test_t3_upload_thumb_sidecar_not_uploaded_standalone_and_ext_filter_routing(
     runner: TdlRunner,
     sandbox: Sandbox,

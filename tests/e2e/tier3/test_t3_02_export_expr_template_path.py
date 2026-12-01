@@ -19,7 +19,6 @@ if TYPE_CHECKING:
 pytestmark = pytest.mark.tier3
 
 
-@pytest.mark.feature("F13", "F14", "F19", "F22")
 def test_t3_desktop_result_json_and_chat_export_filtered_to_template_dl(
     runner: TdlRunner,
     sandbox: Sandbox,
@@ -136,7 +135,6 @@ def test_t3_desktop_result_json_and_chat_export_filtered_to_template_dl(
         assert sha256_file(export_files[0]) == sha_keep
 
 
-@pytest.mark.feature("F13", "F19")
 def test_t3_malicious_filename_and_symlink_escape_contained_with_template(
     runner: TdlRunner,
     sandbox: Sandbox,
@@ -184,7 +182,6 @@ def test_t3_malicious_filename_and_symlink_escape_contained_with_template(
             assert ":" not in p.name and "?" not in p.name and ".." not in p.name
 
 
-@pytest.mark.feature("F14", "F19")
 def test_t3_comment_and_c_urls_with_rewrite_ext_and_skip_same(
     runner: TdlRunner,
     sandbox: Sandbox,

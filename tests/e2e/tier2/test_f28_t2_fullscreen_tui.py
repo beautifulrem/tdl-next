@@ -18,7 +18,7 @@ from helpers_pty import (
     seed_m4_channels,
 )
 
-pytestmark = [pytest.mark.tier2, pytest.mark.feature("F28")]
+pytestmark = pytest.mark.tier2
 
 _TUI_READY_RE = re.compile(r"(?i)(transfers|queue|history|chats|network|accounts)")
 _VIEW_KEYWORDS = ("transfers", "queue", "history", "chats", "network", "accounts")

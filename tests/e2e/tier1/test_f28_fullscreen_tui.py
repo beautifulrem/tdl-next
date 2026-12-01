@@ -18,7 +18,7 @@ from helpers_pty import (
     wait_for_cluster_rpc,
 )
 
-pytestmark = [pytest.mark.tier1, pytest.mark.feature("F28")]
+pytestmark = pytest.mark.tier1
 
 _TUI_READY_RE = re.compile(r"(?i)(transfers|queue|history|chats|network|accounts)")
 

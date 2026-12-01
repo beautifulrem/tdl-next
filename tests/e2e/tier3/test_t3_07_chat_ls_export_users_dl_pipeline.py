@@ -24,7 +24,6 @@ if TYPE_CHECKING:
 pytestmark = pytest.mark.tier3
 
 
-@pytest.mark.feature("F14", "F19", "F22")
 def test_t3_chat_ls_to_short_batch_topic_export_to_dl_f(
     runner: TdlRunner,
     sandbox: Sandbox,
@@ -115,7 +114,6 @@ def test_t3_chat_ls_to_short_batch_topic_export_to_dl_f(
         assert {sha256_file(p) for p in files} == expected_shas
 
 
-@pytest.mark.feature("F14", "F22")
 def test_t3_chat_users_admin_required_partial_skip_and_reply_export(
     runner: TdlRunner,
     sandbox: Sandbox,

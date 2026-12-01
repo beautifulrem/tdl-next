@@ -19,7 +19,7 @@ if TYPE_CHECKING:
     from conftest import Sandbox
     from harness.cli import TdlRunner
 
-pytestmark = [pytest.mark.tier4, pytest.mark.feature("F23")]
+pytestmark = pytest.mark.tier4
 
 
 def test_t4_s07_http_range_serve_auth_idor_sanitized_disposition_and_sigterm(
