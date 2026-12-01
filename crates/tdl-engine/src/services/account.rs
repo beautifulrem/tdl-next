@@ -226,7 +226,6 @@ pub(crate) async fn logout(
         .storage()
         .purge_namespace_all(engine.secrets(), &target_ns)
         .await?;
-    engine.storage().flush().await?;
 
     Ok(LogoutSummary {
         namespace: target_ns,

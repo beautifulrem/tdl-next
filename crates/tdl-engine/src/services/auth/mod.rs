@@ -368,7 +368,6 @@ pub(super) async fn persist_snapshot_and_profile(
         .storage()
         .upsert_namespace_profile(profile_rec)
         .await?;
-    engine.storage().flush().await?;
     Ok(())
 }
 
