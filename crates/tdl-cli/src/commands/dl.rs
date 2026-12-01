@@ -3,8 +3,6 @@ use std::io::{self, ErrorKind, Write};
 use std::net::SocketAddr;
 use std::sync::Arc;
 use std::sync::atomic::AtomicI32;
-#[cfg(feature = "serve")]
-use std::time::Duration;
 
 use serde::Serialize;
 use tdl_core::{AppConfig, format_binary_bytes};
@@ -17,9 +15,13 @@ use tdl_serve::{ServeConfig, start_serve_session};
 use crate::cli::DownloadArgs;
 use crate::commands::run_with_inline_progress;
 #[cfg(feature = "serve")]
-use crate::commands::{interrupted_signal, run_cancellable, spawn_cancel_watcher};
+use crate::commands::{
+    interrupted_signal, run_cancellable, shutdown_after_run, spawn_cancel_watcher,
+};
 #[cfg(feature = "serve")]
-use crate::config::{BootstrapMode, SIGNAL_SHUTDOWN_TIMEOUT, bootstrap_engine_cancellable};
+use crate::config::{
+    BootstrapMode, BootstrappedEngine, SIGNAL_SHUTDOWN_TIMEOUT, bootstrap_engine_cancellable,
+};
 use crate::exit_code::{CliError, CliExit};
 use crate::output::OutputConfig;
 #[cfg(feature = "serve")]
@@ -248,101 +250,78 @@ async fn run_serve(
 ) -> Result<CliExit, CliError> {
     let cancel = CancelToken::new();
     let local_sig = spawn_cancel_watcher(cancel.clone(), sig_num);
-    let boot = bootstrap_engine_cancellable(
-        app.clone(),
-        BootstrapMode::RequireAuth,
-        false,
-        &cancel,
-        &local_sig,
+    let boot =
+        bootstrap_engine_cancellable(app, BootstrapMode::RequireAuth, false, &cancel, &local_sig)
+            .await?;
+    let res = serve_until_cancelled(&boot, &args, &sources, output, &cancel, &local_sig).await;
+    shutdown_after_run(boot, &local_sig, res).await
+}
+
+/// Starts the server for `sources`, prints where it listens, and serves until `cancel`
+/// fires. Once started, the server is stopped on every path (within the signal budget
+/// after a signal), so an active takeout session is always finished.
+#[cfg(feature = "serve")]
+async fn serve_until_cancelled(
+    boot: &BootstrappedEngine,
+    args: &DownloadArgs,
+    sources: &[String],
+    output: OutputConfig,
+    cancel: &CancelToken,
+    local_sig: &AtomicI32,
+) -> Result<CliExit, CliError> {
+    let session = run_cancellable(
+        cancel,
+        local_sig,
+        boot.engine
+            .prepare_serve_session(sources, args.takeout, cancel),
     )
     .await?;
-
-    let session = match run_cancellable(
-        &cancel,
-        &local_sig,
-        boot.engine
-            .prepare_serve_session(&sources, args.takeout, &cancel),
-    )
-    .await
-    {
-        Ok(s) => s,
-        Err(err) => {
-            if let Some(sig) = interrupted_signal(&local_sig) {
-                let _ = boot.shutdown_bounded(SIGNAL_SHUTDOWN_TIMEOUT).await;
-                return Err(match err {
-                    CliError::Signal(s) => CliError::Signal(s),
-                    _ => CliError::Signal(sig),
-                });
-            }
-            let _ = boot.shutdown().await;
-            return Err(err);
-        }
-    };
-
     let serve_cfg = ServeConfig {
         bind_addr: SocketAddr::from(([127, 0, 0, 1], args.port)),
         allow_non_loopback: false,
         namespace: boot.app.namespace.clone(),
         ..ServeConfig::default()
     };
+    let handle = start_serve_session(boot.engine.clone(), session, serve_cfg).await?;
 
-    let serve_handle = match start_serve_session(boot.engine.clone(), session, serve_cfg).await {
-        Ok(h) => h,
-        Err(e) => {
-            if let Some(sig) = interrupted_signal(&local_sig) {
-                let _ = boot.shutdown_bounded(SIGNAL_SHUTDOWN_TIMEOUT).await;
-                return Err(CliError::Signal(sig));
-            }
-            let _ = boot.shutdown().await;
-            return Err(CliError::Serve(e));
+    let res = async {
+        if cancel.is_cancelled() {
+            return Err(match interrupted_signal(local_sig) {
+                Some(sig) => CliError::Signal(sig),
+                None => CliError::Engine(EngineError::Canceled),
+            });
         }
-    };
-
-    if cancel.is_cancelled() {
-        if let Some(sig) = interrupted_signal(&local_sig) {
-            let _ = tokio::time::timeout(Duration::from_millis(400), serve_handle.shutdown()).await;
-            let _ = boot.shutdown_bounded(Duration::from_millis(400)).await;
-            return Err(CliError::Signal(sig));
+        let base_url = handle.base_url();
+        let token = handle.token().as_str().to_string();
+        if output.json || output.jsonl {
+            // One compact line in both modes, so scripts can read it before serving ends.
+            let ready = ServeReadyJson {
+                url: base_url,
+                token,
+                allowlist_count: handle.allowlist().list().await.len(),
+            };
+            let line = serde_json::to_string(&ready)
+                .map_err(|e| CliError::General(format!("failed to serialize serve JSON: {e}")))?;
+            write_stdout_line(&line)?;
+        } else {
+            write_stdout_line(&format!("Serving on {base_url}"))?;
+            write_stdout_line(&format!("Authorization: Bearer {token}"))?;
         }
-        let _ = serve_handle.shutdown().await;
-        let _ = boot.shutdown().await;
-        return Err(CliError::Engine(EngineError::Canceled));
+        cancel.cancelled().await;
+        Ok(CliExit::Ok)
     }
+    .await;
 
-    let base_url = serve_handle.base_url();
-    let token = serve_handle.token().as_str().to_string();
-    let allowlist_count = serve_handle.allowlist().list().await.len();
-
-    if output.json || output.jsonl {
-        let ready = ServeReadyJson {
-            url: base_url,
-            token,
-            allowlist_count,
-        };
-        let line = serde_json::to_string(&ready)
-            .map_err(|e| CliError::General(format!("failed to serialize serve JSON: {e}")))?;
-        write_stdout_line(&line)?;
+    let stopped = if interrupted_signal(local_sig).is_some() {
+        tokio::time::timeout(SIGNAL_SHUTDOWN_TIMEOUT, handle.shutdown())
+            .await
+            .unwrap_or(Ok(()))
     } else {
-        write_stdout_line(&format!("Serving on {base_url}"))?;
-        write_stdout_line(&format!("Authorization: Bearer {token}"))?;
-    }
-
-    cancel.cancelled().await;
-    if let Some(sig) = interrupted_signal(&local_sig) {
-        let stop_res =
-            tokio::time::timeout(Duration::from_millis(400), serve_handle.shutdown()).await;
-        let engine_res = boot.shutdown_bounded(Duration::from_millis(400)).await;
-        if let Ok(res) = stop_res {
-            res?;
-        }
-        engine_res?;
-        return Err(CliError::Signal(sig));
-    }
-    let stop_res = serve_handle.shutdown().await;
-    let engine_res = boot.shutdown().await;
-    stop_res?;
-    engine_res?;
-    Ok(CliExit::Ok)
+        handle.shutdown().await
+    };
+    let exit = res?;
+    stopped?;
+    Ok(exit)
 }
 
 #[cfg(test)]

@@ -310,3 +310,101 @@ with tempfile.TemporaryDirectory() as home:
 
     run_python_pty_script(py_script, &[], "nontty open-pipe signal test");
 }
+
+/// `dl --serve --takeout` whose stdout reader is already gone: printing the ready line fails
+/// with a broken pipe, and the command must still stop the server, which finishes the
+/// Telegram takeout session instead of leaving it open.
+#[cfg(feature = "serve")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn serve_with_closed_stdout_still_finishes_its_takeout_session() {
+    use std::process::{Command, Stdio};
+    use std::time::{Duration, Instant};
+
+    use tdl_testkit::{MockChannelSpec, MockMessageSpec, MockTelegramCluster};
+
+    let cluster = MockTelegramCluster::start().await;
+    cluster
+        .seed_channel(MockChannelSpec {
+            id: 2001,
+            access_hash: 2001 * 17,
+            title: "Serve Pipe Channel".to_string(),
+            username: Some("servepipe".to_string()),
+            broadcast: true,
+            megagroup: false,
+            forum: false,
+            noforwards: false,
+            photo_id: None,
+        })
+        .await;
+    cluster.seed_file(92_002, vec![9u8; 4096]).await;
+    cluster
+        .seed_message(MockMessageSpec {
+            id: 1,
+            peer_id: 2001,
+            grouped_id: None,
+            text: "serve pipe probe".to_string(),
+            file_id: 92_002,
+            file_name: "serve-pipe.bin".to_string(),
+            dc_id: 1,
+            file_ref: vec![1, 2, 3, 4],
+        })
+        .await;
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let data_dir = tmp.path().join("state");
+    std::fs::create_dir_all(&data_dir).expect("create state dir");
+    crate::common::login_mock_cluster(&cluster, tmp.path(), &data_dir);
+
+    let port = std::net::TcpListener::bind("127.0.0.1:0")
+        .and_then(|l| l.local_addr())
+        .expect("free port")
+        .port()
+        .to_string();
+    let mut child = Command::new(env!("CARGO_BIN_EXE_tdln"))
+        .args(["dl", "-u", "https://t.me/c/2001/1", "--serve", "--takeout"])
+        .args(["--port", &port, "--jsonl"])
+        .env("HOME", tmp.path())
+        .env("TDLN_DATA_DIR", &data_dir)
+        .env("TDLN_DISABLE_KEYRING", "1")
+        .env(
+            "TDLN_MTPROTO_ENDPOINT",
+            cluster.dc1_primary.addr.to_string(),
+        )
+        .env("TDLN_TEST_DC_PUBKEY", cluster.dc_public_key_pem())
+        .env("TDLN_TEST_CDN_PUBKEY", cluster.cdn_public_key_pem())
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn tdln dl --serve");
+    drop(child.stdout.take());
+
+    let started = Instant::now();
+    let status = loop {
+        if let Some(status) = child.try_wait().expect("poll tdln") {
+            break status;
+        }
+        if started.elapsed() > Duration::from_secs(20) {
+            let _ = child.kill();
+            panic!("dl --serve kept running after its stdout closed");
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    };
+    let stderr = child
+        .stderr
+        .take()
+        .map(|mut s| {
+            let mut buf = String::new();
+            let _ = std::io::Read::read_to_string(&mut s, &mut buf);
+            buf
+        })
+        .unwrap_or_default();
+    assert_eq!(
+        status.code(),
+        Some(0),
+        "broken stdout is not an error: {stderr}"
+    );
+    assert!(
+        cluster.active_takeouts().await.is_empty(),
+        "takeout session left open: {stderr}"
+    );
+}
