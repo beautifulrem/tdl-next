@@ -569,6 +569,81 @@ async fn reconcile_handles_missing_corrupt_finalized_and_symlink_part_files() {
     storage.shutdown().await.expect("shutdown");
 }
 
+fn history_states(db_path: &Path, task_id: TransferId) -> Vec<String> {
+    let conn = rusqlite::Connection::open(db_path).expect("ext open");
+    let mut stmt = conn
+        .prepare("SELECT final_state FROM transfer_history WHERE task_id = ?1 ORDER BY id;")
+        .expect("prepare");
+    stmt.query_map([task_id.to_string()], |row| row.get(0))
+        .expect("query")
+        .collect::<Result<_, _>>()
+        .expect("rows")
+}
+
+#[tokio::test]
+async fn reconcile_walks_paused_and_failed_tasks_to_their_final_state() {
+    let tmp = tempdir().expect("tempdir");
+    let storage = StorageHandle::open(StorageOptions::in_data_dir(tmp.path()))
+        .await
+        .expect("open");
+    let ns = Namespace::default();
+
+    // A paused download whose `.part` path is a directory fails through Queued.
+    let dir_part = tmp.path().join("dir.part");
+    fs::create_dir(&dir_part).expect("dir at staging path");
+    let mut t_unsafe = TransferTask::new(ns.clone(), TransferKind::Download, 8192, 100);
+    t_unsafe.state = TransferState::Paused;
+    t_unsafe.staging_path = Some(dir_part);
+    t_unsafe.destination = Some(tmp.path().join("dir.bin"));
+    storage.upsert_task(&t_unsafe).await.expect("upsert unsafe");
+
+    // A failed download whose destination is already finalized completes through Queued and
+    // Running.
+    let orig = fill_deterministic(0, 8192);
+    let fin_dest = tmp.path().join("failed_fin.bin");
+    fs::write(&fin_dest, &orig).expect("write dest");
+    let mut t_fin = TransferTask::new(ns.clone(), TransferKind::Download, 8192, 100);
+    t_fin.state = TransferState::Failed;
+    t_fin.attempt = 2;
+    t_fin.last_error = Some("network dropped".to_string());
+    t_fin.staging_path = Some(tmp.path().join("failed_fin.bin.part"));
+    t_fin.destination = Some(fin_dest);
+    storage.upsert_task(&t_fin).await.expect("upsert finalized");
+    storage
+        .mark_chunk_done(t_fin.id, 8192, 0, 8192, None, 110)
+        .await
+        .expect("mark complete");
+
+    let rep = storage.reconcile_on_startup(500).await.expect("reconcile");
+    assert_eq!(rep.failed_unsafe_paths, vec![t_unsafe.id]);
+    assert_eq!(rep.finalized_completed, vec![t_fin.id]);
+
+    let unsafe_task = storage
+        .get_task(t_unsafe.id)
+        .await
+        .expect("get unsafe")
+        .expect("unsafe task");
+    assert_eq!(unsafe_task.state, TransferState::Failed);
+    assert_eq!(
+        unsafe_task.last_error.as_deref(),
+        Some("unsafe symlink or directory at transfer path")
+    );
+    assert_eq!(unsafe_task.updated_at_ms, 500);
+    assert_eq!(history_states(storage.db_path(), t_unsafe.id), ["failed"]);
+
+    let fin_task = storage
+        .get_task(t_fin.id)
+        .await
+        .expect("get finalized")
+        .expect("finalized task");
+    assert_eq!(fin_task.state, TransferState::Completed);
+    assert_eq!(fin_task.attempt, 3);
+    assert_eq!(fin_task.last_error, None);
+    assert_eq!(history_states(storage.db_path(), t_fin.id), ["completed"]);
+
+    storage.shutdown().await.expect("shutdown");
+}
+
 #[cfg(unix)]
 #[test]
 fn umask_0000_and_headless_dbus_env_enforces_strict_permissions_and_encrypted_vault() {
