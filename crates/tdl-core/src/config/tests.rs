@@ -244,3 +244,27 @@ fn rejects_out_of_range_pool_size() {
         cfg.validate().expect("valid pool_size");
     }
 }
+
+#[test]
+fn worker_counts_outside_1_to_64_name_the_setting() {
+    for name in ["threads", "limit", "pool_size"] {
+        let with = |value: usize| {
+            let mut cfg = AppConfig::default();
+            match name {
+                "threads" => cfg.threads = value,
+                "limit" => cfg.limit = value,
+                _ => cfg.pool_size = value,
+            }
+            cfg.validate()
+        };
+        assert!(with(1).is_ok() && with(64).is_ok(), "{name}");
+        for value in [0, 65] {
+            assert_eq!(
+                with(value),
+                Err(CoreError::InvalidConfig(format!(
+                    "{name} must be in 1..=64, got {value}"
+                ))),
+            );
+        }
+    }
+}

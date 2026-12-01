@@ -434,23 +434,16 @@ impl AppConfig {
                 "disabling TLS verification for HTTPS proxy is forbidden".to_string(),
             ));
         }
-        if !(1..=64).contains(&self.threads) {
-            return Err(CoreError::InvalidConfig(format!(
-                "threads must be in 1..=64, got {}",
-                self.threads
-            )));
-        }
-        if !(1..=64).contains(&self.limit) {
-            return Err(CoreError::InvalidConfig(format!(
-                "limit must be in 1..=64, got {}",
-                self.limit
-            )));
-        }
-        if !(1..=64).contains(&self.pool_size) {
-            return Err(CoreError::InvalidConfig(format!(
-                "pool_size must be in 1..=64, got {}",
-                self.pool_size
-            )));
+        for (name, value) in [
+            ("threads", self.threads),
+            ("limit", self.limit),
+            ("pool_size", self.pool_size),
+        ] {
+            if !(1..=64).contains(&value) {
+                return Err(CoreError::InvalidConfig(format!(
+                    "{name} must be in 1..=64, got {value}"
+                )));
+            }
         }
         validate_download_chunk(0, self.part_size, false)?;
         if self.dl_template.trim().is_empty() {
