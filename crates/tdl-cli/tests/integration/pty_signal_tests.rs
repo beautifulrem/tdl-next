@@ -160,9 +160,9 @@ def run_probe(cmd, sig, expected_rc):
             env=env,
             close_fds=True,
         )
+        # dl installs its signal handlers before it connects, so they are in place once the
+        # blackhole has accepted the connection.
         assert accepted.wait(timeout=5.0), f"tdl never connected to blackhole for {cmd}"
-        # Allow Tokio signal listener registration to settle after TCP connect
-        time.sleep(0.3)
         t0 = time.monotonic()
         proc.send_signal(sig)
         rc = proc.wait(timeout=2.0)
