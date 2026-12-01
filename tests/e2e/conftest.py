@@ -139,14 +139,6 @@ def sandbox(tmp_path: Path) -> Sandbox:
     return Sandbox.create(tmp_path)
 
 
-@pytest.fixture(scope="session")
-def tdl_target() -> str:
-    target = os.environ.get("TDLN_E2E_TARGET", "rust").strip().lower()
-    if target != "rust":
-        pytest.fail(f"Invalid TDLN_E2E_TARGET={target!r}; expected 'rust'")
-    return target
-
-
 # ELF, Mach-O (thin and universal, both byte orders) and PE executables.
 _NATIVE_EXECUTABLE_MAGIC = (
     b"\x7fELF",
@@ -160,26 +152,22 @@ _NATIVE_EXECUTABLE_MAGIC = (
 )
 
 
-def _resolve_rust_binary(
-    env_vars: tuple[str, ...],
-    bin_name: str,
-) -> Path:
-    for var in env_vars:
-        explicit = os.environ.get(var)
-        if explicit:
-            p = Path(explicit).expanduser().resolve()
-            if not (p.is_file() and os.access(p, os.X_OK)):
-                pytest.fail(f"{var}={explicit!r} does not exist or is not executable")
-            # Self-update tests copy the binary under test and let `tdln update`
-            # overwrite the copy; a wrapper script would point them at the build output.
-            with p.open("rb") as fh:
-                head = fh.read(4)
-            if not head.startswith(_NATIVE_EXECUTABLE_MAGIC):
-                pytest.fail(
-                    f"{var}={explicit!r} is not a compiled executable (starts with {head!r}); "
-                    f"point it at the {bin_name} binary itself, not a wrapper script"
-                )
-            return p
+def _resolve_rust_binary(var: str, bin_name: str) -> Path:
+    explicit = os.environ.get(var)
+    if explicit:
+        p = Path(explicit).expanduser().resolve()
+        if not (p.is_file() and os.access(p, os.X_OK)):
+            pytest.fail(f"{var}={explicit!r} does not exist or is not executable")
+        # Self-update tests copy the binary under test and let `tdln update`
+        # overwrite the copy; a wrapper script would point them at the build output.
+        with p.open("rb") as fh:
+            head = fh.read(4)
+        if not head.startswith(_NATIVE_EXECUTABLE_MAGIC):
+            pytest.fail(
+                f"{var}={explicit!r} is not a compiled executable (starts with {head!r}); "
+                f"point it at the {bin_name} binary itself, not a wrapper script"
+            )
+        return p
 
     exe_name = f"{bin_name}.exe" if os.name == "nt" else bin_name
     candidates = [
@@ -190,24 +178,21 @@ def _resolve_rust_binary(
         if cand.is_file() and os.access(cand, os.X_OK):
             return cand
 
-    primary_env = env_vars[-1]
     pytest.fail(
-        f"{primary_env} is not set and no binary was found at "
+        f"{var} is not set and no binary was found at "
         f"{candidates[0]} or {candidates[1]}. "
-        f"Build it (`cargo build --bin {bin_name}`) or set {primary_env}=/path/to/{bin_name}."
+        f"Build it (`cargo build --bin {bin_name}`) or set {var}=/path/to/{bin_name}."
     )
 
 
 @pytest.fixture(scope="session")
-def tdl_bin(tdl_target: str) -> Path:
-    del tdl_target
-    return _resolve_rust_binary(("TDLN_BIN",), "tdln")
+def tdl_bin() -> Path:
+    return _resolve_rust_binary("TDLN_BIN", "tdln")
 
 
 @pytest.fixture(scope="session")
-def tdl_mock_dc_bin(tdl_target: str) -> Path:
-    del tdl_target
-    return _resolve_rust_binary(("TDLN_MOCK_DC_BIN", "TDL_MOCK_DC_BIN"), "tdl-mock-dc")
+def tdl_mock_dc_bin() -> Path:
+    return _resolve_rust_binary("TDLN_MOCK_DC_BIN", "tdl-mock-dc")
 
 
 @pytest.fixture

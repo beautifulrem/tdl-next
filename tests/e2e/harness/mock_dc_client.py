@@ -48,12 +48,12 @@ def resolve_mock_dc_bin(binary_path: Path | str | None = None) -> Path:
             )
         return p
 
-    explicit = os.environ.get("TDLN_MOCK_DC_BIN") or os.environ.get("TDL_MOCK_DC_BIN")
+    explicit = os.environ.get("TDLN_MOCK_DC_BIN")
     if explicit:
         p = Path(explicit).expanduser().resolve()
         if not (p.is_file() and os.access(p, os.X_OK)):
             raise FileNotFoundError(
-                f"TDL_MOCK_DC_BIN={explicit!r} does not exist or is not executable"
+                f"TDLN_MOCK_DC_BIN={explicit!r} does not exist or is not executable"
             )
         return p
 
@@ -67,9 +67,9 @@ def resolve_mock_dc_bin(binary_path: Path | str | None = None) -> Path:
             return cand
 
     raise FileNotFoundError(
-        "TDL_MOCK_DC_BIN is not set and no binary was found at "
+        "TDLN_MOCK_DC_BIN is not set and no binary was found at "
         f"{candidates[0]} or {candidates[1]}. "
-        "Build it with `cargo build --bin tdl-mock-dc` or set TDL_MOCK_DC_BIN."
+        "Build it with `cargo build --bin tdl-mock-dc` or set TDLN_MOCK_DC_BIN."
     )
 
 

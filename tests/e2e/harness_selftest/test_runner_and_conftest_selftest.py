@@ -69,10 +69,10 @@ def test_binary_resolution_rejects_wrapper_scripts(tmp_path: Path, monkeypatch) 
     os.chmod(wrapper, 0o755)
     monkeypatch.setenv("TDLN_BIN", str(wrapper))
     with pytest.raises(pytest.fail.Exception, match="not a compiled executable"):
-        _resolve_rust_binary(("TDLN_BIN",), "tdln")
+        _resolve_rust_binary("TDLN_BIN", "tdln")
 
     monkeypatch.setenv("TDLN_BIN", sys.executable)
-    assert _resolve_rust_binary(("TDLN_BIN",), "tdln") == Path(sys.executable).resolve()
+    assert _resolve_rust_binary("TDLN_BIN", "tdln") == Path(sys.executable).resolve()
 
 
 def test_tdl_runner_json_jsonl_and_spawn_kill_cleanup(sandbox, tmp_path: Path) -> None:

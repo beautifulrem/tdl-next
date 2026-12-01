@@ -17,38 +17,34 @@ pytestmark = pytest.mark.tier1
 def test_f25_t1_extension_help_and_aliases_expose_safe_deprecation_guidance(
     runner: TdlRunner,
     sandbox: Sandbox,
-    tdl_target: str,
 ) -> None:
     for cmd in ("extension", "extensions", "ext"):
         res = runner.run([cmd, "--help"]).assert_ok()
         combined = (res.stdout + res.stderr).lower()
         assert "extension" in combined or "ext" in combined
-        if tdl_target != "go":
-            assert (
-                "deprecat" in combined
-                or "migrat" in combined
-                or "compatibility" in combined
-                or "native" in combined
-            ), f"Expected deprecation/migration guidance for `{cmd} --help`, got:\n{res.stdout}"
+        assert (
+            "deprecat" in combined
+            or "migrat" in combined
+            or "compatibility" in combined
+            or "native" in combined
+        ), f"Expected deprecation/migration guidance for `{cmd} --help`, got:\n{res.stdout}"
 
 
 def test_f25_t1_extension_list_and_ls_alias_do_not_crash_and_explain_migration(
     runner: TdlRunner,
     sandbox: Sandbox,
-    tdl_target: str,
 ) -> None:
     for args in (["extension", "list"], ["ext", "ls"]):
         res = runner.run(args)
         combined = (res.stdout + res.stderr).lower()
         assert "panicked at" not in combined
-        if tdl_target != "go":
-            assert (
-                "deprecat" in combined
-                or "migrat" in combined
-                or "unsupported" in combined
-                or "native" in combined
-                or "json" in combined
-            ), f"Expected migration guidance for `{args}`, got stdout={res.stdout!r}, stderr={res.stderr!r}"
+        assert (
+            "deprecat" in combined
+            or "migrat" in combined
+            or "unsupported" in combined
+            or "native" in combined
+            or "json" in combined
+        ), f"Expected migration guidance for `{args}`, got stdout={res.stdout!r}, stderr={res.stderr!r}"
 
 
 def test_f25_t1_legacy_installed_extension_directory_is_surfaced_safely(
@@ -79,7 +75,6 @@ def test_f25_t1_legacy_installed_extension_directory_is_surfaced_safely(
 def test_f25_t1_extension_dry_run_flags_accepted_without_side_effects(
     runner: TdlRunner,
     sandbox: Sandbox,
-    tdl_target: str,
 ) -> None:
     ext_root = sandbox.home / ".tdl-next" / "extensions"
     res_install = runner.run(["ext", "install", "--dry-run", "owner/tdl-whoami"])
@@ -92,16 +87,15 @@ def test_f25_t1_extension_dry_run_flags_accepted_without_side_effects(
     ), f"Expected extension/dry-run/deprecation output, got:\n{combined_install}"
     assert not (ext_root / "tdl-whoami").exists()
 
-    if tdl_target != "go":
-        res_remove = runner.run(["ext", "remove", "--dry-run", "whoami"])
-        combined_remove = res_remove.stdout + res_remove.stderr
-        assert combined_remove.strip(), "Expected non-empty output from `ext remove --dry-run`"
-        assert "panicked at" not in combined_remove.lower()
-        assert any(
-            kw in combined_remove.lower()
-            for kw in ("extension", "ext", "deprecat", "migrat", "dry", "whoami")
-        ), f"Expected extension/dry-run/deprecation output, got:\n{combined_remove}"
-        assert not ext_root.exists() or list(ext_root.iterdir()) == []
+    res_remove = runner.run(["ext", "remove", "--dry-run", "whoami"])
+    combined_remove = res_remove.stdout + res_remove.stderr
+    assert combined_remove.strip(), "Expected non-empty output from `ext remove --dry-run`"
+    assert "panicked at" not in combined_remove.lower()
+    assert any(
+        kw in combined_remove.lower()
+        for kw in ("extension", "ext", "deprecat", "migrat", "dry", "whoami")
+    ), f"Expected extension/dry-run/deprecation output, got:\n{combined_remove}"
+    assert not ext_root.exists() or list(ext_root.iterdir()) == []
 
 
 def test_f25_t1_no_color_guidance_stays_clean(

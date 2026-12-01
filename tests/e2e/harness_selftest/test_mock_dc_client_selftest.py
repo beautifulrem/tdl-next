@@ -90,13 +90,7 @@ def test_mock_dc_client_dto_and_helpers_unit(tmp_path: Path, monkeypatch: pytest
 
     missing_bin = tmp_path / "missing-tdl-mock-dc"
     monkeypatch.setenv("TDLN_MOCK_DC_BIN", str(missing_bin))
-    monkeypatch.delenv("TDL_MOCK_DC_BIN", raising=False)
-    with pytest.raises(FileNotFoundError):
-        resolve_mock_dc_bin()
-
-    monkeypatch.delenv("TDLN_MOCK_DC_BIN", raising=False)
-    monkeypatch.setenv("TDL_MOCK_DC_BIN", str(missing_bin))
-    with pytest.raises(FileNotFoundError):
+    with pytest.raises(FileNotFoundError, match="TDLN_MOCK_DC_BIN"):
         resolve_mock_dc_bin()
 
 

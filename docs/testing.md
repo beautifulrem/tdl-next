@@ -29,9 +29,9 @@ cargo deny check
 
 # Offline E2E harness selftests & Tiers 1-4
 cargo build --locked --bin tdln --bin tdl-mock-dc
-TDLN_BIN="$PWD/target/debug/tdln" TDL_MOCK_DC_BIN="$PWD/target/debug/tdl-mock-dc" \
+TDLN_BIN="$PWD/target/debug/tdln" TDLN_MOCK_DC_BIN="$PWD/target/debug/tdl-mock-dc" \
   ./tests/e2e/run_e2e.sh -m selftest -v
-TDLN_BIN="$PWD/target/debug/tdln" TDL_MOCK_DC_BIN="$PWD/target/debug/tdl-mock-dc" \
+TDLN_BIN="$PWD/target/debug/tdln" TDLN_MOCK_DC_BIN="$PWD/target/debug/tdl-mock-dc" \
   ./tests/e2e/run_e2e.sh -m "not live_telegram and not selftest" -v
 ```
 

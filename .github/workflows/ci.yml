@@ -207,11 +207,11 @@ jobs:
       - name: Run E2E harness selftests
         env:
           TDLN_BIN: ${{ github.workspace }}/target/debug/tdln
-          TDL_MOCK_DC_BIN: ${{ github.workspace }}/target/debug/tdl-mock-dc
+          TDLN_MOCK_DC_BIN: ${{ github.workspace }}/target/debug/tdl-mock-dc
         run: ./tests/e2e/run_e2e.sh -m selftest -v
 
       - name: Run E2E offline product suite (Tiers 1-4)
         env:
           TDLN_BIN: ${{ github.workspace }}/target/debug/tdln
-          TDL_MOCK_DC_BIN: ${{ github.workspace }}/target/debug/tdl-mock-dc
+          TDLN_MOCK_DC_BIN: ${{ github.workspace }}/target/debug/tdl-mock-dc
         run: ./tests/e2e/run_e2e.sh -m "not live_telegram and not selftest" -v
