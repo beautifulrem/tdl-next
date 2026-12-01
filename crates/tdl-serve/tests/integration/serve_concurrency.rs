@@ -249,10 +249,12 @@ async fn serve_singleflight_coalesces_concurrent_cold_ranges_and_sets_nosniff() 
         "concurrent cold-cache Range requests on block 0 must coalesce into 1 upstream getFile"
     );
 
-    // Verify nosniff across 200 index, 401, 404, 416, plus RFC 9110 MIME fallback & 255B filename cap.
+    // Verify nosniff and no-store across 200 index, 401, 404, 416, plus RFC 9110 MIME
+    // fallback & 255B filename cap.
     let r_401 = client.get(format!("{base}/")).send().await.expect("401");
     assert_eq!(r_401.status(), 401);
     assert_eq!(r_401.headers()["x-content-type-options"], "nosniff");
+    assert_eq!(r_401.headers()["cache-control"], "no-store");
 
     let r_idx = client
         .get(format!("{base}/"))
@@ -262,6 +264,12 @@ async fn serve_singleflight_coalesces_concurrent_cold_ranges_and_sets_nosniff() 
         .expect("idx");
     assert_eq!(r_idx.status(), 200);
     assert_eq!(r_idx.headers()["x-content-type-options"], "nosniff");
+    assert_eq!(r_idx.headers()["cache-control"], "private, no-store");
+    let idx_len = r_idx.headers()["content-length"].clone();
+    assert_eq!(
+        r_idx.bytes().await.expect("index body").len().to_string(),
+        idx_len.to_str().expect("content-length")
+    );
 
     let r_404 = client
         .get(format!("{base}/unknown"))
@@ -271,6 +279,7 @@ async fn serve_singleflight_coalesces_concurrent_cold_ranges_and_sets_nosniff() 
         .expect("404");
     assert_eq!(r_404.status(), 404);
     assert_eq!(r_404.headers()["x-content-type-options"], "nosniff");
+    assert_eq!(r_404.headers()["cache-control"], "private, no-store");
 
     let r_416 = client
         .get(format!("{base}/2001/22"))
@@ -281,6 +290,7 @@ async fn serve_singleflight_coalesces_concurrent_cold_ranges_and_sets_nosniff() 
         .expect("416");
     assert_eq!(r_416.status(), 416);
     assert_eq!(r_416.headers()["x-content-type-options"], "nosniff");
+    assert_eq!(r_416.headers()["cache-control"], "private, no-store");
 
     let r_meta = client
         .get(format!("{base}/2001/22"))
@@ -290,6 +300,7 @@ async fn serve_singleflight_coalesces_concurrent_cold_ranges_and_sets_nosniff() 
         .expect("2001/22");
     assert_eq!(r_meta.status(), 200);
     assert_eq!(r_meta.headers()["x-content-type-options"], "nosniff");
+    assert_eq!(r_meta.headers()["cache-control"], "private, no-store");
     assert_eq!(
         r_meta.headers()["content-type"],
         "application/octet-stream",
