@@ -7,7 +7,8 @@ use serde::Serialize;
 use tdl_core::{AppConfig, Namespace};
 use tdl_engine::{
     AuthSessionInfo, CancelToken, EngineError, EngineHandle, LoginStepOutcome, QrStepOutcome,
-    TdataAccountSelector, format_accounts_json, format_accounts_jsonl, format_accounts_table,
+    TdataAccountSelector, TwoFactorChallenge, format_accounts_json, format_accounts_jsonl,
+    format_accounts_table,
 };
 use zeroize::Zeroizing;
 
@@ -144,31 +145,12 @@ async fn run_login_desktop(
     )
     .await?;
 
-    let login_summary = LoginJsonSummary {
-        namespace: outcome.session.namespace.to_string(),
-        user_id: outcome.session.user_id,
-        username: outcome.session.username,
-        home_dc: outcome.session.home_dc,
-        method: "desktop",
-    };
-    if output.json || output.jsonl {
-        write_json(&output, &login_summary)?;
+    let note = if outcome.desktop_logged_out {
+        "Telegram Desktop signed out"
     } else {
-        write_stdout_line(&Paint::stdout(&output).receipt(
-            Outcome::Ok,
-            &format!("Logged in to namespace '{}'", outcome.session.namespace),
-            &[
-                format!("user {}", outcome.session.user_id),
-                format!("home DC {}", outcome.session.home_dc),
-                if outcome.desktop_logged_out {
-                    "Telegram Desktop signed out".into()
-                } else {
-                    String::new()
-                },
-            ],
-        ))?;
-    }
-    Ok(CliExit::Ok)
+        ""
+    };
+    emit_login_summary(&outcome.session, "desktop", note, output)
 }
 
 async fn run_login_code(
@@ -185,28 +167,38 @@ async fn run_login_code(
     {
         LoginStepOutcome::Success(info) => info,
         LoginStepOutcome::PasswordRequired(challenge) => {
-            if let Some(ref hint) = challenge.hint
-                && !hint.is_empty()
-            {
-                write_stderr_line(&format!("2FA password hint: {hint}"))?;
-            }
-            let password =
-                prompt_password_cancellable("Enter 2FA password: ", cancel, local_sig).await?;
-            run_cancellable(
-                cancel,
-                local_sig,
-                engine.login_password(&challenge, password.as_bytes()),
-            )
-            .await?
+            login_with_password(engine, &challenge, cancel, local_sig).await?
         }
     };
 
-    emit_login_summary(&info, "code", output)
+    emit_login_summary(&info, "code", "", output)
 }
 
+/// Shows the account's 2FA hint, asks for the password, and completes the login with it.
+async fn login_with_password(
+    engine: &EngineHandle,
+    challenge: &TwoFactorChallenge,
+    cancel: &CancelToken,
+    local_sig: &AtomicI32,
+) -> Result<AuthSessionInfo, CliError> {
+    if let Some(hint) = challenge.hint.as_deref().filter(|h| !h.is_empty()) {
+        write_stderr_line(&format!("2FA password hint: {hint}"))?;
+    }
+    let password = prompt_password_cancellable("Enter 2FA password: ", cancel, local_sig).await?;
+    run_cancellable(
+        cancel,
+        local_sig,
+        engine.login_password(challenge, password.as_bytes()),
+    )
+    .await
+}
+
+/// Prints the login result: the JSON summary, or a receipt line with `note` as its last
+/// detail (empty for none).
 fn emit_login_summary(
     info: &AuthSessionInfo,
     method: &'static str,
+    note: &str,
     output: OutputConfig,
 ) -> Result<CliExit, CliError> {
     let login_summary = LoginJsonSummary {
@@ -230,6 +222,7 @@ fn emit_login_summary(
                         .map(|u| format!("@{u}"))
                         .unwrap_or_default(),
                     format!("home DC {}", info.home_dc),
+                    note.to_string(),
                 ],
             ),
         )?;
@@ -280,19 +273,7 @@ async fn run_login_qr(
             }
             QrStepOutcome::PasswordRequired(challenge) => {
                 qr.clear();
-                if let Some(ref hint) = challenge.hint
-                    && !hint.is_empty()
-                {
-                    write_stderr_line(&format!("2FA password hint: {hint}"))?;
-                }
-                let password =
-                    prompt_password_cancellable("Enter 2FA password: ", cancel, local_sig).await?;
-                break run_cancellable(
-                    cancel,
-                    local_sig,
-                    engine.login_password(&challenge, password.as_bytes()),
-                )
-                .await?;
+                break login_with_password(engine, &challenge, cancel, local_sig).await?;
             }
             QrStepOutcome::Success(info) => {
                 qr.clear();
@@ -301,7 +282,7 @@ async fn run_login_qr(
         }
     };
 
-    emit_login_summary(&info, "qr", output)
+    emit_login_summary(&info, "qr", "", output)
 }
 
 pub async fn run_account(
