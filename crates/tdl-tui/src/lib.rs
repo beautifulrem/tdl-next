@@ -108,8 +108,6 @@ async fn run_tui_inner(
         worker_cancel.clone(),
     );
 
-    guard.terminal_mut().draw(|f| render(f, &mut app))?;
-
     let signals = EventSignals {
         #[cfg(unix)]
         sigint: Some(sigint),
@@ -274,7 +272,9 @@ where
     let mut tick_interval = tokio::time::interval(tick_dur);
     let mut metrics_interval =
         tokio::time::interval_at(tokio::time::Instant::now() + metrics_dur, metrics_dur);
-    let mut dirty = false;
+    // The first tick fires at once and paints the first frame inside the loop, so a failing
+    // draw returns through the caller's worker shutdown.
+    let mut dirty = true;
     let mut worker_closed = false;
     let mut last_draw = Instant::now();
     let mut last_qr_poll: Option<Instant> = None;
@@ -575,6 +575,61 @@ mod tests {
         // After `worker_closed` is set, metrics_interval stops dispatching refreshes.
         assert!(cmd_rx.try_recv().is_err());
         drop(ev_tx);
+        Ok(())
+    }
+
+    /// The loop paints the first frame itself, so a failing first draw ends the loop and
+    /// still reaches the worker shutdown after it.
+    #[tokio::test]
+    async fn event_loop_paints_the_first_frame_without_input()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let cfg = TuiConfig {
+            tick_rate: Duration::from_millis(20),
+            ..TuiConfig::default()
+        };
+        let mut app = TuiApp::new(cfg.clone(), TuiTheme::from_mode(TuiColorMode::Mono));
+        let mut terminal = Terminal::new(TestBackend::new(80, 24))?;
+        let (cmd_tx, _cmd_rx) = tokio::sync::mpsc::channel(8);
+        let (_update_tx, update_rx) = tokio::sync::mpsc::channel(8);
+        let mut worker = WorkerHandle {
+            cmd_tx,
+            update_rx,
+            join_handle: tokio::spawn(async {}),
+        };
+        let (_ev_tx, ev_rx) = tokio::sync::mpsc::channel(8);
+        let cancel = CancelToken::new();
+        let stop = cancel.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(60)).await;
+            stop.cancel();
+        });
+
+        let exit = run_event_loop_with_terminal(
+            &mut terminal,
+            &mut app,
+            &mut worker,
+            &cfg,
+            &cancel,
+            ev_rx,
+            EventSignals {
+                #[cfg(unix)]
+                sigint: None,
+                #[cfg(unix)]
+                sigterm: None,
+                #[cfg(unix)]
+                sighup: None,
+            },
+        )
+        .await?;
+        assert!(matches!(exit, TuiExit::Clean));
+        let screen: String = terminal
+            .backend()
+            .buffer()
+            .content()
+            .iter()
+            .map(|c| c.symbol())
+            .collect();
+        assert!(screen.contains("Transfers"), "no first frame:\n{screen}");
         Ok(())
     }
 
