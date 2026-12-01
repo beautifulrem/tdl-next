@@ -1,75 +1,11 @@
 use std::sync::Arc;
 
-use sha2::{Digest as _, Sha256};
 use tdl_protocol::{
     BackendConfig, FileLocation, ForwardRequest, GrammersBackend, MediaPool, MtprotoBackend,
     OriginRef, PeerIdKind, PeerRefData, ProtocolError, SendMediaRequest, SendTextRequest,
     UploadedFileDescriptor,
 };
 use tdl_testkit::{MockChannelSpec, MockChatSpec, MockTelegramCluster, MockUserSpec};
-
-#[tokio::test]
-async fn unauthed_harness_preauth_discovers_non_static_dcs_and_downloads_cdn() {
-    let cluster = MockTelegramCluster::start().await;
-    let payload = MockTelegramCluster::deterministic_bytes(256 * 1024, 0x42);
-    let loc = cluster.seed_file(9101, payload.clone()).await;
-    cluster
-        .faults
-        .update(|f| {
-            f.non_static_dc_options = true;
-            f.cdn_redirect_files.insert(9101);
-        })
-        .await;
-
-    let session = cluster.build_unauthed_client_session();
-    let backend = GrammersBackend::connect(
-        Arc::clone(&session),
-        BackendConfig {
-            endpoint_override: Some((1, cluster.dc1_primary.addr)),
-            test_dc_pubkey_pem: Some(cluster.dc_public_key_pem().to_string()),
-            test_cdn_pubkey_pem: Some(cluster.cdn_public_key_pem().to_string()),
-            ..BackendConfig::default()
-        },
-    )
-    .await
-    .expect("connect lazy");
-
-    let table = backend
-        .refresh_dc_config()
-        .await
-        .expect("refresh_dc_config");
-    assert!(table.primary_addr(2, false).is_some());
-    assert!(table.preferred_media_addr(1, false).is_some());
-    assert!(table.cdn_addr(203, false).is_some());
-
-    let lease = backend
-        .acquire_lane(1)
-        .await
-        .expect("acquire DC1 media lane");
-    assert!(lease.is_media_only);
-
-    let err = backend
-        .get_file_chunk(&lease, &loc, 0, 262_144, false, true, None)
-        .await
-        .expect_err("expected CdnRedirect");
-    let ProtocolError::CdnRedirect(redirect) = err else {
-        panic!("expected CdnRedirect, got {err:?}");
-    };
-    let cdn_chunk = backend
-        .get_cdn_file_chunk(&redirect, 1, 0, 262_144, false)
-        .await
-        .expect("CDN download with test_cdn_pubkey_pem");
-    assert_eq!(Sha256::digest(&cdn_chunk.bytes), Sha256::digest(&payload));
-
-    // Also verify DC2 media lane pre-auth + export/import auth works with non_static_dc_options.
-    let lease2 = backend
-        .acquire_lane(2)
-        .await
-        .expect("acquire DC2 media lane");
-    assert!(lease2.is_media_only);
-
-    backend.shutdown().await;
-}
 
 #[tokio::test]
 async fn concurrent_lane_and_import_auth_generate_one_key_per_dc() {

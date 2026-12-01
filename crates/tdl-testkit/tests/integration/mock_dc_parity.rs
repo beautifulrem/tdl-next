@@ -188,8 +188,11 @@ fn plain_dh_accepts_pq_inner_data_dc_and_temp_dc_variants() {
     let _ = TEST_DH_PRIME;
 }
 
+/// An unauthed session learns the other DCs from `help.getConfig` (non-static options
+/// included), opens media-only lanes on them, and follows both a `FILE_MIGRATE` to DC 4 and a
+/// CDN redirect.
 #[tokio::test]
-async fn dc4_discovery_migration_and_media_download() {
+async fn unauthed_session_discovers_dcs_and_follows_migrate_and_cdn_redirects() {
     let cluster = MockTelegramCluster::start().await;
     let ports = cluster.dc_ports();
     assert_eq!(ports.len(), 7);
@@ -201,6 +204,15 @@ async fn dc4_discovery_migration_and_media_download() {
         .seed_file_on_dc(44_001, payload.clone(), 4, None)
         .await;
     assert_eq!(loc.dc_id(), 4);
+    let cdn_payload = MockTelegramCluster::deterministic_bytes(256 * 1024, 0x42);
+    let cdn_loc = cluster.seed_file(9101, cdn_payload.clone()).await;
+    cluster
+        .faults
+        .update(|f| {
+            f.non_static_dc_options = true;
+            f.cdn_redirect_files.insert(9101);
+        })
+        .await;
 
     let session = cluster.build_unauthed_client_session();
     let backend = GrammersBackend::connect(
@@ -216,11 +228,33 @@ async fn dc4_discovery_migration_and_media_download() {
     .expect("connect");
 
     let table = backend.refresh_dc_config().await.expect("refresh dc");
+    assert!(table.primary_addr(2, false).is_some());
+    assert!(table.preferred_media_addr(1, false).is_some());
+    assert!(table.cdn_addr(203, false).is_some());
     assert!(table.primary_addr(4, false).is_some());
     assert!(table.preferred_media_addr(4, false).is_some());
 
-    // Asking DC 1 media lane for a file seeded on DC 4 returns FILE_MIGRATE_4 and records triggered_history.
     let dc1_lease = backend.acquire_lane(1).await.expect("dc1 lease");
+    assert!(dc1_lease.is_media_only);
+
+    // The DC 1 media lane redirects a CDN file; the CDN chunk verifies with test_cdn_pubkey_pem.
+    let err = backend
+        .get_file_chunk(&dc1_lease, &cdn_loc, 0, 262_144, false, true, None)
+        .await
+        .expect_err("expected CdnRedirect");
+    let ProtocolError::CdnRedirect(redirect) = err else {
+        panic!("expected CdnRedirect, got {err:?}");
+    };
+    let cdn_chunk = backend
+        .get_cdn_file_chunk(&redirect, 1, 0, 262_144, false)
+        .await
+        .expect("CDN download with test_cdn_pubkey_pem");
+    assert_eq!(
+        Sha256::digest(&cdn_chunk.bytes),
+        Sha256::digest(&cdn_payload)
+    );
+
+    // Asking DC 1 media lane for a file seeded on DC 4 returns FILE_MIGRATE_4 and records triggered_history.
     let err = backend
         .get_file_chunk(&dc1_lease, &loc, 0, 65_536, false, false, None)
         .await
@@ -240,6 +274,10 @@ async fn dc4_discovery_migration_and_media_download() {
         hist.iter()
             .any(|h| h == "upload.getFile@1:rpc_error:FILE_MIGRATE_4")
     );
+
+    // DC 2 media lane pre-auth + export/import auth also works with non-static options.
+    let dc2_lease = backend.acquire_lane(2).await.expect("dc2 lease");
+    assert!(dc2_lease.is_media_only);
 
     backend.shutdown().await;
 }
