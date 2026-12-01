@@ -644,7 +644,7 @@ impl InMemHooks for RefreshFloodHook {
         self.refreshes.fetch_add(1, Ordering::AcqRel);
         if self
             .floods
-            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |n| n.checked_sub(1))
+            .try_update(Ordering::AcqRel, Ordering::Acquire, |n| n.checked_sub(1))
             .is_ok()
         {
             return Some(Err(ProtocolError::FloodWait {
