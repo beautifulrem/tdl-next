@@ -36,7 +36,6 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 - Recovering a backup keeps the imported credentials when the final flush fails after the database import has committed, instead of restoring the old secrets.
 - TUI: aborting a pending QR-login poll (for example by switching accounts) no longer blocks later QR polls.
 - `chat ls` and the TUI chat list page from the right position when a private chat and a channel (or two channels) have last messages with the same id.
-- Connecting to a data center for the first time from two places at once (a media lane and a login or config refresh) creates one authorization key instead of two, one of which replaced the key the other had started using.
 - A task whose recorded size is out of range no longer makes every later database write fail until `tdln` restarts.
 - Startup recovery writes each task's state change in one transaction, so an error or crash during recovery can no longer leave a task queued that nothing asked to run.
 - TUI: two quick account switches no longer leave the screen on one account and background commands on another.
