@@ -175,9 +175,9 @@ impl TuiApp {
         }
     }
 
-    /// Clears cached per-account data (`dialogs`, `messages`, `history`, `persisted_tasks`,
-    /// `live_snapshots`, `pool_telemetry`, `rate_limits`, `doctor_report`, modals) for the
-    /// active namespace so private metadata never leaks across accounts.
+    /// Clears cached per-account data (`dialogs` with their messages, `history`,
+    /// `persisted_tasks`, other accounts' `live_snapshots`, network diagnostics, modals) so
+    /// private metadata never leaks across accounts.
     fn clear_active_account_data(&mut self, loading_dialogs: bool) {
         let ns = &self.active_namespace;
         self.live_snapshots.retain(|_, s| &s.namespace == ns);
@@ -205,7 +205,7 @@ impl TuiApp {
     }
 
     /// Switches the active account namespace, purging cached per-account UI state
-    /// (`dialogs`, `messages`, `history`, `persisted_tasks`, modals) so private data
+    /// (`dialogs` with their messages, `history`, `persisted_tasks`, modals) so private data
     /// from the previous namespace never leaks across accounts.
     pub fn switch_namespace(&mut self, ns: Namespace) -> UiCommand {
         self.active_namespace = ns.clone();
@@ -216,9 +216,9 @@ impl TuiApp {
         UiCommand::SwitchNamespace(ns)
     }
 
-    /// Periodic tick hook: advances spinners and samples throughput for the Network sparkline.
-    /// Advances animation time and the throughput history. Returns true when an info
-    /// toast expired, so the caller redraws.
+    /// Periodic tick hook: advances the tick count behind spinners, samples throughput for
+    /// the Network chart and starts the fireworks once the last active transfer finishes.
+    /// Returns true when an info toast expired, so the caller redraws.
     pub fn on_tick(&mut self) -> bool {
         self.ticks = self.ticks.wrapping_add(1);
         let info = self

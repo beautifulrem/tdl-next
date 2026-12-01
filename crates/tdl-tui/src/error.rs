@@ -5,7 +5,7 @@ use thiserror::Error;
 pub enum TuiExit {
     /// User quit cleanly (`q`).
     Clean,
-    /// Terminated via OS signal (`2` for `SIGINT`, `15` for `SIGTERM`).
+    /// Terminated via OS signal (`2` for `SIGINT`, `15` for `SIGTERM`, `1` for `SIGHUP`).
     Interrupted { signal: i32 },
 }
 

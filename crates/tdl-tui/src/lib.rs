@@ -1,6 +1,6 @@
 #![forbid(unsafe_code)]
 
-//! Fullscreen Ratatui + Crossterm TUI (`F28`) for TDL Next.
+//! Fullscreen Ratatui + Crossterm TUI for TDL Next.
 //!
 //! Provides a non-blocking, crash-safe terminal interface over [`tdl_engine::EngineHandle`]
 //! and [`tdl_storage::StorageHandle`] with 6 views (`Transfers`, `Queue`, `History`,

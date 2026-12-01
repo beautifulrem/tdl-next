@@ -50,7 +50,7 @@ pub async fn run(
         &local_sig,
     )
     .await?;
-    // Retire the bootstrap signal watcher task so `run_tui`'s own signal handlers own SIGINT/SIGTERM.
+    // Retire the bootstrap signal watcher task so the TUI's own signal handlers own SIGINT/SIGTERM.
     boot_cancel.cancel();
 
     if let Some(sig) = interrupted_signal(&local_sig) {
