@@ -550,7 +550,8 @@ impl Worker {
         let _ = self.storage.flush().await;
         match self.build_engine_for(&ns).await {
             Ok((new_eng, new_backend)) => {
-                quiesce_worker_tasks(&mut self.tasks, &self.engine, &self.storage).await;
+                quiesce_worker_tasks(&mut self.tasks, &self.engine, &self.storage, QUIESCE_DRAIN)
+                    .await;
                 self.swap_engine_backend(new_eng, new_backend).await;
                 self.ns = ns;
                 self.spawn_namespace_refresh();
@@ -607,7 +608,13 @@ impl Worker {
                 let _ = self.storage.flush().await;
                 match self.build_engine_for(&self.ns.clone()).await {
                     Ok((new_eng, new_backend)) => {
-                        quiesce_worker_tasks(&mut self.tasks, &self.engine, &self.storage).await;
+                        quiesce_worker_tasks(
+                            &mut self.tasks,
+                            &self.engine,
+                            &self.storage,
+                            QUIESCE_DRAIN,
+                        )
+                        .await;
                         self.swap_engine_backend(new_eng, new_backend).await;
                     }
                     Err(_) if self.cancel.is_cancelled() => return ControlFlow::Break(()),
@@ -635,7 +642,7 @@ impl Worker {
     async fn logout(&mut self, ns: Option<Namespace>) -> ControlFlow<()> {
         let target_is_active = ns.as_ref().is_none_or(|n| n == &self.ns);
         if target_is_active {
-            quiesce_worker_tasks(&mut self.tasks, &self.engine, &self.storage).await;
+            quiesce_worker_tasks(&mut self.tasks, &self.engine, &self.storage, QUIESCE_DRAIN).await;
         }
         let temp = if target_is_active {
             None
@@ -757,7 +764,7 @@ impl Worker {
             }
         }
 
-        quiesce_worker_tasks(&mut self.tasks, &self.engine, &self.storage).await;
+        quiesce_worker_tasks(&mut self.tasks, &self.engine, &self.storage, EXIT_DRAIN).await;
         if let Some(sb) = self.managed_backend {
             sb.shutdown().await;
         }
@@ -770,8 +777,11 @@ enum TaskControlAction {
 }
 
 /// Bounded wait for in-flight tasks to wind down after cancellation before
-/// remaining tasks are aborted during namespace switch, logout, or shutdown.
+/// remaining tasks are aborted during a namespace switch or logout.
 const QUIESCE_DRAIN: Duration = Duration::from_secs(2);
+/// The same wait when the worker exits. A cancelled download settles within milliseconds;
+/// a hung Telegram read would otherwise hold quitting up for the whole drain.
+pub(crate) const EXIT_DRAIN: Duration = Duration::from_millis(200);
 
 fn login_error_message(err: &tdl_engine::EngineError) -> String {
     match err {
@@ -784,10 +794,11 @@ async fn quiesce_worker_tasks(
     bg_tasks: &mut JoinSet<()>,
     engine: &EngineHandle,
     storage: &StorageHandle,
+    drain: Duration,
 ) {
     engine.persist_resolved_peers().await;
     engine.cancel_all().await;
-    let _ = tokio::time::timeout(QUIESCE_DRAIN, async {
+    let _ = tokio::time::timeout(drain, async {
         while bg_tasks.join_next().await.is_some() {}
     })
     .await;

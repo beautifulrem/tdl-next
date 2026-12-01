@@ -125,12 +125,16 @@ async fn run_tui_inner(
     exit
 }
 
+/// How long quitting waits for the worker: its exit drain plus room to flush storage and
+/// close its connections before the task is aborted.
+const WORKER_SHUTDOWN: Duration = worker::EXIT_DRAIN.saturating_add(Duration::from_millis(200));
+
 async fn shutdown_worker(
     worker_cancel: &CancelToken,
     join_handle: &mut tokio::task::JoinHandle<()>,
 ) {
     worker_cancel.cancel();
-    if tokio::time::timeout(Duration::from_millis(400), &mut *join_handle)
+    if tokio::time::timeout(WORKER_SHUTDOWN, &mut *join_handle)
         .await
         .is_err()
     {
@@ -572,6 +576,112 @@ mod tests {
         assert!(cmd_rx.try_recv().is_err());
         drop(ev_tx);
         Ok(())
+    }
+
+    /// Quitting while a Telegram read hangs (here a stalled `messages.getDialogs`) must still
+    /// let the worker finish its exit sequence and flush storage rather than be aborted
+    /// mid-drain.
+    #[tokio::test]
+    async fn shutdown_worker_lets_the_worker_flush_while_a_read_hangs() {
+        use tdl_core::{AppConfig, TransferKind, TransferState, TransferTask};
+        use tdl_engine::EngineConfig;
+        use tdl_protocol::{BackendConfig, MediaPool, MtprotoBackend};
+        use tdl_storage::{SecretBackendMode, SecretStore, StorageOptions};
+        use tdl_testkit::{GenericFaultAction, GenericFaultRule, MockTelegramCluster};
+
+        let cluster = MockTelegramCluster::start().await;
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let storage = StorageHandle::open(StorageOptions::in_data_dir(&tmp.path().join("state")))
+            .await
+            .expect("open storage");
+        let secrets = SecretStore::open(
+            &tmp.path().join("state"),
+            SecretBackendMode::EncryptedFileOnly,
+        )
+        .expect("open secrets");
+        let app = AppConfig::default();
+        let backend = Arc::new(
+            GrammersBackend::connect(
+                cluster.build_client_session(),
+                BackendConfig {
+                    max_lanes_per_dc: app.pool_size,
+                    ..BackendConfig::default()
+                },
+            )
+            .await
+            .expect("connect backend"),
+        );
+        let engine = Arc::new(
+            EngineHandle::open(
+                EngineConfig::from_app_config(app).expect("engine config"),
+                storage,
+                secrets,
+                Arc::clone(&backend) as Arc<dyn MtprotoBackend>,
+                backend as Arc<dyn MediaPool>,
+            )
+            .await
+            .expect("open engine"),
+        );
+
+        // The worker's own storage only flushes when asked to.
+        let mut opts = StorageOptions::in_data_dir(&tmp.path().join("worker"));
+        opts.bitmap_flush_interval = Duration::from_secs(60);
+        opts.bitmap_flush_batch_size = 1000;
+        let worker_storage = StorageHandle::open(opts)
+            .await
+            .expect("open worker storage");
+        let mut task = TransferTask::new(
+            tdl_core::Namespace::default(),
+            TransferKind::Download,
+            1_048_576,
+            1_700_000_000,
+        );
+        task.state = TransferState::Paused;
+        worker_storage.upsert_task(&task).await.expect("seed task");
+
+        let worker_cancel = CancelToken::new();
+        let mut worker = spawn_worker(
+            engine,
+            worker_storage.clone(),
+            TuiConfig::default(),
+            worker_cancel.clone(),
+        );
+        cluster
+            .faults
+            .update(|f| {
+                f.generic_rules.push(GenericFaultRule {
+                    rpc_name: "messages.getDialogs".to_string(),
+                    dc_id: None,
+                    file_id: None,
+                    participant_filter: None,
+                    action: GenericFaultAction::Stall,
+                    remaining: Some(1),
+                    code: 420,
+                    message: String::new(),
+                    stall_ms: 10_000,
+                    then_rules: Vec::new(),
+                });
+            })
+            .await;
+        worker
+            .cmd_tx
+            .send(UiCommand::LoadDialogs)
+            .await
+            .expect("send load dialogs");
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        worker_storage
+            .mark_chunk_done(task.id, 1_048_576, 0, 262_144, None, 1_700_000_010)
+            .await
+            .expect("mark chunk");
+        assert_eq!(worker_storage.metrics().pending_overlay_bitmaps, 1);
+
+        shutdown_worker(&worker_cancel, &mut worker.join_handle).await;
+        assert_eq!(
+            worker_storage.metrics().pending_overlay_bitmaps,
+            0,
+            "the worker must reach its storage flush before shutdown gives up on it"
+        );
+        worker_storage.shutdown().await.expect("shutdown storage");
     }
 
     #[tokio::test]
