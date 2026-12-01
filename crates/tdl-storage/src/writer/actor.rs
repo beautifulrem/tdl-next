@@ -44,15 +44,15 @@ pub(crate) fn run_writer_actor(
     let mut sidecar_ready = false;
 
     loop {
-        let next_cmd = if pending.is_empty() {
+        let cmd = if pending.is_empty() {
             match rt.block_on(rx.recv()) {
-                Some(cmd) => Some(cmd),
+                Some(cmd) => cmd,
                 None => break,
             }
         } else {
             let now = Instant::now();
             if now >= flush_deadline {
-                run_background_flush(
+                let _ = flush_and_reschedule(
                     &mut conn,
                     &mut pending,
                     &mut pending_ops,
@@ -65,7 +65,7 @@ pub(crate) fn run_writer_actor(
             }
             let remaining = flush_deadline - now;
             match rt.block_on(tokio::time::timeout(remaining, rx.recv())) {
-                Ok(Some(cmd)) => Some(cmd),
+                Ok(Some(cmd)) => cmd,
                 Ok(None) => {
                     let _ = flush_pending_bitmaps(
                         &mut conn,
@@ -77,7 +77,7 @@ pub(crate) fn run_writer_actor(
                     break;
                 }
                 Err(_) => {
-                    run_background_flush(
+                    let _ = flush_and_reschedule(
                         &mut conn,
                         &mut pending,
                         &mut pending_ops,
@@ -89,10 +89,6 @@ pub(crate) fn run_writer_actor(
                     continue;
                 }
             }
-        };
-
-        let Some(cmd) = next_cmd else {
-            break;
         };
 
         match cmd {
@@ -119,7 +115,7 @@ pub(crate) fn run_writer_actor(
                     Ok(true) => {
                         pending_ops += 1;
                         if pending_ops >= cfg.flush_batch_size {
-                            run_background_flush(
+                            let _ = flush_and_reschedule(
                                 &mut conn,
                                 &mut pending,
                                 &mut pending_ops,
@@ -138,32 +134,24 @@ pub(crate) fn run_writer_actor(
                 }
             }
             other => {
-                if !pending.is_empty() {
-                    match flush_pending_bitmaps(
+                if !pending.is_empty()
+                    && let Err(e) = flush_and_reschedule(
                         &mut conn,
                         &mut pending,
                         &mut pending_ops,
                         &cfg,
                         &mut sidecar_ready,
-                    ) {
-                        Ok(()) => {
-                            consecutive_flush_errors = 0;
-                            flush_deadline = Instant::now() + cfg.flush_interval;
-                        }
-                        Err(e) => {
-                            if let WriteCommand::Shutdown { reply } = other {
-                                drop(conn);
-                                let _ = reply.send(Err(e));
-                                return;
-                            }
-                            consecutive_flush_errors = consecutive_flush_errors.saturating_add(1);
-                            let backoff =
-                                next_flush_backoff(cfg.flush_interval, consecutive_flush_errors);
-                            flush_deadline = Instant::now() + backoff;
-                            reply_flush_error(other, e);
-                            continue;
-                        }
+                        &mut flush_deadline,
+                        &mut consecutive_flush_errors,
+                    )
+                {
+                    if let WriteCommand::Shutdown { reply } = other {
+                        drop(conn);
+                        let _ = reply.send(Err(e));
+                        return;
                     }
+                    reply_flush_error(other, e);
+                    continue;
                 }
 
                 match other {
@@ -190,7 +178,9 @@ fn next_flush_backoff(base: Duration, consecutive_errors: u32) -> Duration {
         .min(Duration::from_secs(2))
 }
 
-fn run_background_flush(
+/// Flushes the pending bitmaps and schedules the next timed flush: one interval away after a
+/// success, or an exponential backoff after a failure, whose entries stay pending for the retry.
+fn flush_and_reschedule(
     conn: &mut Connection,
     pending: &mut HashMap<TransferId, PendingBitmap>,
     pending_ops: &mut usize,
@@ -198,8 +188,9 @@ fn run_background_flush(
     sidecar_ready: &mut bool,
     flush_deadline: &mut Instant,
     consecutive_flush_errors: &mut u32,
-) {
-    match flush_pending_bitmaps(conn, pending, pending_ops, cfg, sidecar_ready) {
+) -> Result<(), StorageError> {
+    let res = flush_pending_bitmaps(conn, pending, pending_ops, cfg, sidecar_ready);
+    match &res {
         Ok(()) => {
             *consecutive_flush_errors = 0;
             *flush_deadline = Instant::now() + cfg.flush_interval;
@@ -216,6 +207,7 @@ fn run_background_flush(
             );
         }
     }
+    res
 }
 
 fn decrement_or_remove_overlay(overlay: &OverlayMap, task_id: TransferId, ops: usize) {
