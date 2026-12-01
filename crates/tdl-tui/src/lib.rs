@@ -629,16 +629,17 @@ mod tests {
         assert!(!app.dialogs_loading);
         assert!(app.status.as_ref().is_some_and(|s| s.is_error));
         assert!(matches!(cmd_rx.try_recv(), Ok(UiCommand::RefreshTasks)));
-        assert!(cmd_rx.try_recv().is_err(), "the switch never reached the worker");
+        assert!(
+            cmd_rx.try_recv().is_err(),
+            "the switch never reached the worker"
+        );
 
         // With room in the queue the retry is sent and waits for the worker to confirm.
         let cmd = app.switch_namespace(other.clone());
         dispatch_user_command(&worker, &mut app, &mut worker_closed, cmd).await;
         assert_eq!(app.active_namespace, other);
         assert_eq!(app.switching_from, Some(start));
-        assert!(
-            matches!(cmd_rx.try_recv(), Ok(UiCommand::SwitchNamespace(ns)) if ns == other)
-        );
+        assert!(matches!(cmd_rx.try_recv(), Ok(UiCommand::SwitchNamespace(ns)) if ns == other));
     }
 
     /// Quitting while a Telegram read hangs (here a stalled `messages.getDialogs`) must still
