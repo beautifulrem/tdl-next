@@ -532,6 +532,33 @@ mod tests {
     }
 
     #[test]
+    fn reserved_filename_chars_are_rejected_or_replaced_everywhere() {
+        for ch in ['/', '\\', '<', '>', ':', '"', '|', '?', '*'] {
+            let name = format!("a{ch}b");
+            assert!(
+                matches!(
+                    validate_path_segment(&name),
+                    Err(CoreError::InvalidFilename(_))
+                ),
+                "{ch:?} must be rejected"
+            );
+            assert_eq!(
+                sanitize_filename_component(&name, 64).expect("sanitize"),
+                "a_b"
+            );
+            assert_eq!(crate::template::tpl_filenamify(&name, None), "a!b");
+        }
+        for ch in ['-', '_', '.', '#', '\'', '[', '(', '+'] {
+            let name = format!("a{ch}b");
+            assert!(validate_path_segment(&name).is_ok(), "{ch:?} is allowed");
+            assert_eq!(
+                sanitize_filename_component(&name, 64).expect("sanitize"),
+                name
+            );
+        }
+    }
+
+    #[test]
     fn rejects_and_strips_unicode_bidi_controls() {
         let spoofed = "invoice_\u{202E}fdp.exe";
         assert!(matches!(
