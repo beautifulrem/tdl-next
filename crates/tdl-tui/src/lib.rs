@@ -487,10 +487,7 @@ async fn dispatch_user_command(
                 Ok(Ok(())) => {}
                 Ok(Err(_)) => *worker_closed = true,
                 Err(_) => {
-                    app.status = Some(StatusBanner {
-                        is_error: true,
-                        message: "Worker queue busy; please retry action".to_string(),
-                    });
+                    app.set_status(true, "Worker queue busy; please retry action");
                 }
             }
         }

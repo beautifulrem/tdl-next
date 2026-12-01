@@ -7,7 +7,7 @@ use ratatui::layout::Rect;
 use zeroize::Zeroizing;
 
 use crate::config::TuiView;
-use crate::state::{AuthModal, ChatsPaneFocus, StatusBanner, TuiApp, UiCommand};
+use crate::state::{AuthModal, ChatsPaneFocus, TuiApp, UiCommand};
 use crate::text::sanitize_single_line;
 
 impl TuiApp {
@@ -22,13 +22,13 @@ impl TuiApp {
     fn open_sign_in(&mut self, modal: AuthModal, start: Option<UiCommand>) -> Option<UiCommand> {
         let refresh = self.set_view(TuiView::Accounts);
         if self.active_account_authenticated() {
-            self.status = Some(StatusBanner {
-                is_error: true,
-                message: format!(
+            self.set_status(
+                true,
+                &format!(
                     "{} is already signed in. Add another account with `tdln -n <name> tui`.",
                     self.active_namespace
                 ),
-            });
+            );
             return refresh;
         }
         self.status = None;
@@ -160,10 +160,10 @@ impl TuiApp {
             }
             KeyCode::Char('t') => {
                 self.theme = self.theme.toggled();
-                self.status = Some(StatusBanner {
-                    is_error: false,
-                    message: format!("Theme switched to {}", self.theme.color_mode.label()),
-                });
+                self.set_status(
+                    false,
+                    &format!("Theme switched to {}", self.theme.color_mode.label()),
+                );
                 None
             }
             KeyCode::Char('R') => match self.active_view {
@@ -365,20 +365,20 @@ impl TuiApp {
                     .get(self.accounts_selected)
                     .map(|a| a.namespace.clone())?;
                 if self.pending_namespace_switch {
-                    self.status = Some(StatusBanner {
-                        is_error: false,
-                        message: format!(
+                    self.set_status(
+                        false,
+                        &format!(
                             "Still switching to '{}'; try again once it has loaded",
                             self.active_namespace
                         ),
-                    });
+                    );
                     return None;
                 }
                 if target_ns == self.active_namespace {
-                    self.status = Some(StatusBanner {
-                        is_error: false,
-                        message: format!("'{target_ns}' is already the active namespace"),
-                    });
+                    self.set_status(
+                        false,
+                        &format!("'{target_ns}' is already the active namespace"),
+                    );
                     return None;
                 }
                 Some(self.switch_namespace(target_ns))

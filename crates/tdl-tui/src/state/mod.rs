@@ -211,10 +211,7 @@ impl TuiApp {
         self.active_namespace = ns.clone();
         self.pending_namespace_switch = true;
         self.clear_active_account_data(true);
-        self.status = Some(StatusBanner {
-            is_error: false,
-            message: format!("Switched active namespace to '{ns}'"),
-        });
+        self.set_status(false, &format!("Switched active namespace to '{ns}'"));
         self.clamp_selections();
         UiCommand::SwitchNamespace(ns)
     }
@@ -415,8 +412,8 @@ impl TuiApp {
         }
     }
 
-    /// Single-line status banner shared by notice and error events.
-    fn set_status(&mut self, is_error: bool, message: &str) {
+    /// Shows `message` in the status banner, flattened to one line.
+    pub(crate) fn set_status(&mut self, is_error: bool, message: &str) {
         self.status = Some(StatusBanner {
             is_error,
             message: sanitize_single_line(message),
@@ -524,13 +521,13 @@ impl TuiApp {
                     self.auth_modal = None;
                     self.dialogs_error = None;
                 }
-                self.status = Some(StatusBanner {
-                    is_error: false,
-                    message: format!(
+                self.set_status(
+                    false,
+                    &format!(
                         "Authenticated ns '{}' (user {})",
                         info.namespace, info.user_id
                     ),
-                });
+                );
             }
             WorkerUpdate::EngineSnapshot(snap) => {
                 for t in snap.tasks {
@@ -611,38 +608,34 @@ impl TuiApp {
                 if outcome.session.namespace == self.active_namespace {
                     self.auth_modal = None;
                 }
-                self.status = Some(StatusBanner {
-                    is_error: false,
-                    message: format!(
+                self.set_status(
+                    false,
+                    &format!(
                         "Imported tdata account {} into ns '{}'",
                         outcome.session.user_id, outcome.session.namespace
                     ),
-                });
+                );
             }
             WorkerUpdate::LoggedOut(summary) => {
                 if summary.namespace == self.active_namespace {
                     self.live_snapshots.clear();
                     self.clear_active_account_data(false);
                 }
-                self.status = Some(StatusBanner {
-                    is_error: false,
-                    message: format!(
+                self.set_status(
+                    false,
+                    &format!(
                         "Logged out ns '{}' (remote={}, local_purged={})",
                         summary.namespace, summary.remote_logged_out, summary.local_purged
                     ),
-                });
+                );
             }
             WorkerUpdate::StatusBanner { is_error, message } => {
-                let clean = sanitize_single_line(&message);
                 if is_error
                     && let Some(AuthModal::QrLogin { status, .. }) = self.auth_modal.as_mut()
                 {
-                    *status = clean.clone();
+                    *status = sanitize_single_line(&message);
                 }
-                self.status = Some(StatusBanner {
-                    is_error,
-                    message: clean,
-                });
+                self.set_status(is_error, &message);
             }
         }
         self.clamp_selections();
@@ -682,10 +675,8 @@ impl TuiApp {
                 })
                 .collect();
         } else if let Some(ref err) = self.dialogs_error {
-            self.status = Some(StatusBanner {
-                is_error: true,
-                message: format!("Refresh dialogs failed: {}", sanitize_single_line(err)),
-            });
+            let message = format!("Refresh dialogs failed: {err}");
+            self.set_status(true, &message);
         }
     }
 
@@ -778,13 +769,13 @@ impl TuiApp {
             QrStepOutcome::Success(info) => {
                 self.auth_modal = None;
                 self.dialogs_error = None;
-                self.status = Some(StatusBanner {
-                    is_error: false,
-                    message: format!(
+                self.set_status(
+                    false,
+                    &format!(
                         "QR login succeeded for ns '{}' (user {})",
                         info.namespace, info.user_id
                     ),
-                });
+                );
             }
         }
     }
@@ -805,10 +796,7 @@ impl TuiApp {
         self.auth_pending = false;
         self.show_help = false;
         self.auth_modal = Some(modal);
-        self.status = Some(StatusBanner {
-            is_error: false,
-            message: message.to_string(),
-        });
+        self.set_status(false, message);
     }
 }
 
