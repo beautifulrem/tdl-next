@@ -15,7 +15,7 @@ use grammers_crypto::AuthKey;
 use grammers_tl_types::{self as tl, Identifiable};
 use tokio::net::TcpListener;
 
-use tdl_protocol::{FileLocation, TdlSession};
+use tdl_protocol::{BackendConfig, FileLocation, TdlSession};
 
 pub use faults::{FaultRule, FaultScript, GenericFaultAction, GenericFaultRule};
 pub use state::{MockAuditEntry, MockRequestRecord, TcpMetricsSnapshot};
@@ -175,6 +175,17 @@ impl MockTelegramCluster {
     /// Returns the PEM-encoded test RSA public key for CDN DC 203.
     pub fn cdn_public_key_pem(&self) -> &str {
         &self.shared.cdn_rsa_key.pkcs1_pem
+    }
+
+    /// Returns `base` pointed at this cluster: DC 1 resolves to the mock primary and the test
+    /// RSA keys for its DCs and CDN DC 203 are trusted. Every other field comes from `base`.
+    pub fn backend_config(&self, base: BackendConfig) -> BackendConfig {
+        BackendConfig {
+            endpoint_override: Some((1, self.dc1_primary.addr)),
+            test_dc_pubkey_pem: Some(self.dc_public_key_pem().to_string()),
+            test_cdn_pubkey_pem: Some(self.cdn_public_key_pem().to_string()),
+            ..base
+        }
     }
 
     /// Creates an unauthenticated [`TdlSession`] seeded only with DC 1 primary endpoint (`auth_key: None`)

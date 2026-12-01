@@ -295,12 +295,7 @@ async fn check_password_accepts_non_empty_srp_when_password_none_and_arbitrary_a
     let session = cluster.build_unauthed_client_session();
     let backend = GrammersBackend::connect(
         Arc::clone(&session),
-        BackendConfig {
-            endpoint_override: Some((1, cluster.dc1_primary.addr)),
-            test_dc_pubkey_pem: Some(cluster.dc_public_key_pem().to_string()),
-            test_cdn_pubkey_pem: Some(cluster.cdn_public_key_pem().to_string()),
-            ..BackendConfig::default()
-        },
+        cluster.backend_config(BackendConfig::default()),
     )
     .await
     .expect("connect");

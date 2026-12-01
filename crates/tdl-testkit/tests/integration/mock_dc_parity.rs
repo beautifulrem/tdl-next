@@ -217,12 +217,7 @@ async fn unauthed_session_discovers_dcs_and_follows_migrate_and_cdn_redirects() 
     let session = cluster.build_unauthed_client_session();
     let backend = GrammersBackend::connect(
         Arc::clone(&session),
-        BackendConfig {
-            endpoint_override: Some((1, cluster.dc1_primary.addr)),
-            test_dc_pubkey_pem: Some(cluster.dc_public_key_pem().to_string()),
-            test_cdn_pubkey_pem: Some(cluster.cdn_public_key_pem().to_string()),
-            ..BackendConfig::default()
-        },
+        cluster.backend_config(BackendConfig::default()),
     )
     .await
     .expect("connect");
@@ -370,12 +365,7 @@ async fn audit_log_wrappers_takeout_lifecycle_and_import_auth() {
     let session = cluster.build_unauthed_client_session();
     let backend = GrammersBackend::connect(
         Arc::clone(&session),
-        BackendConfig {
-            endpoint_override: Some((1, cluster.dc1_primary.addr)),
-            test_dc_pubkey_pem: Some(cluster.dc_public_key_pem().to_string()),
-            test_cdn_pubkey_pem: Some(cluster.cdn_public_key_pem().to_string()),
-            ..BackendConfig::default()
-        },
+        cluster.backend_config(BackendConfig::default()),
     )
     .await
     .expect("connect");
