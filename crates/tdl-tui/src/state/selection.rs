@@ -1,5 +1,3 @@
-use std::collections::HashMap;
-
 use tdl_core::brand::state_label;
 use tdl_core::{TransferId, TransferState, TransferTask};
 use tdl_engine::TaskProgressSnapshot;
@@ -13,38 +11,25 @@ use super::types::{AccountEntry, ChatEntry, ChatsPaneFocus, task_name};
 impl TuiApp {
     /// Active transfers shown in View 1 (`Transfers`), sorted deterministically and filtered.
     pub fn filtered_active_transfers(&self) -> Vec<TaskProgressSnapshot> {
-        let mut by_id: HashMap<TransferId, TaskProgressSnapshot> = HashMap::new();
-        for (id, snap) in &self.live_snapshots {
-            if snap.namespace == self.active_namespace && snap.state.is_active() {
-                by_id.insert(*id, snap.clone());
-            }
-        }
-        for (id, task) in &self.persisted_tasks {
-            if !self.live_snapshots.contains_key(id)
-                && task.namespace == self.active_namespace
-                && task.state.is_active()
-            {
-                by_id.entry(*id).or_insert_with(|| TaskProgressSnapshot {
-                    task_id: task.id,
-                    namespace: task.namespace.clone(),
-                    kind: task.kind,
-                    state: task.state,
-                    bytes_done: task.bitmap.completed_bytes(),
-                    total_bytes: task.bitmap.total_size(),
-                    chunks_done: 0,
-                    total_chunks: 0,
-                    bytes_per_sec: 0,
-                    eta_seconds: None,
-                    active_workers: 0,
-                    target_workers: 0,
-                    updated_at_ms: task.updated_at_ms,
-                });
-            }
-        }
         let q = self.filter_query.trim().to_ascii_lowercase();
-        let mut items: Vec<TaskProgressSnapshot> = by_id
-            .into_values()
-            .filter(|snap| self.task_matches_filter(&q, snap.task_id, snap.state))
+        let (live, persisted) = self.active_transfer_rows(&q);
+        let mut items: Vec<TaskProgressSnapshot> = live
+            .cloned()
+            .chain(persisted.map(|task| TaskProgressSnapshot {
+                task_id: task.id,
+                namespace: task.namespace.clone(),
+                kind: task.kind,
+                state: task.state,
+                bytes_done: task.bitmap.completed_bytes(),
+                total_bytes: task.bitmap.total_size(),
+                chunks_done: 0,
+                total_chunks: 0,
+                bytes_per_sec: 0,
+                eta_seconds: None,
+                active_workers: 0,
+                target_workers: 0,
+                updated_at_ms: task.updated_at_ms,
+            }))
             .collect();
         // Creation order keeps rows still while progress updates stream in.
         items.sort_by_key(|s| {
@@ -205,26 +190,32 @@ impl TuiApp {
     }
 
     fn active_transfer_count(&self, q_lower: &str) -> usize {
-        let from_live = self
-            .live_snapshots
-            .iter()
-            .filter(|(id, snap)| {
-                snap.namespace == self.active_namespace
-                    && snap.state.is_active()
-                    && self.task_matches_filter(q_lower, **id, snap.state)
-            })
-            .count();
-        let from_persisted = self
-            .persisted_tasks
-            .iter()
-            .filter(|(id, task)| {
-                !self.live_snapshots.contains_key(id)
-                    && task.namespace == self.active_namespace
-                    && task.state.is_active()
-                    && self.task_matches_filter(q_lower, **id, task.state)
-            })
-            .count();
-        from_live + from_persisted
+        let (live, persisted) = self.active_transfer_rows(q_lower);
+        live.count() + persisted.count()
+    }
+
+    /// The Transfers rows matching `q_lower`: the active account's unfinished tasks with live
+    /// progress, then those only stored (another process runs them). Counting walks these
+    /// without building the rows, since selections are clamped on every frame.
+    fn active_transfer_rows<'a>(
+        &'a self,
+        q_lower: &'a str,
+    ) -> (
+        impl Iterator<Item = &'a TaskProgressSnapshot>,
+        impl Iterator<Item = &'a TransferTask>,
+    ) {
+        let live = self.live_snapshots.values().filter(move |snap| {
+            snap.namespace == self.active_namespace
+                && snap.state.is_active()
+                && self.task_matches_filter(q_lower, snap.task_id, snap.state)
+        });
+        let persisted = self.persisted_tasks.values().filter(move |task| {
+            !self.live_snapshots.contains_key(&task.id)
+                && task.namespace == self.active_namespace
+                && task.state.is_active()
+                && self.task_matches_filter(q_lower, task.id, task.state)
+        });
+        (live, persisted)
     }
 
     fn queue_task_count(&self, q_lower: &str) -> usize {
