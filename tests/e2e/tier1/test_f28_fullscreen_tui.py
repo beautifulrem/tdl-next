@@ -6,9 +6,10 @@ from pathlib import Path
 
 import pytest
 
-from harness.mock_dc_client import MultiDcMockCluster
+from harness.mock_dc_client import MockUpdateServer, MultiDcMockCluster
 from harness.pty_driver import PtySession
-from helpers_cluster import bootstrap_authenticated_cluster
+from helpers_cluster import bootstrap_authenticated_cluster, copy_tdl_to_sandbox
+from helpers_update import notice_env, request_paths
 from helpers_pty import (
     make_clean_pty_env,
     seed_download_files,
@@ -284,3 +285,48 @@ def test_f28_t1_chats_media_browser_lazy_load(
             assert rc == 0
             assert pty_sess.screen.exited_alt_screen_cleanly is True
             assert pty_sess.slave_termios_is_canonical_echo() is True
+
+
+def test_f28_t1_tui_offers_a_newer_release_and_installs_it(runner, sandbox) -> None:
+    """The TUI checks for a release in the background, shows a banner, and its dialog
+    installs that exact tag and says a restart is needed."""
+    payload = b"#!/bin/sh\necho mock-tdl-tui-v9.9.9\n"
+    local_bin, local_runner = copy_tdl_to_sandbox(runner, "tui_update_bin")
+    try:
+        with (
+            MultiDcMockCluster() as cluster,
+            MockUpdateServer(tag_name="v9.9.9", payload_bytes=payload) as srv,
+        ):
+            bootstrap_authenticated_cluster(runner, cluster)
+            env = notice_env(sandbox, None, srv.base_url, cluster.dc_map_env())
+            with PtySession(
+                [str(local_bin), "tui", "--no-animation"],
+                env=env,
+                cwd=sandbox.workdir,
+                cols=100,
+                rows=30,
+            ) as pty_sess:
+                pty_sess.read_until(
+                    re.compile(r"tdln 9\.9\.9 is available · you have \S+ +u update   U dismiss"),
+                    timeout=15.0,
+                    on_screen=True,
+                )
+                pty_sess.send_key("u")
+                pty_sess.read_until(
+                    re.compile(r"Enter update now   s skip 9\.9\.9   Esc later"),
+                    timeout=5.0,
+                    on_screen=True,
+                )
+                pty_sess.send_key("Enter")
+                screen = pty_sess.read_until(
+                    re.compile(r"Installed tdln 9\.9\.9"), timeout=20.0, on_screen=True
+                )
+                assert "Restart tdln to use it" in screen
+                assert "tdln 9.9.9 installed · restart tdln to use it" in screen
+                pty_sess.send_key("q")
+                assert pty_sess.wait(timeout=5.0) == 0
+            assert local_bin.read_bytes() == payload
+            assert "/repos/beautifulrem/tdl-next/releases/tags/v9.9.9" in request_paths(srv)
+    finally:
+        local_runner.cleanup()
+
