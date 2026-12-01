@@ -4,7 +4,7 @@ use std::time::Duration;
 use sha2::{Digest as _, Sha256};
 use tdl_protocol::{
     BackendConfig, FileLocation, HistoryQuery, MediaPool, MtprotoBackend, OriginRef, PeerIdKind,
-    PeerRefData, ProtocolError, ProxyConfig, TakeoutConfig, validate_download_chunk,
+    PeerRefData, ProtocolError, ProxyConfig, TakeoutConfig,
 };
 use tdl_testkit::mock_dc::MockMessageSpec;
 use tdl_testkit::{MockHttpProxy, MockHttpsProxy, MockSocks5Proxy, MockTelegramCluster};
@@ -115,20 +115,6 @@ async fn poc_2_multi_dc_file_migrate_exports_and_imports_auth() {
     assert!(dc2_log.iter().any(|r| r.constructor_id == 0xa57a_7dad)); // auth.importAuthorization
 
     backend.shutdown().await;
-}
-
-#[test]
-fn poc_3_chunk_alignment_rejects_1mib_and_boundary_crossing() {
-    assert!(matches!(
-        validate_download_chunk(0, 1_048_576, false),
-        Err(ProtocolError::InvalidChunkSpec(_))
-    ));
-    assert!(matches!(
-        validate_download_chunk(1_044_480, 8192, false),
-        Err(ProtocolError::InvalidChunkSpec(_))
-    ));
-    assert!(validate_download_chunk(0, 524_288, false).is_ok());
-    assert!(validate_download_chunk(524_288, 524_288, false).is_ok());
 }
 
 #[tokio::test]

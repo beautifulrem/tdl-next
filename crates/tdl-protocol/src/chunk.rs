@@ -142,17 +142,29 @@ mod tests {
 
     #[test]
     fn rejects_one_mib_chunk_and_accepts_512_kib() {
-        assert!(validate_download_chunk(0, 1_048_576, false).is_err());
-        assert!(validate_download_chunk(0, 1_048_576, true).is_err());
+        assert!(matches!(
+            validate_download_chunk(0, 1_048_576, false),
+            Err(ProtocolError::InvalidChunkSpec(_))
+        ));
+        assert!(matches!(
+            validate_download_chunk(0, 1_048_576, true),
+            Err(ProtocolError::InvalidChunkSpec(_))
+        ));
         assert!(validate_download_chunk(0, MAX_DOWNLOAD_CHUNK_SIZE, false).is_ok());
         assert!(validate_download_chunk(524_288, MAX_DOWNLOAD_CHUNK_SIZE, false).is_ok());
     }
 
     #[test]
     fn rejects_crossing_1mib_boundary() {
-        assert!(validate_download_chunk(1_044_480, 8192, false).is_err());
+        assert!(matches!(
+            validate_download_chunk(1_044_480, 8192, false),
+            Err(ProtocolError::InvalidChunkSpec(_))
+        ));
         assert!(validate_download_chunk(1_044_480, 4096, false).is_ok());
-        assert!(validate_download_chunk(1_047_552, 2048, true).is_err());
+        assert!(matches!(
+            validate_download_chunk(1_047_552, 2048, true),
+            Err(ProtocolError::InvalidChunkSpec(_))
+        ));
     }
 
     #[test]
