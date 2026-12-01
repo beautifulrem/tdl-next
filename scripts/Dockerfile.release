@@ -25,7 +25,8 @@ WORKDIR /downloads
 ENV HOME=/home/tdln \
     SSL_CERT_FILE=/etc/ssl/certs/ca-certificates.crt \
     TDLN_DATA_DIR=/data \
-    TDLN_DISABLE_KEYRING=1
+    TDLN_DISABLE_KEYRING=1 \
+    TDLN_INSTALL_CHANNEL=docker
 
 VOLUME ["/data", "/downloads"]
 ENTRYPOINT ["tdln"]

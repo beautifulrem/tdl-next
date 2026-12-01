@@ -13,10 +13,11 @@ const PLATFORM_PACKAGES = {
   "win32-x64": { pkg: "tdl-next-windows-x64", bin: "tdln.exe" }
 };
 
+// Returns the binary to run and whether it is this package's own platform binary.
 function resolveBinaryPath() {
   const override = process.env.TDLN_BINARY_PATH;
   if (override && fs.existsSync(override)) {
-    return override;
+    return { binPath: override, fromPackage: false };
   }
 
   const key = `${process.platform}-${process.arch}`;
@@ -33,7 +34,7 @@ function resolveBinaryPath() {
     const pkgJsonPath = require.resolve(`${target.pkg}/package.json`);
     const candidate = path.join(path.dirname(pkgJsonPath), "bin", target.bin);
     if (fs.existsSync(candidate)) {
-      return candidate;
+      return { binPath: candidate, fromPackage: true };
     }
   } catch (_) {
     // Fall through to actionable error below.
@@ -46,10 +47,14 @@ function resolveBinaryPath() {
   process.exit(1);
 }
 
-const binPath = resolveBinaryPath();
+const { binPath, fromPackage } = resolveBinaryPath();
+// Tells tdln it was installed through npm, so its update notice suggests the package
+// manager's command instead of replacing the binary inside node_modules.
+const env = fromPackage ? { ...process.env, TDLN_INSTALL_CHANNEL: "npm" } : process.env;
 const child = spawnSync(binPath, process.argv.slice(2), {
   stdio: "inherit",
-  windowsHide: true
+  windowsHide: true,
+  env
 });
 
 if (child.error) {
