@@ -136,9 +136,34 @@ pub fn should_use_big_file(total_size: u64) -> bool {
 
 #[cfg(test)]
 mod tests {
+    use grammers_mtproto::MAX_REQUEST_SIZE;
+    use grammers_tl_types::{self as tl, Serializable as _};
     use proptest::prelude::*;
 
     use super::*;
+
+    /// Serialized size of an `upload.getFile` response carrying `part_len` bytes, including
+    /// the `rpc_result#f35c6d01` constructor (4 B) and `req_msg_id` (8 B) that wrap it.
+    fn rpc_result_len_for_file_part(part_len: usize) -> usize {
+        let file = tl::enums::upload::File::File(tl::types::upload::File {
+            r#type: tl::enums::storage::FileType::FilePartial,
+            mtime: 1_700_000_000,
+            bytes: vec![0u8; part_len],
+        });
+        12 + file.to_bytes().len()
+    }
+
+    #[test]
+    fn one_mib_file_part_overflows_the_mtproto_frame_and_512_kib_fits() {
+        assert!(
+            rpc_result_len_for_file_part(ONE_MIB as usize) > MAX_REQUEST_SIZE,
+            "1 MiB response must exceed grammers-mtproto MAX_REQUEST_SIZE"
+        );
+        assert!(
+            rpc_result_len_for_file_part(MAX_DOWNLOAD_CHUNK_SIZE as usize) <= MAX_REQUEST_SIZE,
+            "a MAX_DOWNLOAD_CHUNK_SIZE response must fit in one grammers-mtproto frame"
+        );
+    }
 
     #[test]
     fn rejects_one_mib_chunk_and_accepts_512_kib() {
