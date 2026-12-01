@@ -104,10 +104,12 @@ impl CliError {
                 | ProtocolError::PasswordRequired { .. }
                 | ProtocolError::InvalidCode
                 | ProtocolError::InvalidPassword { .. } => CliExit::Auth,
-                ProtocolError::InvalidChunkSpec(_) | ProtocolError::InvalidLink(_) => {
-                    CliExit::Usage
+                ProtocolError::InvalidChunkSpec(_)
+                | ProtocolError::InvalidLink(_)
+                | ProtocolError::InvalidInput(_) => CliExit::Usage,
+                ProtocolError::NotFound(_) | ProtocolError::CdnHashMismatch { .. } => {
+                    CliExit::Integrity
                 }
-                ProtocolError::NotFound(_) => CliExit::Integrity,
                 ProtocolError::PermissionDenied(_)
                 | ProtocolError::ForwardsRestricted
                 | ProtocolError::DropAuthorForbidden => CliExit::Storage,
@@ -197,8 +199,12 @@ pub fn tui_exit_to_cli(exit: TuiExit) -> CliExit {
 
 #[cfg(test)]
 mod tests {
+    use std::io::{Error as IoError, ErrorKind};
+
     use super::{CliError, CliExit};
-    use tdl_core::CoreError;
+    use tdl_core::{CoreError, TransferId, TransferState};
+    use tdl_engine::EngineError;
+    use tdl_protocol::{CdnRedirectInfo, ProtocolError};
     use tdl_storage::StorageError;
 
     #[test]
@@ -206,15 +212,220 @@ mod tests {
         assert!(std::mem::size_of::<CliError>() <= 128);
     }
 
+    fn s() -> String {
+        "x".to_string()
+    }
+
+    fn core_table() -> Vec<(CoreError, CliExit)> {
+        use CliExit::{Storage, Usage};
+        vec![
+            (
+                CoreError::InvalidStateTransition { from: s(), to: s() },
+                Usage,
+            ),
+            (CoreError::InvalidChunkSpec(s()), Usage),
+            (CoreError::UnsafePath(s()), Storage),
+            (CoreError::InvalidFilename(s()), Storage),
+            (CoreError::InvalidExport(s()), Usage),
+            (CoreError::InvalidLink(s()), Usage),
+            (CoreError::InvalidConfig(s()), Usage),
+            (CoreError::InvalidNamespace(s()), Usage),
+            (CoreError::TemplateError(s()), Usage),
+            (CoreError::TdataError(s()), Usage),
+            (CoreError::Io(s()), Storage),
+        ]
+    }
+
+    fn storage_table() -> Vec<(StorageError, CliExit)> {
+        use CliExit::{Auth, Storage};
+        let mut table = vec![
+            (StorageError::UnsafePath(s()), Storage),
+            (
+                StorageError::InsecurePermissions {
+                    path: s(),
+                    detail: s(),
+                },
+                Storage,
+            ),
+            (StorageError::DatabaseCorrupted(s()), Storage),
+            (StorageError::Sqlite(s()), Storage),
+            (StorageError::ActorClosed, Storage),
+            (StorageError::SecretStoreUnavailable(s()), Storage),
+            (StorageError::SecretNotFound(s()), Auth),
+            (StorageError::VaultCorrupted(s()), Storage),
+            (StorageError::BackupFormat(s()), Storage),
+            (StorageError::BackupTooLarge { limit_bytes: 1 }, Storage),
+            (StorageError::BackupAuthFailed, Storage),
+            (StorageError::Io(s()), Storage),
+        ];
+        table.extend(
+            core_table()
+                .into_iter()
+                .map(|(err, code)| (StorageError::Domain(err), code)),
+        );
+        table
+    }
+
+    fn protocol_table() -> Vec<(ProtocolError, CliExit)> {
+        use CliExit::{Auth, Integrity, Network, Storage, Usage};
+        let redirect = CdnRedirectInfo {
+            dc_id: 1,
+            file_token: Vec::new(),
+            encryption_key: [0; 32],
+            encryption_iv: [0; 16],
+            file_hashes: Vec::new(),
+            location: None,
+        };
+        vec![
+            (
+                ProtocolError::FloodWait {
+                    seconds: 1,
+                    premium: false,
+                },
+                Network,
+            ),
+            (
+                ProtocolError::DcFloodWait {
+                    dc_id: 1,
+                    seconds: 1,
+                    premium: false,
+                },
+                Network,
+            ),
+            (ProtocolError::SlowmodeWait { seconds: 1 }, Network),
+            (ProtocolError::FileMigrate { dc_id: 1 }, Network),
+            (ProtocolError::PhoneMigrate { dc_id: 1 }, Network),
+            (ProtocolError::NetworkMigrate { dc_id: 1 }, Network),
+            (ProtocolError::UserMigrate { dc_id: 1 }, Network),
+            (ProtocolError::FileReferenceExpired, Network),
+            (ProtocolError::CdnRedirect(Box::new(redirect)), Network),
+            // A CDN chunk whose SHA-256 does not match is an integrity failure.
+            (
+                ProtocolError::CdnHashMismatch {
+                    offset: 0,
+                    limit: 1,
+                },
+                Integrity,
+            ),
+            (ProtocolError::AuthKeyDuplicated, Auth),
+            (ProtocolError::TakeoutInitDelay { seconds: 1 }, Network),
+            (ProtocolError::SignUpRequired, Auth),
+            (ProtocolError::PasswordRequired { hint: None }, Auth),
+            (ProtocolError::InvalidCode, Auth),
+            (ProtocolError::InvalidPassword { hint: None }, Auth),
+            (ProtocolError::InvalidChunkSpec(s()), Usage),
+            (ProtocolError::InvalidLink(s()), Usage),
+            (ProtocolError::ProxyError(s()), Network),
+            (ProtocolError::TransientDisconnect(s()), Network),
+            (ProtocolError::PermissionDenied(s()), Storage),
+            (ProtocolError::ForwardsRestricted, Storage),
+            (ProtocolError::DropAuthorForbidden, Storage),
+            (ProtocolError::NotFound(s()), Integrity),
+            // An unclassified HTTP 400 RPC error: the server rejected the input.
+            (ProtocolError::InvalidInput(s()), Usage),
+            (ProtocolError::ProtocolViolation(s()), Network),
+        ]
+    }
+
+    fn engine_table() -> Vec<(EngineError, CliExit)> {
+        use CliExit::{Auth, General, Integrity, Network, Storage, Usage};
+        vec![
+            (EngineError::Canceled, General),
+            (EngineError::InvalidInput(s()), Usage),
+            (EngineError::UnsafePath(s()), Storage),
+            (EngineError::NotFound(s()), Integrity),
+            (EngineError::PermissionDenied(s()), Storage),
+            (EngineError::AuthError(s()), Auth),
+            (EngineError::InvalidPassword { hint: None }, Auth),
+            (
+                EngineError::RateLimited {
+                    seconds: 1,
+                    premium: false,
+                },
+                Network,
+            ),
+            (EngineError::Protocol(s()), Network),
+            (EngineError::Storage(s()), Storage),
+            (
+                EngineError::DiskFull {
+                    path: s(),
+                    detail: s(),
+                },
+                Storage,
+            ),
+            (EngineError::Io(s()), Storage),
+            (EngineError::Integrity(s()), Integrity),
+            (
+                EngineError::InvalidState(TransferId::new(), TransferState::Running),
+                Integrity,
+            ),
+        ]
+    }
+
+    /// Every error variant against the exit code `docs/cli.md` gives its category.
     #[test]
-    fn core_error_from_conversion_preserves_exit_codes() {
-        let usage = CliError::from(CoreError::InvalidNamespace("bad".into()));
-        assert_eq!(usage.exit_code(None), CliExit::Usage);
+    fn every_error_variant_exits_with_its_documented_code() {
+        let mut table: Vec<(CliError, CliExit)> = vec![
+            (CliError::BrokenPipe, CliExit::Ok),
+            (CliError::Signal(1), CliExit::SigHup),
+            (CliError::Signal(2), CliExit::SigInt),
+            (CliError::Signal(15), CliExit::SigTerm),
+            (CliError::Signal(9), CliExit::General),
+            (CliError::Usage(s()), CliExit::Usage),
+            (CliError::General(s()), CliExit::General),
+            (IoError::from(ErrorKind::BrokenPipe).into(), CliExit::Ok),
+            (IoError::other("disk").into(), CliExit::Storage),
+        ];
+        table.extend(core_table().into_iter().map(|(e, c)| (e.into(), c)));
+        table.extend(storage_table().into_iter().map(|(e, c)| (e.into(), c)));
+        table.extend(protocol_table().into_iter().map(|(e, c)| (e.into(), c)));
+        table.extend(engine_table().into_iter().map(|(e, c)| (e.into(), c)));
+        #[cfg(feature = "serve")]
+        {
+            use tdl_serve::ServeError;
+            let addr = std::net::SocketAddr::from(([127, 0, 0, 1], 1));
+            table.extend([
+                (
+                    ServeError::Bind {
+                        addr,
+                        source: IoError::from(ErrorKind::AddrInUse),
+                    }
+                    .into(),
+                    CliExit::Network,
+                ),
+                (ServeError::InvalidConfig(s()).into(), CliExit::Usage),
+                (
+                    ServeError::Storage(StorageError::Sqlite(s())).into(),
+                    CliExit::Storage,
+                ),
+                (
+                    ServeError::Io(IoError::other("io")).into(),
+                    CliExit::Network,
+                ),
+                (ServeError::Http(s()).into(), CliExit::Network),
+            ]);
+            table.extend(
+                engine_table()
+                    .into_iter()
+                    .map(|(e, c)| (ServeError::Engine(e).into(), c)),
+            );
+        }
+        #[cfg(feature = "tui")]
+        table.push((tdl_tui::TuiError::NotATty.into(), CliExit::Usage));
 
-        let unsafe_path = CliError::from(CoreError::UnsafePath("../escape".into()));
-        assert_eq!(unsafe_path.exit_code(None), CliExit::Storage);
+        let wrong: Vec<String> = table
+            .iter()
+            .filter(|(err, want)| err.exit_code(None) != *want)
+            .map(|(err, want)| format!("{err:?}: got {:?}, want {want:?}", err.exit_code(None)))
+            .collect();
+        assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+    }
 
-        let wrapped_io = CliError::from(StorageError::from(CoreError::Io("disk".into())));
-        assert_eq!(wrapped_io.exit_code(None), CliExit::Storage);
+    #[test]
+    fn a_canceled_operation_exits_with_the_signal_that_canceled_it() {
+        let canceled = CliError::Engine(EngineError::Canceled);
+        assert_eq!(canceled.exit_code(Some(2)), CliExit::SigInt);
+        assert_eq!(canceled.exit_code(Some(15)), CliExit::SigTerm);
+        assert_eq!(canceled.exit_code(None), CliExit::General);
     }
 }
