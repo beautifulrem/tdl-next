@@ -1,8 +1,18 @@
 mod archive;
+mod channel;
 mod client;
+mod notice;
 mod verify;
 
 pub use archive::{extract_binary_from_targz, extract_binary_from_zip};
+pub use channel::{
+    INSTALL_CHANNEL_ENV, InstallChannel, NodeManager, NodeScope, UpdateRoute,
+    detect_install_channel,
+};
+pub use notice::{
+    NO_UPDATE_CHECK_ENV, NOTICE_STATE_FILE, NoticeState, UpdateNotice, UpdateNotifier,
+    fetch_latest_stable, is_newer_stable, update_check_disabled_by_env,
+};
 pub use verify::{
     UpdatePublicKey, VersionCompare, asset_name_for, compare_update_versions, parse_checksums_txt,
 };
@@ -126,8 +136,9 @@ pub(crate) async fn check_update(
     if cancel.is_cancelled() {
         return Err(EngineError::Canceled);
     }
-    let has_custom_base = has_custom_update_base(engine, opts.base_url.as_deref());
-    let client = build_update_http_client(engine, has_custom_base).await?;
+    let app = &engine.config().app;
+    let has_custom_base = has_custom_update_base(app, opts.base_url.as_deref());
+    let client = build_update_http_client(app, has_custom_base).await?;
     check_update_with_client(engine, &client, &opts, cancel).await
 }
 
@@ -142,8 +153,9 @@ async fn check_update_with_client(
     }
 
     let (asset_name, _) = asset_name_for(std::env::consts::OS, std::env::consts::ARCH)?;
+    let app = &engine.config().app;
     let release_url = build_release_url(
-        engine,
+        app,
         opts.base_url.as_deref(),
         opts.target_version.as_deref(),
     )?;
@@ -161,7 +173,7 @@ async fn check_update_with_client(
     .await
     {
         Err(EngineError::NotFound(_)) if opts.target_version.is_none() => {
-            let list_url = build_release_list_url(engine, opts.base_url.as_deref())?;
+            let list_url = build_release_list_url(app, opts.base_url.as_deref())?;
             let releases = fetch_release_metadata::<Vec<GithubRelease>>(
                 client,
                 &list_url,
@@ -246,8 +258,9 @@ pub(crate) async fn apply_update(
     .await
     .map_err(|e| EngineError::Io(format!("preflight executable task panicked: {e}")))??;
 
-    let has_custom_base = has_custom_update_base(engine, opts.base_url.as_deref());
-    let client = build_update_http_client(engine, has_custom_base).await?;
+    let app = &engine.config().app;
+    let has_custom_base = has_custom_update_base(app, opts.base_url.as_deref());
+    let client = build_update_http_client(app, has_custom_base).await?;
     let check = check_update_with_client(engine, &client, &opts, cancel).await?;
 
     if !check.update_available && !opts.force {
