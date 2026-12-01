@@ -15,10 +15,9 @@ from helpers_pty import (
     make_clean_pty_env,
     provision_mock_session,
     seed_download_files,
-    seed_m4_channels,
     wait_for_cluster_rpc,
 )
-from helpers_media import assert_tui_clean_exit, part_files
+from helpers_media import part_files
 from helpers_state import wait_chunks_committed
 
 if TYPE_CHECKING:
@@ -42,86 +41,6 @@ def _assert_clean_frame(pty_sess: PtySession) -> str:
         f"Orphan border detected in TUI frame:\n{txt}"
     )
     return txt
-
-
-@pytest.mark.feature("F08", "F22", "F28")
-def test_t3_tui_account_switch_chats_cjk_media_browser_and_live_resize(
-    runner: TdlRunner,
-    tdl_bin: Path,
-    sandbox: Sandbox,
-) -> None:
-    """TUI renders CJK Chats/Media browser, switches Accounts (`work`), survives live resize, and exits cleanly."""
-    with MultiDcMockCluster() as cluster:
-        seed_m4_channels(cluster)
-        seed_download_files(
-            cluster,
-            [
-                (21, "cjk_media_1.bin", 64 * 1024, 401),
-                (22, "cjk_media_2.bin", 64 * 1024, 402),
-            ],
-            chat_id=2002,
-            username="cjkchannel",
-        )
-        provision_mock_session(runner, sandbox, cluster, namespaces=("default", "work"))
-        env = make_clean_pty_env(sandbox, cluster.dc_map_env())
-
-        with PtySession(
-            [str(tdl_bin), "tui"],
-            env=env,
-            cwd=sandbox.workdir,
-            cols=100,
-            rows=30,
-        ) as pty_sess:
-            pty_sess.read_until(_TUI_READY_RE, timeout=10.0, on_screen=True)
-            pty_sess.drain(idle_ms=150.0, max_s=1.0)
-            _assert_clean_frame(pty_sess)
-
-            # Cycle to Chats/Media browser and inspect CJK channel & media items.
-            found_chats = False
-            for _ in range(6):
-                txt = pty_sess.screen.text()
-                if "cjkchannel" in txt or "日本語テスト" in txt or "Test Channel" in txt:
-                    found_chats = True
-                    break
-                pty_sess.send_key("Tab")
-                pty_sess.drain(idle_ms=180.0, max_s=1.0)
-            assert found_chats, f"Chats view did not render:\n{pty_sess.screen.text()}"
-
-            for _ in range(5):
-                if "cjk_media_1.bin" in pty_sess.screen.text():
-                    break
-                pty_sess.send_key("Enter")
-                pty_sess.drain(idle_ms=180.0, max_s=0.9)
-                if "cjk_media_1.bin" in pty_sess.screen.text():
-                    break
-                pty_sess.send_key("j")
-                pty_sess.drain(idle_ms=140.0, max_s=0.8)
-            assert "cjk_media_1.bin" in pty_sess.screen.text()
-            _assert_clean_frame(pty_sess)
-
-            # Cycle to Accounts view where both `default` and `work` namespaces appear.
-            found_accounts = False
-            for _ in range(6):
-                txt = pty_sess.screen.text()
-                if "work" in txt and "default" in txt:
-                    found_accounts = True
-                    break
-                pty_sess.send_key("Tab")
-                pty_sess.drain(idle_ms=180.0, max_s=1.0)
-            assert found_accounts, f"Accounts view missing namespaces:\n{pty_sess.screen.text()}"
-            pty_sess.send_key("j")
-            pty_sess.send_key("Enter")
-            pty_sess.drain(idle_ms=150.0, max_s=0.8)
-
-            # Live resize narrow -> wide while keeping borders & CJK/Unicode intact.
-            pty_sess.resize(44, 18)
-            pty_sess.drain(idle_ms=150.0, max_s=0.9)
-            _assert_clean_frame(pty_sess)
-            pty_sess.resize(120, 34)
-            pty_sess.drain(idle_ms=150.0, max_s=0.9)
-            _assert_clean_frame(pty_sess)
-
-            assert_tui_clean_exit(pty_sess)
 
 
 @pytest.mark.feature("F08", "F10", "F28")

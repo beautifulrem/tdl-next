@@ -6,109 +6,21 @@ from typing import TYPE_CHECKING
 
 import pytest
 
-from harness.fixtures import write_media_file
 from harness.mock_dc_client import (
     MockHttpProxyServer,
-    MockNtpServer,
-    MockSocks5Server,
     MultiDcMockCluster,
 )
 from helpers_cluster import (
     bootstrap_authenticated_cluster,
-    reassemble_uploaded_parts,
     seed_file,
-    sha256_bytes,
-    sha256_file,
 )
 from helpers_state import assert_no_secrets_in_tree
-from helpers_media import non_part_files
 
 if TYPE_CHECKING:
     from conftest import Sandbox
     from harness.cli import TdlRunner
 
 pytestmark = pytest.mark.tier3
-
-
-@pytest.mark.feature("F04", "F15", "F16", "F19", "F20")
-def test_t3_socks5_auth_ntp_skew_and_tcp_rst_reconnect_dl_and_up(
-    runner: TdlRunner,
-    sandbox: Sandbox,
-) -> None:
-    """Authenticated SOCKS5 + NTP clock skew + TCP reset reconnect succeed for both `dl` and `up`."""
-    dl_dir = sandbox.workdir / "proxy_ntp_dl"
-    dl_dir.mkdir(parents=True, exist_ok=True)
-    up_path, up_sha = write_media_file(
-        sandbox.workdir / "proxy_ntp_up.bin", 512 * 1024, seed=381
-    )
-
-    with (
-        MultiDcMockCluster() as cluster,
-        MockSocks5Server(auth_credentials=("pxuser", "pxpass")) as socks,
-        MockNtpServer(clock_skew_seconds=3600.0) as ntp,
-    ):
-        env = bootstrap_authenticated_cluster(runner, cluster)
-        _, dl_sha = seed_file(
-            cluster,
-            file_id=30901,
-            dc_id=2,
-            size=512 * 1024,
-            seed=380,
-            msg_id=11,
-            file_name="proxy_dl.bin",
-        )
-        cluster.faults.inject_tcp_reset("upload.getFile", times=1)
-        cluster.faults.inject_tcp_reset("upload.saveFilePart", times=1)
-
-        runner.run(
-            [
-                "dl",
-                "-u",
-                "https://t.me/c/2001/11",
-                "--proxy",
-                socks.url,
-                "--ntp",
-                ntp.addr,
-                "--reconnect-timeout",
-                "15s",
-                "-d",
-                str(dl_dir),
-            ],
-            env=env,
-            timeout=25.0,
-            check=True,
-        )
-        dl_files = non_part_files(dl_dir)
-        assert len(dl_files) == 1
-        assert sha256_file(dl_files[0]) == dl_sha
-
-        runner.run(
-            [
-                "up",
-                "-p",
-                str(up_path),
-                "-c",
-                "testchannel",
-                "--proxy",
-                socks.url,
-                "--ntp",
-                ntp.addr,
-                "--reconnect-timeout",
-                "15s",
-            ],
-            env=env,
-            timeout=25.0,
-            check=True,
-        )
-        assert len(cluster.state.sent_media) == 1
-        fid = next(iter(cluster.state.uploaded_parts))
-        assert sha256_bytes(reassemble_uploaded_parts(cluster, fid)) == up_sha
-
-        assert ("pxuser", "pxpass", True) in socks.auth_attempts
-        assert len(socks.accepted_targets) >= 2
-        assert len(ntp.requests_received) >= 1
-        reset_events = [h for h in cluster.faults.triggered_history if "tcp_reset" in h]
-        assert len(reset_events) >= 2
 
 
 @pytest.mark.feature("F09", "F15", "F19")

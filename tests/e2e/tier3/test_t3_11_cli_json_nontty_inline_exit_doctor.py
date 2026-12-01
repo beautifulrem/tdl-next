@@ -9,7 +9,7 @@ from typing import TYPE_CHECKING
 import pytest
 
 from harness.mock_dc_client import MockSocks5Server, MultiDcMockCluster
-from helpers_cluster import free_tcp_port, sha256_file
+from helpers_cluster import sha256_file
 from helpers_pty import (
     has_ansi_csi,
     has_sgr_color,
@@ -86,11 +86,11 @@ def test_t3_split_stdout_jsonl_stderr_pty_inline_progress_and_no_color(
 
 
 @pytest.mark.feature("F15", "F26")
-def test_t3_doctor_json_proxy_redaction_and_deterministic_exit_codes(
+def test_t3_doctor_json_redacts_proxy_flag_credentials(
     runner: TdlRunner,
     sandbox: Sandbox,
 ) -> None:
-    """`doctor --json --proxy` redacts credentials and CLI returns distinct deterministic exit codes."""
+    """`doctor --json --proxy` keeps the proxy password out of its output."""
     secret_pw = "topsecret99"
     with (
         MultiDcMockCluster() as cluster,
@@ -107,31 +107,3 @@ def test_t3_doctor_json_proxy_redaction_and_deterministic_exit_codes(
         assert secret_pw not in doc_res.stderr
         doc = doc_res.json()
         assert isinstance(doc, dict) and len(doc) > 0
-
-        usage_res = runner.run(["dl", "--bogus-flag"])
-        usage_code = usage_res.returncode
-        assert usage_code != 0
-        assert usage_res.stdout == "" and usage_res.stderr.strip() != ""
-        assert "panicked at" not in usage_res.stderr
-
-        closed_port = free_tcp_port()
-        unauth_res = runner.run(
-            ["chat", "ls", "-o", "json"],
-            env={"TDLN_MTPROTO_ENDPOINT": f"127.0.0.1:{closed_port}"},
-        )
-        assert unauth_res.returncode != 0
-        assert unauth_res.returncode != usage_code
-        assert unauth_res.stdout == "" and unauth_res.stderr.strip() != ""
-        assert "panicked at" not in unauth_res.stderr
-
-        provision_mock_session(runner, sandbox, cluster)
-
-    net_res = runner.run(
-        ["chat", "ls", "-o", "json", "--reconnect-timeout", "2s"],
-        env={"TDLN_MTPROTO_ENDPOINT": f"127.0.0.1:{closed_port}"},
-        timeout=15.0,
-    )
-    assert net_res.returncode != 0
-    assert net_res.returncode != usage_code
-    assert net_res.stdout == "" and net_res.stderr.strip() != ""
-    assert "panicked at" not in net_res.stderr

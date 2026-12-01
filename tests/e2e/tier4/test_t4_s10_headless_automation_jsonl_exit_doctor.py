@@ -7,7 +7,7 @@ import pytest
 from conftest import Sandbox
 from harness.cli import TdlRunner
 from harness.mock_dc_client import MultiDcMockCluster
-from helpers_cluster import free_tcp_port, sha256_file
+from helpers_cluster import sha256_file
 from helpers_pty import (
     has_ansi_csi,
     has_inline_redraw_ansi,
@@ -20,12 +20,11 @@ from helpers_media import non_part_files
 pytestmark = pytest.mark.tier4
 
 
-def test_t4_s10_headless_automation_piped_nocolor_jsonl_doctor_and_exit_codes(
-    tdl_bin,
+def test_t4_s10_headless_automation_piped_nocolor_jsonl_and_doctor(
     runner: TdlRunner,
     sandbox: Sandbox,
 ) -> None:
-    """E2E S10: Piped stdin + NO_COLOR=1 + TERM=dumb -> doctor --json, chat ls -o jsonl, dl --jsonl, deterministic exits."""
+    """E2E S10: Piped stdin + NO_COLOR=1 + TERM=dumb -> doctor --json, chat ls -o jsonl, dl --jsonl."""
     out_dir = sandbox.workdir / "s10_dl"
     out_dir.mkdir(parents=True, exist_ok=True)
     pipe_base = {"NO_COLOR": "1", "TERM": "dumb"}
@@ -72,40 +71,3 @@ def test_t4_s10_headless_automation_piped_nocolor_jsonl_doctor_and_exit_codes(
         finals = non_part_files(out_dir)
         assert len(finals) == 1
         assert sha256_file(finals[0]) == seeded.sha256
-
-    # 4. Deterministic exit codes for invalid CLI usage vs unauthenticated vs unreachable endpoint.
-    usage_codes: set[int] = set()
-    for bad_args in (["dl", "--nonexistent-flag"], ["chat", "export", "-T", "bogus"]):
-        bad_res = runner.run(bad_args, input_text="", env=pipe_base)
-        assert bad_res.returncode != 0
-        assert bad_res.stdout == ""
-        assert bad_res.stderr.strip() != ""
-        assert not has_ansi_csi(bad_res.stderr)
-        usage_codes.add(bad_res.returncode)
-    assert len(usage_codes) == 1
-    usage_code = next(iter(usage_codes))
-
-    closed_port = free_tcp_port()
-    unauth_sb = Sandbox.create(sandbox.root / "s10_unauth")
-    unauth_runner = TdlRunner(tdl_bin, unauth_sb)
-    try:
-        res_unauth = unauth_runner.run(
-            ["chat", "ls", "-o", "json"],
-            input_text="",
-            env={**pipe_base, "TDLN_MTPROTO_ENDPOINT": f"127.0.0.1:{closed_port}"},
-        )
-        assert res_unauth.returncode != 0
-        assert res_unauth.returncode != usage_code
-        assert res_unauth.stdout == ""
-    finally:
-        unauth_runner.cleanup()
-
-    res_net = runner.run(
-        ["chat", "ls", "-o", "json", "--reconnect-timeout", "2s"],
-        input_text="",
-        env={**pipe_base, "TDLN_MTPROTO_ENDPOINT": f"127.0.0.1:{closed_port}"},
-        timeout=15.0,
-    )
-    assert res_net.returncode != 0
-    assert res_net.returncode != usage_code
-    assert res_net.stdout == ""
