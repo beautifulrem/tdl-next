@@ -22,7 +22,6 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 - `dl --serve` shuts the stream server and the engine down on every exit path, including a closed stdout.
 - `--debug` logs written to a file or pipe carry no color escape codes.
 - The connection status line is erased before a command prints, so a result can no longer land on a "Retrying…" line.
-- Input the server rejects exits with code 2 and a CDN hash mismatch with code 6, as `docs/cli.md` documents (both exited with 4).
 - TUI: progress percentages round down like the CLI, so an unfinished transfer never reads 100%.
 - TUI: after a failed logout or account switch, later downloads and resumes no longer pause the moment they start.
 - A chunk that ends early or arrives empty is reported as a data integrity error (exit code 6) instead of a disk I/O error (exit code 5).
