@@ -125,8 +125,7 @@ impl CliError {
             #[cfg(feature = "tui")]
             Self::Tui(err) => match err {
                 TuiError::NotATty => CliExit::Usage,
-                TuiError::Engine(e) => engine_error_exit(e, interrupted_signal),
-                TuiError::Storage(_) | TuiError::Io(_) => CliExit::Storage,
+                TuiError::Io(_) => CliExit::Storage,
             },
             Self::Io(err) => {
                 if err.kind() == std::io::ErrorKind::BrokenPipe {

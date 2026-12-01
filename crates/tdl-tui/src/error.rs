@@ -26,10 +26,6 @@ pub enum TuiError {
     NotATty,
     #[error("terminal I/O error: {0}")]
     Io(#[from] std::io::Error),
-    #[error("engine error: {0}")]
-    Engine(#[from] tdl_engine::EngineError),
-    #[error("storage error: {0}")]
-    Storage(#[from] tdl_storage::StorageError),
 }
 
 #[cfg(test)]
