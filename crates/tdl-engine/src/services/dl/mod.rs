@@ -381,13 +381,13 @@ async fn execute_download_plan(
     let delay = engine.config().app.delay;
     let mut join_set: JoinSet<(String, Result<KernelDownloadResult, EngineError>)> = JoinSet::new();
     let mut idx = 0usize;
+    // Stops the items still running when the batch is canceled, without canceling the caller.
+    let batch_cancel = cancel.child_token();
 
     while idx < planned.len() || !join_set.is_empty() {
         while join_set.len() < concurrency && idx < planned.len() {
             if cancel.is_cancelled() {
-                join_set.abort_all();
-                while join_set.join_next().await.is_some() {}
-                return Err(EngineError::Canceled);
+                return Err(cancel_batch(&batch_cancel, &mut join_set).await);
             }
             let item = planned[idx].clone();
             idx += 1;
@@ -396,9 +396,7 @@ async fn execute_download_plan(
                 tokio::select! {
                     () = tokio::time::sleep(delay) => {}
                     () = cancel.cancelled() => {
-                        join_set.abort_all();
-                        while join_set.join_next().await.is_some() {}
-                        return Err(EngineError::Canceled);
+                        return Err(cancel_batch(&batch_cancel, &mut join_set).await);
                     }
                 }
             }
@@ -409,7 +407,7 @@ async fn execute_download_plan(
             let overwrite = opts.overwrite;
             let rewrite_ext = opts.rewrite_ext;
             let lease = takeout_lease.clone();
-            let item_cancel = cancel.child_token();
+            let item_cancel = batch_cancel.clone();
             let item_key = format!("{}/{}", item.peer.id, item.msg.id);
 
             join_set.spawn(async move {
@@ -458,9 +456,7 @@ async fn execute_download_plan(
             match joined {
                 Ok((_, Ok(res))) => summary.completed.push(res),
                 Ok((_, Err(EngineError::Canceled))) => {
-                    join_set.abort_all();
-                    while join_set.join_next().await.is_some() {}
-                    return Err(EngineError::Canceled);
+                    return Err(cancel_batch(&batch_cancel, &mut join_set).await);
                 }
                 Ok((key, Err(err))) => {
                     summary.failed.push((key, err.to_string()));
@@ -488,6 +484,17 @@ async fn execute_download_plan(
     }
 
     Ok(summary)
+}
+
+/// Cancels the items still running and waits for each to persist its paused state, instead of
+/// aborting them mid-transfer.
+async fn cancel_batch<T: 'static>(
+    batch_cancel: &CancelToken,
+    join_set: &mut JoinSet<T>,
+) -> EngineError {
+    batch_cancel.cancel();
+    while join_set.join_next().await.is_some() {}
+    EngineError::Canceled
 }
 
 /// Resolved HTTP serve session containing allowlisted entries and an optional active takeout lease.

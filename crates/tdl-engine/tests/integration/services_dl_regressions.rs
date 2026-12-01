@@ -1,7 +1,10 @@
+use std::collections::HashSet;
+use std::time::Duration;
+
 use crate::common::{minimal_png_bytes, setup_engine};
 use sha2::{Digest as _, Sha256};
-use tdl_core::AppConfig;
-use tdl_engine::{DownloadOptions, EngineError};
+use tdl_core::{AppConfig, TransferState};
+use tdl_engine::{DownloadOptions, EngineError, EngineEvent};
 use tdl_testkit::{MockChannelSpec, MockMessageExtras, MockMessageSpec, MockTelegramCluster};
 
 #[tokio::test]
@@ -260,6 +263,109 @@ async fn dl_mixed_partial_batch_returns_summary_while_total_failure_errors() {
         "expected EngineError::NotFound, got {total_err:?}"
     );
     assert!(!total_fail_dir.join("7301_20_broken.bin").exists());
+
+    engine.shutdown().await.expect("shutdown");
+    backend.shutdown().await;
+}
+
+#[tokio::test]
+async fn stopping_a_batch_pauses_every_running_item() {
+    let cluster = MockTelegramCluster::start().await;
+    cluster
+        .seed_channel(MockChannelSpec {
+            id: 7401,
+            access_hash: 740_111,
+            title: "Batch Pause".into(),
+            username: Some("batchpause".into()),
+            broadcast: true,
+            megagroup: false,
+            forum: false,
+            noforwards: false,
+            photo_id: None,
+        })
+        .await;
+    for i in 1..=8i32 {
+        let file_id = 74_000 + i64::from(i);
+        cluster
+            .seed_file(
+                file_id,
+                MockTelegramCluster::deterministic_bytes(4 * 1024 * 1024, i as u8),
+            )
+            .await;
+        cluster
+            .seed_message(MockMessageSpec {
+                id: i,
+                peer_id: 7401,
+                grouped_id: None,
+                text: format!("item {i}"),
+                file_id,
+                file_name: format!("item_{i}.bin"),
+                dc_id: 1,
+                file_ref: vec![7, 4, 0, i as u8],
+            })
+            .await;
+    }
+    cluster
+        .faults
+        .update(|f| f.chunk_delay = Some(Duration::from_millis(100)))
+        .await;
+    let app = AppConfig {
+        limit: 4,
+        threads: 1,
+        ..AppConfig::default()
+    };
+    let (tmp, engine, backend) = setup_engine(&cluster, app).await;
+
+    // Pausing one item stops the batch; canceling the caller's token does too.
+    for (first, pause_one) in [(1, true), (5, false)] {
+        let mut rx = engine.subscribe();
+        let eng = engine.clone();
+        let dir = tmp.path().join("batch");
+        let sources = (first..first + 4)
+            .map(|i| format!("https://t.me/c/7401/{i}"))
+            .collect();
+        let caller = engine.cancel_token().child_token();
+        let batch_cancel = caller.clone();
+        let batch = tokio::spawn(async move {
+            eng.submit_download(
+                DownloadOptions {
+                    dir,
+                    sources,
+                    ..Default::default()
+                },
+                batch_cancel,
+            )
+            .await
+        });
+        let mut ids = Vec::new();
+        let mut seen = HashSet::new();
+        while ids.len() < 4 {
+            if let EngineEvent::TransferProgress(p) = rx.recv().await.expect("event")
+                && seen.insert(p.task_id)
+            {
+                ids.push(p.task_id);
+            }
+        }
+
+        // Every item is mid-transfer here.
+        if pause_one {
+            engine.pause_task(ids[0]).await.expect("pause one item");
+        } else {
+            caller.cancel();
+        }
+        let res = batch.await.expect("join batch");
+        assert!(matches!(res, Err(EngineError::Canceled)), "got {res:?}");
+        for id in &ids {
+            let task = engine.get_task(*id).await.expect("get").expect("task row");
+            assert_eq!(task.state, TransferState::Paused, "task {id}");
+        }
+        // No item is left registered as running, so canceling reaches the stored row.
+        for id in &ids {
+            engine.cancel_task(*id).await.expect("cancel");
+            let task = engine.get_task(*id).await.expect("get").expect("task row");
+            assert_eq!(task.state, TransferState::Canceled, "task {id}");
+        }
+    }
 
     engine.shutdown().await.expect("shutdown");
     backend.shutdown().await;
