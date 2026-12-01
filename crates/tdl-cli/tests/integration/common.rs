@@ -69,8 +69,9 @@ const PROXY_VARS: [&str; 8] = [
 ];
 
 /// Keeps the developer's environment out of `cmd`: drops every inherited `TDLN_*` variable
-/// (`TDLN_PROXY`, `TDLN_POOL`, ...) and every proxy variable, and sets `TDLN_DISABLE_KEYRING=1`
-/// so nothing reaches the OS keychain. Tests set what they need on top.
+/// (`TDLN_PROXY`, `TDLN_POOL`, ...) and every proxy variable, sets `TDLN_DISABLE_KEYRING=1`
+/// so nothing reaches the OS keychain, and `TDLN_NO_UPDATE_CHECK=1` so a run on a terminal
+/// never asks GitHub for releases. Tests set what they need on top.
 pub fn scrub_env(cmd: &mut Command) -> &mut Command {
     for (key, _) in std::env::vars_os() {
         if key.to_str().is_some_and(|k| k.starts_with("TDLN_")) {
@@ -81,6 +82,7 @@ pub fn scrub_env(cmd: &mut Command) -> &mut Command {
         cmd.env_remove(key);
     }
     cmd.env("TDLN_DISABLE_KEYRING", "1")
+        .env("TDLN_NO_UPDATE_CHECK", "1")
 }
 
 /// The `tdln` binary under test, run with a [`scrub_env`] environment.

@@ -111,6 +111,7 @@ def valid_endpoint_env():
     env["HOME"] = HOME
     env["TDLN_DATA_DIR"] = DATA_DIR
     env["TDLN_DISABLE_KEYRING"] = "1"
+    env["TDLN_NO_UPDATE_CHECK"] = "1"
     env["TDLN_MTPROTO_ENDPOINT"] = VALID_ENDPOINT
     env["TDLN_TEST_DC_PUBKEY"] = DC_PEM
     env["TDLN_TEST_CDN_PUBKEY"] = CDN_PEM
@@ -149,6 +150,7 @@ def run_probe(cmd, sig, expected_rc):
         env["HOME"] = HOME
         env["TDLN_DATA_DIR"] = DATA_DIR
         env["TDLN_DISABLE_KEYRING"] = "1"
+        env["TDLN_NO_UPDATE_CHECK"] = "1"
         env["TDLN_MTPROTO_ENDPOINT"] = f"127.0.0.1:{bh_port}"
         env["TDLN_RECONNECT_TIMEOUT"] = "30s"
 
@@ -251,6 +253,7 @@ with tempfile.TemporaryDirectory() as home:
     env["HOME"] = home
     env["TDLN_DATA_DIR"] = home
     env["TDLN_DISABLE_KEYRING"] = "1"
+    env["TDLN_NO_UPDATE_CHECK"] = "1"
     env["NO_COLOR"] = "1"
 
     def wait_prompt(proc, timeout=3.0):
@@ -454,6 +457,7 @@ env.update({
     "HOME": HOME,
     "TDLN_DATA_DIR": DATA_DIR,
     "TDLN_DISABLE_KEYRING": "1",
+    "TDLN_NO_UPDATE_CHECK": "1",
     "TDLN_MTPROTO_ENDPOINT": "127.0.0.1:%d" % srv.getsockname()[1],
     "TDLN_TEST_DC_PUBKEY": DC_PEM,
     "TDLN_TEST_CDN_PUBKEY": CDN_PEM,

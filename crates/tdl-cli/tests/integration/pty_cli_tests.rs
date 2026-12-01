@@ -56,6 +56,7 @@ def check_termios_after_sigint_on_login_password():
     with tempfile.TemporaryDirectory() as home:
         env["HOME"] = home
         env["TDLN_DISABLE_KEYRING"] = "1"
+        env["TDLN_NO_UPDATE_CHECK"] = "1"
         proc = subprocess.Popen(
             [TDL, "tui"],
             stdin=slave_fd,
@@ -189,6 +190,7 @@ master_fd, slave_fd = open_sized_pty(12, 30)
 env = os.environ.copy()
 env["TDLN_DATA_DIR"] = DATA_DIR
 env["TDLN_DISABLE_KEYRING"] = "1"
+env["TDLN_NO_UPDATE_CHECK"] = "1"
 env["TDLN_MTPROTO_ENDPOINT"] = ENDPOINT
 env["TDLN_TEST_DC_PUBKEY"] = DC_PEM
 env["TDLN_TEST_CDN_PUBKEY"] = CDN_PEM
@@ -432,6 +434,7 @@ with tempfile.TemporaryDirectory() as root:
     env = os.environ.copy()
     env["HOME"] = root
     env["TDLN_DISABLE_KEYRING"] = "1"
+    env["TDLN_NO_UPDATE_CHECK"] = "1"
     env["NO_COLOR"] = "1"
 
     # Create an encrypted backup non-interactively
