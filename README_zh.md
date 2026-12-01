@@ -10,7 +10,7 @@
     <a href="LICENSE"><img src="https://img.shields.io/badge/license-AGPL--3.0-green?style=flat-square" alt="许可证：AGPL-3.0-only"></a>
   </p>
   <p>
-    <a href="README.md">English</a> · <b>简体中文</b> · <a href="docs/zh/README.md">文档</a> · <a href="CHANGELOG.md">更新日志</a>
+    <a href="README.md">English</a> · <b>简体中文</b> · <a href="docs/zh/README.md">文档</a> · <a href="CHANGELOG.md">更新日志</a> · <a href="https://linux.do">LINUX DO</a>
   </p>
   <img src="docs/assets/demo/tui.gif" width="100%" alt="tdln tui：启动横幅、在 Chats 视图中排队下载三张壁纸、Transfers 实时进度、Network 吞吐量图、Accounts、History 与快捷键面板">
   <p><sub>真实的 <code>tdln tui</code> 会话，录制时连接的是测试套件自带的离线 Telegram 模拟集群。</sub></p>
