@@ -8,6 +8,7 @@ from typing import TYPE_CHECKING
 import pytest
 
 from harness.mock_dc_client import MockUser, MultiDcMockCluster
+from helpers_cluster import free_tcp_port
 from helpers_state import login_via_code_pty, seed_authenticated_env
 
 if TYPE_CHECKING:
@@ -41,7 +42,7 @@ def test_f08_t2_logout_unauthenticated_namespace_returns_clean_error(
     assert len(combined.strip()) > 0
 
 
-def test_f08_t2_logout_when_server_unreachable_still_clears_or_handles_gracefully(
+def test_f08_t2_logout_when_server_unreachable_clears_local_session(
     tdl_bin: Path,
     runner: TdlRunner,
     sandbox: Sandbox,
@@ -49,19 +50,21 @@ def test_f08_t2_logout_when_server_unreachable_still_clears_or_handles_gracefull
     with MultiDcMockCluster() as cluster:
         env = seed_authenticated_env(cluster, sandbox, tdl_bin, ns="offline_ns")
 
-    # Cluster is now stopped; endpoint port is unreachable
-    res = runner.run(
-        ["-n", "offline_ns", "logout"],
-        env=env,
-        timeout=10.0,
-    )
-    assert res.duration_s < 9.5
-    combined = (res.stdout + res.stderr).lower()
-    assert "panicked at" not in combined
+    # A released cluster returns its daemon to the pool still listening, so aim the
+    # logout at a port nothing listens on to make the connection fail outright.
+    offline_env = {**env, "TDLN_MTPROTO_ENDPOINT": f"127.0.0.1:{free_tcp_port()}"}
+    res = runner.run(["-n", "offline_ns", "logout"], env=offline_env, timeout=10.0)
+    res.assert_ok()
+    assert res.duration_s < 5.0, f"logout against a refused port took {res.duration_s:.1f}s"
+    assert "local only" in res.stdout, f"Expected a local-only logout, got:\n{res.stdout}"
+    assert "Telegram session ended" not in res.stdout
+    assert "local data removed" in res.stdout
+    assert "panicked at" not in res.stderr.lower()
 
-    # Subsequent account ls must remain operational (no corrupt DB state)
+    # The namespace is gone and the database is still readable.
     acct_res = runner.run(["account", "ls", "--json"]).assert_ok()
-    assert acct_res.json() is not None
+    assert "offline_ns" not in acct_res.stdout
+    assert acct_res.json() == []
 
 
 def test_f08_t2_namespace_relogin_rejected_while_signed_in(
