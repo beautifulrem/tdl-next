@@ -573,34 +573,14 @@ impl TdlSession {
     pub(crate) fn absorb_tl_config(&self, config: &tl::types::Config) {
         let parsed = extract_dc_options(config);
         let mut guard = self.write_state();
-        for opt in parsed {
-            if opt.tcpo_only {
-                continue;
-            }
+        let inner = &mut *guard;
+        for opt in parsed.iter().filter(|opt| !opt.tcpo_only) {
             if opt.cdn {
-                let target = if opt.addr.is_ipv6() {
-                    &mut guard.cdn_v6
-                } else {
-                    &mut guard.cdn_v4
-                };
-                if opt.is_static {
-                    target.insert(opt.id, opt.addr);
-                } else {
-                    target.entry(opt.id).or_insert(opt.addr);
-                }
+                opt.record_addr(&mut inner.cdn_v4, &mut inner.cdn_v6);
             } else if opt.media_only {
-                let target = if opt.addr.is_ipv6() {
-                    &mut guard.media_only_v6
-                } else {
-                    &mut guard.media_only_v4
-                };
-                if opt.is_static {
-                    target.insert(opt.id, opt.addr);
-                } else {
-                    target.entry(opt.id).or_insert(opt.addr);
-                }
-            } else if !guard.endpoint_overrides.contains_key(&opt.id) {
-                let entry = guard
+                opt.record_addr(&mut inner.media_only_v4, &mut inner.media_only_v6);
+            } else if !inner.endpoint_overrides.contains_key(&opt.id) {
+                let entry = inner
                     .data
                     .dc_options
                     .entry(opt.id)

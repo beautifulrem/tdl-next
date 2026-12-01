@@ -32,6 +32,23 @@ pub struct DcOptionInfo {
     pub is_static: bool,
 }
 
+impl DcOptionInfo {
+    /// Records the address in the map for its family: a static address replaces the
+    /// current entry, any other only fills a gap.
+    pub(crate) fn record_addr(
+        &self,
+        v4: &mut HashMap<i32, SocketAddr>,
+        v6: &mut HashMap<i32, SocketAddr>,
+    ) {
+        let map = if self.addr.is_ipv6() { v6 } else { v4 };
+        if self.is_static {
+            map.insert(self.id, self.addr);
+        } else {
+            map.entry(self.id).or_insert(self.addr);
+        }
+    }
+}
+
 /// Routing table built from Telegram `DcOption` entries.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DcEndpointTable {
@@ -47,45 +64,15 @@ impl DcEndpointTable {
     /// Build a routing table from parsed `DcOptionInfo` items.
     pub fn from_options(options: &[DcOptionInfo]) -> Self {
         let mut table = Self::default();
-        for opt in options {
-            if opt.tcpo_only {
-                continue;
-            }
-            let is_v6 = opt.addr.is_ipv6();
-            if opt.cdn {
-                let target = if is_v6 {
-                    &mut table.cdn_v6
-                } else {
-                    &mut table.cdn_v4
-                };
-                if opt.is_static {
-                    target.insert(opt.id, opt.addr);
-                } else {
-                    target.entry(opt.id).or_insert(opt.addr);
-                }
+        for opt in options.iter().filter(|opt| !opt.tcpo_only) {
+            let (v4, v6) = if opt.cdn {
+                (&mut table.cdn_v4, &mut table.cdn_v6)
             } else if opt.media_only {
-                let target = if is_v6 {
-                    &mut table.media_only_v6
-                } else {
-                    &mut table.media_only_v4
-                };
-                if opt.is_static {
-                    target.insert(opt.id, opt.addr);
-                } else {
-                    target.entry(opt.id).or_insert(opt.addr);
-                }
+                (&mut table.media_only_v4, &mut table.media_only_v6)
             } else {
-                let target = if is_v6 {
-                    &mut table.primary_v6
-                } else {
-                    &mut table.primary_v4
-                };
-                if opt.is_static {
-                    target.insert(opt.id, opt.addr);
-                } else {
-                    target.entry(opt.id).or_insert(opt.addr);
-                }
-            }
+                (&mut table.primary_v4, &mut table.primary_v6)
+            };
+            opt.record_addr(v4, v6);
         }
         table
     }
