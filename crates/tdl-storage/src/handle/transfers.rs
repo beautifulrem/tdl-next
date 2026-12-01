@@ -37,10 +37,8 @@ impl StorageHandle {
         self.read_consistent(
             || move |conn| load_task_row(conn, id),
             |mut task, overlay| {
-                if let (Some(t), Some((_, bm))) = (task.as_mut(), overlay.get(&id))
-                    && bm.total_size() == t.bitmap.total_size()
-                {
-                    t.bitmap = bm.clone();
+                if let Some(t) = task.as_mut() {
+                    apply_overlay_bitmap(t, overlay);
                 }
                 task
             },
@@ -67,12 +65,8 @@ impl StorageHandle {
                 move |conn| query_tasks_by_ids(conn, &ids_clone)
             },
             |mut tasks, overlay| {
-                for id in &unique_ids {
-                    if let (Some(t), Some((_, bm))) = (tasks.get_mut(id), overlay.get(id))
-                        && bm.total_size() == t.bitmap.total_size()
-                    {
-                        t.bitmap = bm.clone();
-                    }
+                for t in tasks.values_mut() {
+                    apply_overlay_bitmap(t, overlay);
                 }
                 tasks
             },
@@ -96,11 +90,7 @@ impl StorageHandle {
             },
             |mut tasks, overlay| {
                 for t in &mut tasks {
-                    if let Some((_, bm)) = overlay.get(&t.id)
-                        && bm.total_size() == t.bitmap.total_size()
-                    {
-                        t.bitmap = bm.clone();
-                    }
+                    apply_overlay_bitmap(t, overlay);
                 }
                 tasks
             },
@@ -156,25 +146,32 @@ impl StorageHandle {
             .await
             .map_err(|_| StorageError::ActorClosed)?;
 
-        let updated = {
-            let mut guard = self
-                .inner
+        // Records the range on an overlay entry, starting over if the size changed.
+        let mark = |entry: &mut (usize, ChunkBitmap)| -> Result<(), StorageError> {
+            if entry.1.total_size() != total_size {
+                entry.1 = ChunkBitmap::new(total_size);
+            }
+            entry.1.mark_range_done(offset, len)?;
+            entry.0 += 1;
+            Ok(())
+        };
+        let lock_overlay = || {
+            self.inner
                 .overlay
                 .write()
-                .unwrap_or_else(|p| p.into_inner());
-            if let Some(entry) = guard.get_mut(&task_id) {
-                if entry.1.total_size() != total_size {
-                    entry.1 = ChunkBitmap::new(total_size);
-                }
-                entry.1.mark_range_done(offset, len)?;
-                entry.0 += 1;
-                true
-            } else {
-                false
-            }
+                .unwrap_or_else(|p| p.into_inner())
         };
 
-        if !updated {
+        // The existence check and the mark share one lock: the writer may drop a flushed entry
+        // as soon as the lock is released.
+        let marked = match lock_overlay().get_mut(&task_id) {
+            Some(entry) => {
+                mark(entry)?;
+                true
+            }
+            None => false,
+        };
+        if !marked {
             let seeded = match self
                 .inner
                 .read_pool
@@ -184,17 +181,7 @@ impl StorageHandle {
                 Some((bm, _)) if bm.total_size() == total_size => bm,
                 _ => ChunkBitmap::new(total_size),
             };
-            let mut guard = self
-                .inner
-                .overlay
-                .write()
-                .unwrap_or_else(|p| p.into_inner());
-            let entry = guard.entry(task_id).or_insert_with(|| (0, seeded));
-            if entry.1.total_size() != total_size {
-                entry.1 = ChunkBitmap::new(total_size);
-            }
-            entry.1.mark_range_done(offset, len)?;
-            entry.0 += 1;
+            mark(lock_overlay().entry(task_id).or_insert_with(|| (0, seeded)))?;
         }
 
         permit.send(WriteCommand::MarkChunkDone {
@@ -280,5 +267,17 @@ impl StorageHandle {
             .read_pool
             .query(move |conn| query_transfer_history(conn, &ns_str, limit_i64))
             .await
+    }
+}
+
+/// Replaces the stored bitmap with the in-flight overlay one when both describe the same size.
+fn apply_overlay_bitmap(
+    task: &mut TransferTask,
+    overlay: &HashMap<TransferId, (usize, ChunkBitmap)>,
+) {
+    if let Some((_, bm)) = overlay.get(&task.id)
+        && bm.total_size() == task.bitmap.total_size()
+    {
+        task.bitmap = bm.clone();
     }
 }

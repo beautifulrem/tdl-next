@@ -394,13 +394,10 @@ impl StorageHandle {
     /// closes the writer SQLite handle, and awaits writer thread termination.
     pub async fn shutdown(self) -> Result<(), StorageError> {
         let mut writer_guard = self.inner.writer_join.lock().await;
-        if writer_guard.is_none() {
-            return Ok(());
-        }
-        self.inner.read_pool.shutdown().await;
         let Some(join) = writer_guard.take() else {
             return Ok(());
         };
+        self.inner.read_pool.shutdown().await;
         let res = match self
             .send_write(|reply| WriteCommand::Shutdown { reply })
             .await
