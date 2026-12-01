@@ -58,7 +58,7 @@ fn cap_filename_utf8(name: String, max_bytes: usize) -> String {
 /// `\u{202A}..=\u{202E}`, `\u{2066}..=\u{2069}`), replaces remaining controls, `/`, `\`, `"`,
 /// and `;` with `_`, neutralizes embedded `filename=` tokens, caps length at `<= 255` UTF-8 bytes,
 /// and falls back to `"download.bin"` for empty/`.`/`..`.
-pub fn sanitize_disposition_filename(raw_name: &str) -> String {
+pub(crate) fn sanitize_disposition_filename(raw_name: &str) -> String {
     let head = raw_name.split(['\r', '\n', '\0']).next().unwrap_or("");
     let mut cleaned = String::with_capacity(head.len().min(MAX_DISPOSITION_FILENAME_BYTES + 16));
     for ch in head.chars() {
@@ -97,7 +97,7 @@ fn neutralize_filename_param(input: &str) -> String {
 /// Builds a sanitized `Content-Disposition: attachment; filename="..."` (plus optional RFC 5987
 /// `filename*=UTF-8''...` for non-ASCII names) guaranteed to contain zero CR/LF/NUL bytes and
 /// at most one `filename=` parameter.
-pub fn content_disposition_attachment(raw_name: &str) -> HeaderValue {
+pub(crate) fn content_disposition_attachment(raw_name: &str) -> HeaderValue {
     let clean_utf8 = sanitize_disposition_filename(raw_name);
     let ascii_raw: String = clean_utf8
         .chars()
@@ -177,7 +177,7 @@ fn is_valid_rfc9110_quoted_string(s: &str) -> bool {
 
 /// Sanitizes an untrusted MIME string per RFC 9110 §8.3.1 (`type "/" subtype *( OWS ";" OWS parameter )`),
 /// falling back to `application/octet-stream`.
-pub fn sanitize_content_type(raw_mime: &str) -> HeaderValue {
+pub(crate) fn sanitize_content_type(raw_mime: &str) -> HeaderValue {
     let fallback = || HeaderValue::from_static("application/octet-stream");
     let head = raw_mime.split(['\r', '\n', '\0']).next().unwrap_or("");
     if !head
@@ -218,7 +218,7 @@ pub fn sanitize_content_type(raw_mime: &str) -> HeaderValue {
 
 /// Escapes HTML special characters (`&`, `<`, `>`, `"`, `'`) and strips Unicode Bidi format
 /// controls for safe rendering in the `/` index.
-pub fn escape_html(input: &str) -> String {
+pub(crate) fn escape_html(input: &str) -> String {
     let mut out = String::with_capacity(input.len());
     for ch in input.chars() {
         if is_bidi_control(ch) {
@@ -239,6 +239,7 @@ pub fn escape_html(input: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use proptest::prelude::*;
 
     #[test]
     fn rfc9110_content_type_rejects_malformed_tokens_and_allows_valid_params() {
@@ -276,5 +277,134 @@ mod tests {
         let clean_cjk = sanitize_disposition_filename(&long_cjk);
         assert!(clean_cjk.len() <= 255);
         assert!(clean_cjk.ends_with(".mkv"));
+    }
+
+    #[test]
+    fn headers_sanitize_injection_vectors_and_html_escapes() {
+        let vectors = [
+            r#"evil"; filename="pwned.exe"#,
+            "evil\"; filename=\"pwn.exe\r\nX-Inject: 1",
+            "evil\"\r\nX-Injected: pwn\r\n.bin",
+            "report\"\r\nX-Evil: 1.bin",
+            "a\x00b/..\\c;d.bin",
+            "",
+            ".",
+            "..",
+            "测试视频.mp4",
+        ];
+
+        for raw in vectors {
+            let cd = content_disposition_attachment(raw);
+            let s = cd.to_str().expect("valid ascii HeaderValue");
+            assert!(!s.contains('\r') && !s.contains('\n') && !s.contains('\0'));
+            assert!(!s.to_ascii_lowercase().contains("x-inject"));
+            assert!(!s.to_ascii_lowercase().contains("x-evil"));
+            assert!(
+                s.to_ascii_lowercase().matches("filename=").count() <= 1,
+                "multiple filename= in {s:?} from {raw:?}"
+            );
+        }
+
+        assert_eq!(
+            content_disposition_attachment("..")
+                .to_str()
+                .expect("valid HeaderValue"),
+            "attachment; filename=\"download.bin\""
+        );
+        assert_eq!(
+            content_disposition_attachment("")
+                .to_str()
+                .expect("valid HeaderValue"),
+            "attachment; filename=\"download.bin\""
+        );
+        let cjk = content_disposition_attachment("测试视频.mp4");
+        assert!(
+            cjk.to_str()
+                .expect("valid HeaderValue")
+                .contains("filename*=UTF-8''")
+        );
+
+        assert_eq!(
+            sanitize_content_type("text/plain\r\nX-Evil: 1")
+                .to_str()
+                .expect("valid HeaderValue"),
+            "text/plain"
+        );
+        assert_eq!(
+            sanitize_content_type("\r\nX-Evil: 1")
+                .to_str()
+                .expect("valid HeaderValue"),
+            "application/octet-stream"
+        );
+        assert_eq!(
+            sanitize_content_type("not-a-mime")
+                .to_str()
+                .expect("valid HeaderValue"),
+            "application/octet-stream"
+        );
+
+        assert_eq!(
+            escape_html(r#"<script>"alert"&'1'</script>"#),
+            "&lt;script&gt;&quot;alert&quot;&amp;&#x27;1&#x27;&lt;/script&gt;"
+        );
+    }
+
+    #[test]
+    fn headers_strip_unicode_bidi_controls() {
+        let bidi_ascii = "bidi_\u{202E}gpj.exe";
+        assert_eq!(sanitize_disposition_filename(bidi_ascii), "bidi_gpj.exe");
+        let cd_ascii = content_disposition_attachment(bidi_ascii);
+        let cd_ascii_str = cd_ascii.to_str().expect("valid HeaderValue");
+        assert_eq!(cd_ascii_str, "attachment; filename=\"bidi_gpj.exe\"");
+        assert!(!cd_ascii_str.contains("%E2%80%AE"));
+
+        let bidi_utf8 = "测试\u{200E}\u{200F}\u{202A}\u{202E}\u{2066}\u{2069}视频.mp4";
+        assert_eq!(sanitize_disposition_filename(bidi_utf8), "测试视频.mp4");
+        let cd_utf8 = content_disposition_attachment(bidi_utf8);
+        let cd_utf8_str = cd_utf8.to_str().expect("valid HeaderValue");
+        for encoded_bidi in [
+            "%E2%80%8E",
+            "%E2%80%8F",
+            "%E2%80%AA",
+            "%E2%80%AE",
+            "%E2%81%A6",
+            "%E2%81%A9",
+        ] {
+            assert!(
+                !cd_utf8_str.contains(encoded_bidi),
+                "bidi control leaked as {encoded_bidi} in {cd_utf8_str:?}"
+            );
+        }
+
+        assert_eq!(
+            sanitize_disposition_filename("\u{202E}\u{2066}"),
+            "download.bin"
+        );
+        assert_eq!(escape_html("a\u{202E}<b>\u{2066}c"), "a&lt;b&gt;c");
+    }
+
+    proptest! {
+        #[test]
+        fn prop_content_disposition_and_content_type_are_injection_safe(
+            raw_name in ".*",
+            raw_mime in ".*",
+        ) {
+            let cd = content_disposition_attachment(&raw_name);
+            let cd_str = cd.to_str().expect("valid HeaderValue");
+            prop_assert!(!cd_str.contains('\r'));
+            prop_assert!(!cd_str.contains('\n'));
+            prop_assert!(!cd_str.contains('\0'));
+            prop_assert!(!cd_str.contains("%E2%80%AE"));
+            prop_assert!(!cd_str.contains("%E2%80%8E"));
+            prop_assert!(!cd_str.contains("%E2%80%8F"));
+            prop_assert!(cd_str.to_ascii_lowercase().matches("filename=").count() <= 1);
+
+            let ct = sanitize_content_type(&raw_mime);
+            let ct_str = ct.to_str().expect("valid HeaderValue");
+            prop_assert!(!ct_str.contains('\r'));
+            prop_assert!(!ct_str.contains('\n'));
+            prop_assert!(!ct_str.contains('\0'));
+            prop_assert!(ct_str.contains('/'));
+        }
     }
 }

@@ -62,7 +62,7 @@ pub struct ServeLimits {
     pub max_in_flight_requests: usize,
     /// Maximum allowed HTTP request header bytes.
     pub max_header_bytes: usize,
-    /// Maximum total bytes cached in [`crate::ServerChunkCache`] across all served files.
+    /// Maximum total bytes held in the server-wide chunk cache across all served files.
     pub max_cache_bytes: usize,
     /// Maximum byte slice emitted per streamed body frame.
     pub stream_chunk_bytes: usize,
@@ -184,5 +184,44 @@ impl ServeConfig {
             ));
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn config_rejects_non_loopback_without_opt_in_and_redacts_token_in_debug() {
+        let mut cfg = ServeConfig {
+            bind_addr: SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 8080),
+            allow_non_loopback: false,
+            ..ServeConfig::default()
+        };
+        let err = cfg
+            .validate()
+            .expect_err("0.0.0.0 without opt-in must fail closed");
+        assert!(matches!(err, ServeError::InvalidConfig(_)));
+
+        cfg.allow_non_loopback = true;
+        cfg.validate()
+            .expect("explicit allow_non_loopback=true passes validation");
+
+        let secret = "super-secret-bearer-token-value-123456";
+        let tok = ServeAuthToken::new(secret).expect("token");
+        let cfg_with_tok = ServeConfig {
+            auth_mode: ServeAuthMode::Explicit(tok),
+            ..ServeConfig::default()
+        };
+        let dbg = format!("{cfg_with_tok:?}");
+        assert!(!dbg.contains(secret), "Debug leaked token: {dbg}");
+        assert!(dbg.contains("[REDACTED]"));
+    }
+
+    #[test]
+    fn config_timeouts_reject_zero_durations() {
+        let mut cfg = ServeConfig::default();
+        cfg.timeouts.header_read_timeout = Duration::ZERO;
+        assert!(matches!(cfg.validate(), Err(ServeError::InvalidConfig(_))));
     }
 }

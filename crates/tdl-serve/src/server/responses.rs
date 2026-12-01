@@ -95,7 +95,7 @@ pub(super) fn empty_body() -> ServeBody {
 
 /// Parses a canonical `/{dialog_id}/{message_id}` media route, rejecting leading zeros,
 /// `-0`, `+`, non-numeric segments, traversal tokens, or non-positive message IDs.
-pub fn parse_media_route(path: &str) -> Option<(i64, i32)> {
+pub(super) fn parse_media_route(path: &str) -> Option<(i64, i32)> {
     let trimmed = path.strip_prefix('/')?;
     if trimmed.contains("..") {
         return None;
@@ -169,4 +169,40 @@ pub(super) fn exceeded_header_budget(req: &Request<Incoming>, max_bytes: usize) 
         }
     }
     false
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn route_parser_enforces_canonical_integer_segments() {
+        assert_eq!(parse_media_route("/2001/11"), Some((2001, 11)));
+        assert_eq!(parse_media_route("/-1002001/11"), Some((-1002001, 11)));
+        assert_eq!(parse_media_route("/0/1"), Some((0, 1)));
+
+        for bad in [
+            "/002001/11",
+            "/2001/0011",
+            "/002001/0011",
+            "/-0/11",
+            "/-002001/11",
+            "/00/11",
+            "/+2001/11",
+            "/2001/+11",
+            "/2001/0",
+            "/2001/-1",
+            "/../2001/11",
+            "/2001/11/extra",
+            "/2001/11/",
+            "//2001/11",
+            "/2001//11",
+        ] {
+            assert_eq!(
+                parse_media_route(bad),
+                None,
+                "expected None for non-canonical route {bad:?}"
+            );
+        }
+    }
 }

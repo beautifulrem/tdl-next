@@ -8,7 +8,7 @@ use crate::config::ServeAuthMode;
 use crate::error::ServeError;
 
 /// Resolves or generates the bearer authentication token according to `mode`.
-pub fn resolve_serve_token(
+pub(crate) fn resolve_serve_token(
     secrets: &SecretStore,
     namespace: &Namespace,
     mode: &ServeAuthMode,
@@ -32,7 +32,7 @@ pub fn resolve_serve_token(
 ///
 /// Rejects missing headers, duplicate `Authorization` headers, non-Bearer schemes (e.g. `Basic`),
 /// empty tokens, and tokens containing internal whitespace.
-pub fn authorize_request(headers: &HeaderMap, expected: &ServeAuthToken) -> bool {
+pub(crate) fn authorize_request(headers: &HeaderMap, expected: &ServeAuthToken) -> bool {
     let mut all = headers.get_all(header::AUTHORIZATION).iter();
     let Some(first) = all.next() else {
         return false;
@@ -58,4 +58,62 @@ pub fn authorize_request(headers: &HeaderMap, expected: &ServeAuthToken) -> bool
     let expected_digest = Sha256::digest(expected.as_str().as_bytes());
     let presented_digest = Sha256::digest(presented.as_bytes());
     bool::from(expected_digest.ct_eq(&presented_digest))
+}
+
+#[cfg(test)]
+mod tests {
+    use http::HeaderValue;
+    use tdl_storage::SecretBackendMode;
+    use tempfile::tempdir;
+
+    use super::*;
+
+    #[test]
+    fn auth_resolution_modes_and_constant_time_bearer_validation() {
+        let tmp = tempdir().expect("tempdir");
+        let secrets =
+            SecretStore::open(tmp.path(), SecretBackendMode::EncryptedFileOnly).expect("secrets");
+        let ns = Namespace::default();
+
+        let first = resolve_serve_token(&secrets, &ns, &ServeAuthMode::StoreOrGenerate)
+            .expect("generate and store");
+        let reloaded =
+            resolve_serve_token(&secrets, &ns, &ServeAuthMode::StoreOrGenerate).expect("reload");
+        assert_eq!(first, reloaded);
+
+        let ephemeral = resolve_serve_token(&secrets, &ns, &ServeAuthMode::GenerateEphemeral)
+            .expect("ephemeral");
+        assert_ne!(ephemeral, first);
+        let still_stored =
+            resolve_serve_token(&secrets, &ns, &ServeAuthMode::StoreOrGenerate).expect("unchanged");
+        assert_eq!(still_stored, first);
+
+        let mut headers = HeaderMap::new();
+        assert!(!authorize_request(&headers, &first));
+
+        headers.insert(
+            header::AUTHORIZATION,
+            HeaderValue::from_static("Basic dXNlcjpwYXNz"),
+        );
+        assert!(!authorize_request(&headers, &first));
+
+        headers.insert(
+            header::AUTHORIZATION,
+            HeaderValue::from_static("Bearer wrong-token"),
+        );
+        assert!(!authorize_request(&headers, &first));
+
+        headers.insert(
+            header::AUTHORIZATION,
+            HeaderValue::from_str(&format!("bearer {}", first.as_str())).expect("hdr"),
+        );
+        assert!(authorize_request(&headers, &first));
+
+        // Duplicate Authorization headers must be rejected.
+        headers.append(
+            header::AUTHORIZATION,
+            HeaderValue::from_str(&format!("Bearer {}", first.as_str())).expect("hdr"),
+        );
+        assert!(!authorize_request(&headers, &first));
+    }
 }

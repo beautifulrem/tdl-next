@@ -116,13 +116,13 @@ impl Drop for InFlightLeaderGuard {
 /// Global byte-capped LRU block cache keyed strictly by `(dialog_id, message_id, block_start)`,
 /// with per-block singleflight coalescing for concurrent cold-cache HTTP `Range` requests.
 #[derive(Debug, Clone)]
-pub struct ServerChunkCache {
+pub(crate) struct ServerChunkCache {
     state: Arc<StdMutex<CacheState>>,
 }
 
 impl ServerChunkCache {
     /// Creates a cache bounded by `cap_bytes` (`0` disables caching).
-    pub fn new(cap_bytes: usize) -> Self {
+    pub(crate) fn new(cap_bytes: usize) -> Self {
         Self {
             state: Arc::new(StdMutex::new(CacheState {
                 lru: CacheInner::new(cap_bytes),
@@ -163,7 +163,8 @@ impl ServerChunkCache {
     }
 
     /// Looks up a cached aligned block for `(dialog_id, message_id, block_start)`.
-    pub fn get(&self, dialog_id: i64, message_id: i32, block_start: u64) -> Option<Bytes> {
+    #[cfg(test)]
+    fn get(&self, dialog_id: i64, message_id: i32, block_start: u64) -> Option<Bytes> {
         self.state
             .lock()
             .unwrap_or_else(|e| e.into_inner())
@@ -172,7 +173,8 @@ impl ServerChunkCache {
     }
 
     /// Inserts an aligned block, evicting LRU entries if needed to stay within `cap_bytes`.
-    pub fn insert(&self, dialog_id: i64, message_id: i32, block_start: u64, data: Bytes) {
+    #[cfg(test)]
+    fn insert(&self, dialog_id: i64, message_id: i32, block_start: u64, data: Bytes) {
         self.state
             .lock()
             .unwrap_or_else(|e| e.into_inner())
@@ -181,7 +183,8 @@ impl ServerChunkCache {
     }
 
     /// Returns the total cached payload bytes currently retained.
-    pub fn total_bytes(&self) -> usize {
+    #[cfg(test)]
+    fn total_bytes(&self) -> usize {
         self.state
             .lock()
             .unwrap_or_else(|e| e.into_inner())
@@ -217,5 +220,33 @@ impl ReaderRegistry {
                 Arc::new(engine.open_serve_reader_with_options(entry.clone(), takeout_id))
             });
         Arc::clone(reader)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn server_chunk_cache_evicts_lru_and_never_collides_keys() {
+        let cache = ServerChunkCache::new(1024);
+        let a = Bytes::from(vec![0x11u8; 512]);
+        let b = Bytes::from(vec![0x22u8; 512]);
+        let c = Bytes::from(vec![0x33u8; 512]);
+
+        // (200, 111) vs (2001, 11) must not collide!
+        cache.insert(200, 111, 0, a.clone());
+        cache.insert(2001, 11, 0, b.clone());
+        assert_eq!(cache.total_bytes(), 1024);
+        assert_eq!(cache.get(200, 111, 0).as_ref(), Some(&a));
+        assert_eq!(cache.get(2001, 11, 0).as_ref(), Some(&b));
+
+        // Touch (200, 111, 0) so (2001, 11, 0) is LRU and gets evicted on next insert.
+        let _ = cache.get(200, 111, 0);
+        cache.insert(3000, 1, 0, c.clone());
+        assert!(cache.total_bytes() <= 1024);
+        assert_eq!(cache.get(200, 111, 0).as_ref(), Some(&a));
+        assert!(cache.get(2001, 11, 0).is_none());
+        assert_eq!(cache.get(3000, 1, 0).as_ref(), Some(&c));
     }
 }

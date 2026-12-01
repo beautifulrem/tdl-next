@@ -18,13 +18,6 @@ mod range;
 mod server;
 mod stream;
 
-pub use auth::{authorize_request, resolve_serve_token};
-pub use cache::ServerChunkCache;
 pub use config::{ServeAuthMode, ServeConfig, ServeLimits, ServeTimeouts};
 pub use error::ServeError;
-pub use headers::{
-    content_disposition_attachment, escape_html, sanitize_content_type,
-    sanitize_disposition_filename,
-};
-pub use range::{ByteRange, RangeOutcome, parse_range_header};
-pub use server::{ServeHandle, parse_media_route, start_serve, start_serve_session};
+pub use server::{ServeHandle, start_serve, start_serve_session};

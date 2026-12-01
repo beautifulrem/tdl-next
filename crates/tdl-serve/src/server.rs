@@ -32,10 +32,10 @@ use crate::stream::{StreamHold, spawn_range_stream};
 
 mod responses;
 
-pub use responses::parse_media_route;
 use responses::{
     apply_common_media_headers, empty_body, exceeded_header_budget, if_range_matches,
-    insert_base_headers, plain_error_response, unauthorized_response, unsatisfiable_response,
+    insert_base_headers, parse_media_route, plain_error_response, unauthorized_response,
+    unsatisfiable_response,
 };
 
 pub(crate) type ServeBody = BoxBody<Bytes, ServeError>;
