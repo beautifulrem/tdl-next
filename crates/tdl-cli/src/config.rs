@@ -259,25 +259,14 @@ async fn await_bootstrap_cancellable<F>(
 where
     F: std::future::Future<Output = Result<BootstrappedEngine, CliError>>,
 {
-    let boot = tokio::select! {
+    tokio::select! {
         biased;
-        () = cancel.cancelled() => {
-            return Err(match crate::commands::interrupted_signal(sig_num) {
-                Some(sig) => CliError::Signal(sig),
-                None => CliError::Engine(EngineError::Canceled),
-            });
-        }
-        res = boot_fut => res?,
-    };
-
-    let eng_cancel = boot.engine.cancel_token();
-    let caller_cancel = cancel.clone();
-    tokio::spawn(async move {
-        caller_cancel.cancelled().await;
-        eng_cancel.cancel();
-    });
-
-    Ok(boot)
+        () = cancel.cancelled() => Err(match crate::commands::interrupted_signal(sig_num) {
+            Some(sig) => CliError::Signal(sig),
+            None => CliError::Engine(EngineError::Canceled),
+        }),
+        res = boot_fut => res,
+    }
 }
 
 /// Opens a lightweight ephemeral [`BootstrappedEngine`] without touching `app.data_dir`,
@@ -345,8 +334,8 @@ pub async fn bootstrap_engine_cancellable(
         .await
 }
 
-/// Cancellable variant of [`bootstrap_engine_with_reconcile`] linking `cancel` to the
-/// opened engine's root cancellation token.
+/// Cancellable variant of [`bootstrap_engine_with_reconcile`]: `cancel` aborts the startup
+/// only. Once the engine is open, commands pass `cancel` to each operation themselves.
 pub async fn bootstrap_engine_with_reconcile_cancellable(
     app: AppConfig,
     mode: BootstrapMode,
