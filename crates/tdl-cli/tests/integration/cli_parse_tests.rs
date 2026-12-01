@@ -259,6 +259,39 @@ fn env_and_cli_precedence_with_api_profile_override() {
     assert!(matches!(defaults.proxy, ProxyConfig::Direct));
 }
 
+/// clap is the only reader of the flag-backed `TDLN_*` variables, so each global flag must
+/// keep its variable: a dropped `env = "…"` would silently ignore that variable.
+#[test]
+fn every_global_flag_keeps_its_tdln_variable() {
+    let cmd = Cli::command();
+    let bound: HashMap<String, String> = cmd
+        .get_arguments()
+        .filter_map(|a| {
+            let env = a.get_env()?.to_str()?.to_string();
+            Some((a.get_id().to_string(), env))
+        })
+        .collect();
+    let expected = [
+        ("ns", "TDLN_NS"),
+        ("storage", "TDLN_STORAGE"),
+        ("proxy", "TDLN_PROXY"),
+        ("ntp", "TDLN_NTP"),
+        ("reconnect_timeout", "TDLN_RECONNECT_TIMEOUT"),
+        ("threads", "TDLN_THREADS"),
+        ("limit", "TDLN_LIMIT"),
+        ("pool", "TDLN_POOL"),
+        ("delay", "TDLN_DELAY"),
+        ("size", "TDLN_SIZE"),
+        ("template", "TDLN_TEMPLATE"),
+        ("debug", "TDLN_DEBUG"),
+        ("disable_progress_ps", "TDLN_DISABLE_PROGRESS_PS"),
+    ];
+    for (id, env) in expected {
+        assert_eq!(bound.get(id).map(String::as_str), Some(env), "--{id}");
+    }
+    assert_eq!(bound.len(), expected.len(), "unexpected bindings: {bound:?}");
+}
+
 #[test]
 fn download_dir_comes_from_the_flag_or_tdln_download_dir() {
     let cmd = Cli::command();
