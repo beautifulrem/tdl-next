@@ -92,29 +92,12 @@ impl CliError {
             Self::Usage(_) => CliExit::Usage,
             Self::General(_) => CliExit::General,
             Self::Engine(err) => engine_error_exit(err, interrupted_signal),
-            Self::Core(err) => core_error_exit(err),
-            Self::Storage(err) => match err {
-                StorageError::SecretNotFound(_) => CliExit::Auth,
-                StorageError::Domain(c) => core_error_exit(c),
-                _ => CliExit::Storage,
-            },
-            Self::Protocol(err) => match err {
-                ProtocolError::AuthKeyDuplicated
-                | ProtocolError::SignUpRequired
-                | ProtocolError::PasswordRequired { .. }
-                | ProtocolError::InvalidCode
-                | ProtocolError::InvalidPassword { .. } => CliExit::Auth,
-                ProtocolError::InvalidChunkSpec(_)
-                | ProtocolError::InvalidLink(_)
-                | ProtocolError::InvalidInput(_) => CliExit::Usage,
-                ProtocolError::NotFound(_) | ProtocolError::CdnHashMismatch { .. } => {
-                    CliExit::Integrity
-                }
-                ProtocolError::PermissionDenied(_)
-                | ProtocolError::ForwardsRestricted
-                | ProtocolError::DropAuthorForbidden => CliExit::Storage,
-                _ => CliExit::Network,
-            },
+            // A missing secret means the namespace is not logged in; the engine has no
+            // notion of that and reports it as NotFound.
+            Self::Storage(StorageError::SecretNotFound(_)) => CliExit::Auth,
+            Self::Core(err) => engine_error_exit(&err.clone().into(), interrupted_signal),
+            Self::Storage(err) => engine_error_exit(&err.clone().into(), interrupted_signal),
+            Self::Protocol(err) => engine_error_exit(&err.clone().into(), interrupted_signal),
             #[cfg(feature = "serve")]
             Self::Serve(err) => match err {
                 ServeError::Engine(e) => engine_error_exit(e, interrupted_signal),
@@ -157,15 +140,6 @@ impl CliError {
     pub fn is_silent(&self) -> bool {
         matches!(self, Self::BrokenPipe)
             || matches!(self, Self::Io(e) if e.kind() == std::io::ErrorKind::BrokenPipe)
-    }
-}
-
-fn core_error_exit(err: &CoreError) -> CliExit {
-    match err {
-        CoreError::UnsafePath(_) | CoreError::InvalidFilename(_) | CoreError::Io(_) => {
-            CliExit::Storage
-        }
-        _ => CliExit::Usage,
     }
 }
 
