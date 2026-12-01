@@ -206,7 +206,7 @@ struct LatestRelease {
 }
 
 /// Asks GitHub (or `TDLN_UPDATE_BASE_URL`) for the latest stable release over the configured
-/// proxy, within [`FETCH_TIMEOUT`]. `Ok(None)` when there is no stable release yet.
+/// proxy, within ten seconds. `Ok(None)` when there is no stable release yet.
 pub async fn fetch_latest_stable(
     app: &AppConfig,
     cancel: &CancelToken,
