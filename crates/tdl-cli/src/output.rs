@@ -62,8 +62,9 @@ impl OutputConfig {
     }
 }
 
-pub fn write_stdout_bytes(bytes: &[u8]) -> Result<(), CliError> {
-    let mut out = io::stdout().lock();
+/// Writes `bytes` to the command's output stream. A closed reader is
+/// [`CliError::BrokenPipe`], which ends the command quietly with exit 0.
+fn write_out<W: Write>(out: &mut W, bytes: &[u8]) -> Result<(), CliError> {
     match out.write_all(bytes).and_then(|()| out.flush()) {
         Ok(()) => Ok(()),
         Err(e) if e.kind() == ErrorKind::BrokenPipe => Err(CliError::BrokenPipe),
@@ -71,38 +72,56 @@ pub fn write_stdout_bytes(bytes: &[u8]) -> Result<(), CliError> {
     }
 }
 
+pub fn write_stdout_bytes(bytes: &[u8]) -> Result<(), CliError> {
+    write_out(&mut io::stdout().lock(), bytes)
+}
+
 pub fn write_stdout_str(text: &str) -> Result<(), CliError> {
     write_stdout_bytes(text.as_bytes())
 }
 
+/// Writes `line` and a newline to `out` with the stdout rules of [`write_stdout_bytes`].
+pub fn write_line<W: Write>(out: &mut W, line: &str) -> Result<(), CliError> {
+    write_out(out, format!("{line}\n").as_bytes())
+}
+
 pub fn write_stdout_line(line: &str) -> Result<(), CliError> {
-    let mut buf = String::with_capacity(line.len() + 1);
-    buf.push_str(line);
-    buf.push('\n');
-    write_stdout_bytes(buf.as_bytes())
+    write_line(&mut io::stdout().lock(), line)
 }
 
-pub fn write_stdout_json_pretty<T: Serialize>(value: &T) -> Result<(), CliError> {
-    let json = serde_json::to_string_pretty(value)
-        .map_err(|e| CliError::General(format!("failed to serialize JSON output: {e}")))?;
-    write_stdout_line(&json)
+/// Writes `value` to `out` as a machine-readable result: pretty-printed for `--json`, one
+/// compact line otherwise (`--jsonl`).
+pub fn write_json_to<W: Write, T: Serialize>(
+    out: &mut W,
+    output: &OutputConfig,
+    value: &T,
+) -> Result<(), CliError> {
+    let text = if output.json {
+        serde_json::to_string_pretty(value)
+    } else {
+        serde_json::to_string(value)
+    }
+    .map_err(|e| CliError::General(format!("failed to serialize JSON output: {e}")))?;
+    write_line(out, &text)
 }
 
-pub fn write_stdout_jsonl_item<T: Serialize>(value: &T) -> Result<(), CliError> {
-    let line = serde_json::to_string(value)
-        .map_err(|e| CliError::General(format!("failed to serialize JSONL output: {e}")))?;
-    write_stdout_line(&line)
+/// [`write_json_to`] on stdout.
+pub fn write_json<T: Serialize>(output: &OutputConfig, value: &T) -> Result<(), CliError> {
+    write_json_to(&mut io::stdout().lock(), output, value)
 }
 
-pub fn write_stderr_line(line: &str) -> Result<(), CliError> {
-    let mut err = io::stderr().lock();
+/// Writes `line` and a newline to a diagnostics stream; a closed reader is ignored.
+pub fn write_diag_line<W: Write>(err: &mut W, line: &str) -> Result<(), CliError> {
     match err
-        .write_all(line.as_bytes())
-        .and_then(|()| err.write_all(b"\n"))
+        .write_all(format!("{line}\n").as_bytes())
         .and_then(|()| err.flush())
     {
         Ok(()) => Ok(()),
         Err(e) if e.kind() == ErrorKind::BrokenPipe => Ok(()),
         Err(e) => Err(CliError::Io(e)),
     }
+}
+
+pub fn write_stderr_line(line: &str) -> Result<(), CliError> {
+    write_diag_line(&mut io::stderr().lock(), line)
 }

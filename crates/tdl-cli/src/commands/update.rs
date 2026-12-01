@@ -8,9 +8,7 @@ use crate::cli::UpdateArgs;
 use crate::commands::{run_cancellable, shutdown_after_run, spawn_cancel_watcher};
 use crate::config::bootstrap_ephemeral;
 use crate::exit_code::{CliError, CliExit};
-use crate::output::{
-    OutputConfig, write_stdout_json_pretty, write_stdout_jsonl_item, write_stdout_line,
-};
+use crate::output::{OutputConfig, write_json, write_stdout_line};
 use crate::prompt::prompt_confirm_cancellable;
 use crate::style::{Outcome, Paint};
 
@@ -36,10 +34,8 @@ pub async fn run(
             let check =
                 run_cancellable(&cancel, &local_sig, boot.engine.check_update(opts, &cancel))
                     .await?;
-            if output.json {
-                write_stdout_json_pretty(&check)?;
-            } else if output.jsonl {
-                write_stdout_jsonl_item(&check)?;
+            if output.json || output.jsonl {
+                write_json(&output, &check)?;
             } else {
                 let paint = Paint::stdout(&output);
                 let headline = if check.update_available {
@@ -73,10 +69,8 @@ pub async fn run(
                 )
                 .await?;
                 if !check.update_available && !args.force {
-                    if output.json {
-                        write_stdout_json_pretty(&check)?;
-                    } else if output.jsonl {
-                        write_stdout_jsonl_item(&check)?;
+                    if output.json || output.jsonl {
+                        write_json(&output, &check)?;
                     } else {
                         write_stdout_line(&Paint::stdout(&output).receipt(
                             Outcome::Ok,
@@ -109,10 +103,8 @@ pub async fn run(
                 let apply =
                     run_cancellable(&cancel, &local_sig, boot.engine.apply_update(opts, &cancel))
                         .await?;
-                if output.json {
-                    write_stdout_json_pretty(&apply)?;
-                } else if output.jsonl {
-                    write_stdout_jsonl_item(&apply)?;
+                if output.json || output.jsonl {
+                    write_json(&output, &apply)?;
                 } else if apply.updated {
                     write_stdout_line(&Paint::stdout(&output).receipt(
                         Outcome::Ok,

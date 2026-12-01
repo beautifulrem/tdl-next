@@ -8,9 +8,7 @@ use tdl_engine::{ForwardMode, ForwardOptions};
 use crate::cli::{ForwardArgs, ForwardModeArg};
 use crate::commands::run_with_inline_progress;
 use crate::exit_code::{CliError, CliExit};
-use crate::output::{
-    OutputConfig, write_stdout_json_pretty, write_stdout_jsonl_item, write_stdout_line,
-};
+use crate::output::{OutputConfig, write_json, write_stdout_line};
 use crate::style::{Ink, Outcome, Paint, count, nonzero};
 
 #[derive(Debug, Serialize)]
@@ -98,10 +96,8 @@ pub async fn run(
         dry_run_items,
     };
 
-    if output.json {
-        write_stdout_json_pretty(&json_summary)?;
-    } else if output.jsonl {
-        write_stdout_jsonl_item(&json_summary)?;
+    if output.json || output.jsonl {
+        write_json(&output, &json_summary)?;
     } else {
         let paint = Paint::stdout(&output);
         for item in &json_summary.dry_run_items {

@@ -6,9 +6,7 @@ use tdl_core::brand::{Banner, Ink as Part};
 
 use crate::cli::VersionArgs;
 use crate::exit_code::CliError;
-use crate::output::{
-    OutputConfig, write_stdout_json_pretty, write_stdout_jsonl_item, write_stdout_str,
-};
+use crate::output::{OutputConfig, write_json, write_stdout_str};
 use crate::style::{Ink, Paint};
 
 #[derive(Debug, Serialize)]
@@ -37,11 +35,8 @@ pub fn run(args: VersionArgs, output: OutputConfig) -> Result<(), CliError> {
         repository: "https://github.com/beautifulrem/tdl-next",
     };
 
-    if output.json {
-        return write_stdout_json_pretty(&info);
-    }
-    if output.jsonl {
-        return write_stdout_jsonl_item(&info);
+    if output.json || output.jsonl {
+        return write_json(&output, &info);
     }
 
     let paint = Paint::stdout(&output);

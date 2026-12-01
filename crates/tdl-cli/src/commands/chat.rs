@@ -12,10 +12,7 @@ use crate::cli::{ChatArgs, ChatCommands, ChatExportArgs, ChatExportTypeArg, Tabl
 use crate::commands::{run_cancellable, shutdown_after_run, spawn_cancel_watcher};
 use crate::config::{BootstrapPreset, bootstrap};
 use crate::exit_code::{CliError, CliExit};
-use crate::output::{
-    OutputConfig, write_stdout_json_pretty, write_stdout_jsonl_item, write_stdout_line,
-    write_stdout_str,
-};
+use crate::output::{OutputConfig, write_json, write_stdout_line, write_stdout_str};
 use crate::style::{Ink, Outcome, Paint, count};
 
 #[derive(Debug, Serialize)]
@@ -113,10 +110,8 @@ pub async fn run(
                 output_path: summary.output_path.display().to_string(),
                 exported_count: summary.exported_count,
             };
-            if output.json {
-                write_stdout_json_pretty(&export_summary)?;
-            } else if output.jsonl {
-                write_stdout_jsonl_item(&export_summary)?;
+            if output.json || output.jsonl {
+                write_json(&output, &export_summary)?;
             } else {
                 write_stdout_line(&Paint::stdout(&output).receipt(
                     Outcome::Ok,
@@ -167,10 +162,8 @@ pub async fn run(
                 bots_count: summary.bots_count,
                 skipped_buckets: summary.skipped_buckets.clone(),
             };
-            if output.json {
-                write_stdout_json_pretty(&users_summary)?;
-            } else if output.jsonl {
-                write_stdout_jsonl_item(&users_summary)?;
+            if output.json || output.jsonl {
+                write_json(&output, &users_summary)?;
             } else {
                 let mut line = format!(
                     "Exported users for chat {} to '{}' (users={}, admins={}, bots={})",

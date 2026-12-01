@@ -13,9 +13,7 @@ use crate::cli::DoctorArgs;
 use crate::commands::{run_cancellable, shutdown_after_run, spawn_cancel_watcher};
 use crate::config::{BootstrapPreset, bootstrap};
 use crate::exit_code::{CliError, CliExit};
-use crate::output::{
-    OutputConfig, write_stdout_json_pretty, write_stdout_jsonl_item, write_stdout_line,
-};
+use crate::output::{OutputConfig, write_json, write_stdout_line};
 use crate::style::{Ink, Paint};
 
 #[derive(Debug, Serialize)]
@@ -127,11 +125,7 @@ pub async fn run(
                 .map_err(|e| CliError::General(format!("failed to serialize probe JSON: {e}")))?;
             obj.insert("network_probe".to_string(), probe_val);
         }
-        if output.json {
-            write_stdout_json_pretty(&val)?;
-        } else {
-            write_stdout_jsonl_item(&val)?;
-        }
+        write_json(&output, &val)?;
         return Ok(CliExit::Ok);
     }
 

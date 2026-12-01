@@ -8,9 +8,7 @@ use tdl_engine::UploadOptions;
 use crate::cli::UploadArgs;
 use crate::commands::run_with_inline_progress;
 use crate::exit_code::{CliError, CliExit};
-use crate::output::{
-    OutputConfig, write_stdout_json_pretty, write_stdout_jsonl_item, write_stdout_line,
-};
+use crate::output::{OutputConfig, write_json, write_stdout_line};
 use crate::style::{Outcome, Paint, count, nonzero};
 
 #[derive(Debug, Serialize)]
@@ -77,13 +75,13 @@ pub async fn run(
             .collect(),
     };
 
-    if output.json {
-        write_stdout_json_pretty(&json_summary)?;
-    } else if output.jsonl {
-        for item in &json_summary.uploaded {
-            write_stdout_jsonl_item(item)?;
+    if output.json || output.jsonl {
+        if output.jsonl {
+            for item in &json_summary.uploaded {
+                write_json(&output, item)?;
+            }
         }
-        write_stdout_jsonl_item(&json_summary)?;
+        write_json(&output, &json_summary)?;
     } else {
         write_stdout_line(&Paint::stdout(&output).receipt(
             Outcome::Ok,

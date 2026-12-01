@@ -15,9 +15,7 @@ use crate::commands::{
 };
 use crate::config::{BootstrapPreset, bootstrap};
 use crate::exit_code::{CliError, CliExit};
-use crate::output::{
-    OutputConfig, write_stdout_json_pretty, write_stdout_jsonl_item, write_stdout_line,
-};
+use crate::output::{OutputConfig, write_json, write_stdout_line};
 use crate::prompt::prompt_password_cancellable;
 use crate::style::{Outcome, Paint, count};
 
@@ -61,10 +59,8 @@ pub async fn run_backup(
         )
         .await?;
 
-        if output.json {
-            write_stdout_json_pretty(&summary)?;
-        } else if output.jsonl {
-            write_stdout_jsonl_item(&summary)?;
+        if output.json || output.jsonl {
+            write_json(&output, &summary)?;
         } else {
             write_stdout_line(
                 &Paint::stdout(&output).receipt(
@@ -144,10 +140,8 @@ pub async fn run_recover(
         )
         .await?;
 
-        if output.json {
-            write_stdout_json_pretty(&report)?;
-        } else if output.jsonl {
-            write_stdout_jsonl_item(&report)?;
+        if output.json || output.jsonl {
+            write_json(&output, &report)?;
         } else {
             let joined: Vec<&str> = report
                 .namespaces_imported

@@ -1,4 +1,4 @@
-use std::io::{self, ErrorKind, Write};
+use std::io::{self, Write};
 #[cfg(feature = "serve")]
 use std::net::SocketAddr;
 use std::sync::Arc;
@@ -21,9 +21,9 @@ use crate::commands::{
 #[cfg(feature = "serve")]
 use crate::config::{BootstrapPreset, BootstrappedEngine, SIGNAL_SHUTDOWN_TIMEOUT, bootstrap};
 use crate::exit_code::{CliError, CliExit};
-use crate::output::OutputConfig;
 #[cfg(feature = "serve")]
 use crate::output::write_stdout_line;
+use crate::output::{OutputConfig, write_diag_line, write_json_to, write_line};
 use crate::style::{Ink, Outcome, Paint, count, nonzero};
 
 #[derive(Debug, Serialize)]
@@ -105,32 +105,6 @@ pub async fn run(
     render_dl_summary_to(summary, output, &mut stdout, &mut stderr)
 }
 
-fn write_out_line<W: Write>(writer: &mut W, line: &str) -> Result<(), CliError> {
-    let mut buf = String::with_capacity(line.len() + 1);
-    buf.push_str(line);
-    buf.push('\n');
-    match writer
-        .write_all(buf.as_bytes())
-        .and_then(|()| writer.flush())
-    {
-        Ok(()) => Ok(()),
-        Err(e) if e.kind() == ErrorKind::BrokenPipe => Err(CliError::BrokenPipe),
-        Err(e) => Err(CliError::Io(e)),
-    }
-}
-
-fn write_err_line<W: Write>(writer: &mut W, line: &str) -> Result<(), CliError> {
-    match writer
-        .write_all(line.as_bytes())
-        .and_then(|()| writer.write_all(b"\n"))
-        .and_then(|()| writer.flush())
-    {
-        Ok(()) => Ok(()),
-        Err(e) if e.kind() == ErrorKind::BrokenPipe => Ok(()),
-        Err(e) => Err(CliError::Io(e)),
-    }
-}
-
 fn render_dl_summary_to<W1: Write, W2: Write>(
     summary: DownloadSummary,
     output: OutputConfig,
@@ -162,19 +136,13 @@ fn render_dl_summary_to<W1: Write, W2: Write>(
             .collect(),
     };
 
-    if output.json {
-        let json = serde_json::to_string_pretty(&json_summary)
-            .map_err(|e| CliError::General(format!("failed to serialize JSON output: {e}")))?;
-        write_out_line(stdout, &json)?;
-    } else if output.jsonl {
-        for item in &json_summary.completed {
-            let line = serde_json::to_string(item)
-                .map_err(|e| CliError::General(format!("failed to serialize JSONL output: {e}")))?;
-            write_out_line(stdout, &line)?;
+    if output.json || output.jsonl {
+        if output.jsonl {
+            for item in &json_summary.completed {
+                write_json_to(stdout, &output, item)?;
+            }
         }
-        let line = serde_json::to_string(&json_summary)
-            .map_err(|e| CliError::General(format!("failed to serialize JSONL output: {e}")))?;
-        write_out_line(stdout, &line)?;
+        write_json_to(stdout, &output, &json_summary)?;
     } else {
         let paint = Paint::stdout(&output);
         let failed = json_summary.failed.len();
@@ -183,7 +151,7 @@ fn render_dl_summary_to<W1: Write, W2: Write>(
         } else {
             Outcome::Partial
         };
-        write_out_line(
+        write_line(
             stdout,
             &paint.receipt(
                 outcome,
@@ -209,7 +177,7 @@ fn render_dl_summary_to<W1: Write, W2: Write>(
         )?;
         if failed > 0 {
             let paint = Paint::stderr(&output);
-            write_err_line(
+            write_diag_line(
                 stderr,
                 &format!(
                     "{} {} failed:",
@@ -218,7 +186,7 @@ fn render_dl_summary_to<W1: Write, W2: Write>(
                 ),
             )?;
             for item in &json_summary.failed {
-                write_err_line(
+                write_diag_line(
                     stderr,
                     &format!(
                         "  {} {}  {}",

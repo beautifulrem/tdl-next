@@ -6,10 +6,7 @@ use tdl_core::{AppConfig, validate_path_segment};
 
 use crate::cli::{ExtensionArgs, ExtensionCommands};
 use crate::exit_code::{CliError, CliExit};
-use crate::output::{
-    OutputConfig, write_stderr_line, write_stdout_json_pretty, write_stdout_jsonl_item,
-    write_stdout_line,
-};
+use crate::output::{OutputConfig, write_json, write_stderr_line, write_stdout_line};
 
 const DEPRECATION_NOTICE: &str = "Legacy Go `tdl` binary extensions are deprecated and unsigned binary execution is blocked in TDL Next for security (eliminating /tmp raw-session leaks and arbitrary code execution). Use native `tdln` commands (`--json`, `--jsonl`, `chat export`, `dl`, `up`, `forward`) or see `docs/migration.md`.";
 
@@ -46,7 +43,7 @@ pub fn run(
                     "legacy_entries": found,
                     "guidance": DEPRECATION_NOTICE,
                 });
-                write_extension_json(output, &payload)?;
+                write_json(&output, &payload)?;
             } else {
                 write_stdout_line(DEPRECATION_NOTICE)?;
                 if found.is_empty() {
@@ -76,7 +73,7 @@ pub fn run(
                     "blocked": true,
                     "guidance": DEPRECATION_NOTICE,
                 });
-                write_extension_json(output, &payload)?;
+                write_json(&output, &payload)?;
                 return Ok(if args.dry_run {
                     CliExit::Ok
                 } else {
@@ -110,7 +107,7 @@ pub fn run(
                     "blocked": true,
                     "guidance": DEPRECATION_NOTICE,
                 });
-                write_extension_json(output, &payload)?;
+                write_json(&output, &payload)?;
                 return Ok(if args.dry_run {
                     CliExit::Ok
                 } else {
@@ -146,7 +143,7 @@ pub fn run(
                     "deprecated": true,
                     "guidance": DEPRECATION_NOTICE,
                 });
-                write_extension_json(output, &payload)?;
+                write_json(&output, &payload)?;
                 return Ok(CliExit::Ok);
             }
             if args.dry_run {
@@ -162,14 +159,6 @@ pub fn run(
             ))?;
             Ok(CliExit::Ok)
         }
-    }
-}
-
-fn write_extension_json(output: OutputConfig, payload: &serde_json::Value) -> Result<(), CliError> {
-    if output.json {
-        write_stdout_json_pretty(payload)
-    } else {
-        write_stdout_jsonl_item(payload)
     }
 }
 

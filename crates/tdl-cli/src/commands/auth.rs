@@ -17,10 +17,7 @@ use crate::cli::{
 use crate::commands::{cancel_error, run_cancellable, shutdown_after_run, spawn_cancel_watcher};
 use crate::config::{BootstrapPreset, bootstrap};
 use crate::exit_code::{CliError, CliExit};
-use crate::output::{
-    OutputConfig, write_stderr_line, write_stdout_json_pretty, write_stdout_jsonl_item,
-    write_stdout_line,
-};
+use crate::output::{OutputConfig, write_json, write_stderr_line, write_stdout_line};
 use crate::prompt::{
     QrTerminalRenderer, prompt_confirm_cancellable, prompt_line_cancellable,
     prompt_password_cancellable, select_tdata_account_cancellable,
@@ -154,10 +151,8 @@ async fn run_login_desktop(
         home_dc: outcome.session.home_dc,
         method: "desktop",
     };
-    if output.json {
-        write_stdout_json_pretty(&login_summary)?;
-    } else if output.jsonl {
-        write_stdout_jsonl_item(&login_summary)?;
+    if output.json || output.jsonl {
+        write_json(&output, &login_summary)?;
     } else {
         write_stdout_line(&Paint::stdout(&output).receipt(
             Outcome::Ok,
@@ -221,10 +216,8 @@ fn emit_login_summary(
         home_dc: info.home_dc,
         method,
     };
-    if output.json {
-        write_stdout_json_pretty(&login_summary)?;
-    } else if output.jsonl {
-        write_stdout_jsonl_item(&login_summary)?;
+    if output.json || output.jsonl {
+        write_json(&output, &login_summary)?;
     } else {
         write_stdout_line(
             &Paint::stdout(&output).receipt(
@@ -372,10 +365,8 @@ pub async fn run_logout(
     let res = run_cancellable(&cancel, &local_sig, boot.engine.logout(None)).await;
     let summary = shutdown_after_run(boot, &local_sig, res).await?;
 
-    if output.json {
-        write_stdout_json_pretty(&summary)?;
-    } else if output.jsonl {
-        write_stdout_jsonl_item(&summary)?;
+    if output.json || output.jsonl {
+        write_json(&output, &summary)?;
     } else {
         write_stdout_line(&Paint::stdout(&output).receipt(
             Outcome::Ok,
