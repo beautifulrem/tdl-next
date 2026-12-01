@@ -20,22 +20,22 @@ mod scheduler;
 mod serve_stream;
 mod services;
 mod takeout;
-pub(crate) mod transfer_lock;
+mod transfer_lock;
 
 pub use adaptive::AdaptiveConcurrencyController;
 pub use cancel::CancelToken;
 pub use config::{AdaptiveConfig, DiskIoConfig, EngineConfig};
-pub use disk::{BoundedDiskWriter, StagingPaths, resolve_download_paths};
+pub use disk::{BoundedDiskWriter, resolve_download_paths};
 pub use engine::EngineHandle;
 pub use error::EngineError;
 pub use events::{
     DcCooldownInfo, DcPoolTelemetry, EngineEvent, EngineEventBus, EngineSnapshot, NoticeLevel,
     RateLimitKind, TaskProgressSnapshot,
 };
-pub use pool::{DcPoolCoordinator, TaskSlotPermit};
+pub use pool::DcPoolCoordinator;
 pub use scheduler::{
-    KernelDownloadRequest, KernelDownloadResult, KernelUploadRequest, TransferKernel,
-    UploadedFileHandle, plan_gap_chunks,
+    KernelDownloadRequest, KernelDownloadResult, KernelUploadRequest, UploadedFileHandle,
+    plan_gap_chunks,
 };
 pub use serve_stream::{ServeAllowlist, ServeMediaEntry, ServeMediaRangeReader};
 pub use services::account::{

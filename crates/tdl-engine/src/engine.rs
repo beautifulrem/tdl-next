@@ -17,7 +17,7 @@ use crate::error::EngineError;
 use crate::events::{DcPoolTelemetry, EngineEvent, EngineEventBus, EngineSnapshot};
 use crate::pool::DcPoolCoordinator;
 use crate::scheduler::{TransferKernel, now_unix_ms};
-use crate::serve_stream::{ServeAllowlist, ServeMediaEntry, ServeMediaRangeReader};
+use crate::serve_stream::{ServeMediaEntry, ServeMediaRangeReader};
 use crate::services::account::{AccountSummary, LogoutSummary};
 use crate::services::auth::{
     AuthSessionInfo, LoginStepOutcome, QrStepOutcome, TdataAccountSelector, TdataImportOptions,
@@ -473,16 +473,6 @@ impl EngineHandle {
         crate::services::dl::submit_download(self, opts, cancel).await
     }
 
-    /// Resolves `dl` sources into a strict [`ServeAllowlist`] and [`ServeMediaEntry`] list for `tdl-serve`.
-    pub async fn prepare_serve_stream(
-        &self,
-        sources: &[String],
-        takeout: bool,
-        cancel: &CancelToken,
-    ) -> Result<(ServeAllowlist, Vec<ServeMediaEntry>), EngineError> {
-        crate::services::dl::prepare_serve_stream(self, sources, takeout, cancel).await
-    }
-
     /// Resolves `dl` sources into a [`ServeSession`], retaining any active [`TakeoutLease`] for `tdl-serve`.
     pub async fn prepare_serve_session(
         &self,
@@ -552,7 +542,7 @@ impl EngineHandle {
     }
 
     /// Queries the configured `--ntp` SNTP server (if any) and caches the clock offset.
-    pub async fn sync_ntp_offset(&self) -> Result<Option<i64>, EngineError> {
+    async fn sync_ntp_offset(&self) -> Result<Option<i64>, EngineError> {
         let Some(ref server) = self.inner.config.app.ntp_server else {
             return Ok(None);
         };

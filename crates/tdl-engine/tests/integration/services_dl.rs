@@ -211,19 +211,20 @@ async fn dl_grouped_12_items_deadlock_free_post_rewrite_skip_same_deleted_and_se
     assert!(err_dl.is_err());
     assert!(!dl_dir.join("2001_60_broken.bin").exists());
 
-    // 5. prepare_serve_stream builds allowlist + readable range stream
-    let (allowlist, entries) = engine
-        .prepare_serve_stream(
+    // 5. prepare_serve_session builds allowlist + readable range stream
+    let session = engine
+        .prepare_serve_session(
             &["https://t.me/c/2001/50".to_string()],
             false,
             &engine.cancel_token(),
         )
         .await
         .expect("prepare serve");
-    assert_eq!(entries.len(), 1);
-    assert!(allowlist.get(2001, 50).await.is_some());
-    assert!(allowlist.get(2001, 999).await.is_none());
-    let reader = engine.open_serve_reader_with_options(entries[0].clone(), None);
+    assert_eq!(session.entries.len(), 1);
+    assert!(session.takeout_lease.is_none());
+    assert!(session.allowlist.get(2001, 50).await.is_some());
+    assert!(session.allowlist.get(2001, 999).await.is_none());
+    let reader = engine.open_serve_reader_with_options(session.entries[0].clone(), None);
     let bytes = reader
         .read_range(0, 8, &engine.cancel_token())
         .await

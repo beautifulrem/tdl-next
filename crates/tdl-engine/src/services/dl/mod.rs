@@ -601,17 +601,3 @@ pub(crate) async fn prepare_serve_session(
         takeout_lease,
     })
 }
-
-/// Resolves `dl` sources into a strict [`ServeAllowlist`] and [`ServeMediaEntry`] list for `tdl-serve`.
-pub(crate) async fn prepare_serve_stream(
-    engine: &EngineHandle,
-    sources: &[String],
-    takeout: bool,
-    cancel: &CancelToken,
-) -> Result<(ServeAllowlist, Vec<ServeMediaEntry>), EngineError> {
-    let session = prepare_serve_session(engine, sources, takeout, cancel).await?;
-    if let Some(lease) = session.takeout_lease {
-        let _ = lease.finish(true).await;
-    }
-    Ok((session.allowlist, session.entries))
-}
