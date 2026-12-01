@@ -286,6 +286,7 @@ fn umask_child_driver() {
 
         storage.shutdown().await.expect("shutdown");
     });
+    println!("CHILD-OK umask_child_driver");
 }
 
 #[tokio::test]
@@ -691,7 +692,8 @@ fn umask_0000_and_headless_dbus_env_enforces_strict_permissions_and_encrypted_va
     let dir = tmp.path().join("umask_sandbox");
     let exe = std::env::current_exe().expect("current_exe");
 
-    let status = Command::new("sh")
+    let mut umask_child = Command::new("sh");
+    umask_child
         .arg("-c")
         .arg("umask 0000 && exec \"$1\" --exact crash_recovery::umask_child_driver --nocapture")
         .arg("sh")
@@ -699,14 +701,13 @@ fn umask_0000_and_headless_dbus_env_enforces_strict_permissions_and_encrypted_va
         .env("TDLN_STORAGE_UMASK_CHILD", "1")
         .env("TDLN_UMASK_DIR", &dir)
         .env("DBUS_SESSION_BUS_ADDRESS", "")
-        .env_remove("TDLN_DISABLE_KEYRING")
-        .status()
-        .expect("spawn umask child");
-    assert!(status.success(), "umask child failed: {status}");
+        .env_remove("TDLN_DISABLE_KEYRING");
+    assert_child_test_ran(umask_child, "umask_child_driver");
 
     // Also test TDLN_DISABLE_KEYRING=1 + TDLN_VAULT_PASSPHRASE Argon2id vault in subprocess.
     let argon_dir = tmp.path().join("argon_sandbox");
-    let status2 = Command::new(&exe)
+    let mut argon_child = Command::new(&exe);
+    argon_child
         .args([
             "--exact",
             "crash_recovery::argon_vault_child_driver",
@@ -715,10 +716,31 @@ fn umask_0000_and_headless_dbus_env_enforces_strict_permissions_and_encrypted_va
         .env("TDLN_STORAGE_ARGON_CHILD", "1")
         .env("TDLN_ARGON_DIR", &argon_dir)
         .env("TDLN_DISABLE_KEYRING", "1")
-        .env("TDLN_VAULT_PASSPHRASE", "my-strong-vault-pass")
-        .status()
-        .expect("spawn argon child");
-    assert!(status2.success(), "argon child failed: {status2}");
+        .env("TDLN_VAULT_PASSPHRASE", "my-strong-vault-pass");
+    assert_child_test_ran(argon_child, "argon_vault_child_driver");
+}
+
+/// Runs `child`, a re-run of this binary filtered to the test `name`, and checks that test ran
+/// to its end. libtest exits 0 when `--exact` matches nothing, so the exit status alone would
+/// pass a renamed or moved child without running it; the child prints `CHILD-OK <name>` last.
+#[cfg(unix)]
+fn assert_child_test_ran(mut child: Command, name: &str) {
+    let out = child
+        .output()
+        .unwrap_or_else(|e| panic!("spawn {name}: {e}"));
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        out.status.success(),
+        "{name} failed: {}\nstdout:\n{stdout}\nstderr:\n{}",
+        out.status,
+        String::from_utf8_lossy(&out.stderr)
+    );
+    // libtest may print `test <path> ... ` on the same line first (`RUST_TEST_THREADS=1`).
+    let sentinel = format!("CHILD-OK {name}");
+    assert!(
+        stdout.lines().any(|line| line.ends_with(&sentinel)),
+        "{name} never ran to its end (no `{sentinel}` line); stdout:\n{stdout}"
+    );
 }
 
 #[test]
@@ -741,4 +763,5 @@ fn argon_vault_child_driver() {
     );
     let loaded = store.load_serve_token(&ns).expect("load");
     assert_eq!(loaded, tok);
+    println!("CHILD-OK argon_vault_child_driver");
 }
