@@ -14,7 +14,8 @@ use std::time::Duration;
 /// A proxy found on this machine.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DetectedProxy {
-    /// Normalized URL (`http://host:port` or `socks5://host:port`).
+    /// Normalized URL (`http://host:port` or `socks5://host:port`). It keeps any
+    /// `user:pass@`, so only its credential-free endpoint is ever shown.
     pub url: String,
     /// Where it came from, for display (`HTTPS_PROXY`, `Windows settings`, ...).
     pub source: &'static str,

@@ -75,7 +75,7 @@ where
         Err(err) => return handle_clap_error(err, &out_cfg),
     };
 
-    let proxy_hint = cli.global.proxy.as_deref().and_then(proxy_endpoint_hint);
+    let proxy_flag = cli.global.proxy.clone();
     let sig_num = Arc::new(AtomicI32::new(0));
     match commands::dispatch(cli, Arc::clone(&sig_num)).await {
         Ok(code) => code,
@@ -90,18 +90,10 @@ where
             let code = err.exit_code(sig);
             if !err.is_silent() {
                 let mut stderr = io::stderr().lock();
-                let proxy_hint = proxy_hint.or_else(|| {
-                    let found = system_proxy::active()?;
-                    let endpoint = proxy_endpoint_hint(&found.url)?;
-                    Some(format!("{endpoint}, detected from {}", found.source))
-                });
-                let hint = match (err.is_connection_failure(), proxy_hint) {
-                    (true, Some(endpoint)) => format!(" (via proxy {endpoint})"),
-                    (true, None) => {
-                        " (direct connection; set --proxy or TDLN_PROXY if this network needs one)"
-                            .to_string()
-                    }
-                    _ => String::new(),
+                let hint = if err.is_connection_failure() {
+                    connecting::connection_hint(proxy_flag.as_deref(), system_proxy::active())
+                } else {
+                    String::new()
                 };
                 let paint = style::Paint::stderr(&out_cfg);
                 let _ = writeln!(
@@ -115,31 +107,6 @@ where
             code
         }
     }
-}
-
-/// Formats the configured proxy as `scheme://host:port` (never credentials),
-/// or `None` when unset, empty, direct, or unparsable.
-fn proxy_endpoint_hint(raw: &str) -> Option<String> {
-    if raw.trim().is_empty() {
-        return None;
-    }
-    let (scheme, host, port) = match tdl_protocol::ProxyConfig::from_url(raw).ok()? {
-        tdl_protocol::ProxyConfig::Direct => return None,
-        tdl_protocol::ProxyConfig::Socks5 {
-            host,
-            port,
-            remote_dns,
-            ..
-        } => (if remote_dns { "socks5h" } else { "socks5" }, host, port),
-        tdl_protocol::ProxyConfig::HttpConnect {
-            host, port, tls, ..
-        } => (if tls { "https" } else { "http" }, host, port),
-    };
-    Some(if host.contains(':') {
-        format!("{scheme}://[{host}]:{port}")
-    } else {
-        format!("{scheme}://{host}:{port}")
-    })
 }
 
 /// Help colors in the TUI's vocabulary: bold headings, bold accent for commands and flags

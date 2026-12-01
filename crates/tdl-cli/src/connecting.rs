@@ -15,6 +15,7 @@ use tokio::task::JoinHandle;
 
 use crate::output::OutputConfig;
 use crate::style::{Ink, Paint};
+use crate::system_proxy::DetectedProxy;
 
 /// Waits shorter than this never draw, so healthy connections show nothing.
 const SHOW_AFTER: Duration = Duration::from_millis(700);
@@ -157,18 +158,69 @@ fn short_reason(err: &str) -> String {
     }
 }
 
-/// How Telegram is reached, for the status line: the proxy and its source, or `direct`.
-pub fn route_label(proxy_flag: Option<&str>) -> String {
-    if let Some(found) = crate::system_proxy::active() {
-        return format!("via {} ({})", found.url, found.source);
+/// How Telegram is reached, for the status line: `via` the proxy endpoint (and where it
+/// was found), or `directly`.
+pub fn route_label(proxy_flag: Option<&str>, detected: Option<&DetectedProxy>) -> String {
+    match proxy_route(proxy_flag, detected) {
+        Some((endpoint, Some(source))) => format!("via {endpoint} ({source})"),
+        Some((endpoint, None)) => format!("via {endpoint}"),
+        None => "directly".to_string(),
     }
-    match proxy_flag
-        .filter(|p| !p.trim().is_empty())
-        .and_then(|p| tdl_protocol::ProxyConfig::from_url(p).ok())
-    {
-        Some(cfg) if cfg.is_proxied() => "via proxy".to_string(),
-        _ => "directly".to_string(),
+}
+
+/// The suffix for a connection error: the proxy the attempt went through, or a hint
+/// that it went direct.
+pub(crate) fn connection_hint(
+    proxy_flag: Option<&str>,
+    detected: Option<&DetectedProxy>,
+) -> String {
+    match proxy_route(proxy_flag, detected) {
+        Some((endpoint, Some(source))) => {
+            format!(" (via proxy {endpoint}, detected from {source})")
+        }
+        Some((endpoint, None)) => format!(" (via proxy {endpoint})"),
+        None => {
+            " (direct connection; set --proxy or TDLN_PROXY if this network needs one)".to_string()
+        }
     }
+}
+
+/// The proxy in use as a credential-free endpoint, with the source it was detected from;
+/// `None` for a direct connection. An explicit `--proxy` / `TDLN_PROXY` wins.
+fn proxy_route(
+    proxy_flag: Option<&str>,
+    detected: Option<&DetectedProxy>,
+) -> Option<(String, Option<&'static str>)> {
+    if let Some(endpoint) = proxy_flag.and_then(proxy_endpoint) {
+        return Some((endpoint, None));
+    }
+    let found = detected?;
+    Some((proxy_endpoint(&found.url)?, Some(found.source)))
+}
+
+/// Formats a proxy URL as `scheme://host:port` (never credentials), or `None` when unset,
+/// empty, direct, or unparsable.
+fn proxy_endpoint(raw: &str) -> Option<String> {
+    if raw.trim().is_empty() {
+        return None;
+    }
+    let (scheme, host, port) = match tdl_protocol::ProxyConfig::from_url(raw).ok()? {
+        tdl_protocol::ProxyConfig::Direct => return None,
+        tdl_protocol::ProxyConfig::Socks5 {
+            host,
+            port,
+            remote_dns,
+            ..
+        } => (if remote_dns { "socks5h" } else { "socks5" }, host, port),
+        tdl_protocol::ProxyConfig::HttpConnect {
+            host, port, tls, ..
+        } => (if tls { "https" } else { "http" }, host, port),
+    };
+    Some(if host.contains(':') {
+        format!("{scheme}://[{host}]:{port}")
+    } else {
+        format!("{scheme}://{host}:{port}")
+    })
 }
 
 #[cfg(test)]
@@ -213,5 +265,34 @@ mod tests {
             "{line}"
         );
         assert!(line.contains("check --proxy"), "{line}");
+    }
+
+    #[test]
+    fn proxy_credentials_never_reach_the_route_label_or_error_hint() {
+        let detected = DetectedProxy {
+            url: "http://alice:s3cret@10.0.0.5:3128".to_string(),
+            source: "ALL_PROXY",
+        };
+        let explicit = "socks5://bob:hunter2@127.0.0.1:1080";
+        let shown = [
+            route_label(None, Some(&detected)),
+            connection_hint(None, Some(&detected)),
+            route_label(Some(explicit), None),
+            connection_hint(Some(explicit), None),
+        ];
+        for text in &shown {
+            for secret in ["alice", "s3cret", "bob", "hunter2"] {
+                assert!(!text.contains(secret), "{secret} leaked in {text:?}");
+            }
+        }
+        assert_eq!(shown[0], "via http://10.0.0.5:3128 (ALL_PROXY)");
+        assert_eq!(
+            shown[1],
+            " (via proxy http://10.0.0.5:3128, detected from ALL_PROXY)"
+        );
+        assert_eq!(shown[2], "via socks5://127.0.0.1:1080");
+        assert_eq!(shown[3], " (via proxy socks5://127.0.0.1:1080)");
+        assert_eq!(route_label(Some("direct"), None), "directly");
+        assert!(connection_hint(Some("direct"), None).contains("direct connection"));
     }
 }
