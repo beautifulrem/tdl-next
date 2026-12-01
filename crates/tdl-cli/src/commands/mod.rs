@@ -22,7 +22,7 @@ use tdl_engine::{CancelToken, EngineError, EngineHandle};
 use crate::cli::{Cli, Commands};
 use crate::config::{
     BootstrapPreset, BootstrappedEngine, SIGNAL_SHUTDOWN_TIMEOUT, bootstrap, build_app_config,
-    storage_path_warning,
+    build_app_config_with, storage_path_warning,
 };
 use crate::connecting::ConnectIndicator;
 use crate::exit_code::{CliError, CliExit};
@@ -172,7 +172,8 @@ where
 /// Top-level async dispatcher for parsed `Cli` commands.
 pub async fn dispatch(cli: Cli, sig_num: Arc<AtomicI32>) -> Result<CliExit, CliError> {
     let output = OutputConfig::detect(cli.global.json, cli.global.jsonl, cli.global.no_color);
-    let debug = cli.global.debug || cli.global.verbose;
+    // Extension commands only read local files, so they skip system proxy detection.
+    let local_app = || build_app_config_with(&cli.global, |k| std::env::var(k).ok());
 
     match cli.command {
         Commands::Version(args) => {
@@ -183,14 +184,11 @@ pub async fn dispatch(cli: Cli, sig_num: Arc<AtomicI32>) -> Result<CliExit, CliE
             completion::run(args)?;
             Ok(CliExit::Ok)
         }
-        Commands::Extension(args) => {
-            let app = build_app_config(&cli.global, false)?;
-            extension::run(args, &app, output)
-        }
-        Commands::External(ext_args) => {
-            let app = build_app_config(&cli.global, false)?;
-            Err(extension::handle_external_subcommand(&ext_args, &app))
-        }
+        Commands::Extension(args) => extension::run(args, &local_app()?, output),
+        Commands::External(ext_args) => Err(extension::handle_external_subcommand(
+            &ext_args,
+            &local_app()?,
+        )),
         other => {
             let app = build_app_config(&cli.global, matches!(other, Commands::Update(_)))?;
             if let Some(warning) = storage_path_warning(&app) {
@@ -198,19 +196,14 @@ pub async fn dispatch(cli: Cli, sig_num: Arc<AtomicI32>) -> Result<CliExit, CliE
                 write_stderr_line(&format!("{} {warning}", paint.ink("warning:", Ink::Warn)))?;
             }
             #[cfg(feature = "tui")]
-            let suppress_tty_logs = matches!(other, Commands::Tui(_))
-                && std::io::IsTerminal::is_terminal(&std::io::stderr());
-            #[cfg(not(feature = "tui"))]
-            let suppress_tty_logs = false;
-            if !suppress_tty_logs {
-                init_logging(app.debug || debug, output.color_stderr());
-            }
-
-            #[cfg(feature = "tui")]
             let fullscreen = matches!(other, Commands::Tui(_));
             #[cfg(not(feature = "tui"))]
             let fullscreen = false;
-            let indicator = (!(fullscreen || app.debug || debug)).then(|| {
+            // Log lines would tear the fullscreen UI when it shares the terminal with stderr.
+            if !(fullscreen && std::io::IsTerminal::is_terminal(&std::io::stderr())) {
+                init_logging(app.debug, output.color_stderr());
+            }
+            let indicator = (!(fullscreen || app.debug)).then(|| {
                 ConnectIndicator::spawn(
                     &output,
                     crate::connecting::route_label(
