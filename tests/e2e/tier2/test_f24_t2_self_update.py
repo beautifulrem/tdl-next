@@ -2,7 +2,6 @@ from __future__ import annotations
 
 import ctypes
 import os
-import shutil
 import stat
 import subprocess
 import sys
@@ -14,7 +13,7 @@ import pytest
 
 from harness.cli import CliResult, TdlRunner
 from harness.mock_dc_client import MockUpdateServer
-from helpers_cluster import sha256_file
+from helpers_cluster import copy_tdl_to_sandbox, sha256_file
 
 if TYPE_CHECKING:
     from conftest import Sandbox
@@ -115,22 +114,11 @@ def _run_update_unwritable(
         os.chmod(ro_dir, 0o755)
 
 
-def _copy_tdl_to_sandbox(
-    runner: TdlRunner, sandbox: Sandbox, subdir: str
-) -> tuple[Path, TdlRunner]:
-    bin_dir = sandbox.workdir / subdir
-    bin_dir.mkdir(parents=True, exist_ok=True)
-    target = bin_dir / runner.bin_path.name
-    shutil.copy2(runner.bin_path, target)
-    os.chmod(target, 0o755)
-    return target, TdlRunner(target, sandbox)
-
-
 def test_f24_t2_tampered_archive_rejected_binary_preserved(
     runner: TdlRunner, sandbox: Sandbox
 ) -> None:
     """Tampered release archive fails checksum verification and preserves existing binary."""
-    local_bin, local_runner = _copy_tdl_to_sandbox(runner, sandbox, "tamper_arc")
+    local_bin, local_runner = copy_tdl_to_sandbox(runner, "tamper_arc")
     orig_sha = sha256_file(local_bin)
     try:
         with MockUpdateServer(tag_name="v9.9.9", tamper_archive=True) as srv:
@@ -149,7 +137,7 @@ def test_f24_t2_tampered_checksum_rejected_binary_preserved(
     runner: TdlRunner, sandbox: Sandbox
 ) -> None:
     """Tampered `tdln_checksums.txt` fails verification and preserves existing binary."""
-    local_bin, local_runner = _copy_tdl_to_sandbox(runner, sandbox, "tamper_sum")
+    local_bin, local_runner = copy_tdl_to_sandbox(runner, "tamper_sum")
     orig_sha = sha256_file(local_bin)
     try:
         with MockUpdateServer(tag_name="v9.9.9", tamper_checksum=True) as srv:
@@ -168,7 +156,7 @@ def test_f24_t2_http_404_release_fails_cleanly_binary_preserved(
     runner: TdlRunner, sandbox: Sandbox
 ) -> None:
     """HTTP 404 from update server fails cleanly with non-zero exit and intact binary."""
-    local_bin, local_runner = _copy_tdl_to_sandbox(runner, sandbox, "err_404")
+    local_bin, local_runner = copy_tdl_to_sandbox(runner, "err_404")
     orig_sha = sha256_file(local_bin)
     try:
         with MockUpdateServer(return_404=True) as srv:
@@ -187,7 +175,7 @@ def test_f24_t2_unwritable_binary_dir_fails_with_permission_error(
     runner: TdlRunner, sandbox: Sandbox
 ) -> None:
     """Unwritable binary directory fails cleanly with clear permission error."""
-    local_bin, local_runner = _copy_tdl_to_sandbox(runner, sandbox, "ro_bin_dir")
+    local_bin, local_runner = copy_tdl_to_sandbox(runner, "ro_bin_dir")
     orig_sha = sha256_file(local_bin)
     try:
         with MockUpdateServer(tag_name="v9.9.9") as srv:

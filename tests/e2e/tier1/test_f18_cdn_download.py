@@ -1,24 +1,18 @@
 from __future__ import annotations
 
-from pathlib import Path
 from typing import TYPE_CHECKING
 
 import pytest
 
 from harness.mock_dc_client import MultiDcMockCluster
 from helpers_cluster import bootstrap_authenticated_cluster, seed_file, sha256_file
+from helpers_media import non_part_files
 
 if TYPE_CHECKING:
     from conftest import Sandbox
     from harness.cli import TdlRunner
 
 pytestmark = pytest.mark.tier1
-
-
-def _non_part_files(directory: Path) -> list[Path]:
-    return sorted(
-        p for p in directory.iterdir() if p.is_file() and not p.name.endswith((".part", ".tmp"))
-    )
 
 
 def test_f18_t1_cdn_redirect_aes_ctr_decrypt_and_hash_verify(
@@ -47,7 +41,7 @@ def test_f18_t1_cdn_redirect_aes_ctr_decrypt_and_hash_verify(
             check=True,
         )
 
-        files = _non_part_files(out_dir)
+        files = non_part_files(out_dir, recursive=False)
         assert len(files) == 1
         assert sha256_file(files[0]) == expected_sha
         cdn_gets = [
@@ -87,7 +81,7 @@ def test_f18_t1_cdn_multi_chunk_nonzero_iv_tail_replacement(
             check=True,
         )
 
-        files = _non_part_files(out_dir)
+        files = non_part_files(out_dir, recursive=False)
         assert len(files) == 1
         assert sha256_file(files[0]) == expected_sha
         assert any(
@@ -122,7 +116,7 @@ def test_f18_t1_cdn_fetches_cdn_config_public_keys(
             check=True,
         )
 
-        files = _non_part_files(out_dir)
+        files = non_part_files(out_dir, recursive=False)
         assert len(files) == 1
         assert sha256_file(files[0]) == expected_sha
         assert any(e.rpc_name == "help.getCdnConfig" for e in cluster.state.audit_log)
@@ -155,7 +149,7 @@ def test_f18_t1_cdn_reupload_needed_recovers_via_master_dc(
             check=True,
         )
 
-        files = _non_part_files(out_dir)
+        files = non_part_files(out_dir, recursive=False)
         assert len(files) == 1
         assert sha256_file(files[0]) == expected_sha
         assert any(e.rpc_name == "upload.reuploadCdnFile" for e in cluster.state.audit_log)
@@ -207,7 +201,7 @@ def test_f18_t1_cdn_multi_megabyte_fetches_hashes_and_mixed_batch(
             check=True,
         )
 
-        assert {sha256_file(p) for p in _non_part_files(out_dir)} == {sha_cdn, sha_direct}
+        assert {sha256_file(p) for p in non_part_files(out_dir, recursive=False)} == {sha_cdn, sha_direct}
         rpc_names = {e.rpc_name for e in cluster.state.audit_log}
         assert "upload.getCdnFile" in rpc_names
         assert "upload.getCdnFileHashes" in rpc_names

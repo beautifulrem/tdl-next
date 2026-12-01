@@ -1,24 +1,18 @@
 from __future__ import annotations
 
-from pathlib import Path
 from typing import TYPE_CHECKING
 
 import pytest
 
 from harness.mock_dc_client import MultiDcMockCluster
 from helpers_cluster import bootstrap_authenticated_cluster, seed_file, sha256_file
+from helpers_media import non_part_files
 
 if TYPE_CHECKING:
     from conftest import Sandbox
     from harness.cli import TdlRunner
 
 pytestmark = pytest.mark.tier1
-
-
-def _non_part_files(directory: Path) -> list[Path]:
-    return sorted(
-        p for p in directory.iterdir() if p.is_file() and not p.name.endswith((".part", ".tmp"))
-    )
 
 
 def test_f16_t1_small_file_below_chunk_size(runner: TdlRunner, sandbox: Sandbox) -> None:
@@ -39,7 +33,7 @@ def test_f16_t1_small_file_below_chunk_size(runner: TdlRunner, sandbox: Sandbox)
             check=True,
         )
 
-        files = _non_part_files(out_dir)
+        files = non_part_files(out_dir, recursive=False)
         assert len(files) == 1
         assert files[0].stat().st_size == 10_240
         assert sha256_file(files[0]) == expected_sha
@@ -83,7 +77,7 @@ def test_f16_t1_exact_512kib_and_1mib_boundaries(
             check=True,
         )
 
-        by_size = {p.stat().st_size: sha256_file(p) for p in _non_part_files(out_dir)}
+        by_size = {p.stat().st_size: sha256_file(p) for p in non_part_files(out_dir, recursive=False)}
         assert by_size == {524_288: sha_512k, 1_048_576: sha_1m}
 
 
@@ -113,7 +107,7 @@ def test_f16_t1_multi_mib_unaligned_tail_file(
             check=True,
         )
 
-        files = _non_part_files(out_dir)
+        files = non_part_files(out_dir, recursive=False)
         assert len(files) == 1
         assert files[0].stat().st_size == target_size
         assert sha256_file(files[0]) == expected_sha
@@ -152,7 +146,7 @@ def test_f16_t1_queries_app_config_and_threads_limit_flags(
             check=True,
         )
 
-        actual_shas = {sha256_file(p) for p in _non_part_files(out_dir)}
+        actual_shas = {sha256_file(p) for p in non_part_files(out_dir, recursive=False)}
         assert actual_shas == expected_shas
         rpc_names = {e.rpc_name for e in cluster.state.audit_log}
         assert "help.getAppConfig" in rpc_names
@@ -191,5 +185,5 @@ def test_f16_t1_delay_flag_enforces_pacing(runner: TdlRunner, sandbox: Sandbox) 
         )
 
         assert res.duration_s >= 0.25
-        actual_shas = {sha256_file(p) for p in _non_part_files(out_dir)}
+        actual_shas = {sha256_file(p) for p in non_part_files(out_dir, recursive=False)}
         assert actual_shas == {sha1, sha2}

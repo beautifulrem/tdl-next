@@ -2,25 +2,19 @@ from __future__ import annotations
 
 import signal
 import time
-from pathlib import Path
 from typing import TYPE_CHECKING
 
 import pytest
 
 from harness.mock_dc_client import FaultRule, MultiDcMockCluster
 from helpers_cluster import bootstrap_authenticated_cluster, seed_file, sha256_file
+from helpers_media import non_part_files
 
 if TYPE_CHECKING:
     from conftest import Sandbox
     from harness.cli import TdlRunner
 
 pytestmark = pytest.mark.tier2
-
-
-def _non_part_files(directory: Path) -> list[Path]:
-    return sorted(
-        p for p in directory.iterdir() if p.is_file() and not p.name.endswith((".part", ".tmp"))
-    )
 
 
 def test_f04_t2_takeout_init_error_no_deadlock(runner: TdlRunner, sandbox: Sandbox) -> None:
@@ -48,7 +42,7 @@ def test_f04_t2_takeout_init_error_no_deadlock(runner: TdlRunner, sandbox: Sandb
         )
 
         assert res.returncode != 0
-        assert not _non_part_files(out_dir)
+        assert not non_part_files(out_dir, recursive=False)
 
 
 def test_f04_t2_pool_1_still_isolates_rpc_from_media(
@@ -71,7 +65,7 @@ def test_f04_t2_pool_1_still_isolates_rpc_from_media(
             check=True,
         )
 
-        files = _non_part_files(out_dir)
+        files = non_part_files(out_dir, recursive=False)
         assert len(files) == 1
         assert sha256_file(files[0]) == expected_sha
         assert len(cluster.state.media_session_ids(dc_id=2)) == 1
@@ -99,7 +93,7 @@ def test_f04_t2_pool_zero_clamped_or_rejected_safely(
         )
 
         if res.returncode == 0:
-            files = _non_part_files(out_dir)
+            files = non_part_files(out_dir, recursive=False)
             assert len(files) == 1
             assert sha256_file(files[0]) == expected_sha
             assert 1 <= len(cluster.state.media_session_ids(dc_id=2)) <= 2
@@ -127,7 +121,7 @@ def test_f04_t2_mid_transfer_tcp_reset_recovers_lane(
             check=True,
         )
 
-        files = _non_part_files(out_dir)
+        files = non_part_files(out_dir, recursive=False)
         assert len(files) == 1
         assert sha256_file(files[0]) == expected_sha
         assert any("tcp_reset" in item for item in cluster.faults.triggered_history)
@@ -160,4 +154,4 @@ def test_f04_t2_cancellation_via_sigint_leaves_no_orphan_or_deadlock(
 
         res = runner.kill_and_collect(proc, sig=signal.SIGINT, timeout=5.0)
         assert res.returncode != 0
-        assert not _non_part_files(out_dir)
+        assert not non_part_files(out_dir, recursive=False)

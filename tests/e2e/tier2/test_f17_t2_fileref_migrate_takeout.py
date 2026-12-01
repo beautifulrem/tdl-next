@@ -2,25 +2,19 @@ from __future__ import annotations
 
 import signal
 import time
-from pathlib import Path
 from typing import TYPE_CHECKING
 
 import pytest
 
 from harness.mock_dc_client import FaultRule, MultiDcMockCluster
 from helpers_cluster import bootstrap_authenticated_cluster, seed_file, sha256_file
+from helpers_media import non_part_files
 
 if TYPE_CHECKING:
     from conftest import Sandbox
     from harness.cli import TdlRunner
 
 pytestmark = pytest.mark.tier2
-
-
-def _non_part_files(directory: Path) -> list[Path]:
-    return sorted(
-        p for p in directory.iterdir() if p.is_file() and not p.name.endswith((".part", ".tmp"))
-    )
 
 
 def test_f17_t2_multiple_consecutive_fileref_expirations_recover(
@@ -43,7 +37,7 @@ def test_f17_t2_multiple_consecutive_fileref_expirations_recover(
             check=True,
         )
 
-        files = _non_part_files(out_dir)
+        files = non_part_files(out_dir, recursive=False)
         assert len(files) == 1
         assert sha256_file(files[0]) == expected_sha
         expirations = [
@@ -81,7 +75,7 @@ def test_f17_t2_permanent_fileref_expiry_fails_cleanly_no_infinite_loop(
         )
 
         assert res.returncode != 0
-        assert not _non_part_files(out_dir)
+        assert not non_part_files(out_dir, recursive=False)
 
 
 def test_f17_t2_file_migrate_invalid_dc_fails_cleanly(
@@ -113,7 +107,7 @@ def test_f17_t2_file_migrate_invalid_dc_fails_cleanly(
         )
 
         assert res.returncode != 0
-        assert not _non_part_files(out_dir)
+        assert not non_part_files(out_dir, recursive=False)
 
 
 def test_f17_t2_takeout_finish_called_on_cancel(
@@ -178,4 +172,4 @@ def test_f17_t2_auth_export_failure_on_migrate_fails_cleanly(
         )
 
         assert res.returncode != 0
-        assert not _non_part_files(out_dir)
+        assert not non_part_files(out_dir, recursive=False)

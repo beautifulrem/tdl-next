@@ -1,24 +1,18 @@
 from __future__ import annotations
 
-from pathlib import Path
 from typing import TYPE_CHECKING
 
 import pytest
 
 from harness.mock_dc_client import FaultRule, MultiDcMockCluster
 from helpers_cluster import bootstrap_authenticated_cluster, seed_file, sha256_file
+from helpers_media import non_part_files
 
 if TYPE_CHECKING:
     from conftest import Sandbox
     from harness.cli import TdlRunner
 
 pytestmark = pytest.mark.tier2
-
-
-def _non_part_files(directory: Path) -> list[Path]:
-    return sorted(
-        p for p in directory.iterdir() if p.is_file() and not p.name.endswith((".part", ".tmp"))
-    )
 
 
 def test_f18_t2_corrupted_file_hash_triggers_master_dc_fallback(
@@ -48,7 +42,7 @@ def test_f18_t2_corrupted_file_hash_triggers_master_dc_fallback(
             check=True,
         )
 
-        files = _non_part_files(out_dir)
+        files = non_part_files(out_dir, recursive=False)
         assert len(files) == 1
         assert sha256_file(files[0]) == expected_sha
 
@@ -87,7 +81,7 @@ def test_f18_t2_repeated_cdn_reupload_needed_recovers(
             check=True,
         )
 
-        files = _non_part_files(out_dir)
+        files = non_part_files(out_dir, recursive=False)
         assert len(files) == 1
         assert sha256_file(files[0]) == expected_sha
 
@@ -126,7 +120,7 @@ def test_f18_t2_file_token_invalid_falls_back_to_master_dc(
             check=True,
         )
 
-        files = _non_part_files(out_dir)
+        files = non_part_files(out_dir, recursive=False)
         assert len(files) == 1
         assert sha256_file(files[0]) == expected_sha
 
@@ -159,6 +153,6 @@ def test_f18_t2_cdn_tcp_reset_and_flood_wait_recover(
             check=True,
         )
 
-        files = _non_part_files(out_dir)
+        files = non_part_files(out_dir, recursive=False)
         assert len(files) == 1
         assert sha256_file(files[0]) == expected_sha

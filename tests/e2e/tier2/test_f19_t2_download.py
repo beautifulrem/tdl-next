@@ -2,7 +2,6 @@ from __future__ import annotations
 
 import os
 import signal
-from pathlib import Path
 from typing import TYPE_CHECKING
 
 import pytest
@@ -10,6 +9,7 @@ import pytest
 from harness.fixtures import create_symlink_escape_fixture, write_corrupted_file
 from harness.mock_dc_client import FaultRule, MultiDcMockCluster
 from helpers_cluster import bootstrap_authenticated_cluster, seed_file, sha256_file
+from helpers_media import non_part_files, part_files
 from helpers_state import wait_chunks_committed
 
 if TYPE_CHECKING:
@@ -17,18 +17,6 @@ if TYPE_CHECKING:
     from harness.cli import TdlRunner
 
 pytestmark = pytest.mark.tier2
-
-
-def _non_part_files(directory: Path) -> list[Path]:
-    return sorted(
-        p for p in directory.iterdir() if p.is_file() and not p.name.endswith((".part", ".tmp"))
-    )
-
-
-def _part_files(directory: Path) -> list[Path]:
-    return sorted(
-        p for p in directory.iterdir() if p.is_file() and p.name.endswith((".part", ".tmp"))
-    )
 
 
 def test_f19_t2_skip_same_post_rewrite_ext_order(
@@ -57,7 +45,7 @@ def test_f19_t2_skip_same_post_rewrite_ext_order(
             env=env,
             check=True,
         )
-        first_files = _non_part_files(out_dir)
+        first_files = non_part_files(out_dir, recursive=False)
         assert len(first_files) == 1
         assert first_files[0].suffix.lower() == ".png"
         assert sha256_file(first_files[0]) == expected_sha
@@ -112,7 +100,7 @@ def test_f19_t2_group_exceeding_10_items_no_deadlock(
             check=True,
         )
 
-        files = _non_part_files(out_dir)
+        files = non_part_files(out_dir, recursive=False)
         assert len(files) == 12
         assert {sha256_file(p) for p in files} == expected_shas
 
@@ -145,7 +133,7 @@ def test_f19_t2_deleted_message_summary_and_nonzero_on_failed_transfer(
             ],
             env=env,
         )
-        ok_files = _non_part_files(out_del)
+        ok_files = non_part_files(out_del, recursive=False)
         assert len(ok_files) == 1
         assert sha256_file(ok_files[0]) == sha11
         combined = f"{res_del.stdout}\n{res_del.stderr}"
@@ -175,7 +163,7 @@ def test_f19_t2_deleted_message_summary_and_nonzero_on_failed_transfer(
             timeout=20.0,
         )
         assert res_fail.returncode != 0
-        assert not _non_part_files(out_fail)
+        assert not non_part_files(out_fail, recursive=False)
 
 
 def test_f19_t2_template_path_traversal_and_symlink_escape_blocked(
@@ -244,7 +232,7 @@ def test_f19_t2_sigkill_continue_and_restart_resume(
         )
         wait_chunks_committed(sandbox, out_dir)
         runner.kill_and_collect(proc1, sig=signal.SIGKILL, timeout=5.0)
-        assert not _non_part_files(out_dir)
+        assert not non_part_files(out_dir, recursive=False)
 
         cluster.faults.clear()
         runner.run(
@@ -252,10 +240,10 @@ def test_f19_t2_sigkill_continue_and_restart_resume(
             env=env,
             check=True,
         )
-        files = _non_part_files(out_dir)
+        files = non_part_files(out_dir, recursive=False)
         assert len(files) == 1
         assert sha256_file(files[0]) == expected_sha
-        assert not _part_files(out_dir)
+        assert not part_files(out_dir, recursive=False)
 
         # Remove finalized file, kill a second run mid-way, then verify --restart completes cleanly.
         files[0].unlink()
@@ -273,10 +261,10 @@ def test_f19_t2_sigkill_continue_and_restart_resume(
             env=env,
             check=True,
         )
-        restarted = _non_part_files(out_dir)
+        restarted = non_part_files(out_dir, recursive=False)
         assert len(restarted) == 1
         assert sha256_file(restarted[0]) == expected_sha
-        assert not _part_files(out_dir)
+        assert not part_files(out_dir, recursive=False)
 
 
 def test_f19_t2_mutually_exclusive_flags_corrupt_json_and_unwritable_dir(

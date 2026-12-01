@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-from pathlib import Path
 from typing import TYPE_CHECKING
 
 import pytest
@@ -14,18 +13,13 @@ from helpers_cluster import (
     sha256_bytes,
     sha256_file,
 )
+from helpers_media import non_part_files
 
 if TYPE_CHECKING:
     from conftest import Sandbox
     from harness.cli import TdlRunner
 
 pytestmark = pytest.mark.tier1
-
-
-def _non_part_files(directory: Path) -> list[Path]:
-    return sorted(
-        p for p in directory.iterdir() if p.is_file() and not p.name.endswith((".part", ".tmp"))
-    )
 
 
 def test_f04_t1_media_routes_to_media_only_dc(runner: TdlRunner, sandbox: Sandbox) -> None:
@@ -46,7 +40,7 @@ def test_f04_t1_media_routes_to_media_only_dc(runner: TdlRunner, sandbox: Sandbo
             check=True,
         )
 
-        files = _non_part_files(out_dir)
+        files = non_part_files(out_dir, recursive=False)
         assert len(files) == 1
         assert sha256_file(files[0]) == expected_sha
 
@@ -79,7 +73,7 @@ def test_f04_t1_distinct_media_vs_rpc_session_ids(
             check=True,
         )
 
-        files = _non_part_files(out_dir)
+        files = non_part_files(out_dir, recursive=False)
         assert len(files) == 1
         assert sha256_file(files[0]) == expected_sha
         assert cluster.state.has_isolated_media_sessions(), (
@@ -107,7 +101,7 @@ def test_f04_t1_multi_lane_pool_scaling(runner: TdlRunner, sandbox: Sandbox) -> 
             check=True,
         )
 
-        files = _non_part_files(out_dir)
+        files = non_part_files(out_dir, recursive=False)
         assert len(files) == 1
         assert sha256_file(files[0]) == expected_sha
         media_sessions = cluster.state.media_session_ids(dc_id=2)
@@ -151,7 +145,7 @@ def test_f04_t1_multi_dc_transfer_exports_and_imports_auth(
             check=True,
         )
 
-        downloaded = {sha256_file(p) for p in _non_part_files(out_dir)}
+        downloaded = {sha256_file(p) for p in non_part_files(out_dir, recursive=False)}
         assert downloaded == {sha_dc2, sha_dc4}
         assert cluster.state.media_session_ids(dc_id=2)
         assert cluster.state.media_session_ids(dc_id=4)

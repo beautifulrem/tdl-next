@@ -2,35 +2,19 @@
 
 from __future__ import annotations
 
-import os
-import shutil
-from pathlib import Path
 from typing import TYPE_CHECKING
 
 import pytest
 
 from harness.cli import TdlRunner
 from harness.mock_dc_client import MockSocks5Server, MockUpdateServer
-from helpers_cluster import sha256_file
+from helpers_cluster import copy_tdl_to_sandbox, sha256_file
 from helpers_pty import has_ansi_csi
 
 if TYPE_CHECKING:
     from conftest import Sandbox
 
 pytestmark = pytest.mark.tier3
-
-
-def _copy_tdl_to_sandbox(
-    runner: TdlRunner,
-    sandbox: Sandbox,
-    subdir: str,
-) -> tuple[Path, TdlRunner]:
-    bin_dir = sandbox.workdir / subdir
-    bin_dir.mkdir(parents=True, exist_ok=True)
-    target = bin_dir / runner.bin_path.name
-    shutil.copy2(runner.bin_path, target)
-    os.chmod(target, 0o755)
-    return target, TdlRunner(target, sandbox)
 
 
 @pytest.mark.feature("F15", "F24")
@@ -40,7 +24,7 @@ def test_t3_self_update_verified_via_socks5_proxy_and_tamper_rejected(
 ) -> None:
     """`update --yes --proxy` fetches `beautifulrem/tdl-next` via SOCKS5, verifies SHA-256, and rejects tampered archive."""
     new_payload = b"#!/bin/sh\necho mock-tdl-proxy-updated-v9.9.9\n"
-    local_bin, local_runner = _copy_tdl_to_sandbox(runner, sandbox, "proxy_upd_bin")
+    local_bin, local_runner = copy_tdl_to_sandbox(runner, "proxy_upd_bin")
     try:
         orig_sha = sha256_file(local_bin)
         with (

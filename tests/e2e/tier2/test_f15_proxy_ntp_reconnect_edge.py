@@ -14,6 +14,7 @@ from harness.mock_dc_client import (
     MockSocks5Server,
     MultiDcMockCluster,
 )
+from helpers_cluster import free_tcp_port
 from helpers_state import assert_no_secrets_in_tree, seed_authenticated_env, seed_mock_media
 
 if TYPE_CHECKING:
@@ -21,12 +22,6 @@ if TYPE_CHECKING:
     from harness.cli import TdlRunner
 
 pytestmark = pytest.mark.tier2
-
-
-def _closed_tcp_port() -> int:
-    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
-        s.bind(("127.0.0.1", 0))
-        return int(s.getsockname()[1])
 
 
 def _closed_udp_port() -> int:
@@ -144,7 +139,7 @@ def test_f15_t2_unreachable_proxy_and_unsupported_scheme_fail_fast(
     runner: TdlRunner,
     sandbox: Sandbox,
 ) -> None:
-    closed_port = _closed_tcp_port()
+    closed_port = free_tcp_port()
     with MultiDcMockCluster() as cluster:
         env = seed_authenticated_env(cluster, sandbox, tdl_bin)
         seed_mock_media(cluster, file_id=15204, file_name="unreach.bin", size=4096, msg_id=11)

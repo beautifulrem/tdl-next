@@ -5,6 +5,7 @@ import json
 import os
 import re
 import select
+import shutil
 import signal
 import socket
 import subprocess
@@ -22,6 +23,7 @@ from harness.mock_dc_client import MockFile, MultiDcMockCluster
 __all__ = [
     "ServeHandle",
     "bootstrap_authenticated_cluster",
+    "copy_tdl_to_sandbox",
     "free_tcp_port",
     "http_request",
     "reassemble_uploaded_parts",
@@ -61,6 +63,16 @@ def sha256_file(path: Path) -> str:
     """Return lowercase hex SHA-256 digest of ``path`` streamed from disk."""
     with path.open("rb") as f:
         return hashlib.file_digest(f, "sha256").hexdigest()
+
+
+def copy_tdl_to_sandbox(runner: TdlRunner, subdir: str) -> tuple[Path, TdlRunner]:
+    """Copy the tdl binary into ``<workdir>/<subdir>`` so a self-update can replace it."""
+    bin_dir = runner.sandbox.workdir / subdir
+    bin_dir.mkdir(parents=True, exist_ok=True)
+    target = bin_dir / runner.bin_path.name
+    shutil.copy2(runner.bin_path, target)
+    os.chmod(target, 0o755)
+    return target, TdlRunner(target, runner.sandbox)
 
 
 def bootstrap_authenticated_cluster(

@@ -1,24 +1,18 @@
 from __future__ import annotations
 
-from pathlib import Path
 from typing import TYPE_CHECKING
 
 import pytest
 
 from harness.mock_dc_client import FaultRule, MultiDcMockCluster
 from helpers_cluster import bootstrap_authenticated_cluster, seed_file, sha256_file
+from helpers_media import non_part_files
 
 if TYPE_CHECKING:
     from conftest import Sandbox
     from harness.cli import TdlRunner
 
 pytestmark = pytest.mark.tier2
-
-
-def _non_part_files(directory: Path) -> list[Path]:
-    return sorted(
-        p for p in directory.iterdir() if p.is_file() and not p.name.endswith((".part", ".tmp"))
-    )
 
 
 def test_f16_t2_flood_wait_recovers_and_succeeds(
@@ -42,7 +36,7 @@ def test_f16_t2_flood_wait_recovers_and_succeeds(
             check=True,
         )
 
-        files = _non_part_files(out_dir)
+        files = non_part_files(out_dir, recursive=False)
         assert len(files) == 1
         assert sha256_file(files[0]) == expected_sha
         assert any("FLOOD_WAIT_1" in item for item in cluster.faults.triggered_history)
@@ -67,7 +61,7 @@ def test_f16_t2_flood_premium_wait_recovers(runner: TdlRunner, sandbox: Sandbox)
             check=True,
         )
 
-        files = _non_part_files(out_dir)
+        files = non_part_files(out_dir, recursive=False)
         assert len(files) == 1
         assert sha256_file(files[0]) == expected_sha
         assert any("FLOOD_PREMIUM_WAIT_1" in item for item in cluster.faults.triggered_history)
@@ -110,4 +104,4 @@ def test_f16_t2_retry_exhaustion_exits_nonzero(
         )
 
         assert res.returncode != 0
-        assert not _non_part_files(out_dir)
+        assert not non_part_files(out_dir, recursive=False)

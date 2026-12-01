@@ -1,24 +1,18 @@
 from __future__ import annotations
 
-from pathlib import Path
 from typing import TYPE_CHECKING
 
 import pytest
 
 from harness.mock_dc_client import MultiDcMockCluster
 from helpers_cluster import bootstrap_authenticated_cluster, seed_file, sha256_file
+from helpers_media import non_part_files
 
 if TYPE_CHECKING:
     from conftest import Sandbox
     from harness.cli import TdlRunner
 
 pytestmark = pytest.mark.tier1
-
-
-def _non_part_files(directory: Path) -> list[Path]:
-    return sorted(
-        p for p in directory.iterdir() if p.is_file() and not p.name.endswith((".part", ".tmp"))
-    )
 
 
 def test_f17_t1_file_reference_expired_refreshes_and_completes(
@@ -42,7 +36,7 @@ def test_f17_t1_file_reference_expired_refreshes_and_completes(
             check=True,
         )
 
-        files = _non_part_files(out_dir)
+        files = non_part_files(out_dir, recursive=False)
         assert len(files) == 1
         assert sha256_file(files[0]) == expected_sha
         rpc_names = [e.rpc_name for e in cluster.state.audit_log]
@@ -69,7 +63,7 @@ def test_f17_t1_file_migrate_to_dc4_redirects(runner: TdlRunner, sandbox: Sandbo
             check=True,
         )
 
-        files = _non_part_files(out_dir)
+        files = non_part_files(out_dir, recursive=False)
         assert len(files) == 1
         assert sha256_file(files[0]) == expected_sha
         dc4_gets = [
@@ -100,7 +94,7 @@ def test_f17_t1_takeout_session_lifecycle_complete(
             check=True,
         )
 
-        files = _non_part_files(out_dir)
+        files = non_part_files(out_dir, recursive=False)
         assert len(files) == 1
         assert sha256_file(files[0]) == expected_sha
 
@@ -131,7 +125,7 @@ def test_f17_t1_takeout_init_delay_retries_and_succeeds(
             check=True,
         )
 
-        files = _non_part_files(out_dir)
+        files = non_part_files(out_dir, recursive=False)
         assert len(files) == 1
         assert sha256_file(files[0]) == expected_sha
         assert any("TAKEOUT_INIT_DELAY_1" in item for item in cluster.faults.triggered_history)
@@ -169,7 +163,7 @@ def test_f17_t1_takeout_batch_shares_takeout_session(
             check=True,
         )
 
-        assert {sha256_file(p) for p in _non_part_files(out_dir)} == {sha1, sha2}
+        assert {sha256_file(p) for p in non_part_files(out_dir, recursive=False)} == {sha1, sha2}
         takeout_ids = {
             e.takeout_id
             for e in cluster.state.audit_log

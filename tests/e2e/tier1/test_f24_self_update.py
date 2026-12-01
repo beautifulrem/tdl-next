@@ -1,7 +1,5 @@
 from __future__ import annotations
 
-import os
-import shutil
 import subprocess
 from pathlib import Path
 from typing import TYPE_CHECKING
@@ -10,6 +8,7 @@ import pytest
 
 from harness.cli import TdlRunner
 from harness.mock_dc_client import MockUpdateServer
+from helpers_cluster import copy_tdl_to_sandbox
 
 if TYPE_CHECKING:
     from conftest import Sandbox
@@ -17,17 +16,6 @@ if TYPE_CHECKING:
 pytestmark = pytest.mark.tier1
 
 _REPO_ROOT = Path(__file__).resolve().parents[3]
-
-
-def _copy_tdl_to_sandbox(
-    runner: TdlRunner, sandbox: Sandbox, subdir: str = "bin"
-) -> tuple[Path, TdlRunner]:
-    bin_dir = sandbox.workdir / subdir
-    bin_dir.mkdir(parents=True, exist_ok=True)
-    target = bin_dir / runner.bin_path.name
-    shutil.copy2(runner.bin_path, target)
-    os.chmod(target, 0o755)
-    return target, TdlRunner(target, sandbox)
 
 
 def test_f24_t1_update_dry_run_targets_beautifulrem_latest(
@@ -53,7 +41,7 @@ def test_f24_t1_upgrade_alias_updates_user_writable_binary_without_root(
 ) -> None:
     """`tdl upgrade --yes` updates a user-writable sandbox binary without requiring root."""
     new_payload = b"#!/bin/sh\necho mock-tdl-upgraded-v9.9.9\n"
-    local_bin, local_runner = _copy_tdl_to_sandbox(runner, sandbox, "upgrade_bin")
+    local_bin, local_runner = copy_tdl_to_sandbox(runner, "upgrade_bin")
     try:
         with MockUpdateServer(tag_name="v9.9.9", payload_bytes=new_payload) as srv:
             local_runner.run(
@@ -75,7 +63,7 @@ def test_f24_t1_version_flag_fetches_specific_tag(
 ) -> None:
     """`tdl update --version v1.2.3 --yes` fetches `/releases/tags/v1.2.3` and replaces binary."""
     tagged_payload = b"#!/bin/sh\necho mock-tdl-v1.2.3\n"
-    local_bin, local_runner = _copy_tdl_to_sandbox(runner, sandbox, "tag_bin")
+    local_bin, local_runner = copy_tdl_to_sandbox(runner, "tag_bin")
     try:
         with MockUpdateServer(tag_name="v1.2.3", payload_bytes=tagged_payload) as srv:
             local_runner.run(
@@ -97,7 +85,7 @@ def test_f24_t1_force_flag_reinstalls_verified_release(
 ) -> None:
     """`tdl update --force --yes` forces verified download and replacement even if current."""
     forced_payload = b"#!/bin/sh\necho mock-tdl-forced\n"
-    local_bin, local_runner = _copy_tdl_to_sandbox(runner, sandbox, "force_bin")
+    local_bin, local_runner = copy_tdl_to_sandbox(runner, "force_bin")
     try:
         with MockUpdateServer(tag_name="v9.9.9", payload_bytes=forced_payload) as srv:
             local_runner.run(

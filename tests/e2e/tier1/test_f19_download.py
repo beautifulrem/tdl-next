@@ -1,7 +1,6 @@
 from __future__ import annotations
 
 import re
-from pathlib import Path
 from typing import TYPE_CHECKING
 
 import pytest
@@ -9,18 +8,13 @@ import pytest
 from harness.fixtures import write_chat_export_json
 from harness.mock_dc_client import MultiDcMockCluster
 from helpers_cluster import bootstrap_authenticated_cluster, seed_file, sha256_file
+from helpers_media import non_part_files
 
 if TYPE_CHECKING:
     from conftest import Sandbox
     from harness.cli import TdlRunner
 
 pytestmark = pytest.mark.tier1
-
-
-def _non_part_files(directory: Path) -> list[Path]:
-    return sorted(
-        p for p in directory.iterdir() if p.is_file() and not p.name.endswith((".part", ".tmp"))
-    )
 
 
 def test_f19_t1_dl_and_download_alias_from_url_and_template(
@@ -51,7 +45,7 @@ def test_f19_t1_dl_and_download_alias_from_url_and_template(
             env=env,
             check=True,
         )
-        files1 = _non_part_files(out1)
+        files1 = non_part_files(out1, recursive=False)
         assert len(files1) == 1
         assert re.fullmatch(r"(?:-100)?2001_11_sample\.bin", files1[0].name)
         assert sha256_file(files1[0]) == expected_sha
@@ -61,7 +55,7 @@ def test_f19_t1_dl_and_download_alias_from_url_and_template(
             env=env,
             check=True,
         )
-        files2 = _non_part_files(out2)
+        files2 = non_part_files(out2, recursive=False)
         assert len(files2) == 1
         assert sha256_file(files2[0]) == expected_sha
 
@@ -97,7 +91,7 @@ def test_f19_t1_download_from_exported_json_file(
             check=True,
         )
 
-        assert {sha256_file(p) for p in _non_part_files(out_dir)} == {sha1, sha2}
+        assert {sha256_file(p) for p in non_part_files(out_dir, recursive=False)} == {sha1, sha2}
 
 
 def test_f19_t1_include_and_exclude_ext_filters(
@@ -147,7 +141,7 @@ def test_f19_t1_include_and_exclude_ext_filters(
             env=env,
             check=True,
         )
-        inc_files = _non_part_files(out_inc)
+        inc_files = non_part_files(out_inc, recursive=False)
         assert len(inc_files) == 1
         assert inc_files[0].suffix == ".mp4"
         assert sha256_file(inc_files[0]) == sha_mp4
@@ -167,7 +161,7 @@ def test_f19_t1_include_and_exclude_ext_filters(
             env=env,
             check=True,
         )
-        exc_files = _non_part_files(out_exc)
+        exc_files = non_part_files(out_exc, recursive=False)
         assert len(exc_files) == 1
         assert exc_files[0].suffix == ".txt"
         assert sha256_file(exc_files[0]) == sha_txt
@@ -203,7 +197,7 @@ def test_f19_t1_group_album_auto_detects_all_items(
             check=True,
         )
 
-        assert {sha256_file(p) for p in _non_part_files(out_dir)} == expected_shas
+        assert {sha256_file(p) for p in non_part_files(out_dir, recursive=False)} == expected_shas
 
 
 def test_f19_t1_rewrite_ext_and_desc_order(
@@ -253,7 +247,7 @@ def test_f19_t1_rewrite_ext_and_desc_order(
             check=True,
         )
 
-        files = _non_part_files(out_dir)
+        files = non_part_files(out_dir, recursive=False)
         assert len(files) == 2
         assert all(f.suffix.lower() == ".png" for f in files)
         assert {sha256_file(f) for f in files} == {sha11, sha12}
@@ -302,7 +296,7 @@ def test_f19_t1_template_lower_and_upper_transforms(
             env=env,
             check=True,
         )
-        low_files = _non_part_files(out_lower)
+        low_files = non_part_files(out_lower, recursive=False)
         assert len(low_files) == 1
         assert re.fullmatch(r"(?:-100)?2001_11_my sample video\.mp4", low_files[0].name)
         assert sha256_file(low_files[0]) == sha_low
@@ -320,7 +314,7 @@ def test_f19_t1_template_lower_and_upper_transforms(
             env=env,
             check=True,
         )
-        up_files = _non_part_files(out_upper)
+        up_files = non_part_files(out_upper, recursive=False)
         assert len(up_files) == 1
         assert up_files[0].name == "UPPER_CASE.BIN"
         assert sha256_file(up_files[0]) == sha_up
