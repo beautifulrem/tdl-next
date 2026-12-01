@@ -575,7 +575,8 @@ impl BoundedDiskReader {
         Ok(Arc::new(file))
     }
 
-    /// Reads `len` bytes starting at `offset` from an already-opened shared `File` inside `spawn_blocking`.
+    /// Reads exactly `len` bytes starting at `offset` from an already-opened shared `File` inside
+    /// `spawn_blocking`, failing with [`EngineError::Integrity`] if the file ends before that.
     pub async fn read_part_at_file(
         file: Arc<File>,
         path: PathBuf,
@@ -619,7 +620,13 @@ impl BoundedDiskReader {
                     total += n;
                 }
             }
-            buf.truncate(total);
+            // The bitmap marks the full `len` as sent, so a short read must not be uploaded.
+            if total < len {
+                return Err(EngineError::Integrity(format!(
+                    "upload source '{p_str}' changed during upload: expected {len} bytes at \
+                     offset {offset}, read {total}"
+                )));
+            }
             Ok(buf)
         })
         .await
@@ -682,6 +689,33 @@ mod tests {
 
         let traversal = resolve_download_paths(dir.path(), Path::new("../escape.bin"), tid, false);
         assert!(matches!(traversal, Err(EngineError::UnsafePath(_))));
+    }
+
+    #[tokio::test]
+    async fn reading_a_part_of_a_shrunken_source_fails() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("src.bin");
+        std::fs::write(&path, vec![0x42u8; 8192]).expect("write");
+        let file = BoundedDiskReader::open_checked(&path).expect("open");
+
+        let whole = BoundedDiskReader::read_part_at_file(Arc::clone(&file), path.clone(), 0, 8192)
+            .await
+            .expect("read whole part");
+        assert_eq!(whole.len(), 8192);
+
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(&path)
+            .expect("reopen")
+            .set_len(4096)
+            .expect("shrink");
+        let err = BoundedDiskReader::read_part_at_file(file, path, 0, 8192)
+            .await
+            .expect_err("a part cut short by the shrink must not be returned");
+        assert!(
+            matches!(err, EngineError::Integrity(ref msg) if msg.contains("changed during upload")),
+            "got {err:?}"
+        );
     }
 
     #[tokio::test]
