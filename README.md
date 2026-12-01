@@ -145,3 +145,5 @@ Read [CONTRIBUTING.md](CONTRIBUTING.md) before opening a pull request. Report vu
 ## Acknowledgements
 
 tdl-next started from the ideas in [iyear/tdl](https://github.com/iyear/tdl) and is built on [grammers](https://codeberg.org/Lonami/grammers) and [ratatui](https://github.com/ratatui/ratatui); see [NOTICE](NOTICE). Licensed under [AGPL-3.0-only](LICENSE).
+
+Thanks to the [LINUX DO](https://linux.do) community for its support.

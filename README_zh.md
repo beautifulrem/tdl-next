@@ -143,3 +143,5 @@ tdln tui
 ## 致谢
 
 tdl-next 源自 [iyear/tdl](https://github.com/iyear/tdl) 的思路，基于 [grammers](https://codeberg.org/Lonami/grammers) 与 [ratatui](https://github.com/ratatui/ratatui) 构建，详见 [NOTICE](NOTICE)。以 [AGPL-3.0-only](LICENSE) 许可证发布。
+
+感谢 [LINUX DO](https://linux.do) 社区的支持。
