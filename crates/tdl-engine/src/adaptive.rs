@@ -171,6 +171,37 @@ mod tests {
     }
 
     #[test]
+    fn first_feedback_on_an_unseen_dc_starts_from_two_workers_or_the_minimum() {
+        let cfg = AdaptiveConfig {
+            enabled: true,
+            min_workers: 1,
+            max_workers: 8,
+            rtt_spike_factor_num: 5,
+            rtt_spike_factor_den: 2,
+            increase_streak: 1,
+        };
+        let ctrl = AdaptiveConcurrencyController::new(cfg.clone());
+        // A first chunk on an unseen DC grows the two-worker start by one.
+        ctrl.on_chunk_success(1, Duration::from_millis(10), 524_288);
+        assert_eq!(ctrl.target_workers(1, 8), 3);
+        // Its RTT becomes the baseline: a 2x slower chunk is no spike.
+        ctrl.on_chunk_success(1, Duration::from_millis(20), 524_288);
+        assert_eq!(ctrl.target_workers(1, 8), 4);
+        // A first flood on an unseen DC leaves it at the minimum.
+        ctrl.on_rate_limit_or_error(2, true);
+        assert_eq!(ctrl.target_workers(2, 8), 1);
+
+        let ctrl = AdaptiveConcurrencyController::new(AdaptiveConfig {
+            min_workers: 3,
+            ..cfg
+        });
+        ctrl.on_rate_limit_or_error(3, false);
+        assert_eq!(ctrl.target_workers(3, 8), 3);
+        ctrl.on_chunk_success(4, Duration::from_millis(10), 524_288);
+        assert_eq!(ctrl.target_workers(4, 8), 4);
+    }
+
+    #[test]
     fn fast_chunk_after_slow_initial_probe_does_not_shrink_cwnd() {
         let cfg = AdaptiveConfig {
             enabled: true,
