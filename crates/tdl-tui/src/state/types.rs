@@ -2,11 +2,11 @@ use std::fmt;
 use std::path::PathBuf;
 
 use ratatui::layout::Rect;
-use tdl_core::{Namespace, TransferId, TransferKind, TransferTask};
+use tdl_core::{Namespace, TransferId, TransferKind, TransferState, TransferTask};
 use tdl_engine::{
     AccountSummary, AuthSessionInfo, DcPoolTelemetry, DoctorReport, EngineEvent, EngineSnapshot,
-    LogoutSummary, QrStepOutcome, RateLimitKind, TdataImportOutcome, TdataInspection,
-    TwoFactorChallenge,
+    LogoutSummary, QrStepOutcome, RateLimitKind, TaskProgressSnapshot, TdataImportOutcome,
+    TdataInspection, TwoFactorChallenge,
 };
 use tdl_protocol::{
     CodeToken, DialogSummary, FileLocation, ForumTopicSummary, MessageSummary, PeerRefData,
@@ -154,6 +154,20 @@ pub struct AccountEntry {
     pub home_dc: i32,
     pub user_id: Option<i64>,
     pub username: Option<String>,
+}
+
+impl AccountEntry {
+    /// The row for an account nothing is stored for yet: signed out, on the built-in app.
+    pub(crate) fn signed_out(namespace: Namespace) -> Self {
+        Self {
+            namespace,
+            authenticated: false,
+            app_kind: "builtin".to_string(),
+            home_dc: 0,
+            user_id: None,
+            username: None,
+        }
+    }
 }
 
 /// Recorded rate-limit wait event for the `Network` diagnostics view.
@@ -415,6 +429,51 @@ pub fn task_name(task: &TransferTask) -> String {
         TransferKind::Download => format!("dl-{}", &task.id.to_string()[..8]),
         TransferKind::Upload => format!("up-{}", &task.id.to_string()[..8]),
         TransferKind::Forward => format!("fwd-{}", &task.id.to_string()[..8]),
+    }
+}
+
+/// Label for a task with nothing better to show: `task-` and the first eight characters of
+/// its id.
+pub(crate) fn task_label(id: TransferId) -> String {
+    format!("task-{}", &id.to_string()[..8])
+}
+
+/// Progress for a task the engine has not reported on yet: queued, nothing moving.
+pub(crate) fn queued_progress(
+    task_id: TransferId,
+    namespace: Namespace,
+    kind: TransferKind,
+    total_bytes: u64,
+) -> TaskProgressSnapshot {
+    TaskProgressSnapshot {
+        task_id,
+        namespace,
+        kind,
+        state: TransferState::Queued,
+        bytes_done: 0,
+        total_bytes,
+        chunks_done: 0,
+        total_chunks: 0,
+        bytes_per_sec: 0,
+        eta_seconds: None,
+        active_workers: 0,
+        target_workers: 0,
+        updated_at_ms: 0,
+    }
+}
+
+/// Progress read off a stored task, for a transfer this engine is not running.
+pub(crate) fn stored_progress(task: &TransferTask) -> TaskProgressSnapshot {
+    TaskProgressSnapshot {
+        state: task.state,
+        bytes_done: task.bitmap.completed_bytes(),
+        updated_at_ms: task.updated_at_ms,
+        ..queued_progress(
+            task.id,
+            task.namespace.clone(),
+            task.kind,
+            task.bitmap.total_size(),
+        )
     }
 }
 

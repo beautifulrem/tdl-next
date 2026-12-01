@@ -6,6 +6,7 @@ use tdl_core::{TransferKind, format_binary_bytes};
 use tdl_storage::TransferHistoryEntry;
 
 use crate::state::TuiApp;
+use crate::state::types::task_label;
 use crate::text::{format_duration_secs, sanitize_single_line, truncate_to_width};
 use crate::ui::kit::{self, Align, ListRender};
 
@@ -18,7 +19,7 @@ fn entry_name(item: &TransferHistoryEntry) -> String {
                 |s| sanitize_single_line(&s.to_string_lossy()),
             )
         })
-        .unwrap_or_else(|| format!("task-{}", &item.task_id.to_string()[..8]))
+        .unwrap_or_else(|| task_label(item.task_id))
 }
 
 fn duration(item: &TransferHistoryEntry) -> String {

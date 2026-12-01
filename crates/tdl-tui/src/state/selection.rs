@@ -6,7 +6,9 @@ use tdl_storage::TransferHistoryEntry;
 use crate::config::TuiView;
 
 use super::TuiApp;
-use super::types::{AccountEntry, ChatEntry, ChatsPaneFocus, task_name};
+use super::types::{
+    AccountEntry, ChatEntry, ChatsPaneFocus, stored_progress, task_label, task_name,
+};
 
 impl TuiApp {
     /// Active transfers shown in View 1 (`Transfers`), sorted deterministically and filtered.
@@ -15,21 +17,7 @@ impl TuiApp {
         let (live, persisted) = self.active_transfer_rows(&q);
         let mut items: Vec<TaskProgressSnapshot> = live
             .cloned()
-            .chain(persisted.map(|task| TaskProgressSnapshot {
-                task_id: task.id,
-                namespace: task.namespace.clone(),
-                kind: task.kind,
-                state: task.state,
-                bytes_done: task.bitmap.completed_bytes(),
-                total_bytes: task.bitmap.total_size(),
-                chunks_done: 0,
-                total_chunks: 0,
-                bytes_per_sec: 0,
-                eta_seconds: None,
-                active_workers: 0,
-                target_workers: 0,
-                updated_at_ms: task.updated_at_ms,
-            }))
+            .chain(persisted.map(stored_progress))
             .collect();
         // Creation order keeps rows still while progress updates stream in.
         items.sort_by_key(|s| {
@@ -86,7 +74,7 @@ impl TuiApp {
         if let Some(task) = self.persisted_tasks.get(&task_id) {
             return task_name(task);
         }
-        format!("task-{}", &task_id.to_string()[..8])
+        task_label(task_id)
     }
 
     /// Returns the currently selected `TransferId` in `Transfers` or `Queue`.

@@ -18,6 +18,7 @@ pub use types::{
     AccountEntry, AuthModal, ChatEntry, ChatsPaneFocus, RateLimitRecord, RenderHitboxes,
     StatusBanner, UiCommand, WorkerUpdate, message_media_name, task_name,
 };
+use types::{queued_progress, stored_progress};
 
 /// Throughput samples kept for the Network chart, one per tick: enough to fill a wide
 /// terminal at two samples per cell.
@@ -102,14 +103,7 @@ impl TuiApp {
     pub fn new(config: TuiConfig, theme: TuiTheme) -> Self {
         let active_view = config.initial_view;
         let active_namespace = config.namespace.clone();
-        let initial_account = AccountEntry {
-            namespace: active_namespace.clone(),
-            authenticated: false,
-            app_kind: "builtin".to_string(),
-            home_dc: 0,
-            user_id: None,
-            username: None,
-        };
+        let initial_account = AccountEntry::signed_out(active_namespace.clone());
         Self {
             config,
             theme,
@@ -354,21 +348,7 @@ impl TuiApp {
             } => {
                 self.live_snapshots
                     .entry(task_id)
-                    .or_insert(TaskProgressSnapshot {
-                        task_id,
-                        namespace,
-                        kind,
-                        state: TransferState::Queued,
-                        bytes_done: 0,
-                        total_bytes,
-                        chunks_done: 0,
-                        total_chunks: 0,
-                        bytes_per_sec: 0,
-                        eta_seconds: None,
-                        active_workers: 0,
-                        target_workers: 0,
-                        updated_at_ms: 0,
-                    });
+                    .or_insert_with(|| queued_progress(task_id, namespace, kind, total_bytes));
             }
             EngineEvent::TaskStateChanged {
                 task_id, to, at_ms, ..
@@ -491,24 +471,7 @@ impl TuiApp {
                     }
                 }
             } else if task.state.is_active() {
-                self.live_snapshots.insert(
-                    task.id,
-                    TaskProgressSnapshot {
-                        task_id: task.id,
-                        namespace: task.namespace.clone(),
-                        kind: task.kind,
-                        state: task.state,
-                        bytes_done: task.bitmap.completed_bytes(),
-                        total_bytes: task.bitmap.total_size(),
-                        chunks_done: 0,
-                        total_chunks: 0,
-                        bytes_per_sec: 0,
-                        eta_seconds: None,
-                        active_workers: 0,
-                        target_workers: 0,
-                        updated_at_ms: task.updated_at_ms,
-                    },
-                );
+                self.live_snapshots.insert(task.id, stored_progress(task));
             }
         }
     }
@@ -782,19 +745,9 @@ impl TuiApp {
                 },
             );
         }
-        if !merged.contains_key(&self.active_namespace) {
-            merged.insert(
-                self.active_namespace.clone(),
-                AccountEntry {
-                    namespace: self.active_namespace.clone(),
-                    authenticated: false,
-                    app_kind: "builtin".to_string(),
-                    home_dc: 0,
-                    user_id: None,
-                    username: None,
-                },
-            );
-        }
+        merged
+            .entry(self.active_namespace.clone())
+            .or_insert_with(|| AccountEntry::signed_out(self.active_namespace.clone()));
         self.accounts = merged.into_values().collect();
     }
 
