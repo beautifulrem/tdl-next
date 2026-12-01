@@ -411,3 +411,31 @@ fn flags_override_their_env_variables_even_when_the_env_value_is_invalid() {
         assert_eq!(code, Some(0), "TDLN_DEBUG={value}: {stderr}");
     }
 }
+
+/// `--debug` logs share stderr with the human output, so they follow the same color rule:
+/// no ANSI escapes when stderr is not a terminal.
+#[test]
+fn debug_logs_on_a_piped_stderr_carry_no_color_codes() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let out = Command::new(env!("CARGO_BIN_EXE_tdln"))
+        .args(["--debug", "doctor"])
+        .env("HOME", tmp.path())
+        .env("TDLN_DATA_DIR", tmp.path())
+        .env("TDLN_DISABLE_KEYRING", "1")
+        // Keep doctor's DC probe on a closed local port instead of a real DC.
+        .env("TDLN_MTPROTO_ENDPOINT", "127.0.0.1:9")
+        .env("TDLN_NO_SYSTEM_PROXY", "1")
+        // The widest filter, so some log line is written whatever the probes do.
+        .env("RUST_LOG", "trace")
+        .env("TERM", "xterm-256color")
+        .env_remove("NO_COLOR")
+        .output()
+        .expect("run tdln --debug doctor");
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.status.code(), Some(0), "{stderr}");
+    assert!(!stderr.trim().is_empty(), "no log lines reached stderr");
+    assert!(
+        !stderr.contains('\u{1b}'),
+        "ANSI escapes in a piped stderr: {stderr:?}"
+    );
+}

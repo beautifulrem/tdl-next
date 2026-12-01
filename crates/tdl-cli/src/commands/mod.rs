@@ -210,7 +210,7 @@ pub async fn dispatch(cli: Cli, sig_num: Arc<AtomicI32>) -> Result<CliExit, CliE
             #[cfg(not(feature = "tui"))]
             let suppress_tty_logs = false;
             if !suppress_tty_logs {
-                init_logging(app.debug || debug, output.no_color);
+                init_logging(app.debug || debug, output.color_stderr());
             }
 
             #[cfg(feature = "tui")]
