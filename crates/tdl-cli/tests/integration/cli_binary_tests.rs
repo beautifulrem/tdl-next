@@ -394,6 +394,45 @@ fn flags_override_their_env_variables_even_when_the_env_value_is_invalid() {
     }
 }
 
+/// `TDLN_DISABLE_KEYRING` takes the boolean spellings every `TDLN_*` variable takes and
+/// rejects the rest. An empty `DBUS_SESSION_BUS_ADDRESS` keeps every run on the file vault,
+/// so the OS keychain is never probed; the reported reason shows which rule chose it.
+#[test]
+fn disable_keyring_reads_every_documented_boolean_spelling() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let doctor = |value: &str| {
+        tdln_cmd()
+            .args(["doctor", "--json"])
+            .env("HOME", tmp.path())
+            .env("TDLN_DATA_DIR", tmp.path())
+            .env("TDLN_MTPROTO_ENDPOINT", "127.0.0.1:9")
+            .env("TDLN_NO_SYSTEM_PROXY", "1")
+            .env("DBUS_SESSION_BUS_ADDRESS", "")
+            .env("TDLN_DISABLE_KEYRING", value)
+            .output()
+            .expect("run tdln doctor")
+    };
+    for (value, set) in [("on", true), ("Yes", true), ("off", false), ("0", false)] {
+        let out = doctor(value);
+        assert_eq!(out.status.code(), Some(0), "{value}: {out:?}");
+        let report: serde_json::Value = serde_json::from_slice(&out.stdout).expect("doctor json");
+        let reason = report["secrets"]["fallback_reason"]
+            .as_str()
+            .unwrap_or_default();
+        assert_eq!(
+            reason.contains("TDLN_DISABLE_KEYRING"),
+            set,
+            "{value}: {reason}"
+        );
+    }
+    let out = doctor("maybe");
+    assert_eq!(out.status.code(), Some(2), "{out:?}");
+    assert!(
+        String::from_utf8_lossy(&out.stderr).contains("TDLN_DISABLE_KEYRING"),
+        "{out:?}"
+    );
+}
+
 /// `--debug` logs share stderr with the human output, so they follow the same color rule:
 /// no ANSI escapes when stderr is not a terminal.
 #[test]

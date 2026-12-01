@@ -18,6 +18,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 - An unparsable `--proxy` exits with code 2 like an invalid `TDLN_PROXY`, without the misleading direct-connection hint.
 - A flag overrides its `TDLN_*` variable even when the variable holds an invalid value (`TDLN_THREADS=100 tdln -t 8 …` no longer fails).
 - `TDLN_NO_SYSTEM_PROXY` is read like every other boolean variable: `0`, `false`, `no` and `off` keep system-proxy detection on, and an unknown value is rejected with exit code 2.
+- `TDLN_DISABLE_KEYRING` accepts `on` like the other boolean variables, and an unknown value is rejected with exit code 2 instead of being ignored, which left secrets in the OS keychain.
 - `TDLN_UPDATE_BASE_URL` turns off system-proxy detection only for `tdln update`, not for every command.
 - `dl --serve` shuts the stream server and the engine down on every exit path, including a closed stdout.
 - `--debug` logs written to a file or pipe carry no color escape codes.

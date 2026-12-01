@@ -241,9 +241,14 @@ pub(super) fn resolve_backend(
         });
     }
 
-    let disabled_by_env = std::env::var("TDLN_DISABLE_KEYRING")
-        .map(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes"))
-        .unwrap_or(false);
+    // Read like every boolean `TDLN_*` variable. An unknown value is rejected: ignoring it
+    // would put the secrets in the OS keychain the user asked to keep them out of.
+    let disabled_by_env = match std::env::var("TDLN_DISABLE_KEYRING") {
+        Ok(v) if mode == SecretBackendMode::Auto && !v.trim().is_empty() => {
+            tdl_core::parse_env_bool(&v, "TDLN_DISABLE_KEYRING")?
+        }
+        _ => false,
+    };
     let empty_dbus = std::env::var_os("DBUS_SESSION_BUS_ADDRESS").is_some_and(|v| v.is_empty());
 
     if (disabled_by_env || empty_dbus) && mode == SecretBackendMode::Auto {
