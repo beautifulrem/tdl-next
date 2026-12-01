@@ -296,8 +296,24 @@ fn flush_pending_bitmaps(
             tracing::warn!(%task_id, "dropping pending chunk bitmap for deleted/missing task");
             continue;
         }
-        let total_i64 = u64_to_i64(entry.bitmap.total_size(), "total_size")?;
-        let done_i64 = u64_to_i64(entry.bitmap.completed_bytes(), "completed_bytes")?;
+        // An entry SQLite cannot store never becomes storable, so it is discarded: keeping it
+        // pending would fail every retry and every write queued behind it.
+        let discard = |err: StorageError| {
+            tracing::error!(%task_id, error = %err, "discarding chunk bitmap update SQLite cannot store");
+        };
+        let sizes = u64_to_i64(entry.bitmap.total_size(), "total_size").and_then(|total| {
+            Ok((
+                total,
+                u64_to_i64(entry.bitmap.completed_bytes(), "completed_bytes")?,
+            ))
+        });
+        let (total_i64, done_i64) = match sizes {
+            Ok(sizes) => sizes,
+            Err(err) => {
+                discard(err);
+                continue;
+            }
+        };
 
         let sp = tx.savepoint()?;
         let res = sp
@@ -317,7 +333,7 @@ fn flush_pending_bitmaps(
             }
             // Dropping `sp` rolls this entry back without touching the rest of the batch.
             Err(e) if e.sqlite_error_code() == Some(ErrorCode::ConstraintViolation) => {
-                tracing::warn!(%task_id, "dropping chunk bitmap flush on foreign-key/constraint failure");
+                discard(e.into());
             }
             Err(e) => return Err(e.into()),
         }

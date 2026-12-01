@@ -397,6 +397,10 @@ impl StorageHandle {
     ///
     /// Only `mark_chunk_done` is batched: every other write has already committed by the time
     /// its future resolves, so this is not needed as a barrier after them.
+    ///
+    /// A batched update SQLite can never store (a constraint violation or an out-of-range size)
+    /// is discarded and logged rather than returned, so it cannot hold up later writes; any other
+    /// failure is returned and the updates stay batched for a retry.
     pub async fn flush(&self) -> Result<(), StorageError> {
         self.send_write(|reply| WriteCommand::Flush { reply }).await
     }

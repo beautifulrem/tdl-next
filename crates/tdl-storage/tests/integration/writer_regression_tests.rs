@@ -223,7 +223,7 @@ async fn get_task_and_list_tasks_remain_strictly_monotonic_during_batch1_flushes
 /// Makes `chunk_bitmaps` upserts fail with a plain SQLite error (a trigger naming a missing table)
 /// while reads keep working, so the failure lands on the flush whether or not the writer actor
 /// has already staged the queued chunk update. (`RAISE` would yield a constraint error, which the
-/// writer treats as a deleted task and drops.)
+/// writer discards instead of retrying.)
 fn block_bitmap_writes(conn: &rusqlite::Connection) {
     conn.execute_batch(
         "PRAGMA busy_timeout = 5000;
@@ -404,6 +404,53 @@ async fn persistent_constraint_rejection_never_wedges_the_writer() {
         .expect("healthy bm")
         .expect("healthy row");
     assert_eq!(healthy_bm.completed_bytes(), 8192);
+
+    tokio::time::timeout(Duration::from_secs(2), storage.shutdown())
+        .await
+        .expect("shutdown must not hang")
+        .expect("shutdown");
+}
+
+#[tokio::test]
+async fn unstorable_bitmap_size_is_discarded_instead_of_blocking_later_writes() {
+    let tmp = tempdir().expect("tempdir");
+    let opts = StorageOptions {
+        bitmap_flush_interval: Duration::from_secs(60),
+        bitmap_flush_batch_size: 64,
+        ..StorageOptions::in_data_dir(tmp.path())
+    };
+    let storage = StorageHandle::open(opts).await.expect("open");
+    let ns = Namespace::default();
+    let task = TransferTask::new(ns.clone(), TransferKind::Download, 8192, 100);
+    storage.upsert_task(&task).await.expect("upsert");
+
+    // SQLite integers stop at i64::MAX, so this size can never be stored.
+    storage
+        .mark_chunk_done(task.id, u64::MAX, 0, 4096, None, 200)
+        .await
+        .expect("mark_chunk_done");
+    assert!(
+        storage.flush().await.is_ok(),
+        "the unstorable update is dropped from the flush"
+    );
+
+    let later = TransferTask::new(ns, TransferKind::Download, 8192, 101);
+    tokio::time::timeout(Duration::from_secs(2), storage.upsert_task(&later))
+        .await
+        .expect("a write after the unstorable update must not hang")
+        .expect("a write after the unstorable update must succeed");
+    assert_eq!(storage.metrics().pending_overlay_bitmaps, 0);
+    storage
+        .mark_chunk_done(task.id, 8192, 0, 4096, None, 202)
+        .await
+        .expect("mark with the real size");
+    storage.flush().await.expect("flush with the real size");
+    let bm = storage
+        .get_resume_bitmap(task.id)
+        .await
+        .expect("bm")
+        .expect("row");
+    assert_eq!(bm.completed_bytes(), 4096);
 
     tokio::time::timeout(Duration::from_secs(2), storage.shutdown())
         .await
