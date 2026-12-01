@@ -15,6 +15,7 @@ use crate::error::StorageError;
 use crate::fs_sec::{atomic_write_secure, reject_symlink_entry};
 use crate::handle::StorageHandle;
 use crate::models::{CachedPeerRecord, DcEndpointRecord};
+use crate::queries::{query_all_namespaces, query_dc_endpoints, query_peers, query_updates_state};
 use crate::secrets::{
     AccountCredentials, SecretStore, decode_auth_keys_b64, derive_argon2_key, encode_auth_keys_b64,
     run_secret_blocking,
@@ -298,8 +299,23 @@ impl BackupManager {
         storage: &StorageHandle,
         secrets: &SecretStore,
     ) -> Result<NamespaceBackupBundle, StorageError> {
-        let namespaces = storage.list_namespaces().await?;
-        let ns_list: Vec<Namespace> = namespaces.iter().map(|r| r.namespace.clone()).collect();
+        let namespaces = storage
+            .read_snapshot(|conn| {
+                let mut rows = Vec::new();
+                for record in query_all_namespaces(conn)? {
+                    let ns = record.namespace.to_string();
+                    let dc_endpoints = query_dc_endpoints(conn, &ns)?;
+                    let updates_state = query_updates_state(conn, &ns)?;
+                    let peers = query_peers(conn, &ns)?;
+                    rows.push((record, dc_endpoints, updates_state, peers));
+                }
+                Ok(rows)
+            })
+            .await?;
+        let ns_list: Vec<Namespace> = namespaces
+            .iter()
+            .map(|(record, ..)| record.namespace.clone())
+            .collect();
         let secrets_export = secrets.clone();
         let mut creds_by_ns = run_secret_blocking(move || {
             let mut loaded = BTreeMap::new();
@@ -318,7 +334,7 @@ impl BackupManager {
 
         let mut entries = BTreeMap::new();
 
-        for ns_rec in namespaces {
+        for (ns_rec, dc_endpoints, updates_state, peers) in namespaces {
             let ns = &ns_rec.namespace;
             let creds_opt = creds_by_ns.remove(ns);
 
@@ -344,10 +360,6 @@ impl BackupManager {
                     .map(|p| p.as_str().to_string());
                 dc_auth_keys_b64 = encode_auth_keys_b64(&creds.dc_auth_keys);
             }
-
-            let dc_endpoints = storage.list_dc_endpoints(ns).await?;
-            let updates_state = storage.load_updates_state(ns).await?;
-            let peers = storage.list_peers(ns).await?;
 
             entries.insert(
                 ns.to_string(),

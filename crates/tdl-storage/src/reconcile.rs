@@ -34,10 +34,10 @@ pub(crate) async fn reconcile_storage(
         }
         report.inspected_tasks += 1;
 
-        let (_, part_header_crc32) = storage
+        let part_header_crc32 = storage
             .get_bitmap_with_crc(task.id)
             .await?
-            .unwrap_or_else(|| (task.bitmap.clone(), None));
+            .and_then(|(_, crc)| crc);
 
         if task.kind == TransferKind::Download {
             let staging = task.staging_path.clone();

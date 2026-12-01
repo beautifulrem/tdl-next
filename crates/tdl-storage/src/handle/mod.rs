@@ -203,6 +203,22 @@ impl StorageHandle {
         }
     }
 
+    /// Runs `f` on a pooled reader inside one read transaction, so all of its queries see the
+    /// same committed state.
+    pub(crate) async fn read_snapshot<F, T>(&self, f: F) -> Result<T, StorageError>
+    where
+        F: FnOnce(&rusqlite::Connection) -> Result<T, StorageError> + Send + 'static,
+        T: Send + 'static,
+    {
+        self.inner
+            .read_pool
+            .query(move |conn| {
+                let tx = conn.unchecked_transaction()?;
+                f(&tx)
+            })
+            .await
+    }
+
     /// Inserts or updates non-secret account profile metadata for a namespace.
     pub async fn upsert_namespace_profile(
         &self,

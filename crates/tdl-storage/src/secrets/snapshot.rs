@@ -11,6 +11,7 @@ use super::{AccountCredentials, SecretStore, decode_hex_256_zeroizing, run_secre
 use crate::error::StorageError;
 use crate::handle::StorageHandle;
 use crate::models::{CachedPeerRecord, DcEndpointRecord};
+use crate::queries::{query_dc_endpoints, query_namespace, query_peers, query_updates_state};
 use crate::writer::PreparedSessionMeta;
 
 /// Non-secret session metadata split out of [`SessionSnapshot`] for SQLite persistence.
@@ -221,7 +222,21 @@ impl StorageHandle {
         secrets: &SecretStore,
         namespace: &Namespace,
     ) -> Result<Option<(SessionSnapshot, AccountCredentials)>, StorageError> {
-        let Some(ns_rec) = self.get_namespace(namespace).await? else {
+        let ns_str = namespace.to_string();
+        let meta = self
+            .read_snapshot(move |conn| {
+                let Some(ns_rec) = query_namespace(conn, &ns_str)? else {
+                    return Ok(None);
+                };
+                Ok(Some(SessionNonSecretMetadata {
+                    home_dc: ns_rec.home_dc,
+                    dc_endpoints: query_dc_endpoints(conn, &ns_str)?,
+                    updates_state: query_updates_state(conn, &ns_str)?.unwrap_or_default(),
+                    peers: query_peers(conn, &ns_str)?,
+                }))
+            })
+            .await?;
+        let Some(meta) = meta else {
             return Ok(None);
         };
         let secrets_load = secrets.clone();
@@ -230,19 +245,6 @@ impl StorageHandle {
             Ok(c) => c,
             Err(StorageError::SecretNotFound(_)) => return Ok(None),
             Err(e) => return Err(e),
-        };
-        let dc_endpoints = self.list_dc_endpoints(namespace).await?;
-        let updates_state = self
-            .load_updates_state(namespace)
-            .await?
-            .unwrap_or_default();
-        let peers = self.list_peers(namespace).await?;
-
-        let meta = SessionNonSecretMetadata {
-            home_dc: ns_rec.home_dc,
-            dc_endpoints,
-            updates_state,
-            peers,
         };
         let snapshot = rehydrate_session_snapshot(&creds, meta)?;
         Ok(Some((snapshot, creds)))
