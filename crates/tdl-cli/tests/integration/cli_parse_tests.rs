@@ -2,6 +2,7 @@ use std::collections::HashMap;
 use std::ffi::OsString;
 use std::path::PathBuf;
 use std::process::Command;
+use std::time::Duration;
 
 use clap::CommandFactory;
 use tdl_core::{AppProfile, StorageKind};
@@ -184,19 +185,17 @@ fn mutually_exclusive_and_missing_required_flags_fail() {
 
 #[test]
 fn env_and_cli_precedence_with_api_profile_override() {
+    // Every flag-backed variable reaches the config through `GlobalArgs` (clap reads the
+    // flag, else its `TDLN_*` variable), so `globals` here stands for "flag or env". The env
+    // closure supplies only variables without a flag; flag-backed ones in it must be ignored,
+    // or an invalid variable could reject a valid flag.
     let env_map: HashMap<&str, &str> = HashMap::from([
-        ("TDLN_NS", "env_ns"),
-        ("TDLN_STORAGE", "type=sqlite,path=/tmp/tdln.sqlite"),
-        ("TDLN_PROXY", "socks5://u:p@127.0.0.1:1080"),
-        ("TDLN_THREADS", "6"),
-        ("TDLN_LIMIT", "4"),
-        ("TDLN_POOL", "12"),
-        ("TDLN_DELAY", "250ms"),
-        ("TDLN_RECONNECT_TIMEOUT", "0"),
-        ("TDLN_SIZE", "262144"),
-        ("TDLN_TEMPLATE", "{{ .FileName }}"),
-        ("TDLN_DEBUG", "1"),
-        ("TDLN_DISABLE_PROGRESS_PS", "true"),
+        ("TDLN_NS", "../env_ns"),
+        ("TDLN_STORAGE", "bolt"),
+        ("TDLN_PROXY", "http://"),
+        ("TDLN_THREADS", "100"),
+        ("TDLN_DEBUG", "y"),
+        ("TDLN_DISABLE_PROGRESS_PS", "maybe"),
         ("TDLN_API_ID", "123456"),
         ("TDLN_API_HASH", "custom_hash_abc"),
         ("TDLN_MTPROTO_ENDPOINT", "127.0.0.1:19999"),
@@ -204,19 +203,28 @@ fn env_and_cli_precedence_with_api_profile_override() {
 
     let globals = GlobalArgs {
         ns: Some("cli_ns".to_string()),
+        storage: Some("type=sqlite,path=/tmp/tdln.sqlite".to_string()),
+        proxy: Some("socks5://u:p@127.0.0.1:1080".to_string()),
         threads: Some(8),
+        limit: Some(4),
+        pool: Some(12),
+        delay: Some("250ms".to_string()),
+        reconnect_timeout: Some("0".to_string()),
+        size: Some(262_144),
+        template: Some("{{ .FileName }}".to_string()),
+        debug: true,
+        disable_progress_ps: true,
         ..GlobalArgs::default()
     };
 
     let app = build_app_config_with(&globals, |k| env_map.get(k).map(|s| (*s).to_string()))
         .expect("build_app_config_with");
 
-    // CLI > env
     assert_eq!(app.namespace.as_str(), "cli_ns");
     assert_eq!(app.threads, 8);
-    // Env > defaults
     assert_eq!(app.limit, 4);
     assert_eq!(app.pool_size, 12);
+    assert_eq!(app.delay, Duration::from_millis(250));
     assert_eq!(app.part_size, 262_144);
     assert_eq!(app.dl_template, "{{ .FileName }}");
     assert_eq!(app.reconnect_timeout, None);
@@ -225,6 +233,7 @@ fn env_and_cli_precedence_with_api_profile_override() {
     assert_eq!(app.storage.kind, StorageKind::Sqlite);
     assert_eq!(app.storage.path, Some(PathBuf::from("/tmp/tdln.sqlite")));
     assert!(matches!(app.proxy, ProxyConfig::Socks5 { port: 1080, .. }));
+    // Variables without a flag still override the defaults.
     assert_eq!(
         app.app_profile,
         AppProfile::Custom {
@@ -236,6 +245,19 @@ fn env_and_cli_precedence_with_api_profile_override() {
         app.mtproto_endpoint.map(|a| a.to_string()).as_deref(),
         Some("127.0.0.1:19999")
     );
+
+    // With no flag or flag-backed variable set, the defaults stand.
+    let defaults = build_app_config_with(&GlobalArgs::default(), |k| {
+        env_map
+            .get(k)
+            .filter(|_| !k.starts_with("TDLN_API_"))
+            .map(|s| (*s).to_string())
+    })
+    .expect("defaults");
+    assert_eq!(defaults.namespace.as_str(), "default");
+    assert_eq!(defaults.threads, 4);
+    assert!(!defaults.debug);
+    assert!(matches!(defaults.proxy, ProxyConfig::Direct));
 }
 
 #[test]
@@ -594,7 +616,6 @@ fn negative_peer_ids_parse_without_swallowing_flags() {
 
 #[test]
 fn legacy_storage_specs_and_removed_migrate_command_are_rejected() {
-    let globals = GlobalArgs::default();
     for bad_spec in [
         "bolt",
         "bbolt",
@@ -602,9 +623,13 @@ fn legacy_storage_specs_and_removed_migrate_command_are_rejected() {
         "type=bolt,path=/tmp/legacy_bolt",
         "type=file,path=/tmp/legacy_file.json",
     ] {
-        let env_map: HashMap<&str, &str> = HashMap::from([("TDLN_STORAGE", bad_spec)]);
-        let err = build_app_config_with(&globals, |k| env_map.get(k).map(|s| (*s).to_string()))
-            .expect_err("legacy storage spec must fail");
+        // `--storage` or `TDLN_STORAGE`: clap delivers either one here.
+        let globals = GlobalArgs {
+            storage: Some(bad_spec.to_string()),
+            ..GlobalArgs::default()
+        };
+        let err =
+            build_app_config_with(&globals, |_| None).expect_err("legacy storage spec must fail");
         assert_eq!(
             err.exit_code(None),
             CliExit::Usage,
@@ -614,6 +639,16 @@ fn legacy_storage_specs_and_removed_migrate_command_are_rejected() {
 
     let tdl_bin = env!("CARGO_BIN_EXE_tdln");
     let tmp = tempfile::tempdir().expect("tempdir");
+    let legacy_env = Command::new(tdl_bin)
+        .args(["account", "ls"])
+        .env("HOME", tmp.path())
+        .env("TDLN_DATA_DIR", tmp.path())
+        .env("TDLN_DISABLE_KEYRING", "1")
+        .env("TDLN_NO_SYSTEM_PROXY", "1")
+        .env("TDLN_STORAGE", "type=bolt,path=/tmp/legacy_bolt")
+        .output()
+        .expect("run tdln with a legacy TDLN_STORAGE");
+    assert_eq!(legacy_env.status.code(), Some(2));
     let migrate_out = Command::new(tdl_bin)
         .arg("migrate")
         .env("HOME", tmp.path())

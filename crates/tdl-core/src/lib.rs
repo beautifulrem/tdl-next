@@ -27,7 +27,7 @@ pub use tdl_protocol::{
 pub use chunk::{ByteRange, ChunkAlign, ChunkBitmap};
 pub use config::{
     AppConfig, AppProfile, DEFAULT_DL_TEMPLATE, DESKTOP_APP_HASH, DESKTOP_APP_ID, Namespace,
-    StorageConfig, StorageKind, parse_go_duration,
+    StorageConfig, StorageKind, parse_env_bool, parse_go_duration,
 };
 pub use domain::{MediaDescriptor, TransferId, TransferKind, TransferState, TransferTask};
 pub use error::CoreError;

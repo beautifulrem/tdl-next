@@ -27,6 +27,9 @@ pub enum BootstrapMode {
 }
 
 /// Builds a validated [`AppConfig`] with precedence: `CLI > TDLN_* env > defaults`.
+///
+/// `globals` already holds each flag or, when it is absent, its `TDLN_*` variable (clap
+/// reads both); the environment supplies only the variables that have no flag.
 pub fn build_app_config(globals: &GlobalArgs) -> Result<AppConfig, CliError> {
     let get_env = |k: &str| std::env::var(k).ok();
     let mut app = build_app_config_with(globals, get_env)?;
@@ -47,7 +50,6 @@ where
     F: Fn(&str) -> Option<String>,
 {
     globals.proxy.is_none()
-        && get_env("TDLN_PROXY").is_none()
         && get_env("TDLN_NO_SYSTEM_PROXY").is_none_or(|v| v.trim().is_empty() || v.trim() == "0")
         && [
             "TDLN_MTPROTO_ENDPOINT",
@@ -58,7 +60,8 @@ where
         .all(|key| get_env(key).is_none())
 }
 
-/// Pure testable variant of [`build_app_config`] using a custom env lookup closure.
+/// Pure testable variant of [`build_app_config`] using a custom env lookup closure for the
+/// variables that have no flag; flag-backed variables arrive through `globals`.
 pub fn build_app_config_with<F>(globals: &GlobalArgs, get_env: F) -> Result<AppConfig, CliError>
 where
     F: Fn(&str) -> Option<String>,

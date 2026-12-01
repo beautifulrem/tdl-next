@@ -370,3 +370,44 @@ fn storage_path_is_ignored_with_a_warning_and_the_database_stays_in_the_data_dir
     assert!(data_dir.join("tdln.sqlite").exists());
     assert!(!elsewhere.exists() && !elsewhere.parent().expect("parent").exists());
 }
+
+#[test]
+fn flags_override_their_env_variables_even_when_the_env_value_is_invalid() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let run = |args: &[&str], env: &[(&str, &str)]| {
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_tdln"));
+        cmd.args(args)
+            .env("HOME", tmp.path())
+            .env("TDLN_DATA_DIR", tmp.path())
+            .env("TDLN_DISABLE_KEYRING", "1")
+            .env("TDLN_NO_SYSTEM_PROXY", "1");
+        for key in ["TDLN_THREADS", "TDLN_DEBUG", "TDLN_STORAGE", "TDLN_NS"] {
+            cmd.env_remove(key);
+        }
+        for (k, v) in env {
+            cmd.env(k, v);
+        }
+        let out = cmd.output().expect("run tdln");
+        (
+            out.status.code(),
+            String::from_utf8_lossy(&out.stderr).into_owned(),
+        )
+    };
+
+    // The flag wins, so the out-of-range variable is never looked at.
+    let (code, stderr) = run(&["-t", "8", "account", "ls"], &[("TDLN_THREADS", "100")]);
+    assert_eq!(code, Some(0), "{stderr}");
+    let (code, stderr) = run(&["--ns", "work", "account", "ls"], &[("TDLN_NS", "../x")]);
+    assert_eq!(code, Some(0), "{stderr}");
+    // Without the flag the variable is used, and validated.
+    let (code, stderr) = run(&["account", "ls"], &[("TDLN_THREADS", "100")]);
+    assert_eq!(code, Some(2), "{stderr}");
+    assert!(stderr.contains("threads must be in 1..=64"), "{stderr}");
+    let (code, stderr) = run(&["account", "ls"], &[("TDLN_STORAGE", "bolt")]);
+    assert_eq!(code, Some(2), "{stderr}");
+    // Boolean variables read the same way as their flags.
+    for value in ["y", "Yes", "0", "off"] {
+        let (code, stderr) = run(&["account", "ls"], &[("TDLN_DEBUG", value)]);
+        assert_eq!(code, Some(0), "TDLN_DEBUG={value}: {stderr}");
+    }
+}

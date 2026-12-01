@@ -61,40 +61,43 @@ fn parses_go_durations_and_env_overrides() {
     );
     assert!(parse_go_duration("-5s").is_err());
 
-    let env: HashMap<&str, &str> = HashMap::from([
+    // Variables backing a flag are the CLI parser's to read, so a flag can override them;
+    // the core leaves them alone. `tdl-cli`'s `env_and_cli_precedence_with_api_profile_override`
+    // covers how their values are applied.
+    let flag_env: HashMap<&str, &str> = HashMap::from([
         ("TDLN_NS", "prod.account"),
         ("TDLN_RECONNECT_TIMEOUT", "0"),
-        ("TDLN_THREADS", "8"),
+        ("TDLN_THREADS", "100"),
         ("TDLN_LIMIT", "4"),
         ("TDLN_POOL", "16"),
         ("TDLN_DELAY", "250ms"),
         ("TDLN_SIZE", "262144"),
-        ("TDLN_DEBUG", "true"),
+        ("TDLN_TEMPLATE", "{{ .FileName }}"),
+        ("TDLN_DEBUG", "y"),
+        ("TDLN_DISABLE_PROGRESS_PS", "maybe"),
         ("TDLN_PROXY", "https://proxy.example:8443"),
-        ("TDLN_STORAGE", "type=sqlite,path=/tmp/tdln.db"),
+        ("TDLN_STORAGE", "bolt"),
+        ("TDLN_NTP", "pool.ntp.org"),
     ]);
     let mut cfg = AppConfig::default();
-    cfg.apply_env_with(|k| env.get(k).map(|v| (*v).to_string()))
-        .expect("apply env");
+    cfg.apply_env_with(|k| flag_env.get(k).map(|v| (*v).to_string()))
+        .expect("flag-backed variables are not read here");
+    assert_eq!(cfg, AppConfig::default());
+}
 
-    assert_eq!(cfg.namespace.as_str(), "prod.account");
-    assert_eq!(cfg.reconnect_timeout, None);
-    assert_eq!(cfg.threads, 8);
-    assert_eq!(cfg.limit, 4);
-    assert_eq!(cfg.pool_size, 16);
-    assert_eq!(cfg.delay, Duration::from_millis(250));
-    assert_eq!(cfg.part_size, 262_144);
-    assert!(cfg.debug);
-    assert_eq!(cfg.storage.kind, StorageKind::Sqlite);
-    assert_eq!(cfg.storage.path, Some(PathBuf::from("/tmp/tdln.db")));
-    assert!(matches!(
-        cfg.proxy,
-        ProxyConfig::HttpConnect {
-            tls: true,
-            tls_verify: true,
-            ..
-        }
-    ));
+#[test]
+fn env_bool_accepts_the_documented_spellings_only() {
+    for raw in ["1", "true", "YES", " on "] {
+        assert!(parse_env_bool(raw, "TDLN_X").expect(raw), "{raw}");
+    }
+    for raw in ["0", "False", "no", "off"] {
+        assert!(!parse_env_bool(raw, "TDLN_X").expect(raw), "{raw}");
+    }
+    let err = parse_env_bool("maybe", "TDLN_X").expect_err("not a boolean");
+    assert!(
+        matches!(&err, CoreError::InvalidConfig(msg) if msg.contains("TDLN_X") && msg.contains("maybe")),
+        "{err:?}"
+    );
 }
 
 #[test]
@@ -122,9 +125,9 @@ fn proxy_ca_precedence_order_independence_and_harness_envs() {
     std::fs::write(&ca_primary, b"PRIMARY_CA_BYTES").expect("write primary");
     std::fs::write(&ca_fallback, b"FALLBACK_CA_BYTES").expect("write fallback");
 
-    // 1. TDLN_PROXY_CA takes precedence over TDLN_PROXY_CA_PEM and propagates regardless of ordering.
+    // 1. TDLN_PROXY_CA takes precedence over TDLN_PROXY_CA_PEM and propagates regardless of ordering:
+    //    onto a proxy set before the env is applied, and (in 2.) onto one set afterwards.
     let env1: HashMap<&str, String> = HashMap::from([
-        ("TDLN_PROXY", "https://127.0.0.1:8443".to_string()),
         ("TDLN_PROXY_CA", ca_primary.display().to_string()),
         ("TDLN_PROXY_CA_PEM", ca_fallback.display().to_string()),
         ("TDLN_MTPROTO_ENDPOINT", "127.0.0.1:19443".to_string()),
@@ -132,7 +135,10 @@ fn proxy_ca_precedence_order_independence_and_harness_envs() {
         ("TDLN_TEST_CDN_PUBKEY", "CDN_PEM".to_string()),
         ("TDLN_UPDATE_BASE_URL", "http://127.0.0.1:9000".to_string()),
     ]);
-    let mut cfg1 = AppConfig::default();
+    let mut cfg1 = AppConfig {
+        proxy: ProxyConfig::from_url("https://127.0.0.1:8443").expect("proxy"),
+        ..AppConfig::default()
+    };
     cfg1.apply_env_with(|k| env1.get(k).cloned())
         .expect("apply env1");
     assert_eq!(

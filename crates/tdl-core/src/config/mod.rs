@@ -472,28 +472,19 @@ impl AppConfig {
         Ok(())
     }
 
-    /// Applies `TDLN_*` environment overrides via a pure lookup closure and validates the result.
+    /// Applies the `TDLN_*` variables that have no command-line flag (data directory, proxy CA,
+    /// test harness and update overrides) via a pure lookup closure, then validates.
+    ///
+    /// Variables backing a flag (`TDLN_NS`, `TDLN_PROXY`, `TDLN_THREADS`, ...) are read by
+    /// the CLI parser together with their flag, so a flag always overrides its variable.
     pub fn apply_env_with<F>(&mut self, get_env: F) -> Result<(), CoreError>
     where
         F: Fn(&str) -> Option<String>,
     {
-        if let Some(v) = get_env("TDLN_NS")
-            && !v.trim().is_empty()
-        {
-            self.namespace = Namespace::new(v.trim())?;
-        }
         if let Some(v) = get_env("TDLN_DATA_DIR")
             && !v.trim().is_empty()
         {
             self.data_dir = PathBuf::from(v.trim());
-        }
-        if let Some(v) = get_env("TDLN_STORAGE")
-            && !v.trim().is_empty()
-        {
-            self.storage = StorageConfig::parse(&v)?;
-        }
-        if let Some(v) = get_env("TDLN_PROXY") {
-            self.proxy = ProxyConfig::from_url(&v)?;
         }
         let ca_env = match get_env("TDLN_PROXY_CA") {
             Some(v) => Some(("TDLN_PROXY_CA", v)),
@@ -538,71 +529,6 @@ impl AppConfig {
             let trimmed = v.trim();
             self.update_base_url = (!trimmed.is_empty()).then(|| trimmed.to_string());
         }
-        if let Some(v) = get_env("TDLN_NTP") {
-            let trimmed = v.trim();
-            self.ntp_server = if trimmed.is_empty() {
-                None
-            } else {
-                Some(trimmed.to_string())
-            };
-        }
-        if let Some(v) = get_env("TDLN_RECONNECT_TIMEOUT")
-            && !v.trim().is_empty()
-        {
-            let dur = parse_go_duration(&v)?;
-            self.reconnect_timeout = if dur.is_zero() { None } else { Some(dur) };
-        }
-        if let Some(v) = get_env("TDLN_THREADS")
-            && !v.trim().is_empty()
-        {
-            self.threads = v.trim().parse().map_err(|e| {
-                CoreError::InvalidConfig(format!("invalid TDLN_THREADS '{v}': {e}"))
-            })?;
-        }
-        if let Some(v) = get_env("TDLN_LIMIT")
-            && !v.trim().is_empty()
-        {
-            self.limit = v
-                .trim()
-                .parse()
-                .map_err(|e| CoreError::InvalidConfig(format!("invalid TDLN_LIMIT '{v}': {e}")))?;
-        }
-        if let Some(v) = get_env("TDLN_POOL")
-            && !v.trim().is_empty()
-        {
-            self.pool_size = v
-                .trim()
-                .parse()
-                .map_err(|e| CoreError::InvalidConfig(format!("invalid TDLN_POOL '{v}': {e}")))?;
-        }
-        if let Some(v) = get_env("TDLN_DELAY")
-            && !v.trim().is_empty()
-        {
-            self.delay = parse_go_duration(&v)?;
-        }
-        if let Some(v) = get_env("TDLN_SIZE")
-            && !v.trim().is_empty()
-        {
-            self.part_size = v
-                .trim()
-                .parse()
-                .map_err(|e| CoreError::InvalidConfig(format!("invalid TDLN_SIZE '{v}': {e}")))?;
-        }
-        if let Some(v) = get_env("TDLN_TEMPLATE")
-            && !v.trim().is_empty()
-        {
-            self.dl_template = v;
-        }
-        if let Some(v) = get_env("TDLN_DEBUG")
-            && !v.trim().is_empty()
-        {
-            self.debug = parse_env_bool(&v, "TDLN_DEBUG")?;
-        }
-        if let Some(v) = get_env("TDLN_DISABLE_PROGRESS_PS")
-            && !v.trim().is_empty()
-        {
-            self.disable_progress_ps = parse_env_bool(&v, "TDLN_DISABLE_PROGRESS_PS")?;
-        }
 
         self.sync_proxy_ca()?;
         self.validate()
@@ -622,7 +548,9 @@ pub(crate) fn home_dir() -> Option<PathBuf> {
         .map(PathBuf::from)
 }
 
-fn parse_env_bool(raw: &str, name: &str) -> Result<bool, CoreError> {
+/// Parses a boolean `TDLN_*` value: `1`/`true`/`yes`/`on` or `0`/`false`/`no`/`off`,
+/// case-insensitive and trimmed; anything else is an [`CoreError::InvalidConfig`] naming `name`.
+pub fn parse_env_bool(raw: &str, name: &str) -> Result<bool, CoreError> {
     match raw.trim().to_ascii_lowercase().as_str() {
         "1" | "true" | "yes" | "on" => Ok(true),
         "0" | "false" | "no" | "off" => Ok(false),
