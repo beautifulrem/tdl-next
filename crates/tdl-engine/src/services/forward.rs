@@ -477,6 +477,7 @@ async fn clone_unit(
                         is_photo,
                         caption: caption.clone(),
                         restart: false,
+                        pause_on_cancel: false,
                     },
                     cancel.child_token(),
                 )

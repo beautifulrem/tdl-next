@@ -63,6 +63,9 @@ pub struct KernelUploadRequest {
     pub is_photo: bool,
     pub caption: String,
     pub restart: bool,
+    /// Leaves a canceled upload `Paused` so it can resume; `false` cancels it for good, for a
+    /// source that will not outlive the call (such as a staged copy).
+    pub pause_on_cancel: bool,
 }
 
 /// Result returned on successful chunked upload completion.

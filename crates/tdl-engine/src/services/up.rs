@@ -252,6 +252,7 @@ pub(crate) async fn submit_upload(
                         is_photo: item.kind.is_photo(),
                         caption: item.caption.clone(),
                         restart,
+                        pause_on_cancel: true,
                     },
                     cancel.child_token(),
                 )
@@ -280,6 +281,7 @@ pub(crate) async fn submit_upload(
                             is_photo: false,
                             caption: String::new(),
                             restart: thumb_restart,
+                            pause_on_cancel: true,
                         },
                         cancel.child_token(),
                     )

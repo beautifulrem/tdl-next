@@ -125,6 +125,7 @@ async fn g07_acquire_lane_dc_flood_wait_recovers_in_download_upload_and_serve() 
                     is_photo: false,
                     caption: String::new(),
                     restart: false,
+                    pause_on_cancel: true,
                 },
                 engine.cancel_token(),
             )

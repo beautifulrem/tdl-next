@@ -178,7 +178,9 @@ impl TransferKernel {
         let _slot = match self.pool.acquire_task_slot(Some(total_size), &cancel).await {
             Ok(slot) => slot,
             Err(EngineError::Canceled) => {
-                return self.handle_transfer_cancel(&mut task, true).await;
+                return self
+                    .handle_transfer_cancel(&mut task, req.pause_on_cancel)
+                    .await;
             }
             Err(err) => {
                 let _ = self.mark_task_failed(&mut task, &err.to_string()).await;
@@ -281,7 +283,9 @@ impl TransferKernel {
             workers.shutdown().await;
             let _ = self.storage.flush().await;
             if err.is_canceled() {
-                return self.handle_transfer_cancel(&mut task, true).await;
+                return self
+                    .handle_transfer_cancel(&mut task, req.pause_on_cancel)
+                    .await;
             }
             let _ = self.mark_task_failed(&mut task, &err.to_string()).await;
             self.pool.bus().emit(EngineEvent::Error {

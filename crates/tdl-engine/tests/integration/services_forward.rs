@@ -2,10 +2,11 @@ use crate::common::setup_engine;
 use std::sync::Arc;
 use std::time::Duration;
 
-use tdl_core::AppConfig;
+use tdl_core::{AppConfig, TransferKind, TransferState};
 use tdl_engine::{
-    ChatExportOptions, ChatExportType, ChatUsersOptions, DownloadOptions, EngineConfig,
-    EngineError, EngineHandle, ForwardMode, ForwardOptions, LoginStepOutcome, UploadOptions,
+    CancelToken, ChatExportOptions, ChatExportType, ChatUsersOptions, DownloadOptions,
+    EngineConfig, EngineError, EngineEvent, EngineHandle, ForwardMode, ForwardOptions,
+    LoginStepOutcome, UploadOptions,
 };
 use tdl_protocol::{BackendConfig, GrammersBackend, MtprotoBackend, TdlSession};
 use tdl_storage::{SecretBackendMode, SecretStore, StorageHandle, StorageOptions};
@@ -756,4 +757,100 @@ async fn shutdown_persisted_resolved_peers_allow_fresh_engine_forward_from_expor
 
     engine2.shutdown().await.expect("shutdown fresh");
     backend2.shutdown().await;
+}
+
+#[tokio::test]
+async fn canceling_a_clone_forward_mid_upload_leaves_no_resumable_upload() {
+    let cluster = MockTelegramCluster::start().await;
+    for (id, title, username, noforwards) in [
+        (4101, "Protected", "protected4101", true),
+        (4102, "Dest", "dest4102", false),
+    ] {
+        cluster
+            .seed_channel(MockChannelSpec {
+                id,
+                access_hash: id * 100,
+                title: title.into(),
+                username: Some(username.into()),
+                broadcast: true,
+                megagroup: false,
+                forum: false,
+                noforwards,
+                photo_id: None,
+            })
+            .await;
+    }
+    let payload = MockTelegramCluster::deterministic_bytes(2 * 1024 * 1024, 0x43);
+    cluster.seed_file(8101, payload).await;
+    cluster
+        .seed_message_rich(
+            MockMessageSpec {
+                id: 1,
+                peer_id: 4101,
+                grouped_id: None,
+                text: "protected".into(),
+                file_id: 8101,
+                file_name: "staged.bin".into(),
+                dc_id: 1,
+                file_ref: vec![0x41, 0x01],
+            },
+            MockMessageExtras {
+                noforwards: true,
+                ..Default::default()
+            },
+        )
+        .await;
+    cluster
+        .faults
+        .update(|f| f.upload_delay = Some(Duration::from_millis(80)))
+        .await;
+    let app = AppConfig {
+        threads: 1,
+        ..AppConfig::default()
+    };
+    let (tmp, engine, backend) = setup_engine(&cluster, app).await;
+
+    let cancel = CancelToken::new();
+    let mut rx = engine.subscribe();
+    let stop = cancel.clone();
+    let wait_for_upload = async move {
+        while let Ok(ev) = rx.recv().await {
+            if matches!(ev, EngineEvent::TransferProgress(ref p) if p.kind == TransferKind::Upload)
+            {
+                stop.cancel();
+                return;
+            }
+        }
+    };
+    let (res, ()) = tokio::join!(
+        engine.submit_forward(
+            ForwardOptions {
+                from: vec!["https://t.me/c/4101/1".to_string()],
+                to: Some("dest4102".to_string()),
+                mode: ForwardMode::Clone,
+                ..Default::default()
+            },
+            cancel.clone(),
+        ),
+        wait_for_upload,
+    );
+    assert!(matches!(res, Err(EngineError::Canceled)), "got {res:?}");
+
+    // The staged source is gone, so the upload must not be left resumable.
+    let uploads = engine
+        .list_tasks(None, None)
+        .await
+        .expect("list tasks")
+        .into_iter()
+        .filter(|t| t.kind == TransferKind::Upload)
+        .collect::<Vec<_>>();
+    assert_eq!(uploads.len(), 1);
+    assert_eq!(uploads[0].state, TransferState::Canceled);
+    let staging_dir = tmp.path().join("state").join("staging");
+    if staging_dir.exists() {
+        assert_eq!(std::fs::read_dir(&staging_dir).expect("read").count(), 0);
+    }
+
+    engine.shutdown().await.expect("shutdown");
+    backend.shutdown().await;
 }

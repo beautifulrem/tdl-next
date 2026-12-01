@@ -287,6 +287,7 @@ async fn run_large_inmem_ul(
                     is_photo: false,
                     caption: String::new(),
                     restart: true,
+                    pause_on_cancel: true,
                 },
                 engine.cancel_token(),
             )

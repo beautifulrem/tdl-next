@@ -191,6 +191,7 @@ async fn disk_error_not_swallowed_and_upload_small_and_big() {
                 is_photo: false,
                 caption: "small".into(),
                 restart: false,
+                pause_on_cancel: true,
             },
             engine.cancel_token(),
         )
@@ -219,6 +220,7 @@ async fn disk_error_not_swallowed_and_upload_small_and_big() {
                 is_photo: false,
                 caption: "big".into(),
                 restart: false,
+                pause_on_cancel: true,
             },
             engine.cancel_token(),
         )
@@ -265,6 +267,7 @@ async fn cancel_task_on_active_upload_transitions_to_canceled() {
                 is_photo: false,
                 caption: String::new(),
                 restart: false,
+                pause_on_cancel: true,
             },
             eng.cancel_token(),
         )
@@ -638,6 +641,7 @@ async fn task_state_events_follow_each_transition() {
                 is_photo: false,
                 caption: String::new(),
                 restart: false,
+                pause_on_cancel: true,
             },
             engine.cancel_token(),
         )
@@ -775,6 +779,7 @@ async fn bounded_disk_writer_backpressure_and_upload_fault_resume() {
                     is_photo: false,
                     caption: String::new(),
                     restart: false,
+                    pause_on_cancel: true,
                 },
                 eng1.cancel_token(),
             )
@@ -814,6 +819,7 @@ async fn bounded_disk_writer_backpressure_and_upload_fault_resume() {
                     is_photo: false,
                     caption: String::new(),
                     restart: false,
+                    pause_on_cancel: true,
                 },
                 eng2.cancel_token(),
             )
