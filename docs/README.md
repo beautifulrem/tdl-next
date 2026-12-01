@@ -2,7 +2,7 @@
 
 **English** · [简体中文](zh/README.md)
 
-Documentation for **tdl-next**, the Rust Telegram transfer toolkit (CLI binary **`tdln`**). The user guides are also available in [Simplified Chinese](zh/README.md).
+Documentation for **tdl-next**, the Rust Telegram transfer toolkit (CLI binary **`tdln`**). All of it is also available in [Simplified Chinese](zh/README.md).
 
 ## Getting started
 

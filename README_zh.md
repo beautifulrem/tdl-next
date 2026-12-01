@@ -114,7 +114,7 @@ tdln tui
 
 ## 性能
 
-在 Apple M4 上的本地回环基准测试，所有结果都逐字节核对 SHA-256。测试方法与原始数据见 [docs/benchmarks.md](docs/benchmarks.md)（英文）。
+在 Apple M4 上的本地回环基准测试，所有结果都逐字节核对 SHA-256。测试方法与原始数据见[基准测试](docs/zh/benchmarks.md)。
 
 | 场景 | `tdln`（Rust） | Go `tdl` | 峰值内存（`tdln`） |
 |---|---:|---:|---:|
@@ -134,11 +134,11 @@ tdln tui
 |---|---|
 | **入门** | [安装](docs/zh/installation.md) · [快速上手](docs/zh/quickstart.md) · [从 Go 版 `tdl` 迁移](docs/zh/migration.md) |
 | **参考** | [CLI](docs/zh/cli.md) · [全屏 TUI](docs/zh/tui.md) · [过滤与模板](docs/zh/filtering-and-templates.md) · [安全设计](docs/zh/security.md) |
-| **工程（英文）** | [架构](docs/architecture.md) · [ADR 0001](docs/adr/0001-protocol-backend.md) · [基准测试](docs/benchmarks.md) · [测试](docs/testing.md) · [发布流程](docs/releasing.md) |
+| **工程** | [架构](docs/zh/architecture.md) · [ADR 0001](docs/zh/adr/0001-protocol-backend.md) · [基准测试](docs/zh/benchmarks.md) · [测试](docs/zh/testing.md) · [发布流程](docs/zh/releasing.md) |
 
 ## 参与贡献
 
-提交 Pull Request 前请先阅读 [CONTRIBUTING.md](CONTRIBUTING.md)。安全漏洞请按 [SECURITY.md](SECURITY.md) 私下报告。
+提交 Pull Request 前请先阅读[参与贡献指南](docs/zh/contributing.md)。安全漏洞请按[安全策略](docs/zh/security-policy.md)私下报告。
 
 ## 致谢
 

@@ -1,5 +1,7 @@
 # ADR 0001: Rust MTProto protocol backend and transfer transport
 
+**English** · [简体中文](../zh/adr/0001-protocol-backend.md)
+
 - **Status:** Accepted
 - **Date:** 2026-11-26
 - **Scope:** `tdl-protocol`, `tdl-testkit`

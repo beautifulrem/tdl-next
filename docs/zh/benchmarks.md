@@ -1,0 +1,83 @@
+# 基准测试
+
+[English](../benchmarks.md) · **简体中文**
+
+> 本文译自英文版，如有出入以[英文版](../benchmarks.md)为准。
+
+**tdl-next**（`tdln`）的可复现吞吐、延迟、CPU 与内存基准测试，完全离线运行，对端为本地回环上的模拟服务（`tdl-testkit`）。
+
+> [!NOTE]
+> `benches/rust_baseline`（`tdl-bench`）是一个被排除在外的独立 Cargo 工作区（根目录 `Cargo.toml` 中的 `exclude = ["benches/rust_baseline"]`），因此正常构建 `tdln` 时绝不会编译基准测试的依赖。
+
+## 测试方法
+
+- **进程隔离**：[`run_benchmarks.py`](../../benches/rust_baseline/run_benchmarks.py) 在全新的子进程中运行每个场景，为其提供隔离的临时 `HOME` 和 `TMPDIR` 目录，并记录挂钟延迟的中位数、p95 和标准差、每次操作/每 GiB 的 CPU 时间，以及峰值内存（RSS，macOS 上通过 BSD `time -l`，Linux 上通过 GNU `time -v`，否则回退到 `resource`）。
+- **正确性门禁**：开始计时之前，`tdl-bench --sanity` 会校验端到端 SHA-256 摘要、HTTP `206` 字节范围响应、SQLite WAL 位图持久化、流式导出解析、安全模板渲染，以及加密的 MTProto 2.0 本地回环分帧。
+- **CLI 启动检查**：安装了 [`hyperfine`](https://github.com/sharkdp/hyperfine) 时，会直接交叉验证 CLI 的冷启动和热启动（`tdln version`、`tdln --help`、`tdln dl --help`），不含 `/usr/bin/time` 包装带来的开销。
+
+## 运行基准测试套件
+
+需要在 macOS 或 Linux 上安装 Rust 1.96+（`--release`：`lto = "thin"`、`strip = "symbols"`、`codegen-units = 1`）和 Python 3.13+：
+
+```sh
+# 1. 构建 release 二进制并运行完整性校验门禁
+cargo build --release --locked --bin tdln
+cargo build --release --locked --manifest-path benches/rust_baseline/Cargo.toml --target-dir target --bin tdl-bench
+./target/release/tdl-bench --sanity
+
+# 2. 运行完整套件，并输出 JSON + Markdown 报告
+./benches/rust_baseline/run_benchmarks.sh --skip-build \
+  --json-out ./tdln_bench_results.json \
+  --md-out ./tdln_bench_summary.md
+```
+
+针对某个子系统反复迭代时，可以筛选出部分场景运行：
+
+| 选项 | 用途 |
+|---|---|
+| `--filter <REGEX>` | 只运行匹配 `<REGEX>` 的场景（例如 `--filter 'dl_4gib\|sqlite_wal'`）。 |
+| `--no-hyperfine` | 跳过可选的 `hyperfine` CLI 启动交叉验证。 |
+| `--skip-build` | 复用 `target/release/` 下已有的二进制。 |
+| `--rust-iters-override ID=N` | 覆盖迭代次数，便于在本地快速分析性能。 |
+
+## 代表性结果（Apple M4，24 GiB 内存，本地回环）
+
+### 与已归档的 Go 版 `tdl` 对比（`Go` 分支 @ `77cb441be6`）
+
+| 工作负载 | `tdln` 中位数 | 旧版 Go `tdl` | 耗时 Δ | `tdln` 峰值内存（RSS） | Go 峰值内存（RSS） |
+|---|---:|---:|---:|---:|---:|
+| CLI `--help` / `version`（`hyperfine`） | 4.6–12.0 ms | 19.7–34.6 ms | -65% 至 -77% | 8.9 MiB | 25.0 MiB |
+| 50 × 64 KiB 小文件批量下载 | 309.5 ms | 5,057.7 ms | -93.9% | 13.9 MiB | 23.7 MiB |
+| 100 MiB + 尾块的多通道下载 | 89.0 ms | 247.1 ms | -64.0% | 120.0 MiB | 244.3 MiB |
+| 200 次状态与进度写入（SQLite WAL vs Bolt） | 26.2 ms | 1,636.1 ms | -98.4% | 10.4 MiB | 26.0 MiB |
+| 500 个键的元数据更新（WAL 覆盖层 vs KV 文件） | 0.01 ms | 1.52 ms | -99.2% | 10.4 MiB | 28.9 MiB |
+| 10,000 条导出消息的 JSON 解析 | 17.1 ms | 35.8 ms | -52.3% | 8.0 MiB | 39.7 MiB |
+| 5,000 条消息的聊天导出 JSON 编码 | 2.5 ms | 6.1 ms | -59.6% | 10.7 MiB | 36.2 MiB |
+| 1,000 次安全文件名模板渲染 | 1.5 ms | 2.6 ms | -42.5% | 9.5 MiB | 26.7 MiB |
+
+### 扩展的传输、代理、故障恢复与 TUI 工作负载
+
+| 工作负载 | 中位数 | P95 | 吞吐 | CPU / GiB | 峰值内存（RSS） |
+|---|---:|---:|---:|---:|---:|
+| 4 GiB 下载（`8,192 × 512 KiB`，经 SHA-256 校验） | 3,056.2 ms | 4,000.7 ms | 1,340.2 MiB/s | 0.67 s | 23.5 MiB |
+| 1 GiB 下载（`BoundedDiskWriter` + SHA-256） | 1,778.6 ms | 2,514.1 ms | 575.7 MiB/s | 1.66 s | 16.2 MiB |
+| 1 GiB 上传（`BoundedDiskReader` + `saveBigFilePart`） | 55.5 ms | 61.6 ms | 18,466.1 MiB/s | 0.41 s | 15.9 MiB |
+| 64 MiB 加密 MTProto 2.0 本地回环 | 155.9 ms | 189.2 ms | 410.7 MiB/s | 7.04 s | 93.2 MiB |
+| 多 DC 并发下载（`DC1` + `DC2 media_only`） | 85.5 ms | 103.0 ms | 374.1 MiB/s | 7.04 s | 69.4 MiB |
+| 30 个混合文件（`32 KiB` 至 `64 MiB`） | 245.3 ms | 254.1 ms | 655.8 MiB/s | 0.70 s | 22.2 MiB |
+| 16 MiB 经 SOCKS5 / HTTP `CONNECT` / HTTPS TLS 代理 | 80.3–95.3 ms | 88.8–349.3 ms | 167.9–199.3 MiB/s | 10.2–19.8 s | 45.3–53.7 MiB |
+| 16 MiB CDN AES-256-CTR + `FileHash` + `reuploadCdnFile` | 152.5 ms | 155.6 ms | 104.9 MiB/s | 12.16 s | 42.3 MiB |
+| 传输中途取消与 SQLite WAL 缺口续传（`4.5 MiB`） | 36.9 ms | 42.2 ms | 434.2 MiB/s | 5.76 s | 43.9 MiB |
+| `tdln dl --serve` `16 × 256 KiB` HTTP `206` Range 读取 | 24.6 ms | 25.9 ms | 163.0 MiB/s | 33.28 s | 48.4 MiB |
+| TUI 100 个任务的突发渲染（帧耗时中位数 `0.15 ms` / p95 `0.37 ms`） | 190.7 ms | 219.5 ms | 53,494 ops/s | — | 13.9 MiB |
+
+## 关键架构优化
+
+- **按偏移读写的磁盘 I/O 与零拷贝上传缓冲区**：`BoundedDiskWriter` 使用 `pwrite`（`write_all_at`），无需 seek 锁；`BoundedDiskReader` 通过 `read_at` / `seek_read` 复用同一个文件句柄；首次尝试上传的分片直接移动 512 KiB 缓冲区，不做克隆。
+- **批量化 SQLite WAL 与语句缓存**：`StorageHandle` 缓存预编译的 SQL 语句，在两次 WAL 刷写之间于内存中合并分块位图更新，缓存 sidecar 文件的权限检查结果，并批量执行多任务的续传查询。
+- **CDN 会话池与哈希缓存**：`CdnClient` 按 `(dc_id, addr, proxy)` 池化加密的 CDN 连接，原地解密 AES-256-CTR，并跨 512 KiB 分块缓存 `FileHash` 范围。
+- **线性时间的 CJK/emoji 截断与事件合并**：`tdl-core::text` 单次遍历累加字素宽度，`tdl-tui` 每帧批量取出 worker 的更新，让 100 个任务的重绘耗时稳稳控制在 16.67 ms（60 fps）的预算之内。
+
+## 另请参阅
+
+- [架构](architecture.md) · [ADR 0001：协议后端](adr/0001-protocol-backend.md) · [测试](testing.md)

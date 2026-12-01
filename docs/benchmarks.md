@@ -1,5 +1,7 @@
 # Benchmarks
 
+**English** · [简体中文](zh/benchmarks.md)
+
 Reproducible throughput, latency, CPU, and memory benchmarks for **tdl-next** (`tdln`), executed entirely offline against local loopback mocks (`tdl-testkit`).
 
 > [!NOTE]

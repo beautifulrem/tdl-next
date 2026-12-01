@@ -1,5 +1,7 @@
 # Architecture
 
+**English** · [简体中文](zh/architecture.md)
+
 How **tdl-next** (`tdln`) is structured across its Cargo workspace, what each crate owns, and the invariants keeping the transfer engine headless and testable.
 
 ## Workspace overview
@@ -56,7 +58,7 @@ Design rationale and framing measurements live in [ADR 0001](adr/0001-protocol-b
 ## Transfer engine & front ends (`tdl-engine`, `tdl-serve`, `tdl-tui`, `tdl-cli`)
 
 - **Adaptive scheduling (`scheduler/`, `adaptive.rs`, `rate_limit.rs`):** Enforces `--limit`, `--threads`, `--pool`, and Telegram `appConfig` caps simultaneously. An AIMD controller adjusts per-DC concurrency using EWMA RTT tracking, `CooldownRegistry` tracks per-DC/peer `FLOOD_WAIT` windows, and `plan_gap_chunks` fetches only missing byte ranges on resume.
-- **Bounded disk I/O (`disk.rs`, `transfer_lock.rs`):** Coordinates single-instance transfer locks (`tdln.transfer.lock`), writes chunks positionally (`pwrite` on Unix, `seek_read` on Windows) into `<filename>.part` (or `.tdln.<uuid>.part` for near-255-byte names), prevents duplicate target path collisions across batch runs, `fsync`s, re-verifies `SafePath`, and atomically renames into place. Chunk writes are not `fsync`ed before their bitmap bit is recorded; only the finished file is. After a crash or power loss, resume trusts the stored bitmap once the `.part` length and its 4 KiB header CRC32 check out, so it catches truncation and a damaged header but not a chunk lost from the OS cache in the middle of the file.
+- **Bounded disk I/O (`disk.rs`, `transfer_lock.rs`):** Coordinates single-instance transfer locks (`tdln.transfer.lock`), writes chunks positionally (`pwrite` on Unix, `seek` + `write_all` on Windows) into `<filename>.part` (or `.tdln.<uuid>.part` for near-255-byte names), prevents duplicate target path collisions across batch runs, `fsync`s, re-verifies `SafePath`, and atomically renames into place. Chunk writes are not `fsync`ed before their bitmap bit is recorded; only the finished file is. After a crash or power loss, resume trusts the stored bitmap once the `.part` length and its 4 KiB header CRC32 check out, so it catches truncation and a damaged header but not a chunk lost from the OS cache in the middle of the file.
 - **Event bus & UIs (`events.rs`):** Broadcasts coalesced `EngineEvent` updates to `tdl-cli` inline progress and `tdl-tui` (`state/`, `worker/`), while `tdl-serve` (`server.rs`, `stream.rs`, `cache.rs`) streams allowlisted media with per-block singleflight coalescing.
 
 ## See also

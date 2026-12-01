@@ -30,7 +30,7 @@ tdln recover -f accounts.backup.tdln.enc --passphrase "$TDLN_BACKUP_PASS"
 | 方面 | 旧版 Go `tdl` | `tdln` |
 |---|---|---|
 | 存储参数 | `--storage` JSON / `bbolt` / `file` | `--storage sqlite`（`TDLN_STORAGE`）；数据库位于数据目录，用 `TDLN_DATA_DIR` 指定（规格中的 `path=` 会被忽略并给出警告） |
-| 分块与连接池上限 | `-s` 最大 `1048576`；`--pool 0` 表示不限 | `-s` 最大 `524288`（512 KiB，[ADR 0001](../adr/0001-protocol-backend.md)）；`--pool` 取值 `1..=64` |
+| 分块与连接池上限 | `-s` 最大 `1048576`；`--pool 0` 表示不限 | `-s` 最大 `524288`（512 KiB，[ADR 0001](adr/0001-protocol-backend.md)）；`--pool` 取值 `1..=64` |
 | 下载过滤 | `--filter <EXPR>`（`expr` 虚拟机） | `--include`、`--exclude`、`--mime`、`--min-size`、`--max-size`（或对导出文件用 `jq`） |
 | 上传与转发目标 | `up --to <EXPR>`，`fwd --to/--edit <EXPR>` | `up -c/--chat <PEER> [--topic <ID>] [--caption <HTML>]`；`fwd --to <PEER> [--topic <ID>] [--edit <HTML>]` |
 | 文件名 `--template` | Go `text/template` + `tplfunc` 管道 | 安全占位符（`.DialogID`、`.MessageID`、`.MessageDate`、`.FileName`、`.FileCaption`、`.FileSize`、`.DownloadDate`）+ 单个辅助函数（`filenamify`/`lower`/`upper`） |

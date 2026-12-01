@@ -1,5 +1,7 @@
 # Releasing
 
+**English** · [简体中文](zh/releasing.md)
+
 How **tdl-next** (`tdln`) releases are versioned, built, attested, and published by [`release.yml`](../.github/workflows/release.yml) and [`npm-publish.yml`](../.github/workflows/npm-publish.yml).
 
 ## Versioning & release channels

@@ -1,5 +1,7 @@
 # Testing
 
+**English** · [简体中文](zh/testing.md)
+
 How **tdl-next** (`tdln`) is tested across unit, integration, offline E2E, and opt-in live Telegram suites, matching [`.github/workflows/ci.yml`](../.github/workflows/ci.yml).
 
 ## Prerequisites

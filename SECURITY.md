@@ -1,5 +1,7 @@
 # Security Policy
 
+**English** · [简体中文](docs/zh/security-policy.md)
+
 ## Supported versions
 
 Security fixes ship in the latest stable release on `main`. Please upgrade before reporting.

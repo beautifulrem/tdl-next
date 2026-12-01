@@ -1,5 +1,7 @@
 # Contributing to tdl-next
 
+**English** · [简体中文](docs/zh/contributing.md)
+
 Thanks for contributing to **tdl-next** (`tdln`). This guide covers prerequisites, workspace boundaries, and the local verification suite to run before opening a pull request.
 
 ## Before you start
