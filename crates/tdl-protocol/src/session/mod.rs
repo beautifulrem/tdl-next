@@ -5,7 +5,7 @@ pub(crate) use adapters::{GrammersSessionAdapter, MediaLaneSession};
 use std::collections::HashMap;
 use std::fmt;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV4, SocketAddrV6};
-use std::sync::{Arc, RwLock};
+use std::sync::{Arc, PoisonError, RwLock, RwLockReadGuard, RwLockWriteGuard};
 
 use grammers_session::SessionData;
 use grammers_session::types::{
@@ -118,6 +118,17 @@ impl Default for TdlSession {
 }
 
 impl TdlSession {
+    /// Reads the session state. A panic while another thread held the lock leaves plain data
+    /// behind, so a poisoned lock is used as is.
+    fn read_state(&self) -> RwLockReadGuard<'_, TdlSessionInner> {
+        self.inner.read().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Writes the session state; see [`Self::read_state`] for poisoning.
+    fn write_state(&self) -> RwLockWriteGuard<'_, TdlSessionInner> {
+        self.inner.write().unwrap_or_else(PoisonError::into_inner)
+    }
+
     /// Creates a new in-memory session with default Telegram DC options and `home_dc`.
     pub fn new(home_dc: i32) -> Self {
         let data = SessionData {
@@ -224,10 +235,7 @@ impl TdlSession {
 
     /// Exports a serializable snapshot of the current session state.
     pub fn export_snapshot(&self) -> SessionSnapshot {
-        let guard = self
-            .inner
-            .read()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let guard = self.read_state();
         let mut dc_options: Vec<SnapshotDcOption> = guard
             .data
             .dc_options
@@ -321,20 +329,12 @@ impl TdlSession {
 
     /// Returns the home datacenter ID.
     pub(crate) fn home_dc_id(&self) -> i32 {
-        self.inner
-            .read()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .data
-            .home_dc
+        self.read_state().data.home_dc
     }
 
     /// Updates the home datacenter ID.
     pub(crate) fn set_home_dc_id(&self, dc_id: i32) {
-        self.inner
-            .write()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .data
-            .home_dc = dc_id;
+        self.write_state().data.home_dc = dc_id;
     }
 
     /// Seeds or overrides a DC endpoint (primary, `media_only`, or `cdn`) and optional `auth_key`.
@@ -346,10 +346,7 @@ impl TdlSession {
         media_only: bool,
         cdn: bool,
     ) {
-        let mut guard = self
-            .inner
-            .write()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let mut guard = self.write_state();
         if cdn {
             if addr.is_ipv6() {
                 guard.cdn_v6.insert(dc_id, addr);
@@ -383,10 +380,7 @@ impl TdlSession {
 
     /// Seeds a cached peer into the session so `resolve_peer` can build `InputPeer`s offline.
     pub fn seed_peer(&self, peer: PeerRefData) {
-        let mut guard = self
-            .inner
-            .write()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let mut guard = self.write_state();
         let info = match peer.kind {
             PeerIdKind::User => PeerInfo::User {
                 id: peer.id,
@@ -413,10 +407,7 @@ impl TdlSession {
 
     /// Looks up a cached peer by explicit kind and raw ID in the session.
     pub fn cached_peer(&self, kind: PeerIdKind, id: i64) -> Option<PeerRefData> {
-        let guard = self
-            .inner
-            .read()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let guard = self.read_state();
         let key = match kind {
             PeerIdKind::User => PeerInfo::User {
                 id,
@@ -475,10 +466,7 @@ impl TdlSession {
 
     /// Returns a [`DcEndpointTable`] built from the session's known primary, `media_only`, and `cdn` endpoints.
     pub(crate) fn dc_endpoint_table(&self) -> DcEndpointTable {
-        let guard = self
-            .inner
-            .read()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let guard = self.read_state();
         let mut table = DcEndpointTable::default();
         for dc in guard.data.dc_options.values() {
             if !dc.ipv4.ip().is_unspecified() && dc.ipv4.port() != 0 {
@@ -504,10 +492,7 @@ impl TdlSession {
 
     /// Removes unauthenticated default DC entries when an explicit endpoint override is active.
     pub fn clear_unauthed_default_endpoints(&self) {
-        let mut guard = self
-            .inner
-            .write()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let mut guard = self.write_state();
         let overrides = guard.endpoint_overrides.clone();
         guard
             .data
@@ -517,10 +502,7 @@ impl TdlSession {
 
     /// Returns true if an endpoint address is known for `dc_id`.
     pub(crate) fn has_dc_endpoint(&self, dc_id: i32) -> bool {
-        let guard = self
-            .inner
-            .read()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let guard = self.read_state();
         if guard.endpoint_overrides.contains_key(&dc_id) {
             return true;
         }
@@ -532,9 +514,7 @@ impl TdlSession {
 
     /// Returns the stored 256-byte `auth_key` for `dc_id`, if present.
     pub fn auth_key(&self, dc_id: i32) -> Option<[u8; 256]> {
-        self.inner
-            .read()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
+        self.read_state()
             .data
             .dc_options
             .get(&dc_id)
@@ -542,28 +522,18 @@ impl TdlSession {
     }
 
     pub(crate) fn media_only_auth_key(&self, dc_id: i32) -> Option<[u8; 256]> {
-        self.inner
-            .read()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .media_only_auth_keys
-            .get(&dc_id)
-            .copied()
+        self.read_state().media_only_auth_keys.get(&dc_id).copied()
     }
 
     pub(crate) fn set_media_only_auth_key(&self, dc_id: i32, auth_key: [u8; 256]) {
-        self.inner
-            .write()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
+        self.write_state()
             .media_only_auth_keys
             .insert(dc_id, auth_key);
     }
 
     /// Stores a 256-byte `auth_key` for `dc_id`.
     pub fn set_auth_key(&self, dc_id: i32, auth_key: [u8; 256]) {
-        let mut guard = self
-            .inner
-            .write()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let mut guard = self.write_state();
         if let Some(dc) = guard.data.dc_options.get_mut(&dc_id) {
             dc.auth_key = Some(auth_key);
         } else if let Some(&addr) = guard.endpoint_overrides.get(&dc_id) {
@@ -602,10 +572,7 @@ impl TdlSession {
 
     pub(crate) fn absorb_tl_config(&self, config: &tl::types::Config) {
         let parsed = extract_dc_options(config);
-        let mut guard = self
-            .inner
-            .write()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let mut guard = self.write_state();
         for opt in parsed {
             if opt.tcpo_only {
                 continue;

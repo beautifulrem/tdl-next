@@ -1,6 +1,6 @@
 use std::fmt;
 use std::net::SocketAddr;
-use std::sync::{Arc, RwLock};
+use std::sync::{Arc, RwLock, RwLockReadGuard, RwLockWriteGuard};
 
 use grammers_session::types::{
     ChannelState, DcOption, PeerId, PeerInfo, UpdateState, UpdatesState,
@@ -20,6 +20,20 @@ impl fmt::Display for TdlSessionError {
 
 impl std::error::Error for TdlSessionError {}
 
+fn read_state(
+    lock: &RwLock<TdlSessionInner>,
+) -> Result<RwLockReadGuard<'_, TdlSessionInner>, TdlSessionError> {
+    lock.read()
+        .map_err(|_| TdlSessionError("poisoned session lock".to_string()))
+}
+
+fn write_state(
+    lock: &RwLock<TdlSessionInner>,
+) -> Result<RwLockWriteGuard<'_, TdlSessionInner>, TdlSessionError> {
+    lock.write()
+        .map_err(|_| TdlSessionError("poisoned session lock".to_string()))
+}
+
 /// Crate-private adapter implementing `grammers_session::Session` without exposing
 /// `grammers-session` types in `tdl-protocol`'s public API.
 pub(crate) struct GrammersSessionAdapter {
@@ -30,29 +44,20 @@ impl Session for GrammersSessionAdapter {
     type Error = TdlSessionError;
 
     fn home_dc_id(&self) -> Result<i32, Self::Error> {
-        let guard = self
-            .inner
-            .read()
-            .map_err(|_| TdlSessionError("poisoned session lock".to_string()))?;
+        let guard = read_state(&self.inner)?;
         Ok(guard.data.home_dc)
     }
 
     fn set_home_dc_id(&self, dc_id: i32) -> BoxFuture<'_, Result<(), Self::Error>> {
         Box::pin(async move {
-            let mut guard = self
-                .inner
-                .write()
-                .map_err(|_| TdlSessionError("poisoned session lock".to_string()))?;
+            let mut guard = write_state(&self.inner)?;
             guard.data.home_dc = dc_id;
             Ok(())
         })
     }
 
     fn dc_option(&self, dc_id: i32) -> Result<Option<DcOption>, Self::Error> {
-        let guard = self
-            .inner
-            .read()
-            .map_err(|_| TdlSessionError("poisoned session lock".to_string()))?;
+        let guard = read_state(&self.inner)?;
         let mut opt = guard.data.dc_options.get(&dc_id).cloned();
         if let Some(ref mut dc) = opt
             && let Some(&override_addr) = guard.endpoint_overrides.get(&dc_id)
@@ -67,10 +72,7 @@ impl Session for GrammersSessionAdapter {
     fn set_dc_option(&self, dc_option: &DcOption) -> BoxFuture<'_, Result<(), Self::Error>> {
         let incoming = dc_option.clone();
         Box::pin(async move {
-            let mut guard = self
-                .inner
-                .write()
-                .map_err(|_| TdlSessionError("poisoned session lock".to_string()))?;
+            let mut guard = write_state(&self.inner)?;
             // Preserve local endpoint_overrides (e.g., mock test servers) while still
             // persisting newly generated `auth_key`s!
             if let Some(&override_addr) = guard.endpoint_overrides.get(&incoming.id) {
@@ -88,20 +90,14 @@ impl Session for GrammersSessionAdapter {
 
     fn peer(&self, peer: PeerId) -> BoxFuture<'_, Result<Option<PeerInfo>, Self::Error>> {
         Box::pin(async move {
-            let guard = self
-                .inner
-                .read()
-                .map_err(|_| TdlSessionError("poisoned session lock".to_string()))?;
+            let guard = read_state(&self.inner)?;
             Ok(guard.data.peer_infos.get(&peer).cloned())
         })
     }
 
     fn cache_peer(&self, peer: PeerInfo) -> BoxFuture<'_, Result<(), Self::Error>> {
         Box::pin(async move {
-            let mut guard = self
-                .inner
-                .write()
-                .map_err(|_| TdlSessionError("poisoned session lock".to_string()))?;
+            let mut guard = write_state(&self.inner)?;
             guard
                 .data
                 .peer_infos
@@ -114,20 +110,14 @@ impl Session for GrammersSessionAdapter {
 
     fn updates_state(&self) -> BoxFuture<'_, Result<UpdatesState, Self::Error>> {
         Box::pin(async move {
-            let guard = self
-                .inner
-                .read()
-                .map_err(|_| TdlSessionError("poisoned session lock".to_string()))?;
+            let guard = read_state(&self.inner)?;
             Ok(guard.data.updates_state.clone())
         })
     }
 
     fn set_update_state(&self, update: UpdateState) -> BoxFuture<'_, Result<(), Self::Error>> {
         Box::pin(async move {
-            let mut guard = self
-                .inner
-                .write()
-                .map_err(|_| TdlSessionError("poisoned session lock".to_string()))?;
+            let mut guard = write_state(&self.inner)?;
             match update {
                 UpdateState::All(updates_state) => {
                     guard.data.updates_state = updates_state;
@@ -195,10 +185,7 @@ impl Session for MediaLaneSession {
     }
 
     fn dc_option(&self, dc_id: i32) -> Result<Option<DcOption>, Self::Error> {
-        let guard = self
-            .parent
-            .read()
-            .map_err(|_| TdlSessionError("poisoned session lock".to_string()))?;
+        let guard = read_state(&self.parent)?;
         if dc_id == self.pinned_dc_id {
             let (ipv4, ipv6) = split_v4_v6(self.pinned_addr);
             let auth_key = if self.separate_media_key {
@@ -222,10 +209,7 @@ impl Session for MediaLaneSession {
         let incoming = dc_option.clone();
         let separate = self.separate_media_key;
         Box::pin(async move {
-            let mut guard = self
-                .parent
-                .write()
-                .map_err(|_| TdlSessionError("poisoned session lock".to_string()))?;
+            let mut guard = write_state(&self.parent)?;
             if dc_id == self.pinned_dc_id {
                 // Only update auth_key if present; NEVER overwrite pinned media_only / mock IP.
                 if let Some(key) = auth_key {
