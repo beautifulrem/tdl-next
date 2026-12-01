@@ -1,5 +1,6 @@
-//! Per-DC async mutex map. The main connection, the media lanes, and the CDN client each
-//! keep one to serialize their own per-DC key generation and authorization work.
+//! Per-DC async mutex map. The main connection and the media lanes share one, so a DC's
+//! auth-key generation and authorization run once even when both need the DC at the same
+//! time; the CDN client keeps its own for CDN DC keys.
 
 use std::collections::HashMap;
 use std::sync::Arc;

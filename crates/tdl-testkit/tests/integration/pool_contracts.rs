@@ -72,6 +72,41 @@ async fn unauthed_harness_preauth_discovers_non_static_dcs_and_downloads_cdn() {
 }
 
 #[tokio::test]
+async fn concurrent_lane_and_import_auth_generate_one_key_per_dc() {
+    let cluster = MockTelegramCluster::start().await;
+    let session = cluster.build_unauthed_client_session();
+    let backend = GrammersBackend::connect(
+        Arc::clone(&session),
+        BackendConfig {
+            endpoint_override: Some((1, cluster.dc1_primary.addr)),
+            test_dc_pubkey_pem: Some(cluster.dc_public_key_pem().to_string()),
+            ..BackendConfig::default()
+        },
+    )
+    .await
+    .expect("connect lazy");
+    backend
+        .refresh_dc_config()
+        .await
+        .expect("refresh_dc_config");
+    let exported = backend.export_auth(2).await.expect("export DC2 auth");
+    let keys_before = cluster.state_snapshot().await.auth_keys.len();
+
+    // A media lane and an imported authorization for the same new DC both need its auth
+    // key; the second caller must reuse the first key, not run a second DH exchange
+    // and overwrite a key the other is already using.
+    let (lane, import) = tokio::join!(backend.acquire_lane(2), backend.import_auth(2, exported));
+    let lease = lane.expect("acquire DC2 lane");
+    import.expect("import DC2 auth");
+
+    let keys_after = cluster.state_snapshot().await.auth_keys.len();
+    assert_eq!(keys_after - keys_before, 1, "one DH exchange for DC 2");
+
+    drop(lease);
+    backend.shutdown().await;
+}
+
+#[tokio::test]
 async fn user_profile_and_chat_photo_refresh_and_download() {
     let cluster = MockTelegramCluster::start().await;
     let user_photo_bytes = MockTelegramCluster::deterministic_bytes(16_384, 0x11);

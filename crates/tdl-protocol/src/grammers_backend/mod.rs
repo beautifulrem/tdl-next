@@ -19,6 +19,7 @@ use crate::auth::{
     request_login_code_rpc, sign_in_code_rpc,
 };
 use crate::cdn::{CdnClient, RsaPublicKeyEntry, ensure_dc_auth_key};
+use crate::dc_locks::DcLocks;
 use crate::error::ProtocolError;
 use crate::fileref::{fetch_messages, refresh_origin_media};
 use crate::lanes::{MediaLaneConfig, MediaLanePool};
@@ -89,7 +90,8 @@ pub struct GrammersBackend {
     pub(super) cdn_client: CdnClient,
     pub(super) proxy_url: RwLock<Option<String>>,
     pub(super) test_dc_key: Option<Arc<RsaPublicKeyEntry>>,
-    dc_auth_locks: crate::dc_locks::DcLocks,
+    /// Per-DC key setup locks, shared with the media lane pool.
+    dc_auth_locks: Arc<DcLocks>,
     pub(super) config_refreshed: AtomicBool,
 }
 
@@ -144,11 +146,13 @@ impl GrammersBackend {
             lang_code: config.lang_code.clone(),
             test_dc_key: test_dc_key.clone(),
         };
+        let dc_auth_locks = Arc::new(DcLocks::new());
         let lane_pool = MediaLanePool::new(
             lane_cfg,
             Arc::clone(&session),
             main_conn.handle.clone(),
             proxy_url.clone(),
+            Arc::clone(&dc_auth_locks),
         );
         let cdn_client = CdnClient::new(config.api_id, test_cdn_key, config.reconnect_timeout);
 
@@ -160,7 +164,7 @@ impl GrammersBackend {
             cdn_client,
             proxy_url: RwLock::new(proxy_url),
             test_dc_key,
-            dc_auth_locks: crate::dc_locks::DcLocks::new(),
+            dc_auth_locks,
             config_refreshed: AtomicBool::new(false),
         })
     }

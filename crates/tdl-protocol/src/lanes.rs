@@ -11,6 +11,7 @@ use tokio::sync::RwLock;
 use tokio::task::JoinHandle;
 
 use crate::cdn::{RsaPublicKeyEntry, ensure_dc_auth_key, generate_media_only_auth_key};
+use crate::dc_locks::DcLocks;
 use crate::error::ProtocolError;
 use crate::grammers_backend::{invoke_dc_with_timeout, tag_flood_dc};
 use crate::session::{MediaLaneSession, TdlSession};
@@ -76,7 +77,8 @@ pub(crate) struct MediaLanePool {
     main_handle: RwLock<SenderPoolHandle>,
     proxy_url: RwLock<Option<String>>,
     lanes: RwLock<HashMap<i32, Vec<Arc<MediaLane>>>>,
-    auth_locks: crate::dc_locks::DcLocks,
+    /// Shared with [`crate::GrammersBackend`] so both sides serialize one DC's key setup.
+    auth_locks: Arc<DcLocks>,
     auth_exported: RwLock<HashSet<i32>>,
     media_auth_exported: RwLock<HashSet<i32>>,
     media_only_disabled: RwLock<HashSet<i32>>,
@@ -89,6 +91,7 @@ impl MediaLanePool {
         session: Arc<TdlSession>,
         main_handle: SenderPoolHandle,
         proxy_url: Option<String>,
+        auth_locks: Arc<DcLocks>,
     ) -> Self {
         Self {
             config,
@@ -96,7 +99,7 @@ impl MediaLanePool {
             main_handle: RwLock::new(main_handle),
             proxy_url: RwLock::new(proxy_url),
             lanes: RwLock::new(HashMap::new()),
-            auth_locks: crate::dc_locks::DcLocks::new(),
+            auth_locks,
             auth_exported: RwLock::new(HashSet::new()),
             media_auth_exported: RwLock::new(HashSet::new()),
             media_only_disabled: RwLock::new(HashSet::new()),
@@ -598,7 +601,7 @@ mod tests {
             max_lanes_per_dc,
             ..MediaLaneConfig::default()
         };
-        MediaLanePool::new(cfg, session, main_handle, None)
+        MediaLanePool::new(cfg, session, main_handle, None, Arc::new(DcLocks::new()))
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
