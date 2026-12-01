@@ -212,7 +212,7 @@ pub async fn dispatch(cli: Cli, sig_num: Arc<AtomicI32>) -> Result<CliExit, CliE
             let fullscreen = matches!(other, Commands::Tui(_));
             #[cfg(not(feature = "tui"))]
             let fullscreen = false;
-            let indicator = (!fullscreen && !(app.debug || debug)).then(|| {
+            let indicator = (!(fullscreen || app.debug || debug)).then(|| {
                 ConnectIndicator::spawn(
                     &output,
                     crate::connecting::route_label(cli.global.proxy.as_deref()),

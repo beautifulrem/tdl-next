@@ -176,7 +176,10 @@ fn os_proxy() -> Option<DetectedProxy> {
 
 /// Reads `ProxyEnable` / `ProxyServer` from `reg query` output. `ProxyServer` is either
 /// `host:port` or per-protocol `http=a:1;https=b:2;socks=c:3`.
-#[cfg_attr(not(windows), allow(dead_code))]
+#[cfg_attr(
+    all(not(windows), not(test)),
+    expect(dead_code, reason = "only the Windows backend calls it outside tests")
+)]
 fn parse_windows_reg(out: &str) -> Option<String> {
     let value = |name: &str| {
         out.lines().find_map(|line| {
@@ -212,7 +215,10 @@ fn parse_windows_reg(out: &str) -> Option<String> {
 }
 
 /// Reads the SOCKS, HTTPS or HTTP proxy (in that order) from `scutil --proxy` output.
-#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+#[cfg_attr(
+    all(not(target_os = "macos"), not(test)),
+    expect(dead_code, reason = "only the macOS backend calls it outside tests")
+)]
 fn parse_scutil(out: &str) -> Option<String> {
     let value = |key: &str| {
         out.lines().find_map(|line| {
