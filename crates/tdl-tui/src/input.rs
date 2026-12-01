@@ -397,6 +397,16 @@ impl TuiApp {
                     .filtered_accounts()
                     .get(self.accounts_selected)
                     .map(|a| a.namespace.clone())?;
+                if self.pending_namespace_switch {
+                    self.status = Some(StatusBanner {
+                        is_error: false,
+                        message: format!(
+                            "Still switching to '{}'; try again once it has loaded",
+                            self.active_namespace
+                        ),
+                    });
+                    return None;
+                }
                 if target_ns == self.active_namespace {
                     self.status = Some(StatusBanner {
                         is_error: false,
@@ -856,5 +866,54 @@ mod tests {
         app.accounts_selected = 1;
         let cmd = app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
         assert!(matches!(cmd, Some(UiCommand::SwitchNamespace(target)) if target == other));
+    }
+
+    #[test]
+    fn enter_waits_for_a_pending_switch_before_starting_another() {
+        use crate::state::AccountEntry;
+
+        let mut app = TuiApp::new(
+            TuiConfig::default(),
+            TuiTheme::from_mode(TuiColorMode::Mono),
+        );
+        app.set_view(TuiView::Accounts);
+        for name in ["b", "c"] {
+            app.accounts.push(AccountEntry {
+                namespace: Namespace::new(name).expect("namespace"),
+                authenticated: false,
+                app_kind: "builtin".to_string(),
+                home_dc: 0,
+                user_id: None,
+                username: None,
+            });
+        }
+        let enter = || KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE);
+        app.accounts_selected = 1;
+        assert!(matches!(
+            app.handle_key(enter()),
+            Some(UiCommand::SwitchNamespace(_))
+        ));
+
+        app.accounts_selected = 2;
+        assert!(
+            app.handle_key(enter()).is_none(),
+            "a second switch must wait for the first"
+        );
+        assert_eq!(app.active_namespace.as_str(), "b");
+        assert!(
+            app.status
+                .as_ref()
+                .is_some_and(|s| s.message.contains("'b'"))
+        );
+
+        // Once b's own data arrives the switch is confirmed and Enter works again.
+        app.apply_worker_update(WorkerUpdate::HistoryLoaded {
+            namespace: app.active_namespace.clone(),
+            history: Vec::new(),
+        });
+        assert!(matches!(
+            app.handle_key(enter()),
+            Some(UiCommand::SwitchNamespace(target)) if target.as_str() == "c"
+        ));
     }
 }

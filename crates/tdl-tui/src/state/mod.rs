@@ -92,8 +92,9 @@ pub struct TuiApp {
     /// A transfer finished since the queue was last idle.
     fx_completed: bool,
 
-    // Suppresses un-namespaced telemetry from the previous engine until the switched namespace confirms.
-    pending_namespace_switch: bool,
+    /// Suppresses un-namespaced telemetry from the previous engine until the switched
+    /// namespace confirms, and holds further switches until then.
+    pub(crate) pending_namespace_switch: bool,
 }
 
 impl TuiApp {
@@ -363,6 +364,9 @@ impl TuiApp {
             EngineEvent::TaskStateChanged {
                 task_id, to, at_ms, ..
             } => {
+                if self.pending_namespace_switch {
+                    return;
+                }
                 self.fx_completed |= to == TransferState::Completed;
                 if let Some(snap) = self.live_snapshots.get_mut(&task_id) {
                     snap.state = to;
@@ -427,6 +431,8 @@ impl TuiApp {
                 self.pool_telemetry = pool;
                 needs_clamp = self.active_view == TuiView::Network;
             }
+            EngineEvent::LogNotice { .. } | EngineEvent::Error { .. }
+                if self.pending_namespace_switch => {}
             EngineEvent::LogNotice { message, .. } => self.set_status(false, &message),
             EngineEvent::Error { message, .. } => self.set_status(true, &message),
         }
@@ -611,9 +617,14 @@ impl TuiApp {
                 self.apply_accounts_loaded(accounts, namespaces, error);
             }
             WorkerUpdate::NamespaceSwitchFailed {
+                requested,
                 active_namespace,
                 message,
             } => {
+                // A failure for a switch the UI already moved past must not drag it back.
+                if requested != self.active_namespace {
+                    return;
+                }
                 self.active_namespace = active_namespace;
                 self.pending_namespace_switch = false;
                 self.dialogs_loading = false;
@@ -1202,6 +1213,80 @@ mod tests {
         assert_eq!(engine_snap.chunks_done, 7);
         assert_eq!(engine_snap.bytes_per_sec, 123_456);
         assert_eq!(engine_snap.eta_seconds, Some(9));
+    }
+
+    #[test]
+    fn a_failed_earlier_switch_does_not_revert_a_later_one() {
+        let mut app = TuiApp::new(
+            TuiConfig::default(),
+            TuiTheme::from_mode(TuiColorMode::Mono),
+        );
+        let first = app.active_namespace.clone();
+        let b = Namespace::new("b").expect("namespace");
+        let c = Namespace::new("c").expect("namespace");
+        app.switch_namespace(b.clone());
+        app.switch_namespace(c.clone());
+
+        // The worker stays on the first account after building `b` fails, then moves to `c`.
+        app.apply_worker_update(WorkerUpdate::NamespaceSwitchFailed {
+            requested: b.clone(),
+            active_namespace: first.clone(),
+            message: "Failed to switch engine to 'b': unreachable".to_string(),
+        });
+        assert_eq!(
+            app.active_namespace, c,
+            "a stale failure must not undo the switch to c"
+        );
+        app.apply_worker_update(WorkerUpdate::HistoryLoaded {
+            namespace: c.clone(),
+            history: Vec::new(),
+        });
+        assert!(
+            !app.pending_namespace_switch,
+            "c's own data confirms the switch"
+        );
+
+        // A failure for the account the UI is waiting on still falls back.
+        app.switch_namespace(b.clone());
+        app.apply_worker_update(WorkerUpdate::NamespaceSwitchFailed {
+            requested: b,
+            active_namespace: c.clone(),
+            message: "Failed to switch engine to 'b': unreachable".to_string(),
+        });
+        assert_eq!(app.active_namespace, c);
+        assert!(app.status.as_ref().is_some_and(|s| s.is_error));
+    }
+
+    #[test]
+    fn the_engine_being_replaced_cannot_reach_the_new_account() {
+        let mut app = TuiApp::new(
+            TuiConfig::default(),
+            TuiTheme::from_mode(TuiColorMode::Mono),
+        );
+        app.switch_namespace(Namespace::new("b").expect("namespace"));
+        let banner = app.status.clone();
+        app.apply_engine_event(EngineEvent::LogNotice {
+            level: tdl_engine::NoticeLevel::Info,
+            task_id: None,
+            message: "notice from the previous account".to_string(),
+        });
+        app.apply_engine_event(EngineEvent::Error {
+            task_id: None,
+            message: "error from the previous account".to_string(),
+            retryable: false,
+        });
+        app.apply_engine_event(EngineEvent::TaskStateChanged {
+            task_id: TransferId::new(),
+            from: Some(TransferState::Running),
+            to: TransferState::Completed,
+            reason: None,
+            at_ms: 1,
+        });
+        assert_eq!(app.status, banner);
+        assert!(
+            !app.fx_completed,
+            "another account's finished task must not set off fireworks"
+        );
     }
 
     const fn user_peer_or_chan(is_chan: bool) -> PeerRefData {

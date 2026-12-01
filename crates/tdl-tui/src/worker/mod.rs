@@ -562,6 +562,7 @@ impl Worker {
                     .send(WorkerUpdate::NamespaceSwitchFailed {
                         active_namespace: self.ns.clone(),
                         message: format!("Failed to switch engine to '{ns}': {err}"),
+                        requested: ns,
                     })
                     .await;
                 self.spawn_namespace_refresh();

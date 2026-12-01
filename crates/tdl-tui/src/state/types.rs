@@ -310,7 +310,9 @@ pub enum WorkerUpdate {
         namespaces: Vec<NamespaceRecord>,
         error: Option<String>,
     },
+    /// Building the engine for `requested` failed; the worker stays on `active_namespace`.
     NamespaceSwitchFailed {
+        requested: Namespace,
         active_namespace: Namespace,
         message: String,
     },
