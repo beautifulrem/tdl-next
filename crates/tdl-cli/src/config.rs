@@ -13,17 +13,35 @@ use tdl_storage::{
 };
 
 use crate::cli::GlobalArgs;
+use crate::commands::cancel_error;
 use crate::exit_code::CliError;
 
-/// Controls whether `bootstrap_engine_with_reconcile` allows unauthenticated namespaces.
+/// What a command needs from engine startup in [`bootstrap`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum BootstrapMode {
-    /// Opens SQLite + SecretStore + lazy GrammersBackend without requiring an existing session.
-    /// Does not trigger network RPCs on its own.
-    AllowUnauthenticated,
-    /// Requires an authenticated session for the active namespace; fails fast with `AuthError`
-    /// if no session exists.
-    RequireAuth,
+pub enum BootstrapPreset {
+    /// Transfers and chat queries: fails fast with `AuthError` when the namespace has no
+    /// stored session, syncs the clock over NTP, and reconciles interrupted transfers.
+    Transfer,
+    /// Login, logout and backups: works without a session (the backend connects lazily and
+    /// sends no RPC on its own), skips NTP, and reconciles interrupted transfers.
+    Session,
+    /// Read-only views (`account ls`, `doctor`, `tui`): works without a session, skips NTP,
+    /// and leaves interrupted transfers alone.
+    Inspect,
+}
+
+impl BootstrapPreset {
+    fn require_auth(self) -> bool {
+        self == Self::Transfer
+    }
+
+    fn sync_ntp(self) -> bool {
+        self == Self::Transfer
+    }
+
+    fn reconcile(self) -> bool {
+        self != Self::Inspect
+    }
 }
 
 /// Builds a validated [`AppConfig`] with precedence: `CLI > TDLN_* env > defaults`, then
@@ -252,32 +270,25 @@ impl BootstrappedEngine {
     }
 }
 
-async fn await_bootstrap_cancellable<F>(
-    boot_fut: F,
+/// Opens the engine for a command as `preset` describes. `cancel` aborts the startup only;
+/// once the engine is open, commands pass `cancel` to each operation themselves.
+pub async fn bootstrap(
+    app: AppConfig,
+    preset: BootstrapPreset,
     cancel: &CancelToken,
     sig_num: &AtomicI32,
-) -> Result<BootstrappedEngine, CliError>
-where
-    F: std::future::Future<Output = Result<BootstrappedEngine, CliError>>,
-{
-    tokio::select! {
-        biased;
-        () = cancel.cancelled() => Err(match crate::commands::interrupted_signal(sig_num) {
-            Some(sig) => CliError::Signal(sig),
-            None => CliError::Engine(EngineError::Canceled),
-        }),
-        res = boot_fut => res,
-    }
+) -> Result<BootstrappedEngine, CliError> {
+    until_cancelled(open_engine(app, preset), cancel, sig_num).await
 }
 
 /// Opens a lightweight ephemeral [`BootstrappedEngine`] without touching `app.data_dir`,
 /// OS keychain, stored sessions, or `tdln.transfer.lock` (ideal for `update`).
-pub async fn bootstrap_ephemeral_engine_cancellable(
+pub async fn bootstrap_ephemeral(
     app: AppConfig,
     cancel: &CancelToken,
     sig_num: &AtomicI32,
 ) -> Result<BootstrappedEngine, CliError> {
-    await_bootstrap_cancellable(
+    until_cancelled(
         async {
             let (ephemeral, secrets) = tokio::task::spawn_blocking(|| {
                 let ephemeral = EphemeralStateDir::create()?;
@@ -321,45 +332,26 @@ pub async fn bootstrap_ephemeral_engine_cancellable(
     .await
 }
 
-/// Opens `StorageHandle`, `SecretStore`, performs startup reconciliation,
-/// rehydrates any stored session for `app.namespace`, and opens `EngineHandle`,
-/// aborting cooperatively if `cancel` triggers during SQLite/SNTP/backend startup.
-pub async fn bootstrap_engine_cancellable(
-    app: AppConfig,
-    mode: BootstrapMode,
-    skip_ntp_sync: bool,
+async fn until_cancelled<F>(
+    boot_fut: F,
     cancel: &CancelToken,
     sig_num: &AtomicI32,
-) -> Result<BootstrappedEngine, CliError> {
-    bootstrap_engine_with_reconcile_cancellable(app, mode, skip_ntp_sync, true, cancel, sig_num)
-        .await
+) -> Result<BootstrappedEngine, CliError>
+where
+    F: std::future::Future<Output = Result<BootstrappedEngine, CliError>>,
+{
+    tokio::select! {
+        biased;
+        () = cancel.cancelled() => Err(cancel_error(sig_num)),
+        res = boot_fut => res,
+    }
 }
 
-/// Cancellable variant of [`bootstrap_engine_with_reconcile`]: `cancel` aborts the startup
-/// only. Once the engine is open, commands pass `cancel` to each operation themselves.
-pub async fn bootstrap_engine_with_reconcile_cancellable(
+/// Opens `StorageHandle` and `SecretStore`, rehydrates any stored session for
+/// `app.namespace`, opens `EngineHandle`, and runs the startup work `preset` asks for.
+async fn open_engine(
     app: AppConfig,
-    mode: BootstrapMode,
-    skip_ntp_sync: bool,
-    run_reconcile: bool,
-    cancel: &CancelToken,
-    sig_num: &AtomicI32,
-) -> Result<BootstrappedEngine, CliError> {
-    await_bootstrap_cancellable(
-        bootstrap_engine_with_reconcile(app, mode, skip_ntp_sync, run_reconcile),
-        cancel,
-        sig_num,
-    )
-    .await
-}
-
-/// Opens `StorageHandle`, `SecretStore`, performs optional startup reconciliation,
-/// rehydrates any stored session for `app.namespace`, and opens `EngineHandle`.
-pub async fn bootstrap_engine_with_reconcile(
-    app: AppConfig,
-    mode: BootstrapMode,
-    skip_ntp_sync: bool,
-    run_reconcile: bool,
+    preset: BootstrapPreset,
 ) -> Result<BootstrappedEngine, CliError> {
     let mut app_for_engine = app;
     let storage =
@@ -388,7 +380,7 @@ pub async fn bootstrap_engine_with_reconcile(
     let (session, loaded_creds) = match loaded {
         Some((snapshot, creds)) => (Arc::new(TdlSession::from_snapshot(snapshot)), Some(creds)),
         None => {
-            if mode == BootstrapMode::RequireAuth {
+            if preset.require_auth() {
                 let _ = storage.shutdown().await;
                 return Err(CliError::Engine(EngineError::AuthError(format!(
                     "not logged in for namespace '{}'; run `tdln login` first",
@@ -412,7 +404,7 @@ pub async fn bootstrap_engine_with_reconcile(
     }
 
     let mut cfg = EngineConfig::from_app_config(app_for_engine.clone())?;
-    if skip_ntp_sync {
+    if !preset.sync_ntp() {
         cfg.app.ntp_server = None;
     }
     let backend_cfg = cfg.to_backend_config();
@@ -425,10 +417,10 @@ pub async fn bootstrap_engine_with_reconcile(
         Arc::clone(&backend) as Arc<dyn MediaPool>,
     )
     .await?;
-    if run_reconcile {
+    if preset.reconcile() {
         let _ = engine.reconcile_on_startup().await;
     }
-    if mode == BootstrapMode::RequireAuth {
+    if preset.require_auth() {
         let _ = engine.backfill_profile().await;
     }
 

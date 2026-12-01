@@ -7,7 +7,7 @@ use std::sync::atomic::AtomicI32;
 use serde::Serialize;
 use tdl_core::{AppConfig, format_binary_bytes};
 #[cfg(feature = "serve")]
-use tdl_engine::{CancelToken, EngineError};
+use tdl_engine::CancelToken;
 use tdl_engine::{DownloadOptions, DownloadSummary};
 #[cfg(feature = "serve")]
 use tdl_serve::{ServeConfig, start_serve_session};
@@ -16,12 +16,10 @@ use crate::cli::DownloadArgs;
 use crate::commands::run_with_inline_progress;
 #[cfg(feature = "serve")]
 use crate::commands::{
-    interrupted_signal, run_cancellable, shutdown_after_run, spawn_cancel_watcher,
+    cancel_error, interrupted_signal, run_cancellable, shutdown_after_run, spawn_cancel_watcher,
 };
 #[cfg(feature = "serve")]
-use crate::config::{
-    BootstrapMode, BootstrappedEngine, SIGNAL_SHUTDOWN_TIMEOUT, bootstrap_engine_cancellable,
-};
+use crate::config::{BootstrapPreset, BootstrappedEngine, SIGNAL_SHUTDOWN_TIMEOUT, bootstrap};
 use crate::exit_code::{CliError, CliExit};
 use crate::output::OutputConfig;
 #[cfg(feature = "serve")]
@@ -250,9 +248,7 @@ async fn run_serve(
 ) -> Result<CliExit, CliError> {
     let cancel = CancelToken::new();
     let local_sig = spawn_cancel_watcher(cancel.clone(), sig_num);
-    let boot =
-        bootstrap_engine_cancellable(app, BootstrapMode::RequireAuth, false, &cancel, &local_sig)
-            .await?;
+    let boot = bootstrap(app, BootstrapPreset::Transfer, &cancel, &local_sig).await?;
     let res = serve_until_cancelled(&boot, &args, &sources, output, &cancel, &local_sig).await;
     shutdown_after_run(boot, &local_sig, res).await
 }
@@ -286,10 +282,7 @@ async fn serve_until_cancelled(
 
     let res = async {
         if cancel.is_cancelled() {
-            return Err(match interrupted_signal(local_sig) {
-                Some(sig) => CliError::Signal(sig),
-                None => CliError::Engine(EngineError::Canceled),
-            });
+            return Err(cancel_error(local_sig));
         }
         let base_url = handle.base_url();
         let token = handle.token().as_str().to_string();

@@ -14,12 +14,8 @@ use zeroize::Zeroizing;
 use crate::cli::{
     AccountArgs, AccountCommands, LoginArgs, LoginTypeArg, LogoutArgs, TableOutputFormat,
 };
-use crate::commands::{
-    interrupted_signal, run_cancellable, shutdown_after_run, spawn_cancel_watcher,
-};
-use crate::config::{
-    BootstrapMode, bootstrap_engine_cancellable, bootstrap_engine_with_reconcile_cancellable,
-};
+use crate::commands::{cancel_error, run_cancellable, shutdown_after_run, spawn_cancel_watcher};
+use crate::config::{BootstrapPreset, bootstrap};
 use crate::exit_code::{CliError, CliExit};
 use crate::output::{
     OutputConfig, write_stderr_line, write_stdout_json_pretty, write_stdout_jsonl_item,
@@ -56,14 +52,7 @@ pub async fn run_login(
 
     let cancel = CancelToken::new();
     let local_sig = spawn_cancel_watcher(cancel.clone(), sig_num);
-    let boot = bootstrap_engine_cancellable(
-        app.clone(),
-        BootstrapMode::AllowUnauthenticated,
-        true,
-        &cancel,
-        &local_sig,
-    )
-    .await?;
+    let boot = bootstrap(app.clone(), BootstrapPreset::Session, &cancel, &local_sig).await?;
 
     let res: Result<CliExit, CliError> = match boot.engine.ensure_namespace_not_signed_in().await {
         Err(err) => Err(err.into()),
@@ -267,10 +256,7 @@ async fn run_login_qr(
     let info = loop {
         if cancel.is_cancelled() {
             qr.clear();
-            if let Some(sig) = interrupted_signal(local_sig) {
-                return Err(CliError::Signal(sig));
-            }
-            return Err(CliError::Engine(EngineError::Canceled));
+            return Err(cancel_error(local_sig));
         }
 
         let step_res = if !started {
@@ -294,10 +280,7 @@ async fn run_login_qr(
                     biased;
                     () = cancel.cancelled() => {
                         qr.clear();
-                        if let Some(sig) = interrupted_signal(local_sig) {
-                            return Err(CliError::Signal(sig));
-                        }
-                        return Err(CliError::Engine(EngineError::Canceled));
+                        return Err(cancel_error(local_sig));
                     }
                     () = tokio::time::sleep(Duration::from_millis(500)) => {}
                 }
@@ -338,15 +321,7 @@ pub async fn run_account(
         AccountCommands::Ls(ls_args) => {
             let cancel = CancelToken::new();
             let local_sig = spawn_cancel_watcher(cancel.clone(), sig_num);
-            let boot = bootstrap_engine_with_reconcile_cancellable(
-                app,
-                BootstrapMode::AllowUnauthenticated,
-                true,
-                false,
-                &cancel,
-                &local_sig,
-            )
-            .await?;
+            let boot = bootstrap(app, BootstrapPreset::Inspect, &cancel, &local_sig).await?;
             let res = run_cancellable(&cancel, &local_sig, boot.engine.list_accounts()).await;
             let accounts = shutdown_after_run(boot, &local_sig, res).await?;
 
@@ -393,14 +368,7 @@ pub async fn run_logout(
 
     let cancel = CancelToken::new();
     let local_sig = spawn_cancel_watcher(cancel.clone(), sig_num);
-    let boot = bootstrap_engine_cancellable(
-        app,
-        BootstrapMode::AllowUnauthenticated,
-        true,
-        &cancel,
-        &local_sig,
-    )
-    .await?;
+    let boot = bootstrap(app, BootstrapPreset::Session, &cancel, &local_sig).await?;
     let res = run_cancellable(&cancel, &local_sig, boot.engine.logout(None)).await;
     let summary = shutdown_after_run(boot, &local_sig, res).await?;
 

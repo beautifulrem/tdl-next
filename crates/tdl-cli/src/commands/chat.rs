@@ -10,7 +10,7 @@ use tdl_engine::{
 
 use crate::cli::{ChatArgs, ChatCommands, ChatExportArgs, ChatExportTypeArg, TableOutputFormat};
 use crate::commands::{run_cancellable, shutdown_after_run, spawn_cancel_watcher};
-use crate::config::{BootstrapMode, bootstrap_engine_cancellable};
+use crate::config::{BootstrapPreset, bootstrap};
 use crate::exit_code::{CliError, CliExit};
 use crate::output::{
     OutputConfig, write_stdout_json_pretty, write_stdout_jsonl_item, write_stdout_line,
@@ -47,14 +47,7 @@ pub async fn run(
         ChatCommands::Ls(ls_args) => {
             let cancel = CancelToken::new();
             let local_sig = spawn_cancel_watcher(cancel.clone(), sig_num);
-            let boot = bootstrap_engine_cancellable(
-                app,
-                BootstrapMode::RequireAuth,
-                false,
-                &cancel,
-                &local_sig,
-            )
-            .await?;
+            let boot = bootstrap(app, BootstrapPreset::Transfer, &cancel, &local_sig).await?;
             let res = run_cancellable(&cancel, &local_sig, boot.engine.list_chats(&cancel)).await;
             let chats = shutdown_after_run(boot, &local_sig, res).await?;
 
@@ -96,14 +89,7 @@ pub async fn run(
 
             let cancel = CancelToken::new();
             let local_sig = spawn_cancel_watcher(cancel.clone(), sig_num);
-            let boot = bootstrap_engine_cancellable(
-                app,
-                BootstrapMode::RequireAuth,
-                false,
-                &cancel,
-                &local_sig,
-            )
-            .await?;
+            let boot = bootstrap(app, BootstrapPreset::Transfer, &cancel, &local_sig).await?;
             let opts = ChatExportOptions {
                 chat: exp_args.chat,
                 export_type,
@@ -155,14 +141,7 @@ pub async fn run(
 
             let cancel = CancelToken::new();
             let local_sig = spawn_cancel_watcher(cancel.clone(), sig_num);
-            let boot = bootstrap_engine_cancellable(
-                app,
-                BootstrapMode::RequireAuth,
-                false,
-                &cancel,
-                &local_sig,
-            )
-            .await?;
+            let boot = bootstrap(app, BootstrapPreset::Transfer, &cancel, &local_sig).await?;
             let res = run_cancellable(
                 &cancel,
                 &local_sig,

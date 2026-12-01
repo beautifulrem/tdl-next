@@ -13,7 +13,7 @@ use crate::cli::{BackupArgs, RecoverArgs};
 use crate::commands::{
     interrupted_signal, run_cancellable, shutdown_after_run, spawn_cancel_watcher,
 };
-use crate::config::{BootstrapMode, bootstrap_engine_cancellable};
+use crate::config::{BootstrapPreset, bootstrap};
 use crate::exit_code::{CliError, CliExit};
 use crate::output::{
     OutputConfig, write_stdout_json_pretty, write_stdout_jsonl_item, write_stdout_line,
@@ -47,14 +47,7 @@ pub async fn run_backup(
         return Err(CliError::Signal(sig));
     }
 
-    let boot = bootstrap_engine_cancellable(
-        app,
-        BootstrapMode::AllowUnauthenticated,
-        true,
-        &cancel,
-        &local_sig,
-    )
-    .await?;
+    let boot = bootstrap(app, BootstrapPreset::Session, &cancel, &local_sig).await?;
 
     let res: Result<CliExit, CliError> = async {
         let summary = run_cancellable(
@@ -137,14 +130,7 @@ pub async fn run_recover(
         return Err(CliError::Signal(sig));
     }
 
-    let boot = bootstrap_engine_cancellable(
-        app,
-        BootstrapMode::AllowUnauthenticated,
-        true,
-        &cancel,
-        &local_sig,
-    )
-    .await?;
+    let boot = bootstrap(app, BootstrapPreset::Session, &cancel, &local_sig).await?;
 
     let res: Result<CliExit, CliError> = async {
         let report = run_cancellable(

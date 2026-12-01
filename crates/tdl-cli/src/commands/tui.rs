@@ -7,9 +7,7 @@ use tdl_tui::{TuiColorMode, TuiConfig, TuiExit, TuiView, ensure_tty, run_tui_wit
 
 use crate::cli::{TuiArgs, TuiColorArg, TuiViewArg};
 use crate::commands::{interrupted_signal, spawn_cancel_watcher};
-use crate::config::{
-    BootstrapMode, SIGNAL_SHUTDOWN_TIMEOUT, bootstrap_engine_with_reconcile_cancellable,
-};
+use crate::config::{BootstrapPreset, SIGNAL_SHUTDOWN_TIMEOUT, bootstrap};
 use crate::exit_code::{CliError, CliExit, tui_exit_to_cli};
 use crate::output::OutputConfig;
 
@@ -41,11 +39,9 @@ pub async fn run(
     let configured_ntp = app.ntp_server.clone();
     let boot_cancel = CancelToken::new();
     let local_sig = spawn_cancel_watcher(boot_cancel.clone(), sig_num);
-    let boot = bootstrap_engine_with_reconcile_cancellable(
+    let boot = bootstrap(
         app.clone(),
-        BootstrapMode::AllowUnauthenticated,
-        true,
-        false,
+        BootstrapPreset::Inspect,
         &boot_cancel,
         &local_sig,
     )

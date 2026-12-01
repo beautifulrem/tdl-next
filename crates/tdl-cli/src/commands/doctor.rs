@@ -11,7 +11,7 @@ use tokio::net::TcpStream;
 
 use crate::cli::DoctorArgs;
 use crate::commands::{run_cancellable, shutdown_after_run, spawn_cancel_watcher};
-use crate::config::{BootstrapMode, bootstrap_engine_with_reconcile_cancellable};
+use crate::config::{BootstrapPreset, bootstrap};
 use crate::exit_code::{CliError, CliExit};
 use crate::output::{
     OutputConfig, write_stdout_json_pretty, write_stdout_jsonl_item, write_stdout_line,
@@ -59,16 +59,7 @@ pub async fn run(
 ) -> Result<CliExit, CliError> {
     let cancel = CancelToken::new();
     let local_sig = spawn_cancel_watcher(cancel.clone(), sig_num);
-    let skip_ntp_sync = true;
-    let boot = bootstrap_engine_with_reconcile_cancellable(
-        app.clone(),
-        BootstrapMode::AllowUnauthenticated,
-        skip_ntp_sync,
-        false,
-        &cancel,
-        &local_sig,
-    )
-    .await?;
+    let boot = bootstrap(app.clone(), BootstrapPreset::Inspect, &cancel, &local_sig).await?;
 
     let diag_res: Result<(tdl_engine::DoctorReport, NetworkProbeSummary), CliError> = async {
         let mut report = run_cancellable(

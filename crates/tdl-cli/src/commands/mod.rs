@@ -21,8 +21,8 @@ use tdl_engine::{CancelToken, EngineError, EngineHandle};
 
 use crate::cli::{Cli, Commands};
 use crate::config::{
-    BootstrapMode, BootstrappedEngine, SIGNAL_SHUTDOWN_TIMEOUT, bootstrap_engine_cancellable,
-    build_app_config, storage_path_warning,
+    BootstrapPreset, BootstrappedEngine, SIGNAL_SHUTDOWN_TIMEOUT, bootstrap, build_app_config,
+    storage_path_warning,
 };
 use crate::connecting::ConnectIndicator;
 use crate::exit_code::{CliError, CliExit};
@@ -85,6 +85,14 @@ pub fn interrupted_signal(sig_num: &AtomicI32) -> Option<i32> {
     (v != 0).then_some(v)
 }
 
+/// The error for work stopped by its cancel token: the signal that fired it, if any.
+pub fn cancel_error(sig_num: &AtomicI32) -> CliError {
+    match interrupted_signal(sig_num) {
+        Some(sig) => CliError::Signal(sig),
+        None => CliError::Engine(EngineError::Canceled),
+    }
+}
+
 /// Races an engine future against cooperative OS signal cancellation (`SIGINT`/`SIGTERM`),
 /// dropping stalled network awaits immediately instead of hanging until TCP/HTTP timeouts.
 pub async fn run_cancellable<F, T>(
@@ -97,24 +105,11 @@ where
 {
     tokio::select! {
         biased;
-        () = cancel.cancelled() => {
-            if let Some(sig) = interrupted_signal(sig_num) {
-                Err(CliError::Signal(sig))
-            } else {
-                Err(CliError::Engine(EngineError::Canceled))
-            }
-        }
-        res = fut => match res {
-            Ok(val) => Ok(val),
-            Err(EngineError::Canceled) => {
-                if let Some(sig) = interrupted_signal(sig_num) {
-                    Err(CliError::Signal(sig))
-                } else {
-                    Err(CliError::Engine(EngineError::Canceled))
-                }
-            }
-            Err(err) => Err(CliError::Engine(err)),
-        }
+        () = cancel.cancelled() => Err(cancel_error(sig_num)),
+        res = fut => res.map_err(|err| match err {
+            EngineError::Canceled => cancel_error(sig_num),
+            err => CliError::Engine(err),
+        }),
     }
 }
 
@@ -152,9 +147,7 @@ where
 {
     let cancel = CancelToken::new();
     let local_sig = spawn_cancel_watcher(cancel.clone(), sig_num);
-    let boot =
-        bootstrap_engine_cancellable(app, BootstrapMode::RequireAuth, false, &cancel, &local_sig)
-            .await?;
+    let boot = bootstrap(app, BootstrapPreset::Transfer, &cancel, &local_sig).await?;
 
     let progress = InlineProgressTask::spawn(
         boot.engine.clone(),

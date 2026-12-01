@@ -9,7 +9,7 @@ use tdl_core::text::display_width;
 use tdl_engine::{CancelToken, EngineError, TdataAccountSelector, TdataAccountSummary};
 use zeroize::Zeroizing;
 
-use crate::commands::interrupted_signal;
+use crate::commands::cancel_error;
 use crate::exit_code::CliError;
 use crate::term::{CursorHideGuard, RawModeGuard};
 
@@ -19,17 +19,9 @@ fn backspace_erase_cols(ch: char) -> usize {
     display_width(ch.encode_utf8(&mut tmp)).max(1)
 }
 
-fn cancelled_cli_error(sig_num: &AtomicI32) -> CliError {
-    if let Some(sig) = interrupted_signal(sig_num) {
-        CliError::Signal(sig)
-    } else {
-        CliError::Engine(EngineError::Canceled)
-    }
-}
-
 fn map_cancel_err(err: CliError, sig_num: &AtomicI32) -> CliError {
     match err {
-        CliError::Engine(EngineError::Canceled) => cancelled_cli_error(sig_num),
+        CliError::Engine(EngineError::Canceled) => cancel_error(sig_num),
         other => other,
     }
 }
@@ -51,7 +43,7 @@ async fn prompt_input_cancellable(
     sig_num: &AtomicI32,
 ) -> Result<PromptLine, CliError> {
     if cancel.is_cancelled() {
-        return Err(cancelled_cli_error(sig_num));
+        return Err(cancel_error(sig_num));
     }
 
     let prompt_owned = prompt.to_string();
@@ -181,7 +173,7 @@ async fn prompt_input_cancellable(
 
         tokio::select! {
             biased;
-            () = cancel.cancelled() => Err(cancelled_cli_error(sig_num)),
+            () = cancel.cancelled() => Err(cancel_error(sig_num)),
             recv = rx => match recv {
                 Ok(res) => res.map_err(|e| map_cancel_err(e, sig_num)),
                 Err(_) => Err(CliError::General(
@@ -249,7 +241,7 @@ pub async fn select_tdata_account_cancellable(
         ));
     }
     if cancel.is_cancelled() {
-        return Err(cancelled_cli_error(sig_num));
+        return Err(cancel_error(sig_num));
     }
 
     let accounts_owned = accounts.to_vec();
