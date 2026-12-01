@@ -1,17 +1,14 @@
 use std::fs;
 
 use proptest::prelude::*;
-use tdl_core::{
-    AppConfig, AppProfile, ChunkBitmap, Namespace, ProxyConfig, TransferKind, TransferState,
-    TransferTask,
-};
+use tdl_core::{ChunkBitmap, Namespace, TransferKind, TransferState, TransferTask};
 use tdl_storage::{
     LATEST_SCHEMA_VERSION, StorageError, StorageHandle, StorageOptions, compute_part_header_crc32,
 };
 use tempfile::tempdir;
 
 #[tokio::test]
-async fn sqlite_wal_migrations_overlay_concurrency_and_redacted_audit() {
+async fn sqlite_wal_migrations_overlay_concurrency_and_history() {
     let tmp = tempdir().expect("tempdir");
     let data_dir = tmp.path().join("store");
 
@@ -92,29 +89,6 @@ async fn sqlite_wal_migrations_overlay_concurrency_and_redacted_audit() {
         .expect("exists");
     assert_eq!(bm_with_crc.completed_bytes(), 8192);
     assert_eq!(stored_crc, Some(crc));
-
-    // Config audit must NEVER persist api_hash or proxy password.
-    let cfg = AppConfig {
-        proxy: ProxyConfig::from_url("https://alice:super_secret_pw@proxy.example:8443")
-            .expect("proxy"),
-        app_profile: AppProfile::custom(9999, "super_secret_api_hash_12345").expect("profile"),
-        ..AppConfig::default()
-    };
-    handle
-        .save_config_audit(&ns, &cfg, 1_300)
-        .await
-        .expect("audit");
-    let audits = handle
-        .list_config_audits(&ns, 10)
-        .await
-        .expect("list audits");
-    assert_eq!(audits.len(), 1);
-    assert!(!audits[0].summary_json.contains("super_secret_pw"));
-    assert!(
-        !audits[0]
-            .summary_json
-            .contains("super_secret_api_hash_12345")
-    );
 
     // State transition & history recording.
     handle
@@ -263,19 +237,22 @@ async fn sqlite_v1_to_v2_migration_drops_legacy_tables_and_preserves_data() {
     );
     assert_eq!(handle.integrity_check().await.expect("integrity"), "ok");
 
-    let orphan_audits = handle
-        .list_config_audits(&Namespace::new("orphan_ns").expect("ns"), 10)
-        .await
-        .expect("list orphan audits");
-    assert!(
-        orphan_audits.is_empty(),
+    let audit_rows = |namespace: &str| -> i64 {
+        rusqlite::Connection::open(&db_path)
+            .expect("open audit reader")
+            .query_row(
+                "SELECT COUNT(*) FROM config_audit WHERE namespace = ?1;",
+                [namespace],
+                |r| r.get(0),
+            )
+            .expect("count config_audit rows")
+    };
+    assert_eq!(
+        audit_rows("orphan_ns"),
+        0,
         "v3 migration must purge orphaned config_audit rows"
     );
-    let default_audits = handle
-        .list_config_audits(&Namespace::default(), 10)
-        .await
-        .expect("list default audits");
-    assert_eq!(default_audits.len(), 1);
+    assert_eq!(audit_rows("default"), 1);
 
     let ns_rec = handle
         .get_namespace(&Namespace::default())
@@ -289,12 +266,9 @@ async fn sqlite_v1_to_v2_migration_drops_legacy_tables_and_preserves_data() {
         .delete_namespace(&Namespace::default())
         .await
         .expect("delete_namespace");
-    assert!(
-        handle
-            .list_config_audits(&Namespace::default(), 10)
-            .await
-            .expect("audits after delete")
-            .is_empty(),
+    assert_eq!(
+        audit_rows("default"),
+        0,
         "delete_namespace must purge config_audit rows"
     );
 
@@ -359,27 +333,42 @@ async fn get_tasks_by_ids_batches_and_merges_overlay() {
 
 #[cfg(unix)]
 #[tokio::test]
-async fn immediate_metadata_writes_enforce_sidecar_permissions_after_checkpoint() {
+async fn immediate_metadata_writes_enforce_sidecar_permissions() {
     use std::os::unix::fs::PermissionsExt;
     use std::path::PathBuf;
-    use tdl_protocol::{PeerIdKind, SnapshotUpdatesState};
-    use tdl_storage::{CachedPeerRecord, DcEndpointRecord, TransferHistoryEntry};
+    use tdl_protocol::PeerIdKind;
+    use tdl_storage::{CachedPeerRecord, DcEndpointRecord};
 
     let tmp = tempdir().expect("tempdir");
-    let storage = StorageHandle::open_in_dir(tmp.path()).await.expect("open");
     let ns = Namespace::default();
-    let mut wal_os = storage.db_path().as_os_str().to_os_string();
-    wal_os.push("-wal");
-    let wal_path = PathBuf::from(wal_os);
-    let mut shm_os = storage.db_path().as_os_str().to_os_string();
-    shm_os.push("-shm");
-    let shm_path = PathBuf::from(shm_os);
-
     let task = TransferTask::new(ns.clone(), TransferKind::Download, 4096, 100);
-    storage.upsert_task(&task).await.expect("upsert task");
+    {
+        let storage = StorageHandle::open_in_dir(tmp.path()).await.expect("open");
+        storage.upsert_task(&task).await.expect("upsert task");
+        storage.shutdown().await.expect("shutdown");
+    }
 
-    let relax_and_verify = |stage: &str| {
-        for p in [&wal_path, &shm_path] {
+    // Each write runs on a freshly opened writer (whose sidecar check has not run yet) after the
+    // sidecars were loosened, so the write path itself must restore `0o600`.
+    async fn check_write<F, Fut>(dir: &std::path::Path, stage: &str, write: F)
+    where
+        F: FnOnce(StorageHandle) -> Fut,
+        Fut: std::future::Future<Output = ()>,
+    {
+        let storage = StorageHandle::open_in_dir(dir).await.expect("open");
+        let sidecar = |suffix: &str| {
+            let mut os = storage.db_path().as_os_str().to_os_string();
+            os.push(suffix);
+            PathBuf::from(os)
+        };
+        let sidecars = [sidecar("-wal"), sidecar("-shm")];
+        for p in &sidecars {
+            if p.exists() {
+                fs::set_permissions(p, fs::Permissions::from_mode(0o644)).expect("relax perm");
+            }
+        }
+        write(storage.clone()).await;
+        for p in &sidecars {
             if p.exists() {
                 let mode = fs::metadata(p).expect("meta").permissions().mode() & 0o777;
                 assert_eq!(
@@ -390,43 +379,18 @@ async fn immediate_metadata_writes_enforce_sidecar_permissions_after_checkpoint(
                 );
             }
         }
-    };
-    let reset_and_relax = |storage_ref: &StorageHandle| {
-        let wal = wal_path.clone();
-        let shm = shm_path.clone();
-        let s = storage_ref.clone();
-        async move {
-            s.checkpoint_truncate().await.expect("checkpoint_truncate");
-            for p in [&wal, &shm] {
-                if p.exists() {
-                    fs::set_permissions(p, fs::Permissions::from_mode(0o644)).expect("relax perm");
-                }
-            }
-        }
-    };
+        storage.shutdown().await.expect("shutdown");
+    }
 
-    reset_and_relax(&storage).await;
-    storage
-        .record_history(TransferHistoryEntry {
-            id: 0,
-            task_id: task.id,
-            namespace: ns.clone(),
-            kind: TransferKind::Download,
-            final_state: TransferState::Completed,
-            destination: None,
-            total_bytes: 4096,
-            duration_ms: 10,
-            completed_at_ms: 200,
-            error_summary: None,
-        })
-        .await
-        .expect("record_history");
-    relax_and_verify("record_history");
-
-    reset_and_relax(&storage).await;
-    storage
-        .upsert_peers(
-            &ns,
+    check_write(tmp.path(), "update_task_state", |s| async move {
+        s.update_task_state(task.id, TransferState::Running, None, None, 150)
+            .await
+            .expect("update_task_state");
+    })
+    .await;
+    check_write(tmp.path(), "upsert_peers", |s| async move {
+        s.upsert_peers(
+            &Namespace::default(),
             &[CachedPeerRecord {
                 kind: PeerIdKind::User,
                 id: 42,
@@ -442,12 +406,11 @@ async fn immediate_metadata_writes_enforce_sidecar_permissions_after_checkpoint(
         )
         .await
         .expect("upsert_peers");
-    relax_and_verify("upsert_peers");
-
-    reset_and_relax(&storage).await;
-    storage
-        .save_dc_endpoints(
-            &ns,
+    })
+    .await;
+    check_write(tmp.path(), "save_dc_endpoints", |s| async move {
+        s.save_dc_endpoints(
+            &Namespace::default(),
             &[DcEndpointRecord {
                 dc_id: 2,
                 ipv4: "149.154.167.51:443".to_string(),
@@ -459,30 +422,14 @@ async fn immediate_metadata_writes_enforce_sidecar_permissions_after_checkpoint(
         )
         .await
         .expect("save_dc_endpoints");
-    relax_and_verify("save_dc_endpoints");
-
-    reset_and_relax(&storage).await;
-    storage
-        .save_updates_state(&ns, &SnapshotUpdatesState::default(), 500)
-        .await
-        .expect("save_updates_state");
-    relax_and_verify("save_updates_state");
-
-    reset_and_relax(&storage).await;
-    storage
-        .save_config_audit(&ns, &AppConfig::default(), 600)
-        .await
-        .expect("save_config_audit");
-    relax_and_verify("save_config_audit");
-
-    reset_and_relax(&storage).await;
-    storage
-        .save_app_metadata("k1", "{\"ok\":true}", 700)
-        .await
-        .expect("save_app_metadata");
-    relax_and_verify("save_app_metadata");
-
-    storage.shutdown().await.expect("shutdown");
+    })
+    .await;
+    check_write(tmp.path(), "save_app_metadata", |s| async move {
+        s.save_app_metadata("k1", "{\"ok\":true}", 700)
+            .await
+            .expect("save_app_metadata");
+    })
+    .await;
 }
 
 proptest! {

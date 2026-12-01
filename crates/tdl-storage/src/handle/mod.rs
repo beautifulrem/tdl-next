@@ -8,20 +8,20 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, RwLock};
 
-use tdl_core::{AppConfig, AppProfile, ChunkBitmap, Namespace, TransferId};
+use tdl_core::{AppProfile, ChunkBitmap, Namespace, TransferId};
 use tdl_protocol::SnapshotUpdatesState;
 use tokio::sync::{mpsc, oneshot};
 
 use crate::error::StorageError;
 use crate::migrations::{open_writer_connection, verify_integrity};
 use crate::models::{
-    CachedPeerRecord, ConfigAuditEntry, DcEndpointRecord, NamespaceRecord, ReconcileReport,
-    RedactedConfigSummary, StorageMetrics, StorageOptions,
+    CachedPeerRecord, DcEndpointRecord, NamespaceRecord, ReconcileReport, StorageMetrics,
+    StorageOptions,
 };
 use crate::pool::WalReadPool;
 use crate::queries::{
-    query_all_namespaces, query_app_metadata, query_config_audits, query_dc_endpoints,
-    query_journal_mode, query_namespace, query_peers, query_schema_version, query_updates_state,
+    query_all_namespaces, query_app_metadata, query_dc_endpoints, query_journal_mode,
+    query_namespace, query_peers, query_schema_version, query_updates_state,
 };
 use crate::reconcile::reconcile_storage;
 use crate::writer::{
@@ -203,26 +203,6 @@ impl StorageHandle {
         }
     }
 
-    /// Ensures `namespace` exists in the `namespaces` table without overwriting existing fields.
-    pub async fn ensure_namespace(
-        &self,
-        namespace: &Namespace,
-        app_kind: &str,
-        api_id: Option<i32>,
-        home_dc: i32,
-        now_ms: i64,
-    ) -> Result<(), StorageError> {
-        self.send_write(|reply| WriteCommand::EnsureNamespace {
-            namespace: namespace.clone(),
-            app_kind: app_kind.to_string(),
-            api_id,
-            home_dc,
-            now_ms,
-            reply,
-        })
-        .await
-    }
-
     /// Inserts or updates non-secret account profile metadata for a namespace.
     pub async fn upsert_namespace_profile(
         &self,
@@ -315,22 +295,6 @@ impl StorageHandle {
             .await
     }
 
-    /// Saves MTProto updates state and per-channel `pts` state for a namespace.
-    pub async fn save_updates_state(
-        &self,
-        namespace: &Namespace,
-        state: &SnapshotUpdatesState,
-        now_ms: i64,
-    ) -> Result<(), StorageError> {
-        self.send_write(|reply| WriteCommand::SaveUpdatesState {
-            namespace: namespace.clone(),
-            state: state.clone(),
-            now_ms,
-            reply,
-        })
-        .await
-    }
-
     /// Loads MTProto updates state and channel `pts` for a namespace.
     pub async fn load_updates_state(
         &self,
@@ -340,37 +304,6 @@ impl StorageHandle {
         self.inner
             .read_pool
             .query(move |conn| query_updates_state(conn, &ns_str))
-            .await
-    }
-
-    /// Records a strictly redacted configuration audit event (`api_hash` and proxy passwords stripped).
-    pub async fn save_config_audit(
-        &self,
-        namespace: &Namespace,
-        cfg: &AppConfig,
-        now_ms: i64,
-    ) -> Result<(), StorageError> {
-        let summary = RedactedConfigSummary::from_app_config(cfg);
-        self.send_write(|reply| WriteCommand::SaveConfigAudit {
-            namespace: namespace.clone(),
-            summary,
-            now_ms,
-            reply,
-        })
-        .await
-    }
-
-    /// Queries redacted configuration audit rows for a namespace.
-    pub async fn list_config_audits(
-        &self,
-        namespace: &Namespace,
-        limit: usize,
-    ) -> Result<Vec<ConfigAuditEntry>, StorageError> {
-        let ns_str = namespace.to_string();
-        let limit_i64 = i64::try_from(limit.min(1000)).unwrap_or(1000);
-        self.inner
-            .read_pool
-            .query(move |conn| query_config_audits(conn, &ns_str, limit_i64))
             .await
     }
 
@@ -447,12 +380,6 @@ impl StorageHandle {
     /// Flushes all pending batched chunk bitmap writes to SQLite immediately.
     pub async fn flush(&self) -> Result<(), StorageError> {
         self.send_write(|reply| WriteCommand::Flush { reply }).await
-    }
-
-    /// Flushes pending writes and executes `PRAGMA wal_checkpoint(TRUNCATE)`.
-    pub async fn checkpoint_truncate(&self) -> Result<(), StorageError> {
-        self.send_write(|reply| WriteCommand::CheckpointTruncate { reply })
-            .await
     }
 
     /// Reconciles active/interrupted tasks and `.part` staging files against SQLite bitmaps on startup.

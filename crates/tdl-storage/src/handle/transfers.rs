@@ -135,14 +135,6 @@ impl StorageHandle {
         .await
     }
 
-    /// Deletes a transfer task and its chunk bitmap.
-    pub async fn delete_task(&self, id: TransferId) -> Result<(), StorageError> {
-        let _ns_guard = self.inner.ns_sync.read().await;
-        let _task_guard = self.inner.task_shard_lock(id).lock().await;
-        self.send_write(|reply| WriteCommand::DeleteTask { id, reply })
-            .await
-    }
-
     /// Records a completed chunk range into the read-through overlay and queues a batched
     /// SQLite bitmap write without blocking the transfer worker on every chunk.
     pub async fn mark_chunk_done(
@@ -274,12 +266,6 @@ impl StorageHandle {
             reply,
         })
         .await
-    }
-
-    /// Explicitly records a transfer history entry.
-    pub async fn record_history(&self, entry: TransferHistoryEntry) -> Result<(), StorageError> {
-        self.send_write(|reply| WriteCommand::RecordHistory { entry, reply })
-            .await
     }
 
     /// Queries recent transfer history entries for a namespace.

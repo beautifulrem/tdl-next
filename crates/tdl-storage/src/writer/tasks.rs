@@ -5,9 +5,7 @@ use tdl_core::{Namespace, TransferId, TransferState, TransferTask};
 
 use super::{OverlayMap, SeqGuard};
 use crate::error::StorageError;
-use crate::models::{
-    TransferHistoryEntry, transfer_kind_to_str, transfer_state_to_str, u64_to_i64,
-};
+use crate::models::{transfer_kind_to_str, transfer_state_to_str, u64_to_i64};
 use crate::queries::load_task_row;
 
 pub(super) fn ensure_namespace_in_tx(
@@ -24,20 +22,6 @@ pub(super) fn ensure_namespace_in_tx(
          ON CONFLICT(namespace) DO NOTHING;",
     )?;
     stmt.execute(params![ns.as_str(), app_kind, api_id, home_dc, now_ms])?;
-    Ok(())
-}
-
-pub(super) fn ensure_namespace_tx(
-    conn: &mut Connection,
-    ns: &Namespace,
-    app_kind: &str,
-    api_id: Option<i32>,
-    home_dc: i32,
-    now_ms: i64,
-) -> Result<(), StorageError> {
-    let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-    ensure_namespace_in_tx(&tx, ns, app_kind, api_id, home_dc, now_ms)?;
-    tx.commit()?;
     Ok(())
 }
 
@@ -204,24 +188,6 @@ pub(super) fn update_task_state_tx(
     Ok(task)
 }
 
-pub(super) fn delete_task_tx(
-    conn: &mut Connection,
-    id: TransferId,
-    overlay: &OverlayMap,
-    flush_seq: &AtomicU64,
-) -> Result<(), StorageError> {
-    let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-    {
-        let mut stmt = tx.prepare_cached("DELETE FROM tasks WHERE id = ?1;")?;
-        stmt.execute(params![id.to_string()])?;
-    }
-    let _seq_guard = SeqGuard::begin(flush_seq);
-    tx.commit()?;
-    let mut guard = overlay.write().unwrap_or_else(|p| p.into_inner());
-    guard.remove(&id);
-    Ok(())
-}
-
 pub(super) fn reset_bitmap_tx(
     conn: &mut Connection,
     task_id: TransferId,
@@ -253,41 +219,5 @@ pub(super) fn reset_bitmap_tx(
     tx.commit()?;
     let mut guard = overlay.write().unwrap_or_else(|p| p.into_inner());
     guard.remove(&task_id);
-    Ok(())
-}
-
-pub(super) fn record_history_tx(
-    conn: &mut Connection,
-    entry: &TransferHistoryEntry,
-) -> Result<(), StorageError> {
-    let total_i64 = u64_to_i64(entry.total_bytes, "total_bytes")?;
-    let dest = entry
-        .destination
-        .as_ref()
-        .map(|p| p.to_string_lossy().into_owned());
-    let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-    ensure_namespace_in_tx(
-        &tx,
-        &entry.namespace,
-        "builtin",
-        None,
-        2,
-        entry.completed_at_ms,
-    )?;
-    {
-        let mut stmt = tx.prepare_cached(super::TRANSFER_HISTORY_INSERT_SQL)?;
-        stmt.execute(params![
-            entry.task_id.to_string(),
-            entry.namespace.as_str(),
-            transfer_kind_to_str(entry.kind),
-            transfer_state_to_str(entry.final_state),
-            dest,
-            total_i64,
-            entry.duration_ms,
-            entry.completed_at_ms,
-            entry.error_summary,
-        ])?;
-    }
-    tx.commit()?;
     Ok(())
 }

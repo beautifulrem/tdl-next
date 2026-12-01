@@ -7,8 +7,8 @@ use tdl_protocol::{SnapshotChannelState, SnapshotUpdatesState};
 
 use crate::error::StorageError;
 use crate::models::{
-    CachedPeerRecord, ConfigAuditEntry, DcEndpointRecord, NamespaceRecord, TransferHistoryEntry,
-    i64_to_u64, peer_kind_from_str, transfer_kind_from_str, transfer_state_from_str,
+    CachedPeerRecord, DcEndpointRecord, NamespaceRecord, TransferHistoryEntry, i64_to_u64,
+    peer_kind_from_str, transfer_kind_from_str, transfer_state_from_str,
 };
 
 pub(crate) fn query_namespace(
@@ -268,37 +268,6 @@ pub(crate) fn query_updates_state(
     } else {
         Ok(None)
     }
-}
-
-pub(crate) fn query_config_audits(
-    conn: &Connection,
-    ns: &str,
-    limit: i64,
-) -> Result<Vec<ConfigAuditEntry>, StorageError> {
-    let mut stmt = conn.prepare_cached(
-        "SELECT id, namespace, changed_at_ms, summary_json
-         FROM config_audit WHERE namespace = ?1
-         ORDER BY changed_at_ms DESC, id DESC LIMIT ?2;",
-    )?;
-    let rows = stmt.query_map(params![ns, limit], |r| {
-        Ok((
-            r.get::<_, i64>(0)?,
-            r.get::<_, String>(1)?,
-            r.get::<_, i64>(2)?,
-            r.get::<_, String>(3)?,
-        ))
-    })?;
-    let mut out = Vec::new();
-    for item in rows {
-        let r = item?;
-        out.push(ConfigAuditEntry {
-            id: r.0,
-            namespace: Namespace::new(&r.1)?,
-            changed_at_ms: r.2,
-            summary_json: r.3,
-        });
-    }
-    Ok(out)
 }
 
 pub(crate) fn query_app_metadata(

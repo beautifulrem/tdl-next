@@ -7,9 +7,7 @@ use tdl_protocol::SnapshotUpdatesState;
 use super::tasks::ensure_namespace_in_tx;
 use super::{OverlayMap, PreparedNamespaceImport, PreparedSessionMeta, SeqGuard};
 use crate::error::StorageError;
-use crate::models::{
-    CachedPeerRecord, DcEndpointRecord, NamespaceRecord, RedactedConfigSummary, peer_kind_to_str,
-};
+use crate::models::{CachedPeerRecord, DcEndpointRecord, NamespaceRecord, peer_kind_to_str};
 
 fn upsert_namespace_profile_in_tx(
     tx: &Connection,
@@ -250,38 +248,6 @@ fn save_updates_state_in_tx(
     for ch in &state.channels {
         stmt.execute(params![ns.as_str(), ch.id, ch.pts, now_ms])?;
     }
-    Ok(())
-}
-
-pub(super) fn save_updates_state_tx(
-    conn: &mut Connection,
-    ns: &Namespace,
-    state: &SnapshotUpdatesState,
-    now_ms: i64,
-) -> Result<(), StorageError> {
-    let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-    ensure_namespace_in_tx(&tx, ns, "builtin", None, 2, now_ms)?;
-    save_updates_state_in_tx(&tx, ns, state, now_ms)?;
-    tx.commit()?;
-    Ok(())
-}
-
-pub(super) fn save_config_audit_tx(
-    conn: &mut Connection,
-    ns: &Namespace,
-    summary: &RedactedConfigSummary,
-    now_ms: i64,
-) -> Result<(), StorageError> {
-    let summary_json = serde_json::to_string(summary)
-        .map_err(|e| StorageError::Sqlite(format!("serialize config audit: {e}")))?;
-    let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-    {
-        let mut stmt = tx.prepare_cached(
-            "INSERT INTO config_audit (namespace, changed_at_ms, summary_json) VALUES (?1, ?2, ?3);",
-        )?;
-        stmt.execute(params![ns.as_str(), now_ms, summary_json])?;
-    }
-    tx.commit()?;
     Ok(())
 }
 

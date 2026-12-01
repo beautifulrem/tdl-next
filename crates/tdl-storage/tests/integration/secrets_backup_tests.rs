@@ -24,6 +24,18 @@ fn synthetic_auth_key(byte: u8) -> Zeroizing<[u8; 256]> {
     Zeroizing::new([byte; 256])
 }
 
+/// Bytes of the SQLite main file followed by its WAL, where committed pages live until a
+/// checkpoint copies them back.
+fn sqlite_file_bytes(db_path: &std::path::Path) -> Vec<u8> {
+    let mut bytes = fs::read(db_path).expect("read sqlite bytes");
+    let mut wal = db_path.as_os_str().to_os_string();
+    wal.push("-wal");
+    if let Ok(wal_bytes) = fs::read(wal) {
+        bytes.extend_from_slice(&wal_bytes);
+    }
+    bytes
+}
+
 #[tokio::test]
 async fn secret_store_encrypted_vault_and_session_split_rehydrate_zero_key_in_sqlite() {
     let tmp = tempdir().expect("tempdir");
@@ -103,9 +115,8 @@ async fn secret_store_encrypted_vault_and_session_split_rehydrate_zero_key_in_sq
     assert!(!tok_dbg.contains(token.as_str()));
     assert!(tok_dbg.contains("[REDACTED]"));
 
-    // Flush & checkpoint SQLite, then assert ZERO auth_key bytes or hex appear in SQLite or vault.enc plaintext!
-    storage.checkpoint_truncate().await.expect("checkpoint");
-    let db_bytes = fs::read(storage.db_path()).expect("read sqlite bytes");
+    // Assert ZERO auth_key bytes or hex appear in SQLite (main file or WAL) or vault.enc plaintext!
+    let db_bytes = sqlite_file_bytes(storage.db_path());
     assert!(
         !db_bytes.windows(256).any(|w| w == auth_key.as_ref()),
         "raw auth_key bytes leaked into SQLite!"
@@ -286,20 +297,16 @@ async fn native_backup_recover_multi_dc_custom_profile_encrypted_and_rollback() 
         .await
         .expect("save dc endpoints");
 
-    storage
-        .save_updates_state(
-            &default_ns,
-            &SnapshotUpdatesState {
-                pts: 55,
-                qts: 6,
-                date: 1_700_000_000,
-                seq: 9,
-                channels: vec![SnapshotChannelState { id: 2001, pts: 77 }],
-            },
-            1_200,
+    rusqlite::Connection::open(storage.db_path())
+        .expect("open seed connection")
+        .execute_batch(
+            "PRAGMA busy_timeout = 5000;
+             INSERT INTO updates_state (namespace, pts, qts, date, seq, updated_at_ms)
+                 VALUES ('default', 55, 6, 1700000000, 9, 1200);
+             INSERT INTO channel_updates_state (namespace, channel_id, pts, updated_at_ms)
+                 VALUES ('default', 2001, 77, 1200);",
         )
-        .await
-        .expect("save updates_state");
+        .expect("seed updates_state");
 
     storage
         .upsert_peers(

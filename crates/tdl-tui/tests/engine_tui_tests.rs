@@ -577,11 +577,11 @@ async fn switch_namespace_clears_stale_dialogs_and_rebinds_worker_engine() {
 
     // Persist authenticated session for `work` pointing at `cluster_b` in the shared store.
     storage
-        .save_session_split(
+        .save_session_split_with_proxy(
             engine.secrets(),
             &ns_work,
             &tdl_core::AppProfile::builtin(),
-            Some(9002),
+            (Some(9002), None),
             &cluster_b.build_client_session().export_snapshot(),
             1_700_000_000,
         )
@@ -666,11 +666,11 @@ async fn switch_namespace_clears_stale_dialogs_and_rebinds_worker_engine() {
     // 2c. Failed switch to a corrupt namespace must NOT kill `work`'s backend or strand the worker.
     let ns_broken = Namespace::new("broken").expect("broken ns");
     storage
-        .save_session_split(
+        .save_session_split_with_proxy(
             engine.secrets(),
             &ns_broken,
             &tdl_core::AppProfile::builtin(),
-            Some(9999),
+            (Some(9999), None),
             &cluster_b.build_client_session().export_snapshot(),
             1_700_000_100,
         )

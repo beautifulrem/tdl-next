@@ -15,14 +15,19 @@ async fn late_mark_chunk_done_on_deleted_task_never_poisons_writer_actor() {
     };
     let storage = StorageHandle::open(opts).await.expect("open");
     let ns = Namespace::default();
+    // t1 lives in its own namespace so deleting that namespace deletes exactly t1.
+    let doomed_ns = Namespace::new("doomed").expect("ns");
 
-    let t1 = TransferTask::new(ns.clone(), TransferKind::Download, 8192, 100);
+    let t1 = TransferTask::new(doomed_ns.clone(), TransferKind::Download, 8192, 100);
     let t2 = TransferTask::new(ns.clone(), TransferKind::Download, 8192, 101);
     let t3 = TransferTask::new(ns.clone(), TransferKind::Download, 8192, 102);
 
     storage.upsert_task(&t1).await.expect("upsert t1");
     storage.upsert_task(&t3).await.expect("upsert t3");
-    storage.delete_task(t1.id).await.expect("delete t1");
+    storage
+        .delete_namespace(&doomed_ns)
+        .await
+        .expect("delete t1 with its namespace");
 
     // Mix a late mark_chunk_done on deleted t1 with a healthy mark_chunk_done on t3.
     storage

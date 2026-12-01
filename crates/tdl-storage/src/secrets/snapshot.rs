@@ -206,28 +206,6 @@ pub fn rehydrate_session_snapshot(
 }
 
 impl StorageHandle {
-    /// Persists a [`SessionSnapshot`] securely across [`SecretStore`] (auth keys & `app_hash`)
-    /// and SQLite (DC endpoints without keys, peers, updates state, namespace metadata).
-    pub async fn save_session_split(
-        &self,
-        secrets: &SecretStore,
-        namespace: &Namespace,
-        app_profile: &AppProfile,
-        user_id: Option<i64>,
-        snapshot: &SessionSnapshot,
-        now_ms: i64,
-    ) -> Result<(), StorageError> {
-        self.save_session_split_with_proxy(
-            secrets,
-            namespace,
-            app_profile,
-            (user_id, None),
-            snapshot,
-            now_ms,
-        )
-        .await
-    }
-
     /// Persists a [`SessionSnapshot`] alongside optional `user_id` and `proxy_password`.
     pub async fn save_session_split_with_proxy(
         &self,

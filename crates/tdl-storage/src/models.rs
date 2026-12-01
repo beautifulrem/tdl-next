@@ -2,7 +2,7 @@ use std::path::PathBuf;
 use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
-use tdl_core::{AppConfig, Namespace, TransferId, TransferKind, TransferState};
+use tdl_core::{Namespace, TransferId, TransferKind, TransferState};
 use tdl_protocol::PeerIdKind;
 
 use crate::error::StorageError;
@@ -119,73 +119,6 @@ pub struct DcEndpointRecord {
     pub ipv6: String,
     pub media_only_addr: Option<String>,
     pub cdn_addr: Option<String>,
-}
-
-/// Redacted configuration audit entry stored in SQLite.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct ConfigAuditEntry {
-    pub id: i64,
-    pub namespace: Namespace,
-    pub changed_at_ms: i64,
-    pub summary_json: String,
-}
-
-/// Redacted configuration summary serialized into `config_audit`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub(crate) struct RedactedConfigSummary {
-    pub namespace: String,
-    pub storage_kind: String,
-    pub proxy_kind: String,
-    pub tls_verify: bool,
-    pub threads: usize,
-    pub limit: usize,
-    pub pool_size: usize,
-    pub part_size: i32,
-    pub app_kind: &'static str,
-    pub api_id: i32,
-    pub debug: bool,
-    pub disable_progress_ps: bool,
-}
-
-impl RedactedConfigSummary {
-    pub(crate) fn from_app_config(cfg: &AppConfig) -> Self {
-        let (proxy_kind, tls_verify) = match &cfg.proxy {
-            tdl_core::ProxyConfig::Direct => ("direct".to_string(), true),
-            tdl_core::ProxyConfig::Socks5 { .. } => ("socks5".to_string(), true),
-            tdl_core::ProxyConfig::HttpConnect {
-                tls, tls_verify, ..
-            } => (
-                if *tls {
-                    "https_connect".to_string()
-                } else {
-                    "http_connect".to_string()
-                },
-                *tls_verify,
-            ),
-        };
-        let app_kind = match &cfg.app_profile {
-            tdl_core::AppProfile::Builtin { .. } => "builtin",
-            tdl_core::AppProfile::Desktop { .. } => "desktop",
-            tdl_core::AppProfile::Custom { .. } => "custom",
-        };
-        let storage_kind = match cfg.storage.kind {
-            tdl_core::StorageKind::Sqlite => "sqlite",
-        };
-        Self {
-            namespace: cfg.namespace.to_string(),
-            storage_kind: storage_kind.to_string(),
-            proxy_kind,
-            tls_verify,
-            threads: cfg.threads,
-            limit: cfg.limit,
-            pool_size: cfg.pool_size,
-            part_size: cfg.part_size,
-            app_kind,
-            api_id: cfg.app_profile.api_id(),
-            debug: cfg.debug,
-            disable_progress_ps: cfg.disable_progress_ps,
-        }
-    }
 }
 
 /// Outcome summary returned by [`crate::StorageHandle::reconcile_on_startup`].

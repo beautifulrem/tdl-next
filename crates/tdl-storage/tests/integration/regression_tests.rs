@@ -110,11 +110,11 @@ async fn import_bundle_and_save_session_split_rollback_atomically_and_roundtrip_
     };
     let custom_profile = AppProfile::custom(99_999, "my_custom_hash_secret").expect("custom");
     storage1
-        .save_session_split(
+        .save_session_split_with_proxy(
             &secrets1,
             &ns_existing,
             &custom_profile,
-            None,
+            (None, None),
             &old_snapshot,
             1000,
         )
@@ -164,15 +164,16 @@ async fn import_bundle_and_save_session_split_rollback_atomically_and_roundtrip_
         Some(old_key_hex.as_str())
     );
 
-    // Ensure custom app_hash was NEVER leaked into plaintext SQLite.
-    storage2.checkpoint_truncate().await.expect("ckpt");
-    let db_bytes = fs::read(storage2.db_path()).expect("read sqlite");
+    // Ensure custom app_hash was NEVER leaked into plaintext SQLite (shutdown checkpoints the WAL
+    // into the main file).
+    let db_path2 = storage2.db_path().to_path_buf();
+    storage2.shutdown().await.expect("shutdown2");
+    let db_bytes = fs::read(&db_path2).expect("read sqlite");
     let db_lossy = String::from_utf8_lossy(&db_bytes);
     assert!(!db_lossy.contains("my_custom_hash_secret"));
 
-    // Mid-import failure rollback test: shut down storage2 while secrets2 is live, then attempt
+    // Mid-import failure rollback test: with storage2 shut down while secrets2 is live, attempt
     // import_bundle updating existing_ns AND adding brand_new_ns, plus save_session_split on split_fail_ns.
-    storage2.shutdown().await.expect("shutdown2");
 
     let mut update_bundle = exported.clone();
     let mut base_entry = exported.namespaces["existing_ns"].clone();
@@ -221,11 +222,11 @@ async fn import_bundle_and_save_session_split_rollback_atomically_and_roundtrip_
     // Also verify save_session_split rolls back SecretStore on SQLite failure.
     let ns_split_fail = Namespace::new("split_fail_ns").expect("ns");
     let err2 = closed_clone
-        .save_session_split(
+        .save_session_split_with_proxy(
             &secrets2,
             &ns_split_fail,
             &custom_profile,
-            None,
+            (None, None),
             &old_snapshot,
             4000,
         )
@@ -277,11 +278,11 @@ async fn contacts_hash_does_not_inject_zero_id_peer_and_roundtrips_via_export() 
 
     let ns = Namespace::default();
     storage
-        .save_session_split(
+        .save_session_split_with_proxy(
             &secrets,
             &ns,
             &AppProfile::desktop(),
-            None,
+            (None, None),
             &base_snap,
             1000,
         )
@@ -394,11 +395,11 @@ async fn user_switch_and_secretless_recover_purge_stale_peers_secrets_and_update
     };
 
     storage
-        .save_session_split(
+        .save_session_split_with_proxy(
             &secrets,
             &ns,
             &AppProfile::desktop(),
-            Some(1001),
+            (Some(1001), None),
             &snap_u1,
             100,
         )
@@ -425,11 +426,11 @@ async fn user_switch_and_secretless_recover_purge_stale_peers_secrets_and_update
 
     // Re-saving the same user_id preserves enriched peer columns.
     storage
-        .save_session_split(
+        .save_session_split_with_proxy(
             &secrets,
             &ns,
             &AppProfile::desktop(),
-            Some(1001),
+            (Some(1001), None),
             &snap_u1,
             102,
         )
@@ -461,11 +462,11 @@ async fn user_switch_and_secretless_recover_purge_stale_peers_secrets_and_update
         ..snap_u1
     };
     storage
-        .save_session_split(
+        .save_session_split_with_proxy(
             &secrets,
             &ns,
             &AppProfile::desktop(),
-            Some(2002),
+            (Some(2002), None),
             &snap_u2,
             200,
         )

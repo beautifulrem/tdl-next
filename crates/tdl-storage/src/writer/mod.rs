@@ -14,10 +14,7 @@ use tdl_protocol::SnapshotUpdatesState;
 use tokio::sync::oneshot;
 
 use crate::error::StorageError;
-use crate::models::{
-    CachedPeerRecord, DcEndpointRecord, NamespaceRecord, RedactedConfigSummary,
-    TransferHistoryEntry,
-};
+use crate::models::{CachedPeerRecord, DcEndpointRecord, NamespaceRecord};
 
 pub(crate) use actor::run_writer_actor;
 
@@ -95,14 +92,6 @@ pub(super) const TRANSFER_HISTORY_INSERT_SQL: &str = "INSERT INTO transfer_histo
      ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9);";
 
 pub(crate) enum WriteCommand {
-    EnsureNamespace {
-        namespace: Namespace,
-        app_kind: String,
-        api_id: Option<i32>,
-        home_dc: i32,
-        now_ms: i64,
-        reply: oneshot::Sender<Result<(), StorageError>>,
-    },
     UpsertNamespaceProfile {
         record: NamespaceRecord,
         reply: oneshot::Sender<Result<(), StorageError>>,
@@ -125,10 +114,6 @@ pub(crate) enum WriteCommand {
         now_ms: i64,
         reply: oneshot::Sender<Result<TransferTask, StorageError>>,
     },
-    DeleteTask {
-        id: TransferId,
-        reply: oneshot::Sender<Result<(), StorageError>>,
-    },
     MarkChunkDone {
         task_id: TransferId,
         total_size: u64,
@@ -143,10 +128,6 @@ pub(crate) enum WriteCommand {
         now_ms: i64,
         reply: oneshot::Sender<Result<(), StorageError>>,
     },
-    RecordHistory {
-        entry: TransferHistoryEntry,
-        reply: oneshot::Sender<Result<(), StorageError>>,
-    },
     UpsertPeers {
         namespace: Namespace,
         peers: Vec<CachedPeerRecord>,
@@ -156,18 +137,6 @@ pub(crate) enum WriteCommand {
     SaveDcEndpoints {
         namespace: Namespace,
         endpoints: Vec<DcEndpointRecord>,
-        now_ms: i64,
-        reply: oneshot::Sender<Result<(), StorageError>>,
-    },
-    SaveUpdatesState {
-        namespace: Namespace,
-        state: SnapshotUpdatesState,
-        now_ms: i64,
-        reply: oneshot::Sender<Result<(), StorageError>>,
-    },
-    SaveConfigAudit {
-        namespace: Namespace,
-        summary: RedactedConfigSummary,
         now_ms: i64,
         reply: oneshot::Sender<Result<(), StorageError>>,
     },
@@ -190,9 +159,6 @@ pub(crate) enum WriteCommand {
         reply: oneshot::Sender<Result<(), StorageError>>,
     },
     Flush {
-        reply: oneshot::Sender<Result<(), StorageError>>,
-    },
-    CheckpointTruncate {
         reply: oneshot::Sender<Result<(), StorageError>>,
     },
     Shutdown {

@@ -606,7 +606,13 @@ async fn account_list_namespaces_and_logout_isolation_and_unreachable_graceful()
         .expect("save work");
     engine
         .storage()
-        .ensure_namespace(&ghost_ns, "desktop", Some(2040), 1, 3000)
+        .upsert_namespace_profile(NamespaceRecord::new(
+            ghost_ns.clone(),
+            "desktop",
+            Some(2040),
+            1,
+            3000,
+        ))
         .await
         .expect("seed ghost");
 

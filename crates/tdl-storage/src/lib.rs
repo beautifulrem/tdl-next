@@ -25,8 +25,8 @@ pub use fs_sec::{reject_symlink_entry, verify_strict_existing_file};
 pub use handle::StorageHandle;
 pub use migrations::LATEST_SCHEMA_VERSION;
 pub use models::{
-    CachedPeerRecord, ConfigAuditEntry, DcEndpointRecord, NamespaceRecord, ReconcileReport,
-    StorageMetrics, StorageOptions, TransferHistoryEntry, compute_part_header_crc32,
+    CachedPeerRecord, DcEndpointRecord, NamespaceRecord, ReconcileReport, StorageMetrics,
+    StorageOptions, TransferHistoryEntry, compute_part_header_crc32,
 };
 pub use secrets::{
     AccountCredentials, SecretBackendKind, SecretBackendMode, SecretBackendStatus, SecretStore,

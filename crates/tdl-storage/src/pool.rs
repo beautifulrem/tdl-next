@@ -156,7 +156,7 @@ mod tests {
     async fn shutdown_closes_readers_before_writer_unlinking_wal_sidecars() {
         use crate::fs_sec::sidecar_path;
         use crate::handle::StorageHandle;
-        use crate::models::StorageOptions;
+        use crate::models::{NamespaceRecord, StorageOptions};
         use tdl_core::Namespace;
 
         let tmp = tempfile::tempdir().expect("tempdir");
@@ -166,7 +166,7 @@ mod tests {
                 .expect("open storage");
             let db_path = st.db_path().to_path_buf();
             let ns = Namespace::new(format!("ns_{round}")).expect("ns");
-            st.ensure_namespace(&ns, "builtin", None, 2, 1000 + round)
+            st.upsert_namespace_profile(NamespaceRecord::new(ns, "builtin", None, 2, 1000 + round))
                 .await
                 .expect("write");
             let listed = st.list_namespaces().await.expect("read");
@@ -191,7 +191,7 @@ mod tests {
 
         use crate::fs_sec::sidecar_path;
         use crate::handle::StorageHandle;
-        use crate::models::StorageOptions;
+        use crate::models::{NamespaceRecord, StorageOptions};
         use tdl_core::Namespace;
 
         let tmp = tempfile::tempdir().expect("tempdir");
@@ -201,7 +201,7 @@ mod tests {
                 .expect("open storage");
             let db_path = st.db_path().to_path_buf();
             let ns = Namespace::new(format!("cns_{round}")).expect("ns");
-            st.ensure_namespace(&ns, "builtin", None, 2, 2000 + round)
+            st.upsert_namespace_profile(NamespaceRecord::new(ns, "builtin", None, 2, 2000 + round))
                 .await
                 .expect("write");
 
