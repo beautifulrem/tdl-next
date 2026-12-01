@@ -1,6 +1,6 @@
 use std::sync::atomic::Ordering;
 
-use tdl_core::{ChunkBitmap, TransferState};
+use tdl_core::{ChunkBitmap, MediaDescriptor, TransferState};
 
 use super::{DownloadSharedState, QueuedChunk};
 use crate::cancel::CancelToken;
@@ -38,7 +38,7 @@ impl TransferKernel {
         let refreshed = self
             .refresh_file_reference_with_flood_retry(
                 shared.task_id,
-                &shared.origin,
+                &shared.media.origin,
                 max_flood_retries,
                 &mut flood_target,
                 cancel,
@@ -68,15 +68,8 @@ impl TransferKernel {
                 self.storage
                     .reset_bitmap(shared.task_id, new_total, now_ms)
                     .await?;
-                if let Ok(Some(mut t)) = self.storage.get_task(shared.task_id).await {
-                    if let Some(ref mut med) = t.media {
-                        med.location = chosen.location.clone();
-                        med.size = Some(new_total);
-                    }
-                    t.bitmap = new_bm.clone();
-                    t.updated_at_ms = now_ms;
-                    self.storage.upsert_task_with_crc(&t, header_crc).await?;
-                }
+                // reset_bitmap cleared the header CRC; the resized writer has recomputed it.
+                self.persist_download_media(shared, header_crc).await?;
                 *bm_guard = new_bm;
                 q_guard.clear();
                 q_guard.extend(replan.into_iter().map(|spec| QueuedChunk {
@@ -89,15 +82,8 @@ impl TransferKernel {
                 shared.refresh_epoch.fetch_add(1, Ordering::Release);
             }
         } else {
-            let bm = shared.bitmap.lock().await;
-            if let Ok(Some(mut t)) = self.storage.get_task(shared.task_id).await {
-                if let Some(ref mut med) = t.media {
-                    med.location = chosen.location.clone();
-                }
-                t.bitmap = bm.clone();
-                t.updated_at_ms = now_unix_ms();
-                let _ = self.storage.upsert_task(&t).await;
-            }
+            let _bm = shared.bitmap.lock().await;
+            let _ = self.persist_download_media(shared, None).await;
             shared.refresh_epoch.fetch_add(1, Ordering::Release);
         }
 
@@ -106,6 +92,32 @@ impl TransferKernel {
             task_id: Some(shared.task_id),
             message: "refreshed expired file reference".to_string(),
         });
+        Ok(())
+    }
+
+    /// Stores the live location and size of the media in the task row, plus the `.part` header
+    /// CRC when given. Leaves the state alone: flood-wait transitions own it and may run at the
+    /// same time. Callers hold `shared.bitmap` so concurrent persists land in order.
+    pub(super) async fn persist_download_media(
+        &self,
+        shared: &DownloadSharedState,
+        part_header_crc32: Option<u32>,
+    ) -> Result<(), EngineError> {
+        let total_size = shared.total_size.load(Ordering::Acquire);
+        let media = MediaDescriptor {
+            size: Some(total_size),
+            location: shared.location.read().await.clone(),
+            ..shared.media.clone()
+        };
+        self.storage
+            .update_task_media(
+                shared.task_id,
+                &media,
+                total_size,
+                part_header_crc32,
+                now_unix_ms(),
+            )
+            .await?;
         Ok(())
     }
 

@@ -115,6 +115,13 @@ async fn setup_fault_engine(
     cluster: &MockTelegramCluster,
     mode: ChunkFaultMode,
 ) -> (tempfile::TempDir, EngineHandle, Arc<GrammersBackend>) {
+    setup_hooked_engine(cluster, FaultChunkHook { mode }).await
+}
+
+async fn setup_hooked_engine(
+    cluster: &MockTelegramCluster,
+    hook: impl InMemHooks + 'static,
+) -> (tempfile::TempDir, EngineHandle, Arc<GrammersBackend>) {
     let tmp = tempdir().expect("tempdir");
     let data_dir = tmp.path().join("state");
     let app = AppConfig {
@@ -134,7 +141,7 @@ async fn setup_fault_engine(
     let mut cfg = EngineConfig::from_app_config(app).expect("engine cfg");
     cfg.disk.progress_emit_interval = Duration::ZERO;
     cfg.max_chunk_retries = 0;
-    let pool = Arc::new(InMemBackend::with_hooks(1, FaultChunkHook { mode })) as Arc<dyn MediaPool>;
+    let pool = Arc::new(InMemBackend::with_hooks(1, hook)) as Arc<dyn MediaPool>;
     let engine = EngineHandle::open(
         cfg,
         storage,
@@ -345,6 +352,107 @@ async fn premature_eof_and_short_master_chunks_are_integrity_errors() {
     );
     eng_short.shutdown().await.expect("shutdown");
     back_short.shutdown().await;
+}
+
+/// Redirects the first request on DC 1 to DC 4 with `FILE_MIGRATE_4`, then serves `bytes` from
+/// DC 4 once `release` is notified.
+struct MigrateOnceHook {
+    bytes: Vec<u8>,
+    release: Arc<tokio::sync::Notify>,
+}
+
+#[async_trait]
+impl InMemHooks for MigrateOnceHook {
+    async fn on_get_file_chunk(
+        &self,
+        _lease: &LaneLease,
+        location: &FileLocation,
+        offset: u64,
+        limit: i32,
+        _precise: bool,
+        _cdn_supported: bool,
+        _takeout_id: Option<TakeoutSessionId>,
+    ) -> Option<Result<DownloadChunk, ProtocolError>> {
+        if location.dc_id() != 4 {
+            return Some(Err(ProtocolError::FileMigrate { dc_id: 4 }));
+        }
+        self.release.notified().await;
+        self.release.notify_one();
+        let start = (offset as usize).min(self.bytes.len());
+        let end = (start + limit as usize).min(self.bytes.len());
+        Some(Ok(DownloadChunk {
+            offset,
+            bytes: self.bytes[start..end].to_vec(),
+            file_type: "application/octet-stream".into(),
+            mtime: 0,
+        }))
+    }
+}
+
+#[tokio::test]
+async fn file_migrate_persists_the_new_dc_without_touching_the_state() {
+    let cluster = MockTelegramCluster::start().await;
+    let payload = MockTelegramCluster::deterministic_bytes(8_192, 0x2D);
+    let release = Arc::new(tokio::sync::Notify::new());
+    let (tmp, engine, backend) = setup_hooked_engine(
+        &cluster,
+        MigrateOnceHook {
+            bytes: payload.clone(),
+            release: Arc::clone(&release),
+        },
+    )
+    .await;
+    let task_id = tdl_core::TransferId::new();
+    let req = KernelDownloadRequest {
+        task_id: Some(task_id),
+        namespace: Namespace::default(),
+        media: dummy_media(Some(payload.len() as u64), "migrated.bin"),
+        base_dir: tmp.path().join("out"),
+        relative_path: PathBuf::from("migrated.bin"),
+        create_base_dir: true,
+        overwrite: true,
+        restart: false,
+        pause_on_cancel: true,
+        takeout: None,
+    };
+    let eng = engine.clone();
+    let download = tokio::spawn(async move { eng.run_download(req, eng.cancel_token()).await });
+
+    // The worker is parked on DC 4, after persisting the migration.
+    let migrated = tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            if let Ok(Some(task)) = engine.get_task(task_id).await
+                && task.media.as_ref().is_some_and(|m| m.location.dc_id() == 4)
+            {
+                return task;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("the migrated location is persisted");
+    assert_eq!(migrated.state, TransferState::Running);
+    assert_eq!(migrated.attempt, 1);
+    assert_eq!(
+        migrated.media.as_ref().and_then(|m| m.size),
+        Some(payload.len() as u64)
+    );
+
+    release.notify_one();
+    let res = download
+        .await
+        .expect("join")
+        .expect("download completes on DC 4");
+    assert_eq!(
+        Sha256::digest(std::fs::read(&res.destination).expect("read")),
+        Sha256::digest(&payload)
+    );
+    let done = engine.get_task(task_id).await.expect("get").expect("task");
+    assert_eq!(done.state, TransferState::Completed);
+    assert_eq!(done.media.as_ref().map(|m| m.location.dc_id()), Some(4));
+
+    engine.shutdown().await.expect("shutdown");
+    backend.shutdown().await;
 }
 
 /// Awaits `op` on the runtime, canceling `cancel` and failing if it has not finished in time.

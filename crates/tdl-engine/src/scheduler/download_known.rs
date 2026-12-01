@@ -7,7 +7,8 @@ use std::time::Instant;
 
 use bytes::Bytes;
 use tdl_core::{
-    ChunkAlign, ChunkBitmap, ChunkSpec, Namespace, TransferId, TransferState, TransferTask,
+    ChunkAlign, ChunkBitmap, ChunkSpec, MediaDescriptor, Namespace, TransferId, TransferState,
+    TransferTask,
 };
 use tdl_protocol::{CdnRedirectInfo, FileLocation, ProtocolError};
 use tokio::sync::{Mutex, RwLock};
@@ -37,7 +38,8 @@ struct DownloadSharedState {
     part_size: i32,
     align: ChunkAlign,
     total_size: AtomicU64,
-    origin: tdl_core::OriginRef,
+    /// The requested media; its location and size are stale once `location` / `total_size` move.
+    media: MediaDescriptor,
     location: RwLock<FileLocation>,
     cdn_redirect: RwLock<Option<CdnRedirectInfo>>,
     bitmap: Mutex<ChunkBitmap>,
@@ -103,7 +105,7 @@ impl TransferKernel {
             part_size: self.config.app.part_size,
             align: self.config.align,
             total_size: AtomicU64::new(total_size),
-            origin: req.media.origin.clone(),
+            media: req.media.clone(),
             location: RwLock::new(req.media.location.clone()),
             cdn_redirect: RwLock::new(None),
             bitmap: Mutex::new(task.bitmap.clone()),
@@ -448,20 +450,13 @@ impl TransferKernel {
                 }
                 Err(ProtocolError::FileMigrate { dc_id: target_dc }) => {
                     count_file_migrate(&mut migrates, spec.offset)?;
-                    let mut loc_guard = shared.location.write().await;
-                    let updated = loc_guard.with_dc_id(target_dc);
-                    *loc_guard = updated.clone();
-                    drop(loc_guard);
-
-                    let bm = shared.bitmap.lock().await;
-                    if let Ok(Some(mut persisted)) = self.storage.get_task(shared.task_id).await {
-                        if let Some(ref mut med) = persisted.media {
-                            med.location = updated;
-                        }
-                        persisted.bitmap = bm.clone();
-                        persisted.updated_at_ms = now_unix_ms();
-                        let _ = self.storage.upsert_task(&persisted).await;
+                    {
+                        let mut loc_guard = shared.location.write().await;
+                        *loc_guard = loc_guard.with_dc_id(target_dc);
                     }
+                    // Serializes with a file reference refresh persisting its own location.
+                    let _bm = shared.bitmap.lock().await;
+                    let _ = self.persist_download_media(&shared, None).await;
                     continue;
                 }
                 Err(ProtocolError::FileReferenceExpired) => {
