@@ -4,7 +4,7 @@ use std::time::{Duration, UNIX_EPOCH};
 
 use sha2::{Digest as _, Sha256};
 use tdl_core::{AppConfig, Namespace, TransferId, TransferState};
-use tdl_engine::{DiskIoConfig, EngineConfig, EngineError, KernelUploadRequest};
+use tdl_engine::{DiskIoConfig, EngineConfig, EngineError, EngineEvent, KernelUploadRequest};
 use tdl_storage::{StorageHandle, StorageOptions};
 use tdl_testkit::MockTelegramCluster;
 use tempfile::tempdir;
@@ -284,6 +284,94 @@ async fn cancel_task_on_active_upload_transitions_to_canceled() {
         .expect("get_task")
         .expect("task exists");
     assert_eq!(task.state, TransferState::Canceled);
+
+    engine.shutdown().await.expect("shutdown");
+    backend.shutdown().await;
+}
+
+#[tokio::test]
+async fn cancel_all_stops_active_transfers_but_not_later_ones() {
+    let cluster = MockTelegramCluster::start().await;
+    let payload = MockTelegramCluster::deterministic_bytes(2 * 1024 * 1024, 0x4C);
+    let loc = cluster.seed_file(5200, payload.clone()).await;
+    cluster
+        .faults
+        .update(|f| f.chunk_delay = Some(Duration::from_millis(60)))
+        .await;
+    let app = AppConfig {
+        threads: 1,
+        ..AppConfig::default()
+    };
+    let (tmp, engine, backend) = setup_engine(&cluster, app).await;
+    let out_dir = tmp.path().join("out");
+    std::fs::create_dir_all(&out_dir).expect("mkdir");
+
+    // An active download is paused by cancel_all.
+    let active_id = TransferId::new();
+    let req = download_request_for_file(
+        Some(active_id),
+        out_dir.clone(),
+        "active.bin",
+        payload.len() as u64,
+        loc.clone(),
+        true,
+        true,
+    );
+    let mut rx = engine.subscribe();
+    let eng = engine.clone();
+    let active = tokio::spawn(async move { eng.run_download(req, eng.cancel_token()).await });
+    while let Ok(ev) = rx.recv().await {
+        if matches!(ev, EngineEvent::TransferProgress(ref p) if p.task_id == active_id) {
+            break;
+        }
+    }
+    engine.cancel_all().await;
+    let res = active.await.expect("join active");
+    assert!(matches!(res, Err(EngineError::Canceled)), "got {res:?}");
+    let task = engine
+        .get_task(active_id)
+        .await
+        .expect("get_task")
+        .expect("task exists");
+    assert_eq!(task.state, TransferState::Paused);
+
+    // Transfers started after cancel_all run normally, including a resume of the paused one.
+    cluster.faults.update(|f| f.chunk_delay = None).await;
+    let resumed = engine
+        .run_download(
+            download_request_for_file(
+                Some(active_id),
+                out_dir.clone(),
+                "active.bin",
+                payload.len() as u64,
+                loc.clone(),
+                true,
+                true,
+            ),
+            engine.cancel_token(),
+        )
+        .await
+        .expect("resume after cancel_all");
+    assert_eq!(
+        Sha256::digest(std::fs::read(&resumed.destination).expect("read resumed")),
+        Sha256::digest(&payload)
+    );
+    let fresh = engine
+        .run_download(
+            download_request_for_file(
+                None,
+                out_dir,
+                "fresh.bin",
+                payload.len() as u64,
+                loc,
+                true,
+                true,
+            ),
+            engine.cancel_token(),
+        )
+        .await
+        .expect("new download after cancel_all");
+    assert_eq!(fresh.total_bytes, payload.len() as u64);
 
     engine.shutdown().await.expect("shutdown");
     backend.shutdown().await;

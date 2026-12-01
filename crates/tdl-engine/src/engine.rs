@@ -405,8 +405,10 @@ impl EngineHandle {
     }
 
     /// Cooperatively cancels all active in-flight transfers.
+    ///
+    /// Only the transfers running at the time of the call are canceled: the engine stays usable,
+    /// so transfers started afterwards run normally. [`Self::shutdown`] is what stops the engine.
     pub async fn cancel_all(&self) {
-        self.inner.root_cancel.cancel();
         let controls: Vec<Arc<TaskControl>> = self
             .inner
             .active_tasks
