@@ -15,7 +15,7 @@ workspace = true
 tdl-protocol.workspace = true
 
 grammers-crypto.workspace = true
-grammers-tl-types = { version = "0.12.0", features = ["tl-mtproto", "deserializable-functions"] }
+grammers-tl-types = { workspace = true, features = ["deserializable-functions"] }
 
 tokio = { workspace = true, features = ["signal"] }
 tokio-rustls.workspace = true
