@@ -382,10 +382,15 @@ fn flags_override_their_env_variables_even_when_the_env_value_is_invalid() {
     assert!(stderr.contains("threads must be in 1..=64"), "{stderr}");
     let (code, stderr) = run(&["account", "ls"], &[("TDLN_STORAGE", "bolt")]);
     assert_eq!(code, Some(2), "{stderr}");
-    // Boolean variables read the same way as their flags.
-    for value in ["y", "Yes", "0", "off"] {
+    // Boolean variables take the spellings docs/cli.md lists, like every other boolean
+    // variable, and nothing else.
+    for value in ["1", "Yes", "on", "0", "off", "FALSE"] {
         let (code, stderr) = run(&["account", "ls"], &[("TDLN_DEBUG", value)]);
         assert_eq!(code, Some(0), "TDLN_DEBUG={value}: {stderr}");
+    }
+    for value in ["y", "n", "t", "f"] {
+        let (code, stderr) = run(&["account", "ls"], &[("TDLN_DEBUG", value)]);
+        assert_eq!(code, Some(2), "TDLN_DEBUG={value}: {stderr}");
     }
 }
 

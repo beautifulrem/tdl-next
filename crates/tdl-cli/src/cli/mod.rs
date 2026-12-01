@@ -157,7 +157,7 @@ pub struct GlobalArgs {
         long = "debug",
         global = true,
         env = "TDLN_DEBUG",
-        value_parser = clap::builder::BoolishValueParser::new()
+        value_parser = parse_bool_word
     )]
     pub debug: bool,
 
@@ -170,7 +170,7 @@ pub struct GlobalArgs {
         long = "disable-progress-ps",
         global = true,
         env = "TDLN_DISABLE_PROGRESS_PS",
-        value_parser = clap::builder::BoolishValueParser::new()
+        value_parser = parse_bool_word
     )]
     pub disable_progress_ps: bool,
 
@@ -246,4 +246,12 @@ pub enum Commands {
     /// Fallback for unknown subcommands (including blocked legacy extensions)
     #[command(external_subcommand)]
     External(Vec<OsString>),
+}
+
+/// Parses a boolean flag value or its `TDLN_*` variable with the spellings `docs/cli.md`
+/// lists (`1`/`true`/`yes`/`on`, `0`/`false`/`no`/`off`), the same words
+/// [`tdl_core::parse_env_bool`] accepts for variables without a flag.
+fn parse_bool_word(raw: &str) -> Result<bool, String> {
+    tdl_core::parse_env_bool(raw, "the value")
+        .map_err(|_| "expected one of 1, true, yes, on, 0, false, no, off".to_string())
 }
