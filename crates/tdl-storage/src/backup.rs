@@ -2,11 +2,8 @@ use std::collections::BTreeMap;
 use std::fmt;
 use std::fs::File;
 use std::io::{Read, Seek, SeekFrom};
-use std::net::{SocketAddr, SocketAddrV4, SocketAddrV6};
 use std::path::Path;
 
-use base64::Engine as _;
-use base64::engine::general_purpose::STANDARD;
 use chacha20poly1305::aead::{Aead, KeyInit, Payload};
 use chacha20poly1305::{ChaCha20Poly1305, Key, Nonce};
 use serde::{Deserialize, Serialize};
@@ -18,7 +15,10 @@ use crate::error::StorageError;
 use crate::fs_sec::{atomic_write_secure, reject_symlink_entry};
 use crate::handle::StorageHandle;
 use crate::models::{CachedPeerRecord, DcEndpointRecord};
-use crate::secrets::{AccountCredentials, SecretStore, derive_argon2_key, run_secret_blocking};
+use crate::secrets::{
+    AccountCredentials, SecretStore, decode_auth_keys_b64, derive_argon2_key, encode_auth_keys_b64,
+    run_secret_blocking,
+};
 use crate::writer::{PreparedNamespaceImport, PreparedSessionMeta};
 
 /// Native backup JSON bundle format version.
@@ -342,9 +342,7 @@ impl BackupManager {
                     .proxy_password
                     .as_ref()
                     .map(|p| p.as_str().to_string());
-                for (&dc_id, key) in &creds.dc_auth_keys {
-                    dc_auth_keys_b64.insert(dc_id, STANDARD.encode(key.as_ref()));
-                }
+                dc_auth_keys_b64 = encode_auth_keys_b64(&creds.dc_auth_keys);
             }
 
             let dc_endpoints = storage.list_dc_endpoints(ns).await?;
@@ -509,8 +507,9 @@ fn stage_bundle_import(
             )));
         }
 
+        let context = format!(" for namespace '{namespace}'");
         for ep in &entry.dc_endpoints {
-            validate_dc_endpoint(ep, &namespace)?;
+            ep.parse_addrs(&context, StorageError::BackupFormat)?;
         }
 
         let has_secrets = !entry.dc_auth_keys_b64.is_empty()
@@ -540,63 +539,25 @@ fn stage_bundle_import(
     Ok(staged)
 }
 
-fn validate_dc_endpoint(ep: &DcEndpointRecord, ns: &Namespace) -> Result<(), StorageError> {
-    ep.ipv4.parse::<SocketAddrV4>().map_err(|e| {
-        StorageError::BackupFormat(format!(
-            "invalid DC {} ipv4 '{}' for namespace '{ns}': {e}",
-            ep.dc_id, ep.ipv4
-        ))
-    })?;
-    ep.ipv6.parse::<SocketAddrV6>().map_err(|e| {
-        StorageError::BackupFormat(format!(
-            "invalid DC {} ipv6 '{}' for namespace '{ns}': {e}",
-            ep.dc_id, ep.ipv6
-        ))
-    })?;
-    if let Some(ref addr) = ep.media_only_addr {
-        addr.parse::<SocketAddr>().map_err(|e| {
-            StorageError::BackupFormat(format!(
-                "invalid DC {} media_only_addr '{addr}' for namespace '{ns}': {e}",
-                ep.dc_id
-            ))
-        })?;
-    }
-    if let Some(ref addr) = ep.cdn_addr {
-        addr.parse::<SocketAddr>().map_err(|e| {
-            StorageError::BackupFormat(format!(
-                "invalid DC {} cdn_addr '{addr}' for namespace '{ns}': {e}",
-                ep.dc_id
-            ))
-        })?;
-    }
-    Ok(())
-}
-
 fn resolve_profile_and_credentials(
     namespace: &Namespace,
     entry: &NamespaceBackupEntry,
     has_secrets: bool,
 ) -> Result<(String, Option<i32>, Option<AccountCredentials>), StorageError> {
     let profile = match entry.app_kind.as_str() {
-        "builtin" => {
+        kind @ ("builtin" | "desktop") => {
             if let Some(id) = entry.api_id
                 && id <= 0
             {
                 return Err(StorageError::BackupFormat(format!(
-                    "invalid api_id {id} for builtin namespace '{namespace}'"
+                    "invalid api_id {id} for {kind} namespace '{namespace}'"
                 )));
             }
-            AppProfile::builtin()
-        }
-        "desktop" => {
-            if let Some(id) = entry.api_id
-                && id <= 0
-            {
-                return Err(StorageError::BackupFormat(format!(
-                    "invalid api_id {id} for desktop namespace '{namespace}'"
-                )));
+            if kind == "builtin" {
+                AppProfile::builtin()
+            } else {
+                AppProfile::desktop()
             }
-            AppProfile::desktop()
         }
         "custom" => {
             let id = entry.api_id.ok_or_else(|| {
@@ -639,23 +600,11 @@ fn resolve_profile_and_credentials(
         return Ok((app_kind, api_id, None));
     }
 
-    let mut dc_auth_keys = BTreeMap::new();
-    for (&dc_id, b64) in &entry.dc_auth_keys_b64 {
-        let decoded = Zeroizing::new(STANDARD.decode(b64).map_err(|e| {
-            StorageError::BackupFormat(format!(
-                "invalid base64 auth_key for DC {dc_id} in namespace '{namespace}': {e}"
-            ))
-        })?);
-        if decoded.len() != 256 {
-            return Err(StorageError::BackupFormat(format!(
-                "auth_key for DC {dc_id} in namespace '{namespace}' has length {} (expected 256)",
-                decoded.len()
-            )));
-        }
-        let mut arr = Zeroizing::new([0u8; 256]);
-        arr.copy_from_slice(&decoded);
-        dc_auth_keys.insert(dc_id, arr);
-    }
+    let dc_auth_keys = decode_auth_keys_b64(
+        &entry.dc_auth_keys_b64,
+        &format!(" in namespace '{namespace}'"),
+        StorageError::BackupFormat,
+    )?;
 
     let app_hash = Zeroizing::new(
         entry

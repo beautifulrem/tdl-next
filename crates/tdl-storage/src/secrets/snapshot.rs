@@ -35,6 +35,13 @@ fn split_session_snapshot(
     let mut dc_auth_keys: BTreeMap<i32, Zeroizing<[u8; 256]>> = BTreeMap::new();
     let mut endpoint_map: BTreeMap<i32, DcEndpointRecord> = BTreeMap::new();
 
+    let endpoint = |dc_id, ipv4: String, ipv6: String| DcEndpointRecord {
+        dc_id,
+        ipv4,
+        ipv6,
+        media_only_addr: None,
+        cdn_addr: None,
+    };
     for dc in &snapshot.dc_options {
         if let Some(ref hex) = dc.auth_key_hex {
             let key = decode_hex_256_zeroizing(hex)?;
@@ -42,43 +49,22 @@ fn split_session_snapshot(
         }
         endpoint_map.insert(
             dc.id,
-            DcEndpointRecord {
-                dc_id: dc.id,
-                ipv4: dc.ipv4.to_string(),
-                ipv6: dc.ipv6.to_string(),
-                media_only_addr: snapshot
-                    .media_only_endpoints
-                    .get(&dc.id)
-                    .map(ToString::to_string),
-                cdn_addr: snapshot.cdn_endpoints.get(&dc.id).map(ToString::to_string),
-            },
+            endpoint(dc.id, dc.ipv4.to_string(), dc.ipv6.to_string()),
         );
     }
-
+    // A DC that only has a media-only or CDN address gets unspecified regular addresses.
+    let unspecified = |dc_id| endpoint(dc_id, "0.0.0.0:0".to_string(), "[::]:0".to_string());
     for (&dc_id, addr) in &snapshot.media_only_endpoints {
         endpoint_map
             .entry(dc_id)
-            .and_modify(|e| e.media_only_addr = Some(addr.to_string()))
-            .or_insert_with(|| DcEndpointRecord {
-                dc_id,
-                ipv4: "0.0.0.0:0".to_string(),
-                ipv6: "[::]:0".to_string(),
-                media_only_addr: Some(addr.to_string()),
-                cdn_addr: None,
-            });
+            .or_insert_with(|| unspecified(dc_id))
+            .media_only_addr = Some(addr.to_string());
     }
-
     for (&dc_id, addr) in &snapshot.cdn_endpoints {
         endpoint_map
             .entry(dc_id)
-            .and_modify(|e| e.cdn_addr = Some(addr.to_string()))
-            .or_insert_with(|| DcEndpointRecord {
-                dc_id,
-                ipv4: "0.0.0.0:0".to_string(),
-                ipv6: "[::]:0".to_string(),
-                media_only_addr: None,
-                cdn_addr: Some(addr.to_string()),
-            });
+            .or_insert_with(|| unspecified(dc_id))
+            .cdn_addr = Some(addr.to_string());
     }
 
     let app_kind = StorageHandle::app_kind_label(app_profile).to_string();
@@ -130,35 +116,13 @@ fn rehydrate_session_snapshot(
     let mut cdn_endpoints = HashMap::new();
 
     for ep in meta.dc_endpoints {
-        let ipv4: std::net::SocketAddrV4 = ep.ipv4.parse().map_err(|e| {
-            StorageError::DatabaseCorrupted(format!(
-                "invalid DC {} ipv4 '{}': {e}",
-                ep.dc_id, ep.ipv4
-            ))
-        })?;
-        let ipv6: std::net::SocketAddrV6 = ep.ipv6.parse().map_err(|e| {
-            StorageError::DatabaseCorrupted(format!(
-                "invalid DC {} ipv6 '{}': {e}",
-                ep.dc_id, ep.ipv6
-            ))
-        })?;
-        if let Some(ref m_addr) = ep.media_only_addr {
-            let parsed = m_addr.parse().map_err(|e| {
-                StorageError::DatabaseCorrupted(format!(
-                    "invalid DC {} media_only addr '{}': {e}",
-                    ep.dc_id, m_addr
-                ))
-            })?;
-            media_only_endpoints.insert(ep.dc_id, parsed);
+        let addrs = ep.parse_addrs("", StorageError::DatabaseCorrupted)?;
+        let (ipv4, ipv6) = (addrs.ipv4, addrs.ipv6);
+        if let Some(addr) = addrs.media_only {
+            media_only_endpoints.insert(ep.dc_id, addr);
         }
-        if let Some(ref c_addr) = ep.cdn_addr {
-            let parsed = c_addr.parse().map_err(|e| {
-                StorageError::DatabaseCorrupted(format!(
-                    "invalid DC {} cdn addr '{}': {e}",
-                    ep.dc_id, c_addr
-                ))
-            })?;
-            cdn_endpoints.insert(ep.dc_id, parsed);
+        if let Some(addr) = addrs.cdn {
+            cdn_endpoints.insert(ep.dc_id, addr);
         }
 
         let auth_key_hex = creds

@@ -1,4 +1,6 @@
+use std::net::{AddrParseError, SocketAddr, SocketAddrV4, SocketAddrV6};
 use std::path::PathBuf;
+use std::str::FromStr;
 use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
@@ -119,6 +121,52 @@ pub struct DcEndpointRecord {
     pub ipv6: String,
     pub media_only_addr: Option<String>,
     pub cdn_addr: Option<String>,
+}
+
+/// Socket addresses parsed out of a [`DcEndpointRecord`].
+pub(crate) struct DcEndpointAddrs {
+    pub(crate) ipv4: SocketAddrV4,
+    pub(crate) ipv6: SocketAddrV6,
+    pub(crate) media_only: Option<SocketAddr>,
+    pub(crate) cdn: Option<SocketAddr>,
+}
+
+impl DcEndpointRecord {
+    /// Parses every stored address. A failure becomes `err("invalid DC <id> <column> '<value>'
+    /// <context>: <reason>")`, so callers pick the error variant and where the record came from.
+    pub(crate) fn parse_addrs(
+        &self,
+        context: &str,
+        err: fn(String) -> StorageError,
+    ) -> Result<DcEndpointAddrs, StorageError> {
+        let optional = |column, value: &Option<String>| {
+            value
+                .as_deref()
+                .map(|addr| self.parse_addr(column, addr, context, err))
+                .transpose()
+        };
+        Ok(DcEndpointAddrs {
+            ipv4: self.parse_addr("ipv4", &self.ipv4, context, err)?,
+            ipv6: self.parse_addr("ipv6", &self.ipv6, context, err)?,
+            media_only: optional("media_only_addr", &self.media_only_addr)?,
+            cdn: optional("cdn_addr", &self.cdn_addr)?,
+        })
+    }
+
+    fn parse_addr<T: FromStr<Err = AddrParseError>>(
+        &self,
+        column: &str,
+        value: &str,
+        context: &str,
+        err: fn(String) -> StorageError,
+    ) -> Result<T, StorageError> {
+        value.parse().map_err(|e| {
+            err(format!(
+                "invalid DC {} {column} '{value}'{context}: {e}",
+                self.dc_id
+            ))
+        })
+    }
 }
 
 /// Outcome summary returned by [`crate::StorageHandle::reconcile_on_startup`].

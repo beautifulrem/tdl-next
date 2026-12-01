@@ -177,10 +177,7 @@ impl Drop for AccountCredentialsDto {
 
 impl AccountCredentialsDto {
     pub(super) fn from_domain(creds: &AccountCredentials) -> Self {
-        let mut dc_auth_keys_b64 = BTreeMap::new();
-        for (&dc_id, key) in &creds.dc_auth_keys {
-            dc_auth_keys_b64.insert(dc_id, STANDARD.encode(key.as_ref()));
-        }
+        let dc_auth_keys_b64 = encode_auth_keys_b64(&creds.dc_auth_keys);
         Self {
             namespace: creds.namespace.to_string(),
             user_id: creds.user_id,
@@ -197,23 +194,8 @@ impl AccountCredentialsDto {
 
     pub(super) fn into_domain(self) -> Result<AccountCredentials, StorageError> {
         let namespace = Namespace::new(&self.namespace)?;
-        let mut dc_auth_keys = BTreeMap::new();
-        for (&dc_id, b64) in &self.dc_auth_keys_b64 {
-            let decoded = Zeroizing::new(
-                STANDARD
-                    .decode(b64)
-                    .map_err(|e| StorageError::VaultCorrupted(format!("bad auth_key b64: {e}")))?,
-            );
-            if decoded.len() != 256 {
-                return Err(StorageError::VaultCorrupted(format!(
-                    "auth_key for DC {dc_id} has length {} (expected 256)",
-                    decoded.len()
-                )));
-            }
-            let mut arr = Zeroizing::new([0u8; 256]);
-            arr.copy_from_slice(&decoded);
-            dc_auth_keys.insert(dc_id, arr);
-        }
+        let dc_auth_keys =
+            decode_auth_keys_b64(&self.dc_auth_keys_b64, "", StorageError::VaultCorrupted)?;
         Ok(AccountCredentials {
             namespace,
             user_id: self.user_id,
@@ -227,6 +209,42 @@ impl AccountCredentialsDto {
                 .map(|p| Zeroizing::new(p.clone())),
         })
     }
+}
+
+/// Base64-encodes each DC's `auth_key`; whoever owns the result must zeroize it on drop.
+pub(crate) fn encode_auth_keys_b64(
+    keys: &BTreeMap<i32, Zeroizing<[u8; 256]>>,
+) -> BTreeMap<i32, String> {
+    keys.iter()
+        .map(|(&dc_id, key)| (dc_id, STANDARD.encode(key.as_ref())))
+        .collect()
+}
+
+/// Decodes base64 `auth_key`s, each of which must be exactly 256 bytes. A failure becomes
+/// `err` of a message naming the DC followed by `context`.
+pub(crate) fn decode_auth_keys_b64(
+    keys_b64: &BTreeMap<i32, String>,
+    context: &str,
+    err: fn(String) -> StorageError,
+) -> Result<BTreeMap<i32, Zeroizing<[u8; 256]>>, StorageError> {
+    let mut keys = BTreeMap::new();
+    for (&dc_id, b64) in keys_b64 {
+        let decoded = Zeroizing::new(STANDARD.decode(b64).map_err(|e| {
+            err(format!(
+                "invalid base64 auth_key for DC {dc_id}{context}: {e}"
+            ))
+        })?);
+        if decoded.len() != 256 {
+            return Err(err(format!(
+                "auth_key for DC {dc_id}{context} has length {} (expected 256)",
+                decoded.len()
+            )));
+        }
+        let mut key = Zeroizing::new([0u8; 256]);
+        key.copy_from_slice(&decoded);
+        keys.insert(dc_id, key);
+    }
+    Ok(keys)
 }
 
 pub(crate) async fn run_secret_blocking<F, T>(f: F) -> Result<T, StorageError>
