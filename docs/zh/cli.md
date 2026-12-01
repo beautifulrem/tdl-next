@@ -67,6 +67,8 @@
 | `TDLN_DISABLE_KEYRING` | 强制使用加密的 `vault.enc` 存放密钥，不使用系统钥匙串。 |
 | `TDLN_VAULT_PASSPHRASE` | 通过 Argon2id 从该口令派生 `vault.enc` 的加密密钥。 |
 | `TDLN_UPDATE_BASE_URL` | 覆盖 `tdln update` 使用的 GitHub API 基础 URL；此时该命令不识别系统代理。 |
+| `TDLN_NO_UPDATE_CHECK` | 布尔值；为真时不检查、也不提示新版本（见[新版本提示](#新版本提示)）。设置了 `CI` 时效果相同。 |
+| `TDLN_INSTALL_CHANNEL` | 这份 tdln 的安装方式：`standalone`、`npm`、`pnpm`、`bun`、`yarn`、`cargo`、`homebrew`、`docker` 或 `source`。新版本提示和 `tdln update` 据此给出对应的更新命令。npm 启动器和容器镜像会设置它；未设置时 tdln 根据二进制所在路径判断。 |
 | `TDLN_BINARY_PATH` | 覆盖 `tdl-next` npm 启动器解析到的原生二进制路径。 |
 | `GITHUB_TOKEN` | `tdln update` 访问 GitHub API 时使用的认证令牌（只通过 HTTPS 发送到 `api.github.com`）。 |
 
@@ -217,9 +219,31 @@ tdln recover -f FILE [--passphrase PASSPHRASE]
 
 ```text
 tdln update [--dry-run] [-y] [-v TAG] [-f]
+tdln update --notify on|off
 ```
 
-检查或安装来自 `beautifulrem/tdl-next` 的已验证版本（`--dry-run`、`-y`/`--yes`、`-v`/`--version <TAG>`、`-f`/`--force`）。
+检查或安装来自 `beautifulrem/tdl-next` 的已验证版本（`--dry-run`、`-y`/`--yes`、`-v`/`--version <TAG>`、`-f`/`--force`）。通过 npm、pnpm、Bun、Yarn、Cargo 或 Homebrew 安装的副本归该工具管理：`tdln update` 只打印该工具的更新命令，不替换二进制；加 `--force` 仍会替换。`--notify off` 为当前数据目录关闭[新版本提示](#新版本提示)，`--notify on` 重新打开（配合 `--json` 输出 `{"notify": true|false}`）。
+
+#### 新版本提示
+
+在会留下结果供阅读的命令（`login`、`account`、`logout`、`dl`、`up`、`fwd`、`chat`、`backup`、`recover`、`doctor`）结束后，如果有更新的稳定版，tdln 会提示一次。它最多每天向 GitHub 查询一次（查询失败后隔一小时再试），查询在独立的后台进程中进行，任何命令都不会因此等待网络，结果在下一次命令时显示。只看最新的稳定版，从不考虑草稿和预发布版本。提示内容取决于安装方式：
+
+| 安装方式 | 提示 |
+|---|---|
+| 发布归档或安装脚本 | 询问 `Update now? [y/N]`。`y` 按 `tdln update` 的同样校验安装该版本，`n` 不再提示该版本，其他回答则第二天再问。 |
+| npm、pnpm、Bun、Yarn | 打印该工具的命令，例如 `npm install -g tdl-next@latest`。 |
+| Cargo | 打印 `cargo install --locked --git https://github.com/beautifulrem/tdl-next.git --tag vX.Y.Z tdl-cli`。 |
+| Homebrew | 打印 `brew upgrade <formula>`。 |
+| 源码构建（`target/release`） | 打印 `git pull && cargo build --release --locked --bin tdln`。 |
+| 容器镜像 | 不提示；请拉取新镜像。 |
+
+同一版本每天最多提示一次。以下情况既不提示也不查询：
+
+- stdin、stdout 或 stderr 不是终端，或输出为 JSON（`--json`、`--jsonl`、`ls -o json|jsonl`）；
+- 命令是 `update`、`version`、`completion`、`extension`、`tui`（它有[自己的横幅](tui.md#新版本)）或 `dl --serve`；
+- `TDLN_NO_UPDATE_CHECK` 为真，`CI` 设为 `0`/`false`/`no`/`off` 以外的值，或执行过 `tdln update --notify off`。
+
+提示从不改变命令的输出和退出码。查询使用命令本身的代理与 CA 设置以及 `TDLN_UPDATE_BASE_URL`，不发送任何账号数据，状态保存在数据目录中的 `update-check.json`。
 
 ### tdln doctor
 
@@ -271,7 +295,7 @@ tdln extension remove NAME... [--dry-run]
 | `chat export` | `chat_id`, `output_path`, `exported_count` |
 | `chat users` | `chat_id`, `output_path`, `users_count`, `admins_count`, `kicked_count`, `banned_count`, `bots_count`, `skipped_buckets` |
 | `backup` / `recover` | `output_path`, `encrypted`, `namespaces_exported`, `bytes_written` / `namespaces_imported`, `sessions_imported`, `peers_imported` |
-| `update` | `check`（`current_version`, `latest_version`, `asset_name`, `asset_url`, `checksum_url`, `signature_url`, `update_available`, `forced`）；实际更新时另含 `updated`, `binary_path`, `sha256_hex`, `signature_verified` |
+| `update` | `check`（`current_version`, `latest_version`, `asset_name`, `asset_url`, `checksum_url`, `signature_url`, `update_available`, `forced`）；实际更新时另含 `updated`, `binary_path`, `sha256_hex`, `signature_verified`；`--notify` 输出 `notify` |
 | `doctor` | `version`, `healthy`, `config`, `storage`, `secrets`, `pool`, `ntp`, `connectivity`, `network_probe` |
 | `extension list` | `deprecated`, `execution_blocked`, `extensions_dir`, `legacy_entries`, `guidance` |
 | `version` | `name`（`"tdln"`）, `version`, `os`, `arch`, `repository` |

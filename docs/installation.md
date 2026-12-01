@@ -172,4 +172,13 @@ tdln update --yes                     # Apply non-interactively
 tdln update --version v0.1.0 --force  # Pin or reinstall a specific tag
 ```
 
-For npm, Cargo, or Docker installations, upgrade with `npm update -g tdl-next`, `cargo install`, or `docker pull`.
+Other installs update through the tool that installed them. `tdln update` prints that tool's command instead of replacing a binary the tool manages (`--force` replaces it anyway):
+
+| Installed with | Update with |
+|---|---|
+| npm | `npm install -g tdl-next@latest` |
+| pnpm / Bun / Yarn | `pnpm add -g tdl-next@latest` / `bun add -g tdl-next@latest` / `yarn global add tdl-next@latest` |
+| Cargo | `cargo install --locked --git https://github.com/beautifulrem/tdl-next.git --tag vX.Y.Z tdl-cli` |
+| Docker | `docker pull ghcr.io/beautifulrem/tdl-next:latest` |
+
+On a terminal, tdln also mentions a newer stable release after a command and in the TUI, at most once a day, with the right one of these commands (release-archive installs are asked whether to update now). See [Release notices](cli.md#release-notices); `tdln update --notify off` or `TDLN_NO_UPDATE_CHECK=1` turns them off.

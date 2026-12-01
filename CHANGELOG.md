@@ -6,7 +6,15 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+### Added
+
+- On a terminal, a newer stable release is mentioned after a command, at most once a day. A release-archive install is asked whether to update now; npm, pnpm, Bun, Yarn, Cargo, Homebrew, and source builds get the exact command for how they were installed; containers stay quiet. The check runs in a background process and never changes a command's output or exit code. JSON output, pipes, CI, and `TDLN_NO_UPDATE_CHECK` turn it off, and `tdln update --notify off|on` saves the switch.
+- TUI: a banner offers a newer stable release. `u` opens a dialog that installs it while transfers keep running (and says a restart is needed) or shows the update command for the install channel; `U` hides the banner.
+- `TDLN_INSTALL_CHANNEL` names how tdln was installed. The npm launcher and the container images set it.
+
 ### Changed
+
+- `tdln update` points npm, pnpm, Bun, Yarn, Cargo, and Homebrew installs at their own update command instead of replacing a binary that tool manages; `--force` still replaces it.
 
 - `--storage type=sqlite,path=<PATH>` prints a warning that `path` is ignored: the database has always lived in the data directory (`TDLN_DATA_DIR`), and the docs no longer claim otherwise.
 - The desktop (`tdata`) login receipt shows `@username` like the other login methods.
