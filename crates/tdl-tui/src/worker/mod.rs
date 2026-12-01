@@ -11,7 +11,8 @@ use std::time::Duration;
 
 use tdl_core::{AppProfile, Namespace, TransferId};
 use tdl_engine::{
-    CancelToken, EngineEvent, EngineHandle, TdataAccountSelector, TdataImportOptions, inspect_tdata,
+    AuthSessionInfo, CancelToken, EngineEvent, EngineHandle, TdataAccountSelector,
+    TdataImportOptions, inspect_tdata,
 };
 use tdl_protocol::{GrammersBackend, HistoryQuery};
 use tdl_storage::StorageHandle;
@@ -24,7 +25,6 @@ use queries::{
     InFlightReset, RefreshGate, load_dialogs, refresh_accounts, refresh_network,
     refresh_network_metrics, refresh_tasks_and_history,
 };
-use rebind::build_engine_for_namespace;
 
 const CMD_CHANNEL_CAP: usize = 128;
 const UPDATE_CHANNEL_CAP: usize = 256;
@@ -342,11 +342,7 @@ impl Worker {
     ) {
         self.spawn(move |c| async move {
             match c.engine.login_code_complete(&token, &code).await {
-                Ok(tdl_engine::LoginStepOutcome::Success(info)) => {
-                    c.send(WorkerUpdate::AuthCompleted(info)).await;
-                    refresh_accounts(&c).await;
-                    load_dialogs(&c).await;
-                }
+                Ok(tdl_engine::LoginStepOutcome::Success(info)) => signed_in(&c, info).await,
                 Ok(tdl_engine::LoginStepOutcome::PasswordRequired(challenge)) => {
                     let namespace = c.ns.clone();
                     c.send(WorkerUpdate::AuthPasswordRequired {
@@ -367,11 +363,7 @@ impl Worker {
     ) {
         self.spawn(move |c| async move {
             match c.engine.login_password(&challenge, &password).await {
-                Ok(info) => {
-                    c.send(WorkerUpdate::AuthCompleted(info)).await;
-                    refresh_accounts(&c).await;
-                    load_dialogs(&c).await;
-                }
+                Ok(info) => signed_in(&c, info).await,
                 Err(err) => c.send(login_failed(&c, &err)).await,
             }
         });
@@ -459,22 +451,6 @@ impl Worker {
             refresh_accounts(&c).await;
             load_dialogs(&c).await;
         });
-    }
-
-    async fn build_engine_for(
-        &self,
-        ns: &Namespace,
-    ) -> Result<(Arc<EngineHandle>, Arc<GrammersBackend>), String> {
-        build_engine_for_namespace(
-            self.ctx.engine.config(),
-            &self.base_app_profile,
-            self.ntp.as_deref(),
-            &self.ctx.storage,
-            self.ctx.engine.secrets(),
-            ns,
-            &self.cancel,
-        )
-        .await
     }
 
     async fn swap_engine_backend(
@@ -591,17 +567,7 @@ impl Worker {
         let temp = if target_is_active {
             None
         } else if let Some(target) = ns.as_ref() {
-            build_engine_for_namespace(
-                self.ctx.engine.config(),
-                &self.base_app_profile,
-                self.ntp.as_deref(),
-                &self.ctx.storage,
-                self.ctx.engine.secrets(),
-                target,
-                &self.cancel,
-            )
-            .await
-            .ok()
+            self.build_engine_for(target).await.ok()
         } else {
             None
         };
@@ -719,6 +685,13 @@ const QUIESCE_DRAIN: Duration = Duration::from_secs(2);
 /// The same wait when the worker exits. A cancelled download settles within milliseconds;
 /// a hung Telegram read would otherwise hold quitting up for the whole drain.
 pub(crate) const EXIT_DRAIN: Duration = Duration::from_millis(200);
+
+/// Publishes a finished sign-in, then loads the signed-in account's list and chats.
+async fn signed_in(c: &Ctx, info: AuthSessionInfo) {
+    c.send(WorkerUpdate::AuthCompleted(info)).await;
+    refresh_accounts(c).await;
+    load_dialogs(c).await;
+}
 
 fn login_failed(c: &Ctx, err: &tdl_engine::EngineError) -> WorkerUpdate {
     let message = match err {
