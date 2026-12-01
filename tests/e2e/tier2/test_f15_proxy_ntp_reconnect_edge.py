@@ -14,7 +14,7 @@ from harness.mock_dc_client import (
     MockSocks5Server,
     MultiDcMockCluster,
 )
-from helpers_state import seed_authenticated_env, seed_mock_media
+from helpers_state import assert_no_secrets_in_tree, seed_authenticated_env, seed_mock_media
 
 if TYPE_CHECKING:
     from conftest import Sandbox
@@ -40,7 +40,10 @@ def test_f15_t2_https_proxy_strict_tls_rejects_self_signed_cert(
     runner: TdlRunner,
     sandbox: Sandbox,
 ) -> None:
-    with MultiDcMockCluster() as cluster, MockHttpProxyServer(use_tls=True) as https_proxy:
+    with (
+        MultiDcMockCluster() as cluster,
+        MockHttpProxyServer(auth_credentials=("pxu", "pxsecret99"), use_tls=True) as https_proxy,
+    ):
         env = seed_authenticated_env(cluster, sandbox, tdl_bin)
         seed_mock_media(cluster, file_id=15201, file_name="tls_reject.bin", size=4096, msg_id=11)
 
@@ -65,6 +68,10 @@ def test_f15_t2_https_proxy_strict_tls_rejects_self_signed_cert(
         assert len(https_proxy.accepted_targets) == 0
         assert list(dl_dir.iterdir()) == []
         assert "panicked at" not in (res.stdout + res.stderr).lower()
+        assert "pxsecret99" not in res.stdout
+        assert "pxsecret99" not in res.stderr
+
+    assert_no_secrets_in_tree(sandbox.root, ["pxsecret99"])
 
 
 def test_f15_t2_socks5_auth_failure_rejected_cleanly(

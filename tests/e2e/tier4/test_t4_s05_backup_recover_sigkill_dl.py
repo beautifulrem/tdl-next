@@ -132,5 +132,18 @@ def test_t4_s05_backup_recover_and_resumed_dl(
             finals = non_part_files(dl_dir)
             assert len(finals) == 1
             assert sha256_file(finals[0]) == expected_sha
+
+            # 4. A backup taken after the SIGKILL'd and resumed download is still 0600,
+            # and the recovered databases kept their permissions, WAL mode and integrity.
+            rebackup = clean_sb.workdir / "after_resume.backup.tdln"
+            clean_runner.run(["backup", "-d", str(rebackup)], env=clean_env, check=True)
+            assert_mode_secure(rebackup, expected_file_mode=0o600, expected_dir_mode=None)
+            raw_rebackup = zstd.ZstdDecompressor().decompress(rebackup.read_bytes())
+            assert b"default" in raw_rebackup and b"work" in raw_rebackup
+            for db in find_sqlite_dbs(clean_sb):
+                assert_mode_secure(db, expected_file_mode=0o600, expected_dir_mode=0o700)
+                journal, integrity = inspect_sqlite_wal_and_integrity(db)
+                assert journal == "wal"
+                assert integrity == "ok"
         finally:
             clean_runner.cleanup()

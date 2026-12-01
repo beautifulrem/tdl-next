@@ -328,6 +328,7 @@ def test_f19_t2_mutually_exclusive_flags_corrupt_json_and_unwritable_dir(
             env=env,
         )
         assert res_bad_json.returncode != 0
+        assert "panicked at" not in (res_bad_json.stdout + res_bad_json.stderr).lower()
 
         if os.geteuid() != 0:
             os.chmod(ro_dir, 0o555)

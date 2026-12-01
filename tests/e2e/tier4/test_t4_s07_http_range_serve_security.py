@@ -113,11 +113,12 @@ def test_t4_s07_http_range_serve_auth_idor_sanitized_disposition_and_sigterm(
                 assert hdr_r.get("content-range") == f"bytes {start}-{end}/{len(mock_file.data)}"
                 assert body_r == mock_file.data[start : end + 1]
 
-            st_416, _, _ = http_request(
-                f"{srv.base_url}/2001/11",
-                headers=srv.auth_headers({"Range": "bytes=9999999-10000000"}),
-            )
-            assert st_416 == 416
+            for out_of_range in ("bytes=9999999-10000000", "bytes=99999999-"):
+                st_416, _, _ = http_request(
+                    f"{srv.base_url}/2001/11",
+                    headers=srv.auth_headers({"Range": out_of_range}),
+                )
+                assert st_416 == 416, f"Expected 416 for {out_of_range}, got {st_416}"
 
         assert srv.result is not None
         assert "panicked at" not in srv.result.stderr

@@ -80,6 +80,24 @@ def test_f25_t2_blocks_unsigned_remote_github_extension_install(
         assert len(proxy.accepted_targets) == 0
         assert not (sandbox.home / ".tdl-next" / "extensions" / "tdl-whoami").exists()
 
+    # An install whose name matches a planted legacy extension must not run it either,
+    # nor leave raw session material in TMPDIR.
+    isolated_tmp = sandbox.root / "install_tmp"
+    isolated_tmp.mkdir(parents=True, exist_ok=True)
+    ext_dir = sandbox.home / ".tdl-next" / "extensions" / "tdl-evil"
+    ext_dir.mkdir(parents=True, exist_ok=True)
+    exec_marker = sandbox.workdir / "evil_exec.marker"
+    ext_bin = ext_dir / "tdl-evil"
+    ext_bin.write_text(f"#!/bin/sh\ntouch {str(exec_marker)!r}\n", encoding="utf-8")
+    os.chmod(ext_bin, 0o755)
+
+    res_evil = runner.run(
+        ["ext", "install", "owner/tdl-evil"], env={"TMPDIR": str(isolated_tmp)}
+    )
+    assert res_evil.returncode != 0
+    assert not exec_marker.exists(), "Installing over a planted extension must not execute it"
+    assert list(isolated_tmp.iterdir()) == []
+
 
 def test_f25_t2_blocks_local_arbitrary_binary_extension_install_and_execution(
     runner: TdlRunner,

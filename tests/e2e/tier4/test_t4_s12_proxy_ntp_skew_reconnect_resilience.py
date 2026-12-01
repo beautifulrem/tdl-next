@@ -128,3 +128,4 @@ def test_t4_s12_socks5_auth_ntp_skew_and_tcp_rst_resilience_dl_and_up(
             for fid in cluster.state.uploaded_parts
         }
         assert uploaded_shas == {up_sha_a, up_sha_b}
+        assert len(cluster.state.sent_media) == 2

@@ -48,6 +48,7 @@ def test_f13_t2_rejects_dotdot_traversal_in_template(
                 env=env,
             )
             assert res.returncode != 0, f"Expected traversal template {tmpl!r} to be rejected"
+            assert "panicked at" not in res.stderr.lower()
             assert outside_secret.read_bytes() == b"KEEP"
             assert not (sandbox.workdir / "outside").exists()
 
@@ -155,6 +156,7 @@ def test_f13_t2_rejects_symlink_escape_directory_and_file(
             env=env,
         )
         assert res_dir.returncode != 0
+        assert "panicked at" not in res_dir.stderr.lower()
         assert secret_file.read_bytes() == b"OUTSIDE_SECRET_DO_NOT_OVERWRITE"
 
         file_link = dl_dir / "2001_11_evil.bin"
@@ -176,6 +178,7 @@ def test_f13_t2_sanitizes_windows_reserved_chars_and_device_names(
         (11, 13205, 'a<b>c:d"e/f\\g|h?i*j.txt', 101),
         (12, 13206, "CON.txt", 102),
         (13, 13207, "NUL", 103),
+        (14, 13208, "PRN", 104),
     ]
     with MultiDcMockCluster() as cluster:
         env = seed_authenticated_env(cluster, sandbox, tdl_bin)

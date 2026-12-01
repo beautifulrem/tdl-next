@@ -302,6 +302,7 @@ def test_f28_t2_namespace_switch_keeps_tui_alive(
         ) as pty_sess:
             pty_sess.read_until(re.compile(r"zzzz"), timeout=10.0, on_screen=True)
             pty_sess.drain(idle_ms=150.0, max_s=1.0)
+            assert "default" in pty_sess.screen.text(), "Accounts view must list every namespace"
             pty_sess.send_key("j")
             pty_sess.drain(idle_ms=100.0, max_s=0.5)
             pty_sess.send_key("Enter")

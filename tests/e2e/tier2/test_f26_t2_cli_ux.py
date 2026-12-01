@@ -11,6 +11,7 @@ from harness.mock_dc_client import MultiDcMockCluster
 from harness.pty_driver import PtySession
 from helpers_cluster import free_tcp_port
 from helpers_pty import (
+    has_ansi_csi,
     has_sgr_color,
     provision_mock_session,
     seed_download_files,
@@ -30,13 +31,15 @@ def test_f26_t2_invalid_cli_usage_deterministic_exit_code(runner) -> None:
         ["dl", "-u", "https://t.me/c/1/1", "--continue", "--restart"],
         ["dl", "-u", "https://t.me/c/1/1", "-i", "mp4", "-e", "jpg"],
         ["up", "-p", "a.bin", "--topic", "1"],
+        ["chat", "export", "-T", "bogus"],
     )
     codes: set[int] = set()
     for args in invalid_invocations:
-        res = runner.run(args)
+        res = runner.run(args, input_text="")
         assert res.returncode != 0, f"Expected non-zero exit for invalid args {args!r}"
         assert res.stdout == "", f"Expected empty stdout on usage error for {args!r}"
         assert res.stderr.strip() != "", f"Expected diagnostic stderr for {args!r}"
+        assert not has_ansi_csi(res.stderr), f"Unexpected ANSI in piped stderr for {args!r}"
         assert "panicked at" not in res.stderr
         codes.add(res.returncode)
     assert len(codes) == 1, f"Expected single deterministic usage exit code, got {codes!r}"
@@ -68,6 +71,7 @@ def test_f26_t2_unauthenticated_and_unreachable_endpoint_exit_codes(runner, sand
     )
     assert res_net.returncode != 0
     assert res_net.returncode != usage_code
+    assert res_net.returncode != res_unauth.returncode
     assert res_net.stdout == ""
     assert res_net.stderr.strip() != ""
     assert "panicked at" not in res_net.stderr
