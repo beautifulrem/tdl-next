@@ -439,3 +439,50 @@ fn debug_logs_on_a_piped_stderr_carry_no_color_codes() {
         "ANSI escapes in a piped stderr: {stderr:?}"
     );
 }
+
+/// Pins the bytes of machine output: `--json` is pretty-printed with a final newline and
+/// `--jsonl` is one compact line.
+#[test]
+fn json_and_jsonl_output_keep_their_exact_bytes() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let run = |args: &[&str]| {
+        let out = Command::new(env!("CARGO_BIN_EXE_tdln"))
+            .args(args)
+            .env("HOME", tmp.path())
+            .env("TDLN_DATA_DIR", tmp.path())
+            .env("TDLN_DISABLE_KEYRING", "1")
+            .output()
+            .expect("run tdln");
+        assert!(out.status.success(), "{args:?}: {out:?}");
+        String::from_utf8(out.stdout).expect("utf8 stdout")
+    };
+
+    let (version, os, arch) = (
+        env!("CARGO_PKG_VERSION"),
+        std::env::consts::OS,
+        std::env::consts::ARCH,
+    );
+    let repo = "https://github.com/beautifulrem/tdl-next";
+    assert_eq!(
+        run(&["version", "--jsonl"]),
+        format!(
+            r#"{{"name":"tdln","version":"{version}","os":"{os}","arch":"{arch}","repository":"{repo}"}}"#
+        ) + "\n"
+    );
+    assert_eq!(
+        run(&["version", "--json"]),
+        format!(
+            "{{\n  \"name\": \"tdln\",\n  \"version\": \"{version}\",\n  \"os\": \"{os}\",\n  \"arch\": \"{arch}\",\n  \"repository\": \"{repo}\"\n}}\n"
+        )
+    );
+
+    let line = run(&["ext", "ls", "--jsonl"]);
+    let value: serde_json::Value =
+        serde_json::from_str(line.strip_suffix('\n').expect("newline-terminated")).expect("json");
+    assert!(!line.trim_end().contains('\n'), "one line: {line}");
+    assert_eq!(line, format!("{value}\n"));
+    assert_eq!(
+        run(&["ext", "ls", "--json"]),
+        serde_json::to_string_pretty(&value).expect("pretty") + "\n"
+    );
+}

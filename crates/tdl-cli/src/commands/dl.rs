@@ -327,9 +327,13 @@ mod tests {
     use super::*;
 
     fn sample_partial_summary() -> DownloadSummary {
+        sample_partial_summary_with(TransferId::new())
+    }
+
+    fn sample_partial_summary_with(task_id: TransferId) -> DownloadSummary {
         DownloadSummary {
             completed: vec![KernelDownloadResult {
-                task_id: TransferId::new(),
+                task_id,
                 destination: PathBuf::from("downloads/2001_10_ok.bin"),
                 total_bytes: 4096,
                 resumed_bytes: 0,
@@ -344,6 +348,41 @@ mod tests {
                 "item not found: LOCATION_INVALID".to_string(),
             )],
         }
+    }
+
+    /// `--json` is the pretty summary and a newline; `--jsonl` is one compact line per
+    /// completed file, then the compact summary.
+    #[test]
+    fn json_and_jsonl_summaries_keep_their_exact_bytes() {
+        let summary = sample_partial_summary();
+        let task_id = summary.completed[0].task_id;
+        let render = |json: bool, jsonl: bool| {
+            let mut stdout = Vec::new();
+            render_dl_summary_to(
+                sample_partial_summary_with(task_id),
+                OutputConfig::detect_with(json, jsonl, true, false, false, |_| None),
+                &mut stdout,
+                &mut Vec::new(),
+            )
+            .expect("render");
+            String::from_utf8(stdout).expect("utf8")
+        };
+        let item = format!(
+            r#"{{"task_id":"{task_id}","destination":"downloads/2001_10_ok.bin","total_bytes":4096,"resumed_bytes":0}}"#
+        );
+        let failed = r#"[{"source":"2001/20","error":"item not found: LOCATION_INVALID"}]"#;
+        assert_eq!(
+            render(false, true),
+            format!(
+                "{item}\n{{\"completed\":[{item}],\"skipped_existing\":1,\"skipped_filtered\":0,\"skipped_deleted\":0,\"deleted_ids\":[],\"failed\":{failed}}}\n"
+            )
+        );
+        assert_eq!(
+            render(true, false),
+            format!(
+                "{{\n  \"completed\": [\n    {{\n      \"task_id\": \"{task_id}\",\n      \"destination\": \"downloads/2001_10_ok.bin\",\n      \"total_bytes\": 4096,\n      \"resumed_bytes\": 0\n    }}\n  ],\n  \"skipped_existing\": 1,\n  \"skipped_filtered\": 0,\n  \"skipped_deleted\": 0,\n  \"deleted_ids\": [],\n  \"failed\": [\n    {{\n      \"source\": \"2001/20\",\n      \"error\": \"item not found: LOCATION_INVALID\"\n    }}\n  ]\n}}\n"
+            )
+        );
     }
 
     #[test]
