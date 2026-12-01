@@ -13,13 +13,13 @@ use tdl_protocol::{
 };
 use tokio::task::JoinSet;
 
-use super::download_common::{extract_flood_wait, rate_and_eta, wait_out_flood};
+use super::download_common::{ProgressParams, extract_flood_wait, wait_out_flood};
 use super::resume::{now_unix_ms, random_positive_i64};
 use super::{ActiveWorkerGuard, KernelUploadRequest, TransferKernel, UploadedFileHandle};
 use crate::cancel::CancelToken;
 use crate::disk::BoundedDiskReader;
 use crate::error::EngineError;
-use crate::events::{EngineEvent, TaskProgressSnapshot};
+use crate::events::EngineEvent;
 use crate::transfer_lock::{acquire_shared_transfer_lock, transfer_lock_path};
 
 /// The `app_metadata` key of an upload's [`UploadResumeState`].
@@ -301,36 +301,26 @@ impl TransferKernel {
             BoundedDiskReader::stream_md5_hex(&req.source_path).await?
         };
 
-        let completed_at = now_unix_ms();
         self.storage.flush().await?;
-        let elapsed_secs = upload_shared.started_at.elapsed().as_secs_f64();
-        let (bps, _) = rate_and_eta(
-            total_size,
-            upload_shared.resumed_bytes,
-            total_size,
-            elapsed_secs,
-        );
-        self.pool.bus().emit_progress(
-            TaskProgressSnapshot {
-                task_id,
-                namespace: req.namespace.clone(),
-                kind: TransferKind::Upload,
-                state: TransferState::Completed,
-                bytes_done: total_size,
-                total_bytes: total_size,
-                chunks_done: total_parts_u64,
-                total_chunks: total_parts_u64.max(1),
-                bytes_per_sec: bps,
-                eta_seconds: Some(0),
-                active_workers: 0,
-                target_workers: self
-                    .pool
-                    .adaptive()
-                    .target_workers(home_dc, self.config.app.threads),
-                updated_at_ms: completed_at,
-            },
-            true,
-        );
+        self.emit_progress(ProgressParams {
+            task_id,
+            namespace: &req.namespace,
+            kind: TransferKind::Upload,
+            state: TransferState::Completed,
+            bytes_done: total_size,
+            resumed_bytes: upload_shared.resumed_bytes,
+            total_bytes: total_size,
+            chunks_done: total_parts_u64,
+            total_chunks: total_parts_u64.max(1),
+            started_at: upload_shared.started_at,
+            eta_override: Some(0),
+            active_workers: 0,
+            target_workers: self
+                .pool
+                .adaptive()
+                .target_workers(home_dc, self.config.app.threads),
+            force: true,
+        });
         self.persist_transition(
             task_id,
             TransferState::Running,
@@ -456,30 +446,25 @@ impl TransferKernel {
                     let bytes_done =
                         shared.bytes_done.fetch_add(len as u64, Ordering::Relaxed) + len as u64;
                     let done_chunks = shared.chunks_done.fetch_add(1, Ordering::Relaxed) + 1;
-                    let elapsed = shared.started_at.elapsed().as_secs_f64();
-                    let (bps, eta_seconds) =
-                        rate_and_eta(bytes_done, shared.resumed_bytes, shared.total_size, elapsed);
-                    self.pool.bus().emit_progress(
-                        TaskProgressSnapshot {
-                            task_id: shared.task_id,
-                            namespace: shared.namespace.clone(),
-                            kind: TransferKind::Upload,
-                            state: TransferState::Running,
-                            bytes_done,
-                            total_bytes: shared.total_size,
-                            chunks_done: done_chunks,
-                            total_chunks: shared.total_chunks,
-                            bytes_per_sec: bps,
-                            eta_seconds,
-                            active_workers: shared.active_workers.load(Ordering::Acquire) as usize,
-                            target_workers: self
-                                .pool
-                                .adaptive()
-                                .target_workers(dc_id, self.config.app.threads),
-                            updated_at_ms: now_ms,
-                        },
-                        false,
-                    );
+                    self.emit_progress(ProgressParams {
+                        task_id: shared.task_id,
+                        namespace: &shared.namespace,
+                        kind: TransferKind::Upload,
+                        state: TransferState::Running,
+                        bytes_done,
+                        resumed_bytes: shared.resumed_bytes,
+                        total_bytes: shared.total_size,
+                        chunks_done: done_chunks,
+                        total_chunks: shared.total_chunks,
+                        started_at: shared.started_at,
+                        eta_override: None,
+                        active_workers: shared.active_workers.load(Ordering::Acquire) as usize,
+                        target_workers: self
+                            .pool
+                            .adaptive()
+                            .target_workers(dc_id, self.config.app.threads),
+                        force: false,
+                    });
                     return Ok(());
                 }
                 Err(ProtocolError::TransientDisconnect(msg)) => {

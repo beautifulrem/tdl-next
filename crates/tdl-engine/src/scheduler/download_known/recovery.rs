@@ -1,13 +1,13 @@
 use std::sync::atomic::Ordering;
 
-use tdl_core::{ChunkBitmap, MediaDescriptor, TransferState};
+use tdl_core::{ChunkBitmap, MediaDescriptor, TransferKind, TransferState};
 
 use super::{DownloadSharedState, QueuedChunk};
 use crate::cancel::CancelToken;
 use crate::disk::BoundedDiskWriter;
 use crate::error::EngineError;
 use crate::events::{EngineEvent, NoticeLevel};
-use crate::scheduler::download_common::{DownloadProgressParams, FloodStateTarget};
+use crate::scheduler::download_common::{FloodStateTarget, ProgressParams};
 use crate::scheduler::{TransferKernel, now_unix_ms, select_matching_media};
 
 impl TransferKernel {
@@ -147,9 +147,10 @@ impl TransferKernel {
     ) {
         let total_bytes = shared.total_size.load(Ordering::Acquire);
         let dc_id = shared.location.read().await.dc_id();
-        self.emit_download_progress(DownloadProgressParams {
+        self.emit_progress(ProgressParams {
             task_id: shared.task_id,
             namespace: &shared.namespace,
+            kind: TransferKind::Download,
             state,
             bytes_done,
             resumed_bytes: shared.resumed_bytes,
@@ -157,7 +158,7 @@ impl TransferKernel {
             chunks_done: shared.chunks_done.load(Ordering::Acquire),
             total_chunks: shared.total_chunks.load(Ordering::Acquire),
             started_at: shared.started_at,
-            eta_seconds: None,
+            eta_override: None,
             active_workers: shared.active_workers.load(Ordering::Acquire) as usize,
             target_workers: self
                 .pool

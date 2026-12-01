@@ -34,10 +34,11 @@ pub(super) enum FloodStateTarget<'a> {
     Task(&'a mut TransferTask),
 }
 
-/// Parameters for emitting a download progress snapshot.
-pub(super) struct DownloadProgressParams<'a> {
+/// Parameters for emitting a transfer progress snapshot.
+pub(super) struct ProgressParams<'a> {
     pub(super) task_id: TransferId,
     pub(super) namespace: &'a Namespace,
+    pub(super) kind: TransferKind,
     pub(super) state: TransferState,
     pub(super) bytes_done: u64,
     pub(super) resumed_bytes: u64,
@@ -45,7 +46,8 @@ pub(super) struct DownloadProgressParams<'a> {
     pub(super) chunks_done: u64,
     pub(super) total_chunks: u64,
     pub(super) started_at: Instant,
-    pub(super) eta_seconds: Option<Option<u64>>,
+    /// Reported instead of the ETA computed from the rate.
+    pub(super) eta_override: Option<u64>,
     pub(super) active_workers: usize,
     pub(super) target_workers: usize,
     pub(super) force: bool,
@@ -380,7 +382,7 @@ impl TransferKernel {
     }
 
     /// Emits a download [`TaskProgressSnapshot`] with consistent rate and ETA calculations.
-    pub(super) fn emit_download_progress(&self, params: DownloadProgressParams<'_>) {
+    pub(super) fn emit_progress(&self, params: ProgressParams<'_>) {
         let elapsed_secs = params.started_at.elapsed().as_secs_f64();
         let (bps, eta) = rate_and_eta(
             params.bytes_done,
@@ -388,12 +390,12 @@ impl TransferKernel {
             params.total_bytes,
             elapsed_secs,
         );
-        let eta_seconds = params.eta_seconds.unwrap_or(eta);
+        let eta_seconds = params.eta_override.or(eta);
         self.pool.bus().emit_progress(
             TaskProgressSnapshot {
                 task_id: params.task_id,
                 namespace: params.namespace.clone(),
-                kind: TransferKind::Download,
+                kind: params.kind,
                 state: params.state,
                 bytes_done: params.bytes_done,
                 total_bytes: params.total_bytes,

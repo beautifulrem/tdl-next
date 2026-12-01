@@ -1,12 +1,11 @@
 use std::time::Instant;
 
 use bytes::Bytes;
-use tdl_core::{ChunkBitmap, TransferState, TransferTask};
+use tdl_core::{ChunkBitmap, TransferKind, TransferState, TransferTask};
 use tdl_protocol::{CdnRedirectInfo, ProtocolError};
 
 use super::download_common::{
-    ChunkFetchParams, DownloadProgressParams, FloodStateTarget, count_file_migrate,
-    extract_flood_wait,
+    ChunkFetchParams, FloodStateTarget, ProgressParams, count_file_migrate, extract_flood_wait,
 };
 use super::resume::{clamp_unknown_size_limit, now_unix_ms, select_matching_media};
 use super::{KernelDownloadRequest, KernelDownloadResult, TransferKernel};
@@ -108,9 +107,10 @@ impl TransferKernel {
                             .await?;
                         offset = write_off.saturating_add(got_len as u64);
                         chunks_done += 1;
-                        self.emit_download_progress(DownloadProgressParams {
+                        self.emit_progress(ProgressParams {
                             task_id: task.id,
                             namespace: &req.namespace,
+                            kind: TransferKind::Download,
                             state: TransferState::Running,
                             bytes_done: offset,
                             resumed_bytes: 0,
@@ -118,7 +118,7 @@ impl TransferKernel {
                             chunks_done,
                             total_chunks: chunks_done,
                             started_at,
-                            eta_seconds: Some(None),
+                            eta_override: None,
                             active_workers: 1,
                             target_workers: 1,
                             force: false,
@@ -147,9 +147,10 @@ impl TransferKernel {
                         let dest = writer
                             .finalize(req.overwrite, mtime, self.config.disk.fsync_on_finalize)
                             .await?;
-                        self.emit_download_progress(DownloadProgressParams {
+                        self.emit_progress(ProgressParams {
                             task_id: task.id,
                             namespace: &req.namespace,
+                            kind: TransferKind::Download,
                             state: TransferState::Completed,
                             bytes_done: offset,
                             resumed_bytes: 0,
@@ -157,7 +158,7 @@ impl TransferKernel {
                             chunks_done,
                             total_chunks: chunks_done.max(1),
                             started_at,
-                            eta_seconds: Some(Some(0)),
+                            eta_override: Some(0),
                             active_workers: 0,
                             target_workers: 1,
                             force: true,
