@@ -1,10 +1,10 @@
 use std::collections::{HashMap, VecDeque};
-use std::sync::{Arc, Mutex as StdMutex};
+use std::sync::{Arc, Mutex as StdMutex, PoisonError};
 
 use bytes::Bytes;
 use tdl_engine::{EngineHandle, ServeMediaEntry, ServeMediaRangeReader};
 use tdl_protocol::TakeoutSessionId;
-use tokio::sync::{RwLock, watch};
+use tokio::sync::watch;
 
 type BlockKey = (i64, i32, u64);
 type InFlightReceiver = watch::Receiver<Option<Option<Bytes>>>;
@@ -196,34 +196,26 @@ type ReaderMap = HashMap<(i64, i32), Arc<ServeMediaRangeReader>>;
 ///
 /// Reuses readers across HTTP requests (preserving refreshed `FileLocation` and CDN redirects)
 /// with per-reader cache disabled (`cache_cap_bytes = 0`) so memory stays bounded by [`ServerChunkCache`].
-#[derive(Debug, Clone, Default)]
-pub struct ReaderRegistry {
-    readers: Arc<RwLock<ReaderMap>>,
+#[derive(Debug, Default)]
+pub(crate) struct ReaderRegistry {
+    readers: StdMutex<ReaderMap>,
 }
 
 impl ReaderRegistry {
-    /// Creates an empty reader registry.
-    pub fn new() -> Self {
-        Self::default()
-    }
-
-    /// Returns an existing shared reader for `(entry.dialog_id, entry.message_id)` or creates one.
-    pub async fn get_or_open(
+    /// Returns the shared reader for `(entry.dialog_id, entry.message_id)`, creating it on
+    /// first use. Opening a reader only builds a handle, so the lock is never held across I/O.
+    pub(crate) fn get_or_open(
         &self,
         entry: &ServeMediaEntry,
         engine: &EngineHandle,
         takeout_id: Option<TakeoutSessionId>,
     ) -> Arc<ServeMediaRangeReader> {
-        let key = (entry.dialog_id, entry.message_id);
-        if let Some(existing) = self.readers.read().await.get(&key) {
-            return Arc::clone(existing);
-        }
-        let mut guard = self.readers.write().await;
-        if let Some(existing) = guard.get(&key) {
-            return Arc::clone(existing);
-        }
-        let reader = Arc::new(engine.open_serve_reader_with_options(entry.clone(), takeout_id, 0));
-        guard.insert(key, Arc::clone(&reader));
-        reader
+        let mut readers = self.readers.lock().unwrap_or_else(PoisonError::into_inner);
+        let reader = readers
+            .entry((entry.dialog_id, entry.message_id))
+            .or_insert_with(|| {
+                Arc::new(engine.open_serve_reader_with_options(entry.clone(), takeout_id, 0))
+            });
+        Arc::clone(reader)
     }
 }

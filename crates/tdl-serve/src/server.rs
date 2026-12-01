@@ -18,7 +18,7 @@ use tdl_engine::{
 use tdl_protocol::TakeoutSessionId;
 use tdl_storage::ServeAuthToken;
 use tokio::net::TcpListener;
-use tokio::sync::{Mutex, OwnedSemaphorePermit, Semaphore, watch};
+use tokio::sync::{OwnedSemaphorePermit, Semaphore, watch};
 use tokio::task::{JoinHandle, JoinSet};
 
 use crate::auth::{authorize_request, resolve_serve_token, unauthorized_response};
@@ -43,26 +43,24 @@ pub(crate) type ServeBody = BoxBody<Bytes, ServeError>;
 static BOUNDARY_SEQ: AtomicU64 = AtomicU64::new(1);
 
 /// Running HTTP range server handle returned by [`start_serve`] / [`start_serve_session`].
-#[derive(Clone)]
+///
+/// Dropping it without [`ServeHandle::shutdown`] closes the stop channel, so the server
+/// stops accepting, and leaves any takeout lease to its own drop-time cleanup.
 pub struct ServeHandle {
-    inner: Arc<ServeHandleInner>,
-}
-
-struct ServeHandleInner {
     local_addr: SocketAddr,
     token: ServeAuthToken,
     allowlist: ServeAllowlist,
-    stop_tx: Mutex<Option<watch::Sender<bool>>>,
-    accept_task: Mutex<Option<JoinHandle<()>>>,
+    stop_tx: watch::Sender<bool>,
+    accept_task: JoinHandle<()>,
     request_cancel: CancelToken,
-    takeout_lease: Mutex<Option<TakeoutLease>>,
+    takeout_lease: Option<TakeoutLease>,
 }
 
 impl std::fmt::Debug for ServeHandle {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("ServeHandle")
-            .field("local_addr", &self.inner.local_addr)
-            .field("token", &self.inner.token)
+            .field("local_addr", &self.local_addr)
+            .field("token", &self.token)
             .finish()
     }
 }
@@ -70,36 +68,32 @@ impl std::fmt::Debug for ServeHandle {
 impl ServeHandle {
     /// Returns the actual bound socket address (with resolved ephemeral port if `port == 0`).
     pub fn local_addr(&self) -> SocketAddr {
-        self.inner.local_addr
+        self.local_addr
     }
 
     /// Returns the `http://<ip>:<port>` base URL of the bound server.
     pub fn base_url(&self) -> String {
-        format!("http://{}", self.inner.local_addr)
+        format!("http://{}", self.local_addr)
     }
 
     /// Returns the mandatory bearer authentication token.
     pub fn token(&self) -> &ServeAuthToken {
-        &self.inner.token
+        &self.token
     }
 
     /// Returns the strict `(dialog_id, message_id)` allowlist enforced by this server.
     pub fn allowlist(&self) -> &ServeAllowlist {
-        &self.inner.allowlist
+        &self.allowlist
     }
 
     /// Gracefully stops accepting connections, drains in-flight requests up to
     /// `shutdown_grace_timeout`, cancels any remaining work, and finishes any active `TakeoutLease`.
     pub async fn shutdown(self) -> Result<(), ServeError> {
-        if let Some(tx) = self.inner.stop_tx.lock().await.take() {
-            let _ = tx.send(true);
-        }
-        if let Some(handle) = self.inner.accept_task.lock().await.take() {
-            let _ = handle.await;
-        }
-        self.inner.request_cancel.cancel();
+        let _ = self.stop_tx.send(true);
+        let _ = self.accept_task.await;
+        self.request_cancel.cancel();
 
-        if let Some(lease) = self.inner.takeout_lease.lock().await.take() {
+        if let Some(lease) = self.takeout_lease {
             lease.finish(true).await?;
         }
         Ok(())
@@ -170,7 +164,7 @@ async fn start_serve_internal(
         allowlist: allowlist.clone(),
         token: token.clone(),
         cache: ServerChunkCache::new(config.limits.max_cache_bytes),
-        readers: ReaderRegistry::new(),
+        readers: ReaderRegistry::default(),
         in_flight_sem: Arc::new(Semaphore::new(config.limits.max_in_flight_requests)),
         config: config.clone(),
         request_cancel: request_cancel.clone(),
@@ -186,15 +180,13 @@ async fn start_serve_internal(
     ));
 
     Ok(ServeHandle {
-        inner: Arc::new(ServeHandleInner {
-            local_addr,
-            token,
-            allowlist,
-            stop_tx: Mutex::new(Some(stop_tx)),
-            accept_task: Mutex::new(Some(accept_task)),
-            request_cancel,
-            takeout_lease: Mutex::new(takeout_lease),
-        }),
+        local_addr,
+        token,
+        allowlist,
+        stop_tx,
+        accept_task,
+        request_cancel,
+        takeout_lease,
     })
 }
 
@@ -496,8 +488,7 @@ async fn handle_media_request(
             } else {
                 let reader = state
                     .readers
-                    .get_or_open(&entry, &state.engine, state.takeout_id)
-                    .await;
+                    .get_or_open(&entry, &state.engine, state.takeout_id);
                 let hold = StreamHold::new(in_flight, Arc::new(request_guard));
                 Response::new(spawn_range_stream(
                     parts,
@@ -524,8 +515,7 @@ async fn handle_media_request(
         Some(range) if !is_head => {
             let reader = state
                 .readers
-                .get_or_open(&entry, &state.engine, state.takeout_id)
-                .await;
+                .get_or_open(&entry, &state.engine, state.takeout_id);
             let hold = StreamHold::new(in_flight, Arc::new(request_guard));
             Response::new(spawn_range_stream(
                 vec![(Bytes::new(), range)],
