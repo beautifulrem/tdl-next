@@ -108,9 +108,12 @@ impl Drop for TakeoutLease {
     }
 }
 
-/// Lock-free coordinator for `account.initTakeoutSession` / `account.finishTakeoutSession`.
+/// Coordinator for `account.initTakeoutSession` / `account.finishTakeoutSession`.
 ///
-/// Never holds any `MediaPool` or `DcPoolCoordinator` lock across network awaits.
+/// Session setup is single-flight: [`Self::acquire`] holds the slot lock across
+/// `init_takeout`, so concurrent callers wait for one session instead of each starting their
+/// own. Leases share that session through an atomic user count. No `MediaPool` or
+/// `DcPoolCoordinator` lock is held across network awaits.
 pub struct TakeoutManager {
     backend: Arc<dyn MtprotoBackend>,
     config: TakeoutConfig,
