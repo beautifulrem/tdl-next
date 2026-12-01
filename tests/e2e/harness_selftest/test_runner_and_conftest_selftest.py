@@ -91,7 +91,9 @@ def test_tdl_runner_json_jsonl_and_spawn_kill_cleanup(sandbox, tmp_path: Path) -
         "    sys.stderr.write('boom\\n')\n"
         "    sys.exit(2)\n"
         "elif cmd == 'sleep':\n"
-        "    time.sleep(60)\n",
+        "    time.sleep(60)\n"
+        "elif cmd == 'stdin':\n"
+        "    print(repr(sys.stdin.read()))\n",
         encoding="utf-8",
     )
     os.chmod(fake_cli, 0o755)
@@ -105,6 +107,10 @@ def test_tdl_runner_json_jsonl_and_spawn_kill_cleanup(sandbox, tmp_path: Path) -
 
         res_fail = r.run(["fail2"]).assert_exit(2)
         assert "boom" in res_fail.stderr
+
+        # Without input_text the child reads an empty stdin, never the caller's terminal.
+        assert r.run(["stdin"], timeout=10.0).assert_ok().stdout == "''\n"
+        assert r.run(["stdin"], input_text="hi").assert_ok().stdout == "'hi'\n"
 
         proc = r.spawn(["sleep"])
         assert proc.poll() is None

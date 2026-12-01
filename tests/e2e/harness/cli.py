@@ -85,6 +85,8 @@ class TdlRunner:
         proc = subprocess.run(
             argv,
             input=input_text.encode("utf-8") if input_text is not None else None,
+            # Never let a child read the caller's stdin (a terminal under `pytest -s`).
+            stdin=subprocess.DEVNULL if input_text is None else None,
             cwd=run_cwd,
             env=run_env,
             capture_output=True,
