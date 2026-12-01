@@ -590,18 +590,18 @@ fn tier5_adaptive_sub_4ms_min_rtt_backs_off_on_spikes_and_ignores_loopback_jitte
 
     // 1. Sub-4ms loopback jitter (0ms..=3ms) must never falsely trigger RTT-spike backoff.
     for i in 0..28u64 {
-        ctrl.on_chunk_success(1, Duration::from_millis(i % 4), 524_288);
+        ctrl.on_chunk_success(1, Duration::from_millis(i % 4));
     }
     assert_eq!(ctrl.target_workers(1, 12), 9);
 
     // 2. Ramp up on steady 2ms RTT (min_rtt == 2), then feed sustained 1000ms RTT spikes.
     for _ in 0..28 {
-        ctrl.on_chunk_success(2, Duration::from_millis(2), 524_288);
+        ctrl.on_chunk_success(2, Duration::from_millis(2));
     }
     let before = ctrl.target_workers(2, 12);
     assert_eq!(before, 9);
     for _ in 0..5 {
-        ctrl.on_chunk_success(2, Duration::from_millis(1000), 524_288);
+        ctrl.on_chunk_success(2, Duration::from_millis(1000));
     }
     let after = ctrl.target_workers(2, 12);
     assert!(

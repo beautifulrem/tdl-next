@@ -82,11 +82,9 @@ impl TransferKernel {
                     retries = 0;
                     flood_retries = 0;
                     migrates = 0;
-                    self.pool.adaptive().on_chunk_success(
-                        effective_dc,
-                        req_start.elapsed(),
-                        chunk.bytes.len(),
-                    );
+                    self.pool
+                        .adaptive()
+                        .on_chunk_success(effective_dc, req_start.elapsed());
                     if chunk.mtime > 0 && mtime.is_none() {
                         mtime = Some(chunk.mtime);
                     }

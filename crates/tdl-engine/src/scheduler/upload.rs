@@ -431,7 +431,7 @@ impl TransferKernel {
                 Ok(()) => {
                     self.pool
                         .adaptive()
-                        .on_chunk_success(dc_id, started.elapsed(), len);
+                        .on_chunk_success(dc_id, started.elapsed());
                     let now_ms = now_unix_ms();
                     self.storage
                         .mark_chunk_done(

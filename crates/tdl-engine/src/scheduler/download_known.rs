@@ -323,9 +323,7 @@ impl TransferKernel {
                 Ok(chunk) => {
                     shared.probe_settled.store(true, Ordering::Release);
                     let rtt = req_start.elapsed();
-                    self.pool
-                        .adaptive()
-                        .on_chunk_success(effective_dc, rtt, chunk.bytes.len());
+                    self.pool.adaptive().on_chunk_success(effective_dc, rtt);
 
                     let bytes_done = {
                         let _size_guard = shared.size_epoch_lock.read().await;

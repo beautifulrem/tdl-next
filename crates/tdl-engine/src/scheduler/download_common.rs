@@ -219,7 +219,7 @@ impl TransferKernel {
         if *flood_retries > max_flood_retries {
             return Err(EngineError::RateLimited { seconds, premium });
         }
-        self.pool.adaptive().on_rate_limit_or_error(flood_dc, true);
+        self.pool.adaptive().on_rate_limit_or_error(flood_dc);
         Ok(())
     }
 
@@ -368,9 +368,7 @@ impl TransferKernel {
         exhausted_message: impl FnOnce() -> String,
         cancel: &CancelToken,
     ) -> Result<(), EngineError> {
-        self.pool
-            .adaptive()
-            .on_rate_limit_or_error(effective_dc, false);
+        self.pool.adaptive().on_rate_limit_or_error(effective_dc);
         *retries += 1;
         if *retries > max_retries {
             return Err(EngineError::Protocol(exhausted_message()));
