@@ -181,19 +181,7 @@ impl Worker {
                     self.request_refresh();
                 }
             }
-            Err(broadcast::error::RecvError::Lagged(_)) => {
-                let snap = self.ctx.engine.snapshot().await;
-                if self
-                    .ctx
-                    .tx
-                    .send(WorkerUpdate::EngineSnapshot(Box::new(snap)))
-                    .await
-                    .is_err()
-                {
-                    return ControlFlow::Break(());
-                }
-                self.request_refresh();
-            }
+            Err(broadcast::error::RecvError::Lagged(_)) => self.request_refresh(),
             Err(broadcast::error::RecvError::Closed) => {
                 return ControlFlow::Break(());
             }

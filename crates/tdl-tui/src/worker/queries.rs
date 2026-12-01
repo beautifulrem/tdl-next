@@ -102,8 +102,6 @@ pub(super) async fn refresh_tasks_and_history(c: &Ctx) {
                 .await
         }
     }
-
-    let _ = c.engine.pool_metrics().await;
 }
 
 pub(super) async fn load_dialogs(c: &Ctx) {
