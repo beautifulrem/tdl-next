@@ -27,8 +27,8 @@ use fault_handlers::{handle_faults_add, handle_faults_clear, handle_sent_clear};
 use net_handlers::{NetServerRegistry, handle_net_ntp, handle_net_proxy, handle_net_update};
 use seed_handlers::{
     handle_auth_config, handle_reset, handle_seed_auth_key, handle_seed_blocked_peer,
-    handle_seed_channel, handle_seed_chat, handle_seed_file, handle_seed_forum_topics,
-    handle_seed_message, handle_seed_participants, handle_seed_user,
+    handle_seed_channel, handle_seed_file, handle_seed_forum_topics, handle_seed_message,
+    handle_seed_participants, handle_seed_user,
 };
 use snapshot_json::snapshot_to_json;
 
@@ -186,9 +186,7 @@ async fn handle_http(
     if method != Method::POST {
         return match path.as_str() {
             "/v1/reset"
-            | "/v1/seed/default"
             | "/v1/seed/user"
-            | "/v1/seed/chat"
             | "/v1/seed/channel"
             | "/v1/seed/message"
             | "/v1/seed/file"
@@ -212,12 +210,7 @@ async fn handle_http(
 
     match path.as_str() {
         "/v1/reset" => handle_reset(&body_bytes, &cluster).await,
-        "/v1/seed/default" => {
-            cluster.seed_default_e2e().await;
-            json_resp(StatusCode::OK, &json!({ "ok": true }))
-        }
         "/v1/seed/user" => handle_seed_user(&body_bytes, &cluster).await,
-        "/v1/seed/chat" => handle_seed_chat(&body_bytes, &cluster).await,
         "/v1/seed/channel" => handle_seed_channel(&body_bytes, &cluster).await,
         "/v1/seed/message" => handle_seed_message(&body_bytes, &cluster).await,
         "/v1/seed/file" => handle_seed_file(&body_bytes, &cluster).await,

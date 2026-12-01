@@ -8,9 +8,7 @@ use hyper::body::Bytes;
 use serde::Deserialize;
 use serde_json::{Value, json};
 
-use crate::mock_dc::{
-    MockChannelSpec, MockChatSpec, MockForumTopicSpec, MockTelegramCluster, MockUserSpec,
-};
+use crate::mock_dc::{MockChannelSpec, MockForumTopicSpec, MockTelegramCluster, MockUserSpec};
 
 use super::{
     bad_request, decode_fixed_bytes, json_resp, parse_json, parse_json_value_or_empty_obj,
@@ -104,37 +102,6 @@ pub(super) async fn handle_seed_user(
                 }
             })
             .await;
-    }
-    json_resp(StatusCode::OK, &json!({ "ok": true }))
-}
-
-#[derive(Debug, Deserialize)]
-struct SeedChatRequest {
-    id: i64,
-    title: String,
-    noforwards: Option<bool>,
-    photo_id: Option<PhotoIdInput>,
-    participant_ids: Option<Vec<i64>>,
-}
-
-pub(super) async fn handle_seed_chat(
-    bytes: &[u8],
-    cluster: &MockTelegramCluster,
-) -> Response<Full<Bytes>> {
-    let req: SeedChatRequest = match parse_json(bytes) {
-        Ok(r) => r,
-        Err(e) => return bad_request(e),
-    };
-    cluster
-        .seed_chat(MockChatSpec {
-            id: req.id,
-            title: req.title,
-            noforwards: req.noforwards.unwrap_or(false),
-            photo_id: req.photo_id.map(PhotoIdInput::into_pair),
-        })
-        .await;
-    if let Some(pids) = req.participant_ids {
-        cluster.seed_chat_participants(req.id, pids).await;
     }
     json_resp(StatusCode::OK, &json!({ "ok": true }))
 }
