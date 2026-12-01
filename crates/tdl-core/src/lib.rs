@@ -17,16 +17,14 @@ pub mod tdata;
 pub mod template;
 pub mod text;
 
-// Curated pure-domain value types from `tdl-protocol` (no `grammers-*` or backend traits).
+// Wire-level value types from `tdl-protocol` that other crates import through `tdl-core`
+// (no `grammers-*` or backend traits).
 pub use tdl_protocol::{
-    AppConfigHints, AudioMeta, BIG_FILE_THRESHOLD, DcEndpointTable, DcOptionInfo, DialogSummary,
-    FileLocation, ForumTopicSummary, HistoryQuery, MAX_DOWNLOAD_CHUNK_SIZE, MAX_UPLOAD_PART_SIZE,
-    MediaSummary, MessageEntityData, MessageEntityKind, MessageSummary, ONE_MIB, OriginRef,
-    ParticipantFilter, PeerIdKind, PeerRefData, ProxyConfig, TakeoutConfig, TakeoutSessionId,
-    UserSummary, VideoMeta, should_use_big_file, validate_download_chunk, validate_upload_part,
+    BIG_FILE_THRESHOLD, ChunkSpec, ONE_MIB, OriginRef, PeerIdKind, PeerRefData, ProxyConfig,
+    TakeoutSessionId, validate_download_chunk, validate_upload_part,
 };
 
-pub use chunk::{ByteRange, ChunkAlign, ChunkBitmap, ChunkSpec};
+pub use chunk::{ByteRange, ChunkAlign, ChunkBitmap};
 pub use config::{
     AppConfig, AppProfile, BUILTIN_APP_HASH, BUILTIN_APP_ID, DEFAULT_DL_TEMPLATE, DESKTOP_APP_HASH,
     DESKTOP_APP_ID, Namespace, StorageConfig, StorageKind, parse_go_duration,

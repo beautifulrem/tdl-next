@@ -1,6 +1,7 @@
 use serde::{Deserialize, Serialize};
-use tdl_protocol::MAX_PLANNED_CHUNKS;
-use tdl_protocol::{MAX_DOWNLOAD_CHUNK_SIZE, ONE_MIB, validate_download_chunk};
+use tdl_protocol::{
+    ChunkSpec, MAX_DOWNLOAD_CHUNK_SIZE, MAX_PLANNED_CHUNKS, ONE_MIB, validate_download_chunk,
+};
 
 use crate::error::CoreError;
 
@@ -25,44 +26,6 @@ impl ChunkAlign {
             Self::Standard4KiB => 4096,
             Self::Precise1KiB => 1024,
         }
-    }
-}
-
-/// Serializable chunk request specification mirroring [`tdl_protocol::ChunkSpec`].
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
-pub struct ChunkSpec {
-    pub offset: u64,
-    pub limit: i32,
-    pub precise: bool,
-}
-
-impl ChunkSpec {
-    /// Validates and constructs a [`ChunkSpec`] via [`tdl_protocol::validate_download_chunk`].
-    pub fn new(offset: u64, limit: i32, precise: bool) -> Result<Self, CoreError> {
-        let validated = validate_download_chunk(offset, limit, precise)?;
-        Ok(Self::from(validated))
-    }
-}
-
-impl From<tdl_protocol::ChunkSpec> for ChunkSpec {
-    fn from(spec: tdl_protocol::ChunkSpec) -> Self {
-        Self {
-            offset: spec.offset,
-            limit: spec.limit,
-            precise: spec.precise,
-        }
-    }
-}
-
-impl TryFrom<ChunkSpec> for tdl_protocol::ChunkSpec {
-    type Error = CoreError;
-
-    fn try_from(spec: ChunkSpec) -> Result<Self, Self::Error> {
-        Ok(validate_download_chunk(
-            spec.offset,
-            spec.limit,
-            spec.precise,
-        )?)
     }
 }
 
@@ -337,7 +300,11 @@ impl ChunkBitmap {
                 let limit_i32 = i32::try_from(limit_u64).map_err(|_| {
                     CoreError::InvalidChunkSpec("chunk limit exceeds i32::MAX".to_string())
                 })?;
-                let spec = ChunkSpec::new(offset, limit_i32.min(MAX_DOWNLOAD_CHUNK_SIZE), precise)?;
+                let spec = validate_download_chunk(
+                    offset,
+                    limit_i32.min(MAX_DOWNLOAD_CHUNK_SIZE),
+                    precise,
+                )?;
                 offset = offset.checked_add(spec.limit as u64).ok_or_else(|| {
                     CoreError::InvalidChunkSpec("chunk cursor overflow".to_string())
                 })?;
@@ -602,9 +569,6 @@ mod tests {
                 prop_assert!(validate_download_chunk(spec.offset, spec.limit, precise).is_ok());
                 let end_incl = spec.offset + (spec.limit as u64) - 1;
                 prop_assert_eq!(spec.offset / ONE_MIB, end_incl / ONE_MIB);
-                let proto: tdl_protocol::ChunkSpec = (*spec).try_into().expect("proto");
-                let back = ChunkSpec::from(proto);
-                prop_assert_eq!(*spec, back);
                 prev_end = spec.offset + (spec.limit as u64);
                 covered.mark_range_done(spec.offset, spec.limit as u64).expect("cover");
             }
