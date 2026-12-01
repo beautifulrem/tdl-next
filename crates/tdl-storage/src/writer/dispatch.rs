@@ -5,8 +5,8 @@ use rusqlite::Connection;
 use tokio::sync::oneshot;
 
 use super::session::{
-    delete_namespace_tx, import_prepared_tx, save_app_metadata_tx, save_dc_endpoints_tx,
-    save_session_split_tx, upsert_namespace_profile_tx, upsert_peers_tx,
+    delete_app_metadata_tx, delete_namespace_tx, import_prepared_tx, save_app_metadata_tx,
+    save_dc_endpoints_tx, save_session_split_tx, upsert_namespace_profile_tx, upsert_peers_tx,
 };
 use super::tasks::{reset_bitmap_tx, update_task_media_tx, update_task_state_tx, upsert_task_tx};
 use super::{WriteCommand, WriterConfig};
@@ -139,6 +139,10 @@ pub(super) fn handle_immediate_command(
             let res = save_app_metadata_tx(conn, &key, &value_json, now_ms);
             finish_write(res, reply, cfg, sidecar_ready);
         }
+        WriteCommand::DeleteAppMetadata { key, reply } => {
+            let res = delete_app_metadata_tx(conn, &key);
+            finish_write(res, reply, cfg, sidecar_ready);
+        }
         WriteCommand::SaveSessionSplit {
             namespace,
             session,
@@ -181,6 +185,7 @@ pub(super) fn reply_flush_error(cmd: WriteCommand, err: StorageError) {
         | WriteCommand::UpsertPeers { reply, .. }
         | WriteCommand::SaveDcEndpoints { reply, .. }
         | WriteCommand::SaveAppMetadata { reply, .. }
+        | WriteCommand::DeleteAppMetadata { reply, .. }
         | WriteCommand::SaveSessionSplit { reply, .. }
         | WriteCommand::ImportPrepared { reply, .. }
         | WriteCommand::Flush { reply }

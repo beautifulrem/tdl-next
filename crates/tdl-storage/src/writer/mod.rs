@@ -154,6 +154,10 @@ pub(crate) enum WriteCommand {
         now_ms: i64,
         reply: oneshot::Sender<Result<(), StorageError>>,
     },
+    DeleteAppMetadata {
+        key: String,
+        reply: oneshot::Sender<Result<(), StorageError>>,
+    },
     SaveSessionSplit {
         namespace: Namespace,
         session: PreparedSessionMeta,

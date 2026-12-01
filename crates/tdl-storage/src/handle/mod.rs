@@ -339,6 +339,15 @@ impl StorageHandle {
         .await
     }
 
+    /// Removes the `app_metadata` entry under `key`, if there is one.
+    pub async fn delete_app_metadata(&self, key: &str) -> Result<(), StorageError> {
+        self.send_write(|reply| WriteCommand::DeleteAppMetadata {
+            key: key.to_string(),
+            reply,
+        })
+        .await
+    }
+
     /// Loads an `app_metadata` entry by key.
     pub async fn get_app_metadata(&self, key: &str) -> Result<Option<String>, StorageError> {
         let key_str = key.to_string();

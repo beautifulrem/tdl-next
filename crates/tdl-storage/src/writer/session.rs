@@ -272,6 +272,13 @@ pub(super) fn save_app_metadata_tx(
     Ok(())
 }
 
+/// Removes the `app_metadata` entry under `key`; a missing entry is not an error.
+pub(super) fn delete_app_metadata_tx(conn: &mut Connection, key: &str) -> Result<(), StorageError> {
+    conn.prepare_cached("DELETE FROM app_metadata WHERE key = ?1;")?
+        .execute(params![key])?;
+    Ok(())
+}
+
 struct ExistingNamespaceRow {
     user_id: Option<i64>,
     username: Option<String>,

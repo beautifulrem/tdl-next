@@ -432,6 +432,40 @@ async fn immediate_metadata_writes_enforce_sidecar_permissions() {
     .await;
 }
 
+#[tokio::test]
+async fn delete_app_metadata_removes_only_its_key() {
+    let tmp = tempdir().expect("tempdir");
+    let storage = StorageHandle::open_in_dir(tmp.path()).await.expect("open");
+    storage
+        .save_app_metadata("keep", "1", 100)
+        .await
+        .expect("save keep");
+    storage
+        .save_app_metadata("drop", "2", 100)
+        .await
+        .expect("save drop");
+
+    storage.delete_app_metadata("drop").await.expect("delete");
+    storage
+        .delete_app_metadata("missing")
+        .await
+        .expect("deleting a missing key is not an error");
+
+    assert_eq!(
+        storage.get_app_metadata("drop").await.expect("get drop"),
+        None
+    );
+    assert_eq!(
+        storage
+            .get_app_metadata("keep")
+            .await
+            .expect("get keep")
+            .as_deref(),
+        Some("1")
+    );
+    storage.shutdown().await.expect("shutdown");
+}
+
 proptest! {
     #![proptest_config(ProptestConfig::with_cases(24))]
 
