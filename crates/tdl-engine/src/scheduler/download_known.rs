@@ -1,8 +1,8 @@
 mod recovery;
 
 use std::collections::VecDeque;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use std::sync::{Arc, OnceLock};
 use std::time::Instant;
 
 use bytes::Bytes;
@@ -31,7 +31,7 @@ struct QueuedChunk {
 ///
 /// Lock acquisition order (strictly preserved to prevent deadlocks):
 /// 1. `refresh_lock` -> `size_epoch_lock` -> `bitmap` -> `queue`
-/// 2. `rate_limit_lock` -> `task_state` (always released before awaiting DC cooldowns)
+/// 2. `task_state` (always released before awaiting DC cooldowns)
 struct DownloadSharedState {
     task_id: TransferId,
     namespace: Namespace,
@@ -51,8 +51,8 @@ struct DownloadSharedState {
     chunks_done: AtomicU64,
     total_chunks: AtomicU64,
     active_workers: AtomicU64,
-    mtime: Mutex<Option<i32>>,
-    rate_limit_lock: Mutex<()>,
+    /// The first non-zero server mtime seen.
+    mtime: OnceLock<i32>,
     task_state: Mutex<TransferState>,
     started_at: Instant,
     resumed_bytes: u64,
@@ -125,8 +125,7 @@ impl TransferKernel {
             chunks_done: AtomicU64::new(0),
             total_chunks: AtomicU64::new(total_chunks),
             active_workers: AtomicU64::new(0),
-            mtime: Mutex::new(None),
-            rate_limit_lock: Mutex::new(()),
+            mtime: OnceLock::new(),
             task_state: Mutex::new(task.state),
             started_at: Instant::now(),
             resumed_bytes,
@@ -238,7 +237,7 @@ impl TransferKernel {
         let final_bm = shared.bitmap.lock().await.clone();
         task.bitmap = final_bm;
         task.state = *shared.task_state.lock().await;
-        let mtime = *shared.mtime.lock().await;
+        let mtime = shared.mtime.get().copied();
 
         if task.state == TransferState::WaitingRateLimit {
             let now = now_unix_ms();
@@ -336,10 +335,7 @@ impl TransferKernel {
                         }
 
                         if chunk.mtime > 0 {
-                            let mut mtime_guard = shared.mtime.lock().await;
-                            if mtime_guard.is_none() {
-                                *mtime_guard = Some(chunk.mtime);
-                            }
+                            let _ = shared.mtime.set(chunk.mtime);
                         }
 
                         let spec_end = spec

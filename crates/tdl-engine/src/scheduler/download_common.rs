@@ -27,13 +27,10 @@ pub(super) struct ChunkFetchParams<'a> {
 
 /// Target state handle updated around a DC flood wait.
 ///
-/// For `Shared`, `rate_limit_lock` is always acquired before `task_state` and both guards are
-/// dropped before awaiting DC cooldown completion.
+/// The `Shared` state lock is held across each transition, so concurrent workers move the task
+/// at most once, and is dropped before awaiting DC cooldown completion.
 pub(super) enum FloodStateTarget<'a> {
-    Shared {
-        rate_limit_lock: &'a Mutex<()>,
-        task_state: &'a Mutex<TransferState>,
-    },
+    Shared(&'a Mutex<TransferState>),
     Task(&'a mut TransferTask),
 }
 
@@ -234,11 +231,7 @@ impl TransferKernel {
         reason: Option<String>,
     ) {
         match target {
-            FloodStateTarget::Shared {
-                rate_limit_lock,
-                task_state,
-            } => {
-                let _rl_guard = rate_limit_lock.lock().await;
+            FloodStateTarget::Shared(task_state) => {
                 let mut state_guard = task_state.lock().await;
                 if *state_guard == from
                     && self

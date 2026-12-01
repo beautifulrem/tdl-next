@@ -31,10 +31,7 @@ impl TransferKernel {
         }
 
         let max_flood_retries = shared.max_chunk_retries.max(3);
-        let mut flood_target = FloodStateTarget::Shared {
-            rate_limit_lock: &shared.rate_limit_lock,
-            task_state: &shared.task_state,
-        };
+        let mut flood_target = FloodStateTarget::Shared(&shared.task_state);
         let refreshed = self
             .refresh_file_reference_with_flood_retry(
                 shared.task_id,
@@ -129,10 +126,7 @@ impl TransferKernel {
         premium: bool,
         cancel: &CancelToken,
     ) -> Result<(), EngineError> {
-        let mut target = FloodStateTarget::Shared {
-            rate_limit_lock: &shared.rate_limit_lock,
-            task_state: &shared.task_state,
-        };
+        let mut target = FloodStateTarget::Shared(&shared.task_state);
         self.handle_download_flood_wait(
             shared.task_id,
             &mut target,
