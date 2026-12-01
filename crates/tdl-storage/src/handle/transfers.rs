@@ -108,16 +108,28 @@ impl StorageHandle {
         rate_limit_until_ms: Option<i64>,
         now_ms: i64,
     ) -> Result<TransferTask, StorageError> {
-        let clear_error = last_error.is_none()
-            && matches!(
-                next,
-                TransferState::Queued | TransferState::Running | TransferState::Completed
-            );
+        self.update_task_state_via(id, &[], next, last_error, rate_limit_until_ms, now_ms)
+            .await
+    }
+
+    /// Like [`Self::update_task_state`], but first walks the task through each state in `via`,
+    /// all in the same transaction, so a crash or a failed hop never leaves it in an intermediate
+    /// state. Every hop must be a valid transition; `last_error`, `rate_limit_until_ms` and the
+    /// transfer-history row apply to `next` only.
+    pub async fn update_task_state_via(
+        &self,
+        id: TransferId,
+        via: &[TransferState],
+        next: TransferState,
+        last_error: Option<String>,
+        rate_limit_until_ms: Option<i64>,
+        now_ms: i64,
+    ) -> Result<TransferTask, StorageError> {
         self.send_write(|reply| WriteCommand::UpdateTaskState {
             id,
+            via: via.to_vec(),
             next,
             last_error,
-            clear_error,
             rate_limit_until_ms,
             now_ms,
             reply,

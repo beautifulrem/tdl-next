@@ -107,9 +107,9 @@ pub(crate) enum WriteCommand {
     },
     UpdateTaskState {
         id: TransferId,
+        via: Vec<TransferState>,
         next: TransferState,
         last_error: Option<String>,
-        clear_error: bool,
         rate_limit_until_ms: Option<i64>,
         now_ms: i64,
         reply: oneshot::Sender<Result<TransferTask, StorageError>>,

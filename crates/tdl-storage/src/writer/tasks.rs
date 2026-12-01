@@ -120,12 +120,14 @@ pub(super) fn upsert_task_tx(
     Ok(())
 }
 
+/// Moves a task through each state in `via` and then to `next`, validating every hop, and stores
+/// only the result. `last_error`, `rate_limit_until_ms` and the history row concern `next` alone.
 pub(super) fn update_task_state_tx(
     conn: &mut Connection,
     id: TransferId,
+    via: &[TransferState],
     next: TransferState,
     last_error: Option<String>,
-    clear_error: bool,
     rate_limit_until_ms: Option<i64>,
     now_ms: i64,
 ) -> Result<TransferTask, StorageError> {
@@ -133,14 +135,19 @@ pub(super) fn update_task_state_tx(
     let mut task = load_task_row(&tx, id)?
         .ok_or_else(|| StorageError::Sqlite(format!("task '{id}' not found")))?;
 
-    task.transition_to(next, now_ms)?;
+    for &hop in via.iter().chain([&next]) {
+        task.transition_to(hop, now_ms)?;
+    }
     if next == TransferState::WaitingRateLimit {
         task.rate_limit_until_ms = rate_limit_until_ms;
     }
-    if clear_error {
-        task.last_error = None;
-    } else if let Some(err) = last_error {
+    if let Some(err) = last_error {
         task.last_error = Some(err);
+    } else if matches!(
+        next,
+        TransferState::Queued | TransferState::Running | TransferState::Completed
+    ) {
+        task.last_error = None;
     }
 
     {

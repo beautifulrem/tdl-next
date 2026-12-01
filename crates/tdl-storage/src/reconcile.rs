@@ -57,21 +57,17 @@ pub(crate) async fn reconcile_storage(
 
             match inspection {
                 FsInspection::UnsafePath => {
-                    if task.state == TransferState::Paused {
-                        let _ = storage
-                            .update_task_state(
-                                task.id,
-                                TransferState::Queued,
-                                Some("reconciling unsafe path".to_string()),
-                                None,
-                                now_ms,
-                            )
-                            .await?;
-                    }
                     if task.state != TransferState::Failed {
+                        // Paused cannot fail directly; it goes through Queued.
+                        let via: &[TransferState] = if task.state == TransferState::Paused {
+                            &[TransferState::Queued]
+                        } else {
+                            &[]
+                        };
                         storage
-                            .update_task_state(
+                            .update_task_state_via(
                                 task.id,
+                                via,
                                 TransferState::Failed,
                                 Some("unsafe symlink or directory at transfer path".to_string()),
                                 None,
@@ -86,24 +82,21 @@ pub(crate) async fn reconcile_storage(
                     continue;
                 }
                 FsInspection::FinalizedComplete => {
-                    if task.state != TransferState::Running {
-                        if task.state == TransferState::Failed {
-                            let _ = storage
-                                .update_task_state(
-                                    task.id,
-                                    TransferState::Queued,
-                                    None,
-                                    None,
-                                    now_ms,
-                                )
-                                .await?;
-                        }
-                        let _ = storage
-                            .update_task_state(task.id, TransferState::Running, None, None, now_ms)
-                            .await?;
-                    }
+                    // Only Running can complete, and Failed can only be retried through Queued.
+                    let via: &[TransferState] = match task.state {
+                        TransferState::Running => &[],
+                        TransferState::Failed => &[TransferState::Queued, TransferState::Running],
+                        _ => &[TransferState::Running],
+                    };
                     storage
-                        .update_task_state(task.id, TransferState::Completed, None, None, now_ms)
+                        .update_task_state_via(
+                            task.id,
+                            via,
+                            TransferState::Completed,
+                            None,
+                            None,
+                            now_ms,
+                        )
                         .await?;
                     report.finalized_completed.push(task.id);
                     continue;

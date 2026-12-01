@@ -644,6 +644,46 @@ async fn reconcile_walks_paused_and_failed_tasks_to_their_final_state() {
     storage.shutdown().await.expect("shutdown");
 }
 
+#[tokio::test]
+async fn reconcile_failing_mid_walk_leaves_the_task_in_its_original_state() {
+    let tmp = tempdir().expect("tempdir");
+    let storage = StorageHandle::open(StorageOptions::in_data_dir(tmp.path()))
+        .await
+        .expect("open");
+
+    let dir_part = tmp.path().join("dir.part");
+    fs::create_dir(&dir_part).expect("dir at staging path");
+    let mut task = TransferTask::new(Namespace::default(), TransferKind::Download, 8192, 100);
+    task.state = TransferState::Paused;
+    task.staging_path = Some(dir_part);
+    task.destination = Some(tmp.path().join("dir.bin"));
+    storage.upsert_task(&task).await.expect("upsert");
+
+    // Reject the last hop of the Paused -> Queued -> Failed walk.
+    rusqlite::Connection::open(storage.db_path())
+        .expect("ext open")
+        .execute_batch(
+            "PRAGMA busy_timeout = 5000;
+             CREATE TRIGGER reject_failed BEFORE UPDATE ON tasks WHEN NEW.state = 'failed'
+             BEGIN SELECT RAISE(ABORT, 'failed state rejected'); END;",
+        )
+        .expect("reject failed state");
+
+    assert!(
+        storage.reconcile_on_startup(500).await.is_err(),
+        "the rejected hop must fail reconcile"
+    );
+    let stored = storage.get_task(task.id).await.expect("get").expect("task");
+    assert_eq!(
+        stored.state,
+        TransferState::Paused,
+        "a failed walk must not leave the task in an intermediate state"
+    );
+    assert_eq!(stored.updated_at_ms, task.updated_at_ms);
+
+    storage.shutdown().await.expect("shutdown");
+}
+
 #[cfg(unix)]
 #[test]
 fn umask_0000_and_headless_dbus_env_enforces_strict_permissions_and_encrypted_vault() {

@@ -67,9 +67,9 @@ pub(super) fn handle_immediate_command(
         }
         WriteCommand::UpdateTaskState {
             id,
+            via,
             next,
             last_error,
-            clear_error,
             rate_limit_until_ms,
             now_ms,
             reply,
@@ -77,9 +77,9 @@ pub(super) fn handle_immediate_command(
             let res = update_task_state_tx(
                 conn,
                 id,
+                &via,
                 next,
                 last_error,
-                clear_error,
                 rate_limit_until_ms,
                 now_ms,
             );
