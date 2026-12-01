@@ -304,10 +304,6 @@ impl TransferKernel {
             .save_app_metadata(&meta_key, "null", completed_at)
             .await;
         self.storage.flush().await?;
-        let _ = self
-            .storage
-            .update_task_state(task_id, TransferState::Completed, None, None, completed_at)
-            .await?;
         let elapsed_secs = upload_shared.started_at.elapsed().as_secs_f64();
         let (bps, _) = rate_and_eta(
             total_size,
@@ -336,13 +332,15 @@ impl TransferKernel {
             },
             true,
         );
-        self.pool.bus().emit(EngineEvent::TaskStateChanged {
+        self.persist_transition(
             task_id,
-            from: Some(TransferState::Running),
-            to: TransferState::Completed,
-            reason: None,
-            at_ms: completed_at,
-        });
+            TransferState::Running,
+            &[],
+            TransferState::Completed,
+            None,
+            None,
+        )
+        .await?;
 
         Ok(UploadedFileHandle {
             task_id,

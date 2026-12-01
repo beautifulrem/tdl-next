@@ -180,30 +180,6 @@ impl TransferKernel {
         Ok(())
     }
 
-    async fn transition_rate_limit_state(
-        &self,
-        task_id: TransferId,
-        from: TransferState,
-        to: TransferState,
-        retry_after_ms: Option<i64>,
-        reason: Option<String>,
-    ) -> Option<TransferTask> {
-        let now = now_unix_ms();
-        let updated = self
-            .storage
-            .update_task_state(task_id, to, None, retry_after_ms, now)
-            .await
-            .ok()?;
-        self.pool.bus().emit(EngineEvent::TaskStateChanged {
-            task_id,
-            from: Some(from),
-            to,
-            reason,
-            at_ms: now,
-        });
-        Some(updated)
-    }
-
     async fn apply_rate_limit_transition(
         &self,
         task_id: TransferId,
@@ -222,17 +198,17 @@ impl TransferKernel {
                 let mut state_guard = task_state.lock().await;
                 if *state_guard == from
                     && self
-                        .transition_rate_limit_state(task_id, from, to, retry_after_ms, reason)
+                        .persist_transition(task_id, from, &[], to, reason, retry_after_ms)
                         .await
-                        .is_some()
+                        .is_ok()
                 {
                     *state_guard = to;
                 }
             }
             FloodStateTarget::Task(task) => {
                 if task.state == from
-                    && let Some(updated) = self
-                        .transition_rate_limit_state(task_id, from, to, retry_after_ms, reason)
+                    && let Ok(updated) = self
+                        .persist_transition(task_id, from, &[], to, reason, retry_after_ms)
                         .await
                 {
                     **task = updated;

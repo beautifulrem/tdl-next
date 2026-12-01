@@ -173,25 +173,16 @@ impl TransferKernel {
 
         match outcome {
             Ok(res) => {
-                let completed_at = now_unix_ms();
                 if task.state != TransferState::Completed {
-                    let _updated = self
-                        .storage
-                        .update_task_state(
-                            task_id,
-                            TransferState::Completed,
-                            None,
-                            None,
-                            completed_at,
-                        )
-                        .await?;
-                    self.pool.bus().emit(EngineEvent::TaskStateChanged {
+                    self.persist_transition(
                         task_id,
-                        from: Some(TransferState::Running),
-                        to: TransferState::Completed,
-                        reason: None,
-                        at_ms: completed_at,
-                    });
+                        TransferState::Running,
+                        &[],
+                        TransferState::Completed,
+                        None,
+                        None,
+                    )
+                    .await?;
                 }
                 Ok(res)
             }
@@ -283,32 +274,57 @@ impl TransferKernel {
         Ok(task)
     }
 
+    /// Stores `task_id` moving from `from` to `to`, walking through `via` in the same
+    /// transaction, and announces the change with `reason`. A task that ends up paused, canceled
+    /// or failed also keeps `reason` as its last error; `rate_limit_until_ms` only applies to
+    /// `WaitingRateLimit`.
+    pub(crate) async fn persist_transition(
+        &self,
+        task_id: TransferId,
+        from: TransferState,
+        via: &[TransferState],
+        to: TransferState,
+        reason: Option<String>,
+        rate_limit_until_ms: Option<i64>,
+    ) -> Result<TransferTask, EngineError> {
+        let last_error = reason.clone().filter(|_| {
+            matches!(
+                to,
+                TransferState::Paused | TransferState::Canceled | TransferState::Failed
+            )
+        });
+        let now_ms = now_unix_ms();
+        let task = self
+            .storage
+            .update_task_state_via(task_id, via, to, last_error, rate_limit_until_ms, now_ms)
+            .await?;
+        self.pool.bus().emit(EngineEvent::TaskStateChanged {
+            task_id,
+            from: Some(from),
+            to,
+            reason,
+            at_ms: now_ms,
+        });
+        Ok(task)
+    }
+
     pub(super) async fn transition_to_running(
         &self,
         task: &mut TransferTask,
     ) -> Result<(), EngineError> {
-        let now_ms = now_unix_ms();
         let prev = task.state;
         if prev == TransferState::Running {
             return Ok(());
         }
-        if prev == TransferState::Failed {
-            *task = self
-                .storage
-                .update_task_state(task.id, TransferState::Queued, None, None, now_ms)
-                .await?;
-        }
+        // A failed task is retried through Queued.
+        let via: &[TransferState] = if prev == TransferState::Failed {
+            &[TransferState::Queued]
+        } else {
+            &[]
+        };
         *task = self
-            .storage
-            .update_task_state(task.id, TransferState::Running, None, None, now_ms)
+            .persist_transition(task.id, prev, via, TransferState::Running, None, None)
             .await?;
-        self.pool.bus().emit(EngineEvent::TaskStateChanged {
-            task_id: task.id,
-            from: Some(prev),
-            to: TransferState::Running,
-            reason: None,
-            at_ms: now_ms,
-        });
         Ok(())
     }
 
@@ -317,33 +333,19 @@ impl TransferKernel {
         task: &mut TransferTask,
         pause_on_cancel: bool,
     ) -> Result<T, EngineError> {
-        let target = if pause_on_cancel {
-            TransferState::Paused
+        let (target, reason) = if pause_on_cancel {
+            (TransferState::Paused, "paused by cancellation")
         } else {
-            TransferState::Canceled
+            (TransferState::Canceled, "canceled")
         };
-        let reason = if pause_on_cancel {
-            "paused by cancellation"
-        } else {
-            "canceled"
-        };
-        let now_ms = now_unix_ms();
         let prev = task.state;
         if !prev.is_terminal()
             && prev != target
             && let Ok(updated) = self
-                .storage
-                .update_task_state(task.id, target, Some(reason.to_string()), None, now_ms)
+                .persist_transition(task.id, prev, &[], target, Some(reason.to_string()), None)
                 .await
         {
             *task = updated;
-            self.pool.bus().emit(EngineEvent::TaskStateChanged {
-                task_id: task.id,
-                from: Some(prev),
-                to: target,
-                reason: Some(reason.to_string()),
-                at_ms: now_ms,
-            });
         }
         Err(EngineError::Canceled)
     }
@@ -353,35 +355,26 @@ impl TransferKernel {
         task: &mut TransferTask,
         reason: &str,
     ) -> Result<(), EngineError> {
-        let now_ms = now_unix_ms();
         let prev = task.state;
         if prev.is_terminal() || prev == TransferState::Failed {
             return Ok(());
         }
-        if prev == TransferState::Paused {
-            let _ = self
-                .storage
-                .update_task_state(task.id, TransferState::Queued, None, None, now_ms)
-                .await;
-        }
-        let updated = self
-            .storage
-            .update_task_state(
+        // A paused task cannot fail directly; it goes through Queued.
+        let via: &[TransferState] = if prev == TransferState::Paused {
+            &[TransferState::Queued]
+        } else {
+            &[]
+        };
+        *task = self
+            .persist_transition(
                 task.id,
+                prev,
+                via,
                 TransferState::Failed,
                 Some(reason.to_string()),
                 None,
-                now_ms,
             )
             .await?;
-        *task = updated;
-        self.pool.bus().emit(EngineEvent::TaskStateChanged {
-            task_id: task.id,
-            from: Some(prev),
-            to: TransferState::Failed,
-            reason: Some(reason.to_string()),
-            at_ms: now_ms,
-        });
         Ok(())
     }
 }

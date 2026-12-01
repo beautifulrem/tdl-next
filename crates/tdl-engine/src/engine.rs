@@ -279,114 +279,74 @@ impl EngineHandle {
 
     /// Pauses an active or queued task so it can be resumed later.
     pub async fn pause_task(&self, id: TransferId) -> Result<(), EngineError> {
-        if let Some(ctrl) = self.active_task(id) {
-            ctrl.force_cancel_terminal.store(false, Ordering::Release);
-            ctrl.cancel.cancel();
+        if self.stop_active_task(id, false) {
             return Ok(());
         }
-        let task = self
-            .inner
-            .storage
-            .get_task(id)
-            .await?
-            .ok_or_else(|| EngineError::NotFound(format!("task {id} not found")))?;
-        if task.state == TransferState::Paused {
-            return Ok(());
-        }
-        if !task.can_transition_to(TransferState::Paused) {
-            return Err(EngineError::InvalidState(id, task.state));
-        }
-        let now_ms = now_unix_ms();
-        self.inner
-            .storage
-            .update_task_state(
-                id,
-                TransferState::Paused,
-                Some("paused".into()),
-                None,
-                now_ms,
-            )
-            .await?;
-        self.inner.bus.emit(EngineEvent::TaskStateChanged {
-            task_id: id,
-            from: Some(task.state),
-            to: TransferState::Paused,
-            reason: Some("paused".into()),
-            at_ms: now_ms,
-        });
-        Ok(())
+        self.set_idle_task_state(id, TransferState::Paused, "paused")
+            .await
     }
 
     /// Marks a `Paused` or `Failed` task back to `Queued` so it is eligible for resumption.
     pub async fn resume_task(&self, id: TransferId) -> Result<(), EngineError> {
-        let task = self
-            .inner
-            .storage
-            .get_task(id)
-            .await?
-            .ok_or_else(|| EngineError::NotFound(format!("task {id} not found")))?;
-        if task.state == TransferState::Queued {
-            return Ok(());
-        }
-        if !task.can_transition_to(TransferState::Queued) {
-            return Err(EngineError::InvalidState(id, task.state));
-        }
-        let now_ms = now_unix_ms();
-        self.inner
-            .storage
-            .update_task_state(id, TransferState::Queued, None, None, now_ms)
-            .await?;
-        self.inner.bus.emit(EngineEvent::TaskStateChanged {
-            task_id: id,
-            from: Some(task.state),
-            to: TransferState::Queued,
-            reason: Some("resumed".into()),
-            at_ms: now_ms,
-        });
-        Ok(())
+        self.set_idle_task_state(id, TransferState::Queued, "resumed")
+            .await
     }
 
     /// Permanently cancels a task (transitioning to `Canceled`).
     pub async fn cancel_task(&self, id: TransferId) -> Result<(), EngineError> {
-        if let Some(ctrl) = self.active_task(id) {
-            ctrl.force_cancel_terminal.store(true, Ordering::Release);
-            ctrl.cancel.cancel();
+        if self.stop_active_task(id, true) {
             return Ok(());
         }
+        self.set_idle_task_state(id, TransferState::Canceled, "canceled")
+            .await
+    }
+
+    /// Asks the transfer running `id` in this process to stop, for good when `terminal`.
+    /// Returns false when no such transfer runs here.
+    fn stop_active_task(&self, id: TransferId, terminal: bool) -> bool {
+        let ctrl = self
+            .inner
+            .active_tasks
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&id)
+            .cloned();
+        let Some(ctrl) = ctrl else {
+            return false;
+        };
+        ctrl.force_cancel_terminal
+            .store(terminal, Ordering::Release);
+        ctrl.cancel.cancel();
+        true
+    }
+
+    /// Moves a task that no transfer in this process is running to `to`, unless it is there.
+    async fn set_idle_task_state(
+        &self,
+        id: TransferId,
+        to: TransferState,
+        reason: &str,
+    ) -> Result<(), EngineError> {
         let task = self
             .inner
             .storage
             .get_task(id)
             .await?
             .ok_or_else(|| EngineError::NotFound(format!("task {id} not found")))?;
-        if task.state == TransferState::Canceled {
+        if task.state == to {
             return Ok(());
         }
-        if !task.can_transition_to(TransferState::Canceled) {
+        if !task.can_transition_to(to) {
             return Err(EngineError::InvalidState(id, task.state));
         }
         // An active row with no in-process control may belong to another live process.
-        if !task.state.is_active() {
+        if to == TransferState::Canceled && !task.state.is_active() {
             self.discard_staging(&task).await;
         }
-        let now_ms = now_unix_ms();
         self.inner
-            .storage
-            .update_task_state(
-                id,
-                TransferState::Canceled,
-                Some("canceled".into()),
-                None,
-                now_ms,
-            )
+            .kernel
+            .persist_transition(id, task.state, &[], to, Some(reason.to_string()), None)
             .await?;
-        self.inner.bus.emit(EngineEvent::TaskStateChanged {
-            task_id: id,
-            from: Some(task.state),
-            to: TransferState::Canceled,
-            reason: Some("canceled".into()),
-            at_ms: now_ms,
-        });
         Ok(())
     }
 
@@ -406,15 +366,6 @@ impl EngineHandle {
         for ctrl in controls {
             ctrl.cancel.cancel();
         }
-    }
-
-    fn active_task(&self, id: TransferId) -> Option<Arc<TaskControl>> {
-        self.inner
-            .active_tasks
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .get(&id)
-            .cloned()
     }
 
     /// Acquires an RAII [`TakeoutLease`] for `config`, cooperatively handling `TAKEOUT_INIT_DELAY_X`.

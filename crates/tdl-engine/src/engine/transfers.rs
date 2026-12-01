@@ -7,10 +7,8 @@ use tdl_core::{TransferId, TransferKind, TransferState, TransferTask};
 use super::{EngineHandle, EngineInner, TaskControl};
 use crate::cancel::CancelToken;
 use crate::error::EngineError;
-use crate::events::EngineEvent;
 use crate::scheduler::{
     KernelDownloadRequest, KernelDownloadResult, KernelUploadRequest, UploadedFileHandle,
-    now_unix_ms,
 };
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -184,28 +182,18 @@ impl EngineHandle {
             && !t.state.is_terminal()
         {
             self.discard_staging(&t).await;
-            let now_ms = now_unix_ms();
-            let stored = self
+            let _ = self
                 .inner
-                .storage
-                .update_task_state(
+                .kernel
+                .persist_transition(
                     task_id,
+                    t.state,
+                    &[],
                     TransferState::Canceled,
                     Some("canceled".into()),
                     None,
-                    now_ms,
                 )
                 .await;
-            if stored.is_err() {
-                return;
-            }
-            self.inner.bus.emit(EngineEvent::TaskStateChanged {
-                task_id,
-                from: Some(t.state),
-                to: TransferState::Canceled,
-                reason: Some("canceled".into()),
-                at_ms: now_ms,
-            });
         }
     }
 }
