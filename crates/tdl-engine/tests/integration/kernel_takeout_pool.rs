@@ -10,6 +10,24 @@ use tokio::task::JoinSet;
 
 use crate::common::setup_engine;
 
+/// Waits until DC 1 has recorded `account.finishTakeoutSession` for takeout session `id`.
+async fn wait_for_takeout_finish(cluster: &MockTelegramCluster, id: i64) {
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let log = cluster.dc1_primary.metrics().await.request_log;
+            if log
+                .iter()
+                .any(|r| r.constructor_id == 0x1d26_52ee && r.takeout_id == Some(id))
+            {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .unwrap_or_else(|_| panic!("finishTakeoutSession for takeout {id} never reached DC 1"));
+}
+
 #[tokio::test]
 async fn bounded_concurrency_pool_limits_and_app_config_hints() {
     let cluster = MockTelegramCluster::start().await;
@@ -105,17 +123,17 @@ async fn takeout_single_flight_init_delay_and_drop_cleanup() {
     let mut rx = engine.subscribe();
 
     // Test cooperative TAKEOUT_INIT_DELAY retry + RAII Drop cleanup.
-    {
+    let dropped_id = {
         let lease = engine
             .acquire_takeout(Default::default(), &engine.cancel_token())
             .await
             .expect("acquire takeout after delay");
         assert!(lease.id().0 >= 9000);
         // Drop lease without calling finish() -> spawns finish_takeout(false).
-    }
+        lease.id()
+    };
 
-    // Give spawned drop cleanup a brief window to execute.
-    tokio::time::sleep(Duration::from_millis(80)).await;
+    wait_for_takeout_finish(&cluster, dropped_id.0).await;
     let log = cluster.dc1_primary.metrics().await.request_log;
     assert!(
         log.iter().any(|r| r.constructor_id == 0x8ef3_eab0),
@@ -177,7 +195,7 @@ async fn takeout_single_flight_init_delay_and_drop_cleanup() {
     let first_id = leases[0].id();
     assert!(leases.iter().all(|l| l.id() == first_id));
     drop(leases);
-    tokio::time::sleep(Duration::from_millis(80)).await;
+    wait_for_takeout_finish(&cluster, first_id.0).await;
 
     engine.shutdown().await.expect("shutdown");
     backend.shutdown().await;
@@ -448,8 +466,9 @@ async fn takeout_manager_concurrent_reuse_no_resurrection_and_cancel_regression(
     l4.finish(true).await.expect("finish l4");
     let (inits, finishes) = count_takeout_rpcs(&cluster.dc1_primary.metrics().await.request_log);
     assert_eq!((inits, finishes), (2, 1));
+    let other_id = l_other.id();
     drop(l_other);
-    tokio::time::sleep(Duration::from_millis(50)).await;
+    wait_for_takeout_finish(&cluster, other_id.0).await;
     let (inits, finishes) = count_takeout_rpcs(&cluster.dc1_primary.metrics().await.request_log);
     assert_eq!((inits, finishes), (2, 2));
 
@@ -480,8 +499,13 @@ async fn takeout_manager_concurrent_reuse_no_resurrection_and_cancel_regression(
         finish_res.expect("finish prev");
         let next = next_res.expect("acquire next");
 
-        // Allow any spawned Drop finish_takeout to execute before reading metrics.
-        tokio::time::sleep(Duration::from_millis(20)).await;
+        if next.id() == prev_id {
+            // `next` shares the session, which must stay open: give a wrong finish time to land.
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        } else {
+            // The previous session must close, through a spawned Drop finish on odd rounds.
+            wait_for_takeout_finish(&cluster, prev_id.0).await;
+        }
         let (inits, finishes) =
             count_takeout_rpcs(&cluster.dc1_primary.metrics().await.request_log);
         assert_eq!(

@@ -19,7 +19,7 @@ use tdl_protocol::{
 use tdl_storage::{SecretBackendMode, SecretStore, StorageHandle, StorageOptions};
 use tdl_testkit::{InMemBackend, InMemHooks, MockTelegramCluster};
 use tempfile::tempdir;
-use tokio::sync::Barrier;
+use tokio::sync::{Barrier, Notify};
 
 #[derive(Clone)]
 enum ChunkFaultMode {
@@ -30,7 +30,9 @@ enum ChunkFaultMode {
     WrongOffset {
         wrong_offset: u64,
     },
+    /// Signals `reached`, then holds the chunk until the test meets it at `barrier`.
     BarrierHold {
+        reached: Arc<Notify>,
         barrier: Arc<Barrier>,
         bytes: Vec<u8>,
     },
@@ -83,7 +85,12 @@ impl InMemHooks for FaultChunkHook {
                 file_type: "application/octet-stream".into(),
                 mtime: 0,
             }),
-            ChunkFaultMode::BarrierHold { barrier, bytes } => {
+            ChunkFaultMode::BarrierHold {
+                reached,
+                barrier,
+                bytes,
+            } => {
+                reached.notify_one();
                 barrier.wait().await;
                 let start = (offset as usize).min(bytes.len());
                 let end = (start + limit as usize).min(bytes.len());
@@ -533,12 +540,14 @@ async fn endless_file_migrate_fails_instead_of_looping() {
 #[tokio::test]
 async fn concurrent_active_destination_guard_and_case_folded_batch_collision() {
     let cluster = MockTelegramCluster::start().await;
+    let reached = Arc::new(Notify::new());
     let barrier = Arc::new(Barrier::new(2));
     let payload = MockTelegramCluster::deterministic_bytes(8_192, 0x3F);
 
     let (tmp, engine, backend) = setup_fault_engine(
         &cluster,
         ChunkFaultMode::BarrierHold {
+            reached: Arc::clone(&reached),
             barrier: Arc::clone(&barrier),
             bytes: payload.clone(),
         },
@@ -564,8 +573,10 @@ async fn concurrent_active_destination_guard_and_case_folded_batch_collision() {
     let first_handle =
         tokio::spawn(async move { eng1.run_download(req1, eng1.cancel_token()).await });
 
-    // Yield briefly until task 1 reaches the barrier inside get_file_chunk while holding ActiveDestGuard.
-    tokio::time::sleep(Duration::from_millis(40)).await;
+    // Task 1 is inside get_file_chunk, holding its ActiveDestGuard.
+    tokio::time::timeout(Duration::from_secs(10), reached.notified())
+        .await
+        .expect("the first download reaches get_file_chunk");
 
     let dup_err = engine
         .run_download(req2, engine.cancel_token())
