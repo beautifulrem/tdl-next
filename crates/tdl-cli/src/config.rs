@@ -3,8 +3,8 @@ use std::sync::atomic::AtomicI32;
 use std::time::Duration;
 
 use tdl_core::{
-    AppConfig, AppProfile, DESKTOP_APP_HASH, DESKTOP_APP_ID, Namespace, ProxyConfig, StorageConfig,
-    parse_go_duration,
+    AppConfig, AppProfile, CoreError, DESKTOP_APP_HASH, DESKTOP_APP_ID, Namespace, ProxyConfig,
+    StorageConfig, parse_go_duration,
 };
 use tdl_engine::{CancelToken, EngineConfig, EngineError, EngineHandle};
 use tdl_protocol::{GrammersBackend, MediaPool, MtprotoBackend, TdlSession};
@@ -101,7 +101,8 @@ where
     if let Some(ref proxy) = globals.proxy
         && !proxy.trim().is_empty()
     {
-        app.proxy = ProxyConfig::from_url(proxy)?;
+        // A bad URL is a configuration error, exactly as when it comes from TDLN_PROXY.
+        app.proxy = ProxyConfig::from_url(proxy).map_err(CoreError::from)?;
     }
     if let Some(ref ntp) = globals.ntp {
         let trimmed = ntp.trim();

@@ -313,3 +313,30 @@ fn help_does_not_print_proxy_credentials_from_env() {
     assert!(flat.contains("[env: TDLN_PROXY]"), "{help}");
     assert!(!help.contains("hunter2"), "{help}");
 }
+
+#[test]
+fn unparsable_proxy_is_a_usage_error_from_the_flag_and_the_env() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let run = |args: &[&str], env: &[(&str, &str)]| {
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_tdln"));
+        cmd.args(args)
+            .env("HOME", tmp.path())
+            .env("TDLN_DATA_DIR", tmp.path())
+            .env("TDLN_DISABLE_KEYRING", "1")
+            .env("TDLN_NO_SYSTEM_PROXY", "1")
+            .env_remove("TDLN_PROXY");
+        for (k, v) in env {
+            cmd.env(k, v);
+        }
+        cmd.output().expect("run tdln with a bad proxy")
+    };
+    for out in [
+        run(&["--proxy", "http://", "account", "ls"], &[]),
+        run(&["account", "ls"], &[("TDLN_PROXY", "http://")]),
+    ] {
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert_eq!(out.status.code(), Some(2), "{stderr}");
+        assert!(stderr.contains("invalid proxy URL"), "{stderr}");
+        assert!(!stderr.contains("direct connection"), "{stderr}");
+    }
+}
