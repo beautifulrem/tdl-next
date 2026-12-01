@@ -4014,7 +4014,6 @@ dependencies = [
  "flate2",
  "getrandom 0.4.3",
  "grammers-crypto",
- "grammers-mtproto",
  "grammers-tl-types",
  "hmac",
  "http",

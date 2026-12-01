@@ -44,9 +44,6 @@ serde_json.workspace = true
 tar.workspace = true
 zip.workspace = true
 
-[dev-dependencies]
-grammers-mtproto.workspace = true
-
 [[bin]]
 name = "tdl-mock-dc"
 path = "src/bin/tdl_mock_dc.rs"
