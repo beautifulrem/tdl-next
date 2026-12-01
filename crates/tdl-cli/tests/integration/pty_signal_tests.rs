@@ -408,3 +408,82 @@ async fn serve_with_closed_stdout_still_finishes_its_takeout_session() {
         "takeout session left open: {stderr}"
     );
 }
+
+/// `logout` against an endpoint that accepts but never answers: the connect indicator is
+/// on screen when the remote logout times out and the receipt is printed. The receipt must
+/// start on a clean line, and the indicator must not be drawn again or erase it afterwards.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn connect_indicator_is_gone_before_the_logout_receipt_prints() {
+    let cluster = tdl_testkit::MockTelegramCluster::start().await;
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let data_dir = tmp.path().join("state");
+    std::fs::create_dir_all(&data_dir).expect("create state dir");
+    login_mock_cluster(&cluster, tmp.path(), &data_dir);
+
+    let py_script = r#"
+import socket
+import threading
+
+TDL = sys.argv[1]
+HOME = sys.argv[2]
+DATA_DIR = sys.argv[3]
+DC_PEM = sys.argv[4]
+CDN_PEM = sys.argv[5]
+
+srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+srv.bind(("127.0.0.1", 0))
+srv.listen(8)
+conns = []
+
+def accept_loop():
+    while True:
+        try:
+            conn, _ = srv.accept()
+            conns.append(conn)
+        except OSError:
+            return
+
+threading.Thread(target=accept_loop, daemon=True).start()
+
+env = os.environ.copy()
+env.pop("NO_COLOR", None)
+env.update({
+    "HOME": HOME,
+    "TDLN_DATA_DIR": DATA_DIR,
+    "TDLN_DISABLE_KEYRING": "1",
+    "TDLN_MTPROTO_ENDPOINT": "127.0.0.1:%d" % srv.getsockname()[1],
+    "TDLN_TEST_DC_PUBKEY": DC_PEM,
+    "TDLN_TEST_CDN_PUBKEY": CDN_PEM,
+    "TERM": "xterm-256color",
+})
+master_fd, slave_fd = open_sized_pty()
+proc = subprocess.Popen(
+    [TDL, "logout", "--reconnect-timeout", "2s"],
+    stdin=slave_fd, stdout=slave_fd, stderr=slave_fd, env=env, close_fds=True,
+)
+os.close(slave_fd)
+out = drain_pty(master_fd, timeout=15.0, proc=proc)
+rc = proc.wait(timeout=15)
+text = out.decode("utf-8", "replace")
+assert rc == 0, f"logout exited {rc}: {text!r}"
+assert "Connecting to Telegram" in text, f"indicator never drawn: {text!r}"
+receipt = text.index("Logged out of namespace")
+before, after = text[:receipt], text[receipt:]
+# The receipt starts its own line: the indicator line was erased right before it.
+receipt_line = before.replace("\r\x1b[2K", "\n").rsplit("\n", 1)[-1]
+assert "Telegram" not in receipt_line, f"receipt shares the indicator line: {text!r}"
+# Nothing is drawn or erased after the receipt.
+assert "Connecting to Telegram" not in after and "\x1b[2K" not in after, f"indicator after receipt: {text!r}"
+"#;
+    let home = tmp.path().to_string_lossy().into_owned();
+    let data = data_dir.to_string_lossy().into_owned();
+    let dc_pem = cluster.dc_public_key_pem();
+    let cdn_pem = cluster.cdn_public_key_pem();
+    run_python_pty_script(
+        py_script,
+        &[&home, &data, dc_pem, cdn_pem],
+        "connect indicator before logout receipt",
+    );
+}

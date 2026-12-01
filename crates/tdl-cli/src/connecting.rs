@@ -3,9 +3,11 @@
 //! a hint once it has taken long enough that the network or proxy is the likely cause.
 //!
 //! It stays quiet for fast connections, exits for good once Telegram first answers (so it
-//! never competes with inline progress), and draws nothing when stderr is not a terminal.
+//! never competes with inline progress) or the command prints through `crate::output`, and
+//! draws nothing when stderr is not a terminal.
 
-use std::io::{self, IsTerminal, Write};
+use std::io::{self, IsTerminal, StderrLock, Write};
+use std::sync::{Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
 use tdl_core::brand;
@@ -23,7 +25,43 @@ const SHOW_AFTER: Duration = Duration::from_millis(700);
 const SLOW_AFTER: Duration = Duration::from_secs(12);
 const FRAME: Duration = Duration::from_millis(80);
 
-/// Running indicator; call [`ConnectIndicator::finish`] before printing results.
+/// Whether the indicator may still draw, and whether its line is on screen. Only touched
+/// with stderr locked first, so a frame and a command's output never share a line.
+static LINE: Mutex<Line> = Mutex::new(Line {
+    live: false,
+    drawn: false,
+});
+
+#[derive(Debug)]
+struct Line {
+    live: bool,
+    drawn: bool,
+}
+
+fn with_line<R>(f: impl FnOnce(&mut StderrLock<'static>, &mut Line) -> R) -> R {
+    let mut err = io::stderr().lock();
+    let mut line = LINE.lock().unwrap_or_else(PoisonError::into_inner);
+    f(&mut err, &mut line)
+}
+
+fn erase(err: &mut StderrLock<'static>, line: &mut Line) {
+    if std::mem::take(&mut line.drawn) {
+        let _ = write!(err, "\r\x1b[2K");
+        let _ = err.flush();
+    }
+}
+
+/// Stops the indicator for good and erases its line. Command output calls this first: once
+/// a command prints, the status line would only tear its output.
+pub(crate) fn retire() {
+    with_line(|err, line| {
+        line.live = false;
+        erase(err, line);
+    });
+}
+
+/// Running indicator. The output helpers retire it before printing; call
+/// [`ConnectIndicator::finish`] once the command returns.
 #[derive(Debug)]
 pub struct ConnectIndicator {
     stop: Option<oneshot::Sender<()>>,
@@ -42,11 +80,11 @@ impl ConnectIndicator {
         }
         let paint = Paint::stderr(output);
         let (stop_tx, mut stop_rx) = oneshot::channel();
+        with_line(|_, line| line.live = true);
         let task = tokio::spawn(async move {
             let mut status = net_status::subscribe();
             let mut tick = tokio::time::interval(FRAME);
             let mut frame = 0u64;
-            let mut drawn = false;
             let mut first_wait: Option<Instant> = None;
             loop {
                 tokio::select! {
@@ -60,10 +98,7 @@ impl ConnectIndicator {
                 }
                 let waiting = snapshot.in_flight > 0 || snapshot.failures > 0;
                 if !waiting {
-                    if drawn {
-                        clear_line();
-                        drawn = false;
-                    }
+                    with_line(erase);
                     continue;
                 }
                 let since = *first_wait.get_or_insert_with(Instant::now);
@@ -72,15 +107,20 @@ impl ConnectIndicator {
                     continue;
                 }
                 frame += 1;
-                let line = status_line(&snapshot, &route, elapsed, frame, &paint);
-                let mut err = io::stderr().lock();
-                let _ = write!(err, "\r\x1b[2K{line}");
-                let _ = err.flush();
-                drawn = true;
+                let text = status_line(&snapshot, &route, elapsed, frame, &paint);
+                let live = with_line(|err, line| {
+                    if line.live {
+                        let _ = write!(err, "\r\x1b[2K{text}");
+                        let _ = err.flush();
+                        line.drawn = true;
+                    }
+                    line.live
+                });
+                if !live {
+                    break;
+                }
             }
-            if drawn {
-                clear_line();
-            }
+            retire();
         });
         Self {
             stop: Some(stop_tx),
@@ -105,12 +145,6 @@ impl Drop for ConnectIndicator {
             let _ = stop.send(());
         }
     }
-}
-
-fn clear_line() {
-    let mut err = io::stderr().lock();
-    let _ = write!(err, "\r\x1b[2K");
-    let _ = err.flush();
 }
 
 /// The status text for one frame; separated out so tests can check the wording.

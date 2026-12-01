@@ -62,9 +62,10 @@ impl OutputConfig {
     }
 }
 
-/// Writes `bytes` to the command's output stream. A closed reader is
-/// [`CliError::BrokenPipe`], which ends the command quietly with exit 0.
+/// Writes `bytes` to the command's output stream, first erasing the connect indicator. A
+/// closed reader is [`CliError::BrokenPipe`], which ends the command quietly with exit 0.
 fn write_out<W: Write>(out: &mut W, bytes: &[u8]) -> Result<(), CliError> {
+    crate::connecting::retire();
     match out.write_all(bytes).and_then(|()| out.flush()) {
         Ok(()) => Ok(()),
         Err(e) if e.kind() == ErrorKind::BrokenPipe => Err(CliError::BrokenPipe),
@@ -110,8 +111,10 @@ pub fn write_json<T: Serialize>(output: &OutputConfig, value: &T) -> Result<(), 
     write_json_to(&mut io::stdout().lock(), output, value)
 }
 
-/// Writes `line` and a newline to a diagnostics stream; a closed reader is ignored.
+/// Writes `line` and a newline to a diagnostics stream, first erasing the connect
+/// indicator; a closed reader is ignored.
 pub fn write_diag_line<W: Write>(err: &mut W, line: &str) -> Result<(), CliError> {
+    crate::connecting::retire();
     match err
         .write_all(format!("{line}\n").as_bytes())
         .and_then(|()| err.flush())
