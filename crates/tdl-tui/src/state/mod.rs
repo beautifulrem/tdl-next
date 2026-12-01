@@ -93,9 +93,10 @@ pub struct TuiApp {
     /// A transfer finished since the queue was last idle.
     fx_completed: bool,
 
-    /// Suppresses un-namespaced telemetry from the previous engine until the switched
-    /// namespace confirms, and holds further switches until then.
-    pub(crate) pending_namespace_switch: bool,
+    /// The namespace a switch left, until the switched namespace confirms. Meanwhile
+    /// un-namespaced telemetry from the previous engine is suppressed and further switches
+    /// wait; a switch command that never reached the worker restores it.
+    pub(crate) switching_from: Option<Namespace>,
 }
 
 impl TuiApp {
@@ -146,7 +147,7 @@ impl TuiApp {
             accounts_error: None,
             accounts_selected: 0,
             hitboxes: RenderHitboxes::default(),
-            pending_namespace_switch: false,
+            switching_from: None,
         }
     }
 
@@ -208,12 +209,28 @@ impl TuiApp {
     /// (`dialogs` with their messages, `history`, `persisted_tasks`, modals) so private data
     /// from the previous namespace never leaks across accounts.
     pub fn switch_namespace(&mut self, ns: Namespace) -> UiCommand {
-        self.active_namespace = ns.clone();
-        self.pending_namespace_switch = true;
+        let previous = std::mem::replace(&mut self.active_namespace, ns.clone());
+        // A switch made while another is pending keeps the namespace the worker still runs.
+        self.switching_from.get_or_insert(previous);
         self.clear_active_account_data(true);
         self.set_status(false, &format!("Switched active namespace to '{ns}'"));
         self.clamp_selections();
         UiCommand::SwitchNamespace(ns)
+    }
+
+    /// Undoes [`Self::switch_namespace`] when its command never reached the worker, which
+    /// therefore still runs the namespace the switch left.
+    pub(crate) fn namespace_switch_not_sent(&mut self) {
+        let Some(previous) = self.switching_from.take() else {
+            return;
+        };
+        let target = std::mem::replace(&mut self.active_namespace, previous);
+        // Nothing will answer the dialog load the switch started.
+        self.dialogs_loading = false;
+        self.set_status(
+            true,
+            &format!("Worker queue busy; did not switch to '{target}', please retry"),
+        );
     }
 
     /// Periodic tick hook: advances the tick count behind spinners, samples throughput for
@@ -325,8 +342,8 @@ impl TuiApp {
         };
         match namespace {
             Some(ns) if *ns != self.active_namespace => return,
-            Some(_) => self.pending_namespace_switch = false,
-            None if self.pending_namespace_switch => return,
+            Some(_) => self.switching_from = None,
+            None if self.switching_from.is_some() => return,
             None => {}
         }
         let mut needs_clamp = false;
@@ -474,7 +491,7 @@ impl TuiApp {
             if *namespace != self.active_namespace {
                 return;
             }
-            self.pending_namespace_switch = false;
+            self.switching_from = None;
         }
         match upd {
             WorkerUpdate::EngineEvent(ev) => return self.apply_engine_event(*ev),
@@ -530,7 +547,7 @@ impl TuiApp {
                         self.live_snapshots.insert(t.task_id, t);
                     }
                 }
-                if !self.pending_namespace_switch {
+                if self.switching_from.is_none() {
                     self.pool_telemetry = snap.pool;
                 }
             }
@@ -1121,7 +1138,7 @@ mod tests {
             history: Vec::new(),
         });
         assert!(
-            !app.pending_namespace_switch,
+            app.switching_from.is_none(),
             "c's own data confirms the switch"
         );
 
@@ -1302,7 +1319,7 @@ mod tests {
             TuiConfig::default(),
             TuiTheme::from_mode(TuiColorMode::Mono),
         );
-        app.pending_namespace_switch = true;
+        app.switching_from = Some(Namespace::new("previous").expect("namespace"));
         app.auth_modal = Some(AuthModal::PhoneInput {
             phone: "+1000".to_string(),
         });
@@ -1338,7 +1355,7 @@ mod tests {
             let mut app = app_awaiting_switch_and_code();
             let label = format!("{upd:?}");
             app.apply_worker_update(upd);
-            assert!(!app.pending_namespace_switch, "{label}");
+            assert!(app.switching_from.is_none(), "{label}");
         }
     }
 

@@ -40,6 +40,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 - A task whose recorded size is out of range no longer makes every later database write fail until `tdln` restarts.
 - Startup recovery writes each task's state change in one transaction, so an error or crash during recovery can no longer leave a task queued that nothing asked to run.
 - TUI: two quick account switches no longer leave the screen on one account and background commands on another.
+- TUI: an account switch the busy background worker could not take returns the screen to the current account instead of showing the new one while commands still ran on the old one.
 - TUI: list filters match the state words shown on screen (`/done` finds completed transfers).
 - TUI: a sign-in dialog closed with Esc stays closed when Telegram answers late.
 - TUI: quitting while a Telegram request hangs lets the background worker save its state and close connections instead of cutting it off.

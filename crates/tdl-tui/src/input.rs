@@ -364,7 +364,7 @@ impl TuiApp {
                     .filtered_accounts()
                     .get(self.accounts_selected)
                     .map(|a| a.namespace.clone())?;
-                if self.pending_namespace_switch {
+                if self.switching_from.is_some() {
                     self.set_status(
                         false,
                         &format!(

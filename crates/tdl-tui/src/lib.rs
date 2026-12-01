@@ -453,9 +453,12 @@ async fn dispatch_user_command(
     match worker.cmd_tx.try_send(cmd) {
         Ok(()) => {}
         Err(tokio::sync::mpsc::error::TrySendError::Full(cmd)) => {
+            let switching = matches!(cmd, UiCommand::SwitchNamespace(_));
             match tokio::time::timeout(Duration::from_millis(100), worker.cmd_tx.send(cmd)).await {
                 Ok(Ok(())) => {}
                 Ok(Err(_)) => *worker_closed = true,
+                // The UI already shows the target account; go back to the one the worker runs.
+                Err(_) if switching => app.namespace_switch_not_sent(),
                 Err(_) => {
                     app.set_status(true, "Worker queue busy; please retry action");
                 }
@@ -595,6 +598,47 @@ mod tests {
             .collect();
         assert!(screen.contains("Transfers"), "no first frame:\n{screen}");
         Ok(())
+    }
+
+    /// A switch the busy worker queue drops must not leave the UI on an account the worker
+    /// never moved to, holding every later switch until that account confirms.
+    #[tokio::test]
+    async fn a_dropped_account_switch_returns_the_ui_to_the_worker_account() {
+        let mut app = TuiApp::new(
+            TuiConfig::default(),
+            TuiTheme::from_mode(TuiColorMode::Mono),
+        );
+        let start = app.active_namespace.clone();
+        let other = tdl_core::Namespace::new("other").expect("namespace");
+        let (cmd_tx, mut cmd_rx) = tokio::sync::mpsc::channel(1);
+        cmd_tx
+            .try_send(UiCommand::RefreshTasks)
+            .expect("fill the queue");
+        let (_update_tx, update_rx) = tokio::sync::mpsc::channel(1);
+        let worker = WorkerHandle {
+            cmd_tx,
+            update_rx,
+            join_handle: tokio::spawn(async {}),
+        };
+        let mut worker_closed = false;
+
+        let cmd = app.switch_namespace(other.clone());
+        dispatch_user_command(&worker, &mut app, &mut worker_closed, cmd).await;
+        assert_eq!(app.active_namespace, start);
+        assert!(app.switching_from.is_none());
+        assert!(!app.dialogs_loading);
+        assert!(app.status.as_ref().is_some_and(|s| s.is_error));
+        assert!(matches!(cmd_rx.try_recv(), Ok(UiCommand::RefreshTasks)));
+        assert!(cmd_rx.try_recv().is_err(), "the switch never reached the worker");
+
+        // With room in the queue the retry is sent and waits for the worker to confirm.
+        let cmd = app.switch_namespace(other.clone());
+        dispatch_user_command(&worker, &mut app, &mut worker_closed, cmd).await;
+        assert_eq!(app.active_namespace, other);
+        assert_eq!(app.switching_from, Some(start));
+        assert!(
+            matches!(cmd_rx.try_recv(), Ok(UiCommand::SwitchNamespace(ns)) if ns == other)
+        );
     }
 
     /// Quitting while a Telegram read hangs (here a stalled `messages.getDialogs`) must still
