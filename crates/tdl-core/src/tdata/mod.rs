@@ -7,31 +7,31 @@ use std::path::Path;
 use crate::error::CoreError;
 
 pub use crypto::{
-    TdfFile, account_data_prefix, compute_auth_key_id, create_legacy_local_key, create_local_key,
-    decrypt_local, encode_tdf_file, encrypt_local, open_tdf_file, tdesktop_file_key, tdesktop_md5,
+    TdfFile, account_data_prefix, create_legacy_local_key, create_local_key, decrypt_local,
+    encode_tdf_file, encrypt_local, open_tdf_file, tdesktop_file_key, tdesktop_md5,
     telegram_file_hash,
 };
 pub use discover::{TargetOs, discover_tdata_paths, discover_tdata_paths_for};
+pub(crate) use qt::parse_mtp_authorization;
 pub use qt::{
     TdataAuthKey, TdataAuthorization, TdataDcOption, TdataKeyData, TdataMtpConfig, parse_key_data,
-    parse_mtp_authorization, parse_mtp_authorization_body, parse_mtp_config,
-    parse_mtp_dc_option_bytes,
+    parse_mtp_authorization_body, parse_mtp_config, parse_mtp_dc_option_bytes,
 };
 
 /// Telegram Desktop `TDF$` file magic header.
-pub const TDF_MAGIC: [u8; 4] = *b"TDF$";
+pub(crate) const TDF_MAGIC: [u8; 4] = *b"TDF$";
 
 /// `dbiMtpAuthorization` tag (`0x4b` = 75).
 pub const DBI_MTP_AUTHORIZATION: u32 = 0x4b;
 
 /// Tag indicating 64-bit user IDs follow (`0xffff_ffff_ffff_ffff`).
-pub const WIDE_IDS_TAG: u64 = u64::MAX;
+pub(crate) const WIDE_IDS_TAG: u64 = u64::MAX;
 
 /// Salt length in `key_data`.
 pub const LOCAL_ENCRYPT_SALT_SIZE: usize = 32;
 
 /// Strong PBKDF2 iteration count when passcode is non-empty.
-pub const STRONG_ITERATIONS_COUNT: u32 = 100_000;
+pub(crate) const STRONG_ITERATIONS_COUNT: u32 = 100_000;
 
 /// Hard upper bound (16 MiB) when reading untrusted `TDF$` files from disk.
 pub const MAX_TDF_FILE_BYTES: usize = 16 * 1024 * 1024;

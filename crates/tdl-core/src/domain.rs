@@ -100,7 +100,7 @@ impl TransferState {
     }
 
     /// Validated state transition matrix (rejects self-transitions).
-    pub const fn can_transition(from: Self, to: Self) -> bool {
+    const fn can_transition(from: Self, to: Self) -> bool {
         match (from, to) {
             (
                 Self::Queued,

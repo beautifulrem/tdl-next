@@ -16,7 +16,7 @@ pub enum ChunkAlign {
 
 impl ChunkAlign {
     /// Returns true if this mode uses `precise = true` (1 KiB alignment).
-    pub const fn is_precise(self) -> bool {
+    const fn is_precise(self) -> bool {
         matches!(self, Self::Precise1KiB)
     }
 

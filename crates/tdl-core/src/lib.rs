@@ -6,15 +6,15 @@
 //! private to `tdl-protocol`.
 
 pub mod brand;
-pub mod chunk;
-pub mod config;
-pub mod domain;
-pub mod error;
-pub mod export;
-pub mod links;
-pub mod path;
+mod chunk;
+mod config;
+mod domain;
+mod error;
+mod export;
+mod links;
+mod path;
 pub mod tdata;
-pub mod template;
+mod template;
 pub mod text;
 
 // Wire-level value types from `tdl-protocol` that other crates import through `tdl-core`
@@ -26,31 +26,20 @@ pub use tdl_protocol::{
 
 pub use chunk::{ByteRange, ChunkAlign, ChunkBitmap};
 pub use config::{
-    AppConfig, AppProfile, BUILTIN_APP_HASH, BUILTIN_APP_ID, DEFAULT_DL_TEMPLATE, DESKTOP_APP_HASH,
-    DESKTOP_APP_ID, Namespace, StorageConfig, StorageKind, parse_go_duration,
+    AppConfig, AppProfile, DEFAULT_DL_TEMPLATE, DESKTOP_APP_HASH, DESKTOP_APP_ID, Namespace,
+    StorageConfig, StorageKind, parse_go_duration,
 };
 pub use domain::{MediaDescriptor, TransferId, TransferKind, TransferState, TransferTask};
 pub use error::CoreError;
 pub use export::ExportStreamParser;
-pub use links::{
-    LinkTarget, MessageSourceInput, ParsedLink, parse_link, parse_message_source, parse_peer_url,
-};
-pub use path::{
-    SafePath, is_windows_reserved_name, sanitize_filename_component, validate_path_segment,
-};
+pub use links::{LinkTarget, MessageSourceInput, parse_message_source, parse_peer_url};
+pub use path::{SafePath, sanitize_filename_component, validate_path_segment};
 pub use tdata::{
-    DBI_MTP_AUTHORIZATION, LOCAL_ENCRYPT_SALT_SIZE, MAX_TDF_FILE_BYTES, STRONG_ITERATIONS_COUNT,
-    TDF_MAGIC, TargetOs, TdataAccount, TdataAuthKey, TdataAuthorization, TdataDcOption,
-    TdataKeyData, TdataMtpConfig, TdataReader, TdfFile, WIDE_IDS_TAG, account_data_prefix,
-    compute_auth_key_id, create_legacy_local_key, create_local_key, decrypt_local,
-    discover_tdata_paths, discover_tdata_paths_for, encode_tdf_file, encrypt_local, open_tdf_file,
-    parse_key_data, parse_mtp_authorization, parse_mtp_authorization_body, parse_mtp_config,
-    parse_mtp_dc_option_bytes, tdesktop_file_key, tdesktop_md5, telegram_file_hash,
+    DBI_MTP_AUTHORIZATION, LOCAL_ENCRYPT_SALT_SIZE, TdataAccount, TdataReader, account_data_prefix,
+    create_local_key, discover_tdata_paths, encode_tdf_file, encrypt_local, open_tdf_file,
+    parse_key_data, tdesktop_file_key,
 };
 pub use template::{
     CompiledTemplate, FileTemplateContext, TemplateRenderer, format_binary_bytes, tpl_filenamify,
 };
-pub use text::{
-    display_width, format_duration_secs, format_rate, is_bidi_control, pad_to_width,
-    sanitize_single_line, truncate_to_width,
-};
+pub use text::is_bidi_control;

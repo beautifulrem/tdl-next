@@ -318,7 +318,7 @@ pub fn account_data_prefix(idx: u32) -> String {
 }
 
 /// Computes Telegram's 64-bit `auth_key_id` (`SHA1(auth_key)[12..20]` LE).
-pub fn compute_auth_key_id(auth_key: &[u8; 256]) -> i64 {
+pub(super) fn compute_auth_key_id(auth_key: &[u8; 256]) -> i64 {
     let digest = Sha1::digest(auth_key);
     let mut tail = [0u8; 8];
     tail.copy_from_slice(&digest[12..20]);

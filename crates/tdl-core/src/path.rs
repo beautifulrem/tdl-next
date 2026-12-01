@@ -10,7 +10,7 @@ const WINDOWS_RESERVED_STEMS: &[&str] = &[
 ];
 
 /// Returns true if `stem` (case-insensitive) is a Windows reserved DOS device name.
-pub fn is_windows_reserved_name(segment: &str) -> bool {
+pub(crate) fn is_windows_reserved_name(segment: &str) -> bool {
     let trimmed = segment.trim_end_matches(['.', ' ']);
     let stem = trimmed.split('.').next().unwrap_or("");
     WINDOWS_RESERVED_STEMS

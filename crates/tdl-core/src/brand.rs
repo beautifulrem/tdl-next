@@ -5,8 +5,8 @@ use crate::TransferState;
 
 pub type Rgb = (u8, u8, u8);
 
-pub const TELEGRAM_BLUE: Rgb = (0x2A, 0xAB, 0xEE);
-pub const RUST_ORANGE: Rgb = (0xE5, 0x53, 0x3A);
+const TELEGRAM_BLUE: Rgb = (0x2A, 0xAB, 0xEE);
+const RUST_ORANGE: Rgb = (0xE5, 0x53, 0x3A);
 
 /// The four named ANSI colors that stand in for the gradient without truecolor.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -251,7 +251,7 @@ fn word_pixels() -> Vec<Vec<u8>> {
 
 impl Banner {
     /// Width of the word block including its shadow.
-    pub fn word_width() -> u16 {
+    fn word_width() -> u16 {
         u16::try_from(word_pixels()[0].len()).unwrap_or(u16::MAX)
     }
 
