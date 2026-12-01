@@ -72,7 +72,7 @@ pub async fn run_tui_with_backend(
     if config.animations {
         app.enable_effects();
         if fx::splash_fits(ratatui::layout::Rect::new(0, 0, size.width, size.height)) {
-            app.start_splash();
+            app.start_splash(concat!("v", env!("CARGO_PKG_VERSION")));
         }
     }
 

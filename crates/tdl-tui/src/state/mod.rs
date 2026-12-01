@@ -277,11 +277,11 @@ impl TuiApp {
         expired
     }
 
-    /// Starts the startup banner animation.
-    pub fn start_splash(&mut self) {
+    /// Starts the startup banner animation, showing `version` under the title.
+    pub fn start_splash(&mut self, version: &str) {
         self.fx.start_splash(
             "Telegram × Rust",
-            concat!("v", env!("CARGO_PKG_VERSION")),
+            version,
             "Fast, resumable Telegram media transfers",
         );
     }

@@ -1474,7 +1474,8 @@ fn every_view_dialog_and_effect_draws_the_same_cells() {
         let mut hash = 0xcbf2_9ce4_8422_2325;
         let mut app = TuiApp::new(TuiConfig::default(), theme.clone());
         app.enable_effects();
-        app.start_splash();
+        // A fixed version, so a release bump does not change the frames.
+        app.start_splash("v0.1.6");
         let mut at = 0;
         for ms in [
             0, 60, 200, 300, 450, 600, 760, 900, 1_000, 1_150, 1_230, 1_320, 1_450, 1_590,
