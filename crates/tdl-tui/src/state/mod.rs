@@ -1289,6 +1289,48 @@ mod tests {
         );
     }
 
+    #[test]
+    fn list_filters_match_the_state_words_on_screen() {
+        let mut app = TuiApp::new(
+            TuiConfig::default(),
+            TuiTheme::from_mode(TuiColorMode::Mono),
+        );
+        app.history.push(TransferHistoryEntry {
+            id: 1,
+            task_id: TransferId::new(),
+            namespace: Namespace::default(),
+            kind: TransferKind::Download,
+            final_state: TransferState::Completed,
+            destination: Some(std::path::PathBuf::from("photo.jpg")),
+            total_bytes: 10,
+            duration_ms: 1_000,
+            completed_at_ms: 1_700_000_000,
+            error_summary: None,
+        });
+        let mut waiting = TransferTask::new(
+            Namespace::default(),
+            TransferKind::Download,
+            10,
+            1_700_000_000,
+        );
+        waiting.state = TransferState::WaitingRateLimit;
+        app.apply_worker_update(WorkerUpdate::TasksLoaded {
+            namespace: Namespace::default(),
+            tasks: vec![waiting],
+        });
+
+        app.filter_query = "done".to_string();
+        assert_eq!(app.filtered_history().len(), 1, "History shows `done`");
+        app.filter_query = "rate limited".to_string();
+        assert_eq!(app.filtered_queue_tasks().len(), 1);
+        assert_eq!(app.filtered_active_transfers().len(), 1);
+        app.filter_query = "completed".to_string();
+        assert!(
+            app.filtered_history().is_empty(),
+            "internal names stay hidden"
+        );
+    }
+
     const fn user_peer_or_chan(is_chan: bool) -> PeerRefData {
         PeerRefData {
             id: 2001,

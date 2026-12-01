@@ -1,5 +1,6 @@
 use std::collections::HashMap;
 
+use tdl_core::brand::state_label;
 use tdl_core::{TransferId, TransferState, TransferTask};
 use tdl_engine::TaskProgressSnapshot;
 use tdl_storage::TransferHistoryEntry;
@@ -313,19 +314,6 @@ impl TuiApp {
 
 fn clamp_index(idx: usize, len: usize) -> usize {
     if len == 0 { 0 } else { idx.min(len - 1) }
-}
-
-const fn state_label(state: TransferState) -> &'static str {
-    match state {
-        TransferState::Queued => "queued",
-        TransferState::Resolving => "resolving",
-        TransferState::Running => "running",
-        TransferState::Paused => "paused",
-        TransferState::WaitingRateLimit => "waiting_rate_limit",
-        TransferState::Completed => "completed",
-        TransferState::Failed => "failed",
-        TransferState::Canceled => "canceled",
-    }
 }
 
 fn history_matches_query(h: &TransferHistoryEntry, q_lower: &str) -> bool {
