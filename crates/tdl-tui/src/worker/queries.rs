@@ -85,39 +85,21 @@ impl RefreshGate {
 pub(super) async fn refresh_tasks_and_history(c: &Ctx) {
     match c.storage.list_tasks(Some(&c.ns), None).await {
         Ok(tasks) => {
-            let _ =
-                c.tx.send(WorkerUpdate::TasksLoaded {
-                    namespace: c.ns.clone(),
-                    tasks,
-                })
-                .await;
+            let namespace = c.ns.clone();
+            c.send(WorkerUpdate::TasksLoaded { namespace, tasks }).await;
         }
-        Err(err) => {
-            let _ =
-                c.tx.send(WorkerUpdate::StatusBanner {
-                    is_error: true,
-                    message: format!("Failed to list tasks: {err}"),
-                })
-                .await;
-        }
+        Err(err) => c.banner(true, format!("Failed to list tasks: {err}")).await,
     }
 
     match c.storage.query_history(&c.ns, c.history_limit).await {
         Ok(history) => {
-            let _ =
-                c.tx.send(WorkerUpdate::HistoryLoaded {
-                    namespace: c.ns.clone(),
-                    history,
-                })
+            let namespace = c.ns.clone();
+            c.send(WorkerUpdate::HistoryLoaded { namespace, history })
                 .await;
         }
         Err(err) => {
-            let _ =
-                c.tx.send(WorkerUpdate::StatusBanner {
-                    is_error: true,
-                    message: format!("Failed to query history: {err}"),
-                })
-                .await;
+            c.banner(true, format!("Failed to query history: {err}"))
+                .await
         }
     }
 
@@ -125,45 +107,34 @@ pub(super) async fn refresh_tasks_and_history(c: &Ctx) {
 }
 
 pub(super) async fn load_dialogs(c: &Ctx) {
-    match c.engine.backend().list_dialogs().await {
-        Ok(dialogs) => {
-            let _ =
-                c.tx.send(WorkerUpdate::DialogsLoaded {
-                    namespace: c.ns.clone(),
-                    dialogs,
-                    error: None,
-                })
-                .await;
-        }
-        Err(err) => {
-            let _ =
-                c.tx.send(WorkerUpdate::DialogsLoaded {
-                    namespace: c.ns.clone(),
-                    dialogs: Vec::new(),
-                    error: Some(err.to_string()),
-                })
-                .await;
-        }
-    }
+    let (dialogs, error) = match c.engine.backend().list_dialogs().await {
+        Ok(dialogs) => (dialogs, None),
+        Err(err) => (Vec::new(), Some(err.to_string())),
+    };
+    c.send(WorkerUpdate::DialogsLoaded {
+        namespace: c.ns.clone(),
+        dialogs,
+        error,
+    })
+    .await;
 }
 
 pub(super) async fn refresh_network_metrics(c: &Ctx) {
     let pool = c.engine.pool_metrics().await;
     let ntp_offset_ms = c.engine.ntp_offset_ms();
-    let _ =
-        c.tx.send(WorkerUpdate::NetworkMetricsLoaded {
-            namespace: c.ns.clone(),
-            pool,
-            ntp_offset_ms,
-        })
-        .await;
+    c.send(WorkerUpdate::NetworkMetricsLoaded {
+        namespace: c.ns.clone(),
+        pool,
+        ntp_offset_ms,
+    })
+    .await;
 }
 
 pub(super) async fn refresh_network(c: &Ctx, ntp_probe: Option<&str>) {
     let pool = c.engine.pool_metrics().await;
     let ntp_offset_ms = c.engine.ntp_offset_ms();
     let effective_probe = ntp_probe.or(c.engine.config().app.ntp_server.as_deref());
-    match c.engine.doctor_diagnostics(effective_probe).await {
+    let (doctor, error) = match c.engine.doctor_diagnostics(effective_probe).await {
         Ok(mut report) => {
             if report.config.ntp_server.is_none()
                 && let Some(server) = ntp_probe
@@ -171,71 +142,35 @@ pub(super) async fn refresh_network(c: &Ctx, ntp_probe: Option<&str>) {
                 report.config.ntp_server = Some(server.to_string());
                 report.ntp.configured_server = Some(server.to_string());
             }
-            let _ =
-                c.tx.send(WorkerUpdate::NetworkDiagnosticsLoaded {
-                    namespace: c.ns.clone(),
-                    pool,
-                    ntp_offset_ms,
-                    doctor: Some(Box::new(report)),
-                    error: None,
-                })
-                .await;
+            (Some(Box::new(report)), None)
         }
-        Err(err) => {
-            let _ =
-                c.tx.send(WorkerUpdate::NetworkDiagnosticsLoaded {
-                    namespace: c.ns.clone(),
-                    pool,
-                    ntp_offset_ms,
-                    doctor: None,
-                    error: Some(err.to_string()),
-                })
-                .await;
-        }
-    }
+        Err(err) => (None, Some(err.to_string())),
+    };
+    c.send(WorkerUpdate::NetworkDiagnosticsLoaded {
+        namespace: c.ns.clone(),
+        pool,
+        ntp_offset_ms,
+        doctor,
+        error,
+    })
+    .await;
 }
 
 pub(super) async fn refresh_accounts(c: &Ctx) {
     let accounts_res = c.engine.list_accounts().await;
     let namespaces_res = c.storage.list_namespaces().await;
-    match (accounts_res, namespaces_res) {
-        (Ok(accounts), Ok(namespaces)) => {
-            let _ =
-                c.tx.send(WorkerUpdate::AccountsLoaded {
-                    accounts,
-                    namespaces,
-                    error: None,
-                })
-                .await;
-        }
-        (Ok(accounts), Err(err)) => {
-            let _ =
-                c.tx.send(WorkerUpdate::AccountsLoaded {
-                    accounts,
-                    namespaces: Vec::new(),
-                    error: Some(err.to_string()),
-                })
-                .await;
-        }
-        (Err(err), Ok(namespaces)) => {
-            let _ =
-                c.tx.send(WorkerUpdate::AccountsLoaded {
-                    accounts: Vec::new(),
-                    namespaces,
-                    error: Some(err.to_string()),
-                })
-                .await;
-        }
-        (Err(err1), Err(err2)) => {
-            let _ =
-                c.tx.send(WorkerUpdate::AccountsLoaded {
-                    accounts: Vec::new(),
-                    namespaces: Vec::new(),
-                    error: Some(format!("{err1}; {err2}")),
-                })
-                .await;
-        }
-    }
+    let error = match (&accounts_res, &namespaces_res) {
+        (Err(err1), Err(err2)) => Some(format!("{err1}; {err2}")),
+        (Err(err), Ok(_)) => Some(err.to_string()),
+        (Ok(_), Err(err)) => Some(err.to_string()),
+        (Ok(_), Ok(_)) => None,
+    };
+    c.send(WorkerUpdate::AccountsLoaded {
+        accounts: accounts_res.unwrap_or_default(),
+        namespaces: namespaces_res.unwrap_or_default(),
+        error,
+    })
+    .await;
 }
 
 #[cfg(test)]

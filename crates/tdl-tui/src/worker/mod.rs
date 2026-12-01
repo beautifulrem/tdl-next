@@ -66,18 +66,20 @@ pub fn spawn_worker_with_backend(
     let initial_view = config.initial_view;
     let worker = Worker {
         events: engine.subscribe(),
-        engine,
+        ctx: Ctx {
+            engine,
+            storage,
+            ns: config.namespace.clone(),
+            tx: update_tx,
+            history_limit: config.history_limit,
+        },
         managed_backend: initial_backend,
-        ns: config.namespace.clone(),
-        storage,
-        history_limit: config.history_limit,
         download_dir: config.download_dir.clone(),
         base_app_profile,
         ntp: configured_ntp,
         tasks: JoinSet::new(),
         refresh: Arc::new(RefreshGate::default()),
         qr_poll_in_flight: Arc::new(AtomicBool::new(false)),
-        tx: update_tx,
         cancel,
     };
 
@@ -100,54 +102,57 @@ pub(super) struct Ctx {
     pub(super) history_limit: usize,
 }
 
+impl Ctx {
+    /// Sends `upd` to the UI. A closed channel means the UI is gone, which the worker loop
+    /// notices on its own next send, so tasks ignore the result.
+    pub(super) async fn send(&self, upd: WorkerUpdate) {
+        let _ = self.tx.send(upd).await;
+    }
+
+    pub(super) async fn banner(&self, is_error: bool, message: String) {
+        self.send(WorkerUpdate::StatusBanner { is_error, message })
+            .await;
+    }
+
+    /// Sends the engine's live task progress and pool telemetry.
+    pub(super) async fn send_snapshot(&self) {
+        let snap = self.engine.snapshot().await;
+        self.send(WorkerUpdate::EngineSnapshot(Box::new(snap)))
+            .await;
+    }
+}
+
 struct Worker {
-    engine: Arc<EngineHandle>,
+    /// The active namespace's engine, storage and update channel, cloned into every task.
+    ctx: Ctx,
     managed_backend: Option<Arc<GrammersBackend>>,
     events: broadcast::Receiver<EngineEvent>,
-    ns: Namespace,
-    storage: StorageHandle,
-    history_limit: usize,
     download_dir: PathBuf,
     base_app_profile: AppProfile,
     ntp: Option<String>,
     tasks: JoinSet<()>,
     refresh: Arc<RefreshGate>,
     qr_poll_in_flight: Arc<AtomicBool>,
-    tx: mpsc::Sender<WorkerUpdate>,
     cancel: CancelToken,
 }
 
 impl Worker {
-    fn ctx(&self) -> Ctx {
-        Ctx {
-            engine: Arc::clone(&self.engine),
-            storage: self.storage.clone(),
-            ns: self.ns.clone(),
-            tx: self.tx.clone(),
-            history_limit: self.history_limit,
-        }
-    }
-
     fn spawn<F, Fut>(&mut self, f: F)
     where
         F: FnOnce(Ctx) -> Fut,
         Fut: Future<Output = ()> + Send + 'static,
     {
-        let c = self.ctx();
-        self.tasks.spawn(f(c));
+        self.tasks.spawn(f(self.ctx.clone()));
     }
 
     /// Coalesced snapshot + tasks/history refresh shared by the RefreshTasks command, the
     /// TaskAdded/TaskStateChanged event path, and the Lagged recovery path.
     fn request_refresh(&mut self) {
-        let c = self.ctx();
+        let c = self.ctx.clone();
         self.refresh.request(&mut self.tasks, move || {
             let c = c.clone();
             async move {
-                let snap = c.engine.snapshot().await;
-                let _ =
-                    c.tx.send(WorkerUpdate::EngineSnapshot(Box::new(snap)))
-                        .await;
+                c.send_snapshot().await;
                 refresh_tasks_and_history(&c).await;
             }
         });
@@ -164,6 +169,7 @@ impl Worker {
                     EngineEvent::TaskAdded { .. } | EngineEvent::TaskStateChanged { .. }
                 );
                 if self
+                    .ctx
                     .tx
                     .send(WorkerUpdate::EngineEvent(Box::new(ev)))
                     .await
@@ -176,8 +182,9 @@ impl Worker {
                 }
             }
             Err(broadcast::error::RecvError::Lagged(_)) => {
-                let snap = self.engine.snapshot().await;
+                let snap = self.ctx.engine.snapshot().await;
                 if self
+                    .ctx
                     .tx
                     .send(WorkerUpdate::EngineSnapshot(Box::new(snap)))
                     .await
@@ -202,10 +209,7 @@ impl Worker {
             }
             UiCommand::RefreshAll => {
                 self.spawn(|c| async move {
-                    let snap = c.engine.snapshot().await;
-                    let _ =
-                        c.tx.send(WorkerUpdate::EngineSnapshot(Box::new(snap)))
-                            .await;
+                    c.send_snapshot().await;
                     refresh_tasks_and_history(&c).await;
                     refresh_accounts(&c).await;
                 });
@@ -275,23 +279,12 @@ impl Worker {
                     })
                     .await
                     {
-                        Ok(Ok(insp)) => {
-                            let _ = c.tx.send(WorkerUpdate::TdataInspected(insp)).await;
-                        }
+                        Ok(Ok(insp)) => c.send(WorkerUpdate::TdataInspected(insp)).await,
                         Ok(Err(err)) => {
-                            let _ =
-                                c.tx.send(WorkerUpdate::StatusBanner {
-                                    is_error: true,
-                                    message: format!("tdata inspect failed: {err}"),
-                                })
-                                .await;
+                            c.banner(true, format!("tdata inspect failed: {err}")).await
                         }
                         Err(err) => {
-                            let _ =
-                                c.tx.send(WorkerUpdate::StatusBanner {
-                                    is_error: true,
-                                    message: format!("tdata inspect task failed: {err}"),
-                                })
+                            c.banner(true, format!("tdata inspect task failed: {err}"))
                                 .await;
                         }
                     }
@@ -323,33 +316,22 @@ impl Worker {
                 Ok(()) => (false, format!("{ok_verb} '{name}'")),
                 Err(err) => (true, format!("{err_verb} '{name}' failed: {err}")),
             };
-            let _ =
-                c.tx.send(WorkerUpdate::StatusBanner { is_error, message })
-                    .await;
+            c.banner(is_error, message).await;
             refresh_tasks_and_history(&c).await;
         });
     }
 
     fn spawn_login_code_start(&mut self, phone: String) {
         self.spawn(move |c| async move {
-            match c.engine.login_code_start(&phone).await {
-                Ok(token) => {
-                    let _ =
-                        c.tx.send(WorkerUpdate::AuthCodeSent {
-                            namespace: c.ns.clone(),
-                            token,
-                        })
-                        .await;
-                }
-                Err(err) => {
-                    let _ =
-                        c.tx.send(WorkerUpdate::AuthFailed {
-                            namespace: c.ns.clone(),
-                            message: format!("Login code start failed: {err}"),
-                        })
-                        .await;
-                }
-            }
+            let namespace = c.ns.clone();
+            let upd = match c.engine.login_code_start(&phone).await {
+                Ok(token) => WorkerUpdate::AuthCodeSent { namespace, token },
+                Err(err) => WorkerUpdate::AuthFailed {
+                    namespace,
+                    message: format!("Login code start failed: {err}"),
+                },
+            };
+            c.send(upd).await;
         });
     }
 
@@ -361,26 +343,19 @@ impl Worker {
         self.spawn(move |c| async move {
             match c.engine.login_code_complete(&token, &code).await {
                 Ok(tdl_engine::LoginStepOutcome::Success(info)) => {
-                    let _ = c.tx.send(WorkerUpdate::AuthCompleted(info)).await;
+                    c.send(WorkerUpdate::AuthCompleted(info)).await;
                     refresh_accounts(&c).await;
                     load_dialogs(&c).await;
                 }
-                Ok(tdl_engine::LoginStepOutcome::PasswordRequired(ch)) => {
-                    let _ =
-                        c.tx.send(WorkerUpdate::AuthPasswordRequired {
-                            namespace: c.ns.clone(),
-                            challenge: ch,
-                        })
-                        .await;
+                Ok(tdl_engine::LoginStepOutcome::PasswordRequired(challenge)) => {
+                    let namespace = c.ns.clone();
+                    c.send(WorkerUpdate::AuthPasswordRequired {
+                        namespace,
+                        challenge,
+                    })
+                    .await;
                 }
-                Err(err) => {
-                    let _ =
-                        c.tx.send(WorkerUpdate::AuthFailed {
-                            namespace: c.ns.clone(),
-                            message: login_error_message(&err),
-                        })
-                        .await;
-                }
+                Err(err) => c.send(login_failed(&c, &err)).await,
             }
         });
     }
@@ -393,18 +368,11 @@ impl Worker {
         self.spawn(move |c| async move {
             match c.engine.login_password(&challenge, &password).await {
                 Ok(info) => {
-                    let _ = c.tx.send(WorkerUpdate::AuthCompleted(info)).await;
+                    c.send(WorkerUpdate::AuthCompleted(info)).await;
                     refresh_accounts(&c).await;
                     load_dialogs(&c).await;
                 }
-                Err(err) => {
-                    let _ =
-                        c.tx.send(WorkerUpdate::AuthFailed {
-                            namespace: c.ns.clone(),
-                            message: login_error_message(&err),
-                        })
-                        .await;
-                }
+                Err(err) => c.send(login_failed(&c, &err)).await,
             }
         });
     }
@@ -433,12 +401,8 @@ impl Worker {
             match res {
                 Ok(step) => {
                     let succeeded = matches!(step, tdl_engine::QrStepOutcome::Success(_));
-                    let _ =
-                        c.tx.send(WorkerUpdate::AuthQrStep {
-                            namespace: c.ns.clone(),
-                            step,
-                        })
-                        .await;
+                    let namespace = c.ns.clone();
+                    c.send(WorkerUpdate::AuthQrStep { namespace, step }).await;
                     refresh_accounts(&c).await;
                     if succeeded {
                         load_dialogs(&c).await;
@@ -450,12 +414,7 @@ impl Worker {
                     } else {
                         "QR login step failed"
                     };
-                    let _ =
-                        c.tx.send(WorkerUpdate::StatusBanner {
-                            is_error: true,
-                            message: format!("{label}: {err}"),
-                        })
-                        .await;
+                    c.banner(true, format!("{label}: {err}")).await;
                 }
             }
         });
@@ -476,30 +435,18 @@ impl Worker {
                 limit: 50,
                 ..HistoryQuery::default()
             };
-            match c.engine.backend().get_history(&peer, query).await {
-                Ok(messages) => {
-                    let _ =
-                        c.tx.send(WorkerUpdate::ChatMediaLoaded {
-                            namespace: c.ns.clone(),
-                            peer,
-                            topics,
-                            messages,
-                            error: None,
-                        })
-                        .await;
-                }
-                Err(err) => {
-                    let _ =
-                        c.tx.send(WorkerUpdate::ChatMediaLoaded {
-                            namespace: c.ns.clone(),
-                            peer,
-                            topics,
-                            messages: Vec::new(),
-                            error: Some(err.to_string()),
-                        })
-                        .await;
-                }
-            }
+            let (messages, error) = match c.engine.backend().get_history(&peer, query).await {
+                Ok(messages) => (messages, None),
+                Err(err) => (Vec::new(), Some(err.to_string())),
+            };
+            c.send(WorkerUpdate::ChatMediaLoaded {
+                namespace: c.ns.clone(),
+                peer,
+                topics,
+                messages,
+                error,
+            })
+            .await;
         });
     }
 
@@ -508,10 +455,7 @@ impl Worker {
         self.spawn(|c| async move {
             refresh_tasks_and_history(&c).await;
             refresh_network_metrics(&c).await;
-            let snap = c.engine.snapshot().await;
-            let _ =
-                c.tx.send(WorkerUpdate::EngineSnapshot(Box::new(snap)))
-                    .await;
+            c.send_snapshot().await;
             refresh_accounts(&c).await;
             load_dialogs(&c).await;
         });
@@ -522,11 +466,11 @@ impl Worker {
         ns: &Namespace,
     ) -> Result<(Arc<EngineHandle>, Arc<GrammersBackend>), String> {
         build_engine_for_namespace(
-            self.engine.config(),
+            self.ctx.engine.config(),
             &self.base_app_profile,
             self.ntp.as_deref(),
-            &self.storage,
-            self.engine.secrets(),
+            &self.ctx.storage,
+            self.ctx.engine.secrets(),
             ns,
             &self.cancel,
         )
@@ -541,27 +485,25 @@ impl Worker {
         if let Some(prev_backend) = self.managed_backend.replace(new_backend) {
             prev_backend.shutdown().await;
         }
-        self.engine = new_eng;
-        self.events = self.engine.subscribe();
+        self.events = new_eng.subscribe();
+        self.ctx.engine = new_eng;
     }
 
     async fn switch_namespace(&mut self, ns: Namespace) -> ControlFlow<()> {
-        self.engine.persist_resolved_peers().await;
-        let _ = self.storage.flush().await;
+        self.ctx.engine.persist_resolved_peers().await;
+        let _ = self.ctx.storage.flush().await;
         match self.build_engine_for(&ns).await {
             Ok((new_eng, new_backend)) => {
-                quiesce_worker_tasks(&mut self.tasks, &self.engine, &self.storage, QUIESCE_DRAIN)
-                    .await;
+                self.quiesce().await;
                 self.swap_engine_backend(new_eng, new_backend).await;
-                self.ns = ns;
+                self.ctx.ns = ns;
                 self.spawn_namespace_refresh();
             }
             Err(_) if self.cancel.is_cancelled() => return ControlFlow::Break(()),
             Err(err) => {
-                let _ = self
-                    .tx
+                self.ctx
                     .send(WorkerUpdate::NamespaceSwitchFailed {
-                        active_namespace: self.ns.clone(),
+                        active_namespace: self.ctx.ns.clone(),
                         message: format!("Failed to switch engine to '{ns}': {err}"),
                         requested: ns,
                     })
@@ -570,6 +512,17 @@ impl Worker {
             }
         }
         ControlFlow::Continue(())
+    }
+
+    /// Winds down this engine's background work before the engine is replaced.
+    async fn quiesce(&mut self) {
+        quiesce_worker_tasks(
+            &mut self.tasks,
+            &self.ctx.engine,
+            &self.ctx.storage,
+            QUIESCE_DRAIN,
+        )
+        .await;
     }
 
     async fn import_tdata(
@@ -583,7 +536,8 @@ impl Worker {
             if let Some(dir) = path.as_deref()
                 && let Some(idx) = account_index
             {
-                self.engine
+                self.ctx
+                    .engine
                     .import_tdata_account(dir, &passcode, TdataAccountSelector::ByIndex(idx), false)
                     .await
             } else {
@@ -594,7 +548,7 @@ impl Worker {
                     user_id: None,
                     logout_desktop: false,
                 };
-                self.engine.import_tdata(opts).await
+                self.ctx.engine.import_tdata(opts).await
             }
         };
         let import_res = tokio::select! {
@@ -604,35 +558,25 @@ impl Worker {
         };
         match import_res {
             Ok(out) => {
-                self.engine.persist_resolved_peers().await;
-                let _ = self.storage.flush().await;
-                match self.build_engine_for(&self.ns.clone()).await {
+                self.ctx.engine.persist_resolved_peers().await;
+                let _ = self.ctx.storage.flush().await;
+                match self.build_engine_for(&self.ctx.ns.clone()).await {
                     Ok((new_eng, new_backend)) => {
-                        quiesce_worker_tasks(
-                            &mut self.tasks,
-                            &self.engine,
-                            &self.storage,
-                            QUIESCE_DRAIN,
-                        )
-                        .await;
+                        self.quiesce().await;
                         self.swap_engine_backend(new_eng, new_backend).await;
                     }
                     Err(_) if self.cancel.is_cancelled() => return ControlFlow::Break(()),
                     Err(_) => {}
                 }
-                let _ = self.tx.send(WorkerUpdate::TdataImported(out)).await;
+                self.ctx.send(WorkerUpdate::TdataImported(out)).await;
                 self.spawn(|c| async move {
                     refresh_accounts(&c).await;
                     load_dialogs(&c).await;
                 });
             }
             Err(err) => {
-                let _ = self
-                    .tx
-                    .send(WorkerUpdate::StatusBanner {
-                        is_error: true,
-                        message: format!("tdata import failed: {err}"),
-                    })
+                self.ctx
+                    .banner(true, format!("tdata import failed: {err}"))
                     .await;
             }
         }
@@ -640,19 +584,19 @@ impl Worker {
     }
 
     async fn logout(&mut self, ns: Option<Namespace>) -> ControlFlow<()> {
-        let target_is_active = ns.as_ref().is_none_or(|n| n == &self.ns);
+        let target_is_active = ns.as_ref().is_none_or(|n| n == &self.ctx.ns);
         if target_is_active {
-            quiesce_worker_tasks(&mut self.tasks, &self.engine, &self.storage, QUIESCE_DRAIN).await;
+            self.quiesce().await;
         }
         let temp = if target_is_active {
             None
         } else if let Some(target) = ns.as_ref() {
             build_engine_for_namespace(
-                self.engine.config(),
+                self.ctx.engine.config(),
                 &self.base_app_profile,
                 self.ntp.as_deref(),
-                &self.storage,
-                self.engine.secrets(),
+                &self.ctx.storage,
+                self.ctx.engine.secrets(),
                 target,
                 &self.cancel,
             )
@@ -663,7 +607,7 @@ impl Worker {
         };
         let (logout_eng, logout_ns) = match &temp {
             Some((e, _)) => (e, None),
-            None => (&self.engine, ns.as_ref()),
+            None => (&self.ctx.engine, ns.as_ref()),
         };
         let logout_res = tokio::select! {
             biased;
@@ -680,7 +624,7 @@ impl Worker {
         match logout_res {
             Ok(summary) => {
                 if target_is_active {
-                    match self.build_engine_for(&self.ns.clone()).await {
+                    match self.build_engine_for(&self.ctx.ns.clone()).await {
                         Ok((new_eng, new_backend)) => {
                             self.swap_engine_backend(new_eng, new_backend).await;
                         }
@@ -690,7 +634,7 @@ impl Worker {
                         Err(_) => {}
                     }
                 }
-                let _ = self.tx.send(WorkerUpdate::LoggedOut(summary)).await;
+                self.ctx.send(WorkerUpdate::LoggedOut(summary)).await;
                 self.spawn(move |c| async move {
                     refresh_accounts(&c).await;
                     if target_is_active {
@@ -699,13 +643,7 @@ impl Worker {
                 });
             }
             Err(err) => {
-                let _ = self
-                    .tx
-                    .send(WorkerUpdate::StatusBanner {
-                        is_error: true,
-                        message: format!("Logout failed: {err}"),
-                    })
-                    .await;
+                self.ctx.banner(true, format!("Logout failed: {err}")).await;
             }
         }
         ControlFlow::Continue(())
@@ -719,17 +657,10 @@ impl Worker {
             let ntp = self.ntp.clone();
             self.spawn(move |c| async move {
                 if let Err(err) = c.engine.reconcile_on_startup().await {
-                    let _ =
-                        c.tx.send(WorkerUpdate::StatusBanner {
-                            is_error: true,
-                            message: format!("Startup reconciliation warning: {err}"),
-                        })
+                    c.banner(true, format!("Startup reconciliation warning: {err}"))
                         .await;
                 }
-                let snap = c.engine.snapshot().await;
-                let _ =
-                    c.tx.send(WorkerUpdate::EngineSnapshot(Box::new(snap)))
-                        .await;
+                c.send_snapshot().await;
                 refresh_tasks_and_history(&c).await;
                 refresh_accounts(&c).await;
                 if initial_view == TuiView::Chats {
@@ -764,7 +695,13 @@ impl Worker {
             }
         }
 
-        quiesce_worker_tasks(&mut self.tasks, &self.engine, &self.storage, EXIT_DRAIN).await;
+        quiesce_worker_tasks(
+            &mut self.tasks,
+            &self.ctx.engine,
+            &self.ctx.storage,
+            EXIT_DRAIN,
+        )
+        .await;
         if let Some(sb) = self.managed_backend {
             sb.shutdown().await;
         }
@@ -783,10 +720,14 @@ const QUIESCE_DRAIN: Duration = Duration::from_secs(2);
 /// a hung Telegram read would otherwise hold quitting up for the whole drain.
 pub(crate) const EXIT_DRAIN: Duration = Duration::from_millis(200);
 
-fn login_error_message(err: &tdl_engine::EngineError) -> String {
-    match err {
+fn login_failed(c: &Ctx, err: &tdl_engine::EngineError) -> WorkerUpdate {
+    let message = match err {
         tdl_engine::EngineError::AuthError(inner) => format!("Login failed: {inner}"),
         other => format!("Login failed: {other}"),
+    };
+    WorkerUpdate::AuthFailed {
+        namespace: c.ns.clone(),
+        message,
     }
 }
 

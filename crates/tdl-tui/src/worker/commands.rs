@@ -8,15 +8,13 @@ use tdl_protocol::MessageSummary;
 
 use super::Ctx;
 use super::queries::refresh_tasks_and_history;
-use crate::state::{WorkerUpdate, message_media_name, task_name};
+use crate::state::{message_media_name, task_name};
 
 /// Resumes a persisted `Paused`/`Failed` download; uploads and forwards are refused because
 /// their target chat is not stored with the task.
 pub(super) async fn resume_task(c: Ctx, dl_cancel: CancelToken, id: TransferId) {
     let eng = &c.engine;
     let st = &c.storage;
-    let tx = &c.tx;
-    let banner = |is_error: bool, message: String| WorkerUpdate::StatusBanner { is_error, message };
     if let Ok(Some(task)) = st.get_task(id).await
         && task.kind != TransferKind::Download
     {
@@ -28,11 +26,11 @@ pub(super) async fn resume_task(c: Ctx, dl_cancel: CancelToken, id: TransferId) 
         let message = format!(
             "Resuming uploads/forwards from the TUI isn't supported (target chat is not stored); re-run the original `tdln {cmd}` command"
         );
-        let _ = tx.send(banner(true, message)).await;
+        c.banner(true, message).await;
         return;
     }
     if let Err(err) = eng.resume_task(id).await {
-        let _ = tx.send(banner(true, format!("Resume failed: {err}"))).await;
+        c.banner(true, format!("Resume failed: {err}")).await;
         return;
     }
     refresh_tasks_and_history(&c).await;
@@ -40,19 +38,18 @@ pub(super) async fn resume_task(c: Ctx, dl_cancel: CancelToken, id: TransferId) 
     let task = match st.get_task(id).await {
         Ok(Some(task)) => task,
         Ok(None) => {
-            let _ = tx.send(banner(false, format!("Task {id} queued"))).await;
+            c.banner(false, format!("Task {id} queued")).await;
             return;
         }
         Err(err) => {
-            let _ = tx
-                .send(banner(true, format!("Failed to load task {id}: {err}")))
+            c.banner(true, format!("Failed to load task {id}: {err}"))
                 .await;
             return;
         }
     };
     let name = task_name(&task);
     let (Some(media), Some(dest)) = (task.media, task.destination) else {
-        let _ = tx.send(banner(false, format!("Queued '{name}'"))).await;
+        c.banner(false, format!("Queued '{name}'")).await;
         return;
     };
     let base_dir = dest
@@ -64,7 +61,7 @@ pub(super) async fn resume_task(c: Ctx, dl_cancel: CancelToken, id: TransferId) 
         .file_name()
         .map(PathBuf::from)
         .unwrap_or_else(|| PathBuf::from("download.bin"));
-    let _ = tx.send(banner(false, format!("Resumed '{name}'"))).await;
+    c.banner(false, format!("Resumed '{name}'")).await;
     if let Err(err) = eng
         .run_download(
             KernelDownloadRequest {
@@ -84,8 +81,7 @@ pub(super) async fn resume_task(c: Ctx, dl_cancel: CancelToken, id: TransferId) 
         .await
         && !err.is_canceled()
     {
-        let _ = tx
-            .send(banner(true, format!("Download '{name}' failed: {err}")))
+        c.banner(true, format!("Download '{name}' failed: {err}"))
             .await;
     }
     refresh_tasks_and_history(&c).await;
@@ -101,7 +97,6 @@ pub(super) async fn start_media_download(
 ) {
     let eng = &c.engine;
     let ns = &c.ns;
-    let tx = &c.tx;
     let raw_name = message_media_name(&message);
     let rel_name = sanitize_filename_component(&raw_name, 255)
         .ok()
@@ -110,21 +105,15 @@ pub(super) async fn start_media_download(
     let media = match MediaDescriptor::try_from(*message) {
         Ok(m) => m,
         Err(err) => {
-            let _ = tx
-                .send(WorkerUpdate::StatusBanner {
-                    is_error: true,
-                    message: format!("Cannot download item: {err}"),
-                })
-                .await;
+            c.banner(true, format!("Cannot download item: {err}")).await;
             return;
         }
     };
-    let _ = tx
-        .send(WorkerUpdate::StatusBanner {
-            is_error: false,
-            message: format!("Starting download '{rel_name}' from {peer_title}"),
-        })
-        .await;
+    c.banner(
+        false,
+        format!("Starting download '{rel_name}' from {peer_title}"),
+    )
+    .await;
     match eng
         .run_download(
             KernelDownloadRequest {
@@ -144,25 +133,17 @@ pub(super) async fn start_media_download(
         .await
     {
         Ok(res) => {
-            let _ = tx
-                .send(WorkerUpdate::StatusBanner {
-                    is_error: false,
-                    message: format!(
-                        "Downloaded '{}' ({} bytes)",
-                        res.destination.display(),
-                        res.total_bytes
-                    ),
-                })
-                .await;
+            let message = format!(
+                "Downloaded '{}' ({} bytes)",
+                res.destination.display(),
+                res.total_bytes
+            );
+            c.banner(false, message).await;
         }
         // Pause/cancel report their own banner; don't overwrite it with the cancellation error.
         Err(err) if err.is_canceled() => {}
         Err(err) => {
-            let _ = tx
-                .send(WorkerUpdate::StatusBanner {
-                    is_error: true,
-                    message: format!("Download '{rel_name}' failed: {err}"),
-                })
+            c.banner(true, format!("Download '{rel_name}' failed: {err}"))
                 .await;
         }
     }
