@@ -9,6 +9,7 @@ use tokio_rustls::TlsConnector;
 
 use super::{ProxyConfig, format_authority};
 use crate::error::ProtocolError;
+use crate::timeout::with_timeout;
 
 pub(super) trait AsyncReadWrite:
     tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send
@@ -22,15 +23,16 @@ pub(super) async fn dial_upstream(
     target_authority: &str,
     connect_timeout: Option<Duration>,
 ) -> Result<Box<dyn AsyncReadWrite>, ProtocolError> {
-    let fut = dial_upstream_inner(config, tls, target_authority);
-    match connect_timeout.filter(|d| !d.is_zero()) {
-        Some(dur) => tokio::time::timeout(dur, fut).await.map_err(|_| {
-            ProtocolError::ProxyError(format!(
-                "proxy upstream connect/handshake timed out after {dur:?}"
-            ))
-        })?,
-        None => fut.await,
-    }
+    with_timeout(
+        connect_timeout,
+        dial_upstream_inner(config, tls, target_authority),
+    )
+    .await
+    .map_err(|dur| {
+        ProtocolError::ProxyError(format!(
+            "proxy upstream connect/handshake timed out after {dur:?}"
+        ))
+    })?
 }
 
 async fn dial_upstream_inner(

@@ -12,6 +12,7 @@ use sha1::{Digest as _, Sha1};
 
 use super::make_server_addr;
 use crate::error::ProtocolError;
+use crate::timeout::{capped, with_timeout};
 
 /// Parsed RSA public key (for CDN DCs or test DC pre-auth).
 pub(crate) struct RsaPublicKeyEntry {
@@ -238,11 +239,7 @@ pub(crate) async fn generate_media_only_auth_key(
     timeout: Option<Duration>,
 ) -> Result<[u8; 256], ProtocolError> {
     let neg_dc = -dc_id.saturating_abs();
-    let step_timeout = Some(
-        timeout
-            .filter(|d| !d.is_zero())
-            .map_or(Duration::from_secs(10), |d| d.min(Duration::from_secs(10))),
-    );
+    let step_timeout = Some(capped(timeout, Duration::from_secs(10)));
     generate_auth_key_with_rsa_inner(
         make_server_addr(addr, proxy_url),
         builtin_telegram_rsa_keys(),
@@ -265,14 +262,11 @@ async fn dh_step_with_timeout<T, F>(timeout: Option<Duration>, fut: F) -> Result
 where
     F: std::future::Future<Output = T>,
 {
-    match timeout.filter(|d| !d.is_zero()) {
-        Some(dur) => tokio::time::timeout(dur, fut).await.map_err(|_| {
-            ProtocolError::TransientDisconnect(format!(
-                "DH auth key generation timed out after {dur:?}"
-            ))
-        }),
-        None => Ok(fut.await),
-    }
+    with_timeout(timeout, fut).await.map_err(|dur| {
+        ProtocolError::TransientDisconnect(format!(
+            "DH auth key generation timed out after {dur:?}"
+        ))
+    })
 }
 
 async fn generate_auth_key_with_rsa_inner(

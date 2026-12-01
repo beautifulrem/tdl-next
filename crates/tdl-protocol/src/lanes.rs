@@ -15,6 +15,7 @@ use crate::dc_locks::DcLocks;
 use crate::error::ProtocolError;
 use crate::grammers_backend::{invoke_dc_with_timeout, tag_flood_dc};
 use crate::session::{MediaLaneSession, TdlSession};
+use crate::timeout::capped;
 use crate::types::{LaneLease, MediaPoolMetrics};
 
 /// Configuration for the per-DC media lane pool.
@@ -296,12 +297,10 @@ impl MediaLanePool {
                 (pinned_addr, is_media_only) = self.resolve_lane_addr(dc_id).await?;
             } else if !self.media_auth_exported.read().await.contains(&dc_id) {
                 let proxy_url = self.proxy_url.read().await.clone();
-                let probe_timeout = Some(
-                    self.config
-                        .reconnect_timeout
-                        .filter(|d| !d.is_zero())
-                        .map_or(Duration::from_secs(10), |d| d.min(Duration::from_secs(10))),
-                );
+                let probe_timeout = Some(capped(
+                    self.config.reconnect_timeout,
+                    Duration::from_secs(10),
+                ));
 
                 let dh_res: Result<(), ProtocolError> = async {
                     if self.session.media_only_auth_key(dc_id).is_none() {

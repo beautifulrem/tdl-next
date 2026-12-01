@@ -9,6 +9,7 @@ use super::http_connect::dial_upstream;
 use super::{ProxyConfig, format_authority};
 use crate::constant_time_eq;
 use crate::error::ProtocolError;
+use crate::timeout::with_timeout;
 
 pub(super) async fn handle_socks5_client(
     mut client: TcpStream,
@@ -18,19 +19,16 @@ pub(super) async fn handle_socks5_client(
     expected_pass: &str,
     connect_timeout: Option<Duration>,
 ) -> Result<(), ProtocolError> {
-    let target_authority = match connect_timeout {
-        Some(dur) => tokio::time::timeout(
-            dur,
-            read_socks5_connect_request(&mut client, expected_user, expected_pass),
-        )
-        .await
-        .map_err(|_| {
-            ProtocolError::ProxyError(format!(
-                "SOCKS5 bridge client handshake timed out after {dur:?}"
-            ))
-        })??,
-        None => read_socks5_connect_request(&mut client, expected_user, expected_pass).await?,
-    };
+    let target_authority = with_timeout(
+        connect_timeout,
+        read_socks5_connect_request(&mut client, expected_user, expected_pass),
+    )
+    .await
+    .map_err(|dur| {
+        ProtocolError::ProxyError(format!(
+            "SOCKS5 bridge client handshake timed out after {dur:?}"
+        ))
+    })??;
 
     // 4. Dial upstream through configured proxy (bounded by connect_timeout if configured)
     match dial_upstream(config, tls, &target_authority, connect_timeout).await {

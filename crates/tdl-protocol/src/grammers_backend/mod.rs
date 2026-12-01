@@ -28,6 +28,7 @@ use crate::ntp::query_ntp_offset_ms;
 use crate::proxy::ProxyConfig;
 use crate::session::{SessionSnapshot, TdlSession};
 use crate::takeout::{finish_takeout_session, init_takeout_session};
+use crate::timeout::capped;
 use crate::traits::MtprotoBackend;
 use crate::types::{
     AppConfigHints, DcEndpointTable, DialogSummary, ExportedAuth, ForumTopicSummary,
@@ -615,11 +616,7 @@ impl MtprotoBackend for GrammersBackend {
     }
 
     async fn ntp_offset(&self, server: &str) -> Result<i64, ProtocolError> {
-        let timeout = self
-            .config
-            .reconnect_timeout
-            .filter(|d| !d.is_zero())
-            .map_or(Duration::from_secs(5), |d| d.min(Duration::from_secs(5)));
+        let timeout = capped(self.config.reconnect_timeout, Duration::from_secs(5));
         query_ntp_offset_ms(server, timeout).await
     }
 

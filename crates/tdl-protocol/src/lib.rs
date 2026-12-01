@@ -19,6 +19,7 @@ mod ntp;
 mod proxy;
 mod session;
 mod takeout;
+mod timeout;
 mod traits;
 mod types;
 

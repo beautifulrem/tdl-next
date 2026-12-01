@@ -20,6 +20,7 @@ use crate::error::ProtocolError;
 use crate::fileref::to_input_file_location;
 use crate::grammers_backend::{invoke_dc_with_timeout, tag_flood_dc};
 use crate::lanes::MediaLanePool;
+use crate::timeout::with_timeout;
 use crate::types::{CdnRedirectInfo, DownloadChunk, FileHashEntry, FileLocation};
 
 type CdnSenderPoolKey = (i32, SocketAddr, Option<String>);
@@ -285,14 +286,10 @@ impl CdnClient {
         sender: &mut CdnSender,
         req: &R,
     ) -> Result<R::Return, CdnInvokeFailure> {
-        let invoke_fut = sender.invoke(req);
-        match self.reconnect_timeout.filter(|d| !d.is_zero()) {
-            Some(dur) => match tokio::time::timeout(dur, invoke_fut).await {
-                Ok(res) => res.map_err(CdnInvokeFailure::Invocation),
-                Err(_) => Err(CdnInvokeFailure::TimedOut(dur)),
-            },
-            None => invoke_fut.await.map_err(CdnInvokeFailure::Invocation),
-        }
+        with_timeout(self.reconnect_timeout, sender.invoke(req))
+            .await
+            .map_err(CdnInvokeFailure::TimedOut)?
+            .map_err(CdnInvokeFailure::Invocation)
     }
 
     async fn return_cdn_sender(&self, pool_key: CdnSenderPoolKey, sender: CdnSender) {
@@ -401,20 +398,15 @@ impl CdnClient {
                 let server_addr = make_server_addr(cdn_addr, proxy_url);
 
                 let connect_fut = connect_with_auth(transport::Full::new(), server_addr, auth_key);
-                let s = match self.reconnect_timeout.filter(|d| !d.is_zero()) {
-                    Some(dur) => tokio::time::timeout(dur, connect_fut)
-                        .await
-                        .map_err(|_| {
-                            ProtocolError::TransientDisconnect(format!(
-                                "CDN DC {} connect timed out after {dur:?}",
-                                redirect.dc_id
-                            ))
-                        })?
-                        .map_err(|e| ProtocolError::TransientDisconnect(e.to_string()))?,
-                    None => connect_fut
-                        .await
-                        .map_err(|e| ProtocolError::TransientDisconnect(e.to_string()))?,
-                };
+                let s = with_timeout(self.reconnect_timeout, connect_fut)
+                    .await
+                    .map_err(|dur| {
+                        ProtocolError::TransientDisconnect(format!(
+                            "CDN DC {} connect timed out after {dur:?}",
+                            redirect.dc_id
+                        ))
+                    })?
+                    .map_err(|e| ProtocolError::TransientDisconnect(e.to_string()))?;
                 (s, false)
             };
             let was_reused = initialized;

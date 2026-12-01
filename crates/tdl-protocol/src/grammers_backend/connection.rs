@@ -14,6 +14,7 @@ use super::BackendConfig;
 use crate::error::ProtocolError;
 use crate::proxy::{LoopbackSocksBridge, ProxyConfig};
 use crate::session::TdlSession;
+use crate::timeout::with_timeout;
 
 /// Retries RPCs through flood waits up to the configured threshold (three tries,
 /// treating one-second I/O errors as flood), or not at all when auto-sleep is disabled.
@@ -36,16 +37,12 @@ pub(crate) async fn invoke_dc_raw_with_timeout<R: tl::RemoteCall>(
 ) -> Result<R::Return, InvocationError> {
     let fut = handle.invoke_in_dc(dc_id, request);
     let fut = async move {
-        match timeout.filter(|d| !d.is_zero()) {
-            Some(dur) => match tokio::time::timeout(dur, fut).await {
-                Ok(res) => res,
-                Err(_) => Err(InvocationError::Io(std::io::Error::new(
-                    std::io::ErrorKind::TimedOut,
-                    format!("MTProto RPC to DC {dc_id} timed out after {dur:?}"),
-                ))),
-            },
-            None => fut.await,
-        }
+        with_timeout(timeout, fut).await.unwrap_or_else(|dur| {
+            Err(InvocationError::Io(std::io::Error::new(
+                std::io::ErrorKind::TimedOut,
+                format!("MTProto RPC to DC {dc_id} timed out after {dur:?}"),
+            )))
+        })
     };
     crate::net_status::track(dc_id, fut).await
 }
