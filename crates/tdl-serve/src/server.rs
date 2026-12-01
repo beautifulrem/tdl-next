@@ -445,79 +445,21 @@ async fn handle_media_request(
         (other, _) => other,
     };
 
-    match parse_range_header(
+    let (status, range) = match parse_range_header(
         effective_range,
         total_size,
         state.config.limits.max_ranges_per_request,
     ) {
-        RangeOutcome::Unsatisfiable { total_size } => unsatisfiable_response(total_size),
-        RangeOutcome::Full { total_size } => {
-            let mut resp = if is_head || total_size == 0 {
-                Response::new(empty_body())
-            } else {
-                let reader = state
-                    .readers
-                    .get_or_open(&entry, &state.engine, state.takeout_id)
-                    .await;
-                let range = ByteRange {
-                    start: 0,
-                    end_inclusive: total_size - 1,
-                };
-                let hold = StreamHold::new(in_flight, Arc::new(request_guard));
-                Response::new(spawn_range_stream(
-                    vec![(Bytes::new(), range)],
-                    Bytes::new(),
-                    reader,
-                    Arc::clone(&state),
-                    hold,
-                ))
-            };
-            *resp.status_mut() = StatusCode::OK;
-            apply_common_media_headers(
-                resp.headers_mut(),
-                &content_type,
-                &content_disposition,
-                &etag,
-                last_modified.as_deref(),
-                total_size,
-            );
-            resp
-        }
-        RangeOutcome::Single { range, total_size } => {
-            let content_len = range.len();
-            let mut resp = if is_head {
-                Response::new(empty_body())
-            } else {
-                let reader = state
-                    .readers
-                    .get_or_open(&entry, &state.engine, state.takeout_id)
-                    .await;
-                let hold = StreamHold::new(in_flight, Arc::new(request_guard));
-                Response::new(spawn_range_stream(
-                    vec![(Bytes::new(), range)],
-                    Bytes::new(),
-                    reader,
-                    Arc::clone(&state),
-                    hold,
-                ))
-            };
-            *resp.status_mut() = StatusCode::PARTIAL_CONTENT;
-            apply_common_media_headers(
-                resp.headers_mut(),
-                &content_type,
-                &content_disposition,
-                &etag,
-                last_modified.as_deref(),
-                content_len,
-            );
-            if let Ok(cr) = http::HeaderValue::from_str(&format!(
-                "bytes {}-{}/{total_size}",
-                range.start, range.end_inclusive
-            )) {
-                resp.headers_mut().insert(header::CONTENT_RANGE, cr);
-            }
-            resp
-        }
+        RangeOutcome::Unsatisfiable { total_size } => return unsatisfiable_response(total_size),
+        // The whole file is the range 0..=total-1; an empty file has none to stream.
+        RangeOutcome::Full { total_size } => (
+            StatusCode::OK,
+            total_size.checked_sub(1).map(|end_inclusive| ByteRange {
+                start: 0,
+                end_inclusive,
+            }),
+        ),
+        RangeOutcome::Single { range, .. } => (StatusCode::PARTIAL_CONTENT, Some(range)),
         RangeOutcome::Multiple { ranges, total_size } => {
             let seq = BOUNDARY_SEQ.fetch_add(1, Ordering::Relaxed);
             let boundary = format!("tdlnserve_boundary_{seq:016x}");
@@ -574,7 +516,44 @@ async fn handle_media_request(
                 last_modified.as_deref(),
                 total_body_len,
             );
-            resp
+            return resp;
         }
+    };
+
+    let mut resp = match range {
+        Some(range) if !is_head => {
+            let reader = state
+                .readers
+                .get_or_open(&entry, &state.engine, state.takeout_id)
+                .await;
+            let hold = StreamHold::new(in_flight, Arc::new(request_guard));
+            Response::new(spawn_range_stream(
+                vec![(Bytes::new(), range)],
+                Bytes::new(),
+                reader,
+                Arc::clone(&state),
+                hold,
+            ))
+        }
+        _ => Response::new(empty_body()),
+    };
+    *resp.status_mut() = status;
+    apply_common_media_headers(
+        resp.headers_mut(),
+        &content_type,
+        &content_disposition,
+        &etag,
+        last_modified.as_deref(),
+        range.map_or(0, ByteRange::len),
+    );
+    if status == StatusCode::PARTIAL_CONTENT
+        && let Some(range) = range
+        && let Ok(cr) = http::HeaderValue::from_str(&format!(
+            "bytes {}-{}/{total_size}",
+            range.start, range.end_inclusive
+        ))
+    {
+        resp.headers_mut().insert(header::CONTENT_RANGE, cr);
     }
+    resp
 }
