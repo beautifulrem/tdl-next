@@ -115,58 +115,33 @@ impl GrammersBackend {
                 let tl::enums::Dialog::Dialog(d) = dlg else {
                     continue;
                 };
-                match d.peer {
-                    tl::enums::Peer::User(u) => {
-                        let key = (PeerIdKind::User, u.user_id);
-                        let Some(usr) = user_map.get(&u.user_id) else {
-                            continue;
-                        };
-                        let peer_ref = PeerRefData {
+                let summary = match &d.peer {
+                    tl::enums::Peer::User(u) => user_map.get(&u.user_id).map(|usr| DialogSummary {
+                        peer: PeerRefData {
                             id: usr.id,
                             kind: PeerIdKind::User,
                             access_hash: usr.access_hash,
-                        };
-                        self.session.seed_peer(peer_ref.clone());
-                        last_peer_ref = Some(peer_ref.clone());
-                        last_top_msg = d.top_message;
-                        if blocked_peers.contains(&key) || !seen_dialogs.insert(key) {
-                            continue;
-                        }
-                        let title = [usr.first_name.as_deref(), usr.last_name.as_deref()]
+                        },
+                        title: [usr.first_name.as_deref(), usr.last_name.as_deref()]
                             .into_iter()
                             .flatten()
                             .filter(|s| !s.is_empty())
                             .collect::<Vec<_>>()
-                            .join(" ");
-                        out.push(DialogSummary {
-                            peer: peer_ref,
-                            title,
-                            username: usr.username.clone(),
-                            is_forum: false,
-                            is_broadcast: false,
-                            is_megagroup: false,
-                            noforwards: false,
-                            top_message: d.top_message,
-                        });
-                    }
-                    tl::enums::Peer::Chat(c) => {
-                        let key = (PeerIdKind::Chat, c.chat_id);
-                        let Some(tl::enums::Chat::Chat(ch)) = chat_map.get(&c.chat_id) else {
-                            continue;
-                        };
-                        let peer_ref = PeerRefData {
-                            id: ch.id,
-                            kind: PeerIdKind::Chat,
-                            access_hash: None,
-                        };
-                        self.session.seed_peer(peer_ref.clone());
-                        last_peer_ref = Some(peer_ref.clone());
-                        last_top_msg = d.top_message;
-                        if blocked_peers.contains(&key) || !seen_dialogs.insert(key) {
-                            continue;
-                        }
-                        out.push(DialogSummary {
-                            peer: peer_ref,
+                            .join(" "),
+                        username: usr.username.clone(),
+                        is_forum: false,
+                        is_broadcast: false,
+                        is_megagroup: false,
+                        noforwards: false,
+                        top_message: d.top_message,
+                    }),
+                    tl::enums::Peer::Chat(c) => match chat_map.get(&c.chat_id) {
+                        Some(tl::enums::Chat::Chat(ch)) => Some(DialogSummary {
+                            peer: PeerRefData {
+                                id: ch.id,
+                                kind: PeerIdKind::Chat,
+                                access_hash: None,
+                            },
                             title: ch.title.clone(),
                             username: None,
                             is_forum: false,
@@ -174,27 +149,16 @@ impl GrammersBackend {
                             is_megagroup: false,
                             noforwards: ch.noforwards,
                             top_message: d.top_message,
-                        });
-                    }
-                    tl::enums::Peer::Channel(ch_peer) => {
-                        let key = (PeerIdKind::Channel, ch_peer.channel_id);
-                        let Some(tl::enums::Chat::Channel(ch)) = chat_map.get(&ch_peer.channel_id)
-                        else {
-                            continue;
-                        };
-                        let peer_ref = PeerRefData {
-                            id: ch.id,
-                            kind: PeerIdKind::Channel,
-                            access_hash: ch.access_hash,
-                        };
-                        self.session.seed_peer(peer_ref.clone());
-                        last_peer_ref = Some(peer_ref.clone());
-                        last_top_msg = d.top_message;
-                        if blocked_peers.contains(&key) || !seen_dialogs.insert(key) {
-                            continue;
-                        }
-                        out.push(DialogSummary {
-                            peer: peer_ref,
+                        }),
+                        _ => None,
+                    },
+                    tl::enums::Peer::Channel(p) => match chat_map.get(&p.channel_id) {
+                        Some(tl::enums::Chat::Channel(ch)) => Some(DialogSummary {
+                            peer: PeerRefData {
+                                id: ch.id,
+                                kind: PeerIdKind::Channel,
+                                access_hash: ch.access_hash,
+                            },
                             title: ch.title.clone(),
                             username: ch.username.clone(),
                             is_forum: ch.forum,
@@ -202,9 +166,22 @@ impl GrammersBackend {
                             is_megagroup: ch.megagroup || ch.gigagroup,
                             noforwards: ch.noforwards,
                             top_message: d.top_message,
-                        });
-                    }
+                        }),
+                        _ => None,
+                    },
+                };
+                // Peers missing from the response's users/chats are skipped entirely.
+                let Some(summary) = summary else {
+                    continue;
+                };
+                self.session.seed_peer(summary.peer.clone());
+                last_peer_ref = Some(summary.peer.clone());
+                last_top_msg = d.top_message;
+                let key = peer_key(&d.peer);
+                if blocked_peers.contains(&key) || !seen_dialogs.insert(key) {
+                    continue;
                 }
+                out.push(summary);
             }
 
             if !is_slice || total_count.is_some_and(|c| raw_dialogs_seen >= c) {
