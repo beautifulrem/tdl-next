@@ -24,7 +24,7 @@ pub(crate) mod transfer_lock;
 
 pub use adaptive::AdaptiveConcurrencyController;
 pub use cancel::CancelToken;
-pub use config::{AdaptiveConfig, DiskIoConfig, EngineConfig, TestHarnessConfig};
+pub use config::{AdaptiveConfig, DiskIoConfig, EngineConfig};
 pub use disk::{BoundedDiskWriter, StagingPaths, resolve_download_paths};
 pub use engine::EngineHandle;
 pub use error::EngineError;

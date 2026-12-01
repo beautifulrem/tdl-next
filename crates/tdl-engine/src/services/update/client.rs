@@ -18,7 +18,6 @@ use crate::error::EngineError;
 
 pub(super) fn has_custom_update_base(engine: &EngineHandle, override_base: Option<&str>) -> bool {
     override_base.is_some_and(|s| !s.trim().is_empty())
-        || engine.config().test_harness.update_base_url.is_some()
         || engine.config().app.update_base_url.is_some()
 }
 
@@ -298,7 +297,6 @@ fn resolve_update_base<'a>(
     let raw_base = override_base
         .map(str::trim)
         .filter(|s| !s.is_empty())
-        .or(engine.config().test_harness.update_base_url.as_deref())
         .or(engine.config().app.update_base_url.as_deref())
         .unwrap_or(DEFAULT_UPDATE_BASE_URL);
 

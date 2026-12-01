@@ -1,11 +1,7 @@
-use std::net::SocketAddr;
-use std::str::FromStr;
 use std::time::Duration;
 
 use tdl_core::{AppConfig, ChunkAlign, CoreError};
 use tdl_protocol::{BackendConfig, TakeoutConfig};
-
-use crate::error::EngineError;
 
 /// AIMD adaptive concurrency settings per datacenter.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -53,63 +49,6 @@ impl Default for DiskIoConfig {
     }
 }
 
-/// Optional test-harness endpoint & RSA public key overrides (`TDLN_MTPROTO_ENDPOINT`, etc.).
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct TestHarnessConfig {
-    pub mtproto_endpoint: Option<SocketAddr>,
-    pub test_dc_pubkey_pem: Option<String>,
-    pub test_cdn_pubkey_pem: Option<String>,
-    pub update_base_url: Option<String>,
-}
-
-impl TestHarnessConfig {
-    /// Parses `TDLN_MTPROTO_ENDPOINT`, `TDLN_TEST_DC_PUBKEY`, `TDLN_TEST_CDN_PUBKEY`,
-    /// and `TDLN_UPDATE_BASE_URL` via a pure lookup closure.
-    pub fn from_env_with<F>(get_env: F) -> Result<Self, EngineError>
-    where
-        F: Fn(&str) -> Option<String>,
-    {
-        let mtproto_endpoint = match get_env("TDLN_MTPROTO_ENDPOINT") {
-            Some(v) if !v.trim().is_empty() => {
-                let addr = SocketAddr::from_str(v.trim()).map_err(|e| {
-                    EngineError::InvalidInput(format!(
-                        "invalid TDLN_MTPROTO_ENDPOINT '{}': {e}",
-                        v.trim()
-                    ))
-                })?;
-                Some(addr)
-            }
-            _ => None,
-        };
-        let test_dc_pubkey_pem = get_env("TDLN_TEST_DC_PUBKEY")
-            .map(|v| v.trim().to_string())
-            .filter(|v| !v.is_empty());
-        let test_cdn_pubkey_pem = get_env("TDLN_TEST_CDN_PUBKEY")
-            .map(|v| v.trim().to_string())
-            .filter(|v| !v.is_empty());
-        let update_base_url = get_env("TDLN_UPDATE_BASE_URL")
-            .map(|v| v.trim().to_string())
-            .filter(|v| !v.is_empty());
-
-        Ok(Self {
-            mtproto_endpoint,
-            test_dc_pubkey_pem,
-            test_cdn_pubkey_pem,
-            update_base_url,
-        })
-    }
-
-    /// Extracts harness overrides from an [`AppConfig`].
-    pub fn from_app_config(app: &AppConfig) -> Self {
-        Self {
-            mtproto_endpoint: app.mtproto_endpoint,
-            test_dc_pubkey_pem: app.test_dc_pubkey.clone(),
-            test_cdn_pubkey_pem: app.test_cdn_pubkey.clone(),
-            update_base_url: app.update_base_url.clone(),
-        }
-    }
-}
-
 /// Top-level headless configuration for [`crate::EngineHandle`].
 #[derive(Debug, Clone)]
 pub struct EngineConfig {
@@ -121,7 +60,6 @@ pub struct EngineConfig {
     pub event_channel_capacity: usize,
     pub max_file_ref_refreshes: u32,
     pub max_chunk_retries: u32,
-    pub test_harness: TestHarnessConfig,
 }
 
 impl Default for EngineConfig {
@@ -131,7 +69,6 @@ impl Default for EngineConfig {
             max_workers: app.threads,
             ..AdaptiveConfig::default()
         };
-        let test_harness = TestHarnessConfig::from_app_config(&app);
         Self {
             app,
             align: ChunkAlign::Standard4KiB,
@@ -141,7 +78,6 @@ impl Default for EngineConfig {
             event_channel_capacity: 1024,
             max_file_ref_refreshes: 3,
             max_chunk_retries: 5,
-            test_harness,
         }
     }
 }
@@ -150,14 +86,12 @@ impl EngineConfig {
     /// Builds an [`EngineConfig`] synchronized with a validated [`AppConfig`].
     pub fn from_app_config(app: AppConfig) -> Result<Self, CoreError> {
         app.validate()?;
-        let test_harness = TestHarnessConfig::from_app_config(&app);
         Ok(Self {
             adaptive: AdaptiveConfig {
                 max_workers: app.threads,
                 ..AdaptiveConfig::default()
             },
             app,
-            test_harness,
             ..Self::default()
         })
     }
@@ -169,39 +103,10 @@ impl EngineConfig {
             max_lanes_per_dc: self.app.pool_size,
             reconnect_timeout: self.app.reconnect_timeout,
             proxy: self.app.proxy.clone(),
-            endpoint_override: self.test_harness.mtproto_endpoint.map(|addr| (1, addr)),
-            test_dc_pubkey_pem: self.test_harness.test_dc_pubkey_pem.clone(),
-            test_cdn_pubkey_pem: self.test_harness.test_cdn_pubkey_pem.clone(),
+            endpoint_override: self.app.mtproto_endpoint.map(|addr| (1, addr)),
+            test_dc_pubkey_pem: self.app.test_dc_pubkey.clone(),
+            test_cdn_pubkey_pem: self.app.test_cdn_pubkey.clone(),
             ..BackendConfig::default()
         }
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use std::collections::HashMap;
-
-    use super::*;
-
-    #[test]
-    fn test_harness_config_parses_env_and_app_config() {
-        let env: HashMap<&str, &str> = HashMap::from([
-            ("TDLN_MTPROTO_ENDPOINT", "127.0.0.1:12345"),
-            ("TDLN_TEST_DC_PUBKEY", "DC_KEY"),
-            ("TDLN_TEST_CDN_PUBKEY", "CDN_KEY"),
-            ("TDLN_UPDATE_BASE_URL", "http://127.0.0.1:8888"),
-        ]);
-        let parsed = TestHarnessConfig::from_env_with(|k| env.get(k).map(|v| (*v).to_string()))
-            .expect("parse harness env");
-        assert_eq!(
-            parsed.mtproto_endpoint,
-            Some("127.0.0.1:12345".parse().expect("addr"))
-        );
-        assert_eq!(parsed.test_dc_pubkey_pem.as_deref(), Some("DC_KEY"));
-        assert_eq!(parsed.test_cdn_pubkey_pem.as_deref(), Some("CDN_KEY"));
-        assert_eq!(
-            parsed.update_base_url.as_deref(),
-            Some("http://127.0.0.1:8888")
-        );
     }
 }
