@@ -130,9 +130,10 @@ def extract_binary(
 
 def stage_packages(version: str, artifacts_dir: Path, out_dir: Path) -> list[Path]:
     ver = normalize_version(version)
-    if out_dir.exists():
-        shutil.rmtree(out_dir)
-    out_dir.mkdir(parents=True, exist_ok=True)
+    try:
+        out_dir.mkdir(parents=True)
+    except FileExistsError as exc:
+        raise ValueError(f"output directory already exists; choose a new --out-dir: {out_dir}") from exc
 
     license_src = REPO_ROOT / "LICENSE"
     notice_src = REPO_ROOT / "NOTICE"
@@ -286,6 +287,16 @@ def run_self_test() -> None:
         assert root_pkg["bin"]["tdln"] == "bin/tdln.js"
         assert len(root_pkg["optionalDependencies"]) == 5
 
+        sentinel = out_dir / "keep.txt"
+        sentinel.write_text("keep me", encoding="utf-8")
+        try:
+            stage_packages("v0.1.0", artifacts, out_dir)
+        except ValueError as exc:
+            assert "choose a new --out-dir" in str(exc)
+        else:
+            raise AssertionError("expected staging to refuse an existing output directory")
+        assert sentinel.read_text(encoding="utf-8") == "keep me"
+
         if os.name != "nt" and shutil.which("node"):
             # Wire a node_modules layout so require.resolve('<pkg>/package.json') resolves naturally
             nm = out_dir / "tdl-next" / "node_modules"
@@ -327,7 +338,7 @@ def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--version", help="Release version or tag (e.g. v0.1.0-rc.1)")
     parser.add_argument("--artifacts-dir", type=Path, help="Directory holding release archives")
-    parser.add_argument("--out-dir", type=Path, default=REPO_ROOT / "npm_stage")
+    parser.add_argument("--out-dir", type=Path, default=REPO_ROOT / "npm_stage", help="New staging directory (must not already exist)")
     parser.add_argument("--self-test", action="store_true", help="Run synthetic staging & Node launcher self-test")
     args = parser.parse_args()
 
@@ -338,7 +349,10 @@ def main() -> int:
     if not args.version or not args.artifacts_dir:
         parser.error("--version and --artifacts-dir are required unless --self-test is passed")
 
-    staged = stage_packages(args.version, args.artifacts_dir, args.out_dir)
+    try:
+        staged = stage_packages(args.version, args.artifacts_dir, args.out_dir)
+    except ValueError as exc:
+        parser.error(str(exc))
     for d in staged:
         print(f"staged: {d}")
     return 0
