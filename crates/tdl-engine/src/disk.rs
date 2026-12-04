@@ -535,20 +535,48 @@ fn rename_best_effort_noreplace(part_p: &Path, final_p: &Path) -> std::io::Resul
         Ok(()) => Ok(()),
         Err(err) => {
             // Some Linux kernels/filesystems do not support renameat2 flags.
-            // Preserve the previous best-effort behavior there rather than
-            // refusing to finalize downloads on otherwise writable storage.
+            // A hard link still atomically fails when the destination exists;
+            // filesystems without either primitive fail closed rather than
+            // risking a silent overwrite.
             #[cfg(target_os = "linux")]
             {
                 if err == rustix::io::Errno::NOSYS
                     || err == rustix::io::Errno::OPNOTSUPP
                     || err == rustix::io::Errno::INVAL
                 {
-                    return std::fs::rename(part_p, final_p);
+                    return hard_link_file_into_place(part_p, final_p);
                 }
             }
             Err(std::io::Error::from(err))
         }
     }
+}
+
+#[cfg(target_os = "linux")]
+fn hard_link_file_into_place(part_p: &Path, final_p: &Path) -> std::io::Result<()> {
+    if let Err(err) = std::fs::hard_link(part_p, final_p) {
+        if err.kind() == std::io::ErrorKind::AlreadyExists {
+            use std::os::unix::fs::MetadataExt;
+
+            let part_meta = std::fs::metadata(part_p);
+            let final_meta = std::fs::metadata(final_p);
+            if let (Ok(part_meta), Ok(final_meta)) = (part_meta, final_meta)
+                && (part_meta.dev(), part_meta.ino()) == (final_meta.dev(), final_meta.ino())
+            {
+                // A previous crash between hard-linking and unlinking left two
+                // names for the same complete inode; finishing the unlink is
+                // equivalent to finishing the interrupted move.
+                std::fs::remove_file(part_p)?;
+                return Ok(());
+            }
+        }
+        return Err(err);
+    }
+    if let Err(err) = std::fs::remove_file(part_p) {
+        let _ = std::fs::remove_file(final_p);
+        return Err(err);
+    }
+    Ok(())
 }
 
 #[cfg(not(any(target_os = "linux", target_os = "macos")))]
@@ -746,6 +774,47 @@ mod tests {
         assert!(matches!(err, EngineError::InvalidInput(_)), "got {err:?}");
         assert_eq!(std::fs::read(&final_p).expect("read final"), b"old");
         assert_eq!(std::fs::read(&part).expect("part remains"), b"new");
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn hard_link_fallback_does_not_clobber_existing_destination() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let part = dir.path().join("out.bin.part");
+        let final_p = dir.path().join("out.bin");
+        std::fs::write(&part, b"new").expect("write part");
+        std::fs::write(&final_p, b"old").expect("write final");
+
+        hard_link_file_into_place(&part, &final_p).expect_err("must not replace destination");
+        assert_eq!(std::fs::read(&final_p).expect("read final"), b"old");
+        assert_eq!(std::fs::read(&part).expect("part remains"), b"new");
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn hard_link_fallback_moves_file_into_place() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let part = dir.path().join("out.bin.part");
+        let final_p = dir.path().join("out.bin");
+        std::fs::write(&part, b"new").expect("write part");
+
+        hard_link_file_into_place(&part, &final_p).expect("hard-link move");
+        assert_eq!(std::fs::read(&final_p).expect("read final"), b"new");
+        assert!(!part.exists());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn hard_link_fallback_recovers_interrupted_move() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let part = dir.path().join("out.bin.part");
+        let final_p = dir.path().join("out.bin");
+        std::fs::write(&part, b"new").expect("write part");
+        std::fs::hard_link(&part, &final_p).expect("seed interrupted hard-link move");
+
+        hard_link_file_into_place(&part, &final_p).expect("recover interrupted move");
+        assert_eq!(std::fs::read(&final_p).expect("read final"), b"new");
+        assert!(!part.exists());
     }
 
     #[cfg(unix)]
