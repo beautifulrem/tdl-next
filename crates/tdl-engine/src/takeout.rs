@@ -46,64 +46,53 @@ impl TakeoutLease {
         self.id
     }
 
-    /// Explicitly finishes the takeout session if this is the last active lease (or forces finish).
+    /// Explicitly finishes the takeout session when this is the last active lease.
     pub async fn finish(mut self, success: bool) -> Result<(), EngineError> {
         self.explicitly_finished = true;
-        let prev = self.active_users.fetch_sub(1, Ordering::AcqRel);
-        if prev <= 1 {
-            let rx = {
-                let mut guard = self
-                    .cleanup_task
-                    .lock()
-                    .unwrap_or_else(|poisoned| poisoned.into_inner());
-                if !self.finished.swap(true, Ordering::AcqRel) {
-                    let id = self.id;
-                    let backend = Arc::clone(&self.backend);
-                    let (tx, rx) = tokio::sync::oneshot::channel();
-                    let handle = self.rt.spawn(async move {
-                        let res = backend.finish_takeout(id, success).await;
-                        let _ = tx.send(res);
-                    });
-                    guard.retain(|h| !h.is_finished());
-                    guard.push(handle);
-                    Some(rx)
-                } else {
-                    None
-                }
-            };
-            if let Some(rx) = rx {
-                return match rx.await {
-                    Ok(res) => Ok(res?),
-                    Err(_) => Err(EngineError::Canceled),
-                };
-            }
+        if let Some(rx) = self.release(Some(success)) {
+            rx.await.map_err(|_| EngineError::Canceled)??;
         }
         Ok(())
+    }
+
+    // Only explicit finish needs a receiver; drop still registers cleanup for the manager.
+    fn release(
+        &self,
+        success: Option<bool>,
+    ) -> Option<tokio::sync::oneshot::Receiver<Result<(), ProtocolError>>> {
+        if self.active_users.fetch_sub(1, Ordering::AcqRel) != 1 {
+            return None;
+        }
+        let mut guard = self.cleanup_task.lock().unwrap_or_else(|p| p.into_inner());
+        if self.finished.swap(true, Ordering::AcqRel) {
+            return None;
+        }
+        let (tx, rx) = if success.is_some() {
+            let (tx, rx) = tokio::sync::oneshot::channel();
+            (Some(tx), Some(rx))
+        } else {
+            (None, None)
+        };
+        let id = self.id;
+        let backend = Arc::clone(&self.backend);
+        let task = self.rt.spawn(async move {
+            let res = backend.finish_takeout(id, success.unwrap_or(false)).await;
+            if let Some(tx) = tx {
+                let _ = tx.send(res);
+            } else if let Err(err) = res {
+                tracing::warn!(takeout_id = id.0, error = %err, "fallback finish_takeout failed");
+            }
+        });
+        guard.retain(|h| !h.is_finished());
+        guard.push(task);
+        rx
     }
 }
 
 impl Drop for TakeoutLease {
     fn drop(&mut self) {
-        if self.explicitly_finished {
-            return;
-        }
-        let prev = self.active_users.fetch_sub(1, Ordering::AcqRel);
-        if prev <= 1 {
-            let mut guard = self
-                .cleanup_task
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
-            if !self.finished.swap(true, Ordering::AcqRel) {
-                let backend = Arc::clone(&self.backend);
-                let id = self.id;
-                let handle = self.rt.spawn(async move {
-                    if let Err(err) = backend.finish_takeout(id, false).await {
-                        tracing::warn!(takeout_id = id.0, error = %err, "fallback finish_takeout failed");
-                    }
-                });
-                guard.retain(|h| !h.is_finished());
-                guard.push(handle);
-            }
+        if !self.explicitly_finished {
+            self.release(None);
         }
     }
 }
