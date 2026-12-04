@@ -10,6 +10,7 @@ import os
 import platform
 import re
 import shutil
+import signal
 import stat
 import subprocess
 import sys
@@ -313,6 +314,13 @@ def run_self_test() -> None:
                 )
                 parsed = json.loads(proc.stdout)
                 assert parsed["name"] == "tdln"
+                proc = subprocess.run(
+                    ["node", str(out_dir / "tdl-next" / "bin" / "tdln.js"), "-c", "kill -HUP $$"],
+                    env={**os.environ, "TDLN_BINARY_PATH": "/bin/sh"},
+                    capture_output=True,
+                    timeout=10,
+                )
+                assert proc.returncode == 128 + signal.SIGHUP, proc
 
         oversized_tar = tmp_path / "oversized.tar.gz"
         _make_mock_archive(oversized_tar, "tdln", b"x" * 64)
