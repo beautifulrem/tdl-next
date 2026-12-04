@@ -7,9 +7,8 @@ use ring::signature::{ED25519, UnparsedPublicKey};
 use super::client::{download_bounded_bytes, parse_and_validate_asset_url};
 use super::{CHECKSUM_ASSET_NAME, MAX_SIG_BYTES};
 use crate::CancelToken;
-use crate::engine::EngineHandle;
 use crate::error::EngineError;
-use crate::events::{EngineEvent, NoticeLevel};
+use crate::events::{EngineEvent, EngineEventBus, NoticeLevel};
 
 const ED25519_SPKI_PREFIX: &[u8] = &[
     0x30, 0x2a, 0x30, 0x05, 0x06, 0x03, 0x2b, 0x65, 0x70, 0x03, 0x21, 0x00,
@@ -156,7 +155,7 @@ pub fn parse_checksums_txt(raw: &str) -> Result<HashMap<String, String>, EngineE
     reason = "call shape mirrors the service/protocol layer; a parameter struct would be forwarding boilerplate"
 )]
 pub(super) async fn verify_release_signature(
-    engine: &EngineHandle,
+    events: Option<&EngineEventBus>,
     client: &reqwest::Client,
     checksums_bytes: &[u8],
     signature_url: Option<&str>,
@@ -172,8 +171,10 @@ pub(super) async fn verify_release_signature(
     }
 
     let Some(key) = signing_key else {
-        if signature_url.is_some() {
-            engine.bus().emit(EngineEvent::LogNotice {
+        if signature_url.is_some()
+            && let Some(events) = events
+        {
+            events.emit(EngineEvent::LogNotice {
                 level: NoticeLevel::Warn,
                 task_id: None,
                 message: "release provides Ed25519 signature asset, but no signing_public_key is configured; verifying SHA-256 only".to_string(),

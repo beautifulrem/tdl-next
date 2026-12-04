@@ -32,11 +32,18 @@ _REPO_ROOT = Path(__file__).resolve().parents[3]
 def test_f24_t1_update_dry_run_targets_beautifulrem_latest(
     runner: TdlRunner, sandbox: Sandbox
 ) -> None:
-    """`tdl update --dry-run` queries `/repos/beautifulrem/tdl-next/releases/latest` without downloading."""
+    """Dry run uses the release API without downloading or creating temporary state."""
+    unusable_temp = sandbox.root / "not-a-directory"
+    unusable_temp.write_text("not a directory", encoding="utf-8")
     with MockUpdateServer(tag_name="v9.9.9") as srv:
         res = runner.run(
             ["update", "--dry-run"],
-            env={"TDLN_UPDATE_BASE_URL": srv.base_url},
+            env={
+                "TDLN_UPDATE_BASE_URL": srv.base_url,
+                "TMPDIR": str(unusable_temp),
+                "TMP": str(unusable_temp),
+                "TEMP": str(unusable_temp),
+            },
             check=True,
         )
 

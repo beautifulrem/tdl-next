@@ -21,11 +21,12 @@ use std::io::Seek;
 use std::path::PathBuf;
 
 use serde::{Deserialize, Serialize};
+use tdl_core::AppConfig;
 use tempfile::NamedTempFile;
 
 use crate::CancelToken;
-use crate::engine::EngineHandle;
 use crate::error::EngineError;
+use crate::events::EngineEventBus;
 use archive::{resolve_and_preflight_executable, swap_executable_atomically};
 use client::{
     build_release_list_url, build_release_url, build_update_http_client, download_bounded_bytes,
@@ -128,22 +129,22 @@ pub(super) fn select_newest_release(releases: Vec<GithubRelease>) -> Option<Gith
         .map(|(_, r)| r)
 }
 
-pub(crate) async fn check_update(
-    engine: &EngineHandle,
+/// Checks releases for an available update without opening an engine or storage.
+pub async fn check_update(
+    app: &AppConfig,
     opts: UpdateOptions,
     cancel: &CancelToken,
 ) -> Result<UpdateCheckResult, EngineError> {
     if cancel.is_cancelled() {
         return Err(EngineError::Canceled);
     }
-    let app = &engine.config().app;
     let has_custom_base = has_custom_update_base(app, opts.base_url.as_deref());
     let client = build_update_http_client(app, has_custom_base).await?;
-    check_update_with_client(engine, &client, &opts, cancel).await
+    check_update_with_client(app, &client, &opts, cancel).await
 }
 
 async fn check_update_with_client(
-    engine: &EngineHandle,
+    app: &AppConfig,
     client: &reqwest::Client,
     opts: &UpdateOptions,
     cancel: &CancelToken,
@@ -153,7 +154,6 @@ async fn check_update_with_client(
     }
 
     let (asset_name, _) = asset_name_for(std::env::consts::OS, std::env::consts::ARCH)?;
-    let app = &engine.config().app;
     let release_url = build_release_url(
         app,
         opts.base_url.as_deref(),
@@ -242,10 +242,20 @@ async fn check_update_with_client(
     })
 }
 
-pub(crate) async fn apply_update(
-    engine: &EngineHandle,
+/// Downloads, verifies, and atomically replaces the executable without opening an engine.
+pub async fn apply_update(
+    app: &AppConfig,
     opts: UpdateOptions,
     cancel: &CancelToken,
+) -> Result<UpdateApplyResult, EngineError> {
+    apply_update_with_events(app, opts, cancel, None).await
+}
+
+pub(crate) async fn apply_update_with_events(
+    app: &AppConfig,
+    opts: UpdateOptions,
+    cancel: &CancelToken,
+    events: Option<&EngineEventBus>,
 ) -> Result<UpdateApplyResult, EngineError> {
     if cancel.is_cancelled() {
         return Err(EngineError::Canceled);
@@ -258,10 +268,9 @@ pub(crate) async fn apply_update(
     .await
     .map_err(|e| EngineError::Io(format!("preflight executable task panicked: {e}")))??;
 
-    let app = &engine.config().app;
     let has_custom_base = has_custom_update_base(app, opts.base_url.as_deref());
     let client = build_update_http_client(app, has_custom_base).await?;
-    let check = check_update_with_client(engine, &client, &opts, cancel).await?;
+    let check = check_update_with_client(app, &client, &opts, cancel).await?;
 
     if !check.update_available && !opts.force {
         return Ok(UpdateApplyResult {
@@ -278,7 +287,7 @@ pub(crate) async fn apply_update(
         download_bounded_bytes(&client, &checksums_url, MAX_CHECKSUM_BYTES, cancel).await?;
 
     let signature_verified = verify_release_signature(
-        engine,
+        events,
         &client,
         &checksums_bytes,
         check.signature_url.as_deref(),

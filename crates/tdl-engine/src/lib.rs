@@ -62,8 +62,9 @@ pub use services::up::{UploadOptions, UploadSummary, UploadedItemResult};
 pub use services::update::{
     INSTALL_CHANNEL_ENV, InstallChannel, NO_UPDATE_CHECK_ENV, NOTICE_STATE_FILE, NodeManager,
     NodeScope, NoticeState, UpdateApplyResult, UpdateCheckResult, UpdateNotice, UpdateNotifier,
-    UpdateOptions, UpdatePublicKey, UpdateRoute, detect_install_channel, extract_binary_from_zip,
-    fetch_latest_stable, is_newer_stable, update_check_disabled_by_env,
+    UpdateOptions, UpdatePublicKey, UpdateRoute, apply_update, check_update,
+    detect_install_channel, extract_binary_from_zip, fetch_latest_stable, is_newer_stable,
+    update_check_disabled_by_env,
 };
 pub use takeout::{TakeoutLease, TakeoutManager};
 pub use tdl_storage::RecoverReport;

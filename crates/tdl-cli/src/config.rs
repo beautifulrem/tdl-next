@@ -210,54 +210,21 @@ fn parse_positive_api_id(raw: &str) -> Result<i32, CliError> {
 /// Maximum time spent flushing storage and closing backend connections when exiting on `SIGINT`/`SIGTERM`.
 pub const SIGNAL_SHUTDOWN_TIMEOUT: Duration = Duration::from_millis(500);
 
-#[derive(Debug)]
-struct EphemeralStateDir {
-    path: std::path::PathBuf,
-}
-
-impl EphemeralStateDir {
-    fn create() -> Result<Self, CliError> {
-        let dir = std::env::temp_dir().join(format!(
-            "tdln-ephemeral-{}-{}",
-            std::process::id(),
-            tdl_core::TransferId::new()
-        ));
-        std::fs::create_dir_all(&dir)?;
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt as _;
-            std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700))?;
-        }
-        Ok(Self { path: dir })
-    }
-}
-
-impl Drop for EphemeralStateDir {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.path);
-    }
-}
-
 /// Active bootstrapped engine and backend handles for clean shutdown.
 #[derive(Debug)]
 pub struct BootstrappedEngine {
     pub engine: EngineHandle,
     pub backend: Arc<GrammersBackend>,
     pub app: AppConfig,
-    _ephemeral_dir: Option<EphemeralStateDir>,
 }
 
 impl BootstrappedEngine {
     pub async fn shutdown(self) -> Result<(), CliError> {
         let Self {
-            engine,
-            backend,
-            app: _,
-            _ephemeral_dir,
+            engine, backend, ..
         } = self;
         let res = engine.shutdown().await;
         backend.shutdown().await;
-        drop(_ephemeral_dir);
         res?;
         Ok(())
     }
@@ -279,57 +246,6 @@ pub async fn bootstrap(
     sig_num: &AtomicI32,
 ) -> Result<BootstrappedEngine, CliError> {
     until_cancelled(open_engine(app, preset), cancel, sig_num).await
-}
-
-/// Opens a lightweight ephemeral [`BootstrappedEngine`] without touching `app.data_dir`,
-/// OS keychain, stored sessions, or `tdln.transfer.lock` (ideal for `update`).
-pub async fn bootstrap_ephemeral(
-    app: AppConfig,
-    cancel: &CancelToken,
-    sig_num: &AtomicI32,
-) -> Result<BootstrappedEngine, CliError> {
-    until_cancelled(
-        async {
-            let (ephemeral, secrets) = tokio::task::spawn_blocking(|| {
-                let ephemeral = EphemeralStateDir::create()?;
-                let secrets =
-                    SecretStore::open(&ephemeral.path, SecretBackendMode::EncryptedFileOnly)?;
-                Ok::<_, CliError>((ephemeral, secrets))
-            })
-            .await
-            .map_err(|e| {
-                CliError::Engine(EngineError::Io(format!(
-                    "ephemeral state init panicked: {e}"
-                )))
-            })??;
-            let mut opts = StorageOptions::in_data_dir(&ephemeral.path);
-            opts.read_pool_size = 1;
-            let storage = StorageHandle::open(opts).await?;
-            let mut cfg = EngineConfig::from_app_config(app.clone())?;
-            cfg.app.ntp_server = None;
-            let backend = Arc::new(
-                GrammersBackend::connect(Arc::new(TdlSession::default()), cfg.to_backend_config())
-                    .await?,
-            );
-            let engine = EngineHandle::open(
-                cfg,
-                storage,
-                secrets,
-                Arc::clone(&backend) as Arc<dyn MtprotoBackend>,
-                Arc::clone(&backend) as Arc<dyn MediaPool>,
-            )
-            .await?;
-            Ok(BootstrappedEngine {
-                engine,
-                backend,
-                app,
-                _ephemeral_dir: Some(ephemeral),
-            })
-        },
-        cancel,
-        sig_num,
-    )
-    .await
 }
 
 async fn until_cancelled<F>(
@@ -428,7 +344,6 @@ async fn open_engine(
         engine,
         backend,
         app: app_for_engine,
-        _ephemeral_dir: None,
     })
 }
 

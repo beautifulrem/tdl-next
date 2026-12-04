@@ -623,7 +623,7 @@ impl EngineHandle {
         opts: UpdateOptions,
         cancel: &CancelToken,
     ) -> Result<UpdateCheckResult, EngineError> {
-        crate::services::update::check_update(self, opts, cancel).await
+        crate::services::update::check_update(&self.config().app, opts, cancel).await
     }
 
     /// Downloads, SHA-256 + Ed25519 verifies, safely extracts, and atomically swaps an update binary.
@@ -632,6 +632,12 @@ impl EngineHandle {
         opts: UpdateOptions,
         cancel: &CancelToken,
     ) -> Result<UpdateApplyResult, EngineError> {
-        crate::services::update::apply_update(self, opts, cancel).await
+        crate::services::update::apply_update_with_events(
+            &self.config().app,
+            opts,
+            cancel,
+            Some(self.bus()),
+        )
+        .await
     }
 }
