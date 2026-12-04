@@ -520,32 +520,35 @@ pub(crate) fn move_file_into_place(
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 fn rename_best_effort_noreplace(part_p: &Path, final_p: &Path) -> std::io::Result<()> {
-    fn split(path: &Path) -> std::io::Result<(File, &std::ffi::OsStr)> {
-        let parent = path.parent().ok_or_else(|| {
-            std::io::Error::new(
-                std::io::ErrorKind::InvalidInput,
-                format!("path '{}' has no parent", path.display()),
-            )
-        })?;
-        let name = path.file_name().ok_or_else(|| {
-            std::io::Error::new(
-                std::io::ErrorKind::InvalidInput,
-                format!("path '{}' has no filename", path.display()),
-            )
-        })?;
-        Ok((File::open(parent)?, name))
-    }
-
-    let (part_dir, part_name) = split(part_p)?;
-    let (final_dir, final_name) = split(final_p)?;
-    rustix::fs::renameat_with(
-        &part_dir,
-        part_name,
-        &final_dir,
-        final_name,
+    // Use full paths rather than opened parent directories: renaming only needs
+    // write+execute permission, while opening a directory for read additionally
+    // requires read permission.
+    let result = rustix::fs::renameat_with(
+        rustix::fs::CWD,
+        part_p.as_os_str(),
+        rustix::fs::CWD,
+        final_p.as_os_str(),
         rustix::fs::RenameFlags::NOREPLACE,
-    )
-    .map_err(std::io::Error::from)
+    );
+
+    match result {
+        Ok(()) => Ok(()),
+        Err(err) => {
+            // Some Linux kernels/filesystems do not support renameat2 flags.
+            // Preserve the previous best-effort behavior there rather than
+            // refusing to finalize downloads on otherwise writable storage.
+            #[cfg(target_os = "linux")]
+            {
+                if err == rustix::io::Errno::NOSYS
+                    || err == rustix::io::Errno::OPNOTSUPP
+                    || err == rustix::io::Errno::INVAL
+                {
+                    return std::fs::rename(part_p, final_p);
+                }
+            }
+            Err(std::io::Error::from(err))
+        }
+    }
 }
 
 #[cfg(not(any(target_os = "linux", target_os = "macos")))]
@@ -743,6 +746,26 @@ mod tests {
         assert!(matches!(err, EngineError::InvalidInput(_)), "got {err:?}");
         assert_eq!(std::fs::read(&final_p).expect("read final"), b"old");
         assert_eq!(std::fs::read(&part).expect("part remains"), b"new");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn no_overwrite_move_works_in_drop_directory_without_read_permission() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let drop_dir = dir.path().join("drop");
+        std::fs::create_dir(&drop_dir).expect("create drop dir");
+        std::fs::set_permissions(&drop_dir, std::fs::Permissions::from_mode(0o300))
+            .expect("make write+execute-only drop dir");
+        let part = drop_dir.join("out.bin.part");
+        let final_p = drop_dir.join("out.bin");
+        std::fs::write(&part, b"new").expect("write part");
+
+        move_file_into_place(&part, &final_p, false).expect("move in drop directory");
+        assert_eq!(std::fs::read(&final_p).expect("read final"), b"new");
+        std::fs::set_permissions(&drop_dir, std::fs::Permissions::from_mode(0o700))
+            .expect("restore drop dir permissions");
     }
 
     #[test]
