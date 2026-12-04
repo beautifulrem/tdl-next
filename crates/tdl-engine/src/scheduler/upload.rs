@@ -101,74 +101,74 @@ impl TransferKernel {
         let initial_id = req.task_id.unwrap_or_default();
         let meta_key = upload_state_key(initial_id);
 
-        let (mut task, file_id, effective_part_size) = if let Some(existing_id) = req.task_id
-            && !req.restart
-            && let Some(mut existing) = self.storage.get_task(existing_id).await?
-        {
-            if existing.kind != TransferKind::Upload {
+        let existing = if req.restart {
+            None
+        } else {
+            self.storage.get_task(initial_id).await?
+        };
+        let saved = if let Some(task) = &existing {
+            if task.kind != TransferKind::Upload || task.namespace != req.namespace {
                 return Err(EngineError::InvalidInput(format!(
-                    "task {existing_id} is not an upload task"
+                    "task {initial_id} is not an upload task in namespace '{}'",
+                    req.namespace
                 )));
             }
-            if existing.state.is_terminal() {
-                return Err(EngineError::InvalidState(existing_id, existing.state));
+            if task.state.is_terminal() {
+                return Err(EngineError::InvalidState(initial_id, task.state));
             }
-            let saved_state = self
-                .storage
+            self.storage
                 .get_app_metadata(&meta_key)
                 .await?
-                .and_then(|raw| serde_json::from_str::<UploadResumeState>(&raw).ok());
-
-            let (fid, psize) = match saved_state {
-                Some(st)
-                    if existing.bitmap.total_size() == total_size
-                        && st.mtime_secs.is_none_or(|m| Some(m) == src_mtime_secs) =>
-                {
-                    (st.file_id, st.part_size)
-                }
-                _ => {
-                    let fid = random_positive_i64()?;
-                    let st = UploadResumeState {
-                        file_id: fid,
-                        part_size,
-                        mtime_secs: src_mtime_secs,
-                    };
-                    let json =
-                        serde_json::to_string(&st).map_err(|e| EngineError::Io(e.to_string()))?;
-                    self.storage
-                        .save_app_metadata(&meta_key, &json, now_ms)
-                        .await?;
-                    existing.bitmap = ChunkBitmap::new(total_size);
-                    self.storage.upsert_task(&existing).await?;
-                    self.storage
-                        .reset_bitmap(existing_id, total_size, now_ms)
-                        .await?;
-                    (fid, part_size)
-                }
-            };
-            (existing, fid, psize)
+                .and_then(|raw| serde_json::from_str::<UploadResumeState>(&raw).ok())
+                .filter(|state| {
+                    task.destination.as_deref() == Some(req.source_path.as_path())
+                        && task.bitmap.total_size() == total_size
+                        && state.mtime_secs.is_none_or(|m| Some(m) == src_mtime_secs)
+                        && state.file_id > 0
+                        && validate_upload_part(state.part_size, false).is_ok()
+                })
         } else {
-            let fid = random_positive_i64()?;
-            let mut t = TransferTask::new(
+            None
+        };
+
+        let had_task = existing.is_some();
+        let mut task = existing.unwrap_or_else(|| {
+            let mut task = TransferTask::new(
                 req.namespace.clone(),
                 TransferKind::Upload,
                 total_size,
                 now_ms,
             );
-            t.id = initial_id;
-            t.destination = Some(req.source_path.clone());
-            self.storage.upsert_task(&t).await?;
-            let st = UploadResumeState {
-                file_id: fid,
+            task.id = initial_id;
+            task
+        });
+        let state = if let Some(state) = saved {
+            state
+        } else {
+            let state = UploadResumeState {
+                file_id: random_positive_i64()?,
                 part_size,
                 mtime_secs: src_mtime_secs,
             };
-            let json = serde_json::to_string(&st).map_err(|e| EngineError::Io(e.to_string()))?;
+            let json = serde_json::to_string(&state).map_err(|e| EngineError::Io(e.to_string()))?;
+            // A crash must not pair either file ID with the other file's recorded parts.
+            if had_task || req.restart {
+                self.storage.delete_app_metadata(&meta_key).await?;
+            }
+            task.bitmap = ChunkBitmap::new(total_size);
+            task.destination = Some(req.source_path.clone());
+            task.updated_at_ms = now_ms;
+            self.storage.upsert_task(&task).await?;
             self.storage
                 .save_app_metadata(&meta_key, &json, now_ms)
                 .await?;
-            (t, fid, part_size)
+            state
         };
+        let UploadResumeState {
+            file_id,
+            part_size: effective_part_size,
+            ..
+        } = state;
 
         let task_id = task.id;
         self.pool.bus().emit(EngineEvent::TaskAdded {

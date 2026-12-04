@@ -157,6 +157,84 @@ async fn crash_resume_part_header_crc32_mismatch_and_mtime() {
 }
 
 #[tokio::test]
+async fn resuming_upload_with_a_different_path_sends_every_part() {
+    use tdl_core::{TransferKind, TransferTask};
+
+    let cluster = MockTelegramCluster::start().await;
+    let (tmp, engine, backend) = setup_engine(&cluster, AppConfig::default()).await;
+    let replacement = tmp.path().join("replacement.bin");
+    let payload = vec![0x94; 1_048_576];
+    std::fs::write(&replacement, &payload).expect("write source");
+    let mut task = TransferTask::new(
+        Namespace::default(),
+        TransferKind::Upload,
+        payload.len() as u64,
+        100,
+    );
+    task.destination = Some(tmp.path().join("original.bin"));
+    task.bitmap
+        .mark_range_done(0, 524_288)
+        .expect("record first part");
+    engine
+        .storage()
+        .upsert_task(&task)
+        .await
+        .expect("upsert task");
+    let mtime_secs = std::fs::metadata(&replacement)
+        .expect("metadata")
+        .modified()
+        .expect("mtime")
+        .duration_since(UNIX_EPOCH)
+        .expect("after epoch")
+        .as_secs();
+    let resume_state =
+        serde_json::json!({ "file_id": 42, "part_size": 524_288, "mtime_secs": mtime_secs });
+    engine
+        .storage()
+        .save_app_metadata(
+            &format!("upload_state:{}", task.id),
+            &resume_state.to_string(),
+            101,
+        )
+        .await
+        .expect("save resume state");
+    let uploaded = engine
+        .run_upload(
+            KernelUploadRequest {
+                task_id: Some(task.id),
+                namespace: Namespace::default(),
+                source_path: replacement.clone(),
+                upload_name: "replacement.bin".into(),
+                mime_type: "application/octet-stream".into(),
+                is_photo: false,
+                caption: String::new(),
+                restart: false,
+                pause_on_cancel: true,
+            },
+            engine.cancel_token(),
+        )
+        .await
+        .expect("upload replacement");
+    let (data, _) = cluster
+        .get_uploaded_file(uploaded.descriptor.file_id)
+        .await
+        .expect("uploaded source");
+    assert_eq!(data.len(), payload.len());
+    assert_eq!(data, payload);
+    assert_eq!(
+        engine
+            .get_task(task.id)
+            .await
+            .expect("load task")
+            .expect("task")
+            .destination,
+        Some(replacement)
+    );
+    engine.shutdown().await.expect("shutdown");
+    backend.shutdown().await;
+}
+
+#[tokio::test]
 async fn disk_error_not_swallowed_and_upload_small_and_big() {
     let cluster = MockTelegramCluster::start().await;
     let (tmp, engine, backend) = setup_engine(&cluster, AppConfig::default()).await;
