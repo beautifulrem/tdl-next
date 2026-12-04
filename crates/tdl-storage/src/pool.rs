@@ -262,4 +262,80 @@ mod tests {
             }
         }
     }
+
+    #[tokio::test]
+    async fn abandoning_shutdown_does_not_leave_the_writer_open() {
+        use std::time::Duration;
+
+        use crate::fs_sec::sidecar_path;
+        use crate::handle::StorageHandle;
+        use crate::models::{NamespaceRecord, StorageOptions};
+        use tdl_core::Namespace;
+
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let st = StorageHandle::open(StorageOptions::in_data_dir(tmp.path()))
+            .await
+            .expect("open storage");
+        st.upsert_namespace_profile(NamespaceRecord::new(
+            Namespace::default(),
+            "builtin",
+            None,
+            2,
+            1000,
+        ))
+        .await
+        .expect("write before shutdown");
+        let db_path = st.db_path().to_path_buf();
+        let (entered_tx, entered_rx) = tokio::sync::oneshot::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::sync_channel(1);
+        let reader = st.clone();
+        let query = tokio::spawn(async move {
+            reader
+                .inner
+                .read_pool
+                .query(move |_| {
+                    entered_tx.send(()).expect("reader entered");
+                    let _ = release_rx.recv();
+                    Ok(())
+                })
+                .await
+        });
+        let deadline = Duration::from_secs(10);
+        tokio::time::timeout(deadline, entered_rx)
+            .await
+            .expect("reader started")
+            .expect("reader entered");
+
+        let caller = tokio::spawn(st.clone().shutdown());
+        tokio::time::timeout(deadline, async {
+            while st.inner.writer_join.try_lock().is_ok() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("shutdown started draining readers");
+        caller.abort();
+        assert!(caller.await.is_err_and(|e| e.is_cancelled()));
+
+        let retry = st.clone().shutdown();
+        tokio::pin!(retry);
+        assert!(
+            tokio::time::timeout(Duration::from_millis(50), &mut retry)
+                .await
+                .is_err(),
+            "shutdown must still be waiting for the reader"
+        );
+        release_tx.send(()).expect("release reader");
+        query.await.expect("reader join").expect("query ok");
+        tokio::time::timeout(deadline, &mut retry)
+            .await
+            .expect("shutdown completed")
+            .expect("shutdown ok");
+        assert!(!sidecar_path(&db_path, "-wal").exists());
+        assert!(!sidecar_path(&db_path, "-shm").exists());
+        assert!(matches!(
+            st.list_namespaces().await,
+            Err(StorageError::ActorClosed)
+        ));
+    }
 }

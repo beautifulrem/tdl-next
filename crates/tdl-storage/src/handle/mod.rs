@@ -421,7 +421,15 @@ impl StorageHandle {
 
     /// Gracefully drains pooled WAL readers, flushes pending writes, checkpoints WAL (`TRUNCATE`),
     /// closes the writer SQLite handle, and awaits writer thread termination.
+    /// Once started, shutdown continues even if its caller stops waiting.
     pub async fn shutdown(self) -> Result<(), StorageError> {
+        // The reader drain and writer join must outlive a canceled caller.
+        tokio::spawn(self.shutdown_inner())
+            .await
+            .map_err(|e| StorageError::Io(format!("storage shutdown task failed: {e}")))?
+    }
+
+    async fn shutdown_inner(self) -> Result<(), StorageError> {
         let mut writer_guard = self.inner.writer_join.lock().await;
         let Some(join) = writer_guard.take() else {
             return Ok(());
