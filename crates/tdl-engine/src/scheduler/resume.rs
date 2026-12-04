@@ -17,11 +17,7 @@ pub fn plan_gap_chunks(
     if gap_start > 0 {
         tmp.mark_range_done(0, gap_start)?;
     }
-    let specs = tmp.missing_aligned_chunks(part_size, align)?;
-    for s in &specs {
-        validate_download_chunk(s.offset, s.limit, s.precise)?;
-    }
-    Ok(specs)
+    Ok(tmp.missing_aligned_chunks(part_size, align)?)
 }
 
 pub(super) fn clamp_unknown_size_limit(
