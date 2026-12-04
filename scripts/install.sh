@@ -291,7 +291,7 @@ if ! download_file "$CHECKSUM_URL" "$CHECKSUM_PATH" || [ ! -s "$CHECKSUM_PATH" ]
     exit 1
 fi
 
-EXPECTED_SHA256=$(awk -v target="$ARCHIVE_NAME" '
+if ! EXPECTED_SHA256=$(awk -v target="$ARCHIVE_NAME" '
     { sub(/\r$/, "", $0) }
     /^[[:space:]]*#/ || /^[[:space:]]*$/ { next }
     {
@@ -300,12 +300,18 @@ EXPECTED_SHA256=$(awk -v target="$ARCHIVE_NAME" '
         sub(/\r$/, "", fname)
         sub(/^\*/, "", fname)
         sub(/^\.\//, "", fname)
+        if (fname in seen) {
+            exit 2
+        }
+        seen[fname] = 1
         if (fname == target && digest ~ /^[0-9a-f]{64}$/) {
             print digest
-            exit
         }
     }
-' "$CHECKSUM_PATH")
+' "$CHECKSUM_PATH"); then
+    echo_red "Checksum manifest ${CHECKSUM_FILE} is malformed or contains duplicate entries."
+    exit 1
+fi
 
 if [ -z "$EXPECTED_SHA256" ]; then
     echo_red "Checksum entry for '${ARCHIVE_NAME}' missing or invalid in ${CHECKSUM_FILE}."

@@ -134,6 +134,7 @@ try {
     }
 
     $ExpectedSha256 = $null
+    $SeenChecksumNames = @{}
     foreach ($Line in (Get-Content -LiteralPath $ChecksumPath)) {
         $Trimmed = $Line.Trim()
         if (-not $Trimmed -or $Trimmed.StartsWith("#")) {
@@ -145,9 +146,13 @@ try {
             if ($CandidateName.StartsWith("./")) {
                 $CandidateName = $CandidateName.Substring(2)
             }
+            if ($SeenChecksumNames.ContainsKey($CandidateName)) {
+                Write-Host "Checksum manifest $ChecksumFile contains duplicate entries." -ForegroundColor Red
+                exit 1
+            }
+            $SeenChecksumNames[$CandidateName] = $true
             if ($CandidateName -eq $ArchiveName) {
                 $ExpectedSha256 = $CandidateDigest
-                break
             }
         }
     }
