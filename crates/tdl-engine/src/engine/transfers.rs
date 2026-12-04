@@ -1,3 +1,4 @@
+use std::collections::hash_map::Entry;
 use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -50,38 +51,32 @@ impl Drop for ActiveDestGuard {
 struct ActiveTaskGuard<'a> {
     inner: &'a EngineInner,
     task_id: TransferId,
-    ctrl: Arc<TaskControl>,
 }
 
 impl<'a> ActiveTaskGuard<'a> {
-    fn register(inner: &'a EngineInner, task_id: TransferId, ctrl: Arc<TaskControl>) -> Self {
-        inner
-            .active_tasks
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .insert(task_id, Arc::clone(&ctrl));
-        Self {
-            inner,
-            task_id,
-            ctrl,
-        }
+    fn register(
+        inner: &'a EngineInner,
+        task_id: TransferId,
+        ctrl: Arc<TaskControl>,
+    ) -> Result<Self, EngineError> {
+        let mut tasks = inner.active_tasks.lock().unwrap_or_else(|e| e.into_inner());
+        let Entry::Vacant(entry) = tasks.entry(task_id) else {
+            return Err(EngineError::InvalidInput(format!(
+                "task {task_id} already has an active transfer in progress"
+            )));
+        };
+        entry.insert(ctrl);
+        Ok(Self { inner, task_id })
     }
 }
 
 impl Drop for ActiveTaskGuard<'_> {
     fn drop(&mut self) {
-        let mut tasks = self
-            .inner
+        self.inner
             .active_tasks
             .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        // A later run of the same task may have replaced this registration.
-        if tasks
-            .get(&self.task_id)
-            .is_some_and(|ctrl| Arc::ptr_eq(ctrl, &self.ctrl))
-        {
-            tasks.remove(&self.task_id);
-        }
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&self.task_id);
     }
 }
 
@@ -157,7 +152,7 @@ impl EngineHandle {
             cancel: task_cancel.clone(),
             force_cancel_terminal: AtomicBool::new(false),
         });
-        let registration = ActiveTaskGuard::register(&self.inner, task_id, Arc::clone(&ctrl));
+        let _registration = ActiveTaskGuard::register(&self.inner, task_id, Arc::clone(&ctrl))?;
 
         let mut op = std::pin::pin!(op(task_cancel.clone()));
         let res = tokio::select! {
@@ -168,8 +163,6 @@ impl EngineHandle {
                 op.await
             }
         };
-        drop(registration);
-
         if matches!(res, Err(EngineError::Canceled)) {
             self.finalize_forced_cancel(task_id, &ctrl).await;
         }

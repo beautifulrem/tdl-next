@@ -438,6 +438,82 @@ async fn dropping_a_running_download_lets_cancel_task_reach_its_row() {
     backend.shutdown().await;
 }
 
+#[tokio::test]
+async fn duplicate_transfer_id_does_not_replace_active_download() {
+    let cluster = MockTelegramCluster::start().await;
+    let size = 1024 * 1024;
+    let loc = cluster
+        .seed_file(5202, MockTelegramCluster::deterministic_bytes(size, 0x4e))
+        .await;
+    let (tmp, engine, backend) = setup_engine(&cluster, AppConfig::default()).await;
+    let id = TransferId::new();
+    let request = |name| {
+        download_request_for_file(
+            Some(id),
+            tmp.path().to_path_buf(),
+            name,
+            size as u64,
+            loc.clone(),
+            true,
+            true,
+        )
+    };
+    let mut events = engine.subscribe();
+    let mut original =
+        Box::pin(engine.run_download(request("original.bin"), engine.cancel_token()));
+    let started = async {
+        loop {
+            if matches!(events.recv().await.expect("engine event"), EngineEvent::TaskStateChanged { task_id, to: TransferState::Running, .. } if task_id == id)
+            {
+                break;
+            }
+        }
+    };
+    tokio::select! {
+        result = &mut original => panic!("original transfer completed before the duplicate: {result:?}"),
+        result = tokio::time::timeout(Duration::from_secs(10), started) => result.expect("original entered Running"),
+    }
+
+    let duplicate = tokio::time::timeout(
+        Duration::from_secs(10),
+        engine.run_download(request("duplicate.bin"), engine.cancel_token()),
+    )
+    .await
+    .expect("duplicate transfer did not hang");
+    assert!(
+        matches!(duplicate, Err(EngineError::InvalidInput(ref message)) if message.contains("already has an active transfer")),
+        "{duplicate:?}"
+    );
+    assert!(!tmp.path().join("duplicate.bin.part").exists());
+    assert!(!tmp.path().join("duplicate.bin").exists());
+
+    engine
+        .pause_task(id)
+        .await
+        .expect("pause original transfer");
+    assert!(
+        tokio::time::timeout(Duration::from_secs(10), original)
+            .await
+            .expect("original observed cancellation")
+            .expect_err("original transfer paused")
+            .is_canceled()
+    );
+    let task = engine
+        .get_task(id)
+        .await
+        .expect("load task")
+        .expect("original task");
+    assert_eq!(task.state, TransferState::Paused);
+    assert_eq!(
+        task.destination
+            .as_deref()
+            .and_then(|path| path.file_name()),
+        Some(std::ffi::OsStr::new("original.bin"))
+    );
+    engine.shutdown().await.expect("shutdown");
+    backend.shutdown().await;
+}
+
 type StateChange = (Option<TransferState>, TransferState, Option<String>);
 
 /// Drains the state changes announced for `id` since the last call.
