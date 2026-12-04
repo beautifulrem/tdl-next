@@ -41,6 +41,9 @@ uuid.workspace = true
 zeroize.workspace = true
 zip.workspace = true
 
+[target.'cfg(any(target_os = "linux", target_os = "macos"))'.dependencies]
+rustix.workspace = true
+
 [dev-dependencies]
 async-trait.workspace = true
 proptest.workspace = true

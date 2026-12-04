@@ -485,7 +485,7 @@ fn finalize_file(
         }
     }
 
-    std::fs::rename(part_p, final_p).map_err(|e| EngineError::from_io_with_path(&final_str, e))?;
+    move_file_into_place(part_p, final_p, overwrite)?;
 
     if let Some(parent) = final_p.parent()
         && let Ok(dir) = File::open(parent)
@@ -494,6 +494,64 @@ fn finalize_file(
     }
 
     Ok(final_p.to_path_buf())
+}
+
+pub(crate) fn move_file_into_place(
+    from: &Path,
+    to: &Path,
+    overwrite: bool,
+) -> Result<(), EngineError> {
+    if overwrite {
+        return std::fs::rename(from, to)
+            .map_err(|e| EngineError::from_io_with_path(to.display().to_string(), e));
+    }
+
+    rename_best_effort_noreplace(from, to).map_err(|e| {
+        if e.kind() == std::io::ErrorKind::AlreadyExists {
+            EngineError::InvalidInput(format!(
+                "destination '{}' already exists and overwrite is disabled",
+                to.display()
+            ))
+        } else {
+            EngineError::from_io_with_path(to.display().to_string(), e)
+        }
+    })
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn rename_best_effort_noreplace(part_p: &Path, final_p: &Path) -> std::io::Result<()> {
+    fn split(path: &Path) -> std::io::Result<(File, &std::ffi::OsStr)> {
+        let parent = path.parent().ok_or_else(|| {
+            std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                format!("path '{}' has no parent", path.display()),
+            )
+        })?;
+        let name = path.file_name().ok_or_else(|| {
+            std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                format!("path '{}' has no filename", path.display()),
+            )
+        })?;
+        Ok((File::open(parent)?, name))
+    }
+
+    let (part_dir, part_name) = split(part_p)?;
+    let (final_dir, final_name) = split(final_p)?;
+    rustix::fs::renameat_with(
+        &part_dir,
+        part_name,
+        &final_dir,
+        final_name,
+        rustix::fs::RenameFlags::NOREPLACE,
+    )
+    .map_err(std::io::Error::from)
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+fn rename_best_effort_noreplace(part_p: &Path, final_p: &Path) -> std::io::Result<()> {
+    // std does not expose an atomic no-replace rename on these targets.
+    std::fs::rename(part_p, final_p)
 }
 
 #[cfg(unix)]
@@ -669,6 +727,35 @@ mod tests {
             matches!(err, EngineError::Integrity(ref msg) if msg.contains("changed during upload")),
             "got {err:?}"
         );
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn no_overwrite_move_does_not_clobber_existing_destination() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let part = dir.path().join("out.bin.part");
+        let final_p = dir.path().join("out.bin");
+        std::fs::write(&part, b"new").expect("write part");
+        std::fs::write(&final_p, b"old").expect("write final");
+
+        let err = move_file_into_place(&part, &final_p, false)
+            .expect_err("existing destination must not be replaced");
+        assert!(matches!(err, EngineError::InvalidInput(_)), "got {err:?}");
+        assert_eq!(std::fs::read(&final_p).expect("read final"), b"old");
+        assert_eq!(std::fs::read(&part).expect("part remains"), b"new");
+    }
+
+    #[test]
+    fn overwrite_move_replaces_destination() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let part = dir.path().join("out.bin.part");
+        let final_p = dir.path().join("out.bin");
+        std::fs::write(&part, b"new").expect("write part");
+        std::fs::write(&final_p, b"old").expect("write final");
+
+        move_file_into_place(&part, &final_p, true).expect("overwrite move");
+        assert_eq!(std::fs::read(&final_p).expect("read final"), b"new");
+        assert!(!part.exists());
     }
 
     #[tokio::test]

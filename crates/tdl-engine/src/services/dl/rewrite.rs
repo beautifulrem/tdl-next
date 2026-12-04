@@ -3,6 +3,7 @@ use std::path::{Path, PathBuf};
 use tdl_core::{Namespace, SafePath, TransferId};
 use tdl_protocol::PeerRefData;
 
+use crate::disk::move_file_into_place;
 use crate::error::EngineError;
 use crate::services::{deterministic_transfer_id, mime, peer_kind_tag};
 
@@ -159,8 +160,7 @@ pub(super) fn maybe_rewrite_ext(
         }
     }
 
-    std::fs::rename(downloaded_path, target_p)
-        .map_err(|e| EngineError::from_io_with_path(target_p.display().to_string(), e))?;
+    move_file_into_place(downloaded_path, target_p, overwrite)?;
 
     Ok(target_p.to_path_buf())
 }

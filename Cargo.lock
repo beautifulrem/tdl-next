@@ -3893,6 +3893,7 @@ dependencies = [
  "proptest",
  "reqwest",
  "ring",
+ "rustix",
  "rustls",
  "rustls-native-certs",
  "rustls-pki-types",
