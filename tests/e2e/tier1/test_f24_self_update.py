@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import os
+import shutil
 import subprocess
 import time
 from pathlib import Path
@@ -145,6 +147,36 @@ def test_f24_t1_install_scripts_syntax_and_f24_contract() -> None:
     assert "beautifulrem" in ps1_text and "tdln" in ps1_text
     assert "tdln_checksums.txt" in ps1_text
     assert "sha256" in ps1_text.lower()
+
+
+def test_f24_t1_install_ps1_powershell_syntax() -> None:
+    """`scripts/install.ps1` parses without executing when PowerShell is available."""
+    install_ps1 = _REPO_ROOT / "scripts" / "install.ps1"
+    pwsh = shutil.which("pwsh") or shutil.which("powershell")
+    if pwsh is None:
+        pytest.skip("PowerShell is not installed")
+
+    env = os.environ.copy()
+    env["TDLN_INSTALL_PS1_UNDER_TEST"] = str(install_ps1)
+    ps_syntax = subprocess.run(
+        [
+            pwsh,
+            "-NoProfile",
+            "-Command",
+            "$errs=$null; "
+            "[void][System.Management.Automation.Language.Parser]::ParseFile("
+            "$env:TDLN_INSTALL_PS1_UNDER_TEST, [ref]$null, [ref]$errs"
+            "); "
+            "if ($errs.Count) { $errs | ForEach-Object { $_.Message }; exit 1 }",
+        ],
+        capture_output=True,
+        text=True,
+        check=False,
+        env=env,
+    )
+    assert ps_syntax.returncode == 0, (
+        f"PowerShell parser failed: {ps_syntax.stdout}\n{ps_syntax.stderr}"
+    )
 
 
 def test_f24_t1_notice_after_a_command_offers_the_release_and_installs_it(
