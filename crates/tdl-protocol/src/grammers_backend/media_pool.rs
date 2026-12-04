@@ -25,8 +25,7 @@ impl MediaPool for GrammersBackend {
                 .await
                 .map_err(|e| tag_flood_dc(e, home_dc))?;
         }
-        let (_lane, lease) = self.lane_pool.acquire_lane(dc_id).await?;
-        Ok(lease)
+        self.lane_pool.acquire_lane(dc_id).await
     }
 
     async fn get_file_chunk(

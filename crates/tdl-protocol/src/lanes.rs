@@ -52,12 +52,12 @@ impl MediaLaneConfig {
     }
 }
 
-pub(crate) struct MediaLane {
-    pub(crate) lane_index: usize,
-    pub(crate) is_media_only: bool,
-    pub(crate) session_id_tag: u64,
-    pub(crate) handle: SenderPoolHandle,
-    pub(crate) in_flight: Arc<AtomicUsize>,
+struct MediaLane {
+    lane_index: usize,
+    is_media_only: bool,
+    session_id_tag: u64,
+    handle: SenderPoolHandle,
+    in_flight: Arc<AtomicUsize>,
     runner_task: JoinHandle<()>,
     updates_task: JoinHandle<()>,
 }
@@ -295,10 +295,7 @@ impl MediaLanePool {
         self.export_and_import_auth(dc_id, &first_lane.handle).await
     }
 
-    pub(crate) async fn acquire_lane(
-        &self,
-        dc_id: i32,
-    ) -> Result<(Arc<MediaLane>, LaneLease), ProtocolError> {
+    pub(crate) async fn acquire_lane(&self, dc_id: i32) -> Result<LaneLease, ProtocolError> {
         let max_lanes = self.config.max_lanes_per_dc.max(1);
         let (mut pinned_addr, mut is_media_only) = self.resolve_lane_addr(dc_id).await?;
 
@@ -449,7 +446,7 @@ impl MediaLanePool {
             self.ensure_dc_authorized(dc_id, &chosen).await?;
         }
 
-        Ok((chosen, lease))
+        Ok(lease)
     }
 
     pub(crate) async fn invoke_on_lease<R: tl::RemoteCall>(
@@ -462,6 +459,7 @@ impl MediaLanePool {
             guard
                 .get(&lease.dc_id)
                 .and_then(|v| v.get(lease.lane_index))
+                .filter(|lane| Arc::ptr_eq(&lane.in_flight, &lease.in_flight))
                 .cloned()
         }
         .ok_or_else(|| {
@@ -601,23 +599,23 @@ mod tests {
     async fn acquire_lane_expands_while_busy_then_reuses_the_least_loaded_lane() {
         let pool = test_pool(1, 2, 2);
 
-        let (_, first) = pool.acquire_lane(1).await.expect("first");
-        let (_, second) = pool.acquire_lane(1).await.expect("second");
+        let first = pool.acquire_lane(1).await.expect("first");
+        let second = pool.acquire_lane(1).await.expect("second");
         assert_eq!((first.lane_index, second.lane_index), (0, 1));
 
         // At the cap every lane is busy: the first least-loaded lane is shared.
-        let (_, third) = pool.acquire_lane(1).await.expect("third");
+        let third = pool.acquire_lane(1).await.expect("third");
         assert_eq!(third.lane_index, 0);
         assert_eq!(third.in_flight(), 2);
 
         // An idle lane is reused before anything else.
         drop(second);
-        let (_, fourth) = pool.acquire_lane(1).await.expect("fourth");
+        let fourth = pool.acquire_lane(1).await.expect("fourth");
         assert_eq!(fourth.lane_index, 1);
         assert_eq!(fourth.in_flight(), 1);
 
         drop((first, third, fourth));
-        let (_, idle) = pool.acquire_lane(1).await.expect("idle");
+        let idle = pool.acquire_lane(1).await.expect("idle");
         assert_eq!(idle.lane_index, 0);
         let metrics = pool.metrics().await;
         assert_eq!(metrics.total_lanes, 2);
@@ -634,7 +632,7 @@ mod tests {
             pool.auth_exported.write().await.insert(2);
 
             // Seed idle lane 0 (`in_flight == 0`) just like after the initial probe chunk.
-            let (_, warmup_lease) = pool.acquire_lane(2).await.expect("warmup acquire");
+            let warmup_lease = pool.acquire_lane(2).await.expect("warmup acquire");
             assert_eq!(warmup_lease.lane_index, 0);
             drop(warmup_lease);
 
@@ -657,7 +655,7 @@ mod tests {
                 p2.acquire_lane(2).await
             });
 
-            let ((lane_a, lease_a), (lane_b, lease_b)) = tokio::join!(
+            let (lease_a, lease_b) = tokio::join!(
                 async { t1.await.expect("task 1").expect("acquire 1") },
                 async { t2.await.expect("task 2").expect("acquire 2") },
             );
@@ -666,7 +664,7 @@ mod tests {
                 lease_a.lane_index, lease_b.lane_index,
                 "concurrent callers must not race onto the same idle lane"
             );
-            assert_ne!(lane_a.session_id_tag, lane_b.session_id_tag);
+            assert_ne!(lease_a.session_id_tag, lease_b.session_id_tag);
             assert_eq!(lease_a.in_flight(), 1);
             assert_eq!(lease_b.in_flight(), 1);
 
