@@ -16,6 +16,7 @@ $Owner = "beautifulrem"
 $Repo = "tdl-next"
 $BinName = "tdln"
 $ChecksumFile = "tdln_checksums.txt"
+$MaxBinaryBytes = 128 * 1024 * 1024
 $DefaultProxy = "https://mirror.ghproxy.com/"
 $DownloadBaseUrl = if ($env:TDLN_DOWNLOAD_BASE_URL) { $env:TDLN_DOWNLOAD_BASE_URL.TrimEnd('/') } else { "https://github.com" }
 $ApiBaseUrl = if ($env:TDLN_API_BASE_URL) { $env:TDLN_API_BASE_URL.TrimEnd('/') } else { "https://api.github.com" }
@@ -179,9 +180,31 @@ try {
     Write-Host "SHA-256 verified ($ActualSha256)" -ForegroundColor Green
 
     New-Item -ItemType Directory -Path $ExtractDir -Force | Out-Null
-    Expand-Archive -Path $ArchivePath -DestinationPath $ExtractDir -Force
+    if ($PSVersionTable.PSVersion.Major -lt 6) {
+        Add-Type -AssemblyName System.IO.Compression.FileSystem
+    }
 
     $ExtractedBin = Join-Path $ExtractDir "$BinName.exe"
+    $ZipArchive = $null
+    try {
+        $ZipArchive = [System.IO.Compression.ZipFile]::OpenRead($ArchivePath)
+        $BinaryEntries = @($ZipArchive.Entries | Where-Object { $_.FullName -eq "$BinName.exe" })
+        if ($BinaryEntries.Count -ne 1) {
+            Write-Host "Archive $ArchiveName must contain exactly one regular file '$BinName.exe' at its root." -ForegroundColor Red
+            exit 1
+        }
+        $BinaryEntry = $BinaryEntries[0]
+        if ($BinaryEntry.Length -gt $MaxBinaryBytes) {
+            Write-Host "Archive entry '$BinName.exe' exceeds the $MaxBinaryBytes byte limit." -ForegroundColor Red
+            exit 1
+        }
+        [System.IO.Compression.ZipFileExtensions]::ExtractToFile($BinaryEntry, $ExtractedBin, $false)
+    } finally {
+        if ($ZipArchive) {
+            $ZipArchive.Dispose()
+        }
+    }
+
     if (-not (Test-Path -LiteralPath $ExtractedBin -PathType Leaf)) {
         Write-Host "Expected binary '$BinName.exe' not found at archive root." -ForegroundColor Red
         exit 1
