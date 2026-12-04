@@ -20,26 +20,10 @@ pub fn plan_gap_chunks(
     Ok(tmp.missing_aligned_chunks(part_size, align)?)
 }
 
-pub(super) fn clamp_unknown_size_limit(
-    offset: u64,
-    part_size: i32,
-    precise: bool,
-) -> Result<i32, EngineError> {
-    let align = if precise { 1024u64 } else { 4096u64 };
-    let max_in_mib = ONE_MIB - (offset % ONE_MIB);
-    let cap = (part_size as u64).min(MAX_DOWNLOAD_CHUNK_SIZE as u64);
-    let cand = if precise {
-        ((cap.min(max_in_mib) / align) * align).max(align)
-    } else {
-        let mut p = ONE_MIB;
-        while p > cap || p > max_in_mib {
-            p /= 2;
-        }
-        p.max(align)
-    };
-    let lim = cand as i32;
-    validate_download_chunk(offset, lim, precise)?;
-    Ok(lim)
+pub(super) fn clamp_unknown_size_limit(offset: u64, part_size: i32) -> Result<i32, EngineError> {
+    let cap = (part_size.clamp(0, MAX_DOWNLOAD_CHUNK_SIZE) as u64).min(ONE_MIB - offset % ONE_MIB);
+    let limit = cap.checked_ilog2().map_or(0, |shift| 1i32 << shift);
+    Ok(validate_download_chunk(offset, limit, false)?.limit)
 }
 
 pub(crate) fn select_matching_media(
@@ -83,4 +67,27 @@ pub(super) fn random_positive_i64() -> Result<i64, EngineError> {
 
 pub(crate) fn now_unix_ms() -> i64 {
     jiff::Timestamp::now().as_millisecond()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn unknown_size_limit_stays_within_mib_and_rejects_invalid_size() {
+        assert_eq!(
+            clamp_unknown_size_limit(ONE_MIB - 12_288, 524_288).expect("12k tail"),
+            8192
+        );
+        assert_eq!(
+            clamp_unknown_size_limit(ONE_MIB - 4096, 524_288).expect("4k tail"),
+            4096
+        );
+        assert_eq!(
+            clamp_unknown_size_limit(ONE_MIB, 524_288).expect("block start"),
+            524_288
+        );
+        assert!(clamp_unknown_size_limit(0, 0).is_err());
+        assert!(clamp_unknown_size_limit(0, -1).is_err());
+    }
 }

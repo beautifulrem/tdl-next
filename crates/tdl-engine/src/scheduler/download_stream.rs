@@ -57,7 +57,7 @@ impl TransferKernel {
                 return Err(EngineError::Canceled);
             }
 
-            let req_limit = clamp_unknown_size_limit(offset, part_size, false)?;
+            let req_limit = clamp_unknown_size_limit(offset, part_size)?;
             let dc_id = loc.dc_id();
             let effective_dc = cdn_redirect.as_ref().map_or(dc_id, |r| r.dc_id);
             let req_start = Instant::now();
