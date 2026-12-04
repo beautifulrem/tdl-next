@@ -270,8 +270,12 @@ ARCHIVE_URL="${PROXY}${DOWNLOAD_BASE_URL}/${OWNER}/${REPO}/releases/download/${V
 CHECKSUM_URL="${PROXY}${DOWNLOAD_BASE_URL}/${OWNER}/${REPO}/releases/download/${VERSION}/${CHECKSUM_FILE}"
 
 TMP_DIR=$(mktemp -d)
+STAGE_DEST=""
 cleanup() {
     rm -rf "$TMP_DIR"
+    if [ -n "$STAGE_DEST" ]; then
+        rm -f "$STAGE_DEST"
+    fi
 }
 trap cleanup EXIT
 trap 'cleanup; exit 130' INT
@@ -332,10 +336,11 @@ if [ ! -f "$EXTRACTED_BIN" ] || [ -L "$EXTRACTED_BIN" ]; then
     exit 1
 fi
 
-STAGE_DEST="${LOCATION}/.${BIN_NAME}.install.$$"
+STAGE_DEST=$(mktemp "${LOCATION}/.${BIN_NAME}.install.XXXXXX")
 cp "$EXTRACTED_BIN" "$STAGE_DEST"
 chmod 0755 "$STAGE_DEST"
 mv -f "$STAGE_DEST" "${LOCATION}/${BIN_NAME}"
+STAGE_DEST=""
 
 echo_green "${BIN_NAME} installed successfully! Location: ${LOCATION}/${BIN_NAME}"
 case ":${PATH}:" in
