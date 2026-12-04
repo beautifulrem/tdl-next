@@ -172,12 +172,12 @@ impl TakeoutManager {
     /// and cooperatively retrying `TAKEOUT_INIT_DELAY_X`.
     pub async fn acquire(&self, cancel: &CancelToken) -> Result<TakeoutLease, EngineError> {
         loop {
-            if cancel.is_cancelled() {
-                return Err(EngineError::Canceled);
-            }
-
             let delay_secs = {
-                let mut guard = self.slot.lock().await;
+                let mut guard = tokio::select! {
+                    biased;
+                    () = cancel.cancelled() => return Err(EngineError::Canceled),
+                    guard = self.slot.lock() => guard,
+                };
                 if let Some(id) = guard.id
                     && !guard.finished.load(Ordering::Acquire)
                     && try_increment_nonzero(&guard.active_users)
@@ -275,5 +275,33 @@ impl Drop for TakeoutManager {
                 let _ = backend.finish_takeout(id, false).await;
             });
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn queued_takeout_acquire_returns_when_canceled() {
+        let manager = TakeoutManager::new(
+            Arc::new(tdl_testkit::InMemBackend::new(0)),
+            TakeoutConfig::default(),
+            EngineEventBus::new(32, Duration::ZERO),
+        );
+        let _initializing = manager.slot.lock().await;
+        let cancel = CancelToken::new();
+        let mut queued = std::pin::pin!(manager.acquire(&cancel));
+        assert!(
+            tokio::time::timeout(Duration::ZERO, queued.as_mut())
+                .await
+                .is_err()
+        );
+        cancel.cancel();
+        let err = tokio::time::timeout(Duration::from_secs(1), queued)
+            .await
+            .expect("queued caller must not wait for initialization")
+            .expect_err("acquire canceled");
+        assert!(err.is_canceled());
     }
 }
