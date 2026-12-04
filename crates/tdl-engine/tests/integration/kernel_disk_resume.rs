@@ -239,12 +239,8 @@ async fn disk_error_not_swallowed_and_upload_small_and_big() {
 }
 
 #[tokio::test]
-async fn cancel_task_on_active_upload_transitions_to_canceled() {
+async fn pause_does_not_undo_permanent_cancel_on_active_upload() {
     let cluster = MockTelegramCluster::start().await;
-    cluster
-        .faults
-        .update(|f| f.upload_delay = Some(Duration::from_millis(80)))
-        .await;
     let app = AppConfig {
         threads: 1,
         ..AppConfig::default()
@@ -255,9 +251,9 @@ async fn cancel_task_on_active_upload_transitions_to_canceled() {
     std::fs::write(&src, &data).expect("write");
 
     let up_id = TransferId::new();
-    let eng = engine.clone();
-    let handle = tokio::spawn(async move {
-        eng.run_upload(
+    let res = {
+        let mut events = engine.subscribe();
+        let upload = engine.run_upload(
             KernelUploadRequest {
                 task_id: Some(up_id),
                 namespace: Namespace::default(),
@@ -269,22 +265,30 @@ async fn cancel_task_on_active_upload_transitions_to_canceled() {
                 restart: false,
                 pause_on_cancel: true,
             },
-            eng.cancel_token(),
-        )
-        .await
-    });
-
-    // Wait until upload task is active in Running state, then call engine.cancel_task(up_id).
-    for _ in 0..50 {
-        if let Ok(Some(t)) = engine.get_task(up_id).await
-            && t.state == TransferState::Running
-        {
-            break;
+            engine.cancel_token(),
+        );
+        tokio::pin!(upload);
+        let started = async {
+            loop {
+                if matches!(events.recv().await.expect("engine event"), EngineEvent::TaskStateChanged { task_id, to: TransferState::Running, .. } if task_id == up_id)
+                {
+                    break;
+                }
+            }
+        };
+        tokio::select! {
+            result = &mut upload => panic!("upload completed before cancellation: {result:?}"),
+            result = tokio::time::timeout(Duration::from_secs(10), started) => result.expect("upload entered Running"),
         }
-        tokio::time::sleep(Duration::from_millis(10)).await;
-    }
-    engine.cancel_task(up_id).await.expect("cancel_task");
-    let res = handle.await.expect("join");
+        engine.cancel_task(up_id).await.expect("cancel_task");
+        engine
+            .pause_task(up_id)
+            .await
+            .expect("pause_task after cancel");
+        tokio::time::timeout(Duration::from_secs(10), &mut upload)
+            .await
+            .expect("upload observed cancellation")
+    };
     assert!(matches!(res, Err(EngineError::Canceled)));
     let task = engine
         .get_task(up_id)

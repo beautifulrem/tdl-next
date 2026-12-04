@@ -314,8 +314,9 @@ impl EngineHandle {
         let Some(ctrl) = ctrl else {
             return false;
         };
-        ctrl.force_cancel_terminal
-            .store(terminal, Ordering::Release);
+        if terminal {
+            ctrl.force_cancel_terminal.store(true, Ordering::Release);
+        }
         ctrl.cancel.cancel();
         true
     }
