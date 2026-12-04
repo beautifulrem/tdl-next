@@ -13,7 +13,7 @@ use tdl_core::{
 use tdl_protocol::{MessageSummary, PeerIdKind, PeerRefData};
 use tokio::task::JoinSet;
 
-use crate::cancel::CancelToken;
+use crate::CancelToken;
 use crate::engine::{DestCollisionKey, EngineHandle, dest_collision_key};
 use crate::error::EngineError;
 use crate::events::{EngineEvent, NoticeLevel};

@@ -7,6 +7,7 @@
 //! or `grammers-*` dependencies.
 
 mod adaptive;
+#[cfg(test)]
 mod cancel;
 mod config;
 mod disk;
@@ -23,7 +24,6 @@ mod takeout;
 mod transfer_lock;
 
 pub use adaptive::AdaptiveConcurrencyController;
-pub use cancel::CancelToken;
 pub use config::{AdaptiveConfig, DiskIoConfig, EngineConfig};
 pub use disk::{BoundedDiskWriter, resolve_download_paths};
 pub use engine::EngineHandle;
@@ -67,3 +67,5 @@ pub use services::update::{
 };
 pub use takeout::{TakeoutLease, TakeoutManager};
 pub use tdl_storage::RecoverReport;
+/// Cooperative, cloneable cancellation token with downward propagation to child tokens.
+pub use tokio_util::sync::CancellationToken as CancelToken;

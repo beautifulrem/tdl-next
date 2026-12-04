@@ -5,7 +5,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use tdl_core::{TransferId, TransferKind, TransferState, TransferTask};
 
 use super::{EngineHandle, EngineInner, TaskControl};
-use crate::cancel::CancelToken;
+use crate::CancelToken;
 use crate::error::EngineError;
 use crate::scheduler::{
     KernelDownloadRequest, KernelDownloadResult, KernelUploadRequest, UploadedFileHandle,

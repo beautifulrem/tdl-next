@@ -17,7 +17,7 @@ use tdl_core::{
 use tdl_protocol::UploadedFileDescriptor;
 use tdl_storage::StorageHandle;
 
-use crate::cancel::CancelToken;
+use crate::CancelToken;
 use crate::config::EngineConfig;
 use crate::disk::{StagingPaths, resolve_download_paths};
 use crate::error::EngineError;

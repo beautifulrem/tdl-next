@@ -8,7 +8,7 @@ use tdl_protocol::{
     SendTextRequest,
 };
 
-use crate::cancel::CancelToken;
+use crate::CancelToken;
 use crate::engine::EngineHandle;
 use crate::error::EngineError;
 use crate::events::{EngineEvent, NoticeLevel};

@@ -6,7 +6,7 @@ use ring::signature::{ED25519, UnparsedPublicKey};
 
 use super::client::{download_bounded_bytes, parse_and_validate_asset_url};
 use super::{CHECKSUM_ASSET_NAME, MAX_SIG_BYTES};
-use crate::cancel::CancelToken;
+use crate::CancelToken;
 use crate::engine::EngineHandle;
 use crate::error::EngineError;
 use crate::events::{EngineEvent, NoticeLevel};

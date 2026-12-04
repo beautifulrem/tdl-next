@@ -3,7 +3,7 @@ use std::sync::atomic::Ordering;
 use tdl_core::{ChunkBitmap, MediaDescriptor, TransferKind, TransferState};
 
 use super::{DownloadSharedState, QueuedChunk};
-use crate::cancel::CancelToken;
+use crate::CancelToken;
 use crate::disk::BoundedDiskWriter;
 use crate::error::EngineError;
 use crate::events::{EngineEvent, NoticeLevel};

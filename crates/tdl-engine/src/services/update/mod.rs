@@ -23,7 +23,7 @@ use std::path::PathBuf;
 use serde::{Deserialize, Serialize};
 use tempfile::NamedTempFile;
 
-use crate::cancel::CancelToken;
+use crate::CancelToken;
 use crate::engine::EngineHandle;
 use crate::error::EngineError;
 use archive::{resolve_and_preflight_executable, swap_executable_atomically};

@@ -11,7 +11,7 @@ use tdl_storage::{
 };
 use tokio::sync::{Mutex, broadcast};
 
-use crate::cancel::CancelToken;
+use crate::CancelToken;
 use crate::config::EngineConfig;
 use crate::error::EngineError;
 use crate::events::{DcPoolTelemetry, EngineEvent, EngineEventBus, EngineSnapshot};

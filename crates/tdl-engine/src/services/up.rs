@@ -7,7 +7,7 @@ use sha2::{Digest as _, Sha256};
 use tdl_core::{Namespace, TransferId};
 use tdl_protocol::{AudioMeta, MessageEntityData, PeerRefData, SendMediaRequest, VideoMeta};
 
-use crate::cancel::CancelToken;
+use crate::CancelToken;
 use crate::engine::EngineHandle;
 use crate::error::EngineError;
 use crate::mp4;

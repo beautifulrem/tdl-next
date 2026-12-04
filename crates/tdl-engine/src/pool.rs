@@ -5,8 +5,8 @@ use tdl_core::{BIG_FILE_THRESHOLD, TransferId};
 use tdl_protocol::{AppConfigHints, LaneLease, MediaPool, MtprotoBackend, ProtocolError};
 use tokio::sync::{Notify, OnceCell, OwnedSemaphorePermit, RwLock, Semaphore};
 
+use crate::CancelToken;
 use crate::adaptive::AdaptiveConcurrencyController;
-use crate::cancel::CancelToken;
 use crate::config::EngineConfig;
 use crate::error::EngineError;
 use crate::events::{DcPoolTelemetry, EngineEventBus};

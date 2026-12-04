@@ -12,7 +12,7 @@ use atomic_json::{
     open_atomic_json_part_raw,
 };
 
-use crate::cancel::CancelToken;
+use crate::CancelToken;
 use crate::engine::EngineHandle;
 use crate::error::EngineError;
 use crate::events::{EngineEvent, NoticeLevel};

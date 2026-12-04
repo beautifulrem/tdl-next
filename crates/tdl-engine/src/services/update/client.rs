@@ -14,7 +14,7 @@ use url::Url;
 use tdl_core::AppConfig;
 
 use super::{DEFAULT_UPDATE_BASE_URL, MAX_RELEASE_JSON_BYTES, UPDATE_REPO_NAME, UPDATE_REPO_OWNER};
-use crate::cancel::CancelToken;
+use crate::CancelToken;
 use crate::error::EngineError;
 
 pub(super) fn has_custom_update_base(app: &AppConfig, override_base: Option<&str>) -> bool {

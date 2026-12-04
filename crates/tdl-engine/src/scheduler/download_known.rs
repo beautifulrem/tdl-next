@@ -17,7 +17,7 @@ use tokio::task::JoinSet;
 use super::download_common::{ChunkFetchParams, count_file_migrate, extract_flood_wait};
 use super::resume::{now_unix_ms, plan_gap_chunks};
 use super::{ActiveWorkerGuard, KernelDownloadRequest, KernelDownloadResult, TransferKernel};
-use crate::cancel::CancelToken;
+use crate::CancelToken;
 use crate::disk::{BoundedDiskWriter, StagingPaths};
 use crate::error::EngineError;
 

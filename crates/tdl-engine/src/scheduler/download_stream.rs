@@ -9,7 +9,7 @@ use super::download_common::{
 };
 use super::resume::{clamp_unknown_size_limit, now_unix_ms, select_matching_media};
 use super::{KernelDownloadRequest, KernelDownloadResult, TransferKernel};
-use crate::cancel::CancelToken;
+use crate::CancelToken;
 use crate::disk::{BoundedDiskWriter, StagingPaths};
 use crate::error::EngineError;
 

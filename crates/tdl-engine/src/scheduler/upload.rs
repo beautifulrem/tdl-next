@@ -16,7 +16,7 @@ use tokio::task::JoinSet;
 use super::download_common::{ProgressParams, extract_flood_wait, wait_out_flood};
 use super::resume::{now_unix_ms, random_positive_i64};
 use super::{ActiveWorkerGuard, KernelUploadRequest, TransferKernel, UploadedFileHandle};
-use crate::cancel::CancelToken;
+use crate::CancelToken;
 use crate::disk::BoundedDiskReader;
 use crate::error::EngineError;
 use crate::events::EngineEvent;

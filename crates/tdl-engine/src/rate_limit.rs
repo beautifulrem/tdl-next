@@ -5,7 +5,7 @@ use std::time::{Duration, Instant};
 
 use tdl_core::TransferId;
 
-use crate::cancel::CancelToken;
+use crate::CancelToken;
 use crate::error::EngineError;
 use crate::events::{DcCooldownInfo, EngineEvent, EngineEventBus, RateLimitKind};
 

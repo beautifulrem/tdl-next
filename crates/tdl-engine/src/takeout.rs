@@ -6,7 +6,7 @@ use tdl_protocol::{MtprotoBackend, ProtocolError, TakeoutConfig, TakeoutSessionI
 use tokio::sync::Mutex;
 use tokio::task::JoinHandle;
 
-use crate::cancel::CancelToken;
+use crate::CancelToken;
 use crate::error::EngineError;
 use crate::events::{EngineEvent, EngineEventBus, RateLimitKind};
 

@@ -8,7 +8,7 @@ use tokio::sync::Mutex;
 
 use super::TransferKernel;
 use super::resume::now_unix_ms;
-use crate::cancel::CancelToken;
+use crate::CancelToken;
 use crate::error::EngineError;
 use crate::events::{EngineEvent, RateLimitKind, TaskProgressSnapshot};
 use crate::pool::DcPoolCoordinator;
