@@ -131,13 +131,22 @@ pub fn parse_checksums_txt(raw: &str) -> Result<HashMap<String, String>, EngineE
             )));
         }
         let filename = file_token.strip_prefix('*').unwrap_or(file_token);
+        let filename = filename.strip_prefix("./").unwrap_or(filename);
         if filename.is_empty() {
             return Err(EngineError::Integrity(format!(
                 "missing filename on line {} of {CHECKSUM_ASSET_NAME}",
                 idx + 1
             )));
         }
-        map.insert(filename.to_string(), hash.to_ascii_lowercase());
+        if map
+            .insert(filename.to_string(), hash.to_ascii_lowercase())
+            .is_some()
+        {
+            return Err(EngineError::Integrity(format!(
+                "duplicate checksum entry for '{filename}' on line {} of {CHECKSUM_ASSET_NAME}",
+                idx + 1
+            )));
+        }
     }
     Ok(map)
 }
@@ -278,5 +287,22 @@ mod tests {
         ] {
             assert!(asset_name_for(os, arch).is_err(), "{os}/{arch}");
         }
+    }
+
+    #[test]
+    fn checksum_parser_rejects_duplicate_filenames() {
+        let hash_a = "a".repeat(64);
+        let hash_b = "b".repeat(64);
+        let raw =
+            format!("{hash_a}  tdln_Linux_64bit.tar.gz\n{hash_b}  ./tdln_Linux_64bit.tar.gz\n");
+        let err = parse_checksums_txt(&raw).expect_err("duplicate filename must be rejected");
+        assert!(matches!(err, EngineError::Integrity(_)), "got {err:?}");
+
+        let parsed = parse_checksums_txt(&format!("{hash_a}  ./tdln_Linux_64bit.tar.gz\n"))
+            .expect("relative ./ filename should normalize like installer scripts");
+        assert_eq!(
+            parsed.get("tdln_Linux_64bit.tar.gz").map(String::as_str),
+            Some(hash_a.as_str())
+        );
     }
 }
