@@ -334,7 +334,25 @@ fi
 echo_green "SHA-256 verified (${ACTUAL_SHA256})"
 
 mkdir -p "$EXTRACT_DIR"
-tar -xzf "$ARCHIVE_PATH" -C "$EXTRACT_DIR"
+ARCHIVE_LIST="${TMP_DIR}/archive.list"
+if ! tar -tzvf "$ARCHIVE_PATH" > "$ARCHIVE_LIST" 2>/dev/null; then
+    echo_red "Failed to inspect archive ${ARCHIVE_NAME}."
+    exit 1
+fi
+if ! awk -v name="$BIN_NAME" '
+    $NF == name {
+        if ($0 ~ /^-/) {
+            regular++
+        } else {
+            nonregular++
+        }
+    }
+    END { exit !(regular == 1 && nonregular == 0) }
+' "$ARCHIVE_LIST"; then
+    echo_red "Archive ${ARCHIVE_NAME} must contain exactly one regular file '${BIN_NAME}' at its root."
+    exit 1
+fi
+tar -xzf "$ARCHIVE_PATH" -C "$EXTRACT_DIR" "$BIN_NAME"
 
 EXTRACTED_BIN="${EXTRACT_DIR}/${BIN_NAME}"
 if [ ! -f "$EXTRACTED_BIN" ] || [ -L "$EXTRACTED_BIN" ]; then
