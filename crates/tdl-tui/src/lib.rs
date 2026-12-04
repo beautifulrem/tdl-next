@@ -447,27 +447,32 @@ async fn dispatch_user_command(
     worker_closed: &mut bool,
     cmd: UiCommand,
 ) {
-    if *worker_closed {
-        return;
-    }
-    match worker.cmd_tx.try_send(cmd) {
-        Ok(()) => {}
-        Err(tokio::sync::mpsc::error::TrySendError::Full(cmd)) => {
-            let switching = matches!(cmd, UiCommand::SwitchNamespace(_));
-            match tokio::time::timeout(Duration::from_millis(100), worker.cmd_tx.send(cmd)).await {
-                Ok(Ok(())) => {}
-                Ok(Err(_)) => *worker_closed = true,
-                // The UI already shows the target account; go back to the one the worker runs.
-                Err(_) if switching => app.namespace_switch_not_sent(),
-                Err(_) => {
-                    app.set_status(true, "Worker queue busy; please retry action");
+    use tokio::sync::mpsc::error::{SendTimeoutError, TrySendError};
+
+    let unsent = if *worker_closed {
+        cmd
+    } else {
+        match worker.cmd_tx.try_send(cmd) {
+            Ok(()) => return,
+            Err(TrySendError::Full(cmd)) => match worker
+                .cmd_tx
+                .send_timeout(cmd, Duration::from_millis(100))
+                .await
+            {
+                Ok(()) => return,
+                Err(SendTimeoutError::Timeout(cmd)) => cmd,
+                Err(SendTimeoutError::Closed(cmd)) => {
+                    *worker_closed = true;
+                    cmd
                 }
+            },
+            Err(TrySendError::Closed(cmd)) => {
+                *worker_closed = true;
+                cmd
             }
         }
-        Err(tokio::sync::mpsc::error::TrySendError::Closed(_)) => {
-            *worker_closed = true;
-        }
-    }
+    };
+    app.command_not_sent(unsent, *worker_closed);
 }
 
 #[cfg(test)]
@@ -640,6 +645,41 @@ mod tests {
         assert_eq!(app.active_namespace, other);
         assert_eq!(app.switching_from, Some(start));
         assert!(matches!(cmd_rx.try_recv(), Ok(UiCommand::SwitchNamespace(ns)) if ns == other));
+    }
+
+    #[tokio::test]
+    async fn a_dropped_sign_in_command_can_be_retried_without_closing_the_dialog() {
+        let mut app = TuiApp::new(
+            TuiConfig::default(),
+            TuiTheme::from_mode(TuiColorMode::Mono),
+        );
+        app.auth_modal = Some(AuthModal::PhoneInput {
+            phone: "+15555550100".into(),
+        });
+        let (cmd_tx, mut cmd_rx) = tokio::sync::mpsc::channel(1);
+        cmd_tx
+            .try_send(UiCommand::RefreshTasks)
+            .expect("fill queue");
+        let (_update_tx, update_rx) = tokio::sync::mpsc::channel(1);
+        let worker = WorkerHandle {
+            cmd_tx,
+            update_rx,
+            join_handle: tokio::spawn(async {}),
+        };
+        let mut worker_closed = false;
+        let enter = KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE);
+        let cmd = app.handle_key(enter).expect("submit sign-in");
+        assert!(app.auth_pending);
+        dispatch_user_command(&worker, &mut app, &mut worker_closed, cmd).await;
+        assert!(!app.auth_pending);
+        assert!(!app.auth_step_abandoned);
+        assert!(matches!(cmd_rx.try_recv(), Ok(UiCommand::RefreshTasks)));
+        let retry = app.handle_key(enter).expect("retry sign-in");
+        dispatch_user_command(&worker, &mut app, &mut worker_closed, retry).await;
+        assert!(app.auth_pending);
+        assert!(
+            matches!(cmd_rx.try_recv(), Ok(UiCommand::LoginCodeStart { phone }) if phone == "+15555550100")
+        );
     }
 
     /// Quitting while a Telegram read hangs (here a stalled `messages.getDialogs`) must still

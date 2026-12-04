@@ -231,9 +231,40 @@ impl TuiApp {
         UiCommand::SwitchNamespace(ns)
     }
 
+    pub(crate) fn command_not_sent(&mut self, command: UiCommand, worker_closed: bool) {
+        match command {
+            UiCommand::SwitchNamespace(_) => {
+                self.namespace_switch_not_sent();
+                if !worker_closed {
+                    return;
+                }
+            }
+            UiCommand::LoadDialogs => self.dialogs_loading = false,
+            UiCommand::LoadChatMedia { peer, .. } => {
+                if let Some(entry) = self.dialogs.iter_mut().find(|entry| {
+                    entry.dialog.peer.kind == peer.kind && entry.dialog.peer.id == peer.id
+                }) {
+                    entry.loading = false;
+                }
+            }
+            UiCommand::LoginCodeStart { .. }
+            | UiCommand::LoginCodeComplete { .. }
+            | UiCommand::LoginPassword { .. } => self.auth_pending = false,
+            _ => {}
+        }
+        self.set_status(
+            true,
+            if worker_closed {
+                "Worker disconnected; restart the TUI to retry"
+            } else {
+                "Worker queue busy; please retry action"
+            },
+        );
+    }
+
     /// Undoes [`Self::switch_namespace`] when its command never reached the worker, which
     /// therefore still runs the namespace the switch left.
-    pub(crate) fn namespace_switch_not_sent(&mut self) {
+    fn namespace_switch_not_sent(&mut self) {
         let Some(previous) = self.switching_from.take() else {
             return;
         };
