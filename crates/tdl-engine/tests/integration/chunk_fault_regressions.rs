@@ -150,7 +150,7 @@ async fn setup_hooked_engine(
     let mut cfg = EngineConfig::from_app_config(app).expect("engine cfg");
     cfg.disk.progress_emit_interval = Duration::ZERO;
     cfg.max_chunk_retries = 0;
-    let pool = Arc::new(InMemBackend::with_hooks(1, hook)) as Arc<dyn MediaPool>;
+    let pool = Arc::new(InMemBackend::with_hooks(1, Arc::new(hook))) as Arc<dyn MediaPool>;
     let engine = EngineHandle::open(
         cfg,
         storage,
@@ -683,7 +683,7 @@ async fn serve_read_through_refresh_floods(
         data_dir: data_dir.clone(),
         ..AppConfig::default()
     };
-    let backend = Arc::new(InMemBackend::with_hooks(1, Arc::clone(&hook)));
+    let backend = Arc::new(InMemBackend::with_hooks(1, hook.clone()));
     let engine = open_engine(
         &data_dir,
         EngineConfig::from_app_config(app).expect("engine cfg"),

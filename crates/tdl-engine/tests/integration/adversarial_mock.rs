@@ -123,8 +123,8 @@ impl AdversarialMock {
             Some(guard.remove(0))
         }
     }
-    pub fn as_backend(self: &Arc<Self>) -> Arc<InMemBackend<Arc<Self>>> {
-        Arc::new(InMemBackend::with_hooks(1, Arc::clone(self)))
+    pub fn as_backend(self: &Arc<Self>) -> Arc<InMemBackend> {
+        Arc::new(InMemBackend::with_hooks(1, self.clone()))
     }
 }
 

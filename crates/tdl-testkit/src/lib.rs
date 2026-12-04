@@ -11,8 +11,7 @@ pub mod mock_update;
 
 pub use control_http::{ControlServer, ControlStartupInfo};
 pub use in_mem_backend::{
-    InMemBackend, InMemFaultConfig, InMemHooks, NoopInMemHooks, deterministic_byte,
-    fill_deterministic,
+    InMemBackend, InMemFaultConfig, InMemHooks, deterministic_byte, fill_deterministic,
 };
 pub use mock_dc::{
     FaultRule, FaultScript, GenericFaultAction, GenericFaultRule, MockAuditEntry, MockAuthConfig,

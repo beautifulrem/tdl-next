@@ -161,146 +161,9 @@ pub trait InMemHooks: Send + Sync {
     }
 }
 
-/// Default no-op hook implementation for [`InMemBackend`].
-#[derive(Debug, Default, Clone, Copy)]
-pub struct NoopInMemHooks;
-
-#[async_trait]
-impl InMemHooks for NoopInMemHooks {}
-
-#[async_trait]
-impl<H: InMemHooks> InMemHooks for Arc<H> {
-    async fn on_resolve_peer(
-        &self,
-        target: &LinkTarget,
-    ) -> Option<Result<PeerRefData, ProtocolError>> {
-        (**self).on_resolve_peer(target).await
-    }
-
-    async fn on_resolve_link(
-        &self,
-        link: &ParsedLink,
-    ) -> Option<Result<Vec<MessageSummary>, ProtocolError>> {
-        (**self).on_resolve_link(link).await
-    }
-
-    async fn on_get_messages(
-        &self,
-        peer: &PeerRefData,
-        ids: &[i32],
-    ) -> Option<Result<Vec<MessageSummary>, ProtocolError>> {
-        (**self).on_get_messages(peer, ids).await
-    }
-
-    async fn on_get_history(
-        &self,
-        peer: &PeerRefData,
-        query: &HistoryQuery,
-    ) -> Option<Result<Vec<MessageSummary>, ProtocolError>> {
-        (**self).on_get_history(peer, query).await
-    }
-
-    async fn on_get_replies(
-        &self,
-        peer: &PeerRefData,
-        msg_id: i32,
-        query: &HistoryQuery,
-    ) -> Option<Result<Vec<MessageSummary>, ProtocolError>> {
-        (**self).on_get_replies(peer, msg_id, query).await
-    }
-
-    async fn on_get_linked_chat(
-        &self,
-        peer: &PeerRefData,
-    ) -> Option<Result<Option<PeerRefData>, ProtocolError>> {
-        (**self).on_get_linked_chat(peer).await
-    }
-
-    async fn on_get_channel_summary(
-        &self,
-        peer: &PeerRefData,
-    ) -> Option<Result<Option<DialogSummary>, ProtocolError>> {
-        (**self).on_get_channel_summary(peer).await
-    }
-
-    async fn on_refresh_file_reference(
-        &self,
-        origin: &OriginRef,
-    ) -> Option<Result<Vec<MediaSummary>, ProtocolError>> {
-        (**self).on_refresh_file_reference(origin).await
-    }
-
-    async fn on_list_dialogs(&self) -> Option<Result<Vec<DialogSummary>, ProtocolError>> {
-        (**self).on_list_dialogs().await
-    }
-
-    async fn on_list_forum_topics(
-        &self,
-        peer: &PeerRefData,
-    ) -> Option<Result<Vec<ForumTopicSummary>, ProtocolError>> {
-        (**self).on_list_forum_topics(peer).await
-    }
-
-    async fn on_list_participants(
-        &self,
-        peer: &PeerRefData,
-        filter: &ParticipantFilter,
-    ) -> Option<Result<Vec<UserSummary>, ProtocolError>> {
-        (**self).on_list_participants(peer, filter).await
-    }
-
-    async fn on_init_takeout(
-        &self,
-        config: &TakeoutConfig,
-    ) -> Option<Result<TakeoutSessionId, ProtocolError>> {
-        (**self).on_init_takeout(config).await
-    }
-
-    async fn on_acquire_lane(&self, dc_id: i32) -> Option<Result<LaneLease, ProtocolError>> {
-        (**self).on_acquire_lane(dc_id).await
-    }
-
-    async fn on_get_file_chunk(
-        &self,
-        lease: &LaneLease,
-        location: &FileLocation,
-        offset: u64,
-        limit: i32,
-        precise: bool,
-        cdn_supported: bool,
-        takeout_id: Option<TakeoutSessionId>,
-    ) -> Option<Result<DownloadChunk, ProtocolError>> {
-        (**self)
-            .on_get_file_chunk(
-                lease,
-                location,
-                offset,
-                limit,
-                precise,
-                cdn_supported,
-                takeout_id,
-            )
-            .await
-    }
-
-    async fn on_get_cdn_file_chunk(
-        &self,
-        redirect: &CdnRedirectInfo,
-        master_dc_id: i32,
-        offset: u64,
-        limit: i32,
-        precise: bool,
-    ) -> Option<Result<DownloadChunk, ProtocolError>> {
-        (**self)
-            .on_get_cdn_file_chunk(redirect, master_dc_id, offset, limit, precise)
-            .await
-    }
-}
-
 /// Unified lightweight in-memory [`MtprotoBackend`] + [`MediaPool`] test/benchmark double
 /// with deterministic on-demand payload synthesis, atomic counters, and pluggable [`InMemHooks`].
-#[derive(Debug)]
-pub struct InMemBackend<H = NoopInMemHooks> {
+pub struct InMemBackend {
     home_dc: i32,
     dc_table: DcEndpointTable,
     default_file_size: u64,
@@ -315,10 +178,19 @@ pub struct InMemBackend<H = NoopInMemHooks> {
     lane_seq: AtomicU64,
     default_lanes: usize,
     media_only_dcs: Vec<i32>,
-    hooks: H,
+    hooks: Option<Arc<dyn InMemHooks>>,
 }
 
-impl InMemBackend<NoopInMemHooks> {
+impl std::fmt::Debug for InMemBackend {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("InMemBackend")
+            .field("home_dc", &self.home_dc)
+            .field("default_file_size", &self.default_file_size)
+            .finish_non_exhaustive()
+    }
+}
+
+impl InMemBackend {
     /// Creates a benchmark-oriented in-memory backend on DC 2 with DC 1/2 media endpoints.
     pub fn new(default_file_size: u64) -> Self {
         let addr1 = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 4431);
@@ -342,28 +214,20 @@ impl InMemBackend<NoopInMemHooks> {
             },
         ]);
         Self {
-            home_dc: 2,
             dc_table,
             default_file_size,
-            file_sizes: HashMap::new(),
-            payload_override: None,
-            messages: HashMap::new(),
-            faults: InMemFaultConfig::default(),
-            in_flight: Arc::new(AtomicUsize::new(0)),
-            get_file_calls: AtomicU64::new(0),
-            uploaded_parts: AtomicU64::new(0),
-            uploaded_bytes: AtomicU64::new(0),
-            lane_seq: AtomicU64::new(1),
             default_lanes: 4,
             media_only_dcs: vec![1, 2],
-            hooks: NoopInMemHooks,
+            ..Self::empty(2, None)
         }
     }
-}
 
-impl<H: InMemHooks> InMemBackend<H> {
     /// Creates an in-memory backend backed by custom [`InMemHooks`].
-    pub fn with_hooks(home_dc: i32, hooks: H) -> Self {
+    pub fn with_hooks(home_dc: i32, hooks: Arc<dyn InMemHooks>) -> Self {
+        Self::empty(home_dc, Some(hooks))
+    }
+
+    fn empty(home_dc: i32, hooks: Option<Arc<dyn InMemHooks>>) -> Self {
         Self {
             home_dc,
             dc_table: DcEndpointTable::default(),
@@ -463,7 +327,7 @@ impl<H: InMemHooks> InMemBackend<H> {
 }
 
 #[async_trait]
-impl<H: InMemHooks> MtprotoBackend for InMemBackend<H> {
+impl MtprotoBackend for InMemBackend {
     fn home_dc(&self) -> i32 {
         self.home_dc
     }
@@ -492,7 +356,9 @@ impl<H: InMemHooks> MtprotoBackend for InMemBackend<H> {
     }
 
     async fn resolve_peer(&self, target: &LinkTarget) -> Result<PeerRefData, ProtocolError> {
-        if let Some(res) = self.hooks.on_resolve_peer(target).await {
+        if let Some(hooks) = &self.hooks
+            && let Some(res) = hooks.on_resolve_peer(target).await
+        {
             return res;
         }
         match target {
@@ -510,7 +376,9 @@ impl<H: InMemHooks> MtprotoBackend for InMemBackend<H> {
     }
 
     async fn resolve_link(&self, link: &ParsedLink) -> Result<Vec<MessageSummary>, ProtocolError> {
-        if let Some(res) = self.hooks.on_resolve_link(link).await {
+        if let Some(hooks) = &self.hooks
+            && let Some(res) = hooks.on_resolve_link(link).await
+        {
             return res;
         }
         let peer = self.resolve_peer(&link.target).await?;
@@ -526,7 +394,9 @@ impl<H: InMemHooks> MtprotoBackend for InMemBackend<H> {
         peer: &PeerRefData,
         ids: &[i32],
     ) -> Result<Vec<MessageSummary>, ProtocolError> {
-        if let Some(res) = self.hooks.on_get_messages(peer, ids).await {
+        if let Some(hooks) = &self.hooks
+            && let Some(res) = hooks.on_get_messages(peer, ids).await
+        {
             return res;
         }
         let mut out = Vec::with_capacity(ids.len());
@@ -543,7 +413,9 @@ impl<H: InMemHooks> MtprotoBackend for InMemBackend<H> {
         peer: &PeerRefData,
         query: HistoryQuery,
     ) -> Result<Vec<MessageSummary>, ProtocolError> {
-        if let Some(res) = self.hooks.on_get_history(peer, &query).await {
+        if let Some(hooks) = &self.hooks
+            && let Some(res) = hooks.on_get_history(peer, &query).await
+        {
             return res;
         }
         Ok(Vec::new())
@@ -555,7 +427,9 @@ impl<H: InMemHooks> MtprotoBackend for InMemBackend<H> {
         msg_id: i32,
         query: HistoryQuery,
     ) -> Result<Vec<MessageSummary>, ProtocolError> {
-        if let Some(res) = self.hooks.on_get_replies(peer, msg_id, &query).await {
+        if let Some(hooks) = &self.hooks
+            && let Some(res) = hooks.on_get_replies(peer, msg_id, &query).await
+        {
             return res;
         }
         Ok(Vec::new())
@@ -565,7 +439,9 @@ impl<H: InMemHooks> MtprotoBackend for InMemBackend<H> {
         &self,
         peer: &PeerRefData,
     ) -> Result<Option<PeerRefData>, ProtocolError> {
-        if let Some(res) = self.hooks.on_get_linked_chat(peer).await {
+        if let Some(hooks) = &self.hooks
+            && let Some(res) = hooks.on_get_linked_chat(peer).await
+        {
             return res;
         }
         Ok(None)
@@ -575,7 +451,9 @@ impl<H: InMemHooks> MtprotoBackend for InMemBackend<H> {
         &self,
         peer: &PeerRefData,
     ) -> Result<Option<DialogSummary>, ProtocolError> {
-        if let Some(res) = self.hooks.on_get_channel_summary(peer).await {
+        if let Some(hooks) = &self.hooks
+            && let Some(res) = hooks.on_get_channel_summary(peer).await
+        {
             return res;
         }
         Ok(None)
@@ -585,14 +463,18 @@ impl<H: InMemHooks> MtprotoBackend for InMemBackend<H> {
         &self,
         origin: &OriginRef,
     ) -> Result<Vec<MediaSummary>, ProtocolError> {
-        if let Some(res) = self.hooks.on_refresh_file_reference(origin).await {
+        if let Some(hooks) = &self.hooks
+            && let Some(res) = hooks.on_refresh_file_reference(origin).await
+        {
             return res;
         }
         Ok(Vec::new())
     }
 
     async fn list_dialogs(&self) -> Result<Vec<DialogSummary>, ProtocolError> {
-        if let Some(res) = self.hooks.on_list_dialogs().await {
+        if let Some(hooks) = &self.hooks
+            && let Some(res) = hooks.on_list_dialogs().await
+        {
             return res;
         }
         Ok(Vec::new())
@@ -602,7 +484,9 @@ impl<H: InMemHooks> MtprotoBackend for InMemBackend<H> {
         &self,
         peer: &PeerRefData,
     ) -> Result<Vec<ForumTopicSummary>, ProtocolError> {
-        if let Some(res) = self.hooks.on_list_forum_topics(peer).await {
+        if let Some(hooks) = &self.hooks
+            && let Some(res) = hooks.on_list_forum_topics(peer).await
+        {
             return res;
         }
         Ok(Vec::new())
@@ -613,7 +497,9 @@ impl<H: InMemHooks> MtprotoBackend for InMemBackend<H> {
         peer: &PeerRefData,
         filter: ParticipantFilter,
     ) -> Result<Vec<UserSummary>, ProtocolError> {
-        if let Some(res) = self.hooks.on_list_participants(peer, &filter).await {
+        if let Some(hooks) = &self.hooks
+            && let Some(res) = hooks.on_list_participants(peer, &filter).await
+        {
             return res;
         }
         Ok(Vec::new())
@@ -642,7 +528,9 @@ impl<H: InMemHooks> MtprotoBackend for InMemBackend<H> {
         &self,
         config: &TakeoutConfig,
     ) -> Result<TakeoutSessionId, ProtocolError> {
-        if let Some(res) = self.hooks.on_init_takeout(config).await {
+        if let Some(hooks) = &self.hooks
+            && let Some(res) = hooks.on_init_takeout(config).await
+        {
             return res;
         }
         Ok(TakeoutSessionId(1))
@@ -729,9 +617,11 @@ impl<H: InMemHooks> MtprotoBackend for InMemBackend<H> {
 }
 
 #[async_trait]
-impl<H: InMemHooks> MediaPool for InMemBackend<H> {
+impl MediaPool for InMemBackend {
     async fn acquire_lane(&self, dc_id: i32) -> Result<LaneLease, ProtocolError> {
-        if let Some(res) = self.hooks.on_acquire_lane(dc_id).await {
+        if let Some(hooks) = &self.hooks
+            && let Some(res) = hooks.on_acquire_lane(dc_id).await
+        {
             return res;
         }
         let tag = self.lane_seq.fetch_add(1, Ordering::Relaxed);
@@ -761,18 +651,18 @@ impl<H: InMemHooks> MediaPool for InMemBackend<H> {
     ) -> Result<DownloadChunk, ProtocolError> {
         // Same gate as `GrammersBackend::get_file_chunk`, so a planner bug fails here too.
         validate_download_chunk(offset, limit, precise)?;
-        if let Some(res) = self
-            .hooks
-            .on_get_file_chunk(
-                lease,
-                location,
-                offset,
-                limit,
-                precise,
-                cdn_supported,
-                takeout_id,
-            )
-            .await
+        if let Some(hooks) = &self.hooks
+            && let Some(res) = hooks
+                .on_get_file_chunk(
+                    lease,
+                    location,
+                    offset,
+                    limit,
+                    precise,
+                    cdn_supported,
+                    takeout_id,
+                )
+                .await
         {
             return res;
         }
@@ -836,10 +726,10 @@ impl<H: InMemHooks> MediaPool for InMemBackend<H> {
         limit: i32,
         precise: bool,
     ) -> Result<DownloadChunk, ProtocolError> {
-        if let Some(res) = self
-            .hooks
-            .on_get_cdn_file_chunk(redirect, master_dc_id, offset, limit, precise)
-            .await
+        if let Some(hooks) = &self.hooks
+            && let Some(res) = hooks
+                .on_get_cdn_file_chunk(redirect, master_dc_id, offset, limit, precise)
+                .await
         {
             return res;
         }
