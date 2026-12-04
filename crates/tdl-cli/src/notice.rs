@@ -115,6 +115,7 @@ pub(crate) struct NoticeRun {
     notifier: UpdateNotifier,
     app: AppConfig,
     output: OutputConfig,
+    pending_at_start: Option<UpdateNotice>,
 }
 
 impl NoticeRun {
@@ -137,6 +138,7 @@ impl NoticeRun {
         if !notifier.applies() {
             return None;
         }
+        let pending_at_start = notifier.pending();
         if notifier.check_due() && spawn_check(app) {
             notifier.mark_check_started();
         }
@@ -144,6 +146,7 @@ impl NoticeRun {
             notifier,
             app: app.clone(),
             output: *output,
+            pending_at_start,
         })
     }
 
@@ -153,7 +156,7 @@ impl NoticeRun {
         if matches!(code, CliExit::SigHup | CliExit::SigInt | CliExit::SigTerm) {
             return;
         }
-        let Some(notice) = self.notifier.pending() else {
+        let Some(notice) = self.pending_at_start.clone() else {
             return;
         };
         let paint = Paint::stderr(&self.output);
