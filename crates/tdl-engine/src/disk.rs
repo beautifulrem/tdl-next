@@ -586,30 +586,27 @@ impl BoundedDiskReader {
         .map_err(|e| EngineError::Io(format!("disk read task failed: {e}")))?
     }
 
-    /// Streams `path` in 64 KiB blocks to compute lowercase hex MD5 (for `InputFile` `<= 10 MiB`).
-    pub async fn stream_md5_hex(path: &Path) -> Result<String, EngineError> {
-        let p = path.to_path_buf();
+    /// Hashes the uploaded bytes from the same open file, after positional readers have finished.
+    pub async fn stream_md5_hex(
+        file: Arc<File>,
+        path: PathBuf,
+        len: u64,
+    ) -> Result<String, EngineError> {
         tokio::task::spawn_blocking(move || {
-            let p_str = p.display().to_string();
-            let mut file = File::open(&p).map_err(|e| EngineError::from_io_with_path(&p_str, e))?;
+            let p_str = path.display().to_string();
+            let mut reader = file.as_ref();
+            reader
+                .seek(SeekFrom::Start(0))
+                .map_err(|e| EngineError::from_io_with_path(&p_str, e))?;
             let mut hasher = md5::Context::new();
-            let mut buf = [0u8; 65_536];
-            loop {
-                let n = file
-                    .read(&mut buf)
-                    .map_err(|e| EngineError::from_io_with_path(&p_str, e))?;
-                if n == 0 {
-                    break;
-                }
-                hasher.consume(&buf[..n]);
+            let read = std::io::copy(&mut reader.take(len), &mut hasher)
+                .map_err(|e| EngineError::from_io_with_path(&p_str, e))?;
+            if read != len {
+                return Err(EngineError::Integrity(format!(
+                    "upload source '{p_str}' changed during upload: expected {len} bytes, read {read}"
+                )));
             }
-            let digest = hasher.finalize();
-            let mut hex = String::with_capacity(32);
-            for b in digest.0 {
-                use std::fmt::Write as _;
-                let _ = write!(hex, "{b:02x}");
-            }
-            Ok(hex)
+            Ok(format!("{:x}", hasher.finalize()))
         })
         .await
         .map_err(|e| EngineError::Io(format!("md5 stream task failed: {e}")))?
@@ -669,6 +666,21 @@ mod tests {
             matches!(err, EngineError::Integrity(ref msg) if msg.contains("changed during upload")),
             "got {err:?}"
         );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn upload_checksum_uses_the_open_file_after_path_replacement() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("src.bin");
+        std::fs::write(&path, b"original").expect("write");
+        let file = BoundedDiskReader::open_checked(&path).expect("open");
+        std::fs::rename(&path, dir.path().join("old.bin")).expect("rename source");
+        std::fs::write(&path, b"replaced").expect("replace original path");
+        let checksum = BoundedDiskReader::stream_md5_hex(file, path, 8)
+            .await
+            .expect("hash source");
+        assert_eq!(checksum, format!("{:x}", md5::compute(b"original")));
     }
 
     #[tokio::test]

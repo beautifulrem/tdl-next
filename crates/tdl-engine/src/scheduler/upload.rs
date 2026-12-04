@@ -67,18 +67,15 @@ impl TransferKernel {
         let _transfer_lock =
             acquire_shared_transfer_lock(transfer_lock_path(&self.storage, &self.config)).await?;
         let src_path = req.source_path.clone();
-        let meta = tokio::task::spawn_blocking(move || std::fs::symlink_metadata(&src_path))
-            .await
-            .map_err(|e| EngineError::Io(format!("stat upload file failed: {e}")))?
-            .map_err(|e| {
-                EngineError::from_io_with_path(req.source_path.display().to_string(), e)
-            })?;
-        if meta.file_type().is_symlink() || !meta.is_file() {
-            return Err(EngineError::UnsafePath(format!(
-                "upload source '{}' must be a regular non-symlink file",
-                req.source_path.display()
-            )));
-        }
+        let (source_file, meta) = tokio::task::spawn_blocking(move || {
+            let file = BoundedDiskReader::open_checked(&src_path)?;
+            let meta = file
+                .metadata()
+                .map_err(|e| EngineError::from_io_with_path(src_path.display().to_string(), e))?;
+            Ok::<_, EngineError>((file, meta))
+        })
+        .await
+        .map_err(|e| EngineError::Io(format!("open upload file task failed: {e}")))??;
         let total_size = meta.len();
         if total_size == 0 {
             return Err(EngineError::InvalidInput(
@@ -207,12 +204,11 @@ impl TransferKernel {
             }
         }
 
-        let source_file = BoundedDiskReader::open_checked(&req.source_path)?;
         let upload_shared = Arc::new(UploadSharedState {
             task_id,
             namespace: req.namespace.clone(),
             source_path: req.source_path.clone(),
-            source_file,
+            source_file: Arc::clone(&source_file),
             file_id,
             total_parts,
             is_big,
@@ -298,7 +294,19 @@ impl TransferKernel {
         let md5_checksum = if is_big {
             String::new()
         } else {
-            BoundedDiskReader::stream_md5_hex(&req.source_path).await?
+            match BoundedDiskReader::stream_md5_hex(
+                source_file,
+                req.source_path.clone(),
+                total_size,
+            )
+            .await
+            {
+                Ok(checksum) => checksum,
+                Err(err) => {
+                    let _ = self.mark_task_failed(&mut task, &err.to_string()).await;
+                    return Err(err);
+                }
+            }
         };
 
         self.storage.flush().await?;

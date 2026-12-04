@@ -276,7 +276,10 @@ async fn disk_error_not_swallowed_and_upload_small_and_big() {
         .await
         .expect("small upload");
     assert!(!up_small.descriptor.is_big);
-    assert!(!up_small.descriptor.md5_checksum.is_empty());
+    assert_eq!(
+        up_small.descriptor.md5_checksum,
+        format!("{:x}", md5::compute(&small_bytes))
+    );
     let (got_small, is_big_srv) = cluster
         .get_uploaded_file(up_small.descriptor.file_id)
         .await
