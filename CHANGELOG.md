@@ -6,6 +6,10 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+### Added
+
+- `docs/agent-skill/SKILL.md`, a model-invoked skill that gives coding agents (Claude Code, Codex, and others) the common `tdln` recipes, the rule that global flags precede the subcommand, and a troubleshooting table, so they stop guessing flags when asked to move Telegram media. `docs/README.md` and `docs/zh/README.md` index it.
+
 ### Fixed
 
 - `FLOOD_PREMIUM_WAIT`, Telegram's speed limit for accounts without Premium, no longer counts toward the flood-wait retry limit. Downloads, uploads, and `dl --serve` reads wait it out and carry on, as Telegram's API docs require, instead of failing with a rate-limit error after a few waits on one chunk. Plain `FLOOD_WAIT` keeps its limit.

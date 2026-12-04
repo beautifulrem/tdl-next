@@ -25,6 +25,10 @@ Documentation for **tdl-next**, the Rust Telegram transfer toolkit (CLI binary *
 - [Testing](testing.md) — Unit, integration, offline `tdl-mock-dc` E2E, and opt-in live Telegram test suites.
 - [Releasing](releasing.md) — Tagging, Linux glibc 2.28 builds, GHCR multi-arch images, SLSA attestations, and OIDC npm publishing.
 
+## For AI agents
+
+- [Agent skill](agent-skill/SKILL.md) — A model-invoked `SKILL.md` (English only) that hands Claude Code, Codex, and other coding agents the recipes, the global-flag placement rule, and the troubleshooting table for driving `tdln`; copy it into the agent's skill directory.
+
 ## Project policies
 
 - [Contributing](../CONTRIBUTING.md) · [Security policy](../SECURITY.md) · [Changelog](../CHANGELOG.md) · [English README](../README.md) · [简体中文 README](../README_zh.md)

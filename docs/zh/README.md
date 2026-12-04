@@ -27,6 +27,10 @@
 - [测试](testing.md)：单元测试、集成测试、离线 `tdl-mock-dc` 端到端测试与可选的真实 Telegram 测试。
 - [发布流程](releasing.md)：打标签、Linux glibc 2.28 构建、GHCR 多架构镜像、SLSA 证明与基于 OIDC 的 npm 发布。
 
+## 供 AI 代理使用
+
+- [代理技能](../agent-skill/SKILL.md)：供 Claude Code、Codex 等编码代理读取的 `SKILL.md`（目前仅英文），整理 `tdln` 的常用配方、全局参数位置约束与排障表，复制到代理的技能目录即可生效。
+
 ## 项目规范
 
 - [参与贡献](contributing.md) · [安全策略](security-policy.md) · [更新日志（英文）](../../CHANGELOG.md) · [English README](../../README.md) · [简体中文 README](../../README_zh.md)
