@@ -1,5 +1,3 @@
-use std::path::Path;
-
 use tdl_core::{ChunkAlign, ChunkBitmap, ChunkSpec, ONE_MIB, validate_download_chunk};
 use tdl_protocol::{FileLocation, MAX_DOWNLOAD_CHUNK_SIZE, MediaSummary};
 
@@ -46,46 +44,6 @@ pub(super) fn clamp_unknown_size_limit(
     let lim = cand as i32;
     validate_download_chunk(offset, lim, precise)?;
     Ok(lim)
-}
-
-pub(super) fn validate_existing_part_for_resume(
-    part_path: &Path,
-    expected_total_size: u64,
-    bitmap: &ChunkBitmap,
-    expected_crc: Option<u32>,
-) -> bool {
-    if bitmap.completed_bytes() == 0 {
-        return false;
-    }
-    let Ok(meta) = std::fs::symlink_metadata(part_path) else {
-        return false;
-    };
-    if meta.file_type().is_symlink() || !meta.is_file() {
-        return false;
-    }
-    let disk_len = meta.len();
-    let max_recorded_end = bitmap.ranges().last().map(|r| r.end).unwrap_or(0);
-    if (expected_total_size > 0 && disk_len > expected_total_size) || disk_len < max_recorded_end {
-        return false;
-    }
-    let header_len = 4096u64.min(bitmap.total_size());
-    if header_len > 0 && bitmap.contains_range(0, header_len) {
-        let Some(crc) = expected_crc else {
-            return false;
-        };
-        use std::io::Read as _;
-        let Ok(mut f) = std::fs::File::open(part_path) else {
-            return false;
-        };
-        let mut buf = vec![0u8; header_len as usize];
-        if f.read_exact(&mut buf).is_err() {
-            return false;
-        }
-        if tdl_storage::compute_part_header_crc32(&buf) != crc {
-            return false;
-        }
-    }
-    true
 }
 
 pub(crate) fn select_matching_media(

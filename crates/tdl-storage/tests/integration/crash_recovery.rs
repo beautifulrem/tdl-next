@@ -518,6 +518,35 @@ async fn reconcile_handles_missing_corrupt_finalized_and_symlink_part_files() {
     storage.shutdown().await.expect("shutdown");
 }
 
+#[tokio::test]
+async fn reconcile_resets_a_recorded_header_without_a_checksum() {
+    let tmp = tempdir().expect("tempdir");
+    let storage = StorageHandle::open_in_dir(&tmp.path().join("state"))
+        .await
+        .expect("open");
+    let part = tmp.path().join("header.part");
+    fs::write(&part, [42u8; 4096]).expect("write partial data");
+    let mut task = TransferTask::new(Namespace::default(), TransferKind::Download, 8192, 100);
+    task.staging_path = Some(part);
+    storage.upsert_task(&task).await.expect("upsert");
+    storage
+        .mark_chunk_done(task.id, 8192, 0, 4096, None, 110)
+        .await
+        .expect("mark");
+    let report = storage.reconcile_on_startup(500).await.expect("reconcile");
+    assert!(report.bitmaps_reset.contains(&task.id));
+    assert_eq!(
+        storage
+            .get_resume_bitmap(task.id)
+            .await
+            .expect("read bitmap")
+            .expect("bitmap")
+            .completed_bytes(),
+        0
+    );
+    storage.shutdown().await.expect("shutdown");
+}
+
 fn history_states(db_path: &Path, task_id: TransferId) -> Vec<String> {
     let conn = rusqlite::Connection::open(db_path).expect("ext open");
     let mut stmt = conn

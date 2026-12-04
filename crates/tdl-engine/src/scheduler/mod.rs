@@ -25,7 +25,6 @@ use crate::events::EngineEvent;
 use crate::pool::DcPoolCoordinator;
 use crate::takeout::TakeoutLease;
 use crate::transfer_lock::{acquire_shared_transfer_lock, transfer_lock_path};
-use resume::validate_existing_part_for_resume;
 
 /// Kernel download execution request.
 #[derive(Debug, Clone)]
@@ -231,19 +230,19 @@ impl TransferKernel {
                 .await?
                 .unwrap_or_else(|| (existing.bitmap.clone(), None));
 
-            let valid_part = validate_existing_part_for_resume(
-                paths.part_path.as_path(),
-                known_size,
-                &stored_bm,
-                stored_crc,
-            );
-
             existing.media = Some(req.media.clone());
             existing.destination = Some(paths.final_path.as_path().to_path_buf());
             existing.staging_path = Some(paths.part_path.as_path().to_path_buf());
             existing.updated_at_ms = now_ms;
 
-            if valid_part && stored_bm.total_size() == known_size && known_size > 0 {
+            if known_size > 0
+                && stored_bm.total_size() == known_size
+                && tdl_storage::validate_part_for_resume(
+                    paths.part_path.as_path(),
+                    &stored_bm,
+                    stored_crc,
+                )
+            {
                 existing.bitmap = stored_bm;
                 self.storage
                     .upsert_task_with_crc(&existing, stored_crc)

@@ -1,10 +1,8 @@
-use std::fs::File;
+use std::fs::{File, Metadata};
 use std::io::{ErrorKind, Read};
 use std::path::Path;
 
-use tdl_core::{TransferKind, TransferState};
-
-use tdl_core::TransferId;
+use tdl_core::{ChunkBitmap, TransferId, TransferKind, TransferState};
 
 use crate::error::StorageError;
 use crate::handle::StorageHandle;
@@ -153,7 +151,7 @@ async fn pause_interrupted(
 fn inspect_download_paths(
     staging_path: Option<&Path>,
     destination: Option<&Path>,
-    bitmap: &tdl_core::ChunkBitmap,
+    bitmap: &ChunkBitmap,
     part_header_crc32: Option<u32>,
 ) -> FsInspection {
     if is_symlink_or_dir(staging_path) || is_symlink_or_dir(destination) {
@@ -194,32 +192,48 @@ fn inspect_download_paths(
         return FsInspection::UnsafePath;
     }
 
-    let disk_len = meta.len();
+    if part_progress_matches(part, &meta, bitmap, part_header_crc32) {
+        FsInspection::KeepBitmap
+    } else {
+        FsInspection::ResetBitmap
+    }
+}
+
+fn part_progress_matches(
+    part: &Path,
+    meta: &Metadata,
+    bitmap: &ChunkBitmap,
+    expected_crc: Option<u32>,
+) -> bool {
     let total_size = bitmap.total_size();
-    let max_recorded_end = bitmap.ranges().last().map(|r| r.end).unwrap_or(0);
-
-    if disk_len > total_size || disk_len < max_recorded_end {
-        return FsInspection::ResetBitmap;
+    let Some(last) = bitmap.ranges().last() else {
+        return false;
+    };
+    if !meta.is_file() || meta.len() > total_size || meta.len() < last.end {
+        return false;
     }
-
-    if let Some(expected_crc) = part_header_crc32 {
-        let header_len = 4096u64.min(total_size);
-        if header_len > 0 && bitmap.contains_range(0, header_len) {
-            let to_read = usize::try_from(header_len.min(disk_len)).unwrap_or(4096);
-            let mut buf = vec![0u8; to_read];
-            let Ok(mut f) = File::open(part) else {
-                return FsInspection::ResetBitmap;
-            };
-            if f.read_exact(&mut buf).is_err() {
-                return FsInspection::ResetBitmap;
-            }
-            if compute_part_header_crc32(&buf) != expected_crc {
-                return FsInspection::ResetBitmap;
-            }
-        }
+    let header_len = total_size.min(4096) as usize;
+    if !bitmap.contains_range(0, header_len as u64) {
+        return true;
     }
+    let Some(expected_crc) = expected_crc else {
+        return false;
+    };
+    let mut header = [0u8; 4096];
+    File::open(part)
+        .and_then(|mut file| file.read_exact(&mut header[..header_len]))
+        .is_ok()
+        && compute_part_header_crc32(&header[..header_len]) == expected_crc
+}
 
-    FsInspection::KeepBitmap
+/// Checks that the staging file matches its recorded ranges and completed header checksum.
+pub fn validate_part_for_resume(
+    part: &Path,
+    bitmap: &ChunkBitmap,
+    expected_crc: Option<u32>,
+) -> bool {
+    std::fs::symlink_metadata(part)
+        .is_ok_and(|meta| part_progress_matches(part, &meta, bitmap, expected_crc))
 }
 
 fn is_symlink_or_dir(path: Option<&Path>) -> bool {
