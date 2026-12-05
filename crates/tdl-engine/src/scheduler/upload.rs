@@ -33,6 +33,8 @@ struct UploadResumeState {
     part_size: i32,
     #[serde(default)]
     mtime_secs: Option<i64>,
+    #[serde(default)]
+    mtime_subsec_nanos: Option<u32>,
 }
 
 struct UploadSharedState {
@@ -82,11 +84,12 @@ impl TransferKernel {
                 "cannot upload empty 0-byte file".to_string(),
             ));
         }
-        let src_mtime_secs = meta
+        let src_mtime = meta
             .modified()
             .ok()
-            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
-            .map(|d| d.as_secs() as i64);
+            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok());
+        let src_mtime_secs = src_mtime.map(|d| d.as_secs() as i64);
+        let src_mtime_subsec_nanos = src_mtime.map(|d| d.subsec_nanos());
 
         let now_ms = now_unix_ms();
         let mut part_size = self.config.app.part_size.clamp(1024, MAX_UPLOAD_PART_SIZE);
@@ -121,6 +124,9 @@ impl TransferKernel {
                     task.destination.as_deref() == Some(req.source_path.as_path())
                         && task.bitmap.total_size() == total_size
                         && state.mtime_secs.is_none_or(|m| Some(m) == src_mtime_secs)
+                        && state
+                            .mtime_subsec_nanos
+                            .is_none_or(|ns| Some(ns) == src_mtime_subsec_nanos)
                         && state.file_id > 0
                         && validate_upload_part(state.part_size, false).is_ok()
                 })
@@ -147,6 +153,7 @@ impl TransferKernel {
                 file_id: uuid::Uuid::new_v4().to_u128_le() as i64 & i64::MAX,
                 part_size,
                 mtime_secs: src_mtime_secs,
+                mtime_subsec_nanos: src_mtime_subsec_nanos,
             };
             let json = serde_json::to_string(&state).map_err(|e| EngineError::Io(e.to_string()))?;
             // A crash must not pair either file ID with the other file's recorded parts.

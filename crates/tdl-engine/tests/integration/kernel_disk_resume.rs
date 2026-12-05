@@ -1,3 +1,4 @@
+use std::io::Write as _;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, UNIX_EPOCH};
@@ -229,6 +230,88 @@ async fn resuming_upload_with_a_different_path_sends_every_part() {
             .expect("task")
             .destination,
         Some(replacement)
+    );
+    engine.shutdown().await.expect("shutdown");
+    backend.shutdown().await;
+}
+
+#[tokio::test]
+async fn resuming_upload_restarts_after_same_second_source_change() {
+    let cluster = MockTelegramCluster::start().await;
+    let tmp = tempdir().expect("tempdir");
+    let data_dir = tmp.path().join("state");
+    let cfg = EngineConfig {
+        app: AppConfig {
+            data_dir: data_dir.clone(),
+            threads: 1,
+            ..AppConfig::default()
+        },
+        max_chunk_retries: 0,
+        ..EngineConfig::default()
+    };
+    let (engine, backend) = open_engine_with_config_in_dir(&cluster, &data_dir, cfg).await;
+    let path = tmp.path().join("same-second.bin");
+    let write_source = |payload: &[u8], millis| {
+        let mut file = std::fs::File::create(&path).expect("open source for writing");
+        file.write_all(payload).expect("write source");
+        let mtime = UNIX_EPOCH + Duration::from_secs(1_700_000_000) + Duration::from_millis(millis);
+        file.set_times(std::fs::FileTimes::new().set_modified(mtime))
+            .expect("set source mtime");
+        file.metadata()
+            .expect("source metadata")
+            .modified()
+            .expect("source mtime")
+            .duration_since(UNIX_EPOCH)
+            .expect("after epoch")
+    };
+    let old = vec![0x21; 2 * 524_288];
+    let new = vec![0x79; old.len()];
+    let old_time = write_source(&old, 100);
+    let task_id = TransferId::new();
+    let req = KernelUploadRequest {
+        task_id: Some(task_id),
+        namespace: Namespace::default(),
+        source_path: path.clone(),
+        upload_name: "same-second.bin".into(),
+        mime_type: "application/octet-stream".into(),
+        is_photo: false,
+        caption: String::new(),
+        restart: false,
+        pause_on_cancel: true,
+    };
+    cluster
+        .faults
+        .update(|f| f.drop_tcp_after_save_part_requests = Some(1))
+        .await;
+    let err = engine
+        .run_upload(req.clone(), engine.cancel_token())
+        .await
+        .expect_err("interrupt upload");
+    assert!(matches!(err, EngineError::Protocol(_)));
+    let task = engine
+        .get_task(task_id)
+        .await
+        .expect("load task")
+        .expect("persisted task");
+    assert_eq!(task.bitmap.completed_bytes(), 524_288);
+    let new_time = write_source(&new, 900);
+    assert_eq!(old_time.as_secs(), new_time.as_secs());
+    assert_ne!(
+        old_time, new_time,
+        "fixture requires subsecond filesystem timestamps"
+    );
+    let uploaded = engine
+        .run_upload(req, engine.cancel_token())
+        .await
+        .expect("upload edited source");
+    let (payload, _) = cluster
+        .get_uploaded_file(uploaded.descriptor.file_id)
+        .await
+        .expect("uploaded file");
+    assert_eq!(
+        Sha256::digest(payload),
+        Sha256::digest(&new),
+        "old parts must not survive"
     );
     engine.shutdown().await.expect("shutdown");
     backend.shutdown().await;
