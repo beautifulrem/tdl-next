@@ -71,7 +71,13 @@ Useful filters and naming: `-i mp4,mkv` allowlist, `-e` denylist (mutually exclu
 ```sh
 status=0
 tdln dl -f out.json -d ./out --jsonl > dl.jsonl || status=$?
-[ -s dl.jsonl ] && tail -n 1 dl.jsonl | jq '{completed: (.completed | length), failed}'
+if [ -s dl.jsonl ]; then
+  jq_status=0
+  tail -n 1 dl.jsonl | jq '{completed: (.completed | length), failed}' || jq_status=$?
+  if [ "$status" -eq 0 ]; then status=$jq_status; fi
+elif [ "$status" -eq 0 ]; then
+  status=1
+fi
 exit "$status"
 ```
 
