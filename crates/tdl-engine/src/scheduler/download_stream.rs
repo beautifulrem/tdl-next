@@ -135,12 +135,13 @@ impl TransferKernel {
                         task.bitmap = ChunkBitmap::new(offset);
                         task.bitmap.mark_range_done(0, offset)?;
                         task.updated_at_ms = now_ms;
-                        self.storage.upsert_task_with_crc(task, header_crc).await?;
-                        if offset > 0 {
-                            self.storage
-                                .mark_chunk_done(task.id, offset, 0, offset, header_crc, now_ms)
-                                .await?;
+                        if offset == 0
+                            && let Some(media) = task.media.as_mut()
+                        {
+                            // Startup recovery distinguishes an observed EOF from an unknown size.
+                            media.size = Some(0);
                         }
+                        self.storage.upsert_task_with_crc(task, header_crc).await?;
                         self.storage.flush().await?;
                         let dest = writer
                             .finalize(req.overwrite, mtime, self.config.disk.fsync_on_finalize)

@@ -37,6 +37,7 @@ pub(crate) async fn reconcile_storage(
                 .get_bitmap_with_crc(task.id)
                 .await?
                 .and_then(|(_, crc)| crc);
+            let confirmed_empty = task.media.as_ref().and_then(|media| media.size) == Some(0);
             let staging = task.staging_path.clone();
             let dest = task.destination.clone();
             let bitmap = task.bitmap.clone();
@@ -47,6 +48,7 @@ pub(crate) async fn reconcile_storage(
                     dest.as_deref(),
                     &bitmap,
                     part_header_crc32,
+                    confirmed_empty,
                 )
             })
             .await
@@ -152,6 +154,7 @@ fn inspect_download_paths(
     destination: Option<&Path>,
     bitmap: &ChunkBitmap,
     part_header_crc32: Option<u32>,
+    confirmed_empty: bool,
 ) -> FsInspection {
     if is_symlink_or_dir(staging_path) || is_symlink_or_dir(destination) {
         return FsInspection::UnsafePath;
@@ -168,6 +171,7 @@ fn inspect_download_paths(
         && let Ok(meta) = std::fs::symlink_metadata(dest)
         && meta.is_file()
         && meta.len() == bitmap.total_size()
+        && (bitmap.total_size() != 0 || confirmed_empty)
         && bitmap.is_complete()
     {
         return FsInspection::FinalizedComplete;

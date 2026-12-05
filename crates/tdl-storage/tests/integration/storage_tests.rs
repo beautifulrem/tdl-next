@@ -529,6 +529,33 @@ fn document_media(dc_id: i32, size: u64) -> tdl_core::MediaDescriptor {
 }
 
 #[tokio::test]
+async fn reconcile_only_finalizes_confirmed_empty_downloads() {
+    let tmp = tempdir().expect("tempdir");
+    let storage = StorageHandle::open_in_dir(tmp.path()).await.expect("open");
+    let empty_task = |file_name, size| {
+        let destination = tmp.path().join(file_name);
+        fs::write(&destination, []).expect("empty destination");
+        let mut media = document_media(1, 0);
+        media.size = size;
+        let mut task = TransferTask::new(Namespace::default(), TransferKind::Download, 0, 100);
+        task.state = TransferState::Running;
+        task.staging_path = Some(destination.with_extension("part"));
+        task.destination = Some(destination);
+        task.media = Some(media);
+        task
+    };
+    let unknown = empty_task("unknown.bin", None);
+    let confirmed = empty_task("empty.bin", Some(0));
+    storage.upsert_task(&unknown).await.expect("unknown");
+    storage.upsert_task(&confirmed).await.expect("confirmed");
+
+    let report = storage.reconcile_on_startup(200).await.expect("reconcile");
+    assert_eq!(report.paused_interrupted, [unknown.id]);
+    assert_eq!(report.finalized_completed, [confirmed.id]);
+    storage.shutdown().await.expect("shutdown");
+}
+
+#[tokio::test]
 async fn update_task_media_leaves_state_retry_fields_and_bitmap_alone() {
     let tmp = tempdir().expect("tempdir");
     let opts = StorageOptions {

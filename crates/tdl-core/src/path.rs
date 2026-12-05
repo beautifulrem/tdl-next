@@ -1,4 +1,4 @@
-use std::fs::{File, OpenOptions};
+use std::fs::File;
 use std::io::ErrorKind;
 use std::path::{Component, Path, PathBuf};
 
@@ -291,15 +291,11 @@ impl SafePath {
     }
 
     /// Creates parent directories safely, reverifies containment, and atomically creates a new file
-    /// with `create_new(true)` (`O_CREAT | O_EXCL`, refusing final-path symlinks).
+    /// for reading and writing. Existing files and final-path symlinks are refused.
     pub fn open_staged_new(&self) -> Result<File, CoreError> {
         self.create_parent_dirs_checked()?;
         self.reverify()?;
-        let file = OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&self.resolved_path)?;
-        Ok(file)
+        Ok(File::create_new(&self.resolved_path)?)
     }
 }
 
