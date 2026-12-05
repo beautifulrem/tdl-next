@@ -29,7 +29,7 @@
 
 ## 供 AI 代理使用
 
-- [代理技能](../agent-skill/SKILL.md)：供 Claude Code、Codex 等编码代理读取的 `SKILL.md`（目前仅英文），整理 `tdln` 的常用配方、全局参数位置约束与排障表，复制到代理的技能目录即可生效。
+- [代理技能](../../skills/tdl-next/SKILL.md)：符合 [Agent Skills](https://agentskills.io) 开放规范的 `SKILL.md`（仅英文），面向 Claude Code、Codex、Cursor、Pi 等编码代理，提供以 JSON 优先的 `tdln` 工作流、安全护栏与排障表。可通过 `npx skills add beautifulrem/tdl-next` 直接安装（通过 npm 安装 `tdl-next` 后也可用 `npx skills sync` 同步）。
 
 ## 项目规范
 

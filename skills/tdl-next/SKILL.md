@@ -1,0 +1,163 @@
+---
+name: tdl-next
+description: "Drives the tdln (tdl-next) CLI for Telegram media transfers and chat automation — downloading links/albums, exporting chats, filtered batch downloads, uploads, forwarding/cloning, local HTTP streaming (dl --serve), diagnostics, and encrypted backups. Use when downloading/uploading Telegram files, exporting a Telegram channel, forwarding or streaming Telegram media, or troubleshooting tdln. Do not use for Telegram Bot API code, legacy Go tdl, or editing tdl-next source."
+license: AGPL-3.0-only
+compatibility: Requires the tdln CLI binary (tdl-next) and network access to Telegram data centers or a configured proxy.
+---
+
+# tdl-next (`tdln`)
+
+`tdln` is the Rust rewrite of Go `tdl`. They coexist without sharing state: `tdln` never touches `~/.tdl`, `TDL_*` variables, or `_tdl` completions. Its own data lives in `~/.tdl-next` (`TDLN_DATA_DIR`), credentials live in the OS keychain or an `Argon2id` + `ChaCha20-Poly1305` vault (`TDLN_DISABLE_KEYRING=1` + `TDLN_VAULT_PASSPHRASE`), and chunk-level resume state lives in SQLite WAL.
+
+Global flags (`-n`/`--ns`, `-t`/`--threads`, `-l`/`--limit`, `--pool`, `--delay`, `--proxy`, `--ntp`, `--template`, `--json`, `--jsonl`, `--no-color`) work **before or after** the subcommand. Run `tdln <command> --help` for the authoritative flag list of the installed binary.
+
+## Automation contract
+
+- **Prefer `--json` or `--jsonl` over scraping human output.** `stdout` carries structured payloads only; `stderr` carries progress, prompts, and `error:` diagnostics.
+- **Exit codes:** `0` success, `1` general/partial failure (batch `dl` partial failures, unhealthy `doctor --strict`), `2` usage/config/EOF in non-interactive prompts, `3` auth, `4` network/proxy/bind, `5` storage/permission/restricted forward, `6` integrity/not found, `129`/`130`/`143` signals.
+- **Hand interactive commands to the user.** Never run `tdln login`, `tdln tui`, or interactive password prompts (`backup --encrypt` / `recover` without `TDLN_BACKUP_PASSPHRASE`) behind a non-interactive pipe where the user cannot scan a QR code or type a login code.
+
+## 1. Check readiness first
+
+Run non-interactive checks before any transfer (replace `default` with `-n <ns>` when targeting a named namespace):
+
+```sh
+tdln --version
+tdln doctor --strict --json
+tdln account ls --json
+```
+
+Ready when:
+- `tdln doctor --strict --json` exits `0` with `"healthy": true` (inspect `.secrets.active_backend`, `.secrets.keyring_probe_ok`, and `.network_probe` if degraded; on headless Linux with `TDLN_DISABLE_KEYRING=1`, `"active_backend": "encrypted_file"` with `"keyring_probe_ok": false` is normal as long as `"healthy": true`). On older `tdln <= 0.1.6` without `--version`/`--strict`, use `tdln version --json` and `tdln doctor --json` and check `.healthy == true`.
+- `tdln account ls --json` (which returns `[]` when signed out) contains an entry whose `.namespace` matches the target namespace (default `"default"`). An entry for a different namespace does not satisfy the check — go to Login.
+
+## 2. Login (interactive — hand to the user)
+
+Ask the user to run one of these in their terminal:
+
+```sh
+tdln login -T desktop   # import local Telegram Desktop session (read-only unless --logout-desktop)
+tdln login -T qr        # scan in Telegram mobile: Settings -> Devices -> Link Desktop Device
+tdln login -T code      # phone number + login code + optional 2FA password
+```
+
+- For `-T desktop`, pass `-d <PATH>` (`--desktop`) for a custom `tdata` location, and `--account-index <N>` or `--user-id <ID>` when multiple Desktop accounts exist (non-TTY EOF with multiple accounts exits `2`).
+- Isolate multiple accounts with `-n <namespace>` (e.g. `tdln -n work login -T qr`, then pass `-n work` on subsequent commands or set `TDLN_NS=work`).
+- System proxies (`ALL_PROXY` / `HTTPS_PROXY` / `HTTP_PROXY` and OS proxy settings whose port is listening) are picked up automatically. Override with `--proxy socks5://127.0.0.1:1080` or bypass with `--proxy direct` (`TDLN_NO_SYSTEM_PROXY=1`).
+- Done when `tdln account ls --json` includes the selected namespace.
+
+## 3. Download (`dl`)
+
+Input is one or more message URLs (`-u`) or exported JSON files (`-f`); output goes to `-d` (default `./downloads`, env `TDLN_DOWNLOAD_DIR`). Incomplete `.part` downloads resume automatically unless `--restart` is passed.
+
+```sh
+# Single message or full media album (--group expands albums)
+tdln dl -u https://t.me/telegram/458 -d ./downloads --group --json
+
+# Private channel post or channel comment thread (quote URLs containing ? or &)
+tdln dl -u "https://t.me/c/1234567890/42" -d ./downloads --json
+tdln dl -u "https://t.me/channel/100?comment=255" -d ./downloads --json
+
+# Filtered batch download with tuning flags (1-64 for -t, -l, --pool)
+tdln dl -f out.json -d ./media --mime video/ --max-size 524288000 --continue --skip-same -t 8 -l 4 --pool 8 --delay 500ms --json
+```
+
+Useful filters and naming: `-i mp4,mkv` allowlist, `-e` denylist (mutually exclusive with `-i`), `--mime`, `--min-size`, `--max-size` (media with unknown byte size bypasses size filters), `--desc`, `--skip-same`, `--overwrite`, `--restart`, `--template '{{ .DialogID }}_{{ .MessageID }}_{{ filenamify .FileName }}'` (cannot escape `-d`).
+
+### Safe batch automation with `--jsonl`
+
+`tdln dl --jsonl` emits one compact JSON object per completed file (`task_id`, `destination`, `total_bytes`, `resumed_bytes`) and **one final summary line** (`completed`, `skipped_*`, `failed`). Never pipe directly to `jq 'select(.destination != null)'`: that drops `.failed` and masks `tdln`'s exit code. Instead, capture the output and check `tdln`'s exit status first:
+
+```sh
+tdln dl -f out.json -d ./out --jsonl > dl.jsonl
+status=$?
+tail -n 1 dl.jsonl | jq '{completed: (.completed | length), failed}'
+```
+
+- Exit `0`: every requested item succeeded or was skipped cleanly; verify destination files and byte counts in the summary.
+- Exit `1` (partial failure): inspect `.failed` in the final JSONL line and rerun without `--restart` to resume unfinished items.
+- Other non-zero exit (total failure): `stdout` is empty; diagnose from `stderr` and the exit code.
+
+## 4. Export a chat, then batch-download (`chat`)
+
+```sh
+tdln chat ls --json | jq '.[] | {id, type, visible_name, username}'
+tdln chat export -c '@telegram' -T last -i 500 -o out.json --json
+```
+
+- `-T` selects range mode: `time` (default; Unix timestamps `-i start,end`, or omit `-i` for all), `id` (`-i start,end`), or `last` (`-i count`). Add `--all` for text-only messages, `--with-content` for text/date, `--raw` for raw JSON, or `--takeout` for Telegram Takeout.
+- Always quote `'@channel'` (mandatory on PowerShell, where bare `@channel` triggers splatting).
+- Done when `out.json` exists and the JSON output reports `exported_count > 0`.
+
+## 5. Upload (`up`)
+
+```sh
+tdln up -p ./videos -c me --json
+tdln up -p ./photos -c '@my_channel' --photo --group --json
+tdln up -p ./backup -c -1001234567890 --topic 12 --caption '<b>Nightly</b>' --json
+```
+
+- Omitting `-c` targets Saved Messages. `--group` batches up to 10 compatible items per album. `--caption` accepts Telegram HTML.
+- **Destructive flag guardrail:** `--rm` deletes local source files after Telegram confirms the send. Only pass `--rm` when the user explicitly asks to delete local sources.
+- Done when exit code is `0` and `(uploaded | length) + skipped_idempotent` matches the intended files (for new uploads, each `uploaded` entry carries non-empty `sent_message_ids`).
+
+## 6. Forward or clone (`fwd`)
+
+Preview batch forwards with `--dry-run --json` before sending:
+
+```sh
+tdln fwd --from out.json --to '@archive' --mode clone --drop-author --dry-run --json
+tdln fwd --from out.json --to '@archive' --mode clone --drop-author --json
+```
+
+- `direct` forwards server-side and automatically falls back to `clone` when the source restricts forwarding (`--edit` also forces `clone`).
+- Done when `dry_run_count` matches the planned scope, and after execution `forwarded_count + cloned_count` matches expectations.
+
+## 7. Stream without downloading (`dl --serve`)
+
+```sh
+tdln dl -u https://t.me/telegram/459 --serve --port 8080 --json
+```
+
+- Prints one compact JSON line immediately (`{"url":"http://127.0.0.1:8080","token":"...","allowlist_count":1}`) and stays running on `127.0.0.1` with Bearer auth and HTTP byte-range seeking at `/<dialog_id>/<message_id>` (positive raw MTProto `dialog_id`, not `-100...` Bot-API IDs). Fetch `<url>/` with `Authorization: Bearer <TOKEN>` to list exact allowlisted routes.
+- `--serve` accepts `-u`/`-f`, `--port`, and `--takeout` only; download filters, `--group`, and overwrite flags conflict with `--serve` and exit `2`, and sources with no downloadable media exit `2`.
+- Pass the printed token to the player, e.g. `mpv --http-header-fields="Authorization: Bearer <TOKEN>" "http://127.0.0.1:8080/<dialog_id>/459"`.
+- Done when `allowlist_count > 0` and the player starts and seeks; stop the background server process when playback ends.
+
+## 8. Encrypted backup and recovery (`backup` / `recover`)
+
+Credentials live in the OS keychain or local vault, so migrating machines requires either a backup or a fresh login.
+
+- **Interactive terminal (preferred for humans):**
+  ```sh
+  tdln backup --encrypt -d ./nightly.backup.tdln.enc
+  tdln recover -f ./nightly.backup.tdln.enc
+  ```
+  Both prompt for the passphrase with echo disabled on a TTY.
+- **Non-interactive / scripted:** supply `TDLN_BACKUP_PASSPHRASE` via environment rather than `--passphrase` on the command line (which exposes the secret in process lists and shell history):
+  ```sh
+  TDLN_BACKUP_PASSPHRASE="$PASS" tdln backup -d ./nightly.backup.tdln.enc --json
+  TDLN_BACKUP_PASSPHRASE="$PASS" tdln recover -f ./nightly.backup.tdln.enc --json
+  ```
+  Empty passphrases (including `TDLN_BACKUP_PASSPHRASE=""`) and non-TTY `recover` on an encrypted archive without a passphrase fail closed with exit `2`. If `--passphrase` must be used, warn the user that it appears in process arguments and shell history.
+- Done when `backup --json` reports `"encrypted": true` and `bytes_written > 0`, or `recover --json` lists the expected `namespaces_imported`.
+
+## 9. Updates and TUI (`update` / `tui`)
+
+- Check releases non-interactively with `tdln update --dry-run --json`. Standalone installs require `--yes` to apply updates non-interactively (omitting `--yes` on closed stdin exits `2`); package-manager installs (npm, Cargo, Homebrew, Docker) should be upgraded via that manager.
+- `tdln tui` requires a real interactive TTY (exits `2` under a pipe); instruct the user to run it directly (`1`-`6` switch views, `?` shows keys).
+
+## Gotchas & troubleshooting
+
+| Symptom | Fix |
+|---|---|
+| PowerShell splatting error on `-c @channel` | Quote the argument: `-c '@channel'`. |
+| `tdln` not found after install | Restart the shell so PATH updates, or run via `npx tdl-next`. |
+| Cannot connect to Telegram DC / proxy error | Run `tdln doctor --strict --json`, inspect `.network_probe`, then retry with explicit `--proxy <URL>` or `--proxy direct` (`TDLN_NO_SYSTEM_PROXY=1`). |
+| Clock-skew error | Pass `--ntp pool.ntp.org` (or set `TDLN_NTP`). |
+| `FLOOD_PREMIUM_WAIT` vs `FLOOD_WAIT` | `FLOOD_PREMIUM_WAIT` is Telegram's non-Premium speed cap; `tdln` waits it out automatically without burning retries, and higher `-t`/`-l` will not speed it up. For ordinary `FLOOD_WAIT`, add `--delay 1s` and lower `-l` and `--pool`. |
+| Download interrupted halfway | Rerun the same command (resume is automatic; `--continue` is explicit). Never pass `--restart` unless you want to discard `.part` progress. |
+| `tdln --version` rejected on an older binary | Binaries `<= 0.1.6` disabled `--version`; use `tdln version --json`. |
+| `tdln update` hangs or fails on restricted network | Upgrade via the package manager that installed `tdln`, or configure `--proxy`. |
+
+Full CLI reference: https://github.com/beautifulrem/tdl-next/blob/main/docs/cli.md

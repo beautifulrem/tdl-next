@@ -8,7 +8,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ### Added
 
-- `docs/agent-skill/SKILL.md`, a model-invoked skill that gives coding agents (Claude Code, Codex, and others) the common `tdln` recipes, the rule that global flags precede the subcommand, and a troubleshooting table, so they stop guessing flags when asked to move Telegram media. `docs/README.md` and `docs/zh/README.md` index it.
+- `skills/tdl-next/SKILL.md`, an [Agent Skills](https://agentskills.io)-compliant skill for coding agents (Claude Code, Codex, Cursor, Pi, and others) covering JSON-first `tdln` workflows, non-interactive guardrails, and troubleshooting. Installable via `npx skills add beautifulrem/tdl-next` and bundled in the `tdl-next` npm package, indexed from the English and Chinese docs.
 - `tdln --version` and `-V` print `tdln <version>` while keeping `tdln version` and `tdln update -v/--version <TAG>`.
 - `tdln doctor --strict` exits with code `1` when checks are unhealthy while still writing the full text or JSON report.
 - `TDLN_BACKUP_PASSPHRASE` passes a backup or recovery passphrase without putting it in command-line arguments (its value stays hidden in `--help`, and an empty value exits with code `2`).

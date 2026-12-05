@@ -27,7 +27,7 @@ Documentation for **tdl-next**, the Rust Telegram transfer toolkit (CLI binary *
 
 ## For AI agents
 
-- [Agent skill](agent-skill/SKILL.md) — A model-invoked `SKILL.md` (English only) that hands Claude Code, Codex, and other coding agents the recipes, the global-flag placement rule, and the troubleshooting table for driving `tdln`; copy it into the agent's skill directory.
+- [Agent skill](../skills/tdl-next/SKILL.md) — An [Agent Skills](https://agentskills.io) `SKILL.md` (English only) for Claude Code, Codex, Cursor, Pi, and compatible coding agents with JSON-first `tdln` workflows, safety guardrails, and troubleshooting. Install directly via `npx skills add beautifulrem/tdl-next` (or `npx skills sync` when `tdl-next` is installed via npm).
 
 ## Project policies
 

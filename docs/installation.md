@@ -161,6 +161,16 @@ tdln completion elvish > ~/.config/elvish/lib/tdln.elv
 tdln completion powershell >> $PROFILE
 ```
 
+## AI coding agent skill
+
+Install the bundled [Agent Skills](https://agentskills.io) definition (`skills/tdl-next/SKILL.md`) for Claude Code, Codex, Cursor, Pi, and compatible assistants:
+
+```sh
+npx skills add beautifulrem/tdl-next
+```
+
+If `tdl-next` is installed as an npm dependency, `npx skills sync` also picks up the bundled skill.
+
 ## Updating
 
 For standalone or script-installed binaries, `tdln update` (alias `upgrade`) verifies `tdln_checksums.txt` and atomically replaces the binary in place:

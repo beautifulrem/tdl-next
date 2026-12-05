@@ -7,3 +7,4 @@ mod inline_progress_tests;
 mod prompt_eof;
 mod pty_cli_tests;
 mod pty_signal_tests;
+mod skill_contract_tests;

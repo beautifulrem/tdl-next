@@ -133,7 +133,7 @@ Loopback benchmarks on an Apple M4 with byte-exact SHA-256 checks. Methodology a
 | | |
 |---|---|
 | **Getting started** | [Installation](docs/installation.md) · [Quickstart](docs/quickstart.md) · [Migrating from Go `tdl`](docs/migration.md) |
-| **Reference** | [CLI](docs/cli.md) · [Fullscreen TUI](docs/tui.md) · [Filtering & templates](docs/filtering-and-templates.md) |
+| **Reference** | [CLI](docs/cli.md) · [Fullscreen TUI](docs/tui.md) · [Filtering & templates](docs/filtering-and-templates.md) · [Agent skill](skills/tdl-next/SKILL.md) |
 | **Engineering** | [Architecture](docs/architecture.md) · [ADR 0001](docs/adr/0001-protocol-backend.md) · [Security design](docs/security.md) · [Benchmarks](docs/benchmarks.md) · [Testing](docs/testing.md) · [Releasing](docs/releasing.md) |
 
 All documentation is also available in [简体中文](docs/zh/README.md).
