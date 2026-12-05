@@ -59,6 +59,42 @@ pub(crate) struct AuthPreauthContext<'a> {
     pub(crate) reconnect_timeout: Option<Duration>,
 }
 
+async fn migrate_home_dc(
+    handle: &SenderPoolHandle,
+    session: &TdlSession,
+    old_dc: i32,
+    new_dc: i32,
+    disconnect_old: bool,
+    preauth: AuthPreauthContext<'_>,
+) -> Result<(), ProtocolError> {
+    if !session.has_dc_endpoint(new_dc)
+        && let Ok(tl::enums::Config::Config(cfg)) = invoke_dc_raw_with_timeout(
+            handle,
+            old_dc,
+            &tl::functions::help::GetConfig {},
+            preauth.reconnect_timeout,
+        )
+        .await
+    {
+        session.absorb_tl_config(&cfg);
+    }
+    if disconnect_old {
+        handle.disconnect_from_dc(old_dc);
+    }
+    ensure_dc_auth_key(
+        session,
+        new_dc,
+        None,
+        preauth.proxy_url,
+        preauth.test_dc_key,
+        preauth.use_ipv6,
+        preauth.reconnect_timeout,
+    )
+    .await?;
+    session.set_home_dc_id(new_dc);
+    Ok(())
+}
+
 pub(crate) async fn request_login_code_rpc(
     handle: &SenderPoolHandle,
     session: &TdlSession,
@@ -92,30 +128,9 @@ pub(crate) async fn request_login_code_rpc(
                 let new_dc = rpc.value.ok_or_else(|| {
                     ProtocolError::ProtocolViolation("PHONE_MIGRATE without DC id".to_string())
                 })? as i32;
-                if !session.has_dc_endpoint(new_dc)
-                    && let Ok(tl::enums::Config::Config(cfg)) = invoke_dc_raw_with_timeout(
-                        handle,
-                        home_dc,
-                        &tl::functions::help::GetConfig {},
-                        preauth.reconnect_timeout,
-                    )
-                    .await
-                {
-                    session.absorb_tl_config(&cfg);
-                }
-                handle.disconnect_from_dc(home_dc);
-                ensure_dc_auth_key(
-                    session,
-                    new_dc,
-                    None,
-                    preauth.proxy_url,
-                    preauth.test_dc_key,
-                    preauth.use_ipv6,
-                    preauth.reconnect_timeout,
-                )
-                .await?;
-                session.set_home_dc_id(new_dc);
-                invoke_dc_with_timeout(handle, new_dc, &req, preauth.reconnect_timeout).await?
+                let timeout = preauth.reconnect_timeout;
+                migrate_home_dc(handle, session, home_dc, new_dc, true, preauth).await?;
+                invoke_dc_with_timeout(handle, new_dc, &req, timeout).await?
             }
             Err(err) => return Err(ProtocolError::from_invocation_error(err)),
         };
@@ -235,8 +250,9 @@ pub(crate) async fn check_password_rpc(
     let g_b_owned = g_b.clone();
     let secure_random = pwd.secure_random.clone();
     let mut pw_owned = password.to_vec();
+    let needs_validation = !initial_valid;
     let (m1, g_a) = tokio::task::spawn_blocking(move || {
-        let res = if !check_p_and_g(&p_owned, &g_val) {
+        let res = if needs_validation && !check_p_and_g(&p_owned, &g_val) {
             Err(ProtocolError::ProtocolViolation(
                 "invalid 2FA DH parameters from server".to_string(),
             ))
@@ -289,7 +305,7 @@ pub(crate) async fn export_login_token_rpc(
         except_ids: except_ids.to_vec(),
     };
     let res = invoke_dc_with_timeout(handle, home_dc, &req, reconnect_timeout).await?;
-    map_login_token(session, res)
+    map_login_token(res)
 }
 
 pub(crate) async fn import_login_token_rpc(
@@ -300,39 +316,16 @@ pub(crate) async fn import_login_token_rpc(
     preauth: AuthPreauthContext<'_>,
 ) -> Result<QrLoginStep, ProtocolError> {
     let old_home_dc = session.home_dc_id();
-    if !session.has_dc_endpoint(dc_id)
-        && let Ok(tl::enums::Config::Config(cfg)) = invoke_dc_raw_with_timeout(
-            handle,
-            old_home_dc,
-            &tl::functions::help::GetConfig {},
-            preauth.reconnect_timeout,
-        )
-        .await
-    {
-        session.absorb_tl_config(&cfg);
-    }
-    ensure_dc_auth_key(
-        session,
-        dc_id,
-        None,
-        preauth.proxy_url,
-        preauth.test_dc_key,
-        preauth.use_ipv6,
-        preauth.reconnect_timeout,
-    )
-    .await?;
-    session.set_home_dc_id(dc_id);
+    let timeout = preauth.reconnect_timeout;
+    migrate_home_dc(handle, session, old_home_dc, dc_id, false, preauth).await?;
     let req = tl::functions::auth::ImportLoginToken {
         token: token.to_vec(),
     };
-    let res = invoke_dc_with_timeout(handle, dc_id, &req, preauth.reconnect_timeout).await?;
-    map_login_token(session, res)
+    let res = invoke_dc_with_timeout(handle, dc_id, &req, timeout).await?;
+    map_login_token(res)
 }
 
-fn map_login_token(
-    _session: &TdlSession,
-    res: tl::enums::auth::LoginToken,
-) -> Result<QrLoginStep, ProtocolError> {
+fn map_login_token(res: tl::enums::auth::LoginToken) -> Result<QrLoginStep, ProtocolError> {
     match res {
         tl::enums::auth::LoginToken::Token(t) => {
             let login_url = format_qr_login_url(&t.token);

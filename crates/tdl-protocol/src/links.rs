@@ -37,20 +37,7 @@ pub struct ParsedLink {
 /// - `telegram.me/...`, `telegram.dog/...`, schemeless `t.me/...`, trailing slashes
 /// - `tg://resolve?domain=<user>&post=<id>` and `tg://privatepost?channel=<id>&post=<id>`
 pub fn parse_link(input: &str) -> Result<ParsedLink, ProtocolError> {
-    let trimmed = input.trim();
-    if trimmed.is_empty() {
-        return Err(ProtocolError::InvalidLink("empty link".to_string()));
-    }
-
-    let normalized = if trimmed.contains("://") {
-        trimmed.to_string()
-    } else {
-        format!("https://{trimmed}")
-    };
-
-    let url = Url::parse(&normalized)
-        .map_err(|e| ProtocolError::InvalidLink(format!("malformed URL '{input}': {e}")))?;
-
+    let (normalized, url) = normalize_and_parse_url(input, "empty link")?;
     match url.scheme() {
         "tg" => parse_tg_uri(&url, input),
         "http" | "https" => parse_http_tme(&url, &normalized, input),
@@ -76,20 +63,7 @@ pub fn parse_peer_url(input: &str) -> Result<LinkTarget, ProtocolError> {
         return Ok(parsed.target);
     }
 
-    let trimmed = input.trim();
-    if trimmed.is_empty() {
-        return Err(ProtocolError::InvalidLink("empty peer URL".to_string()));
-    }
-
-    let normalized = if trimmed.contains("://") {
-        trimmed.to_string()
-    } else {
-        format!("https://{trimmed}")
-    };
-
-    let url = Url::parse(&normalized)
-        .map_err(|e| ProtocolError::InvalidLink(format!("malformed URL '{input}': {e}")))?;
-
+    let (normalized, url) = normalize_and_parse_url(input, "empty peer URL")?;
     match url.scheme() {
         "tg" => parse_tg_peer_uri(&url, input),
         "http" | "https" => parse_http_peer_tme(&url, &normalized, input),
@@ -97,6 +71,21 @@ pub fn parse_peer_url(input: &str) -> Result<LinkTarget, ProtocolError> {
             "unsupported scheme '{other}' in '{input}'"
         ))),
     }
+}
+
+fn normalize_and_parse_url(input: &str, empty_msg: &str) -> Result<(String, Url), ProtocolError> {
+    let trimmed = input.trim();
+    if trimmed.is_empty() {
+        return Err(ProtocolError::InvalidLink(empty_msg.to_string()));
+    }
+    let normalized = if trimmed.contains("://") {
+        trimmed.to_string()
+    } else {
+        format!("https://{trimmed}")
+    };
+    let url = Url::parse(&normalized)
+        .map_err(|e| ProtocolError::InvalidLink(format!("malformed URL '{input}': {e}")))?;
+    Ok((normalized, url))
 }
 
 fn reject_port_or_userinfo(
@@ -138,33 +127,55 @@ fn validate_tg_authority(url: &Url, raw: &str) -> Result<String, ProtocolError> 
     Ok(host)
 }
 
-fn parse_tg_peer_uri(url: &Url, raw: &str) -> Result<LinkTarget, ProtocolError> {
+struct TgQuery {
+    host: String,
+    domain: Option<String>,
+    channel: Option<i64>,
+    post: Option<i32>,
+    thread_id: Option<i32>,
+    comment_id: Option<i32>,
+    single: bool,
+}
+
+fn parse_tg_query(url: &Url, raw: &str) -> Result<TgQuery, ProtocolError> {
     let host = validate_tg_authority(url, raw)?;
-    let mut domain: Option<String> = None;
-    let mut channel: Option<i64> = None;
+    let mut query = TgQuery {
+        host,
+        domain: None,
+        channel: None,
+        post: None,
+        thread_id: None,
+        comment_id: None,
+        single: false,
+    };
 
     for (k, v) in url.query_pairs() {
         match k.as_ref() {
-            "domain" if !v.is_empty() => domain = Some(v.into_owned()),
+            "domain" if !v.is_empty() => query.domain = Some(v.into_owned()),
             "channel" if !v.is_empty() => {
-                channel = Some(parse_positive_i64(&v, "channel", raw)?);
+                query.channel = Some(parse_positive::<i64>(&v, "channel", raw)?);
             }
             "post" if !v.is_empty() => {
-                parse_positive_i32(&v, "post", raw)?;
+                query.post = Some(parse_positive::<i32>(&v, "post", raw)?);
             }
             "thread" if !v.is_empty() => {
-                parse_positive_i32(&v, "thread", raw)?;
+                query.thread_id = Some(parse_positive::<i32>(&v, "thread", raw)?);
             }
             "comment" if !v.is_empty() => {
-                parse_positive_i32(&v, "comment", raw)?;
+                query.comment_id = Some(parse_positive::<i32>(&v, "comment", raw)?);
             }
+            "single" => query.single = parse_single_flag(&v),
             _ => {}
         }
     }
+    Ok(query)
+}
 
-    match host.as_str() {
+fn parse_tg_peer_uri(url: &Url, raw: &str) -> Result<LinkTarget, ProtocolError> {
+    let q = parse_tg_query(url, raw)?;
+    match q.host.as_str() {
         "resolve" => {
-            let raw_username = domain.ok_or_else(|| {
+            let raw_username = q.domain.ok_or_else(|| {
                 ProtocolError::InvalidLink(format!("tg://resolve missing 'domain' in '{raw}'"))
             })?;
             Ok(LinkTarget::Username(clean_peer_username(
@@ -173,7 +184,7 @@ fn parse_tg_peer_uri(url: &Url, raw: &str) -> Result<LinkTarget, ProtocolError> 
             )?))
         }
         "privatepost" => {
-            let ch_id = channel.ok_or_else(|| {
+            let ch_id = q.channel.ok_or_else(|| {
                 ProtocolError::InvalidLink(format!("tg://privatepost missing 'channel' in '{raw}'"))
             })?;
             Ok(LinkTarget::ChannelId(ch_id))
@@ -211,8 +222,7 @@ fn parse_http_peer_tme(
         .unwrap_or_default();
 
     match segments.as_slice() {
-        [user] => Ok(LinkTarget::Username(clean_peer_username(user, raw)?)),
-        ["s", user] => Ok(LinkTarget::Username(clean_peer_username(user, raw)?)),
+        [user] | ["s", user] => Ok(LinkTarget::Username(clean_peer_username(user, raw)?)),
         ["c", _] | ["c", _, _] => Err(ProtocolError::InvalidLink(format!(
             "incomplete channel link in '{raw}'"
         ))),
@@ -223,70 +233,51 @@ fn parse_http_peer_tme(
 }
 
 fn parse_tg_uri(url: &Url, raw: &str) -> Result<ParsedLink, ProtocolError> {
-    let host = validate_tg_authority(url, raw)?;
-    let mut domain: Option<String> = None;
-    let mut channel: Option<i64> = None;
-    let mut post: Option<i32> = None;
-    let mut thread_id: Option<i32> = None;
-    let mut comment_id: Option<i32> = None;
-    let mut single = false;
-
-    for (k, v) in url.query_pairs() {
-        match k.as_ref() {
-            "domain" if !v.is_empty() => domain = Some(v.into_owned()),
-            "channel" if !v.is_empty() => {
-                channel = Some(parse_positive_i64(&v, "channel", raw)?);
-            }
-            "post" if !v.is_empty() => {
-                post = Some(parse_positive_i32(&v, "post", raw)?);
-            }
-            "thread" if !v.is_empty() => {
-                thread_id = Some(parse_positive_i32(&v, "thread", raw)?);
-            }
-            "comment" if !v.is_empty() => {
-                comment_id = Some(parse_positive_i32(&v, "comment", raw)?);
-            }
-            "single" => single = parse_single_flag(&v),
-            _ => {}
-        }
-    }
-
-    match host.as_str() {
+    let q = parse_tg_query(url, raw)?;
+    let (target, host_label) = match q.host.as_str() {
         "resolve" => {
-            let raw_username = domain.ok_or_else(|| {
+            let raw_username = q.domain.ok_or_else(|| {
                 ProtocolError::InvalidLink(format!("tg://resolve missing 'domain' in '{raw}'"))
             })?;
-            let username = clean_username(&raw_username, raw)?;
-            let message_id = post.ok_or_else(|| {
-                ProtocolError::InvalidLink(format!("tg://resolve missing 'post' in '{raw}'"))
-            })?;
-            Ok(ParsedLink {
-                target: LinkTarget::Username(username),
-                message_id,
-                topic_id: None,
-                thread_id,
-                comment_id,
-                single,
-            })
+            (
+                LinkTarget::Username(clean_username(&raw_username, raw)?),
+                "resolve",
+            )
         }
         "privatepost" => {
-            let ch_id = channel.ok_or_else(|| {
+            let ch_id = q.channel.ok_or_else(|| {
                 ProtocolError::InvalidLink(format!("tg://privatepost missing 'channel' in '{raw}'"))
             })?;
-            let message_id = post.ok_or_else(|| {
-                ProtocolError::InvalidLink(format!("tg://privatepost missing 'post' in '{raw}'"))
-            })?;
-            Ok(ParsedLink {
-                target: LinkTarget::ChannelId(ch_id),
-                message_id,
-                topic_id: None,
-                thread_id,
-                comment_id,
-                single,
-            })
+            (LinkTarget::ChannelId(ch_id), "privatepost")
         }
-        other => Err(ProtocolError::InvalidLink(format!(
-            "unsupported tg:// host '{other}' in '{raw}'"
+        other => {
+            return Err(ProtocolError::InvalidLink(format!(
+                "unsupported tg:// host '{other}' in '{raw}'"
+            )));
+        }
+    };
+    let message_id = q.post.ok_or_else(|| {
+        ProtocolError::InvalidLink(format!("tg://{host_label} missing 'post' in '{raw}'"))
+    })?;
+    Ok(ParsedLink {
+        target,
+        message_id,
+        topic_id: None,
+        thread_id: q.thread_id,
+        comment_id: q.comment_id,
+        single: q.single,
+    })
+}
+
+fn parse_topic_and_msg(rest: &[&str], raw: &str) -> Result<(Option<i32>, i32), ProtocolError> {
+    match rest {
+        [msg_str] => Ok((None, parse_positive::<i32>(msg_str, "message_id", raw)?)),
+        [topic_str, msg_str] => Ok((
+            Some(parse_positive::<i32>(topic_str, "topic_id", raw)?),
+            parse_positive::<i32>(msg_str, "message_id", raw)?,
+        )),
+        _ => Err(ProtocolError::InvalidLink(format!(
+            "unrecognized Telegram message path in '{raw}'"
         ))),
     }
 }
@@ -300,10 +291,10 @@ fn parse_http_tme(url: &Url, normalized: &str, raw: &str) -> Result<ParsedLink, 
     for (k, v) in url.query_pairs() {
         match k.as_ref() {
             "thread" if !v.is_empty() => {
-                thread_id = Some(parse_positive_i32(&v, "thread", raw)?);
+                thread_id = Some(parse_positive::<i32>(&v, "thread", raw)?);
             }
             "comment" if !v.is_empty() => {
-                comment_id = Some(parse_positive_i32(&v, "comment", raw)?);
+                comment_id = Some(parse_positive::<i32>(&v, "comment", raw)?);
             }
             "single" => single = parse_single_flag(&v),
             _ => {}
@@ -315,97 +306,38 @@ fn parse_http_tme(url: &Url, normalized: &str, raw: &str) -> Result<ParsedLink, 
         .map(|s| s.filter(|seg| !seg.is_empty()).collect())
         .unwrap_or_default();
 
-    match segments.as_slice() {
-        // t.me/c/<channel_id>/<msg_id>
-        ["c", ch_str, msg_str] => {
-            let ch_id = parse_positive_i64(ch_str, "channel_id", raw)?;
-            let message_id = parse_positive_i32(msg_str, "message_id", raw)?;
-            Ok(ParsedLink {
-                target: LinkTarget::ChannelId(ch_id),
-                message_id,
-                topic_id: None,
-                thread_id,
-                comment_id,
-                single,
-            })
+    let (target, rest) = match segments.as_slice() {
+        ["c", ch_str, rest @ ..] if matches!(rest.len(), 1 | 2) => (
+            LinkTarget::ChannelId(parse_positive::<i64>(ch_str, "channel_id", raw)?),
+            rest,
+        ),
+        ["s", user, rest @ ..] if matches!(rest.len(), 1 | 2) => {
+            (LinkTarget::Username(clean_username(user, raw)?), rest)
         }
-        // t.me/c/<channel_id>/<topic_id>/<msg_id>
-        ["c", ch_str, topic_str, msg_str] => {
-            let ch_id = parse_positive_i64(ch_str, "channel_id", raw)?;
-            let topic_id = parse_positive_i32(topic_str, "topic_id", raw)?;
-            let message_id = parse_positive_i32(msg_str, "message_id", raw)?;
-            Ok(ParsedLink {
-                target: LinkTarget::ChannelId(ch_id),
-                message_id,
-                topic_id: Some(topic_id),
-                thread_id,
-                comment_id,
-                single,
-            })
-        }
-        // t.me/s/<username>/<msg_id>
-        ["s", user, msg_str] => {
-            let clean = clean_username(user, raw)?;
-            let message_id = parse_positive_i32(msg_str, "message_id", raw)?;
-            Ok(ParsedLink {
-                target: LinkTarget::Username(clean),
-                message_id,
-                topic_id: None,
-                thread_id,
-                comment_id,
-                single,
-            })
-        }
-        // t.me/s/<username>/<topic_id>/<msg_id>
-        ["s", user, topic_str, msg_str] => {
-            let clean = clean_username(user, raw)?;
-            let topic_id = parse_positive_i32(topic_str, "topic_id", raw)?;
-            let message_id = parse_positive_i32(msg_str, "message_id", raw)?;
-            Ok(ParsedLink {
-                target: LinkTarget::Username(clean),
-                message_id,
-                topic_id: Some(topic_id),
-                thread_id,
-                comment_id,
-                single,
-            })
-        }
-        // t.me/<username>/<msg_id>
-        [user, msg_str] => {
-            if *user == "c" || *user == "s" {
+        [user, rest @ ..] if matches!(rest.len(), 1 | 2) => {
+            if rest.len() == 1 && (*user == "c" || *user == "s") {
                 return Err(ProtocolError::InvalidLink(format!(
                     "missing message ID in '{raw}'"
                 )));
             }
-            let clean = clean_username(user, raw)?;
-            let message_id = parse_positive_i32(msg_str, "message_id", raw)?;
-            Ok(ParsedLink {
-                target: LinkTarget::Username(clean),
-                message_id,
-                topic_id: None,
-                thread_id,
-                comment_id,
-                single,
-            })
+            (LinkTarget::Username(clean_username(user, raw)?), rest)
         }
-        // t.me/<username>/<topic_id>/<msg_id>
-        [user, topic_str, msg_str] => {
-            let clean = clean_username(user, raw)?;
-            let topic_id = parse_positive_i32(topic_str, "topic_id", raw)?;
-            let message_id = parse_positive_i32(msg_str, "message_id", raw)?;
-            Ok(ParsedLink {
-                target: LinkTarget::Username(clean),
-                message_id,
-                topic_id: Some(topic_id),
-                thread_id,
-                comment_id,
-                single,
-            })
+        _ => {
+            return Err(ProtocolError::InvalidLink(format!(
+                "unrecognized Telegram message path in '{raw}'"
+            )));
         }
-        _ => Err(ProtocolError::InvalidLink(format!(
-            "unrecognized Telegram message path in '{raw}'"
-        ))),
-    }
+    };
+
+    let (topic_id, message_id) = parse_topic_and_msg(rest, raw)?;
+    Ok(ParsedLink {
+        target,
+        message_id,
+        topic_id,
+        thread_id,
+        comment_id,
+        single,
+    })
 }
 
 fn clean_username(raw_user: &str, raw_url: &str) -> Result<String, ProtocolError> {
@@ -446,23 +378,14 @@ fn parse_single_flag(val: &str) -> bool {
     !matches!(lower.as_str(), "0" | "false" | "no" | "off")
 }
 
-fn parse_positive_i32(val: &str, field: &str, raw: &str) -> Result<i32, ProtocolError> {
-    let parsed: i32 = val
+fn parse_positive<T>(val: &str, field: &str, raw: &str) -> Result<T, ProtocolError>
+where
+    T: std::str::FromStr + PartialOrd + Default,
+{
+    let parsed: T = val
         .parse()
         .map_err(|_| ProtocolError::InvalidLink(format!("invalid {field} '{val}' in '{raw}'")))?;
-    if parsed <= 0 {
-        return Err(ProtocolError::InvalidLink(format!(
-            "{field} must be positive in '{raw}'"
-        )));
-    }
-    Ok(parsed)
-}
-
-fn parse_positive_i64(val: &str, field: &str, raw: &str) -> Result<i64, ProtocolError> {
-    let parsed: i64 = val
-        .parse()
-        .map_err(|_| ProtocolError::InvalidLink(format!("invalid {field} '{val}' in '{raw}'")))?;
-    if parsed <= 0 {
+    if parsed <= T::default() {
         return Err(ProtocolError::InvalidLink(format!(
             "{field} must be positive in '{raw}'"
         )));

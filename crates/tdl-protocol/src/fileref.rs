@@ -85,6 +85,13 @@ pub(crate) fn to_input_file_location(loc: &FileLocation) -> tl::enums::InputFile
     }
 }
 
+pub(crate) fn unwrap_chats(res: tl::enums::messages::Chats) -> Vec<tl::enums::Chat> {
+    match res {
+        tl::enums::messages::Chats::Chats(c) => c.chats,
+        tl::enums::messages::Chats::Slice(c) => c.chats,
+    }
+}
+
 /// Refreshes expired `file_reference` tokens from their stored [`OriginRef`].
 pub(crate) async fn refresh_origin_media(
     handle: &SenderPoolHandle,
@@ -139,11 +146,7 @@ pub(crate) async fn refresh_origin_media(
             PeerIdKind::Chat => {
                 let req = tl::functions::messages::GetChats { id: vec![chat.id] };
                 let res = invoke_dc_with_timeout(handle, home_dc, &req, timeout).await?;
-                let chats = match res {
-                    tl::enums::messages::Chats::Chats(c) => c.chats,
-                    tl::enums::messages::Chats::Slice(c) => c.chats,
-                };
-                for entry in chats {
+                for entry in unwrap_chats(res) {
                     if let tl::enums::Chat::Chat(c) = entry
                         && c.id == chat.id
                         && let tl::enums::ChatPhoto::Photo(p) = c.photo
@@ -167,11 +170,7 @@ pub(crate) async fn refresh_origin_media(
                     id: vec![to_input_channel(chat)?],
                 };
                 let res = invoke_dc_with_timeout(handle, home_dc, &req, timeout).await?;
-                let chats = match res {
-                    tl::enums::messages::Chats::Chats(c) => c.chats,
-                    tl::enums::messages::Chats::Slice(c) => c.chats,
-                };
-                for entry in chats {
+                for entry in unwrap_chats(res) {
                     if let tl::enums::Chat::Channel(c) = entry
                         && c.id == chat.id
                         && let tl::enums::ChatPhoto::Photo(p) = c.photo
@@ -256,149 +255,81 @@ pub(crate) async fn fetch_messages(
 }
 
 pub(crate) fn from_tl_entities(raw: &[tl::enums::MessageEntity]) -> Vec<MessageEntityData> {
+    use MessageEntityKind as K;
+    use tl::enums::MessageEntity as E;
     raw.iter()
-        .map(|ent| match ent {
-            tl::enums::MessageEntity::Bold(e) => MessageEntityData {
-                offset: e.offset,
-                length: e.length,
-                kind: MessageEntityKind::Bold,
-            },
-            tl::enums::MessageEntity::Italic(e) => MessageEntityData {
-                offset: e.offset,
-                length: e.length,
-                kind: MessageEntityKind::Italic,
-            },
-            tl::enums::MessageEntity::Code(e) => MessageEntityData {
-                offset: e.offset,
-                length: e.length,
-                kind: MessageEntityKind::Code,
-            },
-            tl::enums::MessageEntity::Pre(e) => MessageEntityData {
-                offset: e.offset,
-                length: e.length,
-                kind: MessageEntityKind::Pre {
-                    language: e.language.clone(),
-                },
-            },
-            tl::enums::MessageEntity::TextUrl(e) => MessageEntityData {
-                offset: e.offset,
-                length: e.length,
-                kind: MessageEntityKind::TextUrl { url: e.url.clone() },
-            },
-            tl::enums::MessageEntity::MentionName(e) => MessageEntityData {
-                offset: e.offset,
-                length: e.length,
-                kind: MessageEntityKind::MentionName { user_id: e.user_id },
-            },
-            tl::enums::MessageEntity::Underline(e) => MessageEntityData {
-                offset: e.offset,
-                length: e.length,
-                kind: MessageEntityKind::Underline,
-            },
-            tl::enums::MessageEntity::Strike(e) => MessageEntityData {
-                offset: e.offset,
-                length: e.length,
-                kind: MessageEntityKind::Strike,
-            },
-            tl::enums::MessageEntity::Blockquote(e) => MessageEntityData {
-                offset: e.offset,
-                length: e.length,
-                kind: MessageEntityKind::Blockquote {
-                    collapsed: e.collapsed,
-                },
-            },
-            tl::enums::MessageEntity::Spoiler(e) => MessageEntityData {
-                offset: e.offset,
-                length: e.length,
-                kind: MessageEntityKind::Spoiler,
-            },
-            tl::enums::MessageEntity::Unknown(e) => MessageEntityData {
-                offset: e.offset,
-                length: e.length,
-                kind: MessageEntityKind::Unknown,
-            },
-            _ => MessageEntityData {
-                offset: 0,
-                length: 0,
-                kind: MessageEntityKind::Unknown,
-            },
+        .map(|ent| {
+            let (offset, length, kind) = match ent {
+                E::Bold(e) => (e.offset, e.length, K::Bold),
+                E::Italic(e) => (e.offset, e.length, K::Italic),
+                E::Code(e) => (e.offset, e.length, K::Code),
+                E::Pre(e) => (
+                    e.offset,
+                    e.length,
+                    K::Pre {
+                        language: e.language.clone(),
+                    },
+                ),
+                E::TextUrl(e) => (e.offset, e.length, K::TextUrl { url: e.url.clone() }),
+                E::MentionName(e) => (e.offset, e.length, K::MentionName { user_id: e.user_id }),
+                E::Underline(e) => (e.offset, e.length, K::Underline),
+                E::Strike(e) => (e.offset, e.length, K::Strike),
+                E::Blockquote(e) => (
+                    e.offset,
+                    e.length,
+                    K::Blockquote {
+                        collapsed: e.collapsed,
+                    },
+                ),
+                E::Spoiler(e) => (e.offset, e.length, K::Spoiler),
+                E::Unknown(e) => (e.offset, e.length, K::Unknown),
+                _ => (0, 0, K::Unknown),
+            };
+            MessageEntityData {
+                offset,
+                length,
+                kind,
+            }
         })
         .collect()
 }
 
 pub(crate) fn to_tl_entities(entities: &[MessageEntityData]) -> Vec<tl::enums::MessageEntity> {
+    use MessageEntityKind as K;
+    use tl::enums::MessageEntity as E;
+    use tl::types as t;
     entities
         .iter()
-        .map(|ent| match &ent.kind {
-            MessageEntityKind::Bold => {
-                tl::enums::MessageEntity::Bold(tl::types::MessageEntityBold {
-                    offset: ent.offset,
-                    length: ent.length,
-                })
-            }
-            MessageEntityKind::Italic => {
-                tl::enums::MessageEntity::Italic(tl::types::MessageEntityItalic {
-                    offset: ent.offset,
-                    length: ent.length,
-                })
-            }
-            MessageEntityKind::Code => {
-                tl::enums::MessageEntity::Code(tl::types::MessageEntityCode {
-                    offset: ent.offset,
-                    length: ent.length,
-                })
-            }
-            MessageEntityKind::Pre { language } => {
-                tl::enums::MessageEntity::Pre(tl::types::MessageEntityPre {
-                    offset: ent.offset,
-                    length: ent.length,
+        .map(|ent| {
+            let (offset, length) = (ent.offset, ent.length);
+            match &ent.kind {
+                K::Bold => E::Bold(t::MessageEntityBold { offset, length }),
+                K::Italic => E::Italic(t::MessageEntityItalic { offset, length }),
+                K::Code => E::Code(t::MessageEntityCode { offset, length }),
+                K::Pre { language } => E::Pre(t::MessageEntityPre {
+                    offset,
+                    length,
                     language: language.clone(),
-                })
-            }
-            MessageEntityKind::TextUrl { url } => {
-                tl::enums::MessageEntity::TextUrl(tl::types::MessageEntityTextUrl {
-                    offset: ent.offset,
-                    length: ent.length,
+                }),
+                K::TextUrl { url } => E::TextUrl(t::MessageEntityTextUrl {
+                    offset,
+                    length,
                     url: url.clone(),
-                })
-            }
-            MessageEntityKind::MentionName { user_id } => {
-                tl::enums::MessageEntity::MentionName(tl::types::MessageEntityMentionName {
-                    offset: ent.offset,
-                    length: ent.length,
+                }),
+                K::MentionName { user_id } => E::MentionName(t::MessageEntityMentionName {
+                    offset,
+                    length,
                     user_id: *user_id,
-                })
-            }
-            MessageEntityKind::Underline => {
-                tl::enums::MessageEntity::Underline(tl::types::MessageEntityUnderline {
-                    offset: ent.offset,
-                    length: ent.length,
-                })
-            }
-            MessageEntityKind::Strike => {
-                tl::enums::MessageEntity::Strike(tl::types::MessageEntityStrike {
-                    offset: ent.offset,
-                    length: ent.length,
-                })
-            }
-            MessageEntityKind::Blockquote { collapsed } => {
-                tl::enums::MessageEntity::Blockquote(tl::types::MessageEntityBlockquote {
+                }),
+                K::Underline => E::Underline(t::MessageEntityUnderline { offset, length }),
+                K::Strike => E::Strike(t::MessageEntityStrike { offset, length }),
+                K::Blockquote { collapsed } => E::Blockquote(t::MessageEntityBlockquote {
                     collapsed: *collapsed,
-                    offset: ent.offset,
-                    length: ent.length,
-                })
-            }
-            MessageEntityKind::Spoiler => {
-                tl::enums::MessageEntity::Spoiler(tl::types::MessageEntitySpoiler {
-                    offset: ent.offset,
-                    length: ent.length,
-                })
-            }
-            MessageEntityKind::Unknown => {
-                tl::enums::MessageEntity::Unknown(tl::types::MessageEntityUnknown {
-                    offset: ent.offset,
-                    length: ent.length,
-                })
+                    offset,
+                    length,
+                }),
+                K::Spoiler => E::Spoiler(t::MessageEntitySpoiler { offset, length }),
+                K::Unknown => E::Unknown(t::MessageEntityUnknown { offset, length }),
             }
         })
         .collect()

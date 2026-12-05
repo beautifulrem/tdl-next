@@ -84,6 +84,36 @@ impl Drop for MainConnection {
     }
 }
 
+pub(crate) fn spawn_sender_pool<S>(
+    session: Arc<S>,
+    config: &BackendConfig,
+    proxy_url: Option<String>,
+) -> (SenderPoolHandle, JoinHandle<()>, JoinHandle<()>)
+where
+    S: grammers_session::Session + 'static,
+    S::Error: std::error::Error + Send + Sync + 'static,
+{
+    let mut params = ConnectionParams {
+        device_model: config.device_model.clone(),
+        system_version: config.system_version.clone(),
+        app_version: config.app_version.clone(),
+        system_lang_code: config.lang_code.clone(),
+        lang_code: config.lang_code.clone(),
+        use_ipv6: config.use_ipv6,
+        transport: Box::new(|| Box::new(transport::Full::new())),
+        ..ConnectionParams::default()
+    };
+    params.proxy_url = proxy_url;
+    params.retry_policy = retry_policy(config.auto_sleep_threshold);
+
+    let pool = SenderPool::with_configuration(session, config.api_id, params);
+    let handle = pool.handle.thin.clone();
+    let mut updates = pool.updates;
+    let runner_task = tokio::spawn(pool.runner.run());
+    let updates_task = tokio::spawn(async move { while updates.recv().await.is_some() {} });
+    (handle, runner_task, updates_task)
+}
+
 pub(super) async fn spawn_main_connection(
     session: &Arc<TdlSession>,
     config: &BackendConfig,
@@ -99,25 +129,8 @@ pub(super) async fn spawn_main_connection(
     };
     let proxy_url = bridge.as_ref().map(LoopbackSocksBridge::socks5_url);
 
-    let mut params = ConnectionParams {
-        device_model: config.device_model.clone(),
-        system_version: config.system_version.clone(),
-        app_version: config.app_version.clone(),
-        system_lang_code: config.lang_code.clone(),
-        lang_code: config.lang_code.clone(),
-        use_ipv6: config.use_ipv6,
-        transport: Box::new(|| Box::new(transport::Full::new())),
-        ..ConnectionParams::default()
-    };
-    params.proxy_url = proxy_url.clone();
-    params.retry_policy = retry_policy(config.auto_sleep_threshold);
-
     let adapter = Arc::new(session.adapter());
-    let pool = SenderPool::with_configuration(adapter, config.api_id, params);
-    let handle = pool.handle.thin.clone();
-    let mut updates = pool.updates;
-    let runner_task = tokio::spawn(pool.runner.run());
-    let updates_task = tokio::spawn(async move { while updates.recv().await.is_some() {} });
+    let (handle, runner_task, updates_task) = spawn_sender_pool(adapter, config, proxy_url.clone());
 
     Ok((
         MainConnection {

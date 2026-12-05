@@ -4,8 +4,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::time::Duration;
 
-use grammers_mtproto::transport;
-use grammers_mtsender::{ConnectionParams, SenderPool, SenderPoolHandle};
+use grammers_mtsender::SenderPoolHandle;
 use grammers_tl_types as tl;
 use tokio::sync::RwLock;
 use tokio::task::JoinHandle;
@@ -13,6 +12,7 @@ use tokio::task::JoinHandle;
 use crate::cdn::{RsaPublicKeyEntry, ensure_dc_auth_key, generate_media_only_auth_key};
 use crate::dc_locks::DcLocks;
 use crate::error::ProtocolError;
+use crate::grammers_backend::connection::spawn_sender_pool;
 use crate::grammers_backend::{BackendConfig, invoke_dc_with_timeout, tag_flood_dc};
 use crate::session::{MediaLaneSession, TdlSession};
 use crate::timeout::capped;
@@ -21,32 +21,14 @@ use crate::types::{LaneLease, MediaPoolMetrics};
 /// The [`BackendConfig`] settings the per-DC media lane pool reads, plus the parsed test
 /// DC key.
 pub(crate) struct MediaLaneConfig {
-    api_id: i32,
-    max_lanes_per_dc: usize,
-    use_ipv6: bool,
-    prefer_media_only: bool,
-    auto_sleep_threshold: Option<Duration>,
-    reconnect_timeout: Option<Duration>,
-    device_model: String,
-    system_version: String,
-    app_version: String,
-    lang_code: String,
+    backend: BackendConfig,
     test_dc_key: Option<Arc<RsaPublicKeyEntry>>,
 }
 
 impl MediaLaneConfig {
     pub(crate) fn new(config: &BackendConfig, test_dc_key: Option<Arc<RsaPublicKeyEntry>>) -> Self {
         Self {
-            api_id: config.api_id,
-            max_lanes_per_dc: config.max_lanes_per_dc,
-            use_ipv6: config.use_ipv6,
-            prefer_media_only: config.prefer_media_only,
-            auto_sleep_threshold: config.auto_sleep_threshold,
-            reconnect_timeout: config.reconnect_timeout,
-            device_model: config.device_model.clone(),
-            system_version: config.system_version.clone(),
-            app_version: config.app_version.clone(),
-            lang_code: config.lang_code.clone(),
+            backend: config.clone(),
             test_dc_key,
         }
     }
@@ -108,6 +90,41 @@ impl MediaLanePool {
         }
     }
 
+    async fn drain_lanes(&self) {
+        let mut guard = self.lanes.write().await;
+        for (_, vec) in guard.drain() {
+            for lane in vec {
+                lane.handle.quit();
+            }
+        }
+    }
+
+    async fn ensure_test_dc_auth_key(
+        &self,
+        dc_id: i32,
+        fallback_addr: Option<SocketAddr>,
+    ) -> Result<(), ProtocolError> {
+        if self.config.test_dc_key.is_none() || self.session.auth_key(dc_id).is_some() {
+            return Ok(());
+        }
+        let proxy_url = self.proxy_url.read().await.clone();
+        let preauth_addr = self
+            .session
+            .dc_endpoint_table()
+            .primary_addr(dc_id, self.config.backend.use_ipv6)
+            .or(fallback_addr);
+        ensure_dc_auth_key(
+            &self.session,
+            dc_id,
+            preauth_addr,
+            proxy_url.as_deref(),
+            self.config.test_dc_key.as_ref(),
+            self.config.backend.use_ipv6,
+            self.config.backend.reconnect_timeout,
+        )
+        .await
+    }
+
     pub(crate) async fn set_proxy_url(
         &self,
         new_main_handle: SenderPoolHandle,
@@ -117,20 +134,16 @@ impl MediaLanePool {
         *self.proxy_url.write().await = proxy_url;
         self.media_only_disabled.write().await.clear();
         // Drop existing lanes so subsequent leases dial through the updated proxy.
-        let mut guard = self.lanes.write().await;
-        for (_, vec) in guard.drain() {
-            for lane in vec {
-                lane.handle.quit();
-            }
-        }
+        self.drain_lanes().await;
     }
 
     async fn resolve_lane_addr(&self, dc_id: i32) -> Result<(SocketAddr, bool), ProtocolError> {
         let table = self.session.dc_endpoint_table();
         let disabled = self.media_only_disabled.read().await.contains(&dc_id);
-        if self.config.prefer_media_only
+        if self.config.backend.prefer_media_only
             && !disabled
-            && let Some((addr, is_media)) = table.preferred_media_addr(dc_id, self.config.use_ipv6)
+            && let Some((addr, is_media)) =
+                table.preferred_media_addr(dc_id, self.config.backend.use_ipv6)
         {
             // On live Telegram, `auth.exportAuthorization` cannot target `home_dc` (`DC_ID_INVALID`),
             // and `media_only` servers do not share the primary `home_dc` auth_key. Use primary
@@ -144,7 +157,7 @@ impl MediaLanePool {
             }
         }
         table
-            .primary_addr(dc_id, self.config.use_ipv6)
+            .primary_addr(dc_id, self.config.backend.use_ipv6)
             .map(|addr| (addr, false))
             .ok_or_else(|| ProtocolError::NotFound(format!("no endpoint for DC {dc_id}")))
     }
@@ -167,26 +180,9 @@ impl MediaLanePool {
             separate_key,
             &self.session,
         ));
-        let mut params = ConnectionParams {
-            device_model: self.config.device_model.clone(),
-            system_version: self.config.system_version.clone(),
-            app_version: self.config.app_version.clone(),
-            system_lang_code: self.config.lang_code.clone(),
-            lang_code: self.config.lang_code.clone(),
-            use_ipv6: self.config.use_ipv6,
-            transport: Box::new(|| Box::new(transport::Full::new())),
-            ..ConnectionParams::default()
-        };
-        params.proxy_url = self.proxy_url.read().await.clone();
-        params.retry_policy =
-            crate::grammers_backend::connection::retry_policy(self.config.auto_sleep_threshold);
-
-        let pool = SenderPool::with_configuration(lane_session, self.config.api_id, params);
-        let handle = pool.handle.thin.clone();
-        let mut updates = pool.updates;
-        let runner_task = tokio::spawn(pool.runner.run());
-        // Media lanes never process updates; drain cleanly so channel never backpressures.
-        let updates_task = tokio::spawn(async move { while updates.recv().await.is_some() {} });
+        let proxy_url = self.proxy_url.read().await.clone();
+        let (handle, runner_task, updates_task) =
+            spawn_sender_pool(lane_session, &self.config.backend, proxy_url);
 
         let session_id_tag = self.next_tag.fetch_add(1, Ordering::Relaxed);
         Arc::new(MediaLane {
@@ -229,7 +225,7 @@ impl MediaLanePool {
                 &main_handle,
                 home_dc,
                 &tl::functions::auth::ExportAuthorization { dc_id },
-                self.config.reconnect_timeout,
+                self.config.backend.reconnect_timeout,
             )
             .await
             .map_err(|e| tag_flood_dc(e, home_dc))?;
@@ -269,7 +265,7 @@ impl MediaLanePool {
             target_handle,
             dc_id,
             exported,
-            self.config.reconnect_timeout,
+            self.config.backend.reconnect_timeout,
         )
         .await?;
         self.auth_exported.write().await.insert(dc_id);
@@ -296,28 +292,14 @@ impl MediaLanePool {
     }
 
     pub(crate) async fn acquire_lane(&self, dc_id: i32) -> Result<LaneLease, ProtocolError> {
-        let max_lanes = self.config.max_lanes_per_dc.max(1);
+        let max_lanes = self.config.backend.max_lanes_per_dc.max(1);
         let (mut pinned_addr, mut is_media_only) = self.resolve_lane_addr(dc_id).await?;
 
         // Pre-authenticate target DC using explicit test RSA key if configured and no auth_key exists yet.
         if self.config.test_dc_key.is_some() && self.session.auth_key(dc_id).is_none() {
             let _guard = self.auth_locks.lock(dc_id).await;
-            let proxy_url = self.proxy_url.read().await.clone();
-            let preauth_addr = self
-                .session
-                .dc_endpoint_table()
-                .primary_addr(dc_id, self.config.use_ipv6)
-                .or(Some(pinned_addr));
-            ensure_dc_auth_key(
-                &self.session,
-                dc_id,
-                preauth_addr,
-                proxy_url.as_deref(),
-                self.config.test_dc_key.as_ref(),
-                self.config.use_ipv6,
-                self.config.reconnect_timeout,
-            )
-            .await?;
+            self.ensure_test_dc_auth_key(dc_id, Some(pinned_addr))
+                .await?;
         }
 
         // Live foreign `media_only` DC bootstrap: generate dedicated `PQInnerDataDc(dc = -dc_id)`
@@ -332,7 +314,7 @@ impl MediaLanePool {
             } else if !self.media_auth_exported.read().await.contains(&dc_id) {
                 let proxy_url = self.proxy_url.read().await.clone();
                 let probe_timeout = Some(capped(
-                    self.config.reconnect_timeout,
+                    self.config.backend.reconnect_timeout,
                     Duration::from_secs(10),
                 ));
 
@@ -473,7 +455,7 @@ impl MediaLanePool {
             &lane.handle,
             lease.dc_id,
             request,
-            self.config.reconnect_timeout,
+            self.config.backend.reconnect_timeout,
         )
         .await;
         if matches!(res, Err(ProtocolError::TransientDisconnect(_))) {
@@ -494,33 +476,21 @@ impl MediaLanePool {
         if dc_id != home_dc && !self.auth_exported.read().await.contains(&dc_id) {
             let _guard = self.auth_locks.lock(dc_id).await;
             if !self.auth_exported.read().await.contains(&dc_id) {
-                if self.config.test_dc_key.is_some() && self.session.auth_key(dc_id).is_none() {
-                    let proxy_url = self.proxy_url.read().await.clone();
-                    let primary_addr = self
-                        .session
-                        .dc_endpoint_table()
-                        .primary_addr(dc_id, self.config.use_ipv6);
-                    ensure_dc_auth_key(
-                        &self.session,
-                        dc_id,
-                        primary_addr,
-                        proxy_url.as_deref(),
-                        self.config.test_dc_key.as_ref(),
-                        self.config.use_ipv6,
-                        self.config.reconnect_timeout,
-                    )
-                    .await?;
-                }
+                self.ensure_test_dc_auth_key(dc_id, None).await?;
                 let main_handle = self.main_handle.read().await.clone();
                 self.export_and_import_auth(dc_id, &main_handle).await?;
             }
         }
 
         let main_handle = self.main_handle.read().await.clone();
-        let res =
-            invoke_dc_with_timeout(&main_handle, dc_id, request, self.config.reconnect_timeout)
-                .await
-                .map_err(|e| tag_flood_dc(e, dc_id));
+        let res = invoke_dc_with_timeout(
+            &main_handle,
+            dc_id,
+            request,
+            self.config.backend.reconnect_timeout,
+        )
+        .await
+        .map_err(|e| tag_flood_dc(e, dc_id));
         if matches!(res, Err(ProtocolError::TransientDisconnect(_))) {
             let _ = main_handle.disconnect_from_dc(dc_id);
         }
@@ -552,12 +522,7 @@ impl MediaLanePool {
     }
 
     pub(crate) async fn shutdown(&self) {
-        let mut guard = self.lanes.write().await;
-        for (_, vec) in guard.drain() {
-            for lane in vec {
-                lane.handle.quit();
-            }
-        }
+        self.drain_lanes().await;
     }
 }
 
@@ -565,6 +530,7 @@ impl MediaLanePool {
 mod tests {
     use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 
+    use grammers_mtsender::{ConnectionParams, SenderPool};
     use tokio::sync::Barrier;
 
     use super::*;

@@ -35,7 +35,7 @@ pub use chunk::{
 pub use error::ProtocolError;
 pub use grammers_backend::{BackendConfig, GrammersBackend};
 pub use links::{LinkTarget, ParsedLink, parse_link, parse_peer_url};
-pub use proxy::{LoopbackSocksBridge, ProxyConfig};
+pub use proxy::{LoopbackSocksBridge, ProxyConfig, build_tls_client_config};
 pub use session::{
     SessionSnapshot, SnapshotChannelState, SnapshotDcOption, SnapshotPeer, SnapshotUpdatesState,
     TdlSession,

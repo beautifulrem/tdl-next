@@ -17,6 +17,7 @@ mod tests;
 mod tls;
 
 use socks::handle_socks5_client;
+pub use tls::build_tls_client_config;
 use tls::build_tls_connector;
 
 /// Proxy configuration for MTProto connections.

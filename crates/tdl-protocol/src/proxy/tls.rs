@@ -38,6 +38,15 @@ async fn load_native_proxy_roots() -> Result<&'static CachedNativeRoots, Protoco
         .map_err(|e| ProtocolError::ProxyError(format!("native TLS root loader panicked: {e}")))
 }
 
+/// Builds a strict-TLS [`rustls::ClientConfig`] backed by the cached native root store
+/// plus any optional custom CA PEM certificates.
+pub async fn build_tls_client_config(
+    custom_ca_pem: Option<&[u8]>,
+) -> Result<rustls::ClientConfig, ProtocolError> {
+    let cached = load_native_proxy_roots().await?;
+    build_tls_client_config_from_roots(custom_ca_pem, cached)
+}
+
 pub(super) async fn build_tls_connector(
     config: &ProxyConfig,
 ) -> Result<Option<TlsConnector>, ProtocolError> {
@@ -57,28 +66,28 @@ pub(super) async fn build_tls_connector(
         ));
     }
 
-    let cached = load_native_proxy_roots().await?;
-    build_tls_connector_from_roots(custom_ca_pem.as_deref(), cached)
+    let tls_config = build_tls_client_config(custom_ca_pem.as_deref()).await?;
+    Ok(Some(TlsConnector::from(Arc::new(tls_config))))
 }
 
-fn build_tls_connector_from_roots(
+fn build_tls_client_config_from_roots(
     custom_ca_pem: Option<&[u8]>,
     cached: &CachedNativeRoots,
-) -> Result<Option<TlsConnector>, ProtocolError> {
+) -> Result<rustls::ClientConfig, ProtocolError> {
     let roots_arc: Arc<rustls::RootCertStore> = if let Some(pem_bytes) = custom_ca_pem {
         let mut roots = (*cached.store).clone();
         let mut added = 0usize;
         for cert_res in CertificateDer::pem_slice_iter(pem_bytes) {
             let cert = cert_res.map_err(|e| {
-                ProtocolError::ProxyError(format!("invalid custom CA PEM certificate: {e}"))
+                ProtocolError::InvalidInput(format!("invalid custom CA PEM certificate: {e}"))
             })?;
             roots.add(cert).map_err(|e| {
-                ProtocolError::ProxyError(format!("failed to trust custom CA certificate: {e}"))
+                ProtocolError::InvalidInput(format!("failed to trust custom CA certificate: {e}"))
             })?;
             added += 1;
         }
         if added == 0 {
-            return Err(ProtocolError::ProxyError(
+            return Err(ProtocolError::InvalidInput(
                 "custom_ca_pem contained no certificates".to_string(),
             ));
         }
@@ -94,13 +103,12 @@ fn build_tls_connector_from_roots(
         )));
     }
 
-    let tls_config = rustls::ClientConfig::builder_with_provider(Arc::new(
-        rustls::crypto::ring::default_provider(),
-    ))
-    .with_safe_default_protocol_versions()
-    .map_err(|e| ProtocolError::ProxyError(format!("TLS protocol setup failed: {e}")))?
-    .with_root_certificates(roots_arc)
-    .with_no_client_auth();
-
-    Ok(Some(TlsConnector::from(Arc::new(tls_config))))
+    rustls::ClientConfig::builder_with_provider(Arc::new(rustls::crypto::ring::default_provider()))
+        .with_safe_default_protocol_versions()
+        .map_err(|e| ProtocolError::ProxyError(format!("TLS protocol setup failed: {e}")))
+        .map(|builder| {
+            builder
+                .with_root_certificates(roots_arc)
+                .with_no_client_auth()
+        })
 }

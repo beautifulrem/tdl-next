@@ -3,7 +3,7 @@ use grammers_tl_types as tl;
 
 use super::{GrammersBackend, invoke_dc_with_timeout};
 use crate::error::ProtocolError;
-use crate::fileref::to_input_channel;
+use crate::fileref::{to_input_channel, unwrap_chats};
 use crate::links::LinkTarget;
 use crate::types::{DialogSummary, PeerIdKind, PeerRefData, UserSummary};
 
@@ -26,11 +26,7 @@ impl GrammersBackend {
             self.config.reconnect_timeout,
         )
         .await?;
-        let chats = match res {
-            tl::enums::messages::Chats::Chats(c) => c.chats,
-            tl::enums::messages::Chats::Slice(c) => c.chats,
-        };
-        for chat in chats {
+        for chat in unwrap_chats(res) {
             if let tl::enums::Chat::Channel(ch) = chat
                 && ch.id == ch_id
             {
@@ -57,11 +53,7 @@ impl GrammersBackend {
             self.config.reconnect_timeout,
         )
         .await?;
-        let chats = match res {
-            tl::enums::messages::Chats::Chats(c) => c.chats,
-            tl::enums::messages::Chats::Slice(c) => c.chats,
-        };
-        for chat in chats {
+        for chat in unwrap_chats(res) {
             if let tl::enums::Chat::Chat(ch) = chat
                 && ch.id == chat_id
             {
@@ -105,6 +97,20 @@ impl GrammersBackend {
             }
         }
         Ok(None)
+    }
+
+    async fn find_dialog_peer(
+        &self,
+        kind: Option<PeerIdKind>,
+        id: i64,
+        missing_msg: String,
+    ) -> Result<PeerRefData, ProtocolError> {
+        let dialogs = self.list_dialogs_impl().await?;
+        dialogs
+            .into_iter()
+            .find(|d| d.peer.id == id && kind.is_none_or(|k| d.peer.kind == k))
+            .map(|d| d.peer)
+            .ok_or(ProtocolError::NotFound(missing_msg))
     }
 
     pub(super) async fn resolve_peer_impl(
@@ -153,7 +159,7 @@ impl GrammersBackend {
                 )
                 .await?;
 
-                let peer = peer_from_resolved(resolved)?;
+                let peer = peer_from_resolved(resolved);
                 self.session.seed_peer(peer.clone());
                 Ok(peer)
             }
@@ -179,16 +185,13 @@ impl GrammersBackend {
                         return Ok(cached);
                     }
                     try_probe!(self.probe_channel_peer(&handle, home_dc, ch_id).await);
-                    let dialogs = self.list_dialogs_impl().await?;
-                    if let Some(d) = dialogs
-                        .into_iter()
-                        .find(|d| d.peer.kind == PeerIdKind::Channel && d.peer.id == ch_id)
-                    {
-                        return Ok(d.peer);
-                    }
-                    return Err(ProtocolError::NotFound(format!(
-                        "channel {raw_id} ({ch_id}) not found"
-                    )));
+                    return self
+                        .find_dialog_peer(
+                            Some(PeerIdKind::Channel),
+                            ch_id,
+                            format!("channel {raw_id} ({ch_id}) not found"),
+                        )
+                        .await;
                 }
                 if raw_id < 0 {
                     let chat_id = raw_id.checked_neg().ok_or_else(|| {
@@ -198,16 +201,13 @@ impl GrammersBackend {
                         return Ok(cached);
                     }
                     try_probe!(self.probe_chat_peer(&handle, home_dc, chat_id).await);
-                    let dialogs = self.list_dialogs_impl().await?;
-                    if let Some(d) = dialogs
-                        .into_iter()
-                        .find(|d| d.peer.kind == PeerIdKind::Chat && d.peer.id == chat_id)
-                    {
-                        return Ok(d.peer);
-                    }
-                    return Err(ProtocolError::NotFound(format!(
-                        "chat {raw_id} ({chat_id}) not found"
-                    )));
+                    return self
+                        .find_dialog_peer(
+                            Some(PeerIdKind::Chat),
+                            chat_id,
+                            format!("chat {raw_id} ({chat_id}) not found"),
+                        )
+                        .await;
                 }
                 if raw_id == 0 {
                     return Err(ProtocolError::NotFound("peer 0 not found".to_string()));
@@ -218,11 +218,8 @@ impl GrammersBackend {
                 try_probe!(self.probe_channel_peer(&handle, home_dc, raw_id).await);
                 try_probe!(self.probe_chat_peer(&handle, home_dc, raw_id).await);
                 try_probe!(self.probe_user_peer(&handle, home_dc, raw_id).await);
-                let dialogs = self.list_dialogs_impl().await?;
-                if let Some(d) = dialogs.into_iter().find(|d| d.peer.id == raw_id) {
-                    return Ok(d.peer);
-                }
-                Err(ProtocolError::NotFound(format!("peer {raw_id} not found")))
+                self.find_dialog_peer(None, raw_id, format!("peer {raw_id} not found"))
+                    .await
             }
         }
     }
@@ -280,11 +277,7 @@ impl GrammersBackend {
                 id: vec![to_input_channel(peer)?],
             })
             .await?;
-        let chats = match resp {
-            tl::enums::messages::Chats::Chats(c) => c.chats,
-            tl::enums::messages::Chats::Slice(c) => c.chats,
-        };
-        for c in chats {
+        for c in unwrap_chats(resp) {
             if let tl::enums::Chat::Channel(ch) = c
                 && ch.id == peer.id
             {
@@ -337,36 +330,34 @@ impl GrammersBackend {
     }
 }
 
-fn peer_from_resolved(
-    resolved: tl::types::contacts::ResolvedPeer,
-) -> Result<PeerRefData, ProtocolError> {
+fn peer_from_resolved(resolved: tl::types::contacts::ResolvedPeer) -> PeerRefData {
     match resolved.peer {
         tl::enums::Peer::User(u) => {
             let access_hash = resolved.users.into_iter().find_map(|usr| match usr {
                 tl::enums::User::User(inner) if inner.id == u.user_id => inner.access_hash,
                 _ => None,
             });
-            Ok(PeerRefData {
+            PeerRefData {
                 id: u.user_id,
                 kind: PeerIdKind::User,
                 access_hash,
-            })
+            }
         }
-        tl::enums::Peer::Chat(c) => Ok(PeerRefData {
+        tl::enums::Peer::Chat(c) => PeerRefData {
             id: c.chat_id,
             kind: PeerIdKind::Chat,
             access_hash: None,
-        }),
+        },
         tl::enums::Peer::Channel(ch) => {
             let access_hash = resolved.chats.into_iter().find_map(|c| match c {
                 tl::enums::Chat::Channel(inner) if inner.id == ch.channel_id => inner.access_hash,
                 _ => None,
             });
-            Ok(PeerRefData {
+            PeerRefData {
                 id: ch.channel_id,
                 kind: PeerIdKind::Channel,
                 access_hash,
-            })
+            }
         }
     }
 }

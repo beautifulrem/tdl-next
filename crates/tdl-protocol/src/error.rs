@@ -186,19 +186,6 @@ impl ProtocolError {
             InvocationError::Session(s_err) => Self::ProtocolViolation(s_err.to_string()),
         }
     }
-
-    /// Returns true if the error is retryable after backoff or state refresh.
-    pub fn is_retryable(&self) -> bool {
-        matches!(
-            self,
-            Self::FloodWait { .. }
-                | Self::DcFloodWait { .. }
-                | Self::SlowmodeWait { .. }
-                | Self::TransientDisconnect(_)
-                | Self::FileReferenceExpired
-                | Self::FileMigrate { .. }
-        )
-    }
 }
 
 const _: () = assert!(std::mem::size_of::<ProtocolError>() <= 128);
