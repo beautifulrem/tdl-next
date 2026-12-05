@@ -171,7 +171,7 @@ tdln completion powershell >> $PROFILE
 npx skills add beautifulrem/tdl-next
 ```
 
-若通过 npm 依赖安装了 `tdl-next`，也可通过 `npx skills sync` 同步内置技能。
+若在项目本地作为 npm 依赖安装了 `tdl-next`（`npm install tdl-next`），也可通过 `npx skills sync` 同步内置技能（全局安装请使用 `npx skills add beautifulrem/tdl-next`）。
 
 ## 更新
 

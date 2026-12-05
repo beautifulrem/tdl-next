@@ -169,7 +169,7 @@ Install the bundled [Agent Skills](https://agentskills.io) definition (`skills/t
 npx skills add beautifulrem/tdl-next
 ```
 
-If `tdl-next` is installed as an npm dependency, `npx skills sync` also picks up the bundled skill.
+When `tdl-next` is installed as a project-local npm dependency (`npm install tdl-next`), `npx skills sync` also picks up the bundled skill (for global installs, use `npx skills add beautifulrem/tdl-next`).
 
 ## Updating
 

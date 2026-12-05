@@ -47,8 +47,8 @@ Upgrade npm installations with `npm update -g tdl-next` rather than `tdln update
 This package bundles `skills/tdl-next/SKILL.md` following the [Agent Skills](https://agentskills.io) specification for Claude Code, Codex, Cursor, Pi, and compatible coding agents:
 
 ```sh
-npx skills add beautifulrem/tdl-next   # install from GitHub
-npx skills sync                        # or sync from installed npm dependencies
+npx skills add beautifulrem/tdl-next   # install from GitHub (works with global installs)
+npx skills sync                        # sync after a project-local npm install tdl-next
 ```
 
 ## Links

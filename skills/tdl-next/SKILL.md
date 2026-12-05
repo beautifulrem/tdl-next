@@ -69,9 +69,10 @@ Useful filters and naming: `-i mp4,mkv` allowlist, `-e` denylist (mutually exclu
 `tdln dl --jsonl` emits one compact JSON object per completed file (`task_id`, `destination`, `total_bytes`, `resumed_bytes`) and **one final summary line** (`completed`, `skipped_*`, `failed`). Never pipe directly to `jq 'select(.destination != null)'`: that drops `.failed` and masks `tdln`'s exit code. Instead, capture the output and check `tdln`'s exit status first:
 
 ```sh
-tdln dl -f out.json -d ./out --jsonl > dl.jsonl
-status=$?
-tail -n 1 dl.jsonl | jq '{completed: (.completed | length), failed}'
+status=0
+tdln dl -f out.json -d ./out --jsonl > dl.jsonl || status=$?
+[ -s dl.jsonl ] && tail -n 1 dl.jsonl | jq '{completed: (.completed | length), failed}'
+exit "$status"
 ```
 
 - Exit `0`: every requested item succeeded or was skipped cleanly; verify destination files and byte counts in the summary.
