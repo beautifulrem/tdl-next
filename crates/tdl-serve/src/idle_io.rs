@@ -75,7 +75,12 @@ impl<S> IdleTimeoutStream<S> {
     }
 
     fn reset_timer(&mut self) {
-        self.sleep.as_mut().reset(Instant::now() + self.timeout);
+        if let Some(deadline) = Instant::now().checked_add(self.timeout) {
+            self.sleep.as_mut().reset(deadline);
+        } else {
+            // Use the same safe delay as the initial timer for unrepresentable deadlines.
+            self.sleep = Box::pin(tokio::time::sleep(self.timeout));
+        }
     }
 }
 
@@ -150,5 +155,21 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for IdleTimeoutStream<S> {
 
     fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
         Pin::new(&mut self.inner).poll_shutdown(cx)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+
+    #[tokio::test]
+    async fn idle_timeout_stream_resets_with_unrepresentable_timeout() {
+        let (stream, mut peer) = tokio::io::duplex(8);
+        let mut stream = IdleTimeoutStream::new(stream, Duration::MAX, ConnActivity::new());
+        stream.write_all(b"x").await.expect("write and reset");
+        assert_eq!(peer.read_u8().await.expect("peer read"), b'x');
+        peer.write_all(b"y").await.expect("peer write");
+        assert_eq!(stream.read_u8().await.expect("read and reset"), b'y');
     }
 }
