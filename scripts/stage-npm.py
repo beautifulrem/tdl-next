@@ -192,6 +192,10 @@ def stage_packages(version: str, artifacts_dir: Path, out_dir: Path) -> list[Pat
     )
     shutil.copy2(license_src, root_dir / "LICENSE")
     shutil.copy2(notice_src, root_dir / "NOTICE")
+    skill_dir = REPO_ROOT / "skills" / "tdl-next"
+    if not (skill_dir / "SKILL.md").is_file():
+        raise FileNotFoundError(f"missing agent skill: {skill_dir / 'SKILL.md'}")
+    shutil.copytree(skill_dir, root_dir / "skills" / "tdl-next")
     staged_dirs.append(root_dir)
     return staged_dirs
 
@@ -286,6 +290,12 @@ def run_self_test() -> None:
         assert root_pkg["version"] == "0.1.0"
         assert "tdl" not in root_pkg["bin"]
         assert root_pkg["bin"]["tdln"] == "bin/tdln.js"
+        assert "skills/" in root_pkg["files"]
+        staged_skill = out_dir / "tdl-next" / "skills" / "tdl-next" / "SKILL.md"
+        assert staged_skill.is_file(), "expected staged SKILL.md inside npm package"
+        assert staged_skill.read_bytes() == (
+            REPO_ROOT / "skills" / "tdl-next" / "SKILL.md"
+        ).read_bytes()
         assert len(root_pkg["optionalDependencies"]) == 5
 
         sentinel = out_dir / "keep.txt"

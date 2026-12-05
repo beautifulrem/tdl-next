@@ -27,6 +27,10 @@
 - [测试](testing.md)：单元测试、集成测试、离线 `tdl-mock-dc` 端到端测试与可选的真实 Telegram 测试。
 - [发布流程](releasing.md)：打标签、Linux glibc 2.28 构建、GHCR 多架构镜像、SLSA 证明与基于 OIDC 的 npm 发布。
 
+## 供 AI 代理使用
+
+- [代理技能](../../skills/tdl-next/SKILL.md)：符合 [Agent Skills](https://agentskills.io) 开放规范的 `SKILL.md`（仅英文），面向 Claude Code、Codex、Cursor、Pi 等编码代理，提供以 JSON 优先的 `tdln` 工作流、安全护栏与排障表。可通过 `npx skills add beautifulrem/tdl-next` 直接安装（在项目本地 `npm install tdl-next` 后也可用 `npx skills sync` 同步）。
+
 ## 项目规范
 
 - [参与贡献](contributing.md) · [安全策略](security-policy.md) · [更新日志（英文）](../../CHANGELOG.md) · [English README](../../README.md) · [简体中文 README](../../README_zh.md)

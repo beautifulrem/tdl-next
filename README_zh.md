@@ -133,7 +133,7 @@ tdln tui
 | | |
 |---|---|
 | **入门** | [安装](docs/zh/installation.md) · [快速上手](docs/zh/quickstart.md) · [从 Go 版 `tdl` 迁移](docs/zh/migration.md) |
-| **参考** | [CLI](docs/zh/cli.md) · [全屏 TUI](docs/zh/tui.md) · [过滤与模板](docs/zh/filtering-and-templates.md) · [安全设计](docs/zh/security.md) |
+| **参考** | [CLI](docs/zh/cli.md) · [全屏 TUI](docs/zh/tui.md) · [过滤与模板](docs/zh/filtering-and-templates.md) · [安全设计](docs/zh/security.md) · [Agent 技能](skills/tdl-next/SKILL.md) |
 | **工程** | [架构](docs/zh/architecture.md) · [ADR 0001](docs/zh/adr/0001-protocol-backend.md) · [基准测试](docs/zh/benchmarks.md) · [测试](docs/zh/testing.md) · [发布流程](docs/zh/releasing.md) |
 
 ## 参与贡献

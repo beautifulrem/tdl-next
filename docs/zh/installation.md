@@ -163,6 +163,16 @@ tdln completion elvish > ~/.config/elvish/lib/tdln.elv
 tdln completion powershell >> $PROFILE
 ```
 
+## AI 编码代理技能
+
+为 Claude Code、Codex、Cursor、Pi 等兼容 [Agent Skills](https://agentskills.io) 规范的编码代理安装技能（`skills/tdl-next/SKILL.md`）：
+
+```sh
+npx skills add beautifulrem/tdl-next
+```
+
+若在项目本地作为 npm 依赖安装了 `tdl-next`（`npm install tdl-next`），也可通过 `npx skills sync` 同步内置技能（全局安装请使用 `npx skills add beautifulrem/tdl-next`）。
+
 ## 更新
 
 对于独立下载或通过脚本安装的二进制，`tdln update`（别名 `upgrade`）会核对 `tdln_checksums.txt`，再原子地原地替换二进制：
