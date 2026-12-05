@@ -485,55 +485,54 @@ impl TuiApp {
 
     /// Applies a persisted-task refresh using local receipt time for cross-process rate sampling.
     fn apply_tasks_loaded_at(&mut self, tasks: Vec<TransferTask>, now: Instant) {
-        let mut sampled_rates = HashMap::new();
-        let mut next_samples = HashMap::new();
-        for task in &tasks {
-            if !task.state.is_active() {
-                continue;
-            }
-            let completed_bytes = task.bitmap.completed_bytes();
-            let mut sample = (completed_bytes, now);
-            if let Some(&(prev_bytes, prev_at)) = self.external_transfer_samples.get(&task.id) {
-                let delta_bytes = completed_bytes.saturating_sub(prev_bytes);
-                match now.checked_duration_since(prev_at) {
-                    Some(elapsed) if delta_bytes > 0 && !elapsed.is_zero() => {
-                        sampled_rates.insert(task.id, delta_bytes as f64 / elapsed.as_secs_f64());
-                    }
-                    _ if delta_bytes == 0 => sample = (prev_bytes, prev_at),
-                    _ => {}
-                }
-            }
-            next_samples.insert(task.id, sample);
-        }
-        self.external_transfer_samples = next_samples;
-
         self.persisted_tasks = tasks.into_iter().map(|t| (t.id, t)).collect();
+        let mut next_samples = HashMap::new();
         for task in self.persisted_tasks.values() {
-            if let Some(snap) = self.live_snapshots.get_mut(&task.id) {
-                let external_snapshot = snap.active_workers == 0 && snap.target_workers == 0;
-                if external_snapshot {
-                    snap.bytes_done = task.bitmap.completed_bytes();
-                    snap.total_bytes = task.bitmap.total_size();
+            let bytes = task.bitmap.completed_bytes();
+            let mut rate = None;
+            let mut reset = false;
+            if task.state.is_active() {
+                let mut sample = (bytes, now);
+                if let Some(&(prev_bytes, prev_at)) = self.external_transfer_samples.get(&task.id) {
+                    if bytes < prev_bytes {
+                        reset = true;
+                    } else if bytes == prev_bytes {
+                        sample = (prev_bytes, prev_at);
+                    } else if let Some(elapsed) =
+                        now.checked_duration_since(prev_at).filter(|d| !d.is_zero())
+                    {
+                        rate = Some((bytes - prev_bytes) as f64 / elapsed.as_secs_f64());
+                    }
                 }
+                next_samples.insert(task.id, sample);
+            }
+
+            if let Some(snap) = self.live_snapshots.get_mut(&task.id) {
                 if task.updated_at_ms >= snap.updated_at_ms || !task.state.is_active() {
                     snap.state = task.state;
                     snap.updated_at_ms = snap.updated_at_ms.max(task.updated_at_ms);
                 }
-                if external_snapshot && let Some(sample) = sampled_rates.get(&task.id) {
-                    snap.bytes_per_sec = if snap.bytes_per_sec == 0 {
-                        *sample as u64
-                    } else {
-                        (snap.bytes_per_sec as f64 * 0.65 + sample * 0.35) as u64
-                    };
-                    if snap.bytes_per_sec > 0 {
-                        let remaining = snap.total_bytes.saturating_sub(snap.bytes_done);
-                        snap.eta_seconds = Some(remaining / snap.bytes_per_sec.max(1));
+                if snap.active_workers == 0 && snap.target_workers == 0 {
+                    snap.bytes_done = bytes;
+                    snap.total_bytes = task.bitmap.total_size();
+                    if reset || !snap.state.is_active() {
+                        snap.bytes_per_sec = 0;
+                        snap.eta_seconds = None;
+                    } else if let Some(rate) = rate {
+                        snap.bytes_per_sec = if snap.bytes_per_sec == 0 {
+                            rate as u64
+                        } else {
+                            (snap.bytes_per_sec as f64 * 0.65 + rate * 0.35) as u64
+                        };
+                        snap.eta_seconds = (snap.bytes_per_sec > 0)
+                            .then(|| snap.total_bytes.saturating_sub(bytes) / snap.bytes_per_sec);
                     }
                 }
             } else if task.state.is_active() {
                 self.live_snapshots.insert(task.id, stored_progress(task));
             }
         }
+        self.external_transfer_samples = next_samples;
     }
 
     /// Applies an asynchronous [`WorkerUpdate`] to the UI state.
@@ -1160,9 +1159,29 @@ mod tests {
         );
         assert_eq!(snap.eta_seconds, Some(4));
 
+        let mut restarted = first;
+        restarted.bitmap = tdl_core::ChunkBitmap::new(total);
+        app.apply_tasks_loaded_at(vec![restarted.clone()], t0 + Duration::from_secs(3));
+        let snap = &app.live_snapshots[&task_id];
+        assert_eq!(snap.bytes_done, 0);
+        assert_eq!(snap.bytes_per_sec, 0, "reset must clear old rate");
+        assert_eq!(snap.eta_seconds, None);
+
+        restarted
+            .bitmap
+            .mark_range_done(0, ten_mib)
+            .expect("new progress");
+        app.apply_tasks_loaded_at(vec![restarted], t0 + Duration::from_secs(4));
+        let snap = &app.live_snapshots[&task_id];
+        assert_eq!(
+            snap.bytes_per_sec, ten_mib,
+            "measure from the reset, not the old watermark"
+        );
+        assert_eq!(snap.eta_seconds, Some(3));
+
         let mut completed = second;
         completed.state = TransferState::Completed;
-        app.apply_tasks_loaded_at(vec![completed], t0 + Duration::from_secs(3));
+        app.apply_tasks_loaded_at(vec![completed], t0 + Duration::from_secs(5));
         assert!(!app.external_transfer_samples.contains_key(&task_id));
 
         let engine_task_id = TransferId::new();
@@ -1191,7 +1210,7 @@ mod tests {
                 updated_at_ms: 99_999,
             },
         );
-        app.apply_tasks_loaded_at(vec![engine_task], t0 + Duration::from_secs(4));
+        app.apply_tasks_loaded_at(vec![engine_task], t0 + Duration::from_secs(6));
         let engine_snap = &app.live_snapshots[&engine_task_id];
         assert_eq!(engine_snap.bytes_done, 111);
         assert_eq!(engine_snap.chunks_done, 7);
