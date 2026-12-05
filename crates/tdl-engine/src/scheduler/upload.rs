@@ -84,10 +84,8 @@ impl TransferKernel {
                 "cannot upload empty 0-byte file".to_string(),
             ));
         }
-        let src_mtime = meta
-            .modified()
-            .ok()
-            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok());
+        let source_modified = meta.modified().ok();
+        let src_mtime = source_modified.and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok());
         let src_mtime_secs = src_mtime.map(|d| d.as_secs() as i64);
         let src_mtime_subsec_nanos = src_mtime.map(|d| d.subsec_nanos());
 
@@ -299,21 +297,38 @@ impl TransferKernel {
             return Err(err);
         }
 
-        let md5_checksum = if is_big {
-            String::new()
-        } else {
-            match BoundedDiskReader::stream_md5_hex(
-                source_file,
-                req.source_path.clone(),
-                total_size,
-            )
-            .await
-            {
-                Ok(checksum) => checksum,
-                Err(err) => {
-                    let _ = self.mark_task_failed(&mut task, &err.to_string()).await;
-                    return Err(err);
+        let finalize = async {
+            let checksum = if is_big {
+                String::new()
+            } else {
+                BoundedDiskReader::stream_md5_hex(
+                    Arc::clone(&source_file),
+                    req.source_path.clone(),
+                    total_size,
+                )
+                .await?
+            };
+            let source_path = req.source_path.clone();
+            tokio::task::spawn_blocking(move || {
+                let current = source_file.metadata().map_err(|e| {
+                    EngineError::from_io_with_path(source_path.display().to_string(), e)
+                })?;
+                if current.len() != total_size || current.modified().ok() != source_modified {
+                    return Err(EngineError::Integrity(format!(
+                        "upload source '{}' changed during upload",
+                        source_path.display()
+                    )));
                 }
+                Ok(checksum)
+            })
+            .await
+            .map_err(|e| EngineError::Io(format!("inspect upload file task failed: {e}")))?
+        };
+        let md5_checksum = match finalize.await {
+            Ok(checksum) => checksum,
+            Err(err) => {
+                let _ = self.mark_task_failed(&mut task, &err.to_string()).await;
+                return Err(err);
             }
         };
 

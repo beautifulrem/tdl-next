@@ -1,24 +1,26 @@
 use std::io::Write as _;
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, UNIX_EPOCH};
 
+use async_trait::async_trait;
 use sha2::{Digest as _, Sha256};
 use tdl_core::{AppConfig, Namespace, TransferId, TransferKind, TransferState, TransferTask};
 use tdl_engine::{
     CancelToken, DiskIoConfig, EngineConfig, EngineError, EngineEvent, EngineHandle,
     KernelUploadRequest,
 };
-use tdl_protocol::FileLocation;
+use tdl_protocol::{FileLocation, LaneLease, ProtocolError};
 use tdl_storage::{StorageHandle, StorageOptions};
-use tdl_testkit::MockTelegramCluster;
+use tdl_testkit::{InMemBackend, InMemHooks, MockTelegramCluster};
 use tempfile::tempdir;
 use tokio::sync::broadcast;
 use tokio::task::JoinSet;
 
 use crate::common::{
-    download_request_for_file, open_engine_in_dir, open_engine_with_config_in_dir, setup_engine,
-    spawn_cancel_after_bytes,
+    download_request_for_file, open_engine, open_engine_in_dir, open_engine_with_config_in_dir,
+    setup_engine, spawn_cancel_after_bytes,
 };
 
 #[tokio::test]
@@ -315,6 +317,104 @@ async fn resuming_upload_restarts_after_same_second_source_change() {
     );
     engine.shutdown().await.expect("shutdown");
     backend.shutdown().await;
+}
+
+#[tokio::test]
+async fn upload_rejects_source_edited_during_transfer() {
+    struct EditOnFirstLane {
+        path: PathBuf,
+        edited: AtomicBool,
+    }
+
+    #[async_trait]
+    impl InMemHooks for EditOnFirstLane {
+        async fn on_acquire_lane(&self, _dc_id: i32) -> Option<Result<LaneLease, ProtocolError>> {
+            if !self.edited.swap(true, Ordering::AcqRel) {
+                let mut file = std::fs::File::create(&self.path).expect("open source for editing");
+                file.write_all(b"replacement").expect("replace contents");
+                file.set_times(
+                    std::fs::FileTimes::new()
+                        .set_modified(UNIX_EPOCH + Duration::from_secs(1_700_000_002)),
+                )
+                .expect("set modified time");
+            }
+            None
+        }
+    }
+
+    let tmp = tempdir().expect("tempdir");
+    let data_dir = tmp.path().join("state");
+    let path = tmp.path().join("source.bin");
+    {
+        let mut file = std::fs::File::create(&path).expect("write initial source");
+        file.write_all(b"old payload")
+            .expect("write initial source");
+        file.set_times(
+            std::fs::FileTimes::new().set_modified(UNIX_EPOCH + Duration::from_secs(1_700_000_000)),
+        )
+        .expect("set modified time");
+    }
+    // "old payload" and "replacement" must be equal-length fixtures.
+    assert_eq!(b"old payload".len(), b"replacement".len());
+    let mock = Arc::new(InMemBackend::with_hooks(
+        1,
+        Arc::new(EditOnFirstLane {
+            path: path.clone(),
+            edited: AtomicBool::new(false),
+        }),
+    ));
+    let cfg = EngineConfig {
+        app: AppConfig {
+            data_dir: data_dir.clone(),
+            threads: 1,
+            ..AppConfig::default()
+        },
+        ..EngineConfig::default()
+    };
+    let engine = open_engine(&data_dir, cfg, &mock).await;
+    let task_id = TransferId::new();
+    let req = KernelUploadRequest {
+        task_id: Some(task_id),
+        namespace: Namespace::default(),
+        source_path: path,
+        upload_name: "source.bin".into(),
+        mime_type: "application/octet-stream".into(),
+        is_photo: false,
+        caption: String::new(),
+        restart: false,
+        pause_on_cancel: true,
+    };
+    let err = engine
+        .run_upload(req.clone(), engine.cancel_token())
+        .await
+        .expect_err("must not finalize an upload from a changed file");
+    assert!(
+        matches!(err, EngineError::Integrity(ref msg) if msg.contains("changed during upload")),
+        "got {err:?}"
+    );
+    assert_eq!(
+        engine
+            .get_task(task_id)
+            .await
+            .expect("load task")
+            .expect("task")
+            .state,
+        TransferState::Failed
+    );
+    let retry = engine
+        .run_upload(req, engine.cancel_token())
+        .await
+        .expect("upload replacement");
+    assert_eq!(
+        retry.descriptor.md5_checksum,
+        format!("{:x}", md5::compute(b"replacement"))
+    );
+    assert_eq!(
+        mock.uploaded_parts(),
+        2,
+        "retry must resend the previously recorded part"
+    );
+    engine.shutdown().await.expect("shutdown");
 }
 
 #[tokio::test]
