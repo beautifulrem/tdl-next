@@ -173,11 +173,13 @@ pub struct EngineEventBus {
 
 impl EngineEventBus {
     /// Creates a new bounded event bus with `capacity` and coalescing `emit_interval`.
+    ///
+    /// # Panics
+    ///
+    /// Panics when `capacity` exceeds `usize::MAX / 2`, per [`broadcast::Sender::new`].
     pub fn new(capacity: usize, emit_interval: Duration) -> Self {
-        let cap = capacity.max(16);
-        let (tx, _rx) = broadcast::channel(cap);
         Self {
-            tx,
+            tx: broadcast::Sender::new(capacity.max(16)),
             tasks: Arc::new(Mutex::new(TaskSnapshotCache::default())),
             emit_interval,
         }

@@ -85,6 +85,13 @@ impl EngineHandle {
         media_pool: Arc<dyn MediaPool>,
     ) -> Result<Self, EngineError> {
         config.app.validate()?;
+        if config.event_channel_capacity > usize::MAX / 2 {
+            return Err(EngineError::InvalidInput(format!(
+                "event_channel_capacity must be at most {}, got {}",
+                usize::MAX / 2,
+                config.event_channel_capacity
+            )));
+        }
         let bus = EngineEventBus::new(
             config.event_channel_capacity,
             config.disk.progress_emit_interval,

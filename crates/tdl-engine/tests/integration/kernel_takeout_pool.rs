@@ -3,8 +3,12 @@ use std::time::Duration;
 
 use sha2::{Digest as _, Sha256};
 use tdl_core::{AppConfig, MediaDescriptor, OriginRef};
-use tdl_engine::{CancelToken, EngineEvent, KernelDownloadRequest};
-use tdl_testkit::MockTelegramCluster;
+use tdl_engine::{
+    CancelToken, EngineConfig, EngineError, EngineEvent, EngineHandle, KernelDownloadRequest,
+};
+use tdl_protocol::{MediaPool, MtprotoBackend};
+use tdl_storage::{SecretBackendMode, SecretStore, StorageHandle, StorageOptions};
+use tdl_testkit::{InMemBackend, MockTelegramCluster};
 use tokio::task::JoinSet;
 
 use crate::common::{download_request, setup_engine};
@@ -25,6 +29,34 @@ async fn wait_for_takeout_finish(cluster: &MockTelegramCluster, id: i64) {
     })
     .await
     .unwrap_or_else(|_| panic!("finishTakeoutSession for takeout {id} never reached DC 1"));
+}
+
+#[tokio::test]
+async fn oversized_event_channel_capacity_is_rejected_on_open() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let storage = StorageHandle::open(StorageOptions::in_data_dir(tmp.path()))
+        .await
+        .expect("storage");
+    let secrets =
+        SecretStore::open(tmp.path(), SecretBackendMode::EncryptedFileOnly).expect("secrets");
+    let backend = Arc::new(InMemBackend::new(4096));
+    let err = EngineHandle::open(
+        EngineConfig {
+            event_channel_capacity: usize::MAX,
+            ..EngineConfig::default()
+        },
+        storage.clone(),
+        secrets,
+        backend.clone() as Arc<dyn MtprotoBackend>,
+        backend as Arc<dyn MediaPool>,
+    )
+    .await
+    .expect_err("oversized event channel must not panic");
+    assert!(
+        matches!(&err, EngineError::InvalidInput(msg) if msg.contains("event_channel_capacity")),
+        "{err:?}"
+    );
+    storage.shutdown().await.expect("shutdown");
 }
 
 #[tokio::test]
