@@ -19,7 +19,7 @@ use tdl_storage::StorageHandle;
 
 use crate::CancelToken;
 use crate::config::EngineConfig;
-use crate::disk::{StagingPaths, resolve_download_paths};
+use crate::disk::StagingPaths;
 use crate::error::EngineError;
 use crate::events::EngineEvent;
 use crate::pool::DcPoolCoordinator;
@@ -107,18 +107,24 @@ impl TransferKernel {
     pub async fn execute_download(
         &self,
         req: KernelDownloadRequest,
+        task_id: TransferId,
+        paths: StagingPaths,
         cancel: CancelToken,
     ) -> Result<KernelDownloadResult, EngineError> {
         let _transfer_lock =
             acquire_shared_transfer_lock(transfer_lock_path(&self.storage, &self.config)).await?;
+        let base = paths.final_path.base_dir();
+        let current_base = std::fs::canonicalize(base)
+            .map_err(|e| EngineError::from_io_with_path(base.display().to_string(), e))?;
+        if current_base != base || !current_base.is_dir() {
+            return Err(EngineError::UnsafePath(format!(
+                "download base '{}' changed while waiting for the transfer lock",
+                base.display()
+            )));
+        }
+        paths.final_path.reverify()?;
+        paths.part_path.reverify()?;
         let now_ms = now_unix_ms();
-        let initial_id = req.task_id.unwrap_or_default();
-        let paths = resolve_download_paths(
-            &req.base_dir,
-            &req.relative_path,
-            initial_id,
-            req.create_base_dir,
-        )?;
 
         if !req.overwrite && paths.final_path.as_path().exists() {
             return Err(EngineError::InvalidInput(format!(
@@ -128,7 +134,7 @@ impl TransferKernel {
         }
 
         let mut task = self
-            .init_or_resume_download_task(&req, initial_id, &paths, now_ms)
+            .init_or_resume_download_task(&req, task_id, &paths, now_ms)
             .await?;
         let task_id = task.id;
         let known_total = req.media.size;
@@ -207,26 +213,25 @@ impl TransferKernel {
     async fn init_or_resume_download_task(
         &self,
         req: &KernelDownloadRequest,
-        initial_id: TransferId,
+        id: TransferId,
         paths: &StagingPaths,
         now_ms: i64,
     ) -> Result<TransferTask, EngineError> {
         let known_size = req.media.size.unwrap_or(0);
-        if let Some(existing_id) = req.task_id
-            && !req.restart
-            && let Some(mut existing) = self.storage.get_task(existing_id).await?
+        if !req.restart
+            && let Some(mut existing) = self.storage.get_task(id).await?
         {
             if existing.kind != TransferKind::Download {
                 return Err(EngineError::InvalidInput(format!(
-                    "task {existing_id} is not a download task"
+                    "task {id} is not a download task"
                 )));
             }
             if existing.state.is_terminal() {
-                return Err(EngineError::InvalidState(existing_id, existing.state));
+                return Err(EngineError::InvalidState(id, existing.state));
             }
             let (stored_bm, stored_crc) = self
                 .storage
-                .get_bitmap_with_crc(existing_id)
+                .get_bitmap_with_crc(id)
                 .await?
                 .unwrap_or_else(|| (existing.bitmap.clone(), None));
 
@@ -267,7 +272,7 @@ impl TransferKernel {
             known_size,
             now_ms,
         );
-        task.id = initial_id;
+        task.id = id;
         task.media = Some(req.media.clone());
         task.destination = Some(paths.final_path.as_path().to_path_buf());
         task.staging_path = Some(paths.part_path.as_path().to_path_buf());

@@ -118,11 +118,10 @@ impl EngineHandle {
     /// Executes a kernel download with cooperative cancellation and persistent `.part` / bitmap tracking.
     pub async fn run_download(
         &self,
-        mut req: KernelDownloadRequest,
+        req: KernelDownloadRequest,
         cancel: CancelToken,
     ) -> Result<KernelDownloadResult, EngineError> {
         let task_id = req.task_id.unwrap_or_default();
-        req.task_id = Some(task_id);
 
         let resolved_paths = crate::disk::resolve_download_paths(
             &req.base_dir,
@@ -132,7 +131,9 @@ impl EngineHandle {
         )?;
         let _paths_guard = self.acquire_active_download_paths(&resolved_paths)?;
         self.run_tracked_task(task_id, cancel, |task_cancel| {
-            self.inner.kernel.execute_download(req, task_cancel)
+            self.inner
+                .kernel
+                .execute_download(req, task_id, resolved_paths, task_cancel)
         })
         .await
     }
