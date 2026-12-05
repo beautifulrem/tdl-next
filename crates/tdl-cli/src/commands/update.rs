@@ -12,7 +12,7 @@ use crate::commands::{interrupted_signal, run_cancellable, spawn_cancel_watcher}
 use crate::exit_code::{CliError, CliExit};
 use crate::notice::current_channel;
 use crate::output::{OutputConfig, write_json, write_stdout_line};
-use crate::prompt::prompt_confirm_cancellable;
+use crate::prompt::prompt_confirm_or_eof_cancellable;
 use crate::style::{Outcome, Paint};
 
 pub async fn run(
@@ -95,7 +95,7 @@ pub async fn run(
                     report_up_to_date(&output, &check)?;
                     false
                 } else {
-                    let confirmed = prompt_confirm_cancellable(
+                    let confirmed = prompt_confirm_or_eof_cancellable(
                         &format!(
                             "Update tdln {} -> {}? [y/N]: ",
                             check.current_version, check.latest_version
@@ -104,11 +104,31 @@ pub async fn run(
                         &local_sig,
                     )
                     .await?;
-                    if confirmed {
-                        // Pin exact confirmed tag to avoid TOCTOU release drift and `/releases` fallback.
-                        opts.target_version = Some(check.latest_version);
+                    match confirmed {
+                        Some(true) => {
+                            // Pin exact confirmed tag to avoid TOCTOU release drift and `/releases` fallback.
+                            opts.target_version = Some(check.latest_version);
+                            true
+                        }
+                        Some(false) => {
+                            if output.json || output.jsonl {
+                                write_json(&output, &check)?;
+                            } else {
+                                write_stdout_line(&Paint::stdout(&output).receipt(
+                                    Outcome::Partial,
+                                    "Update canceled",
+                                    &[format!("latest {}", check.latest_version)],
+                                ))?;
+                            }
+                            false
+                        }
+                        None => {
+                            return Err(CliError::Usage(
+                                "update requires confirmation; pass --yes to apply or --dry-run to inspect"
+                                    .to_string(),
+                            ));
+                        }
                     }
-                    confirmed
                 }
             };
 

@@ -161,6 +161,9 @@ async fn prompt_input_cancellable(
                 let res = (|| -> Result<PromptLine, CliError> {
                     let mut buf = Zeroizing::new(String::new());
                     if io::stdin().lock().read_line(&mut buf)? == 0 {
+                        let mut err = io::stderr().lock();
+                        let _ = err.write_all(b"\n");
+                        let _ = err.flush();
                         return Ok(None);
                     }
                     while buf.ends_with('\n') || buf.ends_with('\r') {
@@ -213,6 +216,22 @@ pub async fn prompt_password_cancellable(
         .ok_or_else(|| eof_error("password"))
 }
 
+/// Prompts for a `[y/N]` confirmation on `stderr`, returning `Ok(None)` on end of input
+/// (`Ctrl-D` or a closed pipe) and aborting cooperatively when `cancel` is triggered.
+pub async fn prompt_confirm_or_eof_cancellable(
+    prompt: &str,
+    cancel: &CancelToken,
+    sig_num: &AtomicI32,
+) -> Result<Option<bool>, CliError> {
+    let Some(answer) = prompt_input_cancellable(prompt, true, cancel, sig_num).await? else {
+        return Ok(None);
+    };
+    Ok(Some(matches!(
+        answer.trim().to_ascii_lowercase().as_str(),
+        "y" | "yes"
+    )))
+}
+
 /// Prompts for a `[y/N]` confirmation on `stderr`, answering no on an empty answer or end of
 /// input and aborting cooperatively when `cancel` is triggered.
 pub async fn prompt_confirm_cancellable(
@@ -220,13 +239,9 @@ pub async fn prompt_confirm_cancellable(
     cancel: &CancelToken,
     sig_num: &AtomicI32,
 ) -> Result<bool, CliError> {
-    let answer = prompt_input_cancellable(prompt, true, cancel, sig_num)
+    Ok(prompt_confirm_or_eof_cancellable(prompt, cancel, sig_num)
         .await?
-        .unwrap_or_default();
-    Ok(matches!(
-        answer.trim().to_ascii_lowercase().as_str(),
-        "y" | "yes"
-    ))
+        .unwrap_or(false))
 }
 
 /// Interactive account selector for Telegram Desktop `tdata` import with cooperative cancellation.
@@ -262,22 +277,8 @@ pub async fn select_tdata_account_cancellable(
             }
         }
         let prompt = format!("Select account [1-{}]: ", accounts_owned.len());
-        let answer = prompt_input_cancellable(&prompt, true, cancel, sig_num)
-            .await?
-            .unwrap_or_default();
-        let answer = answer.trim();
-        if answer.is_empty() {
-            return Ok(TdataAccountSelector::ByIndex(accounts_owned[0].index));
-        }
-        let val: i64 = answer
-            .parse()
-            .map_err(|_| CliError::Usage(format!("invalid account selection '{answer}'")))?;
-        return Ok(match usize::try_from(val) {
-            Ok(n) if (1..=accounts_owned.len()).contains(&n) => {
-                TdataAccountSelector::ByIndex(accounts_owned[n - 1].index)
-            }
-            _ => TdataAccountSelector::ByUserId(val),
-        });
+        let line = prompt_input_cancellable(&prompt, true, cancel, sig_num).await?;
+        return parse_tdata_account_answer(&accounts_owned, line.as_deref().map(String::as_str));
     }
 
     let cancel_token = cancel.clone();
@@ -382,11 +383,40 @@ pub async fn select_tdata_account_cancellable(
     res.map_err(|e| map_cancel_err(e, sig_num))
 }
 
+fn parse_tdata_account_answer(
+    accounts: &[TdataAccountSummary],
+    answer: Option<&str>,
+) -> Result<TdataAccountSelector, CliError> {
+    let Some(raw) = answer else {
+        if accounts.len() == 1 {
+            return Ok(TdataAccountSelector::ByIndex(accounts[0].index));
+        }
+        return Err(CliError::Usage(
+            "multiple Telegram Desktop accounts found; pass --account-index or --user-id"
+                .to_string(),
+        ));
+    };
+    let answer = raw.trim();
+    if answer.is_empty() {
+        return Ok(TdataAccountSelector::ByIndex(accounts[0].index));
+    }
+    let val: i64 = answer
+        .parse()
+        .map_err(|_| CliError::Usage(format!("invalid account selection '{answer}'")))?;
+    Ok(match usize::try_from(val) {
+        Ok(n) if (1..=accounts.len()).contains(&n) => {
+            TdataAccountSelector::ByIndex(accounts[n - 1].index)
+        }
+        _ => TdataAccountSelector::ByUserId(val),
+    })
+}
+
 /// Renders QR login tokens smoothly in place on `stderr` without entering alternate screen.
 #[derive(Debug)]
 pub struct QrTerminalRenderer {
     is_tty: bool,
     prev_lines: usize,
+    last_url: Option<String>,
     _cursor: CursorHideGuard,
 }
 
@@ -395,11 +425,20 @@ impl QrTerminalRenderer {
         Self {
             is_tty,
             prev_lines: 0,
+            last_url: None,
             _cursor: CursorHideGuard::new(is_tty),
         }
     }
 
     pub fn render_url(&mut self, login_url: &str) -> Result<(), CliError> {
+        let mut err = io::stderr().lock();
+        self.render_url_to(login_url, &mut err)
+    }
+
+    fn render_url_to<W: Write>(&mut self, login_url: &str, out: &mut W) -> Result<(), CliError> {
+        if self.last_url.as_deref() == Some(login_url) {
+            return Ok(());
+        }
         let code = QrCode::new(login_url.as_bytes())
             .map_err(|e| CliError::General(format!("failed to encode QR login URL: {e}")))?;
         let rendered = code
@@ -414,16 +453,16 @@ impl QrTerminalRenderer {
             lines.push("");
         }
 
-        let mut err = io::stderr().lock();
         if self.is_tty && self.prev_lines > 0 {
-            write!(err, "\x1b[{}A\r\x1b[J", self.prev_lines)?;
+            write!(out, "\x1b[{}A\r\x1b[J", self.prev_lines)?;
         }
-        writeln!(err, "Scan this QR code with Telegram mobile app:")?;
+        writeln!(out, "Scan this QR code with Telegram mobile app:")?;
         for line in &lines {
-            writeln!(err, "{line}")?;
+            writeln!(out, "{line}")?;
         }
-        err.flush()?;
+        out.flush()?;
         self.prev_lines = lines.len() + 1;
+        self.last_url = Some(login_url.to_string());
         Ok(())
     }
 
@@ -434,6 +473,7 @@ impl QrTerminalRenderer {
             let _ = err.flush();
             self.prev_lines = 0;
         }
+        self.last_url = None;
     }
 }
 
@@ -445,7 +485,9 @@ impl Drop for QrTerminalRenderer {
 
 #[cfg(test)]
 mod tests {
-    use super::backspace_erase_cols;
+    use tdl_engine::{TdataAccountSelector, TdataAccountSummary};
+
+    use super::{QrTerminalRenderer, backspace_erase_cols, parse_tdata_account_answer};
 
     #[test]
     fn backspace_erase_cols_handles_ascii_cjk_and_zero_width() {
@@ -453,5 +495,79 @@ mod tests {
         assert_eq!(backspace_erase_cols('中'), 2);
         assert_eq!(backspace_erase_cols('語'), 2);
         assert_eq!(backspace_erase_cols('\u{0301}'), 1);
+    }
+
+    #[test]
+    fn qr_renderer_deduplicates_unchanged_token_urls() {
+        let mut qr = QrTerminalRenderer::new(false);
+        let mut out = Vec::new();
+        qr.render_url_to("tg://login?token=abc", &mut out)
+            .expect("first render");
+        let first_len = out.len();
+        assert!(first_len > 0);
+
+        // Polling the same token URL must not reprint the QR block.
+        qr.render_url_to("tg://login?token=abc", &mut out)
+            .expect("duplicate render");
+        assert_eq!(out.len(), first_len);
+
+        // A refreshed token URL renders again.
+        qr.render_url_to("tg://login?token=def", &mut out)
+            .expect("refreshed render");
+        assert!(out.len() > first_len);
+
+        // Clearing resets deduplication state.
+        let before_clear = out.len();
+        qr.clear();
+        qr.render_url_to("tg://login?token=def", &mut out)
+            .expect("render after clear");
+        assert!(out.len() > before_clear);
+    }
+
+    #[test]
+    fn tdata_non_tty_eof_requires_explicit_selector_when_multiple_accounts_exist() {
+        let single = vec![TdataAccountSummary {
+            index: 0,
+            user_id: 10001,
+            main_dc: 1,
+            file_key: "key0".to_string(),
+        }];
+        let multi = vec![
+            TdataAccountSummary {
+                index: 0,
+                user_id: 10001,
+                main_dc: 1,
+                file_key: "key0".to_string(),
+            },
+            TdataAccountSummary {
+                index: 1,
+                user_id: 10002,
+                main_dc: 2,
+                file_key: "key1".to_string(),
+            },
+        ];
+
+        assert_eq!(
+            parse_tdata_account_answer(&single, None).expect("single account eof"),
+            TdataAccountSelector::ByIndex(0)
+        );
+        let err = parse_tdata_account_answer(&multi, None)
+            .expect_err("multi account eof must fail with usage error");
+        assert!(
+            err.to_string().contains("--account-index") && err.to_string().contains("--user-id"),
+            "{err}"
+        );
+        assert_eq!(
+            parse_tdata_account_answer(&multi, Some("")).expect("explicit empty line"),
+            TdataAccountSelector::ByIndex(0)
+        );
+        assert_eq!(
+            parse_tdata_account_answer(&multi, Some("2")).expect("choose second"),
+            TdataAccountSelector::ByIndex(1)
+        );
+        assert_eq!(
+            parse_tdata_account_answer(&multi, Some("10002")).expect("choose by user id"),
+            TdataAccountSelector::ByUserId(10002)
+        );
     }
 }
