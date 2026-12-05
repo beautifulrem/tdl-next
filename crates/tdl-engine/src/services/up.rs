@@ -123,7 +123,7 @@ pub(crate) async fn submit_upload(
     }
     let (include_exts, exclude_exts) = ext_filters(&opts.include_exts, &opts.exclude_exts)?;
 
-    let paths_for_scan = opts.paths.clone();
+    let paths_for_scan = opts.paths;
     let discovered = tokio::task::spawn_blocking(move || {
         collect_upload_files(&paths_for_scan, &include_exts, &exclude_exts)
     })
