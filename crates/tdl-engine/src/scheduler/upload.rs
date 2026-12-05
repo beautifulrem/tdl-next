@@ -15,7 +15,9 @@ use tokio::task::JoinSet;
 
 use super::download_common::{ProgressParams, extract_flood_wait, wait_out_flood};
 use super::resume::now_unix_ms;
-use super::{ActiveWorkerGuard, KernelUploadRequest, TransferKernel, UploadedFileHandle};
+use super::{
+    ActiveWorkerGuard, KernelUploadRequest, TransferKernel, UploadedFileHandle, validate_task_owner,
+};
 use crate::CancelToken;
 use crate::disk::BoundedDiskReader;
 use crate::error::EngineError;
@@ -99,18 +101,12 @@ impl TransferKernel {
         let initial_id = req.task_id.unwrap_or_default();
         let meta_key = upload_state_key(initial_id);
 
-        let existing = if req.restart {
-            None
-        } else {
-            self.storage.get_task(initial_id).await?
-        };
+        let existing = self.storage.get_task(initial_id).await?;
+        if let Some(task) = &existing {
+            validate_task_owner(task, TransferKind::Upload, &req.namespace)?;
+        }
+        let existing = existing.filter(|_| !req.restart);
         let saved = if let Some(task) = &existing {
-            if task.kind != TransferKind::Upload || task.namespace != req.namespace {
-                return Err(EngineError::InvalidInput(format!(
-                    "task {initial_id} is not an upload task in namespace '{}'",
-                    req.namespace
-                )));
-            }
             if task.state.is_terminal() {
                 return Err(EngineError::InvalidState(initial_id, task.state));
             }

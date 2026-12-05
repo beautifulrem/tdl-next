@@ -843,6 +843,96 @@ async fn active_download_reserves_destination_and_staging_paths() {
     backend.shutdown().await;
 }
 
+#[tokio::test]
+async fn transfer_ids_cannot_be_reused_across_namespaces_or_kinds() {
+    let cluster = MockTelegramCluster::start().await;
+    let loc = cluster.seed_file(5310, vec![0x51; 8192]).await;
+    let (tmp, engine, backend) = setup_engine(&cluster, AppConfig::default()).await;
+    let src = tmp.path().join("source.bin");
+    std::fs::write(&src, vec![0x52; 8192]).expect("write source");
+    let other = Namespace::new("other").expect("ns");
+
+    for (stored_kind, stored_namespace, requested_kind, restart) in [
+        (
+            TransferKind::Download,
+            other.clone(),
+            TransferKind::Download,
+            false,
+        ),
+        (TransferKind::Download, other, TransferKind::Download, true),
+        (
+            TransferKind::Upload,
+            Namespace::default(),
+            TransferKind::Download,
+            true,
+        ),
+        (
+            TransferKind::Download,
+            Namespace::default(),
+            TransferKind::Upload,
+            true,
+        ),
+    ] {
+        let task = TransferTask::new(stored_namespace, stored_kind, 8192, 100);
+        engine
+            .storage()
+            .upsert_task(&task)
+            .await
+            .expect("seed task");
+
+        let result = match requested_kind {
+            TransferKind::Download => {
+                let mut req = download_request_for_file(
+                    Some(task.id),
+                    tmp.path().to_path_buf(),
+                    "out.bin",
+                    8192,
+                    loc.clone(),
+                    true,
+                    true,
+                );
+                req.restart = restart;
+                engine
+                    .run_download(req, engine.cancel_token())
+                    .await
+                    .map(|_| ())
+            }
+            TransferKind::Upload => engine
+                .run_upload(
+                    KernelUploadRequest {
+                        task_id: Some(task.id),
+                        namespace: Namespace::default(),
+                        source_path: src.clone(),
+                        upload_name: "source.bin".into(),
+                        mime_type: "application/octet-stream".into(),
+                        is_photo: false,
+                        caption: String::new(),
+                        restart,
+                        pause_on_cancel: true,
+                    },
+                    engine.cancel_token(),
+                )
+                .await
+                .map(|_| ()),
+            _ => unreachable!(),
+        };
+
+        assert!(
+            matches!(result, Err(EngineError::InvalidInput(ref message)) if message.contains("not a") && message.contains("namespace 'default'")),
+            "{result:?}"
+        );
+        assert_eq!(
+            engine.get_task(task.id).await.expect("load task"),
+            Some(task)
+        );
+        assert!(!tmp.path().join("out.bin").exists());
+        assert!(!tmp.path().join("out.bin.part").exists());
+    }
+
+    engine.shutdown().await.expect("shutdown");
+    backend.shutdown().await;
+}
+
 type StateChange = (Option<TransferState>, TransferState, Option<String>);
 
 /// Drains the state changes announced for `id` since the last call.

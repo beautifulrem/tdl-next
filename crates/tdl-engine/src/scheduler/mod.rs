@@ -83,6 +83,20 @@ impl Drop for ActiveWorkerGuard<'_> {
     }
 }
 
+fn validate_task_owner(
+    task: &TransferTask,
+    kind: TransferKind,
+    namespace: &Namespace,
+) -> Result<(), EngineError> {
+    if task.kind != kind || &task.namespace != namespace {
+        return Err(EngineError::InvalidInput(format!(
+            "task {} is not a {kind} task in namespace '{namespace}'",
+            task.id
+        )));
+    }
+    Ok(())
+}
+
 /// Stateless transfer execution kernel coordinating chunk planning, DC lanes,
 /// adaptive concurrency, error recovery, disk I/O, and SQLite persistence.
 #[derive(Debug, Clone)]
@@ -218,14 +232,13 @@ impl TransferKernel {
         now_ms: i64,
     ) -> Result<TransferTask, EngineError> {
         let known_size = req.media.size.unwrap_or(0);
+        let existing = self.storage.get_task(id).await?;
+        if let Some(task) = &existing {
+            validate_task_owner(task, TransferKind::Download, &req.namespace)?;
+        }
         if !req.restart
-            && let Some(mut existing) = self.storage.get_task(id).await?
+            && let Some(mut existing) = existing
         {
-            if existing.kind != TransferKind::Download {
-                return Err(EngineError::InvalidInput(format!(
-                    "task {id} is not a download task"
-                )));
-            }
             if existing.state.is_terminal() {
                 return Err(EngineError::InvalidState(id, existing.state));
             }
