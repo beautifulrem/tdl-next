@@ -330,11 +330,7 @@ pub fn tpl_filenamify(input: &str, max_length: Option<i64>) -> String {
 
     // Step 6: Windows reserved filenames / stems (case-insensitive, e.g. "CON", "CON.txt")
     if is_windows_reserved_name(&s) {
-        if let Some(dot_idx) = s.find('.') {
-            s.insert(dot_idx, '!');
-        } else {
-            s.push('!');
-        }
+        mangle_windows_reserved(&mut s);
     }
 
     // Step 7: truncate to max_len Unicode scalar values and <= 255 UTF-8 bytes
@@ -344,11 +340,7 @@ pub fn tpl_filenamify(input: &str, max_length: Option<i64>) -> String {
 
     if is_windows_reserved_name(&res) {
         if res.chars().count() < max_len && res.len() < 255 {
-            if let Some(dot_idx) = res.find('.') {
-                res.insert(dot_idx, '!');
-            } else {
-                res.push('!');
-            }
+            mangle_windows_reserved(&mut res);
         } else {
             let prefixed = format!("_{res}");
             let capped: String = prefixed.chars().take(max_len).collect();
@@ -362,6 +354,14 @@ pub fn tpl_filenamify(input: &str, max_length: Option<i64>) -> String {
         "invalid-filename".to_string()
     } else {
         res
+    }
+}
+
+fn mangle_windows_reserved(s: &mut String) {
+    if let Some(dot_idx) = s.find('.') {
+        s.insert(dot_idx, '!');
+    } else {
+        s.push('!');
     }
 }
 

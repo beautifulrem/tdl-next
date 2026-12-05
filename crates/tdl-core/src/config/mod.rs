@@ -140,21 +140,35 @@ impl AppProfile {
 
     /// Custom API credentials profile.
     pub fn custom(api_id: i32, api_hash: impl Into<String>) -> Result<Self, CoreError> {
-        let hash = api_hash.into();
-        if api_id <= 0 {
-            return Err(CoreError::InvalidConfig(format!(
-                "api_id must be positive, got {api_id}"
-            )));
-        }
-        if hash.trim().is_empty() {
-            return Err(CoreError::InvalidConfig(
-                "api_hash must not be empty".to_string(),
-            ));
-        }
-        Ok(Self::Custom {
+        let profile = Self::Custom {
             api_id,
-            api_hash: hash,
-        })
+            api_hash: api_hash.into(),
+        };
+        profile.validate()?;
+        Ok(profile)
+    }
+
+    /// Reconstructs an [`AppProfile`] from persisted `(api_id, api_hash)` credentials.
+    pub fn from_stored_credentials(api_id: i32, api_hash: &str) -> Option<Self> {
+        if api_id <= 0 || api_hash.trim().is_empty() {
+            return None;
+        }
+        if api_id == BUILTIN_APP_ID && api_hash == BUILTIN_APP_HASH {
+            Some(Self::builtin())
+        } else if api_id == DESKTOP_APP_ID && api_hash == DESKTOP_APP_HASH {
+            Some(Self::desktop())
+        } else {
+            Self::custom(api_id, api_hash).ok()
+        }
+    }
+
+    /// Returns the canonical lowercase profile kind (`"builtin"`, `"desktop"`, or `"custom"`).
+    pub const fn kind_label(&self) -> &'static str {
+        match self {
+            Self::Builtin { .. } => "builtin",
+            Self::Desktop { .. } => "desktop",
+            Self::Custom { .. } => "custom",
+        }
     }
 
     pub fn api_id(&self) -> i32 {
@@ -197,23 +211,15 @@ impl Default for AppProfile {
 
 impl fmt::Debug for AppProfile {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::Builtin { api_id, .. } => f
-                .debug_struct("Builtin")
-                .field("api_id", api_id)
-                .field("api_hash", &"[REDACTED]")
-                .finish(),
-            Self::Desktop { api_id, .. } => f
-                .debug_struct("Desktop")
-                .field("api_id", api_id)
-                .field("api_hash", &"[REDACTED]")
-                .finish(),
-            Self::Custom { api_id, .. } => f
-                .debug_struct("Custom")
-                .field("api_id", api_id)
-                .field("api_hash", &"[REDACTED]")
-                .finish(),
-        }
+        let name = match self {
+            Self::Builtin { .. } => "Builtin",
+            Self::Desktop { .. } => "Desktop",
+            Self::Custom { .. } => "Custom",
+        };
+        f.debug_struct(name)
+            .field("api_id", &self.api_id())
+            .field("api_hash", &"[REDACTED]")
+            .finish()
     }
 }
 

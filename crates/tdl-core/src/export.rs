@@ -70,41 +70,19 @@ impl<'de> DeserializeSeed<'de> for RootSeed<'_> {
     }
 }
 
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
 enum RootFieldKey {
     Id,
     Name,
     Type,
     Messages,
+    #[serde(other)]
     Ignore,
 }
 
-impl<'de> serde::Deserialize<'de> for RootFieldKey {
-    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
-    where
-        D: serde::Deserializer<'de>,
-    {
-        struct KeyVisitor;
-        impl<'de> Visitor<'de> for KeyVisitor {
-            type Value = RootFieldKey;
-
-            fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-                formatter.write_str("root export JSON field name")
-            }
-
-            fn visit_str<E>(self, v: &str) -> Result<Self::Value, E> {
-                Ok(match v {
-                    "id" => RootFieldKey::Id,
-                    "name" => RootFieldKey::Name,
-                    "type" => RootFieldKey::Type,
-                    "messages" => RootFieldKey::Messages,
-                    _ => RootFieldKey::Ignore,
-                })
-            }
-        }
-        deserializer.deserialize_identifier(KeyVisitor)
-    }
-}
-
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
 enum MessageFieldKey {
     Id,
     Type,
@@ -112,36 +90,8 @@ enum MessageFieldKey {
     Photo,
     Date,
     DateUnixtime,
+    #[serde(other)]
     Ignore,
-}
-
-impl<'de> serde::Deserialize<'de> for MessageFieldKey {
-    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
-    where
-        D: serde::Deserializer<'de>,
-    {
-        struct KeyVisitor;
-        impl<'de> Visitor<'de> for KeyVisitor {
-            type Value = MessageFieldKey;
-
-            fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-                formatter.write_str("message export JSON field name")
-            }
-
-            fn visit_str<E>(self, v: &str) -> Result<Self::Value, E> {
-                Ok(match v {
-                    "id" => MessageFieldKey::Id,
-                    "type" => MessageFieldKey::Type,
-                    "file" => MessageFieldKey::File,
-                    "photo" => MessageFieldKey::Photo,
-                    "date" => MessageFieldKey::Date,
-                    "date_unixtime" => MessageFieldKey::DateUnixtime,
-                    _ => MessageFieldKey::Ignore,
-                })
-            }
-        }
-        deserializer.deserialize_identifier(KeyVisitor)
-    }
 }
 
 struct RootVisitor<'s> {
@@ -281,10 +231,10 @@ impl<'de> Visitor<'de> for MessageVisitor {
                 }
                 // Dates are not used, but a date of the wrong type still rejects the export.
                 MessageFieldKey::Date => {
-                    map.next_value::<Option<FlexDate>>()?;
+                    map.next_value::<Option<FlexTimestamp<true>>>()?;
                 }
                 MessageFieldKey::DateUnixtime => {
-                    map.next_value::<Option<FlexUnixTime>>()?;
+                    map.next_value::<Option<FlexTimestamp<false>>>()?;
                 }
                 MessageFieldKey::Ignore => {
                     // Zero-allocation skip for `"raw"`, `"text"`, `"text_entities"`, `"reactions"`, etc.
@@ -340,58 +290,36 @@ impl<'de> Visitor<'de> for MessageVisitor {
     }
 }
 
-/// `"date"` as a unix integer or an ISO string; the value itself is discarded.
-struct FlexDate;
+/// Validates `"date"` (`CHECK_I64 = true`) or `"date_unixtime"` (`CHECK_I64 = false`)
+/// as a string or integer without allocating or retaining the value.
+struct FlexTimestamp<const CHECK_I64: bool>;
 
-impl<'de> serde::Deserialize<'de> for FlexDate {
+impl<'de, const CHECK_I64: bool> serde::Deserialize<'de> for FlexTimestamp<CHECK_I64> {
     fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
     where
         D: serde::Deserializer<'de>,
     {
-        struct FlexDateVisitor;
-        impl<'de> Visitor<'de> for FlexDateVisitor {
-            type Value = FlexDate;
+        struct V<const CHECK_I64: bool>;
+        impl<'de, const CHECK_I64: bool> Visitor<'de> for V<CHECK_I64> {
+            type Value = FlexTimestamp<CHECK_I64>;
             fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-                f.write_str("unix integer timestamp or ISO date string")
+                f.write_str(if CHECK_I64 {
+                    "unix integer timestamp or ISO date string"
+                } else {
+                    "unix timestamp as string or integer"
+                })
             }
             fn visit_i64<E: de::Error>(self, _v: i64) -> Result<Self::Value, E> {
-                Ok(FlexDate)
+                Ok(FlexTimestamp)
             }
             fn visit_u64<E: de::Error>(self, v: u64) -> Result<Self::Value, E> {
-                i64::try_from(v)
-                    .map(|_| FlexDate)
-                    .map_err(|_| de::Error::custom("date integer overflow"))
+                if CHECK_I64 && i64::try_from(v).is_err() {
+                    return Err(de::Error::custom("date integer overflow"));
+                }
+                Ok(FlexTimestamp)
             }
             fn visit_str<E: de::Error>(self, _v: &str) -> Result<Self::Value, E> {
-                Ok(FlexDate)
-            }
-        }
-        deserializer.deserialize_any(FlexDateVisitor)
-    }
-}
-
-/// `"date_unixtime"` as a string or an integer; the value itself is discarded.
-struct FlexUnixTime;
-
-impl<'de> serde::Deserialize<'de> for FlexUnixTime {
-    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
-    where
-        D: serde::Deserializer<'de>,
-    {
-        struct V;
-        impl<'de> Visitor<'de> for V {
-            type Value = FlexUnixTime;
-            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-                f.write_str("unix timestamp as string or integer")
-            }
-            fn visit_i64<E: de::Error>(self, _v: i64) -> Result<Self::Value, E> {
-                Ok(FlexUnixTime)
-            }
-            fn visit_u64<E: de::Error>(self, _v: u64) -> Result<Self::Value, E> {
-                Ok(FlexUnixTime)
-            }
-            fn visit_str<E: de::Error>(self, _v: &str) -> Result<Self::Value, E> {
-                Ok(FlexUnixTime)
+                Ok(FlexTimestamp)
             }
         }
         deserializer.deserialize_any(V)

@@ -3861,7 +3861,6 @@ dependencies = [
 name = "tdl-core"
 version = "0.1.6"
 dependencies = [
- "aes",
  "md5",
  "pbkdf2",
  "proptest",

@@ -236,9 +236,9 @@ pub fn parse_mtp_authorization_body(body: &[u8]) -> Result<TdataAuthorization, C
     for _ in 0..keys_count {
         let dc_id = r.read_i32_be()?;
         let key_slice = r.take(256)?;
-        let mut key_arr = [0u8; 256];
+        let mut key_arr = Zeroizing::new([0u8; 256]);
         key_arr.copy_from_slice(key_slice);
-        keys.insert(dc_id, TdataAuthKey::new(key_arr));
+        keys.insert(dc_id, TdataAuthKey(key_arr));
     }
 
     Ok(TdataAuthorization {
@@ -248,19 +248,28 @@ pub fn parse_mtp_authorization_body(body: &[u8]) -> Result<TdataAuthorization, C
     })
 }
 
+fn decrypt_tdf_payload(
+    tdf: &TdfFile,
+    local_key: &[u8; 256],
+    label: &str,
+) -> Result<Zeroizing<Vec<u8>>, CoreError> {
+    let mut outer = QtReader::new(&tdf.data);
+    let encrypted = outer.read_array_be()?;
+    let decrypted = decrypt_local(encrypted, local_key)?;
+    if decrypted.len() < 4 {
+        return Err(CoreError::TdataError(format!(
+            "{label} decrypted payload shorter than 4-byte LE header"
+        )));
+    }
+    Ok(decrypted)
+}
+
 /// Decodes an account's `<file_key>{0,1,s}` `TDF$` container.
 pub fn parse_mtp_authorization(
     tdf: &TdfFile,
     local_key: &[u8; 256],
 ) -> Result<TdataAuthorization, CoreError> {
-    let mut outer = QtReader::new(&tdf.data);
-    let encrypted = outer.read_array_be()?;
-    let decrypted = decrypt_local(encrypted, local_key)?;
-    if decrypted.len() < 4 {
-        return Err(CoreError::TdataError(
-            "MTPAuthorization decrypted payload shorter than 4-byte LE header".to_string(),
-        ));
-    }
+    let decrypted = decrypt_tdf_payload(tdf, local_key, "MTPAuthorization")?;
     parse_mtp_authorization_body(&decrypted[4..])
 }
 
@@ -275,9 +284,6 @@ pub struct TdataDcOption {
 }
 
 impl TdataDcOption {
-    pub const fn ipv6(&self) -> bool {
-        (self.flags & (1 << 0)) != 0
-    }
     pub const fn media_only(&self) -> bool {
         (self.flags & (1 << 1)) != 0
     }
@@ -367,14 +373,7 @@ fn parse_mtp_dc_option_reader(
 
 /// Parses `MTPConfig` from `<tdata>/<file_key>/config{0,1,s}`.
 pub fn parse_mtp_config(tdf: &TdfFile, local_key: &[u8; 256]) -> Result<TdataMtpConfig, CoreError> {
-    let mut outer = QtReader::new(&tdf.data);
-    let encrypted = outer.read_array_be()?;
-    let decrypted = decrypt_local(encrypted, local_key)?;
-    if decrypted.len() < 4 {
-        return Err(CoreError::TdataError(
-            "MTPConfig decrypted payload shorter than 4-byte LE header".to_string(),
-        ));
-    }
+    let decrypted = decrypt_tdf_payload(tdf, local_key, "MTPConfig")?;
     let mut root = QtReader::new(&decrypted[4..]);
     let mut cfg = root.read_sub_array_be()?;
 

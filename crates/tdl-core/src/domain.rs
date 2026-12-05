@@ -61,14 +61,20 @@ pub enum TransferKind {
     Forward,
 }
 
-impl fmt::Display for TransferKind {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let name = match self {
+impl TransferKind {
+    /// Returns the canonical lowercase storage/display label.
+    pub const fn as_str(self) -> &'static str {
+        match self {
             Self::Download => "download",
             Self::Upload => "upload",
             Self::Forward => "forward",
-        };
-        f.write_str(name)
+        }
+    }
+}
+
+impl fmt::Display for TransferKind {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
     }
 }
 
@@ -97,6 +103,20 @@ impl TransferState {
             self,
             Self::Resolving | Self::Running | Self::WaitingRateLimit
         )
+    }
+
+    /// Returns the canonical lowercase storage/display label.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Queued => "queued",
+            Self::Resolving => "resolving",
+            Self::Running => "running",
+            Self::Paused => "paused",
+            Self::WaitingRateLimit => "waiting_rate_limit",
+            Self::Completed => "completed",
+            Self::Failed => "failed",
+            Self::Canceled => "canceled",
+        }
     }
 
     /// Validated state transition matrix (rejects self-transitions).
@@ -144,17 +164,7 @@ impl TransferState {
 
 impl fmt::Display for TransferState {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let name = match self {
-            Self::Queued => "queued",
-            Self::Resolving => "resolving",
-            Self::Running => "running",
-            Self::Paused => "paused",
-            Self::WaitingRateLimit => "waiting_rate_limit",
-            Self::Completed => "completed",
-            Self::Failed => "failed",
-            Self::Canceled => "canceled",
-        };
-        f.write_str(name)
+        f.write_str(self.as_str())
     }
 }
 
@@ -169,13 +179,6 @@ pub struct MediaDescriptor {
     pub message_date: Option<i64>,
     pub grouped_id: Option<i64>,
     pub caption: Option<String>,
-}
-
-impl MediaDescriptor {
-    /// Returns the Telegram datacenter ID hosting this media item.
-    pub fn dc_id(&self) -> i32 {
-        self.location.dc_id()
-    }
 }
 
 impl From<MediaSummary> for MediaDescriptor {
@@ -358,7 +361,7 @@ mod tests {
         };
 
         let desc = MediaDescriptor::try_from(msg).expect("convert");
-        assert_eq!(desc.dc_id(), 5);
+        assert_eq!(desc.location.dc_id(), 5);
         assert_eq!(desc.caption.as_deref(), Some("caption"));
         assert_eq!(desc.grouped_id, Some(77));
     }

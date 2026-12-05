@@ -128,59 +128,6 @@ impl ChunkBitmap {
         }
     }
 
-    /// Merges another bitmap's completed ranges into `self` in `O(N + M)`.
-    pub fn merge(&mut self, other: &ChunkBitmap) -> Result<(), CoreError> {
-        if self.total_size != other.total_size {
-            return Err(CoreError::InvalidChunkSpec(format!(
-                "cannot merge bitmaps with different total_size ({} vs {})",
-                self.total_size, other.total_size
-            )));
-        }
-        if other.ranges.is_empty() {
-            return Ok(());
-        }
-        if self.ranges.is_empty() {
-            self.ranges = other.ranges.clone();
-            return Ok(());
-        }
-
-        let mut merged: Vec<ByteRange> = Vec::with_capacity(self.ranges.len() + other.ranges.len());
-        let mut i = 0;
-        let mut j = 0;
-        while i < self.ranges.len() || j < other.ranges.len() {
-            let candidate = match (self.ranges.get(i), other.ranges.get(j)) {
-                (Some(&a), Some(&b)) => {
-                    if a.start <= b.start {
-                        i += 1;
-                        a
-                    } else {
-                        j += 1;
-                        b
-                    }
-                }
-                (Some(&a), None) => {
-                    i += 1;
-                    a
-                }
-                (None, Some(&b)) => {
-                    j += 1;
-                    b
-                }
-                (None, None) => break,
-            };
-
-            if let Some(last) = merged.last_mut()
-                && candidate.start <= last.end
-            {
-                last.end = last.end.max(candidate.end);
-            } else {
-                merged.push(candidate);
-            }
-        }
-        self.ranges = merged;
-        Ok(())
-    }
-
     /// Returns total completed bytes.
     pub fn completed_bytes(&self) -> u64 {
         self.ranges.iter().map(|r| r.len()).sum()
@@ -317,12 +264,11 @@ impl ChunkBitmap {
         let mut prev_end: Option<u64> = None;
 
         for pair in data.as_chunks::<16>().0 {
-            let mut s_buf = [0u8; 8];
-            let mut e_buf = [0u8; 8];
-            s_buf.copy_from_slice(&pair[0..8]);
-            e_buf.copy_from_slice(&pair[8..16]);
-            let start = u64::from_le_bytes(s_buf);
-            let end = u64::from_le_bytes(e_buf);
+            let [s_buf, e_buf] = pair.as_chunks::<8>().0 else {
+                unreachable!("16-byte chunk always contains two 8-byte halves");
+            };
+            let start = u64::from_le_bytes(*s_buf);
+            let end = u64::from_le_bytes(*e_buf);
             if start >= end || end > total_size {
                 return Err(CoreError::InvalidChunkSpec(format!(
                     "compact bitmap range [{start}, {end}) out of bounds for total_size {total_size}"
@@ -583,21 +529,14 @@ mod tests {
         }
 
         #[test]
-        fn bitmap_range_merge_and_complement(
+        fn bitmap_range_coalesce_and_complement(
             total_size in 0u64..100_000,
-            ops_a in proptest::collection::vec((0u64..105_000, 0u64..20_000), 0..25),
-            ops_b in proptest::collection::vec((0u64..105_000, 0u64..20_000), 0..25),
+            ops in proptest::collection::vec((0u64..105_000, 0u64..20_000), 0..50),
         ) {
             let mut a = ChunkBitmap::new(total_size);
-            for (off, len) in ops_a {
+            for (off, len) in ops {
                 a.mark_range_done(off, len).expect("mark a");
             }
-            let mut b = ChunkBitmap::new(total_size);
-            for (off, len) in ops_b {
-                b.mark_range_done(off, len).expect("mark b");
-            }
-
-            a.merge(&b).expect("merge");
 
             for w in a.ranges().windows(2) {
                 prop_assert!(w[0].start < w[0].end);

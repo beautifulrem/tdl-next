@@ -2,12 +2,10 @@ use std::fs;
 use std::io::Read;
 use std::path::Path;
 
-use aes::Aes256;
-use aes::cipher::{Array, BlockCipherDecrypt, BlockCipherEncrypt, KeyInit};
 use pbkdf2::pbkdf2_hmac;
 use sha1::{Digest as _, Sha1};
 use sha2::Sha512;
-use tdl_protocol::constant_time_eq;
+use tdl_protocol::{aes_ige_decrypt, aes_ige_encrypt, constant_time_eq};
 use zeroize::Zeroizing;
 
 use super::{MAX_TDF_FILE_BYTES, STRONG_ITERATIONS_COUNT, TDF_MAGIC};
@@ -209,33 +207,9 @@ pub fn decrypt_local(
     msg_key.copy_from_slice(msg_key_slice);
 
     let (aes_key, aes_iv) = derive_mtproto_v1_old_keys_server(local_key, &msg_key);
-    let cipher = Aes256::new_from_slice(aes_key.as_ref())
-        .map_err(|e| CoreError::TdataError(format!("invalid AES-256 key: {e}")))?;
-
-    let mut plaintext = Zeroizing::new(vec![0u8; ciphertext.len()]);
-    let mut c_prev = [0u8; 16];
-    let mut m_prev = [0u8; 16];
-    c_prev.copy_from_slice(&aes_iv[0..16]);
-    m_prev.copy_from_slice(&aes_iv[16..32]);
-
-    for (c_block, p_block) in ciphertext
-        .as_chunks::<16>()
-        .0
-        .iter()
-        .zip(plaintext.as_chunks_mut::<16>().0.iter_mut())
-    {
-        let mut x = [0u8; 16];
-        for i in 0..16 {
-            x[i] = c_block[i] ^ m_prev[i];
-        }
-        let mut arr = Array::from(x);
-        cipher.decrypt_block(&mut arr);
-        for i in 0..16 {
-            p_block[i] = arr[i] ^ c_prev[i];
-        }
-        m_prev = *p_block;
-        c_prev = *c_block;
-    }
+    let mut plaintext = Zeroizing::new(ciphertext.to_vec());
+    aes_ige_decrypt(plaintext.as_mut_slice(), &aes_key, &aes_iv)
+        .map_err(|e| CoreError::TdataError(e.to_string()))?;
 
     let digest = Sha1::digest(plaintext.as_slice());
     if !constant_time_eq(&digest[0..16], &msg_key) {
@@ -261,32 +235,11 @@ pub fn encrypt_local(plaintext: &[u8], local_key: &[u8; 256]) -> Result<Vec<u8>,
     msg_key.copy_from_slice(&digest[0..16]);
 
     let (aes_key, aes_iv) = derive_mtproto_v1_old_keys_server(local_key, &msg_key);
-    let cipher = Aes256::new_from_slice(aes_key.as_ref())
-        .map_err(|e| CoreError::TdataError(format!("invalid AES-256 key: {e}")))?;
-
     let mut out = Vec::with_capacity(16 + plaintext.len());
     out.extend_from_slice(&msg_key);
-
-    let mut c_prev = [0u8; 16];
-    let mut m_prev = [0u8; 16];
-    c_prev.copy_from_slice(&aes_iv[0..16]);
-    m_prev.copy_from_slice(&aes_iv[16..32]);
-
-    for p_block in plaintext.as_chunks::<16>().0 {
-        let mut x = [0u8; 16];
-        for i in 0..16 {
-            x[i] = p_block[i] ^ c_prev[i];
-        }
-        let mut arr = Array::from(x);
-        cipher.encrypt_block(&mut arr);
-        let mut c_block = [0u8; 16];
-        for i in 0..16 {
-            c_block[i] = arr[i] ^ m_prev[i];
-        }
-        out.extend_from_slice(&c_block);
-        c_prev = c_block;
-        m_prev = *p_block;
-    }
+    out.extend_from_slice(plaintext);
+    aes_ige_encrypt(&mut out[16..], &aes_key, &aes_iv)
+        .map_err(|e| CoreError::TdataError(e.to_string()))?;
 
     Ok(out)
 }
