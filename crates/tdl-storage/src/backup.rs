@@ -32,6 +32,7 @@ pub const MAX_BACKUP_UNCOMPRESSED_BYTES: usize = 64 * 1024 * 1024;
 const ENCRYPTED_BACKUP_MAGIC: &[u8; 8] = b"TDLNBK01";
 const LEGACY_ENCRYPTED_BACKUP_MAGIC: &[u8; 8] = b"TDLBK1\0\0";
 const ENCRYPTED_BACKUP_HEADER_LEN: usize = 8 + 32 + 12; // magic(8) + salt(32) + nonce(12)
+const ENCRYPTED_BACKUP_TAG_LEN: usize = 16;
 
 /// Returns `true` if `prefix` matches the encrypted `.backup.tdln.enc` magic (or legacy `TDLBK1\0\0`).
 pub fn has_encrypted_backup_magic(prefix: &[u8; 8]) -> bool {
@@ -197,7 +198,10 @@ impl BackupManager {
             let pass = passphrase
                 .filter(|s| !s.is_empty())
                 .ok_or(StorageError::BackupAuthFailed)?;
-            let max_encrypted_rest = cap_bytes.saturating_add(1024);
+            let total_hdr_rest = ENCRYPTED_BACKUP_HEADER_LEN - prefix.len();
+            let max_encrypted_rest =
+                (total_hdr_rest + zstd::compress_bound(cap_bytes) + ENCRYPTED_BACKUP_TAG_LEN)
+                    .max(cap_bytes + 1024);
             let mut rest = Vec::new();
             file.by_ref()
                 .take((max_encrypted_rest as u64).saturating_add(1))
@@ -207,8 +211,7 @@ impl BackupManager {
                     limit_bytes: cap_bytes,
                 });
             }
-            let total_hdr_rest = ENCRYPTED_BACKUP_HEADER_LEN - 8;
-            if rest.len() < total_hdr_rest + 16 {
+            if rest.len() < total_hdr_rest + ENCRYPTED_BACKUP_TAG_LEN {
                 return Err(StorageError::BackupAuthFailed);
             }
             let salt = &rest[0..32];
@@ -241,12 +244,18 @@ impl BackupManager {
     }
 
     /// Writes a backup archive atomically with `0o600` permissions (`0o700` parent dir).
+    /// The uncompressed JSON must fit within the reader's [`MAX_BACKUP_UNCOMPRESSED_BYTES`] limit.
     pub fn write_backup(
         bundle: &NamespaceBackupBundle,
         dst: &Path,
         options: &BackupOptions,
     ) -> Result<(), StorageError> {
         let json = Zeroizing::new(Self::encode_bundle_json(bundle)?);
+        if json.len() > MAX_BACKUP_UNCOMPRESSED_BYTES {
+            return Err(StorageError::BackupTooLarge {
+                limit_bytes: MAX_BACKUP_UNCOMPRESSED_BYTES,
+            });
+        }
         let level = if options.compression_level == 0 {
             3
         } else {
