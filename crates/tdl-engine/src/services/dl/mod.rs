@@ -274,7 +274,7 @@ async fn execute_download_plan(
                         m.media.as_ref().and_then(|med| med.mime_type.as_deref()),
                         size_opt,
                         opts.rewrite_ext,
-                    )?
+                    )
                 {
                     summary.skipped_existing += 1;
                     continue;
