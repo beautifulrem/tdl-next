@@ -158,6 +158,7 @@ fn rehydrate_session_snapshot(
 
 impl StorageHandle {
     /// Persists a [`SessionSnapshot`] alongside optional `user_id` and `proxy_password`.
+    /// Once started, the storage changes continue even if the caller stops waiting.
     pub async fn save_session_split_with_proxy(
         &self,
         secrets: &SecretStore,
@@ -175,45 +176,43 @@ impl StorageHandle {
             proxy_password,
             snapshot,
         )?;
-        let secret_ref = secrets.secret_ref_for(namespace);
-        let secrets_store = secrets.clone();
-        let prev_creds =
-            run_secret_blocking(move || secrets_store.store_account_returning_previous(&creds))
-                .await?;
 
         let prepared = PreparedSessionMeta {
-            app_kind: Self::app_kind_label(app_profile).to_string(),
-            api_id: Some(app_profile.api_id()),
+            app_kind: creds.app_kind.clone(),
+            api_id: Some(creds.app_id),
             home_dc: meta.home_dc,
-            user_id,
+            user_id: creds.user_id,
             username: None,
             first_name: None,
             last_name: None,
             is_bot: false,
             overwrite_profile_fields: false,
-            secret_ref,
+            secret_ref: secrets.secret_ref_for(namespace),
             dc_endpoints: meta.dc_endpoints,
             updates_state: meta.updates_state,
         };
 
-        if let Err(err) = self
-            .save_session_split_atomic(namespace, prepared, meta.peers, now_ms)
-            .await
-        {
-            let secrets_rb = secrets.clone();
-            let ns_rb = namespace.clone();
-            if let Err(rb_err) =
-                run_secret_blocking(move || secrets_rb.restore_account(&ns_rb, prev_creds)).await
-            {
-                tracing::warn!(
-                    %namespace,
-                    error = %rb_err,
-                    "failed to roll back SecretStore after save_session_split SQLite error"
-                );
+        let storage = self.clone();
+        let secrets = secrets.clone();
+        let namespace = namespace.clone();
+        let rt = tokio::runtime::Handle::current();
+        run_secret_blocking(move || {
+            let prev_creds = secrets.store_account_returning_previous(&creds)?;
+            if let Err(err) = rt.block_on(
+                storage.save_session_split_atomic(&namespace, prepared, meta.peers, now_ms),
+            ) {
+                if let Err(rb_err) = secrets.restore_account(&namespace, prev_creds) {
+                    tracing::warn!(
+                        %namespace,
+                        error = %rb_err,
+                        "failed to roll back SecretStore after save_session_split SQLite error"
+                    );
+                }
+                return Err(err);
             }
-            return Err(err);
-        }
-        Ok(())
+            Ok(())
+        })
+        .await
     }
 
     /// Loads and rehydrates a [`SessionSnapshot`] and [`AccountCredentials`] from SQLite + [`SecretStore`].
@@ -251,15 +250,128 @@ impl StorageHandle {
     }
 
     /// Purges a namespace's credentials from [`SecretStore`] and cascades its SQLite metadata.
+    /// Once started, the storage changes continue even if the caller stops waiting.
     pub async fn purge_namespace_all(
         &self,
         secrets: &SecretStore,
         namespace: &Namespace,
     ) -> Result<(), StorageError> {
-        let secrets_purge = secrets.clone();
-        let ns_purge = namespace.clone();
-        run_secret_blocking(move || secrets_purge.purge_namespace(&ns_purge)).await?;
-        self.delete_namespace(namespace).await?;
-        Ok(())
+        let storage = self.clone();
+        let secrets = secrets.clone();
+        let namespace = namespace.clone();
+        let rt = tokio::runtime::Handle::current();
+        run_secret_blocking(move || {
+            secrets.purge_namespace(&namespace)?;
+            rt.block_on(storage.delete_namespace(&namespace))
+        })
+        .await
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::future::poll_fn;
+    use std::task::Poll;
+    use std::time::Duration;
+
+    use super::*;
+    use crate::{SecretBackendMode, fs_sec::open_secure_rw};
+
+    async fn drop_pending(future: impl Future) {
+        let mut future = std::pin::pin!(future);
+        poll_fn(|cx| {
+            assert!(future.as_mut().poll(cx).is_pending());
+            Poll::Ready(())
+        })
+        .await;
+    }
+
+    async fn wait_for_namespace(
+        storage: &StorageHandle,
+        ns: &Namespace,
+        exists: bool,
+    ) -> Result<(), tokio::time::error::Elapsed> {
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while storage
+                .get_namespace(ns)
+                .await
+                .expect("read namespace")
+                .is_some()
+                != exists
+            {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+    }
+
+    #[tokio::test]
+    async fn canceled_split_session_save_commits_sqlite_metadata() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let storage = StorageHandle::open_in_dir(dir.path())
+            .await
+            .expect("storage");
+        let secrets =
+            SecretStore::open(dir.path(), SecretBackendMode::EncryptedFileOnly).expect("vault");
+        let ns = Namespace::default();
+        let profile = AppProfile::desktop();
+        let snapshot = tdl_protocol::TdlSession::new(1).export_snapshot();
+        let lock = open_secure_rw(&dir.path().join("vault.lock")).expect("open lock");
+        lock.lock().expect("hold lock");
+        drop_pending(storage.save_session_split_with_proxy(
+            &secrets,
+            &ns,
+            &profile,
+            (Some(123), None),
+            &snapshot,
+            100,
+        ))
+        .await;
+        lock.unlock().expect("unlock");
+        let committed = wait_for_namespace(&storage, &ns, true).await;
+        assert_eq!(
+            secrets
+                .load_account(&ns)
+                .expect("background vault write")
+                .user_id,
+            Some(123)
+        );
+        committed.expect("SQLite write must outlive the caller");
+        storage.shutdown().await.expect("shutdown");
+    }
+
+    #[tokio::test]
+    async fn canceled_split_session_purge_removes_sqlite_metadata() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let storage = StorageHandle::open_in_dir(dir.path())
+            .await
+            .expect("storage");
+        let secrets =
+            SecretStore::open(dir.path(), SecretBackendMode::EncryptedFileOnly).expect("vault");
+        let ns = Namespace::default();
+        let profile = AppProfile::desktop();
+        let snapshot = tdl_protocol::TdlSession::new(1).export_snapshot();
+        storage
+            .save_session_split_with_proxy(
+                &secrets,
+                &ns,
+                &profile,
+                (Some(123), None),
+                &snapshot,
+                100,
+            )
+            .await
+            .expect("seed namespace");
+        let lock = open_secure_rw(&dir.path().join("vault.lock")).expect("open lock");
+        lock.lock().expect("hold lock");
+        drop_pending(storage.purge_namespace_all(&secrets, &ns)).await;
+        lock.unlock().expect("unlock");
+        let committed = wait_for_namespace(&storage, &ns, false).await;
+        assert!(matches!(
+            secrets.load_account(&ns),
+            Err(StorageError::SecretNotFound(_))
+        ));
+        committed.expect("SQLite purge must outlive the caller");
+        storage.shutdown().await.expect("shutdown");
     }
 }
