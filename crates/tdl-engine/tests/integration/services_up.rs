@@ -741,3 +741,39 @@ async fn up_remove_keeps_a_shared_thumb_until_a_batch_of_this_run_sends_it() {
     engine.shutdown().await.expect("shutdown");
     backend.shutdown().await;
 }
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn upload_finds_full_name_thumbnail_inside_non_utf8_directory() {
+    use std::ffi::OsStr;
+    use std::os::unix::ffi::OsStrExt as _;
+
+    let cluster = MockTelegramCluster::start().await;
+    cluster.seed_default_e2e().await;
+    let (tmp, engine, backend) = setup_engine(&cluster, AppConfig::default()).await;
+    let album = tmp.path().join(OsStr::from_bytes(b"album-\xff"));
+    std::fs::create_dir(&album).expect("create album directory");
+    let clip = album.join("clip.mp4");
+    let thumb = album.join("clip.mp4.thumb");
+    std::fs::write(&clip, synthetic_mp4_bytes(1280, 720, 1000, 4000)).expect("write video");
+    std::fs::write(&thumb, minimal_jpeg_bytes()).expect("write thumbnail");
+    let result = engine
+        .submit_upload(
+            UploadOptions {
+                paths: vec![clip],
+                chat: Some("testchannel".into()),
+                ..Default::default()
+            },
+            engine.cancel_token(),
+        )
+        .await
+        .expect("upload");
+    assert_eq!(result.uploaded.len(), 1);
+    assert_eq!(
+        result.uploaded[0].thumb_path.as_deref(),
+        Some(thumb.as_path())
+    );
+    assert!(cluster.sent_records().await[0].has_thumb);
+    engine.shutdown().await.expect("shutdown engine");
+    backend.shutdown().await;
+}

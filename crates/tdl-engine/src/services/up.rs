@@ -476,12 +476,8 @@ fn walk_upload_path(path: &Path, out: &mut Vec<PathBuf>) -> Result<(), EngineErr
 }
 
 fn find_and_validate_thumb(file_path: &Path) -> Result<Option<PathBuf>, EngineError> {
-    let stem_thumb = if file_path.extension().is_some() {
-        file_path.with_extension("thumb")
-    } else {
-        PathBuf::from(format!("{}.thumb", file_path.display()))
-    };
-    let full_thumb = PathBuf::from(format!("{}.thumb", file_path.display()));
+    let stem_thumb = file_path.with_extension("thumb");
+    let full_thumb = file_path.with_added_extension("thumb");
 
     let candidate = if let Ok(meta) = std::fs::symlink_metadata(&stem_thumb) {
         Some((stem_thumb, meta))
