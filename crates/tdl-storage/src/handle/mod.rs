@@ -10,7 +10,7 @@ use std::sync::{Arc, RwLock};
 
 use tdl_core::{AppProfile, ChunkBitmap, Namespace, TransferId};
 use tdl_protocol::SnapshotUpdatesState;
-use tokio::sync::{mpsc, oneshot};
+use tokio::sync::{Semaphore, mpsc, oneshot};
 
 use crate::error::StorageError;
 use crate::migrations::{open_writer_connection, verify_integrity};
@@ -71,6 +71,14 @@ impl StorageHandle {
     /// Opens (or creates) the SQLite WAL database using `options`, runs quick integrity check and
     /// schema migrations, enforces `0o700`/`0o600` permissions, and starts the single-writer actor.
     pub async fn open(options: StorageOptions) -> Result<Self, StorageError> {
+        let writer_queue_capacity = options.writer_queue_capacity.max(16);
+        if writer_queue_capacity > Semaphore::MAX_PERMITS {
+            return Err(tdl_core::CoreError::InvalidConfig(format!(
+                "writer_queue_capacity must be <= {}, got {writer_queue_capacity}",
+                Semaphore::MAX_PERMITS
+            ))
+            .into());
+        }
         let now_ms = current_unix_ms();
         let db_path = options.db_path.clone();
         let db_path_open = db_path.clone();
@@ -87,7 +95,7 @@ impl StorageHandle {
         let flush_seq = Arc::new(AtomicU64::new(0));
         let metrics = Arc::new(AtomicMetrics::default());
 
-        let (writer_tx, writer_rx) = mpsc::channel(options.writer_queue_capacity.max(16));
+        let (writer_tx, writer_rx) = mpsc::channel(writer_queue_capacity);
         let rt = tokio::runtime::Handle::current();
         let cfg = WriterConfig {
             db_path: db_path.clone(),
