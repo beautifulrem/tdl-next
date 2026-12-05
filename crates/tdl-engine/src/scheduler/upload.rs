@@ -14,7 +14,7 @@ use tdl_protocol::{
 use tokio::task::JoinSet;
 
 use super::download_common::{ProgressParams, extract_flood_wait, wait_out_flood};
-use super::resume::{now_unix_ms, random_positive_i64};
+use super::resume::now_unix_ms;
 use super::{ActiveWorkerGuard, KernelUploadRequest, TransferKernel, UploadedFileHandle};
 use crate::CancelToken;
 use crate::disk::BoundedDiskReader;
@@ -143,7 +143,8 @@ impl TransferKernel {
             state
         } else {
             let state = UploadResumeState {
-                file_id: random_positive_i64()?,
+                // The v4 version nibble keeps the low 63 bits of the LE value nonzero.
+                file_id: uuid::Uuid::new_v4().to_u128_le() as i64 & i64::MAX,
                 part_size,
                 mtime_secs: src_mtime_secs,
             };

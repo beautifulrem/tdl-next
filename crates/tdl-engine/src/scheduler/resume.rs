@@ -99,20 +99,6 @@ pub(crate) fn select_matching_media(
     }
 }
 
-pub(super) fn random_positive_i64() -> Result<i64, EngineError> {
-    let mut buf = [0u8; 8];
-    let mut attempts = 0;
-    loop {
-        attempts += 1;
-        let u = uuid::Uuid::new_v4();
-        buf.copy_from_slice(&u.as_bytes()[..8]);
-        let val = i64::from_le_bytes(buf) & i64::MAX;
-        if val > 0 || attempts > 8 {
-            return Ok(val.max(1));
-        }
-    }
-}
-
 pub(crate) fn now_unix_ms() -> i64 {
     jiff::Timestamp::now().as_millisecond()
 }
