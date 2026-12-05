@@ -58,5 +58,5 @@
 
 - **备份（`crates/tdl-storage/src/backup.rs`）**：`.backup.tdln` 归档和 `Argon2id` + `ChaCha20-Poly1305` 加密的 `.backup.tdln.enc` 归档都以 `0600` 权限写入；`tdln recover` 将解压后的大小限制在 64 MiB 以内，SQLite 导入失败时会回滚 `SecretStore` 的写入。
 - **禁用旧版扩展**：`tdln ext install`、`upgrade` 和外部二进制执行均被禁用，未签名的二进制因此无法经由 `/tmp` 拿到会话机密。
-- **经过校验的更新（`crates/tdl-engine/src/services/update/`）**：`tdln update` 和 `scripts/install.{sh,ps1}` 在解压前对照 `tdln_checksums.txt` 校验归档的 SHA-256 摘要，拒绝归档中的符号链接、硬链接和路径穿越，设置 30 s 读取超时，重定向最多 10 跳并阻止 `https -> http` 降级和指向私有 IP 的重定向，且只通过 HTTPS 向 `api.github.com` 发送 `GITHUB_TOKEN`。
+- **经过校验的更新（`crates/tdl-engine/src/services/update/`）**：`tdln update` 和 `scripts/install.{sh,ps1}` 在解压前对照 `tdln_checksums.txt` 校验归档的 SHA-256 摘要。Rust 自更新器还拒绝归档中的符号链接、硬链接和路径穿越，设置 30 s 读取超时，重定向最多 10 跳，阻止 HTTPS 降级，并在使用默认更新端点时阻止重定向到环回地址或私有主机。仅通过 HTTPS 向 `api.github.com` 发送 `GITHUB_TOKEN`。
 - **供应链**：工作区 lint 禁止 `unsafe`；`cargo-deny`（`deny.toml`，`all-features = true`）要求许可证与 `AGPL-3.0` 兼容、执行 RustSec 安全公告检查、禁用 `openssl-sys`，并只允许来自 crates.io 的源；GitHub Releases 附带 SLSA 来源证明（`actions/attest-build-provenance`）和基于 OIDC 的 npm 来源证明。
