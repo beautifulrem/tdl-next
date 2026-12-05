@@ -12,20 +12,17 @@ impl ByteRange {
     }
 }
 
-/// Parsed outcome of an HTTP `Range` request against a resource of `total_size` bytes.
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// Parsed outcome of an HTTP `Range` request.
+#[derive(Debug, PartialEq, Eq)]
 pub(crate) enum RangeOutcome {
     /// Serve full representation (`200 OK`).
-    Full { total_size: u64 },
+    Full,
     /// Serve single byte range (`206 Partial Content` with `Content-Range`).
-    Single { range: ByteRange, total_size: u64 },
+    Single(ByteRange),
     /// Serve multiple byte ranges (`206 Partial Content` with `multipart/byteranges`).
-    Multiple {
-        ranges: Vec<ByteRange>,
-        total_size: u64,
-    },
+    Multiple(Vec<ByteRange>),
     /// Reject with `416 Range Not Satisfiable` (`Content-Range: bytes */{total_size}`).
-    Unsatisfiable { total_size: u64 },
+    Unsatisfiable,
 }
 
 const MIN_AMPLIFICATION_FLOOR_BYTES: u64 = 16 * 1024 * 1024;
@@ -37,55 +34,53 @@ pub(crate) fn parse_range_header(
     max_ranges: usize,
 ) -> RangeOutcome {
     let Some(raw) = header_val else {
-        return RangeOutcome::Full { total_size };
+        return RangeOutcome::Full;
     };
     let trimmed = raw.trim();
     if trimmed.is_empty() {
-        return RangeOutcome::Unsatisfiable { total_size };
+        return RangeOutcome::Unsatisfiable;
     }
 
     let Some((unit, specs_raw)) = trimmed.split_once('=') else {
-        return RangeOutcome::Unsatisfiable { total_size };
+        return RangeOutcome::Unsatisfiable;
     };
     if !unit.trim().eq_ignore_ascii_case("bytes") {
         // Per RFC 9110 §14.1.2, ignore unknown range units and serve full representation.
-        return RangeOutcome::Full { total_size };
+        return RangeOutcome::Full;
     }
 
     if total_size == 0 {
-        return RangeOutcome::Unsatisfiable { total_size: 0 };
+        return RangeOutcome::Unsatisfiable;
     }
 
     let specs_trimmed = specs_raw.trim();
     if specs_trimmed.is_empty() {
-        return RangeOutcome::Unsatisfiable { total_size };
+        return RangeOutcome::Unsatisfiable;
     }
 
     let cap = max_ranges.max(1);
-    let parts: Vec<&str> = specs_trimmed.split(',').take(cap + 1).collect();
-    if parts.len() > cap {
-        return RangeOutcome::Unsatisfiable { total_size };
-    }
-
-    let mut satisfiable = Vec::with_capacity(parts.len());
-    for part in parts {
+    let mut satisfiable = Vec::new();
+    for (idx, part) in specs_trimmed.split(',').enumerate() {
+        if idx == cap {
+            return RangeOutcome::Unsatisfiable;
+        }
         let p = part.trim();
         let Some((start_s, end_s)) = p.split_once('-') else {
-            return RangeOutcome::Unsatisfiable { total_size };
+            return RangeOutcome::Unsatisfiable;
         };
 
         match (start_s.is_empty(), end_s.is_empty()) {
             (true, true) => {
                 // `bytes=-` is malformed.
-                return RangeOutcome::Unsatisfiable { total_size };
+                return RangeOutcome::Unsatisfiable;
             }
             (true, false) => {
                 // Suffix byte range: `bytes=-suffix`
                 let Some(suffix_len) = parse_ascii_u64(end_s) else {
-                    return RangeOutcome::Unsatisfiable { total_size };
+                    return RangeOutcome::Unsatisfiable;
                 };
                 if suffix_len == 0 {
-                    return RangeOutcome::Unsatisfiable { total_size };
+                    return RangeOutcome::Unsatisfiable;
                 }
                 let take = suffix_len.min(total_size);
                 let start = total_size - take;
@@ -98,7 +93,7 @@ pub(crate) fn parse_range_header(
             (false, true) => {
                 // Open-ended byte range: `bytes=start-`
                 let Some(start) = parse_ascii_u64(start_s) else {
-                    return RangeOutcome::Unsatisfiable { total_size };
+                    return RangeOutcome::Unsatisfiable;
                 };
                 if start < total_size {
                     satisfiable.push(ByteRange {
@@ -110,13 +105,13 @@ pub(crate) fn parse_range_header(
             (false, false) => {
                 // Closed-end byte range: `bytes=start-end`
                 let Some(start) = parse_ascii_u64(start_s) else {
-                    return RangeOutcome::Unsatisfiable { total_size };
+                    return RangeOutcome::Unsatisfiable;
                 };
                 let Some(end_raw) = parse_ascii_u64(end_s) else {
-                    return RangeOutcome::Unsatisfiable { total_size };
+                    return RangeOutcome::Unsatisfiable;
                 };
                 if start > end_raw {
-                    return RangeOutcome::Unsatisfiable { total_size };
+                    return RangeOutcome::Unsatisfiable;
                 }
                 if start < total_size {
                     let end_inclusive = end_raw.min(total_size - 1);
@@ -130,11 +125,8 @@ pub(crate) fn parse_range_header(
     }
 
     match satisfiable.len() {
-        0 => RangeOutcome::Unsatisfiable { total_size },
-        1 => RangeOutcome::Single {
-            range: satisfiable[0],
-            total_size,
-        },
+        0 => RangeOutcome::Unsatisfiable,
+        1 => RangeOutcome::Single(satisfiable[0]),
         _ => {
             let total_requested = satisfiable
                 .iter()
@@ -143,12 +135,9 @@ pub(crate) fn parse_range_header(
                 .saturating_mul(2)
                 .max(MIN_AMPLIFICATION_FLOOR_BYTES);
             if total_requested > max_amplified {
-                return RangeOutcome::Unsatisfiable { total_size };
+                return RangeOutcome::Unsatisfiable;
             }
-            RangeOutcome::Multiple {
-                ranges: satisfiable,
-                total_size,
-            }
+            RangeOutcome::Multiple(satisfiable)
         }
     }
 }
@@ -170,119 +159,105 @@ mod tests {
         let comma_bomb = format!("bytes={}", "0-0,".repeat(100_000));
         assert_eq!(
             parse_range_header(Some(&comma_bomb), 1024, 16),
-            RangeOutcome::Unsatisfiable { total_size: 1024 }
+            RangeOutcome::Unsatisfiable
         );
 
         // 100 MiB file with 4 overlapping full-file ranges = 400 MiB > 200 MiB cap -> 416.
         let hundred_mib = 100 * 1024 * 1024;
         assert_eq!(
             parse_range_header(Some("bytes=0-,0-,0-,0-"), hundred_mib, 16),
-            RangeOutcome::Unsatisfiable {
-                total_size: hundred_mib
-            }
+            RangeOutcome::Unsatisfiable
         );
 
         // Non-amplifying multi-range still succeeds.
         assert!(matches!(
             parse_range_header(Some("bytes=0-1023,4096-8191"), hundred_mib, 16),
-            RangeOutcome::Multiple { .. }
+            RangeOutcome::Multiple(_)
         ));
     }
 
     #[test]
     fn range_parser_covers_all_rfc9110_forms_and_edge_cases() {
         // Zero-byte file
-        assert_eq!(
-            parse_range_header(None, 0, 16),
-            RangeOutcome::Full { total_size: 0 }
-        );
+        assert_eq!(parse_range_header(None, 0, 16), RangeOutcome::Full);
         assert_eq!(
             parse_range_header(Some("bytes=0-0"), 0, 16),
-            RangeOutcome::Unsatisfiable { total_size: 0 }
+            RangeOutcome::Unsatisfiable
         );
         assert_eq!(
             parse_range_header(Some("bytes=-1"), 0, 16),
-            RangeOutcome::Unsatisfiable { total_size: 0 }
+            RangeOutcome::Unsatisfiable
         );
 
         // Unknown range unit ignored per RFC 9110
         assert_eq!(
             parse_range_header(Some("items=0-5"), 1000, 16),
-            RangeOutcome::Full { total_size: 1000 }
+            RangeOutcome::Full
         );
 
         // Single closed, clamped, open-ended, suffix
         assert_eq!(
             parse_range_header(Some("bytes=0-0"), 1000, 16),
-            RangeOutcome::Single {
-                range: ByteRange {
-                    start: 0,
-                    end_inclusive: 0
-                },
-                total_size: 1000
-            }
+            RangeOutcome::Single(ByteRange {
+                start: 0,
+                end_inclusive: 0
+            })
         );
         assert_eq!(
             parse_range_header(Some("bytes=900-5000"), 1000, 16),
-            RangeOutcome::Single {
-                range: ByteRange {
-                    start: 900,
-                    end_inclusive: 999
-                },
-                total_size: 1000
-            }
+            RangeOutcome::Single(ByteRange {
+                start: 900,
+                end_inclusive: 999
+            })
         );
         assert_eq!(
             parse_range_header(Some("bytes=900-"), 1000, 16),
-            RangeOutcome::Single {
-                range: ByteRange {
-                    start: 900,
-                    end_inclusive: 999
-                },
-                total_size: 1000
-            }
+            RangeOutcome::Single(ByteRange {
+                start: 900,
+                end_inclusive: 999
+            })
         );
         assert_eq!(
             parse_range_header(Some("bytes=-64"), 1000, 16),
-            RangeOutcome::Single {
-                range: ByteRange {
-                    start: 936,
-                    end_inclusive: 999
-                },
-                total_size: 1000
-            }
+            RangeOutcome::Single(ByteRange {
+                start: 936,
+                end_inclusive: 999
+            })
         );
         assert_eq!(
             parse_range_header(Some("bytes=-999999"), 1000, 16),
-            RangeOutcome::Single {
-                range: ByteRange {
-                    start: 0,
-                    end_inclusive: 999
-                },
-                total_size: 1000
-            }
+            RangeOutcome::Single(ByteRange {
+                start: 0,
+                end_inclusive: 999
+            })
+        );
+
+        // Maximum permitted configured limit.
+        assert_eq!(
+            parse_range_header(Some("bytes=0-0"), 1000, usize::MAX),
+            RangeOutcome::Single(ByteRange {
+                start: 0,
+                end_inclusive: 0
+            })
         );
 
         // Multi-range and cap enforcement
         assert_eq!(
             parse_range_header(Some("bytes=0-3, 10-13"), 1000, 16),
-            RangeOutcome::Multiple {
-                ranges: vec![
-                    ByteRange {
-                        start: 0,
-                        end_inclusive: 3
-                    },
-                    ByteRange {
-                        start: 10,
-                        end_inclusive: 13
-                    },
-                ],
-                total_size: 1000
-            }
+            RangeOutcome::Multiple(vec![
+                ByteRange {
+                    start: 0,
+                    end_inclusive: 3
+                },
+                ByteRange {
+                    start: 10,
+                    end_inclusive: 13
+                },
+            ])
         );
         assert_eq!(
             parse_range_header(Some("bytes=0-0, 1-1, 2-2"), 1000, 2),
-            RangeOutcome::Unsatisfiable { total_size: 1000 }
+            RangeOutcome::Unsatisfiable
         );
 
         // Unsatisfiable and malformed
@@ -298,7 +273,7 @@ mod tests {
         ] {
             assert_eq!(
                 parse_range_header(Some(bad), 1000, 16),
-                RangeOutcome::Unsatisfiable { total_size: 1000 },
+                RangeOutcome::Unsatisfiable,
                 "expected Unsatisfiable for {bad:?}"
             );
         }
@@ -319,18 +294,14 @@ mod tests {
         ) {
             let out = parse_range_header(range_hdr.as_deref(), total_size, 16);
             match out {
-                RangeOutcome::Full { total_size: t } | RangeOutcome::Unsatisfiable { total_size: t } => {
-                    prop_assert_eq!(t, total_size);
-                }
-                RangeOutcome::Single { range, total_size: t } => {
-                    prop_assert_eq!(t, total_size);
+                RangeOutcome::Full | RangeOutcome::Unsatisfiable => {}
+                RangeOutcome::Single(range) => {
                     prop_assert!(total_size > 0);
                     prop_assert!(range.start <= range.end_inclusive);
                     prop_assert!(range.end_inclusive < total_size);
                     prop_assert!(range.len() >= 1);
                 }
-                RangeOutcome::Multiple { ranges, total_size: t } => {
-                    prop_assert_eq!(t, total_size);
+                RangeOutcome::Multiple(ranges) => {
                     prop_assert!(total_size > 0);
                     prop_assert!(ranges.len() >= 2 && ranges.len() <= 16);
                     for r in ranges {

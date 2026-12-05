@@ -434,17 +434,17 @@ async fn handle_media_request(
         total_size,
         state.config.limits.max_ranges_per_request,
     ) {
-        RangeOutcome::Unsatisfiable { total_size } => return unsatisfiable_response(total_size),
+        RangeOutcome::Unsatisfiable => return unsatisfiable_response(total_size),
         // The whole file is the range 0..=total-1; an empty file has none to stream.
-        RangeOutcome::Full { total_size } => (
+        RangeOutcome::Full => (
             StatusCode::OK,
             total_size.checked_sub(1).map(|end_inclusive| ByteRange {
                 start: 0,
                 end_inclusive,
             }),
         ),
-        RangeOutcome::Single { range, .. } => (StatusCode::PARTIAL_CONTENT, Some(range)),
-        RangeOutcome::Multiple { ranges, total_size } => {
+        RangeOutcome::Single(range) => (StatusCode::PARTIAL_CONTENT, Some(range)),
+        RangeOutcome::Multiple(ranges) => {
             let seq = BOUNDARY_SEQ.fetch_add(1, Ordering::Relaxed);
             let boundary = format!("tdlnserve_boundary_{seq:016x}");
             let part_ct = content_type.to_str().unwrap_or("application/octet-stream");
