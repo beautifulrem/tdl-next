@@ -1,7 +1,7 @@
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 
-use tdl_core::{MediaDescriptor, Namespace, SafePath, TransferId, sanitize_filename_component};
+use tdl_core::{MediaDescriptor, Namespace, TransferId, sanitize_filename_component};
 use tdl_protocol::{
     DialogSummary, ForwardRequest, MessageEntityData, MessageSummary, PeerIdKind, PeerRefData,
     ProtocolError, SendExistingMediaItem, SendExistingMediaRequest, SendMediaRequest,
@@ -86,16 +86,6 @@ pub struct ForwardSummary {
     pub deleted_ids: Vec<String>,
     pub sent_message_ids: Vec<i32>,
     pub dry_run_items: Vec<ForwardDryRunItem>,
-}
-
-struct StagingCleanupGuard {
-    dir: PathBuf,
-}
-
-impl Drop for StagingCleanupGuard {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.dir);
-    }
 }
 
 #[derive(Debug, Clone)]
@@ -401,13 +391,17 @@ async fn clone_unit(
 
     // Protected or re-upload fallback: stage inside `config.app.data_dir/staging` with RAII Drop cleanup.
     let staging_root = engine.config().app.data_dir.join("staging");
-    let clone_run_id = TransferId::new();
-    let run_dir = staging_root.join(format!("clone_{}", clone_run_id.as_uuid().simple()));
-    std::fs::create_dir_all(&run_dir)
-        .map_err(|e| EngineError::from_io_with_path(run_dir.display().to_string(), e))?;
-    let _cleanup = StagingCleanupGuard {
-        dir: run_dir.clone(),
-    };
+    let staging_error = |e| EngineError::from_io_with_path(staging_root.display().to_string(), e);
+    std::fs::create_dir_all(&staging_root).map_err(staging_error)?;
+    let mut builder = tempfile::Builder::new();
+    builder.prefix("clone_");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        builder.permissions(std::fs::Permissions::from_mode(0o700));
+    }
+    let staging = builder.tempdir_in(&staging_root).map_err(staging_error)?;
+    let run_dir = staging.path();
 
     let mut sent_ids = existing_sent_ids;
     for (chunk_offset, chunk) in media_msgs[remaining_start_idx..]
@@ -426,15 +420,22 @@ async fn clone_unit(
             let safe_name = sanitize_filename_component(&raw_name, 200)
                 .unwrap_or_else(|_| format!("clone_{}_{}.bin", m.id, idx));
             let rel_name = PathBuf::from(format!("{idx}_{safe_name}"));
-            let _contained = SafePath::resolve_contained(&run_dir, &rel_name)?;
+            let mime_type = media_desc
+                .mime_type
+                .clone()
+                .unwrap_or_else(|| "application/octet-stream".to_string());
+            let is_photo = matches!(
+                &media_desc.location,
+                tdl_protocol::FileLocation::Photo { .. }
+            );
 
             let dl_res = engine
                 .run_download(
                     KernelDownloadRequest {
                         task_id: Some(TransferId::new()),
                         namespace: opts.namespace.clone(),
-                        media: media_desc.clone(),
-                        base_dir: run_dir.clone(),
+                        media: media_desc,
+                        base_dir: run_dir.to_path_buf(),
                         relative_path: rel_name,
                         create_base_dir: false,
                         overwrite: true,
@@ -446,14 +447,6 @@ async fn clone_unit(
                 )
                 .await?;
 
-            let mime_type = media_desc
-                .mime_type
-                .clone()
-                .unwrap_or_else(|| "application/octet-stream".to_string());
-            let is_photo = matches!(
-                media_desc.location,
-                tdl_protocol::FileLocation::Photo { .. }
-            );
             let (mut caption, mut caption_entities) =
                 resolve_cloned_text(m, edited_caption, opts.drop_captions);
             if in_album && local_idx > 0 {
@@ -470,7 +463,7 @@ async fn clone_unit(
                         upload_name: raw_name,
                         mime_type,
                         is_photo,
-                        caption: caption.clone(),
+                        caption,
                         restart: false,
                         pause_on_cancel: false,
                     },
@@ -478,7 +471,6 @@ async fn clone_unit(
                 )
                 .await?;
 
-            up_handle.descriptor.caption = caption;
             up_handle.descriptor.caption_entities = caption_entities;
             if let Some(ref med) = m.media {
                 up_handle.descriptor.video_meta = med.video_meta;
