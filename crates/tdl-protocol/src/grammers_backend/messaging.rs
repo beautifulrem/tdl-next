@@ -5,7 +5,7 @@ use crate::error::ProtocolError;
 use crate::fileref::{extract_messages_from_tl, to_input_peer, to_tl_entities};
 use crate::takeout::wrap_with_takeout;
 use crate::types::{
-    FileLocation, ForwardRequest, HistoryQuery, MessageSummary, PeerRefData, SendExistingMediaItem,
+    FileLocation, ForwardRequest, HistoryQuery, MessageSummary, PeerRefData,
     SendExistingMediaRequest, SendMediaRequest, SendTextRequest, TakeoutSessionId,
     UploadedFileDescriptor,
 };
@@ -142,7 +142,7 @@ impl GrammersBackend {
                         &tl::functions::messages::UploadMedia {
                             business_connection_id: None,
                             peer: peer.clone(),
-                            media: item.media.clone(),
+                            media: item.media,
                         },
                         self.config.reconnect_timeout,
                     )
@@ -225,12 +225,12 @@ impl GrammersBackend {
     ) -> Result<Vec<i32>, ProtocolError> {
         let items = req
             .items
-            .iter()
-            .map(|item| PreparedMediaItem {
-                media: build_input_media(item),
-                caption: item.caption.clone(),
+            .into_iter()
+            .map(|mut item| PreparedMediaItem {
                 entities: (!item.caption_entities.is_empty())
                     .then(|| to_tl_entities(&item.caption_entities)),
+                caption: std::mem::take(&mut item.caption),
+                media: build_input_media(item),
             })
             .collect();
         self.send_media_items_impl(
@@ -249,11 +249,11 @@ impl GrammersBackend {
     ) -> Result<Vec<i32>, ProtocolError> {
         let items = req
             .items
-            .iter()
+            .into_iter()
             .map(|item| {
                 Ok(PreparedMediaItem {
-                    media: build_existing_input_media(item)?,
-                    caption: item.caption.clone(),
+                    media: build_existing_input_media(item.location, item.spoiler)?,
+                    caption: item.caption,
                     entities: (!item.caption_entities.is_empty())
                         .then(|| to_tl_entities(&item.caption_entities)),
                 })
@@ -309,19 +309,19 @@ impl GrammersBackend {
     }
 }
 
-fn to_input_file(desc: &UploadedFileDescriptor) -> tl::enums::InputFile {
+fn to_input_file(desc: UploadedFileDescriptor) -> tl::enums::InputFile {
     if desc.is_big {
         tl::enums::InputFile::Big(tl::types::InputFileBig {
             id: desc.file_id,
             parts: desc.parts,
-            name: desc.name.clone(),
+            name: desc.name,
         })
     } else {
         tl::enums::InputFile::File(tl::types::InputFile {
             id: desc.file_id,
             parts: desc.parts,
-            name: desc.name.clone(),
-            md5_checksum: desc.md5_checksum.clone(),
+            name: desc.name,
+            md5_checksum: desc.md5_checksum,
         })
     }
 }
@@ -348,12 +348,11 @@ fn build_input_reply_to(
     })
 }
 
-fn build_input_media(desc: &UploadedFileDescriptor) -> tl::enums::InputMedia {
-    let file = to_input_file(desc);
+fn build_input_media(mut desc: UploadedFileDescriptor) -> tl::enums::InputMedia {
     if desc.is_photo {
         tl::enums::InputMedia::UploadedPhoto(tl::types::InputMediaUploadedPhoto {
             spoiler: false,
-            file,
+            file: to_input_file(desc),
             stickers: None,
             ttl_seconds: None,
             video: None,
@@ -380,24 +379,28 @@ fn build_input_media(desc: &UploadedFileDescriptor) -> tl::enums::InputMedia {
                 },
             ));
         }
-        if let Some(ref am) = desc.audio_meta {
+        if let Some(am) = desc.audio_meta.take() {
             attributes.push(tl::enums::DocumentAttribute::Audio(
                 tl::types::DocumentAttributeAudio {
                     voice: am.voice,
                     duration: am.duration_secs,
-                    title: am.title.clone(),
-                    performer: am.performer.clone(),
+                    title: am.title,
+                    performer: am.performer,
                     waveform: None,
                 },
             ));
         }
+        let nosound_video = desc.nosound_video;
+        let force_file = desc.force_file;
+        let thumb = desc.thumb.take().map(|thumb| to_input_file(*thumb));
+        let mime_type = std::mem::take(&mut desc.mime_type);
         tl::enums::InputMedia::UploadedDocument(tl::types::InputMediaUploadedDocument {
-            nosound_video: desc.nosound_video,
-            force_file: desc.force_file,
+            nosound_video,
+            force_file,
             spoiler: false,
-            file,
-            thumb: desc.thumb.as_deref().map(to_input_file),
-            mime_type: desc.mime_type.clone(),
+            file: to_input_file(desc),
+            thumb,
+            mime_type,
             attributes,
             stickers: None,
             video_cover: None,
@@ -417,17 +420,12 @@ fn input_media_from_uploaded_media(
                     "messages.uploadMedia returned no photo".to_string(),
                 ));
             };
-            Ok(tl::enums::InputMedia::Photo(tl::types::InputMediaPhoto {
-                spoiler: false,
-                live_photo: false,
-                id: tl::enums::InputPhoto::Photo(tl::types::InputPhoto {
-                    id: photo.id,
-                    access_hash: photo.access_hash,
-                    file_reference: photo.file_reference,
-                }),
-                ttl_seconds: None,
-                video: None,
-            }))
+            Ok(input_photo(
+                photo.id,
+                photo.access_hash,
+                photo.file_reference,
+                false,
+            ))
         }
         tl::enums::MessageMedia::Document(msg_media) => {
             let Some(tl::enums::Document::Document(document)) = msg_media.document else {
@@ -435,19 +433,11 @@ fn input_media_from_uploaded_media(
                     "messages.uploadMedia returned no document".to_string(),
                 ));
             };
-            Ok(tl::enums::InputMedia::Document(
-                tl::types::InputMediaDocument {
-                    spoiler: false,
-                    id: tl::enums::InputDocument::Document(tl::types::InputDocument {
-                        id: document.id,
-                        access_hash: document.access_hash,
-                        file_reference: document.file_reference,
-                    }),
-                    video_cover: None,
-                    video_timestamp: None,
-                    ttl_seconds: None,
-                    query: None,
-                },
+            Ok(input_document(
+                document.id,
+                document.access_hash,
+                document.file_reference,
+                false,
             ))
         }
         _ => Err(ProtocolError::ProtocolViolation(
@@ -457,48 +447,65 @@ fn input_media_from_uploaded_media(
 }
 
 fn build_existing_input_media(
-    item: &SendExistingMediaItem,
+    location: FileLocation,
+    spoiler: bool,
 ) -> Result<tl::enums::InputMedia, ProtocolError> {
-    match &item.location {
+    match location {
         FileLocation::Photo {
             id,
             access_hash,
             file_reference,
             ..
-        } => Ok(tl::enums::InputMedia::Photo(tl::types::InputMediaPhoto {
-            spoiler: item.spoiler,
-            live_photo: false,
-            id: tl::enums::InputPhoto::Photo(tl::types::InputPhoto {
-                id: *id,
-                access_hash: *access_hash,
-                file_reference: file_reference.clone(),
-            }),
-            ttl_seconds: None,
-            video: None,
-        })),
+        } => Ok(input_photo(id, access_hash, file_reference, spoiler)),
         FileLocation::Document {
             id,
             access_hash,
             file_reference,
             ..
-        } => Ok(tl::enums::InputMedia::Document(
-            tl::types::InputMediaDocument {
-                spoiler: item.spoiler,
-                id: tl::enums::InputDocument::Document(tl::types::InputDocument {
-                    id: *id,
-                    access_hash: *access_hash,
-                    file_reference: file_reference.clone(),
-                }),
-                video_cover: None,
-                video_timestamp: None,
-                ttl_seconds: None,
-                query: None,
-            },
-        )),
+        } => Ok(input_document(id, access_hash, file_reference, spoiler)),
         FileLocation::PeerPhoto { .. } => Err(ProtocolError::InvalidLink(
             "cannot send PeerPhoto as existing message media".to_string(),
         )),
     }
+}
+
+fn input_photo(
+    id: i64,
+    access_hash: i64,
+    file_reference: Vec<u8>,
+    spoiler: bool,
+) -> tl::enums::InputMedia {
+    tl::enums::InputMedia::Photo(tl::types::InputMediaPhoto {
+        spoiler,
+        live_photo: false,
+        id: tl::enums::InputPhoto::Photo(tl::types::InputPhoto {
+            id,
+            access_hash,
+            file_reference,
+        }),
+        ttl_seconds: None,
+        video: None,
+    })
+}
+
+fn input_document(
+    id: i64,
+    access_hash: i64,
+    file_reference: Vec<u8>,
+    spoiler: bool,
+) -> tl::enums::InputMedia {
+    tl::enums::InputMedia::Document(tl::types::InputMediaDocument {
+        spoiler,
+        id: tl::enums::InputDocument::Document(tl::types::InputDocument {
+            id,
+            access_hash,
+            file_reference,
+        }),
+        video_cover: None,
+        video_timestamp: None,
+        ttl_seconds: None,
+        query: None,
+    })
 }
 
 fn push_unique_id(out: &mut Vec<i32>, id: i32) {
