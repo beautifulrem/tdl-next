@@ -4,7 +4,6 @@ use std::path::Path;
 
 use crate::error::EngineError;
 
-const MAX_DEPTH: usize = 16;
 const MAX_BOXES: usize = 4096;
 const MAX_SMALL_BOX_BYTES: usize = 4 * 1024 * 1024;
 
@@ -110,7 +109,7 @@ pub fn parse_mp4_info<R: Read + Seek>(reader: &mut R) -> Result<Mp4Info, EngineE
 
         if &hdr.box_type == b"moov" {
             found_moov = true;
-            parse_moov(reader, hdr.payload_start, hdr.box_end, 1, &mut state)?;
+            parse_moov(reader, hdr, &mut state)?;
             break;
         }
 
@@ -123,17 +122,14 @@ pub fn parse_mp4_info<R: Read + Seek>(reader: &mut R) -> Result<Mp4Info, EngineE
         ));
     }
 
-    let video_track = state
+    let (video_track, (width, height)) = state
         .tracks
         .iter()
-        .find(|t| t.is_video() && t.resolved_dims().is_some())
+        .filter(|t| t.is_video())
+        .find_map(|t| t.resolved_dims().map(|dims| (t, dims)))
         .ok_or_else(|| {
             EngineError::InvalidInput("MP4 container has no valid video track".to_string())
         })?;
-
-    let (width, height) = video_track
-        .resolved_dims()
-        .ok_or_else(|| EngineError::InvalidInput("MP4 video track missing dimensions".into()))?;
     let duration_ms = state
         .mvhd_duration_ms
         .filter(|&d| d > 0)
@@ -230,20 +226,13 @@ fn read_box_payload<R: Read + Seek>(
 
 fn walk_child_boxes<R: Read + Seek>(
     reader: &mut R,
-    start: u64,
-    end: u64,
-    depth: usize,
+    parent: BoxHeader,
     state: &mut Mp4ParseState,
     mut on_box: impl FnMut(&mut R, BoxHeader, &mut Mp4ParseState) -> Result<(), EngineError>,
 ) -> Result<(), EngineError> {
-    if depth > MAX_DEPTH {
-        return Err(EngineError::InvalidInput(
-            "MP4 container exceeds maximum nesting depth".to_string(),
-        ));
-    }
-    let mut pos = start;
-    while pos < end {
-        let Some(hdr) = read_box_header(reader, pos, end)? else {
+    let mut pos = parent.payload_start;
+    while pos < parent.box_end {
+        let Some(hdr) = read_box_header(reader, pos, parent.box_end)? else {
             break;
         };
         state.step_box()?;
@@ -256,12 +245,10 @@ fn walk_child_boxes<R: Read + Seek>(
 
 fn parse_moov<R: Read + Seek>(
     reader: &mut R,
-    start: u64,
-    end: u64,
-    depth: usize,
+    parent: BoxHeader,
     state: &mut Mp4ParseState,
 ) -> Result<(), EngineError> {
-    walk_child_boxes(reader, start, end, depth, state, |reader, hdr, state| {
+    walk_child_boxes(reader, parent, state, |reader, hdr, state| {
         match &hdr.box_type {
             b"mvhd" => {
                 let payload = read_box_payload(reader, &hdr)?;
@@ -271,14 +258,7 @@ fn parse_moov<R: Read + Seek>(
             }
             b"trak" => {
                 let mut track = TrackAccum::default();
-                parse_trak(
-                    reader,
-                    hdr.payload_start,
-                    hdr.box_end,
-                    depth + 1,
-                    state,
-                    &mut track,
-                )?;
+                parse_trak(reader, hdr, state, &mut track)?;
                 state.tracks.push(track);
             }
             _ => {}
@@ -289,13 +269,11 @@ fn parse_moov<R: Read + Seek>(
 
 fn parse_trak<R: Read + Seek>(
     reader: &mut R,
-    start: u64,
-    end: u64,
-    depth: usize,
+    parent: BoxHeader,
     state: &mut Mp4ParseState,
     track: &mut TrackAccum,
 ) -> Result<(), EngineError> {
-    walk_child_boxes(reader, start, end, depth, state, |reader, hdr, state| {
+    walk_child_boxes(reader, parent, state, |reader, hdr, state| {
         match &hdr.box_type {
             b"tkhd" => {
                 let payload = read_box_payload(reader, &hdr)?;
@@ -305,14 +283,7 @@ fn parse_trak<R: Read + Seek>(
                 }
             }
             b"mdia" => {
-                parse_mdia(
-                    reader,
-                    hdr.payload_start,
-                    hdr.box_end,
-                    depth + 1,
-                    state,
-                    track,
-                )?;
+                parse_mdia(reader, hdr, state, track)?;
             }
             _ => {}
         }
@@ -322,13 +293,11 @@ fn parse_trak<R: Read + Seek>(
 
 fn parse_mdia<R: Read + Seek>(
     reader: &mut R,
-    start: u64,
-    end: u64,
-    depth: usize,
+    parent: BoxHeader,
     state: &mut Mp4ParseState,
     track: &mut TrackAccum,
 ) -> Result<(), EngineError> {
-    walk_child_boxes(reader, start, end, depth, state, |reader, hdr, state| {
+    walk_child_boxes(reader, parent, state, |reader, hdr, state| {
         match &hdr.box_type {
             b"mdhd" => {
                 let payload = read_box_payload(reader, &hdr)?;
@@ -343,14 +312,7 @@ fn parse_mdia<R: Read + Seek>(
                 }
             }
             b"minf" => {
-                parse_minf(
-                    reader,
-                    hdr.payload_start,
-                    hdr.box_end,
-                    depth + 1,
-                    state,
-                    track,
-                )?;
+                parse_minf(reader, hdr, state, track)?;
             }
             _ => {}
         }
@@ -360,22 +322,13 @@ fn parse_mdia<R: Read + Seek>(
 
 fn parse_minf<R: Read + Seek>(
     reader: &mut R,
-    start: u64,
-    end: u64,
-    depth: usize,
+    parent: BoxHeader,
     state: &mut Mp4ParseState,
     track: &mut TrackAccum,
 ) -> Result<(), EngineError> {
-    walk_child_boxes(reader, start, end, depth, state, |reader, hdr, state| {
+    walk_child_boxes(reader, parent, state, |reader, hdr, state| {
         if &hdr.box_type == b"stbl" {
-            parse_stbl(
-                reader,
-                hdr.payload_start,
-                hdr.box_end,
-                depth + 1,
-                state,
-                track,
-            )?;
+            parse_stbl(reader, hdr, state, track)?;
         }
         Ok(())
     })
@@ -383,13 +336,11 @@ fn parse_minf<R: Read + Seek>(
 
 fn parse_stbl<R: Read + Seek>(
     reader: &mut R,
-    start: u64,
-    end: u64,
-    depth: usize,
+    parent: BoxHeader,
     state: &mut Mp4ParseState,
     track: &mut TrackAccum,
 ) -> Result<(), EngineError> {
-    walk_child_boxes(reader, start, end, depth, state, |reader, hdr, _state| {
+    walk_child_boxes(reader, parent, state, |reader, hdr, _state| {
         if &hdr.box_type == b"stsd" {
             let payload = read_box_payload(reader, &hdr)?;
             parse_stsd(&payload, track)?;
