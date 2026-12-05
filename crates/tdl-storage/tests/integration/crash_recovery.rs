@@ -581,6 +581,47 @@ async fn reconcile_checks_the_recorded_checksum_of_a_finalized_file() {
     storage.shutdown().await.expect("shutdown");
 }
 
+#[cfg(unix)]
+#[tokio::test]
+async fn reconcile_rejects_non_regular_files_before_recording_progress() {
+    use std::os::unix::net::UnixListener;
+
+    let tmp = tempdir().expect("tempdir");
+    let storage = StorageHandle::open_in_dir(&tmp.path().join("state"))
+        .await
+        .expect("open");
+    let socket_path = tmp.path().join("special");
+    let _listener = UnixListener::bind(&socket_path).expect("bind socket");
+
+    let mut t_dest = TransferTask::new(Namespace::default(), TransferKind::Download, 8192, 100);
+    t_dest.staging_path = Some(tmp.path().join("dest_missing.part"));
+    t_dest.destination = Some(socket_path.clone());
+    storage.upsert_task(&t_dest).await.expect("upsert");
+
+    let mut t_staging = TransferTask::new(Namespace::default(), TransferKind::Download, 8192, 100);
+    t_staging.staging_path = Some(socket_path);
+    t_staging.destination = Some(tmp.path().join("staged.bin"));
+    storage.upsert_task(&t_staging).await.expect("upsert");
+
+    let report = storage.reconcile_on_startup(500).await.expect("reconcile");
+    assert_eq!(report.failed_unsafe_paths.len(), 2);
+    assert!(report.failed_unsafe_paths.contains(&t_dest.id));
+    assert!(report.failed_unsafe_paths.contains(&t_staging.id));
+    let dest_task = storage
+        .get_task(t_dest.id)
+        .await
+        .expect("get")
+        .expect("task");
+    assert_eq!(dest_task.state, TransferState::Failed);
+    let staging_task = storage
+        .get_task(t_staging.id)
+        .await
+        .expect("get")
+        .expect("task");
+    assert_eq!(staging_task.state, TransferState::Failed);
+    storage.shutdown().await.expect("shutdown");
+}
+
 #[tokio::test]
 async fn reconcile_resets_a_recorded_header_without_a_checksum() {
     let tmp = tempdir().expect("tempdir");
@@ -667,7 +708,7 @@ async fn reconcile_walks_paused_and_failed_tasks_to_their_final_state() {
     assert_eq!(unsafe_task.state, TransferState::Failed);
     assert_eq!(
         unsafe_task.last_error.as_deref(),
-        Some("unsafe symlink or directory at transfer path")
+        Some("unsafe non-regular file at transfer path")
     );
     assert_eq!(unsafe_task.updated_at_ms, 500);
     assert_eq!(history_states(storage.db_path(), t_unsafe.id), ["failed"]);

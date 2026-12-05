@@ -68,7 +68,7 @@ pub(crate) async fn reconcile_storage(
                                 task.id,
                                 via,
                                 TransferState::Failed,
-                                Some("unsafe symlink or directory at transfer path".to_string()),
+                                Some("unsafe non-regular file at transfer path".to_string()),
                                 None,
                                 now_ms,
                             )
@@ -156,20 +156,22 @@ fn inspect_download_paths(
     part_header_crc32: Option<u32>,
     confirmed_empty: bool,
 ) -> FsInspection {
-    if is_symlink_or_dir(staging_path) || is_symlink_or_dir(destination) {
+    let staging_meta = staging_path.map(std::fs::symlink_metadata).transpose();
+    let destination_meta = destination.map(std::fs::symlink_metadata).transpose();
+    if [&staging_meta, &destination_meta]
+        .into_iter()
+        .any(|result| matches!(result, Ok(Some(meta)) if !meta.is_file()))
+    {
         return FsInspection::UnsafePath;
     }
 
-    let staging_exists = staging_path.is_some_and(|p| match std::fs::symlink_metadata(p) {
-        Ok(_) => true,
-        Err(e) if e.kind() == ErrorKind::NotFound => false,
-        Err(_) => true,
-    });
-
-    if !staging_exists
-        && let Some(dest) = destination
-        && let Ok(meta) = std::fs::symlink_metadata(dest)
-        && meta.is_file()
+    let staging_missing = match &staging_meta {
+        Ok(None) => true,
+        Ok(Some(_)) => false,
+        Err(err) => err.kind() == ErrorKind::NotFound,
+    };
+    if staging_missing
+        && let (Some(dest), Ok(Some(meta))) = (destination, destination_meta)
         && meta.len() == bitmap.total_size()
         && (bitmap.total_size() != 0 || confirmed_empty)
         && bitmap.is_complete()
@@ -182,18 +184,9 @@ fn inspect_download_paths(
         return FsInspection::NoBitmap;
     }
 
-    let Some(part) = staging_path else {
+    let (Some(part), Ok(Some(meta))) = (staging_path, staging_meta) else {
         return FsInspection::ResetBitmap;
     };
-
-    let meta = match std::fs::symlink_metadata(part) {
-        Ok(m) => m,
-        Err(_) => return FsInspection::ResetBitmap,
-    };
-
-    if !meta.is_file() {
-        return FsInspection::UnsafePath;
-    }
 
     if part_progress_matches(part, &meta, bitmap, part_header_crc32) {
         FsInspection::KeepBitmap
@@ -242,14 +235,4 @@ pub fn validate_part_for_resume(
 ) -> bool {
     std::fs::symlink_metadata(part)
         .is_ok_and(|meta| part_progress_matches(part, &meta, bitmap, expected_crc))
-}
-
-fn is_symlink_or_dir(path: Option<&Path>) -> bool {
-    let Some(p) = path else {
-        return false;
-    };
-    match std::fs::symlink_metadata(p) {
-        Ok(meta) => meta.file_type().is_symlink() || meta.is_dir(),
-        Err(_) => false,
-    }
 }
