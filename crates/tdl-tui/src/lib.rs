@@ -237,11 +237,31 @@ where
     B: ratatui::backend::Backend,
     B::Error: std::fmt::Display,
 {
+    let start = tokio::time::Instant::now();
     let tick_dur = app.config.tick_rate.max(Duration::from_millis(16));
     let metrics_dur = app.config.metrics_poll_rate.max(Duration::from_millis(200));
-    let mut tick_interval = tokio::time::interval(tick_dur);
-    let mut metrics_interval =
-        tokio::time::interval_at(tokio::time::Instant::now() + metrics_dur, metrics_dur);
+    let invalid_period = |name| {
+        TuiError::Io(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            format!("{name} exceeds the monotonic clock range"),
+        ))
+    };
+    // Tokio schedules the following tick while delivering the current one.
+    start
+        .checked_add(tick_dur)
+        .and_then(|next| next.checked_add(Duration::from_millis(5)))
+        .ok_or_else(|| invalid_period("tick_rate"))?;
+    let metrics_start = start
+        .checked_add(metrics_dur)
+        .filter(|first| {
+            first
+                .checked_add(metrics_dur)
+                .and_then(|next| next.checked_add(Duration::from_millis(5)))
+                .is_some()
+        })
+        .ok_or_else(|| invalid_period("metrics_poll_rate"))?;
+    let mut tick_interval = tokio::time::interval_at(start, tick_dur);
+    let mut metrics_interval = tokio::time::interval_at(metrics_start, metrics_dur);
     // The first tick fires at once and paints the first frame inside the loop, so a failing
     // draw returns through the caller's worker shutdown.
     let mut dirty = true;
@@ -602,6 +622,66 @@ mod tests {
             .map(|c| c.symbol())
             .collect();
         assert!(screen.contains("Transfers"), "no first frame:\n{screen}");
+        Ok(())
+    }
+
+    /// Tick periods that would overflow the monotonic clock when scheduling are rejected
+    /// up front instead of panicking inside Tokio's timer.
+    #[tokio::test]
+    async fn event_loop_rejects_unrepresentable_periods() -> Result<(), Box<dyn std::error::Error>>
+    {
+        for (tick_rate, metrics_poll_rate, field) in [
+            (Duration::MAX, Duration::from_secs(1), "tick_rate"),
+            (
+                Duration::from_millis(100),
+                Duration::MAX,
+                "metrics_poll_rate",
+            ),
+        ] {
+            let cfg = TuiConfig {
+                tick_rate,
+                metrics_poll_rate,
+                ..TuiConfig::default()
+            };
+            let mut app = TuiApp::new(cfg, TuiTheme::from_mode(TuiColorMode::Mono));
+            let mut terminal = Terminal::new(TestBackend::new(80, 24))?;
+
+            let (cmd_tx, _cmd_rx) = tokio::sync::mpsc::channel(8);
+            let (update_tx, update_rx) = tokio::sync::mpsc::channel(8);
+            drop(update_tx);
+            let mut worker = WorkerHandle {
+                cmd_tx,
+                update_rx,
+                join_handle: tokio::spawn(async {}),
+            };
+
+            let (ev_tx, ev_rx) = tokio::sync::mpsc::channel(8);
+            let cancel = CancelToken::new();
+            let res = tokio::time::timeout(
+                Duration::from_secs(2),
+                run_event_loop_with_terminal(
+                    &mut terminal,
+                    &mut app,
+                    &mut worker,
+                    &cancel,
+                    ev_rx,
+                    EventSignals {
+                        #[cfg(unix)]
+                        sigint: None,
+                        #[cfg(unix)]
+                        sigterm: None,
+                        #[cfg(unix)]
+                        sighup: None,
+                    },
+                ),
+            )
+            .await?;
+            assert!(
+                matches!(res, Err(TuiError::Io(ref err)) if err.kind() == std::io::ErrorKind::InvalidInput && err.to_string().contains(field)),
+                "{res:?}"
+            );
+            drop(ev_tx);
+        }
         Ok(())
     }
 
