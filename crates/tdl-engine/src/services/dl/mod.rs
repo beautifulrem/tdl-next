@@ -577,10 +577,13 @@ pub(crate) async fn prepare_serve_session(
                 }
             }
         }
-        if entries.is_empty() && skipped_unknown_size > 0 {
-            return Err(EngineError::InvalidInput(
-                "no streamable media with known byte size found for serve".to_string(),
-            ));
+        if entries.is_empty() {
+            let msg = if skipped_unknown_size > 0 {
+                "no streamable media with known byte size found for serve"
+            } else {
+                "no downloadable media found for serve"
+            };
+            return Err(EngineError::InvalidInput(msg.to_string()));
         }
         Ok(())
     }

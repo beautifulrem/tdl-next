@@ -308,3 +308,38 @@ async fn prepare_serve_session_retains_takeout_lease_and_propagates_takeout_id()
     engine.shutdown().await.expect("shutdown");
     backend.shutdown().await;
 }
+
+#[tokio::test]
+async fn prepare_serve_session_rejects_when_no_downloadable_media_matches() {
+    let cluster = MockTelegramCluster::start().await;
+    cluster
+        .seed_channel(MockChannelSpec {
+            id: 2001,
+            access_hash: 999_001,
+            title: "Serve Empty Test".into(),
+            username: Some("serve_empty".into()),
+            broadcast: true,
+            megagroup: false,
+            forum: false,
+            noforwards: false,
+            photo_id: None,
+        })
+        .await;
+
+    let (_tmp, engine, backend) = setup_engine(&cluster, AppConfig::default()).await;
+    let err = engine
+        .prepare_serve_session(
+            &["https://t.me/c/2001/999".to_string()],
+            false,
+            &engine.cancel_token(),
+        )
+        .await
+        .expect_err("empty allowlist must return InvalidInput instead of starting an empty server");
+    assert!(
+        matches!(err, EngineError::InvalidInput(ref msg) if msg.contains("no downloadable media")),
+        "unexpected error: {err:?}"
+    );
+
+    engine.shutdown().await.expect("shutdown");
+    backend.shutdown().await;
+}
