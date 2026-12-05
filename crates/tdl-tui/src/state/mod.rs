@@ -486,6 +486,16 @@ impl TuiApp {
     /// Applies a persisted-task refresh using local receipt time for cross-process rate sampling.
     fn apply_tasks_loaded_at(&mut self, tasks: Vec<TransferTask>, now: Instant) {
         self.persisted_tasks = tasks.into_iter().map(|t| (t.id, t)).collect();
+        // A stored-only transfer can disappear (e.g. another process purged its namespace).
+        for id in self.external_transfer_samples.keys() {
+            if !self.persisted_tasks.contains_key(id)
+                && self.live_snapshots.get(id).is_some_and(|snap| {
+                    snap.active_workers == 0 && snap.target_workers == 0 && snap.state.is_active()
+                })
+            {
+                self.live_snapshots.remove(id);
+            }
+        }
         let mut next_samples = HashMap::new();
         for task in self.persisted_tasks.values() {
             let bytes = task.bitmap.completed_bytes();
@@ -1113,6 +1123,41 @@ mod tests {
         let banner = app.status.as_ref().expect("banner");
         assert!(banner.is_error);
         assert_eq!(banner.message, "Login failed: invalid login code");
+    }
+
+    #[test]
+    fn vanished_stored_transfer_does_not_leave_an_active_row() {
+        use tdl_core::TransferKind;
+
+        let mut app = TuiApp::new(
+            TuiConfig::default(),
+            TuiTheme::from_mode(TuiColorMode::Mono),
+        );
+        let now = Instant::now();
+        let mut external =
+            TransferTask::new(Namespace::default(), TransferKind::Download, 8192, 100);
+        external.state = TransferState::Running;
+        let external_id = external.id;
+        let mut local = TransferTask::new(Namespace::default(), TransferKind::Download, 8192, 100);
+        local.state = TransferState::Running;
+        let local_id = local.id;
+
+        app.apply_tasks_loaded_at(vec![external, local], now);
+        assert_eq!(app.filtered_active_transfers().len(), 2);
+        app.live_snapshots
+            .get_mut(&local_id)
+            .expect("local snapshot")
+            .target_workers = 1;
+
+        app.apply_tasks_loaded_at(Vec::new(), now);
+        assert!(!app.live_snapshots.contains_key(&external_id));
+        assert_eq!(
+            app.filtered_active_transfers()
+                .iter()
+                .map(|t| t.task_id)
+                .collect::<Vec<_>>(),
+            vec![local_id]
+        );
     }
 
     #[test]
