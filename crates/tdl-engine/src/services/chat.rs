@@ -1,16 +1,13 @@
 mod atomic_json;
 
-use std::io::Write;
+use std::io::{BufWriter, Write};
 use std::path::PathBuf;
 
 use serde::{Deserialize, Serialize};
 use tdl_protocol::{HistoryQuery, ParticipantFilter, PeerIdKind, ProtocolError, UserSummary};
 use tokio::io::AsyncWriteExt;
 
-use atomic_json::{
-    finalize_atomic_json_file, finalize_atomic_json_part, open_atomic_json_part,
-    open_atomic_json_part_raw,
-};
+use atomic_json::{finalize_atomic_json_file, open_atomic_json_part};
 
 use crate::CancelToken;
 use crate::engine::EngineHandle;
@@ -369,10 +366,9 @@ async fn stream_export_chat_to_file(
     cancel: &CancelToken,
 ) -> Result<ChatExportSummary, EngineError> {
     let out_path = opts.output.clone();
-    let (part_path, std_file, guard) =
-        tokio::task::spawn_blocking(move || open_atomic_json_part_raw(&out_path))
-            .await
-            .map_err(|e| EngineError::Io(format!("open chat export file task panicked: {e}")))??;
+    let (std_file, part) = tokio::task::spawn_blocking(move || open_atomic_json_part(&out_path))
+        .await
+        .map_err(|e| EngineError::Io(format!("open chat export file task panicked: {e}")))??;
     let out_str = opts.output.display().to_string();
     let mut async_file = tokio::fs::File::from_std(std_file);
 
@@ -523,12 +519,9 @@ async fn stream_export_chat_to_file(
         .map_err(|e| EngineError::from_io_with_path(&out_str, e))?;
     let std_file = async_file.into_std().await;
     let target_out = opts.output.clone();
-    tokio::task::spawn_blocking(move || {
-        let mut guard = guard;
-        finalize_atomic_json_file(std_file, &part_path, &target_out, &mut guard)
-    })
-    .await
-    .map_err(|e| EngineError::Io(format!("finalize chat export task panicked: {e}")))??;
+    tokio::task::spawn_blocking(move || finalize_atomic_json_file(std_file, part, &target_out))
+        .await
+        .map_err(|e| EngineError::Io(format!("finalize chat export task panicked: {e}")))??;
 
     Ok(ChatExportSummary {
         chat_id: json_chat_id,
@@ -637,14 +630,18 @@ pub(crate) async fn export_users(
 
     let target_out = opts.output.clone();
     tokio::task::spawn_blocking(move || -> Result<(), EngineError> {
-        let (part_path, mut writer, mut guard) = open_atomic_json_part(&target_out)?;
+        let (file, part) = open_atomic_json_part(&target_out)?;
+        let mut writer = BufWriter::new(file);
         let out_str = target_out.display().to_string();
         serde_json::to_writer_pretty(&mut writer, &payload)
             .map_err(|e| EngineError::Io(format!("serialize users JSON: {e}")))?;
         writer
             .write_all(b"\n")
             .map_err(|e| EngineError::from_io_with_path(&out_str, e))?;
-        finalize_atomic_json_part(writer, &part_path, &target_out, &mut guard)
+        let file = writer.into_inner().map_err(|e| {
+            EngineError::from_io_with_path(part.display().to_string(), e.into_error())
+        })?;
+        finalize_atomic_json_file(file, part, &target_out)
     })
     .await
     .map_err(|e| EngineError::Io(format!("export users write task panicked: {e}")))??;
