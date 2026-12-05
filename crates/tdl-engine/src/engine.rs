@@ -1,6 +1,6 @@
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
-use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
 
 use tdl_core::{Namespace, TransferId, TransferState, TransferTask};
@@ -58,8 +58,7 @@ pub(crate) struct EngineInner {
     active_tasks: StdMutex<HashMap<TransferId, Arc<TaskControl>>>,
     active_download_paths: StdMutex<HashSet<DestCollisionKey>>,
     takeout_manager: Mutex<Option<(TakeoutConfig, Arc<TakeoutManager>)>>,
-    ntp_offset_ms: AtomicI64,
-    ntp_synced: AtomicBool,
+    ntp_offset_ms: Option<i64>,
 }
 
 impl std::fmt::Debug for EngineInner {
@@ -97,9 +96,12 @@ impl EngineHandle {
             bus.clone(),
         ));
         let kernel = TransferKernel::new(config.clone(), storage.clone(), Arc::clone(&pool));
-        let should_sync_ntp = config.app.ntp_server.is_some();
+        let ntp_offset_ms = match config.app.ntp_server.as_deref() {
+            Some(server) => Some(backend.ntp_offset(server).await?),
+            None => None,
+        };
 
-        let handle = Self {
+        Ok(Self {
             inner: Arc::new(EngineInner {
                 config,
                 storage,
@@ -112,16 +114,9 @@ impl EngineHandle {
                 active_tasks: StdMutex::new(HashMap::new()),
                 active_download_paths: StdMutex::new(HashSet::new()),
                 takeout_manager: Mutex::new(None),
-                ntp_offset_ms: AtomicI64::new(0),
-                ntp_synced: AtomicBool::new(false),
+                ntp_offset_ms,
             }),
-        };
-
-        if should_sync_ntp {
-            handle.sync_ntp_offset().await?;
-        }
-
-        Ok(handle)
+        })
     }
 
     /// Returns the engine configuration.
@@ -488,23 +483,9 @@ impl EngineHandle {
         crate::services::chat::export_users(self, opts, &cancel).await
     }
 
-    /// Queries the configured `--ntp` SNTP server (if any) and caches the clock offset.
-    async fn sync_ntp_offset(&self) -> Result<Option<i64>, EngineError> {
-        let Some(ref server) = self.inner.config.app.ntp_server else {
-            return Ok(None);
-        };
-        let offset_ms = self.inner.backend.ntp_offset(server).await?;
-        self.inner.ntp_offset_ms.store(offset_ms, Ordering::Release);
-        self.inner.ntp_synced.store(true, Ordering::Release);
-        Ok(Some(offset_ms))
-    }
-
-    /// Returns the last synchronized NTP clock offset in milliseconds, if `sync_ntp_offset` ran.
+    /// Returns the NTP clock offset in milliseconds measured at startup, if configured.
     pub fn ntp_offset_ms(&self) -> Option<i64> {
-        self.inner
-            .ntp_synced
-            .load(Ordering::Acquire)
-            .then(|| self.inner.ntp_offset_ms.load(Ordering::Acquire))
+        self.inner.ntp_offset_ms
     }
 
     /// Refuses login/import when the active namespace is already signed in.
