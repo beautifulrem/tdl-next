@@ -396,15 +396,6 @@ impl TransferKernel {
         shared.active_workers.fetch_add(1, Ordering::AcqRel);
         let _guard = ActiveWorkerGuard(&shared.active_workers);
 
-        let mut bytes_opt = Some(
-            BoundedDiskReader::read_part_at_file(
-                Arc::clone(&shared.source_file),
-                shared.source_path.clone(),
-                offset,
-                len,
-            )
-            .await?,
-        );
         let mut retries = 0u32;
         let mut flood_retries = 0u32;
         let max_flood_retries = shared.max_chunk_retries.max(3);
@@ -413,18 +404,13 @@ impl TransferKernel {
             if cancel.is_cancelled() {
                 return Err(EngineError::Canceled);
             }
-            let payload = match bytes_opt.take() {
-                Some(b) => b,
-                None => {
-                    BoundedDiskReader::read_part_at_file(
-                        Arc::clone(&shared.source_file),
-                        shared.source_path.clone(),
-                        offset,
-                        len,
-                    )
-                    .await?
-                }
-            };
+            let payload = BoundedDiskReader::read_part_at_file(
+                Arc::clone(&shared.source_file),
+                shared.source_path.clone(),
+                offset,
+                len,
+            )
+            .await?;
             let started = Instant::now();
             let res = match self
                 .pool
