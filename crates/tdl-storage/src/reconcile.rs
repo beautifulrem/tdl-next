@@ -32,12 +32,11 @@ pub(crate) async fn reconcile_storage(
         }
         report.inspected_tasks += 1;
 
-        let part_header_crc32 = storage
-            .get_bitmap_with_crc(task.id)
-            .await?
-            .and_then(|(_, crc)| crc);
-
         if task.kind == TransferKind::Download {
+            let part_header_crc32 = storage
+                .get_bitmap_with_crc(task.id)
+                .await?
+                .and_then(|(_, crc)| crc);
             let staging = task.staging_path.clone();
             let dest = task.destination.clone();
             let bitmap = task.bitmap.clone();
@@ -184,7 +183,6 @@ fn inspect_download_paths(
 
     let meta = match std::fs::symlink_metadata(part) {
         Ok(m) => m,
-        Err(e) if e.kind() == ErrorKind::NotFound => return FsInspection::ResetBitmap,
         Err(_) => return FsInspection::ResetBitmap,
     };
 
