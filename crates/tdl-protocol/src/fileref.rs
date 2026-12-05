@@ -10,19 +10,19 @@ use crate::types::{
     OriginRef, PeerIdKind, PeerRefData, VideoMeta,
 };
 
-pub(crate) fn to_input_peer(peer: &PeerRefData) -> Result<tl::enums::InputPeer, ProtocolError> {
+pub(crate) fn to_input_peer(peer: &PeerRefData) -> tl::enums::InputPeer {
     match peer.kind {
-        PeerIdKind::User => Ok(tl::enums::InputPeer::User(tl::types::InputPeerUser {
+        PeerIdKind::User => tl::enums::InputPeer::User(tl::types::InputPeerUser {
             user_id: peer.id,
             access_hash: peer.access_hash.unwrap_or(0),
-        })),
-        PeerIdKind::Chat => Ok(tl::enums::InputPeer::Chat(tl::types::InputPeerChat {
-            chat_id: peer.id,
-        })),
-        PeerIdKind::Channel => Ok(tl::enums::InputPeer::Channel(tl::types::InputPeerChannel {
+        }),
+        PeerIdKind::Chat => {
+            tl::enums::InputPeer::Chat(tl::types::InputPeerChat { chat_id: peer.id })
+        }
+        PeerIdKind::Channel => tl::enums::InputPeer::Channel(tl::types::InputPeerChannel {
             channel_id: peer.id,
             access_hash: peer.access_hash.unwrap_or(0),
-        })),
+        }),
     }
 }
 
@@ -40,9 +40,7 @@ pub(crate) fn to_input_channel(
     }
 }
 
-pub(crate) fn to_input_file_location(
-    loc: &FileLocation,
-) -> Result<tl::enums::InputFileLocation, ProtocolError> {
+pub(crate) fn to_input_file_location(loc: &FileLocation) -> tl::enums::InputFileLocation {
     match loc {
         FileLocation::Document {
             id,
@@ -50,40 +48,40 @@ pub(crate) fn to_input_file_location(
             file_reference,
             thumb_size,
             ..
-        } => Ok(tl::enums::InputFileLocation::InputDocumentFileLocation(
+        } => tl::enums::InputFileLocation::InputDocumentFileLocation(
             tl::types::InputDocumentFileLocation {
                 id: *id,
                 access_hash: *access_hash,
                 file_reference: file_reference.clone(),
                 thumb_size: thumb_size.clone().unwrap_or_default(),
             },
-        )),
+        ),
         FileLocation::Photo {
             id,
             access_hash,
             file_reference,
             thumb_size,
             ..
-        } => Ok(tl::enums::InputFileLocation::InputPhotoFileLocation(
+        } => tl::enums::InputFileLocation::InputPhotoFileLocation(
             tl::types::InputPhotoFileLocation {
                 id: *id,
                 access_hash: *access_hash,
                 file_reference: file_reference.clone(),
                 thumb_size: thumb_size.clone(),
             },
-        )),
+        ),
         FileLocation::PeerPhoto {
             peer,
             photo_id,
             big,
             ..
-        } => Ok(tl::enums::InputFileLocation::InputPeerPhotoFileLocation(
+        } => tl::enums::InputFileLocation::InputPeerPhotoFileLocation(
             tl::types::InputPeerPhotoFileLocation {
                 big: *big,
-                peer: to_input_peer(peer)?,
+                peer: to_input_peer(peer),
                 photo_id: *photo_id,
             },
-        )),
+        ),
     }
 }
 

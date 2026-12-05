@@ -116,6 +116,11 @@ pub async fn run(
     .await;
 
     let (report, probe_summary) = shutdown_after_run(boot, &local_sig, diag_res).await?;
+    let exit = if args.strict && !report.healthy {
+        CliExit::General
+    } else {
+        CliExit::Ok
+    };
 
     if output.json || output.jsonl {
         let mut val = serde_json::to_value(&report)
@@ -126,7 +131,7 @@ pub async fn run(
             obj.insert("network_probe".to_string(), probe_val);
         }
         write_json(&output, &val)?;
-        return Ok(CliExit::Ok);
+        return Ok(exit);
     }
 
     let mut text = format_doctor_table(&report);
@@ -173,5 +178,5 @@ pub async fn run(
             .replacen("Status: WARN", &format!("Status: {status}"), 1);
     }
     write_stdout_line(&paint.fields(&text))?;
-    Ok(CliExit::Ok)
+    Ok(exit)
 }

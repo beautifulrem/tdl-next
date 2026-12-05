@@ -25,8 +25,7 @@ impl MediaPool for GrammersBackend {
                 .await
                 .map_err(|e| tag_flood_dc(e, home_dc))?;
         }
-        let (_lane, lease) = self.lane_pool.acquire_lane(dc_id).await?;
-        Ok(lease)
+        self.lane_pool.acquire_lane(dc_id).await
     }
 
     async fn get_file_chunk(
@@ -43,7 +42,7 @@ impl MediaPool for GrammersBackend {
         let offset_i64 = i64::try_from(offset).map_err(|_| {
             ProtocolError::InvalidChunkSpec(format!("offset {offset} exceeds i64::MAX"))
         })?;
-        let tl_loc = to_input_file_location(location)?;
+        let tl_loc = to_input_file_location(location);
         let req = tl::functions::upload::GetFile {
             precise,
             cdn_supported,

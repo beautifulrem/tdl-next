@@ -21,7 +21,7 @@
 - **`stdout`** 只输出命令的结果内容：表格、`--json` / `--jsonl` 文档、shell 补全脚本、`version` 和 `--help`。
 - **`stderr`** 输出交互提示、二维码、有界进度条、`--debug` 跟踪信息和 `error: ...` 诊断。
 - **优先级：** 命令行参数优先于 `TDLN_*` 环境变量，环境变量优先于内置默认值。
-- **版本子命令：** 使用 `tdln version`（`--version` 已停用，以便 `update` 等子命令继续使用 `-v`）。
+- **版本查看：** `tdln --version` / `-V` 输出简洁的 `tdln <version>`；`tdln version` 输出完整构建信息（并支持 `--json` / `--jsonl`）。`update -v` / `--version <TAG>` 仍保留其子命令参数。
 - **外观：** 在彩色终端中，CLI 与 TUI 共用同一套配色：具名 ANSI 颜色、次要文字变暗、不使用背景色；当 `COLORTERM` 为 `truecolor` 或 `24bit` 时，以 24 位色显示蓝到橙的品牌渐变。结果以一行回执输出，由状态符号、加粗标题和变暗的详情组成，例如 `✓ Downloaded 4 files · 6.50 MB · 1 already downloaded`。在管道、`NO_COLOR`、`--no-color` 和 `TERM=dumb` 下措辞相同，但不带符号和转义序列；`--json` / `--jsonl` 输出始终不变。
 
 ## 全局选项
@@ -66,6 +66,7 @@
 | `TDLN_DOWNLOAD_DIR` | `tdln dl` 和 `tdln tui` 的默认下载目录（未设置时为当前目录下的 `downloads`）；`-d` / `--dir` 优先于它。 |
 | `TDLN_DISABLE_KEYRING` | 强制使用加密的 `vault.enc` 存放密钥，不使用系统钥匙串。 |
 | `TDLN_VAULT_PASSPHRASE` | 通过 Argon2id 从该口令派生 `vault.enc` 的加密密钥。 |
+| `TDLN_BACKUP_PASSPHRASE` | 为 `tdln backup` 和 `tdln recover` 提供加密/解密口令，避免口令暴露在命令行参数中（`--passphrase` 优先）。 |
 | `TDLN_UPDATE_BASE_URL` | 覆盖 `tdln update` 使用的 GitHub API 基础 URL；此时该命令不识别系统代理。 |
 | `TDLN_NO_UPDATE_CHECK` | 布尔值；为真时不检查、也不提示新版本（见[新版本提示](#新版本提示)）。设置了 `CI` 时效果相同。 |
 | `TDLN_INSTALL_CHANNEL` | 这份 tdln 的安装方式：`standalone`、`npm`、`pnpm`、`bun`、`yarn`、`cargo`、`homebrew`、`docker` 或 `source`。新版本提示和 `tdln update` 据此给出对应的更新命令。npm 启动器和容器镜像会设置它；未设置时 tdln 根据二进制所在路径判断。 |
@@ -150,7 +151,7 @@ tdln dl (-u URL | -f FILE)... [OPTIONS]
 | `--continue` | | 续传未完成的 `.part` 下载（与 `--restart` 互斥）。 |
 | `--restart` | | 丢弃已保存的进度，从第 0 字节重新开始（与 `--continue` 互斥）。已完成的目标文件仍受覆盖保护，如需替换请使用 `--overwrite`。 |
 | `--overwrite` | | 覆盖已存在的目标文件。 |
-| `--serve` | | 不保存文件，改为在 `127.0.0.1` 上通过 HTTP 提供白名单内的媒体（`serve` feature）。 |
+| `--serve` | | 不保存文件，改为在 `127.0.0.1` 上通过 HTTP 提供白名单内的媒体（`serve` feature；与仅用于落盘下载的过滤、相册分组和覆盖参数互斥）。 |
 | `--port <PORT>` | `8080` | `--serve` 使用的本地回环 TCP 端口（`serve` feature）。 |
 
 ### tdln upload
@@ -213,7 +214,7 @@ tdln backup [-d FILE|DIR] [--passphrase PASSPHRASE | --encrypt]
 tdln recover -f FILE [--passphrase PASSPHRASE]
 ```
 
-`backup` 将所有命名空间写入一个 zstd 压缩的 JSON 快照：默认或 `-d` 指向已存在的目录时，文件名为 `YYYY-MM-DD-HH_MM_SS.backup.tdln`；使用 `--passphrase` 或交互式 `--encrypt` 时，则生成以 `Argon2id` + `ChaCha20-Poly1305` 加密的 `.backup.tdln.enc`。`recover` 以原子方式恢复 `.backup.tdln` 或 `.backup.tdln.enc` 归档。
+`backup` 将所有命名空间写入一个 zstd 压缩的 JSON 快照：默认或 `-d` 指向已存在的目录时，文件名为 `YYYY-MM-DD-HH_MM_SS.backup.tdln`；使用 `--passphrase`、`TDLN_BACKUP_PASSPHRASE` 或交互式 `--encrypt` 时，则生成以 `Argon2id` + `ChaCha20-Poly1305` 加密的 `.backup.tdln.enc`。`recover` 以原子方式恢复 `.backup.tdln` 或 `.backup.tdln.enc` 归档（归档已加密且未设置 `--passphrase` / `TDLN_BACKUP_PASSPHRASE` 时，在 TTY 下会交互提示输入口令）。建议优先使用交互式 `--encrypt` 或 `TDLN_BACKUP_PASSPHRASE`，避免在命令行直接传入 `--passphrase`。
 
 ### tdln update
 
@@ -248,10 +249,10 @@ tdln update --notify on|off
 ### tdln doctor
 
 ```text
-tdln doctor [--ntp-probe HOST]
+tdln doctor [--ntp-probe HOST] [--strict]
 ```
 
-运行不涉及密钥的健康检查，覆盖配置、SQLite WAL、密钥存储、媒体连接池、代理、数据中心连通性，以及可选的 `--ntp-probe <HOST>`。
+运行不涉及密钥的健康检查，覆盖配置、SQLite WAL、密钥存储、媒体连接池、代理、数据中心连通性，以及可选的 `--ntp-probe <HOST>`。默认即使处于降级状态也返回退出码 `0`；传入 `--strict` 时会在 `healthy` 为 `false` 时返回退出码 `1`（同时仍向 `stdout` 输出完整的文本或 JSON 报告）。
 
 ### tdln completion
 
@@ -295,7 +296,7 @@ tdln extension remove NAME... [--dry-run]
 | `chat export` | `chat_id`, `output_path`, `exported_count` |
 | `chat users` | `chat_id`, `output_path`, `users_count`, `admins_count`, `kicked_count`, `banned_count`, `bots_count`, `skipped_buckets` |
 | `backup` / `recover` | `output_path`, `encrypted`, `namespaces_exported`, `bytes_written` / `namespaces_imported`, `sessions_imported`, `peers_imported` |
-| `update` | `check`（`current_version`, `latest_version`, `asset_name`, `asset_url`, `checksum_url`, `signature_url`, `update_available`, `forced`）；实际更新时另含 `updated`, `binary_path`, `sha256_hex`, `signature_verified`；`--notify` 输出 `notify` |
+| `update` | 仅检查、已是最新、包管理器托管或取消更新时输出 `current_version`, `latest_version`, `asset_name`, `asset_url`, `checksum_url`, `signature_url`, `update_available`, `forced`；实际更新时输出 `check` 以及 `updated`, `binary_path`, `sha256_hex`, `signature_verified`；`--notify` 输出 `notify` |
 | `doctor` | `version`, `healthy`, `config`, `storage`, `secrets`, `pool`, `ntp`, `connectivity`, `network_probe` |
 | `extension list` | `deprecated`, `execution_blocked`, `extensions_dir`, `legacy_entries`, `guidance` |
 | `version` | `name`（`"tdln"`）, `version`, `os`, `arch`, `repository` |
@@ -305,7 +306,7 @@ tdln extension remove NAME... [--dry-run]
 | 退出码 | 类别 | 常见原因 |
 |---:|---|---|
 | `0` | 成功 | 正常完成、`--help`、`version`，或下游 stdout 管道已关闭（`EPIPE`）。 |
-| `1` | 一般失败 | 批量 `dl` 部分失败；`extension install` / `extension upgrade` 被禁止。 |
+| `1` | 一般失败 | 批量 `dl` 部分失败；`doctor --strict` 检测到不健康状态；`extension install` / `extension upgrade` 被禁止。 |
 | `2` | 用法 / 配置 | 参数或 `TDLN_*` 值无效、模板或 HTML 语法错误、提示输入遇到 EOF、在非 TTY 上运行 `tdln tui`、未知子命令、服务器拒绝输入（未归类的 HTTP 400 RPC 错误）。 |
 | `3` | 认证 | 命名空间未登录、密钥存储条目缺失、登录验证码或两步验证密码错误、`AUTH_KEY_DUPLICATED`。 |
 | `4` | 网络 | 连接或 RPC 超时、代理或 TLS 错误、SNTP 失败、`--serve` 绑定端口失败。 |

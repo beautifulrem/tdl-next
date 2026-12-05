@@ -4,6 +4,7 @@ use std::time::Duration;
 
 use tdl_core::Namespace;
 use tdl_storage::ServeAuthToken;
+use tokio::sync::Semaphore;
 
 use crate::error::ServeError;
 
@@ -153,15 +154,23 @@ impl ServeConfig {
             ));
         }
 
-        if self.limits.max_concurrent_connections == 0 {
-            return Err(ServeError::InvalidConfig(
-                "max_concurrent_connections must be >= 1".into(),
-            ));
-        }
-        if self.limits.max_in_flight_requests == 0 {
-            return Err(ServeError::InvalidConfig(
-                "max_in_flight_requests must be >= 1".into(),
-            ));
+        for (name, value) in [
+            (
+                "max_concurrent_connections",
+                self.limits.max_concurrent_connections,
+            ),
+            ("max_in_flight_requests", self.limits.max_in_flight_requests),
+            ("stream_channel_chunks", self.limits.stream_channel_chunks),
+        ] {
+            if value == 0 {
+                return Err(ServeError::InvalidConfig(format!("{name} must be >= 1")));
+            }
+            if value > Semaphore::MAX_PERMITS {
+                return Err(ServeError::InvalidConfig(format!(
+                    "{name} must be <= {}, got {value}",
+                    Semaphore::MAX_PERMITS
+                )));
+            }
         }
         if self.limits.max_header_bytes < 512 {
             return Err(ServeError::InvalidConfig(
@@ -171,11 +180,6 @@ impl ServeConfig {
         if self.limits.stream_chunk_bytes < 1024 {
             return Err(ServeError::InvalidConfig(
                 "stream_chunk_bytes must be >= 1024".into(),
-            ));
-        }
-        if self.limits.stream_channel_chunks == 0 {
-            return Err(ServeError::InvalidConfig(
-                "stream_channel_chunks must be >= 1".into(),
             ));
         }
         if self.limits.max_ranges_per_request == 0 {
@@ -190,6 +194,48 @@ impl ServeConfig {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn config_rejects_oversized_tokio_capacities() {
+        let max = Semaphore::MAX_PERMITS;
+        let mut cfg = ServeConfig::default();
+        for (name, limits) in [
+            (
+                "max_concurrent_connections",
+                ServeLimits {
+                    max_concurrent_connections: max + 1,
+                    ..ServeLimits::default()
+                },
+            ),
+            (
+                "max_in_flight_requests",
+                ServeLimits {
+                    max_in_flight_requests: max + 1,
+                    ..ServeLimits::default()
+                },
+            ),
+            (
+                "stream_channel_chunks",
+                ServeLimits {
+                    stream_channel_chunks: max + 1,
+                    ..ServeLimits::default()
+                },
+            ),
+        ] {
+            cfg.limits = limits;
+            assert!(matches!(
+                cfg.validate(),
+                Err(ServeError::InvalidConfig(message)) if message.contains(name)
+            ));
+        }
+        cfg.limits = ServeLimits {
+            max_concurrent_connections: max,
+            max_in_flight_requests: max,
+            stream_channel_chunks: max,
+            ..ServeLimits::default()
+        };
+        cfg.validate().expect("capacity at Tokio's limit is valid");
+    }
 
     #[test]
     fn config_rejects_non_loopback_without_opt_in_and_redacts_token_in_debug() {

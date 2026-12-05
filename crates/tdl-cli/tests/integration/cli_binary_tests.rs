@@ -569,3 +569,164 @@ async fn code_login_with_a_two_factor_password_shows_the_hint_and_signs_in() {
         })
     );
 }
+
+#[test]
+fn root_version_flags_print_version_and_exit_zero() {
+    let expected = format!("tdln {}\n", env!("CARGO_PKG_VERSION"));
+    for flag in ["--version", "-V"] {
+        let out = tdln_cmd()
+            .arg(flag)
+            .output()
+            .expect("run tdln version flag");
+        assert_eq!(out.status.code(), Some(0), "{flag}: {out:?}");
+        assert_eq!(String::from_utf8_lossy(&out.stdout), expected, "{flag}");
+        assert!(
+            out.stderr.is_empty(),
+            "{flag} stderr: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+}
+
+#[test]
+fn doctor_strict_reflects_health_in_exit_code_while_keeping_output() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let run_doctor = |endpoint: &str, args: &[&str]| {
+        tdln_cmd()
+            .args(args)
+            .env("HOME", tmp.path())
+            .env("TDLN_DATA_DIR", tmp.path())
+            .env("TDLN_MTPROTO_ENDPOINT", endpoint)
+            .env("TDLN_NO_SYSTEM_PROXY", "1")
+            .env("TDLN_DISABLE_KEYRING", "1")
+            .output()
+            .expect("run tdln doctor")
+    };
+
+    let default_out = run_doctor("127.0.0.1:9", &["doctor", "--json"]);
+    assert_eq!(default_out.status.code(), Some(0), "{default_out:?}");
+
+    let strict_json = run_doctor("127.0.0.1:9", &["doctor", "--strict", "--json"]);
+    assert_eq!(strict_json.status.code(), Some(1), "{strict_json:?}");
+    let report: serde_json::Value =
+        serde_json::from_slice(&strict_json.stdout).expect("valid doctor json");
+    assert_eq!(report["healthy"], serde_json::Value::Bool(false));
+    assert!(
+        strict_json.stderr.is_empty(),
+        "stderr should stay quiet: {}",
+        String::from_utf8_lossy(&strict_json.stderr)
+    );
+
+    let strict_text = run_doctor("127.0.0.1:9", &["doctor", "--strict", "--no-color"]);
+    assert_eq!(strict_text.status.code(), Some(1), "{strict_text:?}");
+    let stdout = String::from_utf8_lossy(&strict_text.stdout);
+    assert!(stdout.contains("Status: WARN"), "{stdout}");
+
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind probe listener");
+    let addr = listener.local_addr().expect("listener addr").to_string();
+    let healthy_out = run_doctor(&addr, &["doctor", "--strict", "--json"]);
+    drop(listener);
+    assert_eq!(healthy_out.status.code(), Some(0), "{healthy_out:?}");
+    let healthy_report: serde_json::Value =
+        serde_json::from_slice(&healthy_out.stdout).expect("valid healthy doctor json");
+    assert_eq!(healthy_report["healthy"], serde_json::Value::Bool(true));
+}
+
+#[test]
+fn backup_and_recover_accept_passphrase_from_env_and_hide_it_from_help() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let src_dir = tmp.path().join("src");
+    let dst_dir = tmp.path().join("dst");
+    let enc_file = tmp.path().join("archive.backup.tdln.enc");
+    let secret = "env-backup-s3cr3t-pass";
+
+    for sub in ["backup", "recover"] {
+        let help = tdln_cmd()
+            .args([sub, "--help"])
+            .env("TDLN_BACKUP_PASSPHRASE", secret)
+            .output()
+            .expect("run help");
+        assert!(help.status.success(), "{sub} --help: {help:?}");
+        let stdout = String::from_utf8_lossy(&help.stdout);
+        assert!(stdout.contains("TDLN_BACKUP_PASSPHRASE"), "{stdout}");
+        assert!(
+            !stdout.contains(secret),
+            "{sub} --help leaked TDLN_BACKUP_PASSPHRASE value"
+        );
+    }
+
+    let bk = tdln_cmd()
+        .args(["backup", "-d", enc_file.to_str().expect("utf8"), "--json"])
+        .env("HOME", tmp.path())
+        .env("TDLN_DATA_DIR", &src_dir)
+        .env("TDLN_DISABLE_KEYRING", "1")
+        .env("TDLN_BACKUP_PASSPHRASE", secret)
+        .output()
+        .expect("run tdln backup");
+    assert_eq!(bk.status.code(), Some(0), "{bk:?}");
+    let bk_json: serde_json::Value = serde_json::from_slice(&bk.stdout).expect("backup json");
+    assert_eq!(bk_json["encrypted"], serde_json::Value::Bool(true));
+
+    let rec = tdln_cmd()
+        .args(["recover", "-f", enc_file.to_str().expect("utf8"), "--json"])
+        .env("HOME", tmp.path())
+        .env("TDLN_DATA_DIR", &dst_dir)
+        .env("TDLN_DISABLE_KEYRING", "1")
+        .env("TDLN_BACKUP_PASSPHRASE", secret)
+        .output()
+        .expect("run tdln recover");
+    assert_eq!(rec.status.code(), Some(0), "{rec:?}");
+    let rec_json: serde_json::Value = serde_json::from_slice(&rec.stdout).expect("recover json");
+    assert!(rec_json["namespaces_imported"].is_array(), "{rec_json}");
+
+    // An empty TDLN_BACKUP_PASSPHRASE fails closed with Usage (2) instead of silently writing plaintext.
+    let empty_env_path = tmp.path().join("should-not-exist.backup.tdln");
+    let empty_bk = tdln_cmd()
+        .args([
+            "backup",
+            "-d",
+            empty_env_path.to_str().expect("utf8"),
+            "--json",
+        ])
+        .env("HOME", tmp.path())
+        .env("TDLN_DATA_DIR", &src_dir)
+        .env("TDLN_DISABLE_KEYRING", "1")
+        .env("TDLN_BACKUP_PASSPHRASE", "")
+        .output()
+        .expect("run tdln backup with empty TDLN_BACKUP_PASSPHRASE");
+    assert_eq!(empty_bk.status.code(), Some(2), "{empty_bk:?}");
+    assert!(!empty_env_path.exists());
+    assert!(
+        String::from_utf8_lossy(&empty_bk.stderr).contains("TDLN_BACKUP_PASSPHRASE"),
+        "{empty_bk:?}"
+    );
+
+    // Non-TTY recover on an encrypted archive without a passphrase fails fast with Usage (2).
+    let no_pass_rec = tdln_cmd()
+        .args(["recover", "-f", enc_file.to_str().expect("utf8"), "--json"])
+        .env("HOME", tmp.path())
+        .env("TDLN_DATA_DIR", tmp.path().join("dst2"))
+        .env("TDLN_DISABLE_KEYRING", "1")
+        .env_remove("TDLN_BACKUP_PASSPHRASE")
+        .stdin(std::process::Stdio::null())
+        .output()
+        .expect("run tdln recover without passphrase on non-TTY");
+    assert_eq!(no_pass_rec.status.code(), Some(2), "{no_pass_rec:?}");
+    assert!(
+        String::from_utf8_lossy(&no_pass_rec.stderr).contains("TDLN_BACKUP_PASSPHRASE"),
+        "{no_pass_rec:?}"
+    );
+
+    // Desktop-only flags under -T qr / -T code fail fast with Usage (2).
+    let bad_login = tdln_cmd()
+        .args(["login", "-T", "qr", "--logout-desktop"])
+        .env("HOME", tmp.path())
+        .env("TDLN_DATA_DIR", tmp.path().join("login_check"))
+        .output()
+        .expect("run tdln login -T qr --logout-desktop");
+    assert_eq!(bad_login.status.code(), Some(2), "{bad_login:?}");
+    assert!(
+        String::from_utf8_lossy(&bad_login.stderr).contains("-T desktop"),
+        "{bad_login:?}"
+    );
+}

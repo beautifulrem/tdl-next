@@ -95,17 +95,11 @@ fn scale_decimal_ns(num_str: &str, unit_ns: u128) -> Option<u128> {
         } else {
             int_part.parse().ok()?
         };
-        let mut frac_ns: u128 = 0;
-        let mut scale = unit_ns;
-        for b in frac_part.bytes() {
-            let digit = (b - b'0') as u128;
-            if scale >= 10 {
-                scale /= 10;
-                frac_ns = frac_ns.checked_add(digit.checked_mul(scale)?)?;
-            } else {
-                break;
-            }
-        }
+        // Fold right to left so fractional digits can contribute whole nanoseconds
+        // even when the unit is not a power of ten.
+        let frac_ns = frac_part.bytes().rev().fold(0, |ns, digit| {
+            (ns + u128::from(digit - b'0') * unit_ns) / 10
+        });
         whole.checked_mul(unit_ns)?.checked_add(frac_ns)
     } else {
         let whole: u128 = num_str.parse().ok()?;

@@ -553,6 +553,30 @@ async fn native_backup_recover_multi_dc_custom_profile_encrypted_and_rollback() 
 }
 
 #[test]
+fn backup_writer_rejects_bundles_exceeding_restore_limit() {
+    let tmp = tempdir().expect("tempdir");
+    let mut bundle = BackupManager::parse_bundle_json(
+        br#"{"version":1,"namespaces":{"sample":{"app_kind":"builtin","home_dc":2}}}"#,
+    )
+    .expect("parse");
+    bundle
+        .namespaces
+        .get_mut("sample")
+        .expect("entry")
+        .first_name = Some("x".repeat(MAX_BACKUP_UNCOMPRESSED_BYTES));
+    let dst = tmp.path().join("huge.backup.tdln");
+    let err = BackupManager::write_backup(&bundle, &dst, &BackupOptions::default())
+        .expect_err("oversized bundle");
+    assert!(matches!(
+        err,
+        StorageError::BackupTooLarge {
+            limit_bytes: MAX_BACKUP_UNCOMPRESSED_BYTES
+        }
+    ));
+    assert!(!dst.exists());
+}
+
+#[test]
 fn recover_rejects_zstd_decompression_bomb_without_oom() {
     let tmp = tempdir().expect("tempdir");
     let bomb_path = tmp.path().join("bomb.backup.tdln");

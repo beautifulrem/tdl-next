@@ -1,3 +1,7 @@
+use std::fs::FileTimes;
+use std::io::Write as _;
+use std::time::{Duration, UNIX_EPOCH};
+
 use crate::common::{minimal_jpeg_bytes, minimal_png_bytes, setup_engine, synthetic_mp4_bytes};
 use tdl_core::AppConfig;
 use tdl_engine::{
@@ -59,6 +63,81 @@ async fn up_photo_over_10mib_fails_fast_before_upload() {
         cluster.sent_records().await.is_empty(),
         "nothing may be uploaded or sent"
     );
+
+    engine.shutdown().await.expect("shutdown");
+    backend.shutdown().await;
+}
+
+#[tokio::test]
+async fn up_resends_same_length_file_edited_within_a_second() {
+    let cluster = MockTelegramCluster::start().await;
+    cluster
+        .seed_channel(MockChannelSpec {
+            id: 3002,
+            access_hash: 300_222,
+            title: "Upload Target".into(),
+            username: Some("upchan2".into()),
+            broadcast: false,
+            megagroup: true,
+            forum: false,
+            noforwards: false,
+            photo_id: None,
+        })
+        .await;
+
+    let (tmp, engine, backend) = setup_engine(&cluster, AppConfig::default()).await;
+    let path = tmp.path().join("same-second.bin");
+    let write_at = |millis: u64, bytes: &[u8]| {
+        let mut f = std::fs::File::create(&path).expect("create");
+        f.write_all(bytes).expect("write");
+        f.set_times(FileTimes::new().set_modified(
+            UNIX_EPOCH + Duration::from_secs(1_700_000_000) + Duration::from_millis(millis),
+        ))
+        .expect("set times");
+    };
+    let modified = || {
+        std::fs::metadata(&path)
+            .expect("meta")
+            .modified()
+            .expect("mtime")
+            .duration_since(UNIX_EPOCH)
+            .expect("after epoch")
+    };
+
+    write_at(100, b"first");
+    let first_mtime = modified();
+
+    let opts = || UploadOptions {
+        paths: vec![path.clone()],
+        chat: Some("upchan2".into()),
+        ..Default::default()
+    };
+
+    let first = engine
+        .submit_upload(opts(), engine.cancel_token())
+        .await
+        .expect("first upload");
+    assert_eq!(first.uploaded.len(), 1);
+
+    // Same length and same mtime second: dedupe must look below second resolution.
+    write_at(900, b"other");
+    let second_mtime = modified();
+    assert_eq!(first_mtime.as_secs(), second_mtime.as_secs());
+    assert_ne!(first_mtime, second_mtime);
+
+    let second = engine
+        .submit_upload(opts(), engine.cancel_token())
+        .await
+        .expect("second upload");
+    assert_eq!(second.uploaded.len(), 1);
+    assert_eq!(second.skipped_idempotent, 0);
+
+    let third = engine
+        .submit_upload(opts(), engine.cancel_token())
+        .await
+        .expect("third upload");
+    assert_eq!(third.skipped_idempotent, 1);
+    assert_eq!(cluster.sent_records().await.len(), 2);
 
     engine.shutdown().await.expect("shutdown");
     backend.shutdown().await;
@@ -739,5 +818,41 @@ async fn up_remove_keeps_a_shared_thumb_until_a_batch_of_this_run_sends_it() {
     assert_eq!(mixed.removed_files, vec![d_bin, d_thumb]);
 
     engine.shutdown().await.expect("shutdown");
+    backend.shutdown().await;
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn upload_finds_full_name_thumbnail_inside_non_utf8_directory() {
+    use std::ffi::OsStr;
+    use std::os::unix::ffi::OsStrExt as _;
+
+    let cluster = MockTelegramCluster::start().await;
+    cluster.seed_default_e2e().await;
+    let (tmp, engine, backend) = setup_engine(&cluster, AppConfig::default()).await;
+    let album = tmp.path().join(OsStr::from_bytes(b"album-\xff"));
+    std::fs::create_dir(&album).expect("create album directory");
+    let clip = album.join("clip.mp4");
+    let thumb = album.join("clip.mp4.thumb");
+    std::fs::write(&clip, synthetic_mp4_bytes(1280, 720, 1000, 4000)).expect("write video");
+    std::fs::write(&thumb, minimal_jpeg_bytes()).expect("write thumbnail");
+    let result = engine
+        .submit_upload(
+            UploadOptions {
+                paths: vec![clip],
+                chat: Some("testchannel".into()),
+                ..Default::default()
+            },
+            engine.cancel_token(),
+        )
+        .await
+        .expect("upload");
+    assert_eq!(result.uploaded.len(), 1);
+    assert_eq!(
+        result.uploaded[0].thumb_path.as_deref(),
+        Some(thumb.as_path())
+    );
+    assert!(cluster.sent_records().await[0].has_thumb);
+    engine.shutdown().await.expect("shutdown engine");
     backend.shutdown().await;
 }

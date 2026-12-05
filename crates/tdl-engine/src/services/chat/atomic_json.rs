@@ -1,40 +1,18 @@
-use std::fs::{File, OpenOptions};
-use std::io::{BufWriter, Write};
-use std::path::{Path, PathBuf};
+use std::fs::File;
+use std::path::Path;
 
-use tdl_core::TransferId;
+use tempfile::{Builder, TempPath};
 
 use crate::error::EngineError;
 
-pub(super) struct PartFileGuard {
-    path: PathBuf,
-    active: bool,
-}
-
-impl Drop for PartFileGuard {
-    fn drop(&mut self) {
-        if self.active {
-            let _ = std::fs::remove_file(&self.path);
-        }
-    }
-}
-
-pub(super) fn open_atomic_json_part(
-    output: &Path,
-) -> Result<(PathBuf, BufWriter<File>, PartFileGuard), EngineError> {
-    let (part_path, file, guard) = open_atomic_json_part_raw(output)?;
-    Ok((part_path, BufWriter::new(file), guard))
-}
-
-pub(super) fn open_atomic_json_part_raw(
-    output: &Path,
-) -> Result<(PathBuf, File, PartFileGuard), EngineError> {
-    if let Some(parent) = output.parent()
-        && !parent.as_os_str().is_empty()
-        && !parent.exists()
-    {
-        std::fs::create_dir_all(parent)
-            .map_err(|e| EngineError::from_io_with_path(parent.display().to_string(), e))?;
+pub(super) fn open_atomic_json_part(output: &Path) -> Result<(File, TempPath), EngineError> {
+    let dir = output
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    if !dir.exists() {
+        std::fs::create_dir_all(dir)
+            .map_err(|e| EngineError::from_io_with_path(dir.display().to_string(), e))?;
     }
     if let Ok(meta) = std::fs::symlink_metadata(output)
         && meta.file_type().is_symlink()
@@ -44,74 +22,63 @@ pub(super) fn open_atomic_json_part_raw(
             output.display()
         )));
     }
-
-    let file_name = output
-        .file_name()
-        .and_then(|s| s.to_str())
-        .ok_or_else(|| EngineError::UnsafePath("output path missing file name".to_string()))?;
-    let suffix = format!(".{}.part", TransferId::new().as_uuid().simple());
-    let max_prefix_bytes = 255usize.saturating_sub(1 + suffix.len());
-    let bounded_prefix = &file_name[..file_name.floor_char_boundary(max_prefix_bytes)];
-    let part_name = if bounded_prefix.is_empty() {
-        format!(".export{suffix}")
-    } else {
-        format!(".{bounded_prefix}{suffix}")
-    };
-    let part_path = match output.parent() {
-        Some(p) if !p.as_os_str().is_empty() => p.join(part_name),
-        _ => PathBuf::from(part_name),
-    };
-    let part_str = part_path.display().to_string();
-    let mut open_opts = OpenOptions::new();
-    open_opts.write(true).create_new(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt as _;
-        open_opts.mode(0o600);
+    if output.file_name().and_then(|s| s.to_str()).is_none() {
+        return Err(EngineError::UnsafePath(
+            "output path missing file name".to_string(),
+        ));
     }
-    let file = open_opts
-        .open(&part_path)
-        .map_err(|e| EngineError::from_io_with_path(&part_str, e))?;
-
-    Ok((
-        part_path.clone(),
-        file,
-        PartFileGuard {
-            path: part_path,
-            active: true,
-        },
-    ))
-}
-
-pub(super) fn finalize_atomic_json_part(
-    mut writer: BufWriter<File>,
-    part_path: &Path,
-    target_path: &Path,
-    guard: &mut PartFileGuard,
-) -> Result<(), EngineError> {
-    let part_str = part_path.display().to_string();
-    writer
-        .flush()
-        .map_err(|e| EngineError::from_io_with_path(&part_str, e))?;
-    let file = writer
-        .into_inner()
-        .map_err(|e| EngineError::Io(e.to_string()))?;
-    finalize_atomic_json_file(file, part_path, target_path, guard)
+    let prefix = format!(".export-{}", tdl_core::TransferId::new().as_uuid().simple());
+    Builder::new()
+        .prefix(&prefix)
+        .rand_bytes(0)
+        .suffix(".part")
+        .tempfile_in(dir)
+        .map(|temp| temp.into_parts())
+        .map_err(|e| EngineError::from_io_with_path(output.display().to_string(), e))
 }
 
 pub(super) fn finalize_atomic_json_file(
     file: File,
-    part_path: &Path,
-    target_path: &Path,
-    guard: &mut PartFileGuard,
+    part: TempPath,
+    output: &Path,
 ) -> Result<(), EngineError> {
-    let part_str = part_path.display().to_string();
     file.sync_all()
-        .map_err(|e| EngineError::from_io_with_path(&part_str, e))?;
+        .map_err(|e| EngineError::from_io_with_path(part.display().to_string(), e))?;
     drop(file);
+    part.persist(output)
+        .map_err(|e| EngineError::from_io_with_path(output.display().to_string(), e.error))
+}
 
-    std::fs::rename(part_path, target_path)
-        .map_err(|e| EngineError::from_io_with_path(target_path.display().to_string(), e))?;
-    guard.active = false;
-    Ok(())
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn abandoned_export_removes_stage_and_keeps_output() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let output = dir.path().join("export.json");
+        std::fs::write(&output, b"previous output").expect("old output");
+        let (file, part) = open_atomic_json_part(&output).expect("stage export");
+        let stage = part.to_path_buf();
+        assert!(stage.is_file());
+        drop(file);
+        drop(part);
+        assert!(!stage.exists());
+        assert_eq!(
+            std::fs::read(&output).expect("existing output"),
+            b"previous output"
+        );
+    }
+
+    #[test]
+    fn failed_export_rename_removes_stage() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let output = dir.path().join("export.json");
+        std::fs::create_dir(&output).expect("directory at output path");
+        let (file, part) = open_atomic_json_part(&output).expect("stage export");
+        let stage = part.to_path_buf();
+        finalize_atomic_json_file(file, part, &output).expect_err("cannot replace directory");
+        assert!(output.is_dir());
+        assert!(!stage.exists());
+    }
 }

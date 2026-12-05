@@ -144,14 +144,10 @@ async fn stream_range_slice(
                 BlockFetchSlot::Cached(cached) => break cached,
                 BlockFetchSlot::Waiter(mut rx) => {
                     let wait_fut = tokio::time::timeout(fetch_timeout, async {
-                        loop {
-                            if let Some(done) = rx.borrow_and_update().clone() {
-                                return Some(done);
-                            }
-                            if rx.changed().await.is_err() {
-                                return rx.borrow().clone();
-                            }
-                        }
+                        rx.wait_for(Option::is_some)
+                            .await
+                            .ok()
+                            .and_then(|bytes| bytes.clone())
                     });
                     let maybe_bytes = tokio::select! {
                         () = tx.closed() => {
@@ -162,7 +158,7 @@ async fn stream_range_slice(
                             return Ok(());
                         }
                         res = wait_fut => match res {
-                            Ok(Some(Some(bytes))) if bytes.len() == expected_block_len => Some(bytes),
+                            Ok(Some(bytes)) if bytes.len() == expected_block_len => Some(bytes),
                             Ok(_) => None,
                             Err(_) => return Err(ServeError::Http(format!(
                                 "chunk fetch timed out after {fetch_timeout:?} at offset {block_start}"

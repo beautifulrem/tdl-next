@@ -10,10 +10,10 @@ use tdl_core::{
     CompiledTemplate, FileTemplateContext, MediaDescriptor, Namespace, SafePath, TemplateRenderer,
     TransferId,
 };
-use tdl_protocol::{MessageSummary, PeerIdKind, PeerRefData};
+use tdl_protocol::PeerIdKind;
 use tokio::task::JoinSet;
 
-use crate::cancel::CancelToken;
+use crate::CancelToken;
 use crate::engine::{DestCollisionKey, EngineHandle, dest_collision_key};
 use crate::error::EngineError;
 use crate::events::{EngineEvent, NoticeLevel};
@@ -81,10 +81,10 @@ pub struct DownloadSummary {
     pub failed: Vec<(String, String)>,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug)]
 struct PlannedItem {
-    peer: PeerRefData,
-    msg: MessageSummary,
+    peer_id: i64,
+    msg_id: i32,
     media: MediaDescriptor,
     rel_path: PathBuf,
     final_safe: SafePath,
@@ -178,8 +178,8 @@ async fn execute_download_plan(
     cancel: &CancelToken,
 ) -> Result<DownloadSummary, EngineError> {
     struct CandidateItem {
-        peer: PeerRefData,
-        msg: MessageSummary,
+        peer_id: i64,
+        msg_id: i32,
         media: MediaDescriptor,
         rel_path: PathBuf,
         final_safe: SafePath,
@@ -274,18 +274,19 @@ async fn execute_download_plan(
                         m.media.as_ref().and_then(|med| med.mime_type.as_deref()),
                         size_opt,
                         opts.rewrite_ext,
-                    )?
+                    )
                 {
                     summary.skipped_existing += 1;
                     continue;
                 }
 
-                let media_desc = MediaDescriptor::try_from(m.clone())?;
+                let msg_id = m.id;
+                let media_desc = MediaDescriptor::try_from(m)?;
                 let det_id =
-                    compute_dl_task_id(&opts.namespace, &spec.peer, m.id, final_safe.as_path());
+                    compute_dl_task_id(&opts.namespace, &spec.peer, msg_id, final_safe.as_path());
                 candidates.push(CandidateItem {
-                    peer: spec.peer.clone(),
-                    msg: m,
+                    peer_id: spec.peer.id,
+                    msg_id,
                     media: media_desc,
                     rel_path,
                     final_safe,
@@ -323,7 +324,7 @@ async fn execute_download_plan(
                     ));
                     summary
                         .failed
-                        .push((format!("{}/{}", cand.peer.id, cand.msg.id), err.to_string()));
+                        .push((format!("{}/{}", cand.peer_id, cand.msg_id), err.to_string()));
                     if first_err.is_none() {
                         first_err = Some(err);
                     }
@@ -343,7 +344,7 @@ async fn execute_download_plan(
             ));
             summary
                 .failed
-                .push((format!("{}/{}", cand.peer.id, cand.msg.id), err.to_string()));
+                .push((format!("{}/{}", cand.peer_id, cand.msg_id), err.to_string()));
             if first_err.is_none() {
                 first_err = Some(err);
             }
@@ -351,8 +352,8 @@ async fn execute_download_plan(
         }
 
         planned.push(PlannedItem {
-            peer: cand.peer,
-            msg: cand.msg,
+            peer_id: cand.peer_id,
+            msg_id: cand.msg_id,
             media: cand.media,
             rel_path: cand.rel_path,
             final_safe: cand.final_safe,
@@ -372,19 +373,19 @@ async fn execute_download_plan(
     let concurrency = engine.config().app.limit.clamp(1, 64);
     let delay = engine.config().app.delay;
     let mut join_set: JoinSet<(String, Result<KernelDownloadResult, EngineError>)> = JoinSet::new();
-    let mut idx = 0usize;
+    let mut planned = planned.into_iter().enumerate();
     // Stops the items still running when the batch is canceled, without canceling the caller.
     let batch_cancel = cancel.child_token();
 
-    while idx < planned.len() || !join_set.is_empty() {
-        while join_set.len() < concurrency && idx < planned.len() {
+    loop {
+        while join_set.len() < concurrency {
+            let Some((idx, item)) = planned.next() else {
+                break;
+            };
             if cancel.is_cancelled() {
                 return Err(cancel_batch(&batch_cancel, &mut join_set).await);
             }
-            let item = planned[idx].clone();
-            idx += 1;
-
-            if !delay.is_zero() && idx > 1 {
+            if !delay.is_zero() && idx > 0 {
                 tokio::select! {
                     () = tokio::time::sleep(delay) => {}
                     () = cancel.cancelled() => {
@@ -400,7 +401,7 @@ async fn execute_download_plan(
             let rewrite_ext = opts.rewrite_ext;
             let lease = takeout_lease.clone();
             let item_cancel = batch_cancel.clone();
-            let item_key = format!("{}/{}", item.peer.id, item.msg.id);
+            let item_key = format!("{}/{}", item.peer_id, item.msg_id);
 
             join_set.spawn(async move {
                 let req = KernelDownloadRequest {
@@ -444,26 +445,27 @@ async fn execute_download_plan(
             });
         }
 
-        if let Some(joined) = join_set.join_next().await {
-            match joined {
-                Ok((_, Ok(res))) => summary.completed.push(res),
-                Ok((_, Err(EngineError::Canceled))) => {
-                    return Err(cancel_batch(&batch_cancel, &mut join_set).await);
+        let Some(joined) = join_set.join_next().await else {
+            break;
+        };
+        match joined {
+            Ok((_, Ok(res))) => summary.completed.push(res),
+            Ok((_, Err(EngineError::Canceled))) => {
+                return Err(cancel_batch(&batch_cancel, &mut join_set).await);
+            }
+            Ok((key, Err(err))) => {
+                summary.failed.push((key, err.to_string()));
+                if first_err.is_none() {
+                    first_err = Some(err);
                 }
-                Ok((key, Err(err))) => {
-                    summary.failed.push((key, err.to_string()));
-                    if first_err.is_none() {
-                        first_err = Some(err);
-                    }
-                }
-                Err(join_err) => {
-                    let msg = join_err.to_string();
-                    summary.failed.push(("task".to_string(), msg.clone()));
-                    if first_err.is_none() {
-                        first_err = Some(EngineError::Protocol(format!(
-                            "download failed for task: {msg}"
-                        )));
-                    }
+            }
+            Err(join_err) => {
+                let msg = join_err.to_string();
+                summary.failed.push(("task".to_string(), msg.clone()));
+                if first_err.is_none() {
+                    first_err = Some(EngineError::Protocol(format!(
+                        "download failed for task: {msg}"
+                    )));
                 }
             }
         }
@@ -575,10 +577,13 @@ pub(crate) async fn prepare_serve_session(
                 }
             }
         }
-        if entries.is_empty() && skipped_unknown_size > 0 {
-            return Err(EngineError::InvalidInput(
-                "no streamable media with known byte size found for serve".to_string(),
-            ));
+        if entries.is_empty() {
+            let msg = if skipped_unknown_size > 0 {
+                "no streamable media with known byte size found for serve"
+            } else {
+                "no downloadable media found for serve"
+            };
+            return Err(EngineError::InvalidInput(msg.to_string()));
         }
         Ok(())
     }

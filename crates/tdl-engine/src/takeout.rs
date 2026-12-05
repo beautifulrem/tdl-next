@@ -6,7 +6,7 @@ use tdl_protocol::{MtprotoBackend, ProtocolError, TakeoutConfig, TakeoutSessionI
 use tokio::sync::Mutex;
 use tokio::task::JoinHandle;
 
-use crate::cancel::CancelToken;
+use crate::CancelToken;
 use crate::error::EngineError;
 use crate::events::{EngineEvent, EngineEventBus, RateLimitKind};
 
@@ -46,64 +46,53 @@ impl TakeoutLease {
         self.id
     }
 
-    /// Explicitly finishes the takeout session if this is the last active lease (or forces finish).
+    /// Explicitly finishes the takeout session when this is the last active lease.
     pub async fn finish(mut self, success: bool) -> Result<(), EngineError> {
         self.explicitly_finished = true;
-        let prev = self.active_users.fetch_sub(1, Ordering::AcqRel);
-        if prev <= 1 {
-            let rx = {
-                let mut guard = self
-                    .cleanup_task
-                    .lock()
-                    .unwrap_or_else(|poisoned| poisoned.into_inner());
-                if !self.finished.swap(true, Ordering::AcqRel) {
-                    let id = self.id;
-                    let backend = Arc::clone(&self.backend);
-                    let (tx, rx) = tokio::sync::oneshot::channel();
-                    let handle = self.rt.spawn(async move {
-                        let res = backend.finish_takeout(id, success).await;
-                        let _ = tx.send(res);
-                    });
-                    guard.retain(|h| !h.is_finished());
-                    guard.push(handle);
-                    Some(rx)
-                } else {
-                    None
-                }
-            };
-            if let Some(rx) = rx {
-                return match rx.await {
-                    Ok(res) => Ok(res?),
-                    Err(_) => Err(EngineError::Canceled),
-                };
-            }
+        if let Some(rx) = self.release(Some(success)) {
+            rx.await.map_err(|_| EngineError::Canceled)??;
         }
         Ok(())
+    }
+
+    // Only explicit finish needs a receiver; drop still registers cleanup for the manager.
+    fn release(
+        &self,
+        success: Option<bool>,
+    ) -> Option<tokio::sync::oneshot::Receiver<Result<(), ProtocolError>>> {
+        if self.active_users.fetch_sub(1, Ordering::AcqRel) != 1 {
+            return None;
+        }
+        let mut guard = self.cleanup_task.lock().unwrap_or_else(|p| p.into_inner());
+        if self.finished.swap(true, Ordering::AcqRel) {
+            return None;
+        }
+        let (tx, rx) = if success.is_some() {
+            let (tx, rx) = tokio::sync::oneshot::channel();
+            (Some(tx), Some(rx))
+        } else {
+            (None, None)
+        };
+        let id = self.id;
+        let backend = Arc::clone(&self.backend);
+        let task = self.rt.spawn(async move {
+            let res = backend.finish_takeout(id, success.unwrap_or(false)).await;
+            if let Some(tx) = tx {
+                let _ = tx.send(res);
+            } else if let Err(err) = res {
+                tracing::warn!(takeout_id = id.0, error = %err, "fallback finish_takeout failed");
+            }
+        });
+        guard.retain(|h| !h.is_finished());
+        guard.push(task);
+        rx
     }
 }
 
 impl Drop for TakeoutLease {
     fn drop(&mut self) {
-        if self.explicitly_finished {
-            return;
-        }
-        let prev = self.active_users.fetch_sub(1, Ordering::AcqRel);
-        if prev <= 1 {
-            let mut guard = self
-                .cleanup_task
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
-            if !self.finished.swap(true, Ordering::AcqRel) {
-                let backend = Arc::clone(&self.backend);
-                let id = self.id;
-                let handle = self.rt.spawn(async move {
-                    if let Err(err) = backend.finish_takeout(id, false).await {
-                        tracing::warn!(takeout_id = id.0, error = %err, "fallback finish_takeout failed");
-                    }
-                });
-                guard.retain(|h| !h.is_finished());
-                guard.push(handle);
-            }
+        if !self.explicitly_finished {
+            self.release(None);
         }
     }
 }
@@ -172,12 +161,12 @@ impl TakeoutManager {
     /// and cooperatively retrying `TAKEOUT_INIT_DELAY_X`.
     pub async fn acquire(&self, cancel: &CancelToken) -> Result<TakeoutLease, EngineError> {
         loop {
-            if cancel.is_cancelled() {
-                return Err(EngineError::Canceled);
-            }
-
             let delay_secs = {
-                let mut guard = self.slot.lock().await;
+                let mut guard = tokio::select! {
+                    biased;
+                    () = cancel.cancelled() => return Err(EngineError::Canceled),
+                    guard = self.slot.lock() => guard,
+                };
                 if let Some(id) = guard.id
                     && !guard.finished.load(Ordering::Acquire)
                     && try_increment_nonzero(&guard.active_users)
@@ -275,5 +264,33 @@ impl Drop for TakeoutManager {
                 let _ = backend.finish_takeout(id, false).await;
             });
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn queued_takeout_acquire_returns_when_canceled() {
+        let manager = TakeoutManager::new(
+            Arc::new(tdl_testkit::InMemBackend::new(0)),
+            TakeoutConfig::default(),
+            EngineEventBus::new(32, Duration::ZERO),
+        );
+        let _initializing = manager.slot.lock().await;
+        let cancel = CancelToken::new();
+        let mut queued = std::pin::pin!(manager.acquire(&cancel));
+        assert!(
+            tokio::time::timeout(Duration::ZERO, queued.as_mut())
+                .await
+                .is_err()
+        );
+        cancel.cancel();
+        let err = tokio::time::timeout(Duration::from_secs(1), queued)
+            .await
+            .expect("queued caller must not wait for initialization")
+            .expect_err("acquire canceled");
+        assert!(err.is_canceled());
     }
 }

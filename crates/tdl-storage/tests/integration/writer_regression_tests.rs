@@ -6,6 +6,46 @@ use tdl_storage::{StorageHandle, StorageOptions};
 use tempfile::tempdir;
 
 #[tokio::test]
+async fn oversized_writer_queue_is_rejected_before_opening_sqlite() {
+    let tmp = tempdir().expect("tempdir");
+    let options = StorageOptions {
+        writer_queue_capacity: tokio::sync::Semaphore::MAX_PERMITS + 1,
+        ..StorageOptions::in_data_dir(tmp.path())
+    };
+    let path = options.db_path.clone();
+    let err = StorageHandle::open(options)
+        .await
+        .expect_err("oversized queue");
+    assert!(
+        matches!(err, tdl_storage::StorageError::Domain(tdl_core::CoreError::InvalidConfig(message)) if message.contains("writer_queue_capacity"))
+    );
+    assert!(!path.exists());
+}
+
+#[tokio::test]
+async fn unrepresentable_flush_interval_still_allows_explicit_flush() {
+    let tmp = tempdir().expect("tempdir");
+    let storage = StorageHandle::open(StorageOptions {
+        bitmap_flush_interval: Duration::MAX,
+        ..StorageOptions::in_data_dir(tmp.path())
+    })
+    .await
+    .expect("open");
+    let task = TransferTask::new(Namespace::default(), TransferKind::Download, 8192, 100);
+    storage
+        .upsert_task(&task)
+        .await
+        .expect("writer remains available");
+    storage
+        .mark_chunk_done(task.id, 8192, 0, 4096, None, 200)
+        .await
+        .expect("mark chunk");
+    storage.flush().await.expect("explicit flush");
+    assert_eq!(storage.metrics().total_bitmap_flushes, 1);
+    storage.shutdown().await.expect("shutdown");
+}
+
+#[tokio::test]
 async fn late_mark_chunk_done_on_deleted_task_never_poisons_writer_actor() {
     let tmp = tempdir().expect("tempdir");
     let opts = StorageOptions {

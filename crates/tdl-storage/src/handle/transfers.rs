@@ -1,4 +1,5 @@
 use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
 
 use tdl_core::{ChunkBitmap, MediaDescriptor, Namespace, TransferId, TransferState, TransferTask};
 
@@ -54,14 +55,18 @@ impl StorageHandle {
         if ids.is_empty() {
             return Ok(HashMap::new());
         }
-        let unique_ids: Vec<TransferId> = {
+        let id_strings = {
             let mut seen = HashSet::with_capacity(ids.len());
-            ids.iter().copied().filter(|id| seen.insert(*id)).collect()
+            Arc::new(
+                ids.iter()
+                    .filter(|&&id| seen.insert(id))
+                    .map(ToString::to_string)
+                    .collect::<Vec<_>>(),
+            )
         };
-        let id_strings: Vec<String> = unique_ids.iter().map(ToString::to_string).collect();
         self.read_consistent(
             || {
-                let ids_clone = id_strings.clone();
+                let ids_clone = Arc::clone(&id_strings);
                 move |conn| query_tasks_by_ids(conn, &ids_clone)
             },
             |mut tasks, overlay| {
@@ -81,12 +86,11 @@ impl StorageHandle {
         state: Option<TransferState>,
     ) -> Result<Vec<TransferTask>, StorageError> {
         let ns_filter = namespace.map(|n| n.as_str().to_string());
-        let state_filter = state.map(|s| transfer_state_to_str(s).to_string());
+        let state_filter = state.map(transfer_state_to_str);
         self.read_consistent(
             || {
                 let ns_q = ns_filter.clone();
-                let st_q = state_filter.clone();
-                move |conn| query_list_tasks(conn, ns_q.as_deref(), st_q.as_deref())
+                move |conn| query_list_tasks(conn, ns_q.as_deref(), state_filter)
             },
             |mut tasks, overlay| {
                 for t in &mut tasks {

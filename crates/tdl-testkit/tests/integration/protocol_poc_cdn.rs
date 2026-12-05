@@ -205,6 +205,7 @@ async fn poc_13_set_proxy_updates_media_lane_pool_main_handle_for_foreign_dc() {
         .await
         .expect("initial direct RPC");
 
+    let old_home = backend.acquire_lane(1).await.expect("original home lane");
     let socks = MockSocks5Proxy::start(Some(("u2".into(), "p2".into()))).await;
     backend
         .set_proxy(
@@ -242,6 +243,25 @@ async fn poc_13_set_proxy_updates_media_lane_pool_main_handle_for_foreign_dc() {
     let dc2_log = cluster.dc2_media.metrics().await.request_log;
     assert!(dc1_log.iter().any(|r| r.constructor_id == 0xe5bf_ffcd)); // auth.exportAuthorization
     assert!(dc2_log.iter().any(|r| r.constructor_id == 0xa57a_7dad)); // auth.importAuthorization
+
+    let new_home = backend
+        .acquire_lane(1)
+        .await
+        .expect("replacement home lane");
+    assert_eq!(old_home.lane_index, new_home.lane_index);
+    assert_ne!(old_home.session_id_tag, new_home.session_id_tag);
+    let stale = backend
+        .get_file_chunk(&old_home, &loc, 0, 65_536, false, false, None)
+        .await;
+    assert!(
+        matches!(stale, Err(ProtocolError::TransientDisconnect(_))),
+        "got {stale:?}"
+    );
+    let chunk = backend
+        .get_file_chunk(&new_home, &loc, 0, 65_536, false, false, None)
+        .await
+        .expect("replacement home lane works");
+    assert_eq!(chunk.bytes, payload);
 
     backend.shutdown().await;
 }

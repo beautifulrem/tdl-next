@@ -1,6 +1,6 @@
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
-use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
 
 use tdl_core::{Namespace, TransferId, TransferState, TransferTask};
@@ -11,7 +11,7 @@ use tdl_storage::{
 };
 use tokio::sync::{Mutex, broadcast};
 
-use crate::cancel::CancelToken;
+use crate::CancelToken;
 use crate::config::EngineConfig;
 use crate::error::EngineError;
 use crate::events::{DcPoolTelemetry, EngineEvent, EngineEventBus, EngineSnapshot};
@@ -56,10 +56,9 @@ pub(crate) struct EngineInner {
     pub(crate) bus: EngineEventBus,
     pub(crate) root_cancel: CancelToken,
     active_tasks: StdMutex<HashMap<TransferId, Arc<TaskControl>>>,
-    active_destinations: StdMutex<HashSet<DestCollisionKey>>,
+    active_download_paths: StdMutex<HashSet<DestCollisionKey>>,
     takeout_manager: Mutex<Option<(TakeoutConfig, Arc<TakeoutManager>)>>,
-    ntp_offset_ms: AtomicI64,
-    ntp_synced: AtomicBool,
+    ntp_offset_ms: Option<i64>,
 }
 
 impl std::fmt::Debug for EngineInner {
@@ -86,6 +85,13 @@ impl EngineHandle {
         media_pool: Arc<dyn MediaPool>,
     ) -> Result<Self, EngineError> {
         config.app.validate()?;
+        if config.event_channel_capacity > usize::MAX / 2 {
+            return Err(EngineError::InvalidInput(format!(
+                "event_channel_capacity must be at most {}, got {}",
+                usize::MAX / 2,
+                config.event_channel_capacity
+            )));
+        }
         let bus = EngineEventBus::new(
             config.event_channel_capacity,
             config.disk.progress_emit_interval,
@@ -97,9 +103,12 @@ impl EngineHandle {
             bus.clone(),
         ));
         let kernel = TransferKernel::new(config.clone(), storage.clone(), Arc::clone(&pool));
-        let should_sync_ntp = config.app.ntp_server.is_some();
+        let ntp_offset_ms = match config.app.ntp_server.as_deref() {
+            Some(server) => Some(backend.ntp_offset(server).await?),
+            None => None,
+        };
 
-        let handle = Self {
+        Ok(Self {
             inner: Arc::new(EngineInner {
                 config,
                 storage,
@@ -110,18 +119,11 @@ impl EngineHandle {
                 bus,
                 root_cancel: CancelToken::new(),
                 active_tasks: StdMutex::new(HashMap::new()),
-                active_destinations: StdMutex::new(HashSet::new()),
+                active_download_paths: StdMutex::new(HashSet::new()),
                 takeout_manager: Mutex::new(None),
-                ntp_offset_ms: AtomicI64::new(0),
-                ntp_synced: AtomicBool::new(false),
+                ntp_offset_ms,
             }),
-        };
-
-        if should_sync_ntp {
-            handle.sync_ntp_offset().await?;
-        }
-
-        Ok(handle)
+        })
     }
 
     /// Returns the engine configuration.
@@ -314,8 +316,9 @@ impl EngineHandle {
         let Some(ctrl) = ctrl else {
             return false;
         };
-        ctrl.force_cancel_terminal
-            .store(terminal, Ordering::Release);
+        if terminal {
+            ctrl.force_cancel_terminal.store(true, Ordering::Release);
+        }
         ctrl.cancel.cancel();
         true
     }
@@ -487,23 +490,9 @@ impl EngineHandle {
         crate::services::chat::export_users(self, opts, &cancel).await
     }
 
-    /// Queries the configured `--ntp` SNTP server (if any) and caches the clock offset.
-    async fn sync_ntp_offset(&self) -> Result<Option<i64>, EngineError> {
-        let Some(ref server) = self.inner.config.app.ntp_server else {
-            return Ok(None);
-        };
-        let offset_ms = self.inner.backend.ntp_offset(server).await?;
-        self.inner.ntp_offset_ms.store(offset_ms, Ordering::Release);
-        self.inner.ntp_synced.store(true, Ordering::Release);
-        Ok(Some(offset_ms))
-    }
-
-    /// Returns the last synchronized NTP clock offset in milliseconds, if `sync_ntp_offset` ran.
+    /// Returns the NTP clock offset in milliseconds measured at startup, if configured.
     pub fn ntp_offset_ms(&self) -> Option<i64> {
-        self.inner
-            .ntp_synced
-            .load(Ordering::Acquire)
-            .then(|| self.inner.ntp_offset_ms.load(Ordering::Acquire))
+        self.inner.ntp_offset_ms
     }
 
     /// Refuses login/import when the active namespace is already signed in.
@@ -622,7 +611,7 @@ impl EngineHandle {
         opts: UpdateOptions,
         cancel: &CancelToken,
     ) -> Result<UpdateCheckResult, EngineError> {
-        crate::services::update::check_update(self, opts, cancel).await
+        crate::services::update::check_update(&self.config().app, opts, cancel).await
     }
 
     /// Downloads, SHA-256 + Ed25519 verifies, safely extracts, and atomically swaps an update binary.
@@ -631,6 +620,12 @@ impl EngineHandle {
         opts: UpdateOptions,
         cancel: &CancelToken,
     ) -> Result<UpdateApplyResult, EngineError> {
-        crate::services::update::apply_update(self, opts, cancel).await
+        crate::services::update::apply_update_with_events(
+            &self.config().app,
+            opts,
+            cancel,
+            Some(self.bus()),
+        )
+        .await
     }
 }

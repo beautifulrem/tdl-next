@@ -1,3 +1,4 @@
+use std::collections::hash_map::Entry;
 use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -5,7 +6,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use tdl_core::{TransferId, TransferKind, TransferState, TransferTask};
 
 use super::{EngineHandle, EngineInner, TaskControl};
-use crate::cancel::CancelToken;
+use crate::CancelToken;
+use crate::disk::StagingPaths;
 use crate::error::EngineError;
 use crate::scheduler::{
     KernelDownloadRequest, KernelDownloadResult, KernelUploadRequest, UploadedFileHandle,
@@ -30,18 +32,21 @@ pub(crate) fn dest_collision_key(path: &Path) -> DestCollisionKey {
     }
 }
 
-struct ActiveDestGuard {
+struct ActiveDownloadPathsGuard {
     inner: Arc<EngineInner>,
-    key: DestCollisionKey,
+    keys: [DestCollisionKey; 2],
 }
 
-impl Drop for ActiveDestGuard {
+impl Drop for ActiveDownloadPathsGuard {
     fn drop(&mut self) {
-        self.inner
-            .active_destinations
+        let mut active = self
+            .inner
+            .active_download_paths
             .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .remove(&self.key);
+            .unwrap_or_else(|e| e.into_inner());
+        for key in &self.keys {
+            active.remove(key);
+        }
     }
 }
 
@@ -50,70 +55,73 @@ impl Drop for ActiveDestGuard {
 struct ActiveTaskGuard<'a> {
     inner: &'a EngineInner,
     task_id: TransferId,
-    ctrl: Arc<TaskControl>,
 }
 
 impl<'a> ActiveTaskGuard<'a> {
-    fn register(inner: &'a EngineInner, task_id: TransferId, ctrl: Arc<TaskControl>) -> Self {
-        inner
-            .active_tasks
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .insert(task_id, Arc::clone(&ctrl));
-        Self {
-            inner,
-            task_id,
-            ctrl,
-        }
+    fn register(
+        inner: &'a EngineInner,
+        task_id: TransferId,
+        ctrl: Arc<TaskControl>,
+    ) -> Result<Self, EngineError> {
+        let mut tasks = inner.active_tasks.lock().unwrap_or_else(|e| e.into_inner());
+        let Entry::Vacant(entry) = tasks.entry(task_id) else {
+            return Err(EngineError::InvalidInput(format!(
+                "task {task_id} already has an active transfer in progress"
+            )));
+        };
+        entry.insert(ctrl);
+        Ok(Self { inner, task_id })
     }
 }
 
 impl Drop for ActiveTaskGuard<'_> {
     fn drop(&mut self) {
-        let mut tasks = self
-            .inner
+        self.inner
             .active_tasks
             .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        // A later run of the same task may have replaced this registration.
-        if tasks
-            .get(&self.task_id)
-            .is_some_and(|ctrl| Arc::ptr_eq(ctrl, &self.ctrl))
-        {
-            tasks.remove(&self.task_id);
-        }
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&self.task_id);
     }
 }
 
 impl EngineHandle {
-    fn acquire_active_dest_guard(&self, dest: &Path) -> Result<ActiveDestGuard, EngineError> {
-        let key = dest_collision_key(dest);
-        let inserted = self
+    fn acquire_active_download_paths(
+        &self,
+        paths: &StagingPaths,
+    ) -> Result<ActiveDownloadPathsGuard, EngineError> {
+        let final_path = paths.final_path.as_path();
+        let part_path = paths.part_path.as_path();
+        let keys = [
+            dest_collision_key(final_path),
+            dest_collision_key(part_path),
+        ];
+        let mut active = self
             .inner
-            .active_destinations
+            .active_download_paths
             .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .insert(key.clone());
-        if !inserted {
-            return Err(EngineError::InvalidInput(format!(
-                "destination '{}' already has an active download in progress",
-                dest.display()
-            )));
+            .unwrap_or_else(|e| e.into_inner());
+        for (path, key) in [final_path, part_path].into_iter().zip(&keys) {
+            if active.contains(key) {
+                return Err(EngineError::InvalidInput(format!(
+                    "download path '{}' is already in use by an active download",
+                    path.display()
+                )));
+            }
         }
-        Ok(ActiveDestGuard {
+        active.extend(keys.iter().cloned());
+        Ok(ActiveDownloadPathsGuard {
             inner: Arc::clone(&self.inner),
-            key,
+            keys,
         })
     }
 
     /// Executes a kernel download with cooperative cancellation and persistent `.part` / bitmap tracking.
     pub async fn run_download(
         &self,
-        mut req: KernelDownloadRequest,
+        req: KernelDownloadRequest,
         cancel: CancelToken,
     ) -> Result<KernelDownloadResult, EngineError> {
         let task_id = req.task_id.unwrap_or_default();
-        req.task_id = Some(task_id);
 
         let resolved_paths = crate::disk::resolve_download_paths(
             &req.base_dir,
@@ -121,9 +129,11 @@ impl EngineHandle {
             task_id,
             req.create_base_dir,
         )?;
-        let _dest_guard = self.acquire_active_dest_guard(resolved_paths.final_path.as_path())?;
+        let _paths_guard = self.acquire_active_download_paths(&resolved_paths)?;
         self.run_tracked_task(task_id, cancel, |task_cancel| {
-            self.inner.kernel.execute_download(req, task_cancel)
+            self.inner
+                .kernel
+                .execute_download(req, task_id, resolved_paths, task_cancel)
         })
         .await
     }
@@ -157,7 +167,7 @@ impl EngineHandle {
             cancel: task_cancel.clone(),
             force_cancel_terminal: AtomicBool::new(false),
         });
-        let registration = ActiveTaskGuard::register(&self.inner, task_id, Arc::clone(&ctrl));
+        let _registration = ActiveTaskGuard::register(&self.inner, task_id, Arc::clone(&ctrl))?;
 
         let mut op = std::pin::pin!(op(task_cancel.clone()));
         let res = tokio::select! {
@@ -168,8 +178,6 @@ impl EngineHandle {
                 op.await
             }
         };
-        drop(registration);
-
         if matches!(res, Err(EngineError::Canceled)) {
             self.finalize_forced_cancel(task_id, &ctrl).await;
         }

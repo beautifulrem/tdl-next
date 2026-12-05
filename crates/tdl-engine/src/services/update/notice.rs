@@ -18,7 +18,7 @@ use super::client::{
     build_release_url, build_update_http_client, fetch_release_metadata, has_custom_update_base,
 };
 use super::{UPDATE_REPO_NAME, UPDATE_REPO_OWNER};
-use crate::cancel::CancelToken;
+use crate::CancelToken;
 use crate::error::EngineError;
 
 /// The file in the data directory that caches the last check and the user's answers.

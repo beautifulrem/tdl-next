@@ -86,6 +86,17 @@ fn parses_go_durations_and_env_overrides() {
 }
 
 #[test]
+fn fractional_minutes_and_hours_keep_whole_nanoseconds() {
+    for (input, expected) in [
+        ("0.00000000009m", Duration::from_nanos(5)),
+        ("0.0000000000005h", Duration::from_nanos(1)),
+        ("1.00000000009m0.999ns", Duration::new(60, 5)),
+    ] {
+        assert_eq!(parse_go_duration(input).expect(input), expected, "{input}");
+    }
+}
+
+#[test]
 fn env_bool_accepts_the_documented_spellings_only() {
     for raw in ["1", "true", "YES", " on "] {
         assert!(parse_env_bool(raw, "TDLN_X").expect(raw), "{raw}");

@@ -1,7 +1,7 @@
 use std::collections::HashMap;
 use std::path::PathBuf;
 
-use rusqlite::{Connection, OptionalExtension, params};
+use rusqlite::{Connection, OptionalExtension, params, params_from_iter};
 use tdl_core::{ChunkBitmap, Namespace, TransferId, TransferKind, TransferTask};
 use tdl_protocol::{SnapshotChannelState, SnapshotUpdatesState};
 
@@ -61,9 +61,7 @@ pub(crate) fn query_tasks_by_ids(
             .join(",");
         let sql = format!("{} WHERE t.id IN ({placeholders});", task_select!());
         let mut stmt = conn.prepare(&sql)?;
-        let params_refs: Vec<&dyn rusqlite::ToSql> =
-            chunk.iter().map(|s| s as &dyn rusqlite::ToSql).collect();
-        let mut rows = stmt.query(params_refs.as_slice())?;
+        let mut rows = stmt.query(params_from_iter(chunk))?;
         while let Some(row) = rows.next()? {
             let raw = row_to_raw_task(row)?;
             let task = raw_task_to_domain(raw)?;

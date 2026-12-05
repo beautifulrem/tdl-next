@@ -5,7 +5,7 @@ use std::io::BufReader;
 use tdl_core::{ExportStreamParser, LinkTarget, MessageSourceInput, parse_message_source};
 use tdl_protocol::{MessageSummary, PeerIdKind, PeerRefData, TakeoutSessionId};
 
-use crate::cancel::CancelToken;
+use crate::CancelToken;
 use crate::engine::EngineHandle;
 use crate::error::EngineError;
 use crate::services::{expand_grouped_messages, peer_kind_tag, retry_on_flood};

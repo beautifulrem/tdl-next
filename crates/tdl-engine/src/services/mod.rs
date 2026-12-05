@@ -21,7 +21,7 @@ use tdl_core::{LinkTarget, TransferId, parse_peer_url};
 use tdl_protocol::{MessageSummary, PeerIdKind, PeerRefData, ProtocolError};
 use uuid::Uuid;
 
-use crate::cancel::CancelToken;
+use crate::CancelToken;
 use crate::engine::EngineHandle;
 use crate::error::EngineError;
 use crate::rate_limit::flood_retry_budget_exhausted;

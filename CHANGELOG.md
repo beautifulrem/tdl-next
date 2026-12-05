@@ -9,9 +9,18 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 ### Added
 
 - `docs/agent-skill/SKILL.md`, a model-invoked skill that gives coding agents (Claude Code, Codex, and others) the common `tdln` recipes, the rule that global flags precede the subcommand, and a troubleshooting table, so they stop guessing flags when asked to move Telegram media. `docs/README.md` and `docs/zh/README.md` index it.
+- `tdln --version` and `-V` print `tdln <version>` while keeping `tdln version` and `tdln update -v/--version <TAG>`.
+- `tdln doctor --strict` exits with code `1` when checks are unhealthy while still writing the full text or JSON report.
+- `TDLN_BACKUP_PASSPHRASE` passes a backup or recovery passphrase without putting it in command-line arguments (its value stays hidden in `--help`, and an empty value exits with code `2`).
 
 ### Fixed
 
+- `tdln dl --serve` rejects download-only filter, album grouping, and overwrite flags (`--group`, `--mime`, `-i`, `-e`, `--min-size`, `--max-size`, `--desc`, `--rewrite-ext`, `--skip-same`, `--continue`, `--restart`, `--overwrite`), requires `--serve` when `--port` is given, and exits with code `2` when no downloadable media matches.
+- `tdln login` rejects `--account-index` with `--user-id` and desktop-only flags under `-T qr` or `-T code`. Non-interactive `tdln login -T desktop` exits with code `2` on EOF when more than one Desktop account is present instead of importing the first one.
+- `tdln chat export` rejects passing `--topic` and `--reply` together.
+- Empty interactive passphrases on `tdln backup --encrypt` and missing passphrases for non-TTY `tdln recover` on encrypted archives now exit with code `2` instead of storage error `5`.
+- `tdln update` without `--yes` exits with code `2` on confirmation EOF instead of silently exiting `0` with empty stdout, and writes a clear result when declined.
+- `tdln login -T qr` skips reprinting unchanged QR token URLs on every 500 ms poll.
 - `FLOOD_PREMIUM_WAIT`, Telegram's speed limit for accounts without Premium, no longer counts toward the flood-wait retry limit. Downloads, uploads, and `dl --serve` reads wait it out and carry on, as Telegram's API docs require, instead of failing with a rate-limit error after a few waits on one chunk. Plain `FLOOD_WAIT` keeps its limit.
 
 ## [0.1.6] - 2026-12-01

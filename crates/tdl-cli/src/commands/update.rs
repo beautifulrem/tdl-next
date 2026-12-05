@@ -3,17 +3,16 @@ use std::sync::atomic::AtomicI32;
 
 use tdl_core::AppConfig;
 use tdl_engine::{
-    CancelToken, InstallChannel, UpdateCheckResult, UpdateNotifier, UpdateOptions,
-    update_check_disabled_by_env,
+    CancelToken, InstallChannel, UpdateCheckResult, UpdateNotifier, UpdateOptions, apply_update,
+    check_update, update_check_disabled_by_env,
 };
 
 use crate::cli::{NotifySwitch, UpdateArgs};
-use crate::commands::{run_cancellable, shutdown_after_run, spawn_cancel_watcher};
-use crate::config::bootstrap_ephemeral;
+use crate::commands::{interrupted_signal, run_cancellable, spawn_cancel_watcher};
 use crate::exit_code::{CliError, CliExit};
 use crate::notice::current_channel;
 use crate::output::{OutputConfig, write_json, write_stdout_line};
-use crate::prompt::prompt_confirm_cancellable;
+use crate::prompt::prompt_confirm_or_eof_cancellable;
 use crate::style::{Outcome, Paint};
 
 pub async fn run(
@@ -29,7 +28,6 @@ pub async fn run(
 
     let cancel = CancelToken::new();
     let local_sig = spawn_cancel_watcher(cancel.clone(), sig_num);
-    let boot = bootstrap_ephemeral(app, &cancel, &local_sig).await?;
 
     let mut opts = UpdateOptions {
         target_version: args.version,
@@ -41,8 +39,7 @@ pub async fn run(
     let res: Result<CliExit, CliError> = async {
         if args.dry_run {
             let check =
-                run_cancellable(&cancel, &local_sig, boot.engine.check_update(opts, &cancel))
-                    .await?;
+                run_cancellable(&cancel, &local_sig, check_update(&app, opts, &cancel)).await?;
             if output.json || output.jsonl {
                 write_json(&output, &check)?;
             } else {
@@ -80,7 +77,7 @@ pub async fn run(
                 let check = run_cancellable(
                     &cancel,
                     &local_sig,
-                    boot.engine.check_update(opts.clone(), &cancel),
+                    check_update(&app, opts.clone(), &cancel),
                 )
                 .await?;
                 report_managed(&output, &check, &channel)?;
@@ -91,14 +88,14 @@ pub async fn run(
                 let check = run_cancellable(
                     &cancel,
                     &local_sig,
-                    boot.engine.check_update(opts.clone(), &cancel),
+                    check_update(&app, opts.clone(), &cancel),
                 )
                 .await?;
                 if !check.update_available && !args.force {
                     report_up_to_date(&output, &check)?;
                     false
                 } else {
-                    let confirmed = prompt_confirm_cancellable(
+                    let confirmed = prompt_confirm_or_eof_cancellable(
                         &format!(
                             "Update tdln {} -> {}? [y/N]: ",
                             check.current_version, check.latest_version
@@ -107,11 +104,31 @@ pub async fn run(
                         &local_sig,
                     )
                     .await?;
-                    if confirmed {
-                        // Pin exact confirmed tag to avoid TOCTOU release drift and `/releases` fallback.
-                        opts.target_version = Some(check.latest_version);
+                    match confirmed {
+                        Some(true) => {
+                            // Pin exact confirmed tag to avoid TOCTOU release drift and `/releases` fallback.
+                            opts.target_version = Some(check.latest_version);
+                            true
+                        }
+                        Some(false) => {
+                            if output.json || output.jsonl {
+                                write_json(&output, &check)?;
+                            } else {
+                                write_stdout_line(&Paint::stdout(&output).receipt(
+                                    Outcome::Partial,
+                                    "Update canceled",
+                                    &[format!("latest {}", check.latest_version)],
+                                ))?;
+                            }
+                            false
+                        }
+                        None => {
+                            return Err(CliError::Usage(
+                                "update requires confirmation; pass --yes to apply or --dry-run to inspect"
+                                    .to_string(),
+                            ));
+                        }
                     }
-                    confirmed
                 }
             };
 
@@ -119,8 +136,7 @@ pub async fn run(
                 Ok(CliExit::Ok)
             } else {
                 let apply =
-                    run_cancellable(&cancel, &local_sig, boot.engine.apply_update(opts, &cancel))
-                        .await?;
+                    run_cancellable(&cancel, &local_sig, apply_update(&app, opts, &cancel)).await?;
                 if output.json || output.jsonl {
                     write_json(&output, &apply)?;
                 } else if apply.updated {
@@ -145,7 +161,12 @@ pub async fn run(
     }
     .await;
 
-    shutdown_after_run(boot, &local_sig, res).await
+    if res.is_ok()
+        && let Some(sig) = interrupted_signal(&local_sig)
+    {
+        return Err(CliError::Signal(sig));
+    }
+    res
 }
 
 fn report_up_to_date(output: &OutputConfig, check: &UpdateCheckResult) -> Result<(), CliError> {

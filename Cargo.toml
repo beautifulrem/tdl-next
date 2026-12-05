@@ -68,6 +68,7 @@ rustls = { version = "0.23", default-features = false, features = ["ring", "std"
 rustls-native-certs = "0.8"
 rustls-pki-types = "1"
 tokio-socks = "0.5"
+tokio-util = { version = "0.7.20", default-features = false }
 futures-util = "0.3"
 async-trait = "0.1"
 

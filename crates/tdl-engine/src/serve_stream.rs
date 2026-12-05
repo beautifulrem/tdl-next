@@ -10,7 +10,7 @@ use tdl_protocol::{
 };
 use tokio::sync::{Mutex, RwLock};
 
-use crate::cancel::CancelToken;
+use crate::CancelToken;
 use crate::error::EngineError;
 use crate::pool::DcPoolCoordinator;
 use crate::rate_limit::flood_retry_budget_exhausted;

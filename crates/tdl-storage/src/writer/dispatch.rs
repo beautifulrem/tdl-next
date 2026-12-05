@@ -159,7 +159,7 @@ pub(super) fn handle_immediate_command(
             reply,
         } => {
             finish_write(
-                import_prepared_tx(conn, &items, now_ms),
+                import_prepared_tx(conn, items, now_ms),
                 reply,
                 cfg,
                 sidecar_ready,

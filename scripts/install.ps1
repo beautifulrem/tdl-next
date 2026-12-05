@@ -57,6 +57,11 @@ $Location = if ($InstallDir) {
 if (-not (Test-Path -LiteralPath $Location)) {
     New-Item -ItemType Directory -Path $Location -Force | Out-Null
 }
+$TargetBin = Join-Path $Location "$BinName.exe"
+if (Test-Path -LiteralPath $TargetBin -PathType Container) {
+    Write-Host "Installation target '$TargetBin' is a directory." -ForegroundColor Red
+    exit 1
+}
 
 # Verify writability
 $ProbeFile = Join-Path $Location (".tdln-write-probe-" + [Guid]::NewGuid().ToString("N"))
@@ -182,7 +187,6 @@ try {
         exit 1
     }
 
-    $TargetBin = Join-Path $Location "$BinName.exe"
     Copy-Item -LiteralPath $ExtractedBin -Destination $TargetBin -Force
 
     # Update User PATH unless installing to machine-wide ProgramFiles as Admin

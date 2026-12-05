@@ -17,6 +17,8 @@ set -euo pipefail
 REPO="beautifulrem/tdl-next"
 WORKFLOW="npm-publish.yml"
 STAGE_DIR="${STAGE_DIR:-npm_stage}"
+[[ "$STAGE_DIR" = /* ]] || STAGE_DIR="$PWD/$STAGE_DIR"
+
 # Platform packages first so the launcher's optionalDependencies resolve on install.
 PACKAGES=(
   tdl-next-darwin-arm64
@@ -52,8 +54,8 @@ for pkg in "${PACKAGES[@]}"; do
   fi
   # A first publish always becomes `latest`. npm >= 11 refuses pre-release versions
   # without an explicit --tag, so pass it explicitly.
-  echo "Publishing $pkg $(node -p "require('./$dir/package.json').version") (dist-tag: latest)..."
-  npm publish "./$dir" --access public --tag latest
+  echo "Publishing $pkg (dist-tag: latest)..."
+  npm publish "$dir" --access public --tag latest
 done
 
 echo "== 2/2 Trust $REPO / $WORKFLOW as the publisher"

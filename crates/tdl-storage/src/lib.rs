@@ -28,6 +28,7 @@ pub use models::{
     CachedPeerRecord, DcEndpointRecord, NamespaceRecord, ReconcileReport, StorageMetrics,
     StorageOptions, TransferHistoryEntry, compute_part_header_crc32,
 };
+pub use reconcile::validate_part_for_resume;
 pub use secrets::{
     AccountCredentials, SecretBackendKind, SecretBackendMode, SecretBackendStatus, SecretStore,
     ServeAuthToken,

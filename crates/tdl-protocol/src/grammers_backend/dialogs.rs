@@ -197,7 +197,7 @@ impl GrammersBackend {
             }
             offset_id = next_id;
             offset_date = next_date;
-            offset_peer = to_input_peer(&last_peer)?;
+            offset_peer = to_input_peer(&last_peer);
         }
 
         Ok(out)
@@ -209,7 +209,7 @@ impl GrammersBackend {
     ) -> Result<Vec<ForumTopicSummary>, ProtocolError> {
         let handle = self.home_handle().await?;
         let home_dc = self.session.home_dc_id();
-        let input_peer = to_input_peer(peer)?;
+        let input_peer = to_input_peer(peer);
 
         let mut out = Vec::new();
         let mut seen_offsets: HashSet<(i32, i32, i32)> = HashSet::new();

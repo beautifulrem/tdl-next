@@ -7,7 +7,7 @@ use tdl_protocol::TakeoutSessionId;
 use tokio::sync::watch;
 
 type BlockKey = (i64, i32, u64);
-type InFlightReceiver = watch::Receiver<Option<Option<Bytes>>>;
+type InFlightReceiver = watch::Receiver<Option<Bytes>>;
 
 #[derive(Debug, Default)]
 struct CacheInner {
@@ -59,8 +59,7 @@ impl CacheInner {
 #[derive(Debug)]
 struct CacheState {
     lru: CacheInner,
-    in_flight: HashMap<BlockKey, (u64, InFlightReceiver)>,
-    next_gen: u64,
+    in_flight: HashMap<BlockKey, InFlightReceiver>,
 }
 
 pub(crate) enum BlockFetchSlot {
@@ -72,8 +71,7 @@ pub(crate) enum BlockFetchSlot {
 pub(crate) struct InFlightLeaderGuard {
     state: Arc<StdMutex<CacheState>>,
     key: BlockKey,
-    gen_id: u64,
-    tx: watch::Sender<Option<Option<Bytes>>>,
+    tx: watch::Sender<Option<Bytes>>,
     completed: bool,
 }
 
@@ -82,33 +80,21 @@ impl InFlightLeaderGuard {
         {
             let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
             st.lru.insert(self.key, data.clone());
-            if st
-                .in_flight
-                .get(&self.key)
-                .is_some_and(|(g, _)| *g == self.gen_id)
-            {
-                st.in_flight.remove(&self.key);
-            }
+            st.in_flight.remove(&self.key);
+            self.completed = true;
         }
-        self.completed = true;
-        let _ = self.tx.send(Some(Some(data)));
+        let _ = self.tx.send(Some(data));
     }
 }
 
 impl Drop for InFlightLeaderGuard {
     fn drop(&mut self) {
         if !self.completed {
-            {
-                let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
-                if st
-                    .in_flight
-                    .get(&self.key)
-                    .is_some_and(|(g, _)| *g == self.gen_id)
-                {
-                    st.in_flight.remove(&self.key);
-                }
-            }
-            let _ = self.tx.send(Some(None));
+            self.state
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .in_flight
+                .remove(&self.key);
         }
     }
 }
@@ -127,7 +113,6 @@ impl ServerChunkCache {
             state: Arc::new(StdMutex::new(CacheState {
                 lru: CacheInner::new(cap_bytes),
                 in_flight: HashMap::new(),
-                next_gen: 1,
             })),
         }
     }
@@ -146,17 +131,14 @@ impl ServerChunkCache {
         {
             return BlockFetchSlot::Cached(cached);
         }
-        if let Some((_, rx)) = st.in_flight.get(&key) {
+        if let Some(rx) = st.in_flight.get(&key) {
             return BlockFetchSlot::Waiter(rx.clone());
         }
-        let gen_id = st.next_gen;
-        st.next_gen = st.next_gen.wrapping_add(1);
         let (tx, rx) = watch::channel(None);
-        st.in_flight.insert(key, (gen_id, rx));
+        st.in_flight.insert(key, rx);
         BlockFetchSlot::Leader(InFlightLeaderGuard {
             state: Arc::clone(&self.state),
             key,
-            gen_id,
             tx,
             completed: false,
         })
@@ -248,5 +230,45 @@ mod tests {
         assert_eq!(cache.get(200, 111, 0).as_ref(), Some(&a));
         assert!(cache.get(2001, 11, 0).is_none());
         assert_eq!(cache.get(3000, 1, 0).as_ref(), Some(&c));
+    }
+
+    #[tokio::test]
+    async fn dropped_block_leader_releases_waiters_and_allows_retry() {
+        let cache = ServerChunkCache::new(0);
+        let BlockFetchSlot::Leader(leader) = cache.acquire_block_slot(1, 1, 0, 2) else {
+            panic!("first request must lead");
+        };
+        let BlockFetchSlot::Waiter(mut abandoned) = cache.acquire_block_slot(1, 1, 0, 2) else {
+            panic!("second request must wait");
+        };
+        drop(leader);
+        assert!(
+            tokio::time::timeout(
+                std::time::Duration::from_secs(5),
+                abandoned.wait_for(Option::is_some)
+            )
+            .await
+            .expect("abandoned wait")
+            .is_err()
+        );
+        let BlockFetchSlot::Leader(retry) = cache.acquire_block_slot(1, 1, 0, 2) else {
+            panic!("abandoned block must allow retry");
+        };
+        let BlockFetchSlot::Waiter(mut recovered) = cache.acquire_block_slot(1, 1, 0, 2) else {
+            panic!("request must join retry");
+        };
+        let bytes = Bytes::from_static(b"ok");
+        retry.complete(bytes.clone());
+        assert_eq!(
+            tokio::time::timeout(
+                std::time::Duration::from_secs(5),
+                recovered.wait_for(Option::is_some)
+            )
+            .await
+            .expect("recovered wait")
+            .expect("final value")
+            .as_ref(),
+            Some(&bytes)
+        );
     }
 }

@@ -105,23 +105,20 @@ pub(crate) async fn recover(
 ) -> Result<RecoverReport, EngineError> {
     let cap_bytes = opts
         .max_uncompressed_bytes
-        .unwrap_or(MAX_BACKUP_UNCOMPRESSED_BYTES)
-        .min(MAX_BACKUP_UNCOMPRESSED_BYTES);
-    let file_path = opts.file.clone();
-    let passphrase = opts.passphrase.clone();
-    let bundle = tokio::task::spawn_blocking(move || -> Result<_, EngineError> {
-        Ok(BackupManager::read_backup(
-            &file_path,
-            passphrase.as_deref().map(String::as_str),
+        .unwrap_or(MAX_BACKUP_UNCOMPRESSED_BYTES);
+    let bundle = tokio::task::spawn_blocking(move || {
+        BackupManager::read_backup(
+            &opts.file,
+            opts.passphrase.as_deref().map(String::as_str),
             cap_bytes,
-        )?)
+        )
     })
     .await
     .map_err(|e| EngineError::Io(format!("backup read task panicked: {e}")))??;
-    let report =
+    Ok(
         BackupManager::import_bundle(engine.storage(), engine.secrets(), &bundle, now_unix_ms())
-            .await?;
-    Ok(report)
+            .await?,
+    )
 }
 
 fn resolve_backup_dst(raw: &Path) -> Result<PathBuf, EngineError> {

@@ -1,6 +1,11 @@
 from __future__ import annotations
 
+import hashlib
+import io
+import platform
+import shutil
 import subprocess
+import tarfile
 import time
 from pathlib import Path
 from typing import TYPE_CHECKING
@@ -32,11 +37,18 @@ _REPO_ROOT = Path(__file__).resolve().parents[3]
 def test_f24_t1_update_dry_run_targets_beautifulrem_latest(
     runner: TdlRunner, sandbox: Sandbox
 ) -> None:
-    """`tdl update --dry-run` queries `/repos/beautifulrem/tdl-next/releases/latest` without downloading."""
+    """Dry run uses the release API without downloading or creating temporary state."""
+    unusable_temp = sandbox.root / "not-a-directory"
+    unusable_temp.write_text("not a directory", encoding="utf-8")
     with MockUpdateServer(tag_name="v9.9.9") as srv:
         res = runner.run(
             ["update", "--dry-run"],
-            env={"TDLN_UPDATE_BASE_URL": srv.base_url},
+            env={
+                "TDLN_UPDATE_BASE_URL": srv.base_url,
+                "TMPDIR": str(unusable_temp),
+                "TMP": str(unusable_temp),
+                "TEMP": str(unusable_temp),
+            },
             check=True,
         )
 
@@ -145,6 +157,73 @@ def test_f24_t1_install_scripts_syntax_and_f24_contract() -> None:
     assert "beautifulrem" in ps1_text and "tdln" in ps1_text
     assert "tdln_checksums.txt" in ps1_text
     assert "sha256" in ps1_text.lower()
+
+
+@pytest.mark.parametrize(
+    "target_is_directory", [False, True], ids=["replace-file", "reject-directory"]
+)
+def test_f24_t1_unix_installer_replaces_only_a_file(
+    sandbox: Sandbox, target_is_directory: bool
+) -> None:
+    os_name = {"Darwin": "MacOS", "Linux": "Linux"}.get(platform.system())
+    machine = platform.machine()
+    arch = (
+        "64bit"
+        if machine in ("x86_64", "amd64")
+        else "arm64"
+        if machine == "arm64" or machine.startswith("aarch64")
+        else None
+    )
+    if not os_name or not arch or not shutil.which("curl"):
+        pytest.skip("requires a supported Unix platform and curl")
+
+    version = "v9.9.9"
+    remote = sandbox.root / "release-server"
+    assets = remote / "beautifulrem" / "tdl-next" / "releases" / "download" / version
+    assets.mkdir(parents=True)
+    payload = b"#!/bin/sh\necho mock-tdln\n"
+    archive = assets / f"tdln_{os_name}_{arch}.tar.gz"
+    with tarfile.open(archive, "w:gz") as tar:
+        member = tarfile.TarInfo("tdln")
+        member.size = len(payload)
+        member.mode = 0o755
+        tar.addfile(member, io.BytesIO(payload))
+    digest = hashlib.sha256(archive.read_bytes()).hexdigest()
+    (assets / "tdln_checksums.txt").write_text(
+        f"{digest}  {archive.name}\n", encoding="ascii"
+    )
+
+    install_dir = sandbox.root / "install directory"
+    install_dir.mkdir()
+    target = install_dir / "tdln"
+    if target_is_directory:
+        target.mkdir()
+    else:
+        target.write_bytes(b"previous executable")
+    result = subprocess.run(
+        [
+            "sh",
+            str(_REPO_ROOT / "scripts" / "install.sh"),
+            "--version",
+            version,
+            "--dir",
+            str(install_dir),
+        ],
+        env=sandbox.env({"TDLN_DOWNLOAD_BASE_URL": remote.as_uri()}),
+        capture_output=True,
+        text=True,
+        timeout=15,
+    )
+    if target_is_directory:
+        assert result.returncode != 0, result.stdout
+        assert "is a directory" in result.stderr
+        assert target.is_dir()
+        assert not list(target.iterdir())
+    else:
+        assert result.returncode == 0, result.stdout + result.stderr
+        assert target.read_bytes() == payload
+        assert target.stat().st_mode & 0o777 == 0o755
+    assert list(install_dir.iterdir()) == [target]
 
 
 def test_f24_t1_notice_after_a_command_offers_the_release_and_installs_it(

@@ -14,7 +14,7 @@ use zeroize::{Zeroize as _, Zeroizing};
 use crate::error::StorageError;
 use crate::fs_sec::{atomic_write_secure, reject_symlink_entry};
 use crate::handle::StorageHandle;
-use crate::models::{CachedPeerRecord, DcEndpointRecord};
+use crate::models::{CachedPeerRecord, DcEndpointRecord, NamespaceRecord};
 use crate::queries::{query_all_namespaces, query_dc_endpoints, query_peers, query_updates_state};
 use crate::secrets::{
     AccountCredentials, SecretStore, decode_auth_keys_b64, derive_argon2_key, encode_auth_keys_b64,
@@ -32,6 +32,7 @@ pub const MAX_BACKUP_UNCOMPRESSED_BYTES: usize = 64 * 1024 * 1024;
 const ENCRYPTED_BACKUP_MAGIC: &[u8; 8] = b"TDLNBK01";
 const LEGACY_ENCRYPTED_BACKUP_MAGIC: &[u8; 8] = b"TDLBK1\0\0";
 const ENCRYPTED_BACKUP_HEADER_LEN: usize = 8 + 32 + 12; // magic(8) + salt(32) + nonce(12)
+const ENCRYPTED_BACKUP_TAG_LEN: usize = 16;
 
 /// Returns `true` if `prefix` matches the encrypted `.backup.tdln.enc` magic (or legacy `TDLBK1\0\0`).
 pub fn has_encrypted_backup_magic(prefix: &[u8; 8]) -> bool {
@@ -197,7 +198,10 @@ impl BackupManager {
             let pass = passphrase
                 .filter(|s| !s.is_empty())
                 .ok_or(StorageError::BackupAuthFailed)?;
-            let max_encrypted_rest = cap_bytes.saturating_add(1024);
+            let total_hdr_rest = ENCRYPTED_BACKUP_HEADER_LEN - prefix.len();
+            let max_encrypted_rest =
+                (total_hdr_rest + zstd::compress_bound(cap_bytes) + ENCRYPTED_BACKUP_TAG_LEN)
+                    .max(cap_bytes + 1024);
             let mut rest = Vec::new();
             file.by_ref()
                 .take((max_encrypted_rest as u64).saturating_add(1))
@@ -207,8 +211,7 @@ impl BackupManager {
                     limit_bytes: cap_bytes,
                 });
             }
-            let total_hdr_rest = ENCRYPTED_BACKUP_HEADER_LEN - 8;
-            if rest.len() < total_hdr_rest + 16 {
+            if rest.len() < total_hdr_rest + ENCRYPTED_BACKUP_TAG_LEN {
                 return Err(StorageError::BackupAuthFailed);
             }
             let salt = &rest[0..32];
@@ -241,12 +244,18 @@ impl BackupManager {
     }
 
     /// Writes a backup archive atomically with `0o600` permissions (`0o700` parent dir).
+    /// The uncompressed JSON must fit within the reader's [`MAX_BACKUP_UNCOMPRESSED_BYTES`] limit.
     pub fn write_backup(
         bundle: &NamespaceBackupBundle,
         dst: &Path,
         options: &BackupOptions,
     ) -> Result<(), StorageError> {
         let json = Zeroizing::new(Self::encode_bundle_json(bundle)?);
+        if json.len() > MAX_BACKUP_UNCOMPRESSED_BYTES {
+            return Err(StorageError::BackupTooLarge {
+                limit_bytes: MAX_BACKUP_UNCOMPRESSED_BYTES,
+            });
+        }
         let level = if options.compression_level == 0 {
             3
         } else {
@@ -388,7 +397,9 @@ impl BackupManager {
         })
     }
 
-    /// Validates and imports a [`NamespaceBackupBundle`] into SQLite + [`SecretStore`].
+    /// Validates and imports a backup into SQLite and the [`SecretStore`]. Once started,
+    /// applying the import or rolling back its secret writes continues even if the caller
+    /// stops waiting.
     ///
     /// Stages and validates all entries in memory before mutating either [`SecretStore`] or SQLite,
     /// rolling back [`SecretStore`] snapshots on any SQLite failure.
@@ -399,87 +410,88 @@ impl BackupManager {
         now_ms: i64,
     ) -> Result<RecoverReport, StorageError> {
         let staged = stage_bundle_import(bundle)?;
-        let secrets_import = secrets.clone();
-        let (report, prepared_items, rollback_snapshots) = run_secret_blocking(move || {
+        let storage = storage.clone();
+        let secrets = secrets.clone();
+        let rt = tokio::runtime::Handle::current();
+        run_secret_blocking(move || {
             let mut report = RecoverReport::default();
             let mut rollback_snapshots: Vec<(Namespace, Option<AccountCredentials>)> = Vec::new();
             let mut prepared_items: Vec<PreparedNamespaceImport> = Vec::with_capacity(staged.len());
 
             for item in staged {
-                let ns = item.namespace.clone();
-                let prepared_session = if let Some(creds) = item.credentials {
-                    match secrets_import.store_account_returning_previous(&creds) {
-                        Ok(prev) => rollback_snapshots.push((ns.clone(), prev)),
+                let namespace = item.namespace;
+                report.peers_imported += item.peers.len();
+                report.namespaces_imported.push(namespace.clone());
+                let prepared = if let Some(creds) = item.credentials {
+                    match secrets.store_account_returning_previous(&creds) {
+                        Ok(prev) => rollback_snapshots.push((namespace.clone(), prev)),
                         Err(e) => {
-                            rollback_secrets(&secrets_import, rollback_snapshots);
+                            rollback_secrets(&secrets, rollback_snapshots);
                             return Err(e);
                         }
                     }
                     report.sessions_imported += 1;
-                    Some(PreparedSessionMeta {
-                        app_kind: item.app_kind.clone(),
-                        api_id: item.api_id,
-                        home_dc: item.home_dc,
-                        user_id: item.user_id,
-                        username: item.username.clone(),
-                        first_name: item.first_name.clone(),
-                        last_name: item.last_name.clone(),
-                        is_bot: item.is_bot,
-                        overwrite_profile_fields: true,
-                        secret_ref: secrets_import.secret_ref_for(&ns),
-                        dc_endpoints: item.dc_endpoints.clone(),
-                        updates_state: item.updates_state.clone().unwrap_or_default(),
-                    })
+                    PreparedNamespaceImport::WithSession {
+                        session: PreparedSessionMeta {
+                            app_kind: item.app_kind,
+                            api_id: item.api_id,
+                            home_dc: item.home_dc,
+                            user_id: item.user_id,
+                            username: item.username,
+                            first_name: item.first_name,
+                            last_name: item.last_name,
+                            is_bot: item.is_bot,
+                            overwrite_profile_fields: true,
+                            secret_ref: secrets.secret_ref_for(&namespace),
+                            dc_endpoints: item.dc_endpoints,
+                            updates_state: item.updates_state.unwrap_or_default(),
+                        },
+                        namespace,
+                        peers: item.peers,
+                    }
                 } else {
-                    match secrets_import.delete_account_returning_previous(&ns) {
+                    match secrets.delete_account_returning_previous(&namespace) {
                         Ok(prev) => {
                             if prev.is_some() {
-                                rollback_snapshots.push((ns.clone(), prev));
+                                rollback_snapshots.push((namespace.clone(), prev));
                             }
                         }
                         Err(e) => {
-                            rollback_secrets(&secrets_import, rollback_snapshots);
+                            rollback_secrets(&secrets, rollback_snapshots);
                             return Err(e);
                         }
                     }
-                    None
+                    PreparedNamespaceImport::WithoutSession {
+                        record: NamespaceRecord {
+                            namespace,
+                            app_kind: item.app_kind,
+                            api_id: item.api_id,
+                            home_dc: item.home_dc,
+                            user_id: item.user_id,
+                            username: item.username,
+                            first_name: item.first_name,
+                            last_name: item.last_name,
+                            is_bot: item.is_bot,
+                            secret_ref: None,
+                            created_at_ms: now_ms,
+                            updated_at_ms: now_ms,
+                        },
+                        dc_endpoints: item.dc_endpoints,
+                        peers: item.peers,
+                        updates_state: item.updates_state,
+                    }
                 };
-
-                report.peers_imported += item.peers.len();
-                report.namespaces_imported.push(ns.clone());
-
-                prepared_items.push(PreparedNamespaceImport {
-                    namespace: ns,
-                    app_kind: item.app_kind,
-                    api_id: item.api_id,
-                    home_dc: item.home_dc,
-                    user_id: item.user_id,
-                    username: item.username,
-                    first_name: item.first_name,
-                    last_name: item.last_name,
-                    is_bot: item.is_bot,
-                    session: prepared_session,
-                    dc_endpoints: item.dc_endpoints,
-                    peers: item.peers,
-                    updates_state: item.updates_state,
-                });
+                prepared_items.push(prepared);
             }
 
-            Ok((report, prepared_items, rollback_snapshots))
+            // Keep the writer reply and rollback with the blocking vault writes on cancellation.
+            if let Err(err) = rt.block_on(storage.import_prepared_atomic(prepared_items, now_ms)) {
+                rollback_secrets(&secrets, rollback_snapshots);
+                return Err(err);
+            }
+            Ok(report)
         })
-        .await?;
-
-        if let Err(err) = storage.import_prepared_atomic(prepared_items, now_ms).await {
-            let secrets_rb = secrets.clone();
-            let _ = run_secret_blocking(move || {
-                rollback_secrets(&secrets_rb, rollback_snapshots);
-                Ok(())
-            })
-            .await;
-            return Err(err);
-        }
-
-        Ok(report)
+        .await
     }
 }
 
@@ -682,4 +694,67 @@ fn decompress_bounded_zstd<R: Read>(
         });
     }
     BackupManager::parse_bundle_json(&buf)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::future::poll_fn;
+    use std::task::Poll;
+    use std::time::Duration;
+
+    use super::*;
+    use crate::SecretBackendMode;
+    use crate::fs_sec::open_secure_rw;
+
+    #[tokio::test]
+    async fn canceled_import_finishes_vault_and_sqlite_write() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let storage = StorageHandle::open_in_dir(dir.path())
+            .await
+            .expect("open storage");
+        let secrets = SecretStore::open(dir.path(), SecretBackendMode::EncryptedFileOnly)
+            .expect("open vault");
+        let lock = open_secure_rw(&dir.path().join("vault.lock")).expect("open lock file");
+        lock.lock().expect("hold vault lock");
+        let ns = Namespace::new("restored").expect("namespace");
+        let bundle = BackupManager::parse_bundle_json(
+            br#"{
+            "version": 1,
+            "namespaces": {
+                "restored": {
+                    "app_kind": "custom", "api_id": 123456, "app_hash": "fixture-hash", "home_dc": 1
+                }
+            }
+        }"#,
+        )
+        .expect("parse fixture");
+        let mut import = Box::pin(BackupManager::import_bundle(
+            &storage, &secrets, &bundle, 100,
+        ));
+        poll_fn(|cx| {
+            assert!(
+                import.as_mut().poll(cx).is_pending(),
+                "vault lock must block import"
+            );
+            Poll::Ready(())
+        })
+        .await;
+        drop(import);
+        lock.unlock().expect("release vault lock");
+        let committed = tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                if let Some(record) = storage.get_namespace(&ns).await.expect("read namespace") {
+                    break record;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await;
+        let creds = secrets.load_account(&ns).expect("background vault write");
+        let record = committed
+            .expect("SQLite must commit after the vault write despite the canceled caller");
+        assert_eq!(record.api_id, Some(creds.app_id));
+        assert_eq!(record.secret_ref, Some(secrets.secret_ref_for(&ns)));
+        storage.shutdown().await.expect("shutdown");
+    }
 }

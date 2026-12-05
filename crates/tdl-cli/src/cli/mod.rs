@@ -11,9 +11,9 @@ pub use args::*;
 #[command(
     name = "tdln",
     bin_name = "tdln",
+    version,
     about = "Telegram transfer toolkit (TDL Next)",
     long_about = "TDL Next — pure-Rust Telegram downloader, uploader, forwarder, chat exporter, HTTP range server, and fullscreen TUI.",
-    disable_version_flag = true,
     propagate_version = false,
     arg_required_else_help = true
 )]

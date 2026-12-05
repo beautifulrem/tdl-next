@@ -38,11 +38,20 @@ pub struct LoginArgs {
     pub passcode: Option<String>,
 
     /// Non-interactive tdata account index (0-based)
-    #[arg(long = "account-index", value_name = "INDEX", value_parser = super::parse_count::<u32>)]
+    #[arg(
+        long = "account-index",
+        conflicts_with = "user_id",
+        value_name = "INDEX",
+        value_parser = super::parse_count::<u32>
+    )]
     pub account_index: Option<u32>,
 
     /// Non-interactive tdata user ID
-    #[arg(long = "user-id", value_name = "USER_ID")]
+    #[arg(
+        long = "user-id",
+        conflicts_with = "account_index",
+        value_name = "USER_ID"
+    )]
     pub user_id: Option<i64>,
 
     /// Log out of Telegram Desktop after importing tdata without prompting
@@ -187,13 +196,30 @@ pub struct DownloadArgs {
 
     /// Serve resolved media over authenticated localhost HTTP byte-range server
     #[cfg(feature = "serve")]
-    #[arg(long = "serve")]
+    #[arg(
+        long = "serve",
+        conflicts_with_all = [
+            "include",
+            "exclude",
+            "mime",
+            "min_size",
+            "max_size",
+            "rewrite_ext",
+            "skip_same",
+            "desc",
+            "group",
+            "continue_resume",
+            "restart",
+            "overwrite",
+        ]
+    )]
     pub serve: bool,
 
     /// Port for `--serve` HTTP server (bound to 127.0.0.1)
     #[cfg(feature = "serve")]
     #[arg(
         long = "port",
+        requires = "serve",
         default_value_t = 8080,
         value_name = "PORT",
         allow_negative_numbers = true,
@@ -388,6 +414,7 @@ pub struct ChatExportArgs {
     /// Export replies in a specific forum topic / thread ID
     #[arg(
         long = "topic",
+        conflicts_with = "reply",
         value_name = "ID",
         value_parser = clap::value_parser!(i32).range(0..)
     )]
@@ -396,6 +423,7 @@ pub struct ChatExportArgs {
     /// Alias for --topic
     #[arg(
         long = "reply",
+        conflicts_with = "topic",
         value_name = "ID",
         value_parser = clap::value_parser!(i32).range(0..)
     )]
@@ -476,7 +504,12 @@ pub struct BackupArgs {
     pub dst: Option<PathBuf>,
 
     /// Encrypt backup archive using a passphrase (.backup.tdln.enc)
-    #[arg(long = "passphrase", value_name = "PASSPHRASE")]
+    #[arg(
+        long = "passphrase",
+        env = "TDLN_BACKUP_PASSPHRASE",
+        hide_env_values = true,
+        value_name = "PASSPHRASE"
+    )]
     pub passphrase: Option<String>,
 
     /// Prompt for an encryption passphrase interactively
@@ -497,7 +530,12 @@ pub struct RecoverArgs {
     pub file: PathBuf,
 
     /// Decryption passphrase for encrypted backups
-    #[arg(long = "passphrase", value_name = "PASSPHRASE")]
+    #[arg(
+        long = "passphrase",
+        env = "TDLN_BACKUP_PASSPHRASE",
+        hide_env_values = true,
+        value_name = "PASSPHRASE"
+    )]
     pub passphrase: Option<String>,
 }
 
@@ -598,6 +636,10 @@ pub struct DoctorArgs {
         value_hint = ValueHint::Hostname
     )]
     pub ntp_probe: Option<String>,
+
+    /// Exit with status 1 when diagnostics report an unhealthy state
+    #[arg(long = "strict")]
+    pub strict: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]

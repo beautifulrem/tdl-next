@@ -112,6 +112,7 @@ pub(crate) fn current_channel() -> InstallChannel {
 
 /// A command's pending update notice.
 pub(crate) struct NoticeRun {
+    pending_at_start: Option<UpdateNotice>,
     notifier: UpdateNotifier,
     app: AppConfig,
     output: OutputConfig,
@@ -137,10 +138,12 @@ impl NoticeRun {
         if !notifier.applies() {
             return None;
         }
+        let pending_at_start = notifier.pending();
         if notifier.check_due() && spawn_check(app) {
             notifier.mark_check_started();
         }
         Some(Self {
+            pending_at_start,
             notifier,
             app: app.clone(),
             output: *output,
@@ -153,7 +156,14 @@ impl NoticeRun {
         if matches!(code, CliExit::SigHup | CliExit::SigInt | CliExit::SigTerm) {
             return;
         }
-        let Some(notice) = self.notifier.pending() else {
+        let Some(pending_at_start) = &self.pending_at_start else {
+            return;
+        };
+        let Some(notice) = self
+            .notifier
+            .pending()
+            .filter(|notice| notice == pending_at_start)
+        else {
             return;
         };
         let paint = Paint::stderr(&self.output);
@@ -393,6 +403,39 @@ mod tests {
             current: "0.1.6".to_string(),
             latest: "0.1.7".to_string(),
         }
+    }
+
+    #[tokio::test]
+    async fn a_release_discovered_mid_command_waits_for_the_next_run() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let app = AppConfig {
+            data_dir: tmp.path().to_path_buf(),
+            ..AppConfig::default()
+        };
+        let notifier = UpdateNotifier::new(app.clone(), "0.1.6", InstallChannel::Source);
+        let path = notifier.state_path().to_path_buf();
+        let run = NoticeRun {
+            pending_at_start: notifier.pending(),
+            notifier,
+            app: app.clone(),
+            output: tty(),
+        };
+        tdl_engine::NoticeState::update(&path, |state| state.latest = Some("0.1.7".into()));
+        run.finish(CliExit::Ok).await;
+        assert!(tdl_engine::NoticeState::load(&path).reminded.is_none());
+
+        let notifier = UpdateNotifier::new(app.clone(), "0.1.6", InstallChannel::Source);
+        let next = NoticeRun {
+            pending_at_start: notifier.pending(),
+            notifier,
+            app,
+            output: tty(),
+        };
+        next.finish(CliExit::Ok).await;
+        assert_eq!(
+            tdl_engine::NoticeState::load(&path).reminded.as_deref(),
+            Some("0.1.7")
+        );
     }
 
     #[test]

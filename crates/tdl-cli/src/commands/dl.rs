@@ -111,32 +111,30 @@ fn render_dl_summary_to<W1: Write, W2: Write>(
     stdout: &mut W1,
     stderr: &mut W2,
 ) -> Result<CliExit, CliError> {
-    let json_summary = DlSummaryJson {
-        completed: summary
-            .completed
-            .iter()
-            .map(|c| DlItemJson {
-                task_id: c.task_id.to_string(),
-                destination: c.destination.display().to_string(),
-                total_bytes: c.total_bytes,
-                resumed_bytes: c.resumed_bytes,
-            })
-            .collect(),
-        skipped_existing: summary.skipped_existing,
-        skipped_filtered: summary.skipped_filtered,
-        skipped_deleted: summary.skipped_deleted,
-        deleted_ids: summary.deleted_ids,
-        failed: summary
-            .failed
-            .iter()
-            .map(|(source, error)| DlFailedJson {
-                source: source.clone(),
-                error: error.clone(),
-            })
-            .collect(),
-    };
+    let has_failures = !summary.failed.is_empty();
 
     if output.json || output.jsonl {
+        let json_summary = DlSummaryJson {
+            completed: summary
+                .completed
+                .iter()
+                .map(|c| DlItemJson {
+                    task_id: c.task_id.to_string(),
+                    destination: c.destination.display().to_string(),
+                    total_bytes: c.total_bytes,
+                    resumed_bytes: c.resumed_bytes,
+                })
+                .collect(),
+            skipped_existing: summary.skipped_existing,
+            skipped_filtered: summary.skipped_filtered,
+            skipped_deleted: summary.skipped_deleted,
+            deleted_ids: summary.deleted_ids,
+            failed: summary
+                .failed
+                .into_iter()
+                .map(|(source, error)| DlFailedJson { source, error })
+                .collect(),
+        };
         if output.jsonl {
             for item in &json_summary.completed {
                 write_json_to(stdout, &output, item)?;
@@ -145,8 +143,8 @@ fn render_dl_summary_to<W1: Write, W2: Write>(
         write_json_to(stdout, &output, &json_summary)?;
     } else {
         let paint = Paint::stdout(&output);
-        let failed = json_summary.failed.len();
-        let outcome = if failed == 0 && !json_summary.completed.is_empty() {
+        let failed = summary.failed.len();
+        let outcome = if failed == 0 && !summary.completed.is_empty() {
             Outcome::Ok
         } else {
             Outcome::Partial
@@ -155,20 +153,16 @@ fn render_dl_summary_to<W1: Write, W2: Write>(
             stdout,
             &paint.receipt(
                 outcome,
-                &format!("Downloaded {}", count(json_summary.completed.len(), "file")),
+                &format!("Downloaded {}", count(summary.completed.len(), "file")),
                 &[
-                    nonzero(json_summary.completed.len(), |_| {
-                        format_binary_bytes(
-                            json_summary.completed.iter().map(|c| c.total_bytes).sum(),
-                        )
+                    nonzero(summary.completed.len(), |_| {
+                        format_binary_bytes(summary.completed.iter().map(|c| c.total_bytes).sum())
                     }),
-                    nonzero(json_summary.skipped_existing, |n| {
+                    nonzero(summary.skipped_existing, |n| {
                         format!("{n} already downloaded")
                     }),
-                    nonzero(json_summary.skipped_filtered, |n| {
-                        format!("{n} filtered out")
-                    }),
-                    nonzero(json_summary.skipped_deleted, |n| {
+                    nonzero(summary.skipped_filtered, |n| format!("{n} filtered out")),
+                    nonzero(summary.skipped_deleted, |n| {
                         format!("{n} deleted in Telegram")
                     }),
                     nonzero(failed, |n| format!("{n} failed")),
@@ -185,21 +179,21 @@ fn render_dl_summary_to<W1: Write, W2: Write>(
                     count(failed, "download")
                 ),
             )?;
-            for item in &json_summary.failed {
+            for (source, error) in &summary.failed {
                 write_diag_line(
                     stderr,
                     &format!(
                         "  {} {}  {}",
                         paint.ink(if paint.color { "✗" } else { "-" }, Ink::Err),
-                        item.source,
-                        paint.ink(&item.error, Ink::Dim)
+                        source,
+                        paint.ink(error, Ink::Dim)
                     ),
                 )?;
             }
         }
     }
 
-    if json_summary.failed.is_empty() {
+    if !has_failures {
         Ok(CliExit::Ok)
     } else {
         Ok(CliExit::General)

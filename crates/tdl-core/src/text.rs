@@ -119,28 +119,23 @@ pub fn tail_to_width(s: &str, max_width: usize) -> String {
     }
 
     let budget = max_width - 1;
-    let graphemes: Vec<&str> = clean.graphemes(true).collect();
-    let mut kept_rev: Vec<&str> = Vec::new();
+    let mut start = clean.len();
     let mut used_width = 0usize;
-
-    for &g in graphemes.iter().rev() {
+    for (idx, g) in clean.grapheme_indices(true).rev() {
         let gw = UnicodeWidthStr::width(g);
         if used_width + gw > budget {
             break;
         }
-        kept_rev.push(g);
         used_width += gw;
+        if !g.starts_with('\u{200D}') {
+            start = idx;
+        }
     }
 
-    while kept_rev.last().is_some_and(|g| g.starts_with('\u{200D}')) {
-        kept_rev.pop();
-    }
-
-    let mut out = String::with_capacity(max_width.saturating_mul(4));
+    let tail = &clean[start..];
+    let mut out = String::with_capacity('…'.len_utf8() + tail.len());
     out.push('…');
-    for g in kept_rev.into_iter().rev() {
-        out.push_str(g);
-    }
+    out.push_str(tail);
     out
 }
 
@@ -346,6 +341,8 @@ mod tests {
             }
         }
         assert_eq!(tail_to_width("short", 10), "short");
+        assert_eq!(tail_to_width("long 👩\u{200D}💻", 3), "…👩\u{200D}💻");
+        assert_eq!(tail_to_width("long 🇨🇳🇫🇷", 3), "…🇫🇷");
 
         let url = "tg://login?token=ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789abcdefg";
         let wrapped = wrap_to_width(url, 32);

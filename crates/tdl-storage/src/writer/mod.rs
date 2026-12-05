@@ -58,23 +58,21 @@ pub(crate) struct PreparedSessionMeta {
     pub(crate) updates_state: SnapshotUpdatesState,
 }
 
-pub(crate) struct PreparedNamespaceImport {
-    pub(crate) namespace: Namespace,
-    pub(crate) app_kind: String,
-    pub(crate) api_id: Option<i32>,
-    pub(crate) home_dc: i32,
-    pub(crate) user_id: Option<i64>,
-    pub(crate) username: Option<String>,
-    pub(crate) first_name: Option<String>,
-    pub(crate) last_name: Option<String>,
-    pub(crate) is_bot: bool,
-    pub(crate) session: Option<PreparedSessionMeta>,
-    pub(crate) dc_endpoints: Vec<DcEndpointRecord>,
-    pub(crate) peers: Vec<CachedPeerRecord>,
-    pub(crate) updates_state: Option<SnapshotUpdatesState>,
+pub(crate) enum PreparedNamespaceImport {
+    WithSession {
+        namespace: Namespace,
+        session: PreparedSessionMeta,
+        peers: Vec<CachedPeerRecord>,
+    },
+    WithoutSession {
+        record: NamespaceRecord,
+        dc_endpoints: Vec<DcEndpointRecord>,
+        peers: Vec<CachedPeerRecord>,
+        updates_state: Option<SnapshotUpdatesState>,
+    },
 }
 
-/// Upsert of a task's chunk bitmap, preserving any part-header CRC already stored.
+/// Upserts a chunk bitmap, preserving the old header CRC only while retaining progress.
 pub(super) const CHUNK_BITMAP_UPSERT_SQL: &str =
     "INSERT INTO chunk_bitmaps (task_id, total_size, completed_bytes, compact_ranges, part_header_crc32, updated_at_ms)
      VALUES (?1, ?2, ?3, ?4, ?5, ?6)
@@ -82,7 +80,7 @@ pub(super) const CHUNK_BITMAP_UPSERT_SQL: &str =
          total_size = excluded.total_size,
          completed_bytes = excluded.completed_bytes,
          compact_ranges = excluded.compact_ranges,
-         part_header_crc32 = COALESCE(excluded.part_header_crc32, chunk_bitmaps.part_header_crc32),
+         part_header_crc32 = COALESCE(excluded.part_header_crc32, CASE WHEN excluded.completed_bytes > 0 THEN chunk_bitmaps.part_header_crc32 END),
          updated_at_ms = excluded.updated_at_ms;";
 
 /// Append-only transfer-history row written when a task reaches a terminal state.

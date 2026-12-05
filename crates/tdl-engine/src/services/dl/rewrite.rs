@@ -28,14 +28,14 @@ pub(super) fn matches_existing_post_rewrite(
     mime_hint: Option<&str>,
     expected_size: Option<u64>,
     rewrite_ext: bool,
-) -> Result<bool, EngineError> {
+) -> bool {
     let exact_path = final_safe.as_path();
     if !rewrite_ext {
-        return Ok(file_matches_size(exact_path, expected_size));
+        return file_matches_size(exact_path, expected_size);
     }
 
     let Some(file_name) = exact_path.file_name().and_then(|s| s.to_str()) else {
-        return Ok(file_matches_size(exact_path, expected_size));
+        return file_matches_size(exact_path, expected_size);
     };
     let stem = Path::new(file_name)
         .file_stem()
@@ -43,28 +43,30 @@ pub(super) fn matches_existing_post_rewrite(
         .unwrap_or(file_name);
 
     let Some(parent) = exact_path.parent() else {
-        return Ok(file_matches_size(exact_path, expected_size));
+        return file_matches_size(exact_path, expected_size);
     };
     if !parent.exists() {
-        return Ok(false);
+        return false;
     }
 
     if let Some(m) = mime_hint {
         let pred_ext = mime::ext_for_mime(m);
         if !pred_ext.is_empty() {
             let candidate = parent.join(format!("{stem}{pred_ext}"));
-            if candidate != exact_path && std::fs::symlink_metadata(&candidate).is_ok() {
-                return Ok(file_matches_size(&candidate, expected_size));
+            if candidate != exact_path
+                && let Ok(meta) = std::fs::symlink_metadata(&candidate)
+            {
+                return metadata_matches_size(&meta, expected_size);
             }
         }
     }
 
     if file_matches_size(exact_path, expected_size) {
-        return Ok(true);
+        return true;
     }
 
     let Ok(entries) = std::fs::read_dir(parent) else {
-        return Ok(false);
+        return false;
     };
     let prefix = format!("{stem}.");
     for entry in entries.flatten() {
@@ -76,24 +78,19 @@ pub(super) fn matches_existing_post_rewrite(
             continue;
         }
         if (name == stem || name.starts_with(&prefix)) && file_matches_size(&p, expected_size) {
-            return Ok(true);
+            return true;
         }
     }
 
-    Ok(false)
+    false
 }
 
 fn file_matches_size(path: &Path, expected_size: Option<u64>) -> bool {
-    let Ok(meta) = std::fs::symlink_metadata(path) else {
-        return false;
-    };
-    if meta.file_type().is_symlink() || !meta.is_file() {
-        return false;
-    }
-    match expected_size {
-        Some(expected) => meta.len() == expected,
-        None => true,
-    }
+    std::fs::symlink_metadata(path).is_ok_and(|meta| metadata_matches_size(&meta, expected_size))
+}
+
+fn metadata_matches_size(meta: &std::fs::Metadata, expected_size: Option<u64>) -> bool {
+    meta.is_file() && expected_size.is_none_or(|expected| meta.len() == expected)
 }
 
 pub(super) fn maybe_rewrite_ext(

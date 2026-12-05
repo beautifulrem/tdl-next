@@ -3,6 +3,7 @@
 
 const { spawnSync } = require("node:child_process");
 const fs = require("node:fs");
+const os = require("node:os");
 const path = require("node:path");
 
 const PLATFORM_PACKAGES = {
@@ -17,7 +18,9 @@ const PLATFORM_PACKAGES = {
 function resolveBinaryPath() {
   const override = process.env.TDLN_BINARY_PATH;
   if (override && fs.existsSync(override)) {
-    return { binPath: override, fromPackage: false };
+    // spawnSync searches PATH for a bare name, but existsSync checked the current directory.
+    const binPath = path.basename(override) === override ? path.resolve(override) : override;
+    return { binPath, fromPackage: false };
   }
 
   const key = `${process.platform}-${process.arch}`;
@@ -63,8 +66,8 @@ if (child.error) {
 }
 
 if (child.signal) {
-  const sigMap = { SIGINT: 130, SIGTERM: 143 };
-  process.exit(sigMap[child.signal] ?? 1);
+  const signalNumber = os.constants.signals[child.signal];
+  process.exit(signalNumber ? 128 + signalNumber : 1);
 }
 
 process.exit(child.status ?? 1);

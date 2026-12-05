@@ -78,6 +78,60 @@ async fn unknown_size_cdn_download_with_partial_hashes_and_unaligned_length() {
 }
 
 #[tokio::test]
+async fn unknown_size_download_persists_completion_metadata() {
+    let cluster = MockTelegramCluster::start().await;
+    let (tmp, engine, backend) = setup_engine(&cluster, AppConfig::default()).await;
+    for (file_id, payload) in [(9201, Vec::new()), (9202, vec![7; 8192])] {
+        let loc = cluster.seed_file(file_id, payload.clone()).await;
+        let res = engine
+            .run_download(
+                download_request(
+                    tmp.path().join("stream"),
+                    MediaDescriptor {
+                        file_name: Some(format!("{file_id}.bin")),
+                        mime_type: None,
+                        size: None,
+                        location: loc,
+                        origin: OriginRef::Unknown,
+                        message_date: None,
+                        grouped_id: None,
+                        caption: None,
+                    },
+                ),
+                engine.cancel_token(),
+            )
+            .await
+            .expect("unknown-size download");
+        assert_eq!(std::fs::read(&res.destination).expect("read"), payload);
+        let task = engine
+            .get_task(res.task_id)
+            .await
+            .expect("get task")
+            .expect("task");
+        assert_eq!(task.state, TransferState::Completed);
+        assert_eq!(
+            task.media.expect("media").size,
+            payload.is_empty().then_some(0)
+        );
+        let (bitmap, crc) = engine
+            .storage()
+            .get_bitmap_with_crc(res.task_id)
+            .await
+            .expect("get bitmap")
+            .expect("bitmap");
+        assert_eq!(bitmap.total_size(), payload.len() as u64);
+        assert!(bitmap.is_complete());
+        assert_eq!(
+            crc,
+            (!payload.is_empty()).then(|| tdl_storage::compute_part_header_crc32(&payload[..4096]))
+        );
+    }
+    assert_eq!(engine.storage().metrics().total_bitmap_flushes, 0);
+    engine.shutdown().await.expect("shutdown");
+    backend.shutdown().await;
+}
+
+#[tokio::test]
 async fn non_4kib_aligned_hash_coverage_partial_falls_back_cleanly() {
     let cluster = MockTelegramCluster::start().await;
     let payload = MockTelegramCluster::deterministic_bytes(20_000, 0x51);

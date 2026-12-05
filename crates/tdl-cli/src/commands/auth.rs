@@ -48,6 +48,19 @@ pub async fn run_login(
         LoginTypeArg::Desktop
     };
 
+    if method != LoginTypeArg::Desktop
+        && (args.desktop.is_some()
+            || args.passcode.is_some()
+            || args.account_index.is_some()
+            || args.user_id.is_some()
+            || args.logout_desktop)
+    {
+        return Err(CliError::Usage(
+            "desktop-only options (--desktop, --passcode, --account-index, --user-id, --logout-desktop) require -T desktop"
+                .to_string(),
+        ));
+    }
+
     let cancel = CancelToken::new();
     let local_sig = spawn_cancel_watcher(cancel.clone(), sig_num);
     let boot = bootstrap(app.clone(), BootstrapPreset::Session, &cancel, &local_sig).await?;

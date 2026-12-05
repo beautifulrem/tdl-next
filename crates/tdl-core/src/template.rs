@@ -116,12 +116,12 @@ impl TemplateTransform {
         }
     }
 
-    fn apply(self, val: Cow<'_, str>) -> String {
+    fn apply<'a>(self, val: Cow<'a, str>) -> Cow<'a, str> {
         match self {
-            Self::Identity => val.into_owned(),
-            Self::Filenamify => tpl_filenamify(&val, None),
-            Self::Lower => val.to_lowercase(),
-            Self::Upper => val.to_uppercase(),
+            Self::Identity => val,
+            Self::Filenamify => Cow::Owned(tpl_filenamify(&val, None)),
+            Self::Lower => Cow::Owned(val.to_lowercase()),
+            Self::Upper => Cow::Owned(val.to_uppercase()),
         }
     }
 }
@@ -248,10 +248,10 @@ fn parse_action(body: &str) -> Result<TemplateSegment, CoreError> {
             "empty template action".to_string(),
         ));
     }
-    let tokens: Vec<&str> = body.split_whitespace().collect();
-    match tokens.as_slice() {
-        [tok] => {
-            if matches!(*tok, "filenamify" | "lower" | "upper") {
+    let mut tokens = body.split_whitespace();
+    match (tokens.next(), tokens.next(), tokens.next()) {
+        (Some(tok), None, None) => {
+            if matches!(tok, "filenamify" | "lower" | "upper") {
                 return Err(CoreError::TemplateError(format!(
                     "template helper '{tok}' requires 1 field argument"
                 )));
@@ -261,7 +261,7 @@ fn parse_action(body: &str) -> Result<TemplateSegment, CoreError> {
                 transform: TemplateTransform::Identity,
             })
         }
-        [helper, field] => Ok(TemplateSegment::Placeholder {
+        (Some(helper), Some(field), None) => Ok(TemplateSegment::Placeholder {
             field: TemplateField::parse(field)?,
             transform: TemplateTransform::parse(helper)?,
         }),

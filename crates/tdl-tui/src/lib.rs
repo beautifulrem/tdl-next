@@ -237,11 +237,31 @@ where
     B: ratatui::backend::Backend,
     B::Error: std::fmt::Display,
 {
+    let start = tokio::time::Instant::now();
     let tick_dur = app.config.tick_rate.max(Duration::from_millis(16));
     let metrics_dur = app.config.metrics_poll_rate.max(Duration::from_millis(200));
-    let mut tick_interval = tokio::time::interval(tick_dur);
-    let mut metrics_interval =
-        tokio::time::interval_at(tokio::time::Instant::now() + metrics_dur, metrics_dur);
+    let invalid_period = |name| {
+        TuiError::Io(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            format!("{name} exceeds the monotonic clock range"),
+        ))
+    };
+    // Tokio schedules the following tick while delivering the current one.
+    start
+        .checked_add(tick_dur)
+        .and_then(|next| next.checked_add(Duration::from_millis(5)))
+        .ok_or_else(|| invalid_period("tick_rate"))?;
+    let metrics_start = start
+        .checked_add(metrics_dur)
+        .filter(|first| {
+            first
+                .checked_add(metrics_dur)
+                .and_then(|next| next.checked_add(Duration::from_millis(5)))
+                .is_some()
+        })
+        .ok_or_else(|| invalid_period("metrics_poll_rate"))?;
+    let mut tick_interval = tokio::time::interval_at(start, tick_dur);
+    let mut metrics_interval = tokio::time::interval_at(metrics_start, metrics_dur);
     // The first tick fires at once and paints the first frame inside the loop, so a failing
     // draw returns through the caller's worker shutdown.
     let mut dirty = true;
@@ -447,27 +467,32 @@ async fn dispatch_user_command(
     worker_closed: &mut bool,
     cmd: UiCommand,
 ) {
-    if *worker_closed {
-        return;
-    }
-    match worker.cmd_tx.try_send(cmd) {
-        Ok(()) => {}
-        Err(tokio::sync::mpsc::error::TrySendError::Full(cmd)) => {
-            let switching = matches!(cmd, UiCommand::SwitchNamespace(_));
-            match tokio::time::timeout(Duration::from_millis(100), worker.cmd_tx.send(cmd)).await {
-                Ok(Ok(())) => {}
-                Ok(Err(_)) => *worker_closed = true,
-                // The UI already shows the target account; go back to the one the worker runs.
-                Err(_) if switching => app.namespace_switch_not_sent(),
-                Err(_) => {
-                    app.set_status(true, "Worker queue busy; please retry action");
+    use tokio::sync::mpsc::error::{SendTimeoutError, TrySendError};
+
+    let unsent = if *worker_closed {
+        cmd
+    } else {
+        match worker.cmd_tx.try_send(cmd) {
+            Ok(()) => return,
+            Err(TrySendError::Full(cmd)) => match worker
+                .cmd_tx
+                .send_timeout(cmd, Duration::from_millis(100))
+                .await
+            {
+                Ok(()) => return,
+                Err(SendTimeoutError::Timeout(cmd)) => cmd,
+                Err(SendTimeoutError::Closed(cmd)) => {
+                    *worker_closed = true;
+                    cmd
                 }
+            },
+            Err(TrySendError::Closed(cmd)) => {
+                *worker_closed = true;
+                cmd
             }
         }
-        Err(tokio::sync::mpsc::error::TrySendError::Closed(_)) => {
-            *worker_closed = true;
-        }
-    }
+    };
+    app.command_not_sent(unsent, *worker_closed);
 }
 
 #[cfg(test)]
@@ -600,6 +625,66 @@ mod tests {
         Ok(())
     }
 
+    /// Tick periods that would overflow the monotonic clock when scheduling are rejected
+    /// up front instead of panicking inside Tokio's timer.
+    #[tokio::test]
+    async fn event_loop_rejects_unrepresentable_periods() -> Result<(), Box<dyn std::error::Error>>
+    {
+        for (tick_rate, metrics_poll_rate, field) in [
+            (Duration::MAX, Duration::from_secs(1), "tick_rate"),
+            (
+                Duration::from_millis(100),
+                Duration::MAX,
+                "metrics_poll_rate",
+            ),
+        ] {
+            let cfg = TuiConfig {
+                tick_rate,
+                metrics_poll_rate,
+                ..TuiConfig::default()
+            };
+            let mut app = TuiApp::new(cfg, TuiTheme::from_mode(TuiColorMode::Mono));
+            let mut terminal = Terminal::new(TestBackend::new(80, 24))?;
+
+            let (cmd_tx, _cmd_rx) = tokio::sync::mpsc::channel(8);
+            let (update_tx, update_rx) = tokio::sync::mpsc::channel(8);
+            drop(update_tx);
+            let mut worker = WorkerHandle {
+                cmd_tx,
+                update_rx,
+                join_handle: tokio::spawn(async {}),
+            };
+
+            let (ev_tx, ev_rx) = tokio::sync::mpsc::channel(8);
+            let cancel = CancelToken::new();
+            let res = tokio::time::timeout(
+                Duration::from_secs(2),
+                run_event_loop_with_terminal(
+                    &mut terminal,
+                    &mut app,
+                    &mut worker,
+                    &cancel,
+                    ev_rx,
+                    EventSignals {
+                        #[cfg(unix)]
+                        sigint: None,
+                        #[cfg(unix)]
+                        sigterm: None,
+                        #[cfg(unix)]
+                        sighup: None,
+                    },
+                ),
+            )
+            .await?;
+            assert!(
+                matches!(res, Err(TuiError::Io(ref err)) if err.kind() == std::io::ErrorKind::InvalidInput && err.to_string().contains(field)),
+                "{res:?}"
+            );
+            drop(ev_tx);
+        }
+        Ok(())
+    }
+
     /// A switch the busy worker queue drops must not leave the UI on an account the worker
     /// never moved to, holding every later switch until that account confirms.
     #[tokio::test]
@@ -640,6 +725,41 @@ mod tests {
         assert_eq!(app.active_namespace, other);
         assert_eq!(app.switching_from, Some(start));
         assert!(matches!(cmd_rx.try_recv(), Ok(UiCommand::SwitchNamespace(ns)) if ns == other));
+    }
+
+    #[tokio::test]
+    async fn a_dropped_sign_in_command_can_be_retried_without_closing_the_dialog() {
+        let mut app = TuiApp::new(
+            TuiConfig::default(),
+            TuiTheme::from_mode(TuiColorMode::Mono),
+        );
+        app.auth_modal = Some(AuthModal::PhoneInput {
+            phone: "+15555550100".into(),
+        });
+        let (cmd_tx, mut cmd_rx) = tokio::sync::mpsc::channel(1);
+        cmd_tx
+            .try_send(UiCommand::RefreshTasks)
+            .expect("fill queue");
+        let (_update_tx, update_rx) = tokio::sync::mpsc::channel(1);
+        let worker = WorkerHandle {
+            cmd_tx,
+            update_rx,
+            join_handle: tokio::spawn(async {}),
+        };
+        let mut worker_closed = false;
+        let enter = KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE);
+        let cmd = app.handle_key(enter).expect("submit sign-in");
+        assert!(app.auth_pending);
+        dispatch_user_command(&worker, &mut app, &mut worker_closed, cmd).await;
+        assert!(!app.auth_pending);
+        assert!(!app.auth_step_abandoned);
+        assert!(matches!(cmd_rx.try_recv(), Ok(UiCommand::RefreshTasks)));
+        let retry = app.handle_key(enter).expect("retry sign-in");
+        dispatch_user_command(&worker, &mut app, &mut worker_closed, retry).await;
+        assert!(app.auth_pending);
+        assert!(
+            matches!(cmd_rx.try_recv(), Ok(UiCommand::LoginCodeStart { phone }) if phone == "+15555550100")
+        );
     }
 
     /// Quitting while a Telegram read hangs (here a stalled `messages.getDialogs`) must still

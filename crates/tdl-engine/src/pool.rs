@@ -5,8 +5,8 @@ use tdl_core::{BIG_FILE_THRESHOLD, TransferId};
 use tdl_protocol::{AppConfigHints, LaneLease, MediaPool, MtprotoBackend, ProtocolError};
 use tokio::sync::{Notify, OnceCell, OwnedSemaphorePermit, RwLock, Semaphore};
 
+use crate::CancelToken;
 use crate::adaptive::AdaptiveConcurrencyController;
-use crate::cancel::CancelToken;
 use crate::config::EngineConfig;
 use crate::error::EngineError;
 use crate::events::{DcPoolTelemetry, EngineEventBus};
@@ -228,17 +228,12 @@ impl DcPoolCoordinator {
             () = cancel.cancelled() => return Err(EngineError::Canceled),
         };
 
-        let _ = self
-            .hints_once
-            .get_or_try_init(|| async {
-                tokio::select! {
-                    () = cancel.cancelled() => Err(EngineError::Canceled),
-                    _hints = self.refresh_hints() => Ok(()),
-                }
-            })
-            .await;
-        if cancel.is_cancelled() {
-            return Err(EngineError::Canceled);
+        tokio::select! {
+            biased;
+            () = cancel.cancelled() => return Err(EngineError::Canceled),
+            _ = self.hints_once.get_or_init(|| async {
+                self.refresh_hints().await;
+            }) => {}
         }
 
         let is_large = total_bytes.is_some_and(|sz| sz > BIG_FILE_THRESHOLD);
@@ -451,5 +446,34 @@ mod tests {
             drop(permit_b);
             drop(permit_a);
         }
+    }
+
+    #[tokio::test]
+    async fn canceled_task_releases_slot_while_app_config_is_initializing() {
+        let backend = Arc::new(tdl_testkit::InMemBackend::new(0));
+        let mut config = EngineConfig::default();
+        config.app.limit = 1;
+        let pool = DcPoolCoordinator::new(
+            &config,
+            backend.clone(),
+            backend,
+            EngineEventBus::new(16, Duration::ZERO),
+        );
+        let initializer = pool.hints_once.get_or_init(std::future::pending);
+        tokio::pin!(initializer);
+        assert!(futures_util::poll!(&mut initializer).is_pending());
+
+        let cancel = CancelToken::new();
+        let waiter = pool.acquire_task_slot(Some(1024), &cancel);
+        tokio::pin!(waiter);
+        assert!(futures_util::poll!(&mut waiter).is_pending());
+        assert_eq!(pool.global_task_sem.available_permits(), 0);
+
+        cancel.cancel();
+        assert!(matches!(
+            futures_util::poll!(&mut waiter),
+            std::task::Poll::Ready(Err(EngineError::Canceled))
+        ));
+        assert_eq!(pool.global_task_sem.available_permits(), 1);
     }
 }

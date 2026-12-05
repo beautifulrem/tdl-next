@@ -5,9 +5,9 @@ use std::time::UNIX_EPOCH;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest as _, Sha256};
 use tdl_core::{Namespace, TransferId};
-use tdl_protocol::{AudioMeta, MessageEntityData, PeerRefData, SendMediaRequest, VideoMeta};
+use tdl_protocol::{AudioMeta, PeerRefData, SendMediaRequest, VideoMeta, encode_hex_lower};
 
-use crate::cancel::CancelToken;
+use crate::CancelToken;
 use crate::engine::EngineHandle;
 use crate::error::EngineError;
 use crate::mp4;
@@ -81,6 +81,7 @@ struct DiscoveredFile {
     path: PathBuf,
     size: u64,
     mtime_secs: i64,
+    mtime_subsec_nanos: u32,
     thumb_path: Option<PathBuf>,
 }
 
@@ -92,16 +93,15 @@ struct PreparedUploadItem {
     mime_type: String,
     kind: UploadKind,
     audio_meta: Option<AudioMeta>,
-    target: PeerRefData,
-    topic_id: Option<i32>,
-    caption: String,
-    caption_entities: Vec<MessageEntityData>,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
 struct UploadIdemRecord {
     completed: bool,
     sent_message_ids: Vec<i32>,
+    // Older records only knew the timestamp at second resolution.
+    #[serde(default)]
+    mtime_subsec_nanos: Vec<u32>,
 }
 
 pub(crate) async fn submit_upload(
@@ -127,11 +127,9 @@ pub(crate) async fn submit_upload(
     }
     let (include_exts, exclude_exts) = ext_filters(&opts.include_exts, &opts.exclude_exts)?;
 
-    let paths_for_scan = opts.paths.clone();
-    let inc_for_scan = include_exts.clone();
-    let exc_for_scan = exclude_exts.clone();
+    let paths_for_scan = opts.paths;
     let discovered = tokio::task::spawn_blocking(move || {
-        collect_upload_files(&paths_for_scan, &inc_for_scan, &exc_for_scan)
+        collect_upload_files(&paths_for_scan, &include_exts, &exclude_exts)
     })
     .await
     .map_err(|e| EngineError::Io(format!("upload file discovery task panicked: {e}")))??;
@@ -150,24 +148,12 @@ pub(crate) async fn submit_upload(
     if cancel.is_cancelled() {
         return Err(EngineError::Canceled);
     }
-    let opts_for_prep = opts.clone();
-    let peer_for_prep = target_peer.clone();
-    let cap_for_prep = caption.clone();
-    let ents_for_prep = caption_entities.clone();
+    let photo = opts.photo;
     let prepared = tokio::task::spawn_blocking(move || {
-        let mut out = Vec::with_capacity(discovered.len());
-        for file in discovered {
-            let item = prepare_upload_item(
-                file,
-                &opts_for_prep,
-                &peer_for_prep,
-                topic_id,
-                &cap_for_prep,
-                &ents_for_prep,
-            )?;
-            out.push(item);
-        }
-        Ok::<_, EngineError>(out)
+        discovered
+            .into_iter()
+            .map(|file| prepare_upload_item(file, photo))
+            .collect::<Result<Vec<_>, _>>()
     })
     .await
     .map_err(|e| EngineError::Io(format!("upload item preparation task panicked: {e}")))??;
@@ -185,23 +171,24 @@ pub(crate) async fn submit_upload(
     }
     let mut summary = UploadSummary::default();
 
-    for mut batch in batches {
+    for batch in batches {
         if cancel.is_cancelled() {
             return Err(EngineError::Canceled);
         }
         let in_album = batch.len() > 1;
-        if in_album {
-            for elem in batch.iter_mut().skip(1) {
-                elem.caption.clear();
-                elem.caption_entities.clear();
-            }
-        }
 
-        let idem_key = compute_upload_idem_key(&opts.namespace, &batch);
+        let idem_key =
+            compute_upload_idem_key(&opts.namespace, &target_peer, topic_id, &caption, &batch);
         if !opts.restart
             && let Some(raw) = engine.storage().get_app_metadata(&idem_key).await?
             && let Ok(rec) = serde_json::from_str::<UploadIdemRecord>(&raw)
             && rec.completed
+            && (rec.mtime_subsec_nanos.is_empty()
+                || rec
+                    .mtime_subsec_nanos
+                    .iter()
+                    .copied()
+                    .eq(batch.iter().map(|item| item.file.mtime_subsec_nanos)))
         {
             if opts.remove {
                 for item in &batch {
@@ -213,9 +200,6 @@ pub(crate) async fn submit_upload(
             summary.skipped_idempotent += batch.len();
             continue;
         }
-
-        let target = batch[0].target.clone();
-        let topic_id = batch[0].topic_id.filter(|&t| t > 0);
 
         let mut descriptors = Vec::with_capacity(batch.len());
         for (idx, item) in batch.iter().enumerate() {
@@ -230,7 +214,11 @@ pub(crate) async fn submit_upload(
                         upload_name: item.upload_name.clone(),
                         mime_type: item.mime_type.clone(),
                         is_photo: item.kind.is_photo(),
-                        caption: item.caption.clone(),
+                        caption: if idx == 0 {
+                            caption.clone()
+                        } else {
+                            String::new()
+                        },
                         restart,
                         pause_on_cancel: true,
                     },
@@ -269,12 +257,14 @@ pub(crate) async fn submit_upload(
                 handle.descriptor.thumb = Some(Box::new(thumb_handle.descriptor));
             }
 
-            handle.descriptor.caption = item.caption.clone();
-            handle.descriptor.caption_entities = item.caption_entities.clone();
+            if idx == 0 {
+                handle
+                    .descriptor
+                    .caption_entities
+                    .clone_from(&caption_entities);
+            }
             match item.kind {
-                UploadKind::Photo => {
-                    handle.descriptor.is_photo = true;
-                }
+                UploadKind::Photo => {}
                 UploadKind::Video(vm) => {
                     handle.descriptor.video_meta = Some(vm);
                     handle.descriptor.nosound_video = false;
@@ -290,7 +280,7 @@ pub(crate) async fn submit_upload(
         }
 
         let send_req = SendMediaRequest {
-            target: target.clone(),
+            target: target_peer.clone(),
             reply_to_msg_id: None,
             reply_to_topic_id: topic_id,
             silent: false,
@@ -305,6 +295,10 @@ pub(crate) async fn submit_upload(
         let rec_json = serde_json::to_string(&UploadIdemRecord {
             completed: true,
             sent_message_ids: sent_ids.clone(),
+            mtime_subsec_nanos: batch
+                .iter()
+                .map(|item| item.file.mtime_subsec_nanos)
+                .collect(),
         })
         .map_err(|e| EngineError::Io(e.to_string()))?;
         engine
@@ -316,7 +310,7 @@ pub(crate) async fn submit_upload(
             summary.uploaded.push(UploadedItemResult {
                 source_path: item.file.path.clone(),
                 thumb_path: item.file.thumb_path.clone(),
-                target: target.clone(),
+                target: target_peer.clone(),
                 sent_message_ids: sent_ids.clone(),
             });
             // Strictly post-confirm removal of source file, and ref-counted removal of .thumb
@@ -442,18 +436,18 @@ fn collect_upload_files(
                 path.display()
             )));
         }
-        let mtime_secs = meta
+        let mtime = meta
             .modified()
             .ok()
             .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
-            .map(|d| d.as_secs() as i64)
-            .unwrap_or(0);
+            .unwrap_or_default();
 
         let thumb_path = find_and_validate_thumb(&path)?;
         out.push(DiscoveredFile {
             path,
             size,
-            mtime_secs,
+            mtime_secs: mtime.as_secs() as i64,
+            mtime_subsec_nanos: mtime.subsec_nanos(),
             thumb_path,
         });
     }
@@ -478,11 +472,9 @@ fn walk_upload_path(path: &Path, out: &mut Vec<PathBuf>) -> Result<(), EngineErr
     if meta.is_dir() {
         let mut entries: Vec<PathBuf> = std::fs::read_dir(path)
             .map_err(|e| EngineError::from_io_with_path(&p_str, e))?
-            .collect::<Result<Vec<_>, _>>()
-            .map_err(|e| EngineError::from_io_with_path(&p_str, e))?
-            .into_iter()
-            .map(|e| e.path())
-            .collect();
+            .map(|entry| entry.map(|e| e.path()))
+            .collect::<Result<_, _>>()
+            .map_err(|e| EngineError::from_io_with_path(&p_str, e))?;
         entries.sort();
         for entry in entries {
             walk_upload_path(&entry, out)?;
@@ -496,12 +488,8 @@ fn walk_upload_path(path: &Path, out: &mut Vec<PathBuf>) -> Result<(), EngineErr
 }
 
 fn find_and_validate_thumb(file_path: &Path) -> Result<Option<PathBuf>, EngineError> {
-    let stem_thumb = if file_path.extension().is_some() {
-        file_path.with_extension("thumb")
-    } else {
-        PathBuf::from(format!("{}.thumb", file_path.display()))
-    };
-    let full_thumb = PathBuf::from(format!("{}.thumb", file_path.display()));
+    let stem_thumb = file_path.with_extension("thumb");
+    let full_thumb = file_path.with_added_extension("thumb");
 
     let candidate = if let Ok(meta) = std::fs::symlink_metadata(&stem_thumb) {
         Some((stem_thumb, meta))
@@ -541,11 +529,7 @@ fn find_and_validate_thumb(file_path: &Path) -> Result<Option<PathBuf>, EngineEr
 
 fn prepare_upload_item(
     file: DiscoveredFile,
-    opts: &UploadOptions,
-    target: &PeerRefData,
-    topic_id: Option<i32>,
-    caption: &str,
-    caption_entities: &[MessageEntityData],
+    photo: bool,
 ) -> Result<PreparedUploadItem, EngineError> {
     let upload_name = file
         .path
@@ -568,7 +552,7 @@ fn prepare_upload_item(
     let (detected_mime, _) = mime::detect_mime_and_ext(&prefix, Some(&upload_name));
     let mime_type = detected_mime.to_string();
 
-    let (kind, audio_meta) = if opts.photo
+    let (kind, audio_meta) = if photo
         && mime::is_image_mime(&mime_type)
         && mime_type != "image/webp"
     {
@@ -613,10 +597,6 @@ fn prepare_upload_item(
         mime_type,
         kind,
         audio_meta,
-        target: target.clone(),
-        topic_id,
-        caption: caption.to_string(),
-        caption_entities: caption_entities.to_vec(),
     })
 }
 
@@ -628,56 +608,46 @@ fn group_upload_batches(
         return items.into_iter().map(|it| vec![it]).collect();
     }
     let mut batches: Vec<Vec<PreparedUploadItem>> = Vec::new();
-    let mut current: Vec<PreparedUploadItem> = Vec::new();
-
     for item in items {
-        let can_append = if let Some(first) = current.first() {
-            current.len() < MAX_GROUP_SIZE
-                && first.target.kind == item.target.kind
-                && first.target.id == item.target.id
-                && first.topic_id.filter(|&t| t > 0) == item.topic_id.filter(|&t| t > 0)
-                && first.kind.can_group_with(item.kind)
+        if let Some(batch) = batches.last_mut()
+            && batch.len() < MAX_GROUP_SIZE
+            && batch[0].kind.can_group_with(item.kind)
+        {
+            batch.push(item);
         } else {
-            false
-        };
-
-        if current.is_empty() || can_append {
-            current.push(item);
-        } else {
-            batches.push(current);
-            current = vec![item];
+            batches.push(vec![item]);
         }
-    }
-    if !current.is_empty() {
-        batches.push(current);
     }
     batches
 }
 
-fn compute_upload_idem_key(ns: &Namespace, batch: &[PreparedUploadItem]) -> String {
+fn compute_upload_idem_key(
+    ns: &Namespace,
+    target: &PeerRefData,
+    topic_id: Option<i32>,
+    caption: &str,
+    batch: &[PreparedUploadItem],
+) -> String {
     let mut hasher = Sha256::new();
     hasher.update(ns.as_str().as_bytes());
     hasher.update([0u8]);
-    for item in batch {
+    for (idx, item) in batch.iter().enumerate() {
         hasher.update(item.file.path.to_string_lossy().as_bytes());
         hasher.update(item.file.size.to_le_bytes());
         hasher.update(item.file.mtime_secs.to_le_bytes());
-        hasher.update([peer_kind_tag(item.target.kind)]);
-        hasher.update(item.target.id.to_le_bytes());
-        hasher.update(item.topic_id.unwrap_or(0).to_le_bytes());
+        hasher.update([peer_kind_tag(target.kind)]);
+        hasher.update(target.id.to_le_bytes());
+        hasher.update(topic_id.unwrap_or(0).to_le_bytes());
         hasher.update([u8::from(item.kind.is_photo())]);
         hasher.update(item.stem.as_bytes());
-        hasher.update(item.caption.as_bytes());
+        if idx == 0 {
+            hasher.update(caption.as_bytes());
+        }
         if let Some(ref tp) = item.file.thumb_path {
             hasher.update(tp.to_string_lossy().as_bytes());
         }
         hasher.update([0xffu8]);
     }
-    let digest: [u8; 32] = hasher.finalize().into();
-    let mut hex = String::with_capacity(64);
-    for b in digest {
-        use std::fmt::Write as _;
-        let _ = write!(hex, "{b:02x}");
-    }
+    let hex = encode_hex_lower(&hasher.finalize());
     format!("upload_idem:{}:{hex}", ns.as_str())
 }

@@ -14,9 +14,11 @@ use tdl_protocol::{
 use tokio::task::JoinSet;
 
 use super::download_common::{ProgressParams, extract_flood_wait, wait_out_flood};
-use super::resume::{now_unix_ms, random_positive_i64};
-use super::{ActiveWorkerGuard, KernelUploadRequest, TransferKernel, UploadedFileHandle};
-use crate::cancel::CancelToken;
+use super::resume::now_unix_ms;
+use super::{
+    ActiveWorkerGuard, KernelUploadRequest, TransferKernel, UploadedFileHandle, validate_task_owner,
+};
+use crate::CancelToken;
 use crate::disk::BoundedDiskReader;
 use crate::error::EngineError;
 use crate::events::EngineEvent;
@@ -33,6 +35,8 @@ struct UploadResumeState {
     part_size: i32,
     #[serde(default)]
     mtime_secs: Option<i64>,
+    #[serde(default)]
+    mtime_subsec_nanos: Option<u32>,
 }
 
 struct UploadSharedState {
@@ -67,29 +71,25 @@ impl TransferKernel {
         let _transfer_lock =
             acquire_shared_transfer_lock(transfer_lock_path(&self.storage, &self.config)).await?;
         let src_path = req.source_path.clone();
-        let meta = tokio::task::spawn_blocking(move || std::fs::symlink_metadata(&src_path))
-            .await
-            .map_err(|e| EngineError::Io(format!("stat upload file failed: {e}")))?
-            .map_err(|e| {
-                EngineError::from_io_with_path(req.source_path.display().to_string(), e)
-            })?;
-        if meta.file_type().is_symlink() || !meta.is_file() {
-            return Err(EngineError::UnsafePath(format!(
-                "upload source '{}' must be a regular non-symlink file",
-                req.source_path.display()
-            )));
-        }
+        let (source_file, meta) = tokio::task::spawn_blocking(move || {
+            let file = BoundedDiskReader::open_checked(&src_path)?;
+            let meta = file
+                .metadata()
+                .map_err(|e| EngineError::from_io_with_path(src_path.display().to_string(), e))?;
+            Ok::<_, EngineError>((file, meta))
+        })
+        .await
+        .map_err(|e| EngineError::Io(format!("open upload file task failed: {e}")))??;
         let total_size = meta.len();
         if total_size == 0 {
             return Err(EngineError::InvalidInput(
                 "cannot upload empty 0-byte file".to_string(),
             ));
         }
-        let src_mtime_secs = meta
-            .modified()
-            .ok()
-            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
-            .map(|d| d.as_secs() as i64);
+        let source_modified = meta.modified().ok();
+        let src_mtime = source_modified.and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok());
+        let src_mtime_secs = src_mtime.map(|d| d.as_secs() as i64);
+        let src_mtime_subsec_nanos = src_mtime.map(|d| d.subsec_nanos());
 
         let now_ms = now_unix_ms();
         let mut part_size = self.config.app.part_size.clamp(1024, MAX_UPLOAD_PART_SIZE);
@@ -101,74 +101,73 @@ impl TransferKernel {
         let initial_id = req.task_id.unwrap_or_default();
         let meta_key = upload_state_key(initial_id);
 
-        let (mut task, file_id, effective_part_size) = if let Some(existing_id) = req.task_id
-            && !req.restart
-            && let Some(mut existing) = self.storage.get_task(existing_id).await?
-        {
-            if existing.kind != TransferKind::Upload {
-                return Err(EngineError::InvalidInput(format!(
-                    "task {existing_id} is not an upload task"
-                )));
+        let existing = self.storage.get_task(initial_id).await?;
+        if let Some(task) = &existing {
+            validate_task_owner(task, TransferKind::Upload, &req.namespace)?;
+        }
+        let existing = existing.filter(|_| !req.restart);
+        let saved = if let Some(task) = &existing {
+            if task.state.is_terminal() {
+                return Err(EngineError::InvalidState(initial_id, task.state));
             }
-            if existing.state.is_terminal() {
-                return Err(EngineError::InvalidState(existing_id, existing.state));
-            }
-            let saved_state = self
-                .storage
+            self.storage
                 .get_app_metadata(&meta_key)
                 .await?
-                .and_then(|raw| serde_json::from_str::<UploadResumeState>(&raw).ok());
-
-            let (fid, psize) = match saved_state {
-                Some(st)
-                    if existing.bitmap.total_size() == total_size
-                        && st.mtime_secs.is_none_or(|m| Some(m) == src_mtime_secs) =>
-                {
-                    (st.file_id, st.part_size)
-                }
-                _ => {
-                    let fid = random_positive_i64()?;
-                    let st = UploadResumeState {
-                        file_id: fid,
-                        part_size,
-                        mtime_secs: src_mtime_secs,
-                    };
-                    let json =
-                        serde_json::to_string(&st).map_err(|e| EngineError::Io(e.to_string()))?;
-                    self.storage
-                        .save_app_metadata(&meta_key, &json, now_ms)
-                        .await?;
-                    existing.bitmap = ChunkBitmap::new(total_size);
-                    self.storage.upsert_task(&existing).await?;
-                    self.storage
-                        .reset_bitmap(existing_id, total_size, now_ms)
-                        .await?;
-                    (fid, part_size)
-                }
-            };
-            (existing, fid, psize)
+                .and_then(|raw| serde_json::from_str::<UploadResumeState>(&raw).ok())
+                .filter(|state| {
+                    task.destination.as_deref() == Some(req.source_path.as_path())
+                        && task.bitmap.total_size() == total_size
+                        && state.mtime_secs.is_none_or(|m| Some(m) == src_mtime_secs)
+                        && state
+                            .mtime_subsec_nanos
+                            .is_none_or(|ns| Some(ns) == src_mtime_subsec_nanos)
+                        && state.file_id > 0
+                        && validate_upload_part(state.part_size, false).is_ok()
+                })
         } else {
-            let fid = random_positive_i64()?;
-            let mut t = TransferTask::new(
+            None
+        };
+
+        let had_task = existing.is_some();
+        let mut task = existing.unwrap_or_else(|| {
+            let mut task = TransferTask::new(
                 req.namespace.clone(),
                 TransferKind::Upload,
                 total_size,
                 now_ms,
             );
-            t.id = initial_id;
-            t.destination = Some(req.source_path.clone());
-            self.storage.upsert_task(&t).await?;
-            let st = UploadResumeState {
-                file_id: fid,
+            task.id = initial_id;
+            task
+        });
+        let state = if let Some(state) = saved {
+            state
+        } else {
+            let state = UploadResumeState {
+                // The v4 version nibble keeps the low 63 bits of the LE value nonzero.
+                file_id: uuid::Uuid::new_v4().to_u128_le() as i64 & i64::MAX,
                 part_size,
                 mtime_secs: src_mtime_secs,
+                mtime_subsec_nanos: src_mtime_subsec_nanos,
             };
-            let json = serde_json::to_string(&st).map_err(|e| EngineError::Io(e.to_string()))?;
+            let json = serde_json::to_string(&state).map_err(|e| EngineError::Io(e.to_string()))?;
+            // A crash must not pair either file ID with the other file's recorded parts.
+            if had_task || req.restart {
+                self.storage.delete_app_metadata(&meta_key).await?;
+            }
+            task.bitmap = ChunkBitmap::new(total_size);
+            task.destination = Some(req.source_path.clone());
+            task.updated_at_ms = now_ms;
+            self.storage.upsert_task(&task).await?;
             self.storage
                 .save_app_metadata(&meta_key, &json, now_ms)
                 .await?;
-            (t, fid, part_size)
+            state
         };
+        let UploadResumeState {
+            file_id,
+            part_size: effective_part_size,
+            ..
+        } = state;
 
         let task_id = task.id;
         self.pool.bus().emit(EngineEvent::TaskAdded {
@@ -207,12 +206,11 @@ impl TransferKernel {
             }
         }
 
-        let source_file = BoundedDiskReader::open_checked(&req.source_path)?;
         let upload_shared = Arc::new(UploadSharedState {
             task_id,
             namespace: req.namespace.clone(),
             source_path: req.source_path.clone(),
-            source_file,
+            source_file: Arc::clone(&source_file),
             file_id,
             total_parts,
             is_big,
@@ -295,10 +293,39 @@ impl TransferKernel {
             return Err(err);
         }
 
-        let md5_checksum = if is_big {
-            String::new()
-        } else {
-            BoundedDiskReader::stream_md5_hex(&req.source_path).await?
+        let finalize = async {
+            let checksum = if is_big {
+                String::new()
+            } else {
+                BoundedDiskReader::stream_md5_hex(
+                    Arc::clone(&source_file),
+                    req.source_path.clone(),
+                    total_size,
+                )
+                .await?
+            };
+            let source_path = req.source_path.clone();
+            tokio::task::spawn_blocking(move || {
+                let current = source_file.metadata().map_err(|e| {
+                    EngineError::from_io_with_path(source_path.display().to_string(), e)
+                })?;
+                if current.len() != total_size || current.modified().ok() != source_modified {
+                    return Err(EngineError::Integrity(format!(
+                        "upload source '{}' changed during upload",
+                        source_path.display()
+                    )));
+                }
+                Ok(checksum)
+            })
+            .await
+            .map_err(|e| EngineError::Io(format!("inspect upload file task failed: {e}")))?
+        };
+        let md5_checksum = match finalize.await {
+            Ok(checksum) => checksum,
+            Err(err) => {
+                let _ = self.mark_task_failed(&mut task, &err.to_string()).await;
+                return Err(err);
+            }
         };
 
         self.storage.flush().await?;
@@ -365,15 +392,6 @@ impl TransferKernel {
         shared.active_workers.fetch_add(1, Ordering::AcqRel);
         let _guard = ActiveWorkerGuard(&shared.active_workers);
 
-        let mut bytes_opt = Some(
-            BoundedDiskReader::read_part_at_file(
-                Arc::clone(&shared.source_file),
-                shared.source_path.clone(),
-                offset,
-                len,
-            )
-            .await?,
-        );
         let mut retries = 0u32;
         let mut flood_retries = 0u32;
         let max_flood_retries = shared.max_chunk_retries.max(3);
@@ -382,18 +400,13 @@ impl TransferKernel {
             if cancel.is_cancelled() {
                 return Err(EngineError::Canceled);
             }
-            let payload = match bytes_opt.take() {
-                Some(b) => b,
-                None => {
-                    BoundedDiskReader::read_part_at_file(
-                        Arc::clone(&shared.source_file),
-                        shared.source_path.clone(),
-                        offset,
-                        len,
-                    )
-                    .await?
-                }
-            };
+            let payload = BoundedDiskReader::read_part_at_file(
+                Arc::clone(&shared.source_file),
+                shared.source_path.clone(),
+                offset,
+                len,
+            )
+            .await?;
             let started = Instant::now();
             let res = match self
                 .pool

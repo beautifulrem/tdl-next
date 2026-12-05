@@ -1,7 +1,5 @@
 use serde::{Deserialize, Serialize};
-use tdl_protocol::{
-    ChunkSpec, MAX_DOWNLOAD_CHUNK_SIZE, MAX_PLANNED_CHUNKS, ONE_MIB, validate_download_chunk,
-};
+use tdl_protocol::{ChunkSpec, MAX_PLANNED_CHUNKS, ONE_MIB, validate_download_chunk};
 
 use crate::error::CoreError;
 
@@ -275,36 +273,17 @@ impl ChunkBitmap {
                         "missing_aligned_chunks exceeded planner cap {MAX_PLANNED_CHUNKS}"
                     )));
                 }
-                let remaining = gap.end - offset;
-                let max_in_block = ONE_MIB - (offset % ONE_MIB);
-                let limit_u64 = if remaining >= step {
-                    let cap = step.min(max_in_block);
-                    if precise {
-                        cap
-                    } else {
-                        (1u64 << cap.ilog2()).max(align_bytes)
-                    }
+                let cap = step.min(ONE_MIB - offset % ONE_MIB);
+                let remaining = (gap.end - offset).min(cap);
+                let limit = if precise {
+                    remaining.div_ceil(align_bytes) * align_bytes
                 } else {
-                    let aligned = remaining.div_ceil(align_bytes) * align_bytes;
-                    if precise {
-                        aligned.min(step).min(max_in_block)
-                    } else {
-                        let mut cand = align_bytes;
-                        while cand < aligned && cand < step {
-                            cand *= 2;
-                        }
-                        let cap = cand.min(step).min(max_in_block);
-                        (1u64 << cap.ilog2()).max(align_bytes)
-                    }
+                    remaining
+                        .next_power_of_two()
+                        .min(1u64 << cap.ilog2())
+                        .max(align_bytes)
                 };
-                let limit_i32 = i32::try_from(limit_u64).map_err(|_| {
-                    CoreError::InvalidChunkSpec("chunk limit exceeds i32::MAX".to_string())
-                })?;
-                let spec = validate_download_chunk(
-                    offset,
-                    limit_i32.min(MAX_DOWNLOAD_CHUNK_SIZE),
-                    precise,
-                )?;
+                let spec = validate_download_chunk(offset, limit as i32, precise)?;
                 offset = offset.checked_add(spec.limit as u64).ok_or_else(|| {
                     CoreError::InvalidChunkSpec("chunk cursor overflow".to_string())
                 })?;
@@ -420,6 +399,32 @@ mod tests {
         assert_eq!(chunks[0].offset, 4096);
         for c in &chunks {
             assert!(validate_download_chunk(c.offset, c.limit, false).is_ok());
+        }
+    }
+
+    #[test]
+    fn plans_tail_across_one_mib_boundary_in_both_modes() {
+        let kib = 1024;
+        let start = ONE_MIB - 12 * kib;
+        let mut bitmap = ChunkBitmap::new(ONE_MIB + 5 * kib);
+        bitmap.mark_range_done(0, start).expect("prefix");
+        for (align, expected) in [
+            (
+                ChunkAlign::Standard4KiB,
+                vec![(start, 8192), (ONE_MIB - 4 * kib, 4096), (ONE_MIB, 8192)],
+            ),
+            (
+                ChunkAlign::Precise1KiB,
+                vec![(start, 12_288), (ONE_MIB, 5120)],
+            ),
+        ] {
+            let actual: Vec<_> = bitmap
+                .missing_aligned_chunks(32_768, align)
+                .expect("plan")
+                .iter()
+                .map(|chunk| (chunk.offset, chunk.limit))
+                .collect();
+            assert_eq!(actual, expected, "{align:?}");
         }
     }
 

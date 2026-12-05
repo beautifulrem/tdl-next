@@ -17,15 +17,14 @@ use tdl_core::{
 use tdl_protocol::UploadedFileDescriptor;
 use tdl_storage::StorageHandle;
 
-use crate::cancel::CancelToken;
+use crate::CancelToken;
 use crate::config::EngineConfig;
-use crate::disk::{StagingPaths, resolve_download_paths};
+use crate::disk::StagingPaths;
 use crate::error::EngineError;
 use crate::events::EngineEvent;
 use crate::pool::DcPoolCoordinator;
 use crate::takeout::TakeoutLease;
 use crate::transfer_lock::{acquire_shared_transfer_lock, transfer_lock_path};
-use resume::validate_existing_part_for_resume;
 
 /// Kernel download execution request.
 #[derive(Debug, Clone)]
@@ -84,6 +83,20 @@ impl Drop for ActiveWorkerGuard<'_> {
     }
 }
 
+fn validate_task_owner(
+    task: &TransferTask,
+    kind: TransferKind,
+    namespace: &Namespace,
+) -> Result<(), EngineError> {
+    if task.kind != kind || &task.namespace != namespace {
+        return Err(EngineError::InvalidInput(format!(
+            "task {} is not a {kind} task in namespace '{namespace}'",
+            task.id
+        )));
+    }
+    Ok(())
+}
+
 /// Stateless transfer execution kernel coordinating chunk planning, DC lanes,
 /// adaptive concurrency, error recovery, disk I/O, and SQLite persistence.
 #[derive(Debug, Clone)]
@@ -108,18 +121,24 @@ impl TransferKernel {
     pub async fn execute_download(
         &self,
         req: KernelDownloadRequest,
+        task_id: TransferId,
+        paths: StagingPaths,
         cancel: CancelToken,
     ) -> Result<KernelDownloadResult, EngineError> {
         let _transfer_lock =
             acquire_shared_transfer_lock(transfer_lock_path(&self.storage, &self.config)).await?;
+        let base = paths.final_path.base_dir();
+        let current_base = std::fs::canonicalize(base)
+            .map_err(|e| EngineError::from_io_with_path(base.display().to_string(), e))?;
+        if current_base != base || !current_base.is_dir() {
+            return Err(EngineError::UnsafePath(format!(
+                "download base '{}' changed while waiting for the transfer lock",
+                base.display()
+            )));
+        }
+        paths.final_path.reverify()?;
+        paths.part_path.reverify()?;
         let now_ms = now_unix_ms();
-        let initial_id = req.task_id.unwrap_or_default();
-        let paths = resolve_download_paths(
-            &req.base_dir,
-            &req.relative_path,
-            initial_id,
-            req.create_base_dir,
-        )?;
 
         if !req.overwrite && paths.final_path.as_path().exists() {
             return Err(EngineError::InvalidInput(format!(
@@ -129,7 +148,7 @@ impl TransferKernel {
         }
 
         let mut task = self
-            .init_or_resume_download_task(&req, initial_id, &paths, now_ms)
+            .init_or_resume_download_task(&req, task_id, &paths, now_ms)
             .await?;
         let task_id = task.id;
         let known_total = req.media.size;
@@ -208,42 +227,47 @@ impl TransferKernel {
     async fn init_or_resume_download_task(
         &self,
         req: &KernelDownloadRequest,
-        initial_id: TransferId,
+        id: TransferId,
         paths: &StagingPaths,
         now_ms: i64,
     ) -> Result<TransferTask, EngineError> {
         let known_size = req.media.size.unwrap_or(0);
-        if let Some(existing_id) = req.task_id
-            && !req.restart
-            && let Some(mut existing) = self.storage.get_task(existing_id).await?
+        let existing = self.storage.get_task(id).await?;
+        if let Some(task) = &existing {
+            validate_task_owner(task, TransferKind::Download, &req.namespace)?;
+        }
+        if !req.restart
+            && let Some(mut existing) = existing
         {
-            if existing.kind != TransferKind::Download {
-                return Err(EngineError::InvalidInput(format!(
-                    "task {existing_id} is not a download task"
-                )));
-            }
             if existing.state.is_terminal() {
-                return Err(EngineError::InvalidState(existing_id, existing.state));
+                return Err(EngineError::InvalidState(id, existing.state));
             }
             let (stored_bm, stored_crc) = self
                 .storage
-                .get_bitmap_with_crc(existing_id)
+                .get_bitmap_with_crc(id)
                 .await?
                 .unwrap_or_else(|| (existing.bitmap.clone(), None));
 
-            let valid_part = validate_existing_part_for_resume(
-                paths.part_path.as_path(),
-                known_size,
-                &stored_bm,
-                stored_crc,
-            );
+            let same_payload = existing.media.as_ref().is_some_and(|media| {
+                resume::same_download_payload(&media.location, &req.media.location)
+            });
+            let same_staging = existing.staging_path.as_deref() == Some(paths.part_path.as_path());
 
             existing.media = Some(req.media.clone());
             existing.destination = Some(paths.final_path.as_path().to_path_buf());
             existing.staging_path = Some(paths.part_path.as_path().to_path_buf());
             existing.updated_at_ms = now_ms;
 
-            if valid_part && stored_bm.total_size() == known_size && known_size > 0 {
+            if known_size > 0
+                && same_payload
+                && same_staging
+                && stored_bm.total_size() == known_size
+                && tdl_storage::validate_part_for_resume(
+                    paths.part_path.as_path(),
+                    &stored_bm,
+                    stored_crc,
+                )
+            {
                 existing.bitmap = stored_bm;
                 self.storage
                     .upsert_task_with_crc(&existing, stored_crc)
@@ -251,9 +275,6 @@ impl TransferKernel {
             } else {
                 existing.bitmap = ChunkBitmap::new(known_size);
                 self.storage.upsert_task(&existing).await?;
-                self.storage
-                    .reset_bitmap(existing_id, known_size, now_ms)
-                    .await?;
             }
             return Ok(existing);
         }
@@ -264,16 +285,11 @@ impl TransferKernel {
             known_size,
             now_ms,
         );
-        task.id = initial_id;
+        task.id = id;
         task.media = Some(req.media.clone());
         task.destination = Some(paths.final_path.as_path().to_path_buf());
         task.staging_path = Some(paths.part_path.as_path().to_path_buf());
         self.storage.upsert_task(&task).await?;
-        if req.restart {
-            self.storage
-                .reset_bitmap(task.id, known_size, now_ms)
-                .await?;
-        }
         Ok(task)
     }
 

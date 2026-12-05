@@ -184,6 +184,17 @@ impl BoundedDiskWriter {
     ) -> Result<Self, EngineError> {
         let queue_cap = cfg.write_queue_chunks.max(1);
         let max_buffered_bytes = cfg.max_buffered_bytes.max(524_288);
+        for (name, capacity) in [
+            ("write_queue_chunks", queue_cap),
+            ("max_buffered_bytes", max_buffered_bytes),
+        ] {
+            if capacity > Semaphore::MAX_PERMITS {
+                return Err(EngineError::InvalidInput(format!(
+                    "{name} must be <= {}, got {capacity}",
+                    Semaphore::MAX_PERMITS
+                )));
+            }
+        }
         let (tx, rx) = mpsc::channel::<DiskCmd>(queue_cap);
         let (init_tx, init_rx) = oneshot::channel::<Result<(), EngineError>>();
         let preallocate = cfg.preallocate_part;
@@ -586,30 +597,27 @@ impl BoundedDiskReader {
         .map_err(|e| EngineError::Io(format!("disk read task failed: {e}")))?
     }
 
-    /// Streams `path` in 64 KiB blocks to compute lowercase hex MD5 (for `InputFile` `<= 10 MiB`).
-    pub async fn stream_md5_hex(path: &Path) -> Result<String, EngineError> {
-        let p = path.to_path_buf();
+    /// Hashes the uploaded bytes from the same open file, after positional readers have finished.
+    pub async fn stream_md5_hex(
+        file: Arc<File>,
+        path: PathBuf,
+        len: u64,
+    ) -> Result<String, EngineError> {
         tokio::task::spawn_blocking(move || {
-            let p_str = p.display().to_string();
-            let mut file = File::open(&p).map_err(|e| EngineError::from_io_with_path(&p_str, e))?;
+            let p_str = path.display().to_string();
+            let mut reader = file.as_ref();
+            reader
+                .seek(SeekFrom::Start(0))
+                .map_err(|e| EngineError::from_io_with_path(&p_str, e))?;
             let mut hasher = md5::Context::new();
-            let mut buf = [0u8; 65_536];
-            loop {
-                let n = file
-                    .read(&mut buf)
-                    .map_err(|e| EngineError::from_io_with_path(&p_str, e))?;
-                if n == 0 {
-                    break;
-                }
-                hasher.consume(&buf[..n]);
+            let read = std::io::copy(&mut reader.take(len), &mut hasher)
+                .map_err(|e| EngineError::from_io_with_path(&p_str, e))?;
+            if read != len {
+                return Err(EngineError::Integrity(format!(
+                    "upload source '{p_str}' changed during upload: expected {len} bytes, read {read}"
+                )));
             }
-            let digest = hasher.finalize();
-            let mut hex = String::with_capacity(32);
-            for b in digest.0 {
-                use std::fmt::Write as _;
-                let _ = write!(hex, "{b:02x}");
-            }
-            Ok(hex)
+            Ok(format!("{:x}", hasher.finalize()))
         })
         .await
         .map_err(|e| EngineError::Io(format!("md5 stream task failed: {e}")))?
@@ -619,6 +627,36 @@ impl BoundedDiskReader {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn oversized_disk_capacities_are_rejected_before_staging() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let paths =
+            resolve_download_paths(dir.path(), Path::new("out.bin"), TransferId::new(), false)
+                .expect("paths");
+        for (name, cfg) in [
+            (
+                "write_queue_chunks",
+                DiskIoConfig {
+                    write_queue_chunks: Semaphore::MAX_PERMITS + 1,
+                    ..DiskIoConfig::default()
+                },
+            ),
+            (
+                "max_buffered_bytes",
+                DiskIoConfig {
+                    max_buffered_bytes: Semaphore::MAX_PERMITS + 1,
+                    ..DiskIoConfig::default()
+                },
+            ),
+        ] {
+            let err = BoundedDiskWriter::open(paths.clone(), 8192, false, &cfg)
+                .await
+                .expect_err("oversized capacity");
+            assert!(matches!(err, EngineError::InvalidInput(message) if message.contains(name)));
+            assert!(!paths.part_path.as_path().exists());
+        }
+    }
 
     #[test]
     fn resolve_download_paths_handles_255_byte_filename_and_rejects_traversal() {
@@ -669,6 +707,21 @@ mod tests {
             matches!(err, EngineError::Integrity(ref msg) if msg.contains("changed during upload")),
             "got {err:?}"
         );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn upload_checksum_uses_the_open_file_after_path_replacement() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("src.bin");
+        std::fs::write(&path, b"original").expect("write");
+        let file = BoundedDiskReader::open_checked(&path).expect("open");
+        std::fs::rename(&path, dir.path().join("old.bin")).expect("rename source");
+        std::fs::write(&path, b"replaced").expect("replace original path");
+        let checksum = BoundedDiskReader::stream_md5_hex(file, path, 8)
+            .await
+            .expect("hash source");
+        assert_eq!(checksum, format!("{:x}", md5::compute(b"original")));
     }
 
     #[tokio::test]
