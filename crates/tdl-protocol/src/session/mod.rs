@@ -18,12 +18,26 @@ use zeroize::Zeroize;
 use crate::types::{DcEndpointTable, DcOptionInfo, PeerIdKind, PeerRefData};
 
 /// Serializable DC entry inside [`SessionSnapshot`].
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SnapshotDcOption {
     pub id: i32,
     pub ipv4: SocketAddrV4,
     pub ipv6: SocketAddrV6,
     pub auth_key_hex: Option<String>,
+}
+
+impl fmt::Debug for SnapshotDcOption {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("SnapshotDcOption")
+            .field("id", &self.id)
+            .field("ipv4", &self.ipv4)
+            .field("ipv6", &self.ipv6)
+            .field(
+                "auth_key_hex",
+                &self.auth_key_hex.as_ref().map(|_| "[REDACTED]"),
+            )
+            .finish()
+    }
 }
 
 impl Drop for SnapshotDcOption {
@@ -170,7 +184,11 @@ impl TdlSession {
             ..SessionData::default()
         };
         for dc in snapshot.dc_options {
-            let auth_key = dc.auth_key_hex.as_deref().and_then(decode_hex_256);
+            let auth_key = dc
+                .auth_key_hex
+                .as_deref()
+                .and_then(crate::decode_hex_256)
+                .map(|k| *k);
             data.dc_options.insert(
                 dc.id,
                 DcOption {
@@ -641,16 +659,4 @@ pub(super) fn split_v4_v6(addr: SocketAddr) -> (SocketAddrV4, SocketAddrV6) {
         ),
         SocketAddr::V6(v6) => (SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, 0), v6),
     }
-}
-
-fn decode_hex_256(hex: &str) -> Option<[u8; 256]> {
-    if hex.len() != 512 {
-        return None;
-    }
-    let mut out = [0u8; 256];
-    for (i, slot) in out.iter_mut().enumerate() {
-        let pair = &hex[i * 2..i * 2 + 2];
-        *slot = u8::from_str_radix(pair, 16).ok()?;
-    }
-    Some(out)
 }

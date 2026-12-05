@@ -2,27 +2,16 @@ use aes::cipher::{KeyIvInit, StreamCipher};
 use sha2::{Digest as _, Sha256};
 
 use crate::chunk::{MAX_DOWNLOAD_CHUNK_SIZE, ONE_MIB, validate_download_chunk};
+use crate::constant_time_eq;
 use crate::error::ProtocolError;
 use crate::types::FileHashEntry;
 
 type Aes256Ctr = ctr::Ctr128BE<aes::Aes256>;
 
-/// Decrypts an encrypted CDN file chunk using AES-256-CTR.
+/// Decrypts an encrypted CDN file chunk in place using AES-256-CTR.
 ///
 /// Per <https://core.telegram.org/cdn>: the last 4 bytes of `base_iv` (`iv[12..16]`)
 /// are **replaced** (not added) with the big-endian 32-bit block counter `(offset / 16)`.
-#[cfg(test)]
-fn decrypt_cdn_chunk(
-    key: &[u8; 32],
-    base_iv: &[u8; 16],
-    offset: u64,
-    ciphertext: &[u8],
-) -> Result<Vec<u8>, ProtocolError> {
-    let mut plaintext = ciphertext.to_vec();
-    decrypt_cdn_chunk_in_place(key, base_iv, offset, &mut plaintext)?;
-    Ok(plaintext)
-}
-
 pub(crate) fn decrypt_cdn_chunk_in_place(
     key: &[u8; 32],
     base_iv: &[u8; 16],
@@ -46,6 +35,22 @@ pub(crate) fn decrypt_cdn_chunk_in_place(
     let mut cipher = Aes256Ctr::new(key.into(), &iv.into());
     cipher.apply_keystream(buf);
     Ok(())
+}
+
+fn overlapping_hashes_sorted(
+    start: u64,
+    end: u64,
+    hashes: &[FileHashEntry],
+) -> Vec<&FileHashEntry> {
+    let mut matching: Vec<&FileHashEntry> = hashes
+        .iter()
+        .filter(|h| {
+            let h_end = h.offset.saturating_add(h.limit.max(0) as u64);
+            h.limit > 0 && h_end > start && h.offset < end
+        })
+        .collect();
+    matching.sort_by_key(|h| (h.offset, h.limit));
+    matching
 }
 
 /// Verifies decrypted CDN plaintext against Telegram `FileHash` SHA-256 blocks.
@@ -76,14 +81,7 @@ pub(crate) fn verify_cdn_hashes(
     };
 
     let mut covered_until = offset;
-    let mut matching: Vec<&FileHashEntry> = hashes
-        .iter()
-        .filter(|h| {
-            let h_end = h.offset.saturating_add(h.limit.max(0) as u64);
-            h.limit > 0 && h_end > offset && h.offset < end
-        })
-        .collect();
-    matching.sort_by_key(|h| (h.offset, h.limit));
+    let matching = overlapping_hashes_sorted(offset, end, hashes);
 
     if matching.is_empty() {
         return Err(ProtocolError::CdnHashMismatch {
@@ -104,7 +102,7 @@ pub(crate) fn verify_cdn_hashes(
             let rel_start = (entry.offset - offset) as usize;
             let rel_end = (h_end - offset) as usize;
             let digest: [u8; 32] = Sha256::digest(&plaintext[rel_start..rel_end]).into();
-            if digest != entry.hash {
+            if !constant_time_eq(&digest, &entry.hash) {
                 return Err(ProtocolError::CdnHashMismatch {
                     offset: entry.offset,
                     limit: entry.limit as usize,
@@ -142,14 +140,7 @@ pub(super) fn classify_hash_coverage(
     req_end: u64,
     hashes: &[FileHashEntry],
 ) -> HashCoverage {
-    let mut matching: Vec<&FileHashEntry> = hashes
-        .iter()
-        .filter(|h| {
-            let h_end = h.offset.saturating_add(h.limit.max(0) as u64);
-            h.limit > 0 && h_end > offset && h.offset < req_end
-        })
-        .collect();
-    matching.sort_by_key(|h| (h.offset, h.limit));
+    let matching = overlapping_hashes_sorted(offset, req_end, hashes);
 
     let Some(first) = matching.first() else {
         return HashCoverage::Missing;
@@ -279,8 +270,8 @@ mod tests {
         let mut enc = Aes256Ctr::new(&key.into(), &expected_iv.into());
         enc.apply_keystream(&mut ciphertext);
 
-        let decrypted =
-            decrypt_cdn_chunk(&key, &base_iv, offset, &ciphertext).expect("decrypt chunk");
+        let mut decrypted = ciphertext;
+        decrypt_cdn_chunk_in_place(&key, &base_iv, offset, &mut decrypted).expect("decrypt chunk");
         assert_eq!(decrypted, plaintext);
     }
 

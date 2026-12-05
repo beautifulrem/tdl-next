@@ -6,6 +6,7 @@ use serde::{Deserialize, Serialize};
 use tokio::net::TcpListener;
 use tokio::task::{JoinHandle, JoinSet};
 use url::Url;
+use zeroize::Zeroizing;
 
 use crate::error::ProtocolError;
 
@@ -172,7 +173,7 @@ impl ProxyConfig {
 pub struct LoopbackSocksBridge {
     listen_addr: SocketAddr,
     username: String,
-    password: String,
+    password: Zeroizing<String>,
     task: JoinHandle<()>,
 }
 
@@ -199,11 +200,11 @@ impl LoopbackSocksBridge {
             ));
         }
 
-        let mut secret = [0u8; 32];
-        getrandom::fill(&mut secret)
+        let mut secret = Zeroizing::new([0u8; 32]);
+        getrandom::fill(secret.as_mut())
             .map_err(|e| ProtocolError::ProxyError(format!("RNG failed: {e}")))?;
         let username = crate::encode_hex_lower(&secret[..16]);
-        let password = crate::encode_hex_lower(&secret[16..]);
+        let password = Zeroizing::new(crate::encode_hex_lower(&secret[16..]));
 
         let tls_connector = build_tls_connector(&config).await?;
         let listener = TcpListener::bind("127.0.0.1:0")
@@ -251,7 +252,9 @@ impl LoopbackSocksBridge {
     pub fn socks5_url(&self) -> String {
         format!(
             "socks5://{}:{}@{}",
-            self.username, self.password, self.listen_addr
+            self.username,
+            self.password.as_str(),
+            self.listen_addr
         )
     }
 }

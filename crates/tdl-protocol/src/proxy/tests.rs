@@ -97,7 +97,7 @@ async fn debug_redacts_loopback_bridge_password_and_connect_preserves_early_payl
     .expect("bridge start");
     let bridge_dbg = format!("{bridge:?}");
     assert!(bridge_dbg.contains("[REDACTED]"));
-    assert!(!bridge_dbg.contains(&bridge.password));
+    assert!(!bridge_dbg.contains(bridge.password.as_str()));
 
     let (mut client, mut server) = tokio::io::duplex(1024);
     let srv = tokio::spawn(async move {

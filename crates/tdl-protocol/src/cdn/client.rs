@@ -8,7 +8,7 @@ use grammers_mtsender::{Sender, SenderPoolHandle, ServerAddr, connect_with_auth}
 use grammers_tl_types as tl;
 use sha2::{Digest as _, Sha256};
 use tokio::sync::{Mutex, RwLock};
-use zeroize::Zeroize;
+use zeroize::Zeroizing;
 
 use super::dh_rsa::{RsaPublicKeyEntry, generate_auth_key_with_rsa};
 use super::verify::{
@@ -101,18 +101,10 @@ pub(crate) struct CdnClient {
     test_cdn_key: Option<Arc<RsaPublicKeyEntry>>,
     reconnect_timeout: Option<Duration>,
     cdn_keys: RwLock<HashMap<i32, Vec<Arc<RsaPublicKeyEntry>>>>,
-    cdn_auth_keys: RwLock<HashMap<i32, [u8; 256]>>,
+    cdn_auth_keys: RwLock<HashMap<i32, Zeroizing<[u8; 256]>>>,
     cdn_init_locks: crate::dc_locks::DcLocks,
     cdn_senders: Mutex<HashMap<CdnSenderPoolKey, Vec<CdnSender>>>,
     cdn_hash_cache: std::sync::Mutex<CdnHashCache>,
-}
-
-impl Drop for CdnClient {
-    fn drop(&mut self) {
-        for key in self.cdn_auth_keys.get_mut().values_mut() {
-            key.zeroize();
-        }
-    }
 }
 
 impl CdnClient {
@@ -194,16 +186,16 @@ impl CdnClient {
     ) -> Result<[u8; 256], ProtocolError> {
         {
             let guard = self.cdn_auth_keys.read().await;
-            if let Some(&key) = guard.get(&cdn_dc_id) {
-                return Ok(key);
+            if let Some(key) = guard.get(&cdn_dc_id) {
+                return Ok(**key);
             }
         }
 
         let _guard = self.cdn_init_locks.lock(cdn_dc_id).await;
         {
             let guard = self.cdn_auth_keys.read().await;
-            if let Some(&key) = guard.get(&cdn_dc_id) {
-                return Ok(key);
+            if let Some(key) = guard.get(&cdn_dc_id) {
+                return Ok(**key);
             }
         }
 
@@ -215,7 +207,10 @@ impl CdnClient {
             .await
             .map_err(|e| tag_flood_dc(e, cdn_dc_id))?;
 
-        self.cdn_auth_keys.write().await.insert(cdn_dc_id, auth_key);
+        self.cdn_auth_keys
+            .write()
+            .await
+            .insert(cdn_dc_id, Zeroizing::new(auth_key));
         Ok(auth_key)
     }
 

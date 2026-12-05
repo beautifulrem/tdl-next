@@ -9,10 +9,12 @@ use grammers_mtsender::{Sender, ServerAddr};
 use grammers_tl_types::{self as tl, Cursor, Deserializable, Serializable};
 use num_bigint::BigUint;
 use sha1::{Digest as _, Sha1};
+use zeroize::Zeroizing;
 
 use super::make_server_addr;
 use crate::error::ProtocolError;
 use crate::timeout::{capped, with_timeout};
+use crate::{aes_ige_decrypt, aes_ige_encrypt, constant_time_eq};
 
 /// Parsed RSA public key (for CDN DCs or test DC pre-auth).
 pub(crate) struct RsaPublicKeyEntry {
@@ -269,19 +271,19 @@ where
     })
 }
 
-async fn generate_auth_key_with_rsa_inner(
-    addr: ServerAddr,
+struct DhStep1 {
+    nonce: [u8; 16],
+    server_nonce: [u8; 16],
+    new_nonce: Zeroizing<[u8; 32]>,
+    dh_ok: tl::types::ServerDhParamsOk,
+}
+
+async fn dh_step1_req_dh_params(
+    sender: &mut Sender<transport::Full, mtp::Plain>,
     keys: &[Arc<RsaPublicKeyEntry>],
     pq_dc: Option<i32>,
     timeout: Option<Duration>,
-) -> Result<[u8; 256], ProtocolError> {
-    let mut sender = dh_step_with_timeout(
-        timeout,
-        Sender::connect(transport::Full::new(), mtp::Plain::new(), addr),
-    )
-    .await?
-    .map_err(|e| ProtocolError::TransientDisconnect(format!("CDN TCP connect failed: {e}")))?;
-
+) -> Result<DhStep1, ProtocolError> {
     let mut nonce = [0u8; 16];
     getrandom::fill(&mut nonce)
         .map_err(|e| ProtocolError::ProtocolViolation(format!("RNG failed: {e}")))?;
@@ -296,13 +298,10 @@ async fn generate_auth_key_with_rsa_inner(
             "CDN ResPq nonce mismatch".to_string(),
         ));
     }
-    if res_pq.pq.len() != 8 {
-        return Err(ProtocolError::ProtocolViolation(
-            "CDN ResPq invalid pq length".to_string(),
-        ));
-    }
-    let mut pq_buf = [0u8; 8];
-    pq_buf.copy_from_slice(&res_pq.pq);
+    let pq_buf: [u8; 8] =
+        res_pq.pq.as_slice().try_into().map_err(|_| {
+            ProtocolError::ProtocolViolation("CDN ResPq invalid pq length".to_string())
+        })?;
     let pq = u64::from_be_bytes(pq_buf);
     let (p, q) = factorize(pq);
 
@@ -317,24 +316,24 @@ async fn generate_auth_key_with_rsa_inner(
             ))
         })?;
 
-    let mut rand_step2 = [0u8; 32 + 224];
-    getrandom::fill(&mut rand_step2)
+    let mut rand_step2 = Zeroizing::new([0u8; 32 + 224]);
+    getrandom::fill(rand_step2.as_mut())
         .map_err(|e| ProtocolError::ProtocolViolation(format!("RNG failed: {e}")))?;
-    let mut new_nonce = [0u8; 32];
+    let mut new_nonce = Zeroizing::new([0u8; 32]);
     new_nonce.copy_from_slice(&rand_step2[..32]);
-    let mut rsa_rand = [0u8; 224];
+    let mut rsa_rand = Zeroizing::new([0u8; 224]);
     rsa_rand.copy_from_slice(&rand_step2[32..]);
 
     let p_bytes = trim_leading_zeros(&p.to_be_bytes()).to_vec();
     let q_bytes = trim_leading_zeros(&q.to_be_bytes()).to_vec();
-    let pq_inner = match pq_dc {
+    let pq_inner = Zeroizing::new(match pq_dc {
         Some(dc) => tl::enums::PQInnerData::Dc(tl::types::PQInnerDataDc {
             pq: pq.to_be_bytes().to_vec(),
             p: p_bytes.clone(),
             q: q_bytes.clone(),
             nonce,
             server_nonce: res_pq.server_nonce,
-            new_nonce,
+            new_nonce: *new_nonce,
             dc,
         })
         .to_bytes(),
@@ -344,10 +343,10 @@ async fn generate_auth_key_with_rsa_inner(
             q: q_bytes.clone(),
             nonce,
             server_nonce: res_pq.server_nonce,
-            new_nonce,
+            new_nonce: *new_nonce,
         })
         .to_bytes(),
-    };
+    });
 
     let encrypted_data = rsa::encrypt_hashed(&pq_inner, &matched.key, &rsa_rand);
     let dh_params = dh_step_with_timeout(
@@ -364,7 +363,7 @@ async fn generate_auth_key_with_rsa_inner(
     .await?
     .map_err(ProtocolError::from_invocation_error)?;
 
-    let mut dh_ok = match dh_params {
+    let dh_ok = match dh_params {
         tl::enums::ServerDhParams::Ok(ok) => ok,
         tl::enums::ServerDhParams::Fail(_) => {
             return Err(ProtocolError::ProtocolViolation(
@@ -377,11 +376,21 @@ async fn generate_auth_key_with_rsa_inner(
             "CDN ServerDhParams nonce mismatch".to_string(),
         ));
     }
+    Ok(DhStep1 {
+        nonce,
+        server_nonce: res_pq.server_nonce,
+        new_nonce,
+        dh_ok,
+    })
+}
 
-    let (aes_key, aes_iv) =
-        grammers_crypto::generate_key_data_from_nonce(&res_pq.server_nonce, &new_nonce);
-    grammers_crypto::aes::ige_decrypt(&mut dh_ok.encrypted_answer, &aes_key, &aes_iv);
-    let plain_answer = dh_ok.encrypted_answer;
+async fn dh_step2_decrypt_and_verify_inner(
+    step1: &mut DhStep1,
+    aes_key: &[u8; 32],
+    aes_iv: &[u8; 32],
+) -> Result<(BigUint, BigUint, BigUint), ProtocolError> {
+    aes_ige_decrypt(&mut step1.dh_ok.encrypted_answer, aes_key, aes_iv)?;
+    let plain_answer = &step1.dh_ok.encrypted_answer;
     if plain_answer.len() < 20 {
         return Err(ProtocolError::ProtocolViolation(
             "CDN ServerDhInnerData too short".to_string(),
@@ -394,12 +403,12 @@ async fn generate_auth_key_with_rsa_inner(
             .map_err(|e| ProtocolError::ProtocolViolation(format!("CDN DH inner decode: {e}")))?;
 
     let expected_hash: [u8; 20] = Sha1::digest(&plain_answer[20..20 + cursor.pos()]).into();
-    if plain_answer[..20] != expected_hash {
+    if !constant_time_eq(&plain_answer[..20], &expected_hash) {
         return Err(ProtocolError::ProtocolViolation(
             "CDN DH answer SHA1 mismatch".to_string(),
         ));
     }
-    if inner.nonce != nonce || inner.server_nonce != res_pq.server_nonce {
+    if inner.nonce != step1.nonce || inner.server_nonce != step1.server_nonce {
         return Err(ProtocolError::ProtocolViolation(
             "CDN ServerDhInnerData nonce mismatch".to_string(),
         ));
@@ -430,9 +439,35 @@ async fn generate_auth_key_with_rsa_inner(
             "CDN g_a out of safe range".to_string(),
         ));
     }
+    Ok((dh_prime, g, g_a))
+}
 
-    let mut rand_step3 = [0u8; 256 + 16];
-    getrandom::fill(&mut rand_step3)
+async fn generate_auth_key_with_rsa_inner(
+    addr: ServerAddr,
+    keys: &[Arc<RsaPublicKeyEntry>],
+    pq_dc: Option<i32>,
+    timeout: Option<Duration>,
+) -> Result<[u8; 256], ProtocolError> {
+    let mut sender = dh_step_with_timeout(
+        timeout,
+        Sender::connect(transport::Full::new(), mtp::Plain::new(), addr),
+    )
+    .await?
+    .map_err(|e| ProtocolError::TransientDisconnect(format!("CDN TCP connect failed: {e}")))?;
+
+    let mut step1 = dh_step1_req_dh_params(&mut sender, keys, pq_dc, timeout).await?;
+    let (raw_key, raw_iv) =
+        grammers_crypto::generate_key_data_from_nonce(&step1.server_nonce, &step1.new_nonce);
+    let aes_key = Zeroizing::new(raw_key);
+    let aes_iv = Zeroizing::new(raw_iv);
+
+    let (dh_prime, g, g_a) =
+        dh_step2_decrypt_and_verify_inner(&mut step1, &aes_key, &aes_iv).await?;
+
+    let safety_low = BigUint::from(1u32) << (2048 - 64);
+    let safety_high = &dh_prime - &safety_low;
+    let mut rand_step3 = Zeroizing::new([0u8; 256 + 16]);
+    getrandom::fill(rand_step3.as_mut())
         .map_err(|e| ProtocolError::ProtocolViolation(format!("RNG failed: {e}")))?;
     let b = BigUint::from_bytes_be(&rand_step3[..256]);
     let g_b = g.modpow(&b, &dh_prime);
@@ -444,8 +479,8 @@ async fn generate_auth_key_with_rsa_inner(
     let gab = g_a.modpow(&b, &dh_prime);
 
     let client_inner = tl::enums::ClientDhInnerData::Data(tl::types::ClientDhInnerData {
-        nonce,
-        server_nonce: res_pq.server_nonce,
+        nonce: step1.nonce,
+        server_nonce: step1.server_nonce,
         retry_id: 0,
         g_b: g_b.to_bytes_be(),
     })
@@ -456,43 +491,43 @@ async fn generate_auth_key_with_rsa_inner(
     client_buf.extend_from_slice(&client_inner);
     let pad_len = (16 - (client_buf.len() % 16)) % 16;
     client_buf.extend_from_slice(&rand_step3[256..256 + pad_len]);
-    grammers_crypto::aes::ige_encrypt(&mut client_buf, &aes_key, &aes_iv);
+    aes_ige_encrypt(&mut client_buf, &aes_key, &aes_iv)?;
 
     let answer = dh_step_with_timeout(
         timeout,
         sender.invoke(&tl::functions::SetClientDhParams {
-            nonce,
-            server_nonce: res_pq.server_nonce,
+            nonce: step1.nonce,
+            server_nonce: step1.server_nonce,
             encrypted_data: client_buf,
         }),
     )
     .await?
     .map_err(ProtocolError::from_invocation_error)?;
 
-    let mut key_bytes = [0u8; 256];
-    let gab_bytes = gab.to_bytes_be();
+    let mut key_bytes = Zeroizing::new([0u8; 256]);
+    let gab_bytes = Zeroizing::new(gab.to_bytes_be());
     if gab_bytes.len() > 256 {
         return Err(ProtocolError::ProtocolViolation(
             "CDN DH key exceeds 256 bytes".to_string(),
         ));
     }
     key_bytes[256 - gab_bytes.len()..].copy_from_slice(&gab_bytes);
-    let auth_key = AuthKey::from_bytes(key_bytes);
+    let auth_key = AuthKey::from_bytes(*key_bytes);
 
     match answer {
         tl::enums::SetClientDhParamsAnswer::DhGenOk(ok) => {
-            if ok.nonce != nonce || ok.server_nonce != res_pq.server_nonce {
+            if ok.nonce != step1.nonce || ok.server_nonce != step1.server_nonce {
                 return Err(ProtocolError::ProtocolViolation(
                     "CDN DhGenOk nonce mismatch".to_string(),
                 ));
             }
-            let expected = auth_key.calc_new_nonce_hash(&new_nonce, 1);
-            if ok.new_nonce_hash1 != expected {
+            let expected = auth_key.calc_new_nonce_hash(&step1.new_nonce, 1);
+            if !constant_time_eq(&ok.new_nonce_hash1, &expected) {
                 return Err(ProtocolError::ProtocolViolation(
                     "CDN DhGenOk new_nonce_hash1 mismatch".to_string(),
                 ));
             }
-            Ok(key_bytes)
+            Ok(*key_bytes)
         }
         _ => Err(ProtocolError::ProtocolViolation(
             "CDN DH key exchange rejected".to_string(),

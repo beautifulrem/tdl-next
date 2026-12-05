@@ -6,6 +6,7 @@ use rustls_pki_types::ServerName;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpStream, lookup_host};
 use tokio_rustls::TlsConnector;
+use zeroize::Zeroizing;
 
 use super::{ProxyConfig, format_authority};
 use crate::error::ProtocolError;
@@ -142,13 +143,27 @@ pub(super) async fn http_connect_handshake<S>(
 where
     S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
 {
-    let mut req = format!(
+    if target_authority.is_empty()
+        || target_authority
+            .bytes()
+            .any(|b| b.is_ascii_control() || b == b' ')
+    {
+        return Err(ProtocolError::ProxyError(
+            "invalid HTTP CONNECT target authority".to_string(),
+        ));
+    }
+    let mut req = Zeroizing::new(format!(
         "CONNECT {target_authority} HTTP/1.1\r\nHost: {target_authority}\r\nProxy-Connection: Keep-Alive\r\n"
-    );
+    ));
     if let Some(u) = username {
         let p = password.unwrap_or("");
-        let creds = base64::engine::general_purpose::STANDARD.encode(format!("{u}:{p}"));
-        req.push_str(&format!("Proxy-Authorization: Basic {creds}\r\n"));
+        let raw_creds = Zeroizing::new(format!("{u}:{p}"));
+        let creds =
+            Zeroizing::new(base64::engine::general_purpose::STANDARD.encode(raw_creds.as_bytes()));
+        req.push_str(&format!(
+            "Proxy-Authorization: Basic {}\r\n",
+            creds.as_str()
+        ));
     }
     req.push_str("\r\n");
 

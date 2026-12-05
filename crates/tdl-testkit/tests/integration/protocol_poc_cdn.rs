@@ -1,6 +1,6 @@
 use tdl_protocol::{
-    BackendConfig, CdnRedirectInfo, LinkTarget, MediaPool, MtprotoBackend, PeerIdKind, PeerRefData,
-    ProtocolError, ProxyConfig,
+    BackendConfig, LinkTarget, MediaPool, MtprotoBackend, PeerIdKind, PeerRefData, ProtocolError,
+    ProxyConfig,
 };
 use tdl_testkit::{MockChannelSpec, MockSocks5Proxy, MockTelegramCluster};
 
@@ -48,10 +48,8 @@ async fn poc_11_cdn_aes_ctr_file_hash_tamper_and_master_fallback() {
             f.tamper_cdn_offsets.insert(0);
         })
         .await;
-    let redirect_no_fallback = CdnRedirectInfo {
-        location: None,
-        ..(*redirect).clone()
-    };
+    let mut redirect_no_fallback = (*redirect).clone();
+    redirect_no_fallback.location = None;
     let tamper_err = backend
         .get_cdn_file_chunk(&redirect_no_fallback, 1, 0, 262_144, false)
         .await
@@ -126,10 +124,8 @@ async fn poc_12_cdn_sub_block_and_straddling_verify_tamper_and_fallback() {
             f.require_reupload_once = true;
         })
         .await;
-    let redirect_empty_hashes = CdnRedirectInfo {
-        file_hashes: Vec::new(),
-        ..(*redirect).clone()
-    };
+    let mut redirect_empty_hashes = (*redirect).clone();
+    redirect_empty_hashes.file_hashes.clear();
     let retried_chunk = backend
         .get_cdn_file_chunk(&redirect_empty_hashes, 1, 0, 65_536, false)
         .await
@@ -145,10 +141,8 @@ async fn poc_12_cdn_sub_block_and_straddling_verify_tamper_and_fallback() {
             f.tamper_cdn_offsets.insert(0);
         })
         .await;
-    let redirect_no_fallback = CdnRedirectInfo {
-        location: None,
-        ..(*redirect).clone()
-    };
+    let mut redirect_no_fallback = (*redirect).clone();
+    redirect_no_fallback.location = None;
     let tamper_sub_err = backend
         .get_cdn_file_chunk(&redirect_no_fallback, 1, 0, 65_536, false)
         .await
@@ -419,10 +413,8 @@ async fn poc_15_cdn_empty_and_block_aligned_truncation_fallback() {
     let ProtocolError::CdnRedirect(redirect) = err else {
         panic!("expected CdnRedirect, got {err:?}");
     };
-    let redirect_no_fallback = CdnRedirectInfo {
-        location: None,
-        ..(*redirect).clone()
-    };
+    let mut redirect_no_fallback = (*redirect).clone();
+    redirect_no_fallback.location = None;
 
     // 15a. Rogue CDN returns 0 bytes (CdnFile::File { bytes: [] }) when FileHash proves data exists:
     // location: None MUST fail with CdnHashMismatch (never Ok(empty));
@@ -504,10 +496,8 @@ async fn poc_15_cdn_empty_and_block_aligned_truncation_fallback() {
     let ProtocolError::CdnRedirect(odd_redirect) = odd_err else {
         panic!("expected CdnRedirect, got {odd_err:?}");
     };
-    let odd_no_fallback = CdnRedirectInfo {
-        location: None,
-        ..(*odd_redirect).clone()
-    };
+    let mut odd_no_fallback = (*odd_redirect).clone();
+    odd_no_fallback.location = None;
     let odd_chunk = backend
         .get_cdn_file_chunk(&odd_no_fallback, 1, 0, 262_144, false)
         .await
@@ -550,10 +540,8 @@ async fn poc_16_cdn_missing_hashes_empty_response_fallback() {
         redirect.file_hashes.is_empty(),
         "expected empty redirect.file_hashes"
     );
-    let redirect_no_fallback = CdnRedirectInfo {
-        location: None,
-        ..(*redirect).clone()
-    };
+    let mut redirect_no_fallback = (*redirect).clone();
+    redirect_no_fallback.location = None;
 
     // PROBE_C3 regression: redirect.file_hashes is [], master DC returns [] for
     // upload.getCdnFileHashes(0), and rogue CDN DC 203 returns CdnFile::File { bytes: [] }.

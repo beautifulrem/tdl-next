@@ -1,9 +1,11 @@
 use std::collections::HashMap;
+use std::fmt;
 use std::net::SocketAddr;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use serde::{Deserialize, Serialize};
+use zeroize::Zeroize;
 
 /// Kind of Telegram peer.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -199,7 +201,7 @@ pub struct FileHashEntry {
 }
 
 /// Redirect metadata returned by `upload.fileCdnRedirect`.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct CdnRedirectInfo {
     pub dc_id: i32,
     pub file_token: Vec<u8>,
@@ -207,6 +209,27 @@ pub struct CdnRedirectInfo {
     pub encryption_iv: [u8; 16],
     pub file_hashes: Vec<FileHashEntry>,
     pub location: Option<FileLocation>,
+}
+
+impl fmt::Debug for CdnRedirectInfo {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("CdnRedirectInfo")
+            .field("dc_id", &self.dc_id)
+            .field("file_token_len", &self.file_token.len())
+            .field("encryption_key", &"[REDACTED]")
+            .field("encryption_iv", &"[REDACTED]")
+            .field("file_hashes_count", &self.file_hashes.len())
+            .field("location", &self.location)
+            .finish()
+    }
+}
+
+impl Drop for CdnRedirectInfo {
+    fn drop(&mut self) {
+        self.file_token.zeroize();
+        self.encryption_key.zeroize();
+        self.encryption_iv.zeroize();
+    }
 }
 
 /// RAII lease on an isolated media lane socket.
@@ -260,10 +283,25 @@ pub struct MediaPoolMetrics {
 }
 
 /// Exported cross-DC authorization payload.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct ExportedAuth {
     pub id: i64,
     pub bytes: Vec<u8>,
+}
+
+impl fmt::Debug for ExportedAuth {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ExportedAuth")
+            .field("id", &self.id)
+            .field("bytes", &"[REDACTED]")
+            .finish()
+    }
+}
+
+impl Drop for ExportedAuth {
+    fn drop(&mut self) {
+        self.bytes.zeroize();
+    }
 }
 
 /// Configuration for `account.initTakeoutSession`.
@@ -580,5 +618,39 @@ mod tests {
         assert_eq!(table.primary_v4.len(), 2);
         assert_eq!(table.media_only_v4.len(), 1);
         assert_eq!(table.cdn_v4.len(), 1);
+    }
+
+    #[test]
+    fn debug_redacts_protocol_secrets() {
+        let redirect = CdnRedirectInfo {
+            dc_id: 203,
+            file_token: b"super-secret-token".to_vec(),
+            encryption_key: [0xAB; 32],
+            encryption_iv: [0xCD; 16],
+            file_hashes: Vec::new(),
+            location: None,
+        };
+        let dbg = format!("{redirect:?}");
+        assert!(dbg.contains("[REDACTED]"));
+        assert!(!dbg.contains("171")); // 0xAB
+        assert!(!dbg.contains("205")); // 0xCD
+
+        let exported = ExportedAuth {
+            id: 7,
+            bytes: vec![0xDE, 0xAD, 0xBE, 0xEF],
+        };
+        let exp_dbg = format!("{exported:?}");
+        assert!(exp_dbg.contains("[REDACTED]"));
+        assert!(!exp_dbg.contains("222"));
+
+        let snap_dc = crate::SnapshotDcOption {
+            id: 2,
+            ipv4: "127.0.0.1:443".parse().expect("v4"),
+            ipv6: "[::1]:443".parse().expect("v6"),
+            auth_key_hex: Some("aabbccdd".repeat(64)),
+        };
+        let snap_dbg = format!("{snap_dc:?}");
+        assert!(snap_dbg.contains("[REDACTED]"));
+        assert!(!snap_dbg.contains("aabbccdd"));
     }
 }

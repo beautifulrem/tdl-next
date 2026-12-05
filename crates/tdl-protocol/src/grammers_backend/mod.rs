@@ -297,7 +297,7 @@ impl MtprotoBackend for GrammersBackend {
         })
     }
 
-    async fn import_auth(&self, dc_id: i32, auth: ExportedAuth) -> Result<(), ProtocolError> {
+    async fn import_auth(&self, dc_id: i32, mut auth: ExportedAuth) -> Result<(), ProtocolError> {
         self.ensure_dc_ready(dc_id).await?;
         let handle = self.main.read().await.handle.clone();
         let _res: tl::enums::auth::Authorization = invoke_dc_with_timeout(
@@ -305,7 +305,7 @@ impl MtprotoBackend for GrammersBackend {
             dc_id,
             &tl::functions::auth::ImportAuthorization {
                 id: auth.id,
-                bytes: auth.bytes,
+                bytes: std::mem::take(&mut auth.bytes),
             },
             self.config.reconnect_timeout,
         )

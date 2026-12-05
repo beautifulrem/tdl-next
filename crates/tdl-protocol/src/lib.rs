@@ -61,6 +61,56 @@ pub fn encode_hex_lower(bytes: &[u8]) -> String {
     out
 }
 
+fn hex_nibble(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
+    }
+}
+
+/// Decodes a 512-character ASCII hexadecimal string into a zeroizing 256-byte auth key.
+///
+/// Safe against arbitrary non-ASCII UTF-8 input (never panics on char boundaries).
+pub fn decode_hex_256(hex: &str) -> Option<zeroize::Zeroizing<[u8; 256]>> {
+    let bytes = hex.as_bytes();
+    if bytes.len() != 512 {
+        return None;
+    }
+    let mut out = zeroize::Zeroizing::new([0u8; 256]);
+    for (pair, slot) in bytes.as_chunks::<2>().0.iter().zip(out.iter_mut()) {
+        *slot = (hex_nibble(pair[0])? << 4) | hex_nibble(pair[1])?;
+    }
+    Some(out)
+}
+
+/// Decrypts `buf` in place using Telegram's AES-256-IGE mode, rejecting unaligned buffers
+/// instead of panicking.
+pub fn aes_ige_decrypt(buf: &mut [u8], key: &[u8; 32], iv: &[u8; 32]) -> Result<(), ProtocolError> {
+    if !buf.len().is_multiple_of(16) {
+        return Err(ProtocolError::ProtocolViolation(format!(
+            "AES-256-IGE ciphertext length {} is not 16-byte aligned",
+            buf.len()
+        )));
+    }
+    grammers_crypto::aes::ige_decrypt(buf, key, iv);
+    Ok(())
+}
+
+/// Encrypts `buf` in place using Telegram's AES-256-IGE mode, rejecting unaligned buffers
+/// instead of panicking.
+pub fn aes_ige_encrypt(buf: &mut [u8], key: &[u8; 32], iv: &[u8; 32]) -> Result<(), ProtocolError> {
+    if !buf.len().is_multiple_of(16) {
+        return Err(ProtocolError::ProtocolViolation(format!(
+            "AES-256-IGE plaintext length {} is not 16-byte aligned",
+            buf.len()
+        )));
+    }
+    grammers_crypto::aes::ige_encrypt(buf, key, iv);
+    Ok(())
+}
+
 /// Constant-time byte-slice equality comparison (returns `false` when lengths differ).
 pub fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
     if a.len() != b.len() {
@@ -71,4 +121,51 @@ pub fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
         diff |= x ^ y;
     }
     diff == 0
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn decode_hex_256_roundtrips_and_rejects_multibyte_utf8_without_panicking() {
+        let mut raw = [0u8; 256];
+        for (i, slot) in raw.iter_mut().enumerate() {
+            *slot = i as u8;
+        }
+        let encoded = encode_hex_lower(&raw);
+        assert_eq!(&*decode_hex_256(&encoded).expect("valid hex"), &raw);
+        assert_eq!(
+            &*decode_hex_256(&encoded.to_ascii_uppercase()).expect("upper hex"),
+            &raw
+        );
+
+        // 256 two-byte UTF-8 characters => 512 bytes total; slicing &str every 2 bytes would
+        // pass on byte 0..2 if even, or panic with 1 ASCII + 255 two-byte + 1 ASCII!
+        let mut crafted = String::with_capacity(512);
+        crafted.push('a');
+        for _ in 0..255 {
+            crafted.push('é'); // 2 bytes each => odd boundaries!
+        }
+        crafted.push('b');
+        assert_eq!(crafted.len(), 512);
+        assert!(decode_hex_256(&crafted).is_none());
+        assert!(decode_hex_256("deadbeef").is_none());
+    }
+
+    #[test]
+    fn aes_ige_roundtrips_and_rejects_unaligned_lengths() {
+        let key = [0x11u8; 32];
+        let iv = [0x22u8; 32];
+        let orig = [0x5au8; 48];
+        let mut buf = orig;
+        aes_ige_encrypt(&mut buf, &key, &iv).expect("encrypt");
+        assert_ne!(buf, orig);
+        aes_ige_decrypt(&mut buf, &key, &iv).expect("decrypt");
+        assert_eq!(buf, orig);
+
+        let mut bad = [0u8; 15];
+        assert!(aes_ige_encrypt(&mut bad, &key, &iv).is_err());
+        assert!(aes_ige_decrypt(&mut bad, &key, &iv).is_err());
+    }
 }

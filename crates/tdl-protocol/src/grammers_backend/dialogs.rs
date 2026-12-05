@@ -30,7 +30,9 @@ impl GrammersBackend {
             .await?;
             let (entries, total_count, is_slice) = match resp {
                 tl::enums::contacts::Blocked::Blocked(b) => (b.blocked, None, false),
-                tl::enums::contacts::Blocked::Slice(b) => (b.blocked, Some(b.count as usize), true),
+                tl::enums::contacts::Blocked::Slice(b) => {
+                    (b.blocked, usize::try_from(b.count).ok(), true)
+                }
             };
             let batch_len = entries.len();
             if batch_len == 0 {
@@ -39,7 +41,8 @@ impl GrammersBackend {
             for tl::enums::PeerBlocked::Blocked(pb) in entries {
                 blocked_peers.insert(peer_key(&pb.peer_id));
             }
-            block_offset += batch_len as i32;
+            block_offset =
+                block_offset.saturating_add(i32::try_from(batch_len).unwrap_or(i32::MAX));
             if !is_slice || total_count.is_some_and(|c| (block_offset as usize) >= c) {
                 break;
             }
@@ -79,7 +82,7 @@ impl GrammersBackend {
                     d.messages,
                     d.chats,
                     d.users,
-                    Some(d.count as usize),
+                    usize::try_from(d.count).ok(),
                     true,
                 ),
                 tl::enums::messages::Dialogs::NotModified(_) => break,
@@ -96,18 +99,7 @@ impl GrammersBackend {
                     user_map.insert(inner.id, inner);
                 }
             }
-            let mut chat_map = HashMap::new();
-            for c in chats {
-                match &c {
-                    tl::enums::Chat::Chat(inner) => {
-                        chat_map.insert(inner.id, c);
-                    }
-                    tl::enums::Chat::Channel(inner) => {
-                        chat_map.insert(inner.id, c);
-                    }
-                    _ => {}
-                }
-            }
+            let chat_map = index_chats(chats);
             let mut last_peer_ref: Option<PeerRefData> = None;
             let mut last_top_msg = 0i32;
 
@@ -115,61 +107,7 @@ impl GrammersBackend {
                 let tl::enums::Dialog::Dialog(d) = dlg else {
                     continue;
                 };
-                let summary = match &d.peer {
-                    tl::enums::Peer::User(u) => user_map.get(&u.user_id).map(|usr| DialogSummary {
-                        peer: PeerRefData {
-                            id: usr.id,
-                            kind: PeerIdKind::User,
-                            access_hash: usr.access_hash,
-                        },
-                        title: [usr.first_name.as_deref(), usr.last_name.as_deref()]
-                            .into_iter()
-                            .flatten()
-                            .filter(|s| !s.is_empty())
-                            .collect::<Vec<_>>()
-                            .join(" "),
-                        username: usr.username.clone(),
-                        is_forum: false,
-                        is_broadcast: false,
-                        is_megagroup: false,
-                        noforwards: false,
-                        top_message: d.top_message,
-                    }),
-                    tl::enums::Peer::Chat(c) => match chat_map.get(&c.chat_id) {
-                        Some(tl::enums::Chat::Chat(ch)) => Some(DialogSummary {
-                            peer: PeerRefData {
-                                id: ch.id,
-                                kind: PeerIdKind::Chat,
-                                access_hash: None,
-                            },
-                            title: ch.title.clone(),
-                            username: None,
-                            is_forum: false,
-                            is_broadcast: false,
-                            is_megagroup: false,
-                            noforwards: ch.noforwards,
-                            top_message: d.top_message,
-                        }),
-                        _ => None,
-                    },
-                    tl::enums::Peer::Channel(p) => match chat_map.get(&p.channel_id) {
-                        Some(tl::enums::Chat::Channel(ch)) => Some(DialogSummary {
-                            peer: PeerRefData {
-                                id: ch.id,
-                                kind: PeerIdKind::Channel,
-                                access_hash: ch.access_hash,
-                            },
-                            title: ch.title.clone(),
-                            username: ch.username.clone(),
-                            is_forum: ch.forum,
-                            is_broadcast: ch.broadcast,
-                            is_megagroup: ch.megagroup || ch.gigagroup,
-                            noforwards: ch.noforwards,
-                            top_message: d.top_message,
-                        }),
-                        _ => None,
-                    },
-                };
+                let summary = dialog_summary_for_peer(&d.peer, d.top_message, &user_map, &chat_map);
                 // Peers missing from the response's users/chats are skipped entirely.
                 let Some(summary) = summary else {
                     continue;
@@ -267,7 +205,7 @@ impl GrammersBackend {
                 }
             }
 
-            if raw_count >= batch.count as usize {
+            if raw_count >= usize::try_from(batch.count).unwrap_or(0) {
                 break;
             }
             let Some((nd, ni, nt)) = next_cursor else {
@@ -365,6 +303,87 @@ impl GrammersBackend {
             PeerIdKind::User => {}
         }
         Ok(out)
+    }
+}
+
+/// Indexes TL `Chat` and `Channel` entries by `(PeerIdKind, id)` so basic groups and
+/// channels sharing a numeric ID never overwrite each other.
+fn index_chats(chats: Vec<tl::enums::Chat>) -> HashMap<(PeerIdKind, i64), tl::enums::Chat> {
+    let mut chat_map = HashMap::with_capacity(chats.len());
+    for c in chats {
+        match &c {
+            tl::enums::Chat::Chat(inner) => {
+                chat_map.insert((PeerIdKind::Chat, inner.id), c);
+            }
+            tl::enums::Chat::Channel(inner) => {
+                chat_map.insert((PeerIdKind::Channel, inner.id), c);
+            }
+            _ => {}
+        }
+    }
+    chat_map
+}
+
+fn dialog_summary_for_peer(
+    peer: &tl::enums::Peer,
+    top_message: i32,
+    user_map: &HashMap<i64, tl::types::User>,
+    chat_map: &HashMap<(PeerIdKind, i64), tl::enums::Chat>,
+) -> Option<DialogSummary> {
+    match peer {
+        tl::enums::Peer::User(u) => user_map.get(&u.user_id).map(|usr| DialogSummary {
+            peer: PeerRefData {
+                id: usr.id,
+                kind: PeerIdKind::User,
+                access_hash: usr.access_hash,
+            },
+            title: [usr.first_name.as_deref(), usr.last_name.as_deref()]
+                .into_iter()
+                .flatten()
+                .filter(|s| !s.is_empty())
+                .collect::<Vec<_>>()
+                .join(" "),
+            username: usr.username.clone(),
+            is_forum: false,
+            is_broadcast: false,
+            is_megagroup: false,
+            noforwards: false,
+            top_message,
+        }),
+        tl::enums::Peer::Chat(c) => match chat_map.get(&(PeerIdKind::Chat, c.chat_id)) {
+            Some(tl::enums::Chat::Chat(ch)) => Some(DialogSummary {
+                peer: PeerRefData {
+                    id: ch.id,
+                    kind: PeerIdKind::Chat,
+                    access_hash: None,
+                },
+                title: ch.title.clone(),
+                username: None,
+                is_forum: false,
+                is_broadcast: false,
+                is_megagroup: false,
+                noforwards: ch.noforwards,
+                top_message,
+            }),
+            _ => None,
+        },
+        tl::enums::Peer::Channel(p) => match chat_map.get(&(PeerIdKind::Channel, p.channel_id)) {
+            Some(tl::enums::Chat::Channel(ch)) => Some(DialogSummary {
+                peer: PeerRefData {
+                    id: ch.id,
+                    kind: PeerIdKind::Channel,
+                    access_hash: ch.access_hash,
+                },
+                title: ch.title.clone(),
+                username: ch.username.clone(),
+                is_forum: ch.forum,
+                is_broadcast: ch.broadcast,
+                is_megagroup: ch.megagroup || ch.gigagroup,
+                noforwards: ch.noforwards,
+                top_message,
+            }),
+            _ => None,
+        },
     }
 }
 
@@ -467,5 +486,105 @@ mod tests {
         assert_eq!(top_message_date(&messages, &user, 100), Some(1_000));
         assert_eq!(top_message_date(&messages, &channel, 100), Some(2_000));
         assert_eq!(top_message_date(&messages, &channel, 101), None);
+    }
+
+    #[test]
+    fn basic_chat_and_channel_sharing_numeric_id_do_not_collide() {
+        let shared_id = 42_000;
+        let basic = tl::enums::Chat::Chat(tl::types::Chat {
+            creator: false,
+            left: false,
+            deactivated: false,
+            call_active: false,
+            call_not_empty: false,
+            noforwards: false,
+            id: shared_id,
+            title: "Basic Group".to_string(),
+            photo: tl::enums::ChatPhoto::Empty,
+            participants_count: 3,
+            date: 100,
+            version: 1,
+            migrated_to: None,
+            admin_rights: None,
+            default_banned_rights: None,
+        });
+        let chan = tl::enums::Chat::Channel(tl::types::Channel {
+            creator: false,
+            left: false,
+            broadcast: true,
+            verified: false,
+            megagroup: false,
+            restricted: false,
+            signatures: false,
+            min: false,
+            scam: false,
+            has_link: false,
+            has_geo: false,
+            slowmode_enabled: false,
+            call_active: false,
+            call_not_empty: false,
+            fake: false,
+            gigagroup: false,
+            noforwards: true,
+            join_to_send: false,
+            join_request: false,
+            forum: false,
+            stories_hidden: false,
+            stories_hidden_min: false,
+            stories_unavailable: false,
+            signature_profiles: false,
+            autotranslation: false,
+            broadcast_messages_allowed: false,
+            monoforum: false,
+            forum_tabs: false,
+            in_news: false,
+            forum_sidebar: false,
+            id: shared_id,
+            access_hash: Some(999),
+            title: "Broadcast Channel".to_string(),
+            username: Some("bcast".to_string()),
+            photo: tl::enums::ChatPhoto::Empty,
+            date: 200,
+            restriction_reason: None,
+            admin_rights: None,
+            banned_rights: None,
+            default_banned_rights: None,
+            participants_count: None,
+            usernames: None,
+            stories_max_id: None,
+            color: None,
+            profile_color: None,
+            emoji_status: None,
+            level: None,
+            subscription_until_date: None,
+            bot_verification_icon: None,
+            send_paid_messages_stars: None,
+            linked_monoforum_id: None,
+            linked_community_id: None,
+            pinned_msg_id: None,
+        });
+        let chat_map = index_chats(vec![basic, chan]);
+        let users = HashMap::new();
+        let chat_summary = dialog_summary_for_peer(
+            &tl::enums::Peer::Chat(tl::types::PeerChat { chat_id: shared_id }),
+            10,
+            &users,
+            &chat_map,
+        )
+        .expect("basic group preserved");
+        let chan_summary = dialog_summary_for_peer(
+            &tl::enums::Peer::Channel(tl::types::PeerChannel {
+                channel_id: shared_id,
+            }),
+            20,
+            &users,
+            &chat_map,
+        )
+        .expect("channel preserved");
+        assert_eq!(chat_summary.peer.kind, PeerIdKind::Chat);
+        assert_eq!(chat_summary.title, "Basic Group");
+        assert_eq!(chan_summary.peer.kind, PeerIdKind::Channel);
+        assert_eq!(chan_summary.title, "Broadcast Channel");
+        assert!(chan_summary.noforwards);
     }
 }
