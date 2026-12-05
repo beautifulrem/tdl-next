@@ -58,20 +58,18 @@ pub(crate) struct PreparedSessionMeta {
     pub(crate) updates_state: SnapshotUpdatesState,
 }
 
-pub(crate) struct PreparedNamespaceImport {
-    pub(crate) namespace: Namespace,
-    pub(crate) app_kind: String,
-    pub(crate) api_id: Option<i32>,
-    pub(crate) home_dc: i32,
-    pub(crate) user_id: Option<i64>,
-    pub(crate) username: Option<String>,
-    pub(crate) first_name: Option<String>,
-    pub(crate) last_name: Option<String>,
-    pub(crate) is_bot: bool,
-    pub(crate) session: Option<PreparedSessionMeta>,
-    pub(crate) dc_endpoints: Vec<DcEndpointRecord>,
-    pub(crate) peers: Vec<CachedPeerRecord>,
-    pub(crate) updates_state: Option<SnapshotUpdatesState>,
+pub(crate) enum PreparedNamespaceImport {
+    WithSession {
+        namespace: Namespace,
+        session: PreparedSessionMeta,
+        peers: Vec<CachedPeerRecord>,
+    },
+    WithoutSession {
+        record: NamespaceRecord,
+        dc_endpoints: Vec<DcEndpointRecord>,
+        peers: Vec<CachedPeerRecord>,
+        updates_state: Option<SnapshotUpdatesState>,
+    },
 }
 
 /// Upserts a chunk bitmap, preserving the old header CRC only while retaining progress.

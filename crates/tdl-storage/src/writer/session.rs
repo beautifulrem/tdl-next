@@ -394,43 +394,43 @@ pub(super) fn save_session_split_tx(
 
 pub(super) fn import_prepared_tx(
     conn: &mut Connection,
-    items: &[PreparedNamespaceImport],
+    items: Vec<PreparedNamespaceImport>,
     now_ms: i64,
 ) -> Result<(), StorageError> {
     let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
     for item in items {
-        let ns = &item.namespace;
-        if let Some(ref sess) = item.session {
-            save_session_split_in_tx(&tx, ns, sess, &item.peers, now_ms)?;
-        } else {
-            let existing_created_at: Option<i64> = {
-                let mut stmt = tx
-                    .prepare_cached("SELECT created_at_ms FROM namespaces WHERE namespace = ?1;")?;
-                stmt.query_row(params![ns.as_str()], |r| r.get(0))
-                    .optional()?
-            };
-            let rec = NamespaceRecord {
-                namespace: ns.clone(),
-                app_kind: item.app_kind.clone(),
-                api_id: item.api_id,
-                home_dc: item.home_dc,
-                user_id: item.user_id,
-                username: item.username.clone(),
-                first_name: item.first_name.clone(),
-                last_name: item.last_name.clone(),
-                is_bot: item.is_bot,
-                secret_ref: None,
-                created_at_ms: existing_created_at.unwrap_or(now_ms),
-                updated_at_ms: now_ms,
-            };
-            upsert_namespace_profile_in_tx(&tx, &rec)?;
-            save_dc_endpoints_in_tx(&tx, ns, &item.dc_endpoints, now_ms)?;
-            delete_peers_in_tx(&tx, ns)?;
-            upsert_peers_in_tx(&tx, ns, &item.peers, now_ms)?;
-            if let Some(ref state) = item.updates_state {
-                save_updates_state_in_tx(&tx, ns, state, now_ms)?;
-            } else {
-                delete_updates_state_in_tx(&tx, ns)?;
+        match item {
+            PreparedNamespaceImport::WithSession {
+                namespace,
+                session,
+                peers,
+            } => {
+                save_session_split_in_tx(&tx, &namespace, &session, &peers, now_ms)?;
+            }
+            PreparedNamespaceImport::WithoutSession {
+                mut record,
+                dc_endpoints,
+                peers,
+                updates_state,
+            } => {
+                let ns = &record.namespace;
+                let existing_created_at: Option<i64> = {
+                    let mut stmt = tx.prepare_cached(
+                        "SELECT created_at_ms FROM namespaces WHERE namespace = ?1;",
+                    )?;
+                    stmt.query_row(params![ns.as_str()], |r| r.get(0))
+                        .optional()?
+                };
+                record.created_at_ms = existing_created_at.unwrap_or(now_ms);
+                upsert_namespace_profile_in_tx(&tx, &record)?;
+                save_dc_endpoints_in_tx(&tx, ns, &dc_endpoints, now_ms)?;
+                delete_peers_in_tx(&tx, ns)?;
+                upsert_peers_in_tx(&tx, ns, &peers, now_ms)?;
+                if let Some(ref state) = updates_state {
+                    save_updates_state_in_tx(&tx, ns, state, now_ms)?;
+                } else {
+                    delete_updates_state_in_tx(&tx, ns)?;
+                }
             }
         }
     }

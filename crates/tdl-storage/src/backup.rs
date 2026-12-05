@@ -14,7 +14,7 @@ use zeroize::{Zeroize as _, Zeroizing};
 use crate::error::StorageError;
 use crate::fs_sec::{atomic_write_secure, reject_symlink_entry};
 use crate::handle::StorageHandle;
-use crate::models::{CachedPeerRecord, DcEndpointRecord};
+use crate::models::{CachedPeerRecord, DcEndpointRecord, NamespaceRecord};
 use crate::queries::{query_all_namespaces, query_dc_endpoints, query_peers, query_updates_state};
 use crate::secrets::{
     AccountCredentials, SecretStore, decode_auth_keys_b64, derive_argon2_key, encode_auth_keys_b64,
@@ -410,35 +410,41 @@ impl BackupManager {
             let mut prepared_items: Vec<PreparedNamespaceImport> = Vec::with_capacity(staged.len());
 
             for item in staged {
-                let ns = item.namespace.clone();
-                let prepared_session = if let Some(creds) = item.credentials {
+                let namespace = item.namespace;
+                report.peers_imported += item.peers.len();
+                report.namespaces_imported.push(namespace.clone());
+                let prepared = if let Some(creds) = item.credentials {
                     match secrets.store_account_returning_previous(&creds) {
-                        Ok(prev) => rollback_snapshots.push((ns.clone(), prev)),
+                        Ok(prev) => rollback_snapshots.push((namespace.clone(), prev)),
                         Err(e) => {
                             rollback_secrets(&secrets, rollback_snapshots);
                             return Err(e);
                         }
                     }
                     report.sessions_imported += 1;
-                    Some(PreparedSessionMeta {
-                        app_kind: item.app_kind.clone(),
-                        api_id: item.api_id,
-                        home_dc: item.home_dc,
-                        user_id: item.user_id,
-                        username: item.username.clone(),
-                        first_name: item.first_name.clone(),
-                        last_name: item.last_name.clone(),
-                        is_bot: item.is_bot,
-                        overwrite_profile_fields: true,
-                        secret_ref: secrets.secret_ref_for(&ns),
-                        dc_endpoints: item.dc_endpoints.clone(),
-                        updates_state: item.updates_state.clone().unwrap_or_default(),
-                    })
+                    PreparedNamespaceImport::WithSession {
+                        session: PreparedSessionMeta {
+                            app_kind: item.app_kind,
+                            api_id: item.api_id,
+                            home_dc: item.home_dc,
+                            user_id: item.user_id,
+                            username: item.username,
+                            first_name: item.first_name,
+                            last_name: item.last_name,
+                            is_bot: item.is_bot,
+                            overwrite_profile_fields: true,
+                            secret_ref: secrets.secret_ref_for(&namespace),
+                            dc_endpoints: item.dc_endpoints,
+                            updates_state: item.updates_state.unwrap_or_default(),
+                        },
+                        namespace,
+                        peers: item.peers,
+                    }
                 } else {
-                    match secrets.delete_account_returning_previous(&ns) {
+                    match secrets.delete_account_returning_previous(&namespace) {
                         Ok(prev) => {
                             if prev.is_some() {
-                                rollback_snapshots.push((ns.clone(), prev));
+                                rollback_snapshots.push((namespace.clone(), prev));
                             }
                         }
                         Err(e) => {
@@ -446,27 +452,27 @@ impl BackupManager {
                             return Err(e);
                         }
                     }
-                    None
+                    PreparedNamespaceImport::WithoutSession {
+                        record: NamespaceRecord {
+                            namespace,
+                            app_kind: item.app_kind,
+                            api_id: item.api_id,
+                            home_dc: item.home_dc,
+                            user_id: item.user_id,
+                            username: item.username,
+                            first_name: item.first_name,
+                            last_name: item.last_name,
+                            is_bot: item.is_bot,
+                            secret_ref: None,
+                            created_at_ms: now_ms,
+                            updated_at_ms: now_ms,
+                        },
+                        dc_endpoints: item.dc_endpoints,
+                        peers: item.peers,
+                        updates_state: item.updates_state,
+                    }
                 };
-
-                report.peers_imported += item.peers.len();
-                report.namespaces_imported.push(ns.clone());
-
-                prepared_items.push(PreparedNamespaceImport {
-                    namespace: ns,
-                    app_kind: item.app_kind,
-                    api_id: item.api_id,
-                    home_dc: item.home_dc,
-                    user_id: item.user_id,
-                    username: item.username,
-                    first_name: item.first_name,
-                    last_name: item.last_name,
-                    is_bot: item.is_bot,
-                    session: prepared_session,
-                    dc_endpoints: item.dc_endpoints,
-                    peers: item.peers,
-                    updates_state: item.updates_state,
-                });
+                prepared_items.push(prepared);
             }
 
             // Keep the writer reply and rollback with the blocking vault writes on cancellation.
