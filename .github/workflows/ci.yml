@@ -129,6 +129,29 @@ jobs:
       - name: Run workspace tests
         run: cargo test --workspace --locked
 
+      - name: Check Windows installer rejects a directory target
+        if: runner.os == 'Windows'
+        shell: powershell
+        run: |
+          $dir = Join-Path $env:RUNNER_TEMP ("tdln install test-" + [Guid]::NewGuid().ToString("N"))
+          $target = Join-Path $dir 'tdln.exe'
+          New-Item -ItemType Directory -Path $target -Force | Out-Null
+          try {
+              # An invalid URI prevents a network request or PATH changes even on regression.
+              $env:TDLN_DOWNLOAD_BASE_URL = 'https://[invalid'
+              $message = powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -File scripts/install.ps1 -Version v9.9.9 -InstallDir $dir | Out-String
+              $code = $LASTEXITCODE
+              if ($code -ne 1 -or $message -notlike '*is a directory*') {
+                  throw "Expected directory rejection before download (exit $code): $message"
+              }
+              if (-not (Test-Path -LiteralPath $target -PathType Container) -or @(Get-ChildItem -LiteralPath $target -Force).Count -ne 0) {
+                  throw "The installer changed the directory at '$target'"
+              }
+              $global:LASTEXITCODE = 0
+          } finally {
+              Remove-Item -LiteralPath $dir -Recurse -Force
+          }
+
       - name: Run CLI feature-subset tests (Linux)
         if: runner.os == 'Linux'
         run: |
