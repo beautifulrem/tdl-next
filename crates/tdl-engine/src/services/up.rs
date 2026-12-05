@@ -81,6 +81,7 @@ struct DiscoveredFile {
     path: PathBuf,
     size: u64,
     mtime_secs: i64,
+    mtime_subsec_nanos: u32,
     thumb_path: Option<PathBuf>,
 }
 
@@ -98,6 +99,9 @@ struct PreparedUploadItem {
 struct UploadIdemRecord {
     completed: bool,
     sent_message_ids: Vec<i32>,
+    // Older records only knew the timestamp at second resolution.
+    #[serde(default)]
+    mtime_subsec_nanos: Vec<u32>,
 }
 
 pub(crate) async fn submit_upload(
@@ -179,6 +183,12 @@ pub(crate) async fn submit_upload(
             && let Some(raw) = engine.storage().get_app_metadata(&idem_key).await?
             && let Ok(rec) = serde_json::from_str::<UploadIdemRecord>(&raw)
             && rec.completed
+            && (rec.mtime_subsec_nanos.is_empty()
+                || rec
+                    .mtime_subsec_nanos
+                    .iter()
+                    .copied()
+                    .eq(batch.iter().map(|item| item.file.mtime_subsec_nanos)))
         {
             if opts.remove {
                 for item in &batch {
@@ -285,6 +295,10 @@ pub(crate) async fn submit_upload(
         let rec_json = serde_json::to_string(&UploadIdemRecord {
             completed: true,
             sent_message_ids: sent_ids.clone(),
+            mtime_subsec_nanos: batch
+                .iter()
+                .map(|item| item.file.mtime_subsec_nanos)
+                .collect(),
         })
         .map_err(|e| EngineError::Io(e.to_string()))?;
         engine
@@ -422,18 +436,18 @@ fn collect_upload_files(
                 path.display()
             )));
         }
-        let mtime_secs = meta
+        let mtime = meta
             .modified()
             .ok()
             .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
-            .map(|d| d.as_secs() as i64)
-            .unwrap_or(0);
+            .unwrap_or_default();
 
         let thumb_path = find_and_validate_thumb(&path)?;
         out.push(DiscoveredFile {
             path,
             size,
-            mtime_secs,
+            mtime_secs: mtime.as_secs() as i64,
+            mtime_subsec_nanos: mtime.subsec_nanos(),
             thumb_path,
         });
     }

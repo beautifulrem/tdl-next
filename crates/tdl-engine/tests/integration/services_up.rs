@@ -1,3 +1,7 @@
+use std::fs::FileTimes;
+use std::io::Write as _;
+use std::time::{Duration, UNIX_EPOCH};
+
 use crate::common::{minimal_jpeg_bytes, minimal_png_bytes, setup_engine, synthetic_mp4_bytes};
 use tdl_core::AppConfig;
 use tdl_engine::{
@@ -59,6 +63,81 @@ async fn up_photo_over_10mib_fails_fast_before_upload() {
         cluster.sent_records().await.is_empty(),
         "nothing may be uploaded or sent"
     );
+
+    engine.shutdown().await.expect("shutdown");
+    backend.shutdown().await;
+}
+
+#[tokio::test]
+async fn up_resends_same_length_file_edited_within_a_second() {
+    let cluster = MockTelegramCluster::start().await;
+    cluster
+        .seed_channel(MockChannelSpec {
+            id: 3002,
+            access_hash: 300_222,
+            title: "Upload Target".into(),
+            username: Some("upchan2".into()),
+            broadcast: false,
+            megagroup: true,
+            forum: false,
+            noforwards: false,
+            photo_id: None,
+        })
+        .await;
+
+    let (tmp, engine, backend) = setup_engine(&cluster, AppConfig::default()).await;
+    let path = tmp.path().join("same-second.bin");
+    let write_at = |millis: u64, bytes: &[u8]| {
+        let mut f = std::fs::File::create(&path).expect("create");
+        f.write_all(bytes).expect("write");
+        f.set_times(FileTimes::new().set_modified(
+            UNIX_EPOCH + Duration::from_secs(1_700_000_000) + Duration::from_millis(millis),
+        ))
+        .expect("set times");
+    };
+    let modified = || {
+        std::fs::metadata(&path)
+            .expect("meta")
+            .modified()
+            .expect("mtime")
+            .duration_since(UNIX_EPOCH)
+            .expect("after epoch")
+    };
+
+    write_at(100, b"first");
+    let first_mtime = modified();
+
+    let opts = || UploadOptions {
+        paths: vec![path.clone()],
+        chat: Some("upchan2".into()),
+        ..Default::default()
+    };
+
+    let first = engine
+        .submit_upload(opts(), engine.cancel_token())
+        .await
+        .expect("first upload");
+    assert_eq!(first.uploaded.len(), 1);
+
+    // Same length and same mtime second: dedupe must look below second resolution.
+    write_at(900, b"other");
+    let second_mtime = modified();
+    assert_eq!(first_mtime.as_secs(), second_mtime.as_secs());
+    assert_ne!(first_mtime, second_mtime);
+
+    let second = engine
+        .submit_upload(opts(), engine.cancel_token())
+        .await
+        .expect("second upload");
+    assert_eq!(second.uploaded.len(), 1);
+    assert_eq!(second.skipped_idempotent, 0);
+
+    let third = engine
+        .submit_upload(opts(), engine.cancel_token())
+        .await
+        .expect("third upload");
+    assert_eq!(third.skipped_idempotent, 1);
+    assert_eq!(cluster.sent_records().await.len(), 2);
 
     engine.shutdown().await.expect("shutdown");
     backend.shutdown().await;
