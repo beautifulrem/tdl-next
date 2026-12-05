@@ -257,9 +257,6 @@ impl TransferKernel {
             } else {
                 existing.bitmap = ChunkBitmap::new(known_size);
                 self.storage.upsert_task(&existing).await?;
-                self.storage
-                    .reset_bitmap(existing_id, known_size, now_ms)
-                    .await?;
             }
             return Ok(existing);
         }
@@ -275,11 +272,6 @@ impl TransferKernel {
         task.destination = Some(paths.final_path.as_path().to_path_buf());
         task.staging_path = Some(paths.part_path.as_path().to_path_buf());
         self.storage.upsert_task(&task).await?;
-        if req.restart {
-            self.storage
-                .reset_bitmap(task.id, known_size, now_ms)
-                .await?;
-        }
         Ok(task)
     }
 
