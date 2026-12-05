@@ -19,7 +19,7 @@ Complete specification for **`tdln`**: options, `TDLN_*` environment variables, 
 - **`stdout`** carries command payloads only: tables, `--json` / `--jsonl` documents, shell completions, `version`, and `--help`.
 - **`stderr`** carries interactive prompts, QR codes, bounded progress bars, `--debug` traces, and `error: ...` diagnostics.
 - **Precedence:** command-line flags override `TDLN_*` environment variables, which override built-in defaults.
-- **Version subcommand:** use `tdln version` (`--version` is disabled so `-v` stays available on subcommands such as `update`).
+- **Version:** `tdln --version` / `-V` prints `tdln <version>`; `tdln version` prints full build metadata (and supports `--json` / `--jsonl`). `update -v` / `--version <TAG>` keeps its own subcommand flag.
 - **Look:** on a color terminal the CLI shares the TUI's palette: named ANSI colors, dim secondary text, no backgrounds, and the blue-to-orange brand gradient in 24-bit color when `COLORTERM` is `truecolor` or `24bit`. Results print as one receipt line, a status glyph, a bold headline, and dim details such as `✓ Downloaded 4 files · 6.50 MB · 1 already downloaded`. Pipes, `NO_COLOR`, `--no-color`, and `TERM=dumb` get the same wording without glyphs or escape codes, and `--json` / `--jsonl` output never changes.
 
 ## Global options
@@ -64,6 +64,7 @@ Boolean `TDLN_*` variables accept `1`/`true`/`yes`/`on` and `0`/`false`/`no`/`of
 | `TDLN_DOWNLOAD_DIR` | Default download directory for `tdln dl` and `tdln tui` (`downloads` under the current directory when unset); `-d` / `--dir` overrides it. |
 | `TDLN_DISABLE_KEYRING` | Force encrypted `vault.enc` secret storage instead of OS keychain. |
 | `TDLN_VAULT_PASSPHRASE` | Derive the `vault.enc` encryption key from this passphrase via Argon2id. |
+| `TDLN_BACKUP_PASSPHRASE` | Passphrase for `tdln backup` and `tdln recover` without exposing it in command-line arguments (overridden by `--passphrase`). |
 | `TDLN_UPDATE_BASE_URL` | Override GitHub API base URL for `tdln update`; that command then skips system proxy detection. |
 | `TDLN_NO_UPDATE_CHECK` | Boolean; when true, never check for or mention new releases ([Release notices](#release-notices)). A set `CI` has the same effect. |
 | `TDLN_INSTALL_CHANNEL` | How this copy was installed: `standalone`, `npm`, `pnpm`, `bun`, `yarn`, `cargo`, `homebrew`, `docker`, or `source`. Release notices and `tdln update` use it to name the right update command. The npm launcher and the container images set it; otherwise tdln works it out from the binary's path. |
@@ -148,7 +149,7 @@ tdln dl (-u URL | -f FILE)... [OPTIONS]
 | `--continue` | | Resume incomplete `.part` downloads (conflicts with `--restart`). |
 | `--restart` | | Discard saved progress and restart from byte 0 (conflicts with `--continue`). An already-completed destination remains overwrite-protected; use `--overwrite` to replace it. |
 | `--overwrite` | | Overwrite existing destination files. |
-| `--serve` | | Serve allowlisted media over HTTP on `127.0.0.1` instead of saving (`serve` feature). |
+| `--serve` | | Serve allowlisted media over HTTP on `127.0.0.1` instead of saving (`serve` feature; conflicts with download-only filter, grouping, and overwrite flags). |
 | `--port <PORT>` | `8080` | Loopback TCP port for `--serve` (`serve` feature). |
 
 ### tdln upload
@@ -211,7 +212,7 @@ tdln backup [-d FILE|DIR] [--passphrase PASSPHRASE | --encrypt]
 tdln recover -f FILE [--passphrase PASSPHRASE]
 ```
 
-`backup` writes all namespaces into a zstd-compressed JSON snapshot (`YYYY-MM-DD-HH_MM_SS.backup.tdln` by default or when `-d` names an existing directory, or `.backup.tdln.enc` encrypted with `Argon2id` + `ChaCha20-Poly1305` when `--passphrase` or interactive `--encrypt` is used). `recover` restores a `.backup.tdln` or `.backup.tdln.enc` archive atomically.
+`backup` writes all namespaces into a zstd-compressed JSON snapshot (`YYYY-MM-DD-HH_MM_SS.backup.tdln` by default or when `-d` names an existing directory, or `.backup.tdln.enc` encrypted with `Argon2id` + `ChaCha20-Poly1305` when `--passphrase`, `TDLN_BACKUP_PASSPHRASE`, or interactive `--encrypt` is used). `recover` restores a `.backup.tdln` or `.backup.tdln.enc` archive atomically (prompting interactively on a TTY when the archive is encrypted and neither `--passphrase` nor `TDLN_BACKUP_PASSPHRASE` is set). Prefer `--encrypt` / interactive prompting or `TDLN_BACKUP_PASSPHRASE` over passing `--passphrase` on the command line.
 
 ### tdln update
 
@@ -246,10 +247,10 @@ A notice never changes a command's output or exit code. The check uses the comma
 ### tdln doctor
 
 ```text
-tdln doctor [--ntp-probe HOST]
+tdln doctor [--ntp-probe HOST] [--strict]
 ```
 
-Runs secret-free health checks across configuration, SQLite WAL, secret store, media pool, proxy, DC reachability, and optional `--ntp-probe <HOST>`.
+Runs secret-free health checks across configuration, SQLite WAL, secret store, media pool, proxy, DC reachability, and optional `--ntp-probe <HOST>`. Exits `0` by default even when degraded; pass `--strict` to exit `1` when `healthy` is `false` (while still writing the full text or JSON report to `stdout`).
 
 ### tdln completion
 
@@ -293,7 +294,7 @@ Unsigned binary extensions are blocked for security. `list` (`ls`) inspects `~/.
 | `chat export` | `chat_id`, `output_path`, `exported_count` |
 | `chat users` | `chat_id`, `output_path`, `users_count`, `admins_count`, `kicked_count`, `banned_count`, `bots_count`, `skipped_buckets` |
 | `backup` / `recover` | `output_path`, `encrypted`, `namespaces_exported`, `bytes_written` / `namespaces_imported`, `sessions_imported`, `peers_imported` |
-| `update` | `check` (`current_version`, `latest_version`, `asset_name`, `asset_url`, `checksum_url`, `signature_url`, `update_available`, `forced`), plus `updated`, `binary_path`, `sha256_hex`, `signature_verified` when applied; `notify` for `--notify` |
+| `update` | `current_version`, `latest_version`, `asset_name`, `asset_url`, `checksum_url`, `signature_url`, `update_available`, `forced` when checking, up to date, managed, or declined; `check` plus `updated`, `binary_path`, `sha256_hex`, `signature_verified` when applied; `notify` for `--notify` |
 | `doctor` | `version`, `healthy`, `config`, `storage`, `secrets`, `pool`, `ntp`, `connectivity`, `network_probe` |
 | `extension list` | `deprecated`, `execution_blocked`, `extensions_dir`, `legacy_entries`, `guidance` |
 | `version` | `name` (`"tdln"`), `version`, `os`, `arch`, `repository` |
@@ -303,7 +304,7 @@ Unsigned binary extensions are blocked for security. `list` (`ls`) inspects `~/.
 | Code | Category | Typical causes |
 |---:|---|---|
 | `0` | Success | Clean completion, `--help`, `version`, or closed downstream stdout pipe (`EPIPE`). |
-| `1` | General failure | Partial failure in batch `dl`; blocked `extension install` / `extension upgrade`. |
+| `1` | General failure | Partial failure in batch `dl`; unhealthy `doctor --strict`; blocked `extension install` / `extension upgrade`. |
 | `2` | Usage / config | Invalid flags or `TDLN_*` values, invalid template/HTML syntax, prompt EOF, `tdln tui` on non-TTY, unknown subcommand, input rejected by the server (unclassified HTTP 400 RPC errors). |
 | `3` | Authentication | Unauthenticated namespace, missing secret-store entry, invalid login code or 2FA password, `AUTH_KEY_DUPLICATED`. |
 | `4` | Network | Connection/RPC timeout, proxy or TLS error, SNTP failure, `--serve` bind failure. |

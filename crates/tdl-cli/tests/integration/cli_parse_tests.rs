@@ -3,7 +3,7 @@ use std::ffi::OsString;
 use std::path::PathBuf;
 use std::time::Duration;
 
-use clap::CommandFactory;
+use clap::{CommandFactory, Parser};
 use tdl_core::{AppProfile, StorageKind};
 use tdl_engine::{ChatExportType, EngineError};
 use tdl_protocol::ProxyConfig;
@@ -180,6 +180,8 @@ fn mutually_exclusive_and_missing_required_flags_fail() {
     assert!(matches!(migrate_parsed.command, Commands::External(_)));
     assert!(parse_cli_from(["tdln", "dl", "-u", "u", "--json", "--jsonl"]).is_err());
     assert!(parse_cli_from(["tdln", "completion", "invalid_shell"]).is_err());
+    assert!(parse_cli_from(["tdln", "login", "--account-index", "0", "--user-id", "42"]).is_err());
+    assert!(parse_cli_from(["tdln", "chat", "export", "--topic", "1", "--reply", "2"]).is_err());
 }
 
 #[test]
@@ -720,10 +722,98 @@ fn optional_tui_and_serve_feature_gates_match_compiled_cli() {
             }
             other => panic!("unexpected command: {other:?}"),
         }
+        // --serve rejects download-only filter and disk-write flags instead of silently ignoring them.
+        // --port without --serve is rejected instead of silently ignored.
+        assert!(parse_cli_from(["tdln", "dl", "-u", "u", "--port", "9090"]).is_err());
+        // Plain dl without --port still parses using the default port value.
+        assert!(parse_cli_from(["tdln", "dl", "-u", "u"]).is_ok());
+
+        for bad in [
+            vec!["tdln", "dl", "-u", "u", "--serve", "--group"],
+            vec!["tdln", "dl", "-u", "u", "--serve", "--mime", "video/"],
+            vec!["tdln", "dl", "-u", "u", "--serve", "-i", "mp4"],
+            vec!["tdln", "dl", "-u", "u", "--serve", "-e", "jpg"],
+            vec!["tdln", "dl", "-u", "u", "--serve", "--min-size", "1024"],
+            vec!["tdln", "dl", "-u", "u", "--serve", "--max-size", "4096"],
+            vec!["tdln", "dl", "-u", "u", "--serve", "--rewrite-ext"],
+            vec!["tdln", "dl", "-u", "u", "--serve", "--skip-same"],
+            vec!["tdln", "dl", "-u", "u", "--serve", "--desc"],
+            vec!["tdln", "dl", "-u", "u", "--serve", "--continue"],
+            vec!["tdln", "dl", "-u", "u", "--serve", "--restart"],
+            vec!["tdln", "dl", "-u", "u", "--serve", "--overwrite"],
+        ] {
+            assert!(
+                parse_cli_from(bad.clone()).is_err(),
+                "expected --serve conflict for {bad:?}"
+            );
+        }
     }
     #[cfg(not(feature = "serve"))]
     {
         assert!(parse_cli_from(["tdln", "dl", "-u", "u", "--serve"]).is_err());
         assert!(parse_cli_from(["tdln", "dl", "-u", "u", "--port", "9090"]).is_err());
+    }
+}
+
+#[test]
+fn root_version_flag_coexists_with_update_version_flag() {
+    for flag in ["--version", "-V"] {
+        let err = Cli::try_parse_from(["tdln", flag]).expect_err("displays version");
+        assert_eq!(err.kind(), clap::error::ErrorKind::DisplayVersion, "{flag}");
+        assert_eq!(
+            err.to_string(),
+            format!("tdln {}\n", env!("CARGO_PKG_VERSION")),
+            "{flag}"
+        );
+    }
+
+    for args in [
+        ["tdln", "update", "-v", "v0.1.6", "--dry-run"],
+        ["tdln", "update", "--version", "v0.1.6", "--dry-run"],
+    ] {
+        let parsed = parse_cli_from(args).expect("update version flag");
+        match parsed.command {
+            Commands::Update(u) => {
+                assert_eq!(u.version.as_deref(), Some("v0.1.6"));
+                assert!(u.dry_run);
+            }
+            other => panic!("unexpected command: {other:?}"),
+        }
+    }
+}
+
+#[test]
+fn backup_and_recover_bind_hidden_passphrase_env_var() {
+    let cmd = Cli::command();
+    for sub in ["backup", "recover"] {
+        let arg = cmd
+            .find_subcommand(sub)
+            .and_then(|c| c.get_arguments().find(|a| a.get_id() == "passphrase"))
+            .unwrap_or_else(|| panic!("{sub} has --passphrase"));
+        assert_eq!(
+            arg.get_env().and_then(|e| e.to_str()),
+            Some("TDLN_BACKUP_PASSPHRASE"),
+            "{sub}"
+        );
+        assert!(
+            arg.is_hide_env_values_set(),
+            "{sub} --passphrase must hide env values in --help"
+        );
+    }
+}
+
+#[test]
+fn doctor_strict_flag_parses() {
+    let default = parse_cli_from(["tdln", "doctor"]).expect("doctor default");
+    match default.command {
+        Commands::Doctor(d) => assert!(!d.strict),
+        other => panic!("unexpected command: {other:?}"),
+    }
+
+    let strict = parse_cli_from(["tdln", "doctor", "--strict", "--json"]).expect("doctor strict");
+    assert!(strict.global.json);
+    match strict.command {
+        Commands::Doctor(d) => assert!(d.strict),
+        other => panic!("unexpected command: {other:?}"),
     }
 }

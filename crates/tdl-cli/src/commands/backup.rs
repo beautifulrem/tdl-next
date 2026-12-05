@@ -29,15 +29,15 @@ pub async fn run_backup(
     let local_sig = spawn_cancel_watcher(cancel.clone(), sig_num);
 
     let passphrase = match (args.passphrase, args.encrypt) {
-        (Some(p), _) => Some(Zeroizing::new(p)),
-        (None, true) => Some(
+        (Some(p), _) => Some(validate_non_empty_passphrase(Zeroizing::new(p))?),
+        (None, true) => Some(validate_non_empty_passphrase(
             prompt_password_cancellable(
                 "Enter backup encryption passphrase: ",
                 &cancel,
                 &local_sig,
             )
             .await?,
-        ),
+        )?),
         (None, false) => None,
     };
 
@@ -86,6 +86,18 @@ pub async fn run_backup(
     shutdown_after_run(boot, &local_sig, res).await
 }
 
+fn validate_non_empty_passphrase(
+    passphrase: Zeroizing<String>,
+) -> Result<Zeroizing<String>, CliError> {
+    if passphrase.trim().is_empty() {
+        return Err(CliError::Usage(
+            "backup passphrase must not be empty; provide a non-empty passphrase or unset TDLN_BACKUP_PASSPHRASE"
+                .to_string(),
+        ));
+    }
+    Ok(passphrase)
+}
+
 fn is_encrypted_backup_file(path: &Path) -> bool {
     let Ok(meta) = std::fs::symlink_metadata(path) else {
         return false;
@@ -110,15 +122,24 @@ pub async fn run_recover(
     let cancel = CancelToken::new();
     let local_sig = spawn_cancel_watcher(cancel.clone(), sig_num);
     let passphrase = match args.passphrase {
-        Some(p) => Some(Zeroizing::new(p)),
-        None if io::stdin().is_terminal() && is_encrypted_backup_file(&args.file) => Some(
-            prompt_password_cancellable(
-                "Enter backup decryption passphrase: ",
-                &cancel,
-                &local_sig,
-            )
-            .await?,
-        ),
+        Some(p) => Some(validate_non_empty_passphrase(Zeroizing::new(p))?),
+        None if is_encrypted_backup_file(&args.file) => {
+            if io::stdin().is_terminal() {
+                Some(validate_non_empty_passphrase(
+                    prompt_password_cancellable(
+                        "Enter backup decryption passphrase: ",
+                        &cancel,
+                        &local_sig,
+                    )
+                    .await?,
+                )?)
+            } else {
+                return Err(CliError::Usage(
+                    "encrypted backup requires a passphrase; set TDLN_BACKUP_PASSPHRASE or pass --passphrase in non-interactive mode"
+                        .to_string(),
+                ));
+            }
+        }
         None => None,
     };
 

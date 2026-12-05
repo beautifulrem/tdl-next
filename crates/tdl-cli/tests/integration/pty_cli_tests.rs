@@ -436,6 +436,7 @@ with tempfile.TemporaryDirectory() as root:
     env["TDLN_DISABLE_KEYRING"] = "1"
     env["TDLN_NO_UPDATE_CHECK"] = "1"
     env["NO_COLOR"] = "1"
+    env.pop("TDLN_BACKUP_PASSPHRASE", None)
 
     # Create an encrypted backup non-interactively
     env_src = env.copy()
