@@ -2,7 +2,6 @@ use std::convert::Infallible;
 use std::net::SocketAddr;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::{Duration, UNIX_EPOCH};
 
 use bytes::Bytes;
 use http::{HeaderMap, Method, Request, Response, StatusCode, header};
@@ -33,9 +32,9 @@ use crate::stream::{StreamHold, spawn_range_stream};
 mod responses;
 
 use responses::{
-    apply_common_media_headers, empty_body, exceeded_header_budget, if_range_matches,
-    insert_base_headers, parse_media_route, plain_error_response, unauthorized_response,
-    unsatisfiable_response,
+    apply_common_media_headers, empty_body, exceeded_header_budget, format_last_modified,
+    if_range_matches, insert_base_headers, parse_media_route, plain_error_response,
+    unauthorized_response, unsatisfiable_response,
 };
 
 pub(crate) type ServeBody = BoxBody<Bytes, ServeError>;
@@ -401,10 +400,7 @@ async fn handle_media_request(
         total_size,
         entry.mtime.unwrap_or(0)
     );
-    let last_modified = entry
-        .mtime
-        .filter(|&m| m >= 0)
-        .map(|m| httpdate::fmt_http_date(UNIX_EPOCH + Duration::from_secs(m as u64)));
+    let last_modified = entry.mtime.and_then(format_last_modified);
     let content_type = sanitize_content_type(&entry.mime_type);
     let content_disposition = content_disposition_attachment(&entry.file_name);
 

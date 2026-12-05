@@ -1,3 +1,5 @@
+use std::time::{Duration, UNIX_EPOCH};
+
 use bytes::Bytes;
 use http::{HeaderMap, HeaderValue, Request, Response, StatusCode, header};
 use http_body_util::{BodyExt as _, Empty, Full};
@@ -132,6 +134,17 @@ fn is_canonical_positive_int(s: &str) -> bool {
         && bytes[1..].iter().all(u8::is_ascii_digit)
 }
 
+pub(super) fn format_last_modified(secs: i64) -> Option<String> {
+    // httpdate accepts Unix timestamps from 1970 through the end of 9999.
+    const YEAR_10000_UNIX_SECS: i64 = 253_402_300_800;
+    if !(0..YEAR_10000_UNIX_SECS).contains(&secs) {
+        return None;
+    }
+    UNIX_EPOCH
+        .checked_add(Duration::from_secs(secs as u64))
+        .map(httpdate::fmt_http_date)
+}
+
 pub(super) fn if_range_matches(
     if_range: &http::HeaderValue,
     etag: &str,
@@ -174,6 +187,21 @@ pub(super) fn exceeded_header_budget(req: &Request<Incoming>, max_bytes: usize) 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn last_modified_omits_unrepresentable_timestamps() {
+        assert_eq!(format_last_modified(-1), None);
+        assert_eq!(format_last_modified(253_402_300_800), None);
+        assert_eq!(format_last_modified(i64::MAX), None);
+        assert_eq!(
+            format_last_modified(0).as_deref(),
+            Some("Thu, 01 Jan 1970 00:00:00 GMT")
+        );
+        assert_eq!(
+            format_last_modified(253_402_300_799).as_deref(),
+            Some("Fri, 31 Dec 9999 23:59:59 GMT")
+        );
+    }
 
     #[test]
     fn route_parser_enforces_canonical_integer_segments() {
