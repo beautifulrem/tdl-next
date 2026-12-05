@@ -472,11 +472,9 @@ fn walk_upload_path(path: &Path, out: &mut Vec<PathBuf>) -> Result<(), EngineErr
     if meta.is_dir() {
         let mut entries: Vec<PathBuf> = std::fs::read_dir(path)
             .map_err(|e| EngineError::from_io_with_path(&p_str, e))?
-            .collect::<Result<Vec<_>, _>>()
-            .map_err(|e| EngineError::from_io_with_path(&p_str, e))?
-            .into_iter()
-            .map(|e| e.path())
-            .collect();
+            .map(|entry| entry.map(|e| e.path()))
+            .collect::<Result<_, _>>()
+            .map_err(|e| EngineError::from_io_with_path(&p_str, e))?;
         entries.sort();
         for entry in entries {
             walk_upload_path(&entry, out)?;
