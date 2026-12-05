@@ -7,6 +7,7 @@ use tdl_core::{TransferId, TransferKind, TransferState, TransferTask};
 
 use super::{EngineHandle, EngineInner, TaskControl};
 use crate::CancelToken;
+use crate::disk::StagingPaths;
 use crate::error::EngineError;
 use crate::scheduler::{
     KernelDownloadRequest, KernelDownloadResult, KernelUploadRequest, UploadedFileHandle,
@@ -31,18 +32,21 @@ pub(crate) fn dest_collision_key(path: &Path) -> DestCollisionKey {
     }
 }
 
-struct ActiveDestGuard {
+struct ActiveDownloadPathsGuard {
     inner: Arc<EngineInner>,
-    key: DestCollisionKey,
+    keys: [DestCollisionKey; 2],
 }
 
-impl Drop for ActiveDestGuard {
+impl Drop for ActiveDownloadPathsGuard {
     fn drop(&mut self) {
-        self.inner
-            .active_destinations
+        let mut active = self
+            .inner
+            .active_download_paths
             .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .remove(&self.key);
+            .unwrap_or_else(|e| e.into_inner());
+        for key in &self.keys {
+            active.remove(key);
+        }
     }
 }
 
@@ -81,23 +85,33 @@ impl Drop for ActiveTaskGuard<'_> {
 }
 
 impl EngineHandle {
-    fn acquire_active_dest_guard(&self, dest: &Path) -> Result<ActiveDestGuard, EngineError> {
-        let key = dest_collision_key(dest);
-        let inserted = self
+    fn acquire_active_download_paths(
+        &self,
+        paths: &StagingPaths,
+    ) -> Result<ActiveDownloadPathsGuard, EngineError> {
+        let final_path = paths.final_path.as_path();
+        let part_path = paths.part_path.as_path();
+        let keys = [
+            dest_collision_key(final_path),
+            dest_collision_key(part_path),
+        ];
+        let mut active = self
             .inner
-            .active_destinations
+            .active_download_paths
             .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .insert(key.clone());
-        if !inserted {
-            return Err(EngineError::InvalidInput(format!(
-                "destination '{}' already has an active download in progress",
-                dest.display()
-            )));
+            .unwrap_or_else(|e| e.into_inner());
+        for (path, key) in [final_path, part_path].into_iter().zip(&keys) {
+            if active.contains(key) {
+                return Err(EngineError::InvalidInput(format!(
+                    "download path '{}' is already in use by an active download",
+                    path.display()
+                )));
+            }
         }
-        Ok(ActiveDestGuard {
+        active.extend(keys.iter().cloned());
+        Ok(ActiveDownloadPathsGuard {
             inner: Arc::clone(&self.inner),
-            key,
+            keys,
         })
     }
 
@@ -116,7 +130,7 @@ impl EngineHandle {
             task_id,
             req.create_base_dir,
         )?;
-        let _dest_guard = self.acquire_active_dest_guard(resolved_paths.final_path.as_path())?;
+        let _paths_guard = self.acquire_active_download_paths(&resolved_paths)?;
         self.run_tracked_task(task_id, cancel, |task_cancel| {
             self.inner.kernel.execute_download(req, task_cancel)
         })

@@ -782,6 +782,67 @@ async fn duplicate_transfer_id_does_not_replace_active_download() {
     backend.shutdown().await;
 }
 
+#[tokio::test]
+async fn active_download_reserves_destination_and_staging_paths() {
+    let cluster = MockTelegramCluster::start().await;
+    let payload = vec![0x4e; 8192];
+    let loc = cluster.seed_file(5210, payload.clone()).await;
+    let (tmp, engine, backend) = setup_engine(&cluster, AppConfig::default()).await;
+    for (first_name, second_name) in [
+        ("clip.bin", "clip.bin.part"),
+        ("movie.bin.part", "movie.bin"),
+    ] {
+        let first_id = TransferId::new();
+        let second_id = TransferId::new();
+        let request = |name: &str, id: TransferId| {
+            download_request_for_file(
+                Some(id),
+                tmp.path().to_path_buf(),
+                name,
+                payload.len() as u64,
+                loc.clone(),
+                true,
+                true,
+            )
+        };
+        let mut events = engine.subscribe();
+        let mut first =
+            Box::pin(engine.run_download(request(first_name, first_id), engine.cancel_token()));
+        let started = async {
+            loop {
+                if matches!(events.recv().await.expect("engine event"), EngineEvent::TaskStateChanged { task_id, to: TransferState::Running, .. } if task_id == first_id)
+                {
+                    break;
+                }
+            }
+        };
+        tokio::select! {
+            result = &mut first => panic!("first download completed before collision check: {result:?}"),
+            result = tokio::time::timeout(Duration::from_secs(10), started) => result.expect("first download entered Running"),
+        }
+
+        let second = tokio::time::timeout(
+            Duration::from_secs(10),
+            engine.run_download(request(second_name, second_id), engine.cancel_token()),
+        )
+        .await
+        .expect("second download did not hang");
+        assert!(
+            matches!(second, Err(EngineError::InvalidInput(ref message)) if message.contains("already in use by an active download")),
+            "{second:?}"
+        );
+        assert!(engine.get_task(second_id).await.expect("query").is_none());
+
+        let result = tokio::time::timeout(Duration::from_secs(10), first)
+            .await
+            .expect("first download did not hang")
+            .expect("first download");
+        assert_eq!(std::fs::read(&result.destination).expect("read"), payload);
+    }
+    engine.shutdown().await.expect("shutdown");
+    backend.shutdown().await;
+}
+
 type StateChange = (Option<TransferState>, TransferState, Option<String>);
 
 /// Drains the state changes announced for `id` since the last call.
