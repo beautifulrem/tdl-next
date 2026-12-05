@@ -519,6 +519,69 @@ async fn reconcile_handles_missing_corrupt_finalized_and_symlink_part_files() {
 }
 
 #[tokio::test]
+async fn reconcile_checks_the_recorded_checksum_of_a_finalized_file() {
+    let tmp = tempdir().expect("tempdir");
+    let storage = StorageHandle::open_in_dir(&tmp.path().join("state"))
+        .await
+        .expect("open");
+    let ns = Namespace::default();
+    let orig = fill_deterministic(0, 8192);
+    let mut different = orig.clone();
+    different[0] ^= 1;
+    let crc = compute_part_header_crc32(&orig);
+
+    let matched_dest = tmp.path().join("matched.bin");
+    fs::write(&matched_dest, &orig).expect("write matched");
+    let mut t_matched = TransferTask::new(ns.clone(), TransferKind::Download, 8192, 100);
+    t_matched.state = TransferState::Running;
+    t_matched.staging_path = Some(tmp.path().join("matched.bin.part"));
+    t_matched.destination = Some(matched_dest);
+    storage.upsert_task(&t_matched).await.expect("upsert");
+    storage
+        .mark_chunk_done(t_matched.id, 8192, 0, 8192, Some(crc), 110)
+        .await
+        .expect("mark complete");
+
+    let mismatched_dest = tmp.path().join("mismatched.bin");
+    fs::write(&mismatched_dest, &different).expect("write mismatched");
+    let mut t_mismatched = TransferTask::new(ns, TransferKind::Download, 8192, 100);
+    t_mismatched.state = TransferState::Running;
+    t_mismatched.staging_path = Some(tmp.path().join("mismatched.bin.part"));
+    t_mismatched.destination = Some(mismatched_dest);
+    storage.upsert_task(&t_mismatched).await.expect("upsert");
+    storage
+        .mark_chunk_done(t_mismatched.id, 8192, 0, 8192, Some(crc), 110)
+        .await
+        .expect("mark complete");
+
+    let report = storage.reconcile_on_startup(500).await.expect("reconcile");
+    assert_eq!(report.finalized_completed, [t_matched.id]);
+    assert_eq!(report.bitmaps_reset, [t_mismatched.id]);
+    let matched = storage
+        .get_task(t_matched.id)
+        .await
+        .expect("get")
+        .expect("task");
+    assert_eq!(matched.state, TransferState::Completed);
+    let mismatched = storage
+        .get_task(t_mismatched.id)
+        .await
+        .expect("get")
+        .expect("task");
+    assert_eq!(mismatched.state, TransferState::Paused);
+    assert_eq!(
+        storage
+            .get_resume_bitmap(t_mismatched.id)
+            .await
+            .expect("read bitmap")
+            .expect("bitmap")
+            .completed_bytes(),
+        0
+    );
+    storage.shutdown().await.expect("shutdown");
+}
+
+#[tokio::test]
 async fn reconcile_resets_a_recorded_header_without_a_checksum() {
     let tmp = tempdir().expect("tempdir");
     let storage = StorageHandle::open_in_dir(&tmp.path().join("state"))

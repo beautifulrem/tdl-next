@@ -173,6 +173,7 @@ fn inspect_download_paths(
         && meta.len() == bitmap.total_size()
         && (bitmap.total_size() != 0 || confirmed_empty)
         && bitmap.is_complete()
+        && part_header_crc32.is_none_or(|crc| header_matches(dest, bitmap.total_size(), crc))
     {
         return FsInspection::FinalizedComplete;
     }
@@ -221,11 +222,16 @@ fn part_progress_matches(
     let Some(expected_crc) = expected_crc else {
         return false;
     };
+    header_matches(part, total_size, expected_crc)
+}
+
+fn header_matches(path: &Path, total_size: u64, expected_crc: u32) -> bool {
     let mut header = [0u8; 4096];
-    File::open(part)
-        .and_then(|mut file| file.read_exact(&mut header[..header_len]))
+    let header = &mut header[..total_size.min(4096) as usize];
+    File::open(path)
+        .and_then(|mut file| file.read_exact(header))
         .is_ok()
-        && compute_part_header_crc32(&header[..header_len]) == expected_crc
+        && compute_part_header_crc32(header) == expected_crc
 }
 
 /// Checks that the staging file matches its recorded ranges and completed header checksum.
