@@ -3,7 +3,7 @@ use std::sync::Arc;
 use std::time::{Duration, UNIX_EPOCH};
 
 use sha2::{Digest as _, Sha256};
-use tdl_core::{AppConfig, Namespace, TransferId, TransferState};
+use tdl_core::{AppConfig, Namespace, TransferId, TransferKind, TransferState, TransferTask};
 use tdl_engine::{
     CancelToken, DiskIoConfig, EngineConfig, EngineError, EngineEvent, EngineHandle,
     KernelUploadRequest,
@@ -90,7 +90,7 @@ async fn crash_resume_part_header_crc32_mismatch_and_mtime() {
                     out_dir.clone(),
                     "resume.bin",
                     payload.len() as u64,
-                    loc,
+                    loc.with_file_reference(Vec::new()),
                     true,
                     true,
                 ),
@@ -1013,4 +1013,59 @@ async fn bounded_disk_writer_backpressure_and_upload_fault_resume() {
         eng2.shutdown().await.expect("shutdown");
         backend2.shutdown().await;
     }
+}
+
+#[tokio::test]
+async fn paused_download_does_not_reuse_progress_for_replaced_attachment() {
+    let cluster = MockTelegramCluster::start().await;
+    let old = vec![0x37; 1024 * 1024];
+    let replacement = vec![0x9a; old.len()];
+    let original = cluster.seed_file(5101, old.clone()).await;
+    let new_location = cluster.seed_file(5102, replacement.clone()).await;
+    let (tmp, engine, backend) = setup_engine(&cluster, AppConfig::default()).await;
+    let mut task = TransferTask::new(
+        Namespace::default(),
+        TransferKind::Download,
+        old.len() as u64,
+        100,
+    );
+    let mut req = download_request_for_file(
+        Some(task.id),
+        tmp.path().to_path_buf(),
+        "edited.bin",
+        old.len() as u64,
+        original,
+        true,
+        true,
+    );
+    let paths =
+        tdl_engine::resolve_download_paths(&req.base_dir, &req.relative_path, task.id, false)
+            .expect("paths");
+    task.media = Some(req.media.clone());
+    task.destination = Some(paths.final_path.as_path().to_path_buf());
+    task.staging_path = Some(paths.part_path.as_path().to_path_buf());
+    task.state = TransferState::Paused;
+    let prefix = &old[..512 * 1024];
+    std::fs::write(paths.part_path.as_path(), prefix).expect("stage old prefix");
+    task.bitmap
+        .mark_range_done(0, prefix.len() as u64)
+        .expect("mark old prefix");
+    engine
+        .storage()
+        .upsert_task_with_crc(&task, Some(tdl_storage::compute_part_header_crc32(prefix)))
+        .await
+        .expect("seed paused download");
+    req.media.location = new_location;
+    let result = engine
+        .run_download(req, engine.cancel_token())
+        .await
+        .expect("download replacement");
+    assert_eq!(
+        Sha256::digest(std::fs::read(&result.destination).expect("read file")),
+        Sha256::digest(&replacement),
+        "old attachment bytes must not survive"
+    );
+    assert_eq!(result.resumed_bytes, 0);
+    engine.shutdown().await.expect("shutdown");
+    backend.shutdown().await;
 }

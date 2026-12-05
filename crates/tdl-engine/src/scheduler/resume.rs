@@ -26,6 +26,54 @@ pub(super) fn clamp_unknown_size_limit(offset: u64, part_size: i32) -> Result<i3
     Ok(validate_download_chunk(offset, limit, false)?.limit)
 }
 
+/// Stable file identity (rendition included) for deciding whether recorded progress
+/// describes the same payload as the new request. Access hashes, file references and
+/// DC IDs are intentionally not identities.
+pub(super) fn same_download_payload(previous: &FileLocation, next: &FileLocation) -> bool {
+    match (previous, next) {
+        (
+            FileLocation::Document { id, thumb_size, .. },
+            FileLocation::Document {
+                id: next_id,
+                thumb_size: next_thumb,
+                ..
+            },
+        ) => {
+            id == next_id
+                && thumb_size.as_deref().unwrap_or_default()
+                    == next_thumb.as_deref().unwrap_or_default()
+        }
+        (
+            FileLocation::Photo { id, thumb_size, .. },
+            FileLocation::Photo {
+                id: next_id,
+                thumb_size: next_thumb,
+                ..
+            },
+        ) => id == next_id && thumb_size == next_thumb,
+        (
+            FileLocation::PeerPhoto {
+                peer,
+                photo_id,
+                big,
+                ..
+            },
+            FileLocation::PeerPhoto {
+                peer: next_peer,
+                photo_id: next_id,
+                big: next_big,
+                ..
+            },
+        ) => {
+            photo_id == next_id
+                && big == next_big
+                && peer.id == next_peer.id
+                && peer.kind == next_peer.kind
+        }
+        _ => false,
+    }
+}
+
 pub(crate) fn select_matching_media(
     items: &[MediaSummary],
     current: &FileLocation,

@@ -230,12 +230,19 @@ impl TransferKernel {
                 .await?
                 .unwrap_or_else(|| (existing.bitmap.clone(), None));
 
+            let same_payload = existing.media.as_ref().is_some_and(|media| {
+                resume::same_download_payload(&media.location, &req.media.location)
+            });
+            let same_staging = existing.staging_path.as_deref() == Some(paths.part_path.as_path());
+
             existing.media = Some(req.media.clone());
             existing.destination = Some(paths.final_path.as_path().to_path_buf());
             existing.staging_path = Some(paths.part_path.as_path().to_path_buf());
             existing.updated_at_ms = now_ms;
 
             if known_size > 0
+                && same_payload
+                && same_staging
                 && stored_bm.total_size() == known_size
                 && tdl_storage::validate_part_for_resume(
                     paths.part_path.as_path(),
