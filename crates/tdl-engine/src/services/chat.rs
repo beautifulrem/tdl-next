@@ -131,28 +131,28 @@ struct ExportedChatMessage {
 }
 
 #[derive(Debug, Serialize)]
-struct ExportedUserRecord {
+struct ExportedUserRecord<'a> {
     id: i64,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    username: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    phone: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    first_name: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    last_name: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    username: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    phone: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    first_name: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    last_name: Option<&'a str>,
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     bot: bool,
 }
 
-impl From<UserSummary> for ExportedUserRecord {
-    fn from(u: UserSummary) -> Self {
+impl<'a> From<&'a UserSummary> for ExportedUserRecord<'a> {
+    fn from(u: &'a UserSummary) -> Self {
         Self {
             id: u.id,
-            username: u.username,
-            phone: u.phone,
-            first_name: u.first_name,
-            last_name: u.last_name,
+            username: u.username.as_deref(),
+            phone: u.phone.as_deref(),
+            first_name: u.first_name.as_deref(),
+            last_name: u.last_name.as_deref(),
             bot: u.is_bot,
         }
     }
@@ -424,11 +424,9 @@ async fn stream_export_chat_to_file(
         };
 
         // Short-batch pagination rule: break ONLY on empty batch, never on batch.len() < 100.
-        if batch.is_empty() {
+        let Some(next_id) = batch.last().map(|m| m.id) else {
             break;
-        }
-
-        let last_msg_id = batch.last().map(|m| m.id);
+        };
         let mut stop_pagination = false;
         let mut page_buf = Vec::new();
 
@@ -452,12 +450,7 @@ async fn stream_export_chat_to_file(
                         continue;
                     }
                 }
-                ChatExportType::Last { count } => {
-                    if exported_count >= count {
-                        stop_pagination = true;
-                        break;
-                    }
-                }
+                ChatExportType::Last { .. } => {}
             }
 
             if !opts.all && msg.media.is_none() {
@@ -469,17 +462,21 @@ async fn stream_export_chat_to_file(
             } else {
                 String::new()
             };
+            let raw = if opts.raw {
+                Some(match msg.raw_json {
+                    Some(raw) => raw,
+                    None => synthesize_raw_message_json(&msg),
+                })
+            } else {
+                None
+            };
             let item = ExportedChatMessage {
                 id: msg.id,
                 msg_type: "message",
                 file: file_str,
                 date: opts.with_content.then_some(msg.date),
-                text: opts.with_content.then(|| msg.text.clone()),
-                raw: opts.raw.then(|| {
-                    msg.raw_json
-                        .clone()
-                        .unwrap_or_else(|| synthesize_raw_message_json(&msg))
-                }),
+                text: opts.with_content.then_some(msg.text),
+                raw,
             };
 
             if exported_count > 0 {
@@ -506,9 +503,6 @@ async fn stream_export_chat_to_file(
             break;
         }
 
-        let Some(next_id) = last_msg_id else {
-            break;
-        };
         if next_id <= 0 || (offset_id != 0 && next_id >= offset_id) {
             return Err(EngineError::Protocol(
                 "message pagination did not advance".to_string(),
@@ -691,11 +685,7 @@ fn format_user_bucket(users: &[UserSummary], raw: bool) -> serde_json::Value {
     if raw {
         serde_json::to_value(users).unwrap_or(serde_json::Value::Array(Vec::new()))
     } else {
-        let records: Vec<ExportedUserRecord> = users
-            .iter()
-            .cloned()
-            .map(ExportedUserRecord::from)
-            .collect();
+        let records: Vec<_> = users.iter().map(ExportedUserRecord::from).collect();
         serde_json::to_value(records).unwrap_or(serde_json::Value::Array(Vec::new()))
     }
 }
