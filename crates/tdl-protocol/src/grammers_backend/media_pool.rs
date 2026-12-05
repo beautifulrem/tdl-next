@@ -42,7 +42,7 @@ impl MediaPool for GrammersBackend {
         let offset_i64 = i64::try_from(offset).map_err(|_| {
             ProtocolError::InvalidChunkSpec(format!("offset {offset} exceeds i64::MAX"))
         })?;
-        let tl_loc = to_input_file_location(location)?;
+        let tl_loc = to_input_file_location(location);
         let req = tl::functions::upload::GetFile {
             precise,
             cdn_supported,

@@ -37,7 +37,7 @@ impl GrammersBackend {
         query: HistoryQuery,
     ) -> Result<Vec<MessageSummary>, ProtocolError> {
         let req = tl::functions::messages::GetHistory {
-            peer: to_input_peer(peer)?,
+            peer: to_input_peer(peer),
             offset_id: query.offset_id,
             offset_date: query.offset_date,
             add_offset: query.add_offset,
@@ -59,7 +59,7 @@ impl GrammersBackend {
         query: HistoryQuery,
     ) -> Result<Vec<MessageSummary>, ProtocolError> {
         let req = tl::functions::messages::GetReplies {
-            peer: to_input_peer(peer)?,
+            peer: to_input_peer(peer),
             msg_id,
             offset_id: query.offset_id,
             offset_date: query.offset_date,
@@ -79,7 +79,7 @@ impl GrammersBackend {
         &self,
         req: SendTextRequest,
     ) -> Result<Vec<i32>, ProtocolError> {
-        let peer = to_input_peer(&req.target)?;
+        let peer = to_input_peer(&req.target);
         let reply_to = build_input_reply_to(req.reply_to_msg_id, req.reply_to_topic_id);
         let entities = (!req.entities.is_empty()).then(|| to_tl_entities(&req.entities));
 
@@ -124,7 +124,7 @@ impl GrammersBackend {
     ) -> Result<Vec<i32>, ProtocolError> {
         let handle = self.home_handle().await?;
         let home_dc = self.session.home_dc_id();
-        let peer = to_input_peer(target)?;
+        let peer = to_input_peer(target);
         let reply_to = build_input_reply_to(reply_to_msg_id, reply_to_topic_id);
 
         let mut sent_ids = Vec::new();
@@ -287,10 +287,10 @@ impl GrammersBackend {
                 noforwards: false,
                 from_ephemeral: false,
                 allow_paid_floodskip: false,
-                from_peer: to_input_peer(&req.from)?,
+                from_peer: to_input_peer(&req.from),
                 id: req.message_ids,
                 random_id,
-                to_peer: to_input_peer(&req.to)?,
+                to_peer: to_input_peer(&req.to),
                 top_msg_id: req.reply_to_topic_id.filter(|&id| id > 0),
                 reply_to: None,
                 schedule_date: None,
