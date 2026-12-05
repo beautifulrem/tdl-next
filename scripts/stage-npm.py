@@ -321,6 +321,19 @@ def run_self_test() -> None:
                     timeout=10,
                 )
                 assert proc.returncode == 128 + signal.SIGHUP, proc
+                override = tmp_path / "local-tdln-override"
+                override.write_bytes(stub_sh.replace(b'"tdln"', b'"override"'))
+                override.chmod(0o755)
+                proc = subprocess.run(
+                    ["node", str(out_dir / "tdl-next" / "bin" / "tdln.js"), "version", "--json"],
+                    cwd=tmp_path,
+                    env={**os.environ, "TDLN_BINARY_PATH": override.name},
+                    capture_output=True,
+                    text=True,
+                    timeout=10,
+                )
+                assert proc.returncode == 0, proc
+                assert json.loads(proc.stdout)["name"] == "override"
 
         oversized_tar = tmp_path / "oversized.tar.gz"
         _make_mock_archive(oversized_tar, "tdln", b"x" * 64)

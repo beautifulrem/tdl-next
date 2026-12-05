@@ -18,7 +18,9 @@ const PLATFORM_PACKAGES = {
 function resolveBinaryPath() {
   const override = process.env.TDLN_BINARY_PATH;
   if (override && fs.existsSync(override)) {
-    return { binPath: override, fromPackage: false };
+    // spawnSync searches PATH for a bare name, but existsSync checked the current directory.
+    const binPath = path.basename(override) === override ? path.resolve(override) : override;
+    return { binPath, fromPackage: false };
   }
 
   const key = `${process.platform}-${process.arch}`;
