@@ -184,6 +184,17 @@ impl BoundedDiskWriter {
     ) -> Result<Self, EngineError> {
         let queue_cap = cfg.write_queue_chunks.max(1);
         let max_buffered_bytes = cfg.max_buffered_bytes.max(524_288);
+        for (name, capacity) in [
+            ("write_queue_chunks", queue_cap),
+            ("max_buffered_bytes", max_buffered_bytes),
+        ] {
+            if capacity > Semaphore::MAX_PERMITS {
+                return Err(EngineError::InvalidInput(format!(
+                    "{name} must be <= {}, got {capacity}",
+                    Semaphore::MAX_PERMITS
+                )));
+            }
+        }
         let (tx, rx) = mpsc::channel::<DiskCmd>(queue_cap);
         let (init_tx, init_rx) = oneshot::channel::<Result<(), EngineError>>();
         let preallocate = cfg.preallocate_part;
@@ -616,6 +627,36 @@ impl BoundedDiskReader {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn oversized_disk_capacities_are_rejected_before_staging() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let paths =
+            resolve_download_paths(dir.path(), Path::new("out.bin"), TransferId::new(), false)
+                .expect("paths");
+        for (name, cfg) in [
+            (
+                "write_queue_chunks",
+                DiskIoConfig {
+                    write_queue_chunks: Semaphore::MAX_PERMITS + 1,
+                    ..DiskIoConfig::default()
+                },
+            ),
+            (
+                "max_buffered_bytes",
+                DiskIoConfig {
+                    max_buffered_bytes: Semaphore::MAX_PERMITS + 1,
+                    ..DiskIoConfig::default()
+                },
+            ),
+        ] {
+            let err = BoundedDiskWriter::open(paths.clone(), 8192, false, &cfg)
+                .await
+                .expect_err("oversized capacity");
+            assert!(matches!(err, EngineError::InvalidInput(message) if message.contains(name)));
+            assert!(!paths.part_path.as_path().exists());
+        }
+    }
 
     #[test]
     fn resolve_download_paths_handles_255_byte_filename_and_rejects_traversal() {
