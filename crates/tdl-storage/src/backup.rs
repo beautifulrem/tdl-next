@@ -12,7 +12,7 @@ use tdl_protocol::SnapshotUpdatesState;
 use zeroize::{Zeroize as _, Zeroizing};
 
 use crate::error::StorageError;
-use crate::fs_sec::{atomic_write_secure, reject_symlink_entry};
+use crate::fs_sec::{atomic_write_secure, symlink_metadata_stable};
 use crate::handle::StorageHandle;
 use crate::models::{CachedPeerRecord, DcEndpointRecord, NamespaceRecord};
 use crate::queries::{query_all_namespaces, query_dc_endpoints, query_peers, query_updates_state};
@@ -180,8 +180,13 @@ impl BackupManager {
         passphrase: Option<&str>,
         max_uncompressed_bytes: usize,
     ) -> Result<NamespaceBackupBundle, StorageError> {
-        reject_symlink_entry(path)?;
-        let meta = std::fs::symlink_metadata(path)?;
+        let meta = symlink_metadata_stable(path)?;
+        if meta.file_type().is_symlink() {
+            return Err(StorageError::UnsafePath(format!(
+                "refusing symlink at '{}'",
+                path.display()
+            )));
+        }
         if !meta.is_file() {
             return Err(StorageError::BackupFormat(format!(
                 "backup '{}' is not a regular file",
@@ -192,7 +197,15 @@ impl BackupManager {
         let cap_bytes = max_uncompressed_bytes.min(MAX_BACKUP_UNCOMPRESSED_BYTES);
         let mut file = File::open(path)?;
         let mut prefix = [0u8; 8];
-        let n = file.read(&mut prefix)?;
+        let mut n = 0usize;
+        while n < prefix.len() {
+            match file.read(&mut prefix[n..]) {
+                Ok(0) => break,
+                Ok(k) => n += k,
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(e) => return Err(e.into()),
+            }
+        }
 
         if n == 8 && has_encrypted_backup_magic(&prefix) {
             let pass = passphrase
@@ -222,9 +235,7 @@ impl BackupManager {
             let mut nonce_arr = [0u8; 12];
             nonce_arr.copy_from_slice(nonce_bytes);
             let nonce = Nonce::from(nonce_arr);
-            let mut aad = Vec::with_capacity(8 + 32);
-            aad.extend_from_slice(&prefix);
-            aad.extend_from_slice(salt);
+            let aad = encrypted_backup_aad(&prefix, salt);
             let compressed = Zeroizing::new(
                 cipher
                     .decrypt(
@@ -279,9 +290,7 @@ impl BackupManager {
             let key = derive_argon2_key(pass.as_bytes(), &salt)?;
             let cipher = ChaCha20Poly1305::new(&Key::from(*key));
             let nonce = Nonce::from(nonce_bytes);
-            let mut aad = Vec::with_capacity(8 + 32);
-            aad.extend_from_slice(ENCRYPTED_BACKUP_MAGIC);
-            aad.extend_from_slice(&salt);
+            let aad = encrypted_backup_aad(ENCRYPTED_BACKUP_MAGIC, &salt);
             let ciphertext = cipher
                 .encrypt(
                     &nonce,
@@ -617,7 +626,7 @@ fn resolve_profile_and_credentials(
         }
     };
 
-    let app_kind = StorageHandle::app_kind_label(&profile).to_string();
+    let app_kind = profile.kind_label().to_string();
     let api_id = entry.api_id.or_else(|| Some(profile.api_id()));
 
     if !has_secrets {
@@ -648,18 +657,25 @@ fn resolve_profile_and_credentials(
         .map(|pw| Zeroizing::new(pw.clone()));
 
     Ok((
-        app_kind,
+        app_kind.clone(),
         Some(app_id),
         Some(AccountCredentials {
             namespace: namespace.clone(),
             user_id: entry.user_id,
             app_id,
             app_hash,
-            app_kind: StorageHandle::app_kind_label(&profile).to_string(),
+            app_kind,
             dc_auth_keys,
             proxy_password,
         }),
     ))
+}
+
+fn encrypted_backup_aad(magic: &[u8; 8], salt: &[u8]) -> [u8; 40] {
+    let mut aad = [0u8; 40];
+    aad[..8].copy_from_slice(magic);
+    aad[8..].copy_from_slice(salt);
+    aad
 }
 
 fn rollback_secrets(

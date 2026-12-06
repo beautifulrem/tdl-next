@@ -5,7 +5,7 @@ use tdl_core::{ChunkBitmap, MediaDescriptor, Namespace, TransferId, TransferStat
 
 use super::StorageHandle;
 use crate::error::StorageError;
-use crate::models::{TransferHistoryEntry, transfer_state_to_str};
+use crate::models::TransferHistoryEntry;
 use crate::queries::{
     load_bitmap_row, load_task_row, query_list_tasks, query_tasks_by_ids, query_transfer_history,
 };
@@ -86,7 +86,7 @@ impl StorageHandle {
         state: Option<TransferState>,
     ) -> Result<Vec<TransferTask>, StorageError> {
         let ns_filter = namespace.map(|n| n.as_str().to_string());
-        let state_filter = state.map(transfer_state_to_str);
+        let state_filter = state.map(TransferState::as_str);
         self.read_consistent(
             || {
                 let ns_q = ns_filter.clone();

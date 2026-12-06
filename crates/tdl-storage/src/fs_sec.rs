@@ -10,12 +10,12 @@ use crate::error::StorageError;
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
 
 #[cfg(not(windows))]
-fn symlink_metadata_stable(path: &Path) -> std::io::Result<std::fs::Metadata> {
+pub(crate) fn symlink_metadata_stable(path: &Path) -> std::io::Result<std::fs::Metadata> {
     std::fs::symlink_metadata(path)
 }
 
 #[cfg(windows)]
-fn symlink_metadata_stable(path: &Path) -> std::io::Result<std::fs::Metadata> {
+pub(crate) fn symlink_metadata_stable(path: &Path) -> std::io::Result<std::fs::Metadata> {
     let mut attempt = 0u32;
     loop {
         match std::fs::symlink_metadata(path) {
@@ -32,8 +32,9 @@ fn symlink_metadata_stable(path: &Path) -> std::io::Result<std::fs::Metadata> {
     }
 }
 
-/// Rejects `path` if `symlink_metadata` reveals it is a symlink.
-pub fn reject_symlink_entry(path: &Path) -> Result<(), StorageError> {
+/// Returns `Ok(true)` if `path` exists and is not a symlink, `Ok(false)` if missing,
+/// or `Err(UnsafePath)` if `path` is a symlink.
+pub(crate) fn path_exists_non_symlink(path: &Path) -> Result<bool, StorageError> {
     match symlink_metadata_stable(path) {
         Ok(meta) => {
             if meta.file_type().is_symlink() {
@@ -42,14 +43,19 @@ pub fn reject_symlink_entry(path: &Path) -> Result<(), StorageError> {
                     path.display()
                 )));
             }
-            Ok(())
+            Ok(true)
         }
-        Err(e) if e.kind() == ErrorKind::NotFound => Ok(()),
+        Err(e) if e.kind() == ErrorKind::NotFound => Ok(false),
         Err(e) => Err(StorageError::Io(format!(
             "failed to inspect '{}': {e}",
             path.display()
         ))),
     }
+}
+
+/// Rejects `path` if `symlink_metadata` reveals it is a symlink.
+pub fn reject_symlink_entry(path: &Path) -> Result<(), StorageError> {
+    path_exists_non_symlink(path).map(|_| ())
 }
 
 /// Ensures `dir` exists as a non-symlink directory with strict `0o700` permissions on Unix.
@@ -191,6 +197,23 @@ pub(crate) fn open_secure_rw(path: &Path) -> Result<File, StorageError> {
 /// Atomically writes `bytes` to `target` with `0o600` file permissions and `0o700` parent directory,
 /// `fsync`ing both the temporary file and parent directory (where supported).
 pub(crate) fn atomic_write_secure(target: &Path, bytes: &[u8]) -> Result<(), StorageError> {
+    atomic_write_secure_inner(target, bytes, false).map(|_| ())
+}
+
+/// Like [`atomic_write_secure`], but uses `persist_noclobber` and returns `Ok(false)` if `target`
+/// already existed.
+pub(crate) fn atomic_write_secure_noclobber(
+    target: &Path,
+    bytes: &[u8],
+) -> Result<bool, StorageError> {
+    atomic_write_secure_inner(target, bytes, true)
+}
+
+fn atomic_write_secure_inner(
+    target: &Path,
+    bytes: &[u8],
+    noclobber: bool,
+) -> Result<bool, StorageError> {
     let parent = target.parent().ok_or_else(|| {
         StorageError::UnsafePath(format!("target path '{}' has no parent", target.display()))
     })?;
@@ -205,11 +228,19 @@ pub(crate) fn atomic_write_secure(target: &Path, bytes: &[u8]) -> Result<(), Sto
     }
     tmp.write_all(bytes)?;
     tmp.as_file().sync_all()?;
-    tmp.persist(target)
-        .map_err(|e| StorageError::Io(e.error.to_string()))?;
+    if noclobber {
+        match tmp.persist_noclobber(target) {
+            Ok(_) => {}
+            Err(e) if e.error.kind() == ErrorKind::AlreadyExists => return Ok(false),
+            Err(e) => return Err(StorageError::Io(e.error.to_string())),
+        }
+    } else {
+        tmp.persist(target)
+            .map_err(|e| StorageError::Io(e.error.to_string()))?;
+    }
     enforce_secure_file(target)?;
     sync_dir(parent);
-    Ok(())
+    Ok(true)
 }
 
 /// Best-effort directory `fsync` for rename durability.

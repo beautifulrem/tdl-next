@@ -8,7 +8,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, RwLock};
 
-use tdl_core::{AppProfile, ChunkBitmap, Namespace, TransferId};
+use tdl_core::{ChunkBitmap, Namespace, TransferId};
 use tdl_protocol::SnapshotUpdatesState;
 use tokio::sync::{Semaphore, mpsc, oneshot};
 
@@ -20,8 +20,8 @@ use crate::models::{
 };
 use crate::pool::WalReadPool;
 use crate::queries::{
-    query_all_namespaces, query_app_metadata, query_dc_endpoints, query_journal_mode,
-    query_namespace, query_peers, query_schema_version, query_updates_state,
+    query_all_namespaces, query_app_metadata, query_journal_mode, query_namespace, query_peers,
+    query_schema_version, query_updates_state,
 };
 use crate::reconcile::reconcile_storage;
 use crate::writer::{
@@ -307,18 +307,6 @@ impl StorageHandle {
         .await
     }
 
-    /// Lists non-secret DC endpoint mappings for a namespace.
-    pub async fn list_dc_endpoints(
-        &self,
-        namespace: &Namespace,
-    ) -> Result<Vec<DcEndpointRecord>, StorageError> {
-        let ns_str = namespace.to_string();
-        self.inner
-            .read_pool
-            .query(move |conn| query_dc_endpoints(conn, &ns_str))
-            .await
-    }
-
     /// Loads MTProto updates state and channel `pts` for a namespace.
     pub async fn load_updates_state(
         &self,
@@ -453,14 +441,6 @@ impl StorageHandle {
         };
         let _ = join.await;
         res
-    }
-
-    pub(crate) fn app_kind_label(profile: &AppProfile) -> &'static str {
-        match profile {
-            AppProfile::Builtin { .. } => "builtin",
-            AppProfile::Desktop { .. } => "desktop",
-            AppProfile::Custom { .. } => "custom",
-        }
     }
 }
 

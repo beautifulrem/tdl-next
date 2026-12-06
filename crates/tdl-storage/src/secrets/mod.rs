@@ -192,7 +192,7 @@ impl AccountCredentialsDto {
         }
     }
 
-    pub(super) fn into_domain(self) -> Result<AccountCredentials, StorageError> {
+    pub(super) fn into_domain(mut self) -> Result<AccountCredentials, StorageError> {
         let namespace = Namespace::new(&self.namespace)?;
         let dc_auth_keys =
             decode_auth_keys_b64(&self.dc_auth_keys_b64, "", StorageError::VaultCorrupted)?;
@@ -200,13 +200,10 @@ impl AccountCredentialsDto {
             namespace,
             user_id: self.user_id,
             app_id: self.app_id,
-            app_hash: Zeroizing::new(self.app_hash.clone()),
-            app_kind: self.app_kind.clone(),
+            app_hash: Zeroizing::new(std::mem::take(&mut self.app_hash)),
+            app_kind: std::mem::take(&mut self.app_kind),
             dc_auth_keys,
-            proxy_password: self
-                .proxy_password
-                .as_ref()
-                .map(|p| Zeroizing::new(p.clone())),
+            proxy_password: self.proxy_password.take().map(Zeroizing::new),
         })
     }
 }
@@ -255,20 +252,4 @@ where
     tokio::task::spawn_blocking(f)
         .await
         .map_err(|e| StorageError::Io(format!("secret task panicked: {e}")))?
-}
-
-pub(crate) fn decode_hex_256_zeroizing(hex: &str) -> Result<Zeroizing<[u8; 256]>, StorageError> {
-    if hex.len() != 512 {
-        return Err(StorageError::VaultCorrupted(format!(
-            "auth_key hex length {} != 512",
-            hex.len()
-        )));
-    }
-    let mut out = Zeroizing::new([0u8; 256]);
-    for (i, slot) in out.iter_mut().enumerate() {
-        let pair = &hex[i * 2..i * 2 + 2];
-        *slot = u8::from_str_radix(pair, 16)
-            .map_err(|e| StorageError::VaultCorrupted(format!("invalid auth_key hex: {e}")))?;
-    }
-    Ok(out)
 }

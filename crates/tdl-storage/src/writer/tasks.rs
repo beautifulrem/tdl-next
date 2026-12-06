@@ -5,7 +5,7 @@ use tdl_core::{MediaDescriptor, Namespace, TransferId, TransferState, TransferTa
 
 use super::{OverlayMap, SeqGuard};
 use crate::error::StorageError;
-use crate::models::{transfer_kind_to_str, transfer_state_to_str, u64_to_i64};
+use crate::models::u64_to_i64;
 use crate::queries::load_task_row;
 
 pub(super) fn ensure_namespace_in_tx(
@@ -83,8 +83,8 @@ pub(super) fn upsert_task_tx(
         stmt.execute(params![
             task.id.to_string(),
             task.namespace.as_str(),
-            transfer_kind_to_str(task.kind),
-            transfer_state_to_str(task.state),
+            task.kind.as_str(),
+            task.state.as_str(),
             total_size_i64,
             media_json,
             source_link_json,
@@ -161,7 +161,7 @@ pub(super) fn update_task_state_tx(
              WHERE id = ?6;",
         )?;
         stmt.execute(params![
-            transfer_state_to_str(task.state),
+            task.state.as_str(),
             task.updated_at_ms,
             task.rate_limit_until_ms,
             i64::from(task.attempt),
@@ -181,8 +181,8 @@ pub(super) fn update_task_state_tx(
         stmt.execute(params![
             task.id.to_string(),
             task.namespace.as_str(),
-            transfer_kind_to_str(task.kind),
-            transfer_state_to_str(task.state),
+            task.kind.as_str(),
+            task.state.as_str(),
             dest_str,
             total_bytes,
             duration_ms,

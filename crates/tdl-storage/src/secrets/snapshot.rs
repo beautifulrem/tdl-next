@@ -3,11 +3,11 @@ use std::collections::{BTreeMap, HashMap};
 use tdl_core::{AppProfile, Namespace};
 use tdl_protocol::{
     PeerIdKind, SessionSnapshot, SnapshotDcOption, SnapshotPeer, SnapshotUpdatesState,
-    encode_hex_lower,
+    decode_hex_256, encode_hex_lower,
 };
 use zeroize::Zeroizing;
 
-use super::{AccountCredentials, SecretStore, decode_hex_256_zeroizing, run_secret_blocking};
+use super::{AccountCredentials, SecretStore, run_secret_blocking};
 use crate::error::StorageError;
 use crate::handle::StorageHandle;
 use crate::models::{CachedPeerRecord, DcEndpointRecord};
@@ -45,7 +45,12 @@ fn split_session_snapshot(
     };
     for dc in &snapshot.dc_options {
         if let Some(ref hex) = dc.auth_key_hex {
-            let key = decode_hex_256_zeroizing(hex)?;
+            let key = decode_hex_256(hex).ok_or_else(|| {
+                StorageError::VaultCorrupted(format!(
+                    "invalid 512-char auth_key hex for DC {}",
+                    dc.id
+                ))
+            })?;
             dc_auth_keys.insert(dc.id, key);
         }
         endpoint_map.insert(
@@ -68,7 +73,7 @@ fn split_session_snapshot(
             .cdn_addr = Some(addr.to_string());
     }
 
-    let app_kind = StorageHandle::app_kind_label(app_profile).to_string();
+    let app_kind = app_profile.kind_label().to_string();
 
     let creds = AccountCredentials {
         namespace,

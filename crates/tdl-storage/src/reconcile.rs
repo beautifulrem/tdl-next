@@ -5,6 +5,7 @@ use std::path::Path;
 use tdl_core::{ChunkBitmap, TransferId, TransferKind, TransferState};
 
 use crate::error::StorageError;
+use crate::fs_sec::symlink_metadata_stable;
 use crate::handle::StorageHandle;
 use crate::models::{ReconcileReport, compute_part_header_crc32};
 
@@ -156,8 +157,8 @@ fn inspect_download_paths(
     part_header_crc32: Option<u32>,
     confirmed_empty: bool,
 ) -> FsInspection {
-    let staging_meta = staging_path.map(std::fs::symlink_metadata).transpose();
-    let destination_meta = destination.map(std::fs::symlink_metadata).transpose();
+    let staging_meta = staging_path.map(symlink_metadata_stable).transpose();
+    let destination_meta = destination.map(symlink_metadata_stable).transpose();
     if [&staging_meta, &destination_meta]
         .into_iter()
         .any(|result| matches!(result, Ok(Some(meta)) if !meta.is_file()))
@@ -233,6 +234,6 @@ pub fn validate_part_for_resume(
     bitmap: &ChunkBitmap,
     expected_crc: Option<u32>,
 ) -> bool {
-    std::fs::symlink_metadata(part)
+    symlink_metadata_stable(part)
         .is_ok_and(|meta| part_progress_matches(part, &meta, bitmap, expected_crc))
 }

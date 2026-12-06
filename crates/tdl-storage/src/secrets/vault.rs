@@ -1,4 +1,3 @@
-use std::io::{ErrorKind, Write};
 use std::path::Path;
 
 use argon2::{Algorithm, Argon2, Params, Version};
@@ -7,7 +6,6 @@ use chacha20poly1305::{ChaCha20Poly1305, Key, Nonce};
 use hkdf::Hkdf;
 use sha2::{Digest, Sha256};
 use tdl_core::Namespace;
-use tempfile::NamedTempFile;
 use zeroize::Zeroizing;
 
 use super::store::SecretStore;
@@ -17,8 +15,8 @@ use super::{
 };
 use crate::error::StorageError;
 use crate::fs_sec::{
-    atomic_write_secure, enforce_secure_file, ensure_secure_dir, reject_symlink_entry, sync_dir,
-    verify_strict_existing_file,
+    atomic_write_secure, atomic_write_secure_noclobber, ensure_secure_dir, path_exists_non_symlink,
+    reject_symlink_entry, verify_strict_existing_file,
 };
 
 impl SecretStore {
@@ -26,7 +24,7 @@ impl SecretStore {
         &self,
         ns: &Namespace,
     ) -> Result<VaultPayload, StorageError> {
-        if !vault_path_exists_or_symlink(&self.vault_path)? {
+        if !path_exists_non_symlink(&self.vault_path)? {
             return Err(StorageError::SecretNotFound(ns.to_string()));
         }
         self.read_or_init_vault()
@@ -34,7 +32,7 @@ impl SecretStore {
 
     pub(super) fn read_or_init_vault(&self) -> Result<VaultPayload, StorageError> {
         ensure_secure_dir(&self.canon_dir)?;
-        if !vault_path_exists_or_symlink(&self.vault_path)? {
+        if !path_exists_non_symlink(&self.vault_path)? {
             return Ok(VaultPayload::default());
         }
         verify_strict_existing_file(&self.vault_path)?;
@@ -152,7 +150,7 @@ impl SecretStore {
     }
 
     fn derive_key_from_keyfile(&self, salt: &[u8]) -> Result<Zeroizing<[u8; 32]>, StorageError> {
-        if !vault_path_exists_or_symlink(&self.vault_key_path)? {
+        if !path_exists_non_symlink(&self.vault_key_path)? {
             return Err(StorageError::VaultCorrupted(
                 "vault.key missing while vault.enc exists".to_string(),
             ));
@@ -172,34 +170,16 @@ impl SecretStore {
         &self,
         salt: &[u8],
     ) -> Result<Zeroizing<[u8; 32]>, StorageError> {
-        if vault_path_exists_or_symlink(&self.vault_key_path)? {
+        if path_exists_non_symlink(&self.vault_key_path)? {
             return self.derive_key_from_keyfile(salt);
         }
         let mut master = Zeroizing::new([0u8; 32]);
         getrandom::fill(master.as_mut())
             .map_err(|e| StorageError::SecretStoreUnavailable(format!("CSPRNG failed: {e}")))?;
-        ensure_secure_dir(&self.canon_dir)?;
-        reject_symlink_entry(&self.vault_key_path)?;
-        let mut tmp = NamedTempFile::new_in(&self.canon_dir)?;
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            tmp.as_file()
-                .set_permissions(std::fs::Permissions::from_mode(0o600))?;
-        }
-        tmp.write_all(master.as_ref())?;
-        tmp.as_file().sync_all()?;
-        match tmp.persist_noclobber(&self.vault_key_path) {
-            Ok(_) => {
-                enforce_secure_file(&self.vault_key_path)?;
-                sync_dir(&self.canon_dir);
-                hkdf_expand_vault_key(master.as_ref(), salt)
-            }
-            Err(e) if e.error.kind() == ErrorKind::AlreadyExists => {
-                drop(e);
-                self.derive_key_from_keyfile(salt)
-            }
-            Err(e) => Err(StorageError::Io(e.error.to_string())),
+        if atomic_write_secure_noclobber(&self.vault_key_path, master.as_ref())? {
+            hkdf_expand_vault_key(master.as_ref(), salt)
+        } else {
+            self.derive_key_from_keyfile(salt)
         }
     }
 
@@ -209,22 +189,6 @@ impl SecretStore {
         aad.extend_from_slice(self.dir_hash16.as_bytes());
         aad.extend_from_slice(header_prefix);
         aad
-    }
-}
-
-pub(super) fn vault_path_exists_or_symlink(path: &Path) -> Result<bool, StorageError> {
-    match std::fs::symlink_metadata(path) {
-        Ok(meta) => {
-            if meta.file_type().is_symlink() {
-                return Err(StorageError::UnsafePath(format!(
-                    "refusing symlink at '{}'",
-                    path.display()
-                )));
-            }
-            Ok(true)
-        }
-        Err(e) if e.kind() == ErrorKind::NotFound => Ok(false),
-        Err(e) => Err(StorageError::Io(e.to_string())),
     }
 }
 
@@ -326,13 +290,6 @@ pub(crate) fn derive_argon2_key(
 }
 
 pub(super) fn compute_dir_hash16(canon_dir: &Path) -> String {
-    let mut hasher = Sha256::new();
-    hasher.update(canon_dir.to_string_lossy().as_bytes());
-    let digest = hasher.finalize();
-    let mut s = String::with_capacity(16);
-    for b in &digest[..8] {
-        use std::fmt::Write as _;
-        let _ = write!(s, "{b:02x}");
-    }
-    s
+    let digest = Sha256::digest(canon_dir.to_string_lossy().as_bytes());
+    tdl_protocol::encode_hex_lower(&digest[..8])
 }

@@ -203,14 +203,6 @@ pub fn compute_part_header_crc32(bytes: &[u8]) -> u32 {
     crc32fast::hash(prefix)
 }
 
-pub(crate) fn transfer_kind_to_str(kind: TransferKind) -> &'static str {
-    match kind {
-        TransferKind::Download => "download",
-        TransferKind::Upload => "upload",
-        TransferKind::Forward => "forward",
-    }
-}
-
 pub(crate) fn transfer_kind_from_str(s: &str) -> Result<TransferKind, StorageError> {
     match s {
         "download" => Ok(TransferKind::Download),
@@ -219,19 +211,6 @@ pub(crate) fn transfer_kind_from_str(s: &str) -> Result<TransferKind, StorageErr
         other => Err(StorageError::DatabaseCorrupted(format!(
             "unknown transfer kind '{other}'"
         ))),
-    }
-}
-
-pub(crate) fn transfer_state_to_str(state: TransferState) -> &'static str {
-    match state {
-        TransferState::Queued => "queued",
-        TransferState::Resolving => "resolving",
-        TransferState::Running => "running",
-        TransferState::Paused => "paused",
-        TransferState::WaitingRateLimit => "waiting_rate_limit",
-        TransferState::Completed => "completed",
-        TransferState::Failed => "failed",
-        TransferState::Canceled => "canceled",
     }
 }
 
