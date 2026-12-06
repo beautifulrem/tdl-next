@@ -163,7 +163,7 @@ impl NoticeRun {
                 .map_or(0, |d| d.as_secs());
             let pending_at_start = state.pending(notifier.current(), now);
             let check_child = if state.check_due(now) {
-                spawn_check(&app_owned).inspect(|_| notifier.mark_check_started())
+                spawn_check(&app_owned, &notifier)
             } else {
                 None
             };
@@ -338,7 +338,7 @@ pub(crate) fn app_for_update(app: &AppConfig) -> AppConfig {
 /// Starts the daily check in a detached copy of this binary with no terminal attached: in
 /// its own process group, so `Ctrl-C` at the shell never reaches it, and with null stdio, so
 /// nothing waits on it.
-fn spawn_check(app: &AppConfig) -> Option<Child> {
+fn spawn_check(app: &AppConfig, notifier: &UpdateNotifier) -> Option<Child> {
     let exe = std::env::current_exe().ok()?;
     let check_app = app_for_update(app);
     let request = Zeroizing::new(serde_json::to_vec(&CheckRequest::from_app(&check_app)).ok()?);
@@ -360,6 +360,9 @@ fn spawn_check(app: &AppConfig) -> Option<Child> {
         cmd.creation_flags(DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP);
     }
     let mut child = cmd.spawn().ok()?;
+    // Persist `started_at` before closing the child's stdin so `run_check_child` blocks on
+    // `stdin.read_to_end` and cannot race its `refresh()` write against `mark_check_started()`.
+    notifier.mark_check_started();
     if let Some(mut stdin) = child.stdin.take() {
         let _ = stdin.write_all(&request);
     }
