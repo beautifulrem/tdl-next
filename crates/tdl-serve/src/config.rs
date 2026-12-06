@@ -1,33 +1,19 @@
-use std::fmt;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::time::Duration;
 
 use tdl_core::Namespace;
-use tdl_storage::ServeAuthToken;
 use tokio::sync::Semaphore;
 
 use crate::error::ServeError;
 
 /// How `tdl-serve` acquires its mandatory bearer authentication token.
-#[derive(Clone, Default)]
+#[derive(Debug, Clone, Copy, Default)]
 pub enum ServeAuthMode {
     /// Load from [`tdl_storage::SecretStore`] for `namespace`, or generate & persist a 256-bit token if absent.
     #[default]
     StoreOrGenerate,
     /// Generate a fresh ephemeral 256-bit token in memory without modifying `SecretStore`.
     GenerateEphemeral,
-    /// Use an explicitly provided [`ServeAuthToken`].
-    Explicit(ServeAuthToken),
-}
-
-impl fmt::Debug for ServeAuthMode {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::StoreOrGenerate => f.write_str("StoreOrGenerate"),
-            Self::GenerateEphemeral => f.write_str("GenerateEphemeral"),
-            Self::Explicit(tok) => f.debug_tuple("Explicit").field(tok).finish(),
-        }
-    }
 }
 
 /// Timeout policy protecting `tdl-serve` against Slowloris, stalled upstream chunks, and hung sockets.
@@ -119,7 +105,7 @@ impl Default for ServeConfig {
 
 impl ServeConfig {
     /// Validates security invariants, non-zero timeouts, and positive resource limits.
-    pub fn validate(&self) -> Result<(), ServeError> {
+    pub(crate) fn validate(&self) -> Result<(), ServeError> {
         if !self.bind_addr.ip().is_loopback() {
             if !self.allow_non_loopback {
                 return Err(ServeError::InvalidConfig(format!(
@@ -236,7 +222,7 @@ mod tests {
     }
 
     #[test]
-    fn config_rejects_non_loopback_without_opt_in_and_redacts_token_in_debug() {
+    fn config_rejects_non_loopback_without_opt_in() {
         let mut cfg = ServeConfig {
             bind_addr: SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 8080),
             allow_non_loopback: false,
@@ -250,16 +236,6 @@ mod tests {
         cfg.allow_non_loopback = true;
         cfg.validate()
             .expect("explicit allow_non_loopback=true passes validation");
-
-        let secret = "super-secret-bearer-token-value-123456";
-        let tok = ServeAuthToken::new(secret).expect("token");
-        let cfg_with_tok = ServeConfig {
-            auth_mode: ServeAuthMode::Explicit(tok),
-            ..ServeConfig::default()
-        };
-        let dbg = format!("{cfg_with_tok:?}");
-        assert!(!dbg.contains(secret), "Debug leaked token: {dbg}");
-        assert!(dbg.contains("[REDACTED]"));
     }
 
     #[test]

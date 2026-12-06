@@ -24,7 +24,6 @@ pub(crate) fn resolve_serve_token(
             Err(err) => Err(ServeError::Storage(err)),
         },
         ServeAuthMode::GenerateEphemeral => Ok(ServeAuthToken::generate()?),
-        ServeAuthMode::Explicit(tok) => Ok(tok.clone()),
     }
 }
 
