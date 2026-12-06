@@ -20,8 +20,9 @@ use tdl_storage::StorageHandle;
 use crate::CancelToken;
 use crate::config::EngineConfig;
 use crate::disk::StagingPaths;
+use crate::engine::EngineHandle;
 use crate::error::EngineError;
-use crate::events::EngineEvent;
+use crate::events::{EngineEvent, TaskProgressSnapshot};
 use crate::pool::{DcPoolCoordinator, TaskSlotPermit};
 use crate::takeout::TakeoutLease;
 use crate::transfer_lock::{acquire_shared_transfer_lock, transfer_lock_path};
@@ -75,6 +76,11 @@ pub struct UploadedFileHandle {
     pub total_bytes: u64,
 }
 
+pub(super) struct FinalizedDownload {
+    pub(super) result: KernelDownloadResult,
+    pub(super) final_progress: TaskProgressSnapshot,
+}
+
 pub(super) struct ActiveWorkerGuard<'a>(pub(super) &'a AtomicU64);
 
 impl Drop for ActiveWorkerGuard<'_> {
@@ -117,12 +123,14 @@ impl TransferKernel {
     }
 
     /// Executes a chunked download (known-size parallel or unknown-size streaming) with
-    /// crash-consistent `.part` staging, `ChunkBitmap` persistence, and atomic rename.
-    pub async fn execute_download(
+    /// crash-consistent `.part` staging, `ChunkBitmap` persistence, atomic rename, and
+    /// optional `--rewrite-ext` before persisting `Completed` and `transfer_history`.
+    pub(crate) async fn execute_download(
         &self,
         req: KernelDownloadRequest,
         task_id: TransferId,
         paths: StagingPaths,
+        rewrite_engine: Option<&EngineHandle>,
         cancel: CancelToken,
     ) -> Result<KernelDownloadResult, EngineError> {
         let _transfer_lock =
@@ -184,8 +192,66 @@ impl TransferKernel {
             }
         };
 
+        let outcome = match (outcome, rewrite_engine) {
+            (Ok(mut finalized), Some(engine)) => {
+                let engine_clone = engine.clone();
+                let final_safe = paths.final_path.clone();
+                let dl_dest = finalized.result.destination.clone();
+                let overwrite = req.overwrite;
+                let rewrite_res = tokio::task::spawn_blocking(move || {
+                    let _guard = engine_clone
+                        .rewrite_lock()
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner());
+                    match crate::services::dl::rewrite::maybe_rewrite_ext(
+                        &engine_clone,
+                        &final_safe,
+                        &dl_dest,
+                        overwrite,
+                    ) {
+                        Ok(new_dest) => Ok(new_dest),
+                        Err(err) => {
+                            if let Ok(meta) = std::fs::symlink_metadata(&dl_dest)
+                                && !meta.file_type().is_symlink()
+                                && meta.is_file()
+                            {
+                                let _ = std::fs::remove_file(&dl_dest);
+                            }
+                            Err(err)
+                        }
+                    }
+                })
+                .await
+                .map_err(|e| EngineError::Io(format!("rewrite-ext task panicked: {e}")))
+                .and_then(|res| res);
+
+                match rewrite_res {
+                    Ok(new_dest) => {
+                        if new_dest != finalized.result.destination {
+                            task.destination = Some(new_dest.clone());
+                            task.updated_at_ms = now_unix_ms();
+                            self.storage.upsert_task(&task).await?;
+                            finalized.result.destination = new_dest;
+                        }
+                        Ok(finalized)
+                    }
+                    Err(err) => {
+                        task.destination = None;
+                        task.bitmap = ChunkBitmap::new(task.bitmap.total_size());
+                        task.updated_at_ms = now_unix_ms();
+                        let _ = self.storage.upsert_task(&task).await;
+                        Err(err)
+                    }
+                }
+            }
+            (outcome, _) => outcome,
+        };
+
         match outcome {
-            Ok(res) => {
+            Ok(finalized) => {
+                self.pool
+                    .bus()
+                    .emit_progress(finalized.final_progress, true);
                 if task.state != TransferState::Completed {
                     self.persist_transition(
                         task_id,
@@ -197,7 +263,7 @@ impl TransferKernel {
                     )
                     .await?;
                 }
-                Ok(res)
+                Ok(finalized.result)
             }
             Err(EngineError::Canceled) => {
                 self.handle_transfer_cancel(&mut task, req.pause_on_cancel)

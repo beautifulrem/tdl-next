@@ -109,6 +109,17 @@ async fn r2_regression_dl_rewrite_ext_orphan_cleanup_and_20_item_group_from_anch
         "orphaned pre-rewrite .bin must be cleaned up on maybe_rewrite_ext failure"
     );
     assert_eq!(std::fs::read(&target_png).expect("read"), b"corrupt");
+    let failed_history = engine
+        .storage()
+        .query_history(&tdl_core::Namespace::default(), 10)
+        .await
+        .expect("query history");
+    assert!(
+        failed_history
+            .iter()
+            .all(|h| h.final_state != TransferState::Completed),
+        "failed --rewrite-ext must not record a Completed history entry: {failed_history:?}"
+    );
 
     // Subsequent run with overwrite=true must re-download and replace stale .png!
     let ok = engine
@@ -131,6 +142,23 @@ async fn r2_regression_dl_rewrite_ext_orphan_cleanup_and_20_item_group_from_anch
     assert_eq!(
         Sha256::digest(std::fs::read(&target_png).expect("read")).to_vec(),
         png_hash
+    );
+    let ok_history = engine
+        .storage()
+        .query_history(&tdl_core::Namespace::default(), 10)
+        .await
+        .expect("query history");
+    let completed_entry = ok_history
+        .iter()
+        .find(|h| h.final_state == TransferState::Completed)
+        .expect("completed history entry after --rewrite-ext");
+    assert_eq!(
+        completed_entry
+            .destination
+            .as_deref()
+            .and_then(|p| p.file_name()),
+        Some(std::ffi::OsStr::new("7201_50_media.png")),
+        "transfer_history must record the rewritten .png destination"
     );
 
     // 2. 20-item --group from anchor #1 discovers all 20 items and passes takeout_id on get_history

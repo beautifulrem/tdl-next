@@ -520,6 +520,33 @@ pub(crate) async fn fetch_chunk_resilient(
     }
 }
 
+/// Builds a [`TaskProgressSnapshot`] with consistent rate and ETA calculations.
+pub(super) fn build_progress_snapshot(params: ProgressParams<'_>) -> TaskProgressSnapshot {
+    let elapsed_secs = params.started_at.elapsed().as_secs_f64();
+    let (bps, eta) = rate_and_eta(
+        params.bytes_done,
+        params.resumed_bytes,
+        params.total_bytes,
+        elapsed_secs,
+    );
+    let eta_seconds = params.eta_override.or(eta);
+    TaskProgressSnapshot {
+        task_id: params.task_id,
+        namespace: params.namespace.clone(),
+        kind: params.kind,
+        state: params.state,
+        bytes_done: params.bytes_done,
+        total_bytes: params.total_bytes,
+        chunks_done: params.chunks_done,
+        total_chunks: params.total_chunks,
+        bytes_per_sec: bps,
+        eta_seconds,
+        active_workers: params.active_workers,
+        target_workers: params.target_workers,
+        updated_at_ms: now_unix_ms(),
+    }
+}
+
 impl TransferKernel {
     /// Charges a `FLOOD_WAIT` against the retry budget, reports adaptive rate-limit feedback, and
     /// fails with [`EngineError::RateLimited`] once `max_flood_retries` is exceeded.
@@ -691,32 +718,10 @@ impl TransferKernel {
 
     /// Emits a download [`TaskProgressSnapshot`] with consistent rate and ETA calculations.
     pub(super) fn emit_progress(&self, params: ProgressParams<'_>) {
-        let elapsed_secs = params.started_at.elapsed().as_secs_f64();
-        let (bps, eta) = rate_and_eta(
-            params.bytes_done,
-            params.resumed_bytes,
-            params.total_bytes,
-            elapsed_secs,
-        );
-        let eta_seconds = params.eta_override.or(eta);
-        self.pool.bus().emit_progress(
-            TaskProgressSnapshot {
-                task_id: params.task_id,
-                namespace: params.namespace.clone(),
-                kind: params.kind,
-                state: params.state,
-                bytes_done: params.bytes_done,
-                total_bytes: params.total_bytes,
-                chunks_done: params.chunks_done,
-                total_chunks: params.total_chunks,
-                bytes_per_sec: bps,
-                eta_seconds,
-                active_workers: params.active_workers,
-                target_workers: params.target_workers,
-                updated_at_ms: now_unix_ms(),
-            },
-            params.force,
-        );
+        let force = params.force;
+        self.pool
+            .bus()
+            .emit_progress(build_progress_snapshot(params), force);
     }
 }
 

@@ -6,12 +6,12 @@ use tdl_core::{ChunkBitmap, TransferKind, TransferState, TransferTask};
 
 use super::download_common::{
     ChunkEndpointState, ChunkRequest, ChunkRetryCounters, ChunkRetryPolicy, FetchAttempt,
-    FloodHandler, FloodStateTarget, ProgressParams, fetch_chunk_resilient,
+    FloodHandler, FloodStateTarget, ProgressParams, build_progress_snapshot, fetch_chunk_resilient,
 };
 use super::resume::{
     clamp_unknown_size_limit, now_unix_ms, same_download_payload, select_matching_media,
 };
-use super::{KernelDownloadRequest, KernelDownloadResult, TransferKernel};
+use super::{FinalizedDownload, KernelDownloadRequest, KernelDownloadResult, TransferKernel};
 use crate::CancelToken;
 use crate::disk::{BoundedDiskWriter, StagingPaths};
 use crate::error::EngineError;
@@ -55,7 +55,7 @@ impl TransferKernel {
         task: &mut TransferTask,
         paths: &StagingPaths,
         cancel: &CancelToken,
-    ) -> Result<KernelDownloadResult, EngineError> {
+    ) -> Result<FinalizedDownload, EngineError> {
         let mut writer_opt =
             Some(BoundedDiskWriter::open(paths.clone(), 0, false, &self.config.disk).await?);
         let res = self
@@ -73,7 +73,7 @@ impl TransferKernel {
         task: &mut TransferTask,
         writer_opt: &mut Option<BoundedDiskWriter>,
         cancel: &CancelToken,
-    ) -> Result<KernelDownloadResult, EngineError> {
+    ) -> Result<FinalizedDownload, EngineError> {
         let endpoint = ChunkEndpointState::new(req.media.location.clone());
         let policy = ChunkRetryPolicy {
             task_id: Some(task.id),
@@ -240,7 +240,7 @@ impl TransferKernel {
         task: &mut TransferTask,
         writer_opt: &mut Option<BoundedDiskWriter>,
         state: &StreamState,
-    ) -> Result<KernelDownloadResult, EngineError> {
+    ) -> Result<FinalizedDownload, EngineError> {
         let offset = state.offset;
         self.clear_rate_limit_and_flush(task).await?;
         let header_crc = writer_opt
@@ -269,7 +269,7 @@ impl TransferKernel {
                 self.config.disk.fsync_on_finalize,
             )
             .await?;
-        self.emit_progress(ProgressParams {
+        let final_progress = build_progress_snapshot(ProgressParams {
             task_id: task.id,
             namespace: &req.namespace,
             kind: TransferKind::Download,
@@ -285,12 +285,15 @@ impl TransferKernel {
             target_workers: 1,
             force: true,
         });
-        Ok(KernelDownloadResult {
-            task_id: task.id,
-            destination: dest,
-            total_bytes: offset,
-            resumed_bytes: 0,
-            mtime: state.mtime,
+        Ok(FinalizedDownload {
+            result: KernelDownloadResult {
+                task_id: task.id,
+                destination: dest,
+                total_bytes: offset,
+                resumed_bytes: 0,
+                mtime: state.mtime,
+            },
+            final_progress,
         })
     }
 }

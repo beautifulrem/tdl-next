@@ -213,9 +213,19 @@ impl EngineHandle {
         })
     }
 
+    /// Executes a kernel download with cooperative cancellation and persistent `.part` / bitmap tracking.
     pub async fn run_download(
         &self,
         req: KernelDownloadRequest,
+        cancel: CancelToken,
+    ) -> Result<KernelDownloadResult, EngineError> {
+        self.run_download_with_rewrite(req, false, cancel).await
+    }
+
+    pub(crate) async fn run_download_with_rewrite(
+        &self,
+        req: KernelDownloadRequest,
+        rewrite_ext: bool,
         cancel: CancelToken,
     ) -> Result<KernelDownloadResult, EngineError> {
         if cancel.is_cancelled() || self.inner.root_cancel.is_cancelled() {
@@ -233,15 +243,20 @@ impl EngineHandle {
         .map_err(|e| EngineError::Io(format!("resolve download paths task panicked: {e}")))??;
         let paths_for_reg = resolved_paths.clone();
         let pause_on_cancel = req.pause_on_cancel;
+        let rewrite_engine = rewrite_ext.then_some(self);
         self.run_tracked_task(
             task_id,
             cancel,
             Some(&paths_for_reg),
             pause_on_cancel,
             |task_cancel| {
-                self.inner
-                    .kernel
-                    .execute_download(req, task_id, resolved_paths, task_cancel)
+                self.inner.kernel.execute_download(
+                    req,
+                    task_id,
+                    resolved_paths,
+                    rewrite_engine,
+                    task_cancel,
+                )
             },
         )
         .await

@@ -16,10 +16,13 @@ use tokio::task::JoinSet;
 
 use super::download_common::{
     ChunkEndpointState, ChunkRequest, ChunkRetryCounters, ChunkRetryPolicy, FetchAttempt,
-    FloodHandler, FloodStateTarget, fetch_chunk_resilient,
+    FloodHandler, FloodStateTarget, ProgressParams, build_progress_snapshot, fetch_chunk_resilient,
 };
 use super::resume::{now_unix_ms, plan_gap_chunks};
-use super::{ActiveWorkerGuard, KernelDownloadRequest, KernelDownloadResult, TransferKernel};
+use super::{
+    ActiveWorkerGuard, FinalizedDownload, KernelDownloadRequest, KernelDownloadResult,
+    TransferKernel,
+};
 use crate::CancelToken;
 use crate::disk::{BoundedDiskWriter, StagingPaths};
 use crate::error::EngineError;
@@ -121,7 +124,7 @@ impl TransferKernel {
         paths: &StagingPaths,
         total_size: u64,
         cancel: &CancelToken,
-    ) -> Result<KernelDownloadResult, EngineError> {
+    ) -> Result<FinalizedDownload, EngineError> {
         let resumed_bytes = task.bitmap.completed_bytes();
         let has_resume = resumed_bytes > 0 && !req.restart;
         let header_seeded =
@@ -151,14 +154,27 @@ impl TransferKernel {
                 if total_size == 0 {
                     self.storage.flush().await?;
                 }
-                if let Some(shared) = shared {
-                    self.emit_progress_snapshot(
-                        &shared,
-                        final_total,
-                        TransferState::Completed,
-                        true,
-                    )
-                    .await;
+                let final_progress = if let Some(shared) = shared {
+                    let dc_id = shared.endpoint.effective_dc().await;
+                    build_progress_snapshot(ProgressParams {
+                        task_id: shared.task_id,
+                        namespace: &shared.namespace,
+                        kind: tdl_core::TransferKind::Download,
+                        state: TransferState::Completed,
+                        bytes_done: final_total,
+                        resumed_bytes: shared.resumed_bytes.load(Ordering::Acquire),
+                        total_bytes: shared.total_size.load(Ordering::Acquire),
+                        chunks_done: shared.chunks_done.load(Ordering::Acquire),
+                        total_chunks: shared.total_chunks.load(Ordering::Acquire),
+                        started_at: shared.started_at,
+                        eta_override: None,
+                        active_workers: shared.active_workers.load(Ordering::Acquire) as usize,
+                        target_workers: self
+                            .pool
+                            .adaptive()
+                            .target_workers(dc_id, self.config.app.threads),
+                        force: true,
+                    })
                 } else {
                     let mut snap = crate::events::TaskProgressSnapshot::queued(
                         task.id,
@@ -168,14 +184,17 @@ impl TransferKernel {
                         now_unix_ms(),
                     );
                     snap.state = TransferState::Completed;
-                    self.pool.bus().emit_progress(snap, true);
-                }
-                Ok(KernelDownloadResult {
-                    task_id: task.id,
-                    destination: dest,
-                    total_bytes: final_total,
-                    resumed_bytes: final_resumed,
-                    mtime,
+                    snap
+                };
+                Ok(FinalizedDownload {
+                    result: KernelDownloadResult {
+                        task_id: task.id,
+                        destination: dest,
+                        total_bytes: final_total,
+                        resumed_bytes: final_resumed,
+                        mtime,
+                    },
+                    final_progress,
                 })
             }
             Err(err) => {

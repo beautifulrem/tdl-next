@@ -1,14 +1,14 @@
-mod rewrite;
+pub(crate) mod rewrite;
 mod serve;
 pub(super) mod sources;
 
 use std::collections::HashSet;
 use std::path::PathBuf;
-use std::sync::{Arc, Mutex as StdMutex};
+use std::sync::Arc;
 
 use tdl_core::{
-    ChunkBitmap, CompiledTemplate, FileTemplateContext, MediaDescriptor, Namespace, SafePath,
-    TemplateRenderer, TransferId, TransferState,
+    CompiledTemplate, FileTemplateContext, MediaDescriptor, Namespace, SafePath, TemplateRenderer,
+    TransferId,
 };
 use tdl_protocol::PeerIdKind;
 use tokio::task::JoinSet;
@@ -16,11 +16,10 @@ use tokio::task::JoinSet;
 use crate::CancelToken;
 use crate::engine::{DestCollisionKey, EngineHandle, dest_collision_key};
 use crate::error::EngineError;
-use crate::events::EngineEvent;
 use crate::scheduler::{KernelDownloadRequest, KernelDownloadResult, now_unix_ms};
 use crate::services::{ext_filters, matches_ext_filters, media_display_name};
 use crate::takeout::TakeoutLease;
-use rewrite::{DirStemIndex, compute_dl_task_id, matches_existing_post_rewrite, maybe_rewrite_ext};
+use rewrite::{DirStemIndex, compute_dl_task_id, matches_existing_post_rewrite};
 pub use serve::ServeSession;
 pub(crate) use serve::prepare_serve_session;
 use sources::{DialogSourceSpec, collect_message_sources, fetch_dialog_message_groups};
@@ -99,7 +98,6 @@ struct PlannedItem {
     msg_id: i32,
     media: MediaDescriptor,
     rel_path: PathBuf,
-    final_safe: SafePath,
     task_id: TransferId,
     restart: bool,
 }
@@ -453,7 +451,6 @@ async fn plan_download_items(
             msg_id: cand.msg_id,
             media: cand.media,
             rel_path: cand.rel_path,
-            final_safe: cand.final_safe,
             task_id,
             restart,
         });
@@ -468,7 +465,6 @@ struct DownloadBatchShared {
     base_dir: PathBuf,
     overwrite: bool,
     rewrite_ext: bool,
-    rewrite_lock: StdMutex<()>,
     takeout: Option<Arc<TakeoutLease>>,
 }
 
@@ -489,7 +485,6 @@ async fn run_download_batch(
         base_dir: opts.dir.clone(),
         overwrite: opts.overwrite,
         rewrite_ext: opts.rewrite_ext,
-        rewrite_lock: StdMutex::new(()),
         takeout: takeout_lease,
     });
     let mut join_set: JoinSet<(String, Result<KernelDownloadResult, EngineError>)> = JoinSet::new();
@@ -561,79 +556,10 @@ async fn run_download_item(
         pause_on_cancel: true,
         takeout: shared.takeout.clone(),
     };
-    let mut dl_res = shared.engine.run_download(req, item_cancel).await?;
-    if !shared.rewrite_ext {
-        return Ok(dl_res);
-    }
-
-    let final_safe = item.final_safe;
-    let dl_dest = dl_res.destination.clone();
-    let rewrite_shared = Arc::clone(&shared);
-    let rewrite_res = tokio::task::spawn_blocking(move || {
-        let _guard = rewrite_shared
-            .rewrite_lock
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        match maybe_rewrite_ext(
-            &rewrite_shared.engine,
-            &rewrite_shared.base_dir,
-            &final_safe,
-            &dl_dest,
-            rewrite_shared.overwrite,
-        ) {
-            Ok(new_dest) => Ok(new_dest),
-            Err(err) => {
-                if let Ok(meta) = std::fs::symlink_metadata(&dl_dest)
-                    && !meta.file_type().is_symlink()
-                    && meta.is_file()
-                {
-                    let _ = std::fs::remove_file(&dl_dest);
-                }
-                Err(err)
-            }
-        }
-    })
-    .await
-    .map_err(|e| EngineError::Io(format!("rewrite-ext task panicked: {e}")))
-    .and_then(|res| res);
-
-    match rewrite_res {
-        Ok(new_dest) => {
-            if new_dest != dl_res.destination {
-                if let Ok(Some(mut task)) = shared.engine.storage().get_task(dl_res.task_id).await {
-                    task.destination = Some(new_dest.clone());
-                    let _ = shared.engine.storage().upsert_task(&task).await;
-                }
-                dl_res.destination = new_dest;
-            }
-            Ok(dl_res)
-        }
-        Err(err) => {
-            if let Ok(Some(mut task)) = shared.engine.storage().get_task(dl_res.task_id).await {
-                let prev = task.state;
-                task.state = TransferState::Failed;
-                task.destination = None;
-                task.last_error = Some(err.to_string());
-                task.bitmap = ChunkBitmap::new(task.bitmap.total_size());
-                let _ = shared.engine.storage().upsert_task(&task).await;
-                if prev != TransferState::Failed {
-                    shared.engine.bus().emit(EngineEvent::TaskStateChanged {
-                        task_id: dl_res.task_id,
-                        from: Some(prev),
-                        to: TransferState::Failed,
-                        reason: Some(err.to_string()),
-                        at_ms: now_unix_ms(),
-                    });
-                }
-            }
-            shared.engine.bus().emit(EngineEvent::Error {
-                task_id: Some(dl_res.task_id),
-                message: err.to_string(),
-                retryable: err.is_retryable(),
-            });
-            Err(err)
-        }
-    }
+    shared
+        .engine
+        .run_download_with_rewrite(req, shared.rewrite_ext, item_cancel)
+        .await
 }
 
 /// Cancels the items still running and waits for each to persist its paused state, instead of

@@ -147,9 +147,8 @@ fn metadata_matches_size(meta: &std::fs::Metadata, expected_size: Option<u64>) -
     meta.is_file() && expected_size.is_none_or(|expected| meta.len() == expected)
 }
 
-pub(super) fn maybe_rewrite_ext(
+pub(crate) fn maybe_rewrite_ext(
     engine: &EngineHandle,
-    base_dir: &Path,
     final_safe: &SafePath,
     downloaded_path: &Path,
     overwrite: bool,
@@ -187,7 +186,7 @@ pub(super) fn maybe_rewrite_ext(
         _ => PathBuf::from(&new_name),
     };
 
-    let target_safe = SafePath::resolve_contained(base_dir, &new_rel)?;
+    let target_safe = SafePath::resolve_contained(final_safe.base_dir(), &new_rel)?;
     target_safe.reverify()?;
     final_safe.reverify()?;
 

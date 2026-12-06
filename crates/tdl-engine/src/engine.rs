@@ -69,6 +69,7 @@ pub(crate) struct EngineInner {
     pub(crate) root_cancel: CancelToken,
     active_tasks: StdMutex<HashMap<TransferId, ActiveTaskEntry>>,
     active_download_paths: StdMutex<HashSet<DestCollisionKey>>,
+    rewrite_lock: StdMutex<()>,
     takeout_managers: Mutex<Vec<(TakeoutConfig, Arc<TakeoutManager>)>>,
     ntp_offset_ms: Option<i64>,
 }
@@ -141,6 +142,7 @@ impl EngineHandle {
                 root_cancel: CancelToken::new(),
                 active_tasks: StdMutex::new(HashMap::new()),
                 active_download_paths: StdMutex::new(HashSet::new()),
+                rewrite_lock: StdMutex::new(()),
                 takeout_managers: Mutex::new(Vec::new()),
                 ntp_offset_ms,
             }),
@@ -266,6 +268,10 @@ impl EngineHandle {
 
     pub(crate) fn bus(&self) -> &EngineEventBus {
         &self.inner.bus
+    }
+
+    pub(crate) fn rewrite_lock(&self) -> &StdMutex<()> {
+        &self.inner.rewrite_lock
     }
 
     /// Returns a child [`CancelToken`] linked to the engine's root shutdown token.
