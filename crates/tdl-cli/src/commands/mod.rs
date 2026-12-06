@@ -148,6 +148,30 @@ pub async fn shutdown_after_run<T>(
 }
 
 /// Bootstraps an engine with signal cancellation, runs `op`, and shuts down cleanly.
+pub(crate) async fn run_session<F, Fut, T>(
+    app: AppConfig,
+    preset: BootstrapPreset,
+    sig_num: Arc<AtomicI32>,
+    op: F,
+) -> Result<T, CliError>
+where
+    F: FnOnce(EngineHandle, AppConfig, CancelToken, Arc<AtomicI32>) -> Fut,
+    Fut: Future<Output = Result<T, CliError>>,
+{
+    let cancel = CancelToken::new();
+    let (local_sig, _guard) = spawn_cancel_watcher(cancel.clone(), sig_num);
+    let boot = bootstrap(app, preset, &cancel, &local_sig).await?;
+    let res = op(
+        boot.engine.clone(),
+        boot.app.clone(),
+        cancel,
+        Arc::clone(&local_sig),
+    )
+    .await;
+    shutdown_after_run(boot, &local_sig, res).await
+}
+
+/// Bootstraps an engine with signal cancellation, runs a cancellable engine op, and shuts down cleanly.
 pub(crate) async fn run_bootstrapped<F, Fut, T>(
     app: AppConfig,
     preset: BootstrapPreset,
@@ -158,16 +182,15 @@ where
     F: FnOnce(EngineHandle, AppConfig, CancelToken) -> Fut,
     Fut: Future<Output = Result<T, EngineError>>,
 {
-    let cancel = CancelToken::new();
-    let (local_sig, _guard) = spawn_cancel_watcher(cancel.clone(), sig_num);
-    let boot = bootstrap(app, preset, &cancel, &local_sig).await?;
-    let res = run_cancellable(
-        &cancel,
-        &local_sig,
-        op(boot.engine.clone(), boot.app.clone(), cancel.clone()),
+    run_session(
+        app,
+        preset,
+        sig_num,
+        |engine, boot_app, cancel, sig| async move {
+            run_cancellable(&cancel, &sig, op(engine, boot_app, cancel.clone())).await
+        },
     )
-    .await;
-    shutdown_after_run(boot, &local_sig, res).await
+    .await
 }
 
 /// Emits pre-formatted table/JSON/JSONL output to stdout, adding a trailing newline if absent.
@@ -194,28 +217,26 @@ where
     F: FnOnce(EngineHandle, AppConfig, CancelToken) -> Fut,
     Fut: Future<Output = Result<T, EngineError>>,
 {
-    let cancel = CancelToken::new();
-    let (local_sig, _guard) = spawn_cancel_watcher(cancel.clone(), sig_num);
-    let boot = bootstrap(app, BootstrapPreset::Transfer, &cancel, &local_sig).await?;
-
-    let progress = InlineProgressTask::spawn(
-        boot.engine.clone(),
-        output,
-        InlineRenderOptions {
-            color: output.color_stderr(),
-            debug: boot.app.debug,
-            disable_progress_ps: boot.app.disable_progress_ps,
+    run_session(
+        app,
+        BootstrapPreset::Transfer,
+        sig_num,
+        |engine, boot_app, cancel, sig| async move {
+            let progress = InlineProgressTask::spawn(
+                engine.clone(),
+                output,
+                InlineRenderOptions {
+                    color: output.color_stderr(),
+                    debug: boot_app.debug,
+                    disable_progress_ps: boot_app.disable_progress_ps,
+                },
+            );
+            let res = run_cancellable(&cancel, &sig, op(engine, boot_app, cancel.clone())).await;
+            progress.finish().await;
+            res
         },
-    );
-
-    let res = run_cancellable(
-        &cancel,
-        &local_sig,
-        op(boot.engine.clone(), boot.app.clone(), cancel.clone()),
     )
-    .await;
-    progress.finish().await;
-    shutdown_after_run(boot, &local_sig, res).await
+    .await
 }
 
 /// Top-level async dispatcher for parsed `Cli` commands. A command that may end with an

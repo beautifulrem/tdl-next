@@ -7,7 +7,7 @@ use std::sync::atomic::AtomicI32;
 use serde::Serialize;
 use tdl_core::{AppConfig, format_binary_bytes};
 #[cfg(feature = "serve")]
-use tdl_engine::CancelToken;
+use tdl_engine::{CancelToken, EngineHandle};
 use tdl_engine::{DownloadOptions, DownloadSummary};
 #[cfg(feature = "serve")]
 use tdl_serve::{ServeConfig, start_serve_session};
@@ -15,11 +15,9 @@ use tdl_serve::{ServeConfig, start_serve_session};
 use crate::cli::DownloadArgs;
 use crate::commands::run_with_inline_progress;
 #[cfg(feature = "serve")]
-use crate::commands::{
-    cancel_error, interrupted_signal, run_cancellable, shutdown_after_run, spawn_cancel_watcher,
-};
+use crate::commands::{cancel_error, interrupted_signal, run_cancellable, run_session};
 #[cfg(feature = "serve")]
-use crate::config::{BootstrapPreset, BootstrappedEngine, SIGNAL_SHUTDOWN_TIMEOUT, bootstrap};
+use crate::config::{BootstrapPreset, SIGNAL_SHUTDOWN_TIMEOUT};
 use crate::exit_code::{CliError, CliExit};
 #[cfg(feature = "serve")]
 use crate::output::write_stdout_line;
@@ -210,11 +208,18 @@ async fn run_serve(
     output: OutputConfig,
     sig_num: Arc<AtomicI32>,
 ) -> Result<CliExit, CliError> {
-    let cancel = CancelToken::new();
-    let (local_sig, _guard) = spawn_cancel_watcher(cancel.clone(), sig_num);
-    let boot = bootstrap(app, BootstrapPreset::Transfer, &cancel, &local_sig).await?;
-    let res = serve_until_cancelled(&boot, &args, &sources, output, &cancel, &local_sig).await;
-    shutdown_after_run(boot, &local_sig, res).await
+    run_session(
+        app,
+        BootstrapPreset::Transfer,
+        sig_num,
+        |engine, boot_app, cancel, local_sig| async move {
+            serve_until_cancelled(
+                &engine, &boot_app, &args, &sources, output, &cancel, &local_sig,
+            )
+            .await
+        },
+    )
+    .await
 }
 
 /// Starts the server for `sources`, prints where it listens, and serves until `cancel`
@@ -222,7 +227,8 @@ async fn run_serve(
 /// after a signal), so an active takeout session is always finished.
 #[cfg(feature = "serve")]
 async fn serve_until_cancelled(
-    boot: &BootstrappedEngine,
+    engine: &EngineHandle,
+    app: &AppConfig,
     args: &DownloadArgs,
     sources: &[String],
     output: OutputConfig,
@@ -232,17 +238,16 @@ async fn serve_until_cancelled(
     let session = run_cancellable(
         cancel,
         local_sig,
-        boot.engine
-            .prepare_serve_session(sources, args.takeout, cancel),
+        engine.prepare_serve_session(sources, args.takeout, cancel),
     )
     .await?;
     let serve_cfg = ServeConfig {
         bind_addr: SocketAddr::from(([127, 0, 0, 1], args.port)),
         allow_non_loopback: false,
-        namespace: boot.app.namespace.clone(),
+        namespace: app.namespace.clone(),
         ..ServeConfig::default()
     };
-    let handle = start_serve_session(boot.engine.clone(), session, serve_cfg).await?;
+    let handle = start_serve_session(engine.clone(), session, serve_cfg).await?;
 
     let res = async {
         if cancel.is_cancelled() {

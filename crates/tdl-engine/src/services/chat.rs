@@ -87,9 +87,10 @@ impl Default for ChatExportOptions {
 }
 
 /// Summary returned by `EngineHandle::export_chat`.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct ChatExportSummary {
     pub chat_id: i64,
+    #[serde(serialize_with = "crate::services::serialize_path_display")]
     pub output_path: PathBuf,
     pub exported_count: usize,
 }

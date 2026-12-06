@@ -1,6 +1,7 @@
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 
+use serde::Serialize;
 use tdl_core::{MediaDescriptor, Namespace, TransferId, sanitize_filename_component};
 use tdl_protocol::{
     ForwardRequest, MessageEntityData, MessageSummary, PeerIdKind, PeerRefData, ProtocolError,
@@ -20,11 +21,22 @@ use crate::services::{
 const MAX_GROUP_SIZE: usize = 10;
 
 /// Forwarding strategy (`direct` vs `clone`).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize)]
+#[serde(rename_all = "lowercase")]
 pub enum ForwardMode {
     #[default]
     Direct,
     Clone,
+}
+
+impl ForwardMode {
+    /// Lowercase wire/display name (`"direct"` or `"clone"`).
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Direct => "direct",
+            Self::Clone => "clone",
+        }
+    }
 }
 
 /// Headless options for `EngineHandle::submit_forward`.
@@ -45,19 +57,20 @@ pub struct ForwardOptions {
 }
 
 /// Planned dry-run forward/clone unit recorded when `ForwardOptions::dry_run` is enabled.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct ForwardDryRunItem {
     pub from_peer_id: i64,
     pub message_ids: Vec<i32>,
     pub to_peer_id: i64,
     pub to_peer_label: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub topic_id: Option<i32>,
     pub mode: ForwardMode,
     pub silent: bool,
 }
 
 /// Summary returned by `EngineHandle::submit_forward`.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
 pub struct ForwardSummary {
     pub forwarded_count: usize,
     pub cloned_count: usize,
@@ -65,6 +78,7 @@ pub struct ForwardSummary {
     pub skipped_deleted: usize,
     pub deleted_ids: Vec<String>,
     pub sent_message_ids: Vec<i32>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
     pub dry_run_items: Vec<ForwardDryRunItem>,
 }
 

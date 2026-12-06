@@ -20,9 +20,10 @@ pub struct ChatUsersOptions {
 }
 
 /// Summary returned by `EngineHandle::export_users`.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
 pub struct ChatUsersSummary {
     pub chat_id: i64,
+    #[serde(serialize_with = "crate::services::serialize_path_display")]
     pub output_path: PathBuf,
     pub users_count: usize,
     pub admins_count: usize,

@@ -1,7 +1,6 @@
 use std::sync::Arc;
 use std::sync::atomic::AtomicI32;
 
-use serde::Serialize;
 use tdl_core::AppConfig;
 use tdl_engine::{
     ChatExportOptions, ChatExportType, ChatUsersOptions, format_chats_json, format_chats_jsonl,
@@ -17,25 +16,6 @@ use crate::config::BootstrapPreset;
 use crate::exit_code::{CliError, CliExit};
 use crate::output::{OutputConfig, write_json, write_stdout_line};
 use crate::style::{Ink, Outcome, Paint, count};
-
-#[derive(Debug, Serialize)]
-struct ChatExportJsonSummary {
-    chat_id: i64,
-    output_path: String,
-    exported_count: usize,
-}
-
-#[derive(Debug, Serialize)]
-struct ChatUsersJsonSummary {
-    chat_id: i64,
-    output_path: String,
-    users_count: usize,
-    admins_count: usize,
-    kicked_count: usize,
-    banned_count: usize,
-    bots_count: usize,
-    skipped_buckets: Vec<String>,
-}
 
 pub async fn run(
     args: ChatArgs,
@@ -109,12 +89,7 @@ async fn run_export(
     .await?;
 
     if output.json || output.jsonl {
-        let export_summary = ChatExportJsonSummary {
-            chat_id: summary.chat_id,
-            output_path: summary.output_path.display().to_string(),
-            exported_count: summary.exported_count,
-        };
-        write_json(&output, &export_summary)?;
+        write_json(&output, &summary)?;
     } else {
         write_stdout_line(&Paint::stdout(&output).receipt(
             Outcome::Ok,
@@ -157,17 +132,7 @@ async fn run_users(
     .await?;
 
     if output.json || output.jsonl {
-        let users_summary = ChatUsersJsonSummary {
-            chat_id: summary.chat_id,
-            output_path: summary.output_path.display().to_string(),
-            users_count: summary.users_count,
-            admins_count: summary.admins_count,
-            kicked_count: summary.kicked_count,
-            banned_count: summary.banned_count,
-            bots_count: summary.bots_count,
-            skipped_buckets: summary.skipped_buckets,
-        };
-        write_json(&output, &users_summary)?;
+        write_json(&output, &summary)?;
     } else {
         let mut line = format!(
             "Exported users for chat {} to '{}' (users={}, admins={}, bots={})",

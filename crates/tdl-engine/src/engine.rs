@@ -2,8 +2,10 @@ use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
 
-use tdl_core::{Namespace, TransferId, TransferState, TransferTask};
-use tdl_protocol::{MediaPool, MtprotoBackend, TakeoutConfig, TakeoutSessionId};
+use tdl_core::{AppProfile, Namespace, TransferId, TransferState, TransferTask};
+use tdl_protocol::{
+    GrammersBackend, MediaPool, MtprotoBackend, TakeoutConfig, TakeoutSessionId, TdlSession,
+};
 use tdl_storage::{
     CachedPeerRecord, ReconcileReport, SecretStore, StorageHandle, TransferHistoryEntry,
 };
@@ -50,6 +52,15 @@ impl std::fmt::Debug for EngineInner {
             .field("namespace", &self.config.app.namespace)
             .finish()
     }
+}
+
+/// Options for [`EngineHandle::open_for_namespace`].
+#[derive(Debug, Clone, Copy, Default)]
+pub struct OpenNamespaceOptions {
+    /// Return [`EngineError::AuthError`] when the namespace has no persisted session.
+    pub require_auth: bool,
+    /// Retry opening without NTP sync if opening fails while `ntp_server` is set.
+    pub fallback_without_ntp: bool,
 }
 
 /// Headless transfer engine handle (`Clone`, zero UI or HTTP-server dependencies).
@@ -107,6 +118,98 @@ impl EngineHandle {
                 ntp_offset_ms,
             }),
         })
+    }
+
+    /// Loads any persisted session for `config.app.namespace`, promotes a built-in app profile
+    /// from stored credentials, connects a [`GrammersBackend`], and opens an [`EngineHandle`].
+    ///
+    /// Shuts down the connected backend if opening fails or `cancel` fires.
+    pub async fn open_for_namespace(
+        mut config: EngineConfig,
+        storage: StorageHandle,
+        secrets: SecretStore,
+        opts: OpenNamespaceOptions,
+        cancel: &CancelToken,
+    ) -> Result<(Self, Arc<GrammersBackend>), EngineError> {
+        let loaded = tokio::select! {
+            biased;
+            () = cancel.cancelled() => return Err(EngineError::Canceled),
+            res = storage.load_session_rehydrated(&secrets, &config.app.namespace) => res?,
+        };
+        let session = match loaded {
+            Some((snapshot, creds)) => {
+                if matches!(config.app.app_profile, AppProfile::Builtin { .. })
+                    && let Some(profile) =
+                        AppProfile::from_stored_credentials(creds.app_id, creds.app_hash.as_str())
+                {
+                    config.app.app_profile = profile;
+                }
+                Arc::new(TdlSession::from_snapshot(snapshot))
+            }
+            None => {
+                if opts.require_auth {
+                    return Err(EngineError::AuthError(format!(
+                        "not logged in for namespace '{}'; run `tdln login` first",
+                        config.app.namespace
+                    )));
+                }
+                if let Some(addr) = config.app.mtproto_endpoint {
+                    let s = TdlSession::new(1);
+                    s.set_dc_endpoint(1, addr, None, false, false);
+                    Arc::new(s)
+                } else {
+                    Arc::new(TdlSession::default())
+                }
+            }
+        };
+
+        let backend_cfg = config.to_backend_config();
+        let connected = tokio::select! {
+            biased;
+            () = cancel.cancelled() => return Err(EngineError::Canceled),
+            res = GrammersBackend::connect(session, backend_cfg) => res?,
+        };
+        let backend = Arc::new(connected);
+
+        let open_fut = async {
+            let res = Self::open(
+                config.clone(),
+                storage.clone(),
+                secrets.clone(),
+                Arc::clone(&backend) as Arc<dyn MtprotoBackend>,
+                Arc::clone(&backend) as Arc<dyn MediaPool>,
+            )
+            .await;
+            match res {
+                Ok(eng) => Ok(eng),
+                Err(_) if opts.fallback_without_ntp && config.app.ntp_server.is_some() => {
+                    let mut fallback = config;
+                    fallback.app.ntp_server = None;
+                    Self::open(
+                        fallback,
+                        storage,
+                        secrets,
+                        Arc::clone(&backend) as Arc<dyn MtprotoBackend>,
+                        Arc::clone(&backend) as Arc<dyn MediaPool>,
+                    )
+                    .await
+                }
+                Err(err) => Err(err),
+            }
+        };
+
+        let res = tokio::select! {
+            biased;
+            () = cancel.cancelled() => Err(EngineError::Canceled),
+            res = open_fut => res,
+        };
+        match res {
+            Ok(engine) => Ok((engine, backend)),
+            Err(err) => {
+                backend.shutdown().await;
+                Err(err)
+            }
+        }
     }
 
     /// Returns the engine configuration.

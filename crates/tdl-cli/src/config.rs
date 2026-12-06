@@ -6,8 +6,8 @@ use tdl_core::{
     AppConfig, AppProfile, CoreError, Namespace, ProxyConfig, StorageConfig, parse_env_bool,
     parse_go_duration,
 };
-use tdl_engine::{CancelToken, EngineConfig, EngineError, EngineHandle};
-use tdl_protocol::{GrammersBackend, MediaPool, MtprotoBackend, TdlSession};
+use tdl_engine::{CancelToken, EngineConfig, EngineError, EngineHandle, OpenNamespaceOptions};
+use tdl_protocol::GrammersBackend;
 use tdl_storage::{
     SecretBackendKind, SecretBackendMode, SecretStore, StorageError, StorageHandle, StorageOptions,
 };
@@ -250,22 +250,12 @@ pub async fn bootstrap(
     cancel: &CancelToken,
     sig_num: &AtomicI32,
 ) -> Result<BootstrappedEngine, CliError> {
-    until_cancelled(open_engine(app, preset), cancel, sig_num).await
-}
-
-async fn until_cancelled<F>(
-    boot_fut: F,
-    cancel: &CancelToken,
-    sig_num: &AtomicI32,
-) -> Result<BootstrappedEngine, CliError>
-where
-    F: std::future::Future<Output = Result<BootstrappedEngine, CliError>>,
-{
-    tokio::select! {
-        biased;
-        () = cancel.cancelled() => Err(cancel_error(sig_num)),
-        res = boot_fut => res,
-    }
+    open_engine(app, preset, cancel)
+        .await
+        .map_err(|err| match err {
+            CliError::Engine(EngineError::Canceled) => cancel_error(sig_num),
+            other => other,
+        })
 }
 
 /// Opens `StorageHandle` and `SecretStore`, rehydrates any stored session for
@@ -273,79 +263,82 @@ where
 async fn open_engine(
     app: AppConfig,
     preset: BootstrapPreset,
+    cancel: &CancelToken,
 ) -> Result<BootstrappedEngine, CliError> {
-    let mut app_for_engine = app;
-    let storage =
-        StorageHandle::open(StorageOptions::in_data_dir(&app_for_engine.data_dir)).await?;
-    let data_dir_secrets = app_for_engine.data_dir.clone();
-    let secrets = tokio::task::spawn_blocking(move || -> Result<SecretStore, StorageError> {
-        let auto = SecretStore::open_auto(&data_dir_secrets)?;
-        if auto.status().active_backend == SecretBackendKind::OsKeyring
-            && matches!(
-                auto.list_account_namespaces(),
-                Err(StorageError::SecretStoreUnavailable(_))
-            )
-        {
-            SecretStore::open(&data_dir_secrets, SecretBackendMode::EncryptedFileOnly)
-        } else {
-            Ok(auto)
-        }
-    })
-    .await
-    .map_err(|e| CliError::Engine(EngineError::Io(format!("secret store init panicked: {e}"))))??;
+    let storage = tokio::select! {
+        biased;
+        () = cancel.cancelled() => return Err(CliError::Engine(EngineError::Canceled)),
+        res = StorageHandle::open(StorageOptions::in_data_dir(&app.data_dir)) => res?,
+    };
+    let res: Result<BootstrappedEngine, CliError> = async {
+        let data_dir_secrets = app.data_dir.clone();
+        let secrets_fut =
+            tokio::task::spawn_blocking(move || -> Result<SecretStore, StorageError> {
+                let auto = SecretStore::open_auto(&data_dir_secrets)?;
+                if auto.status().active_backend == SecretBackendKind::OsKeyring
+                    && matches!(
+                        auto.list_account_namespaces(),
+                        Err(StorageError::SecretStoreUnavailable(_))
+                    )
+                {
+                    SecretStore::open(&data_dir_secrets, SecretBackendMode::EncryptedFileOnly)
+                } else {
+                    Ok(auto)
+                }
+            });
+        let secrets = tokio::select! {
+            biased;
+            () = cancel.cancelled() => return Err(CliError::Engine(EngineError::Canceled)),
+            res = secrets_fut => res.map_err(|e| {
+                CliError::Engine(EngineError::Io(format!("secret store init panicked: {e}")))
+            })??,
+        };
 
-    let loaded = storage
-        .load_session_rehydrated(&secrets, &app_for_engine.namespace)
+        let mut cfg = EngineConfig::from_app_config(app)?;
+        if !preset.sync_ntp() {
+            cfg.app.ntp_server = None;
+        }
+        let (engine, backend) = EngineHandle::open_for_namespace(
+            cfg,
+            storage.clone(),
+            secrets,
+            OpenNamespaceOptions {
+                require_auth: preset.require_auth(),
+                fallback_without_ntp: false,
+            },
+            cancel,
+        )
         .await?;
 
-    let (session, loaded_creds) = match loaded {
-        Some((snapshot, creds)) => (Arc::new(TdlSession::from_snapshot(snapshot)), Some(creds)),
-        None => {
-            if preset.require_auth() {
-                let _ = storage.shutdown().await;
-                return Err(CliError::Engine(EngineError::AuthError(format!(
-                    "not logged in for namespace '{}'; run `tdln login` first",
-                    app_for_engine.namespace
-                ))));
+        let init = async {
+            if preset.reconcile() {
+                let _ = engine.reconcile_on_startup().await;
             }
-            (Arc::new(TdlSession::default()), None)
+            if preset.require_auth() {
+                let _ = engine.backfill_profile().await;
+            }
+        };
+        tokio::select! {
+            biased;
+            () = cancel.cancelled() => {
+                backend.shutdown().await;
+                return Err(CliError::Engine(EngineError::Canceled));
+            }
+            () = init => {}
         }
-    };
 
-    if let Some(creds) = loaded_creds
-        && matches!(app_for_engine.app_profile, AppProfile::Builtin { .. })
-        && let Some(profile) =
-            AppProfile::from_stored_credentials(creds.app_id, creds.app_hash.as_str())
-    {
-        app_for_engine.app_profile = profile;
+        let resolved_app = engine.config().app.clone();
+        Ok(BootstrappedEngine {
+            engine,
+            backend,
+            app: resolved_app,
+        })
     }
-
-    let mut cfg = EngineConfig::from_app_config(app_for_engine.clone())?;
-    if !preset.sync_ntp() {
-        cfg.app.ntp_server = None;
+    .await;
+    if res.is_err() {
+        let _ = storage.shutdown().await;
     }
-    let backend_cfg = cfg.to_backend_config();
-    let backend = Arc::new(GrammersBackend::connect(session, backend_cfg).await?);
-    let engine = EngineHandle::open(
-        cfg,
-        storage,
-        secrets,
-        Arc::clone(&backend) as Arc<dyn MtprotoBackend>,
-        Arc::clone(&backend) as Arc<dyn MediaPool>,
-    )
-    .await?;
-    if preset.reconcile() {
-        let _ = engine.reconcile_on_startup().await;
-    }
-    if preset.require_auth() {
-        let _ = engine.backfill_profile().await;
-    }
-
-    Ok(BootstrappedEngine {
-        engine,
-        backend,
-        app: app_for_engine,
-    })
+    res
 }
 
 #[cfg(test)]

@@ -16,10 +16,9 @@ use crate::cli::{
     AccountArgs, AccountCommands, LoginArgs, LoginTypeArg, LogoutArgs, TableOutputFormat,
 };
 use crate::commands::{
-    cancel_error, run_bootstrapped, run_cancellable, shutdown_after_run, spawn_cancel_watcher,
-    write_rendered_output,
+    cancel_error, run_bootstrapped, run_cancellable, run_session, write_rendered_output,
 };
-use crate::config::{BootstrapPreset, bootstrap};
+use crate::config::BootstrapPreset;
 use crate::exit_code::{CliError, CliExit};
 use crate::output::{OutputConfig, write_json, write_stderr_line, write_stdout_line};
 use crate::prompt::{
@@ -64,22 +63,22 @@ pub async fn run_login(
         ));
     }
 
-    let cancel = CancelToken::new();
-    let (local_sig, _guard) = spawn_cancel_watcher(cancel.clone(), sig_num);
-    let boot = bootstrap(app.clone(), BootstrapPreset::Session, &cancel, &local_sig).await?;
-
-    let res: Result<CliExit, CliError> = match boot.engine.ensure_namespace_not_signed_in().await {
-        Err(err) => Err(err.into()),
-        Ok(()) => match method {
-            LoginTypeArg::Desktop => {
-                run_login_desktop(&boot.engine, args, output, &cancel, &local_sig).await
+    run_session(
+        app,
+        BootstrapPreset::Session,
+        sig_num,
+        |engine, _, cancel, local_sig| async move {
+            engine.ensure_namespace_not_signed_in().await?;
+            match method {
+                LoginTypeArg::Desktop => {
+                    run_login_desktop(&engine, args, output, &cancel, &local_sig).await
+                }
+                LoginTypeArg::Code => run_login_code(&engine, output, &cancel, &local_sig).await,
+                LoginTypeArg::Qr => run_login_qr(&engine, output, &cancel, &local_sig).await,
             }
-            LoginTypeArg::Code => run_login_code(&boot.engine, output, &cancel, &local_sig).await,
-            LoginTypeArg::Qr => run_login_qr(&boot.engine, output, &cancel, &local_sig).await,
         },
-    };
-
-    shutdown_after_run(boot, &local_sig, res).await
+    )
+    .await
 }
 
 async fn inspect_tdata_blocking(

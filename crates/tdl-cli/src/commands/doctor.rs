@@ -4,13 +4,13 @@ use std::time::Duration;
 
 use serde::Serialize;
 use tdl_core::AppConfig;
-use tdl_engine::{CancelToken, DoctorReport, format_doctor_table};
+use tdl_engine::{CancelToken, DoctorReport, EngineHandle, format_doctor_table};
 use tdl_protocol::ProxyConfig;
 use tokio::net::TcpStream;
 
 use crate::cli::DoctorArgs;
-use crate::commands::{cancel_error, run_cancellable, shutdown_after_run, spawn_cancel_watcher};
-use crate::config::{BootstrapPreset, BootstrappedEngine, bootstrap};
+use crate::commands::{cancel_error, run_cancellable, run_session};
+use crate::config::BootstrapPreset;
 use crate::exit_code::{CliError, CliExit};
 use crate::output::{OutputConfig, write_json, write_stdout_line};
 use crate::style::{Ink, Paint};
@@ -58,20 +58,21 @@ async fn probe_tcp(
 }
 
 async fn collect_diagnostics(
-    boot: &BootstrappedEngine,
+    engine: &EngineHandle,
+    app: &AppConfig,
     ntp_probe: Option<&str>,
     cancel: &CancelToken,
     local_sig: &AtomicI32,
 ) -> Result<(DoctorReport, NetworkProbeSummary), CliError> {
     let mut report =
-        run_cancellable(cancel, local_sig, boot.engine.doctor_diagnostics(ntp_probe)).await?;
+        run_cancellable(cancel, local_sig, engine.doctor_diagnostics(ntp_probe)).await?;
 
     // Without a proxy, probe the home DC itself so an unreachable network is not
     // reported as healthy; behind a proxy the proxy probe below stands in for it.
-    let mtproto_target = match (boot.app.mtproto_endpoint, &boot.app.proxy) {
+    let mtproto_target = match (app.mtproto_endpoint, &app.proxy) {
         (Some(addr), _) => Some(addr),
         (None, ProxyConfig::Direct) => {
-            let backend = boot.engine.backend();
+            let backend = engine.backend();
             tokio::select! {
                 biased;
                 () = cancel.cancelled() => return Err(cancel_error(local_sig)),
@@ -87,7 +88,7 @@ async fn collect_diagnostics(
         None => None,
     };
 
-    let proxy_probe = match &boot.app.proxy {
+    let proxy_probe = match &app.proxy {
         ProxyConfig::Direct => None,
         ProxyConfig::Socks5 { host, port, .. } | ProxyConfig::HttpConnect { host, port, .. } => {
             let target = format_host_port(host, port);
@@ -166,12 +167,22 @@ pub async fn run(
     output: OutputConfig,
     sig_num: Arc<AtomicI32>,
 ) -> Result<CliExit, CliError> {
-    let cancel = CancelToken::new();
-    let (local_sig, _guard) = spawn_cancel_watcher(cancel.clone(), sig_num);
-    let boot = bootstrap(app.clone(), BootstrapPreset::Inspect, &cancel, &local_sig).await?;
-
-    let diag_res = collect_diagnostics(&boot, args.ntp_probe.as_deref(), &cancel, &local_sig).await;
-    let (report, probe_summary) = shutdown_after_run(boot, &local_sig, diag_res).await?;
+    let (report, probe_summary) = run_session(
+        app,
+        BootstrapPreset::Inspect,
+        sig_num,
+        |engine, boot_app, cancel, local_sig| async move {
+            collect_diagnostics(
+                &engine,
+                &boot_app,
+                args.ntp_probe.as_deref(),
+                &cancel,
+                &local_sig,
+            )
+            .await
+        },
+    )
+    .await?;
     let exit = if args.strict && !report.healthy {
         CliExit::General
     } else {

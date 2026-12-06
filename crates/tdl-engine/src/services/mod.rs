@@ -26,6 +26,14 @@ use crate::error::EngineError;
 use crate::rate_limit::flood_retry_budget_exhausted;
 use crate::scheduler::download_common::{extract_flood_wait, wait_out_flood};
 
+/// Serializes a filesystem path via [`Path::display`] so non-UTF-8 paths never fail JSON output.
+pub(crate) fn serialize_path_display<S: serde::Serializer>(
+    path: &Path,
+    serializer: S,
+) -> Result<S::Ok, S::Error> {
+    serializer.serialize_str(&path.display().to_string())
+}
+
 /// Formats a serializable value as pretty JSON, mapping errors into [`EngineError::Io`].
 pub(crate) fn format_json_pretty<T: serde::Serialize + ?Sized>(
     value: &T,

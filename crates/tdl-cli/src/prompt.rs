@@ -2,7 +2,7 @@ use std::io::{self, BufRead, IsTerminal, Write};
 use std::sync::atomic::AtomicI32;
 use std::time::Duration;
 
-use crossterm::event::{self, Event, KeyCode, KeyEventKind, KeyModifiers};
+use crossterm::event::{self, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use qrcode::QrCode;
 use qrcode::render::unicode;
 use tdl_core::text::display_width;
@@ -26,11 +26,41 @@ fn map_cancel_err(err: CliError, sig_num: &AtomicI32) -> CliError {
     }
 }
 
-fn finish_raw_tty_prompt(raw: RawModeGuard) {
+fn finish_raw_tty_prompt(raw: RawModeGuard, cursor: Option<CursorHideGuard>) {
     drop(raw);
+    drop(cursor);
     let mut err = io::stderr().lock();
     let _ = err.write_all(b"\n");
     let _ = err.flush();
+}
+
+enum TtyKey {
+    Key(KeyEvent),
+    Cancelled,
+    CtrlC,
+}
+
+fn next_tty_key(cancel: &CancelToken) -> Result<TtyKey, CliError> {
+    loop {
+        if cancel.is_cancelled() {
+            return Ok(TtyKey::Cancelled);
+        }
+        if !event::poll(Duration::from_millis(50))? {
+            continue;
+        }
+        let Event::Key(key) = event::read()? else {
+            continue;
+        };
+        if key.kind == KeyEventKind::Release {
+            continue;
+        }
+        if key.modifiers.contains(KeyModifiers::CONTROL)
+            && matches!(key.code, KeyCode::Char('c' | 'C'))
+        {
+            return Ok(TtyKey::CtrlC);
+        }
+        return Ok(TtyKey::Key(key));
+    }
 }
 
 /// One line of prompt input, or `None` on end of input (`Ctrl-D` or a closed pipe).
@@ -77,30 +107,21 @@ async fn prompt_tty_raw(
         }
         let mut buf = Zeroizing::new(String::new());
         loop {
-            if cancel_token.is_cancelled() {
-                finish_raw_tty_prompt(raw);
-                return Err(CliError::Engine(EngineError::Canceled));
-            }
-            if !event::poll(Duration::from_millis(50))? {
-                continue;
-            }
-            let Event::Key(key) = event::read()? else {
-                continue;
+            let key = match next_tty_key(&cancel_token)? {
+                TtyKey::Cancelled => {
+                    finish_raw_tty_prompt(raw, None);
+                    return Err(CliError::Engine(EngineError::Canceled));
+                }
+                TtyKey::CtrlC => {
+                    finish_raw_tty_prompt(raw, None);
+                    return Err(CliError::Signal(2));
+                }
+                TtyKey::Key(key) => key,
             };
-            if key.kind == KeyEventKind::Release {
-                continue;
-            }
             if key.modifiers.contains(KeyModifiers::CONTROL) {
-                match key.code {
-                    KeyCode::Char('c' | 'C') => {
-                        finish_raw_tty_prompt(raw);
-                        return Err(CliError::Signal(2));
-                    }
-                    KeyCode::Char('d' | 'D') if buf.is_empty() => {
-                        finish_raw_tty_prompt(raw);
-                        return Ok(None);
-                    }
-                    _ => {}
+                if matches!(key.code, KeyCode::Char('d' | 'D')) && buf.is_empty() {
+                    finish_raw_tty_prompt(raw, None);
+                    return Ok(None);
                 }
                 continue;
             }
@@ -109,7 +130,7 @@ async fn prompt_tty_raw(
             }
             match key.code {
                 KeyCode::Enter => {
-                    finish_raw_tty_prompt(raw);
+                    finish_raw_tty_prompt(raw, None);
                     return Ok(Some(buf));
                 }
                 KeyCode::Backspace => {
@@ -135,7 +156,7 @@ async fn prompt_tty_raw(
                     }
                 }
                 KeyCode::Esc if !echo => {
-                    finish_raw_tty_prompt(raw);
+                    finish_raw_tty_prompt(raw, None);
                     return Err(CliError::Signal(2));
                 }
                 _ => {}
@@ -262,14 +283,6 @@ pub async fn prompt_confirm_cancellable(
         .unwrap_or(false))
 }
 
-fn abort_select_prompt(raw: RawModeGuard, cursor: CursorHideGuard) {
-    drop(raw);
-    drop(cursor);
-    let mut err = io::stderr().lock();
-    let _ = err.write_all(b"\n");
-    let _ = err.flush();
-}
-
 fn select_tdata_tty(
     accounts: &[TdataAccountSummary],
     cancel_token: &CancelToken,
@@ -305,25 +318,17 @@ fn select_tdata_tty(
     let mut rendered_lines = draw(selected, 0)?;
 
     loop {
-        if cancel_token.is_cancelled() {
-            abort_select_prompt(raw, cursor);
-            return Err(CliError::Engine(EngineError::Canceled));
-        }
-        if !event::poll(Duration::from_millis(50))? {
-            continue;
-        }
-        let Event::Key(key) = event::read()? else {
-            continue;
+        let key = match next_tty_key(cancel_token)? {
+            TtyKey::Cancelled => {
+                finish_raw_tty_prompt(raw, Some(cursor));
+                return Err(CliError::Engine(EngineError::Canceled));
+            }
+            TtyKey::CtrlC => {
+                finish_raw_tty_prompt(raw, Some(cursor));
+                return Err(CliError::Signal(2));
+            }
+            TtyKey::Key(key) => key,
         };
-        if key.kind == KeyEventKind::Release {
-            continue;
-        }
-        if key.modifiers.contains(KeyModifiers::CONTROL)
-            && matches!(key.code, KeyCode::Char('c' | 'C'))
-        {
-            abort_select_prompt(raw, cursor);
-            return Err(CliError::Signal(2));
-        }
         match key.code {
             KeyCode::Down | KeyCode::Char('j') => {
                 selected = (selected + 1) % accounts.len();
@@ -342,7 +347,7 @@ fn select_tdata_tty(
                 }
             }
             KeyCode::Esc => {
-                abort_select_prompt(raw, cursor);
+                finish_raw_tty_prompt(raw, Some(cursor));
                 return Err(CliError::Signal(2));
             }
             _ => {}

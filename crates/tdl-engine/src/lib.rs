@@ -24,7 +24,7 @@ mod transfer_lock;
 pub use adaptive::AdaptiveConcurrencyController;
 pub use config::{AdaptiveConfig, DiskIoConfig, EngineConfig};
 pub use disk::{BoundedDiskWriter, resolve_download_paths};
-pub use engine::EngineHandle;
+pub use engine::{EngineHandle, OpenNamespaceOptions};
 pub use error::EngineError;
 pub use events::{
     DcCooldownInfo, DcPoolTelemetry, EngineEvent, EngineEventBus, EngineSnapshot, NoticeLevel,

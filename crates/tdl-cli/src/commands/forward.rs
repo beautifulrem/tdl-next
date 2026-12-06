@@ -1,39 +1,14 @@
 use std::sync::Arc;
 use std::sync::atomic::AtomicI32;
 
-use serde::Serialize;
 use tdl_core::AppConfig;
-use tdl_engine::{ForwardMode, ForwardOptions};
+use tdl_engine::{ForwardMode, ForwardOptions, ForwardSummary};
 
 use crate::cli::{ForwardArgs, ForwardModeArg};
 use crate::commands::run_with_inline_progress;
 use crate::exit_code::{CliError, CliExit};
 use crate::output::{OutputConfig, write_json, write_stdout_line};
 use crate::style::{Ink, Outcome, Paint, count, nonzero};
-
-#[derive(Debug, Serialize)]
-struct ForwardDryRunItemJson {
-    from_peer_id: i64,
-    message_ids: Vec<i32>,
-    to_peer_id: i64,
-    to_peer_label: String,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    topic_id: Option<i32>,
-    mode: &'static str,
-    silent: bool,
-}
-
-#[derive(Debug, Serialize)]
-struct ForwardSummaryJson {
-    forwarded_count: usize,
-    cloned_count: usize,
-    dry_run_count: usize,
-    skipped_deleted: usize,
-    deleted_ids: Vec<String>,
-    sent_message_ids: Vec<i32>,
-    #[serde(skip_serializing_if = "Vec::is_empty")]
-    dry_run_items: Vec<ForwardDryRunItemJson>,
-}
 
 pub async fn run(
     args: ForwardArgs,
@@ -69,51 +44,18 @@ pub async fn run(
     })
     .await?;
 
-    let json_summary = build_summary_json(summary);
     if output.json || output.jsonl {
-        write_json(&output, &json_summary)?;
+        write_json(&output, &summary)?;
     } else {
-        render_forward_text(&json_summary, &output)?;
+        render_forward_text(&summary, &output)?;
     }
 
     Ok(CliExit::Ok)
 }
 
-fn build_summary_json(summary: tdl_engine::ForwardSummary) -> ForwardSummaryJson {
-    let dry_run_items = summary
-        .dry_run_items
-        .into_iter()
-        .map(|item| ForwardDryRunItemJson {
-            from_peer_id: item.from_peer_id,
-            message_ids: item.message_ids,
-            to_peer_id: item.to_peer_id,
-            to_peer_label: item.to_peer_label,
-            topic_id: item.topic_id,
-            mode: match item.mode {
-                ForwardMode::Direct => "direct",
-                ForwardMode::Clone => "clone",
-            },
-            silent: item.silent,
-        })
-        .collect();
-
-    ForwardSummaryJson {
-        forwarded_count: summary.forwarded_count,
-        cloned_count: summary.cloned_count,
-        dry_run_count: summary.dry_run_count,
-        skipped_deleted: summary.skipped_deleted,
-        deleted_ids: summary.deleted_ids,
-        sent_message_ids: summary.sent_message_ids,
-        dry_run_items,
-    }
-}
-
-fn render_forward_text(
-    json_summary: &ForwardSummaryJson,
-    output: &OutputConfig,
-) -> Result<(), CliError> {
+fn render_forward_text(summary: &ForwardSummary, output: &OutputConfig) -> Result<(), CliError> {
     let paint = Paint::stdout(output);
-    for item in &json_summary.dry_run_items {
+    for item in &summary.dry_run_items {
         let ids = item
             .message_ids
             .iter()
@@ -133,29 +75,32 @@ fn render_forward_text(
             paint.ink(
                 &format!(
                     "(peer={}{}, mode={}, silent={})",
-                    item.to_peer_id, thread_part, item.mode, item.silent
+                    item.to_peer_id,
+                    thread_part,
+                    item.mode.as_str(),
+                    item.silent
                 ),
                 Ink::Dim
             )
         ))?;
     }
-    let sent = json_summary.forwarded_count + json_summary.cloned_count;
+    let sent = summary.forwarded_count + summary.cloned_count;
     write_stdout_line(&paint.receipt(
         Outcome::Ok,
-        &if sent == 0 && json_summary.dry_run_count > 0 {
+        &if sent == 0 && summary.dry_run_count > 0 {
             format!(
                 "Dry run: {} would be forwarded",
-                count(json_summary.dry_run_count, "message")
+                count(summary.dry_run_count, "message")
             )
         } else {
             format!("Forwarded {}", count(sent, "message"))
         },
         &[
-            nonzero(json_summary.cloned_count, |n| format!("{n} cloned")),
-            nonzero(json_summary.dry_run_count * usize::from(sent > 0), |n| {
+            nonzero(summary.cloned_count, |n| format!("{n} cloned")),
+            nonzero(summary.dry_run_count * usize::from(sent > 0), |n| {
                 format!("{n} planned in dry run")
             }),
-            nonzero(json_summary.skipped_deleted, |n| {
+            nonzero(summary.skipped_deleted, |n| {
                 format!("{n} deleted in Telegram")
             }),
         ],
