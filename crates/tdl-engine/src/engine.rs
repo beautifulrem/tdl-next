@@ -1,3 +1,4 @@
+use std::collections::hash_map::Entry;
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
@@ -9,7 +10,7 @@ use tdl_protocol::{
 use tdl_storage::{
     CachedPeerRecord, ReconcileReport, SecretStore, StorageHandle, TransferHistoryEntry,
 };
-use tokio::sync::{Mutex, broadcast};
+use tokio::sync::{Mutex, broadcast, watch};
 
 use crate::CancelToken;
 use crate::config::EngineConfig;
@@ -31,6 +32,30 @@ struct TaskControl {
     force_cancel_terminal: AtomicBool,
 }
 
+#[derive(Debug)]
+enum ActiveTaskEntry {
+    Running(Arc<TaskControl>),
+    Transitioning(watch::Receiver<()>),
+}
+
+struct TaskTransitionGuard<'a> {
+    inner: &'a EngineInner,
+    task_id: TransferId,
+    done: Option<watch::Sender<()>>,
+}
+
+impl Drop for TaskTransitionGuard<'_> {
+    fn drop(&mut self) {
+        self.inner
+            .active_tasks
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&self.task_id);
+        // Drop the sender AFTER removing from `active_tasks` so woken waiters observe the vacancy.
+        drop(self.done.take());
+    }
+}
+
 pub(crate) struct EngineInner {
     pub(crate) config: EngineConfig,
     pub(crate) storage: StorageHandle,
@@ -40,7 +65,7 @@ pub(crate) struct EngineInner {
     pub(crate) kernel: TransferKernel,
     pub(crate) bus: EngineEventBus,
     pub(crate) root_cancel: CancelToken,
-    active_tasks: StdMutex<HashMap<TransferId, Arc<TaskControl>>>,
+    active_tasks: StdMutex<HashMap<TransferId, ActiveTaskEntry>>,
     active_download_paths: StdMutex<HashSet<DestCollisionKey>>,
     takeout_manager: Mutex<Option<(TakeoutConfig, Arc<TakeoutManager>)>>,
     ntp_offset_ms: Option<i64>,
@@ -367,47 +392,104 @@ impl EngineHandle {
 
     /// Pauses an active or queued task so it can be resumed later.
     pub async fn pause_task(&self, id: TransferId) -> Result<(), EngineError> {
-        if self.stop_active_task(id, false) {
+        let Some(guard) = self.lock_task_for_control(id, Some(false)).await? else {
             return Ok(());
-        }
-        self.set_idle_task_state(id, TransferState::Paused, "paused")
+        };
+        self.set_idle_task_state(id, TransferState::Paused, "paused", guard)
             .await
     }
 
     /// Marks a `Paused` or `Failed` task back to `Queued` so it is eligible for resumption.
     pub async fn resume_task(&self, id: TransferId) -> Result<(), EngineError> {
-        self.set_idle_task_state(id, TransferState::Queued, "resumed")
+        let Some(guard) = self.lock_task_for_control(id, None).await? else {
+            return Ok(());
+        };
+        self.set_idle_task_state(id, TransferState::Queued, "resumed", guard)
             .await
     }
 
     /// Permanently cancels a task (transitioning to `Canceled`).
     pub async fn cancel_task(&self, id: TransferId) -> Result<(), EngineError> {
-        if self.stop_active_task(id, true) {
+        let Some(guard) = self.lock_task_for_control(id, Some(true)).await? else {
             return Ok(());
-        }
-        self.set_idle_task_state(id, TransferState::Canceled, "canceled")
+        };
+        self.set_idle_task_state(id, TransferState::Canceled, "canceled", guard)
             .await
     }
 
-    /// Asks the transfer running `id` in this process to stop, for good when `terminal`.
-    /// Returns false when no such transfer runs here.
-    fn stop_active_task(&self, id: TransferId, terminal: bool) -> bool {
-        let ctrl = {
-            let tasks = self
-                .inner
-                .active_tasks
-                .lock()
-                .unwrap_or_else(|e| e.into_inner());
-            let Some(ctrl) = tasks.get(&id).cloned() else {
-                return false;
+    /// Coordinates task-control operations against concurrent in-process transfers and idle
+    /// transitions on `id`:
+    /// - If `id` is `Running` and `stop_if_running` is `Some(terminal)`, signals cancellation
+    ///   (marking `force_cancel_terminal` when `terminal`) and returns `Ok(None)`.
+    /// - If `id` is `Running` and `stop_if_running` is `None` (`resume_task`), rejects with
+    ///   [`EngineError::InvalidState`].
+    /// - If `id` is idle, claims an exclusive [`TaskTransitionGuard`] until the DB state update
+    ///   completes, preventing concurrent `run_download`/`run_upload` startup races.
+    async fn lock_task_for_control(
+        &self,
+        id: TransferId,
+        stop_if_running: Option<bool>,
+    ) -> Result<Option<TaskTransitionGuard<'_>>, EngineError> {
+        enum Step<'a> {
+            Guard(TaskTransitionGuard<'a>),
+            Stop(Arc<TaskControl>),
+            RejectActive,
+            Wait(watch::Receiver<()>),
+        }
+        loop {
+            let step = {
+                let mut tasks = self
+                    .inner
+                    .active_tasks
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                match tasks.entry(id) {
+                    Entry::Vacant(entry) => {
+                        let (done_tx, done_rx) = watch::channel(());
+                        entry.insert(ActiveTaskEntry::Transitioning(done_rx));
+                        Step::Guard(TaskTransitionGuard {
+                            inner: &self.inner,
+                            task_id: id,
+                            done: Some(done_tx),
+                        })
+                    }
+                    Entry::Occupied(entry) => match entry.get() {
+                        ActiveTaskEntry::Running(ctrl) => {
+                            if let Some(terminal) = stop_if_running {
+                                if terminal {
+                                    ctrl.force_cancel_terminal.store(true, Ordering::Release);
+                                }
+                                Step::Stop(Arc::clone(ctrl))
+                            } else {
+                                Step::RejectActive
+                            }
+                        }
+                        ActiveTaskEntry::Transitioning(rx) => Step::Wait(rx.clone()),
+                    },
+                }
             };
-            if terminal {
-                ctrl.force_cancel_terminal.store(true, Ordering::Release);
+            match step {
+                Step::Guard(guard) => return Ok(Some(guard)),
+                Step::Stop(ctrl) => {
+                    ctrl.cancel.cancel();
+                    return Ok(None);
+                }
+                Step::RejectActive => {
+                    let state = self
+                        .inner
+                        .storage
+                        .get_task(id)
+                        .await?
+                        .map(|t| t.state)
+                        .filter(|s| s.is_active() || *s == TransferState::Queued)
+                        .unwrap_or(TransferState::Running);
+                    return Err(EngineError::InvalidState(id, state));
+                }
+                Step::Wait(mut rx) => {
+                    let _ = rx.changed().await;
+                }
             }
-            ctrl
-        };
-        ctrl.cancel.cancel();
-        true
+        }
     }
 
     /// Moves a task that no transfer in this process is running to `to`, unless it is there.
@@ -416,6 +498,7 @@ impl EngineHandle {
         id: TransferId,
         to: TransferState,
         reason: &str,
+        guard: TaskTransitionGuard<'_>,
     ) -> Result<(), EngineError> {
         let task = self
             .inner
@@ -425,6 +508,9 @@ impl EngineHandle {
             .ok_or_else(|| EngineError::NotFound(format!("task {id} not found")))?;
         if task.state == to {
             return Ok(());
+        }
+        if to == TransferState::Queued && task.state.is_active() {
+            return Err(EngineError::InvalidState(id, task.state));
         }
         let via: &[TransferState] =
             if task.state == TransferState::Failed && to == TransferState::Canceled {
@@ -438,6 +524,8 @@ impl EngineHandle {
             .kernel
             .persist_transition(id, task.state, via, to, Some(reason.to_string()), None)
             .await?;
+        // Release the transition guard before touching `active_download_paths` in `discard_staging`.
+        drop(guard);
         // An active row with no in-process control may belong to another live process;
         // only unlink after transitioning to terminal Canceled and confirming no in-process
         // download currently holds the staging path.
@@ -458,7 +546,10 @@ impl EngineHandle {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .values()
-            .cloned()
+            .filter_map(|entry| match entry {
+                ActiveTaskEntry::Running(ctrl) => Some(Arc::clone(ctrl)),
+                ActiveTaskEntry::Transitioning(_) => None,
+            })
             .collect();
         for ctrl in controls {
             ctrl.cancel.cancel();

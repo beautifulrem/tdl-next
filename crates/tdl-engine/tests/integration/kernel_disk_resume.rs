@@ -1452,3 +1452,191 @@ async fn cancel_task_cancels_idle_failed_task_and_cleans_staging() {
     );
     engine.shutdown().await.expect("shutdown");
 }
+
+#[tokio::test]
+async fn resume_task_rejects_active_tasks_and_preserves_completion() {
+    let cluster = MockTelegramCluster::start().await;
+    let payload = vec![0x6a; 16 * 1024];
+    let loc = cluster.seed_file(5291, payload.clone()).await;
+    let (tmp, engine, backend) = setup_engine(&cluster, AppConfig::default()).await;
+
+    let id = TransferId::new();
+    let req = download_request_for_file(
+        Some(id),
+        tmp.path().to_path_buf(),
+        "active-resume.bin",
+        payload.len() as u64,
+        loc,
+        true,
+        true,
+    );
+    let mut events = engine.subscribe();
+    let mut running = Box::pin(engine.run_download(req, engine.cancel_token()));
+    let entered_running = async {
+        loop {
+            if matches!(
+                events.recv().await.expect("engine event"),
+                EngineEvent::TaskStateChanged {
+                    task_id,
+                    to: TransferState::Running,
+                    ..
+                } if task_id == id
+            ) {
+                break;
+            }
+        }
+    };
+    tokio::select! {
+        res = &mut running => panic!("download completed before resume check: {res:?}"),
+        res = tokio::time::timeout(Duration::from_secs(10), entered_running) => {
+            res.expect("download entered Running")
+        }
+    }
+
+    let err = engine
+        .resume_task(id)
+        .await
+        .expect_err("resuming an active download must be rejected");
+    assert!(
+        matches!(err, EngineError::InvalidState(tid, state) if tid == id && state.is_active()),
+        "unexpected error: {err:?}"
+    );
+
+    let res = tokio::time::timeout(Duration::from_secs(10), running)
+        .await
+        .expect("download completed")
+        .expect("download succeeded cleanly after rejected resume_task");
+    assert_eq!(std::fs::read(&res.destination).expect("read"), payload);
+    assert_eq!(
+        engine
+            .get_task(id)
+            .await
+            .expect("get_task")
+            .expect("row")
+            .state,
+        TransferState::Completed
+    );
+
+    // Also reject resuming an out-of-process active row (`Running` / `Resolving` / `WaitingRateLimit`).
+    for active_state in [
+        TransferState::Resolving,
+        TransferState::Running,
+        TransferState::WaitingRateLimit,
+    ] {
+        let mut foreign = TransferTask::new(Namespace::default(), TransferKind::Download, 1024, 10);
+        foreign.state = active_state;
+        engine
+            .storage()
+            .upsert_task(&foreign)
+            .await
+            .expect("seed foreign active");
+        let err = engine
+            .resume_task(foreign.id)
+            .await
+            .expect_err("foreign active task must not be downgraded to Queued");
+        assert!(
+            matches!(err, EngineError::InvalidState(tid, state) if tid == foreign.id && state == active_state),
+            "unexpected error for {active_state:?}: {err:?}"
+        );
+        assert_eq!(
+            engine
+                .get_task(foreign.id)
+                .await
+                .expect("get_task")
+                .expect("row")
+                .state,
+            active_state
+        );
+    }
+
+    engine.shutdown().await.expect("shutdown");
+    backend.shutdown().await;
+}
+
+#[tokio::test]
+async fn concurrent_cancel_and_run_download_keep_consistent_state_and_clean_staging() {
+    let cluster = MockTelegramCluster::start().await;
+    let payload = vec![0x5c; 8 * 1024];
+    let loc = cluster.seed_file(5292, payload.clone()).await;
+    let (tmp, engine, backend) = setup_engine(&cluster, AppConfig::default()).await;
+
+    for i in 0..16u32 {
+        let mut task = TransferTask::new(
+            Namespace::default(),
+            TransferKind::Download,
+            payload.len() as u64,
+            100 + i64::from(i),
+        );
+        let name = format!("race-{i}.bin");
+        let paths = tdl_engine::resolve_download_paths(
+            tmp.path(),
+            std::path::Path::new(&name),
+            task.id,
+            false,
+        )
+        .expect("paths");
+        std::fs::write(paths.part_path.as_path(), b"partial").expect("seed .part");
+        task.destination = Some(paths.final_path.as_path().to_path_buf());
+        task.staging_path = Some(paths.part_path.as_path().to_path_buf());
+        task.state = TransferState::Paused;
+        engine
+            .storage()
+            .upsert_task(&task)
+            .await
+            .expect("seed paused");
+
+        let req = download_request_for_file(
+            Some(task.id),
+            tmp.path().to_path_buf(),
+            &name,
+            payload.len() as u64,
+            loc.clone(),
+            true,
+            false,
+        );
+        let cancel_fut = engine.cancel_task(task.id);
+        let run_fut = engine.run_download(req, engine.cancel_token());
+        let (cancel_res, run_res) = tokio::join!(cancel_fut, run_fut);
+
+        let final_row = engine
+            .get_task(task.id)
+            .await
+            .expect("get_task")
+            .expect("row");
+        match run_res {
+            Ok(res) => {
+                assert!(
+                    cancel_res.is_ok()
+                        || matches!(
+                            cancel_res,
+                            Err(EngineError::InvalidState(_, TransferState::Completed))
+                        ),
+                    "iteration {i}: unexpected cancel_task result when download completed: {cancel_res:?}"
+                );
+                assert_eq!(final_row.state, TransferState::Completed);
+                assert_eq!(std::fs::read(&res.destination).expect("read"), payload);
+            }
+            Err(EngineError::Canceled)
+            | Err(EngineError::InvalidState(_, TransferState::Canceled)) => {
+                cancel_res.expect("cancel_task must succeed when download was canceled");
+                assert_eq!(final_row.state, TransferState::Canceled);
+                assert!(
+                    !paths.part_path.as_path().exists(),
+                    "iteration {i}: canceled task must not leak staging .part"
+                );
+            }
+            Err(EngineError::InvalidInput(msg)) if msg.contains("already in use") => {
+                cancel_res.expect("cancel_task must succeed");
+                assert_eq!(final_row.state, TransferState::Canceled);
+                assert!(
+                    !paths.part_path.as_path().exists(),
+                    "iteration {i}: canceled task must not leak staging .part"
+                );
+            }
+            Err(other) => panic!("iteration {i}: unexpected run_download error: {other:?}"),
+        }
+    }
+
+    engine.shutdown().await.expect("shutdown");
+    backend.shutdown().await;
+}
