@@ -3,9 +3,9 @@ use std::io::Write as _;
 use std::net::{IpAddr, Ipv4Addr};
 use std::time::Duration;
 
+use reqwest::Url;
 use sha2::{Digest as _, Sha256};
 use tdl_protocol::{ProtocolError, ProxyConfig, build_tls_client_config, encode_hex_lower};
-use url::Url;
 
 use tdl_core::{AppConfig, read_bounded_ca_pem, redact_url_credentials};
 
@@ -217,8 +217,8 @@ fn build_reqwest_proxy(
     let url = format_proxy_url(scheme, host, port);
     let mut proxy = reqwest::Proxy::all(&url)
         .map_err(|e| EngineError::InvalidInput(format!("invalid {label} proxy URL: {e}")))?;
-    if let Some(user) = username {
-        proxy = proxy.basic_auth(user, password.unwrap_or(""));
+    if username.is_some() || password.is_some() {
+        proxy = proxy.basic_auth(username.unwrap_or(""), password.unwrap_or(""));
     }
     Ok(proxy)
 }

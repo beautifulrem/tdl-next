@@ -398,3 +398,138 @@ async fn stopping_a_batch_pauses_every_running_item() {
     engine.shutdown().await.expect("shutdown");
     backend.shutdown().await;
 }
+
+#[tokio::test]
+async fn retry_after_canceled_download_resumes_paused_progress_on_continue() {
+    let cluster = MockTelegramCluster::start().await;
+    cluster
+        .seed_channel(MockChannelSpec {
+            id: 7501,
+            access_hash: 750_111,
+            title: "Retry Resume".into(),
+            username: Some("retryresume".into()),
+            broadcast: true,
+            megagroup: false,
+            forum: false,
+            noforwards: false,
+            photo_id: None,
+        })
+        .await;
+    let payload = MockTelegramCluster::deterministic_bytes(2 * 1024 * 1024, 0x5A);
+    let expected_hash = Sha256::digest(&payload).to_vec();
+    cluster.seed_file(75_010, payload).await;
+    cluster
+        .seed_message(MockMessageSpec {
+            id: 1,
+            peer_id: 7501,
+            grouped_id: None,
+            text: "resumable retry".into(),
+            file_id: 75_010,
+            file_name: "retry.bin".into(),
+            dc_id: 1,
+            file_ref: vec![0xaa, 0xbb, 0xcc, 0xdd],
+        })
+        .await;
+
+    let (tmp, engine, backend) = setup_engine(
+        &cluster,
+        AppConfig {
+            threads: 1,
+            ..AppConfig::default()
+        },
+    )
+    .await;
+    let dl_dir = tmp.path().join("dl");
+    let opts = DownloadOptions {
+        dir: dl_dir.clone(),
+        sources: vec!["https://t.me/c/7501/1".to_string()],
+        ..Default::default()
+    };
+
+    // 1. Start initial download, pause after the first chunk, and cancel permanently
+    //    so its deterministic TransferId becomes terminal (`Canceled`).
+    cluster
+        .faults
+        .update(|f| f.chunk_delay = Some(Duration::from_millis(60)))
+        .await;
+    let mut rx = engine.subscribe();
+    let c1 = engine.cancel_token().child_token();
+    let h1 = tokio::spawn({
+        let eng = engine.clone();
+        let o = opts.clone();
+        let tok = c1.clone();
+        async move { eng.submit_download(o, tok).await }
+    });
+    let det_id = loop {
+        if let EngineEvent::TransferProgress(p) = rx.recv().await.expect("ev1")
+            && p.bytes_done > 0
+        {
+            break p.task_id;
+        }
+    };
+    c1.cancel();
+    assert!(matches!(
+        h1.await.expect("join1"),
+        Err(EngineError::Canceled)
+    ));
+    engine.cancel_task(det_id).await.expect("cancel det_id");
+    assert_eq!(
+        engine
+            .get_task(det_id)
+            .await
+            .expect("get")
+            .expect("row")
+            .state,
+        TransferState::Canceled
+    );
+
+    // 2. Retry after terminal `Canceled` gets a fresh task_id, downloads >= 1 chunk, then pauses.
+    let c2 = engine.cancel_token().child_token();
+    let h2 = tokio::spawn({
+        let eng = engine.clone();
+        let o = opts.clone();
+        let tok = c2.clone();
+        async move { eng.submit_download(o, tok).await }
+    });
+    let retry_id = loop {
+        if let EngineEvent::TransferProgress(p) = rx.recv().await.expect("ev2")
+            && p.task_id != det_id
+            && p.bytes_done > 0
+        {
+            break p.task_id;
+        }
+    };
+    c2.cancel();
+    assert!(matches!(
+        h2.await.expect("join2"),
+        Err(EngineError::Canceled)
+    ));
+    let paused_retry = engine
+        .get_task(retry_id)
+        .await
+        .expect("get retry")
+        .expect("retry row");
+    assert_eq!(paused_retry.state, TransferState::Paused);
+    assert!(paused_retry.bitmap.completed_bytes() > 0);
+
+    // 3. Re-run submit_download without --restart: must reuse `retry_id` and resume its `.part`.
+    cluster.faults.update(|f| f.chunk_delay = None).await;
+    let done = engine
+        .submit_download(opts, engine.cancel_token())
+        .await
+        .expect("resumed retry must complete");
+    assert_eq!(done.completed.len(), 1);
+    assert_eq!(done.completed[0].task_id, retry_id);
+    assert!(
+        done.completed[0].resumed_bytes > 0,
+        "expected resumed_bytes > 0, got {}",
+        done.completed[0].resumed_bytes
+    );
+    assert_eq!(
+        Sha256::digest(std::fs::read(&done.completed[0].destination).expect("read")).to_vec(),
+        expected_hash
+    );
+
+    engine.shutdown().await.expect("shutdown");
+    backend.shutdown().await;
+}

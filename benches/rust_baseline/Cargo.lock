@@ -3100,7 +3100,6 @@ dependencies = [
  "tokio",
  "tokio-util",
  "tracing",
- "url",
  "zeroize",
  "zip",
 ]

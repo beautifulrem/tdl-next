@@ -264,6 +264,32 @@ async fn known_and_stream_downloads_clamp_padded_chunks_and_reject_wrong_offsets
         "got {stream_err:?}"
     );
 
+    // Serve range reader must also fail closed when chunk.offset != req_off (even when
+    // chunk.offset < cur && chunk_end > cur would otherwise cover the requested byte).
+    let (tmp_srv, eng_srv, back_srv) =
+        setup_fault_engine(&cluster, ChunkFaultMode::WrongOffset { wrong_offset: 0 }).await;
+    let serve_entry = tdl_engine::ServeMediaEntry {
+        dialog_id: 90,
+        message_id: 1,
+        file_name: "bad_serve.bin".to_string(),
+        mime_type: "application/octet-stream".to_string(),
+        total_size: 16_384,
+        mtime: None,
+        media: dummy_media(Some(16_384), "bad_serve.bin"),
+    };
+    let reader = eng_srv.open_serve_reader_with_options(serve_entry, None);
+    let serve_err = reader
+        .read_range(4096, 4096, &eng_srv.cancel_token())
+        .await
+        .expect_err("serve reader must reject mismatched chunk.offset");
+    assert!(
+        matches!(serve_err, EngineError::Protocol(_)),
+        "got {serve_err:?}"
+    );
+    drop(tmp_srv);
+    eng_srv.shutdown().await.expect("shutdown");
+    back_srv.shutdown().await;
+
     eng_bad.shutdown().await.expect("shutdown");
     back_bad.shutdown().await;
 }

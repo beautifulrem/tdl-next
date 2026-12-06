@@ -269,7 +269,14 @@ async fn upload_single_file(
     cancel: &CancelToken,
 ) -> Result<tdl_protocol::UploadedFileDescriptor, EngineError> {
     let det_id = deterministic_transfer_id(seed.as_bytes());
-    let (task_id, restart) = resolve_upload_task_id(engine, det_id, restart_flag).await?;
+    let (task_id, restart) = resolve_upload_task_id(
+        engine,
+        &req.namespace,
+        &req.source_path,
+        det_id,
+        restart_flag,
+    )
+    .await?;
     req.task_id = Some(task_id);
     req.restart = restart;
     Ok(engine
@@ -443,6 +450,8 @@ fn thumb_ref_key(path: &Path) -> PathBuf {
 
 async fn resolve_upload_task_id(
     engine: &EngineHandle,
+    namespace: &Namespace,
+    source_path: &Path,
     det_id: TransferId,
     restart: bool,
 ) -> Result<(TransferId, bool), EngineError> {
@@ -452,6 +461,19 @@ async fn resolve_upload_task_id(
     if let Some(existing) = engine.storage().get_task(det_id).await?
         && existing.state.is_terminal()
     {
+        if let Some(resumable) = engine
+            .storage()
+            .list_tasks(Some(namespace), None)
+            .await?
+            .into_iter()
+            .find(|t| {
+                t.kind == tdl_core::TransferKind::Upload
+                    && !t.state.is_terminal()
+                    && t.destination.as_deref() == Some(source_path)
+            })
+        {
+            return Ok((resumable.id, false));
+        }
         return Ok((TransferId::new(), false));
     }
     Ok((det_id, false))

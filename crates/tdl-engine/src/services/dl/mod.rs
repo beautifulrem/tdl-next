@@ -8,7 +8,7 @@ use std::sync::Arc;
 
 use tdl_core::{
     CompiledTemplate, FileTemplateContext, MediaDescriptor, Namespace, SafePath, TemplateRenderer,
-    TransferId,
+    TransferId, TransferKind, TransferTask,
 };
 use tdl_protocol::PeerIdKind;
 use tokio::task::JoinSet;
@@ -403,6 +403,7 @@ async fn plan_download_items(
     let mut planned = Vec::with_capacity(candidates.len());
     let mut first_err: Option<EngineError> = None;
     let mut seen_dest_paths: HashSet<DestCollisionKey> = HashSet::new();
+    let mut resumable_retries: Option<Vec<TransferTask>> = None;
 
     for cand in candidates {
         let (task_id, restart) = if opts.restart {
@@ -410,7 +411,30 @@ async fn plan_download_items(
         } else if let Some(existing) = existing_map.get(&cand.det_id) {
             if existing.state.is_terminal() {
                 if opts.overwrite || !cand.dest_exists {
-                    (TransferId::new(), false)
+                    let retries = match &mut resumable_retries {
+                        Some(list) => list,
+                        None => {
+                            let list = engine
+                                .storage()
+                                .list_tasks(Some(&opts.namespace), None)
+                                .await?
+                                .into_iter()
+                                .filter(|t| {
+                                    t.kind == TransferKind::Download && !t.state.is_terminal()
+                                })
+                                .collect();
+                            resumable_retries.insert(list)
+                        }
+                    };
+                    let dest_path = cand.final_safe.as_path();
+                    if let Some(pos) = retries
+                        .iter()
+                        .position(|t| t.destination.as_deref() == Some(dest_path))
+                    {
+                        (retries.remove(pos).id, false)
+                    } else {
+                        (TransferId::new(), false)
+                    }
                 } else {
                     let err = EngineError::InvalidInput(format!(
                         "destination '{}' already exists; pass --skip-same to skip matching files or \

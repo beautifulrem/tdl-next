@@ -168,6 +168,40 @@ pub(crate) enum FloodHandler<'a> {
     Serve,
 }
 
+impl FloodHandler<'_> {
+    async fn handle_flood(
+        &mut self,
+        pool: &DcPoolCoordinator,
+        attempts: &mut u32,
+        max_retries: u32,
+        (flood_dc, seconds, premium): (i32, u32, bool),
+        cancel: &CancelToken,
+    ) -> Result<(), EngineError> {
+        let record_adaptive = matches!(self, Self::Kernel { .. });
+        check_flood_retry(
+            pool,
+            attempts,
+            max_retries,
+            flood_dc,
+            record_adaptive,
+            seconds,
+            premium,
+        )?;
+        match self {
+            Self::Kernel {
+                kernel,
+                task_id,
+                target,
+            } => {
+                kernel
+                    .handle_flood_wait(*task_id, target, flood_dc, seconds, premium, cancel)
+                    .await
+            }
+            Self::Serve => wait_out_flood(pool, flood_dc, seconds, premium, None, cancel).await,
+        }
+    }
+}
+
 /// Target state handle updated around a DC flood wait.
 ///
 /// The `Shared` state lock is held across each transition, so concurrent workers move the task
@@ -333,40 +367,19 @@ pub(crate) async fn refresh_file_reference_with_flood_retry(
     flood_handler: &mut FloodHandler<'_>,
     cancel: &CancelToken,
 ) -> Result<Vec<MediaSummary>, EngineError> {
-    let (task_id, record_adaptive) = match flood_handler {
-        FloodHandler::Kernel { task_id, .. } => (Some(*task_id), true),
-        FloodHandler::Serve => (None, false),
+    let task_id = match flood_handler {
+        FloodHandler::Kernel { task_id, .. } => Some(*task_id),
+        FloodHandler::Serve => None,
     };
     let mut flood_attempts = 0u32;
     loop {
-        let (flood_dc, seconds, premium) =
-            match try_refresh_file_reference(pool, origin, task_id, cancel).await? {
-                Ok(items) => return Ok(items),
-                Err(flood) => flood,
-            };
-        check_flood_retry(
-            pool,
-            &mut flood_attempts,
-            max_flood_retries,
-            flood_dc,
-            record_adaptive,
-            seconds,
-            premium,
-        )?;
-        match flood_handler {
-            FloodHandler::Kernel {
-                kernel,
-                task_id,
-                target,
-            } => {
-                kernel
-                    .handle_flood_wait(*task_id, target, flood_dc, seconds, premium, cancel)
-                    .await?;
-            }
-            FloodHandler::Serve => {
-                wait_out_flood(pool, flood_dc, seconds, premium, None, cancel).await?;
-            }
-        }
+        let flood = match try_refresh_file_reference(pool, origin, task_id, cancel).await? {
+            Ok(items) => return Ok(items),
+            Err(flood) => flood,
+        };
+        flood_handler
+            .handle_flood(pool, &mut flood_attempts, max_flood_retries, flood, cancel)
+            .await?;
     }
 }
 
@@ -536,33 +549,18 @@ pub(crate) async fn fetch_chunk_resilient(
                 .await?;
             }
             Err(err) => {
-                let Some((flood_dc, seconds, premium)) = extract_flood_wait(&err, effective_dc)
-                else {
+                let Some(flood) = extract_flood_wait(&err, effective_dc) else {
                     return Err(EngineError::from(err));
                 };
-                check_flood_retry(
-                    pool,
-                    &mut counters.flood_retries,
-                    policy.max_flood_retries,
-                    flood_dc,
-                    policy.record_adaptive,
-                    seconds,
-                    premium,
-                )?;
-                match flood_handler {
-                    FloodHandler::Kernel {
-                        kernel,
-                        task_id,
-                        target,
-                    } => {
-                        kernel
-                            .handle_flood_wait(*task_id, target, flood_dc, seconds, premium, cancel)
-                            .await?;
-                    }
-                    FloodHandler::Serve => {
-                        wait_out_flood(pool, flood_dc, seconds, premium, None, cancel).await?;
-                    }
-                }
+                flood_handler
+                    .handle_flood(
+                        pool,
+                        &mut counters.flood_retries,
+                        policy.max_flood_retries,
+                        flood,
+                        cancel,
+                    )
+                    .await?;
             }
         }
     }

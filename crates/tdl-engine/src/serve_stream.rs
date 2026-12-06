@@ -195,6 +195,12 @@ impl ServeMediaRangeReader {
             .await?
             {
                 FetchAttempt::Chunk { chunk, used_cdn } => {
+                    if chunk.offset != req_off {
+                        return Err(EngineError::Protocol(format!(
+                            "chunk offset mismatch: requested {req_off}, got {}",
+                            chunk.offset
+                        )));
+                    }
                     let chunk_end = chunk.offset.saturating_add(chunk.bytes.len() as u64);
                     let slice_start = cur.saturating_sub(chunk.offset) as usize;
                     if chunk.bytes.is_empty()
