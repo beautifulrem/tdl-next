@@ -224,6 +224,9 @@ pub(crate) async fn fetch_dialog_message_groups(
         let by_id: BTreeMap<i32, MessageSummary> = fetched.into_iter().map(|m| (m.id, m)).collect();
 
         for &req_id in chunk {
+            if seen_messages.contains(&(spec.peer.kind, spec.peer.id, req_id)) {
+                continue;
+            }
             let Some(msg) = by_id.get(&req_id).cloned() else {
                 deleted_ids.push(format!("{}/{}", spec.peer.id, req_id));
                 continue;

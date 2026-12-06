@@ -227,17 +227,20 @@ impl EngineEventBus {
                 ..
             } => {
                 let mut cache = self.lock_tasks();
-                cache.clear_idle(*task_id);
-                cache.entries.entry(*task_id).or_insert_with(|| CachedTask {
-                    snapshot: TaskProgressSnapshot::queued(
-                        *task_id,
-                        namespace.clone(),
-                        *kind,
-                        *total_bytes,
-                        crate::scheduler::now_unix_ms(),
-                    ),
-                    last_sent: None,
-                });
+                if let std::collections::hash_map::Entry::Vacant(slot) =
+                    cache.entries.entry(*task_id)
+                {
+                    slot.insert(CachedTask {
+                        snapshot: TaskProgressSnapshot::queued(
+                            *task_id,
+                            namespace.clone(),
+                            *kind,
+                            *total_bytes,
+                            crate::scheduler::now_unix_ms(),
+                        ),
+                        last_sent: None,
+                    });
+                }
             }
             EngineEvent::TaskStateChanged {
                 task_id, to, at_ms, ..
@@ -472,6 +475,44 @@ mod tests {
         assert!(
             !snaps.iter().any(|s| Some(s.task_id) == first_paused),
             "oldest paused snapshot must be FIFO-evicted"
+        );
+    }
+
+    #[test]
+    fn duplicate_task_added_preserves_idle_eviction_tracking() {
+        let bus = EngineEventBus::new(16, Duration::from_secs(60));
+        let paused_id = TransferId::new();
+        bus.emit_progress(sample_progress(paused_id, 10), false);
+        bus.emit(EngineEvent::TaskStateChanged {
+            task_id: paused_id,
+            from: Some(TransferState::Running),
+            to: TransferState::Paused,
+            reason: Some("paused".into()),
+            at_ms: 1,
+        });
+
+        // A duplicate TaskAdded on an already-idle entry must not drop it from `idle_order`.
+        bus.emit(EngineEvent::TaskAdded {
+            task_id: paused_id,
+            namespace: Namespace::default(),
+            kind: TransferKind::Download,
+            total_bytes: 1000,
+            destination: None,
+        });
+
+        for i in 0..(MAX_IDLE_TASK_SNAPSHOTS + 5) {
+            let tid = TransferId::new();
+            let mut snap = sample_progress(tid, 1000);
+            snap.state = TransferState::Completed;
+            snap.updated_at_ms = 100 + i as i64;
+            bus.emit_progress(snap, true);
+        }
+
+        let snaps = bus.task_snapshots();
+        assert_eq!(snaps.len(), MAX_IDLE_TASK_SNAPSHOTS);
+        assert!(
+            !snaps.iter().any(|s| s.task_id == paused_id),
+            "idle entry must remain eligible for FIFO eviction after duplicate TaskAdded"
         );
     }
 }

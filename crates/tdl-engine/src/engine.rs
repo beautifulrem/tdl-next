@@ -69,7 +69,7 @@ pub(crate) struct EngineInner {
     pub(crate) root_cancel: CancelToken,
     active_tasks: StdMutex<HashMap<TransferId, ActiveTaskEntry>>,
     active_download_paths: StdMutex<HashSet<DestCollisionKey>>,
-    takeout_manager: Mutex<Option<(TakeoutConfig, Arc<TakeoutManager>)>>,
+    takeout_managers: Mutex<Vec<(TakeoutConfig, Arc<TakeoutManager>)>>,
     ntp_offset_ms: Option<i64>,
 }
 
@@ -141,7 +141,7 @@ impl EngineHandle {
                 root_cancel: CancelToken::new(),
                 active_tasks: StdMutex::new(HashMap::new()),
                 active_download_paths: StdMutex::new(HashSet::new()),
-                takeout_manager: Mutex::new(None),
+                takeout_managers: Mutex::new(Vec::new()),
                 ntp_offset_ms,
             }),
         })
@@ -370,14 +370,8 @@ impl EngineHandle {
             tokio::time::sleep(std::time::Duration::from_millis(10)).await;
         }
 
-        let takeout_mgr = self
-            .inner
-            .takeout_manager
-            .lock()
-            .await
-            .as_ref()
-            .map(|(_, m)| Arc::clone(m));
-        if let Some(mgr) = takeout_mgr {
+        let takeout_mgrs = std::mem::take(&mut *self.inner.takeout_managers.lock().await);
+        for (_, mgr) in takeout_mgrs {
             let _ = mgr.finish(false).await;
         }
         self.inner.storage.flush().await?;
@@ -583,20 +577,17 @@ impl EngineHandle {
         cancel: &CancelToken,
     ) -> Result<TakeoutLease, EngineError> {
         let mgr = {
-            let mut guard = self.inner.takeout_manager.lock().await;
-            match guard.as_ref() {
-                Some((existing_cfg, existing_mgr)) if *existing_cfg == config => {
-                    Arc::clone(existing_mgr)
-                }
-                _ => {
-                    let m = Arc::new(TakeoutManager::new(
-                        Arc::clone(&self.inner.backend),
-                        config.clone(),
-                        self.inner.bus.clone(),
-                    ));
-                    *guard = Some((config, Arc::clone(&m)));
-                    m
-                }
+            let mut guard = self.inner.takeout_managers.lock().await;
+            if let Some((_, existing_mgr)) = guard.iter().find(|(cfg, _)| *cfg == config) {
+                Arc::clone(existing_mgr)
+            } else {
+                let m = Arc::new(TakeoutManager::new(
+                    Arc::clone(&self.inner.backend),
+                    config.clone(),
+                    self.inner.bus.clone(),
+                ));
+                guard.push((config, Arc::clone(&m)));
+                m
             }
         };
         mgr.acquire(cancel).await

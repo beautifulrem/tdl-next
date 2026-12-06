@@ -821,6 +821,57 @@ async fn up_remove_keeps_a_shared_thumb_until_a_batch_of_this_run_sends_it() {
     backend.shutdown().await;
 }
 
+#[tokio::test]
+async fn upload_retries_on_peer_slowmode_wait_and_emits_rate_limit_event() {
+    let cluster = MockTelegramCluster::start().await;
+    cluster.seed_default_e2e().await;
+    let (tmp, engine, backend) = setup_engine(&cluster, AppConfig::default()).await;
+    let mut rx = engine.subscribe();
+
+    cluster
+        .faults
+        .update(|f| f.next_slowmode_wait = Some(1))
+        .await;
+    let payload = tmp.path().join("slowmode.bin");
+    std::fs::write(&payload, b"slowmode payload").expect("write");
+
+    let res = engine
+        .submit_upload(
+            UploadOptions {
+                paths: vec![payload],
+                chat: Some("testchannel".into()),
+                ..Default::default()
+            },
+            engine.cancel_token(),
+        )
+        .await
+        .expect("upload should wait out slowmode and succeed");
+    assert_eq!(res.uploaded.len(), 1);
+    assert_eq!(cluster.sent_records().await.len(), 1);
+
+    let mut saw_slowmode = false;
+    while let Ok(ev) = rx.try_recv() {
+        if matches!(
+            ev,
+            tdl_engine::EngineEvent::RateLimitWait {
+                kind: tdl_engine::RateLimitKind::SlowmodeWait,
+                peer_id: Some(_),
+                ..
+            }
+        ) {
+            saw_slowmode = true;
+            break;
+        }
+    }
+    assert!(
+        saw_slowmode,
+        "expected RateLimitWait(SlowmodeWait) event with target peer_id"
+    );
+
+    engine.shutdown().await.expect("shutdown");
+    backend.shutdown().await;
+}
+
 #[cfg(target_os = "linux")]
 #[tokio::test]
 async fn upload_finds_full_name_thumbnail_inside_non_utf8_directory() {

@@ -12,7 +12,7 @@ use crate::engine::EngineHandle;
 use crate::error::EngineError;
 use crate::scheduler::{KernelUploadRequest, now_unix_ms};
 use crate::services::{
-    deterministic_transfer_id, ext_filters, html, resolve_peer_str, retry_on_flood,
+    deterministic_transfer_id, ext_filters, html, resolve_peer_str, retry_on_flood_and_slowmode,
 };
 use discover::{
     PreparedUploadItem, UploadKind, collect_upload_files, compute_upload_idem_key,
@@ -364,7 +364,7 @@ async fn upload_and_send_batch(
         silent: false,
         items: descriptors,
     };
-    let sent_ids = retry_on_flood(engine, cancel, || {
+    let sent_ids = retry_on_flood_and_slowmode(engine, ctx.target_peer.id, cancel, || {
         engine.backend().send_media(send_req.clone())
     })
     .await?;
