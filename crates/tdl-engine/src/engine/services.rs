@@ -39,7 +39,7 @@ impl EngineHandle {
         crate::services::dl::submit_download(self, opts, cancel).await
     }
 
-    /// Resolves `dl` sources into a [`ServeSession`], retaining any active [`TakeoutLease`] for `tdl-serve`.
+    /// Resolves `dl` sources into a [`ServeSession`], retaining any active [`crate::TakeoutLease`] for `tdl-serve`.
     pub async fn prepare_serve_session(
         &self,
         sources: &[String],

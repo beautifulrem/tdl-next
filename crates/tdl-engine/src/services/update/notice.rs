@@ -198,8 +198,8 @@ impl UpdateNotice {
     }
 }
 
-/// Whether the environment turns update checks off: [`NO_UPDATE_CHECK_ENV`] is true, or `CI`
-/// is set to anything but an explicit false. A malformed [`NO_UPDATE_CHECK_ENV`] counts as
+/// Whether the environment turns update checks off: `TDLN_NO_UPDATE_CHECK` is true, or `CI`
+/// is set to anything but an explicit false. A malformed `TDLN_NO_UPDATE_CHECK` counts as
 /// off, since staying quiet is the safe reading.
 pub fn update_check_disabled_by_env<F>(get_env: F) -> bool
 where

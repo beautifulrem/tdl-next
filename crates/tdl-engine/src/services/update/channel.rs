@@ -164,7 +164,7 @@ fn node_command(manager: NodeManager, scope: NodeScope) -> String {
 
 /// Works out how the binary at `exe` (already canonicalized) was installed.
 ///
-/// [`INSTALL_CHANNEL_ENV`] decides when it holds a known value; otherwise the path does:
+/// `TDLN_INSTALL_CHANNEL` decides when it holds a known value; otherwise the path does:
 /// `node_modules` for npm and friends, a Homebrew `Cellar`, the Cargo bin directory, or a
 /// source checkout's `target/{debug,release}`. Everything else is a standalone binary.
 pub fn detect_install_channel<F>(exe: &Path, get_env: F) -> InstallChannel
