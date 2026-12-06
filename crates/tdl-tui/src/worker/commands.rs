@@ -1,6 +1,6 @@
 //! Long-running per-task worker command handlers (resume and media download).
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
@@ -10,20 +10,21 @@ use tdl_core::{
 };
 use tdl_engine::{CancelToken, KernelDownloadRequest};
 use tdl_protocol::MessageSummary;
-use tokio::sync::{Mutex as AsyncMutex, OwnedMutexGuard};
+use tokio::sync::oneshot;
 
 use super::Ctx;
 use super::queries::refresh_tasks_and_history;
 use crate::state::{message_media_name, task_name};
 
 struct TaskOpSlot {
-    mutex: Arc<AsyncMutex<()>>,
+    locked: bool,
+    queue: VecDeque<oneshot::Sender<()>>,
     resume: Option<(u64, CancelToken)>,
 }
 
-/// Serializes per-task control actions (`pause`, `cancel`, `resume` setup) and tracks in-flight
-/// resume child tokens so `pause`/`cancel` cannot be silently overridden across the gap between
-/// `EngineHandle::resume_task` and `EngineHandle::run_download`.
+/// Strictly FIFO per-task serialization gate for control commands (`pause`, `cancel`, `resume`
+/// setup). Tickets are enqueued synchronously in `Worker::on_command` before spawning so rapid
+/// back-to-back commands for the same task never invert under Tokio task scheduling.
 #[derive(Default)]
 pub(super) struct TaskOpGates {
     slots: StdMutex<HashMap<TransferId, TaskOpSlot>>,
@@ -31,30 +32,92 @@ pub(super) struct TaskOpGates {
 }
 
 impl TaskOpGates {
-    pub(super) async fn lock(self: &Arc<Self>, id: TransferId) -> TaskOpGuard {
-        let mutex = {
-            let mut slots = self.slots.lock().unwrap_or_else(|e| e.into_inner());
-            let slot = slots.entry(id).or_insert_with(|| TaskOpSlot {
-                mutex: Arc::new(AsyncMutex::new(())),
-                resume: None,
-            });
-            Arc::clone(&slot.mutex)
-        };
-        let permit = mutex.lock_owned().await;
-        TaskOpGuard {
-            gates: Arc::clone(self),
-            id,
-            permit: Some(permit),
+    pub(super) fn enqueue(self: &Arc<Self>, id: TransferId) -> TaskOpTicket {
+        let mut slots = self.slots.lock().unwrap_or_else(|e| e.into_inner());
+        let slot = slots.entry(id).or_insert_with(|| TaskOpSlot {
+            locked: false,
+            queue: VecDeque::new(),
+            resume: None,
+        });
+        if !slot.locked {
+            slot.locked = true;
+            TaskOpTicket {
+                gates: Arc::clone(self),
+                id,
+                wait_rx: None,
+                acquired: true,
+            }
+        } else {
+            let (tx, rx) = oneshot::channel();
+            slot.queue.push_back(tx);
+            TaskOpTicket {
+                gates: Arc::clone(self),
+                id,
+                wait_rx: Some(rx),
+                acquired: false,
+            }
         }
     }
 
-    fn cleanup_if_idle(&self, id: TransferId) {
+    fn release(&self, id: TransferId) {
         let mut slots = self.slots.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(slot) = slots.get(&id)
-            && Arc::strong_count(&slot.mutex) == 1
-            && slot.resume.is_none()
-        {
-            slots.remove(&id);
+        if let Some(slot) = slots.get_mut(&id) {
+            while let Some(tx) = slot.queue.pop_front() {
+                if tx.send(()).is_ok() {
+                    return;
+                }
+            }
+            slot.locked = false;
+            if slot.resume.is_none() {
+                slots.remove(&id);
+            }
+        }
+    }
+}
+
+pub(super) struct TaskOpTicket {
+    gates: Arc<TaskOpGates>,
+    id: TransferId,
+    wait_rx: Option<oneshot::Receiver<()>>,
+    acquired: bool,
+}
+
+impl TaskOpTicket {
+    pub(super) async fn acquire(mut self) -> TaskOpGuard {
+        if let Some(rx) = self.wait_rx.as_mut() {
+            let _ = rx.await;
+            self.wait_rx = None;
+            self.acquired = true;
+        }
+        self.acquired = false;
+        TaskOpGuard {
+            gates: Arc::clone(&self.gates),
+            id: self.id,
+        }
+    }
+}
+
+impl Drop for TaskOpTicket {
+    fn drop(&mut self) {
+        if self.acquired {
+            self.gates.release(self.id);
+            return;
+        }
+        if let Some(mut rx) = self.wait_rx.take() {
+            // Atomically reject any future `tx.send(())`; if one already landed, we own the lock.
+            rx.close();
+            if rx.try_recv().is_ok() {
+                self.gates.release(self.id);
+                return;
+            }
+            drop(rx);
+            let mut slots = self.gates.slots.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(slot) = slots.get_mut(&self.id) {
+                slot.queue.retain(|tx| !tx.is_closed());
+                if !slot.locked && slot.queue.is_empty() && slot.resume.is_none() {
+                    slots.remove(&self.id);
+                }
+            }
         }
     }
 }
@@ -62,7 +125,6 @@ impl TaskOpGates {
 pub(super) struct TaskOpGuard {
     gates: Arc<TaskOpGates>,
     id: TransferId,
-    permit: Option<OwnedMutexGuard<()>>,
 }
 
 impl TaskOpGuard {
@@ -83,7 +145,8 @@ impl TaskOpGuard {
     fn try_arm_resume(&self, token: CancelToken) -> Option<ResumeSlotGuard> {
         let mut slots = self.gates.slots.lock().unwrap_or_else(|e| e.into_inner());
         let slot = slots.entry(self.id).or_insert_with(|| TaskOpSlot {
-            mutex: Arc::new(AsyncMutex::new(())),
+            locked: true,
+            queue: VecDeque::new(),
             resume: None,
         });
         if slot
@@ -105,8 +168,7 @@ impl TaskOpGuard {
 
 impl Drop for TaskOpGuard {
     fn drop(&mut self) {
-        drop(self.permit.take());
-        self.gates.cleanup_if_idle(self.id);
+        self.gates.release(self.id);
     }
 }
 
@@ -127,7 +189,7 @@ impl Drop for ResumeSlotGuard {
             {
                 slot.resume = None;
             }
-            if Arc::strong_count(&slot.mutex) == 1 && slot.resume.is_none() {
+            if !slot.locked && slot.queue.is_empty() && slot.resume.is_none() {
                 slots.remove(&self.id);
             }
         }
@@ -136,10 +198,18 @@ impl Drop for ResumeSlotGuard {
 
 /// Resumes a persisted `Paused`/`Failed` download; uploads and forwards are refused because
 /// their target chat is not stored with the task.
-pub(super) async fn resume_task(c: Ctx, dl_cancel: CancelToken, id: TransferId) {
+pub(super) async fn resume_task(
+    c: Ctx,
+    ticket: TaskOpTicket,
+    dl_cancel: CancelToken,
+    id: TransferId,
+) {
     let eng = &c.engine;
     let st = &c.storage;
-    let op_guard = c.task_ops.lock(id).await;
+    let op_guard = ticket.acquire().await;
+    if dl_cancel.is_cancelled() {
+        return;
+    }
     let item_cancel = dl_cancel.child_token();
     let Some(_resume_slot) = op_guard.try_arm_resume(item_cancel.clone()) else {
         return;
@@ -195,6 +265,9 @@ pub(super) async fn resume_task(c: Ctx, dl_cancel: CancelToken, id: TransferId) 
         .file_name()
         .map(PathBuf::from)
         .unwrap_or_else(|| PathBuf::from("download.bin"));
+    if item_cancel.is_cancelled() {
+        return;
+    }
     c.banner(false, format!("Resumed '{name}'")).await;
     drop(op_guard);
     if let Err(err) = eng

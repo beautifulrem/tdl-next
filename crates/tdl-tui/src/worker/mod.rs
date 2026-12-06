@@ -64,6 +64,7 @@ pub fn spawn_worker_with_backend(
     let base_app_profile = engine.config().app.app_profile.clone();
     let configured_ntp = ntp_server.or_else(|| engine.config().app.ntp_server.clone());
     let initial_view = config.initial_view;
+    let ns_cancel = cancel.child_token();
     let worker = Worker {
         events: engine.subscribe(),
         ctx: Ctx {
@@ -83,6 +84,7 @@ pub fn spawn_worker_with_backend(
         qr_poll_in_flight: Arc::new(AtomicBool::new(false)),
         update_notifier: config.update_notifier.clone(),
         update_tasks: JoinSet::new(),
+        ns_cancel,
         cancel,
     };
 
@@ -141,6 +143,9 @@ struct Worker {
     /// The release check and install. Kept apart from `tasks` so switching accounts, which
     /// drains and aborts those, never cuts an install off; dropped (aborted) on exit.
     update_tasks: JoinSet<()>,
+    /// Per-namespace-epoch token (child of `cancel`) swapped and canceled on `quiesce()` so
+    /// pre-registration downloads/resumes abort cleanly before the engine is replaced.
+    ns_cancel: CancelToken,
     cancel: CancelToken,
 }
 
@@ -215,8 +220,9 @@ impl Worker {
                 self.spawn_task_control(id, TaskControlAction::Pause);
             }
             UiCommand::ResumeTask(id) => {
-                let dl_cancel = self.cancel.child_token();
-                self.spawn(move |c| commands::resume_task(c, dl_cancel, id));
+                let ticket = self.ctx.task_ops.enqueue(id);
+                let dl_cancel = self.ns_cancel.child_token();
+                self.spawn(move |c| commands::resume_task(c, ticket, dl_cancel, id));
             }
             UiCommand::CancelTask(id) => {
                 self.spawn_task_control(id, TaskControlAction::Cancel);
@@ -234,7 +240,7 @@ impl Worker {
                 message,
             } => {
                 let dl_dir = self.download_dir.clone();
-                let dl_cancel = self.cancel.child_token();
+                let dl_cancel = self.ns_cancel.child_token();
                 self.spawn(move |c| {
                     commands::start_media_download(c, dl_dir, dl_cancel, peer_title, message)
                 });
@@ -337,13 +343,14 @@ impl Worker {
     }
 
     fn spawn_task_control(&mut self, id: TransferId, action: TaskControlAction) {
+        let ticket = self.ctx.task_ops.enqueue(id);
         self.spawn(move |c| async move {
-            let op_guard = c.task_ops.lock(id).await;
-            op_guard.cancel_pending_resume();
+            let op_guard = ticket.acquire().await;
             let name = match c.storage.get_task(id).await {
                 Ok(Some(task)) => task_name(&task),
                 _ => id.to_string(),
             };
+            op_guard.cancel_pending_resume();
             let (res, ok_verb, err_verb) = match action {
                 TaskControlAction::Pause => (c.engine.pause_task(id).await, "Paused", "Pause"),
                 TaskControlAction::Cancel => (c.engine.cancel_task(id).await, "Canceled", "Cancel"),
@@ -458,6 +465,7 @@ impl Worker {
 
     /// Winds down this engine's background work before the engine is replaced.
     pub(super) async fn quiesce(&mut self) {
+        std::mem::replace(&mut self.ns_cancel, self.cancel.child_token()).cancel();
         quiesce_worker_tasks(
             &mut self.tasks,
             &self.ctx.engine,
@@ -521,6 +529,7 @@ impl Worker {
             }
         }
 
+        self.ns_cancel.cancel();
         quiesce_worker_tasks(
             &mut self.tasks,
             &self.ctx.engine,

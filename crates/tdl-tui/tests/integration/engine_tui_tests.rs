@@ -1038,8 +1038,12 @@ async fn worker_resume_serializes_with_pause_cancel_and_duplicate_resume() {
         "duplicate ResumeTask must not emit error banners: {error_banners:?}"
     );
 
-    // 2) ResumeTask immediately followed by PauseTask must never leave the task stuck in Queued
-    //    or emit error banners.
+    // 2) With chunk latency, ResumeTask immediately followed by PauseTask must preserve FIFO order
+    //    and deterministically settle to Paused (never run to Completed or emit error banners).
+    cluster
+        .faults
+        .update(|f| f.chunk_delay = Some(Duration::from_millis(250)))
+        .await;
     let (pause_task, _, _) = seed_paused("resume-pause.bin");
     storage.upsert_task(&pause_task).await.expect("seed pause");
     worker
@@ -1053,48 +1057,46 @@ async fn worker_resume_serializes_with_pause_cancel_and_duplicate_resume() {
         .await
         .expect("send pause");
     let settle_until = tokio::time::Instant::now() + Duration::from_secs(5);
+    let mut saw_pause_banner = false;
     while tokio::time::Instant::now() < settle_until {
-        match tokio::time::timeout(Duration::from_millis(80), worker.update_rx.recv()).await {
+        match tokio::time::timeout(Duration::from_millis(120), worker.update_rx.recv()).await {
             Ok(Some(WorkerUpdate::StatusBanner {
                 is_error: true,
                 message,
+            })) => panic!("unexpected error banner during Resume->Pause: {message}"),
+            Ok(Some(WorkerUpdate::StatusBanner {
+                is_error: false,
+                message,
             })) => {
-                // Only InvalidState(Completed) is acceptable if the fast mock finished before Pause.
-                assert!(
-                    message.contains("Completed") || message.contains("completed"),
-                    "unexpected pause error banner: {message}"
-                );
+                if message.starts_with("Paused ") {
+                    saw_pause_banner = true;
+                }
             }
             Ok(Some(_)) => {}
             Err(_) | Ok(None) => {
-                let st = storage
-                    .get_task(pause_task.id)
-                    .await
-                    .expect("get pause")
-                    .expect("row")
-                    .state;
-                if matches!(st, TransferState::Paused | TransferState::Completed) {
+                if saw_pause_banner {
                     break;
                 }
             }
         }
     }
+    assert!(saw_pause_banner, "expected Paused banner");
+    // Give any misordered download a full chunk-delay window to prove it was not started.
+    tokio::time::sleep(Duration::from_millis(350)).await;
     let pause_state = storage
         .get_task(pause_task.id)
         .await
         .expect("get pause")
         .expect("row")
         .state;
-    assert!(
-        matches!(
-            pause_state,
-            TransferState::Paused | TransferState::Completed
-        ),
-        "Resume+Pause must settle to Paused or Completed, got {pause_state:?}"
+    assert_eq!(
+        pause_state,
+        TransferState::Paused,
+        "Resume->Pause must settle strictly to Paused"
     );
 
-    // 3) ResumeTask immediately followed by CancelTask must settle cleanly with no stale .part on
-    //    Canceled and no bogus Download failed banner.
+    // 3) ResumeTask immediately followed by CancelTask must deterministically settle to Canceled
+    //    with `.part` deleted and zero error banners.
     let (cancel_task, _, cancel_part) = seed_paused("resume-cancel.bin");
     storage
         .upsert_task(&cancel_task)
@@ -1111,47 +1113,42 @@ async fn worker_resume_serializes_with_pause_cancel_and_duplicate_resume() {
         .await
         .expect("send cancel");
     let settle_until = tokio::time::Instant::now() + Duration::from_secs(5);
+    let mut saw_cancel_banner = false;
     while tokio::time::Instant::now() < settle_until {
-        match tokio::time::timeout(Duration::from_millis(80), worker.update_rx.recv()).await {
+        match tokio::time::timeout(Duration::from_millis(120), worker.update_rx.recv()).await {
             Ok(Some(WorkerUpdate::StatusBanner {
                 is_error: true,
                 message,
+            })) => panic!("Resume->Cancel must emit zero error banners, got: {message}"),
+            Ok(Some(WorkerUpdate::StatusBanner {
+                is_error: false,
+                message,
             })) => {
-                assert!(
-                    !message.starts_with("Download '"),
-                    "Resume+Cancel must not emit a bogus download failure banner: {message}"
-                );
+                if message.starts_with("Canceled ") {
+                    saw_cancel_banner = true;
+                }
             }
             Ok(Some(_)) => {}
             Err(_) | Ok(None) => {
-                let st = storage
-                    .get_task(cancel_task.id)
-                    .await
-                    .expect("get cancel")
-                    .expect("row")
-                    .state;
-                if matches!(st, TransferState::Canceled | TransferState::Completed) {
+                if saw_cancel_banner {
                     break;
                 }
             }
         }
     }
+    assert!(saw_cancel_banner, "expected Canceled banner");
     let cancel_state = storage
         .get_task(cancel_task.id)
         .await
         .expect("get cancel")
         .expect("row")
         .state;
-    assert!(
-        matches!(
-            cancel_state,
-            TransferState::Canceled | TransferState::Completed
-        ),
-        "Resume+Cancel must settle to Canceled or Completed, got {cancel_state:?}"
+    assert_eq!(
+        cancel_state,
+        TransferState::Canceled,
+        "Resume->Cancel must settle strictly to Canceled"
     );
-    if cancel_state == TransferState::Canceled {
-        assert!(!cancel_part.exists(), "canceled task must remove .part");
-    }
+    assert!(!cancel_part.exists(), "canceled task must remove .part");
 
     cancel.cancel();
     let _ = worker.join_handle.await;
