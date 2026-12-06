@@ -262,13 +262,10 @@ fn strip_local_le_frame<'a>(decrypted: &'a [u8], label: &str) -> Result<&'a [u8]
 fn decrypt_tdf_payload(
     tdf: &TdfFile,
     local_key: &[u8; 256],
-    label: &str,
 ) -> Result<Zeroizing<Vec<u8>>, CoreError> {
     let mut outer = QtReader::new(&tdf.data);
     let encrypted = outer.read_array_be()?;
-    let decrypted = decrypt_local(encrypted, local_key)?;
-    let _ = strip_local_le_frame(&decrypted, label)?;
-    Ok(decrypted)
+    decrypt_local(encrypted, local_key)
 }
 
 /// Decodes an account's `<file_key>{0,1,s}` `TDF$` container.
@@ -276,7 +273,7 @@ pub fn parse_mtp_authorization(
     tdf: &TdfFile,
     local_key: &[u8; 256],
 ) -> Result<TdataAuthorization, CoreError> {
-    let decrypted = decrypt_tdf_payload(tdf, local_key, "MTPAuthorization")?;
+    let decrypted = decrypt_tdf_payload(tdf, local_key)?;
     let body = strip_local_le_frame(&decrypted, "MTPAuthorization")?;
     parse_mtp_authorization_body(body)
 }
@@ -322,6 +319,12 @@ impl fmt::Debug for TdataDcOption {
                 },
             )
             .finish()
+    }
+}
+
+impl Drop for TdataDcOption {
+    fn drop(&mut self) {
+        self.secret.zeroize();
     }
 }
 
@@ -379,7 +382,7 @@ fn parse_mtp_dc_option_reader(
 
 /// Parses `MTPConfig` from `<tdata>/<file_key>/config{0,1,s}`.
 pub fn parse_mtp_config(tdf: &TdfFile, local_key: &[u8; 256]) -> Result<TdataMtpConfig, CoreError> {
-    let decrypted = decrypt_tdf_payload(tdf, local_key, "MTPConfig")?;
+    let decrypted = decrypt_tdf_payload(tdf, local_key)?;
     let body = strip_local_le_frame(&decrypted, "MTPConfig")?;
     let mut root = QtReader::new(body);
     let mut cfg = root.read_sub_array_be()?;
