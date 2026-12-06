@@ -2,14 +2,12 @@ use std::fs::File;
 use std::io::{Read, Seek, SeekFrom};
 use std::path::Path;
 
-use chacha20poly1305::aead::{Aead, KeyInit, Payload};
-use chacha20poly1305::{ChaCha20Poly1305, Key, Nonce};
 use zeroize::Zeroizing;
 
 use super::{BackupManager, BackupOptions, NamespaceBackupBundle};
 use crate::error::StorageError;
 use crate::fs_sec::{atomic_write_user_file, symlink_metadata_stable};
-use crate::secrets::derive_argon2_key;
+use crate::secrets::{aead_open_chacha20, aead_seal_chacha20, derive_argon2_key};
 
 /// Native backup JSON bundle format version.
 pub const BACKUP_BUNDLE_VERSION: u32 = 1;
@@ -159,22 +157,9 @@ fn decrypt_and_decompress(
     let nonce_bytes = &rest[32..44];
     let ciphertext = &rest[44..];
     let key = derive_argon2_key(pass.as_bytes(), salt)?;
-    let cipher = ChaCha20Poly1305::new(&Key::from(*key));
-    let mut nonce_arr = [0u8; 12];
-    nonce_arr.copy_from_slice(nonce_bytes);
-    let nonce = Nonce::from(nonce_arr);
     let aad = encrypted_backup_aad(prefix, salt);
-    let compressed = Zeroizing::new(
-        cipher
-            .decrypt(
-                &nonce,
-                Payload {
-                    msg: ciphertext,
-                    aad: &aad,
-                },
-            )
-            .map_err(|_| StorageError::BackupAuthFailed)?,
-    );
+    let compressed = aead_open_chacha20(&key, nonce_bytes, &aad, ciphertext)
+        .ok_or(StorageError::BackupAuthFailed)?;
     decompress_bounded_zstd(std::io::Cursor::new(&compressed[..]), cap_bytes)
 }
 
@@ -185,18 +170,9 @@ fn encrypt_compressed_backup(compressed: &[u8], pass: &[u8]) -> Result<Vec<u8>, 
     getrandom::fill(&mut nonce_bytes)
         .map_err(|e| StorageError::Io(format!("CSPRNG failed: {e}")))?;
     let key = derive_argon2_key(pass, &salt)?;
-    let cipher = ChaCha20Poly1305::new(&Key::from(*key));
-    let nonce = Nonce::from(nonce_bytes);
     let aad = encrypted_backup_aad(ENCRYPTED_BACKUP_MAGIC, &salt);
-    let ciphertext = cipher
-        .encrypt(
-            &nonce,
-            Payload {
-                msg: compressed,
-                aad: &aad,
-            },
-        )
-        .map_err(|_| StorageError::BackupAuthFailed)?;
+    let ciphertext = aead_seal_chacha20(&key, &nonce_bytes, &aad, compressed)
+        .ok_or(StorageError::BackupAuthFailed)?;
 
     let mut out = Vec::with_capacity(ENCRYPTED_BACKUP_HEADER_LEN + ciphertext.len());
     out.extend_from_slice(ENCRYPTED_BACKUP_MAGIC);

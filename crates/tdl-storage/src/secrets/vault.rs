@@ -1,12 +1,11 @@
 use std::path::Path;
 
 use argon2::{Algorithm, Argon2, Params, Version};
-use chacha20poly1305::aead::{Aead, KeyInit, Payload};
-use chacha20poly1305::{ChaCha20Poly1305, Key, Nonce};
-use hkdf::Hkdf;
+use ring::aead::{self, Aad, LessSafeKey, Nonce, UnboundKey};
+use ring::hkdf;
 use sha2::{Digest, Sha256};
 use tdl_core::Namespace;
-use zeroize::Zeroizing;
+use zeroize::{Zeroize, Zeroizing};
 
 use super::store::SecretStore;
 use super::{
@@ -70,25 +69,12 @@ impl SecretStore {
         };
 
         let aad = self.vault_aad(&raw[0..41]);
-        let cipher = ChaCha20Poly1305::new(&Key::from(*key));
-        let mut nonce_arr = [0u8; 12];
-        nonce_arr.copy_from_slice(nonce_bytes);
-        let nonce = Nonce::from(nonce_arr);
-        let plaintext = Zeroizing::new(
-            cipher
-                .decrypt(
-                    &nonce,
-                    Payload {
-                        msg: ciphertext,
-                        aad: &aad,
-                    },
+        let plaintext =
+            aead_open_chacha20(&key, nonce_bytes, &aad, ciphertext).ok_or_else(|| {
+                StorageError::VaultCorrupted(
+                    "vault AEAD authentication failed (corrupted or wrong key)".to_string(),
                 )
-                .map_err(|_| {
-                    StorageError::VaultCorrupted(
-                        "vault AEAD authentication failed (corrupted or wrong key)".to_string(),
-                    )
-                })?,
-        );
+            })?;
         let payload: VaultPayload = serde_json::from_slice(&plaintext)
             .map_err(|e| StorageError::VaultCorrupted(format!("corrupt vault JSON: {e}")))?;
         Ok(payload)
@@ -128,17 +114,8 @@ impl SecretStore {
                 .map_err(|e| StorageError::VaultCorrupted(format!("serialize vault: {e}")))?,
         );
 
-        let cipher = ChaCha20Poly1305::new(&Key::from(*key));
-        let nonce = Nonce::from(nonce_bytes);
-        let ciphertext = cipher
-            .encrypt(
-                &nonce,
-                Payload {
-                    msg: &plaintext,
-                    aad: &aad,
-                },
-            )
-            .map_err(|_| StorageError::VaultCorrupted("vault encryption failed".to_string()))?;
+        let ciphertext = aead_seal_chacha20(&key, &nonce_bytes, &aad, &plaintext)
+            .ok_or_else(|| StorageError::VaultCorrupted("vault encryption failed".to_string()))?;
 
         let mut out = Vec::with_capacity(VAULT_HEADER_LEN + ciphertext.len());
         out.extend_from_slice(&header_prefix);
@@ -276,10 +253,50 @@ fn read_vault_passphrase() -> Option<Zeroizing<String>> {
     }
 }
 
+pub(crate) fn aead_seal_chacha20(
+    key: &[u8; 32],
+    nonce_bytes: &[u8; 12],
+    aad: &[u8],
+    plaintext: &[u8],
+) -> Option<Vec<u8>> {
+    let unbound = UnboundKey::new(&aead::CHACHA20_POLY1305, key).ok()?;
+    let sealing_key = LessSafeKey::new(unbound);
+    let nonce = Nonce::assume_unique_for_key(*nonce_bytes);
+    let mut in_out = Vec::with_capacity(plaintext.len() + aead::CHACHA20_POLY1305.tag_len());
+    in_out.extend_from_slice(plaintext);
+    if sealing_key
+        .seal_in_place_append_tag(nonce, Aad::from(aad), &mut in_out)
+        .is_err()
+    {
+        in_out.zeroize();
+        return None;
+    }
+    Some(in_out)
+}
+
+pub(crate) fn aead_open_chacha20(
+    key: &[u8; 32],
+    nonce_bytes: &[u8],
+    aad: &[u8],
+    ciphertext: &[u8],
+) -> Option<Zeroizing<Vec<u8>>> {
+    let unbound = UnboundKey::new(&aead::CHACHA20_POLY1305, key).ok()?;
+    let opening_key = LessSafeKey::new(unbound);
+    let nonce = Nonce::try_assume_unique_for_key(nonce_bytes).ok()?;
+    let mut in_out = Zeroizing::new(ciphertext.to_vec());
+    let plain_len = opening_key
+        .open_in_place(nonce, Aad::from(aad), &mut in_out)
+        .ok()?
+        .len();
+    in_out.truncate(plain_len);
+    Some(in_out)
+}
+
 fn hkdf_expand_vault_key(ikm: &[u8], salt: &[u8]) -> Result<Zeroizing<[u8; 32]>, StorageError> {
-    let hk = Hkdf::<Sha256>::new(Some(salt), ikm);
+    let prk = hkdf::Salt::new(hkdf::HKDF_SHA256, salt).extract(ikm);
     let mut okm = Zeroizing::new([0u8; 32]);
-    hk.expand(b"tdl-storage-vault-v1", okm.as_mut())
+    prk.expand(&[b"tdl-storage-vault-v1"], hkdf::HKDF_SHA256)
+        .and_then(|ok| ok.fill(okm.as_mut()))
         .map_err(|_| StorageError::VaultCorrupted("HKDF expansion failed".to_string()))?;
     Ok(okm)
 }

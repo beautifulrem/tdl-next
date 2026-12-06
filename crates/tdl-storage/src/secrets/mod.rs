@@ -16,7 +16,7 @@ use zeroize::{Zeroize, Zeroizing};
 use crate::error::StorageError;
 
 pub use store::SecretStore;
-pub(crate) use vault::derive_argon2_key;
+pub(crate) use vault::{aead_open_chacha20, aead_seal_chacha20, derive_argon2_key};
 
 pub(super) const KEYRING_SERVICE: &str = "tdl-next";
 pub(super) const VAULT_FILE_NAME: &str = "vault.enc";

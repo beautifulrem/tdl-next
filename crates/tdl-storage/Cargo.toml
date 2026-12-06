@@ -17,21 +17,21 @@ tdl-protocol.workspace = true
 
 argon2.workspace = true
 base64.workspace = true
-chacha20poly1305.workspace = true
 crc32fast.workspace = true
 getrandom.workspace = true
-hkdf.workspace = true
 keyring.workspace = true
+ring.workspace = true
 rusqlite = { workspace = true, features = ["cache"] }
 serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true
 tempfile.workspace = true
 thiserror.workspace = true
-tokio.workspace = true
+tokio = { version = "1", default-features = false, features = ["rt", "sync", "time"] }
 tracing.workspace = true
 zeroize.workspace = true
 zstd.workspace = true
 
 [dev-dependencies]
 proptest.workspace = true
+tokio = { version = "1", default-features = false, features = ["macros", "rt-multi-thread"] }
