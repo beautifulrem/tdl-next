@@ -115,14 +115,18 @@ pub(crate) async fn submit_upload(
     .map_err(|e| EngineError::Io(format!("upload item preparation task panicked: {e}")))??;
 
     let batches = group_upload_batches(prepared, opts.group);
-    let mut thumbs = ThumbRefs::default();
-    if opts.remove {
-        for item in batches.iter().flatten() {
-            if let Some(ref thumb) = item.file.thumb_path {
-                *thumbs.counts.entry(thumb_ref_key(thumb)).or_insert(0) += 1;
-            }
-        }
-    }
+    let mut thumbs = if opts.remove {
+        let thumb_paths: Vec<PathBuf> = batches
+            .iter()
+            .flatten()
+            .filter_map(|item| item.file.thumb_path.clone())
+            .collect();
+        tokio::task::spawn_blocking(move || ThumbRefs::from_paths(thumb_paths))
+            .await
+            .map_err(|e| EngineError::Io(format!("thumb ref-count task panicked: {e}")))?
+    } else {
+        ThumbRefs::default()
+    };
     let mut summary = UploadSummary::default();
 
     let batch_ctx = UploadBatchCtx {
@@ -146,7 +150,8 @@ pub(crate) async fn submit_upload(
             && rec.completed
         {
             if opts.remove {
-                release_skipped_batch_thumbs(&batch, &mut thumbs, &mut summary.removed_files)?;
+                release_skipped_batch_thumbs(&batch, &mut thumbs, &mut summary.removed_files)
+                    .await?;
             }
             summary.skipped_idempotent += batch.len();
             continue;
@@ -161,7 +166,8 @@ pub(crate) async fn submit_upload(
             opts.remove,
             &mut thumbs,
             &mut summary,
-        )?;
+        )
+        .await?;
     }
 
     Ok(summary)
@@ -176,20 +182,36 @@ struct UploadBatchCtx<'a> {
     restart: bool,
 }
 
-fn release_skipped_batch_thumbs(
+async fn release_skipped_batch_thumbs(
     batch: &[PreparedUploadItem],
     thumbs: &mut ThumbRefs,
     removed_files: &mut Vec<PathBuf>,
 ) -> Result<(), EngineError> {
-    for item in batch {
-        if let Some(ref thumb) = item.file.thumb_path {
-            thumbs.release(thumb, false, removed_files)?;
-        }
+    let paths: Vec<PathBuf> = batch
+        .iter()
+        .filter_map(|item| item.file.thumb_path.clone())
+        .collect();
+    if paths.is_empty() {
+        return Ok(());
     }
+    let mut state = std::mem::take(thumbs);
+    let (next_state, res) = tokio::task::spawn_blocking(move || {
+        let mut removed = Vec::new();
+        for thumb in paths {
+            if let Err(err) = state.release(&thumb, false, &mut removed) {
+                return (state, Err(err));
+            }
+        }
+        (state, Ok(removed))
+    })
+    .await
+    .map_err(|e| EngineError::Io(format!("release upload thumbs task panicked: {e}")))?;
+    *thumbs = next_state;
+    removed_files.extend(res?);
     Ok(())
 }
 
-fn record_confirmed_batch(
+async fn record_confirmed_batch(
     batch: &[PreparedUploadItem],
     target_peer: &PeerRefData,
     sent_ids: &[i32],
@@ -204,18 +226,38 @@ fn record_confirmed_batch(
             target: target_peer.clone(),
             sent_message_ids: sent_ids.to_vec(),
         });
-        // Strictly post-confirm removal of source file, and ref-counted removal of .thumb
-        // sidecar only after the final batch referencing it confirms delivery.
-        if remove {
-            std::fs::remove_file(&item.file.path).map_err(|e| {
-                EngineError::from_io_with_path(item.file.path.display().to_string(), e)
-            })?;
-            summary.removed_files.push(item.file.path.clone());
-            if let Some(ref thumb) = item.file.thumb_path {
-                thumbs.release(thumb, true, &mut summary.removed_files)?;
+    }
+    if !remove {
+        return Ok(());
+    }
+    // Strictly post-confirm removal of source files, and ref-counted removal of .thumb
+    // sidecars only after the final batch referencing them confirms delivery.
+    let to_remove: Vec<(PathBuf, Option<PathBuf>)> = batch
+        .iter()
+        .map(|item| (item.file.path.clone(), item.file.thumb_path.clone()))
+        .collect();
+    let mut state = std::mem::take(thumbs);
+    let (next_state, res) = tokio::task::spawn_blocking(move || {
+        let mut removed = Vec::new();
+        for (src, thumb_opt) in to_remove {
+            if let Err(err) = std::fs::remove_file(&src)
+                .map_err(|e| EngineError::from_io_with_path(src.display().to_string(), e))
+            {
+                return (state, Err(err));
+            }
+            removed.push(src);
+            if let Some(thumb) = thumb_opt
+                && let Err(err) = state.release(&thumb, true, &mut removed)
+            {
+                return (state, Err(err));
             }
         }
-    }
+        (state, Ok(removed))
+    })
+    .await
+    .map_err(|e| EngineError::Io(format!("remove uploaded files task panicked: {e}")))?;
+    *thumbs = next_state;
+    summary.removed_files.extend(res?);
     Ok(())
 }
 
@@ -304,7 +346,6 @@ async fn upload_and_send_batch(
             UploadKind::Photo => {}
             UploadKind::Video(vm) => {
                 descriptor.video_meta = Some(vm);
-                descriptor.nosound_video = false;
             }
             UploadKind::Audio => {
                 descriptor.audio_meta = item.audio_meta.clone();
@@ -352,6 +393,14 @@ struct ThumbRefs {
 }
 
 impl ThumbRefs {
+    fn from_paths(paths: Vec<PathBuf>) -> Self {
+        let mut thumbs = Self::default();
+        for thumb in paths {
+            *thumbs.counts.entry(thumb_ref_key(&thumb)).or_insert(0) += 1;
+        }
+        thumbs
+    }
+
     /// Drops one batch's reference to `thumb` and deletes the file once no other batch of the
     /// run still needs it. A batch skipped because an earlier run sent it (`sent == false`)
     /// deletes it only if a batch of this run sent it, so a thumb nothing re-sent stays.
@@ -372,10 +421,17 @@ impl ThumbRefs {
         } else {
             remaining == Some(0) && self.sent_this_run.contains(&key)
         };
-        if unused && thumb.exists() {
-            std::fs::remove_file(thumb)
-                .map_err(|e| EngineError::from_io_with_path(thumb.display().to_string(), e))?;
-            removed_files.push(thumb.to_path_buf());
+        if unused {
+            match std::fs::remove_file(thumb) {
+                Ok(()) => removed_files.push(thumb.to_path_buf()),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => {
+                    return Err(EngineError::from_io_with_path(
+                        thumb.display().to_string(),
+                        e,
+                    ));
+                }
+            }
         }
         Ok(())
     }
