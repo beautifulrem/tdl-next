@@ -232,11 +232,18 @@ impl EngineHandle {
         .await
         .map_err(|e| EngineError::Io(format!("resolve download paths task panicked: {e}")))??;
         let paths_for_reg = resolved_paths.clone();
-        self.run_tracked_task(task_id, cancel, Some(&paths_for_reg), |task_cancel| {
-            self.inner
-                .kernel
-                .execute_download(req, task_id, resolved_paths, task_cancel)
-        })
+        let pause_on_cancel = req.pause_on_cancel;
+        self.run_tracked_task(
+            task_id,
+            cancel,
+            Some(&paths_for_reg),
+            pause_on_cancel,
+            |task_cancel| {
+                self.inner
+                    .kernel
+                    .execute_download(req, task_id, resolved_paths, task_cancel)
+            },
+        )
         .await
     }
 
@@ -248,7 +255,8 @@ impl EngineHandle {
     ) -> Result<UploadedFileHandle, EngineError> {
         let task_id = req.task_id.unwrap_or_default();
         req.task_id = Some(task_id);
-        self.run_tracked_task(task_id, cancel, None, |task_cancel| {
+        let pause_on_cancel = req.pause_on_cancel;
+        self.run_tracked_task(task_id, cancel, None, pause_on_cancel, |task_cancel| {
             self.inner.kernel.execute_upload(req, task_cancel)
         })
         .await
@@ -259,6 +267,7 @@ impl EngineHandle {
         task_id: TransferId,
         cancel: CancelToken,
         paths: Option<&StagingPaths>,
+        pause_on_cancel: bool,
         op: F,
     ) -> Result<T, EngineError>
     where
@@ -283,19 +292,21 @@ impl EngineHandle {
                 op.await
             }
         };
-        let mut check_canceled = res.is_err();
+        let mut check_err = res.is_err();
+        let is_canceled_err = matches!(&res, Err(EngineError::Canceled));
         let mut finalized_forced = false;
         loop {
             let forced = ctrl.force_cancel_terminal.load(Ordering::Acquire);
-            if (forced && !finalized_forced) || check_canceled {
+            if (forced && !finalized_forced) || check_err {
                 self.finalize_canceled_task(
                     task_id,
                     forced,
-                    check_canceled,
+                    is_canceled_err,
+                    pause_on_cancel,
                     registration.held_keys(),
                 )
                 .await;
-                check_canceled = false;
+                check_err = false;
                 finalized_forced |= forced;
             }
             if registration.try_release(&ctrl, finalized_forced) {
@@ -309,13 +320,11 @@ impl EngineHandle {
         &self,
         task_id: TransferId,
         forced: bool,
-        check_canceled: bool,
+        is_canceled_err: bool,
+        pause_on_cancel: bool,
         held_keys: &[DestCollisionKey],
     ) {
-        if !forced && !check_canceled {
-            return;
-        }
-        let Ok(Some(t)) = self.inner.storage.get_task(task_id).await else {
+        let Ok(Some(mut t)) = self.inner.storage.get_task(task_id).await else {
             return;
         };
         if forced && !t.state.is_terminal() {
@@ -338,6 +347,15 @@ impl EngineHandle {
                 .await
                 .is_ok()
             {
+                self.discard_staging(&t, held_keys).await;
+            }
+        } else if is_canceled_err && !t.state.is_terminal() {
+            let _ = self
+                .inner
+                .kernel
+                .handle_transfer_cancel::<()>(&mut t, pause_on_cancel)
+                .await;
+            if t.state == TransferState::Canceled {
                 self.discard_staging(&t, held_keys).await;
             }
         } else if t.state == TransferState::Canceled {

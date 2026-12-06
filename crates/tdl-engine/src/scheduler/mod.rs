@@ -152,6 +152,9 @@ impl TransferKernel {
         })
         .await
         .map_err(|e| EngineError::Io(format!("verify download paths task panicked: {e}")))??;
+        if cancel.is_cancelled() {
+            return Err(EngineError::Canceled);
+        }
         let now_ms = now_unix_ms();
 
         let mut task = self
@@ -407,7 +410,7 @@ impl TransferKernel {
         Ok(())
     }
 
-    pub(super) async fn handle_transfer_cancel<T>(
+    pub(crate) async fn handle_transfer_cancel<T>(
         &self,
         task: &mut TransferTask,
         pause_on_cancel: bool,
