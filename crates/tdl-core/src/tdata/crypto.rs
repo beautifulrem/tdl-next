@@ -1,12 +1,12 @@
 use std::fs;
-use std::io::Read;
+use std::io::{ErrorKind, Read};
 use std::path::Path;
 
 use pbkdf2::pbkdf2_hmac;
 use sha1::{Digest as _, Sha1};
 use sha2::Sha512;
 use tdl_protocol::{aes_ige_decrypt, aes_ige_encrypt, constant_time_eq};
-use zeroize::Zeroizing;
+use zeroize::{Zeroize as _, Zeroizing};
 
 use super::{MAX_TDF_FILE_BYTES, STRONG_ITERATIONS_COUNT, TDF_MAGIC};
 use crate::error::CoreError;
@@ -84,13 +84,58 @@ pub fn open_tdf_file(dir: &Path, logical_name: &str) -> Result<TdfFile, CoreErro
     let cap = (MAX_TDF_FILE_BYTES as u64).saturating_add(1);
     for suffix in ['0', '1', 's'] {
         let candidate = dir.join(format!("{logical_name}{suffix}"));
-        let file = match fs::File::open(&candidate) {
-            Ok(f) => f,
+        let meta = match fs::symlink_metadata(&candidate) {
+            Ok(m) => m,
+            Err(e) if e.kind() == ErrorKind::NotFound => {
+                if last_err.is_none() {
+                    last_err = Some(CoreError::Io(e.to_string()));
+                }
+                continue;
+            }
             Err(e) => {
-                last_err = Some(CoreError::Io(e.to_string()));
+                if !matches!(last_err, Some(CoreError::TdataError(_))) {
+                    last_err = Some(CoreError::Io(e.to_string()));
+                }
                 continue;
             }
         };
+        if meta.file_type().is_symlink() {
+            return Err(CoreError::TdataError(format!(
+                "refusing symlink TDF$ file '{}'",
+                candidate.display()
+            )));
+        }
+        if !meta.is_file() {
+            return Err(CoreError::TdataError(format!(
+                "TDF$ path '{}' is not a regular file",
+                candidate.display()
+            )));
+        }
+        let file = match fs::File::open(&candidate) {
+            Ok(f) => f,
+            Err(e) if e.kind() == ErrorKind::NotFound => {
+                if last_err.is_none() {
+                    last_err = Some(CoreError::Io(e.to_string()));
+                }
+                continue;
+            }
+            Err(e) => {
+                if !matches!(last_err, Some(CoreError::TdataError(_))) {
+                    last_err = Some(CoreError::Io(e.to_string()));
+                }
+                continue;
+            }
+        };
+        if !file
+            .metadata()
+            .map_err(|e| CoreError::Io(e.to_string()))?
+            .is_file()
+        {
+            return Err(CoreError::TdataError(format!(
+                "TDF$ path '{}' is not a regular file",
+                candidate.display()
+            )));
+        }
         let mut bytes = Vec::new();
         match file.take(cap).read_to_end(&mut bytes) {
             Ok(_) if bytes.len() > MAX_TDF_FILE_BYTES => {
@@ -103,7 +148,11 @@ pub fn open_tdf_file(dir: &Path, logical_name: &str) -> Result<TdfFile, CoreErro
                 Ok(tdf) => return Ok(tdf),
                 Err(e) => last_err = Some(e),
             },
-            Err(e) => last_err = Some(CoreError::Io(e.to_string())),
+            Err(e) => {
+                if !matches!(last_err, Some(CoreError::TdataError(_))) {
+                    last_err = Some(CoreError::Io(e.to_string()));
+                }
+            }
         }
     }
     Err(last_err.unwrap_or_else(|| {
@@ -124,9 +173,10 @@ pub fn create_local_key(passcode: &[u8], salt: &[u8]) -> Zeroizing<[u8; 256]> {
     hasher.update(salt);
     hasher.update(passcode);
     hasher.update(salt);
-    let mut hash0_buf = [0u8; 64];
-    hash0_buf.copy_from_slice(&hasher.finalize());
-    let hash0 = Zeroizing::new(hash0_buf);
+    let mut digest = hasher.finalize();
+    let mut hash0 = Zeroizing::new([0u8; 64]);
+    hash0.copy_from_slice(&digest);
+    digest.as_mut_slice().zeroize();
 
     let mut out = Zeroizing::new([0u8; 256]);
     pbkdf2_hmac::<Sha512>(hash0.as_ref(), salt, iters, out.as_mut());
@@ -142,6 +192,18 @@ pub fn create_legacy_local_key(passcode: &[u8], salt: &[u8]) -> Zeroizing<[u8; 2
     out
 }
 
+fn sha1_zeroizing(parts: &[&[u8]]) -> Zeroizing<[u8; 20]> {
+    let mut hasher = Sha1::new();
+    for part in parts {
+        hasher.update(part);
+    }
+    let mut digest = hasher.finalize();
+    let mut out = Zeroizing::new([0u8; 20]);
+    out.copy_from_slice(&digest);
+    digest.as_mut_slice().zeroize();
+    out
+}
+
 /// MTProto 1.0 `OldKeys` with `Server` direction (`x = 8`).
 fn derive_mtproto_v1_old_keys_server(
     local_key: &[u8; 256],
@@ -149,26 +211,14 @@ fn derive_mtproto_v1_old_keys_server(
 ) -> (Zeroizing<[u8; 32]>, Zeroizing<[u8; 32]>) {
     const X: usize = 8;
 
-    let mut sha1_a = Sha1::new();
-    sha1_a.update(msg_key);
-    sha1_a.update(&local_key[X..X + 32]);
-    let a = sha1_a.finalize();
-
-    let mut sha1_b = Sha1::new();
-    sha1_b.update(&local_key[32 + X..48 + X]);
-    sha1_b.update(msg_key);
-    sha1_b.update(&local_key[48 + X..64 + X]);
-    let b = sha1_b.finalize();
-
-    let mut sha1_c = Sha1::new();
-    sha1_c.update(&local_key[64 + X..96 + X]);
-    sha1_c.update(msg_key);
-    let c = sha1_c.finalize();
-
-    let mut sha1_d = Sha1::new();
-    sha1_d.update(msg_key);
-    sha1_d.update(&local_key[96 + X..128 + X]);
-    let d = sha1_d.finalize();
+    let a = sha1_zeroizing(&[msg_key, &local_key[X..X + 32]]);
+    let b = sha1_zeroizing(&[
+        &local_key[32 + X..48 + X],
+        msg_key,
+        &local_key[48 + X..64 + X],
+    ]);
+    let c = sha1_zeroizing(&[&local_key[64 + X..96 + X], msg_key]);
+    let d = sha1_zeroizing(&[msg_key, &local_key[96 + X..128 + X]]);
 
     let mut aes_key = Zeroizing::new([0u8; 32]);
     aes_key[0..8].copy_from_slice(&a[0..8]);
@@ -276,4 +326,37 @@ pub(super) fn compute_auth_key_id(auth_key: &[u8; 256]) -> i64 {
     let mut tail = [0u8; 8];
     tail.copy_from_slice(&digest[12..20]);
     i64::from_le_bytes(tail)
+}
+
+#[cfg(test)]
+mod tests {
+    use tempfile::tempdir;
+
+    use super::*;
+
+    #[test]
+    fn open_tdf_file_preserves_corruption_error_when_later_suffixes_missing() {
+        let dir = tempdir().expect("tempdir");
+        fs::write(dir.path().join("key_data0"), b"not-a-valid-tdf").expect("write corrupt");
+
+        let err = open_tdf_file(dir.path(), "key_data").expect_err("corrupt TDF must fail");
+        assert!(
+            matches!(err, CoreError::TdataError(_)),
+            "expected TdataError rather than NotFound from missing later suffix, got: {err:?}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn open_tdf_file_rejects_symlinks() {
+        use std::os::unix::fs::symlink;
+
+        let dir = tempdir().expect("tempdir");
+        let real = dir.path().join("real");
+        fs::write(&real, encode_tdf_file(b"payload", [1, 0, 0, 0])).expect("write real");
+        symlink(&real, dir.path().join("key_datas")).expect("symlink");
+
+        let err = open_tdf_file(dir.path(), "key_data").expect_err("symlink must be rejected");
+        assert!(matches!(err, CoreError::TdataError(_)), "got: {err:?}");
+    }
 }

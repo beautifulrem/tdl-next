@@ -408,9 +408,14 @@ fn walk_and_verify_contained(canon_base: &Path, segments: &[String]) -> Result<P
                         next.display()
                     )));
                 }
-                if idx == last_idx && meta.is_dir() {
+                if idx == last_idx && !meta.is_file() {
+                    let detail = if meta.is_dir() {
+                        "is a directory"
+                    } else {
+                        "is not a regular file"
+                    };
                     return Err(CoreError::UnsafePath(format!(
-                        "target path '{}' is a directory",
+                        "target path '{}' {detail}",
                         next.display()
                     )));
                 }
@@ -507,6 +512,13 @@ mod tests {
         ));
         assert!(matches!(
             SafePath::resolve_contained(&base, Path::new("file_link.bin")),
+            Err(CoreError::UnsafePath(_))
+        ));
+
+        let sock_path = base.join("ipc.sock");
+        let _listener = std::os::unix::net::UnixListener::bind(&sock_path).expect("bind socket");
+        assert!(matches!(
+            SafePath::resolve_contained(&base, Path::new("ipc.sock")),
             Err(CoreError::UnsafePath(_))
         ));
     }
