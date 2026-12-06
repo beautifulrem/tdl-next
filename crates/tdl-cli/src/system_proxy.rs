@@ -112,18 +112,8 @@ pub fn normalize(raw: &str) -> Option<String> {
     Some(url)
 }
 
-#[cfg_attr(
-    all(
-        not(target_os = "macos"),
-        not(all(unix, not(target_os = "macos"))),
-        not(test)
-    ),
-    expect(
-        dead_code,
-        reason = "used by macOS and Linux OS proxy backends and tests"
-    )
-)]
-fn format_host_port(host: &str, port: &str) -> String {
+/// Formats a host and port as `host:port`, bracketing bare IPv6 addresses.
+pub(crate) fn format_host_port(host: &str, port: impl std::fmt::Display) -> String {
     if host.contains(':') && !(host.starts_with('[') && host.ends_with(']')) {
         format!("[{host}]:{port}")
     } else {
@@ -212,8 +202,7 @@ fn os_proxy() -> Option<DetectedProxy> {
             &["get", &format!("org.gnome.system.proxy.{kind}"), "port"],
         )?;
         let port: u16 = port.trim().parse().ok().filter(|p| *p > 0)?;
-        (!host.is_empty())
-            .then(|| format!("{scheme}://{}", format_host_port(host, &port.to_string())))
+        (!host.is_empty()).then(|| format!("{scheme}://{}", format_host_port(host, port)))
     };
     let url = pick("socks", "socks5")
         .or_else(|| pick("https", "http"))

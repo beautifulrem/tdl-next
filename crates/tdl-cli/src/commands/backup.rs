@@ -28,7 +28,7 @@ pub async fn run_backup(
     let cancel = CancelToken::new();
     let (local_sig, _guard) = spawn_cancel_watcher(cancel.clone(), sig_num);
 
-    let passphrase = match (args.passphrase, args.encrypt) {
+    let passphrase = match (args.secret.passphrase, args.encrypt) {
         (Some(p), _) => Some(validate_non_empty_passphrase(Zeroizing::new(p))?),
         (None, true) => Some(validate_non_empty_passphrase(
             prompt_password_cancellable(
@@ -121,7 +121,7 @@ pub async fn run_recover(
 ) -> Result<CliExit, CliError> {
     let cancel = CancelToken::new();
     let (local_sig, _guard) = spawn_cancel_watcher(cancel.clone(), sig_num);
-    let passphrase = match args.passphrase {
+    let passphrase = match args.secret.passphrase {
         Some(p) => Some(validate_non_empty_passphrase(Zeroizing::new(p))?),
         None => {
             let probe_path = args.file.clone();

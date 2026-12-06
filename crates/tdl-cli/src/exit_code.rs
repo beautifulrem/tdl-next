@@ -143,7 +143,7 @@ impl CliError {
     }
 }
 
-pub fn engine_error_exit(err: &EngineError, interrupted_signal: Option<i32>) -> CliExit {
+fn engine_error_exit(err: &EngineError, interrupted_signal: Option<i32>) -> CliExit {
     match err {
         EngineError::Canceled => match interrupted_signal {
             Some(sig) => CliExit::from_signal(sig),

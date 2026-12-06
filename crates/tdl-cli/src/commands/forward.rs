@@ -69,6 +69,17 @@ pub async fn run(
     })
     .await?;
 
+    let json_summary = build_summary_json(summary);
+    if output.json || output.jsonl {
+        write_json(&output, &json_summary)?;
+    } else {
+        render_forward_text(&json_summary, &output)?;
+    }
+
+    Ok(CliExit::Ok)
+}
+
+fn build_summary_json(summary: tdl_engine::ForwardSummary) -> ForwardSummaryJson {
     let dry_run_items = summary
         .dry_run_items
         .into_iter()
@@ -86,7 +97,7 @@ pub async fn run(
         })
         .collect();
 
-    let json_summary = ForwardSummaryJson {
+    ForwardSummaryJson {
         forwarded_count: summary.forwarded_count,
         cloned_count: summary.cloned_count,
         dry_run_count: summary.dry_run_count,
@@ -94,60 +105,59 @@ pub async fn run(
         deleted_ids: summary.deleted_ids,
         sent_message_ids: summary.sent_message_ids,
         dry_run_items,
-    };
+    }
+}
 
-    if output.json || output.jsonl {
-        write_json(&output, &json_summary)?;
-    } else {
-        let paint = Paint::stdout(&output);
-        for item in &json_summary.dry_run_items {
-            let ids = item
-                .message_ids
-                .iter()
-                .map(ToString::to_string)
-                .collect::<Vec<_>>()
-                .join(",");
-            let thread_part = item
-                .topic_id
-                .map(|t| format!(", thread={t}"))
-                .unwrap_or_default();
-            write_stdout_line(&format!(
-                "{} from={} msgs=[{}] -> {} {}",
-                paint.ink("dry-run:", Ink::Dim),
-                item.from_peer_id,
-                ids,
-                paint.ink(&item.to_peer_label, Ink::Key),
-                paint.ink(
-                    &format!(
-                        "(peer={}{}, mode={}, silent={})",
-                        item.to_peer_id, thread_part, item.mode, item.silent
-                    ),
-                    Ink::Dim
-                )
-            ))?;
-        }
-        let sent = json_summary.forwarded_count + json_summary.cloned_count;
-        write_stdout_line(&paint.receipt(
-            Outcome::Ok,
-            &if sent == 0 && json_summary.dry_run_count > 0 {
-                format!(
-                    "Dry run: {} would be forwarded",
-                    count(json_summary.dry_run_count, "message")
-                )
-            } else {
-                format!("Forwarded {}", count(sent, "message"))
-            },
-            &[
-                nonzero(json_summary.cloned_count, |n| format!("{n} cloned")),
-                nonzero(json_summary.dry_run_count * usize::from(sent > 0), |n| {
-                    format!("{n} planned in dry run")
-                }),
-                nonzero(json_summary.skipped_deleted, |n| {
-                    format!("{n} deleted in Telegram")
-                }),
-            ],
+fn render_forward_text(
+    json_summary: &ForwardSummaryJson,
+    output: &OutputConfig,
+) -> Result<(), CliError> {
+    let paint = Paint::stdout(output);
+    for item in &json_summary.dry_run_items {
+        let ids = item
+            .message_ids
+            .iter()
+            .map(ToString::to_string)
+            .collect::<Vec<_>>()
+            .join(",");
+        let thread_part = item
+            .topic_id
+            .map(|t| format!(", thread={t}"))
+            .unwrap_or_default();
+        write_stdout_line(&format!(
+            "{} from={} msgs=[{}] -> {} {}",
+            paint.ink("dry-run:", Ink::Dim),
+            item.from_peer_id,
+            ids,
+            paint.ink(&item.to_peer_label, Ink::Key),
+            paint.ink(
+                &format!(
+                    "(peer={}{}, mode={}, silent={})",
+                    item.to_peer_id, thread_part, item.mode, item.silent
+                ),
+                Ink::Dim
+            )
         ))?;
     }
-
-    Ok(CliExit::Ok)
+    let sent = json_summary.forwarded_count + json_summary.cloned_count;
+    write_stdout_line(&paint.receipt(
+        Outcome::Ok,
+        &if sent == 0 && json_summary.dry_run_count > 0 {
+            format!(
+                "Dry run: {} would be forwarded",
+                count(json_summary.dry_run_count, "message")
+            )
+        } else {
+            format!("Forwarded {}", count(sent, "message"))
+        },
+        &[
+            nonzero(json_summary.cloned_count, |n| format!("{n} cloned")),
+            nonzero(json_summary.dry_run_count * usize::from(sent > 0), |n| {
+                format!("{n} planned in dry run")
+            }),
+            nonzero(json_summary.skipped_deleted, |n| {
+                format!("{n} deleted in Telegram")
+            }),
+        ],
+    ))
 }

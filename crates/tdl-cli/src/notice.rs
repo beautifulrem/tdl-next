@@ -52,10 +52,10 @@ pub(crate) fn command_allows_notice(cmd: &Commands) -> bool {
         // `ls -o json|jsonl` is output for a script, like the global `--json`.
         Commands::Account(AccountArgs {
             command: AccountCommands::Ls(ls),
-        }) => ls.output == TableOutputFormat::Table,
+        }) => ls.format.output == TableOutputFormat::Table,
         Commands::Chat(ChatArgs {
             command: ChatCommands::Ls(ls),
-        }) => ls.output == TableOutputFormat::Table,
+        }) => ls.format.output == TableOutputFormat::Table,
         Commands::Login(_)
         | Commands::Account(_)
         | Commands::Logout(_)

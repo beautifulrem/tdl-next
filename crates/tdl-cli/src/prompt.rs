@@ -54,128 +54,145 @@ async fn prompt_input_cancellable(
     }
     crate::connecting::retire();
 
-    let prompt_owned = prompt.to_string();
-
     if io::stdin().is_terminal() {
-        let cancel_token = cancel.clone();
-        let res = tokio::task::spawn_blocking(move || -> Result<PromptLine, CliError> {
-            let raw = RawModeGuard::enter()?;
-            {
-                let mut err = io::stderr().lock();
-                err.write_all(prompt_owned.as_bytes())?;
-                err.flush()?;
-            }
-            let mut buf = Zeroizing::new(String::new());
-            loop {
-                if cancel_token.is_cancelled() {
-                    finish_raw_tty_prompt(raw);
-                    return Err(CliError::Engine(EngineError::Canceled));
-                }
-                if !event::poll(Duration::from_millis(50))? {
-                    continue;
-                }
-                match event::read()? {
-                    Event::Key(key) if key.kind != KeyEventKind::Release => {
-                        if key.modifiers.contains(KeyModifiers::CONTROL) {
-                            match key.code {
-                                KeyCode::Char('c' | 'C') => {
-                                    finish_raw_tty_prompt(raw);
-                                    return Err(CliError::Signal(2));
-                                }
-                                KeyCode::Char('d' | 'D') if buf.is_empty() => {
-                                    finish_raw_tty_prompt(raw);
-                                    return Ok(None);
-                                }
-                                _ => {}
-                            }
-                            continue;
-                        }
-                        if key.modifiers.contains(KeyModifiers::ALT) {
-                            continue;
-                        }
-                        match key.code {
-                            KeyCode::Enter => {
-                                finish_raw_tty_prompt(raw);
-                                return Ok(Some(buf));
-                            }
-                            KeyCode::Backspace => {
-                                if let Some(ch) = buf.pop()
-                                    && echo
-                                {
-                                    let cols = backspace_erase_cols(ch);
-                                    let mut err = io::stderr().lock();
-                                    for _ in 0..cols {
-                                        let _ = err.write_all(b"\x08 \x08");
-                                    }
-                                    let _ = err.flush();
-                                }
-                            }
-                            KeyCode::Char(c) => {
-                                buf.push(c);
-                                if echo {
-                                    let mut encoded = [0u8; 4];
-                                    let bytes = c.encode_utf8(&mut encoded).as_bytes();
-                                    let mut err = io::stderr().lock();
-                                    err.write_all(bytes)?;
-                                    err.flush()?;
-                                }
-                            }
-                            KeyCode::Esc if !echo => {
-                                finish_raw_tty_prompt(raw);
-                                return Err(CliError::Signal(2));
-                            }
-                            _ => {}
-                        }
-                    }
-                    _ => {}
-                }
-            }
-        })
-        .await
-        .map_err(|e| CliError::General(format!("interactive prompt task failed: {e}")))?;
-
-        res.map_err(|e| map_cancel_err(e, sig_num))
+        prompt_tty_raw(prompt.to_string(), echo, cancel, sig_num).await
     } else {
+        prompt_non_tty_line(prompt, echo, cancel, sig_num).await
+    }
+}
+
+async fn prompt_tty_raw(
+    prompt_owned: String,
+    echo: bool,
+    cancel: &CancelToken,
+    sig_num: &AtomicI32,
+) -> Result<PromptLine, CliError> {
+    let cancel_token = cancel.clone();
+    let res = tokio::task::spawn_blocking(move || -> Result<PromptLine, CliError> {
+        let raw = RawModeGuard::enter()?;
         {
             let mut err = io::stderr().lock();
             err.write_all(prompt_owned.as_bytes())?;
             err.flush()?;
         }
-        let thread_name = if echo {
-            "tdln-prompt-line"
-        } else {
-            "tdln-prompt-password"
-        };
-        let (tx, rx) = tokio::sync::oneshot::channel::<Result<PromptLine, CliError>>();
-        std::thread::Builder::new()
-            .name(thread_name.to_string())
-            .spawn(move || {
-                let res = (|| -> Result<PromptLine, CliError> {
-                    let mut buf = Zeroizing::new(String::new());
-                    if io::stdin().lock().read_line(&mut buf)? == 0 {
-                        let mut err = io::stderr().lock();
-                        let _ = err.write_all(b"\n");
-                        let _ = err.flush();
+        let mut buf = Zeroizing::new(String::new());
+        loop {
+            if cancel_token.is_cancelled() {
+                finish_raw_tty_prompt(raw);
+                return Err(CliError::Engine(EngineError::Canceled));
+            }
+            if !event::poll(Duration::from_millis(50))? {
+                continue;
+            }
+            let Event::Key(key) = event::read()? else {
+                continue;
+            };
+            if key.kind == KeyEventKind::Release {
+                continue;
+            }
+            if key.modifiers.contains(KeyModifiers::CONTROL) {
+                match key.code {
+                    KeyCode::Char('c' | 'C') => {
+                        finish_raw_tty_prompt(raw);
+                        return Err(CliError::Signal(2));
+                    }
+                    KeyCode::Char('d' | 'D') if buf.is_empty() => {
+                        finish_raw_tty_prompt(raw);
                         return Ok(None);
                     }
-                    while buf.ends_with('\n') || buf.ends_with('\r') {
-                        buf.pop();
+                    _ => {}
+                }
+                continue;
+            }
+            if key.modifiers.contains(KeyModifiers::ALT) {
+                continue;
+            }
+            match key.code {
+                KeyCode::Enter => {
+                    finish_raw_tty_prompt(raw);
+                    return Ok(Some(buf));
+                }
+                KeyCode::Backspace => {
+                    if let Some(ch) = buf.pop()
+                        && echo
+                    {
+                        let cols = backspace_erase_cols(ch);
+                        let mut err = io::stderr().lock();
+                        for _ in 0..cols {
+                            let _ = err.write_all(b"\x08 \x08");
+                        }
+                        let _ = err.flush();
                     }
-                    Ok(Some(buf))
-                })();
-                let _ = tx.send(res);
-            })?;
-
-        tokio::select! {
-            biased;
-            () = cancel.cancelled() => Err(cancel_error(sig_num)),
-            recv = rx => match recv {
-                Ok(res) => res.map_err(|e| map_cancel_err(e, sig_num)),
-                Err(_) => Err(CliError::General(
-                    "interactive prompt thread terminated unexpectedly".to_string(),
-                )),
-            },
+                }
+                KeyCode::Char(c) => {
+                    buf.push(c);
+                    if echo {
+                        let mut encoded = [0u8; 4];
+                        let bytes = c.encode_utf8(&mut encoded).as_bytes();
+                        let mut err = io::stderr().lock();
+                        err.write_all(bytes)?;
+                        err.flush()?;
+                    }
+                }
+                KeyCode::Esc if !echo => {
+                    finish_raw_tty_prompt(raw);
+                    return Err(CliError::Signal(2));
+                }
+                _ => {}
+            }
         }
+    })
+    .await
+    .map_err(|e| CliError::General(format!("interactive prompt task failed: {e}")))?;
+
+    res.map_err(|e| map_cancel_err(e, sig_num))
+}
+
+async fn prompt_non_tty_line(
+    prompt: &str,
+    echo: bool,
+    cancel: &CancelToken,
+    sig_num: &AtomicI32,
+) -> Result<PromptLine, CliError> {
+    {
+        let mut err = io::stderr().lock();
+        err.write_all(prompt.as_bytes())?;
+        err.flush()?;
+    }
+    let thread_name = if echo {
+        "tdln-prompt-line"
+    } else {
+        "tdln-prompt-password"
+    };
+    let (tx, rx) = tokio::sync::oneshot::channel::<Result<PromptLine, CliError>>();
+    std::thread::Builder::new()
+        .name(thread_name.to_string())
+        .spawn(move || {
+            let res = (|| -> Result<PromptLine, CliError> {
+                let mut buf = Zeroizing::new(String::new());
+                if io::stdin().lock().read_line(&mut buf)? == 0 {
+                    let mut err = io::stderr().lock();
+                    let _ = err.write_all(b"\n");
+                    let _ = err.flush();
+                    return Ok(None);
+                }
+                while buf.ends_with('\n') || buf.ends_with('\r') {
+                    buf.pop();
+                }
+                Ok(Some(buf))
+            })();
+            let _ = tx.send(res);
+        })?;
+
+    tokio::select! {
+        biased;
+        () = cancel.cancelled() => Err(cancel_error(sig_num)),
+        recv = rx => match recv {
+            Ok(res) => res.map_err(|e| map_cancel_err(e, sig_num)),
+            Err(_) => Err(CliError::General(
+                "interactive prompt thread terminated unexpectedly".to_string(),
+            )),
+        },
     }
 }
 
@@ -245,6 +262,94 @@ pub async fn prompt_confirm_cancellable(
         .unwrap_or(false))
 }
 
+fn abort_select_prompt(raw: RawModeGuard, cursor: CursorHideGuard) {
+    drop(raw);
+    drop(cursor);
+    let mut err = io::stderr().lock();
+    let _ = err.write_all(b"\n");
+    let _ = err.flush();
+}
+
+fn select_tdata_tty(
+    accounts: &[TdataAccountSummary],
+    cancel_token: &CancelToken,
+) -> Result<TdataAccountSelector, CliError> {
+    let cursor = CursorHideGuard::new(true);
+    let raw = RawModeGuard::enter()?;
+    let mut selected: usize = 0;
+
+    let draw = |selected: usize, prev_lines: usize| -> Result<usize, CliError> {
+        let mut err = io::stderr().lock();
+        if prev_lines > 0 {
+            write!(err, "\x1b[{prev_lines}A\r\x1b[J")?;
+        }
+        write!(
+            err,
+            "Select Telegram Desktop account (Up/Down + Enter):\r\n"
+        )?;
+        for (i, acc) in accounts.iter().enumerate() {
+            let marker = if i == selected { ">" } else { " " };
+            write!(
+                err,
+                "{marker} [{}] user_id={} (dc={}, index={})\r\n",
+                i + 1,
+                acc.user_id,
+                acc.main_dc,
+                acc.index
+            )?;
+        }
+        err.flush()?;
+        Ok(accounts.len() + 1)
+    };
+
+    let mut rendered_lines = draw(selected, 0)?;
+
+    loop {
+        if cancel_token.is_cancelled() {
+            abort_select_prompt(raw, cursor);
+            return Err(CliError::Engine(EngineError::Canceled));
+        }
+        if !event::poll(Duration::from_millis(50))? {
+            continue;
+        }
+        let Event::Key(key) = event::read()? else {
+            continue;
+        };
+        if key.kind == KeyEventKind::Release {
+            continue;
+        }
+        if key.modifiers.contains(KeyModifiers::CONTROL)
+            && matches!(key.code, KeyCode::Char('c' | 'C'))
+        {
+            abort_select_prompt(raw, cursor);
+            return Err(CliError::Signal(2));
+        }
+        match key.code {
+            KeyCode::Down | KeyCode::Char('j') => {
+                selected = (selected + 1) % accounts.len();
+                rendered_lines = draw(selected, rendered_lines)?;
+            }
+            KeyCode::Up | KeyCode::Char('k') => {
+                selected = (selected + accounts.len() - 1) % accounts.len();
+                rendered_lines = draw(selected, rendered_lines)?;
+            }
+            KeyCode::Enter => return Ok(TdataAccountSelector::ByIndex(accounts[selected].index)),
+            KeyCode::Char(c) if c.is_ascii_digit() => {
+                if let Some(idx) = c.to_digit(10).map(|d| d as usize)
+                    && (1..=accounts.len()).contains(&idx)
+                {
+                    return Ok(TdataAccountSelector::ByIndex(accounts[idx - 1].index));
+                }
+            }
+            KeyCode::Esc => {
+                abort_select_prompt(raw, cursor);
+                return Err(CliError::Signal(2));
+            }
+            _ => {}
+        }
+    }
+}
+
 /// Interactive account selector for Telegram Desktop `tdata` import with cooperative cancellation.
 pub async fn select_tdata_account_cancellable(
     accounts: &[TdataAccountSummary],
@@ -285,106 +390,9 @@ pub async fn select_tdata_account_cancellable(
     }
 
     let cancel_token = cancel.clone();
-    let res = tokio::task::spawn_blocking(move || -> Result<TdataAccountSelector, CliError> {
-        let cursor = CursorHideGuard::new(true);
-        let raw = RawModeGuard::enter()?;
-        let mut selected: usize = 0;
-        let mut rendered_lines: usize = 0;
-
-        let draw = |selected: usize, prev_lines: usize| -> Result<usize, CliError> {
-            let mut err = io::stderr().lock();
-            if prev_lines > 0 {
-                write!(err, "\x1b[{prev_lines}A\r\x1b[J")?;
-            }
-            write!(
-                err,
-                "Select Telegram Desktop account (Up/Down + Enter):\r\n"
-            )?;
-            for (i, acc) in accounts_owned.iter().enumerate() {
-                let marker = if i == selected { ">" } else { " " };
-                write!(
-                    err,
-                    "{marker} [{}] user_id={} (dc={}, index={})\r\n",
-                    i + 1,
-                    acc.user_id,
-                    acc.main_dc,
-                    acc.index
-                )?;
-            }
-            err.flush()?;
-            Ok(accounts_owned.len() + 1)
-        };
-
-        rendered_lines = draw(selected, rendered_lines)?;
-
-        loop {
-            if cancel_token.is_cancelled() {
-                drop(raw);
-                drop(cursor);
-                let mut err = io::stderr().lock();
-                let _ = err.write_all(b"\n");
-                let _ = err.flush();
-                return Err(CliError::Engine(EngineError::Canceled));
-            }
-            if !event::poll(Duration::from_millis(50))? {
-                continue;
-            }
-            if let Event::Key(key) = event::read()?
-                && key.kind != KeyEventKind::Release
-            {
-                if key.modifiers.contains(KeyModifiers::CONTROL)
-                    && matches!(key.code, KeyCode::Char('c' | 'C'))
-                {
-                    drop(raw);
-                    drop(cursor);
-                    let mut err = io::stderr().lock();
-                    let _ = err.write_all(b"\n");
-                    let _ = err.flush();
-                    return Err(CliError::Signal(2));
-                }
-                match key.code {
-                    KeyCode::Down | KeyCode::Char('j') => {
-                        selected = (selected + 1) % accounts_owned.len();
-                        rendered_lines = draw(selected, rendered_lines)?;
-                    }
-                    KeyCode::Up | KeyCode::Char('k') => {
-                        selected = (selected + accounts_owned.len() - 1) % accounts_owned.len();
-                        rendered_lines = draw(selected, rendered_lines)?;
-                    }
-                    KeyCode::Enter => {
-                        drop(raw);
-                        drop(cursor);
-                        return Ok(TdataAccountSelector::ByIndex(
-                            accounts_owned[selected].index,
-                        ));
-                    }
-                    KeyCode::Char(c) if c.is_ascii_digit() => {
-                        if let Some(d) = c.to_digit(10) {
-                            let idx = d as usize;
-                            if (1..=accounts_owned.len()).contains(&idx) {
-                                drop(raw);
-                                drop(cursor);
-                                return Ok(TdataAccountSelector::ByIndex(
-                                    accounts_owned[idx - 1].index,
-                                ));
-                            }
-                        }
-                    }
-                    KeyCode::Esc => {
-                        drop(raw);
-                        drop(cursor);
-                        let mut err = io::stderr().lock();
-                        let _ = err.write_all(b"\n");
-                        let _ = err.flush();
-                        return Err(CliError::Signal(2));
-                    }
-                    _ => {}
-                }
-            }
-        }
-    })
-    .await
-    .map_err(|e| CliError::General(format!("interactive prompt task failed: {e}")))?;
+    let res = tokio::task::spawn_blocking(move || select_tdata_tty(&accounts_owned, &cancel_token))
+        .await
+        .map_err(|e| CliError::General(format!("interactive prompt task failed: {e}")))?;
 
     res.map_err(|e| map_cancel_err(e, sig_num))
 }

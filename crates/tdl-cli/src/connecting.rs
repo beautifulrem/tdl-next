@@ -256,11 +256,10 @@ fn proxy_endpoint(raw: &str) -> Option<String> {
             host, port, tls, ..
         } => (if *tls { "https" } else { "http" }, host.as_str(), *port),
     };
-    Some(if host.contains(':') {
-        format!("{scheme}://[{host}]:{port}")
-    } else {
-        format!("{scheme}://{host}:{port}")
-    })
+    Some(format!(
+        "{scheme}://{}",
+        crate::system_proxy::format_host_port(host, port)
+    ))
 }
 
 #[cfg(test)]

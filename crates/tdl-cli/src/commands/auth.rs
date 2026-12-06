@@ -316,13 +316,7 @@ pub async fn run_account(
             )
             .await?;
 
-            let fmt = if output.json {
-                TableOutputFormat::Json
-            } else if output.jsonl {
-                TableOutputFormat::Jsonl
-            } else {
-                ls_args.output
-            };
+            let fmt = ls_args.format.resolve(output);
 
             let rendered = match fmt {
                 TableOutputFormat::Table => format_accounts_table(&accounts),

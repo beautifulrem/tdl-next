@@ -42,8 +42,8 @@ pub async fn run(
         let opts = UploadOptions {
             namespace: boot_app.namespace,
             paths: args.paths,
-            include_exts: args.include,
-            exclude_exts: args.exclude,
+            include_exts: args.ext_filter.include,
+            exclude_exts: args.ext_filter.exclude,
             chat: args.chat,
             topic_id: args.topic,
             caption: args.caption,

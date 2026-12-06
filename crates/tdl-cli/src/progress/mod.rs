@@ -20,7 +20,8 @@ use render::format_buffer_lines_with;
 pub use render::{
     InlineArea, InlineBuffer, clamp_inline_area, format_buffer_lines, render_inline_to_buffer,
 };
-pub use state::{InlineProgressState, LogKind, LogLine};
+pub use state::InlineProgressState;
+use state::{LogKind, LogLine};
 pub(crate) use sys::stderr_terminal_size;
 
 /// Options controlling `F27` inline progress rendering.

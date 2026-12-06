@@ -12,15 +12,7 @@ use crate::exit_code::{CliError, CliExit, tui_exit_to_cli};
 use crate::notice::current_channel;
 use crate::output::OutputConfig;
 
-pub async fn run(
-    args: TuiArgs,
-    app: AppConfig,
-    output: OutputConfig,
-    sig_num: Arc<AtomicI32>,
-) -> Result<CliExit, CliError> {
-    // Validate interactive TTY upfront before opening SQLite, OS keychain, or MTProto sockets.
-    ensure_tty()?;
-
+fn build_tui_config(args: TuiArgs, app: &AppConfig, output: OutputConfig) -> TuiConfig {
     let initial_view = match args.view {
         Some(TuiViewArg::Transfers) | None => TuiView::Transfers,
         Some(TuiViewArg::Queue) => TuiView::Queue,
@@ -29,13 +21,43 @@ pub async fn run(
         Some(TuiViewArg::Network) => TuiView::Network,
         Some(TuiViewArg::Accounts) => TuiView::Accounts,
     };
-
     let color_mode = match args.color {
         TuiColorArg::Auto if output.no_color || output.term_dumb => TuiColorMode::Mono,
         TuiColorArg::Auto => TuiColorMode::Auto,
         TuiColorArg::Color => TuiColorMode::Color,
         TuiColorArg::Mono => TuiColorMode::Mono,
     };
+    // The TUI checks in-process: a session outlives the check, unlike a one-shot command.
+    let update_notifier = (!update_check_disabled_by_env(|key| std::env::var(key).ok()))
+        .then(|| {
+            UpdateNotifier::new(
+                crate::notice::app_for_update(app),
+                env!("CARGO_PKG_VERSION"),
+                current_channel(),
+            )
+        })
+        .filter(UpdateNotifier::applies);
+
+    TuiConfig {
+        namespace: app.namespace.clone(),
+        initial_view,
+        color_mode,
+        download_dir: args.dir,
+        mouse_enabled: !args.no_mouse,
+        animations: !args.no_animation,
+        update_notifier,
+        ..TuiConfig::default()
+    }
+}
+
+pub async fn run(
+    args: TuiArgs,
+    app: AppConfig,
+    output: OutputConfig,
+    sig_num: Arc<AtomicI32>,
+) -> Result<CliExit, CliError> {
+    // Validate interactive TTY upfront before opening SQLite, OS keychain, or MTProto sockets.
+    ensure_tty()?;
 
     let configured_ntp = app.ntp_server.clone();
     let boot_cancel = CancelToken::new();
@@ -55,28 +77,7 @@ pub async fn run(
         return Err(CliError::Signal(sig));
     }
 
-    // The TUI checks in-process: a session outlives the check, unlike a one-shot command.
-    let update_notifier = (!update_check_disabled_by_env(|key| std::env::var(key).ok()))
-        .then(|| {
-            UpdateNotifier::new(
-                crate::notice::app_for_update(&app),
-                env!("CARGO_PKG_VERSION"),
-                current_channel(),
-            )
-        })
-        .filter(UpdateNotifier::applies);
-
-    let tui_cfg = TuiConfig {
-        namespace: app.namespace,
-        initial_view,
-        color_mode,
-        download_dir: args.dir,
-        mouse_enabled: !args.no_mouse,
-        animations: !args.no_animation,
-        update_notifier,
-        ..TuiConfig::default()
-    };
-
+    let tui_cfg = build_tui_config(args, &app, output);
     let engine_arc = Arc::new(boot.engine);
     let backend_arc = boot.backend;
     // Independent token: engine `cancel_all` during namespace switches must not end the TUI.
@@ -110,11 +111,7 @@ pub async fn run(
 
     match res {
         Ok(TuiExit::Clean) => {
-            if let Some(sig) = interrupted_signal(&local_sig) {
-                Ok(CliExit::from_signal(sig))
-            } else {
-                Ok(CliExit::Ok)
-            }
+            Ok(interrupted_signal(&local_sig).map_or(CliExit::Ok, CliExit::from_signal))
         }
         Ok(exit) => Ok(tui_exit_to_cli(exit)),
         Err(err) => Err(CliError::Tui(err)),

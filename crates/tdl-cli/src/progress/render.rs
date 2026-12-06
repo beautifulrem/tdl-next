@@ -25,7 +25,7 @@ impl InlineArea {
 
 /// One rendered line: plain text, which all width math runs on, plus inked byte ranges.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
-pub struct Row {
+pub(super) struct Row {
     text: String,
     inks: Vec<(usize, usize, Ink)>,
 }

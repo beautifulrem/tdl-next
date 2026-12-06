@@ -18,148 +18,156 @@ pub fn run(
     let ext_root = app.data_dir.join("extensions");
 
     match args.command {
-        ExtensionCommands::List => {
-            let mut found = Vec::new();
-            if ext_root.is_dir() {
-                let entries = fs::read_dir(&ext_root)?;
-                for entry in entries {
-                    let entry = entry?;
-                    let meta = fs::symlink_metadata(entry.path())?;
-                    if meta.file_type().is_symlink() {
-                        continue;
-                    }
-                    if let Some(name) = entry.file_name().to_str() {
-                        found.push(name.to_string());
-                    }
-                }
-            }
-            found.sort();
-
-            if output.json || output.jsonl {
-                let payload = serde_json::json!({
-                    "deprecated": true,
-                    "execution_blocked": true,
-                    "extensions_dir": ext_root.display().to_string(),
-                    "legacy_entries": found,
-                    "guidance": DEPRECATION_NOTICE,
-                });
-                write_json(&output, &payload)?;
-            } else {
-                write_stdout_line(DEPRECATION_NOTICE)?;
-                if found.is_empty() {
-                    write_stdout_line("No legacy extensions found.")?;
-                } else {
-                    write_stdout_line(
-                        "Legacy extension directories (read-only; execution disabled):",
-                    )?;
-                    for name in found {
-                        write_stdout_line(&format!("  - {name}"))?;
-                    }
-                }
-            }
-            Ok(CliExit::Ok)
-        }
+        ExtensionCommands::List => run_list(&ext_root, &output),
         ExtensionCommands::Install(inst) => {
             for target in &inst.targets {
                 validate_extension_target_no_traversal(target)?;
             }
-            if output.json || output.jsonl {
-                let payload = serde_json::json!({
-                    "action": "install",
-                    "targets": inst.targets,
-                    "dry_run": args.dry_run,
-                    "deprecated": true,
-                    "execution_blocked": true,
-                    "blocked": true,
-                    "guidance": DEPRECATION_NOTICE,
-                });
-                write_json(&output, &payload)?;
-                return Ok(if args.dry_run {
-                    CliExit::Ok
-                } else {
-                    CliExit::General
-                });
-            }
-            if args.dry_run {
-                write_stdout_line(&format!(
-                    "[dry-run] Extension install is blocked/deprecated in TDL Next ({}). No files modified. {DEPRECATION_NOTICE}",
-                    inst.targets.join(", ")
-                ))?;
-                return Ok(CliExit::Ok);
-            }
-            write_stderr_line(&format!(
-                "blocked: unsigned extension install for '{}' is disabled in TDL Next. {DEPRECATION_NOTICE}",
-                inst.targets.join(", ")
-            ))?;
-            Ok(CliExit::General)
+            let joined = inst.targets.join(", ");
+            report_blocked_action(
+                "install",
+                "targets",
+                &inst.targets,
+                args.dry_run,
+                &format!(
+                    "[dry-run] Extension install is blocked/deprecated in TDL Next ({joined}). No files modified. {DEPRECATION_NOTICE}"
+                ),
+                &format!(
+                    "blocked: unsigned extension install for '{joined}' is disabled in TDL Next. {DEPRECATION_NOTICE}"
+                ),
+                &output,
+            )
         }
         ExtensionCommands::Upgrade(upg) => {
             for name in &upg.names {
                 validate_extension_name_segment(name)?;
             }
-            if output.json || output.jsonl {
-                let payload = serde_json::json!({
-                    "action": "upgrade",
-                    "names": upg.names,
-                    "dry_run": args.dry_run,
-                    "deprecated": true,
-                    "execution_blocked": true,
-                    "blocked": true,
-                    "guidance": DEPRECATION_NOTICE,
-                });
-                write_json(&output, &payload)?;
-                return Ok(if args.dry_run {
-                    CliExit::Ok
-                } else {
-                    CliExit::General
-                });
-            }
-            if args.dry_run {
-                write_stdout_line(&format!(
+            report_blocked_action(
+                "upgrade",
+                "names",
+                &upg.names,
+                args.dry_run,
+                &format!(
                     "[dry-run] Extension upgrade is blocked/deprecated in TDL Next. No files modified. {DEPRECATION_NOTICE}"
-                ))?;
-                return Ok(CliExit::Ok);
-            }
-            write_stderr_line(&format!(
-                "blocked: unsigned extension upgrade is disabled in TDL Next. {DEPRECATION_NOTICE}"
-            ))?;
-            Ok(CliExit::General)
+                ),
+                &format!(
+                    "blocked: unsigned extension upgrade is disabled in TDL Next. {DEPRECATION_NOTICE}"
+                ),
+                &output,
+            )
         }
-        ExtensionCommands::Remove(rem) => {
-            for name in &rem.names {
-                validate_extension_name_segment(name)?;
+        ExtensionCommands::Remove(rem) => run_remove(&ext_root, &rem.names, args.dry_run, &output),
+    }
+}
+
+fn run_list(ext_root: &Path, output: &OutputConfig) -> Result<CliExit, CliError> {
+    let mut found = Vec::new();
+    if ext_root.is_dir() {
+        for entry in fs::read_dir(ext_root)? {
+            let entry = entry?;
+            let meta = fs::symlink_metadata(entry.path())?;
+            if !meta.file_type().is_symlink()
+                && let Some(name) = entry.file_name().to_str()
+            {
+                found.push(name.to_string());
             }
-            if !args.dry_run {
-                for name in &rem.names {
-                    remove_legacy_extension_dir(&ext_root, name)?;
-                }
-            }
-            if output.json || output.jsonl {
-                let payload = serde_json::json!({
-                    "action": "remove",
-                    "names": rem.names,
-                    "dry_run": args.dry_run,
-                    "removed": !args.dry_run,
-                    "deprecated": true,
-                    "guidance": DEPRECATION_NOTICE,
-                });
-                write_json(&output, &payload)?;
-                return Ok(CliExit::Ok);
-            }
-            if args.dry_run {
-                write_stdout_line(&format!(
-                    "[dry-run] Would remove legacy extension(s): {}. {DEPRECATION_NOTICE}",
-                    rem.names.join(", ")
-                ))?;
-                return Ok(CliExit::Ok);
-            }
-            write_stdout_line(&format!(
-                "Removed legacy extension(s): {}. {DEPRECATION_NOTICE}",
-                rem.names.join(", ")
-            ))?;
-            Ok(CliExit::Ok)
         }
     }
+    found.sort();
+
+    if output.json || output.jsonl {
+        let payload = serde_json::json!({
+            "deprecated": true,
+            "execution_blocked": true,
+            "extensions_dir": ext_root.display().to_string(),
+            "legacy_entries": found,
+            "guidance": DEPRECATION_NOTICE,
+        });
+        write_json(output, &payload)?;
+    } else {
+        write_stdout_line(DEPRECATION_NOTICE)?;
+        if found.is_empty() {
+            write_stdout_line("No legacy extensions found.")?;
+        } else {
+            write_stdout_line("Legacy extension directories (read-only; execution disabled):")?;
+            for name in found {
+                write_stdout_line(&format!("  - {name}"))?;
+            }
+        }
+    }
+    Ok(CliExit::Ok)
+}
+
+fn report_blocked_action(
+    action: &str,
+    items_key: &str,
+    items: &[String],
+    dry_run: bool,
+    dry_msg: &str,
+    err_msg: &str,
+    output: &OutputConfig,
+) -> Result<CliExit, CliError> {
+    if output.json || output.jsonl {
+        let mut payload = serde_json::json!({
+            "action": action,
+            "dry_run": dry_run,
+            "deprecated": true,
+            "execution_blocked": true,
+            "blocked": true,
+            "guidance": DEPRECATION_NOTICE,
+        });
+        if let Some(obj) = payload.as_object_mut() {
+            obj.insert(items_key.to_string(), serde_json::json!(items));
+        }
+        write_json(output, &payload)?;
+    } else if dry_run {
+        write_stdout_line(dry_msg)?;
+    } else {
+        write_stderr_line(err_msg)?;
+    }
+    Ok(if dry_run {
+        CliExit::Ok
+    } else {
+        CliExit::General
+    })
+}
+
+fn run_remove(
+    ext_root: &Path,
+    names: &[String],
+    dry_run: bool,
+    output: &OutputConfig,
+) -> Result<CliExit, CliError> {
+    for name in names {
+        validate_extension_name_segment(name)?;
+    }
+    if !dry_run {
+        for name in names {
+            remove_legacy_extension_dir(ext_root, name)?;
+        }
+    }
+    if output.json || output.jsonl {
+        let payload = serde_json::json!({
+            "action": "remove",
+            "names": names,
+            "dry_run": dry_run,
+            "removed": !dry_run,
+            "deprecated": true,
+            "guidance": DEPRECATION_NOTICE,
+        });
+        write_json(output, &payload)?;
+    } else if dry_run {
+        write_stdout_line(&format!(
+            "[dry-run] Would remove legacy extension(s): {}. {DEPRECATION_NOTICE}",
+            names.join(", ")
+        ))?;
+    } else {
+        write_stdout_line(&format!(
+            "Removed legacy extension(s): {}. {DEPRECATION_NOTICE}",
+            names.join(", ")
+        ))?;
+    }
+    Ok(CliExit::Ok)
 }
 
 pub fn handle_external_subcommand(ext_args: &[OsString], app: &AppConfig) -> CliError {

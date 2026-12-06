@@ -25,7 +25,6 @@ pub async fn run(
         return set_notify(switch == NotifySwitch::On, &app, &output);
     }
     let channel = current_channel();
-
     let cancel = CancelToken::new();
     let (local_sig, _guard) = spawn_cancel_watcher(cancel.clone(), sig_num);
 
@@ -36,130 +35,14 @@ pub async fn run(
         ..UpdateOptions::default()
     };
 
-    let res: Result<CliExit, CliError> = async {
-        if args.dry_run {
-            let check =
-                run_cancellable(&cancel, &local_sig, check_update(&app, opts, &cancel)).await?;
-            if output.json || output.jsonl {
-                write_json(&output, &check)?;
-            } else {
-                let paint = Paint::stdout(&output);
-                let headline = if check.update_available {
-                    format!(
-                        "Update available: {} -> {}",
-                        check.current_version, check.latest_version
-                    )
-                } else {
-                    format!("Up to date at {}", check.current_version)
-                };
-                let outcome = if check.update_available {
-                    Outcome::Partial
-                } else {
-                    Outcome::Ok
-                };
-                let mut fields = format!(
-                    "Current: {}\nLatest: {}\nAsset: {}",
-                    check.current_version, check.latest_version, check.asset_name
-                );
-                if check.update_available
-                    && let Some(cmd) = channel.managed_update_hint(&check.latest_version)
-                {
-                    fields.push_str(&format!("\nUpdate with: {cmd}"));
-                }
-                write_stdout_line(&paint.receipt(outcome, &headline, &[]))?;
-                write_stdout_line(&paint.fields(&fields))?;
-            }
-            Ok(CliExit::Ok)
-        } else {
-            let proceed = if !args.force && !channel.self_updates() {
-                // A package manager or image owns this binary: replacing it here would leave
-                // the manager's records stale, so point at the manager's own command.
-                let check = run_cancellable(
-                    &cancel,
-                    &local_sig,
-                    check_update(&app, opts.clone(), &cancel),
-                )
-                .await?;
-                report_managed(&output, &check, &channel)?;
-                false
-            } else if args.yes {
-                true
-            } else {
-                let check = run_cancellable(
-                    &cancel,
-                    &local_sig,
-                    check_update(&app, opts.clone(), &cancel),
-                )
-                .await?;
-                if !check.update_available && !args.force {
-                    report_up_to_date(&output, &check)?;
-                    false
-                } else {
-                    let confirmed = prompt_confirm_or_eof_cancellable(
-                        &format!(
-                            "Update tdln {} -> {}? [y/N]: ",
-                            check.current_version, check.latest_version
-                        ),
-                        &cancel,
-                        &local_sig,
-                    )
-                    .await?;
-                    match confirmed {
-                        Some(true) => {
-                            // Pin exact confirmed tag to avoid TOCTOU release drift and `/releases` fallback.
-                            opts.target_version = Some(check.latest_version);
-                            true
-                        }
-                        Some(false) => {
-                            if output.json || output.jsonl {
-                                write_json(&output, &check)?;
-                            } else {
-                                write_stdout_line(&Paint::stdout(&output).receipt(
-                                    Outcome::Partial,
-                                    "Update canceled",
-                                    &[format!("latest {}", check.latest_version)],
-                                ))?;
-                            }
-                            false
-                        }
-                        None => {
-                            return Err(CliError::Usage(
-                                "update requires confirmation; pass --yes to apply or --dry-run to inspect"
-                                    .to_string(),
-                            ));
-                        }
-                    }
-                }
-            };
-
-            if !proceed {
-                Ok(CliExit::Ok)
-            } else {
-                let apply =
-                    run_cancellable(&cancel, &local_sig, apply_update(&app, opts, &cancel)).await?;
-                if output.json || output.jsonl {
-                    write_json(&output, &apply)?;
-                } else if apply.updated {
-                    write_stdout_line(&Paint::stdout(&output).receipt(
-                        Outcome::Ok,
-                        &format!(
-                            "Updated {} to {}",
-                            apply.binary_path.display(),
-                            apply.check.latest_version
-                        ),
-                        &[format!("sha256 {}", apply.sha256_hex)],
-                    ))?;
-                } else {
-                    write_stdout_line(&format!(
-                        "Already up to date ({})",
-                        apply.check.current_version
-                    ))?;
-                }
-                Ok(CliExit::Ok)
-            }
-        }
-    }
-    .await;
+    let res = if args.dry_run {
+        run_dry_run(&app, opts, &channel, &output, &cancel, &local_sig).await
+    } else {
+        run_apply(
+            &app, &mut opts, args.yes, &channel, &output, &cancel, &local_sig,
+        )
+        .await
+    };
 
     if res.is_ok()
         && let Some(sig) = interrupted_signal(&local_sig)
@@ -167,6 +50,135 @@ pub async fn run(
         return Err(CliError::Signal(sig));
     }
     res
+}
+
+async fn run_dry_run(
+    app: &AppConfig,
+    opts: UpdateOptions,
+    channel: &InstallChannel,
+    output: &OutputConfig,
+    cancel: &CancelToken,
+    local_sig: &AtomicI32,
+) -> Result<CliExit, CliError> {
+    let check = run_cancellable(cancel, local_sig, check_update(app, opts, cancel)).await?;
+    if output.json || output.jsonl {
+        write_json(output, &check)?;
+        return Ok(CliExit::Ok);
+    }
+    let paint = Paint::stdout(output);
+    let (outcome, headline) = if check.update_available {
+        (
+            Outcome::Partial,
+            format!(
+                "Update available: {} -> {}",
+                check.current_version, check.latest_version
+            ),
+        )
+    } else {
+        (
+            Outcome::Ok,
+            format!("Up to date at {}", check.current_version),
+        )
+    };
+    let mut fields = format!(
+        "Current: {}\nLatest: {}\nAsset: {}",
+        check.current_version, check.latest_version, check.asset_name
+    );
+    if check.update_available
+        && let Some(cmd) = channel.managed_update_hint(&check.latest_version)
+    {
+        fields.push_str(&format!("\nUpdate with: {cmd}"));
+    }
+    write_stdout_line(&paint.receipt(outcome, &headline, &[]))?;
+    write_stdout_line(&paint.fields(&fields))?;
+    Ok(CliExit::Ok)
+}
+
+async fn run_apply(
+    app: &AppConfig,
+    opts: &mut UpdateOptions,
+    yes: bool,
+    channel: &InstallChannel,
+    output: &OutputConfig,
+    cancel: &CancelToken,
+    local_sig: &AtomicI32,
+) -> Result<CliExit, CliError> {
+    if !opts.force && !channel.self_updates() {
+        // A package manager or image owns this binary: replacing it here would leave
+        // the manager's records stale, so point at the manager's own command.
+        let check =
+            run_cancellable(cancel, local_sig, check_update(app, opts.clone(), cancel)).await?;
+        report_managed(output, &check, channel)?;
+        return Ok(CliExit::Ok);
+    }
+    if !yes && !confirm_update(app, opts, output, cancel, local_sig).await? {
+        return Ok(CliExit::Ok);
+    }
+    let apply = run_cancellable(cancel, local_sig, apply_update(app, opts.clone(), cancel)).await?;
+    if output.json || output.jsonl {
+        write_json(output, &apply)?;
+    } else if apply.updated {
+        write_stdout_line(&Paint::stdout(output).receipt(
+            Outcome::Ok,
+            &format!(
+                "Updated {} to {}",
+                apply.binary_path.display(),
+                apply.check.latest_version
+            ),
+            &[format!("sha256 {}", apply.sha256_hex)],
+        ))?;
+    } else {
+        write_stdout_line(&format!(
+            "Already up to date ({})",
+            apply.check.current_version
+        ))?;
+    }
+    Ok(CliExit::Ok)
+}
+
+async fn confirm_update(
+    app: &AppConfig,
+    opts: &mut UpdateOptions,
+    output: &OutputConfig,
+    cancel: &CancelToken,
+    local_sig: &AtomicI32,
+) -> Result<bool, CliError> {
+    let check = run_cancellable(cancel, local_sig, check_update(app, opts.clone(), cancel)).await?;
+    if !check.update_available && !opts.force {
+        report_up_to_date(output, &check)?;
+        return Ok(false);
+    }
+    let confirmed = prompt_confirm_or_eof_cancellable(
+        &format!(
+            "Update tdln {} -> {}? [y/N]: ",
+            check.current_version, check.latest_version
+        ),
+        cancel,
+        local_sig,
+    )
+    .await?;
+    match confirmed {
+        Some(true) => {
+            // Pin exact confirmed tag to avoid TOCTOU release drift and `/releases` fallback.
+            opts.target_version = Some(check.latest_version);
+            Ok(true)
+        }
+        Some(false) => {
+            if output.json || output.jsonl {
+                write_json(output, &check)?;
+            } else {
+                write_stdout_line(&Paint::stdout(output).receipt(
+                    Outcome::Partial,
+                    "Update canceled",
+                    &[format!("latest {}", check.latest_version)],
+                ))?;
+            }
+            Ok(false)
+        }
+        None => Err(CliError::Usage(
+            "update requires confirmation; pass --yes to apply or --dry-run to inspect".to_string(),
+        )),
+    }
 }
 
 fn report_up_to_date(output: &OutputConfig, check: &UpdateCheckResult) -> Result<(), CliError> {

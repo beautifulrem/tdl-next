@@ -2,9 +2,13 @@ use std::ffi::OsString;
 
 use clap::{Args, Parser, Subcommand, ValueHint};
 
+mod admin_args;
 mod args;
+mod transfer_args;
 
+pub use admin_args::*;
 pub use args::*;
+pub use transfer_args::*;
 
 /// TDL Next — Telegram transfer toolkit (`beautifulrem/tdl-next`).
 #[derive(Debug, Parser)]
