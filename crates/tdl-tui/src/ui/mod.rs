@@ -1,10 +1,10 @@
-pub mod accounts;
-pub mod chats;
-pub mod history;
+mod accounts;
+mod chats;
+mod history;
 pub(crate) mod kit;
-pub mod network;
-pub mod queue;
-pub mod transfers;
+mod network;
+mod queue;
+mod transfers;
 mod update;
 
 use qrcode::QrCode;
@@ -32,7 +32,7 @@ pub fn render(frame: &mut Frame<'_>, app: &mut TuiApp) {
 }
 
 fn render_ui(frame: &mut Frame<'_>, app: &mut TuiApp) {
-    app.clamp_selections();
+    app.clamp_active_selection();
     let area = frame.area();
     app.hitboxes = RenderHitboxes::default();
     app.fx_regions = crate::fx::Regions {
@@ -608,21 +608,7 @@ fn render_auth_modal(frame: &mut Frame<'_>, app: &TuiApp, area: Rect) {
     } else {
         kit::key_hints(theme, hints, w)
     });
-    // Short terminals drop the spacer rows first so errors and hints stay visible.
-    let room = usize::from(area.height.saturating_sub(2));
-    while lines.len() > room {
-        let Some(pos) = lines.iter().position(|l| l.width() == 0) else {
-            break;
-        };
-        lines.remove(pos);
-    }
-
-    let modal_h = u16::try_from(lines.len() + 2).unwrap_or(u16::MAX);
-    let modal = centered_rect(area, modal_w, modal_h);
-    frame.render_widget(Clear, modal);
-    let block = kit::panel(theme, title, None, true, modal.width)
-        .title(Line::styled(format!(" {ns} "), theme.muted).right_aligned());
-    frame.render_widget(Paragraph::new(lines).block(block), modal);
+    kit::render_modal(frame, theme, area, modal_w, title, &ns, lines);
 }
 
 fn qr_render_lines(login_url: &str) -> Vec<String> {

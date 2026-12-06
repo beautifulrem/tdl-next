@@ -90,9 +90,9 @@ impl Fx {
         self.banner_text = (label.into(), version.into(), subtitle.into());
     }
 
-    /// Ends the splash at once; returns whether one was showing.
-    pub fn skip_splash(&mut self) -> bool {
-        self.splash.take().is_some()
+    /// Ends the splash at once.
+    pub fn skip_splash(&mut self) {
+        self.splash = None;
     }
 
     /// A scanline sweeps down the new view, decrypting it.

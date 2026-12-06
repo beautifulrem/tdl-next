@@ -80,7 +80,7 @@ fn draw_throughput(buf: &mut Buffer, area: Rect, data: &[u64], newest: u64, them
     let values: Vec<f64> = (first..data.len())
         .map(|i| {
             let win = &data[i.saturating_sub(5)..=i];
-            win.iter().sum::<u64>() as f64 / win.len() as f64
+            win.iter().map(|&v| v as f64).sum::<f64>() / win.len() as f64
         })
         .collect();
     let peak = values.iter().copied().fold(0.0, f64::max).max(1.0);

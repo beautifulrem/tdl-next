@@ -108,15 +108,14 @@ fn draw_chats(frame: &mut Frame<'_>, app: &TuiApp, area: Rect) -> (Option<Rect>,
                 .dialog
                 .username
                 .as_deref()
-                .map(|u| format!(" @{u}"))
+                .map(|u| format!(" @{}", sanitize_single_line(u)))
                 .unwrap_or_default();
             let title_w = crate::text::display_width(&title).min(name_w);
             let mut spans = kit::row(vec![(title, title_w, Align::Left, theme.base)]).spans;
             let rest = name_w - title_w;
-            spans.push(Span::styled(
-                format!("{:<rest$}", truncate_to_width(&handle, rest), rest = rest),
-                theme.muted,
-            ));
+            let fitted_handle = truncate_to_width(&handle, rest);
+            let pad = " ".repeat(rest.saturating_sub(crate::text::display_width(&fitted_handle)));
+            spans.push(Span::styled(format!("{fitted_handle}{pad}"), theme.muted));
             if kind_w > 0 {
                 spans.push(Span::raw("  "));
                 spans.extend(

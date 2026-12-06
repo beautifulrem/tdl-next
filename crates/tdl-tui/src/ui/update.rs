@@ -4,9 +4,9 @@ use ratatui::Frame;
 use ratatui::layout::Rect;
 use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{Clear, Paragraph};
+use ratatui::widgets::Paragraph;
 
-use super::{centered_rect, kit};
+use super::kit;
 use crate::state::{TuiApp, UpdatePhase, UpdateState};
 use crate::text::{display_width, sanitize_single_line, truncate_to_width, wrap_to_width};
 use crate::theme::TuiTheme;
@@ -189,30 +189,22 @@ pub(super) fn render_dialog(frame: &mut Frame<'_>, app: &TuiApp, area: Rect) {
         UpdatePhase::Offered => vec![("s", &skip), ("Esc", "close")],
         UpdatePhase::Installing => vec![("Esc", "hide")],
         UpdatePhase::Installed => vec![("q", "quit"), ("Esc", "close")],
-        UpdatePhase::Failed(_) => vec![("Enter", "retry"), ("s", &skip), ("Esc", "close")],
+        UpdatePhase::Failed(_) if update.installs_itself() => {
+            vec![("Enter", "retry"), ("s", &skip), ("Esc", "close")]
+        }
+        UpdatePhase::Failed(_) => vec![("s", &skip), ("Esc", "close")],
     };
     lines.push(kit::key_hints(theme, &hints, w));
 
-    // Short terminals drop the spacer rows first so the keys stay visible.
-    let room = usize::from(area.height.saturating_sub(2));
-    while lines.len() > room {
-        let Some(pos) = lines.iter().position(|l| l.width() == 0) else {
-            break;
-        };
-        lines.remove(pos);
-    }
-
-    let modal_h = u16::try_from(lines.len() + 2).unwrap_or(u16::MAX);
-    let modal = centered_rect(area, modal_w, modal_h);
-    frame.render_widget(Clear, modal);
-    let block = kit::panel(theme, "Update tdln", None, true, modal.width).title(
-        Line::styled(
-            format!(" {} ", sanitize_single_line(&offer.installed_with)),
-            theme.muted,
-        )
-        .right_aligned(),
+    kit::render_modal(
+        frame,
+        theme,
+        area,
+        modal_w,
+        "Update tdln",
+        &sanitize_single_line(&offer.installed_with),
+        lines,
     );
-    frame.render_widget(Paragraph::new(lines).block(block), modal);
 }
 
 /// `head` in bold with a dim `tail` after it when both fit in `width`.

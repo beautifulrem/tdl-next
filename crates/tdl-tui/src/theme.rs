@@ -127,7 +127,8 @@ impl TuiTheme {
             Gradient::Off => Style::new().add_modifier(Modifier::BOLD),
             Gradient::Rgb => {
                 let (r, g, b) = brand::gradient(t);
-                let lift = |c: u8| (f32::from(c) + (255.0 - f32::from(c)) * s * 0.7) as u8;
+                let far = if self.light { 0.0 } else { 255.0 };
+                let lift = |c: u8| (f32::from(c) + (far - f32::from(c)) * s * 0.7) as u8;
                 Style::new().fg(Color::Rgb(lift(r), lift(g), lift(b)))
             }
             Gradient::Named => Style::new().fg(match brand::gradient_named(t) {

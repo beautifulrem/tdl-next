@@ -162,6 +162,39 @@ impl TuiApp {
         self.accounts_selected = clamp_index(self.accounts_selected, acc_len);
     }
 
+    /// Clamps only the selection(s) rendered by the currently active view.
+    pub(crate) fn clamp_active_selection(&mut self) {
+        let q = self.filter_query.trim().to_ascii_lowercase();
+        match self.active_view {
+            TuiView::Transfers => {
+                let len = self.active_transfer_count(&q);
+                self.transfers_selected = clamp_index(self.transfers_selected, len);
+            }
+            TuiView::Queue => {
+                let len = self.queue_task_count(&q);
+                self.queue_selected = clamp_index(self.queue_selected, len);
+            }
+            TuiView::History => {
+                let len = self.history_count(&q);
+                self.history_selected = clamp_index(self.history_selected, len);
+            }
+            TuiView::Chats => {
+                let dialogs_len = self.dialog_count(&q);
+                self.chats_selected = clamp_index(self.chats_selected, dialogs_len);
+                let media_len = self.selected_dialog_media_count(&q);
+                self.media_selected = clamp_index(self.media_selected, media_len);
+            }
+            TuiView::Network => {
+                let len = self.network_line_count();
+                self.network_selected = clamp_index(self.network_selected, len);
+            }
+            TuiView::Accounts => {
+                let len = self.account_count(&q);
+                self.accounts_selected = clamp_index(self.accounts_selected, len);
+            }
+        }
+    }
+
     fn current_list_len(&self) -> usize {
         let q = self.filter_query.trim().to_ascii_lowercase();
         match self.active_view {

@@ -204,7 +204,7 @@ impl TuiApp {
             KeyCode::Char('i') => self.open_sign_in(
                 AuthModal::TdataImport {
                     path: String::new(),
-                    passcode: Zeroizing::new(String::new()),
+                    passcode: Zeroizing::new(String::with_capacity(64)),
                     editing_passcode: false,
                     inspection: None,
                     selected_account: 0,
@@ -404,9 +404,7 @@ impl TuiApp {
                         .filter(|d| !d.loading)
                         .map(|d| (d.dialog.peer.clone(), d.dialog.is_forum));
                     if let Some((peer, is_forum)) = selected_peer {
-                        if let Some(entry) = self.dialogs.iter_mut().find(|d| {
-                            d.dialog.peer.kind == peer.kind && d.dialog.peer.id == peer.id
-                        }) {
+                        if let Some(entry) = self.dialog_mut(&peer) {
                             entry.loading = true;
                             entry.error = None;
                         }

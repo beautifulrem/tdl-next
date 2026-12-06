@@ -242,9 +242,7 @@ impl TuiApp {
             }
             UiCommand::LoadDialogs => self.dialogs_loading = false,
             UiCommand::LoadChatMedia { peer, .. } => {
-                if let Some(entry) = self.dialogs.iter_mut().find(|entry| {
-                    entry.dialog.peer.kind == peer.kind && entry.dialog.peer.id == peer.id
-                }) {
+                if let Some(entry) = self.dialog_mut(&peer) {
                     entry.loading = false;
                 }
             }
@@ -421,7 +419,13 @@ impl TuiApp {
             EngineEvent::TaskStateChanged {
                 task_id, to, at_ms, ..
             } => {
-                self.fx_completed |= to == TransferState::Completed;
+                let was_completed = self
+                    .live_snapshots
+                    .get(&task_id)
+                    .map(|s| s.state)
+                    .or_else(|| self.persisted_tasks.get(&task_id).map(|t| t.state))
+                    == Some(TransferState::Completed);
+                self.fx_completed |= to == TransferState::Completed && !was_completed;
                 if let Some(snap) = self.live_snapshots.get_mut(&task_id) {
                     snap.state = to;
                     snap.updated_at_ms = at_ms;
@@ -437,15 +441,18 @@ impl TuiApp {
                 needs_clamp = true;
             }
             EngineEvent::TransferProgress(snap) => {
-                let state_changed = self
+                let prev_state = self
                     .live_snapshots
                     .get(&snap.task_id)
-                    .is_none_or(|prev| prev.state.is_active() != snap.state.is_active());
+                    .map(|prev| prev.state);
+                let state_changed =
+                    prev_state.is_none_or(|prev| prev.is_active() != snap.state.is_active());
                 if let Some(task) = self.persisted_tasks.get_mut(&snap.task_id) {
                     task.state = snap.state;
                     task.updated_at_ms = snap.updated_at_ms;
                 }
-                self.fx_completed |= snap.state == TransferState::Completed;
+                self.fx_completed |= snap.state == TransferState::Completed
+                    && prev_state != Some(TransferState::Completed);
                 self.live_snapshots.insert(snap.task_id, snap);
                 needs_clamp = state_changed;
             }
@@ -485,10 +492,20 @@ impl TuiApp {
 
     /// Shows `message` in the status banner, flattened to one line.
     pub(crate) fn set_status(&mut self, is_error: bool, message: &str) {
+        self.toast = None;
         self.status = Some(StatusBanner {
             is_error,
             message: sanitize_single_line(message),
         });
+    }
+
+    pub(crate) fn dialog_mut(
+        &mut self,
+        peer: &tdl_protocol::PeerRefData,
+    ) -> Option<&mut ChatEntry> {
+        self.dialogs
+            .iter_mut()
+            .find(|d| d.dialog.peer.kind == peer.kind && d.dialog.peer.id == peer.id)
     }
 
     /// Applies a persisted-task refresh using local receipt time for cross-process rate sampling.
@@ -811,11 +828,7 @@ impl TuiApp {
         messages: Vec<tdl_protocol::MessageSummary>,
         error: Option<String>,
     ) {
-        if let Some(entry) = self
-            .dialogs
-            .iter_mut()
-            .find(|d| d.dialog.peer.kind == peer.kind && d.dialog.peer.id == peer.id)
-        {
+        if let Some(entry) = self.dialog_mut(&peer) {
             entry.loading = false;
             entry.loaded = error.is_none();
             entry.topics = topics;
@@ -887,7 +900,7 @@ impl TuiApp {
                 self.show_help = false;
                 self.auth_modal = Some(AuthModal::PasswordInput {
                     challenge,
-                    password: Zeroizing::new(String::new()),
+                    password: Zeroizing::new(String::with_capacity(128)),
                 });
             }
             QrStepOutcome::Success(info) => {

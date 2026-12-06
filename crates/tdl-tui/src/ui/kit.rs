@@ -8,14 +8,14 @@ use ratatui::layout::{Alignment, Constraint, Layout, Rect, Spacing};
 use ratatui::style::{Modifier, Style};
 use ratatui::symbols::merge::MergeStrategy;
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{Block, BorderType, Padding, Paragraph};
+use ratatui::widgets::{Block, BorderType, Clear, Padding, Paragraph};
 use tdl_core::TransferState;
 use tdl_core::brand;
 
 use crate::fx::Fx;
 use crate::text::{display_width, sanitize_single_line, truncate_to_width};
 use crate::theme::{Gradient, TuiTheme};
-use crate::ui::visible_window;
+use crate::ui::{centered_rect, visible_window};
 
 /// Gap between table columns.
 pub(crate) const GAP: usize = 2;
@@ -307,6 +307,32 @@ pub(crate) fn empty_state(
     lines.push(Line::styled(truncate_to_width(headline, width), theme.base));
     lines.push(hint);
     frame.render_widget(Paragraph::new(lines).alignment(Alignment::Center), inner);
+}
+
+/// Renders a centered modal panel, dropping empty spacer lines first on short terminals so
+/// errors and key hints stay visible.
+pub(crate) fn render_modal(
+    frame: &mut Frame<'_>,
+    theme: &TuiTheme,
+    area: Rect,
+    modal_w: u16,
+    title: &str,
+    right_title: &str,
+    mut lines: Vec<Line<'static>>,
+) {
+    let room = usize::from(area.height.saturating_sub(2));
+    while lines.len() > room {
+        let Some(pos) = lines.iter().position(|l| l.width() == 0) else {
+            break;
+        };
+        lines.remove(pos);
+    }
+    let modal_h = u16::try_from(lines.len() + 2).unwrap_or(u16::MAX);
+    let modal = centered_rect(area, modal_w, modal_h);
+    frame.render_widget(Clear, modal);
+    let block = panel(theme, title, None, true, modal.width)
+        .title(Line::styled(format!(" {right_title} "), theme.muted).right_aligned());
+    frame.render_widget(Paragraph::new(lines).block(block), modal);
 }
 
 #[cfg(test)]
