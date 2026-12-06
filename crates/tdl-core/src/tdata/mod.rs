@@ -15,7 +15,7 @@ pub use discover::{TargetOs, discover_tdata_paths, discover_tdata_paths_for};
 pub(crate) use qt::parse_mtp_authorization;
 pub use qt::{
     TdataAuthKey, TdataAuthorization, TdataDcOption, TdataKeyData, TdataMtpConfig, parse_key_data,
-    parse_mtp_authorization_body, parse_mtp_config, parse_mtp_dc_option_bytes,
+    parse_mtp_authorization_body, parse_mtp_config,
 };
 
 /// Telegram Desktop `TDF$` file magic header.
@@ -62,13 +62,6 @@ impl TdataAccount {
 pub struct TdataReader;
 
 impl TdataReader {
-    /// Reads and decrypts all accounts from a Telegram Desktop `tdata` directory.
-    pub fn read_dir(tdata_dir: &Path, passcode: &[u8]) -> Result<Vec<TdataAccount>, CoreError> {
-        let key_tdf = open_tdf_file(tdata_dir, "key_data")?;
-        let key_data = parse_key_data(&key_tdf, passcode)?;
-        Self::read_dir_with_key_data(tdata_dir, &key_data)
-    }
-
     /// Reads and decrypts all accounts using a previously decrypted [`TdataKeyData`].
     pub fn read_dir_with_key_data(
         tdata_dir: &Path,

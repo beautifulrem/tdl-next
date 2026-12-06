@@ -279,7 +279,7 @@ impl StorageHandle {
     }
 
     /// Deletes a namespace and cascades all SQLite rows associated with it.
-    pub async fn delete_namespace(&self, namespace: &Namespace) -> Result<(), StorageError> {
+    pub(crate) async fn delete_namespace(&self, namespace: &Namespace) -> Result<(), StorageError> {
         let _ns_guard = self.inner.ns_sync.write().await;
         let namespace = namespace.clone();
         self.run_write(move |conn, cfg| {

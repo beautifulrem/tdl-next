@@ -2,7 +2,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use tdl_core::{Namespace, TransferKind, TransferTask};
-use tdl_storage::{StorageHandle, StorageOptions};
+use tdl_storage::{SecretBackendMode, SecretStore, StorageHandle, StorageOptions};
 use tempfile::tempdir;
 
 #[tokio::test]
@@ -62,10 +62,12 @@ async fn late_mark_chunk_done_on_deleted_task_never_poisons_writer_actor() {
     let t2 = TransferTask::new(ns.clone(), TransferKind::Download, 8192, 101);
     let t3 = TransferTask::new(ns.clone(), TransferKind::Download, 8192, 102);
 
+    let secrets =
+        SecretStore::open(tmp.path(), SecretBackendMode::EncryptedFileOnly).expect("open secrets");
     storage.upsert_task(&t1).await.expect("upsert t1");
     storage.upsert_task(&t3).await.expect("upsert t3");
     storage
-        .delete_namespace(&doomed_ns)
+        .purge_namespace_all(&secrets, &doomed_ns)
         .await
         .expect("delete t1 with its namespace");
 

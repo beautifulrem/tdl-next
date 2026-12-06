@@ -268,32 +268,12 @@ fn matches_gotd_mtp_authorization_and_dc_option_vectors() {
     for i in 0..5i32 {
         assert_eq!(auth.keys[&i].as_bytes()[0], i as u8);
     }
+}
 
-    let mut opt_data = vec![
-        0x00,
-        0x00,
-        0x00,
-        0x02, // ID
-        0x00,
-        0x00,
-        0x00,
-        1 << 4, // Flags = Static
-        0x00,
-        0x00,
-        0x00,
-        80, // Port
-        0x00,
-        0x00,
-        0x00,
-        9, // IP len
-    ];
-    opt_data.extend_from_slice(b"127.0.0.1");
-    opt_data.extend_from_slice(&[0, 0, 0, 0]);
-    let dc = parse_mtp_dc_option_bytes(&opt_data, 1).expect("dc opt");
-    assert_eq!(dc.id, 2);
-    assert!(dc.is_static());
-    assert_eq!(dc.port, 80);
-    assert_eq!(dc.ip, "127.0.0.1");
+fn read_tdata_dir(tdata_dir: &Path, passcode: &[u8]) -> Result<Vec<TdataAccount>, CoreError> {
+    let key_tdf = open_tdf_file(tdata_dir, "key_data")?;
+    let key_data = parse_key_data(&key_tdf, passcode)?;
+    TdataReader::read_dir_with_key_data(tdata_dir, &key_data)
 }
 
 #[test]
@@ -319,7 +299,7 @@ fn roundtrips_synthetic_tdata_passcode_multi_account_and_rejects_bad_auth() {
     let dir_empty = tmp.path().join("empty_pass");
     fs::create_dir_all(&dir_empty).expect("mkdir");
     write_synthetic_tdata(&dir_empty, b"", &specs);
-    let loaded = TdataReader::read_dir(&dir_empty, b"").expect("read empty pass");
+    let loaded = read_tdata_dir(&dir_empty, b"").expect("read empty pass");
     assert_eq!(loaded.len(), 2);
     assert_eq!(loaded[0].authorization.user_id, 100_000_001);
     assert_eq!(loaded[0].main_auth_key().expect("k0").as_bytes(), &acc0_key);
@@ -337,15 +317,15 @@ fn roundtrips_synthetic_tdata_passcode_multi_account_and_rejects_bad_auth() {
     let dir_pass = tmp.path().join("with_pass");
     fs::create_dir_all(&dir_pass).expect("mkdir");
     write_synthetic_tdata(&dir_pass, b"secret-pass", &specs);
-    let loaded_pass = TdataReader::read_dir(&dir_pass, b"secret-pass").expect("read pass");
+    let loaded_pass = read_tdata_dir(&dir_pass, b"secret-pass").expect("read pass");
     assert_eq!(loaded_pass.len(), 2);
-    assert!(TdataReader::read_dir(&dir_pass, b"wrong-pass").is_err());
+    assert!(read_tdata_dir(&dir_pass, b"wrong-pass").is_err());
 
     let mut corrupted = fs::read(dir_empty.join("key_datas")).expect("read");
     let last = corrupted.len() - 1;
     corrupted[last] ^= 0xff;
     fs::write(dir_empty.join("key_datas"), corrupted).expect("corrupt");
-    assert!(TdataReader::read_dir(&dir_empty, b"").is_err());
+    assert!(read_tdata_dir(&dir_empty, b"").is_err());
 }
 
 #[test]
@@ -439,6 +419,6 @@ fn rejects_oversized_tdf_and_deduplicates_account_indices() {
     let key_tdf = open_tdf_file(&dup_dir, "key_data").expect("open key_data");
     let key_data = parse_key_data(&key_tdf, b"").expect("parse key_data");
     assert_eq!(key_data.account_indices, vec![0, 1]);
-    let loaded = TdataReader::read_dir(&dup_dir, b"").expect("read deduped");
+    let loaded = read_tdata_dir(&dup_dir, b"").expect("read deduped");
     assert_eq!(loaded.len(), 2);
 }

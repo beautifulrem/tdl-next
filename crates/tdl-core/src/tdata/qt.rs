@@ -328,12 +328,6 @@ pub struct TdataMtpConfig {
     pub dc_options: Vec<TdataDcOption>,
 }
 
-/// Parses a single `MTPDCOption` record at `version`.
-pub fn parse_mtp_dc_option_bytes(bytes: &[u8], version: i32) -> Result<TdataDcOption, CoreError> {
-    let mut r = QtReader::new(bytes);
-    parse_mtp_dc_option_reader(&mut r, version)
-}
-
 fn parse_mtp_dc_option_reader(
     r: &mut QtReader<'_>,
     version: i32,
@@ -411,4 +405,39 @@ pub fn parse_mtp_config(tdf: &TdfFile, local_key: &[u8; 256]) -> Result<TdataMtp
     }
 
     Ok(TdataMtpConfig { dc_options })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_gotd_mtp_dc_option_vector() {
+        let mut opt_data = vec![
+            0x00,
+            0x00,
+            0x00,
+            0x02, // ID
+            0x00,
+            0x00,
+            0x00,
+            1 << 4, // Flags = Static
+            0x00,
+            0x00,
+            0x00,
+            80, // Port
+            0x00,
+            0x00,
+            0x00,
+            9, // IP len
+        ];
+        opt_data.extend_from_slice(b"127.0.0.1");
+        opt_data.extend_from_slice(&[0, 0, 0, 0]);
+        let mut r = QtReader::new(&opt_data);
+        let dc = parse_mtp_dc_option_reader(&mut r, 1).expect("dc opt");
+        assert_eq!(dc.id, 2);
+        assert!(dc.is_static());
+        assert_eq!(dc.port, 80);
+        assert_eq!(dc.ip, "127.0.0.1");
+    }
 }

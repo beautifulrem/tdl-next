@@ -232,14 +232,6 @@ impl TemplateRenderer {
 
         Ok(CompiledTemplate { segments })
     }
-
-    /// Compiles and renders `source` against `ctx`.
-    pub fn render_file_template(
-        source: &str,
-        ctx: &FileTemplateContext,
-    ) -> Result<String, CoreError> {
-        Ok(Self::compile(source)?.render(ctx))
-    }
 }
 
 fn parse_action(body: &str) -> Result<TemplateSegment, CoreError> {
@@ -385,16 +377,20 @@ mod tests {
         assert_eq!(format_binary_bytes(1_099_511_627_776), "1.00 TB");
     }
 
+    fn render(source: &str, ctx: &FileTemplateContext) -> String {
+        TemplateRenderer::compile(source)
+            .expect("compile template")
+            .render(ctx)
+    }
+
     #[test]
     fn renders_default_template_and_all_fields() {
         let ctx = sample_ctx();
-        let default_rendered =
-            TemplateRenderer::render_file_template(DEFAULT_DL_TEMPLATE, &ctx).expect("default");
+        let default_rendered = render(DEFAULT_DL_TEMPLATE, &ctx);
         assert_eq!(default_rendered, "123456_789_My!Report!2026!.PDF");
 
         let all_fields = "{{ .DialogID }}|{{ .MessageID }}|{{ .MessageDate }}|{{ .FileName }}|{{ .FileCaption }}|{{ .FileSize }}|{{ .DownloadDate }}";
-        let rendered =
-            TemplateRenderer::render_file_template(all_fields, &ctx).expect("all fields");
+        let rendered = render(all_fields, &ctx);
         assert_eq!(
             rendered,
             "123456|789|1700000000|My:Report/2026?.PDF|Release Notes|1.50 MB|1700000999"
@@ -405,7 +401,7 @@ mod tests {
     fn renders_helpers_and_whitespace_trimming() {
         let ctx = sample_ctx();
         let tpl = "  {{- lower .FileCaption -}}  _  {{- upper .FileName -}}  _  {{- filenamify .FileName -}}  ";
-        let rendered = TemplateRenderer::render_file_template(tpl, &ctx).expect("helpers");
+        let rendered = render(tpl, &ctx);
         assert_eq!(
             rendered,
             "release notes_MY:REPORT/2026?.PDF_My!Report!2026!.PDF"
@@ -413,15 +409,10 @@ mod tests {
 
         let empty_ctx = FileTemplateContext::from_raw(-100, 1, 0, "", "", 0, 0);
         assert_eq!(
-            TemplateRenderer::render_file_template("{{ filenamify .FileName }}", &empty_ctx)
-                .expect("empty filenamify"),
+            render("{{ filenamify .FileName }}", &empty_ctx),
             "invalid-filename"
         );
-        assert_eq!(
-            TemplateRenderer::render_file_template("plain_literal.bin", &empty_ctx)
-                .expect("literal only"),
-            "plain_literal.bin"
-        );
+        assert_eq!(render("plain_literal.bin", &empty_ctx), "plain_literal.bin");
     }
 
     #[test]
@@ -450,10 +441,7 @@ mod tests {
             let err = TemplateRenderer::compile(bad).expect_err(bad);
             assert!(matches!(err, CoreError::TemplateError(_)), "{bad}: {err}");
         }
-        assert_eq!(
-            TemplateRenderer::render_file_template("", &sample_ctx()).expect("empty literal"),
-            ""
-        );
+        assert_eq!(render("", &sample_ctx()), "");
     }
 
     #[test]

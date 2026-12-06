@@ -3,7 +3,8 @@ use std::fs;
 use proptest::prelude::*;
 use tdl_core::{ChunkBitmap, Namespace, TransferKind, TransferState, TransferTask};
 use tdl_storage::{
-    LATEST_SCHEMA_VERSION, StorageError, StorageHandle, StorageOptions, compute_part_header_crc32,
+    LATEST_SCHEMA_VERSION, SecretBackendMode, SecretStore, StorageError, StorageHandle,
+    StorageOptions, compute_part_header_crc32,
 };
 use tempfile::tempdir;
 
@@ -262,14 +263,16 @@ async fn sqlite_v1_to_v2_migration_drops_legacy_tables_and_preserves_data() {
     assert_eq!(ns_rec.username.as_deref(), Some("alice"));
     assert_eq!(ns_rec.user_id, Some(1001));
 
+    let secrets =
+        SecretStore::open(tmp.path(), SecretBackendMode::EncryptedFileOnly).expect("open secrets");
     handle
-        .delete_namespace(&Namespace::default())
+        .purge_namespace_all(&secrets, &Namespace::default())
         .await
-        .expect("delete_namespace");
+        .expect("purge_namespace_all");
     assert_eq!(
         audit_rows("default"),
         0,
-        "delete_namespace must purge config_audit rows"
+        "purge_namespace_all must purge config_audit rows"
     );
 
     handle.shutdown().await.expect("shutdown");

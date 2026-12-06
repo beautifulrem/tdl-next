@@ -27,13 +27,16 @@ fn rendered_template_traversal_is_blocked_by_safepath() {
     );
 
     // Unsafe raw template {{ .FileName }} produces "../by_filename.bin" -> SafePath blocks it!
-    let unsafe_rel = TemplateRenderer::render_file_template("{{ .FileName }}", &ctx).expect("tpl");
+    let unsafe_rel = TemplateRenderer::compile("{{ .FileName }}")
+        .expect("tpl")
+        .render(&ctx);
     assert_eq!(unsafe_rel, "../by_filename.bin");
     assert!(SafePath::resolve_contained(&dl_dir, Path::new(&unsafe_rel)).is_err());
 
     // Default template uses filenamify -> SafePath accepts it and contains it inside dl_dir
-    let safe_rel =
-        TemplateRenderer::render_file_template(DEFAULT_DL_TEMPLATE, &ctx).expect("default tpl");
+    let safe_rel = TemplateRenderer::compile(DEFAULT_DL_TEMPLATE)
+        .expect("default tpl")
+        .render(&ctx);
     let sp = SafePath::resolve_contained(&dl_dir, Path::new(&safe_rel)).expect("contained");
     assert!(sp.as_path().starts_with(sp.base_dir()));
 }
@@ -150,11 +153,11 @@ fn bidi_control_filename_spoofing_is_rejected_and_stripped() {
         1024,
         1_700_000_001,
     );
-    let rendered = TemplateRenderer::render_file_template(
+    let rendered = TemplateRenderer::compile(
         "{{ .DialogID }}_{{ .MessageID }}_{{- filenamify .FileCaption -}}",
-        &ctx,
     )
-    .expect("render");
+    .expect("compile")
+    .render(&ctx);
     assert!(!rendered.chars().any(is_bidi_control));
     let sp = SafePath::resolve_contained(&dl_dir, Path::new(&rendered)).expect("contained");
     assert!(sp.as_path().starts_with(sp.base_dir()));
