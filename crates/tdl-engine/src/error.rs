@@ -83,7 +83,7 @@ fn is_disk_full_io(err: &std::io::Error) -> bool {
         return true;
     }
     #[cfg(windows)]
-    if err.raw_os_error() == Some(112) {
+    if matches!(err.raw_os_error(), Some(39 | 112)) {
         return true;
     }
     false

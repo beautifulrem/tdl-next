@@ -16,8 +16,13 @@ use crate::common::{
 
 #[tokio::test]
 async fn disk_full_and_finalize_rename_failure_preserve_part_and_surface_error() {
-    // 1. Verify ENOSPC (errno 28) maps to typed EngineError::DiskFull with path context.
-    let enospc_err = std::io::Error::from_raw_os_error(28);
+    // 1. Verify platform disk-full OS error (ENOSPC=28 on Unix, ERROR_DISK_FULL=112 on Windows)
+    //    maps to typed EngineError::DiskFull with path context.
+    #[cfg(windows)]
+    const DISK_FULL_ERRNO: i32 = 112;
+    #[cfg(not(windows))]
+    const DISK_FULL_ERRNO: i32 = 28;
+    let enospc_err = std::io::Error::from_raw_os_error(DISK_FULL_ERRNO);
     let mapped = EngineError::from_io_with_path("/mnt/full/target.bin", enospc_err);
     assert!(
         matches!(
@@ -25,6 +30,17 @@ async fn disk_full_and_finalize_rename_failure_preserve_part_and_surface_error()
             EngineError::DiskFull { ref path, .. } if path == "/mnt/full/target.bin"
         ),
         "expected DiskFull, got {mapped:?}"
+    );
+    let kind_mapped = EngineError::from_io_with_path(
+        "/mnt/full/target.bin",
+        std::io::Error::from(std::io::ErrorKind::StorageFull),
+    );
+    assert!(
+        matches!(
+            kind_mapped,
+            EngineError::DiskFull { ref path, .. } if path == "/mnt/full/target.bin"
+        ),
+        "expected DiskFull for ErrorKind::StorageFull, got {kind_mapped:?}"
     );
 
     // 2. Real finalize rename failure: make out_dir read-only (0o555) AFTER `.part` is opened
