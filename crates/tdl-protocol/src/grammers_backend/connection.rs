@@ -61,11 +61,18 @@ pub(crate) struct MainConnection {
     updates_task: JoinHandle<()>,
 }
 
-impl Drop for MainConnection {
-    fn drop(&mut self) {
+impl MainConnection {
+    pub(super) fn shutdown(&mut self) {
         self.handle.quit();
         self.runner_task.abort();
         self.updates_task.abort();
+        self._bridge.take();
+    }
+}
+
+impl Drop for MainConnection {
+    fn drop(&mut self) {
+        self.shutdown();
     }
 }
 

@@ -229,7 +229,7 @@ impl GrammersBackend {
     pub async fn shutdown(&self) {
         self.cdn_client.clear_senders().await;
         self.lane_pool.shutdown().await;
-        self.main.read().await.handle.quit();
+        self.main.write().await.shutdown();
     }
 }
 
@@ -530,16 +530,20 @@ impl MtprotoBackend for GrammersBackend {
         let (new_main, new_proxy_url) =
             spawn_main_connection(&self.session, &self.config, &proxy).await?;
         let new_handle = new_main.handle.clone();
-        {
+        // Hold `main.write()` across the switchover so concurrent `set_proxy` calls cannot
+        // interleave `main` with `proxy_url`/`lane_pool`, and keep `old_main` (and any
+        // `LoopbackSocksBridge`) alive until every consumer points at `new_proxy_url`.
+        let mut old_main = {
             let mut guard = self.main.write().await;
-            guard.handle.quit();
-            *guard = new_main;
-        }
-        *self.proxy_url.write().await = new_proxy_url.clone();
-        self.lane_pool
-            .set_proxy_url(new_handle, new_proxy_url)
-            .await;
-        self.cdn_client.clear_senders().await;
+            let old = std::mem::replace(&mut *guard, new_main);
+            *self.proxy_url.write().await = new_proxy_url.clone();
+            self.lane_pool
+                .set_proxy_url(new_handle, new_proxy_url)
+                .await;
+            self.cdn_client.clear_senders().await;
+            old
+        };
+        old_main.shutdown();
         Ok(())
     }
 
