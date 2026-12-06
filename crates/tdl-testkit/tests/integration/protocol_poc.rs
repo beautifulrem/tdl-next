@@ -1,7 +1,7 @@
 use std::sync::Arc;
 use std::time::Duration;
 
-use sha2::{Digest as _, Sha256};
+use ring::digest::{SHA256, digest};
 use tdl_protocol::{
     BackendConfig, FileLocation, HistoryQuery, MediaPool, MtprotoBackend, OriginRef, PeerIdKind,
     PeerRefData, ProtocolError, ProxyConfig, TakeoutConfig,
@@ -49,7 +49,10 @@ async fn poc_1_true_multi_connection_same_dc_prefers_media_only() {
         assembled[off..off + bytes.len()].copy_from_slice(&bytes);
     }
 
-    assert_eq!(Sha256::digest(&assembled), Sha256::digest(&payload));
+    assert_eq!(
+        digest(&SHA256, &assembled).as_ref(),
+        digest(&SHA256, &payload).as_ref()
+    );
 
     let media_metrics = cluster.dc1_media.metrics().await;
     assert!(
@@ -187,7 +190,10 @@ async fn poc_4_pipelined_uploads_small_and_big_files() {
         .await
         .expect("uploaded big");
     assert!(is_big_big);
-    assert_eq!(Sha256::digest(&assembled_big), Sha256::digest(&big_data));
+    assert_eq!(
+        digest(&SHA256, &assembled_big).as_ref(),
+        digest(&SHA256, &big_data).as_ref()
+    );
 
     backend.shutdown().await;
 }

@@ -1,7 +1,7 @@
 use std::sync::Arc;
 
 use grammers_crypto::AuthKey;
-use sha2::{Digest as _, Sha256};
+use ring::digest::{SHA256, digest};
 use tdl_protocol::{
     BackendConfig, FileLocation, ForwardRequest, GrammersBackend, HistoryQuery, MediaPool,
     MessageEntityData, MessageEntityKind, MtprotoBackend, OriginRef, ParticipantFilter, PeerIdKind,
@@ -360,7 +360,10 @@ async fn seed_file_with_options_cdn_corrupt_hash_and_messages_get_forum_topics_b
     let ProtocolError::CdnRedirect(redirect) = err else {
         panic!("expected CdnRedirect, got {err:?}");
     };
-    let expected_hash: [u8; 32] = Sha256::digest(&payload[..131_072]).into();
+    let expected_hash: [u8; 32] = digest(&SHA256, &payload[..131_072])
+        .as_ref()
+        .try_into()
+        .expect("sha256");
     assert_ne!(redirect.file_hashes[0].hash, expected_hash);
 
     backend.shutdown().await;

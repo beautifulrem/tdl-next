@@ -20,7 +20,11 @@ import math
 import os
 import platform
 import re
-import resource
+
+try:
+    import resource
+except ImportError:
+    resource = None  # Windows does not provide Unix `resource`
 import shlex
 import shutil
 import statistics
@@ -135,7 +139,9 @@ def parse_gnu_time(stderr_text: str, wall_s: float) -> dict[str, float] | None:
     }
 
 
-def run_timed_subprocess(cmd: list[str], env: dict[str, str], cwd: Path) -> dict[str, Any]:
+def run_timed_subprocess(
+    cmd: list[str], env: dict[str, str], cwd: Path
+) -> dict[str, Any]:
     time_bin = Path("/usr/bin/time")
     mode = "none"
     wrapped = cmd
@@ -147,7 +153,9 @@ def run_timed_subprocess(cmd: list[str], env: dict[str, str], cwd: Path) -> dict
             mode = "gnu"
             wrapped = ["/usr/bin/time", "-v", *cmd]
 
-    ru_before = resource.getrusage(resource.RUSAGE_CHILDREN)
+    ru_before = (
+        resource.getrusage(resource.RUSAGE_CHILDREN) if resource is not None else None
+    )
     t0 = time.perf_counter()
     proc = subprocess.run(
         wrapped,
@@ -158,7 +166,9 @@ def run_timed_subprocess(cmd: list[str], env: dict[str, str], cwd: Path) -> dict
         check=False,
     )
     wall_s = time.perf_counter() - t0
-    ru_after = resource.getrusage(resource.RUSAGE_CHILDREN)
+    ru_after = (
+        resource.getrusage(resource.RUSAGE_CHILDREN) if resource is not None else None
+    )
 
     if proc.returncode != 0:
         raise RuntimeError(
@@ -173,8 +183,12 @@ def run_timed_subprocess(cmd: list[str], env: dict[str, str], cwd: Path) -> dict
         parsed = parse_gnu_time(proc.stderr, wall_s)
 
     if parsed is None:
-        user_s = max(0.0, ru_after.ru_utime - ru_before.ru_utime)
-        sys_s = max(0.0, ru_after.ru_stime - ru_before.ru_stime)
+        if ru_before is not None and ru_after is not None:
+            user_s = max(0.0, ru_after.ru_utime - ru_before.ru_utime)
+            sys_s = max(0.0, ru_after.ru_stime - ru_before.ru_stime)
+        else:
+            user_s = 0.0
+            sys_s = 0.0
         # RUSAGE_CHILDREN.ru_maxrss is cumulative across the process lifetime,
         # not per-command, so report 0.0 when external `time` is unavailable.
         parsed = {
@@ -328,6 +342,11 @@ def run_hyperfine_cli_check(
         check=True,
     )
 
+    quoted_bin = (
+        subprocess.list2cmdline([str(rust_tdl)])
+        if os.name == "nt"
+        else shlex.quote(str(rust_tdl))
+    )
     for name, cli_args in [
         ("S1_cli_version_warm", "version"),
         ("S3_cli_help_warm", "--help"),
@@ -343,7 +362,7 @@ def run_hyperfine_cli_check(
                 "9",
                 "--export-json",
                 str(json_path),
-                f"{shlex.quote(str(rust_tdl))} {cli_args}",
+                f"{quoted_bin} {cli_args}",
             ],
             cwd=str(repo_root),
             env=make_clean_env(warm_home),
@@ -378,35 +397,45 @@ def _safe_cmd_output(cmd: list[str], cwd: Path | None = None) -> str | None:
 def _detect_os_and_hardware() -> tuple[str, str, str]:
     ncpu = os.cpu_count() or 1
     if sys.platform == "darwin":
-        os_desc = (
-            _safe_cmd_output(["sw_vers"]) or platform.platform()
-        ).replace("\n", "; ")
+        os_desc = (_safe_cmd_output(["sw_vers"]) or platform.platform()).replace(
+            "\n", "; "
+        )
         cpu_brand = _safe_cmd_output(["sysctl", "-n", "machdep.cpu.brand_string"]) or (
             platform.processor() or platform.machine()
         )
         mem_s = _safe_cmd_output(["sysctl", "-n", "hw.memsize"])
-        mem_gib = f"{int(mem_s) / (1024**3):.1f} GiB" if mem_s and mem_s.isdigit() else "unknown"
+        mem_gib = (
+            f"{int(mem_s) / (1024**3):.1f} GiB"
+            if mem_s and mem_s.isdigit()
+            else "unknown"
+        )
         return os_desc, f"{cpu_brand} ({ncpu} cores)", mem_gib
 
     if sys.platform.startswith("linux"):
         os_desc = platform.platform()
         os_release = Path("/etc/os-release")
         if os_release.is_file():
-            for line in os_release.read_text(encoding="utf-8", errors="replace").splitlines():
+            for line in os_release.read_text(
+                encoding="utf-8", errors="replace"
+            ).splitlines():
                 if line.startswith("PRETTY_NAME="):
                     os_desc = line.split("=", 1)[1].strip().strip('"')
                     break
         cpu_brand = platform.processor() or platform.machine()
         cpuinfo = Path("/proc/cpuinfo")
         if cpuinfo.is_file():
-            for line in cpuinfo.read_text(encoding="utf-8", errors="replace").splitlines():
+            for line in cpuinfo.read_text(
+                encoding="utf-8", errors="replace"
+            ).splitlines():
                 if line.lower().startswith("model name"):
                     cpu_brand = line.split(":", 1)[1].strip()
                     break
         mem_gib = "unknown"
         meminfo = Path("/proc/meminfo")
         if meminfo.is_file():
-            for line in meminfo.read_text(encoding="utf-8", errors="replace").splitlines():
+            for line in meminfo.read_text(
+                encoding="utf-8", errors="replace"
+            ).splitlines():
                 if line.startswith("MemTotal:"):
                     parts = line.split()
                     if len(parts) >= 2 and parts[1].isdigit():
@@ -480,7 +509,9 @@ def main() -> int:
     parser = argparse.ArgumentParser(description="Run TDL Next Rust benchmark suite.")
     parser.add_argument("--filter", default="", help="Regex filter on scenario id")
     parser.add_argument("--track", choices=["all", "parity", "r5"], default="all")
-    parser.add_argument("--skip-build", action="store_true", help="Skip cargo build --release")
+    parser.add_argument(
+        "--skip-build", action="store_true", help="Skip cargo build --release"
+    )
     parser.add_argument(
         "--rust-iters-override",
         default="",
@@ -488,7 +519,9 @@ def main() -> int:
     )
     parser.add_argument("--json-out", default="", help="Write JSON results")
     parser.add_argument("--md-out", default="", help="Write Markdown tables")
-    parser.add_argument("--no-hyperfine", action="store_true", help="Skip hyperfine CLI check")
+    parser.add_argument(
+        "--no-hyperfine", action="store_true", help="Skip hyperfine CLI check"
+    )
     args = parser.parse_args()
 
     iters_overrides: dict[str, int] = {}
@@ -520,7 +553,11 @@ def main() -> int:
     rust_tdl = repo_root / "target" / "release" / f"tdln{exe_ext}"
     rust_bench = repo_root / "target" / "release" / f"tdl-bench{exe_ext}"
     if not args.skip_build:
-        print("[build] Building release binaries: tdln + tdl-bench", file=sys.stderr, flush=True)
+        print(
+            "[build] Building release binaries: tdln + tdl-bench",
+            file=sys.stderr,
+            flush=True,
+        )
         subprocess.run(
             ["cargo", "build", "--release", "--locked", "--bin", "tdln"],
             cwd=repo_root,
@@ -567,7 +604,9 @@ def main() -> int:
         if not args.no_hyperfine and any(
             s.kind in ("cli_cold", "cli_warm") for s in selected
         ):
-            print("[hyperfine] Cross-checking CLI startup...", file=sys.stderr, flush=True)
+            print(
+                "[hyperfine] Cross-checking CLI startup...", file=sys.stderr, flush=True
+            )
             hyperfine_results = run_hyperfine_cli_check(rust_tdl, tmp_dir, repo_root)
 
         for idx, s in enumerate(selected, 1):

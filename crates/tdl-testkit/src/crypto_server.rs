@@ -7,11 +7,28 @@ use flate2::read::GzDecoder;
 use grammers_crypto::AuthKey;
 use grammers_tl_types::{self as tl, Cursor, Deserializable, Identifiable, Serializable};
 use num_bigint::{BigInt, BigUint, Sign};
-use sha1::{Digest as _, Sha1};
-use sha2::Sha256;
+use ring::digest::{self, Context, SHA1_FOR_LEGACY_USE_ONLY, SHA256};
+use ring::rand::{SecureRandom as _, SystemRandom};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 use tdl_protocol::compute_rsa_fingerprint;
+
+pub(crate) fn sha256_bytes(parts: &[&[u8]]) -> [u8; 32] {
+    let mut ctx = Context::new(&SHA256);
+    for p in parts {
+        ctx.update(p);
+    }
+    ctx.finish()
+        .as_ref()
+        .try_into()
+        .expect("SHA-256 is 32 bytes")
+}
+
+fn fill_random(dest: &mut [u8]) -> Result<(), String> {
+    SystemRandom::new()
+        .fill(dest)
+        .map_err(|_| "CSPRNG failed".to_string())
+}
 
 /// MTProto 2.0 `gzip_packed#3072cfa1`.
 const GZIP_PACKED_CONSTRUCTOR_ID: u32 = 0x3072_cfa1;
@@ -116,7 +133,7 @@ impl TestRsaKeypair {
 
         let temp_key_xor = &block[0..32];
         let mut aes_encrypted = block[32..256].to_vec();
-        let aes_hash: [u8; 32] = Sha256::digest(&aes_encrypted).into();
+        let aes_hash = sha256_bytes(&[&aes_encrypted]);
         let mut temp_key = [0u8; 32];
         for i in 0..32 {
             temp_key[i] = temp_key_xor[i] ^ aes_hash[i];
@@ -127,10 +144,7 @@ impl TestRsaKeypair {
         let got_hash = &aes_encrypted[192..224];
         let data_with_padding: Vec<u8> = data_pad_reversed.iter().copied().rev().collect();
 
-        let mut hasher = Sha256::new();
-        hasher.update(temp_key);
-        hasher.update(&data_with_padding);
-        let expected_hash: [u8; 32] = hasher.finalize().into();
+        let expected_hash = sha256_bytes(&[&temp_key, &data_with_padding]);
         if got_hash != expected_hash {
             return Err("RSA pad SHA-256 verification failed".to_string());
         }
@@ -301,15 +315,8 @@ impl FullServerTransport {
 /// Computes MTProto 2.0 `(aes_key, aes_iv)` for `x = 0` (client->server) or `x = 8` (server->client).
 fn calc_key(auth_key: &AuthKey, msg_key: &[u8; 16], x: usize) -> ([u8; 32], [u8; 32]) {
     let raw = auth_key.to_bytes();
-    let mut sha256_a_in = Vec::with_capacity(52);
-    sha256_a_in.extend_from_slice(msg_key);
-    sha256_a_in.extend_from_slice(&raw[x..x + 36]);
-    let sha256_a: [u8; 32] = Sha256::digest(&sha256_a_in).into();
-
-    let mut sha256_b_in = Vec::with_capacity(52);
-    sha256_b_in.extend_from_slice(&raw[40 + x..40 + x + 36]);
-    sha256_b_in.extend_from_slice(msg_key);
-    let sha256_b: [u8; 32] = Sha256::digest(&sha256_b_in).into();
+    let sha256_a = sha256_bytes(&[msg_key, &raw[x..x + 36]]);
+    let sha256_b = sha256_bytes(&[&raw[40 + x..40 + x + 36], msg_key]);
 
     let mut aes_key = [0u8; 32];
     aes_key[0..8].copy_from_slice(&sha256_a[0..8]);
@@ -342,10 +349,7 @@ pub fn server_decrypt_v2(packet: &[u8], auth_key: &AuthKey) -> Result<Vec<Client
     grammers_crypto::aes::ige_decrypt(&mut buf, &aes_key, &aes_iv);
 
     let raw = auth_key.to_bytes();
-    let mut hasher = Sha256::new();
-    hasher.update(&raw[88..88 + 32]);
-    hasher.update(&buf);
-    let expected: [u8; 32] = hasher.finalize().into();
+    let expected = sha256_bytes(&[&raw[88..88 + 32], &buf]);
     if msg_key != expected[8..24] {
         return Err("client msg_key mismatch".to_string());
     }
@@ -466,10 +470,7 @@ pub fn server_encrypt_v2(
     plaintext.extend_from_slice(&pad_bytes[..pad_len]);
 
     let raw = auth_key.to_bytes();
-    let mut hasher = Sha256::new();
-    hasher.update(&raw[88 + 8..88 + 8 + 32]);
-    hasher.update(&plaintext);
-    let msg_key_large: [u8; 32] = hasher.finalize().into();
+    let msg_key_large = sha256_bytes(&[&raw[88 + 8..88 + 8 + 32], &plaintext]);
     let mut msg_key = [0u8; 16];
     msg_key.copy_from_slice(&msg_key_large[8..24]);
 
@@ -589,7 +590,7 @@ impl PlainDhState {
                 let req =
                     tl::functions::ReqPqMulti::deserialize(&mut cur).map_err(|e| e.to_string())?;
                 self.nonce = req.nonce;
-                getrandom::fill(&mut self.server_nonce).map_err(|e| e.to_string())?;
+                fill_random(&mut self.server_nonce)?;
                 // pq = 17 * 19 = 323 (fast factorization for tests)
                 let pq: u64 = 17 * 19;
                 let resp = tl::enums::ResPq::Pq(tl::types::ResPq {
@@ -617,7 +618,7 @@ impl PlainDhState {
                 self.new_nonce = inner.new_nonce();
 
                 let mut rand_a = [0u8; 256];
-                getrandom::fill(&mut rand_a).map_err(|e| e.to_string())?;
+                fill_random(&mut rand_a)?;
                 let a = BigUint::from_bytes_be(&rand_a);
                 let dh_prime = BigUint::from_bytes_be(&TEST_DH_PRIME);
                 let g = BigUint::from(3u32);
@@ -638,9 +639,9 @@ impl PlainDhState {
                 })
                 .to_bytes();
 
-                let sha: [u8; 20] = Sha1::digest(&inner_dh).into();
+                let sha = digest::digest(&SHA1_FOR_LEGACY_USE_ONLY, &inner_dh);
                 let mut plain = Vec::with_capacity(20 + inner_dh.len() + 16);
-                plain.extend_from_slice(&sha);
+                plain.extend_from_slice(sha.as_ref());
                 plain.extend_from_slice(&inner_dh);
                 let pad_len = (16 - (plain.len() % 16)) % 16;
                 plain.resize(plain.len() + pad_len, 0x55);

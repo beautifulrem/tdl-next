@@ -39,7 +39,6 @@ struct FaultPatchRequest {
     chat_forwards_restricted: Option<bool>,
     drop_author_forbidden: Option<bool>,
     chat_write_forbidden: Option<bool>,
-    chat_write_forbidden_peers: Option<Vec<i64>>,
     chat_admin_required_filters: Option<Vec<String>>,
     next_takeout_init_delay: Option<u32>,
     next_slowmode_wait: Option<u32>,
@@ -69,10 +68,6 @@ pub(super) async fn handle_faults_add(
         };
         push_generic_rule(cluster, rule).await;
         return json_resp(StatusCode::OK, &json!({ "ok": true }));
-    }
-
-    if let Some(fault_type) = map.get("type").and_then(Value::as_str) {
-        return apply_named_fault(fault_type, map, cluster).await;
     }
 
     let patch: FaultPatchRequest = match serde_json::from_value(obj) {
@@ -150,9 +145,6 @@ pub(super) async fn handle_faults_add(
             if let Some(v) = patch.chat_write_forbidden {
                 f.chat_write_forbidden = v;
             }
-            if let Some(ids) = patch.chat_write_forbidden_peers {
-                f.chat_write_forbidden_peers.extend(ids);
-            }
             if let Some(filters) = patch.chat_admin_required_filters {
                 f.chat_admin_required_filters.extend(filters);
             }
@@ -179,167 +171,6 @@ pub(super) async fn handle_faults_add(
             }
         })
         .await;
-
-    json_resp(StatusCode::OK, &json!({ "ok": true }))
-}
-
-async fn apply_named_fault(
-    fault_type: &str,
-    map: &serde_json::Map<String, Value>,
-    cluster: &MockTelegramCluster,
-) -> Response<Full<Bytes>> {
-    let remaining = match parse_positive_remaining(map.get("times")) {
-        Ok(r) => r,
-        Err(e) => return bad_request(e),
-    };
-    let dc_id = map.get("dc_id").and_then(Value::as_i64).map(|n| n as i32);
-    let file_id = match parse_optional_file_id(map.get("file_id")) {
-        Ok(fid) => fid,
-        Err(e) => return bad_request(e),
-    };
-
-    let default_rpc = |fallback: &str| {
-        map.get("rpc_name")
-            .and_then(Value::as_str)
-            .unwrap_or(fallback)
-            .to_string()
-    };
-    let base_rule = |rpc_name: String, action: GenericFaultAction| GenericFaultRule {
-        rpc_name,
-        dc_id,
-        file_id,
-        participant_filter: None,
-        action,
-        remaining,
-        code: 0,
-        message: String::new(),
-        stall_ms: 0,
-        then_rules: Vec::new(),
-    };
-    let rpc_error = |rpc_name: String, code: i32, message: String| GenericFaultRule {
-        code,
-        message,
-        ..base_rule(rpc_name, GenericFaultAction::RpcError)
-    };
-
-    match fault_type {
-        "flood_wait" | "flood_premium_wait" => {
-            let secs = map.get("seconds").and_then(Value::as_u64).unwrap_or(1);
-            let prefix = if fault_type == "flood_premium_wait" {
-                "FLOOD_PREMIUM_WAIT"
-            } else {
-                "FLOOD_WAIT"
-            };
-            let rule = rpc_error(
-                default_rpc("upload.getFile"),
-                420,
-                format!("{prefix}_{secs}"),
-            );
-            push_generic_rule(cluster, rule).await;
-        }
-        "stall" => {
-            let rule = GenericFaultRule {
-                code: 420,
-                stall_ms: extract_stall_ms(map),
-                ..base_rule(default_rpc("upload.getFile"), GenericFaultAction::Stall)
-            };
-            push_generic_rule(cluster, rule).await;
-        }
-        "tcp_reset" => {
-            let rule = base_rule(default_rpc("upload.getFile"), GenericFaultAction::TcpReset);
-            push_generic_rule(cluster, rule).await;
-        }
-        "file_migrate" => {
-            let target_dc = map.get("target_dc").and_then(Value::as_i64).unwrap_or(2) as i32;
-            let rule = rpc_error(
-                default_rpc("upload.getFile"),
-                303,
-                format!("FILE_MIGRATE_{target_dc}"),
-            );
-            push_generic_rule(cluster, rule).await;
-        }
-        "file_reference_expired" => {
-            let rule = rpc_error(
-                default_rpc("upload.getFile"),
-                400,
-                "FILE_REFERENCE_EXPIRED".to_string(),
-            );
-            push_generic_rule(cluster, rule).await;
-        }
-        "cdn_reupload_needed" => {
-            let rule = base_rule(
-                default_rpc("upload.getCdnFile"),
-                GenericFaultAction::CdnReuploadNeeded,
-            );
-            push_generic_rule(cluster, rule).await;
-        }
-        "takeout_init_delay" => {
-            let secs = map.get("seconds").and_then(Value::as_u64).unwrap_or(1);
-            let rule = rpc_error(
-                "account.initTakeoutSession".to_string(),
-                420,
-                format!("TAKEOUT_INIT_DELAY_{secs}"),
-            );
-            push_generic_rule(cluster, rule).await;
-        }
-        "chat_admin_required" => {
-            let pf = normalize_participant_filter(
-                map.get("participant_filter")
-                    .or_else(|| map.get("participant_filters"))
-                    .or_else(|| map.get("filters")),
-            )
-            .unwrap_or_else(|| "admins,kicked,banned".to_string());
-            let rule = GenericFaultRule {
-                participant_filter: Some(pf),
-                ..rpc_error(
-                    "channels.getParticipants".to_string(),
-                    403,
-                    "CHAT_ADMIN_REQUIRED".to_string(),
-                )
-            };
-            push_generic_rule(cluster, rule).await;
-        }
-        "chat_forwards_restricted" => {
-            cluster
-                .faults
-                .update(|f| f.chat_forwards_restricted = true)
-                .await;
-        }
-        "drop_author_forbidden" => {
-            cluster
-                .faults
-                .update(|f| f.drop_author_forbidden = true)
-                .await;
-        }
-        "chat_write_forbidden" => {
-            cluster
-                .faults
-                .update(|f| f.chat_write_forbidden = true)
-                .await;
-        }
-        "slowmode_wait" => {
-            let secs = map.get("seconds").and_then(Value::as_u64).unwrap_or(1) as u32;
-            cluster
-                .faults
-                .update(|f| f.next_slowmode_wait = Some(secs))
-                .await;
-        }
-        "tamper_cdn_offsets" => {
-            if let Some(arr) = map.get("offsets").and_then(Value::as_array) {
-                cluster
-                    .faults
-                    .update(|f| {
-                        for item in arr {
-                            if let Some(off) = item.as_i64() {
-                                f.tamper_cdn_offsets.insert(off);
-                            }
-                        }
-                    })
-                    .await;
-            }
-        }
-        other => return bad_request(format!("unknown fault type: {other}")),
-    }
 
     json_resp(StatusCode::OK, &json!({ "ok": true }))
 }

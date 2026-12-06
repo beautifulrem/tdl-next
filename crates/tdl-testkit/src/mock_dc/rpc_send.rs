@@ -79,7 +79,7 @@ pub(super) async fn try_dispatch_send(
             let (to_peer_kind, target_peer_id) =
                 extract_input_peer_kind_and_id(&req.peer, self_uid);
             if let Some(err_out) =
-                check_write_and_rate_faults(req_msg_id, target_peer_id, false, false, shared).await
+                check_write_and_rate_faults(req_msg_id, false, false, shared).await
             {
                 return Some(err_out);
             }
@@ -114,7 +114,7 @@ pub(super) async fn try_dispatch_send(
             let (to_peer_kind, target_peer_id) =
                 extract_input_peer_kind_and_id(&req.peer, self_uid);
             if let Some(err_out) =
-                check_write_and_rate_faults(req_msg_id, target_peer_id, false, false, shared).await
+                check_write_and_rate_faults(req_msg_id, false, false, shared).await
             {
                 return Some(err_out);
             }
@@ -178,7 +178,7 @@ pub(super) async fn try_dispatch_send(
             let (to_peer_kind, target_peer_id) =
                 extract_input_peer_kind_and_id(&req.peer, self_uid);
             if let Some(err_out) =
-                check_write_and_rate_faults(req_msg_id, target_peer_id, false, false, shared).await
+                check_write_and_rate_faults(req_msg_id, false, false, shared).await
             {
                 return Some(err_out);
             }
@@ -252,8 +252,7 @@ pub(super) async fn try_dispatch_send(
                 extract_input_peer_kind_and_id(&req.from_peer, self_uid);
             let (to_peer_kind, to_peer_id) = extract_input_peer_kind_and_id(&req.to_peer, self_uid);
             if let Some(err_out) =
-                check_write_and_rate_faults(req_msg_id, to_peer_id, true, req.drop_author, shared)
-                    .await
+                check_write_and_rate_faults(req_msg_id, true, req.drop_author, shared).await
             {
                 return Some(err_out);
             }
@@ -316,7 +315,6 @@ pub(super) async fn try_dispatch_send(
 
 async fn check_write_and_rate_faults(
     req_msg_id: i64,
-    target_peer_id: Option<i64>,
     is_forward: bool,
     drop_author: bool,
     shared: &Arc<MockClusterShared>,
@@ -338,9 +336,7 @@ async fn check_write_and_rate_faults(
             )));
         }
     }
-    if faults.chat_write_forbidden
-        || target_peer_id.is_some_and(|id| faults.chat_write_forbidden_peers.contains(&id))
-    {
+    if faults.chat_write_forbidden {
         return Some(RpcDispatchOutcome::Reply(encode_rpc_error(
             req_msg_id,
             403,

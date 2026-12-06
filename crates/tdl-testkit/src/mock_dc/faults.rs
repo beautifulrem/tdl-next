@@ -91,7 +91,6 @@ pub struct FaultRule {
     pub chat_forwards_restricted: bool,
     pub drop_author_forbidden: bool,
     pub chat_write_forbidden: bool,
-    pub chat_write_forbidden_peers: HashSet<i64>,
     pub chat_admin_required_filters: HashSet<String>,
     pub cdn_redirect_files: HashSet<i64>,
     pub require_reupload_once: bool,

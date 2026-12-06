@@ -3,11 +3,10 @@ use std::sync::atomic::Ordering;
 
 use aes::cipher::{KeyIvInit, StreamCipher};
 use grammers_tl_types::{self as tl, Cursor, Identifiable, Serializable};
-use sha2::{Digest as _, Sha256};
 
 use tdl_protocol::FileHashEntry;
 
-use crate::crypto_server::{encode_rpc_error, encode_rpc_result};
+use crate::crypto_server::{encode_rpc_error, encode_rpc_result, sha256_bytes};
 
 use super::faults::format_flood_wait_message;
 use super::state::{DcMetricsInner, MockClusterShared, update_max};
@@ -469,7 +468,7 @@ fn compute_file_hashes(data: &[u8]) -> Vec<FileHashEntry> {
     let mut out = Vec::new();
     for (idx, chunk) in data.chunks(HASH_BLOCK).enumerate() {
         let offset = (idx * HASH_BLOCK) as u64;
-        let hash: [u8; 32] = Sha256::digest(chunk).into();
+        let hash = sha256_bytes(&[chunk]);
         out.push(FileHashEntry {
             offset,
             limit: chunk.len() as i32,

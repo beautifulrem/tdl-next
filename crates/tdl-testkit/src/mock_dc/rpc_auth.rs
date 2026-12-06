@@ -1,12 +1,13 @@
 use std::net::SocketAddr;
+use std::num::NonZeroU32;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
 use grammers_tl_types::{self as tl, Cursor, Deserializable, Identifiable, Serializable};
 use num_bigint::BigUint;
-use sha2::{Digest as _, Sha256, Sha512};
+use ring::pbkdf2;
 
-use crate::crypto_server::{TEST_DH_PRIME, encode_rpc_error, encode_rpc_result};
+use crate::crypto_server::{TEST_DH_PRIME, encode_rpc_error, encode_rpc_result, sha256_bytes};
 
 use super::rpc_dialogs::build_tl_user_with;
 use super::state::MockClusterShared;
@@ -411,11 +412,7 @@ pub(super) fn mock_authorization_with(cfg: &MockAuthConfig) -> tl::enums::auth::
 }
 
 fn srp_sha256(parts: &[&[u8]]) -> [u8; 32] {
-    let mut h = Sha256::new();
-    for p in parts {
-        h.update(p);
-    }
-    h.finalize().into()
+    sha256_bytes(parts)
 }
 
 fn srp_pad256(data: &[u8]) -> [u8; 256] {
@@ -432,7 +429,13 @@ fn srp_sh(data: &[u8], salt: &[u8]) -> [u8; 32] {
 fn srp_ph2(password: &[u8], salt1: &[u8], salt2: &[u8]) -> [u8; 32] {
     let h1 = srp_sh(&srp_sh(password, salt1), salt2);
     let mut dk = [0u8; 64];
-    pbkdf2::pbkdf2_hmac::<Sha512>(&h1, salt1, 100_000, &mut dk);
+    pbkdf2::derive(
+        pbkdf2::PBKDF2_HMAC_SHA512,
+        NonZeroU32::new(100_000).expect("non-zero iterations"),
+        salt1,
+        &h1,
+        &mut dk,
+    );
     srp_sh(&dk, salt2)
 }
 

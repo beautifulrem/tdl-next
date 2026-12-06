@@ -5,7 +5,7 @@ use flate2::Compression;
 use flate2::write::GzEncoder;
 use grammers_crypto::AuthKey;
 use grammers_tl_types::{self as tl, Cursor, Deserializable, Identifiable, Serializable};
-use sha2::{Digest as _, Sha256};
+use ring::digest::{Context, SHA256, digest};
 use tdl_protocol::{
     BackendConfig, GrammersBackend, MediaPool, MtprotoBackend, ProtocolError, TakeoutConfig,
 };
@@ -35,22 +35,24 @@ fn client_encrypt_v2(
     plaintext.extend_from_slice(&pad_bytes[..pad_len]);
 
     let raw = auth_key.to_bytes();
-    let mut hasher = Sha256::new();
+    let mut hasher = Context::new(&SHA256);
     hasher.update(&raw[88..88 + 32]);
     hasher.update(&plaintext);
-    let msg_key_large: [u8; 32] = hasher.finalize().into();
+    let msg_key_large = hasher.finish();
     let mut msg_key = [0u8; 16];
-    msg_key.copy_from_slice(&msg_key_large[8..24]);
+    msg_key.copy_from_slice(&msg_key_large.as_ref()[8..24]);
 
     let mut sha256_a_in = Vec::with_capacity(52);
     sha256_a_in.extend_from_slice(&msg_key);
     sha256_a_in.extend_from_slice(&raw[0..36]);
-    let sha256_a: [u8; 32] = Sha256::digest(&sha256_a_in).into();
+    let sha256_a_d = digest(&SHA256, &sha256_a_in);
+    let sha256_a = sha256_a_d.as_ref();
 
     let mut sha256_b_in = Vec::with_capacity(52);
     sha256_b_in.extend_from_slice(&raw[40..76]);
     sha256_b_in.extend_from_slice(&msg_key);
-    let sha256_b: [u8; 32] = Sha256::digest(&sha256_b_in).into();
+    let sha256_b_d = digest(&SHA256, &sha256_b_in);
+    let sha256_b = sha256_b_d.as_ref();
 
     let mut aes_key = [0u8; 32];
     aes_key[0..8].copy_from_slice(&sha256_a[0..8]);
@@ -78,15 +80,16 @@ fn rsa_pad_for_test(data: &[u8], rsa: &TestRsaKeypair) -> Vec<u8> {
     let rev_prefix: Vec<u8> = padded.iter().copied().rev().collect();
     let mut temp_key = [0x17u8; 32];
     loop {
-        let mut h = Sha256::new();
-        h.update(temp_key);
+        let mut h = Context::new(&SHA256);
+        h.update(&temp_key);
         h.update(&padded);
-        let digest: [u8; 32] = h.finalize().into();
+        let d = h.finish();
         let mut rev = rev_prefix.clone();
-        rev.extend_from_slice(&digest);
+        rev.extend_from_slice(d.as_ref());
         assert_eq!(rev.len(), 224);
         grammers_crypto::aes::ige_encrypt(&mut rev, &temp_key, &[0u8; 32]);
-        let aes_hash: [u8; 32] = Sha256::digest(&rev).into();
+        let aes_hash_d = digest(&SHA256, &rev);
+        let aes_hash = aes_hash_d.as_ref();
         let mut block = Vec::with_capacity(256);
         for i in 0..32 {
             block.push(temp_key[i] ^ aes_hash[i]);
@@ -245,8 +248,8 @@ async fn unauthed_session_discovers_dcs_and_follows_migrate_and_cdn_redirects() 
         .await
         .expect("CDN download with test_cdn_pubkey_pem");
     assert_eq!(
-        Sha256::digest(&cdn_chunk.bytes),
-        Sha256::digest(&cdn_payload)
+        digest(&SHA256, &cdn_chunk.bytes).as_ref(),
+        digest(&SHA256, &cdn_payload).as_ref()
     );
 
     // Asking DC 1 media lane for a file seeded on DC 4 returns FILE_MIGRATE_4 and records triggered_history.

@@ -14,9 +14,9 @@ use hyper::body::{Bytes, Incoming};
 use hyper::server::conn::http1;
 use hyper::service::service_fn;
 use hyper_util::rt::TokioIo;
+use ring::digest::{self, SHA256};
 use ring::rand::SystemRandom;
 use ring::signature::{Ed25519KeyPair, KeyPair};
-use sha2::{Digest as _, Sha256};
 use tokio::net::TcpListener;
 use tokio::sync::{Mutex, watch};
 use tokio::task::JoinHandle;
@@ -324,7 +324,7 @@ async fn handle_http(req: Request<Incoming>, state: Arc<MockUpdateState>) -> Res
                 let digest = if faults.tamper_checksum {
                     "0".repeat(64)
                 } else {
-                    tdl_protocol::encode_hex_lower(&Sha256::digest(&bytes))
+                    tdl_protocol::encode_hex_lower(digest::digest(&SHA256, &bytes).as_ref())
                 };
                 checksums_txt.push_str(&format!("{digest}  {asset_name}\n"));
             }
