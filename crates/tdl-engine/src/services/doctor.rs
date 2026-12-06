@@ -1,7 +1,7 @@
 use std::path::PathBuf;
 
 use serde::{Deserialize, Serialize};
-use tdl_core::StorageKind;
+use tdl_core::{AppConfig, StorageKind};
 use tdl_protocol::ProxyConfig;
 use tdl_storage::{SecretBackendKind, verify_strict_existing_file};
 
@@ -136,61 +136,7 @@ pub(crate) async fn doctor_diagnostics(
         .map_err(|e| EngineError::Io(format!("doctor blocking probe panicked: {e}")))?;
 
     let app = &engine.config().app;
-
-    let proxy = match &app.proxy {
-        ProxyConfig::Direct => RedactedProxyReport {
-            kind: "direct".to_string(),
-            host: None,
-            port: None,
-            has_auth: false,
-            tls: false,
-            tls_verify: true,
-            custom_ca_configured: app.custom_ca_pem_path.is_some(),
-            custom_ca_readable,
-        },
-        ProxyConfig::Socks5 {
-            host,
-            port,
-            username,
-            password,
-            remote_dns,
-        } => RedactedProxyReport {
-            kind: if *remote_dns {
-                "socks5h".to_string()
-            } else {
-                "socks5".to_string()
-            },
-            host: Some(host.clone()),
-            port: Some(*port),
-            has_auth: username.is_some() || password.is_some(),
-            tls: false,
-            tls_verify: true,
-            custom_ca_configured: app.custom_ca_pem_path.is_some(),
-            custom_ca_readable,
-        },
-        ProxyConfig::HttpConnect {
-            host,
-            port,
-            username,
-            password,
-            tls,
-            tls_verify,
-            custom_ca_pem,
-        } => RedactedProxyReport {
-            kind: if *tls {
-                "https".to_string()
-            } else {
-                "http".to_string()
-            },
-            host: Some(host.clone()),
-            port: Some(*port),
-            has_auth: username.is_some() || password.is_some(),
-            tls: *tls,
-            tls_verify: *tls_verify,
-            custom_ca_configured: app.custom_ca_pem_path.is_some() || custom_ca_pem.is_some(),
-            custom_ca_readable,
-        },
-    };
+    let proxy = redact_proxy_report(app, custom_ca_readable);
 
     let storage_kind = match app.storage.kind {
         StorageKind::Sqlite => "sqlite",
@@ -237,43 +183,8 @@ pub(crate) async fn doctor_diagnostics(
     };
 
     let pool = engine.pool_metrics().await;
-
-    let (probe_server, probe_offset_ms, probe_error) = match ntp_probe {
-        Some(server) if !server.trim().is_empty() => {
-            match engine.backend().ntp_offset(server.trim()).await {
-                Ok(ms) => (Some(server.trim().to_string()), Some(ms), None),
-                Err(e) => (Some(server.trim().to_string()), None, Some(e.to_string())),
-            }
-        }
-        _ => (None, None, None),
-    };
-    let ntp = NtpDiagnostics {
-        configured_server: app.ntp_server.clone(),
-        cached_offset_ms: engine.ntp_offset_ms(),
-        probe_server,
-        probe_offset_ms,
-        probe_error,
-    };
-
-    let home_dc = engine.backend().home_dc();
-    let connectivity = match engine.backend().dc_options().await {
-        Ok(table) => ConnectivityDiagnostics {
-            home_dc,
-            primary_dc_count: table.primary_v4.len().max(table.primary_v6.len()),
-            media_only_dc_count: table.media_only_v4.len().max(table.media_only_v6.len()),
-            cdn_dc_count: table.cdn_v4.len().max(table.cdn_v6.len()),
-            dc_options_ok: true,
-            dc_options_error: None,
-        },
-        Err(e) => ConnectivityDiagnostics {
-            home_dc,
-            primary_dc_count: 0,
-            media_only_dc_count: 0,
-            cdn_dc_count: 0,
-            dc_options_ok: false,
-            dc_options_error: Some(e.to_string()),
-        },
-    };
+    let ntp = probe_ntp_diagnostics(engine, ntp_probe).await;
+    let connectivity = probe_connectivity_diagnostics(engine).await;
 
     let healthy = storage.db_strict_perms_ok
         && storage.integrity_check.eq_ignore_ascii_case("ok")
@@ -291,6 +202,94 @@ pub(crate) async fn doctor_diagnostics(
         ntp,
         connectivity,
     })
+}
+
+fn redact_proxy_report(app: &AppConfig, custom_ca_readable: Option<bool>) -> RedactedProxyReport {
+    match &app.proxy {
+        ProxyConfig::Direct => RedactedProxyReport {
+            kind: "direct".to_string(),
+            host: None,
+            port: None,
+            has_auth: false,
+            tls: false,
+            tls_verify: true,
+            custom_ca_configured: app.custom_ca_pem_path.is_some(),
+            custom_ca_readable,
+        },
+        ProxyConfig::Socks5 {
+            host,
+            port,
+            username,
+            password,
+            remote_dns,
+        } => RedactedProxyReport {
+            kind: if *remote_dns { "socks5h" } else { "socks5" }.to_string(),
+            host: Some(host.clone()),
+            port: Some(*port),
+            has_auth: username.is_some() || password.is_some(),
+            tls: false,
+            tls_verify: true,
+            custom_ca_configured: app.custom_ca_pem_path.is_some(),
+            custom_ca_readable,
+        },
+        ProxyConfig::HttpConnect {
+            host,
+            port,
+            username,
+            password,
+            tls,
+            tls_verify,
+            custom_ca_pem,
+        } => RedactedProxyReport {
+            kind: if *tls { "https" } else { "http" }.to_string(),
+            host: Some(host.clone()),
+            port: Some(*port),
+            has_auth: username.is_some() || password.is_some(),
+            tls: *tls,
+            tls_verify: *tls_verify,
+            custom_ca_configured: app.custom_ca_pem_path.is_some() || custom_ca_pem.is_some(),
+            custom_ca_readable,
+        },
+    }
+}
+
+async fn probe_ntp_diagnostics(engine: &EngineHandle, ntp_probe: Option<&str>) -> NtpDiagnostics {
+    let (probe_server, probe_offset_ms, probe_error) = match ntp_probe.map(str::trim) {
+        Some(server) if !server.is_empty() => match engine.backend().ntp_offset(server).await {
+            Ok(ms) => (Some(server.to_string()), Some(ms), None),
+            Err(e) => (Some(server.to_string()), None, Some(e.to_string())),
+        },
+        _ => (None, None, None),
+    };
+    NtpDiagnostics {
+        configured_server: engine.config().app.ntp_server.clone(),
+        cached_offset_ms: engine.ntp_offset_ms(),
+        probe_server,
+        probe_offset_ms,
+        probe_error,
+    }
+}
+
+async fn probe_connectivity_diagnostics(engine: &EngineHandle) -> ConnectivityDiagnostics {
+    let home_dc = engine.backend().home_dc();
+    match engine.backend().dc_options().await {
+        Ok(table) => ConnectivityDiagnostics {
+            home_dc,
+            primary_dc_count: table.primary_v4.len().max(table.primary_v6.len()),
+            media_only_dc_count: table.media_only_v4.len().max(table.media_only_v6.len()),
+            cdn_dc_count: table.cdn_v4.len().max(table.cdn_v6.len()),
+            dc_options_ok: true,
+            dc_options_error: None,
+        },
+        Err(e) => ConnectivityDiagnostics {
+            home_dc,
+            primary_dc_count: 0,
+            media_only_dc_count: 0,
+            cdn_dc_count: 0,
+            dc_options_ok: false,
+            dc_options_error: Some(e.to_string()),
+        },
+    }
 }
 
 /// Formats a [`DoctorReport`] as plain human-readable text without ANSI escapes or secrets.
@@ -357,8 +356,7 @@ pub fn format_doctor_table(report: &DoctorReport) -> String {
 
 /// Formats a [`DoctorReport`] as pretty JSON without ANSI escapes or secrets.
 pub fn format_doctor_json(report: &DoctorReport) -> Result<String, EngineError> {
-    serde_json::to_string_pretty(report)
-        .map_err(|e| EngineError::Io(format!("failed to serialize doctor report JSON: {e}")))
+    super::format_json_pretty(report, "doctor report")
 }
 
 fn redact_url_credentials(raw: &str) -> String {

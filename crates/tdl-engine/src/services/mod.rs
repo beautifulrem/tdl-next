@@ -26,6 +26,30 @@ use crate::error::EngineError;
 use crate::rate_limit::flood_retry_budget_exhausted;
 use crate::scheduler::download_common::{extract_flood_wait, wait_out_flood};
 
+/// Formats a serializable value as pretty JSON, mapping errors into [`EngineError::Io`].
+pub(crate) fn format_json_pretty<T: serde::Serialize + ?Sized>(
+    value: &T,
+    label: &str,
+) -> Result<String, EngineError> {
+    serde_json::to_string_pretty(value)
+        .map_err(|e| EngineError::Io(format!("failed to serialize {label} JSON: {e}")))
+}
+
+/// Formats a slice of serializable items as newline-delimited JSON (JSONL).
+pub(crate) fn format_jsonl<T: serde::Serialize>(
+    items: &[T],
+    label: &str,
+) -> Result<String, EngineError> {
+    let mut out = String::new();
+    for item in items {
+        let line = serde_json::to_string(item)
+            .map_err(|e| EngineError::Io(format!("failed to serialize {label} JSONL: {e}")))?;
+        out.push_str(&line);
+        out.push('\n');
+    }
+    Ok(out)
+}
+
 /// The user-facing notice for messages skipped because they were deleted, capping the id
 /// list at a five-item preview (`a, b, c, d, e ... and N more`) so long deletions do not
 /// flood the log.

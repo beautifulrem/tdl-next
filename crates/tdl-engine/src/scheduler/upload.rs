@@ -62,16 +62,21 @@ struct UploadSharedState {
     max_chunk_retries: u32,
 }
 
+struct PreparedUpload {
+    source_file: Arc<std::fs::File>,
+    source_modified: Option<std::time::SystemTime>,
+    total_size: u64,
+    is_big: bool,
+    file_id: i64,
+    part_size: i32,
+    task: TransferTask,
+}
+
 impl TransferKernel {
-    /// Executes a streaming chunked upload (`upload.saveFilePart` / `saveBigFilePart`)
-    /// without buffering the entire file in memory, persisting chunk progress in `StorageHandle`.
-    pub async fn execute_upload(
+    async fn init_upload_task(
         &self,
-        req: KernelUploadRequest,
-        cancel: CancelToken,
-    ) -> Result<UploadedFileHandle, EngineError> {
-        let _transfer_lock =
-            acquire_shared_transfer_lock(transfer_lock_path(&self.storage, &self.config)).await?;
+        req: &KernelUploadRequest,
+    ) -> Result<PreparedUpload, EngineError> {
         let src_path = req.source_path.clone();
         let (source_file, meta) = tokio::task::spawn_blocking(move || {
             let file = BoundedDiskReader::open_checked(&src_path)?;
@@ -171,11 +176,104 @@ impl TransferKernel {
                 .await?;
             state
         };
-        let UploadResumeState {
+
+        Ok(PreparedUpload {
+            source_file,
+            source_modified,
+            total_size,
+            is_big,
+            file_id: state.file_id,
+            part_size: state.part_size,
+            task,
+        })
+    }
+
+    async fn finalize_upload_task(
+        &self,
+        task: &mut TransferTask,
+        source_file: Arc<std::fs::File>,
+        source_path: PathBuf,
+        source_modified: Option<std::time::SystemTime>,
+        total_size: u64,
+        is_big: bool,
+    ) -> Result<String, EngineError> {
+        let checksum = if is_big {
+            String::new()
+        } else {
+            BoundedDiskReader::stream_md5_hex(
+                Arc::clone(&source_file),
+                source_path.clone(),
+                total_size,
+            )
+            .await?
+        };
+        let checksum = tokio::task::spawn_blocking(move || {
+            let current = source_file.metadata().map_err(|e| {
+                EngineError::from_io_with_path(source_path.display().to_string(), e)
+            })?;
+            if current.len() != total_size || current.modified().ok() != source_modified {
+                return Err(EngineError::Integrity(format!(
+                    "upload source '{}' changed during upload",
+                    source_path.display()
+                )));
+            }
+            Ok(checksum)
+        })
+        .await
+        .map_err(|e| EngineError::Io(format!("inspect upload file task failed: {e}")))??;
+
+        if task.state == TransferState::WaitingRateLimit {
+            *task = self
+                .persist_transition(
+                    task.id,
+                    TransferState::WaitingRateLimit,
+                    &[],
+                    TransferState::Running,
+                    None,
+                    None,
+                )
+                .await?;
+        }
+        self.storage.flush().await?;
+        self.persist_transition(
+            task.id,
+            TransferState::Running,
+            &[],
+            TransferState::Completed,
+            None,
+            None,
+        )
+        .await?;
+        Ok(checksum)
+    }
+
+    async fn fail_upload_task(&self, task: &mut TransferTask, err: &EngineError) {
+        let _ = self.mark_task_failed(task, &err.to_string()).await;
+        self.pool.bus().emit(EngineEvent::Error {
+            task_id: Some(task.id),
+            message: err.to_string(),
+            retryable: err.is_retryable(),
+        });
+    }
+
+    /// Executes a streaming chunked upload (`upload.saveFilePart` / `saveBigFilePart`)
+    /// without buffering the entire file in memory, persisting chunk progress in `StorageHandle`.
+    pub async fn execute_upload(
+        &self,
+        req: KernelUploadRequest,
+        cancel: CancelToken,
+    ) -> Result<UploadedFileHandle, EngineError> {
+        let _transfer_lock =
+            acquire_shared_transfer_lock(transfer_lock_path(&self.storage, &self.config)).await?;
+        let PreparedUpload {
+            source_file,
+            source_modified,
+            total_size,
+            is_big,
             file_id,
             part_size: effective_part_size,
-            ..
-        } = state;
+            mut task,
+        } = self.init_upload_task(&req).await?;
 
         let task_id = task.id;
         self.pool.bus().emit(EngineEvent::TaskAdded {
@@ -295,77 +393,25 @@ impl TransferKernel {
                     .handle_transfer_cancel(&mut task, req.pause_on_cancel)
                     .await;
             }
-            let _ = self.mark_task_failed(&mut task, &err.to_string()).await;
-            self.pool.bus().emit(EngineEvent::Error {
-                task_id: Some(task_id),
-                message: err.to_string(),
-                retryable: err.is_retryable(),
-            });
+            self.fail_upload_task(&mut task, &err).await;
             return Err(err);
         }
 
         task.state = *upload_shared.task_state.lock().await;
-        let finalize_res: Result<String, EngineError> = async {
-            let checksum = if is_big {
-                String::new()
-            } else {
-                BoundedDiskReader::stream_md5_hex(
-                    Arc::clone(&source_file),
-                    req.source_path.clone(),
-                    total_size,
-                )
-                .await?
-            };
-            let source_path = req.source_path.clone();
-            let checksum = tokio::task::spawn_blocking(move || {
-                let current = source_file.metadata().map_err(|e| {
-                    EngineError::from_io_with_path(source_path.display().to_string(), e)
-                })?;
-                if current.len() != total_size || current.modified().ok() != source_modified {
-                    return Err(EngineError::Integrity(format!(
-                        "upload source '{}' changed during upload",
-                        source_path.display()
-                    )));
-                }
-                Ok(checksum)
-            })
-            .await
-            .map_err(|e| EngineError::Io(format!("inspect upload file task failed: {e}")))??;
-
-            if task.state == TransferState::WaitingRateLimit {
-                task = self
-                    .persist_transition(
-                        task_id,
-                        TransferState::WaitingRateLimit,
-                        &[],
-                        TransferState::Running,
-                        None,
-                        None,
-                    )
-                    .await?;
-            }
-            self.storage.flush().await?;
-            self.persist_transition(
-                task_id,
-                TransferState::Running,
-                &[],
-                TransferState::Completed,
-                None,
-                None,
+        let md5_checksum = match self
+            .finalize_upload_task(
+                &mut task,
+                source_file,
+                req.source_path,
+                source_modified,
+                total_size,
+                is_big,
             )
-            .await?;
-            Ok(checksum)
-        }
-        .await;
-        let md5_checksum = match finalize_res {
+            .await
+        {
             Ok(checksum) => checksum,
             Err(err) => {
-                let _ = self.mark_task_failed(&mut task, &err.to_string()).await;
-                self.pool.bus().emit(EngineEvent::Error {
-                    task_id: Some(task_id),
-                    message: err.to_string(),
-                    retryable: err.is_retryable(),
-                });
+                self.fail_upload_task(&mut task, &err).await;
                 return Err(err);
             }
         };
@@ -412,6 +458,46 @@ impl TransferKernel {
         })
     }
 
+    async fn send_upload_part(
+        &self,
+        shared: &UploadSharedState,
+        dc_id: i32,
+        part_index: i32,
+        payload: Vec<u8>,
+        cancel: &CancelToken,
+    ) -> Result<Result<(), ProtocolError>, EngineError> {
+        let lease = match self
+            .pool
+            .acquire_media_lane_proto(dc_id, Some(shared.task_id), cancel)
+            .await?
+        {
+            Ok(lease) => lease,
+            Err(proto_err) => return Ok(Err(proto_err)),
+        };
+        if shared.is_big {
+            tokio::select! {
+                r = self.pool.media_pool().save_big_file_part(
+                    &lease,
+                    shared.file_id,
+                    part_index,
+                    shared.total_parts,
+                    payload,
+                ) => Ok(r),
+                () = cancel.cancelled() => Err(EngineError::Canceled),
+            }
+        } else {
+            tokio::select! {
+                r = self.pool.media_pool().save_file_part(
+                    &lease,
+                    shared.file_id,
+                    part_index,
+                    payload,
+                ) => Ok(r),
+                () = cancel.cancelled() => Err(EngineError::Canceled),
+            }
+        }
+    }
+
     async fn process_upload_part(
         &self,
         shared: Arc<UploadSharedState>,
@@ -440,37 +526,9 @@ impl TransferKernel {
             )
             .await?;
             let started = Instant::now();
-            let res = match self
-                .pool
-                .acquire_media_lane_proto(dc_id, Some(shared.task_id), &cancel)
-                .await?
-            {
-                Ok(lease) => {
-                    if shared.is_big {
-                        tokio::select! {
-                            r = self.pool.media_pool().save_big_file_part(
-                                &lease,
-                                shared.file_id,
-                                part_index,
-                                shared.total_parts,
-                                payload,
-                            ) => r,
-                            () = cancel.cancelled() => return Err(EngineError::Canceled),
-                        }
-                    } else {
-                        tokio::select! {
-                            r = self.pool.media_pool().save_file_part(
-                                &lease,
-                                shared.file_id,
-                                part_index,
-                                payload,
-                            ) => r,
-                            () = cancel.cancelled() => return Err(EngineError::Canceled),
-                        }
-                    }
-                }
-                Err(proto_err) => Err(proto_err),
-            };
+            let res = self
+                .send_upload_part(&shared, dc_id, part_index, payload, &cancel)
+                .await?;
 
             match res {
                 Ok(()) => {

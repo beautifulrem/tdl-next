@@ -1,4 +1,3 @@
-use std::fs::File;
 use std::io::{Read, Seek, SeekFrom};
 use std::path::Path;
 
@@ -74,16 +73,7 @@ struct BoxHeader {
 
 /// Parses ISO-BMFF/MP4 video duration and dimensions from a regular non-symlink file.
 pub fn parse_mp4_info_path(path: &Path) -> Result<Mp4Info, EngineError> {
-    let p_str = path.display().to_string();
-    let meta =
-        std::fs::symlink_metadata(path).map_err(|e| EngineError::from_io_with_path(&p_str, e))?;
-    if meta.file_type().is_symlink() || !meta.is_file() {
-        return Err(EngineError::UnsafePath(format!(
-            "MP4 source '{}' must be a regular non-symlink file",
-            path.display()
-        )));
-    }
-    let mut file = File::open(path).map_err(|e| EngineError::from_io_with_path(&p_str, e))?;
+    let mut file = crate::disk::open_regular_file(path, "MP4 source")?;
     parse_mp4_info(&mut file)
 }
 

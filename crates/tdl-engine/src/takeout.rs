@@ -227,8 +227,7 @@ impl TakeoutManager {
                 }
             };
 
-            let until_ms =
-                jiff::Timestamp::now().as_millisecond() + i64::from(delay_secs.max(1)) * 1000;
+            let until_ms = crate::scheduler::now_unix_ms() + i64::from(delay_secs.max(1)) * 1000;
             self.bus.emit(EngineEvent::RateLimitWait {
                 task_id: None,
                 dc_id: Some(self.backend.home_dc()),

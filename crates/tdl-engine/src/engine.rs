@@ -1,13 +1,11 @@
 use std::collections::{HashMap, HashSet};
-use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
 
 use tdl_core::{Namespace, TransferId, TransferState, TransferTask};
-use tdl_protocol::{CodeToken, MediaPool, MtprotoBackend, TakeoutConfig, TakeoutSessionId};
+use tdl_protocol::{MediaPool, MtprotoBackend, TakeoutConfig, TakeoutSessionId};
 use tdl_storage::{
-    CachedPeerRecord, ReconcileReport, RecoverReport, SecretStore, StorageHandle,
-    TransferHistoryEntry,
+    CachedPeerRecord, ReconcileReport, SecretStore, StorageHandle, TransferHistoryEntry,
 };
 use tokio::sync::{Mutex, broadcast};
 
@@ -18,24 +16,9 @@ use crate::events::{DcPoolTelemetry, EngineEvent, EngineEventBus, EngineSnapshot
 use crate::pool::DcPoolCoordinator;
 use crate::scheduler::{TransferKernel, now_unix_ms};
 use crate::serve_stream::{ServeMediaEntry, ServeMediaRangeReader};
-use crate::services::account::{AccountSummary, LogoutSummary};
-use crate::services::auth::{
-    AuthSessionInfo, LoginStepOutcome, QrStepOutcome, TdataAccountSelector, TdataImportOptions,
-    TdataImportOutcome, TwoFactorChallenge,
-};
-use crate::services::backup::{BackupOptions, BackupSummary, RecoverOptions};
-use crate::services::chat::{
-    ChatDialogRecord, ChatExportOptions, ChatExportSummary, ChatUsersOptions, ChatUsersSummary,
-};
-use crate::services::dl::{DownloadOptions, DownloadSummary, ServeSession};
-use crate::services::doctor::DoctorReport;
-use crate::services::forward::{ForwardOptions, ForwardSummary};
-use crate::services::up::{UploadOptions, UploadSummary};
-use crate::services::update::{UpdateApplyResult, UpdateOptions};
 use crate::takeout::{TakeoutLease, TakeoutManager};
-use crate::transfer_lock::{
-    acquire_shared_transfer_lock, transfer_lock_path, try_exclusive_transfer_lock,
-};
+use crate::transfer_lock::{transfer_lock_path, try_exclusive_transfer_lock};
+mod services;
 mod transfers;
 
 pub(crate) use transfers::{DestCollisionKey, dest_collision_key};
@@ -410,205 +393,5 @@ impl EngineHandle {
         takeout_id: Option<TakeoutSessionId>,
     ) -> ServeMediaRangeReader {
         ServeMediaRangeReader::new(entry, Arc::clone(&self.inner.pool), takeout_id)
-    }
-
-    /// Executes the headless `dl` pipeline (URLs, JSON exports, `--group`, filters, templates,
-    /// `--rewrite-ext`, post-rewrite `--skip-same`, `--continue`/`--restart`, takeout).
-    pub async fn submit_download(
-        &self,
-        opts: DownloadOptions,
-        cancel: CancelToken,
-    ) -> Result<DownloadSummary, EngineError> {
-        let _transfer_lock = acquire_shared_transfer_lock(transfer_lock_path(
-            &self.inner.storage,
-            &self.inner.config,
-        ))
-        .await?;
-        crate::services::dl::submit_download(self, opts, cancel).await
-    }
-
-    /// Resolves `dl` sources into a [`ServeSession`], retaining any active [`TakeoutLease`] for `tdl-serve`.
-    pub async fn prepare_serve_session(
-        &self,
-        sources: &[String],
-        takeout: bool,
-        cancel: &CancelToken,
-    ) -> Result<ServeSession, EngineError> {
-        crate::services::dl::prepare_serve_session(self, sources, takeout, cancel).await
-    }
-
-    /// Executes the headless `up` pipeline (directory walk, `.thumb` pairing/validation, MP4 metadata,
-    /// `--chat`/`--topic`/`--caption`, `--group` albums <= 10, idempotency, post-confirm `--rm`).
-    pub async fn submit_upload(
-        &self,
-        opts: UploadOptions,
-        cancel: CancelToken,
-    ) -> Result<UploadSummary, EngineError> {
-        let _transfer_lock = acquire_shared_transfer_lock(transfer_lock_path(
-            &self.inner.storage,
-            &self.inner.config,
-        ))
-        .await?;
-        crate::services::up::submit_upload(self, opts, cancel).await
-    }
-
-    /// Executes the headless `forward` pipeline (`direct` -> `clone` fallback, `--edit`, `--dry-run`,
-    /// `--single`, `--desc`, `thread=0` guard, engine-scoped staging with RAII cleanup).
-    pub async fn submit_forward(
-        &self,
-        opts: ForwardOptions,
-        cancel: CancelToken,
-    ) -> Result<ForwardSummary, EngineError> {
-        let _transfer_lock = acquire_shared_transfer_lock(transfer_lock_path(
-            &self.inner.storage,
-            &self.inner.config,
-        ))
-        .await?;
-        crate::services::forward::submit_forward(self, opts, cancel).await
-    }
-
-    /// Lists non-blocked, accessible dialogs and forum topics.
-    pub async fn list_chats(
-        &self,
-        cancel: &CancelToken,
-    ) -> Result<Vec<ChatDialogRecord>, EngineError> {
-        crate::services::chat::list_chats(self, cancel).await
-    }
-
-    /// Streams chat history/replies to an atomic JSON export (`time`/`id`/`last`, `--topic`/`--reply`,
-    /// `--with-content`, `--raw`, `--all`, short-batch pagination).
-    pub async fn export_chat(
-        &self,
-        opts: ChatExportOptions,
-        cancel: CancelToken,
-    ) -> Result<ChatExportSummary, EngineError> {
-        crate::services::chat::export_chat(self, opts, &cancel).await
-    }
-
-    /// Exports chat/channel participant buckets (`users`, `admins`, `kicked`, `banned`, `bots`),
-    /// skipping individual `CHAT_ADMIN_REQUIRED` buckets without failing the export.
-    pub async fn export_users(
-        &self,
-        opts: ChatUsersOptions,
-        cancel: CancelToken,
-    ) -> Result<ChatUsersSummary, EngineError> {
-        crate::services::chat::export_users(self, opts, &cancel).await
-    }
-
-    /// Returns the NTP clock offset in milliseconds measured at startup, if configured.
-    pub fn ntp_offset_ms(&self) -> Option<i64> {
-        self.inner.ntp_offset_ms
-    }
-
-    /// Refuses login/import when the active namespace is already signed in.
-    pub async fn ensure_namespace_not_signed_in(&self) -> Result<(), EngineError> {
-        crate::services::auth::ensure_namespace_not_signed_in(self).await
-    }
-
-    /// Starts phone/SMS code login (`auth.sendCode`, handling `PHONE_MIGRATE_X`).
-    pub async fn login_code_start(&self, phone: &str) -> Result<CodeToken, EngineError> {
-        crate::services::auth::login_code_start(self, phone).await
-    }
-
-    /// Completes phone/SMS code sign-in (`auth.signIn`), persisting on success or returning
-    /// a [`TwoFactorChallenge`] when `SESSION_PASSWORD_NEEDED` is signaled.
-    pub async fn login_code_complete(
-        &self,
-        token: &CodeToken,
-        code: &str,
-    ) -> Result<LoginStepOutcome, EngineError> {
-        crate::services::auth::login_code_complete(self, token, code).await
-    }
-
-    /// Completes 2FA SRP password verification (`auth.checkPassword`) and persists the session.
-    pub async fn login_password(
-        &self,
-        challenge: &TwoFactorChallenge,
-        password: &[u8],
-    ) -> Result<AuthSessionInfo, EngineError> {
-        crate::services::auth::login_password(self, challenge, password).await
-    }
-
-    /// Starts or polls QR login (`auth.exportLoginToken` / `auth.importLoginToken`), persisting on success.
-    pub async fn login_qr_step(&self, except_ids: &[i64]) -> Result<QrStepOutcome, EngineError> {
-        crate::services::auth::login_qr_step(self, except_ids).await
-    }
-
-    /// Imports a specific Telegram Desktop `tdata` account into the active namespace.
-    pub async fn import_tdata_account(
-        &self,
-        tdata_dir: &Path,
-        passcode: &[u8],
-        selector: TdataAccountSelector,
-        logout_desktop: bool,
-    ) -> Result<TdataImportOutcome, EngineError> {
-        crate::services::auth::import_tdata_account(
-            self,
-            tdata_dir,
-            passcode,
-            selector,
-            logout_desktop,
-        )
-        .await
-    }
-
-    /// Auto-discovers or opens `opts.desktop_path` and imports the selected `tdata` account.
-    pub async fn import_tdata(
-        &self,
-        opts: TdataImportOptions,
-    ) -> Result<TdataImportOutcome, EngineError> {
-        crate::services::auth::import_tdata(self, opts).await
-    }
-
-    /// Lists authenticated account namespaces (joined with `SecretStore`).
-    pub async fn list_accounts(&self) -> Result<Vec<AccountSummary>, EngineError> {
-        crate::services::account::list_accounts(self).await
-    }
-
-    /// Records the active account's username and name if they are missing (best effort).
-    pub async fn backfill_profile(&self) -> Result<(), EngineError> {
-        crate::services::account::backfill_profile(self).await
-    }
-
-    /// Logs out a namespace (calling bounded `auth.logOut` when targeting the active namespace)
-    /// and purges its local SQLite and `SecretStore` records.
-    pub async fn logout(
-        &self,
-        namespace: Option<&Namespace>,
-    ) -> Result<LogoutSummary, EngineError> {
-        crate::services::account::logout(self, namespace).await
-    }
-
-    /// Exports all namespaces into a native `.backup.tdln` or encrypted `.backup.tdln.enc` archive.
-    pub async fn backup(&self, opts: BackupOptions) -> Result<BackupSummary, EngineError> {
-        crate::services::backup::backup(self, opts).await
-    }
-
-    /// Restores a `.backup.tdln` or encrypted `.backup.tdln.enc` archive into SQLite + `SecretStore`.
-    pub async fn recover(&self, opts: RecoverOptions) -> Result<RecoverReport, EngineError> {
-        crate::services::backup::recover(self, opts).await
-    }
-
-    /// Collects secret-free diagnostics across config, SQLite, secrets, pool, NTP, and DCs.
-    pub async fn doctor_diagnostics(
-        &self,
-        ntp_probe: Option<&str>,
-    ) -> Result<DoctorReport, EngineError> {
-        crate::services::doctor::doctor_diagnostics(self, ntp_probe).await
-    }
-
-    /// Downloads, SHA-256 + Ed25519 verifies, safely extracts, and atomically swaps an update binary.
-    pub async fn apply_update(
-        &self,
-        opts: UpdateOptions,
-        cancel: &CancelToken,
-    ) -> Result<UpdateApplyResult, EngineError> {
-        crate::services::update::apply_update_with_events(
-            &self.config().app,
-            opts,
-            cancel,
-            Some(self.bus()),
-        )
-        .await
     }
 }

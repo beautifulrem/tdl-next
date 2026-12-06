@@ -114,20 +114,12 @@ pub fn format_accounts_table(accounts: &[AccountSummary]) -> String {
 
 /// Formats account summaries as pretty JSON array (`[]` when empty).
 pub fn format_accounts_json(accounts: &[AccountSummary]) -> Result<String, EngineError> {
-    serde_json::to_string_pretty(accounts)
-        .map_err(|e| EngineError::Io(format!("failed to serialize accounts JSON: {e}")))
+    super::format_json_pretty(accounts, "accounts")
 }
 
 /// Formats account summaries as JSONL (one JSON object per line).
 pub fn format_accounts_jsonl(accounts: &[AccountSummary]) -> Result<String, EngineError> {
-    let mut out = String::new();
-    for a in accounts {
-        let line = serde_json::to_string(a)
-            .map_err(|e| EngineError::Io(format!("failed to serialize account JSONL: {e}")))?;
-        out.push_str(&line);
-        out.push('\n');
-    }
-    Ok(out)
+    super::format_jsonl(accounts, "account")
 }
 
 /// Fills in the active namespace's username and display name from Telegram when they were

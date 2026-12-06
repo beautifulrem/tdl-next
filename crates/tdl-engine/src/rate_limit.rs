@@ -199,7 +199,7 @@ fn insert_monotonic<K: Eq + std::hash::Hash>(
         map.retain(|_, entry| entry.deadline > now_inst);
     }
     let deadline = now_inst + wait_dur;
-    let until_ms = jiff::Timestamp::now().as_millisecond() + i64::from(seconds.max(1)) * 1000;
+    let until_ms = crate::scheduler::now_unix_ms() + i64::from(seconds.max(1)) * 1000;
 
     match map.get_mut(&key) {
         Some(existing) if existing.deadline >= deadline => existing.until_ms,
@@ -264,7 +264,7 @@ mod tests {
     #[test]
     fn premium_flood_wait_cooldown_lasts_at_least_one_second() {
         let reg = CooldownRegistry::new();
-        let before = jiff::Timestamp::now().as_millisecond();
+        let before = crate::scheduler::now_unix_ms();
         let until = reg.record_dc_flood(4, 0, true);
         assert!(
             until - before >= 1_000,

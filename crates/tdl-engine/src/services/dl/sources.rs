@@ -1,5 +1,4 @@
 use std::collections::{BTreeMap, HashSet};
-use std::fs::File;
 use std::io::BufReader;
 
 use tdl_core::{ExportStreamParser, LinkTarget, MessageSourceInput, parse_message_source};
@@ -119,18 +118,8 @@ pub(crate) async fn collect_message_sources(
             }
             MessageSourceInput::ExportFile(path) => {
                 let (chat_id, ids) = tokio::task::spawn_blocking(move || {
-                    let p_str = path.display().to_string();
-                    let meta = std::fs::symlink_metadata(&path)
-                        .map_err(|e| EngineError::from_io_with_path(&p_str, e))?;
-                    if meta.file_type().is_symlink() || !meta.is_file() {
-                        return Err(EngineError::UnsafePath(format!(
-                            "export file '{}' must be a regular non-symlink file",
-                            path.display()
-                        )));
-                    }
-                    let file =
-                        File::open(&path).map_err(|e| EngineError::from_io_with_path(&p_str, e))?;
-                    Ok(ExportStreamParser::collect_message_ids(
+                    let file = crate::disk::open_regular_file(&path, "export file")?;
+                    Ok::<_, EngineError>(ExportStreamParser::collect_message_ids(
                         BufReader::new(file),
                         export_media_only,
                     )?)

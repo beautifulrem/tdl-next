@@ -1,4 +1,3 @@
-use std::fs::File;
 use std::io::Read;
 use std::path::Path;
 
@@ -9,15 +8,7 @@ const SNIFF_LIMIT: usize = 4096;
 /// Reads up to 4096 prefix bytes from `path` after verifying it is a regular non-symlink file.
 pub fn sniff_file_prefix(path: &Path) -> Result<Vec<u8>, EngineError> {
     let p_str = path.display().to_string();
-    let meta =
-        std::fs::symlink_metadata(path).map_err(|e| EngineError::from_io_with_path(&p_str, e))?;
-    if meta.file_type().is_symlink() || !meta.is_file() {
-        return Err(EngineError::UnsafePath(format!(
-            "source '{}' must be a regular non-symlink file",
-            path.display()
-        )));
-    }
-    let mut file = File::open(path).map_err(|e| EngineError::from_io_with_path(&p_str, e))?;
+    let mut file = crate::disk::open_regular_file(path, "source")?;
     let mut buf = vec![0u8; SNIFF_LIMIT];
     let mut total = 0usize;
     while total < SNIFF_LIMIT {
