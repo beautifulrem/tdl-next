@@ -1,10 +1,7 @@
 //! The worker's side of release notices: the startup check and installing a release.
 
-use std::sync::Arc;
-
-use tdl_engine::{
-    CancelToken, EngineHandle, UpdateNotice, UpdateNotifier, UpdateOptions, UpdateRoute,
-};
+use tdl_core::AppConfig;
+use tdl_engine::{CancelToken, UpdateNotice, UpdateNotifier, UpdateOptions, UpdateRoute};
 use tokio::sync::mpsc;
 
 use crate::state::{UpdateOffer, WorkerUpdate};
@@ -55,7 +52,7 @@ async fn send_offer(
 /// Downloads, verifies and swaps in release `version`, then reports how it went. The swap
 /// itself is a rename, so stopping part way leaves the running binary as it was.
 pub(super) async fn install_update(
-    engine: Arc<EngineHandle>,
+    app: AppConfig,
     current: String,
     version: String,
     tx: mpsc::Sender<WorkerUpdate>,
@@ -67,7 +64,7 @@ pub(super) async fn install_update(
         current_version: Some(current),
         ..UpdateOptions::default()
     };
-    let upd = match engine.apply_update(opts, &cancel).await {
+    let upd = match tdl_engine::apply_update(&app, opts, &cancel).await {
         Ok(res) if res.updated => WorkerUpdate::UpdateInstalled { version },
         Ok(res) => WorkerUpdate::UpdateFailed {
             version,

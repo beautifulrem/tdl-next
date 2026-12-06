@@ -141,7 +141,7 @@ impl TransferKernel {
             .run_known_size_download_inner(req, task, &writer, total_size, resumed_bytes, cancel)
             .await;
         match res {
-            Ok((final_total, final_resumed, mtime)) => {
+            Ok((final_total, final_resumed, mtime, shared)) => {
                 let raw_writer = Arc::try_unwrap(writer).map_err(|_| {
                     EngineError::Io("disk writer still held after workers finished".into())
                 })?;
@@ -150,6 +150,15 @@ impl TransferKernel {
                     .await?;
                 if total_size == 0 {
                     self.storage.flush().await?;
+                }
+                if let Some(shared) = shared {
+                    self.emit_progress_snapshot(
+                        &shared,
+                        final_total,
+                        TransferState::Completed,
+                        true,
+                    )
+                    .await;
                 }
                 Ok(KernelDownloadResult {
                     task_id: task.id,
@@ -176,9 +185,9 @@ impl TransferKernel {
         total_size: u64,
         resumed_bytes: u64,
         cancel: &CancelToken,
-    ) -> Result<(u64, u64, Option<i32>), EngineError> {
+    ) -> Result<(u64, u64, Option<i32>, Option<Arc<DownloadSharedState>>), EngineError> {
         if total_size == 0 {
-            return Ok((0, 0, None));
+            return Ok((0, 0, None, None));
         }
 
         let initial_chunks = task
@@ -284,10 +293,8 @@ impl TransferKernel {
         let mtime = shared.mtime.get().copied();
 
         self.clear_rate_limit_and_flush(task).await?;
-        self.emit_progress_snapshot(&shared, final_total, TransferState::Completed, true)
-            .await;
 
-        Ok((final_total, final_resumed, mtime))
+        Ok((final_total, final_resumed, mtime, Some(shared)))
     }
 
     async fn process_chunk_spec(

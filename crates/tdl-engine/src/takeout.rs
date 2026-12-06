@@ -258,8 +258,8 @@ impl TakeoutManager {
 
     /// Explicitly finishes any active takeout session and awaits any pending drop cleanup.
     pub async fn finish(&self, success: bool) -> Result<(), EngineError> {
+        let mut guard = self.slot.lock().await;
         let (maybe_finish, pending_handles) = {
-            let mut guard = self.slot.lock().await;
             let mut tasks = self
                 .cleanup_task
                 .lock()

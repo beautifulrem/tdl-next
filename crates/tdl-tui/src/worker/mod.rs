@@ -325,7 +325,7 @@ impl Worker {
             return;
         }
         self.update_tasks.spawn(update::install_update(
-            Arc::clone(&self.ctx.engine),
+            notifier.app().clone(),
             notifier.current().to_string(),
             version,
             self.ctx.tx.clone(),

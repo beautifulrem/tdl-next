@@ -284,6 +284,10 @@ impl UpdateNotifier {
         }
     }
 
+    pub fn app(&self) -> &AppConfig {
+        &self.app
+    }
+
     pub fn channel(&self) -> &InstallChannel {
         &self.channel
     }
