@@ -74,9 +74,17 @@ impl TransferKernel {
     ) -> Result<KernelDownloadResult, EngineError> {
         let resumed_bytes = task.bitmap.completed_bytes();
         let has_resume = resumed_bytes > 0 && !req.restart;
+        let header_seeded =
+            has_resume && total_size > 0 && task.bitmap.contains_range(0, total_size.min(4096));
         let writer = Arc::new(
-            BoundedDiskWriter::open(paths.clone(), total_size, has_resume, &self.config.disk)
-                .await?,
+            BoundedDiskWriter::open_with_resume_state(
+                paths.clone(),
+                total_size,
+                has_resume,
+                header_seeded,
+                &self.config.disk,
+            )
+            .await?,
         );
 
         if total_size == 0 {

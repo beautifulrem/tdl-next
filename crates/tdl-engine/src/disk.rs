@@ -69,6 +69,7 @@ enum DiskCmd {
     },
     SetTotalSize {
         total_size: u64,
+        reset_header: bool,
         reply: oneshot::Sender<Result<Option<u32>, EngineError>>,
     },
     Finalize {
@@ -182,6 +183,18 @@ impl BoundedDiskWriter {
         resume: bool,
         cfg: &DiskIoConfig,
     ) -> Result<Self, EngineError> {
+        Self::open_with_resume_state(paths, total_size, resume, resume, cfg).await
+    }
+
+    /// Opens or creates a `.part` staging file, seeding header CRC tracking from existing bytes
+    /// only when `header_seeded` is `true` (i.e., `[0, min(4096, total_size))` is already completed).
+    pub(crate) async fn open_with_resume_state(
+        paths: StagingPaths,
+        total_size: u64,
+        resume: bool,
+        header_seeded: bool,
+        cfg: &DiskIoConfig,
+    ) -> Result<Self, EngineError> {
         let queue_cap = cfg.write_queue_chunks.max(1);
         let max_buffered_bytes = cfg.max_buffered_bytes.max(524_288);
         for (name, capacity) in [
@@ -202,7 +215,15 @@ impl BoundedDiskWriter {
         let join = std::thread::Builder::new()
             .name("tdln-disk-writer".to_string())
             .spawn(move || {
-                disk_writer_actor(paths, total_size, resume, preallocate, rx, init_tx);
+                disk_writer_actor(
+                    paths,
+                    total_size,
+                    resume,
+                    header_seeded,
+                    preallocate,
+                    rx,
+                    init_tx,
+                );
             })
             .map_err(|e| EngineError::Io(format!("failed to spawn disk writer thread: {e}")))?;
 
@@ -262,8 +283,25 @@ impl BoundedDiskWriter {
     /// Updates file size after discovering total length (unknown-size streaming downloads)
     /// and returns the computed `part_header_crc32`.
     pub async fn set_total_size(&self, total_size: u64) -> Result<Option<u32>, EngineError> {
-        self.request(|reply| DiskCmd::SetTotalSize { total_size, reply })
-            .await
+        self.request(|reply| DiskCmd::SetTotalSize {
+            total_size,
+            reset_header: false,
+            reply,
+        })
+        .await
+    }
+
+    /// Resizes the `.part` file for a full restart (e.g., refreshed media changed size or payload)
+    /// and clears tracked header bytes so stale pre-reset bytes cannot poison the header CRC.
+    pub(crate) async fn reset_total_size(&self, total_size: u64) -> Result<(), EngineError> {
+        let _ = self
+            .request(|reply| DiskCmd::SetTotalSize {
+                total_size,
+                reset_header: true,
+                reply,
+            })
+            .await?;
+        Ok(())
     }
 
     /// Closes the `.part` file handle without renaming it, once every queued write has been
@@ -304,11 +342,12 @@ fn disk_writer_actor(
     paths: StagingPaths,
     total_size: u64,
     resume: bool,
+    header_seeded: bool,
     preallocate: bool,
     mut rx: mpsc::Receiver<DiskCmd>,
     init_tx: oneshot::Sender<Result<(), EngineError>>,
 ) {
-    let open_res = open_staging_file(&paths, total_size, resume, preallocate);
+    let open_res = open_staging_file(&paths, total_size, resume, header_seeded, preallocate);
     let (mut file, mut header) = match open_res {
         Ok(pair) => {
             let _ = init_tx.send(Ok(()));
@@ -348,11 +387,20 @@ fn disk_writer_actor(
                 })();
                 let _ = reply.send(res);
             }
-            DiskCmd::SetTotalSize { total_size, reply } => {
+            DiskCmd::SetTotalSize {
+                total_size,
+                reset_header,
+                reply,
+            } => {
                 let res = (|| -> Result<Option<u32>, EngineError> {
                     file.set_len(total_size)
                         .map_err(|e| EngineError::from_io_with_path(&part_display, e))?;
-                    Ok(header.reconfigure_from_file(&mut file, total_size))
+                    if reset_header {
+                        header = HeaderTracker::new(total_size);
+                        Ok(None)
+                    } else {
+                        Ok(header.reconfigure_from_file(&mut file, total_size))
+                    }
                 })();
                 let _ = reply.send(res);
             }
@@ -401,6 +449,7 @@ fn open_staging_file(
     paths: &StagingPaths,
     total_size: u64,
     resume: bool,
+    header_seeded: bool,
     preallocate: bool,
 ) -> Result<(File, HeaderTracker), EngineError> {
     paths.part_path.create_parent_dirs_checked()?;
@@ -422,7 +471,9 @@ fn open_staging_file(
                     f.set_len(total_size)
                         .map_err(|e| EngineError::from_io_with_path(&part_str, e))?;
                 }
-                header.seed_from_existing(&mut f);
+                if header_seeded {
+                    header.seed_from_existing(&mut f);
+                }
                 f
             }
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
@@ -757,5 +808,39 @@ mod tests {
         let on_disk = std::fs::read(&final_p).expect("read");
         assert_eq!(&on_disk[..4096], first.as_slice());
         assert_eq!(&on_disk[4096..], second.as_slice());
+    }
+
+    #[tokio::test]
+    async fn resume_without_completed_header_does_not_seed_preallocated_zero_crc() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let paths = resolve_download_paths(
+            dir.path(),
+            Path::new("prealloc.bin"),
+            TransferId::new(),
+            false,
+        )
+        .expect("resolve");
+        let cfg = DiskIoConfig::default();
+
+        // Simulate a preallocated `.part` where chunk 1 completed but chunk 0 (0..4096) did not.
+        std::fs::write(paths.part_path.as_path(), vec![0u8; 8192]).expect("seed prealloc");
+        let writer = BoundedDiskWriter::open_with_resume_state(paths, 8192, true, false, &cfg)
+            .await
+            .expect("open resumed");
+        let tail_crc = writer
+            .write_chunk(4096, Bytes::from(vec![0xAB; 4096]))
+            .await
+            .expect("write tail");
+        assert_eq!(
+            tail_crc, None,
+            "uncompleted preallocated header must not emit a zero-byte CRC"
+        );
+        let head = vec![0xCD; 4096];
+        let head_crc = writer
+            .write_chunk(0, Bytes::from(head.clone()))
+            .await
+            .expect("write head");
+        assert_eq!(head_crc, Some(compute_part_header_crc32(&head)));
+        writer.close().await;
     }
 }

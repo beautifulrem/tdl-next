@@ -78,7 +78,15 @@ fn is_disk_full_io(err: &std::io::Error) -> bool {
     if err.kind() == std::io::ErrorKind::StorageFull {
         return true;
     }
-    matches!(err.raw_os_error(), Some(28) | Some(112))
+    #[cfg(unix)]
+    if err.raw_os_error() == Some(28) {
+        return true;
+    }
+    #[cfg(windows)]
+    if err.raw_os_error() == Some(112) {
+        return true;
+    }
+    false
 }
 
 impl From<std::io::Error> for EngineError {

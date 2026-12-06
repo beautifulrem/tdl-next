@@ -29,7 +29,7 @@ pub(super) fn clamp_unknown_size_limit(offset: u64, part_size: i32) -> Result<i3
 /// Stable file identity (rendition included) for deciding whether recorded progress
 /// describes the same payload as the new request. Access hashes, file references and
 /// DC IDs are intentionally not identities.
-pub(super) fn same_download_payload(previous: &FileLocation, next: &FileLocation) -> bool {
+pub(crate) fn same_download_payload(previous: &FileLocation, next: &FileLocation) -> bool {
     match (previous, next) {
         (
             FileLocation::Document { id, thumb_size, .. },
@@ -78,6 +78,12 @@ pub(crate) fn select_matching_media(
     items: &[MediaSummary],
     current: &FileLocation,
 ) -> Option<MediaSummary> {
+    if let Some(exact) = items
+        .iter()
+        .find(|m| same_download_payload(&m.location, current))
+    {
+        return Some(exact.clone());
+    }
     match current {
         FileLocation::Document { id, .. } => items
             .iter()
@@ -87,12 +93,13 @@ pub(crate) fn select_matching_media(
             .iter()
             .find(|m| matches!(m.location, FileLocation::Photo { id: mid, .. } if mid == *id))
             .cloned(),
-        FileLocation::PeerPhoto { peer, .. } => items
+        FileLocation::PeerPhoto { peer, big, .. } => items
             .iter()
             .find(|m| {
                 matches!(
                     &m.location,
-                    FileLocation::PeerPhoto { peer: mp, .. } if mp.id == peer.id && mp.kind == peer.kind
+                    FileLocation::PeerPhoto { peer: mp, big: mbig, .. }
+                        if mp.id == peer.id && mp.kind == peer.kind && *mbig == *big
                 )
             })
             .cloned(),

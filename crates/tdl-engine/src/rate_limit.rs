@@ -84,7 +84,7 @@ impl CooldownRegistry {
             if remaining.is_zero() {
                 continue;
             }
-            let wait_seconds = remaining.as_secs().min(u64::from(u32::MAX)) as u32;
+            let wait_seconds = remaining.as_secs().min(u64::from(u32::MAX)).max(1) as u32;
             bus.emit(make_event(&entry, wait_seconds));
             tokio::select! {
                 () = tokio::time::sleep(remaining) => {}
@@ -149,56 +149,42 @@ impl CooldownRegistry {
     pub fn active_cooldowns(&self) -> Vec<DcCooldownInfo> {
         let now = Instant::now();
         let mut out = Vec::new();
-        {
-            let mut guard = self
-                .dc_cooldowns
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
-            guard.retain(|&dc_id, entry| {
-                if entry.deadline > now {
-                    out.push(DcCooldownInfo {
-                        dc_id: Some(dc_id),
-                        peer_id: None,
-                        kind: entry.kind,
-                        until_ms: entry.until_ms,
-                        remaining_seconds: entry
-                            .deadline
-                            .saturating_duration_since(now)
-                            .as_secs()
-                            .max(1),
-                    });
-                    true
-                } else {
-                    false
-                }
-            });
-        }
-        {
-            let mut guard = self
-                .peer_cooldowns
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
-            guard.retain(|&peer_id, entry| {
-                if entry.deadline > now {
-                    out.push(DcCooldownInfo {
-                        dc_id: None,
-                        peer_id: Some(peer_id),
-                        kind: entry.kind,
-                        until_ms: entry.until_ms,
-                        remaining_seconds: entry
-                            .deadline
-                            .saturating_duration_since(now)
-                            .as_secs()
-                            .max(1),
-                    });
-                    true
-                } else {
-                    false
-                }
-            });
-        }
+        collect_active_cooldowns(&self.dc_cooldowns, now, &mut out, |dc_id| {
+            (Some(dc_id), None)
+        });
+        collect_active_cooldowns(&self.peer_cooldowns, now, &mut out, |peer_id| {
+            (None, Some(peer_id))
+        });
         out
     }
+}
+
+fn collect_active_cooldowns<K: Copy>(
+    map: &Mutex<HashMap<K, CooldownEntry>>,
+    now: Instant,
+    out: &mut Vec<DcCooldownInfo>,
+    split_key: impl Fn(K) -> (Option<i32>, Option<i64>),
+) {
+    let mut guard = map.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    guard.retain(|&key, entry| {
+        if entry.deadline > now {
+            let (dc_id, peer_id) = split_key(key);
+            out.push(DcCooldownInfo {
+                dc_id,
+                peer_id,
+                kind: entry.kind,
+                until_ms: entry.until_ms,
+                remaining_seconds: entry
+                    .deadline
+                    .saturating_duration_since(now)
+                    .as_secs()
+                    .max(1),
+            });
+            true
+        } else {
+            false
+        }
+    });
 }
 
 fn insert_monotonic<K: Eq + std::hash::Hash>(
@@ -209,6 +195,9 @@ fn insert_monotonic<K: Eq + std::hash::Hash>(
 ) -> i64 {
     let wait_dur = Duration::from_secs(u64::from(seconds.max(1)));
     let now_inst = Instant::now();
+    if map.len() > 64 {
+        map.retain(|_, entry| entry.deadline > now_inst);
+    }
     let deadline = now_inst + wait_dur;
     let until_ms = jiff::Timestamp::now().as_millisecond() + i64::from(seconds.max(1)) * 1000;
 

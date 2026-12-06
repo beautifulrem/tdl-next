@@ -167,7 +167,7 @@ impl EngineHandle {
             cancel: task_cancel.clone(),
             force_cancel_terminal: AtomicBool::new(false),
         });
-        let _registration = ActiveTaskGuard::register(&self.inner, task_id, Arc::clone(&ctrl))?;
+        let registration = ActiveTaskGuard::register(&self.inner, task_id, Arc::clone(&ctrl))?;
 
         let mut op = std::pin::pin!(op(task_cancel.clone()));
         let res = tokio::select! {
@@ -178,9 +178,10 @@ impl EngineHandle {
                 op.await
             }
         };
-        if matches!(res, Err(EngineError::Canceled)) {
-            self.finalize_forced_cancel(task_id, &ctrl).await;
-        }
+        // Unregister BEFORE inspecting `force_cancel_terminal` so any concurrent `cancel_task`
+        // either sets the flag before unregistering or observes the task as inactive afterward.
+        drop(registration);
+        self.finalize_forced_cancel(task_id, &ctrl).await;
         res
     }
 
@@ -190,13 +191,18 @@ impl EngineHandle {
             && !t.state.is_terminal()
         {
             self.discard_staging(&t).await;
+            let via: &[TransferState] = if t.state == TransferState::Failed {
+                &[TransferState::Queued]
+            } else {
+                &[]
+            };
             let _ = self
                 .inner
                 .kernel
                 .persist_transition(
                     task_id,
                     t.state,
-                    &[],
+                    via,
                     TransferState::Canceled,
                     Some("canceled".into()),
                     None,
@@ -217,6 +223,7 @@ impl EngineHandle {
         let Some(part) = task.staging_path.as_deref() else {
             return;
         };
+        let part_key = dest_collision_key(part);
         let shared = self
             .inner
             .storage
@@ -226,11 +233,19 @@ impl EngineHandle {
                 tasks.iter().any(|t| {
                     t.id != task.id
                         && !t.state.is_terminal()
-                        && t.staging_path.as_deref() == Some(part)
+                        && t.staging_path
+                            .as_deref()
+                            .is_some_and(|p| dest_collision_key(p) == part_key)
                 })
             });
-        if !shared && std::fs::symlink_metadata(part).is_ok_and(|m| m.is_file()) {
-            let _ = std::fs::remove_file(part);
+        if !shared {
+            let part_owned = part.to_path_buf();
+            let _ = tokio::task::spawn_blocking(move || {
+                if std::fs::symlink_metadata(&part_owned).is_ok_and(|m| m.is_file()) {
+                    let _ = std::fs::remove_file(&part_owned);
+                }
+            })
+            .await;
         }
     }
 }

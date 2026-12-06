@@ -173,17 +173,20 @@ impl DcPoolCoordinator {
         }
     }
 
+    async fn refresh_hints_inner(&self) -> Result<AppConfigHints, ProtocolError> {
+        let hints = self.backend.app_config_hints().await?;
+        self.small_queue_gate
+            .set_limit(hints.small_queue_max_active_operations_count);
+        self.large_queue_gate
+            .set_limit(hints.large_queue_max_active_operations_count);
+        *self.app_hints.write().await = hints;
+        Ok(hints)
+    }
+
     /// Queries Telegram `appConfig` concurrency hints and updates queue gate capacities.
     pub async fn refresh_hints(&self) -> AppConfigHints {
-        match self.backend.app_config_hints().await {
-            Ok(hints) => {
-                self.small_queue_gate
-                    .set_limit(hints.small_queue_max_active_operations_count);
-                self.large_queue_gate
-                    .set_limit(hints.large_queue_max_active_operations_count);
-                *self.app_hints.write().await = hints;
-                hints
-            }
+        match self.refresh_hints_inner().await {
+            Ok(hints) => hints,
             Err(err) => {
                 tracing::debug!(error = %err, "failed to refresh appConfig hints; keeping current defaults");
                 *self.app_hints.read().await
@@ -216,24 +219,23 @@ impl DcPoolCoordinator {
         &self.bus
     }
 
-    /// Acquires a global task slot (`limit`) and size-classified `appConfig` queue slot.
+    /// Acquires a size-classified `appConfig` queue slot and then a global task slot (`limit`),
+    /// so saturation of one queue class never holds global slots and starves the other.
     pub async fn acquire_task_slot(
         &self,
         total_bytes: Option<u64>,
         cancel: &CancelToken,
     ) -> Result<TaskSlotPermit, EngineError> {
-        let global_fut = Arc::clone(&self.global_task_sem).acquire_owned();
-        let global_permit = tokio::select! {
-            res = global_fut => res.map_err(|_| EngineError::Canceled)?,
-            () = cancel.cancelled() => return Err(EngineError::Canceled),
-        };
-
         tokio::select! {
             biased;
             () = cancel.cancelled() => return Err(EngineError::Canceled),
-            _ = self.hints_once.get_or_init(|| async {
-                self.refresh_hints().await;
-            }) => {}
+            res = self.hints_once.get_or_try_init(|| async {
+                self.refresh_hints_inner().await.map(|_| ())
+            }) => {
+                if let Err(err) = res {
+                    tracing::debug!(error = %err, "initial appConfig hints refresh failed; using defaults and retrying later");
+                }
+            }
         }
 
         let is_large = total_bytes.is_some_and(|sz| sz > BIG_FILE_THRESHOLD);
@@ -243,6 +245,12 @@ impl DcPoolCoordinator {
             &self.small_queue_gate
         };
         let queue_permit = gate.acquire(cancel).await?;
+
+        let global_fut = Arc::clone(&self.global_task_sem).acquire_owned();
+        let global_permit = tokio::select! {
+            res = global_fut => res.map_err(|_| EngineError::Canceled)?,
+            () = cancel.cancelled() => return Err(EngineError::Canceled),
+        };
         Ok(TaskSlotPermit {
             _global: global_permit,
             _queue: queue_permit,
@@ -467,7 +475,7 @@ mod tests {
         let waiter = pool.acquire_task_slot(Some(1024), &cancel);
         tokio::pin!(waiter);
         assert!(futures_util::poll!(&mut waiter).is_pending());
-        assert_eq!(pool.global_task_sem.available_permits(), 0);
+        assert_eq!(pool.global_task_sem.available_permits(), 1);
 
         cancel.cancel();
         assert!(matches!(
@@ -475,5 +483,44 @@ mod tests {
             std::task::Poll::Ready(Err(EngineError::Canceled))
         ));
         assert_eq!(pool.global_task_sem.available_permits(), 1);
+    }
+
+    #[tokio::test]
+    async fn large_queue_saturation_does_not_starve_small_tasks() {
+        let backend = Arc::new(tdl_testkit::InMemBackend::new(0));
+        let mut config = EngineConfig::default();
+        config.app.limit = 2;
+        let pool = DcPoolCoordinator::new(
+            &config,
+            backend.clone(),
+            backend,
+            EngineEventBus::new(16, Duration::ZERO),
+        );
+        pool.large_queue_gate.set_limit(1);
+        pool.small_queue_gate.set_limit(2);
+        let _ = pool.hints_once.set(());
+
+        let cancel = CancelToken::new();
+        // First large task takes the sole large-queue slot and 1 of 2 global slots.
+        let large1 = pool
+            .acquire_task_slot(Some(BIG_FILE_THRESHOLD + 1), &cancel)
+            .await
+            .expect("large1");
+
+        // Second large task blocks on large_queue_gate without consuming the remaining global slot.
+        let large2 = pool.acquire_task_slot(Some(BIG_FILE_THRESHOLD + 1), &cancel);
+        tokio::pin!(large2);
+        assert!(futures_util::poll!(&mut large2).is_pending());
+
+        // Small task must acquire immediately without being starved by blocked large2.
+        let small = tokio::time::timeout(
+            Duration::from_secs(1),
+            pool.acquire_task_slot(Some(1024), &cancel),
+        )
+        .await
+        .expect("small task must not starve")
+        .expect("small acquire");
+
+        drop((small, large1));
     }
 }

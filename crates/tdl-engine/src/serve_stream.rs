@@ -294,7 +294,11 @@ impl ServeMediaRangeReader {
                             "file reference expired repeatedly during serve stream".into(),
                         ));
                     }
-                    let _rl = self.refresh_lock.lock().await;
+                    let _rl = tokio::select! {
+                        biased;
+                        () = cancel.cancelled() => return Err(EngineError::Canceled),
+                        guard = self.refresh_lock.lock() => guard,
+                    };
                     if self.refresh_epoch.load(Ordering::Acquire) == attempt_epoch {
                         refreshes += 1;
                         if refreshes > 3 {

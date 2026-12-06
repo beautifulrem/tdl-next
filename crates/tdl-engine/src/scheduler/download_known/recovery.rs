@@ -8,6 +8,7 @@ use crate::disk::BoundedDiskWriter;
 use crate::error::EngineError;
 use crate::events::{EngineEvent, NoticeLevel};
 use crate::scheduler::download_common::{FloodStateTarget, ProgressParams};
+use crate::scheduler::resume::same_download_payload;
 use crate::scheduler::{TransferKernel, now_unix_ms, select_matching_media};
 
 impl TransferKernel {
@@ -50,11 +51,11 @@ impl TransferKernel {
         *shared.cdn_redirect.write().await = None;
 
         let old_total = shared.total_size.load(Ordering::Acquire);
-        if let Some(new_total) = chosen.size
-            && new_total != old_total
-        {
+        let payload_changed = !same_download_payload(&current_loc, &chosen.location);
+        let new_total = chosen.size.unwrap_or(old_total);
+        if new_total != old_total || payload_changed {
             let _size_write = shared.size_epoch_lock.write().await;
-            let header_crc = writer.set_total_size(new_total).await?;
+            writer.reset_total_size(new_total).await?;
             shared.total_size.store(new_total, Ordering::Release);
             let now_ms = now_unix_ms();
             let new_bm = ChunkBitmap::new(new_total);
@@ -65,14 +66,15 @@ impl TransferKernel {
                 self.storage
                     .reset_bitmap(shared.task_id, new_total, now_ms)
                     .await?;
-                // reset_bitmap cleared the header CRC; the resized writer has recomputed it.
-                self.persist_download_media(shared, header_crc).await?;
+                self.persist_download_media(shared, None).await?;
                 *bm_guard = new_bm;
                 q_guard.clear();
                 q_guard.extend(replan.into_iter().map(|spec| QueuedChunk {
                     spec,
                     force_master: false,
                 }));
+                shared.chunks_done.store(0, Ordering::Release);
+                shared.header_flushed.store(false, Ordering::Release);
                 shared
                     .total_chunks
                     .store((q_guard.len() as u64).max(1), Ordering::Release);

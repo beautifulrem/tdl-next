@@ -10,7 +10,7 @@ use super::TransferKernel;
 use super::resume::now_unix_ms;
 use crate::CancelToken;
 use crate::error::EngineError;
-use crate::events::{EngineEvent, RateLimitKind, TaskProgressSnapshot};
+use crate::events::TaskProgressSnapshot;
 use crate::pool::DcPoolCoordinator;
 use crate::rate_limit::flood_retry_budget_exhausted;
 
@@ -334,29 +334,19 @@ impl TransferKernel {
         }
     }
 
-    /// Records a slowmode wait, emits `RateLimitWait`, and awaits cooldown completion.
+    /// Records a slowmode wait and awaits cooldown completion (emitting one `RateLimitWait`).
     pub(super) async fn handle_slowmode_wait(
         &self,
         task_id: TransferId,
-        effective_dc: i32,
+        _effective_dc: i32,
         seconds: u32,
         cancel: &CancelToken,
     ) -> Result<(), EngineError> {
-        let until_ms = self.pool.cooldowns().record_slowmode(0, seconds);
-        self.pool.bus().emit(EngineEvent::RateLimitWait {
-            task_id: Some(task_id),
-            dc_id: Some(effective_dc),
-            peer_id: None,
-            wait_seconds: seconds,
-            premium: false,
-            kind: RateLimitKind::SlowmodeWait,
-            until_ms,
-        });
+        let _ = self.pool.cooldowns().record_slowmode(0, seconds);
         self.pool
             .cooldowns()
             .wait_slowmode_ready(0, Some(task_id), cancel, self.pool.bus())
-            .await?;
-        Ok(())
+            .await
     }
 
     /// Records adaptive disconnect feedback and sleeps with capped exponential backoff

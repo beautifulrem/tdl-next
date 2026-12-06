@@ -57,7 +57,7 @@ fn open_transfer_lock_file(lock_path: &Path) -> Result<std::fs::File, EngineErro
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt as _;
-        let _ = std::fs::set_permissions(lock_path, std::fs::Permissions::from_mode(0o600));
+        let _ = file.set_permissions(std::fs::Permissions::from_mode(0o600));
     }
     Ok(file)
 }

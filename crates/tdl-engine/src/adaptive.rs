@@ -101,7 +101,7 @@ impl AdaptiveConcurrencyController {
 
         state.streak = state.streak.saturating_add(1);
         if state.streak >= self.cfg.increase_streak.max(1) {
-            state.cwnd = (state.cwnd + 1).min(max_w);
+            state.cwnd = state.cwnd.saturating_add(1).min(max_w);
             state.streak = 0;
         }
     }

@@ -50,6 +50,7 @@ impl TransferKernel {
         let mut migrates = 0u32;
         let max_flood_retries = self.config.max_chunk_retries.max(3);
         let mut chunks_done = 0u64;
+        let mut force_master = false;
         let started_at = Instant::now();
 
         loop {
@@ -59,7 +60,12 @@ impl TransferKernel {
 
             let req_limit = clamp_unknown_size_limit(offset, part_size)?;
             let dc_id = loc.dc_id();
-            let effective_dc = cdn_redirect.as_ref().map_or(dc_id, |r| r.dc_id);
+            let using_cdn = !force_master && cdn_redirect.is_some();
+            let effective_dc = if using_cdn {
+                cdn_redirect.as_ref().map_or(dc_id, |r| r.dc_id)
+            } else {
+                dc_id
+            };
             let req_start = Instant::now();
             let fetch_res = self
                 .fetch_download_chunk(
@@ -70,7 +76,7 @@ impl TransferKernel {
                         offset,
                         limit: req_limit,
                         precise: false,
-                        force_master: false,
+                        force_master,
                         takeout_id: req.takeout.as_ref().map(|t| t.id()),
                     },
                     cancel,
@@ -96,6 +102,16 @@ impl TransferKernel {
                                 chunk.offset
                             )));
                         }
+                        let next_offset = offset.saturating_add(got_len as u64);
+                        if using_cdn
+                            && got_len < req_limit as usize
+                            && !next_offset.is_multiple_of(4096)
+                        {
+                            // A short unaligned CDN chunk may be a mid-file CDN truncation rather
+                            // than EOF; re-fetch this aligned offset from the master DC to verify.
+                            force_master = true;
+                            continue;
+                        }
                         let write_off = offset;
                         let writer = writer_opt
                             .as_ref()
@@ -103,7 +119,7 @@ impl TransferKernel {
                         writer
                             .write_chunk(write_off, Bytes::from(chunk.bytes))
                             .await?;
-                        offset = write_off.saturating_add(got_len as u64);
+                        offset = next_offset;
                         chunks_done += 1;
                         self.emit_progress(ProgressParams {
                             task_id: task.id,
@@ -122,11 +138,7 @@ impl TransferKernel {
                             force: false,
                         });
                     }
-                    let is_cdn = cdn_redirect.is_some();
-                    if got_len == 0
-                        || (got_len < req_limit as usize
-                            && (!is_cdn || !offset.is_multiple_of(4096)))
-                    {
+                    if got_len == 0 || (got_len < req_limit as usize && !using_cdn) {
                         let writer = writer_opt
                             .take()
                             .ok_or_else(|| EngineError::Io("disk writer closed".into()))?;

@@ -364,10 +364,15 @@ impl TransferKernel {
             (TransferState::Canceled, "canceled")
         };
         let prev = task.state;
+        let via: &[TransferState] = if prev == TransferState::Failed {
+            &[TransferState::Queued]
+        } else {
+            &[]
+        };
         if !prev.is_terminal()
             && prev != target
             && let Ok(updated) = self
-                .persist_transition(task.id, prev, &[], target, Some(reason.to_string()), None)
+                .persist_transition(task.id, prev, via, target, Some(reason.to_string()), None)
                 .await
         {
             *task = updated;
