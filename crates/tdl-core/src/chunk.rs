@@ -39,6 +39,11 @@ impl ByteRange {
     pub const fn len(self) -> u64 {
         self.end.saturating_sub(self.start)
     }
+
+    /// Returns true if the range covers zero bytes.
+    pub const fn is_empty(self) -> bool {
+        self.start >= self.end
+    }
 }
 
 /// Interval-coalescing bitmap tracking completed byte ranges within `[0, total_size)`.
