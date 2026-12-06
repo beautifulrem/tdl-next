@@ -256,36 +256,19 @@ impl MtprotoBackend for GrammersBackend {
 
     async fn export_auth(&self, dc_id: i32) -> Result<ExportedAuth, ProtocolError> {
         let handle = self.home_handle().await?;
-        let home_dc = self.session.home_dc_id();
-        let tl::enums::auth::ExportedAuthorization::Authorization(exp) = invoke_dc_with_timeout(
+        export_authorization_rpc(
             &handle,
-            home_dc,
-            &tl::functions::auth::ExportAuthorization { dc_id },
+            self.session.home_dc_id(),
+            dc_id,
             self.config.reconnect_timeout,
         )
         .await
-        .map_err(|e| tag_flood_dc(e, home_dc))?;
-        Ok(ExportedAuth {
-            id: exp.id,
-            bytes: exp.bytes,
-        })
     }
 
-    async fn import_auth(&self, dc_id: i32, mut auth: ExportedAuth) -> Result<(), ProtocolError> {
+    async fn import_auth(&self, dc_id: i32, auth: ExportedAuth) -> Result<(), ProtocolError> {
         self.ensure_dc_ready(dc_id).await?;
         let handle = self.main.read().await.handle.clone();
-        let _res: tl::enums::auth::Authorization = invoke_dc_with_timeout(
-            &handle,
-            dc_id,
-            &tl::functions::auth::ImportAuthorization {
-                id: auth.id,
-                bytes: std::mem::take(&mut auth.bytes),
-            },
-            self.config.reconnect_timeout,
-        )
-        .await
-        .map_err(|e| tag_flood_dc(e, dc_id))?;
-        Ok(())
+        import_authorization_rpc(&handle, dc_id, auth, self.config.reconnect_timeout).await
     }
 
     async fn resolve_peer(&self, target: &LinkTarget) -> Result<PeerRefData, ProtocolError> {
@@ -568,6 +551,46 @@ impl MtprotoBackend for GrammersBackend {
     async fn snapshot_session(&self) -> Result<SessionSnapshot, ProtocolError> {
         Ok(self.session.export_snapshot())
     }
+}
+
+pub(crate) async fn export_authorization_rpc(
+    handle: &SenderPoolHandle,
+    home_dc: i32,
+    dc_id: i32,
+    timeout: Option<Duration>,
+) -> Result<ExportedAuth, ProtocolError> {
+    let tl::enums::auth::ExportedAuthorization::Authorization(exp) = invoke_dc_with_timeout(
+        handle,
+        home_dc,
+        &tl::functions::auth::ExportAuthorization { dc_id },
+        timeout,
+    )
+    .await
+    .map_err(|e| tag_flood_dc(e, home_dc))?;
+    Ok(ExportedAuth {
+        id: exp.id,
+        bytes: exp.bytes,
+    })
+}
+
+pub(crate) async fn import_authorization_rpc(
+    handle: &SenderPoolHandle,
+    dc_id: i32,
+    mut auth: ExportedAuth,
+    timeout: Option<Duration>,
+) -> Result<(), ProtocolError> {
+    let _res: tl::enums::auth::Authorization = invoke_dc_with_timeout(
+        handle,
+        dc_id,
+        &tl::functions::auth::ImportAuthorization {
+            id: auth.id,
+            bytes: std::mem::take(&mut auth.bytes),
+        },
+        timeout,
+    )
+    .await
+    .map_err(|e| tag_flood_dc(e, dc_id))?;
+    Ok(())
 }
 
 const MAX_APP_CONFIG_QUEUE_OPS: usize = 1024;

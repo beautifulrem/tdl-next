@@ -13,10 +13,13 @@ use crate::cdn::{RsaPublicKeyEntry, ensure_dc_auth_key, generate_media_only_auth
 use crate::dc_locks::DcLocks;
 use crate::error::ProtocolError;
 use crate::grammers_backend::connection::spawn_sender_pool;
-use crate::grammers_backend::{BackendConfig, invoke_dc_with_timeout, tag_flood_dc};
+use crate::grammers_backend::{
+    BackendConfig, export_authorization_rpc, import_authorization_rpc, invoke_dc_with_timeout,
+    tag_flood_dc,
+};
 use crate::session::{MediaLaneSession, TdlSession};
 use crate::timeout::capped;
-use crate::types::{LaneLease, MediaPoolMetrics};
+use crate::types::{ExportedAuth, LaneLease, MediaPoolMetrics};
 
 /// The [`BackendConfig`] settings the per-DC media lane pool reads, plus the parsed test
 /// DC key.
@@ -214,43 +217,16 @@ impl MediaLanePool {
     }
 
     /// `auth.exportAuthorization` for `dc_id`, sent on the home DC connection.
-    async fn export_authorization(
-        &self,
-        dc_id: i32,
-    ) -> Result<tl::types::auth::ExportedAuthorization, ProtocolError> {
+    async fn export_authorization(&self, dc_id: i32) -> Result<ExportedAuth, ProtocolError> {
         let home_dc = self.session.home_dc_id();
         let main_handle = self.main_handle.read().await.clone();
-        let tl::enums::auth::ExportedAuthorization::Authorization(exported) =
-            invoke_dc_with_timeout(
-                &main_handle,
-                home_dc,
-                &tl::functions::auth::ExportAuthorization { dc_id },
-                self.config.backend.reconnect_timeout,
-            )
-            .await
-            .map_err(|e| tag_flood_dc(e, home_dc))?;
-        Ok(exported)
-    }
-
-    /// `auth.importAuthorization` of `exported` on a lane `handle` for `dc_id`.
-    async fn import_authorization(
-        handle: &SenderPoolHandle,
-        dc_id: i32,
-        exported: tl::types::auth::ExportedAuthorization,
-        timeout: Option<Duration>,
-    ) -> Result<(), ProtocolError> {
-        let _auth: tl::enums::auth::Authorization = invoke_dc_with_timeout(
-            handle,
+        export_authorization_rpc(
+            &main_handle,
+            home_dc,
             dc_id,
-            &tl::functions::auth::ImportAuthorization {
-                id: exported.id,
-                bytes: exported.bytes,
-            },
-            timeout,
+            self.config.backend.reconnect_timeout,
         )
         .await
-        .map_err(|e| tag_flood_dc(e, dc_id))?;
-        Ok(())
     }
 
     /// Exports authorization from home DC and imports it onto `target_handle` for `dc_id`.
@@ -261,7 +237,7 @@ impl MediaLanePool {
         target_handle: &SenderPoolHandle,
     ) -> Result<(), ProtocolError> {
         let exported = self.export_authorization(dc_id).await?;
-        Self::import_authorization(
+        import_authorization_rpc(
             target_handle,
             dc_id,
             exported,
@@ -313,7 +289,7 @@ impl MediaLanePool {
                 // A failed export on the home DC is returned, not a reason to fall back.
                 let exported = self.export_authorization(dc_id).await?;
                 let first_lane = self.first_lane(dc_id, pinned_addr, true).await;
-                Self::import_authorization(&first_lane.handle, dc_id, exported, probe_timeout).await
+                import_authorization_rpc(&first_lane.handle, dc_id, exported, probe_timeout).await
             }
         };
 
