@@ -76,12 +76,10 @@ impl TransferKernel {
     ) -> Result<FinalizedDownload, EngineError> {
         let endpoint = ChunkEndpointState::new(req.media.location.clone());
         let policy = ChunkRetryPolicy {
-            task_id: Some(task.id),
             takeout_id: req.takeout.as_ref().map(|t| t.id()),
             max_retries: self.config.max_chunk_retries,
             max_flood_retries: self.config.max_chunk_retries.max(3),
             overwrite_cdn: true,
-            record_adaptive: true,
             notify_migrate: false,
             probe_settled: None,
         };

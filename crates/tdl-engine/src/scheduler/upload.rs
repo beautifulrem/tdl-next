@@ -15,7 +15,7 @@ use tokio::sync::Mutex;
 use tokio::task::JoinSet;
 
 use super::download_common::{
-    FloodStateTarget, ProgressParams, backoff_transient_disconnect, check_flood_retry,
+    FloodHandler, FloodStateTarget, ProgressParams, backoff_transient_disconnect,
     extract_flood_wait,
 };
 use super::resume::now_unix_ms;
@@ -578,28 +578,23 @@ impl TransferKernel {
                     .await?;
                 }
                 Err(err) => {
-                    let Some((flood_dc, seconds, premium)) = extract_flood_wait(&err, dc_id) else {
+                    let Some(flood) = extract_flood_wait(&err, dc_id) else {
                         return Err(EngineError::from(err));
                     };
-                    check_flood_retry(
-                        &self.pool,
-                        &mut flood_retries,
-                        max_flood_retries,
-                        flood_dc,
-                        true,
-                        seconds,
-                        premium,
-                    )?;
-                    let mut target = FloodStateTarget::Shared(&shared.task_state);
-                    self.handle_flood_wait(
-                        shared.task_id,
-                        &mut target,
-                        flood_dc,
-                        seconds,
-                        premium,
-                        &cancel,
-                    )
-                    .await?;
+                    let mut flood_handler = FloodHandler::Kernel {
+                        kernel: self,
+                        task_id: shared.task_id,
+                        target: FloodStateTarget::Shared(&shared.task_state),
+                    };
+                    flood_handler
+                        .handle_flood(
+                            &self.pool,
+                            &mut flood_retries,
+                            max_flood_retries,
+                            flood,
+                            &cancel,
+                        )
+                        .await?;
                 }
             }
         }

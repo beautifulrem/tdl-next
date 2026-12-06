@@ -158,12 +158,10 @@ impl ServeMediaRangeReader {
             .saturating_add(SERVE_CHUNK_SIZE as u64)
             .min(self.entry.total_size);
         let policy = ChunkRetryPolicy {
-            task_id: None,
             takeout_id: self.takeout_id,
             max_retries: 5,
             max_flood_retries: MAX_SERVE_FLOOD_RETRIES,
             overwrite_cdn: true,
-            record_adaptive: false,
             notify_migrate: false,
             probe_settled: None,
         };

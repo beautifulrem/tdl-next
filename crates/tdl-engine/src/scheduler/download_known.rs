@@ -379,12 +379,10 @@ impl TransferKernel {
         let _guard = ActiveWorkerGuard(&shared.active_workers);
 
         let policy = ChunkRetryPolicy {
-            task_id: Some(shared.task_id),
             takeout_id: shared.takeout_id,
             max_retries: shared.max_chunk_retries,
             max_flood_retries: shared.max_chunk_retries.max(3),
             overwrite_cdn: false,
-            record_adaptive: true,
             notify_migrate: true,
             probe_settled: Some(&shared.probe_settled),
         };

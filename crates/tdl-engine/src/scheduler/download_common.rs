@@ -128,18 +128,17 @@ pub(crate) struct ChunkRequest {
 pub(crate) struct ChunkRetryCounters {
     pub(crate) retries: u32,
     pub(crate) flood_retries: u32,
+    pub(crate) slowmode_retries: u32,
     pub(crate) migrates: u32,
     pub(crate) cdn_redirects: u32,
 }
 
 /// Retry and protocol-handling policy for [`fetch_chunk_resilient`].
 pub(crate) struct ChunkRetryPolicy<'a> {
-    pub(crate) task_id: Option<TransferId>,
     pub(crate) takeout_id: Option<TakeoutSessionId>,
     pub(crate) max_retries: u32,
     pub(crate) max_flood_retries: u32,
     pub(crate) overwrite_cdn: bool,
-    pub(crate) record_adaptive: bool,
     pub(crate) notify_migrate: bool,
     pub(crate) probe_settled: Option<&'a AtomicBool>,
 }
@@ -169,7 +168,18 @@ pub(crate) enum FloodHandler<'a> {
 }
 
 impl FloodHandler<'_> {
-    async fn handle_flood(
+    fn task_id(&self) -> Option<TransferId> {
+        match self {
+            Self::Kernel { task_id, .. } => Some(*task_id),
+            Self::Serve => None,
+        }
+    }
+
+    fn record_adaptive(&self) -> bool {
+        matches!(self, Self::Kernel { .. })
+    }
+
+    pub(super) async fn handle_flood(
         &mut self,
         pool: &DcPoolCoordinator,
         attempts: &mut u32,
@@ -177,7 +187,7 @@ impl FloodHandler<'_> {
         (flood_dc, seconds, premium): (i32, u32, bool),
         cancel: &CancelToken,
     ) -> Result<(), EngineError> {
-        let record_adaptive = matches!(self, Self::Kernel { .. });
+        let record_adaptive = self.record_adaptive();
         check_flood_retry(
             pool,
             attempts,
@@ -287,7 +297,7 @@ pub(super) async fn backoff_transient_disconnect(
     }
 }
 
-pub(super) fn check_flood_retry(
+fn check_flood_retry(
     pool: &DcPoolCoordinator,
     flood_retries: &mut u32,
     max_flood_retries: u32,
@@ -462,7 +472,7 @@ pub(crate) async fn fetch_chunk_resilient(
         let (fetch_res, rtt) = fetch_pool_chunk(
             pool,
             ChunkFetchParams {
-                task_id: policy.task_id,
+                task_id: flood_handler.task_id(),
                 location: &loc,
                 cdn_redirect: redirect_opt.as_ref(),
                 offset: req.offset,
@@ -480,7 +490,7 @@ pub(crate) async fn fetch_chunk_resilient(
                 if let Some(settled) = policy.probe_settled {
                     settled.store(true, Ordering::Release);
                 }
-                if policy.record_adaptive {
+                if flood_handler.record_adaptive() {
                     pool.adaptive().on_chunk_success(effective_dc, rtt);
                 }
                 return Ok(FetchAttempt::Chunk { chunk, used_cdn });
@@ -521,10 +531,16 @@ pub(crate) async fn fetch_chunk_resilient(
             }
             Err(ProtocolError::SlowmodeWait { seconds }) => match flood_handler {
                 FloodHandler::Kernel {
-                    kernel, task_id, ..
+                    kernel,
+                    task_id,
+                    target,
                 } => {
+                    counters.slowmode_retries += 1;
+                    if counters.slowmode_retries > policy.max_retries {
+                        return Err(EngineError::from(ProtocolError::SlowmodeWait { seconds }));
+                    }
                     kernel
-                        .handle_slowmode_wait(*task_id, seconds, cancel)
+                        .handle_slowmode_wait(*task_id, target, seconds, cancel)
                         .await?;
                 }
                 FloodHandler::Serve => {
@@ -535,7 +551,7 @@ pub(crate) async fn fetch_chunk_resilient(
                 backoff_transient_disconnect(
                     pool,
                     effective_dc,
-                    policy.record_adaptive,
+                    flood_handler.record_adaptive(),
                     &mut counters.retries,
                     policy.max_retries,
                     || {
@@ -628,7 +644,7 @@ impl TransferKernel {
 
     /// Records a DC flood wait, transitions the task into `WaitingRateLimit`, awaits cooldown
     /// completion (or cancellation), and transitions the task back to `Running`.
-    pub(super) async fn handle_flood_wait(
+    async fn handle_flood_wait(
         &self,
         task_id: TransferId,
         target: &mut FloodStateTarget<'_>,
@@ -668,18 +684,41 @@ impl TransferKernel {
         Ok(())
     }
 
-    /// Records a slowmode wait and awaits cooldown completion (emitting one `RateLimitWait`).
+    /// Records a slowmode wait, transitions the task through `WaitingRateLimit`, and awaits
+    /// cooldown completion (emitting one `RateLimitWait`).
     async fn handle_slowmode_wait(
         &self,
         task_id: TransferId,
+        target: &mut FloodStateTarget<'_>,
         seconds: u32,
         cancel: &CancelToken,
     ) -> Result<(), EngineError> {
-        let _ = self.pool.cooldowns().record_slowmode(0, seconds);
+        let until_ms = self.pool.cooldowns().record_slowmode(0, seconds);
+        self.apply_rate_limit_transition(
+            task_id,
+            target,
+            TransferState::Running,
+            TransferState::WaitingRateLimit,
+            Some(until_ms),
+            Some(format!("slowmode wait {seconds}s")),
+        )
+        .await;
+
         self.pool
             .cooldowns()
             .wait_slowmode_ready(0, Some(task_id), cancel, self.pool.bus())
-            .await
+            .await?;
+
+        self.apply_rate_limit_transition(
+            task_id,
+            target,
+            TransferState::WaitingRateLimit,
+            TransferState::Running,
+            None,
+            None,
+        )
+        .await;
+        Ok(())
     }
 
     /// Emits a download [`TaskProgressSnapshot`] with consistent rate and ETA calculations.

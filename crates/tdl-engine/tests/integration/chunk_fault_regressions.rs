@@ -876,3 +876,53 @@ async fn same_size_payload_change_refresh_replaces_all_chunks_cleanly() {
     assert_eq!(res.resumed_bytes, 0);
     engine.shutdown().await.expect("shutdown");
 }
+
+struct PersistentSlowmodeHook {
+    attempts: Arc<std::sync::atomic::AtomicUsize>,
+}
+
+#[async_trait]
+impl InMemHooks for PersistentSlowmodeHook {
+    async fn on_get_file_chunk(
+        &self,
+        _lease: &LaneLease,
+        _location: &FileLocation,
+        _offset: u64,
+        _limit: i32,
+        _precise: bool,
+        _cdn_supported: bool,
+        _takeout_id: Option<TakeoutSessionId>,
+    ) -> Option<Result<DownloadChunk, ProtocolError>> {
+        self.attempts.fetch_add(1, Ordering::AcqRel);
+        Some(Err(ProtocolError::SlowmodeWait { seconds: 0 }))
+    }
+}
+
+#[tokio::test]
+async fn persistent_slowmode_wait_on_download_chunk_is_bounded() {
+    let cluster = MockTelegramCluster::start().await;
+    let attempts = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let (tmp, engine, backend) = setup_hooked_engine(
+        &cluster,
+        PersistentSlowmodeHook {
+            attempts: Arc::clone(&attempts),
+        },
+    )
+    .await;
+    let req = download_request(tmp.path().join("out"), dummy_media(Some(4_096), "slow.bin"));
+    let err = tokio::time::timeout(
+        Duration::from_secs(5),
+        engine.run_download(req, engine.cancel_token()),
+    )
+    .await
+    .expect("persistent SlowmodeWait must terminate instead of looping forever")
+    .expect_err("persistent SlowmodeWait must fail after retry budget");
+    assert!(
+        matches!(err, EngineError::RateLimited { seconds: 0, .. }),
+        "expected RateLimited, got {err:?}"
+    );
+    let expected_attempts = (engine.config().max_chunk_retries + 1) as usize;
+    assert_eq!(attempts.load(Ordering::Acquire), expected_attempts);
+    engine.shutdown().await.expect("shutdown");
+    backend.shutdown().await;
+}
