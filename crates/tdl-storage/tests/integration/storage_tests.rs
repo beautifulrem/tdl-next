@@ -486,7 +486,7 @@ proptest! {
 
             let mut expected = ChunkBitmap::new(total_size);
             for (off, len) in ops {
-                expected.mark_range_done(off, len).expect("mark expected");
+                expected.mark_range_done(off, len);
                 storage
                     .mark_chunk_done(task.id, total_size, off, len, None, 200)
                     .await
@@ -681,7 +681,7 @@ async fn upserting_an_empty_bitmap_discards_the_old_header_crc() {
     let dir = tempdir().expect("tempdir");
     let storage = StorageHandle::open_in_dir(dir.path()).await.expect("open");
     let mut task = TransferTask::new(Namespace::default(), TransferKind::Download, 8192, 100);
-    task.bitmap.mark_range_done(0, 4096).expect("mark part");
+    task.bitmap.mark_range_done(0, 4096);
     storage
         .upsert_task_with_crc(&task, Some(0xAAAA))
         .await

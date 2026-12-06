@@ -157,7 +157,7 @@ pub async fn run_sanity() -> Result<(), Box<dyn std::error::Error>> {
             1024,
             1_704_110_400,
         );
-        let rendered = tpl.render(&ctx)?;
+        let rendered = tpl.render(&ctx);
         assert!(
             !rendered.contains('/'),
             "filenamify must strip slash: {rendered}"

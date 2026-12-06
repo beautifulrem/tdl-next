@@ -3,7 +3,7 @@ use std::path::PathBuf;
 use std::str::FromStr;
 
 use serde::{Deserialize, Serialize};
-use tdl_protocol::{FileLocation, MediaSummary, MessageSummary, OriginRef, ParsedLink};
+use tdl_protocol::{FileLocation, MessageSummary, OriginRef, ParsedLink};
 use uuid::Uuid;
 
 use crate::chunk::ChunkBitmap;
@@ -181,21 +181,6 @@ pub struct MediaDescriptor {
     pub caption: Option<String>,
 }
 
-impl From<MediaSummary> for MediaDescriptor {
-    fn from(summary: MediaSummary) -> Self {
-        Self {
-            file_name: summary.file_name,
-            mime_type: summary.mime_type,
-            size: summary.size,
-            location: summary.location,
-            origin: summary.origin,
-            message_date: None,
-            grouped_id: None,
-            caption: None,
-        }
-    }
-}
-
 impl TryFrom<MessageSummary> for MediaDescriptor {
     type Error = CoreError;
 
@@ -327,7 +312,7 @@ mod tests {
             grouped_id: Some(77),
             date: 1_700_000_000,
             text: "caption".into(),
-            media: Some(MediaSummary {
+            media: Some(tdl_protocol::MediaSummary {
                 file_name: Some("video.mp4".into()),
                 mime_type: Some("video/mp4".into()),
                 size: Some(4096),

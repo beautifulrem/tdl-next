@@ -342,7 +342,7 @@ fn run_template_render_1000(
     let mut last_len = 0usize;
     for _ in 0..iters {
         for item in &items {
-            let rendered = tpl.render(item)?;
+            let rendered = tpl.render(item);
             last_len = rendered.len();
         }
     }

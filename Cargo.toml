@@ -137,9 +137,6 @@ opt-level = 2
 [profile.dev.package.blake2]
 opt-level = 2
 
-[profile.dev.package.chacha20]
-opt-level = 2
-
 [profile.dev.package.cipher]
 opt-level = 2
 

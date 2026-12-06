@@ -39,11 +39,6 @@ impl ByteRange {
     pub const fn len(self) -> u64 {
         self.end.saturating_sub(self.start)
     }
-
-    /// Returns true if the interval is empty (`start >= end`).
-    pub const fn is_empty(self) -> bool {
-        self.start >= self.end
-    }
 }
 
 /// Interval-coalescing bitmap tracking completed byte ranges within `[0, total_size)`.
@@ -76,16 +71,15 @@ impl ChunkBitmap {
     }
 
     /// Marks `[offset, offset + len)` (clamped to `total_size`) as completed and coalesces intervals.
-    pub fn mark_range_done(&mut self, offset: u64, len: u64) -> Result<(), CoreError> {
+    pub fn mark_range_done(&mut self, offset: u64, len: u64) {
         if len == 0 || offset >= self.total_size {
-            return Ok(());
+            return;
         }
         let end = offset.saturating_add(len).min(self.total_size);
         if end <= offset {
-            return Ok(());
+            return;
         }
         self.insert_coalesced(ByteRange { start: offset, end });
-        Ok(())
     }
 
     fn insert_coalesced(&mut self, mut new_range: ByteRange) {
@@ -298,8 +292,8 @@ mod tests {
     #[test]
     fn coalesces_overlapping_and_adjacent_ranges() {
         let mut bm = ChunkBitmap::new(10_000);
-        bm.mark_range_done(4096, 4096).expect("mark");
-        bm.mark_range_done(0, 4096).expect("mark");
+        bm.mark_range_done(4096, 4096);
+        bm.mark_range_done(0, 4096);
         assert_eq!(
             bm.ranges(),
             &[ByteRange {
@@ -316,7 +310,7 @@ mod tests {
             }]
         );
         assert!(!bm.is_complete());
-        bm.mark_range_done(8000, 5000).expect("clamp");
+        bm.mark_range_done(8000, 5000);
         assert!(bm.is_complete());
         assert!(bm.missing_ranges().is_empty());
     }
@@ -337,7 +331,7 @@ mod tests {
     #[test]
     fn unaligned_mid_file_gap_rounds_down_to_valid_alignment() {
         let mut bm = ChunkBitmap::new(20_000);
-        bm.mark_range_done(0, 5000).expect("mark");
+        bm.mark_range_done(0, 5000);
         let chunks = bm
             .missing_aligned_chunks(8192, ChunkAlign::Standard4KiB)
             .expect("chunks");
@@ -353,7 +347,7 @@ mod tests {
         let kib = 1024;
         let start = ONE_MIB - 12 * kib;
         let mut bitmap = ChunkBitmap::new(ONE_MIB + 5 * kib);
-        bitmap.mark_range_done(0, start).expect("prefix");
+        bitmap.mark_range_done(0, start);
         for (align, expected) in [
             (
                 ChunkAlign::Standard4KiB,
@@ -391,7 +385,7 @@ mod tests {
         for done_ranges in cases {
             let mut bm = ChunkBitmap::new(total_size);
             for &(start, end) in *done_ranges {
-                bm.mark_range_done(start, end - start).expect("mark");
+                bm.mark_range_done(start, end - start);
             }
             let chunks = bm
                 .missing_aligned_chunks(chunk_size, ChunkAlign::Standard4KiB)
@@ -406,9 +400,7 @@ mod tests {
                 assert_eq!(spec.offset / ONE_MIB, end_incl / ONE_MIB);
                 assert!(spec.offset >= prev_end);
                 prev_end = spec.offset + (spec.limit as u64);
-                covered
-                    .mark_range_done(spec.offset, spec.limit as u64)
-                    .expect("cover");
+                covered.mark_range_done(spec.offset, spec.limit as u64);
             }
             for gap in bm.missing_ranges() {
                 assert!(
@@ -435,8 +427,8 @@ mod tests {
     fn chunk_bitmap_coalesces_sequential_out_of_order_and_bridging_ranges() {
         let mut bm = ChunkBitmap::new(4096);
         // Sequential append fast-path + contiguous tail coalesce
-        bm.mark_range_done(0, 512).expect("mark 0..512");
-        bm.mark_range_done(512, 512).expect("mark 512..1024");
+        bm.mark_range_done(0, 512);
+        bm.mark_range_done(512, 512);
         assert_eq!(
             bm.ranges(),
             &[ByteRange {
@@ -446,8 +438,8 @@ mod tests {
         );
 
         // Disjoint append
-        bm.mark_range_done(2048, 512).expect("mark 2048..2560");
-        bm.mark_range_done(3072, 512).expect("mark 3072..3584");
+        bm.mark_range_done(2048, 512);
+        bm.mark_range_done(3072, 512);
         assert_eq!(
             bm.ranges(),
             &[
@@ -467,7 +459,7 @@ mod tests {
         );
 
         // Tail overlap extending left past last.start but after prev.end
-        bm.mark_range_done(2800, 400).expect("mark 2800..3200");
+        bm.mark_range_done(2800, 400);
         assert_eq!(
             bm.ranges(),
             &[
@@ -487,7 +479,7 @@ mod tests {
         );
 
         // Out-of-order range bridging multiple gaps into one range
-        bm.mark_range_done(1024, 1800).expect("mark 1024..2824");
+        bm.mark_range_done(1024, 1800);
         assert_eq!(
             bm.ranges(),
             &[ByteRange {
@@ -510,7 +502,7 @@ mod tests {
             let align = if precise { ChunkAlign::Precise1KiB } else { ChunkAlign::Standard4KiB };
             let mut bm = ChunkBitmap::new(total_size);
             for (off, len) in done_ops {
-                bm.mark_range_done(off, len).expect("mark");
+                bm.mark_range_done(off, len);
             }
             let chunks = bm.missing_aligned_chunks(chunk_size, align).expect("plan");
             let mut covered = ChunkBitmap::new(total_size);
@@ -521,7 +513,7 @@ mod tests {
                 let end_incl = spec.offset + (spec.limit as u64) - 1;
                 prop_assert_eq!(spec.offset / ONE_MIB, end_incl / ONE_MIB);
                 prev_end = spec.offset + (spec.limit as u64);
-                covered.mark_range_done(spec.offset, spec.limit as u64).expect("cover");
+                covered.mark_range_done(spec.offset, spec.limit as u64);
             }
             for gap in bm.missing_ranges() {
                 prop_assert!(covered.contains_range(gap.start, gap.len()));
@@ -535,7 +527,7 @@ mod tests {
         ) {
             let mut a = ChunkBitmap::new(total_size);
             for (off, len) in ops {
-                a.mark_range_done(off, len).expect("mark a");
+                a.mark_range_done(off, len);
             }
 
             for w in a.ranges().windows(2) {
@@ -559,7 +551,7 @@ mod tests {
         ) {
             let mut bm = ChunkBitmap::new(total_size);
             for (off, len) in ops {
-                bm.mark_range_done(off, len).expect("mark");
+                bm.mark_range_done(off, len);
             }
             let compact = bm.to_compact_bytes();
             let decoded = ChunkBitmap::from_compact_bytes(total_size, &compact).expect("decode compact");

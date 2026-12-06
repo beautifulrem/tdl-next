@@ -66,7 +66,7 @@ impl HeaderTracker {
         if file.seek(SeekFrom::Start(0)).is_ok()
             && file.read_exact(&mut self.buf[..self.header_len]).is_ok()
         {
-            let _ = self.bitmap.mark_range_done(0, self.header_len as u64);
+            self.bitmap.mark_range_done(0, self.header_len as u64);
             self.computed_crc = Some(compute_part_header_crc32(&self.buf));
         }
     }
@@ -78,7 +78,7 @@ impl HeaderTracker {
         let start = offset as usize;
         let copy_len = data.len().min(self.header_len - start);
         self.buf[start..start + copy_len].copy_from_slice(&data[..copy_len]);
-        let _ = self.bitmap.mark_range_done(offset, copy_len as u64);
+        self.bitmap.mark_range_done(offset, copy_len as u64);
         if self.bitmap.is_complete() {
             let crc = compute_part_header_crc32(&self.buf);
             self.computed_crc = Some(crc);
@@ -103,8 +103,7 @@ impl HeaderTracker {
                 for range in self.bitmap.ranges() {
                     let clamped_end = range.end.min(next.header_len as u64);
                     if range.start < clamped_end {
-                        let _ = next
-                            .bitmap
+                        next.bitmap
                             .mark_range_done(range.start, clamped_end - range.start);
                     }
                 }

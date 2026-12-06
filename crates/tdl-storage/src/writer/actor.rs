@@ -233,7 +233,7 @@ fn stage_chunk_done(
             entry.bitmap = ChunkBitmap::new(upd.total_size);
             entry.part_header_crc32 = None;
         }
-        entry.bitmap.mark_range_done(upd.offset, upd.len)?;
+        entry.bitmap.mark_range_done(upd.offset, upd.len);
         if let Some(crc) = upd.part_header_crc32 {
             entry.part_header_crc32 = Some(crc);
         }
@@ -259,7 +259,7 @@ fn stage_chunk_done(
         Some((bm, crc)) if bm.total_size() == upd.total_size => (bm, crc),
         _ => (ChunkBitmap::new(upd.total_size), None),
     };
-    bitmap.mark_range_done(upd.offset, upd.len)?;
+    bitmap.mark_range_done(upd.offset, upd.len);
     if let Some(crc) = upd.part_header_crc32 {
         existing_crc = Some(crc);
     }
@@ -424,7 +424,7 @@ mod tests {
         {
             let mut guard = overlay.write().expect("overlay write lock");
             let mut bm = ChunkBitmap::new(8192);
-            bm.mark_range_done(0, 4096).expect("mark");
+            bm.mark_range_done(0, 4096);
             guard.insert(
                 task.id,
                 crate::writer::OverlayEntry {

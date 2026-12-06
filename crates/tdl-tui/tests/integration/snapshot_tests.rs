@@ -136,7 +136,7 @@ fn seed_rich_app(theme: TuiTheme) -> TuiApp {
     task2.state = TransferState::Paused;
     task2.destination = Some(PathBuf::from("downloads/测试文档_emoji_🚀.mp4"));
     let mut bm = ChunkBitmap::new(8_192);
-    bm.mark_range_done(0, 4_096).expect("mark");
+    bm.mark_range_done(0, 4_096);
     task2.bitmap = bm;
 
     app.persisted_tasks.insert(tid1, task1);

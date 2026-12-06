@@ -201,17 +201,16 @@ impl StorageHandle {
             .map_err(|_| StorageError::ActorClosed)?;
 
         // Records the range on an overlay entry, starting over if the size changed.
-        let mark = |entry: &mut OverlayEntry| -> Result<(), StorageError> {
+        let mark = |entry: &mut OverlayEntry| {
             if entry.bitmap.total_size() != total_size {
                 entry.bitmap = ChunkBitmap::new(total_size);
                 entry.part_header_crc32 = None;
             }
-            entry.bitmap.mark_range_done(offset, len)?;
+            entry.bitmap.mark_range_done(offset, len);
             if let Some(crc) = part_header_crc32 {
                 entry.part_header_crc32 = Some(crc);
             }
             entry.ops += 1;
-            Ok(())
         };
         let lock_overlay = || {
             self.inner
@@ -224,7 +223,7 @@ impl StorageHandle {
         // as soon as the lock is released.
         let marked = match lock_overlay().get_mut(&task_id) {
             Some(entry) => {
-                mark(entry)?;
+                mark(entry);
                 true
             }
             None => false,
@@ -247,7 +246,7 @@ impl StorageHandle {
                         bitmap: seeded_bm,
                         part_header_crc32: seeded_crc,
                     }),
-            )?;
+            );
         }
 
         permit.send(WriteCommand::MarkChunkDone(ChunkDoneUpdate {

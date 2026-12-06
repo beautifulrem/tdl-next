@@ -986,20 +986,14 @@ mod tests {
         let mut first = TransferTask::new(ns.clone(), TransferKind::Download, total, 10_000);
         first.id = task_id;
         first.state = TransferState::Running;
-        first
-            .bitmap
-            .mark_range_done(0, ten_mib)
-            .expect("mark first");
+        first.bitmap.mark_range_done(0, ten_mib);
 
         let t0 = Instant::now();
         app.apply_tasks_loaded_at(vec![first.clone()], t0);
         assert_eq!(app.live_snapshots[&task_id].bytes_per_sec, 0);
 
         let mut second = first.clone();
-        second
-            .bitmap
-            .mark_range_done(ten_mib, ten_mib)
-            .expect("mark second");
+        second.bitmap.mark_range_done(ten_mib, ten_mib);
         assert_eq!(second.updated_at_ms, first.updated_at_ms);
         app.apply_tasks_loaded_at(vec![second.clone()], t0 + Duration::from_secs(2));
 
@@ -1021,10 +1015,7 @@ mod tests {
         assert_eq!(snap.bytes_per_sec, 0, "reset must clear old rate");
         assert_eq!(snap.eta_seconds, None);
 
-        restarted
-            .bitmap
-            .mark_range_done(0, ten_mib)
-            .expect("new progress");
+        restarted.bitmap.mark_range_done(0, ten_mib);
         app.apply_tasks_loaded_at(vec![restarted], t0 + Duration::from_secs(4));
         let snap = &app.live_snapshots[&task_id];
         assert_eq!(
@@ -1042,10 +1033,7 @@ mod tests {
         let mut engine_task = TransferTask::new(ns, TransferKind::Download, total, 20_000);
         engine_task.id = engine_task_id;
         engine_task.state = TransferState::Running;
-        engine_task
-            .bitmap
-            .mark_range_done(0, ten_mib)
-            .expect("mark engine task");
+        engine_task.bitmap.mark_range_done(0, ten_mib);
         app.live_snapshots.insert(
             engine_task_id,
             TaskProgressSnapshot {

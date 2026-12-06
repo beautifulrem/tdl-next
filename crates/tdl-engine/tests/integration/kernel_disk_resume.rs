@@ -175,9 +175,7 @@ async fn resuming_upload_with_a_different_path_sends_every_part() {
         100,
     );
     task.destination = Some(tmp.path().join("original.bin"));
-    task.bitmap
-        .mark_range_done(0, 524_288)
-        .expect("record first part");
+    task.bitmap.mark_range_done(0, 524_288);
     engine
         .storage()
         .upsert_task(&task)
@@ -1381,9 +1379,7 @@ async fn paused_download_does_not_reuse_progress_for_replaced_attachment() {
     task.state = TransferState::Paused;
     let prefix = &old[..512 * 1024];
     std::fs::write(paths.part_path.as_path(), prefix).expect("stage old prefix");
-    task.bitmap
-        .mark_range_done(0, prefix.len() as u64)
-        .expect("mark old prefix");
+    task.bitmap.mark_range_done(0, prefix.len() as u64);
     engine
         .storage()
         .upsert_task_with_crc(&task, Some(tdl_storage::compute_part_header_crc32(prefix)))

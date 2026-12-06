@@ -143,7 +143,7 @@ pub struct CompiledTemplate {
 
 impl CompiledTemplate {
     /// Renders the compiled template against a [`FileTemplateContext`].
-    pub fn render(&self, ctx: &FileTemplateContext) -> Result<String, CoreError> {
+    pub fn render(&self, ctx: &FileTemplateContext) -> String {
         let mut out = String::new();
         for seg in &self.segments {
             match seg {
@@ -153,7 +153,7 @@ impl CompiledTemplate {
                 }
             }
         }
-        Ok(out)
+        out
     }
 }
 
@@ -238,7 +238,7 @@ impl TemplateRenderer {
         source: &str,
         ctx: &FileTemplateContext,
     ) -> Result<String, CoreError> {
-        Self::compile(source)?.render(ctx)
+        Ok(Self::compile(source)?.render(ctx))
     }
 }
 

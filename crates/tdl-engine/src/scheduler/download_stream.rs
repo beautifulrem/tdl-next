@@ -249,7 +249,7 @@ impl TransferKernel {
             .set_total_size(offset)
             .await?;
         task.bitmap = ChunkBitmap::new(offset);
-        task.bitmap.mark_range_done(0, offset)?;
+        task.bitmap.mark_range_done(0, offset);
         task.updated_at_ms = now_unix_ms();
         if offset == 0
             && let Some(media) = task.media.as_mut()

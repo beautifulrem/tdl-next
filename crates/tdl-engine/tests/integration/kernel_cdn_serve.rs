@@ -500,11 +500,11 @@ proptest! {
         let specs = plan_gap_chunks(start, end, part_size, align).expect("plan");
         let mut bm = ChunkBitmap::new(end);
         if start > 0 {
-            bm.mark_range_done(0, start).expect("mark prefix");
+            bm.mark_range_done(0, start);
         }
         for spec in &specs {
             prop_assert!(validate_download_chunk(spec.offset, spec.limit, spec.precise).is_ok());
-            bm.mark_range_done(spec.offset, spec.limit as u64).expect("mark spec");
+            bm.mark_range_done(spec.offset, spec.limit as u64);
         }
         prop_assert!(bm.is_complete());
     }

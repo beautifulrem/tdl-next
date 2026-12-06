@@ -429,7 +429,7 @@ impl TransferKernel {
                 .await?;
             let bytes_done = {
                 let mut bm = shared.bitmap.lock().await;
-                bm.mark_range_done(spec.offset, written_len)?;
+                bm.mark_range_done(spec.offset, written_len);
                 bm.completed_bytes()
             };
             self.storage

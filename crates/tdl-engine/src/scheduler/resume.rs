@@ -15,7 +15,7 @@ pub fn plan_gap_chunks(
     }
     let mut tmp = ChunkBitmap::new(gap_end);
     if gap_start > 0 {
-        tmp.mark_range_done(0, gap_start)?;
+        tmp.mark_range_done(0, gap_start);
     }
     Ok(tmp.missing_aligned_chunks(part_size, align)?)
 }

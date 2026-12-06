@@ -167,14 +167,8 @@ impl TdataAuthKey {
     }
 
     /// Computes Telegram's 64-bit `auth_key_id`.
-    pub fn key_id(&self) -> i64 {
+    fn key_id(&self) -> i64 {
         compute_auth_key_id(&self.0)
-    }
-}
-
-impl Zeroize for TdataAuthKey {
-    fn zeroize(&mut self) {
-        self.0.zeroize();
     }
 }
 

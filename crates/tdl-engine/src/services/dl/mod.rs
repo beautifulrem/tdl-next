@@ -326,7 +326,7 @@ async fn collect_download_candidates(
                 size_opt.unwrap_or(0),
                 now_secs,
             );
-            let rel_path = PathBuf::from(plan_ctx.compiled_template.render(&ctx)?);
+            let rel_path = PathBuf::from(plan_ctx.compiled_template.render(&ctx));
             let mime_hint = media.mime_type.clone();
             let msg_id = m.id;
             let media_desc = MediaDescriptor::try_from(m)?;

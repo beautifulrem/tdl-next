@@ -1,6 +1,7 @@
 use std::path::PathBuf;
 
-pub use tdl_protocol::{LinkTarget, ParsedLink, parse_link, parse_peer_url};
+pub use tdl_protocol::{LinkTarget, parse_peer_url};
+use tdl_protocol::{ParsedLink, parse_link};
 
 use crate::error::CoreError;
 
