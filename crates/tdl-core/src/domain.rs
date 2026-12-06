@@ -20,11 +20,6 @@ impl TransferId {
         Self(Uuid::new_v4())
     }
 
-    /// Wraps an existing [`Uuid`].
-    pub const fn from_uuid(id: Uuid) -> Self {
-        Self(id)
-    }
-
     /// Constructs a [`TransferId`] directly from 16 raw UUID bytes.
     pub const fn from_bytes(bytes: [u8; 16]) -> Self {
         Self(Uuid::from_bytes(bytes))

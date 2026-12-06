@@ -1,3 +1,6 @@
+use std::collections::{HashMap, VecDeque};
+use std::sync::Arc;
+
 use aes::cipher::{KeyIvInit, StreamCipher};
 use sha2::{Digest as _, Sha256};
 
@@ -256,9 +259,140 @@ pub(super) fn plan_cdn_fetch_subchunks(
     Ok(out)
 }
 
+pub(super) const MAX_CACHED_CDN_TOKENS: usize = 64;
+
+#[derive(Default)]
+pub(super) struct CdnHashCache {
+    entries: HashMap<[u8; 32], Arc<Vec<FileHashEntry>>>,
+    order: VecDeque<[u8; 32]>,
+}
+
+impl CdnHashCache {
+    fn touch_existing(&mut self, key: &[u8; 32]) {
+        if let Some(pos) = self.order.iter().position(|k| k == key) {
+            self.order.remove(pos);
+            self.order.push_back(*key);
+        }
+    }
+
+    fn ensure_slot(&mut self, key: [u8; 32]) {
+        if self.entries.contains_key(&key) {
+            self.touch_existing(&key);
+        } else {
+            while self.entries.len() >= MAX_CACHED_CDN_TOKENS {
+                let Some(evicted) = self.order.pop_front() else {
+                    break;
+                };
+                self.entries.remove(&evicted);
+            }
+            self.order.push_back(key);
+        }
+    }
+
+    pub(super) fn seed_and_load(
+        &mut self,
+        key: [u8; 32],
+        seed: &[FileHashEntry],
+    ) -> Arc<Vec<FileHashEntry>> {
+        if let Some(existing) = self.entries.get(&key).cloned() {
+            self.touch_existing(&key);
+            return existing;
+        }
+        self.ensure_slot(key);
+        let mut initial = Vec::with_capacity(seed.len());
+        if !seed.is_empty() {
+            merge_authoritative_hashes(&mut initial, seed.iter().cloned());
+        }
+        let arc = Arc::new(initial);
+        self.entries.insert(key, Arc::clone(&arc));
+        arc
+    }
+
+    pub(super) fn merge_fetched(
+        &mut self,
+        key: [u8; 32],
+        incoming: Vec<FileHashEntry>,
+    ) -> Arc<Vec<FileHashEntry>> {
+        self.ensure_slot(key);
+        let entry = self
+            .entries
+            .entry(key)
+            .or_insert_with(|| Arc::new(Vec::new()));
+        if !incoming.is_empty() {
+            merge_authoritative_hashes(Arc::make_mut(entry), incoming);
+        }
+        Arc::clone(entry)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cdn_hash_cache_reuses_arc_promotes_lru_and_replaces_overlapping_hashes() {
+        let mut cache = CdnHashCache::default();
+        let token_key = [0x42u8; 32];
+        let seed = vec![FileHashEntry {
+            offset: 0,
+            limit: 131_072,
+            hash: [0x11u8; 32],
+        }];
+        let loaded = cache.seed_and_load(token_key, &seed);
+        assert_eq!(loaded.len(), 1);
+
+        let loaded_again = cache.seed_and_load(token_key, &seed);
+        assert!(
+            Arc::ptr_eq(&loaded, &loaded_again),
+            "hit must be O(1) Arc clone"
+        );
+
+        let fetched = vec![FileHashEntry {
+            offset: 131_072,
+            limit: 131_072,
+            hash: [0x22u8; 32],
+        }];
+        let merged = cache.merge_fetched(token_key, fetched);
+        assert_eq!(merged.len(), 2);
+
+        let new_block0 = vec![0x7au8; 131_072];
+        let new_hash0: [u8; 32] = Sha256::digest(&new_block0).into();
+        let reuploaded = cache.merge_fetched(
+            token_key,
+            vec![FileHashEntry {
+                offset: 0,
+                limit: 131_072,
+                hash: new_hash0,
+            }],
+        );
+        assert_eq!(reuploaded.len(), 2);
+        assert_eq!(reuploaded[0].hash, new_hash0);
+        assert!(verify_cdn_hashes(0, &new_block0, &reuploaded).is_ok());
+
+        let mut first_other = [0u8; 32];
+        for idx in 0..(MAX_CACHED_CDN_TOKENS - 1) {
+            let mut k = [0u8; 32];
+            k[0] = (idx as u8).wrapping_add(1);
+            k[1] = 0x99;
+            if idx == 0 {
+                first_other = k;
+            }
+            let _ = cache.seed_and_load(k, &seed);
+        }
+        let _ = cache.seed_and_load(token_key, &seed);
+        let overflow_key = [0xfe; 32];
+        let _ = cache.seed_and_load(overflow_key, &seed);
+
+        assert_eq!(cache.entries.len(), MAX_CACHED_CDN_TOKENS);
+        assert!(
+            cache.entries.contains_key(&token_key),
+            "LRU promotion must retain active token_key"
+        );
+        assert!(
+            !cache.entries.contains_key(&first_other),
+            "LRU eviction must drop least-recently-used key"
+        );
+    }
 
     #[test]
     fn aes_ctr_replaces_last_4_bytes_with_block_counter() {

@@ -1,6 +1,6 @@
 use grammers_tl_types as tl;
 
-use super::{GrammersBackend, invoke_dc_with_timeout};
+use super::GrammersBackend;
 use crate::error::ProtocolError;
 use crate::fileref::{extract_messages_from_tl, to_input_peer, to_tl_entities};
 use crate::takeout::wrap_with_takeout;
@@ -75,6 +75,16 @@ impl GrammersBackend {
         Ok(extract_messages_from_tl(raw, peer))
     }
 
+    async fn invoke_updates<R: tl::RemoteCall<Return = tl::enums::Updates>>(
+        &self,
+        req: &R,
+    ) -> Result<Vec<i32>, ProtocolError> {
+        let updates = self.invoke_home(req).await?;
+        let mut sent_ids = Vec::new();
+        collect_update_msg_ids(updates, &mut sent_ids);
+        Ok(sent_ids)
+    }
+
     pub(super) async fn send_text_message_impl(
         &self,
         req: SendTextRequest,
@@ -83,35 +93,66 @@ impl GrammersBackend {
         let reply_to = build_input_reply_to(req.reply_to_msg_id, req.reply_to_topic_id);
         let entities = (!req.entities.is_empty()).then(|| to_tl_entities(&req.entities));
 
-        let updates = self
-            .invoke_home(&tl::functions::messages::SendMessage {
-                no_webpage: req.no_webpage,
-                silent: req.silent,
-                background: false,
-                clear_draft: false,
-                noforwards: false,
-                update_stickersets_order: false,
-                invert_media: false,
-                allow_paid_floodskip: false,
-                peer,
-                reply_to,
-                message: req.text,
-                random_id: next_random_i64()?,
-                reply_markup: None,
-                entities,
-                schedule_date: None,
-                send_as: None,
-                quick_reply_shortcut: None,
-                effect: None,
-                allow_paid_stars: None,
-                suggested_post: None,
-                schedule_repeat_period: None,
-                rich_message: None,
-            })
-            .await?;
-        let mut sent_ids = Vec::new();
-        collect_update_msg_ids(updates, &mut sent_ids);
-        Ok(sent_ids)
+        self.invoke_updates(&tl::functions::messages::SendMessage {
+            no_webpage: req.no_webpage,
+            silent: req.silent,
+            background: false,
+            clear_draft: false,
+            noforwards: false,
+            update_stickersets_order: false,
+            invert_media: false,
+            allow_paid_floodskip: false,
+            peer,
+            reply_to,
+            message: req.text,
+            random_id: next_random_i64()?,
+            reply_markup: None,
+            entities,
+            schedule_date: None,
+            send_as: None,
+            quick_reply_shortcut: None,
+            effect: None,
+            allow_paid_stars: None,
+            suggested_post: None,
+            schedule_repeat_period: None,
+            rich_message: None,
+        })
+        .await
+    }
+
+    async fn prepare_album_items(
+        &self,
+        peer: &tl::enums::InputPeer,
+        items: Vec<PreparedMediaItem>,
+    ) -> Result<Vec<tl::enums::InputSingleMedia>, ProtocolError> {
+        let mut multi = Vec::with_capacity(items.len());
+        for item in items {
+            let media = if matches!(
+                item.media,
+                tl::enums::InputMedia::UploadedPhoto(_)
+                    | tl::enums::InputMedia::UploadedDocument(_)
+            ) {
+                let uploaded = self
+                    .invoke_home(&tl::functions::messages::UploadMedia {
+                        business_connection_id: None,
+                        peer: peer.clone(),
+                        media: item.media,
+                    })
+                    .await?;
+                input_media_from_uploaded_media(uploaded)?
+            } else {
+                item.media
+            };
+            multi.push(tl::enums::InputSingleMedia::Media(
+                tl::types::InputSingleMedia {
+                    media,
+                    random_id: next_random_i64()?,
+                    message: item.caption,
+                    entities: item.entities,
+                },
+            ));
+        }
+        Ok(multi)
     }
 
     async fn send_media_items_impl(
@@ -122,101 +163,57 @@ impl GrammersBackend {
         silent: bool,
         items: Vec<PreparedMediaItem>,
     ) -> Result<Vec<i32>, ProtocolError> {
-        let handle = self.home_handle().await?;
-        let home_dc = self.session.home_dc_id();
         let peer = to_input_peer(target);
         let reply_to = build_input_reply_to(reply_to_msg_id, reply_to_topic_id);
 
-        let mut sent_ids = Vec::new();
         if items.len() > 1 {
-            let mut multi = Vec::with_capacity(items.len());
-            for item in items {
-                let media = if matches!(
-                    item.media,
-                    tl::enums::InputMedia::UploadedPhoto(_)
-                        | tl::enums::InputMedia::UploadedDocument(_)
-                ) {
-                    let uploaded = invoke_dc_with_timeout(
-                        &handle,
-                        home_dc,
-                        &tl::functions::messages::UploadMedia {
-                            business_connection_id: None,
-                            peer: peer.clone(),
-                            media: item.media,
-                        },
-                        self.config.reconnect_timeout,
-                    )
-                    .await?;
-                    input_media_from_uploaded_media(uploaded)?
-                } else {
-                    item.media
-                };
-                multi.push(tl::enums::InputSingleMedia::Media(
-                    tl::types::InputSingleMedia {
-                        media,
-                        random_id: next_random_i64()?,
-                        message: item.caption,
-                        entities: item.entities,
-                    },
-                ));
-            }
-            let updates = invoke_dc_with_timeout(
-                &handle,
-                home_dc,
-                &tl::functions::messages::SendMultiMedia {
-                    silent,
-                    background: false,
-                    clear_draft: false,
-                    noforwards: false,
-                    update_stickersets_order: false,
-                    invert_media: false,
-                    allow_paid_floodskip: false,
-                    peer,
-                    reply_to,
-                    multi_media: multi,
-                    schedule_date: None,
-                    send_as: None,
-                    quick_reply_shortcut: None,
-                    effect: None,
-                    allow_paid_stars: None,
-                },
-                self.config.reconnect_timeout,
-            )
-            .await?;
-            collect_update_msg_ids(updates, &mut sent_ids);
+            let multi_media = self.prepare_album_items(&peer, items).await?;
+            self.invoke_updates(&tl::functions::messages::SendMultiMedia {
+                silent,
+                background: false,
+                clear_draft: false,
+                noforwards: false,
+                update_stickersets_order: false,
+                invert_media: false,
+                allow_paid_floodskip: false,
+                peer,
+                reply_to,
+                multi_media,
+                schedule_date: None,
+                send_as: None,
+                quick_reply_shortcut: None,
+                effect: None,
+                allow_paid_stars: None,
+            })
+            .await
         } else if let Some(item) = items.into_iter().next() {
-            let updates = invoke_dc_with_timeout(
-                &handle,
-                home_dc,
-                &tl::functions::messages::SendMedia {
-                    silent,
-                    background: false,
-                    clear_draft: false,
-                    noforwards: false,
-                    update_stickersets_order: false,
-                    invert_media: false,
-                    allow_paid_floodskip: false,
-                    peer,
-                    reply_to,
-                    media: item.media,
-                    message: item.caption,
-                    random_id: next_random_i64()?,
-                    reply_markup: None,
-                    entities: item.entities,
-                    schedule_date: None,
-                    send_as: None,
-                    quick_reply_shortcut: None,
-                    effect: None,
-                    allow_paid_stars: None,
-                    suggested_post: None,
-                    schedule_repeat_period: None,
-                },
-                self.config.reconnect_timeout,
-            )
-            .await?;
-            collect_update_msg_ids(updates, &mut sent_ids);
+            self.invoke_updates(&tl::functions::messages::SendMedia {
+                silent,
+                background: false,
+                clear_draft: false,
+                noforwards: false,
+                update_stickersets_order: false,
+                invert_media: false,
+                allow_paid_floodskip: false,
+                peer,
+                reply_to,
+                media: item.media,
+                message: item.caption,
+                random_id: next_random_i64()?,
+                reply_markup: None,
+                entities: item.entities,
+                schedule_date: None,
+                send_as: None,
+                quick_reply_shortcut: None,
+                effect: None,
+                allow_paid_stars: None,
+                suggested_post: None,
+                schedule_repeat_period: None,
+            })
+            .await
+        } else {
+            Ok(Vec::new())
         }
-        Ok(sent_ids)
     }
 
     pub(super) async fn send_media_impl(
@@ -277,35 +274,31 @@ impl GrammersBackend {
         for _ in &req.message_ids {
             random_id.push(next_random_i64()?);
         }
-        let updates = self
-            .invoke_home(&tl::functions::messages::ForwardMessages {
-                silent: req.silent,
-                background: false,
-                with_my_score: false,
-                drop_author: req.drop_author,
-                drop_media_captions: req.drop_captions,
-                noforwards: false,
-                from_ephemeral: false,
-                allow_paid_floodskip: false,
-                from_peer: to_input_peer(&req.from),
-                id: req.message_ids,
-                random_id,
-                to_peer: to_input_peer(&req.to),
-                top_msg_id: req.reply_to_topic_id.filter(|&id| id > 0),
-                reply_to: None,
-                schedule_date: None,
-                send_as: None,
-                quick_reply_shortcut: None,
-                effect: None,
-                video_timestamp: None,
-                allow_paid_stars: None,
-                suggested_post: None,
-                schedule_repeat_period: None,
-            })
-            .await?;
-        let mut ids = Vec::new();
-        collect_update_msg_ids(updates, &mut ids);
-        Ok(ids)
+        self.invoke_updates(&tl::functions::messages::ForwardMessages {
+            silent: req.silent,
+            background: false,
+            with_my_score: false,
+            drop_author: req.drop_author,
+            drop_media_captions: req.drop_captions,
+            noforwards: false,
+            from_ephemeral: false,
+            allow_paid_floodskip: false,
+            from_peer: to_input_peer(&req.from),
+            id: req.message_ids,
+            random_id,
+            to_peer: to_input_peer(&req.to),
+            top_msg_id: req.reply_to_topic_id.filter(|&id| id > 0),
+            reply_to: None,
+            schedule_date: None,
+            send_as: None,
+            quick_reply_shortcut: None,
+            effect: None,
+            video_timestamp: None,
+            allow_paid_stars: None,
+            suggested_post: None,
+            schedule_repeat_period: None,
+        })
+        .await
     }
 }
 

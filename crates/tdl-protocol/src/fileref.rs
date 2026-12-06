@@ -99,10 +99,10 @@ pub(crate) async fn refresh_origin_media(
     origin: &OriginRef,
     timeout: Option<Duration>,
 ) -> Result<Vec<MediaSummary>, ProtocolError> {
-    match origin {
+    let found = match origin {
         OriginRef::Message { peer, message_id } => {
             let msgs = fetch_messages(handle, home_dc, peer, &[*message_id], timeout).await?;
-            Ok(msgs.into_iter().filter_map(|m| m.media).collect())
+            return Ok(msgs.into_iter().filter_map(|m| m.media).collect());
         }
         OriginRef::UserProfile { user } => {
             if user.kind != PeerIdKind::User {
@@ -118,87 +118,81 @@ pub(crate) async fn refresh_origin_media(
                 })],
             };
             let users = invoke_dc_with_timeout(handle, home_dc, &req, timeout).await?;
-            for entry in users {
-                if let tl::enums::User::User(u) = entry
-                    && u.id == user.id
-                    && let Some(tl::enums::UserProfilePhoto::Photo(p)) = u.photo
-                {
-                    let updated_peer = PeerRefData {
-                        id: u.id,
-                        kind: PeerIdKind::User,
-                        access_hash: u.access_hash.or(user.access_hash),
+            let hit = users.into_iter().find_map(|entry| match entry {
+                tl::enums::User::User(u) if u.id == user.id => {
+                    let Some(tl::enums::UserProfilePhoto::Photo(p)) = u.photo else {
+                        return None;
                     };
-                    return Ok(vec![peer_photo_summary(
+                    Some((
                         format!("user_{}_{}.jpg", u.id, p.photo_id),
                         p.dc_id,
-                        updated_peer,
+                        PeerRefData {
+                            id: u.id,
+                            kind: PeerIdKind::User,
+                            access_hash: u.access_hash.or(user.access_hash),
+                        },
                         p.photo_id,
-                        origin,
-                    )]);
+                    ))
                 }
-            }
-            Err(ProtocolError::NotFound(format!(
-                "user {} profile photo not found",
-                user.id
-            )))
+                _ => None,
+            });
+            (hit, format!("user {} profile photo not found", user.id))
         }
         OriginRef::ChatPhoto { chat } => match chat.kind {
             PeerIdKind::Chat => {
                 let req = tl::functions::messages::GetChats { id: vec![chat.id] };
                 let res = invoke_dc_with_timeout(handle, home_dc, &req, timeout).await?;
-                for entry in unwrap_chats(res) {
-                    if let tl::enums::Chat::Chat(c) = entry
-                        && c.id == chat.id
-                        && let tl::enums::ChatPhoto::Photo(p) = c.photo
-                    {
-                        return Ok(vec![peer_photo_summary(
+                let hit = unwrap_chats(res).into_iter().find_map(|entry| match entry {
+                    tl::enums::Chat::Chat(c) if c.id == chat.id => match c.photo {
+                        tl::enums::ChatPhoto::Photo(p) => Some((
                             format!("chat_{}_{}.jpg", c.id, p.photo_id),
                             p.dc_id,
                             chat.clone(),
                             p.photo_id,
-                            origin,
-                        )]);
-                    }
-                }
-                Err(ProtocolError::NotFound(format!(
-                    "chat {} photo not found",
-                    chat.id
-                )))
+                        )),
+                        _ => None,
+                    },
+                    _ => None,
+                });
+                (hit, format!("chat {} photo not found", chat.id))
             }
             PeerIdKind::Channel => {
                 let req = tl::functions::channels::GetChannels {
                     id: vec![to_input_channel(chat)?],
                 };
                 let res = invoke_dc_with_timeout(handle, home_dc, &req, timeout).await?;
-                for entry in unwrap_chats(res) {
-                    if let tl::enums::Chat::Channel(c) = entry
-                        && c.id == chat.id
-                        && let tl::enums::ChatPhoto::Photo(p) = c.photo
-                    {
-                        let updated_peer = PeerRefData {
-                            id: c.id,
-                            kind: PeerIdKind::Channel,
-                            access_hash: c.access_hash.or(chat.access_hash),
-                        };
-                        return Ok(vec![peer_photo_summary(
+                let hit = unwrap_chats(res).into_iter().find_map(|entry| match entry {
+                    tl::enums::Chat::Channel(c) if c.id == chat.id => match c.photo {
+                        tl::enums::ChatPhoto::Photo(p) => Some((
                             format!("channel_{}_{}.jpg", c.id, p.photo_id),
                             p.dc_id,
-                            updated_peer,
+                            PeerRefData {
+                                id: c.id,
+                                kind: PeerIdKind::Channel,
+                                access_hash: c.access_hash.or(chat.access_hash),
+                            },
                             p.photo_id,
-                            origin,
-                        )]);
-                    }
-                }
-                Err(ProtocolError::NotFound(format!(
-                    "channel {} photo not found",
-                    chat.id
-                )))
+                        )),
+                        _ => None,
+                    },
+                    _ => None,
+                });
+                (hit, format!("channel {} photo not found", chat.id))
             }
-            PeerIdKind::User => Err(ProtocolError::InvalidLink(
-                "expected Chat or Channel peer for ChatPhoto origin".to_string(),
-            )),
+            PeerIdKind::User => {
+                return Err(ProtocolError::InvalidLink(
+                    "expected Chat or Channel peer for ChatPhoto origin".to_string(),
+                ));
+            }
         },
-        OriginRef::Unknown => Err(ProtocolError::FileReferenceExpired),
+        OriginRef::Unknown => return Err(ProtocolError::FileReferenceExpired),
+    };
+
+    match found {
+        (Some((name, dc_id, peer, photo_id)), _) => Ok(vec![peer_photo_summary(
+            name, dc_id, peer, photo_id, origin,
+        )]),
+        (None, msg) => Err(ProtocolError::NotFound(msg)),
     }
 }
 

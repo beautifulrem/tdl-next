@@ -212,32 +212,10 @@ fn extract_algo_params(algo: &tl::enums::PasswordKdfAlgo) -> Result<AlgoParams<'
     }
 }
 
-pub(crate) async fn check_password_rpc(
-    handle: &SenderPoolHandle,
-    session: &TdlSession,
-    challenge: &PasswordChallenge,
+async fn compute_srp_if_valid(
+    pwd: &tl::types::account::Password,
     password: &[u8],
-    reconnect_timeout: Option<Duration>,
-) -> Result<AuthOutcome, ProtocolError> {
-    let home_dc = session.home_dc_id();
-    let mut pwd = (*challenge.password_tl).clone();
-
-    let algo = pwd.current_algo.as_ref().ok_or_else(|| {
-        ProtocolError::ProtocolViolation("account.password missing current_algo".to_string())
-    })?;
-    let (_s1, _s2, p, g) = extract_algo_params(algo)?;
-    let initial_p = p.clone();
-    let initial_g = *g;
-    let initial_valid = tokio::task::spawn_blocking(move || check_p_and_g(&initial_p, &initial_g))
-        .await
-        .map_err(|e| {
-            ProtocolError::ProtocolViolation(format!("2FA DH validation task panicked: {e}"))
-        })?;
-    if !initial_valid {
-        let fresh = fetch_password_challenge(handle, home_dc, reconnect_timeout).await?;
-        pwd = *fresh.password_tl;
-    }
-
+) -> Result<Option<(i64, Vec<u8>, Vec<u8>)>, ProtocolError> {
     let algo = pwd.current_algo.as_ref().ok_or_else(|| {
         ProtocolError::ProtocolViolation("account.password missing current_algo".to_string())
     })?;
@@ -249,38 +227,55 @@ pub(crate) async fn check_password_rpc(
         ProtocolError::ProtocolViolation("account.password missing srp_id".to_string())
     })?;
 
-    let s1_owned = s1.clone();
-    let s2_owned = s2.clone();
-    let p_owned = p.clone();
-    let g_val = *g;
-    let g_b_owned = g_b.clone();
-    let secure_random = pwd.secure_random.clone();
+    let (s1, s2, p, g, g_b, secure_random) = (
+        s1.clone(),
+        s2.clone(),
+        p.clone(),
+        *g,
+        g_b.clone(),
+        pwd.secure_random.clone(),
+    );
     let pw_owned = Zeroizing::new(password.to_vec());
-    let needs_validation = !initial_valid;
-    let (m1, g_a) = tokio::task::spawn_blocking(move || {
-        if needs_validation && !check_p_and_g(&p_owned, &g_val) {
-            Err(ProtocolError::ProtocolViolation(
-                "invalid 2FA DH parameters from server".to_string(),
-            ))
-        } else {
-            Ok(calculate_2fa(
-                &s1_owned,
-                &s2_owned,
-                &p_owned,
-                &g_val,
-                g_b_owned,
-                secure_random,
-                &pw_owned,
-            ))
+    tokio::task::spawn_blocking(move || {
+        if !check_p_and_g(&p, &g) {
+            return None;
         }
+        let (m1, g_a) = calculate_2fa(&s1, &s2, &p, &g, g_b, secure_random, &pw_owned);
+        Some((srp_id, g_a.to_vec(), m1.to_vec()))
     })
     .await
-    .map_err(|e| ProtocolError::ProtocolViolation(format!("2FA SRP task panicked: {e}")))??;
+    .map_err(|e| ProtocolError::ProtocolViolation(format!("2FA SRP task panicked: {e}")))
+}
+
+pub(crate) async fn check_password_rpc(
+    handle: &SenderPoolHandle,
+    session: &TdlSession,
+    challenge: &PasswordChallenge,
+    password: &[u8],
+    reconnect_timeout: Option<Duration>,
+) -> Result<AuthOutcome, ProtocolError> {
+    let home_dc = session.home_dc_id();
+    let mut pwd = (*challenge.password_tl).clone();
+
+    let (srp_id, a, m1) = match compute_srp_if_valid(&pwd, password).await? {
+        Some(srp) => srp,
+        None => {
+            pwd = *fetch_password_challenge(handle, home_dc, reconnect_timeout)
+                .await?
+                .password_tl;
+            compute_srp_if_valid(&pwd, password).await?.ok_or_else(|| {
+                ProtocolError::ProtocolViolation(
+                    "invalid 2FA DH parameters from server".to_string(),
+                )
+            })?
+        }
+    };
+
     let req = tl::functions::auth::CheckPassword {
         password: tl::enums::InputCheckPasswordSrp::Srp(tl::types::InputCheckPasswordSrp {
             srp_id,
-            a: g_a.to_vec(),
-            m1: m1.to_vec(),
+            a,
+            m1,
         }),
     };
 

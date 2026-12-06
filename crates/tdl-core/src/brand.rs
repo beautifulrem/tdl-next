@@ -324,7 +324,7 @@ impl Banner {
     }
 
     /// Gradient position of column `x`, spanning the full banner width.
-    pub fn hue(&self, x: u16) -> f32 {
+    fn hue(&self, x: u16) -> f32 {
         f32::from(x) / f32::from(self.width.max(2) - 1)
     }
 

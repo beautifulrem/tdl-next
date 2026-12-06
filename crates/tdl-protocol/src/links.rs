@@ -171,28 +171,32 @@ fn parse_tg_query(url: &Url, raw: &str) -> Result<TgQuery, ProtocolError> {
     Ok(query)
 }
 
-fn parse_tg_peer_uri(url: &Url, raw: &str) -> Result<LinkTarget, ProtocolError> {
-    let q = parse_tg_query(url, raw)?;
+fn tg_target(q: &TgQuery, raw: &str) -> Result<(LinkTarget, &'static str), ProtocolError> {
     match q.host.as_str() {
         "resolve" => {
-            let raw_username = q.domain.ok_or_else(|| {
+            let raw_username = q.domain.as_deref().ok_or_else(|| {
                 ProtocolError::InvalidLink(format!("tg://resolve missing 'domain' in '{raw}'"))
             })?;
-            Ok(LinkTarget::Username(clean_peer_username(
-                &raw_username,
-                raw,
-            )?))
+            Ok((
+                LinkTarget::Username(clean_peer_username(raw_username, raw)?),
+                "resolve",
+            ))
         }
         "privatepost" => {
             let ch_id = q.channel.ok_or_else(|| {
                 ProtocolError::InvalidLink(format!("tg://privatepost missing 'channel' in '{raw}'"))
             })?;
-            Ok(LinkTarget::ChannelId(ch_id))
+            Ok((LinkTarget::ChannelId(ch_id), "privatepost"))
         }
         other => Err(ProtocolError::InvalidLink(format!(
             "unsupported tg:// host '{other}' in '{raw}'"
         ))),
     }
+}
+
+fn parse_tg_peer_uri(url: &Url, raw: &str) -> Result<LinkTarget, ProtocolError> {
+    let q = parse_tg_query(url, raw)?;
+    Ok(tg_target(&q, raw)?.0)
 }
 
 fn validate_http_tme_authority(
@@ -234,28 +238,7 @@ fn parse_http_peer_tme(
 
 fn parse_tg_uri(url: &Url, raw: &str) -> Result<ParsedLink, ProtocolError> {
     let q = parse_tg_query(url, raw)?;
-    let (target, host_label) = match q.host.as_str() {
-        "resolve" => {
-            let raw_username = q.domain.ok_or_else(|| {
-                ProtocolError::InvalidLink(format!("tg://resolve missing 'domain' in '{raw}'"))
-            })?;
-            (
-                LinkTarget::Username(clean_peer_username(&raw_username, raw)?),
-                "resolve",
-            )
-        }
-        "privatepost" => {
-            let ch_id = q.channel.ok_or_else(|| {
-                ProtocolError::InvalidLink(format!("tg://privatepost missing 'channel' in '{raw}'"))
-            })?;
-            (LinkTarget::ChannelId(ch_id), "privatepost")
-        }
-        other => {
-            return Err(ProtocolError::InvalidLink(format!(
-                "unsupported tg:// host '{other}' in '{raw}'"
-            )));
-        }
-    };
+    let (target, host_label) = tg_target(&q, raw)?;
     let message_id = q.post.ok_or_else(|| {
         ProtocolError::InvalidLink(format!("tg://{host_label} missing 'post' in '{raw}'"))
     })?;

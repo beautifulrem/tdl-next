@@ -14,7 +14,7 @@ pub enum TargetOs {
 
 impl TargetOs {
     /// Returns the compile-time host OS.
-    pub const fn current() -> Self {
+    const fn current() -> Self {
         if cfg!(target_os = "macos") {
             Self::MacOs
         } else if cfg!(target_os = "linux") {

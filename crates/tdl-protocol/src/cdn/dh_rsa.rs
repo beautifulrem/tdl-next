@@ -271,6 +271,13 @@ where
     })
 }
 
+fn fill_random<const N: usize>() -> Result<Zeroizing<[u8; N]>, ProtocolError> {
+    let mut buf = Zeroizing::new([0u8; N]);
+    getrandom::fill(buf.as_mut())
+        .map_err(|e| ProtocolError::ProtocolViolation(format!("RNG failed: {e}")))?;
+    Ok(buf)
+}
+
 struct DhStep1 {
     nonce: [u8; 16],
     server_nonce: [u8; 16],
@@ -284,10 +291,7 @@ async fn dh_step1_req_dh_params(
     pq_dc: Option<i32>,
     timeout: Option<Duration>,
 ) -> Result<DhStep1, ProtocolError> {
-    let mut nonce = [0u8; 16];
-    getrandom::fill(&mut nonce)
-        .map_err(|e| ProtocolError::ProtocolViolation(format!("RNG failed: {e}")))?;
-
+    let nonce = *fill_random::<16>()?;
     let tl::enums::ResPq::Pq(res_pq) =
         dh_step_with_timeout(timeout, sender.invoke(&tl::functions::ReqPqMulti { nonce }))
             .await?
@@ -316,14 +320,8 @@ async fn dh_step1_req_dh_params(
             ))
         })?;
 
-    let mut rand_step2 = Zeroizing::new([0u8; 32 + 224]);
-    getrandom::fill(rand_step2.as_mut())
-        .map_err(|e| ProtocolError::ProtocolViolation(format!("RNG failed: {e}")))?;
-    let mut new_nonce = Zeroizing::new([0u8; 32]);
-    new_nonce.copy_from_slice(&rand_step2[..32]);
-    let mut rsa_rand = Zeroizing::new([0u8; 224]);
-    rsa_rand.copy_from_slice(&rand_step2[32..]);
-
+    let new_nonce = fill_random::<32>()?;
+    let rsa_rand = fill_random::<224>()?;
     let p_bytes = trim_leading_zeros(&p.to_be_bytes()).to_vec();
     let q_bytes = trim_leading_zeros(&q.to_be_bytes()).to_vec();
     let pq_inner = Zeroizing::new(match pq_dc {
@@ -363,13 +361,10 @@ async fn dh_step1_req_dh_params(
     .await?
     .map_err(ProtocolError::from_invocation_error)?;
 
-    let dh_ok = match dh_params {
-        tl::enums::ServerDhParams::Ok(ok) => ok,
-        tl::enums::ServerDhParams::Fail(_) => {
-            return Err(ProtocolError::ProtocolViolation(
-                "CDN ServerDhParamsFail".to_string(),
-            ));
-        }
+    let tl::enums::ServerDhParams::Ok(dh_ok) = dh_params else {
+        return Err(ProtocolError::ProtocolViolation(
+            "CDN ServerDhParamsFail".to_string(),
+        ));
     };
     if dh_ok.nonce != nonce || dh_ok.server_nonce != res_pq.server_nonce {
         return Err(ProtocolError::ProtocolViolation(
@@ -384,11 +379,14 @@ async fn dh_step1_req_dh_params(
     })
 }
 
-async fn dh_step2_decrypt_and_verify_inner(
+/// Validates server DH parameters (`dh_prime`, `g`, `g_a`) and computes `(g_b, g_ab)` on one
+/// blocking worker task.
+async fn dh_step2_verify_and_compute_shared(
     step1: &mut DhStep1,
     aes_key: &[u8; 32],
     aes_iv: &[u8; 32],
-) -> Result<(BigUint, BigUint, BigUint), ProtocolError> {
+    b_bytes: Zeroizing<[u8; 256]>,
+) -> Result<(BigUint, BigUint), ProtocolError> {
     aes_ige_decrypt(&mut step1.dh_ok.encrypted_answer, aes_key, aes_iv)?;
     let plain_answer = &step1.dh_ok.encrypted_answer;
     if plain_answer.len() < 20 {
@@ -415,31 +413,34 @@ async fn dh_step2_decrypt_and_verify_inner(
     }
 
     let dh_prime = BigUint::from_bytes_be(&inner.dh_prime);
-    let dh_prime_for_check = dh_prime.clone();
-    let g_for_check = inner.g;
-    let prime_ok = tokio::task::spawn_blocking(move || {
-        check_dh_prime(&dh_prime_for_check, g_for_check).unwrap_or(false)
+    let g_i32 = inner.g;
+    let g_a = BigUint::from_bytes_be(&inner.g_a);
+    tokio::task::spawn_blocking(move || {
+        if !check_dh_prime(&dh_prime, g_i32).unwrap_or(false) {
+            return Err(ProtocolError::ProtocolViolation(
+                "CDN DH prime failed safety check".to_string(),
+            ));
+        }
+        let safety_low = BigUint::from(1u32) << (2048 - 64);
+        let safety_high = &dh_prime - &safety_low;
+        if g_a <= safety_low || g_a >= safety_high {
+            return Err(ProtocolError::ProtocolViolation(
+                "CDN g_a out of safe range".to_string(),
+            ));
+        }
+        let g = BigUint::from(g_i32 as u32);
+        let b = BigUint::from_bytes_be(b_bytes.as_slice());
+        let g_b = g.modpow(&b, &dh_prime);
+        if g_b <= safety_low || g_b >= safety_high {
+            return Err(ProtocolError::ProtocolViolation(
+                "CDN g_b out of safe range".to_string(),
+            ));
+        }
+        let gab = g_a.modpow(&b, &dh_prime);
+        Ok((g_b, gab))
     })
     .await
-    .map_err(|e| {
-        ProtocolError::ProtocolViolation(format!("CDN DH prime safety task failed: {e}"))
-    })?;
-    if !prime_ok {
-        return Err(ProtocolError::ProtocolViolation(
-            "CDN DH prime failed safety check".to_string(),
-        ));
-    }
-
-    let g = BigUint::from(inner.g as u32);
-    let g_a = BigUint::from_bytes_be(&inner.g_a);
-    let safety_low = BigUint::from(1u32) << (2048 - 64);
-    let safety_high = &dh_prime - &safety_low;
-    if g_a <= safety_low || g_a >= safety_high {
-        return Err(ProtocolError::ProtocolViolation(
-            "CDN g_a out of safe range".to_string(),
-        ));
-    }
-    Ok((dh_prime, g, g_a))
+    .map_err(|e| ProtocolError::ProtocolViolation(format!("CDN DH task panicked: {e}")))?
 }
 
 async fn generate_auth_key_with_rsa_inner(
@@ -461,32 +462,10 @@ async fn generate_auth_key_with_rsa_inner(
     let aes_key = Zeroizing::new(raw_key);
     let aes_iv = Zeroizing::new(raw_iv);
 
-    let (dh_prime, g, g_a) =
-        dh_step2_decrypt_and_verify_inner(&mut step1, &aes_key, &aes_iv).await?;
-
-    let mut rand_step3 = Zeroizing::new([0u8; 256 + 16]);
-    getrandom::fill(rand_step3.as_mut())
-        .map_err(|e| ProtocolError::ProtocolViolation(format!("RNG failed: {e}")))?;
-    let b_bytes = Zeroizing::new({
-        let mut arr = [0u8; 256];
-        arr.copy_from_slice(&rand_step3[..256]);
-        arr
-    });
-    let (g_b, gab) = tokio::task::spawn_blocking(move || {
-        let safety_low = BigUint::from(1u32) << (2048 - 64);
-        let safety_high = &dh_prime - &safety_low;
-        let b = BigUint::from_bytes_be(b_bytes.as_slice());
-        let g_b = g.modpow(&b, &dh_prime);
-        if g_b <= safety_low || g_b >= safety_high {
-            return Err(ProtocolError::ProtocolViolation(
-                "CDN g_b out of safe range".to_string(),
-            ));
-        }
-        let gab = g_a.modpow(&b, &dh_prime);
-        Ok((g_b, gab))
-    })
-    .await
-    .map_err(|e| ProtocolError::ProtocolViolation(format!("CDN DH modpow task panicked: {e}")))??;
+    let b_bytes = fill_random::<256>()?;
+    let pad_bytes = fill_random::<16>()?;
+    let (g_b, gab) =
+        dh_step2_verify_and_compute_shared(&mut step1, &aes_key, &aes_iv, b_bytes).await?;
 
     let client_inner = tl::enums::ClientDhInnerData::Data(tl::types::ClientDhInnerData {
         nonce: step1.nonce,
@@ -500,7 +479,7 @@ async fn generate_auth_key_with_rsa_inner(
     client_buf.extend_from_slice(&client_sha);
     client_buf.extend_from_slice(&client_inner);
     let pad_len = (16 - (client_buf.len() % 16)) % 16;
-    client_buf.extend_from_slice(&rand_step3[256..256 + pad_len]);
+    client_buf.extend_from_slice(&pad_bytes[..pad_len]);
     aes_ige_encrypt(&mut client_buf, &aes_key, &aes_iv)?;
 
     let answer = dh_step_with_timeout(

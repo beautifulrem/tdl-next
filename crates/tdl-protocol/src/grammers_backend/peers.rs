@@ -1,102 +1,80 @@
-use grammers_mtsender::SenderPoolHandle;
 use grammers_tl_types as tl;
 
-use super::{GrammersBackend, invoke_dc_with_timeout};
+use super::GrammersBackend;
 use crate::error::ProtocolError;
 use crate::fileref::{to_input_channel, unwrap_chats};
 use crate::links::LinkTarget;
 use crate::types::{DialogSummary, PeerIdKind, PeerRefData, UserSummary};
 
+macro_rules! try_probe_peer {
+    ($self:expr, $probe:expr) => {
+        match $probe {
+            Ok(Some(peer)) => {
+                $self.session.seed_peer(peer.clone());
+                return Ok(peer);
+            }
+            Ok(None)
+            | Err(
+                ProtocolError::NotFound(_)
+                | ProtocolError::PermissionDenied(_)
+                | ProtocolError::InvalidInput(_),
+            ) => {}
+            Err(err) => return Err(err),
+        }
+    };
+}
+
 impl GrammersBackend {
-    async fn probe_channel_peer(
-        &self,
-        handle: &SenderPoolHandle,
-        home_dc: i32,
-        ch_id: i64,
-    ) -> Result<Option<PeerRefData>, ProtocolError> {
-        let res = invoke_dc_with_timeout(
-            handle,
-            home_dc,
-            &tl::functions::channels::GetChannels {
+    async fn probe_channel_peer(&self, ch_id: i64) -> Result<Option<PeerRefData>, ProtocolError> {
+        let res = self
+            .invoke_home(&tl::functions::channels::GetChannels {
                 id: vec![tl::enums::InputChannel::Channel(tl::types::InputChannel {
                     channel_id: ch_id,
                     access_hash: 0,
                 })],
-            },
-            self.config.reconnect_timeout,
-        )
-        .await?;
-        for chat in unwrap_chats(res) {
-            if let tl::enums::Chat::Channel(ch) = chat
-                && ch.id == ch_id
-            {
-                return Ok(Some(PeerRefData {
-                    id: ch.id,
-                    kind: PeerIdKind::Channel,
-                    access_hash: ch.access_hash,
-                }));
-            }
-        }
-        Ok(None)
+            })
+            .await?;
+        Ok(unwrap_chats(res).into_iter().find_map(|chat| match chat {
+            tl::enums::Chat::Channel(ch) if ch.id == ch_id => Some(PeerRefData {
+                id: ch.id,
+                kind: PeerIdKind::Channel,
+                access_hash: ch.access_hash,
+            }),
+            _ => None,
+        }))
     }
 
-    async fn probe_chat_peer(
-        &self,
-        handle: &SenderPoolHandle,
-        home_dc: i32,
-        chat_id: i64,
-    ) -> Result<Option<PeerRefData>, ProtocolError> {
-        let res = invoke_dc_with_timeout(
-            handle,
-            home_dc,
-            &tl::functions::messages::GetChats { id: vec![chat_id] },
-            self.config.reconnect_timeout,
-        )
-        .await?;
-        for chat in unwrap_chats(res) {
-            if let tl::enums::Chat::Chat(ch) = chat
-                && ch.id == chat_id
-            {
-                return Ok(Some(PeerRefData {
-                    id: ch.id,
-                    kind: PeerIdKind::Chat,
-                    access_hash: None,
-                }));
-            }
-        }
-        Ok(None)
+    async fn probe_chat_peer(&self, chat_id: i64) -> Result<Option<PeerRefData>, ProtocolError> {
+        let res = self
+            .invoke_home(&tl::functions::messages::GetChats { id: vec![chat_id] })
+            .await?;
+        Ok(unwrap_chats(res).into_iter().find_map(|chat| match chat {
+            tl::enums::Chat::Chat(ch) if ch.id == chat_id => Some(PeerRefData {
+                id: ch.id,
+                kind: PeerIdKind::Chat,
+                access_hash: None,
+            }),
+            _ => None,
+        }))
     }
 
-    async fn probe_user_peer(
-        &self,
-        handle: &SenderPoolHandle,
-        home_dc: i32,
-        user_id: i64,
-    ) -> Result<Option<PeerRefData>, ProtocolError> {
-        let users = invoke_dc_with_timeout(
-            handle,
-            home_dc,
-            &tl::functions::users::GetUsers {
+    async fn probe_user_peer(&self, user_id: i64) -> Result<Option<PeerRefData>, ProtocolError> {
+        let users = self
+            .invoke_home(&tl::functions::users::GetUsers {
                 id: vec![tl::enums::InputUser::User(tl::types::InputUser {
                     user_id,
                     access_hash: 0,
                 })],
-            },
-            self.config.reconnect_timeout,
-        )
-        .await?;
-        for entry in users {
-            if let tl::enums::User::User(u) = entry
-                && u.id == user_id
-            {
-                return Ok(Some(PeerRefData {
-                    id: u.id,
-                    kind: PeerIdKind::User,
-                    access_hash: u.access_hash,
-                }));
-            }
-        }
-        Ok(None)
+            })
+            .await?;
+        Ok(users.into_iter().find_map(|entry| match entry {
+            tl::enums::User::User(u) if u.id == user_id => Some(PeerRefData {
+                id: u.id,
+                kind: PeerIdKind::User,
+                access_hash: u.access_hash,
+            }),
+            _ => None,
+        }))
     }
 
     async fn find_dialog_peer(
@@ -115,67 +93,25 @@ impl GrammersBackend {
 
     async fn resolve_channel_id(
         &self,
-        handle: &SenderPoolHandle,
-        home_dc: i32,
         ch_id: i64,
         missing_msg: String,
     ) -> Result<PeerRefData, ProtocolError> {
         if let Some(cached) = self.session.cached_channel_peer(ch_id) {
             return Ok(cached);
         }
-        match self.probe_channel_peer(handle, home_dc, ch_id).await {
-            Ok(Some(peer)) => {
-                self.session.seed_peer(peer.clone());
-                return Ok(peer);
-            }
-            Ok(None)
-            | Err(
-                ProtocolError::NotFound(_)
-                | ProtocolError::PermissionDenied(_)
-                | ProtocolError::InvalidInput(_),
-            ) => {}
-            Err(err) => return Err(err),
-        }
+        try_probe_peer!(self, self.probe_channel_peer(ch_id).await);
         self.find_dialog_peer(Some(PeerIdKind::Channel), ch_id, missing_msg)
             .await
     }
 
-    async fn resolve_numeric_id(
-        &self,
-        handle: &SenderPoolHandle,
-        home_dc: i32,
-        raw_id: i64,
-    ) -> Result<PeerRefData, ProtocolError> {
-        macro_rules! try_probe {
-            ($probe:expr) => {
-                match $probe {
-                    Ok(Some(peer)) => {
-                        self.session.seed_peer(peer.clone());
-                        return Ok(peer);
-                    }
-                    Ok(None)
-                    | Err(
-                        ProtocolError::NotFound(_)
-                        | ProtocolError::PermissionDenied(_)
-                        | ProtocolError::InvalidInput(_),
-                    ) => {}
-                    Err(err) => return Err(err),
-                }
-            };
-        }
-
+    async fn resolve_numeric_id(&self, raw_id: i64) -> Result<PeerRefData, ProtocolError> {
         if raw_id < -1_000_000_000_000 {
             let neg = raw_id
                 .checked_neg()
                 .ok_or_else(|| ProtocolError::NotFound(format!("channel {raw_id} not found")))?;
             let ch_id = neg - 1_000_000_000_000;
             return self
-                .resolve_channel_id(
-                    handle,
-                    home_dc,
-                    ch_id,
-                    format!("channel {raw_id} ({ch_id}) not found"),
-                )
+                .resolve_channel_id(ch_id, format!("channel {raw_id} ({ch_id}) not found"))
                 .await;
         }
         if raw_id < 0 {
@@ -185,7 +121,7 @@ impl GrammersBackend {
             if let Some(cached) = self.session.cached_peer(PeerIdKind::Chat, chat_id) {
                 return Ok(cached);
             }
-            try_probe!(self.probe_chat_peer(handle, home_dc, chat_id).await);
+            try_probe_peer!(self, self.probe_chat_peer(chat_id).await);
             return self
                 .find_dialog_peer(
                     Some(PeerIdKind::Chat),
@@ -200,9 +136,9 @@ impl GrammersBackend {
         if let Some(cached) = self.session.cached_peer_by_id(raw_id) {
             return Ok(cached);
         }
-        try_probe!(self.probe_channel_peer(handle, home_dc, raw_id).await);
-        try_probe!(self.probe_chat_peer(handle, home_dc, raw_id).await);
-        try_probe!(self.probe_user_peer(handle, home_dc, raw_id).await);
+        try_probe_peer!(self, self.probe_channel_peer(raw_id).await);
+        try_probe_peer!(self, self.probe_chat_peer(raw_id).await);
+        try_probe_peer!(self, self.probe_user_peer(raw_id).await);
         self.find_dialog_peer(None, raw_id, format!("peer {raw_id} not found"))
             .await
     }
@@ -211,9 +147,6 @@ impl GrammersBackend {
         &self,
         target: &LinkTarget,
     ) -> Result<PeerRefData, ProtocolError> {
-        let handle = self.home_handle().await?;
-        let home_dc = self.session.home_dc_id();
-
         match target {
             LinkTarget::Username(username) => {
                 let clean = username.trim_start_matches('@').to_string();
@@ -227,31 +160,22 @@ impl GrammersBackend {
                         access_hash: self_user.access_hash,
                     });
                 }
-                let tl::enums::contacts::ResolvedPeer::Peer(resolved) = invoke_dc_with_timeout(
-                    &handle,
-                    home_dc,
-                    &tl::functions::contacts::ResolveUsername {
+                let tl::enums::contacts::ResolvedPeer::Peer(resolved) = self
+                    .invoke_home(&tl::functions::contacts::ResolveUsername {
                         username: clean,
                         referer: None,
-                    },
-                    self.config.reconnect_timeout,
-                )
-                .await?;
+                    })
+                    .await?;
 
                 let peer = peer_from_resolved(resolved);
                 self.session.seed_peer(peer.clone());
                 Ok(peer)
             }
             LinkTarget::ChannelId(ch_id) => {
-                self.resolve_channel_id(
-                    &handle,
-                    home_dc,
-                    *ch_id,
-                    format!("channel {ch_id} not found"),
-                )
-                .await
+                self.resolve_channel_id(*ch_id, format!("channel {ch_id} not found"))
+                    .await
             }
-            LinkTarget::NumericId(id) => self.resolve_numeric_id(&handle, home_dc, *id).await,
+            LinkTarget::NumericId(id) => self.resolve_numeric_id(*id).await,
         }
     }
 
