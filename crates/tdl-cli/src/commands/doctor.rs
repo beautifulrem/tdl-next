@@ -115,11 +115,11 @@ fn append_probe_line(text: &mut String, label: &str, probe: Option<&EndpointProb
     if let Some(ep) = probe {
         text.push_str(&format!(
             "\nReach {label}: {} reachable={}{}",
-            ep.target,
+            tdl_core::text::sanitize_single_line(&ep.target),
             ep.reachable,
             ep.error
                 .as_deref()
-                .map(|e| format!(" ({e})"))
+                .map(|e| format!(" ({})", tdl_core::text::sanitize_single_line(e)))
                 .unwrap_or_default()
         ));
     }

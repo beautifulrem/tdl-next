@@ -95,10 +95,26 @@ impl InlineProgressTask {
                 tokio::select! {
                     biased;
                     _ = &mut stop_rx => {
-                        while let Ok(ev) = rx.try_recv() {
-                            if let Some(line) = state.apply_event(ev, opts.debug) {
-                                emit(line, tty_inline, &mut log);
+                        let mut lagged = false;
+                        loop {
+                            match rx.try_recv() {
+                                Ok(ev) => {
+                                    if let Some(line) = state.apply_event(ev, opts.debug) {
+                                        emit(line, tty_inline, &mut log);
+                                    }
+                                }
+                                Err(tokio::sync::broadcast::error::TryRecvError::Lagged(_)) => {
+                                    lagged = true;
+                                }
+                                Err(
+                                    tokio::sync::broadcast::error::TryRecvError::Empty
+                                    | tokio::sync::broadcast::error::TryRecvError::Closed,
+                                ) => break,
                             }
+                        }
+                        if lagged {
+                            let snap = engine.snapshot().await;
+                            state.reconcile_snapshot(snap.tasks, snap.pool);
                         }
                         state.settled = true;
                         if tty_inline {

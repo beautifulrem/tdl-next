@@ -307,7 +307,7 @@ pub fn format_doctor_table(report: &DoctorReport) -> String {
     ));
     lines.push(format!(
         "Storage: {} ({}, journal={}, schema=v{}, integrity={}, strict_perms={})",
-        report.storage.db_path.display(),
+        tdl_core::text::sanitize_single_line(&report.storage.db_path.display().to_string()),
         report.config.storage_kind,
         report.storage.journal_mode,
         report.storage.schema_version,
@@ -343,12 +343,13 @@ pub fn format_doctor_table(report: &DoctorReport) -> String {
         conn.cdn_dc_count,
         conn.dc_options_error
             .as_deref()
-            .map(|e| format!(", error={e}"))
+            .map(|e| format!(", error={}", tdl_core::text::sanitize_single_line(e)))
             .unwrap_or_default()
     ));
     if let Some(ref srv) = report.ntp.probe_server {
+        let clean_srv = tdl_core::text::sanitize_single_line(srv);
         lines.push(format!(
-            "NTP Probe ({srv}): offset_ms={:?}, error={:?}",
+            "NTP Probe ({clean_srv}): offset_ms={:?}, error={:?}",
             report.ntp.probe_offset_ms, report.ntp.probe_error
         ));
     }

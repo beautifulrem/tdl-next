@@ -99,11 +99,15 @@ pub fn format_accounts_table(accounts: &[AccountSummary]) -> String {
         let uid = a
             .user_id
             .map_or_else(|| "-".to_string(), |id| id.to_string());
-        let uname = a.username.as_deref().unwrap_or("-");
+        let app_kind = tdl_core::text::sanitize_single_line(&a.app_kind);
+        let uname = a
+            .username
+            .as_deref()
+            .map_or_else(|| "-".to_string(), tdl_core::text::sanitize_single_line);
         lines.push(format!(
             "{:<16} {:<10} {:<14} {:<16} {:<8}",
             a.namespace.as_str(),
-            a.app_kind,
+            app_kind,
             uid,
             uname,
             a.home_dc

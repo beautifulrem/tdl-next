@@ -56,14 +56,16 @@ impl TakeoutLease {
     }
 
     // Only explicit finish needs a receiver; drop still registers cleanup for the manager.
+    // Holding `cleanup_task` across the decrement and spawn prevents `acquire` / `finish`
+    // from observing `active_users == 0` before the cleanup handle is registered.
     fn release(
         &self,
         success: Option<bool>,
     ) -> Option<tokio::sync::oneshot::Receiver<Result<(), ProtocolError>>> {
+        let mut guard = self.cleanup_task.lock().unwrap_or_else(|p| p.into_inner());
         if self.active_users.fetch_sub(1, Ordering::AcqRel) != 1 {
             return None;
         }
-        let mut guard = self.cleanup_task.lock().unwrap_or_else(|p| p.into_inner());
         if self.finished.swap(true, Ordering::AcqRel) {
             return None;
         }
@@ -171,27 +173,28 @@ impl TakeoutManager {
                     () = cancel.cancelled() => return Err(EngineError::Canceled),
                     guard = self.slot.lock() => guard,
                 };
-                if let Some(id) = guard.id
-                    && !guard.finished.load(Ordering::Acquire)
-                    && try_increment_nonzero(&guard.active_users)
-                {
-                    return Ok(TakeoutLease {
-                        id,
-                        backend: Arc::clone(&self.backend),
-                        active_users: Arc::clone(&guard.active_users),
-                        finished: Arc::clone(&guard.finished),
-                        cleanup_task: Arc::clone(&self.cleanup_task),
-                        rt: rt.clone(),
-                        explicitly_finished: false,
-                    });
-                }
-
-                // Wait for any in-flight fallback `finish_takeout` before initializing a new session.
+                // Check reuse and drain any in-flight `finish_takeout` under `cleanup_task`
+                // so a concurrent `release` cannot decrement `active_users` to 0 after our
+                // drain and spawn `finish_takeout` concurrently with `init_takeout`.
                 let pending_cleanups = {
                     let mut tasks = self
                         .cleanup_task
                         .lock()
                         .unwrap_or_else(|poisoned| poisoned.into_inner());
+                    if let Some(id) = guard.id
+                        && !guard.finished.load(Ordering::Acquire)
+                        && try_increment_nonzero(&guard.active_users)
+                    {
+                        return Ok(TakeoutLease {
+                            id,
+                            backend: Arc::clone(&self.backend),
+                            active_users: Arc::clone(&guard.active_users),
+                            finished: Arc::clone(&guard.finished),
+                            cleanup_task: Arc::clone(&self.cleanup_task),
+                            rt: rt.clone(),
+                            explicitly_finished: false,
+                        });
+                    }
                     std::mem::take(&mut *tasks)
                 };
                 let mut iter = pending_cleanups.into_iter();
@@ -255,19 +258,17 @@ impl TakeoutManager {
 
     /// Explicitly finishes any active takeout session and awaits any pending drop cleanup.
     pub async fn finish(&self, success: bool) -> Result<(), EngineError> {
-        let maybe_finish = {
+        let (maybe_finish, pending_handles) = {
             let mut guard = self.slot.lock().await;
-            match guard.id.take() {
-                Some(id) if !guard.finished.swap(true, Ordering::AcqRel) => Some(id),
-                _ => None,
-            }
-        };
-        let pending_handles = {
-            let mut guard = self
+            let mut tasks = self
                 .cleanup_task
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
-            std::mem::take(&mut *guard)
+            let maybe_finish = match guard.id.take() {
+                Some(id) if !guard.finished.swap(true, Ordering::AcqRel) => Some(id),
+                _ => None,
+            };
+            (maybe_finish, std::mem::take(&mut *tasks))
         };
         for handle in pending_handles {
             let _ = handle.await;

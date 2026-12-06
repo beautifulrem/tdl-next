@@ -23,7 +23,12 @@ pub fn run(
             for target in &inst.targets {
                 validate_extension_target_no_traversal(target)?;
             }
-            let joined = inst.targets.join(", ");
+            let joined = inst
+                .targets
+                .iter()
+                .map(|t| tdl_core::text::sanitize_single_line(t))
+                .collect::<Vec<_>>()
+                .join(", ");
             report_blocked_action(
                 "install",
                 "targets",
@@ -91,7 +96,8 @@ fn run_list(ext_root: &Path, output: &OutputConfig) -> Result<CliExit, CliError>
         } else {
             write_stdout_line("Legacy extension directories (read-only; execution disabled):")?;
             for name in found {
-                write_stdout_line(&format!("  - {name}"))?;
+                let clean = tdl_core::text::sanitize_single_line(&name);
+                write_stdout_line(&format!("  - {clean}"))?;
             }
         }
     }

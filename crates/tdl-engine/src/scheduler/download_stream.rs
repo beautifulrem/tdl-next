@@ -202,10 +202,12 @@ impl TransferKernel {
         mtime: Option<i32>,
         started_at: Instant,
     ) -> Result<KernelDownloadResult, EngineError> {
-        let writer = writer_opt
-            .take()
-            .ok_or_else(|| EngineError::Io("disk writer closed".into()))?;
-        let header_crc = writer.set_total_size(offset).await?;
+        self.clear_rate_limit_and_flush(task).await?;
+        let header_crc = writer_opt
+            .as_ref()
+            .ok_or_else(|| EngineError::Io("disk writer closed".into()))?
+            .set_total_size(offset)
+            .await?;
         task.bitmap = ChunkBitmap::new(offset);
         task.bitmap.mark_range_done(0, offset)?;
         task.updated_at_ms = now_unix_ms();
@@ -217,6 +219,9 @@ impl TransferKernel {
         }
         self.storage.upsert_task_with_crc(task, header_crc).await?;
         self.storage.flush().await?;
+        let writer = writer_opt
+            .take()
+            .ok_or_else(|| EngineError::Io("disk writer closed".into()))?;
         let dest = writer
             .finalize(req.overwrite, mtime, self.config.disk.fsync_on_finalize)
             .await?;
