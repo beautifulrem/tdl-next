@@ -586,7 +586,7 @@ impl TransferKernel {
                         premium,
                     )?;
                     let mut target = FloodStateTarget::Shared(&shared.task_state);
-                    self.handle_download_flood_wait(
+                    self.handle_flood_wait(
                         shared.task_id,
                         &mut target,
                         flood_dc,

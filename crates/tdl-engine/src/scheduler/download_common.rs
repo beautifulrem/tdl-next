@@ -508,9 +508,7 @@ pub(crate) async fn fetch_chunk_resilient(
                         target,
                     } => {
                         kernel
-                            .handle_download_flood_wait(
-                                *task_id, target, flood_dc, seconds, premium, cancel,
-                            )
+                            .handle_flood_wait(*task_id, target, flood_dc, seconds, premium, cancel)
                             .await?;
                     }
                     FloodHandler::Serve => {
@@ -580,7 +578,7 @@ impl TransferKernel {
 
     /// Records a DC flood wait, transitions the task into `WaitingRateLimit`, awaits cooldown
     /// completion (or cancellation), and transitions the task back to `Running`.
-    pub(super) async fn handle_download_flood_wait(
+    pub(super) async fn handle_flood_wait(
         &self,
         task_id: TransferId,
         target: &mut FloodStateTarget<'_>,
@@ -650,7 +648,7 @@ impl TransferKernel {
                 seconds,
                 premium,
             )?;
-            self.handle_download_flood_wait(task_id, target, flood_dc, seconds, premium, cancel)
+            self.handle_flood_wait(task_id, target, flood_dc, seconds, premium, cancel)
                 .await?;
         }
     }
