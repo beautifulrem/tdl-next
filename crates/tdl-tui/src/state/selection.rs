@@ -94,9 +94,7 @@ impl TuiApp {
 
     /// Moves selection in the active view by `delta` (`+1`, `-1`, etc.).
     pub fn move_selection(&mut self, delta: isize) {
-        self.set_current_selection(|cur, len| {
-            (cur as isize + delta).clamp(0, (len - 1) as isize) as usize
-        });
+        self.set_current_selection(|cur, len| cur.saturating_add_signed(delta).min(len - 1));
     }
 
     /// Jumps to top (`0`) or bottom (`len - 1`) of the active list.

@@ -213,6 +213,9 @@ impl Worker {
         let target_is_active = ns.as_ref().is_none_or(|n| n == &self.ctx.ns);
         if target_is_active {
             self.quiesce().await;
+            if self.cancel.is_cancelled() {
+                return ControlFlow::Break(());
+            }
         }
         let temp = if target_is_active {
             None

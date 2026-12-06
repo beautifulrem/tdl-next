@@ -435,6 +435,10 @@ impl Worker {
             Ok((new_eng, new_backend)) => {
                 if flush_and_quiesce {
                     self.quiesce().await;
+                    if self.cancel.is_cancelled() {
+                        new_backend.shutdown().await;
+                        return ControlFlow::Break(());
+                    }
                 }
                 self.swap_engine_backend(new_eng, new_backend).await;
                 ControlFlow::Continue(Ok(()))
@@ -473,6 +477,7 @@ impl Worker {
             &self.ctx.engine,
             &self.ctx.storage,
             QUIESCE_DRAIN,
+            Some(&self.cancel),
         )
         .await;
     }
@@ -537,6 +542,7 @@ impl Worker {
             &self.ctx.engine,
             &self.ctx.storage,
             EXIT_DRAIN,
+            None,
         )
         .await;
         if let Some(sb) = self.managed_backend {
@@ -562,13 +568,23 @@ async fn quiesce_worker_tasks(
     engine: &EngineHandle,
     storage: &StorageHandle,
     drain: Duration,
+    cancel: Option<&CancelToken>,
 ) {
     engine.persist_resolved_peers().await;
     engine.cancel_all().await;
-    let _ = tokio::time::timeout(drain, async {
-        while bg_tasks.join_next().await.is_some() {}
-    })
-    .await;
+    let drain_tasks = async { while bg_tasks.join_next().await.is_some() {} };
+    if let Some(cancel) = cancel {
+        let _ = tokio::time::timeout(drain, async {
+            tokio::select! {
+                biased;
+                () = cancel.cancelled() => {}
+                () = drain_tasks => {}
+            }
+        })
+        .await;
+    } else {
+        let _ = tokio::time::timeout(drain, drain_tasks).await;
+    }
     bg_tasks.shutdown().await;
     let _ = storage.flush().await;
 }

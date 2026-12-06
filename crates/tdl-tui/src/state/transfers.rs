@@ -186,6 +186,15 @@ impl TuiApp {
                 self.live_snapshots.insert(task.id, stored_progress(task));
             }
         }
+        self.live_snapshots.retain(|id, snap| {
+            // Keep terminal snapshots only if persisted storage still lags behind as active
+            // so `active_transfer_rows` does not resurrect a freshly finished task.
+            !snap.state.is_terminal()
+                || self
+                    .persisted_tasks
+                    .get(id)
+                    .is_some_and(|t| t.state.is_active())
+        });
         self.external_transfer_samples = next_samples;
     }
 }

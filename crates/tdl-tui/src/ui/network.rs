@@ -314,13 +314,18 @@ fn build_diagnostic_lines(app: &TuiApp) -> Vec<Line<'static>> {
         ));
     }
     for rl in app.rate_limits.iter().rev() {
+        let peer = rl
+            .peer_id
+            .map(|p| format!(" · peer {p}"))
+            .unwrap_or_default();
         lines.push(cooldown_row(
             theme,
             rl.dc_id,
             format!(
-                "{} {}s{}",
+                "{} {}s{}{}",
                 wait_label(rl.kind),
                 rl.wait_seconds,
+                peer,
                 if rl.premium { " · premium" } else { "" }
             ),
         ));

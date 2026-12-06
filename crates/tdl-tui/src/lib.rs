@@ -120,12 +120,25 @@ async fn run_event_loop(
         handle: Option<std::thread::JoinHandle<()>>,
     }
     impl StopOnDrop {
-        fn join_now(&mut self) {
+        async fn join_async(&mut self) {
             self.stop.store(true, Ordering::Release);
             if let Some(handle) = self.handle.take() {
                 // crossterm 0.29 never returns from `poll` once the tty fd hits EOF/EIO
                 // (dead terminal), so join only briefly; a stuck input thread is detached
                 // and dies with the process instead of blocking exit forever.
+                let deadline = Instant::now() + Duration::from_millis(250);
+                while !handle.is_finished() && Instant::now() < deadline {
+                    tokio::time::sleep(Duration::from_millis(2)).await;
+                }
+                if handle.is_finished() {
+                    let _ = handle.join();
+                }
+            }
+        }
+
+        fn join_now(&mut self) {
+            self.stop.store(true, Ordering::Release);
+            if let Some(handle) = self.handle.take() {
                 let deadline = Instant::now() + Duration::from_millis(250);
                 while !handle.is_finished() && Instant::now() < deadline {
                     std::thread::sleep(Duration::from_millis(2));
@@ -181,7 +194,7 @@ async fn run_event_loop(
     let exit =
         run_event_loop_with_terminal(guard.terminal_mut(), app, worker, cancel, ev_rx, signals)
             .await;
-    stop_guard.join_now();
+    stop_guard.join_async().await;
     exit
 }
 
@@ -278,6 +291,7 @@ where
     let mut worker_closed = false;
     let mut last_draw = Instant::now();
     let mut last_qr_poll: Option<Instant> = None;
+    let mut last_qr_redraw: Option<Instant> = None;
     // Effects get their own frame clock so the 100 ms tick that feeds throughput history
     // and toasts keeps its pace.
     let mut frame_interval = tokio::time::interval(fx::FRAME);
@@ -335,8 +349,13 @@ where
                 if !app.fx.is_live() {
                     last_fx = Instant::now();
                 }
-                if maybe_poll_qr(app, worker, worker_closed, &mut last_qr_poll)
-                    || dirty
+                if maybe_poll_qr(
+                    app,
+                    worker,
+                    worker_closed,
+                    &mut last_qr_poll,
+                    &mut last_qr_redraw,
+                ) || dirty
                     || app.active_view == TuiView::Network
                     || app.is_animating()
                 {
@@ -352,6 +371,10 @@ where
             }
         }
 
+        if !was_live && app.fx.is_live() {
+            last_fx = Instant::now();
+            frame_interval.reset();
+        }
         if (was_live && !app.fx.is_live()) || (was_splash && !app.fx.splash_showing()) {
             // Repaint everything once so the UI lands whole rather than in dissolve-sized
             // pieces.
@@ -405,6 +428,7 @@ fn maybe_poll_qr(
     worker: &WorkerHandle,
     worker_closed: bool,
     last_qr_poll: &mut Option<Instant>,
+    last_qr_redraw: &mut Option<Instant>,
 ) -> bool {
     let qr_ready = matches!(
         app.auth_modal,
@@ -412,11 +436,18 @@ fn maybe_poll_qr(
     );
     if !qr_ready {
         *last_qr_poll = None;
+        *last_qr_redraw = None;
         return false;
+    }
+    let now = Instant::now();
+    let mut redraw = false;
+    if last_qr_redraw.is_none_or(|at| now.saturating_duration_since(at) >= Duration::from_secs(1)) {
+        *last_qr_redraw = Some(now);
+        redraw = true;
     }
     if !app.auth_pending()
         && app.qr_poll_token != 0
-        && last_qr_poll.is_none_or(|at| at.elapsed() >= Duration::from_secs(3))
+        && last_qr_poll.is_none_or(|at| now.saturating_duration_since(at) >= Duration::from_secs(3))
         && !worker_closed
     {
         if worker
@@ -427,11 +458,11 @@ fn maybe_poll_qr(
             })
             .is_ok()
         {
-            *last_qr_poll = Some(Instant::now());
+            *last_qr_poll = Some(now);
         }
         return true;
     }
-    false
+    redraw
 }
 
 /// Clears the screen and resets both ratatui buffers without calling `Terminal::clear()`,

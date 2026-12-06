@@ -895,6 +895,52 @@ mod tests {
     }
 
     #[test]
+    fn tasks_loaded_prunes_terminal_live_snapshots_unless_storage_lags_active() {
+        let mut app = TuiApp::new(
+            TuiConfig::default(),
+            TuiTheme::from_mode(TuiColorMode::Mono),
+        );
+        let now = Instant::now();
+        let mut lagging =
+            TransferTask::new(Namespace::default(), TransferKind::Download, 1024, 100);
+        lagging.state = TransferState::Running;
+        let lagging_id = lagging.id;
+
+        let mut finished =
+            TransferTask::new(Namespace::default(), TransferKind::Download, 1024, 200);
+        finished.state = TransferState::Completed;
+        let finished_id = finished.id;
+
+        for (id, state) in [
+            (lagging_id, TransferState::Completed),
+            (finished_id, TransferState::Completed),
+        ] {
+            app.live_snapshots.insert(
+                id,
+                TaskProgressSnapshot {
+                    state,
+                    updated_at_ms: 500,
+                    ..types::queued_progress(id, Namespace::default(), TransferKind::Download, 1024)
+                },
+            );
+        }
+
+        app.apply_tasks_loaded_at(vec![lagging, finished], now);
+        assert!(
+            app.live_snapshots.contains_key(&lagging_id),
+            "terminal snapshot must stay while persisted storage still lags as active"
+        );
+        assert!(
+            !app.live_snapshots.contains_key(&finished_id),
+            "terminal snapshot must be pruned once persisted storage agrees it is inactive"
+        );
+        assert!(
+            app.filtered_active_transfers().is_empty(),
+            "lagging active row in storage must not resurrect completed task"
+        );
+    }
+
+    #[test]
     fn external_transfer_rates_use_local_receipt_time_and_leave_engine_stats_untouched() {
         use std::time::Duration;
 
