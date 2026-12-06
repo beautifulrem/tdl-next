@@ -383,10 +383,8 @@ async fn clone_text_messages(
             target: target.peer.clone(),
             text,
             entities,
-            reply_to_msg_id: None,
             reply_to_topic_id: target.topic_id,
             silent: opts.silent,
-            no_webpage: false,
         };
         let ids = retry_on_flood_and_slowmode(engine, target.peer.id, cancel, || {
             engine.backend().send_text_message(req.clone())
@@ -429,7 +427,6 @@ async fn try_clone_existing_media(
 
         let req = SendExistingMediaRequest {
             target: target.peer.clone(),
-            reply_to_msg_id: None,
             reply_to_topic_id: target.topic_id,
             silent: opts.silent,
             items,
@@ -574,7 +571,6 @@ async fn clone_media_via_staging(
 
             let req = SendMediaRequest {
                 target: target.peer.clone(),
-                reply_to_msg_id: None,
                 reply_to_topic_id: target.topic_id,
                 silent: opts.silent,
                 items: descriptors,

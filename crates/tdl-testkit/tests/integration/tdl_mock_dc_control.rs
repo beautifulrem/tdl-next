@@ -243,10 +243,8 @@ async fn spawned_tdl_mock_dc_control_plane_and_mtproto_end_to_end() {
             target: target.clone(),
             text: "first passes".to_string(),
             entities: Vec::new(),
-            reply_to_msg_id: None,
             reply_to_topic_id: None,
             silent: false,
-            no_webpage: false,
         })
         .await
         .expect("first send passes");
@@ -255,10 +253,8 @@ async fn spawned_tdl_mock_dc_control_plane_and_mtproto_end_to_end() {
             target: target.clone(),
             text: "second hits flood".to_string(),
             entities: Vec::new(),
-            reply_to_msg_id: None,
             reply_to_topic_id: None,
             silent: false,
-            no_webpage: false,
         })
         .await
         .expect_err("second hits FLOOD_WAIT_1");

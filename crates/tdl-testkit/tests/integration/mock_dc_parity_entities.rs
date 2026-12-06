@@ -205,10 +205,8 @@ async fn peers_participants_q_filter_forum_topics_and_sent_entities() {
                 length: 4,
                 kind: MessageEntityKind::Bold,
             }],
-            reply_to_msg_id: None,
             reply_to_topic_id: Some(20),
             silent: true,
-            no_webpage: true,
         })
         .await
         .expect("send text");
@@ -247,7 +245,6 @@ async fn peers_participants_q_filter_forum_topics_and_sent_entities() {
     let _ = backend
         .send_media(SendMediaRequest {
             target: chan_peer,
-            reply_to_msg_id: None,
             reply_to_topic_id: None,
             silent: false,
             items: vec![UploadedFileDescriptor {

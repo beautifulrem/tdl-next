@@ -366,7 +366,6 @@ async fn upload_and_send_batch(
 
     let send_req = SendMediaRequest {
         target: ctx.target_peer.clone(),
-        reply_to_msg_id: None,
         reply_to_topic_id: ctx.topic_id,
         silent: false,
         items: descriptors,

@@ -92,13 +92,13 @@ impl GrammersBackend {
         req: SendTextRequest,
     ) -> Result<Vec<i32>, ProtocolError> {
         let peer = to_input_peer(&req.target);
-        let reply_to = build_input_reply_to(req.reply_to_msg_id, req.reply_to_topic_id);
+        let reply_to = build_input_reply_to(req.reply_to_topic_id);
         let entities = (!req.entities.is_empty()).then(|| to_tl_entities(&req.entities));
         let random_id = next_random_i64()?;
 
         self.invoke_updates(
             &tl::functions::messages::SendMessage {
-                no_webpage: req.no_webpage,
+                no_webpage: false,
                 silent: req.silent,
                 background: false,
                 clear_draft: false,
@@ -165,13 +165,12 @@ impl GrammersBackend {
     async fn send_media_items_impl(
         &self,
         target: &PeerRefData,
-        reply_to_msg_id: Option<i32>,
         reply_to_topic_id: Option<i32>,
         silent: bool,
         items: Vec<PreparedMediaItem>,
     ) -> Result<Vec<i32>, ProtocolError> {
         let peer = to_input_peer(target);
-        let reply_to = build_input_reply_to(reply_to_msg_id, reply_to_topic_id);
+        let reply_to = build_input_reply_to(reply_to_topic_id);
 
         if items.len() > 1 {
             let multi_media = self.prepare_album_items(&peer, items).await?;
@@ -250,14 +249,8 @@ impl GrammersBackend {
                 media: build_input_media(item),
             })
             .collect();
-        self.send_media_items_impl(
-            &req.target,
-            req.reply_to_msg_id,
-            req.reply_to_topic_id,
-            req.silent,
-            items,
-        )
-        .await
+        self.send_media_items_impl(&req.target, req.reply_to_topic_id, req.silent, items)
+            .await
     }
 
     pub(super) async fn send_existing_media_impl(
@@ -276,14 +269,8 @@ impl GrammersBackend {
                 })
             })
             .collect::<Result<Vec<_>, ProtocolError>>()?;
-        self.send_media_items_impl(
-            &req.target,
-            req.reply_to_msg_id,
-            req.reply_to_topic_id,
-            req.silent,
-            items,
-        )
-        .await
+        self.send_media_items_impl(&req.target, req.reply_to_topic_id, req.silent, items)
+            .await
     }
 
     pub(super) async fn forward_messages_impl(
@@ -344,16 +331,11 @@ fn to_input_file(desc: UploadedFileDescriptor) -> tl::enums::InputFile {
     }
 }
 
-fn build_input_reply_to(
-    msg_id: Option<i32>,
-    topic_id: Option<i32>,
-) -> Option<tl::enums::InputReplyTo> {
-    let reply_msg = msg_id.filter(|&id| id > 0);
-    let top_msg = topic_id.filter(|&id| id > 0);
-    reply_msg.or(top_msg).map(|id| {
+fn build_input_reply_to(topic_id: Option<i32>) -> Option<tl::enums::InputReplyTo> {
+    topic_id.filter(|&id| id > 0).map(|id| {
         tl::enums::InputReplyTo::Message(tl::types::InputReplyToMessage {
             reply_to_msg_id: id,
-            top_msg_id: top_msg,
+            top_msg_id: Some(id),
             reply_to_peer_id: None,
             quote_text: None,
             quote_entities: None,

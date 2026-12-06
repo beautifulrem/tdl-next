@@ -401,10 +401,8 @@ pub struct SendTextRequest {
     pub target: PeerRefData,
     pub text: String,
     pub entities: Vec<MessageEntityData>,
-    pub reply_to_msg_id: Option<i32>,
     pub reply_to_topic_id: Option<i32>,
     pub silent: bool,
-    pub no_webpage: bool,
 }
 
 /// Media descriptor extracted from a Telegram message.
@@ -487,7 +485,6 @@ pub struct UploadedFileDescriptor {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SendMediaRequest {
     pub target: PeerRefData,
-    pub reply_to_msg_id: Option<i32>,
     pub reply_to_topic_id: Option<i32>,
     pub silent: bool,
     pub items: Vec<UploadedFileDescriptor>,
@@ -505,7 +502,6 @@ pub struct SendExistingMediaItem {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SendExistingMediaRequest {
     pub target: PeerRefData,
-    pub reply_to_msg_id: Option<i32>,
     pub reply_to_topic_id: Option<i32>,
     pub silent: bool,
     pub items: Vec<SendExistingMediaItem>,

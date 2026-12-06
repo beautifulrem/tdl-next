@@ -197,16 +197,14 @@ async fn thread_zero_reply_to_guard_and_m4_rpcs() {
         access_hash: Some(1234),
     };
 
-    // thread=0 and reply_to_msg_id=0 must NOT emit InputReplyTo or top_msg_id=Some(0).
+    // thread=0 must NOT emit InputReplyTo or top_msg_id=Some(0).
     let _ = backend
         .send_text_message(SendTextRequest {
             target: target.clone(),
             text: "hello".to_string(),
             entities: Vec::new(),
-            reply_to_msg_id: Some(0),
             reply_to_topic_id: Some(0),
             silent: false,
-            no_webpage: true,
         })
         .await
         .expect("send_text_message");
@@ -214,7 +212,6 @@ async fn thread_zero_reply_to_guard_and_m4_rpcs() {
     let _ = backend
         .send_media(SendMediaRequest {
             target: target.clone(),
-            reply_to_msg_id: Some(0),
             reply_to_topic_id: Some(0),
             silent: false,
             items: vec![UploadedFileDescriptor {
@@ -277,10 +274,8 @@ async fn thread_zero_reply_to_guard_and_m4_rpcs() {
             target: target.clone(),
             text: "slow".into(),
             entities: Vec::new(),
-            reply_to_msg_id: None,
             reply_to_topic_id: None,
             silent: false,
-            no_webpage: false,
         })
         .await
         .expect_err("slowmode wait");
