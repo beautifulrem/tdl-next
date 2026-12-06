@@ -131,13 +131,21 @@ fn format_host_port(host: &str, port: &str) -> String {
     }
 }
 
+fn proxy_host_port(url: &str) -> Option<(String, u16)> {
+    let parsed = tdl_protocol::ProxyConfig::from_url(url).ok()?;
+    match &parsed {
+        tdl_protocol::ProxyConfig::Socks5 { host, port, .. }
+        | tdl_protocol::ProxyConfig::HttpConnect { host, port, .. } => Some((host.clone(), *port)),
+        tdl_protocol::ProxyConfig::Direct => None,
+    }
+}
+
 /// Whether the proxy's port takes a TCP connection within a short timeout.
 fn reachable(url: &str) -> bool {
-    let Some(authority) = url.split_once("://").map(|(_, rest)| rest) else {
+    let Some((host, port)) = proxy_host_port(url) else {
         return false;
     };
-    let host_port = authority.rsplit_once('@').map_or(authority, |(_, hp)| hp);
-    let addrs: Vec<SocketAddr> = match host_port.to_socket_addrs() {
+    let addrs: Vec<SocketAddr> = match (host.as_str(), port).to_socket_addrs() {
         Ok(addrs) => addrs.collect(),
         Err(_) => return false,
     };
@@ -332,6 +340,26 @@ mod tests {
         assert_eq!(normalize("socks4://127.0.0.1:1080"), None);
         assert_eq!(normalize("socks4a://127.0.0.1:1080"), None);
         assert_eq!(normalize("  "), None);
+    }
+
+    #[test]
+    fn proxy_host_port_applies_default_ports_for_portless_urls() {
+        assert_eq!(
+            proxy_host_port("http://proxy.example"),
+            Some(("proxy.example".to_string(), 8080))
+        );
+        assert_eq!(
+            proxy_host_port("https://u:p@proxy.example"),
+            Some(("proxy.example".to_string(), 443))
+        );
+        assert_eq!(
+            proxy_host_port("socks5://127.0.0.1"),
+            Some(("127.0.0.1".to_string(), 1080))
+        );
+        assert_eq!(
+            proxy_host_port("socks5://[::1]:1081"),
+            Some(("::1".to_string(), 1081))
+        );
     }
 
     #[test]

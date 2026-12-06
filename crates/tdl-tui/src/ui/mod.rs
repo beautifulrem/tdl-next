@@ -88,7 +88,7 @@ fn render_ui(frame: &mut Frame<'_>, app: &mut TuiApp) {
     render_active_overlay(frame, app, area);
 }
 
-fn render_active_overlay(frame: &mut Frame<'_>, app: &TuiApp, area: Rect) {
+fn render_active_overlay(frame: &mut Frame<'_>, app: &mut TuiApp, area: Rect) {
     // Matches `input.rs` priority: auth modal, then the update dialog, then help.
     if app.auth_modal.is_some() {
         render_auth_modal(frame, app, area);
@@ -411,15 +411,19 @@ fn input_line(
     ])
 }
 
-fn render_auth_modal(frame: &mut Frame<'_>, app: &TuiApp, area: Rect) {
+fn render_auth_modal(frame: &mut Frame<'_>, app: &mut TuiApp, area: Rect) {
+    if let Some(AuthModal::QrLogin { login_url, .. }) = app.auth_modal.as_ref() {
+        let url = login_url.clone();
+        app.ensure_qr_lines(&url);
+    }
     let Some(ref modal_state) = app.auth_modal else {
         return;
     };
     let theme = &app.theme;
-    let qr_rows = if let AuthModal::QrLogin { login_url, .. } = modal_state {
-        qr_render_lines(login_url)
+    let qr_rows: &[String] = if matches!(modal_state, AuthModal::QrLogin { .. }) {
+        app.cached_qr_lines()
     } else {
-        Vec::new()
+        &[]
     };
     let qr_w = qr_rows.first().map_or(0, |row| display_width(row));
     let qr_fits = qr_w > 0
@@ -495,8 +499,8 @@ fn render_auth_modal(frame: &mut Frame<'_>, app: &TuiApp, area: Rect) {
                 };
                 lines.extend(
                     qr_rows
-                        .into_iter()
-                        .map(|row| Line::styled(row, qr).centered()),
+                        .iter()
+                        .map(|row| Line::styled(row.clone(), qr).centered()),
                 );
                 lines.push(text(
                     "Telegram › Settings › Devices › Link Desktop Device",
@@ -611,7 +615,7 @@ fn render_auth_modal(frame: &mut Frame<'_>, app: &TuiApp, area: Rect) {
     kit::render_modal(frame, theme, area, modal_w, title, &ns, lines);
 }
 
-fn qr_render_lines(login_url: &str) -> Vec<String> {
+pub(crate) fn qr_render_lines(login_url: &str) -> Vec<String> {
     if login_url.is_empty() {
         return Vec::new();
     }

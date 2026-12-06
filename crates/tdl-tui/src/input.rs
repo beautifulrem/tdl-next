@@ -31,8 +31,16 @@ impl TuiApp {
             );
             return refresh;
         }
+        if matches!(start, Some(UiCommand::LoginQrStart)) && self.qr_step_abandoned {
+            self.set_status(
+                false,
+                "Telegram has not answered the closed sign-in step yet; try again in a moment",
+            );
+            return refresh;
+        }
         self.status = None;
         self.auth_modal = Some(modal);
+        self.auth_pending = start.is_some();
         start.or(refresh)
     }
 
@@ -461,8 +469,14 @@ impl TuiApp {
 
     fn handle_auth_modal_key(&mut self, key: KeyEvent) -> Option<UiCommand> {
         if key.code == KeyCode::Esc {
-            self.auth_modal = None;
-            self.auth_step_abandoned |= self.auth_pending;
+            let closed = self.auth_modal.take();
+            if self.auth_pending {
+                match closed {
+                    Some(AuthModal::QrLogin { .. }) => self.qr_step_abandoned = true,
+                    Some(AuthModal::TdataImport { .. }) => self.tdata_step_abandoned = true,
+                    _ => self.auth_step_abandoned = true,
+                }
+            }
             self.auth_pending = false;
             return None;
         }
@@ -602,10 +616,26 @@ impl TuiApp {
                 UiCommand::LoginCodeStart { .. }
                     | UiCommand::LoginCodeComplete { .. }
                     | UiCommand::LoginPassword { .. }
+                    | UiCommand::LoginQrStart
+                    | UiCommand::LoginQrStep
+                    | UiCommand::InspectTdata { .. }
+                    | UiCommand::ImportTdata { .. }
             )
         );
+        let abandoned_for_cmd = match cmd {
+            Some(
+                UiCommand::LoginCodeStart { .. }
+                | UiCommand::LoginCodeComplete { .. }
+                | UiCommand::LoginPassword { .. },
+            ) => self.auth_step_abandoned,
+            Some(UiCommand::LoginQrStart | UiCommand::LoginQrStep) => self.qr_step_abandoned,
+            Some(UiCommand::InspectTdata { .. } | UiCommand::ImportTdata { .. }) => {
+                self.tdata_step_abandoned
+            }
+            _ => false,
+        };
         // One step at a time: the next answer must belong to the step that is on screen.
-        if sends_step && self.auth_step_abandoned {
+        if sends_step && abandoned_for_cmd {
             self.set_status(
                 false,
                 "Telegram has not answered the closed sign-in step yet; try again in a moment",
@@ -1107,5 +1137,50 @@ mod tests {
             app.auth_modal = Some(modal);
             assert!(!app.handle_paste("text"), "{:?}", app.auth_modal);
         }
+    }
+
+    #[test]
+    fn tdata_import_and_qr_login_gate_duplicate_submits_with_auth_pending() {
+        let mut app = TuiApp::new(
+            TuiConfig::default(),
+            TuiTheme::from_mode(TuiColorMode::Mono),
+        );
+        let key = |code| KeyEvent::new(code, KeyModifiers::NONE);
+
+        assert!(matches!(
+            app.handle_key(key(KeyCode::Char('Q'))),
+            Some(UiCommand::LoginQrStart)
+        ));
+        assert!(app.auth_pending);
+        assert!(
+            app.handle_key(key(KeyCode::Enter)).is_none(),
+            "second Enter while LoginQrStart is in flight must be ignored"
+        );
+        app.apply_worker_update(WorkerUpdate::AuthQrStep {
+            namespace: Namespace::default(),
+            step: tdl_engine::QrStepOutcome::Token {
+                token: vec![1, 2],
+                login_url: "tg://login?token=AQ".to_string(),
+                expires_unix: 1_800_000_000,
+            },
+        });
+        assert!(!app.auth_pending);
+        app.handle_key(key(KeyCode::Esc));
+
+        app.handle_key(key(KeyCode::Char('i')));
+        assert!(matches!(
+            app.handle_key(key(KeyCode::Enter)),
+            Some(UiCommand::ImportTdata { .. })
+        ));
+        assert!(app.auth_pending);
+        assert!(
+            app.handle_key(key(KeyCode::Enter)).is_none(),
+            "duplicate Enter while ImportTdata is in flight must be ignored"
+        );
+        app.apply_worker_update(WorkerUpdate::AuthFailed {
+            namespace: Namespace::default(),
+            message: "tdata import failed: wrong passcode".to_string(),
+        });
+        assert!(!app.auth_pending);
     }
 }

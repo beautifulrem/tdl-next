@@ -44,6 +44,8 @@ pub struct TuiApp {
     /// A login step whose dialog was closed with Esc still awaits its answer. Answers carry
     /// no request id, so that answer is dropped when it arrives and a new step waits for it.
     pub(crate) auth_step_abandoned: bool,
+    pub(crate) qr_step_abandoned: bool,
+    pub(crate) tdata_step_abandoned: bool,
     pub filter_active: bool,
     pub filter_query: String,
     pub auth_modal: Option<AuthModal>,
@@ -100,6 +102,9 @@ pub struct TuiApp {
     fx_toast_seen: Option<String>,
     /// A transfer finished since the queue was last idle.
     fx_completed: bool,
+    /// Cached Unicode QR code rows for the current `AuthModal::QrLogin` URL so rendering
+    /// does not re-encode the matrix every tick.
+    qr_cache: Option<(String, Vec<String>)>,
 
     /// The namespace a switch left, until the switched namespace confirms. Meanwhile
     /// un-namespaced telemetry from the previous engine is suppressed and further switches
@@ -129,11 +134,14 @@ impl TuiApp {
             show_transfer_detail: true,
             auth_pending: false,
             auth_step_abandoned: false,
+            qr_step_abandoned: false,
+            tdata_step_abandoned: false,
             ticks: 0,
             fx: crate::fx::Fx::default(),
             fx_regions: crate::fx::Regions::default(),
             fx_toast_seen: None,
             fx_completed: false,
+            qr_cache: None,
             live_snapshots: HashMap::new(),
             persisted_tasks: HashMap::new(),
             external_transfer_samples: HashMap::new(),
@@ -204,6 +212,10 @@ impl TuiApp {
         self.auth_pending = false;
         // The abandoned step's answer is tagged with the account left behind and never arrives.
         self.auth_step_abandoned = false;
+        self.qr_step_abandoned = false;
+        self.tdata_step_abandoned = false;
+        self.fx_completed = false;
+        self.qr_cache = None;
         self.pool_telemetry = DcPoolTelemetry::default();
         self.ntp_offset_ms = None;
         self.doctor_report = None;
@@ -248,7 +260,11 @@ impl TuiApp {
             }
             UiCommand::LoginCodeStart { .. }
             | UiCommand::LoginCodeComplete { .. }
-            | UiCommand::LoginPassword { .. } => self.auth_pending = false,
+            | UiCommand::LoginPassword { .. }
+            | UiCommand::LoginQrStart
+            | UiCommand::LoginQrStep
+            | UiCommand::InspectTdata { .. }
+            | UiCommand::ImportTdata { .. } => self.auth_pending = false,
             UiCommand::InstallUpdate { version } => {
                 if let Some(update) = self.update.as_mut().filter(|u| {
                     u.offer.latest == version && matches!(u.phase, UpdatePhase::Installing)
@@ -580,12 +596,29 @@ impl TuiApp {
         }
         match upd {
             WorkerUpdate::EngineEvent(ev) => return self.apply_engine_event(*ev),
-            WorkerUpdate::AuthFailed { .. }
-            | WorkerUpdate::AuthCodeSent { .. }
-            | WorkerUpdate::AuthPasswordRequired { .. }
+            WorkerUpdate::AuthCodeSent { .. } | WorkerUpdate::AuthPasswordRequired { .. }
                 if self.auth_step_abandoned =>
             {
                 self.auth_step_abandoned = false;
+            }
+            WorkerUpdate::TdataInspected(_) if self.tdata_step_abandoned => {
+                self.tdata_step_abandoned = false;
+            }
+            WorkerUpdate::AuthQrStep {
+                step: QrStepOutcome::Token { .. } | QrStepOutcome::PasswordRequired(_),
+                ..
+            } if self.qr_step_abandoned => {
+                self.qr_step_abandoned = false;
+            }
+            WorkerUpdate::AuthFailed { .. }
+                if !self.auth_pending
+                    && (self.auth_step_abandoned
+                        || self.qr_step_abandoned
+                        || self.tdata_step_abandoned) =>
+            {
+                self.auth_step_abandoned = false;
+                self.qr_step_abandoned = false;
+                self.tdata_step_abandoned = false;
             }
             WorkerUpdate::AuthFailed { message, .. } => {
                 self.auth_pending = false;
@@ -702,6 +735,7 @@ impl TuiApp {
                 self.set_status(true, &message);
             }
             WorkerUpdate::TdataInspected(inspection) => {
+                self.auth_pending = false;
                 if let Some(AuthModal::TdataImport {
                     inspection: slot,
                     selected_account,
@@ -714,6 +748,8 @@ impl TuiApp {
             }
             WorkerUpdate::TdataImported(outcome) => {
                 if outcome.session.namespace == self.active_namespace {
+                    self.auth_pending = false;
+                    self.tdata_step_abandoned = false;
                     self.auth_modal = None;
                 }
                 self.set_status(
@@ -738,10 +774,16 @@ impl TuiApp {
                 );
             }
             WorkerUpdate::StatusBanner { is_error, message } => {
-                if is_error
-                    && let Some(AuthModal::QrLogin { status, .. }) = self.auth_modal.as_mut()
-                {
-                    *status = sanitize_single_line(&message);
+                if is_error {
+                    if matches!(
+                        self.auth_modal,
+                        Some(AuthModal::QrLogin { .. } | AuthModal::TdataImport { .. })
+                    ) {
+                        self.auth_pending = false;
+                    }
+                    if let Some(AuthModal::QrLogin { status, .. }) = self.auth_modal.as_mut() {
+                        *status = sanitize_single_line(&message);
+                    }
                 }
                 self.set_status(is_error, &message);
             }
@@ -877,6 +919,8 @@ impl TuiApp {
 
     /// Drives the QR dialog. A token or 2FA step for a dialog the user closed is dropped.
     fn apply_qr_step(&mut self, step: QrStepOutcome) {
+        self.auth_pending = false;
+        self.qr_step_abandoned = false;
         let qr_open = matches!(self.auth_modal, Some(AuthModal::QrLogin { .. }));
         match step {
             QrStepOutcome::Token { .. } | QrStepOutcome::PasswordRequired(_) if !qr_open => {}
@@ -911,6 +955,23 @@ impl TuiApp {
                 );
             }
         }
+    }
+
+    pub(crate) fn ensure_qr_lines(&mut self, login_url: &str) {
+        if login_url.is_empty() {
+            self.qr_cache = None;
+            return;
+        }
+        if self.qr_cache.as_ref().is_none_or(|(u, _)| u != login_url) {
+            let lines = crate::ui::qr_render_lines(login_url);
+            self.qr_cache = Some((login_url.to_string(), lines));
+        }
+    }
+
+    pub(crate) fn cached_qr_lines(&self) -> &[String] {
+        self.qr_cache
+            .as_ref()
+            .map_or(&[], |(_, lines)| lines.as_slice())
     }
 
     /// The phone dialog sent its number and waits for the code step. A step that answers a

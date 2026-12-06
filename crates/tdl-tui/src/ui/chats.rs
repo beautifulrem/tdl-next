@@ -94,7 +94,8 @@ fn draw_chats(frame: &mut Frame<'_>, app: &TuiApp, area: Rect) -> (Option<Rect>,
     }
 
     let kind_w = if w >= 34 { 7 } else { 0 };
-    let name_w = kit::flex_width(w, &[kind_w]);
+    let fixed: &[usize] = if kind_w > 0 { &[kind_w] } else { &[] };
+    let name_w = kit::flex_width(w, fixed);
     let (rows, start) = ListRender {
         header: None,
         total: dialogs.len(),

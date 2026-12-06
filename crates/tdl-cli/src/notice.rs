@@ -213,11 +213,8 @@ impl NoticeRun {
         }
     }
 
-    async fn update(mut self, paint: &Paint, notice: &UpdateNotice) {
-        // Avoid routing loopback `TDLN_UPDATE_BASE_URL` through an auto-detected system proxy.
-        if self.app.update_base_url.is_some() && crate::system_proxy::active().is_some() {
-            self.app.proxy = ProxyConfig::Direct;
-        }
+    async fn update(self, paint: &Paint, notice: &UpdateNotice) {
+        let app = app_for_update(&self.app);
         let args = UpdateArgs {
             yes: true,
             dry_run: false,
@@ -226,7 +223,7 @@ impl NoticeRun {
             notify: None,
         };
         let sig_num = Arc::new(AtomicI32::new(0));
-        if let Err(err) = crate::commands::update::run(args, self.app, self.output, sig_num).await {
+        if let Err(err) = crate::commands::update::run(args, app, self.output, sig_num).await {
             self.notifier.remind_later(&notice.latest);
             let _ = write_stderr_line(&format!(
                 "{} {err}{}",
@@ -271,6 +268,16 @@ impl CheckRequest {
     }
 }
 
+/// Returns a clone of `app` suitable for update checks/applies, avoiding routing custom
+/// (e.g. loopback) `TDLN_UPDATE_BASE_URL` endpoints through an auto-detected system proxy.
+pub(crate) fn app_for_update(app: &AppConfig) -> AppConfig {
+    let mut cfg = app.clone();
+    if cfg.update_base_url.is_some() && crate::system_proxy::active().is_some() {
+        cfg.proxy = ProxyConfig::Direct;
+    }
+    cfg
+}
+
 /// Starts the daily check in a detached copy of this binary with no terminal attached: in
 /// its own process group, so `Ctrl-C` at the shell never reaches it, and with null stdio, so
 /// nothing waits on it. Returns whether it started.
@@ -278,7 +285,8 @@ fn spawn_check(app: &AppConfig) -> bool {
     let Ok(exe) = std::env::current_exe() else {
         return false;
     };
-    let Ok(request) = serde_json::to_vec(&CheckRequest::from_app(app)) else {
+    let check_app = app_for_update(app);
+    let Ok(request) = serde_json::to_vec(&CheckRequest::from_app(&check_app)) else {
         return false;
     };
     let mut cmd = Command::new(exe);

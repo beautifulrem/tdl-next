@@ -16,6 +16,7 @@ use tdl_engine::EngineHandle;
 use crate::output::OutputConfig;
 use crate::style::Paint;
 
+use render::format_buffer_lines_with;
 pub use render::{
     InlineArea, InlineBuffer, clamp_inline_area, format_buffer_lines, render_inline_to_buffer,
 };
@@ -182,7 +183,7 @@ fn draw_tty_frame(
     let (cols, rows) = stderr_terminal_size();
     let area = clamp_inline_area(cols, rows);
     let buf = render_inline_to_buffer(state, area, opts);
-    let lines = format_buffer_lines(&buf, opts.color);
+    let lines = format_buffer_lines_with(&buf, paint);
     if &lines == last_rendered && log.is_empty() {
         return;
     }

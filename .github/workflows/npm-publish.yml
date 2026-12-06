@@ -96,8 +96,8 @@ jobs:
           cp -R npm_stage/tdl-next-linux-x64-gnu npm_stage/tdl-next/node_modules/
           OUT="$(node npm_stage/tdl-next/bin/tdln.js version --json)"
           echo "$OUT"
-          # Binaries report the Cargo version, which may omit the pre-release suffix.
-          grep -Eq "\"(${VERSION}|${VERSION%%-*})\"" <<<"$OUT"
+          # Binaries report the Cargo version; match the exact quoted stable version.
+          grep -Fq "\"${VERSION}\"" <<<"$OUT"
           rm -rf npm_stage/tdl-next/node_modules
 
       - name: Upload staged packages

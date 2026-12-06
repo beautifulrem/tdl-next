@@ -362,6 +362,15 @@ def run_self_test() -> None:
                 )
                 assert proc.returncode == 0, proc
                 assert json.loads(proc.stdout)["name"] == "override"
+                proc = subprocess.run(
+                    ["node", str(out_dir / "tdl-next" / "bin" / "tdln.js"), "version"],
+                    env={**os.environ, "TDLN_BINARY_PATH": str(tmp_path / "does-not-exist")},
+                    capture_output=True,
+                    text=True,
+                    timeout=10,
+                    check=False,
+                )
+                assert proc.returncode != 0 and "does not point to an existing file" in proc.stderr, proc
 
         oversized_tar = tmp_path / "oversized.tar.gz"
         _make_mock_archive(oversized_tar, "tdln", b"x" * 64)

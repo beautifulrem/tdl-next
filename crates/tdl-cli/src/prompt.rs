@@ -186,10 +186,19 @@ pub async fn prompt_line_cancellable(
     cancel: &CancelToken,
     sig_num: &AtomicI32,
 ) -> Result<String, CliError> {
-    let mut val = prompt_input_cancellable(prompt, true, cancel, sig_num)
-        .await?
-        .ok_or_else(|| eof_error("interactive"))?;
+    let mut val = prompt_zeroizing_line_cancellable(prompt, cancel, sig_num).await?;
     Ok(std::mem::take(&mut *val))
+}
+
+/// Like [`prompt_line_cancellable`], keeping sensitive echoed inputs (e.g. OTP codes) in [`Zeroizing`].
+pub(crate) async fn prompt_zeroizing_line_cancellable(
+    prompt: &str,
+    cancel: &CancelToken,
+    sig_num: &AtomicI32,
+) -> Result<Zeroizing<String>, CliError> {
+    prompt_input_cancellable(prompt, true, cancel, sig_num)
+        .await?
+        .ok_or_else(|| eof_error("interactive"))
 }
 
 fn eof_error(what: &str) -> CliError {

@@ -276,11 +276,18 @@ impl Worker {
                     {
                         Ok(Ok(insp)) => c.send(WorkerUpdate::TdataInspected(insp)).await,
                         Ok(Err(err)) => {
-                            c.banner(true, format!("tdata inspect failed: {err}")).await
+                            c.send(WorkerUpdate::AuthFailed {
+                                namespace: c.ns.clone(),
+                                message: format!("tdata inspect failed: {err}"),
+                            })
+                            .await;
                         }
                         Err(err) => {
-                            c.banner(true, format!("tdata inspect task failed: {err}"))
-                                .await;
+                            c.send(WorkerUpdate::AuthFailed {
+                                namespace: c.ns.clone(),
+                                message: format!("tdata inspect task failed: {err}"),
+                            })
+                            .await;
                         }
                     }
                 });
@@ -597,7 +604,10 @@ impl Worker {
             }
             Err(err) => {
                 self.ctx
-                    .banner(true, format!("tdata import failed: {err}"))
+                    .send(WorkerUpdate::AuthFailed {
+                        namespace: self.ctx.ns.clone(),
+                        message: format!("tdata import failed: {err}"),
+                    })
                     .await;
             }
         }

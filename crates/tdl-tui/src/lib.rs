@@ -345,14 +345,18 @@ where
                 if !app.fx.is_live() {
                     last_fx = Instant::now();
                 }
-                if matches!(app.auth_modal, Some(AuthModal::QrLogin { ref login_url, .. }) if !login_url.is_empty())
-                    && last_qr_poll.is_none_or(|at| at.elapsed() >= Duration::from_secs(3))
-                    && !worker_closed
-                {
-                    if worker.cmd_tx.try_send(UiCommand::LoginQrStep).is_ok() {
-                        last_qr_poll = Some(Instant::now());
+                if matches!(app.auth_modal, Some(AuthModal::QrLogin { ref login_url, .. }) if !login_url.is_empty()) {
+                    if !app.auth_pending
+                        && last_qr_poll.is_none_or(|at| at.elapsed() >= Duration::from_secs(3))
+                        && !worker_closed
+                    {
+                        if worker.cmd_tx.try_send(UiCommand::LoginQrStep).is_ok() {
+                            last_qr_poll = Some(Instant::now());
+                        }
+                        draw_now = true;
                     }
-                    draw_now = true;
+                } else {
+                    last_qr_poll = None;
                 }
                 if dirty || app.active_view == TuiView::Network || app.is_animating() {
                     draw_now = true;
@@ -369,13 +373,8 @@ where
 
         if (was_live && !app.fx.is_live()) || (was_splash && !app.fx.splash_showing()) {
             // Repaint everything once so the UI lands whole rather than in dissolve-sized
-            // pieces. `Terminal::clear` would query the cursor position, so clear by hand and
-            // reset both buffers.
-            let _ = terminal
-                .backend_mut()
-                .clear_region(ratatui::backend::ClearType::All);
-            terminal.swap_buffers();
-            terminal.swap_buffers();
+            // pieces.
+            clear_fullscreen(terminal);
             draw_now = true;
         }
         if draw_now {
@@ -386,6 +385,20 @@ where
             last_draw = Instant::now();
         }
     }
+}
+
+/// Clears the screen and resets both ratatui buffers without calling `Terminal::clear()`,
+/// which would query the cursor position via DSR (`\x1b[6n]`) and race stdin against the
+/// background `tdln-tui-input` reader thread.
+fn clear_fullscreen<B>(terminal: &mut ratatui::Terminal<B>)
+where
+    B: ratatui::backend::Backend,
+{
+    let _ = terminal
+        .backend_mut()
+        .clear_region(ratatui::backend::ClearType::All);
+    terminal.swap_buffers();
+    terminal.swap_buffers();
 }
 
 /// What a terminal event leaves the event loop doing next.
@@ -417,7 +430,7 @@ where
                 .contains(crossterm::event::KeyModifiers::CONTROL)
                 && matches!(key.code, crossterm::event::KeyCode::Char('l'))
             {
-                let _ = terminal.clear();
+                clear_fullscreen(terminal);
                 return EventOutcome::Draw;
             }
             if let Some(cmd) = app.handle_key(key) {

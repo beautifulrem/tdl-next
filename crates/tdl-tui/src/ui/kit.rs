@@ -111,11 +111,11 @@ pub(crate) enum Align {
 /// Lays out cells at fixed widths separated by [`GAP`]; the result never exceeds the widths.
 pub(crate) fn row(cells: Vec<(String, usize, Align, Style)>) -> Line<'static> {
     let mut spans = Vec::with_capacity(cells.len() * 2);
-    for (idx, (text, width, align, style)) in cells.into_iter().enumerate() {
+    for (text, width, align, style) in cells {
         if width == 0 {
             continue;
         }
-        if idx > 0 {
+        if !spans.is_empty() {
             spans.push(Span::raw(" ".repeat(GAP)));
         }
         let fitted = truncate_to_width(&text, width);
@@ -414,6 +414,11 @@ mod tests {
             ("1.50 GB".into(), 5, Align::Right, theme.muted),
         ]);
         assert_eq!(line.width(), 7 + GAP + 5);
+        let leading_zero = row(vec![
+            ("hidden".into(), 0, Align::Left, theme.base),
+            ("Queued".into(), 6, Align::Right, theme.muted),
+        ]);
+        assert_eq!(leading_zero.to_string(), "Queued");
         let hints = key_hints(
             &theme,
             &[("p", "pause"), ("r", "resume"), ("x", "cancel")],

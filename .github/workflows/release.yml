@@ -19,10 +19,7 @@ on:
       - main
 
 permissions:
-  contents: write
-  packages: write
-  id-token: write
-  attestations: write
+  contents: read
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.event_name == 'workflow_run' && 'nightly' || github.ref }}
@@ -169,6 +166,11 @@ jobs:
     name: Checksums, Provenance, GitHub Release & GHCR
     runs-on: ubuntu-24.04
     needs: [build]
+    permissions:
+      contents: write
+      packages: write
+      id-token: write
+      attestations: write
     outputs:
       mode: ${{ steps.meta.outputs.mode }}
       version_tag: ${{ steps.meta.outputs.version_tag }}
@@ -208,13 +210,21 @@ jobs:
             SHOULD_PUBLISH="true"
             OCI_VERSION="$TAG"
           elif [[ "$EVENT_NAME" == "workflow_run" ]]; then
-            MODE="nightly"
-            TAG="nightly"
             TARGET_SHA="$WORKFLOW_RUN_SHA"
+            TAG="nightly"
             PRERELEASE="true"
-            SHOULD_PUBLISH="true"
             GHCR_TAGS="${IMAGE_REPO}:edge"
             OCI_VERSION="nightly-${TARGET_SHA:0:7}"
+            if git rev-parse -q --verify refs/tags/nightly >/dev/null 2>&1 \
+              && git merge-base --is-ancestor "$TARGET_SHA" refs/tags/nightly \
+              && [[ "$(git rev-parse 'refs/tags/nightly^{commit}')" != "$TARGET_SHA" ]]; then
+              echo "::notice::Skipping nightly publish: ${TARGET_SHA} is older than existing nightly tag"
+              MODE="stale-nightly"
+              SHOULD_PUBLISH="false"
+            else
+              MODE="nightly"
+              SHOULD_PUBLISH="true"
+            fi
           else
             MODE="dry-run"
             TAG="${INPUT_TAG:-v0.1.6}"

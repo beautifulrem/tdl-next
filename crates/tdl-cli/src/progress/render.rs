@@ -395,8 +395,11 @@ fn task_row(label: &str, snap: &TaskProgressSnapshot, width: usize, frame: u64) 
 /// Formats an [`InlineBuffer`] into terminal lines, stripping trailing empty rows
 /// and emitting SGR color codes only when `color == true`.
 pub fn format_buffer_lines(buf: &InlineBuffer, color: bool) -> Vec<String> {
-    let paint = Paint::new(color);
-    let mut rows: Vec<String> = buf.rows.iter().map(|r| r.render(&paint)).collect();
+    format_buffer_lines_with(buf, &Paint::new(color))
+}
+
+pub(super) fn format_buffer_lines_with(buf: &InlineBuffer, paint: &Paint) -> Vec<String> {
+    let mut rows: Vec<String> = buf.rows.iter().map(|r| r.render(paint)).collect();
     while rows.last().is_some_and(String::is_empty) {
         rows.pop();
     }

@@ -216,8 +216,7 @@ async fn stream_range_slice(
 
         let rel_start = (cursor - block_start) as usize;
         let remain_in_block = block_bytes.len().saturating_sub(rel_start);
-        let remain_in_range = (target_end - cursor) as usize;
-        let slice_len = remain_in_block.min(remain_in_range);
+        let slice_len = (target_end - cursor).min(remain_in_block as u64) as usize;
         if slice_len == 0 {
             return Err(ServeError::Engine(EngineError::Integrity(format!(
                 "zero-progress stream slice at offset {cursor}"

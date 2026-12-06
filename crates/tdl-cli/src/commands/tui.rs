@@ -57,7 +57,13 @@ pub async fn run(
 
     // The TUI checks in-process: a session outlives the check, unlike a one-shot command.
     let update_notifier = (!update_check_disabled_by_env(|key| std::env::var(key).ok()))
-        .then(|| UpdateNotifier::new(app.clone(), env!("CARGO_PKG_VERSION"), current_channel()))
+        .then(|| {
+            UpdateNotifier::new(
+                crate::notice::app_for_update(&app),
+                env!("CARGO_PKG_VERSION"),
+                current_channel(),
+            )
+        })
         .filter(UpdateNotifier::applies);
 
     let tui_cfg = TuiConfig {

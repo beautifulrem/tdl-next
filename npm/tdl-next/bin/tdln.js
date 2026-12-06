@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 "use strict";
 
-const { spawnSync } = require("node:child_process");
+const { spawn } = require("node:child_process");
 const fs = require("node:fs");
 const os = require("node:os");
 const path = require("node:path");
@@ -14,11 +14,25 @@ const PLATFORM_PACKAGES = {
   "win32-x64": { pkg: "tdl-next-windows-x64", bin: "tdln.exe" }
 };
 
+function isRegularFile(candidate) {
+  try {
+    return fs.statSync(candidate).isFile();
+  } catch (_) {
+    return false;
+  }
+}
+
 // Returns the binary to run and whether it is this package's own platform binary.
 function resolveBinaryPath() {
   const override = process.env.TDLN_BINARY_PATH;
-  if (override && fs.existsSync(override)) {
-    // spawnSync searches PATH for a bare name, but existsSync checked the current directory.
+  if (override && override.trim() !== "") {
+    if (!isRegularFile(override)) {
+      process.stderr.write(
+        `error: TDLN_BINARY_PATH '${override}' does not point to an existing file.\n`
+      );
+      process.exit(1);
+    }
+    // spawn searches PATH for a bare name, whereas statSync checked the current directory.
     const binPath = path.basename(override) === override ? path.resolve(override) : override;
     return { binPath, fromPackage: false };
   }
@@ -36,7 +50,7 @@ function resolveBinaryPath() {
   try {
     const pkgJsonPath = require.resolve(`${target.pkg}/package.json`);
     const candidate = path.join(path.dirname(pkgJsonPath), "bin", target.bin);
-    if (fs.existsSync(candidate)) {
+    if (isRegularFile(candidate)) {
       return { binPath: candidate, fromPackage: true };
     }
   } catch (_) {
@@ -54,20 +68,34 @@ const { binPath, fromPackage } = resolveBinaryPath();
 // Tells tdln it was installed through npm, so its update notice suggests the package
 // manager's command instead of replacing the binary inside node_modules.
 const env = fromPackage ? { ...process.env, TDLN_INSTALL_CHANNEL: "npm" } : process.env;
-const child = spawnSync(binPath, process.argv.slice(2), {
+const child = spawn(binPath, process.argv.slice(2), {
   stdio: "inherit",
   windowsHide: true,
   env
 });
 
-if (child.error) {
-  process.stderr.write(`error: failed to launch '${binPath}': ${child.error.message}\n`);
+// Terminal Ctrl+C is delivered to the foreground process group; ignore SIGINT in this
+// launcher so tdln finishes restoring raw mode, alternate screen, WAL, and takeout leases.
+process.on("SIGINT", () => {});
+for (const sig of ["SIGTERM", "SIGHUP"]) {
+  process.on(sig, () => {
+    try {
+      child.kill(sig);
+    } catch (_) {
+      // Child already exited.
+    }
+  });
+}
+
+child.on("error", (err) => {
+  process.stderr.write(`error: failed to launch '${binPath}': ${err.message}\n`);
   process.exit(1);
-}
+});
 
-if (child.signal) {
-  const signalNumber = os.constants.signals[child.signal];
-  process.exit(signalNumber ? 128 + signalNumber : 1);
-}
-
-process.exit(child.status ?? 1);
+child.on("exit", (code, signal) => {
+  if (signal) {
+    const signalNumber = os.constants.signals[signal];
+    process.exit(signalNumber ? 128 + signalNumber : 1);
+  }
+  process.exit(code ?? 1);
+});

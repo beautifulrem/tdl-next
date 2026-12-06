@@ -178,7 +178,12 @@ async fn run_login_code(
 ) -> Result<CliExit, CliError> {
     let phone = prompt_line_cancellable("Enter your phone number: ", cancel, local_sig).await?;
     let token = run_cancellable(cancel, local_sig, engine.login_code_start(&phone)).await?;
-    let code = prompt_line_cancellable("Enter the login code: ", cancel, local_sig).await?;
+    let code = crate::prompt::prompt_zeroizing_line_cancellable(
+        "Enter the login code: ",
+        cancel,
+        local_sig,
+    )
+    .await?;
     let info = match run_cancellable(cancel, local_sig, engine.login_code_complete(&token, &code))
         .await?
     {
