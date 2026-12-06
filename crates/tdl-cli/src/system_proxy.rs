@@ -70,11 +70,12 @@ where
             return Some(DetectedProxy { url, source: key });
         }
     }
-    if probe_os
-        && let Some(found) = os_proxy()
-        && reachable(&found.url)
-    {
-        return Some(found);
+    if probe_os {
+        for found in os_proxies() {
+            if reachable(&found.url) {
+                return Some(found);
+            }
+        }
     }
     None
 }
@@ -157,74 +158,75 @@ fn command_output(program: &str, args: &[&str]) -> Option<String> {
 }
 
 #[cfg(windows)]
-fn os_proxy() -> Option<DetectedProxy> {
-    let out = command_output(
+fn os_proxies() -> Vec<DetectedProxy> {
+    let Some(out) = command_output(
         "reg",
         &[
             "query",
             r"HKCU\Software\Microsoft\Windows\CurrentVersion\Internet Settings",
         ],
-    )?;
-    let url = parse_windows_reg(&out)?;
-    Some(DetectedProxy {
-        url,
-        source: "Windows proxy settings",
-    })
+    ) else {
+        return Vec::new();
+    };
+    parse_windows_reg(&out)
+        .into_iter()
+        .map(|url| DetectedProxy {
+            url,
+            source: "Windows proxy settings",
+        })
+        .collect()
 }
 
 #[cfg(target_os = "macos")]
-fn os_proxy() -> Option<DetectedProxy> {
-    let out = command_output("scutil", &["--proxy"])?;
-    let url = parse_scutil(&out)?;
-    Some(DetectedProxy {
-        url,
-        source: "macOS proxy settings",
-    })
+fn os_proxies() -> Vec<DetectedProxy> {
+    let Some(out) = command_output("scutil", &["--proxy"]) else {
+        return Vec::new();
+    };
+    parse_scutil(&out)
+        .into_iter()
+        .map(|url| DetectedProxy {
+            url,
+            source: "macOS proxy settings",
+        })
+        .collect()
 }
 
 #[cfg(all(unix, not(target_os = "macos")))]
-fn os_proxy() -> Option<DetectedProxy> {
-    let get = |key: &str| {
-        command_output("gsettings", &["get", "org.gnome.system.proxy", key])
-            .map(|v| v.trim().trim_matches('\'').to_string())
+fn os_proxies() -> Vec<DetectedProxy> {
+    let Some(out) = command_output("gsettings", &["list-recursively", "org.gnome.system.proxy"])
+    else {
+        return Vec::new();
     };
-    if get("mode")? != "manual" {
-        return None;
-    }
-    let pick = |kind: &str, scheme: &str| {
-        let host = command_output(
-            "gsettings",
-            &["get", &format!("org.gnome.system.proxy.{kind}"), "host"],
-        )?;
-        let host = host.trim().trim_matches('\'');
-        let port = command_output(
-            "gsettings",
-            &["get", &format!("org.gnome.system.proxy.{kind}"), "port"],
-        )?;
-        let port: u16 = port.trim().parse().ok().filter(|p| *p > 0)?;
-        (!host.is_empty()).then(|| format!("{scheme}://{}", format_host_port(host, port)))
-    };
-    let url = pick("socks", "socks5")
-        .or_else(|| pick("https", "http"))
-        .or_else(|| pick("http", "http"))?;
-    Some(DetectedProxy {
-        url: normalize(&url)?,
-        source: "GNOME proxy settings",
-    })
+    parse_gsettings(&out)
+        .into_iter()
+        .map(|url| DetectedProxy {
+            url,
+            source: "GNOME proxy settings",
+        })
+        .collect()
 }
 
 #[cfg(not(any(windows, unix)))]
-fn os_proxy() -> Option<DetectedProxy> {
-    None
+fn os_proxies() -> Vec<DetectedProxy> {
+    Vec::new()
 }
 
-/// Reads `ProxyEnable` / `ProxyServer` from `reg query` output. `ProxyServer` is either
-/// `host:port` or per-protocol `http=a:1;https=b:2;socks=c:3`.
+fn push_unique_proxy(out: &mut Vec<String>, candidate: Option<String>) {
+    if let Some(url) = candidate
+        && !out.contains(&url)
+    {
+        out.push(url);
+    }
+}
+
+/// Reads `ProxyEnable` / `ProxyServer` from `reg query` output in priority order
+/// (`socks`, `https`, `http`). `ProxyServer` is either `host:port` or
+/// per-protocol `http=a:1;https=b:2;socks=c:3`.
 #[cfg_attr(
     all(not(windows), not(test)),
     expect(dead_code, reason = "only the Windows backend calls it outside tests")
 )]
-fn parse_windows_reg(out: &str) -> Option<String> {
+fn parse_windows_reg(out: &str) -> Vec<String> {
     let value = |name: &str| {
         out.lines().find_map(|line| {
             let mut parts = line.split_whitespace();
@@ -234,7 +236,9 @@ fn parse_windows_reg(out: &str) -> Option<String> {
             })
         })
     };
-    let enabled = value("ProxyEnable")?;
+    let Some(enabled) = value("ProxyEnable") else {
+        return Vec::new();
+    };
     let enabled_num = enabled
         .trim()
         .strip_prefix("0x")
@@ -244,11 +248,15 @@ fn parse_windows_reg(out: &str) -> Option<String> {
             |hex| u32::from_str_radix(hex, 16).ok(),
         );
     if enabled_num.unwrap_or(0) == 0 {
-        return None;
+        return Vec::new();
     }
-    let server = value("ProxyServer")?;
+    let Some(server) = value("ProxyServer") else {
+        return Vec::new();
+    };
+    let mut urls = Vec::new();
     if !server.contains('=') {
-        return normalize(&server);
+        push_unique_proxy(&mut urls, normalize(&server));
+        return urls;
     }
     let entries: Vec<(String, String)> = server
         .split(';')
@@ -264,25 +272,29 @@ fn parse_windows_reg(out: &str) -> Option<String> {
         } else {
             format!("socks5://{addr}")
         };
-        return normalize(&raw);
+        push_unique_proxy(&mut urls, normalize(&raw));
     }
-    find("https")
-        .or_else(|| find("http"))
-        .and_then(|addr| normalize(addr))
+    for kind in ["https", "http"] {
+        if let Some(addr) = find(kind) {
+            push_unique_proxy(&mut urls, normalize(addr));
+        }
+    }
+    urls
 }
 
-/// Reads the SOCKS, HTTPS or HTTP proxy (in that order) from `scutil --proxy` output.
+/// Reads SOCKS, HTTPS, and HTTP proxies (in priority order) from `scutil --proxy` output.
 #[cfg_attr(
     all(not(target_os = "macos"), not(test)),
     expect(dead_code, reason = "only the macOS backend calls it outside tests")
 )]
-fn parse_scutil(out: &str) -> Option<String> {
+fn parse_scutil(out: &str) -> Vec<String> {
     let value = |key: &str| {
         out.lines().find_map(|line| {
             let (k, v) = line.split_once(':')?;
             (k.trim() == key).then(|| v.trim().to_string())
         })
     };
+    let mut urls = Vec::new();
     for (prefix, scheme) in [("SOCKS", "socks5"), ("HTTPS", "http"), ("HTTP", "http")] {
         if value(&format!("{prefix}Enable")).as_deref() != Some("1") {
             continue;
@@ -293,11 +305,56 @@ fn parse_scutil(out: &str) -> Option<String> {
         ) else {
             continue;
         };
-        if let Some(url) = normalize(&format!("{scheme}://{}", format_host_port(&host, &port))) {
-            return Some(url);
-        }
+        push_unique_proxy(
+            &mut urls,
+            normalize(&format!("{scheme}://{}", format_host_port(&host, &port))),
+        );
     }
-    None
+    urls
+}
+
+/// Reads SOCKS, HTTPS, and HTTP proxies (in priority order) from
+/// `gsettings list-recursively org.gnome.system.proxy`.
+#[cfg_attr(
+    all(any(not(unix), target_os = "macos"), not(test)),
+    expect(
+        dead_code,
+        reason = "only the Linux/GNOME backend calls it outside tests"
+    )
+)]
+fn parse_gsettings(out: &str) -> Vec<String> {
+    let value = |schema: &str, key: &str| {
+        out.lines().find_map(|line| {
+            let mut parts = line.split_whitespace();
+            let s = parts.next()?;
+            let k = parts.next()?;
+            (s == schema && k == key).then(|| {
+                let rest = parts.collect::<Vec<_>>().join(" ");
+                rest.trim().trim_matches('\'').to_string()
+            })
+        })
+    };
+    if value("org.gnome.system.proxy", "mode").as_deref() != Some("manual") {
+        return Vec::new();
+    }
+    let mut urls = Vec::new();
+    for (kind, scheme) in [("socks", "socks5"), ("https", "http"), ("http", "http")] {
+        let schema = format!("org.gnome.system.proxy.{kind}");
+        let Some(host) = value(&schema, "host").filter(|h| !h.is_empty()) else {
+            continue;
+        };
+        let Some(port) = value(&schema, "port")
+            .and_then(|p| p.parse::<u16>().ok())
+            .filter(|&p| p > 0)
+        else {
+            continue;
+        };
+        push_unique_proxy(
+            &mut urls,
+            normalize(&format!("{scheme}://{}", format_host_port(&host, port))),
+        );
+    }
+    urls
 }
 
 #[cfg(test)]
@@ -355,27 +412,46 @@ mod tests {
     fn windows_registry_single_and_per_protocol() {
         let single =
             "\n    ProxyEnable    REG_DWORD    0x1\n    ProxyServer    REG_SZ    127.0.0.1:7890\n";
-        assert_eq!(
-            parse_windows_reg(single).as_deref(),
-            Some("http://127.0.0.1:7890")
-        );
+        assert_eq!(parse_windows_reg(single), vec!["http://127.0.0.1:7890"]);
         let split = "    ProxyEnable    REG_DWORD    0x00000001\n    ProxyServer    REG_SZ    http=127.0.0.1:7890;https=127.0.0.1:7890;socks=socks5://127.0.0.1:7891\n";
         assert_eq!(
-            parse_windows_reg(split).as_deref(),
-            Some("socks5://127.0.0.1:7891")
+            parse_windows_reg(split),
+            vec!["socks5://127.0.0.1:7891", "http://127.0.0.1:7890"]
         );
         let off =
             "    ProxyEnable    REG_DWORD    0x0\n    ProxyServer    REG_SZ    127.0.0.1:7890\n";
-        assert_eq!(parse_windows_reg(off), None);
+        assert!(parse_windows_reg(off).is_empty());
     }
 
     #[test]
-    fn scutil_prefers_socks_then_https() {
+    fn scutil_prefers_socks_then_https_with_fallback_candidates() {
         let out = "<dictionary> {\n  HTTPEnable : 1\n  HTTPPort : 7890\n  HTTPProxy : 127.0.0.1\n  HTTPSEnable : 1\n  HTTPSPort : 7890\n  HTTPSProxy : 127.0.0.1\n  SOCKSEnable : 0\n}\n";
-        assert_eq!(parse_scutil(out).as_deref(), Some("http://127.0.0.1:7890"));
-        let socks = "  SOCKSEnable : 1\n  SOCKSPort : 7891\n  SOCKSProxy : ::1\n";
-        assert_eq!(parse_scutil(socks).as_deref(), Some("socks5://[::1]:7891"));
-        assert_eq!(parse_scutil("  HTTPEnable : 0\n"), None);
+        assert_eq!(parse_scutil(out), vec!["http://127.0.0.1:7890"]);
+        let socks = "  SOCKSEnable : 1\n  SOCKSPort : 7891\n  SOCKSProxy : ::1\n  HTTPEnable : 1\n  HTTPPort : 7890\n  HTTPProxy : 127.0.0.1\n";
+        assert_eq!(
+            parse_scutil(socks),
+            vec!["socks5://[::1]:7891", "http://127.0.0.1:7890"]
+        );
+        assert!(parse_scutil("  HTTPEnable : 0\n").is_empty());
+    }
+
+    #[test]
+    fn gsettings_parses_manual_proxies_and_skips_none_mode() {
+        let manual = "\
+org.gnome.system.proxy mode 'manual'
+org.gnome.system.proxy.http host '127.0.0.1'
+org.gnome.system.proxy.http port 7890
+org.gnome.system.proxy.https host '127.0.0.1'
+org.gnome.system.proxy.https port 7890
+org.gnome.system.proxy.socks host '::1'
+org.gnome.system.proxy.socks port 7891
+";
+        assert_eq!(
+            parse_gsettings(manual),
+            vec!["socks5://[::1]:7891", "http://127.0.0.1:7890"]
+        );
+        let disabled = "org.gnome.system.proxy mode 'none'\norg.gnome.system.proxy.http host '127.0.0.1'\norg.gnome.system.proxy.http port 7890\n";
+        assert!(parse_gsettings(disabled).is_empty());
     }
 
     #[test]

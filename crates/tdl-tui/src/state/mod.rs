@@ -39,13 +39,12 @@ pub struct TuiApp {
 
     // Overlay & filter state
     pub show_help: bool,
-    /// A submitted login step awaits the worker; the auth modal ignores input until it answers.
-    pub auth_pending: bool,
-    /// A login step whose dialog was closed with Esc still awaits its answer. Answers carry
-    /// no request id, so that answer is dropped when it arrives and a new step waits for it.
-    pub(crate) auth_step_abandoned: bool,
-    pub(crate) qr_step_abandoned: bool,
-    pub(crate) tdata_step_abandoned: bool,
+    /// Monotonic counter tagging each interactive auth request so stale replies are ignored.
+    pub(crate) auth_req_seq: u64,
+    /// Active foreground auth request awaiting a reply; while `Some`, the auth modal ignores input.
+    pub(crate) auth_req: Option<u64>,
+    /// Token identifying the currently open QR login session for periodic background polls.
+    pub(crate) qr_poll_token: u64,
     pub filter_active: bool,
     pub filter_query: String,
     pub auth_modal: Option<AuthModal>,
@@ -132,10 +131,9 @@ impl TuiApp {
             show_update: false,
             toast: None,
             show_transfer_detail: true,
-            auth_pending: false,
-            auth_step_abandoned: false,
-            qr_step_abandoned: false,
-            tdata_step_abandoned: false,
+            auth_req_seq: 0,
+            auth_req: None,
+            qr_poll_token: 0,
             ticks: 0,
             fx: crate::fx::Fx::default(),
             fx_regions: crate::fx::Regions::default(),
@@ -209,11 +207,8 @@ impl TuiApp {
         self.dialogs_error = None;
         self.chats_focus = ChatsPaneFocus::ChatsList;
         self.auth_modal = None;
-        self.auth_pending = false;
-        // The abandoned step's answer is tagged with the account left behind and never arrives.
-        self.auth_step_abandoned = false;
-        self.qr_step_abandoned = false;
-        self.tdata_step_abandoned = false;
+        self.auth_req = None;
+        self.qr_poll_token = 0;
         self.fx_completed = false;
         self.qr_cache = None;
         self.pool_telemetry = DcPoolTelemetry::default();
@@ -258,13 +253,11 @@ impl TuiApp {
                     entry.loading = false;
                 }
             }
-            UiCommand::LoginCodeStart { .. }
-            | UiCommand::LoginCodeComplete { .. }
-            | UiCommand::LoginPassword { .. }
-            | UiCommand::LoginQrStart
-            | UiCommand::LoginQrStep
-            | UiCommand::InspectTdata { .. }
-            | UiCommand::ImportTdata { .. } => self.auth_pending = false,
+            cmd if cmd.auth_req_id().is_some() => {
+                if cmd.auth_req_id() == self.auth_req {
+                    self.auth_req = None;
+                }
+            }
             UiCommand::InstallUpdate { version } => {
                 if let Some(update) = self.update.as_mut().filter(|u| {
                     u.offer.latest == version && matches!(u.phase, UpdatePhase::Installing)
@@ -383,7 +376,7 @@ impl TuiApp {
                     && matches!(s.state, TransferState::Running | TransferState::Resolving)
             }),
             TuiView::Chats => self.dialogs_loading || self.dialogs.iter().any(|d| d.loading),
-            _ => self.auth_pending,
+            _ => self.auth_pending(),
         }
     }
 
@@ -415,14 +408,22 @@ impl TuiApp {
         }
         match upd {
             WorkerUpdate::EngineEvent(ev) => return self.apply_engine_event(*ev),
-            WorkerUpdate::AuthFailed { message, .. } => self.apply_auth_failed(message),
-            WorkerUpdate::AuthCodeSent { token, .. } => self.apply_auth_code_sent(token),
-            WorkerUpdate::AuthPasswordRequired { challenge, .. } => {
-                self.apply_auth_password_required(challenge);
+            WorkerUpdate::AuthFailed {
+                req_id, message, ..
+            } => self.apply_auth_failed(req_id, message),
+            WorkerUpdate::AuthCodeSent { req_id, token, .. } => {
+                self.apply_auth_code_sent(req_id, token);
             }
-            WorkerUpdate::AuthQrStep { step, .. } => self.apply_qr_step(step),
+            WorkerUpdate::AuthPasswordRequired {
+                req_id, challenge, ..
+            } => {
+                self.apply_auth_password_required(req_id, challenge);
+            }
+            WorkerUpdate::AuthQrStep { req_id, step, .. } => self.apply_qr_step(req_id, step),
             WorkerUpdate::AuthCompleted(info) => self.apply_auth_completed(info),
-            WorkerUpdate::TdataInspected(inspection) => self.apply_tdata_inspected(inspection),
+            WorkerUpdate::TdataInspected {
+                req_id, inspection, ..
+            } => self.apply_tdata_inspected(req_id, inspection),
             WorkerUpdate::TdataImported(outcome) => self.apply_tdata_imported(outcome),
             WorkerUpdate::EngineSnapshot(snap) => {
                 for t in snap.tasks {
@@ -502,17 +503,6 @@ impl TuiApp {
                 );
             }
             WorkerUpdate::StatusBanner { is_error, message } => {
-                if is_error {
-                    if matches!(
-                        self.auth_modal,
-                        Some(AuthModal::QrLogin { .. } | AuthModal::TdataImport { .. })
-                    ) {
-                        self.auth_pending = false;
-                    }
-                    if let Some(AuthModal::QrLogin { status, .. }) = self.auth_modal.as_mut() {
-                        *status = sanitize_single_line(&message);
-                    }
-                }
                 self.set_status(is_error, &message);
             }
             WorkerUpdate::UpdateAvailable(offer) => self.offer_update(offer),
@@ -836,9 +826,10 @@ mod tests {
         app.auth_modal = Some(AuthModal::PhoneInput {
             phone: "+1000".to_string(),
         });
-        app.auth_pending = true;
+        let req_id = app.begin_auth_req();
         app.apply_worker_update(WorkerUpdate::AuthCodeSent {
             namespace: Namespace::default(),
+            req_id,
             token,
         });
         match &mut app.auth_modal {
@@ -847,8 +838,10 @@ mod tests {
             }
             other => panic!("expected CodeInput modal, got {other:?}"),
         }
+        let code_req = app.begin_auth_req();
         app.apply_worker_update(WorkerUpdate::AuthFailed {
             namespace: Namespace::default(),
+            req_id: code_req,
             message: "Login failed: invalid login code".to_string(),
         });
         match &app.auth_modal {
@@ -1176,10 +1169,12 @@ mod tests {
             },
             WorkerUpdate::AuthFailed {
                 namespace: namespace(),
+                req_id: 1,
                 message: "bad code".to_string(),
             },
             WorkerUpdate::AuthCodeSent {
                 namespace: namespace(),
+                req_id: 1,
                 token: tdl_protocol::CodeToken {
                     phone: "+1000".to_string(),
                     phone_code_hash: "h".to_string(),
@@ -1187,6 +1182,7 @@ mod tests {
             },
             WorkerUpdate::AuthQrStep {
                 namespace: namespace(),
+                req_id: 1,
                 step: QrStepOutcome::Token {
                     token: vec![1],
                     login_url: "tg://login?token=AQ".to_string(),
@@ -1212,7 +1208,7 @@ mod tests {
         app.auth_modal = Some(AuthModal::PhoneInput {
             phone: "+1000".to_string(),
         });
-        app.auth_pending = true;
+        let _ = app.begin_auth_req();
         app
     }
 

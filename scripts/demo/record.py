@@ -236,18 +236,16 @@ def main() -> None:
         if not shutil.which(tool):
             sys.exit(f"{tool} is required")
     for name in (["cli", "tui"] if which == "all" else [which]):
-        # A short fixed home keeps paths in toasts readable.
-        home = Path("/tmp/media")
-        shutil.rmtree(home, ignore_errors=True)
-        home.mkdir(parents=True, exist_ok=True)
-        with MultiDcMockCluster() as cluster:
-            seed.seed(cluster)
-            env = seed.demo_env(home, cluster)
-            seed.login(TDLN, env, cluster)
-            try:
-                {"cli": scene_cli, "tui": scene_tui}[name](env, home, cluster)
-            finally:
-                subprocess.run(["tmux", "-L", SOCKET, "kill-server"], capture_output=True)
+        with tempfile.TemporaryDirectory(prefix="tdln-demo-") as tmp_home:
+            home = Path(tmp_home)
+            with MultiDcMockCluster() as cluster:
+                seed.seed(cluster)
+                env = seed.demo_env(home, cluster)
+                seed.login(TDLN, env, cluster)
+                try:
+                    {"cli": scene_cli, "tui": scene_tui}[name](env, home, cluster)
+                finally:
+                    subprocess.run(["tmux", "-L", SOCKET, "kill-server"], capture_output=True)
 
 
 if __name__ == "__main__":

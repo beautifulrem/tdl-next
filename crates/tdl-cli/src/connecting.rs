@@ -182,7 +182,7 @@ fn status_line(s: &NetStatus, route: &str, elapsed: Duration, frame: u64, paint:
 }
 
 fn short_reason(err: &str) -> String {
-    let first = err.lines().next().unwrap_or(err).trim();
+    let first = tdl_core::text::sanitize_single_line(err.lines().next().unwrap_or(err));
     let cut: String = first.chars().take(48).collect();
     if cut.is_empty() {
         String::new()

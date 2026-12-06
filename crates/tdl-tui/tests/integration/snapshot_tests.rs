@@ -568,7 +568,7 @@ fn auth_modals_mask_secrets_and_mouse_scroll_row_click_work() {
     let start_cmd = app.handle_key(key(KeyCode::Enter));
     assert!(matches!(
         start_cmd,
-        Some(UiCommand::LoginCodeStart { ref phone }) if phone == "+15550100"
+        Some(UiCommand::LoginCodeStart { ref phone, .. }) if phone == "+15550100"
     ));
     app.handle_key(key(KeyCode::Esc));
     assert!(app.auth_modal.is_none());
@@ -590,7 +590,7 @@ fn auth_modals_mask_secrets_and_mouse_scroll_row_click_work() {
     // QR login & Logout
     assert!(matches!(
         app.handle_key(key(KeyCode::Char('Q'))),
-        Some(UiCommand::LoginQrStart)
+        Some(UiCommand::LoginQrStart { .. })
     ));
     app.handle_key(key(KeyCode::Esc));
     assert!(app.handle_key(key(KeyCode::Char('L'))).is_none());
@@ -1066,12 +1066,12 @@ fn tui_round3_audit_regressions_input_tail_qr_wrap_ns_race_and_cached_dialogs_er
     // 2. QR Login: failed start updates status & surfaces error inside modal even on short terminal (height < 14),
     //    Enter retries LoginQrStart when url is empty, and long tg://login URL wraps completely without truncation.
     app.accounts[0].authenticated = false;
-    assert!(matches!(
-        app.handle_key(key(KeyCode::Char('Q'))),
-        Some(UiCommand::LoginQrStart)
-    ));
-    app.apply_worker_update(WorkerUpdate::StatusBanner {
-        is_error: true,
+    let Some(UiCommand::LoginQrStart { req_id }) = app.handle_key(key(KeyCode::Char('Q'))) else {
+        panic!("expected LoginQrStart");
+    };
+    app.apply_worker_update(WorkerUpdate::AuthFailed {
+        namespace: Namespace::default(),
+        req_id,
         message: "QR login start failed: network down".to_string(),
     });
     let mut short_term = Terminal::new(TestBackend::new(60, 11)).expect("short");
@@ -1083,17 +1083,15 @@ fn tui_round3_audit_regressions_input_tail_qr_wrap_ns_race_and_cached_dialogs_er
         short_qr.contains("network down"),
         "modal must display error directly when footer is hidden:\n{short_qr}"
     );
-    assert!(
-        matches!(
-            app.handle_key(key(KeyCode::Enter)),
-            Some(UiCommand::LoginQrStart)
-        ),
-        "Enter on empty QR url must retry LoginQrStart"
-    );
+    let Some(UiCommand::LoginQrStart { req_id: retry_req }) = app.handle_key(key(KeyCode::Enter))
+    else {
+        panic!("Enter on empty QR url must retry LoginQrStart");
+    };
 
     let full_qr_url = "tg://login?token=ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789abcdefghijk";
     app.apply_worker_update(WorkerUpdate::AuthQrStep {
         namespace: Namespace::default(),
+        req_id: retry_req,
         step: tdl_engine::QrStepOutcome::Token {
             token: vec![1, 2, 3],
             login_url: full_qr_url.to_string(),
@@ -1111,7 +1109,7 @@ fn tui_round3_audit_regressions_input_tail_qr_wrap_ns_race_and_cached_dialogs_er
     );
     assert!(matches!(
         app.handle_key(key(KeyCode::Enter)),
-        Some(UiCommand::LoginQrStep)
+        Some(UiCommand::LoginQrStep { .. })
     ));
     app.handle_key(key(KeyCode::Esc));
 

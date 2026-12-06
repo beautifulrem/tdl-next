@@ -180,13 +180,15 @@ fn render_dl_summary_to<W1: Write, W2: Write>(
                 ),
             )?;
             for (source, error) in &summary.failed {
+                let clean_source = tdl_core::text::sanitize_single_line(source);
+                let clean_error = tdl_core::text::sanitize_single_line(error);
                 write_diag_line(
                     stderr,
                     &format!(
                         "  {} {}  {}",
                         paint.ink(if paint.color { "✗" } else { "-" }, Ink::Err),
-                        source,
-                        paint.ink(error, Ink::Dim)
+                        clean_source,
+                        paint.ink(&clean_error, Ink::Dim)
                     ),
                 )?;
             }

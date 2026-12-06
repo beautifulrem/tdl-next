@@ -75,8 +75,17 @@ const child = spawn(binPath, process.argv.slice(2), {
 });
 
 // Terminal Ctrl+C is delivered to the foreground process group; ignore SIGINT in this
-// launcher so tdln finishes restoring raw mode, alternate screen, WAL, and takeout leases.
-process.on("SIGINT", () => {});
+// launcher on a TTY so tdln finishes restoring raw mode, alternate screen, WAL, and takeout
+// leases. When non-interactive (e.g. `kill -INT <wrapper_pid>`), forward SIGINT to child.
+process.on("SIGINT", () => {
+  if (!process.stdin.isTTY) {
+    try {
+      child.kill("SIGINT");
+    } catch (_) {
+      // Child already exited.
+    }
+  }
+});
 for (const sig of ["SIGTERM", "SIGHUP"]) {
   process.on(sig, () => {
     try {

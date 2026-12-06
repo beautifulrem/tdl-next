@@ -480,11 +480,6 @@ def main() -> int:
     parser.add_argument("--track", choices=["all", "parity", "r5"], default="all")
     parser.add_argument("--skip-build", action="store_true", help="Skip cargo build --release")
     parser.add_argument(
-        "--skip-go",
-        action="store_true",
-        help="Deprecated no-op flag retained for CLI compatibility",
-    )
-    parser.add_argument(
         "--rust-iters-override",
         default="",
         help="Comma-separated ID=N overrides for Rust iters (e.g. S12_tplfunc_render_1000=1)",

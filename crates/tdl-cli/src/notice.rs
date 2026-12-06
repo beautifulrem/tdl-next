@@ -11,7 +11,7 @@
 
 use std::io::{self, IsTerminal, Read as _, Write as _};
 use std::path::PathBuf;
-use std::process::{Command, Stdio};
+use std::process::{Child, Command, Stdio};
 use std::sync::Arc;
 use std::sync::atomic::AtomicI32;
 
@@ -116,6 +116,7 @@ pub(crate) struct NoticeRun {
     notifier: UpdateNotifier,
     app: AppConfig,
     output: OutputConfig,
+    check_child: Option<Child>,
 }
 
 impl NoticeRun {
@@ -139,20 +140,27 @@ impl NoticeRun {
             return None;
         }
         let pending_at_start = notifier.pending();
-        if notifier.check_due() && spawn_check(app) {
-            notifier.mark_check_started();
-        }
+        let check_child = if notifier.check_due() {
+            spawn_check(app).inspect(|_| notifier.mark_check_started())
+        } else {
+            None
+        };
         Some(Self {
             pending_at_start,
             notifier,
             app: app.clone(),
             output: *output,
+            check_child,
         })
     }
 
     /// Shows the notice, if one is due, after a command that ended with `code`. Nothing here
     /// changes `code`: a declined, interrupted or failed update leaves it as it was.
-    pub(crate) async fn finish(self, code: CliExit) {
+    pub(crate) async fn finish(mut self, code: CliExit) {
+        // Reap the detached check child non-blockingly if it already finished during this command.
+        if let Some(child) = self.check_child.as_mut() {
+            let _ = child.try_wait();
+        }
         if matches!(code, CliExit::SigHup | CliExit::SigInt | CliExit::SigTerm) {
             return;
         }
@@ -280,15 +288,11 @@ pub(crate) fn app_for_update(app: &AppConfig) -> AppConfig {
 
 /// Starts the daily check in a detached copy of this binary with no terminal attached: in
 /// its own process group, so `Ctrl-C` at the shell never reaches it, and with null stdio, so
-/// nothing waits on it. Returns whether it started.
-fn spawn_check(app: &AppConfig) -> bool {
-    let Ok(exe) = std::env::current_exe() else {
-        return false;
-    };
+/// nothing waits on it.
+fn spawn_check(app: &AppConfig) -> Option<Child> {
+    let exe = std::env::current_exe().ok()?;
     let check_app = app_for_update(app);
-    let Ok(request) = serde_json::to_vec(&CheckRequest::from_app(&check_app)) else {
-        return false;
-    };
+    let request = serde_json::to_vec(&CheckRequest::from_app(&check_app)).ok()?;
     let mut cmd = Command::new(exe);
     cmd.env(CHECK_CHILD_ENV, "1")
         .stdin(Stdio::piped())
@@ -306,15 +310,11 @@ fn spawn_check(app: &AppConfig) -> bool {
         const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
         cmd.creation_flags(DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP);
     }
-    let Ok(mut child) = cmd.spawn() else {
-        return false;
-    };
+    let mut child = cmd.spawn().ok()?;
     if let Some(mut stdin) = child.stdin.take() {
         let _ = stdin.write_all(&request);
     }
-    // Not waited for: the child outlives this process and is reaped by the system.
-    drop(child);
-    true
+    Some(child)
 }
 
 /// The body of the check child: reads its [`CheckRequest`] from stdin, asks GitHub for the
@@ -431,6 +431,7 @@ mod tests {
             notifier,
             app: app.clone(),
             output: tty(),
+            check_child: None,
         };
         tdl_engine::NoticeState::update(&path, |state| state.latest = Some("0.1.7".into()));
         run.finish(CliExit::Ok).await;
@@ -442,6 +443,7 @@ mod tests {
             notifier,
             app,
             output: tty(),
+            check_child: None,
         };
         next.finish(CliExit::Ok).await;
         assert_eq!(

@@ -260,23 +260,33 @@ pub enum UiCommand {
     RefreshNetworkDiagnostics,
     SwitchNamespace(Namespace),
     LoginCodeStart {
+        req_id: u64,
         phone: String,
     },
     LoginCodeComplete {
+        req_id: u64,
         token: CodeToken,
         code: Zeroizing<String>,
     },
     LoginPassword {
+        req_id: u64,
         challenge: TwoFactorChallenge,
         password: Zeroizing<Vec<u8>>,
     },
-    LoginQrStart,
-    LoginQrStep,
+    LoginQrStart {
+        req_id: u64,
+    },
+    LoginQrStep {
+        req_id: u64,
+        background: bool,
+    },
     InspectTdata {
+        req_id: u64,
         path: Option<PathBuf>,
         passcode: Zeroizing<Vec<u8>>,
     },
     ImportTdata {
+        req_id: u64,
         path: Option<PathBuf>,
         passcode: Zeroizing<Vec<u8>>,
         account_index: Option<u32>,
@@ -290,6 +300,22 @@ pub enum UiCommand {
     SkipUpdate {
         version: String,
     },
+}
+
+impl UiCommand {
+    /// Returns the monotonic auth request token carried by interactive auth commands.
+    pub(crate) const fn auth_req_id(&self) -> Option<u64> {
+        match *self {
+            Self::LoginCodeStart { req_id, .. }
+            | Self::LoginCodeComplete { req_id, .. }
+            | Self::LoginPassword { req_id, .. }
+            | Self::LoginQrStart { req_id }
+            | Self::LoginQrStep { req_id, .. }
+            | Self::InspectTdata { req_id, .. }
+            | Self::ImportTdata { req_id, .. } => Some(req_id),
+            _ => None,
+        }
+    }
 }
 
 impl fmt::Debug for UiCommand {
@@ -318,33 +344,48 @@ impl fmt::Debug for UiCommand {
             Self::RefreshNetworkMetrics => f.write_str("RefreshNetworkMetrics"),
             Self::RefreshNetworkDiagnostics => f.write_str("RefreshNetworkDiagnostics"),
             Self::SwitchNamespace(ns) => f.debug_tuple("SwitchNamespace").field(ns).finish(),
-            Self::LoginCodeStart { phone } => f
+            Self::LoginCodeStart { req_id, phone } => f
                 .debug_struct("LoginCodeStart")
+                .field("req_id", req_id)
                 .field("phone", phone)
                 .finish(),
-            Self::LoginCodeComplete { token, .. } => f
+            Self::LoginCodeComplete { req_id, token, .. } => f
                 .debug_struct("LoginCodeComplete")
+                .field("req_id", req_id)
                 .field("token", token)
                 .field("code", &"[REDACTED]")
                 .finish(),
-            Self::LoginPassword { challenge, .. } => f
+            Self::LoginPassword {
+                req_id, challenge, ..
+            } => f
                 .debug_struct("LoginPassword")
+                .field("req_id", req_id)
                 .field("challenge", challenge)
                 .field("password", &"[REDACTED]")
                 .finish(),
-            Self::LoginQrStart => f.write_str("LoginQrStart"),
-            Self::LoginQrStep => f.write_str("LoginQrStep"),
-            Self::InspectTdata { path, .. } => f
+            Self::LoginQrStart { req_id } => f
+                .debug_struct("LoginQrStart")
+                .field("req_id", req_id)
+                .finish(),
+            Self::LoginQrStep { req_id, background } => f
+                .debug_struct("LoginQrStep")
+                .field("req_id", req_id)
+                .field("background", background)
+                .finish(),
+            Self::InspectTdata { req_id, path, .. } => f
                 .debug_struct("InspectTdata")
+                .field("req_id", req_id)
                 .field("path", path)
                 .field("passcode", &"[REDACTED]")
                 .finish(),
             Self::ImportTdata {
+                req_id,
                 path,
                 account_index,
                 ..
             } => f
                 .debug_struct("ImportTdata")
+                .field("req_id", req_id)
                 .field("path", path)
                 .field("passcode", &"[REDACTED]")
                 .field("account_index", account_index)
@@ -412,22 +453,30 @@ pub enum WorkerUpdate {
     },
     AuthFailed {
         namespace: Namespace,
+        req_id: u64,
         message: String,
     },
     AuthCodeSent {
         namespace: Namespace,
+        req_id: u64,
         token: CodeToken,
     },
     AuthPasswordRequired {
         namespace: Namespace,
+        req_id: u64,
         challenge: TwoFactorChallenge,
     },
     AuthQrStep {
         namespace: Namespace,
+        req_id: u64,
         step: QrStepOutcome,
     },
     AuthCompleted(AuthSessionInfo),
-    TdataInspected(TdataInspection),
+    TdataInspected {
+        namespace: Namespace,
+        req_id: u64,
+        inspection: TdataInspection,
+    },
     TdataImported(TdataImportOutcome),
     LoggedOut(LogoutSummary),
     StatusBanner {
@@ -462,13 +511,13 @@ impl WorkerUpdate {
             | Self::AuthFailed { namespace, .. }
             | Self::AuthCodeSent { namespace, .. }
             | Self::AuthPasswordRequired { namespace, .. }
-            | Self::AuthQrStep { namespace, .. } => Some(namespace),
+            | Self::AuthQrStep { namespace, .. }
+            | Self::TdataInspected { namespace, .. } => Some(namespace),
             Self::NamespaceSwitchFailed { requested, .. } => Some(requested),
             Self::EngineEvent(_)
             | Self::EngineSnapshot(_)
             | Self::AccountsLoaded { .. }
             | Self::AuthCompleted(_)
-            | Self::TdataInspected(_)
             | Self::TdataImported(_)
             | Self::LoggedOut(_)
             | Self::StatusBanner { .. }

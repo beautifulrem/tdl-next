@@ -247,33 +247,45 @@ impl Worker {
                     refresh_network(&c, ntp.as_deref()).await;
                 });
             }
-            UiCommand::LoginCodeStart { phone } => {
-                self.spawn_login_code_start(phone);
+            UiCommand::LoginCodeStart { req_id, phone } => {
+                self.spawn_login_code_start(req_id, phone);
             }
-            UiCommand::LoginCodeComplete { token, code } => {
-                self.spawn_login_code_complete(token, code);
+            UiCommand::LoginCodeComplete {
+                req_id,
+                token,
+                code,
+            } => {
+                self.spawn_login_code_complete(req_id, token, code);
             }
             UiCommand::LoginPassword {
+                req_id,
                 challenge,
                 password,
             } => {
-                self.spawn_login_password(challenge, password);
+                self.spawn_login_password(req_id, challenge, password);
             }
-            UiCommand::LoginQrStart => {
-                self.spawn_qr_step(true);
+            UiCommand::LoginQrStart { req_id } => {
+                self.spawn_qr_step(req_id, true, false);
             }
-            UiCommand::LoginQrStep => {
-                self.spawn_qr_step(false);
+            UiCommand::LoginQrStep { req_id, background } => {
+                self.spawn_qr_step(req_id, false, background);
             }
-            UiCommand::InspectTdata { path, passcode } => {
-                self.spawn_inspect_tdata(path, passcode);
+            UiCommand::InspectTdata {
+                req_id,
+                path,
+                passcode,
+            } => {
+                self.spawn_inspect_tdata(req_id, path, passcode);
             }
             UiCommand::ImportTdata {
+                req_id,
                 path,
                 passcode,
                 account_index,
             } => {
-                return self.import_tdata(path, passcode, account_index).await;
+                return self
+                    .import_tdata(req_id, path, passcode, account_index)
+                    .await;
             }
             UiCommand::Logout(ns) => return self.logout(ns).await,
             UiCommand::InstallUpdate { version } => self.install_update(version),

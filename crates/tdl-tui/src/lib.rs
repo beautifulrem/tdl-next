@@ -403,11 +403,19 @@ fn maybe_poll_qr(
         *last_qr_poll = None;
         return false;
     }
-    if !app.auth_pending
+    if !app.auth_pending()
+        && app.qr_poll_token != 0
         && last_qr_poll.is_none_or(|at| at.elapsed() >= Duration::from_secs(3))
         && !worker_closed
     {
-        if worker.cmd_tx.try_send(UiCommand::LoginQrStep).is_ok() {
+        if worker
+            .cmd_tx
+            .try_send(UiCommand::LoginQrStep {
+                req_id: app.qr_poll_token,
+                background: true,
+            })
+            .is_ok()
+        {
             *last_qr_poll = Some(Instant::now());
         }
         return true;
@@ -797,16 +805,15 @@ mod tests {
         let mut worker_closed = false;
         let enter = KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE);
         let cmd = app.handle_key(enter).expect("submit sign-in");
-        assert!(app.auth_pending);
+        assert!(app.auth_pending());
         dispatch_user_command(&worker, &mut app, &mut worker_closed, cmd).await;
-        assert!(!app.auth_pending);
-        assert!(!app.auth_step_abandoned);
+        assert!(!app.auth_pending());
         assert!(matches!(cmd_rx.try_recv(), Ok(UiCommand::RefreshTasks)));
         let retry = app.handle_key(enter).expect("retry sign-in");
         dispatch_user_command(&worker, &mut app, &mut worker_closed, retry).await;
-        assert!(app.auth_pending);
+        assert!(app.auth_pending());
         assert!(
-            matches!(cmd_rx.try_recv(), Ok(UiCommand::LoginCodeStart { phone }) if phone == "+15555550100")
+            matches!(cmd_rx.try_recv(), Ok(UiCommand::LoginCodeStart { phone, .. }) if phone == "+15555550100")
         );
     }
 

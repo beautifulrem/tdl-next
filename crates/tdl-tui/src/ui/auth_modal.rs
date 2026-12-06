@@ -70,7 +70,7 @@ pub(super) fn render_auth_modal(frame: &mut Frame<'_>, app: &mut TuiApp, area: R
         );
     }
     lines.push(Line::default());
-    lines.push(if app.auth_pending {
+    lines.push(if app.auth_pending() {
         Line::from(vec![
             Span::styled(
                 format!("{} ", tdl_core::brand::spinner(app.ticks)),

@@ -204,7 +204,10 @@ async fn login_with_password(
     local_sig: &AtomicI32,
 ) -> Result<AuthSessionInfo, CliError> {
     if let Some(hint) = challenge.hint.as_deref().filter(|h| !h.is_empty()) {
-        write_stderr_line(&format!("2FA password hint: {hint}"))?;
+        write_stderr_line(&format!(
+            "2FA password hint: {}",
+            tdl_core::text::sanitize_single_line(hint)
+        ))?;
     }
     let password = prompt_password_cancellable("Enter 2FA password: ", cancel, local_sig).await?;
     run_cancellable(
@@ -287,7 +290,8 @@ async fn run_login_qr(
                 }
             }
             QrStepOutcome::PasswordRequired(challenge) => {
-                qr.clear();
+                // Drop renderer before prompting so its hidden cursor guard restores visibility.
+                drop(qr);
                 break login_with_password(engine, &challenge, cancel, local_sig).await?;
             }
             QrStepOutcome::Success(info) => {

@@ -11,13 +11,18 @@ use super::{Ctx, Worker};
 use crate::state::WorkerUpdate;
 
 impl Worker {
-    pub(super) fn spawn_login_code_start(&mut self, phone: String) {
+    pub(super) fn spawn_login_code_start(&mut self, req_id: u64, phone: String) {
         self.spawn(move |c| async move {
             let namespace = c.ns.clone();
             let upd = match c.engine.login_code_start(&phone).await {
-                Ok(token) => WorkerUpdate::AuthCodeSent { namespace, token },
+                Ok(token) => WorkerUpdate::AuthCodeSent {
+                    namespace,
+                    req_id,
+                    token,
+                },
                 Err(err) => WorkerUpdate::AuthFailed {
                     namespace,
+                    req_id,
                     message: format!("Login code start failed: {err}"),
                 },
             };
@@ -27,6 +32,7 @@ impl Worker {
 
     pub(super) fn spawn_login_code_complete(
         &mut self,
+        req_id: u64,
         token: tdl_protocol::CodeToken,
         code: zeroize::Zeroizing<String>,
     ) {
@@ -37,32 +43,32 @@ impl Worker {
                     let namespace = c.ns.clone();
                     c.send(WorkerUpdate::AuthPasswordRequired {
                         namespace,
+                        req_id,
                         challenge,
                     })
                     .await;
                 }
-                Err(err) => c.send(login_failed(&c, &err)).await,
+                Err(err) => c.send(login_failed(&c, req_id, &err)).await,
             }
         });
     }
 
     pub(super) fn spawn_login_password(
         &mut self,
+        req_id: u64,
         challenge: tdl_engine::TwoFactorChallenge,
         password: zeroize::Zeroizing<Vec<u8>>,
     ) {
         self.spawn(move |c| async move {
             match c.engine.login_password(&challenge, &password).await {
                 Ok(info) => signed_in(&c, info).await,
-                Err(err) => c.send(login_failed(&c, &err)).await,
+                Err(err) => c.send(login_failed(&c, req_id, &err)).await,
             }
         });
     }
 
-    pub(super) fn spawn_qr_step(&mut self, is_start: bool) {
-        let poll_guard = if is_start {
-            None
-        } else {
+    pub(super) fn spawn_qr_step(&mut self, req_id: u64, is_start: bool, background: bool) {
+        let poll_guard = if background {
             match self.qr_poll_in_flight.compare_exchange(
                 false,
                 true,
@@ -72,15 +78,24 @@ impl Worker {
                 Ok(_) => Some(InFlightReset(Arc::clone(&self.qr_poll_in_flight))),
                 Err(_) => return,
             }
+        } else {
+            None
         };
         self.spawn(move |c| async move {
-            let _poll_guard = poll_guard;
+            let poll_guard = poll_guard;
             let res = c.engine.login_qr_step(&[]).await;
+            // Release poll gate before follow-up account/dialog refreshes run.
+            drop(poll_guard);
             match res {
                 Ok(step) => {
                     let succeeded = matches!(step, tdl_engine::QrStepOutcome::Success(_));
                     let namespace = c.ns.clone();
-                    c.send(WorkerUpdate::AuthQrStep { namespace, step }).await;
+                    c.send(WorkerUpdate::AuthQrStep {
+                        namespace,
+                        req_id,
+                        step,
+                    })
+                    .await;
                     refresh_accounts(&c).await;
                     if succeeded {
                         load_dialogs(&c).await;
@@ -94,6 +109,7 @@ impl Worker {
                     };
                     c.send(WorkerUpdate::AuthFailed {
                         namespace: c.ns.clone(),
+                        req_id,
                         message: format!("{label}: {err}"),
                     })
                     .await;
@@ -104,17 +120,26 @@ impl Worker {
 
     pub(super) fn spawn_inspect_tdata(
         &mut self,
+        req_id: u64,
         path: Option<PathBuf>,
         passcode: zeroize::Zeroizing<Vec<u8>>,
     ) {
-        self.spawn(|c| async move {
+        self.spawn(move |c| async move {
             match tokio::task::spawn_blocking(move || inspect_tdata(path.as_deref(), &passcode))
                 .await
             {
-                Ok(Ok(insp)) => c.send(WorkerUpdate::TdataInspected(insp)).await,
+                Ok(Ok(inspection)) => {
+                    c.send(WorkerUpdate::TdataInspected {
+                        namespace: c.ns.clone(),
+                        req_id,
+                        inspection,
+                    })
+                    .await;
+                }
                 Ok(Err(err)) => {
                     c.send(WorkerUpdate::AuthFailed {
                         namespace: c.ns.clone(),
+                        req_id,
                         message: format!("tdata inspect failed: {err}"),
                     })
                     .await;
@@ -122,6 +147,7 @@ impl Worker {
                 Err(err) => {
                     c.send(WorkerUpdate::AuthFailed {
                         namespace: c.ns.clone(),
+                        req_id,
                         message: format!("tdata inspect task failed: {err}"),
                     })
                     .await;
@@ -132,6 +158,7 @@ impl Worker {
 
     pub(super) async fn import_tdata(
         &mut self,
+        req_id: u64,
         path: Option<PathBuf>,
         passcode: zeroize::Zeroizing<Vec<u8>>,
         account_index: Option<u32>,
@@ -186,6 +213,7 @@ impl Worker {
                 self.ctx
                     .send(WorkerUpdate::AuthFailed {
                         namespace: self.ctx.ns.clone(),
+                        req_id,
                         message: format!("tdata import failed: {err}"),
                     })
                     .await;
@@ -261,13 +289,14 @@ async fn signed_in(c: &Ctx, info: AuthSessionInfo) {
     load_dialogs(c).await;
 }
 
-fn login_failed(c: &Ctx, err: &tdl_engine::EngineError) -> WorkerUpdate {
+fn login_failed(c: &Ctx, req_id: u64, err: &tdl_engine::EngineError) -> WorkerUpdate {
     let message = match err {
         tdl_engine::EngineError::AuthError(inner) => format!("Login failed: {inner}"),
         other => format!("Login failed: {other}"),
     };
     WorkerUpdate::AuthFailed {
         namespace: c.ns.clone(),
+        req_id,
         message,
     }
 }

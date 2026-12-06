@@ -19,7 +19,7 @@ use std::sync::atomic::{AtomicI32, Ordering};
 use tdl_core::AppConfig;
 use tdl_engine::{CancelToken, EngineError, EngineHandle};
 
-use crate::cli::{Cli, Commands};
+use crate::cli::{AccountArgs, AccountCommands, Cli, Commands};
 use crate::config::{
     BootstrapPreset, BootstrappedEngine, SIGNAL_SHUTDOWN_TIMEOUT, bootstrap, build_app_config,
     build_app_config_with, storage_path_warning,
@@ -262,7 +262,16 @@ pub async fn dispatch(
                 init_logging(app.debug, output.color_stderr());
             }
             let detected = crate::system_proxy::active();
-            let indicator = (!(fullscreen || app.debug)).then(|| {
+            let skips_telegram_connect = matches!(
+                other,
+                Commands::Backup(_)
+                    | Commands::Recover(_)
+                    | Commands::Update(_)
+                    | Commands::Account(AccountArgs {
+                        command: AccountCommands::Ls(_)
+                    })
+            );
+            let indicator = (!(fullscreen || app.debug || skips_telegram_connect)).then(|| {
                 ConnectIndicator::spawn(
                     &output,
                     crate::connecting::route_label(cli.global.proxy.as_deref(), detected.as_ref()),

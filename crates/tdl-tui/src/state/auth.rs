@@ -7,16 +7,33 @@ use super::types::AuthModal;
 use crate::text::sanitize_single_line;
 
 impl TuiApp {
-    pub(super) fn apply_auth_failed(&mut self, message: String) {
-        if !self.auth_pending
-            && (self.auth_step_abandoned || self.qr_step_abandoned || self.tdata_step_abandoned)
-        {
-            self.auth_step_abandoned = false;
-            self.qr_step_abandoned = false;
-            self.tdata_step_abandoned = false;
+    /// Whether an interactive auth step is currently awaiting a worker reply.
+    pub const fn auth_pending(&self) -> bool {
+        self.auth_req.is_some()
+    }
+
+    pub(crate) fn begin_auth_req(&mut self) -> u64 {
+        self.auth_req_seq = self.auth_req_seq.wrapping_add(1).max(1);
+        let id = self.auth_req_seq;
+        self.auth_req = Some(id);
+        id
+    }
+
+    fn is_auth_reply_current(&self, req_id: u64) -> bool {
+        self.auth_req == Some(req_id) || (req_id != 0 && self.qr_poll_token == req_id)
+    }
+
+    fn settle_auth_req(&mut self, req_id: u64) {
+        if self.auth_req == Some(req_id) {
+            self.auth_req = None;
+        }
+    }
+
+    pub(super) fn apply_auth_failed(&mut self, req_id: u64, message: String) {
+        if !self.is_auth_reply_current(req_id) {
             return;
         }
-        self.auth_pending = false;
+        self.settle_auth_req(req_id);
         match &mut self.auth_modal {
             Some(AuthModal::CodeInput { code, .. }) => code.zeroize(),
             Some(AuthModal::PasswordInput { password, .. }) => password.zeroize(),
@@ -28,12 +45,11 @@ impl TuiApp {
         self.set_status(true, &message);
     }
 
-    pub(super) fn apply_auth_code_sent(&mut self, token: CodeToken) {
-        if self.auth_step_abandoned {
-            self.auth_step_abandoned = false;
+    pub(super) fn apply_auth_code_sent(&mut self, req_id: u64, token: CodeToken) {
+        if self.auth_req != Some(req_id) {
             return;
         }
-        if self.awaiting_step_from_phone() {
+        if matches!(self.auth_modal, Some(AuthModal::PhoneInput { .. })) {
             self.auth_input_required(
                 AuthModal::CodeInput {
                     token,
@@ -46,13 +62,13 @@ impl TuiApp {
 
     pub(super) fn apply_auth_password_required(
         &mut self,
+        req_id: u64,
         challenge: tdl_engine::TwoFactorChallenge,
     ) {
-        if self.auth_step_abandoned {
-            self.auth_step_abandoned = false;
+        if self.auth_req != Some(req_id) {
             return;
         }
-        if self.awaiting_step_from_code() {
+        if matches!(self.auth_modal, Some(AuthModal::CodeInput { .. })) {
             self.auth_input_required(
                 AuthModal::PasswordInput {
                     challenge,
@@ -65,8 +81,8 @@ impl TuiApp {
 
     pub(super) fn apply_auth_completed(&mut self, info: AuthSessionInfo) {
         if info.namespace == self.active_namespace {
-            self.auth_pending = false;
-            self.auth_step_abandoned = false;
+            self.auth_req = None;
+            self.qr_poll_token = 0;
             self.auth_modal = None;
             self.dialogs_error = None;
         }
@@ -79,12 +95,11 @@ impl TuiApp {
         );
     }
 
-    pub(super) fn apply_tdata_inspected(&mut self, inspection: TdataInspection) {
-        if self.tdata_step_abandoned {
-            self.tdata_step_abandoned = false;
+    pub(super) fn apply_tdata_inspected(&mut self, req_id: u64, inspection: TdataInspection) {
+        if self.auth_req != Some(req_id) {
             return;
         }
-        self.auth_pending = false;
+        self.auth_req = None;
         if let Some(AuthModal::TdataImport {
             inspection: slot,
             selected_account,
@@ -98,9 +113,10 @@ impl TuiApp {
 
     pub(super) fn apply_tdata_imported(&mut self, outcome: TdataImportOutcome) {
         if outcome.session.namespace == self.active_namespace {
-            self.auth_pending = false;
-            self.tdata_step_abandoned = false;
+            self.auth_req = None;
+            self.qr_poll_token = 0;
             self.auth_modal = None;
+            self.dialogs_error = None;
         }
         self.set_status(
             false,
@@ -111,22 +127,32 @@ impl TuiApp {
         );
     }
 
-    /// Drives the QR dialog. A token or 2FA step for a dialog the user closed is dropped.
-    pub(super) fn apply_qr_step(&mut self, step: QrStepOutcome) {
-        if self.qr_step_abandoned
-            && matches!(
-                step,
-                QrStepOutcome::Token { .. } | QrStepOutcome::PasswordRequired(_)
-            )
-        {
-            self.qr_step_abandoned = false;
+    /// Drives the QR dialog. A token or 2FA step for a closed or superseded dialog is dropped.
+    pub(super) fn apply_qr_step(&mut self, req_id: u64, step: QrStepOutcome) {
+        if let QrStepOutcome::Success(info) = step {
+            if info.namespace == self.active_namespace {
+                self.auth_req = None;
+                self.qr_poll_token = 0;
+                self.auth_modal = None;
+                self.dialogs_error = None;
+            }
+            self.set_status(
+                false,
+                &format!(
+                    "QR login succeeded for ns '{}' (user {})",
+                    info.namespace, info.user_id
+                ),
+            );
             return;
         }
-        self.auth_pending = false;
-        self.qr_step_abandoned = false;
-        let qr_open = matches!(self.auth_modal, Some(AuthModal::QrLogin { .. }));
+        if !self.is_auth_reply_current(req_id) {
+            return;
+        }
+        self.settle_auth_req(req_id);
+        if !matches!(self.auth_modal, Some(AuthModal::QrLogin { .. })) {
+            return;
+        }
         match step {
-            QrStepOutcome::Token { .. } | QrStepOutcome::PasswordRequired(_) if !qr_open => {}
             QrStepOutcome::Token {
                 login_url,
                 expires_unix,
@@ -140,40 +166,20 @@ impl TuiApp {
                 });
             }
             QrStepOutcome::PasswordRequired(challenge) => {
+                self.qr_poll_token = 0;
                 self.show_help = false;
                 self.auth_modal = Some(AuthModal::PasswordInput {
                     challenge,
                     password: Zeroizing::new(String::with_capacity(128)),
                 });
             }
-            QrStepOutcome::Success(info) => {
-                self.auth_modal = None;
-                self.dialogs_error = None;
-                self.set_status(
-                    false,
-                    &format!(
-                        "QR login succeeded for ns '{}' (user {})",
-                        info.namespace, info.user_id
-                    ),
-                );
-            }
+            QrStepOutcome::Success(_) => unreachable!(),
         }
-    }
-
-    /// The phone dialog sent its number and waits for the code step. A step that answers a
-    /// dialog the user closed (or reopened since) must not bring a dialog back.
-    fn awaiting_step_from_phone(&self) -> bool {
-        self.auth_pending && matches!(self.auth_modal, Some(AuthModal::PhoneInput { .. }))
-    }
-
-    /// The code dialog sent its code and waits for the next step.
-    fn awaiting_step_from_code(&self) -> bool {
-        self.auth_pending && matches!(self.auth_modal, Some(AuthModal::CodeInput { .. }))
     }
 
     /// Shared tail of the code-sent and password-required steps: open the input modal.
     fn auth_input_required(&mut self, modal: AuthModal, message: &str) {
-        self.auth_pending = false;
+        self.auth_req = None;
         self.show_help = false;
         self.auth_modal = Some(modal);
         self.set_status(false, message);

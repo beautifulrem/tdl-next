@@ -8,12 +8,8 @@ use crate::state::{AuthModal, TuiApp, UiCommand};
 
 impl TuiApp {
     /// Brings the Accounts view forward and opens `modal` there, unless the active account is
-    /// already signed in. `start` is the command that kicks the flow off, if it needs one.
-    pub(super) fn open_sign_in(
-        &mut self,
-        modal: AuthModal,
-        start: Option<UiCommand>,
-    ) -> Option<UiCommand> {
+    /// already signed in. When `start_qr` is true, starts a fresh QR sign-in request.
+    pub(super) fn open_sign_in(&mut self, modal: AuthModal, start_qr: bool) -> Option<UiCommand> {
         let refresh = self.set_view(TuiView::Accounts);
         if self.active_account_authenticated() {
             self.set_status(
@@ -25,33 +21,27 @@ impl TuiApp {
             );
             return refresh;
         }
-        if matches!(start, Some(UiCommand::LoginQrStart)) && self.qr_step_abandoned {
-            self.set_status(
-                false,
-                "Telegram has not answered the closed sign-in step yet; try again in a moment",
-            );
-            return refresh;
-        }
         self.status = None;
         self.auth_modal = Some(modal);
-        self.auth_pending = start.is_some();
-        start.or(refresh)
+        if start_qr {
+            let req_id = self.begin_auth_req();
+            self.qr_poll_token = req_id;
+            Some(UiCommand::LoginQrStart { req_id })
+        } else {
+            self.auth_req = None;
+            self.qr_poll_token = 0;
+            refresh
+        }
     }
 
     pub(super) fn handle_auth_modal_key(&mut self, key: KeyEvent) -> Option<UiCommand> {
         if key.code == KeyCode::Esc {
-            let closed = self.auth_modal.take();
-            if self.auth_pending {
-                match closed {
-                    Some(AuthModal::QrLogin { .. }) => self.qr_step_abandoned = true,
-                    Some(AuthModal::TdataImport { .. }) => self.tdata_step_abandoned = true,
-                    _ => self.auth_step_abandoned = true,
-                }
-            }
-            self.auth_pending = false;
+            self.auth_modal = None;
+            self.auth_req = None;
+            self.qr_poll_token = 0;
             return None;
         }
-        if self.auth_pending {
+        if self.auth_pending() {
             return None;
         }
         let modal = self.auth_modal.as_mut()?;
@@ -72,6 +62,8 @@ impl TuiApp {
                 _ => {}
             }
         }
+        let next_req = self.auth_req_seq.wrapping_add(1).max(1);
+        let mut set_qr_token = false;
         let cmd = match modal {
             AuthModal::ConfirmLogout { namespace } => match key.code {
                 KeyCode::Char('y' | 'Y') => {
@@ -86,11 +78,15 @@ impl TuiApp {
             },
             AuthModal::PhoneInput { phone } => (key.code == KeyCode::Enter).then(|| {
                 let phone_val = phone.trim().to_string();
-                (!phone_val.is_empty()).then_some(UiCommand::LoginCodeStart { phone: phone_val })
+                (!phone_val.is_empty()).then_some(UiCommand::LoginCodeStart {
+                    req_id: next_req,
+                    phone: phone_val,
+                })
             })?,
             AuthModal::CodeInput { token, code } => (key.code == KeyCode::Enter).then(|| {
                 let code_val = Zeroizing::new(code.trim().to_string());
                 (!code_val.is_empty()).then_some(UiCommand::LoginCodeComplete {
+                    req_id: next_req,
                     token: token.clone(),
                     code: code_val,
                 })
@@ -100,6 +96,7 @@ impl TuiApp {
                 password,
             } => (key.code == KeyCode::Enter && !password.is_empty()).then(|| {
                 UiCommand::LoginPassword {
+                    req_id: next_req,
                     challenge: challenge.clone(),
                     password: Zeroizing::new(password.as_bytes().to_vec()),
                 }
@@ -107,12 +104,16 @@ impl TuiApp {
             AuthModal::QrLogin {
                 login_url, status, ..
             } => (key.code == KeyCode::Enter).then(|| {
+                set_qr_token = true;
                 if login_url.is_empty() {
                     *status = "Starting QR login…".to_string();
-                    UiCommand::LoginQrStart
+                    UiCommand::LoginQrStart { req_id: next_req }
                 } else {
                     *status = "Polling QR login status…".to_string();
-                    UiCommand::LoginQrStep
+                    UiCommand::LoginQrStep {
+                        req_id: next_req,
+                        background: false,
+                    }
                 }
             }),
             AuthModal::TdataImport {
@@ -123,6 +124,7 @@ impl TuiApp {
                 selected_account,
             } => handle_tdata_modal_key(
                 key.code,
+                next_req,
                 path,
                 passcode,
                 editing_passcode,
@@ -130,47 +132,20 @@ impl TuiApp {
                 selected_account,
             ),
         };
-        let sends_step = matches!(
-            cmd,
-            Some(
-                UiCommand::LoginCodeStart { .. }
-                    | UiCommand::LoginCodeComplete { .. }
-                    | UiCommand::LoginPassword { .. }
-                    | UiCommand::LoginQrStart
-                    | UiCommand::LoginQrStep
-                    | UiCommand::InspectTdata { .. }
-                    | UiCommand::ImportTdata { .. }
-            )
-        );
-        let abandoned_for_cmd = match cmd {
-            Some(
-                UiCommand::LoginCodeStart { .. }
-                | UiCommand::LoginCodeComplete { .. }
-                | UiCommand::LoginPassword { .. },
-            ) => self.auth_step_abandoned,
-            Some(UiCommand::LoginQrStart | UiCommand::LoginQrStep) => self.qr_step_abandoned,
-            Some(UiCommand::InspectTdata { .. } | UiCommand::ImportTdata { .. }) => {
-                self.tdata_step_abandoned
+        if let Some(req_id) = cmd.as_ref().and_then(UiCommand::auth_req_id) {
+            self.auth_req_seq = req_id;
+            self.auth_req = Some(req_id);
+            if set_qr_token {
+                self.qr_poll_token = req_id;
             }
-            _ => false,
-        };
-        // One step at a time: the next answer must belong to the step that is on screen.
-        if sends_step && abandoned_for_cmd {
-            self.set_status(
-                false,
-                "Telegram has not answered the closed sign-in step yet; try again in a moment",
-            );
-            return None;
         }
-        // Network round trips take seconds; drop input until the worker answers so a second
-        // Enter cannot resend the step (or send text typed into a field that is about to change).
-        self.auth_pending = sends_step;
         cmd
     }
 }
 
 fn handle_tdata_modal_key(
     code: KeyCode,
+    req_id: u64,
     path: &str,
     passcode: &Zeroizing<String>,
     editing_passcode: &mut bool,
@@ -185,6 +160,7 @@ fn handle_tdata_modal_key(
         KeyCode::F(2) => {
             let p = (!path.trim().is_empty()).then(|| PathBuf::from(path.trim()));
             Some(UiCommand::InspectTdata {
+                req_id,
                 path: p,
                 passcode: Zeroizing::new(passcode.as_bytes().to_vec()),
             })
@@ -207,6 +183,7 @@ fn handle_tdata_modal_key(
                 .and_then(|insp| insp.accounts.get(*selected_account))
                 .map(|a| a.index);
             Some(UiCommand::ImportTdata {
+                req_id,
                 path: p,
                 passcode: Zeroizing::new(passcode.as_bytes().to_vec()),
                 account_index: acc_idx,
