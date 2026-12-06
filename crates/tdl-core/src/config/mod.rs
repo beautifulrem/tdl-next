@@ -489,18 +489,20 @@ impl AppConfig {
             Some(v) => Some(("TDLN_PROXY_CA", v)),
             None => get_env("TDLN_PROXY_CA_PEM").map(|v| ("TDLN_PROXY_CA_PEM", v)),
         };
+        let mut loaded_ca_pem = None;
         if let Some((var_name, v)) = ca_env {
             let trimmed = v.trim();
             if trimmed.is_empty() {
                 self.custom_ca_pem_path = None;
             } else {
                 let path = PathBuf::from(trimmed);
-                let _ = std::fs::read(&path).map_err(|e| {
+                let pem_bytes = std::fs::read(&path).map_err(|e| {
                     CoreError::InvalidConfig(format!(
                         "failed to read {var_name} '{}': {e}",
                         path.display()
                     ))
                 })?;
+                loaded_ca_pem = Some(pem_bytes);
                 self.custom_ca_pem_path = Some(path);
             }
         }
@@ -529,7 +531,13 @@ impl AppConfig {
             self.update_base_url = (!trimmed.is_empty()).then(|| trimmed.to_string());
         }
 
-        self.sync_proxy_ca()?;
+        if let Some(pem_bytes) = loaded_ca_pem {
+            if let ProxyConfig::HttpConnect { custom_ca_pem, .. } = &mut self.proxy {
+                *custom_ca_pem = Some(pem_bytes);
+            }
+        } else {
+            self.sync_proxy_ca()?;
+        }
         self.validate()
     }
 }

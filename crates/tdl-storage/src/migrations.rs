@@ -213,28 +213,39 @@ fn run_pragma_check(conn: &Connection, sql: &str) -> Result<String, StorageError
     }
 }
 
-/// Applies pending schema migrations inside immediate transactions and updates `PRAGMA user_version`.
+/// Applies pending schema migrations inside an immediate transaction and updates `PRAGMA user_version`.
 fn run_migrations(conn: &mut Connection, now_ms: i64) -> Result<(), StorageError> {
-    conn.execute_batch(
+    let check_version = |v: u32| -> Result<(), StorageError> {
+        if v > LATEST_SCHEMA_VERSION {
+            return Err(StorageError::DatabaseCorrupted(format!(
+                "database schema version {v} is newer than supported {LATEST_SCHEMA_VERSION}"
+            )));
+        }
+        Ok(())
+    };
+
+    let observed_version: u32 = conn.query_row("PRAGMA user_version;", [], |row| row.get(0))?;
+    check_version(observed_version)?;
+    if observed_version == LATEST_SCHEMA_VERSION {
+        return Ok(());
+    }
+
+    let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+    tx.execute_batch(
         "CREATE TABLE IF NOT EXISTS schema_migrations (
              version       INTEGER PRIMARY KEY,
              name          TEXT NOT NULL,
              applied_at_ms INTEGER NOT NULL
          ) STRICT;",
     )?;
-
-    let current_version: u32 = conn.query_row("PRAGMA user_version;", [], |row| row.get(0))?;
-    if current_version > LATEST_SCHEMA_VERSION {
-        return Err(StorageError::DatabaseCorrupted(format!(
-            "database schema version {current_version} is newer than supported {LATEST_SCHEMA_VERSION}"
-        )));
-    }
+    // Re-read inside the IMMEDIATE transaction so a concurrent process cannot race and downgrade.
+    let current_version: u32 = tx.query_row("PRAGMA user_version;", [], |row| row.get(0))?;
+    check_version(current_version)?;
 
     for migration in MIGRATIONS {
         if current_version >= migration.version {
             continue;
         }
-        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         for step in migration.steps {
             tx.execute_batch(step)?;
         }
@@ -243,8 +254,8 @@ fn run_migrations(conn: &mut Connection, now_ms: i64) -> Result<(), StorageError
             params![i64::from(migration.version), migration.name, now_ms],
         )?;
         tx.pragma_update(None, "user_version", migration.version)?;
-        tx.commit()?;
     }
+    tx.commit()?;
 
     Ok(())
 }

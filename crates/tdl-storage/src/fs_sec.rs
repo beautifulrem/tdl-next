@@ -117,7 +117,11 @@ pub(crate) fn enforce_secure_file(path: &Path) -> Result<(), StorageError> {
             }
             #[cfg(unix)]
             {
-                std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))?;
+                match std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600)) {
+                    Ok(()) => {}
+                    Err(e) if e.kind() == ErrorKind::NotFound => return Ok(()),
+                    Err(e) => return Err(StorageError::Io(e.to_string())),
+                }
             }
             Ok(())
         }
@@ -209,6 +213,29 @@ pub(crate) fn atomic_write_secure_noclobber(
     atomic_write_secure_inner(target, bytes, true)
 }
 
+/// Atomically writes `bytes` to a user-chosen output path (such as a backup file) with `0o600`
+/// file permissions without modifying parent directory permissions or rejecting ancestor symlinks
+/// (such as `/tmp` on macOS). Symlinks at `target` itself are still rejected.
+pub(crate) fn atomic_write_user_file(target: &Path, bytes: &[u8]) -> Result<(), StorageError> {
+    let parent = match target.parent() {
+        Some(p) if !p.as_os_str().is_empty() => p,
+        Some(_) => Path::new("."),
+        None => {
+            return Err(StorageError::UnsafePath(format!(
+                "target path '{}' has no parent",
+                target.display()
+            )));
+        }
+    };
+    std::fs::create_dir_all(parent).map_err(|e| {
+        StorageError::Io(format!(
+            "cannot prepare directory '{}': {e}",
+            parent.display()
+        ))
+    })?;
+    write_and_persist_atomic(parent, target, bytes, false).map(|_| ())
+}
+
 fn atomic_write_secure_inner(
     target: &Path,
     bytes: &[u8],
@@ -218,6 +245,15 @@ fn atomic_write_secure_inner(
         StorageError::UnsafePath(format!("target path '{}' has no parent", target.display()))
     })?;
     ensure_secure_dir(parent)?;
+    write_and_persist_atomic(parent, target, bytes, noclobber)
+}
+
+fn write_and_persist_atomic(
+    parent: &Path,
+    target: &Path,
+    bytes: &[u8],
+    noclobber: bool,
+) -> Result<bool, StorageError> {
     reject_symlink_entry(target)?;
 
     let mut tmp = NamedTempFile::new_in(parent)?;

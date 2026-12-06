@@ -351,7 +351,7 @@ pub fn tpl_filenamify(input: &str, max_length: Option<i64>) -> String {
     }
 
     if res.is_empty() || res == "." || res == ".." {
-        "invalid-filename".to_string()
+        "invalid-filename".chars().take(max_len).collect()
     } else {
         res
     }
@@ -525,6 +525,13 @@ mod tests {
                 Some(300),
             ] {
                 let out = tpl_filenamify(raw, max_len);
+                if let Some(limit) = max_len {
+                    let cap = usize::try_from(limit.clamp(1, 255)).expect("clamped positive");
+                    assert!(
+                        out.chars().count() <= cap,
+                        "tpl_filenamify({raw:?}, {max_len:?}) = {out:?} exceeded max_len {limit}"
+                    );
+                }
                 assert!(
                     validate_path_segment(&out).is_ok(),
                     "tpl_filenamify({raw:?}, {max_len:?}) = {out:?} failed validate_path_segment: {:?}",

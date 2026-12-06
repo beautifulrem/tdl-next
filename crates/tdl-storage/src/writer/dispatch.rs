@@ -93,7 +93,16 @@ pub(super) fn handle_immediate_command(
             now_ms,
             reply,
         } => {
-            let res = update_task_media_tx(conn, id, &media, total_size, part_header_crc32, now_ms);
+            let res = update_task_media_tx(
+                conn,
+                id,
+                &media,
+                total_size,
+                part_header_crc32,
+                now_ms,
+                &cfg.overlay,
+                &cfg.flush_seq,
+            );
             finish_write(res, reply, cfg, sidecar_ready);
         }
         WriteCommand::ResetBitmap {

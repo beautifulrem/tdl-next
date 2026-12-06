@@ -1,6 +1,6 @@
 use std::sync::atomic::AtomicU64;
 
-use rusqlite::{Connection, params};
+use rusqlite::{Connection, OptionalExtension, params};
 use tdl_core::{MediaDescriptor, Namespace, TransferId, TransferState, TransferTask};
 
 use super::{OverlayMap, SeqGuard};
@@ -196,8 +196,13 @@ pub(super) fn update_task_state_tx(
 }
 
 /// Replaces a task's media descriptor and total size, and its `.part` header CRC-32 when one is
-/// given, without touching its state, retry bookkeeping or chunk bitmap. A missing task is not an
-/// error: there is nothing to update.
+/// given, without touching its state or retry bookkeeping. When `total_size` changes, the chunk
+/// bitmap is reset to match the new size atomically; otherwise existing progress is preserved.
+/// A missing task is not an error: there is nothing to update.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "internal writer transaction helper taking connection, task update fields, and overlay sync primitives"
+)]
 pub(super) fn update_task_media_tx(
     conn: &mut Connection,
     id: TransferId,
@@ -205,22 +210,56 @@ pub(super) fn update_task_media_tx(
     total_size: u64,
     part_header_crc32: Option<u32>,
     now_ms: i64,
+    overlay: &OverlayMap,
+    flush_seq: &AtomicU64,
 ) -> Result<(), StorageError> {
+    let id_str = id.to_string();
     let media_json = serde_json::to_string(media)
         .map_err(|e| StorageError::Sqlite(format!("serialize media_json: {e}")))?;
     let total_size_i64 = u64_to_i64(total_size, "total_size")?;
     let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-    tx.prepare_cached(
-        "UPDATE tasks SET media_json = ?1, total_size = ?2, updated_at_ms = ?3 WHERE id = ?4;",
-    )?
-    .execute(params![media_json, total_size_i64, now_ms, id.to_string()])?;
-    if let Some(crc) = part_header_crc32 {
-        tx.prepare_cached(
-            "UPDATE chunk_bitmaps SET part_header_crc32 = ?1, updated_at_ms = ?2 WHERE task_id = ?3;",
+    let updated = tx
+        .prepare_cached(
+            "UPDATE tasks SET media_json = ?1, total_size = ?2, updated_at_ms = ?3 WHERE id = ?4;",
         )?
-        .execute(params![i64::from(crc), now_ms, id.to_string()])?;
+        .execute(params![media_json, total_size_i64, now_ms, &id_str])?;
+    let mut cleared_overlay = false;
+    if updated > 0 {
+        let existing_size: Option<i64> = tx
+            .prepare_cached("SELECT total_size FROM chunk_bitmaps WHERE task_id = ?1;")?
+            .query_row(params![&id_str], |row| row.get(0))
+            .optional()?;
+        if existing_size != Some(total_size_i64) {
+            tx.prepare_cached(
+                "UPDATE chunk_bitmaps
+                 SET total_size = ?1,
+                     completed_bytes = 0,
+                     compact_ranges = ?2,
+                     part_header_crc32 = ?3,
+                     updated_at_ms = ?4
+                 WHERE task_id = ?5;",
+            )?
+            .execute(params![
+                total_size_i64,
+                Vec::<u8>::new(),
+                part_header_crc32.map(i64::from),
+                now_ms,
+                &id_str
+            ])?;
+            cleared_overlay = true;
+        } else if let Some(crc) = part_header_crc32 {
+            tx.prepare_cached(
+                "UPDATE chunk_bitmaps SET part_header_crc32 = ?1, updated_at_ms = ?2 WHERE task_id = ?3;",
+            )?
+            .execute(params![i64::from(crc), now_ms, &id_str])?;
+        }
     }
+    let _seq_guard = cleared_overlay.then(|| SeqGuard::begin(flush_seq));
     tx.commit()?;
+    if cleared_overlay {
+        let mut guard = overlay.write().unwrap_or_else(|p| p.into_inner());
+        guard.remove(&id);
+    }
     Ok(())
 }
 
@@ -232,25 +271,21 @@ pub(super) fn reset_bitmap_tx(
     overlay: &OverlayMap,
     flush_seq: &AtomicU64,
 ) -> Result<(), StorageError> {
+    let task_id_str = task_id.to_string();
     let total_i64 = u64_to_i64(total_size, "total_size")?;
     let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-    {
-        let mut stmt = tx.prepare_cached(
-            "UPDATE chunk_bitmaps
-             SET total_size = ?1,
-                 completed_bytes = 0,
-                 compact_ranges = ?2,
-                 part_header_crc32 = NULL,
-                 updated_at_ms = ?3
-             WHERE task_id = ?4;",
-        )?;
-        stmt.execute(params![
-            total_i64,
-            Vec::<u8>::new(),
-            now_ms,
-            task_id.to_string()
-        ])?;
-    }
+    tx.prepare_cached("UPDATE tasks SET total_size = ?1, updated_at_ms = ?2 WHERE id = ?3;")?
+        .execute(params![total_i64, now_ms, &task_id_str])?;
+    tx.prepare_cached(
+        "UPDATE chunk_bitmaps
+         SET total_size = ?1,
+             completed_bytes = 0,
+             compact_ranges = ?2,
+             part_header_crc32 = NULL,
+             updated_at_ms = ?3
+         WHERE task_id = ?4;",
+    )?
+    .execute(params![total_i64, Vec::<u8>::new(), now_ms, &task_id_str])?;
     let _seq_guard = SeqGuard::begin(flush_seq);
     tx.commit()?;
     let mut guard = overlay.write().unwrap_or_else(|p| p.into_inner());

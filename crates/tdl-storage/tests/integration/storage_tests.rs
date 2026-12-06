@@ -638,6 +638,30 @@ async fn update_task_media_leaves_state_retry_fields_and_bitmap_alone() {
         .expect("row");
     assert_eq!(crc, Some(0xBBBB));
 
+    // Direct size change via update_task_media (without prior reset_bitmap) must keep
+    // tasks.total_size and chunk_bitmaps.total_size synchronized and readable.
+    storage
+        .mark_chunk_done(task.id, 16_384, 0, 8192, None, 165)
+        .await
+        .expect("mark before shrink");
+    storage
+        .update_task_media(task.id, &document_media(5, 4096), 4096, Some(0xCCCC), 168)
+        .await
+        .expect("shrink media directly");
+    let shrunk = storage
+        .get_task(task.id)
+        .await
+        .expect("get shrunk")
+        .expect("task");
+    assert_eq!(shrunk.bitmap.total_size(), 4096);
+    assert_eq!(shrunk.bitmap.completed_bytes(), 0);
+    let (_, crc) = storage
+        .get_bitmap_with_crc(task.id)
+        .await
+        .expect("bitmap shrunk")
+        .expect("row");
+    assert_eq!(crc, Some(0xCCCC));
+
     // A task that is gone is skipped.
     storage
         .update_task_media(

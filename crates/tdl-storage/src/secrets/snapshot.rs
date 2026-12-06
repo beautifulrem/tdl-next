@@ -1,4 +1,5 @@
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::net::{Ipv4Addr, Ipv6Addr, SocketAddrV4, SocketAddrV6};
 
 use tdl_core::{AppProfile, Namespace};
 use tdl_protocol::{
@@ -104,10 +105,12 @@ fn rehydrate_session_snapshot(
     meta: SessionNonSecretMetadata,
 ) -> Result<SessionSnapshot, StorageError> {
     let mut dc_options = Vec::new();
+    let mut seen_dcs = HashSet::new();
     let mut media_only_endpoints = HashMap::new();
     let mut cdn_endpoints = HashMap::new();
 
     for ep in meta.dc_endpoints {
+        seen_dcs.insert(ep.dc_id);
         let addrs = ep.parse_addrs("", StorageError::DatabaseCorrupted)?;
         let (ipv4, ipv6) = (addrs.ipv4, addrs.ipv6);
         if let Some(addr) = addrs.media_only {
@@ -129,6 +132,20 @@ fn rehydrate_session_snapshot(
                 ipv4,
                 ipv6,
                 auth_key_hex,
+            });
+        }
+    }
+
+    // Preserve any auth keys whose DC has no explicit endpoint row in SQLite (e.g. a backup
+    // imported with keys and empty `dc_endpoints`); `TdlSession::from_snapshot` merges them onto
+    // the default DC endpoints.
+    for (&dc_id, key) in &creds.dc_auth_keys {
+        if !seen_dcs.contains(&dc_id) {
+            dc_options.push(SnapshotDcOption {
+                id: dc_id,
+                ipv4: SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, 0),
+                ipv6: SocketAddrV6::new(Ipv6Addr::UNSPECIFIED, 0, 0, 0),
+                auth_key_hex: Some(encode_hex_lower(&key[..])),
             });
         }
     }
@@ -378,5 +395,30 @@ mod tests {
         ));
         committed.expect("SQLite purge must outlive the caller");
         storage.shutdown().await.expect("shutdown");
+    }
+
+    #[test]
+    fn rehydrate_preserves_auth_keys_without_dc_endpoint_rows() {
+        let mut dc_auth_keys = BTreeMap::new();
+        dc_auth_keys.insert(2, Zeroizing::new([0xAB; 256]));
+        let creds = AccountCredentials {
+            namespace: Namespace::default(),
+            user_id: None,
+            app_id: 123,
+            app_hash: Zeroizing::new("hash".to_string()),
+            app_kind: "desktop".to_string(),
+            dc_auth_keys,
+            proxy_password: None,
+        };
+        let meta = SessionNonSecretMetadata {
+            home_dc: 2,
+            dc_endpoints: Vec::new(),
+            updates_state: SnapshotUpdatesState::default(),
+            peers: Vec::new(),
+        };
+        let snap = rehydrate_session_snapshot(&creds, meta).expect("rehydrate");
+        assert_eq!(snap.dc_options.len(), 1);
+        assert_eq!(snap.dc_options[0].id, 2);
+        assert!(snap.dc_options[0].auth_key_hex.is_some());
     }
 }

@@ -250,7 +250,7 @@ fn word_pixels() -> Vec<Vec<u8>> {
 }
 
 impl Banner {
-    /// Width of the word block including its shadow.
+    #[cfg(test)]
     fn word_width() -> u16 {
         u16::try_from(word_pixels()[0].len()).unwrap_or(u16::MAX)
     }
@@ -258,7 +258,8 @@ impl Banner {
     /// Lays the banner out across `width` columns, or `None` when the word does not fit.
     /// The left hatching is dropped first on narrow terminals.
     pub fn new(width: u16, label: &str, version: &str, subtitle: &str) -> Option<Self> {
-        let ww = Self::word_width();
+        let px = word_pixels();
+        let ww = u16::try_from(px[0].len()).unwrap_or(u16::MAX);
         let left = if width >= HATCH_LEFT + 2 * MARGIN + ww + 4 {
             HATCH_LEFT + MARGIN
         } else if width >= ww + 2 {
@@ -273,7 +274,6 @@ impl Banner {
                 cells.push(BannerCell { x, y, ch, ink });
             }
         };
-        let px = word_pixels();
         for y in 0..4u16 {
             for x in 0..ww {
                 let (top, bottom) = (

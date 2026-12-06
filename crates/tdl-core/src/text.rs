@@ -98,7 +98,7 @@ pub fn pad_to_width(s: &str, target_width: usize) -> String {
     let mut out = truncate_to_width(s, target_width);
     let current = display_width(&out);
     if current < target_width {
-        out.push_str(&" ".repeat(target_width - current));
+        out.extend(std::iter::repeat_n(' ', target_width - current));
     }
     out
 }
@@ -206,11 +206,11 @@ pub fn format_rate(bytes_per_sec: u64) -> String {
 /// `100%`, and capped at 100. With `total == 0` (size unknown) it is 100 once `complete`
 /// and 0 before.
 pub fn percent(done: u64, total: u64, complete: bool) -> u64 {
-    match done.saturating_mul(100).checked_div(total) {
-        Some(p) => p.min(100),
-        None if complete => 100,
-        None => 0,
+    if total == 0 {
+        return if complete { 100 } else { 0 };
     }
+    let pct = (u128::from(done) * 100) / u128::from(total);
+    u64::try_from(pct.min(100)).unwrap_or(100)
 }
 
 #[cfg(test)]
@@ -225,6 +225,8 @@ mod tests {
         assert_eq!(percent(300, 200, false), 100);
         assert_eq!(percent(0, 0, false), 0);
         assert_eq!(percent(0, 0, true), 100);
+        assert_eq!(percent(u64::MAX / 2, u64::MAX, false), 49);
+        assert_eq!(percent(u64::MAX, u64::MAX, false), 100);
     }
 
     #[test]

@@ -219,6 +219,10 @@ fn stage_chunk_done(
     upd: ChunkDoneUpdate,
 ) -> Result<bool, StorageError> {
     if let Some(entry) = pending.get_mut(&upd.task_id) {
+        if entry.bitmap.total_size() != upd.total_size {
+            entry.bitmap = ChunkBitmap::new(upd.total_size);
+            entry.part_header_crc32 = None;
+        }
         entry.bitmap.mark_range_done(upd.offset, upd.len)?;
         if let Some(crc) = upd.part_header_crc32 {
             entry.part_header_crc32 = Some(crc);

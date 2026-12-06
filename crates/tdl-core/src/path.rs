@@ -1,4 +1,4 @@
-use std::fs::File;
+use std::fs::{File, OpenOptions};
 use std::io::ErrorKind;
 use std::path::{Component, Path, PathBuf};
 
@@ -204,9 +204,7 @@ impl SafePath {
         base_dir: &Path,
         rel_path: &Path,
     ) -> Result<Self, CoreError> {
-        if !base_dir.exists() {
-            std::fs::create_dir_all(base_dir)?;
-        }
+        std::fs::create_dir_all(base_dir)?;
         Self::resolve_contained(base_dir, rel_path)
     }
 
@@ -295,7 +293,11 @@ impl SafePath {
     pub fn open_staged_new(&self) -> Result<File, CoreError> {
         self.create_parent_dirs_checked()?;
         self.reverify()?;
-        Ok(File::create_new(&self.resolved_path)?)
+        Ok(OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create_new(true)
+            .open(&self.resolved_path)?)
     }
 }
 
@@ -604,6 +606,20 @@ mod tests {
             sanitize_filename_component("CON\u{202E}", 1).expect("reserved fallback"),
             "_"
         );
+    }
+
+    #[test]
+    fn open_staged_new_supports_read_and_write() {
+        use std::io::{Read, Seek, SeekFrom, Write};
+
+        let tmp = tempdir().expect("tempdir");
+        let sp = SafePath::resolve_contained(tmp.path(), Path::new("sub/file.part")).expect("safe");
+        let mut f = sp.open_staged_new().expect("open_staged_new");
+        f.write_all(b"hello").expect("write");
+        f.seek(SeekFrom::Start(0)).expect("seek");
+        let mut buf = Vec::new();
+        f.read_to_end(&mut buf).expect("read");
+        assert_eq!(buf, b"hello");
     }
 
     proptest! {

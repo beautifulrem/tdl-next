@@ -12,7 +12,7 @@ use tdl_protocol::SnapshotUpdatesState;
 use zeroize::{Zeroize as _, Zeroizing};
 
 use crate::error::StorageError;
-use crate::fs_sec::{atomic_write_secure, symlink_metadata_stable};
+use crate::fs_sec::{atomic_write_user_file, symlink_metadata_stable};
 use crate::handle::StorageHandle;
 use crate::models::{CachedPeerRecord, DcEndpointRecord, NamespaceRecord};
 use crate::queries::{query_all_namespaces, query_dc_endpoints, query_peers, query_updates_state};
@@ -306,9 +306,9 @@ impl BackupManager {
             out.extend_from_slice(&salt);
             out.extend_from_slice(&nonce_bytes);
             out.extend_from_slice(&ciphertext);
-            atomic_write_secure(dst, &out)
+            atomic_write_user_file(dst, &out)
         } else {
-            atomic_write_secure(dst, &compressed)
+            atomic_write_user_file(dst, &compressed)
         }
     }
 
@@ -772,5 +772,52 @@ mod tests {
         assert_eq!(record.api_id, Some(creds.app_id));
         assert_eq!(record.secret_ref, Some(secrets.secret_ref_for(&ns)));
         storage.shutdown().await.expect("shutdown");
+    }
+
+    #[test]
+    fn write_backup_preserves_parent_dir_mode_and_allows_symlinked_parent() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let out_dir = dir.path().join("exports");
+        std::fs::create_dir(&out_dir).expect("mkdir");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&out_dir, std::fs::Permissions::from_mode(0o755))
+                .expect("chmod 755");
+        }
+        let bundle = BackupManager::parse_bundle_json(br#"{"version": 1, "namespaces": {}}"#)
+            .expect("bundle");
+        let opts = BackupOptions::default();
+        let dst = out_dir.join("out.backup.tdln");
+        BackupManager::write_backup(&bundle, &dst, &opts).expect("write backup");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let parent_mode = std::fs::metadata(&out_dir)
+                .expect("parent meta")
+                .permissions()
+                .mode()
+                & 0o777;
+            assert_eq!(parent_mode, 0o755, "parent dir mode must not be tightened");
+            let file_mode = std::fs::metadata(&dst)
+                .expect("file meta")
+                .permissions()
+                .mode()
+                & 0o777;
+            assert_eq!(file_mode, 0o600, "backup file must remain 0600");
+
+            let sym_dir = dir.path().join("tmp-link");
+            std::os::unix::fs::symlink(&out_dir, &sym_dir).expect("symlink dir");
+            let sym_dst = sym_dir.join("via-symlink.backup.tdln");
+            BackupManager::write_backup(&bundle, &sym_dst, &opts)
+                .expect("symlinked ancestor dir must be allowed");
+
+            let sym_file = out_dir.join("target-link.backup.tdln");
+            std::os::unix::fs::symlink(&dst, &sym_file).expect("symlink file");
+            assert!(
+                BackupManager::write_backup(&bundle, &sym_file, &opts).is_err(),
+                "symlink at target file must still be rejected"
+            );
+        }
     }
 }
