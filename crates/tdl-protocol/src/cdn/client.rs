@@ -218,13 +218,29 @@ impl CdnClient {
         home_dc: i32,
         redirect: &CdnRedirectInfo,
         master_dc_id: i32,
-        cdn_addr: SocketAddr,
+        cdn_addr: Option<SocketAddr>,
         proxy_url: Option<&str>,
         offset: u64,
         limit: i32,
         precise: bool,
     ) -> Result<DownloadChunk, ProtocolError> {
         validate_download_chunk(offset, limit, precise)?;
+        let Some(cdn_addr) = cdn_addr else {
+            let Some(ref loc) = redirect.location else {
+                return Err(ProtocolError::NotFound(format!(
+                    "no CDN endpoint for DC {}",
+                    redirect.dc_id
+                )));
+            };
+            tracing::warn!(
+                dc_id = redirect.dc_id,
+                master_dc_id,
+                offset,
+                "no CDN endpoint for redirected DC; falling back to master DC"
+            );
+            return fetch_from_master_dc(lane_pool, master_dc_id, loc, offset, limit, precise)
+                .await;
+        };
         let ctx = CdnFetchCtx {
             client: self,
             main_handle,

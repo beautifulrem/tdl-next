@@ -112,12 +112,10 @@ impl MediaPool for GrammersBackend {
                 .await
                 .map_err(|e| tag_flood_dc(e, home_dc))?;
         }
-        let table = self.session.dc_endpoint_table();
-        let cdn_addr = table
-            .cdn_addr(redirect.dc_id, self.config.use_ipv6)
-            .ok_or_else(|| {
-                ProtocolError::NotFound(format!("no CDN endpoint for DC {}", redirect.dc_id))
-            })?;
+        let cdn_addr = self
+            .session
+            .dc_endpoint_table()
+            .cdn_addr(redirect.dc_id, self.config.use_ipv6);
         let handle = self.main.read().await.handle.clone();
         let proxy_url = self.proxy_url.read().await.clone();
         self.cdn_client

@@ -21,7 +21,10 @@ pub(super) async fn handle_socks5_client(
     connect_timeout: Option<Duration>,
 ) -> Result<(), ProtocolError> {
     const DEFAULT_BRIDGE_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
-    let handshake_timeout = Some(connect_timeout.unwrap_or(DEFAULT_BRIDGE_HANDSHAKE_TIMEOUT));
+    let handshake_timeout = Some(crate::timeout::capped(
+        connect_timeout,
+        DEFAULT_BRIDGE_HANDSHAKE_TIMEOUT,
+    ));
     let target_authority = with_timeout(
         handshake_timeout,
         read_socks5_connect_request(&mut client, expected_user, expected_pass),

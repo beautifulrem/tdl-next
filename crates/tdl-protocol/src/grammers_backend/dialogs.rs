@@ -299,17 +299,18 @@ impl GrammersBackend {
                     else {
                         break;
                     };
-                    let step = if !batch.participants.is_empty() {
-                        batch.participants.len()
-                    } else {
-                        batch.users.len()
-                    };
-                    push_new_users(batch.users, &mut seen_user_ids, &mut out);
+                    let count = batch.count;
+                    let step = push_channel_participants(batch, &mut seen_user_ids, &mut out);
                     if step == 0 {
                         break;
                     }
-                    offset = offset.saturating_add(step as i32);
-                    if (offset as usize) >= batch.count.max(0) as usize {
+                    let Some(next_offset) =
+                        i32::try_from(step).ok().and_then(|s| offset.checked_add(s))
+                    else {
+                        break;
+                    };
+                    offset = next_offset;
+                    if (offset as usize) >= count.max(0) as usize {
                         break;
                     }
                 }
@@ -436,8 +437,8 @@ fn top_message_date(messages: &[tl::enums::Message], peer: &PeerRefData, id: i32
 
 /// Appends a [`UserSummary`] for every full `User` in `users` whose id was not seen yet.
 fn push_new_users(
-    users: Vec<tl::enums::User>,
-    seen_user_ids: &mut std::collections::HashSet<i64>,
+    users: impl IntoIterator<Item = tl::enums::User>,
+    seen_user_ids: &mut HashSet<i64>,
     out: &mut Vec<UserSummary>,
 ) {
     for u in users {
@@ -457,6 +458,53 @@ fn push_new_users(
     }
 }
 
+fn channel_participant_user_id(part: &tl::enums::ChannelParticipant) -> Option<i64> {
+    match part {
+        tl::enums::ChannelParticipant::Participant(p) => Some(p.user_id),
+        tl::enums::ChannelParticipant::ParticipantSelf(p) => Some(p.user_id),
+        tl::enums::ChannelParticipant::Creator(p) => Some(p.user_id),
+        tl::enums::ChannelParticipant::Admin(p) => Some(p.user_id),
+        tl::enums::ChannelParticipant::Banned(p) => match &p.peer {
+            tl::enums::Peer::User(u) => Some(u.user_id),
+            _ => None,
+        },
+        tl::enums::ChannelParticipant::Left(p) => match &p.peer {
+            tl::enums::Peer::User(u) => Some(u.user_id),
+            _ => None,
+        },
+    }
+}
+
+/// Filters `batch.users` against `batch.participants` so auxiliary users (such as
+/// `kicked_by`, `promoted_by`, or `inviter_id`) are never reported as members, and
+/// returns the participant count used to advance the server pagination offset.
+fn push_channel_participants(
+    batch: tl::types::channels::ChannelParticipants,
+    seen_user_ids: &mut HashSet<i64>,
+    out: &mut Vec<UserSummary>,
+) -> usize {
+    let step = batch.participants.len();
+    if step == 0 {
+        return 0;
+    }
+    let participant_ids: HashSet<i64> = batch
+        .participants
+        .iter()
+        .filter_map(channel_participant_user_id)
+        .collect();
+    if !participant_ids.is_empty() {
+        push_new_users(
+            batch.users.into_iter().filter(|u| match u {
+                tl::enums::User::User(user) => participant_ids.contains(&user.id),
+                tl::enums::User::Empty(_) => false,
+            }),
+            seen_user_ids,
+            out,
+        );
+    }
+    step
+}
+
 /// Applies `ParticipantFilter` client-side to a basic group's `messages.getFullChat` response.
 fn filter_chat_users(
     full: tl::types::messages::ChatFull,
@@ -464,27 +512,45 @@ fn filter_chat_users(
     seen_user_ids: &mut HashSet<i64>,
     out: &mut Vec<UserSummary>,
 ) {
+    if matches!(
+        filter,
+        ParticipantFilter::Kicked { .. } | ParticipantFilter::Banned { .. }
+    ) {
+        return;
+    }
+    let admins_only = matches!(filter, ParticipantFilter::Admins);
+    let allowed_ids: HashSet<i64> = match full.full_chat {
+        tl::enums::ChatFull::Full(chat_full) => match chat_full.participants {
+            tl::enums::ChatParticipants::Participants(p) => p
+                .participants
+                .into_iter()
+                .filter_map(|part| match part {
+                    tl::enums::ChatParticipant::Creator(c) => Some(c.user_id),
+                    tl::enums::ChatParticipant::Admin(a) => Some(a.user_id),
+                    tl::enums::ChatParticipant::Participant(u) => {
+                        (!admins_only).then_some(u.user_id)
+                    }
+                })
+                .collect(),
+            tl::enums::ChatParticipants::Forbidden(_) => HashSet::new(),
+        },
+        _ => HashSet::new(),
+    };
+    if allowed_ids.is_empty() {
+        return;
+    }
     let mut users = Vec::new();
-    push_new_users(full.users, seen_user_ids, &mut users);
+    push_new_users(
+        full.users.into_iter().filter(|u| match u {
+            tl::enums::User::User(user) => allowed_ids.contains(&user.id),
+            tl::enums::User::Empty(_) => false,
+        }),
+        seen_user_ids,
+        &mut users,
+    );
     match filter {
-        ParticipantFilter::Default | ParticipantFilter::Recent => out.extend(users),
-        ParticipantFilter::Admins => {
-            let admin_ids: HashSet<i64> = match full.full_chat {
-                tl::enums::ChatFull::Full(chat_full) => match chat_full.participants {
-                    tl::enums::ChatParticipants::Participants(p) => p
-                        .participants
-                        .into_iter()
-                        .filter_map(|part| match part {
-                            tl::enums::ChatParticipant::Creator(c) => Some(c.user_id),
-                            tl::enums::ChatParticipant::Admin(a) => Some(a.user_id),
-                            tl::enums::ChatParticipant::Participant(_) => None,
-                        })
-                        .collect(),
-                    tl::enums::ChatParticipants::Forbidden(_) => HashSet::new(),
-                },
-                _ => HashSet::new(),
-            };
-            out.extend(users.into_iter().filter(|u| admin_ids.contains(&u.id)));
+        ParticipantFilter::Default | ParticipantFilter::Recent | ParticipantFilter::Admins => {
+            out.extend(users);
         }
         ParticipantFilter::Bots => {
             out.extend(users.into_iter().filter(|u| u.is_bot));
@@ -667,5 +733,244 @@ mod tests {
         assert_eq!(chan_summary.peer.kind, PeerIdKind::Channel);
         assert_eq!(chan_summary.title, "Broadcast Channel");
         assert!(chan_summary.noforwards);
+    }
+
+    fn test_tl_user(id: i64, username: &str, bot: bool) -> tl::enums::User {
+        tl::enums::User::User(tl::types::User {
+            is_self: false,
+            contact: false,
+            mutual_contact: false,
+            deleted: false,
+            bot,
+            bot_chat_history: false,
+            bot_nochats: false,
+            verified: false,
+            restricted: false,
+            min: false,
+            bot_inline_geo: false,
+            support: false,
+            scam: false,
+            apply_min_photo: false,
+            fake: false,
+            bot_attach_menu: false,
+            premium: false,
+            attach_menu_enabled: false,
+            bot_can_edit: false,
+            close_friend: false,
+            stories_hidden: false,
+            stories_unavailable: true,
+            contact_require_premium: false,
+            bot_business: false,
+            bot_has_main_app: false,
+            bot_forum_view: false,
+            bot_forum_can_manage_topics: false,
+            bot_can_manage_bots: false,
+            bot_guestchat: false,
+            bot_guard: false,
+            bot_forum_sidebar: false,
+            id,
+            access_hash: Some(id * 10),
+            first_name: Some(username.to_string()),
+            last_name: None,
+            username: Some(username.to_string()),
+            phone: None,
+            photo: None,
+            status: None,
+            bot_info_version: None,
+            restriction_reason: None,
+            bot_inline_placeholder: None,
+            lang_code: None,
+            emoji_status: None,
+            usernames: None,
+            stories_max_id: None,
+            color: None,
+            profile_color: None,
+            bot_active_users: None,
+            bot_verification_icon: None,
+            send_paid_messages_stars: None,
+            linked_community_id: None,
+        })
+    }
+
+    fn test_banned_rights() -> tl::enums::ChatBannedRights {
+        tl::enums::ChatBannedRights::Rights(tl::types::ChatBannedRights {
+            view_messages: true,
+            send_messages: false,
+            send_media: false,
+            send_stickers: false,
+            send_gifs: false,
+            send_games: false,
+            send_inline: false,
+            embed_links: false,
+            send_polls: false,
+            change_info: false,
+            invite_users: false,
+            pin_messages: false,
+            manage_topics: false,
+            send_photos: false,
+            send_videos: false,
+            send_roundvideos: false,
+            send_audios: false,
+            send_voices: false,
+            send_docs: false,
+            send_plain: false,
+            edit_rank: false,
+            send_reactions: false,
+            manage_linked_peers: false,
+            until_date: 0,
+        })
+    }
+
+    fn test_messages_chat_full(
+        participants: tl::enums::ChatParticipants,
+        users: Vec<tl::enums::User>,
+    ) -> tl::types::messages::ChatFull {
+        tl::types::messages::ChatFull {
+            full_chat: tl::enums::ChatFull::Full(tl::types::ChatFull {
+                can_set_username: false,
+                has_scheduled: false,
+                translations_disabled: false,
+                has_welcome_messages: false,
+                id: 50,
+                about: String::new(),
+                participants,
+                chat_photo: None,
+                notify_settings: tl::enums::PeerNotifySettings::Settings(
+                    tl::types::PeerNotifySettings {
+                        show_previews: None,
+                        silent: None,
+                        mute_until: None,
+                        ios_sound: None,
+                        android_sound: None,
+                        other_sound: None,
+                        stories_muted: None,
+                        stories_hide_sender: None,
+                        stories_ios_sound: None,
+                        stories_android_sound: None,
+                        stories_other_sound: None,
+                    },
+                ),
+                exported_invite: None,
+                bot_info: None,
+                pinned_msg_id: None,
+                folder_id: None,
+                call: None,
+                ttl_period: None,
+                groupcall_default_join_as: None,
+                theme_emoticon: None,
+                requests_pending: None,
+                recent_requesters: None,
+                available_reactions: None,
+                reactions_limit: None,
+            }),
+            chats: Vec::new(),
+            users,
+        }
+    }
+
+    #[test]
+    fn channel_participants_exclude_auxiliary_users_and_step_by_participants() {
+        let batch = tl::types::channels::ChannelParticipants {
+            count: 2,
+            participants: vec![
+                tl::enums::ChannelParticipant::Banned(tl::types::ChannelParticipantBanned {
+                    left: true,
+                    peer: tl::enums::Peer::User(tl::types::PeerUser { user_id: 10 }),
+                    kicked_by: 99,
+                    date: 100,
+                    banned_rights: test_banned_rights(),
+                    rank: None,
+                }),
+                tl::enums::ChannelParticipant::Left(tl::types::ChannelParticipantLeft {
+                    peer: tl::enums::Peer::Channel(tl::types::PeerChannel { channel_id: 500 }),
+                }),
+            ],
+            chats: Vec::new(),
+            users: vec![
+                test_tl_user(10, "banned_member", false),
+                test_tl_user(99, "admin_kicker", false),
+            ],
+        };
+        let mut seen = HashSet::new();
+        let mut out = Vec::new();
+        let step = push_channel_participants(batch, &mut seen, &mut out);
+        assert_eq!(step, 2);
+        assert_eq!(out.iter().map(|u| u.id).collect::<Vec<_>>(), vec![10]);
+
+        let empty_batch = tl::types::channels::ChannelParticipants {
+            count: 2,
+            participants: Vec::new(),
+            chats: Vec::new(),
+            users: vec![test_tl_user(77, "stray_aux", false)],
+        };
+        let step = push_channel_participants(empty_batch, &mut seen, &mut out);
+        assert_eq!(step, 0);
+        assert_eq!(out.iter().map(|u| u.id).collect::<Vec<_>>(), vec![10]);
+    }
+
+    #[test]
+    fn filter_chat_users_enforces_membership_and_forbidden_participants() {
+        let users = vec![
+            test_tl_user(1, "creator", false),
+            test_tl_user(2, "member_bot", true),
+            test_tl_user(3, "aux_nonmember_bot", true),
+        ];
+        let participants = tl::enums::ChatParticipants::Participants(tl::types::ChatParticipants {
+            chat_id: 50,
+            participants: vec![
+                tl::enums::ChatParticipant::Creator(tl::types::ChatParticipantCreator {
+                    user_id: 1,
+                    rank: None,
+                }),
+                tl::enums::ChatParticipant::Participant(tl::types::ChatParticipant {
+                    user_id: 2,
+                    inviter_id: 3,
+                    date: 100,
+                    rank: None,
+                }),
+            ],
+            version: 1,
+        });
+
+        let mut out = Vec::new();
+        filter_chat_users(
+            test_messages_chat_full(participants.clone(), users.clone()),
+            &ParticipantFilter::Default,
+            &mut HashSet::new(),
+            &mut out,
+        );
+        assert_eq!(out.iter().map(|u| u.id).collect::<Vec<_>>(), vec![1, 2]);
+
+        let mut bots = Vec::new();
+        filter_chat_users(
+            test_messages_chat_full(participants.clone(), users.clone()),
+            &ParticipantFilter::Bots,
+            &mut HashSet::new(),
+            &mut bots,
+        );
+        assert_eq!(bots.iter().map(|u| u.id).collect::<Vec<_>>(), vec![2]);
+
+        let mut admins = Vec::new();
+        filter_chat_users(
+            test_messages_chat_full(participants, users.clone()),
+            &ParticipantFilter::Admins,
+            &mut HashSet::new(),
+            &mut admins,
+        );
+        assert_eq!(admins.iter().map(|u| u.id).collect::<Vec<_>>(), vec![1]);
+
+        let forbidden =
+            tl::enums::ChatParticipants::Forbidden(tl::types::ChatParticipantsForbidden {
+                chat_id: 50,
+                self_participant: None,
+            });
+        let mut forbidden_out = Vec::new();
+        filter_chat_users(
+            test_messages_chat_full(forbidden, users),
+            &ParticipantFilter::Default,
+            &mut HashSet::new(),
+            &mut forbidden_out,
+        );
+        assert!(forbidden_out.is_empty());
     }
 }
