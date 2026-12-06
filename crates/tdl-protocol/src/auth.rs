@@ -6,7 +6,7 @@ use grammers_crypto::two_factor_auth::{calculate_2fa, check_p_and_g};
 use grammers_mtsender::{InvocationError, SenderPoolHandle};
 use grammers_tl_types as tl;
 use serde::{Deserialize, Serialize};
-use zeroize::Zeroize;
+use zeroize::Zeroizing;
 
 use crate::cdn::{RsaPublicKeyEntry, ensure_dc_auth_key};
 use crate::error::ProtocolError;
@@ -125,9 +125,15 @@ pub(crate) async fn request_login_code_rpc(
         match invoke_dc_raw_with_timeout(handle, home_dc, &req, preauth.reconnect_timeout).await {
             Ok(res) => res,
             Err(InvocationError::Rpc(rpc)) if rpc.code == 303 => {
-                let new_dc = rpc.value.ok_or_else(|| {
-                    ProtocolError::ProtocolViolation("PHONE_MIGRATE without DC id".to_string())
-                })? as i32;
+                let new_dc = rpc
+                    .value
+                    .and_then(|v| i32::try_from(v).ok())
+                    .filter(|&dc| dc > 0)
+                    .ok_or_else(|| {
+                        ProtocolError::ProtocolViolation(
+                            "PHONE_MIGRATE without valid positive DC id".to_string(),
+                        )
+                    })?;
                 let timeout = preauth.reconnect_timeout;
                 migrate_home_dc(handle, session, home_dc, new_dc, true, preauth).await?;
                 invoke_dc_with_timeout(handle, new_dc, &req, timeout).await?
@@ -249,10 +255,10 @@ pub(crate) async fn check_password_rpc(
     let g_val = *g;
     let g_b_owned = g_b.clone();
     let secure_random = pwd.secure_random.clone();
-    let mut pw_owned = password.to_vec();
+    let pw_owned = Zeroizing::new(password.to_vec());
     let needs_validation = !initial_valid;
     let (m1, g_a) = tokio::task::spawn_blocking(move || {
-        let res = if needs_validation && !check_p_and_g(&p_owned, &g_val) {
+        if needs_validation && !check_p_and_g(&p_owned, &g_val) {
             Err(ProtocolError::ProtocolViolation(
                 "invalid 2FA DH parameters from server".to_string(),
             ))
@@ -266,9 +272,7 @@ pub(crate) async fn check_password_rpc(
                 secure_random,
                 &pw_owned,
             ))
-        };
-        pw_owned.zeroize();
-        res
+        }
     })
     .await
     .map_err(|e| ProtocolError::ProtocolViolation(format!("2FA SRP task panicked: {e}")))??;

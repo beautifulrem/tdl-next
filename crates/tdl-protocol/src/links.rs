@@ -240,7 +240,7 @@ fn parse_tg_uri(url: &Url, raw: &str) -> Result<ParsedLink, ProtocolError> {
                 ProtocolError::InvalidLink(format!("tg://resolve missing 'domain' in '{raw}'"))
             })?;
             (
-                LinkTarget::Username(clean_username(&raw_username, raw)?),
+                LinkTarget::Username(clean_peer_username(&raw_username, raw)?),
                 "resolve",
             )
         }
@@ -312,7 +312,7 @@ fn parse_http_tme(url: &Url, normalized: &str, raw: &str) -> Result<ParsedLink, 
             rest,
         ),
         ["s", user, rest @ ..] if matches!(rest.len(), 1 | 2) => {
-            (LinkTarget::Username(clean_username(user, raw)?), rest)
+            (LinkTarget::Username(clean_peer_username(user, raw)?), rest)
         }
         [user, rest @ ..] if matches!(rest.len(), 1 | 2) => {
             if rest.len() == 1 && (*user == "c" || *user == "s") {
@@ -320,7 +320,7 @@ fn parse_http_tme(url: &Url, normalized: &str, raw: &str) -> Result<ParsedLink, 
                     "missing message ID in '{raw}'"
                 )));
             }
-            (LinkTarget::Username(clean_username(user, raw)?), rest)
+            (LinkTarget::Username(clean_peer_username(user, raw)?), rest)
         }
         _ => {
             return Err(ProtocolError::InvalidLink(format!(
@@ -340,18 +340,13 @@ fn parse_http_tme(url: &Url, normalized: &str, raw: &str) -> Result<ParsedLink, 
     })
 }
 
-fn clean_username(raw_user: &str, raw_url: &str) -> Result<String, ProtocolError> {
+fn clean_peer_username(raw_user: &str, raw_url: &str) -> Result<String, ProtocolError> {
     let cleaned = raw_user.trim_start_matches('@');
     if cleaned.is_empty() {
         return Err(ProtocolError::InvalidLink(format!(
             "empty username in '{raw_url}'"
         )));
     }
-    Ok(cleaned.to_string())
-}
-
-fn clean_peer_username(raw_user: &str, raw_url: &str) -> Result<String, ProtocolError> {
-    let cleaned = clean_username(raw_user, raw_url)?;
     let lower = cleaned.to_ascii_lowercase();
     if matches!(
         lower.as_str(),
@@ -370,7 +365,7 @@ fn clean_peer_username(raw_user: &str, raw_url: &str) -> Result<String, Protocol
             "invalid peer username '{cleaned}' in '{raw_url}'"
         )));
     }
-    Ok(cleaned)
+    Ok(cleaned.to_string())
 }
 
 fn parse_single_flag(val: &str) -> bool {

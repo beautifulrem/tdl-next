@@ -1,3 +1,4 @@
+use std::fmt::Write as _;
 use std::net::SocketAddr;
 use std::time::Duration;
 
@@ -160,10 +161,11 @@ where
         let raw_creds = Zeroizing::new(format!("{u}:{p}"));
         let creds =
             Zeroizing::new(base64::engine::general_purpose::STANDARD.encode(raw_creds.as_bytes()));
-        req.push_str(&format!(
+        let _ = write!(
+            &mut *req,
             "Proxy-Authorization: Basic {}\r\n",
             creds.as_str()
-        ));
+        );
     }
     req.push_str("\r\n");
 

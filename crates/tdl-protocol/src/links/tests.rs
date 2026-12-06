@@ -222,7 +222,11 @@ fn rejects_invalid_peer_urls() {
     assert!(parse_peer_url("https://t.me/c/2001").is_err());
     assert!(parse_peer_url("https://t.me/s/").is_err());
     assert!(parse_peer_url("https://t.me/+AbCdEfG").is_err());
+    assert!(parse_peer_url("https://t.me/+123/1").is_err());
     assert!(parse_peer_url("t.me/joinchat/AbCdEfG").is_err());
+    assert!(parse_peer_url("https://t.me/joinchat/12345").is_err());
+    assert!(parse_link("https://t.me/joinchat/12345").is_err());
+    assert!(parse_link("https://t.me/+123/1").is_err());
     assert!(parse_peer_url("t.me/12345").is_err());
     assert!(parse_peer_url("t.me/targetchan/not_a_num").is_err());
     assert!(parse_peer_url("tg://resolve").is_err());

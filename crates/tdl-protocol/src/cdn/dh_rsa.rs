@@ -464,19 +464,29 @@ async fn generate_auth_key_with_rsa_inner(
     let (dh_prime, g, g_a) =
         dh_step2_decrypt_and_verify_inner(&mut step1, &aes_key, &aes_iv).await?;
 
-    let safety_low = BigUint::from(1u32) << (2048 - 64);
-    let safety_high = &dh_prime - &safety_low;
     let mut rand_step3 = Zeroizing::new([0u8; 256 + 16]);
     getrandom::fill(rand_step3.as_mut())
         .map_err(|e| ProtocolError::ProtocolViolation(format!("RNG failed: {e}")))?;
-    let b = BigUint::from_bytes_be(&rand_step3[..256]);
-    let g_b = g.modpow(&b, &dh_prime);
-    if g_b <= safety_low || g_b >= safety_high {
-        return Err(ProtocolError::ProtocolViolation(
-            "CDN g_b out of safe range".to_string(),
-        ));
-    }
-    let gab = g_a.modpow(&b, &dh_prime);
+    let b_bytes = Zeroizing::new({
+        let mut arr = [0u8; 256];
+        arr.copy_from_slice(&rand_step3[..256]);
+        arr
+    });
+    let (g_b, gab) = tokio::task::spawn_blocking(move || {
+        let safety_low = BigUint::from(1u32) << (2048 - 64);
+        let safety_high = &dh_prime - &safety_low;
+        let b = BigUint::from_bytes_be(b_bytes.as_slice());
+        let g_b = g.modpow(&b, &dh_prime);
+        if g_b <= safety_low || g_b >= safety_high {
+            return Err(ProtocolError::ProtocolViolation(
+                "CDN g_b out of safe range".to_string(),
+            ));
+        }
+        let gab = g_a.modpow(&b, &dh_prime);
+        Ok((g_b, gab))
+    })
+    .await
+    .map_err(|e| ProtocolError::ProtocolViolation(format!("CDN DH modpow task panicked: {e}")))??;
 
     let client_inner = tl::enums::ClientDhInnerData::Data(tl::types::ClientDhInnerData {
         nonce: step1.nonce,

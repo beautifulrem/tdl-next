@@ -189,15 +189,27 @@ impl TdlSession {
                 .as_deref()
                 .and_then(crate::decode_hex_256)
                 .map(|k| *k);
-            data.dc_options.insert(
-                dc.id,
-                DcOption {
+            let has_v4 = !dc.ipv4.ip().is_unspecified() && dc.ipv4.port() != 0;
+            let has_v6 = !dc.ipv6.ip().is_unspecified() && dc.ipv6.port() != 0;
+            data.dc_options
+                .entry(dc.id)
+                .and_modify(|existing| {
+                    if has_v4 {
+                        existing.ipv4 = dc.ipv4;
+                    }
+                    if has_v6 {
+                        existing.ipv6 = dc.ipv6;
+                    }
+                    if auth_key.is_some() {
+                        existing.auth_key = auth_key;
+                    }
+                })
+                .or_insert(DcOption {
                     id: dc.id,
                     ipv4: dc.ipv4,
                     ipv6: dc.ipv6,
                     auth_key,
-                },
-            );
+                });
         }
         for p in snapshot.peers {
             let info = match p.kind {
@@ -592,34 +604,48 @@ impl TdlSession {
         let parsed = extract_dc_options(config);
         let mut guard = self.write_state();
         let inner = &mut *guard;
+        let mut primary_v4 = HashMap::new();
+        let mut primary_v6 = HashMap::new();
         for opt in parsed.iter().filter(|opt| !opt.tcpo_only) {
             if opt.cdn {
                 opt.record_addr(&mut inner.cdn_v4, &mut inner.cdn_v6);
             } else if opt.media_only {
                 opt.record_addr(&mut inner.media_only_v4, &mut inner.media_only_v6);
             } else if !inner.endpoint_overrides.contains_key(&opt.id) {
+                opt.record_addr(&mut primary_v4, &mut primary_v6);
+            }
+        }
+        for (dc_id, addr) in primary_v4 {
+            if let SocketAddr::V4(v4) = addr {
                 let entry = inner
                     .data
                     .dc_options
-                    .entry(opt.id)
+                    .entry(dc_id)
                     .or_insert_with(|| DcOption {
-                        id: opt.id,
+                        id: dc_id,
                         ipv4: SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, 0),
                         ipv6: SocketAddrV6::new(Ipv6Addr::UNSPECIFIED, 0, 0, 0),
                         auth_key: None,
                     });
-                match opt.addr {
-                    SocketAddr::V4(v4) => {
-                        entry.ipv4 = v4;
-                        if entry.ipv6.ip().is_unspecified() {
-                            entry.ipv6 =
-                                SocketAddrV6::new(v4.ip().to_ipv6_mapped(), v4.port(), 0, 0);
-                        }
-                    }
-                    SocketAddr::V6(v6) => {
-                        entry.ipv6 = v6;
-                    }
+                entry.ipv4 = v4;
+                if entry.ipv6.ip().is_unspecified() {
+                    entry.ipv6 = SocketAddrV6::new(v4.ip().to_ipv6_mapped(), v4.port(), 0, 0);
                 }
+            }
+        }
+        for (dc_id, addr) in primary_v6 {
+            if let SocketAddr::V6(v6) = addr {
+                let entry = inner
+                    .data
+                    .dc_options
+                    .entry(dc_id)
+                    .or_insert_with(|| DcOption {
+                        id: dc_id,
+                        ipv4: SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, 0),
+                        ipv6: SocketAddrV6::new(Ipv6Addr::UNSPECIFIED, 0, 0, 0),
+                        auth_key: None,
+                    });
+                entry.ipv6 = v6;
             }
         }
     }

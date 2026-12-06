@@ -239,17 +239,22 @@ fn proxy_endpoint(raw: &str) -> Option<String> {
     if raw.trim().is_empty() {
         return None;
     }
-    let (scheme, host, port) = match tdl_protocol::ProxyConfig::from_url(raw).ok()? {
+    let parsed = tdl_protocol::ProxyConfig::from_url(raw).ok()?;
+    let (scheme, host, port) = match &parsed {
         tdl_protocol::ProxyConfig::Direct => return None,
         tdl_protocol::ProxyConfig::Socks5 {
             host,
             port,
             remote_dns,
             ..
-        } => (if remote_dns { "socks5h" } else { "socks5" }, host, port),
+        } => (
+            if *remote_dns { "socks5h" } else { "socks5" },
+            host.as_str(),
+            *port,
+        ),
         tdl_protocol::ProxyConfig::HttpConnect {
             host, port, tls, ..
-        } => (if tls { "https" } else { "http" }, host, port),
+        } => (if *tls { "https" } else { "http" }, host.as_str(), *port),
     };
     Some(if host.contains(':') {
         format!("{scheme}://[{host}]:{port}")

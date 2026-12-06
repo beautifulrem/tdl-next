@@ -251,14 +251,15 @@ pub(crate) async fn fetch_messages(
         }
     };
 
-    Ok(extract_messages_from_tl(raw, peer))
+    let verify_peer = !matches!(peer.kind, PeerIdKind::Channel);
+    Ok(extract_messages_from_tl_filtered(raw, peer, verify_peer))
 }
 
 pub(crate) fn from_tl_entities(raw: &[tl::enums::MessageEntity]) -> Vec<MessageEntityData> {
     use MessageEntityKind as K;
     use tl::enums::MessageEntity as E;
     raw.iter()
-        .map(|ent| {
+        .filter_map(|ent| {
             let (offset, length, kind) = match ent {
                 E::Bold(e) => (e.offset, e.length, K::Bold),
                 E::Italic(e) => (e.offset, e.length, K::Italic),
@@ -282,14 +283,13 @@ pub(crate) fn from_tl_entities(raw: &[tl::enums::MessageEntity]) -> Vec<MessageE
                     },
                 ),
                 E::Spoiler(e) => (e.offset, e.length, K::Spoiler),
-                E::Unknown(e) => (e.offset, e.length, K::Unknown),
-                _ => (0, 0, K::Unknown),
+                _ => return None,
             };
-            MessageEntityData {
+            Some(MessageEntityData {
                 offset,
                 length,
                 kind,
-            }
+            })
         })
         .collect()
 }
@@ -300,9 +300,9 @@ pub(crate) fn to_tl_entities(entities: &[MessageEntityData]) -> Vec<tl::enums::M
     use tl::types as t;
     entities
         .iter()
-        .map(|ent| {
+        .filter_map(|ent| {
             let (offset, length) = (ent.offset, ent.length);
-            match &ent.kind {
+            let mapped = match &ent.kind {
                 K::Bold => E::Bold(t::MessageEntityBold { offset, length }),
                 K::Italic => E::Italic(t::MessageEntityItalic { offset, length }),
                 K::Code => E::Code(t::MessageEntityCode { offset, length }),
@@ -329,8 +329,9 @@ pub(crate) fn to_tl_entities(entities: &[MessageEntityData]) -> Vec<tl::enums::M
                     length,
                 }),
                 K::Spoiler => E::Spoiler(t::MessageEntitySpoiler { offset, length }),
-                K::Unknown => E::Unknown(t::MessageEntityUnknown { offset, length }),
-            }
+                K::Unknown => return None,
+            };
+            Some(mapped)
         })
         .collect()
 }
@@ -343,9 +344,26 @@ fn peer_id_i64(peer: &tl::enums::Peer) -> i64 {
     }
 }
 
+fn peer_matches_tl(expected: &PeerRefData, actual: &tl::enums::Peer) -> bool {
+    match (expected.kind, actual) {
+        (PeerIdKind::User, tl::enums::Peer::User(u)) => u.user_id == expected.id,
+        (PeerIdKind::Chat, tl::enums::Peer::Chat(c)) => c.chat_id == expected.id,
+        (PeerIdKind::Channel, tl::enums::Peer::Channel(ch)) => ch.channel_id == expected.id,
+        _ => false,
+    }
+}
+
 pub(crate) fn extract_messages_from_tl(
     raw: tl::enums::messages::Messages,
     fallback_peer: &PeerRefData,
+) -> Vec<MessageSummary> {
+    extract_messages_from_tl_filtered(raw, fallback_peer, false)
+}
+
+fn extract_messages_from_tl_filtered(
+    raw: tl::enums::messages::Messages,
+    fallback_peer: &PeerRefData,
+    verify_peer: bool,
 ) -> Vec<MessageSummary> {
     let msgs = match raw {
         tl::enums::messages::Messages::Messages(m) => m.messages,
@@ -357,6 +375,9 @@ pub(crate) fn extract_messages_from_tl(
     msgs.into_iter()
         .filter_map(|msg| match msg {
             tl::enums::Message::Message(m) => {
+                if verify_peer && !peer_matches_tl(fallback_peer, &m.peer_id) {
+                    return None;
+                }
                 let peer = fallback_peer.clone();
                 let origin = OriginRef::Message {
                     peer: peer.clone(),
@@ -553,5 +574,41 @@ mod tests {
         assert!(matches!(err_chat, ProtocolError::InvalidLink(_)));
 
         let _ = transport::Full::new();
+    }
+
+    #[test]
+    fn entities_drop_unsupported_and_unknown_variants() {
+        let raw = vec![
+            tl::enums::MessageEntity::Bold(tl::types::MessageEntityBold {
+                offset: 0,
+                length: 4,
+            }),
+            tl::enums::MessageEntity::Mention(tl::types::MessageEntityMention {
+                offset: 5,
+                length: 6,
+            }),
+            tl::enums::MessageEntity::Hashtag(tl::types::MessageEntityHashtag {
+                offset: 12,
+                length: 5,
+            }),
+            tl::enums::MessageEntity::Url(tl::types::MessageEntityUrl {
+                offset: 18,
+                length: 12,
+            }),
+        ];
+        let parsed = from_tl_entities(&raw);
+        assert_eq!(parsed.len(), 1);
+        assert_eq!(parsed[0].kind, MessageEntityKind::Bold);
+
+        let with_unknown = vec![
+            parsed[0].clone(),
+            MessageEntityData {
+                offset: 0,
+                length: 0,
+                kind: MessageEntityKind::Unknown,
+            },
+        ];
+        let encoded = to_tl_entities(&with_unknown);
+        assert_eq!(encoded.len(), 1);
     }
 }

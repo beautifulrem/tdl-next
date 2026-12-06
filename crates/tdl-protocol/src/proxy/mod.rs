@@ -6,7 +6,7 @@ use serde::{Deserialize, Serialize};
 use tokio::net::TcpListener;
 use tokio::task::{JoinHandle, JoinSet};
 use url::Url;
-use zeroize::Zeroizing;
+use zeroize::{Zeroize as _, Zeroizing};
 
 use crate::error::ProtocolError;
 
@@ -45,6 +45,20 @@ pub enum ProxyConfig {
         tls_verify: bool,
         custom_ca_pem: Option<Vec<u8>>,
     },
+}
+
+impl Drop for ProxyConfig {
+    fn drop(&mut self) {
+        if let Self::Socks5 {
+            password: Some(pw), ..
+        }
+        | Self::HttpConnect {
+            password: Some(pw), ..
+        } = self
+        {
+            pw.zeroize();
+        }
+    }
 }
 
 impl std::fmt::Debug for ProxyConfig {
@@ -224,8 +238,20 @@ impl LoopbackSocksBridge {
             loop {
                 tokio::select! {
                     accept_res = listener.accept() => {
-                        let Ok((inbound, _peer)) = accept_res else {
-                            break;
+                        let (inbound, _peer) = match accept_res {
+                            Ok(conn) => conn,
+                            Err(err) => {
+                                tracing::warn!(error = %err, "loopback SOCKS5 bridge accept failed");
+                                if !matches!(
+                                    err.kind(),
+                                    std::io::ErrorKind::ConnectionAborted
+                                        | std::io::ErrorKind::ConnectionReset
+                                        | std::io::ErrorKind::Interrupted
+                                ) {
+                                    tokio::time::sleep(Duration::from_millis(50)).await;
+                                }
+                                continue;
+                            }
                         };
                         while tunnels.try_join_next().is_some() {}
                         let cfg = Arc::clone(&shared_cfg);

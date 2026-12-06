@@ -4,6 +4,7 @@ use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 use tokio_rustls::TlsConnector;
+use zeroize::Zeroizing;
 
 use super::http_connect::dial_upstream;
 use super::{ProxyConfig, format_authority};
@@ -104,15 +105,15 @@ async fn read_socks5_connect_request(
         .read_u8()
         .await
         .map_err(|e| ProtocolError::ProxyError(format!("SOCKS5 pass len read failed: {e}")))?;
-    let mut pbuf = vec![0u8; plen as usize];
+    let mut pbuf = Zeroizing::new(vec![0u8; plen as usize]);
     client
         .read_exact(&mut pbuf)
         .await
         .map_err(|e| ProtocolError::ProxyError(format!("SOCKS5 pass read failed: {e}")))?;
 
-    if !constant_time_eq(&ubuf, expected_user.as_bytes())
-        || !constant_time_eq(&pbuf, expected_pass.as_bytes())
-    {
+    let user_ok = constant_time_eq(&ubuf, expected_user.as_bytes());
+    let pass_ok = constant_time_eq(&pbuf, expected_pass.as_bytes());
+    if !(user_ok & pass_ok) {
         let _ = client.write_all(&[0x01, 0x01]).await;
         return Err(ProtocolError::ProxyError(
             "SOCKS5 bridge authentication rejected".to_string(),

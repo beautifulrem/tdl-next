@@ -70,20 +70,22 @@ impl Session for GrammersSessionAdapter {
     }
 
     fn set_dc_option(&self, dc_option: &DcOption) -> BoxFuture<'_, Result<(), Self::Error>> {
-        let incoming = dc_option.clone();
+        let mut merged = dc_option.clone();
         Box::pin(async move {
             let mut guard = write_state(&self.inner)?;
+            if merged.auth_key.is_none()
+                && let Some(existing) = guard.data.dc_options.get(&merged.id)
+            {
+                merged.auth_key = existing.auth_key;
+            }
             // Preserve local endpoint_overrides (e.g., mock test servers) while still
             // persisting newly generated `auth_key`s!
-            if let Some(&override_addr) = guard.endpoint_overrides.get(&incoming.id) {
+            if let Some(&override_addr) = guard.endpoint_overrides.get(&merged.id) {
                 let (v4, v6) = split_v4_v6(override_addr);
-                let mut merged = incoming;
                 merged.ipv4 = v4;
                 merged.ipv6 = v6;
-                guard.data.dc_options.insert(merged.id, merged);
-            } else {
-                guard.data.dc_options.insert(incoming.id, incoming);
             }
+            guard.data.dc_options.insert(merged.id, merged);
             Ok(())
         })
     }
@@ -102,8 +104,10 @@ impl Session for GrammersSessionAdapter {
                 .data
                 .peer_infos
                 .entry(peer.id())
-                .or_insert_with(|| peer.clone())
-                .extend_info(&peer);
+                .and_modify(|existing| {
+                    existing.extend_info(&peer);
+                })
+                .or_insert(peer);
             Ok(())
         })
     }
@@ -229,7 +233,13 @@ impl Session for MediaLaneSession {
                     }
                 }
             } else if !guard.endpoint_overrides.contains_key(&dc_id) {
-                guard.data.dc_options.insert(dc_id, incoming);
+                let mut merged = incoming;
+                if merged.auth_key.is_none()
+                    && let Some(existing) = guard.data.dc_options.get(&dc_id)
+                {
+                    merged.auth_key = existing.auth_key;
+                }
+                guard.data.dc_options.insert(dc_id, merged);
             }
             Ok(())
         })
@@ -322,5 +332,37 @@ mod tests {
         assert_eq!(SocketAddr::V4(dc2.ipv4), media);
         assert_eq!(dc2.auth_key, Some(new_key));
         assert_eq!(session.auth_key(2), Some(new_key));
+    }
+
+    #[tokio::test]
+    async fn set_dc_option_with_none_auth_key_preserves_existing_key() {
+        let session = TdlSession::new(2);
+        let key = [0x55u8; 256];
+        let primary: SocketAddr = "149.154.167.50:443".parse().expect("primary");
+        session.set_dc_endpoint(2, primary, Some(key), false, false);
+
+        let adapter = session.adapter();
+        adapter
+            .set_dc_option(&DcOption {
+                id: 2,
+                ipv4: "149.154.167.51:443".parse().expect("ipv4"),
+                ipv6: "[2001:67c:4e8:f002::a]:443".parse().expect("ipv6"),
+                auth_key: None,
+            })
+            .await
+            .expect("adapter set_dc_option");
+        assert_eq!(session.auth_key(2), Some(key));
+
+        let lane_sess = MediaLaneSession::new(4, primary, false, &session);
+        lane_sess
+            .set_dc_option(&DcOption {
+                id: 2,
+                ipv4: "149.154.167.52:443".parse().expect("ipv4"),
+                ipv6: "[2001:67c:4e8:f002::a]:443".parse().expect("ipv6"),
+                auth_key: None,
+            })
+            .await
+            .expect("lane set_dc_option");
+        assert_eq!(session.auth_key(2), Some(key));
     }
 }

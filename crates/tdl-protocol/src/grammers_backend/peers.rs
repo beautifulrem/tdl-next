@@ -113,9 +113,38 @@ impl GrammersBackend {
             .ok_or(ProtocolError::NotFound(missing_msg))
     }
 
-    pub(super) async fn resolve_peer_impl(
+    async fn resolve_channel_id(
         &self,
-        target: &LinkTarget,
+        handle: &SenderPoolHandle,
+        home_dc: i32,
+        ch_id: i64,
+        missing_msg: String,
+    ) -> Result<PeerRefData, ProtocolError> {
+        if let Some(cached) = self.session.cached_channel_peer(ch_id) {
+            return Ok(cached);
+        }
+        match self.probe_channel_peer(handle, home_dc, ch_id).await {
+            Ok(Some(peer)) => {
+                self.session.seed_peer(peer.clone());
+                return Ok(peer);
+            }
+            Ok(None)
+            | Err(
+                ProtocolError::NotFound(_)
+                | ProtocolError::PermissionDenied(_)
+                | ProtocolError::InvalidInput(_),
+            ) => {}
+            Err(err) => return Err(err),
+        }
+        self.find_dialog_peer(Some(PeerIdKind::Channel), ch_id, missing_msg)
+            .await
+    }
+
+    async fn resolve_numeric_id(
+        &self,
+        handle: &SenderPoolHandle,
+        home_dc: i32,
+        raw_id: i64,
     ) -> Result<PeerRefData, ProtocolError> {
         macro_rules! try_probe {
             ($probe:expr) => {
@@ -125,13 +154,63 @@ impl GrammersBackend {
                         return Ok(peer);
                     }
                     Ok(None)
-                    | Err(ProtocolError::NotFound(_))
-                    | Err(ProtocolError::PermissionDenied(_)) => {}
+                    | Err(
+                        ProtocolError::NotFound(_)
+                        | ProtocolError::PermissionDenied(_)
+                        | ProtocolError::InvalidInput(_),
+                    ) => {}
                     Err(err) => return Err(err),
                 }
             };
         }
 
+        if raw_id < -1_000_000_000_000 {
+            let neg = raw_id
+                .checked_neg()
+                .ok_or_else(|| ProtocolError::NotFound(format!("channel {raw_id} not found")))?;
+            let ch_id = neg - 1_000_000_000_000;
+            return self
+                .resolve_channel_id(
+                    handle,
+                    home_dc,
+                    ch_id,
+                    format!("channel {raw_id} ({ch_id}) not found"),
+                )
+                .await;
+        }
+        if raw_id < 0 {
+            let chat_id = raw_id
+                .checked_neg()
+                .ok_or_else(|| ProtocolError::NotFound(format!("chat {raw_id} not found")))?;
+            if let Some(cached) = self.session.cached_peer(PeerIdKind::Chat, chat_id) {
+                return Ok(cached);
+            }
+            try_probe!(self.probe_chat_peer(handle, home_dc, chat_id).await);
+            return self
+                .find_dialog_peer(
+                    Some(PeerIdKind::Chat),
+                    chat_id,
+                    format!("chat {raw_id} ({chat_id}) not found"),
+                )
+                .await;
+        }
+        if raw_id == 0 {
+            return Err(ProtocolError::NotFound("peer 0 not found".to_string()));
+        }
+        if let Some(cached) = self.session.cached_peer_by_id(raw_id) {
+            return Ok(cached);
+        }
+        try_probe!(self.probe_channel_peer(handle, home_dc, raw_id).await);
+        try_probe!(self.probe_chat_peer(handle, home_dc, raw_id).await);
+        try_probe!(self.probe_user_peer(handle, home_dc, raw_id).await);
+        self.find_dialog_peer(None, raw_id, format!("peer {raw_id} not found"))
+            .await
+    }
+
+    pub(super) async fn resolve_peer_impl(
+        &self,
+        target: &LinkTarget,
+    ) -> Result<PeerRefData, ProtocolError> {
         let handle = self.home_handle().await?;
         let home_dc = self.session.home_dc_id();
 
@@ -164,63 +243,15 @@ impl GrammersBackend {
                 Ok(peer)
             }
             LinkTarget::ChannelId(ch_id) => {
-                if let Some(cached) = self.session.cached_channel_peer(*ch_id) {
-                    return Ok(cached);
-                }
-                let peer = self
-                    .probe_channel_peer(&handle, home_dc, *ch_id)
-                    .await?
-                    .ok_or_else(|| ProtocolError::NotFound(format!("channel {ch_id} not found")))?;
-                self.session.seed_peer(peer.clone());
-                Ok(peer)
+                self.resolve_channel_id(
+                    &handle,
+                    home_dc,
+                    *ch_id,
+                    format!("channel {ch_id} not found"),
+                )
+                .await
             }
-            LinkTarget::NumericId(id) => {
-                let raw_id = *id;
-                if raw_id < -1_000_000_000_000 {
-                    let neg = raw_id.checked_neg().ok_or_else(|| {
-                        ProtocolError::NotFound(format!("channel {raw_id} not found"))
-                    })?;
-                    let ch_id = neg - 1_000_000_000_000;
-                    if let Some(cached) = self.session.cached_peer(PeerIdKind::Channel, ch_id) {
-                        return Ok(cached);
-                    }
-                    try_probe!(self.probe_channel_peer(&handle, home_dc, ch_id).await);
-                    return self
-                        .find_dialog_peer(
-                            Some(PeerIdKind::Channel),
-                            ch_id,
-                            format!("channel {raw_id} ({ch_id}) not found"),
-                        )
-                        .await;
-                }
-                if raw_id < 0 {
-                    let chat_id = raw_id.checked_neg().ok_or_else(|| {
-                        ProtocolError::NotFound(format!("chat {raw_id} not found"))
-                    })?;
-                    if let Some(cached) = self.session.cached_peer(PeerIdKind::Chat, chat_id) {
-                        return Ok(cached);
-                    }
-                    try_probe!(self.probe_chat_peer(&handle, home_dc, chat_id).await);
-                    return self
-                        .find_dialog_peer(
-                            Some(PeerIdKind::Chat),
-                            chat_id,
-                            format!("chat {raw_id} ({chat_id}) not found"),
-                        )
-                        .await;
-                }
-                if raw_id == 0 {
-                    return Err(ProtocolError::NotFound("peer 0 not found".to_string()));
-                }
-                if let Some(cached) = self.session.cached_peer_by_id(raw_id) {
-                    return Ok(cached);
-                }
-                try_probe!(self.probe_channel_peer(&handle, home_dc, raw_id).await);
-                try_probe!(self.probe_chat_peer(&handle, home_dc, raw_id).await);
-                try_probe!(self.probe_user_peer(&handle, home_dc, raw_id).await);
-                self.find_dialog_peer(None, raw_id, format!("peer {raw_id} not found"))
-                    .await
-            }
+            LinkTarget::NumericId(id) => self.resolve_numeric_id(&handle, home_dc, *id).await,
         }
     }
 

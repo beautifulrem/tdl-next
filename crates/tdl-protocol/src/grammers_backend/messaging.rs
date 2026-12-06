@@ -538,6 +538,7 @@ fn collect_update_msg_ids(updates: tl::enums::Updates, out: &mut Vec<i32>) {
         tl::enums::Updates::Updates(u) => collect_update_list_msg_ids(u.updates, out),
         tl::enums::Updates::Combined(u) => collect_update_list_msg_ids(u.updates, out),
         tl::enums::Updates::UpdateShortMessage(m) => push_unique_id(out, m.id),
+        tl::enums::Updates::UpdateShortChatMessage(m) => push_unique_id(out, m.id),
         tl::enums::Updates::UpdateShortSentMessage(m) => push_unique_id(out, m.id),
         _ => {}
     }
