@@ -187,19 +187,37 @@ fn collect_active_cooldowns<K: Copy>(
     });
 }
 
+/// Upper bound (1 year) on a single server-supplied cooldown so `Instant` arithmetic
+/// and Tokio's timer wheel cannot overflow or panic on malformed `u32::MAX` waits.
+const MAX_COOLDOWN_SECONDS: u32 = 365 * 86_400;
+
+/// Clamps a server-supplied wait duration to `[1s, MAX_COOLDOWN_SECONDS]`.
+pub(crate) fn clamp_cooldown_secs(seconds: u32) -> u32 {
+    seconds.clamp(1, MAX_COOLDOWN_SECONDS)
+}
+
+/// Computes the Unix-ms deadline corresponding to waiting `seconds` from now without overflow.
+pub(crate) fn cooldown_until_unix_ms(seconds: u32) -> i64 {
+    let wait_secs = i64::from(clamp_cooldown_secs(seconds));
+    crate::scheduler::now_unix_ms().saturating_add(wait_secs.saturating_mul(1_000))
+}
+
 fn insert_monotonic<K: Eq + std::hash::Hash>(
     map: &mut HashMap<K, CooldownEntry>,
     key: K,
     seconds: u32,
     kind: RateLimitKind,
 ) -> i64 {
-    let wait_dur = Duration::from_secs(u64::from(seconds.max(1)));
+    let clamped_secs = clamp_cooldown_secs(seconds);
+    let wait_dur = Duration::from_secs(u64::from(clamped_secs));
     let now_inst = Instant::now();
     if map.len() > 64 {
         map.retain(|_, entry| entry.deadline > now_inst);
     }
-    let deadline = now_inst + wait_dur;
-    let until_ms = crate::scheduler::now_unix_ms() + i64::from(seconds.max(1)) * 1000;
+    let deadline = now_inst
+        .checked_add(wait_dur)
+        .unwrap_or_else(|| now_inst + Duration::from_secs(86_400));
+    let until_ms = cooldown_until_unix_ms(clamped_secs);
 
     match map.get_mut(&key) {
         Some(existing) if existing.deadline >= deadline => existing.until_ms,
@@ -300,5 +318,17 @@ mod tests {
             .await
             .expect_err("cancel should abort wait");
         assert!(err.is_canceled());
+    }
+
+    #[test]
+    fn huge_cooldown_seconds_clamps_without_overflow() {
+        let reg = CooldownRegistry::new();
+        let until = reg.record_dc_flood(3, u32::MAX, false);
+        assert!(until > crate::scheduler::now_unix_ms());
+        let active = reg.active_cooldowns();
+        assert_eq!(active.len(), 1);
+        assert!(active[0].remaining_seconds <= u64::from(MAX_COOLDOWN_SECONDS));
+        assert_eq!(clamp_cooldown_secs(0), 1);
+        assert_eq!(clamp_cooldown_secs(u32::MAX), MAX_COOLDOWN_SECONDS);
     }
 }

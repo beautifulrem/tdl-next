@@ -239,7 +239,8 @@ impl TakeoutManager {
                 }
             };
 
-            let until_ms = crate::scheduler::now_unix_ms() + i64::from(delay_secs.max(1)) * 1000;
+            let wait_secs = crate::rate_limit::clamp_cooldown_secs(delay_secs);
+            let until_ms = crate::rate_limit::cooldown_until_unix_ms(wait_secs);
             self.bus.emit(EngineEvent::RateLimitWait {
                 task_id: None,
                 dc_id: Some(self.backend.home_dc()),
@@ -250,7 +251,7 @@ impl TakeoutManager {
                 until_ms,
             });
             tokio::select! {
-                () = tokio::time::sleep(Duration::from_secs(u64::from(delay_secs.max(1)))) => {}
+                () = tokio::time::sleep(Duration::from_secs(u64::from(wait_secs))) => {}
                 () = cancel.cancelled() => return Err(EngineError::Canceled),
             }
         }
