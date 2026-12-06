@@ -3,7 +3,7 @@ use std::sync::atomic::AtomicU64;
 use rusqlite::{Connection, OptionalExtension, params};
 use tdl_core::{MediaDescriptor, Namespace, TransferId, TransferState, TransferTask};
 
-use super::{OverlayMap, SeqGuard};
+use super::{OverlayMap, SeqGuard, with_immediate_tx};
 use crate::error::StorageError;
 use crate::models::u64_to_i64;
 use crate::queries::load_task_row;
@@ -25,7 +25,7 @@ pub(super) fn ensure_namespace_in_tx(
     Ok(())
 }
 
-pub(super) fn upsert_task_tx(
+pub(crate) fn upsert_task_tx(
     conn: &mut Connection,
     task: &TransferTask,
     part_header_crc32: Option<u32>,
@@ -122,7 +122,7 @@ pub(super) fn upsert_task_tx(
 
 /// Moves a task through each state in `via` and then to `next`, validating every hop, and stores
 /// only the result. `last_error`, `rate_limit_until_ms` and the history row concern `next` alone.
-pub(super) fn update_task_state_tx(
+pub(crate) fn update_task_state_tx(
     conn: &mut Connection,
     id: TransferId,
     via: &[TransferState],
@@ -131,27 +131,26 @@ pub(super) fn update_task_state_tx(
     rate_limit_until_ms: Option<i64>,
     now_ms: i64,
 ) -> Result<TransferTask, StorageError> {
-    let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-    let mut task = load_task_row(&tx, id)?
-        .ok_or_else(|| StorageError::Sqlite(format!("task '{id}' not found")))?;
+    with_immediate_tx(conn, |tx| {
+        let mut task = load_task_row(tx, id)?
+            .ok_or_else(|| StorageError::Sqlite(format!("task '{id}' not found")))?;
 
-    for &hop in via.iter().chain([&next]) {
-        task.transition_to(hop, now_ms)?;
-    }
-    if next == TransferState::WaitingRateLimit {
-        task.rate_limit_until_ms = rate_limit_until_ms;
-    }
-    if let Some(err) = last_error {
-        task.last_error = Some(err);
-    } else if matches!(
-        next,
-        TransferState::Queued | TransferState::Running | TransferState::Completed
-    ) {
-        task.last_error = None;
-    }
+        for &hop in via.iter().chain([&next]) {
+            task.transition_to(hop, now_ms)?;
+        }
+        if next == TransferState::WaitingRateLimit {
+            task.rate_limit_until_ms = rate_limit_until_ms;
+        }
+        if let Some(err) = last_error {
+            task.last_error = Some(err);
+        } else if matches!(
+            next,
+            TransferState::Queued | TransferState::Running | TransferState::Completed
+        ) {
+            task.last_error = None;
+        }
 
-    {
-        let mut stmt = tx.prepare_cached(
+        tx.prepare_cached(
             "UPDATE tasks
              SET state = ?1,
                  updated_at_ms = ?2,
@@ -159,8 +158,8 @@ pub(super) fn update_task_state_tx(
                  attempt = ?4,
                  last_error = ?5
              WHERE id = ?6;",
-        )?;
-        stmt.execute(params![
+        )?
+        .execute(params![
             task.state.as_str(),
             task.updated_at_ms,
             task.rate_limit_until_ms,
@@ -168,31 +167,29 @@ pub(super) fn update_task_state_tx(
             task.last_error,
             task.id.to_string(),
         ])?;
-    }
 
-    if task.state.is_terminal() || task.state == TransferState::Failed {
-        let total_bytes = u64_to_i64(task.bitmap.total_size(), "total_size")?;
-        let duration_ms = task.updated_at_ms.saturating_sub(task.created_at_ms);
-        let dest_str = task
-            .destination
-            .as_ref()
-            .map(|p| p.to_string_lossy().into_owned());
-        let mut stmt = tx.prepare_cached(super::TRANSFER_HISTORY_INSERT_SQL)?;
-        stmt.execute(params![
-            task.id.to_string(),
-            task.namespace.as_str(),
-            task.kind.as_str(),
-            task.state.as_str(),
-            dest_str,
-            total_bytes,
-            duration_ms,
-            task.updated_at_ms,
-            task.last_error,
-        ])?;
-    }
-
-    tx.commit()?;
-    Ok(task)
+        if task.state.is_terminal() || task.state == TransferState::Failed {
+            let total_bytes = u64_to_i64(task.bitmap.total_size(), "total_size")?;
+            let duration_ms = task.updated_at_ms.saturating_sub(task.created_at_ms);
+            let dest_str = task
+                .destination
+                .as_ref()
+                .map(|p| p.to_string_lossy().into_owned());
+            tx.prepare_cached(super::TRANSFER_HISTORY_INSERT_SQL)?
+                .execute(params![
+                    task.id.to_string(),
+                    task.namespace.as_str(),
+                    task.kind.as_str(),
+                    task.state.as_str(),
+                    dest_str,
+                    total_bytes,
+                    duration_ms,
+                    task.updated_at_ms,
+                    task.last_error,
+                ])?;
+        }
+        Ok(task)
+    })
 }
 
 /// Replaces a task's media descriptor and total size, and its `.part` header CRC-32 when one is
@@ -203,7 +200,7 @@ pub(super) fn update_task_state_tx(
     clippy::too_many_arguments,
     reason = "internal writer transaction helper taking connection, task update fields, and overlay sync primitives"
 )]
-pub(super) fn update_task_media_tx(
+pub(crate) fn update_task_media_tx(
     conn: &mut Connection,
     id: TransferId,
     media: &MediaDescriptor,
@@ -263,7 +260,7 @@ pub(super) fn update_task_media_tx(
     Ok(())
 }
 
-pub(super) fn reset_bitmap_tx(
+pub(crate) fn reset_bitmap_tx(
     conn: &mut Connection,
     task_id: TransferId,
     total_size: u64,

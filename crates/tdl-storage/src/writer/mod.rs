@@ -1,5 +1,4 @@
 mod actor;
-mod dispatch;
 mod session;
 mod tasks;
 
@@ -9,16 +8,27 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, RwLock};
 use std::time::Duration;
 
-use tdl_core::{ChunkBitmap, MediaDescriptor, Namespace, TransferId, TransferState, TransferTask};
+use rusqlite::{Connection, Transaction, TransactionBehavior};
+use tdl_core::{ChunkBitmap, Namespace, TransferId};
 use tdl_protocol::SnapshotUpdatesState;
 use tokio::sync::oneshot;
 
 use crate::error::StorageError;
 use crate::models::{CachedPeerRecord, DcEndpointRecord, NamespaceRecord};
 
-pub(crate) use actor::run_writer_actor;
+pub(crate) use actor::{maybe_enforce_sidecar_permissions, run_writer_actor};
+pub(crate) use session::{
+    delete_app_metadata_tx, delete_namespace_tx, import_prepared_tx, save_app_metadata_tx,
+    save_dc_endpoints_tx, save_session_split_tx, upsert_namespace_profile_tx, upsert_peers_tx,
+};
+pub(crate) use tasks::{
+    reset_bitmap_tx, update_task_media_tx, update_task_state_tx, upsert_task_tx,
+};
 
 pub(crate) type OverlayMap = Arc<RwLock<HashMap<TransferId, (usize, ChunkBitmap)>>>;
+
+pub(crate) type ImmediateWriteFn =
+    Box<dyn FnOnce(Result<(&mut Connection, &WriterConfig, &mut bool), StorageError>) + Send>;
 
 pub(super) struct SeqGuard<'a>(&'a AtomicU64);
 
@@ -33,6 +43,16 @@ impl Drop for SeqGuard<'_> {
     fn drop(&mut self) {
         self.0.fetch_add(1, Ordering::Release);
     }
+}
+
+pub(super) fn with_immediate_tx<T>(
+    conn: &mut Connection,
+    f: impl FnOnce(&Transaction<'_>) -> Result<T, StorageError>,
+) -> Result<T, StorageError> {
+    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let out = f(&tx)?;
+    tx.commit()?;
+    Ok(out)
 }
 
 #[derive(Debug, Default)]
@@ -72,6 +92,15 @@ pub(crate) enum PreparedNamespaceImport {
     },
 }
 
+pub(crate) struct ChunkDoneUpdate {
+    pub(crate) task_id: TransferId,
+    pub(crate) total_size: u64,
+    pub(crate) offset: u64,
+    pub(crate) len: u64,
+    pub(crate) part_header_crc32: Option<u32>,
+    pub(crate) now_ms: i64,
+}
+
 /// Upserts a chunk bitmap, preserving the old header CRC only while retaining progress.
 pub(super) const CHUNK_BITMAP_UPSERT_SQL: &str =
     "INSERT INTO chunk_bitmaps (task_id, total_size, completed_bytes, compact_ranges, part_header_crc32, updated_at_ms)
@@ -90,84 +119,8 @@ pub(super) const TRANSFER_HISTORY_INSERT_SQL: &str = "INSERT INTO transfer_histo
      ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9);";
 
 pub(crate) enum WriteCommand {
-    UpsertNamespaceProfile {
-        record: NamespaceRecord,
-        reply: oneshot::Sender<Result<(), StorageError>>,
-    },
-    DeleteNamespace {
-        namespace: Namespace,
-        reply: oneshot::Sender<Result<(), StorageError>>,
-    },
-    UpsertTask {
-        task: Box<TransferTask>,
-        part_header_crc32: Option<u32>,
-        reply: oneshot::Sender<Result<(), StorageError>>,
-    },
-    UpdateTaskState {
-        id: TransferId,
-        via: Vec<TransferState>,
-        next: TransferState,
-        last_error: Option<String>,
-        rate_limit_until_ms: Option<i64>,
-        now_ms: i64,
-        reply: oneshot::Sender<Result<TransferTask, StorageError>>,
-    },
-    UpdateTaskMedia {
-        id: TransferId,
-        media: Box<MediaDescriptor>,
-        total_size: u64,
-        part_header_crc32: Option<u32>,
-        now_ms: i64,
-        reply: oneshot::Sender<Result<(), StorageError>>,
-    },
-    MarkChunkDone {
-        task_id: TransferId,
-        total_size: u64,
-        offset: u64,
-        len: u64,
-        part_header_crc32: Option<u32>,
-        now_ms: i64,
-    },
-    ResetBitmap {
-        task_id: TransferId,
-        total_size: u64,
-        now_ms: i64,
-        reply: oneshot::Sender<Result<(), StorageError>>,
-    },
-    UpsertPeers {
-        namespace: Namespace,
-        peers: Vec<CachedPeerRecord>,
-        now_ms: i64,
-        reply: oneshot::Sender<Result<(), StorageError>>,
-    },
-    SaveDcEndpoints {
-        namespace: Namespace,
-        endpoints: Vec<DcEndpointRecord>,
-        now_ms: i64,
-        reply: oneshot::Sender<Result<(), StorageError>>,
-    },
-    SaveAppMetadata {
-        key: String,
-        value_json: String,
-        now_ms: i64,
-        reply: oneshot::Sender<Result<(), StorageError>>,
-    },
-    DeleteAppMetadata {
-        key: String,
-        reply: oneshot::Sender<Result<(), StorageError>>,
-    },
-    SaveSessionSplit {
-        namespace: Namespace,
-        session: PreparedSessionMeta,
-        peers: Vec<CachedPeerRecord>,
-        now_ms: i64,
-        reply: oneshot::Sender<Result<(), StorageError>>,
-    },
-    ImportPrepared {
-        items: Vec<PreparedNamespaceImport>,
-        now_ms: i64,
-        reply: oneshot::Sender<Result<(), StorageError>>,
-    },
+    MarkChunkDone(ChunkDoneUpdate),
+    Immediate(ImmediateWriteFn),
     Flush {
         reply: oneshot::Sender<Result<(), StorageError>>,
     },

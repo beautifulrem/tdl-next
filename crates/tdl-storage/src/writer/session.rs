@@ -5,9 +5,12 @@ use tdl_core::{Namespace, TransferId};
 use tdl_protocol::SnapshotUpdatesState;
 
 use super::tasks::ensure_namespace_in_tx;
-use super::{OverlayMap, PreparedNamespaceImport, PreparedSessionMeta, SeqGuard};
+use super::{
+    OverlayMap, PreparedNamespaceImport, PreparedSessionMeta, SeqGuard, with_immediate_tx,
+};
 use crate::error::StorageError;
 use crate::models::{CachedPeerRecord, DcEndpointRecord, NamespaceRecord, peer_kind_to_str};
+use crate::queries::query_namespace;
 
 fn upsert_namespace_profile_in_tx(
     tx: &Connection,
@@ -47,17 +50,14 @@ fn upsert_namespace_profile_in_tx(
     Ok(())
 }
 
-pub(super) fn upsert_namespace_profile_tx(
+pub(crate) fn upsert_namespace_profile_tx(
     conn: &mut Connection,
     rec: &NamespaceRecord,
 ) -> Result<(), StorageError> {
-    let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-    upsert_namespace_profile_in_tx(&tx, rec)?;
-    tx.commit()?;
-    Ok(())
+    with_immediate_tx(conn, |tx| upsert_namespace_profile_in_tx(tx, rec))
 }
 
-pub(super) fn delete_namespace_tx(
+pub(crate) fn delete_namespace_tx(
     conn: &mut Connection,
     ns: &Namespace,
     overlay: &OverlayMap,
@@ -155,17 +155,16 @@ fn upsert_peers_in_tx(
     Ok(())
 }
 
-pub(super) fn upsert_peers_tx(
+pub(crate) fn upsert_peers_tx(
     conn: &mut Connection,
     ns: &Namespace,
     peers: &[CachedPeerRecord],
     now_ms: i64,
 ) -> Result<(), StorageError> {
-    let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-    ensure_namespace_in_tx(&tx, ns, "builtin", None, 2, now_ms)?;
-    upsert_peers_in_tx(&tx, ns, peers, now_ms)?;
-    tx.commit()?;
-    Ok(())
+    with_immediate_tx(conn, |tx| {
+        ensure_namespace_in_tx(tx, ns, "builtin", None, 2, now_ms)?;
+        upsert_peers_in_tx(tx, ns, peers, now_ms)
+    })
 }
 
 fn save_dc_endpoints_in_tx(
@@ -197,17 +196,16 @@ fn save_dc_endpoints_in_tx(
     Ok(())
 }
 
-pub(super) fn save_dc_endpoints_tx(
+pub(crate) fn save_dc_endpoints_tx(
     conn: &mut Connection,
     ns: &Namespace,
     endpoints: &[DcEndpointRecord],
     now_ms: i64,
 ) -> Result<(), StorageError> {
-    let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-    ensure_namespace_in_tx(&tx, ns, "builtin", None, 2, now_ms)?;
-    save_dc_endpoints_in_tx(&tx, ns, endpoints, now_ms)?;
-    tx.commit()?;
-    Ok(())
+    with_immediate_tx(conn, |tx| {
+        ensure_namespace_in_tx(tx, ns, "builtin", None, 2, now_ms)?;
+        save_dc_endpoints_in_tx(tx, ns, endpoints, now_ms)
+    })
 }
 
 fn save_updates_state_in_tx(
@@ -251,41 +249,30 @@ fn save_updates_state_in_tx(
     Ok(())
 }
 
-pub(super) fn save_app_metadata_tx(
+pub(crate) fn save_app_metadata_tx(
     conn: &mut Connection,
     key: &str,
     value_json: &str,
     now_ms: i64,
 ) -> Result<(), StorageError> {
-    let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-    {
-        let mut stmt = tx.prepare_cached(
+    with_immediate_tx(conn, |tx| {
+        tx.prepare_cached(
             "INSERT INTO app_metadata (key, value_json, updated_at_ms)
              VALUES (?1, ?2, ?3)
              ON CONFLICT(key) DO UPDATE SET
                  value_json = excluded.value_json,
                  updated_at_ms = excluded.updated_at_ms;",
-        )?;
-        stmt.execute(params![key, value_json, now_ms])?;
-    }
-    tx.commit()?;
-    Ok(())
+        )?
+        .execute(params![key, value_json, now_ms])?;
+        Ok(())
+    })
 }
 
 /// Removes the `app_metadata` entry under `key`; a missing entry is not an error.
-pub(super) fn delete_app_metadata_tx(conn: &mut Connection, key: &str) -> Result<(), StorageError> {
+pub(crate) fn delete_app_metadata_tx(conn: &mut Connection, key: &str) -> Result<(), StorageError> {
     conn.prepare_cached("DELETE FROM app_metadata WHERE key = ?1;")?
         .execute(params![key])?;
     Ok(())
-}
-
-struct ExistingNamespaceRow {
-    user_id: Option<i64>,
-    username: Option<String>,
-    first_name: Option<String>,
-    last_name: Option<String>,
-    is_bot: i64,
-    created_at_ms: i64,
 }
 
 fn save_session_split_in_tx(
@@ -295,23 +282,7 @@ fn save_session_split_in_tx(
     peers: &[CachedPeerRecord],
     now_ms: i64,
 ) -> Result<(), StorageError> {
-    let existing: Option<ExistingNamespaceRow> = {
-        let mut stmt = tx.prepare_cached(
-            "SELECT user_id, username, first_name, last_name, is_bot, created_at_ms
-             FROM namespaces WHERE namespace = ?1;",
-        )?;
-        stmt.query_row(params![ns.as_str()], |r| {
-            Ok(ExistingNamespaceRow {
-                user_id: r.get(0)?,
-                username: r.get(1)?,
-                first_name: r.get(2)?,
-                last_name: r.get(3)?,
-                is_bot: r.get(4)?,
-                created_at_ms: r.get(5)?,
-            })
-        })
-        .optional()?
-    };
+    let existing = query_namespace(tx, ns.as_str())?;
 
     let (rec, purge_stale_peers) = match existing {
         Some(prev) => {
@@ -326,12 +297,7 @@ fn save_session_split_in_tx(
             } else if user_changed {
                 (None, None, None, false)
             } else {
-                (
-                    prev.username,
-                    prev.first_name,
-                    prev.last_name,
-                    prev.is_bot != 0,
-                )
+                (prev.username, prev.first_name, prev.last_name, prev.is_bot)
             };
             (
                 NamespaceRecord {
@@ -379,61 +345,57 @@ fn save_session_split_in_tx(
     Ok(())
 }
 
-pub(super) fn save_session_split_tx(
+pub(crate) fn save_session_split_tx(
     conn: &mut Connection,
     ns: &Namespace,
     session: &PreparedSessionMeta,
     peers: &[CachedPeerRecord],
     now_ms: i64,
 ) -> Result<(), StorageError> {
-    let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-    save_session_split_in_tx(&tx, ns, session, peers, now_ms)?;
-    tx.commit()?;
-    Ok(())
+    with_immediate_tx(conn, |tx| {
+        save_session_split_in_tx(tx, ns, session, peers, now_ms)
+    })
 }
 
-pub(super) fn import_prepared_tx(
+pub(crate) fn import_prepared_tx(
     conn: &mut Connection,
     items: Vec<PreparedNamespaceImport>,
     now_ms: i64,
 ) -> Result<(), StorageError> {
-    let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-    for item in items {
-        match item {
-            PreparedNamespaceImport::WithSession {
-                namespace,
-                session,
-                peers,
-            } => {
-                save_session_split_in_tx(&tx, &namespace, &session, &peers, now_ms)?;
-            }
-            PreparedNamespaceImport::WithoutSession {
-                mut record,
-                dc_endpoints,
-                peers,
-                updates_state,
-            } => {
-                let ns = &record.namespace;
-                let existing_created_at: Option<i64> = {
-                    let mut stmt = tx.prepare_cached(
-                        "SELECT created_at_ms FROM namespaces WHERE namespace = ?1;",
-                    )?;
-                    stmt.query_row(params![ns.as_str()], |r| r.get(0))
-                        .optional()?
-                };
-                record.created_at_ms = existing_created_at.unwrap_or(now_ms);
-                upsert_namespace_profile_in_tx(&tx, &record)?;
-                save_dc_endpoints_in_tx(&tx, ns, &dc_endpoints, now_ms)?;
-                delete_peers_in_tx(&tx, ns)?;
-                upsert_peers_in_tx(&tx, ns, &peers, now_ms)?;
-                if let Some(ref state) = updates_state {
-                    save_updates_state_in_tx(&tx, ns, state, now_ms)?;
-                } else {
-                    delete_updates_state_in_tx(&tx, ns)?;
+    with_immediate_tx(conn, |tx| {
+        for item in items {
+            match item {
+                PreparedNamespaceImport::WithSession {
+                    namespace,
+                    session,
+                    peers,
+                } => save_session_split_in_tx(tx, &namespace, &session, &peers, now_ms)?,
+                PreparedNamespaceImport::WithoutSession {
+                    mut record,
+                    dc_endpoints,
+                    peers,
+                    updates_state,
+                } => {
+                    let ns = &record.namespace;
+                    let existing_created_at: Option<i64> = tx
+                        .prepare_cached(
+                            "SELECT created_at_ms FROM namespaces WHERE namespace = ?1;",
+                        )?
+                        .query_row(params![ns.as_str()], |r| r.get(0))
+                        .optional()?;
+                    record.created_at_ms = existing_created_at.unwrap_or(now_ms);
+                    upsert_namespace_profile_in_tx(tx, &record)?;
+                    save_dc_endpoints_in_tx(tx, ns, &dc_endpoints, now_ms)?;
+                    delete_peers_in_tx(tx, ns)?;
+                    upsert_peers_in_tx(tx, ns, &peers, now_ms)?;
+                    if let Some(ref state) = updates_state {
+                        save_updates_state_in_tx(tx, ns, state, now_ms)?;
+                    } else {
+                        delete_updates_state_in_tx(tx, ns)?;
+                    }
                 }
             }
         }
-    }
-    tx.commit()?;
-    Ok(())
+        Ok(())
+    })
 }

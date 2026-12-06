@@ -1,4 +1,5 @@
 use std::collections::HashMap;
+use std::path::Path;
 use std::sync::atomic::Ordering;
 use std::time::Duration;
 
@@ -7,29 +8,47 @@ use tdl_core::{ChunkBitmap, TransferId};
 use tokio::sync::mpsc;
 use tokio::time::{Instant, timeout_at};
 
-use super::dispatch::{
-    checkpoint_truncate_impl, handle_immediate_command, maybe_enforce_sidecar_permissions,
-    reply_flush_error,
-};
-use super::{OverlayMap, SeqGuard, WriteCommand, WriterConfig};
+use super::{ChunkDoneUpdate, OverlayMap, SeqGuard, WriteCommand, WriterConfig};
 use crate::error::StorageError;
+use crate::fs_sec::enforce_db_sidecar_permissions;
 use crate::models::u64_to_i64;
 use crate::queries::load_bitmap_row;
+
+pub(crate) fn maybe_enforce_sidecar_permissions(
+    db_path: &Path,
+    sidecar_ready: &mut bool,
+) -> Result<(), StorageError> {
+    if *sidecar_ready {
+        return Ok(());
+    }
+    enforce_db_sidecar_permissions(db_path)?;
+    let wal_path = crate::fs_sec::sidecar_path(db_path, "-wal");
+    let shm_path = crate::fs_sec::sidecar_path(db_path, "-shm");
+    if wal_path.exists() && shm_path.exists() {
+        *sidecar_ready = true;
+    }
+    Ok(())
+}
+
+fn checkpoint_truncate_impl(
+    conn: &Connection,
+    cfg: &WriterConfig,
+    sidecar_ready: &mut bool,
+) -> Result<(), StorageError> {
+    conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);")?;
+    cfg.metrics
+        .wal_checkpoint_count
+        .fetch_add(1, Ordering::Relaxed);
+    *sidecar_ready = false;
+    enforce_db_sidecar_permissions(&cfg.db_path)?;
+    Ok(())
+}
 
 struct PendingBitmap {
     bitmap: ChunkBitmap,
     part_header_crc32: Option<u32>,
     updated_at_ms: i64,
     ops: usize,
-}
-
-struct ChunkDoneUpdate {
-    task_id: TransferId,
-    total_size: u64,
-    offset: u64,
-    len: u64,
-    part_header_crc32: Option<u32>,
-    now_ms: i64,
 }
 
 #[derive(Default)]
@@ -74,6 +93,33 @@ impl WriterState {
         }
         res
     }
+    fn next_command(
+        &mut self,
+        rt: &tokio::runtime::Handle,
+        conn: &mut Connection,
+        rx: &mut mpsc::Receiver<WriteCommand>,
+        cfg: &WriterConfig,
+    ) -> Option<WriteCommand> {
+        loop {
+            match self.flush_deadline {
+                Some(deadline) if !self.pending.is_empty() => {
+                    let received = if Instant::now() < deadline {
+                        rt.block_on(async { timeout_at(deadline, rx.recv()).await })
+                            .ok()
+                    } else {
+                        None
+                    };
+                    match received {
+                        Some(cmd) => return cmd,
+                        None => {
+                            let _ = self.flush_and_reschedule(conn, cfg);
+                        }
+                    }
+                }
+                _ => return rt.block_on(rx.recv()),
+            }
+        }
+    }
 }
 
 pub(crate) fn run_writer_actor(
@@ -84,57 +130,14 @@ pub(crate) fn run_writer_actor(
 ) {
     let mut state = WriterState::default();
 
-    loop {
-        let cmd = match state.flush_deadline {
-            Some(deadline) if !state.pending.is_empty() => {
-                let received = if Instant::now() < deadline {
-                    rt.block_on(async { timeout_at(deadline, rx.recv()).await })
-                        .ok()
-                } else {
-                    None
-                };
-                match received {
-                    Some(cmd) => cmd,
-                    None => {
-                        let _ = state.flush_and_reschedule(&mut conn, &cfg);
-                        continue;
-                    }
-                }
-            }
-            _ => rt.block_on(rx.recv()),
-        };
-        let Some(cmd) = cmd else {
-            let _ = flush_pending_bitmaps(
-                &mut conn,
-                &mut state.pending,
-                &mut state.pending_ops,
-                &cfg,
-                &mut state.sidecar_ready,
-            );
-            break;
-        };
-
+    while let Some(cmd) = state.next_command(&rt, &mut conn, &mut rx, &cfg) {
         match cmd {
-            WriteCommand::MarkChunkDone {
-                task_id,
-                total_size,
-                offset,
-                len,
-                part_header_crc32,
-                now_ms,
-            } => {
+            WriteCommand::MarkChunkDone(upd) => {
                 if state.pending.is_empty() {
                     // An interval beyond the clock range has no timed flush; batch and explicit flushes still apply.
                     state.flush_deadline = Instant::now().checked_add(cfg.flush_interval);
                 }
-                let upd = ChunkDoneUpdate {
-                    task_id,
-                    total_size,
-                    offset,
-                    len,
-                    part_header_crc32,
-                    now_ms,
-                };
+                let task_id = upd.task_id;
                 match stage_chunk_done(&conn, &mut state.pending, &cfg.overlay, upd) {
                     Ok(true) => {
                         state.pending_ops += 1;
@@ -153,12 +156,18 @@ pub(crate) fn run_writer_actor(
                 if !state.pending.is_empty()
                     && let Err(e) = state.flush_and_reschedule(&mut conn, &cfg)
                 {
-                    if let WriteCommand::Shutdown { reply } = other {
-                        drop(conn);
-                        let _ = reply.send(Err(e));
-                        return;
+                    match other {
+                        WriteCommand::Shutdown { reply } => {
+                            drop(conn);
+                            let _ = reply.send(Err(e));
+                            return;
+                        }
+                        WriteCommand::Flush { reply } => {
+                            let _ = reply.send(Err(e));
+                        }
+                        WriteCommand::Immediate(job) => job(Err(e)),
+                        WriteCommand::MarkChunkDone(_) => {}
                     }
-                    reply_flush_error(other, e);
                     continue;
                 }
 
@@ -169,12 +178,28 @@ pub(crate) fn run_writer_actor(
                         let _ = reply.send(res);
                         return;
                     }
-                    cmd => handle_immediate_command(&mut conn, cmd, &cfg, &mut state.sidecar_ready),
+                    WriteCommand::Flush { reply } => {
+                        let _ = reply.send(maybe_enforce_sidecar_permissions(
+                            &cfg.db_path,
+                            &mut state.sidecar_ready,
+                        ));
+                    }
+                    WriteCommand::Immediate(job) => {
+                        job(Ok((&mut conn, &cfg, &mut state.sidecar_ready)));
+                    }
+                    WriteCommand::MarkChunkDone(_) => {}
                 }
             }
         }
     }
 
+    let _ = flush_pending_bitmaps(
+        &mut conn,
+        &mut state.pending,
+        &mut state.pending_ops,
+        &cfg,
+        &mut state.sidecar_ready,
+    );
     let _ = checkpoint_truncate_impl(&conn, &cfg, &mut state.sidecar_ready);
 }
 
@@ -415,14 +440,14 @@ mod tests {
         };
         let join = tokio::task::spawn_blocking(move || run_writer_actor(rt, writer_conn, rx, cfg));
 
-        tx.send(WriteCommand::MarkChunkDone {
+        tx.send(WriteCommand::MarkChunkDone(ChunkDoneUpdate {
             task_id: task.id,
             total_size: 8192,
             offset: 0,
             len: 4096,
             part_header_crc32: None,
             now_ms: 200,
-        })
+        }))
         .await
         .expect("send mark");
 

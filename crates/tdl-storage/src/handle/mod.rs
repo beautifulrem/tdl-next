@@ -26,7 +26,9 @@ use crate::queries::{
 use crate::reconcile::reconcile_storage;
 use crate::writer::{
     AtomicMetrics, OverlayMap, PreparedNamespaceImport, PreparedSessionMeta, WriteCommand,
-    WriterConfig, run_writer_actor,
+    WriterConfig, delete_app_metadata_tx, delete_namespace_tx, import_prepared_tx,
+    maybe_enforce_sidecar_permissions, run_writer_actor, save_app_metadata_tx,
+    save_dc_endpoints_tx, save_session_split_tx, upsert_namespace_profile_tx, upsert_peers_tx,
 };
 
 const TASK_LOCK_SHARDS: usize = 64;
@@ -168,14 +170,43 @@ impl StorageHandle {
         }
     }
 
-    pub(super) async fn send_write<T>(
+    async fn send_control(
         &self,
-        build: impl FnOnce(oneshot::Sender<Result<T, StorageError>>) -> WriteCommand,
-    ) -> Result<T, StorageError> {
+        build: impl FnOnce(oneshot::Sender<Result<(), StorageError>>) -> WriteCommand,
+    ) -> Result<(), StorageError> {
         let (reply, rx) = oneshot::channel();
         self.inner
             .writer_tx
             .send(build(reply))
+            .await
+            .map_err(|_| StorageError::ActorClosed)?;
+        rx.await.map_err(|_| StorageError::ActorClosed)?
+    }
+
+    pub(super) async fn run_write<T: Send + 'static>(
+        &self,
+        f: impl FnOnce(&mut rusqlite::Connection, &WriterConfig) -> Result<T, StorageError>
+        + Send
+        + 'static,
+    ) -> Result<T, StorageError> {
+        let (reply, rx) = oneshot::channel();
+        let job = Box::new(
+            move |ctx: Result<
+                (&mut rusqlite::Connection, &WriterConfig, &mut bool),
+                StorageError,
+            >| {
+                let res = ctx.and_then(|(conn, cfg, sidecar_ready)| {
+                    let out = f(conn, cfg)?;
+                    cfg.metrics.total_writes.fetch_add(1, Ordering::Relaxed);
+                    let _ = maybe_enforce_sidecar_permissions(&cfg.db_path, sidecar_ready);
+                    Ok(out)
+                });
+                let _ = reply.send(res);
+            },
+        );
+        self.inner
+            .writer_tx
+            .send(WriteCommand::Immediate(job))
             .await
             .map_err(|_| StorageError::ActorClosed)?;
         rx.await.map_err(|_| StorageError::ActorClosed)?
@@ -232,7 +263,7 @@ impl StorageHandle {
         &self,
         record: NamespaceRecord,
     ) -> Result<(), StorageError> {
-        self.send_write(|reply| WriteCommand::UpsertNamespaceProfile { record, reply })
+        self.run_write(move |conn, _| upsert_namespace_profile_tx(conn, &record))
             .await
     }
 
@@ -256,9 +287,9 @@ impl StorageHandle {
     /// Deletes a namespace and cascades all SQLite rows associated with it.
     pub async fn delete_namespace(&self, namespace: &Namespace) -> Result<(), StorageError> {
         let _ns_guard = self.inner.ns_sync.write().await;
-        self.send_write(|reply| WriteCommand::DeleteNamespace {
-            namespace: namespace.clone(),
-            reply,
+        let namespace = namespace.clone();
+        self.run_write(move |conn, cfg| {
+            delete_namespace_tx(conn, &namespace, &cfg.overlay, &cfg.flush_seq)
         })
         .await
     }
@@ -270,13 +301,9 @@ impl StorageHandle {
         peers: Vec<CachedPeerRecord>,
         now_ms: i64,
     ) -> Result<(), StorageError> {
-        self.send_write(|reply| WriteCommand::UpsertPeers {
-            namespace: namespace.clone(),
-            peers,
-            now_ms,
-            reply,
-        })
-        .await
+        let namespace = namespace.clone();
+        self.run_write(move |conn, _| upsert_peers_tx(conn, &namespace, &peers, now_ms))
+            .await
     }
 
     /// Lists cached peers for a namespace.
@@ -298,13 +325,10 @@ impl StorageHandle {
         endpoints: &[DcEndpointRecord],
         now_ms: i64,
     ) -> Result<(), StorageError> {
-        self.send_write(|reply| WriteCommand::SaveDcEndpoints {
-            namespace: namespace.clone(),
-            endpoints: endpoints.to_vec(),
-            now_ms,
-            reply,
-        })
-        .await
+        let namespace = namespace.clone();
+        let endpoints = endpoints.to_vec();
+        self.run_write(move |conn, _| save_dc_endpoints_tx(conn, &namespace, &endpoints, now_ms))
+            .await
     }
 
     /// Loads MTProto updates state and channel `pts` for a namespace.
@@ -326,22 +350,17 @@ impl StorageHandle {
         value_json: &str,
         now_ms: i64,
     ) -> Result<(), StorageError> {
-        self.send_write(|reply| WriteCommand::SaveAppMetadata {
-            key: key.to_string(),
-            value_json: value_json.to_string(),
-            now_ms,
-            reply,
-        })
-        .await
+        let key = key.to_string();
+        let value_json = value_json.to_string();
+        self.run_write(move |conn, _| save_app_metadata_tx(conn, &key, &value_json, now_ms))
+            .await
     }
 
     /// Removes the `app_metadata` entry under `key`, if there is one.
     pub async fn delete_app_metadata(&self, key: &str) -> Result<(), StorageError> {
-        self.send_write(|reply| WriteCommand::DeleteAppMetadata {
-            key: key.to_string(),
-            reply,
-        })
-        .await
+        let key = key.to_string();
+        self.run_write(move |conn, _| delete_app_metadata_tx(conn, &key))
+            .await
     }
 
     /// Loads an `app_metadata` entry by key.
@@ -360,12 +379,9 @@ impl StorageHandle {
         peers: Vec<CachedPeerRecord>,
         now_ms: i64,
     ) -> Result<(), StorageError> {
-        self.send_write(|reply| WriteCommand::SaveSessionSplit {
-            namespace: namespace.clone(),
-            session,
-            peers,
-            now_ms,
-            reply,
+        let namespace = namespace.clone();
+        self.run_write(move |conn, _| {
+            save_session_split_tx(conn, &namespace, &session, &peers, now_ms)
         })
         .await
     }
@@ -375,12 +391,8 @@ impl StorageHandle {
         items: Vec<PreparedNamespaceImport>,
         now_ms: i64,
     ) -> Result<(), StorageError> {
-        self.send_write(|reply| WriteCommand::ImportPrepared {
-            items,
-            now_ms,
-            reply,
-        })
-        .await
+        self.run_write(move |conn, _| import_prepared_tx(conn, items, now_ms))
+            .await
     }
 
     /// Runs `PRAGMA integrity_check` on the database.
@@ -407,7 +419,8 @@ impl StorageHandle {
     /// is discarded and logged rather than returned, so it cannot hold up later writes; any other
     /// failure is returned and the updates stay batched for a retry.
     pub async fn flush(&self) -> Result<(), StorageError> {
-        self.send_write(|reply| WriteCommand::Flush { reply }).await
+        self.send_control(|reply| WriteCommand::Flush { reply })
+            .await
     }
 
     /// Reconciles active/interrupted tasks and `.part` staging files against SQLite bitmaps on startup.
@@ -432,7 +445,7 @@ impl StorageHandle {
         };
         self.inner.read_pool.shutdown().await;
         let res = match self
-            .send_write(|reply| WriteCommand::Shutdown { reply })
+            .send_control(|reply| WriteCommand::Shutdown { reply })
             .await
         {
             Ok(()) => Ok(()),

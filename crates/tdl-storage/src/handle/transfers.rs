@@ -9,7 +9,10 @@ use crate::models::TransferHistoryEntry;
 use crate::queries::{
     load_bitmap_row, load_task_row, query_list_tasks, query_tasks_by_ids, query_transfer_history,
 };
-use crate::writer::WriteCommand;
+use crate::writer::{
+    ChunkDoneUpdate, WriteCommand, reset_bitmap_tx, update_task_media_tx, update_task_state_tx,
+    upsert_task_tx,
+};
 
 impl StorageHandle {
     /// Inserts or updates a [`TransferTask`] and its [`ChunkBitmap`].
@@ -25,10 +28,9 @@ impl StorageHandle {
     ) -> Result<(), StorageError> {
         let _ns_guard = self.inner.ns_sync.read().await;
         let _task_guard = self.inner.task_shard_lock(task.id).lock().await;
-        self.send_write(|reply| WriteCommand::UpsertTask {
-            task: Box::new(task.clone()),
-            part_header_crc32,
-            reply,
+        let task = task.clone();
+        self.run_write(move |conn, cfg| {
+            upsert_task_tx(conn, &task, part_header_crc32, &cfg.overlay, &cfg.flush_seq)
         })
         .await
     }
@@ -129,14 +131,17 @@ impl StorageHandle {
         rate_limit_until_ms: Option<i64>,
         now_ms: i64,
     ) -> Result<TransferTask, StorageError> {
-        self.send_write(|reply| WriteCommand::UpdateTaskState {
-            id,
-            via: via.to_vec(),
-            next,
-            last_error,
-            rate_limit_until_ms,
-            now_ms,
-            reply,
+        let via = via.to_vec();
+        self.run_write(move |conn, _| {
+            update_task_state_tx(
+                conn,
+                id,
+                &via,
+                next,
+                last_error,
+                rate_limit_until_ms,
+                now_ms,
+            )
         })
         .await
     }
@@ -157,13 +162,18 @@ impl StorageHandle {
     ) -> Result<(), StorageError> {
         let _ns_guard = self.inner.ns_sync.read().await;
         let _task_guard = self.inner.task_shard_lock(id).lock().await;
-        self.send_write(|reply| WriteCommand::UpdateTaskMedia {
-            id,
-            media: Box::new(media.clone()),
-            total_size,
-            part_header_crc32,
-            now_ms,
-            reply,
+        let media = media.clone();
+        self.run_write(move |conn, cfg| {
+            update_task_media_tx(
+                conn,
+                id,
+                &media,
+                total_size,
+                part_header_crc32,
+                now_ms,
+                &cfg.overlay,
+                &cfg.flush_seq,
+            )
         })
         .await
     }
@@ -227,14 +237,14 @@ impl StorageHandle {
             mark(lock_overlay().entry(task_id).or_insert_with(|| (0, seeded)))?;
         }
 
-        permit.send(WriteCommand::MarkChunkDone {
+        permit.send(WriteCommand::MarkChunkDone(ChunkDoneUpdate {
             task_id,
             total_size,
             offset,
             len,
             part_header_crc32,
             now_ms,
-        });
+        }));
         Ok(())
     }
 
@@ -289,11 +299,15 @@ impl StorageHandle {
     ) -> Result<(), StorageError> {
         let _ns_guard = self.inner.ns_sync.read().await;
         let _task_guard = self.inner.task_shard_lock(task_id).lock().await;
-        self.send_write(|reply| WriteCommand::ResetBitmap {
-            task_id,
-            total_size,
-            now_ms,
-            reply,
+        self.run_write(move |conn, cfg| {
+            reset_bitmap_tx(
+                conn,
+                task_id,
+                total_size,
+                now_ms,
+                &cfg.overlay,
+                &cfg.flush_seq,
+            )
         })
         .await
     }

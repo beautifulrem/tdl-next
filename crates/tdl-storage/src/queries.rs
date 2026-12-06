@@ -1,8 +1,8 @@
 use std::collections::HashMap;
 use std::path::PathBuf;
 
-use rusqlite::{Connection, OptionalExtension, params, params_from_iter};
-use tdl_core::{ChunkBitmap, Namespace, TransferId, TransferKind, TransferTask};
+use rusqlite::{Connection, OptionalExtension, Params, Row, params, params_from_iter};
+use tdl_core::{ChunkBitmap, Namespace, TransferId, TransferTask};
 use tdl_protocol::{SnapshotChannelState, SnapshotUpdatesState};
 
 use crate::error::StorageError;
@@ -10,6 +10,28 @@ use crate::models::{
     CachedPeerRecord, DcEndpointRecord, NamespaceRecord, TransferHistoryEntry, i64_to_u64,
     peer_kind_from_str, transfer_kind_from_str, transfer_state_from_str,
 };
+
+fn collect_rows<T>(
+    stmt: &mut rusqlite::Statement<'_>,
+    params: impl Params,
+    mut parse: impl FnMut(&Row<'_>) -> Result<T, StorageError>,
+) -> Result<Vec<T>, StorageError> {
+    let mut rows = stmt.query(params)?;
+    let mut out = Vec::new();
+    while let Some(row) = rows.next()? {
+        out.push(parse(row)?);
+    }
+    Ok(out)
+}
+
+fn query_opt_row<T>(
+    stmt: &mut rusqlite::Statement<'_>,
+    params: impl Params,
+    parse: impl FnOnce(&Row<'_>) -> Result<T, StorageError>,
+) -> Result<Option<T>, StorageError> {
+    let mut rows = stmt.query(params)?;
+    rows.next()?.map(parse).transpose()
+}
 
 pub(crate) fn query_namespace(
     conn: &Connection,
@@ -20,10 +42,7 @@ pub(crate) fn query_namespace(
                 first_name, last_name, is_bot, secret_ref, created_at_ms, updated_at_ms
          FROM namespaces WHERE namespace = ?1;",
     )?;
-    let row: Option<NamespaceRawRow> = stmt
-        .query_row(params![ns], row_to_namespace_raw)
-        .optional()?;
-    row.map(raw_to_namespace_record).transpose()
+    query_opt_row(&mut stmt, params![ns], parse_namespace_row)
 }
 
 pub(crate) fn query_all_namespaces(
@@ -34,12 +53,7 @@ pub(crate) fn query_all_namespaces(
                 first_name, last_name, is_bot, secret_ref, created_at_ms, updated_at_ms
          FROM namespaces ORDER BY namespace ASC;",
     )?;
-    let rows = stmt.query_map([], row_to_namespace_raw)?;
-    let mut out = Vec::new();
-    for item in rows {
-        out.push(raw_to_namespace_record(item?)?);
-    }
-    Ok(out)
+    collect_rows(&mut stmt, [], parse_namespace_row)
 }
 
 /// Canonical task-row SELECT prefix: all task columns plus the chunk-bitmap ranges,
@@ -63,8 +77,7 @@ pub(crate) fn query_tasks_by_ids(
         let mut stmt = conn.prepare(&sql)?;
         let mut rows = stmt.query(params_from_iter(chunk))?;
         while let Some(row) = rows.next()? {
-            let raw = row_to_raw_task(row)?;
-            let task = raw_task_to_domain(raw)?;
+            let task = parse_task_row(row)?;
             map.insert(task.id, task);
         }
     }
@@ -97,18 +110,12 @@ pub(crate) fn query_list_tasks(
         (Some(_), Some(_)) => SQL_BY_NS_STATE,
     };
     let mut stmt = conn.prepare_cached(sql)?;
-    let mut rows = match (ns_q, st_q) {
-        (None, None) => stmt.query([])?,
-        (Some(ns), None) => stmt.query(params![ns])?,
-        (None, Some(st)) => stmt.query(params![st])?,
-        (Some(ns), Some(st)) => stmt.query(params![ns, st])?,
-    };
-    let mut out = Vec::new();
-    while let Some(row) = rows.next()? {
-        let raw = row_to_raw_task(row)?;
-        out.push(raw_task_to_domain(raw)?);
+    match (ns_q, st_q) {
+        (None, None) => collect_rows(&mut stmt, [], parse_task_row),
+        (Some(ns), None) => collect_rows(&mut stmt, params![ns], parse_task_row),
+        (None, Some(st)) => collect_rows(&mut stmt, params![st], parse_task_row),
+        (Some(ns), Some(st)) => collect_rows(&mut stmt, params![ns, st], parse_task_row),
     }
-    Ok(out)
 }
 
 pub(crate) fn query_transfer_history(
@@ -124,39 +131,20 @@ pub(crate) fn query_transfer_history(
          ORDER BY completed_at_ms DESC, id DESC
          LIMIT ?2;",
     )?;
-    let rows = stmt.query_map(params![ns, limit], |r| {
-        Ok((
-            r.get::<_, i64>(0)?,
-            r.get::<_, String>(1)?,
-            r.get::<_, String>(2)?,
-            r.get::<_, String>(3)?,
-            r.get::<_, String>(4)?,
-            r.get::<_, Option<String>>(5)?,
-            r.get::<_, i64>(6)?,
-            r.get::<_, i64>(7)?,
-            r.get::<_, i64>(8)?,
-            r.get::<_, Option<String>>(9)?,
-        ))
-    })?;
-    let mut out = Vec::new();
-    for item in rows {
-        let r = item?;
-        let final_state = transfer_state_from_str(&r.4)?;
-        let kind: TransferKind = transfer_kind_from_str(&r.3)?;
-        out.push(TransferHistoryEntry {
-            id: r.0,
-            task_id: r.1.parse()?,
-            namespace: Namespace::new(&r.2)?,
-            kind,
-            final_state,
-            destination: r.5.map(PathBuf::from),
-            total_bytes: i64_to_u64(r.6, "total_bytes")?,
-            duration_ms: r.7,
-            completed_at_ms: r.8,
-            error_summary: r.9,
-        });
-    }
-    Ok(out)
+    collect_rows(&mut stmt, params![ns, limit], |r| {
+        Ok(TransferHistoryEntry {
+            id: r.get(0)?,
+            task_id: r.get::<_, String>(1)?.parse()?,
+            namespace: Namespace::new(&r.get::<_, String>(2)?)?,
+            kind: transfer_kind_from_str(&r.get::<_, String>(3)?)?,
+            final_state: transfer_state_from_str(&r.get::<_, String>(4)?)?,
+            destination: r.get::<_, Option<String>>(5)?.map(PathBuf::from),
+            total_bytes: i64_to_u64(r.get(6)?, "total_bytes")?,
+            duration_ms: r.get(7)?,
+            completed_at_ms: r.get(8)?,
+            error_summary: r.get(9)?,
+        })
+    })
 }
 
 pub(crate) fn query_peers(
@@ -169,35 +157,19 @@ pub(crate) fn query_peers(
          FROM peer_cache WHERE namespace = ?1
          ORDER BY peer_kind ASC, peer_id ASC;",
     )?;
-    let rows = stmt.query_map(params![ns], |r| {
-        Ok((
-            r.get::<_, String>(0)?,
-            r.get::<_, i64>(1)?,
-            r.get::<_, Option<i64>>(2)?,
-            r.get::<_, Option<i64>>(3)?,
-            r.get::<_, Option<i64>>(4)?,
-            r.get::<_, Option<String>>(5)?,
-            r.get::<_, Option<String>>(6)?,
-            r.get::<_, Option<String>>(7)?,
-            r.get::<_, Option<i64>>(8)?,
-        ))
-    })?;
-    let mut out = Vec::new();
-    for item in rows {
-        let r = item?;
-        out.push(CachedPeerRecord {
-            kind: peer_kind_from_str(&r.0)?,
-            id: r.1,
-            access_hash: r.2,
-            bot: r.3.map(|v| v != 0),
-            is_self: r.4.map(|v| v != 0),
-            username: r.5,
-            title: r.6,
-            phone: r.7,
-            contacts_hash: r.8,
-        });
-    }
-    Ok(out)
+    collect_rows(&mut stmt, params![ns], |r| {
+        Ok(CachedPeerRecord {
+            kind: peer_kind_from_str(&r.get::<_, String>(0)?)?,
+            id: r.get(1)?,
+            access_hash: r.get(2)?,
+            bot: r.get::<_, Option<i64>>(3)?.map(|v| v != 0),
+            is_self: r.get::<_, Option<i64>>(4)?.map(|v| v != 0),
+            username: r.get(5)?,
+            title: r.get(6)?,
+            phone: r.get(7)?,
+            contacts_hash: r.get(8)?,
+        })
+    })
 }
 
 pub(crate) fn query_dc_endpoints(
@@ -208,7 +180,7 @@ pub(crate) fn query_dc_endpoints(
         "SELECT dc_id, ipv4, ipv6, media_only_addr, cdn_addr
          FROM dc_endpoints WHERE namespace = ?1 ORDER BY dc_id ASC;",
     )?;
-    let rows = stmt.query_map(params![ns], |r| {
+    collect_rows(&mut stmt, params![ns], |r| {
         Ok(DcEndpointRecord {
             dc_id: r.get(0)?,
             ipv4: r.get(1)?,
@@ -216,40 +188,28 @@ pub(crate) fn query_dc_endpoints(
             media_only_addr: r.get(3)?,
             cdn_addr: r.get(4)?,
         })
-    })?;
-    let mut out = Vec::new();
-    for item in rows {
-        out.push(item?);
-    }
-    Ok(out)
+    })
 }
 
 pub(crate) fn query_updates_state(
     conn: &Connection,
     ns: &str,
 ) -> Result<Option<SnapshotUpdatesState>, StorageError> {
-    let base: Option<(i32, i32, i32, i32)> = {
-        let mut stmt = conn.prepare_cached(
-            "SELECT pts, qts, date, seq FROM updates_state WHERE namespace = ?1;",
-        )?;
-        stmt.query_row(params![ns], |r| {
+    let base: Option<(i32, i32, i32, i32)> = conn
+        .prepare_cached("SELECT pts, qts, date, seq FROM updates_state WHERE namespace = ?1;")?
+        .query_row(params![ns], |r| {
             Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))
         })
-        .optional()?
-    };
+        .optional()?;
     let mut stmt = conn.prepare_cached(
         "SELECT channel_id, pts FROM channel_updates_state WHERE namespace = ?1 ORDER BY channel_id ASC;",
     )?;
-    let ch_rows = stmt.query_map(params![ns], |r| {
+    let channels = collect_rows(&mut stmt, params![ns], |r| {
         Ok(SnapshotChannelState {
             id: r.get(0)?,
             pts: r.get(1)?,
         })
     })?;
-    let mut channels = Vec::new();
-    for item in ch_rows {
-        channels.push(item?);
-    }
     if let Some((pts, qts, date, seq)) = base {
         Ok(Some(SnapshotUpdatesState {
             pts,
@@ -277,154 +237,87 @@ pub(crate) fn query_app_metadata(
 }
 
 pub(crate) fn query_journal_mode(conn: &Connection) -> Result<String, StorageError> {
-    let mode: String = conn.query_row("PRAGMA journal_mode;", [], |r| r.get(0))?;
-    Ok(mode)
+    Ok(conn.query_row("PRAGMA journal_mode;", [], |r| r.get(0))?)
 }
 
 pub(crate) fn query_schema_version(conn: &Connection) -> Result<u32, StorageError> {
-    let v: u32 = conn.query_row("PRAGMA user_version;", [], |r| r.get(0))?;
-    Ok(v)
+    Ok(conn.query_row("PRAGMA user_version;", [], |r| r.get(0))?)
 }
 
 pub(crate) fn load_bitmap_row(
     conn: &Connection,
     task_id: TransferId,
 ) -> Result<Option<(ChunkBitmap, Option<u32>)>, StorageError> {
-    let row: Option<(i64, Vec<u8>, Option<i64>)> = {
-        let mut stmt = conn.prepare_cached(
-            "SELECT total_size, compact_ranges, part_header_crc32 FROM chunk_bitmaps WHERE task_id = ?1;",
-        )?;
-        stmt.query_row(params![task_id.to_string()], |r| {
-            Ok((r.get(0)?, r.get(1)?, r.get(2)?))
-        })
-        .optional()?
-    };
-    let Some((total_i64, compact, crc_opt)) = row else {
-        return Ok(None);
-    };
-    let total_size = i64_to_u64(total_i64, "total_size")?;
-    let bm = ChunkBitmap::from_compact_bytes(total_size, &compact)?;
-    let crc = crc_opt
-        .map(|v| {
-            u32::try_from(v).map_err(|_| {
-                StorageError::DatabaseCorrupted(format!("invalid part_header_crc32 {v}"))
+    let mut stmt = conn.prepare_cached(
+        "SELECT total_size, compact_ranges, part_header_crc32 FROM chunk_bitmaps WHERE task_id = ?1;",
+    )?;
+    query_opt_row(&mut stmt, params![task_id.to_string()], |r| {
+        let total_size = i64_to_u64(r.get(0)?, "total_size")?;
+        let compact: Vec<u8> = r.get(1)?;
+        let bm = ChunkBitmap::from_compact_bytes(total_size, &compact)?;
+        let crc = r
+            .get::<_, Option<i64>>(2)?
+            .map(|v| {
+                u32::try_from(v).map_err(|_| {
+                    StorageError::DatabaseCorrupted(format!("invalid part_header_crc32 {v}"))
+                })
             })
-        })
-        .transpose()?;
-    Ok(Some((bm, crc)))
+            .transpose()?;
+        Ok((bm, crc))
+    })
 }
 
 pub(crate) fn load_task_row(
     conn: &Connection,
     task_id: TransferId,
 ) -> Result<Option<TransferTask>, StorageError> {
-    let row: Option<TaskRawRow> = {
-        let mut stmt = conn.prepare_cached(concat!(task_select!(), " WHERE t.id = ?1;"))?;
-        stmt.query_row(params![task_id.to_string()], row_to_raw_task)
-            .optional()?
-    };
-    row.map(raw_task_to_domain).transpose()
+    let mut stmt = conn.prepare_cached(concat!(task_select!(), " WHERE t.id = ?1;"))?;
+    query_opt_row(&mut stmt, params![task_id.to_string()], parse_task_row)
 }
 
-pub(crate) struct TaskRawRow {
-    pub id: String,
-    pub namespace: String,
-    pub kind: String,
-    pub state: String,
-    pub total_size: i64,
-    pub media_json: Option<String>,
-    pub source_link_json: Option<String>,
-    pub destination: Option<String>,
-    pub staging_path: Option<String>,
-    pub created_at_ms: i64,
-    pub updated_at_ms: i64,
-    pub rate_limit_until_ms: Option<i64>,
-    pub attempt: i64,
-    pub last_error: Option<String>,
-    pub compact_ranges: Option<Vec<u8>>,
-}
-
-pub(crate) fn row_to_raw_task(r: &rusqlite::Row<'_>) -> rusqlite::Result<TaskRawRow> {
-    Ok(TaskRawRow {
-        id: r.get(0)?,
-        namespace: r.get(1)?,
-        kind: r.get(2)?,
-        state: r.get(3)?,
-        total_size: r.get(4)?,
-        media_json: r.get(5)?,
-        source_link_json: r.get(6)?,
-        destination: r.get(7)?,
-        staging_path: r.get(8)?,
-        created_at_ms: r.get(9)?,
-        updated_at_ms: r.get(10)?,
-        rate_limit_until_ms: r.get(11)?,
-        attempt: r.get(12)?,
-        last_error: r.get(13)?,
-        compact_ranges: r.get(14)?,
-    })
-}
-
-pub(crate) fn raw_task_to_domain(raw: TaskRawRow) -> Result<TransferTask, StorageError> {
-    let id: TransferId = raw.id.parse()?;
-    let namespace = Namespace::new(&raw.namespace)?;
-    let kind = transfer_kind_from_str(&raw.kind)?;
-    let state = transfer_state_from_str(&raw.state)?;
-    let total_size = i64_to_u64(raw.total_size, "total_size")?;
-    let bitmap = match raw.compact_ranges {
+fn parse_task_row(r: &Row<'_>) -> Result<TransferTask, StorageError> {
+    let total_size = i64_to_u64(r.get(4)?, "total_size")?;
+    let bitmap = match r.get::<_, Option<Vec<u8>>>(14)? {
         Some(bytes) => ChunkBitmap::from_compact_bytes(total_size, &bytes)?,
         None => ChunkBitmap::new(total_size),
     };
-    let media = raw
-        .media_json
+    let media = r
+        .get::<_, Option<String>>(5)?
         .as_deref()
         .map(serde_json::from_str)
         .transpose()
         .map_err(|e| StorageError::DatabaseCorrupted(format!("corrupt media_json: {e}")))?;
-    let source_link = raw
-        .source_link_json
+    let source_link = r
+        .get::<_, Option<String>>(6)?
         .as_deref()
         .map(serde_json::from_str)
         .transpose()
         .map_err(|e| StorageError::DatabaseCorrupted(format!("corrupt source_link_json: {e}")))?;
-    let attempt = u32::try_from(raw.attempt)
-        .map_err(|_| StorageError::DatabaseCorrupted(format!("invalid attempt {}", raw.attempt)))?;
+    let attempt_raw: i64 = r.get(12)?;
+    let attempt = u32::try_from(attempt_raw)
+        .map_err(|_| StorageError::DatabaseCorrupted(format!("invalid attempt {attempt_raw}")))?;
 
     Ok(TransferTask {
-        id,
-        namespace,
-        kind,
-        state,
+        id: r.get::<_, String>(0)?.parse()?,
+        namespace: Namespace::new(&r.get::<_, String>(1)?)?,
+        kind: transfer_kind_from_str(&r.get::<_, String>(2)?)?,
+        state: transfer_state_from_str(&r.get::<_, String>(3)?)?,
         media,
         source_link,
-        destination: raw.destination.map(PathBuf::from),
-        staging_path: raw.staging_path.map(PathBuf::from),
+        destination: r.get::<_, Option<String>>(7)?.map(PathBuf::from),
+        staging_path: r.get::<_, Option<String>>(8)?.map(PathBuf::from),
         bitmap,
-        created_at_ms: raw.created_at_ms,
-        updated_at_ms: raw.updated_at_ms,
-        rate_limit_until_ms: raw.rate_limit_until_ms,
+        created_at_ms: r.get(9)?,
+        updated_at_ms: r.get(10)?,
+        rate_limit_until_ms: r.get(11)?,
         attempt,
-        last_error: raw.last_error,
+        last_error: r.get(13)?,
     })
 }
 
-struct NamespaceRawRow {
-    namespace: String,
-    app_kind: String,
-    api_id: Option<i32>,
-    home_dc: i32,
-    user_id: Option<i64>,
-    username: Option<String>,
-    first_name: Option<String>,
-    last_name: Option<String>,
-    is_bot: i64,
-    secret_ref: Option<String>,
-    created_at_ms: i64,
-    updated_at_ms: i64,
-}
-
-fn row_to_namespace_raw(r: &rusqlite::Row<'_>) -> rusqlite::Result<NamespaceRawRow> {
-    Ok(NamespaceRawRow {
-        namespace: r.get(0)?,
+fn parse_namespace_row(r: &Row<'_>) -> Result<NamespaceRecord, StorageError> {
+    Ok(NamespaceRecord {
+        namespace: Namespace::new(&r.get::<_, String>(0)?)?,
         app_kind: r.get(1)?,
         api_id: r.get(2)?,
         home_dc: r.get(3)?,
@@ -432,26 +325,9 @@ fn row_to_namespace_raw(r: &rusqlite::Row<'_>) -> rusqlite::Result<NamespaceRawR
         username: r.get(5)?,
         first_name: r.get(6)?,
         last_name: r.get(7)?,
-        is_bot: r.get(8)?,
+        is_bot: r.get::<_, i64>(8)? != 0,
         secret_ref: r.get(9)?,
         created_at_ms: r.get(10)?,
         updated_at_ms: r.get(11)?,
-    })
-}
-
-fn raw_to_namespace_record(r: NamespaceRawRow) -> Result<NamespaceRecord, StorageError> {
-    Ok(NamespaceRecord {
-        namespace: Namespace::new(&r.namespace)?,
-        app_kind: r.app_kind,
-        api_id: r.api_id,
-        home_dc: r.home_dc,
-        user_id: r.user_id,
-        username: r.username,
-        first_name: r.first_name,
-        last_name: r.last_name,
-        is_bot: r.is_bot != 0,
-        secret_ref: r.secret_ref,
-        created_at_ms: r.created_at_ms,
-        updated_at_ms: r.updated_at_ms,
     })
 }
