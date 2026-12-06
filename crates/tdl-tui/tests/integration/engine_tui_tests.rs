@@ -926,3 +926,235 @@ async fn worker_rejects_upload_and_forward_resume_without_mutating_task() {
     cancel.cancel();
     let _ = worker.join_handle.await;
 }
+
+#[tokio::test]
+async fn worker_resume_serializes_with_pause_cancel_and_duplicate_resume() {
+    let cluster = MockTelegramCluster::start().await;
+    let payload = vec![0x3d; 64 * 1024];
+    let loc = cluster.seed_file(9101, payload.clone()).await;
+    let (tmp, engine, backend, storage) = setup_test_engine_with_backend(Some(&cluster)).await;
+    let cancel = CancelToken::new();
+    let mut worker = spawn_worker(
+        Arc::clone(&engine),
+        storage.clone(),
+        TuiConfig {
+            download_dir: tmp.path().to_path_buf(),
+            ..TuiConfig::default()
+        },
+        cancel.clone(),
+    );
+
+    let seed_paused = |name: &str| {
+        let mut task = TransferTask::new(
+            Namespace::default(),
+            TransferKind::Download,
+            payload.len() as u64,
+            1_700_000_020,
+        );
+        let dest = tmp.path().join(name);
+        let part = tmp.path().join(format!("{name}.part"));
+        std::fs::write(&part, b"partial").expect("write .part");
+        task.state = TransferState::Paused;
+        task.destination = Some(dest.clone());
+        task.staging_path = Some(part.clone());
+        task.media = Some(MediaDescriptor {
+            file_name: Some(name.to_string()),
+            mime_type: Some("application/octet-stream".into()),
+            size: Some(payload.len() as u64),
+            location: loc.clone(),
+            origin: OriginRef::Message {
+                peer: PeerRefData {
+                    kind: PeerIdKind::Channel,
+                    id: 1,
+                    access_hash: Some(1),
+                },
+                message_id: 1,
+            },
+            message_date: None,
+            grouped_id: None,
+            caption: None,
+        });
+        (task, dest, part)
+    };
+
+    // 1) Duplicate ResumeTask back-to-back must complete cleanly with zero error banners.
+    let (dup_task, dup_dest, _) = seed_paused("dup-resume.bin");
+    storage.upsert_task(&dup_task).await.expect("seed dup");
+    worker
+        .cmd_tx
+        .send(UiCommand::ResumeTask(dup_task.id))
+        .await
+        .expect("send resume 1");
+    worker
+        .cmd_tx
+        .send(UiCommand::ResumeTask(dup_task.id))
+        .await
+        .expect("send resume 2");
+
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    let mut error_banners = Vec::new();
+    while tokio::time::Instant::now() < deadline {
+        if let Ok(Some(upd)) =
+            tokio::time::timeout(Duration::from_millis(80), worker.update_rx.recv()).await
+            && let WorkerUpdate::StatusBanner {
+                is_error: true,
+                message,
+            } = upd
+        {
+            error_banners.push(message);
+        }
+        if storage
+            .get_task(dup_task.id)
+            .await
+            .expect("get dup")
+            .is_some_and(|t| t.state == TransferState::Completed)
+        {
+            break;
+        }
+    }
+    while let Ok(Some(upd)) =
+        tokio::time::timeout(Duration::from_millis(60), worker.update_rx.recv()).await
+    {
+        if let WorkerUpdate::StatusBanner {
+            is_error: true,
+            message,
+        } = upd
+        {
+            error_banners.push(message);
+        }
+    }
+    assert_eq!(
+        storage
+            .get_task(dup_task.id)
+            .await
+            .expect("get dup")
+            .expect("row")
+            .state,
+        TransferState::Completed
+    );
+    assert_eq!(std::fs::read(&dup_dest).expect("read dup"), payload);
+    assert!(
+        error_banners.is_empty(),
+        "duplicate ResumeTask must not emit error banners: {error_banners:?}"
+    );
+
+    // 2) ResumeTask immediately followed by PauseTask must never leave the task stuck in Queued
+    //    or emit error banners.
+    let (pause_task, _, _) = seed_paused("resume-pause.bin");
+    storage.upsert_task(&pause_task).await.expect("seed pause");
+    worker
+        .cmd_tx
+        .send(UiCommand::ResumeTask(pause_task.id))
+        .await
+        .expect("send resume");
+    worker
+        .cmd_tx
+        .send(UiCommand::PauseTask(pause_task.id))
+        .await
+        .expect("send pause");
+    let settle_until = tokio::time::Instant::now() + Duration::from_secs(5);
+    while tokio::time::Instant::now() < settle_until {
+        match tokio::time::timeout(Duration::from_millis(80), worker.update_rx.recv()).await {
+            Ok(Some(WorkerUpdate::StatusBanner {
+                is_error: true,
+                message,
+            })) => {
+                // Only InvalidState(Completed) is acceptable if the fast mock finished before Pause.
+                assert!(
+                    message.contains("Completed") || message.contains("completed"),
+                    "unexpected pause error banner: {message}"
+                );
+            }
+            Ok(Some(_)) => {}
+            Err(_) | Ok(None) => {
+                let st = storage
+                    .get_task(pause_task.id)
+                    .await
+                    .expect("get pause")
+                    .expect("row")
+                    .state;
+                if matches!(st, TransferState::Paused | TransferState::Completed) {
+                    break;
+                }
+            }
+        }
+    }
+    let pause_state = storage
+        .get_task(pause_task.id)
+        .await
+        .expect("get pause")
+        .expect("row")
+        .state;
+    assert!(
+        matches!(
+            pause_state,
+            TransferState::Paused | TransferState::Completed
+        ),
+        "Resume+Pause must settle to Paused or Completed, got {pause_state:?}"
+    );
+
+    // 3) ResumeTask immediately followed by CancelTask must settle cleanly with no stale .part on
+    //    Canceled and no bogus Download failed banner.
+    let (cancel_task, _, cancel_part) = seed_paused("resume-cancel.bin");
+    storage
+        .upsert_task(&cancel_task)
+        .await
+        .expect("seed cancel");
+    worker
+        .cmd_tx
+        .send(UiCommand::ResumeTask(cancel_task.id))
+        .await
+        .expect("send resume");
+    worker
+        .cmd_tx
+        .send(UiCommand::CancelTask(cancel_task.id))
+        .await
+        .expect("send cancel");
+    let settle_until = tokio::time::Instant::now() + Duration::from_secs(5);
+    while tokio::time::Instant::now() < settle_until {
+        match tokio::time::timeout(Duration::from_millis(80), worker.update_rx.recv()).await {
+            Ok(Some(WorkerUpdate::StatusBanner {
+                is_error: true,
+                message,
+            })) => {
+                assert!(
+                    !message.starts_with("Download '"),
+                    "Resume+Cancel must not emit a bogus download failure banner: {message}"
+                );
+            }
+            Ok(Some(_)) => {}
+            Err(_) | Ok(None) => {
+                let st = storage
+                    .get_task(cancel_task.id)
+                    .await
+                    .expect("get cancel")
+                    .expect("row")
+                    .state;
+                if matches!(st, TransferState::Canceled | TransferState::Completed) {
+                    break;
+                }
+            }
+        }
+    }
+    let cancel_state = storage
+        .get_task(cancel_task.id)
+        .await
+        .expect("get cancel")
+        .expect("row")
+        .state;
+    assert!(
+        matches!(
+            cancel_state,
+            TransferState::Canceled | TransferState::Completed
+        ),
+        "Resume+Cancel must settle to Canceled or Completed, got {cancel_state:?}"
+    );
+    if cancel_state == TransferState::Canceled {
+        assert!(!cancel_part.exists(), "canceled task must remove .part");
+    }
+
+    cancel.cancel();
+    let _ = worker.join_handle.await;
+    (*engine).clone().shutdown().await.expect("shutdown");
+    backend.shutdown().await;
+}

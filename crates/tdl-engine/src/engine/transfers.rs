@@ -73,6 +73,9 @@ impl<'a> ActiveTaskGuard<'a> {
                 let mut tasks = inner.active_tasks.lock().unwrap_or_else(|e| e.into_inner());
                 match tasks.entry(task_id) {
                     Entry::Vacant(entry) => {
+                        if cancel.is_cancelled() || inner.root_cancel.is_cancelled() {
+                            return Err(EngineError::Canceled);
+                        }
                         let paths_guard = paths
                             .map(|p| acquire_active_download_paths(inner, p))
                             .transpose()?;

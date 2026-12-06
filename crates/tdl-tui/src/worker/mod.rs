@@ -20,6 +20,7 @@ use tokio::task::JoinSet;
 
 use crate::config::{TuiConfig, TuiView};
 use crate::state::{UiCommand, WorkerUpdate, task_name};
+use commands::TaskOpGates;
 use queries::{
     RefreshGate, load_dialogs, refresh_accounts, refresh_network, refresh_network_metrics,
     refresh_tasks_and_history,
@@ -71,6 +72,7 @@ pub fn spawn_worker_with_backend(
             ns: config.namespace.clone(),
             tx: update_tx,
             history_limit: config.history_limit,
+            task_ops: Arc::new(TaskOpGates::default()),
         },
         managed_backend: initial_backend,
         download_dir: config.download_dir.clone(),
@@ -101,6 +103,7 @@ pub(super) struct Ctx {
     pub(super) ns: Namespace,
     pub(super) tx: mpsc::Sender<WorkerUpdate>,
     pub(super) history_limit: usize,
+    task_ops: Arc<TaskOpGates>,
 }
 
 impl Ctx {
@@ -335,6 +338,8 @@ impl Worker {
 
     fn spawn_task_control(&mut self, id: TransferId, action: TaskControlAction) {
         self.spawn(move |c| async move {
+            let op_guard = c.task_ops.lock(id).await;
+            op_guard.cancel_pending_resume();
             let name = match c.storage.get_task(id).await {
                 Ok(Some(task)) => task_name(&task),
                 _ => id.to_string(),
@@ -343,6 +348,7 @@ impl Worker {
                 TaskControlAction::Pause => (c.engine.pause_task(id).await, "Paused", "Pause"),
                 TaskControlAction::Cancel => (c.engine.cancel_task(id).await, "Canceled", "Cancel"),
             };
+            drop(op_guard);
             let (is_error, message) = match res {
                 Ok(()) => (false, format!("{ok_verb} '{name}'")),
                 Err(err) => (true, format!("{err_verb} '{name}' failed: {err}")),
