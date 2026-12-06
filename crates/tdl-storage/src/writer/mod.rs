@@ -25,7 +25,14 @@ pub(crate) use tasks::{
     reset_bitmap_tx, update_task_media_tx, update_task_state_tx, upsert_task_tx,
 };
 
-pub(crate) type OverlayMap = Arc<RwLock<HashMap<TransferId, (usize, ChunkBitmap)>>>;
+#[derive(Debug)]
+pub(crate) struct OverlayEntry {
+    pub(crate) ops: usize,
+    pub(crate) bitmap: ChunkBitmap,
+    pub(crate) part_header_crc32: Option<u32>,
+}
+
+pub(crate) type OverlayMap = Arc<RwLock<HashMap<TransferId, OverlayEntry>>>;
 
 pub(crate) type ImmediateWriteFn =
     Box<dyn FnOnce(Result<(&mut Connection, &WriterConfig, &mut bool), StorageError>) + Send>;

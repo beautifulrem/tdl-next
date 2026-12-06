@@ -54,7 +54,7 @@ impl SecretStore {
         let key = match kdf_kind {
             KDF_KEY_FILE_HKDF => self.derive_key_from_keyfile(salt)?,
             KDF_ARGON2ID_PASSPHRASE => {
-                let pass = read_vault_passphrase().ok_or_else(|| {
+                let pass = read_vault_passphrase()?.ok_or_else(|| {
                     StorageError::VaultCorrupted(
                         "vault requires TDLN_VAULT_PASSPHRASE to unlock".to_string(),
                     )
@@ -91,7 +91,7 @@ impl SecretStore {
         getrandom::fill(&mut nonce_bytes)
             .map_err(|e| StorageError::SecretStoreUnavailable(format!("CSPRNG failed: {e}")))?;
 
-        let (kdf_kind, key) = if let Some(pass) = read_vault_passphrase() {
+        let (kdf_kind, key) = if let Some(pass) = read_vault_passphrase()? {
             (
                 KDF_ARGON2ID_PASSPHRASE,
                 derive_argon2_key(pass.as_bytes(), &salt)?,
@@ -246,11 +246,16 @@ pub(super) fn resolve_backend(
     }
 }
 
-fn read_vault_passphrase() -> Option<Zeroizing<String>> {
-    match std::env::var("TDLN_VAULT_PASSPHRASE") {
-        Ok(val) if !val.is_empty() => Some(Zeroizing::new(val)),
-        _ => None,
-    }
+fn read_vault_passphrase() -> Result<Option<Zeroizing<String>>, StorageError> {
+    let Some(raw) = std::env::var_os("TDLN_VAULT_PASSPHRASE") else {
+        return Ok(None);
+    };
+    let val = raw.into_string().map_err(|_| {
+        StorageError::Domain(tdl_core::CoreError::InvalidConfig(
+            "invalid TDLN_VAULT_PASSPHRASE: value is not valid UTF-8".to_string(),
+        ))
+    })?;
+    Ok((!val.is_empty()).then(|| Zeroizing::new(val)))
 }
 
 pub(crate) fn aead_seal_chacha20(

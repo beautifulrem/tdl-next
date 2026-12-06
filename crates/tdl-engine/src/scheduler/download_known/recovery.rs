@@ -19,7 +19,11 @@ impl TransferKernel {
         observed_epoch: u64,
         cancel: &CancelToken,
     ) -> Result<(), EngineError> {
-        let _guard = shared.endpoint.refresh_lock.lock().await;
+        let _guard = tokio::select! {
+            biased;
+            () = cancel.cancelled() => return Err(EngineError::Canceled),
+            guard = shared.endpoint.refresh_lock.lock() => guard,
+        };
         if shared.endpoint.refresh_epoch.load(Ordering::Acquire) != observed_epoch {
             return Ok(());
         }

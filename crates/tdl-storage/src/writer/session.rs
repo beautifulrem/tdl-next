@@ -305,7 +305,11 @@ fn save_session_split_in_tx(
                     app_kind: session.app_kind.clone(),
                     api_id: session.api_id,
                     home_dc: session.home_dc,
-                    user_id: session.user_id.or(prev.user_id),
+                    user_id: if session.overwrite_profile_fields {
+                        session.user_id
+                    } else {
+                        session.user_id.or(prev.user_id)
+                    },
                     username,
                     first_name,
                     last_name,

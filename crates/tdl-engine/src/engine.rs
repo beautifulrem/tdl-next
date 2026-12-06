@@ -433,14 +433,16 @@ impl EngineHandle {
             } else {
                 return Err(EngineError::InvalidState(id, task.state));
             };
-        // An active row with no in-process control may belong to another live process.
-        if to == TransferState::Canceled && !task.state.is_active() {
-            self.discard_staging(&task).await;
-        }
         self.inner
             .kernel
             .persist_transition(id, task.state, via, to, Some(reason.to_string()), None)
             .await?;
+        // An active row with no in-process control may belong to another live process;
+        // only unlink after transitioning to terminal Canceled and confirming no in-process
+        // download currently holds the staging path.
+        if to == TransferState::Canceled && !task.state.is_active() {
+            self.discard_staging(&task, true).await;
+        }
         Ok(())
     }
 

@@ -10,8 +10,8 @@ use crate::queries::{
     load_bitmap_row, load_task_row, query_list_tasks, query_tasks_by_ids, query_transfer_history,
 };
 use crate::writer::{
-    ChunkDoneUpdate, WriteCommand, reset_bitmap_tx, update_task_media_tx, update_task_state_tx,
-    upsert_task_tx,
+    ChunkDoneUpdate, OverlayEntry, WriteCommand, reset_bitmap_tx, update_task_media_tx,
+    update_task_state_tx, upsert_task_tx,
 };
 
 impl StorageHandle {
@@ -200,12 +200,16 @@ impl StorageHandle {
             .map_err(|_| StorageError::ActorClosed)?;
 
         // Records the range on an overlay entry, starting over if the size changed.
-        let mark = |entry: &mut (usize, ChunkBitmap)| -> Result<(), StorageError> {
-            if entry.1.total_size() != total_size {
-                entry.1 = ChunkBitmap::new(total_size);
+        let mark = |entry: &mut OverlayEntry| -> Result<(), StorageError> {
+            if entry.bitmap.total_size() != total_size {
+                entry.bitmap = ChunkBitmap::new(total_size);
+                entry.part_header_crc32 = None;
             }
-            entry.1.mark_range_done(offset, len)?;
-            entry.0 += 1;
+            entry.bitmap.mark_range_done(offset, len)?;
+            if let Some(crc) = part_header_crc32 {
+                entry.part_header_crc32 = Some(crc);
+            }
+            entry.ops += 1;
             Ok(())
         };
         let lock_overlay = || {
@@ -225,16 +229,24 @@ impl StorageHandle {
             None => false,
         };
         if !marked {
-            let seeded = match self
+            let (seeded_bm, seeded_crc) = match self
                 .inner
                 .read_pool
                 .query(move |conn| load_bitmap_row(conn, task_id))
                 .await?
             {
-                Some((bm, _)) if bm.total_size() == total_size => bm,
-                _ => ChunkBitmap::new(total_size),
+                Some((bm, crc)) if bm.total_size() == total_size => (bm, crc),
+                _ => (ChunkBitmap::new(total_size), None),
             };
-            mark(lock_overlay().entry(task_id).or_insert_with(|| (0, seeded)))?;
+            mark(
+                lock_overlay()
+                    .entry(task_id)
+                    .or_insert_with(|| OverlayEntry {
+                        ops: 0,
+                        bitmap: seeded_bm,
+                        part_header_crc32: seeded_crc,
+                    }),
+            )?;
         }
 
         permit.send(WriteCommand::MarkChunkDone(ChunkDoneUpdate {
@@ -255,8 +267,8 @@ impl StorageHandle {
     ) -> Result<Option<ChunkBitmap>, StorageError> {
         {
             let guard = self.inner.overlay.read().unwrap_or_else(|p| p.into_inner());
-            if let Some((_, bm)) = guard.get(&task_id) {
-                return Ok(Some(bm.clone()));
+            if let Some(entry) = guard.get(&task_id) {
+                return Ok(Some(entry.bitmap.clone()));
             }
         }
         self.read_consistent(
@@ -264,27 +276,32 @@ impl StorageHandle {
             |row, overlay| {
                 overlay
                     .get(&task_id)
-                    .map(|(_, bm)| bm.clone())
+                    .map(|entry| entry.bitmap.clone())
                     .or_else(|| row.map(|(bm, _)| bm))
             },
         )
         .await
     }
 
-    /// Returns the persisted [`ChunkBitmap`] and optional `.part` header CRC-32 from SQLite.
+    /// Returns the persisted [`ChunkBitmap`] and optional `.part` header CRC-32 from SQLite
+    /// (or the uncommitted overlay entry when chunks have not flushed yet).
     pub async fn get_bitmap_with_crc(
         &self,
         task_id: TransferId,
     ) -> Result<Option<(ChunkBitmap, Option<u32>)>, StorageError> {
+        {
+            let guard = self.inner.overlay.read().unwrap_or_else(|p| p.into_inner());
+            if let Some(entry) = guard.get(&task_id) {
+                return Ok(Some((entry.bitmap.clone(), entry.part_header_crc32)));
+            }
+        }
         self.read_consistent(
             || move |conn| load_bitmap_row(conn, task_id),
             |db_row, overlay| {
-                if let Some((_, bm)) = overlay.get(&task_id) {
-                    let crc = db_row.and_then(|(_, c)| c);
-                    Some((bm.clone(), crc))
-                } else {
-                    db_row
-                }
+                overlay
+                    .get(&task_id)
+                    .map(|entry| (entry.bitmap.clone(), entry.part_header_crc32))
+                    .or(db_row)
             },
         )
         .await
@@ -328,13 +345,10 @@ impl StorageHandle {
 }
 
 /// Replaces the stored bitmap with the in-flight overlay one when both describe the same size.
-fn apply_overlay_bitmap(
-    task: &mut TransferTask,
-    overlay: &HashMap<TransferId, (usize, ChunkBitmap)>,
-) {
-    if let Some((_, bm)) = overlay.get(&task.id)
-        && bm.total_size() == task.bitmap.total_size()
+fn apply_overlay_bitmap(task: &mut TransferTask, overlay: &HashMap<TransferId, OverlayEntry>) {
+    if let Some(entry) = overlay.get(&task.id)
+        && entry.bitmap.total_size() == task.bitmap.total_size()
     {
-        task.bitmap = bm.clone();
+        task.bitmap = entry.bitmap.clone();
     }
 }

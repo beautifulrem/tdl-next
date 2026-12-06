@@ -200,13 +200,12 @@ impl EngineHandle {
             return;
         };
         if forced && !t.state.is_terminal() {
-            self.discard_staging(&t).await;
             let via: &[TransferState] = if t.state == TransferState::Failed {
                 &[TransferState::Queued]
             } else {
                 &[]
             };
-            let _ = self
+            if self
                 .inner
                 .kernel
                 .persist_transition(
@@ -217,9 +216,13 @@ impl EngineHandle {
                     Some("canceled".into()),
                     None,
                 )
-                .await;
+                .await
+                .is_ok()
+            {
+                self.discard_staging(&t, false).await;
+            }
         } else if t.state == TransferState::Canceled {
-            self.discard_staging(&t).await;
+            self.discard_staging(&t, false).await;
         }
     }
 }
@@ -227,8 +230,9 @@ impl EngineHandle {
 impl EngineHandle {
     /// Deletes a canceled download's `.part`: a terminal task can never resume it, and startup
     /// reconciliation skips terminal tasks, so the (possibly preallocated) file would stay forever.
-    /// Kept when another unfinished task (e.g. a re-download of the same file) stages into it.
-    pub(super) async fn discard_staging(&self, task: &TransferTask) {
+    /// Kept when another unfinished task (or an active in-process download when
+    /// `check_active_paths` is set) stages into it.
+    pub(super) async fn discard_staging(&self, task: &TransferTask, check_active_paths: bool) {
         if task.kind != TransferKind::Download {
             return;
         }
@@ -236,6 +240,16 @@ impl EngineHandle {
             return;
         };
         let part_key = dest_collision_key(part);
+        if check_active_paths
+            && self
+                .inner
+                .active_download_paths
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .contains(&part_key)
+        {
+            return;
+        }
         let shared = self
             .inner
             .storage

@@ -8,7 +8,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, RwLock};
 
-use tdl_core::{ChunkBitmap, Namespace, TransferId};
+use tdl_core::{Namespace, TransferId};
 use tdl_protocol::SnapshotUpdatesState;
 use tokio::sync::{Semaphore, mpsc, oneshot};
 
@@ -25,8 +25,8 @@ use crate::queries::{
 };
 use crate::reconcile::reconcile_storage;
 use crate::writer::{
-    AtomicMetrics, OverlayMap, PreparedNamespaceImport, PreparedSessionMeta, WriteCommand,
-    WriterConfig, delete_app_metadata_tx, delete_namespace_tx, import_prepared_tx,
+    AtomicMetrics, OverlayEntry, OverlayMap, PreparedNamespaceImport, PreparedSessionMeta,
+    WriteCommand, WriterConfig, delete_app_metadata_tx, delete_namespace_tx, import_prepared_tx,
     maybe_enforce_sidecar_permissions, run_writer_actor, save_app_metadata_tx,
     save_dc_endpoints_tx, save_session_split_tx, upsert_namespace_profile_tx, upsert_peers_tx,
 };
@@ -221,7 +221,7 @@ impl StorageHandle {
         Q: Fn() -> F,
         F: FnOnce(&rusqlite::Connection) -> Result<D, StorageError> + Send + 'static,
         D: Send + 'static,
-        M: Fn(D, &HashMap<TransferId, (usize, ChunkBitmap)>) -> R,
+        M: Fn(D, &HashMap<TransferId, OverlayEntry>) -> R,
     {
         loop {
             let seq_before = self.inner.flush_seq.load(Ordering::Acquire);

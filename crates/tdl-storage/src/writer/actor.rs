@@ -214,10 +214,10 @@ fn next_flush_backoff(base: Duration, consecutive_errors: u32) -> Duration {
 fn decrement_or_remove_overlay(overlay: &OverlayMap, task_id: TransferId, ops: usize) {
     let mut guard = overlay.write().unwrap_or_else(|p| p.into_inner());
     if let Some(slot) = guard.get_mut(&task_id) {
-        if slot.0 <= ops {
+        if slot.ops <= ops {
             guard.remove(&task_id);
         } else {
-            slot.0 -= ops;
+            slot.ops -= ops;
         }
     }
 }
@@ -425,7 +425,14 @@ mod tests {
             let mut guard = overlay.write().expect("overlay write lock");
             let mut bm = ChunkBitmap::new(8192);
             bm.mark_range_done(0, 4096).expect("mark");
-            guard.insert(task.id, (1, bm));
+            guard.insert(
+                task.id,
+                crate::writer::OverlayEntry {
+                    ops: 1,
+                    bitmap: bm,
+                    part_header_crc32: None,
+                },
+            );
         }
 
         let (tx, rx) = mpsc::channel(8);

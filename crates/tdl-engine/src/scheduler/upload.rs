@@ -445,7 +445,7 @@ impl TransferKernel {
         part_index: i32,
         payload: Vec<u8>,
         cancel: &CancelToken,
-    ) -> Result<Result<(), ProtocolError>, EngineError> {
+    ) -> Result<Result<Duration, ProtocolError>, EngineError> {
         let lease = match self
             .pool
             .acquire_media_lane_proto(dc_id, Some(shared.task_id), cancel)
@@ -454,6 +454,7 @@ impl TransferKernel {
             Ok(lease) => lease,
             Err(proto_err) => return Ok(Err(proto_err)),
         };
+        let started = Instant::now();
         let send = async {
             if shared.is_big {
                 self.pool
@@ -474,7 +475,7 @@ impl TransferKernel {
             }
         };
         tokio::select! {
-            r = send => Ok(r),
+            r = send => Ok(r.map(|()| started.elapsed())),
             () = cancel.cancelled() => Err(EngineError::Canceled),
         }
     }
@@ -549,14 +550,13 @@ impl TransferKernel {
                 len,
             )
             .await?;
-            let started = Instant::now();
             match self
                 .send_upload_part(&shared, dc_id, part_index, payload, &cancel)
                 .await?
             {
-                Ok(()) => {
+                Ok(elapsed) => {
                     return self
-                        .record_upload_part_done(&shared, dc_id, offset, len, started.elapsed())
+                        .record_upload_part_done(&shared, dc_id, offset, len, elapsed)
                         .await;
                 }
                 Err(ProtocolError::TransientDisconnect(msg)) => {
