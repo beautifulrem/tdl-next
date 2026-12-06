@@ -57,6 +57,8 @@ impl TransferKernel {
             let _size_write = shared.size_epoch_lock.write().await;
             writer.reset_total_size(new_total).await?;
             shared.total_size.store(new_total, Ordering::Release);
+            shared.resumed_bytes.store(0, Ordering::Release);
+            shared.reset_epoch.fetch_add(1, Ordering::Release);
             let now_ms = now_unix_ms();
             let new_bm = ChunkBitmap::new(new_total);
             let replan = new_bm.missing_aligned_chunks(shared.part_size, shared.align)?;
@@ -155,7 +157,7 @@ impl TransferKernel {
             kind: TransferKind::Download,
             state,
             bytes_done,
-            resumed_bytes: shared.resumed_bytes,
+            resumed_bytes: shared.resumed_bytes.load(Ordering::Acquire),
             total_bytes,
             chunks_done: shared.chunks_done.load(Ordering::Acquire),
             total_chunks: shared.total_chunks.load(Ordering::Acquire),

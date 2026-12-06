@@ -1403,3 +1403,52 @@ async fn paused_download_does_not_reuse_progress_for_replaced_attachment() {
     engine.shutdown().await.expect("shutdown");
     backend.shutdown().await;
 }
+
+#[tokio::test]
+async fn cancel_task_cancels_idle_failed_task_and_cleans_staging() {
+    let tmp = tempdir().expect("tempdir");
+    let data_dir = tmp.path().join("state");
+    let backend = Arc::new(tdl_testkit::InMemBackend::new(1));
+    let engine = open_engine(
+        &data_dir,
+        EngineConfig::from_app_config(AppConfig {
+            data_dir: data_dir.clone(),
+            ..AppConfig::default()
+        })
+        .expect("cfg"),
+        &backend,
+    )
+    .await;
+
+    let mut task = TransferTask::new(Namespace::default(), TransferKind::Download, 8192, 100);
+    let paths = tdl_engine::resolve_download_paths(
+        tmp.path(),
+        std::path::Path::new("failed.bin"),
+        task.id,
+        false,
+    )
+    .expect("paths");
+    std::fs::write(paths.part_path.as_path(), b"stale partial").expect("write .part");
+    task.destination = Some(paths.final_path.as_path().to_path_buf());
+    task.staging_path = Some(paths.part_path.as_path().to_path_buf());
+    task.state = TransferState::Failed;
+    task.last_error = Some("transient failure".into());
+    engine.storage().upsert_task(&task).await.expect("seed");
+
+    engine
+        .cancel_task(task.id)
+        .await
+        .expect("canceling an idle Failed task must succeed");
+    let got = engine
+        .storage()
+        .get_task(task.id)
+        .await
+        .expect("get_task")
+        .expect("row");
+    assert_eq!(got.state, TransferState::Canceled);
+    assert!(
+        !paths.part_path.as_path().exists(),
+        "staging .part file must be removed on cancel"
+    );
+    engine.shutdown().await.expect("shutdown");
+}

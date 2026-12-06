@@ -339,16 +339,21 @@ impl EngineHandle {
         if task.state == to {
             return Ok(());
         }
-        if !task.can_transition_to(to) {
-            return Err(EngineError::InvalidState(id, task.state));
-        }
+        let via: &[TransferState] =
+            if task.state == TransferState::Failed && to == TransferState::Canceled {
+                &[TransferState::Queued]
+            } else if task.can_transition_to(to) {
+                &[]
+            } else {
+                return Err(EngineError::InvalidState(id, task.state));
+            };
         // An active row with no in-process control may belong to another live process.
         if to == TransferState::Canceled && !task.state.is_active() {
             self.discard_staging(&task).await;
         }
         self.inner
             .kernel
-            .persist_transition(id, task.state, &[], to, Some(reason.to_string()), None)
+            .persist_transition(id, task.state, via, to, Some(reason.to_string()), None)
             .await?;
         Ok(())
     }

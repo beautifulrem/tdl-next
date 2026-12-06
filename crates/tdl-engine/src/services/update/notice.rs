@@ -322,16 +322,29 @@ impl UpdateNotifier {
     pub async fn refresh(&self, cancel: &CancelToken) -> NoticeState {
         let result = fetch_latest_stable(&self.app, cancel).await;
         let now = unix_now();
+        let state_path = self.state_path.clone();
         match result {
-            Ok(latest) => NoticeState::update(&self.state_path, |s| {
-                s.checked_at = now;
-                s.failed_at = 0;
-                s.latest = latest;
-            }),
-            Err(EngineError::Canceled) => self.state(),
+            Ok(latest) => tokio::task::spawn_blocking(move || {
+                NoticeState::update(&state_path, |s| {
+                    s.checked_at = now;
+                    s.failed_at = 0;
+                    s.latest = latest;
+                })
+            })
+            .await
+            .unwrap_or_default(),
+            Err(EngineError::Canceled) => {
+                tokio::task::spawn_blocking(move || NoticeState::load(&state_path))
+                    .await
+                    .unwrap_or_default()
+            }
             Err(err) => {
                 tracing::debug!("update check failed: {err}");
-                NoticeState::update(&self.state_path, |s| s.failed_at = now)
+                tokio::task::spawn_blocking(move || {
+                    NoticeState::update(&state_path, |s| s.failed_at = now)
+                })
+                .await
+                .unwrap_or_default()
             }
         }
     }

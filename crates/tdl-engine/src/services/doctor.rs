@@ -213,7 +213,7 @@ pub(crate) async fn doctor_diagnostics(
         proxy,
         ntp_server: app.ntp_server.clone(),
         mtproto_endpoint: app.mtproto_endpoint.map(|a| a.to_string()),
-        update_base_url: app.update_base_url.clone(),
+        update_base_url: app.update_base_url.as_deref().map(redact_url_credentials),
     };
 
     let db_path = engine.storage().db_path().to_path_buf();
@@ -359,4 +359,15 @@ pub fn format_doctor_table(report: &DoctorReport) -> String {
 pub fn format_doctor_json(report: &DoctorReport) -> Result<String, EngineError> {
     serde_json::to_string_pretty(report)
         .map_err(|e| EngineError::Io(format!("failed to serialize doctor report JSON: {e}")))
+}
+
+fn redact_url_credentials(raw: &str) -> String {
+    match url::Url::parse(raw) {
+        Ok(mut parsed) if !parsed.username().is_empty() || parsed.password().is_some() => {
+            let _ = parsed.set_username("");
+            let _ = parsed.set_password(None);
+            parsed.to_string()
+        }
+        _ => raw.to_string(),
+    }
 }

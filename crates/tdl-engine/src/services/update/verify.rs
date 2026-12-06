@@ -207,7 +207,8 @@ fn decode_signature_bytes(raw: &[u8]) -> Result<[u8; 64], EngineError> {
     if let Ok(text) = std::str::from_utf8(raw)
         && text.contains("-----BEGIN TDLN ED25519 SIGNATURE-----")
     {
-        let decoded = decode_pem_block(text, "TDLN ED25519 SIGNATURE")?;
+        let decoded = decode_pem_block(text, "TDLN ED25519 SIGNATURE")
+            .map_err(|e| EngineError::Integrity(e.to_string()))?;
         if decoded.len() != 64 {
             return Err(EngineError::Integrity(format!(
                 "armored Ed25519 signature must decode to 64 bytes, got {}",

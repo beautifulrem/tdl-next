@@ -1,14 +1,14 @@
 mod rewrite;
 pub(super) mod sources;
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex as StdMutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use tdl_core::{
-    CompiledTemplate, FileTemplateContext, MediaDescriptor, Namespace, SafePath, TemplateRenderer,
-    TransferId,
+    ChunkBitmap, CompiledTemplate, FileTemplateContext, MediaDescriptor, Namespace, SafePath,
+    TemplateRenderer, TransferId, TransferState,
 };
 use tdl_protocol::PeerIdKind;
 use tokio::task::JoinSet;
@@ -318,12 +318,9 @@ async fn execute_download_plan(
             if existing.state.is_terminal() {
                 if opts.overwrite || !cand.final_safe.as_path().exists() {
                     (TransferId::new(), false)
-                } else if opts.skip_same {
-                    summary.skipped_existing += 1;
-                    continue;
                 } else {
                     let err = EngineError::InvalidInput(format!(
-                        "destination '{}' already exists; pass --skip-same to skip it or \
+                        "destination '{}' already exists; pass --skip-same to skip matching files or \
                          --overwrite to replace it",
                         cand.final_safe.as_path().display()
                     ));
@@ -377,6 +374,7 @@ async fn execute_download_plan(
 
     let concurrency = engine.config().app.limit.clamp(1, 64);
     let delay = engine.config().app.delay;
+    let rewrite_lock = Arc::new(StdMutex::new(()));
     let mut join_set: JoinSet<(String, Result<KernelDownloadResult, EngineError>)> = JoinSet::new();
     let mut planned = planned.into_iter().enumerate();
     // Stops the items still running when the batch is canceled, without canceling the caller.
@@ -404,6 +402,7 @@ async fn execute_download_plan(
             let base_dir = opts.dir.clone();
             let overwrite = opts.overwrite;
             let rewrite_ext = opts.rewrite_ext;
+            let rewrite_lock = Arc::clone(&rewrite_lock);
             let lease = takeout_lease.clone();
             let item_cancel = batch_cancel.clone();
             let item_key = format!("{}/{}", item.peer_id, item.msg_id);
@@ -428,6 +427,7 @@ async fn execute_download_plan(
                             let dl_dest = dl_res.destination.clone();
                             let base_dir_bg = base_dir.clone();
                             let rewrite_res = tokio::task::spawn_blocking(move || {
+                                let _guard = rewrite_lock.lock().unwrap_or_else(|e| e.into_inner());
                                 match maybe_rewrite_ext(
                                     &base_dir_bg,
                                     &final_safe,
@@ -462,7 +462,23 @@ async fn execute_download_plan(
                                         dl_res.destination = new_dest;
                                     }
                                 }
-                                Ok(Err(err)) | Err(err) => return (item_key, Err(err)),
+                                Ok(Err(err)) | Err(err) => {
+                                    if let Ok(Some(mut task)) =
+                                        eng.storage().get_task(dl_res.task_id).await
+                                    {
+                                        task.state = TransferState::Failed;
+                                        task.destination = None;
+                                        task.last_error = Some(err.to_string());
+                                        task.bitmap = ChunkBitmap::new(task.bitmap.total_size());
+                                        let _ = eng.storage().upsert_task(&task).await;
+                                    }
+                                    eng.bus().emit(EngineEvent::Error {
+                                        task_id: Some(dl_res.task_id),
+                                        message: err.to_string(),
+                                        retryable: err.is_retryable(),
+                                    });
+                                    return (item_key, Err(err));
+                                }
                             }
                         }
                         Ok(dl_res)
@@ -556,7 +572,8 @@ pub(crate) async fn prepare_serve_session(
     };
 
     let mut entries = Vec::new();
-    let mut seen: HashSet<(i64, i32)> = HashSet::new();
+    let mut seen: HashSet<(PeerIdKind, i64, i32)> = HashSet::new();
+    let mut route_kinds: HashMap<(i64, i32), PeerIdKind> = HashMap::new();
     let mut skipped_unknown_size = 0usize;
     let res: Result<(), EngineError> = async {
         for spec in dialog_specs {
@@ -570,9 +587,18 @@ pub(crate) async fn prepare_serve_session(
                 })
                 .await?;
                 for msg in msgs {
-                    if msg.media.is_none() || !seen.insert((spec.peer.id, msg.id)) {
+                    if msg.media.is_none() || !seen.insert((spec.peer.kind, spec.peer.id, msg.id)) {
                         continue;
                     }
+                    if let Some(&prev_kind) = route_kinds.get(&(spec.peer.id, msg.id))
+                        && prev_kind != spec.peer.kind
+                    {
+                        return Err(EngineError::InvalidInput(format!(
+                            "serve route /{}/{} collides across different peer kinds",
+                            spec.peer.id, msg.id
+                        )));
+                    }
+                    route_kinds.insert((spec.peer.id, msg.id), spec.peer.kind);
                     let Some(total_size) = msg.media.as_ref().and_then(|m| m.size) else {
                         skipped_unknown_size += 1;
                         engine.bus().emit(EngineEvent::LogNotice {

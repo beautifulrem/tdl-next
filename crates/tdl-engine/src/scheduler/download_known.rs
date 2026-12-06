@@ -47,6 +47,7 @@ struct DownloadSharedState {
     refresh_lock: Mutex<()>,
     size_epoch_lock: RwLock<()>,
     refresh_epoch: AtomicU64,
+    reset_epoch: AtomicU64,
     refresh_count: AtomicU32,
     chunks_done: AtomicU64,
     total_chunks: AtomicU64,
@@ -55,7 +56,7 @@ struct DownloadSharedState {
     mtime: OnceLock<i32>,
     task_state: Mutex<TransferState>,
     started_at: Instant,
-    resumed_bytes: u64,
+    resumed_bytes: AtomicU64,
     header_flushed: AtomicBool,
     probe_settled: AtomicBool,
     takeout_id: Option<tdl_core::TakeoutSessionId>,
@@ -87,19 +88,48 @@ impl TransferKernel {
             .await?,
         );
 
+        let res = self
+            .run_known_size_download_inner(req, task, &writer, total_size, resumed_bytes, cancel)
+            .await;
+        match res {
+            Ok((final_total, final_resumed, mtime)) => {
+                let raw_writer = Arc::try_unwrap(writer).map_err(|_| {
+                    EngineError::Io("disk writer still held after workers finished".into())
+                })?;
+                let dest = raw_writer
+                    .finalize(req.overwrite, mtime, self.config.disk.fsync_on_finalize)
+                    .await?;
+                if total_size == 0 {
+                    self.storage.flush().await?;
+                }
+                Ok(KernelDownloadResult {
+                    task_id: task.id,
+                    destination: dest,
+                    total_bytes: final_total,
+                    resumed_bytes: final_resumed,
+                    mtime,
+                })
+            }
+            Err(err) => {
+                if let Ok(raw_writer) = Arc::try_unwrap(writer) {
+                    raw_writer.close().await;
+                }
+                Err(err)
+            }
+        }
+    }
+
+    async fn run_known_size_download_inner(
+        &self,
+        req: &KernelDownloadRequest,
+        task: &mut TransferTask,
+        writer: &Arc<BoundedDiskWriter>,
+        total_size: u64,
+        resumed_bytes: u64,
+        cancel: &CancelToken,
+    ) -> Result<(u64, u64, Option<i32>), EngineError> {
         if total_size == 0 {
-            let dest = Arc::try_unwrap(writer)
-                .map_err(|_| EngineError::Io("disk writer still referenced".into()))?
-                .finalize(req.overwrite, None, self.config.disk.fsync_on_finalize)
-                .await?;
-            self.storage.flush().await?;
-            return Ok(KernelDownloadResult {
-                task_id: task.id,
-                destination: dest,
-                total_bytes: 0,
-                resumed_bytes: 0,
-                mtime: None,
-            });
+            return Ok((0, 0, None));
         }
 
         let initial_chunks = task
@@ -129,6 +159,7 @@ impl TransferKernel {
             refresh_lock: Mutex::new(()),
             size_epoch_lock: RwLock::new(()),
             refresh_epoch: AtomicU64::new(0),
+            reset_epoch: AtomicU64::new(0),
             refresh_count: AtomicU32::new(0),
             chunks_done: AtomicU64::new(0),
             total_chunks: AtomicU64::new(total_chunks),
@@ -136,7 +167,7 @@ impl TransferKernel {
             mtime: OnceLock::new(),
             task_state: Mutex::new(task.state),
             started_at: Instant::now(),
-            resumed_bytes,
+            resumed_bytes: AtomicU64::new(resumed_bytes),
             header_flushed: AtomicBool::new(false),
             probe_settled: AtomicBool::new(false),
             takeout_id: req.takeout.as_ref().map(|t| t.id()),
@@ -180,7 +211,7 @@ impl TransferKernel {
                 };
                 let kernel = self.clone();
                 let s = Arc::clone(&shared);
-                let w = Arc::clone(&writer);
+                let w = Arc::clone(writer);
                 let c = cancel.child_token();
                 workers.spawn(async move { kernel.process_chunk_spec(s, w, spec, c).await });
             }
@@ -231,9 +262,6 @@ impl TransferKernel {
 
         if let Some(err) = first_err {
             workers.shutdown().await;
-            if let Ok(raw_writer) = Arc::try_unwrap(writer) {
-                raw_writer.close().await;
-            }
             let _ = self.storage.flush().await;
             let final_bm = shared.bitmap.lock().await.clone();
             task.bitmap = final_bm;
@@ -242,36 +270,30 @@ impl TransferKernel {
         }
 
         let final_total = shared.total_size.load(Ordering::Acquire);
+        let final_resumed = shared.resumed_bytes.load(Ordering::Acquire);
         let final_bm = shared.bitmap.lock().await.clone();
         task.bitmap = final_bm;
         task.state = *shared.task_state.lock().await;
         let mtime = shared.mtime.get().copied();
 
         if task.state == TransferState::WaitingRateLimit {
-            let now = now_unix_ms();
             *task = self
-                .storage
-                .update_task_state(task.id, TransferState::Running, None, None, now)
+                .persist_transition(
+                    task.id,
+                    TransferState::WaitingRateLimit,
+                    &[],
+                    TransferState::Running,
+                    None,
+                    None,
+                )
                 .await?;
         }
 
         self.storage.flush().await?;
-        let raw_writer = Arc::try_unwrap(writer)
-            .map_err(|_| EngineError::Io("disk writer still held after workers finished".into()))?;
-        let dest = raw_writer
-            .finalize(req.overwrite, mtime, self.config.disk.fsync_on_finalize)
-            .await?;
-
         self.emit_progress_snapshot(&shared, final_total, TransferState::Completed, true)
             .await;
 
-        Ok(KernelDownloadResult {
-            task_id: task.id,
-            destination: dest,
-            total_bytes: final_total,
-            resumed_bytes,
-            mtime,
-        })
+        Ok((final_total, final_resumed, mtime))
     }
 
     async fn process_chunk_spec(
@@ -286,7 +308,7 @@ impl TransferKernel {
         shared.active_workers.fetch_add(1, Ordering::AcqRel);
         let _guard = ActiveWorkerGuard(&shared.active_workers);
 
-        let initial_total = shared.total_size.load(Ordering::Acquire);
+        let initial_reset_epoch = shared.reset_epoch.load(Ordering::Acquire);
         let max_flood_retries = shared.max_chunk_retries.max(3);
         let mut transient_retries = 0u32;
         let mut flood_retries = 0u32;
@@ -295,7 +317,7 @@ impl TransferKernel {
             if cancel.is_cancelled() {
                 return Err(EngineError::Canceled);
             }
-            if shared.total_size.load(Ordering::Acquire) != initial_total {
+            if shared.reset_epoch.load(Ordering::Acquire) != initial_reset_epoch {
                 return Ok(());
             }
 
@@ -335,10 +357,10 @@ impl TransferKernel {
 
                     let bytes_done = {
                         let _size_guard = shared.size_epoch_lock.read().await;
-                        let total_size = shared.total_size.load(Ordering::Acquire);
-                        if total_size != initial_total {
+                        if shared.reset_epoch.load(Ordering::Acquire) != initial_reset_epoch {
                             return Ok(());
                         }
+                        let total_size = shared.total_size.load(Ordering::Acquire);
 
                         if chunk.mtime > 0 {
                             let _ = shared.mtime.set(chunk.mtime);
@@ -463,7 +485,7 @@ impl TransferKernel {
                 Err(ProtocolError::FileReferenceExpired) => {
                     self.refresh_file_ref_single_flight(&shared, &writer, attempt_epoch, &cancel)
                         .await?;
-                    if shared.total_size.load(Ordering::Acquire) != initial_total {
+                    if shared.reset_epoch.load(Ordering::Acquire) != initial_reset_epoch {
                         return Ok(());
                     }
                     continue;

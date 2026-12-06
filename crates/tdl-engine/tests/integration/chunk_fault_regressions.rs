@@ -730,3 +730,130 @@ async fn serve_reader_waits_out_refresh_flood_waits_within_its_budget() {
     );
     assert_eq!(capped_refreshes, 6);
 }
+
+struct SameSizePayloadSwapHook {
+    old_payload: Vec<u8>,
+    new_payload: Vec<u8>,
+    expired_once: AtomicBool,
+}
+
+#[async_trait]
+impl InMemHooks for SameSizePayloadSwapHook {
+    async fn on_get_file_chunk(
+        &self,
+        _lease: &LaneLease,
+        location: &FileLocation,
+        offset: u64,
+        limit: i32,
+        _precise: bool,
+        _cdn_supported: bool,
+        _takeout_id: Option<TakeoutSessionId>,
+    ) -> Option<Result<DownloadChunk, ProtocolError>> {
+        let is_old = matches!(location, FileLocation::PeerPhoto { photo_id: 1001, .. });
+        if is_old && offset == 4096 && !self.expired_once.swap(true, Ordering::AcqRel) {
+            return Some(Err(ProtocolError::FileReferenceExpired));
+        }
+        if is_old && offset >= 8192 {
+            // Simulate an in-flight old-payload chunk arriving after the refresh reset completes.
+            tokio::time::sleep(Duration::from_millis(60)).await;
+        }
+        let src = if is_old {
+            &self.old_payload
+        } else {
+            &self.new_payload
+        };
+        let start = (offset as usize).min(src.len());
+        let end = (start + limit as usize).min(src.len());
+        Some(Ok(DownloadChunk {
+            offset,
+            bytes: src[start..end].to_vec(),
+            file_type: "application/octet-stream".into(),
+            mtime: 0,
+        }))
+    }
+
+    async fn on_refresh_file_reference(
+        &self,
+        origin: &OriginRef,
+    ) -> Option<Result<Vec<MediaSummary>, ProtocolError>> {
+        let peer = tdl_core::PeerRefData {
+            id: 42,
+            kind: tdl_core::PeerIdKind::User,
+            access_hash: Some(99),
+        };
+        Some(Ok(vec![MediaSummary {
+            file_name: Some("swap.bin".into()),
+            mime_type: Some("application/octet-stream".into()),
+            size: Some(self.new_payload.len() as u64),
+            location: FileLocation::PeerPhoto {
+                peer,
+                photo_id: 2002,
+                big: true,
+                dc_id: 1,
+            },
+            origin: origin.clone(),
+            video_meta: None,
+            audio_meta: None,
+        }]))
+    }
+}
+
+#[tokio::test]
+async fn same_size_payload_change_refresh_replaces_all_chunks_cleanly() {
+    let old_payload = vec![0xAAu8; 16_384];
+    let new_payload = vec![0x55u8; 16_384];
+    let hook = Arc::new(SameSizePayloadSwapHook {
+        old_payload,
+        new_payload: new_payload.clone(),
+        expired_once: AtomicBool::new(false),
+    });
+    let tmp = tempdir().expect("tempdir");
+    let data_dir = tmp.path().join("state");
+    let app = AppConfig {
+        data_dir: data_dir.clone(),
+        threads: 4,
+        part_size: 4096,
+        ..AppConfig::default()
+    };
+    let backend = Arc::new(InMemBackend::with_hooks(1, hook));
+    let engine = open_engine(
+        &data_dir,
+        EngineConfig::from_app_config(app).expect("cfg"),
+        &backend,
+    )
+    .await;
+
+    let peer = tdl_core::PeerRefData {
+        id: 42,
+        kind: tdl_core::PeerIdKind::User,
+        access_hash: Some(99),
+    };
+    let mut media = dummy_media(Some(new_payload.len() as u64), "swap.bin");
+    media.location = FileLocation::PeerPhoto {
+        peer,
+        photo_id: 1001,
+        big: true,
+        dc_id: 1,
+    };
+    let res = engine
+        .run_download(
+            KernelDownloadRequest {
+                task_id: None,
+                namespace: Namespace::default(),
+                media,
+                base_dir: tmp.path().to_path_buf(),
+                relative_path: std::path::PathBuf::from("swap.bin"),
+                create_base_dir: true,
+                overwrite: true,
+                restart: false,
+                pause_on_cancel: false,
+                takeout: None,
+            },
+            engine.cancel_token(),
+        )
+        .await
+        .expect("same-size payload swap download");
+    assert_eq!(std::fs::read(&res.destination).expect("read"), new_payload);
+    assert_eq!(res.resumed_bytes, 0);
+    engine.shutdown().await.expect("shutdown");
+}

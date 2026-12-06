@@ -264,6 +264,7 @@ impl ServeMediaRangeReader {
                     crate::scheduler::download_common::count_file_migrate(&mut migrates, cur)?;
                     let mut guard = self.location.write().await;
                     *guard = guard.with_dc_id(target_dc);
+                    *self.cdn_redirect.write().await = None;
                 }
                 Err(ProtocolError::FileReferenceExpired) => {
                     total_expirations += 1;

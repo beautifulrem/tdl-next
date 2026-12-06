@@ -455,12 +455,13 @@ async fn clone_unit(
             let (caption, caption_entities) =
                 resolve_cloned_text(m, edited_caption, opts.drop_captions);
 
-            let mut up_handle = engine
+            let staged_path = dl_res.destination;
+            let up_res = engine
                 .run_upload(
                     KernelUploadRequest {
                         task_id: Some(TransferId::new()),
                         namespace: opts.namespace.clone(),
-                        source_path: dl_res.destination,
+                        source_path: staged_path.clone(),
                         upload_name: raw_name,
                         mime_type,
                         is_photo,
@@ -470,7 +471,11 @@ async fn clone_unit(
                     },
                     cancel.child_token(),
                 )
-                .await?;
+                .await;
+            // Release each staging file immediately after its upload completes so multi-item
+            // albums do not retain up to 10x file size in the staging directory.
+            let _ = tokio::task::spawn_blocking(move || std::fs::remove_file(staged_path)).await;
+            let mut up_handle = up_res?;
 
             up_handle.descriptor.caption_entities = caption_entities;
             if let Some(ref med) = m.media {

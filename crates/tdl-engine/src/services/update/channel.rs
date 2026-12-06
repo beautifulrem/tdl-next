@@ -267,13 +267,23 @@ where
         return false;
     };
     let dir = dir.trim_end_matches('/');
-    if dir.ends_with("/.cargo/bin") {
+    let same = |a: &str, b: &str| {
+        if cfg!(windows) {
+            a.eq_ignore_ascii_case(b)
+        } else {
+            a == b
+        }
+    };
+    if dir
+        .get(dir.len().saturating_sub("/.cargo/bin".len())..)
+        .is_some_and(|tail| same(tail, "/.cargo/bin"))
+    {
         return true;
     }
     get_env("CARGO_HOME")
         .map(|home| home.trim().replace('\\', "/"))
         .filter(|home| !home.is_empty())
-        .is_some_and(|home| dir == format!("{}/bin", home.trim_end_matches('/')))
+        .is_some_and(|home| same(dir, &format!("{}/bin", home.trim_end_matches('/'))))
 }
 
 /// Whether `exe` is a build output: `target/{debug,release}/tdln`, optionally with a

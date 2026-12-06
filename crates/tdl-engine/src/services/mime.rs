@@ -33,147 +33,96 @@ pub fn sniff_file_prefix(path: &Path) -> Result<Vec<u8>, EngineError> {
     Ok(buf)
 }
 
+const MAGIC_PREFIXES: &[(&[u8], (&str, &str))] = &[
+    (&[0xFF, 0xD8, 0xFF], ("image/jpeg", ".jpg")),
+    (
+        &[0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A],
+        ("image/png", ".png"),
+    ),
+    (b"GIF87a", ("image/gif", ".gif")),
+    (b"GIF89a", ("image/gif", ".gif")),
+    (b"II*\x00", ("image/tiff", ".tiff")),
+    (b"MM\x00*", ("image/tiff", ".tiff")),
+    (b"FLV\x01", ("video/x-flv", ".flv")),
+    (b"OggS", ("audio/ogg", ".ogg")),
+    (b"fLaC", ("audio/flac", ".flac")),
+    (b"ID3", ("audio/mpeg", ".mp3")),
+    (b"%PDF-", ("application/pdf", ".pdf")),
+    (b"PK\x03\x04", ("application/zip", ".zip")),
+    (b"PK\x05\x06", ("application/zip", ".zip")),
+    (b"PK\x07\x08", ("application/zip", ".zip")),
+    (&[0x1F, 0x8B], ("application/gzip", ".gz")),
+    (&[0x28, 0xB5, 0x2F, 0xFD], ("application/zstd", ".zst")),
+    (
+        &[0xFD, b'7', b'z', b'X', b'Z', 0x00],
+        ("application/x-xz", ".xz"),
+    ),
+    (
+        &[b'7', b'z', 0xBC, 0xAF, 0x27, 0x1C],
+        ("application/x-7z-compressed", ".7z"),
+    ),
+    (b"Rar!", ("application/vnd.rar", ".rar")),
+];
+
 /// Detects MIME type and preferred leading-dot file extension from magic bytes, falling back
 /// to `file_name_hint` only when magic bytes are ambiguous or generic.
 pub fn detect_mime_and_ext(
     prefix: &[u8],
     file_name_hint: Option<&str>,
 ) -> (&'static str, &'static str) {
-    // Images
-    if prefix.len() >= 3 && prefix[..3] == [0xFF, 0xD8, 0xFF] {
-        return ("image/jpeg", ".jpg");
+    for &(magic, hit) in MAGIC_PREFIXES {
+        if prefix.starts_with(magic) {
+            return hit;
+        }
     }
-    if prefix.len() >= 8 && prefix[..8] == [0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A] {
-        return ("image/png", ".png");
+    if prefix.len() >= 12 && prefix.starts_with(b"RIFF") {
+        match &prefix[8..12] {
+            b"WEBP" => return ("image/webp", ".webp"),
+            b"AVI " => return ("video/x-msvideo", ".avi"),
+            b"WAVE" => return ("audio/wav", ".wav"),
+            _ => {}
+        }
     }
-    if prefix.len() >= 6 && (&prefix[..6] == b"GIF87a" || &prefix[..6] == b"GIF89a") {
-        return ("image/gif", ".gif");
-    }
-    if prefix.len() >= 12 && &prefix[..4] == b"RIFF" && &prefix[8..12] == b"WEBP" {
-        return ("image/webp", ".webp");
-    }
-    if prefix.len() >= 2 && &prefix[..2] == b"BM" && is_plausible_bmp(prefix) {
+    if prefix.starts_with(b"BM") && is_plausible_bmp(prefix) {
         return ("image/bmp", ".bmp");
     }
-    if prefix.len() >= 4 && (&prefix[..4] == b"II*\x00" || &prefix[..4] == b"MM\x00*") {
-        return ("image/tiff", ".tiff");
-    }
     if prefix.len() >= 12 && &prefix[4..8] == b"ftyp" {
-        let brand = &prefix[8..12];
-        if brand == b"avif" || brand == b"avis" {
-            return ("image/avif", ".avif");
+        return match &prefix[8..12] {
+            b"avif" | b"avis" => ("image/avif", ".avif"),
+            b"heic" | b"heix" | b"mif1" => ("image/heic", ".heic"),
+            b"qt  " => ("video/quicktime", ".mov"),
+            b"M4A " | b"M4B " | b"M4P " => ("audio/mp4", ".m4a"),
+            b"M4V " => ("video/mp4", ".m4v"),
+            _ => ("video/mp4", ".mp4"),
+        };
+    }
+    if prefix.starts_with(&[0x1A, 0x45, 0xDF, 0xA3]) {
+        return if contains_bytes(prefix, b"webm") {
+            ("video/webm", ".webm")
+        } else {
+            ("video/x-matroska", ".mkv")
+        };
+    }
+    if let [0xFF, b, ..] = prefix {
+        match b {
+            0xFB | 0xF3 | 0xF2 => return ("audio/mpeg", ".mp3"),
+            0xF1 | 0xF9 => return ("audio/aac", ".aac"),
+            _ => {}
         }
-        if brand == b"heic" || brand == b"heix" || brand == b"mif1" {
-            return ("image/heic", ".heic");
-        }
-        if brand == b"qt  " {
-            return ("video/quicktime", ".mov");
-        }
-        if brand == b"M4A " || brand == b"M4B " || brand == b"M4P " {
-            return ("audio/mp4", ".m4a");
-        }
-        if brand == b"M4V " {
-            return ("video/mp4", ".m4v");
-        }
-        return ("video/mp4", ".mp4");
     }
 
-    // Video / Audio containers
-    if prefix.len() >= 4 && prefix[..4] == [0x1A, 0x45, 0xDF, 0xA3] {
-        if contains_bytes(prefix, b"webm") {
-            return ("video/webm", ".webm");
-        }
-        return ("video/x-matroska", ".mkv");
-    }
-    if prefix.len() >= 12 && &prefix[..4] == b"RIFF" && &prefix[8..12] == b"AVI " {
-        return ("video/x-msvideo", ".avi");
-    }
-    if prefix.len() >= 12 && &prefix[..4] == b"RIFF" && &prefix[8..12] == b"WAVE" {
-        return ("audio/wav", ".wav");
-    }
-    if prefix.len() >= 4 && &prefix[..4] == b"FLV\x01" {
-        return ("video/x-flv", ".flv");
-    }
-    if prefix.len() >= 4 && &prefix[..4] == b"OggS" {
-        return ("audio/ogg", ".ogg");
-    }
-    if prefix.len() >= 4 && &prefix[..4] == b"fLaC" {
-        return ("audio/flac", ".flac");
-    }
-    if prefix.len() >= 3 && &prefix[..3] == b"ID3" {
-        return ("audio/mpeg", ".mp3");
-    }
-    if prefix.len() >= 2
-        && prefix[0] == 0xFF
-        && (prefix[1] == 0xFB || prefix[1] == 0xF3 || prefix[1] == 0xF2)
-    {
-        return ("audio/mpeg", ".mp3");
-    }
-    if prefix.len() >= 2 && prefix[0] == 0xFF && (prefix[1] == 0xF1 || prefix[1] == 0xF9) {
-        return ("audio/aac", ".aac");
-    }
-
-    // Documents & Archives
-    if prefix.len() >= 5 && &prefix[..5] == b"%PDF-" {
-        return ("application/pdf", ".pdf");
-    }
-    if prefix.len() >= 4
-        && (&prefix[..4] == b"PK\x03\x04"
-            || &prefix[..4] == b"PK\x05\x06"
-            || &prefix[..4] == b"PK\x07\x08")
-    {
-        return ("application/zip", ".zip");
-    }
-    if prefix.len() >= 2 && prefix[..2] == [0x1F, 0x8B] {
-        return ("application/gzip", ".gz");
-    }
-    if prefix.len() >= 4 && prefix[..4] == [0x28, 0xB5, 0x2F, 0xFD] {
-        return ("application/zstd", ".zst");
-    }
-    if prefix.len() >= 6 && prefix[..6] == [0xFD, b'7', b'z', b'X', b'Z', 0x00] {
-        return ("application/x-xz", ".xz");
-    }
-    if prefix.len() >= 6 && prefix[..6] == [b'7', b'z', 0xBC, 0xAF, 0x27, 0x1C] {
-        return ("application/x-7z-compressed", ".7z");
-    }
-    if prefix.len() >= 4 && &prefix[..4] == b"Rar!" {
-        return ("application/vnd.rar", ".rar");
-    }
-
-    // Textual formats & hint fallback
+    // Textual formats & hint fallback (reject NUL / binary control bytes).
     if let Some(hint) = file_name_hint
-        && let Some(ext) = hint.rsplit('.').next()
-        && hint.contains('.')
+        && let Some((_, ext)) = hint.rsplit_once('.')
+        && is_likely_plain_text(prefix)
     {
         match ext.to_ascii_lowercase().as_str() {
-            "json" => {
-                if is_likely_plain_text(prefix) {
-                    return ("application/json", ".json");
-                }
-            }
-            "txt" => {
-                if utf8_sniff_slice(prefix).is_some() {
-                    return ("text/plain", ".txt");
-                }
-            }
-            "log" => {
-                if utf8_sniff_slice(prefix).is_some() {
-                    return ("text/plain", ".log");
-                }
-            }
-            "md" => {
-                if utf8_sniff_slice(prefix).is_some() {
-                    return ("text/markdown", ".md");
-                }
-            }
-            "html" | "htm" => {
-                if utf8_sniff_slice(prefix).is_some() {
-                    return ("text/html", ".html");
-                }
-            }
-            "svg" if utf8_sniff_slice(prefix).is_some() && contains_bytes(prefix, b"<svg") => {
-                return ("image/svg+xml", ".svg");
-            }
+            "json" => return ("application/json", ".json"),
+            "txt" => return ("text/plain", ".txt"),
+            "log" => return ("text/plain", ".log"),
+            "md" => return ("text/markdown", ".md"),
+            "html" | "htm" => return ("text/html", ".html"),
+            "svg" if contains_bytes(prefix, b"<svg") => return ("image/svg+xml", ".svg"),
             _ => {}
         }
     }
@@ -352,6 +301,15 @@ mod tests {
         assert_eq!(
             detect_mime_and_ext(br#"{"ok":true}"#, Some("good.json")),
             ("application/json", ".json")
+        );
+        // Binary/NUL bytes with .txt / .html hint must NOT classify as text
+        assert_eq!(
+            detect_mime_and_ext(b"abc\x00def", Some("binary.txt")),
+            ("application/octet-stream", "")
+        );
+        assert_eq!(
+            detect_mime_and_ext(b"<html>\x00</html>", Some("binary.html")),
+            ("application/octet-stream", "")
         );
     }
 }

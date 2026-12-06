@@ -689,13 +689,20 @@ fn normalize_export_type(ty: ChatExportType) -> Result<ChatExportType, EngineErr
             start: Some(b),
             end: Some(a),
         }),
-        ChatExportType::Id {
-            min_id: Some(a),
-            max_id: Some(b),
-        } if a > b => Ok(ChatExportType::Id {
-            min_id: Some(b),
-            max_id: Some(a),
-        }),
+        ChatExportType::Id { min_id, max_id } => {
+            if min_id.is_some_and(|id| id < 0) || max_id.is_some_and(|id| id < 0) {
+                return Err(EngineError::InvalidInput(
+                    "chat export message IDs must be non-negative".to_string(),
+                ));
+            }
+            match (min_id, max_id) {
+                (Some(a), Some(b)) if a > b => Ok(ChatExportType::Id {
+                    min_id: Some(b),
+                    max_id: Some(a),
+                }),
+                _ => Ok(ChatExportType::Id { min_id, max_id }),
+            }
+        }
         ChatExportType::Last { count: 0 } => Err(EngineError::InvalidInput(
             "last export count must be at least 1".to_string(),
         )),

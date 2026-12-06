@@ -252,7 +252,7 @@ fn parse_moov<R: Read + Seek>(
         match &hdr.box_type {
             b"mvhd" => {
                 let payload = read_box_payload(reader, &hdr)?;
-                if let Some(ms) = parse_mvhd_duration_ms(&payload)? {
+                if let Some(ms) = parse_mvhd_duration_ms(&payload) {
                     state.mvhd_duration_ms = Some(ms);
                 }
             }
@@ -277,7 +277,7 @@ fn parse_trak<R: Read + Seek>(
         match &hdr.box_type {
             b"tkhd" => {
                 let payload = read_box_payload(reader, &hdr)?;
-                if let Some((w, h)) = parse_tkhd_dimensions(&payload)? {
+                if let Some((w, h)) = parse_tkhd_dimensions(&payload) {
                     track.tkhd_width = w;
                     track.tkhd_height = h;
                 }
@@ -301,7 +301,7 @@ fn parse_mdia<R: Read + Seek>(
         match &hdr.box_type {
             b"mdhd" => {
                 let payload = read_box_payload(reader, &hdr)?;
-                if let Some(ms) = parse_mvhd_duration_ms(&payload)? {
+                if let Some(ms) = parse_mvhd_duration_ms(&payload) {
                     track.mdhd_duration_ms = Some(ms);
                 }
             }
@@ -343,32 +343,32 @@ fn parse_stbl<R: Read + Seek>(
     walk_child_boxes(reader, parent, state, |reader, hdr, _state| {
         if &hdr.box_type == b"stsd" {
             let payload = read_box_payload(reader, &hdr)?;
-            parse_stsd(&payload, track)?;
+            parse_stsd(&payload, track);
         }
         Ok(())
     })
 }
 
-fn parse_mvhd_duration_ms(payload: &[u8]) -> Result<Option<u64>, EngineError> {
+fn parse_mvhd_duration_ms(payload: &[u8]) -> Option<u64> {
     if payload.len() < 4 {
-        return Ok(None);
+        return None;
     }
     let version = payload[0];
     let (timescale, duration) = match version {
         0 => {
             if payload.len() < 20 {
-                return Ok(None);
+                return None;
             }
             let ts = u32::from_be_bytes([payload[12], payload[13], payload[14], payload[15]]);
             let dur = u32::from_be_bytes([payload[16], payload[17], payload[18], payload[19]]);
             if dur == u32::MAX {
-                return Ok(None);
+                return None;
             }
             (u64::from(ts), u64::from(dur))
         }
         1 => {
             if payload.len() < 32 {
-                return Ok(None);
+                return None;
             }
             let ts = u32::from_be_bytes([payload[20], payload[21], payload[22], payload[23]]);
             let dur = u64::from_be_bytes([
@@ -382,35 +382,35 @@ fn parse_mvhd_duration_ms(payload: &[u8]) -> Result<Option<u64>, EngineError> {
                 payload[31],
             ]);
             if dur == u64::MAX {
-                return Ok(None);
+                return None;
             }
             (u64::from(ts), dur)
         }
-        _ => return Ok(None),
+        _ => return None,
     };
 
     if timescale == 0 {
-        return Ok(None);
+        return None;
     }
     let ms = duration
         .checked_mul(1000)
         .map(|v| v / timescale)
         .unwrap_or_else(|| (duration / timescale).saturating_mul(1000));
-    Ok(Some(ms))
+    Some(ms)
 }
 
-fn parse_tkhd_dimensions(payload: &[u8]) -> Result<Option<(i32, i32)>, EngineError> {
+fn parse_tkhd_dimensions(payload: &[u8]) -> Option<(i32, i32)> {
     if payload.len() < 4 {
-        return Ok(None);
+        return None;
     }
     let version = payload[0];
     let offset = match version {
         0 => 76usize,
         1 => 88usize,
-        _ => return Ok(None),
+        _ => return None,
     };
     if payload.len() < offset + 8 {
-        return Ok(None);
+        return None;
     }
     let w_fixed = u32::from_be_bytes([
         payload[offset],
@@ -426,20 +426,16 @@ fn parse_tkhd_dimensions(payload: &[u8]) -> Result<Option<(i32, i32)>, EngineErr
     ]);
     let w = i32::try_from(w_fixed >> 16).unwrap_or(0);
     let h = i32::try_from(h_fixed >> 16).unwrap_or(0);
-    if w > 0 && h > 0 {
-        Ok(Some((w, h)))
-    } else {
-        Ok(None)
-    }
+    (w > 0 && h > 0).then_some((w, h))
 }
 
-fn parse_stsd(payload: &[u8], track: &mut TrackAccum) -> Result<(), EngineError> {
+fn parse_stsd(payload: &[u8], track: &mut TrackAccum) {
     if payload.len() < 16 {
-        return Ok(());
+        return;
     }
     let entry_count = u32::from_be_bytes([payload[4], payload[5], payload[6], payload[7]]);
     if entry_count == 0 {
-        return Ok(());
+        return;
     }
     let mut pos = 8usize;
     let max_entries = entry_count.min(16);
@@ -476,7 +472,6 @@ fn parse_stsd(payload: &[u8], track: &mut TrackAccum) -> Result<(), EngineError>
         }
         pos += entry_size;
     }
-    Ok(())
 }
 
 #[cfg(test)]

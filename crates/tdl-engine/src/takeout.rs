@@ -109,7 +109,7 @@ pub struct TakeoutManager {
     bus: EngineEventBus,
     slot: Mutex<TakeoutSlot>,
     cleanup_task: Arc<StdMutex<Vec<JoinHandle<()>>>>,
-    rt: tokio::runtime::Handle,
+    rt: Option<tokio::runtime::Handle>,
 }
 
 impl std::fmt::Debug for TakeoutManager {
@@ -153,13 +153,17 @@ impl TakeoutManager {
                 finished: Arc::new(AtomicBool::new(false)),
             }),
             cleanup_task: Arc::new(StdMutex::new(Vec::new())),
-            rt: tokio::runtime::Handle::current(),
+            rt: tokio::runtime::Handle::try_current().ok(),
         }
     }
 
     /// Acquires a shared [`TakeoutLease`], initializing a session if none is active
     /// and cooperatively retrying `TAKEOUT_INIT_DELAY_X`.
     pub async fn acquire(&self, cancel: &CancelToken) -> Result<TakeoutLease, EngineError> {
+        let rt = self
+            .rt
+            .clone()
+            .unwrap_or_else(tokio::runtime::Handle::current);
         loop {
             let delay_secs = {
                 let mut guard = tokio::select! {
@@ -177,9 +181,24 @@ impl TakeoutManager {
                         active_users: Arc::clone(&guard.active_users),
                         finished: Arc::clone(&guard.finished),
                         cleanup_task: Arc::clone(&self.cleanup_task),
-                        rt: self.rt.clone(),
+                        rt: rt.clone(),
                         explicitly_finished: false,
                     });
+                }
+
+                // Wait for any in-flight fallback `finish_takeout` before initializing a new session.
+                let pending_cleanups = {
+                    let mut tasks = self
+                        .cleanup_task
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner());
+                    std::mem::take(&mut *tasks)
+                };
+                for handle in pending_cleanups {
+                    tokio::select! {
+                        _ = handle => {}
+                        () = cancel.cancelled() => return Err(EngineError::Canceled),
+                    }
                 }
 
                 let init_res = tokio::select! {
@@ -199,7 +218,7 @@ impl TakeoutManager {
                             active_users,
                             finished,
                             cleanup_task: Arc::clone(&self.cleanup_task),
-                            rt: self.rt.clone(),
+                            rt: rt.clone(),
                             explicitly_finished: false,
                         });
                     }
@@ -258,9 +277,14 @@ impl Drop for TakeoutManager {
             && guard.active_users.load(Ordering::Acquire) == 0
             && let Some(id) = guard.id.take()
             && !guard.finished.swap(true, Ordering::AcqRel)
+            && let Some(rt) = self
+                .rt
+                .as_ref()
+                .cloned()
+                .or_else(|| tokio::runtime::Handle::try_current().ok())
         {
             let backend = Arc::clone(&self.backend);
-            self.rt.spawn(async move {
+            rt.spawn(async move {
                 let _ = backend.finish_takeout(id, false).await;
             });
         }

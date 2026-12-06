@@ -11,9 +11,10 @@ use tdl_core::{
 use tdl_protocol::{
     MAX_UPLOAD_PART_SIZE, ProtocolError, UploadedFileDescriptor, should_use_big_file,
 };
+use tokio::sync::Mutex;
 use tokio::task::JoinSet;
 
-use super::download_common::{ProgressParams, extract_flood_wait, wait_out_flood};
+use super::download_common::{FloodStateTarget, ProgressParams, extract_flood_wait};
 use super::resume::now_unix_ms;
 use super::{
     ActiveWorkerGuard, KernelUploadRequest, TransferKernel, UploadedFileHandle, validate_task_owner,
@@ -57,6 +58,7 @@ struct UploadSharedState {
     /// Bytes already present in the bitmap when this upload started; excluded from the
     /// reported rate so resumed uploads do not inflate it.
     resumed_bytes: u64,
+    task_state: Mutex<TransferState>,
     max_chunk_retries: u32,
 }
 
@@ -92,9 +94,15 @@ impl TransferKernel {
         let src_mtime_subsec_nanos = src_mtime.map(|d| d.subsec_nanos());
 
         let now_ms = now_unix_ms();
+        const TELEGRAM_MAX_UPLOAD_PARTS: u64 = 4000;
         let mut part_size = self.config.app.part_size.clamp(1024, MAX_UPLOAD_PART_SIZE);
         if validate_upload_part(part_size, false).is_err() {
             part_size = MAX_UPLOAD_PART_SIZE;
+        }
+        while total_size.div_ceil(part_size as u64) > TELEGRAM_MAX_UPLOAD_PARTS
+            && part_size < MAX_UPLOAD_PART_SIZE
+        {
+            part_size = (part_size * 2).min(MAX_UPLOAD_PART_SIZE);
         }
         let is_big = should_use_big_file(total_size);
 
@@ -222,6 +230,7 @@ impl TransferKernel {
             active_workers: AtomicU64::new(0),
             started_at: Instant::now(),
             resumed_bytes: task.bitmap.completed_bytes(),
+            task_state: Mutex::new(task.state),
             max_chunk_retries: self.config.max_chunk_retries,
         });
 
@@ -280,6 +289,7 @@ impl TransferKernel {
         if let Some(err) = first_err {
             workers.shutdown().await;
             let _ = self.storage.flush().await;
+            task.state = *upload_shared.task_state.lock().await;
             if err.is_canceled() {
                 return self
                     .handle_transfer_cancel(&mut task, req.pause_on_cancel)
@@ -294,7 +304,8 @@ impl TransferKernel {
             return Err(err);
         }
 
-        let finalize = async {
+        task.state = *upload_shared.task_state.lock().await;
+        let finalize_res: Result<String, EngineError> = async {
             let checksum = if is_big {
                 String::new()
             } else {
@@ -306,7 +317,7 @@ impl TransferKernel {
                 .await?
             };
             let source_path = req.source_path.clone();
-            tokio::task::spawn_blocking(move || {
+            let checksum = tokio::task::spawn_blocking(move || {
                 let current = source_file.metadata().map_err(|e| {
                     EngineError::from_io_with_path(source_path.display().to_string(), e)
                 })?;
@@ -319,17 +330,46 @@ impl TransferKernel {
                 Ok(checksum)
             })
             .await
-            .map_err(|e| EngineError::Io(format!("inspect upload file task failed: {e}")))?
-        };
-        let md5_checksum = match finalize.await {
+            .map_err(|e| EngineError::Io(format!("inspect upload file task failed: {e}")))??;
+
+            if task.state == TransferState::WaitingRateLimit {
+                task = self
+                    .persist_transition(
+                        task_id,
+                        TransferState::WaitingRateLimit,
+                        &[],
+                        TransferState::Running,
+                        None,
+                        None,
+                    )
+                    .await?;
+            }
+            self.storage.flush().await?;
+            self.persist_transition(
+                task_id,
+                TransferState::Running,
+                &[],
+                TransferState::Completed,
+                None,
+                None,
+            )
+            .await?;
+            Ok(checksum)
+        }
+        .await;
+        let md5_checksum = match finalize_res {
             Ok(checksum) => checksum,
             Err(err) => {
                 let _ = self.mark_task_failed(&mut task, &err.to_string()).await;
+                self.pool.bus().emit(EngineEvent::Error {
+                    task_id: Some(task_id),
+                    message: err.to_string(),
+                    retryable: err.is_retryable(),
+                });
                 return Err(err);
             }
         };
 
-        self.storage.flush().await?;
         self.emit_progress(ProgressParams {
             task_id,
             namespace: &req.namespace,
@@ -349,15 +389,6 @@ impl TransferKernel {
                 .target_workers(home_dc, self.config.app.threads),
             force: true,
         });
-        self.persist_transition(
-            task_id,
-            TransferState::Running,
-            &[],
-            TransferState::Completed,
-            None,
-            None,
-        )
-        .await?;
 
         Ok(UploadedFileHandle {
             task_id,
@@ -505,12 +536,13 @@ impl TransferKernel {
                             seconds,
                             premium,
                         )?;
-                        wait_out_flood(
-                            &self.pool,
+                        let mut target = FloodStateTarget::Shared(&shared.task_state);
+                        self.handle_download_flood_wait(
+                            shared.task_id,
+                            &mut target,
                             flood_dc,
                             seconds,
                             premium,
-                            Some(shared.task_id),
                             &cancel,
                         )
                         .await?;

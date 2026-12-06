@@ -79,10 +79,13 @@ impl UploadKind {
 #[derive(Debug, Clone)]
 struct DiscoveredFile {
     path: PathBuf,
+    canon_path: PathBuf,
     size: u64,
     mtime_secs: i64,
     mtime_subsec_nanos: u32,
     thumb_path: Option<PathBuf>,
+    thumb_meta: Option<(u64, i64, u32)>,
+    thumb_mime: Option<&'static str>,
 }
 
 #[derive(Debug, Clone)]
@@ -140,9 +143,11 @@ pub(crate) async fn submit_upload(
     }
 
     let target_peer = resolve_peer_str(engine, opts.chat.as_deref().unwrap_or(""), &cancel).await?;
-    let (caption, caption_entities) = match opts.caption.as_deref() {
-        Some(raw) if !raw.trim().is_empty() => html::parse_telegram_html(raw)?,
-        _ => (String::new(), Vec::new()),
+    let raw_caption = opts.caption.as_deref().unwrap_or("");
+    let (caption, caption_entities) = if !raw_caption.trim().is_empty() {
+        html::parse_telegram_html(raw_caption)?
+    } else {
+        (String::new(), Vec::new())
     };
 
     if cancel.is_cancelled() {
@@ -178,7 +183,7 @@ pub(crate) async fn submit_upload(
         let in_album = batch.len() > 1;
 
         let idem_key =
-            compute_upload_idem_key(&opts.namespace, &target_peer, topic_id, &caption, &batch);
+            compute_upload_idem_key(&opts.namespace, &target_peer, topic_id, raw_caption, &batch);
         if !opts.restart
             && let Some(raw) = engine.storage().get_app_metadata(&idem_key).await?
             && let Ok(rec) = serde_json::from_str::<UploadIdemRecord>(&raw)
@@ -232,8 +237,7 @@ pub(crate) async fn submit_upload(
                     .and_then(|s| s.to_str())
                     .unwrap_or("thumb.jpg")
                     .to_string();
-                let thumb_prefix = mime::sniff_file_prefix(thumb_path)?;
-                let (thumb_mime, _) = mime::detect_mime_and_ext(&thumb_prefix, Some(&thumb_name));
+                let thumb_mime = item.file.thumb_mime.unwrap_or("image/jpeg");
                 let thumb_det_id =
                     deterministic_transfer_id(format!("{idem_key}|thumb|{idx}").as_bytes());
                 let (thumb_tid, thumb_restart) =
@@ -417,7 +421,7 @@ fn collect_upload_files(
 
         let canon = std::fs::canonicalize(&path)
             .map_err(|e| EngineError::from_io_with_path(path.display().to_string(), e))?;
-        if !seen_canon.insert(canon) {
+        if !seen_canon.insert(canon.clone()) {
             continue;
         }
 
@@ -442,13 +446,19 @@ fn collect_upload_files(
             .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
             .unwrap_or_default();
 
-        let thumb_path = find_and_validate_thumb(&path)?;
+        let (thumb_path, thumb_meta, thumb_mime) = match find_and_validate_thumb(&path)? {
+            Some((tp, tm, mime)) => (Some(tp), Some(tm), Some(mime)),
+            None => (None, None, None),
+        };
         out.push(DiscoveredFile {
             path,
+            canon_path: canon,
             size,
             mtime_secs: mtime.as_secs() as i64,
             mtime_subsec_nanos: mtime.subsec_nanos(),
             thumb_path,
+            thumb_meta,
+            thumb_mime,
         });
     }
 
@@ -503,7 +513,9 @@ fn walk_upload_path_depth(
     )))
 }
 
-fn find_and_validate_thumb(file_path: &Path) -> Result<Option<PathBuf>, EngineError> {
+type ValidatedThumb = (PathBuf, (u64, i64, u32), &'static str);
+
+fn find_and_validate_thumb(file_path: &Path) -> Result<Option<ValidatedThumb>, EngineError> {
     let stem_thumb = file_path.with_extension("thumb");
     let full_thumb = file_path.with_added_extension("thumb");
 
@@ -540,7 +552,17 @@ fn find_and_validate_thumb(file_path: &Path) -> Result<Option<PathBuf>, EngineEr
             thumb_path.display()
         )));
     }
-    Ok(Some(thumb_path))
+    let thumb_mtime = meta
+        .modified()
+        .ok()
+        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+        .unwrap_or_default();
+    let thumb_meta = (
+        meta.len(),
+        thumb_mtime.as_secs() as i64,
+        thumb_mtime.subsec_nanos(),
+    );
+    Ok(Some((thumb_path, thumb_meta, detected_mime)))
 }
 
 fn prepare_upload_item(
@@ -648,7 +670,7 @@ fn compute_upload_idem_key(
     hasher.update(ns.as_str().as_bytes());
     hasher.update([0u8]);
     for (idx, item) in batch.iter().enumerate() {
-        let path_bytes = item.file.path.to_string_lossy();
+        let path_bytes = item.file.canon_path.to_string_lossy();
         hasher.update((path_bytes.len() as u64).to_le_bytes());
         hasher.update(path_bytes.as_bytes());
         hasher.update(item.file.size.to_le_bytes());
@@ -669,6 +691,11 @@ fn compute_upload_idem_key(
             hasher.update([1u8]);
             hasher.update((tp_str.len() as u64).to_le_bytes());
             hasher.update(tp_str.as_bytes());
+            if let Some((t_size, t_secs, t_nanos)) = item.file.thumb_meta {
+                hasher.update(t_size.to_le_bytes());
+                hasher.update(t_secs.to_le_bytes());
+                hasher.update(t_nanos.to_le_bytes());
+            }
         } else {
             hasher.update([0u8]);
         }

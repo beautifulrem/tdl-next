@@ -189,6 +189,7 @@ impl TransferKernel {
                 Err(ProtocolError::FileMigrate { dc_id: target_dc }) => {
                     count_file_migrate(&mut migrates, offset)?;
                     loc = loc.with_dc_id(target_dc);
+                    cdn_redirect = None;
                 }
                 Err(ProtocolError::FileReferenceExpired) => {
                     refreshes += 1;
@@ -211,8 +212,17 @@ impl TransferKernel {
                     let chosen = select_matching_media(&refreshed, &loc).ok_or_else(|| {
                         EngineError::NotFound("refreshed origin returned no matching media".into())
                     })?;
+                    let payload_changed =
+                        !crate::scheduler::resume::same_download_payload(&loc, &chosen.location);
                     loc = chosen.location;
                     cdn_redirect = None;
+                    if payload_changed {
+                        if let Some(w) = writer_opt.as_ref() {
+                            w.reset_total_size(0).await?;
+                        }
+                        offset = 0;
+                        chunks_done = 0;
+                    }
                 }
                 Err(ProtocolError::SlowmodeWait { seconds }) => {
                     self.handle_slowmode_wait(task.id, effective_dc, seconds, cancel)
