@@ -22,7 +22,8 @@ pub(crate) use session::{
     save_dc_endpoints_tx, save_session_split_tx, upsert_namespace_profile_tx, upsert_peers_tx,
 };
 pub(crate) use tasks::{
-    reset_bitmap_tx, update_task_media_tx, update_task_state_tx, upsert_task_tx,
+    reset_bitmap_tx, update_task_destination_tx, update_task_media_tx, update_task_state_tx,
+    upsert_task_tx,
 };
 
 #[derive(Debug)]

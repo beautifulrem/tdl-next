@@ -289,3 +289,39 @@ pub(crate) fn reset_bitmap_tx(
     guard.remove(&task_id);
     Ok(())
 }
+
+/// Updates only a task's `destination` (and optionally resets its chunk bitmap), preserving
+/// `media_json`, `attempt`, `state`, and (when `!reset_bitmap`) `part_header_crc32`.
+pub(crate) fn update_task_destination_tx(
+    conn: &mut Connection,
+    task_id: TransferId,
+    destination: Option<&std::path::Path>,
+    reset_bitmap: bool,
+    now_ms: i64,
+    overlay: &OverlayMap,
+    flush_seq: &AtomicU64,
+) -> Result<(), StorageError> {
+    let task_id_str = task_id.to_string();
+    let dest_str = destination.map(|p| p.to_string_lossy().into_owned());
+    let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+    tx.prepare_cached("UPDATE tasks SET destination = ?1, updated_at_ms = ?2 WHERE id = ?3;")?
+        .execute(params![dest_str, now_ms, &task_id_str])?;
+    if reset_bitmap {
+        tx.prepare_cached(
+            "UPDATE chunk_bitmaps
+             SET completed_bytes = 0,
+                 compact_ranges = ?1,
+                 part_header_crc32 = NULL,
+                 updated_at_ms = ?2
+             WHERE task_id = ?3;",
+        )?
+        .execute(params![Vec::<u8>::new(), now_ms, &task_id_str])?;
+    }
+    let _seq_guard = reset_bitmap.then(|| SeqGuard::begin(flush_seq));
+    tx.commit()?;
+    if reset_bitmap {
+        let mut guard = overlay.write().unwrap_or_else(|p| p.into_inner());
+        guard.remove(&task_id);
+    }
+    Ok(())
+}

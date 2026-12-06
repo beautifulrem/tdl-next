@@ -111,7 +111,6 @@ pub struct TakeoutManager {
     bus: EngineEventBus,
     slot: Mutex<TakeoutSlot>,
     cleanup_task: Arc<StdMutex<Vec<JoinHandle<()>>>>,
-    rt: Option<tokio::runtime::Handle>,
 }
 
 impl std::fmt::Debug for TakeoutManager {
@@ -155,17 +154,13 @@ impl TakeoutManager {
                 finished: Arc::new(AtomicBool::new(false)),
             }),
             cleanup_task: Arc::new(StdMutex::new(Vec::new())),
-            rt: tokio::runtime::Handle::try_current().ok(),
         }
     }
 
     /// Acquires a shared [`TakeoutLease`], initializing a session if none is active
     /// and cooperatively retrying `TAKEOUT_INIT_DELAY_X`.
     pub async fn acquire(&self, cancel: &CancelToken) -> Result<TakeoutLease, EngineError> {
-        let rt = self
-            .rt
-            .clone()
-            .unwrap_or_else(tokio::runtime::Handle::current);
+        let rt = tokio::runtime::Handle::current();
         loop {
             let delay_secs = {
                 let mut guard = tokio::select! {
@@ -278,26 +273,6 @@ impl TakeoutManager {
             self.backend.finish_takeout(id, success).await?;
         }
         Ok(())
-    }
-}
-
-impl Drop for TakeoutManager {
-    fn drop(&mut self) {
-        if let Ok(mut guard) = self.slot.try_lock()
-            && guard.active_users.load(Ordering::Acquire) == 0
-            && let Some(id) = guard.id.take()
-            && !guard.finished.swap(true, Ordering::AcqRel)
-            && let Some(rt) = self
-                .rt
-                .as_ref()
-                .cloned()
-                .or_else(|| tokio::runtime::Handle::try_current().ok())
-        {
-            let backend = Arc::clone(&self.backend);
-            rt.spawn(async move {
-                let _ = backend.finish_takeout(id, false).await;
-            });
-        }
     }
 }
 

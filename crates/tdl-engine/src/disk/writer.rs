@@ -126,6 +126,14 @@ pub struct BoundedDiskWriter {
     join: std::thread::JoinHandle<()>,
 }
 
+/// Controls whether [`BoundedDiskWriter`] opens an existing `.part` file for resume or creates
+/// a fresh staging file.
+#[derive(Debug, Clone, Copy)]
+pub(crate) enum StagingOpenMode {
+    Fresh,
+    Resume { header_seeded: bool, min_len: u64 },
+}
+
 impl BoundedDiskWriter {
     /// Opens or creates a `.part` staging file on a dedicated blocking thread.
     pub async fn open(
@@ -134,16 +142,22 @@ impl BoundedDiskWriter {
         resume: bool,
         cfg: &DiskIoConfig,
     ) -> Result<Self, EngineError> {
-        Self::open_with_resume_state(paths, total_size, resume, resume, cfg).await
+        let mode = if resume {
+            StagingOpenMode::Resume {
+                header_seeded: true,
+                min_len: 0,
+            }
+        } else {
+            StagingOpenMode::Fresh
+        };
+        Self::open_with_mode(paths, total_size, mode, cfg).await
     }
 
-    /// Opens or creates a `.part` staging file, seeding header CRC tracking from existing bytes
-    /// only when `header_seeded` is `true` (i.e., `[0, min(4096, total_size))` is already completed).
-    pub(crate) async fn open_with_resume_state(
+    /// Opens or creates a `.part` staging file according to `mode`.
+    pub(crate) async fn open_with_mode(
         paths: StagingPaths,
         total_size: u64,
-        resume: bool,
-        header_seeded: bool,
+        mode: StagingOpenMode,
         cfg: &DiskIoConfig,
     ) -> Result<Self, EngineError> {
         let queue_cap = cfg.write_queue_chunks.max(1);
@@ -165,7 +179,7 @@ impl BoundedDiskWriter {
         let join = std::thread::Builder::new()
             .name("tdln-disk-writer".to_string())
             .spawn(move || {
-                disk_writer_actor(paths, total_size, resume, header_seeded, rx, init_tx);
+                disk_writer_actor(paths, total_size, mode, rx, init_tx);
             })
             .map_err(|e| EngineError::Io(format!("failed to spawn disk writer thread: {e}")))?;
 
@@ -281,12 +295,11 @@ impl BoundedDiskWriter {
 fn disk_writer_actor(
     paths: StagingPaths,
     total_size: u64,
-    resume: bool,
-    header_seeded: bool,
+    mode: StagingOpenMode,
     mut rx: mpsc::Receiver<DiskCmd>,
     init_tx: oneshot::Sender<Result<(), EngineError>>,
 ) {
-    let open_res = open_staging_file(&paths, total_size, resume, header_seeded);
+    let open_res = open_staging_file(&paths, total_size, mode);
     let (mut file, mut header) = match open_res {
         Ok(pair) => {
             let _ = init_tx.send(Ok(()));
@@ -385,8 +398,7 @@ fn create_and_preallocate_staging(
 fn open_staging_file(
     paths: &StagingPaths,
     total_size: u64,
-    resume: bool,
-    header_seeded: bool,
+    mode: StagingOpenMode,
 ) -> Result<(File, HeaderTracker), EngineError> {
     paths.part_path.create_parent_dirs_checked()?;
     paths.part_path.reverify()?;
@@ -394,10 +406,19 @@ fn open_staging_file(
     let part_str = part_p.display().to_string();
 
     let mut header = HeaderTracker::new(total_size);
-    let file = if resume {
-        match std::fs::symlink_metadata(part_p) {
+    let file = match mode {
+        StagingOpenMode::Resume {
+            header_seeded,
+            min_len,
+        } => match std::fs::symlink_metadata(part_p) {
             Ok(meta) => {
                 ensure_regular_staging_file(&meta, part_p)?;
+                if meta.len() < min_len {
+                    return Err(EngineError::Integrity(format!(
+                        "resume staging file '{part_str}' truncated ({} < {min_len} bytes)",
+                        meta.len()
+                    )));
+                }
                 let mut f = OpenOptions::new()
                     .read(true)
                     .write(true)
@@ -413,21 +434,24 @@ fn open_staging_file(
                 f
             }
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                create_and_preallocate_staging(paths, &part_str, total_size)?
+                return Err(EngineError::Integrity(format!(
+                    "resume staging file '{part_str}' disappeared before open"
+                )));
             }
             Err(e) => return Err(EngineError::from_io_with_path(&part_str, e)),
-        }
-    } else {
-        match std::fs::symlink_metadata(part_p) {
-            Ok(meta) => {
-                ensure_regular_staging_file(&meta, part_p)?;
-                std::fs::remove_file(part_p)
-                    .map_err(|e| EngineError::from_io_with_path(&part_str, e))?;
+        },
+        StagingOpenMode::Fresh => {
+            match std::fs::symlink_metadata(part_p) {
+                Ok(meta) => {
+                    ensure_regular_staging_file(&meta, part_p)?;
+                    std::fs::remove_file(part_p)
+                        .map_err(|e| EngineError::from_io_with_path(&part_str, e))?;
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => return Err(EngineError::from_io_with_path(&part_str, e)),
             }
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-            Err(e) => return Err(EngineError::from_io_with_path(&part_str, e)),
+            create_and_preallocate_staging(paths, &part_str, total_size)?
         }
-        create_and_preallocate_staging(paths, &part_str, total_size)?
     };
 
     Ok((file, header))
@@ -576,9 +600,17 @@ mod tests {
 
         // Simulate a preallocated `.part` where chunk 1 completed but chunk 0 (0..4096) did not.
         std::fs::write(paths.part_path.as_path(), vec![0u8; 8192]).expect("seed prealloc");
-        let writer = BoundedDiskWriter::open_with_resume_state(paths, 8192, true, false, &cfg)
-            .await
-            .expect("open resumed");
+        let writer = BoundedDiskWriter::open_with_mode(
+            paths,
+            8192,
+            StagingOpenMode::Resume {
+                header_seeded: false,
+                min_len: 8192,
+            },
+            &cfg,
+        )
+        .await
+        .expect("open resumed");
         let tail_crc = writer
             .write_chunk(4096, Bytes::from(vec![0xAB; 4096]))
             .await
@@ -594,5 +626,54 @@ mod tests {
             .expect("write head");
         assert_eq!(head_crc, Some(compute_part_header_crc32(&head)));
         writer.close().await;
+    }
+
+    #[tokio::test]
+    async fn resume_open_fails_closed_when_part_is_missing_or_truncated() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let paths = resolve_download_paths(
+            dir.path(),
+            Path::new("missing.bin"),
+            TransferId::new(),
+            false,
+        )
+        .expect("resolve");
+        let cfg = DiskIoConfig::default();
+
+        // Missing `.part` must fail closed instead of zero-creating a new file.
+        let missing_err = BoundedDiskWriter::open_with_mode(
+            paths.clone(),
+            8192,
+            StagingOpenMode::Resume {
+                header_seeded: true,
+                min_len: 4096,
+            },
+            &cfg,
+        )
+        .await
+        .expect_err("missing .part must error on resume");
+        assert!(matches!(missing_err, EngineError::Integrity(_)));
+        assert!(!paths.part_path.as_path().exists());
+
+        // Truncated `.part` shorter than min_len must also fail closed without zero-extending.
+        std::fs::write(paths.part_path.as_path(), vec![0xAA; 1024]).expect("write truncated");
+        let trunc_err = BoundedDiskWriter::open_with_mode(
+            paths.clone(),
+            8192,
+            StagingOpenMode::Resume {
+                header_seeded: true,
+                min_len: 4096,
+            },
+            &cfg,
+        )
+        .await
+        .expect_err("truncated .part must error on resume");
+        assert!(matches!(trunc_err, EngineError::Integrity(_)));
+        assert_eq!(
+            std::fs::metadata(paths.part_path.as_path())
+                .expect("meta")
+                .len(),
+            1024
+        );
     }
 }

@@ -11,8 +11,8 @@ use crate::queries::{
     load_bitmap_row, load_task_row, query_list_tasks, query_tasks_by_ids, query_transfer_history,
 };
 use crate::writer::{
-    ChunkDoneUpdate, OverlayEntry, WriteCommand, reset_bitmap_tx, update_task_media_tx,
-    update_task_state_tx, upsert_task_tx,
+    ChunkDoneUpdate, OverlayEntry, WriteCommand, reset_bitmap_tx, update_task_destination_tx,
+    update_task_media_tx, update_task_state_tx, upsert_task_tx,
 };
 
 impl StorageHandle {
@@ -311,6 +311,32 @@ impl StorageHandle {
                 conn,
                 task_id,
                 total_size,
+                now_ms,
+                &cfg.overlay,
+                &cfg.flush_seq,
+            )
+        })
+        .await
+    }
+
+    /// Updates a task's `destination` path (and optionally resets its bitmap) without clobbering
+    /// `media_json`, `attempt`, `state`, or (when `!reset_bitmap`) `part_header_crc32`.
+    pub async fn update_task_destination(
+        &self,
+        task_id: TransferId,
+        destination: Option<&std::path::Path>,
+        reset_bitmap: bool,
+        now_ms: i64,
+    ) -> Result<(), StorageError> {
+        let _ns_guard = self.inner.ns_sync.read().await;
+        let _task_guard = self.inner.task_shard_lock(task_id).lock().await;
+        let destination = destination.map(std::path::Path::to_path_buf);
+        self.run_write(move |conn, cfg| {
+            update_task_destination_tx(
+                conn,
+                task_id,
+                destination.as_deref(),
+                reset_bitmap,
                 now_ms,
                 &cfg.overlay,
                 &cfg.flush_seq,

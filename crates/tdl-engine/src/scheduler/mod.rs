@@ -230,16 +230,34 @@ impl TransferKernel {
                         if new_dest != finalized.result.destination {
                             task.destination = Some(new_dest.clone());
                             task.updated_at_ms = now_unix_ms();
-                            self.storage.upsert_task(&task).await?;
-                            finalized.result.destination = new_dest;
+                            match self
+                                .storage
+                                .update_task_destination(
+                                    task_id,
+                                    Some(&new_dest),
+                                    false,
+                                    task.updated_at_ms,
+                                )
+                                .await
+                            {
+                                Ok(()) => {
+                                    finalized.result.destination = new_dest;
+                                    Ok(finalized)
+                                }
+                                Err(err) => Err(EngineError::from(err)),
+                            }
+                        } else {
+                            Ok(finalized)
                         }
-                        Ok(finalized)
                     }
                     Err(err) => {
                         task.destination = None;
                         task.bitmap = ChunkBitmap::new(task.bitmap.total_size());
                         task.updated_at_ms = now_unix_ms();
-                        let _ = self.storage.upsert_task(&task).await;
+                        let _ = self
+                            .storage
+                            .update_task_destination(task_id, None, true, task.updated_at_ms)
+                            .await;
                         Err(err)
                     }
                 }

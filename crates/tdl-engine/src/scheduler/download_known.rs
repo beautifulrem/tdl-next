@@ -24,7 +24,7 @@ use super::{
     TransferKernel,
 };
 use crate::CancelToken;
-use crate::disk::{BoundedDiskWriter, StagingPaths};
+use crate::disk::{BoundedDiskWriter, StagingOpenMode, StagingPaths};
 use crate::error::EngineError;
 
 #[derive(Debug, Clone, Copy)]
@@ -125,16 +125,46 @@ impl TransferKernel {
         total_size: u64,
         cancel: &CancelToken,
     ) -> Result<FinalizedDownload, EngineError> {
+        // Re-validate `.part` after acquiring the concurrency slot so a `.part` deleted or
+        // truncated while waiting in the queue restarts cleanly instead of finalizing zeros.
+        if task.bitmap.completed_bytes() > 0 && !req.restart {
+            let stored_crc = self
+                .storage
+                .get_bitmap_with_crc(task.id)
+                .await?
+                .and_then(|(_, crc)| crc);
+            let part_path = paths.part_path.as_path().to_path_buf();
+            let bm_check = task.bitmap.clone();
+            let still_valid = tokio::task::spawn_blocking(move || {
+                tdl_storage::validate_part_for_resume(&part_path, &bm_check, stored_crc)
+            })
+            .await
+            .map_err(|e| EngineError::Io(format!("revalidate part task panicked: {e}")))?;
+            if !still_valid {
+                task.bitmap = ChunkBitmap::new(total_size);
+                self.storage
+                    .reset_bitmap(task.id, total_size, now_unix_ms())
+                    .await?;
+            }
+        }
         let resumed_bytes = task.bitmap.completed_bytes();
         let has_resume = resumed_bytes > 0 && !req.restart;
-        let header_seeded =
-            has_resume && total_size > 0 && task.bitmap.contains_range(0, total_size.min(4096));
+        let open_mode = if has_resume {
+            let min_len = task.bitmap.ranges().last().map_or(0, |r| r.end);
+            let header_seeded =
+                total_size > 0 && task.bitmap.contains_range(0, total_size.min(4096));
+            StagingOpenMode::Resume {
+                header_seeded,
+                min_len,
+            }
+        } else {
+            StagingOpenMode::Fresh
+        };
         let writer = Arc::new(
-            BoundedDiskWriter::open_with_resume_state(
+            BoundedDiskWriter::open_with_mode(
                 paths.clone(),
                 total_size,
-                has_resume,
-                header_seeded,
+                open_mode,
                 &self.config.disk,
             )
             .await?,

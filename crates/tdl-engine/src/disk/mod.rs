@@ -10,6 +10,7 @@ use tdl_core::{SafePath, TransferId, validate_path_segment};
 use crate::error::EngineError;
 
 pub use writer::BoundedDiskWriter;
+pub(crate) use writer::StagingOpenMode;
 
 /// Verifies `path` is a regular non-symlink file and opens it for reading.
 pub(crate) fn open_regular_file(path: &Path, label: &str) -> Result<File, EngineError> {
