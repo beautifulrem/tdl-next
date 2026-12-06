@@ -2,7 +2,9 @@ use std::collections::BTreeMap;
 use std::net::{Ipv4Addr, Ipv6Addr, SocketAddrV4, SocketAddrV6};
 use std::sync::{Arc, Barrier};
 
-use tdl_core::{AppProfile, Namespace};
+use tdl_core::{
+    AppProfile, ChunkBitmap, Namespace, TransferId, TransferKind, TransferState, TransferTask,
+};
 use tdl_protocol::{
     PeerIdKind, SessionSnapshot, SnapshotDcOption, SnapshotPeer, SnapshotUpdatesState,
 };
@@ -13,6 +15,32 @@ use tdl_storage::{
 };
 use tempfile::tempdir;
 use zeroize::Zeroizing;
+
+fn query_peer_rows(
+    db_path: &std::path::Path,
+    ns: &Namespace,
+) -> Vec<(i64, Option<String>, Option<i64>)> {
+    let conn = rusqlite::Connection::open(db_path).expect("open sqlite");
+    let mut stmt = conn
+        .prepare("SELECT peer_id, phone, contacts_hash FROM peer_cache WHERE namespace = ?1 ORDER BY peer_id;")
+        .expect("prepare peer_cache");
+    stmt.query_map([ns.as_str()], |row| {
+        Ok((row.get(0)?, row.get(1)?, row.get(2)?))
+    })
+    .expect("query peer_cache")
+    .collect::<Result<Vec<_>, _>>()
+    .expect("collect peer_cache")
+}
+
+fn has_updates_state(db_path: &std::path::Path, ns: &Namespace) -> bool {
+    let conn = rusqlite::Connection::open(db_path).expect("open sqlite");
+    conn.query_row(
+        "SELECT 1 FROM updates_state WHERE namespace = ?1;",
+        [ns.as_str()],
+        |_| Ok(()),
+    )
+    .is_ok()
+}
 
 fn synthetic_auth_key(byte: u8) -> Zeroizing<[u8; 256]> {
     Zeroizing::new([byte; 256])
@@ -303,12 +331,9 @@ async fn contacts_hash_does_not_inject_zero_id_peer_and_roundtrips_via_export() 
         .await
         .expect("import");
 
-    let peers2 = storage2.list_peers(&ns).await.expect("list_peers");
+    let peers2 = query_peer_rows(storage2.db_path(), &ns);
     assert_eq!(
-        peers2
-            .iter()
-            .find(|p| p.id == 0)
-            .and_then(|p| p.contacts_hash),
+        peers2.iter().find(|(id, _, _)| *id == 0).and_then(|p| p.2),
         Some(987_654_321)
     );
 
@@ -396,9 +421,9 @@ async fn user_switch_and_secretless_recover_purge_stale_peers_secrets_and_update
         )
         .await
         .expect("resave same user 1001");
-    let peers_same = storage.list_peers(&ns).await.expect("list same");
+    let peers_same = query_peer_rows(storage.db_path(), &ns);
     assert_eq!(peers_same.len(), 1);
-    assert_eq!(peers_same[0].phone.as_deref(), Some("15550001"));
+    assert_eq!(peers_same[0].1.as_deref(), Some("15550001"));
 
     // Logging a different user_id (2002) into the same namespace must purge user 1001's peers.
     let key2_hex: String = synthetic_auth_key(0x32)
@@ -432,9 +457,9 @@ async fn user_switch_and_secretless_recover_purge_stale_peers_secrets_and_update
         )
         .await
         .expect("save user 2002");
-    let peers_switched = storage.list_peers(&ns).await.expect("list switched");
+    let peers_switched = query_peer_rows(storage.db_path(), &ns);
     assert_eq!(peers_switched.len(), 1);
-    assert_eq!(peers_switched[0].id, 2002);
+    assert_eq!(peers_switched[0].0, 2002);
 
     // Importing a metadata-only (has_secrets == false) backup entry for `ns` must purge
     // pre-existing SecretStore credentials, peer_cache, and updates_state.
@@ -473,14 +498,8 @@ async fn user_switch_and_secretless_recover_purge_stale_peers_secrets_and_update
             .expect("list ns")
             .contains(&ns)
     );
-    assert!(storage.list_peers(&ns).await.expect("peers").is_empty());
-    assert!(
-        storage
-            .load_updates_state(&ns)
-            .await
-            .expect("updates")
-            .is_none()
-    );
+    assert!(query_peer_rows(storage.db_path(), &ns).is_empty());
+    assert!(!has_updates_state(storage.db_path(), &ns));
 
     storage.shutdown().await.expect("shutdown");
 }
@@ -552,4 +571,64 @@ fn oversized_encrypted_backup_returns_backup_too_large_instead_of_auth_failed() 
         matches!(err, StorageError::BackupTooLarge { limit_bytes: 512 }),
         "expected BackupTooLarge(512), got {err:?}"
     );
+}
+
+#[tokio::test]
+async fn mark_chunk_done_resize_syncs_tasks_total_size_across_overlay_flush_and_reconcile() {
+    let tmp = tempdir().expect("tempdir");
+    let dir = tmp.path().join("store");
+    let storage = StorageHandle::open_in_dir(&dir).await.expect("open");
+    let ns = Namespace::new("resize_ns").expect("ns");
+    let id = TransferId::new();
+    let task = TransferTask {
+        id,
+        namespace: ns.clone(),
+        kind: TransferKind::Download,
+        state: TransferState::Running,
+        media: None,
+        source_link: None,
+        destination: Some(tmp.path().join("grow.bin")),
+        staging_path: Some(tmp.path().join("grow.bin.part")),
+        bitmap: ChunkBitmap::new(0),
+        created_at_ms: 100,
+        updated_at_ms: 100,
+        rate_limit_until_ms: None,
+        attempt: 0,
+        last_error: None,
+    };
+    storage.upsert_task(&task).await.expect("upsert");
+
+    // Mark a chunk whose total_size grew beyond the initial task total_size (0 -> 8192).
+    storage
+        .mark_chunk_done(id, 8192, 0, 8192, Some(0x1234_5678), 200)
+        .await
+        .expect("mark_chunk_done");
+
+    // Pre-flush read must see the resized overlay bitmap rather than dropping it.
+    let pre_flush = storage
+        .get_task(id)
+        .await
+        .expect("pre-flush get_task")
+        .expect("task present");
+    assert_eq!(pre_flush.bitmap.total_size(), 8192);
+    assert_eq!(pre_flush.bitmap.completed_bytes(), 8192);
+
+    // Flush must update both chunk_bitmaps.total_size and tasks.total_size atomically.
+    storage.flush().await.expect("flush");
+    let post_flush = storage
+        .get_task(id)
+        .await
+        .expect("post-flush get_task")
+        .expect("task present");
+    assert_eq!(post_flush.bitmap.total_size(), 8192);
+    assert_eq!(post_flush.bitmap.completed_bytes(), 8192);
+
+    // Startup reconciliation must also parse the task without InvalidChunkSpec errors.
+    let report = storage
+        .reconcile_on_startup(300)
+        .await
+        .expect("reconcile_on_startup");
+    assert_eq!(report.paused_interrupted, vec![id]);
+
+    storage.shutdown().await.expect("shutdown");
 }

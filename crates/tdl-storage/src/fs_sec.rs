@@ -9,13 +9,25 @@ use crate::error::StorageError;
 #[cfg(unix)]
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
 
+/// Trims trailing separators and trailing `/.` components so POSIX `lstat` inspects the
+/// symlink entry itself instead of dereferencing through a trailing slash.
+fn strip_trailing_for_lstat(path: &Path) -> &Path {
+    let normalized = path.components().as_path();
+    if normalized.as_os_str().is_empty() {
+        path
+    } else {
+        normalized
+    }
+}
+
 #[cfg(not(windows))]
 pub(crate) fn symlink_metadata_stable(path: &Path) -> std::io::Result<std::fs::Metadata> {
-    std::fs::symlink_metadata(path)
+    std::fs::symlink_metadata(strip_trailing_for_lstat(path))
 }
 
 #[cfg(windows)]
 pub(crate) fn symlink_metadata_stable(path: &Path) -> std::io::Result<std::fs::Metadata> {
+    let path = strip_trailing_for_lstat(path);
     let mut attempt = 0u32;
     loop {
         match std::fs::symlink_metadata(path) {
@@ -60,6 +72,7 @@ pub fn reject_symlink_entry(path: &Path) -> Result<(), StorageError> {
 
 /// Ensures `dir` exists as a non-symlink directory with strict `0o700` permissions on Unix.
 pub(crate) fn ensure_secure_dir(dir: &Path) -> Result<(), StorageError> {
+    let dir = strip_trailing_for_lstat(dir);
     reject_symlink_entry(dir)?;
     let io_err = |e: std::io::Error| {
         StorageError::Io(format!("cannot prepare directory '{}': {e}", dir.display()))
@@ -292,5 +305,43 @@ fn write_and_persist_atomic(
 pub(crate) fn sync_dir(dir: &Path) {
     if let Ok(d) = File::open(dir) {
         let _ = d.sync_all();
+    }
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use std::os::unix::fs::symlink;
+    use std::path::PathBuf;
+
+    use super::*;
+
+    #[test]
+    fn trailing_slash_and_dot_do_not_bypass_symlink_checks() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let real_dir = tmp.path().join("real");
+        std::fs::create_dir(&real_dir).expect("create real dir");
+        let link_dir = tmp.path().join("link");
+        symlink(&real_dir, &link_dir).expect("create symlink");
+
+        let with_slash = PathBuf::from(format!("{}/", link_dir.display()));
+        let with_dot = link_dir.join(".");
+        for candidate in [&link_dir, &with_slash, &with_dot] {
+            assert!(
+                matches!(
+                    reject_symlink_entry(candidate),
+                    Err(StorageError::UnsafePath(_))
+                ),
+                "expected UnsafePath for {}",
+                candidate.display()
+            );
+            assert!(
+                matches!(
+                    ensure_secure_dir(candidate),
+                    Err(StorageError::UnsafePath(_))
+                ),
+                "expected UnsafePath for ensure_secure_dir({})",
+                candidate.display()
+            );
+        }
     }
 }

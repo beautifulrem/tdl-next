@@ -9,7 +9,6 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, RwLock};
 
 use tdl_core::{Namespace, TransferId};
-use tdl_protocol::SnapshotUpdatesState;
 use tokio::sync::{Semaphore, mpsc, oneshot};
 
 use crate::error::StorageError;
@@ -20,8 +19,8 @@ use crate::models::{
 };
 use crate::pool::WalReadPool;
 use crate::queries::{
-    query_all_namespaces, query_app_metadata, query_journal_mode, query_namespace, query_peers,
-    query_schema_version, query_updates_state,
+    query_all_namespaces, query_app_metadata, query_journal_mode, query_namespace,
+    query_schema_version,
 };
 use crate::reconcile::reconcile_storage;
 use crate::writer::{
@@ -301,18 +300,6 @@ impl StorageHandle {
             .await
     }
 
-    /// Lists cached peers for a namespace.
-    pub async fn list_peers(
-        &self,
-        namespace: &Namespace,
-    ) -> Result<Vec<CachedPeerRecord>, StorageError> {
-        let ns_str = namespace.to_string();
-        self.inner
-            .read_pool
-            .query(move |conn| query_peers(conn, &ns_str))
-            .await
-    }
-
     /// Saves non-secret DC endpoint mappings for a namespace (ZERO `auth_key` columns).
     pub async fn save_dc_endpoints(
         &self,
@@ -323,16 +310,6 @@ impl StorageHandle {
         let namespace = namespace.clone();
         let endpoints = endpoints.to_vec();
         self.run_write(move |conn, _| save_dc_endpoints_tx(conn, &namespace, &endpoints, now_ms))
-            .await
-    }
-
-    /// Loads MTProto updates state and channel `pts` for a namespace.
-    pub async fn load_updates_state(
-        &self,
-        namespace: &Namespace,
-    ) -> Result<Option<SnapshotUpdatesState>, StorageError> {
-        let ns_str = namespace.to_string();
-        self.read_snapshot(move |conn| query_updates_state(conn, &ns_str))
             .await
     }
 

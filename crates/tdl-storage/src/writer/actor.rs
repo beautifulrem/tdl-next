@@ -292,15 +292,14 @@ fn flush_pending_bitmaps(
     let mut flushed: u64 = 0;
     for (task_id, entry) in pending.iter() {
         let task_id_str = task_id.to_string();
-        let exists = tx
-            .prepare_cached("SELECT 1 FROM tasks WHERE id = ?1;")?
-            .query_row(params![&task_id_str], |_| Ok(()))
-            .optional()?
-            .is_some();
-        if !exists {
+        let db_total_size: Option<i64> = tx
+            .prepare_cached("SELECT total_size FROM tasks WHERE id = ?1;")?
+            .query_row(params![&task_id_str], |row| row.get(0))
+            .optional()?;
+        let Some(db_total_size) = db_total_size else {
             tracing::warn!(%task_id, "dropping pending chunk bitmap for deleted/missing task");
             continue;
-        }
+        };
         // An entry SQLite cannot store never becomes storable, so it is discarded: keeping it
         // pending would fail every retry and every write queued behind it.
         let discard = |err: StorageError| {
@@ -330,7 +329,20 @@ fn flush_pending_bitmaps(
                 entry.bitmap.to_compact_bytes(),
                 entry.part_header_crc32.map(i64::from),
                 entry.updated_at_ms
-            ]);
+            ])
+            .and_then(|_| {
+                if db_total_size != total_i64 {
+                    sp.prepare_cached(
+                        "UPDATE tasks SET total_size = ?1, updated_at_ms = ?2 WHERE id = ?3;",
+                    )?
+                    .execute(params![
+                        total_i64,
+                        entry.updated_at_ms,
+                        &task_id_str
+                    ])?;
+                }
+                Ok(())
+            });
         match res {
             Ok(_) => {
                 sp.commit()?;

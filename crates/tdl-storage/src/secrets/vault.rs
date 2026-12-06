@@ -4,6 +4,7 @@ use std::path::Path;
 
 use argon2::{Algorithm, Argon2, Params, Version};
 use ring::aead::{self, Aad, LessSafeKey, Nonce, UnboundKey};
+use ring::rand::{SecureRandom as _, SystemRandom};
 use ring::{digest, hkdf};
 use tdl_core::Namespace;
 use zeroize::{Zeroize, Zeroizing};
@@ -124,10 +125,8 @@ impl SecretStore {
 
         let mut salt = [0u8; 32];
         let mut nonce_bytes = [0u8; 12];
-        getrandom::fill(&mut salt)
-            .map_err(|e| StorageError::SecretStoreUnavailable(format!("CSPRNG failed: {e}")))?;
-        getrandom::fill(&mut nonce_bytes)
-            .map_err(|e| StorageError::SecretStoreUnavailable(format!("CSPRNG failed: {e}")))?;
+        fill_random(&mut salt, StorageError::SecretStoreUnavailable)?;
+        fill_random(&mut nonce_bytes, StorageError::SecretStoreUnavailable)?;
 
         let (kdf_kind, key) = if let Some(pass) = read_vault_passphrase()? {
             (
@@ -188,8 +187,7 @@ impl SecretStore {
             return self.derive_key_from_keyfile(salt);
         }
         let mut master = Zeroizing::new([0u8; 32]);
-        getrandom::fill(master.as_mut())
-            .map_err(|e| StorageError::SecretStoreUnavailable(format!("CSPRNG failed: {e}")))?;
+        fill_random(master.as_mut(), StorageError::SecretStoreUnavailable)?;
         if atomic_write_secure_noclobber(&self.vault_key_path, master.as_ref())? {
             hkdf_expand_vault_key(master.as_ref(), salt)
         } else {
@@ -345,6 +343,15 @@ pub(crate) fn derive_argon2_key(
         .hash_password_into(passphrase, salt, out.as_mut())
         .map_err(|e| StorageError::VaultCorrupted(format!("argon2id KDF failed: {e}")))?;
     Ok(out)
+}
+
+pub(crate) fn fill_random(
+    dest: &mut [u8],
+    make_err: fn(String) -> StorageError,
+) -> Result<(), StorageError> {
+    SystemRandom::new()
+        .fill(dest)
+        .map_err(|_| make_err("CSPRNG failed".to_string()))
 }
 
 pub(super) fn compute_dir_hash16(canon_dir: &Path) -> String {

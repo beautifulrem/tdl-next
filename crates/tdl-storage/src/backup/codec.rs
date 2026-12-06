@@ -7,7 +7,7 @@ use zeroize::Zeroizing;
 use super::{BackupManager, BackupOptions, NamespaceBackupBundle};
 use crate::error::StorageError;
 use crate::fs_sec::{atomic_write_user_file, symlink_metadata_stable};
-use crate::secrets::{aead_open_chacha20, aead_seal_chacha20, derive_argon2_key};
+use crate::secrets::{aead_open_chacha20, aead_seal_chacha20, derive_argon2_key, fill_random};
 
 /// Native backup JSON bundle format version.
 pub const BACKUP_BUNDLE_VERSION: u32 = 1;
@@ -179,9 +179,8 @@ fn decrypt_and_decompress(
 fn encrypt_compressed_backup(compressed: &[u8], pass: &[u8]) -> Result<Vec<u8>, StorageError> {
     let mut salt = [0u8; 32];
     let mut nonce_bytes = [0u8; 12];
-    getrandom::fill(&mut salt).map_err(|e| StorageError::Io(format!("CSPRNG failed: {e}")))?;
-    getrandom::fill(&mut nonce_bytes)
-        .map_err(|e| StorageError::Io(format!("CSPRNG failed: {e}")))?;
+    fill_random(&mut salt, StorageError::Io)?;
+    fill_random(&mut nonce_bytes, StorageError::Io)?;
     let key = derive_argon2_key(pass, &salt)?;
     let aad = encrypted_backup_aad(ENCRYPTED_BACKUP_MAGIC, &salt);
     let ciphertext = aead_seal_chacha20(&key, &nonce_bytes, &aad, compressed)

@@ -334,11 +334,9 @@ impl StorageHandle {
     }
 }
 
-/// Replaces the stored bitmap with the in-flight overlay one when both describe the same size.
+/// Replaces the stored bitmap with the newer in-flight overlay bitmap.
 fn apply_overlay_bitmap(task: &mut TransferTask, overlay: &HashMap<TransferId, OverlayEntry>) {
-    if let Some(entry) = overlay.get(&task.id)
-        && entry.bitmap.total_size() == task.bitmap.total_size()
-    {
+    if let Some(entry) = overlay.get(&task.id) {
         task.bitmap = entry.bitmap.clone();
     }
 }

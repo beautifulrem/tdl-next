@@ -450,12 +450,7 @@ fn resolve_profile_and_credentials(
                         "api_id must be positive for namespace '{namespace}', got {id}"
                     )));
                 }
-                let hash = entry
-                    .app_hash
-                    .as_deref()
-                    .filter(|s| !s.trim().is_empty())
-                    .unwrap_or("placeholder");
-                AppProfile::custom(id, hash)?
+                return Ok(("custom".to_string(), Some(id), None));
             }
         }
         other => {

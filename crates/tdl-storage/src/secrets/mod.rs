@@ -17,7 +17,7 @@ use crate::error::StorageError;
 
 pub(crate) use store::PreviousAccountPayload;
 pub use store::SecretStore;
-pub(crate) use vault::{aead_open_chacha20, aead_seal_chacha20, derive_argon2_key};
+pub(crate) use vault::{aead_open_chacha20, aead_seal_chacha20, derive_argon2_key, fill_random};
 
 pub(super) const KEYRING_SERVICE: &str = "tdl-next";
 pub(super) const VAULT_FILE_NAME: &str = "vault.enc";
@@ -120,8 +120,7 @@ impl ServeAuthToken {
     /// Generates a fresh 256-bit CSPRNG URL-safe bearer token.
     pub fn generate() -> Result<Self, StorageError> {
         let mut bytes = Zeroizing::new([0u8; 32]);
-        getrandom::fill(bytes.as_mut())
-            .map_err(|e| StorageError::SecretStoreUnavailable(format!("CSPRNG failed: {e}")))?;
+        fill_random(bytes.as_mut(), StorageError::SecretStoreUnavailable)?;
         Ok(Self(Zeroizing::new(URL_SAFE_NO_PAD.encode(*bytes))))
     }
 

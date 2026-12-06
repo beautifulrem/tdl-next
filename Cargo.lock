@@ -3425,7 +3425,6 @@ dependencies = [
  "argon2",
  "base64",
  "crc32fast",
- "getrandom 0.4.3",
  "keyring",
  "proptest",
  "ring",
