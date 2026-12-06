@@ -730,3 +730,23 @@ fn backup_and_recover_accept_passphrase_from_env_and_hide_it_from_help() {
         "{bad_login:?}"
     );
 }
+
+#[test]
+fn doctor_preserves_configured_ntp_server_under_inspect_bootstrap() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let out = tdln_cmd()
+        .args(["--ntp", "time.example.invalid", "doctor", "--json"])
+        .env("HOME", tmp.path())
+        .env("TDLN_DATA_DIR", tmp.path())
+        .env("TDLN_MTPROTO_ENDPOINT", "127.0.0.1:9")
+        .env("TDLN_NO_SYSTEM_PROXY", "1")
+        .env("TDLN_DISABLE_KEYRING", "1")
+        .output()
+        .expect("run tdln --ntp doctor --json");
+    assert_eq!(out.status.code(), Some(0), "{out:?}");
+    let report: serde_json::Value = serde_json::from_slice(&out.stdout).expect("doctor json");
+    assert_eq!(report["config"]["ntp_server"], "time.example.invalid");
+    assert_eq!(report["ntp"]["configured_server"], "time.example.invalid");
+    // Without `--ntp-probe`, Inspect must not issue an unsolicited UDP probe.
+    assert!(report["ntp"]["probe_server"].is_null());
+}

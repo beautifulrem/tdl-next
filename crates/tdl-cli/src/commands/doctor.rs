@@ -167,7 +167,8 @@ pub async fn run(
     output: OutputConfig,
     sig_num: Arc<AtomicI32>,
 ) -> Result<CliExit, CliError> {
-    let (report, probe_summary) = run_session(
+    let configured_ntp = app.ntp_server.clone();
+    let (mut report, probe_summary) = run_session(
         app,
         BootstrapPreset::Inspect,
         sig_num,
@@ -183,6 +184,12 @@ pub async fn run(
         },
     )
     .await?;
+    if report.config.ntp_server.is_none()
+        && let Some(server) = configured_ntp
+    {
+        report.config.ntp_server = Some(server.clone());
+        report.ntp.configured_server = Some(server);
+    }
     let exit = if args.strict && !report.healthy {
         CliExit::General
     } else {
