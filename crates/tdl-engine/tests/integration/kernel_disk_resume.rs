@@ -1640,3 +1640,105 @@ async fn concurrent_cancel_and_run_download_keep_consistent_state_and_clean_stag
     engine.shutdown().await.expect("shutdown");
     backend.shutdown().await;
 }
+
+#[tokio::test]
+async fn pre_canceled_run_download_returns_canceled_without_creating_dir_or_colliding() {
+    let cluster = MockTelegramCluster::start().await;
+    let payload = vec![0x71; 16 * 1024];
+    let loc = cluster.seed_file(5293, payload.clone()).await;
+    cluster
+        .faults
+        .update(|f| f.chunk_delay = Some(Duration::from_millis(120)))
+        .await;
+    let (tmp, engine, backend) = setup_engine(&cluster, AppConfig::default()).await;
+
+    // 1) Pre-canceled download with `create_base_dir: true` must not create `base_dir`.
+    let missing_dir = tmp.path().join("never-created");
+    let pre_cancel = CancelToken::new();
+    pre_cancel.cancel();
+    let pre_err = engine
+        .run_download(
+            download_request_for_file(
+                None,
+                missing_dir.clone(),
+                "skip.bin",
+                payload.len() as u64,
+                loc.clone(),
+                true,
+                true,
+            ),
+            pre_cancel.clone(),
+        )
+        .await
+        .expect_err("pre-canceled download must return Canceled");
+    assert!(pre_err.is_canceled(), "expected Canceled, got {pre_err:?}");
+    assert!(
+        !missing_dir.exists(),
+        "pre-canceled run_download must not create base_dir"
+    );
+
+    // 2) Pre-canceled download sharing an active `task_id` must return Canceled, not InvalidInput.
+    let active_id = TransferId::new();
+    let mut events = engine.subscribe();
+    let mut running = Box::pin(engine.run_download(
+        download_request_for_file(
+            Some(active_id),
+            tmp.path().to_path_buf(),
+            "live.bin",
+            payload.len() as u64,
+            loc.clone(),
+            true,
+            true,
+        ),
+        engine.cancel_token(),
+    ));
+    let entered_running = async {
+        loop {
+            if matches!(
+                events.recv().await.expect("event"),
+                EngineEvent::TaskStateChanged {
+                    task_id,
+                    to: TransferState::Running,
+                    ..
+                } if task_id == active_id
+            ) {
+                break;
+            }
+        }
+    };
+    tokio::select! {
+        res = &mut running => panic!("download finished before overlap check: {res:?}"),
+        res = tokio::time::timeout(Duration::from_secs(10), entered_running) => {
+            res.expect("entered Running")
+        }
+    }
+
+    let overlap_err = engine
+        .run_download(
+            download_request_for_file(
+                Some(active_id),
+                tmp.path().to_path_buf(),
+                "live.bin",
+                payload.len() as u64,
+                loc,
+                true,
+                true,
+            ),
+            pre_cancel,
+        )
+        .await
+        .expect_err("pre-canceled overlap must return Canceled");
+    assert!(
+        overlap_err.is_canceled(),
+        "expected Canceled on pre-canceled overlap, got {overlap_err:?}"
+    );
+
+    let finished = tokio::time::timeout(Duration::from_secs(10), running)
+        .await
+        .expect("live download finished")
+        .expect("live download ok");
+    assert_eq!(std::fs::read(&finished.destination).expect("read"), payload);
+
+    engine.shutdown().await.expect("shutdown");
+    backend.shutdown().await;
+}

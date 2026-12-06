@@ -71,11 +71,11 @@ impl<'a> ActiveTaskGuard<'a> {
         loop {
             let mut wait_rx = {
                 let mut tasks = inner.active_tasks.lock().unwrap_or_else(|e| e.into_inner());
+                if cancel.is_cancelled() || inner.root_cancel.is_cancelled() {
+                    return Err(EngineError::Canceled);
+                }
                 match tasks.entry(task_id) {
                     Entry::Vacant(entry) => {
-                        if cancel.is_cancelled() || inner.root_cancel.is_cancelled() {
-                            return Err(EngineError::Canceled);
-                        }
                         let paths_guard = paths
                             .map(|p| acquire_active_download_paths(inner, p))
                             .transpose()?;
@@ -98,9 +98,10 @@ impl<'a> ActiveTaskGuard<'a> {
                 }
             };
             tokio::select! {
-                _ = wait_rx.changed() => {}
+                biased;
                 () = cancel.cancelled() => return Err(EngineError::Canceled),
                 () = inner.root_cancel.cancelled() => return Err(EngineError::Canceled),
+                _ = wait_rx.changed() => {}
             }
         }
     }
@@ -192,6 +193,9 @@ impl EngineHandle {
         req: KernelDownloadRequest,
         cancel: CancelToken,
     ) -> Result<KernelDownloadResult, EngineError> {
+        if cancel.is_cancelled() || self.inner.root_cancel.is_cancelled() {
+            return Err(EngineError::Canceled);
+        }
         let task_id = req.task_id.unwrap_or_default();
 
         let resolved_paths = crate::disk::resolve_download_paths(
