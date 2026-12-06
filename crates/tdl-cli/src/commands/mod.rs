@@ -32,12 +32,25 @@ use crate::output::{OutputConfig, write_stderr_line};
 use crate::progress::{InlineProgressTask, InlineRenderOptions};
 use crate::style::{Ink, Paint};
 
+/// RAII guard that cancels a signal watcher token on drop so signal tasks never leak.
+pub(crate) struct CancelGuard(CancelToken);
+
+impl Drop for CancelGuard {
+    fn drop(&mut self) {
+        self.0.cancel();
+    }
+}
+
 /// Spawns OS signal listeners (`SIGHUP`, `SIGINT`, `SIGTERM`) that cooperatively cancel `cancel`
 /// and record the received signal number (`1`, `2`, or `15`) into `sig_num`.
 ///
 /// Signal handlers are registered synchronously before returning so signals arriving
 /// immediately after (e.g. right after an interactive prompt prints) are never lost.
-pub fn spawn_cancel_watcher(cancel: CancelToken, sig_num: Arc<AtomicI32>) -> Arc<AtomicI32> {
+pub(crate) fn spawn_cancel_watcher(
+    cancel: CancelToken,
+    sig_num: Arc<AtomicI32>,
+) -> (Arc<AtomicI32>, CancelGuard) {
+    let guard = CancelGuard(cancel.clone());
     let sig_out = Arc::clone(&sig_num);
 
     #[cfg(unix)]
@@ -78,7 +91,7 @@ pub fn spawn_cancel_watcher(cancel: CancelToken, sig_num: Arc<AtomicI32>) -> Arc
         }
     });
 
-    sig_num
+    (sig_num, guard)
 }
 
 pub fn interrupted_signal(sig_num: &AtomicI32) -> Option<i32> {
@@ -134,6 +147,41 @@ pub async fn shutdown_after_run<T>(
     Ok(val)
 }
 
+/// Bootstraps an engine with signal cancellation, runs `op`, and shuts down cleanly.
+pub(crate) async fn run_bootstrapped<F, Fut, T>(
+    app: AppConfig,
+    preset: BootstrapPreset,
+    sig_num: Arc<AtomicI32>,
+    op: F,
+) -> Result<T, CliError>
+where
+    F: FnOnce(EngineHandle, AppConfig, CancelToken) -> Fut,
+    Fut: Future<Output = Result<T, EngineError>>,
+{
+    let cancel = CancelToken::new();
+    let (local_sig, _guard) = spawn_cancel_watcher(cancel.clone(), sig_num);
+    let boot = bootstrap(app, preset, &cancel, &local_sig).await?;
+    let res = run_cancellable(
+        &cancel,
+        &local_sig,
+        op(boot.engine.clone(), boot.app.clone(), cancel.clone()),
+    )
+    .await;
+    shutdown_after_run(boot, &local_sig, res).await
+}
+
+/// Emits pre-formatted table/JSON/JSONL output to stdout, adding a trailing newline if absent.
+pub(crate) fn write_rendered_output(rendered: &str) -> Result<(), CliError> {
+    if rendered.is_empty() {
+        return Ok(());
+    }
+    if rendered.ends_with('\n') {
+        crate::output::write_stdout_str(rendered)
+    } else {
+        crate::output::write_stdout_line(rendered)
+    }
+}
+
 /// Bootstraps an authenticated engine with signal cancellation and inline stderr progress,
 /// runs `op`, flushes progress, and shuts down cleanly.
 pub async fn run_with_inline_progress<F, Fut, T>(
@@ -147,7 +195,7 @@ where
     Fut: Future<Output = Result<T, EngineError>>,
 {
     let cancel = CancelToken::new();
-    let local_sig = spawn_cancel_watcher(cancel.clone(), sig_num);
+    let (local_sig, _guard) = spawn_cancel_watcher(cancel.clone(), sig_num);
     let boot = bootstrap(app, BootstrapPreset::Transfer, &cancel, &local_sig).await?;
 
     let progress = InlineProgressTask::spawn(
@@ -178,12 +226,12 @@ pub async fn dispatch(
     notice: &mut Option<NoticeRun>,
 ) -> Result<CliExit, CliError> {
     let output = OutputConfig::detect(cli.global.json, cli.global.jsonl, cli.global.no_color);
-    // Extension commands only read local files, so they skip system proxy detection.
+    // Local-only commands never talk to Telegram or GitHub, so skip system proxy detection.
     let local_app = || build_app_config_with(&cli.global, |k| std::env::var(k).ok());
 
     match cli.command {
         Commands::Version(args) => {
-            version::run(args, output)?;
+            version::run(args, output).await?;
             Ok(CliExit::Ok)
         }
         Commands::Completion(args) => {
@@ -195,8 +243,11 @@ pub async fn dispatch(
             &ext_args,
             &local_app()?,
         )),
+        Commands::Update(args) if args.notify.is_some() => {
+            update::run(args, local_app()?, output, sig_num).await
+        }
         other => {
-            let app = build_app_config(&cli.global, matches!(other, Commands::Update(_)))?;
+            let app = build_app_config(&cli.global, matches!(other, Commands::Update(_))).await?;
             *notice = NoticeRun::start(&other, &output, &app);
             if let Some(warning) = storage_path_warning(&app) {
                 let paint = Paint::stderr(&output);
@@ -210,13 +261,11 @@ pub async fn dispatch(
             if !(fullscreen && std::io::IsTerminal::is_terminal(&std::io::stderr())) {
                 init_logging(app.debug, output.color_stderr());
             }
+            let detected = crate::system_proxy::active();
             let indicator = (!(fullscreen || app.debug)).then(|| {
                 ConnectIndicator::spawn(
                     &output,
-                    crate::connecting::route_label(
-                        cli.global.proxy.as_deref(),
-                        crate::system_proxy::active(),
-                    ),
+                    crate::connecting::route_label(cli.global.proxy.as_deref(), detected.as_ref()),
                 )
             });
 

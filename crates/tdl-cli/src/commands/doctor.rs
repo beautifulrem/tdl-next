@@ -10,7 +10,7 @@ use tdl_protocol::ProxyConfig;
 use tokio::net::TcpStream;
 
 use crate::cli::DoctorArgs;
-use crate::commands::{run_cancellable, shutdown_after_run, spawn_cancel_watcher};
+use crate::commands::{cancel_error, run_cancellable, shutdown_after_run, spawn_cancel_watcher};
 use crate::config::{BootstrapPreset, bootstrap};
 use crate::exit_code::{CliError, CliExit};
 use crate::output::{OutputConfig, write_json, write_stdout_line};
@@ -29,23 +29,31 @@ struct NetworkProbeSummary {
     proxy_endpoint: Option<EndpointProbe>,
 }
 
-async fn probe_tcp(target: &str) -> EndpointProbe {
-    match tokio::time::timeout(Duration::from_secs(3), TcpStream::connect(target)).await {
-        Ok(Ok(_stream)) => EndpointProbe {
-            target: target.to_string(),
-            reachable: true,
-            error: None,
-        },
-        Ok(Err(err)) => EndpointProbe {
-            target: target.to_string(),
-            reachable: false,
-            error: Some(format!("unreachable: {err}")),
-        },
-        Err(_) => EndpointProbe {
-            target: target.to_string(),
-            reachable: false,
-            error: Some("unreachable: connection timed out".to_string()),
-        },
+async fn probe_tcp(
+    target: &str,
+    cancel: &CancelToken,
+    sig_num: &AtomicI32,
+) -> Result<EndpointProbe, CliError> {
+    tokio::select! {
+        biased;
+        () = cancel.cancelled() => Err(cancel_error(sig_num)),
+        res = tokio::time::timeout(Duration::from_secs(3), TcpStream::connect(target)) => Ok(match res {
+            Ok(Ok(_stream)) => EndpointProbe {
+                target: target.to_string(),
+                reachable: true,
+                error: None,
+            },
+            Ok(Err(err)) => EndpointProbe {
+                target: target.to_string(),
+                reachable: false,
+                error: Some(format!("unreachable: {err}")),
+            },
+            Err(_) => EndpointProbe {
+                target: target.to_string(),
+                reachable: false,
+                error: Some("unreachable: connection timed out".to_string()),
+            },
+        }),
     }
 }
 
@@ -56,7 +64,7 @@ pub async fn run(
     sig_num: Arc<AtomicI32>,
 ) -> Result<CliExit, CliError> {
     let cancel = CancelToken::new();
-    let local_sig = spawn_cancel_watcher(cancel.clone(), sig_num);
+    let (local_sig, _guard) = spawn_cancel_watcher(cancel.clone(), sig_num);
     let boot = bootstrap(app.clone(), BootstrapPreset::Inspect, &cancel, &local_sig).await?;
 
     let diag_res: Result<(tdl_engine::DoctorReport, NetworkProbeSummary), CliError> = async {
@@ -73,16 +81,18 @@ pub async fn run(
             (Some(addr), _) => Some(addr),
             (None, ProxyConfig::Direct) => {
                 let backend = boot.engine.backend();
-                backend
-                    .dc_options()
-                    .await
-                    .ok()
-                    .and_then(|table| table.primary_addr(backend.home_dc(), false))
+                tokio::select! {
+                    biased;
+                    () = cancel.cancelled() => return Err(cancel_error(&local_sig)),
+                    res = backend.dc_options() => res
+                        .ok()
+                        .and_then(|table| table.primary_addr(backend.home_dc(), false)),
+                }
             }
             (None, _) => None,
         };
         let mtproto_probe = match mtproto_target {
-            Some(addr) => Some(probe_tcp(&addr.to_string()).await),
+            Some(addr) => Some(probe_tcp(&addr.to_string(), &cancel, &local_sig).await?),
             None => None,
         };
 
@@ -95,7 +105,7 @@ pub async fn run(
                 } else {
                     format!("{host}:{port}")
                 };
-                Some(probe_tcp(&target).await)
+                Some(probe_tcp(&target, &cancel, &local_sig).await?)
             }
         };
 

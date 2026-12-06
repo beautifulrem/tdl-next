@@ -184,9 +184,9 @@ impl NoticeRun {
             let _ = write_stderr_line(&line);
         }
         let cancel = CancelToken::new();
-        let sig_num = spawn_cancel_watcher(cancel.clone(), Arc::new(AtomicI32::new(0)));
+        let (sig_num, _guard) = spawn_cancel_watcher(cancel.clone(), Arc::new(AtomicI32::new(0)));
         let answer = prompt_line_cancellable(&prompt_text(paint), &cancel, &sig_num).await;
-        cancel.cancel();
+        drop(_guard);
         match answer.as_deref().map(|a| a.trim().to_ascii_lowercase()) {
             Ok(a) if a == "y" || a == "yes" => self.update(paint, notice).await,
             Ok(a) if a == "n" || a == "no" => {
@@ -213,7 +213,11 @@ impl NoticeRun {
         }
     }
 
-    async fn update(self, paint: &Paint, notice: &UpdateNotice) {
+    async fn update(mut self, paint: &Paint, notice: &UpdateNotice) {
+        // Avoid routing loopback `TDLN_UPDATE_BASE_URL` through an auto-detected system proxy.
+        if self.app.update_base_url.is_some() && crate::system_proxy::active().is_some() {
+            self.app.proxy = ProxyConfig::Direct;
+        }
         let args = UpdateArgs {
             yes: true,
             dry_run: false,

@@ -209,7 +209,7 @@ async fn run_serve(
     sig_num: Arc<AtomicI32>,
 ) -> Result<CliExit, CliError> {
     let cancel = CancelToken::new();
-    let local_sig = spawn_cancel_watcher(cancel.clone(), sig_num);
+    let (local_sig, _guard) = spawn_cancel_watcher(cancel.clone(), sig_num);
     let boot = bootstrap(app, BootstrapPreset::Transfer, &cancel, &local_sig).await?;
     let res = serve_until_cancelled(&boot, &args, &sources, output, &cancel, &local_sig).await;
     shutdown_after_run(boot, &local_sig, res).await

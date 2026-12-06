@@ -169,6 +169,7 @@ pub fn handle_external_subcommand(ext_args: &[OsString], app: &AppConfig) -> Cli
         .unwrap_or("<unknown>");
     let ext_root = app.data_dir.join("extensions");
     let has_legacy_dir = !cmd_name.contains(['/', '\\'])
+        && cmd_name != "."
         && !cmd_name.contains("..")
         && (ext_root.join(format!("tdln-{cmd_name}")).exists()
             || ext_root.join(format!("tdl-{cmd_name}")).exists()
@@ -217,7 +218,7 @@ fn remove_legacy_extension_dir(ext_root: &Path, name: &str) -> Result<(), CliErr
         ext_root.join(format!("tdl-{name}")),
         ext_root.join(name),
     ];
-    let mut removed = false;
+    let mut dirs_to_remove = Vec::new();
     for dir in candidates {
         if let Ok(meta) = fs::symlink_metadata(&dir) {
             if meta.file_type().is_symlink() {
@@ -228,16 +229,18 @@ fn remove_legacy_extension_dir(ext_root: &Path, name: &str) -> Result<(), CliErr
             }
             if meta.is_dir() {
                 ensure_direct_child_of(ext_root, &dir)?;
-                fs::remove_dir_all(&dir)?;
-                removed = true;
+                dirs_to_remove.push(dir);
             }
         }
     }
-    if !removed {
+    if dirs_to_remove.is_empty() {
         return Err(CliError::Usage(format!(
             "legacy extension '{name}' not found under '{}'",
             ext_root.display()
         )));
+    }
+    for dir in dirs_to_remove {
+        fs::remove_dir_all(&dir)?;
     }
     Ok(())
 }

@@ -3,8 +3,8 @@ use std::sync::atomic::AtomicI32;
 use std::time::Duration;
 
 use tdl_core::{
-    AppConfig, AppProfile, CoreError, DESKTOP_APP_HASH, DESKTOP_APP_ID, Namespace, ProxyConfig,
-    StorageConfig, parse_env_bool, parse_go_duration,
+    AppConfig, AppProfile, CoreError, Namespace, ProxyConfig, StorageConfig, parse_env_bool,
+    parse_go_duration,
 };
 use tdl_engine::{CancelToken, EngineConfig, EngineError, EngineHandle};
 use tdl_protocol::{GrammersBackend, MediaPool, MtprotoBackend, TdlSession};
@@ -50,11 +50,11 @@ impl BootstrapPreset {
 /// `globals` already holds each flag or, when it is absent, its `TDLN_*` variable (clap
 /// reads both); the environment supplies only the variables that have no flag. `update`
 /// says the command is `tdln update`, the only one `TDLN_UPDATE_BASE_URL` redirects.
-pub fn build_app_config(globals: &GlobalArgs, update: bool) -> Result<AppConfig, CliError> {
+pub async fn build_app_config(globals: &GlobalArgs, update: bool) -> Result<AppConfig, CliError> {
     let get_env = |k: &str| std::env::var(k).ok();
     let mut app = build_app_config_with(globals, get_env)?;
     if should_detect_system_proxy(globals, get_env, update)?
-        && let Some(found) = crate::system_proxy::detect(get_env, true)
+        && let Some(found) = crate::system_proxy::detect_process_async().await
         && let Ok(proxy) = ProxyConfig::from_url(&found.url)
     {
         app.set_proxy(proxy)?;
@@ -76,15 +76,20 @@ fn should_detect_system_proxy<F>(
 where
     F: Fn(&str) -> Option<String>,
 {
+    let non_empty = |key: &str| get_env(key).is_some_and(|v| !v.trim().is_empty());
     let opted_out = match get_env("TDLN_NO_SYSTEM_PROXY") {
         Some(v) if !v.trim().is_empty() => parse_env_bool(&v, "TDLN_NO_SYSTEM_PROXY")?,
         _ => false,
     };
+    let explicit_proxy = globals
+        .proxy
+        .as_deref()
+        .is_some_and(|v| !v.trim().is_empty());
     let harness = ["TDLN_MTPROTO_ENDPOINT", "TDLN_TEST_DC_PUBKEY"]
         .iter()
-        .any(|key| get_env(key).is_some())
-        || (update && get_env("TDLN_UPDATE_BASE_URL").is_some());
-    Ok(globals.proxy.is_none() && !opted_out && !harness)
+        .any(|key| non_empty(key))
+        || (update && non_empty("TDLN_UPDATE_BASE_URL"));
+    Ok(!explicit_proxy && !opted_out && !harness)
 }
 
 /// Builds the [`AppConfig`] for a command from `globals` and `get_env`, the lookup for the
@@ -309,14 +314,10 @@ async fn open_engine(
 
     if let Some(creds) = loaded_creds
         && matches!(app_for_engine.app_profile, AppProfile::Builtin { .. })
-        && creds.app_id > 0
-        && !creds.app_hash.trim().is_empty()
+        && let Some(profile) =
+            AppProfile::from_stored_credentials(creds.app_id, creds.app_hash.as_str())
     {
-        if creds.app_id == DESKTOP_APP_ID && creds.app_hash.as_str() == DESKTOP_APP_HASH {
-            app_for_engine.app_profile = AppProfile::desktop();
-        } else if let Ok(profile) = AppProfile::custom(creds.app_id, creds.app_hash.as_str()) {
-            app_for_engine.app_profile = profile;
-        }
+        app_for_engine.app_profile = profile;
     }
 
     let mut cfg = EngineConfig::from_app_config(app_for_engine.clone())?;

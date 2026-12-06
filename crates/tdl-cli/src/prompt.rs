@@ -36,6 +36,13 @@ fn finish_raw_tty_prompt(raw: RawModeGuard) {
 /// One line of prompt input, or `None` on end of input (`Ctrl-D` or a closed pipe).
 type PromptLine = Option<Zeroizing<String>>;
 
+fn term_supports_ansi_cursor() -> bool {
+    let dumb = std::env::var("TERM")
+        .ok()
+        .is_some_and(|v| v.trim().eq_ignore_ascii_case("dumb"));
+    !dumb && crate::style::vt_supported()
+}
+
 async fn prompt_input_cancellable(
     prompt: &str,
     echo: bool,
@@ -45,6 +52,7 @@ async fn prompt_input_cancellable(
     if cancel.is_cancelled() {
         return Err(cancel_error(sig_num));
     }
+    crate::connecting::retire();
 
     let prompt_owned = prompt.to_string();
 
@@ -117,22 +125,6 @@ async fn prompt_input_cancellable(
                                 return Err(CliError::Signal(2));
                             }
                             _ => {}
-                        }
-                    }
-                    Event::Paste(text) => {
-                        if echo {
-                            let cleaned: String =
-                                text.chars().filter(|&c| c != '\r' && c != '\n').collect();
-                            if !cleaned.is_empty() {
-                                buf.push_str(&cleaned);
-                                let mut err = io::stderr().lock();
-                                err.write_all(cleaned.as_bytes())?;
-                                err.flush()?;
-                            }
-                        } else {
-                            for ch in text.chars().filter(|&c| c != '\r' && c != '\n') {
-                                buf.push(ch);
-                            }
                         }
                     }
                     _ => {}
@@ -260,7 +252,9 @@ pub async fn select_tdata_account_cancellable(
     }
 
     let accounts_owned = accounts.to_vec();
-    let interactive = io::stdin().is_terminal() && io::stderr().is_terminal();
+    let interactive =
+        io::stdin().is_terminal() && io::stderr().is_terminal() && term_supports_ansi_cursor();
+    crate::connecting::retire();
 
     if !interactive {
         {
@@ -370,6 +364,9 @@ pub async fn select_tdata_account_cancellable(
                     KeyCode::Esc => {
                         drop(raw);
                         drop(cursor);
+                        let mut err = io::stderr().lock();
+                        let _ = err.write_all(b"\n");
+                        let _ = err.flush();
                         return Err(CliError::Signal(2));
                     }
                     _ => {}
@@ -422,11 +419,13 @@ pub struct QrTerminalRenderer {
 
 impl QrTerminalRenderer {
     pub fn new(is_tty: bool) -> Self {
+        let vt_tty = is_tty && term_supports_ansi_cursor();
+        crate::connecting::retire();
         Self {
-            is_tty,
+            is_tty: vt_tty,
             prev_lines: 0,
             last_url: None,
-            _cursor: CursorHideGuard::new(is_tty),
+            _cursor: CursorHideGuard::new(vt_tty),
         }
     }
 

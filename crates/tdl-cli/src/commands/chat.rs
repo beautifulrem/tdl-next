@@ -4,15 +4,15 @@ use std::sync::atomic::AtomicI32;
 use serde::Serialize;
 use tdl_core::AppConfig;
 use tdl_engine::{
-    CancelToken, ChatExportOptions, ChatExportType, ChatUsersOptions, format_chats_json,
-    format_chats_jsonl, format_chats_table,
+    ChatExportOptions, ChatExportType, ChatUsersOptions, format_chats_json, format_chats_jsonl,
+    format_chats_table,
 };
 
 use crate::cli::{ChatArgs, ChatCommands, ChatExportArgs, ChatExportTypeArg, TableOutputFormat};
-use crate::commands::{run_cancellable, shutdown_after_run, spawn_cancel_watcher};
-use crate::config::{BootstrapPreset, bootstrap};
+use crate::commands::{run_bootstrapped, write_rendered_output};
+use crate::config::BootstrapPreset;
 use crate::exit_code::{CliError, CliExit};
-use crate::output::{OutputConfig, write_json, write_stdout_line, write_stdout_str};
+use crate::output::{OutputConfig, write_json, write_stdout_line};
 use crate::style::{Ink, Outcome, Paint, count};
 
 #[derive(Debug, Serialize)]
@@ -42,11 +42,13 @@ pub async fn run(
 ) -> Result<CliExit, CliError> {
     match args.command {
         ChatCommands::Ls(ls_args) => {
-            let cancel = CancelToken::new();
-            let local_sig = spawn_cancel_watcher(cancel.clone(), sig_num);
-            let boot = bootstrap(app, BootstrapPreset::Transfer, &cancel, &local_sig).await?;
-            let res = run_cancellable(&cancel, &local_sig, boot.engine.list_chats(&cancel)).await;
-            let chats = shutdown_after_run(boot, &local_sig, res).await?;
+            let chats = run_bootstrapped(
+                app,
+                BootstrapPreset::Transfer,
+                sig_num,
+                |engine, _, cancel| async move { engine.list_chats(&cancel).await },
+            )
+            .await?;
 
             let fmt = if output.json {
                 TableOutputFormat::Json
@@ -71,22 +73,13 @@ pub async fn run(
                 TableOutputFormat::Json => format_chats_json(&chats)?,
                 TableOutputFormat::Jsonl => format_chats_jsonl(&chats)?,
             };
-            if !rendered.is_empty() {
-                if rendered.ends_with('\n') {
-                    write_stdout_str(&rendered)?;
-                } else {
-                    write_stdout_line(&rendered)?;
-                }
-            }
+            write_rendered_output(&rendered)?;
             Ok(CliExit::Ok)
         }
         ChatCommands::Export(exp_args) => {
             let export_type = parse_export_type(&exp_args)?;
             let thread = exp_args.topic.or(exp_args.reply);
 
-            let cancel = CancelToken::new();
-            let local_sig = spawn_cancel_watcher(cancel.clone(), sig_num);
-            let boot = bootstrap(app, BootstrapPreset::Transfer, &cancel, &local_sig).await?;
             let opts = ChatExportOptions {
                 chat: exp_args.chat,
                 export_type,
@@ -97,13 +90,13 @@ pub async fn run(
                 all: exp_args.all,
                 takeout: exp_args.takeout,
             };
-            let res = run_cancellable(
-                &cancel,
-                &local_sig,
-                boot.engine.export_chat(opts, cancel.clone()),
+            let summary = run_bootstrapped(
+                app,
+                BootstrapPreset::Transfer,
+                sig_num,
+                |engine, _, cancel| async move { engine.export_chat(opts, cancel).await },
             )
-            .await;
-            let summary = shutdown_after_run(boot, &local_sig, res).await?;
+            .await?;
 
             let export_summary = ChatExportJsonSummary {
                 chat_id: summary.chat_id,
@@ -134,23 +127,18 @@ pub async fn run(
                 .ok_or_else(|| CliError::Usage("missing domain id (-c/--chat is required)".into()))?
                 .to_string();
 
-            let cancel = CancelToken::new();
-            let local_sig = spawn_cancel_watcher(cancel.clone(), sig_num);
-            let boot = bootstrap(app, BootstrapPreset::Transfer, &cancel, &local_sig).await?;
-            let res = run_cancellable(
-                &cancel,
-                &local_sig,
-                boot.engine.export_users(
-                    ChatUsersOptions {
-                        chat,
-                        output: u_args.output,
-                        raw: u_args.raw,
-                    },
-                    cancel.clone(),
-                ),
+            let opts = ChatUsersOptions {
+                chat,
+                output: u_args.output,
+                raw: u_args.raw,
+            };
+            let summary = run_bootstrapped(
+                app,
+                BootstrapPreset::Transfer,
+                sig_num,
+                |engine, _, cancel| async move { engine.export_users(opts, cancel).await },
             )
-            .await;
-            let summary = shutdown_after_run(boot, &local_sig, res).await?;
+            .await?;
 
             let users_summary = ChatUsersJsonSummary {
                 chat_id: summary.chat_id,

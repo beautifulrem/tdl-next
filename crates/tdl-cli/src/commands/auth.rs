@@ -15,7 +15,10 @@ use zeroize::Zeroizing;
 use crate::cli::{
     AccountArgs, AccountCommands, LoginArgs, LoginTypeArg, LogoutArgs, TableOutputFormat,
 };
-use crate::commands::{cancel_error, run_cancellable, shutdown_after_run, spawn_cancel_watcher};
+use crate::commands::{
+    cancel_error, run_bootstrapped, run_cancellable, shutdown_after_run, spawn_cancel_watcher,
+    write_rendered_output,
+};
 use crate::config::{BootstrapPreset, bootstrap};
 use crate::exit_code::{CliError, CliExit};
 use crate::output::{OutputConfig, write_json, write_stderr_line, write_stdout_line};
@@ -62,14 +65,14 @@ pub async fn run_login(
     }
 
     let cancel = CancelToken::new();
-    let local_sig = spawn_cancel_watcher(cancel.clone(), sig_num);
+    let (local_sig, _guard) = spawn_cancel_watcher(cancel.clone(), sig_num);
     let boot = bootstrap(app.clone(), BootstrapPreset::Session, &cancel, &local_sig).await?;
 
     let res: Result<CliExit, CliError> = match boot.engine.ensure_namespace_not_signed_in().await {
         Err(err) => Err(err.into()),
         Ok(()) => match method {
             LoginTypeArg::Desktop => {
-                run_login_desktop(&boot.engine, &args, output, &cancel, &local_sig).await
+                run_login_desktop(&boot.engine, args, output, &cancel, &local_sig).await
             }
             LoginTypeArg::Code => run_login_code(&boot.engine, output, &cancel, &local_sig).await,
             LoginTypeArg::Qr => run_login_qr(&boot.engine, output, &cancel, &local_sig).await,
@@ -92,12 +95,13 @@ async fn inspect_tdata_blocking(
 
 async fn run_login_desktop(
     engine: &EngineHandle,
-    args: &LoginArgs,
+    mut args: LoginArgs,
     output: OutputConfig,
     cancel: &CancelToken,
     local_sig: &AtomicI32,
 ) -> Result<CliExit, CliError> {
-    let mut passcode = Zeroizing::new(args.passcode.clone().unwrap_or_default());
+    let explicit_passcode = args.passcode.is_some();
+    let mut passcode = Zeroizing::new(args.passcode.take().unwrap_or_default());
     let inspection = match run_cancellable(
         cancel,
         local_sig,
@@ -107,7 +111,7 @@ async fn run_login_desktop(
     {
         Ok(insp) => insp,
         Err(CliError::Engine(EngineError::InvalidInput(ref msg)))
-            if args.passcode.is_none()
+            if !explicit_passcode
                 && io::stdin().is_terminal()
                 && msg.contains("wrong passcode") =>
         {
@@ -306,11 +310,13 @@ pub async fn run_account(
 ) -> Result<CliExit, CliError> {
     match args.command {
         AccountCommands::Ls(ls_args) => {
-            let cancel = CancelToken::new();
-            let local_sig = spawn_cancel_watcher(cancel.clone(), sig_num);
-            let boot = bootstrap(app, BootstrapPreset::Inspect, &cancel, &local_sig).await?;
-            let res = run_cancellable(&cancel, &local_sig, boot.engine.list_accounts()).await;
-            let accounts = shutdown_after_run(boot, &local_sig, res).await?;
+            let accounts = run_bootstrapped(
+                app,
+                BootstrapPreset::Inspect,
+                sig_num,
+                |engine, _, _| async move { engine.list_accounts().await },
+            )
+            .await?;
 
             let fmt = if output.json {
                 TableOutputFormat::Json
@@ -325,13 +331,7 @@ pub async fn run_account(
                 TableOutputFormat::Json => format_accounts_json(&accounts)?,
                 TableOutputFormat::Jsonl => format_accounts_jsonl(&accounts)?,
             };
-            if !rendered.is_empty() {
-                if rendered.ends_with('\n') {
-                    crate::output::write_stdout_str(&rendered)?;
-                } else {
-                    write_stdout_line(&rendered)?;
-                }
-            }
+            write_rendered_output(&rendered)?;
             Ok(CliExit::Ok)
         }
         AccountCommands::Logout(logout_args) => run_logout(logout_args, app, output, sig_num).await,
@@ -353,11 +353,13 @@ pub async fn run_logout(
         app.namespace = ns.clone();
     }
 
-    let cancel = CancelToken::new();
-    let local_sig = spawn_cancel_watcher(cancel.clone(), sig_num);
-    let boot = bootstrap(app, BootstrapPreset::Session, &cancel, &local_sig).await?;
-    let res = run_cancellable(&cancel, &local_sig, boot.engine.logout(None)).await;
-    let summary = shutdown_after_run(boot, &local_sig, res).await?;
+    let summary = run_bootstrapped(
+        app,
+        BootstrapPreset::Session,
+        sig_num,
+        |engine, _, _| async move { engine.logout(None).await },
+    )
+    .await?;
 
     if output.json || output.jsonl {
         write_json(&output, &summary)?;

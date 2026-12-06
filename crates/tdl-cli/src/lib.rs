@@ -52,11 +52,14 @@ where
     I: IntoIterator<Item = T>,
     T: Into<OsString> + Clone,
 {
-    if std::env::var_os(notice::CHECK_CHILD_ENV).is_some() {
+    let raw_args: Vec<OsString> = args.into_iter().map(Into::into).collect();
+    if raw_args.len() <= 1
+        && std::env::var_os(notice::CHECK_CHILD_ENV).as_deref() == Some(std::ffi::OsStr::new("1"))
+    {
         notice::run_check_child().await;
         return CliExit::Ok;
     }
-    let raw_args: Vec<OsString> = args.into_iter().map(Into::into).collect();
+    system_proxy::clear();
     let cli_no_color = has_cli_no_color_flag(&raw_args);
     let out_cfg = OutputConfig::detect(false, false, cli_no_color);
     let color_choice = if out_cfg.no_color || out_cfg.term_dumb {
@@ -65,10 +68,13 @@ where
         ColorChoice::Auto
     };
 
+    // Help goes to stdout for `--help` and to stderr when a subcommand is missing; only color
+    // the pre-rendered wordmark when both streams allow ANSI, so pipes never see stray escapes.
+    let help_paint = style::Paint::new(out_cfg.color_stdout() && out_cfg.color_stderr());
     let wordmark = format!(
         "{} {}",
-        style::Paint::stdout(&out_cfg).word(tdl_core::brand::WORDMARK),
-        style::Paint::stdout(&out_cfg).ink(
+        help_paint.word(tdl_core::brand::WORDMARK),
+        help_paint.ink(
             &format!(
                 "{} · v{}",
                 commands::version::LABEL,
@@ -106,8 +112,9 @@ where
             let code = err.exit_code(sig);
             if !err.is_silent() {
                 let mut stderr = io::stderr().lock();
+                let detected = system_proxy::active();
                 let hint = if err.is_connection_failure() {
-                    connecting::connection_hint(proxy_flag.as_deref(), system_proxy::active())
+                    connecting::connection_hint(proxy_flag.as_deref(), detected.as_ref())
                 } else {
                     String::new()
                 };

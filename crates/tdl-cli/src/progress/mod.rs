@@ -77,12 +77,14 @@ impl InlineProgressTask {
         let rx = engine.subscribe();
 
         let join = tokio::spawn(async move {
+            crate::connecting::retire();
             let mut rx = rx;
             let mut state = InlineProgressState::default();
             let mut cursor_guard = InlineCursorGuard::enter(tty_inline);
+            let paint = Paint::new(opts.color);
             let mut last_rendered: Vec<String> = Vec::new();
             let mut log: Vec<LogLine> = Vec::new();
-            let mut last_draw = Instant::now() - Duration::from_millis(200);
+            let mut last_draw: Option<Instant> = None;
             let tick_dur = Duration::from_millis(100);
             let mut interval = tokio::time::interval(tick_dur);
             let mut dirty = false;
@@ -98,7 +100,7 @@ impl InlineProgressTask {
                         }
                         state.settled = true;
                         if tty_inline {
-                            draw_or_flush(&state, &opts, &mut cursor_guard, &mut last_rendered, &mut log);
+                            draw_or_flush(&state, &opts, &paint, &mut cursor_guard, &mut last_rendered, &mut log);
                         }
                         cursor_guard.finish();
                         break;
@@ -110,10 +112,12 @@ impl InlineProgressTask {
                                     emit(line, tty_inline, &mut log);
                                 }
                                 dirty = true;
-                                if tty_inline && last_draw.elapsed() >= tick_dur {
-                                    draw_or_flush(&state, &opts, &mut cursor_guard, &mut last_rendered, &mut log);
+                                if tty_inline
+                                    && last_draw.is_none_or(|d| d.elapsed() >= tick_dur)
+                                {
+                                    draw_or_flush(&state, &opts, &paint, &mut cursor_guard, &mut last_rendered, &mut log);
                                     dirty = false;
-                                    last_draw = Instant::now();
+                                    last_draw = Some(Instant::now());
                                 }
                             }
                             Err(RecvError::Lagged(_)) => {
@@ -124,7 +128,7 @@ impl InlineProgressTask {
                             Err(RecvError::Closed) => {
                                 state.settled = true;
                                 if tty_inline {
-                                    draw_or_flush(&state, &opts, &mut cursor_guard, &mut last_rendered, &mut log);
+                                    draw_or_flush(&state, &opts, &paint, &mut cursor_guard, &mut last_rendered, &mut log);
                                 }
                                 cursor_guard.finish();
                                 break;
@@ -134,9 +138,9 @@ impl InlineProgressTask {
                     _ = interval.tick() => {
                         state.frame = state.frame.wrapping_add(1);
                         if tty_inline && (dirty || !state.tasks.is_empty() || !log.is_empty()) {
-                            draw_or_flush(&state, &opts, &mut cursor_guard, &mut last_rendered, &mut log);
+                            draw_or_flush(&state, &opts, &paint, &mut cursor_guard, &mut last_rendered, &mut log);
                             dirty = false;
-                            last_draw = Instant::now();
+                            last_draw = Some(Instant::now());
                         }
                     }
                 }
@@ -159,9 +163,18 @@ impl InlineProgressTask {
     }
 }
 
+impl Drop for InlineProgressTask {
+    fn drop(&mut self) {
+        if let Some(tx) = self.stop_tx.take() {
+            let _ = tx.send(());
+        }
+    }
+}
+
 fn draw_tty_frame(
     state: &InlineProgressState,
     opts: &InlineRenderOptions,
+    paint: &Paint,
     guard: &mut InlineCursorGuard,
     last_rendered: &mut Vec<String>,
     log: &mut Vec<LogLine>,
@@ -183,10 +196,9 @@ fn draw_tty_frame(
     }
 
     // Finished files scroll up above the live rows, so they stay in the terminal history.
-    let paint = Paint::new(opts.color);
     for line in log.drain(..) {
         out.push_str("\x1b[2K");
-        out.push_str(&line.row(usize::from(area.width)).render(&paint));
+        out.push_str(&line.row(usize::from(area.width)).render(paint));
         out.push('\n');
     }
     for (idx, line) in lines.iter().enumerate() {
@@ -210,17 +222,17 @@ fn draw_tty_frame(
 fn draw_or_flush(
     state: &InlineProgressState,
     opts: &InlineRenderOptions,
+    paint: &Paint,
     guard: &mut InlineCursorGuard,
     last_rendered: &mut Vec<String>,
     log: &mut Vec<LogLine>,
 ) {
     if !state.tasks.is_empty() {
-        draw_tty_frame(state, opts, guard, last_rendered, log);
+        draw_tty_frame(state, opts, paint, guard, last_rendered, log);
     } else if !log.is_empty() {
         let width = usize::from(stderr_terminal_size().0);
-        let paint = Paint::new(opts.color);
         for line in log.drain(..) {
-            let _ = write_plain_stderr(&line.row(width).render(&paint));
+            let _ = write_plain_stderr(&line.row(width).render(paint));
         }
     }
 }

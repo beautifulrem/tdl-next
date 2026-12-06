@@ -170,11 +170,11 @@ impl Paint {
         let mut out = text
             .lines()
             .map(|line| match line.split_once(": ") {
-                Some((key, value)) => {
+                Some((key, value)) if len(key) <= KEY_MAX => {
                     let pad = " ".repeat(key_width.saturating_sub(len(key)));
                     format!("{pad}{}  {value}", self.ink(key, Ink::Dim))
                 }
-                None => line.to_string(),
+                _ => line.to_string(),
             })
             .collect::<Vec<_>>()
             .join("\n");

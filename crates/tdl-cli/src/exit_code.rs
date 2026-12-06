@@ -95,9 +95,9 @@ impl CliError {
             // A missing secret means the namespace is not logged in; the engine has no
             // notion of that and reports it as NotFound.
             Self::Storage(StorageError::SecretNotFound(_)) => CliExit::Auth,
-            Self::Core(err) => engine_error_exit(&err.clone().into(), interrupted_signal),
-            Self::Storage(err) => engine_error_exit(&err.clone().into(), interrupted_signal),
-            Self::Protocol(err) => engine_error_exit(&err.clone().into(), interrupted_signal),
+            Self::Core(err) => core_error_exit(err),
+            Self::Storage(err) => storage_error_exit(err),
+            Self::Protocol(err) => protocol_error_exit(err),
             #[cfg(feature = "serve")]
             Self::Serve(err) => match err {
                 ServeError::Engine(e) => engine_error_exit(e, interrupted_signal),
@@ -160,6 +160,60 @@ pub fn engine_error_exit(err: &EngineError, interrupted_signal: Option<i32>) -> 
         EngineError::Integrity(_) | EngineError::NotFound(_) | EngineError::InvalidState(_, _) => {
             CliExit::Integrity
         }
+    }
+}
+
+fn core_error_exit(err: &CoreError) -> CliExit {
+    match err {
+        CoreError::UnsafePath(_) | CoreError::InvalidFilename(_) | CoreError::Io(_) => {
+            CliExit::Storage
+        }
+        CoreError::InvalidConfig(_)
+        | CoreError::InvalidNamespace(_)
+        | CoreError::InvalidLink(_)
+        | CoreError::TemplateError(_)
+        | CoreError::InvalidExport(_)
+        | CoreError::TdataError(_)
+        | CoreError::InvalidChunkSpec(_)
+        | CoreError::InvalidStateTransition { .. } => CliExit::Usage,
+    }
+}
+
+fn storage_error_exit(err: &StorageError) -> CliExit {
+    match err {
+        StorageError::Domain(c) => core_error_exit(c),
+        StorageError::SecretNotFound(_) => CliExit::Auth,
+        _ => CliExit::Storage,
+    }
+}
+
+fn protocol_error_exit(err: &ProtocolError) -> CliExit {
+    match err {
+        ProtocolError::FloodWait { .. }
+        | ProtocolError::DcFloodWait { .. }
+        | ProtocolError::SlowmodeWait { .. }
+        | ProtocolError::TakeoutInitDelay { .. }
+        | ProtocolError::FileMigrate { .. }
+        | ProtocolError::PhoneMigrate { .. }
+        | ProtocolError::NetworkMigrate { .. }
+        | ProtocolError::UserMigrate { .. }
+        | ProtocolError::FileReferenceExpired
+        | ProtocolError::CdnRedirect(_)
+        | ProtocolError::ProxyError(_)
+        | ProtocolError::TransientDisconnect(_)
+        | ProtocolError::ProtocolViolation(_) => CliExit::Network,
+        ProtocolError::CdnHashMismatch { .. } | ProtocolError::NotFound(_) => CliExit::Integrity,
+        ProtocolError::PermissionDenied(_)
+        | ProtocolError::ForwardsRestricted
+        | ProtocolError::DropAuthorForbidden => CliExit::Storage,
+        ProtocolError::AuthKeyDuplicated
+        | ProtocolError::SignUpRequired
+        | ProtocolError::PasswordRequired { .. }
+        | ProtocolError::InvalidCode
+        | ProtocolError::InvalidPassword { .. } => CliExit::Auth,
+        ProtocolError::InvalidChunkSpec(_)
+        | ProtocolError::InvalidLink(_)
+        | ProtocolError::InvalidInput(_) => CliExit::Usage,
     }
 }
 

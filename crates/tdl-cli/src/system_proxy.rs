@@ -8,7 +8,7 @@
 
 use std::net::{SocketAddr, TcpStream, ToSocketAddrs};
 use std::process::{Command, Stdio};
-use std::sync::OnceLock;
+use std::sync::{Mutex, PoisonError};
 use std::time::Duration;
 
 /// A proxy found on this machine.
@@ -21,15 +21,22 @@ pub struct DetectedProxy {
     pub source: &'static str,
 }
 
-static ACTIVE: OnceLock<DetectedProxy> = OnceLock::new();
+static ACTIVE: Mutex<Option<DetectedProxy>> = Mutex::new(None);
 
 /// The system proxy this process picked up, if any.
-pub fn active() -> Option<&'static DetectedProxy> {
-    ACTIVE.get()
+pub fn active() -> Option<DetectedProxy> {
+    ACTIVE
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .clone()
+}
+
+pub(crate) fn clear() {
+    *ACTIVE.lock().unwrap_or_else(PoisonError::into_inner) = None;
 }
 
 pub(crate) fn remember(found: DetectedProxy) {
-    let _ = ACTIVE.set(found);
+    *ACTIVE.lock().unwrap_or_else(PoisonError::into_inner) = Some(found);
 }
 
 const ENV_KEYS: [&str; 6] = [
@@ -46,19 +53,38 @@ pub fn detect<F>(get_env: F, probe_os: bool) -> Option<DetectedProxy>
 where
     F: Fn(&str) -> Option<String>,
 {
-    if get_env("NO_PROXY")
-        .or_else(|| get_env("no_proxy"))
-        .is_some_and(|v| v.trim() == "*")
-    {
+    let no_proxy = get_env("NO_PROXY")
+        .filter(|v| !v.trim().is_empty())
+        .or_else(|| get_env("no_proxy").filter(|v| !v.trim().is_empty()));
+    if no_proxy.is_some_and(|v| v.split(',').any(|p| p.trim() == "*")) {
         return None;
     }
-    let from_env = ENV_KEYS.iter().find_map(|key| {
-        let url = normalize(&get_env(key)?)?;
-        Some(DetectedProxy { url, source: key })
-    });
-    from_env
-        .or_else(|| probe_os.then(os_proxy).flatten())
-        .filter(|found| reachable(&found.url))
+    for key in ENV_KEYS {
+        let Some(raw) = get_env(key) else {
+            continue;
+        };
+        let Some(url) = normalize(&raw) else {
+            continue;
+        };
+        if reachable(&url) {
+            return Some(DetectedProxy { url, source: key });
+        }
+    }
+    if probe_os
+        && let Some(found) = os_proxy()
+        && reachable(&found.url)
+    {
+        return Some(found);
+    }
+    None
+}
+
+/// Runs [`detect`] off the async worker pool so DNS/TCP/OS command probes never block Tokio.
+pub(crate) async fn detect_process_async() -> Option<DetectedProxy> {
+    tokio::task::spawn_blocking(|| detect(|k| std::env::var(k).ok(), true))
+        .await
+        .ok()
+        .flatten()
 }
 
 /// Turns `host:port`, `http://host:port/`, `socks://host:port` and friends into a URL
@@ -74,7 +100,7 @@ pub fn normalize(raw: &str) -> Option<String> {
     };
     let scheme = match scheme.as_str() {
         "http" | "https" | "socks5" | "socks5h" => scheme,
-        "socks" | "socks4" | "socks4a" => "socks5".to_string(),
+        "socks" => "socks5".to_string(),
         _ => return None,
     };
     let rest = rest.split('/').next().unwrap_or_default();
@@ -84,6 +110,25 @@ pub fn normalize(raw: &str) -> Option<String> {
     let url = format!("{scheme}://{rest}");
     tdl_protocol::ProxyConfig::from_url(&url).ok()?;
     Some(url)
+}
+
+#[cfg_attr(
+    all(
+        not(target_os = "macos"),
+        not(all(unix, not(target_os = "macos"))),
+        not(test)
+    ),
+    expect(
+        dead_code,
+        reason = "used by macOS and Linux OS proxy backends and tests"
+    )
+)]
+fn format_host_port(host: &str, port: &str) -> String {
+    if host.contains(':') && !(host.starts_with('[') && host.ends_with(']')) {
+        format!("[{host}]:{port}")
+    } else {
+        format!("{host}:{port}")
+    }
 }
 
 /// Whether the proxy's port takes a TCP connection within a short timeout.
@@ -159,7 +204,8 @@ fn os_proxy() -> Option<DetectedProxy> {
             &["get", &format!("org.gnome.system.proxy.{kind}"), "port"],
         )?;
         let port: u16 = port.trim().parse().ok().filter(|p| *p > 0)?;
-        (!host.is_empty()).then(|| format!("{scheme}://{host}:{port}"))
+        (!host.is_empty())
+            .then(|| format!("{scheme}://{}", format_host_port(host, &port.to_string())))
     };
     let url = pick("socks", "socks5")
         .or_else(|| pick("https", "http"))
@@ -192,7 +238,15 @@ fn parse_windows_reg(out: &str) -> Option<String> {
         })
     };
     let enabled = value("ProxyEnable")?;
-    if enabled.trim() != "0x1" {
+    let enabled_num = enabled
+        .trim()
+        .strip_prefix("0x")
+        .or_else(|| enabled.trim().strip_prefix("0X"))
+        .map_or_else(
+            || enabled.trim().parse::<u32>().ok(),
+            |hex| u32::from_str_radix(hex, 16).ok(),
+        );
+    if enabled_num.unwrap_or(0) == 0 {
         return None;
     }
     let server = value("ProxyServer")?;
@@ -208,7 +262,12 @@ fn parse_windows_reg(out: &str) -> Option<String> {
         .collect();
     let find = |kind: &str| entries.iter().find(|(k, _)| k == kind).map(|(_, a)| a);
     if let Some(addr) = find("socks") {
-        return normalize(&format!("socks5://{addr}"));
+        let raw = if addr.contains("://") {
+            addr.clone()
+        } else {
+            format!("socks5://{addr}")
+        };
+        return normalize(&raw);
     }
     find("https")
         .or_else(|| find("http"))
@@ -237,7 +296,7 @@ fn parse_scutil(out: &str) -> Option<String> {
         ) else {
             continue;
         };
-        if let Some(url) = normalize(&format!("{scheme}://{host}:{port}")) {
+        if let Some(url) = normalize(&format!("{scheme}://{}", format_host_port(&host, &port))) {
             return Some(url);
         }
     }
@@ -270,6 +329,8 @@ mod tests {
             Some("socks5h://u:p@h:1")
         );
         assert_eq!(normalize("pac://x"), None);
+        assert_eq!(normalize("socks4://127.0.0.1:1080"), None);
+        assert_eq!(normalize("socks4a://127.0.0.1:1080"), None);
         assert_eq!(normalize("  "), None);
     }
 
@@ -281,7 +342,7 @@ mod tests {
             parse_windows_reg(single).as_deref(),
             Some("http://127.0.0.1:7890")
         );
-        let split = "    ProxyEnable    REG_DWORD    0x1\n    ProxyServer    REG_SZ    http=127.0.0.1:7890;https=127.0.0.1:7890;socks=127.0.0.1:7891\n";
+        let split = "    ProxyEnable    REG_DWORD    0x00000001\n    ProxyServer    REG_SZ    http=127.0.0.1:7890;https=127.0.0.1:7890;socks=socks5://127.0.0.1:7891\n";
         assert_eq!(
             parse_windows_reg(split).as_deref(),
             Some("socks5://127.0.0.1:7891")
@@ -295,12 +356,31 @@ mod tests {
     fn scutil_prefers_socks_then_https() {
         let out = "<dictionary> {\n  HTTPEnable : 1\n  HTTPPort : 7890\n  HTTPProxy : 127.0.0.1\n  HTTPSEnable : 1\n  HTTPSPort : 7890\n  HTTPSProxy : 127.0.0.1\n  SOCKSEnable : 0\n}\n";
         assert_eq!(parse_scutil(out).as_deref(), Some("http://127.0.0.1:7890"));
-        let socks = "  SOCKSEnable : 1\n  SOCKSPort : 7891\n  SOCKSProxy : 127.0.0.1\n";
-        assert_eq!(
-            parse_scutil(socks).as_deref(),
-            Some("socks5://127.0.0.1:7891")
-        );
+        let socks = "  SOCKSEnable : 1\n  SOCKSPort : 7891\n  SOCKSProxy : ::1\n";
+        assert_eq!(parse_scutil(socks).as_deref(), Some("socks5://[::1]:7891"));
         assert_eq!(parse_scutil("  HTTPEnable : 0\n"), None);
+    }
+
+    #[test]
+    fn env_proxy_falls_back_across_unreachable_candidates_and_comma_no_proxy() {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
+        let port = listener.local_addr().expect("addr").port();
+        let env = HashMap::from([
+            ("ALL_PROXY", "127.0.0.1:1".to_string()),
+            ("HTTPS_PROXY", format!("127.0.0.1:{port}")),
+            ("NO_PROXY", "".to_string()),
+            ("no_proxy", "localhost".to_string()),
+        ]);
+        let found = detect(|k| env.get(k).cloned(), false).expect("fallback detected");
+        assert_eq!(found.url, format!("http://127.0.0.1:{port}"));
+        assert_eq!(found.source, "HTTPS_PROXY");
+
+        let blocked = HashMap::from([
+            ("HTTPS_PROXY", format!("127.0.0.1:{port}")),
+            ("NO_PROXY", "".to_string()),
+            ("no_proxy", "localhost, *".to_string()),
+        ]);
+        assert_eq!(detect(|k| blocked.get(k).cloned(), false), None);
     }
 
     #[test]

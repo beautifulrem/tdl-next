@@ -26,7 +26,7 @@ const VERSION: &str = concat!("v", env!("CARGO_PKG_VERSION"));
 const FRAMES: u16 = 14;
 const FRAME: Duration = Duration::from_millis(28);
 
-pub fn run(args: VersionArgs, output: OutputConfig) -> Result<(), CliError> {
+pub async fn run(args: VersionArgs, output: OutputConfig) -> Result<(), CliError> {
     let info = VersionInfo {
         name: "tdln",
         version: env!("CARGO_PKG_VERSION"),
@@ -44,7 +44,7 @@ pub fn run(args: VersionArgs, output: OutputConfig) -> Result<(), CliError> {
     if paint.color
         && let Some(banner) = Banner::new(cols.min(80), LABEL, VERSION, TAGLINE)
     {
-        draw_banner(&banner, &paint, !args.no_animation)?;
+        draw_banner(&banner, &paint, !args.no_animation).await?;
     }
     let text = format!(
         "Version: {}\nOS/Arch: {}/{}\nRepository: {}\n",
@@ -55,8 +55,7 @@ pub fn run(args: VersionArgs, output: OutputConfig) -> Result<(), CliError> {
 
 /// Prints the banner, sweeping a laser across it first when `animate` is set. The last
 /// frame is the static banner, so an interrupted or skipped reveal leaves the same result.
-fn draw_banner(banner: &Banner, paint: &Paint, animate: bool) -> Result<(), CliError> {
-    let mut out = io::stdout().lock();
+async fn draw_banner(banner: &Banner, paint: &Paint, animate: bool) -> Result<(), CliError> {
     let height = banner.height;
     let frames = if animate { FRAMES } else { 0 };
     for frame in 0..=frames {
@@ -73,11 +72,14 @@ fn draw_banner(banner: &Banner, paint: &Paint, animate: bool) -> Result<(), CliE
             text.push_str(&banner_row(banner, paint, y, laser));
             text.push('\n');
         }
-        out.write_all(text.as_bytes())
-            .and_then(|()| out.flush())
-            .map_err(CliError::Io)?;
+        {
+            let mut out = io::stdout().lock();
+            out.write_all(text.as_bytes())
+                .and_then(|()| out.flush())
+                .map_err(CliError::Io)?;
+        }
         if frame < frames {
-            std::thread::sleep(FRAME);
+            tokio::time::sleep(FRAME).await;
         }
     }
     Ok(())

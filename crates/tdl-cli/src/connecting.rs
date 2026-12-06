@@ -144,6 +144,7 @@ impl Drop for ConnectIndicator {
         if let Some(stop) = self.stop.take() {
             let _ = stop.send(());
         }
+        retire();
     }
 }
 

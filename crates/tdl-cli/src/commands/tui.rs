@@ -31,7 +31,7 @@ pub async fn run(
     };
 
     let color_mode = match args.color {
-        TuiColorArg::Auto if output.no_color => TuiColorMode::Mono,
+        TuiColorArg::Auto if output.no_color || output.term_dumb => TuiColorMode::Mono,
         TuiColorArg::Auto => TuiColorMode::Auto,
         TuiColorArg::Color => TuiColorMode::Color,
         TuiColorArg::Mono => TuiColorMode::Mono,
@@ -39,7 +39,7 @@ pub async fn run(
 
     let configured_ntp = app.ntp_server.clone();
     let boot_cancel = CancelToken::new();
-    let local_sig = spawn_cancel_watcher(boot_cancel.clone(), sig_num);
+    let (local_sig, boot_guard) = spawn_cancel_watcher(boot_cancel.clone(), sig_num);
     let boot = bootstrap(
         app.clone(),
         BootstrapPreset::Inspect,
@@ -48,7 +48,7 @@ pub async fn run(
     )
     .await?;
     // Retire the bootstrap signal watcher task so the TUI's own signal handlers own SIGINT/SIGTERM.
-    boot_cancel.cancel();
+    drop(boot_guard);
 
     if let Some(sig) = interrupted_signal(&local_sig) {
         let _ = boot.shutdown_bounded(SIGNAL_SHUTDOWN_TIMEOUT).await;
@@ -91,8 +91,8 @@ pub async fn run(
             let _ = engine_owned.shutdown().await;
         } else {
             let _ = storage.flush().await;
+            let _ = storage.shutdown().await;
         }
-        let _ = storage.shutdown().await;
         backend_arc.shutdown().await;
     };
 

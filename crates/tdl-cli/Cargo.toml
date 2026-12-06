@@ -34,7 +34,7 @@ crossterm.workspace = true
 terminal_size.workspace = true
 qrcode.workspace = true
 
-tokio = { workspace = true, features = ["signal", "io-std"] }
+tokio = { workspace = true, features = ["signal"] }
 serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true

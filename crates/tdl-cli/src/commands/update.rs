@@ -27,7 +27,7 @@ pub async fn run(
     let channel = current_channel();
 
     let cancel = CancelToken::new();
-    let local_sig = spawn_cancel_watcher(cancel.clone(), sig_num);
+    let (local_sig, _guard) = spawn_cancel_watcher(cancel.clone(), sig_num);
 
     let mut opts = UpdateOptions {
         target_version: args.version,
