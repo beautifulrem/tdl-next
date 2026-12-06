@@ -1,29 +1,13 @@
-use std::collections::HashMap;
-
 use tdl_protocol::{MessageEntityData, MessageEntityKind};
 
 use crate::error::EngineError;
-
-#[derive(Debug, Clone)]
-enum OpenTag {
-    Bold,
-    Italic,
-    Underline,
-    Strike,
-    Code,
-    Pre { language: String },
-    TextUrl { url: String },
-    MentionName { user_id: i64 },
-    Blockquote { collapsed: bool },
-    Spoiler,
-}
 
 #[derive(Debug, Clone)]
 struct StackFrame {
     tag_name: String,
     start_utf16: i32,
     open_seq: usize,
-    kind: Option<OpenTag>,
+    kind: Option<MessageEntityKind>,
 }
 
 /// Parses Telegram-flavored HTML into plain text and UTF-16 `MessageEntityData` spans.
@@ -36,7 +20,6 @@ pub fn parse_telegram_html(input: &str) -> Result<(String, Vec<MessageEntityData
     let mut text = String::with_capacity(input.len());
     let mut utf16_len: usize = 0;
     let mut stack: Vec<StackFrame> = Vec::new();
-    let mut open_counts: HashMap<String, usize> = HashMap::new();
     let mut entities_with_seq: Vec<(usize, MessageEntityData)> = Vec::new();
     let mut next_seq: usize = 0;
 
@@ -55,7 +38,6 @@ pub fn parse_telegram_html(input: &str) -> Result<(String, Vec<MessageEntityData
                 &mut text,
                 &mut utf16_len,
                 &mut stack,
-                &mut open_counts,
                 &mut next_seq,
                 &mut entities_with_seq,
             )?;
@@ -161,7 +143,6 @@ fn process_tag(
     text: &mut String,
     utf16_len: &mut usize,
     stack: &mut Vec<StackFrame>,
-    open_counts: &mut HashMap<String, usize>,
     next_seq: &mut usize,
     entities: &mut Vec<(usize, MessageEntityData)>,
 ) -> Result<(), EngineError> {
@@ -176,7 +157,7 @@ fn process_tag(
             .next()
             .unwrap_or("")
             .to_ascii_lowercase();
-        if open_counts.get(&name).copied().unwrap_or(0) == 0 {
+        if !stack.iter().any(|f| f.tag_name == name) {
             return Err(EngineError::InvalidInput(format!(
                 "unexpected closing tag </{name}> without a matching start tag"
             )));
@@ -184,9 +165,6 @@ fn process_tag(
         match stack.last() {
             Some(frame) if frame.tag_name == name => {
                 if let Some(frame) = stack.pop() {
-                    if let Some(count) = open_counts.get_mut(&frame.tag_name) {
-                        *count = count.saturating_sub(1);
-                    }
                     finalize_frame(frame, *utf16_len, entities);
                 }
             }
@@ -196,11 +174,7 @@ fn process_tag(
                     frame.tag_name
                 )));
             }
-            None => {
-                return Err(EngineError::InvalidInput(format!(
-                    "unexpected closing tag </{name}> without a matching start tag"
-                )));
-            }
+            None => unreachable!("stack contains matching tag"),
         }
         return Ok(());
     }
@@ -217,10 +191,10 @@ fn process_tag(
 
     let attrs = parse_attributes(attrs_raw);
     let open_kind = match tag_name.as_str() {
-        "b" | "strong" => Some(OpenTag::Bold),
-        "i" | "em" => Some(OpenTag::Italic),
-        "u" | "ins" => Some(OpenTag::Underline),
-        "s" | "strike" | "del" => Some(OpenTag::Strike),
+        "b" | "strong" => Some(MessageEntityKind::Bold),
+        "i" | "em" => Some(MessageEntityKind::Italic),
+        "u" | "ins" => Some(MessageEntityKind::Underline),
+        "s" | "strike" | "del" => Some(MessageEntityKind::Strike),
         "code" => {
             if let Some(pre_frame) = stack.last_mut()
                 && pre_frame.tag_name == "pre"
@@ -229,40 +203,40 @@ fn process_tag(
                     c.split_whitespace()
                         .find_map(|w| w.strip_prefix("language-"))
                 }) {
-                    pre_frame.kind = Some(OpenTag::Pre {
+                    pre_frame.kind = Some(MessageEntityKind::Pre {
                         language: lang.to_string(),
                     });
                 }
                 None
             } else {
-                Some(OpenTag::Code)
+                Some(MessageEntityKind::Code)
             }
         }
         "pre" => {
             let lang = find_attr(&attrs, "language").unwrap_or("").to_string();
-            Some(OpenTag::Pre { language: lang })
+            Some(MessageEntityKind::Pre { language: lang })
         }
         "a" => find_attr(&attrs, "href").map(|href| {
             let unescaped = unescape_html(href);
             if let Some(user_id) = parse_tg_user_id(&unescaped) {
-                OpenTag::MentionName { user_id }
+                MessageEntityKind::MentionName { user_id }
             } else {
-                OpenTag::TextUrl { url: unescaped }
+                MessageEntityKind::TextUrl { url: unescaped }
             }
         }),
         "blockquote" => {
             let collapsed = attrs
                 .iter()
                 .any(|(k, _)| k.eq_ignore_ascii_case("expandable"));
-            Some(OpenTag::Blockquote { collapsed })
+            Some(MessageEntityKind::Blockquote { collapsed })
         }
-        "tg-spoiler" => Some(OpenTag::Spoiler),
+        "tg-spoiler" => Some(MessageEntityKind::Spoiler),
         "span" => {
             let is_spoiler = find_attr(&attrs, "class").is_some_and(|c| {
                 c.split_whitespace()
                     .any(|cls| cls.eq_ignore_ascii_case("tg-spoiler"))
             });
-            is_spoiler.then_some(OpenTag::Spoiler)
+            is_spoiler.then_some(MessageEntityKind::Spoiler)
         }
         _ => None,
     };
@@ -273,7 +247,6 @@ fn process_tag(
         })?;
         let open_seq = *next_seq;
         *next_seq = next_seq.saturating_add(1);
-        *open_counts.entry(tag_name.clone()).or_insert(0) += 1;
         stack.push(StackFrame {
             tag_name,
             start_utf16,
@@ -289,7 +262,7 @@ fn finalize_frame(
     end_utf16: usize,
     entities: &mut Vec<(usize, MessageEntityData)>,
 ) {
-    let Some(open) = frame.kind else {
+    let Some(kind) = frame.kind else {
         return;
     };
     let Ok(end) = i32::try_from(end_utf16) else {
@@ -299,18 +272,6 @@ fn finalize_frame(
     if len <= 0 {
         return;
     }
-    let kind = match open {
-        OpenTag::Bold => MessageEntityKind::Bold,
-        OpenTag::Italic => MessageEntityKind::Italic,
-        OpenTag::Underline => MessageEntityKind::Underline,
-        OpenTag::Strike => MessageEntityKind::Strike,
-        OpenTag::Code => MessageEntityKind::Code,
-        OpenTag::Pre { language } => MessageEntityKind::Pre { language },
-        OpenTag::TextUrl { url } => MessageEntityKind::TextUrl { url },
-        OpenTag::MentionName { user_id } => MessageEntityKind::MentionName { user_id },
-        OpenTag::Blockquote { collapsed } => MessageEntityKind::Blockquote { collapsed },
-        OpenTag::Spoiler => MessageEntityKind::Spoiler,
-    };
     entities.push((
         frame.open_seq,
         MessageEntityData {
@@ -407,7 +368,7 @@ fn split_tag_name_attrs(s: &str) -> (&str, &str) {
     }
 }
 
-fn parse_attributes(raw: &str) -> Vec<(String, String)> {
+fn parse_attributes(raw: &str) -> Vec<(&str, &str)> {
     let mut out = Vec::new();
     let mut rest = raw.trim_start();
     while !rest.is_empty() {
@@ -439,20 +400,20 @@ fn parse_attributes(raw: &str) -> Vec<(String, String)> {
                 let end = rest.find(char::is_whitespace).unwrap_or(rest.len());
                 (&rest[..end], &rest[end..])
             };
-            out.push((name.to_string(), val.to_string()));
+            out.push((name, val));
             rest = next_rest.trim_start();
         } else {
-            out.push((name.to_string(), String::new()));
+            out.push((name, ""));
         }
     }
     out
 }
 
-fn find_attr<'a>(attrs: &'a [(String, String)], name: &str) -> Option<&'a str> {
+fn find_attr<'a>(attrs: &[(&str, &'a str)], name: &str) -> Option<&'a str> {
     attrs
         .iter()
         .find(|(k, _)| k.eq_ignore_ascii_case(name))
-        .map(|(_, v)| v.as_str())
+        .map(|(_, v)| *v)
 }
 
 fn parse_tg_user_id(href: &str) -> Option<i64> {

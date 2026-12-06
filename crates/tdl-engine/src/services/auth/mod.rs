@@ -352,7 +352,7 @@ pub(super) async fn persist_snapshot_and_profile(
 
     let profile_rec = NamespaceRecord {
         namespace: ns.clone(),
-        app_kind: app_kind_label(app_profile).to_string(),
+        app_kind: app_profile.kind_label().to_string(),
         api_id: Some(app_profile.api_id()),
         home_dc: snapshot.home_dc,
         user_id,
@@ -377,13 +377,5 @@ pub(crate) fn extract_proxy_password(proxy: &ProxyConfig) -> Option<Zeroizing<St
         ProxyConfig::Socks5 { password, .. } | ProxyConfig::HttpConnect { password, .. } => {
             password.clone().map(Zeroizing::new)
         }
-    }
-}
-
-pub(crate) fn app_kind_label(profile: &AppProfile) -> &'static str {
-    match profile {
-        AppProfile::Builtin { .. } => "builtin",
-        AppProfile::Desktop { .. } => "desktop",
-        AppProfile::Custom { .. } => "custom",
     }
 }

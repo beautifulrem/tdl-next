@@ -46,19 +46,14 @@ pub(crate) async fn import_tdata(
     engine: &EngineHandle,
     opts: TdataImportOptions,
 ) -> Result<TdataImportOutcome, EngineError> {
-    crate::services::auth::ensure_namespace_not_signed_in(engine).await?;
-    let desktop_opt = opts.desktop_path.clone();
-    let tdata_dir = tokio::task::spawn_blocking(move || resolve_tdata_dir(desktop_opt.as_deref()))
-        .await
-        .map_err(|e| EngineError::Io(format!("tdata path discovery task panicked: {e}")))??;
     let selector = match (opts.user_id, opts.account_index) {
         (Some(uid), _) => TdataAccountSelector::ByUserId(uid),
         (None, Some(idx)) => TdataAccountSelector::ByIndex(idx),
         (None, None) => TdataAccountSelector::SingleOrFirst,
     };
-    import_tdata_account(
+    import_tdata_inner(
         engine,
-        &tdata_dir,
+        opts.desktop_path,
         opts.passcode.as_bytes(),
         selector,
         opts.logout_desktop,
@@ -73,11 +68,27 @@ pub(crate) async fn import_tdata_account(
     selector: TdataAccountSelector,
     logout_desktop: bool,
 ) -> Result<TdataImportOutcome, EngineError> {
+    import_tdata_inner(
+        engine,
+        Some(tdata_dir.to_path_buf()),
+        passcode,
+        selector,
+        logout_desktop,
+    )
+    .await
+}
+
+async fn import_tdata_inner(
+    engine: &EngineHandle,
+    desktop_path: Option<PathBuf>,
+    passcode: &[u8],
+    selector: TdataAccountSelector,
+    logout_desktop: bool,
+) -> Result<TdataImportOutcome, EngineError> {
     crate::services::auth::ensure_namespace_not_signed_in(engine).await?;
-    let raw_tdata = tdata_dir.to_path_buf();
     let passcode_owned = Zeroizing::new(passcode.to_vec());
     let (tdata_dir, selected) = tokio::task::spawn_blocking(move || {
-        let dir = resolve_tdata_dir(Some(&raw_tdata))?;
+        let dir = resolve_tdata_dir(desktop_path.as_deref())?;
         let accounts = read_tdata_accounts_safe(&dir, &passcode_owned)?;
         let sel = select_tdata_account(accounts, selector)?;
         Ok::<_, EngineError>((dir, sel))
@@ -342,7 +353,7 @@ fn read_tdata_accounts_safe(
         }
     }
 
-    Ok(TdataReader::read_dir(tdata_dir, passcode)?)
+    Ok(TdataReader::read_dir_with_key_data(tdata_dir, &key_data)?)
 }
 
 fn remove_tdata_account_files_safe(tdata_dir: &Path, file_key: &str) -> Result<(), EngineError> {
@@ -379,7 +390,7 @@ fn remove_tdata_account_files_safe(tdata_dir: &Path, file_key: &str) -> Result<(
             )));
         }
         Ok(m) if m.is_dir() => {
-            remove_dir_no_symlinks(&dir_or_file)?;
+            remove_dir_no_symlinks(&dir_or_file, 0)?;
         }
         Ok(m) if m.is_file() => {
             fs::remove_file(&dir_or_file).map_err(|e| {
@@ -399,7 +410,15 @@ fn remove_tdata_account_files_safe(tdata_dir: &Path, file_key: &str) -> Result<(
     Ok(())
 }
 
-fn remove_dir_no_symlinks(dir: &Path) -> Result<(), EngineError> {
+const MAX_TDATA_DIR_DEPTH: usize = 32;
+
+fn remove_dir_no_symlinks(dir: &Path, depth: usize) -> Result<(), EngineError> {
+    if depth > MAX_TDATA_DIR_DEPTH {
+        return Err(EngineError::UnsafePath(format!(
+            "tdata directory nesting exceeded limit ({MAX_TDATA_DIR_DEPTH}) at '{}'",
+            dir.display()
+        )));
+    }
     let meta = fs::symlink_metadata(dir)
         .map_err(|e| EngineError::from_io_with_path(dir.display().to_string(), e))?;
     if meta.file_type().is_symlink() {
@@ -423,7 +442,7 @@ fn remove_dir_no_symlinks(dir: &Path) -> Result<(), EngineError> {
             )));
         }
         if em.is_dir() {
-            remove_dir_no_symlinks(&p)?;
+            remove_dir_no_symlinks(&p, depth + 1)?;
         } else {
             fs::remove_file(&p)
                 .map_err(|e| EngineError::from_io_with_path(p.display().to_string(), e))?;
@@ -432,6 +451,36 @@ fn remove_dir_no_symlinks(dir: &Path) -> Result<(), EngineError> {
     fs::remove_dir(dir)
         .map_err(|e| EngineError::from_io_with_path(dir.display().to_string(), e))?;
     Ok(())
+}
+
+fn insert_endpoint_addr(
+    v4: &mut HashMap<i32, SocketAddr>,
+    v6: &mut HashMap<i32, SocketAddr>,
+    dc_id: i32,
+    addr: SocketAddr,
+    is_static: bool,
+) {
+    let target = if addr.is_ipv6() { v6 } else { v4 };
+    if is_static {
+        target.insert(dc_id, addr);
+    } else {
+        target.entry(dc_id).or_insert(addr);
+    }
+}
+
+fn merge_v6_endpoints(
+    mut v4: HashMap<i32, SocketAddr>,
+    v6: HashMap<i32, SocketAddr>,
+) -> HashMap<i32, SocketAddr> {
+    for (dc_id, v6_addr) in v6 {
+        let key = if v4.contains_key(&dc_id) {
+            -dc_id.saturating_abs()
+        } else {
+            dc_id
+        };
+        v4.insert(key, v6_addr);
+    }
+    v4
 }
 
 fn tdata_account_to_snapshot(account: &TdataAccount) -> SessionSnapshot {
@@ -454,27 +503,9 @@ fn tdata_account_to_snapshot(account: &TdataAccount) -> SessionSnapshot {
             };
             let addr = SocketAddr::new(ip, port);
             if opt.cdn() {
-                let target = if addr.is_ipv6() {
-                    &mut cdn_v6
-                } else {
-                    &mut cdn_v4
-                };
-                if opt.is_static() {
-                    target.insert(opt.id, addr);
-                } else {
-                    target.entry(opt.id).or_insert(addr);
-                }
+                insert_endpoint_addr(&mut cdn_v4, &mut cdn_v6, opt.id, addr, opt.is_static());
             } else if opt.media_only() {
-                let target = if addr.is_ipv6() {
-                    &mut media_v6
-                } else {
-                    &mut media_v4
-                };
-                if opt.is_static() {
-                    target.insert(opt.id, addr);
-                } else {
-                    target.entry(opt.id).or_insert(addr);
-                }
+                insert_endpoint_addr(&mut media_v4, &mut media_v6, opt.id, addr, opt.is_static());
             } else {
                 let entry = dc_map.entry(opt.id).or_insert_with(|| SnapshotDcOption {
                     id: opt.id,
@@ -500,36 +531,15 @@ fn tdata_account_to_snapshot(account: &TdataAccount) -> SessionSnapshot {
 
     for (&dc_id, key) in &account.authorization.keys {
         let hex = encode_hex_lower(key.as_bytes());
-        match dc_map.entry(dc_id) {
-            std::collections::btree_map::Entry::Occupied(mut occ) => {
-                occ.get_mut().auth_key_hex = Some(hex);
-            }
-            std::collections::btree_map::Entry::Vacant(vac) => {
-                vac.insert(SnapshotDcOption {
-                    id: dc_id,
-                    ipv4: SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, 0),
-                    ipv6: SocketAddrV6::new(Ipv6Addr::UNSPECIFIED, 0, 0, 0),
-                    auth_key_hex: Some(hex),
-                });
-            }
-        }
-    }
-
-    let mut media_only_endpoints = media_v4;
-    for (dc_id, v6_addr) in media_v6 {
-        if media_only_endpoints.contains_key(&dc_id) {
-            media_only_endpoints.insert(-dc_id.saturating_abs(), v6_addr);
-        } else {
-            media_only_endpoints.insert(dc_id, v6_addr);
-        }
-    }
-    let mut cdn_endpoints = cdn_v4;
-    for (dc_id, v6_addr) in cdn_v6 {
-        if cdn_endpoints.contains_key(&dc_id) {
-            cdn_endpoints.insert(-dc_id.saturating_abs(), v6_addr);
-        } else {
-            cdn_endpoints.insert(dc_id, v6_addr);
-        }
+        dc_map
+            .entry(dc_id)
+            .and_modify(|e| e.auth_key_hex = Some(hex.clone()))
+            .or_insert_with(|| SnapshotDcOption {
+                id: dc_id,
+                ipv4: SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, 0),
+                ipv6: SocketAddrV6::new(Ipv6Addr::UNSPECIFIED, 0, 0, 0),
+                auth_key_hex: Some(hex),
+            });
     }
 
     SessionSnapshot {
@@ -537,7 +547,7 @@ fn tdata_account_to_snapshot(account: &TdataAccount) -> SessionSnapshot {
         dc_options: dc_map.into_values().collect(),
         updates_state: SnapshotUpdatesState::default(),
         peers: Vec::new(),
-        media_only_endpoints,
-        cdn_endpoints,
+        media_only_endpoints: merge_v6_endpoints(media_v4, media_v6),
+        cdn_endpoints: merge_v6_endpoints(cdn_v4, cdn_v6),
     }
 }

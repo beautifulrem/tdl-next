@@ -8,7 +8,6 @@ use tdl_storage::{SecretBackendKind, verify_strict_existing_file};
 use crate::engine::EngineHandle;
 use crate::error::EngineError;
 use crate::events::DcPoolTelemetry;
-use crate::services::auth::app_kind_label;
 
 /// Redacted proxy configuration summary (never includes credentials or CA key material).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -109,7 +108,10 @@ pub(crate) async fn doctor_diagnostics(
     let secrets_handle = engine.secrets().clone();
     let (custom_ca_readable, (db_strict_perms_ok, db_perm_error), secrets) =
         tokio::task::spawn_blocking(move || {
-            let ca_ok = ca_path.as_ref().map(|p| std::fs::read(p).is_ok());
+            let ca_ok = ca_path.as_ref().map(|p| {
+                std::fs::metadata(p).is_ok_and(|m| m.is_file() && m.len() <= 1024 * 1024)
+                    && std::fs::File::open(p).is_ok()
+            });
             let db_perms = match verify_strict_existing_file(&db_path_probe) {
                 Ok(()) => (true, None),
                 Err(e) => (false, Some(e.to_string())),
@@ -199,7 +201,7 @@ pub(crate) async fn doctor_diagnostics(
         namespace: app.namespace.as_str().to_string(),
         data_dir: app.data_dir.clone(),
         storage_kind,
-        app_kind: app_kind_label(&app.app_profile).to_string(),
+        app_kind: app.app_profile.kind_label().to_string(),
         api_id: app.app_profile.api_id(),
         threads: app.threads,
         limit: app.limit,

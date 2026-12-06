@@ -70,7 +70,7 @@ impl TransferKernel {
             let fetch_res = self
                 .fetch_download_chunk(
                     ChunkFetchParams {
-                        task_id: task.id,
+                        task_id: Some(task.id),
                         location: &loc,
                         cdn_redirect: cdn_redirect.as_ref(),
                         offset,

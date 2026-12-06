@@ -361,6 +361,9 @@ fn parse_mvhd_duration_ms(payload: &[u8]) -> Result<Option<u64>, EngineError> {
             }
             let ts = u32::from_be_bytes([payload[12], payload[13], payload[14], payload[15]]);
             let dur = u32::from_be_bytes([payload[16], payload[17], payload[18], payload[19]]);
+            if dur == u32::MAX {
+                return Ok(None);
+            }
             (u64::from(ts), u64::from(dur))
         }
         1 => {
@@ -378,6 +381,9 @@ fn parse_mvhd_duration_ms(payload: &[u8]) -> Result<Option<u64>, EngineError> {
                 payload[30],
                 payload[31],
             ]);
+            if dur == u64::MAX {
+                return Ok(None);
+            }
             (u64::from(ts), dur)
         }
         _ => return Ok(None),
@@ -458,7 +464,7 @@ fn parse_stsd(payload: &[u8], track: &mut TrackAccum) -> Result<(), EngineError>
         ];
         if VISUAL_FOURCCS.contains(&fourcc) {
             track.has_visual_codec = true;
-            if pos + 36 <= payload.len() {
+            if entry_size >= 36 && pos + 36 <= payload.len() {
                 let w = u16::from_be_bytes([payload[pos + 32], payload[pos + 33]]);
                 let h = u16::from_be_bytes([payload[pos + 34], payload[pos + 35]]);
                 if w > 0 && h > 0 {

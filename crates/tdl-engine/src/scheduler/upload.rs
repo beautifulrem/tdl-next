@@ -206,6 +206,7 @@ impl TransferKernel {
             }
         }
 
+        let completed_chunks = total_parts_u64.saturating_sub(pending_parts.len() as u64);
         let upload_shared = Arc::new(UploadSharedState {
             task_id,
             namespace: req.namespace.clone(),
@@ -216,7 +217,7 @@ impl TransferKernel {
             is_big,
             total_size,
             bytes_done: AtomicU64::new(task.bitmap.completed_bytes()),
-            chunks_done: AtomicU64::new(0),
+            chunks_done: AtomicU64::new(completed_chunks),
             total_chunks: total_parts_u64,
             active_workers: AtomicU64::new(0),
             started_at: Instant::now(),

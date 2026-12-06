@@ -455,7 +455,23 @@ fn collect_upload_files(
     Ok(out)
 }
 
+const MAX_UPLOAD_WALK_DEPTH: usize = 64;
+
 fn walk_upload_path(path: &Path, out: &mut Vec<PathBuf>) -> Result<(), EngineError> {
+    walk_upload_path_depth(path, out, 0)
+}
+
+fn walk_upload_path_depth(
+    path: &Path,
+    out: &mut Vec<PathBuf>,
+    depth: usize,
+) -> Result<(), EngineError> {
+    if depth > MAX_UPLOAD_WALK_DEPTH {
+        return Err(EngineError::UnsafePath(format!(
+            "upload directory nesting exceeded limit ({MAX_UPLOAD_WALK_DEPTH}) at '{}'",
+            path.display()
+        )));
+    }
     let p_str = path.display().to_string();
     let meta =
         std::fs::symlink_metadata(path).map_err(|e| EngineError::from_io_with_path(&p_str, e))?;
@@ -477,7 +493,7 @@ fn walk_upload_path(path: &Path, out: &mut Vec<PathBuf>) -> Result<(), EngineErr
             .map_err(|e| EngineError::from_io_with_path(&p_str, e))?;
         entries.sort();
         for entry in entries {
-            walk_upload_path(&entry, out)?;
+            walk_upload_path_depth(&entry, out, depth + 1)?;
         }
         return Ok(());
     }
@@ -632,19 +648,29 @@ fn compute_upload_idem_key(
     hasher.update(ns.as_str().as_bytes());
     hasher.update([0u8]);
     for (idx, item) in batch.iter().enumerate() {
-        hasher.update(item.file.path.to_string_lossy().as_bytes());
+        let path_bytes = item.file.path.to_string_lossy();
+        hasher.update((path_bytes.len() as u64).to_le_bytes());
+        hasher.update(path_bytes.as_bytes());
         hasher.update(item.file.size.to_le_bytes());
         hasher.update(item.file.mtime_secs.to_le_bytes());
+        hasher.update(item.file.mtime_subsec_nanos.to_le_bytes());
         hasher.update([peer_kind_tag(target.kind)]);
         hasher.update(target.id.to_le_bytes());
         hasher.update(topic_id.unwrap_or(0).to_le_bytes());
         hasher.update([u8::from(item.kind.is_photo())]);
+        hasher.update((item.stem.len() as u64).to_le_bytes());
         hasher.update(item.stem.as_bytes());
         if idx == 0 {
+            hasher.update((caption.len() as u64).to_le_bytes());
             hasher.update(caption.as_bytes());
         }
         if let Some(ref tp) = item.file.thumb_path {
-            hasher.update(tp.to_string_lossy().as_bytes());
+            let tp_str = tp.to_string_lossy();
+            hasher.update([1u8]);
+            hasher.update((tp_str.len() as u64).to_le_bytes());
+            hasher.update(tp_str.as_bytes());
+        } else {
+            hasher.update([0u8]);
         }
         hasher.update([0xffu8]);
     }

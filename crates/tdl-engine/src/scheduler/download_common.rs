@@ -15,15 +15,15 @@ use crate::pool::DcPoolCoordinator;
 use crate::rate_limit::flood_retry_budget_exhausted;
 
 /// Parameters for a single download chunk fetch (CDN or master DC).
-pub(super) struct ChunkFetchParams<'a> {
-    pub(super) task_id: TransferId,
-    pub(super) location: &'a FileLocation,
-    pub(super) cdn_redirect: Option<&'a CdnRedirectInfo>,
-    pub(super) offset: u64,
-    pub(super) limit: i32,
-    pub(super) precise: bool,
-    pub(super) force_master: bool,
-    pub(super) takeout_id: Option<TakeoutSessionId>,
+pub(crate) struct ChunkFetchParams<'a> {
+    pub(crate) task_id: Option<TransferId>,
+    pub(crate) location: &'a FileLocation,
+    pub(crate) cdn_redirect: Option<&'a CdnRedirectInfo>,
+    pub(crate) offset: u64,
+    pub(crate) limit: i32,
+    pub(crate) precise: bool,
+    pub(crate) force_master: bool,
+    pub(crate) takeout_id: Option<TakeoutSessionId>,
 }
 
 /// Target state handle updated around a DC flood wait.
@@ -150,6 +150,54 @@ pub(crate) async fn try_refresh_file_reference(
     }
 }
 
+/// Fetches a single download chunk from either a CDN redirect or a master DC media lane,
+/// honouring DC cooldowns and cancellation.
+pub(crate) async fn fetch_pool_chunk(
+    pool: &DcPoolCoordinator,
+    params: ChunkFetchParams<'_>,
+    cancel: &CancelToken,
+) -> Result<Result<DownloadChunk, ProtocolError>, EngineError> {
+    let dc_id = params.location.dc_id();
+    if !params.force_master
+        && let Some(redirect) = params.cdn_redirect
+    {
+        pool.cooldowns()
+            .wait_dc_ready(redirect.dc_id, params.task_id, cancel, pool.bus())
+            .await?;
+        tokio::select! {
+            r = pool.media_pool().get_cdn_file_chunk(
+                redirect,
+                dc_id,
+                params.offset,
+                params.limit,
+                params.precise,
+            ) => Ok(r),
+            () = cancel.cancelled() => Err(EngineError::Canceled),
+        }
+    } else {
+        match pool
+            .acquire_media_lane_proto(dc_id, params.task_id, cancel)
+            .await?
+        {
+            Ok(lease) => {
+                tokio::select! {
+                    r = pool.media_pool().get_file_chunk(
+                        &lease,
+                        params.location,
+                        params.offset,
+                        params.limit,
+                        params.precise,
+                        !params.force_master,
+                        params.takeout_id,
+                    ) => Ok(r),
+                    () = cancel.cancelled() => Err(EngineError::Canceled),
+                }
+            }
+            Err(proto_err) => Ok(Err(proto_err)),
+        }
+    }
+}
+
 impl TransferKernel {
     /// Fetches a single download chunk from either a CDN redirect or a master DC media lane,
     /// honouring DC cooldowns and cancellation.
@@ -158,52 +206,7 @@ impl TransferKernel {
         params: ChunkFetchParams<'_>,
         cancel: &CancelToken,
     ) -> Result<Result<DownloadChunk, ProtocolError>, EngineError> {
-        let dc_id = params.location.dc_id();
-        if !params.force_master
-            && let Some(redirect) = params.cdn_redirect
-        {
-            self.pool
-                .cooldowns()
-                .wait_dc_ready(
-                    redirect.dc_id,
-                    Some(params.task_id),
-                    cancel,
-                    self.pool.bus(),
-                )
-                .await?;
-            tokio::select! {
-                r = self.pool.media_pool().get_cdn_file_chunk(
-                    redirect,
-                    dc_id,
-                    params.offset,
-                    params.limit,
-                    params.precise,
-                ) => Ok(r),
-                () = cancel.cancelled() => Err(EngineError::Canceled),
-            }
-        } else {
-            match self
-                .pool
-                .acquire_media_lane_proto(dc_id, Some(params.task_id), cancel)
-                .await?
-            {
-                Ok(lease) => {
-                    tokio::select! {
-                        r = self.pool.media_pool().get_file_chunk(
-                            &lease,
-                            params.location,
-                            params.offset,
-                            params.limit,
-                            params.precise,
-                            !params.force_master,
-                            params.takeout_id,
-                        ) => Ok(r),
-                        () = cancel.cancelled() => Err(EngineError::Canceled),
-                    }
-                }
-                Err(proto_err) => Ok(Err(proto_err)),
-            }
-        }
+        fetch_pool_chunk(&self.pool, params, cancel).await
     }
 
     /// Charges a `FLOOD_WAIT` against the retry budget, reports adaptive rate-limit feedback, and

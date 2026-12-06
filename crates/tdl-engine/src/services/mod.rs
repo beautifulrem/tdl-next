@@ -59,6 +59,11 @@ where
         if cancel.is_cancelled() {
             return Err(EngineError::Canceled);
         }
+        engine
+            .pool()
+            .cooldowns()
+            .wait_dc_ready(home_dc, None, cancel, engine.pool().bus())
+            .await?;
         let outcome = tokio::select! {
             res = op() => res,
             () = cancel.cancelled() => return Err(EngineError::Canceled),
@@ -287,7 +292,7 @@ pub(crate) async fn expand_grouped_messages(
                 by_id.insert(m.id, m);
             }
         }
-        if !max_matches_group || max_batch_id < cursor_low.saturating_add(STEP) {
+        if !max_matches_group || max_batch_id <= cursor_low {
             break;
         }
         cursor_low = max_batch_id;

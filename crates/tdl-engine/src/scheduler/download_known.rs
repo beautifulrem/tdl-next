@@ -314,7 +314,7 @@ impl TransferKernel {
             let fetch_res = self
                 .fetch_download_chunk(
                     ChunkFetchParams {
-                        task_id: shared.task_id,
+                        task_id: Some(shared.task_id),
                         location: &loc,
                         cdn_redirect: redirect_opt.as_ref(),
                         offset: spec.offset,

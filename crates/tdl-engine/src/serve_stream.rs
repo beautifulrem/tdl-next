@@ -15,7 +15,8 @@ use crate::error::EngineError;
 use crate::pool::DcPoolCoordinator;
 use crate::rate_limit::flood_retry_budget_exhausted;
 use crate::scheduler::download_common::{
-    extract_flood_wait, try_refresh_file_reference, wait_out_flood,
+    ChunkFetchParams, extract_flood_wait, fetch_pool_chunk, try_refresh_file_reference,
+    wait_out_flood,
 };
 
 const SERVE_CHUNK_SIZE: i32 = MAX_DOWNLOAD_CHUNK_SIZE; // 512 KiB
@@ -189,44 +190,21 @@ impl ServeMediaRangeReader {
             let dc_id = loc.dc_id();
             let effective_dc = redirect_opt.as_ref().map_or(dc_id, |r| r.dc_id);
 
-            let res = if let Some(ref redirect) = redirect_opt {
-                self.pool
-                    .cooldowns()
-                    .wait_dc_ready(redirect.dc_id, None, cancel, self.pool.bus())
-                    .await?;
-                tokio::select! {
-                    r = self.pool.media_pool().get_cdn_file_chunk(
-                        redirect,
-                        dc_id,
-                        req_off,
-                        req_lim,
-                        precise,
-                    ) => r,
-                    () = cancel.cancelled() => return Err(EngineError::Canceled),
-                }
-            } else {
-                match self
-                    .pool
-                    .acquire_media_lane_proto(dc_id, None, cancel)
-                    .await?
-                {
-                    Ok(lease) => {
-                        tokio::select! {
-                            r = self.pool.media_pool().get_file_chunk(
-                                &lease,
-                                &loc,
-                                req_off,
-                                req_lim,
-                                precise,
-                                !force_master,
-                                self.takeout_id,
-                            ) => r,
-                            () = cancel.cancelled() => return Err(EngineError::Canceled),
-                        }
-                    }
-                    Err(proto_err) => Err(proto_err),
-                }
-            };
+            let res = fetch_pool_chunk(
+                &self.pool,
+                ChunkFetchParams {
+                    task_id: None,
+                    location: &loc,
+                    cdn_redirect: redirect_opt.as_ref(),
+                    offset: req_off,
+                    limit: req_lim,
+                    precise,
+                    force_master,
+                    takeout_id: self.takeout_id,
+                },
+                cancel,
+            )
+            .await?;
 
             match res {
                 Ok(chunk) => {
