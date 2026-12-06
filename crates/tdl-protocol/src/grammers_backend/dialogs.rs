@@ -62,7 +62,7 @@ impl GrammersBackend {
         let blocked_peers = self.fetch_blocked_peers(&handle, home_dc).await?;
 
         let mut out = Vec::new();
-        let mut raw_dialogs_seen = 0usize;
+        let mut seen_raw_dialogs: HashSet<(PeerIdKind, i64)> = HashSet::new();
         let mut seen_dialogs: HashSet<(PeerIdKind, i64)> = HashSet::new();
         let mut seen_cursors: HashSet<(i32, i32, PeerIdKind, i64)> = HashSet::new();
         let mut offset_date = 0i32;
@@ -112,34 +112,50 @@ impl GrammersBackend {
                 }
             }
             let chat_map = index_chats(chats);
-            let mut last_dated_cursor: Option<(i32, i32, PeerRefData)> = None;
+            let mut saw_unpinned = false;
+            let mut last_unpinned_dated: Option<(i32, i32, PeerRefData)> = None;
+            let mut last_pinned_dated: Option<(i32, i32, PeerRefData)> = None;
             let mut last_any_cursor: Option<(i32, PeerRefData)> = None;
 
             for dlg in dialogs {
                 let tl::enums::Dialog::Dialog(d) = dlg else {
                     continue;
                 };
-                raw_dialogs_seen += 1;
+                let key = tl_peer_key(&d.peer);
+                seen_raw_dialogs.insert(key);
+                if !d.pinned {
+                    saw_unpinned = true;
+                }
                 let summary = dialog_summary_for_peer(&d.peer, &user_map, &chat_map);
                 // Peers missing from the response's users/chats are skipped entirely.
                 let Some(summary) = summary else {
                     continue;
                 };
                 self.session.seed_peer(summary.peer.clone());
-                if let Some(date) = top_message_date(&messages, &summary.peer, d.top_message) {
-                    last_dated_cursor = Some((date, d.top_message, summary.peer.clone()));
+                if let Some(date) = top_message_date(&messages, &summary.peer, d.top_message)
+                    && date > 0
+                {
+                    if d.pinned {
+                        last_pinned_dated = Some((date, d.top_message, summary.peer.clone()));
+                    } else {
+                        last_unpinned_dated = Some((date, d.top_message, summary.peer.clone()));
+                    }
                 }
                 last_any_cursor = Some((d.top_message, summary.peer.clone()));
-                let key = tl_peer_key(&d.peer);
                 if blocked_peers.contains(&key) || !seen_dialogs.insert(key) {
                     continue;
                 }
                 out.push(summary);
             }
 
-            if !is_slice || total_count.is_some_and(|c| raw_dialogs_seen >= c) {
+            if !is_slice || total_count.is_some_and(|c| seen_raw_dialogs.len() >= c) {
                 break;
             }
+            let last_dated_cursor = if saw_unpinned {
+                last_unpinned_dated
+            } else {
+                last_pinned_dated
+            };
             let Some((next_date, next_id, next_peer)) =
                 next_dialog_cursor(last_dated_cursor, last_any_cursor, offset_date)
             else {
@@ -158,21 +174,35 @@ impl GrammersBackend {
 }
 
 /// Computes the next `messages.getDialogs` cursor, preferring the last dialog on the page whose
-/// top message carries a timestamp so a trailing empty/deleted top message neither truncates
-/// page 1 nor reuses an older page's `offset_date`.
+/// top message carries a positive timestamp so a trailing empty/deleted top message neither
+/// truncates page 1 nor reuses an older page's `offset_date`.
 fn next_dialog_cursor(
     last_dated: Option<(i32, i32, PeerRefData)>,
     last_any: Option<(i32, PeerRefData)>,
     prev_offset_date: i32,
 ) -> Option<(i32, i32, PeerRefData)> {
-    if let Some(dated) = last_dated {
-        return Some(dated);
+    if let Some((date, top_msg, peer)) = last_dated
+        && date > 0
+    {
+        return Some((date, top_msg, peer));
     }
     if prev_offset_date > 0 {
         let (top_msg, peer) = last_any?;
         return Some((prev_offset_date, top_msg, peer));
     }
     None
+}
+
+/// Computes the next `messages.getForumTopics` cursor, keeping the last live topic's cursor
+/// over a trailing `ForumTopic::Deleted` entry so deleted entries never reset `offset_date`/
+/// `offset_id` back to `(0, 0)`.
+fn next_forum_topic_cursor(
+    last_topic_cursor: Option<(i32, i32, i32)>,
+    last_deleted_id: Option<i32>,
+    prev_offset_date: i32,
+    prev_offset_id: i32,
+) -> Option<(i32, i32, i32)> {
+    last_topic_cursor.or_else(|| last_deleted_id.map(|id| (prev_offset_date, prev_offset_id, id)))
 }
 
 impl GrammersBackend {
@@ -186,8 +216,8 @@ impl GrammersBackend {
 
         let mut out = Vec::new();
         let mut seen_offsets: HashSet<(i32, i32, i32)> = HashSet::new();
+        let mut seen_raw_topics: HashSet<i32> = HashSet::new();
         let mut seen_topic_ids: HashSet<i32> = HashSet::new();
-        let mut raw_count = 0usize;
         let mut offset_date = 0i32;
         let mut offset_id = 0i32;
         let mut offset_topic = 0i32;
@@ -214,18 +244,19 @@ impl GrammersBackend {
             if batch.topics.is_empty() {
                 break;
             }
-            raw_count += batch.topics.len();
 
-            let mut next_cursor: Option<(i32, i32, i32)> = None;
+            let mut last_topic_cursor: Option<(i32, i32, i32)> = None;
+            let mut last_deleted_id: Option<i32> = None;
             for topic in batch.topics {
                 match topic {
                     tl::enums::ForumTopic::Topic(t) => {
+                        seen_raw_topics.insert(t.id);
                         let next_date = if batch.order_by_create_date {
                             t.date
                         } else {
                             top_message_date(&batch.messages, peer, t.top_message).unwrap_or(t.date)
                         };
-                        next_cursor = Some((next_date, t.top_message, t.id));
+                        last_topic_cursor = Some((next_date, t.top_message, t.id));
                         if seen_topic_ids.insert(t.id) {
                             out.push(ForumTopicSummary {
                                 id: t.id,
@@ -234,15 +265,18 @@ impl GrammersBackend {
                         }
                     }
                     tl::enums::ForumTopic::Deleted(d) => {
-                        next_cursor = Some((offset_date, offset_id, d.id));
+                        seen_raw_topics.insert(d.id);
+                        last_deleted_id = Some(d.id);
                     }
                 }
             }
 
-            if raw_count >= usize::try_from(batch.count).unwrap_or(0) {
+            if seen_raw_topics.len() >= usize::try_from(batch.count).unwrap_or(0) {
                 break;
             }
-            let Some((nd, ni, nt)) = next_cursor else {
+            let Some((nd, ni, nt)) =
+                next_forum_topic_cursor(last_topic_cursor, last_deleted_id, offset_date, offset_id)
+            else {
                 break;
             };
             offset_date = nd;
@@ -1010,6 +1044,30 @@ mod tests {
             Some((2_000, 100, p2.clone()))
         );
         // Page 1 with zero dated dialogs: stops instead of resetting offset_date to 0.
-        assert_eq!(next_dialog_cursor(None, Some((100, p2)), 0), None);
+        assert_eq!(next_dialog_cursor(None, Some((100, p2.clone())), 0), None);
+        // Non-positive dates never reset offset_date to 0.
+        assert_eq!(
+            next_dialog_cursor(Some((0, 99, p2.clone())), Some((100, p2.clone())), 0),
+            None
+        );
+        assert_eq!(
+            next_dialog_cursor(Some((-5, 99, p2.clone())), Some((100, p2.clone())), 2_000),
+            Some((2_000, 100, p2))
+        );
+    }
+
+    #[test]
+    fn next_forum_topic_cursor_keeps_live_topic_over_trailing_deleted() {
+        // Trailing Deleted topic must not overwrite an earlier valid live Topic cursor.
+        assert_eq!(
+            next_forum_topic_cursor(Some((1_700, 50, 10)), Some(11), 0, 0),
+            Some((1_700, 50, 10))
+        );
+        // All-deleted page still advances by offset_topic while preserving prev date/id.
+        assert_eq!(
+            next_forum_topic_cursor(None, Some(11), 1_600, 40),
+            Some((1_600, 40, 11))
+        );
+        assert_eq!(next_forum_topic_cursor(None, None, 1_600, 40), None);
     }
 }
