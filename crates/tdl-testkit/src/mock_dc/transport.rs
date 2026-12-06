@@ -68,7 +68,7 @@ pub(super) fn spawn_dc(
     shared: Arc<MockClusterShared>,
 ) -> MockDcHandle {
     let addr = listener.local_addr().expect("listener addr");
-    let metrics = Arc::new(DcMetricsInner::new(dc_id, is_media_only));
+    let metrics = Arc::new(DcMetricsInner::new(is_media_only));
     let m_clone = Arc::clone(&metrics);
     let task = tokio::spawn(async move {
         while let Ok((stream, _peer)) = listener.accept().await {
@@ -383,9 +383,6 @@ async fn dispatch_rpc(
     });
 
     metrics.request_log.lock().await.push(MockRequestRecord {
-        dc_id,
-        is_media_only,
-        session_id,
         constructor_id: cid,
         takeout_id,
     });

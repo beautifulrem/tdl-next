@@ -1,7 +1,7 @@
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
-use grammers_tl_types::{self as tl, Cursor, Deserializable, Identifiable, Serializable};
+use grammers_tl_types::{self as tl, Cursor, Identifiable, Serializable};
 
 use crate::crypto_server::{encode_rpc_error, encode_rpc_result};
 
@@ -18,13 +18,7 @@ pub(super) async fn try_dispatch_send(
 ) -> Option<RpcDispatchOutcome> {
     let out = match cid {
         tl::functions::messages::UploadMedia::CONSTRUCTOR_ID => {
-            let Ok(req) = tl::functions::messages::UploadMedia::deserialize(cur) else {
-                return Some(RpcDispatchOutcome::Reply(encode_rpc_error(
-                    req_msg_id,
-                    400,
-                    "BAD_REQUEST",
-                )));
-            };
+            let req = decode_tl!(tl::functions::messages::UploadMedia, cur, req_msg_id);
             let media = match req.media {
                 tl::enums::InputMedia::UploadedPhoto(_) => {
                     tl::enums::MessageMedia::Photo(tl::types::MessageMediaPhoto {
@@ -80,13 +74,7 @@ pub(super) async fn try_dispatch_send(
             RpcDispatchOutcome::Reply(encode_rpc_result(req_msg_id, &media.to_bytes()))
         }
         tl::functions::messages::SendMessage::CONSTRUCTOR_ID => {
-            let Ok(req) = tl::functions::messages::SendMessage::deserialize(cur) else {
-                return Some(RpcDispatchOutcome::Reply(encode_rpc_error(
-                    req_msg_id,
-                    400,
-                    "BAD_REQUEST",
-                )));
-            };
+            let req = decode_tl!(tl::functions::messages::SendMessage, cur, req_msg_id);
             let self_uid = shared.auth_cfg.read().await.user_id;
             let (to_peer_kind, target_peer_id) =
                 extract_input_peer_kind_and_id(&req.peer, self_uid);
@@ -121,13 +109,7 @@ pub(super) async fn try_dispatch_send(
             ))
         }
         tl::functions::messages::SendMedia::CONSTRUCTOR_ID => {
-            let Ok(req) = tl::functions::messages::SendMedia::deserialize(cur) else {
-                return Some(RpcDispatchOutcome::Reply(encode_rpc_error(
-                    req_msg_id,
-                    400,
-                    "BAD_REQUEST",
-                )));
-            };
+            let req = decode_tl!(tl::functions::messages::SendMedia, cur, req_msg_id);
             let self_uid = shared.auth_cfg.read().await.user_id;
             let (to_peer_kind, target_peer_id) =
                 extract_input_peer_kind_and_id(&req.peer, self_uid);
@@ -177,13 +159,7 @@ pub(super) async fn try_dispatch_send(
             ))
         }
         tl::functions::messages::SendMultiMedia::CONSTRUCTOR_ID => {
-            let Ok(req) = tl::functions::messages::SendMultiMedia::deserialize(cur) else {
-                return Some(RpcDispatchOutcome::Reply(encode_rpc_error(
-                    req_msg_id,
-                    400,
-                    "BAD_REQUEST",
-                )));
-            };
+            let req = decode_tl!(tl::functions::messages::SendMultiMedia, cur, req_msg_id);
             if req.multi_media.iter().any(|item| {
                 let tl::enums::InputSingleMedia::Media(m) = item;
                 matches!(
@@ -216,15 +192,12 @@ pub(super) async fn try_dispatch_send(
             let mut existing_media = false;
             let mut album_captions = Vec::with_capacity(req.multi_media.len());
             let mut album_media_kinds = Vec::with_capacity(req.multi_media.len());
-            let mut album_has_entities = Vec::with_capacity(req.multi_media.len());
             let mut album_entities = Vec::with_capacity(req.multi_media.len());
             for item in &req.multi_media {
                 let tl::enums::InputSingleMedia::Media(m) = item;
-                let ent = m.entities.is_some();
-                has_entities |= ent;
+                has_entities |= m.entities.is_some();
                 album_captions.push(m.message.clone());
                 album_media_kinds.push(inspect_tl_input_media_kind(&m.media).to_string());
-                album_has_entities.push(ent);
                 album_entities.push(convert_tl_entities(m.entities.as_deref()));
                 let (th, nsv, ff, vm, am, ex) = inspect_tl_input_media(&m.media);
                 has_thumb |= th;
@@ -264,7 +237,6 @@ pub(super) async fn try_dispatch_send(
                 existing_media,
                 album_captions,
                 album_media_kinds,
-                album_has_entities,
                 album_entities,
                 ..MockSentRecord::default()
             });
@@ -274,13 +246,7 @@ pub(super) async fn try_dispatch_send(
             ))
         }
         tl::functions::messages::ForwardMessages::CONSTRUCTOR_ID => {
-            let Ok(req) = tl::functions::messages::ForwardMessages::deserialize(cur) else {
-                return Some(RpcDispatchOutcome::Reply(encode_rpc_error(
-                    req_msg_id,
-                    400,
-                    "BAD_REQUEST",
-                )));
-            };
+            let req = decode_tl!(tl::functions::messages::ForwardMessages, cur, req_msg_id);
             let self_uid = shared.auth_cfg.read().await.user_id;
             let (from_peer_kind, from_peer_id) =
                 extract_input_peer_kind_and_id(&req.from_peer, self_uid);

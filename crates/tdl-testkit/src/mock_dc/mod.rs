@@ -1,3 +1,16 @@
+macro_rules! decode_tl {
+    ($ty:ty, $cur:expr, $req_msg_id:expr) => {
+        match <$ty as grammers_tl_types::Deserializable>::deserialize($cur) {
+            Ok(req) => req,
+            Err(_) => {
+                return Some(crate::mock_dc::transport::RpcDispatchOutcome::Reply(
+                    crate::crypto_server::encode_rpc_error($req_msg_id, 400, "BAD_REQUEST"),
+                ));
+            }
+        }
+    };
+}
+
 mod faults;
 mod rpc_auth;
 mod rpc_dialogs;

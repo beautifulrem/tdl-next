@@ -1,4 +1,4 @@
-use std::collections::{BTreeSet, HashMap};
+use std::collections::BTreeSet;
 use std::io::{self, Write};
 use std::net::SocketAddr;
 use std::sync::Arc;
@@ -318,23 +318,15 @@ async fn handle_http(req: Request<Incoming>, state: Arc<MockUpdateState>) -> Res
                 return text_resp(StatusCode::NOT_FOUND, "signature omitted");
             }
 
-            let mut archives: HashMap<&'static str, Vec<u8>> = HashMap::new();
-            for &(asset_name, bin_name) in SUPPORTED_ASSETS {
-                archives.insert(
-                    asset_name,
-                    build_single_asset(asset_name, bin_name, &payload, &faults),
-                );
-            }
-
             let mut checksums_txt = String::new();
-            for &(asset_name, _) in SUPPORTED_ASSETS {
-                if let Some(bytes) = archives.get(asset_name) {
-                    let mut digest = tdl_protocol::encode_hex_lower(&Sha256::digest(bytes));
-                    if faults.tamper_checksum {
-                        digest = "0".repeat(64);
-                    }
-                    checksums_txt.push_str(&format!("{digest}  {asset_name}\n"));
-                }
+            for &(asset_name, bin_name) in SUPPORTED_ASSETS {
+                let bytes = build_single_asset(asset_name, bin_name, &payload, &faults);
+                let digest = if faults.tamper_checksum {
+                    "0".repeat(64)
+                } else {
+                    tdl_protocol::encode_hex_lower(&Sha256::digest(&bytes))
+                };
+                checksums_txt.push_str(&format!("{digest}  {asset_name}\n"));
             }
 
             if filename == "tdln_checksums.txt" {
@@ -443,18 +435,13 @@ fn build_targz_archive(bin_name: &str, payload: &[u8], faults: &MockUpdateFaults
     let mut header = tar::Header::new_gnu();
     header.set_size(payload.len() as u64);
     header.set_mode(0o755);
-    header.set_cksum();
-    let _ = header.set_path(entry_name);
     if faults.traversal_entry_name.is_some() {
-        let mut hdr = tar::Header::new_gnu();
-        hdr.set_size(payload.len() as u64);
-        hdr.set_mode(0o755);
         let name_bytes = entry_name.as_bytes();
         let copy_len = name_bytes.len().min(100);
-        hdr.as_gnu_mut().expect("gnu header").name[..copy_len]
+        header.as_gnu_mut().expect("gnu header").name[..copy_len]
             .copy_from_slice(&name_bytes[..copy_len]);
-        hdr.set_cksum();
-        let _ = tar_builder.append(&hdr, payload);
+        header.set_cksum();
+        let _ = tar_builder.append(&header, payload);
     } else {
         let _ = tar_builder.append_data(&mut header, entry_name, payload);
     }

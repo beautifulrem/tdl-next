@@ -67,13 +67,7 @@ pub(super) async fn try_dispatch_auth(
             RpcDispatchOutcome::Reply(encode_rpc_result(req_msg_id, &res.to_bytes()))
         }
         tl::functions::auth::SendCode::CONSTRUCTOR_ID => {
-            let Ok(_req) = tl::functions::auth::SendCode::deserialize(cur) else {
-                return Some(RpcDispatchOutcome::Reply(encode_rpc_error(
-                    req_msg_id,
-                    400,
-                    "BAD_REQUEST",
-                )));
-            };
+            let _req = decode_tl!(tl::functions::auth::SendCode, cur, req_msg_id);
             let auth_cfg = shared.auth_cfg.read().await.clone();
             if let Some(target_dc) = auth_cfg.phone_migrate_dc
                 && target_dc != dc_id
@@ -95,13 +89,7 @@ pub(super) async fn try_dispatch_auth(
             RpcDispatchOutcome::Reply(encode_rpc_result(req_msg_id, &sent.to_bytes()))
         }
         tl::functions::auth::SignIn::CONSTRUCTOR_ID => {
-            let Ok(req) = tl::functions::auth::SignIn::deserialize(cur) else {
-                return Some(RpcDispatchOutcome::Reply(encode_rpc_error(
-                    req_msg_id,
-                    400,
-                    "BAD_REQUEST",
-                )));
-            };
+            let req = decode_tl!(tl::functions::auth::SignIn, cur, req_msg_id);
             let auth_cfg = shared.auth_cfg.read().await.clone();
             if req.phone_code_hash != "mock_code_hash" {
                 return Some(RpcDispatchOutcome::Reply(encode_rpc_error(
@@ -166,13 +154,7 @@ pub(super) async fn try_dispatch_auth(
             RpcDispatchOutcome::Reply(encode_rpc_result(req_msg_id, &resp.to_bytes()))
         }
         tl::functions::auth::CheckPassword::CONSTRUCTOR_ID => {
-            let Ok(req) = tl::functions::auth::CheckPassword::deserialize(cur) else {
-                return Some(RpcDispatchOutcome::Reply(encode_rpc_error(
-                    req_msg_id,
-                    400,
-                    "BAD_REQUEST",
-                )));
-            };
+            let req = decode_tl!(tl::functions::auth::CheckPassword, cur, req_msg_id);
             let auth_cfg = shared.auth_cfg.read().await.clone();
             let tl::enums::InputCheckPasswordSrp::Srp(srp) = req.password else {
                 return Some(RpcDispatchOutcome::Reply(encode_rpc_error(
@@ -208,13 +190,7 @@ pub(super) async fn try_dispatch_auth(
             RpcDispatchOutcome::Reply(encode_rpc_result(req_msg_id, &auth.to_bytes()))
         }
         tl::functions::auth::ExportLoginToken::CONSTRUCTOR_ID => {
-            let Ok(_req) = tl::functions::auth::ExportLoginToken::deserialize(cur) else {
-                return Some(RpcDispatchOutcome::Reply(encode_rpc_error(
-                    req_msg_id,
-                    400,
-                    "BAD_REQUEST",
-                )));
-            };
+            let _req = decode_tl!(tl::functions::auth::ExportLoginToken, cur, req_msg_id);
             let auth_cfg = shared.auth_cfg.read().await.clone();
             let poll_idx = shared.qr_poll_counts.fetch_add(1, Ordering::AcqRel);
             if poll_idx < auth_cfg.qr_polls_before_success {
@@ -243,13 +219,7 @@ pub(super) async fn try_dispatch_auth(
             finish_qr_login_token(shared, &auth_cfg, auth_key_id, req_msg_id).await
         }
         tl::functions::auth::ImportLoginToken::CONSTRUCTOR_ID => {
-            let Ok(req) = tl::functions::auth::ImportLoginToken::deserialize(cur) else {
-                return Some(RpcDispatchOutcome::Reply(encode_rpc_error(
-                    req_msg_id,
-                    400,
-                    "BAD_REQUEST",
-                )));
-            };
+            let req = decode_tl!(tl::functions::auth::ImportLoginToken, cur, req_msg_id);
             if req.token != b"mock_qr_migrate_tok" {
                 return Some(RpcDispatchOutcome::Reply(encode_rpc_error(
                     req_msg_id,
@@ -261,13 +231,7 @@ pub(super) async fn try_dispatch_auth(
             finish_qr_login_token(shared, &auth_cfg, auth_key_id, req_msg_id).await
         }
         tl::functions::auth::ExportAuthorization::CONSTRUCTOR_ID => {
-            let Ok(req) = tl::functions::auth::ExportAuthorization::deserialize(cur) else {
-                return Some(RpcDispatchOutcome::Reply(encode_rpc_error(
-                    req_msg_id,
-                    400,
-                    "BAD_REQUEST",
-                )));
-            };
+            let req = decode_tl!(tl::functions::auth::ExportAuthorization, cur, req_msg_id);
             let auth_id = 77_000i64 + i64::from(req.dc_id);
             let bytes = format!("exported_auth_for_dc_{}", req.dc_id).into_bytes();
             shared
@@ -281,13 +245,7 @@ pub(super) async fn try_dispatch_auth(
             RpcDispatchOutcome::Reply(encode_rpc_result(req_msg_id, &res.to_bytes()))
         }
         tl::functions::auth::ImportAuthorization::CONSTRUCTOR_ID => {
-            let Ok(req) = tl::functions::auth::ImportAuthorization::deserialize(cur) else {
-                return Some(RpcDispatchOutcome::Reply(encode_rpc_error(
-                    req_msg_id,
-                    400,
-                    "BAD_REQUEST",
-                )));
-            };
+            let req = decode_tl!(tl::functions::auth::ImportAuthorization, cur, req_msg_id);
             let stored = shared.exported_auths.lock().await.get(&req.id).cloned();
             if stored.as_deref() != Some(req.bytes.as_slice()) {
                 return Some(RpcDispatchOutcome::Reply(encode_rpc_error(

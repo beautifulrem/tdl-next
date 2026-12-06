@@ -5,7 +5,7 @@ mod tl_builders;
 use std::collections::HashSet;
 use std::sync::Arc;
 
-use grammers_tl_types::{self as tl, Cursor, Deserializable, Identifiable, Serializable};
+use grammers_tl_types::{self as tl, Cursor, Identifiable, Serializable};
 
 use crate::crypto_server::{encode_rpc_error, encode_rpc_result};
 
@@ -18,9 +18,7 @@ use dialogs_topics::{
     decode_legacy_get_forum_topics, handle_forum_topics_query, handle_get_dialogs,
     handle_get_participants,
 };
-use messages::{
-    build_mock_messages_any_peer, build_mock_messages_for_peer, handle_history_or_replies,
-};
+use messages::{build_mock_messages, handle_history_or_replies};
 use tl_builders::empty_notify_settings;
 
 pub(super) use dialogs_topics::participant_bucket_for_filter;
@@ -37,44 +35,20 @@ pub(super) async fn try_dispatch_dialogs(
 ) -> Option<RpcDispatchOutcome> {
     let out = match cid {
         tl::functions::contacts::ResolveUsername::CONSTRUCTOR_ID => {
-            let Ok(req) = tl::functions::contacts::ResolveUsername::deserialize(cur) else {
-                return Some(RpcDispatchOutcome::Reply(encode_rpc_error(
-                    req_msg_id,
-                    400,
-                    "BAD_REQUEST",
-                )));
-            };
+            let req = decode_tl!(tl::functions::contacts::ResolveUsername, cur, req_msg_id);
             handle_resolve_username(&req.username, req_msg_id, shared).await
         }
         tl::functions::contacts::GetBlocked::CONSTRUCTOR_ID => {
-            let Ok(req) = tl::functions::contacts::GetBlocked::deserialize(cur) else {
-                return Some(RpcDispatchOutcome::Reply(encode_rpc_error(
-                    req_msg_id,
-                    400,
-                    "BAD_REQUEST",
-                )));
-            };
+            let req = decode_tl!(tl::functions::contacts::GetBlocked, cur, req_msg_id);
             handle_get_blocked(req, req_msg_id, shared).await
         }
         tl::functions::messages::GetDialogs::CONSTRUCTOR_ID => {
-            let Ok(req) = tl::functions::messages::GetDialogs::deserialize(cur) else {
-                return Some(RpcDispatchOutcome::Reply(encode_rpc_error(
-                    req_msg_id,
-                    400,
-                    "BAD_REQUEST",
-                )));
-            };
+            let req = decode_tl!(tl::functions::messages::GetDialogs, cur, req_msg_id);
             let res = handle_get_dialogs(req, shared).await;
             RpcDispatchOutcome::Reply(encode_rpc_result(req_msg_id, &res.to_bytes()))
         }
         tl::functions::messages::GetForumTopics::CONSTRUCTOR_ID => {
-            let Ok(req) = tl::functions::messages::GetForumTopics::deserialize(cur) else {
-                return Some(RpcDispatchOutcome::Reply(encode_rpc_error(
-                    req_msg_id,
-                    400,
-                    "BAD_REQUEST",
-                )));
-            };
+            let req = decode_tl!(tl::functions::messages::GetForumTopics, cur, req_msg_id);
             let self_uid = shared.auth_cfg.read().await.user_id;
             let peer_id = extract_input_peer_id_with_self(&req.peer, self_uid).unwrap_or(0);
             let res = handle_forum_topics_query(
@@ -89,13 +63,7 @@ pub(super) async fn try_dispatch_dialogs(
             RpcDispatchOutcome::Reply(encode_rpc_result(req_msg_id, &res.to_bytes()))
         }
         tl::functions::messages::GetForumTopicsById::CONSTRUCTOR_ID => {
-            let Ok(req) = tl::functions::messages::GetForumTopicsById::deserialize(cur) else {
-                return Some(RpcDispatchOutcome::Reply(encode_rpc_error(
-                    req_msg_id,
-                    400,
-                    "BAD_REQUEST",
-                )));
-            };
+            let req = decode_tl!(tl::functions::messages::GetForumTopicsById, cur, req_msg_id);
             let self_uid = shared.auth_cfg.read().await.user_id;
             let peer_id = extract_input_peer_id_with_self(&req.peer, self_uid).unwrap_or(0);
             let topic_set: HashSet<i32> = req.topics.into_iter().collect();
@@ -118,53 +86,23 @@ pub(super) async fn try_dispatch_dialogs(
             RpcDispatchOutcome::Reply(encode_rpc_result(req_msg_id, &res.to_bytes()))
         }
         tl::functions::channels::GetFullChannel::CONSTRUCTOR_ID => {
-            let Ok(req) = tl::functions::channels::GetFullChannel::deserialize(cur) else {
-                return Some(RpcDispatchOutcome::Reply(encode_rpc_error(
-                    req_msg_id,
-                    400,
-                    "BAD_REQUEST",
-                )));
-            };
+            let req = decode_tl!(tl::functions::channels::GetFullChannel, cur, req_msg_id);
             handle_get_full_channel(req, req_msg_id, shared).await
         }
         tl::functions::messages::GetFullChat::CONSTRUCTOR_ID => {
-            let Ok(req) = tl::functions::messages::GetFullChat::deserialize(cur) else {
-                return Some(RpcDispatchOutcome::Reply(encode_rpc_error(
-                    req_msg_id,
-                    400,
-                    "BAD_REQUEST",
-                )));
-            };
+            let req = decode_tl!(tl::functions::messages::GetFullChat, cur, req_msg_id);
             handle_get_full_chat(req, req_msg_id, shared).await
         }
         tl::functions::channels::GetParticipants::CONSTRUCTOR_ID => {
-            let Ok(req) = tl::functions::channels::GetParticipants::deserialize(cur) else {
-                return Some(RpcDispatchOutcome::Reply(encode_rpc_error(
-                    req_msg_id,
-                    400,
-                    "BAD_REQUEST",
-                )));
-            };
+            let req = decode_tl!(tl::functions::channels::GetParticipants, cur, req_msg_id);
             handle_get_participants(req, req_msg_id, shared).await
         }
         tl::functions::users::GetUsers::CONSTRUCTOR_ID => {
-            let Ok(req) = tl::functions::users::GetUsers::deserialize(cur) else {
-                return Some(RpcDispatchOutcome::Reply(encode_rpc_error(
-                    req_msg_id,
-                    400,
-                    "BAD_REQUEST",
-                )));
-            };
+            let req = decode_tl!(tl::functions::users::GetUsers, cur, req_msg_id);
             handle_get_users(req, auth_key_id, req_msg_id, shared).await
         }
         tl::functions::messages::GetChats::CONSTRUCTOR_ID => {
-            let Ok(req) = tl::functions::messages::GetChats::deserialize(cur) else {
-                return Some(RpcDispatchOutcome::Reply(encode_rpc_error(
-                    req_msg_id,
-                    400,
-                    "BAD_REQUEST",
-                )));
-            };
+            let req = decode_tl!(tl::functions::messages::GetChats, cur, req_msg_id);
             let chats_map = shared.chats.read().await;
             let chats = req
                 .id
@@ -175,13 +113,7 @@ pub(super) async fn try_dispatch_dialogs(
             RpcDispatchOutcome::Reply(encode_rpc_result(req_msg_id, &res.to_bytes()))
         }
         tl::functions::channels::GetChannels::CONSTRUCTOR_ID => {
-            let Ok(req) = tl::functions::channels::GetChannels::deserialize(cur) else {
-                return Some(RpcDispatchOutcome::Reply(encode_rpc_error(
-                    req_msg_id,
-                    400,
-                    "BAD_REQUEST",
-                )));
-            };
+            let req = decode_tl!(tl::functions::channels::GetChannels, cur, req_msg_id);
             let ch_map = shared.channels.read().await;
             let chats = req
                 .id
@@ -197,15 +129,9 @@ pub(super) async fn try_dispatch_dialogs(
             RpcDispatchOutcome::Reply(encode_rpc_result(req_msg_id, &res.to_bytes()))
         }
         tl::functions::messages::GetMessages::CONSTRUCTOR_ID => {
-            let Ok(req) = tl::functions::messages::GetMessages::deserialize(cur) else {
-                return Some(RpcDispatchOutcome::Reply(encode_rpc_error(
-                    req_msg_id,
-                    400,
-                    "BAD_REQUEST",
-                )));
-            };
+            let req = decode_tl!(tl::functions::messages::GetMessages, cur, req_msg_id);
             refresh_expired_file_refs(shared).await;
-            let (msgs, chats, users) = build_mock_messages_any_peer(&req.id, shared).await;
+            let (msgs, chats, users) = build_mock_messages(None, &req.id, shared).await;
             let res = tl::enums::messages::Messages::Messages(tl::types::messages::Messages {
                 messages: msgs,
                 topics: Vec::new(),
@@ -215,19 +141,13 @@ pub(super) async fn try_dispatch_dialogs(
             RpcDispatchOutcome::Reply(encode_rpc_result(req_msg_id, &res.to_bytes()))
         }
         tl::functions::channels::GetMessages::CONSTRUCTOR_ID => {
-            let Ok(req) = tl::functions::channels::GetMessages::deserialize(cur) else {
-                return Some(RpcDispatchOutcome::Reply(encode_rpc_error(
-                    req_msg_id,
-                    400,
-                    "BAD_REQUEST",
-                )));
-            };
+            let req = decode_tl!(tl::functions::channels::GetMessages, cur, req_msg_id);
             refresh_expired_file_refs(shared).await;
             let ch_id = match req.channel {
                 tl::enums::InputChannel::Channel(c) => c.channel_id,
                 _ => 0,
             };
-            let (msgs, chats, users) = build_mock_messages_for_peer(ch_id, &req.id, shared).await;
+            let (msgs, chats, users) = build_mock_messages(Some(ch_id), &req.id, shared).await;
             let res = tl::enums::messages::Messages::ChannelMessages(
                 tl::types::messages::ChannelMessages {
                     inexact: false,
@@ -243,13 +163,7 @@ pub(super) async fn try_dispatch_dialogs(
             RpcDispatchOutcome::Reply(encode_rpc_result(req_msg_id, &res.to_bytes()))
         }
         tl::functions::messages::GetHistory::CONSTRUCTOR_ID => {
-            let Ok(req) = tl::functions::messages::GetHistory::deserialize(cur) else {
-                return Some(RpcDispatchOutcome::Reply(encode_rpc_error(
-                    req_msg_id,
-                    400,
-                    "BAD_REQUEST",
-                )));
-            };
+            let req = decode_tl!(tl::functions::messages::GetHistory, cur, req_msg_id);
             handle_history_or_replies(
                 req_msg_id,
                 &req.peer,
@@ -265,13 +179,7 @@ pub(super) async fn try_dispatch_dialogs(
             .await
         }
         tl::functions::messages::GetReplies::CONSTRUCTOR_ID => {
-            let Ok(req) = tl::functions::messages::GetReplies::deserialize(cur) else {
-                return Some(RpcDispatchOutcome::Reply(encode_rpc_error(
-                    req_msg_id,
-                    400,
-                    "BAD_REQUEST",
-                )));
-            };
+            let req = decode_tl!(tl::functions::messages::GetReplies, cur, req_msg_id);
             handle_history_or_replies(
                 req_msg_id,
                 &req.peer,

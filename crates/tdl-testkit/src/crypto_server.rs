@@ -211,8 +211,6 @@ pub struct ClientMessage {
     pub salt: i64,
     pub session_id: i64,
     pub msg_id: i64,
-    /// MTProto 2.0 encrypted-envelope message sequence number (content-related odd/even parity).
-    pub seq_no: i32,
     pub body: Vec<u8>,
 }
 
@@ -358,7 +356,7 @@ pub fn server_decrypt_v2(packet: &[u8], auth_key: &AuthKey) -> Result<Vec<Client
     let salt = i64::from_le_bytes(buf[0..8].try_into().map_err(|_| "salt")?);
     let session_id = i64::from_le_bytes(buf[8..16].try_into().map_err(|_| "session_id")?);
     let msg_id = i64::from_le_bytes(buf[16..24].try_into().map_err(|_| "msg_id")?);
-    let seq_no = i32::from_le_bytes(buf[24..28].try_into().map_err(|_| "seq_no")?);
+    let _seq_no = i32::from_le_bytes(buf[24..28].try_into().map_err(|_| "seq_no")?);
     let len_i32 = i32::from_le_bytes(buf[28..32].try_into().map_err(|_| "len")?);
     if len_i32 < 0 {
         return Err(format!("negative message length {len_i32}"));
@@ -369,14 +367,13 @@ pub fn server_decrypt_v2(packet: &[u8], auth_key: &AuthKey) -> Result<Vec<Client
     }
 
     let body = buf[32..32 + len].to_vec();
-    unpack_client_messages(salt, session_id, msg_id, seq_no, body, 0)
+    unpack_client_messages(salt, session_id, msg_id, body, 0)
 }
 
 fn unpack_client_messages(
     salt: i64,
     session_id: i64,
     msg_id: i64,
-    seq_no: i32,
     body: Vec<u8>,
     depth: usize,
 ) -> Result<Vec<ClientMessage>, String> {
@@ -400,7 +397,7 @@ fn unpack_client_messages(
             if unpacked.len() > max_unpacked {
                 return Err("gzip_packed payload exceeds maximum size".to_string());
             }
-            unpack_client_messages(salt, session_id, msg_id, seq_no, unpacked, depth + 1)
+            unpack_client_messages(salt, session_id, msg_id, unpacked, depth + 1)
         }
         MSG_CONTAINER_CONSTRUCTOR_ID => {
             let payload = &body[4..];
@@ -413,7 +410,7 @@ fn unpack_client_messages(
             let mut out = Vec::with_capacity(count.min(64));
             for _ in 0..count {
                 let inner_msg_id = i64::deserialize(&mut cur).map_err(|e| e.to_string())?;
-                let inner_seq_no = i32::deserialize(&mut cur).map_err(|e| e.to_string())?;
+                let _inner_seq_no = i32::deserialize(&mut cur).map_err(|e| e.to_string())?;
                 let inner_len_i32 = i32::deserialize(&mut cur).map_err(|e| e.to_string())?;
                 if inner_len_i32 < 0 {
                     return Err(format!(
@@ -433,7 +430,6 @@ fn unpack_client_messages(
                     salt,
                     session_id,
                     inner_msg_id,
-                    inner_seq_no,
                     inner_body,
                     depth + 1,
                 )?);
@@ -444,7 +440,6 @@ fn unpack_client_messages(
             salt,
             session_id,
             msg_id,
-            seq_no,
             body,
         }]),
     }

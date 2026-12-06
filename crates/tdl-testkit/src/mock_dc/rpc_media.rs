@@ -2,7 +2,7 @@ use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
 use aes::cipher::{KeyIvInit, StreamCipher};
-use grammers_tl_types::{self as tl, Cursor, Deserializable, Identifiable, Serializable};
+use grammers_tl_types::{self as tl, Cursor, Identifiable, Serializable};
 use sha2::{Digest as _, Sha256};
 
 use tdl_protocol::FileHashEntry;
@@ -25,34 +25,16 @@ pub(super) async fn try_dispatch_media(
 ) -> Option<RpcDispatchOutcome> {
     let out = match cid {
         tl::functions::upload::GetFile::CONSTRUCTOR_ID => {
-            let Ok(req) = tl::functions::upload::GetFile::deserialize(cur) else {
-                return Some(RpcDispatchOutcome::Reply(encode_rpc_error(
-                    req_msg_id,
-                    400,
-                    "BAD_REQUEST",
-                )));
-            };
+            let req = decode_tl!(tl::functions::upload::GetFile, cur, req_msg_id);
             metrics.get_file_offsets.lock().await.push(req.offset);
             handle_get_file(dc_id, req_msg_id, req, shared).await
         }
         tl::functions::upload::GetCdnFile::CONSTRUCTOR_ID => {
-            let Ok(req) = tl::functions::upload::GetCdnFile::deserialize(cur) else {
-                return Some(RpcDispatchOutcome::Reply(encode_rpc_error(
-                    req_msg_id,
-                    400,
-                    "BAD_REQUEST",
-                )));
-            };
+            let req = decode_tl!(tl::functions::upload::GetCdnFile, cur, req_msg_id);
             RpcDispatchOutcome::Reply(handle_get_cdn_file(req_msg_id, req, shared).await)
         }
         tl::functions::upload::ReuploadCdnFile::CONSTRUCTOR_ID => {
-            let Ok(req) = tl::functions::upload::ReuploadCdnFile::deserialize(cur) else {
-                return Some(RpcDispatchOutcome::Reply(encode_rpc_error(
-                    req_msg_id,
-                    400,
-                    "BAD_REQUEST",
-                )));
-            };
+            let req = decode_tl!(tl::functions::upload::ReuploadCdnFile, cur, req_msg_id);
             shared
                 .faults
                 .update(|f| {
@@ -81,13 +63,7 @@ pub(super) async fn try_dispatch_media(
             RpcDispatchOutcome::Reply(encode_rpc_result(req_msg_id, &hashes.to_bytes()))
         }
         tl::functions::upload::GetCdnFileHashes::CONSTRUCTOR_ID => {
-            let Ok(req) = tl::functions::upload::GetCdnFileHashes::deserialize(cur) else {
-                return Some(RpcDispatchOutcome::Reply(encode_rpc_error(
-                    req_msg_id,
-                    400,
-                    "BAD_REQUEST",
-                )));
-            };
+            let req = decode_tl!(tl::functions::upload::GetCdnFileHashes, cur, req_msg_id);
             metrics
                 .get_cdn_file_hashes_offsets
                 .lock()
@@ -121,13 +97,7 @@ pub(super) async fn try_dispatch_media(
             RpcDispatchOutcome::Reply(encode_rpc_result(req_msg_id, &hashes.to_bytes()))
         }
         tl::functions::upload::SaveFilePart::CONSTRUCTOR_ID => {
-            let Ok(req) = tl::functions::upload::SaveFilePart::deserialize(cur) else {
-                return Some(RpcDispatchOutcome::Reply(encode_rpc_error(
-                    req_msg_id,
-                    400,
-                    "BAD_REQUEST",
-                )));
-            };
+            let req = decode_tl!(tl::functions::upload::SaveFilePart, cur, req_msg_id);
             handle_save_upload_part(
                 req_msg_id,
                 req.file_id,
@@ -140,13 +110,7 @@ pub(super) async fn try_dispatch_media(
             .await
         }
         tl::functions::upload::SaveBigFilePart::CONSTRUCTOR_ID => {
-            let Ok(req) = tl::functions::upload::SaveBigFilePart::deserialize(cur) else {
-                return Some(RpcDispatchOutcome::Reply(encode_rpc_error(
-                    req_msg_id,
-                    400,
-                    "BAD_REQUEST",
-                )));
-            };
+            let req = decode_tl!(tl::functions::upload::SaveBigFilePart, cur, req_msg_id);
             handle_save_upload_part(
                 req_msg_id,
                 req.file_id,

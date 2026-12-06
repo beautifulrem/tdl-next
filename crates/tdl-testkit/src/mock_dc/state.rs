@@ -34,9 +34,6 @@ pub struct MockAuditEntry {
 /// Recorded RPC invocation seen by a mock DC socket.
 #[derive(Debug, Clone)]
 pub struct MockRequestRecord {
-    pub dc_id: i32,
-    pub is_media_only: bool,
-    pub session_id: i64,
     pub constructor_id: u32,
     pub takeout_id: Option<i64>,
 }
@@ -44,9 +41,7 @@ pub struct MockRequestRecord {
 /// Point-in-time TCP & session metrics observed on a single mock DC endpoint.
 #[derive(Debug, Clone, Default)]
 pub struct TcpMetricsSnapshot {
-    pub dc_id: i32,
     pub is_media_only: bool,
-    pub active_connections: usize,
     pub max_concurrent_connections: usize,
     pub total_connections: usize,
     pub max_concurrent_uploads: usize,
@@ -58,7 +53,6 @@ pub struct TcpMetricsSnapshot {
 
 #[derive(Debug)]
 pub(super) struct DcMetricsInner {
-    pub(super) dc_id: i32,
     pub(super) is_media_only: bool,
     pub(super) active_connections: AtomicUsize,
     pub(super) max_concurrent_connections: AtomicUsize,
@@ -72,9 +66,8 @@ pub(super) struct DcMetricsInner {
 }
 
 impl DcMetricsInner {
-    pub(super) fn new(dc_id: i32, is_media_only: bool) -> Self {
+    pub(super) fn new(is_media_only: bool) -> Self {
         Self {
-            dc_id,
             is_media_only,
             active_connections: AtomicUsize::new(0),
             max_concurrent_connections: AtomicUsize::new(0),
@@ -100,9 +93,7 @@ impl DcMetricsInner {
 
     pub(super) async fn snapshot(&self) -> TcpMetricsSnapshot {
         TcpMetricsSnapshot {
-            dc_id: self.dc_id,
             is_media_only: self.is_media_only,
-            active_connections: self.active_connections.load(Ordering::Acquire),
             max_concurrent_connections: self.max_concurrent_connections.load(Ordering::Acquire),
             total_connections: self.total_connections.load(Ordering::Acquire),
             max_concurrent_uploads: self.max_concurrent_uploads.load(Ordering::Acquire),

@@ -114,10 +114,6 @@ impl ControlServer {
         })
     }
 
-    pub fn addr(&self) -> SocketAddr {
-        self.addr
-    }
-
     pub fn control_url(&self) -> String {
         format!("http://{}", self.addr)
     }

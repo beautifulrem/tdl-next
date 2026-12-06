@@ -74,8 +74,8 @@ pub(super) async fn handle_history_or_replies(
     RpcDispatchOutcome::Reply(encode_rpc_result(req_msg_id, &res.to_bytes()))
 }
 
-pub(super) async fn build_mock_messages_for_peer(
-    peer_id: i64,
+pub(super) async fn build_mock_messages(
+    peer_id: Option<i64>,
     input_ids: &[tl::enums::InputMessage],
     shared: &Arc<MockClusterShared>,
 ) -> (
@@ -87,50 +87,25 @@ pub(super) async fn build_mock_messages_for_peer(
     let extras = shared.message_extras.read().await;
     let specs: Vec<MockMessageSpec> = input_ids
         .iter()
-        .filter_map(|im| match im {
-            tl::enums::InputMessage::Id(m) => map.get(&(peer_id, m.id)).cloned(),
-            tl::enums::InputMessage::ReplyTo(m) => map
-                .values()
-                .find(|s| {
-                    s.peer_id == peer_id
-                        && extras
-                            .get(&(s.peer_id, s.id))
-                            .is_some_and(|e| e.reply_to_msg_id == Some(m.id))
-                })
-                .or_else(|| map.get(&(peer_id, m.id)))
-                .cloned(),
-            _ => None,
-        })
-        .collect();
-    drop(extras);
-    drop(map);
-    render_mock_messages_with_peers(&specs, shared).await
-}
-
-pub(super) async fn build_mock_messages_any_peer(
-    input_ids: &[tl::enums::InputMessage],
-    shared: &Arc<MockClusterShared>,
-) -> (
-    Vec<tl::enums::Message>,
-    Vec<tl::enums::Chat>,
-    Vec<tl::enums::User>,
-) {
-    let map = shared.messages.read().await;
-    let extras = shared.message_extras.read().await;
-    let specs: Vec<MockMessageSpec> = input_ids
-        .iter()
-        .filter_map(|im| match im {
-            tl::enums::InputMessage::Id(m) => map.values().find(|s| s.id == m.id).cloned(),
-            tl::enums::InputMessage::ReplyTo(m) => map
-                .values()
-                .find(|s| {
-                    extras
-                        .get(&(s.peer_id, s.id))
-                        .is_some_and(|e| e.reply_to_msg_id == Some(m.id))
-                })
-                .or_else(|| map.values().find(|s| s.id == m.id))
-                .cloned(),
-            _ => None,
+        .filter_map(|im| {
+            let lookup_by_id = |id: i32| match peer_id {
+                Some(pid) => map.get(&(pid, id)),
+                None => map.values().find(|s| s.id == id),
+            };
+            match im {
+                tl::enums::InputMessage::Id(m) => lookup_by_id(m.id).cloned(),
+                tl::enums::InputMessage::ReplyTo(m) => map
+                    .values()
+                    .find(|s| {
+                        peer_id.is_none_or(|pid| s.peer_id == pid)
+                            && extras
+                                .get(&(s.peer_id, s.id))
+                                .is_some_and(|e| e.reply_to_msg_id == Some(m.id))
+                    })
+                    .or_else(|| lookup_by_id(m.id))
+                    .cloned(),
+                _ => None,
+            }
         })
         .collect();
     drop(extras);

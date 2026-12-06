@@ -21,6 +21,7 @@ import os
 import platform
 import re
 import resource
+import shlex
 import shutil
 import statistics
 import subprocess
@@ -174,13 +175,14 @@ def run_timed_subprocess(cmd: list[str], env: dict[str, str], cwd: Path) -> dict
     if parsed is None:
         user_s = max(0.0, ru_after.ru_utime - ru_before.ru_utime)
         sys_s = max(0.0, ru_after.ru_stime - ru_before.ru_stime)
-        rss_div = (1024.0 * 1024.0) if sys.platform == "darwin" else 1024.0
+        # RUSAGE_CHILDREN.ru_maxrss is cumulative across the process lifetime,
+        # not per-command, so report 0.0 when external `time` is unavailable.
         parsed = {
             "real_s": wall_s,
             "cpu_user_s": user_s,
             "cpu_sys_s": sys_s,
             "cpu_total_s": user_s + sys_s,
-            "peak_rss_mib": float(ru_after.ru_maxrss) / rss_div,
+            "peak_rss_mib": 0.0,
             "footprint_mib": 0.0,
             "instructions": 0.0,
             "cycles": 0.0,
@@ -341,7 +343,7 @@ def run_hyperfine_cli_check(
                 "9",
                 "--export-json",
                 str(json_path),
-                f"{rust_tdl} {cli_args}",
+                f"{shlex.quote(str(rust_tdl))} {cli_args}",
             ],
             cwd=str(repo_root),
             env=make_clean_env(warm_home),

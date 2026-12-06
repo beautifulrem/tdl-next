@@ -114,7 +114,6 @@ pub struct MockSentRecord {
     pub forwarded_msg_ids: Vec<i32>,
     pub album_captions: Vec<String>,
     pub album_media_kinds: Vec<String>,
-    pub album_has_entities: Vec<bool>,
     pub album_entities: Vec<Vec<MockSentEntity>>,
 }
 

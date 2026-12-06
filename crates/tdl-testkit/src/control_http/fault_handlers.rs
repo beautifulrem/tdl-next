@@ -1,3 +1,4 @@
+use std::collections::HashMap;
 use std::time::Duration;
 
 use base64::Engine as _;
@@ -12,6 +13,42 @@ use serde_json::{Value, json};
 use crate::mock_dc::{GenericFaultAction, GenericFaultRule, MockTelegramCluster};
 
 use super::{bad_request, json_resp, parse_json_value_or_empty_obj, parse_optional_json};
+
+#[derive(Debug, Default, Deserialize)]
+struct FloodWaitPatch {
+    seconds: Option<u32>,
+    premium: Option<bool>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct FaultPatchRequest {
+    expired_file_refs_b64: Option<Vec<String>>,
+    chunk_delay_ms: Option<u64>,
+    upload_delay_ms: Option<u64>,
+    migrate_file_to_dc: Option<HashMap<String, i32>>,
+    expired_peer_photos: Option<Vec<i64>>,
+    cdn_redirect_files: Option<Vec<i64>>,
+    tamper_cdn_offsets: Option<Vec<i64>>,
+    truncate_cdn_offsets: Option<HashMap<String, usize>>,
+    omit_cdn_hashes: Option<bool>,
+    partial_cdn_hashes_max_blocks: Option<usize>,
+    omit_cdn_hashes_from_offset: Option<i64>,
+    require_reupload_once: Option<bool>,
+    evict_cdn_auth_key_once: Option<bool>,
+    non_static_dc_options: Option<bool>,
+    chat_forwards_restricted: Option<bool>,
+    drop_author_forbidden: Option<bool>,
+    chat_write_forbidden: Option<bool>,
+    chat_write_forbidden_peers: Option<Vec<i64>>,
+    chat_admin_required_filters: Option<Vec<String>>,
+    next_takeout_init_delay: Option<u32>,
+    next_slowmode_wait: Option<u32>,
+    drop_tcp_after_get_file_requests: Option<usize>,
+    drop_tcp_after_save_part_requests: Option<usize>,
+    stall_next_get_file_ms: Option<u64>,
+    stall_next_cdn_get_file_ms: Option<u64>,
+    next_flood_wait: Option<FloodWaitPatch>,
+}
 
 pub(super) async fn handle_faults_add(
     bytes: &[u8],
@@ -30,12 +67,7 @@ pub(super) async fn handle_faults_add(
             Ok(r) => r,
             Err(e) => return bad_request(e),
         };
-        cluster
-            .faults
-            .update(|f| {
-                f.generic_rules.push(rule);
-            })
-            .await;
+        push_generic_rule(cluster, rule).await;
         return json_resp(StatusCode::OK, &json!({ "ok": true }));
     }
 
@@ -43,13 +75,15 @@ pub(super) async fn handle_faults_add(
         return apply_named_fault(fault_type, map, cluster).await;
     }
 
+    let patch: FaultPatchRequest = match serde_json::from_value(obj) {
+        Ok(p) => p,
+        Err(e) => return bad_request(format!("invalid fault patch: {e}")),
+    };
+
     let mut parsed_expired_refs = Vec::new();
-    if let Some(arr) = map.get("expired_file_refs_b64").and_then(Value::as_array) {
-        for item in arr {
-            let Some(b64) = item.as_str() else {
-                return bad_request("expired_file_refs_b64 items must be strings".to_string());
-            };
-            match STANDARD.decode(b64) {
+    if let Some(refs) = patch.expired_file_refs_b64 {
+        for b64 in refs {
+            match STANDARD.decode(&b64) {
                 Ok(v) => parsed_expired_refs.push(v),
                 Err(e) => return bad_request(format!("invalid expired_file_refs_b64: {e}")),
             }
@@ -59,134 +93,89 @@ pub(super) async fn handle_faults_add(
     cluster
         .faults
         .update(|f| {
-            if let Some(ms) = map.get("chunk_delay_ms").and_then(Value::as_u64) {
+            if let Some(ms) = patch.chunk_delay_ms {
                 f.chunk_delay = Some(Duration::from_millis(ms));
             }
-            if let Some(ms) = map.get("upload_delay_ms").and_then(Value::as_u64) {
+            if let Some(ms) = patch.upload_delay_ms {
                 f.upload_delay = Some(Duration::from_millis(ms));
             }
-            if let Some(m) = map.get("migrate_file_to_dc").and_then(Value::as_object) {
-                for (k, v) in m {
-                    if let (Ok(fid), Some(dc)) = (k.parse::<i64>(), v.as_i64()) {
-                        f.migrate_file_to_dc.insert(fid, dc as i32);
+            if let Some(m) = patch.migrate_file_to_dc {
+                for (k, dc) in m {
+                    if let Ok(fid) = k.parse::<i64>() {
+                        f.migrate_file_to_dc.insert(fid, dc);
                     }
                 }
             }
-            for r in parsed_expired_refs {
-                f.expired_file_refs.insert(r);
+            f.expired_file_refs.extend(parsed_expired_refs);
+            if let Some(ids) = patch.expired_peer_photos {
+                f.expired_peer_photos.extend(ids);
             }
-            if let Some(arr) = map.get("expired_peer_photos").and_then(Value::as_array) {
-                for item in arr {
-                    if let Some(id) = item.as_i64() {
-                        f.expired_peer_photos.insert(id);
+            if let Some(ids) = patch.cdn_redirect_files {
+                f.cdn_redirect_files.extend(ids);
+            }
+            if let Some(offs) = patch.tamper_cdn_offsets {
+                f.tamper_cdn_offsets.extend(offs);
+            }
+            if let Some(m) = patch.truncate_cdn_offsets {
+                for (k, len) in m {
+                    if let Ok(off) = k.parse::<i64>() {
+                        f.truncate_cdn_offsets.insert(off, len);
                     }
                 }
             }
-            if let Some(arr) = map.get("cdn_redirect_files").and_then(Value::as_array) {
-                for item in arr {
-                    if let Some(fid) = item.as_i64() {
-                        f.cdn_redirect_files.insert(fid);
-                    }
-                }
-            }
-            if let Some(arr) = map.get("tamper_cdn_offsets").and_then(Value::as_array) {
-                for item in arr {
-                    if let Some(off) = item.as_i64() {
-                        f.tamper_cdn_offsets.insert(off);
-                    }
-                }
-            }
-            if let Some(m) = map.get("truncate_cdn_offsets").and_then(Value::as_object) {
-                for (k, v) in m {
-                    if let (Ok(off), Some(len)) = (k.parse::<i64>(), v.as_u64()) {
-                        f.truncate_cdn_offsets.insert(off, len as usize);
-                    }
-                }
-            }
-            if let Some(v) = map.get("omit_cdn_hashes").and_then(Value::as_bool) {
+            if let Some(v) = patch.omit_cdn_hashes {
                 f.omit_cdn_hashes = v;
             }
-            if let Some(v) = map
-                .get("partial_cdn_hashes_max_blocks")
-                .and_then(Value::as_u64)
-            {
-                f.partial_cdn_hashes_max_blocks = Some(v as usize);
+            if let Some(v) = patch.partial_cdn_hashes_max_blocks {
+                f.partial_cdn_hashes_max_blocks = Some(v);
             }
-            if let Some(v) = map
-                .get("omit_cdn_hashes_from_offset")
-                .and_then(Value::as_i64)
-            {
+            if let Some(v) = patch.omit_cdn_hashes_from_offset {
                 f.omit_cdn_hashes_from_offset = Some(v);
             }
-            if let Some(v) = map.get("require_reupload_once").and_then(Value::as_bool) {
+            if let Some(v) = patch.require_reupload_once {
                 f.require_reupload_once = v;
             }
-            if let Some(v) = map.get("evict_cdn_auth_key_once").and_then(Value::as_bool) {
+            if let Some(v) = patch.evict_cdn_auth_key_once {
                 f.evict_cdn_auth_key_once = v;
             }
-            if let Some(v) = map.get("non_static_dc_options").and_then(Value::as_bool) {
+            if let Some(v) = patch.non_static_dc_options {
                 f.non_static_dc_options = v;
             }
-            if let Some(v) = map.get("chat_forwards_restricted").and_then(Value::as_bool) {
+            if let Some(v) = patch.chat_forwards_restricted {
                 f.chat_forwards_restricted = v;
             }
-            if let Some(v) = map.get("drop_author_forbidden").and_then(Value::as_bool) {
+            if let Some(v) = patch.drop_author_forbidden {
                 f.drop_author_forbidden = v;
             }
-            if let Some(v) = map.get("chat_write_forbidden").and_then(Value::as_bool) {
+            if let Some(v) = patch.chat_write_forbidden {
                 f.chat_write_forbidden = v;
             }
-            if let Some(arr) = map
-                .get("chat_write_forbidden_peers")
-                .and_then(Value::as_array)
-            {
-                for item in arr {
-                    if let Some(id) = item.as_i64() {
-                        f.chat_write_forbidden_peers.insert(id);
-                    }
-                }
+            if let Some(ids) = patch.chat_write_forbidden_peers {
+                f.chat_write_forbidden_peers.extend(ids);
             }
-            if let Some(arr) = map
-                .get("chat_admin_required_filters")
-                .and_then(Value::as_array)
-            {
-                for item in arr {
-                    if let Some(s) = item.as_str() {
-                        f.chat_admin_required_filters.insert(s.to_string());
-                    }
-                }
+            if let Some(filters) = patch.chat_admin_required_filters {
+                f.chat_admin_required_filters.extend(filters);
             }
-            if let Some(v) = map.get("next_takeout_init_delay").and_then(Value::as_u64) {
-                f.next_takeout_init_delay = Some(v as u32);
+            if let Some(v) = patch.next_takeout_init_delay {
+                f.next_takeout_init_delay = Some(v);
             }
-            if let Some(v) = map.get("next_slowmode_wait").and_then(Value::as_u64) {
-                f.next_slowmode_wait = Some(v as u32);
+            if let Some(v) = patch.next_slowmode_wait {
+                f.next_slowmode_wait = Some(v);
             }
-            if let Some(v) = map
-                .get("drop_tcp_after_get_file_requests")
-                .and_then(Value::as_u64)
-            {
-                f.drop_tcp_after_get_file_requests = Some(v as usize);
+            if let Some(v) = patch.drop_tcp_after_get_file_requests {
+                f.drop_tcp_after_get_file_requests = Some(v);
             }
-            if let Some(v) = map
-                .get("drop_tcp_after_save_part_requests")
-                .and_then(Value::as_u64)
-            {
-                f.drop_tcp_after_save_part_requests = Some(v as usize);
+            if let Some(v) = patch.drop_tcp_after_save_part_requests {
+                f.drop_tcp_after_save_part_requests = Some(v);
             }
-            if let Some(ms) = map.get("stall_next_get_file_ms").and_then(Value::as_u64) {
+            if let Some(ms) = patch.stall_next_get_file_ms {
                 f.stall_next_get_file = Some(Duration::from_millis(ms));
             }
-            if let Some(ms) = map
-                .get("stall_next_cdn_get_file_ms")
-                .and_then(Value::as_u64)
-            {
+            if let Some(ms) = patch.stall_next_cdn_get_file_ms {
                 f.stall_next_cdn_get_file = Some(Duration::from_millis(ms));
             }
-            if let Some(fw) = map.get("next_flood_wait").and_then(Value::as_object) {
-                let secs = fw.get("seconds").and_then(Value::as_u64).unwrap_or(1) as u32;
-                let premium = fw.get("premium").and_then(Value::as_bool).unwrap_or(false);
-                f.next_flood_wait = Some((secs, premium));
+            if let Some(fw) = patch.next_flood_wait {
+                f.next_flood_wait = Some((fw.seconds.unwrap_or(1), fw.premium.unwrap_or(false)));
             }
         })
         .await;
@@ -215,141 +204,83 @@ async fn apply_named_fault(
             .unwrap_or(fallback)
             .to_string()
     };
+    let base_rule = |rpc_name: String, action: GenericFaultAction| GenericFaultRule {
+        rpc_name,
+        dc_id,
+        file_id,
+        participant_filter: None,
+        action,
+        remaining,
+        code: 0,
+        message: String::new(),
+        stall_ms: 0,
+        then_rules: Vec::new(),
+    };
+    let rpc_error = |rpc_name: String, code: i32, message: String| GenericFaultRule {
+        code,
+        message,
+        ..base_rule(rpc_name, GenericFaultAction::RpcError)
+    };
 
     match fault_type {
         "flood_wait" | "flood_premium_wait" => {
             let secs = map.get("seconds").and_then(Value::as_u64).unwrap_or(1);
-            let msg = if fault_type == "flood_premium_wait" {
-                format!("FLOOD_PREMIUM_WAIT_{secs}")
+            let prefix = if fault_type == "flood_premium_wait" {
+                "FLOOD_PREMIUM_WAIT"
             } else {
-                format!("FLOOD_WAIT_{secs}")
+                "FLOOD_WAIT"
             };
-            push_generic_rule(
-                cluster,
-                GenericFaultRule {
-                    rpc_name: default_rpc("upload.getFile"),
-                    dc_id,
-                    file_id,
-                    participant_filter: None,
-                    action: GenericFaultAction::RpcError,
-                    remaining,
-                    code: 420,
-                    message: msg,
-                    stall_ms: 0,
-                    then_rules: Vec::new(),
-                },
-            )
-            .await;
+            let rule = rpc_error(
+                default_rpc("upload.getFile"),
+                420,
+                format!("{prefix}_{secs}"),
+            );
+            push_generic_rule(cluster, rule).await;
         }
         "stall" => {
-            push_generic_rule(
-                cluster,
-                GenericFaultRule {
-                    rpc_name: default_rpc("upload.getFile"),
-                    dc_id,
-                    file_id,
-                    participant_filter: None,
-                    action: GenericFaultAction::Stall,
-                    remaining,
-                    code: 420,
-                    message: String::new(),
-                    stall_ms: extract_stall_ms(map),
-                    then_rules: Vec::new(),
-                },
-            )
-            .await;
+            let rule = GenericFaultRule {
+                code: 420,
+                stall_ms: extract_stall_ms(map),
+                ..base_rule(default_rpc("upload.getFile"), GenericFaultAction::Stall)
+            };
+            push_generic_rule(cluster, rule).await;
         }
         "tcp_reset" => {
-            push_generic_rule(
-                cluster,
-                GenericFaultRule {
-                    rpc_name: default_rpc("upload.getFile"),
-                    dc_id,
-                    file_id,
-                    participant_filter: None,
-                    action: GenericFaultAction::TcpReset,
-                    remaining,
-                    code: 0,
-                    message: String::new(),
-                    stall_ms: 0,
-                    then_rules: Vec::new(),
-                },
-            )
-            .await;
+            let rule = base_rule(default_rpc("upload.getFile"), GenericFaultAction::TcpReset);
+            push_generic_rule(cluster, rule).await;
         }
         "file_migrate" => {
             let target_dc = map.get("target_dc").and_then(Value::as_i64).unwrap_or(2) as i32;
-            push_generic_rule(
-                cluster,
-                GenericFaultRule {
-                    rpc_name: default_rpc("upload.getFile"),
-                    dc_id,
-                    file_id,
-                    participant_filter: None,
-                    action: GenericFaultAction::RpcError,
-                    remaining,
-                    code: 303,
-                    message: format!("FILE_MIGRATE_{target_dc}"),
-                    stall_ms: 0,
-                    then_rules: Vec::new(),
-                },
-            )
-            .await;
+            let rule = rpc_error(
+                default_rpc("upload.getFile"),
+                303,
+                format!("FILE_MIGRATE_{target_dc}"),
+            );
+            push_generic_rule(cluster, rule).await;
         }
         "file_reference_expired" => {
-            push_generic_rule(
-                cluster,
-                GenericFaultRule {
-                    rpc_name: default_rpc("upload.getFile"),
-                    dc_id,
-                    file_id,
-                    participant_filter: None,
-                    action: GenericFaultAction::RpcError,
-                    remaining,
-                    code: 400,
-                    message: "FILE_REFERENCE_EXPIRED".to_string(),
-                    stall_ms: 0,
-                    then_rules: Vec::new(),
-                },
-            )
-            .await;
+            let rule = rpc_error(
+                default_rpc("upload.getFile"),
+                400,
+                "FILE_REFERENCE_EXPIRED".to_string(),
+            );
+            push_generic_rule(cluster, rule).await;
         }
         "cdn_reupload_needed" => {
-            push_generic_rule(
-                cluster,
-                GenericFaultRule {
-                    rpc_name: default_rpc("upload.getCdnFile"),
-                    dc_id,
-                    file_id,
-                    participant_filter: None,
-                    action: GenericFaultAction::CdnReuploadNeeded,
-                    remaining,
-                    code: 0,
-                    message: String::new(),
-                    stall_ms: 0,
-                    then_rules: Vec::new(),
-                },
-            )
-            .await;
+            let rule = base_rule(
+                default_rpc("upload.getCdnFile"),
+                GenericFaultAction::CdnReuploadNeeded,
+            );
+            push_generic_rule(cluster, rule).await;
         }
         "takeout_init_delay" => {
             let secs = map.get("seconds").and_then(Value::as_u64).unwrap_or(1);
-            push_generic_rule(
-                cluster,
-                GenericFaultRule {
-                    rpc_name: "account.initTakeoutSession".to_string(),
-                    dc_id,
-                    file_id,
-                    participant_filter: None,
-                    action: GenericFaultAction::RpcError,
-                    remaining,
-                    code: 420,
-                    message: format!("TAKEOUT_INIT_DELAY_{secs}"),
-                    stall_ms: 0,
-                    then_rules: Vec::new(),
-                },
-            )
-            .await;
+            let rule = rpc_error(
+                "account.initTakeoutSession".to_string(),
+                420,
+                format!("TAKEOUT_INIT_DELAY_{secs}"),
+            );
+            push_generic_rule(cluster, rule).await;
         }
         "chat_admin_required" => {
             let pf = normalize_participant_filter(
@@ -358,22 +289,15 @@ async fn apply_named_fault(
                     .or_else(|| map.get("filters")),
             )
             .unwrap_or_else(|| "admins,kicked,banned".to_string());
-            push_generic_rule(
-                cluster,
-                GenericFaultRule {
-                    rpc_name: "channels.getParticipants".to_string(),
-                    dc_id,
-                    file_id,
-                    participant_filter: Some(pf),
-                    action: GenericFaultAction::RpcError,
-                    remaining,
-                    code: 403,
-                    message: "CHAT_ADMIN_REQUIRED".to_string(),
-                    stall_ms: 0,
-                    then_rules: Vec::new(),
-                },
-            )
-            .await;
+            let rule = GenericFaultRule {
+                participant_filter: Some(pf),
+                ..rpc_error(
+                    "channels.getParticipants".to_string(),
+                    403,
+                    "CHAT_ADMIN_REQUIRED".to_string(),
+                )
+            };
+            push_generic_rule(cluster, rule).await;
         }
         "chat_forwards_restricted" => {
             cluster
