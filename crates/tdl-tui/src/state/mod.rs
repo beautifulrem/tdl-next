@@ -487,6 +487,10 @@ impl TuiApp {
             } => {
                 self.active_namespace = active_namespace;
                 self.dialogs_loading = false;
+                self.auth_modal = None;
+                self.auth_req = None;
+                self.qr_poll_token = 0;
+                self.qr_cache = None;
                 self.set_status(true, &message);
             }
             WorkerUpdate::LoggedOut(summary) => {

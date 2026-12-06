@@ -243,7 +243,7 @@ fn emit_login_summary(
                     format!("user {}", info.user_id),
                     info.username
                         .as_deref()
-                        .map(|u| format!("@{u}"))
+                        .map(|u| format!("@{}", tdl_core::text::sanitize_single_line(u)))
                         .unwrap_or_default(),
                     format!("home DC {}", info.home_dc),
                     note.to_string(),

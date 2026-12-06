@@ -1050,4 +1050,53 @@ mod tests {
             Some(AuthModal::QrLogin { login_url, .. }) if login_url == "tg://login?token=fresh"
         ));
     }
+
+    #[test]
+    fn sign_in_keys_wait_for_pending_namespace_switch_and_failed_switch_clears_modal() {
+        let mut app = TuiApp::new(
+            TuiConfig::default(),
+            TuiTheme::from_mode(TuiColorMode::Mono),
+        );
+        let key = |code| KeyEvent::new(code, KeyModifiers::NONE);
+        let target = Namespace::new("work").expect("valid namespace");
+        let _ = app.switch_namespace(target.clone());
+        assert!(app.switching_from.is_some());
+
+        for ch in ['c', 'Q', 'i'] {
+            let cmd = app.handle_key(key(KeyCode::Char(ch)));
+            assert!(
+                !matches!(
+                    cmd,
+                    Some(
+                        UiCommand::LoginQrStart { .. }
+                            | UiCommand::LoginCodeStart { .. }
+                            | UiCommand::ImportTdata { .. }
+                    )
+                ),
+                "key '{ch}' must not emit auth command while switching: {cmd:?}"
+            );
+            assert!(app.auth_modal.is_none());
+            assert!(
+                app.status
+                    .as_ref()
+                    .is_some_and(|s| s.message.contains("Still switching"))
+            );
+        }
+
+        // Defense-in-depth: a failed switch also clears any stale modal/request state.
+        app.auth_modal = Some(AuthModal::PhoneInput {
+            phone: "+1".to_string(),
+        });
+        app.auth_req = Some(99);
+        app.qr_poll_token = 99;
+        app.apply_worker_update(WorkerUpdate::NamespaceSwitchFailed {
+            requested: target,
+            active_namespace: Namespace::default(),
+            message: "connect failed".to_string(),
+        });
+        assert_eq!(app.active_namespace, Namespace::default());
+        assert!(app.auth_modal.is_none());
+        assert!(!app.auth_pending());
+        assert_eq!(app.qr_poll_token, 0);
+    }
 }

@@ -119,9 +119,10 @@ where
                     String::new()
                 };
                 let paint = style::Paint::stderr(&out_cfg);
+                let msg = tdl_core::text::sanitize_single_line(&err.to_string());
                 let _ = writeln!(
                     stderr,
-                    "{} {err}{}",
+                    "{} {msg}{}",
                     paint.ink("error:", style::Ink::Err),
                     paint.ink(&hint, style::Ink::Dim)
                 );

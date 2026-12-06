@@ -233,8 +233,9 @@ impl NoticeRun {
         let sig_num = Arc::new(AtomicI32::new(0));
         if let Err(err) = crate::commands::update::run(args, app, self.output, sig_num).await {
             self.notifier.remind_later(&notice.latest);
+            let msg = tdl_core::text::sanitize_single_line(&err.to_string());
             let _ = write_stderr_line(&format!(
-                "{} {err}{}",
+                "{} {msg}{}",
                 paint.ink("error:", Ink::Err),
                 paint.ink(" · tdln update tries again", Ink::Dim)
             ));

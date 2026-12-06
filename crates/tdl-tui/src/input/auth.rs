@@ -10,6 +10,16 @@ impl TuiApp {
     /// already signed in. When `start_qr` is true, starts a fresh QR sign-in request.
     pub(super) fn open_sign_in(&mut self, modal: AuthModal, start_qr: bool) -> Option<UiCommand> {
         let refresh = self.set_view(TuiView::Accounts);
+        if self.switching_from.is_some() {
+            self.set_status(
+                false,
+                &format!(
+                    "Still switching to '{}'; try again once it has loaded",
+                    self.active_namespace
+                ),
+            );
+            return refresh;
+        }
         if self.active_account_authenticated() {
             self.set_status(
                 true,
