@@ -759,7 +759,6 @@ mod tests {
                     is_broadcast: false,
                     is_megagroup: false,
                     noforwards: false,
-                    top_message: 1,
                 },
                 DialogSummary {
                     peer: chan_peer.clone(),
@@ -769,7 +768,6 @@ mod tests {
                     is_broadcast: true,
                     is_megagroup: false,
                     noforwards: false,
-                    top_message: 1,
                 },
             ],
             error: None,

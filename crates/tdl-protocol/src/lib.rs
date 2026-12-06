@@ -35,16 +35,16 @@ pub use chunk::{
 pub use error::ProtocolError;
 pub use grammers_backend::{BackendConfig, GrammersBackend};
 pub use links::{LinkTarget, ParsedLink, parse_link, parse_peer_url};
-pub use proxy::{LoopbackSocksBridge, ProxyConfig, build_tls_client_config};
+pub use proxy::{ProxyConfig, build_tls_client_config};
 pub use session::{
     SessionSnapshot, SnapshotChannelState, SnapshotDcOption, SnapshotPeer, SnapshotUpdatesState,
     TdlSession,
 };
 pub use traits::{MediaPool, MtprotoBackend};
 pub use types::{
-    AppConfigHints, AudioMeta, CdnRedirectInfo, DcEndpointTable, DcOptionInfo, DialogSummary,
-    DownloadChunk, ExportedAuth, FileHashEntry, FileLocation, ForumTopicSummary, ForwardRequest,
-    HistoryQuery, LaneLease, MediaPoolMetrics, MediaSummary, MessageEntityData, MessageEntityKind,
+    AppConfigHints, AudioMeta, CdnRedirectInfo, DcEndpointTable, DialogSummary, DownloadChunk,
+    ExportedAuth, FileHashEntry, FileLocation, ForumTopicSummary, ForwardRequest, HistoryQuery,
+    LaneLease, MediaPoolMetrics, MediaSummary, MessageEntityData, MessageEntityKind,
     MessageSummary, OriginRef, ParticipantFilter, PeerIdKind, PeerRefData, SendExistingMediaItem,
     SendExistingMediaRequest, SendMediaRequest, SendTextRequest, TakeoutConfig, TakeoutSessionId,
     UploadedFileDescriptor, UserSummary, VideoMeta,

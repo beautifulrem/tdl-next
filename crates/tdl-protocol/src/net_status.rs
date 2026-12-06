@@ -6,7 +6,6 @@
 //! timeout failure counts as a failed attempt.
 
 use std::sync::OnceLock;
-use std::time::Instant;
 
 use grammers_mtsender::InvocationError;
 use tokio::sync::watch;
@@ -16,9 +15,6 @@ use tokio::sync::watch;
 pub struct NetStatus {
     /// RPCs waiting for a reply right now.
     pub in_flight: u32,
-    /// Start of the current wait: when an RPC was sent with none in flight, moved to the
-    /// latest completion while others are still waiting. `None` when nothing is waiting.
-    pub waiting_since: Option<Instant>,
     /// DC of the most recent RPC.
     pub dc_id: i32,
     /// Whether any reply has arrived since the last failure.
@@ -47,7 +43,6 @@ where
     channel().send_modify(|s| {
         s.in_flight += 1;
         s.dc_id = dc_id;
-        s.waiting_since.get_or_insert_with(Instant::now);
     });
     // Restores `in_flight` even when the caller drops the future mid-flight.
     struct Done(bool);
@@ -56,9 +51,6 @@ where
             if !self.0 {
                 channel().send_modify(|s| {
                     s.in_flight = s.in_flight.saturating_sub(1);
-                    if s.in_flight == 0 {
-                        s.waiting_since = None;
-                    }
                 });
             }
         }
@@ -68,11 +60,6 @@ where
     guard.0 = true;
     channel().send_modify(|s| {
         s.in_flight = s.in_flight.saturating_sub(1);
-        s.waiting_since = if s.in_flight == 0 {
-            None
-        } else {
-            Some(Instant::now())
-        };
         match &res {
             Ok(_) | Err(InvocationError::Rpc(_)) => {
                 s.connected = true;

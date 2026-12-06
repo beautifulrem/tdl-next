@@ -126,12 +126,12 @@ async fn poc_12_cdn_sub_block_and_straddling_verify_tamper_and_fallback() {
         .await;
     let mut redirect_empty_hashes = (*redirect).clone();
     redirect_empty_hashes.file_hashes.clear();
+    redirect_empty_hashes.location = None;
     let retried_chunk = backend
         .get_cdn_file_chunk(&redirect_empty_hashes, 1, 0, 65_536, false)
         .await
         .expect("64 KiB CDN chunk after -404 + ReuploadNeeded + getCdnFileHashes");
     assert_eq!(retried_chunk.bytes, payload[..65_536]);
-    assert_eq!(retried_chunk.file_type, "cdn");
 
     // 12c. Tampered CDN bytes on 64 KiB (limit=65_536) MUST fail with CdnHashMismatch when
     // fallback is disabled (location: None), and fall back cleanly when location: Some(...)!
@@ -503,7 +503,6 @@ async fn poc_15_cdn_empty_and_block_aligned_truncation_fallback() {
         .await
         .expect("legitimate 200_000-byte file via CDN must pass without fallback");
     assert_eq!(odd_chunk.bytes, odd_payload);
-    assert_eq!(odd_chunk.file_type, "cdn");
 
     backend.shutdown().await;
 }
@@ -567,7 +566,6 @@ async fn poc_16_cdn_missing_hashes_empty_response_fallback() {
         .await
         .expect("0-byte CDN response with missing hashes must fall back to master DC");
     assert_eq!(fallback.bytes, payload[..65_536]);
-    assert_ne!(fallback.file_type, "cdn");
 
     let dc1_log = cluster.dc1_primary.metrics().await.request_log;
     assert!(

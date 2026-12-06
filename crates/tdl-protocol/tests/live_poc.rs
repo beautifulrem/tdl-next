@@ -75,10 +75,26 @@ async fn live_telegram_connect_config_and_qr_token_poc() {
         .await
         .expect("connect authed session");
         let parsed = parse_link(&link_str).expect("parse TDLN_LIVE_LINK");
-        let msgs = authed_backend
-            .resolve_link(&parsed)
+        let peer = authed_backend
+            .resolve_peer(&parsed.target)
             .await
-            .expect("resolve_link");
+            .expect("resolve_peer");
+        let msgs = if let Some(comment_id) = parsed.comment_id {
+            let linked = authed_backend
+                .get_linked_chat(&peer)
+                .await
+                .expect("get_linked_chat")
+                .expect("channel has linked discussion group");
+            authed_backend
+                .get_messages(&linked, &[comment_id])
+                .await
+                .expect("get_messages")
+        } else {
+            authed_backend
+                .get_messages(&peer, &[parsed.message_id])
+                .await
+                .expect("get_messages")
+        };
         assert!(!msgs.is_empty());
         println!("Resolved {} messages", msgs.len());
         authed_backend.shutdown().await;

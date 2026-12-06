@@ -7,8 +7,8 @@ use tdl_core::{AppConfig, LinkTarget, OriginRef, PeerIdKind};
 use tdl_engine::{EngineConfig, EngineHandle};
 use tdl_protocol::{
     CdnRedirectInfo, DialogSummary, DownloadChunk, FileLocation, ForumTopicSummary, HistoryQuery,
-    LaneLease, MediaSummary, MessageSummary, ParsedLink, ParticipantFilter,
-    PeerRefData as ProtoPeerRef, ProtocolError, TakeoutConfig, TakeoutSessionId, UserSummary,
+    LaneLease, MediaSummary, MessageSummary, ParticipantFilter, PeerRefData as ProtoPeerRef,
+    ProtocolError, TakeoutConfig, TakeoutSessionId, UserSummary,
 };
 use tdl_testkit::{InMemBackend, InMemHooks};
 use tempfile::tempdir;
@@ -150,16 +150,6 @@ impl InMemHooks for AdversarialMock {
         })
     }
 
-    async fn on_resolve_link(
-        &self,
-        link: &ParsedLink,
-    ) -> Option<Result<Vec<MessageSummary>, ProtocolError>> {
-        Some(Ok(vec![self.sample_message(
-            &AdversarialMock::channel_peer(),
-            link.message_id,
-        )]))
-    }
-
     async fn on_get_messages(
         &self,
         peer: &ProtoPeerRef,
@@ -240,7 +230,6 @@ impl InMemHooks for AdversarialMock {
             is_broadcast: true,
             is_megagroup: false,
             noforwards: false,
-            top_message: 11,
         })))
     }
 
@@ -279,7 +268,6 @@ impl InMemHooks for AdversarialMock {
             is_broadcast: true,
             is_megagroup: false,
             noforwards: false,
-            top_message: 11,
         }]))
     }
 
@@ -296,12 +284,6 @@ impl InMemHooks for AdversarialMock {
         Some(Ok(vec![ForumTopicSummary {
             id: 1,
             title: "General".to_string(),
-            icon_color: 0,
-            icon_emoji_id: None,
-            top_message: 11,
-            closed: false,
-            pinned: false,
-            hidden: false,
         }]))
     }
 
@@ -380,7 +362,6 @@ impl InMemHooks for AdversarialMock {
             return Some(Ok(DownloadChunk {
                 offset,
                 bytes: Vec::new(),
-                file_type: "bin".to_string(),
                 mtime: 1_700_000_000,
             }));
         }
@@ -388,7 +369,6 @@ impl InMemHooks for AdversarialMock {
         Some(Ok(DownloadChunk {
             offset,
             bytes: self.payload[start..end].to_vec(),
-            file_type: "bin".to_string(),
             mtime: 1_700_000_000,
         }))
     }
@@ -434,7 +414,6 @@ impl InMemHooks for AdversarialMock {
         Some(Ok(DownloadChunk {
             offset,
             bytes: self.payload[start..end].to_vec(),
-            file_type: "cdn".to_string(),
             mtime: 0,
         }))
     }

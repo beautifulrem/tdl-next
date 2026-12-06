@@ -5,13 +5,13 @@ use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::time::Duration;
 
 use tdl_protocol::{
-    AppConfigHints, AuthOutcome, CdnRedirectInfo, CodeToken, DcEndpointTable, DcOptionInfo,
-    DialogSummary, DownloadChunk, ExportedAuth, FileLocation, ForumTopicSummary, ForwardRequest,
-    HistoryQuery, LaneLease, LinkTarget, MediaPool, MediaPoolMetrics, MediaSummary, MessageSummary,
-    MtprotoBackend, OriginRef, ParsedLink, ParticipantFilter, PasswordChallenge, PeerIdKind,
-    PeerRefData, ProtocolError, ProxyConfig, QrLoginStep, SendExistingMediaRequest,
-    SendMediaRequest, SendTextRequest, SessionSnapshot, SnapshotUpdatesState, TakeoutConfig,
-    TakeoutSessionId, UserSummary, async_trait, validate_download_chunk,
+    AppConfigHints, AuthOutcome, CdnRedirectInfo, CodeToken, DcEndpointTable, DialogSummary,
+    DownloadChunk, FileLocation, ForumTopicSummary, ForwardRequest, HistoryQuery, LaneLease,
+    LinkTarget, MediaPool, MediaPoolMetrics, MediaSummary, MessageSummary, MtprotoBackend,
+    OriginRef, ParticipantFilter, PasswordChallenge, PeerIdKind, PeerRefData, ProtocolError,
+    ProxyConfig, QrLoginStep, SendExistingMediaRequest, SendMediaRequest, SendTextRequest,
+    SessionSnapshot, SnapshotUpdatesState, TakeoutConfig, TakeoutSessionId, UserSummary,
+    async_trait, validate_download_chunk,
 };
 
 /// Deterministic payload byte matching `((offset * 31 + 7) & 0xff)`.
@@ -46,13 +46,6 @@ pub trait InMemHooks: Send + Sync {
         &self,
         _target: &LinkTarget,
     ) -> Option<Result<PeerRefData, ProtocolError>> {
-        None
-    }
-
-    async fn on_resolve_link(
-        &self,
-        _link: &ParsedLink,
-    ) -> Option<Result<Vec<MessageSummary>, ProtocolError>> {
         None
     }
 
@@ -195,24 +188,10 @@ impl InMemBackend {
     pub fn new(default_file_size: u64) -> Self {
         let addr1 = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 4431);
         let addr2 = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 4432);
-        let dc_table = DcEndpointTable::from_options(&[
-            DcOptionInfo {
-                id: 1,
-                addr: addr1,
-                media_only: true,
-                tcpo_only: false,
-                cdn: false,
-                is_static: false,
-            },
-            DcOptionInfo {
-                id: 2,
-                addr: addr2,
-                media_only: true,
-                tcpo_only: false,
-                cdn: false,
-                is_static: false,
-            },
-        ]);
+        let dc_table = DcEndpointTable {
+            media_only_v4: HashMap::from([(1, addr1), (2, addr2)]),
+            ..DcEndpointTable::default()
+        };
         Self {
             dc_table,
             default_file_size,
@@ -335,23 +314,8 @@ impl MtprotoBackend for InMemBackend {
         Ok(self.dc_table.clone())
     }
 
-    async fn refresh_dc_config(&self) -> Result<DcEndpointTable, ProtocolError> {
-        self.dc_options().await
-    }
-
     async fn app_config_hints(&self) -> Result<AppConfigHints, ProtocolError> {
         Ok(AppConfigHints::default())
-    }
-
-    async fn export_auth(&self, _dc_id: i32) -> Result<ExportedAuth, ProtocolError> {
-        Ok(ExportedAuth {
-            id: 1,
-            bytes: vec![1, 2, 3, 4],
-        })
-    }
-
-    async fn import_auth(&self, _dc_id: i32, _auth: ExportedAuth) -> Result<(), ProtocolError> {
-        Ok(())
     }
 
     async fn resolve_peer(&self, target: &LinkTarget) -> Result<PeerRefData, ProtocolError> {
@@ -372,20 +336,6 @@ impl MtprotoBackend for InMemBackend {
                 access_hash: Some(555),
             }),
         }
-    }
-
-    async fn resolve_link(&self, link: &ParsedLink) -> Result<Vec<MessageSummary>, ProtocolError> {
-        if let Some(hooks) = &self.hooks
-            && let Some(res) = hooks.on_resolve_link(link).await
-        {
-            return res;
-        }
-        let peer = self.resolve_peer(&link.target).await?;
-        let mut out = Vec::new();
-        if let Some(msg) = self.messages.get(&(peer.id, link.message_id)) {
-            out.push(msg.clone());
-        }
-        Ok(out)
     }
 
     async fn get_messages(
@@ -712,7 +662,6 @@ impl MediaPool for InMemBackend {
         Ok(DownloadChunk {
             offset,
             bytes,
-            file_type: "partial".to_string(),
             mtime: 1_700_000_000,
         })
     }

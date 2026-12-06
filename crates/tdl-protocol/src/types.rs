@@ -24,8 +24,8 @@ pub struct PeerRefData {
 }
 
 /// Extracted `DcOption` entry from `help.getConfig`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct DcOptionInfo {
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct DcOptionInfo {
     pub id: i32,
     pub addr: SocketAddr,
     pub media_only: bool,
@@ -63,22 +63,6 @@ pub struct DcEndpointTable {
 }
 
 impl DcEndpointTable {
-    /// Build a routing table from parsed `DcOptionInfo` items.
-    pub fn from_options(options: &[DcOptionInfo]) -> Self {
-        let mut table = Self::default();
-        for opt in options.iter().filter(|opt| !opt.tcpo_only) {
-            let (v4, v6) = if opt.cdn {
-                (&mut table.cdn_v4, &mut table.cdn_v6)
-            } else if opt.media_only {
-                (&mut table.media_only_v4, &mut table.media_only_v6)
-            } else {
-                (&mut table.primary_v4, &mut table.primary_v6)
-            };
-            opt.record_addr(v4, v6);
-        }
-        table
-    }
-
     /// Returns the preferred media endpoint for `dc_id` (`media_only` preferred over primary).
     pub fn preferred_media_addr(&self, dc_id: i32, use_ipv6: bool) -> Option<(SocketAddr, bool)> {
         if use_ipv6 {
@@ -188,7 +172,6 @@ pub enum OriginRef {
 pub struct DownloadChunk {
     pub offset: u64,
     pub bytes: Vec<u8>,
-    pub file_type: String,
     pub mtime: i32,
 }
 
@@ -262,7 +245,8 @@ impl LaneLease {
     }
 
     /// Returns the number of requests currently in flight on this lane.
-    pub fn in_flight(&self) -> usize {
+    #[cfg(test)]
+    pub(crate) fn in_flight(&self) -> usize {
         self.in_flight.load(Ordering::Acquire)
     }
 }
@@ -366,7 +350,6 @@ pub enum MessageEntityKind {
     Strike,
     Blockquote { collapsed: bool },
     Spoiler,
-    Unknown,
 }
 
 /// Message formatting entity span (`offset` and `length` in UTF-16 code units).
@@ -382,12 +365,6 @@ pub struct MessageEntityData {
 pub struct ForumTopicSummary {
     pub id: i32,
     pub title: String,
-    pub icon_color: i32,
-    pub icon_emoji_id: Option<i64>,
-    pub top_message: i32,
-    pub closed: bool,
-    pub pinned: bool,
-    pub hidden: bool,
 }
 
 /// Parameters for `get_history` and `get_replies` pagination.
@@ -407,7 +384,6 @@ pub struct HistoryQuery {
 pub enum ParticipantFilter {
     #[default]
     Default,
-    Recent,
     Admins,
     Kicked {
         query: String,
@@ -477,7 +453,6 @@ pub struct DialogSummary {
     pub is_broadcast: bool,
     pub is_megagroup: bool,
     pub noforwards: bool,
-    pub top_message: i32,
 }
 
 /// Participant summary returned by `list_participants`.
@@ -584,39 +559,25 @@ mod tests {
     }
 
     #[test]
-    fn from_options_routes_by_kind_and_family_and_lets_static_addresses_win() {
-        let tcpo = DcOptionInfo {
-            tcpo_only: true,
-            ..opt(5, "10.0.9.1:443", false, false, true)
-        };
-        let table = DcEndpointTable::from_options(&[
+    fn record_addr_routes_by_family_and_lets_static_addresses_win() {
+        let mut v4 = HashMap::new();
+        let mut v6 = HashMap::new();
+        for entry in [
             opt(2, "10.0.0.1:443", false, false, false),
             opt(2, "10.0.0.2:443", false, false, false),
             opt(4, "10.0.0.3:443", false, false, false),
             opt(4, "10.0.0.4:443", false, false, true),
             opt(2, "[2001:db8::1]:443", false, false, false),
-            opt(2, "10.0.1.1:443", true, false, false),
-            opt(2, "10.0.1.2:443", true, false, true),
-            opt(2, "[2001:db8::2]:443", true, false, false),
-            opt(203, "10.0.2.1:443", false, true, true),
-            opt(203, "10.0.2.2:443", false, true, false),
-            opt(203, "[2001:db8::3]:443", false, true, false),
-            tcpo,
-        ]);
+            opt(2, "[2001:db8::2]:443", false, false, true),
+        ] {
+            entry.record_addr(&mut v4, &mut v6);
+        }
         let addr = |s: &str| s.parse::<SocketAddr>().expect("addr");
 
         // A non-static address only fills a gap; a static one replaces what is there.
-        assert_eq!(table.primary_v4[&2], addr("10.0.0.1:443"));
-        assert_eq!(table.primary_v4[&4], addr("10.0.0.4:443"));
-        assert_eq!(table.primary_v6[&2], addr("[2001:db8::1]:443"));
-        assert_eq!(table.media_only_v4[&2], addr("10.0.1.2:443"));
-        assert_eq!(table.media_only_v6[&2], addr("[2001:db8::2]:443"));
-        assert_eq!(table.cdn_v4[&203], addr("10.0.2.1:443"));
-        assert_eq!(table.cdn_v6[&203], addr("[2001:db8::3]:443"));
-        assert!(!table.primary_v4.contains_key(&5), "tcpo_only is skipped");
-        assert_eq!(table.primary_v4.len(), 2);
-        assert_eq!(table.media_only_v4.len(), 1);
-        assert_eq!(table.cdn_v4.len(), 1);
+        assert_eq!(v4[&2], addr("10.0.0.1:443"));
+        assert_eq!(v4[&4], addr("10.0.0.4:443"));
+        assert_eq!(v6[&2], addr("[2001:db8::2]:443"));
     }
 
     #[test]

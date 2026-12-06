@@ -309,20 +309,10 @@ impl TdlSession {
         let mut guard = self.write_state();
         if let Some(dc) = guard.data.dc_options.get_mut(&dc_id) {
             dc.auth_key = Some(auth_key);
-        } else if let Some(&addr) = guard.endpoint_overrides.get(&dc_id) {
-            let (ipv4, ipv6) = split_v4_v6(addr);
-            guard.data.dc_options.insert(
-                dc_id,
-                DcOption {
-                    id: dc_id,
-                    ipv4,
-                    ipv6,
-                    auth_key: Some(auth_key),
-                },
-            );
         } else if let Some(&addr) = guard
-            .media_only_v4
+            .endpoint_overrides
             .get(&dc_id)
+            .or_else(|| guard.media_only_v4.get(&dc_id))
             .or_else(|| guard.media_only_v6.get(&dc_id))
         {
             let (ipv4, ipv6) = split_v4_v6(addr);

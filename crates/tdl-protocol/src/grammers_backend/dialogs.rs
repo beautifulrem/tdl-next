@@ -4,7 +4,7 @@ use grammers_tl_types as tl;
 
 use super::{GrammersBackend, invoke_dc_with_timeout};
 use crate::error::ProtocolError;
-use crate::fileref::{to_input_channel, to_input_peer};
+use crate::fileref::{tl_peer_key, to_input_channel, to_input_peer};
 use crate::types::{
     DialogSummary, ForumTopicSummary, ParticipantFilter, PeerIdKind, PeerRefData, UserSummary,
 };
@@ -40,7 +40,7 @@ impl GrammersBackend {
                 break;
             }
             for tl::enums::PeerBlocked::Blocked(pb) in entries {
-                blocked_peers.insert(peer_key(&pb.peer_id));
+                blocked_peers.insert(tl_peer_key(&pb.peer_id));
             }
             let Some(next_offset) = i32::try_from(batch_len)
                 .ok()
@@ -120,7 +120,7 @@ impl GrammersBackend {
                     continue;
                 };
                 raw_dialogs_seen += 1;
-                let summary = dialog_summary_for_peer(&d.peer, d.top_message, &user_map, &chat_map);
+                let summary = dialog_summary_for_peer(&d.peer, &user_map, &chat_map);
                 // Peers missing from the response's users/chats are skipped entirely.
                 let Some(summary) = summary else {
                     continue;
@@ -128,7 +128,7 @@ impl GrammersBackend {
                 self.session.seed_peer(summary.peer.clone());
                 last_peer_ref = Some(summary.peer.clone());
                 last_top_msg = d.top_message;
-                let key = peer_key(&d.peer);
+                let key = tl_peer_key(&d.peer);
                 if blocked_peers.contains(&key) || !seen_dialogs.insert(key) {
                     continue;
                 }
@@ -214,12 +214,6 @@ impl GrammersBackend {
                             out.push(ForumTopicSummary {
                                 id: t.id,
                                 title: t.title,
-                                icon_color: t.icon_color,
-                                icon_emoji_id: t.icon_emoji_id,
-                                top_message: t.top_message,
-                                closed: t.closed,
-                                pinned: t.pinned,
-                                hidden: t.hidden,
                             });
                         }
                     }
@@ -255,7 +249,7 @@ impl GrammersBackend {
         match peer.kind {
             PeerIdKind::Channel => {
                 let tl_filter = match filter {
-                    ParticipantFilter::Default | ParticipantFilter::Recent => {
+                    ParticipantFilter::Default => {
                         tl::enums::ChannelParticipantsFilter::ChannelParticipantsRecent
                     }
                     ParticipantFilter::Admins => {
@@ -349,9 +343,36 @@ fn index_chats(chats: Vec<tl::enums::Chat>) -> HashMap<(PeerIdKind, i64), tl::en
     chat_map
 }
 
+pub(super) fn channel_dialog_summary(ch: &tl::types::Channel) -> DialogSummary {
+    DialogSummary {
+        peer: PeerRefData {
+            id: ch.id,
+            kind: PeerIdKind::Channel,
+            access_hash: ch.access_hash,
+        },
+        title: ch.title.clone(),
+        username: ch.username.clone(),
+        is_forum: ch.forum,
+        is_broadcast: ch.broadcast,
+        is_megagroup: ch.megagroup || ch.gigagroup,
+        noforwards: ch.noforwards,
+    }
+}
+
+pub(super) fn user_summary_from_tl(user: tl::types::User) -> UserSummary {
+    UserSummary {
+        id: user.id,
+        access_hash: user.access_hash,
+        username: user.username,
+        phone: user.phone,
+        first_name: user.first_name,
+        last_name: user.last_name,
+        is_bot: user.bot,
+    }
+}
+
 fn dialog_summary_for_peer(
     peer: &tl::enums::Peer,
-    top_message: i32,
     user_map: &HashMap<i64, tl::types::User>,
     chat_map: &HashMap<(PeerIdKind, i64), tl::enums::Chat>,
 ) -> Option<DialogSummary> {
@@ -373,7 +394,6 @@ fn dialog_summary_for_peer(
             is_broadcast: false,
             is_megagroup: false,
             noforwards: false,
-            top_message,
         }),
         tl::enums::Peer::Chat(c) => match chat_map.get(&(PeerIdKind::Chat, c.chat_id)) {
             Some(tl::enums::Chat::Chat(ch)) => Some(DialogSummary {
@@ -388,36 +408,13 @@ fn dialog_summary_for_peer(
                 is_broadcast: false,
                 is_megagroup: false,
                 noforwards: ch.noforwards,
-                top_message,
             }),
             _ => None,
         },
         tl::enums::Peer::Channel(p) => match chat_map.get(&(PeerIdKind::Channel, p.channel_id)) {
-            Some(tl::enums::Chat::Channel(ch)) => Some(DialogSummary {
-                peer: PeerRefData {
-                    id: ch.id,
-                    kind: PeerIdKind::Channel,
-                    access_hash: ch.access_hash,
-                },
-                title: ch.title.clone(),
-                username: ch.username.clone(),
-                is_forum: ch.forum,
-                is_broadcast: ch.broadcast,
-                is_megagroup: ch.megagroup || ch.gigagroup,
-                noforwards: ch.noforwards,
-                top_message,
-            }),
+            Some(tl::enums::Chat::Channel(ch)) => Some(channel_dialog_summary(ch)),
             _ => None,
         },
-    }
-}
-
-/// The `(kind, id)` identity of a TL peer.
-fn peer_key(peer: &tl::enums::Peer) -> (PeerIdKind, i64) {
-    match peer {
-        tl::enums::Peer::User(u) => (PeerIdKind::User, u.user_id),
-        tl::enums::Peer::Chat(c) => (PeerIdKind::Chat, c.chat_id),
-        tl::enums::Peer::Channel(ch) => (PeerIdKind::Channel, ch.channel_id),
     }
 }
 
@@ -431,7 +428,7 @@ fn top_message_date(messages: &[tl::enums::Message], peer: &PeerRefData, id: i32
             tl::enums::Message::Service(m) => (m.id, &m.peer_id, m.date),
             tl::enums::Message::Empty(_) => return None,
         };
-        (msg_id == id && peer_key(msg_peer) == (peer.kind, peer.id)).then_some(date)
+        (msg_id == id && tl_peer_key(msg_peer) == (peer.kind, peer.id)).then_some(date)
     })
 }
 
@@ -445,15 +442,7 @@ fn push_new_users(
         if let tl::enums::User::User(user) = u
             && seen_user_ids.insert(user.id)
         {
-            out.push(UserSummary {
-                id: user.id,
-                access_hash: user.access_hash,
-                username: user.username,
-                phone: user.phone,
-                first_name: user.first_name,
-                last_name: user.last_name,
-                is_bot: user.bot,
-            });
+            out.push(user_summary_from_tl(user));
         }
     }
 }
@@ -549,7 +538,7 @@ fn filter_chat_users(
         &mut users,
     );
     match filter {
-        ParticipantFilter::Default | ParticipantFilter::Recent | ParticipantFilter::Admins => {
+        ParticipantFilter::Default | ParticipantFilter::Admins => {
             out.extend(users);
         }
         ParticipantFilter::Bots => {
@@ -714,7 +703,6 @@ mod tests {
         let users = HashMap::new();
         let chat_summary = dialog_summary_for_peer(
             &tl::enums::Peer::Chat(tl::types::PeerChat { chat_id: shared_id }),
-            10,
             &users,
             &chat_map,
         )
@@ -723,7 +711,6 @@ mod tests {
             &tl::enums::Peer::Channel(tl::types::PeerChannel {
                 channel_id: shared_id,
             }),
-            20,
             &users,
             &chat_map,
         )

@@ -191,7 +191,7 @@ impl ProxyConfig {
 /// Allows `grammers-mtsender` (which natively supports only `socks5://`) to tunnel
 /// uniformly through `socks5://`, `socks5h://`, `http://`, and `https://` proxies
 /// with strict `rustls` certificate verification.
-pub struct LoopbackSocksBridge {
+pub(crate) struct LoopbackSocksBridge {
     listen_addr: SocketAddr,
     username: String,
     password: Zeroizing<String>,
@@ -211,7 +211,7 @@ impl std::fmt::Debug for LoopbackSocksBridge {
 impl LoopbackSocksBridge {
     /// Starts the loopback SOCKS5 bridge forwarding to `config` with an optional upstream
     /// TCP/TLS/SOCKS5/HTTP CONNECT timeout.
-    pub async fn start_with_timeout(
+    pub(crate) async fn start_with_timeout(
         config: ProxyConfig,
         connect_timeout: Option<Duration>,
     ) -> Result<Self, ProtocolError> {
@@ -296,7 +296,7 @@ impl LoopbackSocksBridge {
     }
 
     /// Returns the authenticated `socks5://user:pass@127.0.0.1:port` URL for `ConnectionParams`.
-    pub fn socks5_url(&self) -> Zeroizing<String> {
+    pub(crate) fn socks5_url(&self) -> Zeroizing<String> {
         Zeroizing::new(format!(
             "socks5://{}:{}@{}",
             self.username,

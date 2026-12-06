@@ -64,7 +64,6 @@ impl MediaPool for GrammersBackend {
             tl::enums::upload::File::File(f) => Ok(DownloadChunk {
                 offset,
                 bytes: f.bytes,
-                file_type: format!("{:?}", f.r#type),
                 mtime: f.mtime,
             }),
             tl::enums::upload::File::CdnRedirect(r) => {

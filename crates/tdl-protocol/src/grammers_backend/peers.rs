@@ -242,22 +242,9 @@ impl GrammersBackend {
             if let tl::enums::Chat::Channel(ch) = c
                 && ch.id == peer.id
             {
-                let peer_ref = PeerRefData {
-                    id: ch.id,
-                    kind: PeerIdKind::Channel,
-                    access_hash: ch.access_hash,
-                };
-                self.session.seed_peer(peer_ref.clone());
-                return Ok(Some(DialogSummary {
-                    peer: peer_ref,
-                    title: ch.title,
-                    username: ch.username,
-                    is_forum: ch.forum,
-                    is_broadcast: ch.broadcast,
-                    is_megagroup: ch.megagroup || ch.gigagroup,
-                    noforwards: ch.noforwards,
-                    top_message: 0,
-                }));
+                let summary = super::dialogs::channel_dialog_summary(&ch);
+                self.session.seed_peer(summary.peer.clone());
+                return Ok(Some(summary));
             }
         }
         Ok(None)
@@ -276,15 +263,7 @@ impl GrammersBackend {
                     kind: PeerIdKind::User,
                     access_hash: user.access_hash,
                 });
-                return Ok(Some(UserSummary {
-                    id: user.id,
-                    access_hash: user.access_hash,
-                    username: user.username,
-                    phone: user.phone,
-                    first_name: user.first_name,
-                    last_name: user.last_name,
-                    is_bot: user.bot,
-                }));
+                return Ok(Some(super::dialogs::user_summary_from_tl(user)));
             }
         }
         Ok(None)

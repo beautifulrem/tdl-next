@@ -20,12 +20,11 @@ use crate::auth::{
     export_login_token_rpc, fetch_password_challenge, import_login_token_rpc,
     request_login_code_rpc, sign_in_code_rpc,
 };
-use crate::cdn::{CdnClient, RsaPublicKeyEntry, ensure_dc_auth_key};
-use crate::dc_locks::DcLocks;
+use crate::cdn::{CdnClient, RsaPublicKeyEntry};
 use crate::error::ProtocolError;
 use crate::fileref::{fetch_messages, refresh_origin_media};
 use crate::lanes::{MediaLaneConfig, MediaLanePool};
-use crate::links::{LinkTarget, ParsedLink};
+use crate::links::LinkTarget;
 use crate::ntp::query_ntp_offset_ms;
 use crate::proxy::ProxyConfig;
 use crate::session::{SessionSnapshot, TdlSession};
@@ -91,8 +90,6 @@ pub struct GrammersBackend {
     pub(super) cdn_client: CdnClient,
     pub(super) proxy_url: RwLock<Option<Zeroizing<String>>>,
     pub(super) test_dc_key: Option<Arc<RsaPublicKeyEntry>>,
-    /// Per-DC key setup locks, shared with the media lane pool.
-    dc_auth_locks: Arc<DcLocks>,
     pub(super) config_refreshed: AtomicBool,
 }
 
@@ -134,13 +131,11 @@ impl GrammersBackend {
 
         let (main_conn, proxy_url) =
             spawn_main_connection(&session, &config, &config.proxy).await?;
-        let dc_auth_locks = Arc::new(DcLocks::new());
         let lane_pool = MediaLanePool::new(
             MediaLaneConfig::new(&config, test_dc_key.clone()),
             Arc::clone(&session),
             main_conn.handle.clone(),
             proxy_url.clone(),
-            Arc::clone(&dc_auth_locks),
         );
         let cdn_client = CdnClient::new(config.api_id, test_cdn_key, config.reconnect_timeout);
 
@@ -152,7 +147,6 @@ impl GrammersBackend {
             cdn_client,
             proxy_url: RwLock::new(proxy_url),
             test_dc_key,
-            dc_auth_locks,
             config_refreshed: AtomicBool::new(false),
         })
     }
@@ -164,26 +158,7 @@ impl GrammersBackend {
         {
             self.refresh_dc_config().await?;
         }
-        self.ensure_test_dc_auth_key(dc_id).await
-    }
-
-    /// With a test DC key configured, generates `dc_id`'s auth key if it has none yet.
-    async fn ensure_test_dc_auth_key(&self, dc_id: i32) -> Result<(), ProtocolError> {
-        if self.test_dc_key.is_none() || self.session.auth_key(dc_id).is_some() {
-            return Ok(());
-        }
-        let _guard = self.dc_auth_locks.lock(dc_id).await;
-        let proxy_url = self.proxy_url.read().await.clone();
-        ensure_dc_auth_key(
-            &self.session,
-            dc_id,
-            None,
-            proxy_url.as_deref().map(String::as_str),
-            self.test_dc_key.as_ref(),
-            self.config.use_ipv6,
-            self.config.reconnect_timeout,
-        )
-        .await
+        self.lane_pool.ensure_test_dc_auth_key(dc_id).await
     }
 
     pub(super) async fn ensure_home_ready(&self) -> Result<(), ProtocolError> {
@@ -211,7 +186,7 @@ impl GrammersBackend {
     /// primary, `media_only`, and `cdn` DC tables.
     pub async fn refresh_dc_config(&self) -> Result<DcEndpointTable, ProtocolError> {
         let home_dc = self.session.home_dc_id();
-        self.ensure_test_dc_auth_key(home_dc).await?;
+        self.lane_pool.ensure_test_dc_auth_key(home_dc).await?;
         let handle = self.main.read().await.handle.clone();
         let tl::enums::Config::Config(cfg) = invoke_dc_with_timeout(
             &handle,
@@ -224,6 +199,25 @@ impl GrammersBackend {
         self.session.absorb_tl_config(&cfg);
         self.config_refreshed.store(true, Ordering::Release);
         Ok(self.session.dc_endpoint_table())
+    }
+
+    /// Exports authorization from `home_dc` for `dc_id`.
+    pub async fn export_auth(&self, dc_id: i32) -> Result<ExportedAuth, ProtocolError> {
+        let handle = self.home_handle().await?;
+        export_authorization_rpc(
+            &handle,
+            self.session.home_dc_id(),
+            dc_id,
+            self.config.reconnect_timeout,
+        )
+        .await
+    }
+
+    /// Imports authorization onto `dc_id`.
+    pub async fn import_auth(&self, dc_id: i32, auth: ExportedAuth) -> Result<(), ProtocolError> {
+        self.ensure_dc_ready(dc_id).await?;
+        let handle = self.main.read().await.handle.clone();
+        import_authorization_rpc(&handle, dc_id, auth, self.config.reconnect_timeout).await
     }
 
     /// Gracefully shuts down the main connection, media lanes, CDN senders, and proxy bridge.
@@ -244,10 +238,6 @@ impl MtprotoBackend for GrammersBackend {
         Ok(self.session.dc_endpoint_table())
     }
 
-    async fn refresh_dc_config(&self) -> Result<DcEndpointTable, ProtocolError> {
-        GrammersBackend::refresh_dc_config(self).await
-    }
-
     async fn app_config_hints(&self) -> Result<AppConfigHints, ProtocolError> {
         let res = self
             .invoke_home(&tl::functions::help::GetAppConfig { hash: 0 })
@@ -255,36 +245,8 @@ impl MtprotoBackend for GrammersBackend {
         Ok(parse_app_config_hints(res))
     }
 
-    async fn export_auth(&self, dc_id: i32) -> Result<ExportedAuth, ProtocolError> {
-        let handle = self.home_handle().await?;
-        export_authorization_rpc(
-            &handle,
-            self.session.home_dc_id(),
-            dc_id,
-            self.config.reconnect_timeout,
-        )
-        .await
-    }
-
-    async fn import_auth(&self, dc_id: i32, auth: ExportedAuth) -> Result<(), ProtocolError> {
-        self.ensure_dc_ready(dc_id).await?;
-        let handle = self.main.read().await.handle.clone();
-        import_authorization_rpc(&handle, dc_id, auth, self.config.reconnect_timeout).await
-    }
-
     async fn resolve_peer(&self, target: &LinkTarget) -> Result<PeerRefData, ProtocolError> {
         self.resolve_peer_impl(target).await
-    }
-
-    async fn resolve_link(&self, link: &ParsedLink) -> Result<Vec<MessageSummary>, ProtocolError> {
-        let peer = self.resolve_peer(&link.target).await?;
-        if let Some(comment_id) = link.comment_id {
-            let linked_peer = self.get_linked_chat(&peer).await?.ok_or_else(|| {
-                ProtocolError::NotFound("channel has no linked discussion group".to_string())
-            })?;
-            return self.get_messages(&linked_peer, &[comment_id]).await;
-        }
-        self.get_messages(&peer, &[link.message_id]).await
     }
 
     async fn get_messages(

@@ -64,8 +64,8 @@ pub(crate) struct MediaLanePool {
     main_handle: RwLock<SenderPoolHandle>,
     proxy_url: RwLock<Option<Zeroizing<String>>>,
     lanes: RwLock<HashMap<i32, Vec<Arc<MediaLane>>>>,
-    /// Shared with [`crate::GrammersBackend`] so both sides serialize one DC's key setup.
-    auth_locks: Arc<DcLocks>,
+    /// Serializes per-DC auth key setup and cross-DC authorization export/import.
+    auth_locks: DcLocks,
     auth_exported: RwLock<HashSet<i32>>,
     media_auth_exported: RwLock<HashSet<i32>>,
     media_only_disabled: RwLock<HashSet<i32>>,
@@ -78,7 +78,6 @@ impl MediaLanePool {
         session: Arc<TdlSession>,
         main_handle: SenderPoolHandle,
         proxy_url: Option<Zeroizing<String>>,
-        auth_locks: Arc<DcLocks>,
     ) -> Self {
         Self {
             config,
@@ -86,7 +85,7 @@ impl MediaLanePool {
             main_handle: RwLock::new(main_handle),
             proxy_url: RwLock::new(proxy_url),
             lanes: RwLock::new(HashMap::new()),
-            auth_locks,
+            auth_locks: DcLocks::new(),
             auth_exported: RwLock::new(HashSet::new()),
             media_auth_exported: RwLock::new(HashSet::new()),
             media_only_disabled: RwLock::new(HashSet::new()),
@@ -103,7 +102,15 @@ impl MediaLanePool {
         }
     }
 
-    async fn ensure_test_dc_auth_key(
+    pub(crate) async fn ensure_test_dc_auth_key(&self, dc_id: i32) -> Result<(), ProtocolError> {
+        if self.config.test_dc_key.is_none() || self.session.auth_key(dc_id).is_some() {
+            return Ok(());
+        }
+        let _guard = self.auth_locks.lock(dc_id).await;
+        self.ensure_test_dc_auth_key_locked(dc_id, None).await
+    }
+
+    async fn ensure_test_dc_auth_key_locked(
         &self,
         dc_id: i32,
         fallback_addr: Option<SocketAddr>,
@@ -372,7 +379,7 @@ impl MediaLanePool {
         // Pre-authenticate target DC using explicit test RSA key if configured and no auth_key exists yet.
         if self.config.test_dc_key.is_some() && self.session.auth_key(dc_id).is_none() {
             let _guard = self.auth_locks.lock(dc_id).await;
-            self.ensure_test_dc_auth_key(dc_id, Some(pinned_addr))
+            self.ensure_test_dc_auth_key_locked(dc_id, Some(pinned_addr))
                 .await?;
         }
 
@@ -446,7 +453,7 @@ impl MediaLanePool {
         if dc_id != home_dc && !self.auth_exported.read().await.contains(&dc_id) {
             let _guard = self.auth_locks.lock(dc_id).await;
             if !self.auth_exported.read().await.contains(&dc_id) {
-                self.ensure_test_dc_auth_key(dc_id, None).await?;
+                self.ensure_test_dc_auth_key_locked(dc_id, None).await?;
                 let main_handle = self.main_handle.read().await.clone();
                 self.export_and_import_auth(dc_id, &main_handle).await?;
             }
@@ -528,7 +535,7 @@ mod tests {
             },
             None,
         );
-        MediaLanePool::new(cfg, session, main_handle, None, Arc::new(DcLocks::new()))
+        MediaLanePool::new(cfg, session, main_handle, None)
     }
 
     #[tokio::test]

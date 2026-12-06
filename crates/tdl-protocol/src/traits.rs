@@ -2,15 +2,14 @@ use async_trait::async_trait;
 
 use crate::auth::{AuthOutcome, CodeToken, PasswordChallenge, QrLoginStep};
 use crate::error::ProtocolError;
-use crate::links::{LinkTarget, ParsedLink};
+use crate::links::LinkTarget;
 use crate::proxy::ProxyConfig;
 use crate::session::SessionSnapshot;
 use crate::types::{
-    AppConfigHints, CdnRedirectInfo, DcEndpointTable, DialogSummary, DownloadChunk, ExportedAuth,
-    FileLocation, ForumTopicSummary, ForwardRequest, HistoryQuery, LaneLease, MediaPoolMetrics,
-    MediaSummary, MessageSummary, OriginRef, ParticipantFilter, PeerRefData,
-    SendExistingMediaRequest, SendMediaRequest, SendTextRequest, TakeoutConfig, TakeoutSessionId,
-    UserSummary,
+    AppConfigHints, CdnRedirectInfo, DcEndpointTable, DialogSummary, DownloadChunk, FileLocation,
+    ForumTopicSummary, ForwardRequest, HistoryQuery, LaneLease, MediaPoolMetrics, MediaSummary,
+    MessageSummary, OriginRef, ParticipantFilter, PeerRefData, SendExistingMediaRequest,
+    SendMediaRequest, SendTextRequest, TakeoutConfig, TakeoutSessionId, UserSummary,
 };
 
 /// Headless Telegram MTProto backend contract consumed by `tdl-engine`.
@@ -22,23 +21,11 @@ pub trait MtprotoBackend: Send + Sync {
     /// Returns the discovered DC endpoint routing table (primary, `media_only`, `cdn`).
     async fn dc_options(&self) -> Result<DcEndpointTable, ProtocolError>;
 
-    /// Queries `help.getConfig` on `home_dc`, refreshes DC topology, and returns the updated table.
-    async fn refresh_dc_config(&self) -> Result<DcEndpointTable, ProtocolError>;
-
     /// Queries Telegram `appConfig` concurrency hints.
     async fn app_config_hints(&self) -> Result<AppConfigHints, ProtocolError>;
 
-    /// Exports authorization from `home_dc` for `dc_id`.
-    async fn export_auth(&self, dc_id: i32) -> Result<ExportedAuth, ProtocolError>;
-
-    /// Imports authorization onto `dc_id`.
-    async fn import_auth(&self, dc_id: i32, auth: ExportedAuth) -> Result<(), ProtocolError>;
-
     /// Resolves a username, channel ID, or numeric ID into a [`PeerRefData`].
     async fn resolve_peer(&self, target: &LinkTarget) -> Result<PeerRefData, ProtocolError>;
-
-    /// Resolves a parsed Telegram message link into target messages (including grouped/comment context).
-    async fn resolve_link(&self, link: &ParsedLink) -> Result<Vec<MessageSummary>, ProtocolError>;
 
     /// Fetches specific message IDs from `peer`.
     async fn get_messages(

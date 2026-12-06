@@ -685,7 +685,6 @@ fn verify_and_slice_chunk(
         return Ok(DownloadChunk {
             offset,
             bytes: Vec::new(),
-            file_type: "cdn".to_string(),
             mtime: 0,
         });
     }
@@ -697,7 +696,6 @@ fn verify_and_slice_chunk(
     Ok(DownloadChunk {
         offset,
         bytes: full_plaintext,
-        file_type: "cdn".to_string(),
         mtime: 0,
     })
 }
@@ -724,7 +722,6 @@ async fn fetch_from_master_dc(
         tl::enums::upload::File::File(f) => Ok(DownloadChunk {
             offset,
             bytes: f.bytes,
-            file_type: format!("{:?}", f.r#type),
             mtime: f.mtime,
         }),
         tl::enums::upload::File::CdnRedirect(r) => Err(ProtocolError::ProtocolViolation(format!(

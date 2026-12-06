@@ -76,14 +76,12 @@ impl InMemHooks for FaultChunkHook {
                 Ok(DownloadChunk {
                     offset,
                     bytes: out,
-                    file_type: "application/octet-stream".into(),
                     mtime: 0,
                 })
             }
             ChunkFaultMode::WrongOffset { wrong_offset } => Ok(DownloadChunk {
                 offset: *wrong_offset,
                 bytes: vec![0xAA; (limit as usize).min(4096)],
-                file_type: "application/octet-stream".into(),
                 mtime: 0,
             }),
             ChunkFaultMode::BarrierHold {
@@ -98,20 +96,17 @@ impl InMemHooks for FaultChunkHook {
                 Ok(DownloadChunk {
                     offset,
                     bytes: bytes[start..end].to_vec(),
-                    file_type: "application/octet-stream".into(),
                     mtime: 0,
                 })
             }
             ChunkFaultMode::Empty => Ok(DownloadChunk {
                 offset,
                 bytes: Vec::new(),
-                file_type: "application/octet-stream".into(),
                 mtime: 0,
             }),
             ChunkFaultMode::Short { max_len } => Ok(DownloadChunk {
                 offset,
                 bytes: vec![0x5A; (limit as usize).min(*max_len)],
-                file_type: "application/octet-stream".into(),
                 mtime: 0,
             }),
             ChunkFaultMode::Migrate { dc_id } => Err(ProtocolError::FileMigrate { dc_id: *dc_id }),
@@ -346,7 +341,6 @@ impl InMemHooks for MigrateOnceHook {
         Some(Ok(DownloadChunk {
             offset,
             bytes: self.bytes[start..end].to_vec(),
-            file_type: "application/octet-stream".into(),
             mtime: 0,
         }))
     }
@@ -632,7 +626,6 @@ impl InMemHooks for RefreshFloodHook {
         Some(Ok(DownloadChunk {
             offset,
             bytes: self.payload[start..end].to_vec(),
-            file_type: "application/octet-stream".into(),
             mtime: 0,
         }))
     }
@@ -767,7 +760,6 @@ impl InMemHooks for SameSizePayloadSwapHook {
         Some(Ok(DownloadChunk {
             offset,
             bytes: src[start..end].to_vec(),
-            file_type: "application/octet-stream".into(),
             mtime: 0,
         }))
     }

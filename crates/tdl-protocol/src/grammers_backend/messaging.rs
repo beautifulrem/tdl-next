@@ -533,17 +533,7 @@ fn push_unique_id(out: &mut Vec<i32>, id: i32) {
 }
 
 fn tl_peer_matches(peer: &tl::enums::Peer, target: &PeerRefData) -> bool {
-    match peer {
-        tl::enums::Peer::User(u) => {
-            target.kind == crate::types::PeerIdKind::User && u.user_id == target.id
-        }
-        tl::enums::Peer::Chat(c) => {
-            target.kind == crate::types::PeerIdKind::Chat && c.chat_id == target.id
-        }
-        tl::enums::Peer::Channel(ch) => {
-            target.kind == crate::types::PeerIdKind::Channel && ch.channel_id == target.id
-        }
-    }
+    crate::fileref::tl_peer_key(peer) == (target.kind, target.id)
 }
 
 fn collect_update_list_msg_ids(
