@@ -32,7 +32,7 @@ impl GrammersBackend {
             let (entries, total_count, is_slice) = match resp {
                 tl::enums::contacts::Blocked::Blocked(b) => (b.blocked, None, false),
                 tl::enums::contacts::Blocked::Slice(b) => {
-                    (b.blocked, usize::try_from(b.count).ok(), true)
+                    (b.blocked, Some(usize::try_from(b.count).unwrap_or(0)), true)
                 }
             };
             let batch_len = entries.len();
@@ -42,8 +42,13 @@ impl GrammersBackend {
             for tl::enums::PeerBlocked::Blocked(pb) in entries {
                 blocked_peers.insert(peer_key(&pb.peer_id));
             }
-            block_offset =
-                block_offset.saturating_add(i32::try_from(batch_len).unwrap_or(i32::MAX));
+            let Some(next_offset) = i32::try_from(batch_len)
+                .ok()
+                .and_then(|step| block_offset.checked_add(step))
+            else {
+                break;
+            };
+            block_offset = next_offset;
             if !is_slice || total_count.is_some_and(|c| (block_offset as usize) >= c) {
                 break;
             }
@@ -99,7 +104,6 @@ impl GrammersBackend {
             if dialogs.is_empty() {
                 break;
             }
-            raw_dialogs_seen += dialogs.len();
 
             let mut user_map = HashMap::new();
             for u in users {
@@ -115,6 +119,7 @@ impl GrammersBackend {
                 let tl::enums::Dialog::Dialog(d) = dlg else {
                     continue;
                 };
+                raw_dialogs_seen += 1;
                 let summary = dialog_summary_for_peer(&d.peer, d.top_message, &user_map, &chat_map);
                 // Peers missing from the response's users/chats are skipped entirely.
                 let Some(summary) = summary else {
@@ -136,7 +141,13 @@ impl GrammersBackend {
             let Some(last_peer) = last_peer_ref else {
                 break;
             };
-            let next_date = top_message_date(&messages, &last_peer, last_top_msg).unwrap_or(0);
+            // Never reset `offset_date` back to 0 when the trailing dialog's top message is
+            // missing/empty — sending `offset_date = 0` restarts `getDialogs` from page 1.
+            let next_date = match top_message_date(&messages, &last_peer, last_top_msg) {
+                Some(date) => date,
+                None if offset_date > 0 => offset_date,
+                None => break,
+            };
             let next_id = last_top_msg;
             if !seen_cursors.insert((next_date, next_id, last_peer.kind, last_peer.id)) {
                 break;
@@ -311,7 +322,7 @@ impl GrammersBackend {
                     self.config.reconnect_timeout,
                 )
                 .await?;
-                push_new_users(full.users, &mut seen_user_ids, &mut out);
+                filter_chat_users(full, &filter, &mut seen_user_ids, &mut out);
             }
             PeerIdKind::User => {}
         }
@@ -443,6 +454,63 @@ fn push_new_users(
                 is_bot: user.bot,
             });
         }
+    }
+}
+
+/// Applies `ParticipantFilter` client-side to a basic group's `messages.getFullChat` response.
+fn filter_chat_users(
+    full: tl::types::messages::ChatFull,
+    filter: &ParticipantFilter,
+    seen_user_ids: &mut HashSet<i64>,
+    out: &mut Vec<UserSummary>,
+) {
+    let mut users = Vec::new();
+    push_new_users(full.users, seen_user_ids, &mut users);
+    match filter {
+        ParticipantFilter::Default | ParticipantFilter::Recent => out.extend(users),
+        ParticipantFilter::Admins => {
+            let admin_ids: HashSet<i64> = match full.full_chat {
+                tl::enums::ChatFull::Full(chat_full) => match chat_full.participants {
+                    tl::enums::ChatParticipants::Participants(p) => p
+                        .participants
+                        .into_iter()
+                        .filter_map(|part| match part {
+                            tl::enums::ChatParticipant::Creator(c) => Some(c.user_id),
+                            tl::enums::ChatParticipant::Admin(a) => Some(a.user_id),
+                            tl::enums::ChatParticipant::Participant(_) => None,
+                        })
+                        .collect(),
+                    tl::enums::ChatParticipants::Forbidden(_) => HashSet::new(),
+                },
+                _ => HashSet::new(),
+            };
+            out.extend(users.into_iter().filter(|u| admin_ids.contains(&u.id)));
+        }
+        ParticipantFilter::Bots => {
+            out.extend(users.into_iter().filter(|u| u.is_bot));
+        }
+        ParticipantFilter::Search { query } => {
+            let needle = query.trim().to_lowercase();
+            if needle.is_empty() {
+                out.extend(users);
+            } else {
+                out.extend(users.into_iter().filter(|u| {
+                    u.username
+                        .as_deref()
+                        .is_some_and(|s| s.to_lowercase().contains(&needle))
+                        || u.first_name
+                            .as_deref()
+                            .is_some_and(|s| s.to_lowercase().contains(&needle))
+                        || u.last_name
+                            .as_deref()
+                            .is_some_and(|s| s.to_lowercase().contains(&needle))
+                        || u.phone
+                            .as_deref()
+                            .is_some_and(|s| s.to_lowercase().contains(&needle))
+                }));
+            }
+        }
+        ParticipantFilter::Kicked { .. } | ParticipantFilter::Banned { .. } => {}
     }
 }
 

@@ -114,8 +114,12 @@ impl ProtocolError {
                 Self::migrate_or_violation(err, |dc_id| Self::NetworkMigrate { dc_id })
             }
             "USER_MIGRATE" => Self::migrate_or_violation(err, |dc_id| Self::UserMigrate { dc_id }),
-            "FILE_REFERENCE_EXPIRED" => Self::FileReferenceExpired,
-            name if name.starts_with("FILE_REFERENCE_") && name.ends_with("_INVALID") => {
+            "FILE_REFERENCE_EXPIRED" | "FILE_REFERENCE_EMPTY" => Self::FileReferenceExpired,
+            name if name.starts_with("FILE_REFERENCE_")
+                && (name.ends_with("_EXPIRED")
+                    || name.ends_with("_INVALID")
+                    || name.ends_with("_EMPTY")) =>
+            {
                 Self::FileReferenceExpired
             }
             "AUTH_KEY_DUPLICATED" => Self::AuthKeyDuplicated,
@@ -282,5 +286,20 @@ mod tests {
             ProtocolError::from_rpc_error(&rpc(500, "INTERNAL")),
             ProtocolError::ProtocolViolation(_)
         ));
+        for name in [
+            "FILE_REFERENCE_EXPIRED",
+            "FILE_REFERENCE_EMPTY",
+            "FILE_REFERENCE_0_EMPTY",
+            "FILE_REFERENCE_1_EXPIRED",
+            "FILE_REFERENCE_2_INVALID",
+        ] {
+            assert!(
+                matches!(
+                    ProtocolError::from_rpc_error(&rpc(400, name)),
+                    ProtocolError::FileReferenceExpired
+                ),
+                "{name} must map to FileReferenceExpired"
+            );
+        }
     }
 }

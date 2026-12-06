@@ -495,21 +495,7 @@ fn extract_media(media: &tl::enums::MessageMedia, origin: OriginRef) -> Option<M
             let Some(tl::enums::Photo::Photo(photo)) = &photo_wrap.photo else {
                 return None;
             };
-            let (thumb_size, size) = photo
-                .sizes
-                .iter()
-                .rev()
-                .find_map(|s| match s {
-                    tl::enums::PhotoSize::Size(ps) => {
-                        Some((ps.r#type.clone(), u64::try_from(ps.size).ok()))
-                    }
-                    tl::enums::PhotoSize::Progressive(ps) => Some((
-                        ps.r#type.clone(),
-                        ps.sizes.last().copied().and_then(|v| u64::try_from(v).ok()),
-                    )),
-                    _ => None,
-                })
-                .unwrap_or_else(|| ("w".to_string(), None));
+            let (thumb_size, size) = select_largest_photo_size(&photo.sizes);
 
             Some(MediaSummary {
                 file_name: Some(format!("photo_{}.jpg", photo.id)),
@@ -529,6 +515,51 @@ fn extract_media(media: &tl::enums::MessageMedia, origin: OriginRef) -> Option<M
         }
         _ => None,
     }
+}
+
+fn select_largest_photo_size(sizes: &[tl::enums::PhotoSize]) -> (String, Option<u64>) {
+    let mut best: Option<(u64, u64, String, Option<u64>)> = None;
+    let mut cached_best: Option<(u64, u64, String, Option<u64>)> = None;
+
+    for entry in sizes {
+        match entry {
+            tl::enums::PhotoSize::Size(ps) => {
+                let area = u64::try_from(ps.w)
+                    .unwrap_or(0)
+                    .saturating_mul(u64::try_from(ps.h).unwrap_or(0));
+                let byte_size = u64::try_from(ps.size).ok();
+                let key = (area, byte_size.unwrap_or(0));
+                if best.as_ref().is_none_or(|b| key > (b.0, b.1)) {
+                    best = Some((key.0, key.1, ps.r#type.clone(), byte_size));
+                }
+            }
+            tl::enums::PhotoSize::Progressive(ps) => {
+                let area = u64::try_from(ps.w)
+                    .unwrap_or(0)
+                    .saturating_mul(u64::try_from(ps.h).unwrap_or(0));
+                let byte_size = ps.sizes.iter().filter_map(|&v| u64::try_from(v).ok()).max();
+                let key = (area, byte_size.unwrap_or(0));
+                if best.as_ref().is_none_or(|b| key > (b.0, b.1)) {
+                    best = Some((key.0, key.1, ps.r#type.clone(), byte_size));
+                }
+            }
+            tl::enums::PhotoSize::PhotoCachedSize(ps) => {
+                let area = u64::try_from(ps.w)
+                    .unwrap_or(0)
+                    .saturating_mul(u64::try_from(ps.h).unwrap_or(0));
+                let byte_size = u64::try_from(ps.bytes.len()).ok();
+                let key = (area, byte_size.unwrap_or(0));
+                if cached_best.as_ref().is_none_or(|b| key > (b.0, b.1)) {
+                    cached_best = Some((key.0, key.1, ps.r#type.clone(), byte_size));
+                }
+            }
+            _ => {}
+        }
+    }
+
+    best.or(cached_best)
+        .map(|(_, _, t, sz)| (t, sz))
+        .unwrap_or_else(|| ("w".to_string(), None))
 }
 
 #[cfg(test)]
@@ -621,5 +652,40 @@ mod tests {
         ];
         let encoded = to_tl_entities(&with_unknown);
         assert_eq!(encoded.len(), 1);
+    }
+
+    #[test]
+    fn select_largest_photo_size_prefers_max_area_and_falls_back_to_cached() {
+        let unsorted = vec![
+            tl::enums::PhotoSize::Size(tl::types::PhotoSize {
+                r#type: "y".to_string(),
+                w: 1280,
+                h: 720,
+                size: 50_000,
+            }),
+            tl::enums::PhotoSize::Size(tl::types::PhotoSize {
+                r#type: "s".to_string(),
+                w: 100,
+                h: 100,
+                size: 1_500,
+            }),
+        ];
+        assert_eq!(
+            select_largest_photo_size(&unsorted),
+            ("y".to_string(), Some(50_000))
+        );
+
+        let cached_only = vec![tl::enums::PhotoSize::PhotoCachedSize(
+            tl::types::PhotoCachedSize {
+                r#type: "m".to_string(),
+                w: 320,
+                h: 240,
+                bytes: vec![0u8; 42],
+            },
+        )];
+        assert_eq!(
+            select_largest_photo_size(&cached_only),
+            ("m".to_string(), Some(42))
+        );
     }
 }

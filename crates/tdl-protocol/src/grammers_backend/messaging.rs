@@ -78,10 +78,12 @@ impl GrammersBackend {
     async fn invoke_updates<R: tl::RemoteCall<Return = tl::enums::Updates>>(
         &self,
         req: &R,
+        target: &PeerRefData,
+        random_ids: &[i64],
     ) -> Result<Vec<i32>, ProtocolError> {
         let updates = self.invoke_home(req).await?;
         let mut sent_ids = Vec::new();
-        collect_update_msg_ids(updates, &mut sent_ids);
+        collect_update_msg_ids(updates, target, random_ids, &mut sent_ids);
         Ok(sent_ids)
     }
 
@@ -92,31 +94,36 @@ impl GrammersBackend {
         let peer = to_input_peer(&req.target);
         let reply_to = build_input_reply_to(req.reply_to_msg_id, req.reply_to_topic_id);
         let entities = (!req.entities.is_empty()).then(|| to_tl_entities(&req.entities));
+        let random_id = next_random_i64()?;
 
-        self.invoke_updates(&tl::functions::messages::SendMessage {
-            no_webpage: req.no_webpage,
-            silent: req.silent,
-            background: false,
-            clear_draft: false,
-            noforwards: false,
-            update_stickersets_order: false,
-            invert_media: false,
-            allow_paid_floodskip: false,
-            peer,
-            reply_to,
-            message: req.text,
-            random_id: next_random_i64()?,
-            reply_markup: None,
-            entities,
-            schedule_date: None,
-            send_as: None,
-            quick_reply_shortcut: None,
-            effect: None,
-            allow_paid_stars: None,
-            suggested_post: None,
-            schedule_repeat_period: None,
-            rich_message: None,
-        })
+        self.invoke_updates(
+            &tl::functions::messages::SendMessage {
+                no_webpage: req.no_webpage,
+                silent: req.silent,
+                background: false,
+                clear_draft: false,
+                noforwards: false,
+                update_stickersets_order: false,
+                invert_media: false,
+                allow_paid_floodskip: false,
+                peer,
+                reply_to,
+                message: req.text,
+                random_id,
+                reply_markup: None,
+                entities,
+                schedule_date: None,
+                send_as: None,
+                quick_reply_shortcut: None,
+                effect: None,
+                allow_paid_stars: None,
+                suggested_post: None,
+                schedule_repeat_period: None,
+                rich_message: None,
+            },
+            &req.target,
+            &[random_id],
+        )
         .await
     }
 
@@ -168,48 +175,61 @@ impl GrammersBackend {
 
         if items.len() > 1 {
             let multi_media = self.prepare_album_items(&peer, items).await?;
-            self.invoke_updates(&tl::functions::messages::SendMultiMedia {
-                silent,
-                background: false,
-                clear_draft: false,
-                noforwards: false,
-                update_stickersets_order: false,
-                invert_media: false,
-                allow_paid_floodskip: false,
-                peer,
-                reply_to,
-                multi_media,
-                schedule_date: None,
-                send_as: None,
-                quick_reply_shortcut: None,
-                effect: None,
-                allow_paid_stars: None,
-            })
+            let random_ids: Vec<i64> = multi_media
+                .iter()
+                .map(|tl::enums::InputSingleMedia::Media(m)| m.random_id)
+                .collect();
+            self.invoke_updates(
+                &tl::functions::messages::SendMultiMedia {
+                    silent,
+                    background: false,
+                    clear_draft: false,
+                    noforwards: false,
+                    update_stickersets_order: false,
+                    invert_media: false,
+                    allow_paid_floodskip: false,
+                    peer,
+                    reply_to,
+                    multi_media,
+                    schedule_date: None,
+                    send_as: None,
+                    quick_reply_shortcut: None,
+                    effect: None,
+                    allow_paid_stars: None,
+                },
+                target,
+                &random_ids,
+            )
             .await
         } else if let Some(item) = items.into_iter().next() {
-            self.invoke_updates(&tl::functions::messages::SendMedia {
-                silent,
-                background: false,
-                clear_draft: false,
-                noforwards: false,
-                update_stickersets_order: false,
-                invert_media: false,
-                allow_paid_floodskip: false,
-                peer,
-                reply_to,
-                media: item.media,
-                message: item.caption,
-                random_id: next_random_i64()?,
-                reply_markup: None,
-                entities: item.entities,
-                schedule_date: None,
-                send_as: None,
-                quick_reply_shortcut: None,
-                effect: None,
-                allow_paid_stars: None,
-                suggested_post: None,
-                schedule_repeat_period: None,
-            })
+            let random_id = next_random_i64()?;
+            self.invoke_updates(
+                &tl::functions::messages::SendMedia {
+                    silent,
+                    background: false,
+                    clear_draft: false,
+                    noforwards: false,
+                    update_stickersets_order: false,
+                    invert_media: false,
+                    allow_paid_floodskip: false,
+                    peer,
+                    reply_to,
+                    media: item.media,
+                    message: item.caption,
+                    random_id,
+                    reply_markup: None,
+                    entities: item.entities,
+                    schedule_date: None,
+                    send_as: None,
+                    quick_reply_shortcut: None,
+                    effect: None,
+                    allow_paid_stars: None,
+                    suggested_post: None,
+                    schedule_repeat_period: None,
+                },
+                target,
+                &[random_id],
+            )
             .await
         } else {
             Ok(Vec::new())
@@ -274,30 +294,35 @@ impl GrammersBackend {
         for _ in &req.message_ids {
             random_id.push(next_random_i64()?);
         }
-        self.invoke_updates(&tl::functions::messages::ForwardMessages {
-            silent: req.silent,
-            background: false,
-            with_my_score: false,
-            drop_author: req.drop_author,
-            drop_media_captions: req.drop_captions,
-            noforwards: false,
-            from_ephemeral: false,
-            allow_paid_floodskip: false,
-            from_peer: to_input_peer(&req.from),
-            id: req.message_ids,
-            random_id,
-            to_peer: to_input_peer(&req.to),
-            top_msg_id: req.reply_to_topic_id.filter(|&id| id > 0),
-            reply_to: None,
-            schedule_date: None,
-            send_as: None,
-            quick_reply_shortcut: None,
-            effect: None,
-            video_timestamp: None,
-            allow_paid_stars: None,
-            suggested_post: None,
-            schedule_repeat_period: None,
-        })
+        let sent_random_ids = random_id.clone();
+        self.invoke_updates(
+            &tl::functions::messages::ForwardMessages {
+                silent: req.silent,
+                background: false,
+                with_my_score: false,
+                drop_author: req.drop_author,
+                drop_media_captions: req.drop_captions,
+                noforwards: false,
+                from_ephemeral: false,
+                allow_paid_floodskip: false,
+                from_peer: to_input_peer(&req.from),
+                id: req.message_ids,
+                random_id,
+                to_peer: to_input_peer(&req.to),
+                top_msg_id: req.reply_to_topic_id.filter(|&id| id > 0),
+                reply_to: None,
+                schedule_date: None,
+                send_as: None,
+                quick_reply_shortcut: None,
+                effect: None,
+                video_timestamp: None,
+                allow_paid_stars: None,
+                suggested_post: None,
+                schedule_repeat_period: None,
+            },
+            &req.to,
+            &sent_random_ids,
+        )
         .await
     }
 }
@@ -507,29 +532,82 @@ fn push_unique_id(out: &mut Vec<i32>, id: i32) {
     }
 }
 
-fn collect_update_list_msg_ids(updates: Vec<tl::enums::Update>, out: &mut Vec<i32>) {
+fn tl_peer_matches(peer: &tl::enums::Peer, target: &PeerRefData) -> bool {
+    match peer {
+        tl::enums::Peer::User(u) => {
+            target.kind == crate::types::PeerIdKind::User && u.user_id == target.id
+        }
+        tl::enums::Peer::Chat(c) => {
+            target.kind == crate::types::PeerIdKind::Chat && c.chat_id == target.id
+        }
+        tl::enums::Peer::Channel(ch) => {
+            target.kind == crate::types::PeerIdKind::Channel && ch.channel_id == target.id
+        }
+    }
+}
+
+fn collect_update_list_msg_ids(
+    updates: Vec<tl::enums::Update>,
+    target: &PeerRefData,
+    random_ids: &[i64],
+    out: &mut Vec<i32>,
+) {
+    let mut by_random_id = Vec::new();
+    let mut by_target_peer = Vec::new();
+    let mut zero_random_ids = Vec::new();
+
     for upd in updates {
         match upd {
-            tl::enums::Update::MessageId(m) => push_unique_id(out, m.id),
+            tl::enums::Update::MessageId(m) => {
+                if random_ids.contains(&m.random_id) {
+                    push_unique_id(&mut by_random_id, m.id);
+                } else if m.random_id == 0 {
+                    push_unique_id(&mut zero_random_ids, m.id);
+                }
+            }
             tl::enums::Update::NewMessage(m) => {
-                if let tl::enums::Message::Message(inner) = m.message {
-                    push_unique_id(out, inner.id);
+                if let tl::enums::Message::Message(inner) = m.message
+                    && tl_peer_matches(&inner.peer_id, target)
+                {
+                    push_unique_id(&mut by_target_peer, inner.id);
                 }
             }
             tl::enums::Update::NewChannelMessage(m) => {
-                if let tl::enums::Message::Message(inner) = m.message {
-                    push_unique_id(out, inner.id);
+                if let tl::enums::Message::Message(inner) = m.message
+                    && tl_peer_matches(&inner.peer_id, target)
+                {
+                    push_unique_id(&mut by_target_peer, inner.id);
                 }
             }
             _ => {}
         }
     }
+
+    let chosen = if !by_random_id.is_empty() {
+        by_random_id
+    } else if !by_target_peer.is_empty() {
+        by_target_peer
+    } else {
+        zero_random_ids
+    };
+    for id in chosen {
+        push_unique_id(out, id);
+    }
 }
 
-fn collect_update_msg_ids(updates: tl::enums::Updates, out: &mut Vec<i32>) {
+fn collect_update_msg_ids(
+    updates: tl::enums::Updates,
+    target: &PeerRefData,
+    random_ids: &[i64],
+    out: &mut Vec<i32>,
+) {
     match updates {
-        tl::enums::Updates::Updates(u) => collect_update_list_msg_ids(u.updates, out),
-        tl::enums::Updates::Combined(u) => collect_update_list_msg_ids(u.updates, out),
+        tl::enums::Updates::Updates(u) => {
+            collect_update_list_msg_ids(u.updates, target, random_ids, out)
+        }
+        tl::enums::Updates::Combined(u) => {
+            collect_update_list_msg_ids(u.updates, target, random_ids, out)
+        }
         tl::enums::Updates::UpdateShortMessage(m) => push_unique_id(out, m.id),
         tl::enums::Updates::UpdateShortChatMessage(m) => push_unique_id(out, m.id),
         tl::enums::Updates::UpdateShortSentMessage(m) => push_unique_id(out, m.id),
@@ -542,4 +620,133 @@ fn next_random_i64() -> Result<i64, ProtocolError> {
     getrandom::fill(&mut buf)
         .map_err(|e| ProtocolError::ProtocolViolation(format!("RNG failed: {e}")))?;
     Ok(i64::from_le_bytes(buf))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::types::PeerIdKind;
+
+    fn bare_msg(id: i32, peer_id: tl::enums::Peer) -> tl::enums::Message {
+        tl::enums::Message::Message(tl::types::Message {
+            out: false,
+            mentioned: false,
+            media_unread: false,
+            silent: false,
+            post: false,
+            from_scheduled: false,
+            legacy: false,
+            edit_hide: false,
+            pinned: false,
+            noforwards: false,
+            invert_media: false,
+            offline: false,
+            video_processing_pending: false,
+            paid_suggested_post_stars: false,
+            paid_suggested_post_ton: false,
+            id,
+            from_id: None,
+            from_boosts_applied: None,
+            saved_peer_id: None,
+            peer_id,
+            fwd_from: None,
+            via_bot_id: None,
+            via_business_bot_id: None,
+            reply_to: None,
+            date: 100,
+            message: String::new(),
+            media: None,
+            reply_markup: None,
+            entities: None,
+            views: None,
+            forwards: None,
+            replies: None,
+            edit_date: None,
+            post_author: None,
+            grouped_id: None,
+            reactions: None,
+            restriction_reason: None,
+            ttl_period: None,
+            quick_reply_shortcut_id: None,
+            effect: None,
+            factcheck: None,
+            report_delivery_until_date: None,
+            paid_message_stars: None,
+            suggested_post: None,
+            schedule_repeat_period: None,
+            summary_from_language: None,
+            from_rank: None,
+            guestchat_via_from: None,
+            rich_message: None,
+        })
+    }
+
+    #[test]
+    fn collect_update_msg_ids_ignores_unrelated_bundled_messages() {
+        let target = PeerRefData {
+            id: 42,
+            kind: PeerIdKind::Channel,
+            access_hash: Some(99),
+        };
+        let updates = tl::enums::Updates::Updates(tl::types::Updates {
+            updates: vec![
+                tl::enums::Update::MessageId(tl::types::UpdateMessageId {
+                    id: 777,
+                    random_id: 12345,
+                }),
+                tl::enums::Update::NewMessage(tl::types::UpdateNewMessage {
+                    message: bare_msg(
+                        999,
+                        tl::enums::Peer::User(tl::types::PeerUser { user_id: 555 }),
+                    ),
+                    pts: 1,
+                    pts_count: 1,
+                }),
+                tl::enums::Update::NewChannelMessage(tl::types::UpdateNewChannelMessage {
+                    message: bare_msg(
+                        888,
+                        tl::enums::Peer::Channel(tl::types::PeerChannel { channel_id: 42 }),
+                    ),
+                    pts: 2,
+                    pts_count: 1,
+                }),
+            ],
+            users: Vec::new(),
+            chats: Vec::new(),
+            date: 100,
+            seq: 1,
+        });
+        let mut ids = Vec::new();
+        collect_update_msg_ids(updates, &target, &[12345], &mut ids);
+        assert_eq!(ids, vec![777]);
+
+        // Without matching random_id, peer-scoped NewChannelMessage wins over unrelated chat.
+        let peer_only = tl::enums::Updates::Updates(tl::types::Updates {
+            updates: vec![
+                tl::enums::Update::NewMessage(tl::types::UpdateNewMessage {
+                    message: bare_msg(
+                        999,
+                        tl::enums::Peer::User(tl::types::PeerUser { user_id: 555 }),
+                    ),
+                    pts: 1,
+                    pts_count: 1,
+                }),
+                tl::enums::Update::NewChannelMessage(tl::types::UpdateNewChannelMessage {
+                    message: bare_msg(
+                        888,
+                        tl::enums::Peer::Channel(tl::types::PeerChannel { channel_id: 42 }),
+                    ),
+                    pts: 2,
+                    pts_count: 1,
+                }),
+            ],
+            users: Vec::new(),
+            chats: Vec::new(),
+            date: 100,
+            seq: 1,
+        });
+        let mut peer_ids = Vec::new();
+        collect_update_msg_ids(peer_only, &target, &[54321], &mut peer_ids);
+        assert_eq!(peer_ids, vec![888]);
+    }
 }

@@ -35,11 +35,15 @@ impl GrammersBackend {
             })
             .await?;
         Ok(unwrap_chats(res).into_iter().find_map(|chat| match chat {
-            tl::enums::Chat::Channel(ch) if ch.id == ch_id => Some(PeerRefData {
-                id: ch.id,
-                kind: PeerIdKind::Channel,
-                access_hash: ch.access_hash,
-            }),
+            tl::enums::Chat::Channel(ch)
+                if ch.id == ch_id && !ch.min && ch.access_hash.is_some() =>
+            {
+                Some(PeerRefData {
+                    id: ch.id,
+                    kind: PeerIdKind::Channel,
+                    access_hash: ch.access_hash,
+                })
+            }
             _ => None,
         }))
     }
@@ -68,11 +72,13 @@ impl GrammersBackend {
             })
             .await?;
         Ok(users.into_iter().find_map(|entry| match entry {
-            tl::enums::User::User(u) if u.id == user_id => Some(PeerRefData {
-                id: u.id,
-                kind: PeerIdKind::User,
-                access_hash: u.access_hash,
-            }),
+            tl::enums::User::User(u) if u.id == user_id && !u.min && u.access_hash.is_some() => {
+                Some(PeerRefData {
+                    id: u.id,
+                    kind: PeerIdKind::User,
+                    access_hash: u.access_hash,
+                })
+            }
             _ => None,
         }))
     }
