@@ -5,7 +5,7 @@ use std::sync::Arc;
 use std::time::{Duration, UNIX_EPOCH};
 
 use bytes::Bytes;
-use tdl_core::ChunkBitmap;
+use tdl_core::{ByteRange, ChunkBitmap};
 use tdl_storage::compute_part_header_crc32;
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc, oneshot};
 
@@ -70,6 +70,34 @@ impl HeaderTracker {
         }
     }
 
+    fn seed_ranges_from_existing(
+        &mut self,
+        file: &mut File,
+        part_str: &str,
+        ranges: &[ByteRange],
+    ) -> Result<(), EngineError> {
+        if self.header_len == 0 || ranges.is_empty() {
+            return Ok(());
+        }
+        let header_end = self.header_len as u64;
+        for range in ranges {
+            let start = range.start;
+            let end = range.end.min(header_end);
+            if start >= end {
+                continue;
+            }
+            file.seek(SeekFrom::Start(start))
+                .map_err(|e| EngineError::from_io_with_path(part_str, e))?;
+            file.read_exact(&mut self.buf[start as usize..end as usize])
+                .map_err(|e| EngineError::from_io_with_path(part_str, e))?;
+            self.bitmap.mark_range_done(start, end - start);
+        }
+        if self.bitmap.is_complete() {
+            self.computed_crc = Some(compute_part_header_crc32(&self.buf));
+        }
+        Ok(())
+    }
+
     fn observe_write(&mut self, offset: u64, data: &[u8]) -> Option<u32> {
         if self.header_len == 0 || offset >= self.header_len as u64 || data.is_empty() {
             return self.computed_crc;
@@ -128,10 +156,14 @@ pub struct BoundedDiskWriter {
 
 /// Controls whether [`BoundedDiskWriter`] opens an existing `.part` file for resume or creates
 /// a fresh staging file.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 pub(crate) enum StagingOpenMode {
     Fresh,
-    Resume { header_seeded: bool, min_len: u64 },
+    Resume {
+        /// Completed byte ranges intersecting `[0..total_size.min(4096))`.
+        header_ranges: Vec<ByteRange>,
+        min_len: u64,
+    },
 }
 
 impl BoundedDiskWriter {
@@ -143,9 +175,17 @@ impl BoundedDiskWriter {
         cfg: &DiskIoConfig,
     ) -> Result<Self, EngineError> {
         let mode = if resume {
+            let header_end = total_size.min(4096);
             StagingOpenMode::Resume {
-                header_seeded: true,
-                min_len: 0,
+                header_ranges: if header_end > 0 {
+                    vec![ByteRange {
+                        start: 0,
+                        end: header_end,
+                    }]
+                } else {
+                    Vec::new()
+                },
+                min_len: header_end,
             }
         } else {
             StagingOpenMode::Fresh
@@ -408,29 +448,36 @@ fn open_staging_file(
     let mut header = HeaderTracker::new(total_size);
     let file = match mode {
         StagingOpenMode::Resume {
-            header_seeded,
+            header_ranges,
             min_len,
         } => match std::fs::symlink_metadata(part_p) {
             Ok(meta) => {
                 ensure_regular_staging_file(&meta, part_p)?;
-                if meta.len() < min_len {
-                    return Err(EngineError::Integrity(format!(
-                        "resume staging file '{part_str}' truncated ({} < {min_len} bytes)",
-                        meta.len()
-                    )));
-                }
                 let mut f = OpenOptions::new()
                     .read(true)
                     .write(true)
                     .open(part_p)
                     .map_err(|e| EngineError::from_io_with_path(&part_str, e))?;
-                if total_size > 0 && meta.len() != total_size {
+                let fd_meta = f
+                    .metadata()
+                    .map_err(|e| EngineError::from_io_with_path(&part_str, e))?;
+                ensure_regular_staging_file(&fd_meta, part_p)?;
+                let fd_len = fd_meta.len();
+                if fd_len < min_len {
+                    return Err(EngineError::Integrity(format!(
+                        "resume staging file '{part_str}' truncated ({fd_len} < {min_len} bytes)"
+                    )));
+                }
+                if total_size > 0 && fd_len > total_size {
+                    return Err(EngineError::Integrity(format!(
+                        "resume staging file '{part_str}' exceeds expected size ({fd_len} > {total_size} bytes)"
+                    )));
+                }
+                if total_size > 0 && fd_len < total_size {
                     f.set_len(total_size)
                         .map_err(|e| EngineError::from_io_with_path(&part_str, e))?;
                 }
-                if header_seeded {
-                    header.seed_from_existing(&mut f);
-                }
+                header.seed_ranges_from_existing(&mut f, &part_str, &header_ranges)?;
                 f
             }
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
@@ -604,7 +651,7 @@ mod tests {
             paths,
             8192,
             StagingOpenMode::Resume {
-                header_seeded: false,
+                header_ranges: Vec::new(),
                 min_len: 8192,
             },
             &cfg,
@@ -629,7 +676,62 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn resume_open_fails_closed_when_part_is_missing_or_truncated() {
+    async fn partial_header_resume_computes_crc_when_remaining_header_bytes_arrive() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let paths = resolve_download_paths(
+            dir.path(),
+            Path::new("precise_partial_header.bin"),
+            TransferId::new(),
+            false,
+        )
+        .expect("resolve");
+        let cfg = DiskIoConfig::default();
+
+        // Simulate Precise1KiB resume where [0..2048) is already on disk and [2048..4096) is missing.
+        let mut disk_part = vec![0u8; 8192];
+        disk_part[..2048].fill(0x11);
+        std::fs::write(paths.part_path.as_path(), &disk_part).expect("seed partial header");
+
+        let writer = BoundedDiskWriter::open_with_mode(
+            paths,
+            8192,
+            StagingOpenMode::Resume {
+                header_ranges: vec![ByteRange {
+                    start: 0,
+                    end: 2048,
+                }],
+                min_len: 2048,
+            },
+            &cfg,
+        )
+        .await
+        .expect("open resumed");
+
+        let tail_crc = writer
+            .write_chunk(4096, Bytes::from(vec![0x99; 4096]))
+            .await
+            .expect("write tail");
+        assert_eq!(
+            tail_crc, None,
+            "partial header must not emit a CRC until [2048..4096) arrives"
+        );
+
+        let second_half = vec![0x22; 2048];
+        let completed_crc = writer
+            .write_chunk(2048, Bytes::from(second_half.clone()))
+            .await
+            .expect("write second half of header");
+        let mut expected_header = vec![0x11; 2048];
+        expected_header.extend_from_slice(&second_half);
+        assert_eq!(
+            completed_crc,
+            Some(compute_part_header_crc32(&expected_header))
+        );
+        writer.close().await;
+    }
+
+    #[tokio::test]
+    async fn resume_open_fails_closed_when_part_is_missing_truncated_or_oversized() {
         let dir = tempfile::tempdir().expect("tempdir");
         let paths = resolve_download_paths(
             dir.path(),
@@ -645,7 +747,10 @@ mod tests {
             paths.clone(),
             8192,
             StagingOpenMode::Resume {
-                header_seeded: true,
+                header_ranges: vec![ByteRange {
+                    start: 0,
+                    end: 4096,
+                }],
                 min_len: 4096,
             },
             &cfg,
@@ -661,7 +766,10 @@ mod tests {
             paths.clone(),
             8192,
             StagingOpenMode::Resume {
-                header_seeded: true,
+                header_ranges: vec![ByteRange {
+                    start: 0,
+                    end: 4096,
+                }],
                 min_len: 4096,
             },
             &cfg,
@@ -674,6 +782,30 @@ mod tests {
                 .expect("meta")
                 .len(),
             1024
+        );
+
+        // Oversized `.part` exceeding total_size must fail closed without silently truncating.
+        std::fs::write(paths.part_path.as_path(), vec![0xBB; 12_288]).expect("write oversized");
+        let oversized_err = BoundedDiskWriter::open_with_mode(
+            paths.clone(),
+            8192,
+            StagingOpenMode::Resume {
+                header_ranges: vec![ByteRange {
+                    start: 0,
+                    end: 4096,
+                }],
+                min_len: 4096,
+            },
+            &cfg,
+        )
+        .await
+        .expect_err("oversized .part must error on resume");
+        assert!(matches!(oversized_err, EngineError::Integrity(_)));
+        assert_eq!(
+            std::fs::metadata(paths.part_path.as_path())
+                .expect("meta")
+                .len(),
+            12_288
         );
     }
 }

@@ -151,10 +151,22 @@ impl TransferKernel {
         let has_resume = resumed_bytes > 0 && !req.restart;
         let open_mode = if has_resume {
             let min_len = task.bitmap.ranges().last().map_or(0, |r| r.end);
-            let header_seeded =
-                total_size > 0 && task.bitmap.contains_range(0, total_size.min(4096));
+            let header_end = total_size.min(4096);
+            let header_ranges = if header_end > 0 {
+                task.bitmap
+                    .ranges()
+                    .iter()
+                    .filter(|r| r.start < header_end)
+                    .map(|r| tdl_core::ByteRange {
+                        start: r.start,
+                        end: r.end.min(header_end),
+                    })
+                    .collect()
+            } else {
+                Vec::new()
+            };
             StagingOpenMode::Resume {
-                header_seeded,
+                header_ranges,
                 min_len,
             }
         } else {
