@@ -276,9 +276,9 @@ async fn probe_connectivity_diagnostics(engine: &EngineHandle) -> ConnectivityDi
     match engine.backend().dc_options().await {
         Ok(table) => ConnectivityDiagnostics {
             home_dc,
-            primary_dc_count: table.primary_v4.len().max(table.primary_v6.len()),
-            media_only_dc_count: table.media_only_v4.len().max(table.media_only_v6.len()),
-            cdn_dc_count: table.cdn_v4.len().max(table.cdn_v6.len()),
+            primary_dc_count: distinct_dc_count(&table.primary_v4, &table.primary_v6),
+            media_only_dc_count: distinct_dc_count(&table.media_only_v4, &table.media_only_v6),
+            cdn_dc_count: distinct_dc_count(&table.cdn_v4, &table.cdn_v6),
             dc_options_ok: true,
             dc_options_error: None,
         },
@@ -291,6 +291,13 @@ async fn probe_connectivity_diagnostics(engine: &EngineHandle) -> ConnectivityDi
             dc_options_error: Some(e.to_string()),
         },
     }
+}
+
+fn distinct_dc_count(
+    v4: &std::collections::HashMap<i32, std::net::SocketAddr>,
+    v6: &std::collections::HashMap<i32, std::net::SocketAddr>,
+) -> usize {
+    v4.len() + v6.keys().filter(|k| !v4.contains_key(*k)).count()
 }
 
 /// Formats a [`DoctorReport`] as plain human-readable text without ANSI escapes or secrets.
@@ -369,5 +376,22 @@ fn redact_url_credentials(raw: &str) -> String {
             parsed.to_string()
         }
         _ => raw.to_string(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::HashMap;
+    use std::net::SocketAddr;
+
+    use super::*;
+
+    #[test]
+    fn distinct_dc_count_unions_v4_and_v6_dc_ids() {
+        let v4_addr: SocketAddr = "149.154.167.50:443".parse().expect("v4");
+        let v6_addr: SocketAddr = "[2001:67c:4e8:f002::a]:443".parse().expect("v6");
+        let v4 = HashMap::from([(1, v4_addr), (2, v4_addr)]);
+        let v6 = HashMap::from([(2, v6_addr), (4, v6_addr), (5, v6_addr)]);
+        assert_eq!(distinct_dc_count(&v4, &v6), 4);
     }
 }
