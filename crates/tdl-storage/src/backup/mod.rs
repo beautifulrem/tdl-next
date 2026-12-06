@@ -1,6 +1,6 @@
 mod codec;
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::fmt;
 
 use serde::{Deserialize, Serialize};
@@ -354,8 +354,31 @@ fn stage_bundle_import(
         }
 
         let context = format!(" for namespace '{namespace}'");
+        let mut seen_dc_ids = HashSet::with_capacity(entry.dc_endpoints.len());
         for ep in &entry.dc_endpoints {
+            if ep.dc_id == 0 {
+                return Err(StorageError::BackupFormat(format!(
+                    "invalid dc_id 0{context}"
+                )));
+            }
+            if !seen_dc_ids.insert(ep.dc_id) {
+                return Err(StorageError::BackupFormat(format!(
+                    "duplicate dc_id {}{context}",
+                    ep.dc_id
+                )));
+            }
             ep.parse_addrs(&context, StorageError::BackupFormat)?;
+        }
+        if let Some(ref updates_state) = entry.updates_state {
+            let mut seen_channels = HashSet::with_capacity(updates_state.channels.len());
+            for ch in &updates_state.channels {
+                if !seen_channels.insert(ch.id) {
+                    return Err(StorageError::BackupFormat(format!(
+                        "duplicate channel_id {} in updates_state{context}",
+                        ch.id
+                    )));
+                }
+            }
         }
 
         let has_secrets = !entry.dc_auth_keys_b64.is_empty()
@@ -558,6 +581,79 @@ mod tests {
             .expect("SQLite must commit after the vault write despite the canceled caller");
         assert_eq!(record.api_id, Some(creds.app_id));
         assert_eq!(record.secret_ref, Some(secrets.secret_ref_for(&ns)));
+        storage.shutdown().await.expect("shutdown");
+    }
+
+    #[tokio::test]
+    async fn import_bundle_rejects_duplicate_dc_and_channel_ids_before_mutating_secrets() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let storage = StorageHandle::open_in_dir(dir.path())
+            .await
+            .expect("open storage");
+        let secrets = SecretStore::open(dir.path(), SecretBackendMode::EncryptedFileOnly)
+            .expect("open vault");
+        let ns = Namespace::default();
+
+        let dup_dc_ep = DcEndpointRecord {
+            dc_id: 2,
+            ipv4: "149.154.167.50:443".to_string(),
+            ipv6: "[::]:0".to_string(),
+            media_only_addr: None,
+            cdn_addr: None,
+        };
+        let mut dup_dc_entry = NamespaceBackupEntry {
+            app_kind: "desktop".to_string(),
+            api_id: Some(AppProfile::desktop().api_id()),
+            home_dc: 2,
+            user_id: Some(42),
+            username: None,
+            first_name: None,
+            last_name: None,
+            is_bot: false,
+            dc_endpoints: vec![dup_dc_ep.clone(), dup_dc_ep],
+            peers: Vec::new(),
+            updates_state: None,
+            app_hash: None,
+            dc_auth_keys_b64: BTreeMap::from([(
+                2,
+                encode_auth_keys_b64(&BTreeMap::from([(2, Zeroizing::new([0x11; 256]))]))[&2]
+                    .clone(),
+            )]),
+            proxy_password: None,
+        };
+        let dup_dc_bundle = NamespaceBackupBundle {
+            version: BACKUP_BUNDLE_VERSION,
+            namespaces: BTreeMap::from([(ns.to_string(), dup_dc_entry.clone())]),
+        };
+        let err = BackupManager::import_bundle(&storage, &secrets, &dup_dc_bundle, 100)
+            .await
+            .expect_err("duplicate dc_id must fail");
+        assert!(matches!(err, StorageError::BackupFormat(_)), "got: {err:?}");
+        assert!(matches!(
+            secrets.load_account(&ns),
+            Err(StorageError::SecretNotFound(_))
+        ));
+
+        dup_dc_entry.dc_endpoints.truncate(1);
+        dup_dc_entry.updates_state = Some(SnapshotUpdatesState {
+            channels: vec![
+                tdl_protocol::SnapshotChannelState { id: 99, pts: 1 },
+                tdl_protocol::SnapshotChannelState { id: 99, pts: 2 },
+            ],
+            ..SnapshotUpdatesState::default()
+        });
+        let dup_ch_bundle = NamespaceBackupBundle {
+            version: BACKUP_BUNDLE_VERSION,
+            namespaces: BTreeMap::from([(ns.to_string(), dup_dc_entry)]),
+        };
+        let err = BackupManager::import_bundle(&storage, &secrets, &dup_ch_bundle, 100)
+            .await
+            .expect_err("duplicate channel_id must fail");
+        assert!(matches!(err, StorageError::BackupFormat(_)), "got: {err:?}");
+        assert!(matches!(
+            secrets.load_account(&ns),
+            Err(StorageError::SecretNotFound(_))
+        ));
         storage.shutdown().await.expect("shutdown");
     }
 }

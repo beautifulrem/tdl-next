@@ -1,5 +1,6 @@
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
+use std::sync::atomic::Ordering;
 
 use tdl_core::{ChunkBitmap, MediaDescriptor, Namespace, TransferId, TransferState, TransferTask};
 
@@ -265,22 +266,9 @@ impl StorageHandle {
         &self,
         task_id: TransferId,
     ) -> Result<Option<ChunkBitmap>, StorageError> {
-        {
-            let guard = self.inner.overlay.read().unwrap_or_else(|p| p.into_inner());
-            if let Some(entry) = guard.get(&task_id) {
-                return Ok(Some(entry.bitmap.clone()));
-            }
-        }
-        self.read_consistent(
-            || move |conn| load_bitmap_row(conn, task_id),
-            |row, overlay| {
-                overlay
-                    .get(&task_id)
-                    .map(|entry| entry.bitmap.clone())
-                    .or_else(|| row.map(|(bm, _)| bm))
-            },
-        )
-        .await
+        self.get_bitmap_with_crc(task_id)
+            .await
+            .map(|opt| opt.map(|(bm, _)| bm))
     }
 
     /// Returns the persisted [`ChunkBitmap`] and optional `.part` header CRC-32 from SQLite
@@ -289,9 +277,12 @@ impl StorageHandle {
         &self,
         task_id: TransferId,
     ) -> Result<Option<(ChunkBitmap, Option<u32>)>, StorageError> {
-        {
+        let seq_before = self.inner.flush_seq.load(Ordering::Acquire);
+        if seq_before & 1 == 0 {
             let guard = self.inner.overlay.read().unwrap_or_else(|p| p.into_inner());
-            if let Some(entry) = guard.get(&task_id) {
+            if let Some(entry) = guard.get(&task_id)
+                && self.inner.flush_seq.load(Ordering::Acquire) == seq_before
+            {
                 return Ok(Some((entry.bitmap.clone(), entry.part_header_crc32)));
             }
         }

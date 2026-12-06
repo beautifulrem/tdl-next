@@ -74,6 +74,12 @@ impl BackupManager {
 
         let cap_bytes = max_uncompressed_bytes.min(MAX_BACKUP_UNCOMPRESSED_BYTES);
         let mut file = File::open(path)?;
+        if !file.metadata()?.is_file() {
+            return Err(StorageError::BackupFormat(format!(
+                "backup '{}' is not a regular file",
+                path.display()
+            )));
+        }
         let mut prefix = [0u8; 8];
         let mut n = 0usize;
         while n < prefix.len() {

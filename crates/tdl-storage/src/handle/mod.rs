@@ -337,9 +337,7 @@ impl StorageHandle {
         namespace: &Namespace,
     ) -> Result<Option<SnapshotUpdatesState>, StorageError> {
         let ns_str = namespace.to_string();
-        self.inner
-            .read_pool
-            .query(move |conn| query_updates_state(conn, &ns_str))
+        self.read_snapshot(move |conn| query_updates_state(conn, &ns_str))
             .await
     }
 

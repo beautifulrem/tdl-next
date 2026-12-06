@@ -93,7 +93,7 @@ pub(crate) fn ensure_secure_dir(dir: &Path) -> Result<(), StorageError> {
     }
 
     #[cfg(unix)]
-    {
+    if dir != Path::new(".") {
         std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700)).map_err(io_err)?;
     }
     Ok(())
@@ -204,7 +204,17 @@ pub(crate) fn open_secure_rw(path: &Path) -> Result<File, StorageError> {
     #[cfg(unix)]
     opts.mode(0o600);
     let file = opts.open(path)?;
-    enforce_secure_file(path)?;
+    let meta = file.metadata()?;
+    if !meta.is_file() {
+        return Err(StorageError::UnsafePath(format!(
+            "expected regular file at '{}'",
+            path.display()
+        )));
+    }
+    #[cfg(unix)]
+    if meta.permissions().mode() & 0o777 != 0o600 {
+        file.set_permissions(std::fs::Permissions::from_mode(0o600))?;
+    }
     Ok(file)
 }
 

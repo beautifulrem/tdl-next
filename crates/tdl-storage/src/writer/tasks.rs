@@ -170,7 +170,7 @@ pub(crate) fn update_task_state_tx(
 
         if task.state.is_terminal() || task.state == TransferState::Failed {
             let total_bytes = u64_to_i64(task.bitmap.total_size(), "total_size")?;
-            let duration_ms = task.updated_at_ms.saturating_sub(task.created_at_ms);
+            let duration_ms = task.updated_at_ms.saturating_sub(task.created_at_ms).max(0);
             let dest_str = task
                 .destination
                 .as_ref()
