@@ -251,31 +251,7 @@ impl MtprotoBackend for GrammersBackend {
         let res = self
             .invoke_home(&tl::functions::help::GetAppConfig { hash: 0 })
             .await?;
-        let mut hints = AppConfigHints::default();
-        if let tl::enums::help::AppConfig::Config(cfg) = res
-            && let tl::enums::Jsonvalue::JsonObject(obj) = cfg.config
-        {
-            for tl::enums::JsonobjectValue::JsonObjectValue(kv) in obj.value {
-                match (kv.key.as_str(), kv.value) {
-                    (
-                        "small_queue_max_active_operations_count",
-                        tl::enums::Jsonvalue::JsonNumber(n),
-                    ) => {
-                        if n.value >= 1.0 {
-                            hints.small_queue_max_active_operations_count = n.value as usize;
-                        }
-                    }
-                    (
-                        "large_queue_max_active_operations_count",
-                        tl::enums::Jsonvalue::JsonNumber(n),
-                    ) if n.value >= 1.0 => {
-                        hints.large_queue_max_active_operations_count = n.value as usize;
-                    }
-                    _ => {}
-                }
-            }
-        }
-        Ok(hints)
+        Ok(parse_app_config_hints(res))
     }
 
     async fn export_auth(&self, dc_id: i32) -> Result<ExportedAuth, ProtocolError> {
@@ -591,5 +567,91 @@ impl MtprotoBackend for GrammersBackend {
 
     async fn snapshot_session(&self) -> Result<SessionSnapshot, ProtocolError> {
         Ok(self.session.export_snapshot())
+    }
+}
+
+const MAX_APP_CONFIG_QUEUE_OPS: usize = 1024;
+
+fn parse_positive_hint(value: f64) -> Option<usize> {
+    if !value.is_finite() || value < 1.0 {
+        return None;
+    }
+    Some(value.trunc().min(MAX_APP_CONFIG_QUEUE_OPS as f64) as usize)
+}
+
+fn parse_app_config_hints(res: tl::enums::help::AppConfig) -> AppConfigHints {
+    let mut hints = AppConfigHints::default();
+    if let tl::enums::help::AppConfig::Config(cfg) = res
+        && let tl::enums::Jsonvalue::JsonObject(obj) = cfg.config
+    {
+        for tl::enums::JsonobjectValue::JsonObjectValue(kv) in obj.value {
+            let tl::enums::Jsonvalue::JsonNumber(n) = kv.value else {
+                continue;
+            };
+            let Some(count) = parse_positive_hint(n.value) else {
+                continue;
+            };
+            match kv.key.as_str() {
+                "small_queue_max_active_operations_count" => {
+                    hints.small_queue_max_active_operations_count = count;
+                }
+                "large_queue_max_active_operations_count" => {
+                    hints.large_queue_max_active_operations_count = count;
+                }
+                _ => {}
+            }
+        }
+    }
+    hints
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn app_config_with(entries: &[(&str, f64)]) -> tl::enums::help::AppConfig {
+        tl::enums::help::AppConfig::Config(tl::types::help::AppConfig {
+            hash: 0,
+            config: tl::enums::Jsonvalue::JsonObject(tl::types::JsonObject {
+                value: entries
+                    .iter()
+                    .map(|&(key, value)| {
+                        tl::enums::JsonobjectValue::JsonObjectValue(tl::types::JsonObjectValue {
+                            key: key.to_string(),
+                            value: tl::enums::Jsonvalue::JsonNumber(tl::types::JsonNumber {
+                                value,
+                            }),
+                        })
+                    })
+                    .collect(),
+            }),
+        })
+    }
+
+    #[test]
+    fn parse_app_config_hints_ignores_non_finite_and_clamps_excessive_values() {
+        let defaults = AppConfigHints::default();
+
+        let non_finite = parse_app_config_hints(app_config_with(&[
+            ("small_queue_max_active_operations_count", f64::INFINITY),
+            ("large_queue_max_active_operations_count", f64::NAN),
+        ]));
+        assert_eq!(non_finite, defaults);
+
+        let clamped = parse_app_config_hints(app_config_with(&[
+            ("small_queue_max_active_operations_count", 1e12),
+            ("large_queue_max_active_operations_count", 7.9),
+        ]));
+        assert_eq!(
+            clamped.small_queue_max_active_operations_count,
+            MAX_APP_CONFIG_QUEUE_OPS
+        );
+        assert_eq!(clamped.large_queue_max_active_operations_count, 7);
+
+        let below_one = parse_app_config_hints(app_config_with(&[
+            ("small_queue_max_active_operations_count", 0.0),
+            ("large_queue_max_active_operations_count", -5.0),
+        ]));
+        assert_eq!(below_one, defaults);
     }
 }
