@@ -5,7 +5,7 @@ use std::time::Duration;
 use base64::Engine as _;
 use grammers_crypto::check_dh_prime;
 use grammers_crypto::two_factor_auth::calculate_2fa;
-use grammers_mtsender::{InvocationError, SenderPoolHandle};
+use grammers_mtsender::InvocationError;
 use grammers_tl_types as tl;
 use num_bigint::BigUint;
 use serde::{Deserialize, Serialize};
@@ -13,7 +13,7 @@ use zeroize::Zeroizing;
 
 use crate::cdn::{RsaPublicKeyEntry, ensure_dc_auth_key};
 use crate::error::ProtocolError;
-use crate::grammers_backend::{invoke_dc_raw_with_timeout, invoke_dc_with_timeout};
+use crate::grammers_backend::{MainHandle, invoke_dc_raw_with_timeout, invoke_dc_with_timeout};
 use crate::session::TdlSession;
 
 /// Token returned by `request_login_code` to complete phone/code sign-in.
@@ -95,7 +95,7 @@ pub(crate) struct AuthPreauthContext<'a> {
 }
 
 async fn migrate_home_dc(
-    handle: &SenderPoolHandle,
+    handle: &MainHandle,
     session: &TdlSession,
     old_dc: i32,
     new_dc: i32,
@@ -114,7 +114,7 @@ async fn migrate_home_dc(
         session.absorb_tl_config(&cfg);
     }
     if disconnect_old {
-        handle.disconnect_from_dc(old_dc);
+        handle.disconnect_from_dc(old_dc).await;
     }
     ensure_dc_auth_key(
         session,
@@ -131,7 +131,7 @@ async fn migrate_home_dc(
 }
 
 pub(crate) async fn request_login_code_rpc(
-    handle: &SenderPoolHandle,
+    handle: &MainHandle,
     session: &TdlSession,
     api_id: i32,
     api_hash: &str,
@@ -191,7 +191,7 @@ pub(crate) async fn request_login_code_rpc(
 }
 
 pub(crate) async fn sign_in_code_rpc(
-    handle: &SenderPoolHandle,
+    handle: &MainHandle,
     session: &TdlSession,
     token: &CodeToken,
     code: &str,
@@ -217,7 +217,7 @@ pub(crate) async fn sign_in_code_rpc(
 }
 
 pub(crate) async fn fetch_password_challenge(
-    handle: &SenderPoolHandle,
+    handle: &MainHandle,
     home_dc: i32,
     reconnect_timeout: Option<Duration>,
 ) -> Result<PasswordChallenge, ProtocolError> {
@@ -303,7 +303,7 @@ async fn compute_srp_if_valid(
 }
 
 pub(crate) async fn check_password_rpc(
-    handle: &SenderPoolHandle,
+    handle: &MainHandle,
     session: &TdlSession,
     challenge: &PasswordChallenge,
     password: &[u8],
@@ -345,7 +345,7 @@ pub(crate) async fn check_password_rpc(
 }
 
 pub(crate) async fn export_login_token_rpc(
-    handle: &SenderPoolHandle,
+    handle: &MainHandle,
     session: &TdlSession,
     api_id: i32,
     api_hash: &str,
@@ -363,7 +363,7 @@ pub(crate) async fn export_login_token_rpc(
 }
 
 pub(crate) async fn import_login_token_rpc(
-    handle: &SenderPoolHandle,
+    handle: &MainHandle,
     session: &TdlSession,
     dc_id: i32,
     token: &[u8],

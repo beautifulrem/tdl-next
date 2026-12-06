@@ -1,10 +1,9 @@
 use std::time::Duration;
 
-use grammers_mtsender::SenderPoolHandle;
 use grammers_tl_types as tl;
 
 use crate::error::ProtocolError;
-use crate::grammers_backend::invoke_dc_with_timeout;
+use crate::grammers_backend::{MainHandle, invoke_dc_with_timeout};
 use crate::types::{
     AudioMeta, FileLocation, MediaSummary, MessageEntityData, MessageEntityKind, MessageSummary,
     OriginRef, PeerIdKind, PeerRefData, VideoMeta,
@@ -94,7 +93,7 @@ pub(crate) fn unwrap_chats(res: tl::enums::messages::Chats) -> Vec<tl::enums::Ch
 
 /// Refreshes expired `file_reference` tokens from their stored [`OriginRef`].
 pub(crate) async fn refresh_origin_media(
-    handle: &SenderPoolHandle,
+    handle: &MainHandle,
     home_dc: i32,
     origin: &OriginRef,
     timeout: Option<Duration>,
@@ -241,7 +240,7 @@ fn peer_photo_summary(
 }
 
 pub(crate) async fn fetch_messages(
-    handle: &SenderPoolHandle,
+    handle: &MainHandle,
     home_dc: i32,
     peer: &PeerRefData,
     ids: &[i32],
@@ -561,13 +560,17 @@ mod tests {
 
     #[tokio::test]
     async fn invalid_origin_ref_returns_explicit_error_not_empty_vec() {
-        let session = TdlSession::new(1);
+        let session = std::sync::Arc::new(TdlSession::new(1));
         let pool = SenderPool::with_configuration(
             std::sync::Arc::new(session.adapter()),
             2040,
             ConnectionParams::default(),
         );
-        let handle = pool.handle.thin.clone();
+        let handle = MainHandle::for_test(
+            pool.handle.thin.clone(),
+            session,
+            crate::grammers_backend::BackendConfig::default(),
+        );
         drop(pool.runner);
 
         let err_unknown = refresh_origin_media(&handle, 1, &OriginRef::Unknown, None)

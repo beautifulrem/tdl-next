@@ -1,10 +1,9 @@
 use std::time::Duration;
 
-use grammers_mtsender::SenderPoolHandle;
 use grammers_tl_types as tl;
 
 use crate::error::ProtocolError;
-use crate::grammers_backend::invoke_dc_with_timeout;
+use crate::grammers_backend::{MainHandle, invoke_dc_with_timeout};
 use crate::types::{TakeoutConfig, TakeoutSessionId};
 
 /// Initializes a Telegram takeout session (`account.initTakeoutSession`).
@@ -12,7 +11,7 @@ use crate::types::{TakeoutConfig, TakeoutSessionId};
 /// No mutex is held across this network call (eliminating the Go `dcpool.Takeout()`
 /// lock-inversion deadlock).
 pub(crate) async fn init_takeout_session(
-    handle: &SenderPoolHandle,
+    handle: &MainHandle,
     home_dc: i32,
     config: &TakeoutConfig,
     timeout: Option<Duration>,
@@ -35,7 +34,7 @@ pub(crate) async fn init_takeout_session(
 
 /// Finishes a Telegram takeout session (`account.finishTakeoutSession`).
 pub(crate) async fn finish_takeout_session(
-    handle: &SenderPoolHandle,
+    handle: &MainHandle,
     home_dc: i32,
     takeout_id: TakeoutSessionId,
     success: bool,

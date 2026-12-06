@@ -5,7 +5,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use grammers_mtproto::{mtp, transport};
-use grammers_mtsender::{Sender, SenderPoolHandle, ServerAddr, connect_with_auth};
+use grammers_mtsender::{Sender, ServerAddr, connect_with_auth};
 use grammers_tl_types as tl;
 use sha2::{Digest as _, Sha256};
 use tokio::sync::{Mutex, RwLock};
@@ -19,7 +19,7 @@ use super::verify::{
 use crate::chunk::validate_download_chunk;
 use crate::error::ProtocolError;
 use crate::fileref::to_input_file_location;
-use crate::grammers_backend::{invoke_dc_with_timeout, tag_flood_dc};
+use crate::grammers_backend::{MainHandle, invoke_dc_with_timeout, tag_flood_dc};
 use crate::lanes::MediaLanePool;
 use crate::timeout::with_timeout;
 use crate::types::{CdnRedirectInfo, DownloadChunk, FileHashEntry, FileLocation};
@@ -88,7 +88,7 @@ impl CdnClient {
 
     async fn ensure_cdn_keys(
         &self,
-        main_handle: &SenderPoolHandle,
+        main_handle: &MainHandle,
         home_dc: i32,
         cdn_dc_id: i32,
         force_refresh: bool,
@@ -162,7 +162,7 @@ impl CdnClient {
 
     async fn get_or_generate_auth_key(
         &self,
-        main_handle: &SenderPoolHandle,
+        main_handle: &MainHandle,
         home_dc: i32,
         cdn_dc_id: i32,
         cdn_addr: SocketAddr,
@@ -213,7 +213,7 @@ impl CdnClient {
     )]
     pub(crate) async fn fetch_cdn_chunk_with_fallback(
         &self,
-        main_handle: &SenderPoolHandle,
+        main_handle: &MainHandle,
         lane_pool: &MediaLanePool,
         home_dc: i32,
         redirect: &CdnRedirectInfo,
@@ -319,7 +319,7 @@ impl CdnClient {
 
 struct CdnFetchCtx<'a> {
     client: &'a CdnClient,
-    main_handle: &'a SenderPoolHandle,
+    main_handle: &'a MainHandle,
     lane_pool: &'a MediaLanePool,
     home_dc: i32,
     redirect: &'a CdnRedirectInfo,

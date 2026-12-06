@@ -2,7 +2,7 @@ use std::collections::{HashMap, HashSet};
 
 use grammers_tl_types as tl;
 
-use super::{GrammersBackend, invoke_dc_with_timeout};
+use super::{GrammersBackend, MainHandle, invoke_dc_with_timeout};
 use crate::error::ProtocolError;
 use crate::fileref::{tl_peer_key, to_input_channel, to_input_peer};
 use crate::types::{
@@ -12,7 +12,7 @@ use crate::types::{
 impl GrammersBackend {
     async fn fetch_blocked_peers(
         &self,
-        handle: &grammers_mtsender::SenderPoolHandle,
+        handle: &MainHandle,
         home_dc: i32,
     ) -> Result<HashSet<(PeerIdKind, i64)>, ProtocolError> {
         let mut blocked_peers: HashSet<(PeerIdKind, i64)> = HashSet::new();

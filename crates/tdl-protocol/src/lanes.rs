@@ -13,10 +13,10 @@ use zeroize::Zeroizing;
 use crate::cdn::{RsaPublicKeyEntry, ensure_dc_auth_key, generate_media_only_auth_key};
 use crate::dc_locks::DcLocks;
 use crate::error::ProtocolError;
-use crate::grammers_backend::connection::spawn_sender_pool;
+use crate::grammers_backend::connection::{MainHandle, spawn_sender_pool};
 use crate::grammers_backend::{
-    BackendConfig, export_authorization_rpc, import_authorization_rpc, invoke_dc_with_timeout,
-    tag_flood_dc,
+    BackendConfig, export_authorization_rpc, import_authorization_on_sender,
+    invoke_dc_with_timeout, invoke_sender_raw_with_timeout, tag_flood_dc,
 };
 use crate::session::{MediaLaneSession, TdlSession};
 use crate::timeout::capped;
@@ -48,11 +48,17 @@ struct MediaLane {
     updates_task: JoinHandle<()>,
 }
 
-impl Drop for MediaLane {
-    fn drop(&mut self) {
+impl MediaLane {
+    fn abort(&self) {
         self.handle.quit();
         self.runner_task.abort();
         self.updates_task.abort();
+    }
+}
+
+impl Drop for MediaLane {
+    fn drop(&mut self) {
+        self.abort();
     }
 }
 
@@ -61,9 +67,12 @@ impl Drop for MediaLane {
 pub(crate) struct MediaLanePool {
     config: MediaLaneConfig,
     session: Arc<TdlSession>,
-    main_handle: RwLock<SenderPoolHandle>,
+    main: MainHandle,
     proxy_url: RwLock<Option<Zeroizing<String>>>,
     lanes: RwLock<HashMap<i32, Vec<Arc<MediaLane>>>>,
+    /// Dedicated primary-keyspace lanes for foreign-DC CDN master/fallback RPCs,
+    /// isolating foreign connects/timeouts from `main` (`home_dc`).
+    primary_lanes: RwLock<HashMap<i32, Arc<MediaLane>>>,
     /// Serializes per-DC auth key setup and cross-DC authorization export/import.
     auth_locks: DcLocks,
     auth_exported: RwLock<HashSet<i32>>,
@@ -76,15 +85,16 @@ impl MediaLanePool {
     pub(crate) fn new(
         config: MediaLaneConfig,
         session: Arc<TdlSession>,
-        main_handle: SenderPoolHandle,
+        main: MainHandle,
         proxy_url: Option<Zeroizing<String>>,
     ) -> Self {
         Self {
             config,
             session,
-            main_handle: RwLock::new(main_handle),
+            main,
             proxy_url: RwLock::new(proxy_url),
             lanes: RwLock::new(HashMap::new()),
+            primary_lanes: RwLock::new(HashMap::new()),
             auth_locks: DcLocks::new(),
             auth_exported: RwLock::new(HashSet::new()),
             media_auth_exported: RwLock::new(HashSet::new()),
@@ -97,9 +107,51 @@ impl MediaLanePool {
         let mut guard = self.lanes.write().await;
         for (_, vec) in guard.drain() {
             for lane in vec {
-                lane.handle.quit();
+                lane.abort();
             }
         }
+        drop(guard);
+        let mut primary = self.primary_lanes.write().await;
+        for (_, lane) in primary.drain() {
+            lane.abort();
+        }
+    }
+
+    async fn evict_lane(&self, dc_id: i32, lane: &Arc<MediaLane>) {
+        let mut guard = self.lanes.write().await;
+        if let Some(vec) = guard.get_mut(&dc_id) {
+            vec.retain(|existing| !Arc::ptr_eq(existing, lane));
+            if vec.is_empty() {
+                guard.remove(&dc_id);
+            }
+        }
+        drop(guard);
+        lane.abort();
+    }
+
+    async fn evict_primary_lane(&self, dc_id: i32, lane: &Arc<MediaLane>) {
+        let mut guard = self.primary_lanes.write().await;
+        if guard
+            .get(&dc_id)
+            .is_some_and(|existing| Arc::ptr_eq(existing, lane))
+        {
+            guard.remove(&dc_id);
+        }
+        drop(guard);
+        lane.abort();
+    }
+
+    async fn primary_lane(&self, dc_id: i32, primary_addr: SocketAddr) -> Arc<MediaLane> {
+        if let Some(existing) = self.primary_lanes.read().await.get(&dc_id).cloned() {
+            return existing;
+        }
+        let mut guard = self.primary_lanes.write().await;
+        if let Some(existing) = guard.get(&dc_id).cloned() {
+            return existing;
+        }
+        let lane = self.spawn_lane(dc_id, 0, primary_addr, false).await;
+        guard.insert(dc_id, Arc::clone(&lane));
+        lane
     }
 
     pub(crate) async fn ensure_test_dc_auth_key(&self, dc_id: i32) -> Result<(), ProtocolError> {
@@ -136,12 +188,7 @@ impl MediaLanePool {
         .await
     }
 
-    pub(crate) async fn set_proxy_url(
-        &self,
-        new_main_handle: SenderPoolHandle,
-        proxy_url: Option<Zeroizing<String>>,
-    ) {
-        *self.main_handle.write().await = new_main_handle;
+    pub(crate) async fn set_proxy_url(&self, proxy_url: Option<Zeroizing<String>>) {
         *self.proxy_url.write().await = proxy_url;
         self.media_only_disabled.write().await.clear();
         // Drop existing lanes so subsequent leases dial through the updated proxy.
@@ -230,9 +277,8 @@ impl MediaLanePool {
     /// `auth.exportAuthorization` for `dc_id`, sent on the home DC connection.
     async fn export_authorization(&self, dc_id: i32) -> Result<ExportedAuth, ProtocolError> {
         let home_dc = self.session.home_dc_id();
-        let main_handle = self.main_handle.read().await.clone();
         export_authorization_rpc(
-            &main_handle,
+            &self.main,
             home_dc,
             dc_id,
             self.config.backend.reconnect_timeout,
@@ -240,23 +286,28 @@ impl MediaLanePool {
         .await
     }
 
-    /// Exports authorization from home DC and imports it onto `target_handle` for `dc_id`.
-    /// Caller must hold `auth_locks.lock(dc_id)`.
+    /// Exports authorization from home DC and imports it onto `lane` for `dc_id`.
+    /// Caller must hold `auth_locks.lock(dc_id)`. Returns `(result, import_timed_out)`.
     async fn export_and_import_auth(
         &self,
         dc_id: i32,
-        target_handle: &SenderPoolHandle,
-    ) -> Result<(), ProtocolError> {
-        let exported = self.export_authorization(dc_id).await?;
-        import_authorization_rpc(
-            target_handle,
+        lane: &MediaLane,
+    ) -> (Result<(), ProtocolError>, bool) {
+        let exported = match self.export_authorization(dc_id).await {
+            Ok(exp) => exp,
+            Err(err) => return (Err(err), false),
+        };
+        let (res, timed_out) = import_authorization_on_sender(
+            &lane.handle,
             dc_id,
             exported,
             self.config.backend.reconnect_timeout,
         )
-        .await?;
-        self.auth_exported.write().await.insert(dc_id);
-        Ok(())
+        .await;
+        if res.is_ok() {
+            self.auth_exported.write().await.insert(dc_id);
+        }
+        (res, timed_out)
     }
 
     /// Bootstraps a live foreign `media_only` DC (`PQInnerDataDc(dc = -dc_id)` + auth import),
@@ -300,7 +351,10 @@ impl MediaLanePool {
                 // A failed export on the home DC is returned, not a reason to fall back.
                 let exported = self.export_authorization(dc_id).await?;
                 let first_lane = self.first_lane(dc_id, pinned_addr, true).await;
-                import_authorization_rpc(&first_lane.handle, dc_id, exported, probe_timeout).await
+                let (res, _timed_out) =
+                    import_authorization_on_sender(&first_lane.handle, dc_id, exported, probe_timeout)
+                        .await;
+                res
             }
         };
 
@@ -323,7 +377,7 @@ impl MediaLanePool {
                 );
                 if let Some(vec) = self.lanes.write().await.remove(&dc_id) {
                     for lane in vec {
-                        lane.handle.quit();
+                        lane.abort();
                     }
                 }
                 self.media_only_disabled.write().await.insert(dc_id);
@@ -353,8 +407,11 @@ impl MediaLanePool {
                 best
             }
             _ => {
+                let lane_index = (0..)
+                    .find(|idx| vec.iter().all(|l| l.lane_index != *idx))
+                    .unwrap_or(vec.len());
                 let lane = self
-                    .spawn_lane(dc_id, vec.len(), pinned_addr, is_media_only)
+                    .spawn_lane(dc_id, lane_index, pinned_addr, is_media_only)
                     .await;
                 vec.push(Arc::clone(&lane));
                 lane
@@ -396,10 +453,13 @@ impl MediaLanePool {
             && dc_id != self.session.home_dc_id();
         if foreign_auth && !self.auth_exported.read().await.contains(&dc_id) {
             let _auth_guard = self.auth_locks.lock(dc_id).await;
-            let first_lane = self.first_lane(dc_id, pinned_addr, is_media_only).await;
             if !self.auth_exported.read().await.contains(&dc_id) {
-                self.export_and_import_auth(dc_id, &first_lane.handle)
-                    .await?;
+                let first_lane = self.first_lane(dc_id, pinned_addr, is_media_only).await;
+                let (res, timed_out) = self.export_and_import_auth(dc_id, &first_lane).await;
+                if timed_out {
+                    self.evict_lane(dc_id, &first_lane).await;
+                }
+                res?;
             }
         }
 
@@ -417,8 +477,10 @@ impl MediaLanePool {
             let guard = self.lanes.read().await;
             guard
                 .get(&lease.dc_id)
-                .and_then(|v| v.get(lease.lane_index))
-                .filter(|lane| Arc::ptr_eq(&lane.in_flight, &lease.in_flight))
+                .and_then(|v| {
+                    v.iter()
+                        .find(|lane| Arc::ptr_eq(&lane.in_flight, &lease.in_flight))
+                })
                 .cloned()
         }
         .ok_or_else(|| {
@@ -428,17 +490,17 @@ impl MediaLanePool {
             ))
         })?;
 
-        let res = invoke_dc_with_timeout(
+        let (res, timed_out) = invoke_sender_raw_with_timeout(
             &lane.handle,
             lease.dc_id,
             request,
             self.config.backend.reconnect_timeout,
         )
         .await;
-        if matches!(res, Err(ProtocolError::TransientDisconnect(_))) {
-            let _ = lane.handle.disconnect_from_dc(lease.dc_id);
+        if timed_out {
+            self.evict_lane(lease.dc_id, &lane).await;
         }
-        res
+        res.map_err(ProtocolError::from_invocation_error)
     }
 
     /// Invokes a CDN master-DC control/fallback RPC on the primary `dc_id` connection,
@@ -450,28 +512,48 @@ impl MediaLanePool {
         request: &R,
     ) -> Result<R::Return, ProtocolError> {
         let home_dc = self.session.home_dc_id();
-        if dc_id != home_dc && !self.auth_exported.read().await.contains(&dc_id) {
+        if dc_id == home_dc {
+            return invoke_dc_with_timeout(
+                &self.main,
+                dc_id,
+                request,
+                self.config.backend.reconnect_timeout,
+            )
+            .await
+            .map_err(|e| tag_flood_dc(e, dc_id));
+        }
+
+        let primary_addr = self
+            .session
+            .dc_endpoint_table()
+            .primary_addr(dc_id, self.config.backend.use_ipv6)
+            .ok_or_else(|| ProtocolError::NotFound(format!("no primary endpoint for DC {dc_id}")))?;
+        if !self.auth_exported.read().await.contains(&dc_id) {
             let _guard = self.auth_locks.lock(dc_id).await;
             if !self.auth_exported.read().await.contains(&dc_id) {
-                self.ensure_test_dc_auth_key_locked(dc_id, None).await?;
-                let main_handle = self.main_handle.read().await.clone();
-                self.export_and_import_auth(dc_id, &main_handle).await?;
+                self.ensure_test_dc_auth_key_locked(dc_id, Some(primary_addr))
+                    .await?;
+                let lane = self.primary_lane(dc_id, primary_addr).await;
+                let (res, timed_out) = self.export_and_import_auth(dc_id, &lane).await;
+                if timed_out {
+                    self.evict_primary_lane(dc_id, &lane).await;
+                }
+                res?;
             }
         }
 
-        let main_handle = self.main_handle.read().await.clone();
-        let res = invoke_dc_with_timeout(
-            &main_handle,
+        let lane = self.primary_lane(dc_id, primary_addr).await;
+        let (res, timed_out) = invoke_sender_raw_with_timeout(
+            &lane.handle,
             dc_id,
             request,
             self.config.backend.reconnect_timeout,
         )
-        .await
-        .map_err(|e| tag_flood_dc(e, dc_id));
-        if matches!(res, Err(ProtocolError::TransientDisconnect(_))) {
-            let _ = main_handle.disconnect_from_dc(dc_id);
+        .await;
+        if timed_out {
+            self.evict_primary_lane(dc_id, &lane).await;
         }
-        res
+        res.map_err(|e| tag_flood_dc(ProtocolError::from_invocation_error(e), dc_id))
     }
 
     pub(crate) async fn metrics(&self) -> MediaPoolMetrics {
@@ -528,14 +610,13 @@ mod tests {
         drop(main_sender.runner);
         drop(main_sender.updates);
 
-        let cfg = MediaLaneConfig::new(
-            &BackendConfig {
-                max_lanes_per_dc,
-                ..BackendConfig::default()
-            },
-            None,
-        );
-        MediaLanePool::new(cfg, session, main_handle, None)
+        let backend_cfg = BackendConfig {
+            max_lanes_per_dc,
+            ..BackendConfig::default()
+        };
+        let main = MainHandle::for_test(main_handle, Arc::clone(&session), backend_cfg.clone());
+        let cfg = MediaLaneConfig::new(&backend_cfg, None);
+        MediaLanePool::new(cfg, session, main, None)
     }
 
     #[tokio::test]

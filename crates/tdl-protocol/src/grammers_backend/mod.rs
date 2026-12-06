@@ -77,8 +77,11 @@ impl Default for BackendConfig {
     }
 }
 
-use connection::{MainConnection, spawn_main_connection};
-pub(crate) use connection::{invoke_dc_raw_with_timeout, invoke_dc_with_timeout, tag_flood_dc};
+use connection::spawn_main_connection;
+pub(crate) use connection::{
+    MainHandle, invoke_dc_raw_with_timeout, invoke_dc_with_timeout, invoke_sender_raw_with_timeout,
+    tag_flood_dc,
+};
 
 /// Concrete [`MtprotoBackend`] + [`crate::traits::MediaPool`] powered by `grammers 0.12.0`
 /// with isolated multi-connection media lanes, strict-TLS proxy bridging, and
@@ -86,7 +89,7 @@ pub(crate) use connection::{invoke_dc_raw_with_timeout, invoke_dc_with_timeout, 
 pub struct GrammersBackend {
     pub(super) config: BackendConfig,
     pub(super) session: Arc<TdlSession>,
-    pub(super) main: RwLock<MainConnection>,
+    pub(super) main: MainHandle,
     pub(super) lane_pool: MediaLanePool,
     pub(super) cdn_client: CdnClient,
     pub(super) proxy_url: RwLock<Option<Zeroizing<String>>>,
@@ -133,10 +136,11 @@ impl GrammersBackend {
 
         let (main_conn, proxy_url) =
             spawn_main_connection(&session, &config, &config.proxy).await?;
+        let main = MainHandle::new(main_conn, Arc::clone(&session), config.clone());
         let lane_pool = MediaLanePool::new(
             MediaLaneConfig::new(&config, test_dc_key.clone()),
             Arc::clone(&session),
-            main_conn.handle.clone(),
+            main.clone(),
             proxy_url.clone(),
         );
         let cdn_client = CdnClient::new(config.api_id, test_cdn_key, config.reconnect_timeout);
@@ -144,7 +148,7 @@ impl GrammersBackend {
         Ok(Self {
             config,
             session,
-            main: RwLock::new(main_conn),
+            main,
             lane_pool,
             cdn_client,
             proxy_url: RwLock::new(proxy_url),
@@ -169,9 +173,9 @@ impl GrammersBackend {
     }
 
     /// The main connection's handle, once the home DC is ready.
-    pub(super) async fn home_handle(&self) -> Result<SenderPoolHandle, ProtocolError> {
+    pub(super) async fn home_handle(&self) -> Result<MainHandle, ProtocolError> {
         self.ensure_home_ready().await?;
-        Ok(self.main.read().await.handle.clone())
+        Ok(self.main.clone())
     }
 
     /// Sends `request` to the home DC on the main connection, bounded by the reconnect
@@ -190,9 +194,8 @@ impl GrammersBackend {
     pub async fn refresh_dc_config(&self) -> Result<DcEndpointTable, ProtocolError> {
         let home_dc = self.session.home_dc_id();
         self.lane_pool.ensure_test_dc_auth_key(home_dc).await?;
-        let handle = self.main.read().await.handle.clone();
         let tl::enums::Config::Config(cfg) = invoke_dc_with_timeout(
-            &handle,
+            &self.main,
             home_dc,
             &tl::functions::help::GetConfig {},
             self.config.reconnect_timeout,
@@ -223,15 +226,14 @@ impl GrammersBackend {
     /// Imports authorization onto `dc_id`.
     pub async fn import_auth(&self, dc_id: i32, auth: ExportedAuth) -> Result<(), ProtocolError> {
         self.ensure_dc_ready(dc_id).await?;
-        let handle = self.main.read().await.handle.clone();
-        import_authorization_rpc(&handle, dc_id, auth, self.config.reconnect_timeout).await
+        import_authorization_rpc(&self.main, dc_id, auth, self.config.reconnect_timeout).await
     }
 
     /// Gracefully shuts down the main connection, media lanes, CDN senders, and proxy bridge.
     pub async fn shutdown(&self) {
         self.cdn_client.clear_senders().await;
         self.lane_pool.shutdown().await;
-        self.main.write().await.shutdown();
+        self.main.shutdown().await;
     }
 }
 
@@ -499,17 +501,14 @@ impl MtprotoBackend for GrammersBackend {
     async fn set_proxy(&self, proxy: ProxyConfig) -> Result<(), ProtocolError> {
         let (new_main, new_proxy_url) =
             spawn_main_connection(&self.session, &self.config, &proxy).await?;
-        let new_handle = new_main.handle.clone();
         // Hold `main.write()` across the switchover so concurrent `set_proxy` calls cannot
         // interleave `main` with `proxy_url`/`lane_pool`, and keep `old_main` (and any
         // `LoopbackSocksBridge`) alive until every consumer points at `new_proxy_url`.
         let mut old_main = {
             let mut guard = self.main.write().await;
-            let old = std::mem::replace(&mut *guard, new_main);
+            let old = guard.replace(new_main);
             *self.proxy_url.write().await = new_proxy_url.clone();
-            self.lane_pool
-                .set_proxy_url(new_handle, new_proxy_url)
-                .await;
+            self.lane_pool.set_proxy_url(new_proxy_url).await;
             self.cdn_client.clear_senders().await;
             self.missing_cdn_dcs
                 .lock()
@@ -532,7 +531,7 @@ impl MtprotoBackend for GrammersBackend {
 }
 
 pub(crate) async fn export_authorization_rpc(
-    handle: &SenderPoolHandle,
+    handle: &MainHandle,
     home_dc: i32,
     dc_id: i32,
     timeout: Option<Duration>,
@@ -551,30 +550,53 @@ pub(crate) async fn export_authorization_rpc(
     })
 }
 
-pub(crate) async fn import_authorization_rpc(
-    handle: &SenderPoolHandle,
-    dc_id: i32,
-    mut auth: ExportedAuth,
-    timeout: Option<Duration>,
-) -> Result<(), ProtocolError> {
-    struct ZeroizingImportAuth(tl::functions::auth::ImportAuthorization);
+struct ZeroizingImportAuth(tl::functions::auth::ImportAuthorization);
 
-    impl Drop for ZeroizingImportAuth {
-        fn drop(&mut self) {
-            use zeroize::Zeroize as _;
-            self.0.bytes.zeroize();
-        }
+impl Drop for ZeroizingImportAuth {
+    fn drop(&mut self) {
+        use zeroize::Zeroize as _;
+        self.0.bytes.zeroize();
     }
+}
 
-    let req = ZeroizingImportAuth(tl::functions::auth::ImportAuthorization {
+fn build_import_auth(mut auth: ExportedAuth) -> ZeroizingImportAuth {
+    ZeroizingImportAuth(tl::functions::auth::ImportAuthorization {
         id: auth.id,
         bytes: std::mem::take(&mut auth.bytes),
-    });
+    })
+}
+
+pub(crate) async fn import_authorization_rpc(
+    handle: &MainHandle,
+    dc_id: i32,
+    auth: ExportedAuth,
+    timeout: Option<Duration>,
+) -> Result<(), ProtocolError> {
+    let req = build_import_auth(auth);
     let _res: tl::enums::auth::Authorization =
         invoke_dc_with_timeout(handle, dc_id, &req.0, timeout)
             .await
             .map_err(|e| tag_flood_dc(e, dc_id))?;
     Ok(())
+}
+
+pub(crate) async fn import_authorization_on_sender(
+    handle: &SenderPoolHandle,
+    dc_id: i32,
+    auth: ExportedAuth,
+    timeout: Option<Duration>,
+) -> (Result<(), ProtocolError>, bool) {
+    let req = build_import_auth(auth);
+    let (res, timed_out) =
+        invoke_sender_raw_with_timeout::<tl::functions::auth::ImportAuthorization>(
+            handle, dc_id, &req.0, timeout,
+        )
+        .await;
+    (
+        res.map(|_| ())
+            .map_err(|e| tag_flood_dc(ProtocolError::from_invocation_error(e), dc_id)),
+        timed_out,
+    )
 }
 
 const MAX_APP_CONFIG_QUEUE_OPS: usize = 1024;
