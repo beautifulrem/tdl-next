@@ -145,7 +145,9 @@ impl Totals {
         let done_tasks = tasks()
             .filter(|t| t.state == TransferState::Completed)
             .count();
-        let total_bytes: u64 = tasks().map(|t| t.total_bytes).sum();
+        let total_bytes: u64 = tasks()
+            .map(|t| t.total_bytes)
+            .fold(0u64, u64::saturating_add);
         let done_bytes: u64 = tasks()
             .map(|t| {
                 if t.total_bytes > 0 {
@@ -154,11 +156,11 @@ impl Totals {
                     t.bytes_done
                 }
             })
-            .sum();
+            .fold(0u64, u64::saturating_add);
         let total_rate: u64 = tasks()
             .filter(|t| t.state == TransferState::Running)
             .map(|t| t.bytes_per_sec)
-            .sum();
+            .fold(0u64, u64::saturating_add);
         let all_logged = total_tasks > 0 && tasks().all(|t| is_done_state(t.state));
         let status = if state.settled && total_tasks > 0 {
             if tasks().any(|t| t.state == TransferState::Failed) {
