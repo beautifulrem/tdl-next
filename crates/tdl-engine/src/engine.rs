@@ -355,6 +355,21 @@ impl EngineHandle {
     pub async fn shutdown(self) -> Result<(), EngineError> {
         self.persist_resolved_peers().await;
         self.inner.root_cancel.cancel();
+
+        // Give in-process tasks a bounded window to unwind after cancellation before
+        // finishing takeout and flushing storage.
+        let drain_deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(2);
+        while !self
+            .inner
+            .active_tasks
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .is_empty()
+            && tokio::time::Instant::now() < drain_deadline
+        {
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+
         let takeout_mgr = self
             .inner
             .takeout_manager

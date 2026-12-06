@@ -159,6 +159,16 @@ impl TransferKernel {
                         true,
                     )
                     .await;
+                } else {
+                    let mut snap = crate::events::TaskProgressSnapshot::queued(
+                        task.id,
+                        req.namespace.clone(),
+                        tdl_core::TransferKind::Download,
+                        0,
+                        now_unix_ms(),
+                    );
+                    snap.state = TransferState::Completed;
+                    self.pool.bus().emit_progress(snap, true);
                 }
                 Ok(KernelDownloadResult {
                     task_id: task.id,

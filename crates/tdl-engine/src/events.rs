@@ -105,6 +105,33 @@ pub struct TaskProgressSnapshot {
     pub updated_at_ms: i64,
 }
 
+impl TaskProgressSnapshot {
+    /// Builds an initial zeroed [`TransferState::Queued`] snapshot for a newly added task.
+    pub fn queued(
+        task_id: TransferId,
+        namespace: Namespace,
+        kind: TransferKind,
+        total_bytes: u64,
+        updated_at_ms: i64,
+    ) -> Self {
+        Self {
+            task_id,
+            namespace,
+            kind,
+            state: TransferState::Queued,
+            bytes_done: 0,
+            total_bytes,
+            chunks_done: 0,
+            total_chunks: 0,
+            bytes_per_sec: 0,
+            eta_seconds: None,
+            active_workers: 0,
+            target_workers: 0,
+            updated_at_ms,
+        }
+    }
+}
+
 /// Point-in-time DC lane pool & cooldown telemetry.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DcPoolTelemetry {
@@ -191,24 +218,46 @@ impl EngineEventBus {
 
     /// Emits a non-progress event immediately (updating cached task state if applicable).
     pub fn emit(&self, event: EngineEvent) {
-        if let EngineEvent::TaskStateChanged {
-            task_id, to, at_ms, ..
-        } = &event
-        {
-            let mut cache = self.lock_tasks();
-            if let Some(cached) = cache.entries.get_mut(task_id) {
-                let was_idle = is_idle_task_state(cached.snapshot.state);
-                cached.snapshot.state = *to;
-                cached.snapshot.updated_at_ms = *at_ms;
-                if is_finished_task_state(*to) {
-                    cached.last_sent = None;
-                }
-                if is_idle_task_state(*to) {
-                    cache.record_idle(*task_id);
-                } else if was_idle {
-                    cache.clear_idle(*task_id);
+        match &event {
+            EngineEvent::TaskAdded {
+                task_id,
+                namespace,
+                kind,
+                total_bytes,
+                ..
+            } => {
+                let mut cache = self.lock_tasks();
+                cache.clear_idle(*task_id);
+                cache.entries.entry(*task_id).or_insert_with(|| CachedTask {
+                    snapshot: TaskProgressSnapshot::queued(
+                        *task_id,
+                        namespace.clone(),
+                        *kind,
+                        *total_bytes,
+                        crate::scheduler::now_unix_ms(),
+                    ),
+                    last_sent: None,
+                });
+            }
+            EngineEvent::TaskStateChanged {
+                task_id, to, at_ms, ..
+            } => {
+                let mut cache = self.lock_tasks();
+                if let Some(cached) = cache.entries.get_mut(task_id) {
+                    let was_idle = is_idle_task_state(cached.snapshot.state);
+                    cached.snapshot.state = *to;
+                    cached.snapshot.updated_at_ms = *at_ms;
+                    if is_finished_task_state(*to) {
+                        cached.last_sent = None;
+                    }
+                    if is_idle_task_state(*to) {
+                        cache.record_idle(*task_id);
+                    } else if was_idle {
+                        cache.clear_idle(*task_id);
+                    }
                 }
             }
+            _ => {}
         }
         let _ = self.tx.send(event);
     }

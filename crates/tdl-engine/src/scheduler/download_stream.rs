@@ -117,6 +117,11 @@ impl TransferKernel {
                         state.mtime = Some(chunk.mtime);
                     }
                     let got_len = chunk.bytes.len();
+                    if got_len > req_limit as usize {
+                        return Err(EngineError::Protocol(format!(
+                            "stream chunk length {got_len} exceeds requested limit {req_limit}"
+                        )));
+                    }
                     if got_len > 0 {
                         if chunk.offset != state.offset {
                             return Err(EngineError::Protocol(format!(
@@ -214,6 +219,9 @@ impl TransferKernel {
             EngineError::NotFound("refreshed origin returned no matching media".into())
         })?;
         let payload_changed = !same_download_payload(&cur_loc, &chosen.location);
+        if let Some(media) = task.media.as_mut() {
+            media.location = chosen.location.clone();
+        }
         *endpoint.location.write().await = chosen.location;
         *endpoint.cdn_redirect.write().await = None;
         endpoint.refresh_epoch.fetch_add(1, Ordering::Release);

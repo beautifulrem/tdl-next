@@ -166,9 +166,13 @@ pub(crate) async fn logout(
     let in_sqlite = engine.storage().get_namespace(&target_ns).await?.is_some();
     let secrets = engine.secrets().clone();
     let ns_probe = target_ns.clone();
-    let in_secrets = tokio::task::spawn_blocking(move || secrets.load_account(&ns_probe).is_ok())
-        .await
-        .map_err(|e| EngineError::Io(format!("secret store task panicked: {e}")))?;
+    let in_secrets = tokio::task::spawn_blocking(move || {
+        secrets
+            .list_account_namespaces()
+            .map(|list| list.iter().any(|ns| ns == &ns_probe))
+    })
+    .await
+    .map_err(|e| EngineError::Io(format!("secret store task panicked: {e}")))??;
     if !in_sqlite && !in_secrets {
         return Err(EngineError::NotFound(format!(
             "account namespace '{}' not found",

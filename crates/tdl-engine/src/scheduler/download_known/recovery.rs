@@ -58,6 +58,8 @@ impl TransferKernel {
             let _size_write = shared.size_epoch_lock.write().await;
             let mut bm_guard = shared.bitmap.lock().await;
             let mut q_guard = shared.queue.lock().await;
+            let new_bm = ChunkBitmap::new(new_total);
+            let replan = new_bm.missing_aligned_chunks(shared.part_size, shared.align)?;
             writer.reset_total_size(new_total).await?;
             *shared.endpoint.location.write().await = chosen.location;
             *shared.endpoint.cdn_redirect.write().await = None;
@@ -65,8 +67,6 @@ impl TransferKernel {
             shared.resumed_bytes.store(0, Ordering::Release);
             let new_epoch = shared.reset_epoch.fetch_add(1, Ordering::AcqRel) + 1;
             let now_ms = now_unix_ms();
-            let new_bm = ChunkBitmap::new(new_total);
-            let replan = new_bm.missing_aligned_chunks(shared.part_size, shared.align)?;
             self.storage
                 .reset_bitmap(shared.task_id, new_total, now_ms)
                 .await?;
