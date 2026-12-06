@@ -28,7 +28,7 @@ pub enum ForwardMode {
 }
 
 /// Headless options for `EngineHandle::submit_forward`.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub struct ForwardOptions {
     pub namespace: Namespace,
     pub from: Vec<String>,
@@ -42,25 +42,6 @@ pub struct ForwardOptions {
     pub desc: bool,
     pub drop_author: bool,
     pub drop_captions: bool,
-}
-
-impl Default for ForwardOptions {
-    fn default() -> Self {
-        Self {
-            namespace: Namespace::default(),
-            from: Vec::new(),
-            to: None,
-            topic_id: None,
-            edit: None,
-            mode: ForwardMode::Direct,
-            silent: false,
-            dry_run: false,
-            single: false,
-            desc: false,
-            drop_author: false,
-            drop_captions: false,
-        }
-    }
 }
 
 /// Planned dry-run forward/clone unit recorded when `ForwardOptions::dry_run` is enabled.
@@ -159,18 +140,31 @@ pub(crate) async fn submit_forward(
         });
     };
 
+    let target = ForwardTarget {
+        peer: &target_peer,
+        topic_id,
+        edited_caption: edited_caption.as_ref(),
+    };
+
     for unit in units {
         if cancel.is_cancelled() {
             return Err(EngineError::Canceled);
         }
 
         let has_protected = unit.from_noforwards || unit.msgs.iter().any(|m| m.noforwards);
+        let can_direct = base_mode == ForwardMode::Direct && !has_protected;
 
-        if base_mode == ForwardMode::Direct && !has_protected {
-            if opts.dry_run {
-                record_dry_run(&mut summary, &unit, ForwardMode::Direct);
-                continue;
-            }
+        if opts.dry_run {
+            let mode = if can_direct {
+                ForwardMode::Direct
+            } else {
+                ForwardMode::Clone
+            };
+            record_dry_run(&mut summary, &unit, mode);
+            continue;
+        }
+
+        if can_direct {
             let message_ids: Vec<i32> = unit.msgs.iter().map(|m| m.id).collect();
             let req = ForwardRequest {
                 from: unit.from_peer.clone(),
@@ -198,22 +192,8 @@ pub(crate) async fn submit_forward(
             }
         }
 
-        if opts.dry_run {
-            record_dry_run(&mut summary, &unit, ForwardMode::Clone);
-            continue;
-        }
-
-        let (cloned_ids, cloned_count) = clone_unit(
-            engine,
-            &opts,
-            &unit,
-            &target_peer,
-            topic_id,
-            edited_caption.as_ref(),
-            has_protected,
-            &cancel,
-        )
-        .await?;
+        let (cloned_ids, cloned_count) =
+            clone_unit(engine, &opts, &unit, target, has_protected, &cancel).await?;
         summary.cloned_count += cloned_count;
         summary.sent_message_ids.extend(cloned_ids);
     }
@@ -280,6 +260,13 @@ async fn collect_forward_units(
 
 type EditedCaption = Option<(String, Vec<MessageEntityData>)>;
 
+#[derive(Clone, Copy)]
+struct ForwardTarget<'a> {
+    peer: &'a PeerRefData,
+    topic_id: Option<i32>,
+    edited_caption: Option<&'a (String, Vec<MessageEntityData>)>,
+}
+
 /// Consolidates album captions onto item 0 (Telegram displays only the first item's caption
 /// for multi-item media groups) and clears captions on trailing items.
 fn consolidate_album_captions<T>(
@@ -311,30 +298,16 @@ fn consolidate_album_captions<T>(
     }
 }
 
-#[expect(
-    clippy::too_many_arguments,
-    reason = "call shape mirrors the service/protocol layer; a parameter struct would be forwarding boilerplate"
-)]
 async fn clone_unit(
     engine: &EngineHandle,
     opts: &ForwardOptions,
     unit: &ForwardUnit,
-    target_peer: &PeerRefData,
-    topic_id: Option<i32>,
-    edited_caption: Option<&(String, Vec<MessageEntityData>)>,
+    target: ForwardTarget<'_>,
     has_protected: bool,
     cancel: &CancelToken,
 ) -> Result<(Vec<i32>, usize), EngineError> {
-    let (mut sent_ids, text_cloned_count) = clone_text_messages(
-        engine,
-        opts,
-        unit,
-        target_peer,
-        topic_id,
-        edited_caption,
-        cancel,
-    )
-    .await?;
+    let (mut sent_ids, text_cloned_count) =
+        clone_text_messages(engine, opts, unit, target, cancel).await?;
 
     let media_msgs: Vec<&MessageSummary> = unit.msgs.iter().filter(|m| m.media.is_some()).collect();
     if media_msgs.is_empty() {
@@ -351,17 +324,8 @@ async fn clone_unit(
                 )
             })
         }) {
-        match try_clone_existing_media(
-            engine,
-            opts,
-            &media_msgs,
-            target_peer,
-            topic_id,
-            edited_caption,
-            &mut sent_ids,
-            cancel,
-        )
-        .await?
+        match try_clone_existing_media(engine, opts, &media_msgs, target, &mut sent_ids, cancel)
+            .await?
         {
             None => return Ok((sent_ids, text_cloned_count + media_msgs.len())),
             Some(resume_idx) => resume_idx,
@@ -375,9 +339,7 @@ async fn clone_unit(
         opts,
         &media_msgs[remaining_start_idx..],
         remaining_start_idx,
-        target_peer,
-        topic_id,
-        edited_caption,
+        target,
         &mut sent_ids,
         cancel,
     )
@@ -390,15 +352,13 @@ async fn clone_text_messages(
     engine: &EngineHandle,
     opts: &ForwardOptions,
     unit: &ForwardUnit,
-    target_peer: &PeerRefData,
-    topic_id: Option<i32>,
-    edited_caption: Option<&(String, Vec<MessageEntityData>)>,
+    target: ForwardTarget<'_>,
     cancel: &CancelToken,
 ) -> Result<(Vec<i32>, usize), EngineError> {
     let mut sent_ids = Vec::new();
     let mut cloned_count = 0usize;
     for m in unit.msgs.iter().filter(|m| m.media.is_none()) {
-        let (text, entities) = resolve_cloned_text(m, edited_caption, opts.drop_captions);
+        let (text, entities) = resolve_cloned_text(m, target.edited_caption, opts.drop_captions);
         if text.is_empty() {
             engine.bus().emit(EngineEvent::LogNotice {
                 level: NoticeLevel::Warn,
@@ -411,11 +371,11 @@ async fn clone_text_messages(
             continue;
         }
         let req = SendTextRequest {
-            target: target_peer.clone(),
+            target: target.peer.clone(),
             text,
             entities,
             reply_to_msg_id: None,
-            reply_to_topic_id: topic_id,
+            reply_to_topic_id: target.topic_id,
             silent: opts.silent,
             no_webpage: false,
         };
@@ -431,17 +391,11 @@ async fn clone_text_messages(
 
 /// Attempts server-side copy of existing photo/document media. Returns `Ok(None)` when all
 /// chunks succeeded, or `Ok(Some(resume_idx))` when `ForwardsRestricted` triggers staging fallback.
-#[expect(
-    clippy::too_many_arguments,
-    reason = "matches clone_unit context without introducing single-use parameter structs"
-)]
 async fn try_clone_existing_media(
     engine: &EngineHandle,
     opts: &ForwardOptions,
     media_msgs: &[&MessageSummary],
-    target_peer: &PeerRefData,
-    topic_id: Option<i32>,
-    edited_caption: Option<&(String, Vec<MessageEntityData>)>,
+    target: ForwardTarget<'_>,
     sent_ids: &mut Vec<i32>,
     cancel: &CancelToken,
 ) -> Result<Option<usize>, EngineError> {
@@ -454,7 +408,7 @@ async fn try_clone_existing_media(
             .filter_map(|m| {
                 let med = m.media.as_ref()?;
                 let (caption, caption_entities) =
-                    resolve_cloned_text(m, edited_caption, opts.drop_captions);
+                    resolve_cloned_text(m, target.edited_caption, opts.drop_captions);
                 Some(SendExistingMediaItem {
                     location: med.location.clone(),
                     caption,
@@ -466,9 +420,9 @@ async fn try_clone_existing_media(
         consolidate_album_captions(&mut items, |it| (&mut it.caption, &mut it.caption_entities));
 
         let req = SendExistingMediaRequest {
-            target: target_peer.clone(),
+            target: target.peer.clone(),
             reply_to_msg_id: None,
-            reply_to_topic_id: topic_id,
+            reply_to_topic_id: target.topic_id,
             silent: opts.silent,
             items,
         };
@@ -487,18 +441,84 @@ async fn try_clone_existing_media(
     Ok(None)
 }
 
-#[expect(
-    clippy::too_many_arguments,
-    reason = "matches clone_unit context without introducing single-use parameter structs"
-)]
+async fn stage_and_upload_item(
+    engine: &EngineHandle,
+    opts: &ForwardOptions,
+    msg: &MessageSummary,
+    idx: usize,
+    run_dir: &std::path::Path,
+    edited_caption: Option<&(String, Vec<MessageEntityData>)>,
+    cancel: &CancelToken,
+) -> Result<tdl_protocol::UploadedFileDescriptor, EngineError> {
+    let media_desc = MediaDescriptor::try_from(msg.clone())?;
+    let raw_name = media_display_name(msg);
+    let safe_name = sanitize_filename_component(&raw_name, 200)
+        .unwrap_or_else(|_| format!("clone_{}_{}.bin", msg.id, idx));
+    let mime_type = media_desc
+        .mime_type
+        .clone()
+        .unwrap_or_else(|| "application/octet-stream".to_string());
+    let is_photo = matches!(
+        &media_desc.location,
+        tdl_protocol::FileLocation::Photo { .. }
+    );
+
+    let dl_res = engine
+        .run_download(
+            KernelDownloadRequest {
+                task_id: Some(TransferId::new()),
+                namespace: opts.namespace.clone(),
+                media: media_desc,
+                base_dir: run_dir.to_path_buf(),
+                relative_path: PathBuf::from(format!("{idx}_{safe_name}")),
+                create_base_dir: false,
+                overwrite: true,
+                restart: false,
+                pause_on_cancel: false,
+                takeout: None,
+            },
+            cancel.child_token(),
+        )
+        .await?;
+
+    let (caption, caption_entities) = resolve_cloned_text(msg, edited_caption, opts.drop_captions);
+    let staged_path = dl_res.destination;
+    let up_res = engine
+        .run_upload(
+            KernelUploadRequest {
+                task_id: Some(TransferId::new()),
+                namespace: opts.namespace.clone(),
+                source_path: staged_path.clone(),
+                upload_name: raw_name,
+                mime_type,
+                is_photo,
+                caption,
+                restart: false,
+                pause_on_cancel: false,
+            },
+            cancel.child_token(),
+        )
+        .await;
+    // Release each staging file immediately after its upload completes so multi-item
+    // albums do not retain up to 10x file size in the staging directory.
+    let _ = tokio::task::spawn_blocking(move || std::fs::remove_file(staged_path)).await;
+    let mut up_handle = up_res?;
+
+    up_handle.descriptor.caption_entities = caption_entities;
+    if let Some(ref med) = msg.media {
+        up_handle.descriptor.video_meta = med.video_meta;
+        up_handle.descriptor.audio_meta = med.audio_meta.clone();
+        up_handle.descriptor.nosound_video = false;
+    }
+    Ok(up_handle.descriptor)
+}
+
 async fn clone_media_via_staging(
     engine: &EngineHandle,
     opts: &ForwardOptions,
     media_msgs: &[&MessageSummary],
     start_index: usize,
-    target_peer: &PeerRefData,
-    topic_id: Option<i32>,
-    edited_caption: Option<&(String, Vec<MessageEntityData>)>,
+    target: ForwardTarget<'_>,
     sent_ids: &mut Vec<i32>,
     cancel: &CancelToken,
 ) -> Result<(), EngineError> {
@@ -514,7 +534,6 @@ async fn clone_media_via_staging(
         builder.permissions(std::fs::Permissions::from_mode(0o700));
     }
     let staging = builder.tempdir_in(&staging_root).map_err(staging_error)?;
-    let run_dir = staging.path();
 
     for (chunk_offset, chunk) in media_msgs.chunks(MAX_GROUP_SIZE).enumerate() {
         let mut descriptors = Vec::with_capacity(chunk.len());
@@ -523,79 +542,27 @@ async fn clone_media_via_staging(
                 return Err(EngineError::Canceled);
             }
             let idx = start_index + chunk_offset * MAX_GROUP_SIZE + local_idx;
-            let media_desc = MediaDescriptor::try_from((*m).clone())?;
-            let raw_name = media_display_name(m);
-            let safe_name = sanitize_filename_component(&raw_name, 200)
-                .unwrap_or_else(|_| format!("clone_{}_{}.bin", m.id, idx));
-            let rel_name = PathBuf::from(format!("{idx}_{safe_name}"));
-            let mime_type = media_desc
-                .mime_type
-                .clone()
-                .unwrap_or_else(|| "application/octet-stream".to_string());
-            let is_photo = matches!(
-                &media_desc.location,
-                tdl_protocol::FileLocation::Photo { .. }
+            descriptors.push(
+                stage_and_upload_item(
+                    engine,
+                    opts,
+                    m,
+                    idx,
+                    staging.path(),
+                    target.edited_caption,
+                    cancel,
+                )
+                .await?,
             );
-
-            let dl_res = engine
-                .run_download(
-                    KernelDownloadRequest {
-                        task_id: Some(TransferId::new()),
-                        namespace: opts.namespace.clone(),
-                        media: media_desc,
-                        base_dir: run_dir.to_path_buf(),
-                        relative_path: rel_name,
-                        create_base_dir: false,
-                        overwrite: true,
-                        restart: false,
-                        pause_on_cancel: false,
-                        takeout: None,
-                    },
-                    cancel.child_token(),
-                )
-                .await?;
-
-            let (caption, caption_entities) =
-                resolve_cloned_text(m, edited_caption, opts.drop_captions);
-
-            let staged_path = dl_res.destination;
-            let up_res = engine
-                .run_upload(
-                    KernelUploadRequest {
-                        task_id: Some(TransferId::new()),
-                        namespace: opts.namespace.clone(),
-                        source_path: staged_path.clone(),
-                        upload_name: raw_name,
-                        mime_type,
-                        is_photo,
-                        caption,
-                        restart: false,
-                        pause_on_cancel: false,
-                    },
-                    cancel.child_token(),
-                )
-                .await;
-            // Release each staging file immediately after its upload completes so multi-item
-            // albums do not retain up to 10x file size in the staging directory.
-            let _ = tokio::task::spawn_blocking(move || std::fs::remove_file(staged_path)).await;
-            let mut up_handle = up_res?;
-
-            up_handle.descriptor.caption_entities = caption_entities;
-            if let Some(ref med) = m.media {
-                up_handle.descriptor.video_meta = med.video_meta;
-                up_handle.descriptor.audio_meta = med.audio_meta.clone();
-                up_handle.descriptor.nosound_video = false;
-            }
-            descriptors.push(up_handle.descriptor);
         }
         consolidate_album_captions(&mut descriptors, |d| {
             (&mut d.caption, &mut d.caption_entities)
         });
 
         let req = SendMediaRequest {
-            target: target_peer.clone(),
+            target: target.peer.clone(),
             reply_to_msg_id: None,
-            reply_to_topic_id: topic_id,
+            reply_to_topic_id: target.topic_id,
             silent: opts.silent,
             items: descriptors,
         };

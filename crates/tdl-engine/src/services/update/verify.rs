@@ -24,7 +24,7 @@ pub enum UpdatePublicKey {
 
 impl UpdatePublicKey {
     /// Decodes this key into raw 32-byte Ed25519 public key material.
-    pub fn to_raw_32(&self) -> Result<[u8; 32], EngineError> {
+    pub(crate) fn to_raw_32(&self) -> Result<[u8; 32], EngineError> {
         match self {
             Self::Raw32(bytes) => Ok(*bytes),
             Self::Base64(b64) => {

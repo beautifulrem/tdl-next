@@ -385,6 +385,20 @@ impl EngineHandle {
         mgr.acquire(cancel).await
     }
 
+    /// Acquires a [`TakeoutLease`] using the engine's configured (or default) takeout policy
+    /// when `enabled` is true.
+    pub(crate) async fn acquire_optional_takeout(
+        &self,
+        enabled: bool,
+        cancel: &CancelToken,
+    ) -> Result<Option<TakeoutLease>, EngineError> {
+        if !enabled {
+            return Ok(None);
+        }
+        let cfg = self.config().takeout.clone().unwrap_or_default();
+        Ok(Some(self.acquire_takeout(cfg, cancel).await?))
+    }
+
     /// Opens a bounded byte-range reader over `MediaPool` for an allowlisted [`ServeMediaEntry`],
     /// reading through the `takeout_id` session if given.
     pub fn open_serve_reader_with_options(

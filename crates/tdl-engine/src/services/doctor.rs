@@ -162,25 +162,7 @@ pub(crate) async fn doctor_diagnostics(
         update_base_url: app.update_base_url.as_deref().map(redact_url_credentials),
     };
 
-    let db_path = engine.storage().db_path().to_path_buf();
-    let integrity_check = engine.storage().integrity_check().await?;
-    let journal_mode = engine.storage().journal_mode().await?;
-    let schema_version = engine.storage().schema_version().await?;
-    let storage_metrics = engine.storage().metrics();
-    let namespaces_count = engine.storage().list_namespaces().await?.len();
-
-    let storage = StorageDiagnostics {
-        db_path,
-        db_strict_perms_ok,
-        db_perm_error,
-        integrity_check,
-        journal_mode,
-        schema_version,
-        pending_overlay_bitmaps: storage_metrics.pending_overlay_bitmaps,
-        total_writes: storage_metrics.total_writes,
-        wal_checkpoint_count: storage_metrics.wal_checkpoint_count,
-        namespaces_count,
-    };
+    let storage = probe_storage_diagnostics(engine, db_strict_perms_ok, db_perm_error).await?;
 
     let pool = engine.pool_metrics().await;
     let ntp = probe_ntp_diagnostics(engine, ntp_probe).await;
@@ -204,18 +186,40 @@ pub(crate) async fn doctor_diagnostics(
     })
 }
 
+async fn probe_storage_diagnostics(
+    engine: &EngineHandle,
+    db_strict_perms_ok: bool,
+    db_perm_error: Option<String>,
+) -> Result<StorageDiagnostics, EngineError> {
+    let s = engine.storage();
+    let metrics = s.metrics();
+    Ok(StorageDiagnostics {
+        db_path: s.db_path().to_path_buf(),
+        db_strict_perms_ok,
+        db_perm_error,
+        integrity_check: s.integrity_check().await?,
+        journal_mode: s.journal_mode().await?,
+        schema_version: s.schema_version().await?,
+        pending_overlay_bitmaps: metrics.pending_overlay_bitmaps,
+        total_writes: metrics.total_writes,
+        wal_checkpoint_count: metrics.wal_checkpoint_count,
+        namespaces_count: s.list_namespaces().await?.len(),
+    })
+}
+
 fn redact_proxy_report(app: &AppConfig, custom_ca_readable: Option<bool>) -> RedactedProxyReport {
+    let base = RedactedProxyReport {
+        kind: "direct".to_string(),
+        host: None,
+        port: None,
+        has_auth: false,
+        tls: false,
+        tls_verify: true,
+        custom_ca_configured: app.custom_ca_pem_path.is_some(),
+        custom_ca_readable,
+    };
     match &app.proxy {
-        ProxyConfig::Direct => RedactedProxyReport {
-            kind: "direct".to_string(),
-            host: None,
-            port: None,
-            has_auth: false,
-            tls: false,
-            tls_verify: true,
-            custom_ca_configured: app.custom_ca_pem_path.is_some(),
-            custom_ca_readable,
-        },
+        ProxyConfig::Direct => base,
         ProxyConfig::Socks5 {
             host,
             port,
@@ -227,10 +231,7 @@ fn redact_proxy_report(app: &AppConfig, custom_ca_readable: Option<bool>) -> Red
             host: Some(host.clone()),
             port: Some(*port),
             has_auth: username.is_some() || password.is_some(),
-            tls: false,
-            tls_verify: true,
-            custom_ca_configured: app.custom_ca_pem_path.is_some(),
-            custom_ca_readable,
+            ..base
         },
         ProxyConfig::HttpConnect {
             host,
@@ -247,8 +248,8 @@ fn redact_proxy_report(app: &AppConfig, custom_ca_readable: Option<bool>) -> Red
             has_auth: username.is_some() || password.is_some(),
             tls: *tls,
             tls_verify: *tls_verify,
-            custom_ca_configured: app.custom_ca_pem_path.is_some() || custom_ca_pem.is_some(),
-            custom_ca_readable,
+            custom_ca_configured: base.custom_ca_configured || custom_ca_pem.is_some(),
+            ..base
         },
     }
 }

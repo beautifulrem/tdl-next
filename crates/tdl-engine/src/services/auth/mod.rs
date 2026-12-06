@@ -81,7 +81,7 @@ pub enum TdataAccountSelector {
 }
 
 /// Options for importing a Telegram Desktop `tdata` session.
-#[derive(Clone)]
+#[derive(Clone, Default)]
 pub struct TdataImportOptions {
     pub desktop_path: Option<PathBuf>,
     pub passcode: Zeroizing<String>,
@@ -99,18 +99,6 @@ impl std::fmt::Debug for TdataImportOptions {
             .field("user_id", &self.user_id)
             .field("logout_desktop", &self.logout_desktop)
             .finish()
-    }
-}
-
-impl Default for TdataImportOptions {
-    fn default() -> Self {
-        Self {
-            desktop_path: None,
-            passcode: Zeroizing::new(String::new()),
-            account_index: None,
-            user_id: None,
-            logout_desktop: false,
-        }
     }
 }
 

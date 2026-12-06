@@ -215,7 +215,7 @@ impl EngineEventBus {
 
     /// Records a progress snapshot in the state cache and broadcasts it if the coalescing
     /// interval has elapsed (or `force` is true, e.g., on completion).
-    pub fn emit_progress(&self, snapshot: TaskProgressSnapshot, force: bool) {
+    pub(crate) fn emit_progress(&self, snapshot: TaskProgressSnapshot, force: bool) {
         let task_id = snapshot.task_id;
         let finished = is_finished_task_state(snapshot.state);
         let idle = is_idle_task_state(snapshot.state);
@@ -256,7 +256,7 @@ impl EngineEventBus {
     }
 
     /// Returns all currently tracked [`TaskProgressSnapshot`]s sorted by `(updated_at_ms, task_id)`.
-    pub fn task_snapshots(&self) -> Vec<TaskProgressSnapshot> {
+    pub(crate) fn task_snapshots(&self) -> Vec<TaskProgressSnapshot> {
         let mut out: Vec<TaskProgressSnapshot> = self
             .lock_tasks()
             .entries

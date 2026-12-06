@@ -270,12 +270,9 @@ pub(crate) async fn export_chat(
         }
     }
 
-    let takeout_lease: Option<TakeoutLease> = if opts.takeout {
-        let cfg = engine.config().takeout.clone().unwrap_or_default();
-        Some(engine.acquire_takeout(cfg, cancel).await?)
-    } else {
-        None
-    };
+    let takeout_lease = engine
+        .acquire_optional_takeout(opts.takeout, cancel)
+        .await?;
 
     let res = stream_export_chat_to_file(
         engine,

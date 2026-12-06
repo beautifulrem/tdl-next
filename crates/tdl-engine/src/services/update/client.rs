@@ -124,33 +124,10 @@ pub(super) async fn build_update_http_client(
             other => EngineError::Protocol(other.to_string()),
         })?;
 
-    let redirect_policy = reqwest::redirect::Policy::custom(move |attempt| {
-        if attempt.previous().len() >= 10 {
-            return attempt.error("too many HTTP redirects during self-update");
-        }
-        if attempt
-            .previous()
-            .last()
-            .is_some_and(|prev| prev.scheme() == "https")
-            && attempt.url().scheme() != "https"
-        {
-            return attempt.error("refusing HTTPS to HTTP redirect downgrade");
-        }
-        if !allow_custom_base {
-            if attempt.url().scheme() != "https" {
-                return attempt.error("refusing non-HTTPS redirect target during self-update");
-            }
-            if is_disallowed_update_host(attempt.url()) {
-                return attempt.error("refusing redirect to loopback or private host");
-            }
-        }
-        attempt.follow()
-    });
-
     let mut builder = reqwest::Client::builder()
         .user_agent(format!("tdl-next/{}", env!("CARGO_PKG_VERSION")))
         .tls_backend_preconfigured(tls_cfg)
-        .redirect(redirect_policy)
+        .redirect(update_redirect_policy(allow_custom_base))
         .connect_timeout(Duration::from_secs(15))
         .read_timeout(Duration::from_secs(30))
         .timeout(Duration::from_secs(600));
@@ -201,6 +178,31 @@ pub(super) async fn build_update_http_client(
         .map_err(|e| EngineError::Protocol(format!("failed to construct HTTP client: {e}")))
 }
 
+fn update_redirect_policy(allow_custom_base: bool) -> reqwest::redirect::Policy {
+    reqwest::redirect::Policy::custom(move |attempt| {
+        if attempt.previous().len() >= 10 {
+            return attempt.error("too many HTTP redirects during self-update");
+        }
+        if attempt
+            .previous()
+            .last()
+            .is_some_and(|prev| prev.scheme() == "https")
+            && attempt.url().scheme() != "https"
+        {
+            return attempt.error("refusing HTTPS to HTTP redirect downgrade");
+        }
+        if !allow_custom_base {
+            if attempt.url().scheme() != "https" {
+                return attempt.error("refusing non-HTTPS redirect target during self-update");
+            }
+            if is_disallowed_update_host(attempt.url()) {
+                return attempt.error("refusing redirect to loopback or private host");
+            }
+        }
+        attempt.follow()
+    })
+}
+
 fn build_reqwest_proxy(
     scheme: &str,
     host: &str,
@@ -226,14 +228,23 @@ fn format_proxy_url(scheme: &str, host: &str, port: u16) -> String {
     }
 }
 
+fn build_repo_url(
+    app: &AppConfig,
+    override_base: Option<&str>,
+    suffix: &str,
+) -> Result<Url, EngineError> {
+    let base_trimmed = resolve_update_base(app, override_base)?;
+    let endpoint = format!("{base_trimmed}/repos/{UPDATE_REPO_OWNER}/{UPDATE_REPO_NAME}/{suffix}");
+    Url::parse(&endpoint)
+        .map_err(|e| EngineError::InvalidInput(format!("invalid release URL '{endpoint}': {e}")))
+}
+
 pub(super) fn build_release_url(
     app: &AppConfig,
     override_base: Option<&str>,
     tag: Option<&str>,
 ) -> Result<Url, EngineError> {
-    let base_trimmed = resolve_update_base(app, override_base)?;
-
-    let endpoint = match tag {
+    let suffix = match tag {
         Some(raw_tag) => {
             let validated_tag = validate_release_tag(raw_tag)?;
             // Release tags for this repository are `v`-prefixed; accept bare versions too.
@@ -242,27 +253,18 @@ pub(super) fn build_release_url(
             } else {
                 format!("v{validated_tag}")
             };
-            format!(
-                "{base_trimmed}/repos/{UPDATE_REPO_OWNER}/{UPDATE_REPO_NAME}/releases/tags/{normalized_tag}"
-            )
+            format!("releases/tags/{normalized_tag}")
         }
-        None => {
-            format!("{base_trimmed}/repos/{UPDATE_REPO_OWNER}/{UPDATE_REPO_NAME}/releases/latest")
-        }
+        None => "releases/latest".to_string(),
     };
-    Url::parse(&endpoint)
-        .map_err(|e| EngineError::InvalidInput(format!("invalid release URL '{endpoint}': {e}")))
+    build_repo_url(app, override_base, &suffix)
 }
 
 pub(super) fn build_release_list_url(
     app: &AppConfig,
     override_base: Option<&str>,
 ) -> Result<Url, EngineError> {
-    let base_trimmed = resolve_update_base(app, override_base)?;
-    let endpoint =
-        format!("{base_trimmed}/repos/{UPDATE_REPO_OWNER}/{UPDATE_REPO_NAME}/releases?per_page=30");
-    Url::parse(&endpoint)
-        .map_err(|e| EngineError::InvalidInput(format!("invalid release URL '{endpoint}': {e}")))
+    build_repo_url(app, override_base, "releases?per_page=30")
 }
 
 fn resolve_update_base<'a>(

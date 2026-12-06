@@ -235,7 +235,7 @@ impl BoundedDiskWriter {
 
     /// Updates file size after discovering total length (unknown-size streaming downloads)
     /// and returns the computed `part_header_crc32`.
-    pub async fn set_total_size(&self, total_size: u64) -> Result<Option<u32>, EngineError> {
+    pub(crate) async fn set_total_size(&self, total_size: u64) -> Result<Option<u32>, EngineError> {
         self.request(|reply| DiskCmd::SetTotalSize {
             total_size,
             reset_header: false,

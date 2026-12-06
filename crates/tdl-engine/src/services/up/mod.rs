@@ -125,6 +125,15 @@ pub(crate) async fn submit_upload(
     }
     let mut summary = UploadSummary::default();
 
+    let batch_ctx = UploadBatchCtx {
+        namespace: &opts.namespace,
+        target_peer: &target_peer,
+        topic_id,
+        caption: &caption,
+        caption_entities: &caption_entities,
+        restart: opts.restart,
+    };
+
     for batch in batches {
         if cancel.is_cancelled() {
             return Err(EngineError::Canceled);
@@ -137,66 +146,99 @@ pub(crate) async fn submit_upload(
             && rec.completed
         {
             if opts.remove {
-                for item in &batch {
-                    if let Some(ref thumb) = item.file.thumb_path {
-                        thumbs.release(thumb, false, &mut summary.removed_files)?;
-                    }
-                }
+                release_skipped_batch_thumbs(&batch, &mut thumbs, &mut summary.removed_files)?;
             }
             summary.skipped_idempotent += batch.len();
             continue;
         }
 
-        let sent_ids = upload_and_send_batch(
-            engine,
-            &opts.namespace,
-            &target_peer,
-            topic_id,
-            &caption,
-            &caption_entities,
-            opts.restart,
-            &idem_key,
+        let sent_ids =
+            upload_and_send_batch(engine, &batch_ctx, &idem_key, &batch, &cancel).await?;
+        record_confirmed_batch(
             &batch,
-            &cancel,
-        )
-        .await?;
-
-        for item in &batch {
-            summary.uploaded.push(UploadedItemResult {
-                source_path: item.file.path.clone(),
-                thumb_path: item.file.thumb_path.clone(),
-                target: target_peer.clone(),
-                sent_message_ids: sent_ids.clone(),
-            });
-            // Strictly post-confirm removal of source file, and ref-counted removal of .thumb
-            // sidecar only after the final batch referencing it confirms delivery.
-            if opts.remove {
-                std::fs::remove_file(&item.file.path).map_err(|e| {
-                    EngineError::from_io_with_path(item.file.path.display().to_string(), e)
-                })?;
-                summary.removed_files.push(item.file.path.clone());
-                if let Some(ref thumb) = item.file.thumb_path {
-                    thumbs.release(thumb, true, &mut summary.removed_files)?;
-                }
-            }
-        }
+            &target_peer,
+            &sent_ids,
+            opts.remove,
+            &mut thumbs,
+            &mut summary,
+        )?;
     }
 
     Ok(summary)
 }
 
-#[expect(
-    clippy::too_many_arguments,
-    reason = "per-batch upload helper avoids repeating option-field wrapper structs"
-)]
+struct UploadBatchCtx<'a> {
+    namespace: &'a Namespace,
+    target_peer: &'a PeerRefData,
+    topic_id: Option<i32>,
+    caption: &'a str,
+    caption_entities: &'a [MessageEntityData],
+    restart: bool,
+}
+
+fn release_skipped_batch_thumbs(
+    batch: &[PreparedUploadItem],
+    thumbs: &mut ThumbRefs,
+    removed_files: &mut Vec<PathBuf>,
+) -> Result<(), EngineError> {
+    for item in batch {
+        if let Some(ref thumb) = item.file.thumb_path {
+            thumbs.release(thumb, false, removed_files)?;
+        }
+    }
+    Ok(())
+}
+
+fn record_confirmed_batch(
+    batch: &[PreparedUploadItem],
+    target_peer: &PeerRefData,
+    sent_ids: &[i32],
+    remove: bool,
+    thumbs: &mut ThumbRefs,
+    summary: &mut UploadSummary,
+) -> Result<(), EngineError> {
+    for item in batch {
+        summary.uploaded.push(UploadedItemResult {
+            source_path: item.file.path.clone(),
+            thumb_path: item.file.thumb_path.clone(),
+            target: target_peer.clone(),
+            sent_message_ids: sent_ids.to_vec(),
+        });
+        // Strictly post-confirm removal of source file, and ref-counted removal of .thumb
+        // sidecar only after the final batch referencing it confirms delivery.
+        if remove {
+            std::fs::remove_file(&item.file.path).map_err(|e| {
+                EngineError::from_io_with_path(item.file.path.display().to_string(), e)
+            })?;
+            summary.removed_files.push(item.file.path.clone());
+            if let Some(ref thumb) = item.file.thumb_path {
+                thumbs.release(thumb, true, &mut summary.removed_files)?;
+            }
+        }
+    }
+    Ok(())
+}
+
+async fn upload_single_file(
+    engine: &EngineHandle,
+    seed: &str,
+    restart_flag: bool,
+    mut req: KernelUploadRequest,
+    cancel: &CancelToken,
+) -> Result<tdl_protocol::UploadedFileDescriptor, EngineError> {
+    let det_id = deterministic_transfer_id(seed.as_bytes());
+    let (task_id, restart) = resolve_upload_task_id(engine, det_id, restart_flag).await?;
+    req.task_id = Some(task_id);
+    req.restart = restart;
+    Ok(engine
+        .run_upload(req, cancel.child_token())
+        .await?
+        .descriptor)
+}
+
 async fn upload_and_send_batch(
     engine: &EngineHandle,
-    namespace: &Namespace,
-    target_peer: &PeerRefData,
-    topic_id: Option<i32>,
-    caption: &str,
-    caption_entities: &[MessageEntityData],
-    restart_flag: bool,
+    ctx: &UploadBatchCtx<'_>,
     idem_key: &str,
     batch: &[PreparedUploadItem],
     cancel: &CancelToken,
@@ -205,28 +247,28 @@ async fn upload_and_send_batch(
     let mut descriptors = Vec::with_capacity(batch.len());
 
     for (idx, item) in batch.iter().enumerate() {
-        let det_id = deterministic_transfer_id(format!("{idem_key}|main|{idx}").as_bytes());
-        let (task_id, restart) = resolve_upload_task_id(engine, det_id, restart_flag).await?;
-        let mut handle = engine
-            .run_upload(
-                KernelUploadRequest {
-                    task_id: Some(task_id),
-                    namespace: namespace.clone(),
-                    source_path: item.file.path.clone(),
-                    upload_name: item.upload_name.clone(),
-                    mime_type: item.mime_type.clone(),
-                    is_photo: item.kind.is_photo(),
-                    caption: if idx == 0 {
-                        caption.to_string()
-                    } else {
-                        String::new()
-                    },
-                    restart,
-                    pause_on_cancel: true,
+        let mut descriptor = upload_single_file(
+            engine,
+            &format!("{idem_key}|main|{idx}"),
+            ctx.restart,
+            KernelUploadRequest {
+                task_id: None,
+                namespace: ctx.namespace.clone(),
+                source_path: item.file.path.clone(),
+                upload_name: item.upload_name.clone(),
+                mime_type: item.mime_type.clone(),
+                is_photo: item.kind.is_photo(),
+                caption: if idx == 0 {
+                    ctx.caption.to_string()
+                } else {
+                    String::new()
                 },
-                cancel.child_token(),
-            )
-            .await?;
+                restart: false,
+                pause_on_cancel: true,
+            },
+            cancel,
+        )
+        .await?;
 
         if let Some(ref thumb_path) = item.file.thumb_path {
             let thumb_name = thumb_path
@@ -234,53 +276,50 @@ async fn upload_and_send_batch(
                 .and_then(|s| s.to_str())
                 .unwrap_or("thumb.jpg")
                 .to_string();
-            let thumb_mime = item.file.thumb_mime.unwrap_or("image/jpeg");
-            let thumb_det_id =
-                deterministic_transfer_id(format!("{idem_key}|thumb|{idx}").as_bytes());
-            let (thumb_tid, thumb_restart) =
-                resolve_upload_task_id(engine, thumb_det_id, restart_flag).await?;
-            let thumb_handle = engine
-                .run_upload(
-                    KernelUploadRequest {
-                        task_id: Some(thumb_tid),
-                        namespace: namespace.clone(),
-                        source_path: thumb_path.clone(),
-                        upload_name: thumb_name,
-                        mime_type: thumb_mime.to_string(),
-                        is_photo: false,
-                        caption: String::new(),
-                        restart: thumb_restart,
-                        pause_on_cancel: true,
-                    },
-                    cancel.child_token(),
-                )
-                .await?;
-            handle.descriptor.thumb = Some(Box::new(thumb_handle.descriptor));
+            let thumb_desc = upload_single_file(
+                engine,
+                &format!("{idem_key}|thumb|{idx}"),
+                ctx.restart,
+                KernelUploadRequest {
+                    task_id: None,
+                    namespace: ctx.namespace.clone(),
+                    source_path: thumb_path.clone(),
+                    upload_name: thumb_name,
+                    mime_type: item.file.thumb_mime.unwrap_or("image/jpeg").to_string(),
+                    is_photo: false,
+                    caption: String::new(),
+                    restart: false,
+                    pause_on_cancel: true,
+                },
+                cancel,
+            )
+            .await?;
+            descriptor.thumb = Some(Box::new(thumb_desc));
         }
 
         if idx == 0 {
-            handle.descriptor.caption_entities = caption_entities.to_vec();
+            descriptor.caption_entities = ctx.caption_entities.to_vec();
         }
         match item.kind {
             UploadKind::Photo => {}
             UploadKind::Video(vm) => {
-                handle.descriptor.video_meta = Some(vm);
-                handle.descriptor.nosound_video = false;
+                descriptor.video_meta = Some(vm);
+                descriptor.nosound_video = false;
             }
             UploadKind::Audio => {
-                handle.descriptor.audio_meta = item.audio_meta.clone();
+                descriptor.audio_meta = item.audio_meta.clone();
             }
             UploadKind::Document => {
-                handle.descriptor.force_file = in_album;
+                descriptor.force_file = in_album;
             }
         }
-        descriptors.push(handle.descriptor);
+        descriptors.push(descriptor);
     }
 
     let send_req = SendMediaRequest {
-        target: target_peer.clone(),
+        target: ctx.target_peer.clone(),
         reply_to_msg_id: None,
-        reply_to_topic_id: topic_id,
+        reply_to_topic_id: ctx.topic_id,
         silent: false,
         items: descriptors,
     };

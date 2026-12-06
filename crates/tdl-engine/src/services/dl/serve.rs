@@ -41,12 +41,7 @@ pub(crate) async fn prepare_serve_session(
         ));
     }
 
-    let takeout_lease: Option<TakeoutLease> = if takeout {
-        let cfg = engine.config().takeout.clone().unwrap_or_default();
-        Some(engine.acquire_takeout(cfg, cancel).await?)
-    } else {
-        None
-    };
+    let takeout_lease = engine.acquire_optional_takeout(takeout, cancel).await?;
 
     let entries_res = collect_serve_entries(engine, &dialog_specs, cancel).await;
     let mut entries = match entries_res {

@@ -5,7 +5,6 @@ pub(super) mod sources;
 use std::collections::HashSet;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex as StdMutex};
-use std::time::{SystemTime, UNIX_EPOCH};
 
 use tdl_core::{
     ChunkBitmap, CompiledTemplate, FileTemplateContext, MediaDescriptor, Namespace, SafePath,
@@ -18,7 +17,7 @@ use crate::CancelToken;
 use crate::engine::{DestCollisionKey, EngineHandle, dest_collision_key};
 use crate::error::EngineError;
 use crate::events::{EngineEvent, NoticeLevel};
-use crate::scheduler::{KernelDownloadRequest, KernelDownloadResult};
+use crate::scheduler::{KernelDownloadRequest, KernelDownloadResult, now_unix_ms};
 use crate::services::{ext_filters, matches_ext_filters, media_display_name};
 use crate::takeout::TakeoutLease;
 use rewrite::{compute_dl_task_id, matches_existing_post_rewrite, maybe_rewrite_ext};
@@ -143,19 +142,26 @@ pub(crate) async fn submit_download(
         ));
     }
 
-    let takeout_lease: Option<Arc<TakeoutLease>> = if opts.takeout {
-        let cfg = engine.config().takeout.clone().unwrap_or_default();
-        Some(Arc::new(engine.acquire_takeout(cfg, &cancel).await?))
-    } else {
-        None
+    let takeout_lease = engine
+        .acquire_optional_takeout(opts.takeout, &cancel)
+        .await?
+        .map(Arc::new);
+    let plan_ctx = DownloadPlanCtx {
+        opts: &opts,
+        include_exts: &include_exts,
+        exclude_exts: &exclude_exts,
+        mime_filters: opts
+            .mime_filters
+            .iter()
+            .map(|p| p.trim().to_ascii_lowercase())
+            .filter(|p| !p.is_empty())
+            .collect(),
+        compiled_template: &compiled_template,
     };
 
     let res = execute_download_plan(
         engine,
-        &opts,
-        &include_exts,
-        &exclude_exts,
-        &compiled_template,
+        &plan_ctx,
         dialog_specs,
         initial_failed,
         takeout_lease.clone(),
@@ -174,16 +180,48 @@ pub(crate) async fn submit_download(
     res
 }
 
-#[expect(
-    clippy::too_many_arguments,
-    reason = "call shape mirrors the service/protocol layer; a parameter struct would be forwarding boilerplate"
-)]
+struct DownloadPlanCtx<'a> {
+    opts: &'a DownloadOptions,
+    include_exts: &'a [String],
+    exclude_exts: &'a [String],
+    mime_filters: Vec<String>,
+    compiled_template: &'a CompiledTemplate,
+}
+
+impl DownloadPlanCtx<'_> {
+    fn matches_media(&self, display_name: &str, mime_str: &str, size_opt: Option<u64>) -> bool {
+        matches_ext_filters(display_name, self.include_exts, self.exclude_exts)
+            && (self.mime_filters.is_empty()
+                || self
+                    .mime_filters
+                    .iter()
+                    .any(|p| mime_str.to_ascii_lowercase().starts_with(p)))
+            && self
+                .opts
+                .min_size
+                .is_none_or(|min_sz| size_opt.is_none_or(|s| s >= min_sz))
+            && self
+                .opts
+                .max_size
+                .is_none_or(|max_sz| size_opt.is_none_or(|s| s <= max_sz))
+    }
+}
+
+fn record_failure(
+    summary: &mut DownloadSummary,
+    first_err: &mut Option<EngineError>,
+    key: String,
+    err: EngineError,
+) {
+    summary.failed.push((key, err.to_string()));
+    if first_err.is_none() {
+        *first_err = Some(err);
+    }
+}
+
 async fn execute_download_plan(
     engine: &EngineHandle,
-    opts: &DownloadOptions,
-    include_exts: &[String],
-    exclude_exts: &[String],
-    compiled_template: &CompiledTemplate,
+    plan_ctx: &DownloadPlanCtx<'_>,
     dialog_specs: Vec<DialogSourceSpec>,
     initial_failed: Vec<(String, String)>,
     takeout_lease: Option<Arc<TakeoutLease>>,
@@ -196,10 +234,7 @@ async fn execute_download_plan(
 
     let candidates = collect_download_candidates(
         engine,
-        opts,
-        include_exts,
-        exclude_exts,
-        compiled_template,
+        plan_ctx,
         dialog_specs,
         takeout_lease.as_deref().map(TakeoutLease::id),
         &mut summary,
@@ -208,7 +243,7 @@ async fn execute_download_plan(
     .await?;
 
     let (planned, mut first_err) =
-        plan_download_items(engine, opts, candidates, &mut summary).await?;
+        plan_download_items(engine, plan_ctx.opts, candidates, &mut summary).await?;
 
     if summary.skipped_deleted > 0 {
         engine.bus().emit(EngineEvent::LogNotice {
@@ -220,7 +255,7 @@ async fn execute_download_plan(
 
     run_download_batch(
         engine,
-        opts,
+        plan_ctx.opts,
         planned,
         takeout_lease,
         &mut summary,
@@ -238,33 +273,18 @@ async fn execute_download_plan(
     Ok(summary)
 }
 
-#[expect(
-    clippy::too_many_arguments,
-    reason = "call shape mirrors execute_download_plan without forwarding boilerplate"
-)]
 async fn collect_download_candidates(
     engine: &EngineHandle,
-    opts: &DownloadOptions,
-    include_exts: &[String],
-    exclude_exts: &[String],
-    compiled_template: &CompiledTemplate,
+    plan_ctx: &DownloadPlanCtx<'_>,
     dialog_specs: Vec<DialogSourceSpec>,
     takeout_id: Option<tdl_protocol::TakeoutSessionId>,
     summary: &mut DownloadSummary,
     cancel: &CancelToken,
 ) -> Result<Vec<CandidateItem>, EngineError> {
+    let opts = plan_ctx.opts;
     let mut seen_messages: HashSet<(PeerIdKind, i64, i32)> = HashSet::new();
     let mut candidates = Vec::new();
-    let now_secs = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_secs() as i64;
-    let active_mime_filters: Vec<String> = opts
-        .mime_filters
-        .iter()
-        .map(|p| p.trim().to_ascii_lowercase())
-        .filter(|p| !p.is_empty())
-        .collect();
+    let now_secs = now_unix_ms() / 1000;
 
     for spec in dialog_specs {
         if cancel.is_cancelled() {
@@ -295,18 +315,7 @@ async fn collect_download_candidates(
                 .as_deref()
                 .unwrap_or("application/octet-stream");
             let size_opt = media.size;
-            let matches_filters = matches_ext_filters(&display_name, include_exts, exclude_exts)
-                && (active_mime_filters.is_empty()
-                    || active_mime_filters
-                        .iter()
-                        .any(|p| mime_str.to_ascii_lowercase().starts_with(p)))
-                && opts
-                    .min_size
-                    .is_none_or(|min_sz| size_opt.is_none_or(|s| s >= min_sz))
-                && opts
-                    .max_size
-                    .is_none_or(|max_sz| size_opt.is_none_or(|s| s <= max_sz));
-            if !matches_filters {
+            if !plan_ctx.matches_media(&display_name, mime_str, size_opt) {
                 summary.skipped_filtered += 1;
                 continue;
             }
@@ -320,7 +329,7 @@ async fn collect_download_candidates(
                 size_opt.unwrap_or(0),
                 now_secs,
             );
-            let rel_path = PathBuf::from(compiled_template.render(&ctx)?);
+            let rel_path = PathBuf::from(plan_ctx.compiled_template.render(&ctx)?);
             let final_safe = SafePath::resolve_contained_or_create_base(&opts.dir, &rel_path)?;
 
             if opts.skip_same
@@ -383,12 +392,12 @@ async fn plan_download_items(
                          --overwrite to replace it",
                         cand.final_safe.as_path().display()
                     ));
-                    summary
-                        .failed
-                        .push((format!("{}/{}", cand.peer_id, cand.msg_id), err.to_string()));
-                    if first_err.is_none() {
-                        first_err = Some(err);
-                    }
+                    record_failure(
+                        summary,
+                        &mut first_err,
+                        format!("{}/{}", cand.peer_id, cand.msg_id),
+                        err,
+                    );
                     continue;
                 }
             } else {
@@ -403,12 +412,12 @@ async fn plan_download_items(
                 "duplicate destination '{}' in download batch; include '{{{{ .MessageID }}}}' in template",
                 cand.final_safe.as_path().display()
             ));
-            summary
-                .failed
-                .push((format!("{}/{}", cand.peer_id, cand.msg_id), err.to_string()));
-            if first_err.is_none() {
-                first_err = Some(err);
-            }
+            record_failure(
+                summary,
+                &mut first_err,
+                format!("{}/{}", cand.peer_id, cand.msg_id),
+                err,
+            );
             continue;
         }
 
@@ -426,6 +435,16 @@ async fn plan_download_items(
     Ok((planned, first_err))
 }
 
+struct DownloadBatchShared {
+    engine: EngineHandle,
+    namespace: Namespace,
+    base_dir: PathBuf,
+    overwrite: bool,
+    rewrite_ext: bool,
+    rewrite_lock: StdMutex<()>,
+    takeout: Option<Arc<TakeoutLease>>,
+}
+
 async fn run_download_batch(
     engine: &EngineHandle,
     opts: &DownloadOptions,
@@ -437,7 +456,15 @@ async fn run_download_batch(
 ) -> Result<(), EngineError> {
     let concurrency = engine.config().app.limit.clamp(1, 64);
     let delay = engine.config().app.delay;
-    let rewrite_lock = Arc::new(StdMutex::new(()));
+    let shared = Arc::new(DownloadBatchShared {
+        engine: engine.clone(),
+        namespace: opts.namespace.clone(),
+        base_dir: opts.dir.clone(),
+        overwrite: opts.overwrite,
+        rewrite_ext: opts.rewrite_ext,
+        rewrite_lock: StdMutex::new(()),
+        takeout: takeout_lease,
+    });
     let mut join_set: JoinSet<(String, Result<KernelDownloadResult, EngineError>)> = JoinSet::new();
     let mut planned = planned.into_iter().enumerate();
     // Stops the items still running when the batch is canceled, without canceling the caller.
@@ -460,29 +487,11 @@ async fn run_download_batch(
                 }
             }
 
-            let eng = engine.clone();
-            let ns = opts.namespace.clone();
-            let base_dir = opts.dir.clone();
-            let overwrite = opts.overwrite;
-            let rewrite_ext = opts.rewrite_ext;
-            let rewrite_lock = Arc::clone(&rewrite_lock);
-            let lease = takeout_lease.clone();
+            let batch_shared = Arc::clone(&shared);
             let item_cancel = batch_cancel.clone();
             let item_key = format!("{}/{}", item.peer_id, item.msg_id);
-
             join_set.spawn(async move {
-                let res = run_download_item(
-                    eng,
-                    ns,
-                    base_dir,
-                    overwrite,
-                    rewrite_ext,
-                    rewrite_lock,
-                    lease,
-                    item,
-                    item_cancel,
-                )
-                .await;
+                let res = run_download_item(batch_shared, item, item_cancel).await;
                 (item_key, res)
             });
         }
@@ -495,64 +504,55 @@ async fn run_download_batch(
             Ok((_, Err(EngineError::Canceled))) => {
                 return Err(cancel_batch(&batch_cancel, &mut join_set).await);
             }
-            Ok((key, Err(err))) => {
-                summary.failed.push((key, err.to_string()));
-                if first_err.is_none() {
-                    *first_err = Some(err);
-                }
-            }
-            Err(join_err) => {
-                let msg = join_err.to_string();
-                summary.failed.push(("task".to_string(), msg.clone()));
-                if first_err.is_none() {
-                    *first_err = Some(EngineError::Protocol(format!(
-                        "download failed for task: {msg}"
-                    )));
-                }
-            }
+            Ok((key, Err(err))) => record_failure(summary, first_err, key, err),
+            Err(join_err) => record_failure(
+                summary,
+                first_err,
+                "task".to_string(),
+                EngineError::Protocol(format!("download failed for task: {join_err}")),
+            ),
         }
     }
 
     Ok(())
 }
 
-#[expect(
-    clippy::too_many_arguments,
-    reason = "task spawn closure forwards owned per-item download parameters"
-)]
 async fn run_download_item(
-    eng: EngineHandle,
-    ns: Namespace,
-    base_dir: PathBuf,
-    overwrite: bool,
-    rewrite_ext: bool,
-    rewrite_lock: Arc<StdMutex<()>>,
-    lease: Option<Arc<TakeoutLease>>,
+    shared: Arc<DownloadBatchShared>,
     item: PlannedItem,
     item_cancel: CancelToken,
 ) -> Result<KernelDownloadResult, EngineError> {
     let req = KernelDownloadRequest {
         task_id: Some(item.task_id),
-        namespace: ns,
+        namespace: shared.namespace.clone(),
         media: item.media,
-        base_dir: base_dir.clone(),
+        base_dir: shared.base_dir.clone(),
         relative_path: item.rel_path,
         create_base_dir: true,
-        overwrite,
+        overwrite: shared.overwrite,
         restart: item.restart,
         pause_on_cancel: true,
-        takeout: lease,
+        takeout: shared.takeout.clone(),
     };
-    let mut dl_res = eng.run_download(req, item_cancel).await?;
-    if !rewrite_ext {
+    let mut dl_res = shared.engine.run_download(req, item_cancel).await?;
+    if !shared.rewrite_ext {
         return Ok(dl_res);
     }
 
     let final_safe = item.final_safe;
     let dl_dest = dl_res.destination.clone();
+    let rewrite_shared = Arc::clone(&shared);
     let rewrite_res = tokio::task::spawn_blocking(move || {
-        let _guard = rewrite_lock.lock().unwrap_or_else(|e| e.into_inner());
-        match maybe_rewrite_ext(&base_dir, &final_safe, &dl_dest, overwrite) {
+        let _guard = rewrite_shared
+            .rewrite_lock
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        match maybe_rewrite_ext(
+            &rewrite_shared.base_dir,
+            &final_safe,
+            &dl_dest,
+            rewrite_shared.overwrite,
+        ) {
             Ok(new_dest) => Ok(new_dest),
             Err(err) => {
                 if let Ok(meta) = std::fs::symlink_metadata(&dl_dest)
@@ -572,33 +572,33 @@ async fn run_download_item(
     match rewrite_res {
         Ok(new_dest) => {
             if new_dest != dl_res.destination {
-                if let Ok(Some(mut task)) = eng.storage().get_task(dl_res.task_id).await {
+                if let Ok(Some(mut task)) = shared.engine.storage().get_task(dl_res.task_id).await {
                     task.destination = Some(new_dest.clone());
-                    let _ = eng.storage().upsert_task(&task).await;
+                    let _ = shared.engine.storage().upsert_task(&task).await;
                 }
                 dl_res.destination = new_dest;
             }
             Ok(dl_res)
         }
         Err(err) => {
-            if let Ok(Some(mut task)) = eng.storage().get_task(dl_res.task_id).await {
+            if let Ok(Some(mut task)) = shared.engine.storage().get_task(dl_res.task_id).await {
                 let prev = task.state;
                 task.state = TransferState::Failed;
                 task.destination = None;
                 task.last_error = Some(err.to_string());
                 task.bitmap = ChunkBitmap::new(task.bitmap.total_size());
-                let _ = eng.storage().upsert_task(&task).await;
+                let _ = shared.engine.storage().upsert_task(&task).await;
                 if prev != TransferState::Failed {
-                    eng.bus().emit(EngineEvent::TaskStateChanged {
+                    shared.engine.bus().emit(EngineEvent::TaskStateChanged {
                         task_id: dl_res.task_id,
                         from: Some(prev),
                         to: TransferState::Failed,
                         reason: Some(err.to_string()),
-                        at_ms: crate::scheduler::now_unix_ms(),
+                        at_ms: now_unix_ms(),
                     });
                 }
             }
-            eng.bus().emit(EngineEvent::Error {
+            shared.engine.bus().emit(EngineEvent::Error {
                 task_id: Some(dl_res.task_id),
                 message: err.to_string(),
                 retryable: err.is_retryable(),

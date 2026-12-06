@@ -107,7 +107,7 @@ impl AdaptiveConcurrencyController {
     }
 
     /// Applies multiplicative decrease on rate limits (`FLOOD_WAIT`) or transient errors.
-    pub fn on_rate_limit_or_error(&self, dc_id: i32) {
+    pub(crate) fn on_rate_limit_or_error(&self, dc_id: i32) {
         if !self.cfg.enabled {
             return;
         }

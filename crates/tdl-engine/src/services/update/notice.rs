@@ -7,7 +7,7 @@
 
 use std::io::{Read as _, Write as _};
 use std::path::{Path, PathBuf};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 use tdl_core::AppConfig;
@@ -259,9 +259,7 @@ pub async fn fetch_latest_stable(
 
 /// Current Unix time in seconds.
 pub(crate) fn unix_now() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_or(0, |d| d.as_secs())
+    (crate::scheduler::now_unix_ms().max(0) as u64) / 1000
 }
 
 /// One install's update notices: where its state lives, which version runs, how it updates.

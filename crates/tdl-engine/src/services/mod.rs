@@ -277,90 +277,57 @@ pub(crate) async fn expand_grouped_messages(
     by_id.insert(anchor.id, anchor.clone());
 
     const STEP: i32 = 30;
-
-    // 1. Page upward from `anchor.id` while the highest ID in the window matches `grouped_id`.
-    let mut cursor_low = anchor.id;
-    let mut seen_up_cursors: HashSet<i32> = HashSet::new();
-    for _ in 0..16 {
-        if cancel.is_cancelled() {
-            return Err(EngineError::Canceled);
-        }
-        if !seen_up_cursors.insert(cursor_low) {
-            break;
-        }
-        let window_top = cursor_low.saturating_add(STEP).saturating_add(1);
-        let query = tdl_protocol::HistoryQuery {
-            offset_id: window_top,
-            offset_date: 0,
-            add_offset: 0,
-            limit: STEP,
-            max_id: 0,
-            min_id: cursor_low,
-            takeout_id,
-        };
-        let batch =
-            retry_on_flood(engine, cancel, || engine.backend().get_history(peer, query)).await?;
-
-        if batch.is_empty() {
-            break;
-        }
-        let mut max_batch_id = i32::MIN;
-        let mut max_matches_group = false;
-        for m in batch {
-            if m.id > max_batch_id {
-                max_batch_id = m.id;
-                max_matches_group = m.grouped_id == Some(gid);
+    for upward in [true, false] {
+        let mut cursor = anchor.id;
+        let mut seen_cursors: HashSet<i32> = HashSet::new();
+        for _ in 0..16 {
+            if cancel.is_cancelled() {
+                return Err(EngineError::Canceled);
             }
-            if m.grouped_id == Some(gid) {
-                by_id.insert(m.id, m);
+            if (!upward && cursor <= 1) || !seen_cursors.insert(cursor) {
+                break;
             }
-        }
-        if !max_matches_group || max_batch_id <= cursor_low {
-            break;
-        }
-        cursor_low = max_batch_id;
-    }
-
-    // 2. Page downward from `anchor.id` while the lowest ID in the window matches `grouped_id`.
-    let mut offset_id = anchor.id;
-    let mut seen_down_offsets: HashSet<i32> = HashSet::new();
-    for _ in 0..16 {
-        if cancel.is_cancelled() {
-            return Err(EngineError::Canceled);
-        }
-        if offset_id <= 1 || !seen_down_offsets.insert(offset_id) {
-            break;
-        }
-        let query = tdl_protocol::HistoryQuery {
-            offset_id,
-            offset_date: 0,
-            add_offset: 0,
-            limit: STEP,
-            max_id: 0,
-            min_id: 0,
-            takeout_id,
-        };
-        let batch =
-            retry_on_flood(engine, cancel, || engine.backend().get_history(peer, query)).await?;
-
-        if batch.is_empty() {
-            break;
-        }
-        let mut min_batch_id = i32::MAX;
-        let mut min_matches_group = false;
-        for m in batch {
-            if m.id < min_batch_id {
-                min_batch_id = m.id;
-                min_matches_group = m.grouped_id == Some(gid);
+            let (offset_id, min_id) = if upward {
+                (cursor.saturating_add(STEP).saturating_add(1), cursor)
+            } else {
+                (cursor, 0)
+            };
+            let query = tdl_protocol::HistoryQuery {
+                offset_id,
+                offset_date: 0,
+                add_offset: 0,
+                limit: STEP,
+                max_id: 0,
+                min_id,
+                takeout_id,
+            };
+            let batch =
+                retry_on_flood(engine, cancel, || engine.backend().get_history(peer, query))
+                    .await?;
+            if batch.is_empty() {
+                break;
             }
-            if m.grouped_id == Some(gid) {
-                by_id.insert(m.id, m);
+            let mut edge_id = if upward { i32::MIN } else { i32::MAX };
+            let mut edge_matches_group = false;
+            for m in batch {
+                let is_better_edge = if upward {
+                    m.id > edge_id
+                } else {
+                    m.id < edge_id
+                };
+                if is_better_edge {
+                    edge_id = m.id;
+                    edge_matches_group = m.grouped_id == Some(gid);
+                }
+                if m.grouped_id == Some(gid) {
+                    by_id.insert(m.id, m);
+                }
             }
+            if !edge_matches_group || (upward && edge_id <= cursor) || (!upward && edge_id <= 1) {
+                break;
+            }
+            cursor = edge_id;
         }
-        if !min_matches_group || min_batch_id <= 1 {
-            break;
-        }
-        offset_id = min_batch_id;
     }
 
     Ok(by_id.into_values().collect())

@@ -279,31 +279,9 @@ pub(crate) async fn apply_update_with_events(
         });
     }
 
-    let checksums_url = parse_and_validate_asset_url(&check.checksum_url, has_custom_base)?;
-    let checksums_bytes =
-        download_bounded_bytes(&client, &checksums_url, MAX_CHECKSUM_BYTES, cancel).await?;
-
-    let signature_verified = verify_release_signature(
-        events,
-        &client,
-        &checksums_bytes,
-        check.signature_url.as_deref(),
-        opts.signing_public_key.as_ref(),
-        opts.require_signature,
-        has_custom_base,
-        cancel,
-    )
-    .await?;
-
-    let checksums_str = std::str::from_utf8(&checksums_bytes)
-        .map_err(|_| EngineError::Integrity(format!("{CHECKSUM_ASSET_NAME} is not valid UTF-8")))?;
-    let checksums = parse_checksums_txt(checksums_str)?;
-    let expected_sha256 = checksums.get(&check.asset_name).ok_or_else(|| {
-        EngineError::Integrity(format!(
-            "{CHECKSUM_ASSET_NAME} missing digest for '{}'",
-            check.asset_name
-        ))
-    })?;
+    let (expected_sha256, signature_verified) =
+        fetch_verified_asset_sha256(&client, &check, &opts, has_custom_base, events, cancel)
+            .await?;
 
     let asset_url = parse_and_validate_asset_url(&check.asset_url, has_custom_base)?;
 
@@ -355,6 +333,40 @@ pub(crate) async fn apply_update_with_events(
         sha256_hex: actual_sha256,
         signature_verified,
     })
+}
+
+async fn fetch_verified_asset_sha256(
+    client: &reqwest::Client,
+    check: &UpdateCheckResult,
+    opts: &UpdateOptions,
+    has_custom_base: bool,
+    events: Option<&EngineEventBus>,
+    cancel: &CancelToken,
+) -> Result<(String, bool), EngineError> {
+    let checksums_url = parse_and_validate_asset_url(&check.checksum_url, has_custom_base)?;
+    let checksums_bytes =
+        download_bounded_bytes(client, &checksums_url, MAX_CHECKSUM_BYTES, cancel).await?;
+    let signature_verified = verify_release_signature(
+        events,
+        client,
+        &checksums_bytes,
+        check.signature_url.as_deref(),
+        opts.signing_public_key.as_ref(),
+        opts.require_signature,
+        has_custom_base,
+        cancel,
+    )
+    .await?;
+    let checksums_str = std::str::from_utf8(&checksums_bytes)
+        .map_err(|_| EngineError::Integrity(format!("{CHECKSUM_ASSET_NAME} is not valid UTF-8")))?;
+    let checksums = parse_checksums_txt(checksums_str)?;
+    let expected = checksums.get(&check.asset_name).cloned().ok_or_else(|| {
+        EngineError::Integrity(format!(
+            "{CHECKSUM_ASSET_NAME} missing digest for '{}'",
+            check.asset_name
+        ))
+    })?;
+    Ok((expected, signature_verified))
 }
 
 fn extract_and_swap_archive(

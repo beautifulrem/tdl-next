@@ -148,7 +148,7 @@ impl std::fmt::Debug for DcPoolCoordinator {
 
 impl DcPoolCoordinator {
     /// Creates a new coordinator from `config`, `backend`, `media_pool`, and `bus`.
-    pub fn new(
+    pub(crate) fn new(
         config: &EngineConfig,
         backend: Arc<dyn MtprotoBackend>,
         media_pool: Arc<dyn MediaPool>,
@@ -205,17 +205,17 @@ impl DcPoolCoordinator {
     }
 
     /// Returns the underlying [`MediaPool`].
-    pub fn media_pool(&self) -> &Arc<dyn MediaPool> {
+    pub(crate) fn media_pool(&self) -> &Arc<dyn MediaPool> {
         &self.media_pool
     }
 
     /// Returns the underlying [`MtprotoBackend`].
-    pub fn backend(&self) -> &Arc<dyn MtprotoBackend> {
+    pub(crate) fn backend(&self) -> &Arc<dyn MtprotoBackend> {
         &self.backend
     }
 
     /// Returns the shared [`EngineEventBus`].
-    pub fn bus(&self) -> &EngineEventBus {
+    pub(crate) fn bus(&self) -> &EngineEventBus {
         &self.bus
     }
 
@@ -260,7 +260,7 @@ impl DcPoolCoordinator {
     /// Waits for any active DC flood cooldown and acquires an isolated [`LaneLease`],
     /// preserving raw [`ProtocolError`]s from `MediaPool::acquire_lane` (such as
     /// `DcFloodWait` from `auth.exportAuthorization` / `auth.importAuthorization`).
-    pub async fn acquire_media_lane_proto(
+    pub(crate) async fn acquire_media_lane_proto(
         &self,
         dc_id: i32,
         task_id: Option<TransferId>,
@@ -288,7 +288,7 @@ impl DcPoolCoordinator {
     }
 
     /// Returns live DC pool metrics combined with active rate-limit cooldowns.
-    pub async fn telemetry(&self) -> DcPoolTelemetry {
+    pub(crate) async fn telemetry(&self) -> DcPoolTelemetry {
         let metrics = self.media_pool.pool_metrics().await;
         let hints = *self.app_hints.read().await;
         DcPoolTelemetry {

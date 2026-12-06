@@ -149,50 +149,92 @@ pub(crate) async fn export_users(
         }
     }
 
-    let payload = serde_json::json!({
-        "id": peer.id,
-        "users": format_user_bucket(&buckets[0].2, opts.raw),
-        "admins": format_user_bucket(&buckets[1].2, opts.raw),
-        "kicked": format_user_bucket(&buckets[2].2, opts.raw),
-        "banned": format_user_bucket(&buckets[3].2, opts.raw),
-        "bots": format_user_bucket(&buckets[4].2, opts.raw),
-    });
+    let [
+        (_, _, users),
+        (_, _, admins),
+        (_, _, kicked),
+        (_, _, banned),
+        (_, _, bots),
+    ] = buckets;
+    let summary = ChatUsersSummary {
+        chat_id: peer.id,
+        output_path: opts.output.clone(),
+        users_count: users.len(),
+        admins_count: admins.len(),
+        kicked_count: kicked.len(),
+        banned_count: banned.len(),
+        bots_count: bots.len(),
+        skipped_buckets,
+    };
 
-    let target_out = opts.output.clone();
-    tokio::task::spawn_blocking(move || -> Result<(), EngineError> {
-        let (file, part) = open_atomic_json_part(&target_out)?;
-        let mut writer = BufWriter::new(file);
-        let out_str = target_out.display().to_string();
-        serde_json::to_writer_pretty(&mut writer, &payload)
-            .map_err(|e| EngineError::Io(format!("serialize users JSON: {e}")))?;
-        writer
-            .write_all(b"\n")
-            .map_err(|e| EngineError::from_io_with_path(&out_str, e))?;
-        let file = writer.into_inner().map_err(|e| {
-            EngineError::from_io_with_path(part.display().to_string(), e.into_error())
-        })?;
-        finalize_atomic_json_file(file, part, &target_out)
+    let target_out = opts.output;
+    let raw = opts.raw;
+    let peer_id = peer.id;
+    tokio::task::spawn_blocking(move || {
+        write_users_json(
+            &target_out,
+            peer_id,
+            raw,
+            [&users, &admins, &kicked, &banned, &bots],
+        )
     })
     .await
     .map_err(|e| EngineError::Io(format!("export users write task panicked: {e}")))??;
 
-    Ok(ChatUsersSummary {
-        chat_id: peer.id,
-        output_path: opts.output,
-        users_count: buckets[0].2.len(),
-        admins_count: buckets[1].2.len(),
-        kicked_count: buckets[2].2.len(),
-        banned_count: buckets[3].2.len(),
-        bots_count: buckets[4].2.len(),
-        skipped_buckets,
-    })
+    Ok(summary)
 }
 
-fn format_user_bucket(users: &[UserSummary], raw: bool) -> serde_json::Value {
-    if raw {
-        serde_json::to_value(users).unwrap_or(serde_json::Value::Array(Vec::new()))
-    } else {
-        let records: Vec<_> = users.iter().map(ExportedUserRecord::from).collect();
-        serde_json::to_value(records).unwrap_or(serde_json::Value::Array(Vec::new()))
+#[derive(Serialize)]
+#[serde(untagged)]
+enum UserBucket<'a> {
+    Raw(&'a [UserSummary]),
+    Compact(Vec<ExportedUserRecord<'a>>),
+}
+
+impl<'a> UserBucket<'a> {
+    fn new(users: &'a [UserSummary], raw: bool) -> Self {
+        if raw {
+            Self::Raw(users)
+        } else {
+            Self::Compact(users.iter().map(ExportedUserRecord::from).collect())
+        }
     }
+}
+
+#[derive(Serialize)]
+struct ExportedUsersPayload<'a> {
+    id: i64,
+    users: UserBucket<'a>,
+    admins: UserBucket<'a>,
+    kicked: UserBucket<'a>,
+    banned: UserBucket<'a>,
+    bots: UserBucket<'a>,
+}
+
+fn write_users_json(
+    target_out: &std::path::Path,
+    peer_id: i64,
+    raw: bool,
+    buckets: [&[UserSummary]; 5],
+) -> Result<(), EngineError> {
+    let payload = ExportedUsersPayload {
+        id: peer_id,
+        users: UserBucket::new(buckets[0], raw),
+        admins: UserBucket::new(buckets[1], raw),
+        kicked: UserBucket::new(buckets[2], raw),
+        banned: UserBucket::new(buckets[3], raw),
+        bots: UserBucket::new(buckets[4], raw),
+    };
+    let (file, part) = open_atomic_json_part(target_out)?;
+    let mut writer = BufWriter::new(file);
+    let out_str = target_out.display().to_string();
+    serde_json::to_writer_pretty(&mut writer, &payload)
+        .map_err(|e| EngineError::Io(format!("serialize users JSON: {e}")))?;
+    writer
+        .write_all(b"\n")
+        .map_err(|e| EngineError::from_io_with_path(&out_str, e))?;
+    let file = writer
+        .into_inner()
+        .map_err(|e| EngineError::from_io_with_path(part.display().to_string(), e.into_error()))?;
+    finalize_atomic_json_file(file, part, target_out)
 }
