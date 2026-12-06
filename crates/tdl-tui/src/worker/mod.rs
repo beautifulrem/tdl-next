@@ -299,8 +299,10 @@ impl Worker {
             UiCommand::Logout(ns) => return self.logout(ns).await,
             UiCommand::InstallUpdate { version } => self.install_update(version),
             UiCommand::SkipUpdate { version } => {
-                if let Some(notifier) = &self.update_notifier {
-                    notifier.skip(&version);
+                if let Some(notifier) = self.update_notifier.clone() {
+                    self.update_tasks.spawn(async move {
+                        let _ = tokio::task::spawn_blocking(move || notifier.skip(&version)).await;
+                    });
                 }
             }
         }

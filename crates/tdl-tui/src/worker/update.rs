@@ -6,6 +6,14 @@ use tokio::sync::mpsc;
 
 use crate::state::{UpdateOffer, WorkerUpdate};
 
+async fn run_blocking_notifier<R: Send + 'static>(
+    notifier: &UpdateNotifier,
+    f: impl FnOnce(UpdateNotifier) -> R + Send + 'static,
+) -> Option<R> {
+    let cloned = notifier.clone();
+    tokio::task::spawn_blocking(move || f(cloned)).await.ok()
+}
+
 /// Offers the release the cache already knows about, then asks GitHub when a day has passed
 /// and offers anything newer. An offer counts as the day's reminder, so the next command or
 /// TUI session within a day stays quiet about the same release.
@@ -14,15 +22,29 @@ pub(super) async fn offer_update(
     tx: mpsc::Sender<WorkerUpdate>,
     cancel: CancelToken,
 ) {
-    if let Some(notice) = notifier.pending() {
+    if let Some(notice) = run_blocking_notifier(&notifier, |n| n.pending())
+        .await
+        .flatten()
+    {
         send_offer(&notifier, &notice, &tx).await;
     }
-    if !notifier.check_due() {
+    let check_due = run_blocking_notifier(&notifier, |n| {
+        if !n.check_due() {
+            return false;
+        }
+        n.mark_check_started();
+        true
+    })
+    .await
+    .unwrap_or(false);
+    if !check_due {
         return;
     }
-    notifier.mark_check_started();
     notifier.refresh(&cancel).await;
-    if let Some(notice) = notifier.pending() {
+    if let Some(notice) = run_blocking_notifier(&notifier, |n| n.pending())
+        .await
+        .flatten()
+    {
         send_offer(&notifier, &notice, &tx).await;
     }
 }
@@ -45,7 +67,8 @@ async fn send_offer(
         command,
     };
     if tx.send(WorkerUpdate::UpdateAvailable(offer)).await.is_ok() {
-        notifier.remind_later(&notice.latest);
+        let latest = notice.latest.clone();
+        let _ = run_blocking_notifier(notifier, move |n| n.remind_later(&latest)).await;
     }
 }
 
