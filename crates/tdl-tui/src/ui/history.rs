@@ -39,12 +39,16 @@ pub(super) fn draw(frame: &mut Frame<'_>, app: &TuiApp, area: Rect) -> (Option<R
         kit::split_detail(area, app.show_transfer_detail && !entries.is_empty(), 5);
 
     let theme = &app.theme;
-    let block = kit::panel(theme, "History", Some(entries.len()), true, list_area.width);
-    let inner = block.inner(list_area);
-    frame.render_widget(block, list_area);
-    if inner.height == 0 || inner.width == 0 {
+    let Some(inner) = kit::render_panel(
+        frame,
+        theme,
+        list_area,
+        "History",
+        Some(entries.len()),
+        true,
+    ) else {
         return (None, 0);
-    }
+    };
 
     if entries.is_empty() {
         let hint = Line::styled(
@@ -67,18 +71,16 @@ pub(super) fn draw(frame: &mut Frame<'_>, app: &TuiApp, area: Rect) -> (Option<R
     let wide = w >= 50;
     let fixed: &[usize] = if wide { &[1, 1, 9, 6] } else { &[1, 1] };
     let name_w = kit::flex_width(w, fixed);
-    let header = {
-        let mut cells = vec![
-            (String::new(), 1, Align::Left, theme.muted),
-            (String::new(), 1, Align::Left, theme.muted),
-            ("Name".to_string(), name_w, Align::Left, theme.muted),
-        ];
-        if wide {
-            cells.push(("Size".to_string(), 9, Align::Right, theme.muted));
-            cells.push(("Took".to_string(), 6, Align::Right, theme.muted));
-        }
-        kit::row(cells)
-    };
+    let header = kit::header(
+        theme,
+        &[
+            ("", 1, Align::Left),
+            ("", 1, Align::Left),
+            ("Name", name_w, Align::Left),
+            ("Size", if wide { 9 } else { 0 }, Align::Right),
+            ("Took", if wide { 6 } else { 0 }, Align::Right),
+        ],
+    );
 
     let (rows_area, start) = ListRender {
         header: Some(header),
@@ -88,29 +90,32 @@ pub(super) fn draw(frame: &mut Frame<'_>, app: &TuiApp, area: Rect) -> (Option<R
         theme,
         row: |idx: usize| {
             let item = entries[idx];
-            let mut cells = vec![
-                (
-                    direction(item.kind).to_string(),
-                    1,
-                    Align::Left,
-                    theme.muted,
-                ),
-                (entry_name(item), name_w, Align::Left, theme.base),
-            ];
-            if wide {
-                cells.push((
-                    format_binary_bytes(item.total_bytes),
-                    9,
-                    Align::Right,
-                    theme.muted,
-                ));
-                cells.push((duration(item), 6, Align::Right, theme.muted));
-            }
+            let name = entry_name(item);
+            let size = wide.then(|| format_binary_bytes(item.total_bytes));
+            let took = wide.then(|| duration(item));
             let mut spans = vec![
                 kit::state_glyph(theme, item.final_state, 0),
                 Span::raw("  "),
             ];
-            spans.extend(kit::row(cells).spans);
+            spans.extend(
+                kit::row(&[
+                    (direction(item.kind), 1, Align::Left, theme.muted),
+                    (&name, name_w, Align::Left, theme.base),
+                    (
+                        size.as_deref().unwrap_or(""),
+                        if wide { 9 } else { 0 },
+                        Align::Right,
+                        theme.muted,
+                    ),
+                    (
+                        took.as_deref().unwrap_or(""),
+                        if wide { 6 } else { 0 },
+                        Align::Right,
+                        theme.muted,
+                    ),
+                ])
+                .spans,
+            );
             Line::from(spans)
         },
     }

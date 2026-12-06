@@ -1,10 +1,9 @@
 use std::path::PathBuf;
 
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
-use zeroize::Zeroizing;
 
 use crate::config::TuiView;
-use crate::state::{AuthModal, TuiApp, UiCommand};
+use crate::state::{AuthModal, Redacted, TuiApp, UiCommand};
 
 impl TuiApp {
     /// Brings the Accounts view forward and opens `modal` there, unless the active account is
@@ -84,7 +83,7 @@ impl TuiApp {
                 })
             })?,
             AuthModal::CodeInput { token, code } => (key.code == KeyCode::Enter).then(|| {
-                let code_val = Zeroizing::new(code.trim().to_string());
+                let code_val = Redacted::new(code.trim().to_string());
                 (!code_val.is_empty()).then_some(UiCommand::LoginCodeComplete {
                     req_id: next_req,
                     token: token.clone(),
@@ -98,7 +97,7 @@ impl TuiApp {
                 UiCommand::LoginPassword {
                     req_id: next_req,
                     challenge: challenge.clone(),
-                    password: Zeroizing::new(password.as_bytes().to_vec()),
+                    password: Redacted::new(password.as_bytes().to_vec()),
                 }
             }),
             AuthModal::QrLogin {
@@ -147,7 +146,7 @@ fn handle_tdata_modal_key(
     code: KeyCode,
     req_id: u64,
     path: &str,
-    passcode: &Zeroizing<String>,
+    passcode: &Redacted<String>,
     editing_passcode: &mut bool,
     inspection: Option<&tdl_engine::TdataInspection>,
     selected_account: &mut usize,
@@ -162,7 +161,7 @@ fn handle_tdata_modal_key(
             Some(UiCommand::InspectTdata {
                 req_id,
                 path: p,
-                passcode: Zeroizing::new(passcode.as_bytes().to_vec()),
+                passcode: Redacted::new(passcode.as_bytes().to_vec()),
             })
         }
         KeyCode::Down if inspection.is_some() => {
@@ -185,7 +184,7 @@ fn handle_tdata_modal_key(
             Some(UiCommand::ImportTdata {
                 req_id,
                 path: p,
-                passcode: Zeroizing::new(passcode.as_bytes().to_vec()),
+                passcode: Redacted::new(passcode.as_bytes().to_vec()),
                 account_index: acc_idx,
             })
         }

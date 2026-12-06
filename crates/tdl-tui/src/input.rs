@@ -7,7 +7,7 @@ use ratatui::layout::Rect;
 use zeroize::Zeroizing;
 
 use crate::config::TuiView;
-use crate::state::{AuthModal, ChatsPaneFocus, TuiApp, UiCommand, UpdatePhase};
+use crate::state::{AuthModal, ChatsPaneFocus, Redacted, TuiApp, UiCommand, UpdatePhase};
 use crate::text::sanitize_single_line;
 
 impl TuiApp {
@@ -193,7 +193,7 @@ impl TuiApp {
             KeyCode::Char('i') => self.open_sign_in(
                 AuthModal::TdataImport {
                     path: String::new(),
-                    passcode: Zeroizing::new(String::with_capacity(64)),
+                    passcode: Redacted::new(String::with_capacity(64)),
                     editing_passcode: false,
                     inspection: None,
                     selected_account: 0,
@@ -365,14 +365,7 @@ impl TuiApp {
 
     fn select_primary_index(&mut self, idx: usize) {
         let prev_chat = self.chats_selected;
-        match self.active_view {
-            TuiView::Transfers => self.transfers_selected = idx,
-            TuiView::Queue => self.queue_selected = idx,
-            TuiView::History => self.history_selected = idx,
-            TuiView::Chats => self.chats_selected = idx,
-            TuiView::Network => self.network_selected = idx,
-            TuiView::Accounts => self.accounts_selected = idx,
-        }
+        *self.primary_selection_mut() = idx;
         self.clamp_active_selection();
         if self.active_view == TuiView::Chats && self.chats_selected != prev_chat {
             self.media_selected = 0;
@@ -530,7 +523,7 @@ mod tests {
         );
         app.auth_modal = Some(AuthModal::TdataImport {
             path: String::new(),
-            passcode: Zeroizing::new(String::new()),
+            passcode: Redacted::new(String::new()),
             editing_passcode: false,
             inspection: Some(TdataInspection {
                 tdata_dir: PathBuf::from("/tmp/tdata"),
@@ -578,7 +571,7 @@ mod tests {
     fn auth_modal_and_ui_command_debug_redact_secrets() {
         let modal = AuthModal::TdataImport {
             path: "/tmp/tdata".to_string(),
-            passcode: Zeroizing::new("super-secret-passcode".to_string()),
+            passcode: Redacted::new("super-secret-passcode".to_string()),
             editing_passcode: true,
             inspection: None,
             selected_account: 0,
@@ -590,7 +583,7 @@ mod tests {
         let cmd = UiCommand::ImportTdata {
             req_id: 1,
             path: Some(PathBuf::from("/tmp/tdata")),
-            passcode: Zeroizing::new(b"super-secret-passcode".to_vec()),
+            passcode: Redacted::new(b"super-secret-passcode".to_vec()),
             account_index: Some(0),
         };
         let cmd_dbg = format!("{cmd:?}");
@@ -908,7 +901,7 @@ mod tests {
                 phone: "+1000".to_string(),
                 phone_code_hash: "h".to_string(),
             },
-            code: Zeroizing::new(String::new()),
+            code: Redacted::new(String::new()),
         });
         press(&mut app, KeyCode::Char('1'));
         press(&mut app, KeyCode::Char('2'));
@@ -922,7 +915,7 @@ mod tests {
 
         app.auth_modal = Some(AuthModal::TdataImport {
             path: String::new(),
-            passcode: Zeroizing::new(String::new()),
+            passcode: Redacted::new(String::new()),
             editing_passcode: false,
             inspection: None,
             selected_account: 0,

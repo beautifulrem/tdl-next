@@ -177,12 +177,9 @@ pub(super) fn draw(frame: &mut Frame<'_>, app: &TuiApp, area: Rect) -> (Option<R
         area
     };
 
-    let block = kit::panel(theme, "Connections", None, true, body_area.width);
-    let inner = block.inner(body_area);
-    frame.render_widget(block, body_area);
-    if inner.height == 0 || inner.width == 0 {
+    let Some(inner) = kit::render_panel(frame, theme, body_area, "Connections", None, true) else {
         return (None, 0);
-    }
+    };
 
     let lines = build_diagnostic_lines(app);
     let selected = app.network_selected.min(lines.len().saturating_sub(1));

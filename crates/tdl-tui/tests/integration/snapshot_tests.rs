@@ -1440,11 +1440,11 @@ fn every_view_dialog_and_effect_draws_the_same_cells() {
                     phone: "+1".to_string(),
                     phone_code_hash: "h".to_string(),
                 },
-                code: zeroize::Zeroizing::new("12345".to_string()),
+                code: tdl_tui::Redacted::new("12345".to_string()),
             },
             tdl_tui::AuthModal::TdataImport {
                 path: "/home/me/tdata".to_string(),
-                passcode: zeroize::Zeroizing::new("secret".to_string()),
+                passcode: tdl_tui::Redacted::new("secret".to_string()),
                 editing_passcode: true,
                 inspection: None,
                 selected_account: 0,

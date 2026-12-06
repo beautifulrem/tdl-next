@@ -101,6 +101,21 @@ pub(crate) fn split_detail(area: Rect, want: bool, height: u16) -> (Rect, Option
     }
 }
 
+/// Renders a standard bordered panel and returns its non-empty inner area.
+pub(crate) fn render_panel(
+    frame: &mut Frame<'_>,
+    theme: &TuiTheme,
+    area: Rect,
+    title: &str,
+    count: Option<usize>,
+    focused: bool,
+) -> Option<Rect> {
+    let block = panel(theme, title, count, focused, area.width);
+    let inner = block.inner(area);
+    frame.render_widget(block, area);
+    (inner.height > 0 && inner.width > 0).then_some(inner)
+}
+
 /// Renders the shared `"Details"` panel in `d_area`, passing its inner width to `build_lines`.
 pub(crate) fn render_detail_panel(
     frame: &mut Frame<'_>,
@@ -108,11 +123,10 @@ pub(crate) fn render_detail_panel(
     d_area: Rect,
     build_lines: impl FnOnce(usize) -> Vec<Line<'static>>,
 ) {
-    let block = panel(theme, "Details", None, true, d_area.width);
-    let d_inner = block.inner(d_area);
-    frame.render_widget(block, d_area);
-    let lines = build_lines(usize::from(d_inner.width));
-    frame.render_widget(Paragraph::new(lines), d_inner);
+    if let Some(d_inner) = render_panel(frame, theme, d_area, "Details", None, true) {
+        let lines = build_lines(usize::from(d_inner.width));
+        frame.render_widget(Paragraph::new(lines), d_inner);
+    }
 }
 
 /// Column alignment inside a table row.
@@ -122,17 +136,17 @@ pub(crate) enum Align {
     Right,
 }
 
-/// Lays out cells at fixed widths separated by [`GAP`]; the result never exceeds the widths.
-pub(crate) fn row(cells: Vec<(String, usize, Align, Style)>) -> Line<'static> {
+/// Lays out cells at fixed widths separated by [`GAP`]; cells with width `0` are omitted.
+pub(crate) fn row(cells: &[(&str, usize, Align, Style)]) -> Line<'static> {
     let mut spans = Vec::with_capacity(cells.len() * 2);
-    for (text, width, align, style) in cells {
+    for &(text, width, align, style) in cells {
         if width == 0 {
             continue;
         }
         if !spans.is_empty() {
             spans.push(Span::raw(" ".repeat(GAP)));
         }
-        let fitted = truncate_to_width(&text, width);
+        let fitted = truncate_to_width(text, width);
         let pad = " ".repeat(width.saturating_sub(display_width(&fitted)));
         let text = match align {
             Align::Left => format!("{fitted}{pad}"),
@@ -141,6 +155,15 @@ pub(crate) fn row(cells: Vec<(String, usize, Align, Style)>) -> Line<'static> {
         spans.push(Span::styled(text, style));
     }
     Line::from(spans)
+}
+
+/// Dim table header row laid out with the same widths and alignments as [`row`].
+pub(crate) fn header(theme: &TuiTheme, cols: &[(&str, usize, Align)]) -> Line<'static> {
+    let cells: Vec<_> = cols
+        .iter()
+        .map(|&(label, width, align)| (label, width, align, theme.muted))
+        .collect();
+    row(&cells)
 }
 
 /// Width left for the flexible column once `fixed` columns and their gaps are placed.
@@ -423,14 +446,14 @@ mod tests {
     #[test]
     fn rows_and_hints_never_exceed_their_width() {
         let theme = TuiTheme::from_mode(TuiColorMode::Color);
-        let line = row(vec![
-            ("中文文件_テスト.mp4".into(), 7, Align::Left, theme.base),
-            ("1.50 GB".into(), 5, Align::Right, theme.muted),
+        let line = row(&[
+            ("中文文件_テスト.mp4", 7, Align::Left, theme.base),
+            ("1.50 GB", 5, Align::Right, theme.muted),
         ]);
         assert_eq!(line.width(), 7 + GAP + 5);
-        let leading_zero = row(vec![
-            ("hidden".into(), 0, Align::Left, theme.base),
-            ("Queued".into(), 6, Align::Right, theme.muted),
+        let leading_zero = row(&[
+            ("hidden", 0, Align::Left, theme.base),
+            ("Queued", 6, Align::Right, theme.muted),
         ]);
         assert_eq!(leading_zero.to_string(), "Queued");
         let hints = key_hints(

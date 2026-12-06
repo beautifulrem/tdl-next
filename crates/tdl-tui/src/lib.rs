@@ -31,8 +31,8 @@ use zeroize::Zeroizing;
 pub use config::{TuiColorMode, TuiConfig, TuiView};
 pub use error::{TuiError, TuiExit};
 pub use state::{
-    AuthModal, ChatEntry, ChatsPaneFocus, RateLimitRecord, StatusBanner, TuiApp, UiCommand,
-    UpdateOffer, UpdatePhase, UpdateState, WorkerUpdate,
+    AuthModal, ChatEntry, ChatsPaneFocus, RateLimitRecord, Redacted, StatusBanner, TuiApp,
+    UiCommand, UpdateOffer, UpdatePhase, UpdateState, WorkerUpdate,
 };
 pub use terminal::{TerminalGuard, ensure_tty};
 pub use theme::TuiTheme;
@@ -54,13 +54,7 @@ pub async fn run_tui_with_backend(
     cancel: CancelToken,
 ) -> Result<TuiExit, TuiError> {
     ensure_tty()?;
-
-    #[cfg(unix)]
-    let sigint = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::interrupt())?;
-    #[cfg(unix)]
-    let sigterm = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
-    #[cfg(unix)]
-    let sighup = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::hangup())?;
+    let signals = EventSignals::os()?;
 
     let theme = TuiTheme::from_mode(config.color_mode)
         .with_truecolor(tdl_core::brand::truecolor(
@@ -88,14 +82,6 @@ pub async fn run_tui_with_backend(
         worker_cancel.clone(),
     );
 
-    let signals = EventSignals {
-        #[cfg(unix)]
-        sigint: Some(sigint),
-        #[cfg(unix)]
-        sigterm: Some(sigterm),
-        #[cfg(unix)]
-        sighup: Some(sighup),
-    };
     let exit = run_event_loop(&mut guard, &mut app, &mut worker, &cancel, signals).await;
 
     guard.restore();
@@ -206,6 +192,58 @@ struct EventSignals {
     sigterm: Option<tokio::signal::unix::Signal>,
     #[cfg(unix)]
     sighup: Option<tokio::signal::unix::Signal>,
+    #[cfg(not(unix))]
+    ctrl_c: bool,
+}
+
+impl EventSignals {
+    fn os() -> Result<Self, TuiError> {
+        #[cfg(unix)]
+        {
+            use tokio::signal::unix::{SignalKind, signal};
+            Ok(Self {
+                sigint: Some(signal(SignalKind::interrupt())?),
+                sigterm: Some(signal(SignalKind::terminate())?),
+                sighup: Some(signal(SignalKind::hangup())?),
+            })
+        }
+        #[cfg(not(unix))]
+        Ok(Self { ctrl_c: true })
+    }
+
+    #[cfg(test)]
+    fn none() -> Self {
+        Self {
+            #[cfg(unix)]
+            sigint: None,
+            #[cfg(unix)]
+            sigterm: None,
+            #[cfg(unix)]
+            sighup: None,
+            #[cfg(not(unix))]
+            ctrl_c: false,
+        }
+    }
+
+    async fn recv(&mut self) -> i32 {
+        #[cfg(unix)]
+        {
+            tokio::select! {
+                () = recv_signal(self.sigint.as_mut()) => 2,
+                () = recv_signal(self.sigterm.as_mut()) => 15,
+                () = recv_signal(self.sighup.as_mut()) => 1,
+            }
+        }
+        #[cfg(not(unix))]
+        {
+            if self.ctrl_c {
+                let _ = tokio::signal::ctrl_c().await;
+                2
+            } else {
+                std::future::pending().await
+            }
+        }
+    }
 }
 
 #[cfg(unix)]
@@ -224,14 +262,6 @@ async fn run_event_loop_with_terminal<B>(
     worker: &mut WorkerHandle,
     cancel: &CancelToken,
     mut ev_rx: tokio::sync::mpsc::Receiver<std::io::Result<Event>>,
-    #[cfg_attr(
-        not(unix),
-        expect(
-            unused_mut,
-            unused_variables,
-            reason = "signal stream is only consumed on unix"
-        )
-    )]
     mut signals: EventSignals,
 ) -> Result<TuiExit, TuiError>
 where
@@ -259,28 +289,9 @@ where
         let was_live = app.fx.is_live();
         let was_splash = app.fx.splash_showing();
 
-        #[cfg(unix)]
-        let (wait_sigint, wait_sigterm, wait_sighup) = (
-            recv_signal(signals.sigint.as_mut()),
-            recv_signal(signals.sigterm.as_mut()),
-            recv_signal(signals.sighup.as_mut()),
-        );
-        #[cfg(not(unix))]
-        let (wait_sigint, wait_sigterm, wait_sighup) = (
-            tokio::signal::ctrl_c(),
-            std::future::pending::<()>(),
-            std::future::pending::<()>(),
-        );
-
         tokio::select! {
-            _ = wait_sigint => {
-                return Ok(TuiExit::Interrupted { signal: 2 });
-            }
-            _ = wait_sigterm => {
-                return Ok(TuiExit::Interrupted { signal: 15 });
-            }
-            _ = wait_sighup => {
-                return Ok(TuiExit::Interrupted { signal: 1 });
+            signal = signals.recv() => {
+                return Ok(TuiExit::Interrupted { signal });
             }
             _ = cancel.cancelled() => {
                 return Ok(TuiExit::Clean);
@@ -456,7 +467,7 @@ where
     B: ratatui::backend::Backend,
     B::Error: std::fmt::Display,
 {
-    match ev {
+    let cmd = match ev {
         Event::Key(key) => {
             if key.kind == KeyEventKind::Release {
                 return EventOutcome::Idle;
@@ -469,37 +480,32 @@ where
                 clear_fullscreen(terminal);
                 return EventOutcome::Draw;
             }
-            if let Some(cmd) = app.handle_key(key) {
-                if matches!(cmd, UiCommand::Quit) {
-                    return EventOutcome::Exit(TuiExit::Clean);
-                }
-                dispatch_user_command(worker, app, worker_closed, cmd).await;
-            }
-            EventOutcome::Draw
+            app.handle_key(key)
         }
         Event::Mouse(mouse) => {
             if matches!(mouse.kind, MouseEventKind::Moved) {
                 return EventOutcome::Idle;
             }
-            if let Some(cmd) = app.handle_mouse(mouse) {
-                if matches!(cmd, UiCommand::Quit) {
-                    return EventOutcome::Exit(TuiExit::Clean);
-                }
-                dispatch_user_command(worker, app, worker_closed, cmd).await;
-            }
-            EventOutcome::Draw
+            app.handle_mouse(mouse)
         }
-        Event::Resize(..) => EventOutcome::Draw,
+        Event::Resize(..) => return EventOutcome::Draw,
         Event::Paste(text) => {
             let text = Zeroizing::new(text);
-            if app.handle_paste(&text) {
+            return if app.handle_paste(&text) {
                 EventOutcome::Draw
             } else {
                 EventOutcome::Idle
-            }
+            };
         }
-        Event::FocusGained | Event::FocusLost => EventOutcome::Idle,
+        Event::FocusGained | Event::FocusLost => return EventOutcome::Idle,
+    };
+    if let Some(cmd) = cmd {
+        if matches!(cmd, UiCommand::Quit) {
+            return EventOutcome::Exit(TuiExit::Clean);
+        }
+        dispatch_user_command(worker, app, worker_closed, cmd).await;
     }
+    EventOutcome::Draw
 }
 
 /// Applies up to 64 queued worker updates after the first one, so a burst coalesces into a
@@ -606,14 +612,7 @@ mod tests {
                 &mut worker,
                 &cancel,
                 ev_rx,
-                EventSignals {
-                    #[cfg(unix)]
-                    sigint: None,
-                    #[cfg(unix)]
-                    sigterm: None,
-                    #[cfg(unix)]
-                    sighup: None,
-                },
+                EventSignals::none(),
             ),
         )
         .await??;
@@ -659,14 +658,7 @@ mod tests {
             &mut worker,
             &cancel,
             ev_rx,
-            EventSignals {
-                #[cfg(unix)]
-                sigint: None,
-                #[cfg(unix)]
-                sigterm: None,
-                #[cfg(unix)]
-                sighup: None,
-            },
+            EventSignals::none(),
         )
         .await?;
         assert!(matches!(exit, TuiExit::Clean));
@@ -721,14 +713,7 @@ mod tests {
                     &mut worker,
                     &cancel,
                     ev_rx,
-                    EventSignals {
-                        #[cfg(unix)]
-                        sigint: None,
-                        #[cfg(unix)]
-                        sigterm: None,
-                        #[cfg(unix)]
-                        sighup: None,
-                    },
+                    EventSignals::none(),
                 ),
             )
             .await?;

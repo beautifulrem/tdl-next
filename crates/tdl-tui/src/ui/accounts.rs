@@ -29,12 +29,10 @@ pub(super) fn draw(frame: &mut Frame<'_>, app: &TuiApp, area: Rect) -> (Option<R
     } else {
         "Accounts"
     };
-    let block = kit::panel(theme, title, Some(accounts.len()), true, list_area.width);
-    let inner = block.inner(list_area);
-    frame.render_widget(block, list_area);
-    if inner.height == 0 || inner.width == 0 {
+    let Some(inner) = kit::render_panel(frame, theme, list_area, title, Some(accounts.len()), true)
+    else {
         return (None, 0);
-    }
+    };
     let w = usize::from(inner.width);
 
     if accounts.is_empty() {
@@ -59,19 +57,17 @@ pub(super) fn draw(frame: &mut Frame<'_>, app: &TuiApp, area: Rect) -> (Option<R
         &[1, 14, 10]
     };
     let user_w = kit::flex_width(w, fixed);
-    let header = {
-        let mut cells = vec![
-            (String::new(), 1, Align::Left, theme.muted),
-            ("Namespace".to_string(), 14, Align::Left, theme.muted),
-            ("Status".to_string(), 10, Align::Left, theme.muted),
-            ("User".to_string(), user_w, Align::Left, theme.muted),
-        ];
-        if wide {
-            cells.push(("DC".to_string(), 5, Align::Left, theme.muted));
-            cells.push(("App".to_string(), 8, Align::Left, theme.muted));
-        }
-        kit::row(cells)
-    };
+    let header = kit::header(
+        theme,
+        &[
+            ("", 1, Align::Left),
+            ("Namespace", 14, Align::Left),
+            ("Status", 10, Align::Left),
+            ("User", user_w, Align::Left),
+            ("DC", if wide { 5 } else { 0 }, Align::Left),
+            ("App", if wide { 8 } else { 0 }, Align::Left),
+        ],
+    );
     let (rows, start) = ListRender {
         header: Some(header),
         total: accounts.len(),
@@ -93,32 +89,31 @@ pub(super) fn draw(frame: &mut Frame<'_>, app: &TuiApp, area: Rect) -> (Option<R
             } else {
                 ("signed out", theme.muted)
             };
-            let mut cells = vec![
+            let dc = wide.then(|| format!("DC {}", acc.home_dc));
+            let app_kind = wide.then(|| sanitize_single_line(&acc.app_kind));
+            kit::row(&[
+                (if active { "●" } else { " " }, 1, Align::Left, theme.accent),
                 (
-                    if active { "●" } else { " " }.to_string(),
-                    1,
-                    Align::Left,
-                    theme.accent,
-                ),
-                (
-                    acc.namespace.to_string(),
+                    acc.namespace.as_str(),
                     14,
                     Align::Left,
                     if active { theme.title } else { theme.base },
                 ),
-                (status.to_string(), 10, Align::Left, status_style),
-                (user, user_w, Align::Left, theme.base),
-            ];
-            if wide {
-                cells.push((format!("DC {}", acc.home_dc), 5, Align::Left, theme.muted));
-                cells.push((
-                    sanitize_single_line(&acc.app_kind),
-                    8,
+                (status, 10, Align::Left, status_style),
+                (&user, user_w, Align::Left, theme.base),
+                (
+                    dc.as_deref().unwrap_or(""),
+                    if wide { 5 } else { 0 },
                     Align::Left,
                     theme.muted,
-                ));
-            }
-            kit::row(cells)
+                ),
+                (
+                    app_kind.as_deref().unwrap_or(""),
+                    if wide { 8 } else { 0 },
+                    Align::Left,
+                    theme.muted,
+                ),
+            ])
         },
     }
     .render(frame, inner);
@@ -127,9 +122,9 @@ pub(super) fn draw(frame: &mut Frame<'_>, app: &TuiApp, area: Rect) -> (Option<R
 
 fn draw_settings_panel(frame: &mut Frame<'_>, app: &TuiApp, s_area: Rect) {
     let theme = &app.theme;
-    let block = kit::panel(theme, "Settings", None, true, s_area.width);
-    let inner = block.inner(s_area);
-    frame.render_widget(block, s_area);
+    let Some(inner) = kit::render_panel(frame, theme, s_area, "Settings", None, true) else {
+        return;
+    };
     let w = usize::from(inner.width);
     let mut lines = vec![kit::fields(
         theme,

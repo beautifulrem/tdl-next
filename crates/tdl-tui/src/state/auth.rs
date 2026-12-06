@@ -1,9 +1,9 @@
 use tdl_engine::{AuthSessionInfo, QrStepOutcome, TdataImportOutcome, TdataInspection};
 use tdl_protocol::CodeToken;
-use zeroize::{Zeroize as _, Zeroizing};
+use zeroize::Zeroize as _;
 
 use super::TuiApp;
-use super::types::AuthModal;
+use super::types::{AuthModal, Redacted};
 use crate::text::sanitize_single_line;
 
 impl TuiApp {
@@ -53,7 +53,7 @@ impl TuiApp {
             self.auth_input_required(
                 AuthModal::CodeInput {
                     token,
-                    code: Zeroizing::new(String::with_capacity(32)),
+                    code: Redacted::new(String::with_capacity(32)),
                 },
                 "Login code requested; enter code to complete sign-in",
             );
@@ -72,7 +72,7 @@ impl TuiApp {
             self.auth_input_required(
                 AuthModal::PasswordInput {
                     challenge,
-                    password: Zeroizing::new(String::with_capacity(128)),
+                    password: Redacted::new(String::with_capacity(128)),
                 },
                 "2FA password required",
             );
@@ -170,7 +170,7 @@ impl TuiApp {
                 self.show_help = false;
                 self.auth_modal = Some(AuthModal::PasswordInput {
                     challenge,
-                    password: Zeroizing::new(String::with_capacity(128)),
+                    password: Redacted::new(String::with_capacity(128)),
                 });
             }
             QrStepOutcome::Success(_) => unreachable!(),

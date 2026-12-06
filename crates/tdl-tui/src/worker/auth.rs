@@ -4,11 +4,11 @@ use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
 use tdl_core::Namespace;
-use tdl_engine::{AuthSessionInfo, TdataAccountSelector, TdataImportOptions, inspect_tdata};
+use tdl_engine::{AuthSessionInfo, TdataImportOptions, inspect_tdata};
 
 use super::queries::{InFlightReset, load_dialogs, refresh_accounts, refresh_tasks_and_history};
 use super::{Ctx, Worker};
-use crate::state::WorkerUpdate;
+use crate::state::{Redacted, WorkerUpdate};
 
 impl Worker {
     pub(super) fn spawn_login_code_start(&mut self, req_id: u64, phone: String) {
@@ -34,7 +34,7 @@ impl Worker {
         &mut self,
         req_id: u64,
         token: tdl_protocol::CodeToken,
-        code: zeroize::Zeroizing<String>,
+        code: Redacted<String>,
     ) {
         self.spawn(move |c| async move {
             match c.engine.login_code_complete(&token, &code).await {
@@ -57,7 +57,7 @@ impl Worker {
         &mut self,
         req_id: u64,
         challenge: tdl_engine::TwoFactorChallenge,
-        password: zeroize::Zeroizing<Vec<u8>>,
+        password: Redacted<Vec<u8>>,
     ) {
         self.spawn(move |c| async move {
             match c.engine.login_password(&challenge, &password).await {
@@ -122,7 +122,7 @@ impl Worker {
         &mut self,
         req_id: u64,
         path: Option<PathBuf>,
-        passcode: zeroize::Zeroizing<Vec<u8>>,
+        passcode: Redacted<Vec<u8>>,
     ) {
         self.spawn(move |c| async move {
             match tokio::task::spawn_blocking(move || inspect_tdata(path.as_deref(), &passcode))
@@ -160,33 +160,20 @@ impl Worker {
         &mut self,
         req_id: u64,
         path: Option<PathBuf>,
-        passcode: zeroize::Zeroizing<Vec<u8>>,
+        passcode: Redacted<Vec<u8>>,
         account_index: Option<u32>,
     ) -> ControlFlow<()> {
-        let pass_str = zeroize::Zeroizing::new(String::from_utf8_lossy(&passcode).into_owned());
-        let import_fut = async {
-            if let Some(dir) = path.as_deref()
-                && let Some(idx) = account_index
-            {
-                self.ctx
-                    .engine
-                    .import_tdata_account(dir, &passcode, TdataAccountSelector::ByIndex(idx), false)
-                    .await
-            } else {
-                let opts = TdataImportOptions {
-                    desktop_path: path,
-                    passcode: pass_str,
-                    account_index,
-                    user_id: None,
-                    logout_desktop: false,
-                };
-                self.ctx.engine.import_tdata(opts).await
-            }
+        let opts = TdataImportOptions {
+            desktop_path: path,
+            passcode: zeroize::Zeroizing::new(String::from_utf8_lossy(&passcode).into_owned()),
+            account_index,
+            user_id: None,
+            logout_desktop: false,
         };
         let import_res = tokio::select! {
             biased;
             () = self.cancel.cancelled() => return ControlFlow::Break(()),
-            res = import_fut => res,
+            res = self.ctx.engine.import_tdata(opts) => res,
         };
         match import_res {
             Ok(out) => {

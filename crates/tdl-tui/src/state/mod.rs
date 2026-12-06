@@ -16,7 +16,7 @@ use crate::text::sanitize_single_line;
 use crate::theme::TuiTheme;
 
 pub use types::{
-    AccountEntry, AuthModal, ChatEntry, ChatsPaneFocus, RateLimitRecord, RenderHitboxes,
+    AccountEntry, AuthModal, ChatEntry, ChatsPaneFocus, RateLimitRecord, Redacted, RenderHitboxes,
     StatusBanner, UiCommand, UpdateOffer, UpdatePhase, UpdateState, WorkerUpdate,
 };
 pub(crate) use types::{message_media_name, task_label, task_name};

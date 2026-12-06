@@ -15,12 +15,10 @@ pub(super) fn draw(frame: &mut Frame<'_>, app: &TuiApp, area: Rect) -> (Option<R
         kit::split_detail(area, app.show_transfer_detail && !tasks.is_empty(), 5);
 
     let theme = &app.theme;
-    let block = kit::panel(theme, "Queue", Some(tasks.len()), true, list_area.width);
-    let inner = block.inner(list_area);
-    frame.render_widget(block, list_area);
-    if inner.height == 0 || inner.width == 0 {
+    let Some(inner) = kit::render_panel(frame, theme, list_area, "Queue", Some(tasks.len()), true)
+    else {
         return (None, 0);
-    }
+    };
 
     if tasks.is_empty() {
         let hint = kit::key_hints(
@@ -37,18 +35,16 @@ pub(super) fn draw(frame: &mut Frame<'_>, app: &TuiApp, area: Rect) -> (Option<R
     let wide = w >= 56;
     let fixed: &[usize] = if wide { &[1, 12, 4, 9] } else { &[1, 12] };
     let name_w = kit::flex_width(w, fixed);
-    let header = {
-        let mut cells = vec![
-            (String::new(), 1, Align::Left, theme.muted),
-            ("Name".to_string(), name_w, Align::Left, theme.muted),
-            ("State".to_string(), 12, Align::Left, theme.muted),
-        ];
-        if wide {
-            cells.push(("Done".to_string(), 4, Align::Right, theme.muted));
-            cells.push(("Size".to_string(), 9, Align::Right, theme.muted));
-        }
-        kit::row(cells)
-    };
+    let header = kit::header(
+        theme,
+        &[
+            ("", 1, Align::Left),
+            ("Name", name_w, Align::Left),
+            ("State", 12, Align::Left),
+            ("Done", if wide { 4 } else { 0 }, Align::Right),
+            ("Size", if wide { 9 } else { 0 }, Align::Right),
+        ],
+    );
 
     let ticks = app.ticks;
     let (rows_area, start) = ListRender {
@@ -65,29 +61,34 @@ pub(super) fn draw(frame: &mut Frame<'_>, app: &TuiApp, area: Rect) -> (Option<R
                 _ => theme.muted,
             };
             let (done, total) = app.task_progress(task);
-            let mut cells = vec![
-                (task_name(task), name_w, Align::Left, theme.base),
-                (
-                    kit::state_label(task.state).to_string(),
-                    12,
-                    Align::Left,
-                    state_style,
-                ),
-            ];
-            if wide {
-                cells.push((
-                    format!(
-                        "{}%",
-                        percent(done, total, task.state == TransferState::Completed)
-                    ),
-                    4,
-                    Align::Right,
-                    theme.base,
-                ));
-                cells.push((format_binary_bytes(total), 9, Align::Right, theme.muted));
-            }
+            let name = task_name(task);
+            let pct = wide.then(|| {
+                format!(
+                    "{}%",
+                    percent(done, total, task.state == TransferState::Completed)
+                )
+            });
+            let size = wide.then(|| format_binary_bytes(total));
             let mut spans = vec![kit::state_glyph(theme, task.state, ticks), Span::raw("  ")];
-            spans.extend(kit::row(cells).spans);
+            spans.extend(
+                kit::row(&[
+                    (&name, name_w, Align::Left, theme.base),
+                    (kit::state_label(task.state), 12, Align::Left, state_style),
+                    (
+                        pct.as_deref().unwrap_or(""),
+                        if wide { 4 } else { 0 },
+                        Align::Right,
+                        theme.base,
+                    ),
+                    (
+                        size.as_deref().unwrap_or(""),
+                        if wide { 9 } else { 0 },
+                        Align::Right,
+                        theme.muted,
+                    ),
+                ])
+                .spans,
+            );
             Line::from(spans)
         },
     }

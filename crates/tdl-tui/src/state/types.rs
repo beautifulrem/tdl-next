@@ -1,4 +1,5 @@
 use std::fmt;
+use std::ops::{Deref, DerefMut};
 use std::path::PathBuf;
 
 use ratatui::layout::Rect;
@@ -12,7 +13,7 @@ use tdl_protocol::{
     CodeToken, DialogSummary, FileLocation, ForumTopicSummary, MessageSummary, PeerRefData,
 };
 use tdl_storage::{NamespaceRecord, TransferHistoryEntry};
-use zeroize::Zeroizing;
+use zeroize::{Zeroize, Zeroizing};
 
 use crate::config::TuiView;
 use crate::text::sanitize_single_line;
@@ -25,19 +26,55 @@ pub enum ChatsPaneFocus {
     MediaList,
 }
 
+/// Zeroized secret wrapper whose [`fmt::Debug`] output is always `"[REDACTED]"`.
+#[derive(Clone, Default)]
+pub struct Redacted<T: Zeroize>(Zeroizing<T>);
+
+impl<T: Zeroize> Redacted<T> {
+    /// Wraps a secret value so it is zeroized on drop and redacted in debug output.
+    pub fn new(value: T) -> Self {
+        Self(Zeroizing::new(value))
+    }
+}
+
+impl<T: Zeroize> fmt::Debug for Redacted<T> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("[REDACTED]")
+    }
+}
+
+impl<T: Zeroize> Deref for Redacted<T> {
+    type Target = T;
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+
+impl<T: Zeroize> DerefMut for Redacted<T> {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.0
+    }
+}
+
+impl<T: Zeroize> Zeroize for Redacted<T> {
+    fn zeroize(&mut self) {
+        self.0.zeroize();
+    }
+}
+
 /// Interactive authentication modal state for the `Accounts` view.
-#[derive(Clone)]
+#[derive(Debug, Clone)]
 pub enum AuthModal {
     PhoneInput {
         phone: String,
     },
     CodeInput {
         token: CodeToken,
-        code: Zeroizing<String>,
+        code: Redacted<String>,
     },
     PasswordInput {
         challenge: TwoFactorChallenge,
-        password: Zeroizing<String>,
+        password: Redacted<String>,
     },
     QrLogin {
         login_url: String,
@@ -49,7 +86,7 @@ pub enum AuthModal {
     },
     TdataImport {
         path: String,
-        passcode: Zeroizing<String>,
+        passcode: Redacted<String>,
         editing_passcode: bool,
         inspection: Option<TdataInspection>,
         selected_account: usize,
@@ -58,71 +95,19 @@ pub enum AuthModal {
 
 impl AuthModal {
     /// The text field that typing and pasting edit, if the dialog has one. Secret fields stay
-    /// in their `Zeroizing` wrapper; callers only borrow the text.
+    /// in their [`Redacted`] wrapper; callers only borrow the text.
     pub(crate) fn field_mut(&mut self) -> Option<&mut String> {
         match self {
             Self::PhoneInput { phone } => Some(phone),
-            Self::CodeInput { code, .. } => Some(&mut **code),
-            Self::PasswordInput { password, .. } => Some(&mut **password),
+            Self::CodeInput { code, .. } => Some(code),
+            Self::PasswordInput { password, .. } => Some(password),
             Self::TdataImport {
                 path,
                 passcode,
                 editing_passcode,
                 ..
-            } => Some(if *editing_passcode {
-                &mut **passcode
-            } else {
-                path
-            }),
+            } => Some(if *editing_passcode { passcode } else { path }),
             Self::QrLogin { .. } | Self::ConfirmLogout { .. } => None,
-        }
-    }
-}
-
-impl fmt::Debug for AuthModal {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::PhoneInput { phone } => {
-                f.debug_struct("PhoneInput").field("phone", phone).finish()
-            }
-            Self::CodeInput { token, .. } => f
-                .debug_struct("CodeInput")
-                .field("token", token)
-                .field("code", &"[REDACTED]")
-                .finish(),
-            Self::PasswordInput { challenge, .. } => f
-                .debug_struct("PasswordInput")
-                .field("challenge", challenge)
-                .field("password", &"[REDACTED]")
-                .finish(),
-            Self::QrLogin {
-                login_url,
-                expires_unix,
-                status,
-            } => f
-                .debug_struct("QrLogin")
-                .field("login_url", login_url)
-                .field("expires_unix", expires_unix)
-                .field("status", status)
-                .finish(),
-            Self::ConfirmLogout { namespace } => f
-                .debug_struct("ConfirmLogout")
-                .field("namespace", namespace)
-                .finish(),
-            Self::TdataImport {
-                path,
-                editing_passcode,
-                inspection,
-                selected_account,
-                ..
-            } => f
-                .debug_struct("TdataImport")
-                .field("path", path)
-                .field("passcode", &"[REDACTED]")
-                .field("editing_passcode", editing_passcode)
-                .field("inspection", inspection)
-                .field("selected_account", selected_account)
-                .finish(),
         }
     }
 }
@@ -239,7 +224,7 @@ pub struct RenderHitboxes {
 }
 
 /// Commands emitted synchronously by [`crate::TuiApp`] for asynchronous execution by the worker.
-#[derive(Clone)]
+#[derive(Debug, Clone)]
 pub enum UiCommand {
     Quit,
     RefreshAll,
@@ -266,12 +251,12 @@ pub enum UiCommand {
     LoginCodeComplete {
         req_id: u64,
         token: CodeToken,
-        code: Zeroizing<String>,
+        code: Redacted<String>,
     },
     LoginPassword {
         req_id: u64,
         challenge: TwoFactorChallenge,
-        password: Zeroizing<Vec<u8>>,
+        password: Redacted<Vec<u8>>,
     },
     LoginQrStart {
         req_id: u64,
@@ -283,12 +268,12 @@ pub enum UiCommand {
     InspectTdata {
         req_id: u64,
         path: Option<PathBuf>,
-        passcode: Zeroizing<Vec<u8>>,
+        passcode: Redacted<Vec<u8>>,
     },
     ImportTdata {
         req_id: u64,
         path: Option<PathBuf>,
-        passcode: Zeroizing<Vec<u8>>,
+        passcode: Redacted<Vec<u8>>,
         account_index: Option<u32>,
     },
     Logout(Option<Namespace>),
@@ -314,91 +299,6 @@ impl UiCommand {
             | Self::InspectTdata { req_id, .. }
             | Self::ImportTdata { req_id, .. } => Some(req_id),
             _ => None,
-        }
-    }
-}
-
-impl fmt::Debug for UiCommand {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::Quit => f.write_str("Quit"),
-            Self::RefreshAll => f.write_str("RefreshAll"),
-            Self::RefreshTasks => f.write_str("RefreshTasks"),
-            Self::PauseTask(id) => f.debug_tuple("PauseTask").field(id).finish(),
-            Self::ResumeTask(id) => f.debug_tuple("ResumeTask").field(id).finish(),
-            Self::CancelTask(id) => f.debug_tuple("CancelTask").field(id).finish(),
-            Self::LoadDialogs => f.write_str("LoadDialogs"),
-            Self::LoadChatMedia { peer, is_forum } => f
-                .debug_struct("LoadChatMedia")
-                .field("peer", peer)
-                .field("is_forum", is_forum)
-                .finish(),
-            Self::StartMediaDownload {
-                peer_title,
-                message,
-            } => f
-                .debug_struct("StartMediaDownload")
-                .field("peer_title", peer_title)
-                .field("message", message)
-                .finish(),
-            Self::RefreshNetworkMetrics => f.write_str("RefreshNetworkMetrics"),
-            Self::RefreshNetworkDiagnostics => f.write_str("RefreshNetworkDiagnostics"),
-            Self::SwitchNamespace(ns) => f.debug_tuple("SwitchNamespace").field(ns).finish(),
-            Self::LoginCodeStart { req_id, phone } => f
-                .debug_struct("LoginCodeStart")
-                .field("req_id", req_id)
-                .field("phone", phone)
-                .finish(),
-            Self::LoginCodeComplete { req_id, token, .. } => f
-                .debug_struct("LoginCodeComplete")
-                .field("req_id", req_id)
-                .field("token", token)
-                .field("code", &"[REDACTED]")
-                .finish(),
-            Self::LoginPassword {
-                req_id, challenge, ..
-            } => f
-                .debug_struct("LoginPassword")
-                .field("req_id", req_id)
-                .field("challenge", challenge)
-                .field("password", &"[REDACTED]")
-                .finish(),
-            Self::LoginQrStart { req_id } => f
-                .debug_struct("LoginQrStart")
-                .field("req_id", req_id)
-                .finish(),
-            Self::LoginQrStep { req_id, background } => f
-                .debug_struct("LoginQrStep")
-                .field("req_id", req_id)
-                .field("background", background)
-                .finish(),
-            Self::InspectTdata { req_id, path, .. } => f
-                .debug_struct("InspectTdata")
-                .field("req_id", req_id)
-                .field("path", path)
-                .field("passcode", &"[REDACTED]")
-                .finish(),
-            Self::ImportTdata {
-                req_id,
-                path,
-                account_index,
-                ..
-            } => f
-                .debug_struct("ImportTdata")
-                .field("req_id", req_id)
-                .field("path", path)
-                .field("passcode", &"[REDACTED]")
-                .field("account_index", account_index)
-                .finish(),
-            Self::Logout(ns) => f.debug_tuple("Logout").field(ns).finish(),
-            Self::InstallUpdate { version } => f
-                .debug_struct("InstallUpdate")
-                .field("version", version)
-                .finish(),
-            Self::SkipUpdate { version } => f
-                .debug_struct("SkipUpdate")
-                .field("version", version)
-                .finish(),
         }
     }
 }

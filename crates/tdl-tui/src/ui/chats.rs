@@ -63,12 +63,10 @@ fn draw_chats(frame: &mut Frame<'_>, app: &TuiApp, area: Rect) -> (Option<Rect>,
     } else {
         "Chats"
     };
-    let block = kit::panel(theme, title, Some(dialogs.len()), focused, area.width);
-    let inner = block.inner(area);
-    frame.render_widget(block, area);
-    if inner.height == 0 || inner.width == 0 {
+    let Some(inner) = kit::render_panel(frame, theme, area, title, Some(dialogs.len()), focused)
+    else {
         return (None, 0);
-    }
+    };
     let w = usize::from(inner.width);
 
     if dialogs.is_empty() {
@@ -112,7 +110,7 @@ fn draw_chats(frame: &mut Frame<'_>, app: &TuiApp, area: Rect) -> (Option<Rect>,
                 .map(|u| format!(" @{}", sanitize_single_line(u)))
                 .unwrap_or_default();
             let title_w = crate::text::display_width(&title).min(name_w);
-            let mut spans = kit::row(vec![(title, title_w, Align::Left, theme.base)]).spans;
+            let mut spans = kit::row(&[(&title, title_w, Align::Left, theme.base)]).spans;
             let rest = name_w - title_w;
             let fitted_handle = truncate_to_width(&handle, rest);
             let pad = " ".repeat(rest.saturating_sub(crate::text::display_width(&fitted_handle)));
@@ -120,13 +118,7 @@ fn draw_chats(frame: &mut Frame<'_>, app: &TuiApp, area: Rect) -> (Option<Rect>,
             if kind_w > 0 {
                 spans.push(Span::raw("  "));
                 spans.extend(
-                    kit::row(vec![(
-                        chat_kind(entry).to_string(),
-                        kind_w,
-                        Align::Right,
-                        theme.muted,
-                    )])
-                    .spans,
+                    kit::row(&[(chat_kind(entry), kind_w, Align::Right, theme.muted)]).spans,
                 );
             }
             Line::from(spans)
@@ -173,12 +165,9 @@ fn draw_media(frame: &mut Frame<'_>, app: &TuiApp, area: Rect) -> (Option<Rect>,
     );
     let media = entry.map(ChatEntry::media_messages).unwrap_or_default();
     let count = entry.filter(|e| e.loaded).map(|_| media.len());
-    let block = kit::panel(theme, &title, count, focused, area.width);
-    let inner = block.inner(area);
-    frame.render_widget(block, area);
-    if inner.height == 0 || inner.width == 0 {
+    let Some(inner) = kit::render_panel(frame, theme, area, &title, count, focused) else {
         return (None, 0);
-    }
+    };
     let w = usize::from(inner.width);
 
     if let Some((headline, hint)) = media_empty_state(entry, app.ticks, w, theme) {
@@ -232,19 +221,24 @@ fn draw_media(frame: &mut Frame<'_>, app: &TuiApp, area: Rect) -> (Option<Rect>,
         theme,
         row: |idx: usize| {
             let msg = media[idx];
-            let mut cells = vec![
-                (format!("#{}", msg.id), id_w, Align::Right, theme.muted),
-                (message_media_name(msg), name_w, Align::Left, theme.base),
-            ];
-            if wide {
-                let size = msg
-                    .media
+            let id = format!("#{}", msg.id);
+            let name = message_media_name(msg);
+            let size = wide.then(|| {
+                msg.media
                     .as_ref()
                     .and_then(|m| m.size)
-                    .map_or_else(|| "?".to_string(), format_binary_bytes);
-                cells.push((size, 9, Align::Right, theme.muted));
-            }
-            kit::row(cells)
+                    .map_or_else(|| "?".to_string(), format_binary_bytes)
+            });
+            kit::row(&[
+                (&id, id_w, Align::Right, theme.muted),
+                (&name, name_w, Align::Left, theme.base),
+                (
+                    size.as_deref().unwrap_or(""),
+                    if wide { 9 } else { 0 },
+                    Align::Right,
+                    theme.muted,
+                ),
+            ])
         },
     }
     .render(frame, list_area);

@@ -11,30 +11,24 @@ use crate::theme::TuiTheme;
 use crate::ui::kit::{self, Align, ListRender};
 
 fn transfers_header(theme: &TuiTheme, tier: u8, name_w: usize, bar_w: usize) -> Line<'static> {
-    let mut cells = vec![
-        (String::new(), 1, Align::Left, theme.muted),
-        ("Name".to_string(), name_w, Align::Left, theme.muted),
-    ];
-    if tier >= 1 {
-        cells.push(("Progress".to_string(), bar_w, Align::Left, theme.muted));
-    }
-    cells.push((String::new(), 4, Align::Right, theme.muted));
-    if tier == 2 {
-        cells.push(("Size".to_string(), 9, Align::Right, theme.muted));
-    }
-    if tier >= 1 {
-        cells.push(("Speed".to_string(), 11, Align::Right, theme.muted));
-    }
-    if tier == 2 {
-        cells.push(("ETA".to_string(), 6, Align::Right, theme.muted));
-    }
-    kit::row(cells)
+    kit::header(
+        theme,
+        &[
+            ("", 1, Align::Left),
+            ("Name", name_w, Align::Left),
+            ("Progress", bar_w, Align::Left),
+            ("", 4, Align::Right),
+            ("Size", if tier == 2 { 9 } else { 0 }, Align::Right),
+            ("Speed", if tier >= 1 { 11 } else { 0 }, Align::Right),
+            ("ETA", if tier == 2 { 6 } else { 0 }, Align::Right),
+        ],
+    )
 }
 
 fn transfer_row(
     theme: &TuiTheme,
     snap: &TaskProgressSnapshot,
-    name: String,
+    name: &str,
     ticks: u64,
     tier: u8,
     name_w: usize,
@@ -44,36 +38,48 @@ fn transfer_row(
     let complete = snap.state == TransferState::Completed;
     let pct = format!("{}%", percent(snap.bytes_done, snap.total_bytes, complete));
     let mut spans = vec![kit::state_glyph(theme, snap.state, ticks), Span::raw("  ")];
-    spans.extend(kit::row(vec![(name, name_w, Align::Left, theme.base)]).spans);
+    spans.extend(kit::row(&[(name, name_w, Align::Left, theme.base)]).spans);
     if tier >= 1 {
         spans.push(Span::raw("  "));
         spans.extend(kit::bar(theme, ratio, bar_w));
     }
-    let speed = if snap.bytes_per_sec == 0 {
-        "–".to_string()
-    } else {
-        format_rate(snap.bytes_per_sec)
-    };
-    let eta = snap
-        .eta_seconds
-        .map_or_else(|| "–".to_string(), format_duration_secs);
-    let mut tail = vec![(pct, 4, Align::Right, theme.base)];
-    if tier == 2 {
-        tail.push((
-            format_binary_bytes(snap.total_bytes),
-            9,
-            Align::Right,
-            theme.muted,
-        ));
-    }
-    if tier >= 1 {
-        tail.push((speed, 11, Align::Right, theme.base));
-    }
-    if tier == 2 {
-        tail.push((eta, 6, Align::Right, theme.muted));
-    }
+    let size = (tier == 2).then(|| format_binary_bytes(snap.total_bytes));
+    let speed = (tier >= 1).then(|| {
+        if snap.bytes_per_sec == 0 {
+            "–".to_string()
+        } else {
+            format_rate(snap.bytes_per_sec)
+        }
+    });
+    let eta = (tier == 2).then(|| {
+        snap.eta_seconds
+            .map_or_else(|| "–".to_string(), format_duration_secs)
+    });
     spans.push(Span::raw("  "));
-    spans.extend(kit::row(tail).spans);
+    spans.extend(
+        kit::row(&[
+            (&pct, 4, Align::Right, theme.base),
+            (
+                size.as_deref().unwrap_or(""),
+                if tier == 2 { 9 } else { 0 },
+                Align::Right,
+                theme.muted,
+            ),
+            (
+                speed.as_deref().unwrap_or(""),
+                if tier >= 1 { 11 } else { 0 },
+                Align::Right,
+                theme.base,
+            ),
+            (
+                eta.as_deref().unwrap_or(""),
+                if tier == 2 { 6 } else { 0 },
+                Align::Right,
+                theme.muted,
+            ),
+        ])
+        .spans,
+    );
     Line::from(spans)
 }
 
@@ -130,18 +136,16 @@ pub(super) fn draw(frame: &mut Frame<'_>, app: &TuiApp, area: Rect) -> (Option<R
     let (list_area, detail_area) =
         kit::split_detail(area, app.show_transfer_detail && !items.is_empty(), 5);
 
-    let block = kit::panel(
+    let Some(inner) = kit::render_panel(
+        frame,
         &app.theme,
+        list_area,
         "Transfers",
         Some(items.len()),
         true,
-        list_area.width,
-    );
-    let inner = block.inner(list_area);
-    frame.render_widget(block, list_area);
-    if inner.height == 0 || inner.width == 0 {
+    ) else {
         return (None, 0);
-    }
+    };
 
     if items.is_empty() {
         let hint = kit::key_hints(
@@ -195,17 +199,7 @@ pub(super) fn draw(frame: &mut Frame<'_>, app: &TuiApp, area: Rect) -> (Option<R
         selected: app.transfers_selected,
         highlight: Some(theme.selection),
         theme,
-        row: |idx: usize| {
-            transfer_row(
-                theme,
-                &items[idx],
-                names[idx].clone(),
-                ticks,
-                tier,
-                name_w,
-                bar_w,
-            )
-        },
+        row: |idx: usize| transfer_row(theme, &items[idx], &names[idx], ticks, tier, name_w, bar_w),
     }
     .render(frame, inner);
     let hit = (Some(rows_area), start);
