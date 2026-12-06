@@ -33,11 +33,28 @@ static LINE: Mutex<Line> = Mutex::new(Line {
     generation: 0,
 });
 
-#[derive(Debug)]
+#[derive(Debug, Default)]
 struct Line {
     live: bool,
     drawn: bool,
     generation: u64,
+}
+
+impl Line {
+    fn begin(&mut self) -> u64 {
+        self.generation = self.generation.wrapping_add(1).max(1);
+        self.live = true;
+        self.generation
+    }
+
+    fn retire_generation(&mut self, generation: u64) -> bool {
+        if self.generation == generation {
+            self.live = false;
+            std::mem::take(&mut self.drawn)
+        } else {
+            false
+        }
+    }
 }
 
 fn with_line<R>(f: impl FnOnce(&mut StderrLock<'static>, &mut Line) -> R) -> R {
@@ -46,10 +63,14 @@ fn with_line<R>(f: impl FnOnce(&mut StderrLock<'static>, &mut Line) -> R) -> R {
     f(&mut err, &mut line)
 }
 
+fn clear_line(err: &mut StderrLock<'static>) {
+    let _ = write!(err, "\r\x1b[2K");
+    let _ = err.flush();
+}
+
 fn erase(err: &mut StderrLock<'static>, line: &mut Line) {
     if std::mem::take(&mut line.drawn) {
-        let _ = write!(err, "\r\x1b[2K");
-        let _ = err.flush();
+        clear_line(err);
     }
 }
 
@@ -64,9 +85,8 @@ pub(crate) fn retire() {
 
 fn retire_generation(generation: u64) {
     with_line(|err, line| {
-        if line.generation == generation {
-            line.live = false;
-            erase(err, line);
+        if line.retire_generation(generation) {
+            clear_line(err);
         }
     });
 }
@@ -93,11 +113,7 @@ impl ConnectIndicator {
         }
         let paint = Paint::stderr(output);
         let (stop_tx, mut stop_rx) = oneshot::channel();
-        let generation = with_line(|_, line| {
-            line.generation = line.generation.wrapping_add(1).max(1);
-            line.live = true;
-            line.generation
-        });
+        let generation = with_line(|_, line| line.begin());
         let task = tokio::spawn(async move {
             let mut status = net_status::subscribe();
             let mut tick = tokio::time::interval(FRAME);
@@ -339,21 +355,19 @@ mod tests {
 
     #[test]
     fn stale_generation_retire_does_not_clear_newer_indicator() {
-        let (old_gen, new_gen) = with_line(|_, line| {
-            line.generation = line.generation.wrapping_add(1).max(1);
-            let old_gen = line.generation;
-            line.generation = line.generation.wrapping_add(1).max(1);
-            line.live = true;
-            (old_gen, line.generation)
-        });
-        retire_generation(old_gen);
-        let still_live = with_line(|_, line| line.live && line.generation == new_gen);
+        let mut line = Line::default();
+        let old_gen = line.begin();
+        let new_gen = line.begin();
+        line.drawn = true;
         assert!(
-            still_live,
+            !line.retire_generation(old_gen),
+            "stale generation must not erase newer indicator"
+        );
+        assert!(
+            line.live && line.drawn && line.generation == new_gen,
             "stale generation must not retire newer indicator"
         );
-        retire_generation(new_gen);
-        let retired = with_line(|_, line| !line.live);
-        assert!(retired);
+        assert!(line.retire_generation(new_gen));
+        assert!(!line.live && !line.drawn);
     }
 }
