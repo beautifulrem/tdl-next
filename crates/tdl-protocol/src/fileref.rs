@@ -138,53 +138,41 @@ pub(crate) async fn refresh_origin_media(
             });
             (hit, format!("user {} profile photo not found", user.id))
         }
-        OriginRef::ChatPhoto { chat } => match chat.kind {
-            PeerIdKind::Chat => {
-                let req = tl::functions::messages::GetChats { id: vec![chat.id] };
-                let res = invoke_dc_with_timeout(handle, home_dc, &req, timeout).await?;
-                let hit = unwrap_chats(res).into_iter().find_map(|entry| match entry {
-                    tl::enums::Chat::Chat(c) if c.id == chat.id => match c.photo {
-                        tl::enums::ChatPhoto::Photo(p) => Some((
-                            format!("chat_{}_{}.jpg", c.id, p.photo_id),
-                            p.dc_id,
-                            chat.clone(),
-                            p.photo_id,
-                        )),
-                        _ => None,
-                    },
-                    _ => None,
-                });
-                (hit, format!("chat {} photo not found", chat.id))
-            }
-            PeerIdKind::Channel => {
-                let req = tl::functions::channels::GetChannels {
-                    id: vec![to_input_channel(chat)?],
-                };
-                let res = invoke_dc_with_timeout(handle, home_dc, &req, timeout).await?;
-                let hit = unwrap_chats(res).into_iter().find_map(|entry| match entry {
-                    tl::enums::Chat::Channel(c) if c.id == chat.id => match c.photo {
-                        tl::enums::ChatPhoto::Photo(p) => Some((
-                            format!("channel_{}_{}.jpg", c.id, p.photo_id),
-                            p.dc_id,
-                            PeerRefData {
-                                id: c.id,
-                                kind: PeerIdKind::Channel,
-                                access_hash: c.access_hash.or(chat.access_hash),
-                            },
-                            p.photo_id,
-                        )),
-                        _ => None,
-                    },
-                    _ => None,
-                });
-                (hit, format!("channel {} photo not found", chat.id))
-            }
-            PeerIdKind::User => {
-                return Err(ProtocolError::InvalidLink(
-                    "expected Chat or Channel peer for ChatPhoto origin".to_string(),
-                ));
-            }
-        },
+        OriginRef::ChatPhoto { chat } => {
+            let (res, kind_label) = match chat.kind {
+                PeerIdKind::Chat => (
+                    invoke_dc_with_timeout(
+                        handle,
+                        home_dc,
+                        &tl::functions::messages::GetChats { id: vec![chat.id] },
+                        timeout,
+                    )
+                    .await?,
+                    "chat",
+                ),
+                PeerIdKind::Channel => (
+                    invoke_dc_with_timeout(
+                        handle,
+                        home_dc,
+                        &tl::functions::channels::GetChannels {
+                            id: vec![to_input_channel(chat)?],
+                        },
+                        timeout,
+                    )
+                    .await?,
+                    "channel",
+                ),
+                PeerIdKind::User => {
+                    return Err(ProtocolError::InvalidLink(
+                        "expected Chat or Channel peer for ChatPhoto origin".to_string(),
+                    ));
+                }
+            };
+            (
+                find_chat_photo(unwrap_chats(res), chat),
+                format!("{kind_label} {} photo not found", chat.id),
+            )
+        }
         OriginRef::Unknown => return Err(ProtocolError::FileReferenceExpired),
     };
 
@@ -194,6 +182,39 @@ pub(crate) async fn refresh_origin_media(
         )]),
         (None, msg) => Err(ProtocolError::NotFound(msg)),
     }
+}
+
+fn find_chat_photo(
+    chats: Vec<tl::enums::Chat>,
+    chat: &PeerRefData,
+) -> Option<(String, i32, PeerRefData, i64)> {
+    chats.into_iter().find_map(|entry| {
+        let (prefix, id, photo, peer) = match (chat.kind, entry) {
+            (PeerIdKind::Chat, tl::enums::Chat::Chat(c)) if c.id == chat.id => {
+                ("chat", c.id, c.photo, chat.clone())
+            }
+            (PeerIdKind::Channel, tl::enums::Chat::Channel(c)) if c.id == chat.id => (
+                "channel",
+                c.id,
+                c.photo,
+                PeerRefData {
+                    id: c.id,
+                    kind: PeerIdKind::Channel,
+                    access_hash: c.access_hash.or(chat.access_hash),
+                },
+            ),
+            _ => return None,
+        };
+        let tl::enums::ChatPhoto::Photo(p) = photo else {
+            return None;
+        };
+        Some((
+            format!("{prefix}_{id}_{}.jpg", p.photo_id),
+            p.dc_id,
+            peer,
+            p.photo_id,
+        ))
+    })
 }
 
 fn peer_photo_summary(
@@ -512,7 +533,6 @@ fn extract_media(media: &tl::enums::MessageMedia, origin: OriginRef) -> Option<M
 
 #[cfg(test)]
 mod tests {
-    use grammers_mtproto::transport;
     use grammers_mtsender::{ConnectionParams, SenderPool};
 
     use super::*;
@@ -565,8 +585,6 @@ mod tests {
         .await
         .expect_err("ChatPhoto with User peer should error explicitly");
         assert!(matches!(err_chat, ProtocolError::InvalidLink(_)));
-
-        let _ = transport::Full::new();
     }
 
     #[test]
