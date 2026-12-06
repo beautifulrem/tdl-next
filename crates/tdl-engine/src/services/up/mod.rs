@@ -269,20 +269,18 @@ async fn upload_single_file(
     cancel: &CancelToken,
 ) -> Result<tdl_protocol::UploadedFileDescriptor, EngineError> {
     let det_id = deterministic_transfer_id(seed.as_bytes());
-    let (task_id, restart) = resolve_upload_task_id(
-        engine,
-        &req.namespace,
-        &req.source_path,
-        det_id,
-        restart_flag,
-    )
-    .await?;
+    let (task_id, restart) =
+        resolve_upload_task_id(engine, &req.namespace, det_id, restart_flag).await?;
     req.task_id = Some(task_id);
     req.restart = restart;
-    Ok(engine
-        .run_upload(req, cancel.child_token())
-        .await?
-        .descriptor)
+    let res = engine.run_upload(req, cancel.child_token()).await?;
+    if task_id != det_id {
+        let _ = engine
+            .storage()
+            .delete_app_metadata(&upload_retry_key(det_id))
+            .await;
+    }
+    Ok(res.descriptor)
 }
 
 async fn upload_and_send_batch(
@@ -447,33 +445,33 @@ fn thumb_ref_key(path: &Path) -> PathBuf {
     std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
 }
 
+fn upload_retry_key(det_id: TransferId) -> String {
+    format!("upload_retry:{det_id}")
+}
+
 async fn resolve_upload_task_id(
     engine: &EngineHandle,
     namespace: &Namespace,
-    source_path: &Path,
     det_id: TransferId,
     restart: bool,
 ) -> Result<(TransferId, bool), EngineError> {
+    let meta_key = upload_retry_key(det_id);
     if restart {
+        let _ = engine.storage().delete_app_metadata(&meta_key).await;
         return Ok((det_id, true));
     }
     if let Some(existing) = engine.storage().get_task(det_id).await?
         && existing.state.is_terminal()
     {
-        if let Some(resumable) = engine
-            .storage()
-            .list_tasks(Some(namespace), None)
-            .await?
-            .into_iter()
-            .find(|t| {
-                t.kind == tdl_core::TransferKind::Upload
-                    && !t.state.is_terminal()
-                    && t.destination.as_deref() == Some(source_path)
-            })
-        {
-            return Ok((resumable.id, false));
-        }
-        return Ok((TransferId::new(), false));
+        let retry_id = super::resolve_tracked_retry_id(
+            engine,
+            &meta_key,
+            namespace,
+            tdl_core::TransferKind::Upload,
+            |_| true,
+        )
+        .await?;
+        return Ok((retry_id, false));
     }
     Ok((det_id, false))
 }

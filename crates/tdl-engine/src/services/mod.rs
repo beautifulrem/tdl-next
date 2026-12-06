@@ -17,7 +17,7 @@ use std::collections::HashSet;
 use std::path::Path;
 
 use sha2::{Digest as _, Sha256};
-use tdl_core::{LinkTarget, TransferId, parse_peer_url};
+use tdl_core::{LinkTarget, Namespace, TransferId, TransferKind, TransferTask, parse_peer_url};
 use tdl_protocol::{MessageSummary, PeerIdKind, PeerRefData, ProtocolError};
 
 use crate::CancelToken;
@@ -25,6 +25,7 @@ use crate::engine::EngineHandle;
 use crate::error::EngineError;
 use crate::rate_limit::flood_retry_budget_exhausted;
 use crate::scheduler::download_common::{extract_flood_wait, wait_out_flood};
+use crate::scheduler::now_unix_ms;
 
 /// Serializes a filesystem path via [`Path::display`] so non-UTF-8 paths never fail JSON output.
 pub(crate) fn serialize_path_display<S: serde::Serializer>(
@@ -41,6 +42,44 @@ pub(crate) fn format_json_pretty<T: serde::Serialize + ?Sized>(
 ) -> Result<String, EngineError> {
     serde_json::to_string_pretty(value)
         .map_err(|e| EngineError::Io(format!("failed to serialize {label} JSON: {e}")))
+}
+
+/// Resolves or allocates the persistent retry [`TransferId`] tracked under `meta_key` when
+/// a deterministic task ID is already terminal.
+///
+/// Reuses an existing idle non-terminal retry task only if `matches_task` accepts it,
+/// rejects active (`Running`/`WaitingRateLimit`) retries so concurrent runs never race on
+/// the same task row, and persists a fresh `TransferId` otherwise.
+pub(super) async fn resolve_tracked_retry_id(
+    engine: &EngineHandle,
+    meta_key: &str,
+    namespace: &Namespace,
+    kind: TransferKind,
+    matches_task: impl Fn(&TransferTask) -> bool,
+) -> Result<TransferId, EngineError> {
+    if let Some(raw) = engine.storage().get_app_metadata(meta_key).await?
+        && let Ok(retry_id) = raw.parse::<TransferId>()
+        && let Some(task) = engine.storage().get_task(retry_id).await?
+        && task.kind == kind
+        && task.namespace == *namespace
+        && !task.state.is_terminal()
+    {
+        if task.state.is_active() {
+            return Err(EngineError::InvalidInput(format!(
+                "task {retry_id} already has an active transfer in progress"
+            )));
+        }
+        if matches_task(&task) {
+            return Ok(retry_id);
+        }
+    }
+
+    let fresh = TransferId::new();
+    engine
+        .storage()
+        .save_app_metadata(meta_key, &fresh.to_string(), now_unix_ms())
+        .await?;
+    Ok(fresh)
 }
 
 /// Formats a slice of serializable items as newline-delimited JSON (JSONL).

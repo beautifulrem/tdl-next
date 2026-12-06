@@ -8,7 +8,7 @@ use std::sync::Arc;
 
 use tdl_core::{
     CompiledTemplate, FileTemplateContext, MediaDescriptor, Namespace, SafePath, TemplateRenderer,
-    TransferId, TransferKind, TransferTask,
+    TransferId, TransferKind,
 };
 use tdl_protocol::PeerIdKind;
 use tokio::task::JoinSet;
@@ -16,8 +16,12 @@ use tokio::task::JoinSet;
 use crate::CancelToken;
 use crate::engine::{DestCollisionKey, EngineHandle, dest_collision_key};
 use crate::error::EngineError;
-use crate::scheduler::{KernelDownloadRequest, KernelDownloadResult, now_unix_ms};
-use crate::services::{ext_filters, matches_ext_filters, media_display_name};
+use crate::scheduler::{
+    KernelDownloadRequest, KernelDownloadResult, now_unix_ms, same_download_payload,
+};
+use crate::services::{
+    ext_filters, matches_ext_filters, media_display_name, resolve_tracked_retry_id,
+};
 use crate::takeout::TakeoutLease;
 use rewrite::{DirStemIndex, compute_dl_task_id, matches_existing_post_rewrite};
 pub use serve::ServeSession;
@@ -98,8 +102,13 @@ struct PlannedItem {
     msg_id: i32,
     media: MediaDescriptor,
     rel_path: PathBuf,
+    det_id: TransferId,
     task_id: TransferId,
     restart: bool,
+}
+
+fn dl_retry_key(det_id: TransferId) -> String {
+    format!("dl_retry:{det_id}")
 }
 
 pub(crate) async fn submit_download(
@@ -403,58 +412,26 @@ async fn plan_download_items(
     let mut planned = Vec::with_capacity(candidates.len());
     let mut first_err: Option<EngineError> = None;
     let mut seen_dest_paths: HashSet<DestCollisionKey> = HashSet::new();
-    let mut resumable_retries: Option<Vec<TransferTask>> = None;
 
     for cand in candidates {
-        let (task_id, restart) = if opts.restart {
-            (cand.det_id, true)
-        } else if let Some(existing) = existing_map.get(&cand.det_id) {
-            if existing.state.is_terminal() {
-                if opts.overwrite || !cand.dest_exists {
-                    let retries = match &mut resumable_retries {
-                        Some(list) => list,
-                        None => {
-                            let list = engine
-                                .storage()
-                                .list_tasks(Some(&opts.namespace), None)
-                                .await?
-                                .into_iter()
-                                .filter(|t| {
-                                    t.kind == TransferKind::Download && !t.state.is_terminal()
-                                })
-                                .collect();
-                            resumable_retries.insert(list)
-                        }
-                    };
-                    let dest_path = cand.final_safe.as_path();
-                    if let Some(pos) = retries
-                        .iter()
-                        .position(|t| t.destination.as_deref() == Some(dest_path))
-                    {
-                        (retries.remove(pos).id, false)
-                    } else {
-                        (TransferId::new(), false)
-                    }
-                } else {
-                    let err = EngineError::InvalidInput(format!(
-                        "destination '{}' already exists; pass --skip-same to skip matching files or \
-                         --overwrite to replace it",
-                        cand.final_safe.as_path().display()
-                    ));
-                    record_failure(
-                        summary,
-                        &mut first_err,
-                        format!("{}/{}", cand.peer_id, cand.msg_id),
-                        err,
-                    );
-                    continue;
-                }
-            } else {
-                (cand.det_id, false)
-            }
-        } else {
-            (cand.det_id, false)
-        };
+        let terminal_existing = !opts.restart
+            && existing_map
+                .get(&cand.det_id)
+                .is_some_and(|existing| existing.state.is_terminal());
+        if terminal_existing && !(opts.overwrite || !cand.dest_exists) {
+            let err = EngineError::InvalidInput(format!(
+                "destination '{}' already exists; pass --skip-same to skip matching files or \
+                 --overwrite to replace it",
+                cand.final_safe.as_path().display()
+            ));
+            record_failure(
+                summary,
+                &mut first_err,
+                format!("{}/{}", cand.peer_id, cand.msg_id),
+                err,
+            );
+            continue;
+        }
 
         if !seen_dest_paths.insert(dest_collision_key(cand.final_safe.as_path())) {
             let err = EngineError::InvalidInput(format!(
@@ -470,11 +447,50 @@ async fn plan_download_items(
             continue;
         }
 
+        let (task_id, restart) = if opts.restart {
+            let _ = engine
+                .storage()
+                .delete_app_metadata(&dl_retry_key(cand.det_id))
+                .await;
+            (cand.det_id, true)
+        } else if terminal_existing {
+            let dest_path = cand.final_safe.as_path();
+            match resolve_tracked_retry_id(
+                engine,
+                &dl_retry_key(cand.det_id),
+                &opts.namespace,
+                TransferKind::Download,
+                |t| {
+                    t.destination.as_deref().is_none_or(|d| d == dest_path)
+                        && t.media.as_ref().is_some_and(|m| {
+                            m.origin == cand.media.origin
+                                && same_download_payload(&m.location, &cand.media.location)
+                        })
+                },
+            )
+            .await
+            {
+                Ok(id) => (id, false),
+                Err(err) => {
+                    record_failure(
+                        summary,
+                        &mut first_err,
+                        format!("{}/{}", cand.peer_id, cand.msg_id),
+                        err,
+                    );
+                    continue;
+                }
+            }
+        } else {
+            (cand.det_id, false)
+        };
+
         planned.push(PlannedItem {
             peer_id: cand.peer_id,
             msg_id: cand.msg_id,
             media: cand.media,
             rel_path: cand.rel_path,
+            det_id: cand.det_id,
             task_id,
             restart,
         });
@@ -580,10 +596,18 @@ async fn run_download_item(
         pause_on_cancel: true,
         takeout: shared.takeout.clone(),
     };
-    shared
+    let res = shared
         .engine
         .run_download_with_rewrite(req, shared.rewrite_ext, item_cancel)
-        .await
+        .await;
+    if res.is_ok() && item.task_id != item.det_id {
+        let _ = shared
+            .engine
+            .storage()
+            .delete_app_metadata(&dl_retry_key(item.det_id))
+            .await;
+    }
+    res
 }
 
 /// Cancels the items still running and waits for each to persist its paused state, instead of

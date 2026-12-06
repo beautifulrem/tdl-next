@@ -533,3 +533,148 @@ async fn retry_after_canceled_download_resumes_paused_progress_on_continue() {
     engine.shutdown().await.expect("shutdown");
     backend.shutdown().await;
 }
+
+#[tokio::test]
+async fn retry_after_terminal_download_does_not_hijack_other_messages_paused_task_at_same_path() {
+    let cluster = MockTelegramCluster::start().await;
+    cluster
+        .seed_channel(MockChannelSpec {
+            id: 7502,
+            access_hash: 9_876_543_210,
+            title: "RetryIsolation".into(),
+            username: Some("retry_iso".into()),
+            broadcast: true,
+            megagroup: false,
+            forum: false,
+            noforwards: false,
+            photo_id: None,
+        })
+        .await;
+
+    let payload_a = MockTelegramCluster::deterministic_bytes(2 * 1024 * 1024, 0x3A);
+    let payload_b = MockTelegramCluster::deterministic_bytes(2 * 1024 * 1024, 0x7B);
+    let expected_a = Sha256::digest(&payload_a).to_vec();
+    cluster.seed_file(75_020, payload_a).await;
+    cluster.seed_file(75_021, payload_b).await;
+    for (msg_id, file_id) in [(1, 75_020), (2, 75_021)] {
+        cluster
+            .seed_message(MockMessageSpec {
+                id: msg_id,
+                peer_id: 7502,
+                grouped_id: None,
+                text: format!("msg {msg_id}"),
+                file_id,
+                file_name: "shared.bin".into(),
+                dc_id: 1,
+                file_ref: vec![0xaa, msg_id as u8, 0xcc, 0xdd],
+            })
+            .await;
+    }
+
+    let (tmp, engine, backend) = setup_engine(
+        &cluster,
+        AppConfig {
+            threads: 1,
+            ..AppConfig::default()
+        },
+    )
+    .await;
+    let dl_dir = tmp.path().join("dl");
+
+    // 1. Download Message A under `{{ .FileName }}`, pause mid-way, and cancel terminally.
+    cluster
+        .faults
+        .update(|f| f.chunk_delay = Some(Duration::from_millis(60)))
+        .await;
+    let mut rx = engine.subscribe();
+    let opts_a = DownloadOptions {
+        dir: dl_dir.clone(),
+        template: "{{ .FileName }}".to_string(),
+        sources: vec!["https://t.me/c/7502/1".to_string()],
+        ..Default::default()
+    };
+    let c_a = engine.cancel_token().child_token();
+    let h_a = tokio::spawn({
+        let eng = engine.clone();
+        let o = opts_a.clone();
+        let tok = c_a.clone();
+        async move { eng.submit_download(o, tok).await }
+    });
+    let det_a = loop {
+        if let EngineEvent::TransferProgress(p) = rx.recv().await.expect("ev a")
+            && p.bytes_done > 0
+        {
+            break p.task_id;
+        }
+    };
+    c_a.cancel();
+    assert!(matches!(
+        h_a.await.expect("join a"),
+        Err(EngineError::Canceled)
+    ));
+    engine.cancel_task(det_a).await.expect("cancel det_a");
+
+    // 2. Start Message B rendering to the exact same path `shared.bin`, pause mid-way.
+    let opts_b = DownloadOptions {
+        dir: dl_dir.clone(),
+        template: "{{ .FileName }}".to_string(),
+        sources: vec!["https://t.me/c/7502/2".to_string()],
+        ..Default::default()
+    };
+    let c_b = engine.cancel_token().child_token();
+    let h_b = tokio::spawn({
+        let eng = engine.clone();
+        let o = opts_b.clone();
+        let tok = c_b.clone();
+        async move { eng.submit_download(o, tok).await }
+    });
+    let det_b = loop {
+        if let EngineEvent::TransferProgress(p) = rx.recv().await.expect("ev b")
+            && p.task_id != det_a
+            && p.bytes_done > 0
+        {
+            break p.task_id;
+        }
+    };
+    c_b.cancel();
+    assert!(matches!(
+        h_b.await.expect("join b"),
+        Err(EngineError::Canceled)
+    ));
+    let paused_b_before = engine
+        .get_task(det_b)
+        .await
+        .expect("get b")
+        .expect("row b");
+    assert_eq!(paused_b_before.state, TransferState::Paused);
+    let b_done_before = paused_b_before.bitmap.completed_bytes();
+    assert!(b_done_before > 0);
+
+    // 3. Retry Message A (whose `det_a` is terminal Canceled): must NOT hijack `det_b`!
+    cluster.faults.update(|f| f.chunk_delay = None).await;
+    let done_a = engine
+        .submit_download(opts_a, engine.cancel_token())
+        .await
+        .expect("retry A must complete");
+    assert_eq!(done_a.completed.len(), 1);
+    assert_ne!(
+        done_a.completed[0].task_id, det_b,
+        "retrying terminal Message A must never hijack Message B's paused task"
+    );
+    assert_eq!(
+        Sha256::digest(std::fs::read(&done_a.completed[0].destination).expect("read a")).to_vec(),
+        expected_a
+    );
+
+    let paused_b_after = engine
+        .get_task(det_b)
+        .await
+        .expect("get b after")
+        .expect("row b after");
+    assert_eq!(paused_b_after.state, TransferState::Paused);
+    assert_eq!(paused_b_after.bitmap.completed_bytes(), b_done_before);
+    assert_eq!(paused_b_after.media, paused_b_before.media);
+
+    engine.shutdown().await.expect("shutdown");
+    backend.shutdown().await;
+}
