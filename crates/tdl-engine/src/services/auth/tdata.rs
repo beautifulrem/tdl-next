@@ -356,58 +356,33 @@ fn read_tdata_accounts_safe(
     Ok(TdataReader::read_dir_with_key_data(tdata_dir, &key_data)?)
 }
 
+fn remove_non_symlink_path(path: &Path, allow_dir: bool) -> Result<(), EngineError> {
+    match fs::symlink_metadata(path) {
+        Ok(m) if m.file_type().is_symlink() => Err(EngineError::UnsafePath(format!(
+            "refusing to delete symlink '{}'",
+            path.display()
+        ))),
+        Ok(m) if allow_dir && m.is_dir() => remove_dir_no_symlinks(path, 0),
+        Ok(m) if m.is_file() => fs::remove_file(path)
+            .map_err(|e| EngineError::from_io_with_path(path.display().to_string(), e)),
+        Ok(_) => Ok(()),
+        Err(e) if e.kind() == ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(EngineError::from_io_with_path(
+            path.display().to_string(),
+            e,
+        )),
+    }
+}
+
 fn remove_tdata_account_files_safe(tdata_dir: &Path, file_key: &str) -> Result<(), EngineError> {
     let dir_or_file = tdata_dir.join(file_key);
     reject_tdata_symlinks(&dir_or_file)?;
     verify_tdf_suffixes_non_symlink(tdata_dir, file_key)?;
 
     for suffix in ['0', '1', 's'] {
-        let p = tdata_dir.join(format!("{file_key}{suffix}"));
-        match fs::symlink_metadata(&p) {
-            Ok(m) if m.file_type().is_symlink() => {
-                return Err(EngineError::UnsafePath(format!(
-                    "refusing to delete symlink '{}'",
-                    p.display()
-                )));
-            }
-            Ok(m) if m.is_file() => {
-                fs::remove_file(&p)
-                    .map_err(|e| EngineError::from_io_with_path(p.display().to_string(), e))?;
-            }
-            Ok(_) => {}
-            Err(e) if e.kind() == ErrorKind::NotFound => {}
-            Err(e) => {
-                return Err(EngineError::from_io_with_path(p.display().to_string(), e));
-            }
-        }
+        remove_non_symlink_path(&tdata_dir.join(format!("{file_key}{suffix}")), false)?;
     }
-
-    match fs::symlink_metadata(&dir_or_file) {
-        Ok(m) if m.file_type().is_symlink() => {
-            return Err(EngineError::UnsafePath(format!(
-                "refusing to delete symlink '{}'",
-                dir_or_file.display()
-            )));
-        }
-        Ok(m) if m.is_dir() => {
-            remove_dir_no_symlinks(&dir_or_file, 0)?;
-        }
-        Ok(m) if m.is_file() => {
-            fs::remove_file(&dir_or_file).map_err(|e| {
-                EngineError::from_io_with_path(dir_or_file.display().to_string(), e)
-            })?;
-        }
-        Ok(_) => {}
-        Err(e) if e.kind() == ErrorKind::NotFound => {}
-        Err(e) => {
-            return Err(EngineError::from_io_with_path(
-                dir_or_file.display().to_string(),
-                e,
-            ));
-        }
-    }
-
-    Ok(())
+    remove_non_symlink_path(&dir_or_file, true)
 }
 
 const MAX_TDATA_DIR_DEPTH: usize = 32;
