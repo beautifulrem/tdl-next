@@ -10,15 +10,16 @@ use crate::output::{OutputConfig, write_json, write_stderr_line, write_stdout_li
 
 const DEPRECATION_NOTICE: &str = "Legacy Go `tdl` binary extensions are deprecated and unsigned binary execution is blocked in TDL Next for security (eliminating /tmp raw-session leaks and arbitrary code execution). Use native `tdln` commands (`--json`, `--jsonl`, `chat export`, `dl`, `up`, `forward`) or see `docs/migration.md`.";
 
-pub fn run(
+pub async fn run(
     args: ExtensionArgs,
     app: &AppConfig,
     output: OutputConfig,
 ) -> Result<CliExit, CliError> {
-    let ext_root = app.data_dir.join("extensions");
+    let data_dir = app.data_dir.clone();
+    let ext_root = data_dir.join("extensions");
 
     match args.command {
-        ExtensionCommands::List => run_list(&ext_root, &output),
+        ExtensionCommands::List => run_list(data_dir, ext_root, &output).await,
         ExtensionCommands::Install(inst) => {
             for target in &inst.targets {
                 validate_extension_target_no_traversal(target)?;
@@ -61,24 +62,54 @@ pub fn run(
                 &output,
             )
         }
-        ExtensionCommands::Remove(rem) => run_remove(&ext_root, &rem.names, args.dry_run, &output),
+        ExtensionCommands::Remove(rem) => {
+            run_remove(data_dir, ext_root, &rem.names, args.dry_run, &output).await
+        }
     }
 }
 
-fn run_list(ext_root: &Path, output: &OutputConfig) -> Result<CliExit, CliError> {
+fn list_legacy_extension_dirs(data_dir: &Path, ext_root: &Path) -> Result<Vec<String>, CliError> {
     let mut found = Vec::new();
-    if ext_root.is_dir() {
-        for entry in fs::read_dir(ext_root)? {
-            let entry = entry?;
-            let meta = fs::symlink_metadata(entry.path())?;
-            if !meta.file_type().is_symlink()
-                && let Some(name) = entry.file_name().to_str()
-            {
-                found.push(name.to_string());
-            }
+    let meta = match fs::symlink_metadata(ext_root) {
+        Ok(m) => m,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(found),
+        Err(err) => return Err(CliError::Io(err)),
+    };
+    if meta.file_type().is_symlink() {
+        return Err(CliError::Usage(format!(
+            "refusing symlinked extensions directory '{}'",
+            ext_root.display()
+        )));
+    }
+    if !meta.is_dir() {
+        return Ok(found);
+    }
+    ensure_extensions_root_under_data_dir(data_dir, ext_root)?;
+    for entry in fs::read_dir(ext_root)? {
+        let entry = entry?;
+        let entry_meta = fs::symlink_metadata(entry.path())?;
+        if !entry_meta.file_type().is_symlink()
+            && entry_meta.is_dir()
+            && let Some(name) = entry.file_name().to_str()
+        {
+            found.push(name.to_string());
         }
     }
     found.sort();
+    Ok(found)
+}
+
+async fn run_list(
+    data_dir: PathBuf,
+    ext_root: PathBuf,
+    output: &OutputConfig,
+) -> Result<CliExit, CliError> {
+    let ext_root_for_task = ext_root.clone();
+    let found = tokio::task::spawn_blocking(move || {
+        list_legacy_extension_dirs(&data_dir, &ext_root_for_task)
+    })
+    .await
+    .map_err(|e| CliError::General(format!("extension list task failed: {e}")))??;
 
     if output.json || output.jsonl {
         let payload = serde_json::json!({
@@ -138,8 +169,9 @@ fn report_blocked_action(
     })
 }
 
-fn run_remove(
-    ext_root: &Path,
+async fn run_remove(
+    data_dir: PathBuf,
+    ext_root: PathBuf,
     names: &[String],
     dry_run: bool,
     output: &OutputConfig,
@@ -148,9 +180,15 @@ fn run_remove(
         validate_extension_name_segment(name)?;
     }
     if !dry_run {
-        for name in names {
-            remove_legacy_extension_dir(ext_root, name)?;
-        }
+        let names_owned = names.to_vec();
+        tokio::task::spawn_blocking(move || -> Result<(), CliError> {
+            for name in &names_owned {
+                remove_legacy_extension_dir(&data_dir, &ext_root, name)?;
+            }
+            Ok(())
+        })
+        .await
+        .map_err(|e| CliError::General(format!("extension remove task failed: {e}")))??;
     }
     if output.json || output.jsonl {
         let payload = serde_json::json!({
@@ -176,18 +214,39 @@ fn run_remove(
     Ok(CliExit::Ok)
 }
 
-pub fn handle_external_subcommand(ext_args: &[OsString], app: &AppConfig) -> CliError {
+pub async fn handle_external_subcommand(ext_args: &[OsString], app: &AppConfig) -> CliError {
     let cmd_name = ext_args
         .first()
         .and_then(|s| s.to_str())
-        .unwrap_or("<unknown>");
-    let ext_root = app.data_dir.join("extensions");
-    let has_legacy_dir = !cmd_name.contains(['/', '\\'])
-        && cmd_name != "."
-        && !cmd_name.contains("..")
-        && (ext_root.join(format!("tdln-{cmd_name}")).exists()
-            || ext_root.join(format!("tdl-{cmd_name}")).exists()
-            || ext_root.join(cmd_name).exists());
+        .unwrap_or("<unknown>")
+        .to_string();
+    let data_dir = app.data_dir.clone();
+    let cmd_for_task = cmd_name.clone();
+    let has_legacy_dir = tokio::task::spawn_blocking(move || {
+        if cmd_for_task.contains(['/', '\\']) || cmd_for_task == "." || cmd_for_task.contains("..")
+        {
+            return false;
+        }
+        let ext_root = data_dir.join("extensions");
+        let Ok(root_meta) = fs::symlink_metadata(&ext_root) else {
+            return false;
+        };
+        if root_meta.file_type().is_symlink() || !root_meta.is_dir() {
+            return false;
+        }
+        if ensure_extensions_root_under_data_dir(&data_dir, &ext_root).is_err() {
+            return false;
+        }
+        [
+            ext_root.join(format!("tdln-{cmd_for_task}")),
+            ext_root.join(format!("tdl-{cmd_for_task}")),
+            ext_root.join(&cmd_for_task),
+        ]
+        .iter()
+        .any(|p| fs::symlink_metadata(p).is_ok_and(|m| !m.file_type().is_symlink() && m.is_dir()))
+    })
+    .await
+    .unwrap_or(false);
 
     if has_legacy_dir {
         CliError::Usage(format!(
@@ -226,7 +285,49 @@ fn validate_extension_target_no_traversal(target: &str) -> Result<(), CliError> 
     Ok(())
 }
 
-fn remove_legacy_extension_dir(ext_root: &Path, name: &str) -> Result<(), CliError> {
+fn ensure_extensions_root_under_data_dir(
+    data_dir: &Path,
+    ext_root: &Path,
+) -> Result<PathBuf, CliError> {
+    let canon_data = fs::canonicalize(data_dir)?;
+    let canon_root = fs::canonicalize(ext_root)?;
+    if canon_root != canon_data.join("extensions") {
+        return Err(CliError::Usage(format!(
+            "refusing extensions directory outside data directory: '{}'",
+            ext_root.display()
+        )));
+    }
+    Ok(canon_root)
+}
+
+fn remove_legacy_extension_dir(
+    data_dir: &Path,
+    ext_root: &Path,
+    name: &str,
+) -> Result<(), CliError> {
+    let root_meta = match fs::symlink_metadata(ext_root) {
+        Ok(m) => m,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            return Err(CliError::Usage(format!(
+                "legacy extension '{name}' not found under '{}'",
+                ext_root.display()
+            )));
+        }
+        Err(err) => return Err(CliError::Io(err)),
+    };
+    if root_meta.file_type().is_symlink() {
+        return Err(CliError::Usage(format!(
+            "refusing to remove under symlinked extensions directory '{}'",
+            ext_root.display()
+        )));
+    }
+    if !root_meta.is_dir() {
+        return Err(CliError::Usage(format!(
+            "legacy extension '{name}' not found under '{}'",
+            ext_root.display()
+        )));
+    }
+    let canon_root = ensure_extensions_root_under_data_dir(data_dir, ext_root)?;
     let candidates = [
         ext_root.join(format!("tdln-{name}")),
         ext_root.join(format!("tdl-{name}")),
@@ -242,7 +343,7 @@ fn remove_legacy_extension_dir(ext_root: &Path, name: &str) -> Result<(), CliErr
                 )));
             }
             if meta.is_dir() {
-                ensure_direct_child_of(ext_root, &dir)?;
+                ensure_direct_child_of(&canon_root, &dir)?;
                 dirs_to_remove.push(dir);
             }
         }
@@ -259,14 +360,60 @@ fn remove_legacy_extension_dir(ext_root: &Path, name: &str) -> Result<(), CliErr
     Ok(())
 }
 
-fn ensure_direct_child_of(root: &Path, child: &Path) -> Result<(), CliError> {
-    let canon_root = fs::canonicalize(root)?;
+fn ensure_direct_child_of(canon_root: &Path, child: &Path) -> Result<(), CliError> {
     let canon_child: PathBuf = fs::canonicalize(child)?;
-    if canon_child.parent() != Some(canon_root.as_path()) {
+    if canon_child.parent() != Some(canon_root) {
         return Err(CliError::Usage(format!(
             "refusing to remove path outside extensions directory: '{}'",
             child.display()
         )));
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn list_only_returns_non_symlink_directories_and_remove_deletes_them() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let ext_root = tmp.path().join("extensions");
+        fs::create_dir_all(ext_root.join("tdl-alpha")).expect("create dir");
+        fs::write(ext_root.join("stray.txt"), b"not a dir").expect("write file");
+
+        let listed = list_legacy_extension_dirs(tmp.path(), &ext_root).expect("list");
+        assert_eq!(listed, vec!["tdl-alpha".to_string()]);
+
+        remove_legacy_extension_dir(tmp.path(), &ext_root, "alpha").expect("remove");
+        assert!(!ext_root.join("tdl-alpha").exists());
+        assert!(ext_root.join("stray.txt").exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn rejects_symlinked_extensions_root_without_touching_external_target() {
+        use std::os::unix::fs::symlink;
+
+        let data = tempfile::tempdir().expect("data");
+        let outside = tempfile::tempdir().expect("outside");
+        let victim = outside.path().join("victim");
+        fs::create_dir_all(&victim).expect("create victim");
+        fs::write(victim.join("keep.txt"), b"important").expect("write keep");
+
+        let ext_root = data.path().join("extensions");
+        symlink(outside.path(), &ext_root).expect("symlink extensions");
+
+        let list_err = list_legacy_extension_dirs(data.path(), &ext_root)
+            .expect_err("symlinked extensions root must fail list");
+        assert!(list_err.to_string().contains("symlinked"), "{list_err}");
+
+        let rm_err = remove_legacy_extension_dir(data.path(), &ext_root, "victim")
+            .expect_err("symlinked extensions root must fail remove");
+        assert!(rm_err.to_string().contains("symlinked"), "{rm_err}");
+        assert!(
+            victim.join("keep.txt").exists(),
+            "external target must remain untouched"
+        );
+    }
 }

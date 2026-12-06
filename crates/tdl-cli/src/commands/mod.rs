@@ -259,11 +259,10 @@ pub async fn dispatch(
             completion::run(args)?;
             Ok(CliExit::Ok)
         }
-        Commands::Extension(args) => extension::run(args, &local_app()?, output),
-        Commands::External(ext_args) => Err(extension::handle_external_subcommand(
-            &ext_args,
-            &local_app()?,
-        )),
+        Commands::Extension(args) => extension::run(args, &local_app()?, output).await,
+        Commands::External(ext_args) => {
+            Err(extension::handle_external_subcommand(&ext_args, &local_app()?).await)
+        }
         Commands::Update(args) if args.notify.is_some() => {
             update::run(args, local_app()?, output, sig_num).await
         }
