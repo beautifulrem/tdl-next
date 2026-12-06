@@ -99,13 +99,19 @@ impl MediaPool for GrammersBackend {
         self.ensure_home_ready()
             .await
             .map_err(|e| tag_flood_dc(e, home_dc))?;
+        let cdn_missing = self
+            .session
+            .dc_endpoint_table()
+            .cdn_addr(redirect.dc_id, self.config.use_ipv6)
+            .is_none()
+            && !self
+                .missing_cdn_dcs
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .contains(&redirect.dc_id);
         if (self.test_dc_key.is_some() && !self.config_refreshed.load(Ordering::Acquire))
             || (!self.session.has_dc_endpoint(master_dc_id) && master_dc_id != home_dc)
-            || self
-                .session
-                .dc_endpoint_table()
-                .cdn_addr(redirect.dc_id, self.config.use_ipv6)
-                .is_none()
+            || cdn_missing
         {
             self.refresh_dc_config()
                 .await
@@ -115,6 +121,12 @@ impl MediaPool for GrammersBackend {
             .session
             .dc_endpoint_table()
             .cdn_addr(redirect.dc_id, self.config.use_ipv6);
+        if cdn_addr.is_none() {
+            self.missing_cdn_dcs
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .insert(redirect.dc_id);
+        }
         let handle = self.main.read().await.handle.clone();
         let proxy_url = self.proxy_url.read().await.clone();
         self.cdn_client

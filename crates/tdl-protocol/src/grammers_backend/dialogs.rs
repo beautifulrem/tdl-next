@@ -95,7 +95,7 @@ impl GrammersBackend {
                     d.messages,
                     d.chats,
                     d.users,
-                    usize::try_from(d.count).ok(),
+                    Some(usize::try_from(d.count).unwrap_or(0)),
                     true,
                 ),
                 tl::enums::messages::Dialogs::NotModified(_) => break,
@@ -112,8 +112,8 @@ impl GrammersBackend {
                 }
             }
             let chat_map = index_chats(chats);
-            let mut last_peer_ref: Option<PeerRefData> = None;
-            let mut last_top_msg = 0i32;
+            let mut last_dated_cursor: Option<(i32, i32, PeerRefData)> = None;
+            let mut last_any_cursor: Option<(i32, PeerRefData)> = None;
 
             for dlg in dialogs {
                 let tl::enums::Dialog::Dialog(d) = dlg else {
@@ -126,8 +126,10 @@ impl GrammersBackend {
                     continue;
                 };
                 self.session.seed_peer(summary.peer.clone());
-                last_peer_ref = Some(summary.peer.clone());
-                last_top_msg = d.top_message;
+                if let Some(date) = top_message_date(&messages, &summary.peer, d.top_message) {
+                    last_dated_cursor = Some((date, d.top_message, summary.peer.clone()));
+                }
+                last_any_cursor = Some((d.top_message, summary.peer.clone()));
                 let key = tl_peer_key(&d.peer);
                 if blocked_peers.contains(&key) || !seen_dialogs.insert(key) {
                     continue;
@@ -138,28 +140,42 @@ impl GrammersBackend {
             if !is_slice || total_count.is_some_and(|c| raw_dialogs_seen >= c) {
                 break;
             }
-            let Some(last_peer) = last_peer_ref else {
+            let Some((next_date, next_id, next_peer)) =
+                next_dialog_cursor(last_dated_cursor, last_any_cursor, offset_date)
+            else {
                 break;
             };
-            // Never reset `offset_date` back to 0 when the trailing dialog's top message is
-            // missing/empty — sending `offset_date = 0` restarts `getDialogs` from page 1.
-            let next_date = match top_message_date(&messages, &last_peer, last_top_msg) {
-                Some(date) => date,
-                None if offset_date > 0 => offset_date,
-                None => break,
-            };
-            let next_id = last_top_msg;
-            if !seen_cursors.insert((next_date, next_id, last_peer.kind, last_peer.id)) {
+            if !seen_cursors.insert((next_date, next_id, next_peer.kind, next_peer.id)) {
                 break;
             }
             offset_id = next_id;
             offset_date = next_date;
-            offset_peer = to_input_peer(&last_peer);
+            offset_peer = to_input_peer(&next_peer);
         }
 
         Ok(out)
     }
+}
 
+/// Computes the next `messages.getDialogs` cursor, preferring the last dialog on the page whose
+/// top message carries a timestamp so a trailing empty/deleted top message neither truncates
+/// page 1 nor reuses an older page's `offset_date`.
+fn next_dialog_cursor(
+    last_dated: Option<(i32, i32, PeerRefData)>,
+    last_any: Option<(i32, PeerRefData)>,
+    prev_offset_date: i32,
+) -> Option<(i32, i32, PeerRefData)> {
+    if let Some(dated) = last_dated {
+        return Some(dated);
+    }
+    if prev_offset_date > 0 {
+        let (top_msg, peer) = last_any?;
+        return Some((prev_offset_date, top_msg, peer));
+    }
+    None
+}
+
+impl GrammersBackend {
     pub(super) async fn list_forum_topics_impl(
         &self,
         peer: &PeerRefData,
@@ -959,5 +975,41 @@ mod tests {
             &mut forbidden_out,
         );
         assert!(forbidden_out.is_empty());
+    }
+
+    #[test]
+    fn next_dialog_cursor_falls_back_to_last_dated_dialog_on_empty_trailing_top_message() {
+        let p1 = PeerRefData {
+            kind: PeerIdKind::User,
+            id: 1,
+            access_hash: Some(10),
+        };
+        let p2 = PeerRefData {
+            kind: PeerIdKind::User,
+            id: 2,
+            access_hash: Some(20),
+        };
+
+        // Page 1 (prev_offset_date = 0): trailing dialog undated, earlier dialog dated -> advances.
+        assert_eq!(
+            next_dialog_cursor(Some((1_700, 99, p1.clone())), Some((100, p2.clone())), 0),
+            Some((1_700, 99, p1.clone()))
+        );
+        // Page 2 (prev_offset_date = 2_000): prefers page 2's dated dialog over stale prev_offset_date.
+        assert_eq!(
+            next_dialog_cursor(
+                Some((1_700, 99, p1.clone())),
+                Some((100, p2.clone())),
+                2_000
+            ),
+            Some((1_700, 99, p1))
+        );
+        // Page 2 with zero dated dialogs: preserves prev_offset_date with trailing peer.
+        assert_eq!(
+            next_dialog_cursor(None, Some((100, p2.clone())), 2_000),
+            Some((2_000, 100, p2.clone()))
+        );
+        // Page 1 with zero dated dialogs: stops instead of resetting offset_date to 0.
+        assert_eq!(next_dialog_cursor(None, Some((100, p2)), 0), None);
     }
 }

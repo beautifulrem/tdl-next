@@ -24,6 +24,7 @@ pub(crate) async fn invoke_dc_raw_with_timeout<R: tl::RemoteCall>(
     let fut = handle.invoke_in_dc(dc_id, request);
     let fut = async move {
         with_timeout(timeout, fut).await.unwrap_or_else(|dur| {
+            let _ = handle.disconnect_from_dc(dc_id);
             Err(InvocationError::Io(std::io::Error::new(
                 std::io::ErrorKind::TimedOut,
                 format!("MTProto RPC to DC {dc_id} timed out after {dur:?}"),

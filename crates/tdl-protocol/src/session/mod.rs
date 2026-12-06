@@ -285,17 +285,27 @@ impl TdlSession {
         })
     }
 
+    /// Returns whether a 256-byte `auth_key` is stored for `dc_id` without copying key material.
+    pub(crate) fn has_auth_key(&self, dc_id: i32) -> bool {
+        self.read_state()
+            .data
+            .dc_options
+            .get(&dc_id)
+            .is_some_and(|d| d.auth_key.is_some())
+    }
+
+    pub(crate) fn has_media_only_auth_key(&self, dc_id: i32) -> bool {
+        self.read_state().media_only_auth_keys.contains_key(&dc_id)
+    }
+
     /// Returns the stored 256-byte `auth_key` for `dc_id`, if present.
+    #[cfg(test)]
     pub(crate) fn auth_key(&self, dc_id: i32) -> Option<[u8; 256]> {
         self.read_state()
             .data
             .dc_options
             .get(&dc_id)
             .and_then(|d| d.auth_key)
-    }
-
-    pub(crate) fn media_only_auth_key(&self, dc_id: i32) -> Option<[u8; 256]> {
-        self.read_state().media_only_auth_keys.get(&dc_id).copied()
     }
 
     pub(crate) fn set_media_only_auth_key(&self, dc_id: i32, auth_key: [u8; 256]) {

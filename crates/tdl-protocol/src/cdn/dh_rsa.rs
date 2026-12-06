@@ -196,7 +196,7 @@ pub(crate) async fn ensure_dc_auth_key(
     let Some(key) = test_dc_key else {
         return Ok(());
     };
-    if session.auth_key(dc_id).is_some() {
+    if session.has_auth_key(dc_id) {
         return Ok(());
     }
     let table = session.dc_endpoint_table();

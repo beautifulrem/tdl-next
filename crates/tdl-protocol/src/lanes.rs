@@ -103,7 +103,7 @@ impl MediaLanePool {
     }
 
     pub(crate) async fn ensure_test_dc_auth_key(&self, dc_id: i32) -> Result<(), ProtocolError> {
-        if self.config.test_dc_key.is_none() || self.session.auth_key(dc_id).is_some() {
+        if self.config.test_dc_key.is_none() || self.session.has_auth_key(dc_id) {
             return Ok(());
         }
         let _guard = self.auth_locks.lock(dc_id).await;
@@ -115,7 +115,7 @@ impl MediaLanePool {
         dc_id: i32,
         fallback_addr: Option<SocketAddr>,
     ) -> Result<(), ProtocolError> {
-        if self.config.test_dc_key.is_none() || self.session.auth_key(dc_id).is_some() {
+        if self.config.test_dc_key.is_none() || self.session.has_auth_key(dc_id) {
             return Ok(());
         }
         let proxy_url = self.proxy_url.read().await.clone();
@@ -280,7 +280,7 @@ impl MediaLanePool {
             Duration::from_secs(10),
         ));
         let dh_res: Result<(), ProtocolError> = async {
-            if self.session.media_only_auth_key(dc_id).is_none() {
+            if !self.session.has_media_only_auth_key(dc_id) {
                 let key = generate_media_only_auth_key(
                     pinned_addr,
                     proxy_url.as_deref().map(String::as_str),
@@ -377,7 +377,7 @@ impl MediaLanePool {
         let (mut pinned_addr, mut is_media_only) = self.resolve_lane_addr(dc_id).await?;
 
         // Pre-authenticate target DC using explicit test RSA key if configured and no auth_key exists yet.
-        if self.config.test_dc_key.is_some() && self.session.auth_key(dc_id).is_none() {
+        if self.config.test_dc_key.is_some() && !self.session.has_auth_key(dc_id) {
             let _guard = self.auth_locks.lock(dc_id).await;
             self.ensure_test_dc_auth_key_locked(dc_id, Some(pinned_addr))
                 .await?;

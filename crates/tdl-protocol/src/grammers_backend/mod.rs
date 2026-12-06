@@ -4,9 +4,10 @@ mod media_pool;
 mod messaging;
 mod peers;
 
+use std::collections::HashSet;
 use std::net::SocketAddr;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use async_trait::async_trait;
@@ -91,6 +92,7 @@ pub struct GrammersBackend {
     pub(super) proxy_url: RwLock<Option<Zeroizing<String>>>,
     pub(super) test_dc_key: Option<Arc<RsaPublicKeyEntry>>,
     pub(super) config_refreshed: AtomicBool,
+    pub(super) missing_cdn_dcs: Mutex<HashSet<i32>>,
 }
 
 impl std::fmt::Debug for GrammersBackend {
@@ -124,7 +126,7 @@ impl GrammersBackend {
         if let Some((dc_id, addr)) = config.endpoint_override {
             session.clear_unauthed_default_endpoints();
             session.set_dc_endpoint(dc_id, addr, None, false, false);
-            if session.auth_key(session.home_dc_id()).is_none() {
+            if !session.has_auth_key(session.home_dc_id()) {
                 session.set_home_dc_id(dc_id);
             }
         }
@@ -148,6 +150,7 @@ impl GrammersBackend {
             proxy_url: RwLock::new(proxy_url),
             test_dc_key,
             config_refreshed: AtomicBool::new(false),
+            missing_cdn_dcs: Mutex::new(HashSet::new()),
         })
     }
 
@@ -198,6 +201,10 @@ impl GrammersBackend {
         .map_err(|e| tag_flood_dc(e, home_dc))?;
         self.session.absorb_tl_config(&cfg);
         self.config_refreshed.store(true, Ordering::Release);
+        self.missing_cdn_dcs
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .clear();
         Ok(self.session.dc_endpoint_table())
     }
 
@@ -504,6 +511,10 @@ impl MtprotoBackend for GrammersBackend {
                 .set_proxy_url(new_handle, new_proxy_url)
                 .await;
             self.cdn_client.clear_senders().await;
+            self.missing_cdn_dcs
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .clear();
             old
         };
         old_main.shutdown();
@@ -546,17 +557,23 @@ pub(crate) async fn import_authorization_rpc(
     mut auth: ExportedAuth,
     timeout: Option<Duration>,
 ) -> Result<(), ProtocolError> {
-    let _res: tl::enums::auth::Authorization = invoke_dc_with_timeout(
-        handle,
-        dc_id,
-        &tl::functions::auth::ImportAuthorization {
-            id: auth.id,
-            bytes: std::mem::take(&mut auth.bytes),
-        },
-        timeout,
-    )
-    .await
-    .map_err(|e| tag_flood_dc(e, dc_id))?;
+    struct ZeroizingImportAuth(tl::functions::auth::ImportAuthorization);
+
+    impl Drop for ZeroizingImportAuth {
+        fn drop(&mut self) {
+            use zeroize::Zeroize as _;
+            self.0.bytes.zeroize();
+        }
+    }
+
+    let req = ZeroizingImportAuth(tl::functions::auth::ImportAuthorization {
+        id: auth.id,
+        bytes: std::mem::take(&mut auth.bytes),
+    });
+    let _res: tl::enums::auth::Authorization =
+        invoke_dc_with_timeout(handle, dc_id, &req.0, timeout)
+            .await
+            .map_err(|e| tag_flood_dc(e, dc_id))?;
     Ok(())
 }
 
