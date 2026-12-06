@@ -118,8 +118,9 @@ impl TerminalGuard {
 
     /// Explicitly restores the terminal if still active (idempotent with `Drop`).
     pub fn restore(&mut self) {
-        if self.active.swap(false, Ordering::AcqRel) {
-            PANIC_RESTORE_ACTIVE.store(false, Ordering::Release);
+        if self.active.swap(false, Ordering::AcqRel)
+            && PANIC_RESTORE_ACTIVE.swap(false, Ordering::AcqRel)
+        {
             let _ = self.terminal.backend_mut().flush();
             restore_terminal_best_effort(self.mouse_enabled);
         }

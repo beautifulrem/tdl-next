@@ -2,13 +2,13 @@ mod selection;
 pub mod types;
 
 use std::collections::{BTreeMap, HashMap, VecDeque};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use tdl_core::{Namespace, TransferId, TransferState, TransferTask};
 use tdl_engine::{DcPoolTelemetry, DoctorReport, EngineEvent, QrStepOutcome, TaskProgressSnapshot};
 use tdl_protocol::PeerIdKind;
 use tdl_storage::TransferHistoryEntry;
-use zeroize::Zeroizing;
+use zeroize::{Zeroize as _, Zeroizing};
 
 use crate::config::{TuiConfig, TuiView};
 use crate::text::sanitize_single_line;
@@ -201,6 +201,7 @@ impl TuiApp {
         self.dialogs_error = None;
         self.chats_focus = ChatsPaneFocus::ChatsList;
         self.auth_modal = None;
+        self.auth_pending = false;
         // The abandoned step's answer is tagged with the account left behind and never arrives.
         self.auth_step_abandoned = false;
         self.pool_telemetry = DcPoolTelemetry::default();
@@ -250,6 +251,13 @@ impl TuiApp {
             UiCommand::LoginCodeStart { .. }
             | UiCommand::LoginCodeComplete { .. }
             | UiCommand::LoginPassword { .. } => self.auth_pending = false,
+            UiCommand::InstallUpdate { version } => {
+                if let Some(update) = self.update.as_mut().filter(|u| {
+                    u.offer.latest == version && matches!(u.phase, UpdatePhase::Installing)
+                }) {
+                    update.phase = UpdatePhase::Offered;
+                }
+            }
             _ => {}
         }
         self.set_status(
@@ -507,7 +515,11 @@ impl TuiApp {
                     if bytes < prev_bytes {
                         reset = true;
                     } else if bytes == prev_bytes {
-                        sample = (prev_bytes, prev_at);
+                        if now.saturating_duration_since(prev_at) >= Duration::from_secs(5) {
+                            reset = true;
+                        } else {
+                            sample = (prev_bytes, prev_at);
+                        }
                     } else if let Some(elapsed) =
                         now.checked_duration_since(prev_at).filter(|d| !d.is_zero())
                     {
@@ -565,8 +577,11 @@ impl TuiApp {
             WorkerUpdate::AuthFailed { message, .. } => {
                 self.auth_pending = false;
                 match &mut self.auth_modal {
-                    Some(AuthModal::CodeInput { code, .. }) => code.clear(),
-                    Some(AuthModal::PasswordInput { password, .. }) => password.clear(),
+                    Some(AuthModal::CodeInput { code, .. }) => code.zeroize(),
+                    Some(AuthModal::PasswordInput { password, .. }) => password.zeroize(),
+                    Some(AuthModal::QrLogin { status, .. }) => {
+                        *status = sanitize_single_line(&message);
+                    }
                     _ => {}
                 }
                 self.set_status(true, &message);
@@ -576,7 +591,7 @@ impl TuiApp {
                     self.auth_input_required(
                         AuthModal::CodeInput {
                             token,
-                            code: Zeroizing::new(String::new()),
+                            code: Zeroizing::new(String::with_capacity(32)),
                         },
                         "Login code requested; enter code to complete sign-in",
                     );
@@ -587,7 +602,7 @@ impl TuiApp {
                     self.auth_input_required(
                         AuthModal::PasswordInput {
                             challenge,
-                            password: Zeroizing::new(String::new()),
+                            password: Zeroizing::new(String::with_capacity(128)),
                         },
                         "2FA password required",
                     );

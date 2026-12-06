@@ -281,7 +281,8 @@ impl TuiApp {
     ///
     /// Returns `true` when UI state changed and a redraw is needed.
     pub fn handle_paste(&mut self, text: &str) -> bool {
-        let clean = sanitize_single_line(text);
+        self.fx.skip_splash();
+        let clean = Zeroizing::new(sanitize_single_line(text));
         if clean.is_empty() {
             return false;
         }
@@ -477,7 +478,11 @@ impl TuiApp {
                     field.pop();
                     return None;
                 }
-                KeyCode::Char(ch) if !key.modifiers.contains(KeyModifiers::CONTROL) => {
+                KeyCode::Char(ch)
+                    if !key
+                        .modifiers
+                        .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) =>
+                {
                     field.push(ch);
                     return None;
                 }

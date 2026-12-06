@@ -309,6 +309,10 @@ fn scramble(x: u16, y: u16, frame: u32) -> char {
 
 /// Hologram boot: rows below a bright scanline still show encrypted noise.
 fn scanline(buf: &mut Buffer, theme: &TuiTheme, area: Rect, p: f32) {
+    let area = area.intersection(buf.area);
+    if area.is_empty() {
+        return;
+    }
     let scan = area.y + (ease_out(p) * f32::from(area.height)) as u16;
     let frame = (p * 12.0) as u32;
     let span = f32::from(area.width.max(2) - 1);
@@ -333,6 +337,10 @@ fn scanline(buf: &mut Buffer, theme: &TuiTheme, area: Rect, p: f32) {
 
 /// A light band crossing `area` once.
 fn sweep(buf: &mut Buffer, theme: &TuiTheme, area: Rect, p: f32) {
+    let area = area.intersection(buf.area);
+    if area.is_empty() {
+        return;
+    }
     let band = p * f32::from(area.width + 6) - 3.0;
     let span = f32::from(area.width.max(2) - 1);
     for x in area.left()..area.right() {
@@ -348,6 +356,10 @@ fn sweep(buf: &mut Buffer, theme: &TuiTheme, area: Rect, p: f32) {
 
 /// Text left of the reveal point shows; the rest flickers as noise.
 fn decrypt_row(buf: &mut Buffer, theme: &TuiTheme, area: Rect, p: f32, frame: u32) {
+    let area = area.intersection(buf.area);
+    if area.is_empty() {
+        return;
+    }
     let reveal = area.x + (ease_out(p) * f32::from(area.width)) as u16;
     for x in reveal..area.right() {
         let cell = &mut buf[(x, area.y)];
@@ -361,6 +373,10 @@ fn decrypt_row(buf: &mut Buffer, theme: &TuiTheme, area: Rect, p: f32, frame: u3
 /// Three rockets rise and burst into sparks that fall under gravity, drawn only into blank
 /// cells so no data is covered.
 fn fireworks(buf: &mut Buffer, theme: &TuiTheme, area: Rect, t: f32) {
+    let area = area.intersection(buf.area);
+    if area.is_empty() {
+        return;
+    }
     const BURSTS: [(f32, f32, f32, f32); 3] = [
         (0.0, 0.28, 0.35, 0.1),
         (330.0, 0.62, 0.25, 0.55),
@@ -420,6 +436,10 @@ fn fireworks(buf: &mut Buffer, theme: &TuiTheme, area: Rect, t: f32) {
 
 /// Classic demoscene plasma, sampled sparsely into dots so it reads as texture, not noise.
 fn plasma(buf: &mut Buffer, theme: &TuiTheme, area: Rect, keep: (u16, u16), t: f32) {
+    let area = area.intersection(buf.area);
+    if area.is_empty() {
+        return;
+    }
     let (cx, cy) = (f32::from(area.width) / 2.0, f32::from(area.height) / 2.0);
     for y in area.top()..area.bottom() {
         if (keep.0..=keep.1).contains(&y) {
@@ -778,5 +798,25 @@ mod tests {
             }
             assert!(fx.is_live(), "plasma keeps drifting for a while");
         }
+    }
+
+    #[test]
+    fn effects_do_not_panic_on_zero_height_or_out_of_bounds_regions() {
+        let theme = TuiTheme::from_mode(TuiColorMode::Color).with_truecolor(true);
+        let mut fx = Fx::default();
+        fx.enable();
+        fx.view_changed();
+        fx.toast_shown();
+        fx.fireworks();
+        fx.advance(Duration::from_millis(50));
+        let mut buf = Buffer::empty(Rect::new(0, 0, 40, 3));
+        let oob_regions = Regions {
+            body: Rect::new(0, 1, 40, 2),
+            footer: Some(Rect::new(0, 3, 40, 0)),
+            brand: Some(Rect::new(0, 5, 10, 0)),
+        };
+        fx.plasma(&mut buf, &theme, Rect::new(0, 3, 40, 0), (0, 0));
+        fx.render(&mut buf, &theme, oob_regions);
+        fx.end_frame();
     }
 }

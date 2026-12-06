@@ -23,9 +23,10 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
-use crossterm::event::Event;
+use crossterm::event::{Event, KeyEventKind, MouseEventKind};
 use tdl_engine::{CancelToken, EngineHandle};
 use tdl_protocol::GrammersBackend;
+use zeroize::Zeroizing;
 
 pub use config::{TuiColorMode, TuiConfig, TuiView};
 pub use error::{TuiError, TuiExit};
@@ -408,10 +409,12 @@ where
 {
     match ev {
         Event::Key(key) => {
-            if key.kind != crossterm::event::KeyEventKind::Release
-                && key
-                    .modifiers
-                    .contains(crossterm::event::KeyModifiers::CONTROL)
+            if key.kind == KeyEventKind::Release {
+                return EventOutcome::Idle;
+            }
+            if key
+                .modifiers
+                .contains(crossterm::event::KeyModifiers::CONTROL)
                 && matches!(key.code, crossterm::event::KeyCode::Char('l'))
             {
                 let _ = terminal.clear();
@@ -426,6 +429,9 @@ where
             EventOutcome::Draw
         }
         Event::Mouse(mouse) => {
+            if matches!(mouse.kind, MouseEventKind::Moved) {
+                return EventOutcome::Idle;
+            }
             if let Some(cmd) = app.handle_mouse(mouse) {
                 if matches!(cmd, UiCommand::Quit) {
                     return EventOutcome::Exit(TuiExit::Clean);
@@ -436,6 +442,7 @@ where
         }
         Event::Resize(..) => EventOutcome::Draw,
         Event::Paste(text) => {
+            let text = Zeroizing::new(text);
             if app.handle_paste(&text) {
                 EventOutcome::Draw
             } else {

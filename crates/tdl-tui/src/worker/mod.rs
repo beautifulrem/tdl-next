@@ -306,9 +306,27 @@ impl Worker {
     /// Installs release `version` in the background, when this copy replaces itself.
     fn install_update(&mut self, version: String) {
         let Some(notifier) = &self.update_notifier else {
+            let tx = self.ctx.tx.clone();
+            self.update_tasks.spawn(async move {
+                let _ = tx
+                    .send(WorkerUpdate::UpdateFailed {
+                        version,
+                        message: "self-update is unavailable in this session".to_string(),
+                    })
+                    .await;
+            });
             return;
         };
         if notifier.channel().route(&version) != UpdateRoute::SelfUpdate {
+            let tx = self.ctx.tx.clone();
+            self.update_tasks.spawn(async move {
+                let _ = tx
+                    .send(WorkerUpdate::UpdateFailed {
+                        version,
+                        message: "this installation is managed externally; update via its package manager".to_string(),
+                    })
+                    .await;
+            });
             return;
         }
         self.update_tasks.spawn(update::install_update(
@@ -424,7 +442,11 @@ impl Worker {
                     } else {
                         "QR login step failed"
                     };
-                    c.banner(true, format!("{label}: {err}")).await;
+                    c.send(WorkerUpdate::AuthFailed {
+                        namespace: c.ns.clone(),
+                        message: format!("{label}: {err}"),
+                    })
+                    .await;
                 }
             }
         });
@@ -554,15 +576,24 @@ impl Worker {
             Ok(out) => {
                 self.ctx.engine.persist_resolved_peers().await;
                 let _ = self.ctx.storage.flush().await;
+                let mut reconnect_err = None;
                 match self.build_engine_for(&self.ctx.ns.clone()).await {
                     Ok((new_eng, new_backend)) => {
                         self.quiesce().await;
                         self.swap_engine_backend(new_eng, new_backend).await;
                     }
                     Err(_) if self.cancel.is_cancelled() => return ControlFlow::Break(()),
-                    Err(_) => {}
+                    Err(err) => reconnect_err = Some(err),
                 }
                 self.ctx.send(WorkerUpdate::TdataImported(out)).await;
+                if let Some(err) = reconnect_err {
+                    self.ctx
+                        .banner(
+                            true,
+                            format!("Imported tdata, but session reconnect failed: {err}"),
+                        )
+                        .await;
+                }
                 self.spawn(|c| async move {
                     refresh_accounts(&c).await;
                     load_dialogs(&c).await;
@@ -607,6 +638,7 @@ impl Worker {
         };
         match logout_res {
             Ok(summary) => {
+                let mut reconnect_err = None;
                 if target_is_active {
                     match self.build_engine_for(&self.ctx.ns.clone()).await {
                         Ok((new_eng, new_backend)) => {
@@ -615,10 +647,15 @@ impl Worker {
                         Err(_) if self.cancel.is_cancelled() => {
                             return ControlFlow::Break(());
                         }
-                        Err(_) => {}
+                        Err(err) => reconnect_err = Some(err),
                     }
                 }
                 self.ctx.send(WorkerUpdate::LoggedOut(summary)).await;
+                if let Some(err) = reconnect_err {
+                    self.ctx
+                        .banner(true, format!("Logged out, but session reset failed: {err}"))
+                        .await;
+                }
                 self.spawn(move |c| async move {
                     refresh_accounts(&c).await;
                     if target_is_active {

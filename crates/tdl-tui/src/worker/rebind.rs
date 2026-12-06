@@ -2,7 +2,7 @@
 
 use std::sync::Arc;
 
-use tdl_core::{AppProfile, DESKTOP_APP_HASH, DESKTOP_APP_ID, Namespace};
+use tdl_core::{AppProfile, Namespace};
 use tdl_engine::EngineHandle;
 use tdl_protocol::{GrammersBackend, MediaPool, MtprotoBackend, TdlSession};
 
@@ -32,17 +32,10 @@ impl Worker {
         let session = match loaded {
             Some((snapshot, creds)) => {
                 if matches!(cfg.app.app_profile, AppProfile::Builtin { .. })
-                    && creds.app_id > 0
-                    && !creds.app_hash.trim().is_empty()
+                    && let Some(profile) =
+                        AppProfile::from_stored_credentials(creds.app_id, creds.app_hash.as_str())
                 {
-                    if creds.app_id == DESKTOP_APP_ID && creds.app_hash.as_str() == DESKTOP_APP_HASH
-                    {
-                        cfg.app.app_profile = AppProfile::desktop();
-                    } else if let Ok(profile) =
-                        AppProfile::custom(creds.app_id, creds.app_hash.as_str())
-                    {
-                        cfg.app.app_profile = profile;
-                    }
+                    cfg.app.app_profile = profile;
                 }
                 Arc::new(TdlSession::from_snapshot(snapshot))
             }

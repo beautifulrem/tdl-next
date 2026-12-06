@@ -45,10 +45,10 @@ impl RefreshGate {
         F: Fn() -> Fut + Send + 'static,
         Fut: Future<Output = ()> + Send + 'static,
     {
-        self.dirty.store(true, Ordering::Release);
+        self.dirty.store(true, Ordering::SeqCst);
         if self
             .running
-            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
             .is_err()
         {
             return;
@@ -60,16 +60,16 @@ impl RefreshGate {
         tasks.spawn(async move {
             let mut reset = reset;
             loop {
-                while gate.dirty.swap(false, Ordering::AcqRel) {
+                while gate.dirty.swap(false, Ordering::SeqCst) {
                     job().await;
                 }
-                gate.running.store(false, Ordering::Release);
+                gate.running.store(false, Ordering::SeqCst);
                 // Close the lost-wakeup race: a request that landed after the last swap
                 // but before `running` was cleared has spawned no loop of its own yet.
-                if gate.dirty.load(Ordering::Acquire)
+                if gate.dirty.load(Ordering::SeqCst)
                     && gate
                         .running
-                        .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+                        .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
                         .is_ok()
                 {
                     continue;

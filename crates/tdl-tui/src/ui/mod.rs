@@ -82,7 +82,7 @@ fn render_ui(frame: &mut Frame<'_>, app: &mut TuiApp) {
     }
     if show_footer && chunks.len() > next {
         render_footer(frame, app, chunks[next]);
-        app.fx_regions.footer = Some(chunks[next]);
+        app.fx_regions.footer = (chunks[next].height > 0).then_some(chunks[next]);
     }
 
     render_active_overlay(frame, app, area);
@@ -488,7 +488,11 @@ fn render_auth_modal(frame: &mut Frame<'_>, app: &TuiApp, area: Rect) {
             if login_url.is_empty() {
                 lines.push(text("Waiting for a QR code…", theme.muted));
             } else if qr_fits {
-                let qr = Style::default().fg(Color::Black).bg(Color::White);
+                let qr = if theme.color_mode == crate::config::TuiColorMode::Mono {
+                    Style::default()
+                } else {
+                    Style::default().fg(Color::Black).bg(Color::White)
+                };
                 lines.extend(
                     qr_rows
                         .into_iter()
