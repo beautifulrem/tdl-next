@@ -117,6 +117,10 @@ if (-not $Version) {
     Write-Host "Failed to resolve target release version from $Owner/$Repo." -ForegroundColor Red
     exit 1
 }
+if ($Version -match '[/\\\s]' -or $Version.Contains('..')) {
+    Write-Host "Invalid release version tag: '$Version'." -ForegroundColor Red
+    exit 1
+}
 Write-Host "Target version: $Version" -ForegroundColor Blue
 
 $ArchiveName = "${BinName}_Windows_${Arch}.zip"
@@ -125,6 +129,7 @@ $ChecksumUrl = "${ProxyPrefix}${DownloadBaseUrl}/${Owner}/${Repo}/releases/downl
 
 $TempDir = Join-Path ([System.IO.Path]::GetTempPath()) ("tdln-install-" + [Guid]::NewGuid().ToString("N"))
 New-Item -ItemType Directory -Path $TempDir -Force | Out-Null
+$StageBin = $null
 
 try {
     $ChecksumPath = Join-Path $TempDir $ChecksumFile
@@ -139,7 +144,8 @@ try {
     }
 
     $ExpectedSha256 = $null
-    foreach ($Line in (Get-Content -LiteralPath $ChecksumPath)) {
+    $ChecksumLines = @(Get-Content -LiteralPath $ChecksumPath | Where-Object { $null -ne $_ })
+    foreach ($Line in $ChecksumLines) {
         $Trimmed = $Line.Trim()
         if (-not $Trimmed -or $Trimmed.StartsWith("#")) {
             continue
@@ -169,7 +175,7 @@ try {
         exit 1
     }
 
-    $ActualSha256 = (Get-FileHash -Path $ArchivePath -Algorithm SHA256).Hash.ToLowerInvariant()
+    $ActualSha256 = (Get-FileHash -LiteralPath $ArchivePath -Algorithm SHA256).Hash.ToLowerInvariant()
     if ($ActualSha256 -ne $ExpectedSha256) {
         Write-Host "SHA-256 verification failed for $ArchiveName!" -ForegroundColor Red
         Write-Host "  expected: $ExpectedSha256" -ForegroundColor Red
@@ -179,7 +185,7 @@ try {
     Write-Host "SHA-256 verified ($ActualSha256)" -ForegroundColor Green
 
     New-Item -ItemType Directory -Path $ExtractDir -Force | Out-Null
-    Expand-Archive -Path $ArchivePath -DestinationPath $ExtractDir -Force
+    Expand-Archive -LiteralPath $ArchivePath -DestinationPath $ExtractDir -Force
 
     $ExtractedBin = Join-Path $ExtractDir "$BinName.exe"
     if (-not (Test-Path -LiteralPath $ExtractedBin -PathType Leaf)) {
@@ -187,40 +193,81 @@ try {
         exit 1
     }
 
-    Copy-Item -LiteralPath $ExtractedBin -Destination $TargetBin -Force
+    $StageBin = Join-Path $Location (".$BinName.install." + [Guid]::NewGuid().ToString("N") + ".tmp")
+    Copy-Item -LiteralPath $ExtractedBin -Destination $StageBin -Force
+    Move-Item -LiteralPath $StageBin -Destination $TargetBin -Force
+    $StageBin = $null
 
     # Update User PATH unless installing to machine-wide ProgramFiles as Admin
-    $PathTarget = if ($IsAdmin -and $Location.StartsWith($Env:ProgramFiles, [StringComparison]::OrdinalIgnoreCase)) {
+    $NormalizedLocation = $Location.TrimEnd('\')
+    $NormalizedProgramFiles = if ($Env:ProgramFiles) { $Env:ProgramFiles.TrimEnd('\') } else { "" }
+    $UnderProgramFiles = $NormalizedProgramFiles -and (
+        $NormalizedLocation.Equals($NormalizedProgramFiles, [StringComparison]::OrdinalIgnoreCase) -or
+        $NormalizedLocation.StartsWith("$NormalizedProgramFiles\", [StringComparison]::OrdinalIgnoreCase)
+    )
+    $PathTarget = if ($IsAdmin -and $UnderProgramFiles) {
         [EnvironmentVariableTarget]::Machine
     } else {
         [EnvironmentVariableTarget]::User
     }
 
-    $CurrentPath = [Environment]::GetEnvironmentVariable("Path", $PathTarget)
-    $NormalizedLocation = $Location.TrimEnd('\')
-    $Entries = @()
-    if ($CurrentPath) {
-        $Entries = $CurrentPath -split ';' | Where-Object { $_ -ne '' }
+    $RegRoot = if ($PathTarget -eq [EnvironmentVariableTarget]::Machine) {
+        [Microsoft.Win32.Registry]::LocalMachine
+    } else {
+        [Microsoft.Win32.Registry]::CurrentUser
     }
-    $AlreadyPresent = $false
-    foreach ($Entry in $Entries) {
-        if ($Entry.TrimEnd('\').Equals($NormalizedLocation, [StringComparison]::OrdinalIgnoreCase)) {
-            $AlreadyPresent = $true
-            break
+    $RegSubKeyPath = if ($PathTarget -eq [EnvironmentVariableTarget]::Machine) {
+        "SYSTEM\CurrentControlSet\Control\Session Manager\Environment"
+    } else {
+        "Environment"
+    }
+
+    $RegKey = $RegRoot.OpenSubKey($RegSubKeyPath, $true)
+    try {
+        $CurrentPath = if ($RegKey) {
+            [string]$RegKey.GetValue("Path", "", [Microsoft.Win32.RegistryValueOptions]::DoNotExpandEnvironmentNames)
+        } else {
+            [Environment]::GetEnvironmentVariable("Path", $PathTarget)
         }
-    }
-    if (-not $AlreadyPresent) {
-        Write-Host "Adding $Location to $PathTarget PATH..." -ForegroundColor Blue
-        $NewPath = ($Entries + $Location) -join ';'
-        [Environment]::SetEnvironmentVariable("Path", $NewPath, $PathTarget)
-        $env:Path = "$env:Path;$Location"
-        Write-Host "Note: Restart your terminal for PATH changes to take effect in new sessions." -ForegroundColor Yellow
+        $Entries = @()
+        if ($CurrentPath) {
+            $Entries = $CurrentPath -split ';' | Where-Object { $_ -ne '' }
+        }
+        $AlreadyPresent = $false
+        foreach ($Entry in $Entries) {
+            if ($Entry.TrimEnd('\').Equals($NormalizedLocation, [StringComparison]::OrdinalIgnoreCase)) {
+                $AlreadyPresent = $true
+                break
+            }
+        }
+        if (-not $AlreadyPresent) {
+            Write-Host "Adding $Location to $PathTarget PATH..." -ForegroundColor Blue
+            $NewPath = ($Entries + $Location) -join ';'
+            if ($RegKey) {
+                $ValueKind = try { $RegKey.GetValueKind("Path") } catch { [Microsoft.Win32.RegistryValueKind]::ExpandString }
+                if ($ValueKind -ne [Microsoft.Win32.RegistryValueKind]::String -and $ValueKind -ne [Microsoft.Win32.RegistryValueKind]::ExpandString) {
+                    $ValueKind = [Microsoft.Win32.RegistryValueKind]::ExpandString
+                }
+                $RegKey.SetValue("Path", $NewPath, $ValueKind)
+            } else {
+                [Environment]::SetEnvironmentVariable("Path", $NewPath, $PathTarget)
+            }
+            $env:Path = "$env:Path;$Location"
+            Write-Host "Note: Restart your terminal for PATH changes to take effect in new sessions." -ForegroundColor Yellow
+        }
+    } finally {
+        if ($RegKey) {
+            $RegKey.Dispose()
+        }
     }
 
     Write-Host "$BinName installed successfully! Location: $TargetBin" -ForegroundColor Green
     Write-Host "Run '$BinName --help' to get started" -ForegroundColor Green
     Write-Host "Documentation: https://github.com/beautifulrem/tdl-next" -ForegroundColor Green
 } finally {
+    if ($StageBin -and (Test-Path -LiteralPath $StageBin)) {
+        Remove-Item -LiteralPath $StageBin -Force -ErrorAction SilentlyContinue
+    }
     if (Test-Path -LiteralPath $TempDir) {
         Remove-Item -LiteralPath $TempDir -Recurse -Force -ErrorAction SilentlyContinue
     }

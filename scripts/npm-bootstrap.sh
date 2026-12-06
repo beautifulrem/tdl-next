@@ -44,9 +44,13 @@ echo "npm user: $user"
 echo "== 1/2 First publish of packages missing from the registry"
 for pkg in "${PACKAGES[@]}"; do
   dir="$STAGE_DIR/$pkg"
-  if npm view "$pkg" name >/dev/null 2>&1; then
+  if view_out="$(npm view "$pkg" name 2>&1)"; then
     echo "$pkg already exists on npm; skipping publish."
     continue
+  elif ! grep -Fq "E404" <<< "$view_out"; then
+    echo "Failed to query npm registry for $pkg:" >&2
+    printf '%s\n' "$view_out" >&2
+    exit 1
   fi
   if [[ ! -f "$dir/package.json" ]]; then
     echo "$dir/package.json not found; stage packages first (see header)." >&2
@@ -60,7 +64,8 @@ done
 
 echo "== 2/2 Trust $REPO / $WORKFLOW as the publisher"
 for pkg in "${PACKAGES[@]}"; do
-  if npm trust list "$pkg" 2>/dev/null | grep -q "$WORKFLOW"; then
+  trust_out="$(npm trust list "$pkg" 2>/dev/null || true)"
+  if grep -Fq -- "$WORKFLOW" <<< "$trust_out"; then
     echo "$pkg already trusts $WORKFLOW; skipping."
     continue
   fi

@@ -70,12 +70,14 @@ pub(super) async fn run_fault_crash_resume(
             let cancel_trigger = cancel.clone();
             let mut rx = engine.subscribe();
             tokio::spawn(async move {
-                while let Ok(ev) = rx.recv().await {
-                    if let EngineEvent::TransferProgress(snap) = ev
-                        && snap.bytes_done >= SIZE / 4
-                    {
-                        cancel_trigger.cancel();
-                        break;
+                loop {
+                    match rx.recv().await {
+                        Ok(EngineEvent::TransferProgress(snap)) if snap.bytes_done >= SIZE / 4 => {
+                            cancel_trigger.cancel();
+                            break;
+                        }
+                        Ok(_) | Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {}
+                        Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
                     }
                 }
             });

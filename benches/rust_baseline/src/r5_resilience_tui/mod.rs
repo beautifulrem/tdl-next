@@ -133,8 +133,9 @@ async fn run_proxy_dl(
     let out_dir = tmp.path().join("out");
     std::fs::create_dir_all(&out_dir)?;
 
-    let start = Instant::now();
+    let mut total_ns = 0u128;
     for i in 0..iters {
+        let iter_start = Instant::now();
         let res = engine
             .run_download(
                 bench_download_request(
@@ -146,10 +147,10 @@ async fn run_proxy_dl(
                 engine.cancel_token(),
             )
             .await?;
+        total_ns += iter_start.elapsed().as_nanos();
         assert_eq!(sha256_file_stream(&res.destination)?, expected_hash);
         std::fs::remove_file(&res.destination)?;
     }
-    let elapsed = start.elapsed();
 
     let tunneled = socks
         .as_ref()
@@ -164,7 +165,7 @@ async fn run_proxy_dl(
     Ok(BenchOutput {
         scenario: scenario.to_string(),
         iters,
-        ns_per_op: elapsed.as_nanos() as f64 / iters as f64,
+        ns_per_op: total_ns as f64 / iters as f64,
         bytes_per_op: SIZE,
         ops_per_iter: 1,
         extra: serde_json::json!({ "tunneled_connections": tunneled }),
@@ -200,7 +201,7 @@ where
     let out_dir = tmp.path().join("out");
     std::fs::create_dir_all(&out_dir)?;
 
-    let start = Instant::now();
+    let mut total_ns = 0u128;
     for i in 0..iters {
         cluster.faults.update(&mut per_iter_fault).await;
         let mut req = bench_download_request(
@@ -210,18 +211,19 @@ where
             loc.clone(),
         );
         req.media.mime_type = None;
+        let iter_start = Instant::now();
         let res = engine.run_download(req, engine.cancel_token()).await?;
+        total_ns += iter_start.elapsed().as_nanos();
         assert_eq!(sha256_file_stream(&res.destination)?, expected_hash);
         std::fs::remove_file(&res.destination)?;
     }
-    let elapsed = start.elapsed();
     engine.shutdown().await?;
     backend.shutdown().await;
 
     Ok(BenchOutput {
         scenario: scenario.to_string(),
         iters,
-        ns_per_op: elapsed.as_nanos() as f64 / iters as f64,
+        ns_per_op: total_ns as f64 / iters as f64,
         bytes_per_op: SIZE,
         ops_per_iter: 1,
         extra: serde_json::json!({}),
@@ -288,7 +290,7 @@ async fn run_fault_file_ref(
     let out_dir = tmp.path().join("out");
     std::fs::create_dir_all(&out_dir)?;
 
-    let start = Instant::now();
+    let mut total_ns = 0u128;
     for i in 0..iters {
         let mut req = bench_download_request(
             out_dir.clone(),
@@ -301,18 +303,19 @@ async fn run_fault_file_ref(
             peer: peer.clone(),
             message_id: 1,
         };
+        let iter_start = Instant::now();
         let res = engine.run_download(req, engine.cancel_token()).await?;
+        total_ns += iter_start.elapsed().as_nanos();
         assert_eq!(sha256_file_stream(&res.destination)?, expected_hash);
         std::fs::remove_file(&res.destination)?;
     }
-    let elapsed = start.elapsed();
     engine.shutdown().await?;
     backend.shutdown().await;
 
     Ok(BenchOutput {
         scenario: scenario.to_string(),
         iters,
-        ns_per_op: elapsed.as_nanos() as f64 / iters as f64,
+        ns_per_op: total_ns as f64 / iters as f64,
         bytes_per_op: SIZE,
         ops_per_iter: 1,
         extra: serde_json::json!({}),

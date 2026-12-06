@@ -123,20 +123,21 @@ async fn run_mtproto_dl(
     let out_dir = tmp.path().join("out");
     std::fs::create_dir_all(&out_dir)?;
 
-    let start = Instant::now();
+    let mut total_ns = 0u128;
     for i in 0..iters {
+        let iter_start = Instant::now();
         let res = engine
             .run_download(
                 bench_download_request(out_dir.clone(), format!("mtp_{i}.bin"), size, loc.clone()),
                 engine.cancel_token(),
             )
             .await?;
+        total_ns += iter_start.elapsed().as_nanos();
         assert_eq!(res.total_bytes, size);
         let got_hash = sha256_file_stream(&res.destination)?;
         assert_eq!(got_hash, expected_hash);
         std::fs::remove_file(&res.destination)?;
     }
-    let elapsed = start.elapsed();
 
     engine.shutdown().await?;
     backend.shutdown().await;
@@ -144,7 +145,7 @@ async fn run_mtproto_dl(
     Ok(BenchOutput {
         scenario: scenario.to_string(),
         iters,
-        ns_per_op: elapsed.as_nanos() as f64 / iters as f64,
+        ns_per_op: total_ns as f64 / iters as f64,
         bytes_per_op: size,
         ops_per_iter: 1,
         extra: serde_json::json!({ "threads": threads, "pool_size": pool_size }),
@@ -175,8 +176,11 @@ async fn run_large_inmem_dl(
     )
     .await?;
 
-    let start = Instant::now();
+    let expected_full_hash =
+        full_sha256_verify.then(|| crate::bench_backend::sha256_deterministic_stream(size));
+    let mut total_ns = 0u128;
     for i in 0..iters {
+        let iter_start = Instant::now();
         let res = engine
             .run_download(
                 bench_download_request(
@@ -188,6 +192,7 @@ async fn run_large_inmem_dl(
                 engine.cancel_token(),
             )
             .await?;
+        total_ns += iter_start.elapsed().as_nanos();
         assert_eq!(res.total_bytes, size);
         let task = engine
             .get_task(res.task_id)
@@ -197,9 +202,8 @@ async fn run_large_inmem_dl(
         assert!(task.bitmap.is_complete(), "ChunkBitmap must be complete");
         assert_eq!(task.bitmap.completed_bytes(), size);
 
-        if full_sha256_verify {
+        if let Some(expected) = expected_full_hash {
             let got_hash = sha256_file_stream(&res.destination)?;
-            let expected = crate::bench_backend::sha256_deterministic_stream(size);
             assert_eq!(got_hash, expected);
         } else {
             use std::io::Read;
@@ -227,13 +231,12 @@ async fn run_large_inmem_dl(
         }
         std::fs::remove_file(&res.destination)?;
     }
-    let elapsed = start.elapsed();
     engine.shutdown().await?;
 
     Ok(BenchOutput {
         scenario: scenario.to_string(),
         iters,
-        ns_per_op: elapsed.as_nanos() as f64 / iters as f64,
+        ns_per_op: total_ns as f64 / iters as f64,
         bytes_per_op: size,
         ops_per_iter: 1,
         extra: serde_json::json!({ "threads": threads, "full_sha256": full_sha256_verify }),
@@ -344,26 +347,27 @@ async fn run_mixed_sizes(
     )
     .await?;
 
-    let start = Instant::now();
+    let mut total_ns = 0u128;
     for i in 0..iters {
         let iter_dir = out_dir.join(format!("iter_{i}"));
         std::fs::create_dir_all(&iter_dir)?;
+        let iter_start = Instant::now();
         let summary = engine
             .submit_download(
                 bench_download_options(iter_dir.clone(), sources.clone()),
                 engine.cancel_token(),
             )
             .await?;
+        total_ns += iter_start.elapsed().as_nanos();
         assert_eq!(summary.completed.len(), specs.len());
         std::fs::remove_dir_all(&iter_dir)?;
     }
-    let elapsed = start.elapsed();
     engine.shutdown().await?;
 
     Ok(BenchOutput {
         scenario: scenario.to_string(),
         iters,
-        ns_per_op: elapsed.as_nanos() as f64 / iters as f64,
+        ns_per_op: total_ns as f64 / iters as f64,
         bytes_per_op: total_bytes,
         ops_per_iter: specs.len() as u64,
         extra: serde_json::json!({ "files": specs.len() }),
@@ -395,8 +399,9 @@ async fn run_multi_dc(
     let out_dir = tmp.path().join("out");
     std::fs::create_dir_all(&out_dir)?;
 
-    let start = Instant::now();
+    let mut total_ns = 0u128;
     for i in 0..iters {
+        let iter_start = Instant::now();
         let mut set = JoinSet::new();
         for (idx, loc) in [loc_dc1.clone(), loc_dc2.clone()].into_iter().enumerate() {
             let eng = engine.clone();
@@ -410,13 +415,16 @@ async fn run_multi_dc(
                 .await
             });
         }
+        let mut finished = Vec::with_capacity(2);
         while let Some(res) = set.join_next().await {
-            let dl = res??;
+            finished.push(res??);
+        }
+        total_ns += iter_start.elapsed().as_nanos();
+        for dl in finished {
             assert_eq!(sha256_file_stream(&dl.destination)?, expected_hash);
             std::fs::remove_file(&dl.destination)?;
         }
     }
-    let elapsed = start.elapsed();
 
     let m1 = cluster.dc1_media.metrics().await;
     let m2 = cluster.dc2_media.metrics().await;
@@ -429,7 +437,7 @@ async fn run_multi_dc(
     Ok(BenchOutput {
         scenario: scenario.to_string(),
         iters,
-        ns_per_op: elapsed.as_nanos() as f64 / iters as f64,
+        ns_per_op: total_ns as f64 / iters as f64,
         bytes_per_op: SIZE * 2,
         ops_per_iter: 2,
         extra: serde_json::json!({
@@ -467,13 +475,17 @@ async fn run_multi_ns(
         handles.push((ns_name, h));
     }
 
-    let start = Instant::now();
+    for (_, (tmp, _, _)) in &handles {
+        std::fs::create_dir_all(tmp.path().join("out"))?;
+    }
+
+    let mut total_ns = 0u128;
     for i in 0..iters {
+        let iter_start = Instant::now();
         let mut set = JoinSet::new();
         for (ns_name, (tmp, eng, _)) in &handles {
             let eng = eng.clone();
             let dir = tmp.path().join("out");
-            std::fs::create_dir_all(&dir)?;
             let ns = Namespace::new(ns_name)?;
             let l = loc.clone();
             let name = format!("{ns_name}_{i}.bin");
@@ -483,13 +495,16 @@ async fn run_multi_ns(
                 eng.run_download(req, eng.cancel_token()).await
             });
         }
+        let mut finished = Vec::with_capacity(namespaces.len());
         while let Some(res) = set.join_next().await {
-            let dl = res??;
+            finished.push(res??);
+        }
+        total_ns += iter_start.elapsed().as_nanos();
+        for dl in finished {
             assert_eq!(sha256_file_stream(&dl.destination)?, expected_hash);
             std::fs::remove_file(&dl.destination)?;
         }
     }
-    let elapsed = start.elapsed();
 
     for (_, (_, eng, backend)) in handles {
         eng.shutdown().await?;
@@ -499,7 +514,7 @@ async fn run_multi_ns(
     Ok(BenchOutput {
         scenario: scenario.to_string(),
         iters,
-        ns_per_op: elapsed.as_nanos() as f64 / iters as f64,
+        ns_per_op: total_ns as f64 / iters as f64,
         bytes_per_op: SIZE * namespaces.len() as u64,
         ops_per_iter: namespaces.len() as u64,
         extra: serde_json::json!({ "namespaces": namespaces.len() }),

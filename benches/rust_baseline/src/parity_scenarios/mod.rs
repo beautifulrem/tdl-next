@@ -100,8 +100,9 @@ async fn run_single_dl(
     )
     .await?;
 
-    let start = Instant::now();
+    let mut total_ns = 0u128;
     for i in 0..iters {
+        let iter_start = Instant::now();
         let res = engine
             .run_download(
                 bench_download_request(
@@ -113,16 +114,16 @@ async fn run_single_dl(
                 engine.cancel_token(),
             )
             .await?;
+        total_ns += iter_start.elapsed().as_nanos();
         assert_eq!(res.total_bytes, file_size);
         std::fs::remove_file(&res.destination)?;
     }
-    let elapsed = start.elapsed();
     engine.shutdown().await?;
 
     Ok(BenchOutput {
         scenario: scenario.to_string(),
         iters,
-        ns_per_op: elapsed.as_nanos() as f64 / iters as f64,
+        ns_per_op: total_ns as f64 / iters as f64,
         bytes_per_op: file_size,
         ops_per_iter: 1,
         extra: serde_json::json!({ "threads": threads, "limit": limit }),
@@ -163,16 +164,18 @@ pub async fn run_batch_dl(
     )
     .await?;
 
-    let start = Instant::now();
+    let mut total_ns = 0u128;
     for i in 0..iters {
         let iter_dir = out_dir.join(format!("iter_{i}"));
         std::fs::create_dir_all(&iter_dir)?;
+        let iter_start = Instant::now();
         let summary = engine
             .submit_download(
                 bench_download_options(iter_dir.clone(), sources.clone()),
                 engine.cancel_token(),
             )
             .await?;
+        total_ns += iter_start.elapsed().as_nanos();
         assert_eq!(summary.completed.len(), num_files);
         if let Some(expected) = expected_hash {
             for item in &summary.completed {
@@ -181,13 +184,12 @@ pub async fn run_batch_dl(
         }
         std::fs::remove_dir_all(&iter_dir)?;
     }
-    let elapsed = start.elapsed();
     engine.shutdown().await?;
 
     Ok(BenchOutput {
         scenario: scenario.to_string(),
         iters,
-        ns_per_op: elapsed.as_nanos() as f64 / iters as f64,
+        ns_per_op: total_ns as f64 / iters as f64,
         bytes_per_op: num_files as u64 * file_size,
         ops_per_iter: num_files as u64,
         extra: serde_json::json!({ "num_files": num_files, "threads": threads, "limit": limit }),

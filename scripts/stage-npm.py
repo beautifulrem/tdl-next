@@ -74,10 +74,17 @@ PLATFORMS: tuple[PlatformSpec, ...] = (
 )
 
 
+SEMVER_RE = re.compile(
+    r"^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)"
+    r"(?:-[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?"
+    r"(?:\+[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?$"
+)
+
+
 def normalize_version(raw: str) -> str:
     ver = raw.strip().removeprefix("v")
-    if not ver:
-        raise ValueError("version must not be empty")
+    if not SEMVER_RE.match(ver):
+        raise ValueError(f"invalid semver version: {raw!r}")
     return ver
 
 
@@ -97,6 +104,8 @@ def extract_binary(
             info = zf.getinfo(bin_name)
             if info.is_dir():
                 raise ValueError(f"archive entry {bin_name} in {archive_path} is a directory")
+            if stat.S_ISLNK(info.external_attr >> 16):
+                raise ValueError(f"archive entry {bin_name} in {archive_path} is a symlink")
             if info.file_size > max_bytes:
                 raise ValueError(
                     f"archive entry {bin_name} ({info.file_size} bytes) exceeds limit ({max_bytes} bytes)"
@@ -131,21 +140,31 @@ def extract_binary(
 
 def stage_packages(version: str, artifacts_dir: Path, out_dir: Path) -> list[Path]:
     ver = normalize_version(version)
+    if out_dir.exists():
+        raise ValueError(f"output directory already exists; choose a new --out-dir: {out_dir}")
+    out_dir.parent.mkdir(parents=True, exist_ok=True)
+    tmp_stage = Path(tempfile.mkdtemp(prefix=f".{out_dir.name}.staging.", dir=out_dir.parent))
     try:
-        out_dir.mkdir(parents=True)
-    except FileExistsError as exc:
-        raise ValueError(f"output directory already exists; choose a new --out-dir: {out_dir}") from exc
+        _populate_stage_dir(ver, artifacts_dir, tmp_stage)
+        if out_dir.exists():
+            raise ValueError(f"output directory already exists; choose a new --out-dir: {out_dir}")
+        tmp_stage.rename(out_dir)
+    except Exception:
+        shutil.rmtree(tmp_stage, ignore_errors=True)
+        raise
+    return [*(out_dir / spec.pkg_name for spec in PLATFORMS), out_dir / "tdl-next"]
 
+
+def _populate_stage_dir(ver: str, artifacts_dir: Path, stage_dir: Path) -> None:
     license_src = REPO_ROOT / "LICENSE"
     notice_src = REPO_ROOT / "NOTICE"
-    staged_dirs: list[Path] = []
 
     for spec in PLATFORMS:
         archive_path = artifacts_dir / spec.archive_name
         if not archive_path.is_file():
             raise FileNotFoundError(f"missing release archive: {archive_path}")
 
-        pkg_dir = out_dir / spec.pkg_name
+        pkg_dir = stage_dir / spec.pkg_name
         extract_binary(archive_path, spec.bin_name, pkg_dir / "bin" / spec.bin_name)
 
         pkg_json: dict[str, object] = {
@@ -176,10 +195,9 @@ def stage_packages(version: str, artifacts_dir: Path, out_dir: Path) -> list[Pat
         )
         shutil.copy2(license_src, pkg_dir / "LICENSE")
         shutil.copy2(notice_src, pkg_dir / "NOTICE")
-        staged_dirs.append(pkg_dir)
 
     root_template = REPO_ROOT / "npm" / "tdl-next"
-    root_dir = out_dir / "tdl-next"
+    root_dir = stage_dir / "tdl-next"
     shutil.copytree(root_template, root_dir)
     launcher = root_dir / "bin" / "tdln.js"
     launcher.chmod(launcher.stat().st_mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)
@@ -196,8 +214,6 @@ def stage_packages(version: str, artifacts_dir: Path, out_dir: Path) -> list[Pat
     if not (skill_dir / "SKILL.md").is_file():
         raise FileNotFoundError(f"missing agent skill: {skill_dir / 'SKILL.md'}")
     shutil.copytree(skill_dir, root_dir / "skills" / "tdl-next")
-    staged_dirs.append(root_dir)
-    return staged_dirs
 
 
 def _make_mock_archive(path: Path, bin_name: str, payload: bytes) -> None:
@@ -329,6 +345,7 @@ def run_self_test() -> None:
                     env={**os.environ, "TDLN_BINARY_PATH": "/bin/sh"},
                     capture_output=True,
                     timeout=10,
+                    check=False,
                 )
                 assert proc.returncode == 128 + signal.SIGHUP, proc
                 override = tmp_path / "local-tdln-override"
@@ -341,6 +358,7 @@ def run_self_test() -> None:
                     capture_output=True,
                     text=True,
                     timeout=10,
+                    check=False,
                 )
                 assert proc.returncode == 0, proc
                 assert json.loads(proc.stdout)["name"] == "override"
@@ -362,6 +380,26 @@ def run_self_test() -> None:
             assert "exceeds limit" in str(exc)
         else:
             raise AssertionError("expected oversized zip member to be rejected")
+
+        symlink_zip = tmp_path / "symlink.zip"
+        with zipfile.ZipFile(symlink_zip, "w") as zf:
+            zi = zipfile.ZipInfo("tdln.exe")
+            zi.external_attr = (stat.S_IFLNK | 0o777) << 16
+            zf.writestr(zi, "/etc/passwd")
+        try:
+            extract_binary(symlink_zip, "tdln.exe", tmp_path / "out_sym.exe")
+        except ValueError as exc:
+            assert "symlink" in str(exc)
+        else:
+            raise AssertionError("expected zip symlink member to be rejected")
+
+        for bad_ver in ("", "v", "not-semver", "1.2", "../0.1.0"):
+            try:
+                normalize_version(bad_ver)
+            except ValueError:
+                pass
+            else:
+                raise AssertionError(f"expected invalid version to be rejected: {bad_ver!r}")
     print("stage-npm self-test OK")
 
 

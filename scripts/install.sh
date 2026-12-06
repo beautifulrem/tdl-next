@@ -235,11 +235,28 @@ DOWNLOAD_BASE_URL="${DOWNLOAD_BASE_URL%/}"
 API_BASE_URL="${API_BASE_URL%/}"
 
 extract_tag_name() {
-    sed -n 's/.*"tag_name":[[:space:]]*"\([^"]*\)".*/\1/p' | head -n 1
+    awk -F'"tag_name"[[:space:]]*:[[:space:]]*"' 'NF > 1 { sub(/".*/, "", $2); print $2; exit }'
 }
 
+TMP_DIR=$(mktemp -d)
+STAGE_DEST=''
+CLEANED=0
+cleanup() {
+    if [ "$CLEANED" -eq 1 ]; then
+        return
+    fi
+    CLEANED=1
+    rm -rf "$TMP_DIR"
+    if [ -n "$STAGE_DEST" ]; then
+        rm -f "$STAGE_DEST"
+    fi
+}
+trap cleanup EXIT
+trap 'cleanup; exit 130' INT
+trap 'cleanup; exit 143' TERM
+
 if [ -z "$VERSION" ]; then
-    RELEASE_JSON=$(mktemp)
+    RELEASE_JSON="${TMP_DIR}/release.json"
     LATEST_URL="${API_BASE_URL}/repos/${OWNER}/${REPO}/releases/latest"
     STATUS=$(fetch_with_status "$LATEST_URL" "$RELEASE_JSON")
     case "$STATUS" in
@@ -269,23 +286,17 @@ if [ -z "$VERSION" ]; then
     echo_red "Failed to resolve target release version from ${OWNER}/${REPO}."
     exit 1
 fi
+case "$VERSION" in
+    */*|*..*|*[[:space:]]*)
+        echo_red "Invalid release version tag: '${VERSION}'."
+        exit 1
+        ;;
+esac
 echo_blue "Target version: $VERSION"
 
 ARCHIVE_NAME="${BIN_NAME}_${OS}_${ARCH}.tar.gz"
 ARCHIVE_URL="${PROXY}${DOWNLOAD_BASE_URL}/${OWNER}/${REPO}/releases/download/${VERSION}/${ARCHIVE_NAME}"
 CHECKSUM_URL="${PROXY}${DOWNLOAD_BASE_URL}/${OWNER}/${REPO}/releases/download/${VERSION}/${CHECKSUM_FILE}"
-
-TMP_DIR=$(mktemp -d)
-STAGE_DEST=''
-cleanup() {
-    rm -rf "$TMP_DIR"
-    if [ -n "$STAGE_DEST" ]; then
-        rm -f "$STAGE_DEST"
-    fi
-}
-trap cleanup EXIT
-trap 'cleanup; exit 130' INT
-trap 'cleanup; exit 143' TERM
 
 CHECKSUM_PATH="${TMP_DIR}/${CHECKSUM_FILE}"
 ARCHIVE_PATH="${TMP_DIR}/${ARCHIVE_NAME}"
@@ -306,7 +317,7 @@ EXPECTED_SHA256=$(awk -v target="$ARCHIVE_NAME" '
         sub(/\r$/, "", fname)
         sub(/^\*/, "", fname)
         sub(/^\.\//, "", fname)
-        if (fname == target && digest ~ /^[0-9a-f]{64}$/) {
+        if (fname == target && length(digest) == 64 && digest ~ /^[0-9a-f]+$/) {
             print digest
             exit
         }
@@ -349,8 +360,9 @@ mv -f "$STAGE_DEST" "$TARGET_BIN"
 STAGE_DEST=''
 
 echo_green "${BIN_NAME} installed successfully! Location: ${TARGET_BIN}"
-case ":${PATH}:" in
-    *":${LOCATION}:"*) ;;
+NORM_LOCATION="${LOCATION%/}"
+case ":${PATH:-}:" in
+    *":${NORM_LOCATION}:"*|*":${NORM_LOCATION}/:"*) ;;
     *)
         echo_yellow "Note: '${LOCATION}' is not in your PATH. Add it with:"
         echo_yellow "  export PATH=\"${LOCATION}:\$PATH\""
