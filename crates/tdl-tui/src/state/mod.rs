@@ -168,11 +168,6 @@ impl TuiApp {
         }
     }
 
-    /// Returns the currently selected top-level view.
-    pub const fn active_view(&self) -> TuiView {
-        self.active_view
-    }
-
     /// Switches to `view`, dropping the previous view's list filter, and clamps selection indices.
     pub fn set_view(&mut self, view: TuiView) -> Option<UiCommand> {
         if view != self.active_view {
@@ -1056,6 +1051,131 @@ mod tests {
         assert_eq!(engine_snap.chunks_done, 7);
         assert_eq!(engine_snap.bytes_per_sec, 123_456);
         assert_eq!(engine_snap.eta_seconds, Some(9));
+    }
+
+    #[test]
+    fn live_snapshots_clear_eta_ignore_stale_paused_polls_and_prune_settled_paused() {
+        let mut app = TuiApp::new(
+            TuiConfig::default(),
+            TuiTheme::from_mode(TuiColorMode::Mono),
+        );
+        let ns = Namespace::default();
+        let task_id = TransferId::new();
+        let now = Instant::now();
+
+        app.apply_engine_event(EngineEvent::TransferProgress(TaskProgressSnapshot {
+            task_id,
+            namespace: ns.clone(),
+            kind: TransferKind::Download,
+            state: TransferState::Running,
+            bytes_done: 500,
+            total_bytes: 1000,
+            chunks_done: 1,
+            total_chunks: 2,
+            bytes_per_sec: 250,
+            eta_seconds: Some(2),
+            active_workers: 2,
+            target_workers: 4,
+            updated_at_ms: 200,
+        }));
+
+        // A stale Paused poll (updated_at_ms=100 < 200) must not overwrite live Running state.
+        let mut stale_paused = TransferTask::new(ns.clone(), TransferKind::Download, 1000, 100);
+        stale_paused.id = task_id;
+        stale_paused.state = TransferState::Paused;
+        app.apply_tasks_loaded_at(vec![stale_paused], now);
+        assert_eq!(app.live_snapshots[&task_id].state, TransferState::Running);
+
+        // Pausing clears rate, ETA, active_workers, and target_workers.
+        app.apply_engine_event(EngineEvent::TaskStateChanged {
+            task_id,
+            from: Some(TransferState::Running),
+            to: TransferState::Paused,
+            reason: Some("paused".into()),
+            at_ms: 300,
+        });
+        let paused_snap = &app.live_snapshots[&task_id];
+        assert_eq!(paused_snap.state, TransferState::Paused);
+        assert_eq!(paused_snap.bytes_per_sec, 0);
+        assert_eq!(paused_snap.eta_seconds, None);
+        assert_eq!(paused_snap.active_workers, 0);
+        assert_eq!(paused_snap.target_workers, 0);
+
+        // Once persisted storage agrees the task is Paused, it is pruned from live_snapshots.
+        let mut settled_paused = TransferTask::new(ns, TransferKind::Download, 1000, 300);
+        settled_paused.id = task_id;
+        settled_paused.state = TransferState::Paused;
+        app.apply_tasks_loaded_at(
+            vec![settled_paused],
+            now + std::time::Duration::from_secs(1),
+        );
+        assert!(
+            !app.live_snapshots.contains_key(&task_id),
+            "settled paused snapshot must be pruned from live_snapshots"
+        );
+    }
+
+    #[test]
+    fn tdata_inspection_is_invalidated_on_edit_paste_and_auth_failure() {
+        let mut app = TuiApp::new(
+            TuiConfig::default(),
+            TuiTheme::from_mode(TuiColorMode::Mono),
+        );
+        let sample_inspection = || tdl_engine::TdataInspection {
+            tdata_dir: std::path::PathBuf::from("/tmp/tdata"),
+            accounts: vec![tdl_engine::TdataAccountSummary {
+                index: 0,
+                user_id: 42,
+                main_dc: 2,
+                file_key: "key".into(),
+            }],
+        };
+
+        app.auth_modal = Some(AuthModal::TdataImport {
+            path: "/tmp/tdata".into(),
+            passcode: Redacted::new(String::new()),
+            editing_passcode: false,
+            inspection: Some(sample_inspection()),
+            selected_account: 1,
+        });
+        assert!(app.handle_paste("/sub"));
+        let Some(AuthModal::TdataImport {
+            inspection,
+            selected_account,
+            ..
+        }) = &app.auth_modal
+        else {
+            panic!("expected TdataImport modal");
+        };
+        assert!(inspection.is_none(), "paste must clear stale inspection");
+        assert_eq!(*selected_account, 0);
+
+        // Re-populate and verify AuthFailed also clears inspection and zeroizes passcode.
+        let req_id = app.begin_auth_req();
+        app.auth_modal = Some(AuthModal::TdataImport {
+            path: "/tmp/tdata".into(),
+            passcode: Redacted::new("secret".into()),
+            editing_passcode: true,
+            inspection: Some(sample_inspection()),
+            selected_account: 1,
+        });
+        app.apply_worker_update(WorkerUpdate::AuthFailed {
+            namespace: Namespace::default(),
+            req_id,
+            message: "wrong passcode".into(),
+        });
+        let Some(AuthModal::TdataImport {
+            passcode,
+            inspection,
+            selected_account,
+            ..
+        }) = &app.auth_modal
+        else {
+            panic!("expected TdataImport modal");
+        };
+        assert!(passcode.is_empty());
+        assert!(inspection.is_none());
+        assert_eq!(*selected_account, 0);
     }
 
     #[test]

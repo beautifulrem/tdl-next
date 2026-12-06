@@ -347,11 +347,11 @@ fn all_six_views_render_distinctly_and_resize_cjk_safely() {
 
 #[test]
 fn no_color_mono_emits_zero_colors_and_color_mode_never_paints_backgrounds() {
-    let mono_theme = TuiTheme::detect_from_env(|k| match k {
+    let mono_theme = TuiTheme::from_mode(TuiColorMode::detect_from_env(|k| match k {
         "NO_COLOR" => Some("1".to_string()),
         "TERM" => Some("xterm-256color".to_string()),
         _ => None,
-    });
+    }));
     assert_eq!(mono_theme.color_mode, TuiColorMode::Mono);
 
     let mut app = seed_rich_app(mono_theme);
@@ -386,11 +386,11 @@ fn no_color_mono_emits_zero_colors_and_color_mode_never_paints_backgrounds() {
 
     // Color mode sticks to named ANSI colors and never paints a background,
     // whatever COLORTERM advertises, so it follows dark and light themes alike.
-    let ansi_theme = TuiTheme::detect_from_env(|k| match k {
+    let ansi_theme = TuiTheme::from_mode(TuiColorMode::detect_from_env(|k| match k {
         "TERM" => Some("xterm-256color".to_string()),
         "COLORTERM" => Some("truecolor".to_string()),
         _ => None,
-    });
+    }));
     assert_eq!(ansi_theme.color_mode, TuiColorMode::Color);
     let mut ansi_app = seed_rich_app(ansi_theme);
     for view in TuiView::ALL {
@@ -415,7 +415,7 @@ fn keybindings_mouse_help_filter_chats_and_accounts_interactions() {
     terminal.draw(|f| render(f, &mut app)).expect("draw");
 
     // Tab / BackTab cycle all 6 views.
-    assert_eq!(app.active_view(), TuiView::Transfers);
+    assert_eq!(app.active_view, TuiView::Transfers);
     for expected in [
         TuiView::Queue,
         TuiView::History,
@@ -425,12 +425,12 @@ fn keybindings_mouse_help_filter_chats_and_accounts_interactions() {
         TuiView::Transfers,
     ] {
         app.handle_key(key(KeyCode::Tab));
-        assert_eq!(app.active_view(), expected);
+        assert_eq!(app.active_view, expected);
     }
     app.handle_key(key(KeyCode::BackTab));
-    assert_eq!(app.active_view(), TuiView::Accounts);
+    assert_eq!(app.active_view, TuiView::Accounts);
     app.handle_key(key(KeyCode::Char('1')));
-    assert_eq!(app.active_view(), TuiView::Transfers);
+    assert_eq!(app.active_view, TuiView::Transfers);
 
     // Help overlay opens with '?' and closes with Esc without quitting.
     assert!(app.handle_key(key(KeyCode::Char('?'))).is_none());
@@ -471,7 +471,7 @@ fn keybindings_mouse_help_filter_chats_and_accounts_interactions() {
         row: chats_rect.y,
         modifiers: KeyModifiers::NONE,
     });
-    assert_eq!(app.active_view(), TuiView::Chats);
+    assert_eq!(app.active_view, TuiView::Chats);
 
     // Chats: Enter loads selected chat while keeping j/k navigating ChatsList; l focuses MediaList; d downloads.
     let cmd = app.handle_key(key(KeyCode::Enter));
@@ -486,7 +486,7 @@ fn keybindings_mouse_help_filter_chats_and_accounts_interactions() {
 
     // Accounts: j + Enter switches active namespace.
     app.handle_key(key(KeyCode::Char('6')));
-    assert_eq!(app.active_view(), TuiView::Accounts);
+    assert_eq!(app.active_view, TuiView::Accounts);
     app.handle_key(key(KeyCode::Char('j')));
     let sw_cmd = app.handle_key(key(KeyCode::Enter));
     assert!(matches!(
@@ -511,7 +511,7 @@ fn auth_modals_mask_secrets_and_mouse_scroll_row_click_work() {
 
     // Queue view: p/r/x emit PauseTask / ResumeTask / CancelTask.
     app.handle_key(key(KeyCode::Char('2')));
-    assert_eq!(app.active_view(), TuiView::Queue);
+    assert_eq!(app.active_view, TuiView::Queue);
     terminal.draw(|f| render(f, &mut app)).expect("draw queue");
     assert!(matches!(
         app.handle_key(key(KeyCode::Char('p'))),
@@ -528,7 +528,7 @@ fn auth_modals_mask_secrets_and_mouse_scroll_row_click_work() {
 
     // Accounts view: c opens Phone modal, Q opens QR modal, i opens tdata modal (passcode masked), L logs out.
     app.handle_key(key(KeyCode::Char('6')));
-    assert_eq!(app.active_view(), TuiView::Accounts);
+    assert_eq!(app.active_view, TuiView::Accounts);
     terminal
         .draw(|f| render(f, &mut app))
         .expect("draw accounts");
@@ -1619,7 +1619,7 @@ fn update_banner_and_dialog_carry_an_install_through_to_the_restart() {
         .is_none()
     );
     assert!(app.handle_key(key(KeyCode::Char('2'))).is_none());
-    assert_eq!(app.active_view(), TuiView::Transfers);
+    assert_eq!(app.active_view, TuiView::Transfers);
 
     // Enter installs the offered tag; the spinner keeps the screen ticking.
     assert!(matches!(

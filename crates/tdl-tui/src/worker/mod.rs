@@ -61,7 +61,10 @@ pub fn spawn_worker_with_backend(
     let (cmd_tx, cmd_rx) = mpsc::channel(CMD_CHANNEL_CAP);
     let (update_tx, update_rx) = mpsc::channel(UPDATE_CHANNEL_CAP);
 
-    let base_app_profile = engine.config().app.app_profile.clone();
+    let base_app_profile = config
+        .app_profile
+        .clone()
+        .unwrap_or_else(|| engine.config().app.app_profile.clone());
     let configured_ntp = ntp_server.or_else(|| engine.config().app.ntp_server.clone());
     let initial_view = config.initial_view;
     let ns_cancel = cancel.child_token();

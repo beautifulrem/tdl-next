@@ -56,6 +56,7 @@ impl TuiApp {
             match key.code {
                 KeyCode::Backspace => {
                     field.pop();
+                    modal.invalidate_tdata_inspection();
                     return None;
                 }
                 KeyCode::Char(ch)
@@ -64,6 +65,7 @@ impl TuiApp {
                         .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) =>
                 {
                     field.push(ch);
+                    modal.invalidate_tdata_inspection();
                     return None;
                 }
                 _ => {}

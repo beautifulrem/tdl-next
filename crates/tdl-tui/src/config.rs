@@ -1,7 +1,7 @@
 use std::path::PathBuf;
 use std::time::Duration;
 
-use tdl_core::Namespace;
+use tdl_core::{AppProfile, Namespace};
 use tdl_engine::UpdateNotifier;
 
 /// The 6 top-level fullscreen TUI views (`1`–`6`).
@@ -136,6 +136,9 @@ pub struct TuiConfig {
     pub mouse_enabled: bool,
     /// Startup banner and transitions; off for reduced motion.
     pub animations: bool,
+    /// Base Telegram API profile preserved across namespace switches; when `None`, falls
+    /// back to the startup engine's profile.
+    pub app_profile: Option<AppProfile>,
     /// Checks for a newer stable release in the background and offers it; `None` never
     /// checks.
     pub update_notifier: Option<UpdateNotifier>,
@@ -153,6 +156,7 @@ impl Default for TuiConfig {
             download_dir: PathBuf::from("downloads"),
             mouse_enabled: true,
             animations: true,
+            app_profile: None,
             update_notifier: None,
         }
     }

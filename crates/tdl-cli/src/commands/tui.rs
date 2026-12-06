@@ -47,6 +47,7 @@ async fn build_tui_config(args: TuiArgs, app: &AppConfig, output: OutputConfig) 
         download_dir: args.dir,
         mouse_enabled: !args.no_mouse,
         animations: !args.no_animation,
+        app_profile: Some(app.app_profile.clone()),
         update_notifier,
         ..TuiConfig::default()
     }

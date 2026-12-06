@@ -293,6 +293,7 @@ impl TuiApp {
                 return false;
             };
             field.push_str(&clean);
+            modal.invalidate_tdata_inspection();
             return true;
         }
         if self.show_help || self.show_update {

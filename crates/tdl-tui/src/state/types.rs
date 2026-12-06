@@ -121,6 +121,19 @@ impl AuthModal {
             Self::QrLogin { .. } | Self::ConfirmLogout { .. } => None,
         }
     }
+
+    /// Clears cached tdata inspection state after path/passcode edits or an auth error.
+    pub(crate) fn invalidate_tdata_inspection(&mut self) {
+        if let Self::TdataImport {
+            inspection,
+            selected_account,
+            ..
+        } = self
+        {
+            *inspection = None;
+            *selected_account = 0;
+        }
+    }
 }
 
 /// Cached dialog entry with lazy-loaded forum topics and message history.

@@ -36,7 +36,12 @@ impl TuiApp {
         match &mut self.auth_modal {
             Some(AuthModal::CodeInput { code, .. }) => code.zeroize(),
             Some(AuthModal::PasswordInput { password, .. }) => password.zeroize(),
-            Some(AuthModal::TdataImport { passcode, .. }) => passcode.zeroize(),
+            Some(modal @ AuthModal::TdataImport { .. }) => {
+                if let AuthModal::TdataImport { passcode, .. } = modal {
+                    passcode.zeroize();
+                }
+                modal.invalidate_tdata_inspection();
+            }
             Some(AuthModal::QrLogin { status, .. }) => {
                 *status = "QR sign-in failed — press Enter to retry".to_string();
             }

@@ -175,6 +175,7 @@ async fn run_event_loop(
                                 break;
                             }
                         }
+                        Err(err) if err.kind() == std::io::ErrorKind::Interrupted => {}
                         Err(err) => {
                             let _ = ev_tx.blocking_send(Err(err));
                             break;
@@ -650,7 +651,7 @@ mod tests {
 
         assert!(driver.await.is_ok());
         assert!(matches!(res, TuiExit::Clean));
-        assert_eq!(app.active_view(), TuiView::Queue);
+        assert_eq!(app.active_view, TuiView::Queue);
         // After `worker_closed` is set, metrics_interval stops dispatching refreshes.
         assert!(cmd_rx.try_recv().is_err());
         drop(ev_tx);

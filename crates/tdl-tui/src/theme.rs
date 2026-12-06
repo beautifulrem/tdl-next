@@ -184,14 +184,6 @@ impl TuiTheme {
         }
     }
 
-    /// Detects the theme using an environment lookup closure (`NO_COLOR`).
-    pub fn detect_from_env<F>(get_env: F) -> Self
-    where
-        F: Fn(&str) -> Option<String>,
-    {
-        Self::from_mode(TuiColorMode::detect_from_env(get_env))
-    }
-
     /// Switches between color and mono.
     pub(crate) fn toggled(&self) -> Self {
         Self {

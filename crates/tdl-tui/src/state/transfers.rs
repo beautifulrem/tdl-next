@@ -68,7 +68,11 @@ impl TuiApp {
                     snap.updated_at_ms = at_ms;
                     if to != TransferState::Running {
                         snap.bytes_per_sec = 0;
+                        snap.eta_seconds = None;
                         snap.active_workers = 0;
+                    }
+                    if !to.is_active() {
+                        snap.target_workers = 0;
                     }
                 }
                 if let Some(task) = self.persisted_tasks.get_mut(&task_id) {
@@ -162,9 +166,15 @@ impl TuiApp {
             }
 
             if let Some(snap) = self.live_snapshots.get_mut(&task.id) {
-                if task.updated_at_ms >= snap.updated_at_ms || !task.state.is_active() {
+                if task.updated_at_ms >= snap.updated_at_ms {
                     snap.state = task.state;
-                    snap.updated_at_ms = snap.updated_at_ms.max(task.updated_at_ms);
+                    snap.updated_at_ms = task.updated_at_ms;
+                    if !task.state.is_active() {
+                        snap.bytes_per_sec = 0;
+                        snap.eta_seconds = None;
+                        snap.active_workers = 0;
+                        snap.target_workers = 0;
+                    }
                 }
                 if snap.active_workers == 0 && snap.target_workers == 0 {
                     snap.bytes_done = bytes;
@@ -187,9 +197,9 @@ impl TuiApp {
             }
         }
         self.live_snapshots.retain(|id, snap| {
-            // Keep terminal snapshots only if persisted storage still lags behind as active
-            // so `active_transfer_rows` does not resurrect a freshly finished task.
-            !snap.state.is_terminal()
+            // Keep inactive snapshots only if persisted storage still lags behind as active
+            // so `active_transfer_rows` does not resurrect a freshly paused/finished task.
+            snap.state.is_active()
                 || self
                     .persisted_tasks
                     .get(id)
