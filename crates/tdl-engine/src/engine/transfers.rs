@@ -181,15 +181,25 @@ impl EngineHandle {
         // Unregister BEFORE inspecting `force_cancel_terminal` so any concurrent `cancel_task`
         // either sets the flag before unregistering or observes the task as inactive afterward.
         drop(registration);
-        self.finalize_forced_cancel(task_id, &ctrl).await;
+        self.finalize_canceled_task(task_id, &ctrl, matches!(res, Err(EngineError::Canceled)))
+            .await;
         res
     }
 
-    async fn finalize_forced_cancel(&self, task_id: TransferId, ctrl: &TaskControl) {
-        if ctrl.force_cancel_terminal.load(Ordering::Acquire)
-            && let Ok(Some(t)) = self.inner.storage.get_task(task_id).await
-            && !t.state.is_terminal()
-        {
+    async fn finalize_canceled_task(
+        &self,
+        task_id: TransferId,
+        ctrl: &TaskControl,
+        was_canceled: bool,
+    ) {
+        let forced = ctrl.force_cancel_terminal.load(Ordering::Acquire);
+        if !forced && !was_canceled {
+            return;
+        }
+        let Ok(Some(t)) = self.inner.storage.get_task(task_id).await else {
+            return;
+        };
+        if forced && !t.state.is_terminal() {
             self.discard_staging(&t).await;
             let via: &[TransferState] = if t.state == TransferState::Failed {
                 &[TransferState::Queued]
@@ -208,6 +218,8 @@ impl EngineHandle {
                     None,
                 )
                 .await;
+        } else if t.state == TransferState::Canceled {
+            self.discard_staging(&t).await;
         }
     }
 }

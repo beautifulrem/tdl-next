@@ -582,11 +582,21 @@ async fn run_download_item(
         }
         Err(err) => {
             if let Ok(Some(mut task)) = eng.storage().get_task(dl_res.task_id).await {
+                let prev = task.state;
                 task.state = TransferState::Failed;
                 task.destination = None;
                 task.last_error = Some(err.to_string());
                 task.bitmap = ChunkBitmap::new(task.bitmap.total_size());
                 let _ = eng.storage().upsert_task(&task).await;
+                if prev != TransferState::Failed {
+                    eng.bus().emit(EngineEvent::TaskStateChanged {
+                        task_id: dl_res.task_id,
+                        from: Some(prev),
+                        to: TransferState::Failed,
+                        reason: Some(err.to_string()),
+                        at_ms: crate::scheduler::now_unix_ms(),
+                    });
+                }
             }
             eng.bus().emit(EngineEvent::Error {
                 task_id: Some(dl_res.task_id),

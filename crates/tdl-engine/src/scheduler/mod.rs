@@ -5,7 +5,7 @@ mod resume;
 mod upload;
 
 pub use resume::plan_gap_chunks;
-pub(crate) use resume::{now_unix_ms, select_matching_media};
+pub(crate) use resume::{now_unix_ms, same_download_payload, select_matching_media};
 
 use std::path::PathBuf;
 use std::sync::Arc;

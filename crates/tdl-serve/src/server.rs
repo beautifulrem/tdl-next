@@ -231,7 +231,7 @@ async fn accept_loop(
         }
 
         let permit = tokio::select! {
-            _ = stop_rx.changed() => break,
+            _ = stop_rx.wait_for(|&stopped| stopped) => break,
             () = request_cancel.cancelled() => break,
             res = Arc::clone(&conn_sem).acquire_owned() => match res {
                 Ok(p) => p,
@@ -240,7 +240,7 @@ async fn accept_loop(
         };
 
         let accept_res = tokio::select! {
-            _ = stop_rx.changed() => break,
+            _ = stop_rx.wait_for(|&stopped| stopped) => break,
             () = request_cancel.cancelled() => break,
             res = listener.accept() => res,
         };
@@ -315,16 +315,15 @@ fn spawn_connection(
                     tracing::debug!(error = %err, "tdl-serve connection closed");
                 }
             }
-            _ = conn_stop.changed() => {
+            _ = async {
+                tokio::select! {
+                    _ = conn_stop.wait_for(|&stopped| stopped) => {}
+                    () = conn_cancel.cancelled() => {}
+                }
+            } => {
                 conn.as_mut().graceful_shutdown();
                 if let Err(err) = conn.await {
                     tracing::debug!(error = %err, "tdl-serve connection closed during shutdown");
-                }
-            }
-            () = conn_cancel.cancelled() => {
-                conn.as_mut().graceful_shutdown();
-                if let Err(err) = conn.await {
-                    tracing::debug!(error = %err, "tdl-serve connection closed on cancel");
                 }
             }
         }

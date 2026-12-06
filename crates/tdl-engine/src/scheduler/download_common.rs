@@ -1,10 +1,11 @@
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use tdl_core::{
     Namespace, OriginRef, TakeoutSessionId, TransferId, TransferKind, TransferState, TransferTask,
 };
 use tdl_protocol::{CdnRedirectInfo, DownloadChunk, FileLocation, MediaSummary, ProtocolError};
-use tokio::sync::Mutex;
+use tokio::sync::{Mutex, RwLock};
 
 use super::TransferKernel;
 use super::resume::now_unix_ms;
@@ -26,11 +27,126 @@ pub(crate) struct ChunkFetchParams<'a> {
     pub(crate) takeout_id: Option<TakeoutSessionId>,
 }
 
+/// Shared mutable DC location, CDN redirect, and single-flight file-reference refresh state
+/// used by parallel downloads, unknown-size streaming downloads, and HTTP serve readers.
+#[derive(Debug)]
+pub(crate) struct ChunkEndpointState {
+    pub(crate) location: RwLock<FileLocation>,
+    pub(crate) cdn_redirect: RwLock<Option<CdnRedirectInfo>>,
+    pub(crate) refresh_lock: Mutex<()>,
+    pub(crate) refresh_epoch: AtomicU64,
+}
+
+impl ChunkEndpointState {
+    pub(crate) fn new(location: FileLocation) -> Self {
+        Self {
+            location: RwLock::new(location),
+            cdn_redirect: RwLock::new(None),
+            refresh_lock: Mutex::new(()),
+            refresh_epoch: AtomicU64::new(0),
+        }
+    }
+
+    pub(crate) async fn effective_dc(&self) -> i32 {
+        let master_dc = self.location.read().await.dc_id();
+        self.cdn_redirect
+            .read()
+            .await
+            .as_ref()
+            .map_or(master_dc, |r| r.dc_id)
+    }
+
+    /// Commits a CDN redirect if `refresh_epoch` still matches `attempt_epoch` so stale workers
+    /// cannot reinstate an expired CDN redirect after a file-reference refresh.
+    pub(crate) async fn set_cdn_redirect(
+        &self,
+        attempt_epoch: u64,
+        redirect: CdnRedirectInfo,
+        overwrite: bool,
+    ) {
+        let _rl = self.refresh_lock.lock().await;
+        if self.refresh_epoch.load(Ordering::Acquire) != attempt_epoch {
+            return;
+        }
+        let mut guard = self.cdn_redirect.write().await;
+        if overwrite || guard.is_none() {
+            *guard = Some(redirect);
+        }
+    }
+
+    /// Updates `location`'s DC on `FILE_MIGRATE` and clears any stale CDN redirect if
+    /// `refresh_epoch` still matches `attempt_epoch`. Returns `true` when applied.
+    pub(crate) async fn apply_file_migrate(&self, attempt_epoch: u64, target_dc: i32) -> bool {
+        let _rl = self.refresh_lock.lock().await;
+        if self.refresh_epoch.load(Ordering::Acquire) != attempt_epoch {
+            return false;
+        }
+        let mut loc = self.location.write().await;
+        *loc = loc.with_dc_id(target_dc);
+        *self.cdn_redirect.write().await = None;
+        true
+    }
+}
+
+/// Coordinates for a single chunk request passed to [`fetch_chunk_resilient`].
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct ChunkRequest {
+    pub(crate) offset: u64,
+    pub(crate) limit: i32,
+    pub(crate) precise: bool,
+    pub(crate) force_master: bool,
+}
+
+/// Retry/migration budgets carried across caller-handled events (such as `FILE_MIGRATE`
+/// persistence or `FILE_REFERENCE_EXPIRED` refreshes) for one logical chunk.
+#[derive(Debug, Default)]
+pub(crate) struct ChunkRetryCounters {
+    pub(crate) retries: u32,
+    pub(crate) flood_retries: u32,
+    pub(crate) migrates: u32,
+}
+
+/// Retry and protocol-handling policy for [`fetch_chunk_resilient`].
+pub(crate) struct ChunkRetryPolicy<'a> {
+    pub(crate) task_id: Option<TransferId>,
+    pub(crate) takeout_id: Option<TakeoutSessionId>,
+    pub(crate) max_retries: u32,
+    pub(crate) max_flood_retries: u32,
+    pub(crate) overwrite_cdn: bool,
+    pub(crate) record_adaptive: bool,
+    pub(crate) notify_migrate: bool,
+    pub(crate) probe_settled: Option<&'a AtomicBool>,
+}
+
+/// Outcome of one resilient chunk fetch attempt; transient/flood/CDN/slowmode errors are
+/// handled internally, while file-reference refresh (and optional migrate persistence) is
+/// returned to the caller.
+pub(crate) enum FetchAttempt {
+    Chunk {
+        chunk: DownloadChunk,
+        used_cdn: bool,
+    },
+    FileMigrated,
+    FileReferenceExpired {
+        attempt_epoch: u64,
+    },
+}
+
+/// Flood-wait handler mode for [`fetch_chunk_resilient`].
+pub(crate) enum FloodHandler<'a> {
+    Kernel {
+        kernel: &'a TransferKernel,
+        task_id: TransferId,
+        target: FloodStateTarget<'a>,
+    },
+    Serve,
+}
+
 /// Target state handle updated around a DC flood wait.
 ///
 /// The `Shared` state lock is held across each transition, so concurrent workers move the task
 /// at most once, and is dropped before awaiting DC cooldown completion.
-pub(super) enum FloodStateTarget<'a> {
+pub(crate) enum FloodStateTarget<'a> {
     Shared(&'a Mutex<TransferState>),
     Task(&'a mut TransferTask),
 }
@@ -71,9 +187,7 @@ pub(super) fn rate_and_eta(
     (bps, eta)
 }
 
-/// How many `FILE_MIGRATE_X` answers one chunk request may follow before it fails: a
-/// migration moves the file to its home DC once, so more than this is a DC that keeps
-/// redirecting and would otherwise be retried forever.
+/// How many `FILE_MIGRATE_X` answers one chunk request may follow before it fails.
 const MAX_FILE_MIGRATES: u32 = 3;
 
 /// Counts one `FILE_MIGRATE_X` answer for the request at `offset`, failing once
@@ -194,6 +308,142 @@ pub(crate) async fn fetch_pool_chunk(
                 }
             }
             Err(proto_err) => Ok(Err(proto_err)),
+        }
+    }
+}
+
+/// Fetches one chunk described by `req` with unified CDN redirect, `FILE_MIGRATE`,
+/// slowmode, transient disconnect backoff, and flood-wait recovery.
+pub(crate) async fn fetch_chunk_resilient(
+    pool: &DcPoolCoordinator,
+    endpoint: &ChunkEndpointState,
+    req: ChunkRequest,
+    policy: &ChunkRetryPolicy<'_>,
+    counters: &mut ChunkRetryCounters,
+    flood_handler: &mut FloodHandler<'_>,
+    cancel: &CancelToken,
+) -> Result<FetchAttempt, EngineError> {
+    loop {
+        if cancel.is_cancelled() {
+            return Err(EngineError::Canceled);
+        }
+
+        let attempt_epoch = endpoint.refresh_epoch.load(Ordering::Acquire);
+        let loc = endpoint.location.read().await.clone();
+        let redirect_opt = if req.force_master {
+            None
+        } else {
+            endpoint.cdn_redirect.read().await.clone()
+        };
+        let used_cdn = redirect_opt.is_some();
+        let effective_dc = redirect_opt.as_ref().map_or(loc.dc_id(), |r| r.dc_id);
+
+        let req_start = Instant::now();
+        let fetch_res = fetch_pool_chunk(
+            pool,
+            ChunkFetchParams {
+                task_id: policy.task_id,
+                location: &loc,
+                cdn_redirect: redirect_opt.as_ref(),
+                offset: req.offset,
+                limit: req.limit,
+                precise: req.precise,
+                force_master: req.force_master,
+                takeout_id: policy.takeout_id,
+            },
+            cancel,
+        )
+        .await?;
+
+        match fetch_res {
+            Ok(chunk) => {
+                if let Some(settled) = policy.probe_settled {
+                    settled.store(true, Ordering::Release);
+                }
+                if policy.record_adaptive {
+                    pool.adaptive()
+                        .on_chunk_success(effective_dc, req_start.elapsed());
+                }
+                return Ok(FetchAttempt::Chunk { chunk, used_cdn });
+            }
+            Err(ProtocolError::CdnRedirect(redirect)) => {
+                endpoint
+                    .set_cdn_redirect(attempt_epoch, *redirect, policy.overwrite_cdn)
+                    .await;
+                if let Some(settled) = policy.probe_settled {
+                    settled.store(true, Ordering::Release);
+                }
+            }
+            Err(ProtocolError::FileMigrate { dc_id: target_dc }) => {
+                count_file_migrate(&mut counters.migrates, req.offset)?;
+                let applied = endpoint.apply_file_migrate(attempt_epoch, target_dc).await;
+                if applied && policy.notify_migrate {
+                    return Ok(FetchAttempt::FileMigrated);
+                }
+            }
+            Err(ProtocolError::FileReferenceExpired) => {
+                return Ok(FetchAttempt::FileReferenceExpired { attempt_epoch });
+            }
+            Err(ProtocolError::SlowmodeWait { seconds }) => match flood_handler {
+                FloodHandler::Kernel {
+                    kernel, task_id, ..
+                } => {
+                    kernel
+                        .handle_slowmode_wait(*task_id, seconds, cancel)
+                        .await?;
+                }
+                FloodHandler::Serve => {
+                    return Err(EngineError::from(ProtocolError::SlowmodeWait { seconds }));
+                }
+            },
+            Err(ProtocolError::TransientDisconnect(msg)) => {
+                if policy.record_adaptive {
+                    pool.adaptive().on_rate_limit_or_error(effective_dc);
+                }
+                counters.retries += 1;
+                if counters.retries > policy.max_retries {
+                    return Err(EngineError::Protocol(format!(
+                        "chunk at offset {} failed after {} retries: {msg}",
+                        req.offset, policy.max_retries
+                    )));
+                }
+                tokio::select! {
+                    () = tokio::time::sleep(disconnect_backoff(counters.retries)) => {}
+                    () = cancel.cancelled() => return Err(EngineError::Canceled),
+                }
+            }
+            Err(err) => {
+                let Some((flood_dc, seconds, premium)) = extract_flood_wait(&err, effective_dc)
+                else {
+                    return Err(EngineError::from(err));
+                };
+                if flood_retry_budget_exhausted(
+                    &mut counters.flood_retries,
+                    policy.max_flood_retries,
+                    premium,
+                ) {
+                    return Err(EngineError::RateLimited { seconds, premium });
+                }
+                if policy.record_adaptive {
+                    pool.adaptive().on_rate_limit_or_error(flood_dc);
+                }
+                match flood_handler {
+                    FloodHandler::Kernel {
+                        kernel,
+                        task_id,
+                        target,
+                    } => {
+                        kernel
+                            .handle_download_flood_wait(
+                                *task_id, target, flood_dc, seconds, premium, cancel,
+                            )
+                            .await?;
+                    }
+                    FloodHandler::Serve => {
+                        wait_out_flood(pool, flood_dc, seconds, premium, None, cancel).await?;
+                    }
+                }
+            }
         }
     }
 }
@@ -399,8 +649,6 @@ mod tests {
 
     #[test]
     fn resumed_bytes_are_excluded_from_the_rate() {
-        // 1000 bytes done, 600 of them resumed, over 2 seconds: only the 400 freshly
-        // transferred bytes count.
         let (bps, eta) = rate_and_eta(1000, 600, 2000, 2.0);
         assert_eq!(bps, 200);
         assert_eq!(eta, Some(5));
@@ -423,8 +671,6 @@ mod tests {
 
     #[test]
     fn fully_resumed_transfer_does_not_inflate_rate() {
-        // Everything resumed so far: nothing transferred yet, so the rate is zero even
-        // though bytes_done is large.
         let (bps, eta) = rate_and_eta(900, 900, 1000, 3.0);
         assert_eq!(bps, 0);
         assert_eq!(eta, None);

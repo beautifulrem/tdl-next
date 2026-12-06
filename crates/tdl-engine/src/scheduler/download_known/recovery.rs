@@ -19,8 +19,8 @@ impl TransferKernel {
         observed_epoch: u64,
         cancel: &CancelToken,
     ) -> Result<(), EngineError> {
-        let _guard = shared.refresh_lock.lock().await;
-        if shared.refresh_epoch.load(Ordering::Acquire) != observed_epoch {
+        let _guard = shared.endpoint.refresh_lock.lock().await;
+        if shared.endpoint.refresh_epoch.load(Ordering::Acquire) != observed_epoch {
             return Ok(());
         }
         let count = shared.refresh_count.fetch_add(1, Ordering::AcqRel) + 1;
@@ -42,50 +42,56 @@ impl TransferKernel {
                 cancel,
             )
             .await?;
-        let current_loc = shared.location.read().await.clone();
+        let current_loc = shared.endpoint.location.read().await.clone();
         let chosen = select_matching_media(&refreshed, &current_loc).ok_or_else(|| {
             EngineError::NotFound("refreshed origin returned no matching media".into())
         })?;
-
-        *shared.location.write().await = chosen.location.clone();
-        *shared.cdn_redirect.write().await = None;
 
         let old_total = shared.total_size.load(Ordering::Acquire);
         let payload_changed = !same_download_payload(&current_loc, &chosen.location);
         let new_total = chosen.size.unwrap_or(old_total);
         if new_total != old_total || payload_changed {
             let _size_write = shared.size_epoch_lock.write().await;
+            let mut bm_guard = shared.bitmap.lock().await;
+            let mut q_guard = shared.queue.lock().await;
             writer.reset_total_size(new_total).await?;
+            *shared.endpoint.location.write().await = chosen.location;
+            *shared.endpoint.cdn_redirect.write().await = None;
             shared.total_size.store(new_total, Ordering::Release);
             shared.resumed_bytes.store(0, Ordering::Release);
-            shared.reset_epoch.fetch_add(1, Ordering::Release);
+            let new_epoch = shared.reset_epoch.fetch_add(1, Ordering::AcqRel) + 1;
             let now_ms = now_unix_ms();
             let new_bm = ChunkBitmap::new(new_total);
             let replan = new_bm.missing_aligned_chunks(shared.part_size, shared.align)?;
-            {
-                let mut bm_guard = shared.bitmap.lock().await;
-                let mut q_guard = shared.queue.lock().await;
-                self.storage
-                    .reset_bitmap(shared.task_id, new_total, now_ms)
-                    .await?;
-                self.persist_download_media(shared, None).await?;
-                *bm_guard = new_bm;
-                q_guard.clear();
-                q_guard.extend(replan.into_iter().map(|spec| QueuedChunk {
-                    spec,
-                    force_master: false,
-                }));
-                shared.chunks_done.store(0, Ordering::Release);
-                shared.header_flushed.store(false, Ordering::Release);
-                shared
-                    .total_chunks
-                    .store((q_guard.len() as u64).max(1), Ordering::Release);
-                shared.refresh_epoch.fetch_add(1, Ordering::Release);
-            }
+            self.storage
+                .reset_bitmap(shared.task_id, new_total, now_ms)
+                .await?;
+            self.persist_download_media(shared).await?;
+            *bm_guard = new_bm;
+            q_guard.clear();
+            q_guard.extend(replan.into_iter().map(|spec| QueuedChunk {
+                spec,
+                force_master: false,
+                epoch: new_epoch,
+            }));
+            shared.chunks_done.store(0, Ordering::Release);
+            shared.header_flushed.store(false, Ordering::Release);
+            shared
+                .total_chunks
+                .store((q_guard.len() as u64).max(1), Ordering::Release);
+            shared
+                .endpoint
+                .refresh_epoch
+                .fetch_add(1, Ordering::Release);
         } else {
             let _bm = shared.bitmap.lock().await;
-            let _ = self.persist_download_media(shared, None).await;
-            shared.refresh_epoch.fetch_add(1, Ordering::Release);
+            *shared.endpoint.location.write().await = chosen.location;
+            *shared.endpoint.cdn_redirect.write().await = None;
+            let _ = self.persist_download_media(shared).await;
+            shared
+                .endpoint
+                .refresh_epoch
+                .fetch_add(1, Ordering::Release);
         }
 
         self.pool.bus().emit(EngineEvent::LogNotice {
@@ -96,50 +102,23 @@ impl TransferKernel {
         Ok(())
     }
 
-    /// Stores the live location and size of the media in the task row, plus the `.part` header
-    /// CRC when given. Leaves the state alone: flood-wait transitions own it and may run at the
-    /// same time. Callers hold `shared.bitmap` so concurrent persists land in order.
+    /// Stores the live location and size of the media in the task row. Leaves the state alone:
+    /// flood-wait transitions own it and may run at the same time. Callers hold `shared.bitmap`
+    /// so concurrent persists land in order.
     pub(super) async fn persist_download_media(
         &self,
         shared: &DownloadSharedState,
-        part_header_crc32: Option<u32>,
     ) -> Result<(), EngineError> {
         let total_size = shared.total_size.load(Ordering::Acquire);
         let media = MediaDescriptor {
             size: Some(total_size),
-            location: shared.location.read().await.clone(),
+            location: shared.endpoint.location.read().await.clone(),
             ..shared.media.clone()
         };
         self.storage
-            .update_task_media(
-                shared.task_id,
-                &media,
-                total_size,
-                part_header_crc32,
-                now_unix_ms(),
-            )
+            .update_task_media(shared.task_id, &media, total_size, None, now_unix_ms())
             .await?;
         Ok(())
-    }
-
-    pub(super) async fn handle_flood_wait(
-        &self,
-        shared: &DownloadSharedState,
-        dc_id: i32,
-        seconds: u32,
-        premium: bool,
-        cancel: &CancelToken,
-    ) -> Result<(), EngineError> {
-        let mut target = FloodStateTarget::Shared(&shared.task_state);
-        self.handle_download_flood_wait(
-            shared.task_id,
-            &mut target,
-            dc_id,
-            seconds,
-            premium,
-            cancel,
-        )
-        .await
     }
 
     pub(super) async fn emit_progress_snapshot(
@@ -150,7 +129,7 @@ impl TransferKernel {
         force: bool,
     ) {
         let total_bytes = shared.total_size.load(Ordering::Acquire);
-        let dc_id = shared.location.read().await.dc_id();
+        let dc_id = shared.endpoint.effective_dc().await;
         self.emit_progress(ProgressParams {
             task_id: shared.task_id,
             namespace: &shared.namespace,

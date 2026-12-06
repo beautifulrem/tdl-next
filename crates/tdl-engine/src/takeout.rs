@@ -194,10 +194,19 @@ impl TakeoutManager {
                         .unwrap_or_else(|poisoned| poisoned.into_inner());
                     std::mem::take(&mut *tasks)
                 };
-                for handle in pending_cleanups {
+                let mut iter = pending_cleanups.into_iter();
+                while let Some(mut handle) = iter.next() {
                     tokio::select! {
-                        _ = handle => {}
-                        () = cancel.cancelled() => return Err(EngineError::Canceled),
+                        _ = &mut handle => {}
+                        () = cancel.cancelled() => {
+                            let mut tasks = self
+                                .cleanup_task
+                                .lock()
+                                .unwrap_or_else(|poisoned| poisoned.into_inner());
+                            tasks.push(handle);
+                            tasks.extend(iter);
+                            return Err(EngineError::Canceled);
+                        }
                     }
                 }
 

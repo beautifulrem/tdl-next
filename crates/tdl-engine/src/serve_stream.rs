@@ -1,25 +1,24 @@
 use std::collections::HashMap;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::Ordering;
 
 use bytes::Bytes;
 use serde::{Deserialize, Serialize};
 use tdl_core::{ChunkAlign, MediaDescriptor, ONE_MIB, validate_download_chunk};
-use tdl_protocol::{
-    CdnRedirectInfo, FileLocation, MAX_DOWNLOAD_CHUNK_SIZE, ProtocolError, TakeoutSessionId,
-};
-use tokio::sync::{Mutex, RwLock};
+use tdl_protocol::{MAX_DOWNLOAD_CHUNK_SIZE, TakeoutSessionId};
 
 use crate::CancelToken;
 use crate::error::EngineError;
 use crate::pool::DcPoolCoordinator;
 use crate::rate_limit::flood_retry_budget_exhausted;
 use crate::scheduler::download_common::{
-    ChunkFetchParams, extract_flood_wait, fetch_pool_chunk, try_refresh_file_reference,
-    wait_out_flood,
+    ChunkEndpointState, ChunkRequest, ChunkRetryCounters, ChunkRetryPolicy, FetchAttempt,
+    FloodHandler, fetch_chunk_resilient, try_refresh_file_reference, wait_out_flood,
 };
+use crate::scheduler::same_download_payload;
 
 const SERVE_CHUNK_SIZE: i32 = MAX_DOWNLOAD_CHUNK_SIZE; // 512 KiB
+const MAX_SERVE_FLOOD_RETRIES: u32 = 5;
 
 /// Explicit allowlist entry exposed by `tdl-engine` for `tdl-serve` (eliminating IDOR).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -72,10 +71,7 @@ impl ServeAllowlist {
 pub struct ServeMediaRangeReader {
     entry: ServeMediaEntry,
     pool: Arc<DcPoolCoordinator>,
-    location: Arc<RwLock<FileLocation>>,
-    cdn_redirect: Arc<RwLock<Option<CdnRedirectInfo>>>,
-    refresh_lock: Arc<Mutex<()>>,
-    refresh_epoch: Arc<AtomicU64>,
+    endpoint: Arc<ChunkEndpointState>,
     takeout_id: Option<TakeoutSessionId>,
 }
 
@@ -86,14 +82,11 @@ impl ServeMediaRangeReader {
         pool: Arc<DcPoolCoordinator>,
         takeout_id: Option<TakeoutSessionId>,
     ) -> Self {
-        let loc = entry.media.location.clone();
+        let endpoint = Arc::new(ChunkEndpointState::new(entry.media.location.clone()));
         Self {
             entry,
             pool,
-            location: Arc::new(RwLock::new(loc)),
-            cdn_redirect: Arc::new(RwLock::new(None)),
-            refresh_lock: Arc::new(Mutex::new(())),
-            refresh_epoch: Arc::new(AtomicU64::new(0)),
+            endpoint,
             takeout_id,
         }
     }
@@ -165,191 +158,163 @@ impl ServeMediaRangeReader {
         let block_end = block_start
             .saturating_add(SERVE_CHUNK_SIZE as u64)
             .min(self.entry.total_size);
+        let policy = ChunkRetryPolicy {
+            task_id: None,
+            takeout_id: self.takeout_id,
+            max_retries: 5,
+            max_flood_retries: MAX_SERVE_FLOOD_RETRIES,
+            overwrite_cdn: true,
+            record_adaptive: false,
+            notify_migrate: false,
+            probe_settled: None,
+        };
+        let mut flood_handler = FloodHandler::Serve;
         let mut assembled: Option<Vec<u8>> = None;
         let mut cur = block_start;
         let mut refreshes = 0u32;
         let mut total_expirations = 0u32;
-        let mut retries = 0u32;
-        let mut flood_retries = 0u32;
-        let mut migrates = 0u32;
         let mut force_master = false;
+        let mut counters = ChunkRetryCounters::default();
         let align_bytes = ChunkAlign::Standard4KiB.bytes();
 
         while cur < block_end {
-            if cancel.is_cancelled() {
-                return Err(EngineError::Canceled);
-            }
             let (req_off, req_lim, precise) = aligned_request_for(cur, block_end)?;
-            let attempt_epoch = self.refresh_epoch.load(Ordering::Acquire);
-            let loc = self.location.read().await.clone();
-            let redirect_opt = if force_master {
-                None
-            } else {
-                self.cdn_redirect.read().await.clone()
-            };
-            let dc_id = loc.dc_id();
-            let effective_dc = redirect_opt.as_ref().map_or(dc_id, |r| r.dc_id);
-
-            let res = fetch_pool_chunk(
+            match fetch_chunk_resilient(
                 &self.pool,
-                ChunkFetchParams {
-                    task_id: None,
-                    location: &loc,
-                    cdn_redirect: redirect_opt.as_ref(),
+                &self.endpoint,
+                ChunkRequest {
                     offset: req_off,
                     limit: req_lim,
                     precise,
                     force_master,
-                    takeout_id: self.takeout_id,
                 },
+                &policy,
+                &mut counters,
+                &mut flood_handler,
                 cancel,
             )
-            .await?;
-
-            match res {
-                Ok(chunk) => {
-                    retries = 0;
-                    flood_retries = 0;
-                    migrates = 0;
-                    if chunk.bytes.is_empty() {
-                        if redirect_opt.is_some() && !force_master {
-                            force_master = true;
-                            continue;
-                        }
-                        return Err(EngineError::Integrity(format!(
-                            "unexpected premature empty chunk at offset {cur} (block_end={block_end}, total_size={})",
-                            self.entry.total_size
-                        )));
-                    }
+            .await?
+            {
+                FetchAttempt::Chunk { chunk, used_cdn } => {
                     let chunk_end = chunk.offset.saturating_add(chunk.bytes.len() as u64);
                     let slice_start = cur.saturating_sub(chunk.offset) as usize;
-                    if cur < chunk.offset || slice_start >= chunk.bytes.len() || chunk_end <= cur {
-                        if redirect_opt.is_some() && !force_master {
+                    if chunk.bytes.is_empty()
+                        || cur < chunk.offset
+                        || slice_start >= chunk.bytes.len()
+                        || chunk_end <= cur
+                    {
+                        if used_cdn && !force_master {
                             force_master = true;
                             continue;
                         }
                         return Err(EngineError::Integrity(format!(
-                            "truncated chunk at offset {cur} (chunk_offset={}, len={}, block_end={block_end}, total_size={})",
+                            "truncated or empty chunk at offset {cur} (chunk_offset={}, len={}, block_end={block_end}, total_size={})",
                             chunk.offset,
                             chunk.bytes.len(),
                             self.entry.total_size
                         )));
                     }
                     let remaining = (block_end - cur) as usize;
-                    let available = chunk.bytes.len() - slice_start;
-                    let take = remaining.min(available);
+                    let take = remaining.min(chunk.bytes.len() - slice_start);
                     if assembled.is_none() && take == remaining {
-                        if slice_start == 0 && take == chunk.bytes.len() {
-                            return Ok(Bytes::from(chunk.bytes));
-                        }
-                        return Ok(Bytes::from(chunk.bytes).slice(slice_start..slice_start + take));
+                        return Ok(if slice_start == 0 && take == chunk.bytes.len() {
+                            Bytes::from(chunk.bytes)
+                        } else {
+                            Bytes::from(chunk.bytes).slice(slice_start..slice_start + take)
+                        });
                     }
                     let buf = assembled.get_or_insert_with(|| {
                         Vec::with_capacity((block_end - block_start) as usize)
                     });
                     buf.extend_from_slice(&chunk.bytes[slice_start..slice_start + take]);
                     cur += take as u64;
+                    counters = ChunkRetryCounters::default();
                     if cur < block_end
-                        && redirect_opt.is_some()
+                        && used_cdn
                         && !force_master
                         && !cur.is_multiple_of(align_bytes)
                     {
                         force_master = true;
                     }
                 }
-                Err(ProtocolError::CdnRedirect(redirect)) => {
-                    *self.cdn_redirect.write().await = Some(*redirect);
-                }
-                Err(ProtocolError::FileMigrate { dc_id: target_dc }) => {
-                    crate::scheduler::download_common::count_file_migrate(&mut migrates, cur)?;
-                    let mut guard = self.location.write().await;
-                    *guard = guard.with_dc_id(target_dc);
-                    *self.cdn_redirect.write().await = None;
-                }
-                Err(ProtocolError::FileReferenceExpired) => {
-                    total_expirations += 1;
-                    if total_expirations > 12 {
-                        return Err(EngineError::Protocol(
-                            "file reference expired repeatedly during serve stream".into(),
-                        ));
-                    }
-                    let _rl = tokio::select! {
-                        biased;
-                        () = cancel.cancelled() => return Err(EngineError::Canceled),
-                        guard = self.refresh_lock.lock() => guard,
-                    };
-                    if self.refresh_epoch.load(Ordering::Acquire) == attempt_epoch {
-                        refreshes += 1;
-                        if refreshes > 3 {
-                            return Err(EngineError::Protocol(
-                                "file reference expired during serve stream".into(),
-                            ));
-                        }
-                        let mut refresh_floods = 0u32;
-                        let refreshed = loop {
-                            let origin = &self.entry.media.origin;
-                            let (flood_dc, seconds, premium) =
-                                match try_refresh_file_reference(&self.pool, origin, None, cancel)
-                                    .await?
-                                {
-                                    Ok(items) => break items,
-                                    Err(flood) => flood,
-                                };
-                            count_serve_flood(&mut refresh_floods, seconds, premium)?;
-                            wait_out_flood(&self.pool, flood_dc, seconds, premium, None, cancel)
-                                .await?;
-                        };
-                        let current_loc = self.location.read().await.clone();
-                        let chosen =
-                            crate::scheduler::select_matching_media(&refreshed, &current_loc)
-                                .ok_or_else(|| {
-                                    EngineError::NotFound(
-                                        "refreshed origin returned no matching media".into(),
-                                    )
-                                })?;
-                        if chosen.size.is_some_and(|sz| sz != self.entry.total_size) {
-                            return Err(EngineError::Integrity(
-                                "refreshed media size changed during serve stream".into(),
-                            ));
-                        }
-                        *self.location.write().await = chosen.location;
-                        *self.cdn_redirect.write().await = None;
-                        self.refresh_epoch.fetch_add(1, Ordering::Release);
-                    }
-                }
-                Err(ProtocolError::TransientDisconnect(msg)) => {
-                    retries += 1;
-                    if retries > 5 {
-                        return Err(EngineError::Protocol(msg));
-                    }
-                    tokio::select! {
-                        () = tokio::time::sleep(crate::scheduler::download_common::disconnect_backoff(retries)) => {}
-                        () = cancel.cancelled() => return Err(EngineError::Canceled),
-                    }
-                }
-                Err(err) => {
-                    let Some((flood_dc, seconds, premium)) = extract_flood_wait(&err, effective_dc)
-                    else {
-                        return Err(EngineError::from(err));
-                    };
-                    count_serve_flood(&mut flood_retries, seconds, premium)?;
-                    wait_out_flood(&self.pool, flood_dc, seconds, premium, None, cancel).await?;
+                FetchAttempt::FileMigrated => {}
+                FetchAttempt::FileReferenceExpired { attempt_epoch } => {
+                    self.refresh_serve_file_ref(
+                        attempt_epoch,
+                        &mut refreshes,
+                        &mut total_expirations,
+                        cancel,
+                    )
+                    .await?;
                 }
             }
         }
 
         Ok(assembled.map_or_else(Bytes::new, Bytes::from))
     }
-}
 
-/// Counts a flood wait against a serve read's budget, giving up once it is spent.
-/// `FLOOD_PREMIUM_WAIT` is never counted; see [`flood_retry_budget_exhausted`].
-fn count_serve_flood(floods: &mut u32, seconds: u32, premium: bool) -> Result<(), EngineError> {
-    const MAX_SERVE_FLOOD_RETRIES: u32 = 5;
-    if flood_retry_budget_exhausted(floods, MAX_SERVE_FLOOD_RETRIES, premium) {
-        return Err(EngineError::RateLimited { seconds, premium });
+    async fn refresh_serve_file_ref(
+        &self,
+        attempt_epoch: u64,
+        refreshes: &mut u32,
+        total_expirations: &mut u32,
+        cancel: &CancelToken,
+    ) -> Result<(), EngineError> {
+        *total_expirations += 1;
+        if *total_expirations > 12 {
+            return Err(EngineError::Protocol(
+                "file reference expired repeatedly during serve stream".into(),
+            ));
+        }
+        let _rl = tokio::select! {
+            biased;
+            () = cancel.cancelled() => return Err(EngineError::Canceled),
+            guard = self.endpoint.refresh_lock.lock() => guard,
+        };
+        if self.endpoint.refresh_epoch.load(Ordering::Acquire) != attempt_epoch {
+            return Ok(());
+        }
+        *refreshes += 1;
+        if *refreshes > 3 {
+            return Err(EngineError::Protocol(
+                "file reference expired during serve stream".into(),
+            ));
+        }
+        let mut refresh_floods = 0u32;
+        let refreshed = loop {
+            match try_refresh_file_reference(&self.pool, &self.entry.media.origin, None, cancel)
+                .await?
+            {
+                Ok(items) => break items,
+                Err((flood_dc, seconds, premium)) => {
+                    if flood_retry_budget_exhausted(
+                        &mut refresh_floods,
+                        MAX_SERVE_FLOOD_RETRIES,
+                        premium,
+                    ) {
+                        return Err(EngineError::RateLimited { seconds, premium });
+                    }
+                    wait_out_flood(&self.pool, flood_dc, seconds, premium, None, cancel).await?;
+                }
+            }
+        };
+        let current_loc = self.endpoint.location.read().await.clone();
+        let chosen =
+            crate::scheduler::select_matching_media(&refreshed, &current_loc).ok_or_else(|| {
+                EngineError::NotFound("refreshed origin returned no matching media".into())
+            })?;
+        if !same_download_payload(&current_loc, &chosen.location)
+            || chosen.size.is_some_and(|sz| sz != self.entry.total_size)
+        {
+            return Err(EngineError::Integrity(
+                "refreshed media payload or size changed during serve stream".into(),
+            ));
+        }
+        *self.endpoint.location.write().await = chosen.location;
+        *self.endpoint.cdn_redirect.write().await = None;
+        self.endpoint.refresh_epoch.fetch_add(1, Ordering::Release);
+        Ok(())
     }
-    Ok(())
 }
 
 fn aligned_request_for(cur: u64, block_end: u64) -> Result<(u64, i32, bool), EngineError> {
