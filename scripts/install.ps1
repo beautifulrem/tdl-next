@@ -249,6 +249,22 @@ try {
                     $ValueKind = [Microsoft.Win32.RegistryValueKind]::ExpandString
                 }
                 $RegKey.SetValue("Path", $NewPath, $ValueKind)
+                try {
+                    if (-not ('TdlnInstall.NativeMethods' -as [type])) {
+                        Add-Type -Namespace 'TdlnInstall' -Name 'NativeMethods' -MemberDefinition @'
+[DllImport("user32.dll", SetLastError = true, CharSet = CharSet.Auto)]
+public static extern IntPtr SendMessageTimeout(
+    IntPtr hWnd, uint Msg, UIntPtr wParam, string lParam,
+    uint fuFlags, uint uTimeout, out UIntPtr lpdwResult);
+'@
+                    }
+                    $BroadcastResult = [UIntPtr]::Zero
+                    [void][TdlnInstall.NativeMethods]::SendMessageTimeout(
+                        [IntPtr]0xffff, 0x001A, [UIntPtr]::Zero, 'Environment', 0x0002, 5000, [ref]$BroadcastResult
+                    )
+                } catch {
+                    # Best-effort broadcast; ignore under ConstrainedLanguage or restricted hosts.
+                }
             } else {
                 [Environment]::SetEnvironmentVariable("Path", $NewPath, $PathTarget)
             }

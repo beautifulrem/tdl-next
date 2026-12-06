@@ -163,6 +163,8 @@ def run_timed_subprocess(
         env=env,
         capture_output=True,
         text=True,
+        encoding="utf-8",
+        errors="replace",
         check=False,
     )
     wall_s = time.perf_counter() - t0
@@ -389,6 +391,8 @@ def _safe_cmd_output(cmd: list[str], cwd: Path | None = None) -> str | None:
             cwd=str(cwd) if cwd else None,
             stderr=subprocess.DEVNULL,
             text=True,
+            encoding="utf-8",
+            errors="replace",
         ).strip()
     except (OSError, subprocess.SubprocessError):
         return None

@@ -7,11 +7,12 @@ import os
 import select
 import signal
 import subprocess
+import tempfile
 import threading
 import time
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Self
+from typing import IO, Any, Self
 
 from harness._mock_dc_models import (
     FaultInjector,
@@ -219,50 +220,56 @@ class MultiDcMockCluster:
                         pass
                 _terminate_proc(candidate.proc)
 
-        proc = subprocess.Popen(
-            [str(bin_path), "--control-addr", f"{self._host}:0"],
-            stdin=subprocess.DEVNULL,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            start_new_session=True,
-        )
-        self._proc = proc
-
-        try:
-            handshake = self._read_startup_handshake(proc, timeout=startup_timeout)
-            control_url = str(handshake["control_url"]).rstrip("/")
-            dc1_endpoint = str(handshake["dc1_endpoint"])
-            public_key_pem = str(handshake["dc_pubkey_pem"])
-            cdn_public_key_pem = str(handshake["cdn_pubkey_pem"])
-            dc_ports = _parse_dc_ports(handshake.get("dc_ports", {}))
-
-            http = _ControlHttpClient(control_url)
-            health = http.get("/v1/health", timeout=5.0)
-            if not health.get("ok"):
-                raise RuntimeError(
-                    f"tdl-mock-dc /v1/health returned unexpected payload: {health!r}"
-                )
-
-            daemon = _PooledMockDaemon(
-                bin_path=bin_path,
-                host=self._host,
-                proc=proc,
-                control_url=control_url,
-                dc1_endpoint=dc1_endpoint,
-                public_key_pem=public_key_pem,
-                cdn_public_key_pem=cdn_public_key_pem,
-                dc_ports=dc_ports,
-                http=http,
+        with tempfile.TemporaryFile() as stderr_file:
+            proc = subprocess.Popen(
+                [str(bin_path), "--control-addr", f"{self._host}:0"],
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.PIPE,
+                stderr=stderr_file,
+                start_new_session=True,
             )
-            self._attach_daemon(daemon, leased=self._reuse)
-            return self
-        except Exception:
-            self.stop()
-            raise
+            self._proc = proc
+
+            try:
+                handshake = self._read_startup_handshake(
+                    proc, stderr_file=stderr_file, timeout=startup_timeout
+                )
+                control_url = str(handshake["control_url"]).rstrip("/")
+                dc1_endpoint = str(handshake["dc1_endpoint"])
+                public_key_pem = str(handshake["dc_pubkey_pem"])
+                cdn_public_key_pem = str(handshake["cdn_pubkey_pem"])
+                dc_ports = _parse_dc_ports(handshake.get("dc_ports", {}))
+
+                http = _ControlHttpClient(control_url)
+                health = http.get("/v1/health", timeout=5.0)
+                if not health.get("ok"):
+                    raise RuntimeError(
+                        f"tdl-mock-dc /v1/health returned unexpected payload: {health!r}"
+                    )
+
+                daemon = _PooledMockDaemon(
+                    bin_path=bin_path,
+                    host=self._host,
+                    proc=proc,
+                    control_url=control_url,
+                    dc1_endpoint=dc1_endpoint,
+                    public_key_pem=public_key_pem,
+                    cdn_public_key_pem=cdn_public_key_pem,
+                    dc_ports=dc_ports,
+                    http=http,
+                )
+                self._attach_daemon(daemon, leased=self._reuse)
+                return self
+            except Exception:
+                self.stop()
+                raise
 
     @staticmethod
     def _read_startup_handshake(
-        proc: subprocess.Popen[bytes], *, timeout: float
+        proc: subprocess.Popen[bytes],
+        *,
+        stderr_file: IO[bytes] | None = None,
+        timeout: float,
     ) -> dict[str, Any]:
         if proc.stdout is None:
             raise RuntimeError("tdl-mock-dc stdout pipe unavailable")
@@ -300,7 +307,14 @@ class MultiDcMockCluster:
                 break
 
         stderr_text = ""
-        if proc.stderr is not None:
+        if stderr_file is not None:
+            try:
+                stderr_file.seek(0)
+                stderr_bytes = stderr_file.read(65536)
+                stderr_text = stderr_bytes.decode("utf-8", errors="replace")
+            except OSError:
+                pass
+        elif proc.stderr is not None:
             try:
                 os.set_blocking(proc.stderr.fileno(), False)
                 stderr_bytes = proc.stderr.read() or b""
