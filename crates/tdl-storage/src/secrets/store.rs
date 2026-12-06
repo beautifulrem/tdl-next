@@ -25,10 +25,22 @@ impl Drop for VaultFileLock {
     }
 }
 
+/// Unvalidated prior backend payload captured for rollback without blocking recovery on
+/// corrupted existing entries.
+pub(crate) enum PreviousAccountPayload {
+    Vault(AccountCredentialsDto),
+    Keyring(Zeroizing<Vec<u8>>),
+}
+
+enum PreviousServeTokenPayload {
+    Vault(SecretString),
+    Keyring(Zeroizing<String>),
+}
+
 #[derive(Default)]
 pub(crate) struct PurgedNamespaceSecrets {
-    account: Option<AccountCredentials>,
-    serve_token: Option<ServeAuthToken>,
+    account: Option<PreviousAccountPayload>,
+    serve_token: Option<PreviousServeTokenPayload>,
 }
 
 /// Namespace-scoped secret store backed by OS keychain (`keyring 4.2` `v1`) with an explicit
@@ -128,12 +140,12 @@ impl SecretStore {
         self.store_account_inner(creds, false).map(|_| ())
     }
 
-    /// Atomically snapshots any previous [`AccountCredentials`] for `creds.namespace` and stores
+    /// Atomically snapshots any previous raw account payload for `creds.namespace` and stores
     /// the replacement credentials in a single serialized critical section.
     pub(crate) fn store_account_returning_previous(
         &self,
         creds: &AccountCredentials,
-    ) -> Result<Option<AccountCredentials>, StorageError> {
+    ) -> Result<Option<PreviousAccountPayload>, StorageError> {
         let _guard = self.lock.lock().unwrap_or_else(|p| p.into_inner());
         let _flock = self.lock_file_exclusive()?;
         self.store_account_inner(creds, true)
@@ -142,13 +154,55 @@ impl SecretStore {
     pub(crate) fn restore_account(
         &self,
         namespace: &Namespace,
-        prev: Option<AccountCredentials>,
+        prev: Option<PreviousAccountPayload>,
     ) -> Result<(), StorageError> {
         let _guard = self.lock.lock().unwrap_or_else(|p| p.into_inner());
         let _flock = self.lock_file_exclusive()?;
+        self.restore_account_inner(namespace, prev)
+    }
+
+    fn restore_account_inner(
+        &self,
+        namespace: &Namespace,
+        prev: Option<PreviousAccountPayload>,
+    ) -> Result<(), StorageError> {
         match prev {
-            Some(c) => self.store_account_inner(&c, false).map(|_| ()),
+            Some(PreviousAccountPayload::Vault(dto)) => {
+                let mut vault = self.read_or_init_vault()?;
+                vault.accounts.insert(namespace.as_str().to_string(), dto);
+                self.write_vault(&vault)
+            }
+            Some(PreviousAccountPayload::Keyring(bytes)) => {
+                Self::keyring_entry(&self.keyring_user("account", namespace.as_str()))?
+                    .set_secret(&bytes)
+                    .map_err(|e| StorageError::SecretStoreUnavailable(e.to_string()))?;
+                self.keyring_index_add(namespace.as_str())
+            }
             None => self.delete_account_inner(namespace, false).map(|_| ()),
+        }
+    }
+
+    fn load_keyring_account_raw(
+        &self,
+        namespace: &Namespace,
+    ) -> Result<Option<Zeroizing<Vec<u8>>>, StorageError> {
+        let entry = Self::keyring_entry(&self.keyring_user("account", namespace.as_str()))?;
+        match entry.get_secret() {
+            Ok(bytes) => Ok(Some(Zeroizing::new(bytes))),
+            Err(keyring::Error::NoEntry) => Ok(None),
+            Err(e) => Err(StorageError::SecretStoreUnavailable(e.to_string())),
+        }
+    }
+
+    fn load_keyring_serve_token_raw(
+        &self,
+        namespace: &Namespace,
+    ) -> Result<Option<Zeroizing<String>>, StorageError> {
+        let entry = Self::keyring_entry(&self.keyring_user("serve_token", namespace.as_str()))?;
+        match entry.get_password() {
+            Ok(pw) => Ok(Some(Zeroizing::new(pw))),
+            Err(keyring::Error::NoEntry) => Ok(None),
+            Err(e) => Err(StorageError::SecretStoreUnavailable(e.to_string())),
         }
     }
 
@@ -156,12 +210,13 @@ impl SecretStore {
         &self,
         creds: &AccountCredentials,
         return_prev: bool,
-    ) -> Result<Option<AccountCredentials>, StorageError> {
+    ) -> Result<Option<PreviousAccountPayload>, StorageError> {
         let dto = AccountCredentialsDto::from_domain(creds);
         match self.status.active_backend {
             SecretBackendKind::OsKeyring => {
                 let prev = if return_prev {
-                    self.load_account_optional_inner(&creds.namespace)?
+                    self.load_keyring_account_raw(&creds.namespace)?
+                        .map(PreviousAccountPayload::Keyring)
                 } else {
                     None
                 };
@@ -182,8 +237,7 @@ impl SecretStore {
                         .accounts
                         .get(creds.namespace.as_str())
                         .cloned()
-                        .map(AccountCredentialsDto::into_domain)
-                        .transpose()?
+                        .map(PreviousAccountPayload::Vault)
                 } else {
                     None
                 };
@@ -203,36 +257,18 @@ impl SecretStore {
         self.load_account_inner(namespace)
     }
 
-    fn load_account_optional_inner(
-        &self,
-        namespace: &Namespace,
-    ) -> Result<Option<AccountCredentials>, StorageError> {
-        match self.load_account_inner(namespace) {
-            Ok(c) => Ok(Some(c)),
-            Err(StorageError::SecretNotFound(_)) => Ok(None),
-            Err(e) => Err(e),
-        }
-    }
-
     fn load_account_inner(
         &self,
         namespace: &Namespace,
     ) -> Result<AccountCredentials, StorageError> {
         match self.status.active_backend {
             SecretBackendKind::OsKeyring => {
-                let entry = Self::keyring_entry(&self.keyring_user("account", namespace.as_str()))?;
-                match entry.get_secret() {
-                    Ok(bytes) => {
-                        let bytes = Zeroizing::new(bytes);
-                        let dto: AccountCredentialsDto = serde_json::from_slice(&bytes)
-                            .map_err(|e| StorageError::VaultCorrupted(e.to_string()))?;
-                        dto.into_domain()
-                    }
-                    Err(keyring::Error::NoEntry) => {
-                        Err(StorageError::SecretNotFound(namespace.to_string()))
-                    }
-                    Err(e) => Err(StorageError::SecretStoreUnavailable(e.to_string())),
-                }
+                let Some(bytes) = self.load_keyring_account_raw(namespace)? else {
+                    return Err(StorageError::SecretNotFound(namespace.to_string()));
+                };
+                let dto: AccountCredentialsDto = serde_json::from_slice(&bytes)
+                    .map_err(|e| StorageError::VaultCorrupted(e.to_string()))?;
+                dto.into_domain()
             }
             SecretBackendKind::EncryptedFile => {
                 let mut vault = self.read_existing_vault_or_not_found(namespace)?;
@@ -248,7 +284,7 @@ impl SecretStore {
     pub(crate) fn delete_account_returning_previous(
         &self,
         namespace: &Namespace,
-    ) -> Result<Option<AccountCredentials>, StorageError> {
+    ) -> Result<Option<PreviousAccountPayload>, StorageError> {
         let _guard = self.lock.lock().unwrap_or_else(|p| p.into_inner());
         let _flock = self.lock_file_exclusive()?;
         self.delete_account_inner(namespace, true)
@@ -258,11 +294,12 @@ impl SecretStore {
         &self,
         namespace: &Namespace,
         return_prev: bool,
-    ) -> Result<Option<AccountCredentials>, StorageError> {
+    ) -> Result<Option<PreviousAccountPayload>, StorageError> {
         match self.status.active_backend {
             SecretBackendKind::OsKeyring => {
                 let prev = if return_prev {
-                    self.load_account_optional_inner(namespace)?
+                    self.load_keyring_account_raw(namespace)?
+                        .map(PreviousAccountPayload::Keyring)
                 } else {
                     None
                 };
@@ -277,13 +314,10 @@ impl SecretStore {
                 let mut vault = self.read_or_init_vault()?;
                 let removed = vault.accounts.remove(namespace.as_str());
                 let had_entry = removed.is_some();
-                let prev = if return_prev {
-                    removed
-                        .map(AccountCredentialsDto::into_domain)
-                        .transpose()?
-                } else {
-                    None
-                };
+                let prev = return_prev
+                    .then_some(removed)
+                    .flatten()
+                    .map(PreviousAccountPayload::Vault);
                 if had_entry {
                     self.write_vault(&vault)?;
                 }
@@ -383,7 +417,8 @@ impl SecretStore {
     }
 
     /// Purges both account credentials and serve auth tokens for `namespace`, returning any prior
-    /// values so a caller can roll back if a subsequent SQLite transaction fails.
+    /// raw payloads so a caller can roll back if a subsequent SQLite transaction fails without
+    /// ever blocking recovery on corrupted entries.
     pub(crate) fn purge_namespace_returning_previous(
         &self,
         namespace: &Namespace,
@@ -392,17 +427,15 @@ impl SecretStore {
         let _flock = self.lock_file_exclusive()?;
         match self.status.active_backend {
             SecretBackendKind::OsKeyring => {
-                let prev_token = match self.load_serve_token_inner(namespace) {
-                    Ok(tok) => Some(tok),
-                    Err(StorageError::SecretNotFound(_)) => None,
-                    Err(err) => return Err(err),
-                };
+                let prev_token = self
+                    .load_keyring_serve_token_raw(namespace)?
+                    .map(PreviousServeTokenPayload::Keyring);
                 let prev_account = self.delete_account_inner(namespace, true)?;
                 if let Err(err) = Self::keyring_delete_entry(
                     &self.keyring_user("serve_token", namespace.as_str()),
                 ) {
-                    if let Some(ref account) = prev_account {
-                        let _ = self.store_account_inner(account, false);
+                    if let Some(account) = prev_account {
+                        let _ = self.restore_account_inner(namespace, Some(account));
                     }
                     return Err(err);
                 }
@@ -419,13 +452,11 @@ impl SecretStore {
                 let prev_account = vault
                     .accounts
                     .remove(namespace.as_str())
-                    .map(AccountCredentialsDto::into_domain)
-                    .transpose()?;
+                    .map(PreviousAccountPayload::Vault);
                 let prev_token = vault
                     .serve_tokens
                     .remove(namespace.as_str())
-                    .map(|raw| ServeAuthToken::from_zeroizing(raw.into_zeroizing()))
-                    .transpose()?;
+                    .map(PreviousServeTokenPayload::Vault);
                 if prev_account.is_some() || prev_token.is_some() {
                     self.write_vault(&vault)?;
                 }
@@ -449,27 +480,25 @@ impl SecretStore {
         let _flock = self.lock_file_exclusive()?;
         match self.status.active_backend {
             SecretBackendKind::OsKeyring => {
-                if let Some(ref account) = prev.account {
-                    self.store_account_inner(account, false)?;
+                if let Some(account) = prev.account {
+                    self.restore_account_inner(namespace, Some(account))?;
                 }
-                if let Some(ref token) = prev.serve_token {
-                    self.store_serve_token_inner(namespace, token)?;
+                if let Some(PreviousServeTokenPayload::Keyring(pw)) = prev.serve_token {
+                    Self::keyring_entry(&self.keyring_user("serve_token", namespace.as_str()))?
+                        .set_password(&pw)
+                        .map_err(|e| StorageError::SecretStoreUnavailable(e.to_string()))?;
                 }
                 Ok(())
             }
             SecretBackendKind::EncryptedFile => {
                 let mut vault = self.read_or_init_vault()?;
-                if let Some(ref account) = prev.account {
-                    vault.accounts.insert(
-                        namespace.as_str().to_string(),
-                        AccountCredentialsDto::from_domain(account),
-                    );
+                if let Some(PreviousAccountPayload::Vault(dto)) = prev.account {
+                    vault.accounts.insert(namespace.as_str().to_string(), dto);
                 }
-                if let Some(ref token) = prev.serve_token {
-                    vault.serve_tokens.insert(
-                        namespace.as_str().to_string(),
-                        SecretString::new(token.as_str().to_string()),
-                    );
+                if let Some(PreviousServeTokenPayload::Vault(tok)) = prev.serve_token {
+                    vault
+                        .serve_tokens
+                        .insert(namespace.as_str().to_string(), tok);
                 }
                 self.write_vault(&vault)
             }
@@ -536,5 +565,80 @@ impl SecretStore {
             self.keyring_index_write(&list)?;
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeMap;
+
+    use super::*;
+
+    #[test]
+    fn corrupt_existing_vault_entry_does_not_block_purge_or_overwrite() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let store =
+            SecretStore::open(dir.path(), SecretBackendMode::EncryptedFileOnly).expect("open");
+        let ns = Namespace::new("broken").expect("ns");
+
+        // Seed a vault containing a corrupted auth key (bad base64) and an empty serve token.
+        let mut vault = store.read_or_init_vault().expect("read empty vault");
+        vault.accounts.insert(
+            ns.as_str().to_string(),
+            AccountCredentialsDto {
+                namespace: ns.as_str().to_string(),
+                user_id: Some(42),
+                app_id: 1,
+                app_hash: "hash".to_string(),
+                app_kind: "builtin".to_string(),
+                dc_auth_keys_b64: BTreeMap::from([(1, "!!!bad-b64!!!".to_string())]),
+                proxy_password: None,
+            },
+        );
+        vault
+            .serve_tokens
+            .insert(ns.as_str().to_string(), SecretString::new("   ".into()));
+        store.write_vault(&vault).expect("write corrupt vault");
+
+        // Normal load fails with VaultCorrupted...
+        assert!(matches!(
+            store.load_account(&ns),
+            Err(StorageError::VaultCorrupted(_))
+        ));
+
+        // ...but purge_namespace_returning_previous succeeds and allows clean rollback.
+        let purged = store
+            .purge_namespace_returning_previous(&ns)
+            .expect("purge must not fail on corrupt prior entry");
+        assert!(matches!(
+            store.load_account(&ns),
+            Err(StorageError::SecretNotFound(_))
+        ));
+        store
+            .restore_namespace_secrets(&ns, purged)
+            .expect("restore raw corrupt entry");
+        assert!(matches!(
+            store.load_account(&ns),
+            Err(StorageError::VaultCorrupted(_))
+        ));
+
+        // Overwrite via store_account_returning_previous also recovers the namespace cleanly.
+        let replacement = AccountCredentials {
+            namespace: ns.clone(),
+            user_id: Some(77),
+            app_id: 1,
+            app_hash: Zeroizing::new("hash".to_string()),
+            app_kind: "builtin".to_string(),
+            dc_auth_keys: BTreeMap::from([(1, Zeroizing::new([9u8; 256]))]),
+            proxy_password: None,
+        };
+        let prev = store
+            .store_account_returning_previous(&replacement)
+            .expect("overwrite must not fail on corrupt prior entry");
+        assert!(prev.is_some());
+        assert_eq!(
+            store.load_account(&ns).expect("load fixed").user_id,
+            Some(77)
+        );
     }
 }

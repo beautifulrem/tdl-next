@@ -1,3 +1,5 @@
+use std::fs::File;
+use std::io::Read as _;
 use std::path::Path;
 
 use argon2::{Algorithm, Argon2, Params, Version};
@@ -18,6 +20,44 @@ use crate::fs_sec::{
     reject_symlink_entry, verify_strict_existing_file,
 };
 
+const MAX_VAULT_FILE_BYTES: usize = 16 * 1024 * 1024;
+
+fn read_strict_bounded_file(
+    path: &Path,
+    max_bytes: usize,
+    label: &str,
+) -> Result<Zeroizing<Vec<u8>>, StorageError> {
+    verify_strict_existing_file(path)?;
+    let file = File::open(path)?;
+    let fd_meta = file.metadata()?;
+    if !fd_meta.is_file() {
+        return Err(StorageError::UnsafePath(format!(
+            "path '{}' is not a regular file",
+            path.display()
+        )));
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        let mode = fd_meta.permissions().mode() & 0o777;
+        if (mode & 0o077) != 0 {
+            return Err(StorageError::InsecurePermissions {
+                path: path.display().to_string(),
+                detail: format!("mode {mode:04o} exposes group/world access (expected 0600)"),
+            });
+        }
+    }
+    let mut raw = Zeroizing::new(Vec::new());
+    file.take((max_bytes as u64).saturating_add(1))
+        .read_to_end(&mut raw)?;
+    if raw.len() > max_bytes {
+        return Err(StorageError::VaultCorrupted(format!(
+            "{label} exceeds {max_bytes} byte limit"
+        )));
+    }
+    Ok(raw)
+}
+
 impl SecretStore {
     pub(super) fn read_existing_vault_or_not_found(
         &self,
@@ -34,8 +74,7 @@ impl SecretStore {
         if !path_exists_non_symlink(&self.vault_path)? {
             return Ok(VaultPayload::default());
         }
-        verify_strict_existing_file(&self.vault_path)?;
-        let raw = std::fs::read(&self.vault_path)?;
+        let raw = read_strict_bounded_file(&self.vault_path, MAX_VAULT_FILE_BYTES, "vault.enc")?;
         if raw.len() < VAULT_HEADER_LEN + 16 {
             return Err(StorageError::VaultCorrupted(
                 "vault file truncated".to_string(),
@@ -132,8 +171,7 @@ impl SecretStore {
                 "vault.key missing while vault.enc exists".to_string(),
             ));
         }
-        verify_strict_existing_file(&self.vault_key_path)?;
-        let raw = Zeroizing::new(std::fs::read(&self.vault_key_path)?);
+        let raw = read_strict_bounded_file(&self.vault_key_path, 32, "vault.key")?;
         if raw.len() != 32 {
             return Err(StorageError::VaultCorrupted(format!(
                 "invalid vault.key length {} (expected 32)",

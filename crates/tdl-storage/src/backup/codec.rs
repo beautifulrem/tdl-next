@@ -94,8 +94,15 @@ impl BackupManager {
         if n == 8 && has_encrypted_backup_magic(&prefix) {
             decrypt_and_decompress(&mut file, &prefix, passphrase, cap_bytes)
         } else {
+            let max_compressed =
+                zstd::compress_bound(cap_bytes).max(cap_bytes.saturating_add(1024));
+            if file.metadata()?.len() > max_compressed as u64 {
+                return Err(StorageError::BackupTooLarge {
+                    limit_bytes: cap_bytes,
+                });
+            }
             file.seek(SeekFrom::Start(0))?;
-            decompress_bounded_zstd(file, cap_bytes)
+            decompress_bounded_zstd(file.take(max_compressed as u64), cap_bytes)
         }
     }
 

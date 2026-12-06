@@ -242,7 +242,10 @@ impl BackupManager {
         let rt = tokio::runtime::Handle::current();
         run_secret_blocking(move || {
             let mut report = RecoverReport::default();
-            let mut rollback_snapshots: Vec<(Namespace, Option<AccountCredentials>)> = Vec::new();
+            let mut rollback_snapshots: Vec<(
+                Namespace,
+                Option<crate::secrets::PreviousAccountPayload>,
+            )> = Vec::new();
             let mut prepared_items: Vec<PreparedNamespaceImport> = Vec::with_capacity(staged.len());
 
             for item in staged {
@@ -509,7 +512,7 @@ fn resolve_profile_and_credentials(
 
 fn rollback_secrets(
     secrets: &SecretStore,
-    snapshots: Vec<(Namespace, Option<AccountCredentials>)>,
+    snapshots: Vec<(Namespace, Option<crate::secrets::PreviousAccountPayload>)>,
 ) {
     for (ns, prev) in snapshots.into_iter().rev() {
         if let Err(rb_err) = secrets.restore_account(&ns, prev) {
