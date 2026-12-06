@@ -341,7 +341,10 @@ impl TdlSession {
     }
 
     pub(crate) fn absorb_tl_config(&self, config: &tl::types::Config) {
-        let parsed = extract_dc_options(config);
+        self.absorb_dc_options(&extract_dc_options(config));
+    }
+
+    fn absorb_dc_options(&self, parsed: &[DcOptionInfo]) {
         let mut guard = self.write_state();
         let inner = &mut *guard;
         let mut primary_v4 = HashMap::new();
@@ -368,7 +371,7 @@ impl TdlSession {
                         auth_key: None,
                     });
                 entry.ipv4 = v4;
-                if entry.ipv6.ip().is_unspecified() {
+                if entry.ipv6.ip().is_unspecified() || entry.ipv6.ip().to_ipv4_mapped().is_some() {
                     entry.ipv6 = SocketAddrV6::new(v4.ip().to_ipv6_mapped(), v4.port(), 0, 0);
                 }
             }

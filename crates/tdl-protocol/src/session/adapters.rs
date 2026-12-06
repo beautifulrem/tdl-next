@@ -365,4 +365,72 @@ mod tests {
             .expect("lane set_dc_option");
         assert_eq!(session.auth_key(2), Some(key));
     }
+
+    #[test]
+    fn absorb_dc_options_updates_ipv4_mapped_fallback_without_clobbering_real_ipv6() {
+        let session = TdlSession::new(2);
+        let old_v4: std::net::SocketAddrV4 = "149.154.167.50:443".parse().expect("old v4");
+        let new_v4: std::net::SocketAddrV4 = "149.154.167.99:443".parse().expect("new v4");
+        let real_v6: std::net::SocketAddrV6 = "[2001:67c:4e8:f002::a]:443".parse().expect("v6");
+
+        // DC 9 starts with an IPv4-only config (ipv6 becomes ::ffff:old_v4).
+        session.absorb_dc_options(&[super::super::DcOptionInfo {
+            id: 9,
+            addr: SocketAddr::V4(old_v4),
+            media_only: false,
+            tcpo_only: false,
+            cdn: false,
+            is_static: false,
+        }]);
+        let before = session
+            .adapter()
+            .dc_option(9)
+            .expect("dc9 result")
+            .expect("dc9 before");
+        assert_eq!(before.ipv4, old_v4);
+        assert_eq!(before.ipv6.ip().to_ipv4_mapped(), Some(*old_v4.ip()));
+
+        // Rotating DC 9's IPv4 without a real IPv6 must refresh the mapped fallback too.
+        session.absorb_dc_options(&[super::super::DcOptionInfo {
+            id: 9,
+            addr: SocketAddr::V4(new_v4),
+            media_only: false,
+            tcpo_only: false,
+            cdn: false,
+            is_static: false,
+        }]);
+        let after = session
+            .adapter()
+            .dc_option(9)
+            .expect("dc9 result")
+            .expect("dc9 after");
+        assert_eq!(after.ipv4, new_v4);
+        assert_eq!(after.ipv6.ip().to_ipv4_mapped(), Some(*new_v4.ip()));
+        assert_eq!(after.ipv6.port(), new_v4.port());
+
+        // Once DC 9 learns a genuine IPv6 address, later IPv4-only updates preserve it.
+        session.absorb_dc_options(&[super::super::DcOptionInfo {
+            id: 9,
+            addr: SocketAddr::V6(real_v6),
+            media_only: false,
+            tcpo_only: false,
+            cdn: false,
+            is_static: false,
+        }]);
+        session.absorb_dc_options(&[super::super::DcOptionInfo {
+            id: 9,
+            addr: SocketAddr::V4(old_v4),
+            media_only: false,
+            tcpo_only: false,
+            cdn: false,
+            is_static: false,
+        }]);
+        let dual = session
+            .adapter()
+            .dc_option(9)
+            .expect("dc9 result")
+            .expect("dc9 dual");
+        assert_eq!(dual.ipv4, old_v4);
+        assert_eq!(dual.ipv6, real_v6);
+    }
 }
