@@ -74,23 +74,23 @@ pub(crate) fn sanitize_disposition_filename(raw_name: &str) -> String {
     if trimmed.is_empty() || trimmed == "." || trimmed == ".." {
         return "download.bin".to_string();
     }
-    cap_filename_utf8(
-        neutralize_filename_param(trimmed),
-        MAX_DISPOSITION_FILENAME_BYTES,
-    )
+    let capped = cap_filename_utf8(trimmed.to_string(), MAX_DISPOSITION_FILENAME_BYTES);
+    neutralize_filename_param(&capped)
 }
 
 fn neutralize_filename_param(input: &str) -> String {
-    let mut out = input.to_string();
-    loop {
-        let lower = out.to_ascii_lowercase();
-        let Some(pos) = lower.find("filename=") else {
-            break;
-        };
-        let eq_idx = pos + "filename".len();
-        out.replace_range(eq_idx..=eq_idx, "_");
+    const NEEDLE: &[u8] = b"filename=";
+    let mut bytes = input.as_bytes().to_vec();
+    let mut i = 0;
+    while i + NEEDLE.len() <= bytes.len() {
+        if bytes[i..i + NEEDLE.len()].eq_ignore_ascii_case(NEEDLE) {
+            bytes[i + NEEDLE.len() - 1] = b'_';
+            i += NEEDLE.len();
+        } else {
+            i += 1;
+        }
     }
-    out
+    String::from_utf8(bytes).unwrap_or_else(|_| "download.bin".to_string())
 }
 
 /// Builds a sanitized `Content-Disposition: attachment; filename="..."` (plus optional RFC 5987
@@ -325,6 +325,12 @@ mod tests {
                 .expect("valid HeaderValue")
                 .contains("filename*=UTF-8''")
         );
+
+        let repeated = "FILENAME=".repeat(5_000);
+        let cd = content_disposition_attachment(&repeated);
+        let cd_str = cd.to_str().expect("valid HeaderValue");
+        assert_eq!(cd_str.to_ascii_lowercase().matches("filename=").count(), 1);
+        assert!(cd_str.len() <= 300);
 
         assert_eq!(
             sanitize_content_type("text/plain\r\nX-Evil: 1")

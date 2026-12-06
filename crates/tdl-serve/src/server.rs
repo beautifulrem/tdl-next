@@ -48,6 +48,9 @@ pub struct ServeHandle {
     stop_tx: watch::Sender<bool>,
     accept_task: JoinHandle<()>,
     request_cancel: CancelToken,
+    in_flight_sem: Arc<Semaphore>,
+    max_in_flight: usize,
+    shutdown_grace_timeout: std::time::Duration,
     takeout_lease: Option<TakeoutLease>,
 }
 
@@ -87,6 +90,16 @@ impl ServeHandle {
         let _ = self.stop_tx.send(true);
         let _ = self.accept_task.await;
         self.request_cancel.cancel();
+
+        // Wait briefly for detached range-stream producer tasks holding `in_flight_sem`
+        // permits to exit before finishing any active takeout session.
+        if let Ok(all_permits) = u32::try_from(self.max_in_flight) {
+            let _ = tokio::time::timeout(
+                self.shutdown_grace_timeout,
+                self.in_flight_sem.acquire_many(all_permits),
+            )
+            .await;
+        }
 
         if let Some(lease) = self.takeout_lease {
             lease.finish(true).await?;
@@ -176,6 +189,7 @@ async fn start_serve_internal(
         }
         hasher.finalize().into()
     };
+    let in_flight_sem = Arc::new(Semaphore::new(config.limits.max_in_flight_requests));
     let state = Arc::new(ServerState {
         engine,
         allowlist: allowlist.clone(),
@@ -184,7 +198,7 @@ async fn start_serve_internal(
         boundary_seq: AtomicU64::new(1),
         cache: ServerChunkCache::new(config.limits.max_cache_bytes),
         readers: ReaderRegistry::default(),
-        in_flight_sem: Arc::new(Semaphore::new(config.limits.max_in_flight_requests)),
+        in_flight_sem: Arc::clone(&in_flight_sem),
         config: config.clone(),
         request_cancel: request_cancel.clone(),
         takeout_id,
@@ -205,6 +219,9 @@ async fn start_serve_internal(
         stop_tx,
         accept_task,
         request_cancel,
+        in_flight_sem,
+        max_in_flight: config.limits.max_in_flight_requests,
+        shutdown_grace_timeout: config.timeouts.shutdown_grace_timeout,
         takeout_lease,
     })
 }
@@ -246,6 +263,18 @@ async fn accept_loop(
             Err(err) => {
                 tracing::debug!(error = %err, "tdl-serve accept error");
                 drop(permit);
+                if !matches!(
+                    err.kind(),
+                    std::io::ErrorKind::ConnectionAborted
+                        | std::io::ErrorKind::ConnectionReset
+                        | std::io::ErrorKind::Interrupted
+                ) {
+                    tokio::select! {
+                        _ = stop_rx.wait_for(|&stopped| stopped) => break,
+                        () = request_cancel.cancelled() => break,
+                        () = tokio::time::sleep(std::time::Duration::from_millis(50)) => {}
+                    }
+                }
                 continue;
             }
         };
@@ -480,7 +509,7 @@ fn plan_media_response(
             },
             RangeOutcome::Multiple(ranges) => {
                 let (multipart_ct, total_body_len, parts, epilogue) =
-                    build_multipart_spec(state, &content_type, total_size, ranges);
+                    build_multipart_spec(state, &content_type, total_size, ranges)?;
                 MediaResponsePlan {
                     status: StatusCode::PARTIAL_CONTENT,
                     content_type: multipart_ct,
@@ -587,7 +616,7 @@ fn build_multipart_spec(
     content_type: &http::HeaderValue,
     total_size: u64,
     ranges: Vec<ByteRange>,
-) -> (http::HeaderValue, u64, MultipartParts, Bytes) {
+) -> Option<(http::HeaderValue, u64, MultipartParts, Bytes)> {
     let boundary = state.next_multipart_boundary();
     let part_ct = content_type.to_str().unwrap_or("application/octet-stream");
     let mut parts = Vec::with_capacity(ranges.len());
@@ -599,14 +628,14 @@ fn build_multipart_spec(
             range.start, range.end_inclusive
         );
         total_body_len = total_body_len
-            .saturating_add(prefix.len() as u64)
-            .saturating_add(range.len());
+            .checked_add(prefix.len() as u64)?
+            .checked_add(range.len())?;
         parts.push((Bytes::from(prefix), range));
     }
     let epilogue = Bytes::from(format!("\r\n--{boundary}--\r\n"));
-    total_body_len = total_body_len.saturating_add(epilogue.len() as u64);
+    total_body_len = total_body_len.checked_add(epilogue.len() as u64)?;
     let multipart_ct =
         http::HeaderValue::from_str(&format!("multipart/byteranges; boundary={boundary}"))
             .unwrap_or_else(|_| http::HeaderValue::from_static("multipart/byteranges"));
-    (multipart_ct, total_body_len, parts, epilogue)
+    Some((multipart_ct, total_body_len, parts, epilogue))
 }

@@ -287,7 +287,7 @@ async fn stream_range_slice(
         let mut local_off = rel_start;
         let local_end = rel_start + slice_len;
         while local_off < local_end {
-            let piece_end = (local_off + chunk_limit).min(local_end);
+            let piece_end = local_off.saturating_add(chunk_limit).min(local_end);
             let piece = block_bytes.slice(local_off..piece_end);
             if !send_frame(tx, piece, stream_cancel).await {
                 return Ok(());

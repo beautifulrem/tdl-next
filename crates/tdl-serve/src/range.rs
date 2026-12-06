@@ -77,10 +77,10 @@ pub(crate) fn parse_range_header(
         _ => {
             let total_requested = satisfiable
                 .iter()
-                .fold(0u64, |acc, r| acc.saturating_add(r.len()));
-            let max_amplified = total_size
+                .fold(0u128, |acc, r| acc.saturating_add(u128::from(r.len())));
+            let max_amplified = u128::from(total_size)
                 .saturating_mul(2)
-                .max(MIN_AMPLIFICATION_FLOOR_BYTES);
+                .max(u128::from(MIN_AMPLIFICATION_FLOOR_BYTES));
             if total_requested > max_amplified {
                 return RangeOutcome::Unsatisfiable;
             }
@@ -163,6 +163,13 @@ mod tests {
             parse_range_header(Some("bytes=0-1023,4096-8191"), hundred_mib, 16),
             RangeOutcome::Multiple(_)
         ));
+
+        // Huge total_size > u64::MAX / 2 must not saturate u64 amplification check.
+        let huge = (u64::MAX / 2) + 1024;
+        assert_eq!(
+            parse_range_header(Some("bytes=0-,0-,0-"), huge, 16),
+            RangeOutcome::Unsatisfiable
+        );
     }
 
     #[test]
