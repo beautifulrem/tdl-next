@@ -22,7 +22,7 @@ pub use duration::parse_go_duration;
 pub const DEFAULT_DL_TEMPLATE: &str = "{{ .DialogID }}_{{ .MessageID }}_{{ filenamify .FileName }}";
 
 /// Maximum custom CA PEM bundle size accepted by config, update, and doctor probes.
-pub const MAX_CUSTOM_CA_PEM_BYTES: usize = 1024 * 1024;
+const MAX_CUSTOM_CA_PEM_BYTES: usize = 1024 * 1024;
 
 /// Reads a custom CA PEM bundle from a regular file, rejecting special files and oversized inputs.
 pub fn read_bounded_ca_pem(path: &Path) -> std::io::Result<Vec<u8>> {
@@ -60,7 +60,21 @@ pub fn redact_url_credentials(raw: &str) -> String {
             let _ = parsed.set_password(None);
             parsed.to_string()
         }
-        _ => raw.to_string(),
+        Ok(_) => raw.to_string(),
+        Err(_) => {
+            if let Some(scheme_end) = raw.find("://") {
+                let auth_start = scheme_end + 3;
+                let rest = &raw[auth_start..];
+                let auth_end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+                if let Some(at_pos) = rest[..auth_end].rfind('@') {
+                    let mut out = String::with_capacity(raw.len() - at_pos - 1);
+                    out.push_str(&raw[..auth_start]);
+                    out.push_str(&rest[at_pos + 1..]);
+                    return out;
+                }
+            }
+            raw.to_string()
+        }
     }
 }
 
@@ -599,11 +613,15 @@ fn default_data_dir() -> PathBuf {
         .unwrap_or_else(|| PathBuf::from(".tdl-next"))
 }
 
-pub(crate) fn home_dir() -> Option<PathBuf> {
-    std::env::var_os("HOME")
-        .or_else(|| std::env::var_os("USERPROFILE"))
+fn home_dir_from(get: impl Fn(&str) -> Option<std::ffi::OsString>) -> Option<PathBuf> {
+    get("HOME")
         .filter(|s| !s.is_empty())
+        .or_else(|| get("USERPROFILE").filter(|s| !s.is_empty()))
         .map(PathBuf::from)
+}
+
+pub(crate) fn home_dir() -> Option<PathBuf> {
+    home_dir_from(|k| std::env::var_os(k))
 }
 
 /// Parses a boolean `TDLN_*` value: `1`/`true`/`yes`/`on` or `0`/`false`/`no`/`off`,

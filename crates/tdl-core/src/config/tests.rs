@@ -190,23 +190,56 @@ fn proxy_ca_precedence_order_independence_and_harness_envs() {
         } if bytes == b"FALLBACK_CA_BYTES"
     ));
 
-    // 3. Rejects invalid update_base_url (redacting credentials) and invalid mtproto_endpoint.
-    let bad_url_env: HashMap<&str, String> = HashMap::from([(
-        "TDLN_UPDATE_BASE_URL",
-        "ftp://alice:s3cret@bad.example/rel".to_string(),
-    )]);
-    let mut bad_cfg = AppConfig::default();
-    let url_err = bad_cfg
-        .apply_env_with(|k| bad_url_env.get(k).cloned())
-        .expect_err("ftp scheme must fail");
-    let url_err_msg = url_err.to_string();
-    assert!(!url_err_msg.contains("alice") && !url_err_msg.contains("s3cret"));
+    // 3. Rejects invalid update_base_url (redacting credentials on both valid and malformed URLs)
+    // and invalid mtproto_endpoint.
+    for raw_url in [
+        "ftp://alice:s3cret@bad.example/rel",
+        "https://alice:s3cret@bad host:99999/rel",
+        "https://alice:p@ss@host:badport/rel",
+        "https://alice:s3cret@[::1/rel",
+    ] {
+        let bad_url_env: HashMap<&str, String> =
+            HashMap::from([("TDLN_UPDATE_BASE_URL", raw_url.to_string())]);
+        let mut bad_cfg = AppConfig::default();
+        let url_err = bad_cfg
+            .apply_env_with(|k| bad_url_env.get(k).cloned())
+            .expect_err("invalid update_base_url must fail");
+        let url_err_msg = url_err.to_string();
+        assert!(
+            !url_err_msg.contains("alice")
+                && !url_err_msg.contains("s3cret")
+                && !url_err_msg.contains("p@ss"),
+            "leaked credentials for {raw_url}: {url_err_msg}"
+        );
+    }
+    assert_eq!(
+        redact_url_credentials("https://bad host/path?email=user@example.com"),
+        "https://bad host/path?email=user@example.com"
+    );
     let dbg_cfg = AppConfig {
-        update_base_url: Some("https://bob:hunter2@updates.example/rel".to_string()),
+        update_base_url: Some("https://bob:hunter2@bad host:badport/rel".to_string()),
         ..AppConfig::default()
     };
     let dbg = format!("{dbg_cfg:?}");
     assert!(!dbg.contains("bob") && !dbg.contains("hunter2"), "{dbg}");
+
+    // Empty HOME falls back to non-empty USERPROFILE.
+    assert_eq!(
+        home_dir_from(|k| match k {
+            "HOME" => Some(std::ffi::OsString::new()),
+            "USERPROFILE" => Some(std::ffi::OsString::from("/fallback/profile")),
+            _ => None,
+        }),
+        Some(PathBuf::from("/fallback/profile"))
+    );
+    assert_eq!(
+        home_dir_from(|k| match k {
+            "HOME" => Some(std::ffi::OsString::new()),
+            "USERPROFILE" => Some(std::ffi::OsString::new()),
+            _ => None,
+        }),
+        None
+    );
 
     // 4. Rejects non-file and oversized custom CA PEM paths.
     assert!(read_bounded_ca_pem(dir.path()).is_err());
@@ -217,7 +250,7 @@ fn proxy_ca_precedence_order_independence_and_harness_envs() {
     let bad_ep_env: HashMap<&str, String> =
         HashMap::from([("TDLN_MTPROTO_ENDPOINT", "not-an-addr".to_string())]);
     assert!(
-        bad_cfg
+        AppConfig::default()
             .apply_env_with(|k| bad_ep_env.get(k).cloned())
             .is_err()
     );
