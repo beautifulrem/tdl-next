@@ -1,13 +1,10 @@
 use std::fs::File;
-use std::net::IpAddr;
-use std::sync::{Arc, OnceLock};
+use std::net::{IpAddr, Ipv4Addr};
 use std::time::Duration;
 
 use futures_util::StreamExt;
-use rustls_pki_types::CertificateDer;
-use rustls_pki_types::pem::PemObject as _;
 use sha2::{Digest as _, Sha256};
-use tdl_protocol::{ProxyConfig, encode_hex_lower};
+use tdl_protocol::{ProtocolError, ProxyConfig, build_tls_client_config, encode_hex_lower};
 use tokio::io::AsyncWriteExt;
 use url::Url;
 
@@ -21,31 +18,40 @@ pub(super) fn has_custom_update_base(app: &AppConfig, override_base: Option<&str
     override_base.is_some_and(|s| !s.trim().is_empty()) || app.update_base_url.is_some()
 }
 
+fn is_disallowed_ipv4(v4: Ipv4Addr) -> bool {
+    let oct = v4.octets();
+    v4.is_loopback()
+        || v4.is_private()
+        || v4.is_link_local()
+        || v4.is_unspecified()
+        || v4.is_broadcast()
+        || v4.is_multicast()
+        || oct[0] == 0
+        || (oct[0] == 100 && (oct[1] & 0xc0) == 64) // CGNAT 100.64.0.0/10 (RFC 6598)
+        || oct[0] >= 240 // reserved (240.0.0.0/4)
+}
+
 fn is_disallowed_update_host(url: &Url) -> bool {
     let Some(host) = url.host_str() else {
         return true;
     };
-    let clean = host.trim_matches(['[', ']']);
-    if clean.eq_ignore_ascii_case("localhost") || clean.ends_with(".localhost") {
+    let clean = host.trim_matches(['[', ']']).trim_end_matches('.');
+    if clean.is_empty()
+        || clean.eq_ignore_ascii_case("localhost")
+        || clean.to_ascii_lowercase().ends_with(".localhost")
+    {
         return true;
     }
     if let Ok(ip) = clean.parse::<IpAddr>() {
         return match ip {
-            IpAddr::V4(v4) => {
-                v4.is_loopback()
-                    || v4.is_private()
-                    || v4.is_link_local()
-                    || v4.is_unspecified()
-                    || v4.is_broadcast()
-            }
+            IpAddr::V4(v4) => is_disallowed_ipv4(v4),
             IpAddr::V6(v6) => {
                 v6.is_loopback()
                     || v6.is_unspecified()
                     || v6.is_unicast_link_local()
                     || v6.is_unique_local()
-                    || v6
-                        .to_ipv4_mapped()
-                        .is_some_and(|v4| v4.is_loopback() || v4.is_private() || v4.is_link_local())
+                    || v6.is_multicast()
+                    || v6.to_ipv4_mapped().is_some_and(is_disallowed_ipv4)
             }
         };
     }
@@ -73,28 +79,6 @@ pub(super) fn parse_and_validate_asset_url(
     Ok(url)
 }
 
-static UPDATE_NATIVE_ROOTS: OnceLock<Arc<rustls::RootCertStore>> = OnceLock::new();
-
-fn init_update_native_roots() -> Arc<rustls::RootCertStore> {
-    Arc::clone(UPDATE_NATIVE_ROOTS.get_or_init(|| {
-        let mut store = rustls::RootCertStore::empty();
-        let native = rustls_native_certs::load_native_certs();
-        for cert in native.certs {
-            let _ = store.add(cert);
-        }
-        Arc::new(store)
-    }))
-}
-
-async fn load_update_native_roots() -> Result<Arc<rustls::RootCertStore>, EngineError> {
-    if let Some(cached) = UPDATE_NATIVE_ROOTS.get() {
-        return Ok(Arc::clone(cached));
-    }
-    tokio::task::spawn_blocking(init_update_native_roots)
-        .await
-        .map_err(|e| EngineError::Io(format!("native TLS root loader panicked: {e}")))
-}
-
 pub(super) async fn build_update_http_client(
     app: &AppConfig,
     allow_custom_base: bool,
@@ -109,8 +93,6 @@ pub(super) async fn build_update_http_client(
             "disabling TLS verification for HTTPS proxy is forbidden".to_string(),
         ));
     }
-
-    let native_roots = load_update_native_roots().await?;
 
     let mut custom_pem: Option<Vec<u8>> = match &app.proxy {
         ProxyConfig::HttpConnect {
@@ -130,41 +112,13 @@ pub(super) async fn build_update_http_client(
             ))
         })?);
     }
-    let root_store_arc: Arc<rustls::RootCertStore> = if let Some(pem_bytes) = custom_pem {
-        let mut root_store = (*native_roots).clone();
-        let mut added = 0usize;
-        for cert_res in CertificateDer::pem_slice_iter(&pem_bytes) {
-            let cert = cert_res.map_err(|e| {
-                EngineError::InvalidInput(format!("invalid custom CA PEM certificate: {e}"))
-            })?;
-            root_store.add(cert).map_err(|e| {
-                EngineError::InvalidInput(format!("failed to trust custom CA certificate: {e}"))
-            })?;
-            added += 1;
-        }
-        if added == 0 {
-            return Err(EngineError::InvalidInput(
-                "custom CA PEM contained zero certificates".to_string(),
-            ));
-        }
-        Arc::new(root_store)
-    } else {
-        native_roots
-    };
 
-    if root_store_arc.is_empty() {
-        return Err(EngineError::Protocol(
-            "no trusted TLS root certificates available for self-update".to_string(),
-        ));
-    }
-
-    let tls_cfg = rustls::ClientConfig::builder_with_provider(Arc::new(
-        rustls::crypto::ring::default_provider(),
-    ))
-    .with_safe_default_protocol_versions()
-    .map_err(|e| EngineError::Protocol(format!("rustls TLS version setup failed: {e}")))?
-    .with_root_certificates(root_store_arc)
-    .with_no_client_auth();
+    let tls_cfg = build_tls_client_config(custom_pem.as_deref())
+        .await
+        .map_err(|e| match e {
+            ProtocolError::InvalidInput(msg) => EngineError::InvalidInput(msg),
+            other => EngineError::Protocol(other.to_string()),
+        })?;
 
     let redirect_policy = reqwest::redirect::Policy::custom(move |attempt| {
         if attempt.previous().len() >= 10 {
@@ -341,15 +295,37 @@ fn should_send_github_token(url: &Url) -> bool {
             .is_some_and(|h| h.eq_ignore_ascii_case("api.github.com"))
 }
 
+async fn send_update_get(
+    req: reqwest::RequestBuilder,
+    url: &Url,
+    kind: &str,
+    cancel: &CancelToken,
+) -> Result<reqwest::Response, EngineError> {
+    if cancel.is_cancelled() {
+        return Err(EngineError::Canceled);
+    }
+    let resp = tokio::select! {
+        r = req.send() => r.map_err(|e| EngineError::Protocol(format!("{kind} request '{url}' failed: {e}")))?,
+        () = cancel.cancelled() => return Err(EngineError::Canceled),
+    };
+    let status = resp.status();
+    if status == reqwest::StatusCode::NOT_FOUND {
+        return Err(EngineError::NotFound(format!("{kind} not found at {url}")));
+    }
+    if !status.is_success() {
+        return Err(EngineError::Protocol(format!(
+            "{kind} request '{url}' returned HTTP {status}"
+        )));
+    }
+    Ok(resp)
+}
+
 pub(super) async fn fetch_release_metadata<T: serde::de::DeserializeOwned>(
     client: &reqwest::Client,
     url: &Url,
     github_token: Option<&str>,
     cancel: &CancelToken,
 ) -> Result<T, EngineError> {
-    if cancel.is_cancelled() {
-        return Err(EngineError::Canceled);
-    }
     let mut req = client
         .get(url.clone())
         .header(reqwest::header::ACCEPT, "application/vnd.github+json")
@@ -361,21 +337,7 @@ pub(super) async fn fetch_release_metadata<T: serde::de::DeserializeOwned>(
         req = req.bearer_auth(tok.trim());
     }
 
-    let resp = tokio::select! {
-        r = req.send() => r.map_err(|e| EngineError::Protocol(format!("update metadata request failed: {e}")))?,
-        () = cancel.cancelled() => return Err(EngineError::Canceled),
-    };
-
-    let status = resp.status();
-    if status == reqwest::StatusCode::NOT_FOUND {
-        return Err(EngineError::NotFound(format!("release not found at {url}")));
-    }
-    if !status.is_success() {
-        return Err(EngineError::Protocol(format!(
-            "update metadata request returned HTTP {status}"
-        )));
-    }
-
+    let resp = send_update_get(req, url, "update metadata", cancel).await?;
     let body = read_bounded_response(resp, MAX_RELEASE_JSON_BYTES, cancel).await?;
     serde_json::from_slice::<T>(&body)
         .map_err(|e| EngineError::Protocol(format!("invalid release metadata JSON: {e}")))
@@ -387,24 +349,8 @@ pub(super) async fn download_bounded_bytes(
     max_bytes: usize,
     cancel: &CancelToken,
 ) -> Result<Vec<u8>, EngineError> {
-    if cancel.is_cancelled() {
-        return Err(EngineError::Canceled);
-    }
     let req = client.get(url.clone()).timeout(Duration::from_secs(30));
-    let resp = tokio::select! {
-        r = req.send() => r.map_err(|e| EngineError::Protocol(format!("download '{url}' failed: {e}")))?,
-        () = cancel.cancelled() => return Err(EngineError::Canceled),
-    };
-
-    let status = resp.status();
-    if status == reqwest::StatusCode::NOT_FOUND {
-        return Err(EngineError::NotFound(format!("asset not found at {url}")));
-    }
-    if !status.is_success() {
-        return Err(EngineError::Protocol(format!(
-            "asset request '{url}' returned HTTP {status}"
-        )));
-    }
+    let resp = send_update_get(req, url, "asset", cancel).await?;
     read_bounded_response(resp, max_bytes, cancel).await
 }
 
@@ -449,24 +395,7 @@ pub(super) async fn stream_download_and_hash(
     max_bytes: u64,
     cancel: &CancelToken,
 ) -> Result<String, EngineError> {
-    if cancel.is_cancelled() {
-        return Err(EngineError::Canceled);
-    }
-    let req = client.get(url.clone());
-    let resp = tokio::select! {
-        r = req.send() => r.map_err(|e| EngineError::Protocol(format!("archive download '{url}' failed: {e}")))?,
-        () = cancel.cancelled() => return Err(EngineError::Canceled),
-    };
-
-    let status = resp.status();
-    if status == reqwest::StatusCode::NOT_FOUND {
-        return Err(EngineError::NotFound(format!("archive not found at {url}")));
-    }
-    if !status.is_success() {
-        return Err(EngineError::Protocol(format!(
-            "archive download '{url}' returned HTTP {status}"
-        )));
-    }
+    let resp = send_update_get(client.get(url.clone()), url, "archive", cancel).await?;
     if let Some(len) = resp.content_length()
         && len > max_bytes
     {
@@ -505,4 +434,29 @@ pub(super) async fn stream_download_and_hash(
         .map_err(|e| EngineError::Io(format!("archive fsync task panicked: {e}")))??;
     let digest: [u8; 32] = hasher.finalize().into();
     Ok(encode_hex_lower(&digest))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ssrf_blocks_trailing_dot_localhost_cgnat_and_v4_mapped_specials() {
+        for blocked in [
+            "https://localhost./a",
+            "https://sub.LOCALHOST./a",
+            "https://100.64.0.1/a",
+            "https://224.0.0.1/a",
+            "https://240.0.0.1/a",
+            "https://[::ffff:0.0.0.0]/a",
+            "https://[::ffff:255.255.255.255]/a",
+            "https://[::ffff:100.64.0.5]/a",
+        ] {
+            assert!(
+                parse_and_validate_asset_url(blocked, false).is_err(),
+                "expected SSRF rejection for {blocked}"
+            );
+        }
+        assert!(parse_and_validate_asset_url("https://github.com/a", false).is_ok());
+    }
 }

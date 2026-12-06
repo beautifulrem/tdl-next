@@ -67,10 +67,11 @@ pub(crate) async fn backup(
     };
 
     let mut resolved_dst = resolve_backup_dst(&raw_dst)?;
+    reject_symlink_entry(&resolved_dst)?;
     if resolved_dst.is_dir() {
         resolved_dst = resolved_dst.join(default_backup_filename(opts.passphrase.is_some()));
+        reject_symlink_entry(&resolved_dst)?;
     }
-    reject_symlink_entry(&resolved_dst)?;
 
     let bundle = BackupManager::export_bundle(engine.storage(), engine.secrets()).await?;
     let namespaces_exported = bundle.namespaces.len();

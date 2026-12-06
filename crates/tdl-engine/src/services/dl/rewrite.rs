@@ -53,10 +53,8 @@ pub(super) fn matches_existing_post_rewrite(
         let pred_ext = mime::ext_for_mime(m);
         if !pred_ext.is_empty() {
             let candidate = parent.join(format!("{stem}{pred_ext}"));
-            if candidate != exact_path
-                && let Ok(meta) = std::fs::symlink_metadata(&candidate)
-            {
-                return metadata_matches_size(&meta, expected_size);
+            if candidate != exact_path && file_matches_size(&candidate, expected_size) {
+                return true;
             }
         }
     }
@@ -68,7 +66,7 @@ pub(super) fn matches_existing_post_rewrite(
     let Ok(entries) = std::fs::read_dir(parent) else {
         return false;
     };
-    let prefix = format!("{stem}.");
+    let stem_os = std::ffi::OsStr::new(stem);
     for entry in entries.flatten() {
         let p = entry.path();
         let Some(name) = p.file_name().and_then(|s| s.to_str()) else {
@@ -77,7 +75,8 @@ pub(super) fn matches_existing_post_rewrite(
         if name.ends_with(".part") || name.ends_with(".tmp") {
             continue;
         }
-        if (name == stem || name.starts_with(&prefix)) && file_matches_size(&p, expected_size) {
+        if (name == stem || p.file_stem() == Some(stem_os)) && file_matches_size(&p, expected_size)
+        {
             return true;
         }
     }

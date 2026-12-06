@@ -197,6 +197,12 @@ async fn execute_download_plan(
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
         .as_secs() as i64;
+    let active_mime_filters: Vec<String> = opts
+        .mime_filters
+        .iter()
+        .map(|p| p.trim().to_ascii_lowercase())
+        .filter(|p| !p.is_empty())
+        .collect();
 
     for spec in dialog_specs {
         if cancel.is_cancelled() {
@@ -232,11 +238,10 @@ async fn execute_download_plan(
                     .as_ref()
                     .and_then(|med| med.mime_type.as_deref())
                     .unwrap_or("application/octet-stream");
-                if !opts.mime_filters.is_empty()
-                    && !opts.mime_filters.iter().any(|pat| {
-                        let p = pat.trim().to_ascii_lowercase();
-                        mime_str.to_ascii_lowercase().starts_with(&p)
-                    })
+                if !active_mime_filters.is_empty()
+                    && !active_mime_filters
+                        .iter()
+                        .any(|p| mime_str.to_ascii_lowercase().starts_with(p))
                 {
                     summary.skipped_filtered += 1;
                     continue;
@@ -419,22 +424,45 @@ async fn execute_download_plan(
                 let res = match eng.run_download(req, item_cancel).await {
                     Ok(mut dl_res) => {
                         if rewrite_ext {
-                            match maybe_rewrite_ext(
-                                &base_dir,
-                                &item.final_safe,
-                                &dl_res.destination,
-                                overwrite,
-                            ) {
-                                Ok(new_dest) => dl_res.destination = new_dest,
-                                Err(err) => {
-                                    if let Ok(meta) = std::fs::symlink_metadata(&dl_res.destination)
-                                        && !meta.file_type().is_symlink()
-                                        && meta.is_file()
-                                    {
-                                        let _ = std::fs::remove_file(&dl_res.destination);
+                            let final_safe = item.final_safe.clone();
+                            let dl_dest = dl_res.destination.clone();
+                            let base_dir_bg = base_dir.clone();
+                            let rewrite_res = tokio::task::spawn_blocking(move || {
+                                match maybe_rewrite_ext(
+                                    &base_dir_bg,
+                                    &final_safe,
+                                    &dl_dest,
+                                    overwrite,
+                                ) {
+                                    Ok(new_dest) => Ok(new_dest),
+                                    Err(err) => {
+                                        if let Ok(meta) = std::fs::symlink_metadata(&dl_dest)
+                                            && !meta.file_type().is_symlink()
+                                            && meta.is_file()
+                                        {
+                                            let _ = std::fs::remove_file(&dl_dest);
+                                        }
+                                        Err(err)
                                     }
-                                    return (item_key, Err(err));
                                 }
+                            })
+                            .await
+                            .map_err(|e| {
+                                EngineError::Io(format!("rewrite-ext task panicked: {e}"))
+                            });
+                            match rewrite_res {
+                                Ok(Ok(new_dest)) => {
+                                    if new_dest != dl_res.destination {
+                                        if let Ok(Some(mut task)) =
+                                            eng.storage().get_task(dl_res.task_id).await
+                                        {
+                                            task.destination = Some(new_dest.clone());
+                                            let _ = eng.storage().upsert_task(&task).await;
+                                        }
+                                        dl_res.destination = new_dest;
+                                    }
+                                }
+                                Ok(Err(err)) | Err(err) => return (item_key, Err(err)),
                             }
                         }
                         Ok(dl_res)

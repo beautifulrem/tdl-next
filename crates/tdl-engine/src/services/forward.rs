@@ -3,9 +3,8 @@ use std::path::PathBuf;
 
 use tdl_core::{MediaDescriptor, Namespace, TransferId, sanitize_filename_component};
 use tdl_protocol::{
-    DialogSummary, ForwardRequest, MessageEntityData, MessageSummary, PeerIdKind, PeerRefData,
-    ProtocolError, SendExistingMediaItem, SendExistingMediaRequest, SendMediaRequest,
-    SendTextRequest,
+    ForwardRequest, MessageEntityData, MessageSummary, PeerIdKind, PeerRefData, ProtocolError,
+    SendExistingMediaItem, SendExistingMediaRequest, SendMediaRequest, SendTextRequest,
 };
 
 use crate::CancelToken;
@@ -130,7 +129,7 @@ pub(crate) async fn submit_forward(
     // An empty `--to` resolves to Saved Messages.
     let to_peer_label = if raw_to.is_empty() { "self" } else { raw_to }.to_string();
 
-    let mut channel_summaries: HashMap<i64, Option<DialogSummary>> = HashMap::new();
+    let mut channel_noforwards: HashMap<i64, bool> = HashMap::new();
     let mut summary = ForwardSummary::default();
     let mut seen_msgs: HashSet<(PeerIdKind, i64, i32)> = HashSet::new();
     let mut units: Vec<ForwardUnit> = Vec::new();
@@ -141,15 +140,15 @@ pub(crate) async fn submit_forward(
         }
 
         let from_noforwards = if spec.peer.kind == PeerIdKind::Channel {
-            if let Some(cached) = channel_summaries.get(&spec.peer.id) {
-                cached.as_ref().is_some_and(|d| d.noforwards)
+            if let Some(&nf) = channel_noforwards.get(&spec.peer.id) {
+                nf
             } else {
                 let fetched = retry_on_flood(engine, &cancel, || {
                     engine.backend().get_channel_summary(&spec.peer)
                 })
                 .await?;
-                let nf = fetched.as_ref().is_some_and(|d| d.noforwards);
-                channel_summaries.insert(spec.peer.id, fetched);
+                let nf = fetched.is_some_and(|d| d.noforwards);
+                channel_noforwards.insert(spec.peer.id, nf);
                 nf
             }
         } else {
@@ -355,6 +354,13 @@ async fn clone_unit(
                 })
                 .collect();
             if items.len() > 1 {
+                if items[0].caption.is_empty()
+                    && let Some(src_idx) = items.iter().position(|it| !it.caption.is_empty())
+                {
+                    items[0].caption = std::mem::take(&mut items[src_idx].caption);
+                    items[0].caption_entities =
+                        std::mem::take(&mut items[src_idx].caption_entities);
+                }
                 for item in items.iter_mut().skip(1) {
                     item.caption.clear();
                     item.caption_entities.clear();
@@ -409,7 +415,6 @@ async fn clone_unit(
         .enumerate()
     {
         let mut descriptors = Vec::with_capacity(chunk.len());
-        let in_album = chunk.len() > 1;
         for (local_idx, m) in chunk.iter().enumerate() {
             if cancel.is_cancelled() {
                 return Err(EngineError::Canceled);
@@ -447,12 +452,8 @@ async fn clone_unit(
                 )
                 .await?;
 
-            let (mut caption, mut caption_entities) =
+            let (caption, caption_entities) =
                 resolve_cloned_text(m, edited_caption, opts.drop_captions);
-            if in_album && local_idx > 0 {
-                caption.clear();
-                caption_entities.clear();
-            }
 
             let mut up_handle = engine
                 .run_upload(
@@ -478,6 +479,19 @@ async fn clone_unit(
                 up_handle.descriptor.nosound_video = false;
             }
             descriptors.push(up_handle.descriptor);
+        }
+        if descriptors.len() > 1 {
+            if descriptors[0].caption.is_empty()
+                && let Some(src_idx) = descriptors.iter().position(|d| !d.caption.is_empty())
+            {
+                descriptors[0].caption = std::mem::take(&mut descriptors[src_idx].caption);
+                descriptors[0].caption_entities =
+                    std::mem::take(&mut descriptors[src_idx].caption_entities);
+            }
+            for desc in descriptors.iter_mut().skip(1) {
+                desc.caption.clear();
+                desc.caption_entities.clear();
+            }
         }
 
         let req = SendMediaRequest {

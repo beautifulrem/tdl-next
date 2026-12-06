@@ -151,9 +151,19 @@ pub fn detect_mime_and_ext(
                     return ("application/json", ".json");
                 }
             }
-            "txt" | "log" | "md" => {
+            "txt" => {
                 if utf8_sniff_slice(prefix).is_some() {
                     return ("text/plain", ".txt");
+                }
+            }
+            "log" => {
+                if utf8_sniff_slice(prefix).is_some() {
+                    return ("text/plain", ".log");
+                }
+            }
+            "md" => {
+                if utf8_sniff_slice(prefix).is_some() {
+                    return ("text/markdown", ".md");
                 }
             }
             "html" | "htm" => {
@@ -169,12 +179,6 @@ pub fn detect_mime_and_ext(
     }
 
     if !prefix.is_empty() && is_likely_plain_text(prefix) {
-        let trimmed = trim_ascii_start(prefix);
-        if (trimmed.starts_with(b"{") || trimmed.starts_with(b"["))
-            && file_name_hint.is_some_and(|h| h.to_ascii_lowercase().ends_with(".json"))
-        {
-            return ("application/json", ".json");
-        }
         return ("text/plain", ".txt");
     }
 
@@ -220,31 +224,25 @@ pub fn ext_for_mime(mime: &str) -> &'static str {
     }
 }
 
-pub fn is_image_mime(mime: &str) -> bool {
+fn mime_has_prefix(mime: &str, prefix: &str) -> bool {
     mime.split(';')
         .next()
         .unwrap_or(mime)
         .trim()
         .to_ascii_lowercase()
-        .starts_with("image/")
+        .starts_with(prefix)
+}
+
+pub fn is_image_mime(mime: &str) -> bool {
+    mime_has_prefix(mime, "image/")
 }
 
 pub fn is_video_mime(mime: &str) -> bool {
-    mime.split(';')
-        .next()
-        .unwrap_or(mime)
-        .trim()
-        .to_ascii_lowercase()
-        .starts_with("video/")
+    mime_has_prefix(mime, "video/")
 }
 
 pub fn is_audio_mime(mime: &str) -> bool {
-    mime.split(';')
-        .next()
-        .unwrap_or(mime)
-        .trim()
-        .to_ascii_lowercase()
-        .starts_with("audio/")
+    mime_has_prefix(mime, "audio/")
 }
 
 fn is_plausible_bmp(prefix: &[u8]) -> bool {
@@ -258,17 +256,6 @@ fn is_plausible_bmp(prefix: &[u8]) -> bool {
 
 fn contains_bytes(haystack: &[u8], needle: &[u8]) -> bool {
     !needle.is_empty() && haystack.windows(needle.len()).any(|w| w == needle)
-}
-
-fn trim_ascii_start(mut b: &[u8]) -> &[u8] {
-    while let Some((&first, rest)) = b.split_first() {
-        if first.is_ascii_whitespace() {
-            b = rest;
-        } else {
-            break;
-        }
-    }
-    b
 }
 
 fn utf8_sniff_slice(prefix: &[u8]) -> Option<&str> {

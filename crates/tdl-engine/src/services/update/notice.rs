@@ -5,7 +5,7 @@
 //! The notice itself is drawn from that file, so showing it costs no network round trip.
 //! A version the user turned down is remembered and never offered again; a newer one is.
 
-use std::io::Write as _;
+use std::io::{Read as _, Write as _};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -64,12 +64,28 @@ pub struct NoticeState {
 }
 
 impl NoticeState {
-    /// Reads the state at `path`; a missing or unreadable file is the empty state.
+    /// Reads the state at `path`; a missing, symlinked, oversized, or unreadable file is the empty state.
     pub fn load(path: &Path) -> Self {
-        std::fs::read(path)
-            .ok()
-            .and_then(|bytes| serde_json::from_slice(&bytes).ok())
-            .unwrap_or_default()
+        const MAX_NOTICE_FILE_BYTES: u64 = 64 * 1024;
+        let Ok(meta) = std::fs::symlink_metadata(path) else {
+            return Self::default();
+        };
+        if meta.file_type().is_symlink() || !meta.is_file() || meta.len() > MAX_NOTICE_FILE_BYTES {
+            return Self::default();
+        }
+        let Ok(file) = std::fs::File::open(path) else {
+            return Self::default();
+        };
+        let mut bytes = Vec::new();
+        if file
+            .take(MAX_NOTICE_FILE_BYTES.saturating_add(1))
+            .read_to_end(&mut bytes)
+            .is_err()
+            || bytes.len() as u64 > MAX_NOTICE_FILE_BYTES
+        {
+            return Self::default();
+        }
+        serde_json::from_slice(&bytes).unwrap_or_default()
     }
 
     /// Writes the state to `path` atomically. The data directory is never created here: a
@@ -81,6 +97,12 @@ impl NoticeState {
             .unwrap_or_else(|| Path::new("."));
         if !dir.is_dir() {
             return Ok(());
+        }
+        if std::fs::symlink_metadata(path).is_ok_and(|m| m.file_type().is_symlink()) {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                format!("refusing symlink notice file '{}'", path.display()),
+            ));
         }
         let bytes = serde_json::to_vec_pretty(self).map_err(std::io::Error::other)?;
         // A cache, so no fsync: a lost write only means one more check.
@@ -154,10 +176,7 @@ pub fn is_newer_stable(current: &str, latest: &str) -> bool {
     if !latest.pre.is_empty() {
         return false;
     }
-    let key = |v: &semver::Version| (v.major, v.minor, v.patch, v.pre.clone());
-    let (current, latest) = (key(&current), key(&latest));
-    // `Prerelease::EMPTY` sorts after every pre-release, so `0.2.0` is newer than `0.2.0-rc.1`.
-    latest > current
+    latest.cmp_precedence(&current).is_gt()
 }
 
 /// A newer stable release than the running one.

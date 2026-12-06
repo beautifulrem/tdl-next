@@ -45,6 +45,12 @@ pub(super) fn resolve_and_preflight_executable(
     } else {
         parent_dir.join(file_name)
     };
+    if resolved_exe.is_dir() {
+        return Err(EngineError::InvalidInput(format!(
+            "target executable '{}' is a directory",
+            resolved_exe.display()
+        )));
+    }
 
     let exe_str = resolved_exe.to_string_lossy();
     if exe_str.contains("/Cellar/") || exe_str.contains("\\Cellar\\") {
@@ -164,6 +170,13 @@ pub fn extract_binary_from_zip(
     cloned.rewind()?;
     let mut archive = ZipArchive::new(cloned)
         .map_err(|e| EngineError::Integrity(format!("invalid zip archive: {e}")))?;
+    const MAX_ZIP_ENTRIES: usize = 4096;
+    if archive.len() > MAX_ZIP_ENTRIES {
+        return Err(EngineError::Integrity(format!(
+            "zip archive entry count {} exceeds limit {MAX_ZIP_ENTRIES}",
+            archive.len()
+        )));
+    }
     let mut found = false;
 
     for i in 0..archive.len() {

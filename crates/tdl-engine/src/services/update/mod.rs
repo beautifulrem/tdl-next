@@ -125,7 +125,7 @@ pub(super) fn select_newest_release(releases: Vec<GithubRelease>) -> Option<Gith
             let ver = semver::Version::parse(r.tag_name.trim().trim_start_matches('v')).ok()?;
             Some((ver, r))
         })
-        .max_by(|(a, _), (b, _)| a.cmp(b))
+        .max_by(|(a, _), (b, _)| a.cmp_precedence(b))
         .map(|(_, r)| r)
 }
 

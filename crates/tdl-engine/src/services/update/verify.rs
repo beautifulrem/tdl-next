@@ -98,7 +98,7 @@ pub fn compare_update_versions(current: &str, target: &str) -> Result<VersionCom
         return Ok(VersionCompare::UnknownCurrent);
     };
 
-    if cur_ver < target_ver {
+    if cur_ver.cmp_precedence(&target_ver).is_lt() {
         Ok(VersionCompare::UpdateAvailable)
     } else {
         Ok(VersionCompare::UpToDate)
@@ -191,7 +191,7 @@ pub(super) async fn verify_release_signature(
 
     let sig_url = parse_and_validate_asset_url(sig_url_str, allow_custom_base)?;
     let sig_raw = download_bounded_bytes(client, &sig_url, MAX_SIG_BYTES, cancel).await?;
-    let sig_64 = decode_signature_bytes(&sig_raw, sig_url_str)?;
+    let sig_64 = decode_signature_bytes(&sig_raw)?;
     let pk_32 = key.to_raw_32()?;
 
     UnparsedPublicKey::new(&ED25519, &pk_32)
@@ -203,13 +203,7 @@ pub(super) async fn verify_release_signature(
     Ok(true)
 }
 
-fn decode_signature_bytes(raw: &[u8], source_hint: &str) -> Result<[u8; 64], EngineError> {
-    if !source_hint.ends_with(".asc") && raw.len() == 64 {
-        let mut out = [0u8; 64];
-        out.copy_from_slice(raw);
-        return Ok(out);
-    }
-
+fn decode_signature_bytes(raw: &[u8]) -> Result<[u8; 64], EngineError> {
     if let Ok(text) = std::str::from_utf8(raw)
         && text.contains("-----BEGIN TDLN ED25519 SIGNATURE-----")
     {
