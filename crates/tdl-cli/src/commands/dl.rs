@@ -253,7 +253,7 @@ async fn serve_until_cancelled(
             let ready = ServeReadyJson {
                 url: base_url,
                 token,
-                allowlist_count: handle.allowlist().list().await.len(),
+                allowlist_count: handle.allowlist().list().len(),
             };
             let line = serde_json::to_string(&ready)
                 .map_err(|e| CliError::General(format!("failed to serialize serve JSON: {e}")))?;

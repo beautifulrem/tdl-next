@@ -6,9 +6,8 @@ use tdl_core::{
     account_data_prefix, create_local_key, encode_tdf_file, encrypt_local, tdesktop_file_key,
 };
 use tdl_engine::{
-    EngineError, EngineEvent, EngineHandle, LoginStepOutcome, NoticeLevel, QrStepOutcome,
-    TdataAccountSelector, TdataImportOptions, format_accounts_json, format_accounts_jsonl,
-    format_accounts_table,
+    EngineError, EngineEvent, LoginStepOutcome, NoticeLevel, QrStepOutcome, TdataAccountSelector,
+    TdataImportOptions, format_accounts_json, format_accounts_jsonl, format_accounts_table,
 };
 use tdl_protocol::MtprotoBackend;
 use tdl_storage::NamespaceRecord;
@@ -200,7 +199,7 @@ async fn auth_phone_code_migrate_2fa_srp_and_relogin_guard() {
     assert!(matches!(err, EngineError::InvalidInput(_)));
     assert!(err.to_string().contains("already signed in"));
     let qr_err = engine
-        .login_qr_start(&[])
+        .login_qr_step(&[])
         .await
         .expect_err("QR relogin must be rejected");
     assert!(matches!(qr_err, EngineError::InvalidInput(_)));
@@ -247,7 +246,7 @@ async fn auth_qr_poll_migrate_to_and_2fa() {
         setup_engine_with_session(session, &cluster, AppConfig::default()).await;
 
     // Poll 1 -> QR Token URL
-    let step1 = engine.login_qr_start(&[]).await.expect("qr start");
+    let step1 = engine.login_qr_step(&[]).await.expect("qr start");
     let QrStepOutcome::Token { login_url, .. } = step1 else {
         panic!("expected QrStepOutcome::Token");
     };
@@ -317,7 +316,7 @@ async fn auth_tdata_passcode_multi_account_symlink_rejection_and_logout() {
 
     // Inspect multi-account tdata without exposing keys
     let inspection =
-        EngineHandle::inspect_tdata(Some(td_tmp.path()), b"desk-pass").expect("inspect tdata");
+        tdl_engine::inspect_tdata(Some(td_tmp.path()), b"desk-pass").expect("inspect tdata");
     assert_eq!(inspection.accounts.len(), 2);
     assert_eq!(inspection.accounts[1].user_id, 200_002);
 
@@ -341,7 +340,7 @@ async fn auth_tdata_passcode_multi_account_symlink_rejection_and_logout() {
         let sym_fk = tdata_dir.join(format!("{fk0}0"));
         std::os::unix::fs::symlink(&outside, &sym_fk).expect("symlink");
 
-        let sym_err = EngineHandle::inspect_tdata(Some(&tdata_dir), b"desk-pass")
+        let sym_err = tdl_engine::inspect_tdata(Some(&tdata_dir), b"desk-pass")
             .expect_err("must reject symlink inside tdata");
         assert!(matches!(sym_err, EngineError::UnsafePath(_)));
         fs::remove_file(&sym_fk).expect("rm symlink");
@@ -433,7 +432,7 @@ fn inspect_tdata_accepts_directory_containing_key_files_regardless_of_name() {
     write_synthetic_tdata(&bare, b"desk-pass", &[(0, 100_001, 2, [0xabu8; 256])]);
 
     let inspection =
-        EngineHandle::inspect_tdata(Some(&bare), b"desk-pass").expect("inspect bare tdata dir");
+        tdl_engine::inspect_tdata(Some(&bare), b"desk-pass").expect("inspect bare tdata dir");
     assert_eq!(inspection.accounts.len(), 1);
     assert_eq!(inspection.accounts[0].user_id, 100_001);
     assert_eq!(inspection.tdata_dir, bare);
@@ -441,7 +440,7 @@ fn inspect_tdata_accepts_directory_containing_key_files_regardless_of_name() {
     // A directory with neither key files nor a tdata/ child must explain what was expected.
     let empty = td_tmp.path().join("empty-dir");
     fs::create_dir_all(&empty).expect("mkdir empty");
-    let err = EngineHandle::inspect_tdata(Some(&empty), b"").expect_err("empty dir must fail");
+    let err = tdl_engine::inspect_tdata(Some(&empty), b"").expect_err("empty dir must fail");
     match err {
         EngineError::NotFound(msg) => {
             assert!(

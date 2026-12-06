@@ -478,10 +478,6 @@ impl TuiApp {
                     kind,
                 });
             }
-            EngineEvent::DcPoolMetrics(pool) => {
-                self.pool_telemetry = pool;
-                needs_clamp = self.active_view == TuiView::Network;
-            }
             EngineEvent::LogNotice { message, .. } => self.set_status(false, &message),
             EngineEvent::Error { message, .. } => self.set_status(true, &message),
         }

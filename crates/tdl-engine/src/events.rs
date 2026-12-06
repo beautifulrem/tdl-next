@@ -143,7 +143,6 @@ pub enum EngineEvent {
         kind: RateLimitKind,
         until_ms: i64,
     },
-    DcPoolMetrics(DcPoolTelemetry),
     LogNotice {
         level: NoticeLevel,
         task_id: Option<TransferId>,

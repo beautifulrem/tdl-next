@@ -152,7 +152,7 @@ impl TransferKernel {
         } else {
             let state = UploadResumeState {
                 // The v4 version nibble keeps the low 63 bits of the LE value nonzero.
-                file_id: uuid::Uuid::new_v4().to_u128_le() as i64 & i64::MAX,
+                file_id: TransferId::new().as_uuid().to_u128_le() as i64 & i64::MAX,
                 part_size,
                 mtime_secs: src_mtime_secs,
                 mtime_subsec_nanos: src_mtime_subsec_nanos,

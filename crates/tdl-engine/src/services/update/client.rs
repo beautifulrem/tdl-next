@@ -2,7 +2,6 @@ use std::fs::File;
 use std::net::{IpAddr, Ipv4Addr};
 use std::time::Duration;
 
-use futures_util::StreamExt;
 use sha2::{Digest as _, Sha256};
 use tdl_protocol::{ProtocolError, ProxyConfig, build_tls_client_config, encode_hex_lower};
 use tokio::io::AsyncWriteExt;
@@ -163,13 +162,14 @@ pub(super) async fn build_update_http_client(
             remote_dns,
         } => {
             let scheme = if *remote_dns { "socks5h" } else { "socks5" };
-            let url = format_proxy_url(scheme, host, *port);
-            let mut proxy = reqwest::Proxy::all(&url)
-                .map_err(|e| EngineError::InvalidInput(format!("invalid SOCKS5 proxy URL: {e}")))?;
-            if let Some(user) = username {
-                proxy = proxy.basic_auth(user, password.as_deref().unwrap_or(""));
-            }
-            builder = builder.proxy(proxy);
+            builder = builder.proxy(build_reqwest_proxy(
+                scheme,
+                host,
+                *port,
+                username.as_deref(),
+                password.as_deref(),
+                "SOCKS5",
+            )?);
         }
         ProxyConfig::HttpConnect {
             host,
@@ -180,19 +180,37 @@ pub(super) async fn build_update_http_client(
             ..
         } => {
             let scheme = if *tls { "https" } else { "http" };
-            let url = format_proxy_url(scheme, host, *port);
-            let mut proxy = reqwest::Proxy::all(&url)
-                .map_err(|e| EngineError::InvalidInput(format!("invalid HTTP proxy URL: {e}")))?;
-            if let Some(user) = username {
-                proxy = proxy.basic_auth(user, password.as_deref().unwrap_or(""));
-            }
-            builder = builder.proxy(proxy);
+            builder = builder.proxy(build_reqwest_proxy(
+                scheme,
+                host,
+                *port,
+                username.as_deref(),
+                password.as_deref(),
+                "HTTP",
+            )?);
         }
     }
 
     builder
         .build()
         .map_err(|e| EngineError::Protocol(format!("failed to construct HTTP client: {e}")))
+}
+
+fn build_reqwest_proxy(
+    scheme: &str,
+    host: &str,
+    port: u16,
+    username: Option<&str>,
+    password: Option<&str>,
+    label: &str,
+) -> Result<reqwest::Proxy, EngineError> {
+    let url = format_proxy_url(scheme, host, port);
+    let mut proxy = reqwest::Proxy::all(&url)
+        .map_err(|e| EngineError::InvalidInput(format!("invalid {label} proxy URL: {e}")))?;
+    if let Some(user) = username {
+        proxy = proxy.basic_auth(user, password.unwrap_or(""));
+    }
+    Ok(proxy)
 }
 
 fn format_proxy_url(scheme: &str, host: &str, port: u16) -> String {
@@ -354,35 +372,49 @@ pub(super) async fn download_bounded_bytes(
     read_bounded_response(resp, max_bytes, cancel).await
 }
 
+async fn next_bounded_chunk(
+    resp: &mut reqwest::Response,
+    written: &mut u64,
+    max_bytes: u64,
+    label: &str,
+    cancel: &CancelToken,
+) -> Result<Option<bytes::Bytes>, EngineError> {
+    let chunk_res = tokio::select! {
+        item = resp.chunk() => item,
+        () = cancel.cancelled() => return Err(EngineError::Canceled),
+    };
+    let Some(chunk) =
+        chunk_res.map_err(|e| EngineError::Protocol(format!("{label} stream error: {e}")))?
+    else {
+        return Ok(None);
+    };
+    *written = written.saturating_add(chunk.len() as u64);
+    if *written > max_bytes {
+        return Err(EngineError::Integrity(format!(
+            "{label} exceeded limit of {max_bytes} bytes"
+        )));
+    }
+    Ok(Some(chunk))
+}
+
 async fn read_bounded_response(
-    resp: reqwest::Response,
+    mut resp: reqwest::Response,
     max_bytes: usize,
     cancel: &CancelToken,
 ) -> Result<Vec<u8>, EngineError> {
+    let limit = max_bytes as u64;
     if let Some(len) = resp.content_length()
-        && len > max_bytes as u64
+        && len > limit
     {
         return Err(EngineError::Integrity(format!(
             "response size {len} exceeds limit {max_bytes}"
         )));
     }
     let mut out = Vec::new();
-    let mut stream = resp.bytes_stream();
-    loop {
-        let next_item = tokio::select! {
-            item = stream.next() => item,
-            () = cancel.cancelled() => return Err(EngineError::Canceled),
-        };
-        let Some(chunk_res) = next_item else {
-            break;
-        };
-        let chunk = chunk_res
-            .map_err(|e| EngineError::Protocol(format!("error reading HTTP body: {e}")))?;
-        if out.len().saturating_add(chunk.len()) > max_bytes {
-            return Err(EngineError::Integrity(format!(
-                "response body exceeded limit of {max_bytes} bytes"
-            )));
-        }
+    let mut written = 0u64;
+    while let Some(chunk) =
+        next_bounded_chunk(&mut resp, &mut written, limit, "response body", cancel).await?
+    {
         out.extend_from_slice(&chunk);
     }
     Ok(out)
@@ -395,7 +427,7 @@ pub(super) async fn stream_download_and_hash(
     max_bytes: u64,
     cancel: &CancelToken,
 ) -> Result<String, EngineError> {
-    let resp = send_update_get(client.get(url.clone()), url, "archive", cancel).await?;
+    let mut resp = send_update_get(client.get(url.clone()), url, "archive", cancel).await?;
     if let Some(len) = resp.content_length()
         && len > max_bytes
     {
@@ -407,23 +439,9 @@ pub(super) async fn stream_download_and_hash(
     let mut async_file = tokio::fs::File::from_std(out_file.try_clone()?);
     let mut hasher = Sha256::new();
     let mut written: u64 = 0;
-    let mut stream = resp.bytes_stream();
-    loop {
-        let next_item = tokio::select! {
-            item = stream.next() => item,
-            () = cancel.cancelled() => return Err(EngineError::Canceled),
-        };
-        let Some(chunk_res) = next_item else {
-            break;
-        };
-        let chunk =
-            chunk_res.map_err(|e| EngineError::Protocol(format!("archive stream error: {e}")))?;
-        written = written.saturating_add(chunk.len() as u64);
-        if written > max_bytes {
-            return Err(EngineError::Integrity(format!(
-                "archive stream exceeded limit of {max_bytes} bytes"
-            )));
-        }
+    while let Some(chunk) =
+        next_bounded_chunk(&mut resp, &mut written, max_bytes, "archive", cancel).await?
+    {
         hasher.update(&chunk);
         async_file.write_all(&chunk).await?;
     }

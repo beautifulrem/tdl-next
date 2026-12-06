@@ -199,16 +199,6 @@ pub(crate) async fn fetch_pool_chunk(
 }
 
 impl TransferKernel {
-    /// Fetches a single download chunk from either a CDN redirect or a master DC media lane,
-    /// honouring DC cooldowns and cancellation.
-    pub(super) async fn fetch_download_chunk(
-        &self,
-        params: ChunkFetchParams<'_>,
-        cancel: &CancelToken,
-    ) -> Result<Result<DownloadChunk, ProtocolError>, EngineError> {
-        fetch_pool_chunk(&self.pool, params, cancel).await
-    }
-
     /// Charges a `FLOOD_WAIT` against the retry budget, reports adaptive rate-limit feedback, and
     /// fails with [`EngineError::RateLimited`] once `max_flood_retries` is exceeded.
     /// `FLOOD_PREMIUM_WAIT` only reports feedback; see [`flood_retry_budget_exhausted`].
@@ -341,7 +331,6 @@ impl TransferKernel {
     pub(super) async fn handle_slowmode_wait(
         &self,
         task_id: TransferId,
-        _effective_dc: i32,
         seconds: u32,
         cancel: &CancelToken,
     ) -> Result<(), EngineError> {

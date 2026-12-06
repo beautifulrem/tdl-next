@@ -92,17 +92,17 @@ async fn update_check_falls_back_to_newest_prerelease_when_latest_404s() {
         .await;
 
     // No stable release: `/releases/latest` 404s, so the list is used; the `v99.0.0` draft is ignored.
-    let check = engine
-        .check_update(
-            UpdateOptions {
-                base_url: Some(http_srv.base_url().to_string()),
-                current_version: Some("v0.1.0".to_string()),
-                ..Default::default()
-            },
-            &engine.cancel_token(),
-        )
-        .await
-        .expect("check_update falls back to pre-release list");
+    let check = tdl_engine::check_update(
+        &engine.config().app,
+        UpdateOptions {
+            base_url: Some(http_srv.base_url().to_string()),
+            current_version: Some("v0.1.0".to_string()),
+            ..Default::default()
+        },
+        &engine.cancel_token(),
+    )
+    .await
+    .expect("check_update falls back to pre-release list");
     assert!(check.update_available);
     assert_eq!(check.latest_version, "0.2.0-rc.1");
     let paths = http_srv.requested_paths().await;
@@ -110,31 +110,31 @@ async fn update_check_falls_back_to_newest_prerelease_when_latest_404s() {
     assert!(paths.contains(&"/repos/beautifulrem/tdl-next/releases".to_string()));
 
     // An explicit `--version` that 404s must NOT silently fall back to another release.
-    let missing_tag = engine
-        .check_update(
-            UpdateOptions {
-                base_url: Some(http_srv.base_url().to_string()),
-                target_version: Some("v0.3.0".to_string()),
-                ..Default::default()
-            },
-            &engine.cancel_token(),
-        )
-        .await
-        .expect_err("missing explicit tag must fail");
+    let missing_tag = tdl_engine::check_update(
+        &engine.config().app,
+        UpdateOptions {
+            base_url: Some(http_srv.base_url().to_string()),
+            target_version: Some("v0.3.0".to_string()),
+            ..Default::default()
+        },
+        &engine.cancel_token(),
+    )
+    .await
+    .expect_err("missing explicit tag must fail");
     assert!(matches!(missing_tag, EngineError::NotFound(_)));
 
     // No releases at all: still a clean NotFound.
     http_srv.configure_faults(|f| f.return_404 = true).await;
-    let none = engine
-        .check_update(
-            UpdateOptions {
-                base_url: Some(http_srv.base_url().to_string()),
-                ..Default::default()
-            },
-            &engine.cancel_token(),
-        )
-        .await
-        .expect_err("no releases must fail");
+    let none = tdl_engine::check_update(
+        &engine.config().app,
+        UpdateOptions {
+            base_url: Some(http_srv.base_url().to_string()),
+            ..Default::default()
+        },
+        &engine.cancel_token(),
+    )
+    .await
+    .expect_err("no releases must fail");
     assert!(matches!(none, EngineError::NotFound(_)));
 
     engine.shutdown().await.expect("shutdown");
@@ -156,36 +156,36 @@ async fn update_check_and_apply_with_ed25519_tls_proxy_and_faults() {
     http_srv.set_binary_payload(payload_v9.clone()).await;
 
     // 1. check_update targets beautifulrem/tdl-next, validates tags, and NEVER leaks GITHUB_TOKEN to TDLN_UPDATE_BASE_URL
-    let check = engine
-        .check_update(
-            UpdateOptions {
-                base_url: Some(http_srv.base_url().to_string()),
-                current_version: Some("v0.1.0".to_string()),
-                github_token: Some("ghp_must_not_leak".to_string()),
-                ..Default::default()
-            },
-            &engine.cancel_token(),
-        )
-        .await
-        .expect("check_update latest");
+    let check = tdl_engine::check_update(
+        &engine.config().app,
+        UpdateOptions {
+            base_url: Some(http_srv.base_url().to_string()),
+            current_version: Some("v0.1.0".to_string()),
+            github_token: Some("ghp_must_not_leak".to_string()),
+            ..Default::default()
+        },
+        &engine.cancel_token(),
+    )
+    .await
+    .expect("check_update latest");
     assert!(check.update_available);
     assert_eq!(check.latest_version, "9.9.9");
     assert!(!http_srv.saw_authorization_header(), "GITHUB_TOKEN leaked!");
     let paths = http_srv.requested_paths().await;
     assert!(paths.contains(&"/repos/beautifulrem/tdl-next/releases/latest".to_string()));
 
-    let tag_check = engine
-        .check_update(
-            UpdateOptions {
-                base_url: Some(http_srv.base_url().to_string()),
-                target_version: Some("9.9.9".to_string()),
-                current_version: Some("v9.9.9".to_string()),
-                ..Default::default()
-            },
-            &engine.cancel_token(),
-        )
-        .await
-        .expect("check_update tag");
+    let tag_check = tdl_engine::check_update(
+        &engine.config().app,
+        UpdateOptions {
+            base_url: Some(http_srv.base_url().to_string()),
+            target_version: Some("9.9.9".to_string()),
+            current_version: Some("v9.9.9".to_string()),
+            ..Default::default()
+        },
+        &engine.cancel_token(),
+    )
+    .await
+    .expect("check_update tag");
     assert!(!tag_check.update_available);
     assert!(
         http_srv
@@ -194,17 +194,17 @@ async fn update_check_and_apply_with_ed25519_tls_proxy_and_faults() {
             .contains(&"/repos/beautifulrem/tdl-next/releases/tags/v9.9.9".to_string())
     );
 
-    let bad_tag = engine
-        .check_update(
-            UpdateOptions {
-                base_url: Some(http_srv.base_url().to_string()),
-                target_version: Some("../evil".to_string()),
-                ..Default::default()
-            },
-            &engine.cancel_token(),
-        )
-        .await
-        .expect_err("path injection tag must fail");
+    let bad_tag = tdl_engine::check_update(
+        &engine.config().app,
+        UpdateOptions {
+            base_url: Some(http_srv.base_url().to_string()),
+            target_version: Some("../evil".to_string()),
+            ..Default::default()
+        },
+        &engine.cancel_token(),
+    )
+    .await
+    .expect_err("path injection tag must fail");
     assert!(matches!(bad_tag, EngineError::InvalidInput(_)));
 
     // 2. apply_update succeeds on SHA-256 alone when neither key nor signature asset is configured
@@ -441,16 +441,16 @@ async fn update_check_and_apply_with_ed25519_tls_proxy_and_faults() {
     https_srv.set_binary_payload(payload_v9.clone()).await;
 
     // 5a. Strict TLS rejects self-signed HTTPS server when CA is NOT trusted
-    let tls_reject = engine
-        .check_update(
-            UpdateOptions {
-                base_url: Some(https_srv.base_url().to_string()),
-                current_version: Some("v0.1.0".to_string()),
-                ..Default::default()
-            },
-            &engine.cancel_token(),
-        )
-        .await;
+    let tls_reject = tdl_engine::check_update(
+        &engine.config().app,
+        UpdateOptions {
+            base_url: Some(https_srv.base_url().to_string()),
+            current_version: Some("v0.1.0".to_string()),
+            ..Default::default()
+        },
+        &engine.cancel_token(),
+    )
+    .await;
     assert!(
         matches!(tls_reject, Err(EngineError::Protocol(_))),
         "strict TLS must reject untrusted self-signed cert: {tls_reject:?}"
@@ -522,17 +522,17 @@ async fn update_check_and_apply_with_ed25519_tls_proxy_and_faults() {
     let socks_cfg = EngineConfig::from_app_config(socks_app).expect("socks cfg");
     let socks_engine = open_engine(&socks_data_dir, socks_cfg, &backend).await;
 
-    let via_socks = socks_engine
-        .check_update(
-            UpdateOptions {
-                base_url: Some(http_srv.base_url().to_string()),
-                current_version: Some("v0.1.0".to_string()),
-                ..Default::default()
-            },
-            &socks_engine.cancel_token(),
-        )
-        .await
-        .expect("check_update via SOCKS5 proxy");
+    let via_socks = tdl_engine::check_update(
+        &socks_engine.config().app,
+        UpdateOptions {
+            base_url: Some(http_srv.base_url().to_string()),
+            current_version: Some("v0.1.0".to_string()),
+            ..Default::default()
+        },
+        &socks_engine.cancel_token(),
+    )
+    .await
+    .expect("check_update via SOCKS5 proxy");
     assert!(via_socks.update_available);
     assert!(socks_proxy.tunneled_connections() >= 1);
     socks_engine

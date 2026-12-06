@@ -387,8 +387,8 @@ async fn bounded_disk_writer_memory_bound_under_slow_disk_and_serve_allowlist() 
         },
     };
     let allowlist = ServeAllowlist::new([entry.clone()]);
-    assert!(allowlist.get(99, 7).await.is_some());
-    assert!(allowlist.get(99, 8).await.is_none());
+    assert!(allowlist.get(99, 7).is_some());
+    assert!(allowlist.get(99, 8).is_none());
 
     let reader: ServeMediaRangeReader = engine.open_serve_reader_with_options(entry, None);
     // Read spanning across 512 KiB boundary with unaligned start/len

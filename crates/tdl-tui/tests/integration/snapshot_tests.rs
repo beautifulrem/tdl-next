@@ -1164,10 +1164,6 @@ fn tui_round3_audit_regressions_input_tail_qr_wrap_ns_race_and_cached_dialogs_er
         kind: RateLimitKind::FloodWait,
         until_ms: 90_000,
     });
-    app.apply_engine_event(EngineEvent::DcPoolMetrics(DcPoolTelemetry {
-        total_lanes: 9,
-        ..DcPoolTelemetry::default()
-    }));
     app.apply_worker_update(WorkerUpdate::EngineSnapshot(Box::new(
         tdl_engine::EngineSnapshot {
             tasks: Vec::new(),

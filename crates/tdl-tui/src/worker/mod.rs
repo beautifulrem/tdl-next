@@ -421,11 +421,7 @@ impl Worker {
         };
         self.spawn(move |c| async move {
             let _poll_guard = poll_guard;
-            let res = if is_start {
-                c.engine.login_qr_start(&[]).await
-            } else {
-                c.engine.login_qr_step(&[]).await
-            };
+            let res = c.engine.login_qr_step(&[]).await;
             match res {
                 Ok(step) => {
                     let succeeded = matches!(step, tdl_engine::QrStepOutcome::Success(_));

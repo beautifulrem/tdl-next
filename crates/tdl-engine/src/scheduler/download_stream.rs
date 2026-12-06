@@ -6,6 +6,7 @@ use tdl_protocol::{CdnRedirectInfo, ProtocolError};
 
 use super::download_common::{
     ChunkFetchParams, FloodStateTarget, ProgressParams, count_file_migrate, extract_flood_wait,
+    fetch_pool_chunk,
 };
 use super::resume::{clamp_unknown_size_limit, now_unix_ms, select_matching_media};
 use super::{KernelDownloadRequest, KernelDownloadResult, TransferKernel};
@@ -67,21 +68,21 @@ impl TransferKernel {
                 dc_id
             };
             let req_start = Instant::now();
-            let fetch_res = self
-                .fetch_download_chunk(
-                    ChunkFetchParams {
-                        task_id: Some(task.id),
-                        location: &loc,
-                        cdn_redirect: cdn_redirect.as_ref(),
-                        offset,
-                        limit: req_limit,
-                        precise: false,
-                        force_master,
-                        takeout_id: req.takeout.as_ref().map(|t| t.id()),
-                    },
-                    cancel,
-                )
-                .await?;
+            let fetch_res = fetch_pool_chunk(
+                &self.pool,
+                ChunkFetchParams {
+                    task_id: Some(task.id),
+                    location: &loc,
+                    cdn_redirect: cdn_redirect.as_ref(),
+                    offset,
+                    limit: req_limit,
+                    precise: false,
+                    force_master,
+                    takeout_id: req.takeout.as_ref().map(|t| t.id()),
+                },
+                cancel,
+            )
+            .await?;
 
             match fetch_res {
                 Ok(chunk) => {
@@ -225,8 +226,7 @@ impl TransferKernel {
                     }
                 }
                 Err(ProtocolError::SlowmodeWait { seconds }) => {
-                    self.handle_slowmode_wait(task.id, effective_dc, seconds, cancel)
-                        .await?;
+                    self.handle_slowmode_wait(task.id, seconds, cancel).await?;
                 }
                 Err(ProtocolError::TransientDisconnect(msg)) => {
                     self.handle_transient_disconnect(

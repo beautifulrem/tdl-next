@@ -88,7 +88,7 @@ async fn inspect_tdata_blocking(
 ) -> Result<tdl_engine::TdataInspection, EngineError> {
     let path = desktop.map(std::path::Path::to_path_buf);
     let pass = Zeroizing::new(passcode.to_vec());
-    tokio::task::spawn_blocking(move || EngineHandle::inspect_tdata(path.as_deref(), &pass))
+    tokio::task::spawn_blocking(move || tdl_engine::inspect_tdata(path.as_deref(), &pass))
         .await
         .map_err(|e| EngineError::Io(format!("tdata inspect task panicked: {e}")))?
 }
@@ -254,7 +254,6 @@ async fn run_login_qr(
     local_sig: &AtomicI32,
 ) -> Result<CliExit, CliError> {
     let mut qr = QrTerminalRenderer::new(io::stderr().is_terminal());
-    let mut started = false;
 
     let info = loop {
         if cancel.is_cancelled() {
@@ -262,13 +261,7 @@ async fn run_login_qr(
             return Err(cancel_error(local_sig));
         }
 
-        let step_res = if !started {
-            started = true;
-            run_cancellable(cancel, local_sig, engine.login_qr_start(&[])).await
-        } else {
-            run_cancellable(cancel, local_sig, engine.login_qr_step(&[])).await
-        };
-        let step = match step_res {
+        let step = match run_cancellable(cancel, local_sig, engine.login_qr_step(&[])).await {
             Ok(s) => s,
             Err(err) => {
                 qr.clear();

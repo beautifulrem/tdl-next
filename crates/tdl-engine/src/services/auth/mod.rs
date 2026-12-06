@@ -199,21 +199,7 @@ pub(crate) async fn login_password(
     persist_auth_session(engine, outcome).await
 }
 
-pub(crate) async fn login_qr_start(
-    engine: &EngineHandle,
-    except_ids: &[i64],
-) -> Result<QrStepOutcome, EngineError> {
-    execute_qr_step(engine, except_ids).await
-}
-
 pub(crate) async fn login_qr_step(
-    engine: &EngineHandle,
-    except_ids: &[i64],
-) -> Result<QrStepOutcome, EngineError> {
-    execute_qr_step(engine, except_ids).await
-}
-
-async fn execute_qr_step(
     engine: &EngineHandle,
     except_ids: &[i64],
 ) -> Result<QrStepOutcome, EngineError> {

@@ -1,17 +1,17 @@
 //! Headless application service modules (`dl`, `up`, `forward`, `chat`, `auth`, `account`,
 //! `backup`, `doctor`, `update`, MIME, Telegram HTML).
 
-pub mod account;
-pub mod auth;
-pub mod backup;
-pub mod chat;
-pub mod dl;
-pub mod doctor;
-pub mod forward;
-pub mod html;
-pub mod mime;
-pub mod up;
-pub mod update;
+pub(crate) mod account;
+pub(crate) mod auth;
+pub(crate) mod backup;
+pub(crate) mod chat;
+pub(crate) mod dl;
+pub(crate) mod doctor;
+pub(crate) mod forward;
+pub(crate) mod html;
+pub(crate) mod mime;
+pub(crate) mod up;
+pub(crate) mod update;
 
 use std::collections::HashSet;
 use std::path::Path;
@@ -19,7 +19,6 @@ use std::path::Path;
 use sha2::{Digest as _, Sha256};
 use tdl_core::{LinkTarget, TransferId, parse_peer_url};
 use tdl_protocol::{MessageSummary, PeerIdKind, PeerRefData, ProtocolError};
-use uuid::Uuid;
 
 use crate::CancelToken;
 use crate::engine::EngineHandle;
@@ -201,7 +200,7 @@ pub(crate) fn deterministic_transfer_id(seed_bytes: &[u8]) -> TransferId {
     bytes.copy_from_slice(&digest[..16]);
     bytes[6] = (bytes[6] & 0x0f) | 0x50;
     bytes[8] = (bytes[8] & 0x3f) | 0x80;
-    TransferId::from_uuid(Uuid::from_bytes(bytes))
+    TransferId::from_bytes(bytes)
 }
 
 pub(crate) fn peer_kind_tag(kind: PeerIdKind) -> u8 {

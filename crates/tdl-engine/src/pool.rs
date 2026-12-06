@@ -456,6 +456,13 @@ mod tests {
         }
     }
 
+    fn poll_once<F: std::future::Future>(
+        mut fut: std::pin::Pin<&mut F>,
+    ) -> std::task::Poll<F::Output> {
+        let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+        fut.as_mut().poll(&mut cx)
+    }
+
     #[tokio::test]
     async fn canceled_task_releases_slot_while_app_config_is_initializing() {
         let backend = Arc::new(tdl_testkit::InMemBackend::new(0));
@@ -469,17 +476,17 @@ mod tests {
         );
         let initializer = pool.hints_once.get_or_init(std::future::pending);
         tokio::pin!(initializer);
-        assert!(futures_util::poll!(&mut initializer).is_pending());
+        assert!(poll_once(initializer.as_mut()).is_pending());
 
         let cancel = CancelToken::new();
         let waiter = pool.acquire_task_slot(Some(1024), &cancel);
         tokio::pin!(waiter);
-        assert!(futures_util::poll!(&mut waiter).is_pending());
+        assert!(poll_once(waiter.as_mut()).is_pending());
         assert_eq!(pool.global_task_sem.available_permits(), 1);
 
         cancel.cancel();
         assert!(matches!(
-            futures_util::poll!(&mut waiter),
+            poll_once(waiter.as_mut()),
             std::task::Poll::Ready(Err(EngineError::Canceled))
         ));
         assert_eq!(pool.global_task_sem.available_permits(), 1);
@@ -510,7 +517,7 @@ mod tests {
         // Second large task blocks on large_queue_gate without consuming the remaining global slot.
         let large2 = pool.acquire_task_slot(Some(BIG_FILE_THRESHOLD + 1), &cancel);
         tokio::pin!(large2);
-        assert!(futures_util::poll!(&mut large2).is_pending());
+        assert!(poll_once(large2.as_mut()).is_pending());
 
         // Small task must acquire immediately without being starved by blocked large2.
         let small = tokio::time::timeout(

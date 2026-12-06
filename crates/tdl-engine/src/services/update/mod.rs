@@ -4,18 +4,15 @@ mod client;
 mod notice;
 mod verify;
 
-pub use archive::{extract_binary_from_targz, extract_binary_from_zip};
-pub use channel::{
-    INSTALL_CHANNEL_ENV, InstallChannel, NodeManager, NodeScope, UpdateRoute,
-    detect_install_channel,
-};
+use archive::extract_binary_from_targz;
+pub use archive::extract_binary_from_zip;
+pub use channel::{InstallChannel, NodeManager, NodeScope, UpdateRoute, detect_install_channel};
 pub use notice::{
-    NO_UPDATE_CHECK_ENV, NOTICE_STATE_FILE, NoticeState, UpdateNotice, UpdateNotifier,
-    fetch_latest_stable, is_newer_stable, update_check_disabled_by_env,
+    NOTICE_STATE_FILE, NoticeState, UpdateNotice, UpdateNotifier, fetch_latest_stable,
+    update_check_disabled_by_env,
 };
-pub use verify::{
-    UpdatePublicKey, VersionCompare, asset_name_for, compare_update_versions, parse_checksums_txt,
-};
+pub use verify::UpdatePublicKey;
+use verify::{VersionCompare, asset_name_for, compare_update_versions, parse_checksums_txt};
 
 use std::io::Seek;
 use std::path::PathBuf;

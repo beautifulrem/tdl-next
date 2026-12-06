@@ -14,7 +14,9 @@ use tdl_protocol::{CdnRedirectInfo, FileLocation, ProtocolError};
 use tokio::sync::{Mutex, RwLock};
 use tokio::task::JoinSet;
 
-use super::download_common::{ChunkFetchParams, count_file_migrate, extract_flood_wait};
+use super::download_common::{
+    ChunkFetchParams, count_file_migrate, extract_flood_wait, fetch_pool_chunk,
+};
 use super::resume::{now_unix_ms, plan_gap_chunks};
 use super::{ActiveWorkerGuard, KernelDownloadRequest, KernelDownloadResult, TransferKernel};
 use crate::CancelToken;
@@ -333,21 +335,21 @@ impl TransferKernel {
             };
 
             let req_start = Instant::now();
-            let fetch_res = self
-                .fetch_download_chunk(
-                    ChunkFetchParams {
-                        task_id: Some(shared.task_id),
-                        location: &loc,
-                        cdn_redirect: redirect_opt.as_ref(),
-                        offset: spec.offset,
-                        limit: spec.limit,
-                        precise: spec.precise,
-                        force_master,
-                        takeout_id: shared.takeout_id,
-                    },
-                    &cancel,
-                )
-                .await?;
+            let fetch_res = fetch_pool_chunk(
+                &self.pool,
+                ChunkFetchParams {
+                    task_id: Some(shared.task_id),
+                    location: &loc,
+                    cdn_redirect: redirect_opt.as_ref(),
+                    offset: spec.offset,
+                    limit: spec.limit,
+                    precise: spec.precise,
+                    force_master,
+                    takeout_id: shared.takeout_id,
+                },
+                &cancel,
+            )
+            .await?;
 
             match fetch_res {
                 Ok(chunk) => {
@@ -491,7 +493,7 @@ impl TransferKernel {
                     continue;
                 }
                 Err(ProtocolError::SlowmodeWait { seconds }) => {
-                    self.handle_slowmode_wait(shared.task_id, effective_dc, seconds, &cancel)
+                    self.handle_slowmode_wait(shared.task_id, seconds, &cancel)
                         .await?;
                     continue;
                 }

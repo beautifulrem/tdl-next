@@ -230,8 +230,8 @@ async fn dl_grouped_12_items_deadlock_free_post_rewrite_skip_same_deleted_and_se
         .expect("prepare serve");
     assert_eq!(session.entries.len(), 1);
     assert!(session.takeout_lease.is_none());
-    assert!(session.allowlist.get(2001, 50).await.is_some());
-    assert!(session.allowlist.get(2001, 999).await.is_none());
+    assert!(session.allowlist.get(2001, 50).is_some());
+    assert!(session.allowlist.get(2001, 999).is_none());
     let reader = engine.open_serve_reader_with_options(session.entries[0].clone(), None);
     let bytes = reader
         .read_range(0, 8, &engine.cancel_token())

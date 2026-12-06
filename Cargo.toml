@@ -102,7 +102,7 @@ tempfile = "3"
 rcgen = { version = "0.14", default-features = false, features = ["ring"] }
 
 # HTTP client, updates, archives & testkit mock HTTP server
-reqwest = { version = "0.13", default-features = false, features = ["rustls-no-provider", "json", "stream", "socks", "http2"] }
+reqwest = { version = "0.13", default-features = false, features = ["rustls-no-provider", "socks", "http2"] }
 semver = "1"
 tar = { version = "0.4.46", default-features = false }
 zip = { version = "9.8", default-features = false, features = ["deflate-flate2"] }

@@ -359,14 +359,14 @@ async fn handle_request(
     let is_head = method == Method::HEAD;
     let path = req.uri().path();
     if path == "/" {
-        return handle_index(&state.allowlist, is_head).await;
+        return handle_index(&state.allowlist, is_head);
     }
 
     let Some((dialog_id, message_id)) = parse_media_route(path) else {
         return plain_error_response(StatusCode::NOT_FOUND, "not found\n");
     };
 
-    let Some(entry) = state.allowlist.get(dialog_id, message_id).await else {
+    let Some(entry) = state.allowlist.get(dialog_id, message_id) else {
         return plain_error_response(StatusCode::FORBIDDEN, "forbidden\n");
     };
 
@@ -381,8 +381,8 @@ async fn handle_request(
     .await
 }
 
-async fn handle_index(allowlist: &ServeAllowlist, is_head: bool) -> Response<ServeBody> {
-    let entries = allowlist.list().await;
+fn handle_index(allowlist: &ServeAllowlist, is_head: bool) -> Response<ServeBody> {
+    let entries = allowlist.list();
     let mut html = String::from(
         "<!DOCTYPE html><html><head><meta charset=\"utf-8\"><title>TDLN Serve</title></head><body><h1>Allowed Media</h1><ul>",
     );

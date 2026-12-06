@@ -52,12 +52,12 @@ impl ServeAllowlist {
     }
 
     /// Looks up `(dialog_id, message_id)`; returns `None` if not explicitly allowlisted.
-    pub async fn get(&self, dialog_id: i64, message_id: i32) -> Option<ServeMediaEntry> {
+    pub fn get(&self, dialog_id: i64, message_id: i32) -> Option<ServeMediaEntry> {
         self.entries.get(&(dialog_id, message_id)).cloned()
     }
 
     /// Lists all authorized entries sorted deterministically by `(dialog_id, message_id)`.
-    pub async fn list(&self) -> Vec<ServeMediaEntry> {
+    pub fn list(&self) -> Vec<ServeMediaEntry> {
         let mut out: Vec<ServeMediaEntry> = self.entries.values().cloned().collect();
         out.sort_by_key(|e| (e.dialog_id, e.message_id));
         out

@@ -139,18 +139,6 @@ impl InlineProgressState {
                 kind,
                 ..
             } => self.on_rate_limit_wait(dc_id, wait_seconds, kind, debug),
-            EngineEvent::DcPoolMetrics(pool) => {
-                if debug {
-                    self.last_diag = Some(format!(
-                        "debug: rpc pool lanes={} inflight={} cooldowns={}",
-                        pool.total_lanes,
-                        pool.total_in_flight,
-                        pool.active_cooldowns.len()
-                    ));
-                }
-                self.pool = pool;
-                None
-            }
             EngineEvent::LogNotice { level, message, .. } => {
                 let clean = sanitize_single_line(&message);
                 if matches!(level, NoticeLevel::Warn) {

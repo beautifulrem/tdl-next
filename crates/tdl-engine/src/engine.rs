@@ -21,7 +21,7 @@ use crate::serve_stream::{ServeMediaEntry, ServeMediaRangeReader};
 use crate::services::account::{AccountSummary, LogoutSummary};
 use crate::services::auth::{
     AuthSessionInfo, LoginStepOutcome, QrStepOutcome, TdataAccountSelector, TdataImportOptions,
-    TdataImportOutcome, TdataInspection, TwoFactorChallenge,
+    TdataImportOutcome, TwoFactorChallenge,
 };
 use crate::services::backup::{BackupOptions, BackupSummary, RecoverOptions};
 use crate::services::chat::{
@@ -31,7 +31,7 @@ use crate::services::dl::{DownloadOptions, DownloadSummary, ServeSession};
 use crate::services::doctor::DoctorReport;
 use crate::services::forward::{ForwardOptions, ForwardSummary};
 use crate::services::up::{UploadOptions, UploadSummary};
-use crate::services::update::{UpdateApplyResult, UpdateCheckResult, UpdateOptions};
+use crate::services::update::{UpdateApplyResult, UpdateOptions};
 use crate::takeout::{TakeoutLease, TakeoutManager};
 use crate::transfer_lock::{
     acquire_shared_transfer_lock, transfer_lock_path, try_exclusive_transfer_lock,
@@ -529,22 +529,9 @@ impl EngineHandle {
         crate::services::auth::login_password(self, challenge, password).await
     }
 
-    /// Starts QR login (`auth.exportLoginToken`), following `MigrateTo` and handling 2FA.
-    pub async fn login_qr_start(&self, except_ids: &[i64]) -> Result<QrStepOutcome, EngineError> {
-        crate::services::auth::login_qr_start(self, except_ids).await
-    }
-
-    /// Polls/advances QR login (`auth.exportLoginToken` / `auth.importLoginToken`), persisting on success.
+    /// Starts or polls QR login (`auth.exportLoginToken` / `auth.importLoginToken`), persisting on success.
     pub async fn login_qr_step(&self, except_ids: &[i64]) -> Result<QrStepOutcome, EngineError> {
         crate::services::auth::login_qr_step(self, except_ids).await
-    }
-
-    /// Inspects a Telegram Desktop `tdata` directory and returns non-secret account summaries.
-    pub fn inspect_tdata(
-        desktop_path: Option<&Path>,
-        passcode: &[u8],
-    ) -> Result<TdataInspection, EngineError> {
-        crate::services::auth::inspect_tdata(desktop_path, passcode)
     }
 
     /// Imports a specific Telegram Desktop `tdata` account into the active namespace.
@@ -608,15 +595,6 @@ impl EngineHandle {
         ntp_probe: Option<&str>,
     ) -> Result<DoctorReport, EngineError> {
         crate::services::doctor::doctor_diagnostics(self, ntp_probe).await
-    }
-
-    /// Checks `beautifulrem/tdl-next` releases (or `TDLN_UPDATE_BASE_URL`) for an available update.
-    pub async fn check_update(
-        &self,
-        opts: UpdateOptions,
-        cancel: &CancelToken,
-    ) -> Result<UpdateCheckResult, EngineError> {
-        crate::services::update::check_update(&self.config().app, opts, cancel).await
     }
 
     /// Downloads, SHA-256 + Ed25519 verifies, safely extracts, and atomically swaps an update binary.

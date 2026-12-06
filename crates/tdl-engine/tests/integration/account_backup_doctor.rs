@@ -37,7 +37,7 @@ async fn backup_and_recover_roundtrip_and_safety() {
     .await;
 
     // 1. Seed a stored namespace session + credentials via QR login so backup/recover has real state.
-    let step1 = engine.login_qr_start(&[]).await.expect("qr start");
+    let step1 = engine.login_qr_step(&[]).await.expect("qr start");
     assert!(matches!(step1, QrStepOutcome::Token { .. }));
     let step2 = engine.login_qr_step(&[]).await.expect("qr step");
     assert!(matches!(step2, QrStepOutcome::Success(_)));
