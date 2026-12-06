@@ -25,7 +25,6 @@ rcgen.workspace = true
 
 aes.workspace = true
 ctr.workspace = true
-hmac.workspace = true
 pbkdf2.workspace = true
 sha2.workspace = true
 sha1.workspace = true

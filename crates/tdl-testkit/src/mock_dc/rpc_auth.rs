@@ -3,7 +3,6 @@ use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
 use grammers_tl_types::{self as tl, Cursor, Deserializable, Identifiable, Serializable};
-use hmac::Hmac;
 use num_bigint::BigUint;
 use sha2::{Digest as _, Sha256, Sha512};
 
@@ -475,7 +474,7 @@ fn srp_sh(data: &[u8], salt: &[u8]) -> [u8; 32] {
 fn srp_ph2(password: &[u8], salt1: &[u8], salt2: &[u8]) -> [u8; 32] {
     let h1 = srp_sh(&srp_sh(password, salt1), salt2);
     let mut dk = [0u8; 64];
-    pbkdf2::pbkdf2::<Hmac<Sha512>>(&h1, salt1, 100_000, &mut dk).expect("pbkdf2 hmac sha512");
+    pbkdf2::pbkdf2_hmac::<Sha512>(&h1, salt1, 100_000, &mut dk);
     srp_sh(&dk, salt2)
 }
 

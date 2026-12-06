@@ -72,7 +72,6 @@ async-trait = "0.1"
 # Crypto, framing & math
 aes = "0.9"
 ctr = "0.10"
-hmac = "0.13"
 md5 = "0.8"
 pbkdf2 = "0.13"
 sha2 = "0.11"

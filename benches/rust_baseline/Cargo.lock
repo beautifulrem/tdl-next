@@ -3191,7 +3191,6 @@ dependencies = [
  "getrandom 0.4.3",
  "grammers-crypto",
  "grammers-tl-types",
- "hmac",
  "http",
  "http-body-util",
  "hyper",
