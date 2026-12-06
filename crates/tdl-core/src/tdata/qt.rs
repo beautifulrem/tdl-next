@@ -269,7 +269,7 @@ fn decrypt_tdf_payload(
 }
 
 /// Decodes an account's `<file_key>{0,1,s}` `TDF$` container.
-pub fn parse_mtp_authorization(
+pub(crate) fn parse_mtp_authorization(
     tdf: &TdfFile,
     local_key: &[u8; 256],
 ) -> Result<TdataAuthorization, CoreError> {

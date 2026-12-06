@@ -53,24 +53,19 @@ pub fn discover_tdata_paths_for(
 ) -> Vec<PathBuf> {
     match os {
         TargetOs::MacOs => home
-            .map(|h| {
-                vec![append_tdata(
-                    h.join("Library/Application Support/Telegram Desktop"),
-                )]
-            })
+            .map(|h| vec![h.join("Library/Application Support/Telegram Desktop/tdata")])
             .unwrap_or_default(),
         TargetOs::Linux => {
             let mut paths = Vec::new();
             if let Some(h) = home {
-                let legacy_root = h.join(".TelegramDesktop");
-                let legacy_tdata = append_tdata(legacy_root);
+                let legacy_tdata = h.join(".TelegramDesktop/tdata");
                 if has_any_settings_file(&legacy_tdata) {
                     return vec![legacy_tdata];
                 }
-                paths.push(append_tdata(h.join(".local/share/Telegram Desktop")));
-                paths.push(append_tdata(h.join(".local/share/KotatogramDesktop")));
-                paths.push(append_tdata(h.join(".local/share/64Gram")));
-                paths.push(append_tdata(h.join(".local/share/TelegramDesktop")));
+                paths.push(h.join(".local/share/Telegram Desktop/tdata"));
+                paths.push(h.join(".local/share/KotatogramDesktop/tdata"));
+                paths.push(h.join(".local/share/64Gram/tdata"));
+                paths.push(h.join(".local/share/TelegramDesktop/tdata"));
 
                 // Fix Go `tpath_linux.go:32`: expand `<home>/snap/telegram-desktop/*/...` cleanly
                 let snap_base = h.join("snap/telegram-desktop");
@@ -78,19 +73,17 @@ pub fn discover_tdata_paths_for(
                     let mut snap_entries: Vec<PathBuf> = entries
                         .flatten()
                         .filter(|e| e.file_type().is_ok_and(|t| t.is_dir()))
-                        .map(|e| append_tdata(e.path().join(".local/share/TelegramDesktop")))
+                        .map(|e| e.path().join(".local/share/TelegramDesktop/tdata"))
                         .collect();
                     snap_entries.sort();
                     paths.extend(snap_entries);
                 }
 
                 // Flatpak candidate
-                paths.push(append_tdata(
-                    h.join(".var/app/org.telegram.desktop/data/TelegramDesktop"),
-                ));
+                paths.push(h.join(".var/app/org.telegram.desktop/data/TelegramDesktop/tdata"));
             }
             if let Some(xdg) = xdg_data_home {
-                let candidate = append_tdata(xdg.join("TelegramDesktop"));
+                let candidate = xdg.join("TelegramDesktop/tdata");
                 if !paths.contains(&candidate) {
                     paths.push(candidate);
                 }
@@ -102,19 +95,11 @@ pub fn discover_tdata_paths_for(
                 return Vec::new();
             };
             vec![
-                append_tdata(app.join("Telegram Desktop")),
-                append_tdata(app.join("Telegram Desktop UWP")),
+                app.join("Telegram Desktop").join("tdata"),
+                app.join("Telegram Desktop UWP").join("tdata"),
             ]
         }
         TargetOs::Other => Vec::new(),
-    }
-}
-
-fn append_tdata(p: PathBuf) -> PathBuf {
-    if p.file_name().is_some_and(|n| n == "tdata") {
-        p
-    } else {
-        p.join("tdata")
     }
 }
 
