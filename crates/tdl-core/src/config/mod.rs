@@ -6,6 +6,7 @@ use std::time::Duration;
 
 use serde::{Deserialize, Deserializer, Serialize};
 use tdl_protocol::{ProxyConfig, validate_download_chunk};
+use zeroize::Zeroize as _;
 
 use crate::error::CoreError;
 
@@ -223,6 +224,16 @@ impl fmt::Debug for AppProfile {
     }
 }
 
+impl Drop for AppProfile {
+    fn drop(&mut self) {
+        match self {
+            Self::Builtin { api_hash, .. }
+            | Self::Desktop { api_hash, .. }
+            | Self::Custom { api_hash, .. } => api_hash.zeroize(),
+        }
+    }
+}
+
 /// Storage backend kind (`--storage type=...`).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum StorageKind {
@@ -231,21 +242,12 @@ pub enum StorageKind {
 }
 
 /// Storage configuration parsed from `--storage` / `TDLN_STORAGE`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct StorageConfig {
     pub kind: StorageKind,
     /// `path=` from the spec, kept so old specs still parse. Storage never reads it: the
     /// database always lives in the data directory, and the CLI warns when it is set.
     pub path: Option<PathBuf>,
-}
-
-impl Default for StorageConfig {
-    fn default() -> Self {
-        Self {
-            kind: StorageKind::Sqlite,
-            path: None,
-        }
-    }
 }
 
 impl StorageConfig {
