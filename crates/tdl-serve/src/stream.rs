@@ -100,7 +100,11 @@ pub(crate) fn spawn_range_stream(
             if let Err(err) =
                 stream_range_slice(range, &reader, &state_for_spawn, &tx, &stream_cancel).await
             {
-                let _ = tx.send(Err(err)).await;
+                tokio::select! {
+                    () = stream_cancel.cancelled() => {}
+                    () = tx.closed() => {}
+                    _ = tx.send(Err(err)) => {}
+                }
                 return;
             }
         }
@@ -134,6 +138,7 @@ async fn stream_range_slice(
         let block_end = block_start.saturating_add(BLOCK_SIZE).min(total_size);
         let expected_block_len = (block_end - block_start) as usize;
 
+        let block_deadline = tokio::time::Instant::now().checked_add(fetch_timeout);
         let block_bytes = loop {
             match state.cache.acquire_block_slot(
                 dialog_id,
@@ -143,12 +148,18 @@ async fn stream_range_slice(
             ) {
                 BlockFetchSlot::Cached(cached) => break cached,
                 BlockFetchSlot::Waiter(mut rx) => {
-                    let wait_fut = tokio::time::timeout(fetch_timeout, async {
+                    let wait_inner = async {
                         rx.wait_for(Option::is_some)
                             .await
                             .ok()
                             .and_then(|bytes| bytes.clone())
-                    });
+                    };
+                    let wait_fut = async {
+                        match block_deadline {
+                            Some(deadline) => tokio::time::timeout_at(deadline, wait_inner).await,
+                            None => tokio::time::timeout(fetch_timeout, wait_inner).await,
+                        }
+                    };
                     let maybe_bytes = tokio::select! {
                         () = tx.closed() => {
                             stream_cancel.cancel();
@@ -170,10 +181,14 @@ async fn stream_range_slice(
                     }
                 }
                 BlockFetchSlot::Leader(leader) => {
-                    let fetch_fut = tokio::time::timeout(
-                        fetch_timeout,
-                        reader.read_range(block_start, expected_block_len, stream_cancel),
-                    );
+                    let read_inner =
+                        reader.read_range(block_start, expected_block_len, stream_cancel);
+                    let fetch_fut = async {
+                        match block_deadline {
+                            Some(deadline) => tokio::time::timeout_at(deadline, read_inner).await,
+                            None => tokio::time::timeout(fetch_timeout, read_inner).await,
+                        }
+                    };
                     let fetched = tokio::select! {
                         () = tx.closed() => {
                             stream_cancel.cancel();
@@ -232,6 +247,7 @@ async fn send_frame(
     stream_cancel: &CancelToken,
 ) -> bool {
     tokio::select! {
+        () = stream_cancel.cancelled() => false,
         () = tx.closed() => {
             stream_cancel.cancel();
             false

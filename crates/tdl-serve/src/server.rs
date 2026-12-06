@@ -1,4 +1,5 @@
 use std::convert::Infallible;
+use std::fmt::Write as _;
 use std::net::SocketAddr;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -11,6 +12,7 @@ use hyper::body::Incoming;
 use hyper::server::conn::http1;
 use hyper::service::service_fn;
 use hyper_util::rt::{TokioIo, TokioTimer};
+use sha2::{Digest as _, Sha256};
 use tdl_engine::{
     CancelToken, EngineHandle, ServeAllowlist, ServeMediaEntry, ServeSession, TakeoutLease,
 };
@@ -20,7 +22,7 @@ use tokio::net::TcpListener;
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, watch};
 use tokio::task::{JoinHandle, JoinSet};
 
-use crate::auth::{authorize_request, resolve_serve_token};
+use crate::auth::{authorize_request, resolve_serve_token, token_digest};
 use crate::cache::{ReaderRegistry, ServerChunkCache};
 use crate::config::ServeConfig;
 use crate::error::ServeError;
@@ -38,8 +40,6 @@ use responses::{
 };
 
 pub(crate) type ServeBody = BoxBody<Bytes, ServeError>;
-
-static BOUNDARY_SEQ: AtomicU64 = AtomicU64::new(1);
 
 /// Running HTTP range server handle returned by [`start_serve`] / [`start_serve_session`].
 ///
@@ -121,13 +121,30 @@ pub async fn start_serve_session(
 pub(crate) struct ServerState {
     pub(crate) engine: EngineHandle,
     pub(crate) allowlist: ServeAllowlist,
-    pub(crate) token: ServeAuthToken,
+    pub(crate) token_digest: [u8; 32],
+    pub(crate) boundary_key: [u8; 32],
+    pub(crate) boundary_seq: AtomicU64,
     pub(crate) config: ServeConfig,
     pub(crate) cache: ServerChunkCache,
     pub(crate) readers: ReaderRegistry,
     pub(crate) in_flight_sem: Arc<Semaphore>,
     pub(crate) request_cancel: CancelToken,
     pub(crate) takeout_id: Option<TakeoutSessionId>,
+}
+
+impl ServerState {
+    fn next_multipart_boundary(&self) -> String {
+        let seq = self.boundary_seq.fetch_add(1, Ordering::Relaxed);
+        let mut hasher = Sha256::new();
+        hasher.update(self.boundary_key);
+        hasher.update(seq.to_le_bytes());
+        let digest = hasher.finalize();
+        let mut out = String::with_capacity(32);
+        for b in &digest[..16] {
+            let _ = write!(out, "{b:02x}");
+        }
+        out
+    }
 }
 
 async fn start_serve_internal(
@@ -158,10 +175,21 @@ async fn start_serve_internal(
 
     let takeout_id = takeout_lease.as_ref().map(TakeoutLease::id);
     let request_cancel = engine.cancel_token();
+    let expected_token_digest = token_digest(&token);
+    let boundary_key: [u8; 32] = {
+        let mut hasher = Sha256::new();
+        hasher.update(expected_token_digest);
+        if let Ok(salt) = ServeAuthToken::generate() {
+            hasher.update(salt.as_str().as_bytes());
+        }
+        hasher.finalize().into()
+    };
     let state = Arc::new(ServerState {
         engine,
         allowlist: allowlist.clone(),
-        token: token.clone(),
+        token_digest: expected_token_digest,
+        boundary_key,
+        boundary_seq: AtomicU64::new(1),
         cache: ServerChunkCache::new(config.limits.max_cache_bytes),
         readers: ReaderRegistry::default(),
         in_flight_sem: Arc::new(Semaphore::new(config.limits.max_in_flight_requests)),
@@ -252,6 +280,7 @@ async fn accept_loop(
             .serve_connection(io, service);
 
         let mut conn_stop = stop_rx.clone();
+        let conn_cancel = request_cancel.clone();
         conn_tasks.spawn(async move {
             let _permit = permit;
             tokio::pin!(conn);
@@ -265,6 +294,12 @@ async fn accept_loop(
                     conn.as_mut().graceful_shutdown();
                     if let Err(err) = conn.await {
                         tracing::debug!(error = %err, "tdl-serve connection closed during shutdown");
+                    }
+                }
+                () = conn_cancel.cancelled() => {
+                    conn.as_mut().graceful_shutdown();
+                    if let Err(err) = conn.await {
+                        tracing::debug!(error = %err, "tdl-serve connection closed on cancel");
                     }
                 }
             }
@@ -299,7 +334,7 @@ async fn handle_request(
     }
 
     // Mandatory bearer auth BEFORE method/route/allowlist evaluation.
-    if !authorize_request(req.headers(), &state.token) {
+    if !authorize_request(req.headers(), &state.token_digest) {
         return unauthorized_response();
     }
 
@@ -353,7 +388,8 @@ async fn handle_index(allowlist: &ServeAllowlist, is_head: bool) -> Response<Ser
     );
     for entry in entries {
         let escaped_name = escape_html(&entry.file_name);
-        html.push_str(&format!(
+        let _ = write!(
+            html,
             "<li><a href=\"/{}/{}\">{}/{}</a> &mdash; {} ({} bytes)</li>",
             entry.dialog_id,
             entry.message_id,
@@ -361,7 +397,7 @@ async fn handle_index(allowlist: &ServeAllowlist, is_head: bool) -> Response<Ser
             entry.message_id,
             escaped_name,
             entry.total_size
-        ));
+        );
     }
     html.push_str("</ul></body></html>");
 
@@ -404,110 +440,107 @@ async fn handle_media_request(
     let content_type = sanitize_content_type(&entry.mime_type);
     let content_disposition = content_disposition_attachment(&entry.file_name);
 
-    let range_header_val = match headers.get(header::RANGE) {
-        Some(v) => match v.to_str() {
+    let mut range_headers = headers.get_all(header::RANGE).iter();
+    let range_header_val = match (range_headers.next(), range_headers.next()) {
+        (None, _) => None,
+        (Some(_), Some(_)) => return unsatisfiable_response(total_size),
+        (Some(v), None) => match v.to_str() {
             Ok(s) => Some(s),
-            Err(_) => {
-                return unsatisfiable_response(total_size);
-            }
+            Err(_) => return unsatisfiable_response(total_size),
         },
-        None => None,
     };
 
-    let effective_range = match (range_header_val, headers.get(header::IF_RANGE)) {
-        (Some(r), Some(if_range)) => {
-            if if_range_matches(if_range, &etag, last_modified.as_deref()) {
-                Some(r)
-            } else {
-                None
-            }
-        }
-        (other, _) => other,
-    };
-
-    let (status, range) = match parse_range_header(
-        effective_range,
-        total_size,
-        state.config.limits.max_ranges_per_request,
+    let mut if_range_headers = headers.get_all(header::IF_RANGE).iter();
+    let effective_range = match (
+        range_header_val,
+        if_range_headers.next(),
+        if_range_headers.next(),
     ) {
-        RangeOutcome::Unsatisfiable => return unsatisfiable_response(total_size),
-        // The whole file is the range 0..=total-1; an empty file has none to stream.
-        RangeOutcome::Full => (
-            StatusCode::OK,
-            total_size.checked_sub(1).map(|end_inclusive| ByteRange {
-                start: 0,
-                end_inclusive,
-            }),
-        ),
-        RangeOutcome::Single(range) => (StatusCode::PARTIAL_CONTENT, Some(range)),
-        RangeOutcome::Multiple(ranges) => {
-            let seq = BOUNDARY_SEQ.fetch_add(1, Ordering::Relaxed);
-            let boundary = format!("tdlnserve_boundary_{seq:016x}");
-            let part_ct = content_type.to_str().unwrap_or("application/octet-stream");
-
-            let mut parts = Vec::with_capacity(ranges.len());
-            let mut total_body_len = 0u64;
-            for (idx, range) in ranges.into_iter().enumerate() {
-                let prefix = if idx == 0 {
-                    format!(
-                        "--{boundary}\r\nContent-Type: {part_ct}\r\nContent-Range: bytes {}-{}/{total_size}\r\n\r\n",
-                        range.start, range.end_inclusive
-                    )
-                } else {
-                    format!(
-                        "\r\n--{boundary}\r\nContent-Type: {part_ct}\r\nContent-Range: bytes {}-{}/{total_size}\r\n\r\n",
-                        range.start, range.end_inclusive
-                    )
-                };
-                total_body_len = total_body_len
-                    .saturating_add(prefix.len() as u64)
-                    .saturating_add(range.len());
-                parts.push((Bytes::from(prefix), range));
-            }
-            let epilogue = Bytes::from(format!("\r\n--{boundary}--\r\n"));
-            total_body_len = total_body_len.saturating_add(epilogue.len() as u64);
-
-            let multipart_ct =
-                http::HeaderValue::from_str(&format!("multipart/byteranges; boundary={boundary}"))
-                    .unwrap_or_else(|_| http::HeaderValue::from_static("multipart/byteranges"));
-
-            let mut resp = if is_head {
-                Response::new(empty_body())
-            } else {
-                let reader = state
-                    .readers
-                    .get_or_open(&entry, &state.engine, state.takeout_id);
-                let hold = StreamHold::new(in_flight, Arc::new(request_guard));
-                Response::new(spawn_range_stream(
-                    parts,
-                    epilogue,
-                    reader,
-                    Arc::clone(&state),
-                    hold,
-                ))
-            };
-            *resp.status_mut() = StatusCode::PARTIAL_CONTENT;
-            apply_common_media_headers(
-                resp.headers_mut(),
-                &multipart_ct,
-                &content_disposition,
-                &etag,
-                last_modified.as_deref(),
-                total_body_len,
-            );
-            return resp;
+        (Some(_), Some(_), Some(_)) => None,
+        (Some(r), Some(if_range), None) => {
+            if_range_matches(if_range, &etag, last_modified.as_deref()).then_some(r)
         }
+        (other, _, _) => other,
     };
 
-    let mut resp = match range {
-        Some(range) if !is_head => {
+    let (status, resp_content_type, content_length, content_range, stream_spec) =
+        match parse_range_header(
+            effective_range,
+            total_size,
+            state.config.limits.max_ranges_per_request,
+        ) {
+            RangeOutcome::Unsatisfiable => return unsatisfiable_response(total_size),
+            // The whole file is the range 0..=total-1; an empty file has none to stream.
+            RangeOutcome::Full => (
+                StatusCode::OK,
+                content_type,
+                total_size,
+                None,
+                total_size.checked_sub(1).map(|end_inclusive| {
+                    (
+                        vec![(
+                            Bytes::new(),
+                            ByteRange {
+                                start: 0,
+                                end_inclusive,
+                            },
+                        )],
+                        Bytes::new(),
+                    )
+                }),
+            ),
+            RangeOutcome::Single(range) => (
+                StatusCode::PARTIAL_CONTENT,
+                content_type,
+                range.len(),
+                http::HeaderValue::from_str(&format!(
+                    "bytes {}-{}/{total_size}",
+                    range.start, range.end_inclusive
+                ))
+                .ok(),
+                Some((vec![(Bytes::new(), range)], Bytes::new())),
+            ),
+            RangeOutcome::Multiple(ranges) => {
+                let boundary = state.next_multipart_boundary();
+                let part_ct = content_type.to_str().unwrap_or("application/octet-stream");
+                let mut parts = Vec::with_capacity(ranges.len());
+                let mut total_body_len = 0u64;
+                for (idx, range) in ranges.into_iter().enumerate() {
+                    let lead = if idx == 0 { "" } else { "\r\n" };
+                    let prefix = format!(
+                        "{lead}--{boundary}\r\nContent-Type: {part_ct}\r\nContent-Range: bytes {}-{}/{total_size}\r\n\r\n",
+                        range.start, range.end_inclusive
+                    );
+                    total_body_len = total_body_len
+                        .saturating_add(prefix.len() as u64)
+                        .saturating_add(range.len());
+                    parts.push((Bytes::from(prefix), range));
+                }
+                let epilogue = Bytes::from(format!("\r\n--{boundary}--\r\n"));
+                total_body_len = total_body_len.saturating_add(epilogue.len() as u64);
+                let multipart_ct = http::HeaderValue::from_str(&format!(
+                    "multipart/byteranges; boundary={boundary}"
+                ))
+                .unwrap_or_else(|_| http::HeaderValue::from_static("multipart/byteranges"));
+                (
+                    StatusCode::PARTIAL_CONTENT,
+                    multipart_ct,
+                    total_body_len,
+                    None,
+                    Some((parts, epilogue)),
+                )
+            }
+        };
+
+    let mut resp = match stream_spec {
+        Some((parts, epilogue)) if !is_head => {
             let reader = state
                 .readers
                 .get_or_open(&entry, &state.engine, state.takeout_id);
             let hold = StreamHold::new(in_flight, Arc::new(request_guard));
             Response::new(spawn_range_stream(
-                vec![(Bytes::new(), range)],
-                Bytes::new(),
+                parts,
+                epilogue,
                 reader,
                 Arc::clone(&state),
                 hold,
@@ -518,19 +551,13 @@ async fn handle_media_request(
     *resp.status_mut() = status;
     apply_common_media_headers(
         resp.headers_mut(),
-        &content_type,
+        &resp_content_type,
         &content_disposition,
         &etag,
         last_modified.as_deref(),
-        range.map_or(0, ByteRange::len),
+        content_length,
     );
-    if status == StatusCode::PARTIAL_CONTENT
-        && let Some(range) = range
-        && let Ok(cr) = http::HeaderValue::from_str(&format!(
-            "bytes {}-{}/{total_size}",
-            range.start, range.end_inclusive
-        ))
-    {
+    if let Some(cr) = content_range {
         resp.headers_mut().insert(header::CONTENT_RANGE, cr);
     }
     resp

@@ -99,23 +99,13 @@ fn neutralize_filename_param(input: &str) -> String {
 /// at most one `filename=` parameter.
 pub(crate) fn content_disposition_attachment(raw_name: &str) -> HeaderValue {
     let clean_utf8 = sanitize_disposition_filename(raw_name);
-    let ascii_raw: String = clean_utf8
-        .chars()
-        .map(|ch| if ch.is_ascii() { ch } else { '_' })
-        .collect();
-    let ascii_trimmed = ascii_raw.trim();
-    let ascii_safe = if ascii_trimmed.is_empty() || ascii_trimmed == "." || ascii_trimmed == ".." {
-        "download.bin".to_string()
+    let header_str = if clean_utf8.is_ascii() {
+        format!("attachment; filename=\"{clean_utf8}\"")
     } else {
-        cap_filename_utf8(
-            neutralize_filename_param(ascii_trimmed),
-            MAX_DISPOSITION_FILENAME_BYTES,
-        )
-    };
-
-    let header_str = if clean_utf8 == ascii_safe {
-        format!("attachment; filename=\"{ascii_safe}\"")
-    } else {
+        let ascii_safe: String = clean_utf8
+            .chars()
+            .map(|ch| if ch.is_ascii() { ch } else { '_' })
+            .collect();
         let encoded = utf8_percent_encode(&clean_utf8, RFC5987_ENCODE_SET).to_string();
         format!("attachment; filename=\"{ascii_safe}\"; filename*=UTF-8''{encoded}")
     };
@@ -175,6 +165,32 @@ fn is_valid_rfc9110_quoted_string(s: &str) -> bool {
     true
 }
 
+/// Splits `;`-delimited HTTP header parameters while ignoring semicolons inside quoted strings.
+fn split_params_unquoted(raw: &str) -> Vec<&str> {
+    let bytes = raw.as_bytes();
+    let mut parts = Vec::new();
+    let mut start = 0;
+    let mut in_quotes = false;
+    let mut i = 0;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'\\' if in_quotes => {
+                i += 2;
+                continue;
+            }
+            b'"' => in_quotes = !in_quotes,
+            b';' if !in_quotes => {
+                parts.push(&raw[start..i]);
+                start = i + 1;
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    parts.push(&raw[start..]);
+    parts
+}
+
 /// Sanitizes an untrusted MIME string per RFC 9110 §8.3.1 (`type "/" subtype *( OWS ";" OWS parameter )`),
 /// falling back to `application/octet-stream`.
 pub(crate) fn sanitize_content_type(raw_mime: &str) -> HeaderValue {
@@ -198,7 +214,7 @@ pub(crate) fn sanitize_content_type(raw_mime: &str) -> HeaderValue {
         return fallback();
     }
     if let Some(params_raw) = params_opt {
-        for seg in params_raw.split(';') {
+        for seg in split_params_unquoted(params_raw) {
             let p = seg.trim();
             if p.is_empty() {
                 return fallback();
@@ -251,6 +267,10 @@ mod tests {
         assert_eq!(
             sanitize_content_type("text/html; charset=utf-8"),
             "text/html; charset=utf-8"
+        );
+        assert_eq!(
+            sanitize_content_type(r#"text/plain; note="a;b"; charset="utf-8""#),
+            r#"text/plain; note="a;b"; charset="utf-8""#
         );
         assert_eq!(
             sanitize_content_type("text / html"),

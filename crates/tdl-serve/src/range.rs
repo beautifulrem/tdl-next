@@ -79,16 +79,15 @@ pub(crate) fn parse_range_header(
                 let Some(suffix_len) = parse_ascii_u64(end_s) else {
                     return RangeOutcome::Unsatisfiable;
                 };
-                if suffix_len == 0 {
-                    return RangeOutcome::Unsatisfiable;
+                if suffix_len > 0 {
+                    let take = suffix_len.min(total_size);
+                    let start = total_size - take;
+                    let end_inclusive = total_size - 1;
+                    satisfiable.push(ByteRange {
+                        start,
+                        end_inclusive,
+                    });
                 }
-                let take = suffix_len.min(total_size);
-                let start = total_size - take;
-                let end_inclusive = total_size - 1;
-                satisfiable.push(ByteRange {
-                    start,
-                    end_inclusive,
-                });
             }
             (false, true) => {
                 // Open-ended byte range: `bytes=start-`
@@ -258,6 +257,15 @@ mod tests {
         assert_eq!(
             parse_range_header(Some("bytes=0-0, 1-1, 2-2"), 1000, 2),
             RangeOutcome::Unsatisfiable
+        );
+
+        // Multi-range where one range is unsatisfiable (-0 or past EOF) returns remaining satisfiable range.
+        assert_eq!(
+            parse_range_header(Some("bytes=-0, 0-10"), 1000, 16),
+            RangeOutcome::Single(ByteRange {
+                start: 0,
+                end_inclusive: 10
+            })
         );
 
         // Unsatisfiable and malformed

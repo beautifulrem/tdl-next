@@ -28,11 +28,16 @@ pub(crate) fn resolve_serve_token(
     }
 }
 
+/// Computes the SHA-256 digest of a [`ServeAuthToken`] for constant-time comparison.
+pub(crate) fn token_digest(token: &ServeAuthToken) -> [u8; 32] {
+    Sha256::digest(token.as_str().as_bytes()).into()
+}
+
 /// Validates a single `Authorization: Bearer <token>` header using SHA-256 + constant-time equality.
 ///
 /// Rejects missing headers, duplicate `Authorization` headers, non-Bearer schemes (e.g. `Basic`),
 /// empty tokens, and tokens containing internal whitespace.
-pub(crate) fn authorize_request(headers: &HeaderMap, expected: &ServeAuthToken) -> bool {
+pub(crate) fn authorize_request(headers: &HeaderMap, expected_digest: &[u8; 32]) -> bool {
     let mut all = headers.get_all(header::AUTHORIZATION).iter();
     let Some(first) = all.next() else {
         return false;
@@ -55,8 +60,7 @@ pub(crate) fn authorize_request(headers: &HeaderMap, expected: &ServeAuthToken) 
         return false;
     }
 
-    let expected_digest = Sha256::digest(expected.as_str().as_bytes());
-    let presented_digest = Sha256::digest(presented.as_bytes());
+    let presented_digest: [u8; 32] = Sha256::digest(presented.as_bytes()).into();
     bool::from(expected_digest.ct_eq(&presented_digest))
 }
 
@@ -88,32 +92,33 @@ mod tests {
             resolve_serve_token(&secrets, &ns, &ServeAuthMode::StoreOrGenerate).expect("unchanged");
         assert_eq!(still_stored, first);
 
+        let first_digest = token_digest(&first);
         let mut headers = HeaderMap::new();
-        assert!(!authorize_request(&headers, &first));
+        assert!(!authorize_request(&headers, &first_digest));
 
         headers.insert(
             header::AUTHORIZATION,
             HeaderValue::from_static("Basic dXNlcjpwYXNz"),
         );
-        assert!(!authorize_request(&headers, &first));
+        assert!(!authorize_request(&headers, &first_digest));
 
         headers.insert(
             header::AUTHORIZATION,
             HeaderValue::from_static("Bearer wrong-token"),
         );
-        assert!(!authorize_request(&headers, &first));
+        assert!(!authorize_request(&headers, &first_digest));
 
         headers.insert(
             header::AUTHORIZATION,
             HeaderValue::from_str(&format!("bearer {}", first.as_str())).expect("hdr"),
         );
-        assert!(authorize_request(&headers, &first));
+        assert!(authorize_request(&headers, &first_digest));
 
         // Duplicate Authorization headers must be rejected.
         headers.append(
             header::AUTHORIZATION,
             HeaderValue::from_str(&format!("Bearer {}", first.as_str())).expect("hdr"),
         );
-        assert!(!authorize_request(&headers, &first));
+        assert!(!authorize_request(&headers, &first_digest));
     }
 }
