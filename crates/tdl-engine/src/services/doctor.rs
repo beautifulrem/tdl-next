@@ -159,7 +159,10 @@ pub(crate) async fn doctor_diagnostics(
         proxy,
         ntp_server: app.ntp_server.clone(),
         mtproto_endpoint: app.mtproto_endpoint.map(|a| a.to_string()),
-        update_base_url: app.update_base_url.as_deref().map(redact_url_credentials),
+        update_base_url: app
+            .update_base_url
+            .as_deref()
+            .map(super::redact_url_credentials),
     };
 
     let storage = probe_storage_diagnostics(engine, db_strict_perms_ok, db_perm_error).await?;
@@ -366,17 +369,6 @@ pub fn format_doctor_table(report: &DoctorReport) -> String {
 /// Formats a [`DoctorReport`] as pretty JSON without ANSI escapes or secrets.
 pub fn format_doctor_json(report: &DoctorReport) -> Result<String, EngineError> {
     super::format_json_pretty(report, "doctor report")
-}
-
-fn redact_url_credentials(raw: &str) -> String {
-    match url::Url::parse(raw) {
-        Ok(mut parsed) if !parsed.username().is_empty() || parsed.password().is_some() => {
-            let _ = parsed.set_username("");
-            let _ = parsed.set_password(None);
-            parsed.to_string()
-        }
-        _ => raw.to_string(),
-    }
 }
 
 #[cfg(test)]

@@ -1,5 +1,5 @@
 use std::fs::File;
-use std::io::Write as _;
+use std::io::{Read as _, Write as _};
 use std::net::{IpAddr, Ipv4Addr};
 use std::time::Duration;
 
@@ -12,6 +12,9 @@ use tdl_core::AppConfig;
 use super::{DEFAULT_UPDATE_BASE_URL, MAX_RELEASE_JSON_BYTES, UPDATE_REPO_NAME, UPDATE_REPO_OWNER};
 use crate::CancelToken;
 use crate::error::EngineError;
+use crate::services::redact_url_credentials;
+
+const MAX_CUSTOM_CA_PEM_BYTES: usize = 1024 * 1024;
 
 pub(super) fn has_custom_update_base(app: &AppConfig, override_base: Option<&str>) -> bool {
     override_base.is_some_and(|s| !s.trim().is_empty()) || app.update_base_url.is_some()
@@ -106,7 +109,7 @@ pub(super) async fn build_update_http_client(
         let ca_path_owned = ca_path.clone();
         let ca_display = ca_path_owned.display().to_string();
         custom_pem = Some(
-            tokio::task::spawn_blocking(move || std::fs::read(&ca_path_owned))
+            tokio::task::spawn_blocking(move || read_bounded_ca_pem(&ca_path_owned))
                 .await
                 .map_err(|e| EngineError::Io(format!("read custom CA PEM task panicked: {e}")))?
                 .map_err(|e| {
@@ -235,8 +238,10 @@ fn build_repo_url(
 ) -> Result<Url, EngineError> {
     let base_trimmed = resolve_update_base(app, override_base)?;
     let endpoint = format!("{base_trimmed}/repos/{UPDATE_REPO_OWNER}/{UPDATE_REPO_NAME}/{suffix}");
-    Url::parse(&endpoint)
-        .map_err(|e| EngineError::InvalidInput(format!("invalid release URL '{endpoint}': {e}")))
+    Url::parse(&endpoint).map_err(|e| {
+        let safe = redact_url_credentials(&endpoint);
+        EngineError::InvalidInput(format!("invalid release URL '{safe}': {e}"))
+    })
 }
 
 pub(super) fn build_release_url(
@@ -278,11 +283,13 @@ fn resolve_update_base<'a>(
         .unwrap_or(DEFAULT_UPDATE_BASE_URL);
 
     let parsed = Url::parse(raw_base).map_err(|e| {
-        EngineError::InvalidInput(format!("invalid update base URL '{raw_base}': {e}"))
+        let safe = redact_url_credentials(raw_base);
+        EngineError::InvalidInput(format!("invalid update base URL '{safe}': {e}"))
     })?;
     if !matches!(parsed.scheme(), "http" | "https") || parsed.host_str().is_none() {
+        let safe = redact_url_credentials(raw_base);
         return Err(EngineError::InvalidInput(format!(
-            "update base URL must be http(s) with a host, got '{raw_base}'"
+            "update base URL must be http(s) with a host, got '{safe}'"
         )));
     }
     Ok(raw_base.trim_end_matches('/'))
@@ -329,17 +336,20 @@ async fn send_update_get(
     if cancel.is_cancelled() {
         return Err(EngineError::Canceled);
     }
+    let safe_url = redact_url_credentials(url.as_str());
     let resp = tokio::select! {
-        r = req.send() => r.map_err(|e| EngineError::Protocol(format!("{kind} request '{url}' failed: {e}")))?,
+        r = req.send() => r.map_err(|e| EngineError::Protocol(format!("{kind} request '{safe_url}' failed: {}", e.without_url())))?,
         () = cancel.cancelled() => return Err(EngineError::Canceled),
     };
     let status = resp.status();
     if status == reqwest::StatusCode::NOT_FOUND {
-        return Err(EngineError::NotFound(format!("{kind} not found at {url}")));
+        return Err(EngineError::NotFound(format!(
+            "{kind} not found at {safe_url}"
+        )));
     }
     if !status.is_success() {
         return Err(EngineError::Protocol(format!(
-            "{kind} request '{url}' returned HTTP {status}"
+            "{kind} request '{safe_url}' returned HTTP {status}"
         )));
     }
     Ok(resp)
@@ -390,8 +400,8 @@ async fn next_bounded_chunk(
         item = resp.chunk() => item,
         () = cancel.cancelled() => return Err(EngineError::Canceled),
     };
-    let Some(chunk) =
-        chunk_res.map_err(|e| EngineError::Protocol(format!("{label} stream error: {e}")))?
+    let Some(chunk) = chunk_res
+        .map_err(|e| EngineError::Protocol(format!("{label} stream error: {}", e.without_url())))?
     else {
         return Ok(None);
     };
@@ -462,6 +472,39 @@ pub(super) async fn stream_download_and_hash(
         .map_err(|e| EngineError::Io(format!("archive fsync task panicked: {e}")))??;
     let digest: [u8; 32] = hasher.finalize().into();
     Ok(encode_hex_lower(&digest))
+}
+
+fn read_bounded_ca_pem(path: &std::path::Path) -> std::io::Result<Vec<u8>> {
+    let meta = std::fs::symlink_metadata(path)?;
+    if meta.file_type().is_symlink() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "refusing symlink custom CA PEM",
+        ));
+    }
+    if !meta.is_file() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "custom CA PEM must be a regular file",
+        ));
+    }
+    let file = File::open(path)?;
+    if !file.metadata()?.is_file() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "custom CA PEM must be a regular file",
+        ));
+    }
+    let mut buf = Vec::new();
+    file.take((MAX_CUSTOM_CA_PEM_BYTES as u64) + 1)
+        .read_to_end(&mut buf)?;
+    if buf.len() > MAX_CUSTOM_CA_PEM_BYTES {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!("custom CA PEM exceeds {MAX_CUSTOM_CA_PEM_BYTES} byte limit"),
+        ));
+    }
+    Ok(buf)
 }
 
 #[cfg(test)]

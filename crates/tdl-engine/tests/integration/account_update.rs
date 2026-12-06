@@ -161,7 +161,7 @@ async fn update_check_and_apply_with_ed25519_tls_proxy_and_faults() {
         UpdateOptions {
             base_url: Some(http_srv.base_url().to_string()),
             current_version: Some("v0.1.0".to_string()),
-            github_token: Some("ghp_must_not_leak".to_string()),
+            github_token: Some(zeroize::Zeroizing::new("ghp_must_not_leak".to_string())),
             ..Default::default()
         },
         &engine.cancel_token(),

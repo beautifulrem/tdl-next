@@ -26,6 +26,18 @@ use crate::error::EngineError;
 use crate::rate_limit::flood_retry_budget_exhausted;
 use crate::scheduler::download_common::{extract_flood_wait, wait_out_flood};
 
+/// Strips any embedded `user:pass@` userinfo from a URL before logging or returning errors.
+pub(crate) fn redact_url_credentials(raw: &str) -> String {
+    match url::Url::parse(raw) {
+        Ok(mut parsed) if !parsed.username().is_empty() || parsed.password().is_some() => {
+            let _ = parsed.set_username("");
+            let _ = parsed.set_password(None);
+            parsed.to_string()
+        }
+        _ => raw.to_string(),
+    }
+}
+
 /// Serializes a filesystem path via [`Path::display`] so non-UTF-8 paths never fail JSON output.
 pub(crate) fn serialize_path_display<S: serde::Serializer>(
     path: &Path,

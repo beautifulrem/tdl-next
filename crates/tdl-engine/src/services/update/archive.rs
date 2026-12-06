@@ -13,6 +13,7 @@ use crate::error::EngineError;
 
 pub(super) fn resolve_and_preflight_executable(
     override_exe: Option<&Path>,
+    force: bool,
 ) -> Result<(PathBuf, PathBuf), EngineError> {
     let raw_exe = match override_exe {
         Some(p) => p.to_path_buf(),
@@ -53,7 +54,7 @@ pub(super) fn resolve_and_preflight_executable(
     }
 
     let exe_str = resolved_exe.to_string_lossy();
-    if exe_str.contains("/Cellar/") || exe_str.contains("\\Cellar\\") {
+    if !force && (exe_str.contains("/Cellar/") || exe_str.contains("\\Cellar\\")) {
         return Err(EngineError::PermissionDenied(format!(
             "self-update is disabled for Homebrew-managed installations ('{exe_str}')"
         )));
@@ -313,13 +314,13 @@ pub(super) fn swap_executable_atomically(
             std::fs::rename(target, &old_path)
                 .map_err(|e| EngineError::from_io_with_path(target.display().to_string(), e))?;
         }
-        if let Err(e) = std::fs::rename(&staged_path, target) {
+        if let Err(err) = staged_path.persist(target) {
             if old_path.exists() {
                 let _ = std::fs::rename(&old_path, target);
             }
             return Err(EngineError::from_io_with_path(
                 target.display().to_string(),
-                e,
+                err.error,
             ));
         }
         let _ = std::fs::remove_file(&old_path);

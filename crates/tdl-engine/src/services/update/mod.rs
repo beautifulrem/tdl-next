@@ -20,6 +20,7 @@ use std::path::PathBuf;
 use serde::{Deserialize, Serialize};
 use tdl_core::AppConfig;
 use tempfile::NamedTempFile;
+use zeroize::Zeroizing;
 
 use crate::CancelToken;
 use crate::error::EngineError;
@@ -56,16 +57,20 @@ pub struct UpdateOptions {
     pub target_executable: Option<PathBuf>,
     pub signing_public_key: Option<UpdatePublicKey>,
     pub require_signature: bool,
-    pub github_token: Option<String>,
+    pub github_token: Option<Zeroizing<String>>,
 }
 
 impl std::fmt::Debug for UpdateOptions {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let redacted_base = self
+            .base_url
+            .as_deref()
+            .map(crate::services::redact_url_credentials);
         f.debug_struct("UpdateOptions")
             .field("target_version", &self.target_version)
             .field("force", &self.force)
             .field("current_version", &self.current_version)
-            .field("base_url", &self.base_url)
+            .field("base_url", &redacted_base)
             .field("target_executable", &self.target_executable)
             .field("has_signing_key", &self.signing_public_key.is_some())
             .field("require_signature", &self.require_signature)
@@ -156,15 +161,17 @@ async fn check_update_with_client(
         opts.base_url.as_deref(),
         opts.target_version.as_deref(),
     )?;
-    let token = opts
-        .github_token
-        .clone()
-        .or_else(|| std::env::var("GITHUB_TOKEN").ok().filter(|s| !s.is_empty()));
+    let token: Option<Zeroizing<String>> = opts.github_token.clone().or_else(|| {
+        std::env::var("GITHUB_TOKEN")
+            .ok()
+            .filter(|s| !s.is_empty())
+            .map(Zeroizing::new)
+    });
 
     let release = match fetch_release_metadata::<GithubRelease>(
         client,
         &release_url,
-        token.as_deref(),
+        token.as_deref().map(String::as_str),
         cancel,
     )
     .await
@@ -174,7 +181,7 @@ async fn check_update_with_client(
             let releases = fetch_release_metadata::<Vec<GithubRelease>>(
                 client,
                 &list_url,
-                token.as_deref(),
+                token.as_deref().map(String::as_str),
                 cancel,
             )
             .await?;
@@ -259,8 +266,9 @@ pub(crate) async fn apply_update_with_events(
     }
 
     let target_exe_opt = opts.target_executable.clone();
+    let force_preflight = opts.force;
     let (exe_path, parent_dir) = tokio::task::spawn_blocking(move || {
-        resolve_and_preflight_executable(target_exe_opt.as_deref())
+        resolve_and_preflight_executable(target_exe_opt.as_deref(), force_preflight)
     })
     .await
     .map_err(|e| EngineError::Io(format!("preflight executable task panicked: {e}")))??;
