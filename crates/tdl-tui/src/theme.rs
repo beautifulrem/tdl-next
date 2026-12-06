@@ -7,7 +7,7 @@ use crate::config::TuiColorMode;
 /// How brand gradients render: not at all in mono, as named colors, or as 24-bit color
 /// when the terminal advertises it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Gradient {
+pub(crate) enum Gradient {
     Off,
     Named,
     Rgb,
@@ -35,7 +35,7 @@ pub struct TuiTheme {
     pub ok: Style,
     pub warn: Style,
     pub err: Style,
-    pub gradient: Gradient,
+    pub(crate) gradient: Gradient,
     /// Whether the terminal advertises 24-bit color; kept across color toggles.
     truecolor: bool,
     /// Whether the terminal background is light, so faded borders blend toward white.
@@ -94,7 +94,7 @@ impl TuiTheme {
     /// Records a light terminal background, as `COLORFGBG` reports it (`fg;bg` with the
     /// background as an ANSI index, `7` or `15` for white). Dark is assumed otherwise.
     #[must_use]
-    pub fn with_background(mut self, colorfgbg: Option<&str>) -> Self {
+    pub(crate) fn with_background(mut self, colorfgbg: Option<&str>) -> Self {
         self.light = colorfgbg
             .and_then(|v| v.rsplit(';').next())
             .is_some_and(|bg| matches!(bg.trim(), "7" | "15"));
@@ -102,7 +102,7 @@ impl TuiTheme {
     }
 
     /// The color a faded border blends toward: the terminal's black or white.
-    pub fn backdrop(&self) -> (u8, u8, u8) {
+    pub(crate) fn backdrop(&self) -> (u8, u8, u8) {
         if self.light {
             (255, 255, 255)
         } else {
@@ -121,7 +121,7 @@ impl TuiTheme {
     }
 
     /// [`Self::ink`] brightened toward white by `strength` in `0..=1`, for light sweeps.
-    pub fn shine(&self, t: f32, strength: f32) -> Style {
+    pub(crate) fn shine(&self, t: f32, strength: f32) -> Style {
         let s = strength.clamp(0.0, 1.0);
         match self.gradient {
             Gradient::Off => Style::new().add_modifier(Modifier::BOLD),
@@ -142,7 +142,7 @@ impl TuiTheme {
 
     /// [`Self::ink`] at brightness `k`: below `1` it fades toward the backdrop, above `1`
     /// it lifts away from it. Without 24-bit color the fade is `DIM` and the lift `BOLD`.
-    pub fn glow(&self, t: f32, k: f32) -> Style {
+    pub(crate) fn glow(&self, t: f32, k: f32) -> Style {
         if self.gradient == Gradient::Rgb {
             let (from, to, a) = if k <= 1.0 {
                 (self.backdrop(), brand::gradient(t), k.max(0.0))
@@ -168,7 +168,7 @@ impl TuiTheme {
     }
 
     /// Foreground style at `t` along the Telegram-blue-to-Rust-orange gradient.
-    pub fn ink(&self, t: f32) -> Style {
+    pub(crate) fn ink(&self, t: f32) -> Style {
         match self.gradient {
             Gradient::Off => Style::new(),
             Gradient::Rgb => {
@@ -193,7 +193,7 @@ impl TuiTheme {
     }
 
     /// Switches between color and mono.
-    pub fn toggled(&self) -> Self {
+    pub(crate) fn toggled(&self) -> Self {
         Self {
             light: self.light,
             ..Self::from_mode(self.color_mode.toggle()).with_truecolor(self.truecolor)

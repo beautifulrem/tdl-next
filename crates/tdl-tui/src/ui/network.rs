@@ -184,6 +184,34 @@ pub(super) fn draw(frame: &mut Frame<'_>, app: &TuiApp, area: Rect) -> (Option<R
         return (None, 0);
     }
 
+    let lines = build_diagnostic_lines(app);
+    let selected = app.network_selected.min(lines.len().saturating_sub(1));
+    let (rows, start) = ListRender {
+        header: None,
+        total: lines.len(),
+        selected,
+        highlight: Some(theme.selection),
+        theme,
+        // Paragraph clips anything wider than the panel.
+        row: |idx: usize| lines[idx].clone(),
+    }
+    .render(frame, inner);
+    (Some(rows), start)
+}
+
+fn cooldown_row(theme: &TuiTheme, dc_id: Option<i32>, detail: String) -> Line<'static> {
+    Line::from(vec![
+        Span::styled("◷ ", theme.warn),
+        Span::styled(
+            format!("{:<w$}", dc_label(dc_id), w = LABEL_W - 2),
+            theme.muted,
+        ),
+        Span::styled(detail, theme.warn),
+    ])
+}
+
+fn build_diagnostic_lines(app: &TuiApp) -> Vec<Line<'static>> {
+    let theme = &app.theme;
     let pool = &app.pool_telemetry;
     let mut lines = vec![
         info(
@@ -278,53 +306,29 @@ pub(super) fn draw(frame: &mut Frame<'_>, app: &TuiApp, area: Rect) -> (Option<R
             .peer_id
             .map(|p| format!(" · peer {p}"))
             .unwrap_or_default();
-        lines.push(Line::from(vec![
-            Span::styled("◷ ", theme.warn),
-            Span::styled(
-                format!("{:<w$}", dc_label(cd.dc_id), w = LABEL_W - 2),
-                theme.muted,
+        lines.push(cooldown_row(
+            theme,
+            cd.dc_id,
+            format!(
+                "{}{peer} · {}s left",
+                wait_label(cd.kind),
+                cd.remaining_seconds
             ),
-            Span::styled(
-                format!(
-                    "{}{peer} · {}s left",
-                    wait_label(cd.kind),
-                    cd.remaining_seconds
-                ),
-                theme.warn,
-            ),
-        ]));
+        ));
     }
     for rl in app.rate_limits.iter().rev() {
-        lines.push(Line::from(vec![
-            Span::styled("◷ ", theme.warn),
-            Span::styled(
-                format!("{:<w$}", dc_label(rl.dc_id), w = LABEL_W - 2),
-                theme.muted,
+        lines.push(cooldown_row(
+            theme,
+            rl.dc_id,
+            format!(
+                "{} {}s{}",
+                wait_label(rl.kind),
+                rl.wait_seconds,
+                if rl.premium { " · premium" } else { "" }
             ),
-            Span::styled(
-                format!(
-                    "{} {}s{}",
-                    wait_label(rl.kind),
-                    rl.wait_seconds,
-                    if rl.premium { " · premium" } else { "" }
-                ),
-                theme.warn,
-            ),
-        ]));
+        ));
     }
-
-    let selected = app.network_selected.min(lines.len().saturating_sub(1));
-    let (rows, start) = ListRender {
-        header: None,
-        total: lines.len(),
-        selected,
-        highlight: Some(theme.selection),
-        theme,
-        // Paragraph clips anything wider than the panel.
-        row: |idx: usize| lines[idx].clone(),
-    }
-    .render(frame, inner);
-    (Some(rows), start)
+    lines
 }
 
 #[cfg(test)]

@@ -35,7 +35,7 @@ pub use state::{
     UpdateOffer, UpdatePhase, UpdateState, WorkerUpdate,
 };
 pub use terminal::{TerminalGuard, ensure_tty};
-pub use theme::{Gradient, TuiTheme};
+pub use theme::TuiTheme;
 pub use ui::render;
 pub use worker::{WorkerHandle, spawn_worker, spawn_worker_with_backend};
 
@@ -238,31 +238,10 @@ where
     B: ratatui::backend::Backend,
     B::Error: std::fmt::Display,
 {
-    let start = tokio::time::Instant::now();
-    let tick_dur = app.config.tick_rate.max(Duration::from_millis(16));
-    let metrics_dur = app.config.metrics_poll_rate.max(Duration::from_millis(200));
-    let invalid_period = |name| {
-        TuiError::Io(std::io::Error::new(
-            std::io::ErrorKind::InvalidInput,
-            format!("{name} exceeds the monotonic clock range"),
-        ))
-    };
-    // Tokio schedules the following tick while delivering the current one.
-    start
-        .checked_add(tick_dur)
-        .and_then(|next| next.checked_add(Duration::from_millis(5)))
-        .ok_or_else(|| invalid_period("tick_rate"))?;
-    let metrics_start = start
-        .checked_add(metrics_dur)
-        .filter(|first| {
-            first
-                .checked_add(metrics_dur)
-                .and_then(|next| next.checked_add(Duration::from_millis(5)))
-                .is_some()
-        })
-        .ok_or_else(|| invalid_period("metrics_poll_rate"))?;
-    let mut tick_interval = tokio::time::interval_at(start, tick_dur);
-    let mut metrics_interval = tokio::time::interval_at(metrics_start, metrics_dur);
+    let (mut tick_interval, mut metrics_interval, tick_dur) = validated_intervals(
+        app.config.tick_rate.max(Duration::from_millis(16)),
+        app.config.metrics_poll_rate.max(Duration::from_millis(200)),
+    )?;
     // The first tick fires at once and paints the first frame inside the loop, so a failing
     // draw returns through the caller's worker shutdown.
     let mut dirty = true;
@@ -345,20 +324,11 @@ where
                 if !app.fx.is_live() {
                     last_fx = Instant::now();
                 }
-                if matches!(app.auth_modal, Some(AuthModal::QrLogin { ref login_url, .. }) if !login_url.is_empty()) {
-                    if !app.auth_pending
-                        && last_qr_poll.is_none_or(|at| at.elapsed() >= Duration::from_secs(3))
-                        && !worker_closed
-                    {
-                        if worker.cmd_tx.try_send(UiCommand::LoginQrStep).is_ok() {
-                            last_qr_poll = Some(Instant::now());
-                        }
-                        draw_now = true;
-                    }
-                } else {
-                    last_qr_poll = None;
-                }
-                if dirty || app.active_view == TuiView::Network || app.is_animating() {
+                if maybe_poll_qr(app, worker, worker_closed, &mut last_qr_poll)
+                    || dirty
+                    || app.active_view == TuiView::Network
+                    || app.is_animating()
+                {
                     draw_now = true;
                 }
             }
@@ -385,6 +355,64 @@ where
             last_draw = Instant::now();
         }
     }
+}
+
+fn validated_intervals(
+    tick_dur: Duration,
+    metrics_dur: Duration,
+) -> Result<(tokio::time::Interval, tokio::time::Interval, Duration), TuiError> {
+    let start = tokio::time::Instant::now();
+    let invalid_period = |name| {
+        TuiError::Io(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            format!("{name} exceeds the monotonic clock range"),
+        ))
+    };
+    // Tokio schedules the following tick while delivering the current one.
+    start
+        .checked_add(tick_dur)
+        .and_then(|next| next.checked_add(Duration::from_millis(5)))
+        .ok_or_else(|| invalid_period("tick_rate"))?;
+    let metrics_start = start
+        .checked_add(metrics_dur)
+        .filter(|first| {
+            first
+                .checked_add(metrics_dur)
+                .and_then(|next| next.checked_add(Duration::from_millis(5)))
+                .is_some()
+        })
+        .ok_or_else(|| invalid_period("metrics_poll_rate"))?;
+    Ok((
+        tokio::time::interval_at(start, tick_dur),
+        tokio::time::interval_at(metrics_start, metrics_dur),
+        tick_dur,
+    ))
+}
+
+fn maybe_poll_qr(
+    app: &TuiApp,
+    worker: &WorkerHandle,
+    worker_closed: bool,
+    last_qr_poll: &mut Option<Instant>,
+) -> bool {
+    let qr_ready = matches!(
+        app.auth_modal,
+        Some(AuthModal::QrLogin { ref login_url, .. }) if !login_url.is_empty()
+    );
+    if !qr_ready {
+        *last_qr_poll = None;
+        return false;
+    }
+    if !app.auth_pending
+        && last_qr_poll.is_none_or(|at| at.elapsed() >= Duration::from_secs(3))
+        && !worker_closed
+    {
+        if worker.cmd_tx.try_send(UiCommand::LoginQrStep).is_ok() {
+            *last_qr_poll = Some(Instant::now());
+        }
+        return true;
+    }
+    false
 }
 
 /// Clears the screen and resets both ratatui buffers without calling `Terminal::clear()`,

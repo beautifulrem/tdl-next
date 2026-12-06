@@ -31,7 +31,7 @@ impl TuiApp {
     }
 
     /// Queue tasks shown in View 2 (`Queue`), filtered and sorted deterministically.
-    pub fn filtered_queue_tasks(&self) -> Vec<&TransferTask> {
+    pub(crate) fn filtered_queue_tasks(&self) -> Vec<&TransferTask> {
         let q = self.filter_query.trim().to_ascii_lowercase();
         let mut items: Vec<&TransferTask> = self
             .persisted_tasks
@@ -43,7 +43,7 @@ impl TuiApp {
     }
 
     /// History entries shown in View 3 (`History`), filtered.
-    pub fn filtered_history(&self) -> Vec<&TransferHistoryEntry> {
+    pub(crate) fn filtered_history(&self) -> Vec<&TransferHistoryEntry> {
         let q = self.filter_query.trim().to_ascii_lowercase();
         self.history
             .iter()
@@ -52,7 +52,7 @@ impl TuiApp {
     }
 
     /// Dialog entries shown in View 4 (`Chats`), filtered.
-    pub fn filtered_dialogs(&self) -> Vec<&ChatEntry> {
+    pub(crate) fn filtered_dialogs(&self) -> Vec<&ChatEntry> {
         let q = self.filter_query.trim().to_ascii_lowercase();
         self.dialogs
             .iter()
@@ -61,7 +61,7 @@ impl TuiApp {
     }
 
     /// Account entries shown in View 6 (`Accounts`), filtered.
-    pub fn filtered_accounts(&self) -> Vec<&AccountEntry> {
+    pub(crate) fn filtered_accounts(&self) -> Vec<&AccountEntry> {
         let q = self.filter_query.trim().to_ascii_lowercase();
         self.accounts
             .iter()
@@ -70,7 +70,7 @@ impl TuiApp {
     }
 
     /// Resolves a human-friendly name for `task_id`.
-    pub fn task_display_name(&self, task_id: TransferId) -> String {
+    pub(crate) fn task_display_name(&self, task_id: TransferId) -> String {
         if let Some(task) = self.persisted_tasks.get(&task_id) {
             return task_name(task);
         }
@@ -78,7 +78,7 @@ impl TuiApp {
     }
 
     /// Returns the currently selected `TransferId` in `Transfers` or `Queue`.
-    pub fn selected_task_id(&self) -> Option<TransferId> {
+    pub(crate) fn selected_task_id(&self) -> Option<TransferId> {
         match self.active_view {
             TuiView::Transfers => self
                 .filtered_active_transfers()
@@ -107,7 +107,7 @@ impl TuiApp {
     }
 
     /// Jumps to top (`0`) or bottom (`len - 1`) of the active list.
-    pub fn jump_selection(&mut self, to_end: bool) {
+    pub(crate) fn jump_selection(&mut self, to_end: bool) {
         let len = self.current_list_len();
         let prev = *self.current_selection_mut();
         let cur = self.current_selection_mut();
@@ -135,31 +135,6 @@ impl TuiApp {
             + self.pool_telemetry.lanes_per_dc.len()
             + self.pool_telemetry.active_cooldowns.len()
             + self.rate_limits.len()
-    }
-
-    pub(crate) fn clamp_selections(&mut self) {
-        let q = self.filter_query.trim().to_ascii_lowercase();
-
-        let active_len = self.active_transfer_count(&q);
-        self.transfers_selected = clamp_index(self.transfers_selected, active_len);
-
-        let queue_len = self.queue_task_count(&q);
-        self.queue_selected = clamp_index(self.queue_selected, queue_len);
-
-        let history_len = self.history_count(&q);
-        self.history_selected = clamp_index(self.history_selected, history_len);
-
-        let dialogs_len = self.dialog_count(&q);
-        self.chats_selected = clamp_index(self.chats_selected, dialogs_len);
-
-        let media_len = self.selected_dialog_media_count(&q);
-        self.media_selected = clamp_index(self.media_selected, media_len);
-
-        let net_len = self.network_line_count();
-        self.network_selected = clamp_index(self.network_selected, net_len);
-
-        let acc_len = self.account_count(&q);
-        self.accounts_selected = clamp_index(self.accounts_selected, acc_len);
     }
 
     /// Clamps only the selection(s) rendered by the currently active view.

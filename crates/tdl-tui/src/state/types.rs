@@ -480,7 +480,7 @@ impl WorkerUpdate {
 }
 
 /// Derives a safe display name for a [`TransferTask`].
-pub fn task_name(task: &TransferTask) -> String {
+pub(crate) fn task_name(task: &TransferTask) -> String {
     if let Some(ref media) = task.media
         && let Some(ref name) = media.file_name
         && !name.trim().is_empty()
@@ -545,7 +545,7 @@ pub(crate) fn stored_progress(task: &TransferTask) -> TaskProgressSnapshot {
 }
 
 /// Derives a display filename for a [`MessageSummary`] attachment.
-pub fn message_media_name(msg: &MessageSummary) -> String {
+pub(crate) fn message_media_name(msg: &MessageSummary) -> String {
     let Some(media) = &msg.media else {
         return format!("msg_{}", msg.id);
     };

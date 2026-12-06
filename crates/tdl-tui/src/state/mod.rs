@@ -1,14 +1,15 @@
+mod auth;
 mod selection;
-pub mod types;
+mod transfers;
+mod types;
 
 use std::collections::{BTreeMap, HashMap, VecDeque};
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
 use tdl_core::{Namespace, TransferId, TransferState, TransferTask};
-use tdl_engine::{DcPoolTelemetry, DoctorReport, EngineEvent, QrStepOutcome, TaskProgressSnapshot};
+use tdl_engine::{DcPoolTelemetry, DoctorReport, TaskProgressSnapshot};
 use tdl_protocol::PeerIdKind;
 use tdl_storage::TransferHistoryEntry;
-use zeroize::{Zeroize as _, Zeroizing};
 
 use crate::config::{TuiConfig, TuiView};
 use crate::text::sanitize_single_line;
@@ -17,9 +18,8 @@ use crate::theme::TuiTheme;
 pub use types::{
     AccountEntry, AuthModal, ChatEntry, ChatsPaneFocus, RateLimitRecord, RenderHitboxes,
     StatusBanner, UiCommand, UpdateOffer, UpdatePhase, UpdateState, WorkerUpdate,
-    message_media_name, task_name,
 };
-use types::{queued_progress, stored_progress};
+pub(crate) use types::{message_media_name, task_label, task_name};
 
 /// Throughput samples kept for the Network chart, one per tick: enough to fill a wide
 /// terminal at two samples per cell.
@@ -183,7 +183,7 @@ impl TuiApp {
             self.fx.view_changed();
         }
         self.active_view = view;
-        self.clamp_selections();
+        self.clamp_active_selection();
         match view {
             TuiView::Chats if self.dialogs.is_empty() && !self.dialogs_loading => {
                 self.dialogs_loading = true;
@@ -240,7 +240,7 @@ impl TuiApp {
         self.switching_from.get_or_insert(previous);
         self.clear_active_account_data(true);
         self.set_status(false, &format!("Switched active namespace to '{ns}'"));
-        self.clamp_selections();
+        self.clamp_active_selection();
         UiCommand::SwitchNamespace(ns)
     }
 
@@ -368,23 +368,6 @@ impl TuiApp {
         self.fx.advance(dt);
     }
 
-    /// Bytes done and total for a task, preferring live progress over the persisted bitmap.
-    pub fn task_progress(&self, task: &TransferTask) -> (u64, u64) {
-        self.live_snapshots.get(&task.id).map_or_else(
-            || (task.bitmap.completed_bytes(), task.bitmap.total_size()),
-            |s| (s.bytes_done, s.total_bytes),
-        )
-    }
-
-    /// Aggregate speed of the active namespace's transfers.
-    pub fn total_speed(&self) -> u64 {
-        self.live_snapshots
-            .values()
-            .filter(|s| s.namespace == self.active_namespace && s.state.is_active())
-            .map(|s| s.bytes_per_sec)
-            .fold(0u64, u64::saturating_add)
-    }
-
     /// Whether the visible screen shows a spinner that needs a redraw every tick.
     pub fn is_animating(&self) -> bool {
         if self
@@ -401,104 +384,6 @@ impl TuiApp {
             }),
             TuiView::Chats => self.dialogs_loading || self.dialogs.iter().any(|d| d.loading),
             _ => self.auth_pending,
-        }
-    }
-
-    /// Applies an [`EngineEvent`] directly (useful in `TestBackend` tests and worker updates).
-    pub fn apply_engine_event(&mut self, event: EngineEvent) {
-        // Task events name their account; the rest are un-namespaced telemetry that may still
-        // come from the engine being replaced while a switch is pending.
-        let namespace = match &event {
-            EngineEvent::TaskAdded { namespace, .. } => Some(namespace),
-            EngineEvent::TransferProgress(snap) => Some(&snap.namespace),
-            _ => None,
-        };
-        match namespace {
-            Some(ns) if *ns != self.active_namespace => return,
-            Some(_) => self.switching_from = None,
-            None if self.switching_from.is_some() => return,
-            None => {}
-        }
-        let mut needs_clamp = false;
-        match event {
-            EngineEvent::TaskAdded {
-                task_id,
-                namespace,
-                kind,
-                total_bytes,
-                destination: _,
-            } => {
-                self.live_snapshots
-                    .entry(task_id)
-                    .or_insert_with(|| queued_progress(task_id, namespace, kind, total_bytes));
-            }
-            EngineEvent::TaskStateChanged {
-                task_id, to, at_ms, ..
-            } => {
-                let was_completed = self
-                    .live_snapshots
-                    .get(&task_id)
-                    .map(|s| s.state)
-                    .or_else(|| self.persisted_tasks.get(&task_id).map(|t| t.state))
-                    == Some(TransferState::Completed);
-                self.fx_completed |= to == TransferState::Completed && !was_completed;
-                if let Some(snap) = self.live_snapshots.get_mut(&task_id) {
-                    snap.state = to;
-                    snap.updated_at_ms = at_ms;
-                    if to != TransferState::Running {
-                        snap.bytes_per_sec = 0;
-                        snap.active_workers = 0;
-                    }
-                }
-                if let Some(task) = self.persisted_tasks.get_mut(&task_id) {
-                    task.state = to;
-                    task.updated_at_ms = at_ms;
-                }
-                needs_clamp = true;
-            }
-            EngineEvent::TransferProgress(snap) => {
-                let prev_state = self
-                    .live_snapshots
-                    .get(&snap.task_id)
-                    .map(|prev| prev.state);
-                let state_changed =
-                    prev_state.is_none_or(|prev| prev.is_active() != snap.state.is_active());
-                if let Some(task) = self.persisted_tasks.get_mut(&snap.task_id) {
-                    task.state = snap.state;
-                    task.updated_at_ms = snap.updated_at_ms;
-                }
-                self.fx_completed |= snap.state == TransferState::Completed
-                    && prev_state != Some(TransferState::Completed);
-                self.live_snapshots.insert(snap.task_id, snap);
-                needs_clamp = state_changed;
-            }
-            EngineEvent::RateLimitWait {
-                dc_id,
-                peer_id,
-                wait_seconds,
-                premium,
-                kind,
-                ..
-            } => {
-                if wait_seconds == 0 {
-                    return;
-                }
-                if self.rate_limits.len() >= MAX_RATE_LIMIT_EVENTS {
-                    self.rate_limits.pop_front();
-                }
-                self.rate_limits.push_back(RateLimitRecord {
-                    dc_id,
-                    peer_id,
-                    wait_seconds,
-                    premium,
-                    kind,
-                });
-            }
-            EngineEvent::LogNotice { message, .. } => self.set_status(false, &message),
-            EngineEvent::Error { message, .. } => self.set_status(true, &message),
-        }
-        if needs_clamp {
-            self.clamp_selections();
         }
     }
 
@@ -520,72 +405,6 @@ impl TuiApp {
             .find(|d| d.dialog.peer.kind == peer.kind && d.dialog.peer.id == peer.id)
     }
 
-    /// Applies a persisted-task refresh using local receipt time for cross-process rate sampling.
-    fn apply_tasks_loaded_at(&mut self, tasks: Vec<TransferTask>, now: Instant) {
-        self.persisted_tasks = tasks.into_iter().map(|t| (t.id, t)).collect();
-        // A stored-only transfer can disappear (e.g. another process purged its namespace).
-        for id in self.external_transfer_samples.keys() {
-            if !self.persisted_tasks.contains_key(id)
-                && self.live_snapshots.get(id).is_some_and(|snap| {
-                    snap.active_workers == 0 && snap.target_workers == 0 && snap.state.is_active()
-                })
-            {
-                self.live_snapshots.remove(id);
-            }
-        }
-        let mut next_samples = HashMap::new();
-        for task in self.persisted_tasks.values() {
-            let bytes = task.bitmap.completed_bytes();
-            let mut rate = None;
-            let mut reset = false;
-            if task.state.is_active() {
-                let mut sample = (bytes, now);
-                if let Some(&(prev_bytes, prev_at)) = self.external_transfer_samples.get(&task.id) {
-                    if bytes < prev_bytes {
-                        reset = true;
-                    } else if bytes == prev_bytes {
-                        if now.saturating_duration_since(prev_at) >= Duration::from_secs(5) {
-                            reset = true;
-                        } else {
-                            sample = (prev_bytes, prev_at);
-                        }
-                    } else if let Some(elapsed) =
-                        now.checked_duration_since(prev_at).filter(|d| !d.is_zero())
-                    {
-                        rate = Some((bytes - prev_bytes) as f64 / elapsed.as_secs_f64());
-                    }
-                }
-                next_samples.insert(task.id, sample);
-            }
-
-            if let Some(snap) = self.live_snapshots.get_mut(&task.id) {
-                if task.updated_at_ms >= snap.updated_at_ms || !task.state.is_active() {
-                    snap.state = task.state;
-                    snap.updated_at_ms = snap.updated_at_ms.max(task.updated_at_ms);
-                }
-                if snap.active_workers == 0 && snap.target_workers == 0 {
-                    snap.bytes_done = bytes;
-                    snap.total_bytes = task.bitmap.total_size();
-                    if reset || !snap.state.is_active() {
-                        snap.bytes_per_sec = 0;
-                        snap.eta_seconds = None;
-                    } else if let Some(rate) = rate {
-                        snap.bytes_per_sec = if snap.bytes_per_sec == 0 {
-                            rate as u64
-                        } else {
-                            (snap.bytes_per_sec as f64 * 0.65 + rate * 0.35) as u64
-                        };
-                        snap.eta_seconds = (snap.bytes_per_sec > 0)
-                            .then(|| snap.total_bytes.saturating_sub(bytes) / snap.bytes_per_sec);
-                    }
-                }
-            } else if task.state.is_active() {
-                self.live_snapshots.insert(task.id, stored_progress(task));
-            }
-        }
-        self.external_transfer_samples = next_samples;
-    }
-
     /// Applies an asynchronous [`WorkerUpdate`] to the UI state.
     pub fn apply_worker_update(&mut self, upd: WorkerUpdate) {
         if let Some(namespace) = upd.namespace() {
@@ -596,80 +415,15 @@ impl TuiApp {
         }
         match upd {
             WorkerUpdate::EngineEvent(ev) => return self.apply_engine_event(*ev),
-            WorkerUpdate::AuthCodeSent { .. } | WorkerUpdate::AuthPasswordRequired { .. }
-                if self.auth_step_abandoned =>
-            {
-                self.auth_step_abandoned = false;
-            }
-            WorkerUpdate::TdataInspected(_) if self.tdata_step_abandoned => {
-                self.tdata_step_abandoned = false;
-            }
-            WorkerUpdate::AuthQrStep {
-                step: QrStepOutcome::Token { .. } | QrStepOutcome::PasswordRequired(_),
-                ..
-            } if self.qr_step_abandoned => {
-                self.qr_step_abandoned = false;
-            }
-            WorkerUpdate::AuthFailed { .. }
-                if !self.auth_pending
-                    && (self.auth_step_abandoned
-                        || self.qr_step_abandoned
-                        || self.tdata_step_abandoned) =>
-            {
-                self.auth_step_abandoned = false;
-                self.qr_step_abandoned = false;
-                self.tdata_step_abandoned = false;
-            }
-            WorkerUpdate::AuthFailed { message, .. } => {
-                self.auth_pending = false;
-                match &mut self.auth_modal {
-                    Some(AuthModal::CodeInput { code, .. }) => code.zeroize(),
-                    Some(AuthModal::PasswordInput { password, .. }) => password.zeroize(),
-                    Some(AuthModal::QrLogin { status, .. }) => {
-                        *status = sanitize_single_line(&message);
-                    }
-                    _ => {}
-                }
-                self.set_status(true, &message);
-            }
-            WorkerUpdate::AuthCodeSent { token, .. } => {
-                if self.awaiting_step_from_phone() {
-                    self.auth_input_required(
-                        AuthModal::CodeInput {
-                            token,
-                            code: Zeroizing::new(String::with_capacity(32)),
-                        },
-                        "Login code requested; enter code to complete sign-in",
-                    );
-                }
-            }
+            WorkerUpdate::AuthFailed { message, .. } => self.apply_auth_failed(message),
+            WorkerUpdate::AuthCodeSent { token, .. } => self.apply_auth_code_sent(token),
             WorkerUpdate::AuthPasswordRequired { challenge, .. } => {
-                if self.awaiting_step_from_code() {
-                    self.auth_input_required(
-                        AuthModal::PasswordInput {
-                            challenge,
-                            password: Zeroizing::new(String::with_capacity(128)),
-                        },
-                        "2FA password required",
-                    );
-                }
+                self.apply_auth_password_required(challenge);
             }
             WorkerUpdate::AuthQrStep { step, .. } => self.apply_qr_step(step),
-            WorkerUpdate::AuthCompleted(info) => {
-                if info.namespace == self.active_namespace {
-                    self.auth_pending = false;
-                    self.auth_step_abandoned = false;
-                    self.auth_modal = None;
-                    self.dialogs_error = None;
-                }
-                self.set_status(
-                    false,
-                    &format!(
-                        "Authenticated ns '{}' (user {})",
-                        info.namespace, info.user_id
-                    ),
-                );
-            }
+            WorkerUpdate::AuthCompleted(info) => self.apply_auth_completed(info),
+            WorkerUpdate::TdataInspected(inspection) => self.apply_tdata_inspected(inspection),
+            WorkerUpdate::TdataImported(outcome) => self.apply_tdata_imported(outcome),
             WorkerUpdate::EngineSnapshot(snap) => {
                 for t in snap.tasks {
                     if t.namespace == self.active_namespace {
@@ -734,32 +488,6 @@ impl TuiApp {
                 self.dialogs_loading = false;
                 self.set_status(true, &message);
             }
-            WorkerUpdate::TdataInspected(inspection) => {
-                self.auth_pending = false;
-                if let Some(AuthModal::TdataImport {
-                    inspection: slot,
-                    selected_account,
-                    ..
-                }) = self.auth_modal.as_mut()
-                {
-                    *slot = Some(inspection);
-                    *selected_account = 0;
-                }
-            }
-            WorkerUpdate::TdataImported(outcome) => {
-                if outcome.session.namespace == self.active_namespace {
-                    self.auth_pending = false;
-                    self.tdata_step_abandoned = false;
-                    self.auth_modal = None;
-                }
-                self.set_status(
-                    false,
-                    &format!(
-                        "Imported tdata account {} into ns '{}'",
-                        outcome.session.user_id, outcome.session.namespace
-                    ),
-                );
-            }
             WorkerUpdate::LoggedOut(summary) => {
                 if summary.namespace == self.active_namespace {
                     self.live_snapshots.clear();
@@ -801,7 +529,7 @@ impl TuiApp {
                 }
             }
         }
-        self.clamp_selections();
+        self.clamp_active_selection();
     }
 
     /// Shows the banner for `offer`, unless an install is already underway or done.
@@ -916,87 +644,12 @@ impl TuiApp {
             .or_insert_with(|| AccountEntry::signed_out(self.active_namespace.clone()));
         self.accounts = merged.into_values().collect();
     }
-
-    /// Drives the QR dialog. A token or 2FA step for a dialog the user closed is dropped.
-    fn apply_qr_step(&mut self, step: QrStepOutcome) {
-        self.auth_pending = false;
-        self.qr_step_abandoned = false;
-        let qr_open = matches!(self.auth_modal, Some(AuthModal::QrLogin { .. }));
-        match step {
-            QrStepOutcome::Token { .. } | QrStepOutcome::PasswordRequired(_) if !qr_open => {}
-            QrStepOutcome::Token {
-                login_url,
-                expires_unix,
-                ..
-            } => {
-                self.show_help = false;
-                self.auth_modal = Some(AuthModal::QrLogin {
-                    login_url,
-                    expires_unix,
-                    status: "Waiting for scan (press Enter to poll, Esc to cancel)".to_string(),
-                });
-            }
-            QrStepOutcome::PasswordRequired(challenge) => {
-                self.show_help = false;
-                self.auth_modal = Some(AuthModal::PasswordInput {
-                    challenge,
-                    password: Zeroizing::new(String::with_capacity(128)),
-                });
-            }
-            QrStepOutcome::Success(info) => {
-                self.auth_modal = None;
-                self.dialogs_error = None;
-                self.set_status(
-                    false,
-                    &format!(
-                        "QR login succeeded for ns '{}' (user {})",
-                        info.namespace, info.user_id
-                    ),
-                );
-            }
-        }
-    }
-
-    pub(crate) fn ensure_qr_lines(&mut self, login_url: &str) {
-        if login_url.is_empty() {
-            self.qr_cache = None;
-            return;
-        }
-        if self.qr_cache.as_ref().is_none_or(|(u, _)| u != login_url) {
-            let lines = crate::ui::qr_render_lines(login_url);
-            self.qr_cache = Some((login_url.to_string(), lines));
-        }
-    }
-
-    pub(crate) fn cached_qr_lines(&self) -> &[String] {
-        self.qr_cache
-            .as_ref()
-            .map_or(&[], |(_, lines)| lines.as_slice())
-    }
-
-    /// The phone dialog sent its number and waits for the code step. A step that answers a
-    /// dialog the user closed (or reopened since) must not bring a dialog back.
-    fn awaiting_step_from_phone(&self) -> bool {
-        self.auth_pending && matches!(self.auth_modal, Some(AuthModal::PhoneInput { .. }))
-    }
-
-    /// The code dialog sent its code and waits for the next step.
-    fn awaiting_step_from_code(&self) -> bool {
-        self.auth_pending && matches!(self.auth_modal, Some(AuthModal::CodeInput { .. }))
-    }
-
-    /// Shared tail of the code-sent and password-required steps: open the input modal.
-    fn auth_input_required(&mut self, modal: AuthModal, message: &str) {
-        self.auth_pending = false;
-        self.show_help = false;
-        self.auth_modal = Some(modal);
-        self.set_status(false, message);
-    }
 }
 
 #[cfg(test)]
 mod tests {
     use tdl_core::TransferKind;
+    use tdl_engine::{EngineEvent, QrStepOutcome};
     use tdl_protocol::{DialogSummary, MessageSummary, PeerIdKind, PeerRefData};
 
     use super::*;

@@ -20,50 +20,7 @@ pub(super) fn draw(frame: &mut Frame<'_>, app: &TuiApp, area: Rect) -> (Option<R
     };
 
     if let Some(s_area) = settings_area {
-        let block = kit::panel(theme, "Settings", None, true, s_area.width);
-        let inner = block.inner(s_area);
-        frame.render_widget(block, s_area);
-        let w = usize::from(inner.width);
-        let mut lines = vec![kit::fields(
-            theme,
-            &[
-                ("Colors", format!("{} (t)", app.theme.color_mode.label())),
-                (
-                    "Mouse",
-                    if app.config.mouse_enabled {
-                        "on"
-                    } else {
-                        "off"
-                    }
-                    .to_string(),
-                ),
-                (
-                    "Downloads",
-                    sanitize_single_line(&app.config.download_dir.display().to_string()),
-                ),
-            ],
-            w,
-        )];
-        lines.push(if let Some(err) = &app.accounts_error {
-            Line::styled(
-                truncate_to_width(&format!("✗ {}", sanitize_single_line(err)), w),
-                theme.err,
-            )
-        } else if let Some(doc) = &app.doctor_report {
-            kit::fields(
-                theme,
-                &[
-                    ("Threads", doc.config.threads.to_string()),
-                    ("Parallel files", doc.config.limit.to_string()),
-                    ("Connections", doc.config.pool_size.to_string()),
-                    ("Part size", format!("{} KiB", doc.config.part_size / 1024)),
-                ],
-                w,
-            )
-        } else {
-            Line::default()
-        });
-        frame.render_widget(Paragraph::new(lines), inner);
+        draw_settings_panel(frame, app, s_area);
     }
 
     let accounts = app.filtered_accounts();
@@ -166,4 +123,52 @@ pub(super) fn draw(frame: &mut Frame<'_>, app: &TuiApp, area: Rect) -> (Option<R
     }
     .render(frame, inner);
     (Some(rows), start)
+}
+
+fn draw_settings_panel(frame: &mut Frame<'_>, app: &TuiApp, s_area: Rect) {
+    let theme = &app.theme;
+    let block = kit::panel(theme, "Settings", None, true, s_area.width);
+    let inner = block.inner(s_area);
+    frame.render_widget(block, s_area);
+    let w = usize::from(inner.width);
+    let mut lines = vec![kit::fields(
+        theme,
+        &[
+            ("Colors", format!("{} (t)", app.theme.color_mode.label())),
+            (
+                "Mouse",
+                if app.config.mouse_enabled {
+                    "on"
+                } else {
+                    "off"
+                }
+                .to_string(),
+            ),
+            (
+                "Downloads",
+                sanitize_single_line(&app.config.download_dir.display().to_string()),
+            ),
+        ],
+        w,
+    )];
+    lines.push(if let Some(err) = &app.accounts_error {
+        Line::styled(
+            truncate_to_width(&format!("✗ {}", sanitize_single_line(err)), w),
+            theme.err,
+        )
+    } else if let Some(doc) = &app.doctor_report {
+        kit::fields(
+            theme,
+            &[
+                ("Threads", doc.config.threads.to_string()),
+                ("Parallel files", doc.config.limit.to_string()),
+                ("Connections", doc.config.pool_size.to_string()),
+                ("Part size", format!("{} KiB", doc.config.part_size / 1024)),
+            ],
+            w,
+        )
+    } else {
+        Line::default()
+    });
+    frame.render_widget(Paragraph::new(lines), inner);
 }

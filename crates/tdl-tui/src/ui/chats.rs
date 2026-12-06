@@ -136,6 +136,32 @@ fn draw_chats(frame: &mut Frame<'_>, app: &TuiApp, area: Rect) -> (Option<Rect>,
     (Some(rows), start)
 }
 
+fn media_empty_state(
+    entry: Option<&ChatEntry>,
+    ticks: u64,
+    w: usize,
+    theme: &crate::theme::TuiTheme,
+) -> Option<(String, Line<'static>)> {
+    let Some(entry) = entry else {
+        let hint = kit::key_hints(theme, &[("Enter", "open the selected chat")], w).centered();
+        return Some(("Pick a chat to see its files.".to_string(), hint));
+    };
+    if entry.loading {
+        let headline = format!("{} Loading messages…", tdl_core::brand::spinner(ticks));
+        return Some((headline, Line::default()));
+    }
+    if let Some(err) = &entry.error {
+        let hint =
+            Line::styled(truncate_to_width(&sanitize_single_line(err), w), theme.err).centered();
+        return Some(("Couldn't load this chat.".to_string(), hint));
+    }
+    if !entry.loaded {
+        let hint = kit::key_hints(theme, &[("Enter", "load messages")], w).centered();
+        return Some(("Not loaded yet.".to_string(), hint));
+    }
+    None
+}
+
 fn draw_media(frame: &mut Frame<'_>, app: &TuiApp, area: Rect) -> (Option<Rect>, usize) {
     let theme = &app.theme;
     let focused = app.chats_focus == ChatsPaneFocus::MediaList;
@@ -155,41 +181,13 @@ fn draw_media(frame: &mut Frame<'_>, app: &TuiApp, area: Rect) -> (Option<Rect>,
     }
     let w = usize::from(inner.width);
 
+    if let Some((headline, hint)) = media_empty_state(entry, app.ticks, w, theme) {
+        kit::empty_state(frame, inner, &app.fx, theme, &headline, hint);
+        return (None, 0);
+    }
     let Some(entry) = entry else {
-        let hint = kit::key_hints(theme, &[("Enter", "open the selected chat")], w).centered();
-        kit::empty_state(
-            frame,
-            inner,
-            &app.fx,
-            theme,
-            "Pick a chat to see its files.",
-            hint,
-        );
         return (None, 0);
     };
-    if entry.loading {
-        let headline = format!("{} Loading messages…", tdl_core::brand::spinner(app.ticks));
-        kit::empty_state(frame, inner, &app.fx, theme, &headline, Line::default());
-        return (None, 0);
-    }
-    if let Some(err) = &entry.error {
-        let hint =
-            Line::styled(truncate_to_width(&sanitize_single_line(err), w), theme.err).centered();
-        kit::empty_state(
-            frame,
-            inner,
-            &app.fx,
-            theme,
-            "Couldn't load this chat.",
-            hint,
-        );
-        return (None, 0);
-    }
-    if !entry.loaded {
-        let hint = kit::key_hints(theme, &[("Enter", "load messages")], w).centered();
-        kit::empty_state(frame, inner, &app.fx, theme, "Not loaded yet.", hint);
-        return (None, 0);
-    }
 
     let mut list_area = inner;
     if !entry.topics.is_empty() && inner.height >= 4 {

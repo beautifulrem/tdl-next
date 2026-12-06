@@ -1,12 +1,10 @@
 use ratatui::Frame;
 use ratatui::layout::Rect;
 use ratatui::text::{Line, Span};
-use ratatui::widgets::Paragraph;
 use tdl_core::{TransferKind, format_binary_bytes};
 use tdl_storage::TransferHistoryEntry;
 
-use crate::state::TuiApp;
-use crate::state::types::task_label;
+use crate::state::{TuiApp, task_label};
 use crate::text::{format_duration_secs, sanitize_single_line, truncate_to_width};
 use crate::ui::kit::{self, Align, ListRender};
 
@@ -119,34 +117,30 @@ pub(super) fn draw(frame: &mut Frame<'_>, app: &TuiApp, area: Rect) -> (Option<R
     .render(frame, inner);
     let hit = (Some(rows_area), start);
 
-    let (Some(d_area), Some(item)) = (detail_area, entries.get(app.history_selected)) else {
-        return hit;
-    };
-    let block = kit::panel(theme, "Details", None, true, d_area.width);
-    let d_inner = block.inner(d_area);
-    frame.render_widget(block, d_area);
-    let dw = usize::from(d_inner.width);
-    let last = kit::outcome_line(
-        theme,
-        item.error_summary.as_deref(),
-        "Saved to",
-        item.destination.as_deref(),
-        dw,
-    );
-    let lines = vec![
-        Line::styled(truncate_to_width(&entry_name(item), dw), theme.title),
-        kit::fields(
-            theme,
-            &[
-                ("Result", kit::state_label(item.final_state).to_string()),
-                ("Direction", item.kind.to_string()),
-                ("Size", format_binary_bytes(item.total_bytes)),
-                ("Took", duration(item)),
-            ],
-            dw,
-        ),
-        last,
-    ];
-    frame.render_widget(Paragraph::new(lines), d_inner);
+    if let (Some(d_area), Some(item)) = (detail_area, entries.get(app.history_selected)) {
+        kit::render_detail_panel(frame, theme, d_area, |dw| {
+            let last = kit::outcome_line(
+                theme,
+                item.error_summary.as_deref(),
+                "Saved to",
+                item.destination.as_deref(),
+                dw,
+            );
+            vec![
+                Line::styled(truncate_to_width(&entry_name(item), dw), theme.title),
+                kit::fields(
+                    theme,
+                    &[
+                        ("Result", kit::state_label(item.final_state).to_string()),
+                        ("Direction", item.kind.to_string()),
+                        ("Size", format_binary_bytes(item.total_bytes)),
+                        ("Took", duration(item)),
+                    ],
+                    dw,
+                ),
+                last,
+            ]
+        });
+    }
     hit
 }

@@ -101,6 +101,20 @@ pub(crate) fn split_detail(area: Rect, want: bool, height: u16) -> (Rect, Option
     }
 }
 
+/// Renders the shared `"Details"` panel in `d_area`, passing its inner width to `build_lines`.
+pub(crate) fn render_detail_panel(
+    frame: &mut Frame<'_>,
+    theme: &TuiTheme,
+    d_area: Rect,
+    build_lines: impl FnOnce(usize) -> Vec<Line<'static>>,
+) {
+    let block = panel(theme, "Details", None, true, d_area.width);
+    let d_inner = block.inner(d_area);
+    frame.render_widget(block, d_area);
+    let lines = build_lines(usize::from(d_inner.width));
+    frame.render_widget(Paragraph::new(lines), d_inner);
+}
+
 /// Column alignment inside a table row.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Align {

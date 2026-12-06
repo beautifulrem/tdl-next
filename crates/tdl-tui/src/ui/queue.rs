@@ -1,7 +1,6 @@
 use ratatui::Frame;
 use ratatui::layout::Rect;
 use ratatui::text::{Line, Span};
-use ratatui::widgets::Paragraph;
 use tdl_core::text::percent;
 use tdl_core::{TransferState, format_binary_bytes};
 
@@ -95,39 +94,36 @@ pub(super) fn draw(frame: &mut Frame<'_>, app: &TuiApp, area: Rect) -> (Option<R
     .render(frame, inner);
     let hit = (Some(rows_area), start);
 
-    let (Some(d_area), Some(task)) = (detail_area, tasks.get(app.queue_selected)) else {
-        return hit;
-    };
-    let block = kit::panel(theme, "Details", None, true, d_area.width);
-    let d_inner = block.inner(d_area);
-    frame.render_widget(block, d_area);
-    let dw = usize::from(d_inner.width);
-    let mut stats = vec![
-        ("State", kit::state_label(task.state).to_string()),
-        ("Done", {
+    if let (Some(d_area), Some(task)) = (detail_area, tasks.get(app.queue_selected)) {
+        kit::render_detail_panel(frame, theme, d_area, |dw| {
             let (done, total) = app.task_progress(task);
-            format!(
-                "{} of {}",
-                format_binary_bytes(done),
-                format_binary_bytes(total)
-            )
-        }),
-    ];
-    if task.attempt > 0 {
-        stats.push(("Attempts", task.attempt.to_string()));
+            let mut stats = vec![
+                ("State", kit::state_label(task.state).to_string()),
+                (
+                    "Done",
+                    format!(
+                        "{} of {}",
+                        format_binary_bytes(done),
+                        format_binary_bytes(total)
+                    ),
+                ),
+            ];
+            if task.attempt > 0 {
+                stats.push(("Attempts", task.attempt.to_string()));
+            }
+            let last = kit::outcome_line(
+                theme,
+                task.last_error.as_deref(),
+                "Saving to",
+                task.destination.as_deref(),
+                dw,
+            );
+            vec![
+                Line::styled(truncate_to_width(&task_name(task), dw), theme.title),
+                kit::fields(theme, &stats, dw),
+                last,
+            ]
+        });
     }
-    let last = kit::outcome_line(
-        theme,
-        task.last_error.as_deref(),
-        "Saving to",
-        task.destination.as_deref(),
-        dw,
-    );
-    let lines = vec![
-        Line::styled(truncate_to_width(&task_name(task), dw), theme.title),
-        kit::fields(theme, &stats, dw),
-        last,
-    ];
-    frame.render_widget(Paragraph::new(lines), d_inner);
     hit
 }

@@ -1,0 +1,191 @@
+use std::collections::HashMap;
+use std::time::{Duration, Instant};
+
+use tdl_core::{TransferState, TransferTask};
+use tdl_engine::EngineEvent;
+
+use super::types::{RateLimitRecord, queued_progress, stored_progress};
+use super::{MAX_RATE_LIMIT_EVENTS, TuiApp};
+
+impl TuiApp {
+    /// Bytes done and total for a task, preferring live progress over the persisted bitmap.
+    pub(crate) fn task_progress(&self, task: &TransferTask) -> (u64, u64) {
+        self.live_snapshots.get(&task.id).map_or_else(
+            || (task.bitmap.completed_bytes(), task.bitmap.total_size()),
+            |s| (s.bytes_done, s.total_bytes),
+        )
+    }
+
+    /// Aggregate speed of the active namespace's transfers.
+    pub(crate) fn total_speed(&self) -> u64 {
+        self.live_snapshots
+            .values()
+            .filter(|s| s.namespace == self.active_namespace && s.state.is_active())
+            .map(|s| s.bytes_per_sec)
+            .fold(0u64, u64::saturating_add)
+    }
+
+    /// Applies an [`EngineEvent`] directly (useful in `TestBackend` tests and worker updates).
+    pub fn apply_engine_event(&mut self, event: EngineEvent) {
+        // Task events name their account; the rest are un-namespaced telemetry that may still
+        // come from the engine being replaced while a switch is pending.
+        let namespace = match &event {
+            EngineEvent::TaskAdded { namespace, .. } => Some(namespace),
+            EngineEvent::TransferProgress(snap) => Some(&snap.namespace),
+            _ => None,
+        };
+        match namespace {
+            Some(ns) if *ns != self.active_namespace => return,
+            Some(_) => self.switching_from = None,
+            None if self.switching_from.is_some() => return,
+            None => {}
+        }
+        let mut needs_clamp = false;
+        match event {
+            EngineEvent::TaskAdded {
+                task_id,
+                namespace,
+                kind,
+                total_bytes,
+                destination: _,
+            } => {
+                self.live_snapshots
+                    .entry(task_id)
+                    .or_insert_with(|| queued_progress(task_id, namespace, kind, total_bytes));
+            }
+            EngineEvent::TaskStateChanged {
+                task_id, to, at_ms, ..
+            } => {
+                let was_completed = self
+                    .live_snapshots
+                    .get(&task_id)
+                    .map(|s| s.state)
+                    .or_else(|| self.persisted_tasks.get(&task_id).map(|t| t.state))
+                    == Some(TransferState::Completed);
+                self.fx_completed |= to == TransferState::Completed && !was_completed;
+                if let Some(snap) = self.live_snapshots.get_mut(&task_id) {
+                    snap.state = to;
+                    snap.updated_at_ms = at_ms;
+                    if to != TransferState::Running {
+                        snap.bytes_per_sec = 0;
+                        snap.active_workers = 0;
+                    }
+                }
+                if let Some(task) = self.persisted_tasks.get_mut(&task_id) {
+                    task.state = to;
+                    task.updated_at_ms = at_ms;
+                }
+                needs_clamp = true;
+            }
+            EngineEvent::TransferProgress(snap) => {
+                let prev_state = self
+                    .live_snapshots
+                    .get(&snap.task_id)
+                    .map(|prev| prev.state);
+                let state_changed =
+                    prev_state.is_none_or(|prev| prev.is_active() != snap.state.is_active());
+                if let Some(task) = self.persisted_tasks.get_mut(&snap.task_id) {
+                    task.state = snap.state;
+                    task.updated_at_ms = snap.updated_at_ms;
+                }
+                self.fx_completed |= snap.state == TransferState::Completed
+                    && prev_state != Some(TransferState::Completed);
+                self.live_snapshots.insert(snap.task_id, snap);
+                needs_clamp = state_changed;
+            }
+            EngineEvent::RateLimitWait {
+                dc_id,
+                peer_id,
+                wait_seconds,
+                premium,
+                kind,
+                ..
+            } => {
+                if wait_seconds == 0 {
+                    return;
+                }
+                if self.rate_limits.len() >= MAX_RATE_LIMIT_EVENTS {
+                    self.rate_limits.pop_front();
+                }
+                self.rate_limits.push_back(RateLimitRecord {
+                    dc_id,
+                    peer_id,
+                    wait_seconds,
+                    premium,
+                    kind,
+                });
+            }
+            EngineEvent::LogNotice { message, .. } => self.set_status(false, &message),
+            EngineEvent::Error { message, .. } => self.set_status(true, &message),
+        }
+        if needs_clamp {
+            self.clamp_active_selection();
+        }
+    }
+
+    /// Applies a persisted-task refresh using local receipt time for cross-process rate sampling.
+    pub(super) fn apply_tasks_loaded_at(&mut self, tasks: Vec<TransferTask>, now: Instant) {
+        self.persisted_tasks = tasks.into_iter().map(|t| (t.id, t)).collect();
+        // A stored-only transfer can disappear (e.g. another process purged its namespace).
+        for id in self.external_transfer_samples.keys() {
+            if !self.persisted_tasks.contains_key(id)
+                && self.live_snapshots.get(id).is_some_and(|snap| {
+                    snap.active_workers == 0 && snap.target_workers == 0 && snap.state.is_active()
+                })
+            {
+                self.live_snapshots.remove(id);
+            }
+        }
+        let mut next_samples = HashMap::new();
+        for task in self.persisted_tasks.values() {
+            let bytes = task.bitmap.completed_bytes();
+            let mut rate = None;
+            let mut reset = false;
+            if task.state.is_active() {
+                let mut sample = (bytes, now);
+                if let Some(&(prev_bytes, prev_at)) = self.external_transfer_samples.get(&task.id) {
+                    if bytes < prev_bytes {
+                        reset = true;
+                    } else if bytes == prev_bytes {
+                        if now.saturating_duration_since(prev_at) >= Duration::from_secs(5) {
+                            reset = true;
+                        } else {
+                            sample = (prev_bytes, prev_at);
+                        }
+                    } else if let Some(elapsed) =
+                        now.checked_duration_since(prev_at).filter(|d| !d.is_zero())
+                    {
+                        rate = Some((bytes - prev_bytes) as f64 / elapsed.as_secs_f64());
+                    }
+                }
+                next_samples.insert(task.id, sample);
+            }
+
+            if let Some(snap) = self.live_snapshots.get_mut(&task.id) {
+                if task.updated_at_ms >= snap.updated_at_ms || !task.state.is_active() {
+                    snap.state = task.state;
+                    snap.updated_at_ms = snap.updated_at_ms.max(task.updated_at_ms);
+                }
+                if snap.active_workers == 0 && snap.target_workers == 0 {
+                    snap.bytes_done = bytes;
+                    snap.total_bytes = task.bitmap.total_size();
+                    if reset || !snap.state.is_active() {
+                        snap.bytes_per_sec = 0;
+                        snap.eta_seconds = None;
+                    } else if let Some(rate) = rate {
+                        snap.bytes_per_sec = if snap.bytes_per_sec == 0 {
+                            rate as u64
+                        } else {
+                            (snap.bytes_per_sec as f64 * 0.65 + rate * 0.35) as u64
+                        };
+                        snap.eta_seconds = (snap.bytes_per_sec > 0)
+                            .then(|| snap.total_bytes.saturating_sub(bytes) / snap.bytes_per_sec);
+                    }
+                }
+            } else if task.state.is_active() {
+                self.live_snapshots.insert(task.id, stored_progress(task));
+            }
+        }
+        self.external_transfer_samples = next_samples;
+    }
+}

@@ -1,0 +1,273 @@
+use std::ops::ControlFlow;
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::sync::atomic::Ordering;
+
+use tdl_core::Namespace;
+use tdl_engine::{AuthSessionInfo, TdataAccountSelector, TdataImportOptions, inspect_tdata};
+
+use super::queries::{InFlightReset, load_dialogs, refresh_accounts, refresh_tasks_and_history};
+use super::{Ctx, Worker};
+use crate::state::WorkerUpdate;
+
+impl Worker {
+    pub(super) fn spawn_login_code_start(&mut self, phone: String) {
+        self.spawn(move |c| async move {
+            let namespace = c.ns.clone();
+            let upd = match c.engine.login_code_start(&phone).await {
+                Ok(token) => WorkerUpdate::AuthCodeSent { namespace, token },
+                Err(err) => WorkerUpdate::AuthFailed {
+                    namespace,
+                    message: format!("Login code start failed: {err}"),
+                },
+            };
+            c.send(upd).await;
+        });
+    }
+
+    pub(super) fn spawn_login_code_complete(
+        &mut self,
+        token: tdl_protocol::CodeToken,
+        code: zeroize::Zeroizing<String>,
+    ) {
+        self.spawn(move |c| async move {
+            match c.engine.login_code_complete(&token, &code).await {
+                Ok(tdl_engine::LoginStepOutcome::Success(info)) => signed_in(&c, info).await,
+                Ok(tdl_engine::LoginStepOutcome::PasswordRequired(challenge)) => {
+                    let namespace = c.ns.clone();
+                    c.send(WorkerUpdate::AuthPasswordRequired {
+                        namespace,
+                        challenge,
+                    })
+                    .await;
+                }
+                Err(err) => c.send(login_failed(&c, &err)).await,
+            }
+        });
+    }
+
+    pub(super) fn spawn_login_password(
+        &mut self,
+        challenge: tdl_engine::TwoFactorChallenge,
+        password: zeroize::Zeroizing<Vec<u8>>,
+    ) {
+        self.spawn(move |c| async move {
+            match c.engine.login_password(&challenge, &password).await {
+                Ok(info) => signed_in(&c, info).await,
+                Err(err) => c.send(login_failed(&c, &err)).await,
+            }
+        });
+    }
+
+    pub(super) fn spawn_qr_step(&mut self, is_start: bool) {
+        let poll_guard = if is_start {
+            None
+        } else {
+            match self.qr_poll_in_flight.compare_exchange(
+                false,
+                true,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => Some(InFlightReset(Arc::clone(&self.qr_poll_in_flight))),
+                Err(_) => return,
+            }
+        };
+        self.spawn(move |c| async move {
+            let _poll_guard = poll_guard;
+            let res = c.engine.login_qr_step(&[]).await;
+            match res {
+                Ok(step) => {
+                    let succeeded = matches!(step, tdl_engine::QrStepOutcome::Success(_));
+                    let namespace = c.ns.clone();
+                    c.send(WorkerUpdate::AuthQrStep { namespace, step }).await;
+                    refresh_accounts(&c).await;
+                    if succeeded {
+                        load_dialogs(&c).await;
+                    }
+                }
+                Err(err) => {
+                    let label = if is_start {
+                        "QR login start failed"
+                    } else {
+                        "QR login step failed"
+                    };
+                    c.send(WorkerUpdate::AuthFailed {
+                        namespace: c.ns.clone(),
+                        message: format!("{label}: {err}"),
+                    })
+                    .await;
+                }
+            }
+        });
+    }
+
+    pub(super) fn spawn_inspect_tdata(
+        &mut self,
+        path: Option<PathBuf>,
+        passcode: zeroize::Zeroizing<Vec<u8>>,
+    ) {
+        self.spawn(|c| async move {
+            match tokio::task::spawn_blocking(move || inspect_tdata(path.as_deref(), &passcode))
+                .await
+            {
+                Ok(Ok(insp)) => c.send(WorkerUpdate::TdataInspected(insp)).await,
+                Ok(Err(err)) => {
+                    c.send(WorkerUpdate::AuthFailed {
+                        namespace: c.ns.clone(),
+                        message: format!("tdata inspect failed: {err}"),
+                    })
+                    .await;
+                }
+                Err(err) => {
+                    c.send(WorkerUpdate::AuthFailed {
+                        namespace: c.ns.clone(),
+                        message: format!("tdata inspect task failed: {err}"),
+                    })
+                    .await;
+                }
+            }
+        });
+    }
+
+    pub(super) async fn import_tdata(
+        &mut self,
+        path: Option<PathBuf>,
+        passcode: zeroize::Zeroizing<Vec<u8>>,
+        account_index: Option<u32>,
+    ) -> ControlFlow<()> {
+        let pass_str = zeroize::Zeroizing::new(String::from_utf8_lossy(&passcode).into_owned());
+        let import_fut = async {
+            if let Some(dir) = path.as_deref()
+                && let Some(idx) = account_index
+            {
+                self.ctx
+                    .engine
+                    .import_tdata_account(dir, &passcode, TdataAccountSelector::ByIndex(idx), false)
+                    .await
+            } else {
+                let opts = TdataImportOptions {
+                    desktop_path: path,
+                    passcode: pass_str,
+                    account_index,
+                    user_id: None,
+                    logout_desktop: false,
+                };
+                self.ctx.engine.import_tdata(opts).await
+            }
+        };
+        let import_res = tokio::select! {
+            biased;
+            () = self.cancel.cancelled() => return ControlFlow::Break(()),
+            res = import_fut => res,
+        };
+        match import_res {
+            Ok(out) => {
+                let ns = self.ctx.ns.clone();
+                let reconnect_err = match self.reconnect_namespace(&ns, true).await {
+                    ControlFlow::Break(()) => return ControlFlow::Break(()),
+                    ControlFlow::Continue(res) => res.err(),
+                };
+                self.ctx.send(WorkerUpdate::TdataImported(out)).await;
+                if let Some(err) = reconnect_err {
+                    self.ctx
+                        .banner(
+                            true,
+                            format!("Imported tdata, but session reconnect failed: {err}"),
+                        )
+                        .await;
+                }
+                self.spawn(|c| async move {
+                    refresh_accounts(&c).await;
+                    load_dialogs(&c).await;
+                });
+            }
+            Err(err) => {
+                self.ctx
+                    .send(WorkerUpdate::AuthFailed {
+                        namespace: self.ctx.ns.clone(),
+                        message: format!("tdata import failed: {err}"),
+                    })
+                    .await;
+            }
+        }
+        ControlFlow::Continue(())
+    }
+
+    pub(super) async fn logout(&mut self, ns: Option<Namespace>) -> ControlFlow<()> {
+        let target_is_active = ns.as_ref().is_none_or(|n| n == &self.ctx.ns);
+        if target_is_active {
+            self.quiesce().await;
+        }
+        let temp = if target_is_active {
+            None
+        } else if let Some(target) = ns.as_ref() {
+            self.build_engine_for(target).await.ok()
+        } else {
+            None
+        };
+        let (logout_eng, logout_ns) = match &temp {
+            Some((e, _)) => (e, None),
+            None => (&self.ctx.engine, ns.as_ref()),
+        };
+        let logout_res = tokio::select! {
+            biased;
+            () = self.cancel.cancelled() => None,
+            res = logout_eng.logout(logout_ns) => Some(res),
+        };
+        if let Some((temp_eng, temp_backend)) = temp {
+            temp_eng.persist_resolved_peers().await;
+            temp_backend.shutdown().await;
+        }
+        let Some(logout_res) = logout_res else {
+            return ControlFlow::Break(());
+        };
+        match logout_res {
+            Ok(summary) => {
+                let reconnect_err = if target_is_active {
+                    let cur_ns = self.ctx.ns.clone();
+                    match self.reconnect_namespace(&cur_ns, false).await {
+                        ControlFlow::Break(()) => return ControlFlow::Break(()),
+                        ControlFlow::Continue(res) => res.err(),
+                    }
+                } else {
+                    None
+                };
+                self.ctx.send(WorkerUpdate::LoggedOut(summary)).await;
+                if let Some(err) = reconnect_err {
+                    self.ctx
+                        .banner(true, format!("Logged out, but session reset failed: {err}"))
+                        .await;
+                }
+                self.spawn(move |c| async move {
+                    refresh_accounts(&c).await;
+                    if target_is_active {
+                        refresh_tasks_and_history(&c).await;
+                    }
+                });
+            }
+            Err(err) => {
+                self.ctx.banner(true, format!("Logout failed: {err}")).await;
+            }
+        }
+        ControlFlow::Continue(())
+    }
+}
+
+/// Publishes a finished sign-in, then loads the signed-in account's list and chats.
+async fn signed_in(c: &Ctx, info: AuthSessionInfo) {
+    c.send(WorkerUpdate::AuthCompleted(info)).await;
+    refresh_accounts(c).await;
+    load_dialogs(c).await;
+}
+
+fn login_failed(c: &Ctx, err: &tdl_engine::EngineError) -> WorkerUpdate {
+    let message = match err {
+        tdl_engine::EngineError::AuthError(inner) => format!("Login failed: {inner}"),
+        other => format!("Login failed: {other}"),
+    };
+    WorkerUpdate::AuthFailed {
+        namespace: c.ns.clone(),
+        message,
+    }
+}

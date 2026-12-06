@@ -111,6 +111,42 @@ pub(super) fn render_dialog(frame: &mut Frame<'_>, app: &TuiApp, area: Rect) {
     let modal_w = fit.max(DIALOG_WIDTH).min(area.width);
     // Border plus one column of padding on each side.
     let w = usize::from(modal_w.saturating_sub(4)).max(1);
+    let mut lines = dialog_body_lines(theme, update, app.ticks, w);
+
+    lines.push(Line::default());
+    let skip = format!("skip {}", offer.latest);
+    let hints: Vec<(&str, &str)> = match &update.phase {
+        UpdatePhase::Offered if update.installs_itself() => {
+            vec![("Enter", "update now"), ("s", &skip), ("Esc", "later")]
+        }
+        UpdatePhase::Offered => vec![("s", &skip), ("Esc", "close")],
+        UpdatePhase::Installing => vec![("Esc", "hide")],
+        UpdatePhase::Installed => vec![("q", "quit"), ("Esc", "close")],
+        UpdatePhase::Failed(_) if update.installs_itself() => {
+            vec![("Enter", "retry"), ("s", &skip), ("Esc", "close")]
+        }
+        UpdatePhase::Failed(_) => vec![("s", &skip), ("Esc", "close")],
+    };
+    lines.push(kit::key_hints(theme, &hints, w));
+
+    kit::render_modal(
+        frame,
+        theme,
+        area,
+        modal_w,
+        "Update tdln",
+        &sanitize_single_line(&offer.installed_with),
+        lines,
+    );
+}
+
+fn dialog_body_lines(
+    theme: &TuiTheme,
+    update: &UpdateState,
+    ticks: u64,
+    w: usize,
+) -> Vec<Line<'static>> {
+    let offer = &update.offer;
     let words = |s: &str, style: Style| -> Vec<Line<'static>> {
         word_wrap(s, w)
             .into_iter()
@@ -139,7 +175,7 @@ pub(super) fn render_dialog(frame: &mut Frame<'_>, app: &TuiApp, area: Rect) {
         UpdatePhase::Installing => {
             lines.push(Line::from(vec![
                 Span::styled(
-                    format!("{} ", tdl_core::brand::spinner(app.ticks)),
+                    format!("{} ", tdl_core::brand::spinner(ticks)),
                     theme.accent,
                 ),
                 Span::styled(
@@ -179,32 +215,7 @@ pub(super) fn render_dialog(frame: &mut Frame<'_>, app: &TuiApp, area: Rect) {
             lines.extend(words(message, theme.base));
         }
     }
-
-    lines.push(Line::default());
-    let skip = format!("skip {}", offer.latest);
-    let hints: Vec<(&str, &str)> = match &update.phase {
-        UpdatePhase::Offered if update.installs_itself() => {
-            vec![("Enter", "update now"), ("s", &skip), ("Esc", "later")]
-        }
-        UpdatePhase::Offered => vec![("s", &skip), ("Esc", "close")],
-        UpdatePhase::Installing => vec![("Esc", "hide")],
-        UpdatePhase::Installed => vec![("q", "quit"), ("Esc", "close")],
-        UpdatePhase::Failed(_) if update.installs_itself() => {
-            vec![("Enter", "retry"), ("s", &skip), ("Esc", "close")]
-        }
-        UpdatePhase::Failed(_) => vec![("s", &skip), ("Esc", "close")],
-    };
-    lines.push(kit::key_hints(theme, &hints, w));
-
-    kit::render_modal(
-        frame,
-        theme,
-        area,
-        modal_w,
-        "Update tdln",
-        &sanitize_single_line(&offer.installed_with),
-        lines,
-    );
+    lines
 }
 
 /// `head` in bold with a dim `tail` after it when both fit in `width`.
