@@ -190,15 +190,29 @@ fn proxy_ca_precedence_order_independence_and_harness_envs() {
         } if bytes == b"FALLBACK_CA_BYTES"
     ));
 
-    // 3. Rejects invalid update_base_url and invalid mtproto_endpoint.
-    let bad_url_env: HashMap<&str, String> =
-        HashMap::from([("TDLN_UPDATE_BASE_URL", "ftp://bad.example/rel".to_string())]);
+    // 3. Rejects invalid update_base_url (redacting credentials) and invalid mtproto_endpoint.
+    let bad_url_env: HashMap<&str, String> = HashMap::from([(
+        "TDLN_UPDATE_BASE_URL",
+        "ftp://alice:s3cret@bad.example/rel".to_string(),
+    )]);
     let mut bad_cfg = AppConfig::default();
-    assert!(
-        bad_cfg
-            .apply_env_with(|k| bad_url_env.get(k).cloned())
-            .is_err()
-    );
+    let url_err = bad_cfg
+        .apply_env_with(|k| bad_url_env.get(k).cloned())
+        .expect_err("ftp scheme must fail");
+    let url_err_msg = url_err.to_string();
+    assert!(!url_err_msg.contains("alice") && !url_err_msg.contains("s3cret"));
+    let dbg_cfg = AppConfig {
+        update_base_url: Some("https://bob:hunter2@updates.example/rel".to_string()),
+        ..AppConfig::default()
+    };
+    let dbg = format!("{dbg_cfg:?}");
+    assert!(!dbg.contains("bob") && !dbg.contains("hunter2"), "{dbg}");
+
+    // 4. Rejects non-file and oversized custom CA PEM paths.
+    assert!(read_bounded_ca_pem(dir.path()).is_err());
+    let oversized = dir.path().join("huge.pem");
+    std::fs::write(&oversized, vec![b'A'; MAX_CUSTOM_CA_PEM_BYTES + 1]).expect("write oversized");
+    assert!(read_bounded_ca_pem(&oversized).is_err());
 
     let bad_ep_env: HashMap<&str, String> =
         HashMap::from([("TDLN_MTPROTO_ENDPOINT", "not-an-addr".to_string())]);

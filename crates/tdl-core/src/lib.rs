@@ -26,8 +26,8 @@ pub use tdl_protocol::{
 
 pub use chunk::{ByteRange, ChunkAlign, ChunkBitmap};
 pub use config::{
-    AppConfig, AppProfile, DEFAULT_DL_TEMPLATE, Namespace, StorageConfig, StorageKind,
-    parse_env_bool, parse_go_duration,
+    AppConfig, AppProfile, DEFAULT_DL_TEMPLATE, MAX_CUSTOM_CA_PEM_BYTES, Namespace, StorageConfig,
+    StorageKind, parse_env_bool, parse_go_duration, read_bounded_ca_pem, redact_url_credentials,
 };
 pub use domain::{MediaDescriptor, TransferId, TransferKind, TransferState, TransferTask};
 pub use error::CoreError;

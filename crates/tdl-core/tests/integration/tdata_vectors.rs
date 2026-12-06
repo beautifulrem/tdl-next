@@ -324,10 +324,6 @@ fn roundtrips_synthetic_tdata_passcode_multi_account_and_rejects_bad_auth() {
     assert_eq!(loaded[0].authorization.user_id, 100_000_001);
     assert_eq!(loaded[0].main_auth_key().expect("k0").as_bytes(), &acc0_key);
     let cfg0 = loaded[0].config.as_ref().expect("mtp config");
-    assert!(!cfg0.is_test);
-    assert_eq!(cfg0.internal_links_domain, "https://t.me/");
-    assert_eq!(cfg0.web_file_dc_id, 4);
-    assert_eq!(cfg0.caption_length_max, 1024);
     assert_eq!(cfg0.dc_options.len(), 1);
     assert!(cfg0.dc_options[0].media_only());
     assert!(cfg0.dc_options[0].is_static());

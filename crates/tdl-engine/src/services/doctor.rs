@@ -108,10 +108,9 @@ pub(crate) async fn doctor_diagnostics(
     let secrets_handle = engine.secrets().clone();
     let (custom_ca_readable, (db_strict_perms_ok, db_perm_error), secrets) =
         tokio::task::spawn_blocking(move || {
-            let ca_ok = ca_path.as_ref().map(|p| {
-                std::fs::metadata(p).is_ok_and(|m| m.is_file() && m.len() <= 1024 * 1024)
-                    && std::fs::File::open(p).is_ok()
-            });
+            let ca_ok = ca_path
+                .as_ref()
+                .map(|p| tdl_core::read_bounded_ca_pem(p).is_ok());
             let db_perms = match verify_strict_existing_file(&db_path_probe) {
                 Ok(()) => (true, None),
                 Err(e) => (false, Some(e.to_string())),
@@ -162,7 +161,7 @@ pub(crate) async fn doctor_diagnostics(
         update_base_url: app
             .update_base_url
             .as_deref()
-            .map(super::redact_url_credentials),
+            .map(tdl_core::redact_url_credentials),
     };
 
     let storage = probe_storage_diagnostics(engine, db_strict_perms_ok, db_perm_error).await?;

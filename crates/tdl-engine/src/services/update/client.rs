@@ -1,5 +1,5 @@
 use std::fs::File;
-use std::io::{Read as _, Write as _};
+use std::io::Write as _;
 use std::net::{IpAddr, Ipv4Addr};
 use std::time::Duration;
 
@@ -7,14 +7,11 @@ use sha2::{Digest as _, Sha256};
 use tdl_protocol::{ProtocolError, ProxyConfig, build_tls_client_config, encode_hex_lower};
 use url::Url;
 
-use tdl_core::AppConfig;
+use tdl_core::{AppConfig, read_bounded_ca_pem, redact_url_credentials};
 
 use super::{DEFAULT_UPDATE_BASE_URL, MAX_RELEASE_JSON_BYTES, UPDATE_REPO_NAME, UPDATE_REPO_OWNER};
 use crate::CancelToken;
 use crate::error::EngineError;
-use crate::services::redact_url_credentials;
-
-const MAX_CUSTOM_CA_PEM_BYTES: usize = 1024 * 1024;
 
 pub(super) fn has_custom_update_base(app: &AppConfig, override_base: Option<&str>) -> bool {
     override_base.is_some_and(|s| !s.trim().is_empty()) || app.update_base_url.is_some()
@@ -64,17 +61,20 @@ pub(super) fn parse_and_validate_asset_url(
     raw: &str,
     allow_custom_base: bool,
 ) -> Result<Url, EngineError> {
-    let url = Url::parse(raw)
-        .map_err(|e| EngineError::Protocol(format!("invalid release asset URL '{raw}': {e}")))?;
+    let safe_raw = redact_url_credentials(raw);
+    let url = Url::parse(raw).map_err(|e| {
+        EngineError::Protocol(format!("invalid release asset URL '{safe_raw}': {e}"))
+    })?;
     if !allow_custom_base {
+        let safe = redact_url_credentials(url.as_str());
         if url.scheme() != "https" {
             return Err(EngineError::Protocol(format!(
-                "refusing non-HTTPS release asset URL '{url}'"
+                "refusing non-HTTPS release asset URL '{safe}'"
             )));
         }
         if is_disallowed_update_host(&url) {
             return Err(EngineError::Protocol(format!(
-                "refusing private/loopback release asset URL '{url}'"
+                "refusing private/loopback release asset URL '{safe}'"
             )));
         }
     }
@@ -472,39 +472,6 @@ pub(super) async fn stream_download_and_hash(
         .map_err(|e| EngineError::Io(format!("archive fsync task panicked: {e}")))??;
     let digest: [u8; 32] = hasher.finalize().into();
     Ok(encode_hex_lower(&digest))
-}
-
-fn read_bounded_ca_pem(path: &std::path::Path) -> std::io::Result<Vec<u8>> {
-    let meta = std::fs::symlink_metadata(path)?;
-    if meta.file_type().is_symlink() {
-        return Err(std::io::Error::new(
-            std::io::ErrorKind::InvalidInput,
-            "refusing symlink custom CA PEM",
-        ));
-    }
-    if !meta.is_file() {
-        return Err(std::io::Error::new(
-            std::io::ErrorKind::InvalidInput,
-            "custom CA PEM must be a regular file",
-        ));
-    }
-    let file = File::open(path)?;
-    if !file.metadata()?.is_file() {
-        return Err(std::io::Error::new(
-            std::io::ErrorKind::InvalidInput,
-            "custom CA PEM must be a regular file",
-        ));
-    }
-    let mut buf = Vec::new();
-    file.take((MAX_CUSTOM_CA_PEM_BYTES as u64) + 1)
-        .read_to_end(&mut buf)?;
-    if buf.len() > MAX_CUSTOM_CA_PEM_BYTES {
-        return Err(std::io::Error::new(
-            std::io::ErrorKind::InvalidData,
-            format!("custom CA PEM exceeds {MAX_CUSTOM_CA_PEM_BYTES} byte limit"),
-        ));
-    }
-    Ok(buf)
 }
 
 #[cfg(test)]

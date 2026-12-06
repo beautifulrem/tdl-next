@@ -65,7 +65,7 @@ impl std::fmt::Debug for UpdateOptions {
         let redacted_base = self
             .base_url
             .as_deref()
-            .map(crate::services::redact_url_credentials);
+            .map(tdl_core::redact_url_credentials);
         f.debug_struct("UpdateOptions")
             .field("target_version", &self.target_version)
             .field("force", &self.force)

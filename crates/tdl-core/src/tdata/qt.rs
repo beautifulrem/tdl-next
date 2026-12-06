@@ -331,11 +331,7 @@ impl Drop for TdataDcOption {
 /// Parsed `MTPConfig` stored in `<tdata>/<file_key>/config{0,1,s}`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TdataMtpConfig {
-    pub is_test: bool,
     pub dc_options: Vec<TdataDcOption>,
-    pub internal_links_domain: String,
-    pub web_file_dc_id: i32,
-    pub caption_length_max: i32,
 }
 
 /// Parses a single `MTPDCOption` record at `version`.
@@ -420,29 +416,5 @@ pub fn parse_mtp_config(tdf: &TdfFile, local_key: &[u8; 256]) -> Result<TdataMtp
         dc_options.push(parse_mtp_dc_option_reader(&mut dc_reader, dc_ver)?);
     }
 
-    // 14 i32/u32 fields before internalLinksDomain
-    for _ in 0..14 {
-        let _ = cfg.read_i32_be()?;
-    }
-    let _revoke_private_inbox = cfg.read_u32_be()?;
-    for _ in 0..4 {
-        let _ = cfg.read_i32_be()?;
-    }
-    let internal_links_domain = cfg.read_string_bytes()?;
-    for _ in 0..5 {
-        let _ = cfg.read_i32_be()?;
-    }
-    let web_file_dc_id = cfg.read_i32_be()?;
-    let _txt_domain_string = cfg.read_string_bytes()?;
-    let _phone_calls_enabled = cfg.read_u32_be()?;
-    let _blocked_mode = cfg.read_u32_be()?;
-    let caption_length_max = cfg.read_i32_be()?;
-
-    Ok(TdataMtpConfig {
-        is_test: env == 1,
-        dc_options,
-        internal_links_domain,
-        web_file_dc_id,
-        caption_length_max,
-    })
+    Ok(TdataMtpConfig { dc_options })
 }

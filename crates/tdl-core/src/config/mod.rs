@@ -1,6 +1,8 @@
 use std::fmt;
+use std::fs::File;
+use std::io::Read as _;
 use std::net::SocketAddr;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::str::FromStr;
 use std::time::Duration;
 
@@ -18,6 +20,49 @@ pub use duration::parse_go_duration;
 
 /// Default download filename template.
 pub const DEFAULT_DL_TEMPLATE: &str = "{{ .DialogID }}_{{ .MessageID }}_{{ filenamify .FileName }}";
+
+/// Maximum custom CA PEM bundle size accepted by config, update, and doctor probes.
+pub const MAX_CUSTOM_CA_PEM_BYTES: usize = 1024 * 1024;
+
+/// Reads a custom CA PEM bundle from a regular file, rejecting special files and oversized inputs.
+pub fn read_bounded_ca_pem(path: &Path) -> std::io::Result<Vec<u8>> {
+    let meta = std::fs::metadata(path)?;
+    if !meta.is_file() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "custom CA PEM must be a regular file",
+        ));
+    }
+    let file = File::open(path)?;
+    if !file.metadata()?.is_file() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "custom CA PEM must be a regular file",
+        ));
+    }
+    let mut buf = Vec::new();
+    file.take((MAX_CUSTOM_CA_PEM_BYTES as u64) + 1)
+        .read_to_end(&mut buf)?;
+    if buf.len() > MAX_CUSTOM_CA_PEM_BYTES {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!("custom CA PEM exceeds {MAX_CUSTOM_CA_PEM_BYTES} byte limit"),
+        ));
+    }
+    Ok(buf)
+}
+
+/// Strips any embedded `user:pass@` userinfo from a URL before logging or returning errors.
+pub fn redact_url_credentials(raw: &str) -> String {
+    match url::Url::parse(raw) {
+        Ok(mut parsed) if !parsed.username().is_empty() || parsed.password().is_some() => {
+            let _ = parsed.set_username("");
+            let _ = parsed.set_password(None);
+            parsed.to_string()
+        }
+        _ => raw.to_string(),
+    }
+}
 
 /// Built-in TDL Next API ID, registered by beautifulrem. Telegram shows the app title
 /// registered for this ID in the active-sessions list.
@@ -390,7 +435,10 @@ impl fmt::Debug for AppConfig {
                 "test_cdn_pubkey_len",
                 &self.test_cdn_pubkey.as_ref().map(String::len),
             )
-            .field("update_base_url", &self.update_base_url)
+            .field(
+                "update_base_url",
+                &self.update_base_url.as_deref().map(redact_url_credentials),
+            )
             .finish()
     }
 }
@@ -408,7 +456,7 @@ impl AppConfig {
         if let ProxyConfig::HttpConnect { custom_ca_pem, .. } = &mut self.proxy {
             match &self.custom_ca_pem_path {
                 Some(path) => {
-                    let pem_bytes = std::fs::read(path).map_err(|e| {
+                    let pem_bytes = read_bounded_ca_pem(path).map_err(|e| {
                         CoreError::InvalidConfig(format!(
                             "failed to read custom CA PEM '{}': {e}",
                             path.display()
@@ -460,12 +508,13 @@ impl AppConfig {
             ));
         }
         if let Some(ref url_str) = self.update_base_url {
+            let safe = redact_url_credentials(url_str);
             let parsed = url::Url::parse(url_str).map_err(|e| {
-                CoreError::InvalidConfig(format!("invalid update_base_url '{url_str}': {e}"))
+                CoreError::InvalidConfig(format!("invalid update_base_url '{safe}': {e}"))
             })?;
             if !matches!(parsed.scheme(), "http" | "https") || parsed.host_str().is_none() {
                 return Err(CoreError::InvalidConfig(format!(
-                    "update_base_url must be http(s) with a host, got '{url_str}'"
+                    "update_base_url must be http(s) with a host, got '{safe}'"
                 )));
             }
         }
@@ -498,7 +547,7 @@ impl AppConfig {
                 self.custom_ca_pem_path = None;
             } else {
                 let path = PathBuf::from(trimmed);
-                let pem_bytes = std::fs::read(&path).map_err(|e| {
+                let pem_bytes = read_bounded_ca_pem(&path).map_err(|e| {
                     CoreError::InvalidConfig(format!(
                         "failed to read {var_name} '{}': {e}",
                         path.display()
