@@ -111,10 +111,7 @@ pub fn write_json<T: Serialize>(output: &OutputConfig, value: &T) -> Result<(), 
     write_json_to(&mut io::stdout().lock(), output, value)
 }
 
-/// Writes `line` and a newline to a diagnostics stream, first erasing the connect
-/// indicator; a closed reader is ignored.
-pub fn write_diag_line<W: Write>(err: &mut W, line: &str) -> Result<(), CliError> {
-    crate::connecting::retire();
+fn write_diag_line_raw<W: Write>(err: &mut W, line: &str) -> Result<(), CliError> {
     match err
         .write_all(format!("{line}\n").as_bytes())
         .and_then(|()| err.flush())
@@ -125,6 +122,14 @@ pub fn write_diag_line<W: Write>(err: &mut W, line: &str) -> Result<(), CliError
     }
 }
 
+/// Writes `line` and a newline to a diagnostics stream, first erasing the connect
+/// indicator; a closed reader is ignored.
+pub fn write_diag_line<W: Write>(err: &mut W, line: &str) -> Result<(), CliError> {
+    crate::connecting::retire();
+    write_diag_line_raw(err, line)
+}
+
 pub fn write_stderr_line(line: &str) -> Result<(), CliError> {
-    write_diag_line(&mut io::stderr().lock(), line)
+    crate::connecting::retire();
+    write_diag_line_raw(&mut io::stderr().lock(), line)
 }
