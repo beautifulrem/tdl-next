@@ -414,7 +414,6 @@ fn extract_messages_from_tl_filtered(
                     pinned: m.pinned,
                     noforwards: m.noforwards,
                     entities,
-                    raw_json: None,
                 })
             }
             _ => None,

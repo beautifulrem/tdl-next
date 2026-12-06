@@ -162,7 +162,7 @@ impl BackupManager {
     }
 
     /// Serializes a [`NamespaceBackupBundle`] into UTF-8 JSON bytes.
-    pub fn encode_bundle_json(bundle: &NamespaceBackupBundle) -> Result<Vec<u8>, StorageError> {
+    fn encode_bundle_json(bundle: &NamespaceBackupBundle) -> Result<Vec<u8>, StorageError> {
         if bundle.version != BACKUP_BUNDLE_VERSION {
             return Err(StorageError::BackupFormat(format!(
                 "unsupported backup bundle version {} (expected {})",

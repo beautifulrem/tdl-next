@@ -362,7 +362,6 @@ mod tests {
             pinned: false,
             noforwards: false,
             entities: Vec::new(),
-            raw_json: None,
         };
 
         let desc = MediaDescriptor::try_from(msg).expect("convert");

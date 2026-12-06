@@ -272,25 +272,6 @@ impl MediaLanePool {
         Ok(())
     }
 
-    /// Ensures foreign DC authorization (`exportAuthorization` -> `importAuthorization`)
-    /// is serialized per `dc_id` without blocking other DCs. `dc_id` is not the home DC.
-    async fn ensure_dc_authorized(
-        &self,
-        dc_id: i32,
-        first_lane: &MediaLane,
-    ) -> Result<(), ProtocolError> {
-        if self.auth_exported.read().await.contains(&dc_id) {
-            return Ok(());
-        }
-
-        let _guard = self.auth_locks.lock(dc_id).await;
-        if self.auth_exported.read().await.contains(&dc_id) {
-            return Ok(());
-        }
-
-        self.export_and_import_auth(dc_id, &first_lane.handle).await
-    }
-
     pub(crate) async fn acquire_lane(&self, dc_id: i32) -> Result<LaneLease, ProtocolError> {
         let max_lanes = self.config.backend.max_lanes_per_dc.max(1);
         let (mut pinned_addr, mut is_media_only) = self.resolve_lane_addr(dc_id).await?;
@@ -385,7 +366,7 @@ impl MediaLanePool {
             }
         }
 
-        let (chosen, lease) = {
+        let lease = {
             let mut map = self.lanes.write().await;
             let vec = map.entry(dc_id).or_default();
 
@@ -412,21 +393,14 @@ impl MediaLanePool {
 
             // Reserve `in_flight` atomically before releasing `self.lanes.write()` so
             // concurrent callers do not select the same idle lane (TOCTOU race).
-            let lease = LaneLease::new(
+            LaneLease::new(
                 dc_id,
                 chosen.lane_index,
                 chosen.is_media_only,
                 chosen.session_id_tag,
                 Arc::clone(&chosen.in_flight),
-            );
-            (chosen, lease)
+            )
         };
-
-        // Re-check after choosing: if authorization fails, dropping `lease` decrements
-        // `chosen.in_flight` via `Drop`.
-        if foreign_auth {
-            self.ensure_dc_authorized(dc_id, &chosen).await?;
-        }
 
         Ok(lease)
     }

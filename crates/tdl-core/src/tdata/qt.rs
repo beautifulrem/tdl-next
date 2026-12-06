@@ -164,11 +164,6 @@ pub fn parse_key_data(tdf: &TdfFile, passcode: &[u8]) -> Result<TdataKeyData, Co
 pub struct TdataAuthKey(Zeroizing<[u8; 256]>);
 
 impl TdataAuthKey {
-    /// Wraps a 256-byte key.
-    pub fn new(bytes: [u8; 256]) -> Self {
-        Self(Zeroizing::new(bytes))
-    }
-
     /// Returns the raw 256-byte key slice.
     pub fn as_bytes(&self) -> &[u8; 256] {
         &self.0
@@ -324,8 +319,6 @@ pub struct TdataMtpConfig {
     pub dc_options: Vec<TdataDcOption>,
     pub internal_links_domain: String,
     pub web_file_dc_id: i32,
-    /// TDesktop wire-format DNS TXT domain field parsed sequentially in `parse_mtp_config`.
-    pub txt_domain_string: String,
     pub caption_length_max: i32,
 }
 
@@ -423,7 +416,7 @@ pub fn parse_mtp_config(tdf: &TdfFile, local_key: &[u8; 256]) -> Result<TdataMtp
         let _ = cfg.read_i32_be()?;
     }
     let web_file_dc_id = cfg.read_i32_be()?;
-    let txt_domain_string = cfg.read_string_bytes()?;
+    let _txt_domain_string = cfg.read_string_bytes()?;
     let _phone_calls_enabled = cfg.read_u32_be()?;
     let _blocked_mode = cfg.read_u32_be()?;
     let caption_length_max = cfg.read_i32_be()?;
@@ -433,7 +426,6 @@ pub fn parse_mtp_config(tdf: &TdfFile, local_key: &[u8; 256]) -> Result<TdataMtp
         dc_options,
         internal_links_domain,
         web_file_dc_id,
-        txt_domain_string,
         caption_length_max,
     })
 }

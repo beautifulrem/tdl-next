@@ -175,7 +175,7 @@ impl ProxyConfig {
     }
 
     /// Returns true if a proxy is configured (`!= Direct`).
-    pub fn is_proxied(&self) -> bool {
+    pub(crate) fn is_proxied(&self) -> bool {
         !matches!(self, Self::Direct)
     }
 }

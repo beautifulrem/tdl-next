@@ -1102,7 +1102,6 @@ mod tests {
                 pinned: false,
                 noforwards: false,
                 entities: Vec::new(),
-                raw_json: None,
             }],
             error: None,
         });

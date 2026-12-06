@@ -445,5 +445,9 @@ impl StorageHandle {
 }
 
 pub(crate) fn current_unix_ms() -> i64 {
-    jiff::Timestamp::now().as_millisecond()
+    let ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis();
+    i64::try_from(ms).unwrap_or(i64::MAX)
 }

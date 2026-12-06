@@ -361,7 +361,7 @@ impl SecretStore {
     }
 
     /// Purges both account credentials and serve auth tokens for `namespace`.
-    pub fn purge_namespace(&self, namespace: &Namespace) -> Result<(), StorageError> {
+    pub(crate) fn purge_namespace(&self, namespace: &Namespace) -> Result<(), StorageError> {
         let _guard = self.lock.lock().unwrap_or_else(|p| p.into_inner());
         let _flock = self.lock_file_exclusive()?;
         match self.status.active_backend {

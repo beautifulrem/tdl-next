@@ -235,7 +235,6 @@ pub fn make_synthetic_messages(n: usize) -> Vec<MessageSummary> {
             pinned: false,
             noforwards: false,
             entities: Vec::new(),
-            raw_json: None,
         });
     }
     msgs

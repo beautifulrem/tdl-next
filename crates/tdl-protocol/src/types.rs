@@ -465,7 +465,6 @@ pub struct MessageSummary {
     pub pinned: bool,
     pub noforwards: bool,
     pub entities: Vec<MessageEntityData>,
-    pub raw_json: Option<serde_json::Value>,
 }
 
 /// Dialog summary returned by `list_dialogs`.

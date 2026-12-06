@@ -436,7 +436,7 @@ impl TdlSession {
     }
 
     /// Looks up a cached peer by explicit kind and raw ID in the session.
-    pub fn cached_peer(&self, kind: PeerIdKind, id: i64) -> Option<PeerRefData> {
+    pub(crate) fn cached_peer(&self, kind: PeerIdKind, id: i64) -> Option<PeerRefData> {
         let guard = self.read_state();
         let key = match kind {
             PeerIdKind::User => PeerInfo::User {
@@ -543,7 +543,7 @@ impl TdlSession {
     }
 
     /// Returns the stored 256-byte `auth_key` for `dc_id`, if present.
-    pub fn auth_key(&self, dc_id: i32) -> Option<[u8; 256]> {
+    pub(crate) fn auth_key(&self, dc_id: i32) -> Option<[u8; 256]> {
         self.read_state()
             .data
             .dc_options

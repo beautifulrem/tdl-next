@@ -3984,7 +3984,6 @@ dependencies = [
  "crc32fast",
  "getrandom 0.4.3",
  "hkdf",
- "jiff",
  "keyring",
  "proptest",
  "rusqlite",

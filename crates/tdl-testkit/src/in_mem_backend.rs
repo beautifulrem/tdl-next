@@ -302,7 +302,6 @@ impl InMemBackend {
             pinned: false,
             noforwards: false,
             entities: Vec::new(),
-            raw_json: None,
         };
         self.messages.insert((peer.id, msg_id), msg);
     }

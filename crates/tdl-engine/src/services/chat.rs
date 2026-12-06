@@ -458,14 +458,7 @@ async fn stream_export_chat_to_file(
             } else {
                 String::new()
             };
-            let raw = if opts.raw {
-                Some(match msg.raw_json {
-                    Some(raw) => raw,
-                    None => synthesize_raw_message_json(&msg),
-                })
-            } else {
-                None
-            };
+            let raw = opts.raw.then(|| synthesize_raw_message_json(&msg));
             let item = ExportedChatMessage {
                 id: msg.id,
                 msg_type: "message",

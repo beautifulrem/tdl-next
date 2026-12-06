@@ -1,11 +1,9 @@
-use std::num::NonZeroU32;
 use std::sync::Arc;
 use std::time::Duration;
 
 use grammers_mtproto::transport;
 use grammers_mtsender::{
-    AutoSleep, ConnectionParams, InvocationError, NoRetries, RetryPolicy, SenderPool,
-    SenderPoolHandle,
+    ConnectionParams, InvocationError, NoRetries, SenderPool, SenderPoolHandle,
 };
 use grammers_tl_types as tl;
 use tokio::task::JoinHandle;
@@ -15,19 +13,6 @@ use crate::error::ProtocolError;
 use crate::proxy::{LoopbackSocksBridge, ProxyConfig};
 use crate::session::TdlSession;
 use crate::timeout::with_timeout;
-
-/// Retries RPCs through flood waits up to the configured threshold (three tries,
-/// treating one-second I/O errors as flood), or not at all when auto-sleep is disabled.
-pub(crate) fn retry_policy(auto_sleep_threshold: Option<Duration>) -> Box<dyn RetryPolicy> {
-    match auto_sleep_threshold {
-        Some(threshold) => Box::new(AutoSleep {
-            tries: NonZeroU32::new(3).unwrap_or(NonZeroU32::MIN),
-            threshold,
-            io_errors_as_flood_of: Some(Duration::from_secs(1)),
-        }),
-        None => Box::new(NoRetries),
-    }
-}
 
 pub(crate) async fn invoke_dc_raw_with_timeout<R: tl::RemoteCall>(
     handle: &SenderPoolHandle,
@@ -104,7 +89,7 @@ where
         ..ConnectionParams::default()
     };
     params.proxy_url = proxy_url;
-    params.retry_policy = retry_policy(config.auto_sleep_threshold);
+    params.retry_policy = Box::new(NoRetries);
 
     let pool = SenderPool::with_configuration(session, config.api_id, params);
     let handle = pool.handle.thin.clone();

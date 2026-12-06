@@ -238,7 +238,6 @@ fn seed_rich_app(theme: TuiTheme) -> TuiApp {
                 pinned: false,
                 noforwards: false,
                 entities: Vec::new(),
-                raw_json: None,
             }],
             loaded: true,
             loading: false,

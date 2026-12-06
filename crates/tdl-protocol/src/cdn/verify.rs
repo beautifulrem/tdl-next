@@ -225,12 +225,11 @@ pub(super) fn plan_cdn_fetch_subchunks(
                 limit: remaining.min(i32::MAX as u64) as usize,
             });
         }
-        let limit_u64 = if remaining >= 4096 {
-            let mut cand = MAX_DOWNLOAD_CHUNK_SIZE as u64;
-            while cand > 4096 && (cand > remaining || cand > max_in_block) {
-                cand /= 2;
-            }
-            cand
+        let cap = remaining
+            .min(max_in_block)
+            .min(MAX_DOWNLOAD_CHUNK_SIZE as u64);
+        let limit_u64 = if cap >= 4096 {
+            1u64 << cap.ilog2()
         } else {
             4096
         };
