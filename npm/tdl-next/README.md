@@ -31,7 +31,7 @@ npm downloads only the prebuilt native binary matching your platform via `option
 | Linux arm64 (glibc >= 2.28) | `tdl-next-linux-arm64-gnu` |
 | Windows x64 | `tdl-next-windows-x64` |
 
-`latest` always tracks the newest stable release; pre-releases publish under `next` (`npm install -g tdl-next@next`).
+npm publishes tagged stable `vX.Y.Z` releases under `latest`; pre-releases and nightly builds are published on [GitHub Releases](https://github.com/beautifulrem/tdl-next/releases) (`scripts/install.sh --version nightly`).
 
 ## Quick start
 
