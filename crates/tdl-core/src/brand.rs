@@ -184,6 +184,10 @@ const FONT: [(char, [&str; 6]); 7] = [
 ];
 /// The block-letter wordmark spelled out by the banner font.
 pub const WORDMARK: &str = "TDL-NEXT";
+/// Brand label shown alongside the wordmark in CLI help, `tdln version`, and the TUI splash.
+pub const LABEL: &str = "Telegram × Rust";
+/// Short tagline shown under the banner in `tdln version` and the TUI splash.
+pub const TAGLINE: &str = "Fast, resumable Telegram media transfers";
 const HATCH_LEFT: u16 = 5;
 const MARGIN: u16 = 2;
 

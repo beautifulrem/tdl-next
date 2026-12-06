@@ -77,7 +77,7 @@ where
         help_paint.ink(
             &format!(
                 "{} · v{}",
-                commands::version::LABEL,
+                tdl_core::brand::LABEL,
                 env!("CARGO_PKG_VERSION")
             ),
             style::Ink::Dim

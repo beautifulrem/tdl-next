@@ -2,7 +2,7 @@ use std::io::{self, Write};
 use std::time::Duration;
 
 use serde::Serialize;
-use tdl_core::brand::{Banner, Ink as Part};
+use tdl_core::brand::{Banner, Ink as Part, LABEL, TAGLINE};
 
 use crate::cli::VersionArgs;
 use crate::exit_code::CliError;
@@ -18,8 +18,6 @@ struct VersionInfo {
     repository: &'static str,
 }
 
-pub const LABEL: &str = "Telegram × Rust";
-pub const TAGLINE: &str = "Fast, resumable Telegram media transfers";
 const VERSION: &str = concat!("v", env!("CARGO_PKG_VERSION"));
 
 /// Frames of the laser reveal; about 400 ms at [`FRAME`].

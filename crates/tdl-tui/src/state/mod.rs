@@ -329,11 +329,8 @@ impl TuiApp {
 
     /// Starts the startup banner animation, showing `version` under the title.
     pub fn start_splash(&mut self, version: &str) {
-        self.fx.start_splash(
-            "Telegram × Rust",
-            version,
-            "Fast, resumable Telegram media transfers",
-        );
+        self.fx
+            .start_splash(tdl_core::brand::LABEL, version, tdl_core::brand::TAGLINE);
     }
 
     /// Turns on in-app motion (view transitions, toasts, fireworks, plasma).
