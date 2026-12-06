@@ -16,6 +16,38 @@ use crate::CancelToken;
 use crate::disk::{BoundedDiskWriter, StagingPaths};
 use crate::error::EngineError;
 
+struct StreamState {
+    offset: u64,
+    chunks_done: u64,
+    mtime: Option<i32>,
+    refreshes: u32,
+    force_master: bool,
+    counters: ChunkRetryCounters,
+    started_at: Instant,
+}
+
+impl StreamState {
+    fn new() -> Self {
+        Self {
+            offset: 0,
+            chunks_done: 0,
+            mtime: None,
+            refreshes: 0,
+            force_master: false,
+            counters: ChunkRetryCounters::default(),
+            started_at: Instant::now(),
+        }
+    }
+
+    fn reset_payload(&mut self) {
+        self.offset = 0;
+        self.chunks_done = 0;
+        self.mtime = None;
+        self.force_master = false;
+        self.counters = ChunkRetryCounters::default();
+    }
+}
+
 impl TransferKernel {
     pub(super) async fn run_unknown_size_download(
         &self,
@@ -54,16 +86,10 @@ impl TransferKernel {
             probe_settled: None,
         };
         let part_size = self.config.app.part_size;
-        let mut offset = 0u64;
-        let mut mtime: Option<i32> = None;
-        let mut refreshes = 0u32;
-        let mut chunks_done = 0u64;
-        let mut force_master = false;
-        let mut counters = ChunkRetryCounters::default();
-        let started_at = Instant::now();
+        let mut state = StreamState::new();
 
         loop {
-            let req_limit = clamp_unknown_size_limit(offset, part_size)?;
+            let req_limit = clamp_unknown_size_limit(state.offset, part_size)?;
             let task_id = task.id;
             let mut flood_handler = FloodHandler::Kernel {
                 kernel: self,
@@ -74,58 +100,60 @@ impl TransferKernel {
                 &self.pool,
                 &endpoint,
                 ChunkRequest {
-                    offset,
+                    offset: state.offset,
                     limit: req_limit,
                     precise: false,
-                    force_master,
+                    force_master: state.force_master,
                 },
                 &policy,
-                &mut counters,
+                &mut state.counters,
                 &mut flood_handler,
                 cancel,
             )
             .await?
             {
                 FetchAttempt::Chunk { chunk, used_cdn } => {
-                    if chunk.mtime > 0 && mtime.is_none() {
-                        mtime = Some(chunk.mtime);
+                    if chunk.mtime > 0 && state.mtime.is_none() {
+                        state.mtime = Some(chunk.mtime);
                     }
                     let got_len = chunk.bytes.len();
                     if got_len > 0 {
-                        if chunk.offset != offset {
+                        if chunk.offset != state.offset {
                             return Err(EngineError::Protocol(format!(
-                                "unexpected stream chunk offset {} (expected {offset})",
-                                chunk.offset
+                                "unexpected stream chunk offset {} (expected {})",
+                                chunk.offset, state.offset
                             )));
                         }
-                        let next_offset = offset.saturating_add(got_len as u64);
+                        let next_offset = state.offset.saturating_add(got_len as u64);
                         if used_cdn
                             && got_len < req_limit as usize
                             && !next_offset.is_multiple_of(4096)
                         {
                             // A short unaligned CDN chunk may be mid-file truncation rather than
                             // EOF; re-fetch this aligned offset from the master DC to verify.
-                            force_master = true;
+                            state.force_master = true;
                             continue;
                         }
                         let writer = writer_opt
                             .as_ref()
                             .ok_or_else(|| EngineError::Io("disk writer closed".into()))?;
-                        writer.write_chunk(offset, Bytes::from(chunk.bytes)).await?;
-                        offset = next_offset;
-                        counters = ChunkRetryCounters::default();
-                        chunks_done += 1;
+                        writer
+                            .write_chunk(state.offset, Bytes::from(chunk.bytes))
+                            .await?;
+                        state.offset = next_offset;
+                        state.counters = ChunkRetryCounters::default();
+                        state.chunks_done += 1;
                         self.emit_progress(ProgressParams {
                             task_id: task.id,
                             namespace: &req.namespace,
                             kind: TransferKind::Download,
                             state: TransferState::Running,
-                            bytes_done: offset,
+                            bytes_done: state.offset,
                             resumed_bytes: 0,
                             total_bytes: 0,
-                            chunks_done,
-                            total_chunks: chunks_done,
-                            started_at,
+                            chunks_done: state.chunks_done,
+                            total_chunks: state.chunks_done,
+                            started_at: state.started_at,
                             eta_override: None,
                             active_workers: 1,
                             target_workers: 1,
@@ -134,74 +162,78 @@ impl TransferKernel {
                     }
                     if got_len == 0 || (got_len < req_limit as usize && !used_cdn) {
                         return self
-                            .finalize_unknown_size_download(
-                                req,
-                                task,
-                                writer_opt,
-                                offset,
-                                chunks_done,
-                                mtime,
-                                started_at,
-                            )
+                            .finalize_unknown_size_download(req, task, writer_opt, &state)
                             .await;
                     }
                 }
                 FetchAttempt::FileMigrated => {}
                 FetchAttempt::FileReferenceExpired { .. } => {
-                    refreshes += 1;
-                    if refreshes > self.config.max_file_ref_refreshes {
-                        return Err(EngineError::Protocol(
-                            "file reference expired too many times".into(),
-                        ));
-                    }
-                    let task_id = task.id;
-                    let mut flood_target = FloodStateTarget::Task(task);
-                    let refreshed = self
-                        .refresh_file_reference_with_flood_retry(
-                            task_id,
-                            &req.media.origin,
-                            policy.max_flood_retries,
-                            &mut flood_target,
-                            cancel,
-                        )
-                        .await?;
-                    let cur_loc = endpoint.location.read().await.clone();
-                    let chosen = select_matching_media(&refreshed, &cur_loc).ok_or_else(|| {
-                        EngineError::NotFound("refreshed origin returned no matching media".into())
-                    })?;
-                    let payload_changed = !same_download_payload(&cur_loc, &chosen.location);
-                    *endpoint.location.write().await = chosen.location;
-                    *endpoint.cdn_redirect.write().await = None;
-                    endpoint.refresh_epoch.fetch_add(1, Ordering::Release);
-                    if payload_changed {
-                        if let Some(w) = writer_opt.as_ref() {
-                            w.reset_total_size(0).await?;
-                        }
-                        offset = 0;
-                        counters = ChunkRetryCounters::default();
-                        chunks_done = 0;
-                        mtime = None;
-                        force_master = false;
-                    }
+                    self.refresh_stream_file_ref(
+                        &req.media.origin,
+                        task,
+                        &endpoint,
+                        writer_opt.as_ref(),
+                        &mut state,
+                        cancel,
+                    )
+                    .await?;
                 }
             }
         }
     }
 
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "finalizes unknown-size download once EOF is observed"
-    )]
+    async fn refresh_stream_file_ref(
+        &self,
+        origin: &tdl_core::OriginRef,
+        task: &mut TransferTask,
+        endpoint: &ChunkEndpointState,
+        writer: Option<&BoundedDiskWriter>,
+        state: &mut StreamState,
+        cancel: &CancelToken,
+    ) -> Result<(), EngineError> {
+        state.refreshes += 1;
+        if state.refreshes > self.config.max_file_ref_refreshes {
+            return Err(EngineError::Protocol(
+                "file reference expired too many times".into(),
+            ));
+        }
+        let task_id = task.id;
+        let max_flood_retries = self.config.max_chunk_retries.max(3);
+        let mut flood_target = FloodStateTarget::Task(task);
+        let refreshed = self
+            .refresh_file_reference_with_flood_retry(
+                task_id,
+                origin,
+                max_flood_retries,
+                &mut flood_target,
+                cancel,
+            )
+            .await?;
+        let cur_loc = endpoint.location.read().await.clone();
+        let chosen = select_matching_media(&refreshed, &cur_loc).ok_or_else(|| {
+            EngineError::NotFound("refreshed origin returned no matching media".into())
+        })?;
+        let payload_changed = !same_download_payload(&cur_loc, &chosen.location);
+        *endpoint.location.write().await = chosen.location;
+        *endpoint.cdn_redirect.write().await = None;
+        endpoint.refresh_epoch.fetch_add(1, Ordering::Release);
+        if payload_changed {
+            if let Some(w) = writer {
+                w.reset_total_size(0).await?;
+            }
+            state.reset_payload();
+        }
+        Ok(())
+    }
+
     async fn finalize_unknown_size_download(
         &self,
         req: &KernelDownloadRequest,
         task: &mut TransferTask,
         writer_opt: &mut Option<BoundedDiskWriter>,
-        offset: u64,
-        chunks_done: u64,
-        mtime: Option<i32>,
-        started_at: Instant,
+        state: &StreamState,
     ) -> Result<KernelDownloadResult, EngineError> {
+        let offset = state.offset;
         self.clear_rate_limit_and_flush(task).await?;
         let header_crc = writer_opt
             .as_ref()
@@ -223,7 +255,11 @@ impl TransferKernel {
             .take()
             .ok_or_else(|| EngineError::Io("disk writer closed".into()))?;
         let dest = writer
-            .finalize(req.overwrite, mtime, self.config.disk.fsync_on_finalize)
+            .finalize(
+                req.overwrite,
+                state.mtime,
+                self.config.disk.fsync_on_finalize,
+            )
             .await?;
         self.emit_progress(ProgressParams {
             task_id: task.id,
@@ -233,9 +269,9 @@ impl TransferKernel {
             bytes_done: offset,
             resumed_bytes: 0,
             total_bytes: offset,
-            chunks_done,
-            total_chunks: chunks_done.max(1),
-            started_at,
+            chunks_done: state.chunks_done,
+            total_chunks: state.chunks_done.max(1),
+            started_at: state.started_at,
             eta_override: Some(0),
             active_workers: 0,
             target_workers: 1,
@@ -246,7 +282,7 @@ impl TransferKernel {
             destination: dest,
             total_bytes: offset,
             resumed_bytes: 0,
-            mtime,
+            mtime: state.mtime,
         })
     }
 }
