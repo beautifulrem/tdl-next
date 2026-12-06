@@ -138,6 +138,37 @@ fn scan_tag<'a>(
     None
 }
 
+fn handle_closing_tag(
+    closing: &str,
+    utf16_len: usize,
+    stack: &mut Vec<StackFrame>,
+    entities: &mut Vec<(usize, MessageEntityData)>,
+) -> Result<(), EngineError> {
+    let name = closing
+        .split_whitespace()
+        .next()
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    if !stack.iter().any(|f| f.tag_name == name) {
+        return Err(EngineError::InvalidInput(format!(
+            "unexpected closing tag </{name}> without a matching start tag"
+        )));
+    }
+    match stack.last() {
+        Some(frame) if frame.tag_name == name => {
+            if let Some(frame) = stack.pop() {
+                finalize_frame(frame, utf16_len, entities);
+            }
+            Ok(())
+        }
+        Some(frame) => Err(EngineError::InvalidInput(format!(
+            "can't find end tag corresponding to start tag <{}>",
+            frame.tag_name
+        ))),
+        None => unreachable!("stack contains matching tag"),
+    }
+}
+
 fn process_tag(
     raw_tag: &str,
     text: &mut String,
@@ -152,31 +183,7 @@ fn process_tag(
     }
 
     if let Some(closing) = trimmed.strip_prefix('/') {
-        let name = closing
-            .split_whitespace()
-            .next()
-            .unwrap_or("")
-            .to_ascii_lowercase();
-        if !stack.iter().any(|f| f.tag_name == name) {
-            return Err(EngineError::InvalidInput(format!(
-                "unexpected closing tag </{name}> without a matching start tag"
-            )));
-        }
-        match stack.last() {
-            Some(frame) if frame.tag_name == name => {
-                if let Some(frame) = stack.pop() {
-                    finalize_frame(frame, *utf16_len, entities);
-                }
-            }
-            Some(frame) => {
-                return Err(EngineError::InvalidInput(format!(
-                    "can't find end tag corresponding to start tag <{}>",
-                    frame.tag_name
-                )));
-            }
-            None => unreachable!("stack contains matching tag"),
-        }
-        return Ok(());
+        return handle_closing_tag(closing, *utf16_len, stack, entities);
     }
 
     let (body_raw, self_closing) = strip_self_closing_slash(trimmed);

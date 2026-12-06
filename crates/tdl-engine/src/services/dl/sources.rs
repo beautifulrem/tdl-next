@@ -45,6 +45,65 @@ fn record_or_fail_source(
     }
 }
 
+async fn resolve_link_source(
+    engine: &EngineHandle,
+    target: &LinkTarget,
+    message_id: i32,
+    comment_id: Option<i32>,
+    cancel: &CancelToken,
+) -> Result<(PeerRefData, i32), EngineError> {
+    let mut peer = retry_on_flood(engine, cancel, || engine.backend().resolve_peer(target)).await?;
+    let msg_id = if let Some(comment_id) = comment_id {
+        let linked = retry_on_flood(engine, cancel, || engine.backend().get_linked_chat(&peer))
+            .await?
+            .ok_or_else(|| {
+                EngineError::NotFound("channel has no linked discussion group".to_string())
+            })?;
+        peer = linked;
+        comment_id
+    } else {
+        message_id
+    };
+    Ok((peer, msg_id))
+}
+
+async fn resolve_export_source(
+    engine: &EngineHandle,
+    path: std::path::PathBuf,
+    export_media_only: bool,
+    cancel: &CancelToken,
+) -> Result<Option<(PeerRefData, Vec<i32>)>, EngineError> {
+    let (chat_id, ids) = tokio::task::spawn_blocking(move || {
+        let file = crate::disk::open_regular_file(&path, "export file")?;
+        Ok::<_, EngineError>(ExportStreamParser::collect_message_ids(
+            BufReader::new(file),
+            export_media_only,
+        )?)
+    })
+    .await
+    .map_err(|e| EngineError::Io(format!("export parser task panicked: {e}")))??;
+    if ids.is_empty() {
+        return Ok(None);
+    }
+    let channel_target = LinkTarget::ChannelId(chat_id);
+    let peer = match retry_on_flood(engine, cancel, || {
+        engine.backend().resolve_peer(&channel_target)
+    })
+    .await
+    {
+        Ok(p) => p,
+        Err(EngineError::NotFound(_) | EngineError::PermissionDenied(_)) => {
+            let numeric_target = LinkTarget::NumericId(chat_id);
+            retry_on_flood(engine, cancel, || {
+                engine.backend().resolve_peer(&numeric_target)
+            })
+            .await?
+        }
+        Err(err) => return Err(err),
+    };
+    Ok(Some((peer, ids)))
+}
+
 pub(crate) async fn collect_message_sources(
     engine: &EngineHandle,
     sources: &[String],
@@ -64,104 +123,47 @@ pub(crate) async fn collect_message_sources(
         }
         match parse_message_source(raw)? {
             MessageSourceInput::Link(link) => {
-                let mut peer = match retry_on_flood(engine, cancel, || {
-                    engine.backend().resolve_peer(&link.target)
-                })
+                match resolve_link_source(
+                    engine,
+                    &link.target,
+                    link.message_id,
+                    link.comment_id,
+                    cancel,
+                )
                 .await
                 {
-                    Ok(p) => p,
-                    Err(err) => {
-                        record_or_fail_source(
-                            err,
-                            raw,
-                            partial,
-                            &mut failed_sources,
-                            &mut first_recoverable_err,
-                        )?;
-                        continue;
+                    Ok((peer, msg_id)) => {
+                        let key = (peer.id, peer_kind_tag(peer.kind));
+                        grouped
+                            .entry(key)
+                            .or_insert_with(|| (peer, Vec::new()))
+                            .1
+                            .push((msg_id, link.single));
                     }
-                };
-                let msg_id = if let Some(comment_id) = link.comment_id {
-                    let linked_res =
-                        retry_on_flood(engine, cancel, || engine.backend().get_linked_chat(&peer))
-                            .await
-                            .and_then(|opt| {
-                                opt.ok_or_else(|| {
-                                    EngineError::NotFound(
-                                        "channel has no linked discussion group".to_string(),
-                                    )
-                                })
-                            });
-                    match linked_res {
-                        Ok(linked) => peer = linked,
-                        Err(err) => {
-                            record_or_fail_source(
-                                err,
-                                raw,
-                                partial,
-                                &mut failed_sources,
-                                &mut first_recoverable_err,
-                            )?;
-                            continue;
-                        }
-                    }
-                    comment_id
-                } else {
-                    link.message_id
-                };
-                let key = (peer.id, peer_kind_tag(peer.kind));
-                grouped
-                    .entry(key)
-                    .or_insert_with(|| (peer, Vec::new()))
-                    .1
-                    .push((msg_id, link.single));
+                    Err(err) => record_or_fail_source(
+                        err,
+                        raw,
+                        partial,
+                        &mut failed_sources,
+                        &mut first_recoverable_err,
+                    )?,
+                }
             }
             MessageSourceInput::ExportFile(path) => {
-                let (chat_id, ids) = tokio::task::spawn_blocking(move || {
-                    let file = crate::disk::open_regular_file(&path, "export file")?;
-                    Ok::<_, EngineError>(ExportStreamParser::collect_message_ids(
-                        BufReader::new(file),
-                        export_media_only,
-                    )?)
-                })
-                .await
-                .map_err(|e| EngineError::Io(format!("export parser task panicked: {e}")))??;
-                if ids.is_empty() {
-                    continue;
-                }
-                let channel_target = LinkTarget::ChannelId(chat_id);
-                let peer_res = match retry_on_flood(engine, cancel, || {
-                    engine.backend().resolve_peer(&channel_target)
-                })
-                .await
-                {
-                    Ok(p) => Ok(p),
-                    Err(EngineError::NotFound(_) | EngineError::PermissionDenied(_)) => {
-                        let numeric_target = LinkTarget::NumericId(chat_id);
-                        retry_on_flood(engine, cancel, || {
-                            engine.backend().resolve_peer(&numeric_target)
-                        })
-                        .await
+                match resolve_export_source(engine, path, export_media_only, cancel).await {
+                    Ok(Some((peer, ids))) => {
+                        let key = (peer.id, peer_kind_tag(peer.kind));
+                        let entry = grouped.entry(key).or_insert_with(|| (peer, Vec::new()));
+                        entry.1.extend(ids.into_iter().map(|id| (id, false)));
                     }
-                    Err(err) => Err(err),
-                };
-                let peer = match peer_res {
-                    Ok(p) => p,
-                    Err(err) => {
-                        record_or_fail_source(
-                            err,
-                            raw,
-                            partial,
-                            &mut failed_sources,
-                            &mut first_recoverable_err,
-                        )?;
-                        continue;
-                    }
-                };
-                let key = (peer.id, peer_kind_tag(peer.kind));
-                let entry = grouped.entry(key).or_insert_with(|| (peer, Vec::new()));
-                for id in ids {
-                    entry.1.push((id, false));
+                    Ok(None) => {}
+                    Err(err) => record_or_fail_source(
+                        err,
+                        raw,
+                        partial,
+                        &mut failed_sources,
+                        &mut first_recoverable_err,
+                    )?,
                 }
             }
             MessageSourceInput::Peer(p) => {

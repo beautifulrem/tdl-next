@@ -1,0 +1,365 @@
+use std::collections::HashSet;
+use std::path::{Path, PathBuf};
+use std::time::UNIX_EPOCH;
+
+use sha2::{Digest as _, Sha256};
+use tdl_core::Namespace;
+use tdl_protocol::{AudioMeta, PeerRefData, VideoMeta, encode_hex_lower};
+
+use crate::error::EngineError;
+use crate::mp4;
+use crate::services::{matches_ext_filters, mime, peer_kind_tag};
+
+const MAX_GROUP_SIZE: usize = 10;
+const MAX_UPLOAD_WALK_DEPTH: usize = 64;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum UploadKind {
+    Photo,
+    Video(VideoMeta),
+    Audio,
+    Document,
+}
+
+impl UploadKind {
+    pub(super) fn is_photo(self) -> bool {
+        matches!(self, Self::Photo)
+    }
+
+    fn can_group_with(self, other: Self) -> bool {
+        matches!(
+            (self, other),
+            (Self::Photo, Self::Photo | Self::Video(_))
+                | (Self::Video(_), Self::Photo | Self::Video(_))
+                | (Self::Audio, Self::Audio)
+                | (Self::Document, Self::Document)
+        )
+    }
+}
+
+#[derive(Debug, Clone)]
+pub(super) struct DiscoveredFile {
+    pub(super) path: PathBuf,
+    pub(super) canon_path: PathBuf,
+    pub(super) size: u64,
+    pub(super) mtime_secs: i64,
+    pub(super) mtime_subsec_nanos: u32,
+    pub(super) thumb_path: Option<PathBuf>,
+    pub(super) thumb_meta: Option<(u64, i64, u32)>,
+    pub(super) thumb_mime: Option<&'static str>,
+}
+
+#[derive(Debug, Clone)]
+pub(super) struct PreparedUploadItem {
+    pub(super) file: DiscoveredFile,
+    pub(super) upload_name: String,
+    pub(super) stem: String,
+    pub(super) mime_type: String,
+    pub(super) kind: UploadKind,
+    pub(super) audio_meta: Option<AudioMeta>,
+}
+
+pub(super) fn collect_upload_files(
+    paths: &[PathBuf],
+    include_exts: &[String],
+    exclude_exts: &[String],
+) -> Result<Vec<DiscoveredFile>, EngineError> {
+    let mut collected: Vec<PathBuf> = Vec::new();
+    for p in paths {
+        walk_upload_path_depth(p, &mut collected, 0)?;
+    }
+
+    collected.sort();
+    let mut seen_canon: HashSet<PathBuf> = HashSet::new();
+    let mut out = Vec::new();
+
+    for path in collected {
+        let name = path
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or_default();
+        if name.to_ascii_lowercase().ends_with(".thumb")
+            || !matches_ext_filters(name, include_exts, exclude_exts)
+        {
+            continue;
+        }
+
+        let canon = std::fs::canonicalize(&path)
+            .map_err(|e| EngineError::from_io_with_path(path.display().to_string(), e))?;
+        if !seen_canon.insert(canon.clone()) {
+            continue;
+        }
+
+        let meta = std::fs::symlink_metadata(&path)
+            .map_err(|e| EngineError::from_io_with_path(path.display().to_string(), e))?;
+        if meta.file_type().is_symlink() || !meta.is_file() {
+            return Err(EngineError::UnsafePath(format!(
+                "upload source '{}' must be a regular non-symlink file",
+                path.display()
+            )));
+        }
+        let size = meta.len();
+        if size == 0 {
+            return Err(EngineError::InvalidInput(format!(
+                "cannot upload empty 0-byte file '{}'",
+                path.display()
+            )));
+        }
+        let mtime = meta
+            .modified()
+            .ok()
+            .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+            .unwrap_or_default();
+
+        let (thumb_path, thumb_meta, thumb_mime) = match find_and_validate_thumb(&path)? {
+            Some((tp, tm, mime)) => (Some(tp), Some(tm), Some(mime)),
+            None => (None, None, None),
+        };
+        out.push(DiscoveredFile {
+            path,
+            canon_path: canon,
+            size,
+            mtime_secs: mtime.as_secs() as i64,
+            mtime_subsec_nanos: mtime.subsec_nanos(),
+            thumb_path,
+            thumb_meta,
+            thumb_mime,
+        });
+    }
+
+    Ok(out)
+}
+
+fn walk_upload_path_depth(
+    path: &Path,
+    out: &mut Vec<PathBuf>,
+    depth: usize,
+) -> Result<(), EngineError> {
+    if depth > MAX_UPLOAD_WALK_DEPTH {
+        return Err(EngineError::UnsafePath(format!(
+            "upload directory nesting exceeded limit ({MAX_UPLOAD_WALK_DEPTH}) at '{}'",
+            path.display()
+        )));
+    }
+    let p_str = path.display().to_string();
+    let meta =
+        std::fs::symlink_metadata(path).map_err(|e| EngineError::from_io_with_path(&p_str, e))?;
+    if meta.file_type().is_symlink() {
+        return Err(EngineError::UnsafePath(format!(
+            "upload path '{}' must not be a symlink",
+            path.display()
+        )));
+    }
+    if meta.is_file() {
+        out.push(path.to_path_buf());
+        return Ok(());
+    }
+    if meta.is_dir() {
+        let mut entries: Vec<PathBuf> = std::fs::read_dir(path)
+            .map_err(|e| EngineError::from_io_with_path(&p_str, e))?
+            .map(|entry| entry.map(|e| e.path()))
+            .collect::<Result<_, _>>()
+            .map_err(|e| EngineError::from_io_with_path(&p_str, e))?;
+        entries.sort();
+        for entry in entries {
+            walk_upload_path_depth(&entry, out, depth + 1)?;
+        }
+        return Ok(());
+    }
+    Err(EngineError::UnsafePath(format!(
+        "upload path '{}' is neither a file nor directory",
+        path.display()
+    )))
+}
+
+type ValidatedThumb = (PathBuf, (u64, i64, u32), &'static str);
+
+fn find_and_validate_thumb(file_path: &Path) -> Result<Option<ValidatedThumb>, EngineError> {
+    let stem_thumb = file_path.with_extension("thumb");
+    let full_thumb = file_path.with_added_extension("thumb");
+
+    let candidate = if let Ok(meta) = std::fs::symlink_metadata(&stem_thumb) {
+        Some((stem_thumb, meta))
+    } else if full_thumb != stem_thumb
+        && let Ok(meta) = std::fs::symlink_metadata(&full_thumb)
+    {
+        Some((full_thumb, meta))
+    } else {
+        None
+    };
+
+    let Some((thumb_path, meta)) = candidate else {
+        return Ok(None);
+    };
+    if meta.file_type().is_symlink() || !meta.is_file() {
+        return Err(EngineError::UnsafePath(format!(
+            "thumbnail '{}' must be a regular non-symlink file",
+            thumb_path.display()
+        )));
+    }
+    if meta.len() == 0 {
+        return Err(EngineError::InvalidInput(format!(
+            "invalid empty thumbnail file '{}'",
+            thumb_path.display()
+        )));
+    }
+    let prefix = mime::sniff_file_prefix(&thumb_path)?;
+    let (detected_mime, _) = mime::detect_mime_and_ext(&prefix, None);
+    if !mime::is_image_mime(detected_mime) {
+        return Err(EngineError::InvalidInput(format!(
+            "invalid thumbnail file '{}': expected image magic bytes, detected {detected_mime}",
+            thumb_path.display()
+        )));
+    }
+    let thumb_mtime = meta
+        .modified()
+        .ok()
+        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+        .unwrap_or_default();
+    let thumb_meta = (
+        meta.len(),
+        thumb_mtime.as_secs() as i64,
+        thumb_mtime.subsec_nanos(),
+    );
+    Ok(Some((thumb_path, thumb_meta, detected_mime)))
+}
+
+pub(super) fn prepare_upload_item(
+    file: DiscoveredFile,
+    photo: bool,
+) -> Result<PreparedUploadItem, EngineError> {
+    let upload_name = file
+        .path
+        .file_name()
+        .and_then(|s| s.to_str())
+        .ok_or_else(|| EngineError::UnsafePath("upload file name must be valid UTF-8".into()))?
+        .to_string();
+    let dot_ext = file
+        .path
+        .extension()
+        .and_then(|s| s.to_str())
+        .map(|e| format!(".{e}"))
+        .unwrap_or_default();
+    let stem = upload_name
+        .strip_suffix(&dot_ext)
+        .unwrap_or(&upload_name)
+        .to_string();
+
+    let prefix = mime::sniff_file_prefix(&file.path)?;
+    let (detected_mime, _) = mime::detect_mime_and_ext(&prefix, Some(&upload_name));
+    let mime_type = detected_mime.to_string();
+
+    let (kind, audio_meta) = if photo
+        && mime::is_image_mime(&mime_type)
+        && mime_type != "image/webp"
+    {
+        if file.size > 10 * 1024 * 1024 {
+            return Err(EngineError::InvalidInput(format!(
+                "{upload_name}: Telegram rejects photos larger than 10 MiB; drop --photo to send it as a document"
+            )));
+        }
+        (UploadKind::Photo, None)
+    } else if mime::is_video_mime(&mime_type) {
+        match mp4::parse_mp4_info_path(&file.path) {
+            Ok(info) => (
+                UploadKind::Video(VideoMeta {
+                    duration_ms: info.duration_ms,
+                    width: info.width,
+                    height: info.height,
+                    supports_streaming: true,
+                    round_message: false,
+                }),
+                None,
+            ),
+            Err(_) => (UploadKind::Document, None),
+        }
+    } else if mime::is_audio_mime(&mime_type) {
+        (
+            UploadKind::Audio,
+            Some(AudioMeta {
+                duration_secs: 0,
+                title: Some(stem.clone()),
+                performer: None,
+                voice: false,
+            }),
+        )
+    } else {
+        (UploadKind::Document, None)
+    };
+
+    Ok(PreparedUploadItem {
+        file,
+        upload_name,
+        stem,
+        mime_type,
+        kind,
+        audio_meta,
+    })
+}
+
+pub(super) fn group_upload_batches(
+    items: Vec<PreparedUploadItem>,
+    group: bool,
+) -> Vec<Vec<PreparedUploadItem>> {
+    if !group {
+        return items.into_iter().map(|it| vec![it]).collect();
+    }
+    let mut batches: Vec<Vec<PreparedUploadItem>> = Vec::new();
+    for item in items {
+        if let Some(batch) = batches.last_mut()
+            && batch.len() < MAX_GROUP_SIZE
+            && batch[0].kind.can_group_with(item.kind)
+        {
+            batch.push(item);
+        } else {
+            batches.push(vec![item]);
+        }
+    }
+    batches
+}
+
+pub(super) fn compute_upload_idem_key(
+    ns: &Namespace,
+    target: &PeerRefData,
+    topic_id: Option<i32>,
+    caption: &str,
+    batch: &[PreparedUploadItem],
+) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(ns.as_str().as_bytes());
+    hasher.update([0u8]);
+    for (idx, item) in batch.iter().enumerate() {
+        let path_bytes = item.file.canon_path.to_string_lossy();
+        hasher.update((path_bytes.len() as u64).to_le_bytes());
+        hasher.update(path_bytes.as_bytes());
+        hasher.update(item.file.size.to_le_bytes());
+        hasher.update(item.file.mtime_secs.to_le_bytes());
+        hasher.update(item.file.mtime_subsec_nanos.to_le_bytes());
+        hasher.update([peer_kind_tag(target.kind)]);
+        hasher.update(target.id.to_le_bytes());
+        hasher.update(topic_id.unwrap_or(0).to_le_bytes());
+        hasher.update([u8::from(item.kind.is_photo())]);
+        hasher.update((item.stem.len() as u64).to_le_bytes());
+        hasher.update(item.stem.as_bytes());
+        if idx == 0 {
+            hasher.update((caption.len() as u64).to_le_bytes());
+            hasher.update(caption.as_bytes());
+        }
+        if let Some(ref tp) = item.file.thumb_path {
+            let tp_str = tp.to_string_lossy();
+            hasher.update([1u8]);
+            hasher.update((tp_str.len() as u64).to_le_bytes());
+            hasher.update(tp_str.as_bytes());
+            if let Some((t_size, t_secs, t_nanos)) = item.file.thumb_meta {
+                hasher.update(t_size.to_le_bytes());
+                hasher.update(t_secs.to_le_bytes());
+                hasher.update(t_nanos.to_le_bytes());
+            }
+        } else {
+            hasher.update([0u8]);
+        }
+        hasher.update([0xffu8]);
+    }
+    let hex = encode_hex_lower(&hasher.finalize());
+    format!("upload_idem:{}:{hex}", ns.as_str())
+}

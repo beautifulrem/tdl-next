@@ -129,53 +129,8 @@ pub(crate) async fn submit_forward(
     // An empty `--to` resolves to Saved Messages.
     let to_peer_label = if raw_to.is_empty() { "self" } else { raw_to }.to_string();
 
-    let mut channel_noforwards: HashMap<i64, bool> = HashMap::new();
     let mut summary = ForwardSummary::default();
-    let mut seen_msgs: HashSet<(PeerIdKind, i64, i32)> = HashSet::new();
-    let mut units: Vec<ForwardUnit> = Vec::new();
-
-    for spec in source_specs {
-        if cancel.is_cancelled() {
-            return Err(EngineError::Canceled);
-        }
-
-        let from_noforwards = if spec.peer.kind == PeerIdKind::Channel {
-            if let Some(&nf) = channel_noforwards.get(&spec.peer.id) {
-                nf
-            } else {
-                let fetched = retry_on_flood(engine, &cancel, || {
-                    engine.backend().get_channel_summary(&spec.peer)
-                })
-                .await?;
-                let nf = fetched.is_some_and(|d| d.noforwards);
-                channel_noforwards.insert(spec.peer.id, nf);
-                nf
-            }
-        } else {
-            false
-        };
-
-        let fetched = fetch_dialog_message_groups(
-            engine,
-            &spec,
-            opts.desc,
-            !opts.single,
-            None,
-            &mut seen_msgs,
-            &cancel,
-        )
-        .await?;
-        summary.skipped_deleted += fetched.deleted_ids.len();
-        summary.deleted_ids.extend(fetched.deleted_ids);
-
-        for group_msgs in fetched.groups {
-            units.push(ForwardUnit {
-                from_peer: spec.peer.clone(),
-                from_noforwards,
-                msgs: group_msgs,
-            });
-        }
-    }
+    let units = collect_forward_units(engine, &opts, source_specs, &mut summary, &cancel).await?;
 
     if summary.skipped_deleted > 0 {
         engine.bus().emit(EngineEvent::LogNotice {
@@ -266,7 +221,95 @@ pub(crate) async fn submit_forward(
     Ok(summary)
 }
 
+async fn collect_forward_units(
+    engine: &EngineHandle,
+    opts: &ForwardOptions,
+    source_specs: Vec<crate::services::dl::sources::DialogSourceSpec>,
+    summary: &mut ForwardSummary,
+    cancel: &CancelToken,
+) -> Result<Vec<ForwardUnit>, EngineError> {
+    let mut channel_noforwards: HashMap<i64, bool> = HashMap::new();
+    let mut seen_msgs: HashSet<(PeerIdKind, i64, i32)> = HashSet::new();
+    let mut units = Vec::new();
+
+    for spec in source_specs {
+        if cancel.is_cancelled() {
+            return Err(EngineError::Canceled);
+        }
+
+        let from_noforwards = if spec.peer.kind == PeerIdKind::Channel {
+            if let Some(&nf) = channel_noforwards.get(&spec.peer.id) {
+                nf
+            } else {
+                let fetched = retry_on_flood(engine, cancel, || {
+                    engine.backend().get_channel_summary(&spec.peer)
+                })
+                .await?;
+                let nf = fetched.is_some_and(|d| d.noforwards);
+                channel_noforwards.insert(spec.peer.id, nf);
+                nf
+            }
+        } else {
+            false
+        };
+
+        let fetched = fetch_dialog_message_groups(
+            engine,
+            &spec,
+            opts.desc,
+            !opts.single,
+            None,
+            &mut seen_msgs,
+            cancel,
+        )
+        .await?;
+        summary.skipped_deleted += fetched.deleted_ids.len();
+        summary.deleted_ids.extend(fetched.deleted_ids);
+
+        for group_msgs in fetched.groups {
+            units.push(ForwardUnit {
+                from_peer: spec.peer.clone(),
+                from_noforwards,
+                msgs: group_msgs,
+            });
+        }
+    }
+
+    Ok(units)
+}
+
 type EditedCaption = Option<(String, Vec<MessageEntityData>)>;
+
+/// Consolidates album captions onto item 0 (Telegram displays only the first item's caption
+/// for multi-item media groups) and clears captions on trailing items.
+fn consolidate_album_captions<T>(
+    items: &mut [T],
+    mut caption_parts: impl FnMut(&mut T) -> (&mut String, &mut Vec<MessageEntityData>),
+) {
+    if items.len() <= 1 {
+        return;
+    }
+    if caption_parts(&mut items[0]).0.is_empty()
+        && let Some(src_idx) = items
+            .iter_mut()
+            .enumerate()
+            .skip(1)
+            .find_map(|(idx, item)| (!caption_parts(item).0.is_empty()).then_some(idx))
+    {
+        let (cap, ents) = {
+            let (c, e) = caption_parts(&mut items[src_idx]);
+            (std::mem::take(c), std::mem::take(e))
+        };
+        let (first_cap, first_ents) = caption_parts(&mut items[0]);
+        *first_cap = cap;
+        *first_ents = ents;
+    }
+    for item in items.iter_mut().skip(1) {
+        let (c, e) = caption_parts(item);
+        c.clear();
+        e.clear();
+    }
+}
 
 #[expect(
     clippy::too_many_arguments,
@@ -282,8 +325,78 @@ async fn clone_unit(
     has_protected: bool,
     cancel: &CancelToken,
 ) -> Result<(Vec<i32>, usize), EngineError> {
-    let mut text_sent_ids = Vec::new();
-    let mut text_cloned_count = 0usize;
+    let (mut sent_ids, text_cloned_count) = clone_text_messages(
+        engine,
+        opts,
+        unit,
+        target_peer,
+        topic_id,
+        edited_caption,
+        cancel,
+    )
+    .await?;
+
+    let media_msgs: Vec<&MessageSummary> = unit.msgs.iter().filter(|m| m.media.is_some()).collect();
+    if media_msgs.is_empty() {
+        return Ok((sent_ids, text_cloned_count));
+    }
+
+    let remaining_start_idx = if !has_protected
+        && media_msgs.iter().all(|m| {
+            m.media.as_ref().is_some_and(|med| {
+                matches!(
+                    med.location,
+                    tdl_protocol::FileLocation::Photo { .. }
+                        | tdl_protocol::FileLocation::Document { .. }
+                )
+            })
+        }) {
+        match try_clone_existing_media(
+            engine,
+            opts,
+            &media_msgs,
+            target_peer,
+            topic_id,
+            edited_caption,
+            &mut sent_ids,
+            cancel,
+        )
+        .await?
+        {
+            None => return Ok((sent_ids, text_cloned_count + media_msgs.len())),
+            Some(resume_idx) => resume_idx,
+        }
+    } else {
+        0
+    };
+
+    clone_media_via_staging(
+        engine,
+        opts,
+        &media_msgs[remaining_start_idx..],
+        remaining_start_idx,
+        target_peer,
+        topic_id,
+        edited_caption,
+        &mut sent_ids,
+        cancel,
+    )
+    .await?;
+
+    Ok((sent_ids, text_cloned_count + media_msgs.len()))
+}
+
+async fn clone_text_messages(
+    engine: &EngineHandle,
+    opts: &ForwardOptions,
+    unit: &ForwardUnit,
+    target_peer: &PeerRefData,
+    topic_id: Option<i32>,
+    edited_caption: Option<&(String, Vec<MessageEntityData>)>,
+    cancel: &CancelToken,
+) -> Result<(Vec<i32>, usize), EngineError> {
+    let mut sent_ids = Vec::new();
+    let mut cloned_count = 0usize;
     for m in unit.msgs.iter().filter(|m| m.media.is_none()) {
         let (text, entities) = resolve_cloned_text(m, edited_caption, opts.drop_captions);
         if text.is_empty() {
@@ -310,91 +423,85 @@ async fn clone_unit(
             engine.backend().send_text_message(req.clone())
         })
         .await?;
-        text_cloned_count += 1;
-        text_sent_ids.extend(ids);
+        cloned_count += 1;
+        sent_ids.extend(ids);
     }
+    Ok((sent_ids, cloned_count))
+}
 
-    // Separate or check if all items have media suitable for existing-media copy
-    let media_msgs: Vec<&MessageSummary> = unit.msgs.iter().filter(|m| m.media.is_some()).collect();
-    if media_msgs.is_empty() {
-        return Ok((text_sent_ids, text_cloned_count));
-    }
-
-    let mut existing_sent_ids = text_sent_ids;
-    let mut remaining_start_idx = 0usize;
-
-    if !has_protected
-        && media_msgs.iter().all(|m| {
-            m.media.as_ref().is_some_and(|med| {
-                matches!(
-                    med.location,
-                    tdl_protocol::FileLocation::Photo { .. }
-                        | tdl_protocol::FileLocation::Document { .. }
-                )
-            })
-        })
-    {
-        let mut fallback_to_stage = false;
-        for (chunk_idx, chunk) in media_msgs.chunks(MAX_GROUP_SIZE).enumerate() {
-            if cancel.is_cancelled() {
-                return Err(EngineError::Canceled);
-            }
-            let mut items: Vec<SendExistingMediaItem> = chunk
-                .iter()
-                .filter_map(|m| {
-                    let med = m.media.as_ref()?;
-                    let (caption, caption_entities) =
-                        resolve_cloned_text(m, edited_caption, opts.drop_captions);
-                    Some(SendExistingMediaItem {
-                        location: med.location.clone(),
-                        caption,
-                        caption_entities,
-                        spoiler: false,
-                    })
+/// Attempts server-side copy of existing photo/document media. Returns `Ok(None)` when all
+/// chunks succeeded, or `Ok(Some(resume_idx))` when `ForwardsRestricted` triggers staging fallback.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "matches clone_unit context without introducing single-use parameter structs"
+)]
+async fn try_clone_existing_media(
+    engine: &EngineHandle,
+    opts: &ForwardOptions,
+    media_msgs: &[&MessageSummary],
+    target_peer: &PeerRefData,
+    topic_id: Option<i32>,
+    edited_caption: Option<&(String, Vec<MessageEntityData>)>,
+    sent_ids: &mut Vec<i32>,
+    cancel: &CancelToken,
+) -> Result<Option<usize>, EngineError> {
+    for (chunk_idx, chunk) in media_msgs.chunks(MAX_GROUP_SIZE).enumerate() {
+        if cancel.is_cancelled() {
+            return Err(EngineError::Canceled);
+        }
+        let mut items: Vec<SendExistingMediaItem> = chunk
+            .iter()
+            .filter_map(|m| {
+                let med = m.media.as_ref()?;
+                let (caption, caption_entities) =
+                    resolve_cloned_text(m, edited_caption, opts.drop_captions);
+                Some(SendExistingMediaItem {
+                    location: med.location.clone(),
+                    caption,
+                    caption_entities,
+                    spoiler: false,
                 })
-                .collect();
-            if items.len() > 1 {
-                if items[0].caption.is_empty()
-                    && let Some(src_idx) = items.iter().position(|it| !it.caption.is_empty())
-                {
-                    items[0].caption = std::mem::take(&mut items[src_idx].caption);
-                    items[0].caption_entities =
-                        std::mem::take(&mut items[src_idx].caption_entities);
-                }
-                for item in items.iter_mut().skip(1) {
-                    item.caption.clear();
-                    item.caption_entities.clear();
-                }
-            }
-
-            let req = SendExistingMediaRequest {
-                target: target_peer.clone(),
-                reply_to_msg_id: None,
-                reply_to_topic_id: topic_id,
-                silent: opts.silent,
-                items,
-            };
-            match retry_on_flood_raw(engine, cancel, || {
-                engine.backend().send_existing_media(req.clone())
             })
-            .await?
-            {
-                Ok(ids) => {
-                    existing_sent_ids.extend(ids);
-                    remaining_start_idx = (chunk_idx + 1) * MAX_GROUP_SIZE;
-                }
-                Err(ProtocolError::ForwardsRestricted) => {
-                    fallback_to_stage = true;
-                    break;
-                }
-                Err(err) => return Err(EngineError::from(err)),
+            .collect();
+        consolidate_album_captions(&mut items, |it| (&mut it.caption, &mut it.caption_entities));
+
+        let req = SendExistingMediaRequest {
+            target: target_peer.clone(),
+            reply_to_msg_id: None,
+            reply_to_topic_id: topic_id,
+            silent: opts.silent,
+            items,
+        };
+        match retry_on_flood_raw(engine, cancel, || {
+            engine.backend().send_existing_media(req.clone())
+        })
+        .await?
+        {
+            Ok(ids) => sent_ids.extend(ids),
+            Err(ProtocolError::ForwardsRestricted) => {
+                return Ok(Some(chunk_idx * MAX_GROUP_SIZE));
             }
-        }
-        if !fallback_to_stage {
-            return Ok((existing_sent_ids, text_cloned_count + media_msgs.len()));
+            Err(err) => return Err(EngineError::from(err)),
         }
     }
+    Ok(None)
+}
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "matches clone_unit context without introducing single-use parameter structs"
+)]
+async fn clone_media_via_staging(
+    engine: &EngineHandle,
+    opts: &ForwardOptions,
+    media_msgs: &[&MessageSummary],
+    start_index: usize,
+    target_peer: &PeerRefData,
+    topic_id: Option<i32>,
+    edited_caption: Option<&(String, Vec<MessageEntityData>)>,
+    sent_ids: &mut Vec<i32>,
+    cancel: &CancelToken,
+) -> Result<(), EngineError> {
     // Protected or re-upload fallback: stage inside `config.app.data_dir/staging` with RAII Drop cleanup.
     let staging_root = engine.config().app.data_dir.join("staging");
     let staging_error = |e| EngineError::from_io_with_path(staging_root.display().to_string(), e);
@@ -409,17 +516,13 @@ async fn clone_unit(
     let staging = builder.tempdir_in(&staging_root).map_err(staging_error)?;
     let run_dir = staging.path();
 
-    let mut sent_ids = existing_sent_ids;
-    for (chunk_offset, chunk) in media_msgs[remaining_start_idx..]
-        .chunks(MAX_GROUP_SIZE)
-        .enumerate()
-    {
+    for (chunk_offset, chunk) in media_msgs.chunks(MAX_GROUP_SIZE).enumerate() {
         let mut descriptors = Vec::with_capacity(chunk.len());
         for (local_idx, m) in chunk.iter().enumerate() {
             if cancel.is_cancelled() {
                 return Err(EngineError::Canceled);
             }
-            let idx = remaining_start_idx + chunk_offset * MAX_GROUP_SIZE + local_idx;
+            let idx = start_index + chunk_offset * MAX_GROUP_SIZE + local_idx;
             let media_desc = MediaDescriptor::try_from((*m).clone())?;
             let raw_name = media_display_name(m);
             let safe_name = sanitize_filename_component(&raw_name, 200)
@@ -485,19 +588,9 @@ async fn clone_unit(
             }
             descriptors.push(up_handle.descriptor);
         }
-        if descriptors.len() > 1 {
-            if descriptors[0].caption.is_empty()
-                && let Some(src_idx) = descriptors.iter().position(|d| !d.caption.is_empty())
-            {
-                descriptors[0].caption = std::mem::take(&mut descriptors[src_idx].caption);
-                descriptors[0].caption_entities =
-                    std::mem::take(&mut descriptors[src_idx].caption_entities);
-            }
-            for desc in descriptors.iter_mut().skip(1) {
-                desc.caption.clear();
-                desc.caption_entities.clear();
-            }
-        }
+        consolidate_album_captions(&mut descriptors, |d| {
+            (&mut d.caption, &mut d.caption_entities)
+        });
 
         let req = SendMediaRequest {
             target: target_peer.clone(),
@@ -511,7 +604,7 @@ async fn clone_unit(
         sent_ids.extend(batch_ids);
     }
 
-    Ok((sent_ids, text_cloned_count + media_msgs.len()))
+    Ok(())
 }
 
 fn resolve_cloned_text(

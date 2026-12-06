@@ -336,39 +336,14 @@ pub(crate) async fn apply_update_with_events(
     let exe_for_swap = exe_path.clone();
     let parent_for_swap = parent_dir.clone();
 
-    tokio::task::spawn_blocking(move || -> Result<(), EngineError> {
-        archive_tmp.as_file_mut().rewind().map_err(|e| {
-            EngineError::from_io_with_path(archive_tmp.path().display().to_string(), e)
-        })?;
-        let mut staged_bin = NamedTempFile::new_in(&parent_for_swap).map_err(|e| {
-            EngineError::from_io_with_path(parent_for_swap.display().to_string(), e)
-        })?;
-
-        if asset_name_owned.ends_with(".zip") {
-            extract_binary_from_zip(archive_tmp.as_file(), bin_name, staged_bin.as_file_mut())?;
-        } else if asset_name_owned.ends_with(".tar.gz") {
-            extract_binary_from_targz(archive_tmp.as_file(), bin_name, staged_bin.as_file_mut())?;
-        } else {
-            return Err(EngineError::InvalidInput(format!(
-                "unsupported update archive format '{asset_name_owned}'"
-            )));
-        }
-
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            staged_bin
-                .as_file()
-                .set_permissions(std::fs::Permissions::from_mode(0o755))
-                .map_err(|e| {
-                    EngineError::from_io_with_path(staged_bin.path().display().to_string(), e)
-                })?;
-        }
-        staged_bin.as_file().sync_all().map_err(|e| {
-            EngineError::from_io_with_path(staged_bin.path().display().to_string(), e)
-        })?;
-
-        swap_executable_atomically(staged_bin, &exe_for_swap, &parent_for_swap)
+    tokio::task::spawn_blocking(move || {
+        extract_and_swap_archive(
+            archive_tmp,
+            &asset_name_owned,
+            bin_name,
+            &exe_for_swap,
+            &parent_for_swap,
+        )
     })
     .await
     .map_err(|e| EngineError::Io(format!("update archive extract/swap task panicked: {e}")))??;
@@ -380,6 +355,48 @@ pub(crate) async fn apply_update_with_events(
         sha256_hex: actual_sha256,
         signature_verified,
     })
+}
+
+fn extract_and_swap_archive(
+    mut archive_tmp: NamedTempFile,
+    asset_name: &str,
+    bin_name: &str,
+    exe_path: &std::path::Path,
+    parent_dir: &std::path::Path,
+) -> Result<(), EngineError> {
+    archive_tmp
+        .as_file_mut()
+        .rewind()
+        .map_err(|e| EngineError::from_io_with_path(archive_tmp.path().display().to_string(), e))?;
+    let mut staged_bin = NamedTempFile::new_in(parent_dir)
+        .map_err(|e| EngineError::from_io_with_path(parent_dir.display().to_string(), e))?;
+
+    if asset_name.ends_with(".zip") {
+        extract_binary_from_zip(archive_tmp.as_file(), bin_name, staged_bin.as_file_mut())?;
+    } else if asset_name.ends_with(".tar.gz") {
+        extract_binary_from_targz(archive_tmp.as_file(), bin_name, staged_bin.as_file_mut())?;
+    } else {
+        return Err(EngineError::InvalidInput(format!(
+            "unsupported update archive format '{asset_name}'"
+        )));
+    }
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        staged_bin
+            .as_file()
+            .set_permissions(std::fs::Permissions::from_mode(0o755))
+            .map_err(|e| {
+                EngineError::from_io_with_path(staged_bin.path().display().to_string(), e)
+            })?;
+    }
+    staged_bin
+        .as_file()
+        .sync_all()
+        .map_err(|e| EngineError::from_io_with_path(staged_bin.path().display().to_string(), e))?;
+
+    swap_executable_atomically(staged_bin, exe_path, parent_dir)
 }
 
 #[cfg(test)]

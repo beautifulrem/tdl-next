@@ -1,0 +1,363 @@
+mod discover;
+
+use std::collections::{HashMap, HashSet};
+use std::path::{Path, PathBuf};
+
+use serde::{Deserialize, Serialize};
+use tdl_core::{Namespace, TransferId};
+use tdl_protocol::{MessageEntityData, PeerRefData, SendMediaRequest};
+
+use crate::CancelToken;
+use crate::engine::EngineHandle;
+use crate::error::EngineError;
+use crate::scheduler::{KernelUploadRequest, now_unix_ms};
+use crate::services::{
+    deterministic_transfer_id, ext_filters, html, resolve_peer_str, retry_on_flood,
+};
+use discover::{
+    PreparedUploadItem, UploadKind, collect_upload_files, compute_upload_idem_key,
+    group_upload_batches, prepare_upload_item,
+};
+
+/// Headless options for `EngineHandle::submit_upload`.
+#[derive(Debug, Clone, Default)]
+pub struct UploadOptions {
+    pub namespace: Namespace,
+    pub paths: Vec<PathBuf>,
+    pub include_exts: Vec<String>,
+    pub exclude_exts: Vec<String>,
+    pub chat: Option<String>,
+    pub topic_id: Option<i32>,
+    pub caption: Option<String>,
+    pub photo: bool,
+    pub group: bool,
+    pub remove: bool,
+    pub restart: bool,
+}
+
+/// Per-file result recorded after `send_media` confirms delivery.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UploadedItemResult {
+    pub source_path: PathBuf,
+    pub thumb_path: Option<PathBuf>,
+    pub target: PeerRefData,
+    pub sent_message_ids: Vec<i32>,
+}
+
+/// Summary returned by `EngineHandle::submit_upload`.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct UploadSummary {
+    pub uploaded: Vec<UploadedItemResult>,
+    pub skipped_idempotent: usize,
+    pub removed_files: Vec<PathBuf>,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+struct UploadIdemRecord {
+    completed: bool,
+    sent_message_ids: Vec<i32>,
+}
+
+pub(crate) async fn submit_upload(
+    engine: &EngineHandle,
+    opts: UploadOptions,
+    cancel: CancelToken,
+) -> Result<UploadSummary, EngineError> {
+    if opts.paths.is_empty() {
+        return Err(EngineError::InvalidInput(
+            "missing upload paths".to_string(),
+        ));
+    }
+    if opts.topic_id.is_some_and(|t| t < 0) {
+        return Err(EngineError::InvalidInput(
+            "--topic must be positive".to_string(),
+        ));
+    }
+    let topic_id = opts.topic_id.filter(|&t| t > 0);
+    if topic_id.is_some() && opts.chat.is_none() {
+        return Err(EngineError::InvalidInput(
+            "--chat should be set when --topic is set".to_string(),
+        ));
+    }
+    let (include_exts, exclude_exts) = ext_filters(&opts.include_exts, &opts.exclude_exts)?;
+
+    let paths_for_scan = opts.paths;
+    let discovered = tokio::task::spawn_blocking(move || {
+        collect_upload_files(&paths_for_scan, &include_exts, &exclude_exts)
+    })
+    .await
+    .map_err(|e| EngineError::Io(format!("upload file discovery task panicked: {e}")))??;
+    if discovered.is_empty() {
+        return Err(EngineError::InvalidInput(
+            "no eligible files found to upload".to_string(),
+        ));
+    }
+
+    let target_peer = resolve_peer_str(engine, opts.chat.as_deref().unwrap_or(""), &cancel).await?;
+    let raw_caption = opts.caption.as_deref().unwrap_or("");
+    let (caption, caption_entities) = if !raw_caption.trim().is_empty() {
+        html::parse_telegram_html(raw_caption)?
+    } else {
+        (String::new(), Vec::new())
+    };
+
+    if cancel.is_cancelled() {
+        return Err(EngineError::Canceled);
+    }
+    let photo = opts.photo;
+    let prepared = tokio::task::spawn_blocking(move || {
+        discovered
+            .into_iter()
+            .map(|file| prepare_upload_item(file, photo))
+            .collect::<Result<Vec<_>, _>>()
+    })
+    .await
+    .map_err(|e| EngineError::Io(format!("upload item preparation task panicked: {e}")))??;
+
+    let batches = group_upload_batches(prepared, opts.group);
+    let mut thumbs = ThumbRefs::default();
+    if opts.remove {
+        for item in batches.iter().flatten() {
+            if let Some(ref thumb) = item.file.thumb_path {
+                *thumbs.counts.entry(thumb_ref_key(thumb)).or_insert(0) += 1;
+            }
+        }
+    }
+    let mut summary = UploadSummary::default();
+
+    for batch in batches {
+        if cancel.is_cancelled() {
+            return Err(EngineError::Canceled);
+        }
+        let idem_key =
+            compute_upload_idem_key(&opts.namespace, &target_peer, topic_id, raw_caption, &batch);
+        if !opts.restart
+            && let Some(raw) = engine.storage().get_app_metadata(&idem_key).await?
+            && let Ok(rec) = serde_json::from_str::<UploadIdemRecord>(&raw)
+            && rec.completed
+        {
+            if opts.remove {
+                for item in &batch {
+                    if let Some(ref thumb) = item.file.thumb_path {
+                        thumbs.release(thumb, false, &mut summary.removed_files)?;
+                    }
+                }
+            }
+            summary.skipped_idempotent += batch.len();
+            continue;
+        }
+
+        let sent_ids = upload_and_send_batch(
+            engine,
+            &opts.namespace,
+            &target_peer,
+            topic_id,
+            &caption,
+            &caption_entities,
+            opts.restart,
+            &idem_key,
+            &batch,
+            &cancel,
+        )
+        .await?;
+
+        for item in &batch {
+            summary.uploaded.push(UploadedItemResult {
+                source_path: item.file.path.clone(),
+                thumb_path: item.file.thumb_path.clone(),
+                target: target_peer.clone(),
+                sent_message_ids: sent_ids.clone(),
+            });
+            // Strictly post-confirm removal of source file, and ref-counted removal of .thumb
+            // sidecar only after the final batch referencing it confirms delivery.
+            if opts.remove {
+                std::fs::remove_file(&item.file.path).map_err(|e| {
+                    EngineError::from_io_with_path(item.file.path.display().to_string(), e)
+                })?;
+                summary.removed_files.push(item.file.path.clone());
+                if let Some(ref thumb) = item.file.thumb_path {
+                    thumbs.release(thumb, true, &mut summary.removed_files)?;
+                }
+            }
+        }
+    }
+
+    Ok(summary)
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "per-batch upload helper avoids repeating option-field wrapper structs"
+)]
+async fn upload_and_send_batch(
+    engine: &EngineHandle,
+    namespace: &Namespace,
+    target_peer: &PeerRefData,
+    topic_id: Option<i32>,
+    caption: &str,
+    caption_entities: &[MessageEntityData],
+    restart_flag: bool,
+    idem_key: &str,
+    batch: &[PreparedUploadItem],
+    cancel: &CancelToken,
+) -> Result<Vec<i32>, EngineError> {
+    let in_album = batch.len() > 1;
+    let mut descriptors = Vec::with_capacity(batch.len());
+
+    for (idx, item) in batch.iter().enumerate() {
+        let det_id = deterministic_transfer_id(format!("{idem_key}|main|{idx}").as_bytes());
+        let (task_id, restart) = resolve_upload_task_id(engine, det_id, restart_flag).await?;
+        let mut handle = engine
+            .run_upload(
+                KernelUploadRequest {
+                    task_id: Some(task_id),
+                    namespace: namespace.clone(),
+                    source_path: item.file.path.clone(),
+                    upload_name: item.upload_name.clone(),
+                    mime_type: item.mime_type.clone(),
+                    is_photo: item.kind.is_photo(),
+                    caption: if idx == 0 {
+                        caption.to_string()
+                    } else {
+                        String::new()
+                    },
+                    restart,
+                    pause_on_cancel: true,
+                },
+                cancel.child_token(),
+            )
+            .await?;
+
+        if let Some(ref thumb_path) = item.file.thumb_path {
+            let thumb_name = thumb_path
+                .file_name()
+                .and_then(|s| s.to_str())
+                .unwrap_or("thumb.jpg")
+                .to_string();
+            let thumb_mime = item.file.thumb_mime.unwrap_or("image/jpeg");
+            let thumb_det_id =
+                deterministic_transfer_id(format!("{idem_key}|thumb|{idx}").as_bytes());
+            let (thumb_tid, thumb_restart) =
+                resolve_upload_task_id(engine, thumb_det_id, restart_flag).await?;
+            let thumb_handle = engine
+                .run_upload(
+                    KernelUploadRequest {
+                        task_id: Some(thumb_tid),
+                        namespace: namespace.clone(),
+                        source_path: thumb_path.clone(),
+                        upload_name: thumb_name,
+                        mime_type: thumb_mime.to_string(),
+                        is_photo: false,
+                        caption: String::new(),
+                        restart: thumb_restart,
+                        pause_on_cancel: true,
+                    },
+                    cancel.child_token(),
+                )
+                .await?;
+            handle.descriptor.thumb = Some(Box::new(thumb_handle.descriptor));
+        }
+
+        if idx == 0 {
+            handle.descriptor.caption_entities = caption_entities.to_vec();
+        }
+        match item.kind {
+            UploadKind::Photo => {}
+            UploadKind::Video(vm) => {
+                handle.descriptor.video_meta = Some(vm);
+                handle.descriptor.nosound_video = false;
+            }
+            UploadKind::Audio => {
+                handle.descriptor.audio_meta = item.audio_meta.clone();
+            }
+            UploadKind::Document => {
+                handle.descriptor.force_file = in_album;
+            }
+        }
+        descriptors.push(handle.descriptor);
+    }
+
+    let send_req = SendMediaRequest {
+        target: target_peer.clone(),
+        reply_to_msg_id: None,
+        reply_to_topic_id: topic_id,
+        silent: false,
+        items: descriptors,
+    };
+    let sent_ids = retry_on_flood(engine, cancel, || {
+        engine.backend().send_media(send_req.clone())
+    })
+    .await?;
+
+    // Persist idempotency completion ONLY after send_media succeeds.
+    let rec_json = serde_json::to_string(&UploadIdemRecord {
+        completed: true,
+        sent_message_ids: sent_ids.clone(),
+    })
+    .map_err(|e| EngineError::Io(e.to_string()))?;
+    engine
+        .storage()
+        .save_app_metadata(idem_key, &rec_json, now_unix_ms())
+        .await?;
+
+    Ok(sent_ids)
+}
+
+/// `--rm` bookkeeping for `.thumb` sidecars that several batches of one run may share.
+#[derive(Default)]
+struct ThumbRefs {
+    /// Batches of the run still to release each thumb.
+    counts: HashMap<PathBuf, usize>,
+    /// Thumbs a batch of this run sent.
+    sent_this_run: HashSet<PathBuf>,
+}
+
+impl ThumbRefs {
+    /// Drops one batch's reference to `thumb` and deletes the file once no other batch of the
+    /// run still needs it. A batch skipped because an earlier run sent it (`sent == false`)
+    /// deletes it only if a batch of this run sent it, so a thumb nothing re-sent stays.
+    fn release(
+        &mut self,
+        thumb: &Path,
+        sent: bool,
+        removed_files: &mut Vec<PathBuf>,
+    ) -> Result<(), EngineError> {
+        let key = thumb_ref_key(thumb);
+        let remaining = self.counts.get_mut(&key).map(|rem| {
+            *rem = rem.saturating_sub(1);
+            *rem
+        });
+        let unused = if sent {
+            self.sent_this_run.insert(key);
+            remaining.is_none_or(|rem| rem == 0)
+        } else {
+            remaining == Some(0) && self.sent_this_run.contains(&key)
+        };
+        if unused && thumb.exists() {
+            std::fs::remove_file(thumb)
+                .map_err(|e| EngineError::from_io_with_path(thumb.display().to_string(), e))?;
+            removed_files.push(thumb.to_path_buf());
+        }
+        Ok(())
+    }
+}
+
+fn thumb_ref_key(path: &Path) -> PathBuf {
+    std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
+}
+
+async fn resolve_upload_task_id(
+    engine: &EngineHandle,
+    det_id: TransferId,
+    restart: bool,
+) -> Result<(TransferId, bool), EngineError> {
+    if restart {
+        return Ok((det_id, true));
+    }
+    if let Some(existing) = engine.storage().get_task(det_id).await?
+        && existing.state.is_terminal()
+    {
+        return Ok((TransferId::new(), false));
+    }
+    Ok((det_id, false))
+}

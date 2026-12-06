@@ -1,7 +1,8 @@
 mod rewrite;
+mod serve;
 pub(super) mod sources;
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex as StdMutex};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -18,10 +19,11 @@ use crate::engine::{DestCollisionKey, EngineHandle, dest_collision_key};
 use crate::error::EngineError;
 use crate::events::{EngineEvent, NoticeLevel};
 use crate::scheduler::{KernelDownloadRequest, KernelDownloadResult};
-use crate::serve_stream::{ServeAllowlist, ServeMediaEntry};
-use crate::services::{ext_filters, matches_ext_filters, media_display_name, retry_on_flood};
+use crate::services::{ext_filters, matches_ext_filters, media_display_name};
 use crate::takeout::TakeoutLease;
 use rewrite::{compute_dl_task_id, matches_existing_post_rewrite, maybe_rewrite_ext};
+pub use serve::ServeSession;
+pub(crate) use serve::prepare_serve_session;
 use sources::{DialogSourceSpec, collect_message_sources, fetch_dialog_message_groups};
 
 /// Headless options for `EngineHandle::submit_download`.
@@ -79,6 +81,16 @@ pub struct DownloadSummary {
     pub skipped_deleted: usize,
     pub deleted_ids: Vec<String>,
     pub failed: Vec<(String, String)>,
+}
+
+#[derive(Debug)]
+struct CandidateItem {
+    peer_id: i64,
+    msg_id: i32,
+    media: MediaDescriptor,
+    rel_path: PathBuf,
+    final_safe: SafePath,
+    det_id: TransferId,
 }
 
 #[derive(Debug)]
@@ -177,22 +189,72 @@ async fn execute_download_plan(
     takeout_lease: Option<Arc<TakeoutLease>>,
     cancel: &CancelToken,
 ) -> Result<DownloadSummary, EngineError> {
-    struct CandidateItem {
-        peer_id: i64,
-        msg_id: i32,
-        media: MediaDescriptor,
-        rel_path: PathBuf,
-        final_safe: SafePath,
-        det_id: TransferId,
-    }
-
     let mut summary = DownloadSummary {
         failed: initial_failed,
         ..DownloadSummary::default()
     };
+
+    let candidates = collect_download_candidates(
+        engine,
+        opts,
+        include_exts,
+        exclude_exts,
+        compiled_template,
+        dialog_specs,
+        takeout_lease.as_deref().map(TakeoutLease::id),
+        &mut summary,
+        cancel,
+    )
+    .await?;
+
+    let (planned, mut first_err) =
+        plan_download_items(engine, opts, candidates, &mut summary).await?;
+
+    if summary.skipped_deleted > 0 {
+        engine.bus().emit(EngineEvent::LogNotice {
+            level: NoticeLevel::Warn,
+            task_id: None,
+            message: super::deleted_messages_notice(summary.skipped_deleted, &summary.deleted_ids),
+        });
+    }
+
+    run_download_batch(
+        engine,
+        opts,
+        planned,
+        takeout_lease,
+        &mut summary,
+        &mut first_err,
+        cancel,
+    )
+    .await?;
+
+    if summary.completed.is_empty()
+        && let Some(err) = first_err
+    {
+        return Err(err);
+    }
+
+    Ok(summary)
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "call shape mirrors execute_download_plan without forwarding boilerplate"
+)]
+async fn collect_download_candidates(
+    engine: &EngineHandle,
+    opts: &DownloadOptions,
+    include_exts: &[String],
+    exclude_exts: &[String],
+    compiled_template: &CompiledTemplate,
+    dialog_specs: Vec<DialogSourceSpec>,
+    takeout_id: Option<tdl_protocol::TakeoutSessionId>,
+    summary: &mut DownloadSummary,
+    cancel: &CancelToken,
+) -> Result<Vec<CandidateItem>, EngineError> {
     let mut seen_messages: HashSet<(PeerIdKind, i64, i32)> = HashSet::new();
-    let mut candidates: Vec<CandidateItem> = Vec::new();
-    let mut planned: Vec<PlannedItem> = Vec::new();
+    let mut candidates = Vec::new();
     let now_secs = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
@@ -214,7 +276,7 @@ async fn execute_download_plan(
             &spec,
             opts.desc,
             opts.group,
-            takeout_lease.as_deref().map(TakeoutLease::id),
+            takeout_id,
             &mut seen_messages,
             cancel,
         )
@@ -222,85 +284,81 @@ async fn execute_download_plan(
         summary.skipped_deleted += fetched.deleted_ids.len();
         summary.deleted_ids.extend(fetched.deleted_ids);
 
-        for group_msgs in fetched.groups {
-            for m in group_msgs {
-                if m.media.is_none() {
-                    summary.skipped_filtered += 1;
-                    continue;
-                }
-                let display_name = media_display_name(&m);
-                if !matches_ext_filters(&display_name, include_exts, exclude_exts) {
-                    summary.skipped_filtered += 1;
-                    continue;
-                }
-                let mime_str = m
-                    .media
-                    .as_ref()
-                    .and_then(|med| med.mime_type.as_deref())
-                    .unwrap_or("application/octet-stream");
-                if !active_mime_filters.is_empty()
-                    && !active_mime_filters
+        for m in fetched.groups.into_iter().flatten() {
+            let Some(media) = m.media.as_ref() else {
+                summary.skipped_filtered += 1;
+                continue;
+            };
+            let display_name = media_display_name(&m);
+            let mime_str = media
+                .mime_type
+                .as_deref()
+                .unwrap_or("application/octet-stream");
+            let size_opt = media.size;
+            let matches_filters = matches_ext_filters(&display_name, include_exts, exclude_exts)
+                && (active_mime_filters.is_empty()
+                    || active_mime_filters
                         .iter()
-                        .any(|p| mime_str.to_ascii_lowercase().starts_with(p))
-                {
-                    summary.skipped_filtered += 1;
-                    continue;
-                }
-                let size_opt = m.media.as_ref().and_then(|med| med.size);
-                if let Some(min_sz) = opts.min_size
-                    && size_opt.is_some_and(|s| s < min_sz)
-                {
-                    summary.skipped_filtered += 1;
-                    continue;
-                }
-                if let Some(max_sz) = opts.max_size
-                    && size_opt.is_some_and(|s| s > max_sz)
-                {
-                    summary.skipped_filtered += 1;
-                    continue;
-                }
-
-                let ctx = FileTemplateContext::from_raw(
-                    spec.peer.id,
-                    m.id,
-                    i64::from(m.date),
-                    &display_name,
-                    &m.text,
-                    size_opt.unwrap_or(0),
-                    now_secs,
-                );
-                let rendered = compiled_template.render(&ctx)?;
-                let rel_path = PathBuf::from(&rendered);
-                let final_safe = SafePath::resolve_contained_or_create_base(&opts.dir, &rel_path)?;
-
-                if opts.skip_same
-                    && matches_existing_post_rewrite(
-                        &final_safe,
-                        m.media.as_ref().and_then(|med| med.mime_type.as_deref()),
-                        size_opt,
-                        opts.rewrite_ext,
-                    )
-                {
-                    summary.skipped_existing += 1;
-                    continue;
-                }
-
-                let msg_id = m.id;
-                let media_desc = MediaDescriptor::try_from(m)?;
-                let det_id =
-                    compute_dl_task_id(&opts.namespace, &spec.peer, msg_id, final_safe.as_path());
-                candidates.push(CandidateItem {
-                    peer_id: spec.peer.id,
-                    msg_id,
-                    media: media_desc,
-                    rel_path,
-                    final_safe,
-                    det_id,
-                });
+                        .any(|p| mime_str.to_ascii_lowercase().starts_with(p)))
+                && opts
+                    .min_size
+                    .is_none_or(|min_sz| size_opt.is_none_or(|s| s >= min_sz))
+                && opts
+                    .max_size
+                    .is_none_or(|max_sz| size_opt.is_none_or(|s| s <= max_sz));
+            if !matches_filters {
+                summary.skipped_filtered += 1;
+                continue;
             }
+
+            let ctx = FileTemplateContext::from_raw(
+                spec.peer.id,
+                m.id,
+                i64::from(m.date),
+                &display_name,
+                &m.text,
+                size_opt.unwrap_or(0),
+                now_secs,
+            );
+            let rel_path = PathBuf::from(compiled_template.render(&ctx)?);
+            let final_safe = SafePath::resolve_contained_or_create_base(&opts.dir, &rel_path)?;
+
+            if opts.skip_same
+                && matches_existing_post_rewrite(
+                    &final_safe,
+                    media.mime_type.as_deref(),
+                    size_opt,
+                    opts.rewrite_ext,
+                )
+            {
+                summary.skipped_existing += 1;
+                continue;
+            }
+
+            let msg_id = m.id;
+            let media_desc = MediaDescriptor::try_from(m)?;
+            let det_id =
+                compute_dl_task_id(&opts.namespace, &spec.peer, msg_id, final_safe.as_path());
+            candidates.push(CandidateItem {
+                peer_id: spec.peer.id,
+                msg_id,
+                media: media_desc,
+                rel_path,
+                final_safe,
+                det_id,
+            });
         }
     }
 
+    Ok(candidates)
+}
+
+async fn plan_download_items(
+    engine: &EngineHandle,
+    opts: &DownloadOptions,
+    candidates: Vec<CandidateItem>,
+    summary: &mut DownloadSummary,
+) -> Result<(Vec<PlannedItem>, Option<EngineError>), EngineError> {
     let existing_map = if opts.restart || candidates.is_empty() {
         std::collections::HashMap::new()
     } else {
@@ -308,6 +366,7 @@ async fn execute_download_plan(
         engine.storage().get_tasks_by_ids(&ids).await?
     };
 
+    let mut planned = Vec::with_capacity(candidates.len());
     let mut first_err: Option<EngineError> = None;
     let mut seen_dest_paths: HashSet<DestCollisionKey> = HashSet::new();
 
@@ -364,14 +423,18 @@ async fn execute_download_plan(
         });
     }
 
-    if summary.skipped_deleted > 0 {
-        engine.bus().emit(EngineEvent::LogNotice {
-            level: NoticeLevel::Warn,
-            task_id: None,
-            message: super::deleted_messages_notice(summary.skipped_deleted, &summary.deleted_ids),
-        });
-    }
+    Ok((planned, first_err))
+}
 
+async fn run_download_batch(
+    engine: &EngineHandle,
+    opts: &DownloadOptions,
+    planned: Vec<PlannedItem>,
+    takeout_lease: Option<Arc<TakeoutLease>>,
+    summary: &mut DownloadSummary,
+    first_err: &mut Option<EngineError>,
+    cancel: &CancelToken,
+) -> Result<(), EngineError> {
     let concurrency = engine.config().app.limit.clamp(1, 64);
     let delay = engine.config().app.delay;
     let rewrite_lock = Arc::new(StdMutex::new(()));
@@ -408,83 +471,18 @@ async fn execute_download_plan(
             let item_key = format!("{}/{}", item.peer_id, item.msg_id);
 
             join_set.spawn(async move {
-                let req = KernelDownloadRequest {
-                    task_id: Some(item.task_id),
-                    namespace: ns,
-                    media: item.media,
-                    base_dir: base_dir.clone(),
-                    relative_path: item.rel_path,
-                    create_base_dir: true,
+                let res = run_download_item(
+                    eng,
+                    ns,
+                    base_dir,
                     overwrite,
-                    restart: item.restart,
-                    pause_on_cancel: true,
-                    takeout: lease,
-                };
-                let res = match eng.run_download(req, item_cancel).await {
-                    Ok(mut dl_res) => {
-                        if rewrite_ext {
-                            let final_safe = item.final_safe.clone();
-                            let dl_dest = dl_res.destination.clone();
-                            let base_dir_bg = base_dir.clone();
-                            let rewrite_res = tokio::task::spawn_blocking(move || {
-                                let _guard = rewrite_lock.lock().unwrap_or_else(|e| e.into_inner());
-                                match maybe_rewrite_ext(
-                                    &base_dir_bg,
-                                    &final_safe,
-                                    &dl_dest,
-                                    overwrite,
-                                ) {
-                                    Ok(new_dest) => Ok(new_dest),
-                                    Err(err) => {
-                                        if let Ok(meta) = std::fs::symlink_metadata(&dl_dest)
-                                            && !meta.file_type().is_symlink()
-                                            && meta.is_file()
-                                        {
-                                            let _ = std::fs::remove_file(&dl_dest);
-                                        }
-                                        Err(err)
-                                    }
-                                }
-                            })
-                            .await
-                            .map_err(|e| {
-                                EngineError::Io(format!("rewrite-ext task panicked: {e}"))
-                            });
-                            match rewrite_res {
-                                Ok(Ok(new_dest)) => {
-                                    if new_dest != dl_res.destination {
-                                        if let Ok(Some(mut task)) =
-                                            eng.storage().get_task(dl_res.task_id).await
-                                        {
-                                            task.destination = Some(new_dest.clone());
-                                            let _ = eng.storage().upsert_task(&task).await;
-                                        }
-                                        dl_res.destination = new_dest;
-                                    }
-                                }
-                                Ok(Err(err)) | Err(err) => {
-                                    if let Ok(Some(mut task)) =
-                                        eng.storage().get_task(dl_res.task_id).await
-                                    {
-                                        task.state = TransferState::Failed;
-                                        task.destination = None;
-                                        task.last_error = Some(err.to_string());
-                                        task.bitmap = ChunkBitmap::new(task.bitmap.total_size());
-                                        let _ = eng.storage().upsert_task(&task).await;
-                                    }
-                                    eng.bus().emit(EngineEvent::Error {
-                                        task_id: Some(dl_res.task_id),
-                                        message: err.to_string(),
-                                        retryable: err.is_retryable(),
-                                    });
-                                    return (item_key, Err(err));
-                                }
-                            }
-                        }
-                        Ok(dl_res)
-                    }
-                    Err(err) => Err(err),
-                };
+                    rewrite_ext,
+                    rewrite_lock,
+                    lease,
+                    item,
+                    item_cancel,
+                )
+                .await;
                 (item_key, res)
             });
         }
@@ -500,14 +498,14 @@ async fn execute_download_plan(
             Ok((key, Err(err))) => {
                 summary.failed.push((key, err.to_string()));
                 if first_err.is_none() {
-                    first_err = Some(err);
+                    *first_err = Some(err);
                 }
             }
             Err(join_err) => {
                 let msg = join_err.to_string();
                 summary.failed.push(("task".to_string(), msg.clone()));
                 if first_err.is_none() {
-                    first_err = Some(EngineError::Protocol(format!(
+                    *first_err = Some(EngineError::Protocol(format!(
                         "download failed for task: {msg}"
                     )));
                 }
@@ -515,13 +513,89 @@ async fn execute_download_plan(
         }
     }
 
-    if summary.completed.is_empty()
-        && let Some(err) = first_err
-    {
-        return Err(err);
+    Ok(())
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "task spawn closure forwards owned per-item download parameters"
+)]
+async fn run_download_item(
+    eng: EngineHandle,
+    ns: Namespace,
+    base_dir: PathBuf,
+    overwrite: bool,
+    rewrite_ext: bool,
+    rewrite_lock: Arc<StdMutex<()>>,
+    lease: Option<Arc<TakeoutLease>>,
+    item: PlannedItem,
+    item_cancel: CancelToken,
+) -> Result<KernelDownloadResult, EngineError> {
+    let req = KernelDownloadRequest {
+        task_id: Some(item.task_id),
+        namespace: ns,
+        media: item.media,
+        base_dir: base_dir.clone(),
+        relative_path: item.rel_path,
+        create_base_dir: true,
+        overwrite,
+        restart: item.restart,
+        pause_on_cancel: true,
+        takeout: lease,
+    };
+    let mut dl_res = eng.run_download(req, item_cancel).await?;
+    if !rewrite_ext {
+        return Ok(dl_res);
     }
 
-    Ok(summary)
+    let final_safe = item.final_safe;
+    let dl_dest = dl_res.destination.clone();
+    let rewrite_res = tokio::task::spawn_blocking(move || {
+        let _guard = rewrite_lock.lock().unwrap_or_else(|e| e.into_inner());
+        match maybe_rewrite_ext(&base_dir, &final_safe, &dl_dest, overwrite) {
+            Ok(new_dest) => Ok(new_dest),
+            Err(err) => {
+                if let Ok(meta) = std::fs::symlink_metadata(&dl_dest)
+                    && !meta.file_type().is_symlink()
+                    && meta.is_file()
+                {
+                    let _ = std::fs::remove_file(&dl_dest);
+                }
+                Err(err)
+            }
+        }
+    })
+    .await
+    .map_err(|e| EngineError::Io(format!("rewrite-ext task panicked: {e}")))
+    .and_then(|res| res);
+
+    match rewrite_res {
+        Ok(new_dest) => {
+            if new_dest != dl_res.destination {
+                if let Ok(Some(mut task)) = eng.storage().get_task(dl_res.task_id).await {
+                    task.destination = Some(new_dest.clone());
+                    let _ = eng.storage().upsert_task(&task).await;
+                }
+                dl_res.destination = new_dest;
+            }
+            Ok(dl_res)
+        }
+        Err(err) => {
+            if let Ok(Some(mut task)) = eng.storage().get_task(dl_res.task_id).await {
+                task.state = TransferState::Failed;
+                task.destination = None;
+                task.last_error = Some(err.to_string());
+                task.bitmap = ChunkBitmap::new(task.bitmap.total_size());
+                let _ = eng.storage().upsert_task(&task).await;
+            }
+            eng.bus().emit(EngineEvent::Error {
+                task_id: Some(dl_res.task_id),
+                message: err.to_string(),
+                retryable: err.is_retryable(),
+            });
+            Err(err)
+        }
+    }
 }
 
 /// Cancels the items still running and waits for each to persist its paused state, instead of
@@ -533,128 +607,4 @@ async fn cancel_batch<T: 'static>(
     batch_cancel.cancel();
     while join_set.join_next().await.is_some() {}
     EngineError::Canceled
-}
-
-/// Resolved HTTP serve session containing allowlisted entries and an optional active takeout lease.
-#[derive(Debug)]
-pub struct ServeSession {
-    pub allowlist: ServeAllowlist,
-    pub entries: Vec<ServeMediaEntry>,
-    pub takeout_lease: Option<TakeoutLease>,
-}
-
-/// Resolves `dl` sources into a [`ServeSession`] (retaining any active [`TakeoutLease`]).
-pub(crate) async fn prepare_serve_session(
-    engine: &EngineHandle,
-    sources: &[String],
-    takeout: bool,
-    cancel: &CancelToken,
-) -> Result<ServeSession, EngineError> {
-    if sources.is_empty() {
-        return Err(EngineError::InvalidInput(
-            "no urls or files provided for serve".to_string(),
-        ));
-    }
-
-    let (dialog_specs, _) =
-        collect_message_sources(engine, sources, false, true, "downloaded", cancel).await?;
-    if dialog_specs.is_empty() {
-        return Err(EngineError::InvalidInput(
-            "you must specify at least one message for serve".to_string(),
-        ));
-    }
-
-    let takeout_lease: Option<TakeoutLease> = if takeout {
-        let cfg = engine.config().takeout.clone().unwrap_or_default();
-        Some(engine.acquire_takeout(cfg, cancel).await?)
-    } else {
-        None
-    };
-
-    let mut entries = Vec::new();
-    let mut seen: HashSet<(PeerIdKind, i64, i32)> = HashSet::new();
-    let mut route_kinds: HashMap<(i64, i32), PeerIdKind> = HashMap::new();
-    let mut skipped_unknown_size = 0usize;
-    let res: Result<(), EngineError> = async {
-        for spec in dialog_specs {
-            let ids: Vec<i32> = spec.items.iter().map(|(id, _)| *id).collect();
-            for chunk in ids.chunks(100) {
-                if cancel.is_cancelled() {
-                    return Err(EngineError::Canceled);
-                }
-                let msgs = retry_on_flood(engine, cancel, || {
-                    engine.backend().get_messages(&spec.peer, chunk)
-                })
-                .await?;
-                for msg in msgs {
-                    if msg.media.is_none() || !seen.insert((spec.peer.kind, spec.peer.id, msg.id)) {
-                        continue;
-                    }
-                    if let Some(&prev_kind) = route_kinds.get(&(spec.peer.id, msg.id))
-                        && prev_kind != spec.peer.kind
-                    {
-                        return Err(EngineError::InvalidInput(format!(
-                            "serve route /{}/{} collides across different peer kinds",
-                            spec.peer.id, msg.id
-                        )));
-                    }
-                    route_kinds.insert((spec.peer.id, msg.id), spec.peer.kind);
-                    let Some(total_size) = msg.media.as_ref().and_then(|m| m.size) else {
-                        skipped_unknown_size += 1;
-                        engine.bus().emit(EngineEvent::LogNotice {
-                            level: NoticeLevel::Warn,
-                            task_id: None,
-                            message: format!(
-                                "skipping message {}/{} in serve because media byte size is unknown",
-                                spec.peer.id, msg.id
-                            ),
-                        });
-                        continue;
-                    };
-                    let file_name = media_display_name(&msg);
-                    let mime_type = msg
-                        .media
-                        .as_ref()
-                        .and_then(|m| m.mime_type.clone())
-                        .unwrap_or_else(|| "application/octet-stream".to_string());
-                    let mtime = Some(i64::from(msg.date));
-                    let media = MediaDescriptor::try_from(msg.clone())?;
-                    entries.push(ServeMediaEntry {
-                        dialog_id: spec.peer.id,
-                        message_id: msg.id,
-                        file_name,
-                        mime_type,
-                        total_size,
-                        mtime,
-                        media,
-                    });
-                }
-            }
-        }
-        if entries.is_empty() {
-            let msg = if skipped_unknown_size > 0 {
-                "no streamable media with known byte size found for serve"
-            } else {
-                "no downloadable media found for serve"
-            };
-            return Err(EngineError::InvalidInput(msg.to_string()));
-        }
-        Ok(())
-    }
-    .await;
-
-    if let Err(err) = res {
-        if let Some(lease) = takeout_lease {
-            let _ = lease.finish(false).await;
-        }
-        return Err(err);
-    }
-
-    entries.sort_by_key(|e| (e.dialog_id, e.message_id));
-    let allowlist = ServeAllowlist::new(entries.clone());
-    Ok(ServeSession {
-        allowlist,
-        entries,
-        takeout_lease,
-    })
 }
