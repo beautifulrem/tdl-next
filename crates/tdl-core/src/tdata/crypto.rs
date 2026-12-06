@@ -266,7 +266,7 @@ pub fn account_data_prefix(idx: u32) -> String {
     if idx == 0 {
         "data".to_string()
     } else {
-        format!("data#{}", idx + 1)
+        format!("data#{}", u64::from(idx) + 1)
     }
 }
 

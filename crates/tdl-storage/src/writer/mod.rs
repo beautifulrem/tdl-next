@@ -108,7 +108,7 @@ pub(crate) struct ChunkDoneUpdate {
     pub(crate) now_ms: i64,
 }
 
-/// Upserts a chunk bitmap, preserving the old header CRC only while retaining progress.
+/// Upserts a chunk bitmap, preserving the old header CRC only while retaining same-size progress.
 pub(super) const CHUNK_BITMAP_UPSERT_SQL: &str =
     "INSERT INTO chunk_bitmaps (task_id, total_size, completed_bytes, compact_ranges, part_header_crc32, updated_at_ms)
      VALUES (?1, ?2, ?3, ?4, ?5, ?6)
@@ -116,7 +116,14 @@ pub(super) const CHUNK_BITMAP_UPSERT_SQL: &str =
          total_size = excluded.total_size,
          completed_bytes = excluded.completed_bytes,
          compact_ranges = excluded.compact_ranges,
-         part_header_crc32 = COALESCE(excluded.part_header_crc32, CASE WHEN excluded.completed_bytes > 0 THEN chunk_bitmaps.part_header_crc32 END),
+         part_header_crc32 = COALESCE(
+             excluded.part_header_crc32,
+             CASE
+                 WHEN excluded.completed_bytes > 0
+                  AND excluded.total_size = chunk_bitmaps.total_size
+                 THEN chunk_bitmaps.part_header_crc32
+             END
+         ),
          updated_at_ms = excluded.updated_at_ms;";
 
 /// Append-only transfer-history row written when a task reaches a terminal state.

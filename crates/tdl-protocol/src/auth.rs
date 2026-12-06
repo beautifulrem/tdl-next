@@ -2,7 +2,8 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use base64::Engine as _;
-use grammers_crypto::two_factor_auth::{calculate_2fa, check_p_and_g};
+use grammers_crypto::check_dh_prime;
+use grammers_crypto::two_factor_auth::calculate_2fa;
 use grammers_mtsender::{InvocationError, SenderPoolHandle};
 use grammers_tl_types as tl;
 use num_bigint::BigUint;
@@ -234,7 +235,7 @@ async fn compute_srp_if_valid(
     }
     let p_big = BigUint::from_bytes_be(&p);
     let g_b_big = BigUint::from_bytes_be(&g_b);
-    if g_b_big == BigUint::from(0u32) || g_b_big >= p_big {
+    if p_big.bits() != 2048 || g_b_big == BigUint::from(0u32) || g_b_big >= p_big {
         return Ok(None);
     }
 
@@ -250,7 +251,7 @@ async fn compute_srp_if_valid(
 
     let pw_owned = Zeroizing::new(password.to_vec());
     tokio::task::spawn_blocking(move || {
-        if !check_p_and_g(&p, &g) {
+        if !check_dh_prime(&p_big, g).unwrap_or(false) {
             return None;
         }
         let (m1, g_a) = calculate_2fa(
@@ -443,5 +444,19 @@ mod tests {
                 "g={g} must return None instead of panicking"
             );
         }
+
+        // Zero-padded 256-byte small safe prime (47 = 2*23 + 1, g = 3) must be rejected.
+        let mut small_safe_prime = vec![0u8; 256];
+        small_safe_prime[255] = 47;
+        let mut small_gb = vec![0u8; 256];
+        small_gb[255] = 5;
+        let pwd = sample_password(3, small_safe_prime, small_gb);
+        assert!(
+            compute_srp_if_valid(&pwd, b"pw")
+                .await
+                .expect("must not error")
+                .is_none(),
+            "small zero-padded prime must fail 2048-bit check"
+        );
     }
 }
