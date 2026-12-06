@@ -294,7 +294,7 @@ impl Drop for LoopbackSocksBridge {
 
 fn decode_percent_utf8(raw: &str) -> Result<String, ProtocolError> {
     let bytes = raw.as_bytes();
-    let mut out = Vec::with_capacity(bytes.len());
+    let mut out = Zeroizing::new(Vec::with_capacity(bytes.len()));
     let mut i = 0;
     while i < bytes.len() {
         if bytes[i] == b'%' {
@@ -320,8 +320,10 @@ fn decode_percent_utf8(raw: &str) -> Result<String, ProtocolError> {
             i += 1;
         }
     }
-    String::from_utf8(out).map_err(|e| {
-        ProtocolError::ProxyError(format!("proxy credentials are not valid UTF-8: {e}"))
+    let decoded = std::mem::take(&mut *out);
+    String::from_utf8(decoded).map_err(|e| {
+        e.into_bytes().zeroize();
+        ProtocolError::ProxyError("proxy credentials are not valid UTF-8".to_string())
     })
 }
 

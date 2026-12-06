@@ -205,9 +205,11 @@ where
 
     let header_text = String::from_utf8_lossy(&header_buf);
     let status_line = header_text.lines().next().unwrap_or_default();
-    let status_code = status_line
-        .split_whitespace()
-        .nth(1)
+    let mut parts = status_line.split_whitespace();
+    let version = parts.next().unwrap_or_default();
+    let status_code = parts
+        .next()
+        .filter(|_| matches!(version, "HTTP/1.0" | "HTTP/1.1"))
         .and_then(|code| code.parse::<u16>().ok())
         .ok_or_else(|| {
             ProtocolError::ProxyError(format!(

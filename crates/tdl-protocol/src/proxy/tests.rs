@@ -120,3 +120,23 @@ async fn debug_redacts_loopback_bridge_password_and_connect_preserves_early_payl
     assert_eq!(&tail, b"EARLY_PAYLOAD_BYTES");
     srv.await.expect("server task");
 }
+
+#[tokio::test]
+async fn http_connect_rejects_non_http1_status_line() {
+    for bad_line in ["NOTHTTP 200 OK\r\n\r\n", "HTTP/2 200 OK\r\n\r\n"] {
+        let (mut client, mut server) = tokio::io::duplex(256);
+        let srv = tokio::spawn(async move {
+            let mut req_buf = [0u8; 256];
+            let _ = server.read(&mut req_buf).await;
+            let _ = server.write_all(bad_line.as_bytes()).await;
+        });
+        let err = http_connect_handshake(&mut client, "149.154.167.50:443", None, None)
+            .await
+            .expect_err("non-HTTP/1.x status line must fail");
+        assert!(
+            matches!(err, ProtocolError::ProxyError(ref msg) if msg.contains("malformed HTTP CONNECT status line")),
+            "unexpected error for {bad_line:?}: {err:?}"
+        );
+        srv.await.expect("server task");
+    }
+}
