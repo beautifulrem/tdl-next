@@ -285,7 +285,10 @@ fn empty(buf: &Buffer, x: u16, y: u16) -> bool {
 /// An empty cell with empty neighbors, so effects never land inside a line of text.
 fn open(buf: &Buffer, x: u16, y: u16) -> bool {
     let blank = |x: u16| !buf.area.contains((x, y).into()) || empty(buf, x, y);
-    buf.area.contains((x, y).into()) && blank(x) && blank(x.wrapping_sub(1)) && blank(x + 1)
+    buf.area.contains((x, y).into())
+        && blank(x)
+        && x.checked_sub(1).is_none_or(blank)
+        && x.checked_add(1).is_none_or(blank)
 }
 
 fn scramble(x: u16, y: u16, frame: u32) -> char {
@@ -647,5 +650,7 @@ mod tests {
         fx.plasma(&mut buf, &theme, Rect::new(0, 3, 40, 0), (0, 0));
         fx.render(&mut buf, &theme, oob_regions);
         fx.end_frame();
+        assert!(!open(&buf, u16::MAX, 0));
+        assert!(open(&buf, 0, 0));
     }
 }
