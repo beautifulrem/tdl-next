@@ -28,10 +28,6 @@ pub(crate) enum ServeBody {
 }
 
 impl ServeBody {
-    pub(crate) fn empty() -> Self {
-        Self::Empty
-    }
-
     pub(crate) fn full(bytes: Bytes) -> Self {
         if bytes.is_empty() {
             Self::Empty

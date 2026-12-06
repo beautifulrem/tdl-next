@@ -2,7 +2,7 @@ use std::collections::VecDeque;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use tdl_core::{
     ChunkBitmap, Namespace, TransferId, TransferKind, TransferState, TransferTask,
@@ -20,9 +20,8 @@ use super::{
     ActiveWorkerGuard, KernelUploadRequest, TransferKernel, UploadedFileHandle, validate_task_owner,
 };
 use crate::CancelToken;
-use crate::disk::BoundedDiskReader;
+use crate::disk::{open_regular_file, read_part_at_file, stream_md5_hex};
 use crate::error::EngineError;
-use crate::events::EngineEvent;
 use crate::transfer_lock::{acquire_shared_transfer_lock, transfer_lock_path};
 
 /// The `app_metadata` key of an upload's [`UploadResumeState`].
@@ -72,14 +71,59 @@ struct PreparedUpload {
     task: TransferTask,
 }
 
+fn select_upload_part_size(configured: i32, total_size: u64) -> i32 {
+    const TELEGRAM_MAX_UPLOAD_PARTS: u64 = 4000;
+    let mut part_size = configured.clamp(1024, MAX_UPLOAD_PART_SIZE);
+    if validate_upload_part(part_size, false).is_err() {
+        part_size = MAX_UPLOAD_PART_SIZE;
+    }
+    while total_size.div_ceil(part_size as u64) > TELEGRAM_MAX_UPLOAD_PARTS
+        && part_size < MAX_UPLOAD_PART_SIZE
+    {
+        part_size = (part_size * 2).min(MAX_UPLOAD_PART_SIZE);
+    }
+    part_size
+}
+
 impl TransferKernel {
+    async fn load_upload_resume_state(
+        &self,
+        existing: Option<&TransferTask>,
+        meta_key: &str,
+        req: &KernelUploadRequest,
+        total_size: u64,
+        mtime: (Option<i64>, Option<u32>),
+    ) -> Result<Option<UploadResumeState>, EngineError> {
+        let Some(task) = existing else {
+            return Ok(None);
+        };
+        if task.state.is_terminal() {
+            return Err(EngineError::InvalidState(task.id, task.state));
+        }
+        Ok(self
+            .storage
+            .get_app_metadata(meta_key)
+            .await?
+            .and_then(|raw| serde_json::from_str::<UploadResumeState>(&raw).ok())
+            .filter(|state| {
+                task.destination.as_deref() == Some(req.source_path.as_path())
+                    && task.bitmap.total_size() == total_size
+                    && state.mtime_secs.is_none_or(|m| Some(m) == mtime.0)
+                    && state
+                        .mtime_subsec_nanos
+                        .is_none_or(|ns| Some(ns) == mtime.1)
+                    && state.file_id > 0
+                    && validate_upload_part(state.part_size, false).is_ok()
+            }))
+    }
+
     async fn init_upload_task(
         &self,
         req: &KernelUploadRequest,
     ) -> Result<PreparedUpload, EngineError> {
         let src_path = req.source_path.clone();
         let (source_file, meta) = tokio::task::spawn_blocking(move || {
-            let file = BoundedDiskReader::open_checked(&src_path)?;
+            let file = Arc::new(open_regular_file(&src_path, "upload source")?);
             let meta = file
                 .metadata()
                 .map_err(|e| EngineError::from_io_with_path(src_path.display().to_string(), e))?;
@@ -95,22 +139,13 @@ impl TransferKernel {
         }
         let source_modified = meta.modified().ok();
         let src_mtime = source_modified.and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok());
-        let src_mtime_secs = src_mtime.map(|d| d.as_secs() as i64);
-        let src_mtime_subsec_nanos = src_mtime.map(|d| d.subsec_nanos());
+        let mtime = (
+            src_mtime.map(|d| d.as_secs() as i64),
+            src_mtime.map(|d| d.subsec_nanos()),
+        );
 
         let now_ms = now_unix_ms();
-        const TELEGRAM_MAX_UPLOAD_PARTS: u64 = 4000;
-        let mut part_size = self.config.app.part_size.clamp(1024, MAX_UPLOAD_PART_SIZE);
-        if validate_upload_part(part_size, false).is_err() {
-            part_size = MAX_UPLOAD_PART_SIZE;
-        }
-        while total_size.div_ceil(part_size as u64) > TELEGRAM_MAX_UPLOAD_PARTS
-            && part_size < MAX_UPLOAD_PART_SIZE
-        {
-            part_size = (part_size * 2).min(MAX_UPLOAD_PART_SIZE);
-        }
-        let is_big = should_use_big_file(total_size);
-
+        let part_size = select_upload_part_size(self.config.app.part_size, total_size);
         let initial_id = req.task_id.unwrap_or_default();
         let meta_key = upload_state_key(initial_id);
 
@@ -119,27 +154,9 @@ impl TransferKernel {
             validate_task_owner(task, TransferKind::Upload, &req.namespace)?;
         }
         let existing = existing.filter(|_| !req.restart);
-        let saved = if let Some(task) = &existing {
-            if task.state.is_terminal() {
-                return Err(EngineError::InvalidState(initial_id, task.state));
-            }
-            self.storage
-                .get_app_metadata(&meta_key)
-                .await?
-                .and_then(|raw| serde_json::from_str::<UploadResumeState>(&raw).ok())
-                .filter(|state| {
-                    task.destination.as_deref() == Some(req.source_path.as_path())
-                        && task.bitmap.total_size() == total_size
-                        && state.mtime_secs.is_none_or(|m| Some(m) == src_mtime_secs)
-                        && state
-                            .mtime_subsec_nanos
-                            .is_none_or(|ns| Some(ns) == src_mtime_subsec_nanos)
-                        && state.file_id > 0
-                        && validate_upload_part(state.part_size, false).is_ok()
-                })
-        } else {
-            None
-        };
+        let saved = self
+            .load_upload_resume_state(existing.as_ref(), &meta_key, req, total_size, mtime)
+            .await?;
 
         let had_task = existing.is_some();
         let mut task = existing.unwrap_or_else(|| {
@@ -152,36 +169,38 @@ impl TransferKernel {
             task.id = initial_id;
             task
         });
-        let state = if let Some(state) = saved {
-            state
-        } else {
-            let state = UploadResumeState {
-                // The v4 version nibble keeps the low 63 bits of the LE value nonzero.
-                file_id: TransferId::new().as_uuid().to_u128_le() as i64 & i64::MAX,
-                part_size,
-                mtime_secs: src_mtime_secs,
-                mtime_subsec_nanos: src_mtime_subsec_nanos,
-            };
-            let json = serde_json::to_string(&state).map_err(|e| EngineError::Io(e.to_string()))?;
-            // A crash must not pair either file ID with the other file's recorded parts.
-            if had_task || req.restart {
-                self.storage.delete_app_metadata(&meta_key).await?;
+        let state = match saved {
+            Some(state) => state,
+            None => {
+                let state = UploadResumeState {
+                    // The v4 version nibble keeps the low 63 bits of the LE value nonzero.
+                    file_id: TransferId::new().as_uuid().to_u128_le() as i64 & i64::MAX,
+                    part_size,
+                    mtime_secs: mtime.0,
+                    mtime_subsec_nanos: mtime.1,
+                };
+                let json =
+                    serde_json::to_string(&state).map_err(|e| EngineError::Io(e.to_string()))?;
+                // A crash must not pair either file ID with the other file's recorded parts.
+                if had_task || req.restart {
+                    self.storage.delete_app_metadata(&meta_key).await?;
+                }
+                task.bitmap = ChunkBitmap::new(total_size);
+                task.destination = Some(req.source_path.clone());
+                task.updated_at_ms = now_ms;
+                self.storage.upsert_task(&task).await?;
+                self.storage
+                    .save_app_metadata(&meta_key, &json, now_ms)
+                    .await?;
+                state
             }
-            task.bitmap = ChunkBitmap::new(total_size);
-            task.destination = Some(req.source_path.clone());
-            task.updated_at_ms = now_ms;
-            self.storage.upsert_task(&task).await?;
-            self.storage
-                .save_app_metadata(&meta_key, &json, now_ms)
-                .await?;
-            state
         };
 
         Ok(PreparedUpload {
             source_file,
             source_modified,
             total_size,
-            is_big,
+            is_big: should_use_big_file(total_size),
             file_id: state.file_id,
             part_size: state.part_size,
             task,
@@ -200,12 +219,7 @@ impl TransferKernel {
         let checksum = if is_big {
             String::new()
         } else {
-            BoundedDiskReader::stream_md5_hex(
-                Arc::clone(&source_file),
-                source_path.clone(),
-                total_size,
-            )
-            .await?
+            stream_md5_hex(Arc::clone(&source_file), source_path.clone(), total_size).await?
         };
         let checksum = tokio::task::spawn_blocking(move || {
             let current = source_file.metadata().map_err(|e| {
@@ -222,19 +236,7 @@ impl TransferKernel {
         .await
         .map_err(|e| EngineError::Io(format!("inspect upload file task failed: {e}")))??;
 
-        if task.state == TransferState::WaitingRateLimit {
-            *task = self
-                .persist_transition(
-                    task.id,
-                    TransferState::WaitingRateLimit,
-                    &[],
-                    TransferState::Running,
-                    None,
-                    None,
-                )
-                .await?;
-        }
-        self.storage.flush().await?;
+        self.clear_rate_limit_and_flush(task).await?;
         self.persist_transition(
             task.id,
             TransferState::Running,
@@ -247,13 +249,57 @@ impl TransferKernel {
         Ok(checksum)
     }
 
-    async fn fail_upload_task(&self, task: &mut TransferTask, err: &EngineError) {
-        let _ = self.mark_task_failed(task, &err.to_string()).await;
-        self.pool.bus().emit(EngineEvent::Error {
-            task_id: Some(task.id),
-            message: err.to_string(),
-            retryable: err.is_retryable(),
-        });
+    async fn run_upload_workers(
+        &self,
+        shared: &Arc<UploadSharedState>,
+        home_dc: i32,
+        mut pending_parts: VecDeque<(i32, u64, usize)>,
+        cancel: &CancelToken,
+    ) -> Option<EngineError> {
+        let mut workers = JoinSet::new();
+        let mut first_err = None;
+        loop {
+            if cancel.is_cancelled() {
+                first_err = Some(EngineError::Canceled);
+                break;
+            }
+            let desired = self
+                .pool
+                .adaptive()
+                .target_workers(home_dc, self.config.app.threads);
+            while workers.len() < desired {
+                let Some((part_idx, off, len)) = pending_parts.pop_front() else {
+                    break;
+                };
+                let kernel = self.clone();
+                let us = Arc::clone(shared);
+                let c = cancel.child_token();
+                workers.spawn(async move {
+                    kernel
+                        .process_upload_part(us, home_dc, part_idx, off, len, c)
+                        .await
+                });
+            }
+            if workers.is_empty() {
+                break;
+            }
+            tokio::select! {
+                Some(res) = workers.join_next() => match res {
+                    Ok(Ok(())) => {}
+                    Ok(Err(err)) => { first_err = Some(err); break; }
+                    Err(join_err) => {
+                        first_err = Some(EngineError::Io(format!("upload worker panicked: {join_err}")));
+                        break;
+                    }
+                },
+                () = cancel.cancelled() => { first_err = Some(EngineError::Canceled); break; }
+            }
+        }
+        if first_err.is_some() {
+            workers.shutdown().await;
+            let _ = self.storage.flush().await;
+        }
+        first_err
     }
 
     /// Executes a streaming chunked upload (`upload.saveFilePart` / `saveBigFilePart`)
@@ -276,41 +322,26 @@ impl TransferKernel {
         } = self.init_upload_task(&req).await?;
 
         let task_id = task.id;
-        self.pool.bus().emit(EngineEvent::TaskAdded {
-            task_id,
-            namespace: req.namespace.clone(),
-            kind: TransferKind::Upload,
-            total_bytes: total_size,
-            destination: Some(req.source_path.clone()),
-        });
-
-        let _slot = match self.pool.acquire_task_slot(Some(total_size), &cancel).await {
-            Ok(slot) => slot,
-            Err(EngineError::Canceled) => {
-                return self
-                    .handle_transfer_cancel(&mut task, req.pause_on_cancel)
-                    .await;
-            }
-            Err(err) => {
-                let _ = self.mark_task_failed(&mut task, &err.to_string()).await;
-                return Err(err);
-            }
-        };
-
-        self.transition_to_running(&mut task).await?;
+        let _slot = self
+            .begin_transfer_task(
+                &mut task,
+                Some(total_size),
+                Some(req.source_path.clone()),
+                req.pause_on_cancel,
+                &cancel,
+            )
+            .await?;
 
         let total_parts_u64 = total_size.div_ceil(effective_part_size as u64);
         let total_parts = i32::try_from(total_parts_u64)
             .map_err(|_| EngineError::InvalidInput("upload exceeds maximum part count".into()))?;
-
-        let mut pending_parts: VecDeque<(i32, u64, usize)> = VecDeque::new();
-        for idx in 0..total_parts {
-            let off = (idx as u64) * (effective_part_size as u64);
-            let len = ((total_size - off).min(effective_part_size as u64)) as usize;
-            if !task.bitmap.contains_range(off, len as u64) {
-                pending_parts.push_back((idx, off, len));
-            }
-        }
+        let pending_parts: VecDeque<(i32, u64, usize)> = (0..total_parts)
+            .filter_map(|idx| {
+                let off = (idx as u64) * (effective_part_size as u64);
+                let len = ((total_size - off).min(effective_part_size as u64)) as usize;
+                (!task.bitmap.contains_range(off, len as u64)).then_some((idx, off, len))
+            })
+            .collect();
 
         let completed_chunks = total_parts_u64.saturating_sub(pending_parts.len() as u64);
         let upload_shared = Arc::new(UploadSharedState {
@@ -333,71 +364,20 @@ impl TransferKernel {
         });
 
         let home_dc = self.pool.backend().home_dc();
-        let mut workers = JoinSet::new();
-        let mut first_err: Option<EngineError> = None;
-
-        loop {
-            if cancel.is_cancelled() {
-                first_err = Some(EngineError::Canceled);
-                break;
-            }
-            let desired = self
-                .pool
-                .adaptive()
-                .target_workers(home_dc, self.config.app.threads);
-            while workers.len() < desired {
-                let Some((part_idx, off, len)) = pending_parts.pop_front() else {
-                    break;
-                };
-                let kernel = self.clone();
-                let us = Arc::clone(&upload_shared);
-                let c = cancel.child_token();
-                workers.spawn(async move {
-                    kernel
-                        .process_upload_part(us, home_dc, part_idx, off, len, c)
-                        .await
-                });
-            }
-
-            if workers.is_empty() {
-                break;
-            }
-
-            tokio::select! {
-                Some(res) = workers.join_next() => {
-                    match res {
-                        Ok(Ok(())) => {}
-                        Ok(Err(err)) => {
-                            first_err = Some(err);
-                            break;
-                        }
-                        Err(join_err) => {
-                            first_err = Some(EngineError::Io(format!("upload worker panicked: {join_err}")));
-                            break;
-                        }
-                    }
-                }
-                () = cancel.cancelled() => {
-                    first_err = Some(EngineError::Canceled);
-                    break;
-                }
-            }
-        }
-
+        let first_err = self
+            .run_upload_workers(&upload_shared, home_dc, pending_parts, &cancel)
+            .await;
+        task.state = *upload_shared.task_state.lock().await;
         if let Some(err) = first_err {
-            workers.shutdown().await;
-            let _ = self.storage.flush().await;
-            task.state = *upload_shared.task_state.lock().await;
             if err.is_canceled() {
                 return self
                     .handle_transfer_cancel(&mut task, req.pause_on_cancel)
                     .await;
             }
-            self.fail_upload_task(&mut task, &err).await;
+            self.fail_task_and_emit(&mut task, &err).await;
             return Err(err);
         }
 
-        task.state = *upload_shared.task_state.lock().await;
         let md5_checksum = match self
             .finalize_upload_task(
                 &mut task,
@@ -411,7 +391,7 @@ impl TransferKernel {
         {
             Ok(checksum) => checksum,
             Err(err) => {
-                self.fail_upload_task(&mut task, &err).await;
+                self.fail_task_and_emit(&mut task, &err).await;
                 return Err(err);
             }
         };
@@ -474,28 +454,72 @@ impl TransferKernel {
             Ok(lease) => lease,
             Err(proto_err) => return Ok(Err(proto_err)),
         };
-        if shared.is_big {
-            tokio::select! {
-                r = self.pool.media_pool().save_big_file_part(
-                    &lease,
-                    shared.file_id,
-                    part_index,
-                    shared.total_parts,
-                    payload,
-                ) => Ok(r),
-                () = cancel.cancelled() => Err(EngineError::Canceled),
+        let send = async {
+            if shared.is_big {
+                self.pool
+                    .media_pool()
+                    .save_big_file_part(
+                        &lease,
+                        shared.file_id,
+                        part_index,
+                        shared.total_parts,
+                        payload,
+                    )
+                    .await
+            } else {
+                self.pool
+                    .media_pool()
+                    .save_file_part(&lease, shared.file_id, part_index, payload)
+                    .await
             }
-        } else {
-            tokio::select! {
-                r = self.pool.media_pool().save_file_part(
-                    &lease,
-                    shared.file_id,
-                    part_index,
-                    payload,
-                ) => Ok(r),
-                () = cancel.cancelled() => Err(EngineError::Canceled),
-            }
+        };
+        tokio::select! {
+            r = send => Ok(r),
+            () = cancel.cancelled() => Err(EngineError::Canceled),
         }
+    }
+
+    async fn record_upload_part_done(
+        &self,
+        shared: &UploadSharedState,
+        dc_id: i32,
+        offset: u64,
+        len: usize,
+        elapsed: Duration,
+    ) -> Result<(), EngineError> {
+        self.pool.adaptive().on_chunk_success(dc_id, elapsed);
+        self.storage
+            .mark_chunk_done(
+                shared.task_id,
+                shared.total_size,
+                offset,
+                len as u64,
+                None,
+                now_unix_ms(),
+            )
+            .await?;
+        let bytes_done = shared.bytes_done.fetch_add(len as u64, Ordering::Relaxed) + len as u64;
+        let done_chunks = shared.chunks_done.fetch_add(1, Ordering::Relaxed) + 1;
+        self.emit_progress(ProgressParams {
+            task_id: shared.task_id,
+            namespace: &shared.namespace,
+            kind: TransferKind::Upload,
+            state: TransferState::Running,
+            bytes_done,
+            resumed_bytes: shared.resumed_bytes,
+            total_bytes: shared.total_size,
+            chunks_done: done_chunks,
+            total_chunks: shared.total_chunks,
+            started_at: shared.started_at,
+            eta_override: None,
+            active_workers: shared.active_workers.load(Ordering::Acquire) as usize,
+            target_workers: self
+                .pool
+                .adaptive()
+                .target_workers(dc_id, self.config.app.threads),
+            force: false,
+        });
+        Ok(())
     }
 
     async fn process_upload_part(
@@ -518,7 +542,7 @@ impl TransferKernel {
             if cancel.is_cancelled() {
                 return Err(EngineError::Canceled);
             }
-            let payload = BoundedDiskReader::read_part_at_file(
+            let payload = read_part_at_file(
                 Arc::clone(&shared.source_file),
                 shared.source_path.clone(),
                 offset,
@@ -526,49 +550,14 @@ impl TransferKernel {
             )
             .await?;
             let started = Instant::now();
-            let res = self
+            match self
                 .send_upload_part(&shared, dc_id, part_index, payload, &cancel)
-                .await?;
-
-            match res {
+                .await?
+            {
                 Ok(()) => {
-                    self.pool
-                        .adaptive()
-                        .on_chunk_success(dc_id, started.elapsed());
-                    let now_ms = now_unix_ms();
-                    self.storage
-                        .mark_chunk_done(
-                            shared.task_id,
-                            shared.total_size,
-                            offset,
-                            len as u64,
-                            None,
-                            now_ms,
-                        )
-                        .await?;
-                    let bytes_done =
-                        shared.bytes_done.fetch_add(len as u64, Ordering::Relaxed) + len as u64;
-                    let done_chunks = shared.chunks_done.fetch_add(1, Ordering::Relaxed) + 1;
-                    self.emit_progress(ProgressParams {
-                        task_id: shared.task_id,
-                        namespace: &shared.namespace,
-                        kind: TransferKind::Upload,
-                        state: TransferState::Running,
-                        bytes_done,
-                        resumed_bytes: shared.resumed_bytes,
-                        total_bytes: shared.total_size,
-                        chunks_done: done_chunks,
-                        total_chunks: shared.total_chunks,
-                        started_at: shared.started_at,
-                        eta_override: None,
-                        active_workers: shared.active_workers.load(Ordering::Acquire) as usize,
-                        target_workers: self
-                            .pool
-                            .adaptive()
-                            .target_workers(dc_id, self.config.app.threads),
-                        force: false,
-                    });
-                    return Ok(());
+                    return self
+                        .record_upload_part_done(&shared, dc_id, offset, len, started.elapsed())
+                        .await;
                 }
                 Err(ProtocolError::TransientDisconnect(msg)) => {
                     self.handle_transient_disconnect(
@@ -586,27 +575,26 @@ impl TransferKernel {
                     .await?;
                 }
                 Err(err) => {
-                    if let Some((flood_dc, seconds, premium)) = extract_flood_wait(&err, dc_id) {
-                        self.record_and_check_flood_retry(
-                            &mut flood_retries,
-                            max_flood_retries,
-                            flood_dc,
-                            seconds,
-                            premium,
-                        )?;
-                        let mut target = FloodStateTarget::Shared(&shared.task_state);
-                        self.handle_download_flood_wait(
-                            shared.task_id,
-                            &mut target,
-                            flood_dc,
-                            seconds,
-                            premium,
-                            &cancel,
-                        )
-                        .await?;
-                    } else {
+                    let Some((flood_dc, seconds, premium)) = extract_flood_wait(&err, dc_id) else {
                         return Err(EngineError::from(err));
-                    }
+                    };
+                    self.record_and_check_flood_retry(
+                        &mut flood_retries,
+                        max_flood_retries,
+                        flood_dc,
+                        seconds,
+                        premium,
+                    )?;
+                    let mut target = FloodStateTarget::Shared(&shared.task_state);
+                    self.handle_download_flood_wait(
+                        shared.task_id,
+                        &mut target,
+                        flood_dc,
+                        seconds,
+                        premium,
+                        &cancel,
+                    )
+                    .await?;
                 }
             }
         }

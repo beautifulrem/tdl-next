@@ -22,7 +22,7 @@ use crate::config::EngineConfig;
 use crate::disk::StagingPaths;
 use crate::error::EngineError;
 use crate::events::EngineEvent;
-use crate::pool::DcPoolCoordinator;
+use crate::pool::{DcPoolCoordinator, TaskSlotPermit};
 use crate::takeout::TakeoutLease;
 use crate::transfer_lock::{acquire_shared_transfer_lock, transfer_lock_path};
 
@@ -153,34 +153,15 @@ impl TransferKernel {
         let task_id = task.id;
         let known_total = req.media.size;
 
-        self.pool.bus().emit(EngineEvent::TaskAdded {
-            task_id,
-            namespace: req.namespace.clone(),
-            kind: TransferKind::Download,
-            total_bytes: known_total.unwrap_or(0),
-            destination: Some(paths.final_path.as_path().to_path_buf()),
-        });
-
-        if cancel.is_cancelled() {
-            return self
-                .handle_transfer_cancel(&mut task, req.pause_on_cancel)
-                .await;
-        }
-
-        let _slot = match self.pool.acquire_task_slot(known_total, &cancel).await {
-            Ok(slot) => slot,
-            Err(EngineError::Canceled) => {
-                return self
-                    .handle_transfer_cancel(&mut task, req.pause_on_cancel)
-                    .await;
-            }
-            Err(err) => {
-                let _ = self.mark_task_failed(&mut task, &err.to_string()).await;
-                return Err(err);
-            }
-        };
-
-        self.transition_to_running(&mut task).await?;
+        let _slot = self
+            .begin_transfer_task(
+                &mut task,
+                known_total,
+                Some(paths.final_path.as_path().to_path_buf()),
+                req.pause_on_cancel,
+                &cancel,
+            )
+            .await?;
 
         let outcome = match known_total {
             Some(total_size) => {
@@ -213,12 +194,7 @@ impl TransferKernel {
                     .await
             }
             Err(err) => {
-                let _ = self.mark_task_failed(&mut task, &err.to_string()).await;
-                self.pool.bus().emit(EngineEvent::Error {
-                    task_id: Some(task_id),
-                    message: err.to_string(),
-                    retryable: err.is_retryable(),
-                });
+                self.fail_task_and_emit(&mut task, &err).await;
                 Err(err)
             }
         }
@@ -331,6 +307,70 @@ impl TransferKernel {
             at_ms: now_ms,
         });
         Ok(task)
+    }
+
+    pub(super) async fn begin_transfer_task(
+        &self,
+        task: &mut TransferTask,
+        total_bytes: Option<u64>,
+        destination: Option<PathBuf>,
+        pause_on_cancel: bool,
+        cancel: &CancelToken,
+    ) -> Result<TaskSlotPermit, EngineError> {
+        self.pool.bus().emit(EngineEvent::TaskAdded {
+            task_id: task.id,
+            namespace: task.namespace.clone(),
+            kind: task.kind,
+            total_bytes: total_bytes.unwrap_or(0),
+            destination,
+        });
+
+        if cancel.is_cancelled() {
+            return self.handle_transfer_cancel(task, pause_on_cancel).await;
+        }
+
+        let slot = match self.pool.acquire_task_slot(total_bytes, cancel).await {
+            Ok(slot) => slot,
+            Err(EngineError::Canceled) => {
+                return self.handle_transfer_cancel(task, pause_on_cancel).await;
+            }
+            Err(err) => {
+                let _ = self.mark_task_failed(task, &err.to_string()).await;
+                return Err(err);
+            }
+        };
+
+        self.transition_to_running(task).await?;
+        Ok(slot)
+    }
+
+    pub(super) async fn clear_rate_limit_and_flush(
+        &self,
+        task: &mut TransferTask,
+    ) -> Result<(), EngineError> {
+        if task.state == TransferState::WaitingRateLimit {
+            *task = self
+                .persist_transition(
+                    task.id,
+                    TransferState::WaitingRateLimit,
+                    &[],
+                    TransferState::Running,
+                    None,
+                    None,
+                )
+                .await?;
+        }
+        self.storage.flush().await?;
+        Ok(())
+    }
+
+    pub(super) async fn fail_task_and_emit(&self, task: &mut TransferTask, err: &EngineError) {
+        let _ = self.mark_task_failed(task, &err.to_string()).await;
+        self.pool.bus().emit(EngineEvent::Error {
+            task_id: Some(task.id),
+            message: err.to_string(),
+            retryable: err.is_retryable(),
+        });
     }
 
     pub(super) async fn transition_to_running(

@@ -133,25 +133,23 @@ impl ServeConfig {
             );
         }
 
-        if self.timeouts.header_read_timeout.is_zero() {
-            return Err(ServeError::InvalidConfig(
-                "header_read_timeout must be greater than zero".into(),
-            ));
-        }
-        if self.timeouts.chunk_fetch_timeout.is_zero() {
-            return Err(ServeError::InvalidConfig(
-                "chunk_fetch_timeout must be greater than zero".into(),
-            ));
-        }
-        if self.timeouts.idle_connection_timeout.is_zero() {
-            return Err(ServeError::InvalidConfig(
-                "idle_connection_timeout must be greater than zero".into(),
-            ));
-        }
-        if self.timeouts.shutdown_grace_timeout.is_zero() {
-            return Err(ServeError::InvalidConfig(
-                "shutdown_grace_timeout must be greater than zero".into(),
-            ));
+        for (name, duration) in [
+            ("header_read_timeout", self.timeouts.header_read_timeout),
+            ("chunk_fetch_timeout", self.timeouts.chunk_fetch_timeout),
+            (
+                "idle_connection_timeout",
+                self.timeouts.idle_connection_timeout,
+            ),
+            (
+                "shutdown_grace_timeout",
+                self.timeouts.shutdown_grace_timeout,
+            ),
+        ] {
+            if duration.is_zero() {
+                return Err(ServeError::InvalidConfig(format!(
+                    "{name} must be greater than zero"
+                )));
+            }
         }
 
         for (name, value) in [

@@ -14,7 +14,7 @@ use sha2::{Digest as _, Sha256};
 use tdl_engine::{
     CancelToken, EngineHandle, ServeAllowlist, ServeMediaEntry, ServeSession, TakeoutLease,
 };
-use tdl_protocol::TakeoutSessionId;
+use tdl_protocol::{TakeoutSessionId, encode_hex_lower};
 use tdl_storage::ServeAuthToken;
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, watch};
@@ -32,9 +32,9 @@ use crate::stream::{ServeBody, StreamHold, spawn_range_stream};
 mod responses;
 
 use responses::{
-    apply_common_media_headers, empty_body, exceeded_header_budget, format_last_modified,
-    if_range_matches, insert_base_headers, parse_media_route, plain_error_response,
-    unauthorized_response, unsatisfiable_response,
+    apply_common_media_headers, exceeded_header_budget, format_last_modified, if_range_matches,
+    insert_base_headers, parse_media_route, plain_error_response, unauthorized_response,
+    unsatisfiable_response,
 };
 
 /// Running HTTP range server handle returned by [`start_serve`] / [`start_serve_session`].
@@ -135,11 +135,7 @@ impl ServerState {
         hasher.update(self.boundary_key);
         hasher.update(seq.to_le_bytes());
         let digest = hasher.finalize();
-        let mut out = String::with_capacity(32);
-        for b in &digest[..16] {
-            let _ = write!(out, "{b:02x}");
-        }
-        out
+        encode_hex_lower(&digest[..16])
     }
 }
 
@@ -415,7 +411,7 @@ fn handle_index(allowlist: &ServeAllowlist, is_head: bool) -> Response<ServeBody
     let bytes = Bytes::from(html);
     let len = bytes.len();
     let body = if is_head {
-        empty_body()
+        ServeBody::Empty
     } else {
         ServeBody::full(bytes)
     };
@@ -429,6 +425,72 @@ fn handle_index(allowlist: &ServeAllowlist, is_head: bool) -> Response<ServeBody
     resp.headers_mut()
         .insert(header::CONTENT_LENGTH, http::HeaderValue::from(len));
     resp
+}
+
+struct MediaResponsePlan {
+    status: StatusCode,
+    content_type: http::HeaderValue,
+    content_length: u64,
+    content_range: Option<http::HeaderValue>,
+    stream_spec: Option<(MultipartParts, Bytes)>,
+}
+
+fn plan_media_response(
+    state: &ServerState,
+    effective_range: Option<&str>,
+    content_type: http::HeaderValue,
+    total_size: u64,
+) -> Option<MediaResponsePlan> {
+    Some(
+        match parse_range_header(
+            effective_range,
+            total_size,
+            state.config.limits.max_ranges_per_request,
+        ) {
+            RangeOutcome::Unsatisfiable => return None,
+            // The whole file is the range 0..=total-1; an empty file has none to stream.
+            RangeOutcome::Full => MediaResponsePlan {
+                status: StatusCode::OK,
+                content_type,
+                content_length: total_size,
+                content_range: None,
+                stream_spec: total_size.checked_sub(1).map(|end_inclusive| {
+                    (
+                        vec![(
+                            Bytes::new(),
+                            ByteRange {
+                                start: 0,
+                                end_inclusive,
+                            },
+                        )],
+                        Bytes::new(),
+                    )
+                }),
+            },
+            RangeOutcome::Single(range) => MediaResponsePlan {
+                status: StatusCode::PARTIAL_CONTENT,
+                content_type,
+                content_length: range.len(),
+                content_range: http::HeaderValue::from_str(&format!(
+                    "bytes {}-{}/{total_size}",
+                    range.start, range.end_inclusive
+                ))
+                .ok(),
+                stream_spec: Some((vec![(Bytes::new(), range)], Bytes::new())),
+            },
+            RangeOutcome::Multiple(ranges) => {
+                let (multipart_ct, total_body_len, parts, epilogue) =
+                    build_multipart_spec(state, &content_type, total_size, ranges);
+                MediaResponsePlan {
+                    status: StatusCode::PARTIAL_CONTENT,
+                    content_type: multipart_ct,
+                    content_length: total_body_len,
+                    content_range: None,
+                    stream_spec: Some((parts, epilogue)),
+                }
+            }
+        },
+    )
 }
 
 async fn handle_media_request(
@@ -455,58 +517,11 @@ async fn handle_media_request(
     else {
         return unsatisfiable_response(total_size);
     };
+    let Some(plan) = plan_media_response(&state, effective_range, content_type, total_size) else {
+        return unsatisfiable_response(total_size);
+    };
 
-    let (status, resp_content_type, content_length, content_range, stream_spec) =
-        match parse_range_header(
-            effective_range,
-            total_size,
-            state.config.limits.max_ranges_per_request,
-        ) {
-            RangeOutcome::Unsatisfiable => return unsatisfiable_response(total_size),
-            // The whole file is the range 0..=total-1; an empty file has none to stream.
-            RangeOutcome::Full => (
-                StatusCode::OK,
-                content_type,
-                total_size,
-                None,
-                total_size.checked_sub(1).map(|end_inclusive| {
-                    (
-                        vec![(
-                            Bytes::new(),
-                            ByteRange {
-                                start: 0,
-                                end_inclusive,
-                            },
-                        )],
-                        Bytes::new(),
-                    )
-                }),
-            ),
-            RangeOutcome::Single(range) => (
-                StatusCode::PARTIAL_CONTENT,
-                content_type,
-                range.len(),
-                http::HeaderValue::from_str(&format!(
-                    "bytes {}-{}/{total_size}",
-                    range.start, range.end_inclusive
-                ))
-                .ok(),
-                Some((vec![(Bytes::new(), range)], Bytes::new())),
-            ),
-            RangeOutcome::Multiple(ranges) => {
-                let (multipart_ct, total_body_len, parts, epilogue) =
-                    build_multipart_spec(&state, &content_type, total_size, ranges);
-                (
-                    StatusCode::PARTIAL_CONTENT,
-                    multipart_ct,
-                    total_body_len,
-                    None,
-                    Some((parts, epilogue)),
-                )
-            }
-        };
-
-    let mut resp = match stream_spec {
+    let mut resp = match plan.stream_spec {
         Some((parts, epilogue)) if !is_head => {
             let reader = state
                 .readers
@@ -520,18 +535,18 @@ async fn handle_media_request(
                 hold,
             ))
         }
-        _ => Response::new(empty_body()),
+        _ => Response::new(ServeBody::Empty),
     };
-    *resp.status_mut() = status;
+    *resp.status_mut() = plan.status;
     apply_common_media_headers(
         resp.headers_mut(),
-        &resp_content_type,
+        &plan.content_type,
         &content_disposition,
         &etag,
         last_modified.as_deref(),
-        content_length,
+        plan.content_length,
     );
-    if let Some(cr) = content_range {
+    if let Some(cr) = plan.content_range {
         resp.headers_mut().insert(header::CONTENT_RANGE, cr);
     }
     resp

@@ -46,7 +46,7 @@ pub(super) fn apply_common_media_headers(
 }
 
 pub(super) fn unsatisfiable_response(total_size: u64) -> Response<ServeBody> {
-    let mut resp = Response::new(empty_body());
+    let mut resp = Response::new(ServeBody::Empty);
     *resp.status_mut() = StatusCode::RANGE_NOT_SATISFIABLE;
     resp.headers_mut().insert(
         header::ACCEPT_RANGES,
@@ -83,10 +83,6 @@ pub(super) fn unauthorized_response() -> Response<ServeBody> {
     resp.headers_mut()
         .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
     resp
-}
-
-pub(super) fn empty_body() -> ServeBody {
-    ServeBody::empty()
 }
 
 /// Parses a canonical `/{dialog_id}/{message_id}` media route, rejecting leading zeros,

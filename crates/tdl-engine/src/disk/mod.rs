@@ -85,99 +85,87 @@ fn read_file_at(file: &File, buf: &mut [u8], offset: u64) -> std::io::Result<usi
     file.seek_read(buf, offset)
 }
 
-/// Bounded streaming disk reader for upload chunks and MD5 verification without loading whole files into RAM.
-#[derive(Debug, Clone, Default)]
-pub struct BoundedDiskReader;
-
-impl BoundedDiskReader {
-    /// Validates that `path` is a regular non-symlink file and opens it for shared positional reads.
-    pub fn open_checked(path: &Path) -> Result<Arc<File>, EngineError> {
-        Ok(Arc::new(open_regular_file(path, "upload source")?))
-    }
-
-    /// Reads exactly `len` bytes starting at `offset` from an already-opened shared `File` inside
-    /// `spawn_blocking`, failing with [`EngineError::Integrity`] if the file ends before that.
-    pub async fn read_part_at_file(
-        file: Arc<File>,
-        path: PathBuf,
-        offset: u64,
-        len: usize,
-    ) -> Result<Vec<u8>, EngineError> {
-        tokio::task::spawn_blocking(move || {
-            let p_str = path.display().to_string();
-            let mut buf = vec![0u8; len];
-            let mut total = 0usize;
-            #[cfg(any(unix, windows))]
-            {
-                while total < len {
-                    let read_offset = offset.checked_add(total as u64).ok_or_else(|| {
-                        EngineError::Io(format!(
-                            "disk read offset overflow at {p_str}: offset={offset} total={total}"
-                        ))
-                    })?;
-                    let n = read_file_at(&file, &mut buf[total..], read_offset)
-                        .map_err(|e| EngineError::from_io_with_path(&p_str, e))?;
-                    if n == 0 {
-                        break;
-                    }
-                    total += n;
-                }
-            }
-            #[cfg(all(not(unix), not(windows)))]
-            {
-                let _ = file;
-                let mut f =
-                    File::open(&path).map_err(|e| EngineError::from_io_with_path(&p_str, e))?;
-                f.seek(SeekFrom::Start(offset))
+/// Reads exactly `len` bytes starting at `offset` from an already-opened shared `File` inside
+/// `spawn_blocking`, failing with [`EngineError::Integrity`] if the file ends before that.
+pub(crate) async fn read_part_at_file(
+    file: Arc<File>,
+    path: PathBuf,
+    offset: u64,
+    len: usize,
+) -> Result<Vec<u8>, EngineError> {
+    tokio::task::spawn_blocking(move || {
+        let p_str = path.display().to_string();
+        let mut buf = vec![0u8; len];
+        let mut total = 0usize;
+        #[cfg(any(unix, windows))]
+        {
+            while total < len {
+                let read_offset = offset.checked_add(total as u64).ok_or_else(|| {
+                    EngineError::Io(format!(
+                        "disk read offset overflow at {p_str}: offset={offset} total={total}"
+                    ))
+                })?;
+                let n = read_file_at(&file, &mut buf[total..], read_offset)
                     .map_err(|e| EngineError::from_io_with_path(&p_str, e))?;
-                while total < len {
-                    let n = f
-                        .read(&mut buf[total..])
-                        .map_err(|e| EngineError::from_io_with_path(&p_str, e))?;
-                    if n == 0 {
-                        break;
-                    }
-                    total += n;
+                if n == 0 {
+                    break;
                 }
+                total += n;
             }
-            // The bitmap marks the full `len` as sent, so a short read must not be uploaded.
-            if total < len {
-                return Err(EngineError::Integrity(format!(
-                    "upload source '{p_str}' changed during upload: expected {len} bytes at \
-                     offset {offset}, read {total}"
-                )));
+        }
+        #[cfg(all(not(unix), not(windows)))]
+        {
+            let _ = file;
+            let mut f = File::open(&path).map_err(|e| EngineError::from_io_with_path(&p_str, e))?;
+            f.seek(SeekFrom::Start(offset))
+                .map_err(|e| EngineError::from_io_with_path(&p_str, e))?;
+            while total < len {
+                let n = f
+                    .read(&mut buf[total..])
+                    .map_err(|e| EngineError::from_io_with_path(&p_str, e))?;
+                if n == 0 {
+                    break;
+                }
+                total += n;
             }
-            Ok(buf)
-        })
-        .await
-        .map_err(|e| EngineError::Io(format!("disk read task failed: {e}")))?
-    }
+        }
+        // The bitmap marks the full `len` as sent, so a short read must not be uploaded.
+        if total < len {
+            return Err(EngineError::Integrity(format!(
+                "upload source '{p_str}' changed during upload: expected {len} bytes at \
+                 offset {offset}, read {total}"
+            )));
+        }
+        Ok(buf)
+    })
+    .await
+    .map_err(|e| EngineError::Io(format!("disk read task failed: {e}")))?
+}
 
-    /// Hashes the uploaded bytes from the same open file, after positional readers have finished.
-    pub async fn stream_md5_hex(
-        file: Arc<File>,
-        path: PathBuf,
-        len: u64,
-    ) -> Result<String, EngineError> {
-        tokio::task::spawn_blocking(move || {
-            let p_str = path.display().to_string();
-            let mut reader = file.as_ref();
-            reader
-                .seek(SeekFrom::Start(0))
-                .map_err(|e| EngineError::from_io_with_path(&p_str, e))?;
-            let mut hasher = md5::Context::new();
-            let read = std::io::copy(&mut reader.take(len), &mut hasher)
-                .map_err(|e| EngineError::from_io_with_path(&p_str, e))?;
-            if read != len {
-                return Err(EngineError::Integrity(format!(
-                    "upload source '{p_str}' changed during upload: expected {len} bytes, read {read}"
-                )));
-            }
-            Ok(format!("{:x}", hasher.finalize()))
-        })
-        .await
-        .map_err(|e| EngineError::Io(format!("md5 stream task failed: {e}")))?
-    }
+/// Hashes the uploaded bytes from the same open file, after positional readers have finished.
+pub(crate) async fn stream_md5_hex(
+    file: Arc<File>,
+    path: PathBuf,
+    len: u64,
+) -> Result<String, EngineError> {
+    tokio::task::spawn_blocking(move || {
+        let p_str = path.display().to_string();
+        let mut reader = file.as_ref();
+        reader
+            .seek(SeekFrom::Start(0))
+            .map_err(|e| EngineError::from_io_with_path(&p_str, e))?;
+        let mut hasher = md5::Context::new();
+        let read = std::io::copy(&mut reader.take(len), &mut hasher)
+            .map_err(|e| EngineError::from_io_with_path(&p_str, e))?;
+        if read != len {
+            return Err(EngineError::Integrity(format!(
+                "upload source '{p_str}' changed during upload: expected {len} bytes, read {read}"
+            )));
+        }
+        Ok(format!("{:x}", hasher.finalize()))
+    })
+    .await
+    .map_err(|e| EngineError::Io(format!("md5 stream task failed: {e}")))?
 }
 
 #[cfg(test)]
@@ -213,9 +201,9 @@ mod tests {
         let dir = tempfile::tempdir().expect("tempdir");
         let path = dir.path().join("src.bin");
         std::fs::write(&path, vec![0x42u8; 8192]).expect("write");
-        let file = BoundedDiskReader::open_checked(&path).expect("open");
+        let file = Arc::new(open_regular_file(&path, "upload source").expect("open"));
 
-        let whole = BoundedDiskReader::read_part_at_file(Arc::clone(&file), path.clone(), 0, 8192)
+        let whole = read_part_at_file(Arc::clone(&file), path.clone(), 0, 8192)
             .await
             .expect("read whole part");
         assert_eq!(whole.len(), 8192);
@@ -226,7 +214,7 @@ mod tests {
             .expect("reopen")
             .set_len(4096)
             .expect("shrink");
-        let err = BoundedDiskReader::read_part_at_file(file, path, 0, 8192)
+        let err = read_part_at_file(file, path, 0, 8192)
             .await
             .expect_err("a part cut short by the shrink must not be returned");
         assert!(
@@ -241,12 +229,10 @@ mod tests {
         let dir = tempfile::tempdir().expect("tempdir");
         let path = dir.path().join("src.bin");
         std::fs::write(&path, b"original").expect("write");
-        let file = BoundedDiskReader::open_checked(&path).expect("open");
+        let file = Arc::new(open_regular_file(&path, "upload source").expect("open"));
         std::fs::rename(&path, dir.path().join("old.bin")).expect("rename source");
         std::fs::write(&path, b"replaced").expect("replace original path");
-        let checksum = BoundedDiskReader::stream_md5_hex(file, path, 8)
-            .await
-            .expect("hash source");
+        let checksum = stream_md5_hex(file, path, 8).await.expect("hash source");
         assert_eq!(checksum, format!("{:x}", md5::compute(b"original")));
     }
 }

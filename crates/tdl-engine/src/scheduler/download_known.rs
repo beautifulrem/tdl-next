@@ -283,20 +283,7 @@ impl TransferKernel {
         task.state = *shared.task_state.lock().await;
         let mtime = shared.mtime.get().copied();
 
-        if task.state == TransferState::WaitingRateLimit {
-            *task = self
-                .persist_transition(
-                    task.id,
-                    TransferState::WaitingRateLimit,
-                    &[],
-                    TransferState::Running,
-                    None,
-                    None,
-                )
-                .await?;
-        }
-
-        self.storage.flush().await?;
+        self.clear_rate_limit_and_flush(task).await?;
         self.emit_progress_snapshot(&shared, final_total, TransferState::Completed, true)
             .await;
 
