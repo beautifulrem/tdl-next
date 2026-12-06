@@ -395,7 +395,10 @@ async fn dh_step2_verify_and_compute_shared(
     aes_key: &[u8; 32],
     aes_iv: &[u8; 32],
     b_bytes: Zeroizing<[u8; 256]>,
+    timeout: Option<Duration>,
 ) -> Result<(BigUint, BigUint), ProtocolError> {
+    const MAX_DH_PARAM_BYTES: usize = 512;
+
     aes_ige_decrypt(&mut step1.dh_ok.encrypted_answer, aes_key, aes_iv)?;
     let plain_answer = &step1.dh_ok.encrypted_answer;
     if plain_answer.len() < 20 {
@@ -409,7 +412,13 @@ async fn dh_step2_verify_and_compute_shared(
         tl::enums::ServerDhInnerData::deserialize(&mut cursor)
             .map_err(|e| ProtocolError::ProtocolViolation(format!("CDN DH inner decode: {e}")))?;
 
-    let expected_hash: [u8; 20] = Sha1::digest(&plain_answer[20..20 + cursor.pos()]).into();
+    let inner_end = 20 + cursor.pos();
+    if plain_answer.len() - inner_end >= 16 {
+        return Err(ProtocolError::ProtocolViolation(
+            "CDN ServerDhInnerData has excessive trailing padding".to_string(),
+        ));
+    }
+    let expected_hash: [u8; 20] = Sha1::digest(&plain_answer[20..inner_end]).into();
     if !constant_time_eq(&plain_answer[..20], &expected_hash) {
         return Err(ProtocolError::ProtocolViolation(
             "CDN DH answer SHA1 mismatch".to_string(),
@@ -420,35 +429,43 @@ async fn dh_step2_verify_and_compute_shared(
             "CDN ServerDhInnerData nonce mismatch".to_string(),
         ));
     }
+    if inner.dh_prime.len() > MAX_DH_PARAM_BYTES || inner.g_a.len() > MAX_DH_PARAM_BYTES {
+        return Err(ProtocolError::ProtocolViolation(
+            "CDN DH parameter exceeds maximum length".to_string(),
+        ));
+    }
 
     let dh_prime = BigUint::from_bytes_be(&inner.dh_prime);
     let g_i32 = inner.g;
     let g_a = BigUint::from_bytes_be(&inner.g_a);
-    tokio::task::spawn_blocking(move || {
-        if !check_dh_prime(&dh_prime, g_i32).unwrap_or(false) {
-            return Err(ProtocolError::ProtocolViolation(
-                "CDN DH prime failed safety check".to_string(),
-            ));
-        }
-        let safety_low = BigUint::from(1u32) << (2048 - 64);
-        let safety_high = &dh_prime - &safety_low;
-        if g_a <= safety_low || g_a >= safety_high {
-            return Err(ProtocolError::ProtocolViolation(
-                "CDN g_a out of safe range".to_string(),
-            ));
-        }
-        let g = BigUint::from(g_i32 as u32);
-        let b = BigUint::from_bytes_be(b_bytes.as_slice());
-        let g_b = g.modpow(&b, &dh_prime);
-        if g_b <= safety_low || g_b >= safety_high {
-            return Err(ProtocolError::ProtocolViolation(
-                "CDN g_b out of safe range".to_string(),
-            ));
-        }
-        let gab = g_a.modpow(&b, &dh_prime);
-        Ok((g_b, gab))
-    })
-    .await
+    dh_step_with_timeout(
+        timeout,
+        tokio::task::spawn_blocking(move || {
+            if !check_dh_prime(&dh_prime, g_i32).unwrap_or(false) {
+                return Err(ProtocolError::ProtocolViolation(
+                    "CDN DH prime failed safety check".to_string(),
+                ));
+            }
+            let safety_low = BigUint::from(1u32) << (2048 - 64);
+            let safety_high = &dh_prime - &safety_low;
+            if g_a <= safety_low || g_a >= safety_high {
+                return Err(ProtocolError::ProtocolViolation(
+                    "CDN g_a out of safe range".to_string(),
+                ));
+            }
+            let g = BigUint::from(g_i32 as u32);
+            let b = BigUint::from_bytes_be(b_bytes.as_slice());
+            let g_b = g.modpow(&b, &dh_prime);
+            if g_b <= safety_low || g_b >= safety_high {
+                return Err(ProtocolError::ProtocolViolation(
+                    "CDN g_b out of safe range".to_string(),
+                ));
+            }
+            let gab = g_a.modpow(&b, &dh_prime);
+            Ok((g_b, gab))
+        }),
+    )
+    .await?
     .map_err(|e| ProtocolError::ProtocolViolation(format!("CDN DH task panicked: {e}")))?
 }
 
@@ -474,7 +491,7 @@ async fn generate_auth_key_with_rsa_inner(
     let b_bytes = fill_random::<256>()?;
     let pad_bytes = fill_random::<16>()?;
     let (g_b, gab) =
-        dh_step2_verify_and_compute_shared(&mut step1, &aes_key, &aes_iv, b_bytes).await?;
+        dh_step2_verify_and_compute_shared(&mut step1, &aes_key, &aes_iv, b_bytes, timeout).await?;
 
     let client_inner = tl::enums::ClientDhInnerData::Data(tl::types::ClientDhInnerData {
         nonce: step1.nonce,
@@ -692,5 +709,80 @@ mod tests {
             "DH tarpit took {elapsed:?}, expected <= 2s"
         );
         task.abort();
+    }
+
+    fn build_step1(
+        dh_prime: Vec<u8>,
+        g_a: Vec<u8>,
+        extra_padding_blocks: usize,
+    ) -> (DhStep1, [u8; 32], [u8; 32]) {
+        let nonce = [0x11u8; 16];
+        let server_nonce = [0x22u8; 16];
+        let new_nonce = Zeroizing::new([0x33u8; 32]);
+        let (aes_key, aes_iv) =
+            grammers_crypto::generate_key_data_from_nonce(&server_nonce, &new_nonce);
+        let inner = tl::enums::ServerDhInnerData::Data(tl::types::ServerDhInnerData {
+            nonce,
+            server_nonce,
+            g: 3,
+            dh_prime,
+            g_a,
+            server_time: 1_700_000_000,
+        })
+        .to_bytes();
+        let sha: [u8; 20] = Sha1::digest(&inner).into();
+        let mut buf = Vec::new();
+        buf.extend_from_slice(&sha);
+        buf.extend_from_slice(&inner);
+        let pad_len = (16 - (buf.len() % 16)) % 16 + extra_padding_blocks * 16;
+        buf.resize(buf.len() + pad_len, 0u8);
+        aes_ige_encrypt(&mut buf, &aes_key, &aes_iv).expect("encrypt inner");
+        let step1 = DhStep1 {
+            nonce,
+            server_nonce,
+            new_nonce,
+            dh_ok: tl::types::ServerDhParamsOk {
+                nonce,
+                server_nonce,
+                encrypted_answer: buf,
+            },
+        };
+        (step1, aes_key, aes_iv)
+    }
+
+    #[tokio::test]
+    async fn dh_step2_rejects_excessive_trailing_padding() {
+        let (mut step1, aes_key, aes_iv) = build_step1(vec![0xaa; 256], vec![0xbb; 256], 1);
+        let err = dh_step2_verify_and_compute_shared(
+            &mut step1,
+            &aes_key,
+            &aes_iv,
+            Zeroizing::new([1u8; 256]),
+            Some(Duration::from_secs(2)),
+        )
+        .await
+        .expect_err("excessive trailing padding must be rejected");
+        assert!(
+            matches!(err, ProtocolError::ProtocolViolation(ref msg) if msg.contains("trailing padding")),
+            "unexpected error: {err:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn dh_step2_rejects_oversized_dh_parameters() {
+        let (mut step1, aes_key, aes_iv) = build_step1(vec![0xff; 1024], vec![0xbb; 256], 0);
+        let err = dh_step2_verify_and_compute_shared(
+            &mut step1,
+            &aes_key,
+            &aes_iv,
+            Zeroizing::new([1u8; 256]),
+            Some(Duration::from_secs(2)),
+        )
+        .await
+        .expect_err("oversized dh_prime must be rejected");
+        assert!(
+            matches!(err, ProtocolError::ProtocolViolation(ref msg) if msg.contains("maximum length")),
+            "unexpected error: {err:?}"
+        );
     }
 }
