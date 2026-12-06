@@ -30,12 +30,14 @@ const FRAME: Duration = Duration::from_millis(80);
 static LINE: Mutex<Line> = Mutex::new(Line {
     live: false,
     drawn: false,
+    generation: 0,
 });
 
 #[derive(Debug)]
 struct Line {
     live: bool,
     drawn: bool,
+    generation: u64,
 }
 
 fn with_line<R>(f: impl FnOnce(&mut StderrLock<'static>, &mut Line) -> R) -> R {
@@ -60,10 +62,20 @@ pub(crate) fn retire() {
     });
 }
 
+fn retire_generation(generation: u64) {
+    with_line(|err, line| {
+        if line.generation == generation {
+            line.live = false;
+            erase(err, line);
+        }
+    });
+}
+
 /// Running indicator. The output helpers retire it before printing; call
 /// [`ConnectIndicator::finish`] once the command returns.
 #[derive(Debug)]
 pub struct ConnectIndicator {
+    generation: u64,
     stop: Option<oneshot::Sender<()>>,
     task: Option<JoinHandle<()>>,
 }
@@ -74,13 +86,18 @@ impl ConnectIndicator {
     pub fn spawn(output: &OutputConfig, route: String) -> Self {
         if !io::stderr().is_terminal() || output.term_dumb || !crate::style::vt_supported() {
             return Self {
+                generation: 0,
                 stop: None,
                 task: None,
             };
         }
         let paint = Paint::stderr(output);
         let (stop_tx, mut stop_rx) = oneshot::channel();
-        with_line(|_, line| line.live = true);
+        let generation = with_line(|_, line| {
+            line.generation = line.generation.wrapping_add(1).max(1);
+            line.live = true;
+            line.generation
+        });
         let task = tokio::spawn(async move {
             let mut status = net_status::subscribe();
             let mut tick = tokio::time::interval(FRAME);
@@ -98,7 +115,11 @@ impl ConnectIndicator {
                 }
                 let waiting = snapshot.in_flight > 0 || snapshot.failures > 0;
                 if !waiting {
-                    with_line(erase);
+                    with_line(|err, line| {
+                        if line.generation == generation {
+                            erase(err, line);
+                        }
+                    });
                     continue;
                 }
                 let since = *first_wait.get_or_insert_with(Instant::now);
@@ -109,20 +130,22 @@ impl ConnectIndicator {
                 frame += 1;
                 let text = status_line(&snapshot, &route, elapsed, frame, &paint);
                 let live = with_line(|err, line| {
-                    if line.live {
+                    let active = line.live && line.generation == generation;
+                    if active {
                         let _ = write!(err, "\r\x1b[2K{text}");
                         let _ = err.flush();
                         line.drawn = true;
                     }
-                    line.live
+                    active
                 });
                 if !live {
                     break;
                 }
             }
-            retire();
+            retire_generation(generation);
         });
         Self {
+            generation,
             stop: Some(stop_tx),
             task: Some(task),
         }
@@ -136,6 +159,9 @@ impl ConnectIndicator {
         if let Some(task) = self.task.take() {
             let _ = task.await;
         }
+        if self.generation != 0 {
+            retire_generation(self.generation);
+        }
     }
 }
 
@@ -143,8 +169,10 @@ impl Drop for ConnectIndicator {
     fn drop(&mut self) {
         if let Some(stop) = self.stop.take() {
             let _ = stop.send(());
+            if self.generation != 0 {
+                retire_generation(self.generation);
+            }
         }
-        retire();
     }
 }
 
@@ -307,5 +335,25 @@ mod tests {
         assert_eq!(shown[3], " (via proxy socks5://127.0.0.1:1080)");
         assert_eq!(route_label(Some("direct"), None), "directly");
         assert!(connection_hint(Some("direct"), None).contains("direct connection"));
+    }
+
+    #[test]
+    fn stale_generation_retire_does_not_clear_newer_indicator() {
+        let (old_gen, new_gen) = with_line(|_, line| {
+            line.generation = line.generation.wrapping_add(1).max(1);
+            let old_gen = line.generation;
+            line.generation = line.generation.wrapping_add(1).max(1);
+            line.live = true;
+            (old_gen, line.generation)
+        });
+        retire_generation(old_gen);
+        let still_live = with_line(|_, line| line.live && line.generation == new_gen);
+        assert!(
+            still_live,
+            "stale generation must not retire newer indicator"
+        );
+        retire_generation(new_gen);
+        let retired = with_line(|_, line| !line.live);
+        assert!(retired);
     }
 }

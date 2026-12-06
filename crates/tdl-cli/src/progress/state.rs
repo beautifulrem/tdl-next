@@ -175,23 +175,9 @@ impl InlineProgressState {
             .filter(|s| !s.is_empty())
             .unwrap_or_else(|| format!("{kind:?} {}", &task_id.to_string()[..8]));
         self.labels.insert(task_id, label);
-        self.tasks
-            .entry(task_id)
-            .or_insert_with(|| TaskProgressSnapshot {
-                task_id,
-                namespace,
-                kind,
-                state: TransferState::Queued,
-                bytes_done: 0,
-                total_bytes,
-                chunks_done: 0,
-                total_chunks: 0,
-                bytes_per_sec: 0,
-                eta_seconds: None,
-                active_workers: 0,
-                target_workers: 0,
-                updated_at_ms: 0,
-            });
+        self.tasks.entry(task_id).or_insert_with(|| {
+            TaskProgressSnapshot::queued(task_id, namespace, kind, total_bytes, 0)
+        });
         None
     }
 

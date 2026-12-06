@@ -260,7 +260,8 @@ async fn run_login_qr(
     cancel: &CancelToken,
     local_sig: &AtomicI32,
 ) -> Result<CliExit, CliError> {
-    let mut qr = QrTerminalRenderer::new(io::stderr().is_terminal());
+    let mut qr =
+        QrTerminalRenderer::new(io::stderr().is_terminal()).with_color(output.color_stderr());
 
     let info = loop {
         if cancel.is_cancelled() {

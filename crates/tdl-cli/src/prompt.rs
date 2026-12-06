@@ -45,10 +45,20 @@ fn next_tty_key(cancel: &CancelToken) -> Result<TtyKey, CliError> {
         if cancel.is_cancelled() {
             return Ok(TtyKey::Cancelled);
         }
-        if !event::poll(Duration::from_millis(50))? {
+        let ready = match event::poll(Duration::from_millis(50)) {
+            Ok(ready) => ready,
+            Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
+            Err(err) => return Err(CliError::Io(err)),
+        };
+        if !ready {
             continue;
         }
-        let Event::Key(key) = event::read()? else {
+        let ev = match event::read() {
+            Ok(ev) => ev,
+            Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
+            Err(err) => return Err(CliError::Io(err)),
+        };
+        let Event::Key(key) = ev else {
             continue;
         };
         if key.kind == KeyEventKind::Release {
@@ -107,16 +117,20 @@ async fn prompt_tty_raw(
         }
         let mut buf = Zeroizing::new(String::new());
         loop {
-            let key = match next_tty_key(&cancel_token)? {
-                TtyKey::Cancelled => {
+            let key = match next_tty_key(&cancel_token) {
+                Ok(TtyKey::Cancelled) => {
                     finish_raw_tty_prompt(raw, None);
                     return Err(CliError::Engine(EngineError::Canceled));
                 }
-                TtyKey::CtrlC => {
+                Ok(TtyKey::CtrlC) => {
                     finish_raw_tty_prompt(raw, None);
                     return Err(CliError::Signal(2));
                 }
-                TtyKey::Key(key) => key,
+                Ok(TtyKey::Key(key)) => key,
+                Err(err) => {
+                    finish_raw_tty_prompt(raw, None);
+                    return Err(err);
+                }
             };
             if key.modifiers.contains(KeyModifiers::CONTROL) {
                 if matches!(key.code, KeyCode::Char('d' | 'D')) && buf.is_empty() {
@@ -318,16 +332,20 @@ fn select_tdata_tty(
     let mut rendered_lines = draw(selected, 0)?;
 
     loop {
-        let key = match next_tty_key(cancel_token)? {
-            TtyKey::Cancelled => {
+        let key = match next_tty_key(cancel_token) {
+            Ok(TtyKey::Cancelled) => {
                 finish_raw_tty_prompt(raw, Some(cursor));
                 return Err(CliError::Engine(EngineError::Canceled));
             }
-            TtyKey::CtrlC => {
+            Ok(TtyKey::CtrlC) => {
                 finish_raw_tty_prompt(raw, Some(cursor));
                 return Err(CliError::Signal(2));
             }
-            TtyKey::Key(key) => key,
+            Ok(TtyKey::Key(key)) => key,
+            Err(err) => {
+                finish_raw_tty_prompt(raw, Some(cursor));
+                return Err(err);
+            }
         };
         match key.code {
             KeyCode::Down | KeyCode::Char('j') => {
@@ -431,12 +449,23 @@ fn parse_tdata_account_answer(
 }
 
 /// Renders QR login tokens smoothly in place on `stderr` without entering alternate screen.
-#[derive(Debug)]
 pub struct QrTerminalRenderer {
     is_tty: bool,
+    color: bool,
     prev_lines: usize,
-    last_url: Option<String>,
+    last_url: Option<Zeroizing<String>>,
     _cursor: CursorHideGuard,
+}
+
+impl std::fmt::Debug for QrTerminalRenderer {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("QrTerminalRenderer")
+            .field("is_tty", &self.is_tty)
+            .field("color", &self.color)
+            .field("prev_lines", &self.prev_lines)
+            .field("last_url", &self.last_url.as_ref().map(|_| "[REDACTED]"))
+            .finish()
+    }
 }
 
 impl QrTerminalRenderer {
@@ -445,10 +474,17 @@ impl QrTerminalRenderer {
         crate::connecting::retire();
         Self {
             is_tty: vt_tty,
+            color: false,
             prev_lines: 0,
             last_url: None,
             _cursor: CursorHideGuard::new(vt_tty),
         }
+    }
+
+    /// Enables black-on-white ANSI styling for scannable contrast on dark terminals.
+    pub fn with_color(mut self, color: bool) -> Self {
+        self.color = color && self.is_tty;
+        self
     }
 
     pub fn render_url(&mut self, login_url: &str) -> Result<(), CliError> {
@@ -457,7 +493,7 @@ impl QrTerminalRenderer {
     }
 
     fn render_url_to<W: Write>(&mut self, login_url: &str, out: &mut W) -> Result<(), CliError> {
-        if self.last_url.as_deref() == Some(login_url) {
+        if self.last_url.as_deref().map(String::as_str) == Some(login_url) {
             return Ok(());
         }
         let code = QrCode::new(login_url.as_bytes())
@@ -479,11 +515,15 @@ impl QrTerminalRenderer {
         }
         writeln!(out, "Scan this QR code with Telegram mobile app:")?;
         for line in &lines {
-            writeln!(out, "{line}")?;
+            if self.color {
+                writeln!(out, "\x1b[30;47m{line}\x1b[0m")?;
+            } else {
+                writeln!(out, "{line}")?;
+            }
         }
         out.flush()?;
         self.prev_lines = lines.len() + 1;
-        self.last_url = Some(login_url.to_string());
+        self.last_url = Some(Zeroizing::new(login_url.to_string()));
         Ok(())
     }
 
@@ -543,6 +583,10 @@ mod tests {
         qr.render_url_to("tg://login?token=def", &mut out)
             .expect("render after clear");
         assert!(out.len() > before_clear);
+
+        let dbg = format!("{qr:?}");
+        assert!(!dbg.contains("tg://login?token=def"));
+        assert!(dbg.contains("[REDACTED]"));
     }
 
     #[test]

@@ -22,7 +22,7 @@ pub use render::{
 };
 pub use state::InlineProgressState;
 use state::{LogKind, LogLine};
-pub(crate) use sys::stderr_terminal_size;
+use sys::stderr_terminal_size;
 
 /// Options controlling `F27` inline progress rendering.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -67,6 +67,7 @@ impl Drop for InlineCursorGuard {
 /// Background inline progress consumer subscribed to `EngineHandle::subscribe()`.
 #[derive(Debug)]
 pub struct InlineProgressTask {
+    tty_inline: bool,
     stop_tx: Option<tokio::sync::oneshot::Sender<()>>,
     join: Option<tokio::task::JoinHandle<()>>,
 }
@@ -166,6 +167,7 @@ impl InlineProgressTask {
         });
 
         Self {
+            tty_inline,
             stop_tx: Some(stop_tx),
             join: Some(join),
         }
@@ -185,6 +187,11 @@ impl Drop for InlineProgressTask {
     fn drop(&mut self) {
         if let Some(tx) = self.stop_tx.take() {
             let _ = tx.send(());
+            if self.tty_inline {
+                let mut err = io::stderr().lock();
+                let _ = err.write_all(b"\x1b[?25h");
+                let _ = err.flush();
+            }
         }
     }
 }
