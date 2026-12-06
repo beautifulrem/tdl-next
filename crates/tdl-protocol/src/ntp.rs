@@ -2,7 +2,7 @@ use std::net::{IpAddr, SocketAddr};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use tokio::net::{UdpSocket, lookup_host};
-use tokio::time::timeout;
+use tokio::time::{Instant, timeout};
 
 use crate::error::ProtocolError;
 
@@ -15,7 +15,42 @@ pub(crate) async fn query_ntp_offset_ms(
     server: &str,
     request_timeout: Duration,
 ) -> Result<i64, ProtocolError> {
-    let target_addr = resolve_ntp_target(server, request_timeout).await?;
+    let deadline = Instant::now() + request_timeout;
+    let targets = resolve_ntp_targets(server, request_timeout).await?;
+    query_ntp_targets(&targets, deadline).await
+}
+
+async fn query_ntp_targets(
+    targets: &[SocketAddr],
+    deadline: Instant,
+) -> Result<i64, ProtocolError> {
+    let mut last_err = None;
+    for (idx, &target_addr) in targets.iter().enumerate() {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return Err(last_err.unwrap_or_else(|| {
+                ProtocolError::TransientDisconnect("NTP request timed out".to_string())
+            }));
+        }
+        let remaining_candidates = (targets.len() - idx) as u32;
+        let attempt_timeout = (remaining / remaining_candidates).max(Duration::from_millis(1));
+        match query_ntp_addr(target_addr, attempt_timeout).await {
+            Ok(offset) => return Ok(offset),
+            Err(err @ ProtocolError::TransientDisconnect(_)) => {
+                last_err = Some(err);
+            }
+            Err(err) => return Err(err),
+        }
+    }
+    Err(last_err.unwrap_or_else(|| {
+        ProtocolError::TransientDisconnect("NTP request failed for all addresses".to_string())
+    }))
+}
+
+async fn query_ntp_addr(
+    target_addr: SocketAddr,
+    attempt_timeout: Duration,
+) -> Result<i64, ProtocolError> {
     let bind_addr = if target_addr.is_ipv6() {
         "[::]:0"
     } else {
@@ -47,7 +82,7 @@ pub(crate) async fn query_ntp_offset_ms(
         .map_err(|e| ProtocolError::TransientDisconnect(format!("NTP send failed: {e}")))?;
 
     let mut resp = [0u8; 48];
-    let n = timeout(request_timeout, socket.recv(&mut resp))
+    let n = timeout(attempt_timeout, socket.recv(&mut resp))
         .await
         .map_err(|_| ProtocolError::TransientDisconnect("NTP request timed out".to_string()))?
         .map_err(|e| ProtocolError::TransientDisconnect(format!("NTP recv failed: {e}")))?;
@@ -83,52 +118,105 @@ pub(crate) async fn query_ntp_offset_ms(
         ));
     }
 
-    let tx_secs = u32::from_be_bytes([resp[40], resp[41], resp[42], resp[43]]) as u64;
-    let tx_frac = u32::from_be_bytes([resp[44], resp[45], resp[46], resp[47]]) as u64;
-    if tx_secs < NTP_TO_UNIX_SECONDS {
-        return Err(ProtocolError::ProtocolViolation(format!(
-            "invalid NTP transmit timestamp {tx_secs}"
-        )));
-    }
-
-    let server_unix_secs = tx_secs - NTP_TO_UNIX_SECONDS;
-    let server_frac_ms = (tx_frac * 1000) >> 32;
-    let server_ms = (server_unix_secs * 1000 + server_frac_ms) as i128;
-    let local_mid_ms = ((t1_ms + t4_ms) / 2) as i128;
+    let tx_secs = u32::from_be_bytes([resp[40], resp[41], resp[42], resp[43]]);
+    let tx_frac = u32::from_be_bytes([resp[44], resp[45], resp[46], resp[47]]);
+    let server_ms = i128::from(ntp_timestamp_to_unix_ms(tx_secs, tx_frac)?);
+    let local_mid_ms = i128::from((t1_ms + t4_ms) / 2);
     let offset = (server_ms - local_mid_ms) as i64;
     Ok(offset)
 }
 
-async fn resolve_ntp_target(
+/// Converts an NTP 64-bit transmit timestamp (`tx_secs`, `tx_frac`) to Unix milliseconds,
+/// supporting both Era 0 (1970–2036, MSB set) and Era 1 (2036–2104, MSB clear) per RFC 4330 §3.
+fn ntp_timestamp_to_unix_ms(tx_secs: u32, tx_frac: u32) -> Result<u64, ProtocolError> {
+    if tx_secs == 0 && tx_frac == 0 {
+        return Err(ProtocolError::ProtocolViolation(
+            "invalid zero NTP transmit timestamp".to_string(),
+        ));
+    }
+    let tx_secs_u64 = u64::from(tx_secs);
+    let server_unix_secs = if (tx_secs & 0x8000_0000) != 0 {
+        tx_secs_u64.checked_sub(NTP_TO_UNIX_SECONDS).ok_or_else(|| {
+            ProtocolError::ProtocolViolation(format!("pre-epoch NTP transmit timestamp {tx_secs}"))
+        })?
+    } else {
+        (1u64 << 32) + tx_secs_u64 - NTP_TO_UNIX_SECONDS
+    };
+    let server_frac_ms = (u64::from(tx_frac) * 1000) >> 32;
+    Ok(server_unix_secs * 1000 + server_frac_ms)
+}
+
+fn select_candidate_addrs(addrs: impl IntoIterator<Item = SocketAddr>) -> Vec<SocketAddr> {
+    const MAX_CANDIDATES: usize = 4;
+    let mut v4 = Vec::new();
+    let mut v6 = Vec::new();
+    let mut first_is_v6 = None;
+    for addr in addrs {
+        if first_is_v6.is_none() {
+            first_is_v6 = Some(addr.is_ipv6());
+        }
+        let bucket = if addr.is_ipv6() { &mut v6 } else { &mut v4 };
+        if bucket.len() < MAX_CANDIDATES && !bucket.contains(&addr) {
+            bucket.push(addr);
+        }
+    }
+    let (primary, secondary) = if first_is_v6.unwrap_or(false) {
+        (v6, v4)
+    } else {
+        (v4, v6)
+    };
+    let mut out = Vec::with_capacity(MAX_CANDIDATES);
+    let mut p = primary.into_iter();
+    let mut s = secondary.into_iter();
+    while out.len() < MAX_CANDIDATES {
+        match (p.next(), s.next()) {
+            (Some(a), Some(b)) => {
+                out.push(a);
+                if out.len() < MAX_CANDIDATES {
+                    out.push(b);
+                }
+            }
+            (Some(a), None) | (None, Some(a)) => out.push(a),
+            (None, None) => break,
+        }
+    }
+    out
+}
+
+async fn resolve_ntp_targets(
     server: &str,
     request_timeout: Duration,
-) -> Result<SocketAddr, ProtocolError> {
+) -> Result<Vec<SocketAddr>, ProtocolError> {
     let trimmed = server.trim();
     if trimmed.is_empty() {
         return Err(ProtocolError::InvalidLink("empty NTP server".to_string()));
     }
     if let Ok(sock_addr) = trimmed.parse::<SocketAddr>() {
-        return Ok(sock_addr);
+        return Ok(vec![sock_addr]);
     }
     let unbracketed = trimmed
         .strip_prefix('[')
         .and_then(|s| s.strip_suffix(']'))
         .unwrap_or(trimmed);
     if let Ok(ip) = unbracketed.parse::<IpAddr>() {
-        return Ok(SocketAddr::new(ip, 123));
+        return Ok(vec![SocketAddr::new(ip, 123)]);
     }
     let host_port = if trimmed.contains(':') {
         trimmed.to_string()
     } else {
         format!("{trimmed}:123")
     };
-    let mut addrs = timeout(request_timeout, lookup_host(&host_port))
+    let addrs = timeout(request_timeout, lookup_host(&host_port))
         .await
         .map_err(|_| ProtocolError::TransientDisconnect("NTP DNS lookup timed out".to_string()))?
         .map_err(|e| ProtocolError::TransientDisconnect(format!("NTP DNS lookup failed: {e}")))?;
-    addrs.next().ok_or_else(|| {
-        ProtocolError::TransientDisconnect(format!("NTP DNS returned no addresses for '{trimmed}'"))
-    })
+    let selected = select_candidate_addrs(addrs);
+    if selected.is_empty() {
+        return Err(ProtocolError::TransientDisconnect(format!(
+            "NTP DNS returned no addresses for '{trimmed}'"
+        )));
+    }
+    Ok(selected)
 }
 
 fn current_unix_millis() -> Result<u64, ProtocolError> {
@@ -220,10 +308,11 @@ mod tests {
 
     #[tokio::test]
     async fn parses_bare_ipv6_and_queries_ipv6_loopback_if_available() {
-        let parsed = resolve_ntp_target("2001:4860:4860::8888", Duration::from_secs(1))
+        let parsed = resolve_ntp_targets("2001:4860:4860::8888", Duration::from_secs(1))
             .await
             .expect("bare ipv6");
-        assert_eq!(parsed.to_string(), "[2001:4860:4860::8888]:123");
+        assert_eq!(parsed.len(), 1);
+        assert_eq!(parsed[0].to_string(), "[2001:4860:4860::8888]:123");
 
         let Ok(srv) = UdpSocket::bind("[::1]:0").await else {
             return;
@@ -248,5 +337,73 @@ mod tests {
             .await
             .expect("v6 ntp");
         srv_task.await.expect("v6 task");
+    }
+
+    #[test]
+    fn ntp_timestamp_handles_era0_era1_rollover_and_rejects_invalid() {
+        // Zero timestamp is unsynchronized per RFC 4330 §5.
+        assert!(ntp_timestamp_to_unix_ms(0, 0).is_err());
+        // Pre-1970 Era 0 timestamp (MSB set, below 1970 offset) is rejected.
+        assert!(ntp_timestamp_to_unix_ms(0x8000_0001, 0).is_err());
+
+        // Era 0 boundary: exact Unix epoch (1970-01-01T00:00:00Z).
+        assert_eq!(
+            ntp_timestamp_to_unix_ms(NTP_TO_UNIX_SECONDS as u32, 0).expect("unix epoch"),
+            0
+        );
+        // Era 0 final second (2036-02-07T06:28:15.500Z).
+        let era0_last = ntp_timestamp_to_unix_ms(u32::MAX, 0x8000_0000).expect("era0 last");
+        assert_eq!(
+            era0_last,
+            (u64::from(u32::MAX) - NTP_TO_UNIX_SECONDS) * 1000 + 500
+        );
+        // Era 1 first non-zero second (2036-02-07T06:28:17.000Z).
+        let era1_one = ntp_timestamp_to_unix_ms(1, 0).expect("era1 +1s");
+        assert_eq!(era1_one, ((1u64 << 32) + 1 - NTP_TO_UNIX_SECONDS) * 1000);
+        assert_eq!(era1_one - (era0_last - 500), 2000);
+    }
+
+    #[tokio::test]
+    async fn falls_back_across_multiple_resolved_targets() {
+        // Interleaves address families so an unreachable primary family falls back immediately.
+        let v6_a: SocketAddr = "[2001:db8::1]:123".parse().expect("v6_a");
+        let v6_b: SocketAddr = "[2001:db8::2]:123".parse().expect("v6_b");
+        let v4_a: SocketAddr = "198.51.100.1:123".parse().expect("v4_a");
+        let interleaved = select_candidate_addrs([v6_a, v6_b, v4_a]);
+        assert_eq!(interleaved, vec![v6_a, v4_a, v6_b]);
+
+        // Bind a blackhole socket (never replies) and a working mock NTP server.
+        let blackhole = UdpSocket::bind("127.0.0.1:0").await.expect("bind blackhole");
+        let blackhole_addr = blackhole.local_addr().expect("blackhole addr");
+        let srv = UdpSocket::bind("127.0.0.1:0").await.expect("bind ntp");
+        let srv_addr = srv.local_addr().expect("ntp addr");
+
+        let srv_task = tokio::spawn(async move {
+            let mut buf = [0u8; 48];
+            let (_, peer) = srv.recv_from(&mut buf).await.expect("recv");
+            let now_unix = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .expect("clock")
+                .as_secs();
+            let ntp_secs = (now_unix + NTP_TO_UNIX_SECONDS) as u32;
+            let mut reply = [0u8; 48];
+            reply[0] = 0b00_100_100;
+            reply[1] = 1;
+            reply[24..32].copy_from_slice(&buf[40..48]);
+            reply[40..44].copy_from_slice(&ntp_secs.to_be_bytes());
+            srv.send_to(&reply, peer).await.expect("send reply");
+        });
+
+        let offset_ms = query_ntp_targets(
+            &[blackhole_addr, srv_addr],
+            Instant::now() + Duration::from_millis(600),
+        )
+        .await
+        .expect("should fall back to second target");
+        srv_task.await.expect("srv task");
+        assert!(
+            offset_ms.abs() < 2000,
+            "unexpected fallback offset: {offset_ms}ms"
+        );
     }
 }
