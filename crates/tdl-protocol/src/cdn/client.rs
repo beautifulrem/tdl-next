@@ -597,11 +597,7 @@ impl CdnFetchCtx<'_> {
 
             if checked_out.initialized && keep_sender {
                 self.client
-                    .return_cdn_sender(
-                        self.pool_key.clone(),
-                        checked_out.key_gen,
-                        checked_out.sender,
-                    )
+                    .return_cdn_sender(self.pool_key, checked_out.key_gen, checked_out.sender)
                     .await;
             }
             if let Some(full_plaintext) = plaintext_opt {
@@ -785,7 +781,7 @@ mod tests {
         let sender_gen1_a = dummy_sender(addr, 1).await;
         let sender_gen1_b = dummy_sender(addr, 1).await;
         client
-            .return_cdn_sender(pool_key.clone(), gen1.generation, sender_gen1_a)
+            .return_cdn_sender(pool_key, gen1.generation, sender_gen1_a)
             .await;
 
         // A concurrent worker refreshes the DC auth key to gen2 and pools a gen2 sender.
@@ -795,7 +791,7 @@ mod tests {
         assert_ne!(gen1.generation, gen2.generation);
         let sender_gen2 = dummy_sender(addr, 2).await;
         client
-            .return_cdn_sender(pool_key.clone(), gen2.generation, sender_gen2)
+            .return_cdn_sender(pool_key, gen2.generation, sender_gen2)
             .await;
 
         // Late -404 from an in-flight gen1 request must NOT wipe gen2's key or sender.
@@ -818,7 +814,7 @@ mod tests {
 
         // Returning another in-flight gen1 sender after rotation must be ignored.
         client
-            .return_cdn_sender(pool_key.clone(), gen1.generation, sender_gen1_b)
+            .return_cdn_sender(pool_key, gen1.generation, sender_gen1_b)
             .await;
         assert_eq!(
             client.cdn_senders.lock().await.get(&pool_key).map(Vec::len),
