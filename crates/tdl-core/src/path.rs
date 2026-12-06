@@ -5,14 +5,48 @@ use std::path::{Component, Path, PathBuf};
 use crate::error::CoreError;
 
 const WINDOWS_RESERVED_STEMS: &[&str] = &[
-    "CON", "PRN", "AUX", "NUL", "COM0", "COM1", "COM2", "COM3", "COM4", "COM5", "COM6", "COM7",
-    "COM8", "COM9", "LPT0", "LPT1", "LPT2", "LPT3", "LPT4", "LPT5", "LPT6", "LPT7", "LPT8", "LPT9",
+    "CON",
+    "PRN",
+    "AUX",
+    "NUL",
+    "CONIN$",
+    "CONOUT$",
+    "COM0",
+    "COM1",
+    "COM2",
+    "COM3",
+    "COM4",
+    "COM5",
+    "COM6",
+    "COM7",
+    "COM8",
+    "COM9",
+    "COM\u{00B9}",
+    "COM\u{00B2}",
+    "COM\u{00B3}",
+    "LPT0",
+    "LPT1",
+    "LPT2",
+    "LPT3",
+    "LPT4",
+    "LPT5",
+    "LPT6",
+    "LPT7",
+    "LPT8",
+    "LPT9",
+    "LPT\u{00B9}",
+    "LPT\u{00B2}",
+    "LPT\u{00B3}",
 ];
 
-/// Returns true if `stem` (case-insensitive) is a Windows reserved DOS device name.
+/// Returns true if `segment`'s base stem (case-insensitive) is a Windows reserved DOS device name.
 pub(crate) fn is_windows_reserved_name(segment: &str) -> bool {
-    let trimmed = segment.trim_end_matches(['.', ' ']);
-    let stem = trimmed.split('.').next().unwrap_or("");
+    let stem = segment
+        .trim_end_matches(['.', ' '])
+        .split('.')
+        .next()
+        .unwrap_or("")
+        .trim_end_matches(' ');
     WINDOWS_RESERVED_STEMS
         .iter()
         .any(|reserved| stem.eq_ignore_ascii_case(reserved))
@@ -516,11 +550,13 @@ mod tests {
         assert!(truncated.ends_with(".mp4"));
         assert!(validate_path_segment(&truncated).is_ok());
 
-        let reserved_trunc = sanitize_filename_component("CON .a", 5).expect("reserved trunc");
+        // Genuinely non-reserved inputs whose stems become reserved only after truncation
+        // exercise the post-truncation reserved-name guard.
+        let reserved_trunc = sanitize_filename_component("CONx.a", 5).expect("reserved trunc");
         assert_eq!(reserved_trunc, "_CON");
         assert!(validate_path_segment(&reserved_trunc).is_ok());
 
-        let com1_trunc = sanitize_filename_component("COM1 .a", 6).expect("com1 trunc");
+        let com1_trunc = sanitize_filename_component("COM1x.a", 6).expect("com1 trunc");
         assert_eq!(com1_trunc, "_COM1");
         assert!(validate_path_segment(&com1_trunc).is_ok());
 
@@ -530,6 +566,42 @@ mod tests {
 
         let com1_space_trunc = sanitize_filename_component("COM1 .a", 5).expect("com1 space trunc");
         assert!(validate_path_segment(&com1_space_trunc).is_ok());
+
+        // Windows DOS device names with spaces before '.', console handles, and superscript ports
+        // must be rejected by validation and safely neutralized by sanitization/resolution.
+        let tmp = tempdir().expect("tempdir");
+        for reserved in [
+            "CON .txt",
+            "NUL   .mp4",
+            "COM1 .pdf",
+            "CONIN$",
+            "conout$.log",
+            "COM\u{00B9}.txt",
+            "lpt\u{00B3}",
+        ] {
+            assert!(
+                matches!(
+                    validate_path_segment(reserved),
+                    Err(CoreError::InvalidFilename(_))
+                ),
+                "validate_path_segment must reject {reserved:?}"
+            );
+            assert!(
+                SafePath::resolve_contained(tmp.path(), Path::new(reserved)).is_err(),
+                "SafePath must reject {reserved:?}"
+            );
+            let sanitized = sanitize_filename_component(reserved, 255).expect("sanitize reserved");
+            assert!(
+                sanitized.starts_with('_'),
+                "expected underscore prefix for {reserved:?}, got {sanitized:?}"
+            );
+            assert!(validate_path_segment(&sanitized).is_ok());
+            let filenamified = crate::template::tpl_filenamify(reserved, None);
+            assert!(
+                validate_path_segment(&filenamified).is_ok(),
+                "tpl_filenamify({reserved:?}) = {filenamified:?} must be valid"
+            );
+        }
     }
 
     #[test]
