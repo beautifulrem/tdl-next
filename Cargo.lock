@@ -3940,14 +3940,10 @@ name = "tdl-serve"
 version = "0.1.6"
 dependencies = [
  "bytes",
- "futures-util",
  "http",
- "http-body",
- "http-body-util",
  "httpdate",
  "hyper",
  "hyper-util",
- "percent-encoding",
  "proptest",
  "reqwest",
  "rustls",

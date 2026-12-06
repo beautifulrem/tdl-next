@@ -2,7 +2,6 @@ use std::time::{Duration, UNIX_EPOCH};
 
 use bytes::Bytes;
 use http::{HeaderMap, HeaderValue, Request, Response, StatusCode, header};
-use http_body_util::{BodyExt as _, Empty, Full};
 use hyper::body::Incoming;
 
 use super::ServeBody;
@@ -63,10 +62,7 @@ pub(super) fn unsatisfiable_response(total_size: u64) -> Response<ServeBody> {
 }
 
 pub(super) fn plain_error_response(status: StatusCode, msg: &'static str) -> Response<ServeBody> {
-    let body = Full::new(Bytes::from_static(msg.as_bytes()))
-        .map_err(|never| match never {})
-        .boxed();
-    let mut resp = Response::new(body);
+    let mut resp = Response::new(ServeBody::full(Bytes::from_static(msg.as_bytes())));
     *resp.status_mut() = status;
     insert_base_headers(resp.headers_mut());
     resp.headers_mut().insert(
@@ -90,9 +86,7 @@ pub(super) fn unauthorized_response() -> Response<ServeBody> {
 }
 
 pub(super) fn empty_body() -> ServeBody {
-    Empty::<Bytes>::new()
-        .map_err(|never| match never {})
-        .boxed()
+    ServeBody::empty()
 }
 
 /// Parses a canonical `/{dialog_id}/{message_id}` media route, rejecting leading zeros,

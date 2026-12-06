@@ -6,8 +6,6 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use bytes::Bytes;
 use http::{HeaderMap, Method, Request, Response, StatusCode, header};
-use http_body_util::combinators::BoxBody;
-use http_body_util::{BodyExt as _, Full};
 use hyper::body::Incoming;
 use hyper::server::conn::http1;
 use hyper::service::service_fn;
@@ -18,7 +16,7 @@ use tdl_engine::{
 };
 use tdl_protocol::TakeoutSessionId;
 use tdl_storage::ServeAuthToken;
-use tokio::net::TcpListener;
+use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, watch};
 use tokio::task::{JoinHandle, JoinSet};
 
@@ -29,7 +27,7 @@ use crate::error::ServeError;
 use crate::headers::{content_disposition_attachment, escape_html, sanitize_content_type};
 use crate::idle_io::{ActiveRequestGuard, ConnActivity, IdleTimeoutStream};
 use crate::range::{ByteRange, RangeOutcome, parse_range_header};
-use crate::stream::{StreamHold, spawn_range_stream};
+use crate::stream::{ServeBody, StreamHold, spawn_range_stream};
 
 mod responses;
 
@@ -38,8 +36,6 @@ use responses::{
     if_range_matches, insert_base_headers, parse_media_route, plain_error_response,
     unauthorized_response, unsatisfiable_response,
 };
-
-pub(crate) type ServeBody = BoxBody<Bytes, ServeError>;
 
 /// Running HTTP range server handle returned by [`start_serve`] / [`start_serve_session`].
 ///
@@ -258,52 +254,14 @@ async fn accept_loop(
             }
         };
 
-        let activity = ConnActivity::new();
-        let idle_stream = IdleTimeoutStream::new(
+        spawn_connection(
+            &mut conn_tasks,
             stream,
-            state.config.timeouts.idle_connection_timeout,
-            Arc::clone(&activity),
+            permit,
+            Arc::clone(&state),
+            stop_rx.clone(),
+            request_cancel.clone(),
         );
-        let io = TokioIo::new(idle_stream);
-        let svc_state = Arc::clone(&state);
-        let svc_activity = Arc::clone(&activity);
-        let service = service_fn(move |req: Request<Incoming>| {
-            let st = Arc::clone(&svc_state);
-            let act = Arc::clone(&svc_activity);
-            async move { Ok::<_, Infallible>(handle_request(req, st, act).await) }
-        });
-
-        let conn = http1::Builder::new()
-            .timer(TokioTimer::new())
-            .header_read_timeout(state.config.timeouts.header_read_timeout)
-            .max_buf_size(state.config.limits.max_header_bytes.max(8192))
-            .serve_connection(io, service);
-
-        let mut conn_stop = stop_rx.clone();
-        let conn_cancel = request_cancel.clone();
-        conn_tasks.spawn(async move {
-            let _permit = permit;
-            tokio::pin!(conn);
-            tokio::select! {
-                res = &mut conn => {
-                    if let Err(err) = res {
-                        tracing::debug!(error = %err, "tdl-serve connection closed");
-                    }
-                }
-                _ = conn_stop.changed() => {
-                    conn.as_mut().graceful_shutdown();
-                    if let Err(err) = conn.await {
-                        tracing::debug!(error = %err, "tdl-serve connection closed during shutdown");
-                    }
-                }
-                () = conn_cancel.cancelled() => {
-                    conn.as_mut().graceful_shutdown();
-                    if let Err(err) = conn.await {
-                        tracing::debug!(error = %err, "tdl-serve connection closed on cancel");
-                    }
-                }
-            }
-        });
     }
 
     drop(listener);
@@ -317,6 +275,60 @@ async fn accept_loop(
         conn_tasks.abort_all();
         while conn_tasks.join_next().await.is_some() {}
     }
+}
+
+fn spawn_connection(
+    conn_tasks: &mut JoinSet<()>,
+    stream: TcpStream,
+    permit: OwnedSemaphorePermit,
+    state: Arc<ServerState>,
+    mut conn_stop: watch::Receiver<bool>,
+    conn_cancel: CancelToken,
+) {
+    let activity = ConnActivity::new();
+    let idle_stream = IdleTimeoutStream::new(
+        stream,
+        state.config.timeouts.idle_connection_timeout,
+        Arc::clone(&activity),
+    );
+    let io = TokioIo::new(idle_stream);
+    let svc_state = Arc::clone(&state);
+    let svc_activity = Arc::clone(&activity);
+    let service = service_fn(move |req: Request<Incoming>| {
+        let st = Arc::clone(&svc_state);
+        let act = Arc::clone(&svc_activity);
+        async move { Ok::<_, Infallible>(handle_request(req, st, act).await) }
+    });
+
+    let conn = http1::Builder::new()
+        .timer(TokioTimer::new())
+        .header_read_timeout(state.config.timeouts.header_read_timeout)
+        .max_buf_size(state.config.limits.max_header_bytes.max(8192))
+        .serve_connection(io, service);
+
+    conn_tasks.spawn(async move {
+        let _permit = permit;
+        tokio::pin!(conn);
+        tokio::select! {
+            res = &mut conn => {
+                if let Err(err) = res {
+                    tracing::debug!(error = %err, "tdl-serve connection closed");
+                }
+            }
+            _ = conn_stop.changed() => {
+                conn.as_mut().graceful_shutdown();
+                if let Err(err) = conn.await {
+                    tracing::debug!(error = %err, "tdl-serve connection closed during shutdown");
+                }
+            }
+            () = conn_cancel.cancelled() => {
+                conn.as_mut().graceful_shutdown();
+                if let Err(err) = conn.await {
+                    tracing::debug!(error = %err, "tdl-serve connection closed on cancel");
+                }
+            }
+        }
+    });
 }
 
 async fn handle_request(
@@ -406,7 +418,7 @@ fn handle_index(allowlist: &ServeAllowlist, is_head: bool) -> Response<ServeBody
     let body = if is_head {
         empty_body()
     } else {
-        Full::new(bytes).map_err(|never| match never {}).boxed()
+        ServeBody::full(bytes)
     };
     let mut resp = Response::new(body);
     *resp.status_mut() = StatusCode::OK;
@@ -440,27 +452,9 @@ async fn handle_media_request(
     let content_type = sanitize_content_type(&entry.mime_type);
     let content_disposition = content_disposition_attachment(&entry.file_name);
 
-    let mut range_headers = headers.get_all(header::RANGE).iter();
-    let range_header_val = match (range_headers.next(), range_headers.next()) {
-        (None, _) => None,
-        (Some(_), Some(_)) => return unsatisfiable_response(total_size),
-        (Some(v), None) => match v.to_str() {
-            Ok(s) => Some(s),
-            Err(_) => return unsatisfiable_response(total_size),
-        },
-    };
-
-    let mut if_range_headers = headers.get_all(header::IF_RANGE).iter();
-    let effective_range = match (
-        range_header_val,
-        if_range_headers.next(),
-        if_range_headers.next(),
-    ) {
-        (Some(_), Some(_), Some(_)) => None,
-        (Some(r), Some(if_range), None) => {
-            if_range_matches(if_range, &etag, last_modified.as_deref()).then_some(r)
-        }
-        (other, _, _) => other,
+    let Ok(effective_range) = select_effective_range(headers, &etag, last_modified.as_deref())
+    else {
+        return unsatisfiable_response(total_size);
     };
 
     let (status, resp_content_type, content_length, content_range, stream_spec) =
@@ -501,27 +495,8 @@ async fn handle_media_request(
                 Some((vec![(Bytes::new(), range)], Bytes::new())),
             ),
             RangeOutcome::Multiple(ranges) => {
-                let boundary = state.next_multipart_boundary();
-                let part_ct = content_type.to_str().unwrap_or("application/octet-stream");
-                let mut parts = Vec::with_capacity(ranges.len());
-                let mut total_body_len = 0u64;
-                for (idx, range) in ranges.into_iter().enumerate() {
-                    let lead = if idx == 0 { "" } else { "\r\n" };
-                    let prefix = format!(
-                        "{lead}--{boundary}\r\nContent-Type: {part_ct}\r\nContent-Range: bytes {}-{}/{total_size}\r\n\r\n",
-                        range.start, range.end_inclusive
-                    );
-                    total_body_len = total_body_len
-                        .saturating_add(prefix.len() as u64)
-                        .saturating_add(range.len());
-                    parts.push((Bytes::from(prefix), range));
-                }
-                let epilogue = Bytes::from(format!("\r\n--{boundary}--\r\n"));
-                total_body_len = total_body_len.saturating_add(epilogue.len() as u64);
-                let multipart_ct = http::HeaderValue::from_str(&format!(
-                    "multipart/byteranges; boundary={boundary}"
-                ))
-                .unwrap_or_else(|_| http::HeaderValue::from_static("multipart/byteranges"));
+                let (multipart_ct, total_body_len, parts, epilogue) =
+                    build_multipart_spec(&state, &content_type, total_size, ranges);
                 (
                     StatusCode::PARTIAL_CONTENT,
                     multipart_ct,
@@ -561,4 +536,63 @@ async fn handle_media_request(
         resp.headers_mut().insert(header::CONTENT_RANGE, cr);
     }
     resp
+}
+
+fn select_effective_range<'a>(
+    headers: &'a HeaderMap,
+    etag: &str,
+    last_modified: Option<&str>,
+) -> Result<Option<&'a str>, ()> {
+    let mut range_headers = headers.get_all(header::RANGE).iter();
+    let range_header_val = match (range_headers.next(), range_headers.next()) {
+        (None, _) => None,
+        (Some(_), Some(_)) => return Err(()),
+        (Some(v), None) => Some(v.to_str().map_err(|_| ())?),
+    };
+
+    let mut if_range_headers = headers.get_all(header::IF_RANGE).iter();
+    Ok(
+        match (
+            range_header_val,
+            if_range_headers.next(),
+            if_range_headers.next(),
+        ) {
+            (Some(_), Some(_), Some(_)) => None,
+            (Some(r), Some(if_range), None) => {
+                if_range_matches(if_range, etag, last_modified).then_some(r)
+            }
+            (other, _, _) => other,
+        },
+    )
+}
+
+type MultipartParts = Vec<(Bytes, ByteRange)>;
+
+fn build_multipart_spec(
+    state: &ServerState,
+    content_type: &http::HeaderValue,
+    total_size: u64,
+    ranges: Vec<ByteRange>,
+) -> (http::HeaderValue, u64, MultipartParts, Bytes) {
+    let boundary = state.next_multipart_boundary();
+    let part_ct = content_type.to_str().unwrap_or("application/octet-stream");
+    let mut parts = Vec::with_capacity(ranges.len());
+    let mut total_body_len = 0u64;
+    for (idx, range) in ranges.into_iter().enumerate() {
+        let lead = if idx == 0 { "" } else { "\r\n" };
+        let prefix = format!(
+            "{lead}--{boundary}\r\nContent-Type: {part_ct}\r\nContent-Range: bytes {}-{}/{total_size}\r\n\r\n",
+            range.start, range.end_inclusive
+        );
+        total_body_len = total_body_len
+            .saturating_add(prefix.len() as u64)
+            .saturating_add(range.len());
+        parts.push((Bytes::from(prefix), range));
+    }
+    let epilogue = Bytes::from(format!("\r\n--{boundary}--\r\n"));
+    total_body_len = total_body_len.saturating_add(epilogue.len() as u64);
+    let multipart_ct =
+        http::HeaderValue::from_str(&format!("multipart/byteranges; boundary={boundary}"))
+            .unwrap_or_else(|_| http::HeaderValue::from_static("multipart/byteranges"));
+    (multipart_ct, total_body_len, parts, epilogue)
 }

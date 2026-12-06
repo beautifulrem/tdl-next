@@ -1,23 +1,77 @@
+use std::future::Future;
 use std::pin::Pin;
 use std::sync::Arc;
 use std::task::{Context, Poll};
+use std::time::Duration;
 
 use bytes::Bytes;
-use futures_util::Stream;
-use http_body::Frame;
-use http_body_util::{BodyExt as _, StreamBody};
+use hyper::body::{Body, Frame, SizeHint};
 use tdl_engine::{CancelToken, EngineError, ServeMediaRangeReader};
 use tdl_protocol::MAX_DOWNLOAD_CHUNK_SIZE;
 use tokio::sync::{OwnedSemaphorePermit, mpsc};
+use tokio::time::Instant;
 
 use crate::cache::BlockFetchSlot;
 use crate::error::ServeError;
 use crate::idle_io::ActiveRequestGuard;
 use crate::range::ByteRange;
-use crate::server::{ServeBody, ServerState};
+use crate::server::ServerState;
 
 /// Cache blocks are the chunks `ServeMediaRangeReader` fetches: the largest Telegram serves.
 const BLOCK_SIZE: u64 = MAX_DOWNLOAD_CHUNK_SIZE as u64;
+
+/// Zero-allocation HTTP response body enum implementing `hyper::body::Body` directly.
+pub(crate) enum ServeBody {
+    Empty,
+    Full(Option<Bytes>),
+    Stream(ChannelBodyStream),
+}
+
+impl ServeBody {
+    pub(crate) fn empty() -> Self {
+        Self::Empty
+    }
+
+    pub(crate) fn full(bytes: Bytes) -> Self {
+        if bytes.is_empty() {
+            Self::Empty
+        } else {
+            Self::Full(Some(bytes))
+        }
+    }
+}
+
+impl Body for ServeBody {
+    type Data = Bytes;
+    type Error = ServeError;
+
+    fn poll_frame(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+    ) -> Poll<Option<Result<Frame<Self::Data>, Self::Error>>> {
+        match self.get_mut() {
+            Self::Empty => Poll::Ready(None),
+            Self::Full(slot) => Poll::Ready(slot.take().map(|b| Ok(Frame::data(b)))),
+            Self::Stream(stream) => stream.rx.poll_recv(cx),
+        }
+    }
+
+    fn is_end_stream(&self) -> bool {
+        match self {
+            Self::Empty => true,
+            Self::Full(slot) => slot.is_none(),
+            Self::Stream(_) => false,
+        }
+    }
+
+    fn size_hint(&self) -> SizeHint {
+        match self {
+            Self::Empty => SizeHint::with_exact(0),
+            Self::Full(slot) => SizeHint::with_exact(slot.as_ref().map_or(0, Bytes::len) as u64),
+            Self::Stream(_) => SizeHint::default(),
+        }
+    }
+}
 
 /// RAII guard holding concurrency permit and active-request lifetime for an HTTP stream.
 ///
@@ -38,7 +92,7 @@ impl StreamHold {
     }
 }
 
-struct ChannelBodyStream {
+pub(crate) struct ChannelBodyStream {
     rx: mpsc::Receiver<Result<Frame<Bytes>, ServeError>>,
     stream_cancel: CancelToken,
     _activity: Arc<ActiveRequestGuard>,
@@ -50,18 +104,10 @@ impl Drop for ChannelBodyStream {
     }
 }
 
-impl Stream for ChannelBodyStream {
-    type Item = Result<Frame<Bytes>, ServeError>;
-
-    fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
-        self.rx.poll_recv(cx)
-    }
-}
-
 fn spawn_stream_body<F, Fut>(state: &ServerState, hold: StreamHold, producer: F) -> ServeBody
 where
     F: FnOnce(mpsc::Sender<Result<Frame<Bytes>, ServeError>>, CancelToken) -> Fut + Send + 'static,
-    Fut: std::future::Future<Output = ()> + Send + 'static,
+    Fut: Future<Output = ()> + Send + 'static,
 {
     let activity = Arc::clone(&hold.activity);
     let (tx, rx) = mpsc::channel(state.config.limits.stream_channel_chunks);
@@ -73,12 +119,11 @@ where
         producer(tx, stream_cancel).await;
     });
 
-    StreamBody::new(ChannelBodyStream {
+    ServeBody::Stream(ChannelBodyStream {
         rx,
         stream_cancel: body_cancel,
         _activity: activity,
     })
-    .boxed()
 }
 
 /// Streams `parts` of the file behind `reader`: each part is a multipart header (empty for a
@@ -114,6 +159,91 @@ pub(crate) fn spawn_range_stream(
     })
 }
 
+async fn with_block_deadline<T>(
+    deadline: Option<Instant>,
+    timeout: Duration,
+    fut: impl Future<Output = T>,
+) -> Result<T, tokio::time::error::Elapsed> {
+    match deadline {
+        Some(at) => tokio::time::timeout_at(at, fut).await,
+        None => tokio::time::timeout(timeout, fut).await,
+    }
+}
+
+async fn fetch_or_coalesce_block(
+    block_start: u64,
+    expected_block_len: usize,
+    reader: &ServeMediaRangeReader,
+    state: &ServerState,
+    tx: &mpsc::Sender<Result<Frame<Bytes>, ServeError>>,
+    stream_cancel: &CancelToken,
+) -> Result<Option<Bytes>, ServeError> {
+    let (dialog_id, message_id) = (reader.entry().dialog_id, reader.entry().message_id);
+    let fetch_timeout = state.config.timeouts.chunk_fetch_timeout;
+    let block_deadline = Instant::now().checked_add(fetch_timeout);
+    loop {
+        match state
+            .cache
+            .acquire_block_slot(dialog_id, message_id, block_start, expected_block_len)
+        {
+            BlockFetchSlot::Cached(cached) => return Ok(Some(cached)),
+            BlockFetchSlot::Waiter(mut rx) => {
+                let wait_fut = with_block_deadline(block_deadline, fetch_timeout, async {
+                    rx.wait_for(Option::is_some)
+                        .await
+                        .ok()
+                        .and_then(|bytes| bytes.clone())
+                });
+                let maybe_bytes = tokio::select! {
+                    () = tx.closed() => {
+                        stream_cancel.cancel();
+                        return Ok(None);
+                    }
+                    () = stream_cancel.cancelled() => return Ok(None),
+                    res = wait_fut => match res {
+                        Ok(Some(bytes)) if bytes.len() == expected_block_len => Some(bytes),
+                        Ok(_) => None,
+                        Err(_) => return Err(ServeError::Http(format!(
+                            "chunk fetch timed out after {fetch_timeout:?} at offset {block_start}"
+                        ))),
+                    }
+                };
+                if let Some(bytes) = maybe_bytes {
+                    return Ok(Some(bytes));
+                }
+            }
+            BlockFetchSlot::Leader(leader) => {
+                let fetch_fut = with_block_deadline(
+                    block_deadline,
+                    fetch_timeout,
+                    reader.read_range(block_start, expected_block_len, stream_cancel),
+                );
+                let fetched = tokio::select! {
+                    () = tx.closed() => {
+                        stream_cancel.cancel();
+                        return Ok(None);
+                    }
+                    res = fetch_fut => match res {
+                        Ok(Ok(bytes)) => bytes,
+                        Ok(Err(err)) => return Err(ServeError::Engine(err)),
+                        Err(_) => return Err(ServeError::Http(format!(
+                            "chunk fetch timed out after {fetch_timeout:?} at offset {block_start}"
+                        ))),
+                    }
+                };
+                if fetched.len() != expected_block_len {
+                    return Err(ServeError::Engine(EngineError::Integrity(format!(
+                        "short upstream read at offset {block_start}: expected {expected_block_len} bytes, got {}",
+                        fetched.len()
+                    ))));
+                }
+                leader.complete(fetched.clone());
+                return Ok(Some(fetched));
+            }
+        }
+    }
+}
+
 async fn stream_range_slice(
     range: ByteRange,
     reader: &ServeMediaRangeReader,
@@ -121,12 +251,10 @@ async fn stream_range_slice(
     tx: &mpsc::Sender<Result<Frame<Bytes>, ServeError>>,
     stream_cancel: &CancelToken,
 ) -> Result<(), ServeError> {
-    let (dialog_id, message_id) = (reader.entry().dialog_id, reader.entry().message_id);
     let total_size = reader.total_size();
     let target_end = range.end_inclusive + 1;
     let mut cursor = range.start;
     let chunk_limit = state.config.limits.stream_chunk_bytes.max(1024);
-    let fetch_timeout = state.config.timeouts.chunk_fetch_timeout;
 
     while cursor < target_end {
         if stream_cancel.is_cancelled() || tx.is_closed() {
@@ -138,80 +266,17 @@ async fn stream_range_slice(
         let block_end = block_start.saturating_add(BLOCK_SIZE).min(total_size);
         let expected_block_len = (block_end - block_start) as usize;
 
-        let block_deadline = tokio::time::Instant::now().checked_add(fetch_timeout);
-        let block_bytes = loop {
-            match state.cache.acquire_block_slot(
-                dialog_id,
-                message_id,
-                block_start,
-                expected_block_len,
-            ) {
-                BlockFetchSlot::Cached(cached) => break cached,
-                BlockFetchSlot::Waiter(mut rx) => {
-                    let wait_inner = async {
-                        rx.wait_for(Option::is_some)
-                            .await
-                            .ok()
-                            .and_then(|bytes| bytes.clone())
-                    };
-                    let wait_fut = async {
-                        match block_deadline {
-                            Some(deadline) => tokio::time::timeout_at(deadline, wait_inner).await,
-                            None => tokio::time::timeout(fetch_timeout, wait_inner).await,
-                        }
-                    };
-                    let maybe_bytes = tokio::select! {
-                        () = tx.closed() => {
-                            stream_cancel.cancel();
-                            return Ok(());
-                        }
-                        () = stream_cancel.cancelled() => {
-                            return Ok(());
-                        }
-                        res = wait_fut => match res {
-                            Ok(Some(bytes)) if bytes.len() == expected_block_len => Some(bytes),
-                            Ok(_) => None,
-                            Err(_) => return Err(ServeError::Http(format!(
-                                "chunk fetch timed out after {fetch_timeout:?} at offset {block_start}"
-                            ))),
-                        }
-                    };
-                    if let Some(bytes) = maybe_bytes {
-                        break bytes;
-                    }
-                }
-                BlockFetchSlot::Leader(leader) => {
-                    let read_inner =
-                        reader.read_range(block_start, expected_block_len, stream_cancel);
-                    let fetch_fut = async {
-                        match block_deadline {
-                            Some(deadline) => tokio::time::timeout_at(deadline, read_inner).await,
-                            None => tokio::time::timeout(fetch_timeout, read_inner).await,
-                        }
-                    };
-                    let fetched = tokio::select! {
-                        () = tx.closed() => {
-                            stream_cancel.cancel();
-                            return Ok(());
-                        }
-                        res = fetch_fut => match res {
-                            Ok(Ok(bytes)) => bytes,
-                            Ok(Err(err)) => return Err(ServeError::Engine(err)),
-                            Err(_) => return Err(ServeError::Http(format!(
-                                "chunk fetch timed out after {fetch_timeout:?} at offset {block_start}"
-                            ))),
-                        }
-                    };
-                    if fetched.len() != expected_block_len {
-                        return Err(ServeError::Engine(EngineError::Integrity(format!(
-                            "short upstream read at offset {block_start}: expected {expected_block_len} bytes, got {}",
-                            fetched.len()
-                        ))));
-                    }
-                    leader.complete(fetched.clone());
-                    break fetched;
-                }
-            }
+        let Some(block_bytes) = fetch_or_coalesce_block(
+            block_start,
+            expected_block_len,
+            reader,
+            state,
+            tx,
+            stream_cancel,
+        )
+        .await?
+        else {
+            return Ok(());
         };
 
         let rel_start = (cursor - block_start) as usize;

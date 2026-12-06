@@ -18,14 +18,10 @@ tdl-protocol.workspace = true
 tdl-storage.workspace = true
 
 bytes.workspace = true
-futures-util.workspace = true
 http.workspace = true
-http-body.workspace = true
-http-body-util.workspace = true
 httpdate.workspace = true
 hyper.workspace = true
 hyper-util.workspace = true
-percent-encoding.workspace = true
 sha2.workspace = true
 subtle.workspace = true
 thiserror.workspace = true

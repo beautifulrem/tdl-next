@@ -1,32 +1,31 @@
 use http::HeaderValue;
-use percent_encoding::{AsciiSet, CONTROLS, utf8_percent_encode};
 use tdl_core::is_bidi_control;
 
 const MAX_DISPOSITION_FILENAME_BYTES: usize = 255;
 
-/// RFC 5987 `attr-char` safe set: `NON_ALPHANUMERIC` excluding `!#$&+-.^_`|~`.
-const RFC5987_ENCODE_SET: &AsciiSet = &CONTROLS
-    .add(b' ')
-    .add(b'"')
-    .add(b'%')
-    .add(b'\'')
-    .add(b'(')
-    .add(b')')
-    .add(b'*')
-    .add(b',')
-    .add(b'/')
-    .add(b':')
-    .add(b';')
-    .add(b'<')
-    .add(b'=')
-    .add(b'>')
-    .add(b'?')
-    .add(b'@')
-    .add(b'[')
-    .add(b'\\')
-    .add(b']')
-    .add(b'{')
-    .add(b'}');
+/// RFC 5987 §3.2.1 `attr-char`: ASCII alphanumerics plus `!#$&+-.^_`|~`.
+fn is_rfc5987_attr_char(b: u8) -> bool {
+    b.is_ascii_alphanumeric()
+        || matches!(
+            b,
+            b'!' | b'#' | b'$' | b'&' | b'+' | b'-' | b'.' | b'^' | b'_' | b'`' | b'|' | b'~'
+        )
+}
+
+fn encode_rfc5987(input: &str) -> String {
+    const HEX: &[u8; 16] = b"0123456789ABCDEF";
+    let mut out = String::with_capacity(input.len());
+    for b in input.bytes() {
+        if is_rfc5987_attr_char(b) {
+            out.push(b as char);
+        } else {
+            out.push('%');
+            out.push(HEX[(b >> 4) as usize] as char);
+            out.push(HEX[(b & 0x0f) as usize] as char);
+        }
+    }
+    out
+}
 
 fn cap_filename_utf8(name: String, max_bytes: usize) -> String {
     if name.len() <= max_bytes {
@@ -106,7 +105,7 @@ pub(crate) fn content_disposition_attachment(raw_name: &str) -> HeaderValue {
             .chars()
             .map(|ch| if ch.is_ascii() { ch } else { '_' })
             .collect();
-        let encoded = utf8_percent_encode(&clean_utf8, RFC5987_ENCODE_SET).to_string();
+        let encoded = encode_rfc5987(&clean_utf8);
         format!("attachment; filename=\"{ascii_safe}\"; filename*=UTF-8''{encoded}")
     };
 
@@ -115,24 +114,7 @@ pub(crate) fn content_disposition_attachment(raw_name: &str) -> HeaderValue {
 }
 
 fn is_rfc9110_tchar(b: u8) -> bool {
-    b.is_ascii_alphanumeric()
-        || matches!(
-            b,
-            b'!' | b'#'
-                | b'$'
-                | b'%'
-                | b'&'
-                | b'\''
-                | b'*'
-                | b'+'
-                | b'-'
-                | b'.'
-                | b'^'
-                | b'_'
-                | b'`'
-                | b'|'
-                | b'~'
-        )
+    is_rfc5987_attr_char(b) || matches!(b, b'%' | b'\'' | b'*')
 }
 
 fn is_rfc9110_token(s: &str) -> bool {

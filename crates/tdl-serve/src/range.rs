@@ -64,62 +64,10 @@ pub(crate) fn parse_range_header(
         if idx == cap {
             return RangeOutcome::Unsatisfiable;
         }
-        let p = part.trim();
-        let Some((start_s, end_s)) = p.split_once('-') else {
-            return RangeOutcome::Unsatisfiable;
-        };
-
-        match (start_s.is_empty(), end_s.is_empty()) {
-            (true, true) => {
-                // `bytes=-` is malformed.
-                return RangeOutcome::Unsatisfiable;
-            }
-            (true, false) => {
-                // Suffix byte range: `bytes=-suffix`
-                let Some(suffix_len) = parse_ascii_u64(end_s) else {
-                    return RangeOutcome::Unsatisfiable;
-                };
-                if suffix_len > 0 {
-                    let take = suffix_len.min(total_size);
-                    let start = total_size - take;
-                    let end_inclusive = total_size - 1;
-                    satisfiable.push(ByteRange {
-                        start,
-                        end_inclusive,
-                    });
-                }
-            }
-            (false, true) => {
-                // Open-ended byte range: `bytes=start-`
-                let Some(start) = parse_ascii_u64(start_s) else {
-                    return RangeOutcome::Unsatisfiable;
-                };
-                if start < total_size {
-                    satisfiable.push(ByteRange {
-                        start,
-                        end_inclusive: total_size - 1,
-                    });
-                }
-            }
-            (false, false) => {
-                // Closed-end byte range: `bytes=start-end`
-                let Some(start) = parse_ascii_u64(start_s) else {
-                    return RangeOutcome::Unsatisfiable;
-                };
-                let Some(end_raw) = parse_ascii_u64(end_s) else {
-                    return RangeOutcome::Unsatisfiable;
-                };
-                if start > end_raw {
-                    return RangeOutcome::Unsatisfiable;
-                }
-                if start < total_size {
-                    let end_inclusive = end_raw.min(total_size - 1);
-                    satisfiable.push(ByteRange {
-                        start,
-                        end_inclusive,
-                    });
-                }
-            }
+        match parse_single_range_spec(part.trim(), total_size) {
+            Err(()) => return RangeOutcome::Unsatisfiable,
+            Ok(Some(range)) => satisfiable.push(range),
+            Ok(None) => {}
         }
     }
 
@@ -137,6 +85,48 @@ pub(crate) fn parse_range_header(
                 return RangeOutcome::Unsatisfiable;
             }
             RangeOutcome::Multiple(satisfiable)
+        }
+    }
+}
+
+/// Parses one comma-separated `Range` spec: returns `Err(())` if syntactically invalid,
+/// `Ok(None)` if syntactically valid but unsatisfiable against `total_size`, or `Ok(Some(range))`.
+fn parse_single_range_spec(spec: &str, total_size: u64) -> Result<Option<ByteRange>, ()> {
+    let (start_s, end_s) = spec.split_once('-').ok_or(())?;
+    match (start_s.is_empty(), end_s.is_empty()) {
+        // `bytes=-` is malformed.
+        (true, true) => Err(()),
+        // Suffix byte range: `bytes=-suffix`
+        (true, false) => {
+            let suffix_len = parse_ascii_u64(end_s).ok_or(())?;
+            if suffix_len == 0 {
+                return Ok(None);
+            }
+            let take = suffix_len.min(total_size);
+            Ok(Some(ByteRange {
+                start: total_size - take,
+                end_inclusive: total_size - 1,
+            }))
+        }
+        // Open-ended byte range: `bytes=start-`
+        (false, true) => {
+            let start = parse_ascii_u64(start_s).ok_or(())?;
+            Ok((start < total_size).then_some(ByteRange {
+                start,
+                end_inclusive: total_size - 1,
+            }))
+        }
+        // Closed-end byte range: `bytes=start-end`
+        (false, false) => {
+            let start = parse_ascii_u64(start_s).ok_or(())?;
+            let end_raw = parse_ascii_u64(end_s).ok_or(())?;
+            if start > end_raw {
+                return Err(());
+            }
+            Ok((start < total_size).then_some(ByteRange {
+                start,
+                end_inclusive: end_raw.min(total_size - 1),
+            }))
         }
     }
 }

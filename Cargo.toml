@@ -69,7 +69,6 @@ rustls-native-certs = "0.8"
 rustls-pki-types = "1"
 tokio-socks = "0.5"
 tokio-util = { version = "0.7.20", default-features = false }
-futures-util = "0.3"
 async-trait = "0.1"
 
 # Crypto, framing & math
@@ -108,12 +107,10 @@ tar = { version = "0.4.46", default-features = false }
 zip = { version = "9.8", default-features = false, features = ["deflate-flate2"] }
 ring = "0.17"
 http = "1"
-http-body = "1"
 http-body-util = "0.1"
 httpdate = "1"
 hyper = { version = "1", features = ["http1", "server"] }
 hyper-util = { version = "0.1", features = ["tokio"] }
-percent-encoding = "2.3"
 subtle = "2.6"
 
 # CLI, TUI & inline progress rendering
