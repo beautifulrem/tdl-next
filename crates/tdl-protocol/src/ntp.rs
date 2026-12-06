@@ -136,9 +136,13 @@ fn ntp_timestamp_to_unix_ms(tx_secs: u32, tx_frac: u32) -> Result<u64, ProtocolE
     }
     let tx_secs_u64 = u64::from(tx_secs);
     let server_unix_secs = if (tx_secs & 0x8000_0000) != 0 {
-        tx_secs_u64.checked_sub(NTP_TO_UNIX_SECONDS).ok_or_else(|| {
-            ProtocolError::ProtocolViolation(format!("pre-epoch NTP transmit timestamp {tx_secs}"))
-        })?
+        tx_secs_u64
+            .checked_sub(NTP_TO_UNIX_SECONDS)
+            .ok_or_else(|| {
+                ProtocolError::ProtocolViolation(format!(
+                    "pre-epoch NTP transmit timestamp {tx_secs}"
+                ))
+            })?
     } else {
         (1u64 << 32) + tx_secs_u64 - NTP_TO_UNIX_SECONDS
     };
@@ -373,7 +377,9 @@ mod tests {
         assert_eq!(interleaved, vec![v6_a, v4_a, v6_b]);
 
         // Bind a blackhole socket (never replies) and a working mock NTP server.
-        let blackhole = UdpSocket::bind("127.0.0.1:0").await.expect("bind blackhole");
+        let blackhole = UdpSocket::bind("127.0.0.1:0")
+            .await
+            .expect("bind blackhole");
         let blackhole_addr = blackhole.local_addr().expect("blackhole addr");
         let srv = UdpSocket::bind("127.0.0.1:0").await.expect("bind ntp");
         let srv_addr = srv.local_addr().expect("ntp addr");

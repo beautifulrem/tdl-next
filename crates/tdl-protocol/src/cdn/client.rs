@@ -817,12 +817,7 @@ mod tests {
             .return_cdn_sender(pool_key.clone(), gen1.generation, sender_gen1_b)
             .await;
         assert_eq!(
-            client
-                .cdn_senders
-                .lock()
-                .await
-                .get(&pool_key)
-                .map(Vec::len),
+            client.cdn_senders.lock().await.get(&pool_key).map(Vec::len),
             Some(1)
         );
 
