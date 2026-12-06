@@ -268,3 +268,75 @@ fn aggregate_bytes_clamp_overreported_task_to_its_total() {
         "over-reported bytes must not mask the idle task: {head:?}"
     );
 }
+
+#[test]
+fn settled_failed_renders_error_header_and_evicts_failed_rows_during_batch() {
+    let mut state = InlineProgressState::default();
+    let failed_id = TransferId::new();
+    let (added, prog) = sample_task(failed_id, "broken.bin", 0, 2048, 0);
+    state.apply_event(added, false);
+    state.apply_event(prog, false);
+    let running_id = TransferId::new();
+    let (added, prog) = sample_task(running_id, "active.bin", 1024, 2048, 512);
+    state.apply_event(added, false);
+    state.apply_event(prog, false);
+
+    // Transition first task to Failed while second task is still running.
+    let log = state.apply_event(
+        EngineEvent::TaskStateChanged {
+            task_id: failed_id,
+            from: Some(TransferState::Running),
+            to: TransferState::Failed,
+            reason: Some("network error".into()),
+            at_ms: 2000,
+        },
+        false,
+    );
+    assert!(
+        log.is_some(),
+        "failed task should scroll into permanent log"
+    );
+
+    let area = InlineArea::new(90, 6);
+    let opts = InlineRenderOptions {
+        color: false,
+        debug: false,
+        disable_progress_ps: true,
+    };
+    let mid_lines = format_buffer_lines(&render_inline_to_buffer(&state, area, &opts), false);
+    assert!(
+        mid_lines.iter().any(|l| l.contains("active.bin")),
+        "running task must remain visible: {mid_lines:?}"
+    );
+    assert!(
+        !mid_lines.iter().any(|l| l.contains("broken.bin")),
+        "already-failed task must not stay pinned in live viewport: {mid_lines:?}"
+    );
+
+    // Once the remaining task completes and the batch settles, header must show `✗`,
+    // total bytes (not `0 B/s`), and no stray task/footer rows.
+    state.apply_event(
+        EngineEvent::TaskStateChanged {
+            task_id: running_id,
+            from: Some(TransferState::Running),
+            to: TransferState::Completed,
+            reason: None,
+            at_ms: 3000,
+        },
+        false,
+    );
+    state.settled = true;
+    let settled_lines = format_buffer_lines(&render_inline_to_buffer(&state, area, &opts), false);
+    assert!(
+        settled_lines[0].starts_with("✗ 1/2"),
+        "expected error summary header, got {settled_lines:?}"
+    );
+    assert!(
+        !settled_lines[0].contains("/s"),
+        "settled summary should show total bytes, not rate: {settled_lines:?}"
+    );
+    assert!(
+        settled_lines[1..].iter().all(|l| l.trim().is_empty()),
+        "settled summary must not retain live task or footer rows: {settled_lines:?}"
+    );
+}

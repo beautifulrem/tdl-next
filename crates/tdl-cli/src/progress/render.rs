@@ -110,6 +110,12 @@ fn state_ink(state: TransferState) -> Ink {
     }
 }
 
+/// Returns true once a task is no longer live in the inline viewport (completed, canceled,
+/// or failed — all three are scrolled up into the permanent log by `on_task_state_changed`).
+const fn is_done_state(state: TransferState) -> bool {
+    state.is_terminal() || matches!(state, TransferState::Failed)
+}
+
 /// Aggregated progress over all tracked tasks; the header row and the finished-check
 /// both read from this so they never disagree.
 struct Totals {
@@ -151,7 +157,7 @@ impl Totals {
             total_bytes,
             done_bytes,
             total_rate,
-            finished: state.settled && total_tasks > 0 && tasks().all(|t| t.state.is_terminal()),
+            finished: state.settled && total_tasks > 0 && tasks().all(|t| is_done_state(t.state)),
             pct: percent(
                 done_bytes,
                 total_bytes,
@@ -285,12 +291,12 @@ pub fn render_inline_to_buffer(
         let mut active: Vec<&TaskProgressSnapshot> = state
             .tasks
             .values()
-            .filter(|t| !t.state.is_terminal())
+            .filter(|t| !is_done_state(t.state))
             .collect();
         if active.is_empty() {
             active = state.tasks.values().collect();
         }
-        active.sort_by_key(|t| (t.state.is_terminal(), std::cmp::Reverse(t.updated_at_ms)));
+        active.sort_by_key(|t| (is_done_state(t.state), std::cmp::Reverse(t.updated_at_ms)));
 
         let overflow = active.len().saturating_sub(remaining_rows);
         let display_count = if overflow > 0 && remaining_rows > 1 {
