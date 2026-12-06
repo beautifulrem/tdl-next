@@ -340,3 +340,82 @@ fn settled_failed_renders_error_header_and_evicts_failed_rows_during_batch() {
         "settled summary must not retain live task or footer rows: {settled_lines:?}"
     );
 }
+
+#[test]
+fn settled_canceled_and_paused_render_accurate_status_without_stale_rate() {
+    let area = InlineArea::new(90, 6);
+    let opts = InlineRenderOptions {
+        color: false,
+        debug: true,
+        disable_progress_ps: true,
+    };
+
+    // 1) Settled Canceled batch must show `⊘` (never green `✓`) and drop task/footer rows.
+    let mut canceled = InlineProgressState::default();
+    let cid = TransferId::new();
+    let (added, prog) = sample_task(cid, "fwd.bin", 512, 2048, 1024);
+    canceled.apply_event(added, true);
+    canceled.apply_event(prog, true);
+    canceled.apply_event(
+        EngineEvent::TaskStateChanged {
+            task_id: cid,
+            from: Some(TransferState::Running),
+            to: TransferState::Canceled,
+            reason: Some("canceled".into()),
+            at_ms: 2000,
+        },
+        true,
+    );
+    canceled.settled = true;
+    let c_lines = format_buffer_lines(&render_inline_to_buffer(&canceled, area, &opts), false);
+    assert!(
+        c_lines[0].starts_with("⊘ 0/1"),
+        "canceled batch must show ⊘, got {c_lines:?}"
+    );
+    assert!(
+        c_lines[1..].iter().all(|l| l.trim().is_empty()),
+        "settled canceled batch must clear rows and debug footer: {c_lines:?}"
+    );
+
+    // 2) Settled Paused batch must show `‖` (not a spinner), drop debug footer, and clear
+    //    stale live rate and ETA from the paused task row.
+    let mut paused = InlineProgressState::default();
+    let pid = TransferId::new();
+    let (added, prog) = sample_task(pid, "big.mp4", 1024, 2048, 4 * 1024 * 1024);
+    paused.apply_event(added, true);
+    paused.apply_event(prog, true);
+    paused.apply_event(
+        EngineEvent::TaskStateChanged {
+            task_id: pid,
+            from: Some(TransferState::Running),
+            to: TransferState::Paused,
+            reason: Some("paused".into()),
+            at_ms: 2000,
+        },
+        true,
+    );
+    paused.settled = true;
+    let p_lines = format_buffer_lines(&render_inline_to_buffer(&paused, area, &opts), false);
+    assert!(
+        p_lines[0].starts_with("‖ 0/1"),
+        "paused batch must show ‖ header, got {p_lines:?}"
+    );
+    assert!(
+        !p_lines[0].contains("/s"),
+        "settled paused header must not show rate: {p_lines:?}"
+    );
+    let task_line = p_lines
+        .iter()
+        .find(|l| l.contains("big.mp4"))
+        .expect("paused row stays visible");
+    assert!(
+        !task_line.contains("/s") && !task_line.contains("12s"),
+        "paused task row must not show stale live speed or ETA: {task_line:?}"
+    );
+    assert!(
+        !p_lines
+            .iter()
+            .any(|l| l.to_ascii_lowercase().contains("debug")),
+        "settled paused batch must clear debug footer: {p_lines:?}"
+    );
+}

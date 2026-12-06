@@ -238,6 +238,10 @@ impl InlineProgressState {
             if to == TransferState::Completed && snap.total_bytes > 0 {
                 snap.bytes_done = snap.total_bytes;
             }
+            if to != TransferState::Running {
+                snap.bytes_per_sec = 0;
+                snap.eta_seconds = None;
+            }
         }
         let name = self
             .labels

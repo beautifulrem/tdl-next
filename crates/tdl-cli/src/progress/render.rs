@@ -116,16 +116,25 @@ const fn is_done_state(state: TransferState) -> bool {
     state.is_terminal() || matches!(state, TransferState::Failed)
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SettledStatus {
+    Active,
+    Ok,
+    Failed,
+    Paused,
+    Canceled,
+}
+
 /// Aggregated progress over all tracked tasks; the header row and the finished-check
 /// both read from this so they never disagree.
 struct Totals {
     total_tasks: usize,
     done_tasks: usize,
-    failed: bool,
     total_bytes: u64,
     done_bytes: u64,
     total_rate: u64,
-    finished: bool,
+    status: SettledStatus,
+    all_logged: bool,
     pct: u64,
 }
 
@@ -150,14 +159,30 @@ impl Totals {
             .filter(|t| t.state == TransferState::Running)
             .map(|t| t.bytes_per_sec)
             .sum();
+        let all_logged = total_tasks > 0 && tasks().all(|t| is_done_state(t.state));
+        let status = if state.settled && total_tasks > 0 {
+            if tasks().any(|t| t.state == TransferState::Failed) {
+                SettledStatus::Failed
+            } else if tasks().any(|t| t.state == TransferState::Paused) {
+                SettledStatus::Paused
+            } else if tasks().any(|t| t.state == TransferState::Canceled) {
+                SettledStatus::Canceled
+            } else if tasks().all(|t| t.state == TransferState::Completed) {
+                SettledStatus::Ok
+            } else {
+                SettledStatus::Canceled
+            }
+        } else {
+            SettledStatus::Active
+        };
         Self {
             total_tasks,
             done_tasks,
-            failed: tasks().any(|t| t.state == TransferState::Failed),
             total_bytes,
             done_bytes,
             total_rate,
-            finished: state.settled && total_tasks > 0 && tasks().all(|t| is_done_state(t.state)),
+            status,
+            all_logged,
             pct: percent(
                 done_bytes,
                 total_bytes,
@@ -196,14 +221,16 @@ fn footer_lines(
 
 /// Header: spinner, file count, overall bar, percent, speed, and time left.
 fn header_row(state: &InlineProgressState, totals: &Totals, width: usize) -> Row {
-    let (finished, failed) = (totals.finished, totals.failed);
+    let finished = totals.status != SettledStatus::Active;
     let pct = totals.pct;
     let mut head = Row::default();
-    let (glyph, ink) = match (finished, failed) {
-        (true, false) => ("✓", Ink::Ok),
-        (true, true) => ("✗", Ink::Err),
+    let (glyph, ink) = match totals.status {
+        SettledStatus::Ok => ("✓", Ink::Ok),
+        SettledStatus::Failed => ("✗", Ink::Err),
+        SettledStatus::Paused => ("‖", Ink::Warn),
+        SettledStatus::Canceled => ("⊘", Ink::Dim),
         // The spinner drifts along the brand gradient while work is in flight.
-        _ => (
+        SettledStatus::Active => (
             brand::spinner(state.frame),
             Ink::grad(((state.frame % 40) as f32 / 20.0 - 1.0).abs()),
         ),
@@ -280,8 +307,12 @@ pub fn render_inline_to_buffer(
     let mut footer = footer_lines(state, opts, height);
     rows[0] = header_row(state, &totals, width).fit(width);
 
-    // Once everything settles the files are already logged above; keep just the summary.
-    let remaining_rows = if totals.finished {
+    // Once everything settles and every task has been logged above, keep just the summary.
+    // Diagnostics sit right under the rows they describe and leave whenever the command settles.
+    if state.settled {
+        footer.clear();
+    }
+    let remaining_rows = if state.settled && totals.all_logged {
         0
     } else {
         height.saturating_sub(1 + footer.len())
@@ -324,10 +355,6 @@ pub fn render_inline_to_buffer(
         }
     }
 
-    // Diagnostics sit right under the rows they describe and leave with the transfer.
-    if totals.finished {
-        footer.clear();
-    }
     let footer_start = used.min(height.saturating_sub(footer.len()));
     for (idx, text) in footer.into_iter().enumerate() {
         let mut row = Row::default();
@@ -357,10 +384,12 @@ fn task_row(label: &str, snap: &TaskProgressSnapshot, width: usize, frame: u64) 
     }
     suffix.push(&format!("  {pct:>3}%"), None);
     if width >= 40 {
-        suffix.push(
-            &format!("  {:>11}", format_rate(snap.bytes_per_sec)),
-            Some(Ink::Dim),
-        );
+        let rate = match snap.state {
+            TransferState::Running => format_rate(snap.bytes_per_sec),
+            TransferState::Paused => "paused".to_string(),
+            _ => String::new(),
+        };
+        suffix.push(&format!("  {rate:>11}"), Some(Ink::Dim));
     }
     if width >= 56 {
         let eta = snap
