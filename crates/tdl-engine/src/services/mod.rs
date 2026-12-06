@@ -58,6 +58,18 @@ pub(crate) fn format_jsonl<T: serde::Serialize>(
     Ok(out)
 }
 
+/// Emits a warning notice if any messages were skipped because they were deleted.
+pub(crate) fn emit_deleted_messages_notice(engine: &EngineHandle, skipped: usize, ids: &[String]) {
+    if skipped == 0 {
+        return;
+    }
+    engine.bus().emit(crate::events::EngineEvent::LogNotice {
+        level: crate::events::NoticeLevel::Warn,
+        task_id: None,
+        message: deleted_messages_notice(skipped, ids),
+    });
+}
+
 /// The user-facing notice for messages skipped because they were deleted, capping the id
 /// list at a five-item preview (`a, b, c, d, e ... and N more`) so long deletions do not
 /// flood the log.

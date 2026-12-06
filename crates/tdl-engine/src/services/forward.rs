@@ -127,13 +127,7 @@ pub(crate) async fn submit_forward(
     let mut summary = ForwardSummary::default();
     let units = collect_forward_units(engine, &opts, source_specs, &mut summary, &cancel).await?;
 
-    if summary.skipped_deleted > 0 {
-        engine.bus().emit(EngineEvent::LogNotice {
-            level: NoticeLevel::Warn,
-            task_id: None,
-            message: super::deleted_messages_notice(summary.skipped_deleted, &summary.deleted_ids),
-        });
-    }
+    super::emit_deleted_messages_notice(engine, summary.skipped_deleted, &summary.deleted_ids);
 
     let base_mode = if edited_caption.is_some() {
         ForwardMode::Clone
@@ -522,7 +516,6 @@ async fn stage_and_upload_item(
     if let Some(ref med) = msg.media {
         up_handle.descriptor.video_meta = med.video_meta;
         up_handle.descriptor.audio_meta = med.audio_meta.clone();
-        up_handle.descriptor.nosound_video = false;
     }
     Ok(up_handle.descriptor)
 }
@@ -538,54 +531,64 @@ async fn clone_media_via_staging(
 ) -> Result<(), EngineError> {
     // Protected or re-upload fallback: stage inside `config.app.data_dir/staging` with RAII Drop cleanup.
     let staging_root = engine.config().app.data_dir.join("staging");
-    let staging_error = |e| EngineError::from_io_with_path(staging_root.display().to_string(), e);
-    std::fs::create_dir_all(&staging_root).map_err(staging_error)?;
-    let mut builder = tempfile::Builder::new();
-    builder.prefix("clone_");
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt as _;
-        builder.permissions(std::fs::Permissions::from_mode(0o700));
-    }
-    let staging = builder.tempdir_in(&staging_root).map_err(staging_error)?;
-
-    for (chunk_offset, chunk) in media_msgs.chunks(MAX_GROUP_SIZE).enumerate() {
-        let mut descriptors = Vec::with_capacity(chunk.len());
-        for (local_idx, m) in chunk.iter().enumerate() {
-            if cancel.is_cancelled() {
-                return Err(EngineError::Canceled);
-            }
-            let idx = start_index + chunk_offset * MAX_GROUP_SIZE + local_idx;
-            descriptors.push(
-                stage_and_upload_item(
-                    engine,
-                    opts,
-                    m,
-                    idx,
-                    staging.path(),
-                    target.edited_caption,
-                    cancel,
-                )
-                .await?,
-            );
+    let staging = tokio::task::spawn_blocking(move || {
+        let staging_error =
+            |e| EngineError::from_io_with_path(staging_root.display().to_string(), e);
+        std::fs::create_dir_all(&staging_root).map_err(staging_error)?;
+        let mut builder = tempfile::Builder::new();
+        builder.prefix("clone_");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            builder.permissions(std::fs::Permissions::from_mode(0o700));
         }
-        consolidate_album_captions(&mut descriptors, |d| {
-            (&mut d.caption, &mut d.caption_entities)
-        });
+        builder.tempdir_in(&staging_root).map_err(staging_error)
+    })
+    .await
+    .map_err(|e| EngineError::Io(format!("create clone staging dir task panicked: {e}")))??;
 
-        let req = SendMediaRequest {
-            target: target.peer.clone(),
-            reply_to_msg_id: None,
-            reply_to_topic_id: target.topic_id,
-            silent: opts.silent,
-            items: descriptors,
-        };
-        let batch_ids =
-            retry_on_flood(engine, cancel, || engine.backend().send_media(req.clone())).await?;
-        sent_ids.extend(batch_ids);
+    let res: Result<(), EngineError> = async {
+        for (chunk_offset, chunk) in media_msgs.chunks(MAX_GROUP_SIZE).enumerate() {
+            let mut descriptors = Vec::with_capacity(chunk.len());
+            for (local_idx, m) in chunk.iter().enumerate() {
+                if cancel.is_cancelled() {
+                    return Err(EngineError::Canceled);
+                }
+                let idx = start_index + chunk_offset * MAX_GROUP_SIZE + local_idx;
+                descriptors.push(
+                    stage_and_upload_item(
+                        engine,
+                        opts,
+                        m,
+                        idx,
+                        staging.path(),
+                        target.edited_caption,
+                        cancel,
+                    )
+                    .await?,
+                );
+            }
+            consolidate_album_captions(&mut descriptors, |d| {
+                (&mut d.caption, &mut d.caption_entities)
+            });
+
+            let req = SendMediaRequest {
+                target: target.peer.clone(),
+                reply_to_msg_id: None,
+                reply_to_topic_id: target.topic_id,
+                silent: opts.silent,
+                items: descriptors,
+            };
+            let batch_ids =
+                retry_on_flood(engine, cancel, || engine.backend().send_media(req.clone())).await?;
+            sent_ids.extend(batch_ids);
+        }
+        Ok(())
     }
+    .await;
 
-    Ok(())
+    let _ = tokio::task::spawn_blocking(move || drop(staging)).await;
+    res
 }
 
 fn resolve_cloned_text(

@@ -16,7 +16,7 @@ use tokio::task::JoinSet;
 use crate::CancelToken;
 use crate::engine::{DestCollisionKey, EngineHandle, dest_collision_key};
 use crate::error::EngineError;
-use crate::events::{EngineEvent, NoticeLevel};
+use crate::events::EngineEvent;
 use crate::scheduler::{KernelDownloadRequest, KernelDownloadResult, now_unix_ms};
 use crate::services::{ext_filters, matches_ext_filters, media_display_name};
 use crate::takeout::TakeoutLease;
@@ -245,13 +245,7 @@ async fn execute_download_plan(
     let (planned, mut first_err) =
         plan_download_items(engine, plan_ctx.opts, candidates, &mut summary).await?;
 
-    if summary.skipped_deleted > 0 {
-        engine.bus().emit(EngineEvent::LogNotice {
-            level: NoticeLevel::Warn,
-            task_id: None,
-            message: super::deleted_messages_notice(summary.skipped_deleted, &summary.deleted_ids),
-        });
-    }
+    super::emit_deleted_messages_notice(engine, summary.skipped_deleted, &summary.deleted_ids);
 
     run_download_batch(
         engine,
