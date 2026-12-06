@@ -184,7 +184,7 @@ impl TuiApp {
             ),
             KeyCode::Char('Q') => self.open_sign_in(
                 AuthModal::QrLogin {
-                    login_url: String::new(),
+                    login_url: Redacted::new(String::new()),
                     expires_unix: 0,
                     status: "Starting QR login…".to_string(),
                 },
@@ -215,6 +215,16 @@ impl TuiApp {
                 None
             }
             KeyCode::Char('L') if self.active_view == TuiView::Accounts => {
+                if self.switching_from.is_some() {
+                    self.set_status(
+                        false,
+                        &format!(
+                            "Still switching to '{}'; try again once it has loaded",
+                            self.active_namespace
+                        ),
+                    );
+                    return None;
+                }
                 let ns = self
                     .filtered_accounts()
                     .get(self.accounts_selected)
@@ -580,15 +590,23 @@ mod tests {
         assert!(!modal_dbg.contains("super-secret-passcode"));
         assert!(modal_dbg.contains("[REDACTED]"));
 
+        let qr_modal = AuthModal::QrLogin {
+            login_url: Redacted::new("tg://login?token=SECRET_QR_TOKEN".to_string()),
+            expires_unix: 1_800_000_000,
+            status: "waiting".to_string(),
+        };
+        let qr_dbg = format!("{qr_modal:?}");
+        assert!(!qr_dbg.contains("SECRET_QR_TOKEN"));
+        assert!(qr_dbg.contains("[REDACTED]"));
+
         let cmd = UiCommand::ImportTdata {
             req_id: 1,
             path: Some(PathBuf::from("/tmp/tdata")),
-            passcode: Redacted::new(b"super-secret-passcode".to_vec()),
+            passcode: Redacted::new("super-secret-passcode".to_string()),
             account_index: Some(0),
         };
         let cmd_dbg = format!("{cmd:?}");
         assert!(!cmd_dbg.contains("super-secret-passcode"));
-        assert!(!cmd_dbg.contains("115, 117, 112"));
         assert!(cmd_dbg.contains("[REDACTED]"));
     }
 
@@ -930,14 +948,14 @@ mod tests {
         match press(&mut app, KeyCode::Enter) {
             Some(UiCommand::ImportTdata { path, passcode, .. }) => {
                 assert_eq!(path, Some(PathBuf::from("a")));
-                assert_eq!(passcode.as_slice(), b"xy");
+                assert_eq!(passcode.as_str(), "xy");
             }
             other => panic!("expected the typed path and passcode, got {other:?}"),
         }
 
         for modal in [
             AuthModal::QrLogin {
-                login_url: "tg://login?token=AQ".to_string(),
+                login_url: Redacted::new("tg://login?token=AQ".to_string()),
                 expires_unix: 1,
                 status: "waiting".to_string(),
             },
@@ -1047,7 +1065,7 @@ mod tests {
         assert!(!app.auth_pending());
         assert!(matches!(
             app.auth_modal.as_ref(),
-            Some(AuthModal::QrLogin { login_url, .. }) if login_url == "tg://login?token=fresh"
+            Some(AuthModal::QrLogin { login_url, .. }) if login_url.as_str() == "tg://login?token=fresh"
         ));
     }
 
@@ -1062,7 +1080,7 @@ mod tests {
         let _ = app.switch_namespace(target.clone());
         assert!(app.switching_from.is_some());
 
-        for ch in ['c', 'Q', 'i'] {
+        for ch in ['c', 'Q', 'i', 'L'] {
             let cmd = app.handle_key(key(KeyCode::Char(ch)));
             assert!(
                 !matches!(

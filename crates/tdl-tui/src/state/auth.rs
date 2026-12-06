@@ -4,7 +4,6 @@ use zeroize::Zeroize as _;
 
 use super::TuiApp;
 use super::types::{AuthModal, Redacted};
-use crate::text::sanitize_single_line;
 
 impl TuiApp {
     /// Whether an interactive auth step is currently awaiting a worker reply.
@@ -37,8 +36,9 @@ impl TuiApp {
         match &mut self.auth_modal {
             Some(AuthModal::CodeInput { code, .. }) => code.zeroize(),
             Some(AuthModal::PasswordInput { password, .. }) => password.zeroize(),
+            Some(AuthModal::TdataImport { passcode, .. }) => passcode.zeroize(),
             Some(AuthModal::QrLogin { status, .. }) => {
-                *status = sanitize_single_line(&message);
+                *status = "QR sign-in failed — press Enter to retry".to_string();
             }
             _ => {}
         }
@@ -49,6 +49,7 @@ impl TuiApp {
         if self.auth_req != Some(req_id) {
             return;
         }
+        self.settle_auth_req(req_id);
         if matches!(self.auth_modal, Some(AuthModal::PhoneInput { .. })) {
             self.auth_input_required(
                 AuthModal::CodeInput {
@@ -68,6 +69,7 @@ impl TuiApp {
         if self.auth_req != Some(req_id) {
             return;
         }
+        self.settle_auth_req(req_id);
         if matches!(self.auth_modal, Some(AuthModal::CodeInput { .. })) {
             self.auth_input_required(
                 AuthModal::PasswordInput {
@@ -79,11 +81,16 @@ impl TuiApp {
         }
     }
 
+    pub(crate) fn clear_auth_modal(&mut self) {
+        self.auth_modal = None;
+        self.auth_req = None;
+        self.qr_poll_token = 0;
+        self.qr_cache = None;
+    }
+
     pub(super) fn apply_auth_completed(&mut self, info: AuthSessionInfo) {
         if info.namespace == self.active_namespace {
-            self.auth_req = None;
-            self.qr_poll_token = 0;
-            self.auth_modal = None;
+            self.clear_auth_modal();
             self.dialogs_error = None;
         }
         self.set_status(
@@ -113,9 +120,7 @@ impl TuiApp {
 
     pub(super) fn apply_tdata_imported(&mut self, outcome: TdataImportOutcome) {
         if outcome.session.namespace == self.active_namespace {
-            self.auth_req = None;
-            self.qr_poll_token = 0;
-            self.auth_modal = None;
+            self.clear_auth_modal();
             self.dialogs_error = None;
         }
         self.set_status(
@@ -131,9 +136,7 @@ impl TuiApp {
     pub(super) fn apply_qr_step(&mut self, req_id: u64, step: QrStepOutcome) {
         if let QrStepOutcome::Success(info) = step {
             if info.namespace == self.active_namespace {
-                self.auth_req = None;
-                self.qr_poll_token = 0;
-                self.auth_modal = None;
+                self.clear_auth_modal();
                 self.dialogs_error = None;
             }
             self.set_status(
@@ -160,13 +163,14 @@ impl TuiApp {
             } => {
                 self.show_help = false;
                 self.auth_modal = Some(AuthModal::QrLogin {
-                    login_url: login_url.as_str().to_string(),
+                    login_url: Redacted::from(login_url),
                     expires_unix,
                     status: "Waiting for scan (press Enter to poll, Esc to cancel)".to_string(),
                 });
             }
             QrStepOutcome::PasswordRequired(challenge) => {
                 self.qr_poll_token = 0;
+                self.qr_cache = None;
                 self.show_help = false;
                 self.auth_modal = Some(AuthModal::PasswordInput {
                     challenge,
@@ -190,9 +194,13 @@ impl TuiApp {
             self.qr_cache = None;
             return;
         }
-        if self.qr_cache.as_ref().is_none_or(|(u, _)| u != login_url) {
+        if self
+            .qr_cache
+            .as_ref()
+            .is_none_or(|(u, _)| u.as_str() != login_url)
+        {
             let lines = crate::ui::qr_render_lines(login_url);
-            self.qr_cache = Some((login_url.to_string(), lines));
+            self.qr_cache = Some((Redacted::new(login_url.to_string()), lines));
         }
     }
 

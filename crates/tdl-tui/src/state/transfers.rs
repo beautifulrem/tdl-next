@@ -2,9 +2,9 @@ use std::collections::HashMap;
 use std::time::{Duration, Instant};
 
 use tdl_core::{TransferState, TransferTask};
-use tdl_engine::EngineEvent;
+use tdl_engine::{EngineEvent, TaskProgressSnapshot};
 
-use super::types::{RateLimitRecord, queued_progress, stored_progress};
+use super::types::{RateLimitRecord, stored_progress};
 use super::{MAX_RATE_LIMIT_EVENTS, TuiApp};
 
 impl TuiApp {
@@ -49,9 +49,9 @@ impl TuiApp {
                 total_bytes,
                 destination: _,
             } => {
-                self.live_snapshots
-                    .entry(task_id)
-                    .or_insert_with(|| queued_progress(task_id, namespace, kind, total_bytes));
+                self.live_snapshots.entry(task_id).or_insert_with(|| {
+                    TaskProgressSnapshot::queued(task_id, namespace, kind, total_bytes, 0)
+                });
             }
             EngineEvent::TaskStateChanged {
                 task_id, to, at_ms, ..

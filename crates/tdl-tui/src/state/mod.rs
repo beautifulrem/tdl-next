@@ -103,7 +103,7 @@ pub struct TuiApp {
     fx_completed: bool,
     /// Cached Unicode QR code rows for the current `AuthModal::QrLogin` URL so rendering
     /// does not re-encode the matrix every tick.
-    qr_cache: Option<(String, Vec<String>)>,
+    qr_cache: Option<(Redacted<String>, Vec<String>)>,
 
     /// The namespace a switch left, until the switched namespace confirms. Meanwhile
     /// un-namespaced telemetry from the previous engine is suppressed and further switches
@@ -206,11 +206,8 @@ impl TuiApp {
         self.dialogs_loading = loading_dialogs;
         self.dialogs_error = None;
         self.chats_focus = ChatsPaneFocus::ChatsList;
-        self.auth_modal = None;
-        self.auth_req = None;
-        self.qr_poll_token = 0;
+        self.clear_auth_modal();
         self.fx_completed = false;
-        self.qr_cache = None;
         self.pool_telemetry = DcPoolTelemetry::default();
         self.ntp_offset_ms = None;
         self.doctor_report = None;
@@ -487,10 +484,7 @@ impl TuiApp {
             } => {
                 self.active_namespace = active_namespace;
                 self.dialogs_loading = false;
-                self.auth_modal = None;
-                self.auth_req = None;
-                self.qr_poll_token = 0;
-                self.qr_cache = None;
+                self.clear_auth_modal();
                 self.set_status(true, &message);
             }
             WorkerUpdate::LoggedOut(summary) => {
@@ -857,6 +851,39 @@ mod tests {
         let banner = app.status.as_ref().expect("banner");
         assert!(banner.is_error);
         assert_eq!(banner.message, "Login failed: invalid login code");
+
+        // TdataImport passcode is also cleared on AuthFailed.
+        app.auth_modal = Some(AuthModal::TdataImport {
+            path: "/tmp/tdata".to_string(),
+            passcode: Redacted::new("wrong-pass".to_string()),
+            editing_passcode: true,
+            inspection: None,
+            selected_account: 0,
+        });
+        let tdata_req = app.begin_auth_req();
+        app.apply_worker_update(WorkerUpdate::AuthFailed {
+            namespace: Namespace::default(),
+            req_id: tdata_req,
+            message: "tdata import failed: wrong passcode".to_string(),
+        });
+        match &app.auth_modal {
+            Some(AuthModal::TdataImport { passcode, .. }) => {
+                assert!(passcode.is_empty(), "wrong tdata passcode must be cleared");
+            }
+            other => panic!("expected TdataImport modal, got {other:?}"),
+        }
+
+        // Mismatched modal state must still settle auth_req so input is not stuck.
+        let mismatched_req = app.begin_auth_req();
+        app.apply_worker_update(WorkerUpdate::AuthCodeSent {
+            namespace: Namespace::default(),
+            req_id: mismatched_req,
+            token: tdl_protocol::CodeToken {
+                phone: "+1000".to_string(),
+                phone_code_hash: "h".to_string(),
+            },
+        });
+        assert!(!app.auth_pending());
     }
 
     #[test]
@@ -919,8 +946,13 @@ mod tests {
                 id,
                 TaskProgressSnapshot {
                     state,
-                    updated_at_ms: 500,
-                    ..types::queued_progress(id, Namespace::default(), TransferKind::Download, 1024)
+                    ..TaskProgressSnapshot::queued(
+                        id,
+                        Namespace::default(),
+                        TransferKind::Download,
+                        1024,
+                        500,
+                    )
                 },
             );
         }

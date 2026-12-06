@@ -37,7 +37,7 @@ fn input_line(
 
 pub(super) fn render_auth_modal(frame: &mut Frame<'_>, app: &mut TuiApp, area: Rect) {
     if let Some(AuthModal::QrLogin { login_url, .. }) = app.auth_modal.as_ref() {
-        let url = login_url.clone();
+        let url = crate::state::Redacted::clone(login_url);
         app.ensure_qr_lines(&url);
     }
     let Some(ref modal_state) = app.auth_modal else {
@@ -59,7 +59,8 @@ pub(super) fn render_auth_modal(frame: &mut Frame<'_>, app: &mut TuiApp, area: R
     let w = usize::from(modal_w.saturating_sub(4)).max(1);
     let ns = sanitize_single_line(app.active_namespace.as_str());
 
-    let (title, mut lines, hints) = build_modal_body(app, modal_state, qr_rows, qr_fits, w);
+    let (title, mut lines, hints) =
+        build_modal_body(app, modal_state, qr_rows, qr_fits, w, area.height);
 
     if let Some(banner) = app.status.as_ref().filter(|b| b.is_error) {
         lines.push(Line::default());
@@ -92,6 +93,7 @@ fn build_modal_body(
     qr_rows: &[String],
     qr_fits: bool,
     w: usize,
+    area_height: u16,
 ) -> (
     &'static str,
     Vec<Line<'static>>,
@@ -174,6 +176,7 @@ fn build_modal_body(
             inspection.as_ref(),
             *selected_account,
             w,
+            area_height,
         ),
     }
 }
@@ -241,6 +244,7 @@ fn build_tdata_modal_body(
     inspection: Option<&tdl_engine::TdataInspection>,
     selected_account: usize,
     w: usize,
+    area_height: u16,
 ) -> (
     &'static str,
     Vec<Line<'static>>,
@@ -266,8 +270,12 @@ fn build_tdata_modal_body(
     }
     if let Some(insp) = inspection {
         lines.push(Line::default());
-        for (idx, acc) in insp.accounts.iter().enumerate() {
-            let picked = idx == selected_account;
+        let max_accounts = usize::from(area_height.saturating_sub(11)).max(1);
+        let (start, end) =
+            super::visible_window(selected_account, insp.accounts.len(), max_accounts);
+        for (idx, acc) in insp.accounts[start..end].iter().enumerate() {
+            let abs_idx = start + idx;
+            let picked = abs_idx == selected_account;
             lines.push(Line::from(vec![
                 Span::styled(if picked { "● " } else { "○ " }, theme.accent),
                 Span::styled(

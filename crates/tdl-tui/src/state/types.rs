@@ -3,7 +3,7 @@ use std::ops::{Deref, DerefMut};
 use std::path::PathBuf;
 
 use ratatui::layout::Rect;
-use tdl_core::{Namespace, TransferId, TransferKind, TransferState, TransferTask};
+use tdl_core::{Namespace, TransferId, TransferTask};
 use tdl_engine::{
     AccountSummary, AuthSessionInfo, DcPoolTelemetry, DoctorReport, EngineEvent, EngineSnapshot,
     LogoutSummary, QrStepOutcome, RateLimitKind, TaskProgressSnapshot, TdataImportOutcome,
@@ -34,6 +34,17 @@ impl<T: Zeroize> Redacted<T> {
     /// Wraps a secret value so it is zeroized on drop and redacted in debug output.
     pub fn new(value: T) -> Self {
         Self(Zeroizing::new(value))
+    }
+
+    /// Unwraps the inner [`Zeroizing`] container without cloning.
+    pub fn into_inner(self) -> Zeroizing<T> {
+        self.0
+    }
+}
+
+impl<T: Zeroize> From<Zeroizing<T>> for Redacted<T> {
+    fn from(value: Zeroizing<T>) -> Self {
+        Self(value)
     }
 }
 
@@ -77,7 +88,7 @@ pub enum AuthModal {
         password: Redacted<String>,
     },
     QrLogin {
-        login_url: String,
+        login_url: Redacted<String>,
         expires_unix: i32,
         status: String,
     },
@@ -273,7 +284,7 @@ pub enum UiCommand {
     ImportTdata {
         req_id: u64,
         path: Option<PathBuf>,
-        passcode: Redacted<Vec<u8>>,
+        passcode: Redacted<String>,
         account_index: Option<u32>,
     },
     Logout(Option<Namespace>),
@@ -454,41 +465,17 @@ pub(crate) fn task_label(id: TransferId) -> String {
     format!("task-{}", &id.to_string()[..8])
 }
 
-/// Progress for a task the engine has not reported on yet: queued, nothing moving.
-pub(crate) fn queued_progress(
-    task_id: TransferId,
-    namespace: Namespace,
-    kind: TransferKind,
-    total_bytes: u64,
-) -> TaskProgressSnapshot {
-    TaskProgressSnapshot {
-        task_id,
-        namespace,
-        kind,
-        state: TransferState::Queued,
-        bytes_done: 0,
-        total_bytes,
-        chunks_done: 0,
-        total_chunks: 0,
-        bytes_per_sec: 0,
-        eta_seconds: None,
-        active_workers: 0,
-        target_workers: 0,
-        updated_at_ms: 0,
-    }
-}
-
 /// Progress read off a stored task, for a transfer this engine is not running.
 pub(crate) fn stored_progress(task: &TransferTask) -> TaskProgressSnapshot {
     TaskProgressSnapshot {
         state: task.state,
         bytes_done: task.bitmap.completed_bytes(),
-        updated_at_ms: task.updated_at_ms,
-        ..queued_progress(
+        ..TaskProgressSnapshot::queued(
             task.id,
             task.namespace.clone(),
             task.kind,
             task.bitmap.total_size(),
+            task.updated_at_ms,
         )
     }
 }

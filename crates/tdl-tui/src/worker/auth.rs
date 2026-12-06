@@ -160,12 +160,12 @@ impl Worker {
         &mut self,
         req_id: u64,
         path: Option<PathBuf>,
-        passcode: Redacted<Vec<u8>>,
+        passcode: Redacted<String>,
         account_index: Option<u32>,
     ) -> ControlFlow<()> {
         let opts = TdataImportOptions {
             desktop_path: path,
-            passcode: zeroize::Zeroizing::new(String::from_utf8_lossy(&passcode).into_owned()),
+            passcode: passcode.into_inner(),
             account_index,
             user_id: None,
             logout_desktop: false,

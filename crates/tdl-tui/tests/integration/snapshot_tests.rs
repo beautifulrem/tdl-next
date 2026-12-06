@@ -1213,7 +1213,7 @@ fn qr_modal_renders_scannable_qr_and_countdown() {
         .expect("time")
         .as_secs() as i32;
     app.auth_modal = Some(tdl_tui::AuthModal::QrLogin {
-        login_url: "tg://login?token=TESTTOKEN".to_string(),
+        login_url: tdl_tui::Redacted::new("tg://login?token=TESTTOKEN".to_string()),
         expires_unix: now + 30,
         status: "Waiting for scan".to_string(),
     });

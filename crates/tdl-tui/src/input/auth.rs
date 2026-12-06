@@ -45,9 +45,7 @@ impl TuiApp {
 
     pub(super) fn handle_auth_modal_key(&mut self, key: KeyEvent) -> Option<UiCommand> {
         if key.code == KeyCode::Esc {
-            self.auth_modal = None;
-            self.auth_req = None;
-            self.qr_poll_token = 0;
+            self.clear_auth_modal();
             return None;
         }
         if self.auth_pending() {
@@ -194,7 +192,7 @@ fn handle_tdata_modal_key(
             Some(UiCommand::ImportTdata {
                 req_id,
                 path: p,
-                passcode: Redacted::new(passcode.as_bytes().to_vec()),
+                passcode: passcode.clone(),
                 account_index: acc_idx,
             })
         }
