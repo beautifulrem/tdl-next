@@ -2,7 +2,6 @@ use std::process::ExitCode;
 
 use tdl_core::CoreError;
 use tdl_engine::EngineError;
-use tdl_protocol::ProtocolError;
 #[cfg(feature = "serve")]
 use tdl_serve::ServeError;
 use tdl_storage::StorageError;
@@ -69,9 +68,6 @@ pub enum CliError {
     #[error(transparent)]
     Storage(#[from] StorageError),
 
-    #[error(transparent)]
-    Protocol(#[from] ProtocolError),
-
     #[cfg(feature = "serve")]
     #[error(transparent)]
     Serve(#[from] ServeError),
@@ -92,12 +88,8 @@ impl CliError {
             Self::Usage(_) => CliExit::Usage,
             Self::General(_) => CliExit::General,
             Self::Engine(err) => engine_error_exit(err, interrupted_signal),
-            // A missing secret means the namespace is not logged in; the engine has no
-            // notion of that and reports it as NotFound.
-            Self::Storage(StorageError::SecretNotFound(_)) => CliExit::Auth,
             Self::Core(err) => core_error_exit(err),
             Self::Storage(err) => storage_error_exit(err),
-            Self::Protocol(err) => protocol_error_exit(err),
             #[cfg(feature = "serve")]
             Self::Serve(err) => match err {
                 ServeError::Engine(e) => engine_error_exit(e, interrupted_signal),
@@ -127,10 +119,6 @@ impl CliError {
     pub fn is_connection_failure(&self) -> bool {
         match self {
             Self::Engine(EngineError::Protocol(_)) => true,
-            Self::Protocol(err) => matches!(
-                err,
-                ProtocolError::TransientDisconnect(_) | ProtocolError::ProxyError(_)
-            ),
             #[cfg(feature = "serve")]
             Self::Serve(ServeError::Engine(EngineError::Protocol(_))) => true,
             _ => false,
@@ -182,38 +170,10 @@ fn core_error_exit(err: &CoreError) -> CliExit {
 fn storage_error_exit(err: &StorageError) -> CliExit {
     match err {
         StorageError::Domain(c) => core_error_exit(c),
+        // A missing secret means the namespace is not logged in; the engine has no
+        // notion of that and reports it as NotFound.
         StorageError::SecretNotFound(_) => CliExit::Auth,
         _ => CliExit::Storage,
-    }
-}
-
-fn protocol_error_exit(err: &ProtocolError) -> CliExit {
-    match err {
-        ProtocolError::FloodWait { .. }
-        | ProtocolError::DcFloodWait { .. }
-        | ProtocolError::SlowmodeWait { .. }
-        | ProtocolError::TakeoutInitDelay { .. }
-        | ProtocolError::FileMigrate { .. }
-        | ProtocolError::PhoneMigrate { .. }
-        | ProtocolError::NetworkMigrate { .. }
-        | ProtocolError::UserMigrate { .. }
-        | ProtocolError::FileReferenceExpired
-        | ProtocolError::CdnRedirect(_)
-        | ProtocolError::ProxyError(_)
-        | ProtocolError::TransientDisconnect(_)
-        | ProtocolError::ProtocolViolation(_) => CliExit::Network,
-        ProtocolError::CdnHashMismatch { .. } | ProtocolError::NotFound(_) => CliExit::Integrity,
-        ProtocolError::PermissionDenied(_)
-        | ProtocolError::ForwardsRestricted
-        | ProtocolError::DropAuthorForbidden => CliExit::Storage,
-        ProtocolError::AuthKeyDuplicated
-        | ProtocolError::SignUpRequired
-        | ProtocolError::PasswordRequired { .. }
-        | ProtocolError::InvalidCode
-        | ProtocolError::InvalidPassword { .. } => CliExit::Auth,
-        ProtocolError::InvalidChunkSpec(_)
-        | ProtocolError::InvalidLink(_)
-        | ProtocolError::InvalidInput(_) => CliExit::Usage,
     }
 }
 
@@ -232,7 +192,6 @@ mod tests {
     use super::{CliError, CliExit};
     use tdl_core::{CoreError, TransferId, TransferState};
     use tdl_engine::EngineError;
-    use tdl_protocol::{CdnRedirectInfo, ProtocolError};
     use tdl_storage::StorageError;
 
     #[test]
@@ -294,67 +253,6 @@ mod tests {
         table
     }
 
-    fn protocol_table() -> Vec<(ProtocolError, CliExit)> {
-        use CliExit::{Auth, Integrity, Network, Storage, Usage};
-        let redirect = CdnRedirectInfo {
-            dc_id: 1,
-            file_token: Vec::new(),
-            encryption_key: [0; 32],
-            encryption_iv: [0; 16],
-            file_hashes: Vec::new(),
-            location: None,
-        };
-        vec![
-            (
-                ProtocolError::FloodWait {
-                    seconds: 1,
-                    premium: false,
-                },
-                Network,
-            ),
-            (
-                ProtocolError::DcFloodWait {
-                    dc_id: 1,
-                    seconds: 1,
-                    premium: false,
-                },
-                Network,
-            ),
-            (ProtocolError::SlowmodeWait { seconds: 1 }, Network),
-            (ProtocolError::FileMigrate { dc_id: 1 }, Network),
-            (ProtocolError::PhoneMigrate { dc_id: 1 }, Network),
-            (ProtocolError::NetworkMigrate { dc_id: 1 }, Network),
-            (ProtocolError::UserMigrate { dc_id: 1 }, Network),
-            (ProtocolError::FileReferenceExpired, Network),
-            (ProtocolError::CdnRedirect(Box::new(redirect)), Network),
-            // A CDN chunk whose SHA-256 does not match is an integrity failure.
-            (
-                ProtocolError::CdnHashMismatch {
-                    offset: 0,
-                    limit: 1,
-                },
-                Integrity,
-            ),
-            (ProtocolError::AuthKeyDuplicated, Auth),
-            (ProtocolError::TakeoutInitDelay { seconds: 1 }, Network),
-            (ProtocolError::SignUpRequired, Auth),
-            (ProtocolError::PasswordRequired { hint: None }, Auth),
-            (ProtocolError::InvalidCode, Auth),
-            (ProtocolError::InvalidPassword { hint: None }, Auth),
-            (ProtocolError::InvalidChunkSpec(s()), Usage),
-            (ProtocolError::InvalidLink(s()), Usage),
-            (ProtocolError::ProxyError(s()), Network),
-            (ProtocolError::TransientDisconnect(s()), Network),
-            (ProtocolError::PermissionDenied(s()), Storage),
-            (ProtocolError::ForwardsRestricted, Storage),
-            (ProtocolError::DropAuthorForbidden, Storage),
-            (ProtocolError::NotFound(s()), Integrity),
-            // An unclassified HTTP 400 RPC error: the server rejected the input.
-            (ProtocolError::InvalidInput(s()), Usage),
-            (ProtocolError::ProtocolViolation(s()), Network),
-        ]
-    }
-
     fn engine_table() -> Vec<(EngineError, CliExit)> {
         use CliExit::{Auth, General, Integrity, Network, Storage, Usage};
         vec![
@@ -406,7 +304,6 @@ mod tests {
         ];
         table.extend(core_table().into_iter().map(|(e, c)| (e.into(), c)));
         table.extend(storage_table().into_iter().map(|(e, c)| (e.into(), c)));
-        table.extend(protocol_table().into_iter().map(|(e, c)| (e.into(), c)));
         table.extend(engine_table().into_iter().map(|(e, c)| (e.into(), c)));
         #[cfg(feature = "serve")]
         {
