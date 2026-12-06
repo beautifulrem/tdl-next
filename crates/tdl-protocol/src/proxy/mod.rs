@@ -4,6 +4,7 @@ use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 use tokio::net::TcpListener;
+use tokio::sync::Semaphore;
 use tokio::task::{JoinHandle, JoinSet};
 use url::Url;
 use zeroize::{Zeroize as _, Zeroizing};
@@ -123,6 +124,11 @@ impl ProxyConfig {
             .ok_or_else(|| ProtocolError::ProxyError("proxy URL missing host".to_string()))?
             .trim_matches(['[', ']'])
             .to_string();
+        if host.is_empty() {
+            return Err(ProtocolError::ProxyError(
+                "proxy URL missing host".to_string(),
+            ));
+        }
         let username = if parsed.username().is_empty() {
             None
         } else {
@@ -229,18 +235,29 @@ impl LoopbackSocksBridge {
             .local_addr()
             .map_err(|e| ProtocolError::ProxyError(format!("bridge local_addr failed: {e}")))?;
 
+        const MAX_BRIDGE_TUNNELS: usize = 256;
+
         let shared_cfg = Arc::new(config);
         let auth_user = username.clone();
         let auth_pass = password.clone();
         let timeout_opt = connect_timeout.filter(|d| !d.is_zero());
+        let tunnel_sem = Arc::new(Semaphore::new(MAX_BRIDGE_TUNNELS));
         let task = tokio::spawn(async move {
             let mut tunnels = JoinSet::new();
             loop {
+                let permit = tokio::select! {
+                    p = Arc::clone(&tunnel_sem).acquire_owned() => match p {
+                        Ok(permit) => permit,
+                        Err(_) => break,
+                    },
+                    Some(_) = tunnels.join_next(), if !tunnels.is_empty() => continue,
+                };
                 tokio::select! {
                     accept_res = listener.accept() => {
                         let (inbound, _peer) = match accept_res {
                             Ok(conn) => conn,
                             Err(err) => {
+                                drop(permit);
                                 tracing::warn!(error = %err, "loopback SOCKS5 bridge accept failed");
                                 if !matches!(
                                     err.kind(),
@@ -259,10 +276,13 @@ impl LoopbackSocksBridge {
                         let u = auth_user.clone();
                         let p = auth_pass.clone();
                         tunnels.spawn(async move {
+                            let _permit = permit;
                             let _ = handle_socks5_client(inbound, &cfg, tls, &u, &p, timeout_opt).await;
                         });
                     }
-                    Some(_) = tunnels.join_next(), if !tunnels.is_empty() => {}
+                    Some(_) = tunnels.join_next(), if !tunnels.is_empty() => {
+                        drop(permit);
+                    }
                 }
             }
         });

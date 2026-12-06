@@ -73,12 +73,19 @@ pub fn parse_peer_url(input: &str) -> Result<LinkTarget, ProtocolError> {
     }
 }
 
+fn has_explicit_scheme(input: &str) -> bool {
+    let before_query = input.split(['?', '#']).next().unwrap_or(input);
+    before_query
+        .split_once("://")
+        .is_some_and(|(scheme, _)| !scheme.is_empty() && !scheme.contains('/'))
+}
+
 fn normalize_and_parse_url(input: &str, empty_msg: &str) -> Result<(String, Url), ProtocolError> {
     let trimmed = input.trim();
     if trimmed.is_empty() {
         return Err(ProtocolError::InvalidLink(empty_msg.to_string()));
     }
-    let normalized = if trimmed.contains("://") {
+    let normalized = if has_explicit_scheme(trimmed) {
         trimmed.to_string()
     } else {
         format!("https://{trimmed}")
@@ -139,6 +146,12 @@ struct TgQuery {
 
 fn parse_tg_query(url: &Url, raw: &str) -> Result<TgQuery, ProtocolError> {
     let host = validate_tg_authority(url, raw)?;
+    if !matches!(url.path(), "" | "/") {
+        return Err(ProtocolError::InvalidLink(format!(
+            "unexpected path '{}' in tg:// URI '{raw}'",
+            url.path()
+        )));
+    }
     let mut query = TgQuery {
         host,
         domain: None,
@@ -360,6 +373,11 @@ fn parse_positive<T>(val: &str, field: &str, raw: &str) -> Result<T, ProtocolErr
 where
     T: std::str::FromStr + PartialOrd + Default,
 {
+    if val.is_empty() || !val.bytes().all(|b| b.is_ascii_digit()) {
+        return Err(ProtocolError::InvalidLink(format!(
+            "invalid {field} '{val}' in '{raw}'"
+        )));
+    }
     let parsed: T = val
         .parse()
         .map_err(|_| ProtocolError::InvalidLink(format!("invalid {field} '{val}' in '{raw}'")))?;

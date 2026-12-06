@@ -87,6 +87,21 @@ fn debug_redacts_proxy_passwords() {
     assert!(!dbg_http.contains("hunter2secret"));
 }
 
+#[test]
+fn rejects_empty_host_proxy_urls() {
+    for bad in [
+        "socks5://",
+        "socks5:///foo",
+        "socks5h://",
+        "socks5h://:1080",
+    ] {
+        assert!(
+            ProxyConfig::from_url(bad).is_err(),
+            "expected empty-host proxy URL '{bad}' to be rejected"
+        );
+    }
+}
+
 #[tokio::test]
 async fn debug_redacts_loopback_bridge_password_and_connect_preserves_early_payload() {
     let bridge = LoopbackSocksBridge::start_with_timeout(

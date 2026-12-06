@@ -303,4 +303,15 @@ fn rejects_port_and_userinfo_and_supports_uppercase_tg_uris() {
         parse_peer_url("TG://PRIVATEPOST?channel=123").expect("uppercase peer TG://PRIVATEPOST"),
         LinkTarget::ChannelId(123)
     );
+
+    // Schemeless URL with `://` inside query string must still normalize to https://.
+    assert_eq!(
+        parse_link("t.me/durov/42?url=https://example.com").expect("schemeless query url"),
+        parse_link("https://t.me/durov/42").expect("explicit https")
+    );
+    // Reject extra path segments on tg:// URIs and leading '+' signs on numeric IDs.
+    assert!(parse_link("tg://resolve/extra?domain=durov&post=42").is_err());
+    assert!(parse_peer_url("tg://resolve/extra?domain=durov").is_err());
+    assert!(parse_link("https://t.me/durov/+42").is_err());
+    assert!(parse_link("tg://privatepost?channel=+123&post=4").is_err());
 }

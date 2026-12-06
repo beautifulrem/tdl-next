@@ -15,8 +15,12 @@ pub(crate) async fn query_ntp_offset_ms(
     server: &str,
     request_timeout: Duration,
 ) -> Result<i64, ProtocolError> {
-    let deadline = Instant::now() + request_timeout;
-    let targets = resolve_ntp_targets(server, request_timeout).await?;
+    let bounded_timeout = request_timeout.min(Duration::from_secs(60));
+    let now = Instant::now();
+    let deadline = now
+        .checked_add(bounded_timeout)
+        .unwrap_or_else(|| now + Duration::from_secs(60));
+    let targets = resolve_ntp_targets(server, bounded_timeout).await?;
     query_ntp_targets(&targets, deadline).await
 }
 
@@ -121,8 +125,10 @@ async fn query_ntp_addr(
     let tx_secs = u32::from_be_bytes([resp[40], resp[41], resp[42], resp[43]]);
     let tx_frac = u32::from_be_bytes([resp[44], resp[45], resp[46], resp[47]]);
     let server_ms = i128::from(ntp_timestamp_to_unix_ms(tx_secs, tx_frac)?);
-    let local_mid_ms = i128::from((t1_ms + t4_ms) / 2);
-    let offset = (server_ms - local_mid_ms) as i64;
+    let local_mid_ms = i128::from(t1_ms.midpoint(t4_ms));
+    let offset = i64::try_from(server_ms - local_mid_ms).map_err(|_| {
+        ProtocolError::ProtocolViolation("NTP clock offset out of i64 range".to_string())
+    })?;
     Ok(offset)
 }
 

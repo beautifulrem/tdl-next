@@ -128,6 +128,9 @@ impl TdlSession {
             } else {
                 guard.media_only_v4.insert(dc_id, addr);
             }
+            if let Some(key) = auth_key {
+                guard.media_only_auth_keys.insert(dc_id, key);
+            }
             return;
         }
 
