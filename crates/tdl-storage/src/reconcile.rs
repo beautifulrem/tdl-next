@@ -2,7 +2,7 @@ use std::fs::{File, Metadata};
 use std::io::{ErrorKind, Read};
 use std::path::Path;
 
-use tdl_core::{ChunkBitmap, TransferId, TransferKind, TransferState};
+use tdl_core::{ChunkBitmap, TransferId, TransferKind, TransferState, TransferTask};
 
 use crate::error::StorageError;
 use crate::fs_sec::symlink_metadata_stable;
@@ -33,93 +33,10 @@ pub(crate) async fn reconcile_storage(
         }
         report.inspected_tasks += 1;
 
-        if task.kind == TransferKind::Download {
-            let part_header_crc32 = storage
-                .get_bitmap_with_crc(task.id)
-                .await?
-                .and_then(|(_, crc)| crc);
-            let confirmed_empty = task.media.as_ref().and_then(|media| media.size) == Some(0);
-            let staging = task.staging_path.clone();
-            let dest = task.destination.clone();
-            let bitmap = task.bitmap.clone();
-
-            let inspection = tokio::task::spawn_blocking(move || {
-                inspect_download_paths(
-                    staging.as_deref(),
-                    dest.as_deref(),
-                    &bitmap,
-                    part_header_crc32,
-                    confirmed_empty,
-                )
-            })
-            .await
-            .map_err(|e| StorageError::Io(format!("reconcile inspection panicked: {e}")))?;
-
-            match inspection {
-                FsInspection::UnsafePath => {
-                    if task.state != TransferState::Failed {
-                        // Paused cannot fail directly; it goes through Queued.
-                        let via: &[TransferState] = if task.state == TransferState::Paused {
-                            &[TransferState::Queued]
-                        } else {
-                            &[]
-                        };
-                        storage
-                            .update_task_state_via(
-                                task.id,
-                                via,
-                                TransferState::Failed,
-                                Some("unsafe non-regular file at transfer path".to_string()),
-                                None,
-                                now_ms,
-                            )
-                            .await?;
-                    }
-                    storage
-                        .reset_bitmap(task.id, task.bitmap.total_size(), now_ms)
-                        .await?;
-                    report.failed_unsafe_paths.push(task.id);
-                    continue;
-                }
-                FsInspection::FinalizedComplete => {
-                    // Only Running can complete, and Failed can only be retried through Queued.
-                    let via: &[TransferState] = match task.state {
-                        TransferState::Running => &[],
-                        TransferState::Failed => &[TransferState::Queued, TransferState::Running],
-                        _ => &[TransferState::Running],
-                    };
-                    storage
-                        .update_task_state_via(
-                            task.id,
-                            via,
-                            TransferState::Completed,
-                            None,
-                            None,
-                            now_ms,
-                        )
-                        .await?;
-                    report.finalized_completed.push(task.id);
-                    continue;
-                }
-                FsInspection::ResetBitmap => {
-                    if task.state.is_active() {
-                        pause_interrupted(storage, &mut report, task.id, now_ms).await?;
-                    }
-                    storage
-                        .reset_bitmap(task.id, task.bitmap.total_size(), now_ms)
-                        .await?;
-                    report.bitmaps_reset.push(task.id);
-                    continue;
-                }
-                FsInspection::KeepBitmap => {
-                    if task.state.is_active() {
-                        pause_interrupted(storage, &mut report, task.id, now_ms).await?;
-                    }
-                    report.preserved_for_resume.push(task.id);
-                    continue;
-                }
-                FsInspection::NoBitmap => {}
-            }
+        if task.kind == TransferKind::Download
+            && reconcile_download_task(storage, &task, &mut report, now_ms).await?
+        {
+            continue;
         }
 
         if task.state.is_active() {
@@ -128,6 +45,93 @@ pub(crate) async fn reconcile_storage(
     }
 
     Ok(report)
+}
+
+async fn reconcile_download_task(
+    storage: &StorageHandle,
+    task: &TransferTask,
+    report: &mut ReconcileReport,
+    now_ms: i64,
+) -> Result<bool, StorageError> {
+    let part_header_crc32 = storage
+        .get_bitmap_with_crc(task.id)
+        .await?
+        .and_then(|(_, crc)| crc);
+    let confirmed_empty = task.media.as_ref().and_then(|media| media.size) == Some(0);
+    let staging = task.staging_path.clone();
+    let dest = task.destination.clone();
+    let bitmap = task.bitmap.clone();
+
+    let inspection = tokio::task::spawn_blocking(move || {
+        inspect_download_paths(
+            staging.as_deref(),
+            dest.as_deref(),
+            &bitmap,
+            part_header_crc32,
+            confirmed_empty,
+        )
+    })
+    .await
+    .map_err(|e| StorageError::Io(format!("reconcile inspection panicked: {e}")))?;
+
+    match inspection {
+        FsInspection::UnsafePath => {
+            if task.state != TransferState::Failed {
+                // Paused cannot fail directly; it goes through Queued.
+                let via: &[TransferState] = if task.state == TransferState::Paused {
+                    &[TransferState::Queued]
+                } else {
+                    &[]
+                };
+                storage
+                    .update_task_state_via(
+                        task.id,
+                        via,
+                        TransferState::Failed,
+                        Some("unsafe non-regular file at transfer path".to_string()),
+                        None,
+                        now_ms,
+                    )
+                    .await?;
+            }
+            storage
+                .reset_bitmap(task.id, task.bitmap.total_size(), now_ms)
+                .await?;
+            report.failed_unsafe_paths.push(task.id);
+            Ok(true)
+        }
+        FsInspection::FinalizedComplete => {
+            // Only Running can complete, and Failed can only be retried through Queued.
+            let via: &[TransferState] = match task.state {
+                TransferState::Running => &[],
+                TransferState::Failed => &[TransferState::Queued, TransferState::Running],
+                _ => &[TransferState::Running],
+            };
+            storage
+                .update_task_state_via(task.id, via, TransferState::Completed, None, None, now_ms)
+                .await?;
+            report.finalized_completed.push(task.id);
+            Ok(true)
+        }
+        FsInspection::ResetBitmap => {
+            if task.state.is_active() {
+                pause_interrupted(storage, report, task.id, now_ms).await?;
+            }
+            storage
+                .reset_bitmap(task.id, task.bitmap.total_size(), now_ms)
+                .await?;
+            report.bitmaps_reset.push(task.id);
+            Ok(true)
+        }
+        FsInspection::KeepBitmap => {
+            if task.state.is_active() {
+                pause_interrupted(storage, report, task.id, now_ms).await?;
+            }
+            report.preserved_for_resume.push(task.id);
+            Ok(true)
+        }
+        FsInspection::NoBitmap => Ok(false),
+    }
 }
 
 /// Pauses a still-active task as interrupted by the unexpected shutdown and records it.

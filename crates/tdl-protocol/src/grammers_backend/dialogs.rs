@@ -10,15 +10,16 @@ use crate::types::{
 };
 
 impl GrammersBackend {
-    pub(super) async fn list_dialogs_impl(&self) -> Result<Vec<DialogSummary>, ProtocolError> {
-        let handle = self.home_handle().await?;
-        let home_dc = self.session.home_dc_id();
-
+    async fn fetch_blocked_peers(
+        &self,
+        handle: &grammers_mtsender::SenderPoolHandle,
+        home_dc: i32,
+    ) -> Result<HashSet<(PeerIdKind, i64)>, ProtocolError> {
         let mut blocked_peers: HashSet<(PeerIdKind, i64)> = HashSet::new();
         let mut block_offset = 0i32;
         loop {
             let resp = invoke_dc_with_timeout(
-                &handle,
+                handle,
                 home_dc,
                 &tl::functions::contacts::GetBlocked {
                     my_stories_from: false,
@@ -47,6 +48,13 @@ impl GrammersBackend {
                 break;
             }
         }
+        Ok(blocked_peers)
+    }
+
+    pub(super) async fn list_dialogs_impl(&self) -> Result<Vec<DialogSummary>, ProtocolError> {
+        let handle = self.home_handle().await?;
+        let home_dc = self.session.home_dc_id();
+        let blocked_peers = self.fetch_blocked_peers(&handle, home_dc).await?;
 
         let mut out = Vec::new();
         let mut raw_dialogs_seen = 0usize;

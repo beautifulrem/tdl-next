@@ -55,6 +55,15 @@ async fn read_socks5_connect_request(
     expected_user: &str,
     expected_pass: &str,
 ) -> Result<String, ProtocolError> {
+    negotiate_socks5_auth(client, expected_user, expected_pass).await?;
+    read_socks5_target(client).await
+}
+
+async fn negotiate_socks5_auth(
+    client: &mut TcpStream,
+    expected_user: &str,
+    expected_pass: &str,
+) -> Result<(), ProtocolError> {
     // 1. SOCKS5 greeting: [VER=5, NMETHODS, METHODS...]
     let mut head = [0u8; 2];
     client
@@ -123,7 +132,10 @@ async fn read_socks5_connect_request(
         .write_all(&[0x01, 0x00])
         .await
         .map_err(|e| ProtocolError::ProxyError(format!("SOCKS5 auth ack write failed: {e}")))?;
+    Ok(())
+}
 
+async fn read_socks5_target(client: &mut TcpStream) -> Result<String, ProtocolError> {
     // 3. SOCKS5 CONNECT request: [VER=5, CMD=1, RSV=0, ATYP, DST.ADDR, DST.PORT]
     let mut req = [0u8; 4];
     client

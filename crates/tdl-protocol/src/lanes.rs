@@ -272,6 +272,114 @@ impl MediaLanePool {
         Ok(())
     }
 
+    /// Bootstraps a live foreign `media_only` DC (`PQInnerDataDc(dc = -dc_id)` + auth import),
+    /// returning the updated `(pinned_addr, is_media_only)` if it falls back to primary DC lanes.
+    async fn bootstrap_live_media_only(
+        &self,
+        dc_id: i32,
+        pinned_addr: SocketAddr,
+    ) -> Result<(SocketAddr, bool), ProtocolError> {
+        let _auth_guard = self.auth_locks.lock(dc_id).await;
+        if self.media_only_disabled.read().await.contains(&dc_id) {
+            return self.resolve_lane_addr(dc_id).await;
+        }
+        if self.media_auth_exported.read().await.contains(&dc_id) {
+            return Ok((pinned_addr, true));
+        }
+
+        let proxy_url = self.proxy_url.read().await.clone();
+        let probe_timeout = Some(capped(
+            self.config.backend.reconnect_timeout,
+            Duration::from_secs(10),
+        ));
+        let dh_res: Result<(), ProtocolError> = async {
+            if self.session.media_only_auth_key(dc_id).is_none() {
+                let key = generate_media_only_auth_key(
+                    pinned_addr,
+                    proxy_url.as_deref(),
+                    dc_id,
+                    probe_timeout,
+                )
+                .await?;
+                self.session.set_media_only_auth_key(dc_id, key);
+            }
+            Ok(())
+        }
+        .await;
+
+        let media_setup_res = match dh_res {
+            Err(e) => Err(e),
+            Ok(()) => {
+                // A failed export on the home DC is returned, not a reason to fall back.
+                let exported = self.export_authorization(dc_id).await?;
+                let first_lane = self.first_lane(dc_id, pinned_addr, true).await;
+                Self::import_authorization(&first_lane.handle, dc_id, exported, probe_timeout).await
+            }
+        };
+
+        match media_setup_res {
+            Ok(()) => {
+                self.media_auth_exported.write().await.insert(dc_id);
+                Ok((pinned_addr, true))
+            }
+            Err(err) => {
+                tracing::debug!(
+                    dc_id,
+                    %pinned_addr,
+                    error = %err,
+                    "live media_only DC setup failed; falling back to primary DC lanes"
+                );
+                if let Some(vec) = self.lanes.write().await.remove(&dc_id) {
+                    for lane in vec {
+                        lane.handle.quit();
+                    }
+                }
+                self.media_only_disabled.write().await.insert(dc_id);
+                self.resolve_lane_addr(dc_id).await
+            }
+        }
+    }
+
+    async fn select_or_spawn_lane(
+        &self,
+        dc_id: i32,
+        pinned_addr: SocketAddr,
+        is_media_only: bool,
+        max_lanes: usize,
+    ) -> LaneLease {
+        let mut map = self.lanes.write().await;
+        let vec = map.entry(dc_id).or_default();
+
+        // Reuse the least-loaded lane when it is idle or the DC is at its lane cap;
+        // otherwise open the next lane.
+        let least_loaded = vec
+            .iter()
+            .min_by_key(|l| l.in_flight.load(Ordering::Acquire))
+            .cloned();
+        let chosen = match least_loaded {
+            Some(best) if best.in_flight.load(Ordering::Acquire) == 0 || vec.len() >= max_lanes => {
+                best
+            }
+            _ => {
+                let lane = self
+                    .spawn_lane(dc_id, vec.len(), pinned_addr, is_media_only)
+                    .await;
+                vec.push(Arc::clone(&lane));
+                lane
+            }
+        };
+
+        // Reserve `in_flight` atomically before releasing `self.lanes.write()` so
+        // concurrent callers do not select the same idle lane (TOCTOU race).
+        LaneLease::new(
+            dc_id,
+            chosen.lane_index,
+            chosen.is_media_only,
+            chosen.session_id_tag,
+            Arc::clone(&chosen.in_flight),
+        )
+    }
+
     pub(crate) async fn acquire_lane(&self, dc_id: i32) -> Result<LaneLease, ProtocolError> {
         let max_lanes = self.config.backend.max_lanes_per_dc.max(1);
         let (mut pinned_addr, mut is_media_only) = self.resolve_lane_addr(dc_id).await?;
@@ -283,74 +391,11 @@ impl MediaLanePool {
                 .await?;
         }
 
-        // Live foreign `media_only` DC bootstrap: generate dedicated `PQInnerDataDc(dc = -dc_id)`
-        // auth_key + import authorization, falling back cleanly to primary DC lanes if `media_only`
-        // handshake or `SenderPool` init is rejected.
         if self.uses_live_media_keyspace(pinned_addr, is_media_only)
             && !self.media_auth_exported.read().await.contains(&dc_id)
         {
-            let _auth_guard = self.auth_locks.lock(dc_id).await;
-            if self.media_only_disabled.read().await.contains(&dc_id) {
-                (pinned_addr, is_media_only) = self.resolve_lane_addr(dc_id).await?;
-            } else if !self.media_auth_exported.read().await.contains(&dc_id) {
-                let proxy_url = self.proxy_url.read().await.clone();
-                let probe_timeout = Some(capped(
-                    self.config.backend.reconnect_timeout,
-                    Duration::from_secs(10),
-                ));
-
-                let dh_res: Result<(), ProtocolError> = async {
-                    if self.session.media_only_auth_key(dc_id).is_none() {
-                        let key = generate_media_only_auth_key(
-                            pinned_addr,
-                            proxy_url.as_deref(),
-                            dc_id,
-                            probe_timeout,
-                        )
-                        .await?;
-                        self.session.set_media_only_auth_key(dc_id, key);
-                    }
-                    Ok(())
-                }
-                .await;
-
-                let media_setup_res = match dh_res {
-                    Err(e) => Err(e),
-                    Ok(()) => {
-                        // A failed export on the home DC is returned, not a reason to fall back.
-                        let exported = self.export_authorization(dc_id).await?;
-                        let first_lane = self.first_lane(dc_id, pinned_addr, true).await;
-                        Self::import_authorization(
-                            &first_lane.handle,
-                            dc_id,
-                            exported,
-                            probe_timeout,
-                        )
-                        .await
-                    }
-                };
-
-                match media_setup_res {
-                    Ok(()) => {
-                        self.media_auth_exported.write().await.insert(dc_id);
-                    }
-                    Err(err) => {
-                        tracing::debug!(
-                            dc_id,
-                            %pinned_addr,
-                            error = %err,
-                            "live media_only DC setup failed; falling back to primary DC lanes"
-                        );
-                        if let Some(vec) = self.lanes.write().await.remove(&dc_id) {
-                            for lane in vec {
-                                lane.handle.quit();
-                            }
-                        }
-                        self.media_only_disabled.write().await.insert(dc_id);
-                        (pinned_addr, is_media_only) = self.resolve_lane_addr(dc_id).await?;
-                    }
-                }
-            }
+            (pinned_addr, is_media_only) =
+                self.bootstrap_live_media_only(dc_id, pinned_addr).await?;
         }
 
         // Primary-keyspace lanes on a foreign DC need the home authorization imported once:
@@ -366,43 +411,9 @@ impl MediaLanePool {
             }
         }
 
-        let lease = {
-            let mut map = self.lanes.write().await;
-            let vec = map.entry(dc_id).or_default();
-
-            // Reuse the least-loaded lane when it is idle or the DC is at its lane cap;
-            // otherwise open the next lane.
-            let least_loaded = vec
-                .iter()
-                .min_by_key(|l| l.in_flight.load(Ordering::Acquire))
-                .cloned();
-            let chosen = match least_loaded {
-                Some(best)
-                    if best.in_flight.load(Ordering::Acquire) == 0 || vec.len() >= max_lanes =>
-                {
-                    best
-                }
-                _ => {
-                    let lane = self
-                        .spawn_lane(dc_id, vec.len(), pinned_addr, is_media_only)
-                        .await;
-                    vec.push(Arc::clone(&lane));
-                    lane
-                }
-            };
-
-            // Reserve `in_flight` atomically before releasing `self.lanes.write()` so
-            // concurrent callers do not select the same idle lane (TOCTOU race).
-            LaneLease::new(
-                dc_id,
-                chosen.lane_index,
-                chosen.is_media_only,
-                chosen.session_id_tag,
-                Arc::clone(&chosen.in_flight),
-            )
-        };
-
-        Ok(lease)
+        Ok(self
+            .select_or_spawn_lane(dc_id, pinned_addr, is_media_only, max_lanes)
+            .await)
     }
 
     pub(crate) async fn invoke_on_lease<R: tl::RemoteCall>(

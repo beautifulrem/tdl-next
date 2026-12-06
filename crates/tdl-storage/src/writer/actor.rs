@@ -32,21 +32,61 @@ struct ChunkDoneUpdate {
     now_ms: i64,
 }
 
+#[derive(Default)]
+struct WriterState {
+    pending: HashMap<TransferId, PendingBitmap>,
+    pending_ops: usize,
+    flush_deadline: Option<Instant>,
+    consecutive_flush_errors: u32,
+    sidecar_ready: bool,
+}
+
+impl WriterState {
+    /// Flushes pending bitmaps and schedules an exponential backoff on failure.
+    fn flush_and_reschedule(
+        &mut self,
+        conn: &mut Connection,
+        cfg: &WriterConfig,
+    ) -> Result<(), StorageError> {
+        let res = flush_pending_bitmaps(
+            conn,
+            &mut self.pending,
+            &mut self.pending_ops,
+            cfg,
+            &mut self.sidecar_ready,
+        );
+        match &res {
+            Ok(()) => {
+                self.consecutive_flush_errors = 0;
+                self.flush_deadline = None;
+            }
+            Err(err) => {
+                self.consecutive_flush_errors = self.consecutive_flush_errors.saturating_add(1);
+                let backoff = next_flush_backoff(cfg.flush_interval, self.consecutive_flush_errors);
+                self.flush_deadline = Instant::now().checked_add(backoff);
+                tracing::warn!(
+                    consecutive_errors = self.consecutive_flush_errors,
+                    backoff_ms = backoff.as_millis() as u64,
+                    error = %err,
+                    "deferred chunk bitmap flush failed; backing off before retry"
+                );
+            }
+        }
+        res
+    }
+}
+
 pub(crate) fn run_writer_actor(
     rt: tokio::runtime::Handle,
     mut conn: Connection,
     mut rx: mpsc::Receiver<WriteCommand>,
     cfg: WriterConfig,
 ) {
-    let mut pending: HashMap<TransferId, PendingBitmap> = HashMap::new();
-    let mut pending_ops: usize = 0;
-    let mut flush_deadline = None;
-    let mut consecutive_flush_errors: u32 = 0;
-    let mut sidecar_ready = false;
+    let mut state = WriterState::default();
 
     loop {
-        let cmd = match flush_deadline {
-            Some(deadline) if !pending.is_empty() => {
+        let cmd = match state.flush_deadline {
+            Some(deadline) if !state.pending.is_empty() => {
                 let received = if Instant::now() < deadline {
                     rt.block_on(async { timeout_at(deadline, rx.recv()).await })
                         .ok()
@@ -56,15 +96,7 @@ pub(crate) fn run_writer_actor(
                 match received {
                     Some(cmd) => cmd,
                     None => {
-                        let _ = flush_and_reschedule(
-                            &mut conn,
-                            &mut pending,
-                            &mut pending_ops,
-                            &cfg,
-                            &mut sidecar_ready,
-                            &mut flush_deadline,
-                            &mut consecutive_flush_errors,
-                        );
+                        let _ = state.flush_and_reschedule(&mut conn, &cfg);
                         continue;
                     }
                 }
@@ -74,10 +106,10 @@ pub(crate) fn run_writer_actor(
         let Some(cmd) = cmd else {
             let _ = flush_pending_bitmaps(
                 &mut conn,
-                &mut pending,
-                &mut pending_ops,
+                &mut state.pending,
+                &mut state.pending_ops,
                 &cfg,
-                &mut sidecar_ready,
+                &mut state.sidecar_ready,
             );
             break;
         };
@@ -91,9 +123,9 @@ pub(crate) fn run_writer_actor(
                 part_header_crc32,
                 now_ms,
             } => {
-                if pending.is_empty() {
+                if state.pending.is_empty() {
                     // An interval beyond the clock range has no timed flush; batch and explicit flushes still apply.
-                    flush_deadline = Instant::now().checked_add(cfg.flush_interval);
+                    state.flush_deadline = Instant::now().checked_add(cfg.flush_interval);
                 }
                 let upd = ChunkDoneUpdate {
                     task_id,
@@ -103,19 +135,11 @@ pub(crate) fn run_writer_actor(
                     part_header_crc32,
                     now_ms,
                 };
-                match stage_chunk_done(&conn, &mut pending, &cfg.overlay, upd) {
+                match stage_chunk_done(&conn, &mut state.pending, &cfg.overlay, upd) {
                     Ok(true) => {
-                        pending_ops += 1;
-                        if pending_ops >= cfg.flush_batch_size {
-                            let _ = flush_and_reschedule(
-                                &mut conn,
-                                &mut pending,
-                                &mut pending_ops,
-                                &cfg,
-                                &mut sidecar_ready,
-                                &mut flush_deadline,
-                                &mut consecutive_flush_errors,
-                            );
+                        state.pending_ops += 1;
+                        if state.pending_ops >= cfg.flush_batch_size {
+                            let _ = state.flush_and_reschedule(&mut conn, &cfg);
                         }
                     }
                     Ok(false) => {}
@@ -126,16 +150,8 @@ pub(crate) fn run_writer_actor(
                 }
             }
             other => {
-                if !pending.is_empty()
-                    && let Err(e) = flush_and_reschedule(
-                        &mut conn,
-                        &mut pending,
-                        &mut pending_ops,
-                        &cfg,
-                        &mut sidecar_ready,
-                        &mut flush_deadline,
-                        &mut consecutive_flush_errors,
-                    )
+                if !state.pending.is_empty()
+                    && let Err(e) = state.flush_and_reschedule(&mut conn, &cfg)
                 {
                     if let WriteCommand::Shutdown { reply } = other {
                         drop(conn);
@@ -148,18 +164,18 @@ pub(crate) fn run_writer_actor(
 
                 match other {
                     WriteCommand::Shutdown { reply } => {
-                        let res = checkpoint_truncate_impl(&conn, &cfg, &mut sidecar_ready);
+                        let res = checkpoint_truncate_impl(&conn, &cfg, &mut state.sidecar_ready);
                         drop(conn);
                         let _ = reply.send(res);
                         return;
                     }
-                    cmd => handle_immediate_command(&mut conn, cmd, &cfg, &mut sidecar_ready),
+                    cmd => handle_immediate_command(&mut conn, cmd, &cfg, &mut state.sidecar_ready),
                 }
             }
         }
     }
 
-    let _ = checkpoint_truncate_impl(&conn, &cfg, &mut sidecar_ready);
+    let _ = checkpoint_truncate_impl(&conn, &cfg, &mut state.sidecar_ready);
 }
 
 fn next_flush_backoff(base: Duration, consecutive_errors: u32) -> Duration {
@@ -168,37 +184,6 @@ fn next_flush_backoff(base: Duration, consecutive_errors: u32) -> Duration {
     floor
         .saturating_mul(1u32 << shift)
         .min(Duration::from_secs(2))
-}
-
-/// Flushes pending bitmaps and schedules an exponential backoff on failure.
-fn flush_and_reschedule(
-    conn: &mut Connection,
-    pending: &mut HashMap<TransferId, PendingBitmap>,
-    pending_ops: &mut usize,
-    cfg: &WriterConfig,
-    sidecar_ready: &mut bool,
-    flush_deadline: &mut Option<Instant>,
-    consecutive_flush_errors: &mut u32,
-) -> Result<(), StorageError> {
-    let res = flush_pending_bitmaps(conn, pending, pending_ops, cfg, sidecar_ready);
-    match &res {
-        Ok(()) => {
-            *consecutive_flush_errors = 0;
-            *flush_deadline = None;
-        }
-        Err(err) => {
-            *consecutive_flush_errors = consecutive_flush_errors.saturating_add(1);
-            let backoff = next_flush_backoff(cfg.flush_interval, *consecutive_flush_errors);
-            *flush_deadline = Instant::now().checked_add(backoff);
-            tracing::warn!(
-                consecutive_errors = *consecutive_flush_errors,
-                backoff_ms = backoff.as_millis() as u64,
-                error = %err,
-                "deferred chunk bitmap flush failed; backing off before retry"
-            );
-        }
-    }
-    res
 }
 
 fn decrement_or_remove_overlay(overlay: &OverlayMap, task_id: TransferId, ops: usize) {

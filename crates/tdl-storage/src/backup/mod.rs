@@ -1,43 +1,25 @@
+mod codec;
+
 use std::collections::BTreeMap;
 use std::fmt;
-use std::fs::File;
-use std::io::{Read, Seek, SeekFrom};
-use std::path::Path;
 
-use chacha20poly1305::aead::{Aead, KeyInit, Payload};
-use chacha20poly1305::{ChaCha20Poly1305, Key, Nonce};
 use serde::{Deserialize, Serialize};
 use tdl_core::{AppProfile, Namespace};
 use tdl_protocol::SnapshotUpdatesState;
 use zeroize::{Zeroize as _, Zeroizing};
 
+use codec::validate_bundle_version;
+pub use codec::{BACKUP_BUNDLE_VERSION, MAX_BACKUP_UNCOMPRESSED_BYTES, has_encrypted_backup_magic};
+
 use crate::error::StorageError;
-use crate::fs_sec::{atomic_write_user_file, symlink_metadata_stable};
 use crate::handle::StorageHandle;
 use crate::models::{CachedPeerRecord, DcEndpointRecord, NamespaceRecord};
 use crate::queries::{query_all_namespaces, query_dc_endpoints, query_peers, query_updates_state};
 use crate::secrets::{
-    AccountCredentials, SecretStore, decode_auth_keys_b64, derive_argon2_key, encode_auth_keys_b64,
+    AccountCredentials, SecretStore, decode_auth_keys_b64, encode_auth_keys_b64,
     run_secret_blocking,
 };
 use crate::writer::{PreparedNamespaceImport, PreparedSessionMeta};
-
-/// Native backup JSON bundle format version.
-pub const BACKUP_BUNDLE_VERSION: u32 = 1;
-
-/// Default hard cap on uncompressed `.backup.tdln` archive payload (64 MiB).
-pub const MAX_BACKUP_UNCOMPRESSED_BYTES: usize = 64 * 1024 * 1024;
-
-/// Header magic written at byte 0 of encrypted `.backup.tdln.enc` archives.
-const ENCRYPTED_BACKUP_MAGIC: &[u8; 8] = b"TDLNBK01";
-const LEGACY_ENCRYPTED_BACKUP_MAGIC: &[u8; 8] = b"TDLBK1\0\0";
-const ENCRYPTED_BACKUP_HEADER_LEN: usize = 8 + 32 + 12; // magic(8) + salt(32) + nonce(12)
-const ENCRYPTED_BACKUP_TAG_LEN: usize = 16;
-
-/// Returns `true` if `prefix` matches the encrypted `.backup.tdln.enc` magic (or legacy `TDLBK1\0\0`).
-pub fn has_encrypted_backup_magic(prefix: &[u8; 8]) -> bool {
-    prefix == ENCRYPTED_BACKUP_MAGIC || prefix == LEGACY_ENCRYPTED_BACKUP_MAGIC
-}
 
 /// Options controlling `.backup.tdln` / `.backup.tdln.enc` archive creation.
 #[derive(Clone, Default)]
@@ -148,170 +130,6 @@ impl Drop for NamespaceBackupEntry {
 pub struct BackupManager;
 
 impl BackupManager {
-    /// Parses and validates a UTF-8 JSON [`NamespaceBackupBundle`].
-    pub fn parse_bundle_json(json_bytes: &[u8]) -> Result<NamespaceBackupBundle, StorageError> {
-        let bundle: NamespaceBackupBundle = serde_json::from_slice(json_bytes)
-            .map_err(|e| StorageError::BackupFormat(format!("invalid backup JSON: {e}")))?;
-        if bundle.version != BACKUP_BUNDLE_VERSION {
-            return Err(StorageError::BackupFormat(format!(
-                "unsupported backup bundle version {} (expected {})",
-                bundle.version, BACKUP_BUNDLE_VERSION
-            )));
-        }
-        Ok(bundle)
-    }
-
-    /// Serializes a [`NamespaceBackupBundle`] into UTF-8 JSON bytes.
-    fn encode_bundle_json(bundle: &NamespaceBackupBundle) -> Result<Vec<u8>, StorageError> {
-        if bundle.version != BACKUP_BUNDLE_VERSION {
-            return Err(StorageError::BackupFormat(format!(
-                "unsupported backup bundle version {} (expected {})",
-                bundle.version, BACKUP_BUNDLE_VERSION
-            )));
-        }
-        serde_json::to_vec(bundle)
-            .map_err(|e| StorageError::BackupFormat(format!("failed to encode backup JSON: {e}")))
-    }
-
-    /// Reads a `.backup.tdln` (raw zstd) or encrypted `.backup.tdln.enc` archive
-    /// with strict bounded zstd decompression (`max_uncompressed_bytes`).
-    pub fn read_backup(
-        path: &Path,
-        passphrase: Option<&str>,
-        max_uncompressed_bytes: usize,
-    ) -> Result<NamespaceBackupBundle, StorageError> {
-        let meta = symlink_metadata_stable(path)?;
-        if meta.file_type().is_symlink() {
-            return Err(StorageError::UnsafePath(format!(
-                "refusing symlink at '{}'",
-                path.display()
-            )));
-        }
-        if !meta.is_file() {
-            return Err(StorageError::BackupFormat(format!(
-                "backup '{}' is not a regular file",
-                path.display()
-            )));
-        }
-
-        let cap_bytes = max_uncompressed_bytes.min(MAX_BACKUP_UNCOMPRESSED_BYTES);
-        let mut file = File::open(path)?;
-        let mut prefix = [0u8; 8];
-        let mut n = 0usize;
-        while n < prefix.len() {
-            match file.read(&mut prefix[n..]) {
-                Ok(0) => break,
-                Ok(k) => n += k,
-                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
-                Err(e) => return Err(e.into()),
-            }
-        }
-
-        if n == 8 && has_encrypted_backup_magic(&prefix) {
-            let pass = passphrase
-                .filter(|s| !s.is_empty())
-                .ok_or(StorageError::BackupAuthFailed)?;
-            let total_hdr_rest = ENCRYPTED_BACKUP_HEADER_LEN - prefix.len();
-            let max_encrypted_rest =
-                (total_hdr_rest + zstd::compress_bound(cap_bytes) + ENCRYPTED_BACKUP_TAG_LEN)
-                    .max(cap_bytes + 1024);
-            let mut rest = Vec::new();
-            file.by_ref()
-                .take((max_encrypted_rest as u64).saturating_add(1))
-                .read_to_end(&mut rest)?;
-            if rest.len() > max_encrypted_rest {
-                return Err(StorageError::BackupTooLarge {
-                    limit_bytes: cap_bytes,
-                });
-            }
-            if rest.len() < total_hdr_rest + ENCRYPTED_BACKUP_TAG_LEN {
-                return Err(StorageError::BackupAuthFailed);
-            }
-            let salt = &rest[0..32];
-            let nonce_bytes = &rest[32..44];
-            let ciphertext = &rest[44..];
-            let key = derive_argon2_key(pass.as_bytes(), salt)?;
-            let cipher = ChaCha20Poly1305::new(&Key::from(*key));
-            let mut nonce_arr = [0u8; 12];
-            nonce_arr.copy_from_slice(nonce_bytes);
-            let nonce = Nonce::from(nonce_arr);
-            let aad = encrypted_backup_aad(&prefix, salt);
-            let compressed = Zeroizing::new(
-                cipher
-                    .decrypt(
-                        &nonce,
-                        Payload {
-                            msg: ciphertext,
-                            aad: &aad,
-                        },
-                    )
-                    .map_err(|_| StorageError::BackupAuthFailed)?,
-            );
-            decompress_bounded_zstd(std::io::Cursor::new(&compressed[..]), cap_bytes)
-        } else {
-            file.seek(SeekFrom::Start(0))?;
-            decompress_bounded_zstd(file, cap_bytes)
-        }
-    }
-
-    /// Writes a backup archive atomically with `0o600` permissions (`0o700` parent dir).
-    /// The uncompressed JSON must fit within the reader's [`MAX_BACKUP_UNCOMPRESSED_BYTES`] limit.
-    pub fn write_backup(
-        bundle: &NamespaceBackupBundle,
-        dst: &Path,
-        options: &BackupOptions,
-    ) -> Result<(), StorageError> {
-        let json = Zeroizing::new(Self::encode_bundle_json(bundle)?);
-        if json.len() > MAX_BACKUP_UNCOMPRESSED_BYTES {
-            return Err(StorageError::BackupTooLarge {
-                limit_bytes: MAX_BACKUP_UNCOMPRESSED_BYTES,
-            });
-        }
-        let level = if options.compression_level == 0 {
-            3
-        } else {
-            options.compression_level.clamp(1, 22)
-        };
-        let compressed = Zeroizing::new(
-            zstd::bulk::compress(&json, level)
-                .map_err(|e| StorageError::Io(format!("zstd compression failed: {e}")))?,
-        );
-
-        if let Some(ref pass) = options.passphrase {
-            if pass.trim().is_empty() {
-                return Err(StorageError::BackupAuthFailed);
-            }
-            let mut salt = [0u8; 32];
-            let mut nonce_bytes = [0u8; 12];
-            getrandom::fill(&mut salt)
-                .map_err(|e| StorageError::Io(format!("CSPRNG failed: {e}")))?;
-            getrandom::fill(&mut nonce_bytes)
-                .map_err(|e| StorageError::Io(format!("CSPRNG failed: {e}")))?;
-            let key = derive_argon2_key(pass.as_bytes(), &salt)?;
-            let cipher = ChaCha20Poly1305::new(&Key::from(*key));
-            let nonce = Nonce::from(nonce_bytes);
-            let aad = encrypted_backup_aad(ENCRYPTED_BACKUP_MAGIC, &salt);
-            let ciphertext = cipher
-                .encrypt(
-                    &nonce,
-                    Payload {
-                        msg: &compressed,
-                        aad: &aad,
-                    },
-                )
-                .map_err(|_| StorageError::BackupAuthFailed)?;
-
-            let mut out = Vec::with_capacity(ENCRYPTED_BACKUP_HEADER_LEN + ciphertext.len());
-            out.extend_from_slice(ENCRYPTED_BACKUP_MAGIC);
-            out.extend_from_slice(&salt);
-            out.extend_from_slice(&nonce_bytes);
-            out.extend_from_slice(&ciphertext);
-            atomic_write_user_file(dst, &out)
-        } else {
-            atomic_write_user_file(dst, &compressed)
-        }
-    }
-
     /// Exports all namespaces from SQLite + [`SecretStore`] into a [`NamespaceBackupBundle`].
     pub async fn export_bundle(
         storage: &StorageHandle,
@@ -523,12 +341,7 @@ struct StagedNamespaceImport {
 fn stage_bundle_import(
     bundle: &NamespaceBackupBundle,
 ) -> Result<Vec<StagedNamespaceImport>, StorageError> {
-    if bundle.version != BACKUP_BUNDLE_VERSION {
-        return Err(StorageError::BackupFormat(format!(
-            "unsupported backup bundle version {} (expected {})",
-            bundle.version, BACKUP_BUNDLE_VERSION
-        )));
-    }
+    validate_bundle_version(bundle.version)?;
 
     let mut staged = Vec::with_capacity(bundle.namespaces.len());
     for (ns_name, entry) in &bundle.namespaces {
@@ -671,13 +484,6 @@ fn resolve_profile_and_credentials(
     ))
 }
 
-fn encrypted_backup_aad(magic: &[u8; 8], salt: &[u8]) -> [u8; 40] {
-    let mut aad = [0u8; 40];
-    aad[..8].copy_from_slice(magic);
-    aad[8..].copy_from_slice(salt);
-    aad
-}
-
 fn rollback_secrets(
     secrets: &SecretStore,
     snapshots: Vec<(Namespace, Option<AccountCredentials>)>,
@@ -691,25 +497,6 @@ fn rollback_secrets(
             );
         }
     }
-}
-
-fn decompress_bounded_zstd<R: Read>(
-    reader: R,
-    max_bytes: usize,
-) -> Result<NamespaceBackupBundle, StorageError> {
-    let decoder = zstd::stream::Decoder::new(reader)
-        .map_err(|e| StorageError::BackupFormat(format!("invalid zstd stream: {e}")))?;
-    let mut buf = Zeroizing::new(Vec::new());
-    decoder
-        .take((max_bytes as u64).saturating_add(1))
-        .read_to_end(&mut buf)
-        .map_err(|e| StorageError::BackupFormat(format!("zstd decompression failed: {e}")))?;
-    if buf.len() > max_bytes {
-        return Err(StorageError::BackupTooLarge {
-            limit_bytes: max_bytes,
-        });
-    }
-    BackupManager::parse_bundle_json(&buf)
 }
 
 #[cfg(test)]
@@ -772,52 +559,5 @@ mod tests {
         assert_eq!(record.api_id, Some(creds.app_id));
         assert_eq!(record.secret_ref, Some(secrets.secret_ref_for(&ns)));
         storage.shutdown().await.expect("shutdown");
-    }
-
-    #[test]
-    fn write_backup_preserves_parent_dir_mode_and_allows_symlinked_parent() {
-        let dir = tempfile::tempdir().expect("tempdir");
-        let out_dir = dir.path().join("exports");
-        std::fs::create_dir(&out_dir).expect("mkdir");
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            std::fs::set_permissions(&out_dir, std::fs::Permissions::from_mode(0o755))
-                .expect("chmod 755");
-        }
-        let bundle = BackupManager::parse_bundle_json(br#"{"version": 1, "namespaces": {}}"#)
-            .expect("bundle");
-        let opts = BackupOptions::default();
-        let dst = out_dir.join("out.backup.tdln");
-        BackupManager::write_backup(&bundle, &dst, &opts).expect("write backup");
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let parent_mode = std::fs::metadata(&out_dir)
-                .expect("parent meta")
-                .permissions()
-                .mode()
-                & 0o777;
-            assert_eq!(parent_mode, 0o755, "parent dir mode must not be tightened");
-            let file_mode = std::fs::metadata(&dst)
-                .expect("file meta")
-                .permissions()
-                .mode()
-                & 0o777;
-            assert_eq!(file_mode, 0o600, "backup file must remain 0600");
-
-            let sym_dir = dir.path().join("tmp-link");
-            std::os::unix::fs::symlink(&out_dir, &sym_dir).expect("symlink dir");
-            let sym_dst = sym_dir.join("via-symlink.backup.tdln");
-            BackupManager::write_backup(&bundle, &sym_dst, &opts)
-                .expect("symlinked ancestor dir must be allowed");
-
-            let sym_file = out_dir.join("target-link.backup.tdln");
-            std::os::unix::fs::symlink(&dst, &sym_file).expect("symlink file");
-            assert!(
-                BackupManager::write_backup(&bundle, &sym_file, &opts).is_err(),
-                "symlink at target file must still be rejected"
-            );
-        }
     }
 }

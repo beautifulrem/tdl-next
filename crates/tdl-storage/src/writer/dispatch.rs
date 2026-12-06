@@ -48,22 +48,31 @@ pub(super) fn handle_immediate_command(
     cfg: &WriterConfig,
     sidecar_ready: &mut bool,
 ) {
+    macro_rules! run_tx {
+        ($reply:expr, $expr:expr) => {
+            finish_write($expr, $reply, cfg, sidecar_ready)
+        };
+    }
+
     match cmd {
         WriteCommand::UpsertNamespaceProfile { record, reply } => {
-            let res = upsert_namespace_profile_tx(conn, &record);
-            finish_write(res, reply, cfg, sidecar_ready);
+            run_tx!(reply, upsert_namespace_profile_tx(conn, &record));
         }
         WriteCommand::DeleteNamespace { namespace, reply } => {
-            let res = delete_namespace_tx(conn, &namespace, &cfg.overlay, &cfg.flush_seq);
-            finish_write(res, reply, cfg, sidecar_ready);
+            run_tx!(
+                reply,
+                delete_namespace_tx(conn, &namespace, &cfg.overlay, &cfg.flush_seq)
+            );
         }
         WriteCommand::UpsertTask {
             task,
             part_header_crc32,
             reply,
         } => {
-            let res = upsert_task_tx(conn, &task, part_header_crc32, &cfg.overlay, &cfg.flush_seq);
-            finish_write(res, reply, cfg, sidecar_ready);
+            run_tx!(
+                reply,
+                upsert_task_tx(conn, &task, part_header_crc32, &cfg.overlay, &cfg.flush_seq)
+            );
         }
         WriteCommand::UpdateTaskState {
             id,
@@ -74,16 +83,18 @@ pub(super) fn handle_immediate_command(
             now_ms,
             reply,
         } => {
-            let res = update_task_state_tx(
-                conn,
-                id,
-                &via,
-                next,
-                last_error,
-                rate_limit_until_ms,
-                now_ms,
+            run_tx!(
+                reply,
+                update_task_state_tx(
+                    conn,
+                    id,
+                    &via,
+                    next,
+                    last_error,
+                    rate_limit_until_ms,
+                    now_ms,
+                )
             );
-            finish_write(res, reply, cfg, sidecar_ready);
         }
         WriteCommand::UpdateTaskMedia {
             id,
@@ -93,17 +104,19 @@ pub(super) fn handle_immediate_command(
             now_ms,
             reply,
         } => {
-            let res = update_task_media_tx(
-                conn,
-                id,
-                &media,
-                total_size,
-                part_header_crc32,
-                now_ms,
-                &cfg.overlay,
-                &cfg.flush_seq,
+            run_tx!(
+                reply,
+                update_task_media_tx(
+                    conn,
+                    id,
+                    &media,
+                    total_size,
+                    part_header_crc32,
+                    now_ms,
+                    &cfg.overlay,
+                    &cfg.flush_seq,
+                )
             );
-            finish_write(res, reply, cfg, sidecar_ready);
         }
         WriteCommand::ResetBitmap {
             task_id,
@@ -111,46 +124,41 @@ pub(super) fn handle_immediate_command(
             now_ms,
             reply,
         } => {
-            let res = reset_bitmap_tx(
-                conn,
-                task_id,
-                total_size,
-                now_ms,
-                &cfg.overlay,
-                &cfg.flush_seq,
+            run_tx!(
+                reply,
+                reset_bitmap_tx(
+                    conn,
+                    task_id,
+                    total_size,
+                    now_ms,
+                    &cfg.overlay,
+                    &cfg.flush_seq,
+                )
             );
-            finish_write(res, reply, cfg, sidecar_ready);
         }
         WriteCommand::UpsertPeers {
             namespace,
             peers,
             now_ms,
             reply,
-        } => {
-            let res = upsert_peers_tx(conn, &namespace, &peers, now_ms);
-            finish_write(res, reply, cfg, sidecar_ready);
-        }
+        } => run_tx!(reply, upsert_peers_tx(conn, &namespace, &peers, now_ms)),
         WriteCommand::SaveDcEndpoints {
             namespace,
             endpoints,
             now_ms,
             reply,
-        } => {
-            let res = save_dc_endpoints_tx(conn, &namespace, &endpoints, now_ms);
-            finish_write(res, reply, cfg, sidecar_ready);
-        }
+        } => run_tx!(
+            reply,
+            save_dc_endpoints_tx(conn, &namespace, &endpoints, now_ms)
+        ),
         WriteCommand::SaveAppMetadata {
             key,
             value_json,
             now_ms,
             reply,
-        } => {
-            let res = save_app_metadata_tx(conn, &key, &value_json, now_ms);
-            finish_write(res, reply, cfg, sidecar_ready);
-        }
+        } => run_tx!(reply, save_app_metadata_tx(conn, &key, &value_json, now_ms)),
         WriteCommand::DeleteAppMetadata { key, reply } => {
-            let res = delete_app_metadata_tx(conn, &key);
-            finish_write(res, reply, cfg, sidecar_ready);
+            run_tx!(reply, delete_app_metadata_tx(conn, &key));
         }
         WriteCommand::SaveSessionSplit {
             namespace,
@@ -158,22 +166,15 @@ pub(super) fn handle_immediate_command(
             peers,
             now_ms,
             reply,
-        } => {
-            let res = save_session_split_tx(conn, &namespace, &session, &peers, now_ms);
-            finish_write(res, reply, cfg, sidecar_ready);
-        }
+        } => run_tx!(
+            reply,
+            save_session_split_tx(conn, &namespace, &session, &peers, now_ms)
+        ),
         WriteCommand::ImportPrepared {
             items,
             now_ms,
             reply,
-        } => {
-            finish_write(
-                import_prepared_tx(conn, items, now_ms),
-                reply,
-                cfg,
-                sidecar_ready,
-            );
-        }
+        } => run_tx!(reply, import_prepared_tx(conn, items, now_ms)),
         WriteCommand::Flush { reply } => {
             let _ = reply.send(maybe_enforce_sidecar_permissions(
                 &cfg.db_path,
