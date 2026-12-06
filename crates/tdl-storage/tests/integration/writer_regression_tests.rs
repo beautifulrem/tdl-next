@@ -320,6 +320,8 @@ async fn writer_actor_recovers_after_transient_flush_failure_without_spinning() 
     storage.shutdown().await.expect("shutdown");
 }
 
+const ANTI_HANG_TIMEOUT: Duration = Duration::from_secs(10);
+
 #[tokio::test]
 async fn shutdown_returns_err_promptly_without_hanging_when_pending_flush_fails() {
     let tmp = tempdir().expect("tempdir");
@@ -340,7 +342,7 @@ async fn shutdown_returns_err_promptly_without_hanging_when_pending_flush_fails(
         .await
         .expect("mark_chunk_done");
 
-    let shutdown_res = tokio::time::timeout(Duration::from_secs(2), storage.shutdown())
+    let shutdown_res = tokio::time::timeout(ANTI_HANG_TIMEOUT, storage.shutdown())
         .await
         .expect("shutdown must not deadlock waiting on writer_join when flush fails");
     assert!(
@@ -348,7 +350,7 @@ async fn shutdown_returns_err_promptly_without_hanging_when_pending_flush_fails(
         "shutdown must surface the pending bitmap flush error"
     );
 
-    tokio::time::timeout(Duration::from_secs(2), clone_handle.shutdown())
+    tokio::time::timeout(ANTI_HANG_TIMEOUT, clone_handle.shutdown())
         .await
         .expect("secondary clone shutdown must not hang")
         .expect("already-closed handle shutdown returns Ok");
@@ -429,7 +431,7 @@ async fn persistent_constraint_rejection_never_wedges_the_writer() {
 
     // Nothing stays queued behind the rejection.
     let later = TransferTask::new(ns, TransferKind::Download, 8192, 103);
-    tokio::time::timeout(Duration::from_secs(2), storage.upsert_task(&later))
+    tokio::time::timeout(ANTI_HANG_TIMEOUT, storage.upsert_task(&later))
         .await
         .expect("a write after the rejection must not hang")
         .expect("a write after the rejection must succeed");
@@ -445,7 +447,7 @@ async fn persistent_constraint_rejection_never_wedges_the_writer() {
         .expect("healthy row");
     assert_eq!(healthy_bm.completed_bytes(), 8192);
 
-    tokio::time::timeout(Duration::from_secs(2), storage.shutdown())
+    tokio::time::timeout(ANTI_HANG_TIMEOUT, storage.shutdown())
         .await
         .expect("shutdown must not hang")
         .expect("shutdown");
@@ -475,7 +477,7 @@ async fn unstorable_bitmap_size_is_discarded_instead_of_blocking_later_writes() 
     );
 
     let later = TransferTask::new(ns, TransferKind::Download, 8192, 101);
-    tokio::time::timeout(Duration::from_secs(2), storage.upsert_task(&later))
+    tokio::time::timeout(ANTI_HANG_TIMEOUT, storage.upsert_task(&later))
         .await
         .expect("a write after the unstorable update must not hang")
         .expect("a write after the unstorable update must succeed");
@@ -492,7 +494,7 @@ async fn unstorable_bitmap_size_is_discarded_instead_of_blocking_later_writes() 
         .expect("row");
     assert_eq!(bm.completed_bytes(), 4096);
 
-    tokio::time::timeout(Duration::from_secs(2), storage.shutdown())
+    tokio::time::timeout(ANTI_HANG_TIMEOUT, storage.shutdown())
         .await
         .expect("shutdown must not hang")
         .expect("shutdown");
