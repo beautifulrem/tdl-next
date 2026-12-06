@@ -3,6 +3,7 @@ mod tdata;
 pub use tdata::inspect_tdata;
 pub(crate) use tdata::{import_tdata, import_tdata_account};
 
+use std::fmt;
 use std::path::PathBuf;
 
 use serde::{Deserialize, Serialize};
@@ -45,15 +46,33 @@ pub enum LoginStepOutcome {
 }
 
 /// Outcome of `login_qr_start` / `login_qr_step`.
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub enum QrStepOutcome {
     Token {
-        token: Vec<u8>,
-        login_url: String,
+        token: Zeroizing<Vec<u8>>,
+        login_url: Zeroizing<String>,
         expires_unix: i32,
     },
     PasswordRequired(TwoFactorChallenge),
     Success(AuthSessionInfo),
+}
+
+impl fmt::Debug for QrStepOutcome {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Token { expires_unix, .. } => f
+                .debug_struct("QrStepOutcome::Token")
+                .field("token", &"[REDACTED]")
+                .field("login_url", &"[REDACTED]")
+                .field("expires_unix", expires_unix)
+                .finish(),
+            Self::PasswordRequired(ch) => f
+                .debug_tuple("QrStepOutcome::PasswordRequired")
+                .field(ch)
+                .finish(),
+            Self::Success(info) => f.debug_tuple("QrStepOutcome::Success").field(info).finish(),
+        }
+    }
 }
 
 /// Non-secret summary of a decrypted account inside Telegram Desktop `tdata`.
@@ -209,7 +228,8 @@ pub(crate) async fn login_qr_step(
         Err(err) => return Err(EngineError::from(err)),
     };
 
-    for _ in 0..2 {
+    const MAX_QR_MIGRATION_HOPS: usize = 2;
+    for hop in 0..=MAX_QR_MIGRATION_HOPS {
         match step {
             QrLoginStep::Token {
                 token,
@@ -217,8 +237,8 @@ pub(crate) async fn login_qr_step(
                 expires_unix,
             } => {
                 return Ok(QrStepOutcome::Token {
-                    token: token.to_vec(),
-                    login_url: login_url.as_str().to_string(),
+                    token,
+                    login_url,
                     expires_unix,
                 });
             }
@@ -227,6 +247,9 @@ pub(crate) async fn login_qr_step(
                 return Ok(QrStepOutcome::Success(info));
             }
             QrLoginStep::MigrateTo { dc_id, token } => {
+                if hop == MAX_QR_MIGRATION_HOPS {
+                    break;
+                }
                 step = match engine.backend().import_login_token(dc_id, &token).await {
                     Ok(next) => next,
                     Err(ProtocolError::PasswordRequired { .. }) => {

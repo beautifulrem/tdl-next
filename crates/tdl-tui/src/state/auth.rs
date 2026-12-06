@@ -160,7 +160,7 @@ impl TuiApp {
             } => {
                 self.show_help = false;
                 self.auth_modal = Some(AuthModal::QrLogin {
-                    login_url,
+                    login_url: login_url.as_str().to_string(),
                     expires_unix,
                     status: "Waiting for scan (press Enter to poll, Esc to cancel)".to_string(),
                 });

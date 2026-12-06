@@ -348,7 +348,7 @@ fn read_tdata_accounts_safe(
         verify_tdf_suffixes_non_symlink(tdata_dir, &file_key)?;
         let cfg_dir = tdata_dir.join(&file_key);
         reject_tdata_symlinks(&cfg_dir)?;
-        if cfg_dir.exists() {
+        if cfg_dir.is_dir() {
             verify_tdf_suffixes_non_symlink(&cfg_dir, "config")?;
         }
     }
@@ -506,15 +506,19 @@ fn tdata_account_to_snapshot(account: &TdataAccount) -> SessionSnapshot {
 
     for (&dc_id, key) in &account.authorization.keys {
         let hex = encode_hex_lower(key.as_bytes());
-        dc_map
-            .entry(dc_id)
-            .and_modify(|e| e.auth_key_hex = Some(hex.clone()))
-            .or_insert_with(|| SnapshotDcOption {
-                id: dc_id,
-                ipv4: SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, 0),
-                ipv6: SocketAddrV6::new(Ipv6Addr::UNSPECIFIED, 0, 0, 0),
-                auth_key_hex: Some(hex),
-            });
+        match dc_map.entry(dc_id) {
+            std::collections::btree_map::Entry::Occupied(mut occ) => {
+                occ.get_mut().auth_key_hex = Some(hex);
+            }
+            std::collections::btree_map::Entry::Vacant(vac) => {
+                vac.insert(SnapshotDcOption {
+                    id: dc_id,
+                    ipv4: SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, 0),
+                    ipv6: SocketAddrV6::new(Ipv6Addr::UNSPECIFIED, 0, 0, 0),
+                    auth_key_hex: Some(hex),
+                });
+            }
+        }
     }
 
     SessionSnapshot {
