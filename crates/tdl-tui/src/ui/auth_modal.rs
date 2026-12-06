@@ -175,8 +175,7 @@ fn build_modal_body(
             *editing_passcode,
             inspection.as_ref(),
             *selected_account,
-            w,
-            area_height,
+            (w, usize::from(area_height.saturating_sub(11)).max(1)),
         ),
     }
 }
@@ -243,8 +242,7 @@ fn build_tdata_modal_body(
     editing_passcode: bool,
     inspection: Option<&tdl_engine::TdataInspection>,
     selected_account: usize,
-    w: usize,
-    area_height: u16,
+    (w, max_accounts): (usize, usize),
 ) -> (
     &'static str,
     Vec<Line<'static>>,
@@ -270,7 +268,6 @@ fn build_tdata_modal_body(
     }
     if let Some(insp) = inspection {
         lines.push(Line::default());
-        let max_accounts = usize::from(area_height.saturating_sub(11)).max(1);
         let (start, end) =
             super::visible_window(selected_account, insp.accounts.len(), max_accounts);
         for (idx, acc) in insp.accounts[start..end].iter().enumerate() {
