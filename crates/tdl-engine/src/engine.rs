@@ -392,19 +392,20 @@ impl EngineHandle {
     /// Asks the transfer running `id` in this process to stop, for good when `terminal`.
     /// Returns false when no such transfer runs here.
     fn stop_active_task(&self, id: TransferId, terminal: bool) -> bool {
-        let ctrl = self
-            .inner
-            .active_tasks
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .get(&id)
-            .cloned();
-        let Some(ctrl) = ctrl else {
-            return false;
+        let ctrl = {
+            let tasks = self
+                .inner
+                .active_tasks
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            let Some(ctrl) = tasks.get(&id).cloned() else {
+                return false;
+            };
+            if terminal {
+                ctrl.force_cancel_terminal.store(true, Ordering::Release);
+            }
+            ctrl
         };
-        if terminal {
-            ctrl.force_cancel_terminal.store(true, Ordering::Release);
-        }
         ctrl.cancel.cancel();
         true
     }
@@ -441,7 +442,7 @@ impl EngineHandle {
         // only unlink after transitioning to terminal Canceled and confirming no in-process
         // download currently holds the staging path.
         if to == TransferState::Canceled && !task.state.is_active() {
-            self.discard_staging(&task, true).await;
+            self.discard_staging(&task, &[]).await;
         }
         Ok(())
     }

@@ -258,9 +258,18 @@ struct CheckRequest {
 
 impl CheckRequest {
     fn from_app(app: &AppConfig) -> Self {
+        let mut proxy = app.proxy.clone();
+        // When `custom_ca_pem_path` is carried separately, omit the in-memory PEM bytes so
+        // multi-certificate bundles never overflow the child's stdin buffer; `build_update_http_client`
+        // reads `custom_ca_pem_path` from disk.
+        if app.custom_ca_pem_path.is_some()
+            && let ProxyConfig::HttpConnect { custom_ca_pem, .. } = &mut proxy
+        {
+            *custom_ca_pem = None;
+        }
         Self {
             data_dir: app.data_dir.clone(),
-            proxy: app.proxy.clone(),
+            proxy,
             custom_ca_pem_path: app.custom_ca_pem_path.clone(),
             update_base_url: app.update_base_url.clone(),
         }
@@ -556,6 +565,59 @@ mod tests {
         assert_eq!(back.proxy, app.proxy);
         assert_eq!(back.update_base_url, app.update_base_url);
         assert_eq!(back.app_profile, AppConfig::default().app_profile);
+    }
+
+    #[test]
+    fn check_request_strips_in_memory_proxy_ca_when_path_is_set() {
+        let big_pem = vec![b'-'; 32 * 1024];
+        let http_proxy = ProxyConfig::HttpConnect {
+            host: "127.0.0.1".into(),
+            port: 8443,
+            username: None,
+            password: None,
+            tls: true,
+            tls_verify: true,
+            custom_ca_pem: Some(big_pem.clone()),
+        };
+
+        let with_path = AppConfig {
+            data_dir: PathBuf::from("/data"),
+            proxy: http_proxy.clone(),
+            custom_ca_pem_path: Some(PathBuf::from("/etc/ssl/corp.pem")),
+            ..AppConfig::default()
+        };
+        let wire = serde_json::to_string(&CheckRequest::from_app(&with_path)).expect("json");
+        assert!(
+            wire.len() < 1024,
+            "path-backed CA must not expand stdin JSON: len={}",
+            wire.len()
+        );
+        let restored = serde_json::from_str::<CheckRequest>(&wire)
+            .expect("parse")
+            .into_app();
+        assert_eq!(restored.custom_ca_pem_path, with_path.custom_ca_pem_path);
+        assert!(matches!(
+            restored.proxy,
+            ProxyConfig::HttpConnect {
+                custom_ca_pem: None,
+                ..
+            }
+        ));
+
+        let without_path = AppConfig {
+            data_dir: PathBuf::from("/data"),
+            proxy: http_proxy,
+            custom_ca_pem_path: None,
+            ..AppConfig::default()
+        };
+        let preserved = CheckRequest::from_app(&without_path).into_app();
+        assert!(matches!(
+            preserved.proxy,
+            ProxyConfig::HttpConnect {
+                custom_ca_pem: Some(ref pem),
+                ..
+            } if pem == &big_pem
+        ));
     }
 
     #[test]

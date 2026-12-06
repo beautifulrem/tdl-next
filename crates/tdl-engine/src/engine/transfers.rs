@@ -34,7 +34,7 @@ pub(crate) fn dest_collision_key(path: &Path) -> DestCollisionKey {
 
 struct ActiveDownloadPathsGuard {
     inner: Arc<EngineInner>,
-    keys: [DestCollisionKey; 2],
+    keys: Vec<DestCollisionKey>,
 }
 
 impl Drop for ActiveDownloadPathsGuard {
@@ -55,6 +55,7 @@ impl Drop for ActiveDownloadPathsGuard {
 struct ActiveTaskGuard<'a> {
     inner: &'a EngineInner,
     task_id: TransferId,
+    armed: bool,
 }
 
 impl<'a> ActiveTaskGuard<'a> {
@@ -70,17 +71,45 @@ impl<'a> ActiveTaskGuard<'a> {
             )));
         };
         entry.insert(ctrl);
-        Ok(Self { inner, task_id })
+        Ok(Self {
+            inner,
+            task_id,
+            armed: true,
+        })
+    }
+
+    /// Atomically unregisters `task_id` and releases `paths_guard` unless a concurrent
+    /// `cancel_task` flipped `force_cancel_terminal` before we acquired `active_tasks`.
+    fn try_release(
+        &mut self,
+        ctrl: &TaskControl,
+        finalized_forced: bool,
+        paths_guard: &mut Option<ActiveDownloadPathsGuard>,
+    ) -> bool {
+        let mut tasks = self
+            .inner
+            .active_tasks
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if !finalized_forced && ctrl.force_cancel_terminal.load(Ordering::Acquire) {
+            return false;
+        }
+        tasks.remove(&self.task_id);
+        drop(paths_guard.take());
+        self.armed = false;
+        true
     }
 }
 
 impl Drop for ActiveTaskGuard<'_> {
     fn drop(&mut self) {
-        self.inner
-            .active_tasks
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .remove(&self.task_id);
+        if self.armed {
+            self.inner
+                .active_tasks
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .remove(&self.task_id);
+        }
     }
 }
 
@@ -91,7 +120,7 @@ impl EngineHandle {
     ) -> Result<ActiveDownloadPathsGuard, EngineError> {
         let final_path = paths.final_path.as_path();
         let part_path = paths.part_path.as_path();
-        let keys = [
+        let keys = vec![
             dest_collision_key(final_path),
             dest_collision_key(part_path),
         ];
@@ -115,6 +144,21 @@ impl EngineHandle {
         })
     }
 
+    fn try_reserve_staging_path(&self, key: DestCollisionKey) -> Option<ActiveDownloadPathsGuard> {
+        let mut active = self
+            .inner
+            .active_download_paths
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if !active.insert(key.clone()) {
+            return None;
+        }
+        Some(ActiveDownloadPathsGuard {
+            inner: Arc::clone(&self.inner),
+            keys: vec![key],
+        })
+    }
+
     /// Executes a kernel download with cooperative cancellation and persistent `.part` / bitmap tracking.
     pub async fn run_download(
         &self,
@@ -129,8 +173,8 @@ impl EngineHandle {
             task_id,
             req.create_base_dir,
         )?;
-        let _paths_guard = self.acquire_active_download_paths(&resolved_paths)?;
-        self.run_tracked_task(task_id, cancel, |task_cancel| {
+        let paths_guard = self.acquire_active_download_paths(&resolved_paths)?;
+        self.run_tracked_task(task_id, cancel, Some(paths_guard), |task_cancel| {
             self.inner
                 .kernel
                 .execute_download(req, task_id, resolved_paths, task_cancel)
@@ -146,7 +190,7 @@ impl EngineHandle {
     ) -> Result<UploadedFileHandle, EngineError> {
         let task_id = req.task_id.unwrap_or_default();
         req.task_id = Some(task_id);
-        self.run_tracked_task(task_id, cancel, |task_cancel| {
+        self.run_tracked_task(task_id, cancel, None, |task_cancel| {
             self.inner.kernel.execute_upload(req, task_cancel)
         })
         .await
@@ -156,6 +200,7 @@ impl EngineHandle {
         &self,
         task_id: TransferId,
         cancel: CancelToken,
+        mut paths_guard: Option<ActiveDownloadPathsGuard>,
         op: F,
     ) -> Result<T, EngineError>
     where
@@ -167,7 +212,7 @@ impl EngineHandle {
             cancel: task_cancel.clone(),
             force_cancel_terminal: AtomicBool::new(false),
         });
-        let registration = ActiveTaskGuard::register(&self.inner, task_id, Arc::clone(&ctrl))?;
+        let mut registration = ActiveTaskGuard::register(&self.inner, task_id, Arc::clone(&ctrl))?;
 
         let mut op = std::pin::pin!(op(task_cancel.clone()));
         let res = tokio::select! {
@@ -178,22 +223,32 @@ impl EngineHandle {
                 op.await
             }
         };
-        // Unregister BEFORE inspecting `force_cancel_terminal` so any concurrent `cancel_task`
-        // either sets the flag before unregistering or observes the task as inactive afterward.
-        drop(registration);
-        self.finalize_canceled_task(task_id, &ctrl, matches!(res, Err(EngineError::Canceled)))
-            .await;
+        let mut check_canceled = res.is_err();
+        let mut finalized_forced = false;
+        loop {
+            let forced = ctrl.force_cancel_terminal.load(Ordering::Acquire);
+            if (forced && !finalized_forced) || check_canceled {
+                let held_keys = paths_guard.as_ref().map_or(&[][..], |g| g.keys.as_slice());
+                self.finalize_canceled_task(task_id, forced, check_canceled, held_keys)
+                    .await;
+                check_canceled = false;
+                finalized_forced |= forced;
+            }
+            if registration.try_release(&ctrl, finalized_forced, &mut paths_guard) {
+                break;
+            }
+        }
         res
     }
 
     async fn finalize_canceled_task(
         &self,
         task_id: TransferId,
-        ctrl: &TaskControl,
-        was_canceled: bool,
+        forced: bool,
+        check_canceled: bool,
+        held_keys: &[DestCollisionKey],
     ) {
-        let forced = ctrl.force_cancel_terminal.load(Ordering::Acquire);
-        if !forced && !was_canceled {
+        if !forced && !check_canceled {
             return;
         }
         let Ok(Some(t)) = self.inner.storage.get_task(task_id).await else {
@@ -219,10 +274,10 @@ impl EngineHandle {
                 .await
                 .is_ok()
             {
-                self.discard_staging(&t, false).await;
+                self.discard_staging(&t, held_keys).await;
             }
         } else if t.state == TransferState::Canceled {
-            self.discard_staging(&t, false).await;
+            self.discard_staging(&t, held_keys).await;
         }
     }
 }
@@ -230,9 +285,12 @@ impl EngineHandle {
 impl EngineHandle {
     /// Deletes a canceled download's `.part`: a terminal task can never resume it, and startup
     /// reconciliation skips terminal tasks, so the (possibly preallocated) file would stay forever.
-    /// Kept when another unfinished task (or an active in-process download when
-    /// `check_active_paths` is set) stages into it.
-    pub(super) async fn discard_staging(&self, task: &TransferTask, check_active_paths: bool) {
+    /// Kept when another unfinished task or active in-process download stages into it.
+    pub(super) async fn discard_staging(
+        &self,
+        task: &TransferTask,
+        held_keys: &[DestCollisionKey],
+    ) {
         if task.kind != TransferKind::Download {
             return;
         }
@@ -240,16 +298,16 @@ impl EngineHandle {
             return;
         };
         let part_key = dest_collision_key(part);
-        if check_active_paths
-            && self
-                .inner
-                .active_download_paths
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .contains(&part_key)
-        {
-            return;
-        }
+        // Reserve `part_key` across `list_tasks` and `remove_file` unless the caller already holds
+        // it, so a concurrent `run_download` cannot open this `.part` file and lose it mid-write.
+        let _reservation = if held_keys.contains(&part_key) {
+            None
+        } else {
+            let Some(guard) = self.try_reserve_staging_path(part_key.clone()) else {
+                return;
+            };
+            Some(guard)
+        };
         let shared = self
             .inner
             .storage
