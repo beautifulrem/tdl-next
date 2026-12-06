@@ -23,7 +23,7 @@ pub struct DetectedProxy {
 
 static ACTIVE: Mutex<Option<DetectedProxy>> = Mutex::new(None);
 
-/// The system proxy this process picked up, if any.
+/// The system proxy this process picked up (with any credentials stripped), if any.
 pub fn active() -> Option<DetectedProxy> {
     ACTIVE
         .lock()
@@ -36,7 +36,12 @@ pub(crate) fn clear() {
 }
 
 pub(crate) fn remember(found: DetectedProxy) {
-    *ACTIVE.lock().unwrap_or_else(PoisonError::into_inner) = Some(found);
+    *ACTIVE.lock().unwrap_or_else(PoisonError::into_inner) = Some(redact_detected(found));
+}
+
+fn redact_detected(mut found: DetectedProxy) -> DetectedProxy {
+    found.url = redact_endpoint(&found.url).unwrap_or_default();
+    found
 }
 
 const ENV_KEYS: [&str; 6] = [
@@ -111,6 +116,32 @@ pub fn normalize(raw: &str) -> Option<String> {
     let url = format!("{scheme}://{rest}");
     tdl_protocol::ProxyConfig::from_url(&url).ok()?;
     Some(url)
+}
+
+/// Formats a proxy URL as `scheme://host:port` (never credentials), or `None` when unset,
+/// empty, direct, or unparsable.
+pub(crate) fn redact_endpoint(raw: &str) -> Option<String> {
+    if raw.trim().is_empty() {
+        return None;
+    }
+    let parsed = tdl_protocol::ProxyConfig::from_url(raw).ok()?;
+    let (scheme, host, port) = match &parsed {
+        tdl_protocol::ProxyConfig::Direct => return None,
+        tdl_protocol::ProxyConfig::Socks5 {
+            host,
+            port,
+            remote_dns,
+            ..
+        } => (
+            if *remote_dns { "socks5h" } else { "socks5" },
+            host.as_str(),
+            *port,
+        ),
+        tdl_protocol::ProxyConfig::HttpConnect {
+            host, port, tls, ..
+        } => (if *tls { "https" } else { "http" }, host.as_str(), *port),
+    };
+    Some(format!("{scheme}://{}", format_host_port(host, port)))
 }
 
 /// Formats a host and port as `host:port`, bracketing bare IPv6 addresses.
@@ -499,5 +530,18 @@ org.gnome.system.proxy.socks port 7891
             ("NO_PROXY", "*".to_string()),
         ]);
         assert_eq!(detect(|k| env.get(k).cloned(), false), None);
+    }
+
+    #[test]
+    fn redact_detected_strips_credentials_before_storing_active_proxy() {
+        let raw = DetectedProxy {
+            url: "socks5h://alice:s3cret@127.0.0.1:1080".to_string(),
+            source: "ALL_PROXY",
+        };
+        let stored = redact_detected(raw);
+        assert_eq!(stored.url, "socks5h://127.0.0.1:1080");
+        assert_eq!(stored.source, "ALL_PROXY");
+        assert!(!stored.url.contains("alice"));
+        assert!(!stored.url.contains("s3cret"));
     }
 }

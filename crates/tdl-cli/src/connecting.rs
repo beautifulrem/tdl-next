@@ -226,39 +226,13 @@ fn proxy_route(
     proxy_flag: Option<&str>,
     detected: Option<&DetectedProxy>,
 ) -> Option<(String, Option<&'static str>)> {
-    if let Some(endpoint) = proxy_flag.and_then(proxy_endpoint) {
+    if let Some(endpoint) = proxy_flag.and_then(crate::system_proxy::redact_endpoint) {
         return Some((endpoint, None));
     }
     let found = detected?;
-    Some((proxy_endpoint(&found.url)?, Some(found.source)))
-}
-
-/// Formats a proxy URL as `scheme://host:port` (never credentials), or `None` when unset,
-/// empty, direct, or unparsable.
-fn proxy_endpoint(raw: &str) -> Option<String> {
-    if raw.trim().is_empty() {
-        return None;
-    }
-    let parsed = tdl_protocol::ProxyConfig::from_url(raw).ok()?;
-    let (scheme, host, port) = match &parsed {
-        tdl_protocol::ProxyConfig::Direct => return None,
-        tdl_protocol::ProxyConfig::Socks5 {
-            host,
-            port,
-            remote_dns,
-            ..
-        } => (
-            if *remote_dns { "socks5h" } else { "socks5" },
-            host.as_str(),
-            *port,
-        ),
-        tdl_protocol::ProxyConfig::HttpConnect {
-            host, port, tls, ..
-        } => (if *tls { "https" } else { "http" }, host.as_str(), *port),
-    };
-    Some(format!(
-        "{scheme}://{}",
-        crate::system_proxy::format_host_port(host, port)
+    Some((
+        crate::system_proxy::redact_endpoint(&found.url)?,
+        Some(found.source),
     ))
 }
 
