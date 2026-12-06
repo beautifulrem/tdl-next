@@ -126,7 +126,8 @@ impl TransferKernel {
         cancel: CancelToken,
     ) -> Result<KernelDownloadResult, EngineError> {
         let _transfer_lock =
-            acquire_shared_transfer_lock(transfer_lock_path(&self.storage, &self.config)).await?;
+            acquire_shared_transfer_lock(transfer_lock_path(&self.storage, &self.config), &cancel)
+                .await?;
         let base = paths.final_path.base_dir();
         let current_base = std::fs::canonicalize(base)
             .map_err(|e| EngineError::from_io_with_path(base.display().to_string(), e))?;

@@ -245,7 +245,7 @@ impl TakeoutManager {
                 task_id: None,
                 dc_id: Some(self.backend.home_dc()),
                 peer_id: None,
-                wait_seconds: delay_secs,
+                wait_seconds: wait_secs,
                 premium: false,
                 kind: RateLimitKind::TakeoutInitDelay,
                 until_ms,

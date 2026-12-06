@@ -31,10 +31,10 @@ impl EngineHandle {
         opts: DownloadOptions,
         cancel: CancelToken,
     ) -> Result<DownloadSummary, EngineError> {
-        let _transfer_lock = acquire_shared_transfer_lock(transfer_lock_path(
-            &self.inner.storage,
-            &self.inner.config,
-        ))
+        let _transfer_lock = acquire_shared_transfer_lock(
+            transfer_lock_path(&self.inner.storage, &self.inner.config),
+            &cancel,
+        )
         .await?;
         crate::services::dl::submit_download(self, opts, cancel).await
     }
@@ -56,10 +56,10 @@ impl EngineHandle {
         opts: UploadOptions,
         cancel: CancelToken,
     ) -> Result<UploadSummary, EngineError> {
-        let _transfer_lock = acquire_shared_transfer_lock(transfer_lock_path(
-            &self.inner.storage,
-            &self.inner.config,
-        ))
+        let _transfer_lock = acquire_shared_transfer_lock(
+            transfer_lock_path(&self.inner.storage, &self.inner.config),
+            &cancel,
+        )
         .await?;
         crate::services::up::submit_upload(self, opts, cancel).await
     }
@@ -71,10 +71,10 @@ impl EngineHandle {
         opts: ForwardOptions,
         cancel: CancelToken,
     ) -> Result<ForwardSummary, EngineError> {
-        let _transfer_lock = acquire_shared_transfer_lock(transfer_lock_path(
-            &self.inner.storage,
-            &self.inner.config,
-        ))
+        let _transfer_lock = acquire_shared_transfer_lock(
+            transfer_lock_path(&self.inner.storage, &self.inner.config),
+            &cancel,
+        )
         .await?;
         crate::services::forward::submit_forward(self, opts, cancel).await
     }

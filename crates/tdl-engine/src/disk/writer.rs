@@ -420,7 +420,9 @@ fn open_staging_file(
                     .write(true)
                     .open(part_p)
                     .map_err(|e| EngineError::from_io_with_path(&part_str, e))?;
-                if preallocate && total_size > 0 && meta.len() != total_size {
+                let needs_resize = (preallocate && total_size > 0 && meta.len() != total_size)
+                    || (!preallocate && meta.len() > total_size);
+                if needs_resize {
                     f.set_len(total_size)
                         .map_err(|e| EngineError::from_io_with_path(&part_str, e))?;
                 }
@@ -469,15 +471,15 @@ fn finalize_file(
     let part_str = part_p.display().to_string();
     let final_str = final_p.display().to_string();
 
-    if fsync {
-        file.sync_all()
-            .map_err(|e| EngineError::from_io_with_path(&part_str, e))?;
-    }
     if let Some(ts) = mtime_unix
         && ts >= 0
     {
         let mtime = UNIX_EPOCH + Duration::from_secs(ts as u64);
         file.set_modified(mtime)
+            .map_err(|e| EngineError::from_io_with_path(&part_str, e))?;
+    }
+    if fsync {
+        file.sync_all()
             .map_err(|e| EngineError::from_io_with_path(&part_str, e))?;
     }
     // Close file descriptor explicitly before rename (mandatory on Windows).
@@ -502,7 +504,8 @@ fn finalize_file(
 
     std::fs::rename(part_p, final_p).map_err(|e| EngineError::from_io_with_path(&final_str, e))?;
 
-    if let Some(parent) = final_p.parent()
+    if fsync
+        && let Some(parent) = final_p.parent()
         && let Ok(dir) = File::open(parent)
     {
         let _ = dir.sync_all();

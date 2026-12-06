@@ -1,8 +1,12 @@
 use std::collections::HashMap;
 use std::sync::{Mutex, MutexGuard};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use crate::config::AdaptiveConfig;
+
+/// Window over which `min_rtt_ms` stays pinned before expiring so a long-lived session
+/// adapts cleanly after a route/network latency shift (e.g. VPN or Wi-Fi transition).
+const MIN_RTT_WINDOW: Duration = Duration::from_secs(60);
 
 #[derive(Debug, Clone)]
 struct DcAimdState {
@@ -10,6 +14,7 @@ struct DcAimdState {
     streak: u32,
     ewma_rtt_q8: Option<u64>,
     min_rtt_ms: Option<u64>,
+    min_rtt_at: Option<Instant>,
 }
 
 impl DcAimdState {
@@ -20,6 +25,7 @@ impl DcAimdState {
             streak: 0,
             ewma_rtt_q8: None,
             min_rtt_ms: None,
+            min_rtt_at: None,
         }
     }
 }
@@ -57,6 +63,10 @@ impl AdaptiveConcurrencyController {
 
     /// Feeds a successful chunk's RTT into the AIMD loop for `dc_id`.
     pub fn on_chunk_success(&self, dc_id: i32, rtt: Duration) {
+        self.on_chunk_success_at(dc_id, rtt, Instant::now());
+    }
+
+    fn on_chunk_success_at(&self, dc_id: i32, rtt: Duration, now: Instant) {
         if !self.cfg.enabled {
             return;
         }
@@ -70,12 +80,23 @@ impl AdaptiveConcurrencyController {
             .entry(dc_id)
             .or_insert_with(|| DcAimdState::new(max_w.min(min_w.max(2))));
 
-        let prev_min = state.min_rtt_ms;
+        let window_expired = state
+            .min_rtt_at
+            .is_none_or(|t| now.saturating_duration_since(t) >= MIN_RTT_WINDOW);
+        let prev_min = if window_expired {
+            None
+        } else {
+            state.min_rtt_ms
+        };
         let min_rtt = match prev_min {
             Some(prev) => prev.min(rtt_ms),
             None => rtt_ms,
         };
+        if window_expired || prev_min.is_none_or(|prev| rtt_ms <= prev) {
+            state.min_rtt_at = Some(now);
+        }
         let ewma_q8 = match (state.ewma_rtt_q8, prev_min) {
+            (_, None) => rtt_q8,
             (Some(_), Some(prev)) if rtt_ms < prev => rtt_q8,
             (Some(prev_q8), _) => (prev_q8.saturating_mul(3).saturating_add(rtt_q8)) / 4,
             (None, _) => rtt_q8,
@@ -243,6 +264,41 @@ mod tests {
             ctrl.on_chunk_success(2, Duration::from_millis(5));
         }
         assert_eq!(ctrl.target_workers(2, 4), 2);
+    }
+
+    #[test]
+    fn min_rtt_baseline_refreshes_after_window_so_latency_shift_recovers() {
+        let cfg = AdaptiveConfig {
+            enabled: true,
+            min_workers: 1,
+            max_workers: 6,
+            rtt_spike_factor_num: 5,
+            rtt_spike_factor_den: 2,
+            increase_streak: 2,
+        };
+        let ctrl = AdaptiveConcurrencyController::new(cfg);
+        let t0 = Instant::now();
+        ctrl.on_chunk_success_at(1, Duration::from_millis(10), t0);
+
+        // Route shifts to steady 40ms (> 2.5x of 10ms) inside window: backs off to min.
+        for i in 1..=5 {
+            ctrl.on_chunk_success_at(1, Duration::from_millis(40), t0 + Duration::from_secs(i));
+        }
+        assert_eq!(ctrl.target_workers(1, 6), 1);
+
+        // Once the 60s baseline window expires, steady 40ms becomes the new baseline and cwnd grows.
+        let t_later = t0 + MIN_RTT_WINDOW + Duration::from_secs(1);
+        for i in 0..6 {
+            ctrl.on_chunk_success_at(
+                1,
+                Duration::from_millis(40),
+                t_later + Duration::from_millis(i * 100),
+            );
+        }
+        assert!(
+            ctrl.target_workers(1, 6) >= 3,
+            "cwnd must recover after min_rtt window expires"
+        );
     }
 
     #[test]

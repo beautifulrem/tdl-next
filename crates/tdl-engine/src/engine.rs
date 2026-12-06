@@ -20,7 +20,9 @@ use crate::pool::DcPoolCoordinator;
 use crate::scheduler::{TransferKernel, now_unix_ms};
 use crate::serve_stream::{ServeMediaEntry, ServeMediaRangeReader};
 use crate::takeout::{TakeoutLease, TakeoutManager};
-use crate::transfer_lock::{transfer_lock_path, try_exclusive_transfer_lock};
+use crate::transfer_lock::{
+    ExclusiveTransferLock, transfer_lock_path, try_exclusive_transfer_lock,
+};
 mod services;
 mod transfers;
 
@@ -274,11 +276,14 @@ impl EngineHandle {
     /// Runs startup SQLite/filesystem reconciliation for interrupted tasks and `.part` staging files.
     pub async fn reconcile_on_startup(&self) -> Result<ReconcileReport, EngineError> {
         let lock_path = transfer_lock_path(&self.inner.storage, &self.inner.config);
-        let Some(_lock_guard) = try_exclusive_transfer_lock(lock_path).await? else {
-            tracing::debug!(
-                "skipping startup reconciliation while an active transfer session holds tdln.transfer.lock"
-            );
-            return Ok(ReconcileReport::default());
+        let _lock_guard = match try_exclusive_transfer_lock(lock_path).await? {
+            ExclusiveTransferLock::Acquired(guard) => guard,
+            ExclusiveTransferLock::Contended => {
+                tracing::debug!(
+                    "skipping startup reconciliation while an active transfer session holds tdln.transfer.lock"
+                );
+                return Ok(ReconcileReport::default());
+            }
         };
         let report = self
             .inner

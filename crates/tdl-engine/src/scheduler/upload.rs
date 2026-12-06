@@ -310,7 +310,8 @@ impl TransferKernel {
         cancel: CancelToken,
     ) -> Result<UploadedFileHandle, EngineError> {
         let _transfer_lock =
-            acquire_shared_transfer_lock(transfer_lock_path(&self.storage, &self.config)).await?;
+            acquire_shared_transfer_lock(transfer_lock_path(&self.storage, &self.config), &cancel)
+                .await?;
         let PreparedUpload {
             source_file,
             source_modified,
