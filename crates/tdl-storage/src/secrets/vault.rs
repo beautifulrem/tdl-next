@@ -185,7 +185,7 @@ pub(super) fn resolve_backend(
     // Read like every boolean `TDLN_*` variable. Unknown or non-UTF-8 values are rejected:
     // ignoring them would put secrets in the OS keychain the user asked to keep them out of.
     let disabled_by_env = match std::env::var_os("TDLN_DISABLE_KEYRING") {
-        Some(raw) if mode == SecretBackendMode::Auto => {
+        Some(raw) => {
             let s = raw.into_string().map_err(|_| {
                 StorageError::Domain(tdl_core::CoreError::InvalidConfig(
                     "invalid TDLN_DISABLE_KEYRING: value is not valid UTF-8".to_string(),
@@ -197,11 +197,11 @@ pub(super) fn resolve_backend(
                 tdl_core::parse_env_bool(&s, "TDLN_DISABLE_KEYRING")?
             }
         }
-        _ => false,
+        None => false,
     };
     let empty_dbus = std::env::var_os("DBUS_SESSION_BUS_ADDRESS").is_some_and(|v| v.is_empty());
 
-    if (disabled_by_env || empty_dbus) && mode == SecretBackendMode::Auto {
+    if disabled_by_env || empty_dbus {
         let reason = if disabled_by_env {
             "TDLN_DISABLE_KEYRING is set".to_string()
         } else {
@@ -232,17 +232,12 @@ pub(super) fn resolve_backend(
             reason: None,
             vault_path: None,
         }),
-        Some(err) => {
-            if mode == SecretBackendMode::KeyringOnly {
-                return Err(StorageError::SecretStoreUnavailable(err));
-            }
-            Ok(SecretBackendStatus {
-                active_backend: SecretBackendKind::EncryptedFile,
-                keyring_probe_ok: false,
-                reason: Some(format!("OS keyring unavailable: {err}")),
-                vault_path: Some(vault_path.to_path_buf()),
-            })
-        }
+        Some(err) => Ok(SecretBackendStatus {
+            active_backend: SecretBackendKind::EncryptedFile,
+            keyring_probe_ok: false,
+            reason: Some(format!("OS keyring unavailable: {err}")),
+            vault_path: Some(vault_path.to_path_buf()),
+        }),
     }
 }
 

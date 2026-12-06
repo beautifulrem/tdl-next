@@ -9,8 +9,8 @@ use zeroize::Zeroizing;
 use super::vault::{compute_dir_hash16, resolve_backend};
 use super::{
     AccountCredentials, AccountCredentialsDto, KEYRING_SERVICE, SecretBackendKind,
-    SecretBackendMode, SecretBackendStatus, ServeAuthToken, VAULT_FILE_NAME, VAULT_KEY_FILE_NAME,
-    VAULT_LOCK_FILE_NAME, global_vault_lock,
+    SecretBackendMode, SecretBackendStatus, SecretString, ServeAuthToken, VAULT_FILE_NAME,
+    VAULT_KEY_FILE_NAME, VAULT_LOCK_FILE_NAME, global_vault_lock,
 };
 use crate::error::StorageError;
 use crate::fs_sec::{
@@ -23,6 +23,12 @@ impl Drop for VaultFileLock {
     fn drop(&mut self) {
         let _ = self.0.unlock();
     }
+}
+
+#[derive(Default)]
+pub(crate) struct PurgedNamespaceSecrets {
+    account: Option<AccountCredentials>,
+    serve_token: Option<ServeAuthToken>,
 }
 
 /// Namespace-scoped secret store backed by OS keychain (`keyring 4.2` `v1`) with an explicit
@@ -317,6 +323,14 @@ impl SecretStore {
     ) -> Result<(), StorageError> {
         let _guard = self.lock.lock().unwrap_or_else(|p| p.into_inner());
         let _flock = self.lock_file_exclusive()?;
+        self.store_serve_token_inner(namespace, token)
+    }
+
+    fn store_serve_token_inner(
+        &self,
+        namespace: &Namespace,
+        token: &ServeAuthToken,
+    ) -> Result<(), StorageError> {
         match self.status.active_backend {
             SecretBackendKind::OsKeyring => {
                 Self::keyring_entry(&self.keyring_user("serve_token", namespace.as_str()))?
@@ -325,9 +339,10 @@ impl SecretStore {
             }
             SecretBackendKind::EncryptedFile => {
                 let mut vault = self.read_or_init_vault()?;
-                vault
-                    .serve_tokens
-                    .insert(namespace.as_str().to_string(), token.as_str().to_string());
+                vault.serve_tokens.insert(
+                    namespace.as_str().to_string(),
+                    SecretString::new(token.as_str().to_string()),
+                );
                 self.write_vault(&vault)
             }
         }
@@ -337,6 +352,13 @@ impl SecretStore {
     pub fn load_serve_token(&self, namespace: &Namespace) -> Result<ServeAuthToken, StorageError> {
         let _guard = self.lock.lock().unwrap_or_else(|p| p.into_inner());
         let _flock = self.lock_file_shared()?;
+        self.load_serve_token_inner(namespace)
+    }
+
+    fn load_serve_token_inner(
+        &self,
+        namespace: &Namespace,
+    ) -> Result<ServeAuthToken, StorageError> {
         match self.status.active_backend {
             SecretBackendKind::OsKeyring => {
                 let entry =
@@ -355,31 +377,101 @@ impl SecretStore {
                     .serve_tokens
                     .remove(namespace.as_str())
                     .ok_or_else(|| StorageError::SecretNotFound(namespace.to_string()))?;
-                ServeAuthToken::new(raw)
+                ServeAuthToken::from_zeroizing(raw.into_zeroizing())
             }
         }
     }
 
-    /// Purges both account credentials and serve auth tokens for `namespace`.
-    pub(crate) fn purge_namespace(&self, namespace: &Namespace) -> Result<(), StorageError> {
+    /// Purges both account credentials and serve auth tokens for `namespace`, returning any prior
+    /// values so a caller can roll back if a subsequent SQLite transaction fails.
+    pub(crate) fn purge_namespace_returning_previous(
+        &self,
+        namespace: &Namespace,
+    ) -> Result<PurgedNamespaceSecrets, StorageError> {
         let _guard = self.lock.lock().unwrap_or_else(|p| p.into_inner());
         let _flock = self.lock_file_exclusive()?;
         match self.status.active_backend {
             SecretBackendKind::OsKeyring => {
-                self.delete_account_inner(namespace, false)?;
-                Self::keyring_delete_entry(&self.keyring_user("serve_token", namespace.as_str()))
+                let prev_token = match self.load_serve_token_inner(namespace) {
+                    Ok(tok) => Some(tok),
+                    Err(StorageError::SecretNotFound(_)) => None,
+                    Err(err) => return Err(err),
+                };
+                let prev_account = self.delete_account_inner(namespace, true)?;
+                if let Err(err) = Self::keyring_delete_entry(
+                    &self.keyring_user("serve_token", namespace.as_str()),
+                ) {
+                    if let Some(ref account) = prev_account {
+                        let _ = self.store_account_inner(account, false);
+                    }
+                    return Err(err);
+                }
+                Ok(PurgedNamespaceSecrets {
+                    account: prev_account,
+                    serve_token: prev_token,
+                })
             }
             SecretBackendKind::EncryptedFile => {
                 if !path_exists_non_symlink(&self.vault_path)? {
-                    return Ok(());
+                    return Ok(PurgedNamespaceSecrets::default());
                 }
                 let mut vault = self.read_or_init_vault()?;
-                let removed_account = vault.accounts.remove(namespace.as_str()).is_some();
-                let removed_token = vault.serve_tokens.remove(namespace.as_str()).is_some();
-                if removed_account || removed_token {
+                let prev_account = vault
+                    .accounts
+                    .remove(namespace.as_str())
+                    .map(AccountCredentialsDto::into_domain)
+                    .transpose()?;
+                let prev_token = vault
+                    .serve_tokens
+                    .remove(namespace.as_str())
+                    .map(|raw| ServeAuthToken::from_zeroizing(raw.into_zeroizing()))
+                    .transpose()?;
+                if prev_account.is_some() || prev_token.is_some() {
                     self.write_vault(&vault)?;
                 }
+                Ok(PurgedNamespaceSecrets {
+                    account: prev_account,
+                    serve_token: prev_token,
+                })
+            }
+        }
+    }
+
+    pub(crate) fn restore_namespace_secrets(
+        &self,
+        namespace: &Namespace,
+        prev: PurgedNamespaceSecrets,
+    ) -> Result<(), StorageError> {
+        if prev.account.is_none() && prev.serve_token.is_none() {
+            return Ok(());
+        }
+        let _guard = self.lock.lock().unwrap_or_else(|p| p.into_inner());
+        let _flock = self.lock_file_exclusive()?;
+        match self.status.active_backend {
+            SecretBackendKind::OsKeyring => {
+                if let Some(ref account) = prev.account {
+                    self.store_account_inner(account, false)?;
+                }
+                if let Some(ref token) = prev.serve_token {
+                    self.store_serve_token_inner(namespace, token)?;
+                }
                 Ok(())
+            }
+            SecretBackendKind::EncryptedFile => {
+                let mut vault = self.read_or_init_vault()?;
+                if let Some(ref account) = prev.account {
+                    vault.accounts.insert(
+                        namespace.as_str().to_string(),
+                        AccountCredentialsDto::from_domain(account),
+                    );
+                }
+                if let Some(ref token) = prev.serve_token {
+                    vault.serve_tokens.insert(
+                        namespace.as_str().to_string(),
+                        SecretString::new(token.as_str().to_string()),
+                    );
+                }
+                self.write_vault(&vault)
             }
         }
     }

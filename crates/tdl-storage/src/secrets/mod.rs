@@ -46,8 +46,6 @@ pub enum SecretBackendMode {
     /// otherwise fall back to `ChaCha20Poly1305` `0o600` encrypted vault.
     #[default]
     Auto,
-    /// Require OS keychain (fail if unavailable).
-    KeyringOnly,
     /// Force the local `ChaCha20Poly1305` `0o600` encrypted vault file.
     EncryptedFileOnly,
 }
@@ -107,7 +105,10 @@ pub struct ServeAuthToken(Zeroizing<String>);
 impl ServeAuthToken {
     /// Wraps an explicit non-empty bearer token.
     pub fn new(token: impl Into<String>) -> Result<Self, StorageError> {
-        let raw = Zeroizing::new(token.into());
+        Self::from_zeroizing(Zeroizing::new(token.into()))
+    }
+
+    pub(super) fn from_zeroizing(raw: Zeroizing<String>) -> Result<Self, StorageError> {
         if raw.trim().is_empty() {
             return Err(StorageError::VaultCorrupted(
                 "serve auth token must not be empty".to_string(),
@@ -136,20 +137,30 @@ impl fmt::Debug for ServeAuthToken {
     }
 }
 
+#[derive(Serialize, Deserialize)]
+#[serde(transparent)]
+pub(super) struct SecretString(String);
+
+impl SecretString {
+    pub(super) fn new(value: String) -> Self {
+        Self(value)
+    }
+
+    pub(super) fn into_zeroizing(mut self) -> Zeroizing<String> {
+        Zeroizing::new(std::mem::take(&mut self.0))
+    }
+}
+
+impl Drop for SecretString {
+    fn drop(&mut self) {
+        self.0.zeroize();
+    }
+}
+
 #[derive(Default, Serialize, Deserialize)]
 pub(super) struct VaultPayload {
     pub(super) accounts: BTreeMap<String, AccountCredentialsDto>,
-    pub(super) serve_tokens: BTreeMap<String, String>,
-}
-
-impl Drop for VaultPayload {
-    fn drop(&mut self) {
-        for val in self.serve_tokens.values_mut() {
-            val.zeroize();
-        }
-        self.accounts.clear();
-        self.serve_tokens.clear();
-    }
+    pub(super) serve_tokens: BTreeMap<String, SecretString>,
 }
 
 #[derive(Clone, Serialize, Deserialize)]

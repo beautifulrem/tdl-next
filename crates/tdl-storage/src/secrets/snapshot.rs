@@ -283,8 +283,18 @@ impl StorageHandle {
         let namespace = namespace.clone();
         let rt = tokio::runtime::Handle::current();
         run_secret_blocking(move || {
-            secrets.purge_namespace(&namespace)?;
-            rt.block_on(storage.delete_namespace(&namespace))
+            let prev = secrets.purge_namespace_returning_previous(&namespace)?;
+            if let Err(err) = rt.block_on(storage.delete_namespace(&namespace)) {
+                if let Err(rb_err) = secrets.restore_namespace_secrets(&namespace, prev) {
+                    tracing::warn!(
+                        %namespace,
+                        error = %rb_err,
+                        "failed to roll back SecretStore after purge_namespace_all SQLite error"
+                    );
+                }
+                return Err(err);
+            }
+            Ok(())
         })
         .await
     }
@@ -297,7 +307,7 @@ mod tests {
     use std::time::Duration;
 
     use super::*;
-    use crate::{SecretBackendMode, fs_sec::open_secure_rw};
+    use crate::{SecretBackendMode, ServeAuthToken, fs_sec::open_secure_rw};
 
     async fn drop_pending(future: impl Future) {
         let mut future = std::pin::pin!(future);
@@ -420,5 +430,50 @@ mod tests {
         assert_eq!(snap.dc_options.len(), 1);
         assert_eq!(snap.dc_options[0].id, 2);
         assert!(snap.dc_options[0].auth_key_hex.is_some());
+    }
+
+    #[tokio::test]
+    async fn purge_namespace_all_rolls_back_secrets_when_sqlite_delete_fails() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let storage = StorageHandle::open_in_dir(dir.path())
+            .await
+            .expect("storage");
+        let secrets =
+            SecretStore::open(dir.path(), SecretBackendMode::EncryptedFileOnly).expect("vault");
+        let ns = Namespace::default();
+        let profile = AppProfile::desktop();
+        let snapshot = tdl_protocol::TdlSession::new(2).export_snapshot();
+        storage
+            .save_session_split_with_proxy(
+                &secrets,
+                &ns,
+                &profile,
+                (Some(777), None),
+                &snapshot,
+                100,
+            )
+            .await
+            .expect("seed namespace");
+        let serve_token = ServeAuthToken::generate().expect("generate serve token");
+        secrets
+            .store_serve_token(&ns, &serve_token)
+            .expect("store serve token");
+
+        let stale_handle = storage.clone();
+        storage.shutdown().await.expect("shutdown writer");
+
+        let err = stale_handle
+            .purge_namespace_all(&secrets, &ns)
+            .await
+            .expect_err("purge must fail once writer is shut down");
+        assert!(matches!(err, StorageError::ActorClosed), "got: {err:?}");
+        assert_eq!(
+            secrets.load_account(&ns).expect("account restored").user_id,
+            Some(777)
+        );
+        assert_eq!(
+            secrets.load_serve_token(&ns).expect("serve token restored"),
+            serve_token
+        );
     }
 }
