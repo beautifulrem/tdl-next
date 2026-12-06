@@ -17,6 +17,7 @@ use std::sync::atomic::AtomicI32;
 
 use serde::{Deserialize, Serialize};
 use tdl_core::ProxyConfig;
+use zeroize::Zeroizing;
 
 use tdl_core::AppConfig;
 use tdl_engine::{
@@ -103,11 +104,18 @@ where
 }
 
 /// How the running binary was installed.
-pub(crate) fn current_channel() -> InstallChannel {
+fn current_channel() -> InstallChannel {
     let exe = std::env::current_exe()
         .map(|p| std::fs::canonicalize(&p).unwrap_or(p))
         .unwrap_or_else(|_| PathBuf::from("tdln"));
     detect_install_channel(&exe, |k| std::env::var(k).ok())
+}
+
+/// Async wrapper around [`current_channel`] so `current_exe` + `canonicalize` stay off Tokio workers.
+pub(crate) async fn current_channel_async() -> InstallChannel {
+    tokio::task::spawn_blocking(current_channel)
+        .await
+        .unwrap_or(InstallChannel::Standalone)
 }
 
 /// A command's pending update notice.
@@ -122,7 +130,11 @@ pub(crate) struct NoticeRun {
 impl NoticeRun {
     /// Starts the notice for a command about to run with `app`: refreshes the cached check in
     /// the background when it is a day old. `None` when this run stays quiet.
-    pub(crate) fn start(cmd: &Commands, output: &OutputConfig, app: &AppConfig) -> Option<Self> {
+    pub(crate) async fn start(
+        cmd: &Commands,
+        output: &OutputConfig,
+        app: &AppConfig,
+    ) -> Option<Self> {
         let env = |k: &str| std::env::var(k).ok();
         if quiet_reason(
             command_allows_notice(cmd),
@@ -134,24 +146,38 @@ impl NoticeRun {
         {
             return None;
         }
-        let notifier =
-            UpdateNotifier::new(app.clone(), env!("CARGO_PKG_VERSION"), current_channel());
-        if !notifier.applies() {
-            return None;
-        }
-        let pending_at_start = notifier.pending();
-        let check_child = if notifier.check_due() {
-            spawn_check(app).inspect(|_| notifier.mark_check_started())
-        } else {
-            None
-        };
-        Some(Self {
-            pending_at_start,
-            notifier,
-            app: app.clone(),
-            output: *output,
-            check_child,
+        let app_owned = app.clone();
+        let output_copy = *output;
+        tokio::task::spawn_blocking(move || {
+            let notifier = UpdateNotifier::new(
+                app_owned.clone(),
+                env!("CARGO_PKG_VERSION"),
+                current_channel(),
+            );
+            if !notifier.applies() {
+                return None;
+            }
+            let state = notifier.state();
+            let now = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |d| d.as_secs());
+            let pending_at_start = state.pending(notifier.current(), now);
+            let check_child = if state.check_due(now) {
+                spawn_check(&app_owned).inspect(|_| notifier.mark_check_started())
+            } else {
+                None
+            };
+            Some(Self {
+                pending_at_start,
+                notifier,
+                app: app_owned,
+                output: output_copy,
+                check_child,
+            })
         })
+        .await
+        .ok()
+        .flatten()
     }
 
     /// Shows the notice, if one is due, after a command that ended with `code`. Nothing here
@@ -167,11 +193,12 @@ impl NoticeRun {
         let Some(pending_at_start) = &self.pending_at_start else {
             return;
         };
-        let Some(notice) = self
-            .notifier
-            .pending()
-            .filter(|notice| notice == pending_at_start)
-        else {
+        let notifier = self.notifier.clone();
+        let current_pending = tokio::task::spawn_blocking(move || notifier.pending())
+            .await
+            .ok()
+            .flatten();
+        let Some(notice) = current_pending.filter(|notice| notice == pending_at_start) else {
             return;
         };
         let paint = Paint::stderr(&self.output);
@@ -181,7 +208,9 @@ impl NoticeRun {
                 for line in notice_lines(&paint, &notice, Some(&cmd)) {
                     let _ = write_stderr_line(&line);
                 }
-                self.notifier.remind_later(&notice.latest);
+                let notifier = self.notifier;
+                let latest = notice.latest;
+                let _ = tokio::task::spawn_blocking(move || notifier.remind_later(&latest)).await;
             }
             UpdateRoute::Silent => {}
         }
@@ -198,7 +227,9 @@ impl NoticeRun {
         match answer.as_deref().map(|a| a.trim().to_ascii_lowercase()) {
             Ok(a) if a == "y" || a == "yes" => self.update(paint, notice).await,
             Ok(a) if a == "n" || a == "no" => {
-                self.notifier.skip(&notice.latest);
+                let notifier = self.notifier;
+                let latest = notice.latest.clone();
+                let _ = tokio::task::spawn_blocking(move || notifier.skip(&latest)).await;
                 let _ = write_stderr_line(&paint.ink(
                     &format!(
                         "  Not asking about {} again · tdln update installs it any time",
@@ -210,14 +241,20 @@ impl NoticeRun {
             // Enter, or a line typed ahead for the shell: only an explicit `n` skips a
             // release for good, so anything else asks again tomorrow.
             Ok(_) => {
-                self.notifier.remind_later(&notice.latest);
+                let notifier = self.notifier;
+                let latest = notice.latest.clone();
+                let _ = tokio::task::spawn_blocking(move || notifier.remind_later(&latest)).await;
                 let _ = write_stderr_line(&paint.ink(
                     "  Asking again tomorrow · tdln update installs it any time",
                     Ink::Dim,
                 ));
             }
             // End of input or Ctrl-C: no answer, so ask again tomorrow.
-            Err(_) => self.notifier.remind_later(&notice.latest),
+            Err(_) => {
+                let notifier = self.notifier;
+                let latest = notice.latest.clone();
+                let _ = tokio::task::spawn_blocking(move || notifier.remind_later(&latest)).await;
+            }
         }
     }
 
@@ -232,7 +269,9 @@ impl NoticeRun {
         };
         let sig_num = Arc::new(AtomicI32::new(0));
         if let Err(err) = crate::commands::update::run(args, app, self.output, sig_num).await {
-            self.notifier.remind_later(&notice.latest);
+            let notifier = self.notifier;
+            let latest = notice.latest.clone();
+            let _ = tokio::task::spawn_blocking(move || notifier.remind_later(&latest)).await;
             let msg = tdl_core::text::sanitize_single_line(&err.to_string());
             let _ = write_stderr_line(&format!(
                 "{} {msg}{}",
@@ -302,7 +341,7 @@ pub(crate) fn app_for_update(app: &AppConfig) -> AppConfig {
 fn spawn_check(app: &AppConfig) -> Option<Child> {
     let exe = std::env::current_exe().ok()?;
     let check_app = app_for_update(app);
-    let request = serde_json::to_vec(&CheckRequest::from_app(&check_app)).ok()?;
+    let request = Zeroizing::new(serde_json::to_vec(&CheckRequest::from_app(&check_app)).ok()?);
     let mut cmd = Command::new(exe);
     cmd.env(CHECK_CHILD_ENV, "1")
         .stdin(Stdio::piped())
@@ -334,7 +373,7 @@ pub(crate) async fn run_check_child() {
     #[cfg(unix)]
     let _hangup = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::hangup());
     let read = tokio::task::spawn_blocking(|| {
-        let mut buf = Vec::new();
+        let mut buf = Zeroizing::new(Vec::new());
         io::stdin()
             .take(64 * 1024)
             .read_to_end(&mut buf)

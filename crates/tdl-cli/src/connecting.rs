@@ -311,7 +311,7 @@ mod tests {
     #[test]
     fn proxy_credentials_never_reach_the_route_label_or_error_hint() {
         let detected = DetectedProxy {
-            url: "http://alice:s3cret@10.0.0.5:3128".to_string(),
+            url: zeroize::Zeroizing::new("http://alice:s3cret@10.0.0.5:3128".to_string()),
             source: "ALL_PROXY",
         };
         let explicit = "socks5://bob:hunter2@127.0.0.1:1080";

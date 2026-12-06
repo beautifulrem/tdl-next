@@ -10,7 +10,7 @@ use tdl_engine::{
 use crate::cli::{NotifySwitch, UpdateArgs};
 use crate::commands::{interrupted_signal, run_cancellable, spawn_cancel_watcher};
 use crate::exit_code::{CliError, CliExit};
-use crate::notice::current_channel;
+use crate::notice::current_channel_async;
 use crate::output::{OutputConfig, write_json, write_stdout_line};
 use crate::prompt::prompt_confirm_or_eof_cancellable;
 use crate::style::{Outcome, Paint};
@@ -22,9 +22,9 @@ pub async fn run(
     sig_num: Arc<AtomicI32>,
 ) -> Result<CliExit, CliError> {
     if let Some(switch) = args.notify {
-        return set_notify(switch == NotifySwitch::On, &app, &output);
+        return set_notify(switch == NotifySwitch::On, &app, &output).await;
     }
-    let channel = current_channel();
+    let channel = current_channel_async().await;
     let cancel = CancelToken::new();
     let (local_sig, _guard) = spawn_cancel_watcher(cancel.clone(), sig_num);
 
@@ -218,9 +218,14 @@ fn report_managed(
 }
 
 /// `tdln update --notify on|off`: saves the switch for this data directory.
-fn set_notify(on: bool, app: &AppConfig, output: &OutputConfig) -> Result<CliExit, CliError> {
-    UpdateNotifier::new(app.clone(), env!("CARGO_PKG_VERSION"), current_channel())
-        .set_enabled(on)?;
+async fn set_notify(on: bool, app: &AppConfig, output: &OutputConfig) -> Result<CliExit, CliError> {
+    let channel = current_channel_async().await;
+    let app_owned = app.clone();
+    tokio::task::spawn_blocking(move || {
+        UpdateNotifier::new(app_owned, env!("CARGO_PKG_VERSION"), channel).set_enabled(on)
+    })
+    .await
+    .map_err(|e| CliError::General(format!("update notify task failed: {e}")))??;
     if output.json || output.jsonl {
         write_json(output, &serde_json::json!({ "notify": on }))?;
         return Ok(CliExit::Ok);

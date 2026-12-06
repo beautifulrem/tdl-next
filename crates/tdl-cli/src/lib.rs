@@ -96,7 +96,12 @@ where
         Err(err) => return handle_clap_error(err, &out_cfg),
     };
 
-    let proxy_flag = cli.global.proxy.clone();
+    // Keep only the credential-free endpoint for connection error hints.
+    let proxy_endpoint = cli
+        .global
+        .proxy
+        .as_deref()
+        .and_then(system_proxy::redact_endpoint);
     let sig_num = Arc::new(AtomicI32::new(0));
     let mut notice = None;
     let code = match commands::dispatch(cli, Arc::clone(&sig_num), &mut notice).await {
@@ -114,7 +119,7 @@ where
                 let mut stderr = io::stderr().lock();
                 let detected = system_proxy::active();
                 let hint = if err.is_connection_failure() {
-                    connecting::connection_hint(proxy_flag.as_deref(), detected.as_ref())
+                    connecting::connection_hint(proxy_endpoint.as_deref(), detected.as_ref())
                 } else {
                     String::new()
                 };

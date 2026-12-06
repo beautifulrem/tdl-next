@@ -1,5 +1,6 @@
 //! Account, backup, update, extension, diagnostic, completion, TUI, and version clap argument structs.
 
+use std::fmt;
 use std::path::PathBuf;
 
 use clap::{Args, Subcommand, ValueEnum, ValueHint};
@@ -16,7 +17,7 @@ pub enum LoginTypeArg {
     Qr,
 }
 
-#[derive(Debug, Args)]
+#[derive(Args)]
 pub struct LoginArgs {
     /// Login method: desktop, code, or qr (default: desktop)
     #[arg(short = 'T', long = "type", value_name = "TYPE", ignore_case = true)]
@@ -59,6 +60,20 @@ pub struct LoginArgs {
     /// Log out of Telegram Desktop after importing tdata without prompting
     #[arg(long = "logout-desktop")]
     pub logout_desktop: bool,
+}
+
+impl fmt::Debug for LoginArgs {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("LoginArgs")
+            .field("login_type", &self.login_type)
+            .field("code_alias", &self.code_alias)
+            .field("desktop", &self.desktop)
+            .field("passcode", &self.passcode.as_ref().map(|_| "[REDACTED]"))
+            .field("account_index", &self.account_index)
+            .field("user_id", &self.user_id)
+            .field("logout_desktop", &self.logout_desktop)
+            .finish()
+    }
 }
 
 #[derive(Debug, Args)]

@@ -268,7 +268,7 @@ pub async fn dispatch(
         }
         other => {
             let app = build_app_config(&cli.global, matches!(other, Commands::Update(_))).await?;
-            *notice = NoticeRun::start(&other, &output, &app);
+            *notice = NoticeRun::start(&other, &output, &app).await;
             if let Some(warning) = storage_path_warning(&app) {
                 let paint = Paint::stderr(&output);
                 write_stderr_line(&format!("{} {warning}", paint.ink("warning:", Ink::Warn)))?;

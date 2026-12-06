@@ -9,10 +9,10 @@ use crate::cli::{TuiArgs, TuiColorArg, TuiViewArg};
 use crate::commands::{interrupted_signal, spawn_cancel_watcher};
 use crate::config::{BootstrapPreset, SIGNAL_SHUTDOWN_TIMEOUT, bootstrap};
 use crate::exit_code::{CliError, CliExit, tui_exit_to_cli};
-use crate::notice::current_channel;
+use crate::notice::current_channel_async;
 use crate::output::OutputConfig;
 
-fn build_tui_config(args: TuiArgs, app: &AppConfig, output: OutputConfig) -> TuiConfig {
+async fn build_tui_config(args: TuiArgs, app: &AppConfig, output: OutputConfig) -> TuiConfig {
     let initial_view = match args.view {
         Some(TuiViewArg::Transfers) | None => TuiView::Transfers,
         Some(TuiViewArg::Queue) => TuiView::Queue,
@@ -28,15 +28,17 @@ fn build_tui_config(args: TuiArgs, app: &AppConfig, output: OutputConfig) -> Tui
         TuiColorArg::Mono => TuiColorMode::Mono,
     };
     // The TUI checks in-process: a session outlives the check, unlike a one-shot command.
-    let update_notifier = (!update_check_disabled_by_env(|key| std::env::var(key).ok()))
-        .then(|| {
-            UpdateNotifier::new(
-                crate::notice::app_for_update(app),
-                env!("CARGO_PKG_VERSION"),
-                current_channel(),
-            )
-        })
-        .filter(UpdateNotifier::applies);
+    let update_notifier = if update_check_disabled_by_env(|key| std::env::var(key).ok()) {
+        None
+    } else {
+        let channel = current_channel_async().await;
+        Some(UpdateNotifier::new(
+            crate::notice::app_for_update(app),
+            env!("CARGO_PKG_VERSION"),
+            channel,
+        ))
+        .filter(UpdateNotifier::applies)
+    };
 
     TuiConfig {
         namespace: app.namespace.clone(),
@@ -77,7 +79,7 @@ pub async fn run(
         return Err(CliError::Signal(sig));
     }
 
-    let tui_cfg = build_tui_config(args, &app, output);
+    let tui_cfg = build_tui_config(args, &app, output).await;
     let engine_arc = Arc::new(boot.engine);
     let backend_arc = boot.backend;
     // Independent token: engine `cancel_all` during namespace switches must not end the TUI.

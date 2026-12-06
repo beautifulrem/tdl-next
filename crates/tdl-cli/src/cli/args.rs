@@ -1,5 +1,7 @@
 //! Shared clap argument structs and value enums flattened into subcommands.
 
+use std::fmt;
+
 use clap::{Args, ValueEnum};
 
 use crate::output::OutputConfig;
@@ -55,7 +57,7 @@ pub struct ExtFilterArgs {
     pub exclude: Vec<String>,
 }
 
-#[derive(Debug, Args)]
+#[derive(Args)]
 pub struct BackupPassphraseArgs {
     /// Passphrase for encrypted backup archives (.backup.tdln.enc)
     #[arg(
@@ -65,4 +67,15 @@ pub struct BackupPassphraseArgs {
         value_name = "PASSPHRASE"
     )]
     pub passphrase: Option<String>,
+}
+
+impl fmt::Debug for BackupPassphraseArgs {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("BackupPassphraseArgs")
+            .field(
+                "passphrase",
+                &self.passphrase.as_ref().map(|_| "[REDACTED]"),
+            )
+            .finish()
+    }
 }

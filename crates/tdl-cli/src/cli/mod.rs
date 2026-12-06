@@ -1,4 +1,5 @@
 use std::ffi::OsString;
+use std::fmt;
 
 use clap::{Args, Parser, Subcommand, ValueHint};
 
@@ -38,7 +39,7 @@ where
         .map_err(|_| format!("expected a non-negative integer, got '{s}'"))
 }
 
-#[derive(Debug, Clone, Default, Args)]
+#[derive(Clone, Default, Args)]
 #[command(next_help_heading = "Global Options")]
 pub struct GlobalArgs {
     /// Account/storage namespace
@@ -191,6 +192,30 @@ pub struct GlobalArgs {
     pub no_color: bool,
 }
 
+impl fmt::Debug for GlobalArgs {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("GlobalArgs")
+            .field("ns", &self.ns)
+            .field("storage", &self.storage)
+            .field("proxy", &self.proxy.as_ref().map(|_| "[REDACTED]"))
+            .field("ntp", &self.ntp)
+            .field("reconnect_timeout", &self.reconnect_timeout)
+            .field("threads", &self.threads)
+            .field("limit", &self.limit)
+            .field("pool", &self.pool)
+            .field("delay", &self.delay)
+            .field("size", &self.size)
+            .field("template", &self.template)
+            .field("debug", &self.debug)
+            .field("verbose", &self.verbose)
+            .field("disable_progress_ps", &self.disable_progress_ps)
+            .field("json", &self.json)
+            .field("jsonl", &self.jsonl)
+            .field("no_color", &self.no_color)
+            .finish()
+    }
+}
+
 #[derive(Debug, Subcommand)]
 pub enum Commands {
     /// Authenticate a Telegram account (desktop tdata, SMS code, or QR)
@@ -258,4 +283,33 @@ pub enum Commands {
 fn parse_bool_word(raw: &str) -> Result<bool, String> {
     tdl_core::parse_env_bool(raw, "the value")
         .map_err(|_| "expected one of 1, true, yes, on, 0, false, no, off".to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cli_args_debug_redacts_secrets() {
+        let cli = Cli::try_parse_from([
+            "tdln",
+            "--proxy",
+            "socks5://alice:s3cret@127.0.0.1:1080",
+            "login",
+            "--passcode",
+            "top-secret-passcode",
+        ])
+        .expect("parse login");
+        let dbg = format!("{cli:?}");
+        for secret in ["alice", "s3cret", "top-secret-passcode"] {
+            assert!(!dbg.contains(secret), "{secret} leaked in {dbg}");
+        }
+        assert!(dbg.contains("[REDACTED]"));
+
+        let backup = Cli::try_parse_from(["tdln", "backup", "--passphrase", "vault-passphrase"])
+            .expect("parse backup");
+        let bdbg = format!("{backup:?}");
+        assert!(!bdbg.contains("vault-passphrase"), "{bdbg}");
+        assert!(bdbg.contains("[REDACTED]"));
+    }
 }

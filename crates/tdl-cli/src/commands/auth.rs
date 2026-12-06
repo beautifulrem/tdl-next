@@ -37,11 +37,12 @@ struct LoginJsonSummary {
 }
 
 pub async fn run_login(
-    args: LoginArgs,
+    mut args: LoginArgs,
     app: AppConfig,
     output: OutputConfig,
     sig_num: Arc<AtomicI32>,
 ) -> Result<CliExit, CliError> {
+    let passcode = args.passcode.take().map(Zeroizing::new);
     let method = if let Some(explicit) = args.login_type {
         explicit
     } else if args.code_alias {
@@ -52,7 +53,7 @@ pub async fn run_login(
 
     if method != LoginTypeArg::Desktop
         && (args.desktop.is_some()
-            || args.passcode.is_some()
+            || passcode.is_some()
             || args.account_index.is_some()
             || args.user_id.is_some()
             || args.logout_desktop)
@@ -71,7 +72,7 @@ pub async fn run_login(
             engine.ensure_namespace_not_signed_in().await?;
             match method {
                 LoginTypeArg::Desktop => {
-                    run_login_desktop(&engine, args, output, &cancel, &local_sig).await
+                    run_login_desktop(&engine, args, passcode, output, &cancel, &local_sig).await
                 }
                 LoginTypeArg::Code => run_login_code(&engine, output, &cancel, &local_sig).await,
                 LoginTypeArg::Qr => run_login_qr(&engine, output, &cancel, &local_sig).await,
@@ -94,13 +95,14 @@ async fn inspect_tdata_blocking(
 
 async fn run_login_desktop(
     engine: &EngineHandle,
-    mut args: LoginArgs,
+    args: LoginArgs,
+    passcode_arg: Option<Zeroizing<String>>,
     output: OutputConfig,
     cancel: &CancelToken,
     local_sig: &AtomicI32,
 ) -> Result<CliExit, CliError> {
-    let explicit_passcode = args.passcode.is_some();
-    let mut passcode = Zeroizing::new(args.passcode.take().unwrap_or_default());
+    let explicit_passcode = passcode_arg.is_some();
+    let mut passcode = passcode_arg.unwrap_or_else(|| Zeroizing::new(String::new()));
     let inspection = match run_cancellable(
         cancel,
         local_sig,

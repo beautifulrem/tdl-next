@@ -6,19 +6,32 @@
 //! A candidate is used only if its port accepts a TCP connection, so a proxy app that was
 //! closed without clearing the system setting does not break direct connections.
 
+use std::fmt;
 use std::net::{SocketAddr, TcpStream, ToSocketAddrs};
 use std::process::{Command, Stdio};
 use std::sync::{Mutex, PoisonError};
 use std::time::Duration;
 
+use zeroize::Zeroizing;
+
 /// A proxy found on this machine.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct DetectedProxy {
     /// Normalized URL (`http://host:port` or `socks5://host:port`). It keeps any
     /// `user:pass@`, so only its credential-free endpoint is ever shown.
-    pub url: String,
+    pub url: Zeroizing<String>,
     /// Where it came from, for display (`HTTPS_PROXY`, `Windows settings`, ...).
     pub source: &'static str,
+}
+
+impl fmt::Debug for DetectedProxy {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let redacted = redact_endpoint(&self.url).unwrap_or_else(|| "[REDACTED]".to_string());
+        f.debug_struct("DetectedProxy")
+            .field("url", &redacted)
+            .field("source", &self.source)
+            .finish()
+    }
 }
 
 static ACTIVE: Mutex<Option<DetectedProxy>> = Mutex::new(None);
@@ -40,7 +53,7 @@ pub(crate) fn remember(found: DetectedProxy) {
 }
 
 fn redact_detected(mut found: DetectedProxy) -> DetectedProxy {
-    found.url = redact_endpoint(&found.url).unwrap_or_default();
+    found.url = Zeroizing::new(redact_endpoint(&found.url).unwrap_or_default());
     found
 }
 
@@ -72,7 +85,10 @@ where
             continue;
         };
         if reachable(&url) {
-            return Some(DetectedProxy { url, source: key });
+            return Some(DetectedProxy {
+                url: Zeroizing::new(url),
+                source: key,
+            });
         }
     }
     if probe_os {
@@ -202,7 +218,7 @@ fn os_proxies() -> Vec<DetectedProxy> {
     parse_windows_reg(&out)
         .into_iter()
         .map(|url| DetectedProxy {
-            url,
+            url: Zeroizing::new(url),
             source: "Windows proxy settings",
         })
         .collect()
@@ -216,7 +232,7 @@ fn os_proxies() -> Vec<DetectedProxy> {
     parse_scutil(&out)
         .into_iter()
         .map(|url| DetectedProxy {
-            url,
+            url: Zeroizing::new(url),
             source: "macOS proxy settings",
         })
         .collect()
@@ -231,7 +247,7 @@ fn os_proxies() -> Vec<DetectedProxy> {
     parse_gsettings(&out)
         .into_iter()
         .map(|url| DetectedProxy {
-            url,
+            url: Zeroizing::new(url),
             source: "GNOME proxy settings",
         })
         .collect()
@@ -496,7 +512,7 @@ org.gnome.system.proxy.socks port 7891
             ("no_proxy", "localhost".to_string()),
         ]);
         let found = detect(|k| env.get(k).cloned(), false).expect("fallback detected");
-        assert_eq!(found.url, format!("http://127.0.0.1:{port}"));
+        assert_eq!(found.url.as_str(), format!("http://127.0.0.1:{port}"));
         assert_eq!(found.source, "HTTPS_PROXY");
 
         let blocked = HashMap::from([
@@ -513,7 +529,7 @@ org.gnome.system.proxy.socks port 7891
         let port = listener.local_addr().expect("addr").port();
         let env = HashMap::from([("https_proxy", format!("127.0.0.1:{port}"))]);
         let found = detect(|k| env.get(k).cloned(), false).expect("detected");
-        assert_eq!(found.url, format!("http://127.0.0.1:{port}"));
+        assert_eq!(found.url.as_str(), format!("http://127.0.0.1:{port}"));
         assert_eq!(found.source, "https_proxy");
         drop(listener);
 
@@ -535,11 +551,13 @@ org.gnome.system.proxy.socks port 7891
     #[test]
     fn redact_detected_strips_credentials_before_storing_active_proxy() {
         let raw = DetectedProxy {
-            url: "socks5h://alice:s3cret@127.0.0.1:1080".to_string(),
+            url: Zeroizing::new("socks5h://alice:s3cret@127.0.0.1:1080".to_string()),
             source: "ALL_PROXY",
         };
+        let dbg = format!("{raw:?}");
+        assert!(!dbg.contains("alice") && !dbg.contains("s3cret"), "{dbg}");
         let stored = redact_detected(raw);
-        assert_eq!(stored.url, "socks5h://127.0.0.1:1080");
+        assert_eq!(stored.url.as_str(), "socks5h://127.0.0.1:1080");
         assert_eq!(stored.source, "ALL_PROXY");
         assert!(!stored.url.contains("alice"));
         assert!(!stored.url.contains("s3cret"));
