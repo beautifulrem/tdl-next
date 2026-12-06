@@ -1,6 +1,7 @@
 use std::collections::HashMap;
 use std::net::SocketAddr;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use grammers_mtproto::{mtp, transport};
@@ -26,6 +27,23 @@ use crate::types::{CdnRedirectInfo, DownloadChunk, FileHashEntry, FileLocation};
 type CdnSenderPoolKey = (i32, SocketAddr, Option<String>);
 type CdnSender = Sender<transport::Full, mtp::Encrypted>;
 
+#[derive(Clone)]
+struct CachedCdnAuthKey {
+    generation: u64,
+    key: Zeroizing<[u8; 256]>,
+}
+
+struct PooledCdnSender {
+    generation: u64,
+    sender: CdnSender,
+}
+
+struct CheckedOutSender {
+    sender: CdnSender,
+    key_gen: u64,
+    initialized: bool,
+}
+
 enum CdnInvokeFailure {
     Invocation(grammers_mtsender::InvocationError),
     TimedOut(Duration),
@@ -38,9 +56,10 @@ pub(crate) struct CdnClient {
     test_cdn_key: Option<Arc<RsaPublicKeyEntry>>,
     reconnect_timeout: Option<Duration>,
     cdn_keys: RwLock<HashMap<i32, Vec<Arc<RsaPublicKeyEntry>>>>,
-    cdn_auth_keys: RwLock<HashMap<i32, Zeroizing<[u8; 256]>>>,
+    cdn_auth_keys: RwLock<HashMap<i32, CachedCdnAuthKey>>,
+    next_auth_key_gen: AtomicU64,
     cdn_init_locks: crate::dc_locks::DcLocks,
-    cdn_senders: Mutex<HashMap<CdnSenderPoolKey, Vec<CdnSender>>>,
+    cdn_senders: Mutex<HashMap<CdnSenderPoolKey, Vec<PooledCdnSender>>>,
     cdn_hash_cache: std::sync::Mutex<CdnHashCache>,
 }
 
@@ -56,6 +75,7 @@ impl CdnClient {
             reconnect_timeout,
             cdn_keys: RwLock::new(HashMap::new()),
             cdn_auth_keys: RwLock::new(HashMap::new()),
+            next_auth_key_gen: AtomicU64::new(1),
             cdn_init_locks: crate::dc_locks::DcLocks::new(),
             cdn_senders: Mutex::new(HashMap::new()),
             cdn_hash_cache: std::sync::Mutex::new(CdnHashCache::default()),
@@ -111,6 +131,35 @@ impl CdnClient {
         })
     }
 
+    async fn store_auth_key(&self, dc_id: i32, key: Zeroizing<[u8; 256]>) -> CachedCdnAuthKey {
+        let generation = self.next_auth_key_gen.fetch_add(1, Ordering::Relaxed);
+        let entry = CachedCdnAuthKey { generation, key };
+        self.cdn_auth_keys
+            .write()
+            .await
+            .insert(dc_id, entry.clone());
+        entry
+    }
+
+    async fn invalidate_cdn_auth_key(&self, dc_id: i32, failed_gen: u64) {
+        // Hold `cdn_auth_keys` write lock across sender eviction so `return_cdn_sender`
+        // (which holds the read lock) cannot re-insert a stale-generation sender.
+        let mut keys = self.cdn_auth_keys.write().await;
+        if keys
+            .get(&dc_id)
+            .is_some_and(|entry| entry.generation == failed_gen)
+        {
+            keys.remove(&dc_id);
+        }
+        let mut pool = self.cdn_senders.lock().await;
+        pool.retain(|&(key_dc_id, _, _), senders| {
+            if key_dc_id == dc_id {
+                senders.retain(|s| s.generation != failed_gen);
+            }
+            !senders.is_empty()
+        });
+    }
+
     async fn get_or_generate_auth_key(
         &self,
         main_handle: &SenderPoolHandle,
@@ -118,7 +167,7 @@ impl CdnClient {
         cdn_dc_id: i32,
         cdn_addr: SocketAddr,
         proxy_url: Option<&str>,
-    ) -> Result<Zeroizing<[u8; 256]>, ProtocolError> {
+    ) -> Result<CachedCdnAuthKey, ProtocolError> {
         if let Some(key) = self.cdn_auth_keys.read().await.get(&cdn_dc_id).cloned() {
             return Ok(key);
         }
@@ -152,11 +201,7 @@ impl CdnClient {
                 Err(e) => return Err(tag_flood_dc(e, cdn_dc_id)),
             };
 
-        self.cdn_auth_keys
-            .write()
-            .await
-            .insert(cdn_dc_id, auth_key.clone());
-        Ok(auth_key)
+        Ok(self.store_auth_key(cdn_dc_id, auth_key).await)
     }
 
     /// Downloads, decrypts, and SHA-256 verifies a CDN chunk, handling
@@ -231,11 +276,23 @@ impl CdnClient {
             .map_err(CdnInvokeFailure::Invocation)
     }
 
-    async fn return_cdn_sender(&self, pool_key: CdnSenderPoolKey, sender: CdnSender) {
+    async fn return_cdn_sender(
+        &self,
+        pool_key: CdnSenderPoolKey,
+        generation: u64,
+        sender: CdnSender,
+    ) {
+        let keys = self.cdn_auth_keys.read().await;
+        if keys
+            .get(&pool_key.0)
+            .is_none_or(|entry| entry.generation != generation)
+        {
+            return;
+        }
         let mut pool = self.cdn_senders.lock().await;
         let entry = pool.entry(pool_key).or_default();
         if entry.len() < 16 {
-            entry.push(sender);
+            entry.push(PooledCdnSender { generation, sender });
         }
     }
 }
@@ -293,7 +350,7 @@ impl CdnFetchCtx<'_> {
     async fn checkout_sender(
         &self,
         force_fresh: &mut bool,
-    ) -> Result<(CdnSender, bool), ProtocolError> {
+    ) -> Result<CheckedOutSender, ProtocolError> {
         let pooled = if *force_fresh {
             *force_fresh = false;
             None
@@ -305,12 +362,16 @@ impl CdnFetchCtx<'_> {
                 .get_mut(&self.pool_key)
                 .and_then(Vec::pop)
         };
-        if let Some(s) = pooled {
-            return Ok((s, true));
+        if let Some(pooled) = pooled {
+            return Ok(CheckedOutSender {
+                sender: pooled.sender,
+                key_gen: pooled.generation,
+                initialized: true,
+            });
         }
 
         let dc_id = self.redirect.dc_id;
-        let auth_key = self
+        let cached_key = self
             .client
             .get_or_generate_auth_key(
                 self.main_handle,
@@ -321,7 +382,7 @@ impl CdnFetchCtx<'_> {
             )
             .await?;
         let server_addr = make_server_addr(self.cdn_addr, self.proxy_url);
-        let connect_fut = connect_with_auth(transport::Full::new(), server_addr, *auth_key);
+        let connect_fut = connect_with_auth(transport::Full::new(), server_addr, *cached_key.key);
         let sender = with_timeout(self.client.reconnect_timeout, connect_fut)
             .await
             .map_err(|dur| {
@@ -330,7 +391,11 @@ impl CdnFetchCtx<'_> {
                 ))
             })?
             .map_err(|e| ProtocolError::TransientDisconnect(e.to_string()))?;
-        Ok((sender, false))
+        Ok(CheckedOutSender {
+            sender,
+            key_gen: cached_key.generation,
+            initialized: false,
+        })
     }
 
     async fn invoke_get_cdn_file(
@@ -372,33 +437,34 @@ impl CdnFetchCtx<'_> {
 
     async fn fetch_subchunks(
         &self,
-        sender: &mut CdnSender,
-        initialized: &mut bool,
+        checked_out: &mut CheckedOutSender,
         subchunks: &[(u64, i32)],
         attempt: usize,
         hashes: &mut Arc<Vec<FileHashEntry>>,
         force_fresh: &mut bool,
     ) -> Result<(Option<Vec<u8>>, bool), ProtocolError> {
-        let was_reused = *initialized;
+        let was_reused = checked_out.initialized;
         let single_subchunk = subchunks.len() == 1;
         let mut full_plaintext = Vec::new();
 
         for &(sub_offset, sub_limit) in subchunks {
             let cdn_resp = match self
-                .invoke_get_cdn_file(sender, *initialized, sub_offset, sub_limit)
+                .invoke_get_cdn_file(
+                    &mut checked_out.sender,
+                    checked_out.initialized,
+                    sub_offset,
+                    sub_limit,
+                )
                 .await?
             {
                 Ok(resp) => {
-                    *initialized = true;
+                    checked_out.initialized = true;
                     resp
                 }
                 Err(err) if is_cdn_404(&err) => {
-                    self.client.cdn_senders.lock().await.remove(&self.pool_key);
                     self.client
-                        .cdn_auth_keys
-                        .write()
-                        .await
-                        .remove(&self.redirect.dc_id);
+                        .invalidate_cdn_auth_key(self.redirect.dc_id, checked_out.key_gen)
+                        .await;
                     *force_fresh = true;
                     if attempt < 2 {
                         return Ok((None, false));
@@ -514,11 +580,10 @@ impl CdnFetchCtx<'_> {
                 }
             };
 
-            let (mut sender, mut initialized) = self.checkout_sender(&mut force_fresh).await?;
+            let mut checked_out = self.checkout_sender(&mut force_fresh).await?;
             let (plaintext_opt, keep_sender) = self
                 .fetch_subchunks(
-                    &mut sender,
-                    &mut initialized,
+                    &mut checked_out,
                     &subchunks,
                     attempt,
                     &mut hashes,
@@ -526,9 +591,13 @@ impl CdnFetchCtx<'_> {
                 )
                 .await?;
 
-            if initialized && keep_sender {
+            if checked_out.initialized && keep_sender {
                 self.client
-                    .return_cdn_sender(self.pool_key.clone(), sender)
+                    .return_cdn_sender(
+                        self.pool_key.clone(),
+                        checked_out.key_gen,
+                        checked_out.sender,
+                    )
                     .await;
             }
             if let Some(full_plaintext) = plaintext_opt {
@@ -669,5 +738,99 @@ pub(crate) fn make_server_addr(addr: SocketAddr, proxy_url: Option<&str>) -> Ser
             proxy: proxy.to_string(),
         },
         None => ServerAddr::Tcp { address: addr },
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    async fn dummy_sender(addr: SocketAddr, key_byte: u8) -> CdnSender {
+        connect_with_auth(
+            transport::Full::new(),
+            ServerAddr::Tcp { address: addr },
+            [key_byte; 256],
+        )
+        .await
+        .expect("connect dummy sender to local listener")
+    }
+
+    #[tokio::test]
+    async fn invalidate_cdn_auth_key_preserves_newer_generation() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind loopback listener");
+        let addr = listener.local_addr().expect("local addr");
+        let accept_task = tokio::spawn(async move {
+            let mut conns = Vec::new();
+            for _ in 0..3 {
+                if let Ok((stream, _)) = listener.accept().await {
+                    conns.push(stream);
+                }
+            }
+            conns
+        });
+
+        let client = CdnClient::new(12345, None, Some(Duration::from_secs(5)));
+        let dc_id = 203;
+        let pool_key: CdnSenderPoolKey = (dc_id, addr, None);
+
+        let gen1 = client
+            .store_auth_key(dc_id, Zeroizing::new([1u8; 256]))
+            .await;
+        let sender_gen1_a = dummy_sender(addr, 1).await;
+        let sender_gen1_b = dummy_sender(addr, 1).await;
+        client
+            .return_cdn_sender(pool_key.clone(), gen1.generation, sender_gen1_a)
+            .await;
+
+        // A concurrent worker refreshes the DC auth key to gen2 and pools a gen2 sender.
+        let gen2 = client
+            .store_auth_key(dc_id, Zeroizing::new([2u8; 256]))
+            .await;
+        assert_ne!(gen1.generation, gen2.generation);
+        let sender_gen2 = dummy_sender(addr, 2).await;
+        client
+            .return_cdn_sender(pool_key.clone(), gen2.generation, sender_gen2)
+            .await;
+
+        // Late -404 from an in-flight gen1 request must NOT wipe gen2's key or sender.
+        client.invalidate_cdn_auth_key(dc_id, gen1.generation).await;
+
+        {
+            let keys = client.cdn_auth_keys.read().await;
+            let cached = keys.get(&dc_id).expect("gen2 key must survive gen1 -404");
+            assert_eq!(cached.generation, gen2.generation);
+            assert_eq!(cached.key[0], 2);
+        }
+        {
+            let pool = client.cdn_senders.lock().await;
+            let senders = pool
+                .get(&pool_key)
+                .expect("gen2 sender must survive gen1 -404");
+            assert_eq!(senders.len(), 1);
+            assert_eq!(senders[0].generation, gen2.generation);
+        }
+
+        // Returning another in-flight gen1 sender after rotation must be ignored.
+        client
+            .return_cdn_sender(pool_key.clone(), gen1.generation, sender_gen1_b)
+            .await;
+        assert_eq!(
+            client
+                .cdn_senders
+                .lock()
+                .await
+                .get(&pool_key)
+                .map(Vec::len),
+            Some(1)
+        );
+
+        // Invalidating the current generation removes both the key and its pooled sender.
+        client.invalidate_cdn_auth_key(dc_id, gen2.generation).await;
+        assert!(!client.cdn_auth_keys.read().await.contains_key(&dc_id));
+        assert!(!client.cdn_senders.lock().await.contains_key(&pool_key));
+
+        let _conns = accept_task.await.expect("accept task");
     }
 }
