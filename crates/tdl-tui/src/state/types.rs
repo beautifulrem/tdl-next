@@ -506,14 +506,12 @@ pub(crate) fn message_media_name(msg: &MessageSummary) -> String {
     match &media.location {
         FileLocation::Photo { id, .. } => format!("photo_{id}.jpg"),
         FileLocation::Document { id, .. } => {
-            let ext = match media.mime_type.as_deref() {
-                Some("video/mp4") => ".mp4",
-                Some("image/jpeg") => ".jpg",
-                Some("image/png") => ".png",
-                Some("audio/mpeg") => ".mp3",
-                Some("application/pdf") => ".pdf",
-                _ => ".bin",
-            };
+            let ext = media
+                .mime_type
+                .as_deref()
+                .map(tdl_engine::ext_for_mime)
+                .filter(|ext| !ext.is_empty())
+                .unwrap_or(".bin");
             format!("{id}{ext}")
         }
         FileLocation::PeerPhoto { photo_id, .. } => format!("peer_photo_{photo_id}.jpg"),

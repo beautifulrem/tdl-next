@@ -56,6 +56,7 @@ pub use services::doctor::{
     format_doctor_table,
 };
 pub use services::forward::{ForwardDryRunItem, ForwardMode, ForwardOptions, ForwardSummary};
+pub use services::mime::ext_for_mime;
 pub use services::up::{UploadOptions, UploadSummary, UploadedItemResult};
 pub use services::update::{
     InstallChannel, NOTICE_STATE_FILE, NodeManager, NodeScope, NoticeState, UpdateApplyResult,
