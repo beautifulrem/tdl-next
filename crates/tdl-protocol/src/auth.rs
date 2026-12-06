@@ -5,6 +5,7 @@ use base64::Engine as _;
 use grammers_crypto::two_factor_auth::{calculate_2fa, check_p_and_g};
 use grammers_mtsender::{InvocationError, SenderPoolHandle};
 use grammers_tl_types as tl;
+use num_bigint::BigUint;
 use serde::{Deserialize, Serialize};
 use zeroize::Zeroizing;
 
@@ -227,20 +228,40 @@ async fn compute_srp_if_valid(
         ProtocolError::ProtocolViolation("account.password missing srp_id".to_string())
     })?;
 
-    let (s1, s2, p, g, g_b, secure_random) = (
-        s1.clone(),
-        s2.clone(),
-        p.clone(),
-        *g,
-        g_b.clone(),
-        pwd.secure_random.clone(),
-    );
+    let (s1, s2, p, g, g_b) = (s1.clone(), s2.clone(), p.clone(), *g, g_b.clone());
+    if !(2..=7).contains(&g) || p.len() != 256 || g_b.is_empty() || g_b.len() > 256 {
+        return Ok(None);
+    }
+    let p_big = BigUint::from_bytes_be(&p);
+    let g_b_big = BigUint::from_bytes_be(&g_b);
+    if g_b_big == BigUint::from(0u32) || g_b_big >= p_big {
+        return Ok(None);
+    }
+
+    // Per Telegram SRP spec, client ephemeral `a` must come from client CSPRNG;
+    // server `secure_random` may only be mixed in as optional extra entropy.
+    let mut client_a = Zeroizing::new([0u8; 256]);
+    getrandom::fill(client_a.as_mut()).map_err(|e| {
+        ProtocolError::ProtocolViolation(format!("failed to generate 2FA SRP randomness: {e}"))
+    })?;
+    for (dst, &src) in client_a.iter_mut().zip(pwd.secure_random.iter()) {
+        *dst ^= src;
+    }
+
     let pw_owned = Zeroizing::new(password.to_vec());
     tokio::task::spawn_blocking(move || {
         if !check_p_and_g(&p, &g) {
             return None;
         }
-        let (m1, g_a) = calculate_2fa(&s1, &s2, &p, &g, g_b, secure_random, &pw_owned);
+        let (m1, g_a) = calculate_2fa(
+            &s1,
+            &s2,
+            &p,
+            &g,
+            g_b,
+            client_a.as_slice().to_vec(),
+            &pw_owned,
+        );
         Some((srp_id, g_a.to_vec(), m1.to_vec()))
     })
     .await
@@ -370,4 +391,57 @@ fn extract_auth_outcome(auth: tl::types::auth::Authorization) -> AuthOutcome {
 fn format_qr_login_url(token: &[u8]) -> String {
     let b64 = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(token);
     format!("tg://login?token={b64}")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample_password(g: i32, p: Vec<u8>, srp_b: Vec<u8>) -> tl::types::account::Password {
+        tl::types::account::Password {
+            has_recovery: false,
+            has_secure_values: false,
+            has_password: true,
+            current_algo: Some(
+                tl::enums::PasswordKdfAlgo::Sha256Sha256Pbkdf2Hmacsha512iter100000Sha256ModPow(
+                    tl::types::PasswordKdfAlgoSha256Sha256Pbkdf2Hmacsha512iter100000Sha256ModPow {
+                        salt1: vec![1; 8],
+                        salt2: vec![2; 8],
+                        g,
+                        p,
+                    },
+                ),
+            ),
+            srp_id: Some(42),
+            srp_b: Some(srp_b),
+            secure_random: vec![0xaa; 32],
+            hint: None,
+            email_unconfirmed_pattern: None,
+            new_algo: tl::enums::PasswordKdfAlgo::Unknown,
+            new_secure_algo: tl::enums::SecurePasswordKdfAlgo::Unknown,
+            pending_reset_date: None,
+            login_email_pattern: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn compute_srp_rejects_malformed_params_without_panicking() {
+        let p = vec![0x80; 256];
+        for (g, srp_b) in [
+            (1, vec![1; 256]),
+            (99, vec![1; 256]),
+            (3, vec![1; 257]),
+            (3, vec![0; 256]),
+            (3, p.clone()),
+        ] {
+            let pwd = sample_password(g, p.clone(), srp_b);
+            assert!(
+                compute_srp_if_valid(&pwd, b"pw")
+                    .await
+                    .expect("must not error")
+                    .is_none(),
+                "g={g} must return None instead of panicking"
+            );
+        }
+    }
 }

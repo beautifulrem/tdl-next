@@ -38,6 +38,15 @@ impl RsaPublicKeyEntry {
         let (n_bytes, e_bytes) = parse_rsa_der(&der)?;
         let n_big = BigUint::from_bytes_be(&n_bytes);
         let e_big = BigUint::from_bytes_be(&e_bytes);
+        if !(2040..=2048).contains(&n_big.bits())
+            || e_big < BigUint::from(3u32)
+            || !e_big.bit(0)
+            || e_big >= n_big
+        {
+            return Err(ProtocolError::ProtocolViolation(
+                "RSA public key modulus or exponent out of bounds".to_string(),
+            ));
+        }
         let key =
             rsa::Key::new(&n_big.to_str_radix(10), &e_big.to_str_radix(10)).ok_or_else(|| {
                 ProtocolError::ProtocolViolation("invalid RSA modulus/exponent".to_string())
@@ -307,7 +316,7 @@ async fn dh_step1_req_dh_params(
             ProtocolError::ProtocolViolation("CDN ResPq invalid pq length".to_string())
         })?;
     let pq = u64::from_be_bytes(pq_buf);
-    let (p, q) = factorize(pq);
+    let (p, q) = factorize_pq_validated(pq, timeout).await?;
 
     let matched = res_pq
         .server_public_key_fingerprints
@@ -524,11 +533,131 @@ async fn generate_auth_key_with_rsa_inner(
     }
 }
 
+fn is_prime_u64(n: u64) -> bool {
+    if n < 2 {
+        return false;
+    }
+    for p in [2u64, 3, 5, 7, 11, 13, 17, 19, 23, 29, 31, 37] {
+        if n == p {
+            return true;
+        }
+        if n.is_multiple_of(p) {
+            return false;
+        }
+    }
+    let tz = (n - 1).trailing_zeros();
+    let d = (n - 1) >> tz;
+    let mod_mul = |a: u64, b: u64| ((u128::from(a) * u128::from(b)) % u128::from(n)) as u64;
+    let mod_pow = |mut base: u64, mut exp: u64| {
+        let mut acc = 1u64;
+        base %= n;
+        while exp > 0 {
+            if exp & 1 == 1 {
+                acc = mod_mul(acc, base);
+            }
+            base = mod_mul(base, base);
+            exp >>= 1;
+        }
+        acc
+    };
+    'witness: for &a in &[2u64, 325, 9375, 28178, 450775, 9780504, 1795265022] {
+        if a.is_multiple_of(n) {
+            continue;
+        }
+        let mut x = mod_pow(a, d);
+        if x == 1 || x == n - 1 {
+            continue;
+        }
+        for _ in 1..tz {
+            x = mod_mul(x, x);
+            if x == n - 1 {
+                continue 'witness;
+            }
+        }
+        return false;
+    }
+    true
+}
+
+/// Validates and factorizes untrusted server `pq` off the Tokio worker thread, preventing
+/// infinite loops or panics in `grammers_crypto::factorize` on small or prime inputs.
+async fn factorize_pq_validated(
+    pq: u64,
+    timeout: Option<Duration>,
+) -> Result<(u64, u64), ProtocolError> {
+    if pq < 4 || is_prime_u64(pq) {
+        return Err(ProtocolError::ProtocolViolation(format!(
+            "CDN ResPq pq={pq} is not a valid composite"
+        )));
+    }
+    for p in [2u64, 3, 5, 7, 11, 13] {
+        if pq.is_multiple_of(p) {
+            let q = pq / p;
+            return Ok((p.min(q), p.max(q)));
+        }
+    }
+    let (p, q) = dh_step_with_timeout(timeout, tokio::task::spawn_blocking(move || factorize(pq)))
+        .await?
+        .map_err(|e| {
+            ProtocolError::ProtocolViolation(format!("CDN ResPq factorization task failed: {e}"))
+        })?;
+    if p <= 1 || q <= 1 || p.checked_mul(q) != Some(pq) {
+        return Err(ProtocolError::ProtocolViolation(format!(
+            "CDN ResPq factorization mismatch for pq={pq}"
+        )));
+    }
+    Ok((p.min(q), p.max(q)))
+}
+
 #[cfg(test)]
 mod tests {
     use tokio::sync::Mutex;
 
     use super::*;
+
+    #[tokio::test]
+    async fn factorize_pq_rejects_degenerate_and_prime_inputs_without_hanging() {
+        for bad in [0u64, 1, 2, 3, 5, 7, 9_999_999_967, u64::MAX - 58] {
+            if bad == 0 || bad == 1 || is_prime_u64(bad) {
+                let err = factorize_pq_validated(bad, Some(Duration::from_secs(1)))
+                    .await
+                    .expect_err("degenerate/prime pq must fail");
+                assert!(
+                    matches!(err, ProtocolError::ProtocolViolation(_)),
+                    "{err:?}"
+                );
+            }
+        }
+        assert_eq!(
+            factorize_pq_validated(9, Some(Duration::from_secs(1)))
+                .await
+                .expect("small composite 9"),
+            (3, 3)
+        );
+        assert_eq!(
+            factorize_pq_validated(17 * 19, Some(Duration::from_secs(1)))
+                .await
+                .expect("323"),
+            (17, 19)
+        );
+    }
+
+    #[test]
+    fn rsa_from_pem_rejects_small_modulus() {
+        // Minimal PKCS#1 RSAPublicKey DER with n = 0x010001 (17-bit) and e = 65537.
+        let der = [
+            0x30, 0x0a, 0x02, 0x03, 0x01, 0x00, 0x01, 0x02, 0x03, 0x01, 0x00, 0x01,
+        ];
+        let pem = format!(
+            "-----BEGIN RSA PUBLIC KEY-----\n{}\n-----END RSA PUBLIC KEY-----\n",
+            base64::engine::general_purpose::STANDARD.encode(der)
+        );
+        let err = RsaPublicKeyEntry::from_pem(&pem).expect_err("small modulus must be rejected");
+        assert!(
+            matches!(err, ProtocolError::ProtocolViolation(_)),
+            "{err:?}"
+        );
+    }
 
     #[tokio::test]
     async fn generate_auth_key_with_rsa_aborts_promptly_on_tarpit() {

@@ -507,7 +507,11 @@ impl CdnFetchCtx<'_> {
                     fetch_end,
                     plan_cdn_fetch_subchunks(fetch_start, fetch_end)?,
                 ),
-                HashCoverage::Missing => (offset, req_end, vec![(offset, limit)]),
+                HashCoverage::Missing => {
+                    let fetch_start = offset - (offset % 4096);
+                    let subchunks = plan_cdn_fetch_subchunks(fetch_start, req_end)?;
+                    (fetch_start, req_end, subchunks)
+                }
             };
 
             let (mut sender, mut initialized) = self.checkout_sender(&mut force_fresh).await?;

@@ -193,7 +193,12 @@ impl GrammersBackend {
             for topic in batch.topics {
                 match topic {
                     tl::enums::ForumTopic::Topic(t) => {
-                        next_cursor = Some((t.date, t.top_message, t.id));
+                        let next_date = if batch.order_by_create_date {
+                            t.date
+                        } else {
+                            top_message_date(&batch.messages, peer, t.top_message).unwrap_or(t.date)
+                        };
+                        next_cursor = Some((next_date, t.top_message, t.id));
                         if seen_topic_ids.insert(t.id) {
                             out.push(ForumTopicSummary {
                                 id: t.id,
