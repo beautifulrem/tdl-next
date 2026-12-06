@@ -239,7 +239,10 @@ impl TdlSession {
             if !dc.ipv4.ip().is_unspecified() && dc.ipv4.port() != 0 {
                 table.primary_v4.insert(dc.id, SocketAddr::V4(dc.ipv4));
             }
-            if !dc.ipv6.ip().is_unspecified() && dc.ipv6.port() != 0 {
+            if !dc.ipv6.ip().is_unspecified()
+                && dc.ipv6.ip().to_ipv4_mapped().is_none()
+                && dc.ipv6.port() != 0
+            {
                 table.primary_v6.insert(dc.id, SocketAddr::V6(dc.ipv6));
             }
         }

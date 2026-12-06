@@ -21,7 +21,7 @@ fn wrap_inner_le_padded(payload: &[u8]) -> Vec<u8> {
     let total = 4 + payload.len();
     let padded_len = (total + 15) & !15;
     let mut out = vec![0u8; padded_len];
-    let inner_len = (padded_len - 4) as u32;
+    let inner_len = padded_len as u32;
     out[0..4].copy_from_slice(&inner_len.to_le_bytes());
     out[4..4 + payload.len()].copy_from_slice(payload);
     out

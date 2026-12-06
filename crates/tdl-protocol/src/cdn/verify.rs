@@ -208,6 +208,14 @@ pub(super) fn plan_cdn_fetch_subchunks(
     if fetch_start >= fetch_end {
         return Ok(Vec::new());
     }
+    const MAX_CDN_FETCH_SPAN: u64 = 16 * ONE_MIB;
+    if fetch_end - fetch_start > MAX_CDN_FETCH_SPAN {
+        return Err(ProtocolError::InvalidChunkSpec(format!(
+            "CDN fetch span {} exceeds maximum {}",
+            fetch_end - fetch_start,
+            MAX_CDN_FETCH_SPAN
+        )));
+    }
     if !fetch_start.is_multiple_of(4096) {
         return Err(ProtocolError::CdnHashMismatch {
             offset: fetch_start,

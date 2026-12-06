@@ -301,7 +301,7 @@ impl MediaLanePool {
                     probe_timeout,
                 )
                 .await?;
-                self.session.set_media_only_auth_key(dc_id, key);
+                self.session.set_media_only_auth_key(dc_id, *key);
             }
             Ok(())
         }
@@ -322,6 +322,11 @@ impl MediaLanePool {
                 self.media_auth_exported.write().await.insert(dc_id);
                 Ok((pinned_addr, true))
             }
+            Err(
+                err @ (ProtocolError::DcFloodWait { .. }
+                | ProtocolError::FloodWait { .. }
+                | ProtocolError::AuthKeyDuplicated),
+            ) => Err(err),
             Err(err) => {
                 tracing::debug!(
                     dc_id,

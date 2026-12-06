@@ -114,16 +114,17 @@ pub fn parse_key_data(tdf: &TdfFile, passcode: &[u8]) -> Result<TdataKeyData, Co
         }
     };
 
-    if key_inner.len() < 4 {
-        return Err(CoreError::TdataError(
-            "key_inner shorter than 4-byte LE header".to_string(),
-        ));
+    if key_inner.len() < 4 + 256 {
+        return Err(CoreError::TdataError(format!(
+            "key_inner too short ({} bytes, need at least 260)",
+            key_inner.len()
+        )));
     }
     let inner_len = u32::from_le_bytes([key_inner[0], key_inner[1], key_inner[2], key_inner[3]]);
-    if inner_len == u32::MAX
-        || (inner_len as usize) < 256
-        || 4usize + (inner_len as usize) > key_inner.len()
-    {
+    // Telegram Desktop's DecryptLocal encodes `dataLen = 4 + payload_len` (260..=272 for a
+    // padded 256-byte local key); legacy synthetic fixtures may encode payload_len (256).
+    let inner_len_usize = usize::try_from(inner_len).unwrap_or(usize::MAX);
+    if !(256..=key_inner.len()).contains(&inner_len_usize) {
         return Err(CoreError::TdataError(format!(
             "invalid key_inner length {inner_len} (total {})",
             key_inner.len()
@@ -133,12 +134,8 @@ pub fn parse_key_data(tdf: &TdfFile, passcode: &[u8]) -> Result<TdataKeyData, Co
     local_key.copy_from_slice(&key_inner[4..4 + 256]);
 
     let info_decrypted = decrypt_local(info_encrypted, &local_key)?;
-    if info_decrypted.len() < 4 {
-        return Err(CoreError::TdataError(
-            "info_decrypted shorter than 4-byte LE header".to_string(),
-        ));
-    }
-    let mut info_reader = QtReader::new(&info_decrypted[4..]);
+    let info_body = strip_local_le_frame(&info_decrypted, "info_decrypted")?;
+    let mut info_reader = QtReader::new(info_body);
     let count = info_reader.read_u32_be()?;
     if count > MAX_ACCOUNTS_COUNT {
         return Err(CoreError::TdataError(format!(
@@ -243,6 +240,25 @@ pub fn parse_mtp_authorization_body(body: &[u8]) -> Result<TdataAuthorization, C
     })
 }
 
+/// Validates a `DecryptLocal` 4-byte LE `dataLen` header (`4 <= dataLen <= decrypted.len()`)
+/// and returns the framed payload slice `&decrypted[4..dataLen]`.
+fn strip_local_le_frame<'a>(decrypted: &'a [u8], label: &str) -> Result<&'a [u8], CoreError> {
+    if decrypted.len() < 4 {
+        return Err(CoreError::TdataError(format!(
+            "{label} decrypted payload shorter than 4-byte LE header"
+        )));
+    }
+    let data_len = u32::from_le_bytes([decrypted[0], decrypted[1], decrypted[2], decrypted[3]]);
+    let data_len_usize = usize::try_from(data_len).unwrap_or(usize::MAX);
+    if !(4..=decrypted.len()).contains(&data_len_usize) {
+        return Err(CoreError::TdataError(format!(
+            "{label} invalid LE frame length {data_len} (total {})",
+            decrypted.len()
+        )));
+    }
+    Ok(&decrypted[4..data_len_usize])
+}
+
 fn decrypt_tdf_payload(
     tdf: &TdfFile,
     local_key: &[u8; 256],
@@ -251,11 +267,7 @@ fn decrypt_tdf_payload(
     let mut outer = QtReader::new(&tdf.data);
     let encrypted = outer.read_array_be()?;
     let decrypted = decrypt_local(encrypted, local_key)?;
-    if decrypted.len() < 4 {
-        return Err(CoreError::TdataError(format!(
-            "{label} decrypted payload shorter than 4-byte LE header"
-        )));
-    }
+    let _ = strip_local_le_frame(&decrypted, label)?;
     Ok(decrypted)
 }
 
@@ -265,7 +277,8 @@ pub fn parse_mtp_authorization(
     local_key: &[u8; 256],
 ) -> Result<TdataAuthorization, CoreError> {
     let decrypted = decrypt_tdf_payload(tdf, local_key, "MTPAuthorization")?;
-    parse_mtp_authorization_body(&decrypted[4..])
+    let body = strip_local_le_frame(&decrypted, "MTPAuthorization")?;
+    parse_mtp_authorization_body(body)
 }
 
 /// Parsed DC option from Telegram Desktop's `MTPConfig`.
@@ -367,7 +380,8 @@ fn parse_mtp_dc_option_reader(
 /// Parses `MTPConfig` from `<tdata>/<file_key>/config{0,1,s}`.
 pub fn parse_mtp_config(tdf: &TdfFile, local_key: &[u8; 256]) -> Result<TdataMtpConfig, CoreError> {
     let decrypted = decrypt_tdf_payload(tdf, local_key, "MTPConfig")?;
-    let mut root = QtReader::new(&decrypted[4..]);
+    let body = strip_local_le_frame(&decrypted, "MTPConfig")?;
+    let mut root = QtReader::new(body);
     let mut cfg = root.read_sub_array_be()?;
 
     let version = cfg.read_i32_be()?;

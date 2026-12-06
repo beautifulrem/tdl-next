@@ -183,11 +183,21 @@ pub(crate) fn sidecar_path(db_path: &Path, suffix: &str) -> std::path::PathBuf {
     std::path::PathBuf::from(os)
 }
 
+/// Returns `path.parent()`, normalizing a bare relative filename's empty parent (`""`) to `"."`.
+pub(crate) fn parent_dir_or_dot(path: &Path) -> Result<&Path, StorageError> {
+    match path.parent() {
+        Some(p) if !p.as_os_str().is_empty() => Ok(p),
+        Some(_) => Ok(Path::new(".")),
+        None => Err(StorageError::UnsafePath(format!(
+            "target path '{}' has no parent",
+            path.display()
+        ))),
+    }
+}
+
 /// Opens or creates a regular file with `0o600` permissions (never following symlinks on creation).
 pub(crate) fn open_secure_rw(path: &Path) -> Result<File, StorageError> {
-    if let Some(parent) = path.parent() {
-        ensure_secure_dir(parent)?;
-    }
+    ensure_secure_dir(parent_dir_or_dot(path)?)?;
     reject_symlink_entry(path)?;
     let mut opts = OpenOptions::new();
     opts.read(true).write(true).create(true);
@@ -217,16 +227,7 @@ pub(crate) fn atomic_write_secure_noclobber(
 /// file permissions without modifying parent directory permissions or rejecting ancestor symlinks
 /// (such as `/tmp` on macOS). Symlinks at `target` itself are still rejected.
 pub(crate) fn atomic_write_user_file(target: &Path, bytes: &[u8]) -> Result<(), StorageError> {
-    let parent = match target.parent() {
-        Some(p) if !p.as_os_str().is_empty() => p,
-        Some(_) => Path::new("."),
-        None => {
-            return Err(StorageError::UnsafePath(format!(
-                "target path '{}' has no parent",
-                target.display()
-            )));
-        }
-    };
+    let parent = parent_dir_or_dot(target)?;
     std::fs::create_dir_all(parent).map_err(|e| {
         StorageError::Io(format!(
             "cannot prepare directory '{}': {e}",
@@ -241,9 +242,7 @@ fn atomic_write_secure_inner(
     bytes: &[u8],
     noclobber: bool,
 ) -> Result<bool, StorageError> {
-    let parent = target.parent().ok_or_else(|| {
-        StorageError::UnsafePath(format!("target path '{}' has no parent", target.display()))
-    })?;
+    let parent = parent_dir_or_dot(target)?;
     ensure_secure_dir(parent)?;
     write_and_persist_atomic(parent, target, bytes, noclobber)
 }

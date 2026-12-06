@@ -205,11 +205,20 @@ pub(super) fn resolve_backend(
         });
     }
 
-    // Read like every boolean `TDLN_*` variable. An unknown value is rejected: ignoring it
-    // would put the secrets in the OS keychain the user asked to keep them out of.
-    let disabled_by_env = match std::env::var("TDLN_DISABLE_KEYRING") {
-        Ok(v) if mode == SecretBackendMode::Auto && !v.trim().is_empty() => {
-            tdl_core::parse_env_bool(&v, "TDLN_DISABLE_KEYRING")?
+    // Read like every boolean `TDLN_*` variable. Unknown or non-UTF-8 values are rejected:
+    // ignoring them would put secrets in the OS keychain the user asked to keep them out of.
+    let disabled_by_env = match std::env::var_os("TDLN_DISABLE_KEYRING") {
+        Some(raw) if mode == SecretBackendMode::Auto => {
+            let s = raw.into_string().map_err(|_| {
+                StorageError::Domain(tdl_core::CoreError::InvalidConfig(
+                    "invalid TDLN_DISABLE_KEYRING: value is not valid UTF-8".to_string(),
+                ))
+            })?;
+            if s.trim().is_empty() {
+                false
+            } else {
+                tdl_core::parse_env_bool(&s, "TDLN_DISABLE_KEYRING")?
+            }
         }
         _ => false,
     };

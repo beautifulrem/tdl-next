@@ -134,8 +134,9 @@ impl CdnClient {
         main_handle: &SenderPoolHandle,
         home_dc: i32,
         cdn_dc_id: i32,
+        force_refresh: bool,
     ) -> Result<Vec<Arc<RsaPublicKeyEntry>>, ProtocolError> {
-        {
+        if !force_refresh {
             let guard = self.cdn_keys.read().await;
             if let Some(keys) = guard.get(&cdn_dc_id)
                 && !keys.is_empty()
@@ -183,11 +184,11 @@ impl CdnClient {
         cdn_dc_id: i32,
         cdn_addr: SocketAddr,
         proxy_url: Option<&str>,
-    ) -> Result<[u8; 256], ProtocolError> {
+    ) -> Result<Zeroizing<[u8; 256]>, ProtocolError> {
         {
             let guard = self.cdn_auth_keys.read().await;
             if let Some(key) = guard.get(&cdn_dc_id) {
-                return Ok(**key);
+                return Ok(key.clone());
             }
         }
 
@@ -195,22 +196,38 @@ impl CdnClient {
         {
             let guard = self.cdn_auth_keys.read().await;
             if let Some(key) = guard.get(&cdn_dc_id) {
-                return Ok(**key);
+                return Ok(key.clone());
             }
         }
 
         let keys = self
-            .ensure_cdn_keys(main_handle, home_dc, cdn_dc_id)
+            .ensure_cdn_keys(main_handle, home_dc, cdn_dc_id, false)
             .await?;
         let server_addr = make_server_addr(cdn_addr, proxy_url);
-        let auth_key = generate_auth_key_with_rsa(server_addr, &keys, self.reconnect_timeout)
-            .await
-            .map_err(|e| tag_flood_dc(e, cdn_dc_id))?;
+        let auth_key =
+            match generate_auth_key_with_rsa(server_addr.clone(), &keys, self.reconnect_timeout)
+                .await
+            {
+                Ok(key) => key,
+                Err(ProtocolError::ProtocolViolation(ref msg))
+                    if msg.contains("RSA fingerprints") =>
+                {
+                    // CDN DC may have rotated its RSA key; refresh help.getCdnConfig once.
+                    self.cdn_keys.write().await.remove(&cdn_dc_id);
+                    let refreshed = self
+                        .ensure_cdn_keys(main_handle, home_dc, cdn_dc_id, true)
+                        .await?;
+                    generate_auth_key_with_rsa(server_addr, &refreshed, self.reconnect_timeout)
+                        .await
+                        .map_err(|e| tag_flood_dc(e, cdn_dc_id))?
+                }
+                Err(e) => return Err(tag_flood_dc(e, cdn_dc_id)),
+            };
 
         self.cdn_auth_keys
             .write()
             .await
-            .insert(cdn_dc_id, Zeroizing::new(auth_key));
+            .insert(cdn_dc_id, auth_key.clone());
         Ok(auth_key)
     }
 
@@ -366,7 +383,7 @@ impl CdnClient {
             .get_or_generate_auth_key(main_handle, home_dc, dc_id, cdn_addr, proxy_url)
             .await?;
         let server_addr = make_server_addr(cdn_addr, proxy_url);
-        let connect_fut = connect_with_auth(transport::Full::new(), server_addr, auth_key);
+        let connect_fut = connect_with_auth(transport::Full::new(), server_addr, *auth_key);
         let sender = with_timeout(self.reconnect_timeout, connect_fut)
             .await
             .map_err(|dur| {
@@ -492,6 +509,12 @@ impl CdnClient {
                     return Ok((None, true));
                 }
                 tl::enums::upload::CdnFile::File(file) => {
+                    if file.bytes.len() > sub_limit as usize {
+                        return Err(ProtocolError::ProtocolViolation(format!(
+                            "CDN subchunk length {} exceeds requested limit {sub_limit}",
+                            file.bytes.len()
+                        )));
+                    }
                     let mut plaintext = file.bytes;
                     decrypt_cdn_chunk_in_place(
                         &redirect.encryption_key,

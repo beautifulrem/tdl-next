@@ -71,21 +71,22 @@ async fn dial_upstream_inner(
             } else {
                 target_authority.to_string()
             };
-            let stream = match username.as_deref() {
-                Some(u) => tokio_socks::tcp::Socks5Stream::connect_with_password(
+            let stream = if username.is_some() || password.is_some() {
+                tokio_socks::tcp::Socks5Stream::connect_with_password(
                     proxy_addr.as_str(),
                     resolved_target.as_str(),
-                    u,
+                    username.as_deref().unwrap_or(""),
                     password.as_deref().unwrap_or(""),
                 )
                 .await
-                .map_err(|e| ProtocolError::ProxyError(format!("SOCKS5 connect failed: {e}")))?,
-                None => tokio_socks::tcp::Socks5Stream::connect(
+                .map_err(|e| ProtocolError::ProxyError(format!("SOCKS5 connect failed: {e}")))?
+            } else {
+                tokio_socks::tcp::Socks5Stream::connect(
                     proxy_addr.as_str(),
                     resolved_target.as_str(),
                 )
                 .await
-                .map_err(|e| ProtocolError::ProxyError(format!("SOCKS5 connect failed: {e}")))?,
+                .map_err(|e| ProtocolError::ProxyError(format!("SOCKS5 connect failed: {e}")))?
             };
             Ok(Box::new(stream))
         }
@@ -156,7 +157,8 @@ where
     let mut req = Zeroizing::new(format!(
         "CONNECT {target_authority} HTTP/1.1\r\nHost: {target_authority}\r\nProxy-Connection: Keep-Alive\r\n"
     ));
-    if let Some(u) = username {
+    if username.is_some() || password.is_some() {
+        let u = username.unwrap_or("");
         let p = password.unwrap_or("");
         let raw_creds = Zeroizing::new(format!("{u}:{p}"));
         let creds =

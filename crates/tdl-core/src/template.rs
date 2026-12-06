@@ -275,55 +275,48 @@ fn parse_action(body: &str) -> Result<TemplateSegment, CoreError> {
 /// [`crate::path::validate_path_segment`].
 pub fn tpl_filenamify(input: &str, max_length: Option<i64>) -> String {
     let max_len: usize = match max_length {
-        Some(n) if n > 0 => n as usize,
+        Some(n) if n > 0 => usize::try_from(n).unwrap_or(255).min(255),
         _ => 100,
     };
 
-    // Step 1 & 2: strip Unicode bidi controls and replace reserved / NUL / control chars with "!"
-    let mut replaced = String::with_capacity(input.len());
+    // Single pass: strip Unicode bidi controls, replace reserved/control chars with '!',
+    // fold leading dots (`^\.+`) to '!', and collapse consecutive '!' runs.
+    let mut collapsed = String::with_capacity(input.len());
+    let mut leading_dots = true;
+    let mut prev_bang = false;
+    let push_bang = |out: &mut String, prev: &mut bool| {
+        if !*prev {
+            out.push('!');
+            *prev = true;
+        }
+    };
     for ch in input.chars() {
         if crate::text::is_bidi_control(ch) {
             continue;
         }
         if crate::path::is_reserved_filename_char(ch) || ch == '\0' || ch.is_control() {
-            replaced.push('!');
+            leading_dots = false;
+            push_bang(&mut collapsed, &mut prev_bang);
+        } else if leading_dots && ch == '.' {
+            push_bang(&mut collapsed, &mut prev_bang);
         } else {
-            replaced.push(ch);
-        }
-    }
-
-    // Step 3: replace leading dots `^\.+` with "!"
-    let without_leading_dots = replaced.trim_start_matches('.');
-    let step3 = if without_leading_dots.len() < replaced.len() {
-        format!("!{without_leading_dots}")
-    } else {
-        replaced
-    };
-
-    // Step 4: collapse consecutive "!" into single "!"
-    let mut step4 = String::with_capacity(step3.len());
-    let mut prev_bang = false;
-    for ch in step3.chars() {
-        if ch == '!' {
-            if !prev_bang {
-                step4.push('!');
-                prev_bang = true;
+            leading_dots = false;
+            if ch == '!' {
+                push_bang(&mut collapsed, &mut prev_bang);
+            } else {
+                collapsed.push(ch);
+                prev_bang = false;
             }
-        } else {
-            step4.push(ch);
-            prev_bang = false;
         }
     }
 
-    // Step 5: if char length > 1, strip leading or trailing "!"
-    let step5 = if step4.chars().count() > 1 {
-        step4.trim_matches('!').to_string()
+    // Strip leading/trailing '!' when longer than 1 char, then trailing dots/spaces.
+    let trimmed = if collapsed.chars().count() > 1 {
+        collapsed.trim_matches('!')
     } else {
-        step4
+        collapsed.as_str()
     };
-
-    // Step 5b: strip trailing dots and spaces so output passes cross-platform path validation
-    let mut s = step5.trim_end_matches(['.', ' ']).to_string();
+    let mut s = trimmed.trim_end_matches(['.', ' ']).to_string();
     if s.is_empty() || s == "." || s == ".." {
         s = "invalid-filename".to_string();
     }

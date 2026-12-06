@@ -201,7 +201,7 @@ pub(crate) async fn ensure_dc_auth_key(
         timeout,
     )
     .await?;
-    session.set_auth_key(dc_id, auth_key);
+    session.set_auth_key(dc_id, *auth_key);
     Ok(())
 }
 
@@ -239,7 +239,7 @@ pub(crate) async fn generate_media_only_auth_key(
     proxy_url: Option<&str>,
     dc_id: i32,
     timeout: Option<Duration>,
-) -> Result<[u8; 256], ProtocolError> {
+) -> Result<Zeroizing<[u8; 256]>, ProtocolError> {
     let neg_dc = -dc_id.saturating_abs();
     let step_timeout = Some(capped(timeout, Duration::from_secs(10)));
     generate_auth_key_with_rsa_inner(
@@ -256,7 +256,7 @@ pub(crate) async fn generate_auth_key_with_rsa(
     addr: ServerAddr,
     keys: &[Arc<RsaPublicKeyEntry>],
     timeout: Option<Duration>,
-) -> Result<[u8; 256], ProtocolError> {
+) -> Result<Zeroizing<[u8; 256]>, ProtocolError> {
     generate_auth_key_with_rsa_inner(addr, keys, None, timeout).await
 }
 
@@ -447,7 +447,7 @@ async fn generate_auth_key_with_rsa_inner(
     keys: &[Arc<RsaPublicKeyEntry>],
     pq_dc: Option<i32>,
     timeout: Option<Duration>,
-) -> Result<[u8; 256], ProtocolError> {
+) -> Result<Zeroizing<[u8; 256]>, ProtocolError> {
     let mut sender = dh_step_with_timeout(
         timeout,
         Sender::connect(transport::Full::new(), mtp::Plain::new(), addr),
@@ -537,7 +537,7 @@ async fn generate_auth_key_with_rsa_inner(
                     "CDN DhGenOk new_nonce_hash1 mismatch".to_string(),
                 ));
             }
-            Ok(*key_bytes)
+            Ok(key_bytes)
         }
         _ => Err(ProtocolError::ProtocolViolation(
             "CDN DH key exchange rejected".to_string(),

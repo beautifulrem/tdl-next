@@ -155,6 +155,8 @@ impl StorageHandle {
         part_header_crc32: Option<u32>,
         now_ms: i64,
     ) -> Result<(), StorageError> {
+        let _ns_guard = self.inner.ns_sync.read().await;
+        let _task_guard = self.inner.task_shard_lock(id).lock().await;
         self.send_write(|reply| WriteCommand::UpdateTaskMedia {
             id,
             media: Box::new(media.clone()),

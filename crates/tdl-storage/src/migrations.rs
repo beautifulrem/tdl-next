@@ -81,9 +81,7 @@ pub(crate) fn open_writer_connection(
     db_path: &Path,
     now_ms: i64,
 ) -> Result<Connection, StorageError> {
-    if let Some(parent) = db_path.parent() {
-        ensure_secure_dir(parent)?;
-    }
+    ensure_secure_dir(crate::fs_sec::parent_dir_or_dot(db_path)?)?;
     reject_db_symlinks(db_path)?;
 
     let flags = OpenFlags::SQLITE_OPEN_READ_WRITE

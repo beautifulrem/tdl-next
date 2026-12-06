@@ -106,18 +106,14 @@ impl ProtocolError {
             "TAKEOUT_INIT_DELAY" => Self::TakeoutInitDelay {
                 seconds: err.value.unwrap_or(1),
             },
-            "FILE_MIGRATE" => Self::FileMigrate {
-                dc_id: err.value.unwrap_or(0) as i32,
-            },
-            "PHONE_MIGRATE" => Self::PhoneMigrate {
-                dc_id: err.value.unwrap_or(0) as i32,
-            },
-            "NETWORK_MIGRATE" => Self::NetworkMigrate {
-                dc_id: err.value.unwrap_or(0) as i32,
-            },
-            "USER_MIGRATE" => Self::UserMigrate {
-                dc_id: err.value.unwrap_or(0) as i32,
-            },
+            "FILE_MIGRATE" => Self::migrate_or_violation(err, |dc_id| Self::FileMigrate { dc_id }),
+            "PHONE_MIGRATE" => {
+                Self::migrate_or_violation(err, |dc_id| Self::PhoneMigrate { dc_id })
+            }
+            "NETWORK_MIGRATE" => {
+                Self::migrate_or_violation(err, |dc_id| Self::NetworkMigrate { dc_id })
+            }
+            "USER_MIGRATE" => Self::migrate_or_violation(err, |dc_id| Self::UserMigrate { dc_id }),
             "FILE_REFERENCE_EXPIRED" => Self::FileReferenceExpired,
             name if name.starts_with("FILE_REFERENCE_") && name.ends_with("_INVALID") => {
                 Self::FileReferenceExpired
@@ -162,15 +158,27 @@ impl ProtocolError {
                 400 => Self::InvalidInput(err.to_string()),
                 401 | 403 => Self::PermissionDenied(err.to_string()),
                 404 => Self::NotFound(err.to_string()),
-                303 => Self::NetworkMigrate {
-                    dc_id: err.value.unwrap_or(0) as i32,
-                },
+                303 => Self::migrate_or_violation(err, |dc_id| Self::NetworkMigrate { dc_id }),
                 420 => Self::FloodWait {
                     seconds: err.value.unwrap_or(1),
                     premium: false,
                 },
                 _ => Self::ProtocolViolation(err.to_string()),
             },
+        }
+    }
+
+    fn migrate_or_violation(
+        err: &grammers_mtsender::RpcError,
+        make: impl FnOnce(i32) -> Self,
+    ) -> Self {
+        match err
+            .value
+            .and_then(|v| i32::try_from(v).ok())
+            .filter(|&dc| dc > 0)
+        {
+            Some(dc_id) => make(dc_id),
+            None => Self::ProtocolViolation(format!("invalid migrate DC id in RPC error: {err}")),
         }
     }
 
