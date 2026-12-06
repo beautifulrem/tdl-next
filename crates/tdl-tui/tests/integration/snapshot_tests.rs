@@ -1085,7 +1085,6 @@ fn tui_round3_audit_regressions_input_tail_qr_wrap_ns_race_and_cached_dialogs_er
         namespace: Namespace::default(),
         req_id: retry_req,
         step: tdl_engine::QrStepOutcome::Token {
-            token: zeroize::Zeroizing::new(vec![1, 2, 3]),
             login_url: zeroize::Zeroizing::new(full_qr_url.to_string()),
             expires_unix: 1_800_000_000,
         },

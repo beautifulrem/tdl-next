@@ -229,7 +229,6 @@ async fn thread_zero_reply_to_guard_and_m4_rpcs() {
                 caption_entities: Vec::new(),
                 thumb: None,
                 video_meta: None,
-                nosound_video: false,
                 audio_meta: None,
                 force_file: false,
             }],

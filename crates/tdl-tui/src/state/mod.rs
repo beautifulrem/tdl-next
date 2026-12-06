@@ -1369,7 +1369,6 @@ mod tests {
                 namespace: namespace(),
                 req_id: 1,
                 step: QrStepOutcome::Token {
-                    token: zeroize::Zeroizing::new(vec![1]),
                     login_url: zeroize::Zeroizing::new("tg://login?token=AQ".to_string()),
                     expires_unix: 1,
                 },

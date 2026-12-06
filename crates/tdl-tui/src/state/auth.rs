@@ -164,7 +164,6 @@ impl TuiApp {
             QrStepOutcome::Token {
                 login_url,
                 expires_unix,
-                ..
             } => {
                 self.show_help = false;
                 self.auth_modal = Some(AuthModal::QrLogin {

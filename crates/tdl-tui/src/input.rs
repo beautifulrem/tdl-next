@@ -741,7 +741,6 @@ mod tests {
             namespace: Namespace::default(),
             req_id: qr_req,
             step: tdl_engine::QrStepOutcome::Token {
-                token: zeroize::Zeroizing::new(vec![1, 2, 3]),
                 login_url: zeroize::Zeroizing::new("tg://login?token=AQID".to_string()),
                 expires_unix: 1_800_000_000,
             },
@@ -991,7 +990,6 @@ mod tests {
             namespace: Namespace::default(),
             req_id: qr_req,
             step: tdl_engine::QrStepOutcome::Token {
-                token: zeroize::Zeroizing::new(vec![1, 2]),
                 login_url: zeroize::Zeroizing::new("tg://login?token=AQ".to_string()),
                 expires_unix: 1_800_000_000,
             },
@@ -1058,7 +1056,6 @@ mod tests {
             namespace: Namespace::default(),
             req_id: current_id,
             step: tdl_engine::QrStepOutcome::Token {
-                token: zeroize::Zeroizing::new(vec![7]),
                 login_url: zeroize::Zeroizing::new("tg://login?token=fresh".to_string()),
                 expires_unix: 1_800_000_000,
             },

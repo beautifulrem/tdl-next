@@ -1,7 +1,7 @@
 use std::sync::{Arc, OnceLock};
 
-use rustls_pki_types::CertificateDer;
-use rustls_pki_types::pem::PemObject as _;
+use rustls::pki_types::CertificateDer;
+use rustls::pki_types::pem::PemObject as _;
 use tokio_rustls::TlsConnector;
 
 use super::ProxyConfig;

@@ -40,9 +40,9 @@ impl GrammersBackend {
             peer: to_input_peer(peer),
             offset_id: query.offset_id,
             offset_date: query.offset_date,
-            add_offset: query.add_offset,
+            add_offset: 0,
             limit: query.limit,
-            max_id: query.max_id,
+            max_id: 0,
             min_id: query.min_id,
             hash: 0,
         };
@@ -63,9 +63,9 @@ impl GrammersBackend {
             msg_id,
             offset_id: query.offset_id,
             offset_date: query.offset_date,
-            add_offset: query.add_offset,
+            add_offset: 0,
             limit: query.limit,
-            max_id: query.max_id,
+            max_id: 0,
             min_id: query.min_id,
             hash: 0,
         };
@@ -269,7 +269,7 @@ impl GrammersBackend {
             .into_iter()
             .map(|item| {
                 Ok(PreparedMediaItem {
-                    media: build_existing_input_media(item.location, item.spoiler)?,
+                    media: build_existing_input_media(item.location)?,
                     caption: item.caption,
                     entities: (!item.caption_entities.is_empty())
                         .then(|| to_tl_entities(&item.caption_entities)),
@@ -387,7 +387,7 @@ fn build_input_media(mut desc: UploadedFileDescriptor) -> tl::enums::InputMedia 
                 tl::types::DocumentAttributeVideo {
                     round_message: vm.round_message,
                     supports_streaming: vm.supports_streaming,
-                    nosound: desc.nosound_video,
+                    nosound: false,
                     duration: (vm.duration_ms as f64) / 1000.0,
                     w: vm.width,
                     h: vm.height,
@@ -408,12 +408,11 @@ fn build_input_media(mut desc: UploadedFileDescriptor) -> tl::enums::InputMedia 
                 },
             ));
         }
-        let nosound_video = desc.nosound_video;
         let force_file = desc.force_file;
         let thumb = desc.thumb.take().map(|thumb| to_input_file(*thumb));
         let mime_type = std::mem::take(&mut desc.mime_type);
         tl::enums::InputMedia::UploadedDocument(tl::types::InputMediaUploadedDocument {
-            nosound_video,
+            nosound_video: false,
             force_file,
             spoiler: false,
             file: to_input_file(desc),
@@ -442,7 +441,6 @@ fn input_media_from_uploaded_media(
                 photo.id,
                 photo.access_hash,
                 photo.file_reference,
-                false,
             ))
         }
         tl::enums::MessageMedia::Document(msg_media) => {
@@ -455,7 +453,6 @@ fn input_media_from_uploaded_media(
                 document.id,
                 document.access_hash,
                 document.file_reference,
-                false,
             ))
         }
         _ => Err(ProtocolError::ProtocolViolation(
@@ -466,7 +463,6 @@ fn input_media_from_uploaded_media(
 
 fn build_existing_input_media(
     location: FileLocation,
-    spoiler: bool,
 ) -> Result<tl::enums::InputMedia, ProtocolError> {
     match location {
         FileLocation::Photo {
@@ -474,27 +470,22 @@ fn build_existing_input_media(
             access_hash,
             file_reference,
             ..
-        } => Ok(input_photo(id, access_hash, file_reference, spoiler)),
+        } => Ok(input_photo(id, access_hash, file_reference)),
         FileLocation::Document {
             id,
             access_hash,
             file_reference,
             ..
-        } => Ok(input_document(id, access_hash, file_reference, spoiler)),
+        } => Ok(input_document(id, access_hash, file_reference)),
         FileLocation::PeerPhoto { .. } => Err(ProtocolError::InvalidLink(
             "cannot send PeerPhoto as existing message media".to_string(),
         )),
     }
 }
 
-fn input_photo(
-    id: i64,
-    access_hash: i64,
-    file_reference: Vec<u8>,
-    spoiler: bool,
-) -> tl::enums::InputMedia {
+fn input_photo(id: i64, access_hash: i64, file_reference: Vec<u8>) -> tl::enums::InputMedia {
     tl::enums::InputMedia::Photo(tl::types::InputMediaPhoto {
-        spoiler,
+        spoiler: false,
         live_photo: false,
         id: tl::enums::InputPhoto::Photo(tl::types::InputPhoto {
             id,
@@ -506,14 +497,9 @@ fn input_photo(
     })
 }
 
-fn input_document(
-    id: i64,
-    access_hash: i64,
-    file_reference: Vec<u8>,
-    spoiler: bool,
-) -> tl::enums::InputMedia {
+fn input_document(id: i64, access_hash: i64, file_reference: Vec<u8>) -> tl::enums::InputMedia {
     tl::enums::InputMedia::Document(tl::types::InputMediaDocument {
-        spoiler,
+        spoiler: false,
         id: tl::enums::InputDocument::Document(tl::types::InputDocument {
             id,
             access_hash,

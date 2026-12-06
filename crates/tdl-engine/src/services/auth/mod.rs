@@ -49,7 +49,6 @@ pub enum LoginStepOutcome {
 #[derive(Clone)]
 pub enum QrStepOutcome {
     Token {
-        token: Zeroizing<Vec<u8>>,
         login_url: Zeroizing<String>,
         expires_unix: i32,
     },
@@ -62,7 +61,6 @@ impl fmt::Debug for QrStepOutcome {
         match self {
             Self::Token { expires_unix, .. } => f
                 .debug_struct("QrStepOutcome::Token")
-                .field("token", &"[REDACTED]")
                 .field("login_url", &"[REDACTED]")
                 .field("expires_unix", expires_unix)
                 .finish(),
@@ -232,12 +230,10 @@ pub(crate) async fn login_qr_step(
     for hop in 0..=MAX_QR_MIGRATION_HOPS {
         match step {
             QrLoginStep::Token {
-                token,
                 login_url,
                 expires_unix,
             } => {
                 return Ok(QrStepOutcome::Token {
-                    token,
                     login_url,
                     expires_unix,
                 });

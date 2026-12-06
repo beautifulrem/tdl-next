@@ -266,7 +266,6 @@ async fn peers_participants_q_filter_forum_topics_and_sent_entities() {
                 }],
                 thumb: None,
                 video_meta: None,
-                nosound_video: false,
                 audio_meta: None,
                 force_file: false,
             }],

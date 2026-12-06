@@ -54,7 +54,6 @@ pub struct AuthOutcome {
 pub enum QrLoginStep {
     /// Display `login_url` (`tg://login?token=...`) as a QR code until `expires_unix`.
     Token {
-        token: Zeroizing<Vec<u8>>,
         login_url: Zeroizing<String>,
         expires_unix: i32,
     },
@@ -72,7 +71,6 @@ impl fmt::Debug for QrLoginStep {
         match self {
             Self::Token { expires_unix, .. } => f
                 .debug_struct("QrLoginStep::Token")
-                .field("token", &"[REDACTED]")
                 .field("login_url", &"[REDACTED]")
                 .field("expires_unix", expires_unix)
                 .finish(),
@@ -387,7 +385,6 @@ fn map_login_token(res: tl::enums::auth::LoginToken) -> Result<QrLoginStep, Prot
             let token = Zeroizing::new(t.token);
             let login_url = format_qr_login_url(&token);
             Ok(QrLoginStep::Token {
-                token,
                 login_url,
                 expires_unix: t.expires,
             })
@@ -506,7 +503,6 @@ mod tests {
         assert!(!code_dbg.contains("super-secret-phone-hash"), "{code_dbg}");
 
         let qr_tok = QrLoginStep::Token {
-            token: Zeroizing::new(b"secret_qr_bytes".to_vec()),
             login_url: Zeroizing::new("tg://login?token=secret_qr_token".to_string()),
             expires_unix: 1234,
         };

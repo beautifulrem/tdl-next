@@ -341,9 +341,7 @@ async fn stream_export_chat_to_file(
         let query = HistoryQuery {
             offset_id,
             offset_date,
-            add_offset: 0,
             limit: 100,
-            max_id: 0,
             min_id: 0,
             takeout_id,
         };

@@ -433,7 +433,6 @@ impl TransferKernel {
                 caption_entities: Vec::new(),
                 thumb: None,
                 video_meta: None,
-                nosound_video: false,
                 audio_meta: None,
                 force_file: false,
             },

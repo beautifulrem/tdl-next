@@ -422,7 +422,6 @@ async fn try_clone_existing_media(
                     location: med.location.clone(),
                     caption,
                     caption_entities,
-                    spoiler: false,
                 })
             })
             .collect();

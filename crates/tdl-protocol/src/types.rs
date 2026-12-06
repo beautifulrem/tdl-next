@@ -372,9 +372,7 @@ pub struct ForumTopicSummary {
 pub struct HistoryQuery {
     pub offset_id: i32,
     pub offset_date: i32,
-    pub add_offset: i32,
     pub limit: i32,
-    pub max_id: i32,
     pub min_id: i32,
     pub takeout_id: Option<TakeoutSessionId>,
 }
@@ -481,7 +479,6 @@ pub struct UploadedFileDescriptor {
     pub caption_entities: Vec<MessageEntityData>,
     pub thumb: Option<Box<UploadedFileDescriptor>>,
     pub video_meta: Option<VideoMeta>,
-    pub nosound_video: bool,
     pub audio_meta: Option<AudioMeta>,
     pub force_file: bool,
 }
@@ -502,7 +499,6 @@ pub struct SendExistingMediaItem {
     pub location: FileLocation,
     pub caption: String,
     pub caption_entities: Vec<MessageEntityData>,
-    pub spoiler: bool,
 }
 
 /// Request to send one or more already-hosted Telegram media items.
