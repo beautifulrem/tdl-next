@@ -64,7 +64,6 @@ pub struct SecretBackendStatus {
     pub active_backend: SecretBackendKind,
     pub keyring_probe_ok: bool,
     pub reason: Option<String>,
-    pub vault_path: Option<PathBuf>,
 }
 
 /// Namespace-scoped secret credentials stored exclusively in [`SecretStore`].

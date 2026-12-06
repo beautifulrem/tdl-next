@@ -24,7 +24,6 @@ ring.workspace = true
 rusqlite = { workspace = true, features = ["cache"] }
 serde.workspace = true
 serde_json.workspace = true
-sha2.workspace = true
 tempfile.workspace = true
 thiserror.workspace = true
 tokio = { version = "1", default-features = false, features = ["rt", "sync", "time"] }

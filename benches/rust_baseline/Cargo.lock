@@ -3168,7 +3168,6 @@ dependencies = [
  "rusqlite",
  "serde",
  "serde_json",
- "sha2",
  "tdl-core",
  "tdl-protocol",
  "tempfile",

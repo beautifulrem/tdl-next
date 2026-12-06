@@ -82,7 +82,7 @@ impl SecretStore {
         let vault_lock_path = canon_dir.join(VAULT_LOCK_FILE_NAME);
         let lock = global_vault_lock(&canon_dir);
 
-        let status = resolve_backend(mode, &vault_path)?;
+        let status = resolve_backend(mode)?;
 
         if status.active_backend == SecretBackendKind::EncryptedFile {
             let _guard = lock.lock().unwrap_or_else(|p| p.into_inner());

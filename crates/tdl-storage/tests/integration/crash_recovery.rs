@@ -4,7 +4,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::Duration;
 
-use sha2::{Digest, Sha256};
+use ring::digest;
 use tdl_core::{Namespace, TransferId, TransferKind, TransferState, TransferTask};
 #[cfg_attr(
     not(unix),
@@ -32,9 +32,15 @@ fn fill_deterministic(offset: u64, len: usize) -> Vec<u8> {
         .collect()
 }
 
+fn sha256_bytes(data: &[u8]) -> [u8; 32] {
+    let mut out = [0u8; 32];
+    out.copy_from_slice(digest::digest(&digest::SHA256, data).as_ref());
+    out
+}
+
 fn expected_sha256() -> [u8; 32] {
     let all = fill_deterministic(0, TOTAL_SIZE as usize);
-    Sha256::digest(&all).into()
+    sha256_bytes(&all)
 }
 
 fn write_part_range(path: &Path, offset: u64, data: &[u8]) {
@@ -369,7 +375,7 @@ async fn sigkill_repeated_cycles_preserve_integrity_to_completion() {
         .await
         .expect("completed");
 
-    let actual_hash: [u8; 32] = Sha256::digest(fs::read(&dest_path).expect("read dest")).into();
+    let actual_hash = sha256_bytes(&fs::read(&dest_path).expect("read dest"));
     assert_eq!(actual_hash, expected_sha256());
 
     storage.shutdown().await.expect("shutdown");

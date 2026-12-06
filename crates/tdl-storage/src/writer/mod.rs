@@ -66,7 +66,6 @@ pub(super) fn with_immediate_tx<T>(
 pub(crate) struct AtomicMetrics {
     pub(crate) total_writes: AtomicU64,
     pub(crate) total_bitmap_flushes: AtomicU64,
-    pub(crate) total_bitmap_batches: AtomicU64,
     pub(crate) wal_checkpoint_count: AtomicU64,
 }
 

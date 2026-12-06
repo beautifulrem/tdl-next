@@ -4,8 +4,7 @@ use std::path::Path;
 
 use argon2::{Algorithm, Argon2, Params, Version};
 use ring::aead::{self, Aad, LessSafeKey, Nonce, UnboundKey};
-use ring::hkdf;
-use sha2::{Digest, Sha256};
+use ring::{digest, hkdf};
 use tdl_core::Namespace;
 use zeroize::{Zeroize, Zeroizing};
 
@@ -209,14 +208,12 @@ impl SecretStore {
 
 pub(super) fn resolve_backend(
     mode: SecretBackendMode,
-    vault_path: &Path,
 ) -> Result<SecretBackendStatus, StorageError> {
     if mode == SecretBackendMode::EncryptedFileOnly {
         return Ok(SecretBackendStatus {
             active_backend: SecretBackendKind::EncryptedFile,
             keyring_probe_ok: false,
             reason: Some("configured for encrypted file vault".to_string()),
-            vault_path: Some(vault_path.to_path_buf()),
         });
     }
 
@@ -249,7 +246,6 @@ pub(super) fn resolve_backend(
             active_backend: SecretBackendKind::EncryptedFile,
             keyring_probe_ok: false,
             reason: Some(reason),
-            vault_path: Some(vault_path.to_path_buf()),
         });
     }
 
@@ -268,13 +264,11 @@ pub(super) fn resolve_backend(
             active_backend: SecretBackendKind::OsKeyring,
             keyring_probe_ok: true,
             reason: None,
-            vault_path: None,
         }),
         Some(err) => Ok(SecretBackendStatus {
             active_backend: SecretBackendKind::EncryptedFile,
             keyring_probe_ok: false,
             reason: Some(format!("OS keyring unavailable: {err}")),
-            vault_path: Some(vault_path.to_path_buf()),
         }),
     }
 }
@@ -354,6 +348,6 @@ pub(crate) fn derive_argon2_key(
 }
 
 pub(super) fn compute_dir_hash16(canon_dir: &Path) -> String {
-    let digest = Sha256::digest(canon_dir.to_string_lossy().as_bytes());
-    tdl_protocol::encode_hex_lower(&digest[..8])
+    let hash = digest::digest(&digest::SHA256, canon_dir.to_string_lossy().as_bytes());
+    tdl_protocol::encode_hex_lower(&hash.as_ref()[..8])
 }

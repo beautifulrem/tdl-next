@@ -358,9 +358,6 @@ fn flush_pending_bitmaps(
         cfg.metrics
             .total_bitmap_flushes
             .fetch_add(flushed, Ordering::Relaxed);
-        cfg.metrics
-            .total_bitmap_batches
-            .fetch_add(1, Ordering::Relaxed);
         cfg.metrics.total_writes.fetch_add(1, Ordering::Relaxed);
     }
     if let Err(err) = maybe_enforce_sidecar_permissions(&cfg.db_path, sidecar_ready) {

@@ -31,7 +31,6 @@ pub(crate) async fn reconcile_storage(
         if task.state.is_terminal() {
             continue;
         }
-        report.inspected_tasks += 1;
 
         if task.kind == TransferKind::Download
             && reconcile_download_task(storage, &task, &mut report, now_ms).await?

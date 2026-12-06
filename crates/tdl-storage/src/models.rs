@@ -38,7 +38,6 @@ pub struct StorageMetrics {
     pub pending_overlay_bitmaps: usize,
     pub total_writes: u64,
     pub total_bitmap_flushes: u64,
-    pub total_bitmap_batches: u64,
     pub wal_checkpoint_count: u64,
 }
 
@@ -189,7 +188,6 @@ impl DcEndpointRecord {
 /// Outcome summary returned by [`crate::StorageHandle::reconcile_on_startup`].
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ReconcileReport {
-    pub inspected_tasks: usize,
     pub paused_interrupted: Vec<TransferId>,
     pub finalized_completed: Vec<TransferId>,
     pub failed_unsafe_paths: Vec<TransferId>,

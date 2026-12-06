@@ -157,11 +157,6 @@ impl StorageHandle {
                 .metrics
                 .total_bitmap_flushes
                 .load(Ordering::Relaxed),
-            total_bitmap_batches: self
-                .inner
-                .metrics
-                .total_bitmap_batches
-                .load(Ordering::Relaxed),
             wal_checkpoint_count: self
                 .inner
                 .metrics
