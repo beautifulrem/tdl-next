@@ -399,8 +399,8 @@ async fn dh_step2_verify_and_compute_shared(
 ) -> Result<(BigUint, BigUint), ProtocolError> {
     const MAX_DH_PARAM_BYTES: usize = 512;
 
-    aes_ige_decrypt(&mut step1.dh_ok.encrypted_answer, aes_key, aes_iv)?;
-    let plain_answer = &step1.dh_ok.encrypted_answer;
+    let mut plain_answer = Zeroizing::new(std::mem::take(&mut step1.dh_ok.encrypted_answer));
+    aes_ige_decrypt(&mut plain_answer, aes_key, aes_iv)?;
     if plain_answer.len() < 20 {
         return Err(ProtocolError::ProtocolViolation(
             "CDN ServerDhInnerData too short".to_string(),
@@ -493,16 +493,18 @@ async fn generate_auth_key_with_rsa_inner(
     let (g_b, gab) =
         dh_step2_verify_and_compute_shared(&mut step1, &aes_key, &aes_iv, b_bytes, timeout).await?;
 
-    let client_inner = tl::enums::ClientDhInnerData::Data(tl::types::ClientDhInnerData {
-        nonce: step1.nonce,
-        server_nonce: step1.server_nonce,
-        retry_id: 0,
-        g_b: g_b.to_bytes_be(),
-    })
-    .to_bytes();
-    let client_sha: [u8; 20] = Sha1::digest(&client_inner).into();
+    let client_inner = Zeroizing::new(
+        tl::enums::ClientDhInnerData::Data(tl::types::ClientDhInnerData {
+            nonce: step1.nonce,
+            server_nonce: step1.server_nonce,
+            retry_id: 0,
+            g_b: g_b.to_bytes_be(),
+        })
+        .to_bytes(),
+    );
+    let client_sha: Zeroizing<[u8; 20]> = Zeroizing::new(Sha1::digest(&*client_inner).into());
     let mut client_buf = Vec::with_capacity(20 + client_inner.len() + 16);
-    client_buf.extend_from_slice(&client_sha);
+    client_buf.extend_from_slice(client_sha.as_ref());
     client_buf.extend_from_slice(&client_inner);
     let pad_len = (16 - (client_buf.len() % 16)) % 16;
     client_buf.extend_from_slice(&pad_bytes[..pad_len]);

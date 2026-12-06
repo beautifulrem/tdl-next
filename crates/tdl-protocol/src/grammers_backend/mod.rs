@@ -13,6 +13,7 @@ use async_trait::async_trait;
 use grammers_mtsender::SenderPoolHandle;
 use grammers_tl_types as tl;
 use tokio::sync::RwLock;
+use zeroize::Zeroizing;
 
 use crate::auth::{
     AuthOutcome, AuthPreauthContext, CodeToken, PasswordChallenge, QrLoginStep, check_password_rpc,
@@ -88,7 +89,7 @@ pub struct GrammersBackend {
     pub(super) main: RwLock<MainConnection>,
     pub(super) lane_pool: MediaLanePool,
     pub(super) cdn_client: CdnClient,
-    pub(super) proxy_url: RwLock<Option<String>>,
+    pub(super) proxy_url: RwLock<Option<Zeroizing<String>>>,
     pub(super) test_dc_key: Option<Arc<RsaPublicKeyEntry>>,
     /// Per-DC key setup locks, shared with the media lane pool.
     dc_auth_locks: Arc<DcLocks>,
@@ -177,7 +178,7 @@ impl GrammersBackend {
             &self.session,
             dc_id,
             None,
-            proxy_url.as_deref(),
+            proxy_url.as_deref().map(String::as_str),
             self.test_dc_key.as_ref(),
             self.config.use_ipv6,
             self.config.reconnect_timeout,
@@ -436,7 +437,7 @@ impl MtprotoBackend for GrammersBackend {
             api_hash,
             phone,
             AuthPreauthContext {
-                proxy_url: proxy_url.as_deref(),
+                proxy_url: proxy_url.as_deref().map(String::as_str),
                 test_dc_key: self.test_dc_key.as_ref(),
                 use_ipv6: self.config.use_ipv6,
                 reconnect_timeout: self.config.reconnect_timeout,
@@ -517,7 +518,7 @@ impl MtprotoBackend for GrammersBackend {
             dc_id,
             token,
             AuthPreauthContext {
-                proxy_url: proxy_url.as_deref(),
+                proxy_url: proxy_url.as_deref().map(String::as_str),
                 test_dc_key: self.test_dc_key.as_ref(),
                 use_ipv6: self.config.use_ipv6,
                 reconnect_timeout: self.config.reconnect_timeout,

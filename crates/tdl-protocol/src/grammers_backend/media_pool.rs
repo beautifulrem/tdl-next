@@ -128,7 +128,7 @@ impl MediaPool for GrammersBackend {
                 redirect,
                 master_dc_id,
                 cdn_addr,
-                proxy_url.as_deref(),
+                proxy_url.as_deref().map(String::as_str),
                 offset,
                 limit,
                 precise,

@@ -7,6 +7,7 @@ use grammers_mtsender::{
 };
 use grammers_tl_types as tl;
 use tokio::task::JoinHandle;
+use zeroize::Zeroizing;
 
 use super::BackendConfig;
 use crate::error::ProtocolError;
@@ -79,7 +80,7 @@ impl Drop for MainConnection {
 pub(crate) fn spawn_sender_pool<S>(
     session: Arc<S>,
     config: &BackendConfig,
-    proxy_url: Option<String>,
+    proxy_url: Option<&str>,
 ) -> (SenderPoolHandle, JoinHandle<()>, JoinHandle<()>)
 where
     S: grammers_session::Session + 'static,
@@ -95,7 +96,7 @@ where
         transport: Box::new(|| Box::new(transport::Full::new())),
         ..ConnectionParams::default()
     };
-    params.proxy_url = proxy_url;
+    params.proxy_url = proxy_url.map(str::to_owned);
     params.retry_policy = Box::new(NoRetries);
 
     let pool = SenderPool::with_configuration(session, config.api_id, params);
@@ -110,7 +111,7 @@ pub(super) async fn spawn_main_connection(
     session: &Arc<TdlSession>,
     config: &BackendConfig,
     proxy: &ProxyConfig,
-) -> Result<(MainConnection, Option<String>), ProtocolError> {
+) -> Result<(MainConnection, Option<Zeroizing<String>>), ProtocolError> {
     let bridge = if proxy.is_proxied() {
         Some(
             LoopbackSocksBridge::start_with_timeout(proxy.clone(), config.reconnect_timeout)
@@ -122,7 +123,8 @@ pub(super) async fn spawn_main_connection(
     let proxy_url = bridge.as_ref().map(LoopbackSocksBridge::socks5_url);
 
     let adapter = Arc::new(session.adapter());
-    let (handle, runner_task, updates_task) = spawn_sender_pool(adapter, config, proxy_url.clone());
+    let (handle, runner_task, updates_task) =
+        spawn_sender_pool(adapter, config, proxy_url.as_deref().map(String::as_str));
 
     Ok((
         MainConnection {

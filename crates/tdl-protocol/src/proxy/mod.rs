@@ -276,13 +276,13 @@ impl LoopbackSocksBridge {
     }
 
     /// Returns the authenticated `socks5://user:pass@127.0.0.1:port` URL for `ConnectionParams`.
-    pub fn socks5_url(&self) -> String {
-        format!(
+    pub fn socks5_url(&self) -> Zeroizing<String> {
+        Zeroizing::new(format!(
             "socks5://{}:{}@{}",
             self.username,
             self.password.as_str(),
             self.listen_addr
-        )
+        ))
     }
 }
 

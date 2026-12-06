@@ -1,3 +1,4 @@
+use std::fmt;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -16,10 +17,19 @@ use crate::grammers_backend::{invoke_dc_raw_with_timeout, invoke_dc_with_timeout
 use crate::session::TdlSession;
 
 /// Token returned by `request_login_code` to complete phone/code sign-in.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CodeToken {
     pub phone: String,
     pub phone_code_hash: String,
+}
+
+impl fmt::Debug for CodeToken {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("CodeToken")
+            .field("phone", &self.phone)
+            .field("phone_code_hash", &"[REDACTED]")
+            .finish()
+    }
 }
 
 /// Opaque 2FA SRP challenge returned when `SESSION_PASSWORD_NEEDED` occurs.
@@ -40,18 +50,43 @@ pub struct AuthOutcome {
 }
 
 /// Step result from QR login (`auth.exportLoginToken` / `auth.importLoginToken`).
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub enum QrLoginStep {
     /// Display `login_url` (`tg://login?token=...`) as a QR code until `expires_unix`.
     Token {
-        token: Vec<u8>,
-        login_url: String,
+        token: Zeroizing<Vec<u8>>,
+        login_url: Zeroizing<String>,
         expires_unix: i32,
     },
     /// Token was scanned on another DC; call `import_login_token` on `dc_id`.
-    MigrateTo { dc_id: i32, token: Vec<u8> },
+    MigrateTo {
+        dc_id: i32,
+        token: Zeroizing<Vec<u8>>,
+    },
     /// QR login completed.
     Success(AuthOutcome),
+}
+
+impl fmt::Debug for QrLoginStep {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Token { expires_unix, .. } => f
+                .debug_struct("QrLoginStep::Token")
+                .field("token", &"[REDACTED]")
+                .field("login_url", &"[REDACTED]")
+                .field("expires_unix", expires_unix)
+                .finish(),
+            Self::MigrateTo { dc_id, .. } => f
+                .debug_struct("QrLoginStep::MigrateTo")
+                .field("dc_id", dc_id)
+                .field("token", &"[REDACTED]")
+                .finish(),
+            Self::Success(outcome) => f
+                .debug_tuple("QrLoginStep::Success")
+                .field(outcome)
+                .finish(),
+        }
+    }
 }
 
 pub(crate) struct AuthPreauthContext<'a> {
@@ -349,16 +384,17 @@ pub(crate) async fn import_login_token_rpc(
 fn map_login_token(res: tl::enums::auth::LoginToken) -> Result<QrLoginStep, ProtocolError> {
     match res {
         tl::enums::auth::LoginToken::Token(t) => {
-            let login_url = format_qr_login_url(&t.token);
+            let token = Zeroizing::new(t.token);
+            let login_url = format_qr_login_url(&token);
             Ok(QrLoginStep::Token {
-                token: t.token,
+                token,
                 login_url,
                 expires_unix: t.expires,
             })
         }
         tl::enums::auth::LoginToken::MigrateTo(m) => Ok(QrLoginStep::MigrateTo {
             dc_id: m.dc_id,
-            token: m.token,
+            token: Zeroizing::new(m.token),
         }),
         tl::enums::auth::LoginToken::Success(s) => match s.authorization {
             tl::enums::auth::Authorization::Authorization(auth) => {
@@ -389,9 +425,9 @@ fn extract_auth_outcome(auth: tl::types::auth::Authorization) -> AuthOutcome {
 }
 
 /// Formats a `tg://login?token=...` URL from raw token bytes.
-fn format_qr_login_url(token: &[u8]) -> String {
-    let b64 = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(token);
-    format!("tg://login?token={b64}")
+fn format_qr_login_url(token: &[u8]) -> Zeroizing<String> {
+    let b64 = Zeroizing::new(base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(token));
+    Zeroizing::new(format!("tg://login?token={}", b64.as_str()))
 }
 
 #[cfg(test)]
@@ -458,5 +494,30 @@ mod tests {
                 .is_none(),
             "small zero-padded prime must fail 2048-bit check"
         );
+    }
+
+    #[test]
+    fn debug_redacts_qr_login_and_code_token_secrets() {
+        let code_tok = CodeToken {
+            phone: "+15550001234".to_string(),
+            phone_code_hash: "super-secret-phone-hash".to_string(),
+        };
+        let code_dbg = format!("{code_tok:?}");
+        assert!(!code_dbg.contains("super-secret-phone-hash"), "{code_dbg}");
+
+        let qr_tok = QrLoginStep::Token {
+            token: Zeroizing::new(b"secret_qr_bytes".to_vec()),
+            login_url: Zeroizing::new("tg://login?token=secret_qr_token".to_string()),
+            expires_unix: 1234,
+        };
+        let qr_dbg = format!("{qr_tok:?}");
+        assert!(!qr_dbg.contains("secret_qr"), "{qr_dbg}");
+
+        let migrate = QrLoginStep::MigrateTo {
+            dc_id: 4,
+            token: Zeroizing::new(b"migrate_secret".to_vec()),
+        };
+        let mig_dbg = format!("{migrate:?}");
+        assert!(!mig_dbg.contains("migrate_secret"), "{mig_dbg}");
     }
 }

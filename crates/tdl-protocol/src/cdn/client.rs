@@ -24,7 +24,7 @@ use crate::lanes::MediaLanePool;
 use crate::timeout::with_timeout;
 use crate::types::{CdnRedirectInfo, DownloadChunk, FileHashEntry, FileLocation};
 
-type CdnSenderPoolKey = (i32, SocketAddr, Option<String>);
+type CdnSenderPoolKey = (i32, SocketAddr, Option<[u8; 32]>);
 type CdnSender = Sender<transport::Full, mtp::Encrypted>;
 
 #[derive(Clone)]
@@ -235,7 +235,11 @@ impl CdnClient {
             cdn_addr,
             proxy_url,
             token_key: Sha256::digest(&redirect.file_token).into(),
-            pool_key: (redirect.dc_id, cdn_addr, proxy_url.map(str::to_owned)),
+            pool_key: (
+                redirect.dc_id,
+                cdn_addr,
+                proxy_url.map(|url| Sha256::digest(url.as_bytes()).into()),
+            ),
         };
 
         match ctx.try_fetch(offset, limit).await {

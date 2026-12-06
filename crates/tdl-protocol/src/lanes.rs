@@ -8,6 +8,7 @@ use grammers_mtsender::SenderPoolHandle;
 use grammers_tl_types as tl;
 use tokio::sync::RwLock;
 use tokio::task::JoinHandle;
+use zeroize::Zeroizing;
 
 use crate::cdn::{RsaPublicKeyEntry, ensure_dc_auth_key, generate_media_only_auth_key};
 use crate::dc_locks::DcLocks;
@@ -61,7 +62,7 @@ pub(crate) struct MediaLanePool {
     config: MediaLaneConfig,
     session: Arc<TdlSession>,
     main_handle: RwLock<SenderPoolHandle>,
-    proxy_url: RwLock<Option<String>>,
+    proxy_url: RwLock<Option<Zeroizing<String>>>,
     lanes: RwLock<HashMap<i32, Vec<Arc<MediaLane>>>>,
     /// Shared with [`crate::GrammersBackend`] so both sides serialize one DC's key setup.
     auth_locks: Arc<DcLocks>,
@@ -76,7 +77,7 @@ impl MediaLanePool {
         config: MediaLaneConfig,
         session: Arc<TdlSession>,
         main_handle: SenderPoolHandle,
-        proxy_url: Option<String>,
+        proxy_url: Option<Zeroizing<String>>,
         auth_locks: Arc<DcLocks>,
     ) -> Self {
         Self {
@@ -120,7 +121,7 @@ impl MediaLanePool {
             &self.session,
             dc_id,
             preauth_addr,
-            proxy_url.as_deref(),
+            proxy_url.as_deref().map(String::as_str),
             self.config.test_dc_key.as_ref(),
             self.config.backend.use_ipv6,
             self.config.backend.reconnect_timeout,
@@ -131,7 +132,7 @@ impl MediaLanePool {
     pub(crate) async fn set_proxy_url(
         &self,
         new_main_handle: SenderPoolHandle,
-        proxy_url: Option<String>,
+        proxy_url: Option<Zeroizing<String>>,
     ) {
         *self.main_handle.write().await = new_main_handle;
         *self.proxy_url.write().await = proxy_url;
@@ -184,8 +185,11 @@ impl MediaLanePool {
             &self.session,
         ));
         let proxy_url = self.proxy_url.read().await.clone();
-        let (handle, runner_task, updates_task) =
-            spawn_sender_pool(lane_session, &self.config.backend, proxy_url);
+        let (handle, runner_task, updates_task) = spawn_sender_pool(
+            lane_session,
+            &self.config.backend,
+            proxy_url.as_deref().map(String::as_str),
+        );
 
         let session_id_tag = self.next_tag.fetch_add(1, Ordering::Relaxed);
         Arc::new(MediaLane {
@@ -272,7 +276,7 @@ impl MediaLanePool {
             if self.session.media_only_auth_key(dc_id).is_none() {
                 let key = generate_media_only_auth_key(
                     pinned_addr,
-                    proxy_url.as_deref(),
+                    proxy_url.as_deref().map(String::as_str),
                     dc_id,
                     probe_timeout,
                 )

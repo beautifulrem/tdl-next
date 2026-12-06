@@ -217,8 +217,8 @@ pub(crate) async fn login_qr_step(
                 expires_unix,
             } => {
                 return Ok(QrStepOutcome::Token {
-                    token,
-                    login_url,
+                    token: token.to_vec(),
+                    login_url: login_url.as_str().to_string(),
                     expires_unix,
                 });
             }
