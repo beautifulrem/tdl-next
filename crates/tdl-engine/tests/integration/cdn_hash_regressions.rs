@@ -321,6 +321,7 @@ async fn batch_download_duplicate_template_and_missing_item_do_not_corrupt_or_ab
     assert_eq!(Sha256::digest(&saved_mix), Sha256::digest(&p2));
 
     let dl_history = engine
+        .storage()
         .query_history(&Namespace::default(), 10)
         .await
         .expect("query download history");
@@ -386,11 +387,16 @@ async fn grouped_video_album_upload_preserves_sound_and_records_history() {
     );
 
     let ns = Namespace::default();
-    let history = engine.query_history(&ns, 10).await.expect("query_history");
+    let history = engine
+        .storage()
+        .query_history(&ns, 10)
+        .await
+        .expect("query_history");
     assert_eq!(history.len(), 2);
     assert!(history.iter().all(|h| h.kind == TransferKind::Upload));
 
     let tasks = engine
+        .storage()
         .list_tasks(Some(&ns), Some(TransferState::Completed))
         .await
         .expect("list completed upload tasks");

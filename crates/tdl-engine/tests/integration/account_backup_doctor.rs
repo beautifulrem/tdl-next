@@ -8,7 +8,7 @@ use std::time::Duration;
 use tdl_core::{AppConfig, Namespace, ProxyConfig};
 use tdl_engine::{
     BackupOptions, EngineConfig, EngineError, EngineHandle, QrStepOutcome, RecoverOptions,
-    format_doctor_json, format_doctor_table,
+    format_doctor_table,
 };
 use tdl_protocol::{BackendConfig, GrammersBackend, MediaPool, MtprotoBackend};
 use tdl_storage::{SecretBackendMode, SecretStore, StorageHandle, StorageOptions};
@@ -271,7 +271,7 @@ async fn doctor_diagnostics_redacts_secrets_and_ntp_sync_works() {
     assert!(report.ntp.probe_offset_ms.is_some());
 
     let table = format_doctor_table(&report);
-    let json = format_doctor_json(&report).expect("doctor json");
+    let json = serde_json::to_string_pretty(&report).expect("doctor json");
     for output in [&table, &json] {
         assert!(!output.contains('\x1b'), "no ANSI escapes in doctor output");
         assert!(!output.contains("proxypass_TOP_SECRET"));

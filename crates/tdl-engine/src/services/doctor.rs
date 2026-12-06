@@ -365,11 +365,6 @@ pub fn format_doctor_table(report: &DoctorReport) -> String {
     lines.join("\n")
 }
 
-/// Formats a [`DoctorReport`] as pretty JSON without ANSI escapes or secrets.
-pub fn format_doctor_json(report: &DoctorReport) -> Result<String, EngineError> {
-    super::format_json_pretty(report, "doctor report")
-}
-
 #[cfg(test)]
 mod tests {
     use std::collections::HashMap;

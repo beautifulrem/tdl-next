@@ -264,7 +264,8 @@ async fn prepare_serve_session_retains_takeout_lease_and_propagates_takeout_id()
         )
         .await
         .expect("prepare serve session");
-    assert_eq!(session.entries.len(), 1);
+    let entries = session.allowlist.list();
+    assert_eq!(entries.len(), 1);
     let lease = session
         .takeout_lease
         .expect("takeout lease must stay alive in ServeSession");
@@ -280,7 +281,7 @@ async fn prepare_serve_session_retains_takeout_lease_and_propagates_takeout_id()
         0
     );
 
-    let reader = engine.open_serve_reader_with_options(session.entries[0].clone(), Some(tid));
+    let reader = engine.open_serve_reader_with_options(entries[0].clone(), Some(tid));
     let data = reader
         .read_range(0, payload.len(), &engine.cancel_token())
         .await

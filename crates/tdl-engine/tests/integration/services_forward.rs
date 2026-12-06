@@ -833,6 +833,7 @@ async fn canceling_a_clone_forward_mid_upload_leaves_no_resumable_upload() {
 
     // The staged source is gone, so the upload must not be left resumable.
     let uploads = engine
+        .storage()
         .list_tasks(None, None)
         .await
         .expect("list tasks")

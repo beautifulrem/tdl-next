@@ -3,13 +3,11 @@ use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
 
-use tdl_core::{AppProfile, Namespace, TransferId, TransferState, TransferTask};
+use tdl_core::{AppProfile, TransferId, TransferState, TransferTask};
 use tdl_protocol::{
     GrammersBackend, MediaPool, MtprotoBackend, TakeoutConfig, TakeoutSessionId, TdlSession,
 };
-use tdl_storage::{
-    CachedPeerRecord, ReconcileReport, SecretStore, StorageHandle, TransferHistoryEntry,
-};
+use tdl_storage::{CachedPeerRecord, ReconcileReport, SecretStore, StorageHandle};
 use tokio::sync::{Mutex, broadcast, watch};
 
 use crate::CancelToken;
@@ -387,27 +385,9 @@ impl EngineHandle {
         Ok(())
     }
 
-    /// Lists persisted tasks filtered optionally by namespace and state.
-    pub async fn list_tasks(
-        &self,
-        ns: Option<&Namespace>,
-        state: Option<TransferState>,
-    ) -> Result<Vec<TransferTask>, EngineError> {
-        Ok(self.inner.storage.list_tasks(ns, state).await?)
-    }
-
     /// Loads a persisted task by ID.
     pub async fn get_task(&self, id: TransferId) -> Result<Option<TransferTask>, EngineError> {
         Ok(self.inner.storage.get_task(id).await?)
-    }
-
-    /// Queries transfer history entries for `ns`.
-    pub async fn query_history(
-        &self,
-        ns: &Namespace,
-        limit: usize,
-    ) -> Result<Vec<TransferHistoryEntry>, EngineError> {
-        Ok(self.inner.storage.query_history(ns, limit).await?)
     }
 
     /// Pauses an active or queued task so it can be resumed later.

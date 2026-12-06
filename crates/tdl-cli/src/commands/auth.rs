@@ -151,15 +151,21 @@ async fn run_login_desktop(
         .await?
     };
 
+    let (account_index, user_id) = match selector {
+        TdataAccountSelector::ByIndex(idx) => (Some(idx), None),
+        TdataAccountSelector::ByUserId(uid) => (None, Some(uid)),
+        TdataAccountSelector::SingleOrFirst => (None, None),
+    };
     let outcome = run_cancellable(
         cancel,
         local_sig,
-        engine.import_tdata_account(
-            &inspection.tdata_dir,
-            passcode.as_bytes(),
-            selector,
+        engine.import_tdata(tdl_engine::TdataImportOptions {
+            desktop_path: Some(inspection.tdata_dir),
+            passcode,
+            account_index,
+            user_id,
             logout_desktop,
-        ),
+        }),
     )
     .await?;
 

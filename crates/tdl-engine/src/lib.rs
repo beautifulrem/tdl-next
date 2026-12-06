@@ -52,8 +52,7 @@ pub use services::chat::{
 pub use services::dl::{DownloadOptions, DownloadSummary, ServeSession};
 pub use services::doctor::{
     ConnectivityDiagnostics, DoctorReport, NtpDiagnostics, RedactedConfigReport,
-    RedactedProxyReport, SecretDiagnostics, StorageDiagnostics, format_doctor_json,
-    format_doctor_table,
+    RedactedProxyReport, SecretDiagnostics, StorageDiagnostics, format_doctor_table,
 };
 pub use services::forward::{ForwardDryRunItem, ForwardMode, ForwardOptions, ForwardSummary};
 pub use services::mime::ext_for_mime;

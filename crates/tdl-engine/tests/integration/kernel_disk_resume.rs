@@ -1237,7 +1237,7 @@ async fn bounded_disk_writer_backpressure_and_upload_fault_resume() {
     }
     let finalized = Arc::try_unwrap(direct_writer)
         .expect("sole ref")
-        .finalize(true, None, true)
+        .finalize(true, None)
         .await
         .expect("finalize");
     assert_eq!(std::fs::read(finalized).expect("read"), direct_data);

@@ -1,7 +1,7 @@
 mod tdata;
 
+pub(crate) use tdata::import_tdata;
 pub use tdata::inspect_tdata;
-pub(crate) use tdata::{import_tdata, import_tdata_account};
 
 use std::fmt;
 use std::path::PathBuf;

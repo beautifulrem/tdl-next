@@ -51,42 +51,10 @@ pub(crate) async fn import_tdata(
         (None, Some(idx)) => TdataAccountSelector::ByIndex(idx),
         (None, None) => TdataAccountSelector::SingleOrFirst,
     };
-    import_tdata_inner(
-        engine,
-        opts.desktop_path,
-        opts.passcode.as_bytes(),
-        selector,
-        opts.logout_desktop,
-    )
-    .await
-}
-
-pub(crate) async fn import_tdata_account(
-    engine: &EngineHandle,
-    tdata_dir: &Path,
-    passcode: &[u8],
-    selector: TdataAccountSelector,
-    logout_desktop: bool,
-) -> Result<TdataImportOutcome, EngineError> {
-    import_tdata_inner(
-        engine,
-        Some(tdata_dir.to_path_buf()),
-        passcode,
-        selector,
-        logout_desktop,
-    )
-    .await
-}
-
-async fn import_tdata_inner(
-    engine: &EngineHandle,
-    desktop_path: Option<PathBuf>,
-    passcode: &[u8],
-    selector: TdataAccountSelector,
-    logout_desktop: bool,
-) -> Result<TdataImportOutcome, EngineError> {
     crate::services::auth::ensure_namespace_not_signed_in(engine).await?;
-    let passcode_owned = Zeroizing::new(passcode.to_vec());
+    let desktop_path = opts.desktop_path;
+    let passcode_owned = Zeroizing::new(opts.passcode.as_bytes().to_vec());
+    let logout_desktop = opts.logout_desktop;
     let (tdata_dir, selected) = tokio::task::spawn_blocking(move || {
         let dir = resolve_tdata_dir(desktop_path.as_deref())?;
         let accounts = read_tdata_accounts_safe(&dir, &passcode_owned)?;

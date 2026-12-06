@@ -10,10 +10,9 @@ use tdl_protocol::{MAX_DOWNLOAD_CHUNK_SIZE, TakeoutSessionId};
 use crate::CancelToken;
 use crate::error::EngineError;
 use crate::pool::DcPoolCoordinator;
-use crate::rate_limit::flood_retry_budget_exhausted;
 use crate::scheduler::download_common::{
     ChunkEndpointState, ChunkRequest, ChunkRetryCounters, ChunkRetryPolicy, FetchAttempt,
-    FloodHandler, fetch_chunk_resilient, try_refresh_file_reference, wait_out_flood,
+    FloodHandler, fetch_chunk_resilient, refresh_file_reference_with_flood_retry,
 };
 use crate::scheduler::same_download_payload;
 
@@ -266,11 +265,7 @@ impl ServeMediaRangeReader {
                 "file reference expired repeatedly during serve stream".into(),
             ));
         }
-        let _rl = tokio::select! {
-            biased;
-            () = cancel.cancelled() => return Err(EngineError::Canceled),
-            guard = self.endpoint.refresh_lock.lock() => guard,
-        };
+        let _rl = self.endpoint.lock_refresh(cancel).await?;
         if self.endpoint.refresh_epoch.load(Ordering::Acquire) != attempt_epoch {
             return Ok(());
         }
@@ -280,24 +275,15 @@ impl ServeMediaRangeReader {
                 "file reference expired during serve stream".into(),
             ));
         }
-        let mut refresh_floods = 0u32;
-        let refreshed = loop {
-            match try_refresh_file_reference(&self.pool, &self.entry.media.origin, None, cancel)
-                .await?
-            {
-                Ok(items) => break items,
-                Err((flood_dc, seconds, premium)) => {
-                    if flood_retry_budget_exhausted(
-                        &mut refresh_floods,
-                        MAX_SERVE_FLOOD_RETRIES,
-                        premium,
-                    ) {
-                        return Err(EngineError::RateLimited { seconds, premium });
-                    }
-                    wait_out_flood(&self.pool, flood_dc, seconds, premium, None, cancel).await?;
-                }
-            }
-        };
+        let mut flood_handler = FloodHandler::Serve;
+        let refreshed = refresh_file_reference_with_flood_retry(
+            &self.pool,
+            &self.entry.media.origin,
+            MAX_SERVE_FLOOD_RETRIES,
+            &mut flood_handler,
+            cancel,
+        )
+        .await?;
         let current_loc = self.endpoint.location.read().await.clone();
         let chosen =
             crate::scheduler::select_matching_media(&refreshed, &current_loc).ok_or_else(|| {
@@ -310,9 +296,9 @@ impl ServeMediaRangeReader {
                 "refreshed media payload or size changed during serve stream".into(),
             ));
         }
-        *self.endpoint.location.write().await = chosen.location;
-        *self.endpoint.cdn_redirect.write().await = None;
-        self.endpoint.refresh_epoch.fetch_add(1, Ordering::Release);
+        self.endpoint
+            .apply_refreshed_location(chosen.location)
+            .await;
         Ok(())
     }
 }

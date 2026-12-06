@@ -148,9 +148,7 @@ impl TransferKernel {
                 let raw_writer = Arc::try_unwrap(writer).map_err(|_| {
                     EngineError::Io("disk writer still held after workers finished".into())
                 })?;
-                let dest = raw_writer
-                    .finalize(req.overwrite, mtime, self.config.disk.fsync_on_finalize)
-                    .await?;
+                let dest = raw_writer.finalize(req.overwrite, mtime).await?;
                 if total_size == 0 {
                     self.storage.flush().await?;
                 }
@@ -167,7 +165,6 @@ impl TransferKernel {
                         chunks_done: shared.chunks_done.load(Ordering::Acquire),
                         total_chunks: shared.total_chunks.load(Ordering::Acquire),
                         started_at: shared.started_at,
-                        eta_override: None,
                         active_workers: shared.active_workers.load(Ordering::Acquire) as usize,
                         target_workers: self
                             .pool

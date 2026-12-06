@@ -1,4 +1,3 @@
-use std::sync::atomic::Ordering;
 use std::time::Instant;
 
 use bytes::Bytes;
@@ -7,6 +6,7 @@ use tdl_core::{ChunkBitmap, TransferKind, TransferState, TransferTask};
 use super::download_common::{
     ChunkEndpointState, ChunkRequest, ChunkRetryCounters, ChunkRetryPolicy, FetchAttempt,
     FloodHandler, FloodStateTarget, ProgressParams, build_progress_snapshot, fetch_chunk_resilient,
+    refresh_file_reference_with_flood_retry,
 };
 use super::resume::{
     clamp_unknown_size_limit, now_unix_ms, same_download_payload, select_matching_media,
@@ -159,7 +159,6 @@ impl TransferKernel {
                             chunks_done: state.chunks_done,
                             total_chunks: state.chunks_done,
                             started_at: state.started_at,
-                            eta_override: None,
                             active_workers: 1,
                             target_workers: 1,
                             force: false,
@@ -204,16 +203,19 @@ impl TransferKernel {
         }
         let task_id = task.id;
         let max_flood_retries = self.config.max_chunk_retries.max(3);
-        let mut flood_target = FloodStateTarget::Task(task);
-        let refreshed = self
-            .refresh_file_reference_with_flood_retry(
-                task_id,
-                origin,
-                max_flood_retries,
-                &mut flood_target,
-                cancel,
-            )
-            .await?;
+        let mut flood_handler = FloodHandler::Kernel {
+            kernel: self,
+            task_id,
+            target: FloodStateTarget::Task(task),
+        };
+        let refreshed = refresh_file_reference_with_flood_retry(
+            &self.pool,
+            origin,
+            max_flood_retries,
+            &mut flood_handler,
+            cancel,
+        )
+        .await?;
         let cur_loc = endpoint.location.read().await.clone();
         let chosen = select_matching_media(&refreshed, &cur_loc).ok_or_else(|| {
             EngineError::NotFound("refreshed origin returned no matching media".into())
@@ -222,9 +224,7 @@ impl TransferKernel {
         if let Some(media) = task.media.as_mut() {
             media.location = chosen.location.clone();
         }
-        *endpoint.location.write().await = chosen.location;
-        *endpoint.cdn_redirect.write().await = None;
-        endpoint.refresh_epoch.fetch_add(1, Ordering::Release);
+        endpoint.apply_refreshed_location(chosen.location).await;
         if payload_changed {
             if let Some(w) = writer {
                 w.reset_total_size(0).await?;
@@ -262,13 +262,7 @@ impl TransferKernel {
         let writer = writer_opt
             .take()
             .ok_or_else(|| EngineError::Io("disk writer closed".into()))?;
-        let dest = writer
-            .finalize(
-                req.overwrite,
-                state.mtime,
-                self.config.disk.fsync_on_finalize,
-            )
-            .await?;
+        let dest = writer.finalize(req.overwrite, state.mtime).await?;
         let final_progress = build_progress_snapshot(ProgressParams {
             task_id: task.id,
             namespace: &req.namespace,
@@ -280,7 +274,6 @@ impl TransferKernel {
             chunks_done: state.chunks_done,
             total_chunks: state.chunks_done.max(1),
             started_at: state.started_at,
-            eta_override: Some(0),
             active_workers: 0,
             target_workers: 1,
             force: true,

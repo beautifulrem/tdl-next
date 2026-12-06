@@ -33,7 +33,7 @@ struct ChunkFetchParams<'a> {
 pub(crate) struct ChunkEndpointState {
     pub(crate) location: RwLock<FileLocation>,
     pub(crate) cdn_redirect: RwLock<Option<CdnRedirectInfo>>,
-    pub(crate) refresh_lock: Mutex<()>,
+    refresh_lock: Mutex<()>,
     pub(crate) refresh_epoch: AtomicU64,
 }
 
@@ -56,7 +56,7 @@ impl ChunkEndpointState {
             .map_or(master_dc, |r| r.dc_id)
     }
 
-    async fn lock_refresh(
+    pub(crate) async fn lock_refresh(
         &self,
         cancel: &CancelToken,
     ) -> Result<tokio::sync::MutexGuard<'_, ()>, EngineError> {
@@ -65,6 +65,13 @@ impl ChunkEndpointState {
             () = cancel.cancelled() => Err(EngineError::Canceled),
             guard = self.refresh_lock.lock() => Ok(guard),
         }
+    }
+
+    /// Replaces `location`, clears any cached CDN redirect, and advances `refresh_epoch`.
+    pub(crate) async fn apply_refreshed_location(&self, new_loc: FileLocation) {
+        *self.location.write().await = new_loc;
+        *self.cdn_redirect.write().await = None;
+        self.refresh_epoch.fetch_add(1, Ordering::Release);
     }
 
     /// Commits a CDN redirect if `refresh_epoch` still matches `attempt_epoch` so stale workers
@@ -182,8 +189,6 @@ pub(super) struct ProgressParams<'a> {
     pub(super) chunks_done: u64,
     pub(super) total_chunks: u64,
     pub(super) started_at: Instant,
-    /// Reported instead of the ETA computed from the rate.
-    pub(super) eta_override: Option<u64>,
     pub(super) active_workers: usize,
     pub(super) target_workers: usize,
     pub(super) force: bool,
@@ -226,7 +231,7 @@ fn disconnect_backoff(retries: u32) -> Duration {
     Duration::from_millis((50u64 << retries.saturating_sub(1).min(5)).min(2000))
 }
 
-async fn backoff_transient_disconnect(
+pub(super) async fn backoff_transient_disconnect(
     pool: &DcPoolCoordinator,
     effective_dc: i32,
     record_adaptive: bool,
@@ -248,7 +253,7 @@ async fn backoff_transient_disconnect(
     }
 }
 
-fn check_flood_retry(
+pub(super) fn check_flood_retry(
     pool: &DcPoolCoordinator,
     flood_retries: &mut u32,
     max_flood_retries: u32,
@@ -294,10 +299,7 @@ pub(crate) async fn wait_out_flood(
         .await
 }
 
-/// Asks the home DC once for fresh file references of `origin`'s media, after any cooldown on
-/// it. A flood wait comes back as `Ok(Err((flood_dc, seconds, premium)))` for the caller to wait
-/// out (or give up on) before trying again.
-pub(crate) async fn try_refresh_file_reference(
+async fn try_refresh_file_reference(
     pool: &DcPoolCoordinator,
     origin: &OriginRef,
     task_id: Option<TransferId>,
@@ -319,6 +321,52 @@ pub(crate) async fn try_refresh_file_reference(
         Err(err) => extract_flood_wait(&err, home_dc)
             .ok_or_else(|| EngineError::from(err))
             .map(Err),
+    }
+}
+
+/// Refreshes `origin`'s file references on the home DC, retrying DC/generic flood waits via
+/// `flood_handler` for downloads and serve streams alike.
+pub(crate) async fn refresh_file_reference_with_flood_retry(
+    pool: &DcPoolCoordinator,
+    origin: &OriginRef,
+    max_flood_retries: u32,
+    flood_handler: &mut FloodHandler<'_>,
+    cancel: &CancelToken,
+) -> Result<Vec<MediaSummary>, EngineError> {
+    let (task_id, record_adaptive) = match flood_handler {
+        FloodHandler::Kernel { task_id, .. } => (Some(*task_id), true),
+        FloodHandler::Serve => (None, false),
+    };
+    let mut flood_attempts = 0u32;
+    loop {
+        let (flood_dc, seconds, premium) =
+            match try_refresh_file_reference(pool, origin, task_id, cancel).await? {
+                Ok(items) => return Ok(items),
+                Err(flood) => flood,
+            };
+        check_flood_retry(
+            pool,
+            &mut flood_attempts,
+            max_flood_retries,
+            flood_dc,
+            record_adaptive,
+            seconds,
+            premium,
+        )?;
+        match flood_handler {
+            FloodHandler::Kernel {
+                kernel,
+                task_id,
+                target,
+            } => {
+                kernel
+                    .handle_flood_wait(*task_id, target, flood_dc, seconds, premium, cancel)
+                    .await?;
+            }
+            FloodHandler::Serve => {
+                wait_out_flood(pool, flood_dc, seconds, premium, None, cancel).await?;
+            }
+        }
     }
 }
 
@@ -523,13 +571,12 @@ pub(crate) async fn fetch_chunk_resilient(
 /// Builds a [`TaskProgressSnapshot`] with consistent rate and ETA calculations.
 pub(super) fn build_progress_snapshot(params: ProgressParams<'_>) -> TaskProgressSnapshot {
     let elapsed_secs = params.started_at.elapsed().as_secs_f64();
-    let (bps, eta) = rate_and_eta(
+    let (bps, eta_seconds) = rate_and_eta(
         params.bytes_done,
         params.resumed_bytes,
         params.total_bytes,
         elapsed_secs,
     );
-    let eta_seconds = params.eta_override.or(eta);
     TaskProgressSnapshot {
         task_id: params.task_id,
         namespace: params.namespace.clone(),
@@ -548,28 +595,6 @@ pub(super) fn build_progress_snapshot(params: ProgressParams<'_>) -> TaskProgres
 }
 
 impl TransferKernel {
-    /// Charges a `FLOOD_WAIT` against the retry budget, reports adaptive rate-limit feedback, and
-    /// fails with [`EngineError::RateLimited`] once `max_flood_retries` is exceeded.
-    /// `FLOOD_PREMIUM_WAIT` only reports feedback; see [`flood_retry_budget_exhausted`].
-    pub(super) fn record_and_check_flood_retry(
-        &self,
-        flood_retries: &mut u32,
-        max_flood_retries: u32,
-        flood_dc: i32,
-        seconds: u32,
-        premium: bool,
-    ) -> Result<(), EngineError> {
-        check_flood_retry(
-            &self.pool,
-            flood_retries,
-            max_flood_retries,
-            flood_dc,
-            true,
-            seconds,
-            premium,
-        )
-    }
-
     async fn apply_rate_limit_transition(
         &self,
         task_id: TransferId,
@@ -645,41 +670,6 @@ impl TransferKernel {
         Ok(())
     }
 
-    /// Calls `refresh_file_reference` on the home DC, retrying DC/generic flood waits while
-    /// updating task rate-limit state consistently for both parallel and streaming downloads.
-    pub(super) async fn refresh_file_reference_with_flood_retry(
-        &self,
-        task_id: TransferId,
-        origin: &OriginRef,
-        max_flood_retries: u32,
-        target: &mut FloodStateTarget<'_>,
-        cancel: &CancelToken,
-    ) -> Result<Vec<MediaSummary>, EngineError> {
-        let mut flood_attempts = 0u32;
-        loop {
-            let (flood_dc, seconds, premium) = match try_refresh_file_reference(
-                &self.pool,
-                origin,
-                Some(task_id),
-                cancel,
-            )
-            .await?
-            {
-                Ok(items) => return Ok(items),
-                Err(flood) => flood,
-            };
-            self.record_and_check_flood_retry(
-                &mut flood_attempts,
-                max_flood_retries,
-                flood_dc,
-                seconds,
-                premium,
-            )?;
-            self.handle_flood_wait(task_id, target, flood_dc, seconds, premium, cancel)
-                .await?;
-        }
-    }
-
     /// Records a slowmode wait and awaits cooldown completion (emitting one `RateLimitWait`).
     async fn handle_slowmode_wait(
         &self,
@@ -692,28 +682,6 @@ impl TransferKernel {
             .cooldowns()
             .wait_slowmode_ready(0, Some(task_id), cancel, self.pool.bus())
             .await
-    }
-
-    /// Records adaptive disconnect feedback and sleeps with capped exponential backoff
-    /// (50ms..=2000ms), or fails once `max_retries` is exceeded.
-    pub(super) async fn handle_transient_disconnect(
-        &self,
-        effective_dc: i32,
-        retries: &mut u32,
-        max_retries: u32,
-        exhausted_message: impl FnOnce() -> String,
-        cancel: &CancelToken,
-    ) -> Result<(), EngineError> {
-        backoff_transient_disconnect(
-            &self.pool,
-            effective_dc,
-            true,
-            retries,
-            max_retries,
-            exhausted_message,
-            cancel,
-        )
-        .await
     }
 
     /// Emits a download [`TaskProgressSnapshot`] with consistent rate and ETA calculations.

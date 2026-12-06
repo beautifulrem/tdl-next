@@ -187,30 +187,19 @@ impl EngineHandle {
         })
     }
 
-    /// Executes a kernel download with cooperative cancellation and persistent `.part` / bitmap tracking.
     /// Reserves a single destination path in `active_download_paths` (used by `--rewrite-ext`
     /// to prevent racing or clobbering a concurrent active download targeting the rewritten name).
     pub(crate) fn try_reserve_download_path(
         &self,
         path: &Path,
     ) -> Result<ActiveDownloadPathsGuard, EngineError> {
-        let key = dest_collision_key(path);
-        let mut active = self
-            .inner
-            .active_download_paths
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        if active.contains(&key) {
-            return Err(EngineError::InvalidInput(format!(
-                "destination '{}' is currently reserved by another active download",
-                path.display()
-            )));
-        }
-        active.insert(key.clone());
-        Ok(ActiveDownloadPathsGuard {
-            inner: Arc::clone(&self.inner),
-            keys: vec![key],
-        })
+        self.try_reserve_staging_path(dest_collision_key(path))
+            .ok_or_else(|| {
+                EngineError::InvalidInput(format!(
+                    "destination '{}' is currently reserved by another active download",
+                    path.display()
+                ))
+            })
     }
 
     /// Executes a kernel download with cooperative cancellation and persistent `.part` / bitmap tracking.

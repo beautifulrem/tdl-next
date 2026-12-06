@@ -32,8 +32,6 @@ impl Default for AdaptiveConfig {
 pub struct DiskIoConfig {
     pub write_queue_chunks: usize,
     pub max_buffered_bytes: usize,
-    pub preallocate_part: bool,
-    pub fsync_on_finalize: bool,
     pub progress_emit_interval: Duration,
 }
 
@@ -42,8 +40,6 @@ impl Default for DiskIoConfig {
         Self {
             write_queue_chunks: 16,
             max_buffered_bytes: 16 * 1024 * 1024,
-            preallocate_part: true,
-            fsync_on_finalize: true,
             progress_emit_interval: Duration::from_millis(100),
         }
     }

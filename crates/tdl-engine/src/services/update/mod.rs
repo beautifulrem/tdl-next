@@ -24,7 +24,6 @@ use zeroize::Zeroizing;
 
 use crate::CancelToken;
 use crate::error::EngineError;
-use crate::events::EngineEventBus;
 use archive::{resolve_and_preflight_executable, swap_executable_atomically};
 use client::{
     build_release_list_url, build_release_url, build_update_http_client, download_bounded_bytes,
@@ -252,15 +251,6 @@ pub async fn apply_update(
     opts: UpdateOptions,
     cancel: &CancelToken,
 ) -> Result<UpdateApplyResult, EngineError> {
-    apply_update_with_events(app, opts, cancel, None).await
-}
-
-pub(crate) async fn apply_update_with_events(
-    app: &AppConfig,
-    opts: UpdateOptions,
-    cancel: &CancelToken,
-    events: Option<&EngineEventBus>,
-) -> Result<UpdateApplyResult, EngineError> {
     if cancel.is_cancelled() {
         return Err(EngineError::Canceled);
     }
@@ -288,8 +278,7 @@ pub(crate) async fn apply_update_with_events(
     }
 
     let (expected_sha256, signature_verified) =
-        fetch_verified_asset_sha256(&client, &check, &opts, has_custom_base, events, cancel)
-            .await?;
+        fetch_verified_asset_sha256(&client, &check, &opts, has_custom_base, cancel).await?;
 
     let asset_url = parse_and_validate_asset_url(&check.asset_url, has_custom_base)?;
 
@@ -348,14 +337,12 @@ async fn fetch_verified_asset_sha256(
     check: &UpdateCheckResult,
     opts: &UpdateOptions,
     has_custom_base: bool,
-    events: Option<&EngineEventBus>,
     cancel: &CancelToken,
 ) -> Result<(String, bool), EngineError> {
     let checksums_url = parse_and_validate_asset_url(&check.checksum_url, has_custom_base)?;
     let checksums_bytes =
         download_bounded_bytes(client, &checksums_url, MAX_CHECKSUM_BYTES, cancel).await?;
     let signature_verified = verify_release_signature(
-        events,
         client,
         &checksums_bytes,
         check.signature_url.as_deref(),

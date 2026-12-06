@@ -220,6 +220,7 @@ async fn known_and_stream_downloads_clamp_padded_chunks_and_reject_wrong_offsets
     assert_eq!(Sha256::digest(&saved), Sha256::digest(&real_payload));
 
     let hist = eng_pad
+        .storage()
         .query_history(&Namespace::default(), 10)
         .await
         .expect("query_history");

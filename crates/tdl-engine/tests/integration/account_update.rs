@@ -215,18 +215,18 @@ async fn update_check_and_apply_with_ed25519_tls_proxy_and_faults() {
     let original_bytes = b"original-tdln-binary".to_vec();
     fs::write(&exe_path, &original_bytes).expect("write exe");
 
-    let apply_sha_only = engine
-        .apply_update(
-            UpdateOptions {
-                base_url: Some(http_srv.base_url().to_string()),
-                current_version: Some("v0.1.0".to_string()),
-                target_executable: Some(exe_path.clone()),
-                ..Default::default()
-            },
-            &engine.cancel_token(),
-        )
-        .await
-        .expect("apply sha256 only");
+    let apply_sha_only = tdl_engine::apply_update(
+        &engine.config().app,
+        UpdateOptions {
+            base_url: Some(http_srv.base_url().to_string()),
+            current_version: Some("v0.1.0".to_string()),
+            target_executable: Some(exe_path.clone()),
+            ..Default::default()
+        },
+        &engine.cancel_token(),
+    )
+    .await
+    .expect("apply sha256 only");
     assert!(apply_sha_only.updated);
     assert!(!apply_sha_only.signature_verified);
     assert_eq!(fs::read(&exe_path).expect("read"), payload_v9);
@@ -242,19 +242,19 @@ async fn update_check_and_apply_with_ed25519_tls_proxy_and_faults() {
     // 3. Ed25519 signature verification (.sig & .asc, Raw32/Base64/SpkiPem) + fail-closed faults
     fs::write(&exe_path, &original_bytes).expect("reset exe");
     // 3a. Fail closed when signing_public_key is set but release has no signature asset
-    let missing_sig = engine
-        .apply_update(
-            UpdateOptions {
-                base_url: Some(http_srv.base_url().to_string()),
-                current_version: Some("v0.1.0".to_string()),
-                target_executable: Some(exe_path.clone()),
-                signing_public_key: Some(UpdatePublicKey::Raw32(http_srv.public_key_bytes())),
-                ..Default::default()
-            },
-            &engine.cancel_token(),
-        )
-        .await
-        .expect_err("missing sig must fail closed");
+    let missing_sig = tdl_engine::apply_update(
+        &engine.config().app,
+        UpdateOptions {
+            base_url: Some(http_srv.base_url().to_string()),
+            current_version: Some("v0.1.0".to_string()),
+            target_executable: Some(exe_path.clone()),
+            signing_public_key: Some(UpdatePublicKey::Raw32(http_srv.public_key_bytes())),
+            ..Default::default()
+        },
+        &engine.cancel_token(),
+    )
+    .await
+    .expect_err("missing sig must fail closed");
     assert!(matches!(missing_sig, EngineError::Integrity(_)));
     assert_eq!(fs::read(&exe_path).expect("unchanged"), original_bytes);
 
@@ -265,19 +265,19 @@ async fn update_check_and_apply_with_ed25519_tls_proxy_and_faults() {
             f.tamper_signature = true;
         })
         .await;
-    let bad_sig = engine
-        .apply_update(
-            UpdateOptions {
-                base_url: Some(http_srv.base_url().to_string()),
-                current_version: Some("v0.1.0".to_string()),
-                target_executable: Some(exe_path.clone()),
-                signing_public_key: Some(UpdatePublicKey::Base64(http_srv.public_key_b64())),
-                ..Default::default()
-            },
-            &engine.cancel_token(),
-        )
-        .await
-        .expect_err("tampered sig must fail");
+    let bad_sig = tdl_engine::apply_update(
+        &engine.config().app,
+        UpdateOptions {
+            base_url: Some(http_srv.base_url().to_string()),
+            current_version: Some("v0.1.0".to_string()),
+            target_executable: Some(exe_path.clone()),
+            signing_public_key: Some(UpdatePublicKey::Base64(http_srv.public_key_b64())),
+            ..Default::default()
+        },
+        &engine.cancel_token(),
+    )
+    .await
+    .expect_err("tampered sig must fail");
     assert!(matches!(bad_sig, EngineError::Integrity(_)));
     assert_eq!(fs::read(&exe_path).expect("unchanged"), original_bytes);
 
@@ -288,20 +288,20 @@ async fn update_check_and_apply_with_ed25519_tls_proxy_and_faults() {
             f.use_asc_only = true;
         })
         .await;
-    let ok_asc = engine
-        .apply_update(
-            UpdateOptions {
-                base_url: Some(http_srv.base_url().to_string()),
-                current_version: Some("v0.1.0".to_string()),
-                target_executable: Some(exe_path.clone()),
-                signing_public_key: Some(UpdatePublicKey::SpkiPem(http_srv.public_key_pem())),
-                require_signature: true,
-                ..Default::default()
-            },
-            &engine.cancel_token(),
-        )
-        .await
-        .expect("valid .asc + SPKI PEM");
+    let ok_asc = tdl_engine::apply_update(
+        &engine.config().app,
+        UpdateOptions {
+            base_url: Some(http_srv.base_url().to_string()),
+            current_version: Some("v0.1.0".to_string()),
+            target_executable: Some(exe_path.clone()),
+            signing_public_key: Some(UpdatePublicKey::SpkiPem(http_srv.public_key_pem())),
+            require_signature: true,
+            ..Default::default()
+        },
+        &engine.cancel_token(),
+    )
+    .await
+    .expect("valid .asc + SPKI PEM");
     assert!(ok_asc.updated);
     assert!(ok_asc.signature_verified);
     assert_eq!(fs::read(&exe_path).expect("updated"), payload_v9);
@@ -315,18 +315,18 @@ async fn update_check_and_apply_with_ed25519_tls_proxy_and_faults() {
             f.tamper_archive = true;
         })
         .await;
-    let err_archive = engine
-        .apply_update(
-            UpdateOptions {
-                base_url: Some(http_srv.base_url().to_string()),
-                current_version: Some("v0.1.0".to_string()),
-                target_executable: Some(exe_path.clone()),
-                ..Default::default()
-            },
-            &engine.cancel_token(),
-        )
-        .await
-        .expect_err("tampered archive");
+    let err_archive = tdl_engine::apply_update(
+        &engine.config().app,
+        UpdateOptions {
+            base_url: Some(http_srv.base_url().to_string()),
+            current_version: Some("v0.1.0".to_string()),
+            target_executable: Some(exe_path.clone()),
+            ..Default::default()
+        },
+        &engine.cancel_token(),
+    )
+    .await
+    .expect_err("tampered archive");
     assert!(matches!(err_archive, EngineError::Integrity(_)));
     assert_eq!(fs::read(&exe_path).expect("unchanged"), original_bytes);
 
@@ -336,18 +336,18 @@ async fn update_check_and_apply_with_ed25519_tls_proxy_and_faults() {
             f.traversal_entry_name = Some("../evil".to_string());
         })
         .await;
-    let err_trav = engine
-        .apply_update(
-            UpdateOptions {
-                base_url: Some(http_srv.base_url().to_string()),
-                current_version: Some("v0.1.0".to_string()),
-                target_executable: Some(exe_path.clone()),
-                ..Default::default()
-            },
-            &engine.cancel_token(),
-        )
-        .await
-        .expect_err("traversal entry must fail");
+    let err_trav = tdl_engine::apply_update(
+        &engine.config().app,
+        UpdateOptions {
+            base_url: Some(http_srv.base_url().to_string()),
+            current_version: Some("v0.1.0".to_string()),
+            target_executable: Some(exe_path.clone()),
+            ..Default::default()
+        },
+        &engine.cancel_token(),
+    )
+    .await
+    .expect_err("traversal entry must fail");
     assert!(matches!(err_trav, EngineError::UnsafePath(_)));
 
     http_srv
@@ -356,18 +356,18 @@ async fn update_check_and_apply_with_ed25519_tls_proxy_and_faults() {
             f.symlink_entry = true;
         })
         .await;
-    let err_sym = engine
-        .apply_update(
-            UpdateOptions {
-                base_url: Some(http_srv.base_url().to_string()),
-                current_version: Some("v0.1.0".to_string()),
-                target_executable: Some(exe_path.clone()),
-                ..Default::default()
-            },
-            &engine.cancel_token(),
-        )
-        .await
-        .expect_err("symlink entry must fail");
+    let err_sym = tdl_engine::apply_update(
+        &engine.config().app,
+        UpdateOptions {
+            base_url: Some(http_srv.base_url().to_string()),
+            current_version: Some("v0.1.0".to_string()),
+            target_executable: Some(exe_path.clone()),
+            ..Default::default()
+        },
+        &engine.cancel_token(),
+    )
+    .await
+    .expect_err("symlink entry must fail");
     assert!(matches!(err_sym, EngineError::UnsafePath(_)));
 
     http_srv
@@ -376,18 +376,18 @@ async fn update_check_and_apply_with_ed25519_tls_proxy_and_faults() {
             f.return_404 = true;
         })
         .await;
-    let err_404 = engine
-        .apply_update(
-            UpdateOptions {
-                base_url: Some(http_srv.base_url().to_string()),
-                current_version: Some("v0.1.0".to_string()),
-                target_executable: Some(exe_path.clone()),
-                ..Default::default()
-            },
-            &engine.cancel_token(),
-        )
-        .await
-        .expect_err("404 must fail");
+    let err_404 = tdl_engine::apply_update(
+        &engine.config().app,
+        UpdateOptions {
+            base_url: Some(http_srv.base_url().to_string()),
+            current_version: Some("v0.1.0".to_string()),
+            target_executable: Some(exe_path.clone()),
+            ..Default::default()
+        },
+        &engine.cancel_token(),
+    )
+    .await
+    .expect_err("404 must fail");
     assert!(matches!(err_404, EngineError::NotFound(_)));
     http_srv.configure_faults(|f| f.return_404 = false).await;
 
@@ -395,18 +395,18 @@ async fn update_check_and_apply_with_ed25519_tls_proxy_and_faults() {
     let cellar_exe = exe_tmp.path().join("Cellar/tdl-next/0.1.0/bin/tdln");
     fs::create_dir_all(cellar_exe.parent().expect("parent")).expect("mkdir cellar");
     fs::write(&cellar_exe, b"brew").expect("write cellar");
-    let err_cellar = engine
-        .apply_update(
-            UpdateOptions {
-                base_url: Some(http_srv.base_url().to_string()),
-                current_version: Some("v0.1.0".to_string()),
-                target_executable: Some(cellar_exe),
-                ..Default::default()
-            },
-            &engine.cancel_token(),
-        )
-        .await
-        .expect_err("Cellar path rejected");
+    let err_cellar = tdl_engine::apply_update(
+        &engine.config().app,
+        UpdateOptions {
+            base_url: Some(http_srv.base_url().to_string()),
+            current_version: Some("v0.1.0".to_string()),
+            target_executable: Some(cellar_exe),
+            ..Default::default()
+        },
+        &engine.cancel_token(),
+    )
+    .await
+    .expect_err("Cellar path rejected");
     assert!(matches!(err_cellar, EngineError::PermissionDenied(_)));
 
     // Unwritable directory (0o555) -> PermissionDenied without root check
@@ -418,17 +418,17 @@ async fn update_check_and_apply_with_ed25519_tls_proxy_and_faults() {
         let ro_exe = ro_dir.join("tdln");
         fs::write(&ro_exe, &original_bytes).expect("write ro_exe");
         fs::set_permissions(&ro_dir, fs::Permissions::from_mode(0o555)).expect("chmod 0555");
-        let err_ro = engine
-            .apply_update(
-                UpdateOptions {
-                    base_url: Some(http_srv.base_url().to_string()),
-                    current_version: Some("v0.1.0".to_string()),
-                    target_executable: Some(ro_exe),
-                    ..Default::default()
-                },
-                &engine.cancel_token(),
-            )
-            .await;
+        let err_ro = tdl_engine::apply_update(
+            &engine.config().app,
+            UpdateOptions {
+                base_url: Some(http_srv.base_url().to_string()),
+                current_version: Some("v0.1.0".to_string()),
+                target_executable: Some(ro_exe),
+                ..Default::default()
+            },
+            &engine.cancel_token(),
+        )
+        .await;
         fs::set_permissions(&ro_dir, fs::Permissions::from_mode(0o755)).expect("restore perms");
         assert!(
             matches!(err_ro, Err(EngineError::PermissionDenied(_))),
@@ -484,18 +484,18 @@ async fn update_check_and_apply_with_ed25519_tls_proxy_and_faults() {
     let proxy_engine = open_engine(&proxy_data_dir, proxy_cfg, &backend).await;
 
     fs::write(&exe_path, &original_bytes).expect("reset exe");
-    let via_https_proxy = proxy_engine
-        .apply_update(
-            UpdateOptions {
-                base_url: Some(https_srv.base_url().to_string()),
-                current_version: Some("v0.1.0".to_string()),
-                target_executable: Some(exe_path.clone()),
-                ..Default::default()
-            },
-            &proxy_engine.cancel_token(),
-        )
-        .await
-        .expect("apply_update via HTTPS proxy + custom CA");
+    let via_https_proxy = tdl_engine::apply_update(
+        &proxy_engine.config().app,
+        UpdateOptions {
+            base_url: Some(https_srv.base_url().to_string()),
+            current_version: Some("v0.1.0".to_string()),
+            target_executable: Some(exe_path.clone()),
+            ..Default::default()
+        },
+        &proxy_engine.cancel_token(),
+    )
+    .await
+    .expect("apply_update via HTTPS proxy + custom CA");
     assert!(via_https_proxy.updated);
     assert!(https_proxy.tunneled_connections() >= 1);
     assert_eq!(fs::read(&exe_path).expect("updated"), payload_v9);

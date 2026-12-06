@@ -1,5 +1,3 @@
-use std::path::Path;
-
 use tdl_core::Namespace;
 use tdl_protocol::CodeToken;
 use tdl_storage::RecoverReport;
@@ -9,8 +7,8 @@ use crate::CancelToken;
 use crate::error::EngineError;
 use crate::services::account::{AccountSummary, LogoutSummary};
 use crate::services::auth::{
-    AuthSessionInfo, LoginStepOutcome, QrStepOutcome, TdataAccountSelector, TdataImportOptions,
-    TdataImportOutcome, TwoFactorChallenge,
+    AuthSessionInfo, LoginStepOutcome, QrStepOutcome, TdataImportOptions, TdataImportOutcome,
+    TwoFactorChallenge,
 };
 use crate::services::backup::{BackupOptions, BackupSummary, RecoverOptions};
 use crate::services::chat::{
@@ -20,7 +18,6 @@ use crate::services::dl::{DownloadOptions, DownloadSummary, ServeSession};
 use crate::services::doctor::DoctorReport;
 use crate::services::forward::{ForwardOptions, ForwardSummary};
 use crate::services::up::{UploadOptions, UploadSummary};
-use crate::services::update::{UpdateApplyResult, UpdateOptions};
 use crate::transfer_lock::{acquire_shared_transfer_lock, transfer_lock_path};
 
 impl EngineHandle {
@@ -146,24 +143,6 @@ impl EngineHandle {
         crate::services::auth::login_qr_step(self, except_ids).await
     }
 
-    /// Imports a specific Telegram Desktop `tdata` account into the active namespace.
-    pub async fn import_tdata_account(
-        &self,
-        tdata_dir: &Path,
-        passcode: &[u8],
-        selector: TdataAccountSelector,
-        logout_desktop: bool,
-    ) -> Result<TdataImportOutcome, EngineError> {
-        crate::services::auth::import_tdata_account(
-            self,
-            tdata_dir,
-            passcode,
-            selector,
-            logout_desktop,
-        )
-        .await
-    }
-
     /// Auto-discovers or opens `opts.desktop_path` and imports the selected `tdata` account.
     pub async fn import_tdata(
         &self,
@@ -207,20 +186,5 @@ impl EngineHandle {
         ntp_probe: Option<&str>,
     ) -> Result<DoctorReport, EngineError> {
         crate::services::doctor::doctor_diagnostics(self, ntp_probe).await
-    }
-
-    /// Downloads, SHA-256 + Ed25519 verifies, safely extracts, and atomically swaps an update binary.
-    pub async fn apply_update(
-        &self,
-        opts: UpdateOptions,
-        cancel: &CancelToken,
-    ) -> Result<UpdateApplyResult, EngineError> {
-        crate::services::update::apply_update_with_events(
-            &self.config().app,
-            opts,
-            cancel,
-            Some(self.bus()),
-        )
-        .await
     }
 }

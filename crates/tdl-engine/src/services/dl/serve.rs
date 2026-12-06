@@ -16,7 +16,6 @@ use crate::takeout::TakeoutLease;
 #[derive(Debug)]
 pub struct ServeSession {
     pub allowlist: ServeAllowlist,
-    pub entries: Vec<ServeMediaEntry>,
     pub takeout_lease: Option<TakeoutLease>,
 }
 
@@ -44,7 +43,7 @@ pub(crate) async fn prepare_serve_session(
     let takeout_lease = engine.acquire_optional_takeout(takeout, cancel).await?;
 
     let entries_res = collect_serve_entries(engine, &dialog_specs, cancel).await;
-    let mut entries = match entries_res {
+    let entries = match entries_res {
         Ok(entries) => entries,
         Err(err) => {
             if let Some(lease) = takeout_lease {
@@ -54,11 +53,8 @@ pub(crate) async fn prepare_serve_session(
         }
     };
 
-    entries.sort_by_key(|e| (e.dialog_id, e.message_id));
-    let allowlist = ServeAllowlist::new(entries.clone());
     Ok(ServeSession {
-        allowlist,
-        entries,
+        allowlist: ServeAllowlist::new(entries),
         takeout_lease,
     })
 }

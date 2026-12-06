@@ -6,8 +6,8 @@ use tdl_core::{
     account_data_prefix, create_local_key, encode_tdf_file, encrypt_local, tdesktop_file_key,
 };
 use tdl_engine::{
-    EngineError, EngineEvent, LoginStepOutcome, NoticeLevel, QrStepOutcome, TdataAccountSelector,
-    TdataImportOptions, format_accounts_json, format_accounts_jsonl, format_accounts_table,
+    EngineError, EngineEvent, LoginStepOutcome, NoticeLevel, QrStepOutcome, TdataImportOptions,
+    format_accounts_json, format_accounts_jsonl, format_accounts_table,
 };
 use tdl_protocol::MtprotoBackend;
 use tdl_storage::NamespaceRecord;
@@ -352,12 +352,13 @@ async fn auth_tdata_passcode_multi_account_symlink_rejection_and_logout() {
     assert!(tdata_dir.join(&fk1).exists());
 
     let imported = engine
-        .import_tdata_account(
-            &tdata_dir,
-            b"desk-pass",
-            TdataAccountSelector::ByIndex(1),
-            true,
-        )
+        .import_tdata(tdl_engine::TdataImportOptions {
+            desktop_path: Some(tdata_dir.clone()),
+            passcode: "desk-pass".to_string().into(),
+            account_index: Some(1),
+            user_id: None,
+            logout_desktop: true,
+        })
         .await
         .expect("import account 1");
     assert_eq!(imported.session.user_id, 200_002);
@@ -498,14 +499,15 @@ async fn auth_tdata_import_refused_when_namespace_already_signed_in() {
     assert!(err.to_string().contains("already signed in"));
 
     let err2 = engine
-        .import_tdata_account(
-            &tdata_dir,
-            b"desk-pass",
-            TdataAccountSelector::ByIndex(0),
-            false,
-        )
+        .import_tdata(tdl_engine::TdataImportOptions {
+            desktop_path: Some(tdata_dir.clone()),
+            passcode: "desk-pass".to_string().into(),
+            account_index: Some(0),
+            user_id: None,
+            logout_desktop: false,
+        })
         .await
-        .expect_err("import_tdata_account over signed-in namespace must fail");
+        .expect_err("import_tdata over signed-in namespace must fail");
     assert!(matches!(err2, EngineError::InvalidInput(_)));
 
     let ns_rec = engine

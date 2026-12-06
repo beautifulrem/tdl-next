@@ -7,7 +7,9 @@ use crate::CancelToken;
 use crate::disk::BoundedDiskWriter;
 use crate::error::EngineError;
 use crate::events::{EngineEvent, NoticeLevel};
-use crate::scheduler::download_common::{FloodStateTarget, ProgressParams};
+use crate::scheduler::download_common::{
+    FloodHandler, FloodStateTarget, ProgressParams, refresh_file_reference_with_flood_retry,
+};
 use crate::scheduler::resume::same_download_payload;
 use crate::scheduler::{TransferKernel, now_unix_ms, select_matching_media};
 
@@ -19,11 +21,7 @@ impl TransferKernel {
         observed_epoch: u64,
         cancel: &CancelToken,
     ) -> Result<(), EngineError> {
-        let _guard = tokio::select! {
-            biased;
-            () = cancel.cancelled() => return Err(EngineError::Canceled),
-            guard = shared.endpoint.refresh_lock.lock() => guard,
-        };
+        let _guard = shared.endpoint.lock_refresh(cancel).await?;
         if shared.endpoint.refresh_epoch.load(Ordering::Acquire) != observed_epoch {
             return Ok(());
         }
@@ -36,16 +34,19 @@ impl TransferKernel {
         }
 
         let max_flood_retries = shared.max_chunk_retries.max(3);
-        let mut flood_target = FloodStateTarget::Shared(&shared.task_state);
-        let refreshed = self
-            .refresh_file_reference_with_flood_retry(
-                shared.task_id,
-                &shared.media.origin,
-                max_flood_retries,
-                &mut flood_target,
-                cancel,
-            )
-            .await?;
+        let mut flood_handler = FloodHandler::Kernel {
+            kernel: self,
+            task_id: shared.task_id,
+            target: FloodStateTarget::Shared(&shared.task_state),
+        };
+        let refreshed = refresh_file_reference_with_flood_retry(
+            &self.pool,
+            &shared.media.origin,
+            max_flood_retries,
+            &mut flood_handler,
+            cancel,
+        )
+        .await?;
         let current_loc = shared.endpoint.location.read().await.clone();
         let chosen = select_matching_media(&refreshed, &current_loc).ok_or_else(|| {
             EngineError::NotFound("refreshed origin returned no matching media".into())
@@ -61,8 +62,10 @@ impl TransferKernel {
             let new_bm = ChunkBitmap::new(new_total);
             let replan = new_bm.missing_aligned_chunks(shared.part_size, shared.align)?;
             writer.reset_total_size(new_total).await?;
-            *shared.endpoint.location.write().await = chosen.location;
-            *shared.endpoint.cdn_redirect.write().await = None;
+            shared
+                .endpoint
+                .apply_refreshed_location(chosen.location)
+                .await;
             shared.total_size.store(new_total, Ordering::Release);
             shared.resumed_bytes.store(0, Ordering::Release);
             let new_epoch = shared.reset_epoch.fetch_add(1, Ordering::AcqRel) + 1;
@@ -83,19 +86,13 @@ impl TransferKernel {
             shared
                 .total_chunks
                 .store((q_guard.len() as u64).max(1), Ordering::Release);
-            shared
-                .endpoint
-                .refresh_epoch
-                .fetch_add(1, Ordering::Release);
         } else {
             let _bm = shared.bitmap.lock().await;
-            *shared.endpoint.location.write().await = chosen.location;
-            *shared.endpoint.cdn_redirect.write().await = None;
-            let _ = self.persist_download_media(shared).await;
             shared
                 .endpoint
-                .refresh_epoch
-                .fetch_add(1, Ordering::Release);
+                .apply_refreshed_location(chosen.location)
+                .await;
+            let _ = self.persist_download_media(shared).await;
         }
 
         self.pool.bus().emit(EngineEvent::LogNotice {
@@ -145,7 +142,6 @@ impl TransferKernel {
             chunks_done: shared.chunks_done.load(Ordering::Acquire),
             total_chunks: shared.total_chunks.load(Ordering::Acquire),
             started_at: shared.started_at,
-            eta_override: None,
             active_workers: shared.active_workers.load(Ordering::Acquire) as usize,
             target_workers: self
                 .pool

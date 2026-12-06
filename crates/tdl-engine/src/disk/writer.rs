@@ -28,7 +28,6 @@ enum DiskCmd {
     Finalize {
         overwrite: bool,
         mtime_unix: Option<i32>,
-        fsync: bool,
         reply: oneshot::Sender<Result<PathBuf, EngineError>>,
     },
 }
@@ -162,20 +161,11 @@ impl BoundedDiskWriter {
         }
         let (tx, rx) = mpsc::channel::<DiskCmd>(queue_cap);
         let (init_tx, init_rx) = oneshot::channel::<Result<(), EngineError>>();
-        let preallocate = cfg.preallocate_part;
 
         let join = std::thread::Builder::new()
             .name("tdln-disk-writer".to_string())
             .spawn(move || {
-                disk_writer_actor(
-                    paths,
-                    total_size,
-                    resume,
-                    header_seeded,
-                    preallocate,
-                    rx,
-                    init_tx,
-                );
+                disk_writer_actor(paths, total_size, resume, header_seeded, rx, init_tx);
             })
             .map_err(|e| EngineError::Io(format!("failed to spawn disk writer thread: {e}")))?;
 
@@ -269,14 +259,12 @@ impl BoundedDiskWriter {
         self,
         overwrite: bool,
         mtime_unix: Option<i32>,
-        fsync: bool,
     ) -> Result<PathBuf, EngineError> {
         let Self { tx, join, .. } = self;
         let (reply, rx) = oneshot::channel();
         tx.send(DiskCmd::Finalize {
             overwrite,
             mtime_unix,
-            fsync,
             reply,
         })
         .await
@@ -295,11 +283,10 @@ fn disk_writer_actor(
     total_size: u64,
     resume: bool,
     header_seeded: bool,
-    preallocate: bool,
     mut rx: mpsc::Receiver<DiskCmd>,
     init_tx: oneshot::Sender<Result<(), EngineError>>,
 ) {
-    let open_res = open_staging_file(&paths, total_size, resume, header_seeded, preallocate);
+    let open_res = open_staging_file(&paths, total_size, resume, header_seeded);
     let (mut file, mut header) = match open_res {
         Ok(pair) => {
             let _ = init_tx.send(Ok(()));
@@ -359,10 +346,9 @@ fn disk_writer_actor(
             DiskCmd::Finalize {
                 overwrite,
                 mtime_unix,
-                fsync,
                 reply,
             } => {
-                let res = finalize_file(file, &paths, overwrite, mtime_unix, fsync);
+                let res = finalize_file(file, &paths, overwrite, mtime_unix);
                 let _ = reply.send(res);
                 return;
             }
@@ -384,13 +370,12 @@ fn create_and_preallocate_staging(
     paths: &StagingPaths,
     part_str: &str,
     total_size: u64,
-    preallocate: bool,
 ) -> Result<File, EngineError> {
     let f = paths
         .part_path
         .open_staged_new()
         .map_err(|err| map_core_open_err(part_str, err))?;
-    if preallocate && total_size > 0 {
+    if total_size > 0 {
         f.set_len(total_size)
             .map_err(|e| EngineError::from_io_with_path(part_str, e))?;
     }
@@ -402,7 +387,6 @@ fn open_staging_file(
     total_size: u64,
     resume: bool,
     header_seeded: bool,
-    preallocate: bool,
 ) -> Result<(File, HeaderTracker), EngineError> {
     paths.part_path.create_parent_dirs_checked()?;
     paths.part_path.reverify()?;
@@ -419,9 +403,7 @@ fn open_staging_file(
                     .write(true)
                     .open(part_p)
                     .map_err(|e| EngineError::from_io_with_path(&part_str, e))?;
-                let needs_resize = (preallocate && total_size > 0 && meta.len() != total_size)
-                    || (!preallocate && meta.len() > total_size);
-                if needs_resize {
+                if total_size > 0 && meta.len() != total_size {
                     f.set_len(total_size)
                         .map_err(|e| EngineError::from_io_with_path(&part_str, e))?;
                 }
@@ -431,7 +413,7 @@ fn open_staging_file(
                 f
             }
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                create_and_preallocate_staging(paths, &part_str, total_size, preallocate)?
+                create_and_preallocate_staging(paths, &part_str, total_size)?
             }
             Err(e) => return Err(EngineError::from_io_with_path(&part_str, e)),
         }
@@ -445,7 +427,7 @@ fn open_staging_file(
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
             Err(e) => return Err(EngineError::from_io_with_path(&part_str, e)),
         }
-        create_and_preallocate_staging(paths, &part_str, total_size, preallocate)?
+        create_and_preallocate_staging(paths, &part_str, total_size)?
     };
 
     Ok((file, header))
@@ -463,7 +445,6 @@ fn finalize_file(
     paths: &StagingPaths,
     overwrite: bool,
     mtime_unix: Option<i32>,
-    fsync: bool,
 ) -> Result<PathBuf, EngineError> {
     let part_p = paths.part_path.as_path();
     let final_p = paths.final_path.as_path();
@@ -477,10 +458,8 @@ fn finalize_file(
         file.set_modified(mtime)
             .map_err(|e| EngineError::from_io_with_path(&part_str, e))?;
     }
-    if fsync {
-        file.sync_all()
-            .map_err(|e| EngineError::from_io_with_path(&part_str, e))?;
-    }
+    file.sync_all()
+        .map_err(|e| EngineError::from_io_with_path(&part_str, e))?;
     // Close file descriptor explicitly before rename (mandatory on Windows).
     drop(file);
 
@@ -503,8 +482,7 @@ fn finalize_file(
 
     std::fs::rename(part_p, final_p).map_err(|e| EngineError::from_io_with_path(&final_str, e))?;
 
-    if fsync
-        && let Some(parent) = final_p.parent()
+    if let Some(parent) = final_p.parent()
         && let Ok(dir) = File::open(parent)
     {
         let _ = dir.sync_all();
@@ -575,7 +553,7 @@ mod tests {
             .await
             .expect("write 2");
         let final_p = writer
-            .finalize(false, Some(1_700_000_000), true)
+            .finalize(false, Some(1_700_000_000))
             .await
             .expect("finalize");
         assert!(!paths.part_path.as_path().exists());

@@ -14,7 +14,10 @@ use tdl_protocol::{
 use tokio::sync::Mutex;
 use tokio::task::JoinSet;
 
-use super::download_common::{FloodStateTarget, ProgressParams, extract_flood_wait};
+use super::download_common::{
+    FloodStateTarget, ProgressParams, backoff_transient_disconnect, check_flood_retry,
+    extract_flood_wait,
+};
 use super::resume::now_unix_ms;
 use super::{
     ActiveWorkerGuard, KernelUploadRequest, TransferKernel, UploadedFileHandle, validate_task_owner,
@@ -408,7 +411,6 @@ impl TransferKernel {
             chunks_done: total_parts_u64,
             total_chunks: total_parts_u64.max(1),
             started_at: upload_shared.started_at,
-            eta_override: Some(0),
             active_workers: 0,
             target_workers: self
                 .pool
@@ -513,7 +515,6 @@ impl TransferKernel {
             chunks_done: done_chunks,
             total_chunks: shared.total_chunks,
             started_at: shared.started_at,
-            eta_override: None,
             active_workers: shared.active_workers.load(Ordering::Acquire) as usize,
             target_workers: self
                 .pool
@@ -561,8 +562,10 @@ impl TransferKernel {
                         .await;
                 }
                 Err(ProtocolError::TransientDisconnect(msg)) => {
-                    self.handle_transient_disconnect(
+                    backoff_transient_disconnect(
+                        &self.pool,
                         dc_id,
+                        true,
                         &mut retries,
                         shared.max_chunk_retries,
                         || {
@@ -579,10 +582,12 @@ impl TransferKernel {
                     let Some((flood_dc, seconds, premium)) = extract_flood_wait(&err, dc_id) else {
                         return Err(EngineError::from(err));
                     };
-                    self.record_and_check_flood_retry(
+                    check_flood_retry(
+                        &self.pool,
                         &mut flood_retries,
                         max_flood_retries,
                         flood_dc,
+                        true,
                         seconds,
                         premium,
                     )?;
