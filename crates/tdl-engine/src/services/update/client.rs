@@ -1,10 +1,10 @@
 use std::fs::File;
+use std::io::Write as _;
 use std::net::{IpAddr, Ipv4Addr};
 use std::time::Duration;
 
 use sha2::{Digest as _, Sha256};
 use tdl_protocol::{ProtocolError, ProxyConfig, build_tls_client_config, encode_hex_lower};
-use tokio::io::AsyncWriteExt;
 use url::Url;
 
 use tdl_core::AppConfig;
@@ -104,12 +104,17 @@ pub(super) async fn build_update_http_client(
         && let Some(ref ca_path) = app.custom_ca_pem_path
     {
         let ca_path_owned = ca_path.clone();
-        custom_pem = Some(tokio::fs::read(&ca_path_owned).await.map_err(|e| {
-            EngineError::InvalidInput(format!(
-                "failed to read custom CA PEM '{}': {e}",
-                ca_path_owned.display()
-            ))
-        })?);
+        let ca_display = ca_path_owned.display().to_string();
+        custom_pem = Some(
+            tokio::task::spawn_blocking(move || std::fs::read(&ca_path_owned))
+                .await
+                .map_err(|e| EngineError::Io(format!("read custom CA PEM task panicked: {e}")))?
+                .map_err(|e| {
+                    EngineError::InvalidInput(format!(
+                        "failed to read custom CA PEM '{ca_display}': {e}"
+                    ))
+                })?,
+        );
     }
 
     let tls_cfg = build_tls_client_config(custom_pem.as_deref())
@@ -436,17 +441,20 @@ pub(super) async fn stream_download_and_hash(
         )));
     }
 
-    let mut async_file = tokio::fs::File::from_std(out_file.try_clone()?);
+    let mut std_file = out_file.try_clone()?;
     let mut hasher = Sha256::new();
     let mut written: u64 = 0;
     while let Some(chunk) =
         next_bounded_chunk(&mut resp, &mut written, max_bytes, "archive", cancel).await?
     {
         hasher.update(&chunk);
-        async_file.write_all(&chunk).await?;
+        std_file = tokio::task::spawn_blocking(move || {
+            std_file.write_all(&chunk)?;
+            Ok::<File, std::io::Error>(std_file)
+        })
+        .await
+        .map_err(|e| EngineError::Io(format!("archive write task panicked: {e}")))??;
     }
-    async_file.flush().await?;
-    let std_file = async_file.into_std().await;
     tokio::task::spawn_blocking(move || std_file.sync_data())
         .await
         .map_err(|e| EngineError::Io(format!("archive fsync task panicked: {e}")))??;

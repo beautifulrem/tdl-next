@@ -1,11 +1,11 @@
 mod atomic_json;
 mod users;
 
+use std::io::Write as _;
 use std::path::PathBuf;
 
 use serde::{Deserialize, Serialize};
 use tdl_protocol::{HistoryQuery, MessageSummary, PeerIdKind, ProtocolError};
-use tokio::io::AsyncWriteExt;
 
 use atomic_json::{finalize_atomic_json_file, open_atomic_json_part};
 pub(crate) use users::export_users;
@@ -311,17 +311,15 @@ async fn stream_export_chat_to_file(
     cancel: &CancelToken,
 ) -> Result<ChatExportSummary, EngineError> {
     let out_path = opts.output.clone();
-    let (std_file, part) = tokio::task::spawn_blocking(move || open_atomic_json_part(&out_path))
+    let (opened_file, part) = tokio::task::spawn_blocking(move || open_atomic_json_part(&out_path))
         .await
         .map_err(|e| EngineError::Io(format!("open chat export file task panicked: {e}")))??;
+    // Keep `std_file` declared after `part` so early returns close the handle before `TempPath` unlinks.
+    let mut std_file = opened_file;
     let out_str = opts.output.display().to_string();
-    let mut async_file = tokio::fs::File::from_std(std_file);
 
     let header = format!("{{\"id\":{json_chat_id},\"messages\":[");
-    async_file
-        .write_all(header.as_bytes())
-        .await
-        .map_err(|e| EngineError::from_io_with_path(&out_str, e))?;
+    std_file = write_export_chunk(std_file, header.into_bytes(), &out_str).await?;
 
     let (mut offset_id, mut offset_date) = match export_type {
         ChatExportType::Time { end, .. } => {
@@ -372,10 +370,7 @@ async fn stream_export_chat_to_file(
             serialize_export_page(batch, export_type, opts, &mut exported_count)?;
 
         if !page_buf.is_empty() {
-            async_file
-                .write_all(&page_buf)
-                .await
-                .map_err(|e| EngineError::from_io_with_path(&out_str, e))?;
+            std_file = write_export_chunk(std_file, page_buf, &out_str).await?;
         }
 
         if stop_pagination {
@@ -392,25 +387,35 @@ async fn stream_export_chat_to_file(
         offset_id = next_id;
     }
 
-    async_file
-        .write_all(b"]}")
-        .await
-        .map_err(|e| EngineError::from_io_with_path(&out_str, e))?;
-    async_file
-        .flush()
-        .await
-        .map_err(|e| EngineError::from_io_with_path(&out_str, e))?;
-    let std_file = async_file.into_std().await;
     let target_out = opts.output.clone();
-    tokio::task::spawn_blocking(move || finalize_atomic_json_file(std_file, part, &target_out))
-        .await
-        .map_err(|e| EngineError::Io(format!("finalize chat export task panicked: {e}")))??;
+    tokio::task::spawn_blocking(move || {
+        std_file
+            .write_all(b"]}")
+            .map_err(|e| EngineError::from_io_with_path(&out_str, e))?;
+        finalize_atomic_json_file(std_file, part, &target_out)
+    })
+    .await
+    .map_err(|e| EngineError::Io(format!("finalize chat export task panicked: {e}")))??;
 
     Ok(ChatExportSummary {
         chat_id: json_chat_id,
         output_path: opts.output.clone(),
         exported_count,
     })
+}
+
+async fn write_export_chunk(
+    mut file: std::fs::File,
+    buf: Vec<u8>,
+    out_str: &str,
+) -> Result<std::fs::File, EngineError> {
+    tokio::task::spawn_blocking(move || {
+        file.write_all(&buf)?;
+        Ok::<std::fs::File, std::io::Error>(file)
+    })
+    .await
+    .map_err(|e| EngineError::Io(format!("write chat export task panicked: {e}")))?
+    .map_err(|e| EngineError::from_io_with_path(out_str, e))
 }
 
 fn serialize_export_page(

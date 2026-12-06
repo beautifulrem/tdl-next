@@ -107,7 +107,11 @@ pub(crate) fn select_matching_media(
 }
 
 pub(crate) fn now_unix_ms() -> i64 {
-    jiff::Timestamp::now().as_millisecond()
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis()
+        .min(i64::MAX as u128) as i64
 }
 
 #[cfg(test)]

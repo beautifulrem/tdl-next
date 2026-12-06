@@ -1,7 +1,7 @@
 use http::{HeaderMap, header};
 use sha2::{Digest as _, Sha256};
-use subtle::ConstantTimeEq as _;
 use tdl_core::Namespace;
+use tdl_protocol::constant_time_eq;
 use tdl_storage::{SecretStore, ServeAuthToken, StorageError};
 
 use crate::config::ServeAuthMode;
@@ -61,7 +61,7 @@ pub(crate) fn authorize_request(headers: &HeaderMap, expected_digest: &[u8; 32])
     }
 
     let presented_digest: [u8; 32] = Sha256::digest(presented.as_bytes()).into();
-    bool::from(expected_digest.ct_eq(&presented_digest))
+    constant_time_eq(expected_digest, &presented_digest)
 }
 
 #[cfg(test)]
