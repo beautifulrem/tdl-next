@@ -641,11 +641,7 @@ async fn retry_after_terminal_download_does_not_hijack_other_messages_paused_tas
         h_b.await.expect("join b"),
         Err(EngineError::Canceled)
     ));
-    let paused_b_before = engine
-        .get_task(det_b)
-        .await
-        .expect("get b")
-        .expect("row b");
+    let paused_b_before = engine.get_task(det_b).await.expect("get b").expect("row b");
     assert_eq!(paused_b_before.state, TransferState::Paused);
     let b_done_before = paused_b_before.bitmap.completed_bytes();
     assert!(b_done_before > 0);

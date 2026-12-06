@@ -351,9 +351,13 @@ impl MediaLanePool {
                 // A failed export on the home DC is returned, not a reason to fall back.
                 let exported = self.export_authorization(dc_id).await?;
                 let first_lane = self.first_lane(dc_id, pinned_addr, true).await;
-                let (res, _timed_out) =
-                    import_authorization_on_sender(&first_lane.handle, dc_id, exported, probe_timeout)
-                        .await;
+                let (res, _timed_out) = import_authorization_on_sender(
+                    &first_lane.handle,
+                    dc_id,
+                    exported,
+                    probe_timeout,
+                )
+                .await;
                 res
             }
         };
@@ -527,7 +531,9 @@ impl MediaLanePool {
             .session
             .dc_endpoint_table()
             .primary_addr(dc_id, self.config.backend.use_ipv6)
-            .ok_or_else(|| ProtocolError::NotFound(format!("no primary endpoint for DC {dc_id}")))?;
+            .ok_or_else(|| {
+                ProtocolError::NotFound(format!("no primary endpoint for DC {dc_id}"))
+            })?;
         if !self.auth_exported.read().await.contains(&dc_id) {
             let _guard = self.auth_locks.lock(dc_id).await;
             if !self.auth_exported.read().await.contains(&dc_id) {
