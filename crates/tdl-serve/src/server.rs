@@ -161,7 +161,7 @@ async fn start_serve_internal(
     config.validate()?;
     let secrets = engine.secrets().clone();
     let ns = config.namespace.clone();
-    let auth_mode = config.auth_mode.clone();
+    let auth_mode = config.auth_mode;
     let token = tokio::task::spawn_blocking(move || resolve_serve_token(&secrets, &ns, &auth_mode))
         .await
         .map_err(|e| {
