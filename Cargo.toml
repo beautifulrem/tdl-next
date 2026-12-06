@@ -113,8 +113,8 @@ subtle = "2.6"
 # CLI, TUI & inline progress rendering
 clap = { version = "4.6", features = ["derive", "env", "wrap_help"] }
 clap_complete = "4.6"
-ratatui = "0.30.2"
-crossterm = "0.29.0"
+ratatui = { version = "0.30.2", default-features = false, features = ["crossterm", "layout-cache"] }
+crossterm = { version = "0.29.0", default-features = false, features = ["bracketed-paste", "events", "windows"] }
 terminal_size = "0.4.4"
 unicode-width = "0.2.3"
 unicode-segmentation = "1.13.3"
