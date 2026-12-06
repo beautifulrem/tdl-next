@@ -20,7 +20,7 @@ use crate::events::EngineEvent;
 use crate::scheduler::{KernelDownloadRequest, KernelDownloadResult, now_unix_ms};
 use crate::services::{ext_filters, matches_ext_filters, media_display_name};
 use crate::takeout::TakeoutLease;
-use rewrite::{compute_dl_task_id, matches_existing_post_rewrite, maybe_rewrite_ext};
+use rewrite::{DirStemIndex, compute_dl_task_id, matches_existing_post_rewrite, maybe_rewrite_ext};
 pub use serve::ServeSession;
 pub(crate) use serve::prepare_serve_session;
 use sources::{DialogSourceSpec, collect_message_sources, fetch_dialog_message_groups};
@@ -89,6 +89,7 @@ struct CandidateItem {
     media: MediaDescriptor,
     rel_path: PathBuf,
     final_safe: SafePath,
+    dest_exists: bool,
     det_id: TransferId,
 }
 
@@ -278,6 +279,7 @@ async fn collect_download_candidates(
     let opts = plan_ctx.opts;
     let mut seen_messages: HashSet<(PeerIdKind, i64, i32)> = HashSet::new();
     let mut candidates = Vec::new();
+    let mut dir_index = DirStemIndex::default();
     let now_secs = now_unix_ms() / 1000;
 
     for spec in dialog_specs {
@@ -298,6 +300,7 @@ async fn collect_download_candidates(
         summary.skipped_deleted += fetched.deleted_ids.len();
         summary.deleted_ids.extend(fetched.deleted_ids);
 
+        let mut pending = Vec::new();
         for m in fetched.groups.into_iter().flatten() {
             let Some(media) = m.media.as_ref() else {
                 summary.skipped_filtered += 1;
@@ -324,33 +327,63 @@ async fn collect_download_candidates(
                 now_secs,
             );
             let rel_path = PathBuf::from(plan_ctx.compiled_template.render(&ctx)?);
-            let final_safe = SafePath::resolve_contained_or_create_base(&opts.dir, &rel_path)?;
-
-            if opts.skip_same
-                && matches_existing_post_rewrite(
-                    &final_safe,
-                    media.mime_type.as_deref(),
-                    size_opt,
-                    opts.rewrite_ext,
-                )
-            {
-                summary.skipped_existing += 1;
-                continue;
-            }
-
+            let mime_hint = media.mime_type.clone();
             let msg_id = m.id;
             let media_desc = MediaDescriptor::try_from(m)?;
-            let det_id =
-                compute_dl_task_id(&opts.namespace, &spec.peer, msg_id, final_safe.as_path());
-            candidates.push(CandidateItem {
-                peer_id: spec.peer.id,
-                msg_id,
-                media: media_desc,
-                rel_path,
-                final_safe,
-                det_id,
-            });
+            pending.push((msg_id, media_desc, rel_path, mime_hint, size_opt));
         }
+
+        if pending.is_empty() {
+            continue;
+        }
+
+        let base_dir = opts.dir.clone();
+        let namespace = opts.namespace.clone();
+        let peer = spec.peer.clone();
+        let skip_same = opts.skip_same;
+        let rewrite_ext = opts.rewrite_ext;
+        let (batch_candidates, skipped_existing, next_index) =
+            tokio::task::spawn_blocking(move || -> Result<_, EngineError> {
+                let mut resolved = Vec::with_capacity(pending.len());
+                let mut skipped = 0usize;
+                for (msg_id, media_desc, rel_path, mime_hint, size_opt) in pending {
+                    let final_safe =
+                        SafePath::resolve_contained_or_create_base(&base_dir, &rel_path)?;
+                    if skip_same
+                        && matches_existing_post_rewrite(
+                            &final_safe,
+                            mime_hint.as_deref(),
+                            size_opt,
+                            rewrite_ext,
+                            &mut dir_index,
+                        )
+                    {
+                        skipped += 1;
+                        continue;
+                    }
+                    let dest_exists = final_safe.as_path().exists();
+                    let det_id =
+                        compute_dl_task_id(&namespace, &peer, msg_id, final_safe.as_path());
+                    resolved.push(CandidateItem {
+                        peer_id: peer.id,
+                        msg_id,
+                        media: media_desc,
+                        rel_path,
+                        final_safe,
+                        dest_exists,
+                        det_id,
+                    });
+                }
+                Ok((resolved, skipped, dir_index))
+            })
+            .await
+            .map_err(|e| {
+                EngineError::Io(format!("resolve candidate paths task panicked: {e}"))
+            })??;
+
+        dir_index = next_index;
+        summary.skipped_existing += skipped_existing;
+        candidates.extend(batch_candidates);
     }
 
     Ok(candidates)
@@ -378,7 +411,7 @@ async fn plan_download_items(
             (cand.det_id, true)
         } else if let Some(existing) = existing_map.get(&cand.det_id) {
             if existing.state.is_terminal() {
-                if opts.overwrite || !cand.final_safe.as_path().exists() {
+                if opts.overwrite || !cand.dest_exists {
                     (TransferId::new(), false)
                 } else {
                     let err = EngineError::InvalidInput(format!(
@@ -542,6 +575,7 @@ async fn run_download_item(
             .lock()
             .unwrap_or_else(|e| e.into_inner());
         match maybe_rewrite_ext(
+            &rewrite_shared.engine,
             &rewrite_shared.base_dir,
             &final_safe,
             &dl_dest,

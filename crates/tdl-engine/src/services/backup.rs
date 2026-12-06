@@ -61,21 +61,26 @@ pub(crate) async fn backup(
     engine: &EngineHandle,
     opts: BackupOptions,
 ) -> Result<BackupSummary, EngineError> {
+    let encrypted = opts.passphrase.is_some();
     let raw_dst = match opts.dst {
         Some(p) => p,
-        None => default_backup_filename(opts.passphrase.is_some()),
+        None => default_backup_filename(encrypted),
     };
 
-    let mut resolved_dst = resolve_backup_dst(&raw_dst)?;
-    reject_symlink_entry(&resolved_dst)?;
-    if resolved_dst.is_dir() {
-        resolved_dst = resolved_dst.join(default_backup_filename(opts.passphrase.is_some()));
-        reject_symlink_entry(&resolved_dst)?;
-    }
+    let resolved_dst = tokio::task::spawn_blocking(move || -> Result<PathBuf, EngineError> {
+        let mut dst = resolve_backup_dst(&raw_dst)?;
+        reject_symlink_entry(&dst)?;
+        if dst.is_dir() {
+            dst = dst.join(default_backup_filename(encrypted));
+            reject_symlink_entry(&dst)?;
+        }
+        Ok(dst)
+    })
+    .await
+    .map_err(|e| EngineError::Io(format!("resolve backup path task panicked: {e}")))??;
 
     let bundle = BackupManager::export_bundle(engine.storage(), engine.secrets()).await?;
     let namespaces_exported = bundle.namespaces.len();
-    let encrypted = opts.passphrase.is_some();
 
     let storage_opts = StorageBackupOptions {
         passphrase: opts.passphrase,

@@ -128,25 +128,31 @@ impl TransferKernel {
         let _transfer_lock =
             acquire_shared_transfer_lock(transfer_lock_path(&self.storage, &self.config), &cancel)
                 .await?;
-        let base = paths.final_path.base_dir();
-        let current_base = std::fs::canonicalize(base)
-            .map_err(|e| EngineError::from_io_with_path(base.display().to_string(), e))?;
-        if current_base != base || !current_base.is_dir() {
-            return Err(EngineError::UnsafePath(format!(
-                "download base '{}' changed while waiting for the transfer lock",
-                base.display()
-            )));
-        }
-        paths.final_path.reverify()?;
-        paths.part_path.reverify()?;
+        let paths_check = paths.clone();
+        let overwrite = req.overwrite;
+        tokio::task::spawn_blocking(move || -> Result<(), EngineError> {
+            let base = paths_check.final_path.base_dir();
+            let current_base = std::fs::canonicalize(base)
+                .map_err(|e| EngineError::from_io_with_path(base.display().to_string(), e))?;
+            if current_base != base || !current_base.is_dir() {
+                return Err(EngineError::UnsafePath(format!(
+                    "download base '{}' changed while waiting for the transfer lock",
+                    base.display()
+                )));
+            }
+            paths_check.final_path.reverify()?;
+            paths_check.part_path.reverify()?;
+            if !overwrite && paths_check.final_path.as_path().exists() {
+                return Err(EngineError::InvalidInput(format!(
+                    "destination '{}' already exists and overwrite is disabled",
+                    paths_check.final_path.as_path().display()
+                )));
+            }
+            Ok(())
+        })
+        .await
+        .map_err(|e| EngineError::Io(format!("verify download paths task panicked: {e}")))??;
         let now_ms = now_unix_ms();
-
-        if !req.overwrite && paths.final_path.as_path().exists() {
-            return Err(EngineError::InvalidInput(format!(
-                "destination '{}' already exists and overwrite is disabled",
-                paths.final_path.as_path().display()
-            )));
-        }
 
         let mut task = self
             .init_or_resume_download_task(&req, task_id, &paths, now_ms)
@@ -235,16 +241,23 @@ impl TransferKernel {
             existing.staging_path = Some(paths.part_path.as_path().to_path_buf());
             existing.updated_at_ms = now_ms;
 
-            if known_size > 0
+            let resume_valid = if known_size > 0
                 && same_payload
                 && same_staging
                 && stored_bm.total_size() == known_size
-                && tdl_storage::validate_part_for_resume(
-                    paths.part_path.as_path(),
-                    &stored_bm,
-                    stored_crc,
-                )
             {
+                let part_path = paths.part_path.as_path().to_path_buf();
+                let bm_check = stored_bm.clone();
+                tokio::task::spawn_blocking(move || {
+                    tdl_storage::validate_part_for_resume(&part_path, &bm_check, stored_crc)
+                })
+                .await
+                .map_err(|e| EngineError::Io(format!("validate part task panicked: {e}")))?
+            } else {
+                false
+            };
+
+            if resume_valid {
                 existing.bitmap = stored_bm;
                 self.storage
                     .upsert_task_with_crc(&existing, stored_crc)

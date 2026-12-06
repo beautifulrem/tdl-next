@@ -32,7 +32,7 @@ pub(crate) fn dest_collision_key(path: &Path) -> DestCollisionKey {
     }
 }
 
-struct ActiveDownloadPathsGuard {
+pub(crate) struct ActiveDownloadPathsGuard {
     inner: Arc<EngineInner>,
     keys: Vec<DestCollisionKey>,
 }
@@ -188,6 +188,31 @@ impl EngineHandle {
     }
 
     /// Executes a kernel download with cooperative cancellation and persistent `.part` / bitmap tracking.
+    /// Reserves a single destination path in `active_download_paths` (used by `--rewrite-ext`
+    /// to prevent racing or clobbering a concurrent active download targeting the rewritten name).
+    pub(crate) fn try_reserve_download_path(
+        &self,
+        path: &Path,
+    ) -> Result<ActiveDownloadPathsGuard, EngineError> {
+        let key = dest_collision_key(path);
+        let mut active = self
+            .inner
+            .active_download_paths
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if active.contains(&key) {
+            return Err(EngineError::InvalidInput(format!(
+                "destination '{}' is currently reserved by another active download",
+                path.display()
+            )));
+        }
+        active.insert(key.clone());
+        Ok(ActiveDownloadPathsGuard {
+            inner: Arc::clone(&self.inner),
+            keys: vec![key],
+        })
+    }
+
     pub async fn run_download(
         &self,
         req: KernelDownloadRequest,
@@ -198,12 +223,14 @@ impl EngineHandle {
         }
         let task_id = req.task_id.unwrap_or_default();
 
-        let resolved_paths = crate::disk::resolve_download_paths(
-            &req.base_dir,
-            &req.relative_path,
-            task_id,
-            req.create_base_dir,
-        )?;
+        let base_dir = req.base_dir.clone();
+        let relative_path = req.relative_path.clone();
+        let create_base_dir = req.create_base_dir;
+        let resolved_paths = tokio::task::spawn_blocking(move || {
+            crate::disk::resolve_download_paths(&base_dir, &relative_path, task_id, create_base_dir)
+        })
+        .await
+        .map_err(|e| EngineError::Io(format!("resolve download paths task panicked: {e}")))??;
         let paths_for_reg = resolved_paths.clone();
         self.run_tracked_task(task_id, cancel, Some(&paths_for_reg), |task_cancel| {
             self.inner
