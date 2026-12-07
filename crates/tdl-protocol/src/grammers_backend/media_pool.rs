@@ -16,7 +16,7 @@ use crate::types::{
 
 impl GrammersBackend {
     fn needs_config_refresh_for_lane(&self, dc_id: i32, home_dc: i32) -> bool {
-        let refreshed = self.config_refreshed.load(Ordering::Acquire);
+        let refreshed = self.is_config_refreshed();
         if self.test_dc_key.is_some() && !refreshed {
             return true;
         }
@@ -128,16 +128,17 @@ impl MediaPool for GrammersBackend {
                     .lock()
                     .unwrap_or_else(|p| p.into_inner())
                     .contains(&redirect.dc_id);
-            (self.test_dc_key.is_some() && !self.config_refreshed.load(Ordering::Acquire))
+            (self.test_dc_key.is_some() && !self.is_config_refreshed())
                 || (!self
                     .session
                     .has_dc_endpoint(master_dc_id, self.config.use_ipv6)
                     && master_dc_id != home_dc)
                 || cdn_missing
         };
+        let seen_epoch = self.config_refresh_epoch.load(Ordering::Acquire);
         let cdn_addr = if needs_refresh() {
             let _guard = self.config_refresh_lock.lock().await;
-            if needs_refresh() {
+            if self.config_refresh_epoch.load(Ordering::Acquire) == seen_epoch && needs_refresh() {
                 self.refresh_dc_config_locked()
                     .await
                     .map_err(|e| tag_flood_dc(e, home_dc))?;

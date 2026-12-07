@@ -6,7 +6,7 @@ mod peers;
 
 use std::collections::HashSet;
 use std::net::SocketAddr;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -94,7 +94,7 @@ pub struct GrammersBackend {
     pub(super) cdn_client: CdnClient,
     pub(super) proxy_url: RwLock<Option<Zeroizing<String>>>,
     pub(super) test_dc_key: Option<Arc<RsaPublicKeyEntry>>,
-    pub(super) config_refreshed: AtomicBool,
+    pub(super) config_refresh_epoch: AtomicU64,
     pub(super) config_refresh_lock: tokio::sync::Mutex<()>,
     pub(super) missing_cdn_dcs: Mutex<HashSet<i32>>,
 }
@@ -169,7 +169,7 @@ impl GrammersBackend {
             cdn_client,
             proxy_url: RwLock::new(proxy_url),
             test_dc_key,
-            config_refreshed: AtomicBool::new(false),
+            config_refresh_epoch: AtomicU64::new(0),
             config_refresh_lock: tokio::sync::Mutex::new(()),
             missing_cdn_dcs: Mutex::new(HashSet::new()),
         })
@@ -206,6 +206,10 @@ impl GrammersBackend {
         invoke_dc_with_timeout(&handle, home_dc, request, self.config.reconnect_timeout).await
     }
 
+    pub(super) fn is_config_refreshed(&self) -> bool {
+        self.config_refresh_epoch.load(Ordering::Acquire) > 0
+    }
+
     /// Runs `help.getConfig` while caller already holds `config_refresh_lock`.
     pub(super) async fn refresh_dc_config_locked(&self) -> Result<DcEndpointTable, ProtocolError> {
         let home_dc = self.session.home_dc_id();
@@ -219,12 +223,13 @@ impl GrammersBackend {
         .await
         .map_err(|e| tag_flood_dc(e, home_dc))?;
         self.session.absorb_tl_config(&cfg);
-        self.config_refreshed.store(true, Ordering::Release);
+        let table = self.session.dc_endpoint_table();
         self.missing_cdn_dcs
             .lock()
             .unwrap_or_else(|p| p.into_inner())
-            .clear();
-        Ok(self.session.dc_endpoint_table())
+            .retain(|&dc| table.cdn_addr(dc, self.config.use_ipv6).is_none());
+        self.config_refresh_epoch.fetch_add(1, Ordering::AcqRel);
+        Ok(table)
     }
 
     /// Refreshes DC config at most once across concurrent callers whose `needs` predicate holds.
@@ -232,11 +237,12 @@ impl GrammersBackend {
     where
         F: Fn() -> bool,
     {
+        let seen_epoch = self.config_refresh_epoch.load(Ordering::Acquire);
         if !needs() {
             return Ok(());
         }
         let _guard = self.config_refresh_lock.lock().await;
-        if needs() {
+        if self.config_refresh_epoch.load(Ordering::Acquire) == seen_epoch && needs() {
             self.refresh_dc_config_locked().await?;
         }
         Ok(())

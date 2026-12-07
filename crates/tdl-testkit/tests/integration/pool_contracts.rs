@@ -446,22 +446,30 @@ async fn concurrent_config_refresh_coalesces_across_lanes_and_missing_cdn_dcs() 
         "concurrent foreign DC acquire_lane calls must trigger exactly one help.getConfig"
     );
 
-    // 2. Six concurrent CDN fetches for an absent CDN DC must coalesce onto one help.getConfig
-    // and retain the missing-CDN cache entry afterward without clearing it under race.
-    let missing_cdn = Arc::new(tdl_protocol::CdnRedirectInfo {
-        dc_id: 99,
-        file_token: vec![1, 2, 3, 4],
-        encryption_key: [0x11; 32],
-        encryption_iv: [0x22; 16],
-        file_hashes: Vec::new(),
-        location: Some(loc),
-    });
+    // 2. Six concurrent CDN fetches across two distinct absent CDN DCs (98 and 99) must coalesce
+    // onto a single help.getConfig and cache both as missing without evicting each other.
+    let make_missing_cdn = |dc_id: i32| {
+        Arc::new(tdl_protocol::CdnRedirectInfo {
+            dc_id,
+            file_token: vec![1, 2, 3, 4],
+            encryption_key: [0x11; 32],
+            encryption_iv: [0x22; 16],
+            file_hashes: Vec::new(),
+            location: Some(loc.clone()),
+        })
+    };
+    let missing_cdn_98 = make_missing_cdn(98);
+    let missing_cdn_99 = make_missing_cdn(99);
     let cdn_barrier = Arc::new(tokio::sync::Barrier::new(workers));
     let mut cdn_handles = Vec::with_capacity(workers);
-    for _ in 0..workers {
+    for idx in 0..workers {
         let b = Arc::clone(&backend);
         let bar = Arc::clone(&cdn_barrier);
-        let redir = Arc::clone(&missing_cdn);
+        let redir = if idx % 2 == 0 {
+            Arc::clone(&missing_cdn_98)
+        } else {
+            Arc::clone(&missing_cdn_99)
+        };
         cdn_handles.push(tokio::spawn(async move {
             bar.wait().await;
             b.get_cdn_file_chunk(&redir, 1, 0, 4096, true)
@@ -477,19 +485,39 @@ async fn concurrent_config_refresh_coalesces_across_lanes_and_missing_cdn_dcs() 
     assert_eq!(
         after_cdn - after_lanes,
         1,
-        "concurrent missing-CDN fetches must trigger exactly one help.getConfig"
+        "concurrent misses across distinct absent CDN DCs must coalesce onto one help.getConfig"
     );
 
-    // Follow-up fetch for the same absent CDN DC must hit the negative cache with 0 refreshes.
-    let followup = backend
-        .get_cdn_file_chunk(&missing_cdn, 1, 4096, 4096, true)
+    // A third distinct absent CDN DC (97) refreshes once without evicting 98/99 from the
+    // negative cache, so interleaved follow-ups for 98, 99, and 97 fire zero further refreshes.
+    let missing_cdn_97 = make_missing_cdn(97);
+    let chunk_97 = backend
+        .get_cdn_file_chunk(&missing_cdn_97, 1, 0, 4096, true)
         .await
-        .expect("follow-up fallback chunk");
-    assert_eq!(followup.bytes, payload[4096..8192]);
+        .expect("fallback chunk for dc 97");
+    assert_eq!(chunk_97.bytes, payload[..4096]);
+    let after_dc97 = count_get_config().await;
+    assert_eq!(
+        after_dc97 - after_cdn,
+        1,
+        "sequential miss for new absent CDN DC 97 should refresh once"
+    );
+
+    for (idx, redir) in [&missing_cdn_98, &missing_cdn_99, &missing_cdn_97]
+        .into_iter()
+        .enumerate()
+    {
+        let offset = ((idx + 1) * 4096) as u64;
+        let followup = backend
+            .get_cdn_file_chunk(redir, 1, offset, 4096, true)
+            .await
+            .expect("follow-up fallback chunk");
+        assert_eq!(followup.bytes, payload[offset as usize..offset as usize + 4096]);
+    }
     assert_eq!(
         count_get_config().await,
-        after_cdn,
-        "negative missing_cdn_dcs cache must prevent repeat help.getConfig"
+        after_dc97,
+        "interleaved fetches for already-missing CDN DCs must not ping-pong help.getConfig"
     );
 
     backend.shutdown().await;
