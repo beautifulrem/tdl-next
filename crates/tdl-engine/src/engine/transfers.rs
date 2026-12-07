@@ -123,41 +123,34 @@ impl<'a> ActiveTaskGuard<'a> {
         mut self,
         ctrl: &TaskControl,
     ) -> Option<(TransferState, &'static str, TaskTransitionGuard<'a>)> {
-        let (handoff, paths_guard) = {
-            let mut tasks = self
-                .inner
-                .active_tasks
-                .lock()
-                .unwrap_or_else(|e| e.into_inner());
-            self.armed = false;
-            let paths_guard = self.paths_guard.take();
-            let target = match ctrl.requested_control.load(Ordering::Acquire) {
-                CTRL_CANCEL => Some((TransferState::Canceled, "canceled")),
-                CTRL_PAUSE => Some((TransferState::Paused, "paused")),
-                _ => None,
-            };
-            if let Some((to, reason)) = target {
-                let (done_tx, done_rx) = tokio::sync::watch::channel(());
-                tasks.insert(self.task_id, ActiveTaskEntry::Transitioning(done_rx));
-                (
-                    Some((
-                        to,
-                        reason,
-                        TaskTransitionGuard {
-                            inner: self.inner,
-                            task_id: self.task_id,
-                            done: Some(done_tx),
-                        },
-                    )),
-                    paths_guard,
-                )
-            } else {
-                tasks.remove(&self.task_id);
-                (None, paths_guard)
-            }
+        let mut tasks = self
+            .inner
+            .active_tasks
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        self.armed = false;
+        drop(self.paths_guard.take());
+        let target = match ctrl.requested_control.load(Ordering::Acquire) {
+            CTRL_CANCEL => Some((TransferState::Canceled, "canceled")),
+            CTRL_PAUSE => Some((TransferState::Paused, "paused")),
+            _ => None,
         };
-        drop(paths_guard);
-        handoff
+        if let Some((to, reason)) = target {
+            let (done_tx, done_rx) = tokio::sync::watch::channel(());
+            tasks.insert(self.task_id, ActiveTaskEntry::Transitioning(done_rx));
+            Some((
+                to,
+                reason,
+                TaskTransitionGuard {
+                    inner: self.inner,
+                    task_id: self.task_id,
+                    done: Some(done_tx),
+                },
+            ))
+        } else {
+            tasks.remove(&self.task_id);
+            None
+        }
     }
 
     /// Atomically unregisters `task_id` and releases `paths_guard` unless a concurrent

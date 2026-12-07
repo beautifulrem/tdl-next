@@ -317,8 +317,8 @@ impl TransferKernel {
 
         match outcome {
             Ok(finalized) => {
-                if task.state != TransferState::Completed {
-                    self.persist_transition(
+                if let Err(err) = self
+                    .persist_transition(
                         task_id,
                         TransferState::Running,
                         &[],
@@ -326,7 +326,11 @@ impl TransferKernel {
                         None,
                         None,
                     )
-                    .await?;
+                    .await
+                {
+                    self.fail_task_and_emit(&mut task, &err, &claim_tracker)
+                        .await;
+                    return Err(err);
                 }
                 claim_tracker.mark_settled(TransferState::Completed);
                 self.pool
