@@ -462,6 +462,15 @@ fn open_staging_file(
                     .metadata()
                     .map_err(|e| EngineError::from_io_with_path(&part_str, e))?;
                 ensure_regular_staging_file(&fd_meta, part_p)?;
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::MetadataExt as _;
+                    if (meta.dev(), meta.ino()) != (fd_meta.dev(), fd_meta.ino()) {
+                        return Err(EngineError::UnsafePath(format!(
+                            "resume staging file '{part_str}' changed during open"
+                        )));
+                    }
+                }
                 let fd_len = fd_meta.len();
                 if fd_len < min_len {
                     return Err(EngineError::Integrity(format!(
