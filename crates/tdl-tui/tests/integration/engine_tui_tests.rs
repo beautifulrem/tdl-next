@@ -358,6 +358,30 @@ async fn wait_for_state(
     }
 }
 
+async fn wait_for_part_file(
+    part: &std::path::Path,
+    worker: &mut tdl_tui::WorkerHandle,
+    app: &mut TuiApp,
+) {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(8);
+    loop {
+        if part.exists() {
+            return;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "running download never created .part file {}",
+            part.display()
+        );
+        while let Ok(Some(upd)) =
+            tokio::time::timeout(Duration::from_millis(30), worker.update_rx.recv()).await
+        {
+            app.apply_worker_update(upd);
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+}
+
 #[tokio::test]
 async fn canceling_a_running_download_discards_its_part_file() {
     let cluster = MockTelegramCluster::start().await;
@@ -372,7 +396,7 @@ async fn canceling_a_running_download_discards_its_part_file() {
     .await;
     let task_id = wait_for_running_task(&storage, &mut worker, &mut app).await;
     let part = tmp.path().join("downloads").join("doomed.bin.part");
-    assert!(part.exists(), "running download has no .part");
+    wait_for_part_file(&part, &mut worker, &mut app).await;
 
     worker
         .cmd_tx
@@ -406,6 +430,8 @@ async fn pausing_a_running_download_reports_paused_not_failed() {
     )
     .await;
     let task_id = wait_for_running_task(&storage, &mut worker, &mut app).await;
+    let part = tmp.path().join("downloads").join("slow.bin.part");
+    wait_for_part_file(&part, &mut worker, &mut app).await;
 
     worker
         .cmd_tx
@@ -431,7 +457,6 @@ async fn pausing_a_running_download_reports_paused_not_failed() {
         !banner.is_error && banner.message == "Paused 'slow.bin'",
         "pause must not be reported as a failure: {banner:?}"
     );
-    let part = tmp.path().join("downloads").join("slow.bin.part");
     assert!(part.exists(), "pause must keep the .part for resume");
 
     // Canceling the paused task discards its staging file.
