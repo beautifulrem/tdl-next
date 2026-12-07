@@ -95,6 +95,7 @@ pub struct GrammersBackend {
     pub(super) proxy_url: RwLock<Option<Zeroizing<String>>>,
     pub(super) test_dc_key: Option<Arc<RsaPublicKeyEntry>>,
     pub(super) config_refreshed: AtomicBool,
+    pub(super) config_refresh_lock: tokio::sync::Mutex<()>,
     pub(super) missing_cdn_dcs: Mutex<HashSet<i32>>,
 }
 
@@ -169,17 +170,18 @@ impl GrammersBackend {
             proxy_url: RwLock::new(proxy_url),
             test_dc_key,
             config_refreshed: AtomicBool::new(false),
+            config_refresh_lock: tokio::sync::Mutex::new(()),
             missing_cdn_dcs: Mutex::new(HashSet::new()),
         })
     }
 
     pub(super) async fn ensure_dc_ready(&self, dc_id: i32) -> Result<(), ProtocolError> {
-        if self.test_dc_key.is_some()
-            && !self.session.has_dc_endpoint(dc_id, self.config.use_ipv6)
-            && dc_id != self.session.home_dc_id()
-        {
-            self.refresh_dc_config().await?;
-        }
+        self.refresh_dc_config_if(|| {
+            self.test_dc_key.is_some()
+                && !self.session.has_dc_endpoint(dc_id, self.config.use_ipv6)
+                && dc_id != self.session.home_dc_id()
+        })
+        .await?;
         self.lane_pool.ensure_test_dc_auth_key(dc_id).await
     }
 
@@ -204,9 +206,8 @@ impl GrammersBackend {
         invoke_dc_with_timeout(&handle, home_dc, request, self.config.reconnect_timeout).await
     }
 
-    /// Queries `help.getConfig` on `home_dc` and updates `TdlSession`'s
-    /// primary, `media_only`, and `cdn` DC tables.
-    pub async fn refresh_dc_config(&self) -> Result<DcEndpointTable, ProtocolError> {
+    /// Runs `help.getConfig` while caller already holds `config_refresh_lock`.
+    pub(super) async fn refresh_dc_config_locked(&self) -> Result<DcEndpointTable, ProtocolError> {
         let home_dc = self.session.home_dc_id();
         self.lane_pool.ensure_test_dc_auth_key(home_dc).await?;
         let tl::enums::Config::Config(cfg) = invoke_dc_with_timeout(
@@ -224,6 +225,28 @@ impl GrammersBackend {
             .unwrap_or_else(|p| p.into_inner())
             .clear();
         Ok(self.session.dc_endpoint_table())
+    }
+
+    /// Refreshes DC config at most once across concurrent callers whose `needs` predicate holds.
+    pub(super) async fn refresh_dc_config_if<F>(&self, needs: F) -> Result<(), ProtocolError>
+    where
+        F: Fn() -> bool,
+    {
+        if !needs() {
+            return Ok(());
+        }
+        let _guard = self.config_refresh_lock.lock().await;
+        if needs() {
+            self.refresh_dc_config_locked().await?;
+        }
+        Ok(())
+    }
+
+    /// Queries `help.getConfig` on `home_dc` and updates `TdlSession`'s
+    /// primary, `media_only`, and `cdn` DC tables.
+    pub async fn refresh_dc_config(&self) -> Result<DcEndpointTable, ProtocolError> {
+        let _guard = self.config_refresh_lock.lock().await;
+        self.refresh_dc_config_locked().await
     }
 
     /// Exports authorization from `home_dc` for `dc_id`.

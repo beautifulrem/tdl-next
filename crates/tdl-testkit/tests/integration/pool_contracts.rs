@@ -380,3 +380,117 @@ async fn live_foreign_dc_acquire_lane_discovers_media_only_once() {
 
     backend.shutdown().await;
 }
+
+#[tokio::test]
+async fn concurrent_config_refresh_coalesces_across_lanes_and_missing_cdn_dcs() {
+    let cluster = MockTelegramCluster::start().await;
+    let payload = MockTelegramCluster::deterministic_bytes(16_384, 0x5A);
+    let loc = cluster.seed_file(22_001, payload.clone()).await;
+
+    let mut snap = cluster.build_client_session().export_snapshot();
+    snap.media_only_endpoints.clear();
+    snap.cdn_endpoints.clear();
+    let session = Arc::new(tdl_protocol::TdlSession::from_snapshot(snap));
+    session.set_dc_endpoint(1, cluster.dc1_primary.addr, None, false, false);
+    session.set_dc_endpoint(2, cluster.dc2_primary.addr, None, false, false);
+
+    let backend = Arc::new(
+        GrammersBackend::connect(
+            Arc::clone(&session),
+            BackendConfig {
+                max_lanes_per_dc: 6,
+                prefer_media_only: true,
+                test_dc_pubkey_pem: None,
+                ..BackendConfig::default()
+            },
+        )
+        .await
+        .expect("connect"),
+    );
+
+    let count_get_config = || async {
+        cluster
+            .dc1_primary
+            .metrics()
+            .await
+            .request_log
+            .iter()
+            .filter(|r| r.constructor_id == 0xc4f9_186b)
+            .count()
+    };
+
+    // Warm MainConnection's lazy `initConnection(help.getConfig)` before measuring refreshes.
+    let _ = backend.get_self_user().await;
+    let baseline = count_get_config().await;
+
+    // 1. Six concurrent foreign-DC lane acquires must coalesce onto a single help.getConfig.
+    let workers = 6usize;
+    let lane_barrier = Arc::new(tokio::sync::Barrier::new(workers));
+    let mut lane_handles = Vec::with_capacity(workers);
+    for _ in 0..workers {
+        let b = Arc::clone(&backend);
+        let bar = Arc::clone(&lane_barrier);
+        lane_handles.push(tokio::spawn(async move {
+            bar.wait().await;
+            let lease = b.acquire_lane(2).await.expect("foreign lane");
+            lease.is_media_only
+        }));
+    }
+    for h in lane_handles {
+        assert!(h.await.expect("join lane"), "expected media_only lane");
+    }
+    let after_lanes = count_get_config().await;
+    assert_eq!(
+        after_lanes - baseline,
+        1,
+        "concurrent foreign DC acquire_lane calls must trigger exactly one help.getConfig"
+    );
+
+    // 2. Six concurrent CDN fetches for an absent CDN DC must coalesce onto one help.getConfig
+    // and retain the missing-CDN cache entry afterward without clearing it under race.
+    let missing_cdn = Arc::new(tdl_protocol::CdnRedirectInfo {
+        dc_id: 99,
+        file_token: vec![1, 2, 3, 4],
+        encryption_key: [0x11; 32],
+        encryption_iv: [0x22; 16],
+        file_hashes: Vec::new(),
+        location: Some(loc),
+    });
+    let cdn_barrier = Arc::new(tokio::sync::Barrier::new(workers));
+    let mut cdn_handles = Vec::with_capacity(workers);
+    for _ in 0..workers {
+        let b = Arc::clone(&backend);
+        let bar = Arc::clone(&cdn_barrier);
+        let redir = Arc::clone(&missing_cdn);
+        cdn_handles.push(tokio::spawn(async move {
+            bar.wait().await;
+            b.get_cdn_file_chunk(&redir, 1, 0, 4096, true)
+                .await
+                .expect("fallback chunk from master DC")
+        }));
+    }
+    for h in cdn_handles {
+        let chunk = h.await.expect("join cdn");
+        assert_eq!(chunk.bytes, payload[..4096]);
+    }
+    let after_cdn = count_get_config().await;
+    assert_eq!(
+        after_cdn - after_lanes,
+        1,
+        "concurrent missing-CDN fetches must trigger exactly one help.getConfig"
+    );
+
+    // Follow-up fetch for the same absent CDN DC must hit the negative cache with 0 refreshes.
+    let followup = backend
+        .get_cdn_file_chunk(&missing_cdn, 1, 4096, 4096, true)
+        .await
+        .expect("follow-up fallback chunk");
+    assert_eq!(followup.bytes, payload[4096..8192]);
+    assert_eq!(
+        count_get_config().await,
+        after_cdn,
+        "negative missing_cdn_dcs cache must prevent repeat help.getConfig"
+    );
+
+    backend.shutdown().await;
+}

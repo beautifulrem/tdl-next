@@ -40,11 +40,9 @@ impl GrammersBackend {
 impl MediaPool for GrammersBackend {
     async fn acquire_lane(&self, dc_id: i32) -> Result<LaneLease, ProtocolError> {
         let home_dc = self.session.home_dc_id();
-        if self.needs_config_refresh_for_lane(dc_id, home_dc) {
-            self.refresh_dc_config()
-                .await
-                .map_err(|e| tag_flood_dc(e, home_dc))?;
-        }
+        self.refresh_dc_config_if(|| self.needs_config_refresh_for_lane(dc_id, home_dc))
+            .await
+            .map_err(|e| tag_flood_dc(e, home_dc))?;
         self.lane_pool.acquire_lane(dc_id).await
     }
 
@@ -119,37 +117,47 @@ impl MediaPool for GrammersBackend {
         self.ensure_home_ready()
             .await
             .map_err(|e| tag_flood_dc(e, home_dc))?;
-        let cdn_missing = self
-            .session
-            .dc_endpoint_table()
-            .cdn_addr(redirect.dc_id, self.config.use_ipv6)
-            .is_none()
-            && !self
-                .missing_cdn_dcs
-                .lock()
-                .unwrap_or_else(|p| p.into_inner())
-                .contains(&redirect.dc_id);
-        if (self.test_dc_key.is_some() && !self.config_refreshed.load(Ordering::Acquire))
-            || (!self
+        let needs_refresh = || {
+            let cdn_missing = self
                 .session
-                .has_dc_endpoint(master_dc_id, self.config.use_ipv6)
-                && master_dc_id != home_dc)
-            || cdn_missing
-        {
-            self.refresh_dc_config()
-                .await
-                .map_err(|e| tag_flood_dc(e, home_dc))?;
-        }
-        let cdn_addr = self
-            .session
-            .dc_endpoint_table()
-            .cdn_addr(redirect.dc_id, self.config.use_ipv6);
-        if cdn_addr.is_none() {
-            self.missing_cdn_dcs
-                .lock()
-                .unwrap_or_else(|p| p.into_inner())
-                .insert(redirect.dc_id);
-        }
+                .dc_endpoint_table()
+                .cdn_addr(redirect.dc_id, self.config.use_ipv6)
+                .is_none()
+                && !self
+                    .missing_cdn_dcs
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .contains(&redirect.dc_id);
+            (self.test_dc_key.is_some() && !self.config_refreshed.load(Ordering::Acquire))
+                || (!self
+                    .session
+                    .has_dc_endpoint(master_dc_id, self.config.use_ipv6)
+                    && master_dc_id != home_dc)
+                || cdn_missing
+        };
+        let cdn_addr = if needs_refresh() {
+            let _guard = self.config_refresh_lock.lock().await;
+            if needs_refresh() {
+                self.refresh_dc_config_locked()
+                    .await
+                    .map_err(|e| tag_flood_dc(e, home_dc))?;
+            }
+            let addr = self
+                .session
+                .dc_endpoint_table()
+                .cdn_addr(redirect.dc_id, self.config.use_ipv6);
+            if addr.is_none() {
+                self.missing_cdn_dcs
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .insert(redirect.dc_id);
+            }
+            addr
+        } else {
+            self.session
+                .dc_endpoint_table()
+                .cdn_addr(redirect.dc_id, self.config.use_ipv6)
+        };
         self.cdn_client
             .fetch_cdn_chunk_with_fallback(
                 &self.main,
