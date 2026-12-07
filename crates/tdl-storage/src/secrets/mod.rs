@@ -15,8 +15,8 @@ use zeroize::{Zeroize, Zeroizing};
 
 use crate::error::StorageError;
 
-pub(crate) use store::PreviousAccountPayload;
 pub use store::SecretStore;
+pub(crate) use store::{ExclusiveSecretGuard, PreviousAccountPayload};
 pub(crate) use vault::{aead_open_chacha20, aead_seal_chacha20, derive_argon2_key, fill_random};
 
 pub(super) const KEYRING_SERVICE: &str = "tdl-next";

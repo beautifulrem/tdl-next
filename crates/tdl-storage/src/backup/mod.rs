@@ -16,8 +16,8 @@ use crate::handle::StorageHandle;
 use crate::models::{CachedPeerRecord, DcEndpointRecord, NamespaceRecord};
 use crate::queries::{query_all_namespaces, query_dc_endpoints, query_peers, query_updates_state};
 use crate::secrets::{
-    AccountCredentials, SecretStore, decode_auth_keys_b64, encode_auth_keys_b64,
-    run_secret_blocking,
+    AccountCredentials, ExclusiveSecretGuard, SecretStore, decode_auth_keys_b64,
+    encode_auth_keys_b64, run_secret_blocking,
 };
 use crate::writer::{PreparedNamespaceImport, PreparedSessionMeta};
 
@@ -135,8 +135,12 @@ impl BackupManager {
         storage: &StorageHandle,
         secrets: &SecretStore,
     ) -> Result<NamespaceBackupBundle, StorageError> {
-        let namespaces = storage
-            .read_snapshot(|conn| {
+        let storage = storage.clone();
+        let secrets_export = secrets.clone();
+        let rt = tokio::runtime::Handle::current();
+        let (namespaces, mut creds_by_ns) = run_secret_blocking(move || {
+            let sec = secrets_export.lock_shared()?;
+            let namespaces = rt.block_on(storage.read_snapshot(|conn| {
                 let mut rows = Vec::new();
                 for record in query_all_namespaces(conn)? {
                     let ns = record.namespace.to_string();
@@ -146,25 +150,18 @@ impl BackupManager {
                     rows.push((record, dc_endpoints, updates_state, peers));
                 }
                 Ok(rows)
-            })
-            .await?;
-        let ns_list: Vec<Namespace> = namespaces
-            .iter()
-            .map(|(record, ..)| record.namespace.clone())
-            .collect();
-        let secrets_export = secrets.clone();
-        let mut creds_by_ns = run_secret_blocking(move || {
+            }))?;
             let mut loaded = BTreeMap::new();
-            for ns in ns_list {
-                match secrets_export.load_account(&ns) {
+            for (record, ..) in &namespaces {
+                match sec.load_account(&record.namespace) {
                     Ok(c) => {
-                        loaded.insert(ns, c);
+                        loaded.insert(record.namespace.clone(), c);
                     }
                     Err(StorageError::SecretNotFound(_)) => {}
                     Err(e) => return Err(e),
                 }
             }
-            Ok(loaded)
+            Ok((namespaces, loaded))
         })
         .await?;
 
@@ -241,6 +238,7 @@ impl BackupManager {
         let secrets = secrets.clone();
         let rt = tokio::runtime::Handle::current();
         run_secret_blocking(move || {
+            let sec = secrets.lock_exclusive()?;
             let mut report = RecoverReport::default();
             let mut rollback_snapshots: Vec<(
                 Namespace,
@@ -253,8 +251,7 @@ impl BackupManager {
                 report.peers_imported += item.peers.len();
                 report.namespaces_imported.push(namespace.clone());
                 let prepared = if let Some(creds) = item.credentials {
-                    let auth_keys_replaced = match secrets.store_account_returning_previous(&creds)
-                    {
+                    let auth_keys_replaced = match sec.store_account_returning_previous(&creds) {
                         Ok(prev) => {
                             let replaced = prev
                                 .as_ref()
@@ -263,7 +260,7 @@ impl BackupManager {
                             replaced
                         }
                         Err(e) => {
-                            rollback_secrets(&secrets, rollback_snapshots);
+                            rollback_secrets(&sec, rollback_snapshots);
                             return Err(e);
                         }
                     };
@@ -288,14 +285,14 @@ impl BackupManager {
                         peers: item.peers,
                     }
                 } else {
-                    match secrets.delete_account_returning_previous(&namespace) {
+                    match sec.delete_account_returning_previous(&namespace) {
                         Ok(prev) => {
                             if prev.is_some() {
                                 rollback_snapshots.push((namespace.clone(), prev));
                             }
                         }
                         Err(e) => {
-                            rollback_secrets(&secrets, rollback_snapshots);
+                            rollback_secrets(&sec, rollback_snapshots);
                             return Err(e);
                         }
                     }
@@ -324,7 +321,7 @@ impl BackupManager {
 
             // Keep the writer reply and rollback with the blocking vault writes on cancellation.
             if let Err(err) = rt.block_on(storage.import_prepared_atomic(prepared_items, now_ms)) {
-                rollback_secrets(&secrets, rollback_snapshots);
+                rollback_secrets(&sec, rollback_snapshots);
                 return Err(err);
             }
             Ok(report)
@@ -514,11 +511,11 @@ fn resolve_profile_and_credentials(
 }
 
 fn rollback_secrets(
-    secrets: &SecretStore,
+    sec: &ExclusiveSecretGuard<'_>,
     snapshots: Vec<(Namespace, Option<crate::secrets::PreviousAccountPayload>)>,
 ) {
     for (ns, prev) in snapshots.into_iter().rev() {
-        if let Err(rb_err) = secrets.restore_account(&ns, prev) {
+        if let Err(rb_err) = sec.restore_account(&ns, prev) {
             tracing::warn!(
                 %ns,
                 error = %rb_err,

@@ -53,6 +53,73 @@ pub(crate) struct PurgedNamespaceSecrets {
     serve_token: Option<PreviousServeTokenPayload>,
 }
 
+/// Holds `SecretStore`'s in-process mutex and exclusive `vault.lock` across a paired
+/// `SecretStore` + SQLite critical section (mutation, SQLite commit, and rollback on error).
+///
+/// `_flock` is declared before `_mutex` so drop releases `vault.lock` before `self.lock`.
+pub(crate) struct ExclusiveSecretGuard<'a> {
+    store: &'a SecretStore,
+    _flock: VaultFileLock,
+    _mutex: std::sync::MutexGuard<'a, ()>,
+}
+
+impl ExclusiveSecretGuard<'_> {
+    pub(crate) fn store_account_returning_previous(
+        &self,
+        creds: &AccountCredentials,
+    ) -> Result<Option<PreviousAccountPayload>, StorageError> {
+        self.store.store_account_inner(creds, true)
+    }
+
+    pub(crate) fn delete_account_returning_previous(
+        &self,
+        namespace: &Namespace,
+    ) -> Result<Option<PreviousAccountPayload>, StorageError> {
+        self.store.delete_account_inner(namespace, true)
+    }
+
+    pub(crate) fn restore_account(
+        &self,
+        namespace: &Namespace,
+        prev: Option<PreviousAccountPayload>,
+    ) -> Result<(), StorageError> {
+        self.store.restore_account_inner(namespace, prev)
+    }
+
+    pub(crate) fn purge_namespace_returning_previous(
+        &self,
+        namespace: &Namespace,
+    ) -> Result<PurgedNamespaceSecrets, StorageError> {
+        self.store
+            .purge_namespace_returning_previous_inner(namespace)
+    }
+
+    pub(crate) fn restore_namespace_secrets(
+        &self,
+        namespace: &Namespace,
+        prev: PurgedNamespaceSecrets,
+    ) -> Result<(), StorageError> {
+        self.store.restore_namespace_secrets_inner(namespace, prev)
+    }
+}
+
+/// Holds `SecretStore`'s in-process mutex and shared `vault.lock` across a paired
+/// SQLite snapshot + `SecretStore` read so readers never observe torn cross-store state.
+pub(crate) struct SharedSecretGuard<'a> {
+    store: &'a SecretStore,
+    _flock: VaultFileLock,
+    _mutex: std::sync::MutexGuard<'a, ()>,
+}
+
+impl SharedSecretGuard<'_> {
+    pub(crate) fn load_account(
+        &self,
+        namespace: &Namespace,
+    ) -> Result<AccountCredentials, StorageError> {
+        self.store.load_account_inner(namespace)
+    }
+}
+
 /// Namespace-scoped secret store backed by OS keychain (`keyring 4.2` `v1`) with an explicit
 /// `ChaCha20Poly1305` `0o600`/`0o700` encrypted vault fallback for headless/sandboxed environments.
 #[derive(Clone)]
@@ -143,32 +210,35 @@ impl SecretStore {
         }
     }
 
+    /// Acquires `SecretStore`'s exclusive in-process and cross-process locks for a paired
+    /// `SecretStore` + SQLite transaction.
+    pub(crate) fn lock_exclusive(&self) -> Result<ExclusiveSecretGuard<'_>, StorageError> {
+        let mutex = self.lock.lock().unwrap_or_else(|p| p.into_inner());
+        let flock = self.lock_file_exclusive()?;
+        Ok(ExclusiveSecretGuard {
+            store: self,
+            _flock: flock,
+            _mutex: mutex,
+        })
+    }
+
+    /// Acquires `SecretStore`'s in-process mutex and shared cross-process lock for a consistent
+    /// SQLite snapshot + `SecretStore` read.
+    pub(crate) fn lock_shared(&self) -> Result<SharedSecretGuard<'_>, StorageError> {
+        let mutex = self.lock.lock().unwrap_or_else(|p| p.into_inner());
+        let flock = self.lock_file_shared()?;
+        Ok(SharedSecretGuard {
+            store: self,
+            _flock: flock,
+            _mutex: mutex,
+        })
+    }
+
     /// Stores or updates [`AccountCredentials`] for `creds.namespace`.
     pub fn store_account(&self, creds: &AccountCredentials) -> Result<(), StorageError> {
         let _guard = self.lock.lock().unwrap_or_else(|p| p.into_inner());
         let _flock = self.lock_file_exclusive()?;
         self.store_account_inner(creds, false).map(|_| ())
-    }
-
-    /// Atomically snapshots any previous raw account payload for `creds.namespace` and stores
-    /// the replacement credentials in a single serialized critical section.
-    pub(crate) fn store_account_returning_previous(
-        &self,
-        creds: &AccountCredentials,
-    ) -> Result<Option<PreviousAccountPayload>, StorageError> {
-        let _guard = self.lock.lock().unwrap_or_else(|p| p.into_inner());
-        let _flock = self.lock_file_exclusive()?;
-        self.store_account_inner(creds, true)
-    }
-
-    pub(crate) fn restore_account(
-        &self,
-        namespace: &Namespace,
-        prev: Option<PreviousAccountPayload>,
-    ) -> Result<(), StorageError> {
-        let _guard = self.lock.lock().unwrap_or_else(|p| p.into_inner());
-        let _flock = self.lock_file_exclusive()?;
-        self.restore_account_inner(namespace, prev)
     }
 
     fn restore_account_inner(
@@ -302,15 +372,6 @@ impl SecretStore {
                 dto.into_domain()
             }
         }
-    }
-
-    pub(crate) fn delete_account_returning_previous(
-        &self,
-        namespace: &Namespace,
-    ) -> Result<Option<PreviousAccountPayload>, StorageError> {
-        let _guard = self.lock.lock().unwrap_or_else(|p| p.into_inner());
-        let _flock = self.lock_file_exclusive()?;
-        self.delete_account_inner(namespace, true)
     }
 
     fn delete_account_inner(
@@ -449,13 +510,11 @@ impl SecretStore {
 
     /// Purges both account credentials and serve auth tokens for `namespace`, returning any prior
     /// raw payloads so a caller can roll back if a subsequent SQLite transaction fails without
-    /// ever blocking recovery on corrupted entries.
-    pub(crate) fn purge_namespace_returning_previous(
+    /// ever blocking recovery on corrupted entries. Caller must hold [`ExclusiveSecretGuard`].
+    fn purge_namespace_returning_previous_inner(
         &self,
         namespace: &Namespace,
     ) -> Result<PurgedNamespaceSecrets, StorageError> {
-        let _guard = self.lock.lock().unwrap_or_else(|p| p.into_inner());
-        let _flock = self.lock_file_exclusive()?;
         match self.status.active_backend {
             SecretBackendKind::OsKeyring => {
                 let prev_token = self
@@ -499,7 +558,7 @@ impl SecretStore {
         }
     }
 
-    pub(crate) fn restore_namespace_secrets(
+    fn restore_namespace_secrets_inner(
         &self,
         namespace: &Namespace,
         prev: PurgedNamespaceSecrets,
@@ -507,8 +566,6 @@ impl SecretStore {
         if prev.account.is_none() && prev.serve_token.is_none() {
             return Ok(());
         }
-        let _guard = self.lock.lock().unwrap_or_else(|p| p.into_inner());
-        let _flock = self.lock_file_exclusive()?;
         match self.status.active_backend {
             SecretBackendKind::OsKeyring => {
                 let mut first_err: Option<StorageError> = None;
@@ -651,16 +708,22 @@ mod tests {
         ));
 
         // ...but purge_namespace_returning_previous succeeds and allows clean rollback.
-        let purged = store
-            .purge_namespace_returning_previous(&ns)
-            .expect("purge must not fail on corrupt prior entry");
+        let purged = {
+            let guard = store.lock_exclusive().expect("lock exclusive");
+            guard
+                .purge_namespace_returning_previous(&ns)
+                .expect("purge must not fail on corrupt prior entry")
+        };
         assert!(matches!(
             store.load_account(&ns),
             Err(StorageError::SecretNotFound(_))
         ));
-        store
-            .restore_namespace_secrets(&ns, purged)
-            .expect("restore raw corrupt entry");
+        {
+            let guard = store.lock_exclusive().expect("lock exclusive");
+            guard
+                .restore_namespace_secrets(&ns, purged)
+                .expect("restore raw corrupt entry");
+        }
         assert!(matches!(
             store.load_account(&ns),
             Err(StorageError::VaultCorrupted(_))
@@ -676,9 +739,12 @@ mod tests {
             dc_auth_keys: BTreeMap::from([(1, Zeroizing::new([9u8; 256]))]),
             proxy_password: None,
         };
-        let prev = store
-            .store_account_returning_previous(&replacement)
-            .expect("overwrite must not fail on corrupt prior entry");
+        let prev = {
+            let guard = store.lock_exclusive().expect("lock exclusive");
+            guard
+                .store_account_returning_previous(&replacement)
+                .expect("overwrite must not fail on corrupt prior entry")
+        };
         assert!(prev.is_some());
         assert_eq!(
             store.load_account(&ns).expect("load fixed").user_id,
