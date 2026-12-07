@@ -35,7 +35,7 @@ def test_f25_t1_extension_list_and_ls_alias_do_not_crash_and_explain_migration(
     sandbox: Sandbox,
 ) -> None:
     for args in (["extension", "list"], ["ext", "ls"]):
-        res = runner.run(args)
+        res = runner.run(args, check=True)
         combined = (res.stdout + res.stderr).lower()
         assert "panicked at" not in combined
         assert (
@@ -61,14 +61,12 @@ def test_f25_t1_legacy_installed_extension_directory_is_surfaced_safely(
     )
     os.chmod(ext_bin, 0o755)
 
-    res = runner.run(["extension", "list"])
+    res = runner.run(["extension", "list"], check=True)
     combined = res.stdout + res.stderr
-    lower = combined.lower()
-    assert combined.strip(), "Expected non-empty output from `extension list`"
-    assert "panicked at" not in lower
-    assert any(
-        kw in lower for kw in ("tdl-whoami", "whoami", "deprecat", "migrat", "unsupported", "extension")
-    ), f"Expected extension/deprecation output from `extension list`, got:\n{combined}"
+    assert "panicked at" not in combined.lower()
+    assert "tdl-whoami" in res.stdout, (
+        f"Expected legacy extension directory 'tdl-whoami' in stdout, got:\n{combined}"
+    )
     assert not marker.exists(), "Listing extensions must NEVER execute installed extension binaries"
 
 
@@ -77,24 +75,20 @@ def test_f25_t1_extension_dry_run_flags_accepted_without_side_effects(
     sandbox: Sandbox,
 ) -> None:
     ext_root = sandbox.home / ".tdl-next" / "extensions"
-    res_install = runner.run(["ext", "install", "--dry-run", "owner/tdl-whoami"])
+    res_install = runner.run(["ext", "install", "--dry-run", "owner/tdl-whoami"], check=True)
     combined_install = res_install.stdout + res_install.stderr
-    assert combined_install.strip(), "Expected non-empty output from `ext install --dry-run`"
     assert "panicked at" not in combined_install.lower()
-    assert any(
-        kw in combined_install.lower()
-        for kw in ("extension", "ext", "deprecat", "migrat", "dry", "whoami")
-    ), f"Expected extension/dry-run/deprecation output, got:\n{combined_install}"
+    assert "[dry-run]" in res_install.stdout.lower(), (
+        f"Expected [dry-run] preview in stdout, got:\n{combined_install}"
+    )
     assert not (ext_root / "tdl-whoami").exists()
 
-    res_remove = runner.run(["ext", "remove", "--dry-run", "whoami"])
+    res_remove = runner.run(["ext", "remove", "--dry-run", "whoami"], check=True)
     combined_remove = res_remove.stdout + res_remove.stderr
-    assert combined_remove.strip(), "Expected non-empty output from `ext remove --dry-run`"
     assert "panicked at" not in combined_remove.lower()
-    assert any(
-        kw in combined_remove.lower()
-        for kw in ("extension", "ext", "deprecat", "migrat", "dry", "whoami")
-    ), f"Expected extension/dry-run/deprecation output, got:\n{combined_remove}"
+    assert "[dry-run]" in res_remove.stdout.lower(), (
+        f"Expected [dry-run] preview in stdout, got:\n{combined_remove}"
+    )
     assert not ext_root.exists() or list(ext_root.iterdir()) == []
 
 
@@ -102,7 +96,7 @@ def test_f25_t1_no_color_guidance_stays_clean(
     runner: TdlRunner,
     sandbox: Sandbox,
 ) -> None:
-    res = runner.run(["ext", "list"], env={"NO_COLOR": "1"})
+    res = runner.run(["ext", "list"], env={"NO_COLOR": "1"}, check=True)
     combined = res.stdout + res.stderr
     lower = combined.lower()
     assert combined.strip(), "Expected non-empty output from `ext list` under NO_COLOR=1"

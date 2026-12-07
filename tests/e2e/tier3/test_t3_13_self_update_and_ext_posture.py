@@ -81,7 +81,7 @@ def test_t3_update_dry_run_and_ext_deprecation_posture_under_no_color_pipe(
         assert "/repos/beautifulrem/tdl-next/releases/latest" in paths
         assert not any(p.startswith("/downloads/") for p in paths)
 
-    list_res = runner.run(["ext", "list"], input_text="", env=pipe_env)
+    list_res = runner.run(["ext", "list"], input_text="", env=pipe_env, check=True)
     list_combined = list_res.stdout + list_res.stderr
     assert not has_ansi_csi(list_res.stdout)
     assert not has_ansi_csi(list_res.stderr)

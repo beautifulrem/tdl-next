@@ -10,7 +10,7 @@ use tdl_protocol::{
     BackendConfig, GrammersBackend, MediaPool, MtprotoBackend, ProtocolError, TakeoutConfig,
 };
 use tdl_testkit::crypto_server::{
-    FullServerTransport, PlainDhState, TEST_DH_PRIME, TestRsaKeypair, server_decrypt_v2,
+    FullServerTransport, PlainDhState, TestRsaKeypair, server_decrypt_v2,
 };
 use tdl_testkit::{GenericFaultAction, GenericFaultRule, MockForumTopicSpec, MockTelegramCluster};
 use tokio::io::AsyncWriteExt as _;
@@ -188,7 +188,6 @@ fn plain_dh_accepts_pq_inner_data_dc_and_temp_dc_variants() {
     }
     .to_bytes();
     assert!(dh_bad.handle_plain_rpc(&req_dh_bad, &rsa).is_err());
-    let _ = TEST_DH_PRIME;
 }
 
 /// An unauthed session learns the other DCs from `help.getConfig` (non-static options

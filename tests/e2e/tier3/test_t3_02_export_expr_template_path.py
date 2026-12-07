@@ -155,7 +155,7 @@ def test_t3_malicious_filename_and_symlink_escape_contained_with_template(
             file_name="../../evil:?.bin",
         )
 
-        for tmpl in ("{{ .DialogID }}/{{ .FileName }}", "escape_link/{{ .FileName }}"):
+        for tmpl in ("{{ .DialogID }}/{{ .FileName }}", "escape_link/escape.bin"):
             res = runner.run(
                 [
                     "dl",
@@ -169,17 +169,39 @@ def test_t3_malicious_filename_and_symlink_escape_contained_with_template(
                 env=env,
                 timeout=15.0,
             )
-            assert "panicked at" not in res.stderr
+            assert res.returncode != 0, (
+                f"Expected unsafe template {tmpl!r} to fail, got rc=0:\n{res.stdout}\n{res.stderr}"
+            )
+            assert "panicked at" not in (res.stdout + res.stderr).lower()
 
         assert secret_file.read_bytes() == b"OUTSIDE_SECRET_DO_NOT_OVERWRITE"
         outside_files = [p.name for p in secret_file.parent.iterdir()]
         assert outside_files == ["secret.txt"], f"Symlink escape wrote outside: {outside_files}"
         assert not (sandbox.workdir / "evil:?.bin").exists()
         assert not (sandbox.workdir / "evil__.bin").exists()
+        assert not non_part_files(out_dir, recursive=True)
 
-        for p in non_part_files(out_dir):
-            assert p.resolve().is_relative_to(out_dir.resolve())
-            assert ":" not in p.name and "?" not in p.name and ".." not in p.name
+        # Sanitized template via `filenamify` succeeds and stays strictly contained inside out_dir.
+        runner.run(
+            [
+                "dl",
+                "-u",
+                "https://t.me/c/2001/11",
+                "-d",
+                str(out_dir),
+                "--template",
+                "{{ .DialogID }}/{{ filenamify .FileName }}",
+            ],
+            env=env,
+            timeout=15.0,
+            check=True,
+        )
+        written = non_part_files(out_dir, recursive=True)
+        assert len(written) == 1, f"Expected 1 sanitized file inside out_dir, got {written}"
+        p = written[0]
+        assert p.resolve().is_relative_to(out_dir.resolve())
+        assert p.parent == out_dir / "2001"
+        assert ":" not in p.name and "?" not in p.name and ".." not in p.parts
 
 
 def test_t3_comment_and_c_urls_with_rewrite_ext_and_skip_same(

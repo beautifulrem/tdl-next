@@ -44,14 +44,12 @@ def test_f25_t2_no_tmp_raw_session_leak_when_invoking_extension_commands(
     )
     assert "panicked at" not in combined_cmd.lower()
 
-    res_list = runner.run(["ext", "list"], env={"TMPDIR": str(isolated_tmp)})
+    res_list = runner.run(["ext", "list"], env={"TMPDIR": str(isolated_tmp)}, check=True)
     combined_list = res_list.stdout + res_list.stderr
-    assert combined_list.strip(), "Expected non-empty output from `ext list`"
     assert "panicked at" not in combined_list.lower()
-    assert any(
-        kw in combined_list.lower()
-        for kw in ("extension", "ext", "deprecat", "migrat", "unsupported", "tdl-leak", "leak")
-    ), f"Expected extension/deprecation/migration output from `ext list`, got:\n{combined_list}"
+    assert "tdl-leak" in res_list.stdout, (
+        f"Expected legacy extension directory 'tdl-leak' in stdout, got:\n{combined_list}"
+    )
 
     assert list(isolated_tmp.iterdir()) == [], (
         f"Unexpected temp files created in TMPDIR: {list(isolated_tmp.iterdir())}"

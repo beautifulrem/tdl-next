@@ -98,11 +98,21 @@ def test_f21_t2_private_c_url_and_comment_link_parsing(
 ) -> None:
     """Private `/c/<id>/<msg>` links resolve channel `<id>` (and `?comment=` never resolves username 'c')."""
     with MultiDcMockCluster() as cluster:
+        cluster.state.channels[2001].linked_chat_id = 2003
         cluster.state.channels[2002] = MockChannel(
             id=2002,
             access_hash=333344445555,
             title="Target Channel",
             username="targetchan",
+        )
+        cluster.state.channels[2003] = MockChannel(
+            id=2003,
+            access_hash=444455556666,
+            title="Linked Discussion",
+            username="linkeddisc",
+            megagroup=True,
+            broadcast=False,
+            participants=[cluster.state.self_user],
         )
         env = bootstrap_authenticated_cluster(runner, cluster)
         seed_file(
@@ -121,7 +131,7 @@ def test_f21_t2_private_c_url_and_comment_link_parsing(
             dc_id=2,
             size=32_768,
             seed=233,
-            chat_id=2001,
+            chat_id=2003,
             msg_id=12,
             file_name="comment.bin",
             reply_to_msg_id=11,
@@ -135,13 +145,24 @@ def test_f21_t2_private_c_url_and_comment_link_parsing(
         )
         assert len(cluster.state.forwarded_messages) == 1
 
-        # Private /c/2001/11?comment=12 must NOT trigger Go tutil.go:44 bug ("c" as username).
+        # Private /c/2001/11?comment=12 resolves linked discussion 2003 and forwards msg 12
+        # without triggering Go tutil.go:44 bug ("c" as username).
+        cluster.state.audit_log.clear()
         res_comment = runner.run(
             ["forward", "--from", "https://t.me/c/2001/11?comment=12", "--to", "targetchan"],
             env=env,
+            check=True,
         )
         assert "USERNAME_NOT_OCCUPIED" not in res_comment.stderr
         assert "panicked at" not in res_comment.stderr
+        assert len(cluster.state.forwarded_messages) == 2
+        assert cluster.state.forwarded_messages[1]["source_msg_ids"] == [12]
+        assert cluster.state.forwarded_messages[1]["from_peer_id"] == 2003
+        # Only `--to targetchan` resolves a username; `/c/2001/11?comment=12` must never resolve "c".
+        resolve_count = sum(
+            1 for entry in cluster.state.audit_log if entry.rpc_name == "contacts.resolveUsername"
+        )
+        assert resolve_count == 1, f"Expected only --to username lookup, got {resolve_count}"
 
 
 def test_f21_t2_invalid_mode_and_bad_to_rejected(
