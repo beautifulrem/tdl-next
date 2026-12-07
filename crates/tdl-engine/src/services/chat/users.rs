@@ -152,7 +152,8 @@ pub(crate) async fn export_users(
     let skipped_buckets: Vec<String> = buckets
         .iter()
         .zip(skipped)
-        .filter_map(|((name, _, _), is_skipped)| is_skipped.then(|| (*name).to_string()))
+        .filter(|&(_, is_skipped)| is_skipped)
+        .map(|((name, _, _), _)| (*name).to_string())
         .collect();
 
     let [
