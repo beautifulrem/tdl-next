@@ -40,6 +40,14 @@ impl PreviousAccountPayload {
                 .map_or(true, |dto| dto.auth_keys_replaced_by(next)),
         }
     }
+
+    pub(crate) fn auth_keys_preserved_by(&self, next: &AccountCredentials) -> bool {
+        match self {
+            Self::Vault(dto) => dto.auth_keys_preserved_by(next),
+            Self::Keyring(bytes) => serde_json::from_slice::<AccountCredentialsDto>(bytes)
+                .is_ok_and(|dto| dto.auth_keys_preserved_by(next)),
+        }
+    }
 }
 
 enum PreviousServeTokenPayload {

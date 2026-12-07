@@ -1004,6 +1004,161 @@ async fn purge_namespace_and_user_switch_clean_namespace_app_metadata() {
         "replacing prior anonymous auth key with new user must clear upload_state"
     );
 
+    // (e) Same-session anonymous refresh (user_id=None, unchanged prior auth keys) preserves
+    //     existing user_id, peers, upload_idem, and upload_state.
+    storage
+        .upsert_peers(
+            &ns_b,
+            vec![CachedPeerRecord {
+                kind: PeerIdKind::User,
+                id: 4004,
+                access_hash: Some(400_499),
+                bot: Some(false),
+                is_self: Some(true),
+                username: Some("u4004".to_string()),
+                title: Some("User 4004".to_string()),
+                phone: None,
+                contacts_hash: None,
+            }],
+            1018,
+        )
+        .await
+        .expect("seed peer 4004");
+    storage
+        .save_app_metadata("upload_idem:work_2:u4004", "{\"completed\":true}", 1018)
+        .await
+        .expect("seed idem 4004");
+    storage
+        .save_app_metadata(&format!("upload_state:{}", task_b.id), "{}", 1018)
+        .await
+        .expect("seed state 4004");
+    storage
+        .save_session_split_with_proxy(
+            &secrets,
+            &ns_b,
+            &AppProfile::desktop(),
+            (None, None),
+            &make_snap(0x77),
+            1019,
+        )
+        .await
+        .expect("same-key anonymous refresh");
+    assert_eq!(
+        storage
+            .get_namespace(&ns_b)
+            .await
+            .expect("get ns")
+            .expect("ns")
+            .user_id,
+        Some(4004),
+        "same-key anonymous refresh must preserve existing user_id"
+    );
+    assert!(
+        !query_peer_rows(storage.db_path(), &ns_b).is_empty(),
+        "same-key anonymous refresh must preserve peers"
+    );
+    assert!(
+        storage
+            .get_app_metadata("upload_idem:work_2:u4004")
+            .await
+            .expect("get")
+            .is_some(),
+        "same-key anonymous refresh must preserve upload_idem"
+    );
+    assert!(
+        storage
+            .get_app_metadata(&format!("upload_state:{}", task_b.id))
+            .await
+            .expect("get")
+            .is_some(),
+        "same-key anonymous refresh must preserve upload_state"
+    );
+
+    // (f) Secretless WithoutSession import retaining user_id=Some(4004) followed by an anonymous
+    //     session save (user_id=None, no prior auth keys in SecretStore) must NOT inherit user_id,
+    //     peers, upload_idem, or upload_state.
+    let secretless_keep_uid = NamespaceBackupBundle {
+        version: BACKUP_BUNDLE_VERSION,
+        namespaces: BTreeMap::from([(
+            ns_b.to_string(),
+            NamespaceBackupEntry {
+                app_kind: "desktop".to_string(),
+                api_id: Some(2040),
+                app_hash: None,
+                proxy_password: None,
+                home_dc: 2,
+                user_id: Some(4004),
+                username: Some("u4004".to_string()),
+                first_name: Some("User".to_string()),
+                last_name: None,
+                is_bot: false,
+                dc_auth_keys_b64: BTreeMap::new(),
+                dc_endpoints: Vec::new(),
+                updates_state: None,
+                peers: vec![CachedPeerRecord {
+                    kind: PeerIdKind::User,
+                    id: 4004,
+                    access_hash: Some(400_499),
+                    bot: Some(false),
+                    is_self: Some(true),
+                    username: Some("u4004".to_string()),
+                    title: Some("User 4004".to_string()),
+                    phone: None,
+                    contacts_hash: None,
+                }],
+            },
+        )]),
+    };
+    BackupManager::import_bundle(&storage, &secrets, &secretless_keep_uid, 1020)
+        .await
+        .expect("import secretless keep uid");
+    storage
+        .save_app_metadata(&format!("upload_state:{}", task_b.id), "{}", 1021)
+        .await
+        .expect("reseed state after secretless");
+    storage
+        .save_session_split_with_proxy(
+            &secrets,
+            &ns_b,
+            &AppProfile::desktop(),
+            (None, None),
+            &make_snap(0x88),
+            1022,
+        )
+        .await
+        .expect("anonymous takeover after secretless import");
+    let after_takeover = storage
+        .get_namespace(&ns_b)
+        .await
+        .expect("get ns")
+        .expect("ns");
+    assert_eq!(
+        after_takeover.user_id, None,
+        "anonymous save without prior auth keys must not inherit prior user_id"
+    );
+    assert_eq!(after_takeover.username, None);
+    assert_eq!(after_takeover.first_name, None);
+    assert!(
+        query_peer_rows(storage.db_path(), &ns_b).is_empty(),
+        "anonymous save without prior auth keys must clear stale peers"
+    );
+    assert_eq!(
+        storage
+            .get_app_metadata("upload_idem:work_2:u4004")
+            .await
+            .expect("get"),
+        None,
+        "anonymous save without prior auth keys must clear prior user's upload_idem"
+    );
+    assert_eq!(
+        storage
+            .get_app_metadata(&format!("upload_state:{}", task_b.id))
+            .await
+            .expect("get"),
+        None,
+        "anonymous save without prior auth keys must clear upload_state"
+    );
+
     storage.shutdown().await.expect("shutdown");
 }
 

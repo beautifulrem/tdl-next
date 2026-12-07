@@ -251,19 +251,23 @@ impl BackupManager {
                 report.peers_imported += item.peers.len();
                 report.namespaces_imported.push(namespace.clone());
                 let prepared = if let Some(creds) = item.credentials {
-                    let auth_keys_replaced = match sec.store_account_returning_previous(&creds) {
-                        Ok(prev) => {
-                            let replaced = prev
-                                .as_ref()
-                                .is_some_and(|p| p.auth_keys_replaced_by(&creds));
-                            rollback_snapshots.push((namespace.clone(), prev));
-                            replaced
-                        }
-                        Err(e) => {
-                            rollback_secrets(&sec, rollback_snapshots);
-                            return Err(e);
-                        }
-                    };
+                    let (auth_keys_replaced, preserved_prior_auth_keys) =
+                        match sec.store_account_returning_previous(&creds) {
+                            Ok(prev) => {
+                                let replaced = prev
+                                    .as_ref()
+                                    .is_some_and(|p| p.auth_keys_replaced_by(&creds));
+                                let preserved = prev
+                                    .as_ref()
+                                    .is_some_and(|p| p.auth_keys_preserved_by(&creds));
+                                rollback_snapshots.push((namespace.clone(), prev));
+                                (replaced, preserved)
+                            }
+                            Err(e) => {
+                                rollback_secrets(&sec, rollback_snapshots);
+                                return Err(e);
+                            }
+                        };
                     report.sessions_imported += 1;
                     PreparedNamespaceImport::WithSession {
                         session: PreparedSessionMeta {
@@ -277,6 +281,7 @@ impl BackupManager {
                             is_bot: item.is_bot,
                             overwrite_profile_fields: true,
                             auth_keys_replaced,
+                            preserved_prior_auth_keys,
                             secret_ref: secrets.secret_ref_for(&namespace),
                             dc_endpoints: item.dc_endpoints,
                             updates_state: item.updates_state.unwrap_or_default(),

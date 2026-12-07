@@ -210,6 +210,7 @@ impl StorageHandle {
             is_bot: false,
             overwrite_profile_fields: false,
             auth_keys_replaced: false,
+            preserved_prior_auth_keys: false,
             secret_ref: secrets.secret_ref_for(namespace),
             dc_endpoints: meta.dc_endpoints,
             updates_state: meta.updates_state,
@@ -225,6 +226,9 @@ impl StorageHandle {
             prepared.auth_keys_replaced = prev_creds
                 .as_ref()
                 .is_some_and(|prev| prev.auth_keys_replaced_by(&creds));
+            prepared.preserved_prior_auth_keys = prev_creds
+                .as_ref()
+                .is_some_and(|prev| prev.auth_keys_preserved_by(&creds));
             if let Err(err) = rt.block_on(
                 storage.save_session_split_atomic(&namespace, prepared, meta.peers, now_ms),
             ) {

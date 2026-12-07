@@ -330,10 +330,15 @@ fn save_session_split_in_tx(
             let unknown_or_switched_owner = prev.user_id.is_none()
                 || session.user_id.is_none()
                 || prev.user_id != session.user_id;
-            let replaced_unknown_owner = session.auth_keys_replaced && unknown_or_switched_owner;
+            let unverified_anonymous_takeover = prev.user_id.is_some()
+                && session.user_id.is_none()
+                && !session.preserved_prior_auth_keys;
+            let replaced_unknown_owner = (session.auth_keys_replaced && unknown_or_switched_owner)
+                || unverified_anonymous_takeover;
             let purge_idem = switched_account
                 || ((session.overwrite_profile_fields || session.auth_keys_replaced)
-                    && unknown_or_switched_owner);
+                    && unknown_or_switched_owner)
+                || unverified_anonymous_takeover;
             let purge_state =
                 purge_idem || session.overwrite_profile_fields || session.auth_keys_replaced;
             let (username, first_name, last_name, is_bot) = if session.overwrite_profile_fields {
