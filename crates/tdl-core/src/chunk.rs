@@ -209,9 +209,7 @@ impl ChunkBitmap {
             }
             // Round down start to alignment boundary so protocol validation always passes.
             let mut offset = gap_start - (gap_start % align_bytes);
-            if offset < covered_up_to && covered_up_to.is_multiple_of(align_bytes) {
-                offset = covered_up_to;
-            }
+            debug_assert!(offset >= covered_up_to);
 
             while offset < gap.end {
                 if planned.len() >= MAX_PLANNED_CHUNKS {

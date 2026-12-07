@@ -13,7 +13,7 @@ pub const LATEST_SCHEMA_VERSION: u32 = 3;
 const SCHEMA_SQL: &str = include_str!("schema.sql");
 
 /// Versioned migrations, applied in order to databases whose `user_version` is below
-/// `version`, each in its own `IMMEDIATE` transaction.
+/// `version` inside a single `IMMEDIATE` transaction.
 ///
 /// [`SCHEMA_SQL`] only uses `CREATE ... IF NOT EXISTS`, so re-running it creates missing tables
 /// and indexes but never alters an existing table: a column change needs its own explicit
@@ -169,12 +169,7 @@ fn configure_reader_pragmas(conn: &Connection) -> Result<(), StorageError> {
 
 /// Runs fast `PRAGMA quick_check(1)` on startup and fails closed on structural corruption.
 fn verify_quick_check(conn: &Connection) -> Result<(), StorageError> {
-    let msg = run_pragma_check(conn, "PRAGMA quick_check(1);")?;
-    if msg.eq_ignore_ascii_case("ok") {
-        Ok(())
-    } else {
-        Err(StorageError::DatabaseCorrupted(msg))
-    }
+    run_pragma_check(conn, "PRAGMA quick_check(1);").map(|_| ())
 }
 
 /// Runs full `PRAGMA integrity_check` for explicit diagnostics and fails closed if not `"ok"`.

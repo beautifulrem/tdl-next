@@ -1517,6 +1517,37 @@ async fn claim_task_running_serializes_across_independent_storage_handles() {
         "terminal upload transition must atomically delete upload_state"
     );
 
+    // Restarting an existing row must preserve SQLite's `created_at_ms` in the returned task.
+    let mut restart_seed = seed.clone();
+    restart_seed.created_at_ms = 999;
+    let restarted = handle_b
+        .claim_task_running(tdl_storage::TaskClaimSpec {
+            task: restart_seed,
+            restart: true,
+            precondition: tdl_storage::TaskClaimPrecondition::Any,
+            part_header_crc32: None,
+            metadata_update: None,
+            now_ms: 300,
+        })
+        .await
+        .expect("restart claim");
+    let tdl_storage::TaskClaimOutcome::Claimed {
+        task: restarted, ..
+    } = restarted
+    else {
+        panic!("expected Claimed on restart, got {restarted:?}");
+    };
+    let fetched_after_restart = handle_a
+        .get_task(task_id)
+        .await
+        .expect("get after restart")
+        .expect("row");
+    assert_eq!(
+        restarted.created_at_ms, seed.created_at_ms,
+        "restart claim must preserve original created_at_ms"
+    );
+    assert_eq!(*restarted, fetched_after_restart);
+
     handle_b.shutdown().await.expect("shutdown B");
     handle_a.shutdown().await.expect("shutdown A");
 }

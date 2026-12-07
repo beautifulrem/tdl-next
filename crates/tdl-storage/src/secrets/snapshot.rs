@@ -3,8 +3,8 @@ use std::net::{Ipv4Addr, Ipv6Addr, SocketAddrV4, SocketAddrV6};
 
 use tdl_core::{AppProfile, Namespace};
 use tdl_protocol::{
-    PeerIdKind, SessionSnapshot, SnapshotDcOption, SnapshotPeer, SnapshotUpdatesState,
-    decode_hex_256, encode_hex_lower,
+    SessionSnapshot, SnapshotDcOption, SnapshotPeer, SnapshotUpdatesState, decode_hex_256,
+    encode_hex_lower,
 };
 use zeroize::Zeroizing;
 
@@ -195,12 +195,7 @@ fn rehydrate_session_snapshot(
     let peers = meta
         .peers
         .into_iter()
-        .filter(|p| {
-            matches!(
-                p.kind,
-                PeerIdKind::User | PeerIdKind::Chat | PeerIdKind::Channel
-            ) && !(p.id == 0 && p.access_hash.is_none() && p.contacts_hash.is_some())
-        })
+        .filter(|p| !(p.id == 0 && p.access_hash.is_none() && p.contacts_hash.is_some()))
         .map(|p| SnapshotPeer {
             id: p.id,
             kind: p.kind,

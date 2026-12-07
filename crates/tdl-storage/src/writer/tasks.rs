@@ -173,16 +173,15 @@ pub(crate) fn claim_task_running_tx(
                     TaskClaimPrecondition::Matches { .. } => {}
                 }
             }
+            let mut task = spec.task;
+            task.created_at_ms = existing.created_at_ms;
             if spec.restart {
-                let mut task = spec.task;
                 task.state = TransferState::Queued;
                 task.transition_to(TransferState::Running, spec.now_ms)?;
                 task.last_error = None;
                 (TransferState::Queued, task)
             } else {
                 let prev = existing.state;
-                let mut task = spec.task;
-                task.created_at_ms = existing.created_at_ms;
                 task.attempt = existing.attempt;
                 task.state = prev;
                 if prev == TransferState::Failed {
