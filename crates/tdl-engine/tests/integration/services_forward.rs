@@ -946,3 +946,182 @@ async fn clone_protected_document_album_sets_force_file() {
     engine.shutdown().await.expect("shutdown");
     backend.shutdown().await;
 }
+
+#[tokio::test]
+async fn drop_captions_in_clone_mode_preserves_plain_text_and_strips_media_captions() {
+    let cluster = MockTelegramCluster::start().await;
+    cluster
+        .seed_channel(MockChannelSpec {
+            id: 4301,
+            access_hash: 430_101,
+            title: "Drop Cap Open Src".into(),
+            username: Some("dropcap_open_src".into()),
+            broadcast: true,
+            megagroup: false,
+            forum: false,
+            noforwards: false,
+            photo_id: None,
+        })
+        .await;
+    cluster
+        .seed_channel(MockChannelSpec {
+            id: 4302,
+            access_hash: 430_202,
+            title: "Drop Cap Protected Src".into(),
+            username: Some("dropcap_prot_src".into()),
+            broadcast: true,
+            megagroup: false,
+            forum: false,
+            noforwards: true,
+            photo_id: None,
+        })
+        .await;
+    cluster
+        .seed_channel(MockChannelSpec {
+            id: 4303,
+            access_hash: 430_303,
+            title: "Drop Cap Dest".into(),
+            username: Some("dropcap_dest".into()),
+            broadcast: true,
+            megagroup: false,
+            forum: false,
+            noforwards: false,
+            photo_id: None,
+        })
+        .await;
+    cluster
+        .seed_file(8301, MockTelegramCluster::deterministic_bytes(4096, 0x55))
+        .await;
+
+    // Open source: 1 plain text message + 1 captioned media message.
+    cluster
+        .seed_message_rich(
+            MockMessageSpec {
+                id: 1,
+                peer_id: 4301,
+                grouped_id: None,
+                text: "plain text must survive".into(),
+                file_id: 0,
+                file_name: String::new(),
+                dc_id: 1,
+                file_ref: Vec::new(),
+            },
+            MockMessageExtras {
+                has_media: false,
+                ..Default::default()
+            },
+        )
+        .await;
+    cluster
+        .seed_message(MockMessageSpec {
+            id: 2,
+            peer_id: 4301,
+            grouped_id: None,
+            text: "media caption must drop".into(),
+            file_id: 8301,
+            file_name: "clip.bin".into(),
+            dc_id: 1,
+            file_ref: vec![0x31, 0x32],
+        })
+        .await;
+
+    // Protected source: 1 plain text message + 1 captioned media message (exercises staged fallback).
+    cluster
+        .seed_message_rich(
+            MockMessageSpec {
+                id: 1,
+                peer_id: 4302,
+                grouped_id: None,
+                text: "protected plain text must survive".into(),
+                file_id: 0,
+                file_name: String::new(),
+                dc_id: 1,
+                file_ref: Vec::new(),
+            },
+            MockMessageExtras {
+                has_media: false,
+                noforwards: true,
+                ..Default::default()
+            },
+        )
+        .await;
+    cluster
+        .seed_message_rich(
+            MockMessageSpec {
+                id: 2,
+                peer_id: 4302,
+                grouped_id: None,
+                text: "protected media caption must drop".into(),
+                file_id: 8301,
+                file_name: "secret.bin".into(),
+                dc_id: 1,
+                file_ref: vec![0x33, 0x34],
+            },
+            MockMessageExtras {
+                noforwards: true,
+                ..Default::default()
+            },
+        )
+        .await;
+
+    let (_tmp, engine, backend) = setup_engine(&cluster, AppConfig::default()).await;
+
+    // 1. Explicit Clone mode with drop_captions=true.
+    let res_clone = engine
+        .submit_forward(
+            ForwardOptions {
+                from: vec![
+                    "https://t.me/c/4301/1".to_string(),
+                    "https://t.me/c/4301/2".to_string(),
+                ],
+                to: Some("dropcap_dest".to_string()),
+                mode: ForwardMode::Clone,
+                drop_captions: true,
+                ..Default::default()
+            },
+            engine.cancel_token(),
+        )
+        .await
+        .expect("clone forward with drop_captions");
+    assert_eq!(res_clone.cloned_count, 2);
+
+    let sent = cluster.sent_records().await;
+    assert_eq!(sent.len(), 2);
+    assert_eq!(sent[0].rpc_name, "messages.sendMessage");
+    assert_eq!(sent[0].message.as_deref(), Some("plain text must survive"));
+    assert_eq!(sent[1].rpc_name, "messages.sendMedia");
+    assert_eq!(sent[1].message.as_deref(), Some(""));
+
+    // 2. Direct mode falling back to Clone for protected channel with drop_captions=true.
+    cluster.clear_sent_records().await;
+    let res_fallback = engine
+        .submit_forward(
+            ForwardOptions {
+                from: vec![
+                    "https://t.me/c/4302/1".to_string(),
+                    "https://t.me/c/4302/2".to_string(),
+                ],
+                to: Some("dropcap_dest".to_string()),
+                mode: ForwardMode::Direct,
+                drop_captions: true,
+                ..Default::default()
+            },
+            engine.cancel_token(),
+        )
+        .await
+        .expect("protected fallback forward with drop_captions");
+    assert_eq!(res_fallback.cloned_count, 2);
+
+    let sent = cluster.sent_records().await;
+    assert_eq!(sent.len(), 2);
+    assert_eq!(sent[0].rpc_name, "messages.sendMessage");
+    assert_eq!(
+        sent[0].message.as_deref(),
+        Some("protected plain text must survive")
+    );
+    assert_eq!(sent[1].rpc_name, "messages.sendMedia");
+    assert_eq!(sent[1].message.as_deref(), Some(""));
+
+    engine.shutdown().await.expect("shutdown");
+    backend.shutdown().await;
+}

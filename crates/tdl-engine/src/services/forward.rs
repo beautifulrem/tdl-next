@@ -367,7 +367,8 @@ async fn clone_text_messages(
     let mut sent_ids = Vec::new();
     let mut cloned_count = 0usize;
     for m in unit.msgs.iter().filter(|m| m.media.is_none()) {
-        let (text, entities) = resolve_cloned_text(m, target.edited_caption, opts.drop_captions);
+        // `--drop-captions` only strips media captions, matching MTProto `drop_media_captions`.
+        let (text, entities) = resolve_cloned_text(m, target.edited_caption, false);
         if text.is_empty() {
             engine.bus().emit(EngineEvent::LogNotice {
                 level: NoticeLevel::Warn,
