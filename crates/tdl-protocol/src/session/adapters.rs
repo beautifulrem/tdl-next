@@ -70,6 +70,9 @@ impl Session for GrammersSessionAdapter {
     }
 
     fn set_dc_option(&self, dc_option: &DcOption) -> BoxFuture<'_, Result<(), Self::Error>> {
+        if dc_option.id <= 0 {
+            return Box::pin(async { Ok(()) });
+        }
         let mut merged = dc_option.clone();
         Box::pin(async move {
             let mut guard = write_state(&self.inner)?;
@@ -211,6 +214,9 @@ impl Session for MediaLaneSession {
 
     fn set_dc_option(&self, dc_option: &DcOption) -> BoxFuture<'_, Result<(), Self::Error>> {
         let dc_id = dc_option.id;
+        if dc_id <= 0 {
+            return Box::pin(async { Ok(()) });
+        }
         let auth_key = dc_option.auth_key;
         let incoming = dc_option.clone();
         let separate = self.separate_media_key;
@@ -725,5 +731,114 @@ mod tests {
             Some("198.51.100.22:443".parse().expect("plain cdn 206"))
         );
         assert!(!t3.cdn_v6.contains_key(&206));
+    }
+
+    #[tokio::test]
+    async fn rejects_invalid_primary_endpoints_and_non_positive_dc_ids() {
+        let session = TdlSession::new(2);
+        let valid_v4: SocketAddr = "198.51.100.42:443".parse().expect("valid v4");
+        let orig_key = [0x11u8; 256];
+        let updated_key = [0x22u8; 256];
+        session.set_dc_endpoint(2, valid_v4, Some(orig_key), false, false);
+
+        // Invalid primary addresses must not clobber valid endpoints or install bad overrides,
+        // while still allowing an optional auth_key update on an existing entry.
+        for bad in [
+            "0.0.0.0:0",
+            "0.0.0.0:443",
+            "127.0.0.1:0",
+            "[::]:0",
+            "[::]:443",
+            "[::ffff:0.0.0.0]:443",
+        ] {
+            let addr: SocketAddr = bad.parse().expect("bad addr");
+            session.set_dc_endpoint(2, addr, None, false, false);
+            assert_eq!(
+                session.dc_endpoint_table().primary_addr(2, false),
+                Some(valid_v4)
+            );
+            let (s4, s6) = split_v4_v6(addr);
+            assert!(!super::super::is_valid_v4(s4) && !super::super::is_valid_v6(s6));
+        }
+        session.set_dc_endpoint(
+            2,
+            "0.0.0.0:0".parse().expect("z"),
+            Some(updated_key),
+            false,
+            false,
+        );
+        assert_eq!(session.auth_key(2), Some(updated_key));
+        assert_eq!(
+            session.dc_endpoint_table().primary_addr(2, false),
+            Some(valid_v4)
+        );
+
+        // Non-positive DC IDs must be ignored across set_dc_endpoint, absorb_dc_options,
+        // set_dc_option, and snapshot unpacking (no -dc_id collision or i32::MIN aliasing).
+        for bad_dc in [0, -2, i32::MIN] {
+            session.set_dc_endpoint(bad_dc, valid_v4, Some(orig_key), false, false);
+            session.set_dc_endpoint(bad_dc, valid_v4, None, true, false);
+            session.set_dc_endpoint(bad_dc, valid_v4, None, false, true);
+            session.absorb_dc_options(&[super::super::DcOptionInfo {
+                id: bad_dc,
+                addr: valid_v4,
+                media_only: true,
+                tcpo_only: false,
+                cdn: false,
+                is_static: true,
+            }]);
+            session
+                .adapter()
+                .set_dc_option(&DcOption {
+                    id: bad_dc,
+                    ipv4: "198.51.100.99:443".parse().expect("v4"),
+                    ipv6: "[::]:0".parse().expect("v6"),
+                    auth_key: None,
+                })
+                .await
+                .expect("set_dc_option");
+        }
+        let t = session.dc_endpoint_table();
+        assert!(!t.primary_v4.contains_key(&0) && !t.primary_v4.contains_key(&-2));
+        assert!(!t.media_only_v4.contains_key(&0) && !t.media_only_v4.contains_key(&-2));
+        assert!(!t.cdn_v4.contains_key(&0) && !t.cdn_v4.contains_key(&-2));
+
+        let mut snap = session.export_snapshot();
+        let good_media: SocketAddr = "198.51.100.50:443".parse().expect("good media");
+        let neg_media: SocketAddr = "198.51.100.51:443".parse().expect("neg media");
+        snap.media_only_endpoints.insert(2, good_media);
+        snap.media_only_endpoints.insert(-2, neg_media);
+        snap.media_only_endpoints.insert(0, neg_media);
+        snap.media_only_endpoints.insert(i32::MIN, neg_media);
+        let restored = TdlSession::from_snapshot(snap);
+        let t2 = restored.dc_endpoint_table();
+        assert_eq!(t2.preferred_media_addr(2, false), Some((good_media, true)));
+        assert!(!t2.media_only_v4.contains_key(&0));
+        assert!(!t2.media_only_v4.contains_key(&i32::MAX));
+
+        // GrammersBackend::connect must fail closed on invalid endpoint_override without mutating session.
+        let cfg_bad_dc = crate::BackendConfig {
+            endpoint_override: Some((0, valid_v4)),
+            ..crate::BackendConfig::default()
+        };
+        let err = crate::GrammersBackend::connect(Arc::new(TdlSession::new(2)), cfg_bad_dc)
+            .await
+            .expect_err("dc_id=0 override must fail closed");
+        assert!(
+            matches!(err, crate::ProtocolError::InvalidInput(_)),
+            "got {err:?}"
+        );
+
+        let cfg_bad_addr = crate::BackendConfig {
+            endpoint_override: Some((2, "0.0.0.0:0".parse().expect("zero"))),
+            ..crate::BackendConfig::default()
+        };
+        let err = crate::GrammersBackend::connect(Arc::new(TdlSession::new(2)), cfg_bad_addr)
+            .await
+            .expect_err("0.0.0.0:0 override must fail closed");
+        assert!(
+            matches!(err, crate::ProtocolError::InvalidInput(_)),
+            "got {err:?}"
+        );
     }
 }

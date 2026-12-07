@@ -113,6 +113,9 @@ impl TdlSession {
         media_only: bool,
         cdn: bool,
     ) {
+        if dc_id <= 0 {
+            return;
+        }
         let mut guard = self.write_state();
         if cdn {
             let Some(addr) = normalize_socket_addr(addr) else {
@@ -139,6 +142,14 @@ impl TdlSession {
             return;
         }
 
+        let Some(addr) = normalize_socket_addr(addr) else {
+            if let Some(key) = auth_key
+                && let Some(existing) = guard.data.dc_options.get_mut(&dc_id)
+            {
+                existing.auth_key = Some(key);
+            }
+            return;
+        };
         let (ipv4, ipv6) = split_v4_v6(addr);
         let existing_key = guard.data.dc_options.get(&dc_id).and_then(|d| d.auth_key);
         guard.data.dc_options.insert(
@@ -376,7 +387,7 @@ impl TdlSession {
         let mut cdn_v6 = HashMap::new();
         let mut media_only_v4 = HashMap::new();
         let mut media_only_v6 = HashMap::new();
-        for opt in parsed.iter().filter(|opt| !opt.tcpo_only) {
+        for opt in parsed.iter().filter(|opt| !opt.tcpo_only && opt.id > 0) {
             let Some(addr) = normalize_socket_addr(opt.addr) else {
                 continue;
             };
@@ -437,7 +448,8 @@ impl TdlSession {
 pub(crate) fn extract_dc_options(config: &tl::types::Config) -> Vec<DcOptionInfo> {
     let mut out = Vec::new();
     for tl::enums::DcOption::Option(opt) in &config.dc_options {
-        if let Ok(ip) = opt.ip_address.parse::<IpAddr>()
+        if opt.id > 0
+            && let Ok(ip) = opt.ip_address.parse::<IpAddr>()
             && let Ok(port) = u16::try_from(opt.port)
             && let Some(addr) = normalize_socket_addr(SocketAddr::new(ip, port))
         {
@@ -456,7 +468,7 @@ pub(crate) fn extract_dc_options(config: &tl::types::Config) -> Vec<DcOptionInfo
 
 /// Validates a DC socket address (non-zero port, non-unspecified IP) and unwraps IPv4-mapped IPv6
 /// (`::ffff:a.b.c.d`) to plain `SocketAddr::V4` so IPv4 endpoints never land in `*_v6` tables.
-pub(super) fn normalize_socket_addr(addr: SocketAddr) -> Option<SocketAddr> {
+pub(crate) fn normalize_socket_addr(addr: SocketAddr) -> Option<SocketAddr> {
     match addr {
         SocketAddr::V4(v4) => is_valid_v4(v4).then_some(SocketAddr::V4(v4)),
         SocketAddr::V6(v6) => {
@@ -486,33 +498,16 @@ pub(super) fn is_valid_v6(addr: SocketAddrV6) -> bool {
 }
 
 pub(super) fn split_v4_v6(addr: SocketAddr) -> (SocketAddrV4, SocketAddrV6) {
-    match addr {
-        SocketAddr::V4(v4) => (
+    match normalize_socket_addr(addr) {
+        Some(SocketAddr::V4(v4)) => (
             v4,
-            if is_valid_v4(v4) {
-                SocketAddrV6::new(v4.ip().to_ipv6_mapped(), v4.port(), 0, 0)
-            } else {
-                SocketAddrV6::new(Ipv6Addr::UNSPECIFIED, 0, 0, 0)
-            },
+            SocketAddrV6::new(v4.ip().to_ipv6_mapped(), v4.port(), 0, 0),
         ),
-        SocketAddr::V6(v6) => {
-            if let Some(v4_ip) = v6.ip().to_ipv4_mapped() {
-                let v4 = SocketAddrV4::new(v4_ip, v6.port());
-                if is_valid_v4(v4) {
-                    (
-                        v4,
-                        SocketAddrV6::new(v4_ip.to_ipv6_mapped(), v6.port(), 0, 0),
-                    )
-                } else {
-                    (
-                        SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, 0),
-                        SocketAddrV6::new(Ipv6Addr::UNSPECIFIED, 0, 0, 0),
-                    )
-                }
-            } else {
-                (SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, 0), v6)
-            }
-        }
+        Some(SocketAddr::V6(v6)) => (SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, 0), v6),
+        None => (
+            SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, 0),
+            SocketAddrV6::new(Ipv6Addr::UNSPECIFIED, 0, 0, 0),
+        ),
     }
 }
 

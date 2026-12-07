@@ -88,25 +88,28 @@ fn unpack_dual_stack_endpoints(
 ) -> (HashMap<i32, SocketAddr>, HashMap<i32, SocketAddr>) {
     let mut v4 = HashMap::new();
     let mut v6 = HashMap::new();
-    let mut mapped_v4 = Vec::new();
+    let mut fallback_v4 = Vec::new();
     for (dc_id, raw_addr) in packed {
+        if dc_id == 0 || dc_id == i32::MIN {
+            continue;
+        }
         let Some(addr) = normalize_socket_addr(raw_addr) else {
             continue;
         };
-        let real_dc = dc_id.saturating_abs();
+        let real_dc = dc_id.abs();
         match (raw_addr, addr) {
             (_, SocketAddr::V6(_)) => {
                 v6.insert(real_dc, addr);
             }
-            (SocketAddr::V4(_), SocketAddr::V4(_)) => {
+            (SocketAddr::V4(_), SocketAddr::V4(_)) if dc_id > 0 => {
                 v4.insert(real_dc, addr);
             }
-            (SocketAddr::V6(_), SocketAddr::V4(_)) => {
-                mapped_v4.push((real_dc, addr));
+            (_, SocketAddr::V4(_)) => {
+                fallback_v4.push((real_dc, addr));
             }
         }
     }
-    for (real_dc, addr) in mapped_v4 {
+    for (real_dc, addr) in fallback_v4 {
         v4.entry(real_dc).or_insert(addr);
     }
     (v4, v6)
@@ -152,6 +155,9 @@ impl TdlSession {
         };
         let mut seen_addr_dcs: HashSet<i32> = HashSet::new();
         for dc in snapshot.dc_options {
+            if dc.id <= 0 {
+                continue;
+            }
             let auth_key = dc
                 .auth_key_hex
                 .as_deref()

@@ -127,6 +127,16 @@ impl GrammersBackend {
             .map(Arc::new);
 
         if let Some((dc_id, addr)) = config.endpoint_override {
+            if dc_id <= 0 {
+                return Err(ProtocolError::InvalidInput(format!(
+                    "endpoint override DC id must be positive, got {dc_id}"
+                )));
+            }
+            let Some(addr) = crate::session::normalize_socket_addr(addr) else {
+                return Err(ProtocolError::InvalidInput(format!(
+                    "endpoint override address must have a non-zero port and non-unspecified IP, got {addr}"
+                )));
+            };
             session.clear_unauthed_default_endpoints();
             session.set_dc_endpoint(dc_id, addr, None, false, false);
             if !session.has_auth_key(session.home_dc_id()) {
