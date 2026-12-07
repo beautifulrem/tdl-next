@@ -140,10 +140,28 @@ pub(crate) async fn submit_forward(
     };
 
     let record_dry_run = |summary: &mut ForwardSummary, unit: &ForwardUnit, mode| {
-        summary.dry_run_count += unit.msgs.len();
+        let message_ids: Vec<i32> = if mode == ForwardMode::Clone {
+            unit.msgs
+                .iter()
+                .filter_map(|m| {
+                    if m.media.is_none() && m.text.is_empty() {
+                        emit_skip_empty_clone_notice(engine, unit.from_peer.id, m.id);
+                        None
+                    } else {
+                        Some(m.id)
+                    }
+                })
+                .collect()
+        } else {
+            unit.msgs.iter().map(|m| m.id).collect()
+        };
+        if message_ids.is_empty() {
+            return;
+        }
+        summary.dry_run_count += message_ids.len();
         summary.dry_run_items.push(ForwardDryRunItem {
             from_peer_id: unit.from_peer.id,
-            message_ids: unit.msgs.iter().map(|m| m.id).collect(),
+            message_ids,
             to_peer_id: target_peer.id,
             to_peer_label: to_peer_label.clone(),
             topic_id,
@@ -360,6 +378,16 @@ async fn clone_unit(
     Ok((sent_ids, text_cloned_count + media_msgs.len()))
 }
 
+fn emit_skip_empty_clone_notice(engine: &EngineHandle, from_peer_id: i64, msg_id: i32) {
+    engine.bus().emit(EngineEvent::LogNotice {
+        level: NoticeLevel::Warn,
+        task_id: None,
+        message: format!(
+            "skipping unsupported empty/service message {from_peer_id}/{msg_id} during clone"
+        ),
+    });
+}
+
 async fn clone_text_messages(
     engine: &EngineHandle,
     opts: &ForwardOptions,
@@ -371,14 +399,7 @@ async fn clone_text_messages(
     let mut cloned_count = 0usize;
     for m in unit.msgs.iter().filter(|m| m.media.is_none()) {
         if m.text.is_empty() {
-            engine.bus().emit(EngineEvent::LogNotice {
-                level: NoticeLevel::Warn,
-                task_id: None,
-                message: format!(
-                    "skipping unsupported empty/service message {}/{} during clone",
-                    unit.from_peer.id, m.id
-                ),
-            });
+            emit_skip_empty_clone_notice(engine, unit.from_peer.id, m.id);
             continue;
         }
         // `--drop-captions` only strips media captions, matching MTProto `drop_media_captions`.

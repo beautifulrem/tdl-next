@@ -1197,7 +1197,46 @@ async fn forward_edit_skips_empty_unsupported_messages_and_ignores_tag_only_html
 
     let (_tmp, engine, backend) = setup_engine(&cluster, AppConfig::default()).await;
 
-    // 1. `--edit` must NOT fabricate a text message for an empty/unsupported message.
+    // 1a. `--dry-run` in Clone mode must match live clone and skip empty/unsupported messages.
+    let dry_res = engine
+        .submit_forward(
+            ForwardOptions {
+                from: vec![
+                    "https://t.me/c/4401/1".to_string(),
+                    "https://t.me/c/4401/2".to_string(),
+                ],
+                to: Some("edit_edge_dest".to_string()),
+                edit: Some("<b>edited</b>".to_string()),
+                dry_run: true,
+                ..Default::default()
+            },
+            engine.cancel_token(),
+        )
+        .await
+        .expect("dry-run forward with --edit");
+    assert_eq!(dry_res.dry_run_count, 1);
+    assert_eq!(dry_res.dry_run_items.len(), 1);
+    assert_eq!(dry_res.dry_run_items[0].message_ids, vec![2]);
+    assert_eq!(dry_res.dry_run_items[0].mode, ForwardMode::Clone);
+
+    let dry_only_empty = engine
+        .submit_forward(
+            ForwardOptions {
+                from: vec!["https://t.me/c/4401/1".to_string()],
+                to: Some("edit_edge_dest".to_string()),
+                mode: ForwardMode::Clone,
+                dry_run: true,
+                ..Default::default()
+            },
+            engine.cancel_token(),
+        )
+        .await
+        .expect("dry-run clone of only empty message");
+    assert_eq!(dry_only_empty.dry_run_count, 0);
+    assert!(dry_only_empty.dry_run_items.is_empty());
+    assert!(cluster.sent_records().await.is_empty());
+
+    // 1b. `--edit` must NOT fabricate a text message for an empty/unsupported message.
     let res = engine
         .submit_forward(
             ForwardOptions {
