@@ -163,6 +163,8 @@ class TdlRunner:
                 os.killpg(proc.pid, signal.SIGKILL)
             except ProcessLookupError:
                 pass
+            except PermissionError:
+                proc.kill()
             stdout_b, stderr_b = proc.communicate(timeout=5.0)
 
         duration = time.monotonic() - t0

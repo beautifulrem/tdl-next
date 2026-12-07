@@ -404,20 +404,23 @@ class ServeHandle:
 
     def close(self, *, allow_timeout: bool = False) -> CliResult | None:
         if self.proc is not None:
-            for stream in (self.proc.stdout, self.proc.stderr):
+            proc = self.proc
+            for stream in (proc.stdout, proc.stderr):
                 if stream is not None:
                     try:
                         os.set_blocking(stream.fileno(), True)
                     except OSError:
                         pass
-            self.result = self.runner.kill_and_collect(
-                self.proc,
-                sig=signal.SIGTERM,
-                timeout=5.0,
-                allow_timeout=allow_timeout,
-            )
-            self.proc = None
+            try:
+                self.result = self.runner.kill_and_collect(
+                    proc,
+                    sig=signal.SIGTERM,
+                    timeout=5.0,
+                    allow_timeout=allow_timeout,
+                )
+            finally:
+                self.proc = None
         return self.result
 
     def __exit__(self, *exc: object) -> None:
-        self.close()
+        self.close(allow_timeout=exc[0] is not None)
