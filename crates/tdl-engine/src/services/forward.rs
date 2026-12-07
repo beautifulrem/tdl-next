@@ -546,24 +546,31 @@ async fn clone_media_via_staging(
 
     let res: Result<(), EngineError> = async {
         for (chunk_offset, chunk) in media_msgs.chunks(MAX_GROUP_SIZE).enumerate() {
+            let in_album = chunk.len() > 1;
             let mut descriptors = Vec::with_capacity(chunk.len());
             for (local_idx, m) in chunk.iter().enumerate() {
                 if cancel.is_cancelled() {
                     return Err(EngineError::Canceled);
                 }
                 let idx = start_index + chunk_offset * MAX_GROUP_SIZE + local_idx;
-                descriptors.push(
-                    stage_and_upload_item(
-                        engine,
-                        opts,
-                        m,
-                        idx,
-                        staging.path(),
-                        target.edited_caption,
-                        cancel,
-                    )
-                    .await?,
-                );
+                let mut desc = stage_and_upload_item(
+                    engine,
+                    opts,
+                    m,
+                    idx,
+                    staging.path(),
+                    target.edited_caption,
+                    cancel,
+                )
+                .await?;
+                if in_album
+                    && !desc.is_photo
+                    && desc.video_meta.is_none()
+                    && desc.audio_meta.is_none()
+                {
+                    desc.force_file = true;
+                }
+                descriptors.push(desc);
             }
             consolidate_album_captions(&mut descriptors, |d| {
                 (&mut d.caption, &mut d.caption_entities)

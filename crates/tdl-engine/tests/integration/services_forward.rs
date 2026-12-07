@@ -856,3 +856,93 @@ async fn canceling_a_clone_forward_mid_upload_leaves_no_resumable_upload() {
     engine.shutdown().await.expect("shutdown");
     backend.shutdown().await;
 }
+
+#[tokio::test]
+async fn clone_protected_document_album_sets_force_file() {
+    let cluster = MockTelegramCluster::start().await;
+    cluster
+        .seed_channel(MockChannelSpec {
+            id: 4201,
+            access_hash: 420_101,
+            title: "Protected Album Src".into(),
+            username: Some("prot_album_src".into()),
+            broadcast: true,
+            megagroup: false,
+            forum: false,
+            noforwards: true,
+            photo_id: None,
+        })
+        .await;
+    cluster
+        .seed_channel(MockChannelSpec {
+            id: 4202,
+            access_hash: 420_202,
+            title: "Protected Album Dest".into(),
+            username: Some("prot_album_dest".into()),
+            broadcast: true,
+            megagroup: false,
+            forum: false,
+            noforwards: false,
+            photo_id: None,
+        })
+        .await;
+    cluster
+        .seed_file(8201, MockTelegramCluster::deterministic_bytes(8192, 0xA1))
+        .await;
+    cluster
+        .seed_file(8202, MockTelegramCluster::deterministic_bytes(8192, 0xA2))
+        .await;
+    for (msg_id, file_id, name) in [(1, 8201, "doc_a.png"), (2, 8202, "doc_b.pdf")] {
+        cluster
+            .seed_message_rich(
+                MockMessageSpec {
+                    id: msg_id,
+                    peer_id: 4201,
+                    grouped_id: Some(77_700),
+                    text: if msg_id == 1 {
+                        "album caption".into()
+                    } else {
+                        String::new()
+                    },
+                    file_id,
+                    file_name: name.into(),
+                    dc_id: 1,
+                    file_ref: vec![0x42, msg_id as u8],
+                },
+                MockMessageExtras {
+                    noforwards: true,
+                    ..Default::default()
+                },
+            )
+            .await;
+    }
+
+    let (_tmp, engine, backend) = setup_engine(&cluster, AppConfig::default()).await;
+    let res = engine
+        .submit_forward(
+            ForwardOptions {
+                from: vec![
+                    "https://t.me/c/4201/1".to_string(),
+                    "https://t.me/c/4201/2".to_string(),
+                ],
+                to: Some("prot_album_dest".to_string()),
+                mode: ForwardMode::Clone,
+                ..Default::default()
+            },
+            engine.cancel_token(),
+        )
+        .await
+        .expect("staged clone of protected document album");
+    assert_eq!(res.cloned_count, 2);
+
+    let sent = cluster.sent_records().await;
+    assert_eq!(sent.len(), 1, "album must be sent as one multi-media batch");
+    assert_eq!(sent[0].msg_ids.len(), 2);
+    assert!(
+        sent[0].force_file,
+        "staged document album must set force_file=true so Telegram does not reclassify documents"
+    );
+
+    engine.shutdown().await.expect("shutdown");
+    backend.shutdown().await;
+}

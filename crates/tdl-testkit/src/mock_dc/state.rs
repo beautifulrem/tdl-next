@@ -115,6 +115,15 @@ pub(super) fn update_max(target: &AtomicUsize, val: usize) {
     }
 }
 
+#[derive(Debug, Clone, Copy, Default)]
+pub(super) struct UploadedMediaFlags {
+    pub(super) has_thumb: bool,
+    pub(super) nosound_video: bool,
+    pub(super) force_file: bool,
+    pub(super) has_video_meta: bool,
+    pub(super) has_audio_meta: bool,
+}
+
 pub(super) struct MockClusterShared {
     pub(super) dc1_addr: SocketAddr,
     pub(super) dc1_media_addr: SocketAddr,
@@ -150,6 +159,8 @@ pub(super) struct MockClusterShared {
     pub(super) sent_records: Mutex<Vec<MockSentRecord>>,
     pub(super) uploaded_parts: Mutex<HashMap<i64, HashMap<i32, Vec<u8>>>>,
     pub(super) uploaded_big_flags: Mutex<HashMap<i64, bool>>,
+    pub(super) next_uploaded_media_id: AtomicI64,
+    pub(super) uploaded_media_flags: Mutex<HashMap<i64, UploadedMediaFlags>>,
     pub(super) exported_auths: Mutex<HashMap<i64, Vec<u8>>>,
     pub(super) fresh_file_ref: RwLock<Vec<u8>>,
     pub(super) faults: FaultScript,
@@ -216,6 +227,8 @@ impl MockClusterShared {
             sent_records: Mutex::new(Vec::new()),
             uploaded_parts: Mutex::new(HashMap::new()),
             uploaded_big_flags: Mutex::new(HashMap::new()),
+            next_uploaded_media_id: AtomicI64::new(9_000_000_002),
+            uploaded_media_flags: Mutex::new(HashMap::new()),
             exported_auths: Mutex::new(HashMap::new()),
             fresh_file_ref: RwLock::new(vec![0xaa, 0xbb, 0xcc, 0xdd]),
             faults,
@@ -446,6 +459,9 @@ impl MockClusterShared {
         self.sent_records.lock().await.clear();
         self.uploaded_parts.lock().await.clear();
         self.uploaded_big_flags.lock().await.clear();
+        self.uploaded_media_flags.lock().await.clear();
+        self.next_uploaded_media_id
+            .store(9_000_000_002, Ordering::Release);
         self.exported_auths.lock().await.clear();
         *self.fresh_file_ref.write().await = vec![0xaa, 0xbb, 0xcc, 0xdd];
         self.faults.clear_rules(true).await;

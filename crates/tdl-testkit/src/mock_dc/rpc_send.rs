@@ -6,7 +6,7 @@ use grammers_tl_types::{self as tl, Cursor, Identifiable, Serializable};
 use crate::crypto_server::{encode_rpc_error, encode_rpc_result};
 
 use super::faults::format_flood_wait_message;
-use super::state::MockClusterShared;
+use super::state::{MockClusterShared, UploadedMediaFlags};
 use super::transport::RpcDispatchOutcome;
 use super::types::{MockSentEntity, MockSentRecord};
 
@@ -39,6 +39,21 @@ pub(super) async fn try_dispatch_send(
                     })
                 }
                 tl::enums::InputMedia::UploadedDocument(_) => {
+                    let (has_thumb, nosound_video, force_file, has_video_meta, has_audio_meta, _) =
+                        inspect_tl_input_media(&req.media);
+                    let doc_id = shared
+                        .next_uploaded_media_id
+                        .fetch_add(1, Ordering::Relaxed);
+                    shared.uploaded_media_flags.lock().await.insert(
+                        doc_id,
+                        UploadedMediaFlags {
+                            has_thumb,
+                            nosound_video,
+                            force_file,
+                            has_video_meta,
+                            has_audio_meta,
+                        },
+                    );
                     tl::enums::MessageMedia::Document(tl::types::MessageMediaDocument {
                         nopremium: false,
                         spoiler: false,
@@ -46,7 +61,7 @@ pub(super) async fn try_dispatch_send(
                         round: false,
                         voice: false,
                         document: Some(tl::enums::Document::Document(tl::types::Document {
-                            id: 9_000_000_002,
+                            id: doc_id,
                             access_hash: 1,
                             file_reference: vec![1, 2, 3],
                             date: 1_700_000_000,
@@ -193,6 +208,7 @@ pub(super) async fn try_dispatch_send(
             let mut album_captions = Vec::with_capacity(req.multi_media.len());
             let mut album_media_kinds = Vec::with_capacity(req.multi_media.len());
             let mut album_entities = Vec::with_capacity(req.multi_media.len());
+            let uploaded_flags = shared.uploaded_media_flags.lock().await;
             for item in &req.multi_media {
                 let tl::enums::InputSingleMedia::Media(m) = item;
                 has_entities |= m.entities.is_some();
@@ -206,7 +222,18 @@ pub(super) async fn try_dispatch_send(
                 has_video_meta |= vm;
                 has_audio_meta |= am;
                 existing_media |= ex;
+                if let tl::enums::InputMedia::Document(doc) = &m.media
+                    && let tl::enums::InputDocument::Document(id) = &doc.id
+                    && let Some(flags) = uploaded_flags.get(&id.id)
+                {
+                    has_thumb |= flags.has_thumb;
+                    nosound_video |= flags.nosound_video;
+                    force_file |= flags.force_file;
+                    has_video_meta |= flags.has_video_meta;
+                    has_audio_meta |= flags.has_audio_meta;
+                }
             }
+            drop(uploaded_flags);
             let new_ids = allocate_sent_ids(shared, req.multi_media.len().max(1));
             let first_msg = album_captions.first().cloned();
             let first_media_kind = album_media_kinds
