@@ -63,7 +63,6 @@ pub(crate) fn is_storage_busy(err: &StorageError) -> bool {
             let lower = msg.to_ascii_lowercase();
             lower.contains("database is locked")
                 || lower.contains("database table is locked")
-                || lower.contains("database schema is locked")
                 || lower.contains("schema is locked")
         }
         _ => false,

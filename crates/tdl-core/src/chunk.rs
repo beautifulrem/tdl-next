@@ -81,9 +81,7 @@ impl ChunkBitmap {
             return;
         }
         let end = offset.saturating_add(len).min(self.total_size);
-        if end <= offset {
-            return;
-        }
+        debug_assert!(end > offset);
         self.insert_coalesced(ByteRange { start: offset, end });
     }
 
@@ -99,7 +97,6 @@ impl ChunkBitmap {
             return;
         }
         if new_range.end >= last.start
-            && last.end >= new_range.start
             && (new_range.start >= last.start
                 || len == 1
                 || self.ranges[len - 2].end < new_range.start)

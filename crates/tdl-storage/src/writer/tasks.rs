@@ -178,7 +178,6 @@ pub(crate) fn claim_task_running_tx(
             if spec.restart {
                 task.state = TransferState::Queued;
                 task.transition_to(TransferState::Running, spec.now_ms)?;
-                task.last_error = None;
                 (TransferState::Queued, task)
             } else {
                 let prev = existing.state;
@@ -188,7 +187,6 @@ pub(crate) fn claim_task_running_tx(
                     task.transition_to(TransferState::Queued, spec.now_ms)?;
                 }
                 task.transition_to(TransferState::Running, spec.now_ms)?;
-                task.last_error = None;
                 (prev, task)
             }
         }
@@ -199,12 +197,11 @@ pub(crate) fn claim_task_running_tx(
             let mut task = spec.task;
             task.state = TransferState::Queued;
             task.transition_to(TransferState::Running, spec.now_ms)?;
-            task.last_error = None;
             (TransferState::Queued, task)
         }
     };
 
-    claimed.updated_at_ms = spec.now_ms;
+    claimed.last_error = None;
     upsert_task_and_bitmap_in_tx(&tx, &claimed, spec.part_header_crc32)?;
 
     if let Some((key, val_opt)) = spec.metadata_update {

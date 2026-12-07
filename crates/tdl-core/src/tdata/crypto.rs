@@ -40,16 +40,13 @@ pub fn encode_tdf_file(data: &[u8], version: [u8; 4]) -> Vec<u8> {
     out
 }
 
-fn verify_tdf_header_and_hash(raw: &[u8]) -> Result<[u8; 4], CoreError> {
+const _: () = assert!(MAX_TDF_FILE_BYTES <= u32::MAX as usize);
+
+fn decode_tdf_owned(mut raw: Vec<u8>) -> Result<TdfFile, CoreError> {
+    debug_assert!(raw.len() <= MAX_TDF_FILE_BYTES);
     if raw.len() < 24 {
         return Err(CoreError::TdataError(format!(
             "TDF file too short ({} bytes)",
-            raw.len()
-        )));
-    }
-    if raw.len() > MAX_TDF_FILE_BYTES {
-        return Err(CoreError::TdataError(format!(
-            "TDF file exceeds maximum size of {MAX_TDF_FILE_BYTES} bytes ({} bytes)",
             raw.len()
         )));
     }
@@ -59,8 +56,6 @@ fn verify_tdf_header_and_hash(raw: &[u8]) -> Result<[u8; 4], CoreError> {
     let mut version = [0u8; 4];
     version.copy_from_slice(&raw[4..8]);
     let data = &raw[8..raw.len() - 16];
-    let _ = u32::try_from(data.len())
-        .map_err(|_| CoreError::TdataError("TDF payload exceeds u32::MAX bytes".to_string()))?;
     let expected_hash = &raw[raw.len() - 16..];
     let actual_hash = telegram_file_hash(data, version);
     if !constant_time_eq(&actual_hash, expected_hash) {
@@ -68,11 +63,6 @@ fn verify_tdf_header_and_hash(raw: &[u8]) -> Result<[u8; 4], CoreError> {
             "TDF$ MD5 checksum mismatch".to_string(),
         ));
     }
-    Ok(version)
-}
-
-fn decode_tdf_owned(mut raw: Vec<u8>) -> Result<TdfFile, CoreError> {
-    let version = verify_tdf_header_and_hash(&raw)?;
     raw.truncate(raw.len() - 16);
     raw.drain(..8);
     Ok(TdfFile { version, data: raw })

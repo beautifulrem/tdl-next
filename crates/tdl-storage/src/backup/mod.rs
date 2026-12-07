@@ -477,10 +477,10 @@ fn resolve_profile_and_credentials(
     };
 
     let app_kind = profile.kind_label().to_string();
-    let api_id = entry.api_id.or_else(|| Some(profile.api_id()));
+    let app_id = entry.api_id.unwrap_or_else(|| profile.api_id());
 
     if !has_secrets {
-        return Ok((app_kind, api_id, None));
+        return Ok((app_kind, Some(app_id), None));
     }
 
     let dc_auth_keys = decode_auth_keys_b64(
@@ -497,10 +497,6 @@ fn resolve_profile_and_credentials(
             .unwrap_or_else(|| profile.api_hash())
             .to_string(),
     );
-    let app_id = entry
-        .api_id
-        .filter(|&id| id > 0)
-        .unwrap_or_else(|| profile.api_id());
     let proxy_password = entry
         .proxy_password
         .as_ref()
