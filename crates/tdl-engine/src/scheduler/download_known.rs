@@ -1,8 +1,8 @@
 mod recovery;
 
 use std::collections::VecDeque;
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
-use std::sync::{Arc, OnceLock};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicU64, Ordering};
 use std::time::Instant;
 
 use bytes::Bytes;
@@ -56,8 +56,8 @@ struct DownloadSharedState {
     chunks_done: AtomicU64,
     total_chunks: AtomicU64,
     active_workers: AtomicU64,
-    /// The first non-zero server mtime seen.
-    mtime: OnceLock<i32>,
+    /// The first non-zero server mtime seen in the current payload epoch (`0` = unset).
+    mtime: AtomicI32,
     task_state: Mutex<TransferState>,
     started_at: Instant,
     resumed_bytes: AtomicU64,
@@ -103,7 +103,7 @@ impl DownloadSharedState {
             chunks_done: AtomicU64::new(0),
             total_chunks: AtomicU64::new(total_chunks),
             active_workers: AtomicU64::new(0),
-            mtime: OnceLock::new(),
+            mtime: AtomicI32::new(0),
             task_state: Mutex::new(task.state),
             started_at: Instant::now(),
             resumed_bytes: AtomicU64::new(resumed_bytes),
@@ -358,7 +358,10 @@ impl TransferKernel {
         let final_resumed = shared.resumed_bytes.load(Ordering::Acquire);
         task.bitmap = shared.bitmap.lock().await.clone();
         task.state = *shared.task_state.lock().await;
-        let mtime = shared.mtime.get().copied();
+        let mtime = match shared.mtime.load(Ordering::Acquire) {
+            m if m > 0 => Some(m),
+            _ => None,
+        };
 
         self.clear_rate_limit_and_flush(task).await?;
 
@@ -447,7 +450,12 @@ impl TransferKernel {
             }
             let total_size = shared.total_size.load(Ordering::Acquire);
             if chunk.mtime > 0 {
-                let _ = shared.mtime.set(chunk.mtime);
+                let _ = shared.mtime.compare_exchange(
+                    0,
+                    chunk.mtime,
+                    Ordering::AcqRel,
+                    Ordering::Acquire,
+                );
             }
 
             let spec_end = spec

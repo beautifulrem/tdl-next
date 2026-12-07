@@ -68,6 +68,7 @@ impl TransferKernel {
                 .await;
             shared.total_size.store(new_total, Ordering::Release);
             shared.resumed_bytes.store(0, Ordering::Release);
+            shared.mtime.store(0, Ordering::Release);
             let new_epoch = shared.reset_epoch.fetch_add(1, Ordering::AcqRel) + 1;
             let now_ms = now_unix_ms();
             self.storage

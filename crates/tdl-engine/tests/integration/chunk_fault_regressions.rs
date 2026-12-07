@@ -771,23 +771,25 @@ impl InMemHooks for SameSizePayloadSwapHook {
     ) -> Option<Result<DownloadChunk, ProtocolError>> {
         let is_old = matches!(location, FileLocation::PeerPhoto { photo_id: 1001, .. });
         if is_old && offset == 4096 && !self.expired_once.swap(true, Ordering::AcqRel) {
+            // Give offset 0 time to commit the old payload's mtime before triggering refresh.
+            tokio::time::sleep(Duration::from_millis(25)).await;
             return Some(Err(ProtocolError::FileReferenceExpired));
         }
         if is_old && offset >= 8192 {
             // Simulate an in-flight old-payload chunk arriving after the refresh reset completes.
-            tokio::time::sleep(Duration::from_millis(60)).await;
+            tokio::time::sleep(Duration::from_millis(80)).await;
         }
-        let src = if is_old {
-            &self.old_payload
+        let (src, mtime) = if is_old {
+            (&self.old_payload, 1_700_000_111)
         } else {
-            &self.new_payload
+            (&self.new_payload, 1_700_000_222)
         };
         let start = (offset as usize).min(src.len());
         let end = (start + limit as usize).min(src.len());
         Some(Ok(DownloadChunk {
             offset,
             bytes: src[start..end].to_vec(),
-            mtime: 0,
+            mtime,
         }))
     }
 
@@ -874,6 +876,19 @@ async fn same_size_payload_change_refresh_replaces_all_chunks_cleanly() {
         .expect("same-size payload swap download");
     assert_eq!(std::fs::read(&res.destination).expect("read"), new_payload);
     assert_eq!(res.resumed_bytes, 0);
+    assert_eq!(
+        res.mtime,
+        Some(1_700_000_222),
+        "payload swap must replace stale old-payload mtime"
+    );
+    let disk_mtime = std::fs::metadata(&res.destination)
+        .expect("stat")
+        .modified()
+        .expect("modified")
+        .duration_since(std::time::UNIX_EPOCH)
+        .expect("unix epoch")
+        .as_secs();
+    assert_eq!(disk_mtime, 1_700_000_222);
     engine.shutdown().await.expect("shutdown");
 }
 
