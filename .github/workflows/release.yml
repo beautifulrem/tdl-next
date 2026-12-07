@@ -119,9 +119,10 @@ jobs:
         run: |
           set -euo pipefail
           cargo zigbuild --release --locked --target "${{ matrix.zigbuild_target }}" --bin tdln
-          if readelf --version-info "target/${{ matrix.target }}/release/${{ matrix.bin }}" | grep -Eq 'GLIBC_2\.(29|[3-9][0-9])'; then
+          verinfo="$(readelf --version-info "target/${{ matrix.target }}/release/${{ matrix.bin }}")"
+          if grep -Eq 'GLIBC_2\.(29|[3-9][0-9]|[1-9][0-9]{2,})|GLIBC_[3-9]' <<<"$verinfo"; then
             echo "::error::Binary requires glibc > 2.28"
-            readelf --version-info "target/${{ matrix.target }}/release/${{ matrix.bin }}"
+            printf '%s\n' "$verinfo"
             exit 1
           fi
 

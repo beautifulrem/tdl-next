@@ -222,18 +222,18 @@ def draw_block(d: ImageDraw.ImageDraw, ch: str, x: int, y: int, w: int, color) -
         d.rectangle([x, y, x + w - 1, y + CELL_H - 1], fill=color)
     elif o == 0x2580:
         d.rectangle([x, y, x + w - 1, y + hh - 1], fill=color)
+    elif o == 0x2584:
+        d.rectangle([x, y + hh, x + w - 1, y + CELL_H - 1], fill=color)
+    elif o == 0x258C:
+        d.rectangle([x, y, x + hw - 1, y + CELL_H - 1], fill=color)
+    elif o == 0x2590:
+        d.rectangle([x + hw, y, x + w - 1, y + CELL_H - 1], fill=color)
     elif 0x2581 <= o <= 0x2587:
         h = round(CELL_H * (o - 0x2580) / 8)
         d.rectangle([x, y + CELL_H - h, x + w - 1, y + CELL_H - 1], fill=color)
     elif 0x2589 <= o <= 0x258F:
         ww = round(w * (0x2590 - o) / 8)
         d.rectangle([x, y, x + ww - 1, y + CELL_H - 1], fill=color)
-    elif o == 0x2590:
-        d.rectangle([x + hw, y, x + w - 1, y + CELL_H - 1], fill=color)
-    elif o == 0x2584:
-        d.rectangle([x, y + hh, x + w - 1, y + CELL_H - 1], fill=color)
-    elif o == 0x258C:
-        d.rectangle([x, y, x + hw - 1, y + CELL_H - 1], fill=color)
     elif o in quads:
         boxes = {"1": (0, 0), "2": (1, 0), "3": (0, 1), "4": (1, 1)}
         for q in quads[o]:
