@@ -388,6 +388,30 @@ fn has_windows_drive_or_unc(raw: &str) -> bool {
     raw.starts_with("\\\\") || raw.starts_with("//")
 }
 
+#[cfg(windows)]
+fn is_windows_delete_pending(err: &std::io::Error) -> bool {
+    // On NTFS, `DeleteFileW` briefly marks a directory entry DELETE_PENDING while another handle
+    // closes; concurrent `symlink_metadata`/`canonicalize` observes `ERROR_ACCESS_DENIED` (5).
+    err.kind() == ErrorKind::PermissionDenied && err.raw_os_error() == Some(5)
+}
+
+#[cfg(not(windows))]
+fn is_windows_delete_pending(_err: &std::io::Error) -> bool {
+    false
+}
+
+fn retry_transient_path_race(attempts: &mut u8) -> bool {
+    if *attempts >= 8 {
+        return false;
+    }
+    *attempts += 1;
+    std::thread::yield_now();
+    if *attempts >= 4 {
+        std::thread::sleep(std::time::Duration::from_millis(1));
+    }
+    true
+}
+
 fn walk_and_verify_contained(canon_base: &Path, segments: &[String]) -> Result<PathBuf, CoreError> {
     let mut cur = canon_base.to_path_buf();
     let last_idx = segments.len() - 1;
@@ -423,6 +447,12 @@ fn walk_and_verify_contained(canon_base: &Path, segments: &[String]) -> Result<P
                     }
                     let canon_next = match std::fs::canonicalize(&next) {
                         Ok(p) => p,
+                        Err(e) if is_windows_delete_pending(&e) => {
+                            if retry_transient_path_race(&mut attempts) {
+                                continue;
+                            }
+                            return Err(CoreError::Io(e.to_string()));
+                        }
                         Err(e) if e.kind() == ErrorKind::NotFound => {
                             match std::fs::symlink_metadata(&next) {
                                 Err(e2) if e2.kind() == ErrorKind::NotFound => break true,
@@ -432,11 +462,18 @@ fn walk_and_verify_contained(canon_base: &Path, segments: &[String]) -> Result<P
                                         next.display()
                                     )));
                                 }
-                                Ok(_) if attempts < 2 => {
-                                    attempts += 1;
-                                    continue;
+                                Ok(_) => {
+                                    if retry_transient_path_race(&mut attempts) {
+                                        continue;
+                                    }
+                                    return Err(CoreError::Io(e.to_string()));
                                 }
-                                Ok(_) => return Err(CoreError::Io(e.to_string())),
+                                Err(e2) if is_windows_delete_pending(&e2) => {
+                                    if retry_transient_path_race(&mut attempts) {
+                                        continue;
+                                    }
+                                    return Err(CoreError::Io(e2.to_string()));
+                                }
                                 Err(e2) => return Err(CoreError::Io(e2.to_string())),
                             }
                         }
@@ -452,6 +489,12 @@ fn walk_and_verify_contained(canon_base: &Path, segments: &[String]) -> Result<P
                     break false;
                 }
                 Err(e) if e.kind() == ErrorKind::NotFound => break true,
+                Err(e) if is_windows_delete_pending(&e) => {
+                    if retry_transient_path_race(&mut attempts) {
+                        continue;
+                    }
+                    return Err(CoreError::Io(e.to_string()));
+                }
                 Err(e) => return Err(CoreError::Io(e.to_string())),
             }
         };
@@ -745,6 +788,7 @@ mod tests {
             while !writer_done.load(Ordering::Relaxed) {
                 let _ = std::fs::write(&writer_target, b"x");
                 let _ = std::fs::remove_file(&writer_target);
+                std::thread::yield_now();
             }
         });
         for _ in 0..200 {
