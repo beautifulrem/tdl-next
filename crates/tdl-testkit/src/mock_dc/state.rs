@@ -133,7 +133,7 @@ pub(super) struct MockClusterShared {
     pub(super) per_file_meta: RwLock<HashMap<i64, MockFileMeta>>,
     pub(super) peer_photos: RwLock<HashMap<i64, Vec<u8>>>,
     pub(super) cdn_tokens: RwLock<HashMap<Vec<u8>, CdnMockFile>>,
-    pub(super) messages: RwLock<HashMap<(i64, i32), MockMessageSpec>>,
+    pub(super) messages: RwLock<BTreeMap<(i64, i32), MockMessageSpec>>,
     pub(super) message_extras: RwLock<HashMap<(i64, i32), MockMessageExtras>>,
     pub(super) users: RwLock<HashMap<i64, MockUserSpec>>,
     pub(super) bot_user_ids: RwLock<HashSet<i64>>,
@@ -199,7 +199,7 @@ impl MockClusterShared {
             per_file_meta: RwLock::new(HashMap::new()),
             peer_photos: RwLock::new(HashMap::new()),
             cdn_tokens: RwLock::new(HashMap::new()),
-            messages: RwLock::new(HashMap::new()),
+            messages: RwLock::new(BTreeMap::new()),
             message_extras: RwLock::new(HashMap::new()),
             users: RwLock::new(HashMap::new()),
             bot_user_ids: RwLock::new(HashSet::new()),
@@ -399,7 +399,9 @@ impl MockClusterShared {
                 rejected_expired_once: false,
             },
         );
-        self.cdn_tokens.write().await.insert(
+        let mut cdn_tokens = self.cdn_tokens.write().await;
+        cdn_tokens.retain(|_, m| m.file_id != file_id);
+        cdn_tokens.insert(
             token,
             CdnMockFile {
                 file_id,

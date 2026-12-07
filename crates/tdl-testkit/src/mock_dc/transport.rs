@@ -132,7 +132,6 @@ async fn handle_dc_connection(
     let writer_state: Arc<Mutex<ConnectionWriterState>> =
         Arc::new(Mutex::new((FullServerTransport::default(), writer, 0i64)));
     let mut dh_state = PlainDhState::default();
-    let mut connection_cdn_key: Option<AuthKey> = None;
     let conn_layer = Arc::new(AtomicI32::new(0));
 
     loop {
@@ -162,15 +161,14 @@ async fn handle_dc_connection(
                         .cdn_session_keys
                         .write()
                         .await
-                        .insert(kid_val, auth_key.clone());
+                        .insert(kid_val, auth_key);
                 } else {
                     shared
                         .dynamic_dc_auth_keys
                         .write()
                         .await
-                        .insert((dc_id, kid_val), auth_key.clone());
+                        .insert((dc_id, kid_val), auth_key);
                 }
-                connection_cdn_key = Some(auth_key);
             }
             let mut w = writer_state.lock().await;
             let (ref mut send_t, ref mut wr, ref mut last_msg_id) = *w;
@@ -201,17 +199,13 @@ async fn handle_dc_connection(
                     .map_err(|e| format!("flush -404 status failed: {e}"))?;
                 continue;
             }
-            if let Some(ref k) = connection_cdn_key {
-                k.clone()
-            } else {
-                shared
-                    .cdn_session_keys
-                    .read()
-                    .await
-                    .get(&key_id_i64)
-                    .cloned()
-                    .ok_or_else(|| "unknown CDN auth key".to_string())?
-            }
+            shared
+                .cdn_session_keys
+                .read()
+                .await
+                .get(&key_id_i64)
+                .cloned()
+                .ok_or_else(|| "unknown CDN auth key".to_string())?
         } else if let Some(k) = shared
             .dynamic_dc_auth_keys
             .read()
@@ -368,19 +362,22 @@ async fn dispatch_rpc(
     let rpc_name = rpc_name_for_constructor(cid);
     let takeout_id = unwrapped.takeout_id;
 
-    let seq = shared.audit_seq.fetch_add(1, Ordering::Relaxed);
-    shared.audit_log.lock().await.push(MockAuditEntry {
-        seq,
-        dc_id,
-        port,
-        is_media_only,
-        auth_key_id,
-        session_id,
-        rpc_name: rpc_name.to_string(),
-        takeout_id,
-        layer: effective_layer,
-        without_updates: unwrapped.without_updates,
-    });
+    {
+        let mut audit = shared.audit_log.lock().await;
+        let seq = shared.audit_seq.fetch_add(1, Ordering::Relaxed);
+        audit.push(MockAuditEntry {
+            seq,
+            dc_id,
+            port,
+            is_media_only,
+            auth_key_id,
+            session_id,
+            rpc_name: rpc_name.to_string(),
+            takeout_id,
+            layer: effective_layer,
+            without_updates: unwrapped.without_updates,
+        });
+    }
 
     metrics.request_log.lock().await.push(MockRequestRecord {
         constructor_id: cid,
@@ -702,6 +699,9 @@ fn rpc_name_for_constructor(cid: u32) -> Cow<'static, str> {
             Cow::Borrowed("messages.sendMessage")
         }
         tl::functions::messages::SendMedia::CONSTRUCTOR_ID => Cow::Borrowed("messages.sendMedia"),
+        tl::functions::messages::UploadMedia::CONSTRUCTOR_ID => {
+            Cow::Borrowed("messages.uploadMedia")
+        }
         tl::functions::messages::SendMultiMedia::CONSTRUCTOR_ID => {
             Cow::Borrowed("messages.sendMultiMedia")
         }
