@@ -74,6 +74,7 @@ def test_f18_t2_repeated_cdn_reupload_needed_recovers(
             cdn_enabled=True,
         )
         cluster.faults.inject_cdn_reupload_needed(times=2)
+        cluster.state.audit_log.clear()
 
         runner.run(
             ["dl", "-u", "https://t.me/c/2001/11", "-d", str(out_dir)],
@@ -84,6 +85,17 @@ def test_f18_t2_repeated_cdn_reupload_needed_recovers(
         files = non_part_files(out_dir, recursive=False)
         assert len(files) == 1
         assert sha256_file(files[0]) == expected_sha
+        history = cluster.faults.triggered_history
+        assert (
+            sum("upload.getCdnFile@203:cdn_reupload_needed:" in h for h in history) >= 2
+        ), f"Expected >=2 cdn_reupload_needed triggers, got {history}"
+        assert (
+            sum(e.rpc_name == "upload.reuploadCdnFile" for e in cluster.state.audit_log) >= 2
+        ), "Expected >=2 upload.reuploadCdnFile calls on master DC"
+        assert any(
+            e.rpc_name == "upload.getCdnFile" and e.dc_id == 203
+            for e in cluster.state.audit_log
+        )
 
 
 def test_f18_t2_file_token_invalid_falls_back_to_master_dc(
@@ -113,6 +125,7 @@ def test_f18_t2_file_token_invalid_falls_back_to_master_dc(
                 remaining=None,
             )
         )
+        cluster.state.audit_log.clear()
 
         runner.run(
             ["dl", "-u", "https://t.me/c/2001/11", "-d", str(out_dir)],
@@ -123,6 +136,17 @@ def test_f18_t2_file_token_invalid_falls_back_to_master_dc(
         files = non_part_files(out_dir, recursive=False)
         assert len(files) == 1
         assert sha256_file(files[0]) == expected_sha
+        history = cluster.faults.triggered_history
+        assert any(
+            "upload.getCdnFile@203:rpc_error:FILE_TOKEN_INVALID" in h for h in history
+        ), f"Expected FILE_TOKEN_INVALID on CDN DC203, got {history}"
+        rpc_names = [e.rpc_name for e in cluster.state.audit_log]
+        assert "upload.getCdnFile" in rpc_names
+        first_cdn_idx = rpc_names.index("upload.getCdnFile")
+        assert any(
+            e.rpc_name == "upload.getFile" and e.dc_id == 2
+            for e in cluster.state.audit_log[first_cdn_idx + 1 :]
+        ), "Expected fallback upload.getFile on master DC2 after FILE_TOKEN_INVALID"
 
 
 def test_f18_t2_cdn_tcp_reset_and_flood_wait_recover(
@@ -145,6 +169,7 @@ def test_f18_t2_cdn_tcp_reset_and_flood_wait_recover(
         )
         cluster.faults.inject_tcp_reset("upload.getCdnFile", dc_id=203, times=1)
         cluster.faults.inject_flood_wait("upload.getCdnFile", seconds=1, times=1)
+        cluster.state.audit_log.clear()
 
         runner.run(
             ["dl", "-u", "https://t.me/c/2001/11", "-d", str(out_dir)],
@@ -156,3 +181,14 @@ def test_f18_t2_cdn_tcp_reset_and_flood_wait_recover(
         files = non_part_files(out_dir, recursive=False)
         assert len(files) == 1
         assert sha256_file(files[0]) == expected_sha
+        history = cluster.faults.triggered_history
+        assert any(
+            "upload.getCdnFile@203:tcp_reset:" in h for h in history
+        ), f"Expected tcp_reset on CDN DC203, got {history}"
+        assert any(
+            "upload.getCdnFile@203:rpc_error:FLOOD_WAIT_1" in h for h in history
+        ), f"Expected FLOOD_WAIT_1 on CDN DC203, got {history}"
+        assert any(
+            e.rpc_name == "upload.getCdnFile" and e.dc_id == 203
+            for e in cluster.state.audit_log
+        )

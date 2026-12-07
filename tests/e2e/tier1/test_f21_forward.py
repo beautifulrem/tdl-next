@@ -248,7 +248,12 @@ def test_f21_t1_to_topic_silent_and_single(
             check=True,
         )
 
-        assert len(cluster.state.forwarded_messages) == 2
+        fwds = cluster.state.forwarded_messages
+        assert len(fwds) == 2
+        assert [m["source_msg_ids"] for m in fwds] == [[11], [12]]
+        assert all(m["peer_id"] == 2002 for m in fwds)
+        assert all(m["reply_to_top_id"] == 42 for m in fwds)
+        assert all(m["silent"] is True for m in fwds)
 
 
 def test_f21_t1_dry_run_and_desc_perform_no_writes(

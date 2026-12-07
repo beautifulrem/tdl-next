@@ -31,21 +31,55 @@ def test_f21_t2_thread_zero_does_not_crash_or_send_invalid_reply_to(
             file_name="t0.bin",
         )
 
-        res_direct = runner.run(
-            ["forward", "--from", "https://t.me/c/2001/11", "--to", "me", "--mode", "direct"],
-            env=env,
-            check=True,
-        )
-        assert "panicked at" not in res_direct.stderr
-        assert len(cluster.state.forwarded_messages) == 1
+        for extra_flags in ([], ["--topic", "0"]):
+            res_direct = runner.run(
+                [
+                    "forward",
+                    "--from",
+                    "https://t.me/c/2001/11",
+                    "--to",
+                    "me",
+                    "--mode",
+                    "direct",
+                    *extra_flags,
+                ],
+                env=env,
+                check=True,
+            )
+            assert "panicked at" not in res_direct.stderr
+            res_clone = runner.run(
+                [
+                    "forward",
+                    "--from",
+                    "https://t.me/c/2001/11",
+                    "--to",
+                    "me",
+                    "--mode",
+                    "clone",
+                    *extra_flags,
+                ],
+                env=env,
+                check=True,
+            )
+            assert "panicked at" not in res_clone.stderr
 
-        res_clone = runner.run(
-            ["forward", "--from", "https://t.me/c/2001/11", "--to", "me", "--mode", "clone"],
-            env=env,
-            check=True,
-        )
-        assert "panicked at" not in res_clone.stderr
-        assert len(cluster.state.sent_media) == 1
+        self_uid = cluster.state.self_user.id
+        fwds = cluster.state.forwarded_messages
+        assert len(fwds) == 2
+        for fwd in fwds:
+            assert fwd["peer_kind"] == "user"
+            assert fwd["peer_id"] == self_uid
+            assert fwd["reply_to_msg_id"] is None
+            assert fwd["reply_to_top_id"] is None
+
+        sent = cluster.state.sent_media
+        assert len(sent) == 2
+        for rec in sent:
+            assert rec["peer_kind"] == "user"
+            assert rec["peer_id"] == self_uid
+            assert rec["reply_to_msg_id"] is None
+            assert rec["reply_to_top_id"] is None
+            assert rec["has_reply_to"] is False
 
 
 def test_f21_t2_clone_failure_exits_nonzero(runner: TdlRunner, sandbox: Sandbox) -> None:
