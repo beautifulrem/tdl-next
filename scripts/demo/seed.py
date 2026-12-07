@@ -66,6 +66,7 @@ def demo_env(home: Path, cluster: MultiDcMockCluster) -> dict[str, str]:
             "XDG_STATE_HOME": str(home / ".local/state"),
             "XDG_CACHE_HOME": str(home / ".cache"),
             "DBUS_SESSION_BUS_ADDRESS": "",
+            "TDLN_NO_UPDATE_CHECK": "1",
             "TERM": "xterm-256color",
             "COLORTERM": "truecolor",
             "LANG": "C.UTF-8",
