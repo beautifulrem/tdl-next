@@ -212,20 +212,20 @@ def test_f13_t2_handles_null_bytes_trailing_dots_and_overlong_filenames(
     sandbox: Sandbox,
 ) -> None:
     cases = [
-        (11, 13208, "bad\x00name.bin", 111, False),
-        (12, 13209, "trailing... ", 112, True),
-        (13, 13210, ("x" * 320) + ".bin", 113, True),
+        (11, 13208, "bad\x00name.bin", 111),
+        (12, 13209, "trailing... ", 112),
+        (13, 13210, ("x" * 320) + ".bin", 113),
     ]
     with MultiDcMockCluster() as cluster:
         env = bootstrap_authenticated_cluster(runner, cluster, pty=True)
         expected_hashes: dict[int, str] = {}
-        for mid, fid, fname, seed, _ in cases:
+        for mid, fid, fname, seed in cases:
             _, _, sha = seed_mock_media(
                 cluster, file_id=fid, file_name=fname, size=2048, seed=seed, msg_id=mid
             )
             expected_hashes[mid] = sha
 
-        for mid, _, _, _, must_succeed in cases:
+        for mid, _, _, _ in cases:
             dl_dir = sandbox.workdir / f"edge_fn_{mid}"
             dl_dir.mkdir(parents=True, exist_ok=True)
             res = runner.run(
@@ -234,13 +234,7 @@ def test_f13_t2_handles_null_bytes_trailing_dots_and_overlong_filenames(
             )
             combined = res.stdout + res.stderr
             assert "panicked at" not in combined.lower()
-            if must_succeed:
-                res.assert_ok()
-            elif res.returncode != 0:
-                assert combined.strip(), (
-                    "Expected non-empty error message on null-byte filename rejection"
-                )
-                continue
+            res.assert_ok()
 
             downloaded = [
                 p for p in dl_dir.rglob("*") if p.is_file() and not p.name.endswith(".part")
@@ -252,6 +246,24 @@ def test_f13_t2_handles_null_bytes_trailing_dots_and_overlong_filenames(
             assert len(fname.encode("utf-8")) <= 255
             assert not fname.endswith((".", " "))
             assert hashlib.sha256(downloaded[0].read_bytes()).hexdigest() == expected_hashes[mid]
+
+        raw_dir = sandbox.workdir / "edge_fn_raw_nul"
+        raw_dir.mkdir(parents=True, exist_ok=True)
+        res_raw = runner.run(
+            [
+                "dl",
+                "-u",
+                "https://t.me/testchannel/11",
+                "-d",
+                str(raw_dir),
+                "--template",
+                "{{ .FileName }}",
+            ],
+            env=env,
+        )
+        res_raw.assert_exit(5)
+        assert "panicked at" not in (res_raw.stdout + res_raw.stderr).lower()
+        assert not list(raw_dir.rglob("*"))
 
 
 def test_f13_t2_rejects_malformed_template_syntax(

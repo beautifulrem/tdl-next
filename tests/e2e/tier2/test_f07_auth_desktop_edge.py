@@ -140,7 +140,7 @@ def test_f07_t2_linux_snap_tilde_path_auto_detection(
 
 
 def test_f07_t2_symlink_tdata_directory_traversal_or_escape_safety(
-    tdl_bin: Path,
+    runner: TdlRunner,
     sandbox: Sandbox,
 ) -> None:
     outside_sentinel = sandbox.workdir / "outside_sentinel_tdata"
@@ -163,27 +163,11 @@ def test_f07_t2_symlink_tdata_directory_traversal_or_escape_safety(
     real_key_file.unlink()
     os.symlink(outside_sentinel, real_key_file)
 
-    argv = [str(tdl_bin), "-n", "sym_acc", "login", "-T", "desktop", "-d", str(tg_root)]
-    exited_early = False
-    with PtySession(argv, env=sandbox.env(), cwd=sandbox.workdir, cols=100, rows=28) as pty_sess:
-        try:
-            pty_sess.read_until("887766", timeout=10.0)
-            pty_sess.drain(idle_ms=80.0, max_s=0.4)
-            pty_sess.send_key("Enter")
-            pty_sess.read_until(re.compile(r"logout", re.IGNORECASE), timeout=10.0)
-            pty_sess.drain(idle_ms=80.0, max_s=0.4)
-            pty_sess.send("y\r")
-        except EOFError:
-            exited_early = True
-        rc = pty_sess.wait(timeout=10.0)
-        output = pty_sess.raw_output.decode("utf-8", errors="replace")
-
-    assert "panicked at" not in output.lower()
-    assert rc >= 0
-    if exited_early:
-        assert rc != 0 and output.strip(), (
-            f"Expected non-zero error when rejecting symlinked tdata early, got rc={rc}, output={output!r}"
-        )
+    res = runner.run(["-n", "sym_acc", "login", "-T", "desktop", "-d", str(tg_root)])
+    res.assert_exit(5)
+    combined = (res.stdout + res.stderr).lower()
+    assert "panicked at" not in combined
+    assert "symlink" in combined
     assert outside_sentinel.exists()
     assert outside_sentinel.read_bytes() == orig_key_bytes
 
@@ -203,26 +187,12 @@ def test_f07_t2_symlink_tdata_directory_traversal_or_escape_safety(
     key_datas_file.unlink()
     os.symlink(outside_key_sentinel, key_datas_file)
 
-    argv_kd = [str(tdl_bin), "-n", "sym_kd", "login", "-T", "desktop", "-d", str(tg_root_kd)]
-    exited_early_kd = False
-    with PtySession(
-        argv_kd, env=sandbox.env(), cwd=sandbox.workdir, cols=100, rows=28
-    ) as pty_sess:
-        try:
-            pty_sess.read_until("887767", timeout=10.0)
-            pty_sess.drain(idle_ms=80.0, max_s=0.4)
-            pty_sess.send_key("Enter")
-            pty_sess.read_until(re.compile(r"logout", re.IGNORECASE), timeout=10.0)
-            pty_sess.drain(idle_ms=80.0, max_s=0.4)
-            pty_sess.send("y\r")
-        except EOFError:
-            exited_early_kd = True
-        rc_kd = pty_sess.wait(timeout=10.0)
-        output_kd = pty_sess.raw_output.decode("utf-8", errors="replace")
-
-    assert "panicked at" not in output_kd.lower()
-    assert rc_kd >= 0
-    if exited_early_kd:
-        assert rc_kd != 0 and output_kd.strip()
+    res_kd = runner.run(["-n", "sym_kd", "login", "-T", "desktop", "-d", str(tg_root_kd)])
+    res_kd.assert_exit(5)
+    combined_kd = (res_kd.stdout + res_kd.stderr).lower()
+    assert "panicked at" not in combined_kd
+    assert "symlink" in combined_kd
     assert outside_key_sentinel.exists()
     assert outside_key_sentinel.read_bytes() == orig_key_datas_bytes
+
+    assert runner.run(["account", "ls", "--json"]).assert_ok().json() == []

@@ -39,14 +39,9 @@ def test_f06_t2_qr_login_flood_wait_handled_or_retried(
             output = pty_sess.raw_output.decode("utf-8", errors="replace")
             assert pty_sess.slave_termios_is_canonical_echo() is True
             assert "panicked at" not in output.lower()
-            if rc == 0:
-                assert len(cluster.state.authorized_keys) >= 1
-                assert any(
-                    e.rpc_name == "auth.exportLoginToken" for e in cluster.state.audit_log
-                )
-                assert any(ch in output for ch in ("▄", "▀", "█"))
-            else:
-                assert any(w in output.lower() for w in ("flood", "wait", "rate"))
+            assert rc == 4, f"Expected network/rate-limit exit 4 on QR flood wait, got {rc}:\n{output}"
+            assert len(cluster.state.authorized_keys) == 0
+            assert any(w in output.lower() for w in ("flood", "wait", "rate"))
 
 
 def test_f06_t2_qr_login_token_expired_error(
@@ -150,18 +145,12 @@ def test_f06_t2_qr_login_narrow_terminal_no_panic(
             output = pty_sess.raw_output.decode("utf-8", errors="replace")
             assert "panicked at" not in output.lower()
             assert "stack backtrace" not in output.lower()
-            assert rc >= 0  # must not die by SIGABRT/SIGSEGV
             assert pty_sess.slave_termios_is_canonical_echo() is True
-            if rc == 0:
-                assert len(cluster.state.authorized_keys) >= 1
-                assert any(
-                    e.rpc_name == "auth.exportLoginToken" for e in cluster.state.audit_log
-                )
-            else:
-                assert output.strip(), "Expected non-empty error output on narrow terminal failure"
-                assert any(
-                    w in output.lower() for w in ("width", "small", "size", "terminal", "qr")
-                ), f"Expected terminal/size/QR error message on narrow PTY, got:\n{output}"
+            assert rc == 0, f"Expected narrow PTY QR login to succeed, got {rc}:\n{output}"
+            assert len(cluster.state.authorized_keys) >= 1
+            assert any(
+                e.rpc_name == "auth.exportLoginToken" for e in cluster.state.audit_log
+            )
 
 
 def test_f06_t2_qr_login_sigint_restores_cursor_and_termios(

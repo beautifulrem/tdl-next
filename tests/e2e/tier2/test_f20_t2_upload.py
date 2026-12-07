@@ -146,13 +146,15 @@ def test_f20_t2_invalid_thumb_missing_path_and_zero_byte_file(
         )
         assert res_missing.returncode != 0
 
-        # 0-byte file must not panic (either rejected cleanly or skipped cleanly).
+        # 0-byte file must be rejected cleanly with usage error (exit 2) and no media sent.
         res_zero = runner.run(
             ["up", "-p", str(empty_file), "-c", "testchannel"],
             env=env,
         )
-        assert "panicked at" not in res_zero.stderr
-        assert res_zero.returncode >= 0
+        res_zero.assert_exit(2)
+        assert "panicked at" not in (res_zero.stdout + res_zero.stderr).lower()
+        assert any(w in res_zero.stderr.lower() for w in ("0-byte", "empty"))
+        assert not cluster.state.sent_media
 
 
 def test_f20_t2_filters_and_tcp_reset_idempotency(

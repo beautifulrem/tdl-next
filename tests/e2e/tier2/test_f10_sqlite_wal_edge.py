@@ -65,10 +65,12 @@ def test_f10_t2_truncated_or_garbage_wal_file_recovery(
     res = runner.run(["account", "ls", "--json"])
     combined = (res.stdout + res.stderr).lower()
     assert "panicked at" not in combined
-    if res.returncode == 0:
-        assert res.json() is not None
-    else:
-        assert len(combined.strip()) > 0
+    res.assert_ok()
+    accounts = res.json()
+    assert isinstance(accounts, list)
+    assert any(row.get("namespace") == "default" for row in accounts)
+    for db in dbs:
+        assert inspect_sqlite_wal_and_integrity(db) == ("wal", "ok")
 
 
 def test_f10_t2_missing_part_file_on_continue_falls_back_cleanly(
