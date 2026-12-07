@@ -339,21 +339,24 @@ impl TdlSession {
             .and_then(|d| d.auth_key)
     }
 
-    pub(crate) fn auth_key_snapshot(&self, dc_id: i32) -> Option<Zeroizing<[u8; 256]>> {
+    pub(crate) fn auth_key_snapshot(&self, dc_id: i32) -> Option<Box<Zeroizing<[u8; 256]>>> {
         self.read_state()
             .data
             .dc_options
             .get(&dc_id)
             .and_then(|d| d.auth_key)
-            .map(Zeroizing::new)
+            .map(|k| Box::new(Zeroizing::new(k)))
     }
 
-    pub(crate) fn media_only_auth_key_snapshot(&self, dc_id: i32) -> Option<Zeroizing<[u8; 256]>> {
+    pub(crate) fn media_only_auth_key_snapshot(
+        &self,
+        dc_id: i32,
+    ) -> Option<Box<Zeroizing<[u8; 256]>>> {
         self.read_state()
             .media_only_auth_keys
             .get(&dc_id)
             .copied()
-            .map(Zeroizing::new)
+            .map(|k| Box::new(Zeroizing::new(k)))
     }
 
     /// Zeroizes and removes `dc_id`'s primary `auth_key` only if it still equals `rejected`.

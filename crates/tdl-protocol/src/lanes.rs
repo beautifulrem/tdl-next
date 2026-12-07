@@ -28,7 +28,7 @@ enum MediaImportStep {
     DhFailed(ProtocolError),
     Imported {
         outcome: ImportAuthOutcome,
-        key_before: Option<Zeroizing<[u8; 256]>>,
+        key_before: Option<Box<Zeroizing<[u8; 256]>>>,
         lane: Arc<MediaLane>,
     },
 }
@@ -357,7 +357,7 @@ impl MediaLanePool {
         &self,
         dc_id: i32,
         separate_media_key: bool,
-    ) -> Option<Zeroizing<[u8; 256]>> {
+    ) -> Option<Box<Zeroizing<[u8; 256]>>> {
         if separate_media_key {
             self.session.media_only_auth_key_snapshot(dc_id)
         } else {
@@ -463,8 +463,13 @@ impl MediaLanePool {
         if outcome.result.is_ok() {
             self.auth_exported.write().await.insert(dc_id);
         } else if outcome.is_404 {
-            self.invalidate_rejected_key_locked(dc_id, false, key_before.as_deref(), Some(lane))
-                .await;
+            self.invalidate_rejected_key_locked(
+                dc_id,
+                false,
+                key_before.as_deref().map(|k| &**k),
+                Some(lane),
+            )
+            .await;
         }
         (outcome.result, outcome.timed_out)
     }
@@ -537,7 +542,7 @@ impl MediaLanePool {
                 self.invalidate_rejected_key_locked(
                     dc_id,
                     true,
-                    key_before.as_deref(),
+                    key_before.as_deref().map(|k| &**k),
                     Some(&lane),
                 )
                 .await;
@@ -557,7 +562,7 @@ impl MediaLanePool {
                                 self.invalidate_rejected_key_locked(
                                     dc_id,
                                     true,
-                                    retry_key.as_deref(),
+                                    retry_key.as_deref().map(|k| &**k),
                                     Some(&retry_lane),
                                 )
                                 .await;
@@ -788,7 +793,7 @@ impl MediaLanePool {
             self.invalidate_rejected_key(
                 lease.dc_id,
                 separate_key,
-                key_before.as_deref(),
+                key_before.as_deref().map(|k| &**k),
                 Some(&lane),
             )
             .await;
@@ -852,8 +857,13 @@ impl MediaLanePool {
         if let Err(ref err) = res
             && is_transport_404(err)
         {
-            self.invalidate_rejected_key(dc_id, false, key_before.as_deref(), Some(&lane))
-                .await;
+            self.invalidate_rejected_key(
+                dc_id,
+                false,
+                key_before.as_deref().map(|k| &**k),
+                Some(&lane),
+            )
+            .await;
         } else if timed_out {
             self.evict_primary_lane(dc_id, &lane).await;
         }
