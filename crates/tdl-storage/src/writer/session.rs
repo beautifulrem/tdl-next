@@ -60,8 +60,7 @@ pub(crate) fn upsert_namespace_profile_tx(
 fn delete_namespace_upload_idem_in_tx(tx: &Connection, ns: &Namespace) -> Result<(), StorageError> {
     let lower = format!("upload_idem:{}:", ns.as_str());
     let upper = format!("upload_idem:{};", ns.as_str());
-    let mut stmt =
-        tx.prepare_cached("DELETE FROM app_metadata WHERE key >= ?1 AND key < ?2;")?;
+    let mut stmt = tx.prepare_cached("DELETE FROM app_metadata WHERE key >= ?1 AND key < ?2;")?;
     stmt.execute(params![lower, upper])?;
     Ok(())
 }
