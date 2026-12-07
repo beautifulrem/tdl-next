@@ -82,7 +82,7 @@ pub(super) fn draw(frame: &mut Frame<'_>, app: &TuiApp, area: Rect) -> (Option<R
                     acc.user_id
                         .map_or_else(|| "–".to_string(), |id| id.to_string())
                 },
-                |u| format!("@{u}"),
+                |u| format!("@{}", sanitize_single_line(u)),
             );
             let (status, status_style) = if acc.authenticated {
                 ("signed in", theme.ok)

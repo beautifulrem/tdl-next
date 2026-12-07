@@ -628,6 +628,10 @@ fn bidi_controls_and_zwj_emoji_are_safe_in_rendered_buffers() {
     }
     app.network_error = Some(nasty.to_string());
     app.accounts_error = Some(nasty.to_string());
+    for acc in &mut app.accounts {
+        acc.username = Some(format!("\x1b[31m{nasty}\x1b[0m"));
+        acc.app_kind = nasty.to_string();
+    }
     app.apply_engine_event(EngineEvent::Error {
         task_id: None,
         message: nasty.to_string(),
