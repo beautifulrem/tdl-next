@@ -96,8 +96,8 @@ pub(crate) async fn export_users(
         ("bots", ParticipantFilter::Bots, Vec::new()),
     ];
 
-    let mut skipped_buckets = Vec::new();
-    for (bucket_name, filter, dest) in &mut buckets {
+    let mut skipped = [false; 5];
+    for (idx, (bucket_name, filter, dest)) in buckets.iter_mut().enumerate() {
         if cancel.is_cancelled() {
             return Err(EngineError::Canceled);
         }
@@ -111,7 +111,7 @@ pub(crate) async fn export_users(
         {
             Ok(users) => *dest = users,
             Err(ProtocolError::PermissionDenied(msg)) => {
-                skipped_buckets.push((*bucket_name).to_string());
+                skipped[idx] = true;
                 engine.bus().emit(EngineEvent::LogNotice {
                     level: NoticeLevel::Warn,
                     task_id: None,
@@ -130,13 +130,14 @@ pub(crate) async fn export_users(
     // Every channel or group has at least one admin, so an empty admins bucket
     // without a permission error means the list is not visible.
     if peer.kind == PeerIdKind::Channel {
-        let mut hidden = Vec::new();
-        for (idx, bucket_name) in [(0usize, "users"), (1usize, "admins")] {
-            if buckets[idx].2.is_empty() && !skipped_buckets.iter().any(|b| b == bucket_name) {
-                hidden.push(bucket_name);
+        let mut any_hidden = false;
+        for idx in [0usize, 1usize] {
+            if buckets[idx].2.is_empty() && !skipped[idx] {
+                skipped[idx] = true;
+                any_hidden = true;
             }
         }
-        if !hidden.is_empty() {
+        if any_hidden {
             engine.bus().emit(EngineEvent::LogNotice {
                 level: NoticeLevel::Warn,
                 task_id: None,
@@ -145,10 +146,14 @@ pub(crate) async fn export_users(
                     peer.id
                 ),
             });
-            // `users`/`admins` lead the canonical bucket order, so prepending keeps it.
-            skipped_buckets.splice(0..0, hidden.iter().map(|b| (*b).to_string()));
         }
     }
+
+    let skipped_buckets: Vec<String> = buckets
+        .iter()
+        .zip(skipped)
+        .filter_map(|((name, _, _), is_skipped)| is_skipped.then(|| (*name).to_string()))
+        .collect();
 
     let [
         (_, _, users),

@@ -1010,3 +1010,61 @@ async fn upload_resumes_chunk_progress_across_equivalent_path_spellings() {
     engine.shutdown().await.expect("shutdown engine");
     backend.shutdown().await;
 }
+
+#[tokio::test]
+async fn photo_upload_with_rm_ignores_and_preserves_sibling_thumb() {
+    let cluster = MockTelegramCluster::start().await;
+    cluster
+        .seed_channel(MockChannelSpec {
+            id: 5201,
+            access_hash: 6201,
+            title: "Photo Thumb Channel".into(),
+            username: Some("photothumb".into()),
+            broadcast: true,
+            megagroup: false,
+            forum: false,
+            noforwards: false,
+            photo_id: None,
+        })
+        .await;
+    let (tmp, engine, backend) = setup_engine(&cluster, AppConfig::default()).await;
+
+    let photo_path = tmp.path().join("clip.jpg");
+    let thumb_path = tmp.path().join("clip.thumb");
+    // Minimal valid JPEG magic bytes.
+    std::fs::write(&photo_path, [0xFF, 0xD8, 0xFF, 0xE0, 0x00, 0x10, 0xFF, 0xD9])
+        .expect("write photo");
+    std::fs::write(&thumb_path, [0xFF, 0xD8, 0xFF, 0xE0, 0x00, 0x10, 0xFF, 0xD9])
+        .expect("write thumb");
+
+    let summary = engine
+        .submit_upload(
+            UploadOptions {
+                paths: vec![photo_path.clone()],
+                chat: Some("photothumb".into()),
+                photo: true,
+                remove: true,
+                ..Default::default()
+            },
+            engine.cancel_token(),
+        )
+        .await
+        .expect("photo upload with sibling .thumb");
+    assert_eq!(summary.uploaded.len(), 1);
+    assert_eq!(summary.uploaded[0].thumb_path, None);
+    assert!(!photo_path.exists(), "--rm must delete uploaded photo");
+    assert!(
+        thumb_path.exists(),
+        "--photo --rm must never delete an unused sibling .thumb"
+    );
+    assert_eq!(summary.removed_files, vec![photo_path]);
+    // Only the photo itself (1 file_id) must have been uploaded, never the unused .thumb.
+    assert_eq!(cluster.state_snapshot().await.uploaded_parts.len(), 1);
+    let sent = cluster.sent_records().await;
+    assert_eq!(sent.len(), 1);
+    assert_eq!(sent[0].media_kind, "photo");
+    assert!(!sent[0].has_thumb);
+
+    engine.shutdown().await.expect("shutdown engine");
+    backend.shutdown().await;
+}

@@ -183,9 +183,10 @@ async fn release_skipped_batch_thumbs(
     let to_delete: Vec<PathBuf> = batch
         .iter()
         .filter_map(|item| {
-            let thumb = item.file.thumb_path.as_ref()?;
-            let canon = item.file.thumb_canon_path.as_deref().unwrap_or(thumb);
-            thumbs.release(canon, false).then(|| thumb.clone())
+            let thumb = item.thumb.as_ref()?;
+            thumbs
+                .release(&thumb.canon_path, false)
+                .then(|| thumb.path.clone())
         })
         .collect();
     if to_delete.is_empty() {
@@ -215,7 +216,7 @@ async fn record_confirmed_batch(
     for item in batch {
         summary.uploaded.push(UploadedItemResult {
             source_path: item.file.path.clone(),
-            thumb_path: item.file.thumb_path.clone(),
+            thumb_path: item.thumb.as_ref().map(|t| t.path.clone()),
             target: target_peer.clone(),
             sent_message_ids: sent_ids.to_vec(),
         });
@@ -228,9 +229,10 @@ async fn record_confirmed_batch(
     let to_remove: Vec<(PathBuf, Option<PathBuf>)> = batch
         .iter()
         .map(|item| {
-            let thumb_to_delete = item.file.thumb_path.as_ref().and_then(|thumb| {
-                let canon = item.file.thumb_canon_path.as_deref().unwrap_or(thumb);
-                thumbs.release(canon, true).then(|| thumb.clone())
+            let thumb_to_delete = item.thumb.as_ref().and_then(|thumb| {
+                thumbs
+                    .release(&thumb.canon_path, true)
+                    .then(|| thumb.path.clone())
             });
             (item.file.path.clone(), thumb_to_delete)
         })
@@ -309,8 +311,9 @@ async fn upload_and_send_batch(
         )
         .await?;
 
-        if let Some(ref thumb_path) = item.file.thumb_path {
-            let thumb_name = thumb_path
+        if let Some(ref thumb) = item.thumb {
+            let thumb_name = thumb
+                .path
                 .file_name()
                 .and_then(|s| s.to_str())
                 .unwrap_or("thumb.jpg")
@@ -322,14 +325,9 @@ async fn upload_and_send_batch(
                 KernelUploadRequest {
                     task_id: None,
                     namespace: ctx.namespace.clone(),
-                    source_path: item
-                        .file
-                        .thumb_canon_path
-                        .as_deref()
-                        .unwrap_or(thumb_path)
-                        .to_path_buf(),
+                    source_path: thumb.canon_path.clone(),
                     upload_name: thumb_name,
-                    mime_type: item.file.thumb_mime.unwrap_or("image/jpeg").to_string(),
+                    mime_type: thumb.mime.to_string(),
                     is_photo: false,
                     caption: String::new(),
                     restart: false,
@@ -399,7 +397,7 @@ impl ThumbRefs {
         for canon in batches
             .iter()
             .flatten()
-            .filter_map(|item| item.file.thumb_canon_path.as_ref())
+            .filter_map(|item| item.thumb.as_ref().map(|t| &t.canon_path))
         {
             *thumbs.counts.entry(canon.clone()).or_insert(0) += 1;
         }

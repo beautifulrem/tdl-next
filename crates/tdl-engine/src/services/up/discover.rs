@@ -38,21 +38,26 @@ impl UploadKind {
 }
 
 #[derive(Debug, Clone)]
+pub(super) struct ValidatedThumb {
+    pub(super) path: PathBuf,
+    pub(super) canon_path: PathBuf,
+    pub(super) meta: (u64, i64, u32),
+    pub(super) mime: &'static str,
+}
+
+#[derive(Debug, Clone)]
 pub(super) struct DiscoveredFile {
     pub(super) path: PathBuf,
     pub(super) canon_path: PathBuf,
     pub(super) size: u64,
     pub(super) mtime_secs: i64,
     pub(super) mtime_subsec_nanos: u32,
-    pub(super) thumb_path: Option<PathBuf>,
-    pub(super) thumb_canon_path: Option<PathBuf>,
-    pub(super) thumb_meta: Option<(u64, i64, u32)>,
-    pub(super) thumb_mime: Option<&'static str>,
 }
 
 #[derive(Debug, Clone)]
 pub(super) struct PreparedUploadItem {
     pub(super) file: DiscoveredFile,
+    pub(super) thumb: Option<ValidatedThumb>,
     pub(super) upload_name: String,
     pub(super) stem: String,
     pub(super) mime_type: String,
@@ -112,26 +117,12 @@ pub(super) fn collect_upload_files(
             .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
             .unwrap_or_default();
 
-        let (thumb_path, thumb_canon_path, thumb_meta, thumb_mime) =
-            match find_and_validate_thumb(&path)? {
-                Some(thumb) => (
-                    Some(thumb.path),
-                    Some(thumb.canon_path),
-                    Some(thumb.meta),
-                    Some(thumb.mime),
-                ),
-                None => (None, None, None, None),
-            };
         out.push(DiscoveredFile {
             path,
             canon_path: canon,
             size,
             mtime_secs: mtime.as_secs() as i64,
             mtime_subsec_nanos: mtime.subsec_nanos(),
-            thumb_path,
-            thumb_canon_path,
-            thumb_meta,
-            thumb_mime,
         });
     }
 
@@ -178,13 +169,6 @@ fn walk_upload_path_depth(
         "upload path '{}' is neither a file nor directory",
         path.display()
     )))
-}
-
-struct ValidatedThumb {
-    path: PathBuf,
-    canon_path: PathBuf,
-    meta: (u64, i64, u32),
-    mime: &'static str,
 }
 
 fn find_and_validate_thumb(file_path: &Path) -> Result<Option<ValidatedThumb>, EngineError> {
@@ -307,8 +291,16 @@ pub(super) fn prepare_upload_item(
         (UploadKind::Document, None)
     };
 
+    // MTProto `InputMediaUploadedPhoto` has no thumb field, so only non-photo items pair `.thumb`.
+    let thumb = if kind.is_photo() {
+        None
+    } else {
+        find_and_validate_thumb(&file.path)?
+    };
+
     Ok(PreparedUploadItem {
         file,
+        thumb,
         upload_name,
         stem,
         mime_type,
@@ -365,16 +357,15 @@ pub(super) fn compute_upload_idem_key(
             hasher.update((caption.len() as u64).to_le_bytes());
             hasher.update(caption.as_bytes());
         }
-        if let Some(ref tp) = item.file.thumb_canon_path {
-            let tp_str = tp.to_string_lossy();
+        if let Some(ref thumb) = item.thumb {
+            let tp_str = thumb.canon_path.to_string_lossy();
             hasher.update([1u8]);
             hasher.update((tp_str.len() as u64).to_le_bytes());
             hasher.update(tp_str.as_bytes());
-            if let Some((t_size, t_secs, t_nanos)) = item.file.thumb_meta {
-                hasher.update(t_size.to_le_bytes());
-                hasher.update(t_secs.to_le_bytes());
-                hasher.update(t_nanos.to_le_bytes());
-            }
+            let (t_size, t_secs, t_nanos) = thumb.meta;
+            hasher.update(t_size.to_le_bytes());
+            hasher.update(t_secs.to_le_bytes());
+            hasher.update(t_nanos.to_le_bytes());
         } else {
             hasher.update([0u8]);
         }
@@ -417,14 +408,10 @@ mod tests {
             .map(|f| prepare_upload_item(f, false).expect("prepare dotted"))
             .collect();
 
-        assert_ne!(
-            direct_items[0].file.thumb_path,
-            dotted_items[0].file.thumb_path
-        );
-        assert_eq!(
-            direct_items[0].file.thumb_canon_path,
-            dotted_items[0].file.thumb_canon_path
-        );
+        let direct_thumb = direct_items[0].thumb.as_ref().expect("direct thumb");
+        let dotted_thumb = dotted_items[0].thumb.as_ref().expect("dotted thumb");
+        assert_ne!(direct_thumb.path, dotted_thumb.path);
+        assert_eq!(direct_thumb.canon_path, dotted_thumb.canon_path);
 
         let ns = Namespace::default();
         let target = PeerRefData {
