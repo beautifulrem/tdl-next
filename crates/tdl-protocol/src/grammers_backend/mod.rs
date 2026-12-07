@@ -628,23 +628,32 @@ pub(crate) async fn import_authorization_rpc(
     Ok(())
 }
 
+pub(crate) struct ImportAuthOutcome {
+    pub(crate) result: Result<(), ProtocolError>,
+    pub(crate) timed_out: bool,
+    pub(crate) is_404: bool,
+}
+
 pub(crate) async fn import_authorization_on_sender(
     handle: &SenderPoolHandle,
     dc_id: i32,
     auth: ExportedAuth,
     timeout: Option<Duration>,
-) -> (Result<(), ProtocolError>, bool) {
+) -> ImportAuthOutcome {
     let req = build_import_auth(auth);
     let (res, timed_out) =
         invoke_sender_raw_with_timeout::<tl::functions::auth::ImportAuthorization>(
             handle, dc_id, &req.0, timeout,
         )
         .await;
-    (
-        res.map(|_| ())
+    let is_404 = res.as_ref().err().is_some_and(crate::error::is_transport_404);
+    ImportAuthOutcome {
+        result: res
+            .map(|_| ())
             .map_err(|e| tag_flood_dc(ProtocolError::from_invocation_error(e), dc_id)),
         timed_out,
-    )
+        is_404,
+    }
 }
 
 const MAX_APP_CONFIG_QUEUE_OPS: usize = 1024;

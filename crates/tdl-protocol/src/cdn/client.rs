@@ -679,16 +679,7 @@ impl CdnFetchCtx<'_> {
 }
 
 fn is_cdn_404(err: &CdnInvokeFailure) -> bool {
-    matches!(
-        err,
-        CdnInvokeFailure::Invocation(
-            grammers_mtsender::InvocationError::Transport(transport::Error::BadStatus {
-                status: 404,
-            }) | grammers_mtsender::InvocationError::Deserialize(mtp::DeserializeError::Transport(
-                transport::Error::BadStatus { status: 404 }
-            ),),
-        )
-    )
+    matches!(err, CdnInvokeFailure::Invocation(e) if crate::error::is_transport_404(e))
 }
 
 fn verify_and_slice_chunk(

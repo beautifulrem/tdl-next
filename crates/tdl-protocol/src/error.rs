@@ -205,6 +205,19 @@ impl ProtocolError {
 
 const _: () = assert!(std::mem::size_of::<ProtocolError>() <= 128);
 
+/// Returns `true` when `err` is an MTProto `-404` transport rejection (`AUTH_KEY_UNREGISTERED`),
+/// matching both direct `InvocationError::Transport` and `grammers-mtproto`'s wrapped
+/// `InvocationError::Deserialize(DeserializeError::Transport(_))` form.
+pub(crate) fn is_transport_404(err: &InvocationError) -> bool {
+    matches!(
+        err,
+        InvocationError::Transport(grammers_mtproto::transport::Error::BadStatus { status: 404 })
+            | InvocationError::Deserialize(grammers_mtproto::mtp::DeserializeError::Transport(
+                grammers_mtproto::transport::Error::BadStatus { status: 404 }
+            ))
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

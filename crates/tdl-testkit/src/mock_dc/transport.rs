@@ -222,12 +222,22 @@ async fn handle_dc_connection(
             .cloned()
         {
             k
+        } else if let Some(k) = shared
+            .dc_auth_keys
+            .get(&dc_id)
+            .filter(|ak| i64::from_le_bytes(ak.key_id()) == key_id_i64)
+            .cloned()
+        {
+            k
         } else {
-            shared
-                .dc_auth_keys
-                .get(&dc_id)
-                .cloned()
-                .ok_or_else(|| format!("unknown auth key for DC {dc_id}"))?
+            let mut w = writer_state.lock().await;
+            w.1.write_all(&(-404i32).to_le_bytes())
+                .await
+                .map_err(|e| format!("write -404 status failed: {e}"))?;
+            w.1.flush()
+                .await
+                .map_err(|e| format!("flush -404 status failed: {e}"))?;
+            continue;
         };
 
         let msgs = server_decrypt_v2(&frame, &auth_key)?;

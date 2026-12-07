@@ -12,10 +12,10 @@ use zeroize::Zeroizing;
 
 use crate::cdn::{RsaPublicKeyEntry, ensure_dc_auth_key, generate_media_only_auth_key};
 use crate::dc_locks::DcLocks;
-use crate::error::ProtocolError;
+use crate::error::{ProtocolError, is_transport_404};
 use crate::grammers_backend::connection::{MainHandle, spawn_sender_pool};
 use crate::grammers_backend::{
-    BackendConfig, export_authorization_rpc, import_authorization_on_sender,
+    BackendConfig, ImportAuthOutcome, export_authorization_rpc, import_authorization_on_sender,
     invoke_dc_with_timeout, invoke_sender_raw_with_timeout, tag_flood_dc,
 };
 use crate::session::{MediaLaneSession, TdlSession};
@@ -23,6 +23,15 @@ use crate::timeout::capped;
 use crate::types::{ExportedAuth, LaneLease, MediaPoolMetrics};
 
 const MAX_PROXY_EPOCH_RETRIES: usize = 8;
+
+enum MediaImportStep {
+    DhFailed(ProtocolError),
+    Imported {
+        outcome: ImportAuthOutcome,
+        key_before: Option<Zeroizing<[u8; 256]>>,
+        lane: Arc<MediaLane>,
+    },
+}
 
 /// The [`BackendConfig`] settings the per-DC media lane pool reads, plus the parsed test
 /// DC key.
@@ -344,28 +353,147 @@ impl MediaLanePool {
         .await
     }
 
+    fn lane_key_snapshot(
+        &self,
+        dc_id: i32,
+        separate_media_key: bool,
+    ) -> Option<Zeroizing<[u8; 256]>> {
+        if separate_media_key {
+            self.session.media_only_auth_key_snapshot(dc_id)
+        } else {
+            self.session.auth_key_snapshot(dc_id)
+        }
+    }
+
+    /// Invalidates a `-404`-rejected foreign primary or `media_only` auth key (never `home_dc`'s
+    /// primary login key) and evicts the affected lanes so the next retry cleanly re-keys.
+    /// Caller must hold `auth_locks.lock(dc_id)`.
+    async fn invalidate_rejected_key_locked(
+        &self,
+        dc_id: i32,
+        separate_media_key: bool,
+        rejected_key: Option<&[u8; 256]>,
+        failing_lane: Option<&Arc<MediaLane>>,
+    ) {
+        if !separate_media_key && dc_id == self.session.home_dc_id() {
+            if let Some(lane) = failing_lane {
+                self.evict_lane(dc_id, lane).await;
+            }
+            return;
+        }
+        let cleared = rejected_key.is_some_and(|key| {
+            if separate_media_key {
+                self.session
+                    .clear_media_only_auth_key_if_matches(dc_id, key)
+            } else {
+                self.session.clear_auth_key_if_matches(dc_id, key)
+            }
+        });
+        if cleared {
+            if separate_media_key {
+                self.media_auth_exported.write().await.remove(&dc_id);
+            } else {
+                self.auth_exported.write().await.remove(&dc_id);
+            }
+            let mut aborted = Vec::new();
+            {
+                let mut guard = self.lanes.write().await;
+                if let Some(vec) = guard.get_mut(&dc_id) {
+                    vec.retain(|lane| {
+                        let same_keyspace =
+                            self.uses_live_media_keyspace(lane.pinned_addr, lane.is_media_only)
+                                == separate_media_key;
+                        if same_keyspace {
+                            aborted.push(Arc::clone(lane));
+                            false
+                        } else {
+                            true
+                        }
+                    });
+                    if vec.is_empty() {
+                        guard.remove(&dc_id);
+                    }
+                }
+            }
+            if !separate_media_key
+                && let Some(primary) = self.primary_lanes.write().await.remove(&dc_id)
+            {
+                aborted.push(primary);
+            }
+            for lane in aborted {
+                lane.abort();
+            }
+        } else if let Some(lane) = failing_lane {
+            self.evict_lane(dc_id, lane).await;
+            self.evict_primary_lane(dc_id, lane).await;
+        }
+    }
+
+    async fn invalidate_rejected_key(
+        &self,
+        dc_id: i32,
+        separate_media_key: bool,
+        rejected_key: Option<&[u8; 256]>,
+        failing_lane: Option<&Arc<MediaLane>>,
+    ) {
+        let _auth_guard = self.auth_locks.lock(dc_id).await;
+        self.invalidate_rejected_key_locked(dc_id, separate_media_key, rejected_key, failing_lane)
+            .await;
+    }
+
     /// Exports authorization from home DC and imports it onto `lane` for `dc_id`.
     /// Caller must hold `auth_locks.lock(dc_id)`. Returns `(result, import_timed_out)`.
     async fn export_and_import_auth(
         &self,
         dc_id: i32,
-        lane: &MediaLane,
+        lane: &Arc<MediaLane>,
     ) -> (Result<(), ProtocolError>, bool) {
         let exported = match self.export_authorization(dc_id).await {
             Ok(exp) => exp,
             Err(err) => return (Err(err), false),
         };
-        let (res, timed_out) = import_authorization_on_sender(
+        let key_before = self.session.auth_key_snapshot(dc_id);
+        let outcome = import_authorization_on_sender(
             &lane.handle,
             dc_id,
             exported,
             self.config.backend.reconnect_timeout,
         )
         .await;
-        if res.is_ok() {
+        if outcome.result.is_ok() {
             self.auth_exported.write().await.insert(dc_id);
+        } else if outcome.is_404 {
+            self.invalidate_rejected_key_locked(dc_id, false, key_before.as_deref(), Some(lane))
+                .await;
         }
-        (res, timed_out)
+        (outcome.result, outcome.timed_out)
+    }
+
+    async fn try_import_live_media_auth(
+        &self,
+        dc_id: i32,
+        pinned_addr: SocketAddr,
+        proxy_url: Option<&str>,
+        probe_timeout: Option<Duration>,
+    ) -> Result<MediaImportStep, ProtocolError> {
+        if !self.session.has_media_only_auth_key(dc_id) {
+            match generate_media_only_auth_key(pinned_addr, proxy_url, dc_id, probe_timeout).await {
+                Ok(key) => self.session.set_media_only_auth_key(dc_id, *key),
+                Err(err) => return Ok(MediaImportStep::DhFailed(err)),
+            }
+        }
+        let key_before = self.session.media_only_auth_key_snapshot(dc_id);
+        // A failed export on the home DC is returned directly, not a reason to fall back.
+        let exported = self.export_authorization(dc_id).await?;
+        let (first_lane, _bootstrap_lease) = self.first_lane(dc_id, pinned_addr, true).await?;
+        let outcome =
+            import_authorization_on_sender(&first_lane.handle, dc_id, exported, probe_timeout)
+                .await;
+        Ok(MediaImportStep::Imported {
+            outcome,
+            key_before,
+            lane: first_lane,
+        })
     }
 
     /// Bootstraps a live foreign `media_only` DC (`PQInnerDataDc(dc = -dc_id)` + auth import),
@@ -388,42 +516,59 @@ impl MediaLanePool {
             let guard = self.proxy_url.read().await;
             (self.proxy_epoch.load(Ordering::Acquire), guard.clone())
         };
+        let proxy_str = proxy_url.as_deref().map(String::as_str);
         let probe_timeout = Some(capped(
             self.config.backend.reconnect_timeout,
             Duration::from_secs(10),
         ));
-        let dh_res: Result<(), ProtocolError> = async {
-            if !self.session.has_media_only_auth_key(dc_id) {
-                let key = generate_media_only_auth_key(
-                    pinned_addr,
-                    proxy_url.as_deref().map(String::as_str),
-                    dc_id,
-                    probe_timeout,
-                )
-                .await?;
-                self.session.set_media_only_auth_key(dc_id, *key);
-            }
-            Ok(())
-        }
-        .await;
+        let reused_cached_key = self.session.has_media_only_auth_key(dc_id);
 
         let mut spawned_media_lane: Option<Arc<MediaLane>> = None;
-        let media_setup_res = match dh_res {
-            Err(e) => Err(e),
-            Ok(()) => {
-                // A failed export on the home DC is returned, not a reason to fall back.
-                let exported = self.export_authorization(dc_id).await?;
-                let (first_lane, _bootstrap_lease) =
-                    self.first_lane(dc_id, pinned_addr, true).await?;
-                spawned_media_lane = Some(Arc::clone(&first_lane));
-                let (res, _timed_out) = import_authorization_on_sender(
-                    &first_lane.handle,
-                    dc_id,
-                    exported,
-                    probe_timeout,
-                )
-                .await;
-                res
+        let media_setup_res = match self
+            .try_import_live_media_auth(dc_id, pinned_addr, proxy_str, probe_timeout)
+            .await?
+        {
+            MediaImportStep::DhFailed(err) => Err(err),
+            MediaImportStep::Imported {
+                outcome,
+                key_before,
+                lane,
+            } if outcome.is_404 => {
+                self.invalidate_rejected_key_locked(dc_id, true, key_before.as_deref(), Some(&lane))
+                    .await;
+                if reused_cached_key {
+                    // Cached media_only key was evicted by Telegram: re-key once and retry import.
+                    match self
+                        .try_import_live_media_auth(dc_id, pinned_addr, proxy_str, probe_timeout)
+                        .await?
+                    {
+                        MediaImportStep::DhFailed(err) => Err(err),
+                        MediaImportStep::Imported {
+                            outcome: retry_out,
+                            key_before: retry_key,
+                            lane: retry_lane,
+                        } => {
+                            if retry_out.is_404 {
+                                self.invalidate_rejected_key_locked(
+                                    dc_id,
+                                    true,
+                                    retry_key.as_deref(),
+                                    Some(&retry_lane),
+                                )
+                                .await;
+                            }
+                            spawned_media_lane = Some(retry_lane);
+                            retry_out.result
+                        }
+                    }
+                } else {
+                    spawned_media_lane = Some(lane);
+                    outcome.result
+                }
+            }
+            MediaImportStep::Imported { outcome, lane, .. } => {
+                spawned_media_lane = Some(lane);
+                outcome.result
             }
         };
 
@@ -623,6 +768,8 @@ impl MediaLanePool {
             ))
         })?;
 
+        let separate_key = self.uses_live_media_keyspace(lane.pinned_addr, lane.is_media_only);
+        let key_before = self.lane_key_snapshot(lease.dc_id, separate_key);
         let (res, timed_out) = invoke_sender_raw_with_timeout(
             &lane.handle,
             lease.dc_id,
@@ -630,7 +777,17 @@ impl MediaLanePool {
             self.config.backend.reconnect_timeout,
         )
         .await;
-        if timed_out {
+        if let Err(ref err) = res
+            && is_transport_404(err)
+        {
+            self.invalidate_rejected_key(
+                lease.dc_id,
+                separate_key,
+                key_before.as_deref(),
+                Some(&lane),
+            )
+            .await;
+        } else if timed_out {
             self.evict_lane(lease.dc_id, &lane).await;
         }
         res.map_err(ProtocolError::from_invocation_error)
@@ -679,6 +836,7 @@ impl MediaLanePool {
         }
 
         let lane = self.primary_lane(dc_id, primary_addr).await?;
+        let key_before = self.session.auth_key_snapshot(dc_id);
         let (res, timed_out) = invoke_sender_raw_with_timeout(
             &lane.handle,
             dc_id,
@@ -686,7 +844,12 @@ impl MediaLanePool {
             self.config.backend.reconnect_timeout,
         )
         .await;
-        if timed_out {
+        if let Err(ref err) = res
+            && is_transport_404(err)
+        {
+            self.invalidate_rejected_key(dc_id, false, key_before.as_deref(), Some(&lane))
+                .await;
+        } else if timed_out {
             self.evict_primary_lane(dc_id, &lane).await;
         }
         res.map_err(|e| tag_flood_dc(ProtocolError::from_invocation_error(e), dc_id))

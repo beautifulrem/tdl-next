@@ -190,6 +190,15 @@ impl MockTelegramCluster {
         &self.shared.cdn_rsa_key.pkcs1_pem
     }
 
+    /// Evicts dynamically negotiated auth keys for `dc_id` so subsequent RPCs return `-404`.
+    pub async fn evict_dynamic_dc_auth_keys(&self, dc_id: i32) {
+        self.shared
+            .dynamic_dc_auth_keys
+            .write()
+            .await
+            .retain(|&(d, _), _| d != dc_id);
+    }
+
     /// Returns `base` pointed at this cluster: DC 1 resolves to the mock primary and the test
     /// RSA keys for its DCs and CDN DC 203 are trusted. Every other field comes from `base`.
     pub fn backend_config(&self, base: BackendConfig) -> BackendConfig {

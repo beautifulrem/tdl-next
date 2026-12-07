@@ -14,7 +14,7 @@ use std::sync::{Arc, PoisonError, RwLock, RwLockReadGuard, RwLockWriteGuard};
 use grammers_session::SessionData;
 use grammers_session::types::{ChannelKind, DcOption, PeerAuth, PeerInfo};
 use grammers_tl_types as tl;
-use zeroize::Zeroize;
+use zeroize::{Zeroize, Zeroizing};
 
 use crate::types::{DcEndpointTable, DcOptionInfo, PeerIdKind, PeerRefData};
 
@@ -337,6 +337,54 @@ impl TdlSession {
             .dc_options
             .get(&dc_id)
             .and_then(|d| d.auth_key)
+    }
+
+    pub(crate) fn auth_key_snapshot(&self, dc_id: i32) -> Option<Zeroizing<[u8; 256]>> {
+        self.read_state()
+            .data
+            .dc_options
+            .get(&dc_id)
+            .and_then(|d| d.auth_key)
+            .map(Zeroizing::new)
+    }
+
+    pub(crate) fn media_only_auth_key_snapshot(&self, dc_id: i32) -> Option<Zeroizing<[u8; 256]>> {
+        self.read_state()
+            .media_only_auth_keys
+            .get(&dc_id)
+            .copied()
+            .map(Zeroizing::new)
+    }
+
+    /// Zeroizes and removes `dc_id`'s primary `auth_key` only if it still equals `rejected`.
+    pub(crate) fn clear_auth_key_if_matches(&self, dc_id: i32, rejected: &[u8; 256]) -> bool {
+        let mut guard = self.write_state();
+        if let Some(dc) = guard.data.dc_options.get_mut(&dc_id)
+            && dc.auth_key.as_ref() == Some(rejected)
+        {
+            if let Some(ref mut key) = dc.auth_key {
+                key.zeroize();
+            }
+            dc.auth_key = None;
+            return true;
+        }
+        false
+    }
+
+    /// Zeroizes and removes `dc_id`'s live `media_only` `auth_key` only if it still equals `rejected`.
+    pub(crate) fn clear_media_only_auth_key_if_matches(
+        &self,
+        dc_id: i32,
+        rejected: &[u8; 256],
+    ) -> bool {
+        let mut guard = self.write_state();
+        if guard.media_only_auth_keys.get(&dc_id) == Some(rejected) {
+            if let Some(mut key) = guard.media_only_auth_keys.remove(&dc_id) {
+                key.zeroize();
+            }
+            return true;
+        }
+        false
     }
 
     pub(crate) fn set_media_only_auth_key(&self, dc_id: i32, auth_key: [u8; 256]) {

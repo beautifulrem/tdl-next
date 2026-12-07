@@ -525,3 +525,87 @@ async fn concurrent_config_refresh_coalesces_across_lanes_and_missing_cdn_dcs() 
 
     backend.shutdown().await;
 }
+
+#[tokio::test]
+async fn foreign_dc_404_invalidates_stale_auth_key_and_recovers_on_retry() {
+    let cluster = MockTelegramCluster::start().await;
+    let payload = MockTelegramCluster::deterministic_bytes(16_384, 0x7E);
+    let loc = cluster
+        .seed_file_on_dc(22_002, payload.clone(), 2, None)
+        .await;
+
+    let session = cluster.build_client_session();
+    let home_key_before = session
+        .export_snapshot()
+        .dc_options
+        .into_iter()
+        .find(|o| o.id == 1)
+        .and_then(|o| o.auth_key_hex.clone());
+    // Replace DC 2's valid key with a stale unknown key that MockDcServer rejects with `-404`.
+    session.set_auth_key(2, [0xDE; 256]);
+
+    let backend = GrammersBackend::connect(
+        Arc::clone(&session),
+        cluster.backend_config(BackendConfig::default()),
+    )
+    .await
+    .expect("connect");
+    backend.refresh_dc_config().await.expect("refresh config");
+
+    // 1. First acquire_lane(2) fails importAuthorization with `-404` -> TransientDisconnect
+    // and invalidates the stale DC 2 key so the next acquire cleanly re-keys via DH.
+    let err = backend
+        .acquire_lane(2)
+        .await
+        .expect_err("stale foreign DC key must fail with -404 TransientDisconnect");
+    assert!(
+        matches!(err, ProtocolError::TransientDisconnect(_)),
+        "expected TransientDisconnect on -404, got {err:?}"
+    );
+
+    let lease = backend
+        .acquire_lane(2)
+        .await
+        .expect("retry acquire_lane must re-key DC 2 and succeed");
+    let chunk0 = backend
+        .get_file_chunk(&lease, &loc, 0, 4096, true, false, None)
+        .await
+        .expect("download chunk 0 after initial -404 re-key");
+    assert_eq!(chunk0.bytes, payload[..4096]);
+
+    // 2. Evict DC 2's active dynamic auth key mid-session: invoking on the active lease returns
+    // `-404` -> TransientDisconnect, invalidates the evicted key + auth_exported, and the next
+    // acquire_lane + get_file_chunk cleanly re-keys and succeeds.
+    cluster.evict_dynamic_dc_auth_keys(2).await;
+    let mid_err = backend
+        .get_file_chunk(&lease, &loc, 4096, 4096, true, false, None)
+        .await
+        .expect_err("evicted active DC 2 key must fail with -404 TransientDisconnect");
+    assert!(
+        matches!(mid_err, ProtocolError::TransientDisconnect(_)),
+        "expected TransientDisconnect on mid-session -404, got {mid_err:?}"
+    );
+    drop(lease);
+
+    let lease2 = backend
+        .acquire_lane(2)
+        .await
+        .expect("post-eviction acquire_lane must re-key DC 2");
+    let chunk1 = backend
+        .get_file_chunk(&lease2, &loc, 4096, 4096, true, false, None)
+        .await
+        .expect("download chunk 1 after mid-session -404 re-key");
+    assert_eq!(chunk1.bytes, payload[4096..8192]);
+    drop(lease2);
+
+    // Home DC primary auth key must remain untouched throughout foreign `-404` recoveries.
+    let home_key_after = session
+        .export_snapshot()
+        .dc_options
+        .into_iter()
+        .find(|o| o.id == 1)
+        .and_then(|o| o.auth_key_hex.clone());
+    assert_eq!(home_key_after, home_key_before);
+
+    backend.shutdown().await;
+}
