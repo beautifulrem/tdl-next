@@ -355,10 +355,16 @@ impl Worker {
                 Ok(Some(task)) => task_name(&task),
                 _ => id.to_string(),
             };
-            op_guard.cancel_pending_resume();
             let (res, ok_verb, err_verb) = match action {
-                TaskControlAction::Pause => (c.engine.pause_task(id).await, "Paused", "Pause"),
-                TaskControlAction::Cancel => (c.engine.cancel_task(id).await, "Canceled", "Cancel"),
+                TaskControlAction::Pause => {
+                    op_guard.cancel_pending_resume();
+                    (c.engine.pause_task(id).await, "Paused", "Pause")
+                }
+                TaskControlAction::Cancel => {
+                    let res = c.engine.cancel_task(id).await;
+                    op_guard.cancel_pending_resume();
+                    (res, "Canceled", "Cancel")
+                }
             };
             drop(op_guard);
             let (is_error, message) = match res {

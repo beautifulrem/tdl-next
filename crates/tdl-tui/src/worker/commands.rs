@@ -211,7 +211,7 @@ pub(super) async fn resume_task(
         return;
     }
     let item_cancel = dl_cancel.child_token();
-    let Some(_resume_slot) = op_guard.try_arm_resume(item_cancel.clone()) else {
+    let Some(resume_slot) = op_guard.try_arm_resume(item_cancel.clone()) else {
         return;
     };
     if let Ok(Some(task)) = st.get_task(id).await
@@ -225,11 +225,13 @@ pub(super) async fn resume_task(
         let message = format!(
             "Resuming uploads/forwards from the TUI isn't supported (target chat is not stored); re-run the original `tdln {cmd}` command"
         );
+        drop(resume_slot);
         drop(op_guard);
         c.banner(true, message).await;
         return;
     }
     if let Err(err) = eng.resume_task(id).await {
+        drop(resume_slot);
         drop(op_guard);
         c.banner(true, format!("Resume failed: {err}")).await;
         return;
@@ -239,11 +241,13 @@ pub(super) async fn resume_task(
         Ok(Some(task)) if task.state == TransferState::Queued => task,
         Ok(Some(_)) => return,
         Ok(None) => {
+            drop(resume_slot);
             drop(op_guard);
             c.banner(false, format!("Task {id} queued")).await;
             return;
         }
         Err(err) => {
+            drop(resume_slot);
             drop(op_guard);
             c.banner(true, format!("Failed to load task {id}: {err}"))
                 .await;
@@ -252,6 +256,7 @@ pub(super) async fn resume_task(
     };
     let name = task_name(&task);
     let (Some(media), Some(dest)) = (task.media, task.destination) else {
+        drop(resume_slot);
         drop(op_guard);
         c.banner(false, format!("Queued '{name}'")).await;
         return;
@@ -270,7 +275,7 @@ pub(super) async fn resume_task(
     }
     c.banner(false, format!("Resumed '{name}'")).await;
     drop(op_guard);
-    if let Err(err) = eng
+    let dl_res = eng
         .run_download(
             KernelDownloadRequest {
                 task_id: Some(task.id),
@@ -286,9 +291,15 @@ pub(super) async fn resume_task(
             },
             item_cancel.clone(),
         )
-        .await
+        .await;
+    drop(resume_slot);
+    if let Err(err) = dl_res
         && !err.is_canceled()
         && !item_cancel.is_cancelled()
+        && !matches!(
+            err,
+            tdl_engine::EngineError::InvalidState(tid, TransferState::Canceled) if tid == task.id
+        )
     {
         c.banner(true, format!("Download '{name}' failed: {err}"))
             .await;
