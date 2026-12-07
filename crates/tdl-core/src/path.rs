@@ -201,7 +201,21 @@ impl SafePath {
     /// and Windows reserved names.
     pub fn resolve_contained(base_dir: &Path, rel_path: &Path) -> Result<Self, CoreError> {
         let segments = parse_and_validate_relative(rel_path)?;
+        Self::resolve_contained_segments(base_dir, segments)
+    }
 
+    /// Validates `rel_path`, creates `base_dir` if it does not yet exist, then resolves `rel_path`
+    /// strictly inside it without touching disk when `rel_path` is invalid.
+    pub fn resolve_contained_or_create_base(
+        base_dir: &Path,
+        rel_path: &Path,
+    ) -> Result<Self, CoreError> {
+        let segments = parse_and_validate_relative(rel_path)?;
+        std::fs::create_dir_all(base_dir)?;
+        Self::resolve_contained_segments(base_dir, segments)
+    }
+
+    fn resolve_contained_segments(base_dir: &Path, segments: Vec<String>) -> Result<Self, CoreError> {
         let canon_base = std::fs::canonicalize(base_dir).map_err(|e| {
             CoreError::UnsafePath(format!(
                 "cannot canonicalize base directory '{}': {e}",
@@ -227,15 +241,6 @@ impl SafePath {
             relative_path: clean_rel,
             resolved_path,
         })
-    }
-
-    /// Creates `base_dir` if it does not yet exist, then resolves `rel_path` strictly inside it.
-    pub fn resolve_contained_or_create_base(
-        base_dir: &Path,
-        rel_path: &Path,
-    ) -> Result<Self, CoreError> {
-        std::fs::create_dir_all(base_dir)?;
-        Self::resolve_contained(base_dir, rel_path)
     }
 
     /// Canonicalized base directory.
@@ -813,6 +818,25 @@ mod tests {
         }
         done.store(true, Ordering::Relaxed);
         writer.join().expect("writer join");
+    }
+
+    #[test]
+    fn resolve_contained_or_create_base_rejects_invalid_rel_before_creating_dir() {
+        let tmp = tempdir().expect("tempdir");
+        let missing_base = tmp.path().join("never_created");
+        let err = SafePath::resolve_contained_or_create_base(&missing_base, Path::new("../escape"))
+            .expect_err("traversal must fail");
+        assert!(matches!(err, CoreError::UnsafePath(_)));
+        assert!(
+            !missing_base.exists(),
+            "invalid relative path must not create base_dir on disk"
+        );
+
+        let file_base = tmp.path().join("existing_file");
+        std::fs::write(&file_base, b"x").expect("write");
+        let err = SafePath::resolve_contained_or_create_base(&file_base, Path::new("../escape"))
+            .expect_err("traversal against file base must fail with UnsafePath");
+        assert!(matches!(err, CoreError::UnsafePath(_)));
     }
 
     proptest! {
