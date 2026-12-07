@@ -299,6 +299,14 @@ impl SecretStore {
         creds: &AccountCredentials,
         return_prev: bool,
     ) -> Result<Option<PreviousAccountPayload>, StorageError> {
+        if let Some(&dc_id) = creds.dc_auth_keys.keys().find(|&&dc_id| dc_id <= 0) {
+            return Err(StorageError::Domain(tdl_core::CoreError::InvalidConfig(
+                format!(
+                    "invalid non-positive DC id {dc_id} for auth_key in namespace '{}'",
+                    creds.namespace
+                ),
+            )));
+        }
         let dto = AccountCredentialsDto::from_domain(creds);
         match self.status.active_backend {
             SecretBackendKind::OsKeyring => {

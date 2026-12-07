@@ -34,6 +34,14 @@ fn split_session_snapshot(
     proxy_password: Option<Zeroizing<String>>,
     snapshot: &SessionSnapshot,
 ) -> Result<(AccountCredentials, SessionNonSecretMetadata), StorageError> {
+    if snapshot.home_dc <= 0 {
+        return Err(StorageError::Domain(tdl_core::CoreError::InvalidConfig(
+            format!(
+                "invalid non-positive home_dc {} for namespace '{namespace}'",
+                snapshot.home_dc
+            ),
+        )));
+    }
     let mut dc_auth_keys: BTreeMap<i32, Zeroizing<[u8; 256]>> = BTreeMap::new();
     let mut endpoint_map: BTreeMap<i32, DcEndpointRecord> = BTreeMap::new();
 
@@ -45,6 +53,14 @@ fn split_session_snapshot(
         cdn_addr: None,
     };
     for dc in &snapshot.dc_options {
+        if dc.id <= 0 {
+            return Err(StorageError::Domain(tdl_core::CoreError::InvalidConfig(
+                format!(
+                    "invalid non-positive DC id {} in session snapshot for namespace '{namespace}'",
+                    dc.id
+                ),
+            )));
+        }
         if let Some(ref hex) = dc.auth_key_hex {
             let key = decode_hex_256(hex).ok_or_else(|| {
                 StorageError::VaultCorrupted(format!(
@@ -62,12 +78,22 @@ fn split_session_snapshot(
     // A DC that only has a media-only or CDN address gets unspecified regular addresses.
     let unspecified = |dc_id| endpoint(dc_id, "0.0.0.0:0".to_string(), "[::]:0".to_string());
     for (&dc_id, addr) in &snapshot.media_only_endpoints {
+        if dc_id == 0 || dc_id == i32::MIN {
+            return Err(StorageError::Domain(tdl_core::CoreError::InvalidConfig(
+                format!("invalid media_only endpoint DC id {dc_id} for namespace '{namespace}'"),
+            )));
+        }
         endpoint_map
             .entry(dc_id)
             .or_insert_with(|| unspecified(dc_id))
             .media_only_addr = Some(addr.to_string());
     }
     for (&dc_id, addr) in &snapshot.cdn_endpoints {
+        if dc_id == 0 || dc_id == i32::MIN {
+            return Err(StorageError::Domain(tdl_core::CoreError::InvalidConfig(
+                format!("invalid cdn endpoint DC id {dc_id} for namespace '{namespace}'"),
+            )));
+        }
         endpoint_map
             .entry(dc_id)
             .or_insert_with(|| unspecified(dc_id))

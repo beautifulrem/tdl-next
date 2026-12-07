@@ -680,6 +680,71 @@ async fn backup_import_rejects_non_positive_auth_key_dc_ids_and_i32_min_endpoint
     assert!(matches!(err, StorageError::BackupFormat(_)), "got {err:?}");
     assert!(secrets.load_account(&ns).is_err(), "must not mutate vault");
 
+    // Write-side symmetry: store_account and save_session_split_with_proxy reject invalid DC IDs
+    // before mutating vault or SQLite.
+    for bad_dc in [0i32, -2, i32::MIN] {
+        let bad_creds = AccountCredentials {
+            namespace: ns.clone(),
+            user_id: Some(1001),
+            app_id: 2040,
+            app_hash: Zeroizing::new("b18441a1ff607e10a989891a5462e627".to_string()),
+            app_kind: "desktop".to_string(),
+            dc_auth_keys: BTreeMap::from([(bad_dc, synthetic_auth_key(0x55))]),
+            proxy_password: None,
+        };
+        let err = secrets
+            .store_account(&bad_creds)
+            .expect_err("store_account must reject non-positive DC id");
+        assert!(matches!(err, StorageError::Domain(_)), "got {err:?}");
+        assert!(secrets.load_account(&ns).is_err(), "must not mutate vault");
+    }
+
+    let bad_home_snap = SessionSnapshot {
+        home_dc: 0,
+        dc_options: Vec::new(),
+        updates_state: SnapshotUpdatesState::default(),
+        peers: Vec::new(),
+        media_only_endpoints: std::collections::HashMap::new(),
+        cdn_endpoints: std::collections::HashMap::new(),
+    };
+    let err = storage
+        .save_session_split_with_proxy(
+            &secrets,
+            &ns,
+            &AppProfile::desktop(),
+            (Some(1001), None),
+            &bad_home_snap,
+            5_000,
+        )
+        .await
+        .expect_err("save_session_split must reject home_dc <= 0");
+    assert!(matches!(err, StorageError::Domain(_)), "got {err:?}");
+
+    let bad_media_snap = SessionSnapshot {
+        home_dc: 2,
+        dc_options: Vec::new(),
+        updates_state: SnapshotUpdatesState::default(),
+        peers: Vec::new(),
+        media_only_endpoints: std::collections::HashMap::from([(
+            i32::MIN,
+            "198.51.100.1:443".parse().expect("addr"),
+        )]),
+        cdn_endpoints: std::collections::HashMap::new(),
+    };
+    let err = storage
+        .save_session_split_with_proxy(
+            &secrets,
+            &ns,
+            &AppProfile::desktop(),
+            (Some(1001), None),
+            &bad_media_snap,
+            5_000,
+        )
+        .await
+        .expect_err("save_session_split must reject i32::MIN media_only endpoint");
+    assert!(matches!(err, StorageError::Domain(_)), "got {err:?}");
+    assert!(secrets.load_account(&ns).is_err(), "must not mutate vault");
+
     storage.shutdown().await.expect("shutdown");
 }
 
