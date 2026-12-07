@@ -14,13 +14,33 @@ use crate::types::{
     CdnRedirectInfo, DownloadChunk, FileLocation, LaneLease, MediaPoolMetrics, TakeoutSessionId,
 };
 
+impl GrammersBackend {
+    fn needs_config_refresh_for_lane(&self, dc_id: i32, home_dc: i32) -> bool {
+        let refreshed = self.config_refreshed.load(Ordering::Acquire);
+        if self.test_dc_key.is_some() && !refreshed {
+            return true;
+        }
+        if dc_id == home_dc {
+            return false;
+        }
+        if !self.session.has_dc_endpoint(dc_id, self.config.use_ipv6) {
+            return true;
+        }
+        self.config.prefer_media_only
+            && !refreshed
+            && !self
+                .session
+                .dc_endpoint_table()
+                .preferred_media_addr(dc_id, self.config.use_ipv6)
+                .is_some_and(|(_, is_media)| is_media)
+    }
+}
+
 #[async_trait]
 impl MediaPool for GrammersBackend {
     async fn acquire_lane(&self, dc_id: i32) -> Result<LaneLease, ProtocolError> {
         let home_dc = self.session.home_dc_id();
-        if (self.test_dc_key.is_some() && !self.config_refreshed.load(Ordering::Acquire))
-            || (!self.session.has_dc_endpoint(dc_id, self.config.use_ipv6) && dc_id != home_dc)
-        {
+        if self.needs_config_refresh_for_lane(dc_id, home_dc) {
             self.refresh_dc_config()
                 .await
                 .map_err(|e| tag_flood_dc(e, home_dc))?;

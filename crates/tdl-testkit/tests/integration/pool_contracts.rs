@@ -306,3 +306,77 @@ async fn thread_zero_reply_to_guard_and_m4_rpcs() {
     backend.log_out().await.expect("log_out");
     backend.shutdown().await;
 }
+
+#[tokio::test]
+async fn live_foreign_dc_acquire_lane_discovers_media_only_once() {
+    let cluster = MockTelegramCluster::start().await;
+    // Simulate a live phone/QR session (`test_dc_pubkey_pem: None`): primary endpoints + auth keys
+    // for DC 1 and DC 2 exist, while `media_only` and `cdn` tables start empty.
+    let mut snap = cluster.build_client_session().export_snapshot();
+    snap.media_only_endpoints.clear();
+    snap.cdn_endpoints.clear();
+    let session = Arc::new(tdl_protocol::TdlSession::from_snapshot(snap));
+    session.set_dc_endpoint(1, cluster.dc1_primary.addr, None, false, false);
+    session.set_dc_endpoint(2, cluster.dc2_primary.addr, None, false, false);
+
+    let backend = GrammersBackend::connect(
+        Arc::clone(&session),
+        BackendConfig {
+            prefer_media_only: true,
+            test_dc_pubkey_pem: None,
+            ..BackendConfig::default()
+        },
+    )
+    .await
+    .expect("connect");
+
+    let count_get_config = || async {
+        cluster
+            .dc1_primary
+            .metrics()
+            .await
+            .request_log
+            .iter()
+            .filter(|r| r.constructor_id == 0xc4f9_186b)
+            .count()
+    };
+
+    // Warm MainConnection's lazy `initConnection(help.getConfig)` before measuring `acquire_lane`.
+    let _ = backend.get_self_user().await;
+    let baseline = count_get_config().await;
+
+    // Home DC lane does not trigger a foreign media_only discovery refresh.
+    let home_lease = backend.acquire_lane(1).await.expect("home lane");
+    drop(home_lease);
+    let before_foreign = count_get_config().await;
+    assert_eq!(
+        before_foreign, baseline,
+        "home DC acquire_lane must not trigger help.getConfig"
+    );
+
+    // First foreign DC acquire triggers help.getConfig and upgrades to DC 2's media_only endpoint.
+    let foreign_lease = backend.acquire_lane(2).await.expect("foreign lane");
+    assert!(
+        foreign_lease.is_media_only,
+        "expected foreign DC acquire_lane to discover and use media_only endpoint"
+    );
+    drop(foreign_lease);
+    let after_first_foreign = count_get_config().await;
+    assert_eq!(
+        after_first_foreign - before_foreign,
+        1,
+        "first foreign DC acquire must trigger exactly one help.getConfig"
+    );
+
+    // Subsequent acquires must not re-fire help.getConfig.
+    let foreign_lease_2 = backend.acquire_lane(2).await.expect("foreign lane 2");
+    assert!(foreign_lease_2.is_media_only);
+    drop(foreign_lease_2);
+    assert_eq!(
+        count_get_config().await,
+        after_first_foreign,
+        "subsequent foreign DC acquires must reuse cached media_only table"
+    );
+
+    backend.shutdown().await;
+}
