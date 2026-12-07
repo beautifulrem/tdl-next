@@ -613,9 +613,16 @@ impl TransferKernel {
                 task.attempt = updated.attempt;
                 task.rate_limit_until_ms = updated.rate_limit_until_ms;
                 task.updated_at_ms = updated.updated_at_ms;
+                task.last_error = updated.last_error;
             }
             TaskStateUpdateOutcome::StateMismatch(actual) => {
                 task.state = actual;
+                if let Some(stored) = self.storage.get_task(task.id).await? {
+                    task.attempt = stored.attempt;
+                    task.rate_limit_until_ms = stored.rate_limit_until_ms;
+                    task.updated_at_ms = stored.updated_at_ms;
+                    task.last_error = stored.last_error;
+                }
             }
         }
         self.storage.flush().await?;

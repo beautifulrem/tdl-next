@@ -609,18 +609,36 @@ pub(super) fn build_progress_snapshot(params: ProgressParams<'_>) -> TaskProgres
 }
 
 impl TransferKernel {
+    /// Transitions `task_id` into `WaitingRateLimit` (`enter = Some(...)`) or back to `Running`
+    /// (`enter = None`), updating only rate-limit/transition fields on `FloodStateTarget::Task`.
     async fn apply_rate_limit_transition(
         &self,
         task_id: TransferId,
         target: &mut FloodStateTarget<'_>,
-        from: TransferState,
-        to: TransferState,
-        retry_after_ms: Option<i64>,
-        reason: Option<String>,
+        enter: Option<(i64, String, &CancelToken)>,
     ) {
+        let (from, to, retry_after_ms, reason, cancel) = match enter {
+            Some((until_ms, reason, cancel)) => (
+                TransferState::Running,
+                TransferState::WaitingRateLimit,
+                Some(until_ms),
+                Some(reason),
+                Some(cancel),
+            ),
+            None => (
+                TransferState::WaitingRateLimit,
+                TransferState::Running,
+                None,
+                None,
+                None,
+            ),
+        };
         match target {
             FloodStateTarget::Shared(task_state) => {
                 let mut state_guard = task_state.lock().await;
+                if cancel.is_some_and(CancelToken::is_cancelled) {
+                    return;
+                }
                 if *state_guard == from
                     && self
                         .persist_transition(task_id, from, &[], to, reason, retry_after_ms)
@@ -631,12 +649,19 @@ impl TransferKernel {
                 }
             }
             FloodStateTarget::Task(task) => {
+                if cancel.is_some_and(CancelToken::is_cancelled) {
+                    return;
+                }
                 if task.state == from
                     && let Ok(updated) = self
                         .persist_transition(task_id, from, &[], to, reason, retry_after_ms)
                         .await
                 {
-                    **task = updated;
+                    task.state = updated.state;
+                    task.attempt = updated.attempt;
+                    task.rate_limit_until_ms = updated.rate_limit_until_ms;
+                    task.updated_at_ms = updated.updated_at_ms;
+                    task.last_error = updated.last_error;
                 }
             }
         }
@@ -653,6 +678,9 @@ impl TransferKernel {
         premium: bool,
         cancel: &CancelToken,
     ) -> Result<(), EngineError> {
+        if cancel.is_cancelled() {
+            return Err(EngineError::Canceled);
+        }
         let until_ms = self
             .pool
             .cooldowns()
@@ -660,10 +688,11 @@ impl TransferKernel {
         self.apply_rate_limit_transition(
             task_id,
             target,
-            TransferState::Running,
-            TransferState::WaitingRateLimit,
-            Some(until_ms),
-            Some(format!("flood wait {seconds}s (premium={premium})")),
+            Some((
+                until_ms,
+                format!("flood wait {seconds}s (premium={premium})"),
+                cancel,
+            )),
         )
         .await;
 
@@ -672,15 +701,8 @@ impl TransferKernel {
             .wait_dc_ready(dc_id, Some(task_id), cancel, self.pool.bus())
             .await?;
 
-        self.apply_rate_limit_transition(
-            task_id,
-            target,
-            TransferState::WaitingRateLimit,
-            TransferState::Running,
-            None,
-            None,
-        )
-        .await;
+        self.apply_rate_limit_transition(task_id, target, None)
+            .await;
         Ok(())
     }
 
@@ -693,14 +715,14 @@ impl TransferKernel {
         seconds: u32,
         cancel: &CancelToken,
     ) -> Result<(), EngineError> {
+        if cancel.is_cancelled() {
+            return Err(EngineError::Canceled);
+        }
         let until_ms = self.pool.cooldowns().record_slowmode(0, seconds);
         self.apply_rate_limit_transition(
             task_id,
             target,
-            TransferState::Running,
-            TransferState::WaitingRateLimit,
-            Some(until_ms),
-            Some(format!("slowmode wait {seconds}s")),
+            Some((until_ms, format!("slowmode wait {seconds}s"), cancel)),
         )
         .await;
 
@@ -709,15 +731,8 @@ impl TransferKernel {
             .wait_slowmode_ready(0, Some(task_id), cancel, self.pool.bus())
             .await?;
 
-        self.apply_rate_limit_transition(
-            task_id,
-            target,
-            TransferState::WaitingRateLimit,
-            TransferState::Running,
-            None,
-            None,
-        )
-        .await;
+        self.apply_rate_limit_transition(task_id, target, None)
+            .await;
         Ok(())
     }
 

@@ -55,10 +55,17 @@ struct QueuedChunk {
     epoch: u64,
 }
 
+struct WorkerError {
+    err: EngineError,
+    /// Epoch of the fetch when `err` came from `fetch_chunk_resilient`; `None` for refresh/commit
+    /// errors so real storage/IO failures still abort the transfer immediately.
+    stale_fetch_epoch: Option<u64>,
+}
+
 /// Shared concurrent state for a multi-worker known-size download.
 ///
 /// Lock acquisition order (strictly preserved to prevent deadlocks):
-/// 1. `endpoint.refresh_lock` -> `size_epoch_lock` -> `bitmap` -> `queue`
+/// 1. `endpoint.refresh_lock` -> `size_epoch_lock` -> `bitmap` -> `queue` -> `epoch_cancel`
 /// 2. `task_state` (always released before awaiting DC cooldowns)
 struct DownloadSharedState {
     task_id: TransferId,
@@ -73,6 +80,9 @@ struct DownloadSharedState {
     queue: Mutex<VecDeque<QueuedChunk>>,
     size_epoch_lock: RwLock<()>,
     reset_epoch: AtomicU64,
+    /// Per-epoch child token of the download's cancel token; swapped and canceled on payload swaps
+    /// so obsolete epoch workers sleeping in flood/retry waits exit promptly.
+    epoch_cancel: Mutex<(u64, CancelToken)>,
     refresh_count: AtomicU32,
     chunks_done: AtomicU64,
     total_chunks: AtomicU64,
@@ -99,6 +109,7 @@ impl DownloadSharedState {
         total_size: u64,
         resumed_bytes: u64,
         initial_chunks: Vec<ChunkSpec>,
+        cancel: &CancelToken,
     ) -> Self {
         let total_chunks = (initial_chunks.len() as u64).max(1);
         Self {
@@ -122,6 +133,7 @@ impl DownloadSharedState {
             ),
             size_epoch_lock: RwLock::new(()),
             reset_epoch: AtomicU64::new(0),
+            epoch_cancel: Mutex::new((0, cancel.child_token())),
             refresh_count: AtomicU32::new(0),
             chunks_done: AtomicU64::new(0),
             total_chunks: AtomicU64::new(total_chunks),
@@ -292,6 +304,7 @@ impl TransferKernel {
             total_size,
             resumed_bytes,
             initial_chunks,
+            cancel,
         ));
 
         let mut workers = JoinSet::new();
@@ -323,11 +336,20 @@ impl TransferKernel {
                 let Some(spec) = shared.queue.lock().await.pop_front() else {
                     break;
                 };
+                let epoch_tok = {
+                    let guard = shared.epoch_cancel.lock().await;
+                    if guard.0 != spec.epoch {
+                        continue;
+                    }
+                    guard.1.clone()
+                };
                 let kernel = self.clone();
                 let s = Arc::clone(&shared);
                 let w = Arc::clone(writer);
-                let c = cancel.child_token();
-                workers.spawn(async move { kernel.process_chunk_spec(s, w, spec, c).await });
+                let outer = cancel.clone();
+                workers.spawn(async move {
+                    kernel.process_chunk_spec(s, w, spec, epoch_tok, outer).await
+                });
             }
 
             if workers.is_empty() {
@@ -367,15 +389,20 @@ impl TransferKernel {
                                 break;
                             }
                         }
-                        Ok(Err(err)) => {
-                            if !err.is_canceled()
-                                && !cancel.is_cancelled()
-                                && let Some(loc) = shared.switch_to_stream.lock().await.take()
-                            {
-                                switch_location = Some(loc);
-                                break;
+                        Ok(Err(werr)) => {
+                            if !werr.err.is_canceled() && !cancel.is_cancelled() {
+                                if let Some(loc) = shared.switch_to_stream.lock().await.take() {
+                                    switch_location = Some(loc);
+                                    break;
+                                }
+                                if werr
+                                    .stale_fetch_epoch
+                                    .is_some_and(|ep| shared.reset_epoch.load(Ordering::Acquire) != ep)
+                                {
+                                    continue;
+                                }
                             }
-                            first_err = Some(err);
+                            first_err = Some(werr.err);
                             break;
                         }
                         Err(join_err) => {
@@ -438,8 +465,9 @@ impl TransferKernel {
         shared: Arc<DownloadSharedState>,
         writer: Arc<BoundedDiskWriter>,
         qchunk: QueuedChunk,
-        cancel: CancelToken,
-    ) -> Result<(), EngineError> {
+        epoch_cancel: CancelToken,
+        outer_cancel: CancelToken,
+    ) -> Result<(), WorkerError> {
         let spec = qchunk.spec;
         let force_master = qchunk.force_master;
         let initial_reset_epoch = qchunk.epoch;
@@ -471,21 +499,40 @@ impl TransferKernel {
             if shared.reset_epoch.load(Ordering::Acquire) != initial_reset_epoch {
                 return Ok(());
             }
-            match fetch_chunk_resilient(
+            let attempt = match fetch_chunk_resilient(
                 &self.pool,
                 &shared.endpoint,
                 req,
                 &policy,
                 &mut counters,
                 &mut flood_handler,
-                &cancel,
+                &epoch_cancel,
             )
-            .await?
+            .await
             {
+                Ok(attempt) => attempt,
+                Err(err) => {
+                    if !outer_cancel.is_cancelled()
+                        && shared.reset_epoch.load(Ordering::Acquire) != initial_reset_epoch
+                    {
+                        return Ok(());
+                    }
+                    let stale_fetch_epoch = (!err.is_canceled()).then_some(initial_reset_epoch);
+                    return Err(WorkerError {
+                        err,
+                        stale_fetch_epoch,
+                    });
+                }
+            };
+            match attempt {
                 FetchAttempt::Chunk { chunk, .. } => {
                     return self
                         .commit_known_chunk(&shared, &writer, qchunk, chunk)
-                        .await;
+                        .await
+                        .map_err(|err| WorkerError {
+                            err,
+                            stale_fetch_epoch: None,
+                        });
                 }
                 FetchAttempt::FileMigrated => {
                     // Serializes with a file reference refresh persisting its own location.
@@ -496,8 +543,30 @@ impl TransferKernel {
                     let _ = self.persist_download_media(&shared).await;
                 }
                 FetchAttempt::FileReferenceExpired { attempt_epoch } => {
-                    self.refresh_file_ref_single_flight(&shared, &writer, attempt_epoch, &cancel)
-                        .await?;
+                    if shared.reset_epoch.load(Ordering::Acquire) != initial_reset_epoch {
+                        return Ok(());
+                    }
+                    if let Err(err) = self
+                        .refresh_file_ref_single_flight(
+                            &shared,
+                            &writer,
+                            attempt_epoch,
+                            &epoch_cancel,
+                            &outer_cancel,
+                        )
+                        .await
+                    {
+                        if err.is_canceled()
+                            && !outer_cancel.is_cancelled()
+                            && shared.reset_epoch.load(Ordering::Acquire) != initial_reset_epoch
+                        {
+                            return Ok(());
+                        }
+                        return Err(WorkerError {
+                            err,
+                            stale_fetch_epoch: None,
+                        });
+                    }
                 }
             }
         }

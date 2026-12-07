@@ -1,6 +1,7 @@
 use std::sync::atomic::Ordering;
 
 use tdl_core::{ChunkBitmap, MediaDescriptor, TransferKind, TransferState};
+use tdl_storage::TaskStateUpdateOutcome;
 
 use super::{DownloadSharedState, QueuedChunk};
 use crate::CancelToken;
@@ -19,10 +20,13 @@ impl TransferKernel {
         shared: &DownloadSharedState,
         writer: &BoundedDiskWriter,
         observed_epoch: u64,
-        cancel: &CancelToken,
+        epoch_cancel: &CancelToken,
+        outer_cancel: &CancelToken,
     ) -> Result<(), EngineError> {
-        let _guard = shared.endpoint.lock_refresh(cancel).await?;
-        if shared.endpoint.refresh_epoch.load(Ordering::Acquire) != observed_epoch {
+        let _guard = shared.endpoint.lock_refresh(epoch_cancel).await?;
+        if shared.endpoint.refresh_epoch.load(Ordering::Acquire) != observed_epoch
+            || epoch_cancel.is_cancelled()
+        {
             return Ok(());
         }
         let count = shared.refresh_count.fetch_add(1, Ordering::AcqRel) + 1;
@@ -44,7 +48,7 @@ impl TransferKernel {
             &shared.media.origin,
             max_flood_retries,
             &mut flood_handler,
-            cancel,
+            outer_cancel,
         )
         .await?;
         let current_loc = shared.endpoint.location.read().await.clone();
@@ -58,6 +62,10 @@ impl TransferKernel {
             let _size_write = shared.size_epoch_lock.write().await;
             let mut bm_guard = shared.bitmap.lock().await;
             let mut q_guard = shared.queue.lock().await;
+            // Advance `reset_epoch` before publishing the replacement location so any sibling
+            // reading the new endpoint (or failing on the old one during SQLite awaits) observes
+            // the epoch transition.
+            let new_epoch = shared.reset_epoch.fetch_add(1, Ordering::AcqRel) + 1;
             shared
                 .endpoint
                 .apply_refreshed_location(chosen.location.clone())
@@ -65,7 +73,6 @@ impl TransferKernel {
             shared.total_size.store(0, Ordering::Release);
             shared.resumed_bytes.store(0, Ordering::Release);
             shared.mtime.store(0, Ordering::Release);
-            shared.reset_epoch.fetch_add(1, Ordering::AcqRel);
             let now_ms = now_unix_ms();
             self.storage.reset_bitmap(shared.task_id, 0, now_ms).await?;
             let media = MediaDescriptor {
@@ -81,6 +88,11 @@ impl TransferKernel {
             shared.chunks_done.store(0, Ordering::Release);
             shared.header_flushed.store(false, Ordering::Release);
             *shared.switch_to_stream.lock().await = Some(chosen.location);
+            let old_tok = {
+                let mut cancel_guard = shared.epoch_cancel.lock().await;
+                std::mem::replace(&mut *cancel_guard, (new_epoch, outer_cancel.child_token())).1
+            };
+            old_tok.cancel();
             self.pool.bus().emit(EngineEvent::LogNotice {
                 level: NoticeLevel::Info,
                 task_id: Some(shared.task_id),
@@ -91,37 +103,45 @@ impl TransferKernel {
         }
         let new_total = chosen.size.unwrap_or(old_total);
         if new_total != old_total || payload_changed {
-            let _size_write = shared.size_epoch_lock.write().await;
-            let mut bm_guard = shared.bitmap.lock().await;
-            let mut q_guard = shared.queue.lock().await;
-            let new_bm = ChunkBitmap::new(new_total);
-            let replan = new_bm.missing_aligned_chunks(shared.part_size, shared.align)?;
-            writer.reset_total_size(new_total).await?;
-            shared
-                .endpoint
-                .apply_refreshed_location(chosen.location)
-                .await;
-            shared.total_size.store(new_total, Ordering::Release);
-            shared.resumed_bytes.store(0, Ordering::Release);
-            shared.mtime.store(0, Ordering::Release);
-            let new_epoch = shared.reset_epoch.fetch_add(1, Ordering::AcqRel) + 1;
-            let now_ms = now_unix_ms();
-            self.storage
-                .reset_bitmap(shared.task_id, new_total, now_ms)
-                .await?;
-            self.persist_download_media(shared).await?;
-            *bm_guard = new_bm;
-            q_guard.clear();
-            q_guard.extend(replan.into_iter().map(|spec| QueuedChunk {
-                spec,
-                force_master: false,
-                epoch: new_epoch,
-            }));
-            shared.chunks_done.store(0, Ordering::Release);
-            shared.header_flushed.store(false, Ordering::Release);
-            shared
-                .total_chunks
-                .store((q_guard.len() as u64).max(1), Ordering::Release);
+            {
+                let _size_write = shared.size_epoch_lock.write().await;
+                let mut bm_guard = shared.bitmap.lock().await;
+                let mut q_guard = shared.queue.lock().await;
+                let new_bm = ChunkBitmap::new(new_total);
+                let replan = new_bm.missing_aligned_chunks(shared.part_size, shared.align)?;
+                writer.reset_total_size(new_total).await?;
+                let new_epoch = shared.reset_epoch.fetch_add(1, Ordering::AcqRel) + 1;
+                shared
+                    .endpoint
+                    .apply_refreshed_location(chosen.location)
+                    .await;
+                shared.total_size.store(new_total, Ordering::Release);
+                shared.resumed_bytes.store(0, Ordering::Release);
+                shared.mtime.store(0, Ordering::Release);
+                let now_ms = now_unix_ms();
+                self.storage
+                    .reset_bitmap(shared.task_id, new_total, now_ms)
+                    .await?;
+                self.persist_download_media(shared).await?;
+                *bm_guard = new_bm;
+                q_guard.clear();
+                q_guard.extend(replan.into_iter().map(|spec| QueuedChunk {
+                    spec,
+                    force_master: false,
+                    epoch: new_epoch,
+                }));
+                shared.chunks_done.store(0, Ordering::Release);
+                shared.header_flushed.store(false, Ordering::Release);
+                shared
+                    .total_chunks
+                    .store((q_guard.len() as u64).max(1), Ordering::Release);
+                let old_tok = {
+                    let mut cancel_guard = shared.epoch_cancel.lock().await;
+                    std::mem::replace(&mut *cancel_guard, (new_epoch, outer_cancel.child_token())).1
+                };
+                old_tok.cancel();
+            }
+            self.reconcile_shared_rate_limit(shared).await;
         } else {
             let _bm = shared.bitmap.lock().await;
             shared
@@ -137,6 +157,28 @@ impl TransferKernel {
             message: "refreshed expired file reference".to_string(),
         });
         Ok(())
+    }
+
+    /// Reconciles a task left in `WaitingRateLimit` by canceled obsolete epoch workers back to
+    /// `Running` so the replacement epoch reports accurate state immediately.
+    async fn reconcile_shared_rate_limit(&self, shared: &DownloadSharedState) {
+        let mut state_guard = shared.task_state.lock().await;
+        if let Ok(outcome) = self
+            .persist_transition_if(
+                shared.task_id,
+                TransferState::WaitingRateLimit,
+                &[],
+                TransferState::Running,
+                None,
+                None,
+            )
+            .await
+        {
+            match outcome {
+                TaskStateUpdateOutcome::Updated(updated) => *state_guard = updated.state,
+                TaskStateUpdateOutcome::StateMismatch(actual) => *state_guard = actual,
+            }
+        }
     }
 
     /// Stores the live location and size of the media in the task row. Leaves the state alone:

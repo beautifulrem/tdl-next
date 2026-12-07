@@ -223,6 +223,10 @@ impl TransferKernel {
         let payload_changed = !same_download_payload(&cur_loc, &chosen.location);
         if let Some(media) = task.media.as_mut() {
             media.location = chosen.location.clone();
+            let _ = self
+                .storage
+                .update_task_media(task.id, media, 0, None, now_unix_ms())
+                .await;
         }
         endpoint.apply_refreshed_location(chosen.location).await;
         if payload_changed {
