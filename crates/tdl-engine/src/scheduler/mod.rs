@@ -597,17 +597,26 @@ impl TransferKernel {
         &self,
         task: &mut TransferTask,
     ) -> Result<(), EngineError> {
-        if task.state == TransferState::WaitingRateLimit {
-            *task = self
-                .persist_transition(
-                    task.id,
-                    TransferState::WaitingRateLimit,
-                    &[],
-                    TransferState::Running,
-                    None,
-                    None,
-                )
-                .await?;
+        match self
+            .persist_transition_if(
+                task.id,
+                TransferState::WaitingRateLimit,
+                &[],
+                TransferState::Running,
+                None,
+                None,
+            )
+            .await?
+        {
+            TaskStateUpdateOutcome::Updated(updated) => {
+                task.state = updated.state;
+                task.attempt = updated.attempt;
+                task.rate_limit_until_ms = updated.rate_limit_until_ms;
+                task.updated_at_ms = updated.updated_at_ms;
+            }
+            TaskStateUpdateOutcome::StateMismatch(actual) => {
+                task.state = actual;
+            }
         }
         self.storage.flush().await?;
         Ok(())

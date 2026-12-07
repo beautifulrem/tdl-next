@@ -836,13 +836,10 @@ async fn same_size_payload_change_refresh_replaces_all_chunks_cleanly() {
         part_size: 4096,
         ..AppConfig::default()
     };
+    let mut engine_cfg = EngineConfig::from_app_config(app).expect("cfg");
+    engine_cfg.adaptive.enabled = false;
     let backend = Arc::new(InMemBackend::with_hooks(1, hook));
-    let engine = open_engine(
-        &data_dir,
-        EngineConfig::from_app_config(app).expect("cfg"),
-        &backend,
-    )
-    .await;
+    let engine = open_engine(&data_dir, engine_cfg, &backend).await;
 
     let peer = tdl_core::PeerRefData {
         id: 42,
@@ -1020,6 +1017,191 @@ async fn known_size_payload_swap_with_unknown_replacement_size_switches_to_strea
         assert_eq!(res.mtime, Some(1_700_000_444));
         engine.shutdown().await.expect("shutdown");
     }
+}
+
+struct SwitchToStreamRaceHook {
+    new_payload: Vec<u8>,
+    all_workers_entered: Arc<tokio::sync::Barrier>,
+    waiting_rate_limit_rx: tokio::sync::watch::Receiver<bool>,
+    switch_committed_rx: tokio::sync::watch::Receiver<bool>,
+    expired_once: AtomicBool,
+}
+
+#[async_trait]
+impl InMemHooks for SwitchToStreamRaceHook {
+    async fn on_get_file_chunk(
+        &self,
+        _lease: &LaneLease,
+        location: &FileLocation,
+        offset: u64,
+        limit: i32,
+        _precise: bool,
+        _cdn_supported: bool,
+        _takeout_id: Option<TakeoutSessionId>,
+    ) -> Option<Result<DownloadChunk, ProtocolError>> {
+        let is_old = matches!(location, FileLocation::PeerPhoto { photo_id: 3001, .. });
+        if is_old {
+            return match offset {
+                // Chunk 0 settles the initial probe so remaining workers spawn concurrently.
+                0 => Some(Ok(DownloadChunk {
+                    offset: 0,
+                    bytes: vec![0xAAu8; limit as usize],
+                    mtime: 1_700_000_333,
+                })),
+                4096 => {
+                    self.all_workers_entered.wait().await;
+                    Some(Err(ProtocolError::FloodWait {
+                        seconds: 60,
+                        premium: false,
+                    }))
+                }
+                8192 => {
+                    self.all_workers_entered.wait().await;
+                    let mut rx = self.waiting_rate_limit_rx.clone();
+                    let _ = rx.wait_for(|&seen| seen).await;
+                    if !self.expired_once.swap(true, Ordering::AcqRel) {
+                        Some(Err(ProtocolError::FileReferenceExpired))
+                    } else {
+                        Some(Err(ProtocolError::NotFound("stale old chunk".into())))
+                    }
+                }
+                12288 => {
+                    self.all_workers_entered.wait().await;
+                    let mut rx = self.switch_committed_rx.clone();
+                    let _ = rx.wait_for(|&committed| committed).await;
+                    Some(Err(ProtocolError::NotFound(
+                        "obsolete pre-swap worker error".into(),
+                    )))
+                }
+                _ => {
+                    self.all_workers_entered.wait().await;
+                    let mut rx = self.waiting_rate_limit_rx.clone();
+                    let _ = rx.wait_for(|&seen| seen).await;
+                    Some(Err(ProtocolError::FileMigrate { dc_id: 2 }))
+                }
+            };
+        }
+        let start = (offset as usize).min(self.new_payload.len());
+        let end = (start + limit as usize).min(self.new_payload.len());
+        Some(Ok(DownloadChunk {
+            offset,
+            bytes: self.new_payload[start..end].to_vec(),
+            mtime: 1_700_000_555,
+        }))
+    }
+
+    async fn on_refresh_file_reference(
+        &self,
+        origin: &OriginRef,
+    ) -> Option<Result<Vec<MediaSummary>, ProtocolError>> {
+        let peer = tdl_core::PeerRefData {
+            id: 42,
+            kind: tdl_core::PeerIdKind::User,
+            access_hash: Some(99),
+        };
+        Some(Ok(vec![MediaSummary {
+            file_name: Some("avatar.jpg".into()),
+            mime_type: Some("image/jpeg".into()),
+            size: None,
+            location: FileLocation::PeerPhoto {
+                peer,
+                photo_id: 3002,
+                big: true,
+                dc_id: 1,
+            },
+            origin: origin.clone(),
+            video_meta: None,
+            audio_meta: None,
+        }]))
+    }
+}
+
+#[tokio::test]
+async fn switch_to_stream_reconciles_waiting_rate_limit_and_survives_pre_swap_races() {
+    let new_payload: Vec<u8> = (0..10_000usize).map(|i| ((i * 7) % 251) as u8).collect();
+    let (waiting_rate_limit_tx, waiting_rate_limit_rx) = tokio::sync::watch::channel(false);
+    let (switch_committed_tx, switch_committed_rx) = tokio::sync::watch::channel(false);
+    let hook = Arc::new(SwitchToStreamRaceHook {
+        new_payload: new_payload.clone(),
+        all_workers_entered: Arc::new(tokio::sync::Barrier::new(4)),
+        waiting_rate_limit_rx,
+        switch_committed_rx,
+        expired_once: AtomicBool::new(false),
+    });
+
+    let tmp = tempdir().expect("tempdir");
+    let data_dir = tmp.path().join("state");
+    let app = AppConfig {
+        data_dir: data_dir.clone(),
+        threads: 4,
+        part_size: 4096,
+        ..AppConfig::default()
+    };
+    let mut engine_cfg = EngineConfig::from_app_config(app).expect("cfg");
+    engine_cfg.adaptive.enabled = false;
+    let backend = Arc::new(InMemBackend::with_hooks(1, hook));
+    let engine = open_engine(&data_dir, engine_cfg, &backend).await;
+
+    let mut events = engine.subscribe();
+    let watcher = tokio::spawn(async move {
+        while let Ok(evt) = events.recv().await {
+            match evt {
+                tdl_engine::EngineEvent::TaskStateChanged {
+                    to: TransferState::WaitingRateLimit,
+                    ..
+                } => {
+                    let _ = waiting_rate_limit_tx.send(true);
+                }
+                tdl_engine::EngineEvent::LogNotice { message, .. }
+                    if message.contains("switching to streaming download") =>
+                {
+                    let _ = switch_committed_tx.send(true);
+                    break;
+                }
+                _ => {}
+            }
+        }
+    });
+
+    let peer = tdl_core::PeerRefData {
+        id: 42,
+        kind: tdl_core::PeerIdKind::User,
+        access_hash: Some(99),
+    };
+    let mut media = dummy_media(Some(20_480), "avatar.jpg");
+    media.location = FileLocation::PeerPhoto {
+        peer,
+        photo_id: 3001,
+        big: true,
+        dc_id: 2,
+    };
+    let res = tokio::time::timeout(
+        Duration::from_secs(10),
+        engine.run_download(
+            KernelDownloadRequest {
+                task_id: None,
+                namespace: Namespace::default(),
+                media,
+                base_dir: tmp.path().to_path_buf(),
+                relative_path: std::path::PathBuf::from("avatar_race.jpg"),
+                create_base_dir: true,
+                overwrite: true,
+                restart: false,
+                pause_on_cancel: false,
+                takeout: None,
+            },
+            engine.cancel_token(),
+        ),
+    )
+    .await
+    .expect("SwitchToStream handoff must not stall on aborted FloodWait worker")
+    .expect("SwitchToStream handoff must reconcile WaitingRateLimit and survive pre-swap errors");
+
+    watcher.abort();
+    assert_eq!(std::fs::read(&res.destination).expect("read"), new_payload);
+    assert_eq!(res.total_bytes, new_payload.len() as u64);
+    assert_eq!(res.mtime, Some(1_700_000_555));
+    engine.shutdown().await.expect("shutdown");
 }
 
 struct PersistentSlowmodeHook {

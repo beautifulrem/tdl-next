@@ -368,6 +368,13 @@ impl TransferKernel {
                             }
                         }
                         Ok(Err(err)) => {
+                            if !err.is_canceled()
+                                && !cancel.is_cancelled()
+                                && let Some(loc) = shared.switch_to_stream.lock().await.take()
+                            {
+                                switch_location = Some(loc);
+                                break;
+                            }
                             first_err = Some(err);
                             break;
                         }
@@ -386,14 +393,13 @@ impl TransferKernel {
 
         if let Some(location) = switch_location {
             workers.shutdown().await;
-            let _ = self.storage.flush().await;
             task.bitmap = ChunkBitmap::new(0);
-            task.state = *shared.task_state.lock().await;
             task.media = Some(MediaDescriptor {
                 size: None,
                 location: location.clone(),
                 ..shared.media.clone()
             });
+            self.clear_rate_limit_and_flush(task).await?;
             return Ok(KnownInnerOutcome::SwitchToStream {
                 location,
                 refreshes_used: shared.refresh_count.load(Ordering::Acquire),
@@ -484,6 +490,9 @@ impl TransferKernel {
                 FetchAttempt::FileMigrated => {
                     // Serializes with a file reference refresh persisting its own location.
                     let _bm = shared.bitmap.lock().await;
+                    if shared.reset_epoch.load(Ordering::Acquire) != initial_reset_epoch {
+                        return Ok(());
+                    }
                     let _ = self.persist_download_media(&shared).await;
                 }
                 FetchAttempt::FileReferenceExpired { attempt_epoch } => {
