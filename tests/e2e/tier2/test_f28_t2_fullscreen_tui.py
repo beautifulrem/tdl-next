@@ -205,7 +205,7 @@ def test_f28_t2_sigint_and_sigterm_restore_raw_mode_and_alt_screen(
 
             pty_sess.signal(sig)
             rc = pty_sess.wait(timeout=5.0)
-            assert rc != 0
+            assert rc == 128 + sig.value
             assert pty_sess.screen.exited_alt_screen_cleanly is True
             assert pty_sess.screen.showed_cursor_cleanly is True
             assert pty_sess.slave_termios_is_canonical_echo() is True

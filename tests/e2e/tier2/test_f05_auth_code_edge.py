@@ -176,7 +176,7 @@ def test_f05_t2_ctrl_c_interrupt_restores_termios_and_no_partial_session(
             pty_sess.send_key("Ctrl-C")
 
             rc = pty_sess.wait(timeout=10.0)
-            assert rc != 0
+            assert rc == 130
             assert pty_sess.slave_termios_is_canonical_echo() is True
 
         assert len(cluster.state.authorized_keys) == 0

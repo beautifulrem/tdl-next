@@ -166,7 +166,10 @@ def test_f20_t1_thumb_sidecar_pairing_and_mp4_metadata(
         )
 
         assert len(cluster.state.sent_media) == 1
-        assert cluster.state.sent_media[0]["rpc"] == "messages.sendMedia"
+        sent = cluster.state.sent_media[0]
+        assert sent["rpc"] == "messages.sendMedia"
+        assert sent["has_thumb"] is True
+        assert sent["has_video_meta"] is True
         assert len(cluster.state.uploaded_parts) == 2
         uploaded_shas = {
             sha256_bytes(reassemble_uploaded_parts(cluster, fid))
@@ -201,7 +204,9 @@ def test_f20_t1_caption_html_and_rm_post_confirm(
         )
 
         assert len(cluster.state.sent_media) == 1
-        assert "report.txt" in cluster.state.sent_media[0]["caption"]
+        sent = cluster.state.sent_media[0]
+        assert sent["caption"] == "report.txt"
+        assert {"kind": "bold", "offset": 0, "length": len("report.txt")} in sent["entities"]
         assert len(cluster.state.uploaded_parts) == 1
         fid = next(iter(cluster.state.uploaded_parts))
         assert sha256_bytes(reassemble_uploaded_parts(cluster, fid)) == expected_sha

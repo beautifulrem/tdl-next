@@ -92,10 +92,23 @@ def test_f18_t2_repeated_cdn_reupload_needed_recovers(
         assert (
             sum(e.rpc_name == "upload.reuploadCdnFile" for e in cluster.state.audit_log) >= 2
         ), "Expected >=2 upload.reuploadCdnFile calls on master DC"
-        assert any(
-            e.rpc_name == "upload.getCdnFile" and e.dc_id == 203
+        cdn_calls = [
+            e
             for e in cluster.state.audit_log
+            if e.rpc_name == "upload.getCdnFile" and e.dc_id == 203
+        ]
+        assert len(cdn_calls) >= 3, (
+            f"Expected >=3 upload.getCdnFile calls on DC203 (2 faulted + recovery), got {len(cdn_calls)}"
         )
+        first_cdn_idx = next(
+            i
+            for i, e in enumerate(cluster.state.audit_log)
+            if e.rpc_name == "upload.getCdnFile"
+        )
+        assert not any(
+            e.rpc_name == "upload.getFile" and e.dc_id == 2
+            for e in cluster.state.audit_log[first_cdn_idx + 1 :]
+        ), "Expected CDN reupload recovery on DC203 without falling back to master DC2"
 
 
 def test_f18_t2_file_token_invalid_falls_back_to_master_dc(
@@ -188,7 +201,20 @@ def test_f18_t2_cdn_tcp_reset_and_flood_wait_recover(
         assert any(
             "upload.getCdnFile@203:rpc_error:FLOOD_WAIT_1" in h for h in history
         ), f"Expected FLOOD_WAIT_1 on CDN DC203, got {history}"
-        assert any(
-            e.rpc_name == "upload.getCdnFile" and e.dc_id == 203
+        cdn_calls = [
+            e
             for e in cluster.state.audit_log
+            if e.rpc_name == "upload.getCdnFile" and e.dc_id == 203
+        ]
+        assert len(cdn_calls) >= 3, (
+            f"Expected >=3 upload.getCdnFile calls on DC203 (2 faulted + recovery), got {len(cdn_calls)}"
         )
+        first_cdn_idx = next(
+            i
+            for i, e in enumerate(cluster.state.audit_log)
+            if e.rpc_name == "upload.getCdnFile"
+        )
+        assert not any(
+            e.rpc_name == "upload.getFile" and e.dc_id == 2
+            for e in cluster.state.audit_log[first_cdn_idx + 1 :]
+        ), "Expected transient CDN recovery on DC203 without falling back to master DC2"

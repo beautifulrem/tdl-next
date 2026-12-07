@@ -203,7 +203,7 @@ def test_f27_t2_sigint_and_error_mid_progress_restore_terminal(
             )
             pty_sess.signal(signal.SIGINT)
             rc = pty_sess.wait(timeout=5.0)
-            assert rc != 0
+            assert rc == 130
             assert pty_sess.screen.showed_cursor_cleanly is True
             assert pty_sess.slave_termios_is_canonical_echo() is True
 

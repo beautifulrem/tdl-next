@@ -130,7 +130,11 @@ def test_t4_s06_channel_mirror_export_direct_fallback_clone_edit_silent(
         assert not cluster.state.forwarded_messages
         assert len(cluster.state.sent_media) == 2
         assert all(m.get("silent") is True for m in cluster.state.sent_media)
-        assert all("[mirrored]" in str(m.get("caption", "")) for m in cluster.state.sent_media)
+        for m in cluster.state.sent_media:
+            assert m.get("caption") == "[mirrored]"
+            assert {"kind": "bold", "offset": 0, "length": len("[mirrored]")} in m.get(
+                "entities", []
+            )
         assert {
             sha256_bytes(reassemble_uploaded_parts(cluster, fid))
             for fid in cluster.state.uploaded_parts

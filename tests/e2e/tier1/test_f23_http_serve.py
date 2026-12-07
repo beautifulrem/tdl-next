@@ -161,6 +161,7 @@ def test_f23_t1_serve_with_takeout_clean_sigterm_and_audit_takeout_id(
             assert sha256_bytes(body) == expected_sha
 
         assert srv.result is not None
+        assert srv.result.returncode == 143
         assert any(
             e.rpc_name == "account.initTakeoutSession" for e in cluster.state.audit_log
         )

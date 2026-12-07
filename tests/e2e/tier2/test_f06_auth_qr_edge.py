@@ -170,7 +170,7 @@ def test_f06_t2_qr_login_sigint_restores_cursor_and_termios(
             pty_sess.read_until(re.compile(r"[▀▄█]"), timeout=10.0)
             pty_sess.signal(signal.SIGINT)
             rc = pty_sess.wait(timeout=5.0)
-            assert rc != 0
+            assert rc == 130
             assert pty_sess.screen.showed_cursor_cleanly is True
             assert pty_sess.screen.exited_alt_screen_cleanly is True
             assert pty_sess.slave_termios_is_canonical_echo() is True

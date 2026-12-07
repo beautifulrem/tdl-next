@@ -124,12 +124,21 @@ def test_t4_s04_multi_ns_concurrent_album_upload_thumb_topic_caption_rm(
         }
         assert uploaded_shas == all_expected_shas
 
-        assert len(cluster.state.sent_media) >= 2
-        assert any(m["rpc"] == "messages.sendMultiMedia" for m in cluster.state.sent_media)
+        sent = cluster.state.sent_media
+        assert len(sent) == 2
+        for rec in sent:
+            assert rec["rpc"] == "messages.sendMultiMedia"
+            assert rec["peer_id"] == 2001
+            assert rec["reply_to_top_id"] == 3
+            assert "album item" in rec["captions"]
+            assert rec["has_thumb"] is True
+            assert rec["has_video_meta"] is True
+            assert len(rec["msg_ids"]) == 3
+            assert "photo" in rec["media_kinds"]
 
-        # Source media files removed only after confirmed upload & send.
+        # Source media files and paired `.thumb` sidecars removed only after confirmed upload & send.
         for folder in (work_dir, pers_dir):
-            for fname in ("photo_0.jpg", "photo_1.jpg", "clip.mp4"):
+            for fname in ("photo_0.jpg", "photo_1.jpg", "clip.mp4", "clip.thumb"):
                 assert not (folder / fname).exists(), f"Expected {folder / fname} removed via --rm"
 
         # Namespace isolation preserved after concurrent runs.
