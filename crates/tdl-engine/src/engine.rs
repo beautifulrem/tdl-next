@@ -420,7 +420,7 @@ impl EngineHandle {
         let Some(guard) = self.lock_task_for_control(id, Some(false)).await? else {
             return Ok(());
         };
-        self.set_idle_task_state(id, TransferState::Paused, "paused", guard)
+        self.set_idle_task_state(id, TransferState::Paused, "paused", false, guard)
             .await
     }
 
@@ -429,7 +429,7 @@ impl EngineHandle {
         let Some(guard) = self.lock_task_for_control(id, None).await? else {
             return Ok(());
         };
-        self.set_idle_task_state(id, TransferState::Queued, "resumed", guard)
+        self.set_idle_task_state(id, TransferState::Queued, "resumed", true, guard)
             .await
     }
 
@@ -438,7 +438,7 @@ impl EngineHandle {
         let Some(guard) = self.lock_task_for_control(id, Some(true)).await? else {
             return Ok(());
         };
-        self.set_idle_task_state(id, TransferState::Canceled, "canceled", guard)
+        self.set_idle_task_state(id, TransferState::Canceled, "canceled", false, guard)
             .await
     }
 
@@ -518,11 +518,14 @@ impl EngineHandle {
     }
 
     /// Moves a task that no transfer in this process is running to `to`, unless it is there.
+    /// When `reject_active` is `true`, persisted active states (`Running` / `WaitingRateLimit`)
+    /// are rejected with [`EngineError::InvalidState`] rather than mutated.
     async fn set_idle_task_state(
         &self,
         id: TransferId,
         to: TransferState,
         reason: &str,
+        reject_active: bool,
         guard: TaskTransitionGuard<'_>,
     ) -> Result<(), EngineError> {
         let task = self
@@ -534,7 +537,7 @@ impl EngineHandle {
         if task.state == to {
             return Ok(());
         }
-        if to == TransferState::Queued && task.state.is_active() {
+        if (reject_active || to == TransferState::Queued) && task.state.is_active() {
             return Err(EngineError::InvalidState(id, task.state));
         }
         let via: &[TransferState] =

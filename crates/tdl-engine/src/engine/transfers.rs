@@ -5,7 +5,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use tdl_core::{TransferId, TransferKind, TransferState, TransferTask};
 
-use super::{ActiveTaskEntry, EngineHandle, EngineInner, TaskControl};
+use super::{ActiveTaskEntry, EngineHandle, EngineInner, TaskControl, TaskTransitionGuard};
 use crate::CancelToken;
 use crate::disk::StagingPaths;
 use crate::error::EngineError;
@@ -108,6 +108,39 @@ impl<'a> ActiveTaskGuard<'a> {
 
     fn held_keys(&self) -> &[DestCollisionKey] {
         self.paths_guard.as_ref().map_or(&[], |g| g.keys.as_slice())
+    }
+
+    /// Atomically unregisters an unclaimed `task_id` and releases `paths_guard`.
+    /// If a concurrent `cancel_task` flipped `force_cancel_terminal` before we acquired
+    /// `active_tasks`, hands off to a [`TaskTransitionGuard`] so the caller can cancel a
+    /// genuinely idle task without leaving a race window or touching persisted active rows.
+    fn release_unclaimed(mut self, ctrl: &TaskControl) -> Option<TaskTransitionGuard<'a>> {
+        let (transition_guard, paths_guard) = {
+            let mut tasks = self
+                .inner
+                .active_tasks
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            self.armed = false;
+            let paths_guard = self.paths_guard.take();
+            if ctrl.force_cancel_terminal.load(Ordering::Acquire) {
+                let (done_tx, done_rx) = tokio::sync::watch::channel(());
+                tasks.insert(self.task_id, ActiveTaskEntry::Transitioning(done_rx));
+                (
+                    Some(TaskTransitionGuard {
+                        inner: self.inner,
+                        task_id: self.task_id,
+                        done: Some(done_tx),
+                    }),
+                    paths_guard,
+                )
+            } else {
+                tasks.remove(&self.task_id);
+                (None, paths_guard)
+            }
+        };
+        drop(paths_guard);
+        transition_guard
     }
 
     /// Atomically unregisters `task_id` and releases `paths_guard` unless a concurrent
@@ -238,13 +271,14 @@ impl EngineHandle {
             cancel,
             Some(&paths_for_reg),
             pause_on_cancel,
-            |task_cancel| {
+            |task_cancel, claimed| {
                 self.inner.kernel.execute_download(
                     req,
                     task_id,
                     resolved_paths,
                     rewrite_engine,
                     task_cancel,
+                    claimed,
                 )
             },
         )
@@ -260,9 +294,13 @@ impl EngineHandle {
         let task_id = req.task_id.unwrap_or_default();
         req.task_id = Some(task_id);
         let pause_on_cancel = req.pause_on_cancel;
-        self.run_tracked_task(task_id, cancel, None, pause_on_cancel, |task_cancel| {
-            self.inner.kernel.execute_upload(req, task_cancel)
-        })
+        self.run_tracked_task(
+            task_id,
+            cancel,
+            None,
+            pause_on_cancel,
+            |task_cancel, claimed| self.inner.kernel.execute_upload(req, task_cancel, claimed),
+        )
         .await
     }
 
@@ -275,7 +313,7 @@ impl EngineHandle {
         op: F,
     ) -> Result<T, EngineError>
     where
-        F: FnOnce(CancelToken) -> Fut,
+        F: FnOnce(CancelToken, Arc<AtomicBool>) -> Fut,
         Fut: std::future::Future<Output = Result<T, EngineError>>,
     {
         let task_cancel = self.inner.root_cancel.child_token();
@@ -287,7 +325,8 @@ impl EngineHandle {
             ActiveTaskGuard::register(&self.inner, task_id, Arc::clone(&ctrl), paths, &cancel)
                 .await?;
 
-        let mut op = std::pin::pin!(op(task_cancel.clone()));
+        let claimed = Arc::new(AtomicBool::new(false));
+        let mut op = std::pin::pin!(op(task_cancel.clone(), Arc::clone(&claimed)));
         let res = tokio::select! {
             res = op.as_mut() => res,
             () = cancel.cancelled() => {
@@ -296,6 +335,20 @@ impl EngineHandle {
                 op.await
             }
         };
+        if !claimed.load(Ordering::Acquire) {
+            if let Some(transition_guard) = registration.release_unclaimed(&ctrl) {
+                let _ = self
+                    .set_idle_task_state(
+                        task_id,
+                        TransferState::Canceled,
+                        "canceled",
+                        true,
+                        transition_guard,
+                    )
+                    .await;
+            }
+            return res;
+        }
         let mut check_err = res.is_err();
         let is_canceled_err = matches!(&res, Err(EngineError::Canceled));
         let mut finalized_forced = false;

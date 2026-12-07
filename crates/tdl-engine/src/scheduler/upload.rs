@@ -1,7 +1,7 @@
 use std::collections::VecDeque;
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use tdl_core::{
@@ -312,14 +312,18 @@ impl TransferKernel {
 
     /// Executes a streaming chunked upload (`upload.saveFilePart` / `saveBigFilePart`)
     /// without buffering the entire file in memory, persisting chunk progress in `StorageHandle`.
-    pub async fn execute_upload(
+    pub(crate) async fn execute_upload(
         &self,
         req: KernelUploadRequest,
         cancel: CancelToken,
+        claimed: Arc<AtomicBool>,
     ) -> Result<UploadedFileHandle, EngineError> {
         let _transfer_lock =
             acquire_shared_transfer_lock(transfer_lock_path(&self.storage, &self.config), &cancel)
                 .await?;
+        if cancel.is_cancelled() {
+            return Err(EngineError::Canceled);
+        }
         let PreparedUpload {
             source_file,
             source_modified,
@@ -329,6 +333,7 @@ impl TransferKernel {
             part_size: effective_part_size,
             mut task,
         } = self.init_upload_task(&req).await?;
+        claimed.store(true, Ordering::Release);
 
         let task_id = task.id;
         let _slot = self

@@ -9,7 +9,7 @@ pub(crate) use resume::{now_unix_ms, same_download_payload, select_matching_medi
 
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use tdl_core::{
     ChunkBitmap, MediaDescriptor, Namespace, TransferId, TransferKind, TransferState, TransferTask,
@@ -132,6 +132,7 @@ impl TransferKernel {
         paths: StagingPaths,
         rewrite_engine: Option<&EngineHandle>,
         cancel: CancelToken,
+        claimed: Arc<AtomicBool>,
     ) -> Result<KernelDownloadResult, EngineError> {
         let _transfer_lock =
             acquire_shared_transfer_lock(transfer_lock_path(&self.storage, &self.config), &cancel)
@@ -168,6 +169,7 @@ impl TransferKernel {
         let mut task = self
             .init_or_resume_download_task(&req, task_id, &paths, now_ms)
             .await?;
+        claimed.store(true, Ordering::Release);
         let task_id = task.id;
         let known_total = req.media.size;
 
