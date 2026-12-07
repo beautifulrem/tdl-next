@@ -14,13 +14,14 @@ use tdl_protocol::PeerIdKind;
 use tokio::task::JoinSet;
 
 use crate::CancelToken;
-use crate::engine::{DestCollisionKey, EngineHandle, dest_collision_key};
+use crate::engine::{DestCollisionKey, EngineHandle, RetryKeyGuard, dest_collision_key};
 use crate::error::EngineError;
 use crate::scheduler::{
     KernelDownloadRequest, KernelDownloadResult, now_unix_ms, same_download_payload,
 };
 use crate::services::{
-    ext_filters, matches_ext_filters, media_display_name, resolve_tracked_retry_id,
+    ext_filters, matches_ext_filters, media_display_name, prepare_restart_for_det_id,
+    resolve_tracked_retry_id,
 };
 use crate::takeout::TakeoutLease;
 use rewrite::{DirStemIndex, compute_dl_task_id, matches_existing_post_rewrite};
@@ -105,6 +106,7 @@ struct PlannedItem {
     det_id: TransferId,
     task_id: TransferId,
     restart: bool,
+    _retry_guard: RetryKeyGuard,
 }
 
 fn dl_retry_key(det_id: TransferId) -> String {
@@ -447,17 +449,35 @@ async fn plan_download_items(
             continue;
         }
 
-        let (task_id, restart) = if opts.restart {
-            let _ = engine
-                .storage()
-                .delete_app_metadata(&dl_retry_key(cand.det_id))
-                .await;
-            (cand.det_id, true)
+        let meta_key = dl_retry_key(cand.det_id);
+        let (task_id, restart, retry_guard) = if opts.restart {
+            match prepare_restart_for_det_id(
+                engine,
+                &meta_key,
+                cand.det_id,
+                &opts.namespace,
+                TransferKind::Download,
+                Some(cand.final_safe.as_path()),
+            )
+            .await
+            {
+                Ok(guard) => (cand.det_id, true, guard),
+                Err(err) => {
+                    record_failure(
+                        summary,
+                        &mut first_err,
+                        format!("{}/{}", cand.peer_id, cand.msg_id),
+                        err,
+                    );
+                    continue;
+                }
+            }
         } else if terminal_existing {
             let dest_path = cand.final_safe.as_path();
             match resolve_tracked_retry_id(
                 engine,
-                &dl_retry_key(cand.det_id),
+                &meta_key,
+                cand.det_id,
                 &opts.namespace,
                 TransferKind::Download,
                 |t| {
@@ -470,7 +490,7 @@ async fn plan_download_items(
             )
             .await
             {
-                Ok(id) => (id, false),
+                Ok((id, guard)) => (id, false, guard),
                 Err(err) => {
                     record_failure(
                         summary,
@@ -482,7 +502,18 @@ async fn plan_download_items(
                 }
             }
         } else {
-            (cand.det_id, false)
+            match engine.acquire_retry_key(meta_key, cand.det_id) {
+                Ok(guard) => (cand.det_id, false, guard),
+                Err(err) => {
+                    record_failure(
+                        summary,
+                        &mut first_err,
+                        format!("{}/{}", cand.peer_id, cand.msg_id),
+                        err,
+                    );
+                    continue;
+                }
+            }
         };
 
         planned.push(PlannedItem {
@@ -493,6 +524,7 @@ async fn plan_download_items(
             det_id: cand.det_id,
             task_id,
             restart,
+            _retry_guard: retry_guard,
         });
     }
 

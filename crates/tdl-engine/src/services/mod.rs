@@ -21,7 +21,7 @@ use tdl_core::{LinkTarget, Namespace, TransferId, TransferKind, TransferTask, pa
 use tdl_protocol::{MessageSummary, PeerIdKind, PeerRefData, ProtocolError};
 
 use crate::CancelToken;
-use crate::engine::EngineHandle;
+use crate::engine::{EngineHandle, RetryKeyGuard};
 use crate::error::EngineError;
 use crate::rate_limit::flood_retry_budget_exhausted;
 use crate::scheduler::download_common::{extract_flood_wait, wait_out_flood};
@@ -47,30 +47,41 @@ pub(crate) fn format_json_pretty<T: serde::Serialize + ?Sized>(
 /// Resolves or allocates the persistent retry [`TransferId`] tracked under `meta_key` when
 /// a deterministic task ID is already terminal.
 ///
-/// Reuses an existing idle non-terminal retry task only if `matches_task` accepts it,
-/// rejects active (`Running`/`WaitingRateLimit`) retries so concurrent runs never race on
-/// the same task row, and persists a fresh `TransferId` otherwise.
+/// Acquires an in-process [`RetryKeyGuard`] for `meta_key`, reuses an existing idle
+/// non-terminal retry task only if `matches_task` accepts it (canceling superseded idle
+/// retries cleanly), rejects active retries to prevent concurrent races, and persists a
+/// fresh `TransferId` otherwise.
 pub(super) async fn resolve_tracked_retry_id(
     engine: &EngineHandle,
     meta_key: &str,
+    det_id: TransferId,
     namespace: &Namespace,
     kind: TransferKind,
     matches_task: impl Fn(&TransferTask) -> bool,
-) -> Result<TransferId, EngineError> {
+) -> Result<(TransferId, RetryKeyGuard), EngineError> {
+    let guard = engine.acquire_retry_key(meta_key.to_string(), det_id)?;
     if let Some(raw) = engine.storage().get_app_metadata(meta_key).await?
         && let Ok(retry_id) = raw.parse::<TransferId>()
-        && let Some(task) = engine.storage().get_task(retry_id).await?
-        && task.kind == kind
-        && task.namespace == *namespace
-        && !task.state.is_terminal()
     {
-        if task.state.is_active() {
+        if engine.is_task_active_in_process(retry_id) {
             return Err(EngineError::InvalidInput(format!(
                 "task {retry_id} already has an active transfer in progress"
             )));
         }
-        if matches_task(&task) {
-            return Ok(retry_id);
+        if let Some(task) = engine.storage().get_task(retry_id).await?
+            && task.kind == kind
+            && task.namespace == *namespace
+            && !task.state.is_terminal()
+        {
+            if task.state.is_active() {
+                return Err(EngineError::InvalidInput(format!(
+                    "task {retry_id} already has an active transfer in progress"
+                )));
+            }
+            if matches_task(&task) {
+                return Ok((retry_id, guard));
+            }
+            let _ = engine.cancel_task(retry_id).await;
         }
     }
 
@@ -79,7 +90,63 @@ pub(super) async fn resolve_tracked_retry_id(
         .storage()
         .save_app_metadata(meta_key, &fresh.to_string(), now_unix_ms())
         .await?;
-    Ok(fresh)
+    Ok((fresh, guard))
+}
+
+/// Validates that neither `det_id` nor its tracked retry task is currently active, cancels
+/// any superseded idle retry task so its staging/resume state is discarded cleanly, deletes
+/// `meta_key`, and returns a [`RetryKeyGuard`] held across the restarted transfer.
+pub(super) async fn prepare_restart_for_det_id(
+    engine: &EngineHandle,
+    meta_key: &str,
+    det_id: TransferId,
+    namespace: &Namespace,
+    kind: TransferKind,
+    download_dest: Option<&Path>,
+) -> Result<RetryKeyGuard, EngineError> {
+    let guard = engine.acquire_retry_key(meta_key.to_string(), det_id)?;
+    if let Some(dest) = download_dest
+        && engine.is_download_path_active(dest)
+    {
+        return Err(EngineError::InvalidInput(format!(
+            "destination '{}' already has an active download in progress",
+            dest.display()
+        )));
+    }
+    if engine.is_task_active_in_process(det_id)
+        || engine
+            .storage()
+            .get_task(det_id)
+            .await?
+            .is_some_and(|t| t.state.is_active())
+    {
+        return Err(EngineError::InvalidInput(format!(
+            "task {det_id} already has an active transfer in progress"
+        )));
+    }
+    if let Some(raw) = engine.storage().get_app_metadata(meta_key).await? {
+        if let Ok(retry_id) = raw.parse::<TransferId>() {
+            if engine.is_task_active_in_process(retry_id) {
+                return Err(EngineError::InvalidInput(format!(
+                    "task {retry_id} already has an active transfer in progress"
+                )));
+            }
+            if let Some(task) = engine.storage().get_task(retry_id).await?
+                && task.kind == kind
+                && task.namespace == *namespace
+                && !task.state.is_terminal()
+            {
+                if task.state.is_active() {
+                    return Err(EngineError::InvalidInput(format!(
+                        "task {retry_id} already has an active transfer in progress"
+                    )));
+                }
+                engine.cancel_task(retry_id).await?;
+            }
+        }
+        engine.storage().delete_app_metadata(meta_key).await?;
+    }
+    Ok(guard)
 }
 
 /// Formats a slice of serializable items as newline-delimited JSON (JSONL).

@@ -56,6 +56,29 @@ impl Drop for TaskTransitionGuard<'_> {
     }
 }
 
+pub(crate) struct RetryKeyGuard {
+    inner: Arc<EngineInner>,
+    key: String,
+}
+
+impl std::fmt::Debug for RetryKeyGuard {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("RetryKeyGuard")
+            .field("key", &self.key)
+            .finish()
+    }
+}
+
+impl Drop for RetryKeyGuard {
+    fn drop(&mut self) {
+        self.inner
+            .active_retry_keys
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&self.key);
+    }
+}
+
 pub(crate) struct EngineInner {
     pub(crate) config: EngineConfig,
     pub(crate) storage: StorageHandle,
@@ -67,6 +90,7 @@ pub(crate) struct EngineInner {
     pub(crate) root_cancel: CancelToken,
     active_tasks: StdMutex<HashMap<TransferId, ActiveTaskEntry>>,
     active_download_paths: StdMutex<HashSet<DestCollisionKey>>,
+    active_retry_keys: StdMutex<HashSet<String>>,
     rewrite_lock: StdMutex<()>,
     takeout_managers: Mutex<Vec<(TakeoutConfig, Arc<TakeoutManager>)>>,
     ntp_offset_ms: Option<i64>,
@@ -140,6 +164,7 @@ impl EngineHandle {
                 root_cancel: CancelToken::new(),
                 active_tasks: StdMutex::new(HashMap::new()),
                 active_download_paths: StdMutex::new(HashSet::new()),
+                active_retry_keys: StdMutex::new(HashSet::new()),
                 rewrite_lock: StdMutex::new(()),
                 takeout_managers: Mutex::new(Vec::new()),
                 ntp_offset_ms,
@@ -533,6 +558,43 @@ impl EngineHandle {
             self.discard_staging(&task, &[]).await;
         }
         Ok(())
+    }
+
+    pub(crate) fn acquire_retry_key(
+        &self,
+        key: String,
+        det_id: TransferId,
+    ) -> Result<RetryKeyGuard, EngineError> {
+        let mut keys = self
+            .inner
+            .active_retry_keys
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if !keys.insert(key.clone()) {
+            return Err(EngineError::InvalidInput(format!(
+                "task {det_id} already has an active transfer in progress"
+            )));
+        }
+        Ok(RetryKeyGuard {
+            inner: Arc::clone(&self.inner),
+            key,
+        })
+    }
+
+    pub(crate) fn is_task_active_in_process(&self, task_id: TransferId) -> bool {
+        self.inner
+            .active_tasks
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .contains_key(&task_id)
+    }
+
+    pub(crate) fn is_download_path_active(&self, path: &std::path::Path) -> bool {
+        self.inner
+            .active_download_paths
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .contains(&dest_collision_key(path))
     }
 
     /// Cooperatively cancels all active in-flight transfers.

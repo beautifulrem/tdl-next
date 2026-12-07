@@ -269,7 +269,7 @@ async fn upload_single_file(
     cancel: &CancelToken,
 ) -> Result<tdl_protocol::UploadedFileDescriptor, EngineError> {
     let det_id = deterministic_transfer_id(seed.as_bytes());
-    let (task_id, restart) =
+    let (task_id, restart, _retry_guard) =
         resolve_upload_task_id(engine, &req.namespace, det_id, restart_flag).await?;
     req.task_id = Some(task_id);
     req.restart = restart;
@@ -454,24 +454,34 @@ async fn resolve_upload_task_id(
     namespace: &Namespace,
     det_id: TransferId,
     restart: bool,
-) -> Result<(TransferId, bool), EngineError> {
+) -> Result<(TransferId, bool, crate::engine::RetryKeyGuard), EngineError> {
     let meta_key = upload_retry_key(det_id);
     if restart {
-        let _ = engine.storage().delete_app_metadata(&meta_key).await;
-        return Ok((det_id, true));
+        let guard = super::prepare_restart_for_det_id(
+            engine,
+            &meta_key,
+            det_id,
+            namespace,
+            tdl_core::TransferKind::Upload,
+            None,
+        )
+        .await?;
+        return Ok((det_id, true, guard));
     }
     if let Some(existing) = engine.storage().get_task(det_id).await?
         && existing.state.is_terminal()
     {
-        let retry_id = super::resolve_tracked_retry_id(
+        let (retry_id, guard) = super::resolve_tracked_retry_id(
             engine,
             &meta_key,
+            det_id,
             namespace,
             tdl_core::TransferKind::Upload,
             |_| true,
         )
         .await?;
-        return Ok((retry_id, false));
+        return Ok((retry_id, false, guard));
     }
-    Ok((det_id, false))
+    let guard = engine.acquire_retry_key(meta_key, det_id)?;
+    Ok((det_id, false, guard))
 }
