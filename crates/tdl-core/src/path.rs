@@ -400,6 +400,36 @@ fn is_windows_delete_pending(_err: &std::io::Error) -> bool {
     false
 }
 
+#[cfg(windows)]
+fn is_windows_ntfs_deleted_path(path: &Path) -> bool {
+    // Windows 10+ NTFS POSIX unlink moves open handles into `\\?\<vol>:\$Extend\$Deleted\<id>`
+    // so the original name can be unlinked immediately; `GetFinalPathNameByHandleW` inside
+    // `canonicalize` then reports that transient system path.
+    let mut comps = path.components();
+    matches!(
+        (
+            comps.next(),
+            comps.next(),
+            comps.next(),
+            comps.next(),
+            comps.next(),
+        ),
+        (
+            Some(Component::Prefix(_)),
+            Some(Component::RootDir),
+            Some(Component::Normal(a)),
+            Some(Component::Normal(b)),
+            Some(Component::Normal(_)),
+        ) if a.to_str().is_some_and(|s| s.eq_ignore_ascii_case("$Extend"))
+            && b.to_str().is_some_and(|s| s.eq_ignore_ascii_case("$Deleted"))
+    )
+}
+
+#[cfg(not(windows))]
+fn is_windows_ntfs_deleted_path(_path: &Path) -> bool {
+    false
+}
+
 fn retry_transient_path_race(attempts: &mut u8) -> bool {
     if *attempts >= 8 {
         return false;
@@ -480,6 +510,11 @@ fn walk_and_verify_contained(canon_base: &Path, segments: &[String]) -> Result<P
                         Err(e) => return Err(CoreError::Io(e.to_string())),
                     };
                     if !canon_next.starts_with(canon_base) {
+                        if is_windows_ntfs_deleted_path(&canon_next)
+                            && retry_transient_path_race(&mut attempts)
+                        {
+                            continue;
+                        }
                         return Err(CoreError::UnsafePath(format!(
                             "resolved path '{}' escaped base '{}'",
                             canon_next.display(),
