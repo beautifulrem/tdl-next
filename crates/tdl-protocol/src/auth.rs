@@ -102,6 +102,11 @@ async fn migrate_home_dc(
     disconnect_old: bool,
     preauth: AuthPreauthContext<'_>,
 ) -> Result<(), ProtocolError> {
+    if new_dc <= 0 {
+        return Err(ProtocolError::ProtocolViolation(format!(
+            "cannot migrate home DC to non-positive DC id {new_dc}"
+        )));
+    }
     if !session.has_dc_endpoint(new_dc)
         && let Ok(tl::enums::Config::Config(cfg)) = invoke_dc_raw_with_timeout(
             handle,
@@ -113,7 +118,12 @@ async fn migrate_home_dc(
     {
         session.absorb_tl_config(&cfg);
     }
-    if disconnect_old {
+    if !session.has_dc_endpoint(new_dc) {
+        return Err(ProtocolError::NotFound(format!(
+            "no endpoint for DC {new_dc}"
+        )));
+    }
+    if disconnect_old && new_dc != old_dc {
         handle.disconnect_from_dc(old_dc).await;
     }
     ensure_dc_auth_key(
@@ -389,10 +399,18 @@ fn map_login_token(res: tl::enums::auth::LoginToken) -> Result<QrLoginStep, Prot
                 expires_unix: t.expires,
             })
         }
-        tl::enums::auth::LoginToken::MigrateTo(m) => Ok(QrLoginStep::MigrateTo {
-            dc_id: m.dc_id,
-            token: Zeroizing::new(m.token),
-        }),
+        tl::enums::auth::LoginToken::MigrateTo(m) => {
+            if m.dc_id <= 0 {
+                return Err(ProtocolError::ProtocolViolation(format!(
+                    "loginTokenMigrateTo returned non-positive DC id {}",
+                    m.dc_id
+                )));
+            }
+            Ok(QrLoginStep::MigrateTo {
+                dc_id: m.dc_id,
+                token: Zeroizing::new(m.token),
+            })
+        }
         tl::enums::auth::LoginToken::Success(s) => match s.authorization {
             tl::enums::auth::Authorization::Authorization(auth) => {
                 Ok(QrLoginStep::Success(extract_auth_outcome(auth)))
@@ -515,5 +533,57 @@ mod tests {
         };
         let mig_dbg = format!("{migrate:?}");
         assert!(!mig_dbg.contains("migrate_secret"), "{mig_dbg}");
+    }
+
+    #[test]
+    fn map_login_token_rejects_non_positive_migration_dc() {
+        for bad_dc in [0, -1, i32::MIN] {
+            let res = map_login_token(tl::enums::auth::LoginToken::MigrateTo(
+                tl::types::auth::LoginTokenMigrateTo {
+                    dc_id: bad_dc,
+                    token: b"tok".to_vec(),
+                },
+            ));
+            assert!(
+                matches!(res, Err(ProtocolError::ProtocolViolation(_))),
+                "dc_id={bad_dc} must fail with ProtocolViolation, got {res:?}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn migrate_home_dc_rejects_invalid_and_unconfigured_dc_without_mutating_home_dc() {
+        let session = Arc::new(TdlSession::new(2));
+        let pool = grammers_mtsender::SenderPool::new(Arc::new(session.adapter()), 2040);
+        let thin = pool.handle.thin.clone();
+        drop(pool);
+        let handle = MainHandle::for_test(
+            thin,
+            Arc::clone(&session),
+            crate::grammers_backend::BackendConfig::default(),
+        );
+        let preauth = || AuthPreauthContext {
+            proxy_url: None,
+            test_dc_key: None,
+            use_ipv6: false,
+            reconnect_timeout: Some(Duration::from_millis(50)),
+        };
+
+        for bad_dc in [0, -2] {
+            let err = migrate_home_dc(&handle, &session, 2, bad_dc, true, preauth())
+                .await
+                .expect_err("non-positive DC must be rejected");
+            assert!(
+                matches!(err, ProtocolError::ProtocolViolation(_)),
+                "dc={bad_dc} got {err:?}"
+            );
+            assert_eq!(session.home_dc_id(), 2);
+        }
+
+        let err = migrate_home_dc(&handle, &session, 2, 99, true, preauth())
+            .await
+            .expect_err("unconfigured DC must be rejected");
+        assert!(matches!(err, ProtocolError::NotFound(_)), "got {err:?}");
+        assert_eq!(session.home_dc_id(), 2);
     }
 }
