@@ -348,7 +348,9 @@ impl TransferKernel {
                 let w = Arc::clone(writer);
                 let outer = cancel.clone();
                 workers.spawn(async move {
-                    kernel.process_chunk_spec(s, w, spec, epoch_tok, outer).await
+                    kernel
+                        .process_chunk_spec(s, w, spec, epoch_tok, outer)
+                        .await
                 });
             }
 

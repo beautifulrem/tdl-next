@@ -1541,7 +1541,11 @@ async fn stream_flood_wait_preserves_refreshed_media_and_switch_preserves_attemp
             "FloodStateTarget::Task must not clobber refreshed media location: {:?}",
             stored.media
         );
-        assert!(stored.attempt >= 2, "expected incremented attempt, got {}", stored.attempt);
+        assert!(
+            stored.attempt >= 2,
+            "expected incremented attempt, got {}",
+            stored.attempt
+        );
         engine.shutdown().await.expect("shutdown");
     }
 
