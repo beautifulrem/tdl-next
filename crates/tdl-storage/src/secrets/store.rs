@@ -224,21 +224,34 @@ impl SecretStore {
         let dto = AccountCredentialsDto::from_domain(creds);
         match self.status.active_backend {
             SecretBackendKind::OsKeyring => {
-                let prev = if return_prev {
-                    self.load_keyring_account_raw(&creds.namespace)?
-                        .map(PreviousAccountPayload::Keyring)
-                } else {
-                    None
-                };
+                let prev_raw = self.load_keyring_account_raw(&creds.namespace)?;
                 let json = Zeroizing::new(
                     serde_json::to_vec(&dto)
                         .map_err(|e| StorageError::VaultCorrupted(e.to_string()))?,
                 );
-                Self::keyring_entry(&self.keyring_user("account", creds.namespace.as_str()))?
+                let account_user = self.keyring_user("account", creds.namespace.as_str());
+                Self::keyring_entry(&account_user)?
                     .set_secret(&json)
                     .map_err(|e| StorageError::SecretStoreUnavailable(e.to_string()))?;
-                self.keyring_index_add(creds.namespace.as_str())?;
-                Ok(prev)
+                if let Err(err) = self.keyring_index_add(creds.namespace.as_str()) {
+                    match &prev_raw {
+                        Some(old) => {
+                            let _ = Self::keyring_entry(&account_user).and_then(|entry| {
+                                entry.set_secret(old).map_err(|e| {
+                                    StorageError::SecretStoreUnavailable(e.to_string())
+                                })
+                            });
+                        }
+                        None => {
+                            let _ = Self::keyring_delete_entry(&account_user);
+                        }
+                    }
+                    return Err(err);
+                }
+                Ok(return_prev
+                    .then_some(prev_raw)
+                    .flatten()
+                    .map(PreviousAccountPayload::Keyring))
             }
             SecretBackendKind::EncryptedFile => {
                 let mut vault = self.read_or_init_vault()?;
@@ -307,15 +320,23 @@ impl SecretStore {
     ) -> Result<Option<PreviousAccountPayload>, StorageError> {
         match self.status.active_backend {
             SecretBackendKind::OsKeyring => {
-                let prev = if return_prev {
-                    self.load_keyring_account_raw(namespace)?
-                        .map(PreviousAccountPayload::Keyring)
-                } else {
-                    None
-                };
-                Self::keyring_delete_entry(&self.keyring_user("account", namespace.as_str()))?;
-                self.keyring_index_remove(namespace.as_str())?;
-                Ok(prev)
+                let prev_raw = self.load_keyring_account_raw(namespace)?;
+                let account_user = self.keyring_user("account", namespace.as_str());
+                Self::keyring_delete_entry(&account_user)?;
+                if let Err(err) = self.keyring_index_remove(namespace.as_str()) {
+                    if let Some(old) = &prev_raw {
+                        let _ = Self::keyring_entry(&account_user).and_then(|entry| {
+                            entry
+                                .set_secret(old)
+                                .map_err(|e| StorageError::SecretStoreUnavailable(e.to_string()))
+                        });
+                    }
+                    return Err(err);
+                }
+                Ok(return_prev
+                    .then_some(prev_raw)
+                    .flatten()
+                    .map(PreviousAccountPayload::Keyring))
             }
             SecretBackendKind::EncryptedFile => {
                 if !path_exists_non_symlink(&self.vault_path)? {
@@ -490,15 +511,28 @@ impl SecretStore {
         let _flock = self.lock_file_exclusive()?;
         match self.status.active_backend {
             SecretBackendKind::OsKeyring => {
-                if let Some(account) = prev.account {
-                    self.restore_account_inner(namespace, Some(account))?;
+                let mut first_err: Option<StorageError> = None;
+                if let Some(account) = prev.account
+                    && let Err(err) = self.restore_account_inner(namespace, Some(account))
+                {
+                    first_err = Some(err);
                 }
-                if let Some(PreviousServeTokenPayload::Keyring(pw)) = prev.serve_token {
-                    Self::keyring_entry(&self.keyring_user("serve_token", namespace.as_str()))?
-                        .set_password(&pw)
-                        .map_err(|e| StorageError::SecretStoreUnavailable(e.to_string()))?;
+                if let Some(PreviousServeTokenPayload::Keyring(pw)) = prev.serve_token
+                    && let Err(err) =
+                        Self::keyring_entry(&self.keyring_user("serve_token", namespace.as_str()))
+                            .and_then(|entry| {
+                                entry.set_password(&pw).map_err(|e| {
+                                    StorageError::SecretStoreUnavailable(e.to_string())
+                                })
+                            })
+                    && first_err.is_none()
+                {
+                    first_err = Some(err);
                 }
-                Ok(())
+                match first_err {
+                    Some(err) => Err(err),
+                    None => Ok(()),
+                }
             }
             SecretBackendKind::EncryptedFile => {
                 let mut vault = self.read_or_init_vault()?;
