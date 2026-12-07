@@ -1159,6 +1159,169 @@ async fn purge_namespace_and_user_switch_clean_namespace_app_metadata() {
         "anonymous save without prior auth keys must clear upload_state"
     );
 
+    // (g) Secretless WithoutSession import with user_id=None + profile/peers followed by anonymous
+    //     session save must NOT inherit stale profile, peers, upload_idem, or upload_state.
+    let secretless_anon_profile = NamespaceBackupBundle {
+        version: BACKUP_BUNDLE_VERSION,
+        namespaces: BTreeMap::from([(
+            ns_b.to_string(),
+            NamespaceBackupEntry {
+                app_kind: "desktop".to_string(),
+                api_id: Some(2040),
+                app_hash: None,
+                proxy_password: None,
+                home_dc: 2,
+                user_id: None,
+                username: Some("stale_anon".to_string()),
+                first_name: Some("Stale".to_string()),
+                last_name: Some("Anon".to_string()),
+                is_bot: true,
+                dc_auth_keys_b64: BTreeMap::new(),
+                dc_endpoints: Vec::new(),
+                updates_state: None,
+                peers: vec![CachedPeerRecord {
+                    kind: PeerIdKind::User,
+                    id: 5005,
+                    access_hash: Some(500_599),
+                    bot: Some(false),
+                    is_self: Some(false),
+                    username: Some("stale_peer".to_string()),
+                    title: Some("Stale Peer".to_string()),
+                    phone: None,
+                    contacts_hash: None,
+                }],
+            },
+        )]),
+    };
+    BackupManager::import_bundle(&storage, &secrets, &secretless_anon_profile, 1025)
+        .await
+        .expect("import secretless anon profile");
+    storage
+        .save_app_metadata(
+            "upload_idem:work_2:stale_anon",
+            "{\"completed\":true}",
+            1026,
+        )
+        .await
+        .expect("seed stale_anon idem");
+    storage
+        .save_app_metadata(&format!("upload_state:{}", task_b.id), "{}", 1026)
+        .await
+        .expect("seed stale_anon state");
+    storage
+        .save_session_split_with_proxy(
+            &secrets,
+            &ns_b,
+            &AppProfile::desktop(),
+            (None, None),
+            &make_snap(0x99),
+            1027,
+        )
+        .await
+        .expect("anonymous takeover over user_id=None row");
+    let after_anon_takeover = storage
+        .get_namespace(&ns_b)
+        .await
+        .expect("get ns")
+        .expect("ns");
+    assert_eq!(after_anon_takeover.username, None);
+    assert_eq!(after_anon_takeover.first_name, None);
+    assert_eq!(after_anon_takeover.last_name, None);
+    assert!(!after_anon_takeover.is_bot);
+    assert!(query_peer_rows(storage.db_path(), &ns_b).is_empty());
+    assert_eq!(
+        storage
+            .get_app_metadata("upload_idem:work_2:stale_anon")
+            .await
+            .expect("get"),
+        None
+    );
+    assert_eq!(
+        storage
+            .get_app_metadata(&format!("upload_state:{}", task_b.id))
+            .await
+            .expect("get"),
+        None
+    );
+
+    // (h) Vanished secret entry on prior anonymous session (prev.secret_ref=Some, prev.user_id=None)
+    //     followed by known user 6006 must clear both upload_idem and upload_state.
+    storage
+        .save_app_metadata("upload_idem:work_2:vanished_anon", "{}", 1028)
+        .await
+        .expect("seed vanished_anon idem");
+    storage
+        .save_app_metadata(&format!("upload_state:{}", task_b.id), "{}", 1028)
+        .await
+        .expect("seed vanished_anon state");
+    std::fs::remove_file(tmp.path().join("vault.enc")).expect("simulate vanished vault");
+    storage
+        .save_session_split_with_proxy(
+            &secrets,
+            &ns_b,
+            &AppProfile::desktop(),
+            (Some(6006), None),
+            &make_snap(0xAA),
+            1029,
+        )
+        .await
+        .expect("known user after vanished anon secret");
+    assert_eq!(
+        storage
+            .get_app_metadata("upload_idem:work_2:vanished_anon")
+            .await
+            .expect("get"),
+        None,
+        "vanished prior anonymous secret must clear upload_idem on user login"
+    );
+    assert_eq!(
+        storage
+            .get_app_metadata(&format!("upload_state:{}", task_b.id))
+            .await
+            .expect("get"),
+        None,
+        "vanished prior anonymous secret must clear upload_state on user login"
+    );
+
+    // (i) Same-user re-login after vanished secret entry (prev.secret_ref=Some, same user_id=6006)
+    //     clears auth_key-scoped upload_state while preserving user-scoped upload_idem.
+    storage
+        .save_app_metadata("upload_idem:work_2:u6006", "{}", 1030)
+        .await
+        .expect("seed u6006 idem");
+    storage
+        .save_app_metadata(&format!("upload_state:{}", task_b.id), "{}", 1030)
+        .await
+        .expect("seed u6006 state");
+    std::fs::remove_file(tmp.path().join("vault.enc")).expect("simulate vault reset");
+    storage
+        .save_session_split_with_proxy(
+            &secrets,
+            &ns_b,
+            &AppProfile::desktop(),
+            (Some(6006), None),
+            &make_snap(0xBB),
+            1031,
+        )
+        .await
+        .expect("same-user relogin after vault reset");
+    assert!(
+        storage
+            .get_app_metadata("upload_idem:work_2:u6006")
+            .await
+            .expect("get")
+            .is_some(),
+        "same-user relogin after vault reset must preserve upload_idem"
+    );
+    assert_eq!(
+        storage
+            .get_app_metadata(&format!("upload_state:{}", task_b.id))
+            .await
+            .expect("get"),
+        None,
+        "same-user relogin after vault reset must clear auth_key-scoped upload_state"
+    );
+
     storage.shutdown().await.expect("shutdown");
 }
 
