@@ -390,11 +390,46 @@ fn extract_messages_from_tl_filtered(
     verify_peer: bool,
     session: Option<&TdlSession>,
 ) -> Vec<MessageSummary> {
-    let (msgs, users) = match raw {
-        tl::enums::messages::Messages::Messages(m) => (m.messages, m.users),
-        tl::enums::messages::Messages::Slice(m) => (m.messages, m.users),
-        tl::enums::messages::Messages::ChannelMessages(m) => (m.messages, m.users),
-        tl::enums::messages::Messages::NotModified(_) => (Vec::new(), Vec::new()),
+    let (msgs, chats, users) = match raw {
+        tl::enums::messages::Messages::Messages(m) => (m.messages, m.chats, m.users),
+        tl::enums::messages::Messages::Slice(m) => (m.messages, m.chats, m.users),
+        tl::enums::messages::Messages::ChannelMessages(m) => (m.messages, m.chats, m.users),
+        tl::enums::messages::Messages::NotModified(_) => (Vec::new(), Vec::new(), Vec::new()),
+    };
+
+    let resolve_message_peer = |peer_id: &tl::enums::Peer| -> PeerRefData {
+        let (kind, id) = tl_peer_key(peer_id);
+        if (kind, id) == (fallback_peer.kind, fallback_peer.id) {
+            return fallback_peer.clone();
+        }
+        let from_payload = match kind {
+            PeerIdKind::Channel => chats.iter().find_map(|chat| match chat {
+                tl::enums::Chat::Channel(ch) if ch.id == id && !ch.min => ch.access_hash,
+                _ => None,
+            }),
+            PeerIdKind::User => users.iter().find_map(|user| match user {
+                tl::enums::User::User(u) if u.id == id && !u.min => u.access_hash,
+                _ => None,
+            }),
+            PeerIdKind::Chat => None,
+        };
+        if let (Some(session), Some(access_hash)) = (session, from_payload) {
+            session.seed_peer(PeerRefData {
+                id,
+                kind,
+                access_hash: Some(access_hash),
+            });
+        }
+        let access_hash = from_payload.or_else(|| {
+            session
+                .and_then(|s| s.cached_peer(kind, id))
+                .and_then(|p| p.access_hash)
+        });
+        PeerRefData {
+            id,
+            kind,
+            access_hash,
+        }
     };
 
     let extracted: Vec<MessageSummary> = msgs
@@ -405,7 +440,7 @@ fn extract_messages_from_tl_filtered(
                 {
                     return None;
                 }
-                let peer = fallback_peer.clone();
+                let peer = resolve_message_peer(&m.peer_id);
                 let origin = OriginRef::Message {
                     peer: peer.clone(),
                     message_id: m.id,
@@ -911,6 +946,183 @@ mod tests {
                     },
                 ),
             ]
+        );
+    }
+
+    #[test]
+    fn extract_messages_resolves_cross_peer_channel_replies_and_media_origin() {
+        let session = crate::session::TdlSession::new(2);
+        let broadcast_channel = PeerRefData {
+            id: 1001,
+            kind: PeerIdKind::Channel,
+            access_hash: Some(555),
+        };
+        let linked_channel = tl::enums::Chat::Channel(tl::types::Channel {
+            creator: false,
+            left: false,
+            broadcast: false,
+            verified: false,
+            megagroup: true,
+            restricted: false,
+            signatures: false,
+            min: false,
+            scam: false,
+            has_link: true,
+            has_geo: false,
+            slowmode_enabled: false,
+            call_active: false,
+            call_not_empty: false,
+            fake: false,
+            gigagroup: false,
+            noforwards: false,
+            join_to_send: false,
+            join_request: false,
+            forum: false,
+            stories_hidden: false,
+            stories_hidden_min: false,
+            stories_unavailable: false,
+            signature_profiles: false,
+            autotranslation: false,
+            broadcast_messages_allowed: false,
+            monoforum: false,
+            forum_tabs: false,
+            in_news: false,
+            forum_sidebar: false,
+            id: 2002,
+            access_hash: Some(888_999),
+            title: "Discussion".to_string(),
+            username: None,
+            photo: tl::enums::ChatPhoto::Empty,
+            date: 200,
+            restriction_reason: None,
+            admin_rights: None,
+            banned_rights: None,
+            default_banned_rights: None,
+            participants_count: None,
+            usernames: None,
+            stories_max_id: None,
+            color: None,
+            profile_color: None,
+            emoji_status: None,
+            level: None,
+            subscription_until_date: None,
+            bot_verification_icon: None,
+            send_paid_messages_stars: None,
+            linked_monoforum_id: None,
+            linked_community_id: None,
+            pinned_msg_id: None,
+        });
+        let doc = tl::enums::Document::Document(tl::types::Document {
+            id: 9001,
+            access_hash: 4242,
+            file_reference: vec![1, 2, 3],
+            date: 1_700_000_000,
+            mime_type: "application/octet-stream".to_string(),
+            size: 1024,
+            thumbs: None,
+            video_thumbs: None,
+            dc_id: 2,
+            attributes: vec![tl::enums::DocumentAttribute::Filename(
+                tl::types::DocumentAttributeFilename {
+                    file_name: "reply.bin".to_string(),
+                },
+            )],
+        });
+        let raw = tl::enums::messages::Messages::ChannelMessages(
+            tl::types::messages::ChannelMessages {
+                inexact: false,
+                pts: 1,
+                count: 1,
+                offset_id_offset: None,
+                messages: vec![tl::enums::Message::Message(tl::types::Message {
+                    out: false,
+                    mentioned: false,
+                    media_unread: false,
+                    silent: false,
+                    post: false,
+                    from_scheduled: false,
+                    legacy: false,
+                    edit_hide: false,
+                    pinned: false,
+                    noforwards: false,
+                    invert_media: false,
+                    offline: false,
+                    video_processing_pending: false,
+                    paid_suggested_post_stars: false,
+                    paid_suggested_post_ton: false,
+                    id: 77,
+                    from_id: None,
+                    from_boosts_applied: None,
+                    saved_peer_id: None,
+                    peer_id: tl::enums::Peer::Channel(tl::types::PeerChannel { channel_id: 2002 }),
+                    fwd_from: None,
+                    via_bot_id: None,
+                    via_business_bot_id: None,
+                    reply_to: None,
+                    date: 1_700_000_000,
+                    message: "comment".to_string(),
+                    media: Some(tl::enums::MessageMedia::Document(
+                        tl::types::MessageMediaDocument {
+                            nopremium: false,
+                            spoiler: false,
+                            video: false,
+                            round: false,
+                            voice: false,
+                            document: Some(doc),
+                            alt_documents: None,
+                            video_cover: None,
+                            video_timestamp: None,
+                            ttl_seconds: None,
+                        },
+                    )),
+                    reply_markup: None,
+                    entities: None,
+                    views: None,
+                    forwards: None,
+                    replies: None,
+                    edit_date: None,
+                    post_author: None,
+                    grouped_id: None,
+                    reactions: None,
+                    restriction_reason: None,
+                    ttl_period: None,
+                    quick_reply_shortcut_id: None,
+                    effect: None,
+                    factcheck: None,
+                    report_delivery_until_date: None,
+                    paid_message_stars: None,
+                    suggested_post: None,
+                    schedule_repeat_period: None,
+                    summary_from_language: None,
+                    from_rank: None,
+                    guestchat_via_from: None,
+                    rich_message: None,
+                })],
+                topics: Vec::new(),
+                chats: vec![linked_channel],
+                users: Vec::new(),
+            },
+        );
+
+        let msgs = extract_messages_from_tl(raw, &broadcast_channel, &session);
+        let expected_linked = PeerRefData {
+            id: 2002,
+            kind: PeerIdKind::Channel,
+            access_hash: Some(888_999),
+        };
+        assert_eq!(msgs.len(), 1);
+        assert_eq!(msgs[0].peer, expected_linked);
+        let media = msgs[0].media.as_ref().expect("media extracted");
+        assert_eq!(
+            media.origin,
+            OriginRef::Message {
+                peer: expected_linked.clone(),
+                message_id: 77,
+            }
+        );
+        assert_eq!(
+            session.cached_peer(PeerIdKind::Channel, 2002),
+            Some(expected_linked)
         );
     }
 
