@@ -42,7 +42,11 @@ pub(crate) struct TaskControl {
 
 impl TaskControl {
     pub(crate) fn effective_pause_on_cancel(&self, pause_on_cancel: bool) -> bool {
-        pause_on_cancel || self.requested_control.load(Ordering::Acquire) == CTRL_PAUSE
+        match self.requested_control.load(Ordering::Acquire) {
+            CTRL_CANCEL => false,
+            CTRL_PAUSE => true,
+            _ => pause_on_cancel,
+        }
     }
 }
 

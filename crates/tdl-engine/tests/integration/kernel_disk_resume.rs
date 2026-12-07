@@ -1099,11 +1099,7 @@ async fn task_state_events_follow_each_transition() {
     assert!(matches!(res, Err(EngineError::Canceled)), "got {res:?}");
     assert_eq!(
         drain_state_changes(&mut rx, c),
-        vec![
-            (Some(Queued), Running, None),
-            paused_by(Running),
-            canceled_from(Paused),
-        ]
+        vec![(Some(Queued), Running, None), canceled_from(Running)]
     );
     let d = TransferId::new();
     let token = CancelToken::new();
