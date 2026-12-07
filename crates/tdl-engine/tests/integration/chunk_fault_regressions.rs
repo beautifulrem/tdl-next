@@ -1622,6 +1622,90 @@ async fn stream_flood_wait_preserves_refreshed_media_and_switch_preserves_attemp
     }
 }
 
+struct StreamMigrateHook {
+    payload: Vec<u8>,
+}
+
+#[async_trait]
+impl InMemHooks for StreamMigrateHook {
+    async fn on_get_file_chunk(
+        &self,
+        lease: &LaneLease,
+        _location: &FileLocation,
+        offset: u64,
+        limit: i32,
+        _precise: bool,
+        _cdn_supported: bool,
+        _takeout_id: Option<TakeoutSessionId>,
+    ) -> Option<Result<DownloadChunk, ProtocolError>> {
+        if lease.dc_id == 1 {
+            return Some(Err(ProtocolError::FileMigrate { dc_id: 2 }));
+        }
+        let start = (offset as usize).min(self.payload.len());
+        let end = (start + limit as usize).min(self.payload.len());
+        Some(Ok(DownloadChunk {
+            offset,
+            bytes: self.payload[start..end].to_vec(),
+            mtime: 1_700_000_888,
+        }))
+    }
+}
+
+#[tokio::test]
+async fn stream_file_migrate_persists_migrated_dc_in_storage() {
+    let payload: Vec<u8> = (0..5_000usize).map(|i| ((i * 17) % 251) as u8).collect();
+    let tmp = tempdir().expect("tempdir");
+    let data_dir = tmp.path().join("state");
+    let app = AppConfig {
+        data_dir: data_dir.clone(),
+        threads: 2,
+        part_size: 4096,
+        ..AppConfig::default()
+    };
+    let hook = Arc::new(StreamMigrateHook {
+        payload: payload.clone(),
+    });
+    let backend = Arc::new(InMemBackend::with_hooks(1, hook));
+    let engine = open_engine(
+        &data_dir,
+        EngineConfig::from_app_config(app).expect("cfg"),
+        &backend,
+    )
+    .await;
+
+    let res = engine
+        .run_download(
+            KernelDownloadRequest {
+                task_id: None,
+                namespace: Namespace::default(),
+                media: dummy_media(None, "migrated.bin"),
+                base_dir: tmp.path().to_path_buf(),
+                relative_path: std::path::PathBuf::from("migrated.bin"),
+                create_base_dir: true,
+                overwrite: true,
+                restart: false,
+                pause_on_cancel: false,
+                takeout: None,
+            },
+            engine.cancel_token(),
+        )
+        .await
+        .expect("stream download must follow FILE_MIGRATE");
+    assert_eq!(std::fs::read(&res.destination).expect("read"), payload);
+    let stored = engine
+        .storage()
+        .get_task(res.task_id)
+        .await
+        .expect("get_task")
+        .expect("task present");
+    assert_eq!(
+        stored.media.as_ref().map(|m| m.location.dc_id()),
+        Some(2),
+        "stream FILE_MIGRATE must persist migrated DC 2 in SQLite"
+    );
+    engine.shutdown().await.expect("shutdown");
+}
+
 struct PersistentSlowmodeHook {
     attempts: Arc<std::sync::atomic::AtomicUsize>,
 }

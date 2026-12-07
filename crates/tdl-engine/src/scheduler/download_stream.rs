@@ -82,7 +82,7 @@ impl TransferKernel {
             max_retries: self.config.max_chunk_retries,
             max_flood_retries: self.config.max_chunk_retries.max(3),
             overwrite_cdn: true,
-            notify_migrate: false,
+            notify_migrate: true,
             probe_settled: None,
         };
         let part_size = self.config.app.part_size;
@@ -170,7 +170,15 @@ impl TransferKernel {
                             .await;
                     }
                 }
-                FetchAttempt::FileMigrated => {}
+                FetchAttempt::FileMigrated => {
+                    if let Some(media) = task.media.as_mut() {
+                        media.location = endpoint.location.read().await.clone();
+                        let _ = self
+                            .storage
+                            .update_task_media(task.id, media, 0, None, now_unix_ms())
+                            .await;
+                    }
+                }
                 FetchAttempt::FileReferenceExpired { .. } => {
                     self.refresh_stream_file_ref(
                         &req.media.origin,

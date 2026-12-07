@@ -65,8 +65,8 @@ struct WorkerError {
 /// Shared concurrent state for a multi-worker known-size download.
 ///
 /// Lock acquisition order (strictly preserved to prevent deadlocks):
-/// 1. `endpoint.refresh_lock` -> `size_epoch_lock` -> `bitmap` -> `queue` -> `epoch_cancel`
-/// 2. `task_state` (always released before awaiting DC cooldowns)
+/// 1. `endpoint.refresh_lock` -> `size_epoch_lock` -> `bitmap` -> `queue` -> `epoch_cancel` -> `task_state`
+///    (`task_state` is always released before awaiting DC cooldowns)
 struct DownloadSharedState {
     task_id: TransferId,
     namespace: Namespace,

@@ -140,8 +140,10 @@ impl TransferKernel {
                     std::mem::replace(&mut *cancel_guard, (new_epoch, outer_cancel.child_token())).1
                 };
                 old_tok.cancel();
+                // Reconcile while `q_guard` is still held so replacement-epoch workers cannot
+                // spawn and enter `WaitingRateLimit` before superseded rate-limit state is cleared.
+                self.reconcile_shared_rate_limit(shared, outer_cancel).await;
             }
-            self.reconcile_shared_rate_limit(shared).await;
         } else {
             let _bm = shared.bitmap.lock().await;
             shared
@@ -161,8 +163,15 @@ impl TransferKernel {
 
     /// Reconciles a task left in `WaitingRateLimit` by canceled obsolete epoch workers back to
     /// `Running` so the replacement epoch reports accurate state immediately.
-    async fn reconcile_shared_rate_limit(&self, shared: &DownloadSharedState) {
+    async fn reconcile_shared_rate_limit(
+        &self,
+        shared: &DownloadSharedState,
+        outer_cancel: &CancelToken,
+    ) {
         let mut state_guard = shared.task_state.lock().await;
+        if outer_cancel.is_cancelled() {
+            return;
+        }
         if let Ok(outcome) = self
             .persist_transition_if(
                 shared.task_id,
