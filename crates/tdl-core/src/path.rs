@@ -394,49 +394,73 @@ fn walk_and_verify_contained(canon_base: &Path, segments: &[String]) -> Result<P
 
     for (idx, seg) in segments.iter().enumerate() {
         let next = cur.join(seg);
-        match std::fs::symlink_metadata(&next) {
-            Ok(meta) => {
-                if meta.file_type().is_symlink() {
-                    return Err(CoreError::UnsafePath(format!(
-                        "symlink not allowed inside base directory: '{}'",
-                        next.display()
-                    )));
-                }
-                if idx < last_idx && !meta.is_dir() {
-                    return Err(CoreError::UnsafePath(format!(
-                        "intermediate component '{}' is not a directory",
-                        next.display()
-                    )));
-                }
-                if idx == last_idx && !meta.is_file() {
-                    let detail = if meta.is_dir() {
-                        "is a directory"
-                    } else {
-                        "is not a regular file"
+        let mut attempts = 0u8;
+        let missing_tail = loop {
+            match std::fs::symlink_metadata(&next) {
+                Ok(meta) => {
+                    if meta.file_type().is_symlink() {
+                        return Err(CoreError::UnsafePath(format!(
+                            "symlink not allowed inside base directory: '{}'",
+                            next.display()
+                        )));
+                    }
+                    if idx < last_idx && !meta.is_dir() {
+                        return Err(CoreError::UnsafePath(format!(
+                            "intermediate component '{}' is not a directory",
+                            next.display()
+                        )));
+                    }
+                    if idx == last_idx && !meta.is_file() {
+                        let detail = if meta.is_dir() {
+                            "is a directory"
+                        } else {
+                            "is not a regular file"
+                        };
+                        return Err(CoreError::UnsafePath(format!(
+                            "target path '{}' {detail}",
+                            next.display()
+                        )));
+                    }
+                    let canon_next = match std::fs::canonicalize(&next) {
+                        Ok(p) => p,
+                        Err(e) if e.kind() == ErrorKind::NotFound => {
+                            match std::fs::symlink_metadata(&next) {
+                                Err(e2) if e2.kind() == ErrorKind::NotFound => break true,
+                                Ok(m2) if m2.file_type().is_symlink() => {
+                                    return Err(CoreError::UnsafePath(format!(
+                                        "symlink not allowed inside base directory: '{}'",
+                                        next.display()
+                                    )));
+                                }
+                                Ok(_) if attempts < 2 => {
+                                    attempts += 1;
+                                    continue;
+                                }
+                                Ok(_) => return Err(CoreError::Io(e.to_string())),
+                                Err(e2) => return Err(CoreError::Io(e2.to_string())),
+                            }
+                        }
+                        Err(e) => return Err(CoreError::Io(e.to_string())),
                     };
-                    return Err(CoreError::UnsafePath(format!(
-                        "target path '{}' {detail}",
-                        next.display()
-                    )));
+                    if !canon_next.starts_with(canon_base) {
+                        return Err(CoreError::UnsafePath(format!(
+                            "resolved path '{}' escaped base '{}'",
+                            canon_next.display(),
+                            canon_base.display()
+                        )));
+                    }
+                    break false;
                 }
-                let canon_next = std::fs::canonicalize(&next)?;
-                if !canon_next.starts_with(canon_base) {
-                    return Err(CoreError::UnsafePath(format!(
-                        "resolved path '{}' escaped base '{}'",
-                        canon_next.display(),
-                        canon_base.display()
-                    )));
-                }
-                cur = next;
+                Err(e) if e.kind() == ErrorKind::NotFound => break true,
+                Err(e) => return Err(CoreError::Io(e.to_string())),
             }
-            Err(e) if e.kind() == ErrorKind::NotFound => {
-                cur = next;
-                for tail in &segments[idx + 1..] {
-                    cur.push(tail);
-                }
-                break;
+        };
+        cur = next;
+        if missing_tail {
+            for tail in &segments[idx + 1..] {
+                cur.push(tail);
             }
-            Err(e) => return Err(CoreError::Io(e.to_string())),
+            break;
         }
     }
 
@@ -704,6 +728,32 @@ mod tests {
         let mut buf = Vec::new();
         f.read_to_end(&mut buf).expect("read");
         assert_eq!(buf, b"hello");
+    }
+
+    #[test]
+    fn resolve_contained_tolerates_concurrent_leaf_unlink() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        let tmp = tempdir().expect("tempdir");
+        let base = tmp.path().to_path_buf();
+        let target = base.join("transient.part");
+        let done = Arc::new(AtomicBool::new(false));
+        let writer_done = Arc::clone(&done);
+        let writer_target = target.clone();
+        let writer = std::thread::spawn(move || {
+            while !writer_done.load(Ordering::Relaxed) {
+                let _ = std::fs::write(&writer_target, b"x");
+                let _ = std::fs::remove_file(&writer_target);
+            }
+        });
+        for _ in 0..200 {
+            let sp = SafePath::resolve_contained(&base, Path::new("transient.part"))
+                .expect("concurrent leaf create/unlink must not fail resolve_contained");
+            assert!(sp.as_path().starts_with(sp.base_dir()));
+        }
+        done.store(true, Ordering::Relaxed);
+        writer.join().expect("writer join");
     }
 
     proptest! {
