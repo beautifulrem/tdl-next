@@ -22,7 +22,7 @@ pub use render::{
 };
 pub use state::InlineProgressState;
 use state::{LogKind, LogLine};
-use sys::stderr_terminal_size;
+pub(crate) use sys::stderr_terminal_size;
 
 /// Options controlling `F27` inline progress rendering.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

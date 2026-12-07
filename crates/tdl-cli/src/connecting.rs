@@ -144,7 +144,13 @@ impl ConnectIndicator {
                     continue;
                 }
                 frame += 1;
-                let text = status_line(&snapshot, &route, elapsed, frame, &paint);
+                let max_cols = usize::from(
+                    crate::progress::stderr_terminal_size()
+                        .0
+                        .saturating_sub(1)
+                        .max(1),
+                );
+                let text = status_line(&snapshot, &route, elapsed, frame, &paint, max_cols);
                 let live = with_line(|err, line| {
                     let active = line.live && line.generation == generation;
                     if active {
@@ -192,8 +198,22 @@ impl Drop for ConnectIndicator {
     }
 }
 
-/// The status text for one frame; separated out so tests can check the wording.
-fn status_line(s: &NetStatus, route: &str, elapsed: Duration, frame: u64, paint: &Paint) -> String {
+/// The status text for one frame, clamped to `max_cols` display columns so `\r\x1b[2K`
+/// never wraps onto a second physical terminal row.
+fn status_line(
+    s: &NetStatus,
+    route: &str,
+    elapsed: Duration,
+    frame: u64,
+    paint: &Paint,
+    max_cols: usize,
+) -> String {
+    let spinner = brand::spinner(frame);
+    let prefix = paint.ink(spinner, Ink::Accent);
+    let Some(rem) = max_cols.checked_sub(2).filter(|&r| r > 0) else {
+        return prefix;
+    };
+
     let secs = elapsed.as_secs();
     let dc = if s.dc_id > 0 {
         format!(" DC{}", s.dc_id)
@@ -217,21 +237,26 @@ fn status_line(s: &NetStatus, route: &str, elapsed: Duration, frame: u64, paint:
     if elapsed >= SLOW_AFTER {
         tail.push_str(" · slow network? check --proxy · Ctrl+C to stop");
     }
-    format!(
-        "{} {}{}",
-        paint.ink(brand::spinner(frame), Ink::Accent),
-        head,
-        paint.ink(&tail, Ink::Dim)
-    )
+
+    let head_w = tdl_core::text::display_width(&head);
+    if head_w >= rem {
+        let head_fit = tdl_core::text::truncate_to_width(&head, rem);
+        return format!("{prefix} {head_fit}");
+    }
+    let tail_budget = rem - head_w;
+    let tail_fit = tdl_core::text::truncate_to_width(&tail, tail_budget);
+    if tail_fit.is_empty() {
+        format!("{prefix} {head}")
+    } else {
+        format!("{prefix} {head}{}", paint.ink(&tail_fit, Ink::Dim))
+    }
 }
 
 fn short_reason(err: &str) -> String {
     let first = tdl_core::text::sanitize_single_line(err.lines().next().unwrap_or(err));
-    let cut: String = first.chars().take(48).collect();
+    let cut = tdl_core::text::truncate_to_width(&first, 48);
     if cut.is_empty() {
         String::new()
-    } else if cut.len() < first.len() {
-        format!(": {cut}…")
     } else {
         format!(": {cut}")
     }
@@ -297,7 +322,7 @@ mod tests {
             dc_id: 2,
             ..NetStatus::default()
         };
-        let line = status_line(&s, "directly", Duration::from_secs(3), 0, &plain());
+        let line = status_line(&s, "directly", Duration::from_secs(3), 0, &plain(), 200);
         assert!(
             line.contains("Connecting to Telegram DC2 directly · 3s"),
             "{line}"
@@ -312,6 +337,7 @@ mod tests {
             Duration::from_secs(20),
             1,
             &plain(),
+            200,
         );
         assert!(
             line.contains("Retrying Telegram DC2 via http://127.0.0.1:7890"),
@@ -322,6 +348,35 @@ mod tests {
             "{line}"
         );
         assert!(line.contains("check --proxy"), "{line}");
+    }
+
+    #[test]
+    fn status_line_never_exceeds_terminal_width_budget() {
+        let slow = NetStatus {
+            in_flight: 1,
+            dc_id: 2,
+            ..NetStatus::default()
+        };
+        let retry_cjk = NetStatus {
+            in_flight: 1,
+            dc_id: 4,
+            failures: 3,
+            last_error: Some("代理服务器连接超时：无法访问远程主机节点".repeat(3)),
+            ..NetStatus::default()
+        };
+        for max_cols in [1usize, 2, 3, 10, 30, 79, 80, 120] {
+            for (st, route) in [
+                (&slow, "directly"),
+                (&retry_cjk, "via http://127.0.0.1:7890 (HTTPS_PROXY)"),
+            ] {
+                let line = status_line(st, route, Duration::from_secs(25), 2, &plain(), max_cols);
+                let width = tdl_core::text::display_width(&line);
+                assert!(
+                    width <= max_cols,
+                    "width {width} exceeded max_cols {max_cols} for line: {line:?}"
+                );
+            }
+        }
     }
 
     #[test]
