@@ -1125,3 +1125,157 @@ async fn drop_captions_in_clone_mode_preserves_plain_text_and_strips_media_capti
     engine.shutdown().await.expect("shutdown");
     backend.shutdown().await;
 }
+
+#[tokio::test]
+async fn forward_edit_skips_empty_unsupported_messages_and_ignores_tag_only_html() {
+    let cluster = MockTelegramCluster::start().await;
+    cluster
+        .seed_channel(MockChannelSpec {
+            id: 4401,
+            access_hash: 440_101,
+            title: "Edit Edge Src".into(),
+            username: Some("edit_edge_src".into()),
+            broadcast: true,
+            megagroup: false,
+            forum: false,
+            noforwards: false,
+            photo_id: None,
+        })
+        .await;
+    cluster
+        .seed_channel(MockChannelSpec {
+            id: 4402,
+            access_hash: 440_202,
+            title: "Edit Edge Dest".into(),
+            username: Some("edit_edge_dest".into()),
+            broadcast: true,
+            megagroup: false,
+            forum: false,
+            noforwards: false,
+            photo_id: None,
+        })
+        .await;
+
+    // Message 1: empty/unsupported non-media message (e.g. poll/location/contact extracts to media=None, text="").
+    cluster
+        .seed_message_rich(
+            MockMessageSpec {
+                id: 1,
+                peer_id: 4401,
+                grouped_id: None,
+                text: String::new(),
+                file_id: 0,
+                file_name: String::new(),
+                dc_id: 1,
+                file_ref: Vec::new(),
+            },
+            MockMessageExtras {
+                has_media: false,
+                ..Default::default()
+            },
+        )
+        .await;
+    // Message 2: ordinary plain text message.
+    cluster
+        .seed_message_rich(
+            MockMessageSpec {
+                id: 2,
+                peer_id: 4401,
+                grouped_id: None,
+                text: "original text".into(),
+                file_id: 0,
+                file_name: String::new(),
+                dc_id: 1,
+                file_ref: Vec::new(),
+            },
+            MockMessageExtras {
+                has_media: false,
+                ..Default::default()
+            },
+        )
+        .await;
+
+    let (_tmp, engine, backend) = setup_engine(&cluster, AppConfig::default()).await;
+
+    // 1. `--edit` must NOT fabricate a text message for an empty/unsupported message.
+    let res = engine
+        .submit_forward(
+            ForwardOptions {
+                from: vec![
+                    "https://t.me/c/4401/1".to_string(),
+                    "https://t.me/c/4401/2".to_string(),
+                ],
+                to: Some("edit_edge_dest".to_string()),
+                edit: Some("<b>edited</b>".to_string()),
+                ..Default::default()
+            },
+            engine.cancel_token(),
+        )
+        .await
+        .expect("forward with --edit");
+    assert_eq!(res.cloned_count, 1);
+    let sent = cluster.sent_records().await;
+    assert_eq!(sent.len(), 1);
+    assert_eq!(sent[0].rpc_name, "messages.sendMessage");
+    assert_eq!(sent[0].message.as_deref(), Some("edited"));
+
+    // 2. Tag-only HTML `--edit "<b></b>"` in clone mode must not drop plain-text messages.
+    cluster.clear_sent_records().await;
+    let res_empty_tags = engine
+        .submit_forward(
+            ForwardOptions {
+                from: vec!["https://t.me/c/4401/2".to_string()],
+                to: Some("edit_edge_dest".to_string()),
+                mode: ForwardMode::Clone,
+                edit: Some("<b></b>".to_string()),
+                ..Default::default()
+            },
+            engine.cancel_token(),
+        )
+        .await
+        .expect("clone forward with tag-only --edit");
+    assert_eq!(res_empty_tags.cloned_count, 1);
+    let sent = cluster.sent_records().await;
+    assert_eq!(sent.len(), 1);
+    assert_eq!(sent[0].rpc_name, "messages.sendMessage");
+    assert_eq!(sent[0].message.as_deref(), Some("original text"));
+
+    // 3. Whitespace-only HTML `--edit "<b>   </b>"` in direct mode stays Direct instead of forcing Clone.
+    cluster.clear_sent_records().await;
+    let res_ws_tags = engine
+        .submit_forward(
+            ForwardOptions {
+                from: vec!["https://t.me/c/4401/2".to_string()],
+                to: Some("edit_edge_dest".to_string()),
+                mode: ForwardMode::Direct,
+                edit: Some("<b>   </b>".to_string()),
+                ..Default::default()
+            },
+            engine.cancel_token(),
+        )
+        .await
+        .expect("direct forward with whitespace-only HTML --edit");
+    assert_eq!(res_ws_tags.forwarded_count, 1);
+    assert_eq!(res_ws_tags.cloned_count, 0);
+    let sent = cluster.sent_records().await;
+    assert_eq!(sent.len(), 1);
+    assert_eq!(sent[0].rpc_name, "messages.forwardMessages");
+
+    // 4. Malformed HTML in `--edit` is still rejected.
+    let err = engine
+        .submit_forward(
+            ForwardOptions {
+                from: vec!["https://t.me/c/4401/2".to_string()],
+                to: Some("edit_edge_dest".to_string()),
+                edit: Some("<b>unclosed".to_string()),
+                ..Default::default()
+            },
+            engine.cancel_token(),
+        )
+        .await
+        .expect_err("malformed HTML must still error");
+    assert!(matches!(err, EngineError::InvalidInput(_)), "got {err:?}");
+
+    engine.shutdown().await.expect("shutdown");
+    backend.shutdown().await;
+}

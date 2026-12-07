@@ -110,7 +110,10 @@ pub(crate) async fn submit_forward(
     let target_peer = resolve_peer_str(engine, raw_to, &cancel).await?;
     let topic_id = opts.topic_id.filter(|&t| t > 0);
     let edited_caption: EditedCaption = match opts.edit.as_deref() {
-        Some(raw) if !raw.trim().is_empty() => Some(html::parse_telegram_html(raw)?),
+        Some(raw) if !raw.trim().is_empty() => {
+            let parsed = html::parse_telegram_html(raw)?;
+            (!parsed.0.trim().is_empty()).then_some(parsed)
+        }
         _ => None,
     };
 
@@ -367,9 +370,7 @@ async fn clone_text_messages(
     let mut sent_ids = Vec::new();
     let mut cloned_count = 0usize;
     for m in unit.msgs.iter().filter(|m| m.media.is_none()) {
-        // `--drop-captions` only strips media captions, matching MTProto `drop_media_captions`.
-        let (text, entities) = resolve_cloned_text(m, target.edited_caption, false);
-        if text.is_empty() {
+        if m.text.is_empty() {
             engine.bus().emit(EngineEvent::LogNotice {
                 level: NoticeLevel::Warn,
                 task_id: None,
@@ -380,6 +381,8 @@ async fn clone_text_messages(
             });
             continue;
         }
+        // `--drop-captions` only strips media captions, matching MTProto `drop_media_captions`.
+        let (text, entities) = resolve_cloned_text(m, target.edited_caption, false);
         let req = SendTextRequest {
             target: target.peer.clone(),
             text,
