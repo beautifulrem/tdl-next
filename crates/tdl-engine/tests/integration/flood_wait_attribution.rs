@@ -10,7 +10,7 @@ use tdl_engine::{
 };
 use tdl_protocol::{FileLocation, ProtocolError};
 use tempfile::tempdir;
-use tokio::sync::{Mutex as TokioMutex, Notify};
+use tokio::sync::Mutex as TokioMutex;
 
 use crate::adversarial_mock::{AdversarialMock, MutexFloodMode, open_mock_engine};
 use crate::common::{download_request, open_engine};
@@ -22,11 +22,9 @@ async fn g02_scheduler_cdn_flood_wait_attributes_cooldown_and_aimd_to_redirect_d
         MutexFloodMode::CdnPlainFlood,
     ] {
         let payload = vec![0x5Au8; 65_536];
-        let notify = Arc::new(Notify::new());
         let mock = Arc::new(AdversarialMock {
             payload: payload.clone(),
             cdn_flood_dc: mode,
-            cdn_flood_notify: Arc::clone(&notify),
             ..AdversarialMock::default()
         });
         let (tmp, engine) = open_mock_engine(Arc::clone(&mock)).await;

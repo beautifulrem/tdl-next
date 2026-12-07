@@ -1648,19 +1648,18 @@ async fn pre_canceled_run_download_returns_canceled_without_creating_dir_or_coll
     let missing_dir = tmp.path().join("never-created");
     let pre_cancel = CancelToken::new();
     pre_cancel.cancel();
+    let mut pre_req = download_request_for_file(
+        None,
+        missing_dir.clone(),
+        "skip.bin",
+        payload.len() as u64,
+        loc.clone(),
+        true,
+        true,
+    );
+    pre_req.create_base_dir = true;
     let pre_err = engine
-        .run_download(
-            download_request_for_file(
-                None,
-                missing_dir.clone(),
-                "skip.bin",
-                payload.len() as u64,
-                loc.clone(),
-                true,
-                true,
-            ),
-            pre_cancel.clone(),
-        )
+        .run_download(pre_req, pre_cancel.clone())
         .await
         .expect_err("pre-canceled download must return Canceled");
     assert!(pre_err.is_canceled(), "expected Canceled, got {pre_err:?}");
@@ -1768,19 +1767,18 @@ async fn persisted_active_task_is_rejected_without_unlinking_part_or_mutating_st
         .expect("seed active dl");
 
     for restart in [false, true] {
+        let mut req = download_request_for_file(
+            Some(dl_id),
+            dl_dir.clone(),
+            "live.bin",
+            payload.len() as u64,
+            loc.clone(),
+            true,
+            true,
+        );
+        req.restart = restart;
         let err = engine
-            .run_download(
-                download_request_for_file(
-                    Some(dl_id),
-                    dl_dir.clone(),
-                    "live.bin",
-                    payload.len() as u64,
-                    loc.clone(),
-                    true,
-                    restart,
-                ),
-                engine.cancel_token(),
-            )
+            .run_download(req, engine.cancel_token())
             .await
             .expect_err("persisted active download must fail closed");
         assert!(

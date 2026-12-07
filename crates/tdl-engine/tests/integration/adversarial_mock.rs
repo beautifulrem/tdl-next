@@ -12,7 +12,7 @@ use tdl_protocol::{
 };
 use tdl_testkit::{InMemBackend, InMemHooks};
 use tempfile::tempdir;
-use tokio::sync::{Mutex as TokioMutex, Notify};
+use tokio::sync::Mutex as TokioMutex;
 
 use crate::common::open_engine;
 
@@ -21,7 +21,6 @@ pub struct AdversarialMock {
     pub payload: Vec<u8>,
     pub cdn_calls: AtomicUsize,
     pub cdn_flood_dc: MutexFloodMode,
-    pub cdn_flood_notify: Arc<Notify>,
 
     // fault counters (first call returns FloodWait(1), subsequent calls succeed)
     pub resolve_peer_calls: AtomicUsize,
@@ -385,7 +384,6 @@ impl InMemHooks for AdversarialMock {
             match self.cdn_flood_dc {
                 MutexFloodMode::None => {}
                 MutexFloodMode::CdnDc203Tagged => {
-                    self.cdn_flood_notify.notify_waiters();
                     return Some(Err(ProtocolError::DcFloodWait {
                         dc_id: 203,
                         seconds: 1,
@@ -393,14 +391,12 @@ impl InMemHooks for AdversarialMock {
                     }));
                 }
                 MutexFloodMode::CdnPlainFlood => {
-                    self.cdn_flood_notify.notify_waiters();
                     return Some(Err(ProtocolError::FloodWait {
                         seconds: 1,
                         premium: false,
                     }));
                 }
                 MutexFloodMode::MasterDc2Tagged => {
-                    self.cdn_flood_notify.notify_waiters();
                     return Some(Err(ProtocolError::DcFloodWait {
                         dc_id: 2,
                         seconds: 1,
