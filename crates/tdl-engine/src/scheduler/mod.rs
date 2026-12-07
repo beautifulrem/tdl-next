@@ -305,6 +305,11 @@ impl TransferKernel {
         let existing = self.storage.get_task(id).await?;
         if let Some(task) = &existing {
             validate_task_owner(task, TransferKind::Download, &req.namespace)?;
+            if task.state.is_active() {
+                return Err(EngineError::InvalidInput(format!(
+                    "task {id} already has an active transfer in progress"
+                )));
+            }
         }
         if !req.restart
             && let Some(mut existing) = existing

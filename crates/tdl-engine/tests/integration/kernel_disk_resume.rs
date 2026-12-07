@@ -1738,3 +1738,126 @@ async fn pre_canceled_run_download_returns_canceled_without_creating_dir_or_coll
     engine.shutdown().await.expect("shutdown");
     backend.shutdown().await;
 }
+
+#[tokio::test]
+async fn persisted_active_task_is_rejected_without_unlinking_part_or_mutating_state() {
+    let cluster = MockTelegramCluster::start().await;
+    let payload = MockTelegramCluster::deterministic_bytes(16 * 1024, 0x4E);
+    let loc = cluster.seed_file(88_901, payload.clone()).await;
+    let (tmp, engine, backend) = setup_engine(&cluster, AppConfig::default()).await;
+
+    let dl_id = TransferId::new();
+    let dl_dir = tmp.path().join("dl");
+    std::fs::create_dir_all(&dl_dir).expect("mkdir");
+    let paths =
+        tdl_engine::resolve_download_paths(&dl_dir, std::path::Path::new("live.bin"), dl_id, false)
+            .expect("paths");
+    std::fs::write(paths.part_path.as_path(), &payload[..4096]).expect("seed live part");
+
+    // Simulate another live process holding a `Running` download row in SQLite.
+    let mut active_dl = tdl_core::TransferTask::new(
+        Namespace::default(),
+        TransferKind::Download,
+        payload.len() as u64,
+        100,
+    );
+    active_dl.id = dl_id;
+    active_dl.state = TransferState::Running;
+    active_dl.destination = Some(paths.final_path.as_path().to_path_buf());
+    active_dl.staging_path = Some(paths.part_path.as_path().to_path_buf());
+    engine
+        .storage()
+        .upsert_task(&active_dl)
+        .await
+        .expect("seed active dl");
+
+    for restart in [false, true] {
+        let err = engine
+            .run_download(
+                download_request_for_file(
+                    Some(dl_id),
+                    dl_dir.clone(),
+                    "live.bin",
+                    payload.len() as u64,
+                    loc.clone(),
+                    true,
+                    restart,
+                ),
+                engine.cancel_token(),
+            )
+            .await
+            .expect_err("persisted active download must fail closed");
+        assert!(
+            matches!(err, EngineError::InvalidInput(_)),
+            "restart={restart}: expected InvalidInput, got {err:?}"
+        );
+        assert!(
+            paths.part_path.as_path().exists(),
+            "restart={restart}: live .part must not be unlinked"
+        );
+        assert_eq!(
+            engine
+                .get_task(dl_id)
+                .await
+                .expect("get")
+                .expect("row")
+                .state,
+            TransferState::Running
+        );
+    }
+
+    // Also verify persisted `WaitingRateLimit` upload row rejects both normal and `--restart` runs.
+    let up_id = TransferId::new();
+    let src_path = tmp.path().join("up.bin");
+    std::fs::write(&src_path, &payload).expect("write src");
+    let mut active_up = tdl_core::TransferTask::new(
+        Namespace::default(),
+        TransferKind::Upload,
+        payload.len() as u64,
+        100,
+    );
+    active_up.id = up_id;
+    active_up.state = TransferState::WaitingRateLimit;
+    active_up.destination = Some(src_path.clone());
+    engine
+        .storage()
+        .upsert_task(&active_up)
+        .await
+        .expect("seed active up");
+
+    for restart in [false, true] {
+        let err = engine
+            .run_upload(
+                KernelUploadRequest {
+                    task_id: Some(up_id),
+                    namespace: Namespace::default(),
+                    source_path: src_path.clone(),
+                    upload_name: "up.bin".into(),
+                    mime_type: "application/octet-stream".into(),
+                    is_photo: false,
+                    caption: String::new(),
+                    restart,
+                    pause_on_cancel: true,
+                },
+                engine.cancel_token(),
+            )
+            .await
+            .expect_err("persisted active upload must fail closed");
+        assert!(
+            matches!(err, EngineError::InvalidInput(_)),
+            "upload restart={restart}: expected InvalidInput, got {err:?}"
+        );
+        assert_eq!(
+            engine
+                .get_task(up_id)
+                .await
+                .expect("get")
+                .expect("row")
+                .state,
+            TransferState::WaitingRateLimit
+        );
+    }
+
+    engine.shutdown().await.expect("shutdown");
+    backend.shutdown().await;
+}
