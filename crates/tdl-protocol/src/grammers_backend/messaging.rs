@@ -49,7 +49,7 @@ impl GrammersBackend {
         let raw = self
             .invoke_home_with_optional_takeout(req, query.takeout_id)
             .await?;
-        Ok(extract_messages_from_tl(raw, peer))
+        Ok(extract_messages_from_tl(raw, peer, &self.session))
     }
 
     pub(super) async fn get_replies_impl(
@@ -72,7 +72,7 @@ impl GrammersBackend {
         let raw = self
             .invoke_home_with_optional_takeout(req, query.takeout_id)
             .await?;
-        Ok(extract_messages_from_tl(raw, peer))
+        Ok(extract_messages_from_tl(raw, peer, &self.session))
     }
 
     async fn invoke_updates<R: tl::RemoteCall<Return = tl::enums::Updates>>(

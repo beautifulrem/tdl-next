@@ -1,9 +1,11 @@
+use std::collections::HashSet;
 use std::time::Duration;
 
 use grammers_tl_types as tl;
 
 use crate::error::ProtocolError;
 use crate::grammers_backend::{MainHandle, invoke_dc_with_timeout};
+use crate::session::TdlSession;
 use crate::types::{
     AudioMeta, FileLocation, MediaSummary, MessageEntityData, MessageEntityKind, MessageSummary,
     OriginRef, PeerIdKind, PeerRefData, VideoMeta,
@@ -100,7 +102,7 @@ pub(crate) async fn refresh_origin_media(
 ) -> Result<Vec<MediaSummary>, ProtocolError> {
     let found = match origin {
         OriginRef::Message { peer, message_id } => {
-            let msgs = fetch_messages(handle, home_dc, peer, &[*message_id], timeout).await?;
+            let msgs = fetch_messages(handle, home_dc, peer, &[*message_id], timeout, None).await?;
             return Ok(msgs.into_iter().filter_map(|m| m.media).collect());
         }
         OriginRef::UserProfile { user } => {
@@ -245,6 +247,7 @@ pub(crate) async fn fetch_messages(
     peer: &PeerRefData,
     ids: &[i32],
     timeout: Option<Duration>,
+    session: Option<&TdlSession>,
 ) -> Result<Vec<MessageSummary>, ProtocolError> {
     let input_ids: Vec<tl::enums::InputMessage> = ids
         .iter()
@@ -266,7 +269,12 @@ pub(crate) async fn fetch_messages(
     };
 
     let verify_peer = !matches!(peer.kind, PeerIdKind::Channel);
-    Ok(extract_messages_from_tl_filtered(raw, peer, verify_peer))
+    Ok(extract_messages_from_tl_filtered(
+        raw,
+        peer,
+        verify_peer,
+        session,
+    ))
 }
 
 pub(crate) fn from_tl_entities(raw: &[tl::enums::MessageEntity]) -> Vec<MessageEntityData> {
@@ -371,23 +379,26 @@ pub(crate) fn tl_peer_key(peer: &tl::enums::Peer) -> (PeerIdKind, i64) {
 pub(crate) fn extract_messages_from_tl(
     raw: tl::enums::messages::Messages,
     fallback_peer: &PeerRefData,
+    session: &TdlSession,
 ) -> Vec<MessageSummary> {
-    extract_messages_from_tl_filtered(raw, fallback_peer, false)
+    extract_messages_from_tl_filtered(raw, fallback_peer, false, Some(session))
 }
 
 fn extract_messages_from_tl_filtered(
     raw: tl::enums::messages::Messages,
     fallback_peer: &PeerRefData,
     verify_peer: bool,
+    session: Option<&TdlSession>,
 ) -> Vec<MessageSummary> {
-    let msgs = match raw {
-        tl::enums::messages::Messages::Messages(m) => m.messages,
-        tl::enums::messages::Messages::Slice(m) => m.messages,
-        tl::enums::messages::Messages::ChannelMessages(m) => m.messages,
-        tl::enums::messages::Messages::NotModified(_) => Vec::new(),
+    let (msgs, users) = match raw {
+        tl::enums::messages::Messages::Messages(m) => (m.messages, m.users),
+        tl::enums::messages::Messages::Slice(m) => (m.messages, m.users),
+        tl::enums::messages::Messages::ChannelMessages(m) => (m.messages, m.users),
+        tl::enums::messages::Messages::NotModified(_) => (Vec::new(), Vec::new()),
     };
 
-    msgs.into_iter()
+    let extracted: Vec<MessageSummary> = msgs
+        .into_iter()
         .filter_map(|msg| match msg {
             tl::enums::Message::Message(m) => {
                 if verify_peer && tl_peer_key(&m.peer_id) != (fallback_peer.kind, fallback_peer.id)
@@ -434,7 +445,35 @@ fn extract_messages_from_tl_filtered(
             }
             _ => None,
         })
-        .collect()
+        .collect();
+
+    if let Some(session) = session {
+        let mentioned_user_ids: HashSet<i64> = extracted
+            .iter()
+            .flat_map(|msg| msg.entities.iter())
+            .filter_map(|ent| match ent.kind {
+                MessageEntityKind::MentionName { user_id } => Some(user_id),
+                _ => None,
+            })
+            .collect();
+        if !mentioned_user_ids.is_empty() {
+            for user in users {
+                if let tl::enums::User::User(u) = user
+                    && !u.min
+                    && mentioned_user_ids.contains(&u.id)
+                    && let Some(access_hash) = u.access_hash
+                {
+                    session.seed_peer(PeerRefData {
+                        id: u.id,
+                        kind: PeerIdKind::User,
+                        access_hash: Some(access_hash),
+                    });
+                }
+            }
+        }
+    }
+
+    extracted
 }
 
 fn extract_media(media: &tl::enums::MessageMedia, origin: OriginRef) -> Option<MediaSummary> {
@@ -691,6 +730,182 @@ mod tests {
                         length: 3,
                         user_id: tl::enums::InputUser::User(tl::types::InputUser {
                             user_id: 99,
+                            access_hash: 0,
+                        }),
+                    },
+                ),
+            ]
+        );
+    }
+
+    fn dummy_tl_user(id: i64, access_hash: Option<i64>, min: bool) -> tl::enums::User {
+        tl::enums::User::User(tl::types::User {
+            is_self: false,
+            contact: false,
+            mutual_contact: false,
+            deleted: false,
+            bot: false,
+            bot_chat_history: false,
+            bot_nochats: false,
+            verified: false,
+            restricted: false,
+            min,
+            bot_inline_geo: false,
+            support: false,
+            scam: false,
+            apply_min_photo: false,
+            fake: false,
+            bot_attach_menu: false,
+            premium: false,
+            attach_menu_enabled: false,
+            bot_can_edit: false,
+            close_friend: false,
+            stories_hidden: false,
+            stories_unavailable: false,
+            contact_require_premium: false,
+            bot_business: false,
+            bot_has_main_app: false,
+            bot_forum_view: false,
+            bot_forum_can_manage_topics: false,
+            bot_can_manage_bots: false,
+            bot_guestchat: false,
+            bot_guard: false,
+            bot_forum_sidebar: false,
+            id,
+            access_hash,
+            first_name: None,
+            last_name: None,
+            username: None,
+            phone: None,
+            photo: None,
+            status: None,
+            bot_info_version: None,
+            restriction_reason: None,
+            bot_inline_placeholder: None,
+            lang_code: None,
+            emoji_status: None,
+            usernames: None,
+            stories_max_id: None,
+            color: None,
+            profile_color: None,
+            bot_active_users: None,
+            bot_verification_icon: None,
+            send_paid_messages_stars: None,
+            linked_community_id: None,
+        })
+    }
+
+    #[test]
+    fn extract_messages_seeds_only_non_min_mentioned_users_for_outbound_entities() {
+        let session = crate::session::TdlSession::new(2);
+        let peer = PeerRefData {
+            id: 1001,
+            kind: PeerIdKind::Channel,
+            access_hash: Some(555),
+        };
+        let raw = tl::enums::messages::Messages::Messages(tl::types::messages::Messages {
+            messages: vec![tl::enums::Message::Message(tl::types::Message {
+                out: false,
+                mentioned: false,
+                media_unread: false,
+                silent: false,
+                post: false,
+                from_scheduled: false,
+                legacy: false,
+                edit_hide: false,
+                pinned: false,
+                noforwards: false,
+                invert_media: false,
+                offline: false,
+                video_processing_pending: false,
+                paid_suggested_post_stars: false,
+                paid_suggested_post_ton: false,
+                id: 7,
+                from_id: None,
+                from_boosts_applied: None,
+                saved_peer_id: None,
+                peer_id: tl::enums::Peer::Channel(tl::types::PeerChannel { channel_id: 1001 }),
+                fwd_from: None,
+                via_bot_id: None,
+                via_business_bot_id: None,
+                reply_to: None,
+                date: 1_700_000_000,
+                message: "hi alice bob".to_string(),
+                media: None,
+                reply_markup: None,
+                entities: Some(vec![
+                    tl::enums::MessageEntity::MentionName(tl::types::MessageEntityMentionName {
+                        offset: 3,
+                        length: 5,
+                        user_id: 42,
+                    }),
+                    tl::enums::MessageEntity::MentionName(tl::types::MessageEntityMentionName {
+                        offset: 9,
+                        length: 3,
+                        user_id: 43,
+                    }),
+                ]),
+                views: None,
+                forwards: None,
+                replies: None,
+                edit_date: None,
+                post_author: None,
+                grouped_id: None,
+                reactions: None,
+                restriction_reason: None,
+                ttl_period: None,
+                quick_reply_shortcut_id: None,
+                effect: None,
+                factcheck: None,
+                report_delivery_until_date: None,
+                paid_message_stars: None,
+                suggested_post: None,
+                schedule_repeat_period: None,
+                summary_from_language: None,
+                from_rank: None,
+                guestchat_via_from: None,
+                rich_message: None,
+            })],
+            topics: Vec::new(),
+            chats: Vec::new(),
+            users: vec![
+                dummy_tl_user(42, Some(111_222), false),
+                dummy_tl_user(43, Some(333_444), true),
+                dummy_tl_user(44, Some(555_666), false),
+            ],
+        });
+
+        let msgs = extract_messages_from_tl(raw, &peer, &session);
+        assert_eq!(msgs.len(), 1);
+        assert_eq!(
+            session
+                .cached_peer(PeerIdKind::User, 42)
+                .and_then(|p| p.access_hash),
+            Some(111_222)
+        );
+        assert!(session.cached_peer(PeerIdKind::User, 43).is_none());
+        assert!(session.cached_peer(PeerIdKind::User, 44).is_none());
+
+        let outbound = to_tl_entities(&msgs[0].entities, &session);
+        assert_eq!(
+            outbound,
+            vec![
+                tl::enums::MessageEntity::InputMessageEntityMentionName(
+                    tl::types::InputMessageEntityMentionName {
+                        offset: 3,
+                        length: 5,
+                        user_id: tl::enums::InputUser::User(tl::types::InputUser {
+                            user_id: 42,
+                            access_hash: 111_222,
+                        }),
+                    },
+                ),
+                tl::enums::MessageEntity::InputMessageEntityMentionName(
+                    tl::types::InputMessageEntityMentionName {
+                        offset: 9,
+                        length: 3,
+                        user_id: tl::enums::InputUser::User(tl::types::InputUser {
+                            user_id: 43,
                             access_hash: 0,
                         }),
                     },

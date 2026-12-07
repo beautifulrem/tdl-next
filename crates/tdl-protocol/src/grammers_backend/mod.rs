@@ -314,6 +314,7 @@ impl MtprotoBackend for GrammersBackend {
             peer,
             ids,
             self.config.reconnect_timeout,
+            Some(&self.session),
         )
         .await
     }
