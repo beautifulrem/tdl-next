@@ -171,7 +171,11 @@ async fn read_socks5_target(client: &mut TcpStream) -> Result<String, ProtocolEr
                 .read_exact(&mut ip)
                 .await
                 .map_err(|e| ProtocolError::ProxyError(e.to_string()))?;
-            IpAddr::V6(Ipv6Addr::from(ip)).to_string()
+            let v6 = Ipv6Addr::from(ip);
+            match v6.to_ipv4_mapped() {
+                Some(v4) => IpAddr::V4(v4).to_string(),
+                None => IpAddr::V6(v6).to_string(),
+            }
         }
         0x03 => {
             let len = client
@@ -210,4 +214,33 @@ async fn read_socks5_target(client: &mut TcpStream) -> Result<String, ProtocolEr
         .await
         .map_err(|e| ProtocolError::ProxyError(e.to_string()))?;
     Ok(format_authority(&target_host, target_port))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tokio::io::AsyncWriteExt;
+
+    #[tokio::test]
+    async fn read_socks5_target_unwraps_ipv4_mapped_ipv6_to_ipv4() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let mapped = Ipv4Addr::new(198, 51, 100, 1).to_ipv6_mapped().octets();
+        let writer = tokio::spawn(async move {
+            let mut client = TcpStream::connect(addr).await.expect("connect");
+            let mut req = Vec::with_capacity(22);
+            req.extend_from_slice(&[0x05, 0x01, 0x00, 0x04]);
+            req.extend_from_slice(&mapped);
+            req.extend_from_slice(&443u16.to_be_bytes());
+            client.write_all(&req).await.expect("write");
+        });
+        let (mut server, _) = listener.accept().await.expect("accept");
+        let authority = read_socks5_target(&mut server)
+            .await
+            .expect("parse socks5 target");
+        writer.await.expect("writer join");
+        assert_eq!(authority, "198.51.100.1:443");
+    }
 }

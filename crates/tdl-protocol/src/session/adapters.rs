@@ -550,4 +550,56 @@ mod tests {
         assert_eq!(stored.ipv6.ip().to_ipv4_mapped(), Some(*new_v4.ip()));
         assert_eq!(stored.ipv6.port(), new_v4.port());
     }
+
+    #[test]
+    fn absorb_dc_options_refreshes_non_static_media_only_and_cdn_endpoints() {
+        let session = TdlSession::new(2);
+        let old_media: SocketAddr = "149.154.167.92:443".parse().expect("old media");
+        let new_media: SocketAddr = "149.154.167.93:443".parse().expect("new media");
+        let old_cdn: SocketAddr = "91.108.56.100:443".parse().expect("old cdn");
+        let new_cdn: SocketAddr = "91.108.56.101:443".parse().expect("new cdn");
+
+        session.absorb_dc_options(&[
+            super::super::DcOptionInfo {
+                id: 4,
+                addr: old_media,
+                media_only: true,
+                tcpo_only: false,
+                cdn: false,
+                is_static: false,
+            },
+            super::super::DcOptionInfo {
+                id: 203,
+                addr: old_cdn,
+                media_only: false,
+                tcpo_only: false,
+                cdn: true,
+                is_static: false,
+            },
+        ]);
+        session.absorb_dc_options(&[
+            super::super::DcOptionInfo {
+                id: 4,
+                addr: new_media,
+                media_only: true,
+                tcpo_only: false,
+                cdn: false,
+                is_static: false,
+            },
+            super::super::DcOptionInfo {
+                id: 203,
+                addr: new_cdn,
+                media_only: false,
+                tcpo_only: false,
+                cdn: true,
+                is_static: false,
+            },
+        ]);
+        let table = session.dc_endpoint_table();
+        assert_eq!(
+            table.preferred_media_addr(4, false),
+            Some((new_media, true))
+        );
+        assert_eq!(table.cdn_addr(203, false), Some(new_cdn));
+    }
 }

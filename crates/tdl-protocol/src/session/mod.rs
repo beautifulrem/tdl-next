@@ -367,15 +367,23 @@ impl TdlSession {
         let inner = &mut *guard;
         let mut primary_v4 = HashMap::new();
         let mut primary_v6 = HashMap::new();
+        let mut cdn_v4 = HashMap::new();
+        let mut cdn_v6 = HashMap::new();
+        let mut media_only_v4 = HashMap::new();
+        let mut media_only_v6 = HashMap::new();
         for opt in parsed.iter().filter(|opt| !opt.tcpo_only) {
             if opt.cdn {
-                opt.record_addr(&mut inner.cdn_v4, &mut inner.cdn_v6);
+                opt.record_addr(&mut cdn_v4, &mut cdn_v6);
             } else if opt.media_only {
-                opt.record_addr(&mut inner.media_only_v4, &mut inner.media_only_v6);
+                opt.record_addr(&mut media_only_v4, &mut media_only_v6);
             } else if !inner.endpoint_overrides.contains_key(&opt.id) {
                 opt.record_addr(&mut primary_v4, &mut primary_v6);
             }
         }
+        inner.cdn_v4.extend(cdn_v4);
+        inner.cdn_v6.extend(cdn_v6);
+        inner.media_only_v4.extend(media_only_v4);
+        inner.media_only_v6.extend(media_only_v6);
         for (dc_id, addr) in primary_v4 {
             if let SocketAddr::V4(v4) = addr {
                 let entry = inner
@@ -422,6 +430,9 @@ pub(crate) fn extract_dc_options(config: &tl::types::Config) -> Vec<DcOptionInfo
     for tl::enums::DcOption::Option(opt) in &config.dc_options {
         if let Ok(ip) = opt.ip_address.parse::<IpAddr>()
             && let Ok(port) = u16::try_from(opt.port)
+            && port != 0
+            && !ip.is_unspecified()
+            && !matches!(ip, IpAddr::V6(v6) if v6.to_ipv4_mapped().is_some_and(|v4| v4.is_unspecified()))
         {
             out.push(DcOptionInfo {
                 id: opt.id,

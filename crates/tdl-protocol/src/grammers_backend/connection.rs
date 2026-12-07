@@ -104,8 +104,12 @@ impl MainConnection {
         self.updates_task.abort();
         let proxy_url = self._bridge.as_ref().map(LoopbackSocksBridge::socks5_url);
         let adapter = Arc::new(session.adapter());
-        let (handle, runner_task, updates_task) =
-            spawn_sender_pool(adapter, config, proxy_url.as_deref().map(String::as_str));
+        let (handle, runner_task, updates_task) = spawn_sender_pool(
+            adapter,
+            config,
+            config.use_ipv6,
+            proxy_url.as_deref().map(String::as_str),
+        );
         self.handle = handle;
         self.runner_task = runner_task;
         self.updates_task = updates_task;
@@ -201,6 +205,7 @@ impl MainHandle {
 pub(crate) fn spawn_sender_pool<S>(
     session: Arc<S>,
     config: &BackendConfig,
+    use_ipv6: bool,
     proxy_url: Option<&str>,
 ) -> (SenderPoolHandle, JoinHandle<()>, JoinHandle<()>)
 where
@@ -213,7 +218,7 @@ where
         app_version: config.app_version.clone(),
         system_lang_code: config.lang_code.clone(),
         lang_code: config.lang_code.clone(),
-        use_ipv6: config.use_ipv6,
+        use_ipv6,
         transport: Box::new(|| Box::new(transport::Full::new())),
         ..ConnectionParams::default()
     };
@@ -244,8 +249,12 @@ pub(super) async fn spawn_main_connection(
     let proxy_url = bridge.as_ref().map(LoopbackSocksBridge::socks5_url);
 
     let adapter = Arc::new(session.adapter());
-    let (handle, runner_task, updates_task) =
-        spawn_sender_pool(adapter, config, proxy_url.as_deref().map(String::as_str));
+    let (handle, runner_task, updates_task) = spawn_sender_pool(
+        adapter,
+        config,
+        config.use_ipv6,
+        proxy_url.as_deref().map(String::as_str),
+    );
 
     Ok((
         MainConnection {

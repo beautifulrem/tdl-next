@@ -281,6 +281,7 @@ impl MediaLanePool {
         let (handle, runner_task, updates_task) = spawn_sender_pool(
             lane_session,
             &self.config.backend,
+            pinned_addr.is_ipv6(),
             proxy_url.as_deref().map(String::as_str),
         );
 
