@@ -1,6 +1,6 @@
 use std::fs::{File, OpenOptions};
 use std::io::ErrorKind;
-use std::path::{Component, Path, PathBuf};
+use std::path::{Path, PathBuf};
 
 use crate::error::CoreError;
 
@@ -158,11 +158,7 @@ pub fn sanitize_filename_component(input: &str, max_bytes: usize) -> Result<Stri
                 safe = truncate_utf8_floor(&safe, limit)
                     .trim_end_matches(['.', ' '])
                     .to_string();
-                if safe.is_empty() || safe == "." || safe == ".." {
-                    return Err(CoreError::InvalidFilename(format!(
-                        "filename '{input}' cannot fit within {limit} bytes"
-                    )));
-                }
+                debug_assert!(safe.starts_with('_'));
             }
         }
     }
@@ -349,21 +345,10 @@ fn parse_and_validate_relative(rel_path: &Path) -> Result<Vec<String>, CoreError
             "absolute path '{raw}' is not allowed"
         )));
     }
-    if has_windows_drive_or_unc(raw) {
+    if has_windows_drive_prefix(raw) {
         return Err(CoreError::UnsafePath(format!(
-            "Windows drive or UNC path '{raw}' is not allowed"
+            "Windows drive path '{raw}' is not allowed"
         )));
-    }
-
-    for comp in rel_path.components() {
-        match comp {
-            Component::Prefix(_) | Component::RootDir | Component::ParentDir => {
-                return Err(CoreError::UnsafePath(format!(
-                    "disallowed path component in '{raw}'"
-                )));
-            }
-            Component::CurDir | Component::Normal(_) => {}
-        }
     }
 
     // Split on BOTH `/` and `\` so backslashes cannot smuggle traversal across platforms.
@@ -372,20 +357,13 @@ fn parse_and_validate_relative(rel_path: &Path) -> Result<Vec<String>, CoreError
         validate_path_segment(seg)?;
         segments.push(seg.to_string());
     }
-    if segments.is_empty() {
-        return Err(CoreError::UnsafePath(
-            "relative path produced no valid segments".to_string(),
-        ));
-    }
+    debug_assert!(!segments.is_empty());
     Ok(segments)
 }
 
-fn has_windows_drive_or_unc(raw: &str) -> bool {
+fn has_windows_drive_prefix(raw: &str) -> bool {
     let bytes = raw.as_bytes();
-    if bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
-        return true;
-    }
-    raw.starts_with("\\\\") || raw.starts_with("//")
+    bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':'
 }
 
 #[cfg(windows)]
@@ -402,6 +380,8 @@ fn is_windows_delete_pending(_err: &std::io::Error) -> bool {
 
 #[cfg(windows)]
 fn is_windows_ntfs_deleted_path(path: &Path) -> bool {
+    use std::path::Component;
+
     // Windows 10+ NTFS POSIX unlink moves open handles into `\\?\<vol>:\$Extend\$Deleted\<id>`
     // so the original name can be unlinked immediately; `GetFinalPathNameByHandleW` inside
     // `canonicalize` then reports that transient system path.

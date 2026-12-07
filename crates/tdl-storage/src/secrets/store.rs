@@ -465,14 +465,6 @@ impl SecretStore {
     ) -> Result<(), StorageError> {
         let _guard = self.lock.lock().unwrap_or_else(|p| p.into_inner());
         let _flock = self.lock_file_exclusive()?;
-        self.store_serve_token_inner(namespace, token)
-    }
-
-    fn store_serve_token_inner(
-        &self,
-        namespace: &Namespace,
-        token: &ServeAuthToken,
-    ) -> Result<(), StorageError> {
         match self.status.active_backend {
             SecretBackendKind::OsKeyring => {
                 Self::keyring_entry(&self.keyring_user("serve_token", namespace.as_str()))?
@@ -494,24 +486,12 @@ impl SecretStore {
     pub fn load_serve_token(&self, namespace: &Namespace) -> Result<ServeAuthToken, StorageError> {
         let _guard = self.lock.lock().unwrap_or_else(|p| p.into_inner());
         let _flock = self.lock_file_shared()?;
-        self.load_serve_token_inner(namespace)
-    }
-
-    fn load_serve_token_inner(
-        &self,
-        namespace: &Namespace,
-    ) -> Result<ServeAuthToken, StorageError> {
         match self.status.active_backend {
             SecretBackendKind::OsKeyring => {
-                let entry =
-                    Self::keyring_entry(&self.keyring_user("serve_token", namespace.as_str()))?;
-                match entry.get_password() {
-                    Ok(pw) => ServeAuthToken::new(pw),
-                    Err(keyring::Error::NoEntry) => {
-                        Err(StorageError::SecretNotFound(namespace.to_string()))
-                    }
-                    Err(e) => Err(StorageError::SecretStoreUnavailable(e.to_string())),
-                }
+                let raw = self
+                    .load_keyring_serve_token_raw(namespace)?
+                    .ok_or_else(|| StorageError::SecretNotFound(namespace.to_string()))?;
+                ServeAuthToken::from_zeroizing(raw)
             }
             SecretBackendKind::EncryptedFile => {
                 let mut vault = self.read_existing_vault_or_not_found(namespace)?;

@@ -103,11 +103,6 @@ impl fmt::Debug for AccountCredentials {
 pub struct ServeAuthToken(Zeroizing<String>);
 
 impl ServeAuthToken {
-    /// Wraps an explicit non-empty bearer token.
-    pub fn new(token: impl Into<String>) -> Result<Self, StorageError> {
-        Self::from_zeroizing(Zeroizing::new(token.into()))
-    }
-
     pub(super) fn from_zeroizing(raw: Zeroizing<String>) -> Result<Self, StorageError> {
         if raw.trim().is_empty() {
             return Err(StorageError::VaultCorrupted(
