@@ -1439,4 +1439,63 @@ mod tests {
             access_hash: Some(if is_chan { 22 } else { 11 }),
         }
     }
+
+    #[test]
+    fn tdata_inspect_and_qr_progress_clear_stale_auth_error_banner() {
+        let ns = Namespace::default();
+
+        // TdataInspected clears a stale error from a previous failed inspect/import attempt.
+        let mut app = TuiApp::new(
+            TuiConfig::default(),
+            TuiTheme::from_mode(TuiColorMode::Mono),
+        );
+        app.auth_modal = Some(AuthModal::TdataImport {
+            path: "/tmp/tdata".to_string(),
+            passcode: Redacted::new(String::new()),
+            editing_passcode: false,
+            inspection: None,
+            selected_account: 0,
+        });
+        let req1 = app.begin_auth_req();
+        app.apply_worker_update(WorkerUpdate::AuthFailed {
+            namespace: ns.clone(),
+            req_id: req1,
+            message: "tdata inspect failed: wrong passcode".to_string(),
+        });
+        assert!(app.status.as_ref().is_some_and(|s| s.is_error));
+        let req2 = app.begin_auth_req();
+        app.apply_worker_update(WorkerUpdate::TdataInspected {
+            namespace: ns.clone(),
+            req_id: req2,
+            inspection: tdl_engine::TdataInspection {
+                tdata_dir: std::path::PathBuf::from("/tmp/tdata"),
+                accounts: Vec::new(),
+            },
+        });
+        assert!(app.status.is_none());
+
+        // QrStepOutcome::Token clears a stale error from a prior QR poll failure.
+        app.auth_modal = Some(AuthModal::QrLogin {
+            login_url: Redacted::new(String::new()),
+            expires_unix: 0,
+            status: "Starting".to_string(),
+        });
+        let qr1 = app.begin_auth_req();
+        app.apply_worker_update(WorkerUpdate::AuthFailed {
+            namespace: ns.clone(),
+            req_id: qr1,
+            message: "QR poll failed: transient".to_string(),
+        });
+        assert!(app.status.as_ref().is_some_and(|s| s.is_error));
+        let qr2 = app.begin_auth_req();
+        app.apply_worker_update(WorkerUpdate::AuthQrStep {
+            namespace: ns,
+            req_id: qr2,
+            step: QrStepOutcome::Token {
+                login_url: zeroize::Zeroizing::new("tg://login?token=AQ".to_string()),
+                expires_unix: 123,
+            },
+        });
+        assert!(app.status.is_none());
+    }
 }

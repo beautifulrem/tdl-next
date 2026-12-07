@@ -120,6 +120,7 @@ impl TuiApp {
         {
             *slot = Some(inspection);
             *selected_account = 0;
+            self.clear_error_status();
         }
     }
 
@@ -166,6 +167,7 @@ impl TuiApp {
                 expires_unix,
             } => {
                 self.show_help = false;
+                self.clear_error_status();
                 self.auth_modal = Some(AuthModal::QrLogin {
                     login_url: Redacted::from(login_url),
                     expires_unix,
@@ -175,13 +177,21 @@ impl TuiApp {
             QrStepOutcome::PasswordRequired(challenge) => {
                 self.qr_poll_token = 0;
                 self.qr_cache = None;
-                self.show_help = false;
-                self.auth_modal = Some(AuthModal::PasswordInput {
-                    challenge,
-                    password: Redacted::new(String::with_capacity(128)),
-                });
+                self.auth_input_required(
+                    AuthModal::PasswordInput {
+                        challenge,
+                        password: Redacted::new(String::with_capacity(128)),
+                    },
+                    "2FA password required",
+                );
             }
             QrStepOutcome::Success(_) => unreachable!(),
+        }
+    }
+
+    fn clear_error_status(&mut self) {
+        if self.status.as_ref().is_some_and(|s| s.is_error) {
+            self.status = None;
         }
     }
 
