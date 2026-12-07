@@ -602,6 +602,87 @@ fn recover_rejects_zstd_decompression_bomb_without_oom() {
     ));
 }
 
+#[tokio::test]
+async fn backup_import_rejects_non_positive_auth_key_dc_ids_and_i32_min_endpoints() {
+    let tmp = tempdir().expect("tempdir");
+    let storage = StorageHandle::open_in_dir(tmp.path())
+        .await
+        .expect("open storage");
+    let secrets =
+        SecretStore::open(tmp.path(), SecretBackendMode::EncryptedFileOnly).expect("open secrets");
+    let ns = Namespace::new("work").expect("ns");
+
+    let valid_b64 = STANDARD.encode([0x44u8; 256]);
+    for bad_dc in [0i32, -2] {
+        let bundle = NamespaceBackupBundle {
+            version: BACKUP_BUNDLE_VERSION,
+            namespaces: BTreeMap::from([(
+                ns.as_str().to_string(),
+                NamespaceBackupEntry {
+                    api_id: Some(2040),
+                    app_hash: Some("b18441a1ff607e10a989891a5462e627".to_string()),
+                    app_kind: "desktop".to_string(),
+                    home_dc: 2,
+                    user_id: Some(1001),
+                    username: None,
+                    first_name: None,
+                    last_name: None,
+                    is_bot: false,
+                    dc_auth_keys_b64: BTreeMap::from([(bad_dc, valid_b64.clone())]),
+                    dc_endpoints: Vec::new(),
+                    updates_state: None,
+                    peers: Vec::new(),
+                    proxy_password: None,
+                },
+            )]),
+        };
+        let err = BackupManager::import_bundle(&storage, &secrets, &bundle, 5_000)
+            .await
+            .expect_err("non-positive auth_key dc_id must fail BackupFormat");
+        assert!(
+            matches!(err, StorageError::BackupFormat(_)),
+            "dc_id={bad_dc} got {err:?}"
+        );
+        assert!(secrets.load_account(&ns).is_err(), "must not mutate vault");
+    }
+
+    let bad_ep_bundle = NamespaceBackupBundle {
+        version: BACKUP_BUNDLE_VERSION,
+        namespaces: BTreeMap::from([(
+            ns.as_str().to_string(),
+            NamespaceBackupEntry {
+                api_id: Some(2040),
+                app_hash: Some("b18441a1ff607e10a989891a5462e627".to_string()),
+                app_kind: "desktop".to_string(),
+                home_dc: 2,
+                user_id: Some(1001),
+                username: None,
+                first_name: None,
+                last_name: None,
+                is_bot: false,
+                dc_auth_keys_b64: BTreeMap::from([(2, valid_b64)]),
+                dc_endpoints: vec![DcEndpointRecord {
+                    dc_id: i32::MIN,
+                    ipv4: "198.51.100.1:443".to_string(),
+                    ipv6: "[::]:0".to_string(),
+                    media_only_addr: None,
+                    cdn_addr: None,
+                }],
+                updates_state: None,
+                peers: Vec::new(),
+                proxy_password: None,
+            },
+        )]),
+    };
+    let err = BackupManager::import_bundle(&storage, &secrets, &bad_ep_bundle, 5_000)
+        .await
+        .expect_err("i32::MIN dc_endpoint must fail BackupFormat");
+    assert!(matches!(err, StorageError::BackupFormat(_)), "got {err:?}");
+    assert!(secrets.load_account(&ns).is_err(), "must not mutate vault");
+
+    storage.shutdown().await.expect("shutdown");
+}
+
 proptest! {
     #![proptest_config(ProptestConfig::with_cases(24))]
 

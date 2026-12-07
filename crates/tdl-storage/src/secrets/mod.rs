@@ -272,6 +272,11 @@ pub(crate) fn decode_auth_keys_b64(
 ) -> Result<BTreeMap<i32, Zeroizing<[u8; 256]>>, StorageError> {
     let mut keys = BTreeMap::new();
     for (&dc_id, b64) in keys_b64 {
+        if dc_id <= 0 {
+            return Err(err(format!(
+                "invalid non-positive DC id {dc_id} for auth_key{context}"
+            )));
+        }
         let decoded = Zeroizing::new(STANDARD.decode(b64).map_err(|e| {
             err(format!(
                 "invalid base64 auth_key for DC {dc_id}{context}: {e}"

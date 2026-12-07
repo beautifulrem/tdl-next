@@ -368,9 +368,10 @@ fn stage_bundle_import(
         let context = format!(" for namespace '{namespace}'");
         let mut seen_dc_ids = HashSet::with_capacity(entry.dc_endpoints.len());
         for ep in &entry.dc_endpoints {
-            if ep.dc_id == 0 {
+            if ep.dc_id == 0 || ep.dc_id == i32::MIN {
                 return Err(StorageError::BackupFormat(format!(
-                    "invalid dc_id 0{context}"
+                    "invalid dc_id {}{context}",
+                    ep.dc_id
                 )));
             }
             if !seen_dc_ids.insert(ep.dc_id) {
