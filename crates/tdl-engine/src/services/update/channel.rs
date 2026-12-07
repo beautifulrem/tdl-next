@@ -258,6 +258,22 @@ fn homebrew_formula(raw: &str) -> Option<String> {
     (!formula.is_empty()).then(|| formula.to_string())
 }
 
+/// Strips Windows verbatim prefixes (`\\?\` / `\\?\UNC\` after `\` -> `/` normalization) so
+/// canonicalized executable paths match plain `CARGO_HOME` environment values.
+fn strip_windows_verbatim_prefix(path: &str) -> std::borrow::Cow<'_, str> {
+    let Some(rest) = path.strip_prefix("//?/") else {
+        return std::borrow::Cow::Borrowed(path);
+    };
+    if rest
+        .get(..4)
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case("unc/"))
+    {
+        std::borrow::Cow::Owned(format!("//{}", &rest[4..]))
+    } else {
+        std::borrow::Cow::Borrowed(rest)
+    }
+}
+
 /// Whether `raw` sits directly in `$CARGO_HOME/bin` (default `~/.cargo/bin`).
 fn in_cargo_bin<F>(raw: &str, get_env: &F) -> bool
 where
@@ -266,7 +282,7 @@ where
     let Some((dir, _)) = raw.rsplit_once('/') else {
         return false;
     };
-    let dir = dir.trim_end_matches('/');
+    let dir = strip_windows_verbatim_prefix(dir.trim_end_matches('/'));
     let same = |a: &str, b: &str| {
         if cfg!(windows) {
             a.eq_ignore_ascii_case(b)
@@ -283,7 +299,10 @@ where
     get_env("CARGO_HOME")
         .map(|home| home.trim().replace('\\', "/"))
         .filter(|home| !home.is_empty())
-        .is_some_and(|home| same(dir, &format!("{}/bin", home.trim_end_matches('/'))))
+        .is_some_and(|home| {
+            let norm_home = strip_windows_verbatim_prefix(home.trim_end_matches('/'));
+            same(&dir, &format!("{norm_home}/bin"))
+        })
 }
 
 /// Whether `exe` is a build output: `target/{debug,release}/tdln`, optionally with a
@@ -510,6 +529,32 @@ mod tests {
         assert_eq!(
             node(NodeManager::Npm, NodeScope::Project).managed_update_hint("0.1.7"),
             Some("npm install tdl-next@latest".to_string())
+        );
+    }
+
+    #[test]
+    fn cargo_home_matches_windows_verbatim_canonical_paths() {
+        assert_eq!(
+            detect(
+                r"\\?\D:\rust\cargo\bin\tdln.exe",
+                &[("CARGO_HOME", r"D:\rust\cargo")],
+            ),
+            InstallChannel::Cargo
+        );
+        assert_eq!(
+            detect(
+                r"\\?\UNC\filesrv\share\cargo\bin\tdln.exe",
+                &[("CARGO_HOME", r"\\filesrv\share\cargo")],
+            ),
+            InstallChannel::Cargo
+        );
+        // Non-ASCII right after `\\?\` must never panic on prefix inspection.
+        assert_eq!(
+            detect(
+                r"\\?\日本語\cargo\bin\tdln.exe",
+                &[("CARGO_HOME", r"日本語\cargo")],
+            ),
+            InstallChannel::Cargo
         );
     }
 }
