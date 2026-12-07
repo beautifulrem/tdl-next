@@ -477,7 +477,6 @@ impl MockClusterShared {
         self.active_takeouts.write().await.clear();
         self.active_takeout_owners.write().await.clear();
         self.next_sent_msg_id.store(5000, Ordering::Release);
-        self.audit_seq.store(1, Ordering::Release);
     }
 
     pub(super) async fn build_state_snapshot(

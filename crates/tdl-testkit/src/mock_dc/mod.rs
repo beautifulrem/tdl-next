@@ -413,9 +413,14 @@ impl MockTelegramCluster {
         self.shared.audit_log.lock().await.clone()
     }
 
-    /// Clears both the global audit log and all per-DC `request_log` entries.
+    /// Clears both the global audit log (resetting `audit_seq` under the lock) and all per-DC
+    /// `request_log` entries.
     pub async fn clear_audit_log(&self) {
-        self.shared.audit_log.lock().await.clear();
+        {
+            let mut log = self.shared.audit_log.lock().await;
+            log.clear();
+            self.shared.audit_seq.store(1, Ordering::Release);
+        }
         for h in self.all_handles() {
             h.metrics.request_log.lock().await.clear();
         }
@@ -576,6 +581,15 @@ impl MockTelegramCluster {
         self.shared.reset_shared(e2e_defaults).await;
         self.clear_audit_log().await;
         for h in self.all_handles() {
+            h.metrics.total_connections.store(0, Ordering::Release);
+            h.metrics.max_concurrent_connections.store(
+                h.metrics.active_connections.load(Ordering::Acquire),
+                Ordering::Release,
+            );
+            h.metrics.max_concurrent_uploads.store(
+                h.metrics.in_flight_uploads.load(Ordering::Acquire),
+                Ordering::Release,
+            );
             h.metrics.distinct_session_ids.lock().await.clear();
             h.metrics.get_file_offsets.lock().await.clear();
             h.metrics.get_cdn_file_hashes_offsets.lock().await.clear();
