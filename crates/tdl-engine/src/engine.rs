@@ -7,7 +7,9 @@ use tdl_core::{AppProfile, TransferId, TransferState, TransferTask};
 use tdl_protocol::{
     GrammersBackend, MediaPool, MtprotoBackend, TakeoutConfig, TakeoutSessionId, TdlSession,
 };
-use tdl_storage::{CachedPeerRecord, ReconcileReport, SecretStore, StorageHandle};
+use tdl_storage::{
+    CachedPeerRecord, ReconcileReport, SecretStore, StorageHandle, TaskStateUpdateOutcome,
+};
 use tokio::sync::{Mutex, broadcast, watch};
 
 use crate::CancelToken;
@@ -549,39 +551,62 @@ impl EngineHandle {
         reject_active: bool,
         guard: TaskTransitionGuard<'_>,
     ) -> Result<(), EngineError> {
-        let task = self
+        const MAX_STATE_RETRIES: usize = 8;
+        for _ in 0..MAX_STATE_RETRIES {
+            let task = self
+                .inner
+                .storage
+                .get_task(id)
+                .await?
+                .ok_or_else(|| EngineError::NotFound(format!("task {id} not found")))?;
+            if task.state == to {
+                return Ok(());
+            }
+            if (reject_active || to == TransferState::Queued) && task.state.is_active() {
+                return Err(EngineError::InvalidState(id, task.state));
+            }
+            let via: &[TransferState] =
+                if task.state == TransferState::Failed && to == TransferState::Canceled {
+                    &[TransferState::Queued]
+                } else if task.can_transition_to(to) {
+                    &[]
+                } else {
+                    return Err(EngineError::InvalidState(id, task.state));
+                };
+            match self
+                .inner
+                .kernel
+                .persist_transition_if(id, task.state, via, to, Some(reason.to_string()), None)
+                .await?
+            {
+                TaskStateUpdateOutcome::Updated(_) => {
+                    // Release the transition guard before touching `active_download_paths` in `discard_staging`.
+                    drop(guard);
+                    // An active row with no in-process control may belong to another live process;
+                    // only unlink after atomically transitioning from a non-active state to terminal
+                    // Canceled and confirming no download currently holds the staging path.
+                    if to == TransferState::Canceled && !task.state.is_active() {
+                        self.discard_staging(&task, &[]).await;
+                    }
+                    return Ok(());
+                }
+                TaskStateUpdateOutcome::StateMismatch(actual) => {
+                    if actual == to {
+                        return Ok(());
+                    }
+                    if (reject_active || to == TransferState::Queued) && actual.is_active() {
+                        return Err(EngineError::InvalidState(id, actual));
+                    }
+                }
+            }
+        }
+        let current = self
             .inner
             .storage
             .get_task(id)
             .await?
-            .ok_or_else(|| EngineError::NotFound(format!("task {id} not found")))?;
-        if task.state == to {
-            return Ok(());
-        }
-        if (reject_active || to == TransferState::Queued) && task.state.is_active() {
-            return Err(EngineError::InvalidState(id, task.state));
-        }
-        let via: &[TransferState] =
-            if task.state == TransferState::Failed && to == TransferState::Canceled {
-                &[TransferState::Queued]
-            } else if task.can_transition_to(to) {
-                &[]
-            } else {
-                return Err(EngineError::InvalidState(id, task.state));
-            };
-        self.inner
-            .kernel
-            .persist_transition(id, task.state, via, to, Some(reason.to_string()), None)
-            .await?;
-        // Release the transition guard before touching `active_download_paths` in `discard_staging`.
-        drop(guard);
-        // An active row with no in-process control may belong to another live process;
-        // only unlink after transitioning to terminal Canceled and confirming no in-process
-        // download currently holds the staging path.
-        if to == TransferState::Canceled && !task.state.is_active() {
-            self.discard_staging(&task, &[]).await;
-        }
-        Ok(())
+            .map_or(TransferState::Canceled, |t| t.state);
+        Err(EngineError::InvalidState(id, current))
     }
 
     pub(crate) fn acquire_retry_key(

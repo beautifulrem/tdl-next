@@ -460,8 +460,7 @@ impl EngineHandle {
             .await
             .map_or(true, |tasks| {
                 tasks.iter().any(|t| {
-                    t.id != task.id
-                        && !t.state.is_terminal()
+                    !t.state.is_terminal()
                         && t.staging_path
                             .as_deref()
                             .is_some_and(|p| dest_collision_key(p) == part_key)

@@ -23,7 +23,7 @@ pub(crate) use session::{
 };
 pub(crate) use tasks::{
     claim_task_running_tx, reset_bitmap_tx, update_task_destination_tx, update_task_media_tx,
-    update_task_state_tx, upsert_task_tx,
+    update_task_state_if_tx, update_task_state_tx, upsert_task_tx,
 };
 
 #[derive(Debug)]

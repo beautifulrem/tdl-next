@@ -15,7 +15,9 @@ use tdl_core::{
     ChunkBitmap, MediaDescriptor, Namespace, TransferId, TransferKind, TransferState, TransferTask,
 };
 use tdl_protocol::UploadedFileDescriptor;
-use tdl_storage::{StorageHandle, TaskClaimOutcome, TaskClaimSpec};
+use tdl_storage::{
+    StorageHandle, TaskClaimOutcome, TaskClaimPrecondition, TaskClaimSpec, TaskStateUpdateOutcome,
+};
 
 use crate::config::EngineConfig;
 use crate::disk::StagingPaths;
@@ -190,18 +192,34 @@ impl TransferKernel {
             return Err(EngineError::Canceled);
         }
 
-        let now_ms = now_unix_ms();
-        let claim_spec = self
-            .prepare_download_claim(&req, task_id, &paths, now_ms)
-            .await?;
-        let mut task = self
-            .claim_transfer_task(
-                claim_spec,
-                known_total,
-                Some(paths.final_path.as_path().to_path_buf()),
-                &claimed,
-            )
-            .await?;
+        const MAX_CLAIM_RETRIES: usize = 4;
+        let mut claimed_task = None;
+        for _ in 0..MAX_CLAIM_RETRIES {
+            if cancel.is_cancelled() {
+                return Err(EngineError::Canceled);
+            }
+            let now_ms = now_unix_ms();
+            let claim_spec = self
+                .prepare_download_claim(&req, task_id, &paths, now_ms)
+                .await?;
+            if let Some(task) = self
+                .claim_transfer_task(
+                    claim_spec,
+                    known_total,
+                    Some(paths.final_path.as_path().to_path_buf()),
+                    &claimed,
+                )
+                .await?
+            {
+                claimed_task = Some(task);
+                break;
+            }
+        }
+        let mut task = claimed_task.ok_or_else(|| {
+            EngineError::InvalidInput(format!(
+                "task {task_id} changed concurrently before download claim could commit"
+            ))
+        })?;
         if cancel.is_cancelled() {
             return self
                 .handle_transfer_cancel(
@@ -346,6 +364,11 @@ impl TransferKernel {
         if !req.restart
             && let Some(mut existing) = existing
         {
+            let precondition = TaskClaimPrecondition::Matches {
+                state: existing.state,
+                attempt: existing.attempt,
+                updated_at_ms: existing.updated_at_ms,
+            };
             let (stored_bm, stored_crc) = self
                 .storage
                 .get_bitmap_with_crc(id)
@@ -388,6 +411,7 @@ impl TransferKernel {
             return Ok(TaskClaimSpec {
                 task: existing,
                 restart: false,
+                precondition,
                 part_header_crc32,
                 metadata_update: None,
                 now_ms,
@@ -407,6 +431,11 @@ impl TransferKernel {
         Ok(TaskClaimSpec {
             task,
             restart: req.restart,
+            precondition: if req.restart {
+                TaskClaimPrecondition::Any
+            } else {
+                TaskClaimPrecondition::Absent
+            },
             part_header_crc32: None,
             metadata_update: None,
             now_ms,
@@ -453,17 +482,66 @@ impl TransferKernel {
         Ok(task)
     }
 
+    /// Like [`Self::persist_transition`], but verifies `task.state == expected_from` inside
+    /// SQLite's `BEGIN IMMEDIATE` transaction and only deletes `upload_state` / emits
+    /// `TaskStateChanged` when the conditional transition commits.
+    pub(crate) async fn persist_transition_if(
+        &self,
+        task_id: TransferId,
+        expected_from: TransferState,
+        via: &[TransferState],
+        to: TransferState,
+        reason: Option<String>,
+        rate_limit_until_ms: Option<i64>,
+    ) -> Result<TaskStateUpdateOutcome, EngineError> {
+        let last_error = reason.clone().filter(|_| {
+            matches!(
+                to,
+                TransferState::Paused | TransferState::Canceled | TransferState::Failed
+            )
+        });
+        let now_ms = now_unix_ms();
+        let outcome = self
+            .storage
+            .update_task_state_if(
+                task_id,
+                expected_from,
+                via,
+                to,
+                last_error,
+                rate_limit_until_ms,
+                now_ms,
+            )
+            .await?;
+        if let TaskStateUpdateOutcome::Updated(ref task) = outcome {
+            if task.kind == TransferKind::Upload && task.state.is_terminal() {
+                let _ = self
+                    .storage
+                    .delete_app_metadata(&upload::upload_state_key(task_id))
+                    .await;
+            }
+            self.pool.bus().emit(EngineEvent::TaskStateChanged {
+                task_id,
+                from: Some(expected_from),
+                to,
+                reason,
+                at_ms: now_ms,
+            });
+        }
+        Ok(outcome)
+    }
+
     /// Atomically claims `spec.task` into `TransferState::Running` inside a single SQLite
     /// `BEGIN IMMEDIATE` transaction, flips `claimed = true` immediately on success, and emits
     /// `TaskAdded` + `TaskStateChanged` so concurrent processes cannot double-claim or clobber
-    /// an active transfer row.
+    /// an active transfer row. Returns `Ok(None)` when `spec.precondition` was stale.
     pub(super) async fn claim_transfer_task(
         &self,
         spec: TaskClaimSpec,
         total_bytes: Option<u64>,
         destination: Option<PathBuf>,
         claimed: &AtomicBool,
-    ) -> Result<TransferTask, EngineError> {
+    ) -> Result<Option<TransferTask>, EngineError> {
         let id = spec.task.id;
         let kind = spec.task.kind;
         let namespace = spec.task.namespace.clone();
@@ -485,7 +563,7 @@ impl TransferKernel {
                     reason: None,
                     at_ms: task.updated_at_ms,
                 });
-                Ok(task)
+                Ok(Some(task))
             }
             TaskClaimOutcome::WrongOwner => Err(EngineError::InvalidInput(format!(
                 "task {id} is not a {kind} task in namespace '{namespace}'"
@@ -494,6 +572,7 @@ impl TransferKernel {
                 "task {id} already has an active transfer in progress"
             ))),
             TaskClaimOutcome::Terminal(state) => Err(EngineError::InvalidState(id, state)),
+            TaskClaimOutcome::Stale => Ok(None),
         }
     }
 

@@ -247,11 +247,30 @@ pub(crate) fn peer_kind_from_str(s: &str) -> Result<PeerIdKind, StorageError> {
     }
 }
 
+/// Optimistic concurrency precondition checked inside [`crate::StorageHandle::claim_task_running`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum TaskClaimPrecondition {
+    /// Do not require a specific prior row snapshot (used on restart).
+    #[default]
+    Any,
+    /// Require that no task row currently exists for `spec.task.id`.
+    Absent,
+    /// Require that an existing row still matches the state, attempt count, and `updated_at_ms`
+    /// observed when preparing the claim.
+    Matches {
+        state: TransferState,
+        attempt: u32,
+        updated_at_ms: i64,
+    },
+}
+
 /// Specification for atomically claiming a transfer task into [`TransferState::Running`].
 #[derive(Debug, Clone)]
 pub struct TaskClaimSpec {
     pub task: TransferTask,
     pub restart: bool,
+    /// Optimistic precondition checked inside `BEGIN IMMEDIATE` when `!restart`.
+    pub precondition: TaskClaimPrecondition,
     pub part_header_crc32: Option<u32>,
     /// Optional `app_metadata` `(key, value)` applied inside the same `BEGIN IMMEDIATE`
     /// transaction (`Some(val)` upserts, `None` deletes).
@@ -273,6 +292,17 @@ pub enum TaskClaimOutcome {
     AlreadyActive,
     /// An existing row is in a terminal state (`Completed` or `Canceled`) and `restart` was `false`.
     Terminal(TransferState),
+    /// The persisted row changed between preparation and `BEGIN IMMEDIATE`; caller should re-read and retry.
+    Stale,
+}
+
+/// Outcome of a conditional [`crate::StorageHandle::update_task_state_if`] transition.
+#[derive(Debug, Clone)]
+pub enum TaskStateUpdateOutcome {
+    /// Task matched `expected_from` and transitioned atomically.
+    Updated(Box<TransferTask>),
+    /// Task was in a different persisted state inside the transaction; no mutation occurred.
+    StateMismatch(TransferState),
 }
 
 pub(crate) fn u64_to_i64(val: u64, field: &str) -> Result<i64, StorageError> {

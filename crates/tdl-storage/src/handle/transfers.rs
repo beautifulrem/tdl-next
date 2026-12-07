@@ -6,13 +6,16 @@ use tdl_core::{ChunkBitmap, MediaDescriptor, Namespace, TransferId, TransferStat
 
 use super::StorageHandle;
 use crate::error::StorageError;
-use crate::models::{TaskClaimOutcome, TaskClaimSpec, TransferHistoryEntry};
+use crate::models::{
+    TaskClaimOutcome, TaskClaimSpec, TaskStateUpdateOutcome, TransferHistoryEntry,
+};
 use crate::queries::{
     load_bitmap_row, load_task_row, query_list_tasks, query_tasks_by_ids, query_transfer_history,
 };
 use crate::writer::{
     ChunkDoneUpdate, OverlayEntry, WriteCommand, claim_task_running_tx, reset_bitmap_tx,
-    update_task_destination_tx, update_task_media_tx, update_task_state_tx, upsert_task_tx,
+    update_task_destination_tx, update_task_media_tx, update_task_state_if_tx,
+    update_task_state_tx, upsert_task_tx,
 };
 
 impl StorageHandle {
@@ -152,6 +155,39 @@ impl StorageHandle {
             update_task_state_tx(
                 conn,
                 id,
+                &via,
+                next,
+                last_error,
+                rate_limit_until_ms,
+                now_ms,
+            )
+        })
+        .await
+    }
+
+    /// Like [`Self::update_task_state_via`], but verifies inside `BEGIN IMMEDIATE` that the
+    /// persisted row is still in `expected_from`, returning [`TaskStateUpdateOutcome::StateMismatch`]
+    /// without mutating if another worker/process transitioned the task concurrently.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "mirrors update_task_state_via with the expected persisted state precondition"
+    )]
+    pub async fn update_task_state_if(
+        &self,
+        id: TransferId,
+        expected_from: TransferState,
+        via: &[TransferState],
+        next: TransferState,
+        last_error: Option<String>,
+        rate_limit_until_ms: Option<i64>,
+        now_ms: i64,
+    ) -> Result<TaskStateUpdateOutcome, StorageError> {
+        let via = via.to_vec();
+        self.run_write(move |conn, _| {
+            update_task_state_if_tx(
+                conn,
+                id,
+                expected_from,
                 &via,
                 next,
                 last_error,

@@ -26,8 +26,8 @@ pub use handle::StorageHandle;
 pub use migrations::LATEST_SCHEMA_VERSION;
 pub use models::{
     CachedPeerRecord, DcEndpointRecord, NamespaceRecord, ReconcileReport, StorageMetrics,
-    StorageOptions, TaskClaimOutcome, TaskClaimSpec, TransferHistoryEntry,
-    compute_part_header_crc32,
+    StorageOptions, TaskClaimOutcome, TaskClaimPrecondition, TaskClaimSpec, TaskStateUpdateOutcome,
+    TransferHistoryEntry, compute_part_header_crc32,
 };
 pub use reconcile::validate_part_for_resume;
 pub use secrets::{

@@ -5,7 +5,9 @@ use tdl_core::{MediaDescriptor, Namespace, TransferId, TransferState, TransferTa
 
 use super::{OverlayMap, SeqGuard, with_immediate_tx};
 use crate::error::StorageError;
-use crate::models::{TaskClaimOutcome, TaskClaimSpec, u64_to_i64};
+use crate::models::{
+    TaskClaimOutcome, TaskClaimPrecondition, TaskClaimSpec, TaskStateUpdateOutcome, u64_to_i64,
+};
 use crate::queries::load_task_row;
 
 pub(super) fn ensure_namespace_in_tx(
@@ -154,6 +156,23 @@ pub(crate) fn claim_task_running_tx(
             if !spec.restart && existing.state.is_terminal() {
                 return Ok(TaskClaimOutcome::Terminal(existing.state));
             }
+            if !spec.restart {
+                match spec.precondition {
+                    TaskClaimPrecondition::Any => {}
+                    TaskClaimPrecondition::Absent => return Ok(TaskClaimOutcome::Stale),
+                    TaskClaimPrecondition::Matches {
+                        state,
+                        attempt,
+                        updated_at_ms,
+                    } if existing.state != state
+                        || existing.attempt != attempt
+                        || existing.updated_at_ms != updated_at_ms =>
+                    {
+                        return Ok(TaskClaimOutcome::Stale);
+                    }
+                    TaskClaimPrecondition::Matches { .. } => {}
+                }
+            }
             if spec.restart {
                 let mut task = spec.task;
                 task.state = TransferState::Queued;
@@ -175,6 +194,9 @@ pub(crate) fn claim_task_running_tx(
             }
         }
         None => {
+            if !spec.restart && matches!(spec.precondition, TaskClaimPrecondition::Matches { .. }) {
+                return Ok(TaskClaimOutcome::Stale);
+            }
             let mut task = spec.task;
             task.state = TransferState::Queued;
             task.transition_to(TransferState::Running, spec.now_ms)?;
@@ -218,6 +240,71 @@ pub(crate) fn claim_task_running_tx(
     })
 }
 
+fn apply_task_state_transition_in_tx(
+    tx: &rusqlite::Transaction<'_>,
+    mut task: TransferTask,
+    via: &[TransferState],
+    next: TransferState,
+    last_error: Option<String>,
+    rate_limit_until_ms: Option<i64>,
+    now_ms: i64,
+) -> Result<TransferTask, StorageError> {
+    for &hop in via.iter().chain([&next]) {
+        task.transition_to(hop, now_ms)?;
+    }
+    if next == TransferState::WaitingRateLimit {
+        task.rate_limit_until_ms = rate_limit_until_ms;
+    }
+    if let Some(err) = last_error {
+        task.last_error = Some(err);
+    } else if matches!(
+        next,
+        TransferState::Queued | TransferState::Running | TransferState::Completed
+    ) {
+        task.last_error = None;
+    }
+
+    tx.prepare_cached(
+        "UPDATE tasks
+         SET state = ?1,
+             updated_at_ms = ?2,
+             rate_limit_until_ms = ?3,
+             attempt = ?4,
+             last_error = ?5
+         WHERE id = ?6;",
+    )?
+    .execute(params![
+        task.state.as_str(),
+        task.updated_at_ms,
+        task.rate_limit_until_ms,
+        i64::from(task.attempt),
+        task.last_error,
+        task.id.to_string(),
+    ])?;
+
+    if task.state.is_terminal() || task.state == TransferState::Failed {
+        let total_bytes = u64_to_i64(task.bitmap.total_size(), "total_size")?;
+        let duration_ms = task.updated_at_ms.saturating_sub(task.created_at_ms).max(0);
+        let dest_str = task
+            .destination
+            .as_ref()
+            .map(|p| p.to_string_lossy().into_owned());
+        tx.prepare_cached(super::TRANSFER_HISTORY_INSERT_SQL)?
+            .execute(params![
+                task.id.to_string(),
+                task.namespace.as_str(),
+                task.kind.as_str(),
+                task.state.as_str(),
+                dest_str,
+                total_bytes,
+                duration_ms,
+                task.updated_at_ms,
+                task.last_error,
+            ])?;
+    }
+    Ok(task)
+}
+
 /// Moves a task through each state in `via` and then to `next`, validating every hop, and stores
 /// only the result. `last_error`, `rate_limit_until_ms` and the history row concern `next` alone.
 pub(crate) fn update_task_state_tx(
@@ -230,63 +317,52 @@ pub(crate) fn update_task_state_tx(
     now_ms: i64,
 ) -> Result<TransferTask, StorageError> {
     with_immediate_tx(conn, |tx| {
-        let mut task = load_task_row(tx, id)?
+        let task = load_task_row(tx, id)?
             .ok_or_else(|| StorageError::Sqlite(format!("task '{id}' not found")))?;
-
-        for &hop in via.iter().chain([&next]) {
-            task.transition_to(hop, now_ms)?;
-        }
-        if next == TransferState::WaitingRateLimit {
-            task.rate_limit_until_ms = rate_limit_until_ms;
-        }
-        if let Some(err) = last_error {
-            task.last_error = Some(err);
-        } else if matches!(
+        apply_task_state_transition_in_tx(
+            tx,
+            task,
+            via,
             next,
-            TransferState::Queued | TransferState::Running | TransferState::Completed
-        ) {
-            task.last_error = None;
-        }
+            last_error,
+            rate_limit_until_ms,
+            now_ms,
+        )
+    })
+}
 
-        tx.prepare_cached(
-            "UPDATE tasks
-             SET state = ?1,
-                 updated_at_ms = ?2,
-                 rate_limit_until_ms = ?3,
-                 attempt = ?4,
-                 last_error = ?5
-             WHERE id = ?6;",
-        )?
-        .execute(params![
-            task.state.as_str(),
-            task.updated_at_ms,
-            task.rate_limit_until_ms,
-            i64::from(task.attempt),
-            task.last_error,
-            task.id.to_string(),
-        ])?;
-
-        if task.state.is_terminal() || task.state == TransferState::Failed {
-            let total_bytes = u64_to_i64(task.bitmap.total_size(), "total_size")?;
-            let duration_ms = task.updated_at_ms.saturating_sub(task.created_at_ms).max(0);
-            let dest_str = task
-                .destination
-                .as_ref()
-                .map(|p| p.to_string_lossy().into_owned());
-            tx.prepare_cached(super::TRANSFER_HISTORY_INSERT_SQL)?
-                .execute(params![
-                    task.id.to_string(),
-                    task.namespace.as_str(),
-                    task.kind.as_str(),
-                    task.state.as_str(),
-                    dest_str,
-                    total_bytes,
-                    duration_ms,
-                    task.updated_at_ms,
-                    task.last_error,
-                ])?;
+/// Like [`update_task_state_tx`], but checks `task.state == expected_from` inside `BEGIN IMMEDIATE`
+/// and returns [`TaskStateUpdateOutcome::StateMismatch`] without mutating if the row changed.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "internal writer transaction helper mirroring update_task_state_if parameters"
+)]
+pub(crate) fn update_task_state_if_tx(
+    conn: &mut Connection,
+    id: TransferId,
+    expected_from: TransferState,
+    via: &[TransferState],
+    next: TransferState,
+    last_error: Option<String>,
+    rate_limit_until_ms: Option<i64>,
+    now_ms: i64,
+) -> Result<TaskStateUpdateOutcome, StorageError> {
+    with_immediate_tx(conn, |tx| {
+        let task = load_task_row(tx, id)?
+            .ok_or_else(|| StorageError::Sqlite(format!("task '{id}' not found")))?;
+        if task.state != expected_from {
+            return Ok(TaskStateUpdateOutcome::StateMismatch(task.state));
         }
-        Ok(task)
+        let updated = apply_task_state_transition_in_tx(
+            tx,
+            task,
+            via,
+            next,
+            last_error,
+            rate_limit_until_ms,
+            now_ms,
+        )?;
+        Ok(TaskStateUpdateOutcome::Updated(Box::new(updated)))
     })
 }
 

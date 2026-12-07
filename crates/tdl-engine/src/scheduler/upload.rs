@@ -11,7 +11,7 @@ use tdl_core::{
 use tdl_protocol::{
     MAX_UPLOAD_PART_SIZE, ProtocolError, UploadedFileDescriptor, should_use_big_file,
 };
-use tdl_storage::TaskClaimSpec;
+use tdl_storage::{TaskClaimPrecondition, TaskClaimSpec};
 use tokio::sync::Mutex;
 use tokio::task::JoinSet;
 
@@ -78,6 +78,8 @@ struct PreparedUploadClaim {
     is_big: bool,
     file_id: i64,
     part_size: i32,
+    total_parts: i32,
+    total_parts_u64: u64,
     claim_spec: TaskClaimSpec,
 }
 
@@ -179,6 +181,18 @@ impl TransferKernel {
             req.restart,
         )?;
         let existing = existing.filter(|_| !req.restart);
+        let precondition = if req.restart {
+            TaskClaimPrecondition::Any
+        } else {
+            match existing.as_ref() {
+                Some(row) => TaskClaimPrecondition::Matches {
+                    state: row.state,
+                    attempt: row.attempt,
+                    updated_at_ms: row.updated_at_ms,
+                },
+                None => TaskClaimPrecondition::Absent,
+            }
+        };
         let saved = self
             .load_upload_resume_state(existing.as_ref(), &meta_key, req, total_size, mtime)
             .await?;
@@ -214,13 +228,20 @@ impl TransferKernel {
             }
         };
 
+        let total_parts_u64 = total_size.div_ceil(state.part_size as u64);
+        let total_parts = i32::try_from(total_parts_u64)
+            .map_err(|_| EngineError::InvalidInput("upload exceeds maximum part count".into()))?;
+
         Ok(PreparedUploadClaim {
             is_big: should_use_big_file(total_size),
             file_id: state.file_id,
             part_size: state.part_size,
+            total_parts,
+            total_parts_u64,
             claim_spec: TaskClaimSpec {
                 task,
                 restart: req.restart,
+                precondition,
                 part_header_crc32: None,
                 metadata_update,
                 now_ms,
@@ -361,22 +382,41 @@ impl TransferKernel {
             return Err(EngineError::Canceled);
         }
 
-        let PreparedUploadClaim {
-            is_big,
-            file_id,
-            part_size: effective_part_size,
-            claim_spec,
-        } = self
-            .prepare_upload_claim(&req, initial_id, total_size, mtime)
-            .await?;
-        let mut task = self
-            .claim_transfer_task(
-                claim_spec,
-                Some(total_size),
-                Some(req.source_path.clone()),
-                &claimed,
-            )
-            .await?;
+        const MAX_CLAIM_RETRIES: usize = 4;
+        let mut claimed_upload = None;
+        for _ in 0..MAX_CLAIM_RETRIES {
+            if cancel.is_cancelled() {
+                return Err(EngineError::Canceled);
+            }
+            let prepared = self
+                .prepare_upload_claim(&req, initial_id, total_size, mtime)
+                .await?;
+            if let Some(task) = self
+                .claim_transfer_task(
+                    prepared.claim_spec,
+                    Some(total_size),
+                    Some(req.source_path.clone()),
+                    &claimed,
+                )
+                .await?
+            {
+                claimed_upload = Some((
+                    prepared.is_big,
+                    prepared.file_id,
+                    prepared.part_size,
+                    prepared.total_parts,
+                    prepared.total_parts_u64,
+                    task,
+                ));
+                break;
+            }
+        }
+        let (is_big, file_id, effective_part_size, total_parts, total_parts_u64, mut task) =
+            claimed_upload.ok_or_else(|| {
+                EngineError::InvalidInput(format!(
+                    "task {initial_id} changed concurrently before upload claim could commit"
+                ))
+            })?;
         if cancel.is_cancelled() {
             return self
                 .handle_transfer_cancel(
@@ -387,9 +427,6 @@ impl TransferKernel {
         }
         let task_id = task.id;
 
-        let total_parts_u64 = total_size.div_ceil(effective_part_size as u64);
-        let total_parts = i32::try_from(total_parts_u64)
-            .map_err(|_| EngineError::InvalidInput("upload exceeds maximum part count".into()))?;
         let pending_parts: VecDeque<(i32, u64, usize)> = (0..total_parts)
             .filter_map(|idx| {
                 let off = (idx as u64) * (effective_part_size as u64);

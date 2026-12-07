@@ -1192,6 +1192,11 @@ async fn claim_task_running_serializes_across_independent_storage_handles() {
         handle_a.claim_task_running(tdl_storage::TaskClaimSpec {
             task: cand_a,
             restart: false,
+            precondition: tdl_storage::TaskClaimPrecondition::Matches {
+                state: seed.state,
+                attempt: seed.attempt,
+                updated_at_ms: seed.updated_at_ms,
+            },
             part_header_crc32: None,
             metadata_update: Some((meta_key.clone(), Some("{\"file_id\":2}".to_string()))),
             now_ms: 200,
@@ -1199,6 +1204,11 @@ async fn claim_task_running_serializes_across_independent_storage_handles() {
         handle_b.claim_task_running(tdl_storage::TaskClaimSpec {
             task: cand_b,
             restart: false,
+            precondition: tdl_storage::TaskClaimPrecondition::Matches {
+                state: seed.state,
+                attempt: seed.attempt,
+                updated_at_ms: seed.updated_at_ms,
+            },
             part_header_crc32: None,
             metadata_update: Some((meta_key.clone(), Some("{\"file_id\":3}".to_string()))),
             now_ms: 201,
@@ -1238,6 +1248,84 @@ async fn claim_task_running_serializes_across_independent_storage_handles() {
             .as_deref(),
         Some(winner_meta),
         "loser must not overwrite winner's upload_state metadata"
+    );
+
+    // Conditional state transition rejects a stale expected_from without mutating SQLite.
+    let mismatch = handle_b
+        .update_task_state_if(
+            task_id,
+            TransferState::Paused,
+            &[],
+            TransferState::Canceled,
+            Some("stale cancel".to_string()),
+            None,
+            250,
+        )
+        .await
+        .expect("conditional update");
+    assert!(
+        matches!(
+            mismatch,
+            tdl_storage::TaskStateUpdateOutcome::StateMismatch(TransferState::Running)
+        ),
+        "expected StateMismatch(Running), got {mismatch:?}"
+    );
+    assert_eq!(
+        handle_a
+            .get_task(task_id)
+            .await
+            .expect("get")
+            .expect("row")
+            .state,
+        TransferState::Running
+    );
+
+    // Pause the task via conditional transition matching Running, then verify a claim using the
+    // stale pre-claim snapshot (attempt=0, updated_at_ms=100) returns Stale without mutating.
+    let paused = handle_a
+        .update_task_state_if(
+            task_id,
+            TransferState::Running,
+            &[],
+            TransferState::Paused,
+            Some("paused".to_string()),
+            None,
+            260,
+        )
+        .await
+        .expect("pause matching Running");
+    assert!(matches!(
+        paused,
+        tdl_storage::TaskStateUpdateOutcome::Updated(ref t) if t.state == TransferState::Paused
+    ));
+
+    let stale = handle_b
+        .claim_task_running(tdl_storage::TaskClaimSpec {
+            task: seed.clone(),
+            restart: false,
+            precondition: tdl_storage::TaskClaimPrecondition::Matches {
+                state: TransferState::Paused,
+                attempt: 0,
+                updated_at_ms: 100,
+            },
+            part_header_crc32: None,
+            metadata_update: Some((meta_key.clone(), Some("{\"file_id\":999}".to_string()))),
+            now_ms: 270,
+        })
+        .await
+        .expect("stale claim");
+    assert!(
+        matches!(stale, tdl_storage::TaskClaimOutcome::Stale),
+        "expected Stale, got {stale:?}"
+    );
+    assert_eq!(
+        handle_a
+            .get_app_metadata(&meta_key)
+            .await
+            .expect("get meta")
+            .as_deref(),
+        Some(winner_meta),
+        "stale claim must not overwrite persisted upload_state"
     );
 
     handle_b.shutdown().await.expect("shutdown B");
