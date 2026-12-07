@@ -12,8 +12,8 @@ import pytest
 from harness.mock_dc_client import MultiDcMockCluster
 from harness.pty_driver import PtySession
 from helpers_cluster import bootstrap_authenticated_cluster
-from helpers_pty import make_clean_pty_env, seed_download_files, wait_for_cluster_rpc
 from helpers_media import part_files
+from helpers_pty import make_clean_pty_env, seed_download_files, wait_for_cluster_rpc
 from helpers_state import wait_chunks_committed
 
 if TYPE_CHECKING:
@@ -23,20 +23,6 @@ if TYPE_CHECKING:
 pytestmark = pytest.mark.tier3
 
 _TUI_READY_RE = re.compile(r"(?i)(transfers|queue|history|chats|network|accounts)")
-_ORPHAN_BORDER_CHARS = ("│", "║", "╮", "╯", "┐", "┘", "├", "┤")
-
-
-def _assert_clean_frame(pty_sess: PtySession) -> str:
-    assert pty_sess.screen.alt_screen_active is True
-    lines = [ln for ln in pty_sess.screen.lines() if ln]
-    assert lines, "Expected non-empty TUI frame"
-    txt = "\n".join(lines)
-    assert "\ufffd" not in txt
-    assert "panicked at" not in txt
-    assert not any(ln.strip() in _ORPHAN_BORDER_CHARS for ln in lines), (
-        f"Orphan border detected in TUI frame:\n{txt}"
-    )
-    return txt
 
 
 def test_t3_tui_ns_flag_transfers_view_and_sigterm_raw_mode_restore(
