@@ -6,13 +6,13 @@ use tdl_core::{ChunkBitmap, MediaDescriptor, Namespace, TransferId, TransferStat
 
 use super::StorageHandle;
 use crate::error::StorageError;
-use crate::models::TransferHistoryEntry;
+use crate::models::{TaskClaimOutcome, TaskClaimSpec, TransferHistoryEntry};
 use crate::queries::{
     load_bitmap_row, load_task_row, query_list_tasks, query_tasks_by_ids, query_transfer_history,
 };
 use crate::writer::{
-    ChunkDoneUpdate, OverlayEntry, WriteCommand, reset_bitmap_tx, update_task_destination_tx,
-    update_task_media_tx, update_task_state_tx, upsert_task_tx,
+    ChunkDoneUpdate, OverlayEntry, WriteCommand, claim_task_running_tx, reset_bitmap_tx,
+    update_task_destination_tx, update_task_media_tx, update_task_state_tx, upsert_task_tx,
 };
 
 impl StorageHandle {
@@ -32,6 +32,21 @@ impl StorageHandle {
         let task = task.clone();
         self.run_write(move |conn, cfg| {
             upsert_task_tx(conn, &task, part_header_crc32, &cfg.overlay, &cfg.flush_seq)
+        })
+        .await
+    }
+
+    /// Atomically validates ownership/active/terminal rules, transitions `spec.task` to
+    /// [`TransferState::Running`], and persists `tasks`, `chunk_bitmaps`, and any optional
+    /// `app_metadata` update inside a single `BEGIN IMMEDIATE` transaction.
+    pub async fn claim_task_running(
+        &self,
+        spec: TaskClaimSpec,
+    ) -> Result<TaskClaimOutcome, StorageError> {
+        let _ns_guard = self.inner.ns_sync.read().await;
+        let _task_guard = self.inner.task_shard_lock(spec.task.id).lock().await;
+        self.run_write(move |conn, cfg| {
+            claim_task_running_tx(conn, spec, &cfg.overlay, &cfg.flush_seq)
         })
         .await
     }

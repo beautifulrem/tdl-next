@@ -2240,3 +2240,133 @@ async fn pause_task_pauses_running_transfer_even_when_pause_on_cancel_is_false()
     engine.shutdown().await.expect("shutdown");
     backend.shutdown().await;
 }
+
+#[tokio::test]
+async fn canceled_slot_waiter_does_not_cancel_or_unlink_concurrently_claimed_task() {
+    let cluster = MockTelegramCluster::start().await;
+    let payload = MockTelegramCluster::deterministic_bytes(2 * 1024 * 1024, 0xD4);
+    let loc1 = cluster.seed_file(9116, payload.clone()).await;
+    let loc2 = cluster.seed_file(9117, payload.clone()).await;
+    cluster
+        .faults
+        .update(|f| f.chunk_delay = Some(Duration::from_millis(80)))
+        .await;
+    let (tmp, engine, backend) = setup_engine(
+        &cluster,
+        AppConfig {
+            limit: 1,
+            threads: 1,
+            ..AppConfig::default()
+        },
+    )
+    .await;
+
+    let dl_dir = tmp.path().join("slot_race");
+    std::fs::create_dir_all(&dl_dir).expect("mkdir");
+
+    // Occupy the sole global task slot with `blocker_id`.
+    let blocker_id = TransferId::new();
+    let mut rx = engine.subscribe();
+    let blocker_cancel = engine.cancel_token().child_token();
+    let blocker_req = download_request_for_file(
+        Some(blocker_id),
+        dl_dir.clone(),
+        "blocker.bin",
+        payload.len() as u64,
+        loc1,
+        true,
+        false,
+    );
+    let blocker = tokio::spawn({
+        let eng = engine.clone();
+        let tok = blocker_cancel.clone();
+        async move { eng.run_download(blocker_req, tok).await }
+    });
+    while let Ok(ev) = rx.recv().await {
+        if matches!(ev, EngineEvent::TransferProgress(ref p) if p.task_id == blocker_id && p.bytes_done > 0)
+        {
+            break;
+        }
+    }
+
+    // Seed an idle Paused task `target_id` with a `.part` file.
+    let target_id = TransferId::new();
+    let target_paths = tdl_engine::resolve_download_paths(
+        &dl_dir,
+        std::path::Path::new("target.bin"),
+        target_id,
+        true,
+    )
+    .expect("target paths");
+    std::fs::write(target_paths.part_path.as_path(), &payload[..4096]).expect("write part");
+    let mut target_row = tdl_core::TransferTask::new(
+        Namespace::default(),
+        TransferKind::Download,
+        payload.len() as u64,
+        100,
+    );
+    target_row.id = target_id;
+    target_row.state = TransferState::Paused;
+    target_row.destination = Some(target_paths.final_path.as_path().to_path_buf());
+    target_row.staging_path = Some(target_paths.part_path.as_path().to_path_buf());
+    engine
+        .storage()
+        .upsert_task(&target_row)
+        .await
+        .expect("seed target");
+
+    // Start `waiter` for `target_id` with `pause_on_cancel = false`; it passes precheck and blocks
+    // on `acquire_task_slot` (BEFORE claiming in SQLite).
+    let waiter_cancel = engine.cancel_token().child_token();
+    let mut waiter_req = download_request_for_file(
+        Some(target_id),
+        dl_dir.clone(),
+        "target.bin",
+        payload.len() as u64,
+        loc2,
+        true,
+        false,
+    );
+    waiter_req.pause_on_cancel = false;
+    let waiter = tokio::spawn({
+        let eng = engine.clone();
+        let tok = waiter_cancel.clone();
+        async move { eng.run_download(waiter_req, tok).await }
+    });
+    tokio::time::sleep(Duration::from_millis(80)).await;
+
+    // Simulate another process atomically claiming `target_id` into Running while `waiter` waits
+    // for a slot, then cancel `waiter` (and even fire `cancel_task`).
+    let mut external_claim = target_row.clone();
+    external_claim.state = TransferState::Running;
+    engine
+        .storage()
+        .upsert_task(&external_claim)
+        .await
+        .expect("external claim running");
+
+    waiter_cancel.cancel();
+    assert!(matches!(
+        waiter.await.expect("join waiter"),
+        Err(EngineError::Canceled)
+    ));
+    assert_eq!(
+        engine
+            .get_task(target_id)
+            .await
+            .expect("get target")
+            .expect("target row")
+            .state,
+        TransferState::Running,
+        "canceled slot-waiter must not mutate another process's Running task"
+    );
+    assert!(
+        target_paths.part_path.as_path().exists(),
+        "canceled slot-waiter must not unlink another process's active .part"
+    );
+
+    blocker_cancel.cancel();
+    let _ = blocker.await;
+    engine.shutdown().await.expect("shutdown");
+    backend.shutdown().await;
+}

@@ -4,7 +4,7 @@ use std::str::FromStr;
 use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
-use tdl_core::{Namespace, TransferId, TransferKind, TransferState};
+use tdl_core::{Namespace, TransferId, TransferKind, TransferState, TransferTask};
 use tdl_protocol::{PeerIdKind, SnapshotPeer};
 
 use crate::error::StorageError;
@@ -245,6 +245,34 @@ pub(crate) fn peer_kind_from_str(s: &str) -> Result<PeerIdKind, StorageError> {
             "unknown peer kind '{other}'"
         ))),
     }
+}
+
+/// Specification for atomically claiming a transfer task into [`TransferState::Running`].
+#[derive(Debug, Clone)]
+pub struct TaskClaimSpec {
+    pub task: TransferTask,
+    pub restart: bool,
+    pub part_header_crc32: Option<u32>,
+    /// Optional `app_metadata` `(key, value)` applied inside the same `BEGIN IMMEDIATE`
+    /// transaction (`Some(val)` upserts, `None` deletes).
+    pub metadata_update: Option<(String, Option<String>)>,
+    pub now_ms: i64,
+}
+
+/// Outcome of an atomic [`crate::StorageHandle::claim_task_running`] attempt.
+#[derive(Debug, Clone)]
+pub enum TaskClaimOutcome {
+    /// Task was atomically inserted/updated and transitioned into [`TransferState::Running`].
+    Claimed {
+        prev_state: TransferState,
+        task: Box<TransferTask>,
+    },
+    /// An existing row belongs to a different kind or namespace.
+    WrongOwner,
+    /// An existing row is already in an active state (`Resolving`, `Running`, or `WaitingRateLimit`).
+    AlreadyActive,
+    /// An existing row is in a terminal state (`Completed` or `Canceled`) and `restart` was `false`.
+    Terminal(TransferState),
 }
 
 pub(crate) fn u64_to_i64(val: u64, field: &str) -> Result<i64, StorageError> {

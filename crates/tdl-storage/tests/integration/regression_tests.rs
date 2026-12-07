@@ -1006,3 +1006,85 @@ async fn purge_namespace_and_user_switch_clean_namespace_app_metadata() {
 
     storage.shutdown().await.expect("shutdown");
 }
+
+#[tokio::test]
+async fn claim_task_running_serializes_across_independent_storage_handles() {
+    let dir = tempdir().expect("tempdir");
+    let handle_a = StorageHandle::open_in_dir(dir.path())
+        .await
+        .expect("open A");
+    let handle_b = StorageHandle::open_in_dir(dir.path())
+        .await
+        .expect("open B");
+
+    let ns = Namespace::default();
+    let mut seed = TransferTask::new(ns.clone(), TransferKind::Upload, 16_384, 100);
+    seed.state = TransferState::Paused;
+    let task_id = seed.id;
+    let meta_key = format!("upload_state:{task_id}");
+    handle_a.upsert_task(&seed).await.expect("seed task");
+    handle_a
+        .save_app_metadata(&meta_key, "{\"file_id\":1}", 100)
+        .await
+        .expect("seed meta");
+
+    let mut cand_a = seed.clone();
+    cand_a.updated_at_ms = 200;
+    let mut cand_b = seed.clone();
+    cand_b.updated_at_ms = 201;
+
+    let (res_a, res_b) = tokio::join!(
+        handle_a.claim_task_running(tdl_storage::TaskClaimSpec {
+            task: cand_a,
+            restart: false,
+            part_header_crc32: None,
+            metadata_update: Some((meta_key.clone(), Some("{\"file_id\":2}".to_string()))),
+            now_ms: 200,
+        }),
+        handle_b.claim_task_running(tdl_storage::TaskClaimSpec {
+            task: cand_b,
+            restart: false,
+            part_header_crc32: None,
+            metadata_update: Some((meta_key.clone(), Some("{\"file_id\":3}".to_string()))),
+            now_ms: 201,
+        }),
+    );
+
+    let out_a = res_a.expect("claim A");
+    let out_b = res_b.expect("claim B");
+    let (winner_meta, winner_attempt) = match (&out_a, &out_b) {
+        (
+            tdl_storage::TaskClaimOutcome::Claimed { prev_state, task },
+            tdl_storage::TaskClaimOutcome::AlreadyActive,
+        ) => {
+            assert_eq!(*prev_state, TransferState::Paused);
+            assert_eq!(task.state, TransferState::Running);
+            ("{\"file_id\":2}", task.attempt)
+        }
+        (
+            tdl_storage::TaskClaimOutcome::AlreadyActive,
+            tdl_storage::TaskClaimOutcome::Claimed { prev_state, task },
+        ) => {
+            assert_eq!(*prev_state, TransferState::Paused);
+            assert_eq!(task.state, TransferState::Running);
+            ("{\"file_id\":3}", task.attempt)
+        }
+        other => panic!("expected exactly one Claimed and one AlreadyActive, got {other:?}"),
+    };
+    assert_eq!(winner_attempt, 1);
+
+    let persisted = handle_a.get_task(task_id).await.expect("get").expect("row");
+    assert_eq!(persisted.state, TransferState::Running);
+    assert_eq!(
+        handle_a
+            .get_app_metadata(&meta_key)
+            .await
+            .expect("get meta")
+            .as_deref(),
+        Some(winner_meta),
+        "loser must not overwrite winner's upload_state metadata"
+    );
+
+    handle_b.shutdown().await.expect("shutdown B");
+    handle_a.shutdown().await.expect("shutdown A");
+}

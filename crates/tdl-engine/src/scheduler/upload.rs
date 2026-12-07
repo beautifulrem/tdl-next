@@ -11,6 +11,7 @@ use tdl_core::{
 use tdl_protocol::{
     MAX_UPLOAD_PART_SIZE, ProtocolError, UploadedFileDescriptor, should_use_big_file,
 };
+use tdl_storage::TaskClaimSpec;
 use tokio::sync::Mutex;
 use tokio::task::JoinSet;
 
@@ -20,7 +21,8 @@ use super::download_common::{
 };
 use super::resume::now_unix_ms;
 use super::{
-    ActiveWorkerGuard, KernelUploadRequest, TransferKernel, UploadedFileHandle, validate_task_owner,
+    ActiveWorkerGuard, KernelUploadRequest, TransferKernel, UploadedFileHandle,
+    validate_existing_for_start,
 };
 use crate::CancelToken;
 use crate::disk::{open_regular_file, read_part_at_file, stream_md5_hex};
@@ -65,14 +67,18 @@ struct UploadSharedState {
     max_chunk_retries: u32,
 }
 
-struct PreparedUpload {
+struct OpenedUploadSource {
     source_file: Arc<std::fs::File>,
     source_modified: Option<std::time::SystemTime>,
+    mtime: (Option<i64>, Option<u32>),
     total_size: u64,
+}
+
+struct PreparedUploadClaim {
     is_big: bool,
     file_id: i64,
     part_size: i32,
-    task: TransferTask,
+    claim_spec: TaskClaimSpec,
 }
 
 fn select_upload_part_size(configured: i32, total_size: u64) -> i32 {
@@ -121,10 +127,9 @@ impl TransferKernel {
             }))
     }
 
-    async fn init_upload_task(
-        &self,
+    async fn open_upload_source(
         req: &KernelUploadRequest,
-    ) -> Result<PreparedUpload, EngineError> {
+    ) -> Result<OpenedUploadSource, EngineError> {
         let src_path = req.source_path.clone();
         let (source_file, meta) = tokio::task::spawn_blocking(move || {
             let file = Arc::new(open_regular_file(&src_path, "upload source")?);
@@ -147,27 +152,37 @@ impl TransferKernel {
             src_mtime.map(|d| d.as_secs() as i64),
             src_mtime.map(|d| d.subsec_nanos()),
         );
+        Ok(OpenedUploadSource {
+            source_file,
+            source_modified,
+            mtime,
+            total_size,
+        })
+    }
 
+    async fn prepare_upload_claim(
+        &self,
+        req: &KernelUploadRequest,
+        initial_id: TransferId,
+        total_size: u64,
+        mtime: (Option<i64>, Option<u32>),
+    ) -> Result<PreparedUploadClaim, EngineError> {
         let now_ms = now_unix_ms();
         let part_size = select_upload_part_size(self.config.app.part_size, total_size);
-        let initial_id = req.task_id.unwrap_or_default();
         let meta_key = upload_state_key(initial_id);
 
         let existing = self.storage.get_task(initial_id).await?;
-        if let Some(task) = &existing {
-            validate_task_owner(task, TransferKind::Upload, &req.namespace)?;
-            if task.state.is_active() {
-                return Err(EngineError::InvalidInput(format!(
-                    "task {initial_id} already has an active transfer in progress"
-                )));
-            }
-        }
+        validate_existing_for_start(
+            existing.as_ref(),
+            TransferKind::Upload,
+            &req.namespace,
+            req.restart,
+        )?;
         let existing = existing.filter(|_| !req.restart);
         let saved = self
             .load_upload_resume_state(existing.as_ref(), &meta_key, req, total_size, mtime)
             .await?;
 
-        let had_task = existing.is_some();
         let mut task = existing.unwrap_or_else(|| {
             let mut task = TransferTask::new(
                 req.namespace.clone(),
@@ -178,8 +193,8 @@ impl TransferKernel {
             task.id = initial_id;
             task
         });
-        let state = match saved {
-            Some(state) => state,
+        let (state, metadata_update) = match saved {
+            Some(state) => (state, None),
             None => {
                 let state = UploadResumeState {
                     // The v4 version nibble keeps the low 63 bits of the LE value nonzero.
@@ -190,29 +205,26 @@ impl TransferKernel {
                 };
                 let json =
                     serde_json::to_string(&state).map_err(|e| EngineError::Io(e.to_string()))?;
-                // A crash must not pair either file ID with the other file's recorded parts.
-                if had_task || req.restart {
-                    self.storage.delete_app_metadata(&meta_key).await?;
-                }
                 task.bitmap = ChunkBitmap::new(total_size);
                 task.destination = Some(req.source_path.clone());
                 task.updated_at_ms = now_ms;
-                self.storage.upsert_task(&task).await?;
-                self.storage
-                    .save_app_metadata(&meta_key, &json, now_ms)
-                    .await?;
-                state
+                // Persisted atomically with `tasks` + `chunk_bitmaps` in `claim_task_running`
+                // so a crash or concurrent process cannot pair stale `upload_state` with a new bitmap.
+                (state, Some((meta_key, Some(json))))
             }
         };
 
-        Ok(PreparedUpload {
-            source_file,
-            source_modified,
-            total_size,
+        Ok(PreparedUploadClaim {
             is_big: should_use_big_file(total_size),
             file_id: state.file_id,
             part_size: state.part_size,
-            task,
+            claim_spec: TaskClaimSpec {
+                task,
+                restart: req.restart,
+                part_header_crc32: None,
+                metadata_update,
+                now_ms,
+            },
         })
     }
 
@@ -326,27 +338,54 @@ impl TransferKernel {
         if cancel.is_cancelled() {
             return Err(EngineError::Canceled);
         }
-        let PreparedUpload {
+        let OpenedUploadSource {
             source_file,
             source_modified,
+            mtime,
             total_size,
+        } = Self::open_upload_source(&req).await?;
+
+        let initial_id = req.task_id.unwrap_or_default();
+        let existing_precheck = self.storage.get_task(initial_id).await?;
+        validate_existing_for_start(
+            existing_precheck.as_ref(),
+            TransferKind::Upload,
+            &req.namespace,
+            req.restart,
+        )?;
+        let _slot = self
+            .pool
+            .acquire_task_slot(Some(total_size), cancel)
+            .await?;
+        if cancel.is_cancelled() {
+            return Err(EngineError::Canceled);
+        }
+
+        let PreparedUploadClaim {
             is_big,
             file_id,
             part_size: effective_part_size,
-            mut task,
-        } = self.init_upload_task(&req).await?;
-        claimed.store(true, Ordering::Release);
-
-        let task_id = task.id;
-        let _slot = self
-            .begin_transfer_task(
-                &mut task,
+            claim_spec,
+        } = self
+            .prepare_upload_claim(&req, initial_id, total_size, mtime)
+            .await?;
+        let mut task = self
+            .claim_transfer_task(
+                claim_spec,
                 Some(total_size),
                 Some(req.source_path.clone()),
-                req.pause_on_cancel,
-                &ctrl,
+                &claimed,
             )
             .await?;
+        if cancel.is_cancelled() {
+            return self
+                .handle_transfer_cancel(
+                    &mut task,
+                    ctrl.effective_pause_on_cancel(req.pause_on_cancel),
+                )
+                .await;
+        }
+        let task_id = task.id;
 
         let total_parts_u64 = total_size.div_ceil(effective_part_size as u64);
         let total_parts = i32::try_from(total_parts_u64)

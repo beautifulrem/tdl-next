@@ -5,7 +5,7 @@ use tdl_core::{MediaDescriptor, Namespace, TransferId, TransferState, TransferTa
 
 use super::{OverlayMap, SeqGuard, with_immediate_tx};
 use crate::error::StorageError;
-use crate::models::u64_to_i64;
+use crate::models::{TaskClaimOutcome, TaskClaimSpec, u64_to_i64};
 use crate::queries::load_task_row;
 
 pub(super) fn ensure_namespace_in_tx(
@@ -25,12 +25,10 @@ pub(super) fn ensure_namespace_in_tx(
     Ok(())
 }
 
-pub(crate) fn upsert_task_tx(
-    conn: &mut Connection,
+fn upsert_task_and_bitmap_in_tx(
+    tx: &Connection,
     task: &TransferTask,
     part_header_crc32: Option<u32>,
-    overlay: &OverlayMap,
-    flush_seq: &AtomicU64,
 ) -> Result<(), StorageError> {
     let media_json = task
         .media
@@ -56,8 +54,7 @@ pub(crate) fn upsert_task_tx(
     let completed_i64 = u64_to_i64(task.bitmap.completed_bytes(), "completed_bytes")?;
     let compact = task.bitmap.to_compact_bytes();
 
-    let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-    ensure_namespace_in_tx(&tx, &task.namespace, "builtin", None, 2, task.created_at_ms)?;
+    ensure_namespace_in_tx(tx, &task.namespace, "builtin", None, 2, task.created_at_ms)?;
 
     {
         let mut stmt = tx.prepare_cached(
@@ -110,6 +107,19 @@ pub(crate) fn upsert_task_tx(
         ])?;
     }
 
+    Ok(())
+}
+
+pub(crate) fn upsert_task_tx(
+    conn: &mut Connection,
+    task: &TransferTask,
+    part_header_crc32: Option<u32>,
+    overlay: &OverlayMap,
+    flush_seq: &AtomicU64,
+) -> Result<(), StorageError> {
+    let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+    upsert_task_and_bitmap_in_tx(&tx, task, part_header_crc32)?;
+
     let _seq_guard = SeqGuard::begin(flush_seq);
     tx.commit()?;
 
@@ -118,6 +128,94 @@ pub(crate) fn upsert_task_tx(
         guard.remove(&task.id);
     }
     Ok(())
+}
+
+/// Atomically validates ownership/active/terminal preconditions, transitions `spec.task` into
+/// [`TransferState::Running`], upserts `tasks` + `chunk_bitmaps` (and any `metadata_update`),
+/// and commits inside a single `BEGIN IMMEDIATE` transaction so concurrent processes cannot
+/// both claim the same transfer ID or clobber a live `Running` row.
+pub(crate) fn claim_task_running_tx(
+    conn: &mut Connection,
+    spec: TaskClaimSpec,
+    overlay: &OverlayMap,
+    flush_seq: &AtomicU64,
+) -> Result<TaskClaimOutcome, StorageError> {
+    let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+    let existing = load_task_row(&tx, spec.task.id)?;
+
+    let (prev_state, mut claimed) = match existing {
+        Some(existing) => {
+            if existing.kind != spec.task.kind || existing.namespace != spec.task.namespace {
+                return Ok(TaskClaimOutcome::WrongOwner);
+            }
+            if existing.state.is_active() {
+                return Ok(TaskClaimOutcome::AlreadyActive);
+            }
+            if !spec.restart && existing.state.is_terminal() {
+                return Ok(TaskClaimOutcome::Terminal(existing.state));
+            }
+            if spec.restart {
+                let mut task = spec.task;
+                task.state = TransferState::Queued;
+                task.transition_to(TransferState::Running, spec.now_ms)?;
+                task.last_error = None;
+                (TransferState::Queued, task)
+            } else {
+                let prev = existing.state;
+                let mut task = spec.task;
+                task.created_at_ms = existing.created_at_ms;
+                task.attempt = existing.attempt;
+                task.state = prev;
+                if prev == TransferState::Failed {
+                    task.transition_to(TransferState::Queued, spec.now_ms)?;
+                }
+                task.transition_to(TransferState::Running, spec.now_ms)?;
+                task.last_error = None;
+                (prev, task)
+            }
+        }
+        None => {
+            let mut task = spec.task;
+            task.state = TransferState::Queued;
+            task.transition_to(TransferState::Running, spec.now_ms)?;
+            task.last_error = None;
+            (TransferState::Queued, task)
+        }
+    };
+
+    claimed.updated_at_ms = spec.now_ms;
+    upsert_task_and_bitmap_in_tx(&tx, &claimed, spec.part_header_crc32)?;
+
+    if let Some((key, val_opt)) = spec.metadata_update {
+        match val_opt {
+            Some(val) => {
+                tx.prepare_cached(
+                    "INSERT INTO app_metadata (key, value_json, updated_at_ms)
+                     VALUES (?1, ?2, ?3)
+                     ON CONFLICT(key) DO UPDATE SET
+                         value_json = excluded.value_json,
+                         updated_at_ms = excluded.updated_at_ms;",
+                )?
+                .execute(params![key, val, spec.now_ms])?;
+            }
+            None => {
+                tx.prepare_cached("DELETE FROM app_metadata WHERE key = ?1;")?
+                    .execute(params![key])?;
+            }
+        }
+    }
+
+    let _seq_guard = SeqGuard::begin(flush_seq);
+    tx.commit()?;
+
+    {
+        let mut guard = overlay.write().unwrap_or_else(|p| p.into_inner());
+        guard.remove(&claimed.id);
+    }
+    Ok(TaskClaimOutcome::Claimed {
+        prev_state,
+        task: Box::new(claimed),
+    })
 }
 
 /// Moves a task through each state in `via` and then to `next`, validating every hop, and stores
