@@ -11,6 +11,7 @@ import pytest
 from harness.mock_dc_client import MockSocks5Server, MultiDcMockCluster
 from harness.pty_driver import PtySession
 from helpers_cluster import bootstrap_authenticated_cluster, sha256_file
+from helpers_media import non_part_files
 from helpers_pty import (
     has_ansi_csi,
     has_sgr_color,
@@ -18,7 +19,6 @@ from helpers_pty import (
     seed_download_files,
     strip_ansi,
 )
-from helpers_media import non_part_files
 
 if TYPE_CHECKING:
     from conftest import Sandbox

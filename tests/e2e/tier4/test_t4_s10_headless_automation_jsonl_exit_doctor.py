@@ -8,13 +8,13 @@ from conftest import Sandbox
 from harness.cli import TdlRunner
 from harness.mock_dc_client import MultiDcMockCluster
 from helpers_cluster import bootstrap_authenticated_cluster, sha256_file
+from helpers_media import non_part_files
 from helpers_pty import (
     has_ansi_csi,
     has_inline_redraw_ansi,
     seed_download_files,
     seed_m4_channels,
 )
-from helpers_media import non_part_files
 
 pytestmark = pytest.mark.tier4
 

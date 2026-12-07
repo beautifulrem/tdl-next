@@ -15,12 +15,12 @@ from harness.fixtures import (
     write_corrupted_file,
 )
 from harness.mock_dc_client import MultiDcMockCluster
+from helpers_cluster import bootstrap_authenticated_cluster
 from helpers_state import (
     assert_mode_secure,
     write_custom_zstd_backup,
     write_zstd_bomb_backup_tdl,
 )
-from helpers_cluster import bootstrap_authenticated_cluster
 
 if TYPE_CHECKING:
     from conftest import Sandbox

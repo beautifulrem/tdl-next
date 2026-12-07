@@ -9,7 +9,6 @@ import pytest
 from harness.mock_dc_client import MockUpdateServer, MultiDcMockCluster
 from harness.pty_driver import PtySession
 from helpers_cluster import bootstrap_authenticated_cluster, copy_tdl_to_sandbox
-from helpers_update import notice_env, request_paths
 from helpers_pty import (
     make_clean_pty_env,
     seed_download_files,
@@ -18,6 +17,7 @@ from helpers_pty import (
     sgr_mouse_scroll,
     wait_for_cluster_rpc,
 )
+from helpers_update import notice_env, request_paths
 
 pytestmark = pytest.mark.tier1
 

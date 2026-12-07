@@ -211,6 +211,7 @@ def test_f24_t1_unix_installer_replaces_only_a_file(
         ],
         env=sandbox.env({"TDLN_DOWNLOAD_BASE_URL": remote.as_uri()}),
         capture_output=True,
+        check=False,
         text=True,
         timeout=15,
     )

@@ -12,13 +12,13 @@ import pytest
 from harness.mock_dc_client import MultiDcMockCluster
 from harness.pty_driver import PtySession
 from helpers_cluster import bootstrap_authenticated_cluster
+from helpers_media import assert_tui_clean_exit
 from helpers_pty import (
     make_clean_pty_env,
     seed_download_files,
     seed_m4_channels,
     wait_for_cluster_rpc,
 )
-from helpers_media import assert_tui_clean_exit
 
 if TYPE_CHECKING:
     from conftest import Sandbox

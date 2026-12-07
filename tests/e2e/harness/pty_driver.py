@@ -505,7 +505,7 @@ class PtySession:
                 "stdin": slave_fd,
                 "stdout": slave_fd,
                 "stderr": slave_fd,
-                "preexec_fn": _setup_ctty,  # noqa: PLW1509  # TIOCSCTTY on slave_fd requires preexec_fn after setsid
+                "preexec_fn": _setup_ctty,  # TIOCSCTTY on slave_fd requires preexec_fn after setsid
             }
         try:
             proc = subprocess.Popen(
