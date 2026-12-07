@@ -64,6 +64,12 @@ pub(crate) async fn import_tdata(
     .await
     .map_err(|e| EngineError::Io(format!("tdata read task panicked: {e}")))??;
 
+    if selected.authorization.main_dc <= 0 {
+        return Err(EngineError::InvalidInput(format!(
+            "tdata account index {} (user {}) has invalid main DC {}",
+            selected.index, selected.authorization.user_id, selected.authorization.main_dc
+        )));
+    }
     if selected.main_auth_key().is_none() {
         return Err(EngineError::InvalidInput(format!(
             "tdata account index {} (user {}) is missing main DC {} auth key",
@@ -396,6 +402,20 @@ fn remove_dir_no_symlinks(dir: &Path, depth: usize) -> Result<(), EngineError> {
     Ok(())
 }
 
+fn normalize_tdata_dc_addr(ip: IpAddr, port: u16) -> Option<SocketAddr> {
+    if port == 0 {
+        return None;
+    }
+    let ip = match ip {
+        IpAddr::V6(v6) => v6
+            .to_ipv4_mapped()
+            .map(IpAddr::V4)
+            .unwrap_or(IpAddr::V6(v6)),
+        IpAddr::V4(v4) => IpAddr::V4(v4),
+    };
+    (!ip.is_unspecified()).then_some(SocketAddr::new(ip, port))
+}
+
 fn insert_endpoint_addr(
     v4: &mut HashMap<i32, SocketAddr>,
     v6: &mut HashMap<i32, SocketAddr>,
@@ -416,8 +436,11 @@ fn merge_v6_endpoints(
     v6: HashMap<i32, SocketAddr>,
 ) -> HashMap<i32, SocketAddr> {
     for (dc_id, v6_addr) in v6 {
+        if dc_id <= 0 {
+            continue;
+        }
         let key = if v4.contains_key(&dc_id) {
-            -dc_id.saturating_abs()
+            -dc_id
         } else {
             dc_id
         };
@@ -435,7 +458,7 @@ fn tdata_account_to_snapshot(account: &TdataAccount) -> SessionSnapshot {
 
     if let Some(cfg) = &account.config {
         for opt in &cfg.dc_options {
-            if opt.tcpo_only() {
+            if opt.tcpo_only() || opt.id <= 0 {
                 continue;
             }
             let Ok(ip) = opt.ip.parse::<IpAddr>() else {
@@ -444,7 +467,9 @@ fn tdata_account_to_snapshot(account: &TdataAccount) -> SessionSnapshot {
             let Ok(port) = u16::try_from(opt.port) else {
                 continue;
             };
-            let addr = SocketAddr::new(ip, port);
+            let Some(addr) = normalize_tdata_dc_addr(ip, port) else {
+                continue;
+            };
             if opt.cdn() {
                 insert_endpoint_addr(&mut cdn_v4, &mut cdn_v6, opt.id, addr, opt.is_static());
             } else if opt.media_only() {
@@ -473,6 +498,9 @@ fn tdata_account_to_snapshot(account: &TdataAccount) -> SessionSnapshot {
     }
 
     for (&dc_id, key) in &account.authorization.keys {
+        if dc_id <= 0 {
+            continue;
+        }
         let hex = encode_hex_lower(key.as_bytes());
         match dc_map.entry(dc_id) {
             std::collections::btree_map::Entry::Occupied(mut occ) => {
@@ -496,5 +524,95 @@ fn tdata_account_to_snapshot(account: &TdataAccount) -> SessionSnapshot {
         peers: Vec::new(),
         media_only_endpoints: merge_v6_endpoints(media_v4, media_v6),
         cdn_endpoints: merge_v6_endpoints(cdn_v4, cdn_v6),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use tdl_core::tdata::{TdataDcOption, TdataMtpConfig, parse_mtp_authorization_body};
+
+    use super::*;
+
+    fn dc_opt(id: i32, flags: u32, ip: &str, port: i32) -> TdataDcOption {
+        TdataDcOption {
+            id,
+            flags,
+            ip: ip.to_string(),
+            port,
+            secret: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn tdata_snapshot_rejects_non_positive_dcs_invalid_addrs_and_unwraps_mapped_v6() {
+        const FLAG_MEDIA_ONLY: u32 = 1 << 1;
+        const FLAG_CDN: u32 = 1 << 3;
+        const FLAG_STATIC: u32 = 1 << 4;
+
+        let mut auth_body = Vec::new();
+        auth_body.extend_from_slice(&tdl_core::tdata::DBI_MTP_AUTHORIZATION.to_be_bytes());
+        auth_body.extend_from_slice(&0u32.to_be_bytes()); // main_length
+        auth_body.extend_from_slice(&12345u32.to_be_bytes()); // user_id
+        auth_body.extend_from_slice(&2i32.to_be_bytes()); // main_dc
+        auth_body.extend_from_slice(&3u32.to_be_bytes()); // 3 keys: dc 2, 0, -2
+        for (dc_id, fill) in [(2i32, 0x22u8), (0, 0x00), (-2, 0xee)] {
+            auth_body.extend_from_slice(&dc_id.to_be_bytes());
+            auth_body.extend_from_slice(&[fill; 256]);
+        }
+        let authorization = parse_mtp_authorization_body(&auth_body).expect("parse auth body");
+
+        let account = TdataAccount {
+            index: 0,
+            file_key: "D877F783D5D3EF8C".to_string(),
+            authorization,
+            config: Some(TdataMtpConfig {
+                dc_options: vec![
+                    // Invalid / non-positive entries must be ignored and never clobber valid ones.
+                    dc_opt(0, FLAG_STATIC, "198.51.100.1", 443),
+                    dc_opt(-2, FLAG_MEDIA_ONLY | FLAG_STATIC, "198.51.100.2", 443),
+                    dc_opt(i32::MIN, FLAG_CDN | FLAG_STATIC, "198.51.100.3", 443),
+                    dc_opt(2, 0, "198.51.100.10", 0),
+                    dc_opt(2, 0, "0.0.0.0", 443),
+                    dc_opt(2, 0, "::ffff:0.0.0.0", 443),
+                    // Valid native IPv6 + IPv4-mapped IPv6 on DC 2: mapped must land in ipv4, not overwrite ipv6.
+                    dc_opt(2, 0, "2001:db8::2", 443),
+                    dc_opt(2, 0, "::ffff:198.51.100.20", 443),
+                    // Static invalid entry must NOT overwrite the valid DC 2 primary endpoint.
+                    dc_opt(2, FLAG_STATIC, "0.0.0.0", 443),
+                    // Media-only & CDN mapped IPv6 must unwrap to IPv4.
+                    dc_opt(2, FLAG_MEDIA_ONLY, "::ffff:198.51.100.21", 443),
+                    dc_opt(203, FLAG_CDN, "::ffff:198.51.100.22", 443),
+                ],
+            }),
+        };
+
+        let snap = tdata_account_to_snapshot(&account);
+        assert!(snap.dc_options.iter().all(|d| d.id > 0));
+        let dc2 = snap
+            .dc_options
+            .iter()
+            .find(|d| d.id == 2)
+            .expect("dc2 present");
+        assert_eq!(
+            dc2.ipv4,
+            "198.51.100.20:443".parse::<SocketAddrV4>().expect("v4")
+        );
+        assert_eq!(
+            dc2.ipv6,
+            "[2001:db8::2]:443".parse::<SocketAddrV6>().expect("v6")
+        );
+        assert!(dc2.auth_key_hex.is_some());
+        assert_eq!(
+            snap.media_only_endpoints.get(&2),
+            Some(&"198.51.100.21:443".parse::<SocketAddr>().expect("m2"))
+        );
+        assert!(!snap.media_only_endpoints.contains_key(&-2));
+        assert_eq!(
+            snap.cdn_endpoints.get(&203),
+            Some(&"198.51.100.22:443".parse::<SocketAddr>().expect("c203"))
+        );
+        assert!(!snap.cdn_endpoints.contains_key(&-203));
+        assert!(!snap.cdn_endpoints.contains_key(&i32::MIN));
+        assert!(!snap.cdn_endpoints.contains_key(&i32::MAX));
     }
 }
