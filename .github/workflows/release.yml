@@ -22,8 +22,20 @@ permissions:
   contents: read
 
 concurrency:
-  group: ${{ github.workflow }}-${{ github.event_name == 'workflow_run' && 'nightly' || github.ref }}
-  cancel-in-progress: ${{ github.event_name == 'workflow_run' }}
+  group: >-
+    ${{ github.workflow }}-${{
+    github.event_name != 'workflow_run' && github.ref ||
+    (github.event.workflow_run.event == 'push' &&
+    github.event.workflow_run.conclusion == 'success' &&
+    github.event.workflow_run.head_branch == 'main' &&
+    github.event.workflow_run.head_repository.full_name == github.repository &&
+    'nightly' || format('ignored-{0}', github.run_id)) }}
+  cancel-in-progress: >-
+    ${{ github.event_name == 'workflow_run' &&
+    github.event.workflow_run.event == 'push' &&
+    github.event.workflow_run.conclusion == 'success' &&
+    github.event.workflow_run.head_branch == 'main' &&
+    github.event.workflow_run.head_repository.full_name == github.repository }}
 
 jobs:
   build:
