@@ -135,6 +135,10 @@ class VirtualScreen:
         self.rows = new_rows
         self._cursor_row = min(self._cursor_row, self.rows - 1)
         self._cursor_col = min(self._cursor_col, self.cols - 1)
+        self._saved_cursor = (
+            min(self._saved_cursor[0], self.rows - 1),
+            min(self._saved_cursor[1], self.cols - 1),
+        )
         self._wrap_pending = False
 
     def feed(self, data: bytes) -> None:
@@ -234,7 +238,9 @@ class VirtualScreen:
             elif ch == "7":
                 self._saved_cursor = (self._cursor_row, self._cursor_col)
             elif ch == "8":
-                self._cursor_row, self._cursor_col = self._saved_cursor
+                self._cursor_row = min(self._saved_cursor[0], self.rows - 1)
+                self._cursor_col = min(self._saved_cursor[1], self.cols - 1)
+                self._wrap_pending = False
             elif ch == "M":
                 if self._cursor_row > 0:
                     self._cursor_row -= 1
@@ -247,6 +253,7 @@ class VirtualScreen:
                 self._alt_active = False
                 self._cursor_row = 0
                 self._cursor_col = 0
+                self._saved_cursor = (0, 0)
                 self._wrap_pending = False
                 self._in_csi = False
                 self._in_osc = False
@@ -395,7 +402,9 @@ class VirtualScreen:
         elif final == "s":
             self._saved_cursor = (self._cursor_row, self._cursor_col)
         elif final == "u":
-            self._cursor_row, self._cursor_col = self._saved_cursor
+            self._cursor_row = min(self._saved_cursor[0], self.rows - 1)
+            self._cursor_col = min(self._saved_cursor[1], self.cols - 1)
+            self._wrap_pending = False
         elif final == "n":
             code = self._parse_params(clean_body, 0)[0]
             if code == 6:

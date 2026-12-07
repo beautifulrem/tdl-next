@@ -104,6 +104,15 @@ def test_pty_resize_cjk_screen_and_termios_check(sandbox) -> None:
     vs.feed(b"\x1b(BHello\x1b)0 \x1b*AWorld\x1b+2!")
     assert vs.text() == "Hello World!"
 
+    # Saved cursor is clamped on resize and reset on ESC c, and restoring clears _wrap_pending.
+    vs2 = VirtualScreen(cols=40, rows=12)
+    vs2.feed(b"\x1b[10;36H\x1b7")
+    vs2.resize(10, 4)
+    vs2.feed(b"\x1b8X\x1b[uY")
+    assert vs2.lines()[3][9] == "Y"
+    vs2.feed(b"\x1b[4;10HZ\x1b[s\x1bc\x1b8A")
+    assert vs2.lines()[0].startswith("A")
+
 
 def _decrypt_tdf_file(path: Path) -> bytes:
     raw = path.read_bytes()
