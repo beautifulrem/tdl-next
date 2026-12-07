@@ -24,7 +24,7 @@ use crate::lanes::MediaLanePool;
 use crate::timeout::with_timeout;
 use crate::types::{CdnRedirectInfo, DownloadChunk, FileHashEntry, FileLocation};
 
-type CdnSenderPoolKey = (i32, SocketAddr, Option<[u8; 32]>);
+type CdnSenderPoolKey = (i32, SocketAddr);
 type CdnSender = Sender<transport::Full, mtp::Encrypted>;
 
 #[derive(Clone)]
@@ -36,6 +36,12 @@ struct CachedCdnAuthKey {
 struct PooledCdnSender {
     generation: u64,
     sender: CdnSender,
+}
+
+struct CdnSenderPool {
+    proxy_url: Option<Zeroizing<String>>,
+    epoch: u64,
+    senders: HashMap<CdnSenderPoolKey, Vec<PooledCdnSender>>,
 }
 
 struct CheckedOutSender {
@@ -60,8 +66,7 @@ pub(crate) struct CdnClient {
     cdn_auth_keys: RwLock<HashMap<i32, CachedCdnAuthKey>>,
     next_auth_key_gen: AtomicU64,
     cdn_init_locks: crate::dc_locks::DcLocks,
-    cdn_senders: Mutex<HashMap<CdnSenderPoolKey, Vec<PooledCdnSender>>>,
-    pool_epoch: AtomicU64,
+    cdn_senders: Mutex<CdnSenderPool>,
     shut_down: AtomicBool,
     cdn_hash_cache: std::sync::Mutex<CdnHashCache>,
 }
@@ -71,6 +76,7 @@ impl CdnClient {
         api_id: i32,
         test_cdn_key: Option<Arc<RsaPublicKeyEntry>>,
         reconnect_timeout: Option<Duration>,
+        proxy_url: Option<Zeroizing<String>>,
     ) -> Self {
         Self {
             api_id,
@@ -80,8 +86,11 @@ impl CdnClient {
             cdn_auth_keys: RwLock::new(HashMap::new()),
             next_auth_key_gen: AtomicU64::new(1),
             cdn_init_locks: crate::dc_locks::DcLocks::new(),
-            cdn_senders: Mutex::new(HashMap::new()),
-            pool_epoch: AtomicU64::new(0),
+            cdn_senders: Mutex::new(CdnSenderPool {
+                proxy_url,
+                epoch: 0,
+                senders: HashMap::new(),
+            }),
             shut_down: AtomicBool::new(false),
             cdn_hash_cache: std::sync::Mutex::new(CdnHashCache::default()),
         }
@@ -96,15 +105,18 @@ impl CdnClient {
         Ok(())
     }
 
-    pub(crate) async fn clear_senders(&self) {
+    pub(crate) async fn set_proxy_url(&self, proxy_url: Option<Zeroizing<String>>) {
         let mut pool = self.cdn_senders.lock().await;
-        self.pool_epoch.fetch_add(1, Ordering::AcqRel);
-        pool.clear();
+        pool.proxy_url = proxy_url;
+        pool.epoch = pool.epoch.wrapping_add(1);
+        pool.senders.clear();
     }
 
     pub(crate) async fn shutdown(&self) {
         self.shut_down.store(true, Ordering::Release);
-        self.clear_senders().await;
+        let mut pool = self.cdn_senders.lock().await;
+        pool.epoch = pool.epoch.wrapping_add(1);
+        pool.senders.clear();
     }
 
     async fn ensure_cdn_keys(
@@ -173,7 +185,7 @@ impl CdnClient {
             keys.remove(&dc_id);
         }
         let mut pool = self.cdn_senders.lock().await;
-        pool.retain(|&(key_dc_id, _, _), senders| {
+        pool.senders.retain(|&(key_dc_id, _), senders| {
             if key_dc_id == dc_id {
                 senders.retain(|s| s.generation != failed_gen);
             }
@@ -242,7 +254,6 @@ impl CdnClient {
         redirect: &CdnRedirectInfo,
         master_dc_id: i32,
         cdn_addr: Option<SocketAddr>,
-        proxy_url: Option<&str>,
         offset: u64,
         limit: i32,
         precise: bool,
@@ -273,13 +284,8 @@ impl CdnClient {
             redirect,
             master_dc_id,
             cdn_addr,
-            proxy_url,
             token_key: Sha256::digest(&redirect.file_token).into(),
-            pool_key: (
-                redirect.dc_id,
-                cdn_addr,
-                proxy_url.map(|url| Sha256::digest(url.as_bytes()).into()),
-            ),
+            pool_key: (redirect.dc_id, cdn_addr),
         };
 
         match ctx.try_fetch(offset, limit).await {
@@ -335,12 +341,10 @@ impl CdnClient {
             return;
         }
         let mut pool = self.cdn_senders.lock().await;
-        if self.shut_down.load(Ordering::Acquire)
-            || self.pool_epoch.load(Ordering::Acquire) != pool_epoch
-        {
+        if self.shut_down.load(Ordering::Acquire) || pool.epoch != pool_epoch {
             return;
         }
-        let entry = pool.entry(pool_key).or_default();
+        let entry = pool.senders.entry(pool_key).or_default();
         if entry.len() < 16 {
             entry.push(PooledCdnSender { generation, sender });
         }
@@ -355,7 +359,6 @@ struct CdnFetchCtx<'a> {
     redirect: &'a CdnRedirectInfo,
     master_dc_id: i32,
     cdn_addr: SocketAddr,
-    proxy_url: Option<&'a str>,
     token_key: [u8; 32],
     pool_key: CdnSenderPoolKey,
 }
@@ -401,17 +404,18 @@ impl CdnFetchCtx<'_> {
         &self,
         force_fresh: &mut bool,
     ) -> Result<CheckedOutSender, ProtocolError> {
-        let (pooled, pool_epoch) = {
+        let (pooled, pool_epoch, proxy_url) = {
             let mut pool = self.client.cdn_senders.lock().await;
             self.client.ensure_open()?;
-            let epoch = self.client.pool_epoch.load(Ordering::Acquire);
+            let epoch = pool.epoch;
+            let proxy_url = pool.proxy_url.clone();
             let sender = if *force_fresh {
                 *force_fresh = false;
                 None
             } else {
-                pool.get_mut(&self.pool_key).and_then(Vec::pop)
+                pool.senders.get_mut(&self.pool_key).and_then(Vec::pop)
             };
-            (sender, epoch)
+            (sender, epoch, proxy_url)
         };
         if let Some(pooled) = pooled {
             return Ok(CheckedOutSender {
@@ -423,6 +427,7 @@ impl CdnFetchCtx<'_> {
         }
 
         let dc_id = self.redirect.dc_id;
+        let proxy_str = proxy_url.as_deref().map(String::as_str);
         let cached_key = self
             .client
             .get_or_generate_auth_key(
@@ -430,11 +435,11 @@ impl CdnFetchCtx<'_> {
                 self.home_dc,
                 dc_id,
                 self.cdn_addr,
-                self.proxy_url,
+                proxy_str,
             )
             .await?;
         self.client.ensure_open()?;
-        let server_addr = make_server_addr(self.cdn_addr, self.proxy_url);
+        let server_addr = make_server_addr(self.cdn_addr, proxy_str);
         let connect_fut = connect_with_auth(transport::Full::new(), server_addr, *cached_key.key);
         let sender = with_timeout(self.client.reconnect_timeout, connect_fut)
             .await
@@ -823,10 +828,10 @@ mod tests {
             conns
         });
 
-        let client = CdnClient::new(12345, None, Some(Duration::from_secs(5)));
+        let client = CdnClient::new(12345, None, Some(Duration::from_secs(5)), None);
         let dc_id = 203;
-        let pool_key: CdnSenderPoolKey = (dc_id, addr, None);
-        let epoch0 = client.pool_epoch.load(Ordering::Acquire);
+        let pool_key: CdnSenderPoolKey = (dc_id, addr);
+        let epoch0 = client.cdn_senders.lock().await.epoch;
 
         let gen1 = client
             .store_auth_key(dc_id, Zeroizing::new([1u8; 256]))
@@ -859,6 +864,7 @@ mod tests {
         {
             let pool = client.cdn_senders.lock().await;
             let senders = pool
+                .senders
                 .get(&pool_key)
                 .expect("gen2 sender must survive gen1 -404");
             assert_eq!(senders.len(), 1);
@@ -870,26 +876,51 @@ mod tests {
             .return_cdn_sender(pool_key, gen1.generation, epoch0, sender_gen1_b)
             .await;
         assert_eq!(
-            client.cdn_senders.lock().await.get(&pool_key).map(Vec::len),
+            client
+                .cdn_senders
+                .lock()
+                .await
+                .senders
+                .get(&pool_key)
+                .map(Vec::len),
             Some(1)
         );
 
-        // clear_senders bumps pool_epoch so in-flight senders from an older epoch are dropped.
-        client.clear_senders().await;
-        assert!(!client.cdn_senders.lock().await.contains_key(&pool_key));
+        // set_proxy_url atomically updates proxy_url, clears senders, and bumps epoch so
+        // in-flight senders from an older epoch are dropped.
+        let next_proxy = Some(Zeroizing::new("socks5://127.0.0.1:1080".to_string()));
+        client.set_proxy_url(next_proxy.clone()).await;
+        {
+            let pool = client.cdn_senders.lock().await;
+            assert!(!pool.senders.contains_key(&pool_key));
+            assert_eq!(pool.proxy_url, next_proxy);
+            assert_eq!(pool.epoch, epoch0 + 1);
+        }
         let stale_epoch_sender = dummy_sender(addr, 2).await;
         client
             .return_cdn_sender(pool_key, gen2.generation, epoch0, stale_epoch_sender)
             .await;
         assert!(
-            !client.cdn_senders.lock().await.contains_key(&pool_key),
-            "stale-epoch sender must not be re-pooled after clear_senders"
+            !client
+                .cdn_senders
+                .lock()
+                .await
+                .senders
+                .contains_key(&pool_key),
+            "stale-epoch sender must not be re-pooled after set_proxy_url"
         );
 
         // Invalidating the current generation removes both the key and its pooled sender.
         client.invalidate_cdn_auth_key(dc_id, gen2.generation).await;
         assert!(!client.cdn_auth_keys.read().await.contains_key(&dc_id));
-        assert!(!client.cdn_senders.lock().await.contains_key(&pool_key));
+        assert!(
+            !client
+                .cdn_senders
+                .lock()
+                .await
+                .senders
+                .contains_key(&pool_key)
+        );
 
         // Shutdown rejects subsequent CDN fetches without dialing.
         client.shutdown().await;

@@ -143,7 +143,12 @@ impl GrammersBackend {
             main.clone(),
             proxy_url.clone(),
         );
-        let cdn_client = CdnClient::new(config.api_id, test_cdn_key, config.reconnect_timeout);
+        let cdn_client = CdnClient::new(
+            config.api_id,
+            test_cdn_key,
+            config.reconnect_timeout,
+            proxy_url.clone(),
+        );
 
         Ok(Self {
             config,
@@ -512,8 +517,8 @@ impl MtprotoBackend for GrammersBackend {
                 ));
             };
             *self.proxy_url.write().await = new_proxy_url.clone();
-            self.lane_pool.set_proxy_url(new_proxy_url).await;
-            self.cdn_client.clear_senders().await;
+            self.lane_pool.set_proxy_url(new_proxy_url.clone()).await;
+            self.cdn_client.set_proxy_url(new_proxy_url).await;
             self.missing_cdn_dcs
                 .lock()
                 .unwrap_or_else(|p| p.into_inner())

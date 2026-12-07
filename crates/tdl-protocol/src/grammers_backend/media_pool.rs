@@ -127,7 +127,6 @@ impl MediaPool for GrammersBackend {
                 .unwrap_or_else(|p| p.into_inner())
                 .insert(redirect.dc_id);
         }
-        let proxy_url = self.proxy_url.read().await.clone();
         self.cdn_client
             .fetch_cdn_chunk_with_fallback(
                 &self.main,
@@ -136,7 +135,6 @@ impl MediaPool for GrammersBackend {
                 redirect,
                 master_dc_id,
                 cdn_addr,
-                proxy_url.as_deref().map(String::as_str),
                 offset,
                 limit,
                 precise,
