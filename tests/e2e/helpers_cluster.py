@@ -393,10 +393,11 @@ class ServeHandle:
         self.stdout_text = stdout_buf.decode("utf-8", errors="replace")
         self.stderr_text = stderr_buf.decode("utf-8", errors="replace")
 
-        if not port_open:
+        if not port_open or self.token is None:
             self.close()
             raise TimeoutError(
-                f"ServeHandle timed out waiting for 127.0.0.1:{self.port} after {self.startup_timeout}s\n"
+                f"ServeHandle timed out waiting for 127.0.0.1:{self.port} after {self.startup_timeout}s "
+                f"(port_open={port_open}, token_parsed={self.token is not None})\n"
                 f"stdout:\n{self.stdout_text}\nstderr:\n{self.stderr_text}"
             )
         return self

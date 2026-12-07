@@ -18,7 +18,6 @@ from harness._mock_dc_models import (
     _ControlHttpClient,
     _decode_bytes,
     _encode_b64,
-    _HttpStatusError,
     _TrackedList,
 )
 
@@ -39,7 +38,7 @@ class _SentMediaProxy(list[dict[str, Any]]):
         self._state = state
 
     def clear(self) -> None:
-        self._state._http.post("/v1/sent/clear", {})
+        self._state._http.post("/v1/sent/clear", {"kind": "sent_media"})
         super().clear()
 
 
@@ -49,13 +48,7 @@ class _ForwardedMessagesProxy(list[dict[str, Any]]):
         self._state = state
 
     def clear(self) -> None:
-        try:
-            self._state._http.post("/v1/forwarded/clear", {})
-        except _HttpStatusError as exc:
-            if exc.status in (404, 405):
-                self._state._http.post("/v1/sent/clear", {})
-            else:
-                raise
+        self._state._http.post("/v1/forwarded/clear", {})
         super().clear()
 
 

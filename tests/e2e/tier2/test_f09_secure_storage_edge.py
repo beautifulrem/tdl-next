@@ -63,6 +63,21 @@ def test_f09_t2_loose_umask_does_not_leak_world_readable_secrets(
                     assert (p.stat().st_mode & 0o077) == 0, f"World/group readable file: {p}"
 
 
+def _find_vault_files(sandbox: Sandbox, names: frozenset[str]) -> list[Path]:
+    found: list[Path] = []
+    for root in (
+        sandbox.xdg_data,
+        sandbox.xdg_config,
+        sandbox.xdg_state,
+        sandbox.home / ".tdl-next",
+    ):
+        if root.exists():
+            for p in root.rglob("*"):
+                if p.name in names and p.is_file() and not p.is_symlink() and p not in found:
+                    found.append(p)
+    return found
+
+
 def test_f09_t2_rejects_or_warns_symlink_credential_file(
     runner: TdlRunner,
     sandbox: Sandbox,
@@ -70,7 +85,8 @@ def test_f09_t2_rejects_or_warns_symlink_credential_file(
     outside_target = sandbox.workdir / "outside_target.txt"
     outside_target.write_bytes(b"DO_NOT_OVERWRITE_SECRET")
 
-    # Materialize storage paths and a native backup first, then replace DB/credential files with symlinks
+    # Materialize storage paths and a native backup first, then replace vault files with symlinks
+    # while leaving tdln.sqlite intact so SecretStore symlink rejection is exercised end-to-end.
     backup = sandbox.workdir / "sym_recover.backup.tdln"
     with MultiDcMockCluster() as cluster:
         bootstrap_authenticated_cluster(runner, cluster, pty=True)
@@ -79,15 +95,10 @@ def test_f09_t2_rejects_or_warns_symlink_credential_file(
             env=sandbox.env(),
         ).assert_ok()
 
-    targets = find_sqlite_dbs(sandbox)
-    for root in (sandbox.xdg_data, sandbox.xdg_config, sandbox.xdg_state):
-        if root.exists():
-            for p in root.rglob("*"):
-                if p.is_file() and not p.is_symlink() and p not in targets:
-                    targets.append(p)
-    assert targets
+    vault_targets = _find_vault_files(sandbox, frozenset({"vault.enc", "vault.key", "vault.lock"}))
+    assert vault_targets, "Expected encrypted vault files under sandbox data directory"
 
-    for path in targets:
+    for path in vault_targets:
         path.unlink()
         os.symlink(outside_target, path)
 
@@ -96,9 +107,13 @@ def test_f09_t2_rejects_or_warns_symlink_credential_file(
         env=sandbox.env(),
         input_text="",
     )
-    assert "panicked at" not in (rec_res.stdout + rec_res.stderr).lower()
+    rec_combined = (rec_res.stdout + rec_res.stderr).lower()
+    assert "panicked at" not in rec_combined
     assert rec_res.returncode != 0, (
-        f"Expected recover over symlinked credential storage to fail, got rc=0:\n{rec_res.stdout}"
+        f"Expected recover over symlinked credential vault to fail, got rc=0:\n{rec_res.stdout}"
+    )
+    assert any(w in rec_combined for w in ("symlink", "unsafe", "vault")), (
+        f"Expected SecretStore symlink rejection diagnostic, got:\n{rec_combined}"
     )
 
     acc_res = runner.run(
@@ -106,9 +121,28 @@ def test_f09_t2_rejects_or_warns_symlink_credential_file(
         env=sandbox.env(),
         input_text="",
     )
+    acc_combined = (acc_res.stdout + acc_res.stderr).lower()
     assert acc_res.returncode != 0
-    assert "panicked at" not in (acc_res.stdout + acc_res.stderr).lower()
+    assert "panicked at" not in acc_combined
+    assert any(w in acc_combined for w in ("symlink", "unsafe", "vault")), (
+        f"Expected SecretStore symlink rejection diagnostic, got:\n{acc_combined}"
+    )
+    assert outside_target.read_bytes() == b"DO_NOT_OVERWRITE_SECRET"
 
+    # Also verify symlinked SQLite database files are rejected without touching the target.
+    db_targets = find_sqlite_dbs(sandbox)
+    assert db_targets
+    for db_path in db_targets:
+        db_path.unlink()
+        os.symlink(outside_target, db_path)
+
+    db_acc_res = runner.run(
+        ["account", "ls", "--json"],
+        env=sandbox.env(),
+        input_text="",
+    )
+    assert db_acc_res.returncode != 0
+    assert "panicked at" not in (db_acc_res.stdout + db_acc_res.stderr).lower()
     assert outside_target.read_bytes() == b"DO_NOT_OVERWRITE_SECRET"
 
 
@@ -120,14 +154,11 @@ def test_f09_t2_corrupted_credential_fallback_file_fails_closed(
         bootstrap_authenticated_cluster(runner, cluster, ns="bad_cred", pty=True)
         env = cluster.dc_map_env()
 
-        storage_files: list[Path] = []
-        for root in (sandbox.xdg_data, sandbox.xdg_config, sandbox.xdg_state, sandbox.home / ".tdl-next"):
-            if root.exists():
-                storage_files.extend(
-                    p for p in root.rglob("*") if p.is_file() and not p.is_symlink()
-                )
-        assert storage_files
-        for fpath in storage_files:
+        # Corrupt only the encrypted credential vault files (leaving tdln.sqlite intact)
+        # so SecretStore decryption fails closed rather than short-circuiting in SQLite open.
+        vault_files = _find_vault_files(sandbox, frozenset({"vault.enc", "vault.key"}))
+        assert vault_files, "Expected vault.enc/vault.key under sandbox data directory"
+        for fpath in vault_files:
             fpath.chmod(0o600)
             fpath.write_bytes(b"\x00\xffcorrupt_cipher_payload")
 
@@ -143,18 +174,13 @@ def test_f09_t2_corrupted_credential_fallback_file_fails_closed(
         assert any(
             w in combined
             for w in (
+                "vault",
                 "corrupt",
-                "storage",
-                "sqlite",
                 "decrypt",
-                "auth",
-                "session",
-                "login",
-                "database",
-                "invalid",
-                "error",
+                "authentication failed",
+                "secret",
             )
-        ), f"Expected storage/auth/corrupt failure message, got:\n{combined}"
+        ), f"Expected SecretStore vault corruption failure message, got:\n{combined}"
 
 
 def test_f09_t2_read_only_storage_dir_returns_explicit_error(

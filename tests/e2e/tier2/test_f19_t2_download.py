@@ -186,7 +186,7 @@ def test_f19_t2_template_path_traversal_and_symlink_escape_blocked(
         )
 
         for template in ("../../{{ .FileName }}", "escape_link/pwned.bin"):
-            runner.run(
+            res = runner.run(
                 [
                     "dl",
                     "-u",
@@ -199,11 +199,16 @@ def test_f19_t2_template_path_traversal_and_symlink_escape_blocked(
                 env=env,
                 timeout=15.0,
             )
+            assert res.returncode != 0, (
+                f"Expected traversal/symlink template {template!r} to fail, got rc=0:\n{res.stdout}\n{res.stderr}"
+            )
+            assert "panicked at" not in (res.stdout + res.stderr).lower()
 
         assert secret_file.read_bytes() == b"OUTSIDE_SECRET_DO_NOT_OVERWRITE"
         assert not (sandbox.workdir / "evil.bin").exists()
         assert not (secret_file.parent / "pwned.bin").exists()
         assert not (secret_file.parent / "evil.bin").exists()
+        assert not non_part_files(out_dir, recursive=True)
 
 
 def test_f19_t2_sigkill_continue_and_restart_resume(
