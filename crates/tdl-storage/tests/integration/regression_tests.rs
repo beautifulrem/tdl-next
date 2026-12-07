@@ -766,6 +766,72 @@ async fn purge_namespace_and_user_switch_clean_namespace_app_metadata() {
         None,
         "switching Telegram user inside a namespace must clear upload_idem records"
     );
+    assert_eq!(
+        storage
+            .get_app_metadata(&format!("upload_state:{}", task_b.id))
+            .await
+            .expect("get"),
+        None,
+        "switching Telegram user inside a namespace must clear auth_key-scoped upload_state"
+    );
+
+    // Re-seed metadata under user 2002, then import a secretless backup with user_id = None:
+    // both upload_idem and upload_state must be purged.
+    storage
+        .save_app_metadata("upload_idem:work_2:user2002", "{\"completed\":true}", 1002)
+        .await
+        .expect("reseed idem");
+    storage
+        .save_app_metadata(&format!("upload_state:{}", task_b.id), "{}", 1002)
+        .await
+        .expect("reseed state");
+    let src_dir = tempdir().expect("src_dir");
+    let src_storage = StorageHandle::open_in_dir(src_dir.path())
+        .await
+        .expect("src storage");
+    let src_secrets = SecretStore::open(src_dir.path(), SecretBackendMode::EncryptedFileOnly)
+        .expect("src secrets");
+    src_storage
+        .upsert_peers(
+            &ns_b,
+            vec![CachedPeerRecord {
+                kind: PeerIdKind::User,
+                id: 55,
+                access_hash: Some(1),
+                bot: None,
+                is_self: None,
+                username: None,
+                title: None,
+                phone: None,
+                contacts_hash: None,
+            }],
+            1002,
+        )
+        .await
+        .expect("seed secretless ns");
+    let bundle = BackupManager::export_bundle(&src_storage, &src_secrets)
+        .await
+        .expect("export secretless");
+    src_storage.shutdown().await.expect("shutdown src");
+    BackupManager::import_bundle(&storage, &secrets, &bundle, 1003)
+        .await
+        .expect("import secretless");
+    assert_eq!(
+        storage
+            .get_app_metadata("upload_idem:work_2:user2002")
+            .await
+            .expect("get"),
+        None,
+        "secretless backup import with user_id=None must clear previous user's upload_idem"
+    );
+    assert_eq!(
+        storage
+            .get_app_metadata(&format!("upload_state:{}", task_b.id))
+            .await
+            .expect("get"),
+        None,
+        "secretless backup import removing credentials must clear upload_state"
+    );
 
     storage.shutdown().await.expect("shutdown");
 }

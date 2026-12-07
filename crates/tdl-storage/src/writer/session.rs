@@ -1,6 +1,6 @@
 use std::sync::atomic::AtomicU64;
 
-use rusqlite::{Connection, OptionalExtension, params};
+use rusqlite::{Connection, params};
 use tdl_core::{Namespace, TransferId};
 use tdl_protocol::SnapshotUpdatesState;
 
@@ -62,6 +62,28 @@ fn delete_namespace_upload_idem_in_tx(tx: &Connection, ns: &Namespace) -> Result
     let upper = format!("upload_idem:{};", ns.as_str());
     let mut stmt = tx.prepare_cached("DELETE FROM app_metadata WHERE key >= ?1 AND key < ?2;")?;
     stmt.execute(params![lower, upper])?;
+    Ok(())
+}
+
+fn delete_namespace_upload_state_in_tx(
+    tx: &Connection,
+    ns: &Namespace,
+) -> Result<(), StorageError> {
+    let mut upload_ids: Vec<String> = Vec::new();
+    {
+        let mut stmt =
+            tx.prepare_cached("SELECT id FROM tasks WHERE namespace = ?1 AND kind = 'upload';")?;
+        let rows = stmt.query_map(params![ns.as_str()], |row| row.get::<_, String>(0))?;
+        for r in rows {
+            upload_ids.push(r?);
+        }
+    }
+    if !upload_ids.is_empty() {
+        let mut del = tx.prepare_cached("DELETE FROM app_metadata WHERE key = ?1;")?;
+        for id in upload_ids {
+            del.execute(params![format!("upload_state:{id}")])?;
+        }
+    }
     Ok(())
 }
 
@@ -301,10 +323,14 @@ fn save_session_split_in_tx(
 ) -> Result<(), StorageError> {
     let existing = query_namespace(tx, ns.as_str())?;
 
-    let (rec, purge_stale_peers, purge_upload_idem) = match existing {
+    let (rec, purge_stale_peers, purge_upload_idem, purge_upload_state) = match existing {
         Some(prev) => {
             let user_changed = session.user_id.is_some() && prev.user_id != session.user_id;
             let switched_account = prev.user_id.is_some() && user_changed;
+            let purge_idem = switched_account
+                || (session.overwrite_profile_fields
+                    && (prev.user_id.is_none() || prev.user_id != session.user_id));
+            let purge_state = purge_idem || session.overwrite_profile_fields;
             let (username, first_name, last_name, is_bot) = if session.overwrite_profile_fields {
                 (
                     session.username.clone(),
@@ -337,7 +363,8 @@ fn save_session_split_in_tx(
                     updated_at_ms: now_ms,
                 },
                 user_changed || session.overwrite_profile_fields,
-                switched_account,
+                purge_idem,
+                purge_state,
             )
         }
         None => {
@@ -354,7 +381,7 @@ fn save_session_split_in_tx(
             rec.last_name = session.last_name.clone();
             rec.is_bot = session.is_bot;
             rec.secret_ref = Some(session.secret_ref.clone());
-            (rec, false, false)
+            (rec, false, false, false)
         }
     };
 
@@ -366,6 +393,9 @@ fn save_session_split_in_tx(
     }
     if purge_upload_idem {
         delete_namespace_upload_idem_in_tx(tx, ns)?;
+    }
+    if purge_upload_state {
+        delete_namespace_upload_state_in_tx(tx, ns)?;
     }
     upsert_peers_in_tx(tx, ns, peers, now_ms)?;
     Ok(())
@@ -403,16 +433,17 @@ pub(crate) fn import_prepared_tx(
                     updates_state,
                 } => {
                     let ns = &record.namespace;
-                    let existing_created_at: Option<i64> = tx
-                        .prepare_cached(
-                            "SELECT created_at_ms FROM namespaces WHERE namespace = ?1;",
-                        )?
-                        .query_row(params![ns.as_str()], |r| r.get(0))
-                        .optional()?;
-                    record.created_at_ms = existing_created_at.unwrap_or(now_ms);
+                    let existing = query_namespace(tx, ns.as_str())?;
+                    record.created_at_ms = existing.as_ref().map_or(now_ms, |p| p.created_at_ms);
                     upsert_namespace_profile_in_tx(tx, &record)?;
                     save_dc_endpoints_in_tx(tx, ns, &dc_endpoints, now_ms)?;
                     delete_peers_in_tx(tx, ns)?;
+                    if let Some(prev) = existing {
+                        delete_namespace_upload_state_in_tx(tx, ns)?;
+                        if prev.user_id.is_none() || prev.user_id != record.user_id {
+                            delete_namespace_upload_idem_in_tx(tx, ns)?;
+                        }
+                    }
                     upsert_peers_in_tx(tx, ns, &peers, now_ms)?;
                     if let Some(ref state) = updates_state {
                         save_updates_state_in_tx(tx, ns, state, now_ms)?;
