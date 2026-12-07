@@ -2,9 +2,11 @@
 
 from __future__ import annotations
 
+import contextlib
 import os
 import re
 import signal
+import subprocess
 import time
 from pathlib import Path
 from typing import TYPE_CHECKING
@@ -55,20 +57,31 @@ def test_backup_encrypt_sigterm_at_prompt_exits_143(
         prefix = _read_stderr_until(proc, b"passphrase", timeout=10.0)
         # Keep stdin open until the process handles SIGTERM so proc.communicate()
         # does not race an EOF on the stdin pipe against signal delivery.
-        os.killpg(proc.pid, signal.SIGTERM)
+        try:
+            os.killpg(proc.pid, signal.SIGTERM)
+        except ProcessLookupError:
+            pass
+        except PermissionError:
+            with contextlib.suppress(ProcessLookupError):
+                proc.send_signal(signal.SIGTERM)
         rc = proc.wait(timeout=10.0)
         stderr_rest = proc.stderr.read() if proc.stderr is not None else b""
         stderr_text = (prefix + stderr_rest).decode("utf-8", errors="replace")
     finally:
-        if proc.stdin is not None:
-            proc.stdin.close()
-        if proc.stdout is not None:
-            proc.stdout.close()
-        if proc.stderr is not None:
-            proc.stderr.close()
+        for stream in (proc.stdin, proc.stdout, proc.stderr):
+            if stream is not None:
+                with contextlib.suppress(OSError):
+                    stream.close()
         if proc.poll() is None:
-            os.killpg(proc.pid, signal.SIGKILL)
-            proc.wait(timeout=5.0)
+            try:
+                os.killpg(proc.pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+            except PermissionError:
+                with contextlib.suppress(ProcessLookupError):
+                    proc.kill()
+            with contextlib.suppress(subprocess.TimeoutExpired):
+                proc.wait(timeout=5.0)
     assert rc == 143, f"expected rc 143, got {rc}; stderr={stderr_text!r}"
     assert "interrupted by signal" in stderr_text.lower()
     assert not out_file.exists()
