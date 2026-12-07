@@ -24,7 +24,7 @@ pub struct PeerRefData {
 }
 
 /// Extracted `DcOption` entry from `help.getConfig`.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct DcOptionInfo {
     pub id: i32,
     pub addr: SocketAddr,

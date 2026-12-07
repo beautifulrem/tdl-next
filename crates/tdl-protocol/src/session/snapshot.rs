@@ -8,7 +8,10 @@ use grammers_session::types::{ChannelState, DcOption, PeerAuth, PeerInfo, Update
 use serde::{Deserialize, Serialize};
 use zeroize::Zeroize;
 
-use super::{TdlSession, TdlSessionInner, is_valid_v4, is_valid_v6, sync_ipv4_mapped_fallback};
+use super::{
+    TdlSession, TdlSessionInner, is_valid_v4, is_valid_v6, normalize_socket_addr,
+    sync_ipv4_mapped_fallback,
+};
 use crate::types::PeerIdKind;
 
 /// Serializable DC entry inside [`SessionSnapshot`].
@@ -85,13 +88,26 @@ fn unpack_dual_stack_endpoints(
 ) -> (HashMap<i32, SocketAddr>, HashMap<i32, SocketAddr>) {
     let mut v4 = HashMap::new();
     let mut v6 = HashMap::new();
-    for (dc_id, addr) in packed {
+    let mut mapped_v4 = Vec::new();
+    for (dc_id, raw_addr) in packed {
+        let Some(addr) = normalize_socket_addr(raw_addr) else {
+            continue;
+        };
         let real_dc = dc_id.saturating_abs();
-        if addr.is_ipv6() {
-            v6.insert(real_dc, addr);
-        } else {
-            v4.insert(real_dc, addr);
+        match (raw_addr, addr) {
+            (_, SocketAddr::V6(_)) => {
+                v6.insert(real_dc, addr);
+            }
+            (SocketAddr::V4(_), SocketAddr::V4(_)) => {
+                v4.insert(real_dc, addr);
+            }
+            (SocketAddr::V6(_), SocketAddr::V4(_)) => {
+                mapped_v4.push((real_dc, addr));
+            }
         }
+    }
+    for (real_dc, addr) in mapped_v4 {
+        v4.entry(real_dc).or_insert(addr);
     }
     (v4, v6)
 }

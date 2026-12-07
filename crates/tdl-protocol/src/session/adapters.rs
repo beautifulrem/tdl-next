@@ -602,4 +602,128 @@ mod tests {
         );
         assert_eq!(table.cdn_addr(203, false), Some(new_cdn));
     }
+
+    #[test]
+    fn normalizes_ipv4_mapped_and_rejects_invalid_dc_endpoints_everywhere() {
+        let session = TdlSession::new(2);
+        let real_v6: SocketAddr = "[2001:db8::7]:443".parse().expect("real v6");
+        let mapped_primary: SocketAddr = "[::ffff:198.51.100.6]:443".parse().expect("mapped p");
+        let plain_primary: SocketAddr = "198.51.100.6:443".parse().expect("plain p");
+        let mapped_dual: SocketAddr = "[::ffff:198.51.100.7]:443".parse().expect("mapped d");
+        let plain_dual: SocketAddr = "198.51.100.7:443".parse().expect("plain d");
+        let mapped_media: SocketAddr = "[::ffff:198.51.100.8]:443".parse().expect("mapped m");
+        let plain_media: SocketAddr = "198.51.100.8:443".parse().expect("plain m");
+        let mapped_cdn: SocketAddr = "[::ffff:198.51.100.9]:443".parse().expect("mapped c");
+        let plain_cdn: SocketAddr = "198.51.100.9:443".parse().expect("plain c");
+
+        // Seed native IPv6 on DC 7 first; a subsequent mapped IPv4 must update ipv4, not clobber native ipv6.
+        session.absorb_dc_options(&[super::super::DcOptionInfo {
+            id: 7,
+            addr: real_v6,
+            media_only: false,
+            tcpo_only: false,
+            cdn: false,
+            is_static: true,
+        }]);
+        session.absorb_dc_options(&[
+            super::super::DcOptionInfo {
+                id: 6,
+                addr: mapped_primary,
+                media_only: false,
+                tcpo_only: false,
+                cdn: false,
+                is_static: false,
+            },
+            super::super::DcOptionInfo {
+                id: 7,
+                addr: mapped_dual,
+                media_only: false,
+                tcpo_only: false,
+                cdn: false,
+                is_static: false,
+            },
+            super::super::DcOptionInfo {
+                id: 6,
+                addr: mapped_media,
+                media_only: true,
+                tcpo_only: false,
+                cdn: false,
+                is_static: false,
+            },
+            super::super::DcOptionInfo {
+                id: 204,
+                addr: mapped_cdn,
+                media_only: false,
+                tcpo_only: false,
+                cdn: true,
+                is_static: false,
+            },
+            // Invalid port-0/unspecified options must be ignored.
+            super::super::DcOptionInfo {
+                id: 6,
+                addr: "0.0.0.0:0".parse().expect("zero v4"),
+                media_only: true,
+                tcpo_only: false,
+                cdn: false,
+                is_static: true,
+            },
+        ]);
+
+        assert!(session.has_dc_endpoint(6, false));
+        let table = session.dc_endpoint_table();
+        assert_eq!(table.primary_addr(6, false), Some(plain_primary));
+        assert!(!table.primary_v6.contains_key(&6));
+        assert_eq!(table.primary_addr(7, false), Some(plain_dual));
+        assert_eq!(table.primary_addr(7, true), Some(real_v6));
+        assert_eq!(
+            table.preferred_media_addr(6, false),
+            Some((plain_media, true))
+        );
+        assert!(!table.media_only_v6.contains_key(&6));
+        assert_eq!(table.cdn_addr(204, false), Some(plain_cdn));
+        assert!(!table.cdn_v6.contains_key(&204));
+
+        // Direct set_dc_endpoint rejects invalid media_only/cdn addrs and unwraps mapped IPv6.
+        session.set_dc_endpoint(4, "0.0.0.0:0".parse().expect("zero"), None, true, false);
+        session.set_dc_endpoint(4, "[::]:0".parse().expect("zero6"), None, true, false);
+        session.set_dc_endpoint(
+            205,
+            "[::ffff:0.0.0.0]:443".parse().expect("z"),
+            None,
+            false,
+            true,
+        );
+        session.set_dc_endpoint(205, mapped_cdn, None, false, true);
+        let t2 = session.dc_endpoint_table();
+        assert!(!t2.media_only_v4.contains_key(&4));
+        assert!(!t2.media_only_v6.contains_key(&4));
+        assert_eq!(t2.cdn_addr(205, false), Some(plain_cdn));
+        assert!(!t2.cdn_v6.contains_key(&205));
+
+        // Snapshot deserialization drops invalid media_only/cdn entries and prefers direct V4 over mapped V6.
+        let mut snap = session.export_snapshot();
+        snap.media_only_endpoints
+            .insert(2, "0.0.0.0:0".parse().expect("zero"));
+        snap.media_only_endpoints
+            .insert(-2, "[::]:0".parse().expect("zero6"));
+        let direct_v4: SocketAddr = "198.51.100.20:443".parse().expect("direct v4");
+        snap.media_only_endpoints.insert(8, direct_v4);
+        snap.media_only_endpoints
+            .insert(-8, "[::ffff:198.51.100.21]:443".parse().expect("mapped v4"));
+        snap.cdn_endpoints.insert(
+            206,
+            "[::ffff:198.51.100.22]:443".parse().expect("mapped cdn"),
+        );
+        let restored = TdlSession::from_snapshot(snap);
+        let t3 = restored.dc_endpoint_table();
+        assert!(!t3.media_only_v4.contains_key(&2));
+        assert!(!t3.media_only_v6.contains_key(&2));
+        assert_eq!(t3.preferred_media_addr(8, false), Some((direct_v4, true)));
+        assert!(!t3.media_only_v6.contains_key(&8));
+        assert_eq!(
+            t3.cdn_addr(206, false),
+            Some("198.51.100.22:443".parse().expect("plain cdn 206"))
+        );
+        assert!(!t3.cdn_v6.contains_key(&206));
+    }
 }

@@ -115,6 +115,9 @@ impl TdlSession {
     ) {
         let mut guard = self.write_state();
         if cdn {
+            let Some(addr) = normalize_socket_addr(addr) else {
+                return;
+            };
             if addr.is_ipv6() {
                 guard.cdn_v6.insert(dc_id, addr);
             } else {
@@ -123,10 +126,12 @@ impl TdlSession {
             return;
         }
         if media_only {
-            if addr.is_ipv6() {
-                guard.media_only_v6.insert(dc_id, addr);
-            } else {
-                guard.media_only_v4.insert(dc_id, addr);
+            if let Some(addr) = normalize_socket_addr(addr) {
+                if addr.is_ipv6() {
+                    guard.media_only_v6.insert(dc_id, addr);
+                } else {
+                    guard.media_only_v4.insert(dc_id, addr);
+                }
             }
             if let Some(key) = auth_key {
                 guard.media_only_auth_keys.insert(dc_id, key);
@@ -372,12 +377,16 @@ impl TdlSession {
         let mut media_only_v4 = HashMap::new();
         let mut media_only_v6 = HashMap::new();
         for opt in parsed.iter().filter(|opt| !opt.tcpo_only) {
-            if opt.cdn {
-                opt.record_addr(&mut cdn_v4, &mut cdn_v6);
-            } else if opt.media_only {
-                opt.record_addr(&mut media_only_v4, &mut media_only_v6);
-            } else if !inner.endpoint_overrides.contains_key(&opt.id) {
-                opt.record_addr(&mut primary_v4, &mut primary_v6);
+            let Some(addr) = normalize_socket_addr(opt.addr) else {
+                continue;
+            };
+            let normalized = DcOptionInfo { addr, ..*opt };
+            if normalized.cdn {
+                normalized.record_addr(&mut cdn_v4, &mut cdn_v6);
+            } else if normalized.media_only {
+                normalized.record_addr(&mut media_only_v4, &mut media_only_v6);
+            } else if !inner.endpoint_overrides.contains_key(&normalized.id) {
+                normalized.record_addr(&mut primary_v4, &mut primary_v6);
             }
         }
         inner.cdn_v4.extend(cdn_v4);
@@ -430,13 +439,11 @@ pub(crate) fn extract_dc_options(config: &tl::types::Config) -> Vec<DcOptionInfo
     for tl::enums::DcOption::Option(opt) in &config.dc_options {
         if let Ok(ip) = opt.ip_address.parse::<IpAddr>()
             && let Ok(port) = u16::try_from(opt.port)
-            && port != 0
-            && !ip.is_unspecified()
-            && !matches!(ip, IpAddr::V6(v6) if v6.to_ipv4_mapped().is_some_and(|v4| v4.is_unspecified()))
+            && let Some(addr) = normalize_socket_addr(SocketAddr::new(ip, port))
         {
             out.push(DcOptionInfo {
                 id: opt.id,
-                addr: SocketAddr::new(ip, port),
+                addr,
                 media_only: opt.media_only,
                 tcpo_only: opt.tcpo_only,
                 cdn: opt.cdn,
@@ -445,6 +452,24 @@ pub(crate) fn extract_dc_options(config: &tl::types::Config) -> Vec<DcOptionInfo
         }
     }
     out
+}
+
+/// Validates a DC socket address (non-zero port, non-unspecified IP) and unwraps IPv4-mapped IPv6
+/// (`::ffff:a.b.c.d`) to plain `SocketAddr::V4` so IPv4 endpoints never land in `*_v6` tables.
+pub(super) fn normalize_socket_addr(addr: SocketAddr) -> Option<SocketAddr> {
+    match addr {
+        SocketAddr::V4(v4) => is_valid_v4(v4).then_some(SocketAddr::V4(v4)),
+        SocketAddr::V6(v6) => {
+            if !is_valid_v6(v6) {
+                return None;
+            }
+            if let Some(v4_ip) = v6.ip().to_ipv4_mapped() {
+                Some(SocketAddr::V4(SocketAddrV4::new(v4_ip, v6.port())))
+            } else {
+                Some(SocketAddr::V6(v6))
+            }
+        }
+    }
 }
 
 pub(super) fn is_valid_v4(addr: SocketAddrV4) -> bool {
