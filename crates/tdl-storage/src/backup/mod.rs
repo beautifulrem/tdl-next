@@ -140,7 +140,7 @@ impl BackupManager {
         let rt = tokio::runtime::Handle::current();
         let (namespaces, mut creds_by_ns) = run_secret_blocking(move || {
             let sec = secrets_export.lock_shared()?;
-            let namespaces = rt.block_on(storage.read_snapshot(|conn| {
+            let namespaces = storage.read_snapshot_blocking(&rt, |conn| {
                 let mut rows = Vec::new();
                 for record in query_all_namespaces(conn)? {
                     let ns = record.namespace.to_string();
@@ -150,7 +150,7 @@ impl BackupManager {
                     rows.push((record, dc_endpoints, updates_state, peers));
                 }
                 Ok(rows)
-            }))?;
+            })?;
             let mut loaded = BTreeMap::new();
             for (record, ..) in &namespaces {
                 match sec.load_account(&record.namespace) {

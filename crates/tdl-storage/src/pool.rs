@@ -1,8 +1,8 @@
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
 use rusqlite::Connection;
-use tokio::sync::Semaphore;
+use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 
 use crate::error::StorageError;
 use crate::migrations::open_reader_connection;
@@ -30,6 +30,46 @@ impl WalReadPool {
         })
     }
 
+    fn run_with_permit<F, T>(
+        db_path: &Path,
+        idle: &Mutex<Vec<Connection>>,
+        sem: &Semaphore,
+        max_conns: usize,
+        _permit: OwnedSemaphorePermit,
+        f: F,
+    ) -> Result<T, StorageError>
+    where
+        F: FnOnce(&Connection) -> Result<T, StorageError>,
+    {
+        let conn = {
+            let mut guard = idle.lock().unwrap_or_else(|p| p.into_inner());
+            guard.pop()
+        };
+        let conn = match conn {
+            Some(c) => c,
+            None => open_reader_connection(db_path)?,
+        };
+
+        let res = f(&conn);
+
+        // Never return a reader connection with an open transaction/snapshot to the idle pool,
+        // since a pinned WAL read snapshot blocks `PRAGMA wal_checkpoint(TRUNCATE)`.
+        let healthy = if !conn.is_autocommit() {
+            tracing::warn!("rolling back uncommitted transaction on pooled WAL reader connection");
+            conn.execute_batch("ROLLBACK;").is_ok() && conn.is_autocommit()
+        } else {
+            true
+        };
+
+        if healthy && !sem.is_closed() && !matches!(res, Err(StorageError::DatabaseCorrupted(_))) {
+            let mut guard = idle.lock().unwrap_or_else(|p| p.into_inner());
+            if guard.len() < max_conns {
+                guard.push(conn);
+            }
+        }
+        res
+    }
+
     pub(crate) async fn query<F, T>(&self, f: F) -> Result<T, StorageError>
     where
         F: FnOnce(&Connection) -> Result<T, StorageError> + Send + 'static,
@@ -47,42 +87,33 @@ impl WalReadPool {
         let max_conns = self.max_conns;
 
         tokio::task::spawn_blocking(move || {
-            let _permit = permit;
-            let conn = {
-                let mut guard = idle.lock().unwrap_or_else(|p| p.into_inner());
-                guard.pop()
-            };
-            let conn = match conn {
-                Some(c) => c,
-                None => open_reader_connection(&db_path)?,
-            };
-
-            let res = f(&conn);
-
-            // Never return a reader connection with an open transaction/snapshot to the idle pool,
-            // since a pinned WAL read snapshot blocks `PRAGMA wal_checkpoint(TRUNCATE)`.
-            let healthy = if !conn.is_autocommit() {
-                tracing::warn!(
-                    "rolling back uncommitted transaction on pooled WAL reader connection"
-                );
-                conn.execute_batch("ROLLBACK;").is_ok() && conn.is_autocommit()
-            } else {
-                true
-            };
-
-            if healthy
-                && !sem.is_closed()
-                && !matches!(res, Err(StorageError::DatabaseCorrupted(_)))
-            {
-                let mut guard = idle.lock().unwrap_or_else(|p| p.into_inner());
-                if guard.len() < max_conns {
-                    guard.push(conn);
-                }
-            }
-            res
+            Self::run_with_permit(&db_path, &idle, &sem, max_conns, permit, f)
         })
         .await
         .map_err(|e| StorageError::Sqlite(format!("read task panicked: {e}")))?
+    }
+
+    /// Runs `f` directly on the caller's existing blocking thread so callers already inside
+    /// `spawn_blocking` (e.g. holding `SecretStore` guards) never deadlock on nested blocking work.
+    pub(crate) fn query_blocking<F, T>(
+        &self,
+        rt: &tokio::runtime::Handle,
+        f: F,
+    ) -> Result<T, StorageError>
+    where
+        F: FnOnce(&Connection) -> Result<T, StorageError>,
+    {
+        let permit = rt
+            .block_on(self.semaphore.clone().acquire_owned())
+            .map_err(|_| StorageError::ActorClosed)?;
+        Self::run_with_permit(
+            &self.db_path,
+            &self.idle,
+            &self.semaphore,
+            self.max_conns,
+            permit,
+            f,
+        )
     }
 
     /// Drains all in-flight queries and synchronously closes every pooled reader connection so no

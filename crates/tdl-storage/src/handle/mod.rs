@@ -236,20 +236,20 @@ impl StorageHandle {
         }
     }
 
-    /// Runs `f` on a pooled reader inside one read transaction, so all of its queries see the
-    /// same committed state.
-    pub(crate) async fn read_snapshot<F, T>(&self, f: F) -> Result<T, StorageError>
+    /// Runs `f` on a pooled reader inside one read transaction directly on the caller's blocking
+    /// thread so callers holding `SecretStore` locks avoid nested `spawn_blocking` starvation.
+    pub(crate) fn read_snapshot_blocking<F, T>(
+        &self,
+        rt: &tokio::runtime::Handle,
+        f: F,
+    ) -> Result<T, StorageError>
     where
-        F: FnOnce(&rusqlite::Connection) -> Result<T, StorageError> + Send + 'static,
-        T: Send + 'static,
+        F: FnOnce(&rusqlite::Connection) -> Result<T, StorageError>,
     {
-        self.inner
-            .read_pool
-            .query(move |conn| {
-                let tx = conn.unchecked_transaction()?;
-                f(&tx)
-            })
-            .await
+        self.inner.read_pool.query_blocking(rt, |conn| {
+            let tx = conn.unchecked_transaction()?;
+            f(&tx)
+        })
     }
 
     /// Inserts or updates non-secret account profile metadata for a namespace.

@@ -259,7 +259,7 @@ impl StorageHandle {
         run_secret_blocking(move || {
             let sec = secrets_load.lock_shared()?;
             let ns_str = ns_load.to_string();
-            let meta = rt.block_on(storage.read_snapshot(move |conn| {
+            let meta = storage.read_snapshot_blocking(&rt, |conn| {
                 let Some(ns_rec) = query_namespace(conn, &ns_str)? else {
                     return Ok(None);
                 };
@@ -269,7 +269,7 @@ impl StorageHandle {
                     updates_state: query_updates_state(conn, &ns_str)?.unwrap_or_default(),
                     peers: query_peers(conn, &ns_str)?,
                 }))
-            }))?;
+            })?;
             let Some(meta) = meta else {
                 return Ok(None);
             };
@@ -566,5 +566,50 @@ mod tests {
         done.store(true, std::sync::atomic::Ordering::Release);
         reader.await.expect("reader join");
         storage.shutdown().await.expect("shutdown");
+    }
+
+    #[test]
+    fn rehydrate_and_export_bundle_do_not_deadlock_on_two_blocking_threads() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .max_blocking_threads(2)
+            .enable_all()
+            .build()
+            .expect("build runtime");
+        rt.block_on(async {
+            let dir = tempfile::tempdir().expect("tempdir");
+            let storage = StorageHandle::open_in_dir(dir.path())
+                .await
+                .expect("storage");
+            let secrets =
+                SecretStore::open(dir.path(), SecretBackendMode::EncryptedFileOnly).expect("vault");
+            let ns = Namespace::default();
+            let profile = AppProfile::desktop();
+            let snap = tdl_protocol::TdlSession::new(2).export_snapshot();
+            storage
+                .save_session_split_with_proxy(&secrets, &ns, &profile, (Some(42), None), &snap, 1)
+                .await
+                .expect("save");
+
+            let loaded = tokio::time::timeout(
+                Duration::from_secs(5),
+                storage.load_session_rehydrated(&secrets, &ns),
+            )
+            .await
+            .expect("load_session_rehydrated must not deadlock")
+            .expect("load ok")
+            .expect("session present");
+            assert_eq!(loaded.1.user_id, Some(42));
+
+            let bundle = tokio::time::timeout(
+                Duration::from_secs(5),
+                crate::BackupManager::export_bundle(&storage, &secrets),
+            )
+            .await
+            .expect("export_bundle must not deadlock")
+            .expect("export ok");
+            assert!(bundle.namespaces.contains_key("default"));
+
+            storage.shutdown().await.expect("shutdown");
+        });
     }
 }
