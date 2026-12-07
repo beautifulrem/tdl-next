@@ -54,6 +54,41 @@ impl TransferKernel {
 
         let old_total = shared.total_size.load(Ordering::Acquire);
         let payload_changed = !same_download_payload(&current_loc, &chosen.location);
+        if payload_changed && chosen.size.is_none() {
+            let _size_write = shared.size_epoch_lock.write().await;
+            let mut bm_guard = shared.bitmap.lock().await;
+            let mut q_guard = shared.queue.lock().await;
+            shared
+                .endpoint
+                .apply_refreshed_location(chosen.location.clone())
+                .await;
+            shared.total_size.store(0, Ordering::Release);
+            shared.resumed_bytes.store(0, Ordering::Release);
+            shared.mtime.store(0, Ordering::Release);
+            shared.reset_epoch.fetch_add(1, Ordering::AcqRel);
+            let now_ms = now_unix_ms();
+            self.storage.reset_bitmap(shared.task_id, 0, now_ms).await?;
+            let media = MediaDescriptor {
+                size: None,
+                location: chosen.location.clone(),
+                ..shared.media.clone()
+            };
+            self.storage
+                .update_task_media(shared.task_id, &media, 0, None, now_ms)
+                .await?;
+            *bm_guard = ChunkBitmap::new(0);
+            q_guard.clear();
+            shared.chunks_done.store(0, Ordering::Release);
+            shared.header_flushed.store(false, Ordering::Release);
+            *shared.switch_to_stream.lock().await = Some(chosen.location);
+            self.pool.bus().emit(EngineEvent::LogNotice {
+                level: NoticeLevel::Info,
+                task_id: Some(shared.task_id),
+                message: "refreshed expired file reference; switching to streaming download"
+                    .to_string(),
+            });
+            return Ok(());
+        }
         let new_total = chosen.size.unwrap_or(old_total);
         if new_total != old_total || payload_changed {
             let _size_write = shared.size_epoch_lock.write().await;

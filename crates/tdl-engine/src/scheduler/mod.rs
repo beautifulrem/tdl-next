@@ -233,11 +233,32 @@ impl TransferKernel {
 
         let outcome = match known_total {
             Some(total_size) => {
-                self.run_known_size_download(&req, &mut task, &paths, total_size, cancel)
+                match self
+                    .run_known_size_download(&req, &mut task, &paths, total_size, cancel)
                     .await
+                {
+                    Ok(download_known::KnownDownloadOutcome::Finalized(fin)) => Ok(fin),
+                    Ok(download_known::KnownDownloadOutcome::SwitchToStream {
+                        location,
+                        refreshes_used,
+                    }) => {
+                        let mut stream_req = req.clone();
+                        stream_req.media.location = location;
+                        stream_req.media.size = None;
+                        self.run_unknown_size_download(
+                            &stream_req,
+                            &mut task,
+                            &paths,
+                            refreshes_used,
+                            cancel,
+                        )
+                        .await
+                    }
+                    Err(err) => Err(err),
+                }
             }
             None => {
-                self.run_unknown_size_download(&req, &mut task, &paths, cancel)
+                self.run_unknown_size_download(&req, &mut task, &paths, 0, cancel)
                     .await
             }
         };

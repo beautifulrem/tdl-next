@@ -892,6 +892,136 @@ async fn same_size_payload_change_refresh_replaces_all_chunks_cleanly() {
     engine.shutdown().await.expect("shutdown");
 }
 
+struct UnknownSizeSwapHook {
+    old_payload: Vec<u8>,
+    new_payload: Vec<u8>,
+    expired_once: AtomicBool,
+}
+
+#[async_trait]
+impl InMemHooks for UnknownSizeSwapHook {
+    async fn on_get_file_chunk(
+        &self,
+        _lease: &LaneLease,
+        location: &FileLocation,
+        offset: u64,
+        limit: i32,
+        _precise: bool,
+        _cdn_supported: bool,
+        _takeout_id: Option<TakeoutSessionId>,
+    ) -> Option<Result<DownloadChunk, ProtocolError>> {
+        let is_old = matches!(location, FileLocation::PeerPhoto { photo_id: 3001, .. });
+        if is_old && offset == 4096 && !self.expired_once.swap(true, Ordering::AcqRel) {
+            return Some(Err(ProtocolError::FileReferenceExpired));
+        }
+        let src = if is_old {
+            &self.old_payload
+        } else {
+            &self.new_payload
+        };
+        let start = (offset as usize).min(src.len());
+        let end = (start + limit as usize).min(src.len());
+        Some(Ok(DownloadChunk {
+            offset,
+            bytes: src[start..end].to_vec(),
+            mtime: if is_old { 1_700_000_333 } else { 1_700_000_444 },
+        }))
+    }
+
+    async fn on_refresh_file_reference(
+        &self,
+        origin: &OriginRef,
+    ) -> Option<Result<Vec<MediaSummary>, ProtocolError>> {
+        let peer = tdl_core::PeerRefData {
+            id: 42,
+            kind: tdl_core::PeerIdKind::User,
+            access_hash: Some(99),
+        };
+        Some(Ok(vec![MediaSummary {
+            file_name: Some("avatar.jpg".into()),
+            mime_type: Some("image/jpeg".into()),
+            size: None,
+            location: FileLocation::PeerPhoto {
+                peer,
+                photo_id: 3002,
+                big: true,
+                dc_id: 1,
+            },
+            origin: origin.clone(),
+            video_meta: None,
+            audio_meta: None,
+        }]))
+    }
+}
+
+#[tokio::test]
+async fn known_size_payload_swap_with_unknown_replacement_size_switches_to_stream() {
+    for (label, new_len) in [("larger", 28_000usize), ("smaller", 6_000usize)] {
+        let old_payload = vec![0xAAu8; 16_384];
+        let new_payload: Vec<u8> = (0..new_len).map(|i| (i % 251) as u8).collect();
+        let hook = Arc::new(UnknownSizeSwapHook {
+            old_payload: old_payload.clone(),
+            new_payload: new_payload.clone(),
+            expired_once: AtomicBool::new(false),
+        });
+        let tmp = tempdir().expect("tempdir");
+        let data_dir = tmp.path().join("state");
+        let app = AppConfig {
+            data_dir: data_dir.clone(),
+            threads: 4,
+            part_size: 4096,
+            ..AppConfig::default()
+        };
+        let backend = Arc::new(InMemBackend::with_hooks(1, hook));
+        let engine = open_engine(
+            &data_dir,
+            EngineConfig::from_app_config(app).expect("cfg"),
+            &backend,
+        )
+        .await;
+
+        let peer = tdl_core::PeerRefData {
+            id: 42,
+            kind: tdl_core::PeerIdKind::User,
+            access_hash: Some(99),
+        };
+        let mut media = dummy_media(Some(old_payload.len() as u64), "avatar.jpg");
+        media.location = FileLocation::PeerPhoto {
+            peer,
+            photo_id: 3001,
+            big: true,
+            dc_id: 1,
+        };
+        let res = engine
+            .run_download(
+                KernelDownloadRequest {
+                    task_id: None,
+                    namespace: Namespace::default(),
+                    media,
+                    base_dir: tmp.path().to_path_buf(),
+                    relative_path: std::path::PathBuf::from(format!("avatar_{label}.jpg")),
+                    create_base_dir: true,
+                    overwrite: true,
+                    restart: false,
+                    pause_on_cancel: false,
+                    takeout: None,
+                },
+                engine.cancel_token(),
+            )
+            .await
+            .expect("unknown-size replacement download must succeed");
+        assert_eq!(
+            std::fs::read(&res.destination).expect("read"),
+            new_payload,
+            "case={label} must download exact replacement bytes"
+        );
+        assert_eq!(res.total_bytes, new_len as u64);
+        assert_eq!(res.resumed_bytes, 0);
+        assert_eq!(res.mtime, Some(1_700_000_444));
+        engine.shutdown().await.expect("shutdown");
+    }
+}
+
 struct PersistentSlowmodeHook {
     attempts: Arc<std::sync::atomic::AtomicUsize>,
 }

@@ -27,12 +27,12 @@ struct StreamState {
 }
 
 impl StreamState {
-    fn new() -> Self {
+    fn new(initial_refreshes: u32) -> Self {
         Self {
             offset: 0,
             chunks_done: 0,
             mtime: None,
-            refreshes: 0,
+            refreshes: initial_refreshes,
             force_master: false,
             counters: ChunkRetryCounters::default(),
             started_at: Instant::now(),
@@ -54,12 +54,19 @@ impl TransferKernel {
         req: &KernelDownloadRequest,
         task: &mut TransferTask,
         paths: &StagingPaths,
+        initial_refreshes: u32,
         cancel: &CancelToken,
     ) -> Result<FinalizedDownload, EngineError> {
         let mut writer_opt =
             Some(BoundedDiskWriter::open(paths.clone(), 0, false, &self.config.disk).await?);
         let res = self
-            .run_unknown_size_download_inner(req, task, &mut writer_opt, cancel)
+            .run_unknown_size_download_inner(
+                req,
+                task,
+                &mut writer_opt,
+                initial_refreshes,
+                cancel,
+            )
             .await;
         if let Some(w) = writer_opt {
             w.close().await;
@@ -72,6 +79,7 @@ impl TransferKernel {
         req: &KernelDownloadRequest,
         task: &mut TransferTask,
         writer_opt: &mut Option<BoundedDiskWriter>,
+        initial_refreshes: u32,
         cancel: &CancelToken,
     ) -> Result<FinalizedDownload, EngineError> {
         let endpoint = ChunkEndpointState::new(req.media.location.clone());
@@ -84,7 +92,7 @@ impl TransferKernel {
             probe_settled: None,
         };
         let part_size = self.config.app.part_size;
-        let mut state = StreamState::new();
+        let mut state = StreamState::new(initial_refreshes);
 
         loop {
             let req_limit = clamp_unknown_size_limit(state.offset, part_size)?;

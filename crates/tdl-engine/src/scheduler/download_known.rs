@@ -27,6 +27,27 @@ use crate::CancelToken;
 use crate::disk::{BoundedDiskWriter, StagingOpenMode, StagingPaths};
 use crate::error::EngineError;
 
+pub(super) enum KnownDownloadOutcome {
+    Finalized(FinalizedDownload),
+    SwitchToStream {
+        location: tdl_protocol::FileLocation,
+        refreshes_used: u32,
+    },
+}
+
+enum KnownInnerOutcome {
+    Completed {
+        final_total: u64,
+        final_resumed: u64,
+        mtime: Option<i32>,
+        shared: Option<Arc<DownloadSharedState>>,
+    },
+    SwitchToStream {
+        location: tdl_protocol::FileLocation,
+        refreshes_used: u32,
+    },
+}
+
 #[derive(Debug, Clone, Copy)]
 struct QueuedChunk {
     spec: ChunkSpec,
@@ -63,6 +84,8 @@ struct DownloadSharedState {
     resumed_bytes: AtomicU64,
     header_flushed: AtomicBool,
     probe_settled: AtomicBool,
+    /// Set by `refresh_file_ref_single_flight` when a payload swap produces an unknown size.
+    switch_to_stream: Mutex<Option<tdl_protocol::FileLocation>>,
     takeout_id: Option<tdl_core::TakeoutSessionId>,
     max_file_ref_refreshes: u32,
     max_chunk_retries: u32,
@@ -109,6 +132,7 @@ impl DownloadSharedState {
             resumed_bytes: AtomicU64::new(resumed_bytes),
             header_flushed: AtomicBool::new(false),
             probe_settled: AtomicBool::new(false),
+            switch_to_stream: Mutex::new(None),
             takeout_id: req.takeout.as_ref().map(|t| t.id()),
             max_file_ref_refreshes: kernel.config.max_file_ref_refreshes,
             max_chunk_retries: kernel.config.max_chunk_retries,
@@ -124,29 +148,7 @@ impl TransferKernel {
         paths: &StagingPaths,
         total_size: u64,
         cancel: &CancelToken,
-    ) -> Result<FinalizedDownload, EngineError> {
-        // Re-validate `.part` after acquiring the concurrency slot so a `.part` deleted or
-        // truncated while waiting in the queue restarts cleanly instead of finalizing zeros.
-        if task.bitmap.completed_bytes() > 0 && !req.restart {
-            let stored_crc = self
-                .storage
-                .get_bitmap_with_crc(task.id)
-                .await?
-                .and_then(|(_, crc)| crc);
-            let part_path = paths.part_path.as_path().to_path_buf();
-            let bm_check = task.bitmap.clone();
-            let still_valid = tokio::task::spawn_blocking(move || {
-                tdl_storage::validate_part_for_resume(&part_path, &bm_check, stored_crc)
-            })
-            .await
-            .map_err(|e| EngineError::Io(format!("revalidate part task panicked: {e}")))?;
-            if !still_valid {
-                task.bitmap = ChunkBitmap::new(total_size);
-                self.storage
-                    .reset_bitmap(task.id, total_size, now_unix_ms())
-                    .await?;
-            }
-        }
+    ) -> Result<KnownDownloadOutcome, EngineError> {
         let resumed_bytes = task.bitmap.completed_bytes();
         let has_resume = resumed_bytes > 0 && !req.restart;
         let open_mode = if has_resume {
@@ -186,7 +188,12 @@ impl TransferKernel {
             .run_known_size_download_inner(req, task, &writer, total_size, resumed_bytes, cancel)
             .await;
         match res {
-            Ok((final_total, final_resumed, mtime, shared)) => {
+            Ok(KnownInnerOutcome::Completed {
+                final_total,
+                final_resumed,
+                mtime,
+                shared,
+            }) => {
                 let raw_writer = Arc::try_unwrap(writer).map_err(|_| {
                     EngineError::Io("disk writer still held after workers finished".into())
                 })?;
@@ -225,7 +232,7 @@ impl TransferKernel {
                     snap.state = TransferState::Completed;
                     snap
                 };
-                Ok(FinalizedDownload {
+                Ok(KnownDownloadOutcome::Finalized(FinalizedDownload {
                     result: KernelDownloadResult {
                         task_id: task.id,
                         destination: dest,
@@ -234,6 +241,18 @@ impl TransferKernel {
                         mtime,
                     },
                     final_progress,
+                }))
+            }
+            Ok(KnownInnerOutcome::SwitchToStream {
+                location,
+                refreshes_used,
+            }) => {
+                if let Ok(raw_writer) = Arc::try_unwrap(writer) {
+                    raw_writer.close().await;
+                }
+                Ok(KnownDownloadOutcome::SwitchToStream {
+                    location,
+                    refreshes_used,
                 })
             }
             Err(err) => {
@@ -253,9 +272,14 @@ impl TransferKernel {
         total_size: u64,
         resumed_bytes: u64,
         cancel: &CancelToken,
-    ) -> Result<(u64, u64, Option<i32>, Option<Arc<DownloadSharedState>>), EngineError> {
+    ) -> Result<KnownInnerOutcome, EngineError> {
         if total_size == 0 {
-            return Ok((0, 0, None, None));
+            return Ok(KnownInnerOutcome::Completed {
+                final_total: 0,
+                final_resumed: 0,
+                mtime: None,
+                shared: None,
+            });
         }
 
         let initial_chunks = task
@@ -272,8 +296,13 @@ impl TransferKernel {
 
         let mut workers = JoinSet::new();
         let mut first_err: Option<EngineError> = None;
+        let mut switch_location: Option<tdl_protocol::FileLocation> = None;
 
         loop {
+            if let Some(loc) = shared.switch_to_stream.lock().await.take() {
+                switch_location = Some(loc);
+                break;
+            }
             if cancel.is_cancelled() {
                 first_err = Some(EngineError::Canceled);
                 break;
@@ -302,6 +331,10 @@ impl TransferKernel {
             }
 
             if workers.is_empty() {
+                if let Some(loc) = shared.switch_to_stream.lock().await.take() {
+                    switch_location = Some(loc);
+                    break;
+                }
                 let replan = {
                     let bm = shared.bitmap.lock().await;
                     if bm.is_complete() {
@@ -328,7 +361,12 @@ impl TransferKernel {
             tokio::select! {
                 Some(join_res) = workers.join_next() => {
                     match join_res {
-                        Ok(Ok(())) => {}
+                        Ok(Ok(())) => {
+                            if let Some(loc) = shared.switch_to_stream.lock().await.take() {
+                                switch_location = Some(loc);
+                                break;
+                            }
+                        }
                         Ok(Err(err)) => {
                             first_err = Some(err);
                             break;
@@ -344,6 +382,22 @@ impl TransferKernel {
                     break;
                 }
             }
+        }
+
+        if let Some(location) = switch_location {
+            workers.shutdown().await;
+            let _ = self.storage.flush().await;
+            task.bitmap = ChunkBitmap::new(0);
+            task.state = *shared.task_state.lock().await;
+            task.media = Some(MediaDescriptor {
+                size: None,
+                location: location.clone(),
+                ..shared.media.clone()
+            });
+            return Ok(KnownInnerOutcome::SwitchToStream {
+                location,
+                refreshes_used: shared.refresh_count.load(Ordering::Acquire),
+            });
         }
 
         if let Some(err) = first_err {
@@ -365,7 +419,12 @@ impl TransferKernel {
 
         self.clear_rate_limit_and_flush(task).await?;
 
-        Ok((final_total, final_resumed, mtime, Some(shared)))
+        Ok(KnownInnerOutcome::Completed {
+            final_total,
+            final_resumed,
+            mtime,
+            shared: Some(shared),
+        })
     }
 
     async fn process_chunk_spec(
