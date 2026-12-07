@@ -57,6 +57,7 @@ $Location = if ($InstallDir) {
 if (-not (Test-Path -LiteralPath $Location)) {
     New-Item -ItemType Directory -Path $Location -Force | Out-Null
 }
+$Location = (Resolve-Path -LiteralPath $Location).ProviderPath
 $TargetBin = Join-Path $Location "$BinName.exe"
 if (Test-Path -LiteralPath $TargetBin -PathType Container) {
     Write-Host "Installation target '$TargetBin' is a directory." -ForegroundColor Red
@@ -231,7 +232,7 @@ try {
         }
         $Entries = @()
         if ($CurrentPath) {
-            $Entries = $CurrentPath -split ';' | Where-Object { $_ -ne '' }
+            $Entries = @($CurrentPath -split ';' | Where-Object { $_ -ne '' })
         }
         $AlreadyPresent = $false
         foreach ($Entry in $Entries) {
