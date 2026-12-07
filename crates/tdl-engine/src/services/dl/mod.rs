@@ -252,7 +252,7 @@ async fn execute_download_plan(
     .await?;
 
     let (planned, mut first_err) =
-        plan_download_items(engine, plan_ctx.opts, candidates, &mut summary).await?;
+        plan_download_items(engine, plan_ctx.opts, candidates, &mut summary, cancel).await?;
 
     super::emit_deleted_messages_notice(engine, summary.skipped_deleted, &summary.deleted_ids);
 
@@ -390,6 +390,9 @@ async fn collect_download_candidates(
         dir_index = next_index;
         summary.skipped_existing += skipped_existing;
         candidates.extend(batch_candidates);
+        if cancel.is_cancelled() {
+            return Err(EngineError::Canceled);
+        }
     }
 
     Ok(candidates)
@@ -400,7 +403,11 @@ async fn plan_download_items(
     opts: &DownloadOptions,
     candidates: Vec<CandidateItem>,
     summary: &mut DownloadSummary,
+    cancel: &CancelToken,
 ) -> Result<(Vec<PlannedItem>, Option<EngineError>), EngineError> {
+    if cancel.is_cancelled() {
+        return Err(EngineError::Canceled);
+    }
     let mut first_err: Option<EngineError> = None;
     let mut seen_dest_paths: HashSet<DestCollisionKey> = HashSet::new();
     let mut guarded = Vec::with_capacity(candidates.len());
@@ -435,6 +442,9 @@ async fn plan_download_items(
         }
     }
 
+    if cancel.is_cancelled() {
+        return Err(EngineError::Canceled);
+    }
     let existing_map = if opts.restart || guarded.is_empty() {
         std::collections::HashMap::new()
     } else {
@@ -444,6 +454,9 @@ async fn plan_download_items(
 
     let mut planned = Vec::with_capacity(guarded.len());
     for (cand, meta_key, retry_guard) in guarded {
+        if cancel.is_cancelled() {
+            return Err(EngineError::Canceled);
+        }
         let terminal_existing = !opts.restart
             && existing_map
                 .get(&cand.det_id)

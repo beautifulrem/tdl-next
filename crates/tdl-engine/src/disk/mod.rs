@@ -12,7 +12,8 @@ use crate::error::EngineError;
 pub use writer::BoundedDiskWriter;
 pub(crate) use writer::StagingOpenMode;
 
-/// Verifies `path` is a regular non-symlink file and opens it for reading.
+/// Verifies `path` is a regular non-symlink file, opens it for reading, and re-verifies the
+/// opened descriptor (`is_file` and Unix `(dev, ino)`) to fail closed on symlink swaps.
 pub(crate) fn open_regular_file(path: &Path, label: &str) -> Result<File, EngineError> {
     let p_str = path.display().to_string();
     let meta =
@@ -23,7 +24,76 @@ pub(crate) fn open_regular_file(path: &Path, label: &str) -> Result<File, Engine
             path.display()
         )));
     }
-    File::open(path).map_err(|e| EngineError::from_io_with_path(&p_str, e))
+    let file = File::open(path).map_err(|e| EngineError::from_io_with_path(&p_str, e))?;
+    let fd_meta = file
+        .metadata()
+        .map_err(|e| EngineError::from_io_with_path(&p_str, e))?;
+    if !fd_meta.is_file() {
+        return Err(EngineError::UnsafePath(format!(
+            "{label} '{}' must be a regular non-symlink file",
+            path.display()
+        )));
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt as _;
+        if (meta.dev(), meta.ino()) != (fd_meta.dev(), fd_meta.ino()) {
+            return Err(EngineError::UnsafePath(format!(
+                "{label} '{}' changed during open (possible symlink swap)",
+                path.display()
+            )));
+        }
+    }
+    Ok(file)
+}
+
+/// Moves `src` to `dst`, replacing an existing destination only when `overwrite` is `true`.
+///
+/// When `overwrite` is `false`, uses atomic `hard_link` + `remove_file` so concurrent writers
+/// cannot slip between an existence check and `rename(2)` / `MoveFileExW`; falls back to
+/// `symlink_metadata` + `rename` only on filesystems where hard links are unsupported.
+pub(crate) fn move_file_checked(
+    src: &Path,
+    dst: &Path,
+    overwrite: bool,
+    exists_msg: impl FnOnce() -> String,
+) -> Result<(), EngineError> {
+    let dst_str = dst.display().to_string();
+    if overwrite {
+        return std::fs::rename(src, dst).map_err(|e| EngineError::from_io_with_path(&dst_str, e));
+    }
+
+    match std::fs::hard_link(src, dst) {
+        Ok(()) => {
+            if let Err(e) = std::fs::remove_file(src)
+                && e.kind() != std::io::ErrorKind::NotFound
+            {
+                return Err(EngineError::from_io_with_path(src.display().to_string(), e));
+            }
+            Ok(())
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+            Err(EngineError::InvalidInput(exists_msg()))
+        }
+        Err(e)
+            if matches!(
+                e.kind(),
+                std::io::ErrorKind::Unsupported
+                    | std::io::ErrorKind::PermissionDenied
+                    | std::io::ErrorKind::CrossesDevices
+            ) =>
+        {
+            match std::fs::symlink_metadata(dst) {
+                Ok(_) => Err(EngineError::InvalidInput(exists_msg())),
+                Err(meta_err) if meta_err.kind() == std::io::ErrorKind::NotFound => {
+                    std::fs::rename(src, dst)
+                        .map_err(|re| EngineError::from_io_with_path(&dst_str, re))
+                }
+                Err(meta_err) => Err(EngineError::from_io_with_path(&dst_str, meta_err)),
+            }
+        }
+        Err(e) => Err(EngineError::from_io_with_path(&dst_str, e)),
+    }
 }
 
 /// Contained staging `.part` and final destination paths inside the same parent directory.
@@ -235,5 +305,33 @@ mod tests {
         std::fs::write(&path, b"replaced").expect("replace original path");
         let checksum = stream_md5_hex(file, path, 8).await.expect("hash source");
         assert_eq!(checksum, format!("{:x}", md5::compute(b"original")));
+    }
+
+    #[test]
+    fn move_file_checked_refuses_to_clobber_existing_destination_without_overwrite() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let src = dir.path().join("staged.part");
+        let dst = dir.path().join("dest.bin");
+        std::fs::write(&src, b"new-bytes").expect("write src");
+        std::fs::write(&dst, b"existing-bytes").expect("write dst");
+
+        let err = move_file_checked(&src, &dst, false, || "already exists".to_string())
+            .expect_err("must reject existing destination when overwrite=false");
+        assert!(matches!(err, EngineError::InvalidInput(ref m) if m == "already exists"));
+        assert_eq!(std::fs::read(&dst).expect("read dst"), b"existing-bytes");
+        assert_eq!(std::fs::read(&src).expect("read src"), b"new-bytes");
+
+        // Moving to an unoccupied destination succeeds atomically and removes src.
+        let dst2 = dir.path().join("fresh.bin");
+        move_file_checked(&src, &dst2, false, || "unexpected".to_string())
+            .expect("non-overwrite move to absent target succeeds");
+        assert!(!src.exists());
+        assert_eq!(std::fs::read(&dst2).expect("read dst2"), b"new-bytes");
+
+        // Moving with overwrite=true replaces existing target.
+        move_file_checked(&dst2, &dst, true, || "unexpected".to_string())
+            .expect("overwrite move succeeds");
+        assert!(!dst2.exists());
+        assert_eq!(std::fs::read(&dst).expect("read dst"), b"new-bytes");
     }
 }

@@ -529,7 +529,6 @@ fn finalize_file(
     let part_p = paths.part_path.as_path();
     let final_p = paths.final_path.as_path();
     let part_str = part_p.display().to_string();
-    let final_str = final_p.display().to_string();
 
     if let Some(ts) = mtime_unix
         && ts >= 0
@@ -547,20 +546,12 @@ fn finalize_file(
     paths.final_path.create_parent_dirs_checked()?;
     paths.final_path.reverify()?;
 
-    if !overwrite {
-        match std::fs::symlink_metadata(final_p) {
-            Ok(_) => {
-                return Err(EngineError::InvalidInput(format!(
-                    "destination '{}' already exists and overwrite is disabled",
-                    final_p.display()
-                )));
-            }
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-            Err(e) => return Err(EngineError::from_io_with_path(&final_str, e)),
-        }
-    }
-
-    std::fs::rename(part_p, final_p).map_err(|e| EngineError::from_io_with_path(&final_str, e))?;
+    crate::disk::move_file_checked(part_p, final_p, overwrite, || {
+        format!(
+            "destination '{}' already exists and overwrite is disabled",
+            final_p.display()
+        )
+    })?;
 
     if let Some(parent) = final_p.parent()
         && let Ok(dir) = File::open(parent)

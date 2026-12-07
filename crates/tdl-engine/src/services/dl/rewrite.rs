@@ -199,26 +199,12 @@ pub(crate) fn maybe_rewrite_ext(
     // existence or renaming so `--rewrite-ext` never races with another download's finalize.
     let _path_guard = engine.try_reserve_download_path(target_p)?;
 
-    if !overwrite {
-        match std::fs::symlink_metadata(target_p) {
-            Ok(_) => {
-                return Err(EngineError::InvalidInput(format!(
-                    "rewrite-ext target '{}' already exists and overwrite is disabled",
-                    target_p.display()
-                )));
-            }
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-            Err(e) => {
-                return Err(EngineError::from_io_with_path(
-                    target_p.display().to_string(),
-                    e,
-                ));
-            }
-        }
-    }
-
-    std::fs::rename(downloaded_path, target_p)
-        .map_err(|e| EngineError::from_io_with_path(target_p.display().to_string(), e))?;
+    crate::disk::move_file_checked(downloaded_path, target_p, overwrite, || {
+        format!(
+            "rewrite-ext target '{}' already exists and overwrite is disabled",
+            target_p.display()
+        )
+    })?;
 
     Ok(target_p.to_path_buf())
 }
