@@ -109,7 +109,7 @@ impl InstallChannel {
 
     /// How to update to `version` (`0.1.7`, no leading `v`) on this channel.
     pub fn route(&self, version: &str) -> UpdateRoute {
-        let version = version.trim().trim_start_matches('v');
+        let version = super::strip_v_prefix(version);
         match self {
             Self::Standalone => UpdateRoute::SelfUpdate,
             Self::Node { manager, scope } => UpdateRoute::Command(node_command(*manager, *scope)),

@@ -116,6 +116,12 @@ pub(super) struct GithubAsset {
     pub(super) browser_download_url: String,
 }
 
+/// Trims surrounding whitespace and strips at most one leading `'v'` prefix.
+pub(super) fn strip_v_prefix(raw: &str) -> &str {
+    let trimmed = raw.trim();
+    trimmed.strip_prefix('v').unwrap_or(trimmed)
+}
+
 /// Picks the highest-semver non-draft release (pre-releases included); tags that are not
 /// valid semver are ignored.
 pub(super) fn select_newest_release(releases: Vec<GithubRelease>) -> Option<GithubRelease> {
@@ -123,7 +129,7 @@ pub(super) fn select_newest_release(releases: Vec<GithubRelease>) -> Option<Gith
         .into_iter()
         .filter(|r| !r.draft)
         .filter_map(|r| {
-            let ver = semver::Version::parse(r.tag_name.trim().trim_start_matches('v')).ok()?;
+            let ver = semver::Version::parse(strip_v_prefix(&r.tag_name)).ok()?;
             Some((ver, r))
         })
         .max_by(|(a, _), (b, _)| a.cmp_precedence(b))
@@ -231,11 +237,7 @@ async fn check_update_with_client(
 
     Ok(UpdateCheckResult {
         current_version,
-        latest_version: release
-            .tag_name
-            .strip_prefix('v')
-            .unwrap_or(&release.tag_name)
-            .to_string(),
+        latest_version: strip_v_prefix(&release.tag_name).to_string(),
         asset_name: asset_name.to_string(),
         asset_url: asset.browser_download_url.clone(),
         checksum_url: checksum.browser_download_url.clone(),

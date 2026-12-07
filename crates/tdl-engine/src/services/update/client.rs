@@ -253,11 +253,7 @@ pub(super) fn build_release_url(
         Some(raw_tag) => {
             let validated_tag = validate_release_tag(raw_tag)?;
             // Release tags for this repository are `v`-prefixed; accept bare versions too.
-            let normalized_tag = if validated_tag.starts_with('v') {
-                validated_tag.to_string()
-            } else {
-                format!("v{validated_tag}")
-            };
+            let normalized_tag = format!("v{}", super::strip_v_prefix(validated_tag));
             format!("releases/tags/{normalized_tag}")
         }
         None => "releases/latest".to_string(),
@@ -313,7 +309,7 @@ fn validate_release_tag(raw: &str) -> Result<&str, EngineError> {
             "invalid release tag '{raw}'"
         )));
     }
-    let semver_part = tag.trim_start_matches('v');
+    let semver_part = super::strip_v_prefix(tag);
     semver::Version::parse(semver_part).map_err(|e| {
         EngineError::InvalidInput(format!("release tag '{raw}' is not valid semver: {e}"))
     })?;
@@ -496,5 +492,25 @@ mod tests {
             );
         }
         assert!(parse_and_validate_asset_url("https://github.com/a", false).is_ok());
+    }
+
+    #[test]
+    fn release_tag_validation_rejects_multi_v_and_normalizes_single_v() {
+        let app = AppConfig::default();
+        assert!(validate_release_tag("vv1.2.3").is_err());
+        assert!(validate_release_tag("vvv0.1.7").is_err());
+        assert!(build_release_url(&app, None, Some("vv1.2.3")).is_err());
+        assert_eq!(
+            build_release_url(&app, None, Some(" 1.2.3 "))
+                .expect("bare semver")
+                .path(),
+            "/repos/beautifulrem/tdl-next/releases/tags/v1.2.3"
+        );
+        assert_eq!(
+            build_release_url(&app, None, Some(" v1.2.3 "))
+                .expect("single-v semver")
+                .path(),
+            "/repos/beautifulrem/tdl-next/releases/tags/v1.2.3"
+        );
     }
 }

@@ -85,14 +85,14 @@ pub fn asset_name_for(os: &str, arch: &str) -> Result<(&'static str, &'static st
         })
 }
 
-/// Compares `current` vs `target` semver versions (ignoring optional leading `'v'`).
+/// Compares `current` vs `target` semver versions (ignoring a single optional leading `'v'`).
 pub fn compare_update_versions(current: &str, target: &str) -> Result<VersionCompare, EngineError> {
-    let target_clean = target.trim().trim_start_matches('v');
+    let target_clean = super::strip_v_prefix(target);
     let target_ver = semver::Version::parse(target_clean).map_err(|e| {
         EngineError::Protocol(format!("invalid release tag semver '{target}': {e}"))
     })?;
 
-    let cur_clean = current.trim().trim_start_matches('v');
+    let cur_clean = super::strip_v_prefix(current);
     let Ok(cur_ver) = semver::Version::parse(cur_clean) else {
         return Ok(VersionCompare::UnknownCurrent);
     };

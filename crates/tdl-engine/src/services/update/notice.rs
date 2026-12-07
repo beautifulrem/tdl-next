@@ -145,8 +145,8 @@ impl NoticeState {
             return None;
         }
         Some(UpdateNotice {
-            current: bare(current).to_string(),
-            latest: bare(latest).to_string(),
+            current: super::strip_v_prefix(current).to_string(),
+            latest: super::strip_v_prefix(latest).to_string(),
         })
     }
 }
@@ -156,21 +156,17 @@ fn elapsed(then: u64, now: u64) -> u64 {
     if then > now { u64::MAX } else { now - then }
 }
 
-fn bare(version: &str) -> &str {
-    version.trim().trim_start_matches('v')
-}
-
 fn same_version(a: Option<&str>, b: &str) -> bool {
-    a.is_some_and(|a| bare(a) == bare(b))
+    a.is_some_and(|a| super::strip_v_prefix(a) == super::strip_v_prefix(b))
 }
 
 /// Whether `latest` is a stable release newer than `current`. Pre-release tags never count,
 /// build metadata is ignored, and an unparsable `current` is never nagged.
 pub fn is_newer_stable(current: &str, latest: &str) -> bool {
-    let Ok(latest) = semver::Version::parse(bare(latest)) else {
+    let Ok(latest) = semver::Version::parse(super::strip_v_prefix(latest)) else {
         return false;
     };
-    let Ok(current) = semver::Version::parse(bare(current)) else {
+    let Ok(current) = semver::Version::parse(super::strip_v_prefix(current)) else {
         return false;
     };
     if !latest.pre.is_empty() {
@@ -235,7 +231,7 @@ pub async fn fetch_latest_stable(
         let url = build_release_url(app, None, None)?;
         match fetch_release_metadata::<LatestRelease>(&client, &url, None, cancel).await {
             Ok(rel) if !rel.draft && !rel.prerelease => {
-                let ver = bare(&rel.tag_name);
+                let ver = super::strip_v_prefix(&rel.tag_name);
                 Ok(semver::Version::parse(ver)
                     .ok()
                     .filter(|v| v.pre.is_empty())
@@ -366,14 +362,14 @@ impl UpdateNotifier {
 
     /// Remembers that the user does not want `version`; a later release is offered again.
     pub fn skip(&self, version: &str) {
-        let version = bare(version).to_string();
+        let version = super::strip_v_prefix(version).to_string();
         NoticeState::update(&self.state_path, |s| s.skipped = Some(version));
     }
 
     /// Notes that `version` was shown and left unanswered, so it waits a day before the
     /// next reminder.
     pub fn remind_later(&self, version: &str) {
-        let version = bare(version).to_string();
+        let version = super::strip_v_prefix(version).to_string();
         let now = unix_now();
         NoticeState::update(&self.state_path, |s| {
             s.reminded = Some(version);
