@@ -456,6 +456,8 @@ class PtySession:
         self._split_stdout = split_stdout
         self._stdout_chunks: list[bytes] = []
         self._master_fd: int | None = None
+        self._pty_eof = False
+        self._stdout_eof = not split_stdout
         self._proc: subprocess.Popen[bytes] | None = None
         self._saved_termios: list[Any] | None = None
         self._closed = False
@@ -513,6 +515,8 @@ class PtySession:
         flags = fcntl.fcntl(master_fd, fcntl.F_GETFL)
         fcntl.fcntl(master_fd, fcntl.F_SETFL, flags | os.O_NONBLOCK)
         self._master_fd = master_fd
+        self._pty_eof = False
+        self._stdout_eof = proc.stdout is None
         self._proc = proc
 
     @property
@@ -528,33 +532,55 @@ class PtySession:
         """Piped stdout of a ``split_stdout`` session read so far."""
         return b"".join(self._stdout_chunks).decode("utf-8", errors="replace")
 
-    def _read_stdout(self) -> None:
+    def _active_fds(self) -> list[int]:
+        fds: list[int] = []
+        if self._master_fd is not None and not self._pty_eof:
+            fds.append(self._master_fd)
         pipe = self._proc.stdout if self._proc is not None else None
-        if pipe is None or pipe.closed:
-            return
+        if pipe is not None and not pipe.closed and not self._stdout_eof:
+            fds.append(pipe.fileno())
+        return fds
+
+    def _read_stdout(self) -> bytes:
+        pipe = self._proc.stdout if self._proc is not None else None
+        if pipe is None or pipe.closed or self._stdout_eof:
+            self._stdout_eof = True
+            return b""
+        buf = bytearray()
         while True:
             try:
                 chunk = os.read(pipe.fileno(), 65536)
-            except (BlockingIOError, OSError):
-                return
+            except BlockingIOError:
+                break
+            except OSError:
+                self._stdout_eof = True
+                break
             if not chunk:
-                return
-            self._stdout_chunks.append(chunk)
+                self._stdout_eof = True
+                break
+            buf.extend(chunk)
+        if buf:
+            data = bytes(buf)
+            self._stdout_chunks.append(data)
+            return data
+        return b""
 
-    def _read_available(self) -> bytes:
-        self._read_stdout()
-        if self._master_fd is None:
-            return b""
+    def _read_available_streams(self) -> tuple[bytes, bytes]:
+        stdout_data = self._read_stdout()
+        if self._master_fd is None or self._pty_eof:
+            return b"", stdout_data
         buf = bytearray()
         while True:
             try:
                 chunk = os.read(self._master_fd, 65536)
                 if not chunk:
+                    self._pty_eof = True
                     break
                 buf.extend(chunk)
             except BlockingIOError:
                 break
             except OSError:
+                self._pty_eof = True
                 break
         if buf:
             data = bytes(buf)
@@ -565,8 +591,12 @@ class PtySession:
                     self.send(reply)
                 except OSError:
                     break
-            return data
-        return b""
+            return data, stdout_data
+        return b"", stdout_data
+
+    def _read_available(self) -> bytes:
+        pty_data, _ = self._read_available_streams()
+        return pty_data
 
     def resize(self, cols: int, rows: int) -> None:
         self.cols = max(1, cols)
@@ -647,7 +677,11 @@ class PtySession:
                     f"Process exited ({self._proc.returncode}) before matching {pattern!r}.\n"
                     f"Screen:\n{self._screen.text()}"
                 )
-            select.select([self._master_fd], [], [], min(0.05, remaining))
+            fds = self._active_fds()
+            if fds:
+                select.select(fds, [], [], min(0.05, remaining))
+            else:
+                time.sleep(min(0.05, remaining))
 
     def drain(self, idle_ms: float = 150.0, max_s: float = 5.0) -> bytes:
         if self._master_fd is None:
@@ -657,14 +691,19 @@ class PtySession:
         last_data = time.monotonic()
         idle_s = idle_ms / 1000.0
         while time.monotonic() < end:
-            chunk = self._read_available()
-            if chunk:
-                collected.extend(chunk)
+            pty_chunk, stdout_chunk = self._read_available_streams()
+            if pty_chunk or stdout_chunk:
+                if pty_chunk:
+                    collected.extend(pty_chunk)
                 last_data = time.monotonic()
-            elif time.monotonic() - last_data >= idle_s:
+                continue
+            fds = self._active_fds()
+            if not fds:
                 break
-            else:
-                select.select([self._master_fd], [], [], min(0.03, idle_s))
+            remaining_idle = idle_s - (time.monotonic() - last_data)
+            if remaining_idle <= 0:
+                break
+            select.select(fds, [], [], min(0.03, remaining_idle))
         return bytes(collected)
 
     def signal(self, sig: int) -> None:
@@ -681,9 +720,12 @@ class PtySession:
             raise RuntimeError("PtySession not started")
         deadline = time.monotonic() + timeout
         while self._proc.poll() is None:
-            if self._master_fd is not None:
-                select.select([self._master_fd], [], [], 0.05)
+            fds = self._active_fds()
+            if fds:
+                select.select(fds, [], [], 0.05)
                 self._read_available()
+            else:
+                time.sleep(0.05)
             if time.monotonic() >= deadline:
                 self.signal(signal.SIGKILL)
                 self._proc.wait(timeout=3.0)

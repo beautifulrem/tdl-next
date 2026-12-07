@@ -344,12 +344,17 @@ class ServeHandle:
                         try:
                             chunk = os.read(fd, 8192)
                         except BlockingIOError:
-                            chunk = b""
-                        if chunk:
-                            if self.proc.stdout is not None and fd == self.proc.stdout.fileno():
-                                stdout_buf.extend(chunk)
-                            else:
-                                stderr_buf.extend(chunk)
+                            continue
+                        except OSError:
+                            fds.remove(fd)
+                            continue
+                        if not chunk:
+                            fds.remove(fd)
+                            continue
+                        if self.proc.stdout is not None and fd == self.proc.stdout.fileno():
+                            stdout_buf.extend(chunk)
+                        else:
+                            stderr_buf.extend(chunk)
                 else:
                     time.sleep(0.05)
 
