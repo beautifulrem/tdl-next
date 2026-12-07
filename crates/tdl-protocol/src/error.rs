@@ -190,7 +190,10 @@ impl ProtocolError {
         match err {
             InvocationError::Rpc(rpc) => Self::from_rpc_error(&rpc),
             InvocationError::Io(io_err) => Self::TransientDisconnect(io_err.to_string()),
-            InvocationError::Transport(t_err) => Self::TransientDisconnect(t_err.to_string()),
+            InvocationError::Transport(t_err)
+            | InvocationError::Deserialize(grammers_mtproto::mtp::DeserializeError::Transport(
+                t_err,
+            )) => Self::TransientDisconnect(t_err.to_string()),
             InvocationError::Deserialize(d_err) => Self::ProtocolViolation(d_err.to_string()),
             InvocationError::Dropped(msg) => Self::TransientDisconnect(msg.to_string()),
             InvocationError::InvalidDc => Self::NotFound("invalid datacenter ID".to_string()),
@@ -301,5 +304,28 @@ mod tests {
                 "{name} must map to FileReferenceExpired"
             );
         }
+    }
+
+    #[test]
+    fn wrapped_transport_deserialize_error_maps_to_transient_disconnect() {
+        use grammers_mtproto::{mtp::DeserializeError, transport};
+
+        for status in [404, 429] {
+            let err = ProtocolError::from_invocation_error(InvocationError::Deserialize(
+                DeserializeError::Transport(transport::Error::BadStatus { status }),
+            ));
+            assert!(
+                matches!(err, ProtocolError::TransientDisconnect(_)),
+                "status {status} must map to TransientDisconnect, got {err:?}"
+            );
+        }
+
+        let non_transport = ProtocolError::from_invocation_error(InvocationError::Deserialize(
+            DeserializeError::UnexpectedConstructor { id: 0xdead_beef },
+        ));
+        assert!(
+            matches!(non_transport, ProtocolError::ProtocolViolation(_)),
+            "non-transport DeserializeError must stay ProtocolViolation, got {non_transport:?}"
+        );
     }
 }
