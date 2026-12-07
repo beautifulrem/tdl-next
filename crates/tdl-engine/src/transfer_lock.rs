@@ -78,7 +78,18 @@ fn open_transfer_lock_file(lock_path: &Path) -> Result<std::fs::File, EngineErro
     }
     #[cfg(unix)]
     {
-        use std::os::unix::fs::PermissionsExt as _;
+        use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
+        let path_meta = std::fs::symlink_metadata(lock_path)
+            .map_err(|e| EngineError::from_io_with_path(lock_path.display().to_string(), e))?;
+        if path_meta.file_type().is_symlink()
+            || !path_meta.is_file()
+            || (path_meta.dev(), path_meta.ino()) != (meta.dev(), meta.ino())
+        {
+            return Err(EngineError::UnsafePath(format!(
+                "transfer lock path '{}' changed during open (possible symlink swap)",
+                lock_path.display()
+            )));
+        }
         if meta.permissions().mode() & 0o777 != 0o600 {
             let _ = file.set_permissions(std::fs::Permissions::from_mode(0o600));
         }
@@ -150,4 +161,39 @@ pub(crate) async fn try_exclusive_transfer_lock(
     })
     .await
     .map_err(|e| EngineError::Io(format!("transfer exclusive lock task panicked: {e}")))?
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn open_transfer_lock_file_creates_regular_file_and_rejects_symlinks() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let lock_path = tmp.path().join("tdln.transfer.lock");
+        let file = open_transfer_lock_file(&lock_path).expect("open regular lock file");
+        let meta = file.metadata().expect("metadata");
+        assert!(meta.is_file());
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            assert_eq!(meta.permissions().mode() & 0o777, 0o600);
+
+            let victim = tmp.path().join("victim");
+            std::fs::write(&victim, b"keep").expect("write victim");
+            std::fs::set_permissions(&victim, std::fs::Permissions::from_mode(0o644))
+                .expect("chmod victim");
+            let sym_lock = tmp.path().join("sym.lock");
+            std::os::unix::fs::symlink(&victim, &sym_lock).expect("symlink");
+
+            let err = open_transfer_lock_file(&sym_lock).expect_err("must reject symlink");
+            assert!(matches!(err, EngineError::UnsafePath(_)), "got {err:?}");
+            let victim_mode = std::fs::metadata(&victim)
+                .expect("victim meta")
+                .permissions()
+                .mode()
+                & 0o777;
+            assert_eq!(victim_mode, 0o644, "must not chmod symlink target");
+        }
+    }
 }
