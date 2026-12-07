@@ -1360,7 +1360,7 @@ const GOLDEN: &[&str] = &[
     "mono/Chats=09160f7dc2b4f51d",
     "mono/Network=961d9232a13cd9ad",
     "mono/Accounts=342ea2a61a02bda3",
-    "mono/overlays=f7e52903ca2ebcaa",
+    "mono/overlays=1777033a2120b5eb",
     "mono/update=7a64d3e0d8e4c998",
     "mono/splash=10e4513f4fde28f3",
     "mono/plasma=1e9704fc69805698",
@@ -1371,7 +1371,7 @@ const GOLDEN: &[&str] = &[
     "color/Chats=cd303817c0119d67",
     "color/Network=a2c562eaa1aa21d7",
     "color/Accounts=75bc33bc9239134d",
-    "color/overlays=73518877a24d4398",
+    "color/overlays=82c66bf8e57fa93b",
     "color/update=4ceb8d58b8dc5a4a",
     "color/splash=4f3518d331347201",
     "color/plasma=f4a7832ea7050970",
@@ -1382,7 +1382,7 @@ const GOLDEN: &[&str] = &[
     "truecolor/Chats=527f64a2c29e9dfb",
     "truecolor/Network=cb670a7b2d3a21c6",
     "truecolor/Accounts=01911315627ff76a",
-    "truecolor/overlays=eef204c91379945e",
+    "truecolor/overlays=303e9fe31aea9783",
     "truecolor/update=f5d4ed03accdf013",
     "truecolor/splash=f0113e3f40674345",
     "truecolor/plasma=1e8ae5775817d37c",
@@ -1814,5 +1814,23 @@ fn accounts_settings_panel_preserves_title_foreground_over_joined_border() {
             }
         }
         assert!(found, "expected Settings panel title in Accounts view");
+    }
+}
+
+#[test]
+fn help_overlay_renders_full_account_labels_without_clipping() {
+    for size in [(80, 24), (50, 30)] {
+        let mut app = seed_rich_app(TuiTheme::from_mode(TuiColorMode::Mono));
+        app.handle_key(key(KeyCode::Char('?')));
+        let text = screen(&mut app, size).join("\n");
+        assert!(
+            text.contains("import Telegram Desktop (any view)"),
+            "{size:?}:\n{text}"
+        );
+        assert!(
+            text.contains("sign in / with QR (any view)"),
+            "{size:?}:\n{text}"
+        );
+        assert!(text.contains("filter this view"), "{size:?}:\n{text}");
     }
 }

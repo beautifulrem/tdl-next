@@ -72,9 +72,9 @@ pub(super) fn render_help_overlay(frame: &mut Frame<'_>, app: &TuiApp, area: Rec
     let right = help_lines(app, &HELP_RIGHT);
     let two_columns = area.width >= 76;
     let (w, h) = if two_columns {
-        (74, left.len().max(right.len()) + 2)
+        (76, left.len().max(right.len()) + 2)
     } else {
-        (40, left.len() + right.len() + 3)
+        (49, left.len() + right.len() + 3)
     };
     let modal = centered_rect(area, w, u16::try_from(h).unwrap_or(u16::MAX));
     frame.render_widget(Clear, modal);
@@ -83,8 +83,7 @@ pub(super) fn render_help_overlay(frame: &mut Frame<'_>, app: &TuiApp, area: Rec
     let inner = block.inner(modal);
     frame.render_widget(block, modal);
     if two_columns {
-        let [l, r] = Layout::horizontal([Constraint::Percentage(45), Constraint::Percentage(55)])
-            .areas(inner);
+        let [l, r] = Layout::horizontal([Constraint::Length(27), Constraint::Min(0)]).areas(inner);
         frame.render_widget(Paragraph::new(left), l);
         frame.render_widget(Paragraph::new(right), r);
     } else {
