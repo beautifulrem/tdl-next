@@ -690,6 +690,13 @@ fn verify_and_slice_chunk(
     limit: i32,
     hashes: &[FileHashEntry],
 ) -> Result<DownloadChunk, ProtocolError> {
+    if matches!(coverage, HashCoverage::Missing) {
+        return Err(ProtocolError::CdnHashMismatch {
+            offset,
+            limit: limit as usize,
+        });
+    }
+
     let max_expected_len = (fetch_end - fetch_start) as usize;
     if full_plaintext.len() > max_expected_len {
         full_plaintext.truncate(max_expected_len);
@@ -697,32 +704,14 @@ fn verify_and_slice_chunk(
 
     verify_cdn_hashes(fetch_start, &full_plaintext, hashes)?;
 
-    if matches!(
-        coverage,
-        HashCoverage::Complete { .. } | HashCoverage::Partial { .. }
-    ) && full_plaintext.len() < max_expected_len
-    {
+    if full_plaintext.len() < max_expected_len {
         return Err(ProtocolError::CdnHashMismatch {
             offset: fetch_start + full_plaintext.len() as u64,
             limit: max_expected_len - full_plaintext.len(),
         });
     }
 
-    if matches!(coverage, HashCoverage::Missing) && full_plaintext.is_empty() {
-        return Err(ProtocolError::CdnHashMismatch {
-            offset: fetch_start,
-            limit: limit as usize,
-        });
-    }
-
     let rel_start = (offset - fetch_start) as usize;
-    if rel_start >= full_plaintext.len() {
-        return Ok(DownloadChunk {
-            offset,
-            bytes: Vec::new(),
-            mtime: 0,
-        });
-    }
     let rel_end = ((req_end - fetch_start) as usize).min(full_plaintext.len());
     full_plaintext.truncate(rel_end);
     if rel_start > 0 {
@@ -918,5 +907,68 @@ mod tests {
         assert!(client.ensure_open().is_err());
 
         let _conns = accept_task.await.expect("accept task");
+    }
+
+    #[test]
+    fn verify_and_slice_chunk_rejects_missing_hash_coverage() {
+        let prefix = vec![0xABu8; 1024];
+        let prefix_hash: [u8; 32] = Sha256::digest(&prefix).into();
+
+        // Scenario A: precise=true at non-4KiB offset 1024 aligns fetch_start down to 0.
+        // A rogue CDN returning only [0..1024) matches the earlier hash and must NOT be
+        // accepted as an unverified empty EOF.
+        let hashes_a = vec![FileHashEntry {
+            offset: 0,
+            limit: 1024,
+            hash: prefix_hash,
+        }];
+        let err_a = verify_and_slice_chunk(
+            prefix,
+            HashCoverage::Missing,
+            (0, 2048),
+            (1024, 2048),
+            1024,
+            &hashes_a,
+        )
+        .expect_err("Missing coverage must fail closed instead of returning empty EOF");
+        assert!(matches!(
+            err_a,
+            ProtocolError::CdnHashMismatch {
+                offset: 1024,
+                limit: 1024
+            }
+        ));
+
+        // Scenario B: gapped hashes where CDN returns only the covered prefix must fail closed.
+        let block = vec![0xCDu8; 131_072];
+        let block_hash: [u8; 32] = Sha256::digest(&block).into();
+        let hashes_b = vec![
+            FileHashEntry {
+                offset: 0,
+                limit: 131_072,
+                hash: block_hash,
+            },
+            FileHashEntry {
+                offset: 262_144,
+                limit: 131_072,
+                hash: block_hash,
+            },
+        ];
+        let err_b = verify_and_slice_chunk(
+            block,
+            HashCoverage::Missing,
+            (0, 524_288),
+            (0, 524_288),
+            524_288,
+            &hashes_b,
+        )
+        .expect_err("Missing coverage across hash gap must fail closed on short read");
+        assert!(matches!(
+            err_b,
+            ProtocolError::CdnHashMismatch {
+                offset: 0,
+                limit: 524_288
+            }
+        ));
     }
 }
