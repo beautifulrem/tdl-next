@@ -19,105 +19,108 @@ pub(super) fn draw(frame: &mut Frame<'_>, app: &TuiApp, area: Rect) -> (Option<R
         (area, None)
     };
 
-    if let Some(s_area) = settings_area {
-        draw_settings_panel(frame, app, s_area);
-    }
-
     let accounts = app.filtered_accounts();
     let title = if app.accounts_error.is_some() {
         "Accounts [!]"
     } else {
         "Accounts"
     };
-    let Some(inner) = kit::render_panel(frame, theme, list_area, title, Some(accounts.len()), true)
-    else {
-        return (None, 0);
-    };
-    let w = usize::from(inner.width);
+    let list_hit = if let Some(inner) =
+        kit::render_panel(frame, theme, list_area, title, Some(accounts.len()), true)
+    {
+        let w = usize::from(inner.width);
 
-    if accounts.is_empty() {
-        let hint = kit::key_hints(
-            theme,
-            &[
-                ("c", "sign in"),
-                ("Q", "QR sign-in"),
-                ("i", "import Telegram Desktop"),
-            ],
-            w,
-        )
-        .centered();
-        kit::empty_state(frame, inner, &app.fx, theme, "No accounts yet.", hint);
-        return (Some(inner), 0);
-    }
-
-    let wide = w >= 60;
-    let fixed: &[usize] = if wide {
-        &[1, 14, 10, 5, 8]
-    } else {
-        &[1, 14, 10]
-    };
-    let user_w = kit::flex_width(w, fixed);
-    let header = kit::header(
-        theme,
-        &[
-            ("", 1, Align::Left),
-            ("Namespace", 14, Align::Left),
-            ("Status", 10, Align::Left),
-            ("User", user_w, Align::Left),
-            ("DC", if wide { 5 } else { 0 }, Align::Left),
-            ("App", if wide { 8 } else { 0 }, Align::Left),
-        ],
-    );
-    let (rows, start) = ListRender {
-        header: Some(header),
-        total: accounts.len(),
-        selected: app.accounts_selected,
-        highlight: Some(theme.selection),
-        theme,
-        row: |idx: usize| {
-            let acc = accounts[idx];
-            let active = acc.namespace == app.active_namespace;
-            let user = acc.username.as_deref().map_or_else(
-                || {
-                    acc.user_id
-                        .map_or_else(|| "–".to_string(), |id| id.to_string())
-                },
-                |u| format!("@{}", sanitize_single_line(u)),
-            );
-            let (status, status_style) = if acc.authenticated {
-                ("signed in", theme.ok)
+        if accounts.is_empty() {
+            let hint = kit::key_hints(
+                theme,
+                &[
+                    ("c", "sign in"),
+                    ("Q", "QR sign-in"),
+                    ("i", "import Telegram Desktop"),
+                ],
+                w,
+            )
+            .centered();
+            kit::empty_state(frame, inner, &app.fx, theme, "No accounts yet.", hint);
+            (Some(inner), 0)
+        } else {
+            let wide = w >= 60;
+            let fixed: &[usize] = if wide {
+                &[1, 14, 10, 5, 8]
             } else {
-                ("signed out", theme.muted)
+                &[1, 14, 10]
             };
-            let dc = wide.then(|| format!("DC {}", acc.home_dc));
-            let app_kind = wide.then(|| sanitize_single_line(&acc.app_kind));
-            kit::row(&[
-                (if active { "●" } else { " " }, 1, Align::Left, theme.accent),
-                (
-                    acc.namespace.as_str(),
-                    14,
-                    Align::Left,
-                    if active { theme.title } else { theme.base },
-                ),
-                (status, 10, Align::Left, status_style),
-                (&user, user_w, Align::Left, theme.base),
-                (
-                    dc.as_deref().unwrap_or(""),
-                    if wide { 5 } else { 0 },
-                    Align::Left,
-                    theme.muted,
-                ),
-                (
-                    app_kind.as_deref().unwrap_or(""),
-                    if wide { 8 } else { 0 },
-                    Align::Left,
-                    theme.muted,
-                ),
-            ])
-        },
+            let user_w = kit::flex_width(w, fixed);
+            let header = kit::header(
+                theme,
+                &[
+                    ("", 1, Align::Left),
+                    ("Namespace", 14, Align::Left),
+                    ("Status", 10, Align::Left),
+                    ("User", user_w, Align::Left),
+                    ("DC", if wide { 5 } else { 0 }, Align::Left),
+                    ("App", if wide { 8 } else { 0 }, Align::Left),
+                ],
+            );
+            let (rows, start) = ListRender {
+                header: Some(header),
+                total: accounts.len(),
+                selected: app.accounts_selected,
+                highlight: Some(theme.selection),
+                theme,
+                row: |idx: usize| {
+                    let acc = accounts[idx];
+                    let active = acc.namespace == app.active_namespace;
+                    let user = acc.username.as_deref().map_or_else(
+                        || {
+                            acc.user_id
+                                .map_or_else(|| "–".to_string(), |id| id.to_string())
+                        },
+                        |u| format!("@{}", sanitize_single_line(u)),
+                    );
+                    let (status, status_style) = if acc.authenticated {
+                        ("signed in", theme.ok)
+                    } else {
+                        ("signed out", theme.muted)
+                    };
+                    let dc = wide.then(|| format!("DC {}", acc.home_dc));
+                    let app_kind = wide.then(|| sanitize_single_line(&acc.app_kind));
+                    kit::row(&[
+                        (if active { "●" } else { " " }, 1, Align::Left, theme.accent),
+                        (
+                            acc.namespace.as_str(),
+                            14,
+                            Align::Left,
+                            if active { theme.title } else { theme.base },
+                        ),
+                        (status, 10, Align::Left, status_style),
+                        (&user, user_w, Align::Left, theme.base),
+                        (
+                            dc.as_deref().unwrap_or(""),
+                            if wide { 5 } else { 0 },
+                            Align::Left,
+                            theme.muted,
+                        ),
+                        (
+                            app_kind.as_deref().unwrap_or(""),
+                            if wide { 8 } else { 0 },
+                            Align::Left,
+                            theme.muted,
+                        ),
+                    ])
+                },
+            }
+            .render(frame, inner);
+            (Some(rows), start)
+        }
+    } else {
+        (None, 0)
+    };
+
+    if let Some(s_area) = settings_area {
+        draw_settings_panel(frame, app, s_area);
     }
-    .render(frame, inner);
-    (Some(rows), start)
+    list_hit
 }
 
 fn draw_settings_panel(frame: &mut Frame<'_>, app: &TuiApp, s_area: Rect) {

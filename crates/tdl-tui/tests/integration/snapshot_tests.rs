@@ -1370,8 +1370,8 @@ const GOLDEN: &[&str] = &[
     "color/History=feef4251dabfcfe1",
     "color/Chats=cd303817c0119d67",
     "color/Network=a2c562eaa1aa21d7",
-    "color/Accounts=0488852a8cfbe655",
-    "color/overlays=f5fbcb626095500c",
+    "color/Accounts=75bc33bc9239134d",
+    "color/overlays=73518877a24d4398",
     "color/update=4ceb8d58b8dc5a4a",
     "color/splash=4f3518d331347201",
     "color/plasma=f4a7832ea7050970",
@@ -1381,8 +1381,8 @@ const GOLDEN: &[&str] = &[
     "truecolor/History=d522148fc08180de",
     "truecolor/Chats=527f64a2c29e9dfb",
     "truecolor/Network=cb670a7b2d3a21c6",
-    "truecolor/Accounts=a90317bd891f0020",
-    "truecolor/overlays=36c1bdc3c9e8698c",
+    "truecolor/Accounts=01911315627ff76a",
+    "truecolor/overlays=eef204c91379945e",
     "truecolor/update=f5d4ed03accdf013",
     "truecolor/splash=f0113e3f40674345",
     "truecolor/plasma=1e8ae5775817d37c",
@@ -1779,5 +1779,40 @@ fn update_notice_fits_small_terminals() {
                 "{size:?}: {line:?}"
             );
         }
+    }
+}
+
+#[test]
+fn accounts_settings_panel_preserves_title_foreground_over_joined_border() {
+    use ratatui::style::Color;
+
+    for theme in [
+        TuiTheme::from_mode(TuiColorMode::Color),
+        TuiTheme::from_mode(TuiColorMode::Color).with_truecolor(true),
+    ] {
+        let mut app = seed_rich_app(theme);
+        app.set_view(TuiView::Accounts);
+        let buf = draw(&mut app, (80, 24));
+        let mut found = false;
+        for y in 0..buf.area.height {
+            let row: String = (0..buf.area.width).map(|x| buf[(x, y)].symbol()).collect();
+            if let Some(byte_idx) = row.find("Settings") {
+                let start_x = row[..byte_idx].chars().count() as u16;
+                for offset in 0.."Settings".len() as u16 {
+                    let cell = &buf[(start_x + offset, y)];
+                    assert_eq!(
+                        cell.fg,
+                        Color::Reset,
+                        "Settings title cell {:?} at ({}, {}) was clobbered by joined border",
+                        cell.symbol(),
+                        start_x + offset,
+                        y
+                    );
+                }
+                found = true;
+                break;
+            }
+        }
+        assert!(found, "expected Settings panel title in Accounts view");
     }
 }
