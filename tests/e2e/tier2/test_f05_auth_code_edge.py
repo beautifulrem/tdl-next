@@ -128,13 +128,17 @@ def test_f05_t2_expired_phone_code_error_surfaced(
 
             pty_sess.read_until(re.compile(r"code", re.IGNORECASE), timeout=15.0)
             pty_sess.drain(idle_ms=50.0, max_s=0.3)
+            prompt_end = len(pty_sess.raw_output)
             pty_sess.send("12345\r")
 
             rc = pty_sess.wait(timeout=15.0)
-            output = pty_sess.raw_output.decode("utf-8", errors="replace")
-            assert rc != 0
-            assert "expired" in output.lower() or "code" in output.lower()
+            post_submit = pty_sess.raw_output[prompt_end:].decode("utf-8", errors="replace")
+            assert rc == 3, f"Expected Auth exit 3 on PHONE_CODE_EXPIRED, got {rc}:\n{post_submit}"
+            assert "invalid verification code" in post_submit.lower(), (
+                f"Expected verification code error after submit, got:\n{post_submit}"
+            )
 
+        assert any("PHONE_CODE_EXPIRED" in h for h in cluster.faults.triggered_history)
         assert len(cluster.state.authorized_keys) == 0
 
 

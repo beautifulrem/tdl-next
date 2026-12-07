@@ -116,6 +116,7 @@ def test_f07_t1_import_tdata_direct_tdata_path_and_binary_path(
 
 def test_f07_t1_import_tdata_multi_account_selection(
     tdl_bin: Path,
+    runner: TdlRunner,
     sandbox: Sandbox,
 ) -> None:
     tg_root = sandbox.workdir / "tg_multi"
@@ -142,7 +143,10 @@ def test_f07_t1_import_tdata_multi_account_selection(
         output = pty_sess.raw_output.decode("utf-8", errors="replace")
         assert rc == 0, f"multi-account tdata selection failed ({rc}):\n{output}"
 
-    assert "10002" in output
+    accounts = runner.run(["account", "ls", "--json"]).assert_ok().json()
+    assert isinstance(accounts, list) and len(accounts) == 1, f"accounts={accounts!r}"
+    assert accounts[0]["user_id"] == 10002, f"Expected second account 10002, got {accounts[0]!r}"
+    assert accounts[0]["home_dc"] == 2, f"Expected DC 2 for account 10002, got {accounts[0]!r}"
 
 
 def test_f07_t1_import_tdata_with_desktop_logout_removes_key_file(

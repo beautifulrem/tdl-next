@@ -77,7 +77,7 @@ def test_f28_t1_switch_across_all_6_views(
             ["dl", "-u", seeded[1].url, "-d", str(out_dir)],
             env=cluster.dc_map_env(),
         )
-        wait_for_cluster_rpc(cluster, "upload.getFile", timeout=10.0)
+        assert wait_for_cluster_rpc(cluster, "upload.getFile", timeout=10.0)
         runner.kill_and_collect(proc, sig=signal.SIGKILL, timeout=5.0)
         cluster.faults.clear()
 

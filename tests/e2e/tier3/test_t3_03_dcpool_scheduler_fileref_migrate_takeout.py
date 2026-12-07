@@ -8,7 +8,7 @@ from typing import TYPE_CHECKING
 
 import pytest
 
-from harness.mock_dc_client import MultiDcMockCluster
+from harness.mock_dc_client import FaultRule, MultiDcMockCluster
 from helpers_cluster import bootstrap_authenticated_cluster, seed_file, sha256_file
 from helpers_media import non_part_files
 from helpers_pty import wait_for_cluster_rpc
@@ -33,14 +33,23 @@ def test_t3_media_rpc_isolation_under_file_migrate_and_fileref_expired(
         _, expected_sha = seed_file(
             cluster,
             file_id=30301,
-            dc_id=4,
+            dc_id=2,
             size=2 * 1024 * 1024,
             seed=310,
             msg_id=11,
             file_name="mig_ref_2m.bin",
         )
-        cluster.faults.inject_file_reference_expired(times=1)
-        cluster.faults.inject_file_migrate(target_dc=4, times=1)
+        cluster.faults.inject_file_migrate(target_dc=4, times=1, file_id=30301)
+        cluster.faults.add_rule(
+            FaultRule(
+                rpc_name="upload.getFile",
+                action="rpc_error",
+                error_code=400,
+                error_message="FILE_REFERENCE_EXPIRED",
+                dc_id=4,
+                remaining=1,
+            )
+        )
         cluster.state.audit_log.clear()
 
         runner.run(
@@ -64,17 +73,26 @@ def test_t3_media_rpc_isolation_under_file_migrate_and_fileref_expired(
         assert len(files) == 1
         assert sha256_file(files[0]) == expected_sha
         assert any("FILE_REFERENCE_EXPIRED" in h for h in cluster.faults.triggered_history)
-        assert any("FILE_MIGRATE_4" in h for h in cluster.faults.triggered_history)
+        assert any(
+            "upload.getFile@2:rpc_error:FILE_MIGRATE_4" in h
+            for h in cluster.faults.triggered_history
+        ), f"Expected FILE_MIGRATE_4 on DC2, history={cluster.faults.triggered_history}"
 
         assert cluster.state.has_isolated_media_sessions(), (
             f"Expected disjoint media {cluster.state.media_session_ids()} and "
             f"RPC {cluster.state.rpc_session_ids()} sessions"
         )
+        dc2_gets = [
+            e
+            for e in cluster.state.audit_log
+            if e.rpc_name == "upload.getFile" and e.dc_id == 2
+        ]
         dc4_gets = [
             e
             for e in cluster.state.audit_log
             if e.rpc_name == "upload.getFile" and e.dc_id == 4
         ]
+        assert dc2_gets and all(e.is_media_only for e in dc2_gets)
         assert dc4_gets and all(e.is_media_only for e in dc4_gets)
 
         refresh_rpcs = [

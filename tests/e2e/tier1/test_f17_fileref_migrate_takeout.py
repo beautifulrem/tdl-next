@@ -52,9 +52,9 @@ def test_f17_t1_file_migrate_to_dc4_redirects(runner: TdlRunner, sandbox: Sandbo
     with MultiDcMockCluster() as cluster:
         env = bootstrap_authenticated_cluster(runner, cluster)
         _, expected_sha = seed_file(
-            cluster, file_id=17002, dc_id=4, size=256 * 1024, seed=41, file_name="dc4_mig.bin"
+            cluster, file_id=17002, dc_id=2, size=256 * 1024, seed=41, file_name="dc4_mig.bin"
         )
-        cluster.faults.inject_file_migrate(target_dc=4, times=1)
+        cluster.faults.inject_file_migrate(target_dc=4, times=1, file_id=17002)
         cluster.state.audit_log.clear()
 
         runner.run(
@@ -66,12 +66,18 @@ def test_f17_t1_file_migrate_to_dc4_redirects(runner: TdlRunner, sandbox: Sandbo
         files = non_part_files(out_dir, recursive=False)
         assert len(files) == 1
         assert sha256_file(files[0]) == expected_sha
-        dc4_gets = [
-            e
-            for e in cluster.state.audit_log
-            if e.rpc_name == "upload.getFile" and e.dc_id == 4
-        ]
-        assert dc4_gets, "Expected upload.getFile on DC4 after FILE_MIGRATE_4"
+        assert any(
+            "upload.getFile@2:rpc_error:FILE_MIGRATE_4" in h
+            for h in cluster.faults.triggered_history
+        ), f"Expected FILE_MIGRATE_4 on DC2, history={cluster.faults.triggered_history}"
+        get_dcs = [e.dc_id for e in cluster.state.audit_log if e.rpc_name == "upload.getFile"]
+        assert 2 in get_dcs and 4 in get_dcs, f"Expected DC2 -> DC4 migration, got {get_dcs}"
+        assert get_dcs.index(2) < get_dcs.index(4), (
+            f"Expected initial upload.getFile on DC2 before DC4, got {get_dcs}"
+        )
+        rpc_names = {e.rpc_name for e in cluster.state.audit_log}
+        assert "auth.exportAuthorization" in rpc_names
+        assert "auth.importAuthorization" in rpc_names
 
 
 def test_f17_t1_takeout_session_lifecycle_complete(
