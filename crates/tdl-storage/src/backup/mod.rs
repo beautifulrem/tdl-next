@@ -137,10 +137,9 @@ impl BackupManager {
     ) -> Result<NamespaceBackupBundle, StorageError> {
         let storage = storage.clone();
         let secrets_export = secrets.clone();
-        let rt = tokio::runtime::Handle::current();
         let (namespaces, mut creds_by_ns) = run_secret_blocking(move || {
             let sec = secrets_export.lock_shared()?;
-            let namespaces = storage.read_snapshot_blocking(&rt, |conn| {
+            let namespaces = storage.read_snapshot_blocking(|conn| {
                 let mut rows = Vec::new();
                 for record in query_all_namespaces(conn)? {
                     let ns = record.namespace.to_string();

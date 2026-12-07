@@ -2,18 +2,47 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
 use rusqlite::Connection;
-use tokio::sync::{OwnedSemaphorePermit, Semaphore};
+use tokio::sync::{Notify, Semaphore};
 
 use crate::error::StorageError;
 use crate::migrations::open_reader_connection;
+
+#[derive(Debug)]
+struct PoolState {
+    idle: Vec<Connection>,
+    active: usize,
+    closed: bool,
+}
+
+struct ActiveReaderGuard<'a> {
+    state: &'a Mutex<PoolState>,
+    drained: &'a Notify,
+}
+
+impl Drop for ActiveReaderGuard<'_> {
+    fn drop(&mut self) {
+        let notify = {
+            let mut guard = self.state.lock().unwrap_or_else(|p| p.into_inner());
+            guard.active = guard.active.saturating_sub(1);
+            guard.closed && guard.active == 0
+        };
+        if notify {
+            self.drained.notify_waiters();
+        }
+    }
+}
 
 /// Concurrent read-only WAL connection pool (`SQLITE_OPEN_READ_ONLY | SQLITE_OPEN_NO_MUTEX`).
 #[derive(Debug)]
 pub(crate) struct WalReadPool {
     db_path: PathBuf,
     max_conns: usize,
-    semaphore: Arc<Semaphore>,
-    idle: Arc<Mutex<Vec<Connection>>>,
+    /// Bounds concurrent async `query()` tasks before `spawn_blocking`. Never acquired by
+    /// `query_blocking()` so synchronous blocking-thread callers cannot AB-BA deadlock with
+    /// async queries awaiting a Tokio blocking thread.
+    query_semaphore: Arc<Semaphore>,
+    state: Arc<Mutex<PoolState>>,
+    drained: Arc<Notify>,
 }
 
 impl WalReadPool {
@@ -25,27 +54,36 @@ impl WalReadPool {
         Ok(Self {
             db_path,
             max_conns,
-            semaphore: Arc::new(Semaphore::new(max_conns)),
-            idle: Arc::new(Mutex::new(conns)),
+            query_semaphore: Arc::new(Semaphore::new(max_conns)),
+            state: Arc::new(Mutex::new(PoolState {
+                idle: conns,
+                active: 0,
+                closed: false,
+            })),
+            drained: Arc::new(Notify::new()),
         })
     }
 
-    fn run_with_permit<F, T>(
+    fn run_reader_sync<F, T>(
         db_path: &Path,
-        idle: &Mutex<Vec<Connection>>,
-        sem: &Semaphore,
+        state: &Mutex<PoolState>,
+        drained: &Notify,
         max_conns: usize,
-        _permit: OwnedSemaphorePermit,
         f: F,
     ) -> Result<T, StorageError>
     where
         F: FnOnce(&Connection) -> Result<T, StorageError>,
     {
-        let conn = {
-            let mut guard = idle.lock().unwrap_or_else(|p| p.into_inner());
-            guard.pop()
+        let conn_opt = {
+            let mut guard = state.lock().unwrap_or_else(|p| p.into_inner());
+            if guard.closed {
+                return Err(StorageError::ActorClosed);
+            }
+            guard.active += 1;
+            guard.idle.pop()
         };
-        let conn = match conn {
+        let _active = ActiveReaderGuard { state, drained };
+        let conn = match conn_opt {
             Some(c) => c,
             None => open_reader_connection(db_path)?,
         };
@@ -61,12 +99,16 @@ impl WalReadPool {
             true
         };
 
-        if healthy && !sem.is_closed() && !matches!(res, Err(StorageError::DatabaseCorrupted(_))) {
-            let mut guard = idle.lock().unwrap_or_else(|p| p.into_inner());
-            if guard.len() < max_conns {
-                guard.push(conn);
+        let mut drop_conn = Some(conn);
+        if healthy && !matches!(res, Err(StorageError::DatabaseCorrupted(_))) {
+            let mut guard = state.lock().unwrap_or_else(|p| p.into_inner());
+            if !guard.closed && guard.idle.len() < max_conns {
+                guard.idle.push(drop_conn.take().expect("conn present"));
             }
         }
+        // Close any unpooled handle before `_active` decrements `active` to 0 so `shutdown()`
+        // never returns while a reader connection still holds `-wal`/`-shm` open on Windows.
+        drop(drop_conn);
         res
     }
 
@@ -76,70 +118,57 @@ impl WalReadPool {
         T: Send + 'static,
     {
         let permit = self
-            .semaphore
+            .query_semaphore
             .clone()
             .acquire_owned()
             .await
             .map_err(|_| StorageError::ActorClosed)?;
         let db_path = self.db_path.clone();
-        let idle = Arc::clone(&self.idle);
-        let sem = Arc::clone(&self.semaphore);
+        let state = Arc::clone(&self.state);
+        let drained = Arc::clone(&self.drained);
         let max_conns = self.max_conns;
 
         tokio::task::spawn_blocking(move || {
-            Self::run_with_permit(&db_path, &idle, &sem, max_conns, permit, f)
+            let _permit = permit;
+            Self::run_reader_sync(&db_path, &state, &drained, max_conns, f)
         })
         .await
         .map_err(|e| StorageError::Sqlite(format!("read task panicked: {e}")))?
     }
 
-    /// Runs `f` directly on the caller's existing blocking thread so callers already inside
-    /// `spawn_blocking` (e.g. holding `SecretStore` guards) never deadlock on nested blocking work.
-    pub(crate) fn query_blocking<F, T>(
-        &self,
-        rt: &tokio::runtime::Handle,
-        f: F,
-    ) -> Result<T, StorageError>
+    /// Runs `f` directly on the caller's existing blocking thread without touching
+    /// `query_semaphore` or spawning nested blocking work, eliminating blocking-pool deadlocks.
+    pub(crate) fn query_blocking<F, T>(&self, f: F) -> Result<T, StorageError>
     where
         F: FnOnce(&Connection) -> Result<T, StorageError>,
     {
-        let permit = rt
-            .block_on(self.semaphore.clone().acquire_owned())
-            .map_err(|_| StorageError::ActorClosed)?;
-        Self::run_with_permit(
-            &self.db_path,
-            &self.idle,
-            &self.semaphore,
-            self.max_conns,
-            permit,
-            f,
-        )
+        Self::run_reader_sync(&self.db_path, &self.state, &self.drained, self.max_conns, f)
     }
 
     /// Drains all in-flight queries and synchronously closes every pooled reader connection so no
     /// `-wal` / `-shm` file handles outlive the writer connection on Windows.
     pub(crate) async fn shutdown(&self) {
-        let permits = u32::try_from(self.max_conns).unwrap_or(16);
-        let acquired = if !self.semaphore.is_closed() {
-            self.semaphore
-                .clone()
-                .acquire_many_owned(permits)
-                .await
-                .ok()
-        } else {
-            None
+        self.query_semaphore.close();
+        let idle_conns = {
+            let mut guard = self.state.lock().unwrap_or_else(|p| p.into_inner());
+            guard.closed = true;
+            std::mem::take(&mut guard.idle)
         };
-        self.semaphore.close();
-        let idle = Arc::clone(&self.idle);
-        let _ = tokio::task::spawn_blocking(move || {
-            let conns: Vec<Connection> = {
-                let mut guard = idle.lock().unwrap_or_else(|p| p.into_inner());
-                std::mem::take(&mut *guard)
-            };
-            drop(conns);
-            drop(acquired);
-        })
-        .await;
+        loop {
+            let notified = self.drained.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            {
+                let guard = self.state.lock().unwrap_or_else(|p| p.into_inner());
+                if guard.active == 0 {
+                    break;
+                }
+            }
+            notified.await;
+        }
+        if !idle_conns.is_empty() {
+            let _ = tokio::task::spawn_blocking(move || drop(idle_conns)).await;
+        }
     }
 }
 

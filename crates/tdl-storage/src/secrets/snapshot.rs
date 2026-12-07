@@ -255,11 +255,10 @@ impl StorageHandle {
         let storage = self.clone();
         let secrets_load = secrets.clone();
         let ns_load = namespace.clone();
-        let rt = tokio::runtime::Handle::current();
         run_secret_blocking(move || {
             let sec = secrets_load.lock_shared()?;
             let ns_str = ns_load.to_string();
-            let meta = storage.read_snapshot_blocking(&rt, |conn| {
+            let meta = storage.read_snapshot_blocking(|conn| {
                 let Some(ns_rec) = query_namespace(conn, &ns_str)? else {
                     return Ok(None);
                 };
@@ -295,22 +294,31 @@ impl StorageHandle {
         let secrets = secrets.clone();
         let namespace = namespace.clone();
         let rt = tokio::runtime::Handle::current();
-        run_secret_blocking(move || {
-            let sec = secrets.lock_exclusive()?;
-            let prev = sec.purge_namespace_returning_previous(&namespace)?;
-            if let Err(err) = rt.block_on(storage.delete_namespace(&namespace)) {
-                if let Err(rb_err) = sec.restore_namespace_secrets(&namespace, prev) {
-                    tracing::warn!(
-                        %namespace,
-                        error = %rb_err,
-                        "failed to roll back SecretStore after purge_namespace_all SQLite error"
-                    );
+        tokio::spawn(async move {
+            // Acquire `ns_sync` before claiming a blocking thread so `mark_chunk_done`
+            // (which holds `ns_sync.read()` across `read_pool.query`) cannot AB-BA deadlock
+            // with Tokio's blocking pool.
+            let _ns_guard = storage.write_ns_sync().await;
+            let storage_inner = storage.clone();
+            run_secret_blocking(move || {
+                let sec = secrets.lock_exclusive()?;
+                let prev = sec.purge_namespace_returning_previous(&namespace)?;
+                if let Err(err) = rt.block_on(storage_inner.delete_namespace_unlocked(&namespace)) {
+                    if let Err(rb_err) = sec.restore_namespace_secrets(&namespace, prev) {
+                        tracing::warn!(
+                            %namespace,
+                            error = %rb_err,
+                            "failed to roll back SecretStore after purge_namespace_all SQLite error"
+                        );
+                    }
+                    return Err(err);
                 }
-                return Err(err);
-            }
-            Ok(())
+                Ok(())
+            })
+            .await
         })
         .await
+        .map_err(|e| StorageError::Io(format!("purge namespace task panicked: {e}")))?
     }
 }
 
@@ -577,9 +585,9 @@ mod tests {
             .expect("build runtime");
         rt.block_on(async {
             let dir = tempfile::tempdir().expect("tempdir");
-            let storage = StorageHandle::open_in_dir(dir.path())
-                .await
-                .expect("storage");
+            let mut opts = crate::StorageOptions::in_data_dir(dir.path());
+            opts.writer_queue_capacity = 16;
+            let storage = StorageHandle::open(opts).await.expect("storage");
             let secrets =
                 SecretStore::open(dir.path(), SecretBackendMode::EncryptedFileOnly).expect("vault");
             let ns = Namespace::default();
@@ -608,6 +616,86 @@ mod tests {
             .expect("export_bundle must not deadlock")
             .expect("export ok");
             assert!(bundle.namespaces.contains_key("default"));
+
+            // Stress concurrent async pooled reads + paired rehydrate/export + mark_chunk_done +
+            // save_session_split + purge_namespace_all on max_blocking_threads(2) with a tight
+            // writer queue (16) to guard against AB-BA blocking-pool deadlocks.
+            let ns_purge = Namespace::new("purge_target").expect("ns");
+            storage
+                .save_session_split_with_proxy(
+                    &secrets,
+                    &ns_purge,
+                    &profile,
+                    (Some(99), None),
+                    &snap,
+                    2,
+                )
+                .await
+                .expect("seed purge ns");
+            let mut tasks = Vec::new();
+            for i in 0..16u64 {
+                let t = tdl_core::TransferTask::new(
+                    ns.clone(),
+                    tdl_core::TransferKind::Download,
+                    4096,
+                    10 + i as i64,
+                );
+                storage.upsert_task(&t).await.expect("upsert task");
+                tasks.push(t.id);
+            }
+            let stress = async {
+                let mut set = tokio::task::JoinSet::new();
+                for _ in 0..8 {
+                    let s = storage.clone();
+                    set.spawn(async move {
+                        s.list_namespaces().await.expect("list_namespaces");
+                    });
+                }
+                for _ in 0..2 {
+                    let s = storage.clone();
+                    let sec = secrets.clone();
+                    let n = ns.clone();
+                    set.spawn(async move {
+                        s.load_session_rehydrated(&sec, &n)
+                            .await
+                            .expect("rehydrate");
+                    });
+                }
+                for tid in tasks {
+                    let s = storage.clone();
+                    set.spawn(async move {
+                        s.mark_chunk_done(tid, 4096, 0, 4096, None, 100)
+                            .await
+                            .expect("mark_chunk_done");
+                    });
+                }
+                {
+                    let s = storage.clone();
+                    let sec = secrets.clone();
+                    let n = ns.clone();
+                    let p = profile.clone();
+                    let sn = snap.clone();
+                    set.spawn(async move {
+                        s.save_session_split_with_proxy(&sec, &n, &p, (Some(42), None), &sn, 200)
+                            .await
+                            .expect("save_session_split");
+                    });
+                }
+                {
+                    let s = storage.clone();
+                    let sec = secrets.clone();
+                    let n = ns_purge.clone();
+                    set.spawn(async move {
+                        s.purge_namespace_all(&sec, &n).await.expect("purge");
+                    });
+                }
+                while let Some(res) = set.join_next().await {
+                    res.expect("stress task panicked");
+                }
+            };
+            tokio::time::timeout(Duration::from_secs(10), stress)
+                .await
+                .expect("concurrent blocking-pool stress must not deadlock");
 
             storage.shutdown().await.expect("shutdown");
         });

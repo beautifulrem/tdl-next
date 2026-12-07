@@ -244,13 +244,6 @@ impl StorageHandle {
         let _ns_guard = self.inner.ns_sync.read().await;
         let _task_guard = self.inner.task_shard_lock(task_id).lock().await;
 
-        let permit = self
-            .inner
-            .writer_tx
-            .reserve()
-            .await
-            .map_err(|_| StorageError::ActorClosed)?;
-
         // Records the range on an overlay entry, starting over if the size changed.
         let mark = |entry: &mut OverlayEntry| {
             if entry.bitmap.total_size() != total_size {
@@ -270,45 +263,61 @@ impl StorageHandle {
                 .unwrap_or_else(|p| p.into_inner())
         };
 
-        // The existence check and the mark share one lock: the writer may drop a flushed entry
-        // as soon as the lock is released.
-        let marked = match lock_overlay().get_mut(&task_id) {
-            Some(entry) => {
-                mark(entry);
-                true
+        // Never hold a `writer_tx` permit across `read_pool.query(...).await`: paired secret
+        // writes hold a blocking thread while sending to `writer_tx`, so reserving before
+        // `spawn_blocking` can AB-BA deadlock with Tokio's blocking pool.
+        let mut seeded: Option<(ChunkBitmap, Option<u32>)> = None;
+        loop {
+            let needs_seed = seeded.is_none() && !lock_overlay().contains_key(&task_id);
+            if needs_seed {
+                let row = match self
+                    .inner
+                    .read_pool
+                    .query(move |conn| load_bitmap_row(conn, task_id))
+                    .await?
+                {
+                    Some((bm, crc)) if bm.total_size() == total_size => (bm, crc),
+                    _ => (ChunkBitmap::new(total_size), None),
+                };
+                seeded = Some(row);
             }
-            None => false,
-        };
-        if !marked {
-            let (seeded_bm, seeded_crc) = match self
-                .inner
-                .read_pool
-                .query(move |conn| load_bitmap_row(conn, task_id))
-                .await?
-            {
-                Some((bm, crc)) if bm.total_size() == total_size => (bm, crc),
-                _ => (ChunkBitmap::new(total_size), None),
-            };
-            mark(
-                lock_overlay()
-                    .entry(task_id)
-                    .or_insert_with(|| OverlayEntry {
-                        ops: 0,
-                        bitmap: seeded_bm,
-                        part_header_crc32: seeded_crc,
-                    }),
-            );
-        }
 
-        permit.send(WriteCommand::MarkChunkDone(ChunkDoneUpdate {
-            task_id,
-            total_size,
-            offset,
-            len,
-            part_header_crc32,
-            now_ms,
-        }));
-        Ok(())
+            let permit = self
+                .inner
+                .writer_tx
+                .reserve()
+                .await
+                .map_err(|_| StorageError::ActorClosed)?;
+
+            let mut overlay = lock_overlay();
+            if let Some(entry) = overlay.get_mut(&task_id) {
+                mark(entry);
+            } else if let Some((seeded_bm, seeded_crc)) = seeded.take() {
+                let mut entry = OverlayEntry {
+                    ops: 0,
+                    bitmap: seeded_bm,
+                    part_header_crc32: seeded_crc,
+                };
+                mark(&mut entry);
+                overlay.insert(task_id, entry);
+            } else {
+                // Entry flushed while awaiting `reserve()`; drop `permit` and seed from SQLite.
+                drop(overlay);
+                drop(permit);
+                continue;
+            }
+            drop(overlay);
+
+            permit.send(WriteCommand::MarkChunkDone(ChunkDoneUpdate {
+                task_id,
+                total_size,
+                offset,
+                len,
+                part_header_crc32,
+                now_ms,
+            }));
+            return Ok(());
+        }
     }
 
     /// Returns the latest [`ChunkBitmap`] for `task_id` (checking uncommitted overlay first).

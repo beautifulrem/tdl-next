@@ -237,16 +237,12 @@ impl StorageHandle {
     }
 
     /// Runs `f` on a pooled reader inside one read transaction directly on the caller's blocking
-    /// thread so callers holding `SecretStore` locks avoid nested `spawn_blocking` starvation.
-    pub(crate) fn read_snapshot_blocking<F, T>(
-        &self,
-        rt: &tokio::runtime::Handle,
-        f: F,
-    ) -> Result<T, StorageError>
+    /// thread so callers holding `SecretStore` locks avoid blocking-pool deadlocks.
+    pub(crate) fn read_snapshot_blocking<F, T>(&self, f: F) -> Result<T, StorageError>
     where
         F: FnOnce(&rusqlite::Connection) -> Result<T, StorageError>,
     {
-        self.inner.read_pool.query_blocking(rt, |conn| {
+        self.inner.read_pool.query_blocking(|conn| {
             let tx = conn.unchecked_transaction()?;
             f(&tx)
         })
@@ -278,9 +274,17 @@ impl StorageHandle {
         self.inner.read_pool.query(query_all_namespaces).await
     }
 
+    /// Acquires exclusive namespace synchronization prior to entering a blocking purge task.
+    pub(crate) async fn write_ns_sync(&self) -> tokio::sync::RwLockWriteGuard<'_, ()> {
+        self.inner.ns_sync.write().await
+    }
+
     /// Deletes a namespace and cascades all SQLite rows associated with it.
-    pub(crate) async fn delete_namespace(&self, namespace: &Namespace) -> Result<(), StorageError> {
-        let _ns_guard = self.inner.ns_sync.write().await;
+    /// Caller must hold [`Self::write_ns_sync`].
+    pub(crate) async fn delete_namespace_unlocked(
+        &self,
+        namespace: &Namespace,
+    ) -> Result<(), StorageError> {
         let namespace = namespace.clone();
         self.run_write(move |conn, cfg| {
             delete_namespace_tx(conn, &namespace, &cfg.overlay, &cfg.flush_seq)
