@@ -92,8 +92,11 @@ def test_f26_t2_sigint_exit_code_and_clean_teardown(runner, sandbox) -> None:
             env=cluster.dc_map_env(),
         )
         assert wait_for_cluster_rpc(cluster, "upload.getFile", timeout=10.0)
+        assert proc.poll() is None, f"Process exited prematurely with {proc.returncode}"
         res = runner.kill_and_collect(proc, sig=signal.SIGINT, timeout=5.0)
-        assert res.returncode != 0
+        assert res.returncode == 130, (
+            f"Expected SIGINT exit 130, got {res.returncode}:\n{res.stderr}"
+        )
         assert res.duration_s < 5.0
         assert "panicked at" not in res.stderr
         assert not (out_dir / seeded.file_name).exists()

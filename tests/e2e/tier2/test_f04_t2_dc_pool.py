@@ -1,7 +1,6 @@
 from __future__ import annotations
 
 import signal
-import time
 from typing import TYPE_CHECKING
 
 import pytest
@@ -9,6 +8,7 @@ import pytest
 from harness.mock_dc_client import FaultRule, MultiDcMockCluster
 from helpers_cluster import bootstrap_authenticated_cluster, seed_file, sha256_file
 from helpers_media import non_part_files
+from helpers_pty import wait_for_cluster_rpc
 
 if TYPE_CHECKING:
     from conftest import Sandbox
@@ -134,12 +134,13 @@ def test_f04_t2_cancellation_via_sigint_leaves_no_orphan_or_deadlock(
             ["dl", "-u", "https://t.me/c/2001/11", "-d", str(out_dir), "--pool", "2"],
             env=env,
         )
-        deadline = time.monotonic() + 8.0
-        while time.monotonic() < deadline:
-            if any(e.rpc_name == "upload.getFile" for e in cluster.state.audit_log):
-                break
-            time.sleep(0.05)
+        assert wait_for_cluster_rpc(cluster, "upload.getFile", timeout=8.0), (
+            f"Expected upload.getFile before SIGINT, audit_log={cluster.state.audit_log}"
+        )
+        assert proc.poll() is None, f"Process exited prematurely with {proc.returncode}"
 
         res = runner.kill_and_collect(proc, sig=signal.SIGINT, timeout=5.0)
-        assert res.returncode != 0
+        assert res.returncode == 130, (
+            f"Expected SIGINT exit 130, got {res.returncode}:\n{res.stderr}"
+        )
         assert not non_part_files(out_dir, recursive=False)

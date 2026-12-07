@@ -387,14 +387,14 @@ class ServeHandle:
                 if port_open and self.token is not None:
                     break
         except Exception:
-            self.close()
+            self.close(allow_timeout=True)
             raise
 
         self.stdout_text = stdout_buf.decode("utf-8", errors="replace")
         self.stderr_text = stderr_buf.decode("utf-8", errors="replace")
 
         if not port_open or self.token is None:
-            self.close()
+            self.close(allow_timeout=True)
             raise TimeoutError(
                 f"ServeHandle timed out waiting for 127.0.0.1:{self.port} after {self.startup_timeout}s "
                 f"(port_open={port_open}, token_parsed={self.token is not None})\n"
@@ -402,7 +402,7 @@ class ServeHandle:
             )
         return self
 
-    def close(self) -> CliResult | None:
+    def close(self, *, allow_timeout: bool = False) -> CliResult | None:
         if self.proc is not None:
             for stream in (self.proc.stdout, self.proc.stderr):
                 if stream is not None:
@@ -411,7 +411,10 @@ class ServeHandle:
                     except OSError:
                         pass
             self.result = self.runner.kill_and_collect(
-                self.proc, sig=signal.SIGTERM, timeout=5.0
+                self.proc,
+                sig=signal.SIGTERM,
+                timeout=5.0,
+                allow_timeout=allow_timeout,
             )
             self.proc = None
         return self.result

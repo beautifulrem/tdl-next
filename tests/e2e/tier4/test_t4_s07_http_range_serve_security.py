@@ -121,4 +121,7 @@ def test_t4_s07_http_range_serve_auth_idor_sanitized_disposition_and_sigterm(
                 assert st_416 == 416, f"Expected 416 for {out_of_range}, got {st_416}"
 
         assert srv.result is not None
+        assert srv.result.returncode == 143, (
+            f"Expected SIGTERM exit 143, got {srv.result.returncode}:\n{srv.result.stderr}"
+        )
         assert "panicked at" not in srv.result.stderr

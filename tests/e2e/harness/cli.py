@@ -142,6 +142,8 @@ class TdlRunner:
         proc: subprocess.Popen[bytes],
         sig: int = signal.SIGKILL,
         timeout: float = 10.0,
+        *,
+        allow_timeout: bool = False,
     ) -> CliResult:
         t0 = time.monotonic()
         if proc.poll() is None:
@@ -152,9 +154,11 @@ class TdlRunner:
             except PermissionError:
                 proc.send_signal(sig)
 
+        timed_out = False
         try:
             stdout_b, stderr_b = proc.communicate(timeout=timeout)
         except subprocess.TimeoutExpired:
+            timed_out = True
             try:
                 os.killpg(proc.pid, signal.SIGKILL)
             except ProcessLookupError:
@@ -164,6 +168,13 @@ class TdlRunner:
         duration = time.monotonic() - t0
         if proc in self._spawned:
             self._spawned.remove(proc)
+        if timed_out and sig != signal.SIGKILL and not allow_timeout:
+            raise TimeoutError(
+                f"Process {proc.pid} did not exit within {timeout}s after signal {sig} "
+                f"(force-killed with SIGKILL)\n"
+                f"stdout:\n{stdout_b.decode('utf-8', errors='replace')}\n"
+                f"stderr:\n{stderr_b.decode('utf-8', errors='replace')}"
+            )
         args = list(proc.args) if isinstance(proc.args, (list, tuple)) else [str(proc.args)]
         return CliResult(
             args=[str(a) for a in args],

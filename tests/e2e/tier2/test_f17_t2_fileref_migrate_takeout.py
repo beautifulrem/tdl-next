@@ -130,14 +130,23 @@ def test_f17_t2_takeout_finish_called_on_cancel(
             env=env,
         )
         deadline = time.monotonic() + 8.0
+        ready = False
         while time.monotonic() < deadline:
             rpcs = {e.rpc_name for e in cluster.state.audit_log}
             if "account.initTakeoutSession" in rpcs and "upload.getFile" in rpcs:
+                ready = True
                 break
             time.sleep(0.05)
+        assert ready, (
+            f"Expected initTakeoutSession and upload.getFile before SIGINT, "
+            f"audit_log={cluster.state.audit_log}"
+        )
+        assert proc.poll() is None, f"Process exited prematurely with {proc.returncode}"
 
         res = runner.kill_and_collect(proc, sig=signal.SIGINT, timeout=5.0)
-        assert res.returncode != 0
+        assert res.returncode == 130, (
+            f"Expected SIGINT exit 130, got {res.returncode}:\n{res.stderr}"
+        )
         assert any(
             e.rpc_name == "account.finishTakeoutSession" for e in cluster.state.audit_log
         ), f"Expected finishTakeoutSession on cancel, audit_log={cluster.state.audit_log}"
