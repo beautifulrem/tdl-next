@@ -114,7 +114,6 @@ impl ProtocolError {
                 Self::migrate_or_violation(err, |dc_id| Self::NetworkMigrate { dc_id })
             }
             "USER_MIGRATE" => Self::migrate_or_violation(err, |dc_id| Self::UserMigrate { dc_id }),
-            "FILE_REFERENCE_EXPIRED" | "FILE_REFERENCE_EMPTY" => Self::FileReferenceExpired,
             name if name.starts_with("FILE_REFERENCE_")
                 && (name.ends_with("_EXPIRED")
                     || name.ends_with("_INVALID")

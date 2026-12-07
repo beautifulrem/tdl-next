@@ -93,7 +93,8 @@ impl GrammersBackend {
     ) -> Result<Vec<i32>, ProtocolError> {
         let peer = to_input_peer(&req.target);
         let reply_to = build_input_reply_to(req.reply_to_topic_id);
-        let entities = (!req.entities.is_empty()).then(|| to_tl_entities(&req.entities));
+        let entities =
+            (!req.entities.is_empty()).then(|| to_tl_entities(&req.entities, &self.session));
         let random_id = next_random_i64()?;
 
         self.invoke_updates(
@@ -244,7 +245,7 @@ impl GrammersBackend {
             .into_iter()
             .map(|mut item| PreparedMediaItem {
                 entities: (!item.caption_entities.is_empty())
-                    .then(|| to_tl_entities(&item.caption_entities)),
+                    .then(|| to_tl_entities(&item.caption_entities, &self.session)),
                 caption: std::mem::take(&mut item.caption),
                 media: build_input_media(item),
             })
@@ -265,7 +266,7 @@ impl GrammersBackend {
                     media: build_existing_input_media(item.location)?,
                     caption: item.caption,
                     entities: (!item.caption_entities.is_empty())
-                        .then(|| to_tl_entities(&item.caption_entities)),
+                        .then(|| to_tl_entities(&item.caption_entities, &self.session)),
                 })
             })
             .collect::<Result<Vec<_>, ProtocolError>>()?;

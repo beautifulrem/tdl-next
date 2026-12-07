@@ -308,7 +308,10 @@ pub(crate) fn from_tl_entities(raw: &[tl::enums::MessageEntity]) -> Vec<MessageE
         .collect()
 }
 
-pub(crate) fn to_tl_entities(entities: &[MessageEntityData]) -> Vec<tl::enums::MessageEntity> {
+pub(crate) fn to_tl_entities(
+    entities: &[MessageEntityData],
+    session: &crate::session::TdlSession,
+) -> Vec<tl::enums::MessageEntity> {
     use MessageEntityKind as K;
     use tl::enums::MessageEntity as E;
     use tl::types as t;
@@ -330,11 +333,20 @@ pub(crate) fn to_tl_entities(entities: &[MessageEntityData]) -> Vec<tl::enums::M
                     length,
                     url: url.clone(),
                 }),
-                K::MentionName { user_id } => E::MentionName(t::MessageEntityMentionName {
-                    offset,
-                    length,
-                    user_id: *user_id,
-                }),
+                K::MentionName { user_id } => {
+                    let access_hash = session
+                        .cached_peer(PeerIdKind::User, *user_id)
+                        .and_then(|p| p.access_hash)
+                        .unwrap_or(0);
+                    E::InputMessageEntityMentionName(t::InputMessageEntityMentionName {
+                        offset,
+                        length,
+                        user_id: tl::enums::InputUser::User(t::InputUser {
+                            user_id: *user_id,
+                            access_hash,
+                        }),
+                    })
+                }
                 K::Underline => E::Underline(t::MessageEntityUnderline { offset, length }),
                 K::Strike => E::Strike(t::MessageEntityStrike { offset, length }),
                 K::Blockquote { collapsed } => E::Blockquote(t::MessageEntityBlockquote {
@@ -631,10 +643,60 @@ mod tests {
                 length: 12,
             }),
         ];
+        let session = crate::session::TdlSession::new(2);
         let parsed = from_tl_entities(&raw);
         assert_eq!(parsed.len(), 1);
         assert_eq!(parsed[0].kind, MessageEntityKind::Bold);
-        assert_eq!(to_tl_entities(&parsed).len(), 1);
+        assert_eq!(to_tl_entities(&parsed, &session).len(), 1);
+    }
+
+    #[test]
+    fn outbound_mention_name_emits_input_entity_with_cached_access_hash() {
+        let session = crate::session::TdlSession::new(2);
+        session.seed_peer(PeerRefData {
+            id: 42,
+            kind: PeerIdKind::User,
+            access_hash: Some(987_654),
+        });
+
+        let entities = vec![
+            MessageEntityData {
+                offset: 0,
+                length: 5,
+                kind: MessageEntityKind::MentionName { user_id: 42 },
+            },
+            MessageEntityData {
+                offset: 6,
+                length: 3,
+                kind: MessageEntityKind::MentionName { user_id: 99 },
+            },
+        ];
+        let tl_entities = to_tl_entities(&entities, &session);
+        assert_eq!(
+            tl_entities,
+            vec![
+                tl::enums::MessageEntity::InputMessageEntityMentionName(
+                    tl::types::InputMessageEntityMentionName {
+                        offset: 0,
+                        length: 5,
+                        user_id: tl::enums::InputUser::User(tl::types::InputUser {
+                            user_id: 42,
+                            access_hash: 987_654,
+                        }),
+                    },
+                ),
+                tl::enums::MessageEntity::InputMessageEntityMentionName(
+                    tl::types::InputMessageEntityMentionName {
+                        offset: 6,
+                        length: 3,
+                        user_id: tl::enums::InputUser::User(tl::types::InputUser {
+                            user_id: 99,
+                            access_hash: 0,
+                        }),
+                    },
+                ),
+            ]
+        );
     }
 
     #[test]
