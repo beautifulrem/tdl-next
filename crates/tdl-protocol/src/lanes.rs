@@ -1,7 +1,7 @@
 use std::collections::{HashMap, HashSet};
 use std::net::SocketAddr;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::time::Duration;
 
 use grammers_mtsender::SenderPoolHandle;
@@ -84,6 +84,7 @@ pub(crate) struct MediaLanePool {
     media_auth_exported: RwLock<HashSet<i32>>,
     media_only_disabled: RwLock<HashSet<i32>>,
     proxy_epoch: AtomicU64,
+    shut_down: AtomicBool,
     next_tag: AtomicU64,
 }
 
@@ -106,8 +107,18 @@ impl MediaLanePool {
             media_auth_exported: RwLock::new(HashSet::new()),
             media_only_disabled: RwLock::new(HashSet::new()),
             proxy_epoch: AtomicU64::new(0),
+            shut_down: AtomicBool::new(false),
             next_tag: AtomicU64::new(1),
         }
+    }
+
+    fn ensure_open(&self) -> Result<(), ProtocolError> {
+        if self.shut_down.load(Ordering::Acquire) {
+            return Err(ProtocolError::TransientDisconnect(
+                "backend shut down".to_string(),
+            ));
+        }
+        Ok(())
     }
 
     async fn drain_lanes(&self) {
@@ -148,17 +159,23 @@ impl MediaLanePool {
         lane.abort();
     }
 
-    async fn primary_lane(&self, dc_id: i32, primary_addr: SocketAddr) -> Arc<MediaLane> {
+    async fn primary_lane(
+        &self,
+        dc_id: i32,
+        primary_addr: SocketAddr,
+    ) -> Result<Arc<MediaLane>, ProtocolError> {
+        self.ensure_open()?;
         if let Some(existing) = self.primary_lanes.read().await.get(&dc_id).cloned() {
-            return existing;
+            return Ok(existing);
         }
         let mut guard = self.primary_lanes.write().await;
+        self.ensure_open()?;
         if let Some(existing) = guard.get(&dc_id).cloned() {
-            return existing;
+            return Ok(existing);
         }
         let lane = self.spawn_lane(dc_id, 0, primary_addr, false).await;
         guard.insert(dc_id, Arc::clone(&lane));
-        lane
+        Ok(lane)
     }
 
     pub(crate) async fn ensure_test_dc_auth_key(&self, dc_id: i32) -> Result<(), ProtocolError> {
@@ -273,14 +290,15 @@ impl MediaLanePool {
         dc_id: i32,
         pinned_addr: SocketAddr,
         is_media_only: bool,
-    ) -> Arc<MediaLane> {
+    ) -> Result<Arc<MediaLane>, ProtocolError> {
         let mut map = self.lanes.write().await;
+        self.ensure_open()?;
         let vec = map.entry(dc_id).or_default();
         if let Some(lane) = vec
             .iter()
             .find(|l| l.matches_endpoint(pinned_addr, is_media_only))
         {
-            return Arc::clone(lane);
+            return Ok(Arc::clone(lane));
         }
         let lane_index = (0..)
             .find(|idx| vec.iter().all(|l| l.lane_index != *idx))
@@ -289,7 +307,7 @@ impl MediaLanePool {
             .spawn_lane(dc_id, lane_index, pinned_addr, is_media_only)
             .await;
         vec.push(Arc::clone(&lane));
-        lane
+        Ok(lane)
     }
 
     /// `auth.exportAuthorization` for `dc_id`, sent on the home DC connection.
@@ -370,7 +388,7 @@ impl MediaLanePool {
             Ok(()) => {
                 // A failed export on the home DC is returned, not a reason to fall back.
                 let exported = self.export_authorization(dc_id).await?;
-                let first_lane = self.first_lane(dc_id, pinned_addr, true).await;
+                let first_lane = self.first_lane(dc_id, pinned_addr, true).await?;
                 spawned_media_lane = Some(Arc::clone(&first_lane));
                 let (res, _timed_out) = import_authorization_on_sender(
                     &first_lane.handle,
@@ -440,10 +458,11 @@ impl MediaLanePool {
         is_media_only: bool,
         max_lanes: usize,
         expected_epoch: u64,
-    ) -> Option<LaneLease> {
+    ) -> Result<Option<LaneLease>, ProtocolError> {
         let mut map = self.lanes.write().await;
+        self.ensure_open()?;
         if self.proxy_epoch.load(Ordering::Acquire) != expected_epoch {
-            return None;
+            return Ok(None);
         }
         let vec = map.entry(dc_id).or_default();
 
@@ -494,18 +513,19 @@ impl MediaLanePool {
 
         // Reserve `in_flight` atomically before releasing `self.lanes.write()` so
         // concurrent callers do not select the same idle lane (TOCTOU race).
-        Some(LaneLease::new(
+        Ok(Some(LaneLease::new(
             dc_id,
             chosen.lane_index,
             chosen.is_media_only,
             chosen.session_id_tag,
             Arc::clone(&chosen.in_flight),
-        ))
+        )))
     }
 
     pub(crate) async fn acquire_lane(&self, dc_id: i32) -> Result<LaneLease, ProtocolError> {
         let max_lanes = self.config.backend.max_lanes_per_dc.max(1);
         loop {
+            self.ensure_open()?;
             let epoch = self.proxy_epoch.load(Ordering::Acquire);
             let (mut pinned_addr, mut is_media_only) = self.resolve_lane_addr(dc_id).await?;
 
@@ -530,7 +550,7 @@ impl MediaLanePool {
             if foreign_auth && !self.auth_exported.read().await.contains(&dc_id) {
                 let _auth_guard = self.auth_locks.lock(dc_id).await;
                 if !self.auth_exported.read().await.contains(&dc_id) {
-                    let first_lane = self.first_lane(dc_id, pinned_addr, is_media_only).await;
+                    let first_lane = self.first_lane(dc_id, pinned_addr, is_media_only).await?;
                     let (res, timed_out) = self.export_and_import_auth(dc_id, &first_lane).await;
                     if timed_out {
                         self.evict_lane(dc_id, &first_lane).await;
@@ -541,7 +561,7 @@ impl MediaLanePool {
 
             if let Some(lease) = self
                 .select_or_spawn_lane(dc_id, pinned_addr, is_media_only, max_lanes, epoch)
-                .await
+                .await?
             {
                 return Ok(lease);
             }
@@ -615,7 +635,7 @@ impl MediaLanePool {
             if !self.auth_exported.read().await.contains(&dc_id) {
                 self.ensure_test_dc_auth_key_locked(dc_id, Some(primary_addr))
                     .await?;
-                let lane = self.primary_lane(dc_id, primary_addr).await;
+                let lane = self.primary_lane(dc_id, primary_addr).await?;
                 let (res, timed_out) = self.export_and_import_auth(dc_id, &lane).await;
                 if timed_out {
                     self.evict_primary_lane(dc_id, &lane).await;
@@ -624,7 +644,7 @@ impl MediaLanePool {
             }
         }
 
-        let lane = self.primary_lane(dc_id, primary_addr).await;
+        let lane = self.primary_lane(dc_id, primary_addr).await?;
         let (res, timed_out) = invoke_sender_raw_with_timeout(
             &lane.handle,
             dc_id,
@@ -663,6 +683,7 @@ impl MediaLanePool {
     }
 
     pub(crate) async fn shutdown(&self) {
+        self.shut_down.store(true, Ordering::Release);
         self.drain_lanes().await;
     }
 }
@@ -798,12 +819,13 @@ mod tests {
         let primary_lease = pool
             .select_or_spawn_lane(4, primary_addr, false, 2, epoch0)
             .await
+            .expect("open")
             .expect("primary lease");
         assert!(!primary_lease.is_media_only);
 
         // Once media_only is discovered, first_lane & select_or_spawn_lane must NOT return
         // the existing primary lane, while keeping the active primary lease intact.
-        let media_first = pool.first_lane(4, media_addr, true).await;
+        let media_first = pool.first_lane(4, media_addr, true).await.expect("open");
         assert!(media_first.is_media_only);
         assert_eq!(media_first.pinned_addr, media_addr);
         assert_ne!(media_first.session_id_tag, primary_lease.session_id_tag);
@@ -811,6 +833,7 @@ mod tests {
         let media_lease = pool
             .select_or_spawn_lane(4, media_addr, true, 2, epoch0)
             .await
+            .expect("open")
             .expect("media lease");
         assert!(media_lease.is_media_only);
         assert_eq!(media_lease.session_id_tag, media_first.session_id_tag);
@@ -821,6 +844,7 @@ mod tests {
         let media_lease_2 = pool
             .select_or_spawn_lane(4, media_addr, true, 2, epoch0)
             .await
+            .expect("open")
             .expect("second media lease");
         assert!(media_lease_2.is_media_only);
         assert_eq!(pool.metrics().await.total_lanes, 2); // 2 media_only lanes, 0 primary lanes
@@ -836,10 +860,16 @@ mod tests {
         assert!(
             pool.select_or_spawn_lane(4, media_addr, true, 2, epoch0)
                 .await
+                .expect("open")
                 .is_none()
         );
         assert_eq!(pool.metrics().await.total_lanes, 0);
 
         pool.shutdown().await;
+        assert!(
+            pool.acquire_lane(4).await.is_err(),
+            "shutdown pool must reject new lane acquires instead of spawning tasks"
+        );
+        assert_eq!(pool.metrics().await.total_lanes, 0);
     }
 }

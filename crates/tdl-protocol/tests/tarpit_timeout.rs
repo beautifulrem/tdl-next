@@ -110,5 +110,16 @@ async fn direct_mtproto_tarpit_respects_reconnect_timeout_and_recycles() {
     );
 
     backend.shutdown().await;
+    assert!(
+        backend
+            .set_proxy(tdl_protocol::ProxyConfig::Direct)
+            .await
+            .is_err(),
+        "set_proxy after shutdown must fail closed without resurrecting MainConnection"
+    );
+    assert!(
+        backend.acquire_lane(1).await.is_err(),
+        "acquire_lane after shutdown must fail closed without spawning lanes"
+    );
     tarpit_task.abort();
 }

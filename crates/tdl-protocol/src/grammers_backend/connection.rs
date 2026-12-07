@@ -88,10 +88,14 @@ pub(crate) struct MainConnection {
 }
 
 impl MainConnection {
-    pub(super) fn replace(&mut self, mut next: MainConnection) -> MainConnection {
+    pub(super) fn replace(&mut self, mut next: MainConnection) -> Option<MainConnection> {
+        if self.shut_down {
+            next.shutdown();
+            return None;
+        }
         next.generation = self.generation.wrapping_add(1);
         next.shut_down = false;
-        std::mem::replace(self, next)
+        Some(std::mem::replace(self, next))
     }
 
     fn recycle_sender_pool(&mut self, session: &Arc<TdlSession>, config: &BackendConfig) {

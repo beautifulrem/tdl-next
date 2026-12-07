@@ -231,9 +231,9 @@ impl GrammersBackend {
 
     /// Gracefully shuts down the main connection, media lanes, CDN senders, and proxy bridge.
     pub async fn shutdown(&self) {
-        self.cdn_client.clear_senders().await;
-        self.lane_pool.shutdown().await;
         self.main.shutdown().await;
+        self.lane_pool.shutdown().await;
+        self.cdn_client.shutdown().await;
     }
 }
 
@@ -506,7 +506,11 @@ impl MtprotoBackend for GrammersBackend {
         // `LoopbackSocksBridge`) alive until every consumer points at `new_proxy_url`.
         let mut old_main = {
             let mut guard = self.main.write().await;
-            let old = guard.replace(new_main);
+            let Some(old) = guard.replace(new_main) else {
+                return Err(ProtocolError::TransientDisconnect(
+                    "backend shut down".to_string(),
+                ));
+            };
             *self.proxy_url.write().await = new_proxy_url.clone();
             self.lane_pool.set_proxy_url(new_proxy_url).await;
             self.cdn_client.clear_senders().await;

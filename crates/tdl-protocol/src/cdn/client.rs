@@ -1,7 +1,7 @@
 use std::collections::HashMap;
 use std::net::SocketAddr;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::Duration;
 
 use grammers_mtproto::{mtp, transport};
@@ -60,6 +60,7 @@ pub(crate) struct CdnClient {
     next_auth_key_gen: AtomicU64,
     cdn_init_locks: crate::dc_locks::DcLocks,
     cdn_senders: Mutex<HashMap<CdnSenderPoolKey, Vec<PooledCdnSender>>>,
+    shut_down: AtomicBool,
     cdn_hash_cache: std::sync::Mutex<CdnHashCache>,
 }
 
@@ -78,11 +79,17 @@ impl CdnClient {
             next_auth_key_gen: AtomicU64::new(1),
             cdn_init_locks: crate::dc_locks::DcLocks::new(),
             cdn_senders: Mutex::new(HashMap::new()),
+            shut_down: AtomicBool::new(false),
             cdn_hash_cache: std::sync::Mutex::new(CdnHashCache::default()),
         }
     }
 
     pub(crate) async fn clear_senders(&self) {
+        self.cdn_senders.lock().await.clear();
+    }
+
+    pub(crate) async fn shutdown(&self) {
+        self.shut_down.store(true, Ordering::Release);
         self.cdn_senders.lock().await.clear();
     }
 
@@ -310,6 +317,9 @@ impl CdnClient {
             return;
         }
         let mut pool = self.cdn_senders.lock().await;
+        if self.shut_down.load(Ordering::Acquire) {
+            return;
+        }
         let entry = pool.entry(pool_key).or_default();
         if entry.len() < 16 {
             entry.push(PooledCdnSender { generation, sender });
