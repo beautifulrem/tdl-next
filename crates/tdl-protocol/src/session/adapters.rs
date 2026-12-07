@@ -7,7 +7,48 @@ use grammers_session::types::{
 };
 use grammers_session::{BoxFuture, Session};
 
-use super::{TdlSession, TdlSessionInner, split_v4_v6, sync_ipv4_mapped_fallback};
+use super::{
+    TdlSession, TdlSessionInner, is_valid_v4, is_valid_v6, split_v4_v6, sync_ipv4_mapped_fallback,
+};
+
+fn valid_v4_or_mapped(dc: &DcOption) -> Option<std::net::SocketAddrV4> {
+    if is_valid_v4(dc.ipv4) {
+        Some(dc.ipv4)
+    } else if is_valid_v6(dc.ipv6)
+        && let Some(v4_ip) = dc.ipv6.ip().to_ipv4_mapped()
+    {
+        Some(std::net::SocketAddrV4::new(v4_ip, dc.ipv6.port()))
+    } else {
+        None
+    }
+}
+
+fn valid_native_v6(dc: &DcOption) -> Option<std::net::SocketAddrV6> {
+    (is_valid_v6(dc.ipv6) && dc.ipv6.ip().to_ipv4_mapped().is_none()).then_some(dc.ipv6)
+}
+
+fn merge_dc_option(existing: Option<&DcOption>, incoming: &DcOption) -> Option<DcOption> {
+    let ipv4 = valid_v4_or_mapped(incoming)
+        .or_else(|| existing.and_then(valid_v4_or_mapped))
+        .unwrap_or_else(|| std::net::SocketAddrV4::new(std::net::Ipv4Addr::UNSPECIFIED, 0));
+    let ipv6 = valid_native_v6(incoming)
+        .or_else(|| existing.and_then(valid_native_v6))
+        .unwrap_or_else(|| std::net::SocketAddrV6::new(std::net::Ipv6Addr::UNSPECIFIED, 0, 0, 0));
+    let auth_key = incoming
+        .auth_key
+        .or_else(|| existing.and_then(|e| e.auth_key));
+    if !is_valid_v4(ipv4) && !is_valid_v6(ipv6) && auth_key.is_none() {
+        return None;
+    }
+    let mut merged = DcOption {
+        id: incoming.id,
+        ipv4,
+        ipv6,
+        auth_key,
+    };
+    sync_ipv4_mapped_fallback(&mut merged);
+    Some(merged)
+}
 
 #[derive(Debug)]
 pub(crate) struct TdlSessionError(String);
@@ -73,24 +114,34 @@ impl Session for GrammersSessionAdapter {
         if dc_option.id <= 0 {
             return Box::pin(async { Ok(()) });
         }
-        let mut merged = dc_option.clone();
+        let incoming = dc_option.clone();
         Box::pin(async move {
             let mut guard = write_state(&self.inner)?;
-            if merged.auth_key.is_none()
-                && let Some(existing) = guard.data.dc_options.get(&merged.id)
-            {
-                merged.auth_key = existing.auth_key;
-            }
             // Preserve local endpoint_overrides (e.g., mock test servers) while still
             // persisting newly generated `auth_key`s!
-            if let Some(&override_addr) = guard.endpoint_overrides.get(&merged.id) {
-                let (v4, v6) = split_v4_v6(override_addr);
-                merged.ipv4 = v4;
-                merged.ipv6 = v6;
-            } else {
-                sync_ipv4_mapped_fallback(&mut merged);
+            if let Some(&override_addr) = guard.endpoint_overrides.get(&incoming.id) {
+                let (ipv4, ipv6) = split_v4_v6(override_addr);
+                let auth_key = incoming.auth_key.or_else(|| {
+                    guard
+                        .data
+                        .dc_options
+                        .get(&incoming.id)
+                        .and_then(|existing| existing.auth_key)
+                });
+                guard.data.dc_options.insert(
+                    incoming.id,
+                    DcOption {
+                        id: incoming.id,
+                        ipv4,
+                        ipv6,
+                        auth_key,
+                    },
+                );
+            } else if let Some(merged) =
+                merge_dc_option(guard.data.dc_options.get(&incoming.id), &incoming)
+            {
+                guard.data.dc_options.insert(merged.id, merged);
             }
-            guard.data.dc_options.insert(merged.id, merged);
             Ok(())
         })
     }
@@ -240,14 +291,9 @@ impl Session for MediaLaneSession {
                         entry.auth_key = Some(key);
                     }
                 }
-            } else if !guard.endpoint_overrides.contains_key(&dc_id) {
-                let mut merged = incoming;
-                if merged.auth_key.is_none()
-                    && let Some(existing) = guard.data.dc_options.get(&dc_id)
-                {
-                    merged.auth_key = existing.auth_key;
-                }
-                sync_ipv4_mapped_fallback(&mut merged);
+            } else if !guard.endpoint_overrides.contains_key(&dc_id)
+                && let Some(merged) = merge_dc_option(guard.data.dc_options.get(&dc_id), &incoming)
+            {
                 guard.data.dc_options.insert(dc_id, merged);
             }
             Ok(())
@@ -840,5 +886,73 @@ mod tests {
             matches!(err, crate::ProtocolError::InvalidInput(_)),
             "got {err:?}"
         );
+    }
+
+    #[tokio::test]
+    async fn set_dc_option_and_from_snapshot_reject_invalid_and_keyless_empty_entries() {
+        let session = TdlSession::new(2);
+        let adapter = session.adapter();
+        let valid_v4: std::net::SocketAddrV4 = "198.51.100.10:443".parse().expect("v4");
+        let valid_v6: std::net::SocketAddrV6 = "[2001:db8::10]:443".parse().expect("v6");
+        let key = [0x33u8; 256];
+        adapter
+            .set_dc_option(&DcOption {
+                id: 10,
+                ipv4: valid_v4,
+                ipv6: valid_v6,
+                auth_key: Some(key),
+            })
+            .await
+            .expect("seed dual-stack dc10");
+
+        // Invalid IPv4 / IPv6 from update_config must not clobber existing valid dual-stack endpoints.
+        adapter
+            .set_dc_option(&DcOption {
+                id: 10,
+                ipv4: "0.0.0.0:443".parse().expect("bad v4"),
+                ipv6: "[::ffff:0.0.0.0]:443".parse().expect("bad v6"),
+                auth_key: None,
+            })
+            .await
+            .expect("invalid update");
+        let dc10 = adapter.dc_option(10).expect("ok").expect("dc10");
+        assert_eq!(dc10.ipv4, valid_v4);
+        assert_eq!(dc10.ipv6, valid_v6);
+        assert_eq!(dc10.auth_key, Some(key));
+
+        // Keyless all-invalid DcOption for an unknown DC must not insert a dead 0.0.0.0:0 entry.
+        adapter
+            .set_dc_option(&DcOption {
+                id: 11,
+                ipv4: "127.0.0.1:0".parse().expect("port 0"),
+                ipv6: "[::]:443".parse().expect("unspec v6"),
+                auth_key: None,
+            })
+            .await
+            .expect("keyless invalid dc11");
+        assert!(adapter.dc_option(11).expect("ok").is_none());
+
+        // Same invariant through MediaLaneSession::set_dc_option for non-pinned DCs.
+        let lane = MediaLaneSession::new(2, SocketAddr::V4(valid_v4), false, &session);
+        lane.set_dc_option(&DcOption {
+            id: 12,
+            ipv4: "0.0.0.0:0".parse().expect("zero v4"),
+            ipv6: "[::]:0".parse().expect("zero v6"),
+            auth_key: None,
+        })
+        .await
+        .expect("lane keyless invalid dc12");
+        assert!(adapter.dc_option(12).expect("ok").is_none());
+
+        // Snapshot with a keyless invalid non-default DC must not leave a dead dc_option entry.
+        let mut snap = session.export_snapshot();
+        snap.dc_options.push(super::super::SnapshotDcOption {
+            id: 13,
+            ipv4: "0.0.0.0:0".parse().expect("zero v4"),
+            ipv6: "[::ffff:0.0.0.0]:443".parse().expect("mapped zero"),
+            auth_key_hex: None,
+        });
+        let restored = TdlSession::from_snapshot(snap);
+        assert!(restored.adapter().dc_option(13).expect("ok").is_none());
     }
 }

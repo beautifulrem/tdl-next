@@ -182,20 +182,21 @@ impl TdlSession {
             }
 
             if !has_v4 && !has_v6 {
-                // Key-only backup/tdata entry: preserve default DC endpoints while attaching key.
-                data.dc_options
-                    .entry(dc.id)
-                    .and_modify(|existing| {
-                        if auth_key.is_some() {
-                            existing.auth_key = auth_key;
-                        }
-                    })
-                    .or_insert(DcOption {
-                        id: dc.id,
-                        ipv4,
-                        ipv6,
-                        auth_key,
-                    });
+                // Key-only backup/tdata entry: preserve default DC endpoints while attaching key;
+                // drop dead keyless entries that have neither valid endpoints nor an auth key.
+                if let Some(key) = auth_key {
+                    data.dc_options
+                        .entry(dc.id)
+                        .and_modify(|existing| {
+                            existing.auth_key = Some(key);
+                        })
+                        .or_insert(DcOption {
+                            id: dc.id,
+                            ipv4,
+                            ipv6,
+                            auth_key: Some(key),
+                        });
+                }
                 continue;
             }
 
