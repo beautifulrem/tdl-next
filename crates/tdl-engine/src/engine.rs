@@ -32,6 +32,53 @@ const CTRL_NONE: u8 = 0;
 const CTRL_PAUSE: u8 = 1;
 const CTRL_CANCEL: u8 = 2;
 
+// 0 = unclaimed
+const CLAIM_ACTIVE: u8 = 1;
+const CLAIM_SETTLED_PAUSED: u8 = 2;
+const CLAIM_SETTLED_FAILED: u8 = 3;
+const CLAIM_SETTLED_CANCELED: u8 = 4;
+const CLAIM_SETTLED_COMPLETED: u8 = 5;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ClaimPhase {
+    Unclaimed,
+    Active,
+    Settled(TransferState),
+}
+
+/// Tracks whether a tracked transfer execution claimed its SQLite row and whether it already
+/// committed a non-active terminal/idle state before returning to `run_tracked_task`.
+#[derive(Debug, Default)]
+pub(crate) struct ClaimTracker(AtomicU8);
+
+impl ClaimTracker {
+    pub(crate) fn mark_active(&self) {
+        self.0.store(CLAIM_ACTIVE, Ordering::Release);
+    }
+
+    pub(crate) fn mark_settled(&self, state: TransferState) {
+        let code = match state {
+            TransferState::Paused => CLAIM_SETTLED_PAUSED,
+            TransferState::Failed => CLAIM_SETTLED_FAILED,
+            TransferState::Canceled => CLAIM_SETTLED_CANCELED,
+            TransferState::Completed => CLAIM_SETTLED_COMPLETED,
+            _ => return,
+        };
+        self.0.store(code, Ordering::Release);
+    }
+
+    pub(crate) fn phase(&self) -> ClaimPhase {
+        match self.0.load(Ordering::Acquire) {
+            CLAIM_ACTIVE => ClaimPhase::Active,
+            CLAIM_SETTLED_PAUSED => ClaimPhase::Settled(TransferState::Paused),
+            CLAIM_SETTLED_FAILED => ClaimPhase::Settled(TransferState::Failed),
+            CLAIM_SETTLED_CANCELED => ClaimPhase::Settled(TransferState::Canceled),
+            CLAIM_SETTLED_COMPLETED => ClaimPhase::Settled(TransferState::Completed),
+            _ => ClaimPhase::Unclaimed,
+        }
+    }
+}
+
 #[derive(Debug)]
 pub(crate) struct TaskControl {
     pub(crate) cancel: CancelToken,
@@ -584,14 +631,15 @@ impl EngineHandle {
                 .await?
             {
                 TaskStateUpdateOutcome::Updated(_) => {
-                    // Release the transition guard before touching `active_download_paths` in `discard_staging`.
-                    drop(guard);
+                    // Hold `guard` across `discard_staging` so concurrent restarts, cancellations,
+                    // and `shutdown()` wait until `.part` removal and path reservation finish.
                     // An active row with no in-process control may belong to another live process;
                     // only unlink after atomically transitioning from a non-active state to terminal
                     // Canceled and confirming no download currently holds the staging path.
                     if to == TransferState::Canceled && !task.state.is_active() {
                         self.discard_staging(&task, &[]).await;
                     }
+                    drop(guard);
                     return Ok(());
                 }
                 TaskStateUpdateOutcome::StateMismatch(actual) => {

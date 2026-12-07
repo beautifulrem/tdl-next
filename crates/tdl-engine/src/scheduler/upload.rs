@@ -1,7 +1,7 @@
 use std::collections::VecDeque;
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use tdl_core::{
@@ -26,7 +26,7 @@ use super::{
 };
 use crate::CancelToken;
 use crate::disk::{open_regular_file, read_part_at_file, stream_md5_hex};
-use crate::engine::TaskControl;
+use crate::engine::{ClaimTracker, TaskControl};
 use crate::error::EngineError;
 use crate::transfer_lock::{acquire_shared_transfer_lock, transfer_lock_path};
 
@@ -350,7 +350,7 @@ impl TransferKernel {
         &self,
         req: KernelUploadRequest,
         ctrl: Arc<TaskControl>,
-        claimed: Arc<AtomicBool>,
+        claim_tracker: Arc<ClaimTracker>,
     ) -> Result<UploadedFileHandle, EngineError> {
         let cancel = &ctrl.cancel;
         let _transfer_lock =
@@ -396,7 +396,7 @@ impl TransferKernel {
                     prepared.claim_spec,
                     Some(total_size),
                     Some(req.source_path.clone()),
-                    &claimed,
+                    &claim_tracker,
                 )
                 .await?
             {
@@ -422,6 +422,7 @@ impl TransferKernel {
                 .handle_transfer_cancel(
                     &mut task,
                     ctrl.effective_pause_on_cancel(req.pause_on_cancel),
+                    &claim_tracker,
                 )
                 .await;
         }
@@ -466,10 +467,12 @@ impl TransferKernel {
                     .handle_transfer_cancel(
                         &mut task,
                         ctrl.effective_pause_on_cancel(req.pause_on_cancel),
+                        &claim_tracker,
                     )
                     .await;
             }
-            self.fail_task_and_emit(&mut task, &err).await;
+            self.fail_task_and_emit(&mut task, &err, &claim_tracker)
+                .await;
             return Err(err);
         }
 
@@ -484,9 +487,13 @@ impl TransferKernel {
             )
             .await
         {
-            Ok(checksum) => checksum,
+            Ok(checksum) => {
+                claim_tracker.mark_settled(TransferState::Completed);
+                checksum
+            }
             Err(err) => {
-                self.fail_task_and_emit(&mut task, &err).await;
+                self.fail_task_and_emit(&mut task, &err, &claim_tracker)
+                    .await;
                 return Err(err);
             }
         };

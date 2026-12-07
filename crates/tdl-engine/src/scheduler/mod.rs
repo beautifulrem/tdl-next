@@ -9,7 +9,7 @@ pub(crate) use resume::{now_unix_ms, same_download_payload, select_matching_medi
 
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use tdl_core::{
     ChunkBitmap, MediaDescriptor, Namespace, TransferId, TransferKind, TransferState, TransferTask,
@@ -21,7 +21,7 @@ use tdl_storage::{
 
 use crate::config::EngineConfig;
 use crate::disk::StagingPaths;
-use crate::engine::{EngineHandle, TaskControl};
+use crate::engine::{ClaimTracker, EngineHandle, TaskControl};
 use crate::error::EngineError;
 use crate::events::{EngineEvent, TaskProgressSnapshot};
 use crate::pool::DcPoolCoordinator;
@@ -146,7 +146,7 @@ impl TransferKernel {
         paths: StagingPaths,
         rewrite_engine: Option<&EngineHandle>,
         ctrl: Arc<TaskControl>,
-        claimed: Arc<AtomicBool>,
+        claim_tracker: Arc<ClaimTracker>,
     ) -> Result<KernelDownloadResult, EngineError> {
         let cancel = &ctrl.cancel;
         let _transfer_lock =
@@ -207,7 +207,7 @@ impl TransferKernel {
                     claim_spec,
                     known_total,
                     Some(paths.final_path.as_path().to_path_buf()),
-                    &claimed,
+                    &claim_tracker,
                 )
                 .await?
             {
@@ -225,6 +225,7 @@ impl TransferKernel {
                 .handle_transfer_cancel(
                     &mut task,
                     ctrl.effective_pause_on_cancel(req.pause_on_cancel),
+                    &claim_tracker,
                 )
                 .await;
         }
@@ -327,6 +328,7 @@ impl TransferKernel {
                     )
                     .await?;
                 }
+                claim_tracker.mark_settled(TransferState::Completed);
                 self.pool
                     .bus()
                     .emit_progress(finalized.final_progress, true);
@@ -336,11 +338,13 @@ impl TransferKernel {
                 self.handle_transfer_cancel(
                     &mut task,
                     ctrl.effective_pause_on_cancel(req.pause_on_cancel),
+                    &claim_tracker,
                 )
                 .await
             }
             Err(err) => {
-                self.fail_task_and_emit(&mut task, &err).await;
+                self.fail_task_and_emit(&mut task, &err, &claim_tracker)
+                    .await;
                 Err(err)
             }
         }
@@ -528,7 +532,7 @@ impl TransferKernel {
         spec: TaskClaimSpec,
         total_bytes: Option<u64>,
         destination: Option<PathBuf>,
-        claimed: &AtomicBool,
+        claim_tracker: &ClaimTracker,
     ) -> Result<Option<TransferTask>, EngineError> {
         let id = spec.task.id;
         let kind = spec.task.kind;
@@ -536,7 +540,7 @@ impl TransferKernel {
         match self.storage.claim_task_running(spec).await? {
             TaskClaimOutcome::Claimed { prev_state, task } => {
                 let task = *task;
-                claimed.store(true, Ordering::Release);
+                claim_tracker.mark_active();
                 self.pool.bus().emit(EngineEvent::TaskAdded {
                     task_id: task.id,
                     namespace: task.namespace.clone(),
@@ -584,8 +588,14 @@ impl TransferKernel {
         Ok(())
     }
 
-    pub(super) async fn fail_task_and_emit(&self, task: &mut TransferTask, err: &EngineError) {
+    pub(super) async fn fail_task_and_emit(
+        &self,
+        task: &mut TransferTask,
+        err: &EngineError,
+        claim_tracker: &ClaimTracker,
+    ) {
         let _ = self.mark_task_failed(task, &err.to_string()).await;
+        claim_tracker.mark_settled(task.state);
         self.pool.bus().emit(EngineEvent::Error {
             task_id: Some(task.id),
             message: err.to_string(),
@@ -593,10 +603,11 @@ impl TransferKernel {
         });
     }
 
-    pub(crate) async fn handle_transfer_cancel<T>(
+    pub(super) async fn handle_transfer_cancel<T>(
         &self,
         task: &mut TransferTask,
         pause_on_cancel: bool,
+        claim_tracker: &ClaimTracker,
     ) -> Result<T, EngineError> {
         let (target, reason) = if pause_on_cancel {
             (TransferState::Paused, "paused by cancellation")
@@ -617,6 +628,7 @@ impl TransferKernel {
         {
             *task = updated;
         }
+        claim_tracker.mark_settled(task.state);
         Err(EngineError::Canceled)
     }
 

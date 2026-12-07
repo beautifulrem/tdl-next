@@ -1,13 +1,14 @@
 use std::collections::hash_map::Entry;
 use std::path::Path;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
+use std::sync::atomic::{AtomicU8, Ordering};
 
 use tdl_core::{TransferId, TransferKind, TransferState, TransferTask};
+use tdl_storage::TaskStateUpdateOutcome;
 
 use super::{
-    ActiveTaskEntry, CTRL_CANCEL, CTRL_NONE, CTRL_PAUSE, EngineHandle, EngineInner, TaskControl,
-    TaskTransitionGuard,
+    ActiveTaskEntry, CTRL_CANCEL, CTRL_NONE, CTRL_PAUSE, ClaimPhase, ClaimTracker, EngineHandle,
+    EngineInner, TaskControl, TaskTransitionGuard,
 };
 use crate::CancelToken;
 use crate::disk::StagingPaths;
@@ -287,14 +288,14 @@ impl EngineHandle {
             cancel,
             Some(&paths_for_reg),
             pause_on_cancel,
-            |ctrl, claimed| {
+            |ctrl, claim_tracker| {
                 self.inner.kernel.execute_download(
                     req,
                     task_id,
                     resolved_paths,
                     rewrite_engine,
                     ctrl,
-                    claimed,
+                    claim_tracker,
                 )
             },
         )
@@ -310,9 +311,13 @@ impl EngineHandle {
         let task_id = req.task_id.unwrap_or_default();
         req.task_id = Some(task_id);
         let pause_on_cancel = req.pause_on_cancel;
-        self.run_tracked_task(task_id, cancel, None, pause_on_cancel, |ctrl, claimed| {
-            self.inner.kernel.execute_upload(req, ctrl, claimed)
-        })
+        self.run_tracked_task(
+            task_id,
+            cancel,
+            None,
+            pause_on_cancel,
+            |ctrl, claim_tracker| self.inner.kernel.execute_upload(req, ctrl, claim_tracker),
+        )
         .await
     }
 
@@ -325,7 +330,7 @@ impl EngineHandle {
         op: F,
     ) -> Result<T, EngineError>
     where
-        F: FnOnce(Arc<TaskControl>, Arc<AtomicBool>) -> Fut,
+        F: FnOnce(Arc<TaskControl>, Arc<ClaimTracker>) -> Fut,
         Fut: std::future::Future<Output = Result<T, EngineError>>,
     {
         let task_cancel = self.inner.root_cancel.child_token();
@@ -337,8 +342,8 @@ impl EngineHandle {
             ActiveTaskGuard::register(&self.inner, task_id, Arc::clone(&ctrl), paths, &cancel)
                 .await?;
 
-        let claimed = Arc::new(AtomicBool::new(false));
-        let mut op = std::pin::pin!(op(Arc::clone(&ctrl), Arc::clone(&claimed)));
+        let claim_tracker = Arc::new(ClaimTracker::default());
+        let mut op = std::pin::pin!(op(Arc::clone(&ctrl), Arc::clone(&claim_tracker)));
         let res = tokio::select! {
             res = op.as_mut() => res,
             () = cancel.cancelled() => {
@@ -347,7 +352,8 @@ impl EngineHandle {
                 op.await
             }
         };
-        if !claimed.load(Ordering::Acquire) {
+        let mut phase = claim_tracker.phase();
+        if phase == ClaimPhase::Unclaimed {
             if let Some((to, reason, transition_guard)) = registration.release_unclaimed(&ctrl) {
                 let _ = self
                     .set_idle_task_state(task_id, to, reason, true, transition_guard)
@@ -361,14 +367,16 @@ impl EngineHandle {
         loop {
             let forced = ctrl.requested_control.load(Ordering::Acquire) == CTRL_CANCEL;
             if (forced && !finalized_forced) || check_err {
-                self.finalize_canceled_task(
-                    task_id,
-                    forced,
-                    is_canceled_err,
-                    ctrl.effective_pause_on_cancel(pause_on_cancel),
-                    registration.held_keys(),
-                )
-                .await;
+                phase = self
+                    .finalize_canceled_task(
+                        task_id,
+                        phase,
+                        forced,
+                        is_canceled_err,
+                        ctrl.effective_pause_on_cancel(pause_on_cancel),
+                        registration.held_keys(),
+                    )
+                    .await;
                 check_err = false;
                 finalized_forced |= forced;
             }
@@ -382,47 +390,80 @@ impl EngineHandle {
     async fn finalize_canceled_task(
         &self,
         task_id: TransferId,
+        phase: ClaimPhase,
         forced: bool,
         is_canceled_err: bool,
         pause_on_cancel: bool,
         held_keys: &[DestCollisionKey],
-    ) {
-        let Ok(Some(mut t)) = self.inner.storage.get_task(task_id).await else {
-            return;
-        };
-        if forced && !t.state.is_terminal() {
-            let via: &[TransferState] = if t.state == TransferState::Failed {
-                &[TransferState::Queued]
-            } else {
-                &[]
-            };
-            if self
-                .inner
-                .kernel
-                .persist_transition(
-                    task_id,
-                    t.state,
-                    via,
-                    TransferState::Canceled,
-                    Some("canceled".into()),
-                    None,
-                )
-                .await
-                .is_ok()
-            {
-                self.discard_staging(&t, held_keys).await;
+    ) -> ClaimPhase {
+        match phase {
+            ClaimPhase::Unclaimed | ClaimPhase::Settled(TransferState::Completed) => phase,
+            ClaimPhase::Settled(TransferState::Canceled) => {
+                if let Ok(Some(t)) = self.inner.storage.get_task(task_id).await
+                    && t.state == TransferState::Canceled
+                {
+                    self.discard_staging(&t, held_keys).await;
+                }
+                phase
             }
-        } else if is_canceled_err && !t.state.is_terminal() {
-            let _ = self
-                .inner
-                .kernel
-                .handle_transfer_cancel::<()>(&mut t, pause_on_cancel)
-                .await;
-            if t.state == TransferState::Canceled {
-                self.discard_staging(&t, held_keys).await;
+            ClaimPhase::Settled(settled) => {
+                if !forced {
+                    return phase;
+                }
+                let via: &[TransferState] = if settled == TransferState::Failed {
+                    &[TransferState::Queued]
+                } else {
+                    &[]
+                };
+                if let Ok(TaskStateUpdateOutcome::Updated(updated)) = self
+                    .inner
+                    .kernel
+                    .persist_transition_if(
+                        task_id,
+                        settled,
+                        via,
+                        TransferState::Canceled,
+                        Some("canceled".into()),
+                        None,
+                    )
+                    .await
+                {
+                    self.discard_staging(&updated, held_keys).await;
+                    return ClaimPhase::Settled(TransferState::Canceled);
+                }
+                phase
             }
-        } else if t.state == TransferState::Canceled {
-            self.discard_staging(&t, held_keys).await;
+            ClaimPhase::Active => {
+                let Ok(Some(t)) = self.inner.storage.get_task(task_id).await else {
+                    return phase;
+                };
+                if !t.state.is_active() {
+                    return phase;
+                }
+                let (target, reason) = if forced {
+                    (TransferState::Canceled, "canceled")
+                } else if is_canceled_err {
+                    if pause_on_cancel {
+                        (TransferState::Paused, "paused by cancellation")
+                    } else {
+                        (TransferState::Canceled, "canceled")
+                    }
+                } else {
+                    return phase;
+                };
+                if let Ok(TaskStateUpdateOutcome::Updated(updated)) = self
+                    .inner
+                    .kernel
+                    .persist_transition_if(task_id, t.state, &[], target, Some(reason.into()), None)
+                    .await
+                {
+                    if target == TransferState::Canceled {
+                        self.discard_staging(&updated, held_keys).await;
+                    }
+                    return ClaimPhase::Settled(target);
+                }
+                phase
+            }
         }
     }
 }
