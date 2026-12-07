@@ -215,7 +215,10 @@ impl SafePath {
         Self::resolve_contained_segments(base_dir, segments)
     }
 
-    fn resolve_contained_segments(base_dir: &Path, segments: Vec<String>) -> Result<Self, CoreError> {
+    fn resolve_contained_segments(
+        base_dir: &Path,
+        segments: Vec<String>,
+    ) -> Result<Self, CoreError> {
         let canon_base = std::fs::canonicalize(base_dir).map_err(|e| {
             CoreError::UnsafePath(format!(
                 "cannot canonicalize base directory '{}': {e}",

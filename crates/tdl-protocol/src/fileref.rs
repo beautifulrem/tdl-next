@@ -1028,8 +1028,8 @@ mod tests {
                 },
             )],
         });
-        let raw = tl::enums::messages::Messages::ChannelMessages(
-            tl::types::messages::ChannelMessages {
+        let raw =
+            tl::enums::messages::Messages::ChannelMessages(tl::types::messages::ChannelMessages {
                 inexact: false,
                 pts: 1,
                 count: 1,
@@ -1101,8 +1101,7 @@ mod tests {
                 topics: Vec::new(),
                 chats: vec![linked_channel],
                 users: Vec::new(),
-            },
-        );
+            });
 
         let msgs = extract_messages_from_tl(raw, &broadcast_channel, &session);
         let expected_linked = PeerRefData {
