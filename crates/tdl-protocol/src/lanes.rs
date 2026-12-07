@@ -48,7 +48,6 @@ struct MediaLane {
     handle: SenderPoolHandle,
     in_flight: Arc<AtomicUsize>,
     runner_task: JoinHandle<()>,
-    updates_task: JoinHandle<()>,
 }
 
 impl MediaLane {
@@ -59,7 +58,6 @@ impl MediaLane {
     fn abort(&self) {
         self.handle.quit();
         self.runner_task.abort();
-        self.updates_task.abort();
     }
 }
 
@@ -278,7 +276,7 @@ impl MediaLanePool {
             &self.session,
         ));
         let proxy_url = self.proxy_url.read().await.clone();
-        let (handle, runner_task, updates_task) = spawn_sender_pool(
+        let (handle, runner_task) = spawn_sender_pool(
             lane_session,
             &self.config.backend,
             pinned_addr.is_ipv6(),
@@ -294,7 +292,6 @@ impl MediaLanePool {
             handle,
             in_flight: Arc::new(AtomicUsize::new(0)),
             runner_task,
-            updates_task,
         })
     }
 

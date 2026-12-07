@@ -84,7 +84,6 @@ pub(crate) struct MainConnection {
     shut_down: bool,
     _bridge: Option<LoopbackSocksBridge>,
     runner_task: JoinHandle<()>,
-    updates_task: JoinHandle<()>,
 }
 
 impl MainConnection {
@@ -101,10 +100,9 @@ impl MainConnection {
     fn recycle_sender_pool(&mut self, session: &Arc<TdlSession>, config: &BackendConfig) {
         self.handle.quit();
         self.runner_task.abort();
-        self.updates_task.abort();
         let proxy_url = self._bridge.as_ref().map(LoopbackSocksBridge::socks5_url);
         let adapter = Arc::new(session.adapter());
-        let (handle, runner_task, updates_task) = spawn_sender_pool(
+        let (handle, runner_task) = spawn_sender_pool(
             adapter,
             config,
             config.use_ipv6,
@@ -112,7 +110,6 @@ impl MainConnection {
         );
         self.handle = handle;
         self.runner_task = runner_task;
-        self.updates_task = updates_task;
         self.generation = self.generation.wrapping_add(1);
     }
 
@@ -121,7 +118,6 @@ impl MainConnection {
         self.generation = self.generation.wrapping_add(1);
         self.handle.quit();
         self.runner_task.abort();
-        self.updates_task.abort();
         self._bridge.take();
     }
 }
@@ -194,7 +190,6 @@ impl MainHandle {
                 shut_down: false,
                 _bridge: None,
                 runner_task: tokio::spawn(std::future::pending()),
-                updates_task: tokio::spawn(std::future::pending()),
             },
             session,
             config,
@@ -207,7 +202,7 @@ pub(crate) fn spawn_sender_pool<S>(
     config: &BackendConfig,
     use_ipv6: bool,
     proxy_url: Option<&str>,
-) -> (SenderPoolHandle, JoinHandle<()>, JoinHandle<()>)
+) -> (SenderPoolHandle, JoinHandle<()>)
 where
     S: grammers_session::Session + 'static,
     S::Error: std::error::Error + Send + Sync + 'static,
@@ -227,10 +222,9 @@ where
 
     let pool = SenderPool::with_configuration(session, config.api_id, params);
     let handle = pool.handle.thin.clone();
-    let mut updates = pool.updates;
+    drop(pool.updates);
     let runner_task = tokio::spawn(pool.runner.run());
-    let updates_task = tokio::spawn(async move { while updates.recv().await.is_some() {} });
-    (handle, runner_task, updates_task)
+    (handle, runner_task)
 }
 
 pub(super) async fn spawn_main_connection(
@@ -249,7 +243,7 @@ pub(super) async fn spawn_main_connection(
     let proxy_url = bridge.as_ref().map(LoopbackSocksBridge::socks5_url);
 
     let adapter = Arc::new(session.adapter());
-    let (handle, runner_task, updates_task) = spawn_sender_pool(
+    let (handle, runner_task) = spawn_sender_pool(
         adapter,
         config,
         config.use_ipv6,
@@ -263,7 +257,6 @@ pub(super) async fn spawn_main_connection(
             shut_down: false,
             _bridge: bridge,
             runner_task,
-            updates_task,
         },
         proxy_url,
     ))
