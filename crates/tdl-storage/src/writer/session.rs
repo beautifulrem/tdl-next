@@ -57,6 +57,15 @@ pub(crate) fn upsert_namespace_profile_tx(
     with_immediate_tx(conn, |tx| upsert_namespace_profile_in_tx(tx, rec))
 }
 
+fn delete_namespace_upload_idem_in_tx(tx: &Connection, ns: &Namespace) -> Result<(), StorageError> {
+    let lower = format!("upload_idem:{}:", ns.as_str());
+    let upper = format!("upload_idem:{};", ns.as_str());
+    let mut stmt =
+        tx.prepare_cached("DELETE FROM app_metadata WHERE key >= ?1 AND key < ?2;")?;
+    stmt.execute(params![lower, upper])?;
+    Ok(())
+}
+
 pub(crate) fn delete_namespace_tx(
     conn: &mut Connection,
     ns: &Namespace,
@@ -74,6 +83,15 @@ pub(crate) fn delete_namespace_tx(
             }
         }
     }
+    if !task_ids.is_empty() {
+        let mut del_meta = tx.prepare_cached("DELETE FROM app_metadata WHERE key = ?1;")?;
+        for id in &task_ids {
+            for prefix in ["upload_state:", "dl_retry:", "upload_retry:"] {
+                del_meta.execute(params![format!("{prefix}{id}")])?;
+            }
+        }
+    }
+    delete_namespace_upload_idem_in_tx(&tx, ns)?;
     {
         let mut audit_stmt = tx.prepare_cached("DELETE FROM config_audit WHERE namespace = ?1;")?;
         audit_stmt.execute(params![ns.as_str()])?;
@@ -284,9 +302,10 @@ fn save_session_split_in_tx(
 ) -> Result<(), StorageError> {
     let existing = query_namespace(tx, ns.as_str())?;
 
-    let (rec, purge_stale_peers) = match existing {
+    let (rec, purge_stale_peers, purge_upload_idem) = match existing {
         Some(prev) => {
             let user_changed = session.user_id.is_some() && prev.user_id != session.user_id;
+            let switched_account = prev.user_id.is_some() && user_changed;
             let (username, first_name, last_name, is_bot) = if session.overwrite_profile_fields {
                 (
                     session.username.clone(),
@@ -319,6 +338,7 @@ fn save_session_split_in_tx(
                     updated_at_ms: now_ms,
                 },
                 user_changed || session.overwrite_profile_fields,
+                switched_account,
             )
         }
         None => {
@@ -335,7 +355,7 @@ fn save_session_split_in_tx(
             rec.last_name = session.last_name.clone();
             rec.is_bot = session.is_bot;
             rec.secret_ref = Some(session.secret_ref.clone());
-            (rec, false)
+            (rec, false, false)
         }
     };
 
@@ -344,6 +364,9 @@ fn save_session_split_in_tx(
     save_updates_state_in_tx(tx, ns, &session.updates_state, now_ms)?;
     if purge_stale_peers {
         delete_peers_in_tx(tx, ns)?;
+    }
+    if purge_upload_idem {
+        delete_namespace_upload_idem_in_tx(tx, ns)?;
     }
     upsert_peers_in_tx(tx, ns, peers, now_ms)?;
     Ok(())

@@ -632,3 +632,140 @@ async fn mark_chunk_done_resize_syncs_tasks_total_size_across_overlay_flush_and_
 
     storage.shutdown().await.expect("shutdown");
 }
+
+#[tokio::test]
+async fn purge_namespace_and_user_switch_clean_namespace_app_metadata() {
+    let tmp = tempdir().expect("tempdir");
+    let storage = StorageHandle::open_in_dir(tmp.path())
+        .await
+        .expect("open storage");
+    let secrets =
+        SecretStore::open(tmp.path(), SecretBackendMode::EncryptedFileOnly).expect("open secrets");
+
+    let ns_a = Namespace::new("work").expect("ns_a");
+    let ns_b = Namespace::new("work_2").expect("ns_b");
+
+    let task_a = TransferTask::new(ns_a.clone(), TransferKind::Upload, 4096, 100);
+    let task_b = TransferTask::new(ns_b.clone(), TransferKind::Upload, 4096, 101);
+    storage.upsert_task(&task_a).await.expect("upsert a");
+    storage.upsert_task(&task_b).await.expect("upsert b");
+
+    for (k, v) in [
+        ("upload_idem:work:abc123", "{\"completed\":true}"),
+        ("upload_idem:work_2:def456", "{\"completed\":true}"),
+        (&format!("upload_state:{}", task_a.id), "{}"),
+        (&format!("dl_retry:{}", task_a.id), "x"),
+        (&format!("upload_retry:{}", task_a.id), "y"),
+        (&format!("upload_state:{}", task_b.id), "{}"),
+        ("global_unrelated", "keep"),
+    ] {
+        storage
+            .save_app_metadata(k, v, 200)
+            .await
+            .expect("save meta");
+    }
+
+    // Purging `work` deletes its upload_idem and task-scoped metadata, never touching `work_2`.
+    storage
+        .purge_namespace_all(&secrets, &ns_a)
+        .await
+        .expect("purge work");
+    assert_eq!(
+        storage
+            .get_app_metadata("upload_idem:work:abc123")
+            .await
+            .expect("get"),
+        None
+    );
+    for prefix in ["upload_state:", "dl_retry:", "upload_retry:"] {
+        assert_eq!(
+            storage
+                .get_app_metadata(&format!("{prefix}{}", task_a.id))
+                .await
+                .expect("get"),
+            None
+        );
+    }
+    assert_eq!(
+        storage
+            .get_app_metadata("upload_idem:work_2:def456")
+            .await
+            .expect("get"),
+        Some("{\"completed\":true}".to_string())
+    );
+    assert_eq!(
+        storage
+            .get_app_metadata(&format!("upload_state:{}", task_b.id))
+            .await
+            .expect("get"),
+        Some("{}".to_string())
+    );
+    assert_eq!(
+        storage
+            .get_app_metadata("global_unrelated")
+            .await
+            .expect("get"),
+        Some("keep".to_string())
+    );
+
+    // Switching user_id inside `work_2` also clears `upload_idem:work_2:*`.
+    let make_snap = |seed: u8| SessionSnapshot {
+        home_dc: 2,
+        dc_options: vec![SnapshotDcOption {
+            id: 2,
+            ipv4: SocketAddrV4::new(Ipv4Addr::new(149, 154, 167, 51), 443),
+            ipv6: SocketAddrV6::new(Ipv6Addr::UNSPECIFIED, 0, 0, 0),
+            auth_key_hex: Some(
+                synthetic_auth_key(seed)
+                    .iter()
+                    .map(|b| format!("{b:02x}"))
+                    .collect(),
+            ),
+        }],
+        updates_state: SnapshotUpdatesState::default(),
+        peers: Vec::new(),
+        media_only_endpoints: Default::default(),
+        cdn_endpoints: Default::default(),
+    };
+    storage
+        .save_session_split_with_proxy(
+            &secrets,
+            &ns_b,
+            &AppProfile::desktop(),
+            (Some(1001), None),
+            &make_snap(0x11),
+            1000,
+        )
+        .await
+        .expect("save user 1001");
+    // Initial user_id None -> Some(1001) does not wipe same-account upload_idem.
+    assert!(
+        storage
+            .get_app_metadata("upload_idem:work_2:def456")
+            .await
+            .expect("get")
+            .is_some()
+    );
+
+    storage
+        .save_session_split_with_proxy(
+            &secrets,
+            &ns_b,
+            &AppProfile::desktop(),
+            (Some(2002), None),
+            &make_snap(0x22),
+            1001,
+        )
+        .await
+        .expect("save user 2002");
+    assert_eq!(
+        storage
+            .get_app_metadata("upload_idem:work_2:def456")
+            .await
+            .expect("get"),
+        None,
+        "switching Telegram user inside a namespace must clear upload_idem records"
+    );
+
+    storage.shutdown().await.expect("shutdown");
+}
