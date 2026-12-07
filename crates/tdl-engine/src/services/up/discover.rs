@@ -45,6 +45,7 @@ pub(super) struct DiscoveredFile {
     pub(super) mtime_secs: i64,
     pub(super) mtime_subsec_nanos: u32,
     pub(super) thumb_path: Option<PathBuf>,
+    pub(super) thumb_canon_path: Option<PathBuf>,
     pub(super) thumb_meta: Option<(u64, i64, u32)>,
     pub(super) thumb_mime: Option<&'static str>,
 }
@@ -111,10 +112,16 @@ pub(super) fn collect_upload_files(
             .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
             .unwrap_or_default();
 
-        let (thumb_path, thumb_meta, thumb_mime) = match find_and_validate_thumb(&path)? {
-            Some((tp, tm, mime)) => (Some(tp), Some(tm), Some(mime)),
-            None => (None, None, None),
-        };
+        let (thumb_path, thumb_canon_path, thumb_meta, thumb_mime) =
+            match find_and_validate_thumb(&path)? {
+                Some(thumb) => (
+                    Some(thumb.path),
+                    Some(thumb.canon_path),
+                    Some(thumb.meta),
+                    Some(thumb.mime),
+                ),
+                None => (None, None, None, None),
+            };
         out.push(DiscoveredFile {
             path,
             canon_path: canon,
@@ -122,6 +129,7 @@ pub(super) fn collect_upload_files(
             mtime_secs: mtime.as_secs() as i64,
             mtime_subsec_nanos: mtime.subsec_nanos(),
             thumb_path,
+            thumb_canon_path,
             thumb_meta,
             thumb_mime,
         });
@@ -172,7 +180,12 @@ fn walk_upload_path_depth(
     )))
 }
 
-type ValidatedThumb = (PathBuf, (u64, i64, u32), &'static str);
+struct ValidatedThumb {
+    path: PathBuf,
+    canon_path: PathBuf,
+    meta: (u64, i64, u32),
+    mime: &'static str,
+}
 
 fn find_and_validate_thumb(file_path: &Path) -> Result<Option<ValidatedThumb>, EngineError> {
     let stem_thumb = file_path.with_extension("thumb");
@@ -197,6 +210,8 @@ fn find_and_validate_thumb(file_path: &Path) -> Result<Option<ValidatedThumb>, E
             thumb_path.display()
         )));
     }
+    let thumb_canon_path = std::fs::canonicalize(&thumb_path)
+        .map_err(|e| EngineError::from_io_with_path(thumb_path.display().to_string(), e))?;
     if meta.len() == 0 {
         return Err(EngineError::InvalidInput(format!(
             "invalid empty thumbnail file '{}'",
@@ -221,7 +236,12 @@ fn find_and_validate_thumb(file_path: &Path) -> Result<Option<ValidatedThumb>, E
         thumb_mtime.as_secs() as i64,
         thumb_mtime.subsec_nanos(),
     );
-    Ok(Some((thumb_path, thumb_meta, detected_mime)))
+    Ok(Some(ValidatedThumb {
+        path: thumb_path,
+        canon_path: thumb_canon_path,
+        meta: thumb_meta,
+        mime: detected_mime,
+    }))
 }
 
 pub(super) fn prepare_upload_item(
@@ -345,7 +365,7 @@ pub(super) fn compute_upload_idem_key(
             hasher.update((caption.len() as u64).to_le_bytes());
             hasher.update(caption.as_bytes());
         }
-        if let Some(ref tp) = item.file.thumb_path {
+        if let Some(ref tp) = item.file.thumb_canon_path {
             let tp_str = tp.to_string_lossy();
             hasher.update([1u8]);
             hasher.update((tp_str.len() as u64).to_le_bytes());
@@ -362,4 +382,58 @@ pub(super) fn compute_upload_idem_key(
     }
     let hex = encode_hex_lower(&hasher.finalize());
     format!("upload_idem:{}:{hex}", ns.as_str())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tdl_protocol::PeerIdKind;
+
+    #[test]
+    fn upload_idem_key_uses_canonical_thumb_path() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let sub = tmp.path().join("sub");
+        std::fs::create_dir_all(&sub).expect("mkdir sub");
+
+        let direct_file = tmp.path().join("clip.bin");
+        let thumb_file = tmp.path().join("clip.thumb");
+        std::fs::write(&direct_file, b"payload").expect("write clip");
+        // Minimal valid JPEG SOI + EOI magic bytes so MIME sniff accepts it as image/jpeg.
+        std::fs::write(
+            &thumb_file,
+            [0xFF, 0xD8, 0xFF, 0xE0, 0x00, 0x10, 0xFF, 0xD9],
+        )
+        .expect("write thumb");
+
+        let dotted_file = sub.join("..").join("clip.bin");
+        let direct_items: Vec<_> = collect_upload_files(&[direct_file], &[], &[])
+            .expect("collect direct")
+            .into_iter()
+            .map(|f| prepare_upload_item(f, false).expect("prepare direct"))
+            .collect();
+        let dotted_items: Vec<_> = collect_upload_files(&[dotted_file], &[], &[])
+            .expect("collect dotted")
+            .into_iter()
+            .map(|f| prepare_upload_item(f, false).expect("prepare dotted"))
+            .collect();
+
+        assert_ne!(
+            direct_items[0].file.thumb_path,
+            dotted_items[0].file.thumb_path
+        );
+        assert_eq!(
+            direct_items[0].file.thumb_canon_path,
+            dotted_items[0].file.thumb_canon_path
+        );
+
+        let ns = Namespace::default();
+        let target = PeerRefData {
+            kind: PeerIdKind::User,
+            id: 42,
+            access_hash: None,
+        };
+        let k1 = compute_upload_idem_key(&ns, &target, None, "cap", &direct_items);
+        let k2 = compute_upload_idem_key(&ns, &target, None, "cap", &dotted_items);
+        assert_eq!(k1, k2);
+    }
 }
