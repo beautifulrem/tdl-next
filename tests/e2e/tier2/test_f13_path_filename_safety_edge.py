@@ -58,7 +58,7 @@ def test_f13_t2_rejects_dotdot_and_slash_in_raw_filename_template(
 ) -> None:
     with MultiDcMockCluster() as cluster:
         env = bootstrap_authenticated_cluster(runner, cluster, pty=True)
-        _, _, expected_sha = seed_mock_media(
+        seed_mock_media(
             cluster,
             file_id=13202,
             file_name="../../escaped.bin",
@@ -80,16 +80,12 @@ def test_f13_t2_rejects_dotdot_and_slash_in_raw_filename_template(
             ],
             env=env,
         )
+        res.assert_exit(5)
+        assert "panicked at" not in (res.stdout + res.stderr).lower()
         assert not (sandbox.workdir / "escaped.bin").exists()
         assert not (sandbox.workdir / "sub" / "escaped.bin").exists()
         assert not list(sandbox.workdir.glob("*.part"))
-        if res.returncode == 0:
-            downloaded = [
-                p for p in dl_dir.rglob("*") if p.is_file() and not p.name.endswith(".part")
-            ]
-            assert len(downloaded) == 1, f"Expected 1 sanitized file in {dl_dir}, got {downloaded}"
-            assert downloaded[0].resolve().is_relative_to(dl_dir.resolve())
-            assert hashlib.sha256(downloaded[0].read_bytes()).hexdigest() == expected_sha
+        assert not list(dl_dir.rglob("*"))
 
 
 def test_f13_t2_rejects_absolute_path_in_template_output(
@@ -98,9 +94,7 @@ def test_f13_t2_rejects_absolute_path_in_template_output(
 ) -> None:
     with MultiDcMockCluster() as cluster:
         env = bootstrap_authenticated_cluster(runner, cluster, pty=True)
-        _, _, expected_sha = seed_mock_media(
-            cluster, file_id=13203, file_name="abs.bin", size=4096, msg_id=11
-        )
+        seed_mock_media(cluster, file_id=13203, file_name="abs.bin", size=4096, msg_id=11)
 
         dl_dir = sandbox.workdir / "abs_contained"
         dl_dir.mkdir(parents=True, exist_ok=True)
@@ -118,14 +112,10 @@ def test_f13_t2_rejects_absolute_path_in_template_output(
             ],
             env=env,
         )
+        res.assert_exit(5)
+        assert "panicked at" not in (res.stdout + res.stderr).lower()
         assert not abs_target.exists(), "Absolute path template escaped --dir"
-        if res.returncode == 0:
-            downloaded = [
-                p for p in dl_dir.rglob("*") if p.is_file() and not p.name.endswith(".part")
-            ]
-            assert len(downloaded) == 1, f"Expected 1 sanitized file in {dl_dir}, got {downloaded}"
-            assert downloaded[0].resolve().is_relative_to(dl_dir.resolve())
-            assert hashlib.sha256(downloaded[0].read_bytes()).hexdigest() == expected_sha
+        assert not list(dl_dir.rglob("*"))
 
 
 def test_f13_t2_rejects_symlink_escape_directory_and_file(

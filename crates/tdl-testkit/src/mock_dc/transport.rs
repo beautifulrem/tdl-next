@@ -181,31 +181,19 @@ async fn handle_dc_connection(
         let auth_key = if is_cdn {
             let evict_404 = {
                 let mut faults = shared.faults.inner.lock().await;
-                if faults.evict_cdn_auth_key_once {
-                    faults.evict_cdn_auth_key_once = false;
-                    true
-                } else {
-                    false
-                }
+                std::mem::replace(&mut faults.evict_cdn_auth_key_once, false)
             };
             if evict_404 {
                 shared.cdn_session_keys.write().await.clear();
-                let mut w = writer_state.lock().await;
-                w.1.write_all(&(-404i32).to_le_bytes())
+                None
+            } else {
+                shared
+                    .cdn_session_keys
+                    .read()
                     .await
-                    .map_err(|e| format!("write -404 status failed: {e}"))?;
-                w.1.flush()
-                    .await
-                    .map_err(|e| format!("flush -404 status failed: {e}"))?;
-                continue;
+                    .get(&key_id_i64)
+                    .cloned()
             }
-            shared
-                .cdn_session_keys
-                .read()
-                .await
-                .get(&key_id_i64)
-                .cloned()
-                .ok_or_else(|| "unknown CDN auth key".to_string())?
         } else if let Some(k) = shared
             .dynamic_dc_auth_keys
             .read()
@@ -213,7 +201,7 @@ async fn handle_dc_connection(
             .get(&(dc_id, key_id_i64))
             .cloned()
         {
-            k
+            Some(k)
         } else if let Some(k) = shared
             .global_auth_keys
             .read()
@@ -221,15 +209,15 @@ async fn handle_dc_connection(
             .get(&key_id_i64)
             .cloned()
         {
-            k
-        } else if let Some(k) = shared
-            .dc_auth_keys
-            .get(&dc_id)
-            .filter(|ak| i64::from_le_bytes(ak.key_id()) == key_id_i64)
-            .cloned()
-        {
-            k
+            Some(k)
         } else {
+            shared
+                .dc_auth_keys
+                .get(&dc_id)
+                .filter(|ak| i64::from_le_bytes(ak.key_id()) == key_id_i64)
+                .cloned()
+        };
+        let Some(auth_key) = auth_key else {
             let mut w = writer_state.lock().await;
             w.1.write_all(&(-404i32).to_le_bytes())
                 .await

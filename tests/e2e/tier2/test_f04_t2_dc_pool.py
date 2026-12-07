@@ -75,30 +75,18 @@ def test_f04_t2_pool_1_still_isolates_rpc_from_media(
 def test_f04_t2_pool_zero_clamped_or_rejected_safely(
     runner: TdlRunner, sandbox: Sandbox
 ) -> None:
-    """--pool 0 must either clamp safely to >= 1 lane or exit non-zero without panic/unbounded lanes."""
+    """--pool 0 must be rejected cleanly with exit code 2 and no panic."""
     out_dir = sandbox.workdir / "out"
     out_dir.mkdir(parents=True, exist_ok=True)
 
-    with MultiDcMockCluster() as cluster:
-        env = bootstrap_authenticated_cluster(runner, cluster)
-        _, expected_sha = seed_file(
-            cluster, file_id=4103, dc_id=2, size=256 * 1024, seed=103, file_name="pool0.bin"
-        )
-        cluster.state.audit_log.clear()
-
-        res = runner.run(
-            ["dl", "-u", "https://t.me/c/2001/11", "-d", str(out_dir), "--pool", "0"],
-            env=env,
-            timeout=15.0,
-        )
-
-        if res.returncode == 0:
-            files = non_part_files(out_dir, recursive=False)
-            assert len(files) == 1
-            assert sha256_file(files[0]) == expected_sha
-            assert 1 <= len(cluster.state.media_session_ids(dc_id=2)) <= 2
-        else:
-            assert res.returncode > 0, f"Process terminated abnormally with {res.returncode}"
+    res = runner.run(
+        ["dl", "-u", "https://t.me/c/2001/11", "-d", str(out_dir), "--pool", "0"],
+        timeout=15.0,
+    )
+    res.assert_exit(2)
+    combined = res.stdout + res.stderr
+    assert "panicked at" not in combined.lower()
+    assert "pool_size" in combined
 
 
 def test_f04_t2_mid_transfer_tcp_reset_recovers_lane(
