@@ -299,19 +299,29 @@ pub async fn dispatch(
             });
 
             let res = match other {
-                Commands::Login(args) => auth::run_login(args, app, output, sig_num).await,
-                Commands::Account(args) => auth::run_account(args, app, output, sig_num).await,
-                Commands::Logout(args) => auth::run_logout(args, app, output, sig_num).await,
-                Commands::Download(args) => dl::run(args, app, output, sig_num).await,
-                Commands::Upload(args) => up::run(args, app, output, sig_num).await,
-                Commands::Forward(args) => forward::run(args, app, output, sig_num).await,
-                Commands::Chat(args) => chat::run(args, app, output, sig_num).await,
-                Commands::Backup(args) => backup::run_backup(args, app, output, sig_num).await,
-                Commands::Recover(args) => backup::run_recover(args, app, output, sig_num).await,
-                Commands::Update(args) => update::run(args, app, output, sig_num).await,
-                Commands::Doctor(args) => doctor::run(args, app, output, sig_num).await,
+                Commands::Login(args) => {
+                    Box::pin(auth::run_login(args, app, output, sig_num)).await
+                }
+                Commands::Account(args) => {
+                    Box::pin(auth::run_account(args, app, output, sig_num)).await
+                }
+                Commands::Logout(args) => {
+                    Box::pin(auth::run_logout(args, app, output, sig_num)).await
+                }
+                Commands::Download(args) => Box::pin(dl::run(args, app, output, sig_num)).await,
+                Commands::Upload(args) => Box::pin(up::run(args, app, output, sig_num)).await,
+                Commands::Forward(args) => Box::pin(forward::run(args, app, output, sig_num)).await,
+                Commands::Chat(args) => Box::pin(chat::run(args, app, output, sig_num)).await,
+                Commands::Backup(args) => {
+                    Box::pin(backup::run_backup(args, app, output, sig_num)).await
+                }
+                Commands::Recover(args) => {
+                    Box::pin(backup::run_recover(args, app, output, sig_num)).await
+                }
+                Commands::Update(args) => Box::pin(update::run(args, app, output, sig_num)).await,
+                Commands::Doctor(args) => Box::pin(doctor::run(args, app, output, sig_num)).await,
                 #[cfg(feature = "tui")]
-                Commands::Tui(args) => tui::run(args, app, output, sig_num).await,
+                Commands::Tui(args) => Box::pin(tui::run(args, app, output, sig_num)).await,
                 Commands::Version(_)
                 | Commands::Completion(_)
                 | Commands::Extension(_)

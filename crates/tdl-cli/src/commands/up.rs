@@ -52,7 +52,7 @@ pub async fn run(
             remove: args.rm,
             restart: args.restart,
         };
-        async move { engine.submit_upload(opts, cancel).await }
+        async move { Box::pin(engine.submit_upload(opts, cancel)).await }
     })
     .await?;
 

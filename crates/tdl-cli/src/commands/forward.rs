@@ -40,7 +40,7 @@ pub async fn run(
             drop_author: args.drop_author,
             drop_captions: args.drop_captions,
         };
-        async move { engine.submit_forward(opts, cancel).await }
+        async move { Box::pin(engine.submit_forward(opts, cancel)).await }
     })
     .await?;
 

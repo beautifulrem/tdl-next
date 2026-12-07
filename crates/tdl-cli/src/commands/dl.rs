@@ -95,7 +95,7 @@ pub async fn run(
             restart: args.restart,
             overwrite: args.overwrite,
         };
-        async move { engine.submit_download(opts, cancel).await }
+        async move { Box::pin(engine.submit_download(opts, cancel)).await }
     })
     .await?;
     let mut stdout = io::stdout().lock();

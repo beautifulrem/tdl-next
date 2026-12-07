@@ -104,7 +104,7 @@ where
         .and_then(system_proxy::redact_endpoint);
     let sig_num = Arc::new(AtomicI32::new(0));
     let mut notice = None;
-    let code = match commands::dispatch(cli, Arc::clone(&sig_num), &mut notice).await {
+    let code = match Box::pin(commands::dispatch(cli, Arc::clone(&sig_num), &mut notice)).await {
         Ok(code) => code,
         Err(err) => {
             let sig = commands::interrupted_signal(&sig_num);
