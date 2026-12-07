@@ -303,6 +303,27 @@ mod tests {
         );
         assert_eq!(dual_table.cdn_addr(203, false), Some(cdn_v4));
         assert_eq!(dual_table.cdn_addr(203, true), Some(cdn_v6));
+
+        // Non-default IPv4-only DC restored via from_snapshot synthesizes IPv4-mapped IPv6 so
+        // use_ipv6=true has a valid endpoint, while an IPv6-only DC reports false for use_ipv6=false.
+        let mut custom_snap = dual_restored.export_snapshot();
+        custom_snap.dc_options.push(crate::SnapshotDcOption {
+            id: 6,
+            ipv4: "198.51.100.6:443".parse().expect("v4"),
+            ipv6: "[::]:0".parse().expect("unspec v6"),
+            auth_key_hex: None,
+        });
+        custom_snap.dc_options.push(crate::SnapshotDcOption {
+            id: 7,
+            ipv4: "0.0.0.0:0".parse().expect("unspec v4"),
+            ipv6: "[2001:db8::7]:443".parse().expect("v6"),
+            auth_key_hex: None,
+        });
+        let custom_restored = TdlSession::from_snapshot(custom_snap);
+        assert!(custom_restored.has_dc_endpoint(6, false));
+        assert!(custom_restored.has_dc_endpoint(6, true));
+        assert!(!custom_restored.has_dc_endpoint(7, false));
+        assert!(custom_restored.has_dc_endpoint(7, true));
     }
 
     #[tokio::test]

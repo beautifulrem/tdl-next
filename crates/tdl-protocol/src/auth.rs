@@ -107,7 +107,7 @@ async fn migrate_home_dc(
             "cannot migrate home DC to non-positive DC id {new_dc}"
         )));
     }
-    if !session.has_dc_endpoint(new_dc)
+    if !session.has_dc_endpoint(new_dc, preauth.use_ipv6)
         && let Ok(tl::enums::Config::Config(cfg)) = invoke_dc_raw_with_timeout(
             handle,
             old_dc,
@@ -118,7 +118,7 @@ async fn migrate_home_dc(
     {
         session.absorb_tl_config(&cfg);
     }
-    if !session.has_dc_endpoint(new_dc) {
+    if !session.has_dc_endpoint(new_dc, preauth.use_ipv6) {
         return Err(ProtocolError::NotFound(format!(
             "no endpoint for DC {new_dc}"
         )));
@@ -583,6 +583,18 @@ mod tests {
         let err = migrate_home_dc(&handle, &session, 2, 99, true, preauth())
             .await
             .expect_err("unconfigured DC must be rejected");
+        assert!(matches!(err, ProtocolError::NotFound(_)), "got {err:?}");
+        assert_eq!(session.home_dc_id(), 2);
+
+        // An IPv6-only DC endpoint must also be rejected when `use_ipv6 == false` without
+        // mutating `home_dc`.
+        let v6_only: std::net::SocketAddr = "[2001:db8::9]:443".parse().expect("v6 addr");
+        session.set_dc_endpoint(9, v6_only, None, false, false);
+        assert!(!session.has_dc_endpoint(9, false));
+        assert!(session.has_dc_endpoint(9, true));
+        let err = migrate_home_dc(&handle, &session, 2, 9, true, preauth())
+            .await
+            .expect_err("IPv6-only DC must be rejected when use_ipv6=false");
         assert!(matches!(err, ProtocolError::NotFound(_)), "got {err:?}");
         assert_eq!(session.home_dc_id(), 2);
     }

@@ -147,6 +147,17 @@ impl TdlSession {
                 .and_modify(|existing| {
                     if has_v4 {
                         existing.ipv4 = dc.ipv4;
+                        if !has_v6
+                            && (existing.ipv6.ip().is_unspecified()
+                                || existing.ipv6.ip().to_ipv4_mapped().is_some())
+                        {
+                            existing.ipv6 = SocketAddrV6::new(
+                                dc.ipv4.ip().to_ipv6_mapped(),
+                                dc.ipv4.port(),
+                                0,
+                                0,
+                            );
+                        }
                     }
                     if has_v6 {
                         existing.ipv6 = dc.ipv6;
@@ -155,10 +166,14 @@ impl TdlSession {
                         existing.auth_key = auth_key;
                     }
                 })
-                .or_insert(DcOption {
+                .or_insert_with(|| DcOption {
                     id: dc.id,
                     ipv4: dc.ipv4,
-                    ipv6: dc.ipv6,
+                    ipv6: if has_v4 && !has_v6 {
+                        SocketAddrV6::new(dc.ipv4.ip().to_ipv6_mapped(), dc.ipv4.port(), 0, 0)
+                    } else {
+                        dc.ipv6
+                    },
                     auth_key,
                 });
         }

@@ -19,7 +19,7 @@ impl MediaPool for GrammersBackend {
     async fn acquire_lane(&self, dc_id: i32) -> Result<LaneLease, ProtocolError> {
         let home_dc = self.session.home_dc_id();
         if (self.test_dc_key.is_some() && !self.config_refreshed.load(Ordering::Acquire))
-            || (!self.session.has_dc_endpoint(dc_id) && dc_id != home_dc)
+            || (!self.session.has_dc_endpoint(dc_id, self.config.use_ipv6) && dc_id != home_dc)
         {
             self.refresh_dc_config()
                 .await
@@ -110,7 +110,10 @@ impl MediaPool for GrammersBackend {
                 .unwrap_or_else(|p| p.into_inner())
                 .contains(&redirect.dc_id);
         if (self.test_dc_key.is_some() && !self.config_refreshed.load(Ordering::Acquire))
-            || (!self.session.has_dc_endpoint(master_dc_id) && master_dc_id != home_dc)
+            || (!self
+                .session
+                .has_dc_endpoint(master_dc_id, self.config.use_ipv6)
+                && master_dc_id != home_dc)
             || cdn_missing
         {
             self.refresh_dc_config()

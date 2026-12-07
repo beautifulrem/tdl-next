@@ -165,7 +165,7 @@ impl GrammersBackend {
 
     pub(super) async fn ensure_dc_ready(&self, dc_id: i32) -> Result<(), ProtocolError> {
         if self.test_dc_key.is_some()
-            && !self.session.has_dc_endpoint(dc_id)
+            && !self.session.has_dc_endpoint(dc_id, self.config.use_ipv6)
             && dc_id != self.session.home_dc_id()
         {
             self.refresh_dc_config().await?;

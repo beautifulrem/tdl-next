@@ -273,16 +273,22 @@ impl TdlSession {
             .retain(|dc_id, dc| dc.auth_key.is_some() || overrides.contains_key(dc_id));
     }
 
-    /// Returns true if an endpoint address is known for `dc_id`.
-    pub(crate) fn has_dc_endpoint(&self, dc_id: i32) -> bool {
+    /// Returns true if a usable endpoint address for the selected address family (`use_ipv6`) is
+    /// known for `dc_id`.
+    pub(crate) fn has_dc_endpoint(&self, dc_id: i32, use_ipv6: bool) -> bool {
         let guard = self.read_state();
-        if guard.endpoint_overrides.contains_key(&dc_id) {
-            return true;
+        let (ipv4, ipv6) = if let Some(&override_addr) = guard.endpoint_overrides.get(&dc_id) {
+            split_v4_v6(override_addr)
+        } else if let Some(dc) = guard.data.dc_options.get(&dc_id) {
+            (dc.ipv4, dc.ipv6)
+        } else {
+            return false;
+        };
+        if use_ipv6 {
+            !ipv6.ip().is_unspecified() && ipv6.port() != 0
+        } else {
+            !ipv4.ip().is_unspecified() && ipv4.port() != 0
         }
-        guard.data.dc_options.get(&dc_id).is_some_and(|dc| {
-            (!dc.ipv4.ip().is_unspecified() && dc.ipv4.port() != 0)
-                || (!dc.ipv6.ip().is_unspecified() && dc.ipv6.port() != 0)
-        })
     }
 
     /// Returns whether a 256-byte `auth_key` is stored for `dc_id` without copying key material.
