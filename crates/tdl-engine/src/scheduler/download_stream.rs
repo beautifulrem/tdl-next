@@ -60,13 +60,7 @@ impl TransferKernel {
         let mut writer_opt =
             Some(BoundedDiskWriter::open(paths.clone(), 0, false, &self.config.disk).await?);
         let res = self
-            .run_unknown_size_download_inner(
-                req,
-                task,
-                &mut writer_opt,
-                initial_refreshes,
-                cancel,
-            )
+            .run_unknown_size_download_inner(req, task, &mut writer_opt, initial_refreshes, cancel)
             .await;
         if let Some(w) = writer_opt {
             w.close().await;

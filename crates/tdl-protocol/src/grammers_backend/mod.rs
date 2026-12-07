@@ -646,7 +646,10 @@ pub(crate) async fn import_authorization_on_sender(
             handle, dc_id, &req.0, timeout,
         )
         .await;
-    let is_404 = res.as_ref().err().is_some_and(crate::error::is_transport_404);
+    let is_404 = res
+        .as_ref()
+        .err()
+        .is_some_and(crate::error::is_transport_404);
     ImportAuthOutcome {
         result: res
             .map(|_| ())

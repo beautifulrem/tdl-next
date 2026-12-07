@@ -400,9 +400,9 @@ impl MediaLanePool {
                 let mut guard = self.lanes.write().await;
                 if let Some(vec) = guard.get_mut(&dc_id) {
                     vec.retain(|lane| {
-                        let same_keyspace =
-                            self.uses_live_media_keyspace(lane.pinned_addr, lane.is_media_only)
-                                == separate_media_key;
+                        let same_keyspace = self
+                            .uses_live_media_keyspace(lane.pinned_addr, lane.is_media_only)
+                            == separate_media_key;
                         if same_keyspace {
                             aborted.push(Arc::clone(lane));
                             false
@@ -534,8 +534,13 @@ impl MediaLanePool {
                 key_before,
                 lane,
             } if outcome.is_404 => {
-                self.invalidate_rejected_key_locked(dc_id, true, key_before.as_deref(), Some(&lane))
-                    .await;
+                self.invalidate_rejected_key_locked(
+                    dc_id,
+                    true,
+                    key_before.as_deref(),
+                    Some(&lane),
+                )
+                .await;
                 if reused_cached_key {
                     // Cached media_only key was evicted by Telegram: re-key once and retry import.
                     match self

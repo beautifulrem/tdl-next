@@ -1032,10 +1032,16 @@ async fn photo_upload_with_rm_ignores_and_preserves_sibling_thumb() {
     let photo_path = tmp.path().join("clip.jpg");
     let thumb_path = tmp.path().join("clip.thumb");
     // Minimal valid JPEG magic bytes.
-    std::fs::write(&photo_path, [0xFF, 0xD8, 0xFF, 0xE0, 0x00, 0x10, 0xFF, 0xD9])
-        .expect("write photo");
-    std::fs::write(&thumb_path, [0xFF, 0xD8, 0xFF, 0xE0, 0x00, 0x10, 0xFF, 0xD9])
-        .expect("write thumb");
+    std::fs::write(
+        &photo_path,
+        [0xFF, 0xD8, 0xFF, 0xE0, 0x00, 0x10, 0xFF, 0xD9],
+    )
+    .expect("write photo");
+    std::fs::write(
+        &thumb_path,
+        [0xFF, 0xD8, 0xFF, 0xE0, 0x00, 0x10, 0xFF, 0xD9],
+    )
+    .expect("write thumb");
 
     let summary = engine
         .submit_upload(
