@@ -745,6 +745,163 @@ async fn backup_import_rejects_non_positive_auth_key_dc_ids_and_i32_min_endpoint
     assert!(matches!(err, StorageError::Domain(_)), "got {err:?}");
     assert!(secrets.load_account(&ns).is_err(), "must not mutate vault");
 
+    // `upsert_namespace_profile` must reject non-positive `home_dc`.
+    for bad_home in [0, -2, i32::MIN] {
+        let err = storage
+            .upsert_namespace_profile(NamespaceRecord::new(
+                ns.clone(),
+                "desktop",
+                Some(2040),
+                bad_home,
+                5_000,
+            ))
+            .await
+            .expect_err("upsert_namespace_profile must reject home_dc <= 0");
+        assert!(matches!(err, StorageError::Domain(_)), "got {err:?}");
+    }
+
+    // Negative dc_id rows exist solely for dual-stack IPv6 media_only/cdn sidecars and must not
+    // carry primary IPv4/IPv6 addresses in backup imports.
+    for (bad_v4, bad_v6) in [
+        ("198.51.100.1:443", "[::]:0"),
+        ("0.0.0.0:0", "[2001:db8::1]:443"),
+    ] {
+        let bad_neg_ep_bundle = NamespaceBackupBundle {
+            version: BACKUP_BUNDLE_VERSION,
+            namespaces: BTreeMap::from([(
+                ns.as_str().to_string(),
+                NamespaceBackupEntry {
+                    api_id: Some(2040),
+                    app_hash: Some("b18441a1ff607e10a989891a5462e627".to_string()),
+                    app_kind: "desktop".to_string(),
+                    home_dc: 2,
+                    user_id: Some(1001),
+                    username: None,
+                    first_name: None,
+                    last_name: None,
+                    is_bot: false,
+                    dc_auth_keys_b64: BTreeMap::from([(2, STANDARD.encode([0x44u8; 256]))]),
+                    dc_endpoints: vec![DcEndpointRecord {
+                        dc_id: -2,
+                        ipv4: bad_v4.to_string(),
+                        ipv6: bad_v6.to_string(),
+                        media_only_addr: Some("[2001:db8::2]:443".to_string()),
+                        cdn_addr: None,
+                    }],
+                    updates_state: None,
+                    peers: Vec::new(),
+                    proxy_password: None,
+                },
+            )]),
+        };
+        let err = BackupManager::import_bundle(&storage, &secrets, &bad_neg_ep_bundle, 5_000)
+            .await
+            .expect_err("negative dc_id carrying primary address must fail BackupFormat");
+        assert!(matches!(err, StorageError::BackupFormat(_)), "got {err:?}");
+        assert!(secrets.load_account(&ns).is_err(), "must not mutate vault");
+    }
+
+    // Valid negative dc_id sidecar (unspecified primaries + IPv6 media_only) imports, rehydrates,
+    // and re-saves cleanly without producing a negative SnapshotDcOption.
+    let valid_sidecar_bundle = NamespaceBackupBundle {
+        version: BACKUP_BUNDLE_VERSION,
+        namespaces: BTreeMap::from([(
+            ns.as_str().to_string(),
+            NamespaceBackupEntry {
+                api_id: Some(2040),
+                app_hash: Some("b18441a1ff607e10a989891a5462e627".to_string()),
+                app_kind: "desktop".to_string(),
+                home_dc: 2,
+                user_id: Some(1001),
+                username: None,
+                first_name: None,
+                last_name: None,
+                is_bot: false,
+                dc_auth_keys_b64: BTreeMap::from([(2, STANDARD.encode([0x44u8; 256]))]),
+                dc_endpoints: vec![DcEndpointRecord {
+                    dc_id: -2,
+                    ipv4: "0.0.0.0:0".to_string(),
+                    ipv6: "[::]:0".to_string(),
+                    media_only_addr: Some("[2001:db8::2]:443".to_string()),
+                    cdn_addr: None,
+                }],
+                updates_state: None,
+                peers: Vec::new(),
+                proxy_password: None,
+            },
+        )]),
+    };
+    BackupManager::import_bundle(&storage, &secrets, &valid_sidecar_bundle, 5_000)
+        .await
+        .expect("valid negative IPv6 sidecar bundle");
+    let (rehydrated, _) = storage
+        .load_session_rehydrated(&secrets, &ns)
+        .await
+        .expect("rehydrate sidecar")
+        .expect("present");
+    assert!(
+        rehydrated.dc_options.iter().all(|o| o.id > 0),
+        "rehydrated dc_options must never include negative ids"
+    );
+    assert_eq!(
+        rehydrated.media_only_endpoints.get(&-2),
+        Some(&"[2001:db8::2]:443".parse::<SocketAddr>().expect("v6"))
+    );
+    storage
+        .save_session_split_with_proxy(
+            &secrets,
+            &ns,
+            &AppProfile::desktop(),
+            (Some(1001), None),
+            &rehydrated,
+            5_001,
+        )
+        .await
+        .expect("round-trip rehydrated session");
+
+    // Corrupt SQLite rows must fail closed with DatabaseCorrupted on rehydration.
+    let db_path = storage.db_path().to_path_buf();
+    let conn = rusqlite::Connection::open(&db_path).expect("open raw sqlite");
+    for (dc_id, ipv4) in [
+        (0, "0.0.0.0:0"),
+        (i32::MIN, "0.0.0.0:0"),
+        (-3, "198.51.100.9:443"),
+    ] {
+        conn.execute(
+            "INSERT INTO dc_endpoints (namespace, dc_id, ipv4, ipv6, media_only_addr, cdn_addr, updated_at_ms)
+             VALUES (?1, ?2, ?3, '[::]:0', NULL, NULL, 5002)",
+            rusqlite::params![ns.as_str(), dc_id, ipv4],
+        )
+        .expect("inject corrupt dc_endpoints row");
+        let err = storage
+            .load_session_rehydrated(&secrets, &ns)
+            .await
+            .expect_err("corrupt dc_endpoints row must fail closed");
+        assert!(
+            matches!(err, StorageError::DatabaseCorrupted(_)),
+            "dc_id={dc_id} ipv4={ipv4} got {err:?}"
+        );
+        conn.execute(
+            "DELETE FROM dc_endpoints WHERE namespace = ?1 AND dc_id = ?2",
+            rusqlite::params![ns.as_str(), dc_id],
+        )
+        .expect("clean corrupt dc_endpoints row");
+    }
+    conn.execute(
+        "UPDATE namespaces SET home_dc = 0 WHERE namespace = ?1",
+        rusqlite::params![ns.as_str()],
+    )
+    .expect("inject corrupt home_dc");
+    let err = storage
+        .load_session_rehydrated(&secrets, &ns)
+        .await
+        .expect_err("corrupt home_dc <= 0 must fail closed");
+    assert!(
+        matches!(err, StorageError::DatabaseCorrupted(_)),
+        "got {err:?}"
+    );
+    drop(conn);
+
     storage.shutdown().await.expect("shutdown");
 }
 

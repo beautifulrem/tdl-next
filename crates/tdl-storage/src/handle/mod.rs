@@ -253,6 +253,14 @@ impl StorageHandle {
         &self,
         record: NamespaceRecord,
     ) -> Result<(), StorageError> {
+        if record.home_dc <= 0 {
+            return Err(StorageError::Domain(tdl_core::CoreError::InvalidConfig(
+                format!(
+                    "invalid non-positive home_dc {} for namespace '{}'",
+                    record.home_dc, record.namespace
+                ),
+            )));
+        }
         self.run_write(move |conn, _| upsert_namespace_profile_tx(conn, &record))
             .await
     }

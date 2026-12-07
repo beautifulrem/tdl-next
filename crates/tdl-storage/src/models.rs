@@ -147,6 +147,14 @@ pub(crate) struct DcEndpointAddrs {
     pub(crate) cdn: Option<SocketAddr>,
 }
 
+impl DcEndpointAddrs {
+    /// Returns `true` when either primary socket address has a non-unspecified IP and non-zero port.
+    pub(crate) fn has_primary_addr(&self) -> bool {
+        (!self.ipv4.ip().is_unspecified() && self.ipv4.port() != 0)
+            || (!self.ipv6.ip().is_unspecified() && self.ipv6.port() != 0)
+    }
+}
+
 impl DcEndpointRecord {
     /// Parses every stored address. A failure becomes `err("invalid DC <id> <column> '<value>'
     /// <context>: <reason>")`, so callers pick the error variant and where the record came from.

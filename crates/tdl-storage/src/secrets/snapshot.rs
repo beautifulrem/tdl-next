@@ -130,14 +130,32 @@ fn rehydrate_session_snapshot(
     creds: &AccountCredentials,
     meta: SessionNonSecretMetadata,
 ) -> Result<SessionSnapshot, StorageError> {
+    if meta.home_dc <= 0 {
+        return Err(StorageError::DatabaseCorrupted(format!(
+            "invalid non-positive home_dc {} for namespace '{}'",
+            meta.home_dc, creds.namespace
+        )));
+    }
     let mut dc_options = Vec::new();
     let mut seen_dcs = HashSet::new();
     let mut media_only_endpoints = HashMap::new();
     let mut cdn_endpoints = HashMap::new();
 
     for ep in meta.dc_endpoints {
+        if ep.dc_id == 0 || ep.dc_id == i32::MIN {
+            return Err(StorageError::DatabaseCorrupted(format!(
+                "invalid dc_id {} in dc_endpoints for namespace '{}'",
+                ep.dc_id, creds.namespace
+            )));
+        }
         seen_dcs.insert(ep.dc_id);
         let addrs = ep.parse_addrs("", StorageError::DatabaseCorrupted)?;
+        if ep.dc_id < 0 && addrs.has_primary_addr() {
+            return Err(StorageError::DatabaseCorrupted(format!(
+                "negative dc_id {} cannot carry primary addresses in dc_endpoints for namespace '{}'",
+                ep.dc_id, creds.namespace
+            )));
+        }
         let (ipv4, ipv6) = (addrs.ipv4, addrs.ipv6);
         if let Some(addr) = addrs.media_only {
             media_only_endpoints.insert(ep.dc_id, addr);
@@ -150,9 +168,7 @@ fn rehydrate_session_snapshot(
             .dc_auth_keys
             .get(&ep.dc_id)
             .map(|k| encode_hex_lower(&k[..]));
-        let has_addr = !ipv4.ip().is_unspecified() && ipv4.port() != 0
-            || !ipv6.ip().is_unspecified() && ipv6.port() != 0;
-        if has_addr || auth_key_hex.is_some() {
+        if addrs.has_primary_addr() || auth_key_hex.is_some() {
             dc_options.push(SnapshotDcOption {
                 id: ep.dc_id,
                 ipv4,

@@ -380,7 +380,13 @@ fn stage_bundle_import(
                     ep.dc_id
                 )));
             }
-            ep.parse_addrs(&context, StorageError::BackupFormat)?;
+            let addrs = ep.parse_addrs(&context, StorageError::BackupFormat)?;
+            if ep.dc_id < 0 && addrs.has_primary_addr() {
+                return Err(StorageError::BackupFormat(format!(
+                    "negative dc_id {} cannot carry primary addresses{context}",
+                    ep.dc_id
+                )));
+            }
         }
         if let Some(ref updates_state) = entry.updates_state {
             let mut seen_channels = HashSet::with_capacity(updates_state.channels.len());
