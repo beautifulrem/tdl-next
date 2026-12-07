@@ -512,7 +512,10 @@ async fn concurrent_config_refresh_coalesces_across_lanes_and_missing_cdn_dcs() 
             .get_cdn_file_chunk(redir, 1, offset, 4096, true)
             .await
             .expect("follow-up fallback chunk");
-        assert_eq!(followup.bytes, payload[offset as usize..offset as usize + 4096]);
+        assert_eq!(
+            followup.bytes,
+            payload[offset as usize..offset as usize + 4096]
+        );
     }
     assert_eq!(
         count_get_config().await,
