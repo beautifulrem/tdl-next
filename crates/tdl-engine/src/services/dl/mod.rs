@@ -93,7 +93,6 @@ struct CandidateItem {
     media: MediaDescriptor,
     rel_path: PathBuf,
     final_safe: SafePath,
-    dest_exists: bool,
     det_id: TransferId,
 }
 
@@ -370,7 +369,6 @@ async fn collect_download_candidates(
                         skipped += 1;
                         continue;
                     }
-                    let dest_exists = final_safe.as_path().exists();
                     let det_id =
                         compute_dl_task_id(&namespace, &peer, msg_id, final_safe.as_path());
                     resolved.push(CandidateItem {
@@ -379,7 +377,6 @@ async fn collect_download_candidates(
                         media: media_desc,
                         rel_path,
                         final_safe,
-                        dest_exists,
                         det_id,
                     });
                 }
@@ -404,23 +401,62 @@ async fn plan_download_items(
     candidates: Vec<CandidateItem>,
     summary: &mut DownloadSummary,
 ) -> Result<(Vec<PlannedItem>, Option<EngineError>), EngineError> {
-    let existing_map = if opts.restart || candidates.is_empty() {
+    let mut first_err: Option<EngineError> = None;
+    let mut seen_dest_paths: HashSet<DestCollisionKey> = HashSet::new();
+    let mut guarded = Vec::with_capacity(candidates.len());
+
+    // Acquire per-`det_id` RetryKeyGuards BEFORE reading persisted task/destination state so
+    // concurrent `submit_download` calls cannot observe stale state across the check-then-lock gap.
+    for cand in candidates {
+        if !seen_dest_paths.insert(dest_collision_key(cand.final_safe.as_path())) {
+            let err = EngineError::InvalidInput(format!(
+                "duplicate destination '{}' in download batch; include '{{{{ .MessageID }}}}' in template",
+                cand.final_safe.as_path().display()
+            ));
+            record_failure(
+                summary,
+                &mut first_err,
+                format!("{}/{}", cand.peer_id, cand.msg_id),
+                err,
+            );
+            continue;
+        }
+        let meta_key = dl_retry_key(cand.det_id);
+        match engine.acquire_retry_key(meta_key.clone(), cand.det_id) {
+            Ok(guard) => guarded.push((cand, meta_key, guard)),
+            Err(err) => {
+                record_failure(
+                    summary,
+                    &mut first_err,
+                    format!("{}/{}", cand.peer_id, cand.msg_id),
+                    err,
+                );
+            }
+        }
+    }
+
+    let existing_map = if opts.restart || guarded.is_empty() {
         std::collections::HashMap::new()
     } else {
-        let ids: Vec<TransferId> = candidates.iter().map(|c| c.det_id).collect();
+        let ids: Vec<TransferId> = guarded.iter().map(|(c, _, _)| c.det_id).collect();
         engine.storage().get_tasks_by_ids(&ids).await?
     };
 
-    let mut planned = Vec::with_capacity(candidates.len());
-    let mut first_err: Option<EngineError> = None;
-    let mut seen_dest_paths: HashSet<DestCollisionKey> = HashSet::new();
-
-    for cand in candidates {
+    let mut planned = Vec::with_capacity(guarded.len());
+    for (cand, meta_key, retry_guard) in guarded {
         let terminal_existing = !opts.restart
             && existing_map
                 .get(&cand.det_id)
                 .is_some_and(|existing| existing.state.is_terminal());
-        if terminal_existing && !(opts.overwrite || !cand.dest_exists) {
+        let dest_exists = if (opts.restart || terminal_existing) && !opts.overwrite {
+            let path = cand.final_safe.as_path().to_path_buf();
+            tokio::task::spawn_blocking(move || std::fs::symlink_metadata(&path).is_ok())
+                .await
+                .unwrap_or(false)
+        } else {
+            false
+        };
+        if dest_exists {
             let err = EngineError::InvalidInput(format!(
                 "destination '{}' already exists; pass --skip-same to skip matching files or \
                  --overwrite to replace it",
@@ -435,22 +471,7 @@ async fn plan_download_items(
             continue;
         }
 
-        if !seen_dest_paths.insert(dest_collision_key(cand.final_safe.as_path())) {
-            let err = EngineError::InvalidInput(format!(
-                "duplicate destination '{}' in download batch; include '{{{{ .MessageID }}}}' in template",
-                cand.final_safe.as_path().display()
-            ));
-            record_failure(
-                summary,
-                &mut first_err,
-                format!("{}/{}", cand.peer_id, cand.msg_id),
-                err,
-            );
-            continue;
-        }
-
-        let meta_key = dl_retry_key(cand.det_id);
-        let (task_id, restart, retry_guard) = if opts.restart {
+        let (task_id, restart) = if opts.restart {
             match prepare_restart_for_det_id(
                 engine,
                 &meta_key,
@@ -458,10 +479,11 @@ async fn plan_download_items(
                 &opts.namespace,
                 TransferKind::Download,
                 Some(cand.final_safe.as_path()),
+                &retry_guard,
             )
             .await
             {
-                Ok(guard) => (cand.det_id, true, guard),
+                Ok(()) => (cand.det_id, true),
                 Err(err) => {
                     record_failure(
                         summary,
@@ -477,7 +499,6 @@ async fn plan_download_items(
             match resolve_tracked_retry_id(
                 engine,
                 &meta_key,
-                cand.det_id,
                 &opts.namespace,
                 TransferKind::Download,
                 |t| {
@@ -487,10 +508,11 @@ async fn plan_download_items(
                                 && same_download_payload(&m.location, &cand.media.location)
                         })
                 },
+                &retry_guard,
             )
             .await
             {
-                Ok((id, guard)) => (id, false, guard),
+                Ok(id) => (id, false),
                 Err(err) => {
                     record_failure(
                         summary,
@@ -502,18 +524,7 @@ async fn plan_download_items(
                 }
             }
         } else {
-            match engine.acquire_retry_key(meta_key, cand.det_id) {
-                Ok(guard) => (cand.det_id, false, guard),
-                Err(err) => {
-                    record_failure(
-                        summary,
-                        &mut first_err,
-                        format!("{}/{}", cand.peer_id, cand.msg_id),
-                        err,
-                    );
-                    continue;
-                }
-            }
+            (cand.det_id, false)
         };
 
         planned.push(PlannedItem {

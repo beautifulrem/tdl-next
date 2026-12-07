@@ -44,22 +44,35 @@ pub(crate) fn format_json_pretty<T: serde::Serialize + ?Sized>(
         .map_err(|e| EngineError::Io(format!("failed to serialize {label} JSON: {e}")))
 }
 
+async fn cancel_superseded_idle_retry(
+    engine: &EngineHandle,
+    retry_id: TransferId,
+) -> Result<(), EngineError> {
+    match engine.cancel_idle_task(retry_id).await {
+        Ok(()) | Err(EngineError::NotFound(_)) => Ok(()),
+        Err(EngineError::InvalidState(_, state)) if state.is_terminal() => Ok(()),
+        Err(EngineError::InvalidState(_, _)) => Err(EngineError::InvalidInput(format!(
+            "task {retry_id} already has an active transfer in progress"
+        ))),
+        Err(err) => Err(err),
+    }
+}
+
 /// Resolves or allocates the persistent retry [`TransferId`] tracked under `meta_key` when
 /// a deterministic task ID is already terminal.
 ///
-/// Acquires an in-process [`RetryKeyGuard`] for `meta_key`, reuses an existing idle
+/// Caller must hold the [`RetryKeyGuard`] for `meta_key`. Reuses an existing idle
 /// non-terminal retry task only if `matches_task` accepts it (canceling superseded idle
-/// retries cleanly), rejects active retries to prevent concurrent races, and persists a
+/// retries atomically), rejects active retries to prevent concurrent races, and persists a
 /// fresh `TransferId` otherwise.
 pub(super) async fn resolve_tracked_retry_id(
     engine: &EngineHandle,
     meta_key: &str,
-    det_id: TransferId,
     namespace: &Namespace,
     kind: TransferKind,
     matches_task: impl Fn(&TransferTask) -> bool,
-) -> Result<(TransferId, RetryKeyGuard), EngineError> {
-    let guard = engine.acquire_retry_key(meta_key.to_string(), det_id)?;
+    _guard: &RetryKeyGuard,
+) -> Result<TransferId, EngineError> {
     if let Some(raw) = engine.storage().get_app_metadata(meta_key).await?
         && let Ok(retry_id) = raw.parse::<TransferId>()
     {
@@ -79,9 +92,9 @@ pub(super) async fn resolve_tracked_retry_id(
                 )));
             }
             if matches_task(&task) {
-                return Ok((retry_id, guard));
+                return Ok(retry_id);
             }
-            let _ = engine.cancel_task(retry_id).await;
+            cancel_superseded_idle_retry(engine, retry_id).await?;
         }
     }
 
@@ -90,12 +103,12 @@ pub(super) async fn resolve_tracked_retry_id(
         .storage()
         .save_app_metadata(meta_key, &fresh.to_string(), now_unix_ms())
         .await?;
-    Ok((fresh, guard))
+    Ok(fresh)
 }
 
-/// Validates that neither `det_id` nor its tracked retry task is currently active, cancels
-/// any superseded idle retry task so its staging/resume state is discarded cleanly, deletes
-/// `meta_key`, and returns a [`RetryKeyGuard`] held across the restarted transfer.
+/// Validates that neither `det_id` nor its tracked retry task is currently active, atomically
+/// cancels any superseded idle retry task so its staging/resume state is discarded cleanly,
+/// and deletes `meta_key`. Caller must hold the [`RetryKeyGuard`] for `meta_key`.
 pub(super) async fn prepare_restart_for_det_id(
     engine: &EngineHandle,
     meta_key: &str,
@@ -103,8 +116,8 @@ pub(super) async fn prepare_restart_for_det_id(
     namespace: &Namespace,
     kind: TransferKind,
     download_dest: Option<&Path>,
-) -> Result<RetryKeyGuard, EngineError> {
-    let guard = engine.acquire_retry_key(meta_key.to_string(), det_id)?;
+    _guard: &RetryKeyGuard,
+) -> Result<(), EngineError> {
     if let Some(dest) = download_dest
         && engine.is_download_path_active(dest)
     {
@@ -141,12 +154,12 @@ pub(super) async fn prepare_restart_for_det_id(
                         "task {retry_id} already has an active transfer in progress"
                     )));
                 }
-                engine.cancel_task(retry_id).await?;
+                cancel_superseded_idle_retry(engine, retry_id).await?;
             }
         }
         engine.storage().delete_app_metadata(meta_key).await?;
     }
-    Ok(guard)
+    Ok(())
 }
 
 /// Formats a slice of serializable items as newline-delimited JSON (JSONL).

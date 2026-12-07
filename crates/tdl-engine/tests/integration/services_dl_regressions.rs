@@ -846,3 +846,189 @@ async fn restart_blocks_active_retry_and_cancels_paused_retry_so_part_cleans_up(
     engine.shutdown().await.expect("shutdown");
     backend.shutdown().await;
 }
+
+#[tokio::test]
+async fn restart_without_overwrite_preserves_paused_retry_and_rejects_active_retry_without_mutation()
+ {
+    let cluster = MockTelegramCluster::start().await;
+    cluster
+        .seed_channel(MockChannelSpec {
+            id: 9201,
+            access_hash: 920_111,
+            title: "RestartOverwriteGuard".into(),
+            username: Some("restart_overwrite_guard".into()),
+            broadcast: true,
+            megagroup: false,
+            forum: false,
+            noforwards: false,
+            photo_id: None,
+        })
+        .await;
+    let payload = MockTelegramCluster::deterministic_bytes(2 * 1024 * 1024, 0xC3);
+    cluster.seed_file(92_010, payload).await;
+    cluster
+        .seed_message(MockMessageSpec {
+            id: 1,
+            peer_id: 9201,
+            grouped_id: None,
+            text: "retry guard".into(),
+            file_id: 92_010,
+            file_name: "keep_retry.bin".into(),
+            dc_id: 1,
+            file_ref: vec![0xaa, 0x09, 0x20, 0x01],
+        })
+        .await;
+
+    let app = AppConfig {
+        threads: 1,
+        ..AppConfig::default()
+    };
+    let (tmp, engine, backend) = setup_engine(&cluster, app).await;
+    let dl_dir = tmp.path().join("dl_restart_guard");
+    std::fs::create_dir_all(&dl_dir).expect("mkdir");
+
+    let base_opts = DownloadOptions {
+        dir: dl_dir.clone(),
+        sources: vec!["https://t.me/c/9201/1".to_string()],
+        overwrite: true,
+        ..Default::default()
+    };
+
+    // 1. Complete initial download so `det_id` is Completed and destination file exists on disk.
+    let done = engine
+        .submit_download(base_opts.clone(), engine.cancel_token())
+        .await
+        .expect("initial download");
+    assert_eq!(done.completed.len(), 1);
+    let det_id = done.completed[0].task_id;
+    let dest_path = done.completed[0].destination.clone();
+    assert!(dest_path.exists());
+
+    // 2. Start tracked retry and pause it so `retry_id` is Paused with a live `.part`.
+    cluster
+        .faults
+        .update(|f| f.chunk_delay = Some(Duration::from_millis(80)))
+        .await;
+    let mut rx = engine.subscribe();
+    let c1 = engine.cancel_token().child_token();
+    let h1 = tokio::spawn({
+        let eng = engine.clone();
+        let o = base_opts.clone();
+        let tok = c1.clone();
+        async move { eng.submit_download(o, tok).await }
+    });
+    let retry_id = loop {
+        if let EngineEvent::TransferProgress(p) = rx.recv().await.expect("ev")
+            && p.task_id != det_id
+            && p.bytes_done > 0
+        {
+            break p.task_id;
+        }
+    };
+    c1.cancel();
+    assert!(matches!(
+        h1.await.expect("join1"),
+        Err(EngineError::Canceled)
+    ));
+    let retry_row = engine
+        .get_task(retry_id)
+        .await
+        .expect("get retry")
+        .expect("retry row");
+    assert_eq!(retry_row.state, TransferState::Paused);
+    let part_path = retry_row.staging_path.clone().expect("staging_path");
+    assert!(part_path.exists());
+
+    // 3. `--restart` WITHOUT `--overwrite` when destination exists must fail BEFORE canceling
+    //    the paused retry, deleting its `.part`, or clearing `dl_retry:{det_id}`.
+    let restart_no_overwrite = DownloadOptions {
+        restart: true,
+        overwrite: false,
+        ..base_opts.clone()
+    };
+    let err = engine
+        .submit_download(restart_no_overwrite, engine.cancel_token())
+        .await
+        .expect_err("--restart without --overwrite must fail when destination exists");
+    assert!(
+        matches!(err, EngineError::InvalidInput(ref m) if m.contains("already exists")),
+        "expected already-exists InvalidInput, got {err:?}"
+    );
+    assert_eq!(
+        engine
+            .get_task(retry_id)
+            .await
+            .expect("get retry after rejected restart")
+            .expect("retry row")
+            .state,
+        TransferState::Paused,
+        "rejected --restart without --overwrite must not cancel paused retry"
+    );
+    assert!(
+        part_path.exists(),
+        "rejected --restart without --overwrite must preserve paused retry .part"
+    );
+    assert_eq!(
+        engine
+            .storage()
+            .get_app_metadata(&format!("dl_retry:{det_id}"))
+            .await
+            .expect("meta"),
+        Some(retry_id.to_string()),
+        "rejected --restart without --overwrite must preserve dl_retry metadata"
+    );
+
+    // 4. Mark `retry_id` persisted `Running` (simulating another live process) with mismatched
+    //    destination so both `--restart` and non-restart retry replacement must fail closed
+    //    without canceling `retry_id` or unlinking its `.part`.
+    let mut active_retry = retry_row;
+    active_retry.state = TransferState::Running;
+    active_retry.destination = Some(dl_dir.join("other_name.bin"));
+    engine
+        .storage()
+        .upsert_task(&active_retry)
+        .await
+        .expect("seed active retry");
+
+    for restart in [true, false] {
+        let opts = DownloadOptions {
+            restart,
+            overwrite: true,
+            ..base_opts.clone()
+        };
+        let err = engine
+            .submit_download(opts, engine.cancel_token())
+            .await
+            .expect_err("persisted active tracked retry must reject restart/replacement");
+        assert!(
+            matches!(err, EngineError::InvalidInput(ref m) if m.contains("already has an active transfer")),
+            "restart={restart}: expected active-transfer InvalidInput, got {err:?}"
+        );
+        assert_eq!(
+            engine
+                .get_task(retry_id)
+                .await
+                .expect("get active retry")
+                .expect("row")
+                .state,
+            TransferState::Running,
+            "restart={restart}: active tracked retry must not be mutated"
+        );
+        assert!(
+            part_path.exists(),
+            "restart={restart}: active tracked retry .part must not be unlinked"
+        );
+        assert_eq!(
+            engine
+                .storage()
+                .get_app_metadata(&format!("dl_retry:{det_id}"))
+                .await
+                .expect("meta"),
+            Some(retry_id.to_string()),
+            "restart={restart}: dl_retry metadata must not be overwritten or deleted"
+        );
+    }
+
+    engine.shutdown().await.expect("shutdown");
+    backend.shutdown().await;
+}

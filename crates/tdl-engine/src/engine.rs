@@ -442,6 +442,16 @@ impl EngineHandle {
             .await
     }
 
+    /// Permanently cancels a task only if it is idle (neither active in-process nor persisted
+    /// in an active state), returning [`EngineError::InvalidState`] if active or completed.
+    pub(crate) async fn cancel_idle_task(&self, id: TransferId) -> Result<(), EngineError> {
+        let Some(guard) = self.lock_task_for_control(id, None).await? else {
+            return Ok(());
+        };
+        self.set_idle_task_state(id, TransferState::Canceled, "canceled", true, guard)
+            .await
+    }
+
     /// Coordinates task-control operations against concurrent in-process transfers and idle
     /// transitions on `id`:
     /// - If `id` is `Running` and `stop_if_running` is `Some(terminal)`, signals cancellation

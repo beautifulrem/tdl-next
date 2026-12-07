@@ -456,14 +456,17 @@ async fn resolve_upload_task_id(
     restart: bool,
 ) -> Result<(TransferId, bool, crate::engine::RetryKeyGuard), EngineError> {
     let meta_key = upload_retry_key(det_id);
+    // Acquire the RetryKeyGuard BEFORE reading `det_id` state to close the check-then-lock gap.
+    let guard = engine.acquire_retry_key(meta_key.clone(), det_id)?;
     if restart {
-        let guard = super::prepare_restart_for_det_id(
+        super::prepare_restart_for_det_id(
             engine,
             &meta_key,
             det_id,
             namespace,
             tdl_core::TransferKind::Upload,
             None,
+            &guard,
         )
         .await?;
         return Ok((det_id, true, guard));
@@ -471,17 +474,16 @@ async fn resolve_upload_task_id(
     if let Some(existing) = engine.storage().get_task(det_id).await?
         && existing.state.is_terminal()
     {
-        let (retry_id, guard) = super::resolve_tracked_retry_id(
+        let retry_id = super::resolve_tracked_retry_id(
             engine,
             &meta_key,
-            det_id,
             namespace,
             tdl_core::TransferKind::Upload,
             |_| true,
+            &guard,
         )
         .await?;
         return Ok((retry_id, false, guard));
     }
-    let guard = engine.acquire_retry_key(meta_key, det_id)?;
     Ok((det_id, false, guard))
 }
