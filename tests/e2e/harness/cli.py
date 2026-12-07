@@ -62,7 +62,14 @@ class TdlRunner:
         self.base_env = dict(base_env) if base_env else {}
         self._spawned: list[subprocess.Popen[bytes]] = []
 
-    def _build_env(self, env: Mapping[str, str] | None) -> dict[str, str]:
+    def _build_env(
+        self,
+        env: Mapping[str, str] | None,
+        *,
+        replace_env: bool = False,
+    ) -> dict[str, str]:
+        if replace_env and env is not None:
+            return dict(env)
         merged = self.sandbox.env(self.base_env)
         if env:
             merged.update(env)
@@ -74,13 +81,14 @@ class TdlRunner:
         *,
         input_text: str | None = None,
         env: Mapping[str, str] | None = None,
+        replace_env: bool = False,
         cwd: Path | None = None,
         timeout: float = 30.0,
         check: bool = False,
     ) -> CliResult:
         argv = [str(self.bin_path), *args]
         run_cwd = str(cwd if cwd is not None else self.sandbox.workdir)
-        run_env = self._build_env(env)
+        run_env = self._build_env(env, replace_env=replace_env)
         t0 = time.monotonic()
         proc = subprocess.run(
             argv,
@@ -110,12 +118,13 @@ class TdlRunner:
         args: Sequence[str],
         *,
         env: Mapping[str, str] | None = None,
+        replace_env: bool = False,
         cwd: Path | None = None,
         stdin_pipe: bool = False,
     ) -> subprocess.Popen[bytes]:
         argv = [str(self.bin_path), *args]
         run_cwd = str(cwd if cwd is not None else self.sandbox.workdir)
-        run_env = self._build_env(env)
+        run_env = self._build_env(env, replace_env=replace_env)
         proc = subprocess.Popen(
             argv,
             stdin=subprocess.PIPE if stdin_pipe else subprocess.DEVNULL,

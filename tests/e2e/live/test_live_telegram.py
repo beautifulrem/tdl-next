@@ -52,13 +52,19 @@ def _common_live_flags() -> list[str]:
 
 def test_live_auth_and_doctor(runner, sandbox) -> None:
     env = _live_env(sandbox)
-    doc = runner.run(["doctor", "--json", *_common_live_flags()], env=env, timeout=30.0).assert_ok()
+    doc = runner.run(
+        ["doctor", "--json", *_common_live_flags()],
+        env=env,
+        replace_env=True,
+        timeout=30.0,
+    ).assert_ok()
     doc_json = doc.json()
     assert isinstance(doc_json, dict)
 
     acct = runner.run(
         ["account", "ls", "--json", *_common_live_flags()],
         env=env,
+        replace_env=True,
         timeout=30.0,
     ).assert_ok()
     acct_json = acct.json()
@@ -70,6 +76,7 @@ def test_live_chat_ls_json(runner, sandbox) -> None:
     res = runner.run(
         ["chat", "ls", "-o", "json", *_common_live_flags()],
         env=env,
+        replace_env=True,
         timeout=60.0,
     ).assert_ok()
     chats = res.json()
@@ -85,6 +92,7 @@ def test_live_small_download_and_upload(runner, sandbox) -> None:
     up_res = runner.run(
         ["up", "-p", str(up_path), "-c", upload_chat, "--json", *common],
         env=env,
+        replace_env=True,
         timeout=90.0,
     ).assert_ok()
     assert "panicked at" not in up_res.stderr
@@ -104,6 +112,7 @@ def test_live_small_download_and_upload(runner, sandbox) -> None:
         dl_res = runner.run(
             ["dl", "-u", dl_url, "-d", str(dl_dir), *common],
             env=env,
+            replace_env=True,
             timeout=90.0,
         ).assert_ok()
         assert "panicked at" not in dl_res.stderr
@@ -131,6 +140,7 @@ def test_live_forward_dry_run(runner, sandbox) -> None:
             *_common_live_flags(),
         ],
         env=env,
+        replace_env=True,
         timeout=60.0,
     ).assert_ok()
     assert res.stdout.strip() != "" or res.stderr.strip() != ""

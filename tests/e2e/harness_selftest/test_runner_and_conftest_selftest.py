@@ -57,11 +57,22 @@ def test_sandbox_non_hermetic_env_keeps_host_settings(sandbox, monkeypatch) -> N
     monkeypatch.setenv("TDLN_NS", "live_ns")
     monkeypatch.setenv("HTTPS_PROXY", "http://127.0.0.1:3128")
     monkeypatch.delenv("TDLN_DISABLE_KEYRING", raising=False)
+    monkeypatch.delenv("TDLN_NO_SYSTEM_PROXY", raising=False)
     env = sandbox.env(hermetic=False)
     assert env["TDLN_NS"] == "live_ns"
     assert env["HTTPS_PROXY"] == "http://127.0.0.1:3128"
     assert "TDLN_DISABLE_KEYRING" not in env
+    assert "TDLN_NO_SYSTEM_PROXY" not in env
     assert env["HOME"] == str(sandbox.home)
+
+    # Passing replace_env=True to TdlRunner preserves omitted hermetic overrides and popped XDG vars.
+    env.pop("XDG_DATA_HOME", None)
+    runner = TdlRunner(Path(sys.executable), sandbox)
+    replaced = runner._build_env(env, replace_env=True)
+    assert "TDLN_DISABLE_KEYRING" not in replaced
+    assert "TDLN_NO_SYSTEM_PROXY" not in replaced
+    assert "XDG_DATA_HOME" not in replaced
+    assert replaced["HTTPS_PROXY"] == "http://127.0.0.1:3128"
 
 
 def test_binary_resolution_rejects_wrapper_scripts(tmp_path: Path, monkeypatch) -> None:
