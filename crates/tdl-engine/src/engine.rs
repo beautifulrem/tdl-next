@@ -1,6 +1,6 @@
 use std::collections::hash_map::Entry;
 use std::collections::{HashMap, HashSet};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicU8, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
 
 use tdl_core::{AppProfile, TransferId, TransferState, TransferTask};
@@ -26,10 +26,16 @@ mod transfers;
 
 pub(crate) use transfers::{DestCollisionKey, dest_collision_key};
 
+const CTRL_NONE: u8 = 0;
+const CTRL_PAUSE: u8 = 1;
+const CTRL_CANCEL: u8 = 2;
+
 #[derive(Debug)]
 struct TaskControl {
     cancel: CancelToken,
-    force_cancel_terminal: AtomicBool,
+    /// Highest explicit control action requested via `pause_task` / `cancel_task`:
+    /// `CTRL_NONE` (0) < `CTRL_PAUSE` (1) < `CTRL_CANCEL` (2). Monotonically upgraded via `fetch_max`.
+    requested_control: AtomicU8,
 }
 
 #[derive(Debug)]
@@ -491,9 +497,8 @@ impl EngineHandle {
                     Entry::Occupied(entry) => match entry.get() {
                         ActiveTaskEntry::Running(ctrl) => {
                             if let Some(terminal) = stop_if_running {
-                                if terminal {
-                                    ctrl.force_cancel_terminal.store(true, Ordering::Release);
-                                }
+                                let req = if terminal { CTRL_CANCEL } else { CTRL_PAUSE };
+                                ctrl.requested_control.fetch_max(req, Ordering::AcqRel);
                                 Step::Stop(Arc::clone(ctrl))
                             } else {
                                 Step::RejectActive

@@ -1,11 +1,14 @@
 use std::collections::hash_map::Entry;
 use std::path::Path;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 
 use tdl_core::{TransferId, TransferKind, TransferState, TransferTask};
 
-use super::{ActiveTaskEntry, EngineHandle, EngineInner, TaskControl, TaskTransitionGuard};
+use super::{
+    ActiveTaskEntry, CTRL_CANCEL, CTRL_NONE, CTRL_PAUSE, EngineHandle, EngineInner, TaskControl,
+    TaskTransitionGuard,
+};
 use crate::CancelToken;
 use crate::disk::StagingPaths;
 use crate::error::EngineError;
@@ -111,11 +114,15 @@ impl<'a> ActiveTaskGuard<'a> {
     }
 
     /// Atomically unregisters an unclaimed `task_id` and releases `paths_guard`.
-    /// If a concurrent `cancel_task` flipped `force_cancel_terminal` before we acquired
-    /// `active_tasks`, hands off to a [`TaskTransitionGuard`] so the caller can cancel a
-    /// genuinely idle task without leaving a race window or touching persisted active rows.
-    fn release_unclaimed(mut self, ctrl: &TaskControl) -> Option<TaskTransitionGuard<'a>> {
-        let (transition_guard, paths_guard) = {
+    /// If a concurrent `pause_task` or `cancel_task` recorded an explicit control request before
+    /// we acquired `active_tasks`, hands off to a [`TaskTransitionGuard`] so the caller can apply
+    /// that transition to a genuinely idle task without leaving a race window or touching
+    /// persisted active rows.
+    fn release_unclaimed(
+        mut self,
+        ctrl: &TaskControl,
+    ) -> Option<(TransferState, &'static str, TaskTransitionGuard<'a>)> {
+        let (handoff, paths_guard) = {
             let mut tasks = self
                 .inner
                 .active_tasks
@@ -123,15 +130,24 @@ impl<'a> ActiveTaskGuard<'a> {
                 .unwrap_or_else(|e| e.into_inner());
             self.armed = false;
             let paths_guard = self.paths_guard.take();
-            if ctrl.force_cancel_terminal.load(Ordering::Acquire) {
+            let target = match ctrl.requested_control.load(Ordering::Acquire) {
+                CTRL_CANCEL => Some((TransferState::Canceled, "canceled")),
+                CTRL_PAUSE => Some((TransferState::Paused, "paused")),
+                _ => None,
+            };
+            if let Some((to, reason)) = target {
                 let (done_tx, done_rx) = tokio::sync::watch::channel(());
                 tasks.insert(self.task_id, ActiveTaskEntry::Transitioning(done_rx));
                 (
-                    Some(TaskTransitionGuard {
-                        inner: self.inner,
-                        task_id: self.task_id,
-                        done: Some(done_tx),
-                    }),
+                    Some((
+                        to,
+                        reason,
+                        TaskTransitionGuard {
+                            inner: self.inner,
+                            task_id: self.task_id,
+                            done: Some(done_tx),
+                        },
+                    )),
                     paths_guard,
                 )
             } else {
@@ -140,18 +156,18 @@ impl<'a> ActiveTaskGuard<'a> {
             }
         };
         drop(paths_guard);
-        transition_guard
+        handoff
     }
 
     /// Atomically unregisters `task_id` and releases `paths_guard` unless a concurrent
-    /// `cancel_task` flipped `force_cancel_terminal` before we acquired `active_tasks`.
+    /// `cancel_task` requested `CTRL_CANCEL` before we acquired `active_tasks`.
     fn try_release(&mut self, ctrl: &TaskControl, finalized_forced: bool) -> bool {
         let mut tasks = self
             .inner
             .active_tasks
             .lock()
             .unwrap_or_else(|e| e.into_inner());
-        if !finalized_forced && ctrl.force_cancel_terminal.load(Ordering::Acquire) {
+        if !finalized_forced && ctrl.requested_control.load(Ordering::Acquire) == CTRL_CANCEL {
             return false;
         }
         tasks.remove(&self.task_id);
@@ -319,7 +335,7 @@ impl EngineHandle {
         let task_cancel = self.inner.root_cancel.child_token();
         let ctrl = Arc::new(TaskControl {
             cancel: task_cancel.clone(),
-            force_cancel_terminal: AtomicBool::new(false),
+            requested_control: AtomicU8::new(CTRL_NONE),
         });
         let mut registration =
             ActiveTaskGuard::register(&self.inner, task_id, Arc::clone(&ctrl), paths, &cancel)
@@ -336,15 +352,9 @@ impl EngineHandle {
             }
         };
         if !claimed.load(Ordering::Acquire) {
-            if let Some(transition_guard) = registration.release_unclaimed(&ctrl) {
+            if let Some((to, reason, transition_guard)) = registration.release_unclaimed(&ctrl) {
                 let _ = self
-                    .set_idle_task_state(
-                        task_id,
-                        TransferState::Canceled,
-                        "canceled",
-                        true,
-                        transition_guard,
-                    )
+                    .set_idle_task_state(task_id, to, reason, true, transition_guard)
                     .await;
             }
             return res;
@@ -353,7 +363,7 @@ impl EngineHandle {
         let is_canceled_err = matches!(&res, Err(EngineError::Canceled));
         let mut finalized_forced = false;
         loop {
-            let forced = ctrl.force_cancel_terminal.load(Ordering::Acquire);
+            let forced = ctrl.requested_control.load(Ordering::Acquire) == CTRL_CANCEL;
             if (forced && !finalized_forced) || check_err {
                 self.finalize_canceled_task(
                     task_id,

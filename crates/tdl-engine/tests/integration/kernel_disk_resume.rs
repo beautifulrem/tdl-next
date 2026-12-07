@@ -1986,7 +1986,8 @@ async fn unclaimed_transfer_cancel_does_not_mutate_foreign_or_active_tasks() {
         "unclaimed forced cancel must not unlink another process's active .part"
     );
 
-    // 2. Idle `Paused` row blocked on lock:
+    // 2. Idle `Queued` row blocked on lock:
+    //    - explicit `pause_task` settles `Queued -> Paused` while keeping `.part`.
     //    - caller cancel (even with pause_on_cancel=false) leaves it Paused and keeps `.part`.
     //    - explicit `cancel_task` transitions idle `Paused -> Canceled` and removes `.part`.
     let paused_id = TransferId::new();
@@ -2005,14 +2006,48 @@ async fn unclaimed_transfer_cancel_does_not_mutate_foreign_or_active_tasks() {
         100,
     );
     paused_task.id = paused_id;
-    paused_task.state = TransferState::Paused;
+    paused_task.state = TransferState::Queued;
     paused_task.destination = Some(paused_paths.final_path.as_path().to_path_buf());
     paused_task.staging_path = Some(paused_paths.part_path.as_path().to_path_buf());
     engine
         .storage()
         .upsert_task(&paused_task)
         .await
-        .expect("seed paused");
+        .expect("seed queued");
+
+    let req_pause = download_request_for_file(
+        Some(paused_id),
+        dl_dir.clone(),
+        "paused.bin",
+        payload.len() as u64,
+        loc.clone(),
+        true,
+        false,
+    );
+    let h_pause = tokio::spawn({
+        let eng = engine.clone();
+        async move { eng.run_download(req_pause, eng.cancel_token()).await }
+    });
+    tokio::time::sleep(Duration::from_millis(80)).await;
+    engine
+        .pause_task(paused_id)
+        .await
+        .expect("explicit pause_task on blocked idle queued task");
+    assert!(matches!(
+        h_pause.await.expect("join_pause"),
+        Err(EngineError::Canceled)
+    ));
+    assert_eq!(
+        engine
+            .get_task(paused_id)
+            .await
+            .expect("get_pause")
+            .expect("row_pause")
+            .state,
+        TransferState::Paused,
+        "explicit pause_task on blocked idle Queued task must settle to Paused"
+    );
+    assert!(paused_paths.part_path.as_path().exists());
 
     let c3 = engine.cancel_token().child_token();
     let mut req3 = download_request_for_file(
