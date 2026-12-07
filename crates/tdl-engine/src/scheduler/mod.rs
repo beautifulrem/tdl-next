@@ -316,9 +316,6 @@ impl TransferKernel {
 
         match outcome {
             Ok(finalized) => {
-                self.pool
-                    .bus()
-                    .emit_progress(finalized.final_progress, true);
                 if task.state != TransferState::Completed {
                     self.persist_transition(
                         task_id,
@@ -330,6 +327,9 @@ impl TransferKernel {
                     )
                     .await?;
                 }
+                self.pool
+                    .bus()
+                    .emit_progress(finalized.final_progress, true);
                 Ok(finalized.result)
             }
             Err(EngineError::Canceled) => {
@@ -466,12 +466,6 @@ impl TransferKernel {
             .storage
             .update_task_state_via(task_id, via, to, last_error, rate_limit_until_ms, now_ms)
             .await?;
-        if task.kind == TransferKind::Upload && task.state.is_terminal() {
-            let _ = self
-                .storage
-                .delete_app_metadata(&upload::upload_state_key(task_id))
-                .await;
-        }
         self.pool.bus().emit(EngineEvent::TaskStateChanged {
             task_id,
             from: Some(from),
@@ -483,8 +477,8 @@ impl TransferKernel {
     }
 
     /// Like [`Self::persist_transition`], but verifies `task.state == expected_from` inside
-    /// SQLite's `BEGIN IMMEDIATE` transaction and only deletes `upload_state` / emits
-    /// `TaskStateChanged` when the conditional transition commits.
+    /// SQLite's `BEGIN IMMEDIATE` transaction and only emits `TaskStateChanged` when the
+    /// conditional transition commits.
     pub(crate) async fn persist_transition_if(
         &self,
         task_id: TransferId,
@@ -513,13 +507,7 @@ impl TransferKernel {
                 now_ms,
             )
             .await?;
-        if let TaskStateUpdateOutcome::Updated(ref task) = outcome {
-            if task.kind == TransferKind::Upload && task.state.is_terminal() {
-                let _ = self
-                    .storage
-                    .delete_app_metadata(&upload::upload_state_key(task_id))
-                    .await;
-            }
+        if matches!(outcome, TaskStateUpdateOutcome::Updated(_)) {
             self.pool.bus().emit(EngineEvent::TaskStateChanged {
                 task_id,
                 from: Some(expected_from),

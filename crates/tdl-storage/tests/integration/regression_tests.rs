@@ -1491,6 +1491,32 @@ async fn claim_task_running_serializes_across_independent_storage_handles() {
         "stale claim must not overwrite persisted upload_state"
     );
 
+    // Terminal upload transition deletes `upload_state:{id}` atomically inside the same tx.
+    let canceled = handle_a
+        .update_task_state_if(
+            task_id,
+            TransferState::Paused,
+            &[],
+            TransferState::Canceled,
+            Some("canceled".to_string()),
+            None,
+            280,
+        )
+        .await
+        .expect("cancel matching Paused");
+    assert!(matches!(
+        canceled,
+        tdl_storage::TaskStateUpdateOutcome::Updated(ref t) if t.state == TransferState::Canceled
+    ));
+    assert_eq!(
+        handle_a
+            .get_app_metadata(&meta_key)
+            .await
+            .expect("get meta"),
+        None,
+        "terminal upload transition must atomically delete upload_state"
+    );
+
     handle_b.shutdown().await.expect("shutdown B");
     handle_a.shutdown().await.expect("shutdown A");
 }

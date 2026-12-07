@@ -31,7 +31,7 @@ use crate::error::EngineError;
 use crate::transfer_lock::{acquire_shared_transfer_lock, transfer_lock_path};
 
 /// The `app_metadata` key of an upload's [`UploadResumeState`].
-pub(super) fn upload_state_key(id: TransferId) -> String {
+fn upload_state_key(id: TransferId) -> String {
     format!("upload_state:{id}")
 }
 

@@ -1,7 +1,7 @@
 use std::sync::atomic::AtomicU64;
 
 use rusqlite::{Connection, OptionalExtension, params};
-use tdl_core::{MediaDescriptor, Namespace, TransferId, TransferState, TransferTask};
+use tdl_core::{MediaDescriptor, Namespace, TransferId, TransferKind, TransferState, TransferTask};
 
 use super::{OverlayMap, SeqGuard, with_immediate_tx};
 use crate::error::StorageError;
@@ -301,6 +301,10 @@ fn apply_task_state_transition_in_tx(
                 task.updated_at_ms,
                 task.last_error,
             ])?;
+    }
+    if task.kind == TransferKind::Upload && task.state.is_terminal() {
+        tx.prepare_cached("DELETE FROM app_metadata WHERE key = ?1;")?
+            .execute(params![format!("upload_state:{}", task.id)])?;
     }
     Ok(task)
 }
