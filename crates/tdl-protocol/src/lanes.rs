@@ -935,13 +935,8 @@ impl MediaLanePool {
         if let Err(ref err) = res
             && is_transport_404(err)
         {
-            self.invalidate_rejected_key(
-                dc_id,
-                false,
-                key_before.as_deref().map(|k| &**k),
-                &lane,
-            )
-            .await;
+            self.invalidate_rejected_key(dc_id, false, key_before.as_deref().map(|k| &**k), &lane)
+                .await;
         } else if timed_out {
             self.evict_primary_lane(dc_id, &lane).await;
         }
