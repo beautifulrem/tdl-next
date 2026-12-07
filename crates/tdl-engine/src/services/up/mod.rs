@@ -116,14 +116,7 @@ pub(crate) async fn submit_upload(
 
     let batches = group_upload_batches(prepared, opts.group);
     let mut thumbs = if opts.remove {
-        let thumb_paths: Vec<PathBuf> = batches
-            .iter()
-            .flatten()
-            .filter_map(|item| item.file.thumb_path.clone())
-            .collect();
-        tokio::task::spawn_blocking(move || ThumbRefs::from_paths(thumb_paths))
-            .await
-            .map_err(|e| EngineError::Io(format!("thumb ref-count task panicked: {e}")))?
+        ThumbRefs::from_batches(&batches)
     } else {
         ThumbRefs::default()
     };
@@ -187,27 +180,27 @@ async fn release_skipped_batch_thumbs(
     thumbs: &mut ThumbRefs,
     removed_files: &mut Vec<PathBuf>,
 ) -> Result<(), EngineError> {
-    let paths: Vec<PathBuf> = batch
+    let to_delete: Vec<PathBuf> = batch
         .iter()
-        .filter_map(|item| item.file.thumb_path.clone())
+        .filter_map(|item| {
+            let thumb = item.file.thumb_path.as_ref()?;
+            let canon = item.file.thumb_canon_path.as_deref().unwrap_or(thumb);
+            thumbs.release(canon, false).then(|| thumb.clone())
+        })
         .collect();
-    if paths.is_empty() {
+    if to_delete.is_empty() {
         return Ok(());
     }
-    let mut state = std::mem::take(thumbs);
-    let (next_state, res) = tokio::task::spawn_blocking(move || {
+    let removed = tokio::task::spawn_blocking(move || {
         let mut removed = Vec::new();
-        for thumb in paths {
-            if let Err(err) = state.release(&thumb, false, &mut removed) {
-                return (state, Err(err));
-            }
+        for thumb in to_delete {
+            remove_thumb_if_exists(&thumb, &mut removed)?;
         }
-        (state, Ok(removed))
+        Ok::<Vec<PathBuf>, EngineError>(removed)
     })
     .await
-    .map_err(|e| EngineError::Io(format!("release upload thumbs task panicked: {e}")))?;
-    *thumbs = next_state;
-    removed_files.extend(res?);
+    .map_err(|e| EngineError::Io(format!("release upload thumbs task panicked: {e}")))??;
+    removed_files.extend(removed);
     Ok(())
 }
 
@@ -234,30 +227,29 @@ async fn record_confirmed_batch(
     // sidecars only after the final batch referencing them confirms delivery.
     let to_remove: Vec<(PathBuf, Option<PathBuf>)> = batch
         .iter()
-        .map(|item| (item.file.path.clone(), item.file.thumb_path.clone()))
+        .map(|item| {
+            let thumb_to_delete = item.file.thumb_path.as_ref().and_then(|thumb| {
+                let canon = item.file.thumb_canon_path.as_deref().unwrap_or(thumb);
+                thumbs.release(canon, true).then(|| thumb.clone())
+            });
+            (item.file.path.clone(), thumb_to_delete)
+        })
         .collect();
-    let mut state = std::mem::take(thumbs);
-    let (next_state, res) = tokio::task::spawn_blocking(move || {
+    let removed = tokio::task::spawn_blocking(move || {
         let mut removed = Vec::new();
         for (src, thumb_opt) in to_remove {
-            if let Err(err) = std::fs::remove_file(&src)
-                .map_err(|e| EngineError::from_io_with_path(src.display().to_string(), e))
-            {
-                return (state, Err(err));
-            }
+            std::fs::remove_file(&src)
+                .map_err(|e| EngineError::from_io_with_path(src.display().to_string(), e))?;
             removed.push(src);
-            if let Some(thumb) = thumb_opt
-                && let Err(err) = state.release(&thumb, true, &mut removed)
-            {
-                return (state, Err(err));
+            if let Some(thumb) = thumb_opt {
+                remove_thumb_if_exists(&thumb, &mut removed)?;
             }
         }
-        (state, Ok(removed))
+        Ok::<Vec<PathBuf>, EngineError>(removed)
     })
     .await
-    .map_err(|e| EngineError::Io(format!("remove uploaded files task panicked: {e}")))?;
-    *thumbs = next_state;
-    summary.removed_files.extend(res?);
+    .map_err(|e| EngineError::Io(format!("remove uploaded files task panicked: {e}")))??;
+    summary.removed_files.extend(removed);
     Ok(())
 }
 
@@ -395,59 +387,57 @@ async fn upload_and_send_batch(
 /// `--rm` bookkeeping for `.thumb` sidecars that several batches of one run may share.
 #[derive(Default)]
 struct ThumbRefs {
-    /// Batches of the run still to release each thumb.
+    /// Batches of the run still to release each canonical thumb path.
     counts: HashMap<PathBuf, usize>,
-    /// Thumbs a batch of this run sent.
+    /// Canonical thumb paths a batch of this run sent.
     sent_this_run: HashSet<PathBuf>,
 }
 
 impl ThumbRefs {
-    fn from_paths(paths: Vec<PathBuf>) -> Self {
+    fn from_batches(batches: &[Vec<PreparedUploadItem>]) -> Self {
         let mut thumbs = Self::default();
-        for thumb in paths {
-            *thumbs.counts.entry(thumb_ref_key(&thumb)).or_insert(0) += 1;
+        for canon in batches
+            .iter()
+            .flatten()
+            .filter_map(|item| item.file.thumb_canon_path.as_ref())
+        {
+            *thumbs.counts.entry(canon.clone()).or_insert(0) += 1;
         }
         thumbs
     }
 
-    /// Drops one batch's reference to `thumb` and deletes the file once no other batch of the
-    /// run still needs it. A batch skipped because an earlier run sent it (`sent == false`)
-    /// deletes it only if a batch of this run sent it, so a thumb nothing re-sent stays.
-    fn release(
-        &mut self,
-        thumb: &Path,
-        sent: bool,
-        removed_files: &mut Vec<PathBuf>,
-    ) -> Result<(), EngineError> {
-        let key = thumb_ref_key(thumb);
-        let remaining = self.counts.get_mut(&key).map(|rem| {
+    /// Drops one batch's reference to `canon` and reports whether the thumb file should be
+    /// deleted now. A batch skipped because an earlier run sent it (`sent == false`) deletes
+    /// it only if a batch of this run sent it, so a thumb nothing re-sent stays.
+    fn release(&mut self, canon: &Path, sent: bool) -> bool {
+        let remaining = self.counts.get_mut(canon).map(|rem| {
             *rem = rem.saturating_sub(1);
             *rem
         });
-        let unused = if sent {
-            self.sent_this_run.insert(key);
+        if sent {
+            self.sent_this_run.insert(canon.to_path_buf());
             remaining.is_none_or(|rem| rem == 0)
         } else {
-            remaining == Some(0) && self.sent_this_run.contains(&key)
-        };
-        if unused {
-            match std::fs::remove_file(thumb) {
-                Ok(()) => removed_files.push(thumb.to_path_buf()),
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-                Err(e) => {
-                    return Err(EngineError::from_io_with_path(
-                        thumb.display().to_string(),
-                        e,
-                    ));
-                }
-            }
+            remaining == Some(0) && self.sent_this_run.contains(canon)
         }
-        Ok(())
     }
 }
 
-fn thumb_ref_key(path: &Path) -> PathBuf {
-    std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
+fn remove_thumb_if_exists(
+    thumb: &Path,
+    removed_files: &mut Vec<PathBuf>,
+) -> Result<(), EngineError> {
+    match std::fs::remove_file(thumb) {
+        Ok(()) => {
+            removed_files.push(thumb.to_path_buf());
+            Ok(())
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(EngineError::from_io_with_path(
+            thumb.display().to_string(),
+            e,
+        )),
+    }
 }
 
 fn upload_retry_key(det_id: TransferId) -> String {

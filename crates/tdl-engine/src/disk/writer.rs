@@ -33,7 +33,6 @@ enum DiskCmd {
 }
 
 struct HeaderTracker {
-    total_size: u64,
     header_len: usize,
     buf: Vec<u8>,
     bitmap: ChunkBitmap,
@@ -44,7 +43,6 @@ impl HeaderTracker {
     fn new(total_size: u64) -> Self {
         let header_len = usize::try_from(total_size.min(4096)).unwrap_or(4096);
         Self {
-            total_size,
             header_len,
             buf: vec![0u8; header_len],
             bitmap: ChunkBitmap::new(header_len as u64),
@@ -114,31 +112,13 @@ impl HeaderTracker {
     }
 
     fn reconfigure_from_file(&mut self, file: &mut File, new_total: u64) -> Option<u32> {
-        if new_total == self.total_size && self.computed_crc.is_some() {
-            return self.computed_crc;
-        }
+        debug_assert_eq!(
+            self.header_len, 0,
+            "set_total_size is only used for unknown-size downloads"
+        );
         let mut next = Self::new(new_total);
-        if self.total_size == 0 {
-            // Unknown-size download: chunks were written while header_len was 0, so seed from disk.
-            next.seed_from_existing(file);
-        } else {
-            // Known-size resize: preserve only actually-written header bytes/ranges so
-            // zero-extended preallocation is never mistaken for completed header bytes.
-            let copy_len = self.header_len.min(next.header_len);
-            if copy_len > 0 {
-                next.buf[..copy_len].copy_from_slice(&self.buf[..copy_len]);
-                for range in self.bitmap.ranges() {
-                    let clamped_end = range.end.min(next.header_len as u64);
-                    if range.start < clamped_end {
-                        next.bitmap
-                            .mark_range_done(range.start, clamped_end - range.start);
-                    }
-                }
-                if next.bitmap.is_complete() {
-                    next.computed_crc = Some(compute_part_header_crc32(&next.buf));
-                }
-            }
-        }
+        // Unknown-size download: chunks were written while header_len was 0, so seed from disk.
+        next.seed_from_existing(file);
         *self = next;
         self.computed_crc
     }

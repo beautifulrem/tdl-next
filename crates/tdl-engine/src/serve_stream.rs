@@ -175,14 +175,14 @@ impl ServeMediaRangeReader {
         let align_bytes = ChunkAlign::Standard4KiB.bytes();
 
         while cur < block_end {
-            let (req_off, req_lim, precise) = aligned_request_for(cur, block_end)?;
+            let (req_off, req_lim) = aligned_request_for(cur, block_end)?;
             match fetch_chunk_resilient(
                 &self.pool,
                 &self.endpoint,
                 ChunkRequest {
                     offset: req_off,
                     limit: req_lim,
-                    precise,
+                    precise: false,
                     force_master,
                 },
                 &policy,
@@ -307,7 +307,7 @@ impl ServeMediaRangeReader {
     }
 }
 
-fn aligned_request_for(cur: u64, block_end: u64) -> Result<(u64, i32, bool), EngineError> {
+fn aligned_request_for(cur: u64, block_end: u64) -> Result<(u64, i32), EngineError> {
     let align_unit = ChunkAlign::Standard4KiB.bytes();
     let req_off = (cur / align_unit) * align_unit;
     let remaining_from_off = block_end.saturating_sub(req_off);
@@ -319,10 +319,7 @@ fn aligned_request_for(cur: u64, block_end: u64) -> Result<(u64, i32, bool), Eng
     {
         limit /= 2;
     }
-    if limit > max_in_mib {
-        limit = align_unit;
-    }
     let limit_i32 = limit as i32;
     validate_download_chunk(req_off, limit_i32, false)?;
-    Ok((req_off, limit_i32, false))
+    Ok((req_off, limit_i32))
 }
