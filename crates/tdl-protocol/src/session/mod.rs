@@ -239,21 +239,30 @@ impl TdlSession {
         let guard = self.read_state();
         let mut table = DcEndpointTable::default();
         for dc in guard.data.dc_options.values() {
-            if !dc.ipv4.ip().is_unspecified() && dc.ipv4.port() != 0 {
+            if is_valid_v4(dc.ipv4) {
                 table.primary_v4.insert(dc.id, SocketAddr::V4(dc.ipv4));
-            }
-            if !dc.ipv6.ip().is_unspecified()
-                && dc.ipv6.ip().to_ipv4_mapped().is_none()
-                && dc.ipv6.port() != 0
+            } else if dc.ipv6.port() != 0
+                && let Some(v4_ip) = dc.ipv6.ip().to_ipv4_mapped()
+                && !v4_ip.is_unspecified()
             {
+                table.primary_v4.insert(
+                    dc.id,
+                    SocketAddr::V4(SocketAddrV4::new(v4_ip, dc.ipv6.port())),
+                );
+            }
+            if is_valid_v6(dc.ipv6) && dc.ipv6.ip().to_ipv4_mapped().is_none() {
                 table.primary_v6.insert(dc.id, SocketAddr::V6(dc.ipv6));
             }
         }
         for (&dc_id, &addr) in &guard.endpoint_overrides {
-            if addr.is_ipv6() {
-                table.primary_v6.insert(dc_id, addr);
-            } else {
-                table.primary_v4.insert(dc_id, addr);
+            table.primary_v4.remove(&dc_id);
+            table.primary_v6.remove(&dc_id);
+            let (v4, v6) = split_v4_v6(addr);
+            if is_valid_v4(v4) {
+                table.primary_v4.insert(dc_id, SocketAddr::V4(v4));
+            }
+            if is_valid_v6(v6) && v6.ip().to_ipv4_mapped().is_none() {
+                table.primary_v6.insert(dc_id, SocketAddr::V6(v6));
             }
         }
         table.media_only_v4 = guard.media_only_v4.clone();
@@ -285,9 +294,9 @@ impl TdlSession {
             return false;
         };
         if use_ipv6 {
-            !ipv6.ip().is_unspecified() && ipv6.port() != 0
+            is_valid_v6(ipv6)
         } else {
-            !ipv4.ip().is_unspecified() && ipv4.port() != 0
+            is_valid_v4(ipv4)
         }
     }
 
@@ -380,9 +389,7 @@ impl TdlSession {
                         auth_key: None,
                     });
                 entry.ipv4 = v4;
-                if entry.ipv6.ip().is_unspecified() || entry.ipv6.ip().to_ipv4_mapped().is_some() {
-                    entry.ipv6 = SocketAddrV6::new(v4.ip().to_ipv6_mapped(), v4.port(), 0, 0);
-                }
+                sync_ipv4_mapped_fallback(entry);
             }
         }
         for (dc_id, addr) in primary_v6 {
@@ -429,12 +436,65 @@ pub(crate) fn extract_dc_options(config: &tl::types::Config) -> Vec<DcOptionInfo
     out
 }
 
+pub(super) fn is_valid_v4(addr: SocketAddrV4) -> bool {
+    !addr.ip().is_unspecified() && addr.port() != 0
+}
+
+pub(super) fn is_valid_v6(addr: SocketAddrV6) -> bool {
+    !addr.ip().is_unspecified()
+        && addr.port() != 0
+        && !addr
+            .ip()
+            .to_ipv4_mapped()
+            .is_some_and(|v4| v4.is_unspecified())
+}
+
 pub(super) fn split_v4_v6(addr: SocketAddr) -> (SocketAddrV4, SocketAddrV6) {
     match addr {
         SocketAddr::V4(v4) => (
             v4,
-            SocketAddrV6::new(v4.ip().to_ipv6_mapped(), v4.port(), 0, 0),
+            if is_valid_v4(v4) {
+                SocketAddrV6::new(v4.ip().to_ipv6_mapped(), v4.port(), 0, 0)
+            } else {
+                SocketAddrV6::new(Ipv6Addr::UNSPECIFIED, 0, 0, 0)
+            },
         ),
-        SocketAddr::V6(v6) => (SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, 0), v6),
+        SocketAddr::V6(v6) => {
+            if let Some(v4_ip) = v6.ip().to_ipv4_mapped() {
+                let v4 = SocketAddrV4::new(v4_ip, v6.port());
+                if is_valid_v4(v4) {
+                    (
+                        v4,
+                        SocketAddrV6::new(v4_ip.to_ipv6_mapped(), v6.port(), 0, 0),
+                    )
+                } else {
+                    (
+                        SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, 0),
+                        SocketAddrV6::new(Ipv6Addr::UNSPECIFIED, 0, 0, 0),
+                    )
+                }
+            } else {
+                (SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, 0), v6)
+            }
+        }
+    }
+}
+
+/// Keeps an IPv4-only or IPv4-mapped-fallback `DcOption`'s `ipv6` synchronized with `ipv4`
+/// (and normalizes a lone IPv4-mapped `ipv6` into `ipv4`) without clobbering any native IPv6 addr.
+pub(super) fn sync_ipv4_mapped_fallback(dc: &mut DcOption) {
+    if !is_valid_v4(dc.ipv4)
+        && dc.ipv6.port() != 0
+        && let Some(v4_ip) = dc.ipv6.ip().to_ipv4_mapped()
+        && !v4_ip.is_unspecified()
+    {
+        dc.ipv4 = SocketAddrV4::new(v4_ip, dc.ipv6.port());
+    }
+    if is_valid_v4(dc.ipv4)
+        && (dc.ipv6.ip().is_unspecified()
+            || dc.ipv6.port() == 0
+            || dc.ipv6.ip().to_ipv4_mapped().is_some())
+    {
+        dc.ipv6 = SocketAddrV6::new(dc.ipv4.ip().to_ipv6_mapped(), dc.ipv4.port(), 0, 0);
     }
 }

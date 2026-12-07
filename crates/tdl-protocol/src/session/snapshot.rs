@@ -1,6 +1,6 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fmt;
-use std::net::{SocketAddr, SocketAddrV4, SocketAddrV6};
+use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV4, SocketAddrV6};
 use std::sync::{Arc, RwLock};
 
 use grammers_session::SessionData;
@@ -8,7 +8,7 @@ use grammers_session::types::{ChannelState, DcOption, PeerAuth, PeerInfo, Update
 use serde::{Deserialize, Serialize};
 use zeroize::Zeroize;
 
-use super::{TdlSession, TdlSessionInner};
+use super::{TdlSession, TdlSessionInner, is_valid_v4, is_valid_v6, sync_ipv4_mapped_fallback};
 use crate::types::PeerIdKind;
 
 /// Serializable DC entry inside [`SessionSnapshot`].
@@ -134,48 +134,79 @@ impl TdlSession {
             },
             ..SessionData::default()
         };
+        let mut seen_addr_dcs: HashSet<i32> = HashSet::new();
         for dc in snapshot.dc_options {
             let auth_key = dc
                 .auth_key_hex
                 .as_deref()
                 .and_then(crate::decode_hex_256)
                 .map(|k| *k);
-            let has_v4 = !dc.ipv4.ip().is_unspecified() && dc.ipv4.port() != 0;
-            let has_v6 = !dc.ipv6.ip().is_unspecified() && dc.ipv6.port() != 0;
-            data.dc_options
-                .entry(dc.id)
-                .and_modify(|existing| {
-                    if has_v4 {
-                        existing.ipv4 = dc.ipv4;
-                        if !has_v6
-                            && (existing.ipv6.ip().is_unspecified()
-                                || existing.ipv6.ip().to_ipv4_mapped().is_some())
-                        {
-                            existing.ipv6 = SocketAddrV6::new(
-                                dc.ipv4.ip().to_ipv6_mapped(),
-                                dc.ipv4.port(),
-                                0,
-                                0,
-                            );
+            let mut ipv4 = dc.ipv4;
+            let mut has_v4 = is_valid_v4(ipv4);
+            let mut ipv6 = dc.ipv6;
+            let has_v6 = is_valid_v6(ipv6);
+            if !has_v4
+                && has_v6
+                && let Some(v4_ip) = ipv6.ip().to_ipv4_mapped()
+            {
+                ipv4 = SocketAddrV4::new(v4_ip, ipv6.port());
+                has_v4 = true;
+            }
+            if !has_v4 {
+                ipv4 = SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, 0);
+            }
+            if !has_v6 {
+                ipv6 = SocketAddrV6::new(Ipv6Addr::UNSPECIFIED, 0, 0, 0);
+            }
+
+            if !has_v4 && !has_v6 {
+                // Key-only backup/tdata entry: preserve default DC endpoints while attaching key.
+                data.dc_options
+                    .entry(dc.id)
+                    .and_modify(|existing| {
+                        if auth_key.is_some() {
+                            existing.auth_key = auth_key;
                         }
-                    }
-                    if has_v6 {
-                        existing.ipv6 = dc.ipv6;
-                    }
-                    if auth_key.is_some() {
-                        existing.auth_key = auth_key;
-                    }
-                })
-                .or_insert_with(|| DcOption {
+                    })
+                    .or_insert(DcOption {
+                        id: dc.id,
+                        ipv4,
+                        ipv6,
+                        auth_key,
+                    });
+                continue;
+            }
+
+            if seen_addr_dcs.insert(dc.id) {
+                // First explicit address for `dc.id` replaces any `SessionData::default()` address
+                // so single-stack custom/IPv6-only DCs in `1..=5` never splice production IPs.
+                let mut next = DcOption {
                     id: dc.id,
-                    ipv4: dc.ipv4,
-                    ipv6: if has_v4 && !has_v6 {
-                        SocketAddrV6::new(dc.ipv4.ip().to_ipv6_mapped(), dc.ipv4.port(), 0, 0)
-                    } else {
-                        dc.ipv6
-                    },
-                    auth_key,
+                    ipv4,
+                    ipv6,
+                    auth_key: auth_key
+                        .or_else(|| data.dc_options.get(&dc.id).and_then(|prev| prev.auth_key)),
+                };
+                sync_ipv4_mapped_fallback(&mut next);
+                data.dc_options.insert(dc.id, next);
+            } else {
+                let entry = data.dc_options.entry(dc.id).or_insert(DcOption {
+                    id: dc.id,
+                    ipv4: SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, 0),
+                    ipv6: SocketAddrV6::new(Ipv6Addr::UNSPECIFIED, 0, 0, 0),
+                    auth_key: None,
                 });
+                if has_v4 {
+                    entry.ipv4 = ipv4;
+                }
+                if has_v6 && ipv6.ip().to_ipv4_mapped().is_none() {
+                    entry.ipv6 = ipv6;
+                }
+                if auth_key.is_some() {
+                    entry.auth_key = auth_key;
+                }
+                sync_ipv4_mapped_fallback(entry);
+            }
         }
         for p in snapshot.peers {
             let info = match p.kind {

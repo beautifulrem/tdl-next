@@ -7,7 +7,7 @@ use grammers_session::types::{
 };
 use grammers_session::{BoxFuture, Session};
 
-use super::{TdlSession, TdlSessionInner, split_v4_v6};
+use super::{TdlSession, TdlSessionInner, split_v4_v6, sync_ipv4_mapped_fallback};
 
 #[derive(Debug)]
 pub(crate) struct TdlSessionError(String);
@@ -84,6 +84,8 @@ impl Session for GrammersSessionAdapter {
                 let (v4, v6) = split_v4_v6(override_addr);
                 merged.ipv4 = v4;
                 merged.ipv6 = v6;
+            } else {
+                sync_ipv4_mapped_fallback(&mut merged);
             }
             guard.data.dc_options.insert(merged.id, merged);
             Ok(())
@@ -239,6 +241,7 @@ impl Session for MediaLaneSession {
                 {
                     merged.auth_key = existing.auth_key;
                 }
+                sync_ipv4_mapped_fallback(&mut merged);
                 guard.data.dc_options.insert(dc_id, merged);
             }
             Ok(())
@@ -324,6 +327,75 @@ mod tests {
         assert!(custom_restored.has_dc_endpoint(6, true));
         assert!(!custom_restored.has_dc_endpoint(7, false));
         assert!(custom_restored.has_dc_endpoint(7, true));
+
+        // Single-stack DC inside 1..=5 must not splice hardcoded production Telegram IPs on
+        // export_snapshot -> from_snapshot roundtrip.
+        let v6_only_dc2 = TdlSession::new(2);
+        let v6_dc2: SocketAddr = "[2001:db8::2]:443".parse().expect("v6 dc2");
+        v6_only_dc2.set_dc_endpoint(2, v6_dc2, Some([0x77; 256]), false, false);
+        let restored_v6_dc2 = TdlSession::from_snapshot(v6_only_dc2.export_snapshot());
+        assert!(!restored_v6_dc2.has_dc_endpoint(2, false));
+        assert_eq!(
+            restored_v6_dc2.dc_endpoint_table().primary_addr(2, false),
+            None
+        );
+        assert_eq!(
+            restored_v6_dc2.dc_endpoint_table().primary_addr(2, true),
+            Some(v6_dc2)
+        );
+        assert_eq!(restored_v6_dc2.auth_key(2), Some([0x77; 256]));
+
+        // IPv4-only SnapshotDcOption for DC 2 replaces default prod IPv6 with ::ffff:v4.
+        let v4_only_dc2_snap = crate::SessionSnapshot {
+            home_dc: 2,
+            dc_options: vec![crate::SnapshotDcOption {
+                id: 2,
+                ipv4: "198.51.100.2:443".parse().expect("v4"),
+                ipv6: "[::]:0".parse().expect("unspec v6"),
+                auth_key_hex: None,
+            }],
+            updates_state: Default::default(),
+            peers: Vec::new(),
+            media_only_endpoints: Default::default(),
+            cdn_endpoints: Default::default(),
+        };
+        let restored_v4_dc2 = TdlSession::from_snapshot(v4_only_dc2_snap);
+        assert_eq!(
+            restored_v4_dc2.dc_endpoint_table().primary_addr(2, true),
+            Some("198.51.100.2:443".parse().expect("v4"))
+        );
+
+        // Lone ::ffff:v4 is normalized into ipv4 and ::ffff:0.0.0.0 is rejected.
+        let mapped_snap = crate::SessionSnapshot {
+            home_dc: 6,
+            dc_options: vec![
+                crate::SnapshotDcOption {
+                    id: 6,
+                    ipv4: "0.0.0.0:0".parse().expect("unspec"),
+                    ipv6: "[::ffff:198.51.100.6]:443".parse().expect("mapped"),
+                    auth_key_hex: None,
+                },
+                crate::SnapshotDcOption {
+                    id: 8,
+                    ipv4: "0.0.0.0:0".parse().expect("unspec"),
+                    ipv6: "[::ffff:0.0.0.0]:443".parse().expect("unspec mapped"),
+                    auth_key_hex: None,
+                },
+            ],
+            updates_state: Default::default(),
+            peers: Vec::new(),
+            media_only_endpoints: Default::default(),
+            cdn_endpoints: Default::default(),
+        };
+        let restored_mapped = TdlSession::from_snapshot(mapped_snap);
+        assert!(restored_mapped.has_dc_endpoint(6, false));
+        assert!(restored_mapped.has_dc_endpoint(6, true));
+        assert_eq!(
+            restored_mapped.dc_endpoint_table().primary_addr(6, true),
+            Some("198.51.100.6:443".parse().expect("v4"))
+        );
+        assert!(!restored_mapped.has_dc_endpoint(8, false));
+        assert!(!restored_mapped.has_dc_endpoint(8, true));
     }
 
     #[tokio::test]
@@ -453,5 +525,29 @@ mod tests {
             .expect("dc9 dual");
         assert_eq!(dual.ipv4, old_v4);
         assert_eq!(dual.ipv6, real_v6);
+    }
+
+    #[tokio::test]
+    async fn set_dc_option_refreshes_stale_ipv4_mapped_fallback() {
+        let session = TdlSession::new(2);
+        let old_v4: std::net::SocketAddrV4 = "198.51.100.1:443".parse().expect("old v4");
+        let new_v4: std::net::SocketAddrV4 = "198.51.100.2:444".parse().expect("new v4");
+        let stale_v6 =
+            std::net::SocketAddrV6::new(old_v4.ip().to_ipv6_mapped(), old_v4.port(), 0, 0);
+
+        let adapter = session.adapter();
+        adapter
+            .set_dc_option(&DcOption {
+                id: 6,
+                ipv4: new_v4,
+                ipv6: stale_v6,
+                auth_key: None,
+            })
+            .await
+            .expect("set_dc_option");
+        let stored = adapter.dc_option(6).expect("ok").expect("dc6");
+        assert_eq!(stored.ipv4, new_v4);
+        assert_eq!(stored.ipv6.ip().to_ipv4_mapped(), Some(*new_v4.ip()));
+        assert_eq!(stored.ipv6.port(), new_v4.port());
     }
 }
