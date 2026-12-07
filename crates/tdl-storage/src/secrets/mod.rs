@@ -216,6 +216,24 @@ impl AccountCredentialsDto {
             proxy_password: self.proxy_password.take().map(Zeroizing::new),
         })
     }
+
+    /// Returns `true` when this stored payload contained at least one DC `auth_key` that is
+    /// missing or different in `next` (or if the stored payload cannot be decoded).
+    pub(super) fn auth_keys_replaced_by(&self, next: &AccountCredentials) -> bool {
+        if self.dc_auth_keys_b64.is_empty() {
+            return false;
+        }
+        let Ok(prev_keys) =
+            decode_auth_keys_b64(&self.dc_auth_keys_b64, "", StorageError::VaultCorrupted)
+        else {
+            return true;
+        };
+        prev_keys.iter().any(|(dc_id, prev_key)| {
+            next.dc_auth_keys
+                .get(dc_id)
+                .is_none_or(|next_key| next_key.as_ref() != prev_key.as_ref())
+        })
+    }
 }
 
 /// Base64-encodes each DC's `auth_key`; whoever owns the result must zeroize it on drop.

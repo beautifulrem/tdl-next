@@ -199,7 +199,7 @@ impl StorageHandle {
             snapshot,
         )?;
 
-        let prepared = PreparedSessionMeta {
+        let mut prepared = PreparedSessionMeta {
             app_kind: creds.app_kind.clone(),
             api_id: Some(creds.app_id),
             home_dc: meta.home_dc,
@@ -209,6 +209,7 @@ impl StorageHandle {
             last_name: None,
             is_bot: false,
             overwrite_profile_fields: false,
+            auth_keys_replaced: false,
             secret_ref: secrets.secret_ref_for(namespace),
             dc_endpoints: meta.dc_endpoints,
             updates_state: meta.updates_state,
@@ -220,6 +221,9 @@ impl StorageHandle {
         let rt = tokio::runtime::Handle::current();
         run_secret_blocking(move || {
             let prev_creds = secrets.store_account_returning_previous(&creds)?;
+            prepared.auth_keys_replaced = prev_creds
+                .as_ref()
+                .is_some_and(|prev| prev.auth_keys_replaced_by(&creds));
             if let Err(err) = rt.block_on(
                 storage.save_session_split_atomic(&namespace, prepared, meta.peers, now_ms),
             ) {

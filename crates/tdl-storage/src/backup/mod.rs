@@ -253,13 +253,20 @@ impl BackupManager {
                 report.peers_imported += item.peers.len();
                 report.namespaces_imported.push(namespace.clone());
                 let prepared = if let Some(creds) = item.credentials {
-                    match secrets.store_account_returning_previous(&creds) {
-                        Ok(prev) => rollback_snapshots.push((namespace.clone(), prev)),
+                    let auth_keys_replaced = match secrets.store_account_returning_previous(&creds)
+                    {
+                        Ok(prev) => {
+                            let replaced = prev
+                                .as_ref()
+                                .is_some_and(|p| p.auth_keys_replaced_by(&creds));
+                            rollback_snapshots.push((namespace.clone(), prev));
+                            replaced
+                        }
                         Err(e) => {
                             rollback_secrets(&secrets, rollback_snapshots);
                             return Err(e);
                         }
-                    }
+                    };
                     report.sessions_imported += 1;
                     PreparedNamespaceImport::WithSession {
                         session: PreparedSessionMeta {
@@ -272,6 +279,7 @@ impl BackupManager {
                             last_name: item.last_name,
                             is_bot: item.is_bot,
                             overwrite_profile_fields: true,
+                            auth_keys_replaced,
                             secret_ref: secrets.secret_ref_for(&namespace),
                             dc_endpoints: item.dc_endpoints,
                             updates_state: item.updates_state.unwrap_or_default(),

@@ -80,6 +80,7 @@ pub(crate) struct PreparedSessionMeta {
     pub(crate) last_name: Option<String>,
     pub(crate) is_bot: bool,
     pub(crate) overwrite_profile_fields: bool,
+    pub(crate) auth_keys_replaced: bool,
     pub(crate) secret_ref: String,
     pub(crate) dc_endpoints: Vec<DcEndpointRecord>,
     pub(crate) updates_state: SnapshotUpdatesState,

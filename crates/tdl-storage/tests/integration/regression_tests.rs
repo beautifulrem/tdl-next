@@ -833,5 +833,176 @@ async fn purge_namespace_and_user_switch_clean_namespace_app_metadata() {
         "secretless backup import removing credentials must clear upload_state"
     );
 
+    // Auth-key replacement edge cases under `save_session_split_with_proxy`:
+    // (a) Same-user additive DC key preserves both upload_idem and upload_state.
+    storage
+        .save_session_split_with_proxy(
+            &secrets,
+            &ns_b,
+            &AppProfile::desktop(),
+            (Some(3003), None),
+            &make_snap(0x33),
+            1010,
+        )
+        .await
+        .expect("save user 3003 K1");
+    storage
+        .save_app_metadata("upload_idem:work_2:u3003", "{\"completed\":true}", 1011)
+        .await
+        .expect("seed idem 3003");
+    storage
+        .save_app_metadata(&format!("upload_state:{}", task_b.id), "{}", 1011)
+        .await
+        .expect("seed state 3003");
+    let mut additive_snap = make_snap(0x33);
+    additive_snap.dc_options.push(SnapshotDcOption {
+        id: 4,
+        ipv4: SocketAddrV4::new(Ipv4Addr::new(149, 154, 167, 91), 443),
+        ipv6: SocketAddrV6::new(Ipv6Addr::UNSPECIFIED, 0, 0, 0),
+        auth_key_hex: Some(
+            synthetic_auth_key(0x44)
+                .iter()
+                .map(|b| format!("{b:02x}"))
+                .collect(),
+        ),
+    });
+    storage
+        .save_session_split_with_proxy(
+            &secrets,
+            &ns_b,
+            &AppProfile::desktop(),
+            (Some(3003), None),
+            &additive_snap,
+            1012,
+        )
+        .await
+        .expect("additive foreign DC key");
+    assert!(
+        storage
+            .get_app_metadata("upload_idem:work_2:u3003")
+            .await
+            .expect("get")
+            .is_some(),
+        "additive DC key must preserve upload_idem"
+    );
+    assert!(
+        storage
+            .get_app_metadata(&format!("upload_state:{}", task_b.id))
+            .await
+            .expect("get")
+            .is_some(),
+        "additive DC key must preserve upload_state"
+    );
+
+    // (b) Same-user key rotation (K1 -> K2) clears auth_key-scoped upload_state while keeping upload_idem.
+    storage
+        .save_session_split_with_proxy(
+            &secrets,
+            &ns_b,
+            &AppProfile::desktop(),
+            (Some(3003), None),
+            &make_snap(0x55),
+            1013,
+        )
+        .await
+        .expect("same-user key rotation");
+    assert!(
+        storage
+            .get_app_metadata("upload_idem:work_2:u3003")
+            .await
+            .expect("get")
+            .is_some(),
+        "same-user key rotation must preserve upload_idem"
+    );
+    assert_eq!(
+        storage
+            .get_app_metadata(&format!("upload_state:{}", task_b.id))
+            .await
+            .expect("get"),
+        None,
+        "same-user key rotation must clear auth_key-scoped upload_state"
+    );
+
+    // (c) Replacing existing key K2 (user 3003) with anonymous K3 (user_id=None) clears user_id,
+    //     upload_idem, and upload_state.
+    storage
+        .save_app_metadata(&format!("upload_state:{}", task_b.id), "{}", 1014)
+        .await
+        .expect("reseed state");
+    storage
+        .save_session_split_with_proxy(
+            &secrets,
+            &ns_b,
+            &AppProfile::desktop(),
+            (None, None),
+            &make_snap(0x66),
+            1015,
+        )
+        .await
+        .expect("anonymous key replacement");
+    assert_eq!(
+        storage
+            .get_namespace(&ns_b)
+            .await
+            .expect("get ns")
+            .expect("ns")
+            .user_id,
+        None,
+        "anonymous key replacement must not inherit prior user_id"
+    );
+    assert_eq!(
+        storage
+            .get_app_metadata("upload_idem:work_2:u3003")
+            .await
+            .expect("get"),
+        None,
+        "anonymous key replacement must clear prior user's upload_idem"
+    );
+    assert_eq!(
+        storage
+            .get_app_metadata(&format!("upload_state:{}", task_b.id))
+            .await
+            .expect("get"),
+        None,
+        "anonymous key replacement must clear prior auth_key's upload_state"
+    );
+
+    // (d) Replacing anonymous existing key K3 (prev.user_id=None) with user 4004 key K4 clears both.
+    storage
+        .save_app_metadata("upload_idem:work_2:anon", "{\"completed\":true}", 1016)
+        .await
+        .expect("seed anon idem");
+    storage
+        .save_app_metadata(&format!("upload_state:{}", task_b.id), "{}", 1016)
+        .await
+        .expect("seed anon state");
+    storage
+        .save_session_split_with_proxy(
+            &secrets,
+            &ns_b,
+            &AppProfile::desktop(),
+            (Some(4004), None),
+            &make_snap(0x77),
+            1017,
+        )
+        .await
+        .expect("anon K3 -> user 4004 K4");
+    assert_eq!(
+        storage
+            .get_app_metadata("upload_idem:work_2:anon")
+            .await
+            .expect("get"),
+        None,
+        "replacing prior anonymous auth key with new user must clear upload_idem"
+    );
+    assert_eq!(
+        storage
+            .get_app_metadata(&format!("upload_state:{}", task_b.id))
+            .await
+            .expect("get"),
+        None,
+        "replacing prior anonymous auth key with new user must clear upload_state"
+    );
+
     storage.shutdown().await.expect("shutdown");
 }
