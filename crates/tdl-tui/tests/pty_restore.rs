@@ -258,25 +258,25 @@ assert ok_t, "resize: termios not restored"
 assert_alt_and_cursor_restored(raw, "resize")
 assert b"panicked at" not in raw and b"underflow" not in raw.lower()
 
-# 3. SIGINT -> non-zero exit + restore
+# 3. SIGINT -> 130 exit + restore
 proc, fd = spawn_pty("sigint", 80, 24)
 out = read_until(fd, rb"Transfers")
 os.killpg(os.getpgid(proc.pid), signal.SIGINT)
 rc, rest, ok_t = drain_after_exit(fd, proc)
 os.close(fd)
 raw = out + rest
-assert rc != 0, f"sigint must exit non-zero, got {rc}"
+assert rc == 130, f"sigint must exit 130, got {rc}"
 assert ok_t, "sigint: termios not restored"
 assert_alt_and_cursor_restored(raw, "sigint")
 
-# 4. SIGTERM -> non-zero exit + restore
+# 4. SIGTERM -> 143 exit + restore
 proc, fd = spawn_pty("sigterm", 80, 24)
 out = read_until(fd, rb"Transfers")
 os.killpg(os.getpgid(proc.pid), signal.SIGTERM)
 rc, rest, ok_t = drain_after_exit(fd, proc)
 os.close(fd)
 raw = out + rest
-assert rc != 0, f"sigterm must exit non-zero, got {rc}"
+assert rc == 143, f"sigterm must exit 143, got {rc}"
 assert ok_t, "sigterm: termios not restored"
 assert_alt_and_cursor_restored(raw, "sigterm")
 

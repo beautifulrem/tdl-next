@@ -145,6 +145,7 @@ def run_ready_serve_probe(cmd, sig, expected_rc):
 
 def run_probe(cmd, sig, expected_rc):
     srv, accepted, stop, conns, bh_port = start_blackhole()
+    proc = None
     try:
         env = os.environ.copy()
         env["HOME"] = HOME
@@ -176,6 +177,19 @@ def run_probe(cmd, sig, expected_rc):
         )
         assert elapsed < 2.0, f"shutdown exceeded 2.0s ({elapsed:.3f}s) for {cmd}"
     finally:
+        if proc is not None:
+            if proc.poll() is None:
+                proc.kill()
+                try:
+                    proc.wait(timeout=5.0)
+                except subprocess.TimeoutExpired:
+                    pass
+            for stream in (proc.stdout, proc.stderr):
+                if stream is not None:
+                    try:
+                        stream.close()
+                    except OSError:
+                        pass
         stop.set()
         for c in conns:
             try:
