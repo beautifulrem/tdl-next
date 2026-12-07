@@ -907,3 +907,106 @@ async fn upload_finds_full_name_thumbnail_inside_non_utf8_directory() {
     engine.shutdown().await.expect("shutdown engine");
     backend.shutdown().await;
 }
+
+#[tokio::test]
+async fn upload_resumes_chunk_progress_across_equivalent_path_spellings() {
+    let cluster = MockTelegramCluster::start().await;
+    cluster.seed_default_e2e().await;
+    let app = AppConfig {
+        threads: 1,
+        ..AppConfig::default()
+    };
+    let (tmp, engine, backend) = setup_engine(&cluster, app).await;
+    let sub = tmp.path().join("sub");
+    std::fs::create_dir_all(&sub).expect("mkdir sub");
+
+    // 6 parts at 512 KiB = 3 MiB with 80ms per-part delay so cancelling after the first
+    // reported part reliably leaves partial chunk progress even on slow CI runners.
+    let direct_path = tmp.path().join("resume_clip.bin");
+    let thumb_path = tmp.path().join("resume_clip.thumb");
+    std::fs::write(&direct_path, vec![0x5Au8; 3 * 1024 * 1024]).expect("write clip");
+    std::fs::write(&thumb_path, minimal_jpeg_bytes()).expect("write thumb");
+
+    cluster
+        .faults
+        .update(|f| f.upload_delay = Some(Duration::from_millis(80)))
+        .await;
+
+    let cancel = tdl_engine::CancelToken::new();
+    let mut rx = engine.subscribe();
+    let stop = cancel.clone();
+    let cancel_after_first_part = async move {
+        while let Ok(ev) = rx.recv().await {
+            if let EngineEvent::TransferProgress(p) = ev
+                && p.kind == tdl_core::TransferKind::Upload
+                && p.bytes_done > 0
+            {
+                stop.cancel();
+                return;
+            }
+        }
+    };
+    let (first_res, ()) = tokio::join!(
+        engine.submit_upload(
+            UploadOptions {
+                paths: vec![direct_path.clone()],
+                chat: Some("testchannel".into()),
+                ..Default::default()
+            },
+            cancel,
+        ),
+        cancel_after_first_part,
+    );
+    assert!(
+        matches!(first_res, Err(EngineError::Canceled)),
+        "expected Canceled on mid-upload cancel, got {first_res:?}"
+    );
+
+    let uploaded_before = cluster.state_snapshot().await.uploaded_parts;
+    let first_uploaded_ids: Vec<i64> = uploaded_before.keys().copied().collect();
+    assert_eq!(
+        first_uploaded_ids.len(),
+        1,
+        "first interrupted run must have uploaded at least one part under a single file_id"
+    );
+    let initial_file_id = first_uploaded_ids[0];
+    let parts_before_resume = uploaded_before[&initial_file_id].len();
+    assert!(
+        parts_before_resume > 0 && parts_before_resume < 6,
+        "expected partial upload progress, got {parts_before_resume} parts"
+    );
+
+    // Clear upload delay and resume using a different spelling of the exact same canonical path.
+    cluster.faults.update(|f| f.upload_delay = None).await;
+    let dotted_path = sub.join("..").join("resume_clip.bin");
+    let resumed = engine
+        .submit_upload(
+            UploadOptions {
+                paths: vec![dotted_path],
+                chat: Some("testchannel".into()),
+                ..Default::default()
+            },
+            engine.cancel_token(),
+        )
+        .await
+        .expect("resumed upload across equivalent path spelling");
+    assert_eq!(resumed.uploaded.len(), 1);
+
+    // Must reuse the original main file_id (plus 1 file_id for the thumbnail = 2 total, never 3).
+    let uploaded_after = cluster.state_snapshot().await.uploaded_parts;
+    assert_eq!(
+        uploaded_after.len(),
+        2,
+        "must resume existing main file_id instead of minting a fresh file_id; saw {:?}",
+        uploaded_after.keys().collect::<Vec<_>>()
+    );
+    assert_eq!(
+        uploaded_after[&initial_file_id].len(),
+        6,
+        "resumed upload must complete remaining parts of the original file_id"
+    );
+    assert!(cluster.sent_records().await[0].has_thumb);
+
+    engine.shutdown().await.expect("shutdown engine");
+    backend.shutdown().await;
+}

@@ -301,7 +301,7 @@ async fn upload_and_send_batch(
             KernelUploadRequest {
                 task_id: None,
                 namespace: ctx.namespace.clone(),
-                source_path: item.file.path.clone(),
+                source_path: item.file.canon_path.clone(),
                 upload_name: item.upload_name.clone(),
                 mime_type: item.mime_type.clone(),
                 is_photo: item.kind.is_photo(),
@@ -330,7 +330,12 @@ async fn upload_and_send_batch(
                 KernelUploadRequest {
                     task_id: None,
                     namespace: ctx.namespace.clone(),
-                    source_path: thumb_path.clone(),
+                    source_path: item
+                        .file
+                        .thumb_canon_path
+                        .as_deref()
+                        .unwrap_or(thumb_path)
+                        .to_path_buf(),
                     upload_name: thumb_name,
                     mime_type: item.file.thumb_mime.unwrap_or("image/jpeg").to_string(),
                     is_photo: false,
