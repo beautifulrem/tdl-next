@@ -17,10 +17,9 @@ use tdl_core::{
 use tdl_protocol::UploadedFileDescriptor;
 use tdl_storage::StorageHandle;
 
-use crate::CancelToken;
 use crate::config::EngineConfig;
 use crate::disk::StagingPaths;
-use crate::engine::EngineHandle;
+use crate::engine::{EngineHandle, TaskControl};
 use crate::error::EngineError;
 use crate::events::{EngineEvent, TaskProgressSnapshot};
 use crate::pool::{DcPoolCoordinator, TaskSlotPermit};
@@ -131,11 +130,12 @@ impl TransferKernel {
         task_id: TransferId,
         paths: StagingPaths,
         rewrite_engine: Option<&EngineHandle>,
-        cancel: CancelToken,
+        ctrl: Arc<TaskControl>,
         claimed: Arc<AtomicBool>,
     ) -> Result<KernelDownloadResult, EngineError> {
+        let cancel = &ctrl.cancel;
         let _transfer_lock =
-            acquire_shared_transfer_lock(transfer_lock_path(&self.storage, &self.config), &cancel)
+            acquire_shared_transfer_lock(transfer_lock_path(&self.storage, &self.config), cancel)
                 .await?;
         let paths_check = paths.clone();
         let overwrite = req.overwrite;
@@ -179,17 +179,17 @@ impl TransferKernel {
                 known_total,
                 Some(paths.final_path.as_path().to_path_buf()),
                 req.pause_on_cancel,
-                &cancel,
+                &ctrl,
             )
             .await?;
 
         let outcome = match known_total {
             Some(total_size) => {
-                self.run_known_size_download(&req, &mut task, &paths, total_size, &cancel)
+                self.run_known_size_download(&req, &mut task, &paths, total_size, cancel)
                     .await
             }
             None => {
-                self.run_unknown_size_download(&req, &mut task, &paths, &cancel)
+                self.run_unknown_size_download(&req, &mut task, &paths, cancel)
                     .await
             }
         };
@@ -286,8 +286,11 @@ impl TransferKernel {
                 Ok(finalized.result)
             }
             Err(EngineError::Canceled) => {
-                self.handle_transfer_cancel(&mut task, req.pause_on_cancel)
-                    .await
+                self.handle_transfer_cancel(
+                    &mut task,
+                    ctrl.effective_pause_on_cancel(req.pause_on_cancel),
+                )
+                .await
             }
             Err(err) => {
                 self.fail_task_and_emit(&mut task, &err).await;
@@ -423,7 +426,7 @@ impl TransferKernel {
         total_bytes: Option<u64>,
         destination: Option<PathBuf>,
         pause_on_cancel: bool,
-        cancel: &CancelToken,
+        ctrl: &TaskControl,
     ) -> Result<TaskSlotPermit, EngineError> {
         self.pool.bus().emit(EngineEvent::TaskAdded {
             task_id: task.id,
@@ -433,14 +436,18 @@ impl TransferKernel {
             destination,
         });
 
-        if cancel.is_cancelled() {
-            return self.handle_transfer_cancel(task, pause_on_cancel).await;
+        if ctrl.cancel.is_cancelled() {
+            return self
+                .handle_transfer_cancel(task, ctrl.effective_pause_on_cancel(pause_on_cancel))
+                .await;
         }
 
-        let slot = match self.pool.acquire_task_slot(total_bytes, cancel).await {
+        let slot = match self.pool.acquire_task_slot(total_bytes, &ctrl.cancel).await {
             Ok(slot) => slot,
             Err(EngineError::Canceled) => {
-                return self.handle_transfer_cancel(task, pause_on_cancel).await;
+                return self
+                    .handle_transfer_cancel(task, ctrl.effective_pause_on_cancel(pause_on_cancel))
+                    .await;
             }
             Err(err) => {
                 let _ = self.mark_task_failed(task, &err.to_string()).await;

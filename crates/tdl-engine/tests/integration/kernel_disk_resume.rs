@@ -2125,3 +2125,118 @@ async fn unclaimed_transfer_cancel_does_not_mutate_foreign_or_active_tasks() {
     engine.shutdown().await.expect("shutdown");
     backend.shutdown().await;
 }
+
+#[tokio::test]
+async fn pause_task_pauses_running_transfer_even_when_pause_on_cancel_is_false() {
+    let cluster = MockTelegramCluster::start().await;
+    let payload = MockTelegramCluster::deterministic_bytes(2 * 1024 * 1024, 0xB7);
+    let loc = cluster.seed_file(9115, payload.clone()).await;
+    cluster
+        .faults
+        .update(|f| f.chunk_delay = Some(Duration::from_millis(80)))
+        .await;
+    let (tmp, engine, backend) = setup_engine(
+        &cluster,
+        AppConfig {
+            threads: 1,
+            ..AppConfig::default()
+        },
+    )
+    .await;
+
+    // 1. Download with `pause_on_cancel: false` paused via `pause_task` must settle to Paused
+    //    and preserve `.part` so it can be resumed.
+    let dl_id = TransferId::new();
+    let dl_dir = tmp.path().join("pause_dl");
+    std::fs::create_dir_all(&dl_dir).expect("mkdir");
+    let mut dl_req = download_request_for_file(
+        Some(dl_id),
+        dl_dir.clone(),
+        "keep_part.bin",
+        payload.len() as u64,
+        loc,
+        true,
+        false,
+    );
+    dl_req.pause_on_cancel = false;
+
+    let mut rx = engine.subscribe();
+    let dl_handle = tokio::spawn({
+        let eng = engine.clone();
+        async move { eng.run_download(dl_req, eng.cancel_token()).await }
+    });
+    while let Ok(ev) = rx.recv().await {
+        if matches!(ev, EngineEvent::TransferProgress(ref p) if p.task_id == dl_id && p.bytes_done > 0)
+        {
+            break;
+        }
+    }
+    engine.pause_task(dl_id).await.expect("pause download");
+    assert!(matches!(
+        dl_handle.await.expect("join dl"),
+        Err(EngineError::Canceled)
+    ));
+    let dl_row = engine
+        .get_task(dl_id)
+        .await
+        .expect("get dl")
+        .expect("dl row");
+    assert_eq!(dl_row.state, TransferState::Paused);
+    assert!(
+        dl_row
+            .staging_path
+            .as_deref()
+            .is_some_and(std::path::Path::exists),
+        "pause_task must preserve .part even when pause_on_cancel is false"
+    );
+
+    // 2. Upload with `pause_on_cancel: false` paused via `pause_task` must settle to Paused
+    //    and preserve `upload_state:{id}`.
+    let up_id = TransferId::new();
+    let src_path = tmp.path().join("keep_upload.bin");
+    std::fs::write(&src_path, &payload).expect("write src");
+    let up_req = KernelUploadRequest {
+        task_id: Some(up_id),
+        namespace: Namespace::default(),
+        source_path: src_path,
+        upload_name: "keep_upload.bin".into(),
+        mime_type: "application/octet-stream".into(),
+        is_photo: false,
+        caption: String::new(),
+        restart: false,
+        pause_on_cancel: false,
+    };
+    let up_handle = tokio::spawn({
+        let eng = engine.clone();
+        async move { eng.run_upload(up_req, eng.cancel_token()).await }
+    });
+    while let Ok(ev) = rx.recv().await {
+        if matches!(ev, EngineEvent::TransferProgress(ref p) if p.task_id == up_id && p.bytes_done > 0)
+        {
+            break;
+        }
+    }
+    engine.pause_task(up_id).await.expect("pause upload");
+    assert!(matches!(
+        up_handle.await.expect("join up"),
+        Err(EngineError::Canceled)
+    ));
+    let up_row = engine
+        .get_task(up_id)
+        .await
+        .expect("get up")
+        .expect("up row");
+    assert_eq!(up_row.state, TransferState::Paused);
+    assert!(
+        engine
+            .storage()
+            .get_app_metadata(&format!("upload_state:{up_id}"))
+            .await
+            .expect("get upload_state")
+            .is_some(),
+        "pause_task must preserve upload_state even when pause_on_cancel is false"
+    );
+
+    engine.shutdown().await.expect("shutdown");
+    backend.shutdown().await;
+}

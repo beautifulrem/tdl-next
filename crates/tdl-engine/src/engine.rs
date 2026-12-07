@@ -31,11 +31,17 @@ const CTRL_PAUSE: u8 = 1;
 const CTRL_CANCEL: u8 = 2;
 
 #[derive(Debug)]
-struct TaskControl {
-    cancel: CancelToken,
+pub(crate) struct TaskControl {
+    pub(crate) cancel: CancelToken,
     /// Highest explicit control action requested via `pause_task` / `cancel_task`:
     /// `CTRL_NONE` (0) < `CTRL_PAUSE` (1) < `CTRL_CANCEL` (2). Monotonically upgraded via `fetch_max`.
     requested_control: AtomicU8,
+}
+
+impl TaskControl {
+    pub(crate) fn effective_pause_on_cancel(&self, pause_on_cancel: bool) -> bool {
+        pause_on_cancel || self.requested_control.load(Ordering::Acquire) == CTRL_PAUSE
+    }
 }
 
 #[derive(Debug)]
@@ -461,7 +467,7 @@ impl EngineHandle {
     /// Coordinates task-control operations against concurrent in-process transfers and idle
     /// transitions on `id`:
     /// - If `id` is `Running` and `stop_if_running` is `Some(terminal)`, signals cancellation
-    ///   (marking `force_cancel_terminal` when `terminal`) and returns `Ok(None)`.
+    ///   (recording `CTRL_CANCEL` when `terminal` or `CTRL_PAUSE` otherwise) and returns `Ok(None)`.
     /// - If `id` is `Running` and `stop_if_running` is `None` (`resume_task`), rejects with
     ///   [`EngineError::InvalidState`].
     /// - If `id` is idle, claims an exclusive [`TaskTransitionGuard`] until the DB state update

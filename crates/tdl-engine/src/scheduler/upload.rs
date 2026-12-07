@@ -24,6 +24,7 @@ use super::{
 };
 use crate::CancelToken;
 use crate::disk::{open_regular_file, read_part_at_file, stream_md5_hex};
+use crate::engine::TaskControl;
 use crate::error::EngineError;
 use crate::transfer_lock::{acquire_shared_transfer_lock, transfer_lock_path};
 
@@ -315,11 +316,12 @@ impl TransferKernel {
     pub(crate) async fn execute_upload(
         &self,
         req: KernelUploadRequest,
-        cancel: CancelToken,
+        ctrl: Arc<TaskControl>,
         claimed: Arc<AtomicBool>,
     ) -> Result<UploadedFileHandle, EngineError> {
+        let cancel = &ctrl.cancel;
         let _transfer_lock =
-            acquire_shared_transfer_lock(transfer_lock_path(&self.storage, &self.config), &cancel)
+            acquire_shared_transfer_lock(transfer_lock_path(&self.storage, &self.config), cancel)
                 .await?;
         if cancel.is_cancelled() {
             return Err(EngineError::Canceled);
@@ -342,7 +344,7 @@ impl TransferKernel {
                 Some(total_size),
                 Some(req.source_path.clone()),
                 req.pause_on_cancel,
-                &cancel,
+                &ctrl,
             )
             .await?;
 
@@ -379,13 +381,16 @@ impl TransferKernel {
 
         let home_dc = self.pool.backend().home_dc();
         let first_err = self
-            .run_upload_workers(&upload_shared, home_dc, pending_parts, &cancel)
+            .run_upload_workers(&upload_shared, home_dc, pending_parts, cancel)
             .await;
         task.state = *upload_shared.task_state.lock().await;
         if let Some(err) = first_err {
             if err.is_canceled() {
                 return self
-                    .handle_transfer_cancel(&mut task, req.pause_on_cancel)
+                    .handle_transfer_cancel(
+                        &mut task,
+                        ctrl.effective_pause_on_cancel(req.pause_on_cancel),
+                    )
                     .await;
             }
             self.fail_task_and_emit(&mut task, &err).await;

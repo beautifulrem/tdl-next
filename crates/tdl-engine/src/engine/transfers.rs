@@ -287,13 +287,13 @@ impl EngineHandle {
             cancel,
             Some(&paths_for_reg),
             pause_on_cancel,
-            |task_cancel, claimed| {
+            |ctrl, claimed| {
                 self.inner.kernel.execute_download(
                     req,
                     task_id,
                     resolved_paths,
                     rewrite_engine,
-                    task_cancel,
+                    ctrl,
                     claimed,
                 )
             },
@@ -310,13 +310,9 @@ impl EngineHandle {
         let task_id = req.task_id.unwrap_or_default();
         req.task_id = Some(task_id);
         let pause_on_cancel = req.pause_on_cancel;
-        self.run_tracked_task(
-            task_id,
-            cancel,
-            None,
-            pause_on_cancel,
-            |task_cancel, claimed| self.inner.kernel.execute_upload(req, task_cancel, claimed),
-        )
+        self.run_tracked_task(task_id, cancel, None, pause_on_cancel, |ctrl, claimed| {
+            self.inner.kernel.execute_upload(req, ctrl, claimed)
+        })
         .await
     }
 
@@ -329,7 +325,7 @@ impl EngineHandle {
         op: F,
     ) -> Result<T, EngineError>
     where
-        F: FnOnce(CancelToken, Arc<AtomicBool>) -> Fut,
+        F: FnOnce(Arc<TaskControl>, Arc<AtomicBool>) -> Fut,
         Fut: std::future::Future<Output = Result<T, EngineError>>,
     {
         let task_cancel = self.inner.root_cancel.child_token();
@@ -342,7 +338,7 @@ impl EngineHandle {
                 .await?;
 
         let claimed = Arc::new(AtomicBool::new(false));
-        let mut op = std::pin::pin!(op(task_cancel.clone(), Arc::clone(&claimed)));
+        let mut op = std::pin::pin!(op(Arc::clone(&ctrl), Arc::clone(&claimed)));
         let res = tokio::select! {
             res = op.as_mut() => res,
             () = cancel.cancelled() => {
@@ -369,7 +365,7 @@ impl EngineHandle {
                     task_id,
                     forced,
                     is_canceled_err,
-                    pause_on_cancel,
+                    ctrl.effective_pause_on_cancel(pause_on_cancel),
                     registration.held_keys(),
                 )
                 .await;
