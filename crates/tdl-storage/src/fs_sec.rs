@@ -7,7 +7,7 @@ use tempfile::NamedTempFile;
 use crate::error::StorageError;
 
 #[cfg(unix)]
-use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
+use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt};
 
 /// Trims trailing separators and trailing `/.` components so POSIX `lstat` inspects the
 /// symlink entry itself instead of dereferencing through a trailing slash.
@@ -225,8 +225,20 @@ pub(crate) fn open_secure_rw(path: &Path) -> Result<File, StorageError> {
         )));
     }
     #[cfg(unix)]
-    if meta.permissions().mode() & 0o777 != 0o600 {
-        file.set_permissions(std::fs::Permissions::from_mode(0o600))?;
+    {
+        let path_meta = symlink_metadata_stable(path)?;
+        if path_meta.file_type().is_symlink()
+            || !path_meta.is_file()
+            || (path_meta.dev(), path_meta.ino()) != (meta.dev(), meta.ino())
+        {
+            return Err(StorageError::UnsafePath(format!(
+                "path '{}' changed during open (possible symlink swap)",
+                path.display()
+            )));
+        }
+        if meta.permissions().mode() & 0o777 != 0o600 {
+            file.set_permissions(std::fs::Permissions::from_mode(0o600))?;
+        }
     }
     Ok(file)
 }
@@ -296,7 +308,6 @@ fn write_and_persist_atomic(
         tmp.persist(target)
             .map_err(|e| StorageError::Io(e.error.to_string()))?;
     }
-    enforce_secure_file(target)?;
     sync_dir(parent);
     Ok(true)
 }
@@ -343,5 +354,51 @@ mod tests {
                 candidate.display()
             );
         }
+    }
+
+    #[test]
+    fn open_secure_rw_and_atomic_write_set_0600_and_reject_symlinks() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let secure_dir = tmp.path().join("vault");
+        let lock_file = secure_dir.join("vault.lock");
+        let f = open_secure_rw(&lock_file).expect("open_secure_rw");
+        assert_eq!(
+            f.metadata().expect("meta").permissions().mode() & 0o777,
+            0o600
+        );
+
+        let user_out = tmp.path().join("backup.bin");
+        atomic_write_user_file(&user_out, b"payload").expect("atomic_write_user_file");
+        assert_eq!(
+            std::fs::metadata(&user_out)
+                .expect("meta")
+                .permissions()
+                .mode()
+                & 0o777,
+            0o600
+        );
+
+        let victim = tmp.path().join("victim");
+        std::fs::write(&victim, b"keep").expect("write victim");
+        std::fs::set_permissions(&victim, std::fs::Permissions::from_mode(0o644))
+            .expect("chmod victim");
+        let sym = secure_dir.join("sym.lock");
+        symlink(&victim, &sym).expect("symlink");
+        assert!(matches!(
+            open_secure_rw(&sym),
+            Err(StorageError::UnsafePath(_))
+        ));
+        assert!(matches!(
+            atomic_write_user_file(&sym, b"x"),
+            Err(StorageError::UnsafePath(_))
+        ));
+        assert_eq!(
+            std::fs::metadata(&victim)
+                .expect("victim meta")
+                .permissions()
+                .mode()
+                & 0o777,
+            0o644
+        );
     }
 }
