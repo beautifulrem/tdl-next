@@ -441,9 +441,7 @@ impl SecretStore {
             .iter()
             .map(|raw| {
                 Namespace::new(raw).map_err(|e| {
-                    StorageError::VaultCorrupted(format!(
-                        "corrupt {source} namespace '{raw}': {e}"
-                    ))
+                    StorageError::VaultCorrupted(format!("corrupt {source} namespace '{raw}': {e}"))
                 })
             })
             .collect()

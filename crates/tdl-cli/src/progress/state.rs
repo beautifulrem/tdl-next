@@ -111,7 +111,13 @@ impl InlineProgressState {
                 kind,
                 total_bytes,
                 namespace,
-            } => self.on_task_added(task_id, destination.as_deref(), kind, total_bytes, namespace),
+            } => self.on_task_added(
+                task_id,
+                destination.as_deref(),
+                kind,
+                total_bytes,
+                namespace,
+            ),
             EngineEvent::TaskStateChanged {
                 task_id,
                 to,
