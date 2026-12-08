@@ -69,11 +69,6 @@ impl<'a> QtReader<'a> {
         let bytes = self.read_array_be()?;
         Ok(QtReader::new(bytes))
     }
-
-    fn read_string_bytes(&mut self) -> Result<String, CoreError> {
-        let bytes = self.read_array_be()?;
-        Ok(String::from_utf8_lossy(bytes).into_owned())
-    }
 }
 
 /// Decoded `key_data` contents (local encryption key + account index list).
@@ -309,7 +304,14 @@ fn parse_mtp_dc_option_reader(
     let id = r.read_i32_be()?;
     let flags = r.read_u32_be()?;
     let port = r.read_i32_be()?;
-    let ip = r.read_string_bytes()?;
+    let ip_bytes = r.read_array_be()?;
+    if ip_bytes.len() > 45 {
+        return Err(CoreError::TdataError(format!(
+            "DCOption IP too long ({} > 45)",
+            ip_bytes.len()
+        )));
+    }
+    let ip = String::from_utf8_lossy(ip_bytes).into_owned();
     if ip.len() > 45 {
         return Err(CoreError::TdataError(format!(
             "DCOption IP too long ({} > 45)",
@@ -409,5 +411,19 @@ mod tests {
         assert!(dc.is_static());
         assert_eq!(dc.port, 80);
         assert_eq!(dc.ip, "127.0.0.1");
+    }
+
+    #[test]
+    fn rejects_oversized_raw_and_lossy_expanded_dc_option_ip() {
+        for bad_ip in [vec![b'1'; 46], vec![0xffu8; 16]] {
+            let mut opt_data = vec![0, 0, 0, 2, 0, 0, 0, 0, 0, 0, 0, 80];
+            opt_data.extend_from_slice(&(bad_ip.len() as u32).to_be_bytes());
+            opt_data.extend_from_slice(&bad_ip);
+            let mut r = QtReader::new(&opt_data);
+            let err = parse_mtp_dc_option_reader(&mut r, 0).expect_err("oversized IP must fail");
+            assert!(
+                matches!(err, CoreError::TdataError(msg) if msg.contains("DCOption IP too long"))
+            );
+        }
     }
 }

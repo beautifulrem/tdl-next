@@ -119,7 +119,7 @@ impl<'de> Visitor<'de> for RootVisitor<'_> {
                 }
                 // Read but unused: a chat name or type that is not a string still rejects the export.
                 RootFieldKey::Name | RootFieldKey::Type => {
-                    map.next_value::<Option<String>>()?;
+                    map.next_value::<Option<StrCheck<false>>>()?;
                 }
                 RootFieldKey::Messages => {
                     self.state.saw_messages = true;
@@ -211,9 +211,9 @@ impl<'de> Visitor<'de> for MessageVisitor {
         M: MapAccess<'de>,
     {
         let mut id: Option<i64> = None;
-        let mut msg_type: Option<String> = None;
-        let mut file: Option<String> = None;
-        let mut photo: Option<String> = None;
+        let mut is_message = false;
+        let mut has_file = false;
+        let mut has_photo = false;
 
         while let Some(key) = map.next_key::<MessageFieldKey>()? {
             match key {
@@ -221,13 +221,19 @@ impl<'de> Visitor<'de> for MessageVisitor {
                     id = map.next_value::<Option<i64>>()?;
                 }
                 MessageFieldKey::Type => {
-                    msg_type = map.next_value::<Option<String>>()?;
+                    is_message = map
+                        .next_value::<Option<StrCheck<true>>>()?
+                        .is_some_and(|v| v.0);
                 }
                 MessageFieldKey::File => {
-                    file = map.next_value::<Option<String>>()?;
+                    has_file = map
+                        .next_value::<Option<StrCheck<false>>>()?
+                        .is_some_and(|v| v.0);
                 }
                 MessageFieldKey::Photo => {
-                    photo = map.next_value::<Option<String>>()?;
+                    has_photo = map
+                        .next_value::<Option<StrCheck<false>>>()?
+                        .is_some_and(|v| v.0);
                 }
                 // Dates are not used, but a date of the wrong type still rejects the export.
                 MessageFieldKey::Date => {
@@ -252,12 +258,9 @@ impl<'de> Visitor<'de> for MessageVisitor {
         let Ok(msg_id) = i32::try_from(raw_id) else {
             return Ok(None);
         };
-        if msg_type.as_deref() != Some("message") {
+        if !is_message {
             return Ok(None);
         }
-
-        let has_file = file.as_deref().is_some_and(|s| !s.is_empty());
-        let has_photo = photo.as_deref().is_some_and(|s| !s.is_empty());
 
         Ok(Some(ParsedMessage {
             id: msg_id,
@@ -287,6 +290,34 @@ impl<'de> Visitor<'de> for MessageVisitor {
     fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
         while seq.next_element::<IgnoredAny>()?.is_some() {}
         Ok(None)
+    }
+}
+
+/// Validates a JSON string without allocating: when `MATCH_MESSAGE` is `true`, evaluates
+/// `v == "message"`; otherwise evaluates `!v.is_empty()`.
+struct StrCheck<const MATCH_MESSAGE: bool>(bool);
+
+impl<'de, const MATCH_MESSAGE: bool> serde::Deserialize<'de> for StrCheck<MATCH_MESSAGE> {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        struct V<const MATCH_MESSAGE: bool>;
+        impl<const MATCH_MESSAGE: bool> Visitor<'_> for V<MATCH_MESSAGE> {
+            type Value = StrCheck<MATCH_MESSAGE>;
+            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str("a string")
+            }
+            fn visit_str<E: de::Error>(self, v: &str) -> Result<Self::Value, E> {
+                let matched = if MATCH_MESSAGE {
+                    v == "message"
+                } else {
+                    !v.is_empty()
+                };
+                Ok(StrCheck(matched))
+            }
+        }
+        deserializer.deserialize_str(V)
     }
 }
 
@@ -465,6 +496,37 @@ mod tests {
                 let res = ExportStreamParser::collect_message_ids(&payload.as_bytes()[..cut], only_media);
                 prop_assert!(res.is_err());
             }
+        }
+    }
+
+    #[test]
+    fn zero_alloc_string_checks_preserve_null_duplicate_and_type_error_semantics() {
+        let valid = r#"{
+            "id": 42,
+            "name": null,
+            "type": "private_group",
+            "messages": [
+                {"id": 1, "type": "message", "type": null, "file": "a.bin"},
+                {"id": 2, "type": "message", "file": "a.bin", "file": ""},
+                {"id": 3, "type": "message", "file": null, "photo": "p.jpg"},
+                {"id": 4, "type": "message", "file": "dir/f.bin", "photo": null}
+            ]
+        }"#;
+        let (cid, ids) =
+            ExportStreamParser::collect_message_ids(valid.as_bytes(), true).expect("ok");
+        assert_eq!(cid, 42);
+        assert_eq!(ids, vec![3, 4]);
+
+        for bad in [
+            r#"{"id": 42, "name": 123, "messages": []}"#,
+            r#"{"id": 42, "messages": [{"id": 1, "type": 123}]}"#,
+            r#"{"id": 42, "messages": [{"id": 1, "type": "message", "file": 123}]}"#,
+            r#"{"id": 42, "messages": [{"id": 1, "type": "message", "photo": []}]}"#,
+        ] {
+            assert!(
+                ExportStreamParser::collect_message_ids(bad.as_bytes(), true).is_err(),
+                "expected invalid field type to be rejected: {bad}"
+            );
         }
     }
 }
