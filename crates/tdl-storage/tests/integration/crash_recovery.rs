@@ -92,12 +92,16 @@ fn spawn_crash_child_and_kill(
         if n == 0 {
             break;
         }
-        if line.trim() == "READY_FOR_KILL" {
+        if line.trim_end().ends_with("READY_FOR_KILL") {
             ready = true;
             break;
         }
     }
-    assert!(ready, "child exited without printing READY_FOR_KILL");
+    if !ready {
+        let _ = child.kill();
+        let _ = child.wait();
+        panic!("child exited without printing READY_FOR_KILL");
+    }
 
     // Let child perform active mid-flight WAL/part writes before SIGKILL.
     std::thread::sleep(Duration::from_millis(30));

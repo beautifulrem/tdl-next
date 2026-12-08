@@ -283,27 +283,6 @@ fn storage_config_accepts_sqlite_and_rejects_legacy_kinds() {
 }
 
 #[test]
-fn rejects_out_of_range_pool_size() {
-    for bad_pool in [0usize, 65usize] {
-        let cfg = AppConfig {
-            pool_size: bad_pool,
-            ..AppConfig::default()
-        };
-        assert!(
-            matches!(cfg.validate(), Err(CoreError::InvalidConfig(_))),
-            "expected InvalidConfig for pool_size={bad_pool}"
-        );
-    }
-    for ok_pool in [1usize, 64usize] {
-        let cfg = AppConfig {
-            pool_size: ok_pool,
-            ..AppConfig::default()
-        };
-        cfg.validate().expect("valid pool_size");
-    }
-}
-
-#[test]
 fn worker_counts_outside_1_to_64_name_the_setting() {
     for name in ["threads", "limit", "pool_size"] {
         let with = |value: usize| {
