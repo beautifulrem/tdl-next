@@ -179,6 +179,7 @@ fn resolve_tdata_dir(desktop_path: Option<&Path>) -> Result<PathBuf, EngineError
         ));
     };
 
+    let raw_path = crate::disk::strip_trailing_for_lstat(raw_path);
     let meta = match fs::symlink_metadata(raw_path) {
         Ok(m) => m,
         Err(e) if e.kind() == ErrorKind::NotFound => {
@@ -257,6 +258,7 @@ fn resolve_tdata_dir(desktop_path: Option<&Path>) -> Result<PathBuf, EngineError
 }
 
 fn is_valid_non_symlink_tdata_dir(dir: &Path) -> Result<bool, EngineError> {
+    let dir = crate::disk::strip_trailing_for_lstat(dir);
     let Ok(meta) = fs::symlink_metadata(dir) else {
         return Ok(false);
     };
@@ -281,6 +283,7 @@ fn is_valid_non_symlink_tdata_dir(dir: &Path) -> Result<bool, EngineError> {
 }
 
 fn reject_tdata_symlinks(path: &Path) -> Result<(), EngineError> {
+    let path = crate::disk::strip_trailing_for_lstat(path);
     match fs::symlink_metadata(path) {
         Ok(meta) => {
             if meta.file_type().is_symlink() {
@@ -606,5 +609,37 @@ mod tests {
         assert!(!snap.cdn_endpoints.contains_key(&-203));
         assert!(!snap.cdn_endpoints.contains_key(&i32::MIN));
         assert!(!snap.cdn_endpoints.contains_key(&i32::MAX));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn resolve_tdata_dir_rejects_symlinks_with_trailing_slash_or_dot() {
+        use std::os::unix::fs::symlink;
+
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let real_parent = tmp.path().join("real_parent");
+        let real_tdata = real_parent.join("tdata");
+        std::fs::create_dir_all(&real_tdata).expect("mkdir tdata");
+        std::fs::write(real_tdata.join("key_datas"), b"TDF$dummy").expect("write key_datas");
+
+        let sym_tdata = tmp.path().join("sym_tdata");
+        let sym_parent = tmp.path().join("sym_parent");
+        symlink(&real_tdata, &sym_tdata).expect("symlink tdata");
+        symlink(&real_parent, &sym_parent).expect("symlink parent");
+
+        for bad in [
+            PathBuf::from(format!("{}/", sym_tdata.display())),
+            sym_tdata.join("."),
+            PathBuf::from(format!("{}/", sym_parent.display())),
+            sym_parent.join("."),
+        ] {
+            let err = resolve_tdata_dir(Some(&bad))
+                .expect_err("symlink tdata path with trailing slash/dot must be rejected");
+            assert!(
+                matches!(err, EngineError::UnsafePath(_)),
+                "expected UnsafePath for {}, got {err:?}",
+                bad.display()
+            );
+        }
     }
 }

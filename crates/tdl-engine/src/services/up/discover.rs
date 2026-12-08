@@ -140,6 +140,7 @@ fn walk_upload_path_depth(
             path.display()
         )));
     }
+    let path = crate::disk::strip_trailing_for_lstat(path);
     let p_str = path.display().to_string();
     let meta =
         std::fs::symlink_metadata(path).map_err(|e| EngineError::from_io_with_path(&p_str, e))?;
@@ -422,5 +423,36 @@ mod tests {
         let k1 = compute_upload_idem_key(&ns, &target, None, "cap", &direct_items);
         let k2 = compute_upload_idem_key(&ns, &target, None, "cap", &dotted_items);
         assert_eq!(k1, k2);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn collect_upload_files_rejects_symlinks_with_trailing_slash_or_dot() {
+        use std::os::unix::fs::symlink;
+
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let real_dir = tmp.path().join("real_dir");
+        std::fs::create_dir_all(&real_dir).expect("mkdir");
+        let real_file = real_dir.join("secret.bin");
+        std::fs::write(&real_file, b"secret").expect("write");
+
+        let link_dir = tmp.path().join("link_dir");
+        let link_file = tmp.path().join("link_file");
+        symlink(&real_dir, &link_dir).expect("symlink dir");
+        symlink(&real_file, &link_file).expect("symlink file");
+
+        for bad in [
+            PathBuf::from(format!("{}/", link_dir.display())),
+            link_dir.join("."),
+            PathBuf::from(format!("{}/", link_file.display())),
+        ] {
+            let err = collect_upload_files(std::slice::from_ref(&bad), &[], &[])
+                .expect_err("symlink with trailing slash/dot must be rejected");
+            assert!(
+                matches!(err, EngineError::UnsafePath(_)),
+                "expected UnsafePath for {}, got {err:?}",
+                bad.display()
+            );
+        }
     }
 }

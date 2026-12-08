@@ -6,6 +6,12 @@ use tempfile::{Builder, TempPath};
 use crate::error::EngineError;
 
 pub(super) fn open_atomic_json_part(output: &Path) -> Result<(File, TempPath), EngineError> {
+    if output.file_name().is_none() {
+        return Err(EngineError::UnsafePath(
+            "output path missing file name".to_string(),
+        ));
+    }
+    tdl_storage::reject_symlink_entry(output)?;
     let dir = output
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
@@ -13,19 +19,6 @@ pub(super) fn open_atomic_json_part(output: &Path) -> Result<(File, TempPath), E
     if !dir.exists() {
         std::fs::create_dir_all(dir)
             .map_err(|e| EngineError::from_io_with_path(dir.display().to_string(), e))?;
-    }
-    if let Ok(meta) = std::fs::symlink_metadata(output)
-        && meta.file_type().is_symlink()
-    {
-        return Err(EngineError::UnsafePath(format!(
-            "output path '{}' must not be a symlink",
-            output.display()
-        )));
-    }
-    if output.file_name().is_none() {
-        return Err(EngineError::UnsafePath(
-            "output path missing file name".to_string(),
-        ));
     }
     let prefix = format!(".export-{}", tdl_core::TransferId::new().as_uuid().simple());
     Builder::new()
@@ -186,5 +179,44 @@ mod tests {
             signature_verified: false,
         };
         assert!(serde_json::to_string(&update).is_ok());
+    }
+
+    #[test]
+    fn missing_filename_fails_before_creating_parent_directories() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let missing_parent = tmp.path().join("must_not_be_created");
+        let bad_output = missing_parent.join("..");
+        let err = open_atomic_json_part(&bad_output).expect_err("missing filename must fail");
+        assert!(matches!(err, EngineError::UnsafePath(_)));
+        assert!(!missing_parent.exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn open_atomic_json_part_rejects_symlinks_with_trailing_slash_or_dot() {
+        use std::os::unix::fs::symlink;
+
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let real_dir = tmp.path().join("real_dir");
+        std::fs::create_dir_all(&real_dir).expect("mkdir");
+        let real_file = tmp.path().join("real.json");
+        std::fs::write(&real_file, b"{}").expect("write");
+
+        let sym_dir = tmp.path().join("sym_dir");
+        let sym_file = tmp.path().join("sym_file");
+        symlink(&real_dir, &sym_dir).expect("symlink dir");
+        symlink(&real_file, &sym_file).expect("symlink file");
+
+        for bad in [
+            std::path::PathBuf::from(format!("{}/", sym_dir.display())),
+            sym_file.join("."),
+        ] {
+            let err = open_atomic_json_part(&bad).expect_err("symlink output must fail upfront");
+            assert!(
+                matches!(err, EngineError::UnsafePath(_)),
+                "expected UnsafePath for {}, got {err:?}",
+                bad.display()
+            );
+        }
     }
 }
