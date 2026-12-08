@@ -249,7 +249,6 @@ enum UpdateControlRequest {
         include_signature: Option<bool>,
         use_asc_only: Option<bool>,
         tamper_signature: Option<bool>,
-        omit_signature_asset: Option<bool>,
         return_404: Option<bool>,
         prerelease_only: Option<bool>,
         traversal_entry_name: Option<String>,
@@ -283,7 +282,6 @@ pub(super) async fn handle_net_update(
             include_signature,
             use_asc_only,
             tamper_signature,
-            omit_signature_asset,
             return_404,
             prerelease_only,
             traversal_entry_name,
@@ -323,9 +321,6 @@ pub(super) async fn handle_net_update(
                 }
                 if let Some(v) = tamper_signature {
                     f.tamper_signature = v;
-                }
-                if let Some(v) = omit_signature_asset {
-                    f.omit_signature_asset = v;
                 }
                 if let Some(v) = return_404 {
                     f.return_404 = v;

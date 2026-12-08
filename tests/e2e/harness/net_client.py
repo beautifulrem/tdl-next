@@ -300,7 +300,6 @@ class MockUpdateServer:
         include_signature: bool = False,
         use_asc_only: bool = False,
         tamper_signature: bool = False,
-        omit_signature_asset: bool = False,
         return_404: bool = False,
         prerelease_only: bool = False,
         traversal_entry_name: str | None = None,
@@ -317,7 +316,6 @@ class MockUpdateServer:
         self.include_signature = include_signature
         self.use_asc_only = use_asc_only
         self.tamper_signature = tamper_signature
-        self.omit_signature_asset = omit_signature_asset
         self.return_404 = return_404
         self.prerelease_only = prerelease_only
         self.traversal_entry_name = traversal_entry_name
@@ -370,7 +368,6 @@ class MockUpdateServer:
             "include_signature": self.include_signature,
             "use_asc_only": self.use_asc_only,
             "tamper_signature": self.tamper_signature,
-            "omit_signature_asset": self.omit_signature_asset,
             "return_404": self.return_404,
             "prerelease_only": self.prerelease_only,
             "symlink_entry": self.symlink_entry,

@@ -47,7 +47,6 @@ pub struct MockUpdateFaults {
     pub include_signature: bool,
     pub use_asc_only: bool,
     pub tamper_signature: bool,
-    pub omit_signature_asset: bool,
     pub return_404: bool,
     /// Mimics a repo whose only releases are pre-releases: `/releases/latest` returns 404
     /// while `/releases` lists a draft (`v99.0.0`, must be ignored) plus the configured tag.
@@ -312,9 +311,7 @@ async fn handle_http(req: Request<Incoming>, state: Arc<MockUpdateState>) -> Res
             filename,
             "tdln_checksums.txt" | "tdln_checksums.txt.sig" | "tdln_checksums.txt.asc"
         ) {
-            if filename != "tdln_checksums.txt"
-                && (!faults.include_signature || faults.omit_signature_asset)
-            {
+            if filename != "tdln_checksums.txt" && !faults.include_signature {
                 return text_resp(StatusCode::NOT_FOUND, "signature omitted");
             }
 
@@ -384,7 +381,7 @@ fn release_json(
         "name": "tdln_checksums.txt",
         "browser_download_url": format!("{base_url}/downloads/tdln_checksums.txt"),
     }));
-    if faults.include_signature && !faults.omit_signature_asset {
+    if faults.include_signature {
         if !faults.use_asc_only {
             assets.push(serde_json::json!({
                 "name": "tdln_checksums.txt.sig",
