@@ -220,8 +220,9 @@ def test_f28_t1_mouse_click_and_scroll_support(
             rows=30,
         ) as pty_sess:
             pty_sess.read_until(_TUI_READY_RE, timeout=10.0, on_screen=True)
-            pty_sess.send(sgr_mouse_click(18, 2))
-            pty_sess.drain(idle_ms=120.0, max_s=0.6)
+            # Row 1 (0-based y=0) is the tab bar; col 18 hits the " 2 Queue " tab at width=100.
+            pty_sess.send(sgr_mouse_click(18, 1))
+            pty_sess.read_until(re.compile(r"No unfinished tasks"), timeout=5.0, on_screen=True)
             pty_sess.send(sgr_mouse_scroll(20, 10, down=True))
             pty_sess.drain(idle_ms=120.0, max_s=0.6)
 
