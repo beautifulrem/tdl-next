@@ -41,7 +41,6 @@ async fn dl_grouped_12_items_deadlock_free_post_rewrite_skip_same_deleted_and_se
                 file_id: 5000 + i64::from(i),
                 file_name: format!("item_{i}.bin"),
                 dc_id: 1,
-                file_ref: vec![0xaa, 0xbb, 0xcc, 0xdd],
             })
             .await;
     }
@@ -60,7 +59,6 @@ async fn dl_grouped_12_items_deadlock_free_post_rewrite_skip_same_deleted_and_se
                 file_id: 6050,
                 file_name: "photo.bin".into(),
                 dc_id: 1,
-                file_ref: vec![0xaa, 0xbb, 0xcc, 0xdd],
             },
             MockMessageExtras {
                 mime_type: Some("image/png".into()),
@@ -203,7 +201,6 @@ async fn dl_grouped_12_items_deadlock_free_post_rewrite_skip_same_deleted_and_se
             file_id: 999_999, // unseeded -> LOCATION_INVALID
             file_name: "broken.bin".into(),
             dc_id: 1,
-            file_ref: vec![1, 2, 3],
         })
         .await;
     let err_dl = engine
@@ -292,7 +289,6 @@ async fn dl_continue_restart_comment_link_export_json_and_up_forward_edge_cases(
                 file_id: 9100,
                 file_name: "big_file.bin".into(),
                 dc_id: 1,
-                file_ref: vec![1, 2, 3],
             },
             MockMessageExtras {
                 date: Some(1_700_000_100),
@@ -310,7 +306,6 @@ async fn dl_continue_restart_comment_link_export_json_and_up_forward_edge_cases(
                 file_id: 9100,
                 file_name: "comment.bin".into(),
                 dc_id: 1,
-                file_ref: vec![1, 2, 3],
             },
             MockMessageExtras {
                 date: Some(1_700_000_200),
@@ -329,7 +324,6 @@ async fn dl_continue_restart_comment_link_export_json_and_up_forward_edge_cases(
                 file_id: 0,
                 file_name: String::new(),
                 dc_id: 1,
-                file_ref: Vec::new(),
             },
             MockMessageExtras {
                 has_media: false,
@@ -350,7 +344,6 @@ async fn dl_continue_restart_comment_link_export_json_and_up_forward_edge_cases(
                     file_id: 9100,
                     file_name: format!("alb_{idx}.bin"),
                     dc_id: 1,
-                    file_ref: vec![1, 2, 3],
                 },
                 MockMessageExtras {
                     date: Some(1_700_000_400 + idx * 10),

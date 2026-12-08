@@ -23,8 +23,6 @@ struct SeedMessageRequest {
     file_id: Option<i64>,
     file_name: Option<String>,
     dc_id: Option<i32>,
-    file_ref_b64: Option<String>,
-    file_reference_b64: Option<String>,
     date: Option<i32>,
     from_id: Option<i64>,
     reply_to_msg_id: Option<i32>,
@@ -59,17 +57,6 @@ pub(in crate::control_http) async fn handle_seed_message(
                 .to_string(),
         );
     };
-    let file_ref = match req
-        .file_ref_b64
-        .as_ref()
-        .or(req.file_reference_b64.as_ref())
-    {
-        Some(b64) => match STANDARD.decode(b64) {
-            Ok(v) => v,
-            Err(e) => return bad_request(format!("invalid file_ref_b64: {e}")),
-        },
-        None => Vec::new(),
-    };
     let file_id = req.file_id.unwrap_or(0);
     let has_media = req.has_media.unwrap_or(file_id != 0);
     let is_photo = req
@@ -85,7 +72,6 @@ pub(in crate::control_http) async fn handle_seed_message(
             .file_name
             .unwrap_or_else(|| format!("file_{}.bin", req.id)),
         dc_id: req.dc_id.unwrap_or(1),
-        file_ref,
     };
     let extras = MockMessageExtras {
         date: req.date,
@@ -241,7 +227,7 @@ pub(in crate::control_http) async fn handle_seed_file(
                 cdn_iv,
                 file_token,
                 reupload_token,
-                file_ref: file_ref.clone(),
+                file_ref,
                 refreshed_ref,
                 ref_expired: req.ref_expired.unwrap_or(false),
             },
@@ -265,7 +251,6 @@ pub(in crate::control_http) async fn handle_seed_file(
                     file_id: req.file_id,
                     file_name,
                     dc_id: req.dc_id.unwrap_or(1),
-                    file_ref: file_ref.unwrap_or_default(),
                 },
                 MockMessageExtras {
                     date: req.date,

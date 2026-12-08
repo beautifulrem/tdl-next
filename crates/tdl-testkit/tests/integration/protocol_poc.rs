@@ -220,7 +220,6 @@ async fn poc_5_media_groups_concurrent_without_deadlock() {
                 file_id: fid,
                 file_name: format!("album_{i}.bin"),
                 dc_id: 1,
-                file_ref: vec![0xaa, 0xbb, 0xcc, 0xdd],
             })
             .await;
         expected.push((100 + i, data));
@@ -383,7 +382,6 @@ async fn poc_8_file_reference_expired_refreshes_and_succeeds() {
             file_id: 8001,
             file_name: "ref.bin".into(),
             dc_id: 1,
-            file_ref: stale_ref.clone(),
         })
         .await;
     cluster
@@ -459,7 +457,6 @@ async fn poc_10_invoke_with_takeout_wraps_history_and_get_file() {
             file_id: 10_001,
             file_name: "takeout.bin".into(),
             dc_id: 1,
-            file_ref: vec![0xaa, 0xbb, 0xcc, 0xdd],
         })
         .await;
 

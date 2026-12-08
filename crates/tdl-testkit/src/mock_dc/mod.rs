@@ -574,7 +574,6 @@ impl MockTelegramCluster {
                 file_id: 0,
                 file_name: String::new(),
                 dc_id: 1,
-                file_ref: Vec::new(),
             },
             MockMessageExtras {
                 date: Some(1_700_000_000),

@@ -136,7 +136,6 @@ async fn setup_stalled_download_worker(
             file_id,
             file_name: file_name.to_string(),
             dc_id: 1,
-            file_ref: vec![1, 2, 3],
         })
         .await;
     if let Some(d) = chunk_delay {

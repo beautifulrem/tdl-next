@@ -119,7 +119,6 @@ async fn serve_reader_concurrent_file_reference_expired_single_flight_and_empty_
             file_id: 9700,
             file_name: "movie.bin".into(),
             dc_id: 1,
-            file_ref: stale_ref.clone(),
         })
         .await;
     cluster
@@ -251,7 +250,6 @@ async fn prepare_serve_session_retains_takeout_lease_and_propagates_takeout_id()
             file_id: 9800,
             file_name: "takeout.bin".into(),
             dc_id: 1,
-            file_ref: vec![0xaa, 0xbb, 0xcc, 0xdd],
         })
         .await;
 

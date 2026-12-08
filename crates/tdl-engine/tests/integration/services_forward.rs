@@ -66,7 +66,6 @@ async fn forward_direct_clone_fallback_edit_thread_zero_and_zero_staging_leak() 
             file_id: 8001,
             file_name: "open.bin".into(),
             dc_id: 1,
-            file_ref: vec![0xaa, 0xbb, 0xcc, 0xdd],
         })
         .await;
     cluster
@@ -79,7 +78,6 @@ async fn forward_direct_clone_fallback_edit_thread_zero_and_zero_staging_leak() 
                 file_id: 8001,
                 file_name: "secret.bin".into(),
                 dc_id: 1,
-                file_ref: vec![0xaa, 0xbb, 0xcc, 0xdd],
             },
             MockMessageExtras {
                 noforwards: true,
@@ -296,7 +294,6 @@ async fn r2_regression_forward_clone_12_album_batches_and_staging_cleanup() {
                 file_id: 7100 + i64::from(i),
                 file_name: format!("open_{i}.bin"),
                 dc_id: 1,
-                file_ref: vec![1, 2, 3],
             })
             .await;
         cluster
@@ -309,7 +306,6 @@ async fn r2_regression_forward_clone_12_album_batches_and_staging_cleanup() {
                     file_id: 7100 + i64::from(i),
                     file_name: format!("prot_{i}.bin"),
                     dc_id: 1,
-                    file_ref: vec![4, 5, 6],
                 },
                 MockMessageExtras {
                     noforwards: true,
@@ -415,7 +411,6 @@ async fn peer_url_resolution_and_rejection_in_forward_up_and_chat() {
                 file_id: 0,
                 file_name: String::new(),
                 dc_id: 1,
-                file_ref: Vec::new(),
             },
             MockMessageExtras::default(),
         )
@@ -634,7 +629,6 @@ async fn shutdown_persisted_resolved_peers_allow_fresh_engine_forward_from_expor
                 file_id: 9101,
                 file_name: "persist.bin".into(),
                 dc_id: 1,
-                file_ref: vec![0xaa, 0xbb, 0xcc, 0xdd],
             },
             MockMessageExtras::default(),
         )
@@ -787,7 +781,6 @@ async fn canceling_a_clone_forward_mid_upload_leaves_no_resumable_upload() {
                 file_id: 8101,
                 file_name: "staged.bin".into(),
                 dc_id: 1,
-                file_ref: vec![0x41, 0x01],
             },
             MockMessageExtras {
                 noforwards: true,
@@ -907,7 +900,6 @@ async fn clone_protected_document_album_sets_force_file() {
                     file_id,
                     file_name: name.into(),
                     dc_id: 1,
-                    file_ref: vec![0x42, msg_id as u8],
                 },
                 MockMessageExtras {
                     noforwards: true,
@@ -1004,7 +996,6 @@ async fn drop_captions_in_clone_mode_preserves_plain_text_and_strips_media_capti
                 file_id: 0,
                 file_name: String::new(),
                 dc_id: 1,
-                file_ref: Vec::new(),
             },
             MockMessageExtras {
                 has_media: false,
@@ -1021,7 +1012,6 @@ async fn drop_captions_in_clone_mode_preserves_plain_text_and_strips_media_capti
             file_id: 8301,
             file_name: "clip.bin".into(),
             dc_id: 1,
-            file_ref: vec![0x31, 0x32],
         })
         .await;
 
@@ -1036,7 +1026,6 @@ async fn drop_captions_in_clone_mode_preserves_plain_text_and_strips_media_capti
                 file_id: 0,
                 file_name: String::new(),
                 dc_id: 1,
-                file_ref: Vec::new(),
             },
             MockMessageExtras {
                 has_media: false,
@@ -1055,7 +1044,6 @@ async fn drop_captions_in_clone_mode_preserves_plain_text_and_strips_media_capti
                 file_id: 8301,
                 file_name: "secret.bin".into(),
                 dc_id: 1,
-                file_ref: vec![0x33, 0x34],
             },
             MockMessageExtras {
                 noforwards: true,
@@ -1167,7 +1155,6 @@ async fn forward_edit_skips_empty_unsupported_messages_and_ignores_tag_only_html
                 file_id: 0,
                 file_name: String::new(),
                 dc_id: 1,
-                file_ref: Vec::new(),
             },
             MockMessageExtras {
                 has_media: false,
@@ -1186,7 +1173,6 @@ async fn forward_edit_skips_empty_unsupported_messages_and_ignores_tag_only_html
                 file_id: 0,
                 file_name: String::new(),
                 dc_id: 1,
-                file_ref: Vec::new(),
             },
             MockMessageExtras {
                 has_media: false,

@@ -583,7 +583,6 @@ async fn concurrent_active_destination_guard_and_case_folded_batch_collision() {
                 file_id: 9501,
                 file_name: "Report.bin".into(),
                 dc_id: 1,
-                file_ref: vec![1, 2, 3, 4],
             })
             .await;
         cluster
@@ -595,7 +594,6 @@ async fn concurrent_active_destination_guard_and_case_folded_batch_collision() {
                 file_id: 9502,
                 file_name: "report.bin".into(),
                 dc_id: 1,
-                file_ref: vec![1, 2, 3, 4],
             })
             .await;
 

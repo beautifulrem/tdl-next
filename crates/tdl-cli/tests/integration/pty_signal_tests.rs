@@ -30,7 +30,6 @@ async fn blackhole_endpoint_sigint_and_sigterm_exit_promptly() {
             file_id: 92_001,
             file_name: "serve-ready.bin".to_string(),
             dc_id: 1,
-            file_ref: vec![1, 2, 3, 4],
         })
         .await;
     let tmp = tempfile::tempdir().expect("tempdir");
@@ -365,7 +364,6 @@ async fn serve_with_closed_stdout_still_finishes_its_takeout_session() {
             file_id: 92_002,
             file_name: "serve-pipe.bin".to_string(),
             dc_id: 1,
-            file_ref: vec![1, 2, 3, 4],
         })
         .await;
     let tmp = tempfile::tempdir().expect("tempdir");

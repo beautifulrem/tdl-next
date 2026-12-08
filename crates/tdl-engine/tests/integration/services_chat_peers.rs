@@ -201,7 +201,6 @@ async fn chat_ls_export_short_batch_replies_and_users_admin_skip() {
                     file_id: 7000 + i64::from(i),
                     file_name: format!("file_{i}.bin"),
                     dc_id: 1,
-                    file_ref: vec![1, 2],
                 },
                 MockMessageExtras {
                     date: Some(1_700_000_000 + i * 10),
@@ -368,7 +367,6 @@ async fn negative_topic_id_is_rejected_while_zero_preserves_omission_compat() {
                 file_id: 0,
                 file_name: String::new(),
                 dc_id: 1,
-                file_ref: Vec::new(),
             },
             MockMessageExtras {
                 has_media: false,

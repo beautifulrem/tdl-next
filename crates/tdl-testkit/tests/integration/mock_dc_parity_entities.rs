@@ -102,7 +102,6 @@ async fn peers_participants_q_filter_forum_topics_and_sent_entities() {
                 file_id: 0,
                 file_name: String::new(),
                 dc_id: 1,
-                file_ref: Vec::new(),
             },
             MockMessageExtras {
                 has_media: false,
@@ -120,7 +119,6 @@ async fn peers_participants_q_filter_forum_topics_and_sent_entities() {
                 file_id: 0,
                 file_name: String::new(),
                 dc_id: 1,
-                file_ref: Vec::new(),
             },
             MockMessageExtras {
                 has_media: false,
@@ -552,7 +550,6 @@ async fn mock_file_ref_expired_persists_until_get_file_rejects_and_legacy_chat_n
             file_id: 91_001,
             file_name: "exp.bin".to_string(),
             dc_id: 1,
-            file_ref: ref_v1.clone(),
         })
         .await;
 

@@ -52,7 +52,6 @@ async fn serve_fault_injection_refresh_migrate_flood_cdn_and_midstream_abort() {
             file_id: 23100,
             file_name: "faults.bin".into(),
             dc_id: 1,
-            file_ref: stale_ref.clone(),
         })
         .await;
 
@@ -174,7 +173,6 @@ async fn serve_slowloris_timeout_oversized_headers_client_drop_bounded_cache_and
             file_id: 23200,
             file_name: "big_takeout.bin".into(),
             dc_id: 1,
-            file_ref: vec![0xaa, 0xbb, 0xcc, 0xdd],
         })
         .await;
 

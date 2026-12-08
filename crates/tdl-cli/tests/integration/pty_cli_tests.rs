@@ -144,7 +144,6 @@ async fn split_stream_narrow_stderr_pty_clamps_width_and_rows() {
                 file_id,
                 file_name: format!("日本語_file_{idx:02}_very_long_report_name.bin"),
                 dc_id: 1,
-                file_ref: vec![1, 2, 3, 4],
             })
             .await;
         urls.push(format!("https://t.me/c/2001/{idx}"));
@@ -282,7 +281,6 @@ async fn dl_partial_failure_json_jsonl_text_and_total_failure_exit_codes() {
             file_id: 91_001,
             file_name: "ok.bin".to_string(),
             dc_id: 1,
-            file_ref: vec![1, 2, 3, 4],
         })
         .await;
     cluster
@@ -294,7 +292,6 @@ async fn dl_partial_failure_json_jsonl_text_and_total_failure_exit_codes() {
             file_id: 999_999, // unseeded -> LOCATION_INVALID
             file_name: "broken.bin".to_string(),
             dc_id: 1,
-            file_ref: vec![5, 6, 7, 8],
         })
         .await;
 

@@ -204,7 +204,6 @@ async fn g07_and_g08_real_cluster_protocol_tagging_numeric_resolve_and_noforward
             file_id: 50_701,
             file_name: "g07_g08.bin".into(),
             dc_id: 2,
-            file_ref: vec![1, 2, 3],
         })
         .await;
 

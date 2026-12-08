@@ -171,7 +171,6 @@ async fn file_ref_refresh_rejects_mismatched_edited_document_without_splicing() 
             file_id: 9102,
             file_name: "replacement.bin".into(),
             dc_id: 1,
-            file_ref: vec![0xaa, 0xbb, 0xcc, 0xdd],
         })
         .await;
 
@@ -249,7 +248,6 @@ async fn batch_download_duplicate_template_and_missing_item_do_not_corrupt_or_ab
             file_id: 9201,
             file_name: "a.bin".into(),
             dc_id: 1,
-            file_ref: vec![0xaa, 0xbb, 0xcc, 0xdd],
         })
         .await;
     cluster
@@ -261,7 +259,6 @@ async fn batch_download_duplicate_template_and_missing_item_do_not_corrupt_or_ab
             file_id: 9202,
             file_name: "b.bin".into(),
             dc_id: 1,
-            file_ref: vec![0xaa, 0xbb, 0xcc, 0xdd],
         })
         .await;
 
@@ -457,7 +454,6 @@ async fn forward_and_export_chat_avoid_get_dialogs_and_get_blocked_storm() {
             file_id: 9601,
             file_name: "doc.bin".into(),
             dc_id: 1,
-            file_ref: vec![0xaa, 0xbb, 0xcc, 0xdd],
         })
         .await;
 

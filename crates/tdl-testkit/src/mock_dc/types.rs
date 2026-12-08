@@ -172,7 +172,6 @@ pub struct MockMessageSpec {
     pub file_id: i64,
     pub file_name: String,
     pub dc_id: i32,
-    pub file_ref: Vec<u8>,
 }
 
 /// Synthetic auth / 2FA / QR / logout configuration for [`super::MockTelegramCluster`].

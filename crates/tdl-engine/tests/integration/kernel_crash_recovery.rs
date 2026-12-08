@@ -270,7 +270,6 @@ async fn cancellation_cleans_staging_and_releases_pool_slots() {
             },
             file_name: "restricted.bin".into(),
             dc_id: 1,
-            file_ref: vec![0xaa, 0xbb, 0xcc, 0xdd],
         })
         .await;
 

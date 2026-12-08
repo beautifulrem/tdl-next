@@ -38,7 +38,6 @@ async fn r2_regression_dl_rewrite_ext_orphan_cleanup_and_20_item_group_from_anch
                 file_id: 7250,
                 file_name: "media.bin".into(),
                 dc_id: 1,
-                file_ref: vec![1, 2],
             },
             MockMessageExtras {
                 mime_type: Some("image/png".into()),
@@ -73,7 +72,6 @@ async fn r2_regression_dl_rewrite_ext_orphan_cleanup_and_20_item_group_from_anch
                 file_id: 7300 + i64::from(i),
                 file_name: format!("alb_{i}.bin"),
                 dc_id: 1,
-                file_ref: vec![9, 9],
             })
             .await;
     }
@@ -222,7 +220,6 @@ async fn dl_mixed_partial_batch_returns_summary_while_total_failure_errors() {
             file_id: 73_010,
             file_name: "ok.bin".into(),
             dc_id: 1,
-            file_ref: vec![1, 2, 3],
         })
         .await;
     cluster
@@ -234,7 +231,6 @@ async fn dl_mixed_partial_batch_returns_summary_while_total_failure_errors() {
             file_id: 999_999, // unseeded -> LOCATION_INVALID
             file_name: "broken.bin".into(),
             dc_id: 1,
-            file_ref: vec![4, 5, 6],
         })
         .await;
 
@@ -329,7 +325,6 @@ async fn stopping_a_batch_pauses_every_running_item() {
                 file_id,
                 file_name: format!("item_{i}.bin"),
                 dc_id: 1,
-                file_ref: vec![7, 4, 0, i as u8],
             })
             .await;
     }
@@ -427,7 +422,6 @@ async fn retry_after_canceled_download_resumes_paused_progress_on_continue() {
             file_id: 75_010,
             file_name: "retry.bin".into(),
             dc_id: 1,
-            file_ref: vec![0xaa, 0xbb, 0xcc, 0xdd],
         })
         .await;
 
@@ -566,7 +560,6 @@ async fn retry_after_terminal_download_does_not_hijack_other_messages_paused_tas
                 file_id,
                 file_name: "shared.bin".into(),
                 dc_id: 1,
-                file_ref: vec![0xaa, msg_id as u8, 0xcc, 0xdd],
             })
             .await;
     }
@@ -702,7 +695,6 @@ async fn restart_blocks_active_retry_and_cancels_paused_retry_so_part_cleans_up(
             file_id: 75_030,
             file_name: "clean.bin".into(),
             dc_id: 1,
-            file_ref: vec![0xaa, 0x03, 0xcc, 0xdd],
         })
         .await;
 
@@ -875,7 +867,6 @@ async fn restart_without_overwrite_preserves_paused_retry_and_rejects_active_ret
             file_id: 92_010,
             file_name: "keep_retry.bin".into(),
             dc_id: 1,
-            file_ref: vec![0xaa, 0x09, 0x20, 0x01],
         })
         .await;
 

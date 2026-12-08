@@ -489,7 +489,6 @@ async fn r2_regression_up_shared_thumb_refcount_remove_and_preserve_on_batch2_fa
                 file_id: 0,
                 file_name: String::new(),
                 dc_id: 1,
-                file_ref: Vec::new(),
             },
             MockMessageExtras {
                 has_media: false,
@@ -541,7 +540,6 @@ async fn r2_regression_up_shared_thumb_refcount_remove_and_preserve_on_batch2_fa
                 file_id: 0,
                 file_name: String::new(),
                 dc_id: 1,
-                file_ref: Vec::new(),
             },
             MockMessageExtras {
                 has_media: false,
@@ -625,7 +623,6 @@ async fn forward_and_upload_retry_on_flood_wait_and_bound_persistent_flood() {
             file_id: 9101,
             file_name: "flood.bin".into(),
             dc_id: 1,
-            file_ref: vec![0xaa, 0xbb, 0xcc, 0xdd],
         })
         .await;
 

@@ -33,7 +33,6 @@ async fn single_flight_file_reference_refresh_for_message_user_and_chat_photos()
             file_id: 3100,
             file_name: "big.bin".into(),
             dc_id: 1,
-            file_ref: stale_ref.clone(),
         })
         .await;
     cluster
@@ -407,7 +406,6 @@ async fn file_reference_expired_total_size_shrink_and_grow() {
             file_id: 9301,
             file_name: "shrink.bin".into(),
             dc_id: 1,
-            file_ref: stale_shrink.clone(),
         })
         .await;
     cluster
@@ -469,7 +467,6 @@ async fn file_reference_expired_total_size_shrink_and_grow() {
             file_id: 9302,
             file_name: "grow.bin".into(),
             dc_id: 1,
-            file_ref: stale_grow.clone(),
         })
         .await;
     cluster
