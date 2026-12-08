@@ -126,9 +126,6 @@ fn seed_rich_app(theme: TuiTheme) -> TuiApp {
             },
             message_id: 1,
         },
-        message_date: Some(1_700_000_000),
-        grouped_id: None,
-        caption: None,
     });
 
     let mut task2 = TransferTask::new(ns_default.clone(), TransferKind::Download, 8_192, 900);

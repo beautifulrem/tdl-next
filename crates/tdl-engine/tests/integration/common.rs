@@ -115,9 +115,6 @@ pub fn download_request_for_file(
                 size: Some(size),
                 location,
                 origin: OriginRef::Unknown,
-                message_date: None,
-                grouped_id: None,
-                caption: None,
             },
         )
     }

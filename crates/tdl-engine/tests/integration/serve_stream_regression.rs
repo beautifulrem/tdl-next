@@ -50,9 +50,6 @@ async fn serve_reader_non_4kib_hash_coverage_partial_falls_back_to_master_dc() {
             size: Some(payload.len() as u64),
             location: loc,
             origin: OriginRef::Unknown,
-            message_date: None,
-            grouped_id: None,
-            caption: None,
         },
     };
     let reader = engine.open_serve_reader_with_options(entry, None);
@@ -151,9 +148,6 @@ async fn serve_reader_concurrent_file_reference_expired_single_flight_and_empty_
                 peer: peer.clone(),
                 message_id: 11,
             },
-            message_date: None,
-            grouped_id: None,
-            caption: None,
         },
     };
     let reader = Arc::new(engine.open_serve_reader_with_options(entry, None));
@@ -207,9 +201,6 @@ async fn serve_reader_concurrent_file_reference_expired_single_flight_and_empty_
                 peer,
                 message_id: 999,
             },
-            message_date: None,
-            grouped_id: None,
-            caption: None,
         },
     };
     let missing_reader = engine.open_serve_reader_with_options(missing_entry, None);

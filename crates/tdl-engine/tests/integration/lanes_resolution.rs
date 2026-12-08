@@ -54,9 +54,6 @@ async fn g07_acquire_lane_dc_flood_wait_recovers_in_download_upload_and_serve() 
                         size: Some(payload.len() as u64),
                         location: loc.clone(),
                         origin: OriginRef::Unknown,
-                        message_date: None,
-                        grouped_id: None,
-                        caption: None,
                     },
                 ),
                 engine.cancel_token(),
@@ -154,9 +151,6 @@ async fn g07_acquire_lane_dc_flood_wait_recovers_in_download_upload_and_serve() 
                 size: Some(payload.len() as u64),
                 location: loc,
                 origin: OriginRef::Unknown,
-                message_date: None,
-                grouped_id: None,
-                caption: None,
             },
         };
         let reader = engine.open_serve_reader_with_options(entry, None);
@@ -243,9 +237,6 @@ async fn g07_and_g08_real_cluster_protocol_tagging_numeric_resolve_and_noforward
                         },
                         message_id: 11,
                     },
-                    message_date: None,
-                    grouped_id: None,
-                    caption: None,
                 }),
             engine.cancel_token(),
         )

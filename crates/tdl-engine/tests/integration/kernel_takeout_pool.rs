@@ -103,9 +103,6 @@ async fn bounded_concurrency_pool_limits_and_app_config_hints() {
                             size: Some(1024 * 1024),
                             location: loc,
                             origin: OriginRef::Unknown,
-                            message_date: None,
-                            grouped_id: None,
-                            caption: None,
                         },
                     )
                 },
@@ -372,9 +369,6 @@ async fn acquire_takeout_lease_stays_alive_during_download_until_finish_or_drop(
                         size: Some(payload.len() as u64),
                         location: loc,
                         origin: OriginRef::Unknown,
-                        message_date: None,
-                        grouped_id: None,
-                        caption: None,
                     },
                 )
             },

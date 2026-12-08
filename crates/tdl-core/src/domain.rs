@@ -176,9 +176,6 @@ pub struct MediaDescriptor {
     pub size: Option<u64>,
     pub location: FileLocation,
     pub origin: OriginRef,
-    pub message_date: Option<i64>,
-    pub grouped_id: Option<i64>,
-    pub caption: Option<String>,
 }
 
 impl TryFrom<MessageSummary> for MediaDescriptor {
@@ -194,9 +191,6 @@ impl TryFrom<MessageSummary> for MediaDescriptor {
             size: media.size,
             location: media.location,
             origin: media.origin,
-            message_date: Some(i64::from(msg.date)),
-            grouped_id: msg.grouped_id,
-            caption: (!msg.text.is_empty()).then_some(msg.text),
         })
     }
 }
@@ -344,8 +338,9 @@ mod tests {
 
         let desc = MediaDescriptor::try_from(msg).expect("convert");
         assert_eq!(desc.location.dc_id(), 5);
-        assert_eq!(desc.caption.as_deref(), Some("caption"));
-        assert_eq!(desc.grouped_id, Some(77));
+        assert_eq!(desc.file_name.as_deref(), Some("video.mp4"));
+        assert_eq!(desc.mime_type.as_deref(), Some("video/mp4"));
+        assert_eq!(desc.size, Some(4096));
     }
 
     #[test]

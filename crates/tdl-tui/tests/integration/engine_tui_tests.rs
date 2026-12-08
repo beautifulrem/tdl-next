@@ -256,9 +256,6 @@ async fn worker_chats_lazy_load_download_and_pause_resume_lifecycle() {
             peer,
             message_id: 1,
         },
-        message_date: None,
-        grouped_id: None,
-        caption: None,
     });
     storage
         .upsert_task(&paused_task)
@@ -994,9 +991,6 @@ async fn worker_resume_serializes_with_pause_cancel_and_duplicate_resume() {
                 },
                 message_id: 1,
             },
-            message_date: None,
-            grouped_id: None,
-            caption: None,
         });
         (task, dest, part)
     };

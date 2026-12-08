@@ -93,9 +93,6 @@ async fn serve_fault_injection_refresh_migrate_flood_cdn_and_midstream_abort() {
                     peer,
                     message_id: 21,
                 },
-                message_date: Some(1_700_000_000),
-                grouped_id: None,
-                caption: None,
             },
         },
         make_entry(

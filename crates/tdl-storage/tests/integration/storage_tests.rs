@@ -525,9 +525,6 @@ fn document_media(dc_id: i32, size: u64) -> tdl_core::MediaDescriptor {
             thumb_size: None,
         },
         origin: tdl_core::OriginRef::Unknown,
-        message_date: None,
-        grouped_id: None,
-        caption: None,
     }
 }
 

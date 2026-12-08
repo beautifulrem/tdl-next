@@ -178,9 +178,6 @@ fn dummy_media(size: Option<u64>, name: &str) -> MediaDescriptor {
             },
             message_id: 1,
         },
-        message_date: None,
-        grouped_id: None,
-        caption: None,
     }
 }
 

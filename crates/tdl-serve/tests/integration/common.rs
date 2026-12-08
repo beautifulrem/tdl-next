@@ -83,9 +83,6 @@ pub fn make_entry(
             size: Some(total_size),
             location,
             origin: OriginRef::Unknown,
-            message_date: Some(1_700_000_000),
-            grouped_id: None,
-            caption: None,
         },
     }
 }

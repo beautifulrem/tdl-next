@@ -45,9 +45,6 @@ async fn g02_scheduler_cdn_flood_wait_attributes_cooldown_and_aimd_to_redirect_d
                     thumb_size: None,
                 },
                 origin: OriginRef::Unknown,
-                message_date: None,
-                grouped_id: None,
-                caption: None,
             },
         );
 
@@ -110,9 +107,6 @@ async fn g02_scheduler_master_dc_hash_or_reupload_flood_targets_master_dc() {
                 thumb_size: None,
             },
             origin: OriginRef::Unknown,
-            message_date: None,
-            grouped_id: None,
-            caption: None,
         },
     );
 
@@ -180,9 +174,6 @@ async fn g02_serve_range_reader_cdn_flood_attributes_cooldown_to_redirect_dc() {
                 thumb_size: None,
             },
             origin: OriginRef::Unknown,
-            message_date: None,
-            grouped_id: None,
-            caption: None,
         },
     };
     let reader = engine.open_serve_reader_with_options(entry, None);
@@ -366,9 +357,6 @@ async fn g07_file_ref_refresh_flood_wait_recovers_without_burning_refresh_budget
                         size: Some(payload.len() as u64),
                         location: loc.clone(),
                         origin: origin.clone(),
-                        message_date: None,
-                        grouped_id: None,
-                        caption: None,
                     },
                 ),
                 engine.cancel_token(),
@@ -414,9 +402,6 @@ async fn g07_file_ref_refresh_flood_wait_recovers_without_burning_refresh_budget
                         size: None,
                         location: loc.clone(),
                         origin: origin.clone(),
-                        message_date: None,
-                        grouped_id: None,
-                        caption: None,
                     },
                 ),
                 engine.cancel_token(),
@@ -453,9 +438,6 @@ async fn g07_file_ref_refresh_flood_wait_recovers_without_burning_refresh_budget
                 size: Some(payload.len() as u64),
                 location: loc,
                 origin,
-                message_date: None,
-                grouped_id: None,
-                caption: None,
             },
         };
         let reader = engine.open_serve_reader_with_options(entry, None);
@@ -515,9 +497,6 @@ async fn download_through_chunk_floods(
                         thumb_size: None,
                     },
                     origin: OriginRef::Unknown,
-                    message_date: None,
-                    grouped_id: None,
-                    caption: None,
                 },
             ),
             engine.cancel_token(),

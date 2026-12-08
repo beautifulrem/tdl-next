@@ -43,9 +43,6 @@ async fn unknown_size_cdn_download_with_partial_hashes_and_unaligned_length() {
                     size: None,
                     location: loc,
                     origin: OriginRef::Unknown,
-                    message_date: None,
-                    grouped_id: None,
-                    caption: None,
                 },
             ),
             engine.cancel_token(),
@@ -90,9 +87,6 @@ async fn unknown_size_download_persists_completion_metadata() {
                         size: None,
                         location: loc,
                         origin: OriginRef::Unknown,
-                        message_date: None,
-                        grouped_id: None,
-                        caption: None,
                     },
                 ),
                 engine.cancel_token(),
@@ -169,9 +163,6 @@ async fn non_4kib_aligned_hash_coverage_partial_falls_back_cleanly() {
                     size: Some(payload.len() as u64),
                     location: loc,
                     origin: OriginRef::Unknown,
-                    message_date: None,
-                    grouped_id: None,
-                    caption: None,
                 },
             ),
             engine.cancel_token(),
@@ -223,9 +214,6 @@ async fn serve_reader_rejects_untrusted_cdn_empty_eof_and_truncated_master_strea
             size: Some(payload.len() as u64),
             location: loc,
             origin: OriginRef::Unknown,
-            message_date: None,
-            grouped_id: None,
-            caption: None,
         },
     };
     let reader = engine.open_serve_reader_with_options(entry, None);
@@ -251,9 +239,6 @@ async fn serve_reader_rejects_untrusted_cdn_empty_eof_and_truncated_master_strea
             size: Some(262_144),
             location: short_loc,
             origin: OriginRef::Unknown,
-            message_date: None,
-            grouped_id: None,
-            caption: None,
         },
     };
     let bad_reader = engine.open_serve_reader_with_options(bad_entry, None);
@@ -303,9 +288,6 @@ async fn cdn_15mib_single_probe_deterministically_queries_remaining_hashes() {
                         size: Some(payload.len() as u64),
                         location: loc,
                         origin: OriginRef::Unknown,
-                        message_date: None,
-                        grouped_id: None,
-                        caption: None,
                     },
                 )
             },
@@ -359,9 +341,6 @@ async fn serve_allowlist_range_reads_and_task_lifecycle_controls() {
             size: Some(payload.len() as u64),
             location: loc,
             origin: OriginRef::Unknown,
-            message_date: None,
-            grouped_id: None,
-            caption: None,
         },
     };
     let allowlist = ServeAllowlist::new([entry.clone()]);
@@ -511,9 +490,6 @@ fn prop_serve_range_reader_matches_ground_truth_for_arbitrary_ranges() {
                 size: Some(file_size as u64),
                 location: loc,
                 origin: OriginRef::Unknown,
-                message_date: None,
-                grouped_id: None,
-                caption: None,
             },
         };
         let reader = engine.open_serve_reader_with_options(entry, None);

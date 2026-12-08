@@ -92,9 +92,6 @@ async fn foreign_dc_cdn_routes_hashes_via_media_lane_and_caches_ranges() {
                             },
                             message_id: 10,
                         },
-                        message_date: None,
-                        grouped_id: None,
-                        caption: None,
                     },
                 )
             },
@@ -197,9 +194,6 @@ async fn file_ref_refresh_rejects_mismatched_edited_document_without_splicing() 
                             },
                             message_id: 41,
                         },
-                        message_date: None,
-                        grouped_id: None,
-                        caption: None,
                     },
                 )
             },

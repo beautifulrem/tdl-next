@@ -130,9 +130,6 @@ pub async fn start_bench_serve(
             size: Some(total_size),
             location: loc,
             origin: OriginRef::Unknown,
-            message_date: Some(1_700_000_000),
-            grouped_id: None,
-            caption: None,
         },
     }]);
     let srv = start_serve(
@@ -262,9 +259,6 @@ pub fn bench_download_request(
             size: Some(size),
             location,
             origin: OriginRef::Unknown,
-            message_date: None,
-            grouped_id: None,
-            caption: None,
         },
         base_dir,
         relative_path: PathBuf::from(name),
