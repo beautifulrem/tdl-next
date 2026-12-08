@@ -146,7 +146,7 @@ impl From<ProtocolError> for EngineError {
             ProtocolError::NotFound(msg) => Self::NotFound(msg),
             ProtocolError::AuthKeyDuplicated
             | ProtocolError::SignUpRequired
-            | ProtocolError::PasswordRequired { .. }
+            | ProtocolError::PasswordRequired
             | ProtocolError::InvalidCode => Self::AuthError(err.to_string()),
             ProtocolError::InvalidPassword { hint } => Self::InvalidPassword { hint },
             ProtocolError::InvalidChunkSpec(msg)

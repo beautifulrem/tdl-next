@@ -215,14 +215,9 @@ pub(crate) async fn sign_in_code_rpc(
         email_verification: None,
     };
 
-    match invoke_dc_raw_with_timeout(handle, home_dc, &req, reconnect_timeout).await {
-        Ok(tl::enums::auth::Authorization::Authorization(auth)) => Ok(extract_auth_outcome(auth)),
-        Ok(tl::enums::auth::Authorization::SignUpRequired(_)) => Err(ProtocolError::SignUpRequired),
-        Err(err) if err.is("SESSION_PASSWORD_NEEDED") => {
-            let pwd = fetch_password_challenge(handle, home_dc, reconnect_timeout).await?;
-            Err(ProtocolError::PasswordRequired { hint: pwd.hint })
-        }
-        Err(err) => Err(ProtocolError::from_invocation_error(err)),
+    match invoke_dc_with_timeout(handle, home_dc, &req, reconnect_timeout).await? {
+        tl::enums::auth::Authorization::Authorization(auth) => Ok(extract_auth_outcome(auth)),
+        tl::enums::auth::Authorization::SignUpRequired(_) => Err(ProtocolError::SignUpRequired),
     }
 }
 

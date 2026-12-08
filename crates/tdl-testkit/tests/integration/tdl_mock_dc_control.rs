@@ -223,7 +223,7 @@ async fn spawned_tdl_mock_dc_control_plane_and_mtproto_end_to_end() {
         .sign_in_code(&tok, "12345")
         .await
         .expect_err("2FA required");
-    assert!(matches!(err, ProtocolError::PasswordRequired { hint: _ }));
+    assert!(matches!(err, ProtocolError::PasswordRequired));
     let challenge = backend.password_challenge().await.expect("getPassword");
     let auth = backend
         .check_password(&challenge, b"e2e-2fa-pass")

@@ -302,7 +302,7 @@ async fn check_password_accepts_non_empty_srp_when_password_none_and_arbitrary_a
         .sign_in_code(&tok, "12345")
         .await
         .expect_err("expected 2FA");
-    assert!(matches!(err, ProtocolError::PasswordRequired { hint: _ }));
+    assert!(matches!(err, ProtocolError::PasswordRequired));
 
     let challenge = backend.password_challenge().await.expect("getPassword");
     let auth = backend

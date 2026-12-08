@@ -50,7 +50,7 @@ pub enum ProtocolError {
     SignUpRequired,
 
     #[error("two-factor password required")]
-    PasswordRequired { hint: Option<String> },
+    PasswordRequired,
 
     #[error("invalid verification code")]
     InvalidCode,
@@ -122,7 +122,7 @@ impl ProtocolError {
                 Self::FileReferenceExpired
             }
             "AUTH_KEY_DUPLICATED" => Self::AuthKeyDuplicated,
-            "SESSION_PASSWORD_NEEDED" => Self::PasswordRequired { hint: None },
+            "SESSION_PASSWORD_NEEDED" => Self::PasswordRequired,
             "PHONE_CODE_INVALID" | "PHONE_CODE_EXPIRED" | "PHONE_CODE_EMPTY" => Self::InvalidCode,
             "PASSWORD_HASH_INVALID" => Self::InvalidPassword { hint: None },
             "FILE_TOKEN_INVALID" | "REQUEST_TOKEN_INVALID" | "CDN_METHOD_INVALID" => {

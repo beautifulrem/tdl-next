@@ -193,7 +193,7 @@ pub(crate) async fn login_code_complete(
             let info = persist_auth_session(engine, outcome).await?;
             Ok(LoginStepOutcome::Success(info))
         }
-        Err(ProtocolError::PasswordRequired { .. }) => Ok(LoginStepOutcome::PasswordRequired(
+        Err(ProtocolError::PasswordRequired) => Ok(LoginStepOutcome::PasswordRequired(
             fetch_two_factor_challenge(engine).await?,
         )),
         Err(err) => Err(EngineError::from(err)),
@@ -224,7 +224,7 @@ pub(crate) async fn login_qr_step(
         .await
     {
         Ok(s) => s,
-        Err(ProtocolError::PasswordRequired { .. }) => {
+        Err(ProtocolError::PasswordRequired) => {
             return Ok(QrStepOutcome::PasswordRequired(
                 fetch_two_factor_challenge(engine).await?,
             ));
@@ -254,7 +254,7 @@ pub(crate) async fn login_qr_step(
                 }
                 step = match engine.backend().import_login_token(dc_id, &token).await {
                     Ok(next) => next,
-                    Err(ProtocolError::PasswordRequired { .. }) => {
+                    Err(ProtocolError::PasswordRequired) => {
                         return Ok(QrStepOutcome::PasswordRequired(
                             fetch_two_factor_challenge(engine).await?,
                         ));
