@@ -103,35 +103,28 @@ async fn dial_upstream_inner(
                 .await
                 .map_err(|e| ProtocolError::ProxyError(format!("HTTP proxy TCP failed: {e}")))?;
 
-            if *use_tls {
+            let mut stream: Box<dyn AsyncReadWrite> = if *use_tls {
                 let connector = tls.ok_or_else(|| {
                     ProtocolError::ProxyError("missing TLS connector".to_string())
                 })?;
                 let server_name = ServerName::try_from(host.clone()).map_err(|e| {
                     ProtocolError::ProxyError(format!("invalid TLS server name '{host}': {e}"))
                 })?;
-                let mut tls_stream = connector.connect(server_name, tcp).await.map_err(|e| {
+                let tls_stream = connector.connect(server_name, tcp).await.map_err(|e| {
                     ProtocolError::ProxyError(format!("HTTPS proxy TLS handshake failed: {e}"))
                 })?;
-                http_connect_handshake(
-                    &mut tls_stream,
-                    target_authority,
-                    username.as_deref(),
-                    password.as_deref(),
-                )
-                .await?;
-                Ok(Box::new(tls_stream))
+                Box::new(tls_stream)
             } else {
-                let mut tcp = tcp;
-                http_connect_handshake(
-                    &mut tcp,
-                    target_authority,
-                    username.as_deref(),
-                    password.as_deref(),
-                )
-                .await?;
-                Ok(Box::new(tcp))
-            }
+                Box::new(tcp)
+            };
+            http_connect_handshake(
+                &mut *stream,
+                target_authority,
+                username.as_deref(),
+                password.as_deref(),
+            )
+            .await?;
+            Ok(stream)
         }
     }
 }
@@ -143,7 +136,7 @@ pub(super) async fn http_connect_handshake<S>(
     password: Option<&str>,
 ) -> Result<(), ProtocolError>
 where
-    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
+    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + ?Sized,
 {
     if target_authority.is_empty()
         || target_authority

@@ -39,8 +39,8 @@ impl fmt::Debug for SnapshotDcOption {
 
 impl Drop for SnapshotDcOption {
     fn drop(&mut self) {
-        if let Some(s) = self.auth_key_hex.take() {
-            s.into_bytes().zeroize();
+        if let Some(ref mut s) = self.auth_key_hex {
+            s.zeroize();
         }
     }
 }

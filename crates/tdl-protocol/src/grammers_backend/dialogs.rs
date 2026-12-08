@@ -600,18 +600,10 @@ fn filter_chat_users(
                 out.extend(users);
             } else {
                 out.extend(users.into_iter().filter(|u| {
-                    u.username
-                        .as_deref()
-                        .is_some_and(|s| s.to_lowercase().contains(&needle))
-                        || u.first_name
-                            .as_deref()
-                            .is_some_and(|s| s.to_lowercase().contains(&needle))
-                        || u.last_name
-                            .as_deref()
-                            .is_some_and(|s| s.to_lowercase().contains(&needle))
-                        || u.phone
-                            .as_deref()
-                            .is_some_and(|s| s.to_lowercase().contains(&needle))
+                    [&u.username, &u.first_name, &u.last_name, &u.phone]
+                        .into_iter()
+                        .flatten()
+                        .any(|s| s.to_lowercase().contains(&needle))
                 }));
             }
         }

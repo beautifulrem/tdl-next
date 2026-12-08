@@ -288,14 +288,15 @@ impl CdnClient {
             pool_key: (redirect.dc_id, cdn_addr),
         };
 
-        match ctx.try_fetch(offset, limit).await {
-            Ok(chunk) => Ok(chunk),
-            Err(
-                err @ (ProtocolError::CdnHashMismatch { .. } | ProtocolError::ProtocolViolation(_)),
-            ) if redirect.location.is_some() => {
-                let Some(ref loc) = redirect.location else {
-                    return Err(err);
-                };
+        match (ctx.try_fetch(offset, limit).await, &redirect.location) {
+            (Ok(chunk), _) => Ok(chunk),
+            (
+                Err(
+                    err @ (ProtocolError::CdnHashMismatch { .. }
+                    | ProtocolError::ProtocolViolation(_)),
+                ),
+                Some(loc),
+            ) => {
                 tracing::warn!(
                     dc_id = redirect.dc_id,
                     master_dc_id,
@@ -305,7 +306,7 @@ impl CdnClient {
                 );
                 fetch_from_master_dc(lane_pool, master_dc_id, loc, offset, limit, precise).await
             }
-            Err(err) => Err(err),
+            (Err(err), _) => Err(err),
         }
     }
 
@@ -494,6 +495,18 @@ impl CdnFetchCtx<'_> {
         }
     }
 
+    fn map_invoke_failure(&self, err: CdnInvokeFailure) -> ProtocolError {
+        match err {
+            CdnInvokeFailure::Invocation(e) => {
+                tag_flood_dc(ProtocolError::from_invocation_error(e), self.redirect.dc_id)
+            }
+            CdnInvokeFailure::TimedOut(dur) => ProtocolError::TransientDisconnect(format!(
+                "CDN DC {} request timed out after {dur:?}",
+                self.redirect.dc_id
+            )),
+        }
+    }
+
     async fn fetch_subchunks(
         &self,
         checked_out: &mut CheckedOutSender,
@@ -533,18 +546,7 @@ impl CdnFetchCtx<'_> {
                     ));
                 }
                 Err(err) => {
-                    let mapped = match err {
-                        CdnInvokeFailure::Invocation(e) => tag_flood_dc(
-                            ProtocolError::from_invocation_error(e),
-                            self.redirect.dc_id,
-                        ),
-                        CdnInvokeFailure::TimedOut(dur) => {
-                            ProtocolError::TransientDisconnect(format!(
-                                "CDN DC {} request timed out after {dur:?}",
-                                self.redirect.dc_id
-                            ))
-                        }
-                    };
+                    let mapped = self.map_invoke_failure(err);
                     if was_reused
                         && attempt < 2
                         && matches!(mapped, ProtocolError::TransientDisconnect(_))

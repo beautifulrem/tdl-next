@@ -455,18 +455,19 @@ impl TdlSession {
         inner.cdn_v6.extend(cdn_v6);
         inner.media_only_v4.extend(media_only_v4);
         inner.media_only_v6.extend(media_only_v6);
+        let empty_dc = |dc_id| DcOption {
+            id: dc_id,
+            ipv4: SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, 0),
+            ipv6: SocketAddrV6::new(Ipv6Addr::UNSPECIFIED, 0, 0, 0),
+            auth_key: None,
+        };
         for (dc_id, addr) in primary_v4 {
             if let SocketAddr::V4(v4) = addr {
                 let entry = inner
                     .data
                     .dc_options
                     .entry(dc_id)
-                    .or_insert_with(|| DcOption {
-                        id: dc_id,
-                        ipv4: SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, 0),
-                        ipv6: SocketAddrV6::new(Ipv6Addr::UNSPECIFIED, 0, 0, 0),
-                        auth_key: None,
-                    });
+                    .or_insert_with(|| empty_dc(dc_id));
                 entry.ipv4 = v4;
                 sync_ipv4_mapped_fallback(entry);
             }
@@ -477,12 +478,7 @@ impl TdlSession {
                     .data
                     .dc_options
                     .entry(dc_id)
-                    .or_insert_with(|| DcOption {
-                        id: dc_id,
-                        ipv4: SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, 0),
-                        ipv6: SocketAddrV6::new(Ipv6Addr::UNSPECIFIED, 0, 0, 0),
-                        auth_key: None,
-                    });
+                    .or_insert_with(|| empty_dc(dc_id));
                 entry.ipv6 = v6;
             }
         }

@@ -384,6 +384,78 @@ pub(crate) fn extract_messages_from_tl(
     extract_messages_from_tl_filtered(raw, fallback_peer, false, Some(session))
 }
 
+fn resolve_tl_message_peer(
+    peer_id: &tl::enums::Peer,
+    fallback_peer: &PeerRefData,
+    chats: &[tl::enums::Chat],
+    users: &[tl::enums::User],
+    session: Option<&TdlSession>,
+) -> PeerRefData {
+    let (kind, id) = tl_peer_key(peer_id);
+    if (kind, id) == (fallback_peer.kind, fallback_peer.id) {
+        return fallback_peer.clone();
+    }
+    let from_payload = match kind {
+        PeerIdKind::Channel => chats.iter().find_map(|chat| match chat {
+            tl::enums::Chat::Channel(ch) if ch.id == id && !ch.min => ch.access_hash,
+            _ => None,
+        }),
+        PeerIdKind::User => users.iter().find_map(|user| match user {
+            tl::enums::User::User(u) if u.id == id && !u.min => u.access_hash,
+            _ => None,
+        }),
+        PeerIdKind::Chat => None,
+    };
+    if let (Some(session), Some(access_hash)) = (session, from_payload) {
+        session.seed_peer(PeerRefData {
+            id,
+            kind,
+            access_hash: Some(access_hash),
+        });
+    }
+    let access_hash = from_payload.or_else(|| {
+        session
+            .and_then(|s| s.cached_peer(kind, id))
+            .and_then(|p| p.access_hash)
+    });
+    PeerRefData {
+        id,
+        kind,
+        access_hash,
+    }
+}
+
+fn seed_mentioned_users(
+    extracted: &[MessageSummary],
+    users: &[tl::enums::User],
+    session: &TdlSession,
+) {
+    let mentioned_user_ids: HashSet<i64> = extracted
+        .iter()
+        .flat_map(|msg| msg.entities.iter())
+        .filter_map(|ent| match ent.kind {
+            MessageEntityKind::MentionName { user_id } => Some(user_id),
+            _ => None,
+        })
+        .collect();
+    if mentioned_user_ids.is_empty() {
+        return;
+    }
+    for user in users {
+        if let tl::enums::User::User(u) = user
+            && !u.min
+            && mentioned_user_ids.contains(&u.id)
+            && let Some(access_hash) = u.access_hash
+        {
+            session.seed_peer(PeerRefData {
+                id: u.id,
+                kind: PeerIdKind::User,
+                access_hash: Some(access_hash),
+            });
+        }
+    }
+}
+
 fn extract_messages_from_tl_filtered(
     raw: tl::enums::messages::Messages,
     fallback_peer: &PeerRefData,
@@ -397,41 +469,6 @@ fn extract_messages_from_tl_filtered(
         tl::enums::messages::Messages::NotModified(_) => (Vec::new(), Vec::new(), Vec::new()),
     };
 
-    let resolve_message_peer = |peer_id: &tl::enums::Peer| -> PeerRefData {
-        let (kind, id) = tl_peer_key(peer_id);
-        if (kind, id) == (fallback_peer.kind, fallback_peer.id) {
-            return fallback_peer.clone();
-        }
-        let from_payload = match kind {
-            PeerIdKind::Channel => chats.iter().find_map(|chat| match chat {
-                tl::enums::Chat::Channel(ch) if ch.id == id && !ch.min => ch.access_hash,
-                _ => None,
-            }),
-            PeerIdKind::User => users.iter().find_map(|user| match user {
-                tl::enums::User::User(u) if u.id == id && !u.min => u.access_hash,
-                _ => None,
-            }),
-            PeerIdKind::Chat => None,
-        };
-        if let (Some(session), Some(access_hash)) = (session, from_payload) {
-            session.seed_peer(PeerRefData {
-                id,
-                kind,
-                access_hash: Some(access_hash),
-            });
-        }
-        let access_hash = from_payload.or_else(|| {
-            session
-                .and_then(|s| s.cached_peer(kind, id))
-                .and_then(|p| p.access_hash)
-        });
-        PeerRefData {
-            id,
-            kind,
-            access_hash,
-        }
-    };
-
     let extracted: Vec<MessageSummary> = msgs
         .into_iter()
         .filter_map(|msg| match msg {
@@ -440,7 +477,8 @@ fn extract_messages_from_tl_filtered(
                 {
                     return None;
                 }
-                let peer = resolve_message_peer(&m.peer_id);
+                let peer =
+                    resolve_tl_message_peer(&m.peer_id, fallback_peer, &chats, &users, session);
                 let origin = OriginRef::Message {
                     peer: peer.clone(),
                     message_id: m.id,
@@ -483,29 +521,7 @@ fn extract_messages_from_tl_filtered(
         .collect();
 
     if let Some(session) = session {
-        let mentioned_user_ids: HashSet<i64> = extracted
-            .iter()
-            .flat_map(|msg| msg.entities.iter())
-            .filter_map(|ent| match ent.kind {
-                MessageEntityKind::MentionName { user_id } => Some(user_id),
-                _ => None,
-            })
-            .collect();
-        if !mentioned_user_ids.is_empty() {
-            for user in users {
-                if let tl::enums::User::User(u) = user
-                    && !u.min
-                    && mentioned_user_ids.contains(&u.id)
-                    && let Some(access_hash) = u.access_hash
-                {
-                    session.seed_peer(PeerRefData {
-                        id: u.id,
-                        kind: PeerIdKind::User,
-                        access_hash: Some(access_hash),
-                    });
-                }
-            }
-        }
+        seed_mentioned_users(&extracted, &users, session);
     }
 
     extracted
@@ -597,44 +613,41 @@ fn select_largest_photo_size(sizes: &[tl::enums::PhotoSize]) -> (String, Option<
     let mut cached_best: Option<(u64, u64, String, Option<u64>)> = None;
 
     for entry in sizes {
-        match entry {
-            tl::enums::PhotoSize::Size(ps) => {
-                let area = u64::try_from(ps.w)
-                    .unwrap_or(0)
-                    .saturating_mul(u64::try_from(ps.h).unwrap_or(0));
-                let byte_size = u64::try_from(ps.size).ok();
-                let key = (area, byte_size.unwrap_or(0));
-                if best.as_ref().is_none_or(|b| key > (b.0, b.1)) {
-                    best = Some((key.0, key.1, ps.r#type.clone(), byte_size));
-                }
-            }
-            tl::enums::PhotoSize::Progressive(ps) => {
-                let area = u64::try_from(ps.w)
-                    .unwrap_or(0)
-                    .saturating_mul(u64::try_from(ps.h).unwrap_or(0));
-                let byte_size = ps.sizes.iter().filter_map(|&v| u64::try_from(v).ok()).max();
-                let key = (area, byte_size.unwrap_or(0));
-                if best.as_ref().is_none_or(|b| key > (b.0, b.1)) {
-                    best = Some((key.0, key.1, ps.r#type.clone(), byte_size));
-                }
-            }
-            tl::enums::PhotoSize::PhotoCachedSize(ps) => {
-                let area = u64::try_from(ps.w)
-                    .unwrap_or(0)
-                    .saturating_mul(u64::try_from(ps.h).unwrap_or(0));
-                let byte_size = u64::try_from(ps.bytes.len()).ok();
-                let key = (area, byte_size.unwrap_or(0));
-                if cached_best.as_ref().is_none_or(|b| key > (b.0, b.1)) {
-                    cached_best = Some((key.0, key.1, ps.r#type.clone(), byte_size));
-                }
-            }
-            _ => {}
+        let (slot, w, h, byte_size, r#type) = match entry {
+            tl::enums::PhotoSize::Size(ps) => (
+                &mut best,
+                ps.w,
+                ps.h,
+                u64::try_from(ps.size).ok(),
+                ps.r#type.as_str(),
+            ),
+            tl::enums::PhotoSize::Progressive(ps) => (
+                &mut best,
+                ps.w,
+                ps.h,
+                ps.sizes.iter().filter_map(|&v| u64::try_from(v).ok()).max(),
+                ps.r#type.as_str(),
+            ),
+            tl::enums::PhotoSize::PhotoCachedSize(ps) => (
+                &mut cached_best,
+                ps.w,
+                ps.h,
+                u64::try_from(ps.bytes.len()).ok(),
+                ps.r#type.as_str(),
+            ),
+            _ => continue,
+        };
+        let area = u64::try_from(w)
+            .unwrap_or(0)
+            .saturating_mul(u64::try_from(h).unwrap_or(0));
+        let key = (area, byte_size.unwrap_or(0));
+        if slot.as_ref().is_none_or(|b| key > (b.0, b.1)) {
+            *slot = Some((key.0, key.1, r#type.to_string(), byte_size));
         }
     }
 
     best.or(cached_best)
-        .map(|(_, _, t, sz)| (t, sz))
-        .unwrap_or_else(|| ("w".to_string(), None))
+        .map_or_else(|| ("w".to_string(), None), |(_, _, t, sz)| (t, sz))
 }
 
 #[cfg(test)]

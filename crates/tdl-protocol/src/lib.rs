@@ -61,7 +61,7 @@ pub fn encode_hex_lower(bytes: &[u8]) -> String {
     out
 }
 
-fn hex_nibble(b: u8) -> Option<u8> {
+pub(crate) fn hex_nibble(b: u8) -> Option<u8> {
     match b {
         b'0'..=b'9' => Some(b - b'0'),
         b'a'..=b'f' => Some(b - b'a' + 10),

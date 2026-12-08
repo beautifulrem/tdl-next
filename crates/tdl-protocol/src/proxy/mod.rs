@@ -352,17 +352,17 @@ fn decode_percent_utf8(raw: &str) -> Result<String, ProtocolError> {
                     "malformed percent-encoding in proxy credentials".to_string(),
                 ));
             }
-            let hi = (bytes[i + 1] as char).to_digit(16).ok_or_else(|| {
+            let hi = crate::hex_nibble(bytes[i + 1]).ok_or_else(|| {
                 ProtocolError::ProxyError(
                     "invalid hex digit in proxy credential percent-encoding".to_string(),
                 )
             })?;
-            let lo = (bytes[i + 2] as char).to_digit(16).ok_or_else(|| {
+            let lo = crate::hex_nibble(bytes[i + 2]).ok_or_else(|| {
                 ProtocolError::ProxyError(
                     "invalid hex digit in proxy credential percent-encoding".to_string(),
                 )
             })?;
-            out.push(((hi << 4) | lo) as u8);
+            out.push((hi << 4) | lo);
             i += 3;
         } else {
             out.push(bytes[i]);
