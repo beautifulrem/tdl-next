@@ -267,7 +267,6 @@ class MockForumTopic:
     id: int
     title: str
     date: int = 1700000000
-    icon_color: int = 0x6FB9F0
     top_message: int = 1
     closed: bool = False
     pinned: bool = False
@@ -277,7 +276,6 @@ class MockForumTopic:
             "id": int(self.id),
             "title": self.title,
             "date": int(self.date),
-            "icon_color": int(self.icon_color),
             "top_message": int(self.top_message),
             "closed": bool(self.closed),
             "pinned": bool(self.pinned),
@@ -382,16 +380,11 @@ class MockFile:
     refreshed_reference: bytes = b"ref_v2"
     ref_expired: bool = False
     cdn_enabled: bool = False
-    cdn_dc_id: int = 203
     cdn_key: bytes = field(default_factory=lambda: secrets.token_bytes(32))
     cdn_iv: bytes = field(default_factory=lambda: secrets.token_bytes(16))
     cdn_file_token: bytes = field(default_factory=lambda: secrets.token_bytes(16))
     cdn_corrupt_hash: bool = False
     media_kind: str = "document"
-    width: int = 0
-    height: int = 0
-    duration: float = 0.0
-    supports_streaming: bool = True
     _state: _MockClusterState | None = field(default=None, init=False, repr=False, compare=False)
 
     def __setattr__(self, name: str, value: Any) -> None:
@@ -413,16 +406,11 @@ class MockFile:
             "refreshed_reference_b64": _encode_b64(self.refreshed_reference),
             "ref_expired": bool(self.ref_expired),
             "cdn_enabled": bool(self.cdn_enabled),
-            "cdn_dc_id": int(self.cdn_dc_id),
             "cdn_key_b64": _encode_b64(self.cdn_key),
             "cdn_iv_b64": _encode_b64(self.cdn_iv),
             "cdn_file_token_b64": _encode_b64(self.cdn_file_token),
             "cdn_corrupt_hash": bool(self.cdn_corrupt_hash),
             "media_kind": self.media_kind,
-            "width": int(self.width),
-            "height": int(self.height),
-            "duration": float(self.duration),
-            "supports_streaming": bool(self.supports_streaming),
         }
 
 
