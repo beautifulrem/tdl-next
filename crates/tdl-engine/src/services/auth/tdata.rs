@@ -539,7 +539,6 @@ mod tests {
             flags,
             ip: ip.to_string(),
             port,
-            secret: Vec::new(),
         }
     }
 

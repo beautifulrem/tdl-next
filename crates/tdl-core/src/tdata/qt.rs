@@ -1,7 +1,7 @@
 use std::collections::BTreeMap;
 use std::fmt;
 
-use zeroize::{Zeroize, Zeroizing};
+use zeroize::Zeroizing;
 
 use super::crypto::{
     TdfFile, compute_auth_key_id, create_legacy_local_key, create_local_key, decrypt_local,
@@ -273,13 +273,12 @@ pub(crate) fn parse_mtp_authorization(
 }
 
 /// Parsed DC option from Telegram Desktop's `MTPConfig`.
-#[derive(Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TdataDcOption {
     pub id: i32,
     pub flags: u32,
     pub port: i32,
     pub ip: String,
-    pub secret: Vec<u8>,
 }
 
 impl TdataDcOption {
@@ -294,31 +293,6 @@ impl TdataDcOption {
     }
     pub const fn is_static(&self) -> bool {
         (self.flags & (1 << 4)) != 0
-    }
-}
-
-impl fmt::Debug for TdataDcOption {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("TdataDcOption")
-            .field("id", &self.id)
-            .field("flags", &self.flags)
-            .field("port", &self.port)
-            .field("ip", &self.ip)
-            .field(
-                "secret",
-                &if self.secret.is_empty() {
-                    "none"
-                } else {
-                    "[REDACTED]"
-                },
-            )
-            .finish()
-    }
-}
-
-impl Drop for TdataDcOption {
-    fn drop(&mut self) {
-        self.secret.zeroize();
     }
 }
 
@@ -342,7 +316,7 @@ fn parse_mtp_dc_option_reader(
             ip.len()
         )));
     }
-    let secret = if version > 0 {
+    if version > 0 {
         let s = r.read_array_be()?;
         if s.len() > 32 {
             return Err(CoreError::TdataError(format!(
@@ -350,17 +324,13 @@ fn parse_mtp_dc_option_reader(
                 s.len()
             )));
         }
-        s.to_vec()
-    } else {
-        Vec::new()
-    };
+    }
 
     Ok(TdataDcOption {
         id,
         flags,
         port,
         ip,
-        secret,
     })
 }
 
