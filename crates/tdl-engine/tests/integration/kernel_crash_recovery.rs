@@ -328,14 +328,52 @@ async fn cancellation_cleans_staging_and_releases_pool_slots() {
 #[tokio::test]
 async fn real_sigkill_mid_transfer_reconciles_wal_and_resumes_cleanly() {
     use std::io::{BufRead, BufReader};
-    use std::process::{Command, Stdio};
+    use std::process::{Child, Command, Stdio};
+    use tdl_testkit::{GenericFaultAction, GenericFaultRule};
+
+    struct ChildKillGuard(Option<Child>);
+    impl Drop for ChildKillGuard {
+        fn drop(&mut self) {
+            if let Some(mut c) = self.0.take() {
+                let _ = c.kill();
+                let _ = c.wait();
+            }
+        }
+    }
 
     let cluster = MockTelegramCluster::start().await;
     let payload = MockTelegramCluster::deterministic_bytes(3 * 1024 * 1024, 0x6b);
     let loc = cluster.seed_file(7801, payload.clone()).await;
     cluster
         .faults
-        .update(|f| f.chunk_delay = Some(Duration::from_millis(90)))
+        .update(|f| {
+            // Let chunk 0 complete promptly so READY_FOR_SIGKILL fires, then stall chunk 1
+            // so the parent has a wide deterministic window to deliver SIGKILL.
+            f.generic_rules.push(GenericFaultRule {
+                rpc_name: "upload.getFile".to_string(),
+                dc_id: None,
+                file_id: None,
+                participant_filter: None,
+                action: GenericFaultAction::Pass,
+                remaining: Some(1),
+                code: 0,
+                message: String::new(),
+                stall_ms: 0,
+                then_rules: Vec::new(),
+            });
+            f.generic_rules.push(GenericFaultRule {
+                rpc_name: "upload.getFile".to_string(),
+                dc_id: None,
+                file_id: None,
+                participant_filter: None,
+                action: GenericFaultAction::Stall,
+                remaining: None,
+                code: 0,
+                message: String::new(),
+                stall_ms: 15_000,
+                then_rules: Vec::new(),
+            });
+        })
         .await;
 
     let tmp = tempdir().expect("tempdir");
@@ -361,30 +399,38 @@ async fn real_sigkill_mid_transfer_reconciles_wal_and_resumes_cleanly() {
 
     let task_id = TransferId::new();
     let exe = std::env::current_exe().expect("current_exe");
-    let mut child = Command::new(exe)
-        .args([
-            "--exact",
-            "kernel_crash_recovery::sigkill_child_download_worker",
-            "--nocapture",
-        ])
-        .env("TDLN_SIGKILL_CHILD", "1")
-        .env("TDLN_SIGKILL_DATA_DIR", &data_dir)
-        .env("TDLN_SIGKILL_OUT_DIR", &out_dir)
-        .env("TDLN_SIGKILL_SESSION_JSON", &session_json_path)
-        .env("TDLN_SIGKILL_LOC_JSON", &loc_json_path)
-        .env("TDLN_SIGKILL_TASK_ID", task_id.to_string())
-        .env("TDLN_SIGKILL_TOTAL_LEN", payload.len().to_string())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .expect("spawn child worker");
+    let mut child_guard = ChildKillGuard(Some(
+        Command::new(exe)
+            .args([
+                "--exact",
+                "kernel_crash_recovery::sigkill_child_download_worker",
+                "--nocapture",
+            ])
+            .env("TDLN_SIGKILL_CHILD", "1")
+            .env("TDLN_SIGKILL_DATA_DIR", &data_dir)
+            .env("TDLN_SIGKILL_OUT_DIR", &out_dir)
+            .env("TDLN_SIGKILL_SESSION_JSON", &session_json_path)
+            .env("TDLN_SIGKILL_LOC_JSON", &loc_json_path)
+            .env("TDLN_SIGKILL_TASK_ID", task_id.to_string())
+            .env("TDLN_SIGKILL_TOTAL_LEN", payload.len().to_string())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("spawn child worker"),
+    ));
 
-    let stdout = child.stdout.take().expect("child stdout");
+    let stdout = child_guard
+        .0
+        .as_mut()
+        .expect("child")
+        .stdout
+        .take()
+        .expect("child stdout");
     let ready = tokio::task::spawn_blocking(move || {
         let mut reader = BufReader::new(stdout);
         let mut line = String::new();
         while reader.read_line(&mut line).unwrap_or(0) > 0 {
-            if line.trim() == "READY_FOR_SIGKILL" {
+            if line.trim_end().ends_with("READY_FOR_SIGKILL") {
                 return true;
             }
             line.clear();
@@ -402,12 +448,13 @@ async fn real_sigkill_mid_transfer_reconciles_wal_and_resumes_cleanly() {
     );
 
     // Deliver genuine OS SIGKILL mid-transfer!
+    let mut child = child_guard.0.take().expect("child");
     child.kill().expect("SIGKILL child");
     let status = child.wait().expect("wait killed child");
     assert!(!status.success(), "killed child must not exit 0");
 
     // Reopen SQLite WAL + reconcile + resume to completion.
-    cluster.faults.update(|f| f.chunk_delay = None).await;
+    cluster.faults.clear_rules(false).await;
     let (engine, backend) = open_engine_in_dir(&cluster, &data_dir, AppConfig::default()).await;
 
     let report = engine.reconcile_on_startup().await.expect("reconcile");

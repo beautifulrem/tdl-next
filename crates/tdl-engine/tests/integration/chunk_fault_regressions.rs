@@ -251,8 +251,8 @@ async fn known_and_stream_downloads_clamp_padded_chunks_and_reject_wrong_offsets
         matches!(serve_err, EngineError::Protocol(_)),
         "got {serve_err:?}"
     );
-    drop(tmp_srv);
     eng_srv.shutdown().await.expect("shutdown");
+    drop(tmp_srv);
 
     eng_bad.shutdown().await.expect("shutdown");
 }

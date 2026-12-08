@@ -2160,7 +2160,10 @@ async fn pause_task_pauses_running_transfer_even_when_pause_on_cancel_is_false()
     let loc = cluster.seed_file(9115, payload.clone()).await;
     cluster
         .faults
-        .update(|f| f.chunk_delay = Some(Duration::from_millis(80)))
+        .update(|f| {
+            f.chunk_delay = Some(Duration::from_millis(80));
+            f.upload_delay = Some(Duration::from_millis(80));
+        })
         .await;
     let (tmp, engine, backend) = setup_engine(
         &cluster,

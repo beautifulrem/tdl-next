@@ -187,17 +187,33 @@ async fn takeout_single_flight_init_delay_and_drop_cleanup() {
         .faults
         .update(|f| f.next_takeout_init_delay = Some(30))
         .await;
+    let mut delay_rx = engine.subscribe();
     let cancel = CancelToken::new();
     let c2 = cancel.clone();
-    tokio::spawn(async move {
-        tokio::time::sleep(Duration::from_millis(25)).await;
-        c2.cancel();
+    let cancel_watcher = tokio::spawn(async move {
+        while let Ok(ev) = delay_rx.recv().await {
+            if matches!(
+                ev,
+                EngineEvent::RateLimitWait {
+                    kind: tdl_engine::RateLimitKind::TakeoutInitDelay,
+                    ..
+                }
+            ) {
+                c2.cancel();
+                return true;
+            }
+        }
+        false
     });
     let err = engine
         .acquire_takeout(Default::default(), &cancel)
         .await
         .expect_err("cancel during takeout delay");
     assert!(err.is_canceled());
+    assert!(
+        cancel_watcher.await.expect("join cancel watcher"),
+        "expected TakeoutInitDelay event before canceling"
+    );
 
     // Also test concurrent TakeoutManager::acquire single-flight (only 1 initTakeoutSession).
     let mgr = Arc::new(tdl_engine::TakeoutManager::new(
@@ -548,14 +564,30 @@ async fn takeout_manager_concurrent_reuse_no_resurrection_and_cancel_regression(
         .faults
         .update(|f| f.next_takeout_init_delay = Some(30))
         .await;
+    let mut delay_rx = engine.subscribe();
     let c1 = CancelToken::new();
     let c1_trig = c1.clone();
-    tokio::spawn(async move {
-        tokio::time::sleep(Duration::from_millis(25)).await;
-        c1_trig.cancel();
+    let c1_watcher = tokio::spawn(async move {
+        while let Ok(ev) = delay_rx.recv().await {
+            if matches!(
+                ev,
+                EngineEvent::RateLimitWait {
+                    kind: tdl_engine::RateLimitKind::TakeoutInitDelay,
+                    ..
+                }
+            ) {
+                c1_trig.cancel();
+                return true;
+            }
+        }
+        false
     });
     let r1 = engine.acquire_takeout(cfg_default.clone(), &c1).await;
     assert!(r1.expect_err("r1 canceled during delay").is_canceled());
+    assert!(
+        c1_watcher.await.expect("join c1 watcher"),
+        "expected TakeoutInitDelay event before canceling"
+    );
 
     // Pre-canceled caller while an active lease is held must fail without closing the active lease.
     let l_live = engine
