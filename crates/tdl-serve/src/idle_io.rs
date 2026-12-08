@@ -11,6 +11,7 @@ use tokio::time::{Instant, Sleep};
 
 pub(crate) struct ConnActivity {
     active_requests: AtomicUsize,
+    request_seq: AtomicU64,
     idle_epoch: AtomicU64,
     read_waker: std::sync::Mutex<Option<Waker>>,
 }
@@ -19,12 +20,14 @@ impl ConnActivity {
     pub(crate) fn new() -> Arc<Self> {
         Arc::new(Self {
             active_requests: AtomicUsize::new(0),
+            request_seq: AtomicU64::new(0),
             idle_epoch: AtomicU64::new(0),
             read_waker: std::sync::Mutex::new(None),
         })
     }
 
     pub(crate) fn begin_request(self: &Arc<Self>) -> ActiveRequestGuard {
+        self.request_seq.fetch_add(1, Ordering::AcqRel);
         self.active_requests.fetch_add(1, Ordering::AcqRel);
         ActiveRequestGuard {
             activity: Arc::clone(self),
@@ -55,22 +58,33 @@ impl Drop for ActiveRequestGuard {
 
 pub(crate) struct IdleTimeoutStream<S> {
     inner: S,
+    header_timeout: Duration,
     timeout: Duration,
     sleep: Pin<Box<Sleep>>,
+    header_sleep: Option<Pin<Box<Sleep>>>,
     write_sleep: Option<Pin<Box<Sleep>>>,
     activity: Arc<ConnActivity>,
+    observed_request_seq: u64,
     observed_epoch: u64,
     was_active: bool,
 }
 
 impl<S> IdleTimeoutStream<S> {
-    pub(crate) fn new(inner: S, timeout: Duration, activity: Arc<ConnActivity>) -> Self {
+    pub(crate) fn new(
+        inner: S,
+        header_timeout: Duration,
+        timeout: Duration,
+        activity: Arc<ConnActivity>,
+    ) -> Self {
         Self {
             inner,
+            header_timeout,
             timeout,
             sleep: Box::pin(tokio::time::sleep(timeout)),
+            header_sleep: Some(Box::pin(tokio::time::sleep(header_timeout))),
             write_sleep: None,
             activity,
+            observed_request_seq: 0,
             observed_epoch: 0,
             was_active: false,
         }
@@ -82,6 +96,14 @@ impl<S> IdleTimeoutStream<S> {
         } else {
             // Use the same safe delay as the initial timer for unrepresentable deadlines.
             self.sleep = Box::pin(tokio::time::sleep(self.timeout));
+        }
+    }
+
+    fn clear_completed_request_header_timer(&mut self) {
+        let req_seq = self.activity.request_seq.load(Ordering::Acquire);
+        if req_seq != self.observed_request_seq {
+            self.observed_request_seq = req_seq;
+            self.header_sleep = None;
         }
     }
 
@@ -108,6 +130,8 @@ impl<S: AsyncRead + Unpin> AsyncRead for IdleTimeoutStream<S> {
     ) -> Poll<io::Result<()>> {
         if self.activity.active_requests.load(Ordering::Acquire) > 0 {
             self.was_active = true;
+            self.clear_completed_request_header_timer();
+            self.header_sleep = None;
             if let Ok(mut guard) = self.activity.read_waker.lock() {
                 *guard = Some(cx.waker().clone());
             }
@@ -123,11 +147,23 @@ impl<S: AsyncRead + Unpin> AsyncRead for IdleTimeoutStream<S> {
             }
         }
 
+        self.clear_completed_request_header_timer();
         let epoch = self.activity.idle_epoch.load(Ordering::Acquire);
         if self.was_active || epoch != self.observed_epoch {
             self.was_active = false;
             self.observed_epoch = epoch;
+            self.header_sleep = None;
             self.reset_timer();
+        }
+
+        if let Some(header_sleep) = self.header_sleep.as_mut()
+            && header_sleep.as_mut().poll(cx).is_ready()
+            && self.activity.active_requests.load(Ordering::Acquire) == 0
+        {
+            return Poll::Ready(Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                "header read timeout",
+            )));
         }
 
         if self.sleep.as_mut().poll(cx).is_ready()
@@ -145,6 +181,11 @@ impl<S: AsyncRead + Unpin> AsyncRead for IdleTimeoutStream<S> {
             && buf.filled().len() > before
         {
             self.reset_timer();
+            if self.activity.active_requests.load(Ordering::Acquire) == 0 {
+                let header_timeout = self.header_timeout;
+                self.header_sleep
+                    .get_or_insert_with(|| Box::pin(tokio::time::sleep(header_timeout)));
+            }
         }
         res
     }
@@ -160,7 +201,13 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for IdleTimeoutStream<S> {
         match &res {
             Poll::Ready(Ok(n)) if *n > 0 => {
                 self.write_sleep = None;
+                self.clear_completed_request_header_timer();
                 self.reset_timer();
+                // Keep `self.sleep` registered when idle so hyper's `is_read_blocked()`
+                // fast-path after response flush still wakes on `idle_connection_timeout`.
+                if self.activity.active_requests.load(Ordering::Acquire) == 0 {
+                    let _ = self.sleep.as_mut().poll(cx);
+                }
             }
             Poll::Ready(Err(_)) => {
                 self.write_sleep = None;
@@ -201,7 +248,8 @@ mod tests {
     #[tokio::test]
     async fn idle_timeout_stream_resets_with_unrepresentable_timeout() {
         let (stream, mut peer) = tokio::io::duplex(8);
-        let mut stream = IdleTimeoutStream::new(stream, Duration::MAX, ConnActivity::new());
+        let mut stream =
+            IdleTimeoutStream::new(stream, Duration::MAX, Duration::MAX, ConnActivity::new());
         stream.write_all(b"x").await.expect("write and reset");
         assert_eq!(peer.read_u8().await.expect("peer read"), b'x');
         peer.write_all(b"y").await.expect("peer write");
@@ -213,12 +261,69 @@ mod tests {
         let (stream, _peer) = tokio::io::duplex(8);
         let activity = ConnActivity::new();
         let _guard = activity.begin_request();
-        let mut stream = IdleTimeoutStream::new(stream, Duration::from_millis(60), activity);
+        let mut stream = IdleTimeoutStream::new(
+            stream,
+            Duration::from_millis(60),
+            Duration::from_millis(60),
+            activity,
+        );
         // First 8 bytes fill the duplex buffer; the next write stalls because _peer never reads.
         let err = tokio::time::timeout(Duration::from_secs(2), stream.write_all(&[0u8; 32]))
             .await
             .expect("write stall must time out promptly")
             .expect_err("expected TimedOut error");
+        assert_eq!(err.kind(), io::ErrorKind::TimedOut);
+    }
+
+    #[tokio::test]
+    async fn header_read_timeout_fires_on_slowloris_dribble_but_not_keep_alive_idle() {
+        let (stream, mut peer) = tokio::io::duplex(64);
+        let activity = ConnActivity::new();
+        let mut stream = IdleTimeoutStream::new(
+            stream,
+            Duration::from_millis(80),
+            Duration::from_millis(300),
+            Arc::clone(&activity),
+        );
+
+        // Request 1 arrives and finishes cleanly.
+        peer.write_all(b"GET / HTTP/1.1\r\n\r\n")
+            .await
+            .expect("write req1");
+        let mut buf = [0u8; 32];
+        let n = stream.read(&mut buf).await.expect("read req1");
+        assert!(n > 0);
+        {
+            let _guard = activity.begin_request();
+        }
+        stream
+            .write_all(b"HTTP/1.1 200 OK\r\n\r\n")
+            .await
+            .expect("write resp1");
+
+        // Keep-alive idle survives past header_timeout (80ms) while below idle timeout (300ms).
+        tokio::time::sleep(Duration::from_millis(130)).await;
+        peer.write_all(b"G")
+            .await
+            .expect("write first byte of req2");
+        assert_eq!(stream.read_u8().await.expect("read req2 byte 0"), b'G');
+
+        // Dribbling 1 byte every 30ms must still trigger the non-resetting header_timeout (80ms)
+        // well before idle timeout (300ms).
+        let started = Instant::now();
+        let err = loop {
+            tokio::time::sleep(Duration::from_millis(30)).await;
+            let _ = peer.write_all(b"E").await;
+            match stream.read_u8().await {
+                Ok(_) => {
+                    assert!(
+                        started.elapsed() < Duration::from_millis(260),
+                        "header read timeout failed to fire during dribble"
+                    );
+                }
+                Err(e) => break e,
+            }
+        };
         assert_eq!(err.kind(), io::ErrorKind::TimedOut);
     }
 }

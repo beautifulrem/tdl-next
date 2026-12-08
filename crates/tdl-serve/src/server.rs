@@ -9,7 +9,7 @@ use http::{HeaderMap, Method, Request, Response, StatusCode, header};
 use hyper::body::Incoming;
 use hyper::server::conn::http1;
 use hyper::service::service_fn;
-use hyper_util::rt::{TokioIo, TokioTimer};
+use hyper_util::rt::TokioIo;
 use sha2::{Digest as _, Sha256};
 use tdl_engine::{
     CancelToken, EngineHandle, ServeAllowlist, ServeMediaEntry, ServeSession, TakeoutLease,
@@ -313,6 +313,7 @@ fn spawn_connection(
     let activity = ConnActivity::new();
     let idle_stream = IdleTimeoutStream::new(
         stream,
+        state.config.timeouts.header_read_timeout,
         state.config.timeouts.idle_connection_timeout,
         Arc::clone(&activity),
     );
@@ -325,9 +326,11 @@ fn spawn_connection(
         async move { Ok::<_, Infallible>(handle_request(req, st, act).await) }
     });
 
+    // Disable hyper's built-in header_read_timeout because hyper arms it on keep-alive
+    // `State::idle()` before the next request starts, which would kill idle sockets before
+    // `idle_connection_timeout`. `IdleTimeoutStream` enforces both timeouts separately.
     let conn = http1::Builder::new()
-        .timer(TokioTimer::new())
-        .header_read_timeout(state.config.timeouts.header_read_timeout)
+        .header_read_timeout(None)
         .max_buf_size(state.config.limits.max_header_bytes.max(8192))
         .serve_connection(io, service);
 
