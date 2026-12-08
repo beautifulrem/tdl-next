@@ -3,6 +3,8 @@ use std::io::{self, Write};
 use std::net::SocketAddr;
 use std::sync::Arc;
 use std::sync::atomic::AtomicI32;
+#[cfg(feature = "serve")]
+use std::time::Duration;
 
 use serde::Serialize;
 use tdl_core::{AppConfig, format_binary_bytes};
@@ -10,7 +12,7 @@ use tdl_core::{AppConfig, format_binary_bytes};
 use tdl_engine::{CancelToken, EngineHandle};
 use tdl_engine::{DownloadOptions, DownloadSummary};
 #[cfg(feature = "serve")]
-use tdl_serve::{ServeConfig, start_serve_session};
+use tdl_serve::{ServeConfig, ServeTimeouts, start_serve_session};
 
 use crate::cli::DownloadArgs;
 use crate::commands::run_with_inline_progress;
@@ -245,6 +247,13 @@ async fn serve_until_cancelled(
         bind_addr: SocketAddr::from(([127, 0, 0, 1], args.port)),
         allow_non_loopback: false,
         namespace: app.namespace.clone(),
+        // `ServeHandle::shutdown` runs two grace phases (connection drain + in-flight stream
+        // drain) before finishing any active `TakeoutLease`; keep both inside
+        // `SIGNAL_SHUTDOWN_TIMEOUT` (500ms) so SIGINT/SIGTERM completes clean teardown.
+        timeouts: ServeTimeouts {
+            shutdown_grace_timeout: Duration::from_millis(150),
+            ..ServeTimeouts::default()
+        },
         ..ServeConfig::default()
     };
     let handle = start_serve_session(engine.clone(), session, serve_cfg).await?;
