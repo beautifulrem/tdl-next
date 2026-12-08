@@ -68,8 +68,29 @@ fn decode_tdf_owned(mut raw: Vec<u8>) -> Result<TdfFile, CoreError> {
     Ok(TdfFile { version, data: raw })
 }
 
+pub(super) enum TdfOpenError {
+    PathSafety(String),
+    Other(CoreError),
+}
+
+impl From<TdfOpenError> for CoreError {
+    fn from(err: TdfOpenError) -> Self {
+        match err {
+            TdfOpenError::PathSafety(msg) => Self::TdataError(msg),
+            TdfOpenError::Other(err) => err,
+        }
+    }
+}
+
 /// Opens `<dir>/<logical_name>{0,1,s}` in exact TDesktop probe order (`0`, `1`, `s`).
 pub fn open_tdf_file(dir: &Path, logical_name: &str) -> Result<TdfFile, CoreError> {
+    open_tdf_file_checked(dir, logical_name).map_err(CoreError::from)
+}
+
+pub(super) fn open_tdf_file_checked(
+    dir: &Path,
+    logical_name: &str,
+) -> Result<TdfFile, TdfOpenError> {
     let mut last_err: Option<CoreError> = None;
     let record_io = |last_err: &mut Option<CoreError>, err: std::io::Error| {
         let should_store = if err.kind() == ErrorKind::NotFound {
@@ -92,13 +113,13 @@ pub fn open_tdf_file(dir: &Path, logical_name: &str) -> Result<TdfFile, CoreErro
             }
         };
         if meta.file_type().is_symlink() {
-            return Err(CoreError::TdataError(format!(
+            return Err(TdfOpenError::PathSafety(format!(
                 "refusing symlink TDF$ file '{}'",
                 candidate.display()
             )));
         }
         if !meta.is_file() {
-            return Err(CoreError::TdataError(format!(
+            return Err(TdfOpenError::PathSafety(format!(
                 "TDF$ path '{}' is not a regular file",
                 candidate.display()
             )));
@@ -110,9 +131,11 @@ pub fn open_tdf_file(dir: &Path, logical_name: &str) -> Result<TdfFile, CoreErro
                 continue;
             }
         };
-        let fd_meta = file.metadata().map_err(|e| CoreError::Io(e.to_string()))?;
+        let fd_meta = file
+            .metadata()
+            .map_err(|e| TdfOpenError::Other(CoreError::Io(e.to_string())))?;
         if !fd_meta.is_file() {
-            return Err(CoreError::TdataError(format!(
+            return Err(TdfOpenError::PathSafety(format!(
                 "TDF$ path '{}' is not a regular file",
                 candidate.display()
             )));
@@ -121,7 +144,7 @@ pub fn open_tdf_file(dir: &Path, logical_name: &str) -> Result<TdfFile, CoreErro
         {
             use std::os::unix::fs::MetadataExt as _;
             if (meta.dev(), meta.ino()) != (fd_meta.dev(), fd_meta.ino()) {
-                return Err(CoreError::TdataError(format!(
+                return Err(TdfOpenError::PathSafety(format!(
                     "TDF$ path '{}' changed during open (possible symlink swap)",
                     candidate.display()
                 )));
@@ -146,9 +169,9 @@ pub fn open_tdf_file(dir: &Path, logical_name: &str) -> Result<TdfFile, CoreErro
             }
         }
     }
-    Err(last_err.unwrap_or_else(|| {
+    Err(TdfOpenError::Other(last_err.unwrap_or_else(|| {
         CoreError::TdataError(format!("no valid TDF$ file found for '{logical_name}'"))
-    }))
+    })))
 }
 
 /// Modern Telegram Desktop KDF:

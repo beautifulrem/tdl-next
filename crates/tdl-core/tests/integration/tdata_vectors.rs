@@ -537,4 +537,13 @@ fn tdata_reader_rejects_symlinked_config_dir_and_config_file() {
         matches!(err, CoreError::TdataError(ref m) if m.contains("symlink")),
         "expected symlink TdataError, got {err:?}"
     );
+    fs::remove_file(config_dir.join("config0")).expect("rm symlink config0");
+
+    // 3. Non-regular entry (e.g. directory) at `<tdata>/<file_key>/config0` must fail closed too.
+    fs::create_dir(config_dir.join("config0")).expect("mkdir config0");
+    let err = read_tdata_dir(&tdata, b"").expect_err("must reject non-regular config0");
+    assert!(
+        matches!(err, CoreError::TdataError(ref m) if m.contains("not a regular file")),
+        "expected non-regular-file TdataError, got {err:?}"
+    );
 }

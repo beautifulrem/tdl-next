@@ -11,6 +11,7 @@ pub use crypto::{
     encode_tdf_file, encrypt_local, open_tdf_file, tdesktop_file_key, tdesktop_md5,
     telegram_file_hash,
 };
+use crypto::{TdfOpenError, open_tdf_file_checked};
 pub use discover::{TargetOs, discover_tdata_paths, discover_tdata_paths_for};
 pub(crate) use qt::parse_mtp_authorization;
 pub use qt::{
@@ -82,12 +83,12 @@ impl TdataReader {
                         config_dir.display()
                     )));
                 }
-                Ok(meta) if meta.is_dir() => match open_tdf_file(&config_dir, "config") {
+                Ok(meta) if meta.is_dir() => match open_tdf_file_checked(&config_dir, "config") {
                     Ok(cfg_tdf) => parse_mtp_config(&cfg_tdf, &key_data.local_key).ok(),
-                    Err(CoreError::TdataError(msg)) if msg.starts_with("refusing symlink") => {
+                    Err(TdfOpenError::PathSafety(msg)) => {
                         return Err(CoreError::TdataError(msg));
                     }
-                    Err(_) => None,
+                    Err(TdfOpenError::Other(_)) => None,
                 },
                 Ok(_) | Err(_) => None,
             };
