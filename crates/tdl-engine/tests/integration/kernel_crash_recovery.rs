@@ -276,9 +276,16 @@ async fn cancellation_cleans_staging_and_releases_pool_slots() {
 
     let fwd_cancel = engine.cancel_token();
     let fwd_trig = fwd_cancel.clone();
+    let mut fwd_rx = engine.subscribe();
     tokio::spawn(async move {
-        tokio::time::sleep(Duration::from_millis(120)).await;
-        fwd_trig.cancel();
+        while let Ok(ev) = fwd_rx.recv().await {
+            if let EngineEvent::TransferProgress(snap) = ev
+                && snap.bytes_done >= 524_288
+            {
+                fwd_trig.cancel();
+                break;
+            }
+        }
     });
     let fwd_err = engine
         .submit_forward(
@@ -301,15 +308,17 @@ async fn cancellation_cleans_staging_and_releases_pool_slots() {
         tmp.path()
     );
     let staging_dir = engine.config().app.data_dir.join("staging");
-    if staging_dir.exists() {
-        let entries: Vec<_> = std::fs::read_dir(&staging_dir)
-            .expect("read staging")
-            .collect();
-        assert!(
-            entries.is_empty(),
-            "data_dir/staging must be empty after forward cancel, found {entries:?}"
-        );
-    }
+    assert!(
+        staging_dir.exists(),
+        "clone staging root must exist once staged download started"
+    );
+    let entries: Vec<_> = std::fs::read_dir(&staging_dir)
+        .expect("read staging")
+        .collect();
+    assert!(
+        entries.is_empty(),
+        "data_dir/staging must be empty after forward cancel, found {entries:?}"
+    );
     assert_eq!(engine.pool_metrics().await.total_in_flight, 0);
 
     engine.shutdown().await.expect("shutdown");
