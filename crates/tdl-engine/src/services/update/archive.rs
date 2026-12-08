@@ -310,12 +310,15 @@ pub(super) fn swap_executable_atomically(
         let old_path = PathBuf::from(old_os);
         let _ = std::fs::remove_file(&old_path);
         let staged_path = staged.into_temp_path();
-        if target.exists() {
+        let moved_old = if target.exists() {
             std::fs::rename(target, &old_path)
                 .map_err(|e| EngineError::from_io_with_path(target.display().to_string(), e))?;
-        }
+            true
+        } else {
+            false
+        };
         if let Err(err) = staged_path.persist(target) {
-            if old_path.exists() {
+            if moved_old {
                 let _ = std::fs::rename(&old_path, target);
             }
             return Err(EngineError::from_io_with_path(
@@ -323,7 +326,9 @@ pub(super) fn swap_executable_atomically(
                 err.error,
             ));
         }
-        let _ = std::fs::remove_file(&old_path);
+        if moved_old {
+            let _ = std::fs::remove_file(&old_path);
+        }
         Ok(())
     }
 }

@@ -203,12 +203,21 @@ fn resolve_tdata_dir(desktop_path: Option<&Path>) -> Result<PathBuf, EngineError
     }
 
     let base = if meta.is_file() {
-        raw_path.parent().ok_or_else(|| {
-            EngineError::InvalidInput(format!(
-                "desktop executable '{}' has no parent directory",
-                raw_path.display()
-            ))
-        })?
+        raw_path
+            .parent()
+            .map(|p| {
+                if p.as_os_str().is_empty() {
+                    Path::new(".")
+                } else {
+                    p
+                }
+            })
+            .ok_or_else(|| {
+                EngineError::InvalidInput(format!(
+                    "desktop executable '{}' has no parent directory",
+                    raw_path.display()
+                ))
+            })?
     } else if meta.is_dir() {
         raw_path
     } else {

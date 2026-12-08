@@ -78,25 +78,33 @@ pub(crate) fn move_file_checked(
         Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
             Err(EngineError::InvalidInput(exists_msg()))
         }
-        Err(e)
-            if matches!(
-                e.kind(),
-                std::io::ErrorKind::Unsupported
-                    | std::io::ErrorKind::PermissionDenied
-                    | std::io::ErrorKind::CrossesDevices
-            ) =>
-        {
-            match std::fs::symlink_metadata(dst) {
-                Ok(_) => Err(EngineError::InvalidInput(exists_msg())),
-                Err(meta_err) if meta_err.kind() == std::io::ErrorKind::NotFound => {
-                    std::fs::rename(src, dst)
-                        .map_err(|re| EngineError::from_io_with_path(&dst_str, re))
-                }
-                Err(meta_err) => Err(EngineError::from_io_with_path(&dst_str, meta_err)),
+        Err(e) if is_hard_link_unsupported(&e) => match std::fs::symlink_metadata(dst) {
+            Ok(_) => Err(EngineError::InvalidInput(exists_msg())),
+            Err(meta_err) if meta_err.kind() == std::io::ErrorKind::NotFound => {
+                std::fs::rename(src, dst).map_err(|re| EngineError::from_io_with_path(&dst_str, re))
             }
-        }
+            Err(meta_err) => Err(EngineError::from_io_with_path(&dst_str, meta_err)),
+        },
         Err(e) => Err(EngineError::from_io_with_path(&dst_str, e)),
     }
+}
+
+fn is_hard_link_unsupported(err: &std::io::Error) -> bool {
+    if matches!(
+        err.kind(),
+        std::io::ErrorKind::Unsupported
+            | std::io::ErrorKind::PermissionDenied
+            | std::io::ErrorKind::CrossesDevices
+    ) {
+        return true;
+    }
+    // On Windows FAT32/exFAT/SMB/WebDAV volumes, CreateHardLinkW returns ERROR_INVALID_FUNCTION (1)
+    // or ERROR_NOT_SUPPORTED (50), which std maps to ErrorKind::Uncategorized.
+    #[cfg(windows)]
+    if matches!(err.raw_os_error(), Some(1 | 50)) {
+        return true;
+    }
+    false
 }
 
 /// Contained staging `.part` and final destination paths inside the same parent directory.
