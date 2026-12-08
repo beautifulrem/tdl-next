@@ -33,22 +33,6 @@ enum MediaImportStep {
     },
 }
 
-/// The [`BackendConfig`] settings the per-DC media lane pool reads, plus the parsed test
-/// DC key.
-pub(crate) struct MediaLaneConfig {
-    backend: BackendConfig,
-    test_dc_key: Option<Arc<RsaPublicKeyEntry>>,
-}
-
-impl MediaLaneConfig {
-    pub(crate) fn new(config: &BackendConfig, test_dc_key: Option<Arc<RsaPublicKeyEntry>>) -> Self {
-        Self {
-            backend: config.clone(),
-            test_dc_key,
-        }
-    }
-}
-
 struct MediaLane {
     lane_index: usize,
     pinned_addr: SocketAddr,
@@ -64,10 +48,48 @@ impl MediaLane {
         self.is_media_only == is_media_only && self.pinned_addr == pinned_addr
     }
 
+    fn lease(&self, dc_id: i32) -> LaneLease {
+        LaneLease::new(
+            dc_id,
+            self.lane_index,
+            self.is_media_only,
+            self.session_id_tag,
+            Arc::clone(&self.in_flight),
+        )
+    }
+
     fn abort(&self) {
         self.handle.quit();
         self.runner_task.abort();
     }
+}
+
+fn next_free_lane_index(lanes: &[Arc<MediaLane>]) -> usize {
+    (0..)
+        .find(|idx| lanes.iter().all(|l| l.lane_index != *idx))
+        .unwrap_or(lanes.len())
+}
+
+fn take_matching_lanes(
+    map: &mut HashMap<i32, Vec<Arc<MediaLane>>>,
+    dc_id: i32,
+    mut remove: impl FnMut(&Arc<MediaLane>) -> bool,
+) -> Vec<Arc<MediaLane>> {
+    let mut removed = Vec::new();
+    if let Some(vec) = map.get_mut(&dc_id) {
+        vec.retain(|lane| {
+            if remove(lane) {
+                removed.push(Arc::clone(lane));
+                false
+            } else {
+                true
+            }
+        });
+        if vec.is_empty() {
+            map.remove(&dc_id);
+        }
+    }
+    removed
 }
 
 impl Drop for MediaLane {
@@ -79,7 +101,8 @@ impl Drop for MediaLane {
 /// Manages N isolated `SenderPool` media lanes per DC (`media_only` preferred),
 /// each with its own TCP socket and independent `session_id` sharing the DC `auth_key`.
 pub(crate) struct MediaLanePool {
-    config: MediaLaneConfig,
+    config: BackendConfig,
+    test_dc_key: Option<Arc<RsaPublicKeyEntry>>,
     session: Arc<TdlSession>,
     main: MainHandle,
     proxy_url: RwLock<Option<Zeroizing<String>>>,
@@ -100,13 +123,15 @@ pub(crate) struct MediaLanePool {
 
 impl MediaLanePool {
     pub(crate) fn new(
-        config: MediaLaneConfig,
+        config: BackendConfig,
+        test_dc_key: Option<Arc<RsaPublicKeyEntry>>,
         session: Arc<TdlSession>,
         main: MainHandle,
         proxy_url: Option<Zeroizing<String>>,
     ) -> Self {
         Self {
             config,
+            test_dc_key,
             session,
             main,
             proxy_url: RwLock::new(proxy_url),
@@ -147,14 +172,10 @@ impl MediaLanePool {
     }
 
     async fn evict_lane(&self, dc_id: i32, lane: &Arc<MediaLane>) {
-        let mut guard = self.lanes.write().await;
-        if let Some(vec) = guard.get_mut(&dc_id) {
-            vec.retain(|existing| !Arc::ptr_eq(existing, lane));
-            if vec.is_empty() {
-                guard.remove(&dc_id);
-            }
+        {
+            let mut guard = self.lanes.write().await;
+            let _ = take_matching_lanes(&mut guard, dc_id, |existing| Arc::ptr_eq(existing, lane));
         }
-        drop(guard);
         lane.abort();
     }
 
@@ -214,7 +235,7 @@ impl MediaLanePool {
 
     pub(crate) async fn ensure_test_dc_auth_key(&self, dc_id: i32) -> Result<(), ProtocolError> {
         self.ensure_open()?;
-        if self.config.test_dc_key.is_none() || self.session.has_auth_key(dc_id) {
+        if self.test_dc_key.is_none() || self.session.has_auth_key(dc_id) {
             return Ok(());
         }
         let _guard = self.auth_locks.lock(dc_id).await;
@@ -227,23 +248,23 @@ impl MediaLanePool {
         fallback_addr: Option<SocketAddr>,
     ) -> Result<(), ProtocolError> {
         self.ensure_open()?;
-        if self.config.test_dc_key.is_none() || self.session.has_auth_key(dc_id) {
+        if self.test_dc_key.is_none() || self.session.has_auth_key(dc_id) {
             return Ok(());
         }
         let proxy_url = self.proxy_url.read().await.clone();
         let preauth_addr = self
             .session
             .dc_endpoint_table()
-            .primary_addr(dc_id, self.config.backend.use_ipv6)
+            .primary_addr(dc_id, self.config.use_ipv6)
             .or(fallback_addr);
         ensure_dc_auth_key(
             &self.session,
             dc_id,
             preauth_addr,
             proxy_url.as_deref().map(String::as_str),
-            self.config.test_dc_key.as_ref(),
-            self.config.backend.use_ipv6,
-            self.config.backend.reconnect_timeout,
+            self.test_dc_key.as_ref(),
+            self.config.use_ipv6,
+            self.config.reconnect_timeout,
         )
         .await
     }
@@ -262,30 +283,29 @@ impl MediaLanePool {
     async fn resolve_lane_addr(&self, dc_id: i32) -> Result<(SocketAddr, bool), ProtocolError> {
         let table = self.session.dc_endpoint_table();
         let disabled = self.media_only_disabled.read().await.contains(&dc_id);
-        if self.config.backend.prefer_media_only
+        if self.config.prefer_media_only
             && !disabled
-            && let Some((addr, is_media)) =
-                table.preferred_media_addr(dc_id, self.config.backend.use_ipv6)
+            && let Some((addr, is_media)) = table.preferred_media_addr(dc_id, self.config.use_ipv6)
         {
             // On live Telegram, `auth.exportAuthorization` cannot target `home_dc` (`DC_ID_INVALID`),
             // and `media_only` servers do not share the primary `home_dc` auth_key. Use primary
             // `home_dc` endpoints for live `home_dc` pools so lanes share the authorized key cleanly.
             let is_live_home_media = is_media
                 && dc_id == self.session.home_dc_id()
-                && self.config.test_dc_key.is_none()
+                && self.test_dc_key.is_none()
                 && !addr.ip().is_loopback();
             if !is_live_home_media {
                 return Ok((addr, is_media));
             }
         }
         table
-            .primary_addr(dc_id, self.config.backend.use_ipv6)
+            .primary_addr(dc_id, self.config.use_ipv6)
             .map(|addr| (addr, false))
             .ok_or_else(|| ProtocolError::NotFound(format!("no endpoint for DC {dc_id}")))
     }
 
     fn uses_live_media_keyspace(&self, pinned_addr: SocketAddr, is_media_only: bool) -> bool {
-        is_media_only && self.config.test_dc_key.is_none() && !pinned_addr.ip().is_loopback()
+        is_media_only && self.test_dc_key.is_none() && !pinned_addr.ip().is_loopback()
     }
 
     async fn spawn_lane(
@@ -305,7 +325,7 @@ impl MediaLanePool {
         let proxy_url = self.proxy_url.read().await.clone();
         let (handle, runner_task) = spawn_sender_pool(
             lane_session,
-            &self.config.backend,
+            &self.config,
             pinned_addr.is_ipv6(),
             proxy_url.as_deref().map(String::as_str),
         );
@@ -340,35 +360,21 @@ impl MediaLanePool {
         {
             Arc::clone(existing)
         } else {
-            let lane_index = (0..)
-                .find(|idx| vec.iter().all(|l| l.lane_index != *idx))
-                .unwrap_or(vec.len());
+            let lane_index = next_free_lane_index(vec);
             let lane = self
                 .spawn_lane(dc_id, lane_index, pinned_addr, is_media_only)
                 .await;
             vec.push(Arc::clone(&lane));
             lane
         };
-        let lease = LaneLease::new(
-            dc_id,
-            lane.lane_index,
-            lane.is_media_only,
-            lane.session_id_tag,
-            Arc::clone(&lane.in_flight),
-        );
+        let lease = lane.lease(dc_id);
         Ok((lane, lease))
     }
 
     /// `auth.exportAuthorization` for `dc_id`, sent on the home DC connection.
     async fn export_authorization(&self, dc_id: i32) -> Result<ExportedAuth, ProtocolError> {
         let home_dc = self.session.home_dc_id();
-        export_authorization_rpc(
-            &self.main,
-            home_dc,
-            dc_id,
-            self.config.backend.reconnect_timeout,
-        )
-        .await
+        export_authorization_rpc(&self.main, home_dc, dc_id, self.config.reconnect_timeout).await
     }
 
     fn lane_key_snapshot(
@@ -423,34 +429,19 @@ impl MediaLanePool {
                     self.auth_exported.write().await.remove(&dc_id);
                 }
                 self.auth_epoch.fetch_add(1, Ordering::AcqRel);
-                if let Some(vec) = lanes_guard.get_mut(&dc_id) {
-                    vec.retain(|lane| {
-                        let same_keyspace = self
-                            .uses_live_media_keyspace(lane.pinned_addr, lane.is_media_only)
-                            == separate_media_key;
-                        if same_keyspace {
-                            aborted.push(Arc::clone(lane));
-                            false
-                        } else {
-                            true
-                        }
-                    });
-                    if vec.is_empty() {
-                        lanes_guard.remove(&dc_id);
-                    }
-                }
+                aborted.extend(take_matching_lanes(&mut lanes_guard, dc_id, |lane| {
+                    self.uses_live_media_keyspace(lane.pinned_addr, lane.is_media_only)
+                        == separate_media_key
+                }));
                 if let Some(mut primary) = primary_guard
                     && let Some(lane) = primary.remove(&dc_id)
                 {
                     aborted.push(lane);
                 }
             } else {
-                if let Some(vec) = lanes_guard.get_mut(&dc_id) {
-                    vec.retain(|existing| !Arc::ptr_eq(existing, failing_lane));
-                    if vec.is_empty() {
-                        lanes_guard.remove(&dc_id);
-                    }
-                }
+                let _ = take_matching_lanes(&mut lanes_guard, dc_id, |existing| {
+                    Arc::ptr_eq(existing, failing_lane)
+                });
                 if let Some(mut primary) = primary_guard
                     && primary
                         .get(&dc_id)
@@ -494,7 +485,7 @@ impl MediaLanePool {
             &lane.handle,
             dc_id,
             exported,
-            self.config.backend.reconnect_timeout,
+            self.config.reconnect_timeout,
         )
         .await;
         if outcome.result.is_ok() {
@@ -563,64 +554,50 @@ impl MediaLanePool {
         };
         let proxy_str = proxy_url.as_deref().map(String::as_str);
         let probe_timeout = Some(capped(
-            self.config.backend.reconnect_timeout,
+            self.config.reconnect_timeout,
             Duration::from_secs(10),
         ));
-        let reused_cached_key = self.session.has_media_only_auth_key(dc_id);
+        let max_attempts = if self.session.has_media_only_auth_key(dc_id) {
+            2
+        } else {
+            1
+        };
 
         let mut spawned_media_lane: Option<Arc<MediaLane>> = None;
-        let media_setup_res = match self
-            .try_import_live_media_auth(dc_id, pinned_addr, proxy_str, probe_timeout)
-            .await?
-        {
-            MediaImportStep::DhFailed(err) => Err(err),
-            MediaImportStep::Imported {
-                outcome,
-                key_before,
-                lane,
-            } if outcome.is_404 => {
-                self.invalidate_rejected_key_locked(
-                    dc_id,
-                    true,
-                    key_before.as_deref().map(|k| &**k),
-                    &lane,
-                )
-                .await;
-                if reused_cached_key {
-                    // Cached media_only key was evicted by Telegram: re-key once and retry import.
-                    match self
-                        .try_import_live_media_auth(dc_id, pinned_addr, proxy_str, probe_timeout)
-                        .await?
-                    {
-                        MediaImportStep::DhFailed(err) => Err(err),
-                        MediaImportStep::Imported {
-                            outcome: retry_out,
-                            key_before: retry_key,
-                            lane: retry_lane,
-                        } => {
-                            if retry_out.is_404 {
-                                self.invalidate_rejected_key_locked(
-                                    dc_id,
-                                    true,
-                                    retry_key.as_deref().map(|k| &**k),
-                                    &retry_lane,
-                                )
-                                .await;
-                            }
-                            spawned_media_lane = Some(retry_lane);
-                            retry_out.result
+        let mut media_setup_res = Ok(());
+        for attempt in 0..max_attempts {
+            match self
+                .try_import_live_media_auth(dc_id, pinned_addr, proxy_str, probe_timeout)
+                .await?
+            {
+                MediaImportStep::DhFailed(err) => {
+                    media_setup_res = Err(err);
+                    break;
+                }
+                MediaImportStep::Imported {
+                    outcome,
+                    key_before,
+                    lane,
+                } => {
+                    if outcome.is_404 {
+                        self.invalidate_rejected_key_locked(
+                            dc_id,
+                            true,
+                            key_before.as_deref().map(|k| &**k),
+                            &lane,
+                        )
+                        .await;
+                        if attempt + 1 < max_attempts {
+                            // Cached media_only key was evicted by Telegram: re-key once and retry import.
+                            continue;
                         }
                     }
-                } else {
                     spawned_media_lane = Some(lane);
-                    outcome.result
+                    media_setup_res = outcome.result;
+                    break;
                 }
             }
-            MediaImportStep::Imported { outcome, lane, .. } => {
-                spawned_media_lane = Some(lane);
-                outcome.result
-            }
-        };
+        }
 
         match media_setup_res {
             Ok(()) => {
@@ -644,23 +621,10 @@ impl MediaLanePool {
                     error = %err,
                     "live media_only DC setup failed; falling back to primary DC lanes"
                 );
-                let mut aborted = Vec::new();
-                {
+                let aborted = {
                     let mut guard = self.lanes.write().await;
-                    if let Some(vec) = guard.get_mut(&dc_id) {
-                        vec.retain(|lane| {
-                            if lane.is_media_only {
-                                aborted.push(Arc::clone(lane));
-                                false
-                            } else {
-                                true
-                            }
-                        });
-                        if vec.is_empty() {
-                            guard.remove(&dc_id);
-                        }
-                    }
-                }
+                    take_matching_lanes(&mut guard, dc_id, |lane| lane.is_media_only)
+                };
                 for lane in aborted {
                     lane.abort();
                 }
@@ -726,9 +690,7 @@ impl MediaLanePool {
                 best
             }
             _ => {
-                let lane_index = (0..)
-                    .find(|idx| vec.iter().all(|l| l.lane_index != *idx))
-                    .unwrap_or(vec.len());
+                let lane_index = next_free_lane_index(vec);
                 let lane = self
                     .spawn_lane(dc_id, lane_index, pinned_addr, is_media_only)
                     .await;
@@ -739,17 +701,11 @@ impl MediaLanePool {
 
         // Reserve `in_flight` atomically before releasing `self.lanes.write()` so
         // concurrent callers do not select the same idle lane (TOCTOU race).
-        Ok(Some(LaneLease::new(
-            dc_id,
-            chosen.lane_index,
-            chosen.is_media_only,
-            chosen.session_id_tag,
-            Arc::clone(&chosen.in_flight),
-        )))
+        Ok(Some(chosen.lease(dc_id)))
     }
 
     pub(crate) async fn acquire_lane(&self, dc_id: i32) -> Result<LaneLease, ProtocolError> {
-        let max_lanes = self.config.backend.max_lanes_per_dc.max(1);
+        let max_lanes = self.config.max_lanes_per_dc.max(1);
         for _ in 0..MAX_EPOCH_RETRIES {
             self.ensure_open()?;
             let proxy_epoch = self.proxy_epoch.load(Ordering::Acquire);
@@ -757,7 +713,7 @@ impl MediaLanePool {
             let (mut pinned_addr, mut is_media_only) = self.resolve_lane_addr(dc_id).await?;
 
             // Pre-authenticate target DC using explicit test RSA key if configured and no auth_key exists yet.
-            if self.config.test_dc_key.is_some() && !self.session.has_auth_key(dc_id) {
+            if self.test_dc_key.is_some() && !self.session.has_auth_key(dc_id) {
                 let _guard = self.auth_locks.lock(dc_id).await;
                 self.ensure_test_dc_auth_key_locked(dc_id, Some(pinned_addr))
                     .await?;
@@ -809,6 +765,42 @@ impl MediaLanePool {
         ))
     }
 
+    async fn invoke_on_lane<R: tl::RemoteCall>(
+        &self,
+        dc_id: i32,
+        lane: &Arc<MediaLane>,
+        is_primary: bool,
+        request: &R,
+    ) -> Result<R::Return, ProtocolError> {
+        let separate_key = self.uses_live_media_keyspace(lane.pinned_addr, lane.is_media_only);
+        let key_before = self.lane_key_snapshot(dc_id, separate_key);
+        let (res, timed_out) = invoke_sender_raw_with_timeout(
+            &lane.handle,
+            dc_id,
+            request,
+            self.config.reconnect_timeout,
+        )
+        .await;
+        if let Err(ref err) = res
+            && is_transport_404(err)
+        {
+            self.invalidate_rejected_key(
+                dc_id,
+                separate_key,
+                key_before.as_deref().map(|k| &**k),
+                lane,
+            )
+            .await;
+        } else if timed_out {
+            if is_primary {
+                self.evict_primary_lane(dc_id, lane).await;
+            } else {
+                self.evict_lane(dc_id, lane).await;
+            }
+        }
+        res.map_err(ProtocolError::from_invocation_error)
+    }
+
     pub(crate) async fn invoke_on_lease<R: tl::RemoteCall>(
         &self,
         lease: &LaneLease,
@@ -830,30 +822,8 @@ impl MediaLanePool {
                 lease.dc_id, lease.lane_index
             ))
         })?;
-
-        let separate_key = self.uses_live_media_keyspace(lane.pinned_addr, lane.is_media_only);
-        let key_before = self.lane_key_snapshot(lease.dc_id, separate_key);
-        let (res, timed_out) = invoke_sender_raw_with_timeout(
-            &lane.handle,
-            lease.dc_id,
-            request,
-            self.config.backend.reconnect_timeout,
-        )
-        .await;
-        if let Err(ref err) = res
-            && is_transport_404(err)
-        {
-            self.invalidate_rejected_key(
-                lease.dc_id,
-                separate_key,
-                key_before.as_deref().map(|k| &**k),
-                &lane,
-            )
-            .await;
-        } else if timed_out {
-            self.evict_lane(lease.dc_id, &lane).await;
-        }
-        res.map_err(ProtocolError::from_invocation_error)
+        self.invoke_on_lane(lease.dc_id, &lane, false, request)
+            .await
     }
 
     /// Invokes a CDN master-DC control/fallback RPC on the primary `dc_id` connection,
@@ -871,7 +841,7 @@ impl MediaLanePool {
                 &self.main,
                 dc_id,
                 request,
-                self.config.backend.reconnect_timeout,
+                self.config.reconnect_timeout,
             )
             .await
             .map_err(|e| tag_flood_dc(e, dc_id));
@@ -885,7 +855,7 @@ impl MediaLanePool {
             let primary_addr = self
                 .session
                 .dc_endpoint_table()
-                .primary_addr(dc_id, self.config.backend.use_ipv6)
+                .primary_addr(dc_id, self.config.use_ipv6)
                 .ok_or_else(|| {
                     ProtocolError::NotFound(format!("no primary endpoint for DC {dc_id}"))
                 })?;
@@ -924,23 +894,9 @@ impl MediaLanePool {
                     .to_string(),
             )
         })?;
-        let key_before = self.session.auth_key_snapshot(dc_id);
-        let (res, timed_out) = invoke_sender_raw_with_timeout(
-            &lane.handle,
-            dc_id,
-            request,
-            self.config.backend.reconnect_timeout,
-        )
-        .await;
-        if let Err(ref err) = res
-            && is_transport_404(err)
-        {
-            self.invalidate_rejected_key(dc_id, false, key_before.as_deref().map(|k| &**k), &lane)
-                .await;
-        } else if timed_out {
-            self.evict_primary_lane(dc_id, &lane).await;
-        }
-        res.map_err(|e| tag_flood_dc(ProtocolError::from_invocation_error(e), dc_id))
+        self.invoke_on_lane(dc_id, &lane, true, request)
+            .await
+            .map_err(|e| tag_flood_dc(e, dc_id))
     }
 
     pub(crate) async fn metrics(&self) -> MediaPoolMetrics {
@@ -1003,8 +959,7 @@ mod tests {
             ..BackendConfig::default()
         };
         let main = MainHandle::for_test(main_handle, Arc::clone(&session), backend_cfg.clone());
-        let cfg = MediaLaneConfig::new(&backend_cfg, None);
-        MediaLanePool::new(cfg, session, main, None)
+        MediaLanePool::new(backend_cfg, None, session, main, None)
     }
 
     #[tokio::test]

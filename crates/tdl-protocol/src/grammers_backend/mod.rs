@@ -24,7 +24,7 @@ use crate::auth::{
 use crate::cdn::{CdnClient, RsaPublicKeyEntry};
 use crate::error::ProtocolError;
 use crate::fileref::{fetch_messages, refresh_origin_media};
-use crate::lanes::{MediaLaneConfig, MediaLanePool};
+use crate::lanes::MediaLanePool;
 use crate::links::LinkTarget;
 use crate::ntp::query_ntp_offset_ms;
 use crate::proxy::ProxyConfig;
@@ -94,7 +94,7 @@ pub struct GrammersBackend {
     pub(super) cdn_client: CdnClient,
     pub(super) proxy_url: RwLock<Option<Zeroizing<String>>>,
     pub(super) test_dc_key: Option<Arc<RsaPublicKeyEntry>>,
-    pub(super) config_refresh_epoch: AtomicU64,
+    config_refresh_epoch: AtomicU64,
     pub(super) config_refresh_lock: tokio::sync::Mutex<()>,
     pub(super) missing_cdn_dcs: Mutex<HashSet<i32>>,
 }
@@ -149,7 +149,8 @@ impl GrammersBackend {
             spawn_main_connection(&session, &config, &config.proxy).await?;
         let main = MainHandle::new(main_conn, Arc::clone(&session), config.clone());
         let lane_pool = MediaLanePool::new(
-            MediaLaneConfig::new(&config, test_dc_key.clone()),
+            config.clone(),
+            test_dc_key.clone(),
             Arc::clone(&session),
             main.clone(),
             proxy_url.clone(),
@@ -211,7 +212,7 @@ impl GrammersBackend {
     }
 
     /// Runs `help.getConfig` while caller already holds `config_refresh_lock`.
-    pub(super) async fn refresh_dc_config_locked(&self) -> Result<DcEndpointTable, ProtocolError> {
+    async fn refresh_dc_config_locked(&self) -> Result<DcEndpointTable, ProtocolError> {
         let home_dc = self.session.home_dc_id();
         self.lane_pool.ensure_test_dc_auth_key(home_dc).await?;
         let tl::enums::Config::Config(cfg) = invoke_dc_with_timeout(
@@ -271,6 +272,18 @@ impl GrammersBackend {
     pub async fn import_auth(&self, dc_id: i32, auth: ExportedAuth) -> Result<(), ProtocolError> {
         self.ensure_dc_ready(dc_id).await?;
         import_authorization_rpc(&self.main, dc_id, auth, self.config.reconnect_timeout).await
+    }
+
+    fn auth_preauth_context<'a>(
+        &'a self,
+        proxy_url: &'a Option<Zeroizing<String>>,
+    ) -> AuthPreauthContext<'a> {
+        AuthPreauthContext {
+            proxy_url: proxy_url.as_deref().map(String::as_str),
+            test_dc_key: self.test_dc_key.as_ref(),
+            use_ipv6: self.config.use_ipv6,
+            reconnect_timeout: self.config.reconnect_timeout,
+        }
     }
 
     /// Gracefully shuts down the main connection, media lanes, CDN senders, and proxy bridge.
@@ -452,12 +465,7 @@ impl MtprotoBackend for GrammersBackend {
             self.config.api_id,
             api_hash,
             phone,
-            AuthPreauthContext {
-                proxy_url: proxy_url.as_deref().map(String::as_str),
-                test_dc_key: self.test_dc_key.as_ref(),
-                use_ipv6: self.config.use_ipv6,
-                reconnect_timeout: self.config.reconnect_timeout,
-            },
+            self.auth_preauth_context(&proxy_url),
         )
         .await
     }
@@ -533,12 +541,7 @@ impl MtprotoBackend for GrammersBackend {
             &self.session,
             dc_id,
             token,
-            AuthPreauthContext {
-                proxy_url: proxy_url.as_deref().map(String::as_str),
-                test_dc_key: self.test_dc_key.as_ref(),
-                use_ipv6: self.config.use_ipv6,
-                reconnect_timeout: self.config.reconnect_timeout,
-            },
+            self.auth_preauth_context(&proxy_url),
         )
         .await
     }

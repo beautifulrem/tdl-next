@@ -1,5 +1,3 @@
-use std::sync::atomic::Ordering;
-
 use async_trait::async_trait;
 use grammers_tl_types as tl;
 
@@ -117,7 +115,7 @@ impl MediaPool for GrammersBackend {
         self.ensure_home_ready()
             .await
             .map_err(|e| tag_flood_dc(e, home_dc))?;
-        let needs_refresh = || {
+        self.refresh_dc_config_if(|| {
             let cdn_missing = self
                 .session
                 .dc_endpoint_table()
@@ -134,31 +132,33 @@ impl MediaPool for GrammersBackend {
                     .has_dc_endpoint(master_dc_id, self.config.use_ipv6)
                     && master_dc_id != home_dc)
                 || cdn_missing
-        };
-        let seen_epoch = self.config_refresh_epoch.load(Ordering::Acquire);
-        let cdn_addr = if needs_refresh() {
+        })
+        .await
+        .map_err(|e| tag_flood_dc(e, home_dc))?;
+        let cdn_addr = self
+            .session
+            .dc_endpoint_table()
+            .cdn_addr(redirect.dc_id, self.config.use_ipv6);
+        if cdn_addr.is_none()
+            && !self
+                .missing_cdn_dcs
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .contains(&redirect.dc_id)
+        {
             let _guard = self.config_refresh_lock.lock().await;
-            if self.config_refresh_epoch.load(Ordering::Acquire) == seen_epoch && needs_refresh() {
-                self.refresh_dc_config_locked()
-                    .await
-                    .map_err(|e| tag_flood_dc(e, home_dc))?;
-            }
-            let addr = self
+            if self
                 .session
                 .dc_endpoint_table()
-                .cdn_addr(redirect.dc_id, self.config.use_ipv6);
-            if addr.is_none() {
+                .cdn_addr(redirect.dc_id, self.config.use_ipv6)
+                .is_none()
+            {
                 self.missing_cdn_dcs
                     .lock()
                     .unwrap_or_else(|p| p.into_inner())
                     .insert(redirect.dc_id);
             }
-            addr
-        } else {
-            self.session
-                .dc_endpoint_table()
-                .cdn_addr(redirect.dc_id, self.config.use_ipv6)
-        };
+        }
         self.cdn_client
             .fetch_cdn_chunk_with_fallback(
                 &self.main,
