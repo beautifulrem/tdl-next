@@ -456,7 +456,9 @@ impl TuiApp {
                 ..
             } => {
                 self.pool_telemetry = pool;
-                if doctor.is_some() || self.ntp_offset_ms.is_none() {
+                if let Some(probed) = doctor.as_ref().and_then(|d| d.ntp.probe_offset_ms) {
+                    self.ntp_offset_ms = Some(probed);
+                } else if self.ntp_offset_ms.is_none() {
                     self.ntp_offset_ms = ntp_offset_ms;
                 }
                 if let Some(rep) = doctor {
@@ -1609,6 +1611,22 @@ mod tests {
             error: Some("probe failed".to_string()),
         });
         assert_eq!(app.ntp_offset_ms, Some(-42));
+
+        // A diagnostics report whose SNTP probe errored (probe_offset_ms = None) must also
+        // preserve the previously probed offset instead of reverting to None or stale startup data.
+        let mut failed_probe_doctor = doctor.clone();
+        failed_probe_doctor.ntp.probe_offset_ms = None;
+        failed_probe_doctor.ntp.probe_error = Some("sntp timeout".to_string());
+        for fallback in [None, Some(150)] {
+            app.apply_worker_update(WorkerUpdate::NetworkDiagnosticsLoaded {
+                namespace: ns.clone(),
+                pool: tdl_engine::DcPoolTelemetry::default(),
+                ntp_offset_ms: fallback,
+                doctor: Some(failed_probe_doctor.clone()),
+                error: None,
+            });
+            assert_eq!(app.ntp_offset_ms, Some(-42));
+        }
 
         // A later successful diagnostics probe updates the offset again.
         let mut next_doctor = doctor;

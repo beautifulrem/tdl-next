@@ -130,6 +130,7 @@ fn draw_chats(frame: &mut Frame<'_>, app: &TuiApp, area: Rect) -> (Option<Rect>,
 
 fn media_empty_state(
     entry: Option<&ChatEntry>,
+    focused: bool,
     ticks: u64,
     w: usize,
     theme: &crate::theme::TuiTheme,
@@ -148,7 +149,8 @@ fn media_empty_state(
         return Some(("Couldn't load this chat.".to_string(), hint));
     }
     if !entry.loaded {
-        let hint = kit::key_hints(theme, &[("Enter", "load messages")], w).centered();
+        let load_key = if focused { "R" } else { "Enter" };
+        let hint = kit::key_hints(theme, &[(load_key, "load messages")], w).centered();
         return Some(("Not loaded yet.".to_string(), hint));
     }
     None
@@ -170,7 +172,7 @@ fn draw_media(frame: &mut Frame<'_>, app: &TuiApp, area: Rect) -> (Option<Rect>,
     };
     let w = usize::from(inner.width);
 
-    if let Some((headline, hint)) = media_empty_state(entry, app.ticks, w, theme) {
+    if let Some((headline, hint)) = media_empty_state(entry, focused, app.ticks, w, theme) {
         kit::empty_state(frame, inner, &app.fx, theme, &headline, hint);
         return (None, 0);
     }
@@ -244,4 +246,57 @@ fn draw_media(frame: &mut Frame<'_>, app: &TuiApp, area: Rect) -> (Option<Rect>,
     }
     .render(frame, list_area);
     (Some(rows), start)
+}
+
+#[cfg(test)]
+mod tests {
+    use tdl_protocol::{DialogSummary, PeerIdKind, PeerRefData};
+
+    use super::*;
+    use crate::config::TuiColorMode;
+    use crate::theme::TuiTheme;
+
+    #[test]
+    fn unloaded_media_hint_matches_active_pane_focus() {
+        let theme = TuiTheme::from_mode(TuiColorMode::Mono);
+        let entry = ChatEntry {
+            dialog: DialogSummary {
+                peer: PeerRefData {
+                    kind: PeerIdKind::Channel,
+                    id: 1,
+                    access_hash: None,
+                },
+                title: "News".to_string(),
+                username: None,
+                is_forum: false,
+                is_broadcast: true,
+                is_megagroup: false,
+                noforwards: false,
+            },
+            topics: Vec::new(),
+            messages: Vec::new(),
+            loaded: false,
+            loading: false,
+            error: None,
+        };
+
+        let (_, chats_focused) =
+            media_empty_state(Some(&entry), false, 0, 40, &theme).expect("unloaded empty state");
+        let chats_text: String = chats_focused
+            .spans
+            .iter()
+            .map(|s| s.content.as_ref())
+            .collect();
+        assert!(chats_text.contains("Enter"), "got {chats_text:?}");
+
+        let (_, media_focused) =
+            media_empty_state(Some(&entry), true, 0, 40, &theme).expect("unloaded empty state");
+        let media_text: String = media_focused
+            .spans
+            .iter()
+            .map(|s| s.content.as_ref())
+            .collect();
+        assert!(media_text.contains('R'), "got {media_text:?}");
+        assert!(!media_text.contains("Enter"), "got {media_text:?}");
+    }
 }

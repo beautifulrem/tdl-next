@@ -63,6 +63,9 @@ pub async fn run_tui_with_backend(
         .with_background(std::env::var("COLORFGBG").ok().as_deref());
     let mut guard = TerminalGuard::enter(config.mouse_enabled)?;
     let mut app = TuiApp::new(config.clone(), theme);
+    if app.active_view == TuiView::Chats {
+        app.dialogs_loading = true;
+    }
     let size = guard.terminal_mut().size()?;
     if config.animations {
         app.enable_effects();
