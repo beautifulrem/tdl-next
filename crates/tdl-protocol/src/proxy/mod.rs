@@ -164,13 +164,6 @@ impl ProxyConfig {
 
         let cfg = match parsed.scheme() {
             "socks5" | "socks5h" => {
-                if username.as_deref().is_some_and(|u| u.len() > 255)
-                    || password.as_deref().is_some_and(|p| p.len() > 255)
-                {
-                    return Err(ProtocolError::ProxyError(
-                        "SOCKS5 username and password must each be at most 255 bytes".to_string(),
-                    ));
-                }
                 let port = parsed.port().unwrap_or(1080);
                 Self::Socks5 {
                     host,
@@ -216,21 +209,81 @@ impl ProxyConfig {
                 )));
             }
         };
-        if matches!(
-            cfg,
-            Self::Socks5 { port: 0, .. } | Self::HttpConnect { port: 0, .. }
-        ) {
-            return Err(ProtocolError::ProxyError(
-                "proxy URL port must be in 1..=65535".to_string(),
-            ));
-        }
+        cfg.validate()?;
         Ok(cfg)
+    }
+
+    /// Validates proxy invariants: non-empty host without whitespace/controls, port in `1..=65535`,
+    /// SOCKS5 credential length limits (`<= 255` bytes), and strict TLS verification / server name
+    /// for HTTPS proxies.
+    pub fn validate(&self) -> Result<(), ProtocolError> {
+        match self {
+            Self::Direct => Ok(()),
+            Self::Socks5 {
+                host,
+                port,
+                username,
+                password,
+                ..
+            } => {
+                validate_proxy_host_port(host, *port)?;
+                if username.as_deref().is_some_and(|u| u.len() > 255)
+                    || password.as_deref().is_some_and(|p| p.len() > 255)
+                {
+                    return Err(ProtocolError::ProxyError(
+                        "SOCKS5 username and password must each be at most 255 bytes".to_string(),
+                    ));
+                }
+                Ok(())
+            }
+            Self::HttpConnect {
+                host,
+                port,
+                tls,
+                tls_verify,
+                ..
+            } => {
+                validate_proxy_host_port(host, *port)?;
+                if *tls {
+                    if !*tls_verify {
+                        return Err(ProtocolError::ProxyError(
+                            "disabling TLS verification for HTTPS proxy is forbidden".to_string(),
+                        ));
+                    }
+                    rustls::pki_types::ServerName::try_from(host.as_str()).map_err(|e| {
+                        ProtocolError::ProxyError(format!(
+                            "invalid HTTPS proxy TLS server name '{host}': {e}"
+                        ))
+                    })?;
+                }
+                Ok(())
+            }
+        }
     }
 
     /// Returns true if a proxy is configured (`!= Direct`).
     pub(crate) fn is_proxied(&self) -> bool {
         !matches!(self, Self::Direct)
     }
+}
+
+fn validate_proxy_host_port(host: &str, port: u16) -> Result<(), ProtocolError> {
+    if host.is_empty()
+        || host
+            .bytes()
+            .any(|b| b.is_ascii_control() || b.is_ascii_whitespace())
+    {
+        return Err(ProtocolError::ProxyError(
+            "proxy host must be non-empty and contain no whitespace or control characters"
+                .to_string(),
+        ));
+    }
+    if port == 0 {
+        return Err(ProtocolError::ProxyError(
+            "proxy port must be in 1..=65535".to_string(),
+        ));
+    }
+    Ok(())
 }
 
 /// Returns `true` when `raw`'s authority explicitly carries a numeric `:port`.
@@ -293,6 +346,7 @@ impl LoopbackSocksBridge {
                 "cannot start proxy bridge for ProxyConfig::Direct".to_string(),
             ));
         }
+        config.validate()?;
 
         let mut secret = Zeroizing::new([0u8; 32]);
         getrandom::fill(secret.as_mut())

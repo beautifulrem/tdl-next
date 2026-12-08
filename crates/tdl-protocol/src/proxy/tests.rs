@@ -392,3 +392,92 @@ async fn loopback_bridge_dials_upstream_socks5_with_single_sided_credentials() {
         srv.await.expect("upstream task");
     }
 }
+
+#[test]
+fn socks5_connect_request_encodes_valid_targets_and_rejects_malformed() {
+    use super::socks::encode_socks5_connect_request;
+
+    // Valid IPv4, IPv6, IPv4-mapped IPv6, and domain names.
+    assert_eq!(
+        encode_socks5_connect_request("127.0.0.1:443").expect("v4"),
+        vec![0x05, 0x01, 0x00, 0x01, 127, 0, 0, 1, 0x01, 0xbb]
+    );
+    let v6 = encode_socks5_connect_request("[2001:db8::1]:443").expect("v6");
+    assert_eq!(&v6[..4], &[0x05, 0x01, 0x00, 0x04]);
+    assert_eq!(v6.len(), 4 + 16 + 2);
+    let mapped = encode_socks5_connect_request("[::ffff:198.51.100.1]:443").expect("mapped");
+    assert_eq!(
+        mapped,
+        vec![0x05, 0x01, 0x00, 0x01, 198, 51, 100, 1, 0x01, 0xbb]
+    );
+    let dom = encode_socks5_connect_request("venus.web.telegram.org:443").expect("domain");
+    assert_eq!(&dom[..5], &[0x05, 0x01, 0x00, 0x03, 22]);
+
+    // Malformed / scoped / unbracketed IPv6 / signed port / invalid chars must fail closed.
+    let over_dom = format!("{}:443", "a".repeat(256));
+    for bad in [
+        "[fe80::1%eth0]:443",
+        "[fe80::1%2]:443",
+        "[127.0.0.1]:443",
+        "[example.com]:443",
+        "[::1::2]:443",
+        "::1:443",
+        "foo:bar:443",
+        "127.0.0.1:+443",
+        "example.com:+443",
+        "bad host:443",
+        "bad\thost:443",
+        "bad\r\nhost:443",
+        ":443",
+        "example.com:",
+        over_dom.as_str(),
+    ] {
+        assert!(
+            encode_socks5_connect_request(bad).is_err(),
+            "expected error for malformed target {bad:?}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn loopback_bridge_start_validates_programmatic_proxy_config() {
+    for bad in [
+        ProxyConfig::Socks5 {
+            host: String::new(),
+            port: 1080,
+            username: None,
+            password: None,
+            remote_dns: true,
+        },
+        ProxyConfig::Socks5 {
+            host: "127.0.0.1".to_string(),
+            port: 0,
+            username: None,
+            password: None,
+            remote_dns: true,
+        },
+        ProxyConfig::Socks5 {
+            host: "127.0.0.1".to_string(),
+            port: 1080,
+            username: Some("u".repeat(256)),
+            password: None,
+            remote_dns: true,
+        },
+        ProxyConfig::HttpConnect {
+            host: "[::1]".to_string(),
+            port: 443,
+            username: None,
+            password: None,
+            tls: true,
+            tls_verify: true,
+            custom_ca_pem: None,
+        },
+    ] {
+        assert!(
+            LoopbackSocksBridge::start_with_timeout(bad.clone(), None)
+                .await
+                .is_err(),
+            "bridge start must reject invalid config {bad:?}"
+        );
+    }
+}

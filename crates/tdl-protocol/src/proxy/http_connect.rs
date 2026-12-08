@@ -67,7 +67,9 @@ async fn dial_upstream_inner(
                             "local DNS returned no addresses for '{target_authority}'"
                         ))
                     })?;
-                addr.to_string()
+                // Strip any IPv6 scope_id/flowinfo so SocketAddr parses cleanly as ATYP=0x04
+                // instead of falling back to remote DNS or leaking local interface indices.
+                SocketAddr::new(addr.ip(), addr.port()).to_string()
             } else {
                 target_authority.to_string()
             };
@@ -149,6 +151,9 @@ where
         let raw_creds = Zeroizing::new(format!("{u}:{p}"));
         let creds =
             Zeroizing::new(base64::engine::general_purpose::STANDARD.encode(raw_creds.as_bytes()));
+        // Pre-reserve both header and terminator CRLFs before writing credentials so
+        // `Zeroizing<String>` never reallocates and frees an unzeroized heap copy.
+        req.reserve("Proxy-Authorization: Basic ".len() + creds.len() + 4);
         let _ = write!(
             &mut *req,
             "Proxy-Authorization: Basic {}\r\n",

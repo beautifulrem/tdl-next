@@ -534,34 +534,10 @@ impl AppConfig {
                 "data_dir must not be empty".to_string(),
             ));
         }
-        if matches!(
-            self.proxy,
-            ProxyConfig::Socks5 { port: 0, .. } | ProxyConfig::HttpConnect { port: 0, .. }
-        ) {
-            return Err(CoreError::InvalidConfig(
-                "proxy port must be in 1..=65535".to_string(),
-            ));
-        }
-        if let ProxyConfig::Socks5 {
-            username, password, ..
-        } = &self.proxy
-            && (username.as_deref().is_some_and(|u| u.len() > 255)
-                || password.as_deref().is_some_and(|p| p.len() > 255))
-        {
-            return Err(CoreError::InvalidConfig(
-                "SOCKS5 username and password must each be at most 255 bytes".to_string(),
-            ));
-        }
-        if let ProxyConfig::HttpConnect {
-            tls: true,
-            tls_verify: false,
-            ..
-        } = self.proxy
-        {
-            return Err(CoreError::InvalidConfig(
-                "disabling TLS verification for HTTPS proxy is forbidden".to_string(),
-            ));
-        }
+        self.proxy.validate().map_err(|err| match err {
+            tdl_protocol::ProtocolError::ProxyError(msg) => CoreError::InvalidConfig(msg),
+            other => CoreError::InvalidConfig(other.to_string()),
+        })?;
         for (name, value) in [
             ("threads", self.threads),
             ("limit", self.limit),

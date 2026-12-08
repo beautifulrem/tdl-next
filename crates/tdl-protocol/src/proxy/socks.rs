@@ -22,6 +22,7 @@ pub(super) async fn socks5_client_handshake(
     username: Option<&str>,
     password: Option<&str>,
 ) -> Result<(), ProtocolError> {
+    let connect_req = encode_socks5_connect_request(target_authority)?;
     let use_auth = username.is_some() || password.is_some();
     let user_bytes = username.unwrap_or("").as_bytes();
     let pass_bytes = password.unwrap_or("").as_bytes();
@@ -87,54 +88,8 @@ pub(super) async fn socks5_client_handshake(
         }
     }
 
-    let mut req = Vec::with_capacity(32);
-    req.extend_from_slice(&[0x05, 0x01, 0x00]);
-    if let Ok(addr) = target_authority.parse::<SocketAddr>() {
-        match addr {
-            SocketAddr::V4(v4) => {
-                req.push(0x01);
-                req.extend_from_slice(&v4.ip().octets());
-                req.extend_from_slice(&v4.port().to_be_bytes());
-            }
-            SocketAddr::V6(v6) => {
-                if let Some(v4) = v6.ip().to_ipv4_mapped() {
-                    req.push(0x01);
-                    req.extend_from_slice(&v4.octets());
-                } else {
-                    req.push(0x04);
-                    req.extend_from_slice(&v6.ip().octets());
-                }
-                req.extend_from_slice(&v6.port().to_be_bytes());
-            }
-        }
-    } else {
-        let (host, port_str) = if let Some(rest) = target_authority.strip_prefix('[') {
-            rest.split_once("]:")
-        } else {
-            target_authority.rsplit_once(':')
-        }
-        .ok_or_else(|| {
-            ProtocolError::ProxyError(format!("invalid SOCKS5 target '{target_authority}'"))
-        })?;
-        let port: u16 = port_str.parse().map_err(|_| {
-            ProtocolError::ProxyError(format!(
-                "invalid SOCKS5 target port in '{target_authority}'"
-            ))
-        })?;
-        let host_bytes = host.as_bytes();
-        if host_bytes.is_empty() || host_bytes.len() > 255 {
-            return Err(ProtocolError::ProxyError(format!(
-                "invalid SOCKS5 target host length in '{target_authority}'"
-            )));
-        }
-        req.push(0x03);
-        req.push(host_bytes.len() as u8);
-        req.extend_from_slice(host_bytes);
-        req.extend_from_slice(&port.to_be_bytes());
-    }
-
     stream
-        .write_all(&req)
+        .write_all(&connect_req)
         .await
         .map_err(|e| ProtocolError::ProxyError(format!("SOCKS5 CONNECT write failed: {e}")))?;
     let mut rep = [0u8; 4];
@@ -175,6 +130,92 @@ pub(super) async fn socks5_client_handshake(
         .await
         .map_err(|e| ProtocolError::ProxyError(format!("SOCKS5 bind addr read failed: {e}")))?;
     Ok(())
+}
+
+pub(super) fn encode_socks5_connect_request(
+    target_authority: &str,
+) -> Result<Vec<u8>, ProtocolError> {
+    let mut req = Vec::with_capacity(32);
+    req.extend_from_slice(&[0x05, 0x01, 0x00]);
+    if let Ok(addr) = target_authority.parse::<SocketAddr>() {
+        match addr {
+            SocketAddr::V4(v4) => {
+                req.push(0x01);
+                req.extend_from_slice(&v4.ip().octets());
+                req.extend_from_slice(&v4.port().to_be_bytes());
+            }
+            SocketAddr::V6(v6) => {
+                if v6.scope_id() != 0 {
+                    return Err(ProtocolError::ProxyError(format!(
+                        "scoped IPv6 target '{target_authority}' is not supported by SOCKS5"
+                    )));
+                }
+                if let Some(v4) = v6.ip().to_ipv4_mapped() {
+                    req.push(0x01);
+                    req.extend_from_slice(&v4.octets());
+                } else {
+                    req.push(0x04);
+                    req.extend_from_slice(&v6.ip().octets());
+                }
+                req.extend_from_slice(&v6.port().to_be_bytes());
+            }
+        }
+        return Ok(req);
+    }
+
+    if target_authority.starts_with('[') {
+        return Err(ProtocolError::ProxyError(format!(
+            "invalid bracketed SOCKS5 target '{target_authority}'"
+        )));
+    }
+    let (host, port_str) = target_authority.rsplit_once(':').ok_or_else(|| {
+        ProtocolError::ProxyError(format!("invalid SOCKS5 target '{target_authority}'"))
+    })?;
+    if port_str.is_empty() || !port_str.bytes().all(|b| b.is_ascii_digit()) {
+        return Err(ProtocolError::ProxyError(format!(
+            "invalid SOCKS5 target port in '{target_authority}'"
+        )));
+    }
+    let port: u16 = port_str.parse().map_err(|_| {
+        ProtocolError::ProxyError(format!(
+            "invalid SOCKS5 target port in '{target_authority}'"
+        ))
+    })?;
+    let host_bytes = host.as_bytes();
+    if host_bytes.is_empty()
+        || host_bytes.len() > 255
+        || host_bytes.iter().any(|&b| {
+            b.is_ascii_control() || b.is_ascii_whitespace() || matches!(b, b':' | b'[' | b']')
+        })
+    {
+        return Err(ProtocolError::ProxyError(format!(
+            "invalid SOCKS5 target host in '{target_authority}'"
+        )));
+    }
+    if let Ok(ip) = host.parse::<IpAddr>() {
+        match ip {
+            IpAddr::V4(v4) => {
+                req.push(0x01);
+                req.extend_from_slice(&v4.octets());
+            }
+            IpAddr::V6(v6) => {
+                if let Some(v4) = v6.to_ipv4_mapped() {
+                    req.push(0x01);
+                    req.extend_from_slice(&v4.octets());
+                } else {
+                    req.push(0x04);
+                    req.extend_from_slice(&v6.octets());
+                }
+            }
+        }
+        req.extend_from_slice(&port.to_be_bytes());
+        return Ok(req);
+    }
+    req.push(0x03);
+    req.push(host_bytes.len() as u8);
+    req.extend_from_slice(host_bytes);
+    req.extend_from_slice(&port.to_be_bytes());
+    Ok(req)
 }
 
 pub(super) async fn handle_socks5_client(
@@ -355,9 +396,11 @@ async fn read_socks5_target(client: &mut TcpStream) -> Result<String, ProtocolEr
             let domain_str = String::from_utf8(domain)
                 .map_err(|e| ProtocolError::ProxyError(format!("invalid domain: {e}")))?;
             if domain_str.is_empty()
-                || domain_str
-                    .bytes()
-                    .any(|b| b.is_ascii_control() || b == b' ')
+                || domain_str.bytes().any(|b| {
+                    b.is_ascii_control()
+                        || b.is_ascii_whitespace()
+                        || matches!(b, b':' | b'[' | b']')
+                })
             {
                 return Err(ProtocolError::ProxyError(
                     "invalid SOCKS5 target domain".to_string(),
