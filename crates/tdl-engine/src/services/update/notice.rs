@@ -116,17 +116,28 @@ impl NoticeState {
                 ));
             }
             Ok(meta) if meta.is_dir() => {}
-            Ok(_) => return Ok(()),
+            Ok(_) => {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    format!(
+                        "notice directory '{}' exists and is not a directory",
+                        dir.display()
+                    ),
+                ));
+            }
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
             Err(e) => return Err(e),
         }
-        if let Ok(meta) = std::fs::symlink_metadata(path)
-            && (meta.file_type().is_symlink() || !meta.is_file())
-        {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::InvalidInput,
-                format!("refusing non-regular notice file '{}'", path.display()),
-            ));
+        match std::fs::symlink_metadata(path) {
+            Ok(meta) if meta.file_type().is_symlink() || !meta.is_file() => {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    format!("refusing non-regular notice file '{}'", path.display()),
+                ));
+            }
+            Ok(_) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e),
         }
         let bytes = serde_json::to_vec_pretty(self).map_err(std::io::Error::other)?;
         // A cache, so no fsync: a lost write only means one more check.
@@ -740,5 +751,16 @@ mod tests {
             dir_notifier.set_enabled(false),
             Err(EngineError::UnsafePath(_))
         ));
+
+        // A regular file where the notice parent directory should be must fail instead of returning Ok(()).
+        let file_as_dir = tmp.path().join("not_a_dir");
+        std::fs::write(&file_as_dir, b"x").expect("write file_as_dir");
+        assert_eq!(
+            state
+                .save(&file_as_dir.join(NOTICE_STATE_FILE))
+                .expect_err("non-dir parent")
+                .kind(),
+            std::io::ErrorKind::InvalidInput
+        );
     }
 }

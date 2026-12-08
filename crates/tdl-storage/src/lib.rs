@@ -22,7 +22,7 @@ pub use backup::{
 };
 pub use error::StorageError;
 pub use fs_sec::{
-    reject_symlink_entry, strip_trailing_for_lstat, validate_file_target_path,
+    ensure_secure_dir, reject_symlink_entry, strip_trailing_for_lstat, validate_file_target_path,
     verify_strict_existing_file,
 };
 pub use handle::StorageHandle;

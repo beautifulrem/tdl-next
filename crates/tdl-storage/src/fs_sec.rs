@@ -107,7 +107,7 @@ pub fn reject_symlink_entry(path: &Path) -> Result<(), StorageError> {
 }
 
 /// Ensures `dir` exists as a non-symlink directory with strict `0o700` permissions on Unix.
-pub(crate) fn ensure_secure_dir(dir: &Path) -> Result<(), StorageError> {
+pub fn ensure_secure_dir(dir: &Path) -> Result<(), StorageError> {
     let dir = strip_trailing_for_lstat(dir);
     reject_symlink_entry(dir)?;
     let io_err = |e: std::io::Error| {

@@ -567,11 +567,11 @@ async fn clone_media_via_staging(
     cancel: &CancelToken,
 ) -> Result<(), EngineError> {
     // Protected or re-upload fallback: stage inside `config.app.data_dir/staging` with RAII Drop cleanup.
-    let staging_root = engine.config().app.data_dir.join("staging");
-    let staging = tokio::task::spawn_blocking(move || {
-        let staging_error =
-            |e| EngineError::from_io_with_path(staging_root.display().to_string(), e);
-        std::fs::create_dir_all(&staging_root).map_err(staging_error)?;
+    let data_dir = engine.config().app.data_dir.clone();
+    let staging_root = data_dir.join("staging");
+    let staging = tokio::task::spawn_blocking(move || -> Result<tempfile::TempDir, EngineError> {
+        tdl_storage::ensure_secure_dir(&data_dir)?;
+        tdl_storage::ensure_secure_dir(&staging_root)?;
         let mut builder = tempfile::Builder::new();
         builder.prefix("clone_");
         #[cfg(unix)]
@@ -579,7 +579,9 @@ async fn clone_media_via_staging(
             use std::os::unix::fs::PermissionsExt as _;
             builder.permissions(std::fs::Permissions::from_mode(0o700));
         }
-        builder.tempdir_in(&staging_root).map_err(staging_error)
+        builder
+            .tempdir_in(&staging_root)
+            .map_err(|e| EngineError::from_io_with_path(staging_root.display().to_string(), e))
     })
     .await
     .map_err(|e| EngineError::Io(format!("create clone staging dir task panicked: {e}")))??;
