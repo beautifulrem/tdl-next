@@ -115,7 +115,7 @@ async fn prompt_tty_raw(
             err.write_all(prompt_owned.as_bytes())?;
             err.flush()?;
         }
-        let mut buf = Zeroizing::new(String::new());
+        let mut buf = Zeroizing::new(String::with_capacity(256));
         loop {
             let key = match next_tty_key(&cancel_token) {
                 Ok(TtyKey::Cancelled) => {
@@ -204,7 +204,7 @@ async fn prompt_non_tty_line(
         .name(thread_name.to_string())
         .spawn(move || {
             let res = (|| -> Result<PromptLine, CliError> {
-                let mut buf = Zeroizing::new(String::new());
+                let mut buf = Zeroizing::new(String::with_capacity(256));
                 if io::stdin().lock().read_line(&mut buf)? == 0 {
                     let mut err = io::stderr().lock();
                     let _ = err.write_all(b"\n");

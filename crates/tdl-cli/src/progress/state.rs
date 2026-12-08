@@ -226,17 +226,7 @@ impl InlineProgressState {
         if let Some(snap) = self.tasks.get_mut(&task_id) {
             snap.state = to;
             snap.updated_at_ms = at_ms;
-            if to == TransferState::Completed {
-                if snap.total_bytes > 0 {
-                    snap.bytes_done = snap.total_bytes;
-                } else if snap.bytes_done > 0 {
-                    snap.total_bytes = snap.bytes_done;
-                }
-            }
-            if to != TransferState::Running {
-                snap.bytes_per_sec = 0;
-                snap.eta_seconds = None;
-            }
+            normalize_snapshot(snap);
         }
         let name = self
             .labels
@@ -269,10 +259,32 @@ impl InlineProgressState {
     }
 
     pub fn reconcile_snapshot(&mut self, tasks: Vec<TaskProgressSnapshot>, pool: DcPoolTelemetry) {
-        for snap in tasks {
+        for mut snap in tasks {
+            normalize_snapshot(&mut snap);
+            if self
+                .tasks
+                .get(&snap.task_id)
+                .is_some_and(|existing| existing.updated_at_ms > snap.updated_at_ms)
+            {
+                continue;
+            }
             self.tasks.insert(snap.task_id, snap);
         }
         self.pool = pool;
+    }
+}
+
+fn normalize_snapshot(snap: &mut TaskProgressSnapshot) {
+    if snap.state == TransferState::Completed {
+        if snap.total_bytes > 0 {
+            snap.bytes_done = snap.total_bytes;
+        } else if snap.bytes_done > 0 {
+            snap.total_bytes = snap.bytes_done;
+        }
+    }
+    if snap.state != TransferState::Running {
+        snap.bytes_per_sec = 0;
+        snap.eta_seconds = None;
     }
 }
 
@@ -372,5 +384,48 @@ mod tests {
         assert_eq!(log.kind, LogKind::Done);
         assert_eq!(log.detail.as_deref(), Some("4.00 KB"));
         assert_eq!(state.tasks[&tid].total_bytes, 4096);
+
+        // Stale snapshot (updated_at_ms=150 < 200) must not overwrite newer completed state,
+        // while a non-Running snapshot clears stale speed/ETA and backfills unknown completed size.
+        let tid_wait = TransferId::new();
+        state.reconcile_snapshot(
+            vec![
+                TaskProgressSnapshot {
+                    task_id: tid,
+                    namespace: tdl_core::Namespace::default(),
+                    kind: tdl_core::TransferKind::Download,
+                    state: TransferState::Running,
+                    bytes_done: 1024,
+                    total_bytes: 0,
+                    chunks_done: 1,
+                    total_chunks: 1,
+                    bytes_per_sec: 1024,
+                    eta_seconds: Some(3),
+                    active_workers: 1,
+                    target_workers: 1,
+                    updated_at_ms: 150,
+                },
+                TaskProgressSnapshot {
+                    task_id: tid_wait,
+                    namespace: tdl_core::Namespace::default(),
+                    kind: tdl_core::TransferKind::Download,
+                    state: TransferState::WaitingRateLimit,
+                    bytes_done: 512,
+                    total_bytes: 2048,
+                    chunks_done: 1,
+                    total_chunks: 4,
+                    bytes_per_sec: 5000,
+                    eta_seconds: Some(9),
+                    active_workers: 2,
+                    target_workers: 2,
+                    updated_at_ms: 250,
+                },
+            ],
+            DcPoolTelemetry::default(),
+        );
+        assert_eq!(state.tasks[&tid].state, TransferState::Completed);
+        assert_eq!(state.tasks[&tid].total_bytes, 4096);
+        assert_eq!(state.tasks[&tid_wait].bytes_per_sec, 0);
+        assert_eq!(state.tasks[&tid_wait].eta_seconds, None);
     }
 }

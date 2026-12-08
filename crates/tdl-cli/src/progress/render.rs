@@ -394,8 +394,9 @@ fn task_row(label: &str, snap: &TaskProgressSnapshot, width: usize, frame: u64) 
         suffix.push(&format!("  {rate:>11}"), Some(Ink::Dim));
     }
     if width >= 56 {
-        let eta = snap
-            .eta_seconds
+        let eta = (snap.state == TransferState::Running)
+            .then_some(snap.eta_seconds)
+            .flatten()
             .map(format_duration_secs)
             .unwrap_or_default();
         suffix.push(&format!("  {eta:>7}"), Some(Ink::Dim));
