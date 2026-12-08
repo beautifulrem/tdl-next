@@ -12,16 +12,7 @@ use crate::error::EngineError;
 pub use writer::BoundedDiskWriter;
 pub(crate) use writer::StagingOpenMode;
 
-/// Trims trailing separators and trailing `/.` components so POSIX `lstat` inspects the
-/// symlink entry itself instead of dereferencing through a trailing slash.
-pub(crate) fn strip_trailing_for_lstat(path: &Path) -> &Path {
-    let normalized = path.components().as_path();
-    if normalized.as_os_str().is_empty() {
-        path
-    } else {
-        normalized
-    }
-}
+pub(crate) use tdl_storage::strip_trailing_for_lstat;
 
 /// Verifies `path` is a regular non-symlink file, opens it for reading, and re-verifies the
 /// opened descriptor (`is_file` and Unix `(dev, ino)`) to fail closed on symlink swaps.

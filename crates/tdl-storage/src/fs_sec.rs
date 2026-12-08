@@ -11,13 +11,27 @@ use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsE
 
 /// Trims trailing separators and trailing `/.` components so POSIX `lstat` inspects the
 /// symlink entry itself instead of dereferencing through a trailing slash.
-fn strip_trailing_for_lstat(path: &Path) -> &Path {
+pub fn strip_trailing_for_lstat(path: &Path) -> &Path {
     let normalized = path.components().as_path();
     if normalized.as_os_str().is_empty() {
         path
     } else {
         normalized
     }
+}
+
+/// Validates that `target` names a concrete file path (not empty, root, `.`/`..`, trailing
+/// directory syntax like `foo/` or `foo/.`, or an existing symlink).
+pub fn validate_file_target_path(target: &Path) -> Result<(), StorageError> {
+    if target.file_name().is_none()
+        || strip_trailing_for_lstat(target).as_os_str() != target.as_os_str()
+    {
+        return Err(StorageError::UnsafePath(format!(
+            "target path '{}' does not name a regular file",
+            target.display()
+        )));
+    }
+    reject_symlink_entry(target)
 }
 
 #[cfg(not(windows))]
@@ -310,6 +324,7 @@ pub(crate) fn atomic_write_secure_noclobber(
 /// file permissions without modifying parent directory permissions or rejecting ancestor symlinks
 /// (such as `/tmp` on macOS). Symlinks at `target` itself are still rejected.
 pub(crate) fn atomic_write_user_file(target: &Path, bytes: &[u8]) -> Result<(), StorageError> {
+    validate_file_target_path(target)?;
     let parent = parent_dir_or_dot(target)?;
     std::fs::create_dir_all(parent).map_err(|e| {
         StorageError::Io(format!(
@@ -325,6 +340,7 @@ fn atomic_write_secure_inner(
     bytes: &[u8],
     noclobber: bool,
 ) -> Result<bool, StorageError> {
+    validate_file_target_path(target)?;
     let parent = parent_dir_or_dot(target)?;
     ensure_secure_dir(parent)?;
     write_and_persist_atomic(parent, target, bytes, noclobber)
@@ -488,5 +504,36 @@ mod tests {
             open_regular_file_verified(&file_b, &meta_a),
             Err(StorageError::UnsafePath(_))
         ));
+    }
+
+    #[test]
+    fn atomic_write_user_file_rejects_invalid_targets_before_creating_parents() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let missing_parent = tmp.path().join("should_not_be_created");
+        let trailing_slash =
+            PathBuf::from(format!("{}/", missing_parent.join("out.bin").display()));
+        let trailing_dot = missing_parent.join("out.bin").join(".");
+        let missing_name = missing_parent.join("..");
+
+        for bad in [
+            trailing_slash.as_path(),
+            trailing_dot.as_path(),
+            missing_name.as_path(),
+            Path::new(""),
+            Path::new("/"),
+        ] {
+            assert!(
+                matches!(
+                    atomic_write_user_file(bad, b"data"),
+                    Err(StorageError::UnsafePath(_))
+                ),
+                "expected UnsafePath for {}",
+                bad.display()
+            );
+        }
+        assert!(
+            !missing_parent.exists(),
+            "parent directory must not be created when target path is invalid"
+        );
     }
 }

@@ -92,12 +92,33 @@ impl NoticeState {
     /// Writes the state to `path` atomically. The data directory is never created here: a
     /// missing directory means `tdln` has not been set up, and the write is skipped.
     pub fn save(&self, path: &Path) -> std::io::Result<()> {
+        if path.file_name().is_none()
+            || crate::disk::strip_trailing_for_lstat(path).as_os_str() != path.as_os_str()
+        {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                format!(
+                    "notice path '{}' does not name a regular file",
+                    path.display()
+                ),
+            ));
+        }
         let dir = path
             .parent()
             .filter(|d| !d.as_os_str().is_empty())
             .unwrap_or_else(|| Path::new("."));
-        if !dir.is_dir() {
-            return Ok(());
+        let dir = crate::disk::strip_trailing_for_lstat(dir);
+        match std::fs::symlink_metadata(dir) {
+            Ok(meta) if meta.file_type().is_symlink() => {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    format!("refusing symlink notice directory '{}'", dir.display()),
+                ));
+            }
+            Ok(meta) if meta.is_dir() => {}
+            Ok(_) => return Ok(()),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            Err(e) => return Err(e),
         }
         if std::fs::symlink_metadata(path).is_ok_and(|m| m.file_type().is_symlink()) {
             return Err(std::io::Error::new(
@@ -391,8 +412,25 @@ impl UpdateNotifier {
 
 /// Creates `dir` (owner-only on Unix, like the rest of the data directory) when missing.
 fn ensure_private_dir(dir: &Path) -> Result<(), EngineError> {
-    if dir.is_dir() {
-        return Ok(());
+    let dir = crate::disk::strip_trailing_for_lstat(dir);
+    match std::fs::symlink_metadata(dir) {
+        Ok(meta) if meta.file_type().is_symlink() => {
+            return Err(EngineError::UnsafePath(format!(
+                "refusing symlink data directory '{}'",
+                dir.display()
+            )));
+        }
+        Ok(meta) if meta.is_dir() => return Ok(()),
+        Ok(_) => {
+            return Err(EngineError::UnsafePath(format!(
+                "data directory '{}' exists and is not a directory",
+                dir.display()
+            )));
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => {
+            return Err(EngineError::from_io_with_path(dir.display().to_string(), e));
+        }
     }
     let mut builder = std::fs::DirBuilder::new();
     builder.recursive(true);
@@ -612,5 +650,51 @@ mod tests {
         assert!(!container.applies());
         assert!(container.pending().is_none());
         assert!(!container.check_due());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn save_and_set_enabled_reject_symlinks_and_trailing_slashes() {
+        use std::os::unix::fs::symlink;
+
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let real_dir = tmp.path().join("real");
+        std::fs::create_dir(&real_dir).expect("mkdir");
+        let sym_dir = tmp.path().join("sym_data");
+        symlink(&real_dir, &sym_dir).expect("symlink dir");
+
+        let state = cached("0.1.8");
+        let via_sym_dir = sym_dir.join(NOTICE_STATE_FILE);
+        assert_eq!(
+            state.save(&via_sym_dir).expect_err("symlinked dir").kind(),
+            std::io::ErrorKind::InvalidInput
+        );
+        assert!(!real_dir.join(NOTICE_STATE_FILE).exists());
+
+        let trailing_slash =
+            PathBuf::from(format!("{}/", real_dir.join(NOTICE_STATE_FILE).display()));
+        let trailing_dot = real_dir.join(NOTICE_STATE_FILE).join(".");
+        for bad in [&trailing_slash, &trailing_dot] {
+            assert_eq!(
+                state.save(bad).expect_err("invalid target").kind(),
+                std::io::ErrorKind::InvalidInput
+            );
+        }
+
+        let sym_dir_slash = PathBuf::from(format!("{}/", sym_dir.display()));
+        for bad_dir in [&sym_dir, &sym_dir_slash] {
+            let notifier = UpdateNotifier::new(
+                AppConfig {
+                    data_dir: bad_dir.clone(),
+                    ..AppConfig::default()
+                },
+                "0.1.6",
+                InstallChannel::Standalone,
+            );
+            assert!(matches!(
+                notifier.set_enabled(false),
+                Err(EngineError::UnsafePath(_))
+            ));
+        }
     }
 }

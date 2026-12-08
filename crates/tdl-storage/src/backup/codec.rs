@@ -6,7 +6,10 @@ use zeroize::Zeroizing;
 
 use super::{BackupManager, BackupOptions, NamespaceBackupBundle};
 use crate::error::StorageError;
-use crate::fs_sec::{atomic_write_user_file, open_regular_file_verified, symlink_metadata_stable};
+use crate::fs_sec::{
+    atomic_write_user_file, open_regular_file_verified, symlink_metadata_stable,
+    validate_file_target_path,
+};
 use crate::secrets::{aead_open_chacha20, aead_seal_chacha20, derive_argon2_key, fill_random};
 
 /// Native backup JSON bundle format version.
@@ -108,6 +111,7 @@ impl BackupManager {
         dst: &Path,
         options: &BackupOptions,
     ) -> Result<(), StorageError> {
+        validate_file_target_path(dst)?;
         let json = Zeroizing::new(Self::encode_bundle_json(bundle)?);
         if json.len() > MAX_BACKUP_UNCOMPRESSED_BYTES {
             return Err(StorageError::BackupTooLarge {

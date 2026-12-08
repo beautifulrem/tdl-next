@@ -6,12 +6,7 @@ use tempfile::{Builder, TempPath};
 use crate::error::EngineError;
 
 pub(super) fn open_atomic_json_part(output: &Path) -> Result<(File, TempPath), EngineError> {
-    if output.file_name().is_none() {
-        return Err(EngineError::UnsafePath(
-            "output path missing file name".to_string(),
-        ));
-    }
-    tdl_storage::reject_symlink_entry(output)?;
+    tdl_storage::validate_file_target_path(output)?;
     let dir = output
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
@@ -73,6 +68,26 @@ mod tests {
         finalize_atomic_json_file(file, part, &output).expect_err("cannot replace directory");
         assert!(output.is_dir());
         assert!(!stage.exists());
+    }
+
+    #[test]
+    fn open_atomic_json_part_rejects_trailing_slash_and_dot_before_creating_parent() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let missing_parent = dir.path().join("nested");
+        let trailing_slash =
+            std::path::PathBuf::from(format!("{}/", missing_parent.join("out.json").display()));
+        let trailing_dot = missing_parent.join("out.json").join(".");
+        for bad in [&trailing_slash, &trailing_dot] {
+            assert!(
+                matches!(open_atomic_json_part(bad), Err(EngineError::UnsafePath(_))),
+                "expected UnsafePath for {}",
+                bad.display()
+            );
+        }
+        assert!(
+            !missing_parent.exists(),
+            "parent dir must not be created for invalid output path"
+        );
     }
 
     #[cfg(unix)]

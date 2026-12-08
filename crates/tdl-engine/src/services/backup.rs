@@ -4,7 +4,7 @@ use std::path::{Path, PathBuf};
 use serde::{Deserialize, Serialize};
 use tdl_storage::{
     BackupManager, BackupOptions as StorageBackupOptions, MAX_BACKUP_UNCOMPRESSED_BYTES,
-    RecoverReport, reject_symlink_entry,
+    RecoverReport, reject_symlink_entry, validate_file_target_path,
 };
 use zeroize::Zeroizing;
 
@@ -69,13 +69,7 @@ pub(crate) async fn backup(
     };
 
     let resolved_dst = tokio::task::spawn_blocking(move || -> Result<PathBuf, EngineError> {
-        let mut dst = resolve_backup_dst(&raw_dst)?;
-        reject_symlink_entry(&dst)?;
-        if dst.is_dir() {
-            dst = dst.join(default_backup_filename(encrypted));
-            reject_symlink_entry(&dst)?;
-        }
-        Ok(dst)
+        resolve_and_validate_backup_dst(&raw_dst, encrypted)
     })
     .await
     .map_err(|e| EngineError::Io(format!("resolve backup path task panicked: {e}")))??;
@@ -126,6 +120,16 @@ pub(crate) async fn recover(
         BackupManager::import_bundle(engine.storage(), engine.secrets(), &bundle, now_unix_ms())
             .await?,
     )
+}
+
+fn resolve_and_validate_backup_dst(raw: &Path, encrypted: bool) -> Result<PathBuf, EngineError> {
+    let mut dst = resolve_backup_dst(raw)?;
+    reject_symlink_entry(&dst)?;
+    if dst.is_dir() {
+        dst = dst.join(default_backup_filename(encrypted));
+    }
+    validate_file_target_path(&dst)?;
+    Ok(dst)
 }
 
 fn resolve_backup_dst(raw: &Path) -> Result<PathBuf, EngineError> {
@@ -181,7 +185,11 @@ fn format_utc_backup_stamp(unix_secs: u64) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::format_utc_backup_stamp;
+    use std::path::PathBuf;
+
+    use crate::error::EngineError;
+
+    use super::{format_utc_backup_stamp, resolve_and_validate_backup_dst};
 
     #[test]
     fn utc_backup_stamp_formats_epoch_and_leap_boundaries() {
@@ -202,5 +210,28 @@ mod tests {
             format_utc_backup_stamp(4_107_542_400),
             "2100-03-01-00_00_00"
         );
+    }
+
+    #[test]
+    fn resolve_backup_dst_rejects_trailing_slash_on_missing_path_but_accepts_existing_dir() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let existing_dir_slash = PathBuf::from(format!("{}/", tmp.path().display()));
+        let resolved =
+            resolve_and_validate_backup_dst(&existing_dir_slash, false).expect("existing dir");
+        assert_eq!(resolved.parent(), Some(tmp.path()));
+
+        let missing_dir_slash = PathBuf::from(format!("{}/", tmp.path().join("absent").display()));
+        let missing_dir_dot = tmp.path().join("absent").join(".");
+        let missing_parent_ref = tmp.path().join("absent").join("..");
+        for bad in [&missing_dir_slash, &missing_dir_dot, &missing_parent_ref] {
+            assert!(
+                matches!(
+                    resolve_and_validate_backup_dst(bad, true),
+                    Err(EngineError::UnsafePath(_))
+                ),
+                "expected UnsafePath for {}",
+                bad.display()
+            );
+        }
     }
 }

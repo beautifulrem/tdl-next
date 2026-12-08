@@ -21,7 +21,10 @@ pub use backup::{
     NamespaceBackupBundle, NamespaceBackupEntry, RecoverReport, has_encrypted_backup_magic,
 };
 pub use error::StorageError;
-pub use fs_sec::{reject_symlink_entry, verify_strict_existing_file};
+pub use fs_sec::{
+    reject_symlink_entry, strip_trailing_for_lstat, validate_file_target_path,
+    verify_strict_existing_file,
+};
 pub use handle::StorageHandle;
 pub use migrations::LATEST_SCHEMA_VERSION;
 pub use models::{
