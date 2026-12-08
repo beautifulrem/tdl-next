@@ -332,10 +332,13 @@ def run_self_test() -> None:
                 shutil.copytree(out_dir / spec.pkg_name, nm / spec.pkg_name)
             sys_os = platform.system().lower()
             if sys_os in ("darwin", "linux"):
+                clean_env = {k: v for k, v in os.environ.items() if k != "TDLN_BINARY_PATH"}
                 proc = subprocess.run(
                     ["node", str(out_dir / "tdl-next" / "bin" / "tdln.js"), "version", "--json"],
+                    env=clean_env,
                     capture_output=True,
                     text=True,
+                    timeout=10,
                     check=True,
                 )
                 parsed = json.loads(proc.stdout)

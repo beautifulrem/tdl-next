@@ -227,6 +227,9 @@ def reassemble_uploaded_parts(cluster: MultiDcMockCluster, file_id: int) -> byte
     return b"".join(parts[idx] for idx in sorted_indices)
 
 
+_NO_PROXY_OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+
+
 def http_request(
     url: str,
     *,
@@ -236,7 +239,7 @@ def http_request(
     """Perform an HTTP GET request returning ``(status, lowercased_headers, body)`` without raising on 4xx/5xx."""
     req = urllib.request.Request(url, headers=dict(headers or {}), method="GET")
     try:
-        with urllib.request.urlopen(req, timeout=timeout) as resp:
+        with _NO_PROXY_OPENER.open(req, timeout=timeout) as resp:
             resp_headers = {k.lower(): v for k, v in resp.headers.items()}
             return int(resp.status), resp_headers, resp.read()
     except urllib.error.HTTPError as exc:

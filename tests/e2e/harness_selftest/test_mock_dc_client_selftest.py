@@ -385,27 +385,26 @@ def test_net_ntp_and_update_ed25519_endpoints() -> None:
         assert 358.0 <= (tx_sec - NTP_EPOCH_OFFSET - time.time()) <= 362.0
         assert len(ntp.requests_received) == 1
 
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
     payload = b"#!/bin/sh\necho tdln-v9.9.9\n"
     with MockUpdateServer(tag_name="v9.9.9", payload_bytes=payload) as plain_srv:
         with pytest.raises(urllib.error.HTTPError) as exc_info:
-            urllib.request.urlopen(
-                f"{plain_srv.base_url}/downloads/tdln_checksums.txt.sig", timeout=5
-            )
+            opener.open(f"{plain_srv.base_url}/downloads/tdln_checksums.txt.sig", timeout=5)
         assert exc_info.value.code == 404
 
     with MockUpdateServer(
         tag_name="v9.9.9", payload_bytes=payload, include_signature=True
     ) as sig_srv:
-        with urllib.request.urlopen(
+        with opener.open(
             f"{sig_srv.base_url}/repos/beautifulrem/tdl-next/releases/latest", timeout=5
         ) as r_meta:
             meta = json.loads(r_meta.read().decode("utf-8"))
         assets = {a["name"]: a["browser_download_url"] for a in meta["assets"]}
-        with urllib.request.urlopen(assets["tdln_MacOS_arm64.tar.gz"], timeout=5) as r_tar:
+        with opener.open(assets["tdln_MacOS_arm64.tar.gz"], timeout=5) as r_tar:
             tar_bytes = r_tar.read()
-        with urllib.request.urlopen(assets["tdln_checksums.txt"], timeout=5) as r_cs:
+        with opener.open(assets["tdln_checksums.txt"], timeout=5) as r_cs:
             cs_bytes = r_cs.read()
-        with urllib.request.urlopen(assets["tdln_checksums.txt.sig"], timeout=5) as r_sig:
+        with opener.open(assets["tdln_checksums.txt.sig"], timeout=5) as r_sig:
             sig_bytes = r_sig.read()
 
         expected_sha = {
@@ -425,11 +424,11 @@ def test_net_ntp_and_update_ed25519_endpoints() -> None:
     with MockUpdateServer(
         tag_name="v9.9.9", include_signature=True, tamper_signature=True
     ) as bad_srv:
-        with urllib.request.urlopen(
+        with opener.open(
             f"{bad_srv.base_url}/downloads/tdln_checksums.txt", timeout=5
         ) as r_cs:
             cs_bytes = r_cs.read()
-        with urllib.request.urlopen(
+        with opener.open(
             f"{bad_srv.base_url}/downloads/tdln_checksums.txt.sig", timeout=5
         ) as r_sig:
             bad_sig = r_sig.read()
