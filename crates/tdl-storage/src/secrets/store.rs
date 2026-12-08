@@ -244,8 +244,7 @@ impl SecretStore {
 
     /// Stores or updates [`AccountCredentials`] for `creds.namespace`.
     pub fn store_account(&self, creds: &AccountCredentials) -> Result<(), StorageError> {
-        let _guard = self.lock.lock().unwrap_or_else(|p| p.into_inner());
-        let _flock = self.lock_file_exclusive()?;
+        let _guard = self.lock_exclusive()?;
         self.store_account_inner(creds, false).map(|_| ())
     }
 
@@ -261,9 +260,10 @@ impl SecretStore {
                 self.write_vault(&vault)
             }
             Some(PreviousAccountPayload::Keyring(bytes)) => {
-                Self::keyring_entry(&self.keyring_user("account", namespace.as_str()))?
-                    .set_secret(&bytes)
-                    .map_err(|e| StorageError::SecretStoreUnavailable(e.to_string()))?;
+                Self::keyring_set_secret(
+                    &self.keyring_user("account", namespace.as_str()),
+                    &bytes,
+                )?;
                 self.keyring_index_add(namespace.as_str())
             }
             None => self.delete_account_inner(namespace, false).map(|_| ()),
@@ -316,17 +316,11 @@ impl SecretStore {
                         .map_err(|e| StorageError::VaultCorrupted(e.to_string()))?,
                 );
                 let account_user = self.keyring_user("account", creds.namespace.as_str());
-                Self::keyring_entry(&account_user)?
-                    .set_secret(&json)
-                    .map_err(|e| StorageError::SecretStoreUnavailable(e.to_string()))?;
+                Self::keyring_set_secret(&account_user, &json)?;
                 if let Err(err) = self.keyring_index_add(creds.namespace.as_str()) {
                     match &prev_raw {
                         Some(old) => {
-                            let _ = Self::keyring_entry(&account_user).and_then(|entry| {
-                                entry.set_secret(old).map_err(|e| {
-                                    StorageError::SecretStoreUnavailable(e.to_string())
-                                })
-                            });
+                            let _ = Self::keyring_set_secret(&account_user, old);
                         }
                         None => {
                             let _ = Self::keyring_delete_entry(&account_user);
@@ -361,9 +355,7 @@ impl SecretStore {
 
     /// Loads [`AccountCredentials`] for `namespace`.
     pub fn load_account(&self, namespace: &Namespace) -> Result<AccountCredentials, StorageError> {
-        let _guard = self.lock.lock().unwrap_or_else(|p| p.into_inner());
-        let _flock = self.lock_file_shared()?;
-        self.load_account_inner(namespace)
+        self.lock_shared()?.load_account(namespace)
     }
 
     fn load_account_inner(
@@ -402,11 +394,7 @@ impl SecretStore {
                 Self::keyring_delete_entry(&account_user)?;
                 if let Err(err) = self.keyring_index_remove(namespace.as_str()) {
                     if let Some(old) = &prev_raw {
-                        let _ = Self::keyring_entry(&account_user).and_then(|entry| {
-                            entry
-                                .set_secret(old)
-                                .map_err(|e| StorageError::SecretStoreUnavailable(e.to_string()))
-                        });
+                        let _ = Self::keyring_set_secret(&account_user, old);
                     }
                     return Err(err);
                 }
@@ -436,39 +424,29 @@ impl SecretStore {
 
     /// Lists all namespaces that currently have stored account credentials.
     pub fn list_account_namespaces(&self) -> Result<Vec<Namespace>, StorageError> {
-        let _guard = self.lock.lock().unwrap_or_else(|p| p.into_inner());
-        let _flock = self.lock_file_shared()?;
-        match self.status.active_backend {
-            SecretBackendKind::OsKeyring => {
-                let list = self.keyring_index_list()?;
-                list.iter()
-                    .map(|raw| {
-                        Namespace::new(raw).map_err(|e| {
-                            StorageError::VaultCorrupted(format!(
-                                "corrupt keyring index namespace '{raw}': {e}"
-                            ))
-                        })
-                    })
-                    .collect()
-            }
+        let _guard = self.lock_shared()?;
+        let (source, raw_names) = match self.status.active_backend {
+            SecretBackendKind::OsKeyring => ("keyring index", self.keyring_index_list()?),
             SecretBackendKind::EncryptedFile => {
                 if !path_exists_non_symlink(&self.vault_path)? {
                     return Ok(Vec::new());
                 }
-                let vault = self.read_or_init_vault()?;
-                vault
-                    .accounts
-                    .keys()
-                    .map(|raw| {
-                        Namespace::new(raw).map_err(|e| {
-                            StorageError::VaultCorrupted(format!(
-                                "corrupt vault account namespace '{raw}': {e}"
-                            ))
-                        })
-                    })
-                    .collect()
+                (
+                    "vault account",
+                    self.read_or_init_vault()?.accounts.into_keys().collect(),
+                )
             }
-        }
+        };
+        raw_names
+            .iter()
+            .map(|raw| {
+                Namespace::new(raw).map_err(|e| {
+                    StorageError::VaultCorrupted(format!(
+                        "corrupt {source} namespace '{raw}': {e}"
+                    ))
+                })
+            })
+            .collect()
     }
 
     /// Stores a `tdl-serve` bearer token scoped to `namespace`.
@@ -477,14 +455,12 @@ impl SecretStore {
         namespace: &Namespace,
         token: &ServeAuthToken,
     ) -> Result<(), StorageError> {
-        let _guard = self.lock.lock().unwrap_or_else(|p| p.into_inner());
-        let _flock = self.lock_file_exclusive()?;
+        let _guard = self.lock_exclusive()?;
         match self.status.active_backend {
-            SecretBackendKind::OsKeyring => {
-                Self::keyring_entry(&self.keyring_user("serve_token", namespace.as_str()))?
-                    .set_password(token.as_str())
-                    .map_err(|e| StorageError::SecretStoreUnavailable(e.to_string()))
-            }
+            SecretBackendKind::OsKeyring => Self::keyring_set_password(
+                &self.keyring_user("serve_token", namespace.as_str()),
+                token.as_str(),
+            ),
             SecretBackendKind::EncryptedFile => {
                 let mut vault = self.read_or_init_vault()?;
                 vault.serve_tokens.insert(
@@ -498,8 +474,7 @@ impl SecretStore {
 
     /// Loads a `tdl-serve` bearer token scoped to `namespace`.
     pub fn load_serve_token(&self, namespace: &Namespace) -> Result<ServeAuthToken, StorageError> {
-        let _guard = self.lock.lock().unwrap_or_else(|p| p.into_inner());
-        let _flock = self.lock_file_shared()?;
+        let _guard = self.lock_shared()?;
         match self.status.active_backend {
             SecretBackendKind::OsKeyring => {
                 let raw = self
@@ -585,13 +560,10 @@ impl SecretStore {
                     first_err = Some(err);
                 }
                 if let Some(PreviousServeTokenPayload::Keyring(pw)) = prev.serve_token
-                    && let Err(err) =
-                        Self::keyring_entry(&self.keyring_user("serve_token", namespace.as_str()))
-                            .and_then(|entry| {
-                                entry.set_password(&pw).map_err(|e| {
-                                    StorageError::SecretStoreUnavailable(e.to_string())
-                                })
-                            })
+                    && let Err(err) = Self::keyring_set_password(
+                        &self.keyring_user("serve_token", namespace.as_str()),
+                        &pw,
+                    )
                     && first_err.is_none()
                 {
                     first_err = Some(err);
@@ -629,6 +601,18 @@ impl SecretStore {
             .map_err(|e| StorageError::SecretStoreUnavailable(e.to_string()))
     }
 
+    fn keyring_set_secret(user: &str, bytes: &[u8]) -> Result<(), StorageError> {
+        Self::keyring_entry(user)?
+            .set_secret(bytes)
+            .map_err(|e| StorageError::SecretStoreUnavailable(e.to_string()))
+    }
+
+    fn keyring_set_password(user: &str, password: &str) -> Result<(), StorageError> {
+        Self::keyring_entry(user)?
+            .set_password(password)
+            .map_err(|e| StorageError::SecretStoreUnavailable(e.to_string()))
+    }
+
     fn keyring_delete_entry(user: &str) -> Result<(), StorageError> {
         match Self::keyring_entry(user)?.delete_credential() {
             Ok(()) | Err(keyring::Error::NoEntry) => Ok(()),
@@ -653,9 +637,7 @@ impl SecretStore {
         }
         let json =
             serde_json::to_string(list).map_err(|e| StorageError::VaultCorrupted(e.to_string()))?;
-        Self::keyring_entry(&user)?
-            .set_password(&json)
-            .map_err(|e| StorageError::SecretStoreUnavailable(e.to_string()))
+        Self::keyring_set_password(&user, &json)
     }
 
     fn keyring_index_add(&self, ns: &str) -> Result<(), StorageError> {

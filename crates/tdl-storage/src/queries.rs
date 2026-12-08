@@ -280,7 +280,7 @@ pub(crate) fn load_task_row(
     query_opt_row(&mut stmt, params![task_id.to_string()], parse_task_row)
 }
 
-fn corrupt_field(field: &str, err: tdl_core::CoreError) -> StorageError {
+fn corrupt_field(field: &str, err: impl std::fmt::Display) -> StorageError {
     StorageError::DatabaseCorrupted(format!("corrupt {field}: {err}"))
 }
 
@@ -296,7 +296,7 @@ fn parse_task_row(r: &Row<'_>) -> Result<TransferTask, StorageError> {
         .as_deref()
         .map(serde_json::from_str)
         .transpose()
-        .map_err(|e| StorageError::DatabaseCorrupted(format!("corrupt media_json: {e}")))?;
+        .map_err(|e| corrupt_field("media_json", e))?;
     let attempt_raw: i64 = r.get(11)?;
     let attempt = u32::try_from(attempt_raw)
         .map_err(|_| StorageError::DatabaseCorrupted(format!("invalid attempt {attempt_raw}")))?;
