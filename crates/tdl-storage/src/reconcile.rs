@@ -5,7 +5,7 @@ use std::path::Path;
 use tdl_core::{ChunkBitmap, TransferId, TransferKind, TransferState, TransferTask};
 
 use crate::error::StorageError;
-use crate::fs_sec::{open_regular_file_verified, symlink_metadata_stable};
+use crate::fs_sec::symlink_metadata_stable;
 use crate::handle::StorageHandle;
 use crate::models::{ReconcileReport, compute_part_header_crc32};
 
@@ -153,6 +153,13 @@ async fn pause_interrupted(
     Ok(())
 }
 
+enum HeaderCheck {
+    Match,
+    Mismatch,
+    UnsafePath,
+    TransientIo,
+}
+
 fn inspect_download_paths(
     staging_path: Option<&Path>,
     destination: Option<&Path>,
@@ -174,14 +181,26 @@ fn inspect_download_paths(
         Ok(Some(_)) => false,
         Err(err) => err.kind() == ErrorKind::NotFound,
     };
-    if staging_missing
-        && let (Some(dest), Ok(Some(meta))) = (destination, destination_meta)
-        && meta.len() == bitmap.total_size()
-        && (bitmap.total_size() != 0 || confirmed_empty)
-        && bitmap.is_complete()
-        && part_header_crc32.is_none_or(|crc| header_matches(dest, &meta, bitmap.total_size(), crc))
-    {
-        return FsInspection::FinalizedComplete;
+    if staging_missing && bitmap.is_complete() && (bitmap.total_size() != 0 || confirmed_empty) {
+        match (destination, &destination_meta) {
+            (Some(dest), Ok(Some(meta))) if meta.len() == bitmap.total_size() => {
+                match part_header_crc32 {
+                    None => return FsInspection::FinalizedComplete,
+                    Some(crc) => match inspect_header(dest, meta, bitmap.total_size(), crc) {
+                        HeaderCheck::Match => return FsInspection::FinalizedComplete,
+                        HeaderCheck::UnsafePath => return FsInspection::UnsafePath,
+                        HeaderCheck::TransientIo => return FsInspection::KeepBitmap,
+                        HeaderCheck::Mismatch => {}
+                    },
+                }
+            }
+            (Some(_), Err(err))
+                if err.kind() != ErrorKind::NotFound && bitmap.completed_bytes() > 0 =>
+            {
+                return FsInspection::KeepBitmap;
+            }
+            _ => {}
+        }
     }
 
     if bitmap.completed_bytes() == 0 {
@@ -190,10 +209,10 @@ fn inspect_download_paths(
 
     match (staging_path, staging_meta) {
         (Some(part), Ok(Some(meta))) => {
-            if part_progress_matches(part, &meta, bitmap, part_header_crc32) {
-                FsInspection::KeepBitmap
-            } else {
-                FsInspection::ResetBitmap
+            match part_progress_check(part, &meta, bitmap, part_header_crc32) {
+                HeaderCheck::Match | HeaderCheck::TransientIo => FsInspection::KeepBitmap,
+                HeaderCheck::UnsafePath => FsInspection::UnsafePath,
+                HeaderCheck::Mismatch => FsInspection::ResetBitmap,
             }
         }
         (Some(_), Err(err)) if err.kind() != ErrorKind::NotFound => FsInspection::KeepBitmap,
@@ -201,36 +220,63 @@ fn inspect_download_paths(
     }
 }
 
-fn part_progress_matches(
+fn part_progress_check(
     part: &Path,
     meta: &Metadata,
     bitmap: &ChunkBitmap,
     expected_crc: Option<u32>,
-) -> bool {
+) -> HeaderCheck {
     let total_size = bitmap.total_size();
     let Some(last) = bitmap.ranges().last() else {
-        return false;
+        return HeaderCheck::Mismatch;
     };
-    if !meta.is_file() || meta.len() > total_size || meta.len() < last.end {
-        return false;
+    if !meta.is_file() {
+        return HeaderCheck::UnsafePath;
+    }
+    if meta.len() > total_size || meta.len() < last.end {
+        return HeaderCheck::Mismatch;
     }
     let header_len = total_size.min(4096) as usize;
     if !bitmap.contains_range(0, header_len as u64) {
-        return true;
+        return HeaderCheck::Match;
     }
     let Some(expected_crc) = expected_crc else {
-        return false;
+        return HeaderCheck::Mismatch;
     };
-    header_matches(part, meta, total_size, expected_crc)
+    inspect_header(part, meta, total_size, expected_crc)
 }
 
-fn header_matches(path: &Path, meta: &Metadata, total_size: u64, expected_crc: u32) -> bool {
+fn inspect_header(path: &Path, meta: &Metadata, total_size: u64, expected_crc: u32) -> HeaderCheck {
     let mut header = [0u8; 4096];
     let header = &mut header[..total_size.min(4096) as usize];
-    let Ok((mut file, _)) = open_regular_file_verified(path, meta) else {
-        return false;
+    let mut file = match std::fs::File::open(path) {
+        Ok(f) => f,
+        Err(e) if e.kind() == ErrorKind::NotFound => return HeaderCheck::Mismatch,
+        Err(_) => return HeaderCheck::TransientIo,
     };
-    file.read_exact(header).is_ok() && compute_part_header_crc32(header) == expected_crc
+    let fd_meta = match file.metadata() {
+        Ok(m) => m,
+        Err(_) => return HeaderCheck::TransientIo,
+    };
+    if !fd_meta.is_file() {
+        return HeaderCheck::UnsafePath;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if (meta.dev(), meta.ino()) != (fd_meta.dev(), fd_meta.ino()) {
+            return HeaderCheck::UnsafePath;
+        }
+    }
+    #[cfg(not(unix))]
+    let _ = meta;
+
+    match file.read_exact(header) {
+        Ok(()) if compute_part_header_crc32(header) == expected_crc => HeaderCheck::Match,
+        Ok(()) => HeaderCheck::Mismatch,
+        Err(e) if e.kind() == ErrorKind::UnexpectedEof => HeaderCheck::Mismatch,
+        Err(_) => HeaderCheck::TransientIo,
+    }
 }
 
 /// Checks that the staging file matches its recorded ranges and completed header checksum.
@@ -239,8 +285,12 @@ pub fn validate_part_for_resume(
     bitmap: &ChunkBitmap,
     expected_crc: Option<u32>,
 ) -> bool {
-    symlink_metadata_stable(part)
-        .is_ok_and(|meta| part_progress_matches(part, &meta, bitmap, expected_crc))
+    symlink_metadata_stable(part).is_ok_and(|meta| {
+        matches!(
+            part_progress_check(part, &meta, bitmap, expected_crc),
+            HeaderCheck::Match
+        )
+    })
 }
 
 #[cfg(test)]
@@ -249,7 +299,7 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    fn inspect_download_paths_preserves_bitmap_on_non_notfound_io_error() {
+    fn inspect_download_paths_preserves_bitmap_on_dir_file_and_dest_permission_errors() {
         use std::os::unix::fs::PermissionsExt;
 
         let tmp = tempfile::tempdir().expect("tempdir");
@@ -262,17 +312,55 @@ mod tests {
         bitmap.mark_range_done(0, 4096);
         let crc = compute_part_header_crc32(&[0xAB; 4096]);
 
+        // 1. Unreadable parent directory (symlink_metadata returns PermissionDenied).
         std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o000)).expect("chmod 000");
-        let can_enforce_perms =
+        let can_enforce_dir =
             matches!(symlink_metadata_stable(&part), Err(ref e) if e.kind() != ErrorKind::NotFound);
-        let inspection = inspect_download_paths(Some(&part), None, &bitmap, Some(crc), false);
+        let dir_insp = inspect_download_paths(Some(&part), None, &bitmap, Some(crc), false);
         std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).expect("chmod 700");
+        if can_enforce_dir {
+            assert!(matches!(dir_insp, FsInspection::KeepBitmap));
+        }
 
-        if can_enforce_perms {
+        // 2. Traversable parent dir, unreadable `.part` file (open returns PermissionDenied).
+        std::fs::set_permissions(&part, std::fs::Permissions::from_mode(0o000))
+            .expect("chmod part 000");
+        let can_enforce_file = std::fs::File::open(&part).is_err();
+        let file_insp = inspect_download_paths(Some(&part), None, &bitmap, Some(crc), false);
+        let resume_ok = validate_part_for_resume(&part, &bitmap, Some(crc));
+        std::fs::set_permissions(&part, std::fs::Permissions::from_mode(0o600))
+            .expect("chmod part 600");
+        if can_enforce_file {
+            assert!(matches!(file_insp, FsInspection::KeepBitmap));
             assert!(
-                matches!(inspection, FsInspection::KeepBitmap),
-                "permission/transient I/O error on staging path must preserve resume bitmap"
+                !resume_ok,
+                "validate_part_for_resume must still fail closed on unreadable part"
             );
         }
+
+        // 3. Post-rename crash: `.part` missing, completed bitmap, unreadable `destination`.
+        std::fs::remove_file(&part).expect("rm part");
+        let dest = dir.join("file.bin");
+        std::fs::write(&dest, vec![0xAB; 4096]).expect("write dest");
+        let mut done_bitmap = ChunkBitmap::new(4096);
+        done_bitmap.mark_range_done(0, 4096);
+        std::fs::set_permissions(&dest, std::fs::Permissions::from_mode(0o000))
+            .expect("chmod dest 000");
+        let dest_insp =
+            inspect_download_paths(Some(&part), Some(&dest), &done_bitmap, Some(crc), false);
+        std::fs::set_permissions(&dest, std::fs::Permissions::from_mode(0o600))
+            .expect("chmod dest 600");
+        if can_enforce_file {
+            assert!(matches!(dest_insp, FsInspection::KeepBitmap));
+        }
+
+        // 4. Swapped inode passed into inspect_header returns UnsafePath (not Mismatch).
+        let other = dir.join("other.bin");
+        std::fs::write(&other, vec![0xAB; 4096]).expect("write other");
+        let stale_meta = symlink_metadata_stable(&other).expect("meta other");
+        assert!(matches!(
+            inspect_header(&dest, &stale_meta, 4096, crc),
+            HeaderCheck::UnsafePath
+        ));
     }
 }

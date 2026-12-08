@@ -193,12 +193,7 @@ pub(crate) fn enforce_secure_file(path: &Path) -> Result<(), StorageError> {
     }
 }
 
-/// Verifies that an existing file is a non-symlink regular file with no group/other permissions on
-/// Unix, returning its `lstat` metadata for post-open identity checks.
-pub(crate) fn verify_strict_existing_file_meta(
-    path: &Path,
-) -> Result<std::fs::Metadata, StorageError> {
-    let meta = symlink_metadata_stable(path)?;
+fn check_strict_file_meta(path: &Path, meta: &std::fs::Metadata) -> Result<(), StorageError> {
     if meta.file_type().is_symlink() {
         return Err(StorageError::UnsafePath(format!(
             "refusing symlink file '{}'",
@@ -221,12 +216,38 @@ pub(crate) fn verify_strict_existing_file_meta(
             });
         }
     }
+    Ok(())
+}
+
+/// Verifies that an existing file is a non-symlink regular file with no group/other permissions on
+/// Unix, returning its `lstat` metadata for post-open identity checks.
+pub(crate) fn verify_strict_existing_file_meta(
+    path: &Path,
+) -> Result<std::fs::Metadata, StorageError> {
+    let meta = symlink_metadata_stable(path)?;
+    check_strict_file_meta(path, &meta)?;
     Ok(meta)
 }
 
 /// Verifies that an existing file is a non-symlink regular file and has no group/other permissions on Unix.
 pub fn verify_strict_existing_file(path: &Path) -> Result<(), StorageError> {
     verify_strict_existing_file_meta(path).map(|_| ())
+}
+
+/// Verifies that `db_path` (which must exist) and any existing SQLite sidecars
+/// (`-wal`, `-shm`, `-journal`) are non-symlink regular files with no group/other permissions on
+/// Unix. Uses `lstat` only (never opens fds) so it is safe on a live SQLite database.
+pub fn verify_strict_db_files(db_path: &Path) -> Result<(), StorageError> {
+    verify_strict_existing_file(db_path)?;
+    for suffix in ["-wal", "-shm", "-journal"] {
+        let sidecar = sidecar_path(db_path, suffix);
+        match symlink_metadata_stable(&sidecar) {
+            Ok(meta) => check_strict_file_meta(&sidecar, &meta)?,
+            Err(e) if e.kind() == ErrorKind::NotFound => {}
+            Err(e) => return Err(e.into()),
+        }
+    }
+    Ok(())
 }
 
 /// Opens `path` for reading and verifies the opened descriptor is a regular file matching
@@ -588,5 +609,32 @@ mod tests {
             !missing_parent.exists(),
             "open_writer_connection must not create parent dir for invalid DB path"
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn verify_strict_db_files_rejects_permissive_or_symlink_sidecars() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let db = tmp.path().join("tdln.sqlite");
+        std::fs::write(&db, b"db").expect("write db");
+        std::fs::set_permissions(&db, std::fs::Permissions::from_mode(0o600)).expect("chmod db");
+        assert!(verify_strict_db_files(&db).is_ok());
+
+        let wal = sidecar_path(&db, "-wal");
+        std::fs::write(&wal, b"wal").expect("write wal");
+        std::fs::set_permissions(&wal, std::fs::Permissions::from_mode(0o644)).expect("chmod wal");
+        assert!(matches!(
+            verify_strict_db_files(&db),
+            Err(StorageError::InsecurePermissions { .. })
+        ));
+        std::fs::set_permissions(&wal, std::fs::Permissions::from_mode(0o600)).expect("fix wal");
+        assert!(verify_strict_db_files(&db).is_ok());
+
+        let journal = sidecar_path(&db, "-journal");
+        std::os::unix::fs::symlink(&db, &journal).expect("symlink journal");
+        assert!(matches!(
+            verify_strict_db_files(&db),
+            Err(StorageError::UnsafePath(_))
+        ));
     }
 }

@@ -3,7 +3,7 @@ use std::path::PathBuf;
 use serde::{Deserialize, Serialize};
 use tdl_core::{AppConfig, StorageKind};
 use tdl_protocol::ProxyConfig;
-use tdl_storage::{SecretBackendKind, verify_strict_existing_file};
+use tdl_storage::{SecretBackendKind, verify_strict_db_files};
 
 use crate::engine::EngineHandle;
 use crate::error::EngineError;
@@ -115,7 +115,7 @@ pub(crate) async fn doctor_diagnostics(
             let ca_ok = ca_path
                 .as_ref()
                 .map(|p| tdl_core::read_bounded_ca_pem(p).is_ok());
-            let db_perms = match verify_strict_existing_file(&db_path_probe) {
+            let db_perms = match verify_strict_db_files(&db_path_probe) {
                 Ok(()) => (true, None),
                 Err(e) => (false, Some(e.to_string())),
             };
