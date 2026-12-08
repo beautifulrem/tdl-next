@@ -222,7 +222,9 @@ mod tests {
 
         let missing_dir_slash = PathBuf::from(format!("{}/", tmp.path().join("absent").display()));
         let missing_dir_dot = tmp.path().join("absent").join(".");
-        let missing_parent_ref = tmp.path().join("absent").join("..");
+        // Use two missing components before `..` so Win32 lexical normalization does not
+        // collapse the path back onto the existing `tmp.path()` directory.
+        let missing_parent_ref = tmp.path().join("absent").join("nested").join("..");
         for bad in [&missing_dir_slash, &missing_dir_dot, &missing_parent_ref] {
             assert!(
                 matches!(
