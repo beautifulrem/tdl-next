@@ -40,21 +40,78 @@ pub async fn http_request(
     (status, parsed)
 }
 
-pub fn spawn_mock_dc_control() -> (Child, Value) {
+pub struct MockDcChildGuard {
+    child: Child,
+    exited: bool,
+}
+
+impl MockDcChildGuard {
+    pub async fn shutdown_graceful(&mut self) {
+        if self.exited {
+            return;
+        }
+        #[cfg(unix)]
+        {
+            use std::time::Duration;
+
+            let pid = self.child.id().to_string();
+            let kill_status = Command::new("kill")
+                .args(["-TERM", &pid])
+                .status()
+                .expect("send SIGTERM");
+            assert!(kill_status.success());
+            let deadline = std::time::Instant::now() + Duration::from_secs(5);
+            loop {
+                if let Some(exit) = self.child.try_wait().expect("try_wait") {
+                    self.exited = true;
+                    assert!(exit.success(), "tdl-mock-dc exit status: {exit}");
+                    return;
+                }
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "tdl-mock-dc did not exit promptly after SIGTERM"
+                );
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = self.child.kill();
+            let _ = self.child.wait();
+            self.exited = true;
+        }
+    }
+}
+
+impl Drop for MockDcChildGuard {
+    fn drop(&mut self) {
+        if !self.exited {
+            let _ = self.child.kill();
+            let _ = self.child.wait();
+            self.exited = true;
+        }
+    }
+}
+
+pub fn spawn_mock_dc_control() -> (MockDcChildGuard, Value) {
     let bin_path = env!("CARGO_BIN_EXE_tdl-mock-dc");
-    let mut child = Command::new(bin_path)
+    let child = Command::new(bin_path)
         .args(["--control-addr", "127.0.0.1:0"])
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
         .expect("spawn tdl-mock-dc");
+    let mut guard = MockDcChildGuard {
+        child,
+        exited: false,
+    };
 
-    let stdout = child.stdout.take().expect("child stdout");
+    let stdout = guard.child.stdout.take().expect("child stdout");
     let mut reader = BufReader::new(stdout);
     let mut first_line = String::new();
     reader
         .read_line(&mut first_line)
         .expect("read readiness line");
     let ready: Value = serde_json::from_str(first_line.trim()).expect("valid readiness json");
-    (child, ready)
+    (guard, ready)
 }

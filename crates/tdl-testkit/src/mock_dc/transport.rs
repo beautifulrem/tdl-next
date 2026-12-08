@@ -28,8 +28,6 @@ use super::state::{
     DcMetricsInner, MockAuditEntry, MockClusterShared, MockRequestRecord, TcpMetricsSnapshot,
 };
 
-pub(super) const LEGACY_CHANNELS_GET_FORUM_TOPICS_CID: u32 = 0x0de5_60d1;
-
 /// Handle to one mock DC listener inside [`super::MockTelegramCluster`].
 #[derive(Debug)]
 pub struct MockDcHandle {
@@ -670,7 +668,6 @@ fn rpc_name_for_constructor(cid: u32) -> Cow<'static, str> {
         tl::functions::messages::GetForumTopicsById::CONSTRUCTOR_ID => {
             Cow::Borrowed("messages.getForumTopicsByID")
         }
-        LEGACY_CHANNELS_GET_FORUM_TOPICS_CID => Cow::Borrowed("channels.getForumTopics"),
         tl::functions::channels::GetFullChannel::CONSTRUCTOR_ID => {
             Cow::Borrowed("channels.getFullChannel")
         }

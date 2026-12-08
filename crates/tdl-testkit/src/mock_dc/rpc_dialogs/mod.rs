@@ -12,12 +12,9 @@ use crate::crypto_server::{encode_rpc_error, encode_rpc_result};
 use super::rpc_auth::mock_authorization_with;
 use super::rpc_media::refresh_expired_file_refs;
 use super::state::MockClusterShared;
-use super::transport::{LEGACY_CHANNELS_GET_FORUM_TOPICS_CID, RpcDispatchOutcome};
+use super::transport::RpcDispatchOutcome;
 
-use dialogs_topics::{
-    decode_legacy_get_forum_topics, handle_forum_topics_query, handle_get_dialogs,
-    handle_get_participants,
-};
+use dialogs_topics::{handle_forum_topics_query, handle_get_dialogs, handle_get_participants};
 use messages::{build_mock_messages, handle_history_or_replies};
 use tl_builders::empty_notify_settings;
 
@@ -69,20 +66,6 @@ pub(super) async fn try_dispatch_dialogs(
             let topic_set: HashSet<i32> = req.topics.into_iter().collect();
             let res =
                 handle_forum_topics_query(peer_id, None, Some(&topic_set), 0, 100, shared).await;
-            RpcDispatchOutcome::Reply(encode_rpc_result(req_msg_id, &res.to_bytes()))
-        }
-        LEGACY_CHANNELS_GET_FORUM_TOPICS_CID => {
-            let Some((peer_id, q, offset_topic, limit)) = decode_legacy_get_forum_topics(cur)
-            else {
-                return Some(RpcDispatchOutcome::Reply(encode_rpc_error(
-                    req_msg_id,
-                    400,
-                    "BAD_REQUEST",
-                )));
-            };
-            let res =
-                handle_forum_topics_query(peer_id, q.as_deref(), None, offset_topic, limit, shared)
-                    .await;
             RpcDispatchOutcome::Reply(encode_rpc_result(req_msg_id, &res.to_bytes()))
         }
         tl::functions::channels::GetFullChannel::CONSTRUCTOR_ID => {

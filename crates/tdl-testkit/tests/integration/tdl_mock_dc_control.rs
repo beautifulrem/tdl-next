@@ -1,5 +1,3 @@
-#[cfg(unix)]
-use std::process::Command;
 use std::sync::Arc;
 
 use base64::Engine as _;
@@ -356,32 +354,5 @@ async fn spawned_tdl_mock_dc_control_plane_and_mtproto_end_to_end() {
     backend.shutdown().await;
 
     // 6. Graceful shutdown via SIGTERM on Unix
-    #[cfg(unix)]
-    {
-        use std::time::Duration;
-
-        let pid = child.id().to_string();
-        let kill_status = Command::new("kill")
-            .args(["-TERM", &pid])
-            .status()
-            .expect("send SIGTERM");
-        assert!(kill_status.success());
-        let deadline = std::time::Instant::now() + Duration::from_secs(5);
-        loop {
-            if let Some(exit) = child.try_wait().expect("try_wait") {
-                assert!(exit.success(), "tdl-mock-dc exit status: {exit}");
-                break;
-            }
-            assert!(
-                std::time::Instant::now() < deadline,
-                "tdl-mock-dc did not exit promptly after SIGTERM"
-            );
-            tokio::time::sleep(Duration::from_millis(50)).await;
-        }
-    }
-    #[cfg(not(unix))]
-    {
-        let _ = child.kill();
-        let _ = child.wait();
-    }
+    child.shutdown_graceful().await;
 }

@@ -1,5 +1,3 @@
-#[cfg(unix)]
-use std::process::Command;
 use std::sync::Arc;
 
 use base64::Engine as _;
@@ -542,15 +540,5 @@ async fn mock_dc_control_api_seed_fault_and_net_endpoints_contract() {
     assert_eq!(st, 200);
 
     // Cleanly terminate child
-    #[cfg(unix)]
-    {
-        let pid = child.id().to_string();
-        let _ = Command::new("kill").args(["-TERM", &pid]).status();
-        let _ = child.wait();
-    }
-    #[cfg(not(unix))]
-    {
-        let _ = child.kill();
-        let _ = child.wait();
-    }
+    child.shutdown_graceful().await;
 }

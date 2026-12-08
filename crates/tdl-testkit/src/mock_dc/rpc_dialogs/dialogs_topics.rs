@@ -1,7 +1,7 @@
 use std::collections::HashSet;
 use std::sync::Arc;
 
-use grammers_tl_types::{self as tl, Cursor, Deserializable, Serializable};
+use grammers_tl_types::{self as tl, Serializable};
 
 use crate::crypto_server::{encode_rpc_error, encode_rpc_result};
 use crate::mock_dc::state::MockClusterShared;
@@ -12,27 +12,6 @@ use super::tl_builders::{
     build_forbidden_channel, build_tl_channel, build_tl_chat, build_tl_message, build_tl_user_with,
     empty_notify_settings, extract_input_peer_id_with_self,
 };
-
-pub(super) fn decode_legacy_get_forum_topics(
-    cur: &mut Cursor<'_>,
-) -> Option<(i64, Option<String>, i32, i32)> {
-    let flags = u32::deserialize(cur).ok()?;
-    let channel = tl::enums::InputChannel::deserialize(cur).ok()?;
-    let q = if flags & 1 != 0 {
-        Some(String::deserialize(cur).ok()?)
-    } else {
-        None
-    };
-    let _offset_date = i32::deserialize(cur).ok()?;
-    let _offset_id = i32::deserialize(cur).ok()?;
-    let offset_topic = i32::deserialize(cur).ok()?;
-    let limit = i32::deserialize(cur).ok()?;
-    let peer_id = match channel {
-        tl::enums::InputChannel::Channel(c) => c.channel_id,
-        _ => 0,
-    };
-    Some((peer_id, q, offset_topic, limit))
-}
 
 pub(super) async fn handle_get_participants(
     req: tl::functions::channels::GetParticipants,
