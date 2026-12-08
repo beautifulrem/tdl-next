@@ -649,9 +649,13 @@ impl MediaPool for InMemBackend {
         } else {
             let take = max_len.min(file_size - offset) as usize;
             if let Some(ref shared) = self.payload_override {
-                let start = offset as usize;
-                let end = (start + take).min(shared.len());
-                shared[start..end].to_vec()
+                let start = usize::try_from(offset).unwrap_or(usize::MAX);
+                if start >= shared.len() {
+                    Vec::new()
+                } else {
+                    let end = start.saturating_add(take).min(shared.len());
+                    shared[start..end].to_vec()
+                }
             } else {
                 let mut out = vec![0u8; take];
                 fill_deterministic(&mut out, offset);
@@ -763,5 +767,23 @@ mod tests {
             .await
             .expect("a valid 512 KiB chunk is served");
         assert_eq!(chunk.bytes.len(), 524_288);
+    }
+
+    #[tokio::test]
+    async fn get_file_chunk_returns_empty_beyond_short_shared_payload() {
+        let backend = InMemBackend::new(65_536).with_shared_payload(Arc::new(vec![0xAB; 4096]));
+        let lease = backend.acquire_lane(2).await.expect("lane");
+        let loc = FileLocation::Document {
+            id: 1,
+            access_hash: 0,
+            file_reference: Vec::new(),
+            dc_id: 2,
+            thumb_size: None,
+        };
+        let chunk = backend
+            .get_file_chunk(&lease, &loc, 8192, 4096, false, false, None)
+            .await
+            .expect("offset past short shared payload must not panic");
+        assert!(chunk.bytes.is_empty());
     }
 }

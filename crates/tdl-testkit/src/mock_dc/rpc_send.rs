@@ -120,7 +120,7 @@ async fn handle_send_message(
     }
     let (reply_to_msg_id, reply_to_top_id) = extract_reply_ids(&req.reply_to, None);
     let new_id = next_sent_id(shared);
-    let entities = convert_tl_entities(req.entities.as_deref());
+    let entities = convert_tl_entities(req.entities.as_deref(), self_uid);
     shared.sent_records.lock().await.push(MockSentRecord {
         constructor_id: cid,
         rpc_name: "messages.sendMessage".to_string(),
@@ -158,7 +158,7 @@ async fn handle_send_media(
     let (reply_to_msg_id, reply_to_top_id) = extract_reply_ids(&req.reply_to, None);
     let (flags, existing_media) = inspect_tl_input_media(&req.media);
     let media_kind = inspect_tl_input_media_kind(&req.media).to_string();
-    let entities = convert_tl_entities(req.entities.as_deref());
+    let entities = convert_tl_entities(req.entities.as_deref(), self_uid);
     let new_id = next_sent_id(shared);
     shared.sent_records.lock().await.push(MockSentRecord {
         constructor_id: cid,
@@ -222,7 +222,7 @@ async fn handle_send_multi_media(
         has_entities |= m.entities.is_some();
         album_captions.push(m.message.clone());
         album_media_kinds.push(inspect_tl_input_media_kind(&m.media).to_string());
-        album_entities.push(convert_tl_entities(m.entities.as_deref()));
+        album_entities.push(convert_tl_entities(m.entities.as_deref(), self_uid));
         let (item_flags, ex) = inspect_tl_input_media(&m.media);
         merge_media_flags(&mut flags, item_flags);
         existing_media |= ex;
@@ -434,7 +434,10 @@ fn extract_input_peer_kind_and_id(
     }
 }
 
-fn convert_tl_entities(entities: Option<&[tl::enums::MessageEntity]>) -> Vec<MockSentEntity> {
+fn convert_tl_entities(
+    entities: Option<&[tl::enums::MessageEntity]>,
+    self_uid: i64,
+) -> Vec<MockSentEntity> {
     let Some(list) = entities else {
         return Vec::new();
     };
@@ -466,7 +469,15 @@ fn convert_tl_entities(entities: Option<&[tl::enums::MessageEntity]>) -> Vec<Moc
                     user_id = Some(m.user_id);
                     "mention_name"
                 }
-                tl::enums::MessageEntity::InputMessageEntityMentionName(_) => "mention_name",
+                tl::enums::MessageEntity::InputMessageEntityMentionName(m) => {
+                    user_id = match &m.user_id {
+                        tl::enums::InputUser::User(u) => Some(u.user_id),
+                        tl::enums::InputUser::FromMessage(u) => Some(u.user_id),
+                        tl::enums::InputUser::UserSelf => Some(self_uid),
+                        tl::enums::InputUser::Empty => None,
+                    };
+                    "mention_name"
+                }
                 tl::enums::MessageEntity::Phone(_) => "phone",
                 tl::enums::MessageEntity::Cashtag(_) => "cashtag",
                 tl::enums::MessageEntity::Underline(_) => "underline",
@@ -558,4 +569,38 @@ fn mock_multi_sent_updates(ids: &[i32]) -> tl::enums::Updates {
         date: 1_700_000_000,
         seq: 1,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn convert_tl_entities_preserves_input_mention_name_user_id() {
+        let entities = [
+            tl::enums::MessageEntity::InputMessageEntityMentionName(
+                tl::types::InputMessageEntityMentionName {
+                    offset: 0,
+                    length: 5,
+                    user_id: tl::enums::InputUser::User(tl::types::InputUser {
+                        user_id: 42,
+                        access_hash: 99,
+                    }),
+                },
+            ),
+            tl::enums::MessageEntity::InputMessageEntityMentionName(
+                tl::types::InputMessageEntityMentionName {
+                    offset: 6,
+                    length: 4,
+                    user_id: tl::enums::InputUser::UserSelf,
+                },
+            ),
+        ];
+        let converted = convert_tl_entities(Some(&entities), 777);
+        assert_eq!(converted.len(), 2);
+        assert_eq!(converted[0].kind, "mention_name");
+        assert_eq!(converted[0].user_id, Some(42));
+        assert_eq!(converted[1].kind, "mention_name");
+        assert_eq!(converted[1].user_id, Some(777));
+    }
 }
