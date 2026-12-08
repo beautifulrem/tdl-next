@@ -7,7 +7,7 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 # harness falls back to target/debug, then target/release.
 export PYTHONPATH="$SCRIPT_DIR${PYTHONPATH:+:$PYTHONPATH}"
 
-# Prepend $SCRIPT_DIR only when the caller gave no explicit file/dir/nodeid target.
+# Prepend $SCRIPT_DIR only when the caller gave an explicit file/dir/nodeid target.
 has_target=0
 skip_next=0
 after_dd=0
@@ -24,14 +24,16 @@ for arg in "$@"; do
         --)
             after_dd=1
             ;;
-        -k|-m|-c|-o|-n|-p|-r|-W|--rootdir|--basetemp|--capture|--color|--confcutdir|--deselect|--durations|--durations-min|--ignore|--ignore-glob|--junitxml|--log-cli-level|--log-date-format|--log-file|--log-file-date-format|--log-file-format|--log-file-level|--log-format|--log-level|--maxfail|--override-ini|--tb|--verbosity)
+        -k|-m|-c|-o|-n|-p|-r|-W|-[!-]*[kmconprW]|--assert|--basetemp|--capture|--code-highlight|--color|--confcutdir|--config-file|--deselect|--doctest-glob|--doctest-report|--durations|--durations-min|--ignore|--ignore-glob|--import-mode|--junit-prefix|--junit-xml|--junitprefix|--junitxml|--last-failed-no-failures|--lfnf|--log-auto-indent|--log-cli-date-format|--log-cli-format|--log-cli-level|--log-date-format|--log-disable|--log-file|--log-file-date-format|--log-file-format|--log-file-level|--log-file-mode|--log-format|--log-level|--max-warnings|--maxfail|--override-ini|--pastebin|--pdbcls|--pythonwarnings|--report-chars|--rootdir|--show-capture|--tb|--verbosity)
             skip_next=1
             ;;
         -*)
             ;;
         *)
-            has_target=1
-            break
+            if [[ "$arg" == *::* || "${arg%%::*}" == *.py || -d "$arg" ]]; then
+                has_target=1
+                break
+            fi
             ;;
     esac
 done

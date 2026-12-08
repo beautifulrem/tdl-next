@@ -109,8 +109,20 @@ def test_f24_t1_force_flag_reinstalls_verified_release(
     """`tdl update --force --yes` forces verified download and replacement even if current."""
     forced_payload = b"#!/bin/sh\necho mock-tdl-forced\n"
     local_bin, local_runner = copy_tdl_to_sandbox(runner, "force_bin")
+    orig_bytes = local_bin.read_bytes()
     try:
-        with MockUpdateServer(tag_name="v9.9.9", payload_bytes=forced_payload) as srv:
+        current_version = local_runner.run(["version", "--json"], check=True).json()["version"]
+        with MockUpdateServer(tag_name=f"v{current_version}", payload_bytes=forced_payload) as srv:
+            # Without --force, matching the current version must skip download and keep the binary.
+            local_runner.run(
+                ["update", "--yes"],
+                env={"TDLN_UPDATE_BASE_URL": srv.base_url},
+                check=True,
+            )
+            assert not any(path.startswith("/downloads/") for _method, path in srv.requests)
+            assert local_bin.read_bytes() == orig_bytes
+
+            # With --force, the current version is downloaded, verified, and swapped in.
             local_runner.run(
                 ["update", "--force", "--yes"],
                 env={"TDLN_UPDATE_BASE_URL": srv.base_url},
