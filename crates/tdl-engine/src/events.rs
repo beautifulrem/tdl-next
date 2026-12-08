@@ -143,6 +143,16 @@ pub struct DcPoolTelemetry {
     pub app_hints: AppConfigHints,
 }
 
+fn serialize_opt_path_display<S: serde::Serializer>(
+    path: &Option<PathBuf>,
+    serializer: S,
+) -> Result<S::Ok, S::Error> {
+    match path {
+        Some(p) => serializer.serialize_some(&p.display().to_string()),
+        None => serializer.serialize_none(),
+    }
+}
+
 /// Typed domain events broadcast by the headless transfer engine.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum EngineEvent {
@@ -151,6 +161,7 @@ pub enum EngineEvent {
         namespace: Namespace,
         kind: TransferKind,
         total_bytes: u64,
+        #[serde(serialize_with = "serialize_opt_path_display")]
         destination: Option<PathBuf>,
     },
     TaskStateChanged {
@@ -514,5 +525,24 @@ mod tests {
             !snaps.iter().any(|s| s.task_id == paused_id),
             "idle entry must remain eligible for FIFO eviction after duplicate TaskAdded"
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn task_added_serializes_non_utf8_unix_destination() {
+        use std::ffi::OsString;
+        use std::os::unix::ffi::OsStringExt;
+
+        let ev = EngineEvent::TaskAdded {
+            task_id: TransferId::new(),
+            namespace: Namespace::default(),
+            kind: TransferKind::Download,
+            total_bytes: 128,
+            destination: Some(PathBuf::from(OsString::from_vec(
+                b"/tmp/tdln_\xff/file.bin".to_vec(),
+            ))),
+        };
+        let json = serde_json::to_string(&ev).expect("non-UTF-8 destination must serialize");
+        assert!(json.contains("file.bin"), "json={json}");
     }
 }
