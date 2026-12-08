@@ -551,6 +551,10 @@ pub(super) async fn handle_auth_config(
             .and_then(|o| o.get("access_hash"))
             .and_then(Value::as_i64)
             .unwrap_or(su.access_hash);
+        let is_bot = self_user_obj
+            .and_then(|o| o.get("is_bot"))
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
         cluster
             .seed_user_with_flags(
                 MockUserSpec {
@@ -562,7 +566,7 @@ pub(super) async fn handle_auth_config(
                     phone: su.phone,
                     photo_id: None,
                 },
-                false,
+                is_bot,
                 true,
             )
             .await;

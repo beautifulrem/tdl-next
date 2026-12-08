@@ -306,7 +306,6 @@ class _MockClusterState:
     @self_user.setter
     def self_user(self, user: MockUser) -> None:
         self._self_user = user
-        self._http.post("/v1/seed/user", user.to_dict())
         self._http.post("/v1/auth_config", {"self_user": user.to_dict()})
 
     @property
