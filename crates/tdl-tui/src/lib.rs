@@ -524,7 +524,7 @@ where
             if key
                 .modifiers
                 .contains(crossterm::event::KeyModifiers::CONTROL)
-                && matches!(key.code, crossterm::event::KeyCode::Char('l'))
+                && matches!(key.code, crossterm::event::KeyCode::Char('l' | 'L'))
             {
                 clear_fullscreen(terminal);
                 return EventOutcome::Draw;

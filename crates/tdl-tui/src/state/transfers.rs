@@ -2,10 +2,21 @@ use std::collections::HashMap;
 use std::time::{Duration, Instant};
 
 use tdl_core::{TransferState, TransferTask};
-use tdl_engine::{EngineEvent, TaskProgressSnapshot};
+use tdl_engine::{EngineEvent, EngineSnapshot, TaskProgressSnapshot};
 
 use super::types::{RateLimitRecord, stored_progress};
 use super::{MAX_RATE_LIMIT_EVENTS, TuiApp};
+
+fn normalize_engine_snapshot(snap: &mut TaskProgressSnapshot) {
+    if snap.state != TransferState::Running {
+        snap.bytes_per_sec = 0;
+        snap.eta_seconds = None;
+        snap.active_workers = 0;
+    }
+    if !snap.state.is_active() {
+        snap.target_workers = 0;
+    }
+}
 
 impl TuiApp {
     /// Bytes done and total for a task, preferring live progress over the persisted bitmap.
@@ -16,13 +27,61 @@ impl TuiApp {
         )
     }
 
-    /// Aggregate speed of the active namespace's transfers.
+    /// Aggregate speed of the active namespace's running transfers.
     pub(crate) fn total_speed(&self) -> u64 {
         self.live_snapshots
             .values()
-            .filter(|s| s.namespace == self.active_namespace && s.state.is_active())
+            .filter(|s| s.namespace == self.active_namespace && s.state == TransferState::Running)
             .map(|s| s.bytes_per_sec)
             .fold(0u64, u64::saturating_add)
+    }
+
+    /// Merges an out-of-band engine snapshot without regressing newer live/persisted state.
+    pub(super) fn apply_engine_snapshot(&mut self, snap: EngineSnapshot) {
+        let mut needs_clamp = false;
+        for mut t in snap.tasks {
+            if t.namespace != self.active_namespace {
+                continue;
+            }
+            normalize_engine_snapshot(&mut t);
+            if self
+                .live_snapshots
+                .get(&t.task_id)
+                .is_some_and(|existing| existing.updated_at_ms > t.updated_at_ms)
+            {
+                continue;
+            }
+            if self
+                .persisted_tasks
+                .get(&t.task_id)
+                .is_some_and(|persisted| persisted.updated_at_ms > t.updated_at_ms)
+            {
+                continue;
+            }
+            if !t.state.is_active()
+                && !self.live_snapshots.contains_key(&t.task_id)
+                && self
+                    .persisted_tasks
+                    .get(&t.task_id)
+                    .is_none_or(|persisted| !persisted.state.is_active())
+            {
+                continue;
+            }
+            let prev_active = self
+                .live_snapshots
+                .get(&t.task_id)
+                .map(|prev| prev.state.is_active());
+            if prev_active.is_none_or(|a| a != t.state.is_active()) {
+                needs_clamp = true;
+            }
+            self.live_snapshots.insert(t.task_id, t);
+        }
+        if self.switching_from.is_none() {
+            self.pool_telemetry = snap.pool;
+        }
+        if needs_clamp {
+            self.clamp_active_selection();
+        }
     }
 
     /// Applies an [`EngineEvent`] directly (useful in `TestBackend` tests and worker updates).
@@ -81,7 +140,8 @@ impl TuiApp {
                 }
                 needs_clamp = true;
             }
-            EngineEvent::TransferProgress(snap) => {
+            EngineEvent::TransferProgress(mut snap) => {
+                normalize_engine_snapshot(&mut snap);
                 let prev_state = self
                     .live_snapshots
                     .get(&snap.task_id)
@@ -169,17 +229,12 @@ impl TuiApp {
                 if task.updated_at_ms >= snap.updated_at_ms {
                     snap.state = task.state;
                     snap.updated_at_ms = task.updated_at_ms;
-                    if !task.state.is_active() {
-                        snap.bytes_per_sec = 0;
-                        snap.eta_seconds = None;
-                        snap.active_workers = 0;
-                        snap.target_workers = 0;
-                    }
+                    normalize_engine_snapshot(snap);
                 }
                 if snap.active_workers == 0 && snap.target_workers == 0 {
                     snap.bytes_done = bytes;
                     snap.total_bytes = task.bitmap.total_size();
-                    if reset || !snap.state.is_active() {
+                    if reset || snap.state != TransferState::Running {
                         snap.bytes_per_sec = 0;
                         snap.eta_seconds = None;
                     } else if let Some(rate) = rate {

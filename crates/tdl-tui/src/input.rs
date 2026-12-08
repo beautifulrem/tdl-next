@@ -25,7 +25,9 @@ impl TuiApp {
         }
         // Any key ends the splash and still does its job.
         self.fx.skip_splash();
-        if key.modifiers.contains(KeyModifiers::CONTROL) && matches!(key.code, KeyCode::Char('c')) {
+        if key.modifiers.contains(KeyModifiers::CONTROL)
+            && matches!(key.code, KeyCode::Char('c' | 'C'))
+        {
             return Some(UiCommand::Quit);
         }
 
@@ -102,7 +104,7 @@ impl TuiApp {
                 self.show_help = !self.show_help;
                 None
             }
-            KeyCode::Char('/') => {
+            KeyCode::Char('/') if self.active_view != TuiView::Network => {
                 self.filter_active = true;
                 None
             }
@@ -1163,5 +1165,34 @@ mod tests {
             panic!("expected TdataImport");
         };
         assert_eq!(passcode.as_str(), "s3cret ");
+    }
+
+    #[test]
+    fn uppercase_ctrl_c_quits_and_slash_is_ignored_on_network_view() {
+        let mut app = TuiApp::new(
+            TuiConfig::default(),
+            TuiTheme::from_mode(TuiColorMode::Mono),
+        );
+        assert!(matches!(
+            app.handle_key(KeyEvent::new(
+                KeyCode::Char('C'),
+                KeyModifiers::CONTROL | KeyModifiers::SHIFT
+            )),
+            Some(UiCommand::Quit)
+        ));
+
+        app.active_view = TuiView::Network;
+        assert!(
+            app.handle_key(KeyEvent::new(KeyCode::Char('/'), KeyModifiers::NONE))
+                .is_none()
+        );
+        assert!(
+            !app.filter_active,
+            "Network view does not filter diagnostics and must ignore '/'"
+        );
+
+        app.active_view = TuiView::Transfers;
+        app.handle_key(KeyEvent::new(KeyCode::Char('/'), KeyModifiers::NONE));
+        assert!(app.filter_active);
     }
 }

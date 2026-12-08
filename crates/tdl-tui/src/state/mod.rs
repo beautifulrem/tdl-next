@@ -414,16 +414,7 @@ impl TuiApp {
                 req_id, inspection, ..
             } => self.apply_tdata_inspected(req_id, inspection),
             WorkerUpdate::TdataImported(outcome) => self.apply_tdata_imported(outcome),
-            WorkerUpdate::EngineSnapshot(snap) => {
-                for t in snap.tasks {
-                    if t.namespace == self.active_namespace {
-                        self.live_snapshots.insert(t.task_id, t);
-                    }
-                }
-                if self.switching_from.is_none() {
-                    self.pool_telemetry = snap.pool;
-                }
-            }
+            WorkerUpdate::EngineSnapshot(snap) => self.apply_engine_snapshot(*snap),
             WorkerUpdate::TasksLoaded { tasks, .. } => {
                 self.apply_tasks_loaded_at(tasks, Instant::now());
             }
@@ -1706,5 +1697,115 @@ mod tests {
             },
         ));
         assert!(!app.dialogs[0].loading);
+    }
+
+    #[test]
+    fn engine_snapshot_normalizes_non_running_tasks_ignores_stale_and_unblocks_external_resume() {
+        let mut app = TuiApp::new(
+            TuiConfig::default(),
+            TuiTheme::from_mode(TuiColorMode::Mono),
+        );
+        let ns = Namespace::default();
+        let id_wait = TransferId::new();
+        let id_ext = TransferId::new();
+
+        // 1. WaitingRateLimit snapshot with stale speed/ETA/workers is normalized and excluded from total_speed.
+        app.apply_worker_update(WorkerUpdate::EngineSnapshot(Box::new(
+            tdl_engine::EngineSnapshot {
+                tasks: vec![TaskProgressSnapshot {
+                    task_id: id_wait,
+                    namespace: ns.clone(),
+                    kind: TransferKind::Download,
+                    state: TransferState::WaitingRateLimit,
+                    bytes_done: 512,
+                    total_bytes: 4096,
+                    chunks_done: 1,
+                    total_chunks: 8,
+                    bytes_per_sec: 900_000,
+                    eta_seconds: Some(10),
+                    active_workers: 4,
+                    target_workers: 4,
+                    updated_at_ms: 1_000,
+                }],
+                pool: DcPoolTelemetry::default(),
+            },
+        )));
+        let wait_snap = app.live_snapshots.get(&id_wait).expect("wait snapshot");
+        assert_eq!(wait_snap.bytes_per_sec, 0);
+        assert_eq!(wait_snap.eta_seconds, None);
+        assert_eq!(wait_snap.active_workers, 0);
+        assert_eq!(app.total_speed(), 0);
+
+        // Older out-of-order EngineSnapshot must not overwrite newer state.
+        app.apply_engine_event(EngineEvent::TaskStateChanged {
+            task_id: id_wait,
+            from: Some(TransferState::WaitingRateLimit),
+            to: TransferState::Running,
+            reason: None,
+            at_ms: 2_000,
+        });
+        app.apply_worker_update(WorkerUpdate::EngineSnapshot(Box::new(
+            tdl_engine::EngineSnapshot {
+                tasks: vec![TaskProgressSnapshot {
+                    task_id: id_wait,
+                    namespace: ns.clone(),
+                    kind: TransferKind::Download,
+                    state: TransferState::Paused,
+                    bytes_done: 512,
+                    total_bytes: 4096,
+                    chunks_done: 1,
+                    total_chunks: 8,
+                    bytes_per_sec: 0,
+                    eta_seconds: None,
+                    active_workers: 0,
+                    target_workers: 0,
+                    updated_at_ms: 1_500,
+                }],
+                pool: DcPoolTelemetry::default(),
+            },
+        )));
+        assert_eq!(
+            app.live_snapshots.get(&id_wait).map(|s| s.state),
+            Some(TransferState::Running)
+        );
+
+        // 2. Stale Paused engine cache entry (t=1000, workers>0) does not freeze an externally
+        //    resumed Running task persisted in SQLite at t=2000.
+        let mut ext_task = TransferTask::new(ns.clone(), TransferKind::Download, 4096, 1_000);
+        ext_task.id = id_ext;
+        ext_task.state = TransferState::Running;
+        ext_task.updated_at_ms = 2_000;
+        ext_task.bitmap.mark_range_done(0, 1024);
+        let t0 = Instant::now();
+        app.apply_tasks_loaded_at(vec![ext_task.clone()], t0);
+
+        app.apply_worker_update(WorkerUpdate::EngineSnapshot(Box::new(
+            tdl_engine::EngineSnapshot {
+                tasks: vec![TaskProgressSnapshot {
+                    task_id: id_ext,
+                    namespace: ns,
+                    kind: TransferKind::Download,
+                    state: TransferState::Paused,
+                    bytes_done: 512,
+                    total_bytes: 4096,
+                    chunks_done: 1,
+                    total_chunks: 8,
+                    bytes_per_sec: 50_000,
+                    eta_seconds: Some(5),
+                    active_workers: 2,
+                    target_workers: 4,
+                    updated_at_ms: 1_000,
+                }],
+                pool: DcPoolTelemetry::default(),
+            },
+        )));
+
+        ext_task.bitmap.mark_range_done(1024, 1024);
+        ext_task.updated_at_ms = 3_000;
+        app.apply_tasks_loaded_at(vec![ext_task], t0 + std::time::Duration::from_secs(1));
+        let ext_snap = app.live_snapshots.get(&id_ext).expect("ext snapshot");
+        assert_eq!(ext_snap.state, TransferState::Running);
+        assert_eq!(ext_snap.bytes_done, 2048);
+        assert!(ext_snap.bytes_per_sec > 0);
     }
 }
