@@ -1573,6 +1573,7 @@ mod tests {
                 keyring_probe_ok: false,
                 fallback_reason: None,
                 stored_accounts_count: 1,
+                store_error: None,
             },
             pool: tdl_engine::DcPoolTelemetry::default(),
             ntp: tdl_engine::NtpDiagnostics {

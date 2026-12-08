@@ -65,6 +65,8 @@ pub struct SecretDiagnostics {
     pub keyring_probe_ok: bool,
     pub fallback_reason: Option<String>,
     pub stored_accounts_count: usize,
+    #[serde(default)]
+    pub store_error: Option<String>,
 }
 
 /// SNTP clock synchronization diagnostics.
@@ -118,10 +120,11 @@ pub(crate) async fn doctor_diagnostics(
                 Err(e) => (false, Some(e.to_string())),
             };
             let secret_status = secrets_handle.status();
-            let stored_accounts_count = secrets_handle
-                .list_account_namespaces()
-                .map(|v| v.len())
-                .unwrap_or(0);
+            let (stored_accounts_count, store_error) =
+                match secrets_handle.list_account_namespaces() {
+                    Ok(v) => (v.len(), None),
+                    Err(e) => (0, Some(e.to_string())),
+                };
             let secret_diag = SecretDiagnostics {
                 active_backend: match secret_status.active_backend {
                     SecretBackendKind::OsKeyring => "os_keyring".to_string(),
@@ -130,6 +133,7 @@ pub(crate) async fn doctor_diagnostics(
                 keyring_probe_ok: secret_status.keyring_probe_ok,
                 fallback_reason: secret_status.reason.clone(),
                 stored_accounts_count,
+                store_error,
             };
             (ca_ok, db_perms, secret_diag)
         })
@@ -174,6 +178,7 @@ pub(crate) async fn doctor_diagnostics(
 
     let healthy = storage.db_strict_perms_ok
         && storage.integrity_check.eq_ignore_ascii_case("ok")
+        && secrets.store_error.is_none()
         && custom_ca_readable != Some(false)
         && ntp.probe_error.is_none()
         && connectivity.dc_options_ok;
@@ -326,10 +331,16 @@ pub fn format_doctor_table(report: &DoctorReport) -> String {
         report.storage.db_strict_perms_ok
     ));
     lines.push(format!(
-        "Secrets: backend={}, keyring_ok={}, accounts={}",
+        "Secrets: backend={}, keyring_ok={}, accounts={}{}",
         report.secrets.active_backend,
         report.secrets.keyring_probe_ok,
-        report.secrets.stored_accounts_count
+        report.secrets.stored_accounts_count,
+        report
+            .secrets
+            .store_error
+            .as_deref()
+            .map(|e| format!(" [error: {}]", tdl_core::text::sanitize_single_line(e)))
+            .unwrap_or_default()
     ));
     lines.push(format!(
         "Proxy: {} (auth={}, tls={}, tls_verify={}, custom_ca={})",
