@@ -374,6 +374,29 @@ fn redact_url_credentials_strips_userinfo_across_malformed_slash_forms() {
             "socks5:/alice:s3cret@proxy.example:1080",
             "socks5:/proxy.example:1080",
         ),
+        (
+            "socks5://alice:p\\ss@bad host:99999",
+            "socks5://bad host:99999",
+        ),
+        (
+            "socks5:///alice:p\\ss@proxy.example:1080",
+            "socks5:///proxy.example:1080",
+        ),
+        (
+            "\x01https://alice:s3cret@bad host:99999",
+            "\x01https://bad host:99999",
+        ),
+        (
+            "ht\ttp://alice:s3cret@bad host:99999",
+            "ht\ttp://bad host:99999",
+        ),
+        (
+            "https:/\t/alice:s3cret@bad host:99999",
+            "https:/\t/bad host:99999",
+        ),
+        ("ws:alice:s3cret@bad host:99999", "ws:bad host:99999"),
+        ("wss:alice:s3cret@bad host:99999", "wss:bad host:99999"),
+        ("ftp:alice:s3cret@bad host:99999", "ftp:bad host:99999"),
         // Query/non-authority '@' and file/mailto URIs must stay untouched.
         (
             "https://bad host:99999/path?email=a@b",
@@ -389,5 +412,6 @@ fn redact_url_credentials_strips_userinfo_across_malformed_slash_forms() {
             "secret leaked for {input:?}: {out}"
         );
         assert!(!out.contains("p@ss"), "secret leaked for {input:?}: {out}");
+        assert!(!out.contains("p\\ss"), "secret leaked for {input:?}: {out}");
     }
 }

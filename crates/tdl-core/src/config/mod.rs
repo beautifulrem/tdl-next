@@ -62,30 +62,48 @@ pub fn redact_url_credentials(raw: &str) -> String {
         }
         Ok(parsed) if parsed.host_str().is_some() => raw.to_string(),
         Ok(_) | Err(_) => {
-            let trimmed_offset = raw.len() - raw.trim_start().len();
-            let trimmed = &raw[trimmed_offset..];
+            let trimmed = raw.trim_start_matches(|c: char| c <= '\u{0020}' || c.is_whitespace());
+            let trimmed_offset = raw.len() - trimmed.len();
             if let Some(colon) = trimmed.find(':') {
-                let scheme = &trimmed[..colon];
-                let valid_scheme = scheme
+                let norm_scheme: String = trimmed[..colon]
+                    .bytes()
+                    .filter(|&b| !matches!(b, b'\t' | b'\n' | b'\r'))
+                    .map(|b| (b as char).to_ascii_lowercase())
+                    .collect();
+                let valid_scheme = norm_scheme
                     .as_bytes()
                     .first()
                     .is_some_and(u8::is_ascii_alphabetic)
-                    && scheme
+                    && norm_scheme
                         .bytes()
                         .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'-' | b'.'));
-                if valid_scheme && !scheme.eq_ignore_ascii_case("file") {
+                if valid_scheme && norm_scheme != "file" {
+                    let is_special_non_file = matches!(
+                        norm_scheme.as_str(),
+                        "http" | "https" | "ws" | "wss" | "ftp"
+                    );
                     let after_colon = &trimmed[colon + 1..];
-                    let slash_len = after_colon
-                        .bytes()
-                        .take_while(|&b| b == b'/' || b == b'\\')
-                        .count();
-                    if slash_len > 0
-                        || scheme.eq_ignore_ascii_case("http")
-                        || scheme.eq_ignore_ascii_case("https")
-                    {
+                    let mut slash_len = 0;
+                    let mut saw_slash = false;
+                    for &b in after_colon.as_bytes() {
+                        match b {
+                            b'/' | b'\\' => {
+                                saw_slash = true;
+                                slash_len += 1;
+                            }
+                            b'\t' | b'\n' | b'\r' => slash_len += 1,
+                            _ => break,
+                        }
+                    }
+                    if saw_slash || is_special_non_file {
                         let auth_start = trimmed_offset + colon + 1 + slash_len;
                         let rest = &raw[auth_start..];
-                        let auth_end = rest.find(['/', '\\', '?', '#']).unwrap_or(rest.len());
+                        let auth_end = if is_special_non_file {
+                            rest.find(['/', '\\', '?', '#'])
+                        } else {
+                            rest.find(['/', '?', '#'])
+                        }
+                        .unwrap_or(rest.len());
                         if let Some(at_pos) = rest[..auth_end].rfind('@') {
                             let mut out = String::with_capacity(raw.len() - at_pos - 1);
                             out.push_str(&raw[..auth_start]);
