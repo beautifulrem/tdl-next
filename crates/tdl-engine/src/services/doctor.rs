@@ -202,11 +202,23 @@ async fn probe_storage_diagnostics(
 ) -> Result<StorageDiagnostics, EngineError> {
     let s = engine.storage();
     let metrics = s.metrics();
+    let integrity_check = match s.integrity_check().await {
+        Ok(v) => v,
+        Err(tdl_storage::StorageError::DatabaseCorrupted(detail)) => {
+            let trimmed = detail.trim();
+            if trimmed.is_empty() {
+                "corrupted".to_string()
+            } else {
+                trimmed.to_string()
+            }
+        }
+        Err(e) => return Err(e.into()),
+    };
     Ok(StorageDiagnostics {
         db_path: s.db_path().to_path_buf(),
         db_strict_perms_ok,
         db_perm_error,
-        integrity_check: s.integrity_check().await?,
+        integrity_check,
         journal_mode: s.journal_mode().await?,
         schema_version: s.schema_version().await?,
         pending_overlay_bitmaps: metrics.pending_overlay_bitmaps,
@@ -327,7 +339,7 @@ pub fn format_doctor_table(report: &DoctorReport) -> String {
         report.config.storage_kind,
         report.storage.journal_mode,
         report.storage.schema_version,
-        report.storage.integrity_check,
+        tdl_core::text::sanitize_single_line(&report.storage.integrity_check),
         report.storage.db_strict_perms_ok
     ));
     lines.push(format!(

@@ -33,7 +33,7 @@ struct DirStemCache {
     max_ext_len: usize,
 }
 
-/// Per-directory cache of existing regular files indexed by stem (`file_stem` and exact name),
+/// Per-directory cache of existing regular files with non-empty extensions indexed by `file_stem`,
 /// avoiding O(N × M) repeated `read_dir` syscalls during `--skip-same --rewrite-ext` planning.
 #[derive(Default)]
 pub(super) struct DirStemIndex {
@@ -87,23 +87,18 @@ fn scan_dir_stems(parent: &Path) -> DirStemCache {
             continue;
         }
         let size = meta.len();
-        cache
-            .by_stem
-            .entry(name.to_string())
-            .or_default()
-            .push(size);
-        if let Some(stem) = p.file_stem().and_then(|s| s.to_str())
-            && stem != name
-        {
-            cache
-                .by_stem
-                .entry(stem.to_string())
-                .or_default()
-                .push(size);
-        }
         if let Some(ext) = p.extension().and_then(|s| s.to_str())
             && !ext.is_empty()
         {
+            if let Some(stem) = p.file_stem().and_then(|s| s.to_str())
+                && stem != name
+            {
+                cache
+                    .by_stem
+                    .entry(stem.to_string())
+                    .or_default()
+                    .push(size);
+            }
             let dot_ext = format!(".{ext}");
             cache.max_ext_len = cache.max_ext_len.max(dot_ext.len());
             cache.with_ext.push((name.to_string(), dot_ext, size));
@@ -318,5 +313,52 @@ mod tests {
             true,
             &mut idx2,
         ));
+    }
+
+    #[test]
+    fn matches_existing_post_rewrite_ignores_extensionless_and_trailing_dot_collisions() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let base = tmp.path();
+
+        std::fs::write(base.join("photo"), vec![0u8; 64]).expect("write extensionless photo");
+        std::fs::write(base.join("archive.tar"), vec![0u8; 64]).expect("write archive.tar");
+
+        let mut idx = DirStemIndex::default();
+        let photo_jpg = SafePath::resolve_contained(base, Path::new("photo.jpg")).expect("safe");
+        let archive_gz =
+            SafePath::resolve_contained(base, Path::new("archive.tar.gz")).expect("safe");
+        assert!(
+            !matches_existing_post_rewrite(&photo_jpg, None, Some(64), true, &mut idx),
+            "extensionless 'photo' must not falsely skip 'photo.jpg'"
+        );
+        assert!(
+            !matches_existing_post_rewrite(&photo_jpg, None, None, true, &mut idx),
+            "extensionless 'photo' must not falsely skip unknown-size 'photo.jpg'"
+        );
+        assert!(
+            !matches_existing_post_rewrite(&archive_gz, None, Some(64), true, &mut idx),
+            "'archive.tar' must not falsely skip 'archive.tar.gz'"
+        );
+
+        // Exact-path match still skips when downloading extensionless 'photo' itself.
+        let photo_exact = SafePath::resolve_contained(base, Path::new("photo")).expect("safe");
+        assert!(matches_existing_post_rewrite(
+            &photo_exact,
+            None,
+            Some(64),
+            true,
+            &mut idx
+        ));
+
+        #[cfg(unix)]
+        {
+            std::fs::write(base.join("foo."), vec![0u8; 64]).expect("write trailing dot");
+            let mut idx_dot = DirStemIndex::default();
+            let foo_jpg = SafePath::resolve_contained(base, Path::new("foo.jpg")).expect("safe");
+            assert!(
+                !matches_existing_post_rewrite(&foo_jpg, None, Some(64), true, &mut idx_dot),
+                "trailing-dot 'foo.' must not falsely skip 'foo.jpg'"
+            );
+        }
     }
 }

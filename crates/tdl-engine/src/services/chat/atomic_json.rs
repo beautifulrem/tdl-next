@@ -30,9 +30,10 @@ pub(super) fn finalize_atomic_json_file(
     part: TempPath,
     output: &Path,
 ) -> Result<(), EngineError> {
-    file.sync_all()
-        .map_err(|e| EngineError::from_io_with_path(part.display().to_string(), e))?;
+    let sync_res = file.sync_all();
+    // Always close `file` before `part` can drop on error so Windows does not fail unlink.
     drop(file);
+    sync_res.map_err(|e| EngineError::from_io_with_path(part.display().to_string(), e))?;
     part.persist(output)
         .map_err(|e| EngineError::from_io_with_path(output.display().to_string(), e.error))
 }
