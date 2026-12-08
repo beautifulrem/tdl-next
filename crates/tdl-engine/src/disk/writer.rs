@@ -399,6 +399,25 @@ fn ensure_regular_staging_file(meta: &std::fs::Metadata, part_p: &Path) -> Resul
     Ok(())
 }
 
+fn remove_staging_if_same(path: &Path, created_meta: Option<&std::fs::Metadata>) {
+    let Ok(link_meta) = std::fs::symlink_metadata(path) else {
+        return;
+    };
+    if link_meta.file_type().is_symlink() || !link_meta.is_file() {
+        return;
+    }
+    #[cfg(unix)]
+    if let Some(created) = created_meta {
+        use std::os::unix::fs::MetadataExt as _;
+        if (link_meta.dev(), link_meta.ino()) != (created.dev(), created.ino()) {
+            return;
+        }
+    }
+    #[cfg(not(unix))]
+    let _ = created_meta;
+    let _ = std::fs::remove_file(path);
+}
+
 fn create_and_preallocate_staging(
     paths: &StagingPaths,
     part_str: &str,
@@ -408,9 +427,13 @@ fn create_and_preallocate_staging(
         .part_path
         .open_staged_new()
         .map_err(|err| map_core_open_err(part_str, err))?;
-    if total_size > 0 {
-        f.set_len(total_size)
-            .map_err(|e| EngineError::from_io_with_path(part_str, e))?;
+    if total_size > 0
+        && let Err(e) = f.set_len(total_size)
+    {
+        let created_meta = f.metadata().ok();
+        drop(f);
+        remove_staging_if_same(paths.part_path.as_path(), created_meta.as_ref());
+        return Err(EngineError::from_io_with_path(part_str, e));
     }
     Ok(f)
 }
@@ -786,6 +809,29 @@ mod tests {
                 .expect("meta")
                 .len(),
             12_288
+        );
+    }
+
+    #[tokio::test]
+    async fn preallocation_failure_removes_newly_created_staging_file() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let paths = resolve_download_paths(
+            dir.path(),
+            Path::new("too_big.bin"),
+            TransferId::new(),
+            false,
+        )
+        .expect("paths");
+        let err = BoundedDiskWriter::open(paths.clone(), u64::MAX, false, &DiskIoConfig::default())
+            .await
+            .expect_err("u64::MAX set_len must fail");
+        assert!(matches!(
+            err,
+            EngineError::Io(_) | EngineError::DiskFull { .. }
+        ));
+        assert!(
+            !paths.part_path.as_path().exists(),
+            "failed preallocation must not leave an orphaned .part file behind"
         );
     }
 }

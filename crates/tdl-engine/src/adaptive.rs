@@ -49,16 +49,18 @@ impl AdaptiveConcurrencyController {
 
     /// Returns the current target worker count for `dc_id`, clamped to `[1, min(max_workers, cap)]`.
     pub fn target_workers(&self, dc_id: i32, cap: usize) -> usize {
-        let effective_cap = cap.min(self.cfg.max_workers).max(1);
+        let max_w = self.cfg.max_workers.max(1);
+        let effective_cap = cap.min(max_w).max(1);
         let effective_min = self.cfg.min_workers.max(1).min(effective_cap);
         if !self.cfg.enabled {
             return effective_cap;
         }
-        let mut states = self.lock_states();
-        let state = states
-            .entry(dc_id)
-            .or_insert_with(|| DcAimdState::new(effective_cap.min(effective_min.max(2))));
-        state.cwnd.clamp(effective_min, effective_cap)
+        let default_cwnd = max_w.min(self.cfg.min_workers.max(1).min(max_w).max(2));
+        let cwnd = self
+            .lock_states()
+            .get(&dc_id)
+            .map_or(default_cwnd, |state| state.cwnd);
+        cwnd.clamp(effective_min, effective_cap)
     }
 
     /// Feeds a successful chunk's RTT into the AIMD loop for `dc_id`.
@@ -371,6 +373,24 @@ mod tests {
         assert!(
             ctrl.target_workers(5, 8) < 8,
             "expected Q8 EWMA to trigger backoff on sustained 2.75x RTT increase"
+        );
+    }
+
+    #[test]
+    fn transient_small_cap_query_does_not_under_initialize_unseen_dc() {
+        let cfg = AdaptiveConfig {
+            enabled: true,
+            min_workers: 1,
+            max_workers: 8,
+            ..AdaptiveConfig::default()
+        };
+        let ctrl = AdaptiveConcurrencyController::new(cfg);
+
+        assert_eq!(ctrl.target_workers(9, 1), 1);
+        assert_eq!(ctrl.target_workers(9, 8), 2);
+        assert!(
+            ctrl.lock_states().is_empty(),
+            "read-only target_workers queries must not populate per-DC state"
         );
     }
 }
