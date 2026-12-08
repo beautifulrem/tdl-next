@@ -43,58 +43,7 @@ pub(crate) fn transfer_lock_path(
 }
 
 fn open_transfer_lock_file(lock_path: &Path) -> Result<std::fs::File, EngineError> {
-    if let Some(parent) = lock_path.parent()
-        && !parent.as_os_str().is_empty()
-    {
-        std::fs::create_dir_all(parent)
-            .map_err(|e| EngineError::from_io_with_path(parent.display().to_string(), e))?;
-    }
-    if let Ok(meta) = std::fs::symlink_metadata(lock_path)
-        && (meta.file_type().is_symlink() || !meta.is_file())
-    {
-        return Err(EngineError::UnsafePath(format!(
-            "transfer lock path '{}' must be a regular non-symlink file",
-            lock_path.display()
-        )));
-    }
-    let mut opts = std::fs::OpenOptions::new();
-    opts.read(true).write(true).create(true).truncate(false);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt as _;
-        opts.mode(0o600);
-    }
-    let file = opts
-        .open(lock_path)
-        .map_err(|e| EngineError::from_io_with_path(lock_path.display().to_string(), e))?;
-    let meta = file
-        .metadata()
-        .map_err(|e| EngineError::from_io_with_path(lock_path.display().to_string(), e))?;
-    if !meta.is_file() {
-        return Err(EngineError::UnsafePath(format!(
-            "transfer lock path '{}' is not a regular file",
-            lock_path.display()
-        )));
-    }
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
-        let path_meta = std::fs::symlink_metadata(lock_path)
-            .map_err(|e| EngineError::from_io_with_path(lock_path.display().to_string(), e))?;
-        if path_meta.file_type().is_symlink()
-            || !path_meta.is_file()
-            || (path_meta.dev(), path_meta.ino()) != (meta.dev(), meta.ino())
-        {
-            return Err(EngineError::UnsafePath(format!(
-                "transfer lock path '{}' changed during open (possible symlink swap)",
-                lock_path.display()
-            )));
-        }
-        if meta.permissions().mode() & 0o777 != 0o600 {
-            let _ = file.set_permissions(std::fs::Permissions::from_mode(0o600));
-        }
-    }
-    Ok(file)
+    Ok(tdl_storage::open_secure_rw(lock_path)?)
 }
 
 pub(crate) async fn acquire_shared_transfer_lock(

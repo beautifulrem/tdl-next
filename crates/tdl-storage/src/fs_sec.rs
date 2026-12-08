@@ -293,9 +293,10 @@ pub(crate) fn parent_dir_or_dot(path: &Path) -> Result<&Path, StorageError> {
 }
 
 /// Opens or creates a regular file with `0o600` permissions (never following symlinks on creation).
-pub(crate) fn open_secure_rw(path: &Path) -> Result<File, StorageError> {
+pub fn open_secure_rw(path: &Path) -> Result<File, StorageError> {
+    validate_file_target_path(path)?;
     ensure_secure_dir(parent_dir_or_dot(path)?)?;
-    reject_symlink_entry(path)?;
+    validate_file_target_path(path)?;
     let mut opts = OpenOptions::new();
     opts.read(true).write(true).create(true);
     #[cfg(unix)]

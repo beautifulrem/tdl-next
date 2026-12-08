@@ -414,7 +414,7 @@ impl UpdateNotifier {
 
     /// Turns notices on or off for this data directory, creating it if needed.
     pub fn set_enabled(&self, enabled: bool) -> Result<(), EngineError> {
-        ensure_private_dir(&self.app.data_dir)?;
+        tdl_storage::ensure_secure_dir(&self.app.data_dir)?;
         tdl_storage::validate_file_target_path(&self.state_path)?;
         let mut state = self.state();
         state.disabled = !enabled;
@@ -422,40 +422,6 @@ impl UpdateNotifier {
             .save(&self.state_path)
             .map_err(|e| EngineError::from_io_with_path(self.state_path.display().to_string(), e))
     }
-}
-
-/// Creates `dir` (owner-only on Unix, like the rest of the data directory) when missing.
-fn ensure_private_dir(dir: &Path) -> Result<(), EngineError> {
-    let dir = crate::disk::strip_trailing_for_lstat(dir);
-    match std::fs::symlink_metadata(dir) {
-        Ok(meta) if meta.file_type().is_symlink() => {
-            return Err(EngineError::UnsafePath(format!(
-                "refusing symlink data directory '{}'",
-                dir.display()
-            )));
-        }
-        Ok(meta) if meta.is_dir() => return Ok(()),
-        Ok(_) => {
-            return Err(EngineError::UnsafePath(format!(
-                "data directory '{}' exists and is not a directory",
-                dir.display()
-            )));
-        }
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-        Err(e) => {
-            return Err(EngineError::from_io_with_path(dir.display().to_string(), e));
-        }
-    }
-    let mut builder = std::fs::DirBuilder::new();
-    builder.recursive(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::DirBuilderExt as _;
-        builder.mode(0o700);
-    }
-    builder
-        .create(dir)
-        .map_err(|e| EngineError::from_io_with_path(dir.display().to_string(), e))
 }
 
 #[cfg(test)]
