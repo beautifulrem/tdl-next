@@ -1,4 +1,4 @@
-use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::time::Duration;
 
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -11,6 +11,171 @@ use super::{ProxyConfig, format_authority};
 use crate::constant_time_eq;
 use crate::error::ProtocolError;
 use crate::timeout::with_timeout;
+
+/// Performs an RFC 1928 / RFC 1929 SOCKS5 client CONNECT handshake over `stream`.
+///
+/// Supports single-sided or empty-side RFC 1929 credentials (`0..=255` byte `ULEN`/`PLEN`,
+/// e.g. `socks5h://token_only@...` or `socks5://:pass@...`) while zeroizing the auth frame.
+pub(super) async fn socks5_client_handshake(
+    stream: &mut TcpStream,
+    target_authority: &str,
+    username: Option<&str>,
+    password: Option<&str>,
+) -> Result<(), ProtocolError> {
+    let use_auth = username.is_some() || password.is_some();
+    let user_bytes = username.unwrap_or("").as_bytes();
+    let pass_bytes = password.unwrap_or("").as_bytes();
+    if use_auth && (user_bytes.len() > 255 || pass_bytes.len() > 255) {
+        return Err(ProtocolError::ProxyError(
+            "SOCKS5 username and password must each be at most 255 bytes".to_string(),
+        ));
+    }
+
+    let greeting: &[u8] = if use_auth {
+        &[0x05, 0x02, 0x02, 0x00]
+    } else {
+        &[0x05, 0x01, 0x00]
+    };
+    stream
+        .write_all(greeting)
+        .await
+        .map_err(|e| ProtocolError::ProxyError(format!("SOCKS5 greeting write failed: {e}")))?;
+    let mut choice = [0u8; 2];
+    stream
+        .read_exact(&mut choice)
+        .await
+        .map_err(|e| ProtocolError::ProxyError(format!("SOCKS5 greeting reply failed: {e}")))?;
+    if choice[0] != 0x05 {
+        return Err(ProtocolError::ProxyError(
+            "invalid SOCKS5 server version".to_string(),
+        ));
+    }
+    match choice[1] {
+        0x00 => {}
+        0x02 if use_auth => {
+            let mut auth =
+                Zeroizing::new(Vec::with_capacity(3 + user_bytes.len() + pass_bytes.len()));
+            auth.push(0x01);
+            auth.push(user_bytes.len() as u8);
+            auth.extend_from_slice(user_bytes);
+            auth.push(pass_bytes.len() as u8);
+            auth.extend_from_slice(pass_bytes);
+            stream
+                .write_all(&auth)
+                .await
+                .map_err(|e| ProtocolError::ProxyError(format!("SOCKS5 auth write failed: {e}")))?;
+            let mut ack = [0u8; 2];
+            stream
+                .read_exact(&mut ack)
+                .await
+                .map_err(|e| ProtocolError::ProxyError(format!("SOCKS5 auth reply failed: {e}")))?;
+            if ack[0] != 0x01 || ack[1] != 0x00 {
+                return Err(ProtocolError::ProxyError(
+                    "SOCKS5 username/password authentication rejected".to_string(),
+                ));
+            }
+        }
+        0xFF => {
+            return Err(ProtocolError::ProxyError(
+                "SOCKS5 proxy rejected offered authentication methods".to_string(),
+            ));
+        }
+        other => {
+            return Err(ProtocolError::ProxyError(format!(
+                "SOCKS5 proxy selected unsupported authentication method {other:#04x}"
+            )));
+        }
+    }
+
+    let mut req = Vec::with_capacity(32);
+    req.extend_from_slice(&[0x05, 0x01, 0x00]);
+    if let Ok(addr) = target_authority.parse::<SocketAddr>() {
+        match addr {
+            SocketAddr::V4(v4) => {
+                req.push(0x01);
+                req.extend_from_slice(&v4.ip().octets());
+                req.extend_from_slice(&v4.port().to_be_bytes());
+            }
+            SocketAddr::V6(v6) => {
+                if let Some(v4) = v6.ip().to_ipv4_mapped() {
+                    req.push(0x01);
+                    req.extend_from_slice(&v4.octets());
+                } else {
+                    req.push(0x04);
+                    req.extend_from_slice(&v6.ip().octets());
+                }
+                req.extend_from_slice(&v6.port().to_be_bytes());
+            }
+        }
+    } else {
+        let (host, port_str) = if let Some(rest) = target_authority.strip_prefix('[') {
+            rest.split_once("]:")
+        } else {
+            target_authority.rsplit_once(':')
+        }
+        .ok_or_else(|| {
+            ProtocolError::ProxyError(format!("invalid SOCKS5 target '{target_authority}'"))
+        })?;
+        let port: u16 = port_str.parse().map_err(|_| {
+            ProtocolError::ProxyError(format!(
+                "invalid SOCKS5 target port in '{target_authority}'"
+            ))
+        })?;
+        let host_bytes = host.as_bytes();
+        if host_bytes.is_empty() || host_bytes.len() > 255 {
+            return Err(ProtocolError::ProxyError(format!(
+                "invalid SOCKS5 target host length in '{target_authority}'"
+            )));
+        }
+        req.push(0x03);
+        req.push(host_bytes.len() as u8);
+        req.extend_from_slice(host_bytes);
+        req.extend_from_slice(&port.to_be_bytes());
+    }
+
+    stream
+        .write_all(&req)
+        .await
+        .map_err(|e| ProtocolError::ProxyError(format!("SOCKS5 CONNECT write failed: {e}")))?;
+    let mut rep = [0u8; 4];
+    stream
+        .read_exact(&mut rep)
+        .await
+        .map_err(|e| ProtocolError::ProxyError(format!("SOCKS5 CONNECT reply failed: {e}")))?;
+    if rep[0] != 0x05 {
+        return Err(ProtocolError::ProxyError(
+            "invalid SOCKS5 CONNECT reply version".to_string(),
+        ));
+    }
+    if rep[1] != 0x00 {
+        return Err(ProtocolError::ProxyError(format!(
+            "SOCKS5 CONNECT failed with reply code {:#04x}",
+            rep[1]
+        )));
+    }
+    let tail_len = match rep[3] {
+        0x01 => 4 + 2,
+        0x04 => 16 + 2,
+        0x03 => {
+            let domain_len = stream
+                .read_u8()
+                .await
+                .map_err(|e| ProtocolError::ProxyError(format!("SOCKS5 bind len failed: {e}")))?;
+            usize::from(domain_len) + 2
+        }
+        other => {
+            return Err(ProtocolError::ProxyError(format!(
+                "SOCKS5 proxy returned unsupported bind address type {other:#04x}"
+            )));
+        }
+    };
+    let mut discard = vec![0u8; tail_len];
+    stream
+        .read_exact(&mut discard)
+        .await
+        .map_err(|e| ProtocolError::ProxyError(format!("SOCKS5 bind addr read failed: {e}")))?;
+    Ok(())
+}
 
 pub(super) async fn handle_socks5_client(
     mut client: TcpStream,

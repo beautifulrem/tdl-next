@@ -273,12 +273,18 @@ async fn proxy_bridge_tarpit_respects_reconnect_timeout_for_http_and_socks5() {
         let pass = parsed.password().unwrap_or_default().to_string();
 
         let started = Instant::now();
-        let res = tokio_socks::tcp::Socks5Stream::connect_with_password(
-            bridge_addr.as_str(),
-            "127.0.0.1:443",
-            &user,
-            &pass,
-        )
+        let res = async {
+            let mut tcp = tokio::net::TcpStream::connect(bridge_addr.as_str())
+                .await
+                .map_err(|e| ProtocolError::ProxyError(e.to_string()))?;
+            super::socks::socks5_client_handshake(
+                &mut tcp,
+                "127.0.0.1:443",
+                Some(&user),
+                Some(&pass),
+            )
+            .await
+        }
         .await;
         let elapsed = started.elapsed();
 
@@ -291,4 +297,98 @@ async fn proxy_bridge_tarpit_respects_reconnect_timeout_for_http_and_socks5() {
     }
 
     tarpit_task.abort();
+}
+
+#[test]
+fn rejects_oversized_socks5_credentials() {
+    let over = "a".repeat(256);
+    for bad in [
+        format!("socks5://{over}:pw@127.0.0.1:1080"),
+        format!("socks5h://{over}@127.0.0.1:1080"),
+        format!("socks5://user:{over}@127.0.0.1:1080"),
+        format!("socks5://:{over}@127.0.0.1:1080"),
+    ] {
+        let err = ProxyConfig::from_url(&bad).expect_err("credentials >255 bytes must fail");
+        assert!(
+            matches!(err, ProtocolError::ProxyError(msg) if msg.contains("255")),
+            "unexpected error for len={}: {bad}",
+            bad.len()
+        );
+    }
+    let exact = "b".repeat(255);
+    assert!(ProxyConfig::from_url(&format!("socks5h://{exact}:{exact}@127.0.0.1:1080")).is_ok());
+}
+
+#[tokio::test]
+async fn loopback_bridge_dials_upstream_socks5_with_single_sided_credentials() {
+    for (url_fmt, exp_user, exp_pass) in [
+        ("socks5h://token_only@127.0.0.1:", "token_only", ""),
+        ("socks5://user:@127.0.0.1:", "user", ""),
+        ("socks5://:secret_only@127.0.0.1:", "", "secret_only"),
+    ] {
+        let upstream = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let upstream_addr = upstream.local_addr().expect("addr");
+        let exp_u = exp_user.to_string();
+        let exp_p = exp_pass.to_string();
+        let srv = tokio::spawn(async move {
+            let (mut s, _) = upstream.accept().await.expect("accept");
+            let mut hdr = [0u8; 2];
+            s.read_exact(&mut hdr).await.expect("hdr");
+            assert_eq!(hdr[0], 0x05);
+            let mut methods = vec![0u8; hdr[1] as usize];
+            s.read_exact(&mut methods).await.expect("methods");
+            assert!(methods.contains(&0x02));
+            s.write_all(&[0x05, 0x02]).await.expect("select 0x02");
+
+            let mut ah = [0u8; 2];
+            s.read_exact(&mut ah).await.expect("auth hdr");
+            assert_eq!(ah[0], 0x01);
+            let mut u = vec![0u8; ah[1] as usize];
+            s.read_exact(&mut u).await.expect("user");
+            let plen = s.read_u8().await.expect("plen");
+            let mut p = vec![0u8; plen as usize];
+            s.read_exact(&mut p).await.expect("pass");
+            assert_eq!(u, exp_u.as_bytes());
+            assert_eq!(p, exp_p.as_bytes());
+            s.write_all(&[0x01, 0x00]).await.expect("auth ok");
+
+            let mut req = [0u8; 4];
+            s.read_exact(&mut req).await.expect("req");
+            assert_eq!(&req[..3], &[0x05, 0x01, 0x00]);
+            assert_eq!(req[3], 0x01);
+            let mut target = [0u8; 6];
+            s.read_exact(&mut target).await.expect("target");
+            s.write_all(&[0x05, 0x00, 0x00, 0x01, 127, 0, 0, 1, 0x01, 0xbb])
+                .await
+                .expect("connect ok");
+            s.write_all(b"OK_TUNNEL").await.expect("payload");
+        });
+
+        let cfg = ProxyConfig::from_url(&format!("{url_fmt}{}", upstream_addr.port()))
+            .expect("parse proxy url");
+        let bridge = LoopbackSocksBridge::start_with_timeout(cfg, Some(Duration::from_secs(5)))
+            .await
+            .expect("bridge");
+        let parsed = Url::parse(&bridge.socks5_url()).expect("bridge url");
+        let mut client = tokio::net::TcpStream::connect(format!(
+            "{}:{}",
+            parsed.host_str().expect("host"),
+            parsed.port().expect("port")
+        ))
+        .await
+        .expect("connect bridge");
+        super::socks::socks5_client_handshake(
+            &mut client,
+            "127.0.0.1:443",
+            Some(parsed.username()),
+            parsed.password(),
+        )
+        .await
+        .expect("socks5 handshake through bridge");
+
+        let mut buf = [0u8; 9];
+        client.read_exact(&mut buf).await.expect("read tunnel");
+        assert_eq!(&buf, b"OK_TUNNEL");
+        srv.await.expect("upstream task");
+    }
 }

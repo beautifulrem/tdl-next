@@ -340,6 +340,27 @@ fn validate_rejects_zero_proxy_port() {
 }
 
 #[test]
+fn validate_rejects_oversized_socks5_credentials() {
+    let over = "x".repeat(256);
+    for (username, password) in [(Some(over.clone()), None), (None, Some(over))] {
+        let cfg = AppConfig {
+            proxy: ProxyConfig::Socks5 {
+                host: "127.0.0.1".to_string(),
+                port: 1080,
+                username,
+                password,
+                remote_dns: true,
+            },
+            ..AppConfig::default()
+        };
+        assert!(matches!(
+            cfg.validate(),
+            Err(CoreError::InvalidConfig(msg)) if msg.contains("255")
+        ));
+    }
+}
+
+#[test]
 fn redact_url_credentials_strips_userinfo_across_malformed_slash_forms() {
     for (input, expected) in [
         (

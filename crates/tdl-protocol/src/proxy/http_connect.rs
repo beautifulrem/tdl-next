@@ -71,24 +71,17 @@ async fn dial_upstream_inner(
             } else {
                 target_authority.to_string()
             };
-            let tcp = TcpStream::connect(&proxy_addr)
+            let mut tcp = TcpStream::connect(&proxy_addr)
                 .await
                 .map_err(|e| ProtocolError::ProxyError(format!("SOCKS5 proxy TCP failed: {e}")))?;
-            let stream = if username.is_some() || password.is_some() {
-                tokio_socks::tcp::Socks5Stream::connect_with_password_and_socket(
-                    tcp,
-                    resolved_target.as_str(),
-                    username.as_deref().unwrap_or(""),
-                    password.as_deref().unwrap_or(""),
-                )
-                .await
-                .map_err(|e| ProtocolError::ProxyError(format!("SOCKS5 connect failed: {e}")))?
-            } else {
-                tokio_socks::tcp::Socks5Stream::connect_with_socket(tcp, resolved_target.as_str())
-                    .await
-                    .map_err(|e| ProtocolError::ProxyError(format!("SOCKS5 connect failed: {e}")))?
-            };
-            Ok(Box::new(stream))
+            super::socks::socks5_client_handshake(
+                &mut tcp,
+                resolved_target.as_str(),
+                username.as_deref(),
+                password.as_deref(),
+            )
+            .await?;
+            Ok(Box::new(tcp))
         }
         ProxyConfig::HttpConnect {
             host,

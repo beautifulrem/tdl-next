@@ -164,6 +164,13 @@ impl ProxyConfig {
 
         let cfg = match parsed.scheme() {
             "socks5" | "socks5h" => {
+                if username.as_deref().is_some_and(|u| u.len() > 255)
+                    || password.as_deref().is_some_and(|p| p.len() > 255)
+                {
+                    return Err(ProtocolError::ProxyError(
+                        "SOCKS5 username and password must each be at most 255 bytes".to_string(),
+                    ));
+                }
                 let port = parsed.port().unwrap_or(1080);
                 Self::Socks5 {
                     host,

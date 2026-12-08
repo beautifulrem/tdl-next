@@ -22,7 +22,6 @@ tokio.workspace = true
 tokio-rustls.workspace = true
 rustls.workspace = true
 rustls-native-certs.workspace = true
-tokio-socks.workspace = true
 async-trait.workspace = true
 
 aes.workspace = true

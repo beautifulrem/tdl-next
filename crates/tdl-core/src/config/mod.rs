@@ -542,6 +542,16 @@ impl AppConfig {
                 "proxy port must be in 1..=65535".to_string(),
             ));
         }
+        if let ProxyConfig::Socks5 {
+            username, password, ..
+        } = &self.proxy
+            && (username.as_deref().is_some_and(|u| u.len() > 255)
+                || password.as_deref().is_some_and(|p| p.len() > 255))
+        {
+            return Err(CoreError::InvalidConfig(
+                "SOCKS5 username and password must each be at most 255 bytes".to_string(),
+            ));
+        }
         if let ProxyConfig::HttpConnect {
             tls: true,
             tls_verify: false,
