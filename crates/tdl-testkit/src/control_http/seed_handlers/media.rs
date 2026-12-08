@@ -92,6 +92,7 @@ pub(in crate::control_http) async fn handle_seed_message(
 }
 
 #[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct SeedFileRequest {
     file_id: i64,
     data_b64: Option<String>,

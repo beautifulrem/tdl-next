@@ -393,15 +393,16 @@ class MockFile:
             return
         state = getattr(self, "_state", None)
         if state is not None:
-            state._sync_file(self)
+            if name in ("file_name", "mime_type", "media_kind"):
+                state._sync_messages_for_file(self)
+            else:
+                state._sync_file(self)
 
     def to_dict(self) -> dict[str, Any]:
         return {
             "file_id": int(self.file_id),
             "dc_id": int(self.dc_id),
             "data_b64": _encode_b64(self.data),
-            "file_name": self.file_name,
-            "mime_type": self.mime_type,
             "file_reference_b64": _encode_b64(self.file_reference),
             "refreshed_reference_b64": _encode_b64(self.refreshed_reference),
             "ref_expired": bool(self.ref_expired),
@@ -410,7 +411,6 @@ class MockFile:
             "cdn_iv_b64": _encode_b64(self.cdn_iv),
             "cdn_file_token_b64": _encode_b64(self.cdn_file_token),
             "cdn_corrupt_hash": bool(self.cdn_corrupt_hash),
-            "media_kind": self.media_kind,
         }
 
 

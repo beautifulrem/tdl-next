@@ -268,6 +268,12 @@ class _MockClusterState:
     def _sync_file(self, f: MockFile) -> None:
         self._http.post("/v1/seed/file", f.to_dict())
 
+    def _sync_messages_for_file(self, f: MockFile) -> None:
+        for msgs in self.messages.values():
+            for msg in msgs:
+                if msg.file is f or (msg.file is not None and msg.file.file_id == f.file_id):
+                    self._sync_message(msg)
+
     def _sync_message(self, msg: MockMessage) -> None:
         if msg.file is not None and msg.file.file_id not in self.files:
             msg.file._state = self

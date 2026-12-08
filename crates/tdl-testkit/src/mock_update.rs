@@ -311,7 +311,9 @@ async fn handle_http(req: Request<Incoming>, state: Arc<MockUpdateState>) -> Res
             filename,
             "tdln_checksums.txt" | "tdln_checksums.txt.sig" | "tdln_checksums.txt.asc"
         ) {
-            if filename != "tdln_checksums.txt" && !faults.include_signature {
+            if (filename != "tdln_checksums.txt" && !faults.include_signature)
+                || (filename == "tdln_checksums.txt.sig" && faults.use_asc_only)
+            {
                 return text_resp(StatusCode::NOT_FOUND, "signature omitted");
             }
 

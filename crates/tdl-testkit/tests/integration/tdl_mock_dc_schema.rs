@@ -126,18 +126,29 @@ async fn mock_dc_control_api_seed_fault_and_net_endpoints_contract() {
             "file_id": 40_101,
             "dc_id": 1,
             "data_b64": STANDARD.encode(&file_bytes_expired),
-            "file_name": "photo.jpg",
-            "mime_type": "image/jpeg",
             "file_reference_b64": STANDARD.encode(b"ref_v1"),
             "refreshed_reference_b64": STANDARD.encode(b"ref_v2"),
             "ref_expired": true,
             "cdn_enabled": false,
-            "cdn_file_token_b64": STANDARD.encode(b"py_cdn_tok"),
-            "media_kind": "photo"
+            "cdn_file_token_b64": STANDARD.encode(b"py_cdn_tok")
         })),
     )
     .await;
     assert_eq!(st, 200);
+    let (st, _) = http_request(
+        &control_url,
+        "POST",
+        "/v1/seed/file",
+        Some(&json!({
+            "file_id": 40_101,
+            "unknown_seed_field": true
+        })),
+    )
+    .await;
+    assert_eq!(
+        st, 400,
+        "unknown /v1/seed/file field must fail fast with 400"
+    );
 
     // 4. /v1/seed/message accepts peer_channel_id / peer_user_id + media_kind + forum_topic, rejects missing all peers
     let (st, _) = http_request(
