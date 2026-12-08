@@ -95,7 +95,7 @@ pub async fn run(
     .await;
 
     let shutdown_fut = async {
-        engine_arc.cancel_all().await;
+        engine_arc.cancel_all();
         let storage = engine_arc.storage().clone();
         if let Ok(engine_owned) = Arc::try_unwrap(engine_arc) {
             let _ = engine_owned.shutdown().await;

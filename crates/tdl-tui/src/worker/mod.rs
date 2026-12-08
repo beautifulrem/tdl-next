@@ -580,7 +580,7 @@ async fn quiesce_worker_tasks(
     cancel: Option<&CancelToken>,
 ) {
     engine.persist_resolved_peers().await;
-    engine.cancel_all().await;
+    engine.cancel_all();
     let drain_tasks = async { while bg_tasks.join_next().await.is_some() {} };
     if let Some(cancel) = cancel {
         let _ = tokio::time::timeout(drain, async {

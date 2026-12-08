@@ -270,7 +270,6 @@ impl TransferKernel {
             media.size = Some(0);
         }
         self.storage.upsert_task_with_crc(task, header_crc).await?;
-        self.storage.flush().await?;
         let writer = writer_opt
             .take()
             .ok_or_else(|| EngineError::Io("disk writer closed".into()))?;

@@ -210,9 +210,6 @@ impl TransferKernel {
                     EngineError::Io("disk writer still held after workers finished".into())
                 })?;
                 let dest = raw_writer.finalize(req.overwrite, mtime).await?;
-                if total_size == 0 {
-                    self.storage.flush().await?;
-                }
                 let final_progress = if let Some(shared) = shared {
                     let dc_id = shared.endpoint.effective_dc().await;
                     build_progress_snapshot(ProgressParams {
@@ -428,6 +425,7 @@ impl TransferKernel {
                 location: location.clone(),
                 ..shared.media.clone()
             });
+            task.state = *shared.task_state.lock().await;
             self.clear_rate_limit_and_flush(task).await?;
             return Ok(KnownInnerOutcome::SwitchToStream {
                 location,

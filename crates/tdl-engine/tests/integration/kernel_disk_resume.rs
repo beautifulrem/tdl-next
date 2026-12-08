@@ -605,7 +605,7 @@ async fn cancel_all_stops_active_transfers_but_not_later_ones() {
             break;
         }
     }
-    engine.cancel_all().await;
+    engine.cancel_all();
     let res = active.await.expect("join active");
     assert!(matches!(res, Err(EngineError::Canceled)), "got {res:?}");
     let task = engine
