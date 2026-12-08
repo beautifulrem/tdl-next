@@ -58,10 +58,9 @@ pub fn discover_tdata_paths_for(
         TargetOs::Linux => {
             let mut paths = Vec::new();
             if let Some(h) = home {
-                let legacy_tdata = h.join(".TelegramDesktop/tdata");
-                if has_any_settings_file(&legacy_tdata) {
-                    return vec![legacy_tdata];
-                }
+                // Keep legacy priority first without short-circuiting modern/Snap/Flatpak/XDG
+                // fallbacks when a stale or symlinked `.TelegramDesktop/tdata` lacks `key_data*`.
+                paths.push(h.join(".TelegramDesktop/tdata"));
                 paths.push(h.join(".local/share/Telegram Desktop/tdata"));
                 paths.push(h.join(".local/share/KotatogramDesktop/tdata"));
                 paths.push(h.join(".local/share/64Gram/tdata"));
@@ -101,10 +100,4 @@ pub fn discover_tdata_paths_for(
         }
         TargetOs::Other => Vec::new(),
     }
-}
-
-fn has_any_settings_file(tdata_dir: &Path) -> bool {
-    ['0', '1', 's']
-        .iter()
-        .any(|suf| tdata_dir.join(format!("settings{suf}")).is_file())
 }

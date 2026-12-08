@@ -332,13 +332,30 @@ fn roundtrips_synthetic_tdata_passcode_multi_account_and_rejects_bad_auth() {
 fn linux_snap_path_expansion_fixes_tilde_bug() {
     let tmp = tempdir().expect("tempdir");
     let home = tmp.path();
+    let legacy = home.join(".TelegramDesktop/tdata");
+    fs::create_dir_all(&legacy).expect("mkdir legacy");
+    fs::write(legacy.join("settings0"), b"stale").expect("write stale settings0");
     let snap_rev = home.join("snap/telegram-desktop/5913/.local/share/TelegramDesktop");
     fs::create_dir_all(&snap_rev).expect("mkdir snap");
+    let xdg = tmp.path().join("xdg-data");
 
-    let paths = discover_tdata_paths_for(TargetOs::Linux, Some(home), None, None);
+    let paths = discover_tdata_paths_for(TargetOs::Linux, Some(home), None, Some(&xdg));
+    assert_eq!(
+        paths.first(),
+        Some(&legacy),
+        "legacy .TelegramDesktop/tdata must keep first priority"
+    );
+    assert!(
+        paths.contains(&home.join(".local/share/TelegramDesktop/tdata")),
+        "stale legacy settings0 must not hide modern Linux tdata paths: {paths:?}"
+    );
     assert!(
         paths.contains(&snap_rev.join("tdata")),
         "expected expanded snap path in {paths:?}"
+    );
+    assert!(
+        paths.contains(&xdg.join("TelegramDesktop/tdata")),
+        "expected XDG_DATA_HOME fallback path in {paths:?}"
     );
     for p in &paths {
         assert!(
