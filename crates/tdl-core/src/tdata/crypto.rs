@@ -71,21 +71,23 @@ fn decode_tdf_owned(mut raw: Vec<u8>) -> Result<TdfFile, CoreError> {
 /// Opens `<dir>/<logical_name>{0,1,s}` in exact TDesktop probe order (`0`, `1`, `s`).
 pub fn open_tdf_file(dir: &Path, logical_name: &str) -> Result<TdfFile, CoreError> {
     let mut last_err: Option<CoreError> = None;
+    let record_io = |last_err: &mut Option<CoreError>, err: std::io::Error| {
+        let should_store = if err.kind() == ErrorKind::NotFound {
+            last_err.is_none()
+        } else {
+            !matches!(last_err, Some(CoreError::TdataError(_)))
+        };
+        if should_store {
+            *last_err = Some(CoreError::Io(err.to_string()));
+        }
+    };
     let cap = (MAX_TDF_FILE_BYTES as u64).saturating_add(1);
     for suffix in ['0', '1', 's'] {
         let candidate = dir.join(format!("{logical_name}{suffix}"));
         let meta = match fs::symlink_metadata(&candidate) {
             Ok(m) => m,
-            Err(e) if e.kind() == ErrorKind::NotFound => {
-                if last_err.is_none() {
-                    last_err = Some(CoreError::Io(e.to_string()));
-                }
-                continue;
-            }
             Err(e) => {
-                if !matches!(last_err, Some(CoreError::TdataError(_))) {
-                    last_err = Some(CoreError::Io(e.to_string()));
-                }
+                record_io(&mut last_err, e);
                 continue;
             }
         };
@@ -103,16 +105,8 @@ pub fn open_tdf_file(dir: &Path, logical_name: &str) -> Result<TdfFile, CoreErro
         }
         let file = match fs::File::open(&candidate) {
             Ok(f) => f,
-            Err(e) if e.kind() == ErrorKind::NotFound => {
-                if last_err.is_none() {
-                    last_err = Some(CoreError::Io(e.to_string()));
-                }
-                continue;
-            }
             Err(e) => {
-                if !matches!(last_err, Some(CoreError::TdataError(_))) {
-                    last_err = Some(CoreError::Io(e.to_string()));
-                }
+                record_io(&mut last_err, e);
                 continue;
             }
         };

@@ -282,7 +282,7 @@ async fn accept_loop(
             &mut conn_tasks,
             stream,
             permit,
-            Arc::clone(&state),
+            &state,
             stop_rx.clone(),
             request_cancel.clone(),
         );
@@ -305,7 +305,7 @@ fn spawn_connection(
     conn_tasks: &mut JoinSet<()>,
     stream: TcpStream,
     permit: OwnedSemaphorePermit,
-    state: Arc<ServerState>,
+    state: &Arc<ServerState>,
     mut conn_stop: watch::Receiver<bool>,
     conn_cancel: CancelToken,
 ) {
@@ -317,7 +317,7 @@ fn spawn_connection(
         Arc::clone(&activity),
     );
     let io = TokioIo::new(idle_stream);
-    let svc_state = Arc::clone(&state);
+    let svc_state = Arc::clone(state);
     let svc_activity = Arc::clone(&activity);
     let service = service_fn(move |req: Request<Incoming>| {
         let st = Arc::clone(&svc_state);
@@ -422,11 +422,10 @@ async fn handle_request_inner(
         req.headers(),
         entry,
         is_head,
-        state,
+        &state,
         in_flight,
         request_guard,
     )
-    .await
 }
 
 fn handle_index(allowlist: &ServeAllowlist, is_head: bool) -> Response<ServeBody> {
@@ -534,11 +533,11 @@ fn plan_media_response(
     )
 }
 
-async fn handle_media_request(
+fn handle_media_request(
     headers: &HeaderMap,
     entry: ServeMediaEntry,
     is_head: bool,
-    state: Arc<ServerState>,
+    state: &Arc<ServerState>,
     in_flight: OwnedSemaphorePermit,
     request_guard: ActiveRequestGuard,
 ) -> Response<ServeBody> {
@@ -558,7 +557,7 @@ async fn handle_media_request(
     else {
         return unsatisfiable_response(total_size);
     };
-    let Some(plan) = plan_media_response(&state, effective_range, content_type, total_size) else {
+    let Some(plan) = plan_media_response(state, effective_range, content_type, total_size) else {
         return unsatisfiable_response(total_size);
     };
 
@@ -568,13 +567,7 @@ async fn handle_media_request(
                 .readers
                 .get_or_open(&entry, &state.engine, state.takeout_id);
             let hold = StreamHold::new(in_flight, Arc::new(request_guard));
-            Response::new(spawn_range_stream(
-                parts,
-                epilogue,
-                reader,
-                Arc::clone(&state),
-                hold,
-            ))
+            Response::new(spawn_range_stream(parts, epilogue, reader, state, hold))
         }
         _ => Response::new(ServeBody::Empty),
     };

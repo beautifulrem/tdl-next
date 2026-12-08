@@ -201,7 +201,7 @@ impl SafePath {
     /// and Windows reserved names.
     pub fn resolve_contained(base_dir: &Path, rel_path: &Path) -> Result<Self, CoreError> {
         let segments = parse_and_validate_relative(rel_path)?;
-        Self::resolve_contained_segments(base_dir, segments)
+        Self::resolve_contained_segments(base_dir, &segments)
     }
 
     /// Validates `rel_path`, creates `base_dir` if it does not yet exist, then resolves `rel_path`
@@ -212,13 +212,10 @@ impl SafePath {
     ) -> Result<Self, CoreError> {
         let segments = parse_and_validate_relative(rel_path)?;
         std::fs::create_dir_all(base_dir)?;
-        Self::resolve_contained_segments(base_dir, segments)
+        Self::resolve_contained_segments(base_dir, &segments)
     }
 
-    fn resolve_contained_segments(
-        base_dir: &Path,
-        segments: Vec<String>,
-    ) -> Result<Self, CoreError> {
+    fn resolve_contained_segments(base_dir: &Path, segments: &[String]) -> Result<Self, CoreError> {
         let canon_base = std::fs::canonicalize(base_dir).map_err(|e| {
             CoreError::UnsafePath(format!(
                 "cannot canonicalize base directory '{}': {e}",
@@ -233,9 +230,9 @@ impl SafePath {
             )));
         }
 
-        let resolved_path = walk_and_verify_contained(&canon_base, &segments)?;
+        let resolved_path = walk_and_verify_contained(&canon_base, segments)?;
         let mut clean_rel = PathBuf::new();
-        for seg in &segments {
+        for seg in segments {
             clean_rel.push(seg);
         }
 
@@ -430,6 +427,85 @@ fn retry_transient_path_race(attempts: &mut u8) -> bool {
     true
 }
 
+enum SegmentStep {
+    Verified,
+    Missing,
+    Retry,
+}
+
+fn retry_or_io(attempts: &mut u8, err: &std::io::Error) -> Result<SegmentStep, CoreError> {
+    if retry_transient_path_race(attempts) {
+        Ok(SegmentStep::Retry)
+    } else {
+        Err(CoreError::Io(err.to_string()))
+    }
+}
+
+fn check_contained_segment(
+    canon_base: &Path,
+    next: &Path,
+    is_last: bool,
+    attempts: &mut u8,
+) -> Result<SegmentStep, CoreError> {
+    let meta = match std::fs::symlink_metadata(next) {
+        Ok(m) => m,
+        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(SegmentStep::Missing),
+        Err(e) if is_windows_delete_pending(&e) => return retry_or_io(attempts, &e),
+        Err(e) => return Err(CoreError::Io(e.to_string())),
+    };
+    if meta.file_type().is_symlink() {
+        return Err(CoreError::UnsafePath(format!(
+            "symlink not allowed inside base directory: '{}'",
+            next.display()
+        )));
+    }
+    if !is_last && !meta.is_dir() {
+        return Err(CoreError::UnsafePath(format!(
+            "intermediate component '{}' is not a directory",
+            next.display()
+        )));
+    }
+    if is_last && !meta.is_file() {
+        let detail = if meta.is_dir() {
+            "is a directory"
+        } else {
+            "is not a regular file"
+        };
+        return Err(CoreError::UnsafePath(format!(
+            "target path '{}' {detail}",
+            next.display()
+        )));
+    }
+    let canon_next = match std::fs::canonicalize(next) {
+        Ok(p) => p,
+        Err(e) if is_windows_delete_pending(&e) => return retry_or_io(attempts, &e),
+        Err(e) if e.kind() == ErrorKind::NotFound => match std::fs::symlink_metadata(next) {
+            Err(e2) if e2.kind() == ErrorKind::NotFound => return Ok(SegmentStep::Missing),
+            Ok(m2) if m2.file_type().is_symlink() => {
+                return Err(CoreError::UnsafePath(format!(
+                    "symlink not allowed inside base directory: '{}'",
+                    next.display()
+                )));
+            }
+            Ok(_) => return retry_or_io(attempts, &e),
+            Err(e2) if is_windows_delete_pending(&e2) => return retry_or_io(attempts, &e2),
+            Err(e2) => return Err(CoreError::Io(e2.to_string())),
+        },
+        Err(e) => return Err(CoreError::Io(e.to_string())),
+    };
+    if !canon_next.starts_with(canon_base) {
+        if is_windows_ntfs_deleted_path(&canon_next) && retry_transient_path_race(attempts) {
+            return Ok(SegmentStep::Retry);
+        }
+        return Err(CoreError::UnsafePath(format!(
+            "resolved path '{}' escaped base '{}'",
+            canon_next.display(),
+            canon_base.display()
+        )));
+    }
+    Ok(SegmentStep::Verified)
+}
+
 fn walk_and_verify_contained(canon_base: &Path, segments: &[String]) -> Result<PathBuf, CoreError> {
     let mut cur = canon_base.to_path_buf();
     let last_idx = segments.len() - 1;
@@ -438,87 +514,10 @@ fn walk_and_verify_contained(canon_base: &Path, segments: &[String]) -> Result<P
         let next = cur.join(seg);
         let mut attempts = 0u8;
         let missing_tail = loop {
-            match std::fs::symlink_metadata(&next) {
-                Ok(meta) => {
-                    if meta.file_type().is_symlink() {
-                        return Err(CoreError::UnsafePath(format!(
-                            "symlink not allowed inside base directory: '{}'",
-                            next.display()
-                        )));
-                    }
-                    if idx < last_idx && !meta.is_dir() {
-                        return Err(CoreError::UnsafePath(format!(
-                            "intermediate component '{}' is not a directory",
-                            next.display()
-                        )));
-                    }
-                    if idx == last_idx && !meta.is_file() {
-                        let detail = if meta.is_dir() {
-                            "is a directory"
-                        } else {
-                            "is not a regular file"
-                        };
-                        return Err(CoreError::UnsafePath(format!(
-                            "target path '{}' {detail}",
-                            next.display()
-                        )));
-                    }
-                    let canon_next = match std::fs::canonicalize(&next) {
-                        Ok(p) => p,
-                        Err(e) if is_windows_delete_pending(&e) => {
-                            if retry_transient_path_race(&mut attempts) {
-                                continue;
-                            }
-                            return Err(CoreError::Io(e.to_string()));
-                        }
-                        Err(e) if e.kind() == ErrorKind::NotFound => {
-                            match std::fs::symlink_metadata(&next) {
-                                Err(e2) if e2.kind() == ErrorKind::NotFound => break true,
-                                Ok(m2) if m2.file_type().is_symlink() => {
-                                    return Err(CoreError::UnsafePath(format!(
-                                        "symlink not allowed inside base directory: '{}'",
-                                        next.display()
-                                    )));
-                                }
-                                Ok(_) => {
-                                    if retry_transient_path_race(&mut attempts) {
-                                        continue;
-                                    }
-                                    return Err(CoreError::Io(e.to_string()));
-                                }
-                                Err(e2) if is_windows_delete_pending(&e2) => {
-                                    if retry_transient_path_race(&mut attempts) {
-                                        continue;
-                                    }
-                                    return Err(CoreError::Io(e2.to_string()));
-                                }
-                                Err(e2) => return Err(CoreError::Io(e2.to_string())),
-                            }
-                        }
-                        Err(e) => return Err(CoreError::Io(e.to_string())),
-                    };
-                    if !canon_next.starts_with(canon_base) {
-                        if is_windows_ntfs_deleted_path(&canon_next)
-                            && retry_transient_path_race(&mut attempts)
-                        {
-                            continue;
-                        }
-                        return Err(CoreError::UnsafePath(format!(
-                            "resolved path '{}' escaped base '{}'",
-                            canon_next.display(),
-                            canon_base.display()
-                        )));
-                    }
-                    break false;
-                }
-                Err(e) if e.kind() == ErrorKind::NotFound => break true,
-                Err(e) if is_windows_delete_pending(&e) => {
-                    if retry_transient_path_race(&mut attempts) {
-                        continue;
-                    }
-                    return Err(CoreError::Io(e.to_string()));
-                }
-                Err(e) => return Err(CoreError::Io(e.to_string())),
+            match check_contained_segment(canon_base, &next, idx == last_idx, &mut attempts)? {
+                SegmentStep::Verified => break false,
+                SegmentStep::Missing => break true,
+                SegmentStep::Retry => continue,
             }
         };
         cur = next;

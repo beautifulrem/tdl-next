@@ -129,11 +129,11 @@ pub(crate) fn spawn_range_stream(
     parts: Vec<(Bytes, ByteRange)>,
     epilogue: Bytes,
     reader: Arc<ServeMediaRangeReader>,
-    state: Arc<ServerState>,
+    state: &Arc<ServerState>,
     hold: StreamHold,
 ) -> ServeBody {
-    let state_for_spawn = Arc::clone(&state);
-    spawn_stream_body(&state, hold, move |tx, stream_cancel| async move {
+    let state_for_spawn = Arc::clone(state);
+    spawn_stream_body(state, hold, move |tx, stream_cancel| async move {
         for (header, range) in parts {
             if !header.is_empty() && !send_frame(&tx, header, &stream_cancel).await {
                 return;
