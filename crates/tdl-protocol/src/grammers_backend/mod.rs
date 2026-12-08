@@ -7,13 +7,12 @@ mod peers;
 use std::collections::HashSet;
 use std::net::SocketAddr;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, PoisonError, RwLock};
 use std::time::Duration;
 
 use async_trait::async_trait;
 use grammers_mtsender::SenderPoolHandle;
 use grammers_tl_types as tl;
-use tokio::sync::RwLock;
 use zeroize::Zeroizing;
 
 use crate::auth::{
@@ -289,8 +288,8 @@ impl GrammersBackend {
     /// Gracefully shuts down the main connection, media lanes, CDN senders, and proxy bridge.
     pub async fn shutdown(&self) {
         self.main.shutdown().await;
-        self.lane_pool.shutdown().await;
-        self.cdn_client.shutdown().await;
+        self.lane_pool.shutdown();
+        self.cdn_client.shutdown();
     }
 }
 
@@ -458,7 +457,11 @@ impl MtprotoBackend for GrammersBackend {
         api_hash: &str,
     ) -> Result<CodeToken, ProtocolError> {
         let handle = self.home_handle().await?;
-        let proxy_url = self.proxy_url.read().await.clone();
+        let proxy_url = self
+            .proxy_url
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone();
         request_login_code_rpc(
             &handle,
             &self.session,
@@ -535,7 +538,11 @@ impl MtprotoBackend for GrammersBackend {
         token: &[u8],
     ) -> Result<QrLoginStep, ProtocolError> {
         let handle = self.home_handle().await?;
-        let proxy_url = self.proxy_url.read().await.clone();
+        let proxy_url = self
+            .proxy_url
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone();
         import_login_token_rpc(
             &handle,
             &self.session,
@@ -559,12 +566,15 @@ impl MtprotoBackend for GrammersBackend {
                     "backend shut down".to_string(),
                 ));
             };
-            *self.proxy_url.write().await = new_proxy_url.clone();
-            self.lane_pool.set_proxy_url(new_proxy_url.clone()).await;
-            self.cdn_client.set_proxy_url(new_proxy_url).await;
+            *self
+                .proxy_url
+                .write()
+                .unwrap_or_else(PoisonError::into_inner) = new_proxy_url.clone();
+            self.lane_pool.set_proxy_url(new_proxy_url.clone());
+            self.cdn_client.set_proxy_url(new_proxy_url);
             self.missing_cdn_dcs
                 .lock()
-                .unwrap_or_else(|p| p.into_inner())
+                .unwrap_or_else(PoisonError::into_inner)
                 .clear();
             old
         };

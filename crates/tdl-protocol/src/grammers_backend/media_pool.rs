@@ -238,6 +238,6 @@ impl MediaPool for GrammersBackend {
     }
 
     async fn pool_metrics(&self) -> MediaPoolMetrics {
-        self.lane_pool.metrics().await
+        self.lane_pool.metrics()
     }
 }

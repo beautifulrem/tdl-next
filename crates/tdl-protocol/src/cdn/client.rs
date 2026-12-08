@@ -8,7 +8,7 @@ use grammers_mtproto::{mtp, transport};
 use grammers_mtsender::{Sender, ServerAddr, connect_with_auth};
 use grammers_tl_types as tl;
 use sha2::{Digest as _, Sha256};
-use tokio::sync::{Mutex, RwLock};
+use tokio::sync::RwLock;
 use zeroize::Zeroizing;
 
 use super::dh_rsa::{RsaPublicKeyEntry, generate_auth_key_with_rsa};
@@ -66,7 +66,7 @@ pub(crate) struct CdnClient {
     cdn_auth_keys: RwLock<HashMap<i32, CachedCdnAuthKey>>,
     next_auth_key_gen: AtomicU64,
     cdn_init_locks: crate::dc_locks::DcLocks,
-    cdn_senders: Mutex<CdnSenderPool>,
+    cdn_senders: std::sync::Mutex<CdnSenderPool>,
     shut_down: AtomicBool,
     cdn_hash_cache: std::sync::Mutex<CdnHashCache>,
 }
@@ -86,7 +86,7 @@ impl CdnClient {
             cdn_auth_keys: RwLock::new(HashMap::new()),
             next_auth_key_gen: AtomicU64::new(1),
             cdn_init_locks: crate::dc_locks::DcLocks::new(),
-            cdn_senders: Mutex::new(CdnSenderPool {
+            cdn_senders: std::sync::Mutex::new(CdnSenderPool {
                 proxy_url,
                 epoch: 0,
                 senders: HashMap::new(),
@@ -105,16 +105,22 @@ impl CdnClient {
         Ok(())
     }
 
-    pub(crate) async fn set_proxy_url(&self, proxy_url: Option<Zeroizing<String>>) {
-        let mut pool = self.cdn_senders.lock().await;
+    fn lock_senders(&self) -> std::sync::MutexGuard<'_, CdnSenderPool> {
+        self.cdn_senders
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    pub(crate) fn set_proxy_url(&self, proxy_url: Option<Zeroizing<String>>) {
+        let mut pool = self.lock_senders();
         pool.proxy_url = proxy_url;
         pool.epoch = pool.epoch.wrapping_add(1);
         pool.senders.clear();
     }
 
-    pub(crate) async fn shutdown(&self) {
+    pub(crate) fn shutdown(&self) {
         self.shut_down.store(true, Ordering::Release);
-        let mut pool = self.cdn_senders.lock().await;
+        let mut pool = self.lock_senders();
         pool.epoch = pool.epoch.wrapping_add(1);
         pool.senders.clear();
     }
@@ -184,7 +190,7 @@ impl CdnClient {
         {
             keys.remove(&dc_id);
         }
-        let mut pool = self.cdn_senders.lock().await;
+        let mut pool = self.lock_senders();
         pool.senders.retain(|&(key_dc_id, _), senders| {
             if key_dc_id == dc_id {
                 senders.retain(|s| s.generation != failed_gen);
@@ -341,7 +347,7 @@ impl CdnClient {
         {
             return;
         }
-        let mut pool = self.cdn_senders.lock().await;
+        let mut pool = self.lock_senders();
         if self.shut_down.load(Ordering::Acquire) || pool.epoch != pool_epoch {
             return;
         }
@@ -406,7 +412,7 @@ impl CdnFetchCtx<'_> {
         force_fresh: &mut bool,
     ) -> Result<CheckedOutSender, ProtocolError> {
         let (pooled, pool_epoch, proxy_url) = {
-            let mut pool = self.client.cdn_senders.lock().await;
+            let mut pool = self.client.lock_senders();
             self.client.ensure_open()?;
             let epoch = pool.epoch;
             let proxy_url = pool.proxy_url.clone();
@@ -813,7 +819,7 @@ mod tests {
         let client = CdnClient::new(12345, None, Some(Duration::from_secs(5)), None);
         let dc_id = 203;
         let pool_key: CdnSenderPoolKey = (dc_id, addr);
-        let epoch0 = client.cdn_senders.lock().await.epoch;
+        let epoch0 = client.lock_senders().epoch;
 
         let gen1 = client
             .store_auth_key(dc_id, Zeroizing::new([1u8; 256]))
@@ -844,7 +850,7 @@ mod tests {
             assert_eq!(cached.key[0], 2);
         }
         {
-            let pool = client.cdn_senders.lock().await;
+            let pool = client.lock_senders();
             let senders = pool
                 .senders
                 .get(&pool_key)
@@ -858,22 +864,16 @@ mod tests {
             .return_cdn_sender(pool_key, gen1.generation, epoch0, sender_gen1_b)
             .await;
         assert_eq!(
-            client
-                .cdn_senders
-                .lock()
-                .await
-                .senders
-                .get(&pool_key)
-                .map(Vec::len),
+            client.lock_senders().senders.get(&pool_key).map(Vec::len),
             Some(1)
         );
 
         // set_proxy_url atomically updates proxy_url, clears senders, and bumps epoch so
         // in-flight senders from an older epoch are dropped.
         let next_proxy = Some(Zeroizing::new("socks5://127.0.0.1:1080".to_string()));
-        client.set_proxy_url(next_proxy.clone()).await;
+        client.set_proxy_url(next_proxy.clone());
         {
-            let pool = client.cdn_senders.lock().await;
+            let pool = client.lock_senders();
             assert!(!pool.senders.contains_key(&pool_key));
             assert_eq!(pool.proxy_url, next_proxy);
             assert_eq!(pool.epoch, epoch0 + 1);
@@ -883,29 +883,17 @@ mod tests {
             .return_cdn_sender(pool_key, gen2.generation, epoch0, stale_epoch_sender)
             .await;
         assert!(
-            !client
-                .cdn_senders
-                .lock()
-                .await
-                .senders
-                .contains_key(&pool_key),
+            !client.lock_senders().senders.contains_key(&pool_key),
             "stale-epoch sender must not be re-pooled after set_proxy_url"
         );
 
         // Invalidating the current generation removes both the key and its pooled sender.
         client.invalidate_cdn_auth_key(dc_id, gen2.generation).await;
         assert!(!client.cdn_auth_keys.read().await.contains_key(&dc_id));
-        assert!(
-            !client
-                .cdn_senders
-                .lock()
-                .await
-                .senders
-                .contains_key(&pool_key)
-        );
+        assert!(!client.lock_senders().senders.contains_key(&pool_key));
 
         // Shutdown rejects subsequent CDN fetches without dialing.
-        client.shutdown().await;
+        client.shutdown();
         assert!(client.ensure_open().is_err());
 
         let _conns = accept_task.await.expect("accept task");
