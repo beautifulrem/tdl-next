@@ -1,5 +1,6 @@
+use std::ffi::OsString;
 use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 
 use crate::config::home_dir;
 
@@ -66,16 +67,49 @@ pub fn discover_tdata_paths_for(
                 paths.push(h.join(".local/share/64Gram/tdata"));
                 paths.push(h.join(".local/share/TelegramDesktop/tdata"));
 
-                // Fix Go `tpath_linux.go:32`: expand `<home>/snap/telegram-desktop/*/...` cleanly
+                // Fix Go `tpath_linux.go:32`: expand `<home>/snap/telegram-desktop/*/...` cleanly.
+                // Prefer the real directory referenced by a safe single-component `current`
+                // symlink, then numeric revisions descending (`10000` > `6088` > `5913`), then
+                // non-numeric directories such as `common`.
                 let snap_base = h.join("snap/telegram-desktop");
                 if let Ok(entries) = fs::read_dir(&snap_base) {
-                    let mut snap_entries: Vec<PathBuf> = entries
+                    let current_rev =
+                        fs::read_link(snap_base.join("current"))
+                            .ok()
+                            .and_then(|target| {
+                                let mut comps = target.components();
+                                match (comps.next(), comps.next()) {
+                                    (Some(Component::Normal(name)), None) => {
+                                        Some(name.to_os_string())
+                                    }
+                                    _ => None,
+                                }
+                            });
+                    let mut snap_entries: Vec<(OsString, PathBuf)> = entries
                         .flatten()
                         .filter(|e| e.file_type().is_ok_and(|t| t.is_dir()))
-                        .map(|e| e.path().join(".local/share/TelegramDesktop/tdata"))
+                        .map(|e| {
+                            (
+                                e.file_name(),
+                                e.path().join(".local/share/TelegramDesktop/tdata"),
+                            )
+                        })
                         .collect();
-                    snap_entries.sort();
-                    paths.extend(snap_entries);
+                    snap_entries.sort_by(|(a_name, _), (b_name, _)| {
+                        let rank = |name: &OsString| {
+                            let is_current = current_rev.as_deref() == Some(name.as_os_str());
+                            let numeric = name.to_str().and_then(|s| s.parse::<u64>().ok());
+                            match (is_current, numeric) {
+                                (true, _) => (0u8, 0u64),
+                                (false, Some(rev)) => (1u8, u64::MAX - rev),
+                                (false, None) => (2u8, 0u64),
+                            }
+                        };
+                        rank(a_name)
+                            .cmp(&rank(b_name))
+                            .then_with(|| a_name.cmp(b_name))
+                    });
+                    paths.extend(snap_entries.into_iter().map(|(_, path)| path));
                 }
 
                 // Flatpak candidate

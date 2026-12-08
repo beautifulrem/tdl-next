@@ -366,6 +366,62 @@ fn linux_snap_path_expansion_fixes_tilde_bug() {
 }
 
 #[test]
+fn linux_snap_revisions_prefer_current_and_sort_numerically_descending() {
+    let tmp = tempdir().expect("tempdir");
+    let home = tmp.path();
+    let snap_base = home.join("snap/telegram-desktop");
+    for dir in ["5913", "6088", "10000", "common"] {
+        fs::create_dir_all(
+            snap_base
+                .join(dir)
+                .join(".local/share/TelegramDesktop/tdata"),
+        )
+        .expect("mkdir snap rev");
+    }
+
+    let snap_order = |paths: &[std::path::PathBuf]| -> Vec<String> {
+        paths
+            .iter()
+            .filter_map(|p| p.strip_prefix(&snap_base).ok())
+            .filter_map(|rel| rel.components().next())
+            .map(|c| c.as_os_str().to_string_lossy().into_owned())
+            .collect()
+    };
+
+    // Without `current`, numeric revisions sort descending (10000 > 6088 > 5913) before `common`.
+    let paths = discover_tdata_paths_for(TargetOs::Linux, Some(home), None, None);
+    assert_eq!(snap_order(&paths), vec!["10000", "6088", "5913", "common"]);
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::symlink;
+
+        // Safe single-component `current -> 6088` ranks the real `6088` directory first.
+        symlink("6088", snap_base.join("current")).expect("symlink current -> 6088");
+        let with_current = discover_tdata_paths_for(TargetOs::Linux, Some(home), None, None);
+        assert_eq!(
+            snap_order(&with_current),
+            vec!["6088", "10000", "5913", "common"]
+        );
+        assert!(
+            !with_current
+                .iter()
+                .any(|p| p.components().any(|c| c.as_os_str() == "current")),
+            "must return real revision dir, never symlink path"
+        );
+
+        // Hostile traversal `current -> ../outside` is ignored.
+        fs::remove_file(snap_base.join("current")).expect("rm current");
+        symlink("../outside", snap_base.join("current")).expect("symlink hostile");
+        let with_hostile = discover_tdata_paths_for(TargetOs::Linux, Some(home), None, None);
+        assert_eq!(
+            snap_order(&with_hostile),
+            vec!["10000", "6088", "5913", "common"]
+        );
+    }
+}
+
+#[test]
 fn parse_mtp_config_rejects_i32_min_minus_version_without_panicking() {
     let local_key = [0x42u8; 256];
 
