@@ -3,7 +3,7 @@ use std::path::PathBuf;
 use std::str::FromStr;
 
 use serde::{Deserialize, Serialize};
-use tdl_protocol::{FileLocation, MessageSummary, OriginRef, ParsedLink};
+use tdl_protocol::{FileLocation, MessageSummary, OriginRef};
 use uuid::Uuid;
 
 use crate::chunk::ChunkBitmap;
@@ -209,7 +209,6 @@ pub struct TransferTask {
     pub kind: TransferKind,
     pub state: TransferState,
     pub media: Option<MediaDescriptor>,
-    pub source_link: Option<ParsedLink>,
     pub destination: Option<PathBuf>,
     pub staging_path: Option<PathBuf>,
     pub bitmap: ChunkBitmap,
@@ -229,7 +228,6 @@ impl TransferTask {
             kind,
             state: TransferState::Queued,
             media: None,
-            source_link: None,
             destination: None,
             staging_path: None,
             bitmap: ChunkBitmap::new(total_size),

@@ -38,12 +38,6 @@ fn upsert_task_and_bitmap_in_tx(
         .map(serde_json::to_string)
         .transpose()
         .map_err(|e| StorageError::Sqlite(format!("serialize media_json: {e}")))?;
-    let source_link_json = task
-        .source_link
-        .as_ref()
-        .map(serde_json::to_string)
-        .transpose()
-        .map_err(|e| StorageError::Sqlite(format!("serialize source_link_json: {e}")))?;
     let dest_str = task
         .destination
         .as_ref()
@@ -61,17 +55,16 @@ fn upsert_task_and_bitmap_in_tx(
     {
         let mut stmt = tx.prepare_cached(
             "INSERT INTO tasks (
-                 id, namespace, kind, state, total_size, media_json, source_link_json,
+                 id, namespace, kind, state, total_size, media_json,
                  destination, staging_path, created_at_ms, updated_at_ms, rate_limit_until_ms,
                  attempt, last_error
-             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)
              ON CONFLICT(id) DO UPDATE SET
                  namespace = excluded.namespace,
                  kind = excluded.kind,
                  state = excluded.state,
                  total_size = excluded.total_size,
                  media_json = excluded.media_json,
-                 source_link_json = excluded.source_link_json,
                  destination = excluded.destination,
                  staging_path = excluded.staging_path,
                  updated_at_ms = excluded.updated_at_ms,
@@ -86,7 +79,6 @@ fn upsert_task_and_bitmap_in_tx(
             task.state.as_str(),
             total_size_i64,
             media_json,
-            source_link_json,
             dest_str,
             staging_str,
             task.created_at_ms,

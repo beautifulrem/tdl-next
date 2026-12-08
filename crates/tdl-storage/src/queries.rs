@@ -60,7 +60,7 @@ pub(crate) fn query_all_namespaces(
 /// shared by every task query so the column list can never drift between them.
 macro_rules! task_select {
     () => {
-        "SELECT t.id, t.namespace, t.kind, t.state, t.total_size, t.media_json, t.source_link_json, t.destination, t.staging_path, t.created_at_ms, t.updated_at_ms, t.rate_limit_until_ms, t.attempt, t.last_error, b.compact_ranges FROM tasks t LEFT JOIN chunk_bitmaps b ON b.task_id = t.id"
+        "SELECT t.id, t.namespace, t.kind, t.state, t.total_size, t.media_json, t.destination, t.staging_path, t.created_at_ms, t.updated_at_ms, t.rate_limit_until_ms, t.attempt, t.last_error, b.compact_ranges FROM tasks t LEFT JOIN chunk_bitmaps b ON b.task_id = t.id"
     };
 }
 
@@ -277,7 +277,7 @@ pub(crate) fn load_task_row(
 
 fn parse_task_row(r: &Row<'_>) -> Result<TransferTask, StorageError> {
     let total_size = i64_to_u64(r.get(4)?, "total_size")?;
-    let bitmap = match r.get::<_, Option<Vec<u8>>>(14)? {
+    let bitmap = match r.get::<_, Option<Vec<u8>>>(13)? {
         Some(bytes) => ChunkBitmap::from_compact_bytes(total_size, &bytes)?,
         None => ChunkBitmap::new(total_size),
     };
@@ -287,13 +287,7 @@ fn parse_task_row(r: &Row<'_>) -> Result<TransferTask, StorageError> {
         .map(serde_json::from_str)
         .transpose()
         .map_err(|e| StorageError::DatabaseCorrupted(format!("corrupt media_json: {e}")))?;
-    let source_link = r
-        .get::<_, Option<String>>(6)?
-        .as_deref()
-        .map(serde_json::from_str)
-        .transpose()
-        .map_err(|e| StorageError::DatabaseCorrupted(format!("corrupt source_link_json: {e}")))?;
-    let attempt_raw: i64 = r.get(12)?;
+    let attempt_raw: i64 = r.get(11)?;
     let attempt = u32::try_from(attempt_raw)
         .map_err(|_| StorageError::DatabaseCorrupted(format!("invalid attempt {attempt_raw}")))?;
 
@@ -303,15 +297,14 @@ fn parse_task_row(r: &Row<'_>) -> Result<TransferTask, StorageError> {
         kind: transfer_kind_from_str(&r.get::<_, String>(2)?)?,
         state: transfer_state_from_str(&r.get::<_, String>(3)?)?,
         media,
-        source_link,
-        destination: r.get::<_, Option<String>>(7)?.map(PathBuf::from),
-        staging_path: r.get::<_, Option<String>>(8)?.map(PathBuf::from),
+        destination: r.get::<_, Option<String>>(6)?.map(PathBuf::from),
+        staging_path: r.get::<_, Option<String>>(7)?.map(PathBuf::from),
         bitmap,
-        created_at_ms: r.get(9)?,
-        updated_at_ms: r.get(10)?,
-        rate_limit_until_ms: r.get(11)?,
+        created_at_ms: r.get(8)?,
+        updated_at_ms: r.get(9)?,
+        rate_limit_until_ms: r.get(10)?,
         attempt,
-        last_error: r.get(13)?,
+        last_error: r.get(12)?,
     })
 }
 

@@ -586,7 +586,6 @@ async fn mark_chunk_done_resize_syncs_tasks_total_size_across_overlay_flush_and_
         kind: TransferKind::Download,
         state: TransferState::Running,
         media: None,
-        source_link: None,
         destination: Some(tmp.path().join("grow.bin")),
         staging_path: Some(tmp.path().join("grow.bin.part")),
         bitmap: ChunkBitmap::new(0),
