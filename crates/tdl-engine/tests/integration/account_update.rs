@@ -3,15 +3,13 @@ use std::io::Write;
 
 use tdl_core::{AppConfig, ProxyConfig};
 use tdl_engine::{
-    CancelToken, EngineConfig, EngineError, InstallChannel, UpdateNotifier, UpdateOptions,
-    UpdatePublicKey, extract_binary_from_zip, fetch_latest_stable,
+    CancelToken, EngineError, InstallChannel, UpdateNotifier, UpdateOptions, UpdatePublicKey,
+    extract_binary_from_zip, fetch_latest_stable,
 };
-use tdl_testkit::{MockHttpsProxy, MockSocks5Proxy, MockTelegramCluster, MockUpdateServer};
+use tdl_testkit::{MockHttpsProxy, MockSocks5Proxy, MockUpdateServer};
 use tempfile::tempdir;
 use zip::CompressionMethod;
 use zip::write::{SimpleFileOptions, ZipWriter};
-
-use crate::common::{open_engine, setup_engine_with_session};
 
 /// Release notices only ever read `/releases/latest`: a repo with nothing but pre-releases
 /// offers nothing (where `tdln update` would fall back to the list), and a failed check
@@ -77,13 +75,8 @@ async fn release_notices_read_only_the_latest_stable_release() {
 
 #[tokio::test]
 async fn update_check_falls_back_to_newest_prerelease_when_latest_404s() {
-    let cluster = MockTelegramCluster::start().await;
-    let (_tmp, engine, backend) = setup_engine_with_session(
-        cluster.build_client_session(),
-        &cluster,
-        AppConfig::default(),
-    )
-    .await;
+    let app = AppConfig::default();
+    let cancel = CancelToken::new();
 
     let http_srv = MockUpdateServer::start(false).await;
     http_srv.set_tag("v0.2.0-rc.1").await;
@@ -93,13 +86,13 @@ async fn update_check_falls_back_to_newest_prerelease_when_latest_404s() {
 
     // No stable release: `/releases/latest` 404s, so the list is used; the `v99.0.0` draft is ignored.
     let check = tdl_engine::check_update(
-        &engine.config().app,
+        &app,
         UpdateOptions {
             base_url: Some(http_srv.base_url().to_string()),
             current_version: Some("v0.1.0".to_string()),
             ..Default::default()
         },
-        &engine.cancel_token(),
+        &cancel,
     )
     .await
     .expect("check_update falls back to pre-release list");
@@ -111,13 +104,13 @@ async fn update_check_falls_back_to_newest_prerelease_when_latest_404s() {
 
     // An explicit `--version` that 404s must NOT silently fall back to another release.
     let missing_tag = tdl_engine::check_update(
-        &engine.config().app,
+        &app,
         UpdateOptions {
             base_url: Some(http_srv.base_url().to_string()),
             target_version: Some("v0.3.0".to_string()),
             ..Default::default()
         },
-        &engine.cancel_token(),
+        &cancel,
     )
     .await
     .expect_err("missing explicit tag must fail");
@@ -126,30 +119,22 @@ async fn update_check_falls_back_to_newest_prerelease_when_latest_404s() {
     // No releases at all: still a clean NotFound.
     http_srv.configure_faults(|f| f.return_404 = true).await;
     let none = tdl_engine::check_update(
-        &engine.config().app,
+        &app,
         UpdateOptions {
             base_url: Some(http_srv.base_url().to_string()),
             ..Default::default()
         },
-        &engine.cancel_token(),
+        &cancel,
     )
     .await
     .expect_err("no releases must fail");
     assert!(matches!(none, EngineError::NotFound(_)));
-
-    engine.shutdown().await.expect("shutdown");
-    backend.shutdown().await;
 }
 
 #[tokio::test]
 async fn update_check_and_apply_with_ed25519_tls_proxy_and_faults() {
-    let cluster = MockTelegramCluster::start().await;
-    let (_tmp, engine, backend) = setup_engine_with_session(
-        cluster.build_client_session(),
-        &cluster,
-        AppConfig::default(),
-    )
-    .await;
+    let app = AppConfig::default();
+    let cancel = CancelToken::new();
 
     let http_srv = MockUpdateServer::start(false).await;
     let payload_v9 = b"#!/bin/sh\necho upgraded-v9.9.9\n".to_vec();
@@ -157,14 +142,14 @@ async fn update_check_and_apply_with_ed25519_tls_proxy_and_faults() {
 
     // 1. check_update targets beautifulrem/tdl-next, validates tags, and NEVER leaks GITHUB_TOKEN to TDLN_UPDATE_BASE_URL
     let check = tdl_engine::check_update(
-        &engine.config().app,
+        &app,
         UpdateOptions {
             base_url: Some(http_srv.base_url().to_string()),
             current_version: Some("v0.1.0".to_string()),
             github_token: Some(zeroize::Zeroizing::new("ghp_must_not_leak".to_string())),
             ..Default::default()
         },
-        &engine.cancel_token(),
+        &cancel,
     )
     .await
     .expect("check_update latest");
@@ -175,14 +160,14 @@ async fn update_check_and_apply_with_ed25519_tls_proxy_and_faults() {
     assert!(paths.contains(&"/repos/beautifulrem/tdl-next/releases/latest".to_string()));
 
     let tag_check = tdl_engine::check_update(
-        &engine.config().app,
+        &app,
         UpdateOptions {
             base_url: Some(http_srv.base_url().to_string()),
             target_version: Some("9.9.9".to_string()),
             current_version: Some("v9.9.9".to_string()),
             ..Default::default()
         },
-        &engine.cancel_token(),
+        &cancel,
     )
     .await
     .expect("check_update tag");
@@ -195,13 +180,13 @@ async fn update_check_and_apply_with_ed25519_tls_proxy_and_faults() {
     );
 
     let bad_tag = tdl_engine::check_update(
-        &engine.config().app,
+        &app,
         UpdateOptions {
             base_url: Some(http_srv.base_url().to_string()),
             target_version: Some("../evil".to_string()),
             ..Default::default()
         },
-        &engine.cancel_token(),
+        &cancel,
     )
     .await
     .expect_err("path injection tag must fail");
@@ -216,14 +201,14 @@ async fn update_check_and_apply_with_ed25519_tls_proxy_and_faults() {
     fs::write(&exe_path, &original_bytes).expect("write exe");
 
     let apply_sha_only = tdl_engine::apply_update(
-        &engine.config().app,
+        &app,
         UpdateOptions {
             base_url: Some(http_srv.base_url().to_string()),
             current_version: Some("v0.1.0".to_string()),
             target_executable: Some(exe_path.clone()),
             ..Default::default()
         },
-        &engine.cancel_token(),
+        &cancel,
     )
     .await
     .expect("apply sha256 only");
@@ -243,7 +228,7 @@ async fn update_check_and_apply_with_ed25519_tls_proxy_and_faults() {
     fs::write(&exe_path, &original_bytes).expect("reset exe");
     // 3a. Fail closed when signing_public_key is set but release has no signature asset
     let missing_sig = tdl_engine::apply_update(
-        &engine.config().app,
+        &app,
         UpdateOptions {
             base_url: Some(http_srv.base_url().to_string()),
             current_version: Some("v0.1.0".to_string()),
@@ -251,7 +236,7 @@ async fn update_check_and_apply_with_ed25519_tls_proxy_and_faults() {
             signing_public_key: Some(UpdatePublicKey::Raw32(http_srv.public_key_bytes())),
             ..Default::default()
         },
-        &engine.cancel_token(),
+        &cancel,
     )
     .await
     .expect_err("missing sig must fail closed");
@@ -266,7 +251,7 @@ async fn update_check_and_apply_with_ed25519_tls_proxy_and_faults() {
         })
         .await;
     let bad_sig = tdl_engine::apply_update(
-        &engine.config().app,
+        &app,
         UpdateOptions {
             base_url: Some(http_srv.base_url().to_string()),
             current_version: Some("v0.1.0".to_string()),
@@ -274,7 +259,7 @@ async fn update_check_and_apply_with_ed25519_tls_proxy_and_faults() {
             signing_public_key: Some(UpdatePublicKey::Base64(http_srv.public_key_b64())),
             ..Default::default()
         },
-        &engine.cancel_token(),
+        &cancel,
     )
     .await
     .expect_err("tampered sig must fail");
@@ -289,7 +274,7 @@ async fn update_check_and_apply_with_ed25519_tls_proxy_and_faults() {
         })
         .await;
     let ok_asc = tdl_engine::apply_update(
-        &engine.config().app,
+        &app,
         UpdateOptions {
             base_url: Some(http_srv.base_url().to_string()),
             current_version: Some("v0.1.0".to_string()),
@@ -298,7 +283,7 @@ async fn update_check_and_apply_with_ed25519_tls_proxy_and_faults() {
             require_signature: true,
             ..Default::default()
         },
-        &engine.cancel_token(),
+        &cancel,
     )
     .await
     .expect("valid .asc + SPKI PEM");
@@ -316,14 +301,14 @@ async fn update_check_and_apply_with_ed25519_tls_proxy_and_faults() {
         })
         .await;
     let err_archive = tdl_engine::apply_update(
-        &engine.config().app,
+        &app,
         UpdateOptions {
             base_url: Some(http_srv.base_url().to_string()),
             current_version: Some("v0.1.0".to_string()),
             target_executable: Some(exe_path.clone()),
             ..Default::default()
         },
-        &engine.cancel_token(),
+        &cancel,
     )
     .await
     .expect_err("tampered archive");
@@ -337,14 +322,14 @@ async fn update_check_and_apply_with_ed25519_tls_proxy_and_faults() {
         })
         .await;
     let err_trav = tdl_engine::apply_update(
-        &engine.config().app,
+        &app,
         UpdateOptions {
             base_url: Some(http_srv.base_url().to_string()),
             current_version: Some("v0.1.0".to_string()),
             target_executable: Some(exe_path.clone()),
             ..Default::default()
         },
-        &engine.cancel_token(),
+        &cancel,
     )
     .await
     .expect_err("traversal entry must fail");
@@ -357,14 +342,14 @@ async fn update_check_and_apply_with_ed25519_tls_proxy_and_faults() {
         })
         .await;
     let err_sym = tdl_engine::apply_update(
-        &engine.config().app,
+        &app,
         UpdateOptions {
             base_url: Some(http_srv.base_url().to_string()),
             current_version: Some("v0.1.0".to_string()),
             target_executable: Some(exe_path.clone()),
             ..Default::default()
         },
-        &engine.cancel_token(),
+        &cancel,
     )
     .await
     .expect_err("symlink entry must fail");
@@ -377,14 +362,14 @@ async fn update_check_and_apply_with_ed25519_tls_proxy_and_faults() {
         })
         .await;
     let err_404 = tdl_engine::apply_update(
-        &engine.config().app,
+        &app,
         UpdateOptions {
             base_url: Some(http_srv.base_url().to_string()),
             current_version: Some("v0.1.0".to_string()),
             target_executable: Some(exe_path.clone()),
             ..Default::default()
         },
-        &engine.cancel_token(),
+        &cancel,
     )
     .await
     .expect_err("404 must fail");
@@ -396,14 +381,14 @@ async fn update_check_and_apply_with_ed25519_tls_proxy_and_faults() {
     fs::create_dir_all(cellar_exe.parent().expect("parent")).expect("mkdir cellar");
     fs::write(&cellar_exe, b"brew").expect("write cellar");
     let err_cellar = tdl_engine::apply_update(
-        &engine.config().app,
+        &app,
         UpdateOptions {
             base_url: Some(http_srv.base_url().to_string()),
             current_version: Some("v0.1.0".to_string()),
             target_executable: Some(cellar_exe),
             ..Default::default()
         },
-        &engine.cancel_token(),
+        &cancel,
     )
     .await
     .expect_err("Cellar path rejected");
@@ -419,14 +404,14 @@ async fn update_check_and_apply_with_ed25519_tls_proxy_and_faults() {
         fs::write(&ro_exe, &original_bytes).expect("write ro_exe");
         fs::set_permissions(&ro_dir, fs::Permissions::from_mode(0o555)).expect("chmod 0555");
         let err_ro = tdl_engine::apply_update(
-            &engine.config().app,
+            &app,
             UpdateOptions {
                 base_url: Some(http_srv.base_url().to_string()),
                 current_version: Some("v0.1.0".to_string()),
                 target_executable: Some(ro_exe),
                 ..Default::default()
             },
-            &engine.cancel_token(),
+            &cancel,
         )
         .await;
         fs::set_permissions(&ro_dir, fs::Permissions::from_mode(0o755)).expect("restore perms");
@@ -442,13 +427,13 @@ async fn update_check_and_apply_with_ed25519_tls_proxy_and_faults() {
 
     // 5a. Strict TLS rejects self-signed HTTPS server when CA is NOT trusted
     let tls_reject = tdl_engine::check_update(
-        &engine.config().app,
+        &app,
         UpdateOptions {
             base_url: Some(https_srv.base_url().to_string()),
             current_version: Some("v0.1.0".to_string()),
             ..Default::default()
         },
-        &engine.cancel_token(),
+        &cancel,
     )
     .await;
     assert!(
@@ -463,10 +448,7 @@ async fn update_check_and_apply_with_ed25519_tls_proxy_and_faults() {
     combined_pem.extend_from_slice(https_proxy.ca_cert_pem());
     fs::write(&combined_ca_path, &combined_pem).expect("write combined CA");
 
-    let proxy_tmp = tempdir().expect("proxy tmp");
-    let proxy_data_dir = proxy_tmp.path().join("state");
     let mut proxy_app = AppConfig {
-        data_dir: proxy_data_dir.clone(),
         custom_ca_pem_path: Some(combined_ca_path.clone()),
         proxy: ProxyConfig::HttpConnect {
             host: "127.0.0.1".to_string(),
@@ -480,36 +462,27 @@ async fn update_check_and_apply_with_ed25519_tls_proxy_and_faults() {
         ..AppConfig::default()
     };
     proxy_app.sync_proxy_ca().expect("sync ca");
-    let proxy_cfg = EngineConfig::from_app_config(proxy_app).expect("proxy cfg");
-    let proxy_engine = open_engine(&proxy_data_dir, proxy_cfg, &backend).await;
 
     fs::write(&exe_path, &original_bytes).expect("reset exe");
     let via_https_proxy = tdl_engine::apply_update(
-        &proxy_engine.config().app,
+        &proxy_app,
         UpdateOptions {
             base_url: Some(https_srv.base_url().to_string()),
             current_version: Some("v0.1.0".to_string()),
             target_executable: Some(exe_path.clone()),
             ..Default::default()
         },
-        &proxy_engine.cancel_token(),
+        &cancel,
     )
     .await
     .expect("apply_update via HTTPS proxy + custom CA");
     assert!(via_https_proxy.updated);
     assert!(https_proxy.tunneled_connections() >= 1);
     assert_eq!(fs::read(&exe_path).expect("updated"), payload_v9);
-    proxy_engine
-        .shutdown()
-        .await
-        .expect("shutdown proxy engine");
 
     // 5c. Also test via MockSocks5Proxy!
     let socks_proxy = MockSocks5Proxy::start(None).await;
-    let socks_tmp = tempdir().expect("socks tmp");
-    let socks_data_dir = socks_tmp.path().join("state");
     let socks_app = AppConfig {
-        data_dir: socks_data_dir.clone(),
         proxy: ProxyConfig::Socks5 {
             host: "127.0.0.1".to_string(),
             port: socks_proxy.addr().port(),
@@ -519,26 +492,20 @@ async fn update_check_and_apply_with_ed25519_tls_proxy_and_faults() {
         },
         ..AppConfig::default()
     };
-    let socks_cfg = EngineConfig::from_app_config(socks_app).expect("socks cfg");
-    let socks_engine = open_engine(&socks_data_dir, socks_cfg, &backend).await;
 
     let via_socks = tdl_engine::check_update(
-        &socks_engine.config().app,
+        &socks_app,
         UpdateOptions {
             base_url: Some(http_srv.base_url().to_string()),
             current_version: Some("v0.1.0".to_string()),
             ..Default::default()
         },
-        &socks_engine.cancel_token(),
+        &cancel,
     )
     .await
     .expect("check_update via SOCKS5 proxy");
     assert!(via_socks.update_available);
     assert!(socks_proxy.tunneled_connections() >= 1);
-    socks_engine
-        .shutdown()
-        .await
-        .expect("shutdown socks engine");
 
     // 6. Direct zip extraction safety verification (valid, traversal, symlink)
     let zip_tmp = tempdir().expect("zip tmp");
@@ -596,7 +563,4 @@ async fn update_check_and_apply_with_ed25519_tls_proxy_and_faults() {
     )
     .expect_err("zip traversal rejected");
     assert!(matches!(zip_trav_err, EngineError::UnsafePath(_)));
-
-    engine.shutdown().await.expect("shutdown");
-    backend.shutdown().await;
 }
