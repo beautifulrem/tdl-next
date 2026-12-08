@@ -14,7 +14,7 @@ use crate::fs_sec::enforce_db_sidecar_permissions;
 use crate::models::u64_to_i64;
 use crate::queries::load_bitmap_row;
 
-pub(crate) fn maybe_enforce_sidecar_permissions(
+fn maybe_enforce_sidecar_permissions(
     db_path: &Path,
     sidecar_ready: &mut bool,
 ) -> Result<(), StorageError> {
@@ -28,6 +28,16 @@ pub(crate) fn maybe_enforce_sidecar_permissions(
         *sidecar_ready = true;
     }
     Ok(())
+}
+
+pub(crate) fn enforce_sidecar_permissions_or_warn(db_path: &Path, sidecar_ready: &mut bool) {
+    if let Err(err) = maybe_enforce_sidecar_permissions(db_path, sidecar_ready) {
+        tracing::warn!(
+            db_path = %db_path.display(),
+            error = %err,
+            "post-commit WAL sidecar permission check failed"
+        );
+    }
 }
 
 fn checkpoint_truncate_impl(
@@ -372,13 +382,7 @@ fn flush_pending_bitmaps(
             .fetch_add(flushed, Ordering::Relaxed);
         cfg.metrics.total_writes.fetch_add(1, Ordering::Relaxed);
     }
-    if let Err(err) = maybe_enforce_sidecar_permissions(&cfg.db_path, sidecar_ready) {
-        tracing::warn!(
-            db_path = %cfg.db_path.display(),
-            error = %err,
-            "post-commit WAL sidecar permission check failed"
-        );
-    }
+    enforce_sidecar_permissions_or_warn(&cfg.db_path, sidecar_ready);
     Ok(())
 }
 

@@ -74,12 +74,14 @@ impl BackupManager {
 
         let cap_bytes = max_uncompressed_bytes.min(MAX_BACKUP_UNCOMPRESSED_BYTES);
         let mut file = File::open(path)?;
-        if !file.metadata()?.is_file() {
+        let fd_meta = file.metadata()?;
+        if !fd_meta.is_file() {
             return Err(StorageError::BackupFormat(format!(
                 "backup '{}' is not a regular file",
                 path.display()
             )));
         }
+        let file_len = fd_meta.len();
         let mut prefix = [0u8; 8];
         let mut n = 0usize;
         while n < prefix.len() {
@@ -92,11 +94,11 @@ impl BackupManager {
         }
 
         if n == 8 && has_encrypted_backup_magic(&prefix) {
-            decrypt_and_decompress(&mut file, &prefix, passphrase, cap_bytes)
+            decrypt_and_decompress(&mut file, file_len, &prefix, passphrase, cap_bytes)
         } else {
             let max_compressed =
                 zstd::compress_bound(cap_bytes).max(cap_bytes.saturating_add(1024));
-            if file.metadata()?.len() > max_compressed as u64 {
+            if file_len > max_compressed as u64 {
                 return Err(StorageError::BackupTooLarge {
                     limit_bytes: cap_bytes,
                 });
@@ -143,6 +145,7 @@ impl BackupManager {
 
 fn decrypt_and_decompress(
     file: &mut File,
+    file_len: u64,
     prefix: &[u8; 8],
     passphrase: Option<&str>,
     cap_bytes: usize,
@@ -154,6 +157,11 @@ fn decrypt_and_decompress(
     let max_encrypted_rest =
         (total_hdr_rest + zstd::compress_bound(cap_bytes) + ENCRYPTED_BACKUP_TAG_LEN)
             .max(cap_bytes + 1024);
+    if file_len > (prefix.len() as u64).saturating_add(max_encrypted_rest as u64) {
+        return Err(StorageError::BackupTooLarge {
+            limit_bytes: cap_bytes,
+        });
+    }
     let mut rest = Vec::new();
     file.by_ref()
         .take((max_encrypted_rest as u64).saturating_add(1))
@@ -269,5 +277,24 @@ mod tests {
                 "symlink at target file must still be rejected"
             );
         }
+    }
+
+    #[test]
+    fn read_backup_rejects_oversized_encrypted_file_upfront() {
+        use std::io::Write as _;
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("huge.backup.tdln");
+        let mut f = File::create(&path).expect("create");
+        f.write_all(ENCRYPTED_BACKUP_MAGIC).expect("write magic");
+        f.set_len(100 * 1024 * 1024).expect("set sparse len");
+        drop(f);
+
+        let err = BackupManager::read_backup(&path, Some("passphrase"), 64)
+            .expect_err("oversized encrypted backup must fail");
+        assert!(matches!(
+            err,
+            StorageError::BackupTooLarge { limit_bytes: 64 }
+        ));
     }
 }

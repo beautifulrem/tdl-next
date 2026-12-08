@@ -25,9 +25,10 @@ use crate::queries::{
 use crate::reconcile::reconcile_storage;
 use crate::writer::{
     AtomicMetrics, OverlayEntry, OverlayMap, PreparedNamespaceImport, PreparedSessionMeta,
-    WriteCommand, WriterConfig, delete_app_metadata_tx, delete_namespace_tx, import_prepared_tx,
-    maybe_enforce_sidecar_permissions, run_writer_actor, save_app_metadata_tx,
-    save_dc_endpoints_tx, save_session_split_tx, upsert_namespace_profile_tx, upsert_peers_tx,
+    WriteCommand, WriterConfig, delete_app_metadata_tx, delete_namespace_tx,
+    enforce_sidecar_permissions_or_warn, import_prepared_tx, run_writer_actor,
+    save_app_metadata_tx, save_dc_endpoints_tx, save_session_split_tx, upsert_namespace_profile_tx,
+    upsert_peers_tx,
 };
 
 const TASK_LOCK_SHARDS: usize = 64;
@@ -192,7 +193,7 @@ impl StorageHandle {
                 let res = ctx.and_then(|(conn, cfg, sidecar_ready)| {
                     let out = f(conn, cfg)?;
                     cfg.metrics.total_writes.fetch_add(1, Ordering::Relaxed);
-                    let _ = maybe_enforce_sidecar_permissions(&cfg.db_path, sidecar_ready);
+                    enforce_sidecar_permissions_or_warn(&cfg.db_path, sidecar_ready);
                     Ok(out)
                 });
                 let _ = reply.send(res);
