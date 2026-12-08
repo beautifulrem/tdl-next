@@ -93,13 +93,17 @@ impl TuiApp {
         self.qr_cache = None;
     }
 
-    pub(super) fn apply_auth_completed(&mut self, info: AuthSessionInfo) {
-        if info.namespace == self.active_namespace {
+    fn finish_active_auth(&mut self, namespace: &tdl_core::Namespace, status: &str) {
+        if *namespace == self.active_namespace {
             self.clear_auth_modal();
             self.dialogs_error = None;
         }
-        self.set_status(
-            false,
+        self.set_status(false, status);
+    }
+
+    pub(super) fn apply_auth_completed(&mut self, info: AuthSessionInfo) {
+        self.finish_active_auth(
+            &info.namespace,
             &format!(
                 "Authenticated ns '{}' (user {})",
                 info.namespace, info.user_id
@@ -125,12 +129,8 @@ impl TuiApp {
     }
 
     pub(super) fn apply_tdata_imported(&mut self, outcome: TdataImportOutcome) {
-        if outcome.session.namespace == self.active_namespace {
-            self.clear_auth_modal();
-            self.dialogs_error = None;
-        }
-        self.set_status(
-            false,
+        self.finish_active_auth(
+            &outcome.session.namespace,
             &format!(
                 "Imported tdata account {} into ns '{}'",
                 outcome.session.user_id, outcome.session.namespace
@@ -140,32 +140,23 @@ impl TuiApp {
 
     /// Drives the QR dialog. A token or 2FA step for a closed or superseded dialog is dropped.
     pub(super) fn apply_qr_step(&mut self, req_id: u64, step: QrStepOutcome) {
-        if let QrStepOutcome::Success(info) = step {
-            if info.namespace == self.active_namespace {
-                self.clear_auth_modal();
-                self.dialogs_error = None;
-            }
-            self.set_status(
-                false,
-                &format!(
-                    "QR login succeeded for ns '{}' (user {})",
-                    info.namespace, info.user_id
-                ),
-            );
-            return;
-        }
-        if !self.is_auth_reply_current(req_id) {
-            return;
-        }
-        self.settle_auth_req(req_id);
-        if !matches!(self.auth_modal, Some(AuthModal::QrLogin { .. })) {
-            return;
-        }
         match step {
+            QrStepOutcome::Success(info) => {
+                self.finish_active_auth(
+                    &info.namespace,
+                    &format!(
+                        "QR login succeeded for ns '{}' (user {})",
+                        info.namespace, info.user_id
+                    ),
+                );
+            }
             QrStepOutcome::Token {
                 login_url,
                 expires_unix,
             } => {
+                if !self.accept_qr_modal_reply(req_id) {
+                    return;
+                }
                 self.show_help = false;
                 self.clear_error_status();
                 self.auth_modal = Some(AuthModal::QrLogin {
@@ -175,6 +166,9 @@ impl TuiApp {
                 });
             }
             QrStepOutcome::PasswordRequired(challenge) => {
+                if !self.accept_qr_modal_reply(req_id) {
+                    return;
+                }
                 self.qr_poll_token = 0;
                 self.qr_cache = None;
                 self.auth_input_required(
@@ -185,8 +179,15 @@ impl TuiApp {
                     "2FA password required",
                 );
             }
-            QrStepOutcome::Success(_) => unreachable!(),
         }
+    }
+
+    fn accept_qr_modal_reply(&mut self, req_id: u64) -> bool {
+        if !self.is_auth_reply_current(req_id) {
+            return false;
+        }
+        self.settle_auth_req(req_id);
+        matches!(self.auth_modal, Some(AuthModal::QrLogin { .. }))
     }
 
     fn clear_error_status(&mut self) {

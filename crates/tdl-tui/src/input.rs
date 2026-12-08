@@ -3,7 +3,7 @@ mod auth;
 use crossterm::event::{
     KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseButton, MouseEvent, MouseEventKind,
 };
-use ratatui::layout::Rect;
+use ratatui::layout::Position;
 use zeroize::Zeroizing;
 
 use crate::config::TuiView;
@@ -317,32 +317,30 @@ impl TuiApp {
         }
         match mouse.kind {
             MouseEventKind::Down(MouseButton::Left) => {
-                let col = mouse.column;
-                let row = mouse.row;
-                for hitbox in self.hitboxes.header_tabs.into_iter().flatten() {
-                    let (rect, view) = hitbox;
-                    if point_in_rect(col, row, rect) {
+                let pos = Position::new(mouse.column, mouse.row);
+                for (rect, view) in self.hitboxes.header_tabs.into_iter().flatten() {
+                    if rect.contains(pos) {
                         return self.set_view(view);
                     }
                 }
                 if let Some(area) = self.hitboxes.primary_list_area
-                    && point_in_rect(col, row, area)
+                    && area.contains(pos)
                 {
                     if self.active_view == TuiView::Chats {
                         self.chats_focus = ChatsPaneFocus::ChatsList;
                     }
-                    let clicked =
-                        self.hitboxes.primary_list_offset + usize::from(row.saturating_sub(area.y));
+                    let clicked = self.hitboxes.primary_list_offset
+                        + usize::from(pos.y.saturating_sub(area.y));
                     self.select_primary_index(clicked);
                     return None;
                 }
                 if let Some(area) = self.hitboxes.secondary_list_area
-                    && point_in_rect(col, row, area)
+                    && area.contains(pos)
                     && self.active_view == TuiView::Chats
                 {
                     self.chats_focus = ChatsPaneFocus::MediaList;
                     let clicked = self.hitboxes.secondary_list_offset
-                        + usize::from(row.saturating_sub(area.y));
+                        + usize::from(pos.y.saturating_sub(area.y));
                     self.media_selected = clicked;
                     self.clamp_active_selection();
                 }
@@ -350,14 +348,13 @@ impl TuiApp {
             }
             MouseEventKind::ScrollDown | MouseEventKind::ScrollUp => {
                 if self.active_view == TuiView::Chats {
-                    let col = mouse.column;
-                    let row = mouse.row;
+                    let pos = Position::new(mouse.column, mouse.row);
                     if let Some(area) = self.hitboxes.secondary_list_area
-                        && point_in_rect(col, row, area)
+                        && area.contains(pos)
                     {
                         self.chats_focus = ChatsPaneFocus::MediaList;
                     } else if let Some(area) = self.hitboxes.primary_list_area
-                        && point_in_rect(col, row, area)
+                        && area.contains(pos)
                     {
                         self.chats_focus = ChatsPaneFocus::ChatsList;
                     }
@@ -451,13 +448,6 @@ impl TuiApp {
             message: Box::new((*msg).clone()),
         })
     }
-}
-
-const fn point_in_rect(col: u16, row: u16, rect: Rect) -> bool {
-    col >= rect.x
-        && col < rect.x.saturating_add(rect.width)
-        && row >= rect.y
-        && row < rect.y.saturating_add(rect.height)
 }
 
 #[cfg(test)]

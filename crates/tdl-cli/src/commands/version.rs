@@ -1,4 +1,4 @@
-use std::io::{self, Write};
+use std::io;
 use std::time::Duration;
 
 use serde::Serialize;
@@ -70,12 +70,7 @@ async fn draw_banner(banner: &Banner, paint: &Paint, animate: bool) -> Result<()
             text.push_str(&banner_row(banner, paint, y, laser));
             text.push('\n');
         }
-        {
-            let mut out = io::stdout().lock();
-            out.write_all(text.as_bytes())
-                .and_then(|()| out.flush())
-                .map_err(CliError::Io)?;
-        }
+        write_stdout_str(&text)?;
         if frame < frames {
             tokio::time::sleep(FRAME).await;
         }
