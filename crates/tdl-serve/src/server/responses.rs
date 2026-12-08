@@ -1,8 +1,7 @@
 use std::time::{Duration, UNIX_EPOCH};
 
 use bytes::Bytes;
-use http::{HeaderMap, HeaderValue, Request, Response, StatusCode, header};
-use hyper::body::Incoming;
+use http::{HeaderMap, HeaderValue, Response, StatusCode, header};
 
 use super::ServeBody;
 
@@ -161,34 +160,6 @@ pub(super) fn if_range_matches(
     false
 }
 
-pub(super) fn exceeded_header_budget(req: &Request<Incoming>, max_bytes: usize) -> bool {
-    exceeded_header_budget_parts(req.method().as_str(), req.uri(), req.headers(), max_bytes)
-}
-
-fn exceeded_header_budget_parts(
-    method: &str,
-    uri: &http::Uri,
-    headers: &HeaderMap,
-    max_bytes: usize,
-) -> bool {
-    let uri_len = uri
-        .scheme_str()
-        .map_or(0, |s| s.len().saturating_add(3))
-        .saturating_add(uri.authority().map_or(0, |a| a.as_str().len()))
-        .saturating_add(uri.path_and_query().map_or(0, |pq| pq.as_str().len()));
-    let mut total = method.len().saturating_add(uri_len).saturating_add(16);
-    if total > max_bytes {
-        return true;
-    }
-    for (name, val) in headers {
-        total = total.saturating_add(name.as_str().len() + val.as_bytes().len() + 4);
-        if total > max_bytes {
-            return true;
-        }
-    }
-    false
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -237,20 +208,5 @@ mod tests {
                 "expected None for non-canonical route {bad:?}"
             );
         }
-    }
-
-    #[test]
-    fn header_budget_rejects_oversized_uri_without_headers_and_absolute_authority() {
-        let empty = HeaderMap::new();
-        let long_path: http::Uri = format!("/{}", "a".repeat(600)).parse().expect("uri");
-        assert!(exceeded_header_budget_parts("GET", &long_path, &empty, 512));
-
-        let long_abs: http::Uri = format!("http://{}.example.com/", "b".repeat(520))
-            .parse()
-            .expect("abs uri");
-        assert!(exceeded_header_budget_parts("GET", &long_abs, &empty, 512));
-
-        let small: http::Uri = "/2001/11".parse().expect("small uri");
-        assert!(!exceeded_header_budget_parts("GET", &small, &empty, 512));
     }
 }

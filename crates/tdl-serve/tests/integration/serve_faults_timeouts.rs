@@ -339,7 +339,7 @@ async fn serve_slowloris_timeout_oversized_headers_client_drop_bounded_cache_and
         pipe_started.elapsed()
     );
 
-    // 2. Oversized header rejected with 431
+    // 2. Oversized header, OWS-padded header, and oversized URI rejected with wire-level 431
     let client = crate::common::http_client();
     let r_431 = client
         .get(format!("{base}/"))
@@ -349,6 +349,31 @@ async fn serve_slowloris_timeout_oversized_headers_client_drop_bounded_cache_and
         .await
         .expect("431");
     assert_eq!(r_431.status(), 431);
+
+    let mut ows_sock = TcpStream::connect(addr).await.expect("connect ows");
+    let ows_req = format!(
+        "GET / HTTP/1.1\r\nHost: {addr}\r\nX-Pad: {}a\r\n\r\n",
+        " ".repeat(2500)
+    );
+    ows_sock
+        .write_all(ows_req.as_bytes())
+        .await
+        .expect("write ows header");
+    let n_ows = ows_sock.read(&mut resp_buf).await.expect("read ows 431");
+    assert!(
+        std::str::from_utf8(&resp_buf[..n_ows])
+            .expect("utf8 ows")
+            .starts_with("HTTP/1.1 431"),
+        "OWS-padded wire header > max_header_bytes must return 431"
+    );
+
+    let r_431_uri = client
+        .get(format!("{base}/{}", "a".repeat(2500)))
+        .bearer_auth(&token)
+        .send()
+        .await
+        .expect("431 uri");
+    assert_eq!(r_431_uri.status(), 431);
 
     // 3. Mid-stream client disconnect does not wedge server
     {

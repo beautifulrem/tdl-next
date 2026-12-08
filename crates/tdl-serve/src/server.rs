@@ -32,9 +32,8 @@ use crate::stream::{ServeBody, StreamHold, spawn_range_stream};
 mod responses;
 
 use responses::{
-    apply_common_media_headers, exceeded_header_budget, format_last_modified, if_range_matches,
-    insert_base_headers, parse_media_route, plain_error_response, unauthorized_response,
-    unsatisfiable_response,
+    apply_common_media_headers, format_last_modified, if_range_matches, insert_base_headers,
+    parse_media_route, plain_error_response, unauthorized_response, unsatisfiable_response,
 };
 
 /// Running HTTP range server handle returned by [`start_serve`] / [`start_serve_session`].
@@ -333,6 +332,7 @@ fn spawn_connection(
     // `idle_connection_timeout`. `IdleTimeoutStream` enforces both timeouts separately.
     let conn = http1::Builder::new()
         .header_read_timeout(None)
+        .max_header_size(state.config.limits.max_header_bytes)
         .max_buf_size(state.config.limits.max_header_bytes.max(8192))
         .serve_connection(io, service);
 
@@ -381,13 +381,6 @@ async fn handle_request_inner(
     state: Arc<ServerState>,
     request_guard: ActiveRequestGuard,
 ) -> Response<ServeBody> {
-    if exceeded_header_budget(&req, state.config.limits.max_header_bytes) {
-        return plain_error_response(
-            StatusCode::REQUEST_HEADER_FIELDS_TOO_LARGE,
-            "request headers too large\n",
-        );
-    }
-
     // Mandatory bearer auth BEFORE method/route/allowlist evaluation.
     if !authorize_request(req.headers(), &state.token_digest) {
         return unauthorized_response();
