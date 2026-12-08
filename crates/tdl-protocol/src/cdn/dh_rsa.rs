@@ -637,15 +637,13 @@ mod tests {
     #[tokio::test]
     async fn factorize_pq_rejects_degenerate_and_prime_inputs_without_hanging() {
         for bad in [0u64, 1, 2, 3, 5, 7, 9_999_999_967, u64::MAX - 58] {
-            if bad == 0 || bad == 1 || is_prime_u64(bad) {
-                let err = factorize_pq_validated(bad, Some(Duration::from_secs(1)))
-                    .await
-                    .expect_err("degenerate/prime pq must fail");
-                assert!(
-                    matches!(err, ProtocolError::ProtocolViolation(_)),
-                    "{err:?}"
-                );
-            }
+            let err = factorize_pq_validated(bad, Some(Duration::from_secs(1)))
+                .await
+                .expect_err("degenerate/prime pq must fail");
+            assert!(
+                matches!(err, ProtocolError::ProtocolViolation(_)),
+                "pq={bad}: {err:?}"
+            );
         }
         assert_eq!(
             factorize_pq_validated(9, Some(Duration::from_secs(1)))
