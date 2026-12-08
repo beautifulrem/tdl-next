@@ -75,9 +75,22 @@ impl TdataReader {
             let authorization = parse_mtp_authorization(&auth_tdf, &key_data.local_key)?;
 
             let config_dir = tdata_dir.join(&file_key);
-            let config = open_tdf_file(&config_dir, "config")
-                .ok()
-                .and_then(|cfg_tdf| parse_mtp_config(&cfg_tdf, &key_data.local_key).ok());
+            let config = match std::fs::symlink_metadata(&config_dir) {
+                Ok(meta) if meta.file_type().is_symlink() => {
+                    return Err(CoreError::TdataError(format!(
+                        "refusing symlink tdata config directory '{}'",
+                        config_dir.display()
+                    )));
+                }
+                Ok(meta) if meta.is_dir() => match open_tdf_file(&config_dir, "config") {
+                    Ok(cfg_tdf) => parse_mtp_config(&cfg_tdf, &key_data.local_key).ok(),
+                    Err(CoreError::TdataError(msg)) if msg.starts_with("refusing symlink") => {
+                        return Err(CoreError::TdataError(msg));
+                    }
+                    Err(_) => None,
+                },
+                Ok(_) | Err(_) => None,
+            };
 
             accounts.push(TdataAccount {
                 index: idx,

@@ -495,3 +495,46 @@ fn rejects_oversized_tdf_and_deduplicates_account_indices() {
     let loaded = read_tdata_dir(&dup_dir, b"").expect("read deduped");
     assert_eq!(loaded.len(), 2);
 }
+
+#[cfg(unix)]
+#[test]
+fn tdata_reader_rejects_symlinked_config_dir_and_config_file() {
+    use std::os::unix::fs::symlink;
+
+    let tmp = tempdir().expect("tempdir");
+    let tdata = tmp.path().join("tdata");
+    fs::create_dir_all(&tdata).expect("mkdir tdata");
+    let specs = vec![SyntheticAccountSpec {
+        idx: 0,
+        user_id: 777,
+        main_dc: 2,
+        keys: vec![(2, [0x55u8; 256])],
+    }];
+    write_synthetic_tdata(&tdata, b"", &specs);
+
+    let file_key = tdesktop_file_key(&account_data_prefix(0));
+    let config_dir = tdata.join(&file_key);
+    let _ = fs::remove_dir_all(&config_dir);
+    let outside = tmp.path().join("outside");
+    fs::create_dir_all(&outside).expect("mkdir outside");
+
+    // 1. Symlinked `<tdata>/<file_key>` directory must be rejected.
+    symlink(&outside, &config_dir).expect("symlink config_dir");
+    let err = read_tdata_dir(&tdata, b"").expect_err("must reject symlinked config_dir");
+    assert!(
+        matches!(err, CoreError::TdataError(ref m) if m.contains("symlink")),
+        "expected symlink TdataError, got {err:?}"
+    );
+    fs::remove_file(&config_dir).expect("rm symlink config_dir");
+
+    // 2. Symlinked `<tdata>/<file_key>/config0` file must propagate the symlink error.
+    fs::create_dir_all(&config_dir).expect("mkdir real config_dir");
+    let outside_cfg = outside.join("fake_config");
+    fs::write(&outside_cfg, b"TDF$").expect("write outside cfg");
+    symlink(&outside_cfg, config_dir.join("config0")).expect("symlink config0");
+    let err = read_tdata_dir(&tdata, b"").expect_err("must reject symlinked config0");
+    assert!(
+        matches!(err, CoreError::TdataError(ref m) if m.contains("symlink")),
+        "expected symlink TdataError, got {err:?}"
+    );
+}
