@@ -1,3 +1,4 @@
+use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
 use std::time::Duration;
@@ -15,6 +16,60 @@ struct TakeoutSlot {
     id: Option<TakeoutSessionId>,
     active_users: Arc<AtomicUsize>,
     finished: Arc<AtomicBool>,
+}
+
+/// Cancel-safe drain guard for pending `finish_takeout` tasks: restores any uncompleted handles
+/// back into `cleanup_task` on drop (whether via `CancelToken` or external future drop).
+struct PendingCleanupGuard {
+    cleanup_task: Arc<StdMutex<Vec<JoinHandle<()>>>>,
+    current: Option<JoinHandle<()>>,
+    remaining: VecDeque<JoinHandle<()>>,
+}
+
+impl PendingCleanupGuard {
+    fn new(cleanup_task: Arc<StdMutex<Vec<JoinHandle<()>>>>, handles: Vec<JoinHandle<()>>) -> Self {
+        Self {
+            cleanup_task,
+            current: None,
+            remaining: handles.into(),
+        }
+    }
+
+    async fn drain(&mut self, cancel: Option<&CancelToken>) -> Result<(), EngineError> {
+        while let Some(handle) = self.remaining.pop_front() {
+            let current = self.current.insert(handle);
+            if let Some(cancel) = cancel {
+                tokio::select! {
+                    _ = current => {
+                        self.current = None;
+                    }
+                    () = cancel.cancelled() => {
+                        return Err(EngineError::Canceled);
+                    }
+                }
+            } else {
+                let _ = current.await;
+                self.current = None;
+            }
+        }
+        Ok(())
+    }
+}
+
+impl Drop for PendingCleanupGuard {
+    fn drop(&mut self) {
+        if self.current.is_none() && self.remaining.is_empty() {
+            return;
+        }
+        let mut tasks = self
+            .cleanup_task
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Some(handle) = self.current.take() {
+            tasks.push(handle);
+        }
+        tasks.extend(self.remaining.drain(..));
+    }
 }
 
 /// RAII lease on an active Telegram takeout session.
@@ -192,21 +247,9 @@ impl TakeoutManager {
                     }
                     std::mem::take(&mut *tasks)
                 };
-                let mut iter = pending_cleanups.into_iter();
-                while let Some(mut handle) = iter.next() {
-                    tokio::select! {
-                        _ = &mut handle => {}
-                        () = cancel.cancelled() => {
-                            let mut tasks = self
-                                .cleanup_task
-                                .lock()
-                                .unwrap_or_else(|poisoned| poisoned.into_inner());
-                            tasks.push(handle);
-                            tasks.extend(iter);
-                            return Err(EngineError::Canceled);
-                        }
-                    }
-                }
+                let mut cleanup_guard =
+                    PendingCleanupGuard::new(Arc::clone(&self.cleanup_task), pending_cleanups);
+                cleanup_guard.drain(Some(cancel)).await?;
 
                 let init_res = tokio::select! {
                     r = self.backend.init_takeout(&self.config) => r,
@@ -266,9 +309,9 @@ impl TakeoutManager {
             };
             (maybe_finish, std::mem::take(&mut *tasks))
         };
-        for handle in pending_handles {
-            let _ = handle.await;
-        }
+        let mut cleanup_guard =
+            PendingCleanupGuard::new(Arc::clone(&self.cleanup_task), pending_handles);
+        cleanup_guard.drain(None).await?;
         if let Some(id) = maybe_finish {
             self.backend.finish_takeout(id, success).await?;
         }
@@ -301,5 +344,65 @@ mod tests {
             .expect("queued caller must not wait for initialization")
             .expect_err("acquire canceled");
         assert!(err.is_canceled());
+    }
+
+    #[tokio::test]
+    async fn dropping_acquire_or_finish_mid_drain_restores_pending_cleanup_handles() {
+        let manager = TakeoutManager::new(
+            Arc::new(tdl_testkit::InMemBackend::new(0)),
+            TakeoutConfig::default(),
+            EngineEventBus::new(32, Duration::ZERO),
+        );
+        let release = Arc::new(tokio::sync::Notify::new());
+        let completed = Arc::new(AtomicBool::new(false));
+        let release_bg = Arc::clone(&release);
+        let completed_bg = Arc::clone(&completed);
+        let bg = tokio::spawn(async move {
+            release_bg.notified().await;
+            completed_bg.store(true, Ordering::Release);
+        });
+        manager
+            .cleanup_task
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .push(bg);
+
+        // Externally drop `acquire` mid-drain (without firing its CancelToken).
+        let cancel = CancelToken::new();
+        assert!(
+            tokio::time::timeout(Duration::from_millis(20), manager.acquire(&cancel))
+                .await
+                .is_err()
+        );
+        assert_eq!(
+            manager
+                .cleanup_task
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .len(),
+            1,
+            "dropping acquire mid-drain must restore uncompleted cleanup handle"
+        );
+
+        // Externally drop `finish` mid-drain as well.
+        assert!(
+            tokio::time::timeout(Duration::from_millis(20), manager.finish(true))
+                .await
+                .is_err()
+        );
+        assert_eq!(
+            manager
+                .cleanup_task
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .len(),
+            1,
+            "dropping finish mid-drain must restore uncompleted cleanup handle"
+        );
+
+        // Once the background cleanup completes, a subsequent `finish` must await it cleanly.
+        release.notify_one();
+        manager.finish(true).await.expect("finish drains cleanup");
+        assert!(completed.load(Ordering::Acquire));
     }
 }
