@@ -18,8 +18,8 @@ use hyper_util::rt::TokioIo;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use tokio::net::TcpListener;
-use tokio::sync::oneshot;
-use tokio::task::JoinHandle;
+use tokio::sync::watch;
+use tokio::task::{JoinHandle, JoinSet};
 
 use crate::mock_dc::MockTelegramCluster;
 
@@ -50,7 +50,7 @@ pub struct ControlServer {
     addr: SocketAddr,
     cluster: Arc<MockTelegramCluster>,
     net_registry: Arc<NetServerRegistry>,
-    shutdown_tx: Option<oneshot::Sender<()>>,
+    shutdown_tx: watch::Sender<bool>,
     task: Option<JoinHandle<()>>,
 }
 
@@ -70,24 +70,28 @@ impl ControlServer {
     ) -> Result<Self, std::io::Error> {
         let listener = TcpListener::bind(addr).await?;
         let local_addr = listener.local_addr()?;
-        let (shutdown_tx, mut shutdown_rx) = oneshot::channel::<()>();
+        let (shutdown_tx, shutdown_rx) = watch::channel(false);
         let cluster_clone = Arc::clone(&cluster);
         let net_registry = Arc::new(NetServerRegistry::default());
         let net_clone = Arc::clone(&net_registry);
 
         let task = tokio::spawn(async move {
+            let mut rx_accept = shutdown_rx.clone();
+            let mut conn_tasks = JoinSet::new();
             loop {
                 tokio::select! {
-                    _ = &mut shutdown_rx => {
+                    _ = rx_accept.changed() => {
                         break;
                     }
+                    Some(_) = conn_tasks.join_next(), if !conn_tasks.is_empty() => {}
                     accepted = listener.accept() => {
                         let Ok((stream, _peer)) = accepted else {
                             break;
                         };
                         let cl = Arc::clone(&cluster_clone);
                         let nr = Arc::clone(&net_clone);
-                        tokio::spawn(async move {
+                        let mut rx_conn = shutdown_rx.clone();
+                        conn_tasks.spawn(async move {
                             let svc = service_fn(move |req: Request<Incoming>| {
                                 let cl_inner = Arc::clone(&cl);
                                 let nr_inner = Arc::clone(&nr);
@@ -98,18 +102,24 @@ impl ControlServer {
                                 }
                             });
                             let io = TokioIo::new(stream);
-                            let _ = http1::Builder::new().serve_connection(io, svc).await;
+                            tokio::select! {
+                                _ = rx_conn.changed() => {}
+                                _ = http1::Builder::new().serve_connection(io, svc) => {}
+                            }
                         });
                     }
                 }
             }
+            drop(listener);
+            conn_tasks.abort_all();
+            while conn_tasks.join_next().await.is_some() {}
         });
 
         Ok(Self {
             addr: local_addr,
             cluster,
             net_registry,
-            shutdown_tx: Some(shutdown_tx),
+            shutdown_tx,
             task: Some(task),
         })
     }
@@ -128,23 +138,20 @@ impl ControlServer {
         }
     }
 
-    /// Gracefully stops accepting new control connections and awaits server loop exit.
+    /// Stops accepting new control connections, cancels active keep-alive handlers, and clears
+    /// auxiliary net servers only after all connection handlers have exited.
     pub async fn shutdown(mut self) {
-        self.net_registry.clear_all().await;
-        if let Some(tx) = self.shutdown_tx.take() {
-            let _ = tx.send(());
-        }
+        let _ = self.shutdown_tx.send(true);
         if let Some(task) = self.task.take() {
             let _ = task.await;
         }
+        self.net_registry.clear_all().await;
     }
 }
 
 impl Drop for ControlServer {
     fn drop(&mut self) {
-        if let Some(tx) = self.shutdown_tx.take() {
-            let _ = tx.send(());
-        }
+        let _ = self.shutdown_tx.send(true);
         if let Some(task) = self.task.take() {
             task.abort();
         }
@@ -348,5 +355,50 @@ mod tests {
             .expect_err("exceeds limit")
             .into_response();
         assert_eq!(err_resp.status(), StatusCode::PAYLOAD_TOO_LARGE);
+    }
+
+    #[tokio::test]
+    async fn shutdown_cancels_keep_alive_connections_and_releases_cluster_refs() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpStream;
+
+        let cluster = Arc::new(MockTelegramCluster::start().await);
+        let server = ControlServer::start(
+            "127.0.0.1:0".parse().expect("loopback addr"),
+            Arc::clone(&cluster),
+        )
+        .await
+        .expect("start control server");
+        let addr = server.addr;
+
+        // Open an HTTP/1.1 keep-alive connection and leave it idle after /v1/health.
+        let mut conn = TcpStream::connect(addr).await.expect("connect");
+        conn.write_all(
+            b"GET /v1/health HTTP/1.1\r\nHost: localhost\r\nConnection: keep-alive\r\n\r\n",
+        )
+        .await
+        .expect("write request");
+        let mut buf = [0u8; 512];
+        let n = conn.read(&mut buf).await.expect("read health response");
+        assert!(
+            std::str::from_utf8(&buf[..n])
+                .unwrap_or("")
+                .starts_with("HTTP/1.1 200 OK")
+        );
+
+        server.shutdown().await;
+        assert_eq!(
+            Arc::strong_count(&cluster),
+            1,
+            "shutdown must cancel and drain keep-alive handlers holding cluster refs"
+        );
+        let eof = tokio::time::timeout(std::time::Duration::from_secs(2), conn.read(&mut buf))
+            .await
+            .expect("keep-alive socket should close promptly on shutdown")
+            .expect("read after shutdown");
+        assert_eq!(
+            eof, 0,
+            "expected EOF on keep-alive connection after shutdown"
+        );
     }
 }
