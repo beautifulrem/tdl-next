@@ -198,7 +198,12 @@ impl AccountCredentialsDto {
     }
 
     pub(super) fn into_domain(mut self) -> Result<AccountCredentials, StorageError> {
-        let namespace = Namespace::new(&self.namespace)?;
+        let namespace = Namespace::new(&self.namespace).map_err(|e| {
+            StorageError::VaultCorrupted(format!(
+                "corrupt account namespace '{}': {e}",
+                self.namespace
+            ))
+        })?;
         let dc_auth_keys =
             decode_auth_keys_b64(&self.dc_auth_keys_b64, "", StorageError::VaultCorrupted)?;
         Ok(AccountCredentials {
@@ -298,4 +303,29 @@ where
     tokio::task::spawn_blocking(f)
         .await
         .map_err(|e| StorageError::Io(format!("secret task panicked: {e}")))?
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn corrupt_account_dto_namespace_returns_vault_corrupted() {
+        let dto = AccountCredentialsDto {
+            namespace: "../bad".to_string(),
+            user_id: Some(1),
+            app_id: 2040,
+            app_hash: "b18441a1ff607e10a989891a5462e627".to_string(),
+            app_kind: "desktop".to_string(),
+            dc_auth_keys_b64: BTreeMap::new(),
+            proxy_password: None,
+        };
+        let err = dto
+            .into_domain()
+            .expect_err("invalid stored namespace must fail");
+        assert!(
+            matches!(err, StorageError::VaultCorrupted(_)),
+            "expected VaultCorrupted, got {err:?}"
+        );
+    }
 }

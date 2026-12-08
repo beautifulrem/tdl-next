@@ -134,8 +134,12 @@ pub(crate) fn query_transfer_history(
     collect_rows(&mut stmt, params![ns, limit], |r| {
         Ok(TransferHistoryEntry {
             id: r.get(0)?,
-            task_id: r.get::<_, String>(1)?.parse()?,
-            namespace: Namespace::new(&r.get::<_, String>(2)?)?,
+            task_id: r
+                .get::<_, String>(1)?
+                .parse()
+                .map_err(|e| corrupt_field("transfer_history.task_id", e))?,
+            namespace: Namespace::new(&r.get::<_, String>(2)?)
+                .map_err(|e| corrupt_field("transfer_history.namespace", e))?,
             kind: transfer_kind_from_str(&r.get::<_, String>(3)?)?,
             final_state: transfer_state_from_str(&r.get::<_, String>(4)?)?,
             destination: r.get::<_, Option<String>>(5)?.map(PathBuf::from),
@@ -254,7 +258,8 @@ pub(crate) fn load_bitmap_row(
     query_opt_row(&mut stmt, params![task_id.to_string()], |r| {
         let total_size = i64_to_u64(r.get(0)?, "total_size")?;
         let compact: Vec<u8> = r.get(1)?;
-        let bm = ChunkBitmap::from_compact_bytes(total_size, &compact)?;
+        let bm = ChunkBitmap::from_compact_bytes(total_size, &compact)
+            .map_err(|e| corrupt_field("chunk_bitmaps.compact_ranges", e))?;
         let crc = r
             .get::<_, Option<i64>>(2)?
             .map(|v| {
@@ -275,10 +280,15 @@ pub(crate) fn load_task_row(
     query_opt_row(&mut stmt, params![task_id.to_string()], parse_task_row)
 }
 
+fn corrupt_field(field: &str, err: tdl_core::CoreError) -> StorageError {
+    StorageError::DatabaseCorrupted(format!("corrupt {field}: {err}"))
+}
+
 fn parse_task_row(r: &Row<'_>) -> Result<TransferTask, StorageError> {
     let total_size = i64_to_u64(r.get(4)?, "total_size")?;
     let bitmap = match r.get::<_, Option<Vec<u8>>>(13)? {
-        Some(bytes) => ChunkBitmap::from_compact_bytes(total_size, &bytes)?,
+        Some(bytes) => ChunkBitmap::from_compact_bytes(total_size, &bytes)
+            .map_err(|e| corrupt_field("chunk_bitmaps.compact_ranges", e))?,
         None => ChunkBitmap::new(total_size),
     };
     let media = r
@@ -292,8 +302,12 @@ fn parse_task_row(r: &Row<'_>) -> Result<TransferTask, StorageError> {
         .map_err(|_| StorageError::DatabaseCorrupted(format!("invalid attempt {attempt_raw}")))?;
 
     Ok(TransferTask {
-        id: r.get::<_, String>(0)?.parse()?,
-        namespace: Namespace::new(&r.get::<_, String>(1)?)?,
+        id: r
+            .get::<_, String>(0)?
+            .parse()
+            .map_err(|e| corrupt_field("tasks.id", e))?,
+        namespace: Namespace::new(&r.get::<_, String>(1)?)
+            .map_err(|e| corrupt_field("tasks.namespace", e))?,
         kind: transfer_kind_from_str(&r.get::<_, String>(2)?)?,
         state: transfer_state_from_str(&r.get::<_, String>(3)?)?,
         media,
@@ -310,7 +324,8 @@ fn parse_task_row(r: &Row<'_>) -> Result<TransferTask, StorageError> {
 
 fn parse_namespace_row(r: &Row<'_>) -> Result<NamespaceRecord, StorageError> {
     Ok(NamespaceRecord {
-        namespace: Namespace::new(&r.get::<_, String>(0)?)?,
+        namespace: Namespace::new(&r.get::<_, String>(0)?)
+            .map_err(|e| corrupt_field("namespaces.namespace", e))?,
         app_kind: r.get(1)?,
         api_id: r.get(2)?,
         home_dc: r.get(3)?,

@@ -441,18 +441,32 @@ impl SecretStore {
         match self.status.active_backend {
             SecretBackendKind::OsKeyring => {
                 let list = self.keyring_index_list()?;
-                Ok(list.iter().map(Namespace::new).collect::<Result<_, _>>()?)
+                list.iter()
+                    .map(|raw| {
+                        Namespace::new(raw).map_err(|e| {
+                            StorageError::VaultCorrupted(format!(
+                                "corrupt keyring index namespace '{raw}': {e}"
+                            ))
+                        })
+                    })
+                    .collect()
             }
             SecretBackendKind::EncryptedFile => {
                 if !path_exists_non_symlink(&self.vault_path)? {
                     return Ok(Vec::new());
                 }
                 let vault = self.read_or_init_vault()?;
-                Ok(vault
+                vault
                     .accounts
                     .keys()
-                    .map(Namespace::new)
-                    .collect::<Result<_, _>>()?)
+                    .map(|raw| {
+                        Namespace::new(raw).map_err(|e| {
+                            StorageError::VaultCorrupted(format!(
+                                "corrupt vault account namespace '{raw}': {e}"
+                            ))
+                        })
+                    })
+                    .collect()
             }
         }
     }

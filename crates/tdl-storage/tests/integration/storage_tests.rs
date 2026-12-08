@@ -704,3 +704,40 @@ async fn upserting_an_empty_bitmap_discards_the_old_header_crc() {
     assert_eq!(crc, None);
     storage.shutdown().await.expect("shutdown");
 }
+
+#[tokio::test]
+async fn corrupt_persisted_sqlite_fields_return_database_corrupted() {
+    let dir = tempdir().expect("tempdir");
+    let storage = StorageHandle::open_in_dir(dir.path()).await.expect("open");
+    let task = TransferTask::new(Namespace::default(), TransferKind::Download, 8192, 100);
+    storage.upsert_task(&task).await.expect("upsert");
+    storage.flush().await.expect("flush");
+
+    // Corrupt `chunk_bitmaps.compact_ranges` directly in SQLite (non-multiple-of-16 payload).
+    let raw = rusqlite::Connection::open(storage.db_path()).expect("raw open");
+    raw.execute(
+        "UPDATE chunk_bitmaps SET compact_ranges = X'DEADBEEF' WHERE task_id = ?1;",
+        rusqlite::params![task.id.to_string()],
+    )
+    .expect("corrupt compact_ranges");
+    drop(raw);
+
+    let err_task = storage
+        .get_task(task.id)
+        .await
+        .expect_err("corrupt compact_ranges must fail get_task");
+    assert!(
+        matches!(err_task, StorageError::DatabaseCorrupted(_)),
+        "expected DatabaseCorrupted, got {err_task:?}"
+    );
+    let err_bm = storage
+        .get_bitmap_with_crc(task.id)
+        .await
+        .expect_err("corrupt compact_ranges must fail get_bitmap_with_crc");
+    assert!(
+        matches!(err_bm, StorageError::DatabaseCorrupted(_)),
+        "expected DatabaseCorrupted, got {err_bm:?}"
+    );
+
+    storage.shutdown().await.expect("shutdown");
+}

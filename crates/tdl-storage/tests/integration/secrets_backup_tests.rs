@@ -646,6 +646,67 @@ async fn backup_import_rejects_non_positive_auth_key_dc_ids_and_i32_min_endpoint
         assert!(secrets.load_account(&ns).is_err(), "must not mutate vault");
     }
 
+    // Invalid namespace name and blank custom app_hash must also fail as BackupFormat.
+    let bad_ns_bundle = NamespaceBackupBundle {
+        version: BACKUP_BUNDLE_VERSION,
+        namespaces: BTreeMap::from([(
+            "../escape".to_string(),
+            NamespaceBackupEntry {
+                api_id: Some(2040),
+                app_hash: None,
+                app_kind: "desktop".to_string(),
+                home_dc: 2,
+                user_id: None,
+                username: None,
+                first_name: None,
+                last_name: None,
+                is_bot: false,
+                dc_auth_keys_b64: BTreeMap::new(),
+                dc_endpoints: Vec::new(),
+                updates_state: None,
+                peers: Vec::new(),
+                proxy_password: None,
+            },
+        )]),
+    };
+    let err_ns = BackupManager::import_bundle(&storage, &secrets, &bad_ns_bundle, 5_000)
+        .await
+        .expect_err("invalid backup namespace must fail");
+    assert!(
+        matches!(err_ns, StorageError::BackupFormat(_)),
+        "expected BackupFormat for bad namespace, got {err_ns:?}"
+    );
+
+    let bad_custom_bundle = NamespaceBackupBundle {
+        version: BACKUP_BUNDLE_VERSION,
+        namespaces: BTreeMap::from([(
+            ns.as_str().to_string(),
+            NamespaceBackupEntry {
+                api_id: Some(2040),
+                app_hash: Some("   ".to_string()),
+                app_kind: "custom".to_string(),
+                home_dc: 2,
+                user_id: None,
+                username: None,
+                first_name: None,
+                last_name: None,
+                is_bot: false,
+                dc_auth_keys_b64: BTreeMap::from([(2, valid_b64.clone())]),
+                dc_endpoints: Vec::new(),
+                updates_state: None,
+                peers: Vec::new(),
+                proxy_password: None,
+            },
+        )]),
+    };
+    let err_custom = BackupManager::import_bundle(&storage, &secrets, &bad_custom_bundle, 5_000)
+        .await
+        .expect_err("blank custom app_hash must fail");
+    assert!(
+        matches!(err_custom, StorageError::BackupFormat(_)),
+        "expected BackupFormat for blank custom app_hash, got {err_custom:?}"
+    );
+
     let bad_ep_bundle = NamespaceBackupBundle {
         version: BACKUP_BUNDLE_VERSION,
         namespaces: BTreeMap::from([(

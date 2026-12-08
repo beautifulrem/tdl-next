@@ -357,7 +357,9 @@ fn stage_bundle_import(
 
     let mut staged = Vec::with_capacity(bundle.namespaces.len());
     for (ns_name, entry) in &bundle.namespaces {
-        let namespace = Namespace::new(ns_name)?;
+        let namespace = Namespace::new(ns_name).map_err(|e| {
+            StorageError::BackupFormat(format!("invalid namespace '{ns_name}': {e}"))
+        })?;
         if entry.home_dc <= 0 {
             return Err(StorageError::BackupFormat(format!(
                 "invalid home_dc {} for namespace '{namespace}'",
@@ -453,19 +455,23 @@ fn resolve_profile_and_credentials(
                     "custom namespace '{namespace}' requires api_id"
                 ))
             })?;
+            if id <= 0 {
+                return Err(StorageError::BackupFormat(format!(
+                    "api_id must be positive for namespace '{namespace}', got {id}"
+                )));
+            }
             if has_secrets {
                 let hash = entry.app_hash.as_deref().ok_or_else(|| {
                     StorageError::BackupFormat(format!(
                         "custom namespace '{namespace}' with credentials requires app_hash"
                     ))
                 })?;
-                AppProfile::custom(id, hash)?
+                AppProfile::custom(id, hash).map_err(|e| {
+                    StorageError::BackupFormat(format!(
+                        "invalid custom profile for namespace '{namespace}': {e}"
+                    ))
+                })?
             } else {
-                if id <= 0 {
-                    return Err(StorageError::BackupFormat(format!(
-                        "api_id must be positive for namespace '{namespace}', got {id}"
-                    )));
-                }
                 return Ok(("custom".to_string(), Some(id), None));
             }
         }
