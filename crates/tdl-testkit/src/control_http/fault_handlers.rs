@@ -1,8 +1,3 @@
-use std::collections::HashMap;
-use std::time::Duration;
-
-use base64::Engine as _;
-use base64::engine::general_purpose::STANDARD;
 use grammers_tl_types::{self as tl, Identifiable};
 use http::{Response, StatusCode};
 use http_body_util::Full;
@@ -14,39 +9,10 @@ use crate::mock_dc::{GenericFaultAction, GenericFaultRule, MockTelegramCluster};
 
 use super::{bad_request, json_resp, parse_json_value_or_empty_obj, parse_optional_json};
 
-#[derive(Debug, Default, Deserialize)]
-struct FloodWaitPatch {
-    seconds: Option<u32>,
-    premium: Option<bool>,
-}
-
-#[derive(Debug, Default, Deserialize)]
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct FaultPatchRequest {
-    expired_file_refs_b64: Option<Vec<String>>,
-    chunk_delay_ms: Option<u64>,
-    upload_delay_ms: Option<u64>,
-    migrate_file_to_dc: Option<HashMap<String, i32>>,
-    expired_peer_photos: Option<Vec<i64>>,
-    cdn_redirect_files: Option<Vec<i64>>,
-    tamper_cdn_offsets: Option<Vec<i64>>,
-    truncate_cdn_offsets: Option<HashMap<String, usize>>,
-    omit_cdn_hashes: Option<bool>,
-    partial_cdn_hashes_max_blocks: Option<usize>,
-    omit_cdn_hashes_from_offset: Option<i64>,
-    require_reupload_once: Option<bool>,
-    evict_cdn_auth_key_once: Option<bool>,
-    non_static_dc_options: Option<bool>,
-    chat_forwards_restricted: Option<bool>,
-    drop_author_forbidden: Option<bool>,
-    chat_write_forbidden: Option<bool>,
-    chat_admin_required_filters: Option<Vec<String>>,
-    next_takeout_init_delay: Option<u32>,
-    next_slowmode_wait: Option<u32>,
-    drop_tcp_after_get_file_requests: Option<usize>,
-    drop_tcp_after_save_part_requests: Option<usize>,
-    stall_next_get_file_ms: Option<u64>,
-    stall_next_cdn_get_file_ms: Option<u64>,
-    next_flood_wait: Option<FloodWaitPatch>,
+    partial_cdn_hashes_max_blocks: usize,
 }
 
 pub(super) async fn handle_faults_add(
@@ -75,100 +41,10 @@ pub(super) async fn handle_faults_add(
         Err(e) => return bad_request(format!("invalid fault patch: {e}")),
     };
 
-    let mut parsed_expired_refs = Vec::new();
-    if let Some(refs) = patch.expired_file_refs_b64 {
-        for b64 in refs {
-            match STANDARD.decode(&b64) {
-                Ok(v) => parsed_expired_refs.push(v),
-                Err(e) => return bad_request(format!("invalid expired_file_refs_b64: {e}")),
-            }
-        }
-    }
-
     cluster
         .faults
         .update(|f| {
-            if let Some(ms) = patch.chunk_delay_ms {
-                f.chunk_delay = Some(Duration::from_millis(ms));
-            }
-            if let Some(ms) = patch.upload_delay_ms {
-                f.upload_delay = Some(Duration::from_millis(ms));
-            }
-            if let Some(m) = patch.migrate_file_to_dc {
-                for (k, dc) in m {
-                    if let Ok(fid) = k.parse::<i64>() {
-                        f.migrate_file_to_dc.insert(fid, dc);
-                    }
-                }
-            }
-            f.expired_file_refs.extend(parsed_expired_refs);
-            if let Some(ids) = patch.expired_peer_photos {
-                f.expired_peer_photos.extend(ids);
-            }
-            if let Some(ids) = patch.cdn_redirect_files {
-                f.cdn_redirect_files.extend(ids);
-            }
-            if let Some(offs) = patch.tamper_cdn_offsets {
-                f.tamper_cdn_offsets.extend(offs);
-            }
-            if let Some(m) = patch.truncate_cdn_offsets {
-                for (k, len) in m {
-                    if let Ok(off) = k.parse::<i64>() {
-                        f.truncate_cdn_offsets.insert(off, len);
-                    }
-                }
-            }
-            if let Some(v) = patch.omit_cdn_hashes {
-                f.omit_cdn_hashes = v;
-            }
-            if let Some(v) = patch.partial_cdn_hashes_max_blocks {
-                f.partial_cdn_hashes_max_blocks = Some(v);
-            }
-            if let Some(v) = patch.omit_cdn_hashes_from_offset {
-                f.omit_cdn_hashes_from_offset = Some(v);
-            }
-            if let Some(v) = patch.require_reupload_once {
-                f.require_reupload_once = v;
-            }
-            if let Some(v) = patch.evict_cdn_auth_key_once {
-                f.evict_cdn_auth_key_once = v;
-            }
-            if let Some(v) = patch.non_static_dc_options {
-                f.non_static_dc_options = v;
-            }
-            if let Some(v) = patch.chat_forwards_restricted {
-                f.chat_forwards_restricted = v;
-            }
-            if let Some(v) = patch.drop_author_forbidden {
-                f.drop_author_forbidden = v;
-            }
-            if let Some(v) = patch.chat_write_forbidden {
-                f.chat_write_forbidden = v;
-            }
-            if let Some(filters) = patch.chat_admin_required_filters {
-                f.chat_admin_required_filters.extend(filters);
-            }
-            if let Some(v) = patch.next_takeout_init_delay {
-                f.next_takeout_init_delay = Some(v);
-            }
-            if let Some(v) = patch.next_slowmode_wait {
-                f.next_slowmode_wait = Some(v);
-            }
-            if let Some(v) = patch.drop_tcp_after_get_file_requests {
-                f.drop_tcp_after_get_file_requests = Some(v);
-            }
-            if let Some(v) = patch.drop_tcp_after_save_part_requests {
-                f.drop_tcp_after_save_part_requests = Some(v);
-            }
-            if let Some(ms) = patch.stall_next_get_file_ms {
-                f.stall_next_get_file = Some(Duration::from_millis(ms));
-            }
-            if let Some(ms) = patch.stall_next_cdn_get_file_ms {
-                f.stall_next_cdn_get_file = Some(Duration::from_millis(ms));
-            }
-            if let Some(fw) = patch.next_flood_wait {
-                f.next_flood_wait = Some((fw.seconds.unwrap_or(1), fw.premium.unwrap_or(false)));
-            }
+            f.partial_cdn_hashes_max_blocks = Some(patch.partial_cdn_hashes_max_blocks);
         })
         .await;
 

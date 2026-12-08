@@ -92,32 +92,18 @@ pub(in crate::control_http) async fn handle_seed_message(
 }
 
 #[derive(Debug, Deserialize)]
-struct DeterministicBytesSpec {
-    size: usize,
-    seed: u8,
-    magic_prefix_b64: Option<String>,
-}
-
-#[derive(Debug, Deserialize)]
 struct SeedFileRequest {
     file_id: i64,
-    bytes_b64: Option<String>,
     data_b64: Option<String>,
-    deterministic: Option<DeterministicBytesSpec>,
     dc_id: Option<i32>,
     cdn_enabled: Option<bool>,
     cdn_corrupt_hash: Option<bool>,
     cdn_iv_b64: Option<String>,
     cdn_key_b64: Option<String>,
-    file_token_b64: Option<String>,
     cdn_file_token_b64: Option<String>,
-    reupload_token_b64: Option<String>,
-    file_ref_b64: Option<String>,
     file_reference_b64: Option<String>,
-    refreshed_ref_b64: Option<String>,
     refreshed_reference_b64: Option<String>,
     ref_expired: Option<bool>,
-    peer_photo_id: Option<i64>,
     chat_id: Option<i64>,
     peer_id: Option<i64>,
     msg_id: Option<i32>,
@@ -144,22 +130,11 @@ pub(in crate::control_http) async fn handle_seed_file(
         Err(e) => return bad_request(e),
     };
 
-    let data = if let Some(ref b64) = req.bytes_b64.as_ref().or(req.data_b64.as_ref()) {
+    let data = if let Some(ref b64) = req.data_b64 {
         match STANDARD.decode(b64) {
             Ok(v) => v,
-            Err(e) => return bad_request(format!("invalid bytes_b64/data_b64: {e}")),
+            Err(e) => return bad_request(format!("invalid data_b64: {e}")),
         }
-    } else if let Some(ref det) = req.deterministic {
-        let mut buf = MockTelegramCluster::deterministic_bytes(det.size, det.seed);
-        if let Some(ref prefix_b64) = det.magic_prefix_b64 {
-            let prefix = match STANDARD.decode(prefix_b64) {
-                Ok(p) => p,
-                Err(e) => return bad_request(format!("invalid magic_prefix_b64: {e}")),
-            };
-            let n = prefix.len().min(buf.len());
-            buf[..n].copy_from_slice(&prefix[..n]);
-        }
-        buf
     } else {
         Vec::new()
     };
@@ -178,42 +153,21 @@ pub(in crate::control_http) async fn handle_seed_file(
         },
         None => None,
     };
-    let file_token = match decode_opt_b64(
-        req.file_token_b64
-            .as_deref()
-            .or(req.cdn_file_token_b64.as_deref()),
-        "file_token_b64",
-    ) {
+    let file_token = match decode_opt_b64(req.cdn_file_token_b64.as_deref(), "cdn_file_token_b64") {
         Ok(v) => v,
         Err(e) => return bad_request(e),
     };
-    let reupload_token =
-        match decode_opt_b64(req.reupload_token_b64.as_deref(), "reupload_token_b64") {
-            Ok(v) => v,
-            Err(e) => return bad_request(e),
-        };
-    let file_ref = match decode_opt_b64(
-        req.file_ref_b64
-            .as_deref()
-            .or(req.file_reference_b64.as_deref()),
-        "file_ref_b64",
-    ) {
+    let file_ref = match decode_opt_b64(req.file_reference_b64.as_deref(), "file_reference_b64") {
         Ok(v) => v,
         Err(e) => return bad_request(e),
     };
     let refreshed_ref = match decode_opt_b64(
-        req.refreshed_ref_b64
-            .as_deref()
-            .or(req.refreshed_reference_b64.as_deref()),
-        "refreshed_ref_b64",
+        req.refreshed_reference_b64.as_deref(),
+        "refreshed_reference_b64",
     ) {
         Ok(v) => v,
         Err(e) => return bad_request(e),
     };
-
-    if let Some(photo_id) = req.peer_photo_id {
-        cluster.seed_peer_photo(photo_id, data.clone()).await;
-    }
 
     let loc = cluster
         .seed_file_with_options(
@@ -226,7 +180,7 @@ pub(in crate::control_http) async fn handle_seed_file(
                 cdn_key,
                 cdn_iv,
                 file_token,
-                reupload_token,
+                reupload_token: None,
                 file_ref,
                 refreshed_ref,
                 ref_expired: req.ref_expired.unwrap_or(false),

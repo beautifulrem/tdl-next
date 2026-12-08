@@ -201,6 +201,14 @@ async fn mock_dc_control_api_seed_fault_and_net_endpoints_contract() {
         .await;
         assert_eq!(st, 400, "remaining={bad_rem} must be rejected with 400");
     }
+    let (st, _) = http_request(
+        &control_url,
+        "POST",
+        "/v1/faults/add",
+        Some(&json!({"unknown_fault_patch_key": true})),
+    )
+    .await;
+    assert_eq!(st, 400, "unknown fault patch key must fail fast with 400");
 
     // Seed file 40201 on DC 2 and file 40202 on DC 1 to test file_id scoping + FILE_MIGRATE_4
     let dc2_bytes = vec![0x7bu8; 4096];
