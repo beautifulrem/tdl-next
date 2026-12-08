@@ -6,16 +6,8 @@ use std::time::Duration;
 
 use ring::digest;
 use tdl_core::{Namespace, TransferId, TransferKind, TransferState, TransferTask};
-#[cfg_attr(
-    not(unix),
-    expect(
-        unused_imports,
-        reason = "crash-recovery storage types are only used by the unix-only test bodies"
-    )
-)]
 use tdl_storage::{
-    BackupManager, BackupOptions, SecretBackendKind, SecretStore, StorageHandle, StorageOptions,
-    compute_part_header_crc32,
+    SecretBackendKind, SecretStore, StorageHandle, StorageOptions, compute_part_header_crc32,
 };
 use tempfile::tempdir;
 
@@ -222,6 +214,7 @@ fn umask_child_driver() {
         return;
     }
     use std::os::unix::fs::PermissionsExt;
+    use tdl_storage::{BackupManager, BackupOptions};
 
     let dir = PathBuf::from(std::env::var_os("TDLN_UMASK_DIR").expect("dir"));
     let rt = tokio::runtime::Builder::new_current_thread()
@@ -794,8 +787,12 @@ fn umask_0000_and_headless_dbus_env_enforces_strict_permissions_and_encrypted_va
         .env("DBUS_SESSION_BUS_ADDRESS", "")
         .env_remove("TDLN_DISABLE_KEYRING");
     assert_child_test_ran(umask_child, "umask_child_driver");
+}
 
-    // Also test TDLN_DISABLE_KEYRING=1 + TDLN_VAULT_PASSPHRASE Argon2id vault in subprocess.
+#[test]
+fn argon2id_passphrase_vault_subprocess_roundtrips_without_vault_key() {
+    let tmp = tempdir().expect("tempdir");
+    let exe = std::env::current_exe().expect("current_exe");
     let argon_dir = tmp.path().join("argon_sandbox");
     let mut argon_child = Command::new(&exe);
     argon_child
@@ -814,7 +811,6 @@ fn umask_0000_and_headless_dbus_env_enforces_strict_permissions_and_encrypted_va
 /// Runs `child`, a re-run of this binary filtered to the test `name`, and checks that test ran
 /// to its end. libtest exits 0 when `--exact` matches nothing, so the exit status alone would
 /// pass a renamed or moved child without running it; the child prints `CHILD-OK <name>` last.
-#[cfg(unix)]
 fn assert_child_test_ran(mut child: Command, name: &str) {
     let out = child
         .output()
