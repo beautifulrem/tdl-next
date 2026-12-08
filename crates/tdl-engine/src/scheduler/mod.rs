@@ -117,6 +117,49 @@ pub(super) fn validate_existing_for_start(
     Ok(())
 }
 
+pub(super) fn sync_task_state_fields(dst: &mut TransferTask, src: &TransferTask) {
+    dst.state = src.state;
+    dst.attempt = src.attempt;
+    dst.rate_limit_until_ms = src.rate_limit_until_ms;
+    dst.updated_at_ms = src.updated_at_ms;
+    dst.last_error.clone_from(&src.last_error);
+}
+
+fn last_error_for_transition(to: TransferState, reason: &Option<String>) -> Option<String> {
+    matches!(
+        to,
+        TransferState::Paused | TransferState::Canceled | TransferState::Failed
+    )
+    .then(|| reason.clone())
+    .flatten()
+}
+
+async fn verify_download_paths(paths: &StagingPaths, overwrite: bool) -> Result<(), EngineError> {
+    let paths_check = paths.clone();
+    tokio::task::spawn_blocking(move || -> Result<(), EngineError> {
+        let base = paths_check.final_path.base_dir();
+        let current_base = std::fs::canonicalize(base)
+            .map_err(|e| EngineError::from_io_with_path(base.display().to_string(), e))?;
+        if current_base != base || !current_base.is_dir() {
+            return Err(EngineError::UnsafePath(format!(
+                "download base '{}' changed while waiting for the transfer lock",
+                base.display()
+            )));
+        }
+        paths_check.final_path.reverify()?;
+        paths_check.part_path.reverify()?;
+        if !overwrite && paths_check.final_path.as_path().exists() {
+            return Err(EngineError::InvalidInput(format!(
+                "destination '{}' already exists and overwrite is disabled",
+                paths_check.final_path.as_path().display()
+            )));
+        }
+        Ok(())
+    })
+    .await
+    .map_err(|e| EngineError::Io(format!("verify download paths task panicked: {e}")))?
+}
+
 /// Stateless transfer execution kernel coordinating chunk planning, DC lanes,
 /// adaptive concurrency, error recovery, disk I/O, and SQLite persistence.
 #[derive(Debug, Clone)]
@@ -152,30 +195,7 @@ impl TransferKernel {
         let _transfer_lock =
             acquire_shared_transfer_lock(transfer_lock_path(&self.storage, &self.config), cancel)
                 .await?;
-        let paths_check = paths.clone();
-        let overwrite = req.overwrite;
-        tokio::task::spawn_blocking(move || -> Result<(), EngineError> {
-            let base = paths_check.final_path.base_dir();
-            let current_base = std::fs::canonicalize(base)
-                .map_err(|e| EngineError::from_io_with_path(base.display().to_string(), e))?;
-            if current_base != base || !current_base.is_dir() {
-                return Err(EngineError::UnsafePath(format!(
-                    "download base '{}' changed while waiting for the transfer lock",
-                    base.display()
-                )));
-            }
-            paths_check.final_path.reverify()?;
-            paths_check.part_path.reverify()?;
-            if !overwrite && paths_check.final_path.as_path().exists() {
-                return Err(EngineError::InvalidInput(format!(
-                    "destination '{}' already exists and overwrite is disabled",
-                    paths_check.final_path.as_path().display()
-                )));
-            }
-            Ok(())
-        })
-        .await
-        .map_err(|e| EngineError::Io(format!("verify download paths task panicked: {e}")))??;
+        verify_download_paths(&paths, req.overwrite).await?;
         if cancel.is_cancelled() {
             return Err(EngineError::Canceled);
         }
@@ -264,74 +284,15 @@ impl TransferKernel {
         };
 
         let outcome = match (outcome, rewrite_engine) {
-            (Ok(mut finalized), Some(engine)) => {
-                let engine_clone = engine.clone();
-                let final_safe = paths.final_path.clone();
-                let dl_dest = finalized.result.destination.clone();
-                let overwrite = req.overwrite;
-                let rewrite_res = tokio::task::spawn_blocking(move || {
-                    let _guard = engine_clone
-                        .rewrite_lock()
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner());
-                    match crate::services::dl::rewrite::maybe_rewrite_ext(
-                        &engine_clone,
-                        &final_safe,
-                        &dl_dest,
-                        overwrite,
-                    ) {
-                        Ok(new_dest) => Ok(new_dest),
-                        Err(err) => {
-                            if let Ok(meta) = std::fs::symlink_metadata(&dl_dest)
-                                && !meta.file_type().is_symlink()
-                                && meta.is_file()
-                            {
-                                let _ = std::fs::remove_file(&dl_dest);
-                            }
-                            Err(err)
-                        }
-                    }
-                })
+            (Ok(finalized), Some(engine)) => {
+                self.apply_post_download_rewrite(
+                    engine,
+                    &paths,
+                    req.overwrite,
+                    &mut task,
+                    finalized,
+                )
                 .await
-                .map_err(|e| EngineError::Io(format!("rewrite-ext task panicked: {e}")))
-                .and_then(|res| res);
-
-                match rewrite_res {
-                    Ok(new_dest) => {
-                        if new_dest != finalized.result.destination {
-                            task.destination = Some(new_dest.clone());
-                            task.updated_at_ms = now_unix_ms();
-                            match self
-                                .storage
-                                .update_task_destination(
-                                    task_id,
-                                    Some(&new_dest),
-                                    false,
-                                    task.updated_at_ms,
-                                )
-                                .await
-                            {
-                                Ok(()) => {
-                                    finalized.result.destination = new_dest;
-                                    Ok(finalized)
-                                }
-                                Err(err) => Err(EngineError::from(err)),
-                            }
-                        } else {
-                            Ok(finalized)
-                        }
-                    }
-                    Err(err) => {
-                        task.destination = None;
-                        task.bitmap = ChunkBitmap::new(task.bitmap.total_size());
-                        task.updated_at_ms = now_unix_ms();
-                        let _ = self
-                            .storage
-                            .update_task_destination(task_id, None, true, task.updated_at_ms)
-                            .await;
-                        Err(err)
-                    }
-                }
             }
             (outcome, _) => outcome,
         };
@@ -375,6 +336,74 @@ impl TransferKernel {
             }
             Err(err) => {
                 self.fail_task_and_emit(&mut task, &err, &claim_tracker)
+                    .await;
+                Err(err)
+            }
+        }
+    }
+
+    async fn apply_post_download_rewrite(
+        &self,
+        engine: &EngineHandle,
+        paths: &StagingPaths,
+        overwrite: bool,
+        task: &mut TransferTask,
+        mut finalized: FinalizedDownload,
+    ) -> Result<FinalizedDownload, EngineError> {
+        let engine_clone = engine.clone();
+        let final_safe = paths.final_path.clone();
+        let dl_dest = finalized.result.destination.clone();
+        let rewrite_res = tokio::task::spawn_blocking(move || {
+            let _guard = engine_clone
+                .rewrite_lock()
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            match crate::services::dl::rewrite::maybe_rewrite_ext(
+                &engine_clone,
+                &final_safe,
+                &dl_dest,
+                overwrite,
+            ) {
+                Ok(new_dest) => Ok(new_dest),
+                Err(err) => {
+                    if let Ok(meta) = std::fs::symlink_metadata(&dl_dest)
+                        && !meta.file_type().is_symlink()
+                        && meta.is_file()
+                    {
+                        let _ = std::fs::remove_file(&dl_dest);
+                    }
+                    Err(err)
+                }
+            }
+        })
+        .await
+        .map_err(|e| EngineError::Io(format!("rewrite-ext task panicked: {e}")))
+        .and_then(|res| res);
+
+        match rewrite_res {
+            Ok(new_dest) => {
+                if new_dest != finalized.result.destination {
+                    task.destination = Some(new_dest.clone());
+                    task.updated_at_ms = now_unix_ms();
+                    self.storage
+                        .update_task_destination(
+                            task.id,
+                            Some(&new_dest),
+                            false,
+                            task.updated_at_ms,
+                        )
+                        .await?;
+                    finalized.result.destination = new_dest;
+                }
+                Ok(finalized)
+            }
+            Err(err) => {
+                task.destination = None;
+                task.bitmap = ChunkBitmap::new(task.bitmap.total_size());
+                task.updated_at_ms = now_unix_ms();
+                let _ = self
+                    .storage
+                    .update_task_destination(task.id, None, true, task.updated_at_ms)
                     .await;
                 Err(err)
             }
@@ -490,24 +519,13 @@ impl TransferKernel {
         reason: Option<String>,
         rate_limit_until_ms: Option<i64>,
     ) -> Result<TransferTask, EngineError> {
-        let last_error = reason.clone().filter(|_| {
-            matches!(
-                to,
-                TransferState::Paused | TransferState::Canceled | TransferState::Failed
-            )
-        });
+        let last_error = last_error_for_transition(to, &reason);
         let now_ms = now_unix_ms();
         let task = self
             .storage
             .update_task_state_via(task_id, via, to, last_error, rate_limit_until_ms, now_ms)
             .await?;
-        self.pool.bus().emit(EngineEvent::TaskStateChanged {
-            task_id,
-            from: Some(from),
-            to,
-            reason,
-            at_ms: now_ms,
-        });
+        self.emit_state_changed(task_id, from, to, reason, now_ms);
         Ok(task)
     }
 
@@ -523,12 +541,7 @@ impl TransferKernel {
         reason: Option<String>,
         rate_limit_until_ms: Option<i64>,
     ) -> Result<TaskStateUpdateOutcome, EngineError> {
-        let last_error = reason.clone().filter(|_| {
-            matches!(
-                to,
-                TransferState::Paused | TransferState::Canceled | TransferState::Failed
-            )
-        });
+        let last_error = last_error_for_transition(to, &reason);
         let now_ms = now_unix_ms();
         let outcome = self
             .storage
@@ -543,15 +556,26 @@ impl TransferKernel {
             )
             .await?;
         if matches!(outcome, TaskStateUpdateOutcome::Updated(_)) {
-            self.pool.bus().emit(EngineEvent::TaskStateChanged {
-                task_id,
-                from: Some(expected_from),
-                to,
-                reason,
-                at_ms: now_ms,
-            });
+            self.emit_state_changed(task_id, expected_from, to, reason, now_ms);
         }
         Ok(outcome)
+    }
+
+    fn emit_state_changed(
+        &self,
+        task_id: TransferId,
+        from: TransferState,
+        to: TransferState,
+        reason: Option<String>,
+        at_ms: i64,
+    ) {
+        self.pool.bus().emit(EngineEvent::TaskStateChanged {
+            task_id,
+            from: Some(from),
+            to,
+            reason,
+            at_ms,
+        });
     }
 
     /// Atomically claims `spec.task` into `TransferState::Running` inside a single SQLite
@@ -614,20 +638,11 @@ impl TransferKernel {
             )
             .await?
         {
-            TaskStateUpdateOutcome::Updated(updated) => {
-                task.state = updated.state;
-                task.attempt = updated.attempt;
-                task.rate_limit_until_ms = updated.rate_limit_until_ms;
-                task.updated_at_ms = updated.updated_at_ms;
-                task.last_error = updated.last_error;
-            }
+            TaskStateUpdateOutcome::Updated(updated) => sync_task_state_fields(task, &updated),
             TaskStateUpdateOutcome::StateMismatch(actual) => {
                 task.state = actual;
                 if let Some(stored) = self.storage.get_task(task.id).await? {
-                    task.attempt = stored.attempt;
-                    task.rate_limit_until_ms = stored.rate_limit_until_ms;
-                    task.updated_at_ms = stored.updated_at_ms;
-                    task.last_error = stored.last_error;
+                    sync_task_state_fields(task, &stored);
                 }
             }
         }

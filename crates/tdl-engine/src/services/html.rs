@@ -149,23 +149,20 @@ fn handle_closing_tag(
         .next()
         .unwrap_or("")
         .to_ascii_lowercase();
-    if !stack.iter().any(|f| f.tag_name == name) {
-        return Err(EngineError::InvalidInput(format!(
-            "unexpected closing tag </{name}> without a matching start tag"
-        )));
+    if let Some(frame) = stack.pop_if(|f| f.tag_name == name) {
+        finalize_frame(frame, utf16_len, entities);
+        return Ok(());
     }
     match stack.last() {
-        Some(frame) if frame.tag_name == name => {
-            if let Some(frame) = stack.pop() {
-                finalize_frame(frame, utf16_len, entities);
-            }
-            Ok(())
+        Some(frame) if stack.iter().any(|f| f.tag_name == name) => {
+            Err(EngineError::InvalidInput(format!(
+                "can't find end tag corresponding to start tag <{}>",
+                frame.tag_name
+            )))
         }
-        Some(frame) => Err(EngineError::InvalidInput(format!(
-            "can't find end tag corresponding to start tag <{}>",
-            frame.tag_name
+        _ => Err(EngineError::InvalidInput(format!(
+            "unexpected closing tag </{name}> without a matching start tag"
         ))),
-        None => unreachable!("stack contains matching tag"),
     }
 }
 

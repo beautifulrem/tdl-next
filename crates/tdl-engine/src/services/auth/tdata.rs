@@ -456,6 +456,13 @@ fn tdata_account_to_snapshot(account: &TdataAccount) -> SessionSnapshot {
     let mut cdn_v4: HashMap<i32, SocketAddr> = HashMap::new();
     let mut cdn_v6: HashMap<i32, SocketAddr> = HashMap::new();
 
+    let empty_dc = |id| SnapshotDcOption {
+        id,
+        ipv4: SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, 0),
+        ipv6: SocketAddrV6::new(Ipv6Addr::UNSPECIFIED, 0, 0, 0),
+        auth_key_hex: None,
+    };
+
     if let Some(cfg) = &account.config {
         for opt in &cfg.dc_options {
             if opt.tcpo_only() || opt.id <= 0 {
@@ -475,12 +482,7 @@ fn tdata_account_to_snapshot(account: &TdataAccount) -> SessionSnapshot {
             } else if opt.media_only() {
                 insert_endpoint_addr(&mut media_v4, &mut media_v6, opt.id, addr, opt.is_static());
             } else {
-                let entry = dc_map.entry(opt.id).or_insert_with(|| SnapshotDcOption {
-                    id: opt.id,
-                    ipv4: SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, 0),
-                    ipv6: SocketAddrV6::new(Ipv6Addr::UNSPECIFIED, 0, 0, 0),
-                    auth_key_hex: None,
-                });
+                let entry = dc_map.entry(opt.id).or_insert_with(|| empty_dc(opt.id));
                 match addr {
                     SocketAddr::V4(v4) => {
                         if opt.is_static() || entry.ipv4.ip().is_unspecified() {
@@ -502,19 +504,10 @@ fn tdata_account_to_snapshot(account: &TdataAccount) -> SessionSnapshot {
             continue;
         }
         let hex = encode_hex_lower(key.as_bytes());
-        match dc_map.entry(dc_id) {
-            std::collections::btree_map::Entry::Occupied(mut occ) => {
-                occ.get_mut().auth_key_hex = Some(hex);
-            }
-            std::collections::btree_map::Entry::Vacant(vac) => {
-                vac.insert(SnapshotDcOption {
-                    id: dc_id,
-                    ipv4: SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, 0),
-                    ipv6: SocketAddrV6::new(Ipv6Addr::UNSPECIFIED, 0, 0, 0),
-                    auth_key_hex: Some(hex),
-                });
-            }
-        }
+        dc_map
+            .entry(dc_id)
+            .or_insert_with(|| empty_dc(dc_id))
+            .auth_key_hex = Some(hex);
     }
 
     SessionSnapshot {

@@ -58,6 +58,36 @@ async fn cancel_superseded_idle_retry(
     }
 }
 
+/// Validates a tracked retry metadata value: rejects any active retry task and returns
+/// `Ok(Some(task))` when an idle non-terminal retry task exists for `(namespace, kind)`.
+async fn load_idle_tracked_retry(
+    engine: &EngineHandle,
+    raw: &str,
+    namespace: &Namespace,
+    kind: TransferKind,
+) -> Result<Option<TransferTask>, EngineError> {
+    let Ok(retry_id) = raw.parse::<TransferId>() else {
+        return Ok(None);
+    };
+    if engine.is_task_active_in_process(retry_id) {
+        return Err(EngineError::InvalidInput(format!(
+            "task {retry_id} already has an active transfer in progress"
+        )));
+    }
+    let Some(task) = engine.storage().get_task(retry_id).await? else {
+        return Ok(None);
+    };
+    if task.kind != kind || task.namespace != *namespace || task.state.is_terminal() {
+        return Ok(None);
+    }
+    if task.state.is_active() {
+        return Err(EngineError::InvalidInput(format!(
+            "task {retry_id} already has an active transfer in progress"
+        )));
+    }
+    Ok(Some(task))
+}
+
 /// Resolves or allocates the persistent retry [`TransferId`] tracked under `meta_key` when
 /// a deterministic task ID is already terminal.
 ///
@@ -74,28 +104,12 @@ pub(super) async fn resolve_tracked_retry_id(
     _guard: &RetryKeyGuard,
 ) -> Result<TransferId, EngineError> {
     if let Some(raw) = engine.storage().get_app_metadata(meta_key).await?
-        && let Ok(retry_id) = raw.parse::<TransferId>()
+        && let Some(task) = load_idle_tracked_retry(engine, &raw, namespace, kind).await?
     {
-        if engine.is_task_active_in_process(retry_id) {
-            return Err(EngineError::InvalidInput(format!(
-                "task {retry_id} already has an active transfer in progress"
-            )));
+        if matches_task(&task) {
+            return Ok(task.id);
         }
-        if let Some(task) = engine.storage().get_task(retry_id).await?
-            && task.kind == kind
-            && task.namespace == *namespace
-            && !task.state.is_terminal()
-        {
-            if task.state.is_active() {
-                return Err(EngineError::InvalidInput(format!(
-                    "task {retry_id} already has an active transfer in progress"
-                )));
-            }
-            if matches_task(&task) {
-                return Ok(retry_id);
-            }
-            cancel_superseded_idle_retry(engine, retry_id).await?;
-        }
+        cancel_superseded_idle_retry(engine, task.id).await?;
     }
 
     let fresh = TransferId::new();
@@ -138,24 +152,8 @@ pub(super) async fn prepare_restart_for_det_id(
         )));
     }
     if let Some(raw) = engine.storage().get_app_metadata(meta_key).await? {
-        if let Ok(retry_id) = raw.parse::<TransferId>() {
-            if engine.is_task_active_in_process(retry_id) {
-                return Err(EngineError::InvalidInput(format!(
-                    "task {retry_id} already has an active transfer in progress"
-                )));
-            }
-            if let Some(task) = engine.storage().get_task(retry_id).await?
-                && task.kind == kind
-                && task.namespace == *namespace
-                && !task.state.is_terminal()
-            {
-                if task.state.is_active() {
-                    return Err(EngineError::InvalidInput(format!(
-                        "task {retry_id} already has an active transfer in progress"
-                    )));
-                }
-                cancel_superseded_idle_retry(engine, retry_id).await?;
-            }
+        if let Some(task) = load_idle_tracked_retry(engine, &raw, namespace, kind).await? {
+            cancel_superseded_idle_retry(engine, task.id).await?;
         }
         engine.storage().delete_app_metadata(meta_key).await?;
     }

@@ -165,6 +165,16 @@ pub(crate) async fn login_code_start(
         .await?)
 }
 
+async fn fetch_two_factor_challenge(
+    engine: &EngineHandle,
+) -> Result<TwoFactorChallenge, EngineError> {
+    let challenge = engine.backend().password_challenge().await?;
+    Ok(TwoFactorChallenge {
+        hint: challenge.hint.clone(),
+        challenge,
+    })
+}
+
 pub(crate) async fn login_code_complete(
     engine: &EngineHandle,
     token: &CodeToken,
@@ -181,13 +191,9 @@ pub(crate) async fn login_code_complete(
             let info = persist_auth_session(engine, outcome).await?;
             Ok(LoginStepOutcome::Success(info))
         }
-        Err(ProtocolError::PasswordRequired { .. }) => {
-            let challenge = engine.backend().password_challenge().await?;
-            Ok(LoginStepOutcome::PasswordRequired(TwoFactorChallenge {
-                hint: challenge.hint.clone(),
-                challenge,
-            }))
-        }
+        Err(ProtocolError::PasswordRequired { .. }) => Ok(LoginStepOutcome::PasswordRequired(
+            fetch_two_factor_challenge(engine).await?,
+        )),
         Err(err) => Err(EngineError::from(err)),
     }
 }
@@ -217,11 +223,9 @@ pub(crate) async fn login_qr_step(
     {
         Ok(s) => s,
         Err(ProtocolError::PasswordRequired { .. }) => {
-            let challenge = engine.backend().password_challenge().await?;
-            return Ok(QrStepOutcome::PasswordRequired(TwoFactorChallenge {
-                hint: challenge.hint.clone(),
-                challenge,
-            }));
+            return Ok(QrStepOutcome::PasswordRequired(
+                fetch_two_factor_challenge(engine).await?,
+            ));
         }
         Err(err) => return Err(EngineError::from(err)),
     };
@@ -249,11 +253,9 @@ pub(crate) async fn login_qr_step(
                 step = match engine.backend().import_login_token(dc_id, &token).await {
                     Ok(next) => next,
                     Err(ProtocolError::PasswordRequired { .. }) => {
-                        let challenge = engine.backend().password_challenge().await?;
-                        return Ok(QrStepOutcome::PasswordRequired(TwoFactorChallenge {
-                            hint: challenge.hint.clone(),
-                            challenge,
-                        }));
+                        return Ok(QrStepOutcome::PasswordRequired(
+                            fetch_two_factor_challenge(engine).await?,
+                        ));
                     }
                     Err(err) => return Err(EngineError::from(err)),
                 };

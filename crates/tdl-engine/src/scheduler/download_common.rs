@@ -657,11 +657,7 @@ impl TransferKernel {
                         .persist_transition(task_id, from, &[], to, reason, retry_after_ms)
                         .await
                 {
-                    task.state = updated.state;
-                    task.attempt = updated.attempt;
-                    task.rate_limit_until_ms = updated.rate_limit_until_ms;
-                    task.updated_at_ms = updated.updated_at_ms;
-                    task.last_error = updated.last_error;
+                    super::sync_task_state_fields(task, &updated);
                 }
             }
         }
