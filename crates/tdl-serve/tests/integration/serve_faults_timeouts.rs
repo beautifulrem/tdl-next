@@ -254,6 +254,7 @@ async fn serve_slowloris_timeout_oversized_headers_client_drop_bounded_cache_and
             .starts_with("HTTP/1.1 200")
     );
     tokio::time::sleep(Duration::from_millis(250)).await;
+    let idle_started = std::time::Instant::now();
     idle_sock
         .write_all(head_req.as_bytes())
         .await
@@ -269,7 +270,6 @@ async fn serve_slowloris_timeout_oversized_headers_client_drop_bounded_cache_and
                 .starts_with("HTTP/1.1 200"),
         "keep-alive connection must remain open past header_read_timeout"
     );
-    let idle_started = std::time::Instant::now();
     let idle_res = tokio::time::timeout(Duration::from_secs(2), idle_sock.read(&mut buf))
         .await
         .expect("idle timeout must close keep-alive socket within 2s");
