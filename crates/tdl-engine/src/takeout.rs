@@ -298,22 +298,51 @@ impl TakeoutManager {
     /// Explicitly finishes any active takeout session and awaits any pending drop cleanup.
     pub async fn finish(&self, success: bool) -> Result<(), EngineError> {
         let mut guard = self.slot.lock().await;
-        let (maybe_finish, pending_handles) = {
+        // Drain any already-queued drop cleanup before claiming `guard.id` so cancellation
+        // mid-drain leaves the active session untouched for a later `finish` or lease drop.
+        let initial_handles = {
             let mut tasks = self
                 .cleanup_task
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
-            let maybe_finish = match guard.id.take() {
-                Some(id) if !guard.finished.swap(true, Ordering::AcqRel) => Some(id),
+            std::mem::take(&mut *tasks)
+        };
+        let mut initial_guard =
+            PendingCleanupGuard::new(Arc::clone(&self.cleanup_task), initial_handles);
+        initial_guard.drain(None).await?;
+
+        let (pending_handles, rx) = {
+            let mut tasks = self
+                .cleanup_task
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let mut handles = std::mem::take(&mut *tasks);
+            let rx = match guard.id.take() {
+                Some(id) if !guard.finished.swap(true, Ordering::AcqRel) => {
+                    let (tx, rx) = tokio::sync::oneshot::channel();
+                    let backend = Arc::clone(&self.backend);
+                    let handle = tokio::runtime::Handle::current().spawn(async move {
+                        let res = backend.finish_takeout(id, success).await;
+                        if let Err(Err(err)) = tx.send(res) {
+                            tracing::warn!(
+                                takeout_id = id.0,
+                                error = %err,
+                                "detached finish_takeout failed"
+                            );
+                        }
+                    });
+                    handles.push(handle);
+                    Some(rx)
+                }
                 _ => None,
             };
-            (maybe_finish, std::mem::take(&mut *tasks))
+            (handles, rx)
         };
         let mut cleanup_guard =
             PendingCleanupGuard::new(Arc::clone(&self.cleanup_task), pending_handles);
         cleanup_guard.drain(None).await?;
-        if let Some(id) = maybe_finish {
-            self.backend.finish_takeout(id, success).await?;
+        if let Some(rx) = rx {
+            rx.await.map_err(|_| EngineError::Canceled)??;
         }
         Ok(())
     }
@@ -404,5 +433,43 @@ mod tests {
         release.notify_one();
         manager.finish(true).await.expect("finish drains cleanup");
         assert!(completed.load(Ordering::Acquire));
+    }
+
+    #[tokio::test]
+    async fn dropping_finish_mid_drain_preserves_active_takeout_session_for_later_finish() {
+        let backend = Arc::new(tdl_testkit::InMemBackend::new(0));
+        let manager = TakeoutManager::new(
+            Arc::clone(&backend) as Arc<dyn MtprotoBackend>,
+            TakeoutConfig::default(),
+            EngineEventBus::new(32, Duration::ZERO),
+        );
+        let cancel = CancelToken::new();
+        let lease = manager.acquire(&cancel).await.expect("acquire");
+        let id = lease.id();
+
+        let release = Arc::new(tokio::sync::Notify::new());
+        let release_bg = Arc::clone(&release);
+        let bg = tokio::spawn(async move {
+            release_bg.notified().await;
+        });
+        manager
+            .cleanup_task
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .push(bg);
+
+        // Cancel `finish` while blocked draining the prior cleanup task.
+        assert!(
+            tokio::time::timeout(Duration::from_millis(20), manager.finish(true))
+                .await
+                .is_err()
+        );
+        // Active session must still be intact because `finish` was cancelled before claiming it.
+        assert_eq!(manager.slot.lock().await.id, Some(id));
+
+        release.notify_one();
+        manager.finish(true).await.expect("subsequent finish");
+        assert!(manager.slot.lock().await.id.is_none());
+        drop(lease);
     }
 }
