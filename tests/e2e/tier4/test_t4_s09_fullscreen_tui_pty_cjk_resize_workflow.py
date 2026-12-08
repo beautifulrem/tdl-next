@@ -12,13 +12,14 @@ import pytest
 from harness.mock_dc_client import MultiDcMockCluster
 from harness.pty_driver import PtySession
 from helpers_cluster import bootstrap_authenticated_cluster
-from helpers_media import assert_tui_clean_exit
+from helpers_media import assert_tui_clean_exit, part_files
 from helpers_pty import (
     make_clean_pty_env,
     seed_download_files,
     seed_m4_channels,
     wait_for_cluster_rpc,
 )
+from helpers_state import wait_chunks_committed
 
 if TYPE_CHECKING:
     from conftest import Sandbox
@@ -79,13 +80,16 @@ def test_t4_s09_fullscreen_tui_pty_6_views_cjk_media_live_resize_and_clean_exit(
         )
 
         # Populate Queue/Transfers with an interrupted resumable transfer.
+        cluster.state.audit_log.clear()
         cluster.faults.inject_stall("upload.getFile", stall_seconds=12.0, times=4)
         proc = runner.spawn(
             ["dl", "-u", seeded[1].url, "-d", str(dl_dir)],
             env=cluster.dc_map_env(),
         )
         assert wait_for_cluster_rpc(cluster, "upload.getFile", timeout=10.0)
+        wait_chunks_committed(sandbox, dl_dir, min_bytes=0)
         runner.kill_and_collect(proc, sig=signal.SIGKILL, timeout=5.0)
+        assert part_files(dl_dir)
         cluster.faults.clear()
 
         env = make_clean_pty_env(sandbox, cluster.dc_map_env())
@@ -108,6 +112,9 @@ def test_t4_s09_fullscreen_tui_pty_6_views_cjk_media_live_resize_and_clean_exit(
                 frames.append("\n".join(_assert_frame_intact(pty_sess)))
 
             combined_lower = "\n".join(frames).lower()
+            assert "queued_resume.bin" in combined_lower, (
+                f"Expected interrupted resumable task in TUI views:\n{combined_lower}"
+            )
             for view_name in _VIEW_KEYWORDS:
                 assert view_name in combined_lower, f"Missing view {view_name!r} during Tab cycle"
             assert len(set(frames)) >= 6, f"Expected 6 distinct view frames, got {len(set(frames))}"

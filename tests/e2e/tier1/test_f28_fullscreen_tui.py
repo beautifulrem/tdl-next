@@ -9,6 +9,7 @@ import pytest
 from harness.mock_dc_client import MockUpdateServer, MultiDcMockCluster
 from harness.pty_driver import PtySession
 from helpers_cluster import bootstrap_authenticated_cluster, copy_tdl_to_sandbox
+from helpers_media import part_files
 from helpers_pty import (
     make_clean_pty_env,
     seed_download_files,
@@ -17,6 +18,7 @@ from helpers_pty import (
     sgr_mouse_scroll,
     wait_for_cluster_rpc,
 )
+from helpers_state import wait_chunks_committed
 from helpers_update import notice_env, request_paths
 
 pytestmark = pytest.mark.tier1
@@ -72,13 +74,16 @@ def test_f28_t1_switch_across_all_6_views(
         ).assert_ok()
 
         # Seed Queue/Transfers with an interrupted resumable download
+        cluster.state.audit_log.clear()
         cluster.faults.inject_stall("upload.getFile", stall_seconds=15.0, times=4)
         proc = runner.spawn(
             ["dl", "-u", seeded[1].url, "-d", str(out_dir)],
             env=cluster.dc_map_env(),
         )
         assert wait_for_cluster_rpc(cluster, "upload.getFile", timeout=10.0)
+        wait_chunks_committed(sandbox, out_dir, min_bytes=0)
         runner.kill_and_collect(proc, sig=signal.SIGKILL, timeout=5.0)
+        assert part_files(out_dir)
         cluster.faults.clear()
 
         env = make_clean_pty_env(sandbox, cluster.dc_map_env())
@@ -100,6 +105,9 @@ def test_f28_t1_switch_across_all_6_views(
                 frames.append(pty_sess.screen.text())
 
             combined_lower = "\n".join(frames).lower()
+            assert "queued_resume.bin" in combined_lower, (
+                f"Expected interrupted resumable task in TUI views:\n{combined_lower}"
+            )
             for view_name in (
                 "transfers",
                 "queue",
