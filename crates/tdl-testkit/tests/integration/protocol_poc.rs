@@ -421,6 +421,16 @@ async fn poc_8_file_reference_expired_refreshes_and_succeeds() {
         .expect("refresh");
     assert_eq!(refreshed.len(), 1);
     let fresh_loc = refreshed[0].location.clone();
+    assert_eq!(
+        fresh_loc,
+        FileLocation::Document {
+            dc_id: 1,
+            id: 8001,
+            access_hash: 8001 * 111,
+            file_reference: fresh_ref,
+            thumb_size: None,
+        }
+    );
     let chunk = backend
         .get_file_chunk(&lease, &fresh_loc, 0, 65_536, false, false, None)
         .await

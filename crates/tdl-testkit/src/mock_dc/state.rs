@@ -398,15 +398,16 @@ impl MockClusterShared {
 
         self.files.write().await.insert(file_id, bytes);
         let default_ref = self.fresh_file_ref.read().await.clone();
-        let initial_ref = opts.file_ref.clone().unwrap_or_else(|| default_ref.clone());
-        let refreshed_ref = opts.refreshed_ref.or(opts.file_ref);
+        let explicit_ref = opts.file_ref;
+        let initial_ref = explicit_ref.clone().unwrap_or(default_ref);
+        let refreshed_ref = opts.refreshed_ref.or_else(|| explicit_ref.clone());
         self.per_file_meta.write().await.insert(
             file_id,
             MockFileMeta {
                 dc_id: opts.dc_id,
                 cdn_enabled: opts.cdn_enabled,
                 cdn_corrupt_hash: opts.cdn_corrupt_hash,
-                file_ref: Some(initial_ref.clone()),
+                file_ref: explicit_ref,
                 refreshed_ref,
                 ref_expired: opts.ref_expired,
                 rejected_expired_once: false,
