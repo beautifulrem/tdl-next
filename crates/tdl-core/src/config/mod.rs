@@ -534,10 +534,7 @@ impl AppConfig {
                 "data_dir must not be empty".to_string(),
             ));
         }
-        self.proxy.validate().map_err(|err| match err {
-            tdl_protocol::ProtocolError::ProxyError(msg) => CoreError::InvalidConfig(msg),
-            other => CoreError::InvalidConfig(other.to_string()),
-        })?;
+        self.proxy.validate()?;
         for (name, value) in [
             ("threads", self.threads),
             ("limit", self.limit),

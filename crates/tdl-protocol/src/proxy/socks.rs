@@ -192,22 +192,9 @@ pub(super) fn encode_socks5_connect_request(
             "invalid SOCKS5 target host in '{target_authority}'"
         )));
     }
-    if let Ok(ip) = host.parse::<IpAddr>() {
-        match ip {
-            IpAddr::V4(v4) => {
-                req.push(0x01);
-                req.extend_from_slice(&v4.octets());
-            }
-            IpAddr::V6(v6) => {
-                if let Some(v4) = v6.to_ipv4_mapped() {
-                    req.push(0x01);
-                    req.extend_from_slice(&v4.octets());
-                } else {
-                    req.push(0x04);
-                    req.extend_from_slice(&v6.octets());
-                }
-            }
-        }
+    if let Ok(v4) = host.parse::<Ipv4Addr>() {
+        req.push(0x01);
+        req.extend_from_slice(&v4.octets());
         req.extend_from_slice(&port.to_be_bytes());
         return Ok(req);
     }

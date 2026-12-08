@@ -148,7 +148,10 @@ where
     if username.is_some() || password.is_some() {
         let u = username.unwrap_or("");
         let p = password.unwrap_or("");
-        let raw_creds = Zeroizing::new(format!("{u}:{p}"));
+        let mut raw_creds = Zeroizing::new(String::with_capacity(u.len() + 1 + p.len()));
+        raw_creds.push_str(u);
+        raw_creds.push(':');
+        raw_creds.push_str(p);
         let creds =
             Zeroizing::new(base64::engine::general_purpose::STANDARD.encode(raw_creds.as_bytes()));
         // Pre-reserve both header and terminator CRLFs before writing credentials so
