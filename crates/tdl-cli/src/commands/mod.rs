@@ -110,6 +110,31 @@ pub fn cancel_error(sig_num: &AtomicI32) -> CliError {
     }
 }
 
+/// Runs a `CancelToken`-aware engine future, giving it up to [`SIGNAL_SHUTDOWN_TIMEOUT`] to
+/// unwind cooperatively (persist `Paused`/`Canceled`, close disk writers, clean staging dirs)
+/// after `cancel` fires before dropping it.
+pub async fn run_cancellable_graceful<F, T>(
+    cancel: &CancelToken,
+    sig_num: &AtomicI32,
+    fut: F,
+) -> Result<T, CliError>
+where
+    F: Future<Output = Result<T, EngineError>>,
+{
+    let mut fut = std::pin::pin!(fut);
+    tokio::select! {
+        biased;
+        () = cancel.cancelled() => {
+            let _ = tokio::time::timeout(SIGNAL_SHUTDOWN_TIMEOUT, fut.as_mut()).await;
+            Err(cancel_error(sig_num))
+        }
+        res = fut.as_mut() => res.map_err(|err| match err {
+            EngineError::Canceled => cancel_error(sig_num),
+            err => CliError::Engine(err),
+        }),
+    }
+}
+
 /// Races an engine future against cooperative OS signal cancellation (`SIGINT`/`SIGTERM`),
 /// dropping stalled network awaits immediately instead of hanging until TCP/HTTP timeouts.
 pub async fn run_cancellable<F, T>(
@@ -196,6 +221,29 @@ where
     .await
 }
 
+/// Bootstraps an engine with signal cancellation, runs a `CancelToken`-aware engine op with a
+/// bounded cooperative teardown window on signals, and shuts down cleanly.
+pub(crate) async fn run_bootstrapped_graceful<F, Fut, T>(
+    app: AppConfig,
+    preset: BootstrapPreset,
+    sig_num: Arc<AtomicI32>,
+    op: F,
+) -> Result<T, CliError>
+where
+    F: FnOnce(EngineHandle, AppConfig, CancelToken) -> Fut,
+    Fut: Future<Output = Result<T, EngineError>>,
+{
+    run_session(
+        app,
+        preset,
+        sig_num,
+        |engine, boot_app, cancel, sig| async move {
+            run_cancellable_graceful(&cancel, &sig, op(engine, boot_app, cancel.clone())).await
+        },
+    )
+    .await
+}
+
 /// Emits pre-formatted table/JSON/JSONL output to stdout, adding a trailing newline if absent.
 pub(crate) fn write_rendered_output(rendered: &str) -> Result<(), CliError> {
     if rendered.is_empty() {
@@ -234,7 +282,8 @@ where
                     disable_progress_ps: boot_app.disable_progress_ps,
                 },
             );
-            let res = run_cancellable(&cancel, &sig, op(engine, boot_app, cancel.clone())).await;
+            let res =
+                run_cancellable_graceful(&cancel, &sig, op(engine, boot_app, cancel.clone())).await;
             progress.finish().await;
             res
         },
@@ -335,5 +384,63 @@ pub async fn dispatch(
             }
             res
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::time::{Duration, Instant};
+
+    use super::*;
+
+    #[tokio::test]
+    async fn run_cancellable_graceful_waits_for_cooperative_teardown_on_signal() {
+        let cancel = CancelToken::new();
+        let sig_num = AtomicI32::new(0);
+        let teardown_completed = Arc::new(AtomicBool::new(false));
+        let done_flag = Arc::clone(&teardown_completed);
+        let cancel_inner = cancel.clone();
+        let cancel_trigger = cancel.clone();
+
+        let fut = async move {
+            cancel_inner.cancelled().await;
+            tokio::time::sleep(Duration::from_millis(40)).await;
+            done_flag.store(true, Ordering::Release);
+            Err::<(), EngineError>(EngineError::Canceled)
+        };
+
+        let trigger = async {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+            sig_num.store(2, Ordering::Release);
+            cancel_trigger.cancel();
+        };
+
+        let (res, ()) = tokio::join!(run_cancellable_graceful(&cancel, &sig_num, fut), trigger);
+        assert!(matches!(res, Err(CliError::Signal(2))));
+        assert!(
+            teardown_completed.load(Ordering::Acquire),
+            "cooperative teardown inside fut must finish before run_cancellable_graceful drops it"
+        );
+    }
+
+    #[tokio::test]
+    async fn run_cancellable_graceful_bounds_hung_future_by_signal_timeout() {
+        let cancel = CancelToken::new();
+        let sig_num = AtomicI32::new(15);
+        cancel.cancel();
+
+        let started = Instant::now();
+        let res = run_cancellable_graceful(
+            &cancel,
+            &sig_num,
+            std::future::pending::<Result<(), EngineError>>(),
+        )
+        .await;
+        assert!(matches!(res, Err(CliError::Signal(15))));
+        assert!(
+            started.elapsed() < SIGNAL_SHUTDOWN_TIMEOUT + Duration::from_secs(1),
+            "hung future must be dropped once SIGNAL_SHUTDOWN_TIMEOUT elapses"
+        );
     }
 }

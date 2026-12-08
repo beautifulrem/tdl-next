@@ -11,7 +11,7 @@ use crate::cli::{
     ChatArgs, ChatCommands, ChatExportArgs, ChatExportTypeArg, ChatLsArgs, ChatUsersArgs,
     TableOutputFormat,
 };
-use crate::commands::{run_bootstrapped, write_rendered_output};
+use crate::commands::{run_bootstrapped_graceful, write_rendered_output};
 use crate::config::BootstrapPreset;
 use crate::exit_code::{CliError, CliExit};
 use crate::output::{OutputConfig, write_json, write_stdout_line};
@@ -36,7 +36,7 @@ async fn run_ls(
     output: OutputConfig,
     sig_num: Arc<AtomicI32>,
 ) -> Result<CliExit, CliError> {
-    let chats = run_bootstrapped(
+    let chats = run_bootstrapped_graceful(
         app,
         BootstrapPreset::Transfer,
         sig_num,
@@ -80,7 +80,7 @@ async fn run_export(
         all: exp_args.all,
         takeout: exp_args.takeout,
     };
-    let summary = run_bootstrapped(
+    let summary = run_bootstrapped_graceful(
         app,
         BootstrapPreset::Transfer,
         sig_num,
@@ -123,7 +123,7 @@ async fn run_users(
         output: u_args.output,
         raw: u_args.raw,
     };
-    let summary = run_bootstrapped(
+    let summary = run_bootstrapped_graceful(
         app,
         BootstrapPreset::Transfer,
         sig_num,

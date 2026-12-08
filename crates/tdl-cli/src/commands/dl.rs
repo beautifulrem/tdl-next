@@ -15,7 +15,7 @@ use tdl_serve::{ServeConfig, start_serve_session};
 use crate::cli::DownloadArgs;
 use crate::commands::run_with_inline_progress;
 #[cfg(feature = "serve")]
-use crate::commands::{cancel_error, interrupted_signal, run_cancellable, run_session};
+use crate::commands::{cancel_error, interrupted_signal, run_cancellable_graceful, run_session};
 #[cfg(feature = "serve")]
 use crate::config::{BootstrapPreset, SIGNAL_SHUTDOWN_TIMEOUT};
 use crate::exit_code::{CliError, CliExit};
@@ -235,7 +235,7 @@ async fn serve_until_cancelled(
     cancel: &CancelToken,
     local_sig: &AtomicI32,
 ) -> Result<CliExit, CliError> {
-    let session = run_cancellable(
+    let session = run_cancellable_graceful(
         cancel,
         local_sig,
         engine.prepare_serve_session(sources, args.takeout, cancel),
