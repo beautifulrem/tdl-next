@@ -187,6 +187,9 @@ def test_f09_t2_read_only_storage_dir_returns_explicit_error(
     runner: TdlRunner,
     sandbox: Sandbox,
 ) -> None:
+    if os.geteuid() == 0:
+        pytest.skip("root bypasses POSIX 0o500 directory permissions")
+
     tg_root = sandbox.workdir / "tg_ro"
     write_tdata(
         tg_root / "tdata",
@@ -208,10 +211,15 @@ def test_f09_t2_read_only_storage_dir_returns_explicit_error(
             env=sandbox.env(),
             input_text="\n",
         )
-        assert res.returncode != 0
+        assert res.returncode == 5, (
+            f"Expected storage/I/O exit code 5 on read-only home, got {res.returncode}:\n"
+            f"stdout={res.stdout}\nstderr={res.stderr}"
+        )
         combined = (res.stdout + res.stderr).lower()
         assert "panicked at" not in combined
-        assert len(combined.strip()) > 0
+        assert any(
+            w in combined for w in ("permission denied", "read-only", "cannot prepare", "i/o error")
+        ), f"Expected explicit read-only storage error diagnostic, got:\n{combined}"
     finally:
         for d in ro_dirs:
             if d.exists():
