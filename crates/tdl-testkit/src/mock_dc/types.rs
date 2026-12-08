@@ -7,7 +7,6 @@ pub(super) struct CdnMockFile {
     pub(super) file_id: i64,
     pub(super) encryption_key: [u8; 32],
     pub(super) encryption_iv: [u8; 16],
-    pub(super) reupload_token: Vec<u8>,
     pub(super) corrupt_hash: bool,
 }
 
@@ -31,7 +30,6 @@ pub struct MockFileSeedOptions {
     pub cdn_key: Option<[u8; 32]>,
     pub cdn_iv: Option<[u8; 16]>,
     pub file_token: Option<Vec<u8>>,
-    pub reupload_token: Option<Vec<u8>>,
     pub file_ref: Option<Vec<u8>>,
     pub refreshed_ref: Option<Vec<u8>>,
     pub ref_expired: bool,

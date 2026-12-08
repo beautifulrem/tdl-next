@@ -104,21 +104,6 @@ struct SeedFileRequest {
     file_reference_b64: Option<String>,
     refreshed_reference_b64: Option<String>,
     ref_expired: Option<bool>,
-    chat_id: Option<i64>,
-    peer_id: Option<i64>,
-    msg_id: Option<i32>,
-    file_name: Option<String>,
-    mime_type: Option<String>,
-    date: Option<i32>,
-    text: Option<String>,
-    grouped_id: Option<i64>,
-    reply_to_msg_id: Option<i32>,
-    reply_to_top_id: Option<i32>,
-    forum_topic: Option<bool>,
-    noforwards: Option<bool>,
-    is_photo: Option<bool>,
-    media_kind: Option<String>,
-    has_media: Option<bool>,
 }
 
 pub(in crate::control_http) async fn handle_seed_file(
@@ -180,51 +165,12 @@ pub(in crate::control_http) async fn handle_seed_file(
                 cdn_key,
                 cdn_iv,
                 file_token,
-                reupload_token: None,
                 file_ref,
                 refreshed_ref,
                 ref_expired: req.ref_expired.unwrap_or(false),
             },
         )
         .await;
-
-    if req.msg_id.is_some() || req.chat_id.is_some() || req.peer_id.is_some() {
-        let peer_id = req.chat_id.or(req.peer_id).unwrap_or(2001);
-        let msg_id = req.msg_id.unwrap_or(11);
-        let file_name = req
-            .file_name
-            .unwrap_or_else(|| format!("file_{}.bin", req.file_id));
-        let text = req.text.unwrap_or_else(|| format!("File {file_name}"));
-        cluster
-            .seed_message_rich(
-                MockMessageSpec {
-                    id: msg_id,
-                    peer_id,
-                    grouped_id: req.grouped_id,
-                    text,
-                    file_id: req.file_id,
-                    file_name,
-                    dc_id: req.dc_id.unwrap_or(1),
-                },
-                MockMessageExtras {
-                    date: req.date,
-                    from_id: None,
-                    reply_to_msg_id: req.reply_to_msg_id,
-                    reply_to_top_id: req.reply_to_top_id,
-                    forum_topic: req.forum_topic.unwrap_or(false),
-                    noforwards: req.noforwards.unwrap_or(false),
-                    service: false,
-                    has_media: req.has_media.unwrap_or(true),
-                    is_photo: req
-                        .is_photo
-                        .unwrap_or_else(|| req.media_kind.as_deref() == Some("photo")),
-                    mime_type: req.mime_type,
-                    views: None,
-                    forwards: None,
-                },
-            )
-            .await;
-    }
 
     match loc {
         tdl_protocol::FileLocation::Document {

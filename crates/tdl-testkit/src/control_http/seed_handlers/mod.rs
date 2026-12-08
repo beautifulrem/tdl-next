@@ -451,6 +451,13 @@ pub(super) async fn handle_auth_config(
         return bad_request("self_user must be a JSON object".to_string());
     }
     let self_user_obj = map.get("self_user").and_then(Value::as_object);
+    let update_self = self_user_obj.is_some()
+        || map.contains_key("user_id")
+        || map.contains_key("username")
+        || map.contains_key("first_name")
+        || map.contains_key("last_name")
+        || map.contains_key("phone");
+    let mut updated_self: Option<MockUserSpec> = None;
 
     cluster
         .configure_auth(|cfg| {
@@ -531,6 +538,21 @@ pub(super) async fn handle_auth_config(
             if let Some(val) = map.get("phone") {
                 cfg.phone = val.as_str().map(ToString::to_string);
             }
+            if update_self {
+                let access_hash = self_user_obj
+                    .and_then(|o| o.get("access_hash"))
+                    .and_then(Value::as_i64)
+                    .unwrap_or(999_999);
+                updated_self = Some(MockUserSpec {
+                    id: cfg.user_id,
+                    access_hash,
+                    username: cfg.username.clone(),
+                    first_name: cfg.first_name.clone(),
+                    last_name: cfg.last_name.clone(),
+                    phone: cfg.phone.clone(),
+                    photo_id: None,
+                });
+            }
         })
         .await;
 
@@ -538,38 +560,12 @@ pub(super) async fn handle_auth_config(
         cluster.reset_qr_polls();
     }
 
-    let snap = cluster.state_snapshot().await;
-    if self_user_obj.is_some()
-        || map.contains_key("user_id")
-        || map.contains_key("username")
-        || map.contains_key("first_name")
-        || map.contains_key("last_name")
-        || map.contains_key("phone")
-    {
-        let su = snap.self_user;
-        let access_hash = self_user_obj
-            .and_then(|o| o.get("access_hash"))
-            .and_then(Value::as_i64)
-            .unwrap_or(su.access_hash);
+    if let Some(spec) = updated_self {
         let is_bot = self_user_obj
             .and_then(|o| o.get("is_bot"))
             .and_then(Value::as_bool)
             .unwrap_or(false);
-        cluster
-            .seed_user_with_flags(
-                MockUserSpec {
-                    id: su.id,
-                    access_hash,
-                    username: su.username,
-                    first_name: su.first_name,
-                    last_name: su.last_name,
-                    phone: su.phone,
-                    photo_id: None,
-                },
-                is_bot,
-                true,
-            )
-            .await;
+        cluster.seed_user_with_flags(spec, is_bot, true).await;
     }
 
     json_resp(StatusCode::OK, &json!({ "ok": true }))

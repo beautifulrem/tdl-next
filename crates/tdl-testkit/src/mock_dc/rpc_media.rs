@@ -383,7 +383,7 @@ async fn handle_get_cdn_file(
     if reupload_once {
         let res =
             tl::enums::upload::CdnFile::ReuploadNeeded(tl::types::upload::CdnFileReuploadNeeded {
-                request_token: mock.reupload_token,
+                request_token: b"reup_req_tok".to_vec(),
             });
         return encode_rpc_result(req_msg_id, &res.to_bytes());
     }

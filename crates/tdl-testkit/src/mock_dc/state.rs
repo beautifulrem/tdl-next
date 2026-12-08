@@ -392,9 +392,6 @@ impl MockClusterShared {
             }
             iv
         });
-        let reupload_token = opts
-            .reupload_token
-            .unwrap_or_else(|| b"reup_req_tok".to_vec());
 
         self.files.write().await.insert(file_id, bytes);
         let default_ref = self.fresh_file_ref.read().await.clone();
@@ -421,7 +418,6 @@ impl MockClusterShared {
                 file_id,
                 encryption_key: enc_key,
                 encryption_iv: enc_iv,
-                reupload_token,
                 corrupt_hash: opts.cdn_corrupt_hash,
             },
         );
