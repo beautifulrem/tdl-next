@@ -90,3 +90,12 @@ impl Drop for CursorHideGuard {
         self.show();
     }
 }
+
+/// Restores the cursor on `stderr` only if a [`CursorHideGuard`] actually hid it.
+pub(crate) fn restore_cursor_if_hidden() {
+    if CURSOR_HIDDEN.swap(false, Ordering::AcqRel) {
+        let mut err = io::stderr().lock();
+        let _ = crossterm::execute!(err, crossterm::cursor::Show);
+        let _ = err.flush();
+    }
+}

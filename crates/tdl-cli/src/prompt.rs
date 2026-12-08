@@ -92,7 +92,7 @@ async fn prompt_input_cancellable(
     if cancel.is_cancelled() {
         return Err(cancel_error(sig_num));
     }
-    crate::connecting::retire();
+    let _suspend = crate::connecting::suspend();
 
     if io::stdin().is_terminal() {
         prompt_tty_raw(prompt.to_string(), echo, cancel, sig_num).await
@@ -391,7 +391,7 @@ pub async fn select_tdata_account_cancellable(
     let accounts_owned = accounts.to_vec();
     let interactive =
         io::stdin().is_terminal() && io::stderr().is_terminal() && term_supports_ansi_cursor();
-    crate::connecting::retire();
+    let _suspend = crate::connecting::suspend();
 
     if !interactive {
         {
@@ -454,7 +454,7 @@ pub struct QrTerminalRenderer {
     color: bool,
     prev_lines: usize,
     last_url: Option<Zeroizing<String>>,
-    _cursor: CursorHideGuard,
+    cursor: Option<CursorHideGuard>,
 }
 
 impl std::fmt::Debug for QrTerminalRenderer {
@@ -471,13 +471,12 @@ impl std::fmt::Debug for QrTerminalRenderer {
 impl QrTerminalRenderer {
     pub fn new(is_tty: bool) -> Self {
         let vt_tty = is_tty && term_supports_ansi_cursor();
-        crate::connecting::retire();
         Self {
             is_tty: vt_tty,
             color: false,
             prev_lines: 0,
             last_url: None,
-            _cursor: CursorHideGuard::new(vt_tty),
+            cursor: None,
         }
     }
 
@@ -488,6 +487,10 @@ impl QrTerminalRenderer {
     }
 
     pub fn render_url(&mut self, login_url: &str) -> Result<(), CliError> {
+        crate::connecting::retire();
+        if self.is_tty && self.cursor.is_none() {
+            self.cursor = Some(CursorHideGuard::new(true));
+        }
         let mut err = io::stderr().lock();
         self.render_url_to(login_url, &mut err)
     }

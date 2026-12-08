@@ -35,15 +35,23 @@ pub struct InlineRenderOptions {
 /// RAII cursor-hide guard for TTY inline progress on `stderr`: wraps the shared
 /// terminal guard and adds the newline that lifts the final frame into scrollback.
 struct InlineCursorGuard {
-    cursor: crate::term::CursorHideGuard,
+    tty_enabled: bool,
+    cursor: Option<crate::term::CursorHideGuard>,
     drawn_lines: usize,
 }
 
 impl InlineCursorGuard {
-    fn enter(tty_enabled: bool) -> Self {
+    fn new(tty_enabled: bool) -> Self {
         Self {
-            cursor: crate::term::CursorHideGuard::new(tty_enabled),
+            tty_enabled,
+            cursor: None,
             drawn_lines: 0,
+        }
+    }
+
+    fn ensure_cursor_hidden(&mut self) {
+        if self.tty_enabled && self.cursor.is_none() {
+            self.cursor = Some(crate::term::CursorHideGuard::new(true));
         }
     }
 
@@ -54,7 +62,9 @@ impl InlineCursorGuard {
             let _ = err.write_all(b"\n");
             let _ = err.flush();
         }
-        self.cursor.show();
+        if let Some(cursor) = self.cursor.as_mut() {
+            cursor.show();
+        }
     }
 }
 
@@ -80,10 +90,9 @@ impl InlineProgressTask {
         let rx = engine.subscribe();
 
         let join = tokio::spawn(async move {
-            crate::connecting::retire();
             let mut rx = rx;
             let mut state = InlineProgressState::default();
-            let mut cursor_guard = InlineCursorGuard::enter(tty_inline);
+            let mut cursor_guard = InlineCursorGuard::new(tty_inline);
             let paint = Paint::new(opts.color);
             let mut last_rendered: Vec<String> = Vec::new();
             let mut log: Vec<LogLine> = Vec::new();
@@ -188,9 +197,7 @@ impl Drop for InlineProgressTask {
         if let Some(tx) = self.stop_tx.take() {
             let _ = tx.send(());
             if self.tty_inline {
-                let mut err = io::stderr().lock();
-                let _ = err.write_all(b"\x1b[?25h");
-                let _ = err.flush();
+                crate::term::restore_cursor_if_hidden();
             }
         }
     }
@@ -235,6 +242,8 @@ fn draw_tty_frame(
     }
     out.push_str("\x1b[J");
 
+    crate::connecting::retire();
+    guard.ensure_cursor_hidden();
     let mut err = io::stderr().lock();
     let _ = err.write_all(out.as_bytes());
     let _ = err.flush();
@@ -273,6 +282,7 @@ fn emit(line: LogLine, tty_inline: bool, log: &mut Vec<LogLine>) {
 }
 
 fn write_plain_stderr(msg: &str) -> io::Result<()> {
+    crate::connecting::retire();
     let mut err = io::stderr().lock();
     writeln!(err, "{msg}")?;
     err.flush()

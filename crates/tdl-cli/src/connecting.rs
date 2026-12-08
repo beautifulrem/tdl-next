@@ -30,6 +30,7 @@ const FRAME: Duration = Duration::from_millis(80);
 static LINE: Mutex<Line> = Mutex::new(Line {
     live: false,
     drawn: false,
+    suspended: 0,
     generation: 0,
 });
 
@@ -37,6 +38,7 @@ static LINE: Mutex<Line> = Mutex::new(Line {
 struct Line {
     live: bool,
     drawn: bool,
+    suspended: usize,
     generation: u64,
 }
 
@@ -81,6 +83,26 @@ pub(crate) fn retire() {
         line.live = false;
         erase(err, line);
     });
+}
+
+/// Scoped guard that pauses indicator redraws (and erases any drawn line) while an interactive
+/// prompt owns `stderr`, keeping the indicator armed for any subsequent Telegram connection.
+pub(crate) struct SuspendGuard;
+
+impl Drop for SuspendGuard {
+    fn drop(&mut self) {
+        with_line(|_, line| {
+            line.suspended = line.suspended.saturating_sub(1);
+        });
+    }
+}
+
+pub(crate) fn suspend() -> SuspendGuard {
+    with_line(|err, line| {
+        line.suspended = line.suspended.saturating_add(1);
+        erase(err, line);
+    });
+    SuspendGuard
 }
 
 fn retire_generation(generation: u64) {
@@ -152,13 +174,15 @@ impl ConnectIndicator {
                 );
                 let text = status_line(&snapshot, &route, elapsed, frame, &paint, max_cols);
                 let live = with_line(|err, line| {
-                    let active = line.live && line.generation == generation;
-                    if active {
+                    if !line.live || line.generation != generation {
+                        return false;
+                    }
+                    if line.suspended == 0 {
                         let _ = write!(err, "\r\x1b[2K{text}");
                         let _ = err.flush();
                         line.drawn = true;
                     }
-                    active
+                    true
                 });
                 if !live {
                     break;
@@ -424,5 +448,18 @@ mod tests {
         );
         assert!(line.retire_generation(new_gen));
         assert!(!line.live && !line.drawn);
+    }
+
+    #[test]
+    fn suspend_keeps_indicator_live_across_nested_prompts() {
+        let mut line = Line::default();
+        let gen_id = line.begin();
+        line.suspended += 1;
+        line.suspended += 1;
+        assert!(line.live && line.generation == gen_id && line.suspended == 2);
+        line.suspended = line.suspended.saturating_sub(1);
+        assert!(line.suspended == 1);
+        line.suspended = line.suspended.saturating_sub(1);
+        assert!(line.live && line.suspended == 0);
     }
 }

@@ -512,3 +512,151 @@ assert "Connecting to Telegram" not in after and "\x1b[2K" not in after, f"indic
         "connect indicator before logout receipt",
     );
 }
+
+/// Regression: `InlineProgressTask::spawn` (on `tdln dl`), `QrTerminalRenderer::new` (on
+/// `tdln login -T qr`), and pre-RPC interactive prompts (on `tdln login -T code`) must not
+/// eagerly retire `ConnectIndicator` before the first Telegram RPC completes, or slow/blocked
+/// connections show a blank terminal instead of the status line.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn connect_indicator_renders_during_stalled_dl_qr_and_code_login() {
+    let cluster = tdl_testkit::MockTelegramCluster::start().await;
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let data_dir = tmp.path().join("state");
+    let out_dir = tmp.path().join("downloads");
+    let qr_data_dir = tmp.path().join("qr_state");
+    let code_data_dir = tmp.path().join("code_state");
+    std::fs::create_dir_all(&data_dir).expect("create state dir");
+    std::fs::create_dir_all(&out_dir).expect("create out dir");
+    std::fs::create_dir_all(&qr_data_dir).expect("create qr state dir");
+    std::fs::create_dir_all(&code_data_dir).expect("create code state dir");
+    login_mock_cluster(&cluster, tmp.path(), &data_dir);
+
+    let py_script = r#"
+import signal
+import socket
+import threading
+
+TDL = sys.argv[1]
+HOME = sys.argv[2]
+DATA_DIR = sys.argv[3]
+OUT_DIR = sys.argv[4]
+QR_DATA_DIR = sys.argv[5]
+CODE_DATA_DIR = sys.argv[6]
+DC_PEM = sys.argv[7]
+CDN_PEM = sys.argv[8]
+
+srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+srv.bind(("127.0.0.1", 0))
+srv.listen(8)
+conns = []
+
+def accept_loop():
+    while True:
+        try:
+            conn, _ = srv.accept()
+            conns.append(conn)
+        except OSError:
+            return
+
+threading.Thread(target=accept_loop, daemon=True).start()
+bh_addr = "127.0.0.1:%d" % srv.getsockname()[1]
+
+def run_stalled_pty(argv, data_dir, test_pubkeys=False, prompt_reply=None):
+    env = os.environ.copy()
+    env.pop("NO_COLOR", None)
+    env.pop("TDLN_TEST_DC_PUBKEY", None)
+    env.pop("TDLN_TEST_CDN_PUBKEY", None)
+    env.update({
+        "HOME": HOME,
+        "TDLN_DATA_DIR": data_dir,
+        "TDLN_DISABLE_KEYRING": "1",
+        "TDLN_NO_UPDATE_CHECK": "1",
+        "TDLN_MTPROTO_ENDPOINT": bh_addr,
+        "TERM": "xterm-256color",
+    })
+    if test_pubkeys:
+        env["TDLN_TEST_DC_PUBKEY"] = DC_PEM
+        env["TDLN_TEST_CDN_PUBKEY"] = CDN_PEM
+    master_fd, slave_fd = open_sized_pty()
+    proc = None
+    try:
+        proc = subprocess.Popen(
+            argv,
+            stdin=slave_fd, stdout=slave_fd, stderr=slave_fd, env=env, close_fds=True,
+        )
+        os.close(slave_fd)
+        slave_fd = None
+        buf = bytearray()
+        replied = prompt_reply is None
+        deadline = time.monotonic() + 5.0
+        saw_indicator = False
+        while time.monotonic() < deadline:
+            r, _, _ = select.select([master_fd], [], [], 0.1)
+            if r:
+                try:
+                    chunk = os.read(master_fd, 4096)
+                except OSError:
+                    break
+                if not chunk:
+                    break
+                buf.extend(chunk)
+                if not replied and prompt_reply[0] in buf:
+                    os.write(master_fd, prompt_reply[1])
+                    replied = True
+                if b"Connecting to Telegram" in buf:
+                    saw_indicator = True
+                    proc.send_signal(signal.SIGINT)
+                    break
+            elif proc.poll() is not None:
+                break
+        if proc.poll() is None:
+            proc.send_signal(signal.SIGINT)
+        buf.extend(drain_pty(master_fd, timeout=5.0, proc=proc))
+        rc = proc.wait(timeout=5.0)
+        return saw_indicator, rc, buf.decode("utf-8", "replace")
+    finally:
+        if slave_fd is not None:
+            os.close(slave_fd)
+        cleanup_pty_proc(proc, master_fd)
+
+try:
+    saw_dl, rc_dl, out_dl = run_stalled_pty(
+        [TDL, "dl", "-u", "https://t.me/c/2001/1", "-d", OUT_DIR, "--reconnect-timeout", "10s"],
+        DATA_DIR,
+        test_pubkeys=True,
+    )
+    assert saw_dl, f"tdln dl never rendered ConnectIndicator: rc={rc_dl} out={out_dl!r}"
+    assert rc_dl == 130, f"expected SIGINT exit 130 for tdln dl, got {rc_dl}: {out_dl!r}"
+
+    saw_qr, rc_qr, out_qr = run_stalled_pty(
+        [TDL, "login", "-T", "qr", "--reconnect-timeout", "10s"],
+        QR_DATA_DIR,
+    )
+    assert saw_qr, f"tdln login -T qr never rendered ConnectIndicator: rc={rc_qr} out={out_qr!r}"
+    assert rc_qr == 130, f"expected SIGINT exit 130 for tdln login -T qr, got {rc_qr}: {out_qr!r}"
+
+    saw_code, rc_code, out_code = run_stalled_pty(
+        [TDL, "login", "-T", "code", "--reconnect-timeout", "10s"],
+        CODE_DATA_DIR,
+        prompt_reply=(b"phone number:", b"+15550001111\r"),
+    )
+    assert saw_code, f"tdln login -T code never rendered ConnectIndicator: rc={rc_code} out={out_code!r}"
+    assert rc_code == 130, f"expected SIGINT exit 130 for tdln login -T code, got {rc_code}: {out_code!r}"
+finally:
+    close_streams(srv, *conns)
+"#;
+    let home = tmp.path().to_string_lossy().into_owned();
+    let data = data_dir.to_string_lossy().into_owned();
+    let out = out_dir.to_string_lossy().into_owned();
+    let qr_data = qr_data_dir.to_string_lossy().into_owned();
+    let code_data = code_data_dir.to_string_lossy().into_owned();
+    let dc_pem = cluster.dc_public_key_pem();
+    let cdn_pem = cluster.cdn_public_key_pem();
+    run_python_pty_script(
+        py_script,
+        &[&home, &data, &out, &qr_data, &code_data, dc_pem, cdn_pem],
+        "connect indicator during stalled dl, qr, and code login",
+    );
+}
