@@ -97,6 +97,7 @@ def test_f09_t2_rejects_or_warns_symlink_credential_file(
 
     vault_targets = _find_vault_files(sandbox, frozenset({"vault.enc", "vault.key", "vault.lock"}))
     assert vault_targets, "Expected encrypted vault files under sandbox data directory"
+    vault_backups = [(path, path.read_bytes()) for path in vault_targets]
 
     for path in vault_targets:
         path.unlink()
@@ -129,7 +130,13 @@ def test_f09_t2_rejects_or_warns_symlink_credential_file(
     )
     assert outside_target.read_bytes() == b"DO_NOT_OVERWRITE_SECRET"
 
-    # Also verify symlinked SQLite database files are rejected without touching the target.
+    # Restore valid vault files so the SQLite symlink check below cannot false-pass via SecretStore.
+    for path, content in vault_backups:
+        path.unlink()
+        path.write_bytes(content)
+        path.chmod(0o600)
+
+    # Also verify symlinked SQLite database files are rejected explicitly without touching the target.
     db_targets = find_sqlite_dbs(sandbox)
     assert db_targets
     for db_path in db_targets:
@@ -141,8 +148,12 @@ def test_f09_t2_rejects_or_warns_symlink_credential_file(
         env=sandbox.env(),
         input_text="",
     )
-    assert db_acc_res.returncode != 0
-    assert "panicked at" not in (db_acc_res.stdout + db_acc_res.stderr).lower()
+    db_combined = (db_acc_res.stdout + db_acc_res.stderr).lower()
+    db_acc_res.assert_exit(5)
+    assert "panicked at" not in db_combined
+    assert "symlink" in db_combined and any(p.name.lower() in db_combined for p in db_targets), (
+        f"Expected explicit SQLite symlink rejection diagnostic, got:\n{db_combined}"
+    )
     assert outside_target.read_bytes() == b"DO_NOT_OVERWRITE_SECRET"
 
 

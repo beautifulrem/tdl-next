@@ -141,17 +141,27 @@ def test_f13_t2_rejects_symlink_escape_directory_and_file(
             ],
             env=env,
         )
-        assert res_dir.returncode != 0
-        assert "panicked at" not in res_dir.stderr.lower()
+        res_dir.assert_exit(5)
+        res_dir_combined = (res_dir.stdout + res_dir.stderr).lower()
+        assert "panicked at" not in res_dir_combined
+        assert "symlink" in res_dir_combined, (
+            f"Expected symlink rejection for directory escape, got:\n{res_dir_combined}"
+        )
         assert secret_file.read_bytes() == b"OUTSIDE_SECRET_DO_NOT_OVERWRITE"
 
         file_link = dl_dir / "2001_11_evil.bin"
         os.symlink(secret_file, file_link)
+        # Pass --overwrite so rejection must come from symlink validation, not existing-file refusal.
         res_file = runner.run(
-            ["dl", "-u", "https://t.me/testchannel/11", "-d", str(dl_dir)],
+            ["dl", "-u", "https://t.me/testchannel/11", "-d", str(dl_dir), "--overwrite"],
             env=env,
         )
-        assert res_file.returncode != 0
+        res_file.assert_exit(5)
+        res_file_combined = (res_file.stdout + res_file.stderr).lower()
+        assert "panicked at" not in res_file_combined
+        assert "symlink" in res_file_combined, (
+            f"Expected symlink rejection for destination file symlink, got:\n{res_file_combined}"
+        )
         assert secret_file.read_bytes() == b"OUTSIDE_SECRET_DO_NOT_OVERWRITE"
 
 
