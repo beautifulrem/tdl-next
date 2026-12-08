@@ -270,7 +270,9 @@ impl MockTelegramCluster {
 
     /// Seeds a mock channel/supergroup (used for `channels.getChannels` / `OriginRef::ChatPhoto`).
     pub async fn seed_channel(&self, spec: MockChannelSpec) {
-        self.shared.channels.write().await.insert(spec.id, spec);
+        let id = spec.id;
+        self.shared.channels.write().await.insert(id, spec);
+        self.shared.forbidden_channels.write().await.remove(&id);
     }
 
     /// Marks or clears a channel as unjoined (excluded from `messages.getDialogs`).
@@ -288,6 +290,7 @@ impl MockTelegramCluster {
         let id = spec.id;
         self.shared.channels.write().await.insert(id, spec);
         self.shared.unjoined_channels.write().await.insert(id);
+        self.shared.forbidden_channels.write().await.remove(&id);
     }
 
     /// Configures synthetic auth / 2FA / QR / logout behavior.
@@ -303,6 +306,12 @@ impl MockTelegramCluster {
 
     /// Seeds a forbidden channel returned as `ChannelForbidden` in `messages.getDialogs`.
     pub async fn seed_forbidden_channel(&self, channel_id: i64, title: impl Into<String>) {
+        self.shared.channels.write().await.remove(&channel_id);
+        self.shared
+            .unjoined_channels
+            .write()
+            .await
+            .remove(&channel_id);
         self.shared
             .forbidden_channels
             .write()
@@ -442,7 +451,7 @@ impl MockTelegramCluster {
             .active_takeouts
             .read()
             .await
-            .iter()
+            .keys()
             .copied()
             .collect();
         ids.sort_unstable();

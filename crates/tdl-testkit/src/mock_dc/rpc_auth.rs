@@ -161,9 +161,8 @@ pub(super) async fn try_dispatch_auth(
                 )));
             }
             let tid = shared.takeout_counter.fetch_add(1, Ordering::Relaxed);
-            shared.active_takeouts.write().await.insert(tid);
             shared
-                .active_takeout_owners
+                .active_takeouts
                 .write()
                 .await
                 .insert(tid, auth_key_id);
@@ -320,22 +319,12 @@ async fn handle_finish_takeout_session(
 ) -> RpcDispatchOutcome {
     if let Some(tid) = takeout_id {
         shared.active_takeouts.write().await.remove(&tid);
-        shared.active_takeout_owners.write().await.remove(&tid);
     } else {
-        let mut owners = shared.active_takeout_owners.write().await;
-        let owned: Vec<i64> = owners
-            .iter()
-            .filter_map(|(&tid, &owner)| (owner == auth_key_id).then_some(tid))
-            .collect();
         let mut active = shared.active_takeouts.write().await;
-        if owned.is_empty() {
+        let before = active.len();
+        active.retain(|_, owner| *owner != auth_key_id);
+        if active.len() == before {
             active.clear();
-            owners.clear();
-        } else {
-            for tid in owned {
-                active.remove(&tid);
-                owners.remove(&tid);
-            }
         }
     }
     RpcDispatchOutcome::Reply(encode_rpc_result(req_msg_id, &true.to_bytes()))

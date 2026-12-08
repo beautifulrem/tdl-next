@@ -220,9 +220,14 @@ class MultiDcMockCluster:
                         pass
                 _terminate_proc(candidate.proc)
 
+        control_host = (
+            f"[{self._host}]"
+            if ":" in self._host and not self._host.startswith("[")
+            else self._host
+        )
         with tempfile.TemporaryFile() as stderr_file:
             proc = subprocess.Popen(
-                [str(bin_path), "--control-addr", f"{self._host}:0"],
+                [str(bin_path), "--control-addr", f"{control_host}:0"],
                 stdin=subprocess.DEVNULL,
                 stdout=subprocess.PIPE,
                 stderr=stderr_file,

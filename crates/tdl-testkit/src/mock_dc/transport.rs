@@ -468,7 +468,7 @@ async fn dispatch_rpc(
     });
 
     if let Some(tid) = takeout_id
-        && !shared.active_takeouts.read().await.contains(&tid)
+        && !shared.active_takeouts.read().await.contains_key(&tid)
     {
         return RpcDispatchOutcome::Reply(encode_rpc_error(req_msg_id, 400, "TAKEOUT_INVALID"));
     }

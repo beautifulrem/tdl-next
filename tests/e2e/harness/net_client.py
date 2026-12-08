@@ -28,6 +28,12 @@ def register_net_http_provider(provider: Callable[[], _NetControlHttp]) -> None:
     _HTTP_PROVIDER = provider
 
 
+def _format_host_port(host: str, port: int) -> str:
+    if ":" in host and not host.startswith("["):
+        return f"[{host}]:{port}"
+    return f"{host}:{port}"
+
+
 def _get_http() -> _NetControlHttp:
     if _HTTP_PROVIDER is None:
         from harness.mock_dc_client import _get_shared_net_http
@@ -56,10 +62,11 @@ class MockSocks5Server:
 
     @property
     def url(self) -> str:
+        authority = _format_host_port(self.host, self.port)
         if self.auth_credentials is not None:
             u, p = self.auth_credentials
-            return f"socks5://{u}:{p}@{self.host}:{self.port}"
-        return f"socks5://{self.host}:{self.port}"
+            return f"socks5://{u}:{p}@{authority}"
+        return f"socks5://{authority}"
 
     def _refresh_state(self) -> None:
         if self._http is None or self._id is None:
@@ -143,10 +150,11 @@ class MockHttpProxyServer:
     @property
     def url(self) -> str:
         scheme = "https" if self.use_tls else "http"
+        authority = _format_host_port(self.host, self.port)
         if self.auth_credentials is not None:
             u, p = self.auth_credentials
-            return f"{scheme}://{u}:{p}@{self.host}:{self.port}"
-        return f"{scheme}://{self.host}:{self.port}"
+            return f"{scheme}://{u}:{p}@{authority}"
+        return f"{scheme}://{authority}"
 
     @property
     def ca_cert_pem(self) -> str:
@@ -239,7 +247,7 @@ class MockNtpServer:
 
     @property
     def addr(self) -> str:
-        return f"{self.host}:{self.port}"
+        return _format_host_port(self.host, self.port)
 
     def _refresh_state(self) -> None:
         if self._http is None or self._id is None:

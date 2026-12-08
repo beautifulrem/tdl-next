@@ -77,7 +77,7 @@ pub(super) async fn handle_net_proxy(
             password,
         } => {
             let bind_host = host.unwrap_or_else(|| "127.0.0.1".to_string());
-            let bind_addr = format!("{bind_host}:{}", port.unwrap_or(0));
+            let bind_addr = format_host_port(&bind_host, port.unwrap_or(0));
             let creds = match (username, password) {
                 (Some(u), Some(p)) => Some((u, p)),
                 (None, None) => None,
@@ -193,7 +193,7 @@ pub(super) async fn handle_net_ntp(
             skew_ms,
         } => {
             let bind_host = host.unwrap_or_else(|| "127.0.0.1".to_string());
-            let bind_addr = format!("{bind_host}:{}", port.unwrap_or(0));
+            let bind_addr = format_host_port(&bind_host, port.unwrap_or(0));
             let ntp = match MockNtpServer::start_on(&bind_addr, skew_ms.unwrap_or(0)).await {
                 Ok(s) => s,
                 Err(e) => return bad_request(format!("failed to bind ntp server: {e}")),
@@ -262,6 +262,14 @@ enum UpdateControlRequest {
     },
 }
 
+fn format_host_port(host: &str, port: u16) -> String {
+    if host.contains(':') && !host.starts_with('[') {
+        format!("[{host}]:{port}")
+    } else {
+        format!("{host}:{port}")
+    }
+}
+
 pub(super) async fn handle_net_update(
     bytes: &[u8],
     registry: &NetServerRegistry,
@@ -295,7 +303,7 @@ pub(super) async fn handle_net_update(
                 None => None,
             };
             let bind_host = host.unwrap_or_else(|| "127.0.0.1".to_string());
-            let bind_addr = format!("{bind_host}:{}", port.unwrap_or(0));
+            let bind_addr = format_host_port(&bind_host, port.unwrap_or(0));
             let srv = match MockUpdateServer::start_on(&bind_addr, tls.unwrap_or(false)).await {
                 Ok(s) => s,
                 Err(e) => return bad_request(format!("failed to bind update server: {e}")),

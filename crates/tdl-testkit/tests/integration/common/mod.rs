@@ -98,7 +98,7 @@ pub fn spawn_mock_dc_control() -> (MockDcChildGuard, Value) {
     let child = Command::new(bin_path)
         .args(["--control-addr", "127.0.0.1:0"])
         .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
+        .stderr(Stdio::null())
         .spawn()
         .expect("spawn tdl-mock-dc");
     let mut guard = MockDcChildGuard {

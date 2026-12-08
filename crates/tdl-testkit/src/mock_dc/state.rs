@@ -168,8 +168,8 @@ pub(super) struct MockClusterShared {
     pub(super) authorized_key_ids: RwLock<HashSet<i64>>,
     pub(super) qr_poll_counts: AtomicUsize,
     pub(super) takeout_counter: AtomicI64,
-    pub(super) active_takeouts: RwLock<HashSet<i64>>,
-    pub(super) active_takeout_owners: RwLock<HashMap<i64, i64>>,
+    /// Maps active `takeout_id -> owner_auth_key_id`.
+    pub(super) active_takeouts: RwLock<HashMap<i64, i64>>,
     pub(super) next_sent_msg_id: AtomicI64,
     pub(super) audit_seq: AtomicU64,
     pub(super) audit_log: Mutex<Vec<MockAuditEntry>>,
@@ -236,8 +236,7 @@ impl MockClusterShared {
             authorized_key_ids: RwLock::new(initial_authorized),
             qr_poll_counts: AtomicUsize::new(0),
             takeout_counter: AtomicI64::new(9000),
-            active_takeouts: RwLock::new(HashSet::new()),
-            active_takeout_owners: RwLock::new(HashMap::new()),
+            active_takeouts: RwLock::new(HashMap::new()),
             next_sent_msg_id: AtomicI64::new(5000),
             audit_seq: AtomicU64::new(1),
             audit_log: Mutex::new(Vec::new()),
@@ -488,7 +487,6 @@ impl MockClusterShared {
         self.qr_poll_counts.store(0, Ordering::Release);
         self.takeout_counter.store(9000, Ordering::Release);
         self.active_takeouts.write().await.clear();
-        self.active_takeout_owners.write().await.clear();
         self.next_sent_msg_id.store(5000, Ordering::Release);
     }
 
