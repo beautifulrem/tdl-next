@@ -67,15 +67,16 @@ impl NoticeState {
     /// Reads the state at `path`; a missing, symlinked, oversized, or unreadable file is the empty state.
     pub fn load(path: &Path) -> Self {
         const MAX_NOTICE_FILE_BYTES: u64 = 64 * 1024;
-        let Ok(meta) = std::fs::symlink_metadata(path) else {
+        let Ok(file) = crate::disk::open_regular_file(path, "update notice") else {
             return Self::default();
         };
-        if meta.file_type().is_symlink() || !meta.is_file() || meta.len() > MAX_NOTICE_FILE_BYTES {
+        if file
+            .metadata()
+            .ok()
+            .is_none_or(|m| m.len() > MAX_NOTICE_FILE_BYTES)
+        {
             return Self::default();
         }
-        let Ok(file) = std::fs::File::open(path) else {
-            return Self::default();
-        };
         let mut bytes = Vec::new();
         if file
             .take(MAX_NOTICE_FILE_BYTES.saturating_add(1))

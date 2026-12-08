@@ -106,13 +106,27 @@ pub(crate) fn ensure_secure_dir(dir: &Path) -> Result<(), StorageError> {
     }
 
     #[cfg(unix)]
-    if dir != Path::new(".") {
-        std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700)).map_err(io_err)?;
+    if dir != Path::new(".") && (meta.permissions().mode() & 0o777) != 0o700 {
+        let dir_file = File::open(dir).map_err(io_err)?;
+        let fd_meta = dir_file.metadata().map_err(io_err)?;
+        if !fd_meta.is_dir() || (meta.dev(), meta.ino()) != (fd_meta.dev(), fd_meta.ino()) {
+            return Err(StorageError::UnsafePath(format!(
+                "directory '{}' changed during open (possible symlink swap)",
+                dir.display()
+            )));
+        }
+        dir_file
+            .set_permissions(std::fs::Permissions::from_mode(0o700))
+            .map_err(io_err)?;
     }
     Ok(())
 }
 
 /// Enforces that `path` (if it exists) is a regular non-symlink file with `0o600` permissions on Unix.
+///
+/// Must NOT open and close `path` on Unix: callers invoke this on a live SQLite database and its
+/// `-wal`/`-shm` sidecars, and POSIX `close(2)` releases every `fcntl(2)` advisory lock held by
+/// the current process on the same inode (including SQLite's WAL/SHM locks).
 pub(crate) fn enforce_secure_file(path: &Path) -> Result<(), StorageError> {
     match symlink_metadata_stable(path) {
         Ok(meta) => {
@@ -129,7 +143,7 @@ pub(crate) fn enforce_secure_file(path: &Path) -> Result<(), StorageError> {
                 )));
             }
             #[cfg(unix)]
-            {
+            if (meta.permissions().mode() & 0o777) != 0o600 {
                 match std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600)) {
                     Ok(()) => {}
                     Err(e) if e.kind() == ErrorKind::NotFound => return Ok(()),
@@ -143,8 +157,11 @@ pub(crate) fn enforce_secure_file(path: &Path) -> Result<(), StorageError> {
     }
 }
 
-/// Verifies that an existing file is a non-symlink regular file and has no group/other permissions on Unix.
-pub fn verify_strict_existing_file(path: &Path) -> Result<(), StorageError> {
+/// Verifies that an existing file is a non-symlink regular file with no group/other permissions on
+/// Unix, returning its `lstat` metadata for post-open identity checks.
+pub(crate) fn verify_strict_existing_file_meta(
+    path: &Path,
+) -> Result<std::fs::Metadata, StorageError> {
     let meta = symlink_metadata_stable(path)?;
     if meta.file_type().is_symlink() {
         return Err(StorageError::UnsafePath(format!(
@@ -168,7 +185,38 @@ pub fn verify_strict_existing_file(path: &Path) -> Result<(), StorageError> {
             });
         }
     }
-    Ok(())
+    Ok(meta)
+}
+
+/// Verifies that an existing file is a non-symlink regular file and has no group/other permissions on Unix.
+pub fn verify_strict_existing_file(path: &Path) -> Result<(), StorageError> {
+    verify_strict_existing_file_meta(path).map(|_| ())
+}
+
+/// Opens `path` for reading and verifies the opened descriptor is a regular file matching
+/// `lstat_meta`'s Unix `(dev, ino)` so a concurrent symlink swap fails closed.
+pub(crate) fn open_regular_file_verified(
+    path: &Path,
+    lstat_meta: &std::fs::Metadata,
+) -> Result<(File, std::fs::Metadata), StorageError> {
+    let file = File::open(path)?;
+    let fd_meta = file.metadata()?;
+    if !fd_meta.is_file() {
+        return Err(StorageError::UnsafePath(format!(
+            "path '{}' is not a regular file",
+            path.display()
+        )));
+    }
+    #[cfg(unix)]
+    if (lstat_meta.dev(), lstat_meta.ino()) != (fd_meta.dev(), fd_meta.ino()) {
+        return Err(StorageError::UnsafePath(format!(
+            "path '{}' changed during open (possible symlink swap)",
+            path.display()
+        )));
+    }
+    #[cfg(not(unix))]
+    let _ = lstat_meta;
+    Ok((file, fd_meta))
 }
 
 /// Enforces `0o600` permissions on a SQLite database and its `-wal` / `-shm` sidecar files.
@@ -400,5 +448,45 @@ mod tests {
                 & 0o777,
             0o644
         );
+    }
+
+    #[test]
+    fn open_regular_file_verified_rejects_swapped_inode_and_fchmod_tightens_modes() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let dir = tmp.path().join("secure_dir");
+        std::fs::create_dir(&dir).expect("mkdir");
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o755)).expect("chmod 755");
+        ensure_secure_dir(&dir).expect("tighten dir");
+        assert_eq!(
+            std::fs::metadata(&dir)
+                .expect("dir meta")
+                .permissions()
+                .mode()
+                & 0o777,
+            0o700
+        );
+
+        let file_a = dir.join("a.bin");
+        let file_b = dir.join("b.bin");
+        std::fs::write(&file_a, b"alpha").expect("write a");
+        std::fs::write(&file_b, b"beta").expect("write b");
+        std::fs::set_permissions(&file_a, std::fs::Permissions::from_mode(0o644))
+            .expect("chmod 644");
+        enforce_secure_file(&file_a).expect("tighten file");
+        assert_eq!(
+            std::fs::metadata(&file_a)
+                .expect("file meta")
+                .permissions()
+                .mode()
+                & 0o777,
+            0o600
+        );
+
+        let meta_a = symlink_metadata_stable(&file_a).expect("meta a");
+        assert!(open_regular_file_verified(&file_a, &meta_a).is_ok());
+        assert!(matches!(
+            open_regular_file_verified(&file_b, &meta_a),
+            Err(StorageError::UnsafePath(_))
+        ));
     }
 }

@@ -1,4 +1,3 @@
-use std::fs::File;
 use std::io::Read as _;
 use std::path::Path;
 
@@ -16,8 +15,9 @@ use super::{
 };
 use crate::error::StorageError;
 use crate::fs_sec::{
-    atomic_write_secure, atomic_write_secure_noclobber, ensure_secure_dir, path_exists_non_symlink,
-    reject_symlink_entry, verify_strict_existing_file,
+    atomic_write_secure, atomic_write_secure_noclobber, ensure_secure_dir,
+    open_regular_file_verified, path_exists_non_symlink, reject_symlink_entry,
+    verify_strict_existing_file_meta,
 };
 
 const MAX_VAULT_FILE_BYTES: usize = 16 * 1024 * 1024;
@@ -27,15 +27,8 @@ fn read_strict_bounded_file(
     max_bytes: usize,
     label: &str,
 ) -> Result<Zeroizing<Vec<u8>>, StorageError> {
-    verify_strict_existing_file(path)?;
-    let file = File::open(path)?;
-    let fd_meta = file.metadata()?;
-    if !fd_meta.is_file() {
-        return Err(StorageError::UnsafePath(format!(
-            "path '{}' is not a regular file",
-            path.display()
-        )));
-    }
+    let lstat_meta = verify_strict_existing_file_meta(path)?;
+    let (file, fd_meta) = open_regular_file_verified(path, &lstat_meta)?;
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt as _;
@@ -47,6 +40,8 @@ fn read_strict_bounded_file(
             });
         }
     }
+    #[cfg(not(unix))]
+    let _ = fd_meta;
     let mut raw = Zeroizing::new(Vec::new());
     file.take((max_bytes as u64).saturating_add(1))
         .read_to_end(&mut raw)?;

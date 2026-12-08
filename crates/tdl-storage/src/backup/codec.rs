@@ -6,7 +6,7 @@ use zeroize::Zeroizing;
 
 use super::{BackupManager, BackupOptions, NamespaceBackupBundle};
 use crate::error::StorageError;
-use crate::fs_sec::{atomic_write_user_file, symlink_metadata_stable};
+use crate::fs_sec::{atomic_write_user_file, open_regular_file_verified, symlink_metadata_stable};
 use crate::secrets::{aead_open_chacha20, aead_seal_chacha20, derive_argon2_key, fill_random};
 
 /// Native backup JSON bundle format version.
@@ -73,14 +73,7 @@ impl BackupManager {
         }
 
         let cap_bytes = max_uncompressed_bytes.min(MAX_BACKUP_UNCOMPRESSED_BYTES);
-        let mut file = File::open(path)?;
-        let fd_meta = file.metadata()?;
-        if !fd_meta.is_file() {
-            return Err(StorageError::BackupFormat(format!(
-                "backup '{}' is not a regular file",
-                path.display()
-            )));
-        }
+        let (mut file, fd_meta) = open_regular_file_verified(path, &meta)?;
         let file_len = fd_meta.len();
         let mut prefix = [0u8; 8];
         let mut n = 0usize;

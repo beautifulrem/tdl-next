@@ -110,15 +110,22 @@ pub fn open_tdf_file(dir: &Path, logical_name: &str) -> Result<TdfFile, CoreErro
                 continue;
             }
         };
-        if !file
-            .metadata()
-            .map_err(|e| CoreError::Io(e.to_string()))?
-            .is_file()
-        {
+        let fd_meta = file.metadata().map_err(|e| CoreError::Io(e.to_string()))?;
+        if !fd_meta.is_file() {
             return Err(CoreError::TdataError(format!(
                 "TDF$ path '{}' is not a regular file",
                 candidate.display()
             )));
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt as _;
+            if (meta.dev(), meta.ino()) != (fd_meta.dev(), fd_meta.ino()) {
+                return Err(CoreError::TdataError(format!(
+                    "TDF$ path '{}' changed during open (possible symlink swap)",
+                    candidate.display()
+                )));
+            }
         }
         let mut bytes = Vec::new();
         match file.take(cap).read_to_end(&mut bytes) {

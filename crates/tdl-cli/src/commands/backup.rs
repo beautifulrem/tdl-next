@@ -102,12 +102,25 @@ fn is_encrypted_backup_file(path: &Path) -> bool {
     let Ok(meta) = std::fs::symlink_metadata(path) else {
         return false;
     };
-    if !meta.is_file() {
+    if meta.file_type().is_symlink() || !meta.is_file() {
         return false;
     }
     let Ok(mut file) = File::open(path) else {
         return false;
     };
+    let Ok(fd_meta) = file.metadata() else {
+        return false;
+    };
+    if !fd_meta.is_file() {
+        return false;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt as _;
+        if (meta.dev(), meta.ino()) != (fd_meta.dev(), fd_meta.ino()) {
+            return false;
+        }
+    }
     let mut prefix = [0u8; 8];
     file.read_exact(&mut prefix)
         .is_ok_and(|()| has_encrypted_backup_magic(&prefix))

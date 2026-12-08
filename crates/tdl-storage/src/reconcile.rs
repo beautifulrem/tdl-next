@@ -1,11 +1,11 @@
-use std::fs::{File, Metadata};
+use std::fs::Metadata;
 use std::io::{ErrorKind, Read};
 use std::path::Path;
 
 use tdl_core::{ChunkBitmap, TransferId, TransferKind, TransferState, TransferTask};
 
 use crate::error::StorageError;
-use crate::fs_sec::symlink_metadata_stable;
+use crate::fs_sec::{open_regular_file_verified, symlink_metadata_stable};
 use crate::handle::StorageHandle;
 use crate::models::{ReconcileReport, compute_part_header_crc32};
 
@@ -179,7 +179,7 @@ fn inspect_download_paths(
         && meta.len() == bitmap.total_size()
         && (bitmap.total_size() != 0 || confirmed_empty)
         && bitmap.is_complete()
-        && part_header_crc32.is_none_or(|crc| header_matches(dest, bitmap.total_size(), crc))
+        && part_header_crc32.is_none_or(|crc| header_matches(dest, &meta, bitmap.total_size(), crc))
     {
         return FsInspection::FinalizedComplete;
     }
@@ -219,16 +219,16 @@ fn part_progress_matches(
     let Some(expected_crc) = expected_crc else {
         return false;
     };
-    header_matches(part, total_size, expected_crc)
+    header_matches(part, meta, total_size, expected_crc)
 }
 
-fn header_matches(path: &Path, total_size: u64, expected_crc: u32) -> bool {
+fn header_matches(path: &Path, meta: &Metadata, total_size: u64, expected_crc: u32) -> bool {
     let mut header = [0u8; 4096];
     let header = &mut header[..total_size.min(4096) as usize];
-    File::open(path)
-        .and_then(|mut file| file.read_exact(header))
-        .is_ok()
-        && compute_part_header_crc32(header) == expected_crc
+    let Ok((mut file, _)) = open_regular_file_verified(path, meta) else {
+        return false;
+    };
+    file.read_exact(header).is_ok() && compute_part_header_crc32(header) == expected_crc
 }
 
 /// Checks that the staging file matches its recorded ranges and completed header checksum.
