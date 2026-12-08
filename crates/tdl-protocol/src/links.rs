@@ -77,7 +77,7 @@ fn has_explicit_scheme(input: &str) -> bool {
     let before_query = input.split(['?', '#']).next().unwrap_or(input);
     before_query
         .split_once("://")
-        .is_some_and(|(scheme, _)| !scheme.is_empty() && !scheme.contains('/'))
+        .is_some_and(|(scheme, _)| crate::is_rfc3986_scheme(scheme))
 }
 
 fn normalize_and_parse_url(input: &str, empty_msg: &str) -> Result<(String, Url), ProtocolError> {
@@ -105,11 +105,16 @@ fn reject_port_or_userinfo(
     authority_source: &str,
     raw: &str,
 ) -> Result<(), ProtocolError> {
-    let Some((_, rest)) = authority_source.split_once("://") else {
+    let Some((raw_scheme, rest)) = authority_source.split_once("://") else {
         return Err(ProtocolError::InvalidLink(format!(
             "malformed Telegram URL '{raw}'"
         )));
     };
+    if !raw_scheme.eq_ignore_ascii_case(url.scheme()) {
+        return Err(ProtocolError::InvalidLink(format!(
+            "malformed Telegram URL '{raw}'"
+        )));
+    }
     let raw_authority = rest.split(['/', '?', '#', '\\']).next().unwrap_or_default();
     if raw_authority.is_empty() {
         return Err(ProtocolError::InvalidLink(format!(

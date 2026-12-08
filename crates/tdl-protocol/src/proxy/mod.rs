@@ -121,18 +121,26 @@ impl ProxyConfig {
                 "invalid proxy URL: control characters are not allowed".to_string(),
             ));
         }
-        let Some((_, after_scheme)) = trimmed.split_once("://") else {
+        let Some((raw_scheme, after_scheme)) = trimmed.split_once("://") else {
             return Err(ProtocolError::ProxyError(
                 "invalid proxy URL: missing '://' authority separator".to_string(),
             ));
         };
-        if after_scheme.is_empty() || after_scheme.starts_with(['/', '\\']) {
+        if !crate::is_rfc3986_scheme(raw_scheme)
+            || after_scheme.is_empty()
+            || after_scheme.starts_with(['/', '\\'])
+        {
             return Err(ProtocolError::ProxyError(
-                "invalid proxy URL: empty authority after '://'".to_string(),
+                "invalid proxy URL: malformed scheme or empty authority after '://'".to_string(),
             ));
         }
         let parsed = Url::parse(trimmed)
             .map_err(|e| ProtocolError::ProxyError(format!("invalid proxy URL: {e}")))?;
+        if !raw_scheme.eq_ignore_ascii_case(parsed.scheme()) {
+            return Err(ProtocolError::ProxyError(
+                "invalid proxy URL: scheme must immediately precede '://'".to_string(),
+            ));
+        }
 
         let host = parsed
             .host_str()
@@ -225,9 +233,12 @@ impl ProxyConfig {
 /// raw authority lets portless `http://` keep the conventional `8080` proxy default without
 /// rewriting an explicit `:80`.
 fn url_has_explicit_port(raw: &str) -> bool {
-    let Some((_, after_scheme)) = raw.split_once("://") else {
+    let Some((raw_scheme, after_scheme)) = raw.split_once("://") else {
         return false;
     };
+    if !crate::is_rfc3986_scheme(raw_scheme) {
+        return false;
+    }
     let authority = after_scheme
         .split(['/', '?', '#', '\\'])
         .next()

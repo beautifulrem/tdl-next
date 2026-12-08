@@ -262,6 +262,11 @@ fn rejects_port_and_userinfo_in_http_message_and_peer_links() {
         "\\t.me/durov/42",
         "https://t.me/du\trov/42",
         "https://t.me/du\nrov/42",
+        "https:t.me:443\\a://b\\..\\..\\..\\durov\\42",
+        "https:@t.me:443\\a://b\\..\\..\\..\\durov\\42",
+        "http:t.me:80\\a://b\\..\\..\\..\\durov\\42",
+        "https:\\t.me:443\\a://b\\..\\..\\..\\durov\\42",
+        "https:t.me:443\\a://b\\..\\..\\..\\durov",
     ] {
         assert!(
             parse_link(bad).is_err(),

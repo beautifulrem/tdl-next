@@ -156,6 +156,11 @@ fn rejects_empty_host_proxy_urls() {
         "http://proxy.example:\t80",
         "https:///proxy.example:443",
         "http://proxy.example:8\n0",
+        "http:/proxy.example:8080?x=://y",
+        "http:proxy.example:8080?x=://y",
+        "http:/proxy.example:80?x=://y",
+        "https:/proxy.example:443/a://b",
+        "https:proxy.example:443#://y",
     ] {
         assert!(
             ProxyConfig::from_url(bad).is_err(),
