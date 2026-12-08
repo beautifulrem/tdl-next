@@ -129,11 +129,7 @@ def test_f24_t1_force_flag_reinstalls_verified_release(
 
 
 def test_f24_t1_install_scripts_syntax_and_f24_contract() -> None:
-    """`scripts/install.{sh,ps1}` pass syntax checks, target `beautifulrem/tdl-next`, and verify SHA-256.
-
-    Note: `scripts/install.sh` and `scripts/install.ps1` remain on the Go baseline (`iyear/tdl`)
-    for F24 (`beautifulrem/tdl-next` + `tdln_checksums.txt` SHA-256).
-    """
+    """`scripts/install.{sh,ps1}` pass syntax checks, target `beautifulrem/tdl-next`, and verify SHA-256."""
     install_sh = _REPO_ROOT / "scripts" / "install.sh"
     install_ps1 = _REPO_ROOT / "scripts" / "install.ps1"
     assert install_sh.is_file()

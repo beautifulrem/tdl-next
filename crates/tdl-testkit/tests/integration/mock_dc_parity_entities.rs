@@ -327,7 +327,7 @@ async fn check_password_accepts_non_empty_srp_when_password_none_and_arbitrary_a
 }
 
 #[tokio::test]
-async fn seed_file_with_options_cdn_corrupt_hash_and_messages_get_forum_topics_by_id() {
+async fn seed_file_with_options_cdn_corrupt_hash() {
     let cluster = MockTelegramCluster::start().await;
     let payload = MockTelegramCluster::deterministic_bytes(131_072 + 4096, 0x77);
     let loc_bad = cluster

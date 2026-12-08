@@ -143,8 +143,9 @@ def _committed_bytes(sandbox: Sandbox, out_dir: Path) -> int:
     out_root = out_dir.resolve()
     best = -1
     for db in find_sqlite_dbs(sandbox):
-        conn = sqlite3.connect(f"file:{db}?mode=ro", uri=True, timeout=1.0)
+        conn: sqlite3.Connection | None = None
         try:
+            conn = sqlite3.connect(f"file:{db}?mode=ro", uri=True, timeout=1.0)
             rows = conn.execute(
                 "SELECT t.staging_path, b.completed_bytes FROM chunk_bitmaps b "
                 "JOIN tasks t ON t.id = b.task_id "
@@ -153,7 +154,8 @@ def _committed_bytes(sandbox: Sandbox, out_dir: Path) -> int:
         except sqlite3.OperationalError:
             continue
         finally:
-            conn.close()
+            if conn is not None:
+                conn.close()
         for staging_path, completed in rows:
             if not staging_path:
                 continue

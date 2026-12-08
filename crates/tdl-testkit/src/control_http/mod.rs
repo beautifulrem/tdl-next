@@ -334,9 +334,6 @@ mod tests {
     #[test]
     fn error_types_fit_within_clippy_result_large_err_budget() {
         assert!(std::mem::size_of::<ControlBodyError>() <= 32);
-        assert!(std::mem::size_of::<ControlBodyError>() <= 128);
-        assert!(std::mem::size_of::<String>() <= 128);
-        assert!(std::mem::size_of::<std::io::Error>() <= 128);
     }
 
     #[tokio::test]
