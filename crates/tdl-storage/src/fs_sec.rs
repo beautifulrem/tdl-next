@@ -20,8 +20,9 @@ pub fn strip_trailing_for_lstat(path: &Path) -> &Path {
     }
 }
 
-/// Validates that `target` names a concrete file path (not empty, root, `.`/`..`, trailing
-/// directory syntax like `foo/` or `foo/.`, or an existing symlink).
+/// Validates that `target` names a concrete regular file path (not empty, root, `.`/`..`,
+/// trailing directory syntax like `foo/` or `foo/.`, an existing symlink, or an existing
+/// directory/non-regular file).
 pub fn validate_file_target_path(target: &Path) -> Result<(), StorageError> {
     if target.file_name().is_none()
         || strip_trailing_for_lstat(target).as_os_str() != target.as_os_str()
@@ -31,7 +32,28 @@ pub fn validate_file_target_path(target: &Path) -> Result<(), StorageError> {
             target.display()
         )));
     }
-    reject_symlink_entry(target)
+    match symlink_metadata_stable(target) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() {
+                return Err(StorageError::UnsafePath(format!(
+                    "refusing symlink at '{}'",
+                    target.display()
+                )));
+            }
+            if !meta.is_file() {
+                return Err(StorageError::UnsafePath(format!(
+                    "target path '{}' exists and is not a regular file",
+                    target.display()
+                )));
+            }
+            Ok(())
+        }
+        Err(e) if e.kind() == ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(StorageError::Io(format!(
+            "failed to inspect '{}': {e}",
+            target.display()
+        ))),
+    }
 }
 
 #[cfg(not(windows))]
@@ -510,12 +532,15 @@ mod tests {
     fn atomic_write_user_file_rejects_invalid_targets_before_creating_parents() {
         let tmp = tempfile::tempdir().expect("tempdir");
         let missing_parent = tmp.path().join("should_not_be_created");
+        let existing_dir = tmp.path().join("existing_dir");
+        std::fs::create_dir(&existing_dir).expect("mkdir existing_dir");
         let trailing_slash =
             PathBuf::from(format!("{}/", missing_parent.join("out.bin").display()));
         let trailing_dot = missing_parent.join("out.bin").join(".");
         let missing_name = missing_parent.join("..");
 
         for bad in [
+            existing_dir.as_path(),
             trailing_slash.as_path(),
             trailing_dot.as_path(),
             missing_name.as_path(),

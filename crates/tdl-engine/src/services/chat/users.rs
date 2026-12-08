@@ -157,6 +157,10 @@ pub(crate) async fn export_users(
     if opts.chat.trim().is_empty() {
         return Err(EngineError::InvalidInput("missing chat target".to_string()));
     }
+    let output_check = opts.output.clone();
+    tokio::task::spawn_blocking(move || tdl_storage::validate_file_target_path(&output_check))
+        .await
+        .map_err(|e| EngineError::Io(format!("validate users output task panicked: {e}")))??;
     let peer = resolve_peer_str(engine, &opts.chat, cancel).await?;
     if peer.kind == PeerIdKind::User {
         return Err(EngineError::InvalidInput(

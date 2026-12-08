@@ -120,10 +120,12 @@ impl NoticeState {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
             Err(e) => return Err(e),
         }
-        if std::fs::symlink_metadata(path).is_ok_and(|m| m.file_type().is_symlink()) {
+        if let Ok(meta) = std::fs::symlink_metadata(path)
+            && (meta.file_type().is_symlink() || !meta.is_file())
+        {
             return Err(std::io::Error::new(
                 std::io::ErrorKind::InvalidInput,
-                format!("refusing symlink notice file '{}'", path.display()),
+                format!("refusing non-regular notice file '{}'", path.display()),
             ));
         }
         let bytes = serde_json::to_vec_pretty(self).map_err(std::io::Error::other)?;
@@ -402,6 +404,7 @@ impl UpdateNotifier {
     /// Turns notices on or off for this data directory, creating it if needed.
     pub fn set_enabled(&self, enabled: bool) -> Result<(), EngineError> {
         ensure_private_dir(&self.app.data_dir)?;
+        tdl_storage::validate_file_target_path(&self.state_path)?;
         let mut state = self.state();
         state.disabled = !enabled;
         state
@@ -696,5 +699,46 @@ mod tests {
                 Err(EngineError::UnsafePath(_))
             ));
         }
+
+        // A valid data_dir containing a symlinked or directory notice file must also fail with UnsafePath.
+        let sym_notice_dir = tmp.path().join("dir_with_sym_notice");
+        std::fs::create_dir(&sym_notice_dir).expect("mkdir");
+        let victim = tmp.path().join("victim.json");
+        std::fs::write(&victim, b"{}").expect("write victim");
+        symlink(&victim, sym_notice_dir.join(NOTICE_STATE_FILE)).expect("symlink notice");
+        let sym_notifier = UpdateNotifier::new(
+            AppConfig {
+                data_dir: sym_notice_dir,
+                ..AppConfig::default()
+            },
+            "0.1.6",
+            InstallChannel::Standalone,
+        );
+        assert!(matches!(
+            sym_notifier.set_enabled(false),
+            Err(EngineError::UnsafePath(_))
+        ));
+
+        let dir_notice_dir = tmp.path().join("dir_with_dir_notice");
+        std::fs::create_dir_all(dir_notice_dir.join(NOTICE_STATE_FILE)).expect("mkdir notice dir");
+        assert_eq!(
+            state
+                .save(&dir_notice_dir.join(NOTICE_STATE_FILE))
+                .expect_err("directory notice")
+                .kind(),
+            std::io::ErrorKind::InvalidInput
+        );
+        let dir_notifier = UpdateNotifier::new(
+            AppConfig {
+                data_dir: dir_notice_dir,
+                ..AppConfig::default()
+            },
+            "0.1.6",
+            InstallChannel::Standalone,
+        );
+        assert!(matches!(
+            dir_notifier.set_enabled(false),
+            Err(EngineError::UnsafePath(_))
+        ));
     }
 }

@@ -62,12 +62,19 @@ mod tests {
     fn failed_export_rename_removes_stage() {
         let dir = tempfile::tempdir().expect("tempdir");
         let output = dir.path().join("export.json");
-        std::fs::create_dir(&output).expect("directory at output path");
         let (file, part) = open_atomic_json_part(&output).expect("stage export");
         let stage = part.to_path_buf();
+        // Create a conflicting directory after staging to exercise persist-failure cleanup.
+        std::fs::create_dir(&output).expect("directory at output path");
         finalize_atomic_json_file(file, part, &output).expect_err("cannot replace directory");
         assert!(output.is_dir());
         assert!(!stage.exists());
+
+        // Upfront staging must also reject an existing directory before creating a stage file.
+        assert!(matches!(
+            open_atomic_json_part(&output),
+            Err(EngineError::UnsafePath(_))
+        ));
     }
 
     #[test]

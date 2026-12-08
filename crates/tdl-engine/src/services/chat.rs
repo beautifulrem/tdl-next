@@ -249,6 +249,10 @@ pub(crate) async fn export_chat(
         ));
     }
     let export_type = normalize_export_type(opts.export_type)?;
+    let output_check = opts.output.clone();
+    tokio::task::spawn_blocking(move || tdl_storage::validate_file_target_path(&output_check))
+        .await
+        .map_err(|e| EngineError::Io(format!("validate export output task panicked: {e}")))??;
 
     let peer = resolve_peer_str(engine, opts.chat.as_deref().unwrap_or(""), cancel).await?;
 
