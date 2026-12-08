@@ -330,6 +330,7 @@ async fn handle_finish_takeout_session(
         let mut active = shared.active_takeouts.write().await;
         if owned.is_empty() {
             active.clear();
+            owners.clear();
         } else {
             for tid in owned {
                 active.remove(&tid);
