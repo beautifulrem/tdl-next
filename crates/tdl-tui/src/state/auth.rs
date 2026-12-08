@@ -97,6 +97,9 @@ impl TuiApp {
         if *namespace == self.active_namespace {
             self.clear_auth_modal();
             self.dialogs_error = None;
+            for d in &mut self.dialogs {
+                d.loading = false;
+            }
         }
         self.set_status(false, status);
     }

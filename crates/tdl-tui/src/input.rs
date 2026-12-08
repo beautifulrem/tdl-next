@@ -280,7 +280,7 @@ impl TuiApp {
     /// Returns `true` when UI state changed and a redraw is needed.
     pub fn handle_paste(&mut self, text: &str) -> bool {
         self.fx.skip_splash();
-        let clean = Zeroizing::new(sanitize_single_line(text));
+        let clean = Zeroizing::new(sanitize_single_line(text.trim_end_matches(['\r', '\n'])));
         if clean.is_empty() {
             return false;
         }
@@ -1134,5 +1134,34 @@ mod tests {
             app.handle_key(r_key),
             Some(UiCommand::LoadChatMedia { peer: p, is_forum: true }) if p == peer
         ));
+    }
+
+    #[test]
+    fn paste_strips_trailing_newlines_without_corrupting_masked_passwords() {
+        let mut app = TuiApp::new(
+            TuiConfig::default(),
+            TuiTheme::from_mode(TuiColorMode::Mono),
+        );
+        app.auth_modal = Some(AuthModal::TdataImport {
+            path: "/tmp/tdata".to_string(),
+            passcode: crate::state::Redacted::new(String::new()),
+            editing_passcode: true,
+            inspection: None,
+            selected_account: 0,
+        });
+
+        assert!(!app.handle_paste("\r\n"));
+        assert!(app.handle_paste("s3cret\r\n"));
+        let Some(AuthModal::TdataImport { passcode, .. }) = &app.auth_modal else {
+            panic!("expected TdataImport");
+        };
+        assert_eq!(passcode.as_str(), "s3cret");
+
+        // Intentional trailing space is preserved when followed by newline.
+        assert!(app.handle_paste(" \n"));
+        let Some(AuthModal::TdataImport { passcode, .. }) = &app.auth_modal else {
+            panic!("expected TdataImport");
+        };
+        assert_eq!(passcode.as_str(), "s3cret ");
     }
 }

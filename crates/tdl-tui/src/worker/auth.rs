@@ -265,7 +265,20 @@ impl Worker {
                 });
             }
             Err(err) => {
-                self.ctx.banner(true, format!("Logout failed: {err}")).await;
+                if target_is_active {
+                    self.ctx
+                        .send(WorkerUpdate::LogoutFailed {
+                            namespace: self.ctx.ns.clone(),
+                            message: format!("Logout failed: {err}"),
+                        })
+                        .await;
+                    self.spawn(|c| async move {
+                        refresh_accounts(&c).await;
+                        refresh_tasks_and_history(&c).await;
+                    });
+                } else {
+                    self.ctx.banner(true, format!("Logout failed: {err}")).await;
+                }
             }
         }
         ControlFlow::Continue(())

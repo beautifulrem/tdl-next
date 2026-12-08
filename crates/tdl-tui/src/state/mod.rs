@@ -498,6 +498,13 @@ impl TuiApp {
                     ),
                 );
             }
+            WorkerUpdate::LogoutFailed { message, .. } => {
+                self.dialogs_loading = false;
+                for d in &mut self.dialogs {
+                    d.loading = false;
+                }
+                self.set_status(true, &message);
+            }
             WorkerUpdate::StatusBanner { is_error, message } => {
                 self.set_status(is_error, &message);
             }
@@ -1639,5 +1646,64 @@ mod tests {
             error: None,
         });
         assert_eq!(app.ntp_offset_ms, Some(15));
+    }
+
+    #[test]
+    fn logout_failed_and_tdata_imported_clear_quiesced_loading_flags() {
+        let ns = Namespace::default();
+        let mut app = TuiApp::new(
+            TuiConfig::default(),
+            TuiTheme::from_mode(TuiColorMode::Mono),
+        );
+        app.dialogs_loading = true;
+        app.dialogs.push(ChatEntry {
+            dialog: tdl_protocol::DialogSummary {
+                peer: tdl_protocol::PeerRefData {
+                    kind: tdl_protocol::PeerIdKind::Channel,
+                    id: 7,
+                    access_hash: None,
+                },
+                title: "Channel".to_string(),
+                username: None,
+                is_forum: false,
+                is_broadcast: true,
+                is_megagroup: false,
+                noforwards: false,
+            },
+            topics: Vec::new(),
+            messages: Vec::new(),
+            loaded: false,
+            loading: true,
+            error: None,
+        });
+
+        app.apply_worker_update(WorkerUpdate::LogoutFailed {
+            namespace: ns.clone(),
+            message: "Logout failed: not found".to_string(),
+        });
+        assert!(!app.dialogs_loading);
+        assert!(!app.dialogs[0].loading);
+        assert!(app.status.as_ref().is_some_and(|s| s.is_error));
+
+        // Re-mark chat loading, then deliver TdataImported and verify loading is cleared.
+        app.dialogs[0].loading = true;
+        app.apply_worker_update(WorkerUpdate::TdataImported(
+            tdl_engine::TdataImportOutcome {
+                tdata_dir: std::path::PathBuf::from("/tmp/tdata"),
+                account_index: 0,
+                file_key: "key".to_string(),
+                desktop_logged_out: false,
+                session: tdl_engine::AuthSessionInfo {
+                    namespace: ns,
+                    user_id: 1,
+                    username: None,
+                    first_name: None,
+                    last_name: None,
+                    is_bot: false,
+                    home_dc: 2,
+                },
+            },
+        ));
+        assert!(!app.dialogs[0].loading);
     }
 }

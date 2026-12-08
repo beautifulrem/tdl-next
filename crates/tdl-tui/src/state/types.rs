@@ -403,6 +403,10 @@ pub enum WorkerUpdate {
     },
     TdataImported(TdataImportOutcome),
     LoggedOut(LogoutSummary),
+    LogoutFailed {
+        namespace: Namespace,
+        message: String,
+    },
     StatusBanner {
         is_error: bool,
         message: String,
@@ -436,7 +440,8 @@ impl WorkerUpdate {
             | Self::AuthCodeSent { namespace, .. }
             | Self::AuthPasswordRequired { namespace, .. }
             | Self::AuthQrStep { namespace, .. }
-            | Self::TdataInspected { namespace, .. } => Some(namespace),
+            | Self::TdataInspected { namespace, .. }
+            | Self::LogoutFailed { namespace, .. } => Some(namespace),
             Self::NamespaceSwitchFailed { requested, .. } => Some(requested),
             Self::EngineEvent(_)
             | Self::EngineSnapshot(_)
