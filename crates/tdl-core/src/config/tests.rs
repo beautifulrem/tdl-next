@@ -384,7 +384,10 @@ fn redact_url_credentials_strips_userinfo_across_malformed_slash_forms() {
     ] {
         let out = redact_url_credentials(input);
         assert_eq!(out, expected, "input={input:?}");
-        assert!(!out.contains("s3cret"), "secret leaked for {input:?}: {out}");
+        assert!(
+            !out.contains("s3cret"),
+            "secret leaked for {input:?}: {out}"
+        );
         assert!(!out.contains("p@ss"), "secret leaked for {input:?}: {out}");
     }
 }
