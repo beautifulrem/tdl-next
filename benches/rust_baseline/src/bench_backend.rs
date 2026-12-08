@@ -149,7 +149,7 @@ pub async fn start_bench_serve(
     // tdln hands its update client a preconfigured TLS config), so a plain client needs a
     // process-wide provider. Installing it again is a harmless no-op.
     let _ = rustls::crypto::ring::default_provider().install_default();
-    let client = reqwest::Client::new();
+    let client = reqwest::Client::builder().no_proxy().build()?;
     Ok((engine, srv, url, token, client))
 }
 

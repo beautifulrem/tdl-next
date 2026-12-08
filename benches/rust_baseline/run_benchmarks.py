@@ -212,10 +212,18 @@ def run_timed_subprocess(
 def make_clean_env(home_dir: Path) -> dict[str, str]:
     env = os.environ.copy()
     for k in list(env.keys()):
-        if k.startswith(("TDLN_", "TDL_")):
+        if k.startswith(("TDLN_", "TDL_", "XDG_")) or k.upper() in {
+            "HTTP_PROXY",
+            "HTTPS_PROXY",
+            "ALL_PROXY",
+            "NO_PROXY",
+        }:
             env.pop(k, None)
     env["HOME"] = str(home_dir)
     env["TMPDIR"] = str(home_dir)
+    env["TDLN_NO_SYSTEM_PROXY"] = "1"
+    env["TDLN_DISABLE_KEYRING"] = "1"
+    env["TDLN_NO_UPDATE_CHECK"] = "1"
     return env
 
 
