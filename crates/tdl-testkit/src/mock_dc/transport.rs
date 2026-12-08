@@ -116,6 +116,91 @@ async fn write_encrypted_frame(
     send_t.write_frame(wr, &pkt).await
 }
 
+async fn handle_plain_dh(
+    frame: &[u8],
+    dc_id: i32,
+    is_cdn: bool,
+    dh_state: &mut PlainDhState,
+    writer_state: &Mutex<ConnectionWriterState>,
+    shared: &MockClusterShared,
+) -> Result<(), String> {
+    let (_msg_id, body) = decode_plain_packet(frame)?;
+    let rsa_key = if is_cdn {
+        &shared.cdn_rsa_key
+    } else {
+        &shared.dc_rsa_key
+    };
+    let (resp, maybe_key) = dh_state.handle_plain_rpc(&body, rsa_key)?;
+    if let Some(auth_key) = maybe_key {
+        let kid_val = i64::from_le_bytes(auth_key.key_id());
+        if is_cdn {
+            shared
+                .cdn_session_keys
+                .write()
+                .await
+                .insert(kid_val, auth_key);
+        } else {
+            shared
+                .dynamic_dc_auth_keys
+                .write()
+                .await
+                .insert((dc_id, kid_val), auth_key);
+        }
+    }
+    let mut w = writer_state.lock().await;
+    let (ref mut send_t, ref mut wr, ref mut last_msg_id) = *w;
+    let srv_id = next_server_msg_id(last_msg_id);
+    let out = encode_plain_packet(srv_id, &resp);
+    send_t.write_frame(wr, &out).await
+}
+
+async fn resolve_auth_key(
+    dc_id: i32,
+    is_cdn: bool,
+    key_id_i64: i64,
+    shared: &MockClusterShared,
+) -> Option<AuthKey> {
+    if is_cdn {
+        let evict_404 = {
+            let mut faults = shared.faults.inner.lock().await;
+            std::mem::replace(&mut faults.evict_cdn_auth_key_once, false)
+        };
+        if evict_404 {
+            shared.cdn_session_keys.write().await.clear();
+            return None;
+        }
+        return shared
+            .cdn_session_keys
+            .read()
+            .await
+            .get(&key_id_i64)
+            .cloned();
+    }
+    if let Some(k) = shared
+        .dynamic_dc_auth_keys
+        .read()
+        .await
+        .get(&(dc_id, key_id_i64))
+        .cloned()
+    {
+        return Some(k);
+    }
+    if let Some(k) = shared
+        .global_auth_keys
+        .read()
+        .await
+        .get(&key_id_i64)
+        .cloned()
+    {
+        return Some(k);
+    }
+    shared
+        .dc_auth_keys
+        .get(&dc_id)
+        .filter(|ak| i64::from_le_bytes(ak.key_id()) == key_id_i64)
+        .cloned()
+}
+
 async fn handle_dc_connection(
     stream: TcpStream,
     dc_id: i32,
@@ -139,83 +224,14 @@ async fn handle_dc_connection(
         if frame.len() < 8 {
             return Err("frame too short".into());
         }
-        let key_id_bytes = &frame[0..8];
-        let key_id_i64 = i64::from_le_bytes(key_id_bytes.try_into().map_err(|_| "key_id")?);
+        let key_id_i64 = i64::from_le_bytes(frame[0..8].try_into().map_err(|_| "key_id")?);
 
         if key_id_i64 == 0 {
-            let (_msg_id, body) = decode_plain_packet(&frame)?;
-            let rsa_key = if is_cdn {
-                &shared.cdn_rsa_key
-            } else {
-                &shared.dc_rsa_key
-            };
-            let (resp, maybe_key) = dh_state.handle_plain_rpc(&body, rsa_key)?;
-            if let Some(auth_key) = maybe_key {
-                let mut kid = [0u8; 8];
-                kid.copy_from_slice(&auth_key.key_id());
-                let kid_val = i64::from_le_bytes(kid);
-                if is_cdn {
-                    shared
-                        .cdn_session_keys
-                        .write()
-                        .await
-                        .insert(kid_val, auth_key);
-                } else {
-                    shared
-                        .dynamic_dc_auth_keys
-                        .write()
-                        .await
-                        .insert((dc_id, kid_val), auth_key);
-                }
-            }
-            let mut w = writer_state.lock().await;
-            let (ref mut send_t, ref mut wr, ref mut last_msg_id) = *w;
-            let srv_id = next_server_msg_id(last_msg_id);
-            let out = encode_plain_packet(srv_id, &resp);
-            send_t.write_frame(wr, &out).await?;
+            handle_plain_dh(&frame, dc_id, is_cdn, &mut dh_state, &writer_state, &shared).await?;
             continue;
         }
 
-        let auth_key = if is_cdn {
-            let evict_404 = {
-                let mut faults = shared.faults.inner.lock().await;
-                std::mem::replace(&mut faults.evict_cdn_auth_key_once, false)
-            };
-            if evict_404 {
-                shared.cdn_session_keys.write().await.clear();
-                None
-            } else {
-                shared
-                    .cdn_session_keys
-                    .read()
-                    .await
-                    .get(&key_id_i64)
-                    .cloned()
-            }
-        } else if let Some(k) = shared
-            .dynamic_dc_auth_keys
-            .read()
-            .await
-            .get(&(dc_id, key_id_i64))
-            .cloned()
-        {
-            Some(k)
-        } else if let Some(k) = shared
-            .global_auth_keys
-            .read()
-            .await
-            .get(&key_id_i64)
-            .cloned()
-        {
-            Some(k)
-        } else {
-            shared
-                .dc_auth_keys
-                .get(&dc_id)
-                .filter(|ak| i64::from_le_bytes(ak.key_id()) == key_id_i64)
-                .cloned()
-        };
-        let Some(auth_key) = auth_key else {
+        let Some(auth_key) = resolve_auth_key(dc_id, is_cdn, key_id_i64, &shared).await else {
             let mut w = writer_state.lock().await;
             w.1.write_all(&(-404i32).to_le_bytes())
                 .await
@@ -239,56 +255,66 @@ async fn handle_dc_connection(
                 continue;
             };
 
-            if cid == tl::types::MsgsAck::CONSTRUCTOR_ID {
-                continue;
-            }
-            if cid == tl::functions::GetFutureSalts::CONSTRUCTOR_ID {
-                let req = tl::functions::GetFutureSalts::deserialize(&mut cur)
-                    .map_err(|e| e.to_string())?;
-                let now = SystemTime::now()
-                    .duration_since(UNIX_EPOCH)
-                    .unwrap_or_default()
-                    .as_secs() as i32;
-                let salts = tl::enums::FutureSalts::Salts(tl::types::FutureSalts {
-                    req_msg_id: msg.msg_id,
-                    now,
-                    salts: tl::RawVec(
-                        (0..req.num.clamp(1, 4))
-                            .map(|_| tl::types::FutureSalt {
-                                valid_since: now - 60,
-                                valid_until: now + 3600,
-                                salt: msg.salt,
-                            })
-                            .collect(),
-                    ),
-                })
-                .to_bytes();
-                write_encrypted_frame(&writer_state, &auth_key, msg.salt, msg.session_id, &salts)
+            match cid {
+                tl::types::MsgsAck::CONSTRUCTOR_ID => continue,
+                tl::functions::GetFutureSalts::CONSTRUCTOR_ID => {
+                    let req = tl::functions::GetFutureSalts::deserialize(&mut cur)
+                        .map_err(|e| e.to_string())?;
+                    let now = SystemTime::now()
+                        .duration_since(UNIX_EPOCH)
+                        .unwrap_or_default()
+                        .as_secs() as i32;
+                    let salts = tl::enums::FutureSalts::Salts(tl::types::FutureSalts {
+                        req_msg_id: msg.msg_id,
+                        now,
+                        salts: tl::RawVec(
+                            (0..req.num.clamp(1, 4))
+                                .map(|_| tl::types::FutureSalt {
+                                    valid_since: now - 60,
+                                    valid_until: now + 3600,
+                                    salt: msg.salt,
+                                })
+                                .collect(),
+                        ),
+                    })
+                    .to_bytes();
+                    write_encrypted_frame(
+                        &writer_state,
+                        &auth_key,
+                        msg.salt,
+                        msg.session_id,
+                        &salts,
+                    )
                     .await?;
-                continue;
-            }
-            if cid == tl::functions::Ping::CONSTRUCTOR_ID {
-                let req = tl::functions::Ping::deserialize(&mut cur).map_err(|e| e.to_string())?;
-                let pong = tl::enums::Pong::Pong(tl::types::Pong {
-                    msg_id: msg.msg_id,
-                    ping_id: req.ping_id,
-                })
-                .to_bytes();
-                write_encrypted_frame(&writer_state, &auth_key, msg.salt, msg.session_id, &pong)
+                    continue;
+                }
+                tl::functions::Ping::CONSTRUCTOR_ID
+                | tl::functions::PingDelayDisconnect::CONSTRUCTOR_ID => {
+                    let ping_id = if cid == tl::functions::Ping::CONSTRUCTOR_ID {
+                        tl::functions::Ping::deserialize(&mut cur)
+                            .map_err(|e| e.to_string())?
+                            .ping_id
+                    } else {
+                        tl::functions::PingDelayDisconnect::deserialize(&mut cur)
+                            .map_err(|e| e.to_string())?
+                            .ping_id
+                    };
+                    let pong = tl::enums::Pong::Pong(tl::types::Pong {
+                        msg_id: msg.msg_id,
+                        ping_id,
+                    })
+                    .to_bytes();
+                    write_encrypted_frame(
+                        &writer_state,
+                        &auth_key,
+                        msg.salt,
+                        msg.session_id,
+                        &pong,
+                    )
                     .await?;
-                continue;
-            }
-            if cid == tl::functions::PingDelayDisconnect::CONSTRUCTOR_ID {
-                let req = tl::functions::PingDelayDisconnect::deserialize(&mut cur)
-                    .map_err(|e| e.to_string())?;
-                let pong = tl::enums::Pong::Pong(tl::types::Pong {
-                    msg_id: msg.msg_id,
-                    ping_id: req.ping_id,
-                })
-                .to_bytes();
-                write_encrypted_frame(&writer_state, &auth_key, msg.salt, msg.session_id, &pong)
-                    .await?;
-                continue;
+                    continue;
+                }
+                _ => {}
             }
 
             let s = Arc::clone(&shared);

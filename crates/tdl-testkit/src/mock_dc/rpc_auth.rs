@@ -91,133 +91,18 @@ pub(super) async fn try_dispatch_auth(
         }
         tl::functions::auth::SignIn::CONSTRUCTOR_ID => {
             let req = decode_tl!(tl::functions::auth::SignIn, cur, req_msg_id);
-            let auth_cfg = shared.auth_cfg.read().await.clone();
-            if req.phone_code_hash != "mock_code_hash" {
-                return Some(RpcDispatchOutcome::Reply(encode_rpc_error(
-                    req_msg_id,
-                    400,
-                    "PHONE_CODE_EXPIRED",
-                )));
-            }
-            if req.phone_code.as_deref() != Some(auth_cfg.expected_phone_code.as_str()) {
-                return Some(RpcDispatchOutcome::Reply(encode_rpc_error(
-                    req_msg_id,
-                    400,
-                    "PHONE_CODE_INVALID",
-                )));
-            }
-            if auth_cfg.require_2fa {
-                return Some(RpcDispatchOutcome::Reply(encode_rpc_error(
-                    req_msg_id,
-                    401,
-                    "SESSION_PASSWORD_NEEDED",
-                )));
-            }
-            shared.authorized_key_ids.write().await.insert(auth_key_id);
-            let auth = mock_authorization_with(&auth_cfg);
-            RpcDispatchOutcome::Reply(encode_rpc_result(req_msg_id, &auth.to_bytes()))
+            handle_sign_in(req, auth_key_id, req_msg_id, shared).await
         }
         tl::functions::account::GetPassword::CONSTRUCTOR_ID => {
-            let auth_cfg = shared.auth_cfg.read().await.clone();
-            let pwd = auth_cfg.srp_password.as_deref().unwrap_or(b"");
-            let g_b = srp_compute_g_b(
-                pwd,
-                &auth_cfg.srp_salt1,
-                &auth_cfg.srp_salt2,
-                &TEST_DH_PRIME,
-                3,
-                &auth_cfg.srp_b_secret,
-            );
-            let algo =
-                tl::enums::PasswordKdfAlgo::Sha256Sha256Pbkdf2Hmacsha512iter100000Sha256ModPow(
-                    tl::types::PasswordKdfAlgoSha256Sha256Pbkdf2Hmacsha512iter100000Sha256ModPow {
-                        salt1: auth_cfg.srp_salt1.clone(),
-                        salt2: auth_cfg.srp_salt2.clone(),
-                        g: 3,
-                        p: TEST_DH_PRIME.to_vec(),
-                    },
-                );
-            let resp = tl::enums::account::Password::Password(tl::types::account::Password {
-                has_recovery: false,
-                has_secure_values: false,
-                has_password: true,
-                current_algo: Some(algo.clone()),
-                srp_b: Some(g_b),
-                srp_id: Some(auth_cfg.srp_id),
-                hint: auth_cfg.srp_hint.clone(),
-                email_unconfirmed_pattern: None,
-                new_algo: algo,
-                new_secure_algo: tl::enums::SecurePasswordKdfAlgo::Unknown,
-                secure_random: vec![0x33u8; 256],
-                pending_reset_date: None,
-                login_email_pattern: None,
-            });
-            RpcDispatchOutcome::Reply(encode_rpc_result(req_msg_id, &resp.to_bytes()))
+            handle_get_password(req_msg_id, shared).await
         }
         tl::functions::auth::CheckPassword::CONSTRUCTOR_ID => {
             let req = decode_tl!(tl::functions::auth::CheckPassword, cur, req_msg_id);
-            let auth_cfg = shared.auth_cfg.read().await.clone();
-            let tl::enums::InputCheckPasswordSrp::Srp(srp) = req.password else {
-                return Some(RpcDispatchOutcome::Reply(encode_rpc_error(
-                    req_msg_id,
-                    400,
-                    "PASSWORD_HASH_INVALID",
-                )));
-            };
-            let valid = if let Some(pwd) = auth_cfg.srp_password.as_deref() {
-                srp.srp_id == auth_cfg.srp_id
-                    && srp_verify_m1(
-                        pwd,
-                        &auth_cfg.srp_salt1,
-                        &auth_cfg.srp_salt2,
-                        &TEST_DH_PRIME,
-                        3,
-                        &auth_cfg.srp_b_secret,
-                        &srp.a,
-                        &srp.m1,
-                    )
-            } else {
-                srp.srp_id == auth_cfg.srp_id && !srp.a.is_empty() && !srp.m1.is_empty()
-            };
-            if !valid {
-                return Some(RpcDispatchOutcome::Reply(encode_rpc_error(
-                    req_msg_id,
-                    400,
-                    "PASSWORD_HASH_INVALID",
-                )));
-            }
-            shared.authorized_key_ids.write().await.insert(auth_key_id);
-            let auth = mock_authorization_with(&auth_cfg);
-            RpcDispatchOutcome::Reply(encode_rpc_result(req_msg_id, &auth.to_bytes()))
+            handle_check_password(req, auth_key_id, req_msg_id, shared).await
         }
         tl::functions::auth::ExportLoginToken::CONSTRUCTOR_ID => {
             let _req = decode_tl!(tl::functions::auth::ExportLoginToken, cur, req_msg_id);
-            let auth_cfg = shared.auth_cfg.read().await.clone();
-            let poll_idx = shared.qr_poll_counts.fetch_add(1, Ordering::AcqRel);
-            if poll_idx < auth_cfg.qr_polls_before_success {
-                let res = tl::enums::auth::LoginToken::Token(tl::types::auth::LoginToken {
-                    expires: 1_900_000_000,
-                    token: b"mock_qr_token_bytes".to_vec(),
-                });
-                return Some(RpcDispatchOutcome::Reply(encode_rpc_result(
-                    req_msg_id,
-                    &res.to_bytes(),
-                )));
-            }
-            if let Some(target_dc) = auth_cfg.qr_migrate_dc
-                && target_dc != dc_id
-            {
-                let res =
-                    tl::enums::auth::LoginToken::MigrateTo(tl::types::auth::LoginTokenMigrateTo {
-                        dc_id: target_dc,
-                        token: b"mock_qr_migrate_tok".to_vec(),
-                    });
-                return Some(RpcDispatchOutcome::Reply(encode_rpc_result(
-                    req_msg_id,
-                    &res.to_bytes(),
-                )));
-            }
-            finish_qr_login_token(shared, &auth_cfg, auth_key_id, req_msg_id).await
+            handle_export_login_token(dc_id, auth_key_id, req_msg_id, shared).await
         }
         tl::functions::auth::ImportLoginToken::CONSTRUCTOR_ID => {
             let req = decode_tl!(tl::functions::auth::ImportLoginToken, cur, req_msg_id);
@@ -287,30 +172,172 @@ pub(super) async fn try_dispatch_auth(
         }
         tl::functions::account::FinishTakeoutSession::CONSTRUCTOR_ID => {
             let _ = tl::functions::account::FinishTakeoutSession::deserialize(cur);
-            if let Some(tid) = takeout_id {
-                shared.active_takeouts.write().await.remove(&tid);
-                shared.active_takeout_owners.write().await.remove(&tid);
-            } else {
-                let mut owners = shared.active_takeout_owners.write().await;
-                let owned: Vec<i64> = owners
-                    .iter()
-                    .filter_map(|(&tid, &owner)| (owner == auth_key_id).then_some(tid))
-                    .collect();
-                let mut active = shared.active_takeouts.write().await;
-                if owned.is_empty() {
-                    active.clear();
-                } else {
-                    for tid in owned {
-                        active.remove(&tid);
-                        owners.remove(&tid);
-                    }
-                }
-            }
-            RpcDispatchOutcome::Reply(encode_rpc_result(req_msg_id, &true.to_bytes()))
+            handle_finish_takeout_session(auth_key_id, takeout_id, req_msg_id, shared).await
         }
         _ => return None,
     };
     Some(out)
+}
+
+async fn handle_sign_in(
+    req: tl::functions::auth::SignIn,
+    auth_key_id: i64,
+    req_msg_id: i64,
+    shared: &Arc<MockClusterShared>,
+) -> RpcDispatchOutcome {
+    let auth_cfg = shared.auth_cfg.read().await.clone();
+    if req.phone_code_hash != "mock_code_hash" {
+        return RpcDispatchOutcome::Reply(encode_rpc_error(req_msg_id, 400, "PHONE_CODE_EXPIRED"));
+    }
+    if req.phone_code.as_deref() != Some(auth_cfg.expected_phone_code.as_str()) {
+        return RpcDispatchOutcome::Reply(encode_rpc_error(req_msg_id, 400, "PHONE_CODE_INVALID"));
+    }
+    if auth_cfg.require_2fa {
+        return RpcDispatchOutcome::Reply(encode_rpc_error(
+            req_msg_id,
+            401,
+            "SESSION_PASSWORD_NEEDED",
+        ));
+    }
+    shared.authorized_key_ids.write().await.insert(auth_key_id);
+    let auth = mock_authorization_with(&auth_cfg);
+    RpcDispatchOutcome::Reply(encode_rpc_result(req_msg_id, &auth.to_bytes()))
+}
+
+async fn handle_get_password(
+    req_msg_id: i64,
+    shared: &Arc<MockClusterShared>,
+) -> RpcDispatchOutcome {
+    let auth_cfg = shared.auth_cfg.read().await.clone();
+    let pwd = auth_cfg.srp_password.as_deref().unwrap_or(b"");
+    let g_b = srp_compute_g_b(
+        pwd,
+        &auth_cfg.srp_salt1,
+        &auth_cfg.srp_salt2,
+        &TEST_DH_PRIME,
+        3,
+        &auth_cfg.srp_b_secret,
+    );
+    let algo = tl::enums::PasswordKdfAlgo::Sha256Sha256Pbkdf2Hmacsha512iter100000Sha256ModPow(
+        tl::types::PasswordKdfAlgoSha256Sha256Pbkdf2Hmacsha512iter100000Sha256ModPow {
+            salt1: auth_cfg.srp_salt1.clone(),
+            salt2: auth_cfg.srp_salt2.clone(),
+            g: 3,
+            p: TEST_DH_PRIME.to_vec(),
+        },
+    );
+    let resp = tl::enums::account::Password::Password(tl::types::account::Password {
+        has_recovery: false,
+        has_secure_values: false,
+        has_password: true,
+        current_algo: Some(algo.clone()),
+        srp_b: Some(g_b),
+        srp_id: Some(auth_cfg.srp_id),
+        hint: auth_cfg.srp_hint.clone(),
+        email_unconfirmed_pattern: None,
+        new_algo: algo,
+        new_secure_algo: tl::enums::SecurePasswordKdfAlgo::Unknown,
+        secure_random: vec![0x33u8; 256],
+        pending_reset_date: None,
+        login_email_pattern: None,
+    });
+    RpcDispatchOutcome::Reply(encode_rpc_result(req_msg_id, &resp.to_bytes()))
+}
+
+async fn handle_check_password(
+    req: tl::functions::auth::CheckPassword,
+    auth_key_id: i64,
+    req_msg_id: i64,
+    shared: &Arc<MockClusterShared>,
+) -> RpcDispatchOutcome {
+    let auth_cfg = shared.auth_cfg.read().await.clone();
+    let tl::enums::InputCheckPasswordSrp::Srp(srp) = req.password else {
+        return RpcDispatchOutcome::Reply(encode_rpc_error(
+            req_msg_id,
+            400,
+            "PASSWORD_HASH_INVALID",
+        ));
+    };
+    let valid = if let Some(pwd) = auth_cfg.srp_password.as_deref() {
+        srp.srp_id == auth_cfg.srp_id
+            && srp_verify_m1(
+                pwd,
+                &auth_cfg.srp_salt1,
+                &auth_cfg.srp_salt2,
+                &TEST_DH_PRIME,
+                3,
+                &auth_cfg.srp_b_secret,
+                &srp.a,
+                &srp.m1,
+            )
+    } else {
+        srp.srp_id == auth_cfg.srp_id && !srp.a.is_empty() && !srp.m1.is_empty()
+    };
+    if !valid {
+        return RpcDispatchOutcome::Reply(encode_rpc_error(
+            req_msg_id,
+            400,
+            "PASSWORD_HASH_INVALID",
+        ));
+    }
+    shared.authorized_key_ids.write().await.insert(auth_key_id);
+    let auth = mock_authorization_with(&auth_cfg);
+    RpcDispatchOutcome::Reply(encode_rpc_result(req_msg_id, &auth.to_bytes()))
+}
+
+async fn handle_export_login_token(
+    dc_id: i32,
+    auth_key_id: i64,
+    req_msg_id: i64,
+    shared: &Arc<MockClusterShared>,
+) -> RpcDispatchOutcome {
+    let auth_cfg = shared.auth_cfg.read().await.clone();
+    let poll_idx = shared.qr_poll_counts.fetch_add(1, Ordering::AcqRel);
+    if poll_idx < auth_cfg.qr_polls_before_success {
+        let res = tl::enums::auth::LoginToken::Token(tl::types::auth::LoginToken {
+            expires: 1_900_000_000,
+            token: b"mock_qr_token_bytes".to_vec(),
+        });
+        return RpcDispatchOutcome::Reply(encode_rpc_result(req_msg_id, &res.to_bytes()));
+    }
+    if let Some(target_dc) = auth_cfg.qr_migrate_dc
+        && target_dc != dc_id
+    {
+        let res = tl::enums::auth::LoginToken::MigrateTo(tl::types::auth::LoginTokenMigrateTo {
+            dc_id: target_dc,
+            token: b"mock_qr_migrate_tok".to_vec(),
+        });
+        return RpcDispatchOutcome::Reply(encode_rpc_result(req_msg_id, &res.to_bytes()));
+    }
+    finish_qr_login_token(shared, &auth_cfg, auth_key_id, req_msg_id).await
+}
+
+async fn handle_finish_takeout_session(
+    auth_key_id: i64,
+    takeout_id: Option<i64>,
+    req_msg_id: i64,
+    shared: &Arc<MockClusterShared>,
+) -> RpcDispatchOutcome {
+    if let Some(tid) = takeout_id {
+        shared.active_takeouts.write().await.remove(&tid);
+        shared.active_takeout_owners.write().await.remove(&tid);
+    } else {
+        let mut owners = shared.active_takeout_owners.write().await;
+        let owned: Vec<i64> = owners
+            .iter()
+            .filter_map(|(&tid, &owner)| (owner == auth_key_id).then_some(tid))
+            .collect();
+        let mut active = shared.active_takeouts.write().await;
+        if owned.is_empty() {
+            active.clear();
+        } else {
+            for tid in owned {
+                active.remove(&tid);
+                owners.remove(&tid);
+            }
+        }
+    }
+    RpcDispatchOutcome::Reply(encode_rpc_result(req_msg_id, &true.to_bytes()))
 }
 
 fn build_mock_config(
@@ -439,6 +466,19 @@ fn srp_ph2(password: &[u8], salt1: &[u8], salt2: &[u8]) -> [u8; 32] {
     srp_sh(&dk, salt2)
 }
 
+fn srp_compute_g_b_from_v(
+    p_bytes: &[u8],
+    p: &BigUint,
+    g: &BigUint,
+    g_pad: &[u8; 256],
+    v: &BigUint,
+    b: &BigUint,
+) -> [u8; 256] {
+    let k = BigUint::from_bytes_be(&srp_sha256(&[p_bytes, g_pad]));
+    let g_b = (k * v + g.modpow(b, p)) % p;
+    srp_pad256(&g_b.to_bytes_be())
+}
+
 fn srp_compute_g_b(
     password: &[u8],
     salt1: &[u8],
@@ -450,12 +490,10 @@ fn srp_compute_g_b(
     let p = BigUint::from_bytes_be(p_bytes);
     let g = BigUint::from(g_val);
     let g_pad = srp_pad256(&[g_val as u8]);
-    let k = BigUint::from_bytes_be(&srp_sha256(&[p_bytes, &g_pad]));
     let x = BigUint::from_bytes_be(&srp_ph2(password, salt1, salt2));
     let v = g.modpow(&x, &p);
     let b = BigUint::from_bytes_be(b_secret);
-    let g_b = (k * v + g.modpow(&b, &p)) % &p;
-    srp_pad256(&g_b.to_bytes_be()).to_vec()
+    srp_compute_g_b_from_v(p_bytes, &p, &g, &g_pad, &v, &b).to_vec()
 }
 
 #[expect(
@@ -484,14 +522,12 @@ fn srp_verify_m1(
     let g = BigUint::from(g_val);
     let g_pad = srp_pad256(&[g_val as u8]);
     let g_a_pad = srp_pad256(a_bytes);
-    let g_b_vec = srp_compute_g_b(password, salt1, salt2, p_bytes, g_val, b_secret);
-    let g_b_pad = srp_pad256(&g_b_vec);
-
-    let u = BigUint::from_bytes_be(&srp_sha256(&[&g_a_pad, &g_b_pad]));
     let x = BigUint::from_bytes_be(&srp_ph2(password, salt1, salt2));
     let v = g.modpow(&x, &p);
     let b = BigUint::from_bytes_be(b_secret);
+    let g_b_pad = srp_compute_g_b_from_v(p_bytes, &p, &g, &g_pad, &v, &b);
 
+    let u = BigUint::from_bytes_be(&srp_sha256(&[&g_a_pad, &g_b_pad]));
     let base = (a_big * v.modpow(&u, &p)) % &p;
     let s_b = base.modpow(&b, &p);
     let k_b = srp_sha256(&[&srp_pad256(&s_b.to_bytes_be())]);

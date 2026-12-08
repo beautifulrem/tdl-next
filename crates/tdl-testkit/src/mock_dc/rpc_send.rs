@@ -19,325 +19,332 @@ pub(super) async fn try_dispatch_send(
     let out = match cid {
         tl::functions::messages::UploadMedia::CONSTRUCTOR_ID => {
             let req = decode_tl!(tl::functions::messages::UploadMedia, cur, req_msg_id);
-            let media = match req.media {
-                tl::enums::InputMedia::UploadedPhoto(_) => {
-                    tl::enums::MessageMedia::Photo(tl::types::MessageMediaPhoto {
-                        spoiler: false,
-                        live_photo: false,
-                        photo: Some(tl::enums::Photo::Photo(tl::types::Photo {
-                            has_stickers: false,
-                            id: 9_000_000_001,
-                            access_hash: 1,
-                            file_reference: vec![1, 2, 3],
-                            date: 1_700_000_000,
-                            sizes: Vec::new(),
-                            video_sizes: None,
-                            dc_id: 1,
-                        })),
-                        ttl_seconds: None,
-                        video: None,
-                    })
-                }
-                tl::enums::InputMedia::UploadedDocument(_) => {
-                    let (has_thumb, nosound_video, force_file, has_video_meta, has_audio_meta, _) =
-                        inspect_tl_input_media(&req.media);
-                    let doc_id = shared
-                        .next_uploaded_media_id
-                        .fetch_add(1, Ordering::Relaxed);
-                    shared.uploaded_media_flags.lock().await.insert(
-                        doc_id,
-                        UploadedMediaFlags {
-                            has_thumb,
-                            nosound_video,
-                            force_file,
-                            has_video_meta,
-                            has_audio_meta,
-                        },
-                    );
-                    tl::enums::MessageMedia::Document(tl::types::MessageMediaDocument {
-                        nopremium: false,
-                        spoiler: false,
-                        video: false,
-                        round: false,
-                        voice: false,
-                        document: Some(tl::enums::Document::Document(tl::types::Document {
-                            id: doc_id,
-                            access_hash: 1,
-                            file_reference: vec![1, 2, 3],
-                            date: 1_700_000_000,
-                            mime_type: "application/octet-stream".to_string(),
-                            size: 1,
-                            thumbs: None,
-                            video_thumbs: None,
-                            dc_id: 1,
-                            attributes: Vec::new(),
-                        })),
-                        alt_documents: None,
-                        video_cover: None,
-                        video_timestamp: None,
-                        ttl_seconds: None,
-                    })
-                }
-                _ => {
-                    return Some(RpcDispatchOutcome::Reply(encode_rpc_error(
-                        req_msg_id,
-                        400,
-                        "MEDIA_INVALID",
-                    )));
-                }
-            };
-            RpcDispatchOutcome::Reply(encode_rpc_result(req_msg_id, &media.to_bytes()))
+            handle_upload_media(req, req_msg_id, shared).await
         }
         tl::functions::messages::SendMessage::CONSTRUCTOR_ID => {
             let req = decode_tl!(tl::functions::messages::SendMessage, cur, req_msg_id);
-            let self_uid = shared.auth_cfg.read().await.user_id;
-            let (to_peer_kind, target_peer_id) =
-                extract_input_peer_kind_and_id(&req.peer, self_uid);
-            if let Some(err_out) =
-                check_write_and_rate_faults(req_msg_id, false, false, shared).await
-            {
-                return Some(err_out);
-            }
-            let (reply_to_msg_id, reply_to_top_id) = extract_reply_ids(&req.reply_to, None);
-            let new_id = next_sent_id(shared);
-            let entities = convert_tl_entities(req.entities.as_deref());
-            shared.sent_records.lock().await.push(MockSentRecord {
-                constructor_id: cid,
-                rpc_name: "messages.sendMessage".to_string(),
-                msg_id: Some(new_id),
-                msg_ids: vec![new_id],
-                to_peer_kind: Some(to_peer_kind.to_string()),
-                to_peer_id: target_peer_id,
-                reply_to_msg_id,
-                reply_to_top_id,
-                has_reply_to: req.reply_to.is_some(),
-                silent: req.silent,
-                message: Some(req.message),
-                media_kind: "text".to_string(),
-                has_entities: req.entities.is_some(),
-                entities,
-                ..MockSentRecord::default()
-            });
-            RpcDispatchOutcome::Reply(encode_rpc_result(
-                req_msg_id,
-                &mock_short_sent_updates(new_id).to_bytes(),
-            ))
+            handle_send_message(cid, req, req_msg_id, shared).await
         }
         tl::functions::messages::SendMedia::CONSTRUCTOR_ID => {
             let req = decode_tl!(tl::functions::messages::SendMedia, cur, req_msg_id);
-            let self_uid = shared.auth_cfg.read().await.user_id;
-            let (to_peer_kind, target_peer_id) =
-                extract_input_peer_kind_and_id(&req.peer, self_uid);
-            if let Some(err_out) =
-                check_write_and_rate_faults(req_msg_id, false, false, shared).await
-            {
-                return Some(err_out);
-            }
-            let (reply_to_msg_id, reply_to_top_id) = extract_reply_ids(&req.reply_to, None);
-            let (
-                has_thumb,
-                nosound_video,
-                force_file,
-                has_video_meta,
-                has_audio_meta,
-                existing_media,
-            ) = inspect_tl_input_media(&req.media);
-            let media_kind = inspect_tl_input_media_kind(&req.media).to_string();
-            let entities = convert_tl_entities(req.entities.as_deref());
-            let new_id = next_sent_id(shared);
-            shared.sent_records.lock().await.push(MockSentRecord {
-                constructor_id: cid,
-                rpc_name: "messages.sendMedia".to_string(),
-                msg_id: Some(new_id),
-                msg_ids: vec![new_id],
-                to_peer_kind: Some(to_peer_kind.to_string()),
-                to_peer_id: target_peer_id,
-                reply_to_msg_id,
-                reply_to_top_id,
-                has_reply_to: req.reply_to.is_some(),
-                silent: req.silent,
-                message: Some(req.message),
-                media_kind,
-                has_entities: req.entities.is_some(),
-                entities,
-                has_thumb,
-                nosound_video,
-                force_file,
-                has_video_meta,
-                has_audio_meta,
-                existing_media,
-                ..MockSentRecord::default()
-            });
-            RpcDispatchOutcome::Reply(encode_rpc_result(
-                req_msg_id,
-                &mock_short_sent_updates(new_id).to_bytes(),
-            ))
+            handle_send_media(cid, req, req_msg_id, shared).await
         }
         tl::functions::messages::SendMultiMedia::CONSTRUCTOR_ID => {
             let req = decode_tl!(tl::functions::messages::SendMultiMedia, cur, req_msg_id);
-            if req.multi_media.iter().any(|item| {
-                let tl::enums::InputSingleMedia::Media(m) = item;
-                matches!(
-                    m.media,
-                    tl::enums::InputMedia::UploadedPhoto(_)
-                        | tl::enums::InputMedia::UploadedDocument(_)
-                )
-            }) {
-                return Some(RpcDispatchOutcome::Reply(encode_rpc_error(
-                    req_msg_id,
-                    400,
-                    "MEDIA_INVALID",
-                )));
-            }
-            let self_uid = shared.auth_cfg.read().await.user_id;
-            let (to_peer_kind, target_peer_id) =
-                extract_input_peer_kind_and_id(&req.peer, self_uid);
-            if let Some(err_out) =
-                check_write_and_rate_faults(req_msg_id, false, false, shared).await
-            {
-                return Some(err_out);
-            }
-            let (reply_to_msg_id, reply_to_top_id) = extract_reply_ids(&req.reply_to, None);
-            let mut has_entities = false;
-            let mut has_thumb = false;
-            let mut nosound_video = false;
-            let mut force_file = false;
-            let mut has_video_meta = false;
-            let mut has_audio_meta = false;
-            let mut existing_media = false;
-            let mut album_captions = Vec::with_capacity(req.multi_media.len());
-            let mut album_media_kinds = Vec::with_capacity(req.multi_media.len());
-            let mut album_entities = Vec::with_capacity(req.multi_media.len());
-            let uploaded_flags = shared.uploaded_media_flags.lock().await;
-            for item in &req.multi_media {
-                let tl::enums::InputSingleMedia::Media(m) = item;
-                has_entities |= m.entities.is_some();
-                album_captions.push(m.message.clone());
-                album_media_kinds.push(inspect_tl_input_media_kind(&m.media).to_string());
-                album_entities.push(convert_tl_entities(m.entities.as_deref()));
-                let (th, nsv, ff, vm, am, ex) = inspect_tl_input_media(&m.media);
-                has_thumb |= th;
-                nosound_video |= nsv;
-                force_file |= ff;
-                has_video_meta |= vm;
-                has_audio_meta |= am;
-                existing_media |= ex;
-                if let tl::enums::InputMedia::Document(doc) = &m.media
-                    && let tl::enums::InputDocument::Document(id) = &doc.id
-                    && let Some(flags) = uploaded_flags.get(&id.id)
-                {
-                    has_thumb |= flags.has_thumb;
-                    nosound_video |= flags.nosound_video;
-                    force_file |= flags.force_file;
-                    has_video_meta |= flags.has_video_meta;
-                    has_audio_meta |= flags.has_audio_meta;
-                }
-            }
-            drop(uploaded_flags);
-            let new_ids = allocate_sent_ids(shared, req.multi_media.len().max(1));
-            let first_msg = album_captions.first().cloned();
-            let first_media_kind = album_media_kinds
-                .first()
-                .cloned()
-                .unwrap_or_else(|| "album".to_string());
-            let first_entities = album_entities.first().cloned().unwrap_or_default();
-            shared.sent_records.lock().await.push(MockSentRecord {
-                constructor_id: cid,
-                rpc_name: "messages.sendMultiMedia".to_string(),
-                msg_id: new_ids.first().copied(),
-                msg_ids: new_ids.clone(),
-                to_peer_kind: Some(to_peer_kind.to_string()),
-                to_peer_id: target_peer_id,
-                reply_to_msg_id,
-                reply_to_top_id,
-                has_reply_to: req.reply_to.is_some(),
-                silent: req.silent,
-                message: first_msg,
-                media_kind: first_media_kind,
-                has_entities,
-                entities: first_entities,
-                has_thumb,
-                nosound_video,
-                force_file,
-                has_video_meta,
-                has_audio_meta,
-                existing_media,
-                album_captions,
-                album_media_kinds,
-                album_entities,
-                ..MockSentRecord::default()
-            });
-            RpcDispatchOutcome::Reply(encode_rpc_result(
-                req_msg_id,
-                &mock_multi_sent_updates(&new_ids).to_bytes(),
-            ))
+            handle_send_multi_media(cid, req, req_msg_id, shared).await
         }
         tl::functions::messages::ForwardMessages::CONSTRUCTOR_ID => {
             let req = decode_tl!(tl::functions::messages::ForwardMessages, cur, req_msg_id);
-            let self_uid = shared.auth_cfg.read().await.user_id;
-            let (from_peer_kind, from_peer_id) =
-                extract_input_peer_kind_and_id(&req.from_peer, self_uid);
-            let (to_peer_kind, to_peer_id) = extract_input_peer_kind_and_id(&req.to_peer, self_uid);
-            if let Some(err_out) =
-                check_write_and_rate_faults(req_msg_id, true, req.drop_author, shared).await
-            {
-                return Some(err_out);
-            }
-            if let Some(fid) = from_peer_id {
-                let ch_nf = shared
-                    .channels
-                    .read()
-                    .await
-                    .get(&fid)
-                    .is_some_and(|c| c.noforwards);
-                let chat_nf = shared
-                    .chats
-                    .read()
-                    .await
-                    .get(&fid)
-                    .is_some_and(|c| c.noforwards);
-                let extras = shared.message_extras.read().await;
-                let msg_nf = req
-                    .id
-                    .iter()
-                    .any(|&mid| extras.get(&(fid, mid)).is_some_and(|e| e.noforwards));
-                if ch_nf || chat_nf || msg_nf {
-                    return Some(RpcDispatchOutcome::Reply(encode_rpc_error(
-                        req_msg_id,
-                        400,
-                        "CHAT_FORWARDS_RESTRICTED",
-                    )));
-                }
-            }
-            let (reply_to_msg_id, reply_to_top_id) =
-                extract_reply_ids(&req.reply_to, req.top_msg_id);
-            let new_ids = allocate_sent_ids(shared, req.id.len().max(1));
-            shared.sent_records.lock().await.push(MockSentRecord {
-                constructor_id: cid,
-                rpc_name: "messages.forwardMessages".to_string(),
-                msg_id: new_ids.first().copied(),
-                msg_ids: new_ids.clone(),
-                from_peer_kind: Some(from_peer_kind.to_string()),
-                from_peer_id,
-                to_peer_kind: Some(to_peer_kind.to_string()),
-                to_peer_id,
-                reply_to_msg_id,
-                reply_to_top_id,
-                has_reply_to: req.reply_to.is_some() || req.top_msg_id.is_some(),
-                silent: req.silent,
-                drop_author: req.drop_author,
-                drop_media_captions: req.drop_media_captions,
-                forwarded_msg_ids: req.id,
-                ..MockSentRecord::default()
-            });
-            RpcDispatchOutcome::Reply(encode_rpc_result(
-                req_msg_id,
-                &mock_multi_sent_updates(&new_ids).to_bytes(),
-            ))
+            handle_forward_messages(cid, req, req_msg_id, shared).await
         }
         _ => return None,
     };
     Some(out)
+}
+
+async fn handle_upload_media(
+    req: tl::functions::messages::UploadMedia,
+    req_msg_id: i64,
+    shared: &Arc<MockClusterShared>,
+) -> RpcDispatchOutcome {
+    let media = match req.media {
+        tl::enums::InputMedia::UploadedPhoto(_) => {
+            tl::enums::MessageMedia::Photo(tl::types::MessageMediaPhoto {
+                spoiler: false,
+                live_photo: false,
+                photo: Some(tl::enums::Photo::Photo(tl::types::Photo {
+                    has_stickers: false,
+                    id: 9_000_000_001,
+                    access_hash: 1,
+                    file_reference: vec![1, 2, 3],
+                    date: 1_700_000_000,
+                    sizes: Vec::new(),
+                    video_sizes: None,
+                    dc_id: 1,
+                })),
+                ttl_seconds: None,
+                video: None,
+            })
+        }
+        tl::enums::InputMedia::UploadedDocument(_) => {
+            let (flags, _) = inspect_tl_input_media(&req.media);
+            let doc_id = shared
+                .next_uploaded_media_id
+                .fetch_add(1, Ordering::Relaxed);
+            shared
+                .uploaded_media_flags
+                .lock()
+                .await
+                .insert(doc_id, flags);
+            tl::enums::MessageMedia::Document(tl::types::MessageMediaDocument {
+                nopremium: false,
+                spoiler: false,
+                video: false,
+                round: false,
+                voice: false,
+                document: Some(tl::enums::Document::Document(tl::types::Document {
+                    id: doc_id,
+                    access_hash: 1,
+                    file_reference: vec![1, 2, 3],
+                    date: 1_700_000_000,
+                    mime_type: "application/octet-stream".to_string(),
+                    size: 1,
+                    thumbs: None,
+                    video_thumbs: None,
+                    dc_id: 1,
+                    attributes: Vec::new(),
+                })),
+                alt_documents: None,
+                video_cover: None,
+                video_timestamp: None,
+                ttl_seconds: None,
+            })
+        }
+        _ => {
+            return RpcDispatchOutcome::Reply(encode_rpc_error(req_msg_id, 400, "MEDIA_INVALID"));
+        }
+    };
+    RpcDispatchOutcome::Reply(encode_rpc_result(req_msg_id, &media.to_bytes()))
+}
+
+async fn handle_send_message(
+    cid: u32,
+    req: tl::functions::messages::SendMessage,
+    req_msg_id: i64,
+    shared: &Arc<MockClusterShared>,
+) -> RpcDispatchOutcome {
+    let self_uid = shared.auth_cfg.read().await.user_id;
+    let (to_peer_kind, target_peer_id) = extract_input_peer_kind_and_id(&req.peer, self_uid);
+    if let Some(err_out) = check_write_and_rate_faults(req_msg_id, false, false, shared).await {
+        return err_out;
+    }
+    let (reply_to_msg_id, reply_to_top_id) = extract_reply_ids(&req.reply_to, None);
+    let new_id = next_sent_id(shared);
+    let entities = convert_tl_entities(req.entities.as_deref());
+    shared.sent_records.lock().await.push(MockSentRecord {
+        constructor_id: cid,
+        rpc_name: "messages.sendMessage".to_string(),
+        msg_id: Some(new_id),
+        msg_ids: vec![new_id],
+        to_peer_kind: Some(to_peer_kind.to_string()),
+        to_peer_id: target_peer_id,
+        reply_to_msg_id,
+        reply_to_top_id,
+        has_reply_to: req.reply_to.is_some(),
+        silent: req.silent,
+        message: Some(req.message),
+        media_kind: "text".to_string(),
+        has_entities: req.entities.is_some(),
+        entities,
+        ..MockSentRecord::default()
+    });
+    RpcDispatchOutcome::Reply(encode_rpc_result(
+        req_msg_id,
+        &mock_short_sent_updates(new_id).to_bytes(),
+    ))
+}
+
+async fn handle_send_media(
+    cid: u32,
+    req: tl::functions::messages::SendMedia,
+    req_msg_id: i64,
+    shared: &Arc<MockClusterShared>,
+) -> RpcDispatchOutcome {
+    let self_uid = shared.auth_cfg.read().await.user_id;
+    let (to_peer_kind, target_peer_id) = extract_input_peer_kind_and_id(&req.peer, self_uid);
+    if let Some(err_out) = check_write_and_rate_faults(req_msg_id, false, false, shared).await {
+        return err_out;
+    }
+    let (reply_to_msg_id, reply_to_top_id) = extract_reply_ids(&req.reply_to, None);
+    let (flags, existing_media) = inspect_tl_input_media(&req.media);
+    let media_kind = inspect_tl_input_media_kind(&req.media).to_string();
+    let entities = convert_tl_entities(req.entities.as_deref());
+    let new_id = next_sent_id(shared);
+    shared.sent_records.lock().await.push(MockSentRecord {
+        constructor_id: cid,
+        rpc_name: "messages.sendMedia".to_string(),
+        msg_id: Some(new_id),
+        msg_ids: vec![new_id],
+        to_peer_kind: Some(to_peer_kind.to_string()),
+        to_peer_id: target_peer_id,
+        reply_to_msg_id,
+        reply_to_top_id,
+        has_reply_to: req.reply_to.is_some(),
+        silent: req.silent,
+        message: Some(req.message),
+        media_kind,
+        has_entities: req.entities.is_some(),
+        entities,
+        has_thumb: flags.has_thumb,
+        nosound_video: flags.nosound_video,
+        force_file: flags.force_file,
+        has_video_meta: flags.has_video_meta,
+        has_audio_meta: flags.has_audio_meta,
+        existing_media,
+        ..MockSentRecord::default()
+    });
+    RpcDispatchOutcome::Reply(encode_rpc_result(
+        req_msg_id,
+        &mock_short_sent_updates(new_id).to_bytes(),
+    ))
+}
+
+async fn handle_send_multi_media(
+    cid: u32,
+    req: tl::functions::messages::SendMultiMedia,
+    req_msg_id: i64,
+    shared: &Arc<MockClusterShared>,
+) -> RpcDispatchOutcome {
+    if req.multi_media.iter().any(|item| {
+        let tl::enums::InputSingleMedia::Media(m) = item;
+        matches!(
+            m.media,
+            tl::enums::InputMedia::UploadedPhoto(_) | tl::enums::InputMedia::UploadedDocument(_)
+        )
+    }) {
+        return RpcDispatchOutcome::Reply(encode_rpc_error(req_msg_id, 400, "MEDIA_INVALID"));
+    }
+    let self_uid = shared.auth_cfg.read().await.user_id;
+    let (to_peer_kind, target_peer_id) = extract_input_peer_kind_and_id(&req.peer, self_uid);
+    if let Some(err_out) = check_write_and_rate_faults(req_msg_id, false, false, shared).await {
+        return err_out;
+    }
+    let (reply_to_msg_id, reply_to_top_id) = extract_reply_ids(&req.reply_to, None);
+    let mut has_entities = false;
+    let mut flags = UploadedMediaFlags::default();
+    let mut existing_media = false;
+    let mut album_captions = Vec::with_capacity(req.multi_media.len());
+    let mut album_media_kinds = Vec::with_capacity(req.multi_media.len());
+    let mut album_entities = Vec::with_capacity(req.multi_media.len());
+    let uploaded_flags = shared.uploaded_media_flags.lock().await;
+    for item in &req.multi_media {
+        let tl::enums::InputSingleMedia::Media(m) = item;
+        has_entities |= m.entities.is_some();
+        album_captions.push(m.message.clone());
+        album_media_kinds.push(inspect_tl_input_media_kind(&m.media).to_string());
+        album_entities.push(convert_tl_entities(m.entities.as_deref()));
+        let (item_flags, ex) = inspect_tl_input_media(&m.media);
+        merge_media_flags(&mut flags, item_flags);
+        existing_media |= ex;
+        if let tl::enums::InputMedia::Document(doc) = &m.media
+            && let tl::enums::InputDocument::Document(id) = &doc.id
+            && let Some(&saved) = uploaded_flags.get(&id.id)
+        {
+            merge_media_flags(&mut flags, saved);
+        }
+    }
+    drop(uploaded_flags);
+    let new_ids = allocate_sent_ids(shared, req.multi_media.len().max(1));
+    let first_msg = album_captions.first().cloned();
+    let first_media_kind = album_media_kinds
+        .first()
+        .cloned()
+        .unwrap_or_else(|| "album".to_string());
+    let first_entities = album_entities.first().cloned().unwrap_or_default();
+    shared.sent_records.lock().await.push(MockSentRecord {
+        constructor_id: cid,
+        rpc_name: "messages.sendMultiMedia".to_string(),
+        msg_id: new_ids.first().copied(),
+        msg_ids: new_ids.clone(),
+        to_peer_kind: Some(to_peer_kind.to_string()),
+        to_peer_id: target_peer_id,
+        reply_to_msg_id,
+        reply_to_top_id,
+        has_reply_to: req.reply_to.is_some(),
+        silent: req.silent,
+        message: first_msg,
+        media_kind: first_media_kind,
+        has_entities,
+        entities: first_entities,
+        has_thumb: flags.has_thumb,
+        nosound_video: flags.nosound_video,
+        force_file: flags.force_file,
+        has_video_meta: flags.has_video_meta,
+        has_audio_meta: flags.has_audio_meta,
+        existing_media,
+        album_captions,
+        album_media_kinds,
+        album_entities,
+        ..MockSentRecord::default()
+    });
+    RpcDispatchOutcome::Reply(encode_rpc_result(
+        req_msg_id,
+        &mock_multi_sent_updates(&new_ids).to_bytes(),
+    ))
+}
+
+async fn handle_forward_messages(
+    cid: u32,
+    req: tl::functions::messages::ForwardMessages,
+    req_msg_id: i64,
+    shared: &Arc<MockClusterShared>,
+) -> RpcDispatchOutcome {
+    let self_uid = shared.auth_cfg.read().await.user_id;
+    let (from_peer_kind, from_peer_id) = extract_input_peer_kind_and_id(&req.from_peer, self_uid);
+    let (to_peer_kind, to_peer_id) = extract_input_peer_kind_and_id(&req.to_peer, self_uid);
+    if let Some(err_out) =
+        check_write_and_rate_faults(req_msg_id, true, req.drop_author, shared).await
+    {
+        return err_out;
+    }
+    if let Some(fid) = from_peer_id {
+        let ch_nf = shared
+            .channels
+            .read()
+            .await
+            .get(&fid)
+            .is_some_and(|c| c.noforwards);
+        let chat_nf = shared
+            .chats
+            .read()
+            .await
+            .get(&fid)
+            .is_some_and(|c| c.noforwards);
+        let extras = shared.message_extras.read().await;
+        let msg_nf = req
+            .id
+            .iter()
+            .any(|&mid| extras.get(&(fid, mid)).is_some_and(|e| e.noforwards));
+        if ch_nf || chat_nf || msg_nf {
+            return RpcDispatchOutcome::Reply(encode_rpc_error(
+                req_msg_id,
+                400,
+                "CHAT_FORWARDS_RESTRICTED",
+            ));
+        }
+    }
+    let (reply_to_msg_id, reply_to_top_id) = extract_reply_ids(&req.reply_to, req.top_msg_id);
+    let new_ids = allocate_sent_ids(shared, req.id.len().max(1));
+    shared.sent_records.lock().await.push(MockSentRecord {
+        constructor_id: cid,
+        rpc_name: "messages.forwardMessages".to_string(),
+        msg_id: new_ids.first().copied(),
+        msg_ids: new_ids.clone(),
+        from_peer_kind: Some(from_peer_kind.to_string()),
+        from_peer_id,
+        to_peer_kind: Some(to_peer_kind.to_string()),
+        to_peer_id,
+        reply_to_msg_id,
+        reply_to_top_id,
+        has_reply_to: req.reply_to.is_some() || req.top_msg_id.is_some(),
+        silent: req.silent,
+        drop_author: req.drop_author,
+        drop_media_captions: req.drop_media_captions,
+        forwarded_msg_ids: req.id,
+        ..MockSentRecord::default()
+    });
+    RpcDispatchOutcome::Reply(encode_rpc_result(
+        req_msg_id,
+        &mock_multi_sent_updates(&new_ids).to_bytes(),
+    ))
+}
+
+fn merge_media_flags(dst: &mut UploadedMediaFlags, src: UploadedMediaFlags) {
+    dst.has_thumb |= src.has_thumb;
+    dst.nosound_video |= src.nosound_video;
+    dst.force_file |= src.force_file;
+    dst.has_video_meta |= src.has_video_meta;
+    dst.has_audio_meta |= src.has_audio_meta;
 }
 
 async fn check_write_and_rate_faults(
@@ -501,33 +508,28 @@ fn inspect_tl_input_media_kind(media: &tl::enums::InputMedia) -> &'static str {
     }
 }
 
-fn inspect_tl_input_media(media: &tl::enums::InputMedia) -> (bool, bool, bool, bool, bool, bool) {
+fn inspect_tl_input_media(media: &tl::enums::InputMedia) -> (UploadedMediaFlags, bool) {
     match media {
-        tl::enums::InputMedia::UploadedPhoto(_) => (false, false, false, false, false, false),
         tl::enums::InputMedia::UploadedDocument(doc) => {
-            let has_thumb = doc.thumb.is_some();
-            let mut has_video_meta = false;
-            let mut has_audio_meta = false;
+            let mut flags = UploadedMediaFlags {
+                has_thumb: doc.thumb.is_some(),
+                nosound_video: doc.nosound_video,
+                force_file: doc.force_file,
+                ..UploadedMediaFlags::default()
+            };
             for attr in &doc.attributes {
                 match attr {
-                    tl::enums::DocumentAttribute::Video(_) => has_video_meta = true,
-                    tl::enums::DocumentAttribute::Audio(_) => has_audio_meta = true,
+                    tl::enums::DocumentAttribute::Video(_) => flags.has_video_meta = true,
+                    tl::enums::DocumentAttribute::Audio(_) => flags.has_audio_meta = true,
                     _ => {}
                 }
             }
-            (
-                has_thumb,
-                doc.nosound_video,
-                doc.force_file,
-                has_video_meta,
-                has_audio_meta,
-                false,
-            )
+            (flags, false)
         }
         tl::enums::InputMedia::Photo(_) | tl::enums::InputMedia::Document(_) => {
-            (false, false, false, false, false, true)
+            (UploadedMediaFlags::default(), true)
         }
-        _ => (false, false, false, false, false, false),
+        _ => (UploadedMediaFlags::default(), false),
     }
 }
 
