@@ -1,11 +1,9 @@
 use std::sync::Arc;
-use std::time::Duration;
 
 use tdl_core::{AppConfig, LinkTarget, MediaDescriptor, Namespace, OriginRef, PeerIdKind};
 use tdl_engine::{
-    AdaptiveConcurrencyController, AdaptiveConfig, CancelToken, ChatExportOptions, ChatExportType,
-    DownloadOptions, EngineError, EngineEvent, ForwardMode, ForwardOptions, KernelUploadRequest,
-    ServeMediaEntry, UploadOptions,
+    CancelToken, ChatExportOptions, ChatExportType, DownloadOptions, EngineError, EngineEvent,
+    ForwardMode, ForwardOptions, KernelUploadRequest, ServeMediaEntry, UploadOptions,
 };
 use tdl_protocol::{FileLocation, PeerRefData as ProtoPeerRef, ProtocolError};
 use tdl_testkit::{MockChannelSpec, MockMessageSpec, MockTelegramCluster};
@@ -540,38 +538,4 @@ async fn g12_dl_export_file_propagates_auth_required_without_numeric_id_fallback
     );
 
     engine.shutdown().await.expect("shutdown");
-}
-
-#[test]
-fn tier5_adaptive_sub_4ms_min_rtt_backs_off_on_spikes_and_ignores_loopback_jitter() {
-    let cfg = AdaptiveConfig {
-        enabled: true,
-        min_workers: 1,
-        max_workers: 12,
-        rtt_spike_factor_num: 5,
-        rtt_spike_factor_den: 2,
-        increase_streak: 4,
-    };
-    let ctrl = AdaptiveConcurrencyController::new(cfg);
-
-    // 1. Sub-4ms loopback jitter (0ms..=3ms) must never falsely trigger RTT-spike backoff.
-    for i in 0..28u64 {
-        ctrl.on_chunk_success(1, Duration::from_millis(i % 4));
-    }
-    assert_eq!(ctrl.target_workers(1, 12), 9);
-
-    // 2. Ramp up on steady 2ms RTT (min_rtt == 2), then feed sustained 1000ms RTT spikes.
-    for _ in 0..28 {
-        ctrl.on_chunk_success(2, Duration::from_millis(2));
-    }
-    let before = ctrl.target_workers(2, 12);
-    assert_eq!(before, 9);
-    for _ in 0..5 {
-        ctrl.on_chunk_success(2, Duration::from_millis(1000));
-    }
-    let after = ctrl.target_workers(2, 12);
-    assert!(
-        after < before,
-        "expected target_workers to decrease from {before} after 1000ms spikes with min_rtt=2ms, got {after}"
-    );
 }

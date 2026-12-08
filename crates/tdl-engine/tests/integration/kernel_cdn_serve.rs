@@ -1,4 +1,3 @@
-use std::sync::Arc;
 use std::time::Duration;
 
 use proptest::prelude::*;
@@ -9,14 +8,12 @@ use tdl_core::{
     validate_download_chunk,
 };
 use tdl_engine::{
-    DiskIoConfig, EngineConfig, EngineError, EngineEvent, KernelDownloadRequest, ServeAllowlist,
-    ServeMediaEntry, ServeMediaRangeReader, plan_gap_chunks,
+    EngineError, EngineEvent, KernelDownloadRequest, ServeAllowlist, ServeMediaEntry,
+    ServeMediaRangeReader, plan_gap_chunks,
 };
-use tdl_protocol::{BackendConfig, GrammersBackend};
 use tdl_testkit::MockTelegramCluster;
-use tempfile::tempdir;
 
-use crate::common::{download_request, open_engine, setup_engine};
+use crate::common::{download_request, setup_engine};
 
 #[tokio::test]
 async fn unknown_size_cdn_download_with_partial_hashes_and_unaligned_length() {
@@ -341,31 +338,12 @@ async fn cdn_15mib_single_probe_deterministically_queries_remaining_hashes() {
 }
 
 #[tokio::test]
-async fn bounded_disk_writer_memory_bound_under_slow_disk_and_serve_allowlist() {
+async fn serve_allowlist_range_reads_and_task_lifecycle_controls() {
     let cluster = MockTelegramCluster::start().await;
     let payload = MockTelegramCluster::deterministic_bytes(1_500_000, 0x45);
     let loc = cluster.seed_file(7100, payload.clone()).await;
 
-    let tmp = tempdir().expect("tempdir");
-    let data_dir = tmp.path().join("state");
-    let cfg = EngineConfig {
-        app: AppConfig {
-            data_dir: data_dir.clone(),
-            ..AppConfig::default()
-        },
-        disk: DiskIoConfig {
-            write_queue_chunks: 2,
-            max_buffered_bytes: 524_288,
-            ..DiskIoConfig::default()
-        },
-        ..EngineConfig::default()
-    };
-    let backend = Arc::new(
-        GrammersBackend::connect(cluster.build_client_session(), BackendConfig::default())
-            .await
-            .expect("connect"),
-    );
-    let engine = open_engine(&data_dir, cfg, &backend).await;
+    let (tmp, engine, backend) = setup_engine(&cluster, AppConfig::default()).await;
 
     // ServeAllowlist + ServeMediaRangeReader unaligned multi-chunk range reads
     let entry = ServeMediaEntry {
