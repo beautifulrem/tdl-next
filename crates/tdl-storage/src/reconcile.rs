@@ -188,14 +188,16 @@ fn inspect_download_paths(
         return FsInspection::NoBitmap;
     }
 
-    let (Some(part), Ok(Some(meta))) = (staging_path, staging_meta) else {
-        return FsInspection::ResetBitmap;
-    };
-
-    if part_progress_matches(part, &meta, bitmap, part_header_crc32) {
-        FsInspection::KeepBitmap
-    } else {
-        FsInspection::ResetBitmap
+    match (staging_path, staging_meta) {
+        (Some(part), Ok(Some(meta))) => {
+            if part_progress_matches(part, &meta, bitmap, part_header_crc32) {
+                FsInspection::KeepBitmap
+            } else {
+                FsInspection::ResetBitmap
+            }
+        }
+        (Some(_), Err(err)) if err.kind() != ErrorKind::NotFound => FsInspection::KeepBitmap,
+        _ => FsInspection::ResetBitmap,
     }
 }
 
@@ -239,4 +241,38 @@ pub fn validate_part_for_resume(
 ) -> bool {
     symlink_metadata_stable(part)
         .is_ok_and(|meta| part_progress_matches(part, &meta, bitmap, expected_crc))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn inspect_download_paths_preserves_bitmap_on_non_notfound_io_error() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let dir = tmp.path().join("locked_downloads");
+        std::fs::create_dir(&dir).expect("mkdir");
+        let part = dir.join("file.bin.part");
+        std::fs::write(&part, vec![0xAB; 4096]).expect("write part");
+
+        let mut bitmap = ChunkBitmap::new(8192);
+        bitmap.mark_range_done(0, 4096);
+        let crc = compute_part_header_crc32(&[0xAB; 4096]);
+
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o000)).expect("chmod 000");
+        let can_enforce_perms =
+            matches!(symlink_metadata_stable(&part), Err(ref e) if e.kind() != ErrorKind::NotFound);
+        let inspection = inspect_download_paths(Some(&part), None, &bitmap, Some(crc), false);
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).expect("chmod 700");
+
+        if can_enforce_perms {
+            assert!(
+                matches!(inspection, FsInspection::KeepBitmap),
+                "permission/transient I/O error on staging path must preserve resume bitmap"
+            );
+        }
+    }
 }

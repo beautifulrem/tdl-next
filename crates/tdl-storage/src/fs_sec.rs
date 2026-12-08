@@ -255,22 +255,23 @@ pub(crate) fn open_regular_file_verified(
     Ok((file, fd_meta))
 }
 
-/// Enforces `0o600` permissions on a SQLite database and its `-wal` / `-shm` sidecar files.
+/// Enforces `0o600` permissions on a SQLite database and its `-wal` / `-shm` / `-journal` sidecars.
 pub(crate) fn enforce_db_sidecar_permissions(db_path: &Path) -> Result<(), StorageError> {
     enforce_secure_file(db_path)?;
-    let wal_path = sidecar_path(db_path, "-wal");
-    let shm_path = sidecar_path(db_path, "-shm");
-    enforce_secure_file(&wal_path)?;
-    enforce_secure_file(&shm_path)?;
+    enforce_secure_file(&sidecar_path(db_path, "-wal"))?;
+    enforce_secure_file(&sidecar_path(db_path, "-shm"))?;
+    enforce_secure_file(&sidecar_path(db_path, "-journal"))?;
     Ok(())
 }
 
-/// Validates `db_path` and its `-wal` / `-shm` sidecar files name regular non-symlink files
-/// before opening SQLite (preventing symlink traversal or blocking on FIFO sidecars).
+/// Validates `db_path` and its `-wal` / `-shm` / `-journal` sidecar files name regular non-symlink
+/// files before opening SQLite (preventing symlink traversal or blocking on FIFO sidecars,
+/// including SQLite's initial `hasHotJournal` probe on fresh connections).
 pub(crate) fn validate_db_paths(db_path: &Path) -> Result<(), StorageError> {
     validate_file_target_path(db_path)?;
     validate_file_target_path(&sidecar_path(db_path, "-wal"))?;
     validate_file_target_path(&sidecar_path(db_path, "-shm"))?;
+    validate_file_target_path(&sidecar_path(db_path, "-journal"))?;
     Ok(())
 }
 
@@ -563,12 +564,19 @@ mod tests {
             "parent directory must not be created when target path is invalid"
         );
 
-        // validate_db_paths rejects directory/non-regular DB or WAL/SHM sidecar entries,
+        // validate_db_paths rejects directory/non-regular DB or WAL/SHM/journal sidecar entries,
         // and open_writer_connection rejects invalid DB targets before creating parents.
         let db_with_dir_wal = tmp.path().join("app.sqlite");
         std::fs::create_dir(sidecar_path(&db_with_dir_wal, "-wal")).expect("mkdir -wal");
         assert!(matches!(
             validate_db_paths(&db_with_dir_wal),
+            Err(StorageError::UnsafePath(_))
+        ));
+        let db_with_dir_journal = tmp.path().join("journal.sqlite");
+        std::fs::create_dir(sidecar_path(&db_with_dir_journal, "-journal"))
+            .expect("mkdir -journal");
+        assert!(matches!(
+            validate_db_paths(&db_with_dir_journal),
             Err(StorageError::UnsafePath(_))
         ));
         let bad_db = PathBuf::from(format!("{}/", missing_parent.join("app.sqlite").display()));
