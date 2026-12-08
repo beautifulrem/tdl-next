@@ -31,9 +31,12 @@ pub(crate) fn generate_ca_and_server_cert() -> (
     let ca_cert = ca_params.self_signed(&ca_key).expect("rcgen ca cert");
     let issuer = Issuer::from_params(&ca_params, &ca_key);
 
-    let mut leaf_params =
-        CertificateParams::new(vec!["localhost".to_string(), "127.0.0.1".to_string()])
-            .expect("rcgen leaf params");
+    let mut leaf_params = CertificateParams::new(vec![
+        "localhost".to_string(),
+        "127.0.0.1".to_string(),
+        "::1".to_string(),
+    ])
+    .expect("rcgen leaf params");
     let mut leaf_dn = DistinguishedName::new();
     leaf_dn.push(DnType::CommonName, "localhost");
     leaf_params.distinguished_name = leaf_dn;
