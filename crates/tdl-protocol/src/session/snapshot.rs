@@ -131,6 +131,87 @@ fn pack_dual_stack_endpoints(
     packed
 }
 
+fn apply_snapshot_dc_option(
+    dc_options: &mut HashMap<i32, DcOption>,
+    seen_addr_dcs: &mut HashSet<i32>,
+    dc: SnapshotDcOption,
+) {
+    if dc.id <= 0 {
+        return;
+    }
+    let auth_key = dc
+        .auth_key_hex
+        .as_deref()
+        .and_then(crate::decode_hex_256)
+        .map(|k| *k);
+    let unspec_v4 = SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, 0);
+    let unspec_v6 = SocketAddrV6::new(Ipv6Addr::UNSPECIFIED, 0, 0, 0);
+    let mut ipv4 = dc.ipv4;
+    let mut has_v4 = is_valid_v4(ipv4);
+    let mut ipv6 = dc.ipv6;
+    let has_v6 = is_valid_v6(ipv6);
+    if !has_v4
+        && has_v6
+        && let Some(v4_ip) = ipv6.ip().to_ipv4_mapped()
+    {
+        ipv4 = SocketAddrV4::new(v4_ip, ipv6.port());
+        has_v4 = true;
+    }
+    if !has_v4 {
+        ipv4 = unspec_v4;
+    }
+    if !has_v6 {
+        ipv6 = unspec_v6;
+    }
+
+    if !has_v4 && !has_v6 {
+        // Key-only backup/tdata entry: preserve default DC endpoints while attaching key;
+        // drop dead keyless entries that have neither valid endpoints nor an auth key.
+        if let Some(key) = auth_key {
+            dc_options
+                .entry(dc.id)
+                .and_modify(|existing| existing.auth_key = Some(key))
+                .or_insert(DcOption {
+                    id: dc.id,
+                    ipv4,
+                    ipv6,
+                    auth_key: Some(key),
+                });
+        }
+        return;
+    }
+
+    if seen_addr_dcs.insert(dc.id) {
+        // First explicit address for `dc.id` replaces any `SessionData::default()` address
+        // so single-stack custom/IPv6-only DCs in `1..=5` never splice production IPs.
+        let mut next = DcOption {
+            id: dc.id,
+            ipv4,
+            ipv6,
+            auth_key: auth_key.or_else(|| dc_options.get(&dc.id).and_then(|prev| prev.auth_key)),
+        };
+        sync_ipv4_mapped_fallback(&mut next);
+        dc_options.insert(dc.id, next);
+    } else {
+        let entry = dc_options.entry(dc.id).or_insert(DcOption {
+            id: dc.id,
+            ipv4: unspec_v4,
+            ipv6: unspec_v6,
+            auth_key: None,
+        });
+        if has_v4 {
+            entry.ipv4 = ipv4;
+        }
+        if has_v6 && ipv6.ip().to_ipv4_mapped().is_none() {
+            entry.ipv6 = ipv6;
+        }
+        if auth_key.is_some() {
+            entry.auth_key = auth_key;
+        }
+        sync_ipv4_mapped_fallback(entry);
+    }
+}
+
 impl TdlSession {
     /// Reconstructs a [`TdlSession`] from a persisted [`SessionSnapshot`].
     pub fn from_snapshot(snapshot: SessionSnapshot) -> Self {
@@ -155,81 +236,7 @@ impl TdlSession {
         };
         let mut seen_addr_dcs: HashSet<i32> = HashSet::new();
         for dc in snapshot.dc_options {
-            if dc.id <= 0 {
-                continue;
-            }
-            let auth_key = dc
-                .auth_key_hex
-                .as_deref()
-                .and_then(crate::decode_hex_256)
-                .map(|k| *k);
-            let mut ipv4 = dc.ipv4;
-            let mut has_v4 = is_valid_v4(ipv4);
-            let mut ipv6 = dc.ipv6;
-            let has_v6 = is_valid_v6(ipv6);
-            if !has_v4
-                && has_v6
-                && let Some(v4_ip) = ipv6.ip().to_ipv4_mapped()
-            {
-                ipv4 = SocketAddrV4::new(v4_ip, ipv6.port());
-                has_v4 = true;
-            }
-            if !has_v4 {
-                ipv4 = SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, 0);
-            }
-            if !has_v6 {
-                ipv6 = SocketAddrV6::new(Ipv6Addr::UNSPECIFIED, 0, 0, 0);
-            }
-
-            if !has_v4 && !has_v6 {
-                // Key-only backup/tdata entry: preserve default DC endpoints while attaching key;
-                // drop dead keyless entries that have neither valid endpoints nor an auth key.
-                if let Some(key) = auth_key {
-                    data.dc_options
-                        .entry(dc.id)
-                        .and_modify(|existing| {
-                            existing.auth_key = Some(key);
-                        })
-                        .or_insert(DcOption {
-                            id: dc.id,
-                            ipv4,
-                            ipv6,
-                            auth_key: Some(key),
-                        });
-                }
-                continue;
-            }
-
-            if seen_addr_dcs.insert(dc.id) {
-                // First explicit address for `dc.id` replaces any `SessionData::default()` address
-                // so single-stack custom/IPv6-only DCs in `1..=5` never splice production IPs.
-                let mut next = DcOption {
-                    id: dc.id,
-                    ipv4,
-                    ipv6,
-                    auth_key: auth_key
-                        .or_else(|| data.dc_options.get(&dc.id).and_then(|prev| prev.auth_key)),
-                };
-                sync_ipv4_mapped_fallback(&mut next);
-                data.dc_options.insert(dc.id, next);
-            } else {
-                let entry = data.dc_options.entry(dc.id).or_insert(DcOption {
-                    id: dc.id,
-                    ipv4: SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, 0),
-                    ipv6: SocketAddrV6::new(Ipv6Addr::UNSPECIFIED, 0, 0, 0),
-                    auth_key: None,
-                });
-                if has_v4 {
-                    entry.ipv4 = ipv4;
-                }
-                if has_v6 && ipv6.ip().to_ipv4_mapped().is_none() {
-                    entry.ipv6 = ipv6;
-                }
-                if auth_key.is_some() {
-                    entry.auth_key = auth_key;
-                }
-                sync_ipv4_mapped_fallback(entry);
-            }
+            apply_snapshot_dc_option(&mut data.dc_options, &mut seen_addr_dcs, dc);
         }
         for p in snapshot.peers {
             let info = match p.kind {
