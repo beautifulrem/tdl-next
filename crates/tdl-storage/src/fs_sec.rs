@@ -230,7 +230,7 @@ pub(crate) fn verify_strict_existing_file_meta(
 }
 
 /// Verifies that an existing file is a non-symlink regular file and has no group/other permissions on Unix.
-pub fn verify_strict_existing_file(path: &Path) -> Result<(), StorageError> {
+pub(crate) fn verify_strict_existing_file(path: &Path) -> Result<(), StorageError> {
     verify_strict_existing_file_meta(path).map(|_| ())
 }
 
