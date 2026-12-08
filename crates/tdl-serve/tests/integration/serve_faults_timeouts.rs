@@ -197,7 +197,7 @@ async fn serve_slowloris_timeout_oversized_headers_client_drop_bounded_cache_and
         timeouts: ServeTimeouts {
             header_read_timeout: Duration::from_millis(150),
             chunk_fetch_timeout: Duration::from_secs(10),
-            idle_connection_timeout: Duration::from_millis(500),
+            idle_connection_timeout: Duration::from_millis(650),
             shutdown_grace_timeout: Duration::from_secs(2),
         },
         limits: ServeLimits {
@@ -222,7 +222,7 @@ async fn serve_slowloris_timeout_oversized_headers_client_drop_bounded_cache_and
         .expect("stored token");
     assert_eq!(stored.as_str(), token);
 
-    // 1. Slowloris partial header times out at header_read_timeout (150ms), before idle timeout (500ms)
+    // 1. Slowloris partial header times out at header_read_timeout (150ms), before idle timeout (650ms)
     let slow_started = std::time::Instant::now();
     let mut slow_sock = TcpStream::connect(addr).await.expect("connect");
     slow_sock
@@ -235,13 +235,13 @@ async fn serve_slowloris_timeout_oversized_headers_client_drop_bounded_cache_and
         .expect("slowloris timeout must fire within 2s");
     assert!(matches!(slow_res, Ok(0) | Err(_)), "expected socket close");
     assert!(
-        slow_started.elapsed() < Duration::from_millis(400),
+        slow_started.elapsed() < Duration::from_millis(450),
         "slowloris closed too late ({:?}); expected header_read_timeout (~150ms)",
         slow_started.elapsed()
     );
 
     // 1b. Idle keep-alive connection survives past header_read_timeout (150ms), serves a
-    //     second request, and only closes after idle_connection_timeout (500ms).
+    //     second request, and closes at 1x idle_connection_timeout (~650ms, not 2x).
     let mut idle_sock = TcpStream::connect(addr).await.expect("connect idle");
     let head_req =
         format!("HEAD / HTTP/1.1\r\nHost: {addr}\r\nAuthorization: Bearer {token}\r\n\r\n");
@@ -277,14 +277,15 @@ async fn serve_slowloris_timeout_oversized_headers_client_drop_bounded_cache_and
         .await
         .expect("idle timeout must close keep-alive socket within 2s");
     assert!(matches!(idle_res, Ok(0) | Err(_)), "expected idle close");
+    let idle_elapsed = idle_started.elapsed();
     assert!(
-        idle_started.elapsed() >= Duration::from_millis(400),
-        "keep-alive closed prematurely at {:?}; expected idle_connection_timeout (~500ms)",
-        idle_started.elapsed()
+        idle_elapsed >= Duration::from_millis(550) && idle_elapsed < Duration::from_millis(1050),
+        "keep-alive closed at {:?}; expected 1x idle_connection_timeout (~650ms, not 2x)",
+        idle_elapsed
     );
 
     // 1c. Slowloris partial second request on a reused keep-alive connection closes at
-    //     header_read_timeout (150ms), not idle_connection_timeout (500ms).
+    //     header_read_timeout (150ms), not idle_connection_timeout (650ms).
     let mut slow_ka = TcpStream::connect(addr).await.expect("connect slow ka");
     slow_ka
         .write_all(head_req.as_bytes())
@@ -306,9 +307,39 @@ async fn serve_slowloris_timeout_oversized_headers_client_drop_bounded_cache_and
         "expected slowloris keep-alive close"
     );
     assert!(
-        ka_slow_started.elapsed() < Duration::from_millis(400),
+        ka_slow_started.elapsed() < Duration::from_millis(450),
         "keep-alive slowloris closed too late ({:?}); expected header_read_timeout (~150ms)",
         ka_slow_started.elapsed()
+    );
+
+    // 1d. Pipelined Request 1 + partial Request 2 in one TCP write closes at header_read_timeout
+    //     (150ms), not idle_connection_timeout (650ms).
+    let mut pipe_sock = TcpStream::connect(addr).await.expect("connect pipelined");
+    let pipe_started = std::time::Instant::now();
+    pipe_sock
+        .write_all(
+            b"GET / HTTP/1.1\r\nHost: localhost\r\n\r\nGET / HTTP/1.1\r\nHost: localhost\r\n",
+        )
+        .await
+        .expect("write pipelined req1 + partial req2");
+    let n_pipe = pipe_sock.read(&mut resp_buf).await.expect("read resp1");
+    assert!(
+        n_pipe > 0
+            && std::str::from_utf8(&resp_buf[..n_pipe])
+                .expect("utf8 pipe resp1")
+                .starts_with("HTTP/1.1 401")
+    );
+    let pipe_close = tokio::time::timeout(Duration::from_secs(2), pipe_sock.read(&mut buf))
+        .await
+        .expect("pipelined partial request must time out within 2s");
+    assert!(
+        matches!(pipe_close, Ok(0) | Err(_)),
+        "expected pipelined slowloris close"
+    );
+    assert!(
+        pipe_started.elapsed() < Duration::from_millis(450),
+        "pipelined partial request closed too late ({:?}); expected header_read_timeout (~150ms)",
+        pipe_started.elapsed()
     );
 
     // 2. Oversized header rejected with 431

@@ -6,7 +6,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use bytes::Bytes;
 use http::{HeaderMap, Method, Request, Response, StatusCode, header};
-use hyper::body::Incoming;
+use hyper::body::{Body as _, Incoming};
 use hyper::server::conn::http1;
 use hyper::service::service_fn;
 use hyper_util::rt::TokioIo;
@@ -322,8 +322,10 @@ fn spawn_connection(
     let svc_activity = Arc::clone(&activity);
     let service = service_fn(move |req: Request<Incoming>| {
         let st = Arc::clone(&svc_state);
-        let act = Arc::clone(&svc_activity);
-        async move { Ok::<_, Infallible>(handle_request(req, st, act).await) }
+        // Mark the request active synchronously as soon as hyper parses the head so any
+        // immediate mid-message `poll_read` sees `active_requests > 0`.
+        let request_guard = svc_activity.begin_request();
+        async move { Ok::<_, Infallible>(handle_request(req, st, request_guard).await) }
     });
 
     // Disable hyper's built-in header_read_timeout because hyper arms it on keep-alive
@@ -361,10 +363,24 @@ fn spawn_connection(
 async fn handle_request(
     req: Request<Incoming>,
     state: Arc<ServerState>,
-    activity: Arc<ConnActivity>,
+    request_guard: ActiveRequestGuard,
 ) -> Response<ServeBody> {
-    let request_guard = activity.begin_request();
+    // `tdl-serve` only serves GET/HEAD and never consumes request bodies; close connections
+    // carrying unconsumed body bytes (RFC 9112 §9.6) so they never re-enter keep-alive idle.
+    let close_connection = !req.body().is_end_stream();
+    let mut resp = handle_request_inner(req, state, request_guard).await;
+    if close_connection {
+        resp.headers_mut()
+            .insert(header::CONNECTION, http::HeaderValue::from_static("close"));
+    }
+    resp
+}
 
+async fn handle_request_inner(
+    req: Request<Incoming>,
+    state: Arc<ServerState>,
+    request_guard: ActiveRequestGuard,
+) -> Response<ServeBody> {
     if exceeded_header_budget(&req, state.config.limits.max_header_bytes) {
         return plain_error_response(
             StatusCode::REQUEST_HEADER_FIELDS_TOO_LARGE,

@@ -35,13 +35,12 @@ impl ConnActivity {
     }
 
     fn end_request(&self) {
-        if self.active_requests.fetch_sub(1, Ordering::AcqRel) == 1 {
-            self.idle_epoch.fetch_add(1, Ordering::AcqRel);
-            if let Ok(mut guard) = self.read_waker.lock()
-                && let Some(waker) = guard.take()
-            {
-                waker.wake();
-            }
+        self.idle_epoch.fetch_add(1, Ordering::Release);
+        if self.active_requests.fetch_sub(1, Ordering::AcqRel) == 1
+            && let Ok(mut guard) = self.read_waker.lock()
+            && let Some(waker) = guard.take()
+        {
+            waker.wake();
         }
     }
 }
@@ -67,6 +66,11 @@ pub(crate) struct IdleTimeoutStream<S> {
     observed_request_seq: u64,
     observed_epoch: u64,
     was_active: bool,
+    /// Lightweight HTTP/1.1 header-boundary tracker over read bytes so pipelined
+    /// requests buffered inside hyper still arm `header_sleep` after Request 1 finishes.
+    in_header: bool,
+    line_end_state: u8,
+    completed_heads: u64,
 }
 
 impl<S> IdleTimeoutStream<S> {
@@ -87,6 +91,9 @@ impl<S> IdleTimeoutStream<S> {
             observed_request_seq: 0,
             observed_epoch: 0,
             was_active: false,
+            in_header: false,
+            line_end_state: 0,
+            completed_heads: 0,
         }
     }
 
@@ -99,11 +106,48 @@ impl<S> IdleTimeoutStream<S> {
         }
     }
 
-    fn clear_completed_request_header_timer(&mut self) {
+    fn feed_read_bytes(&mut self, bytes: &[u8]) {
+        for &b in bytes {
+            if !self.in_header {
+                if b == b'\r' || b == b'\n' {
+                    continue;
+                }
+                self.in_header = true;
+                self.line_end_state = 0;
+                continue;
+            }
+            match (self.line_end_state, b) {
+                (0, b'\n') => self.line_end_state = 1,
+                (1, b'\r') => self.line_end_state = 2,
+                (1, b'\n') | (2, b'\n') => {
+                    self.completed_heads = self.completed_heads.saturating_add(1);
+                    self.in_header = false;
+                    self.line_end_state = 0;
+                }
+                _ => self.line_end_state = 0,
+            }
+        }
+    }
+
+    fn has_pending_pipelined_headers(&self) -> bool {
+        self.in_header || self.completed_heads > self.observed_request_seq
+    }
+
+    /// Synchronize observed request/epoch state when transitioning out of a request.
+    /// Returns `true` when a transition occurred.
+    fn sync_completed_request(&mut self) -> bool {
+        let epoch = self.activity.idle_epoch.load(Ordering::Acquire);
         let req_seq = self.activity.request_seq.load(Ordering::Acquire);
-        if req_seq != self.observed_request_seq {
+        if self.was_active || epoch != self.observed_epoch || req_seq != self.observed_request_seq {
+            self.was_active = false;
+            self.observed_epoch = epoch;
             self.observed_request_seq = req_seq;
-            self.header_sleep = None;
+            self.header_sleep = self
+                .has_pending_pipelined_headers()
+                .then(|| Box::pin(tokio::time::sleep(self.header_timeout)));
+            true
+        } else {
+            false
         }
     }
 
@@ -130,7 +174,7 @@ impl<S: AsyncRead + Unpin> AsyncRead for IdleTimeoutStream<S> {
     ) -> Poll<io::Result<()>> {
         if self.activity.active_requests.load(Ordering::Acquire) > 0 {
             self.was_active = true;
-            self.clear_completed_request_header_timer();
+            self.observed_request_seq = self.activity.request_seq.load(Ordering::Acquire);
             self.header_sleep = None;
             if let Ok(mut guard) = self.activity.read_waker.lock() {
                 *guard = Some(cx.waker().clone());
@@ -141,18 +185,14 @@ impl<S: AsyncRead + Unpin> AsyncRead for IdleTimeoutStream<S> {
                 if let Poll::Ready(Ok(())) = &res
                     && buf.filled().len() > before
                 {
+                    self.feed_read_bytes(&buf.filled()[before..]);
                     self.reset_timer();
                 }
                 return res;
             }
         }
 
-        self.clear_completed_request_header_timer();
-        let epoch = self.activity.idle_epoch.load(Ordering::Acquire);
-        if self.was_active || epoch != self.observed_epoch {
-            self.was_active = false;
-            self.observed_epoch = epoch;
-            self.header_sleep = None;
+        if self.sync_completed_request() {
             self.reset_timer();
         }
 
@@ -180,6 +220,7 @@ impl<S: AsyncRead + Unpin> AsyncRead for IdleTimeoutStream<S> {
         if let Poll::Ready(Ok(())) = &res
             && buf.filled().len() > before
         {
+            self.feed_read_bytes(&buf.filled()[before..]);
             self.reset_timer();
             if self.activity.active_requests.load(Ordering::Acquire) == 0 {
                 let header_timeout = self.header_timeout;
@@ -201,11 +242,14 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for IdleTimeoutStream<S> {
         match &res {
             Poll::Ready(Ok(n)) if *n > 0 => {
                 self.write_sleep = None;
-                self.clear_completed_request_header_timer();
                 self.reset_timer();
-                // Keep `self.sleep` registered when idle so hyper's `is_read_blocked()`
-                // fast-path after response flush still wakes on `idle_connection_timeout`.
+                // Keep timers synchronized and registered when idle so hyper's `is_read_blocked()`
+                // fast-path after response flush wakes at 1x timeout rather than re-arming.
                 if self.activity.active_requests.load(Ordering::Acquire) == 0 {
+                    self.sync_completed_request();
+                    if let Some(header_sleep) = self.header_sleep.as_mut() {
+                        let _ = header_sleep.as_mut().poll(cx);
+                    }
                     let _ = self.sleep.as_mut().poll(cx);
                 }
             }
@@ -325,5 +369,82 @@ mod tests {
             }
         };
         assert_eq!(err.kind(), io::ErrorKind::TimedOut);
+    }
+
+    #[tokio::test]
+    async fn keep_alive_idle_expires_in_single_timeout_after_write() {
+        let (stream, mut peer) = tokio::io::duplex(64);
+        let activity = ConnActivity::new();
+        let mut stream = IdleTimeoutStream::new(
+            stream,
+            Duration::from_millis(80),
+            Duration::from_millis(200),
+            Arc::clone(&activity),
+        );
+
+        peer.write_all(b"HEAD / HTTP/1.1\r\n\r\n")
+            .await
+            .expect("write req1");
+        let mut buf = [0u8; 64];
+        assert!(stream.read(&mut buf).await.expect("read req1") > 0);
+        {
+            let _guard = activity.begin_request();
+        }
+        stream
+            .write_all(b"HTTP/1.1 200 OK\r\n\r\n")
+            .await
+            .expect("write resp1");
+
+        let started = Instant::now();
+        let err = tokio::time::timeout(Duration::from_secs(2), stream.read(&mut buf))
+            .await
+            .expect("idle timeout should fire")
+            .expect_err("expected idle timeout");
+        assert_eq!(err.kind(), io::ErrorKind::TimedOut);
+        assert!(
+            started.elapsed() >= Duration::from_millis(150)
+                && started.elapsed() < Duration::from_millis(360),
+            "expected ~1x idle timeout (200ms), got {:?}",
+            started.elapsed()
+        );
+    }
+
+    #[tokio::test]
+    async fn pipelined_partial_second_request_arms_header_timeout() {
+        let (stream, mut peer) = tokio::io::duplex(128);
+        let activity = ConnActivity::new();
+        let mut stream = IdleTimeoutStream::new(
+            stream,
+            Duration::from_millis(80),
+            Duration::from_millis(500),
+            Arc::clone(&activity),
+        );
+
+        peer.write_all(
+            b"GET / HTTP/1.1\r\nHost: localhost\r\n\r\nGET / HTTP/1.1\r\nHost: localhost\r\n",
+        )
+        .await
+        .expect("write pipelined");
+        let mut buf = [0u8; 128];
+        assert!(stream.read(&mut buf).await.expect("read pipelined") > 0);
+        {
+            let _guard = activity.begin_request();
+        }
+        stream
+            .write_all(b"HTTP/1.1 401 Unauthorized\r\n\r\n")
+            .await
+            .expect("write resp1");
+
+        let started = Instant::now();
+        let err = tokio::time::timeout(Duration::from_secs(2), stream.read(&mut buf))
+            .await
+            .expect("pipelined header timeout should fire")
+            .expect_err("expected header timeout");
+        assert_eq!(err.kind(), io::ErrorKind::TimedOut);
+        assert!(
+            started.elapsed() < Duration::from_millis(300),
+            "expected header_timeout (~80ms), not idle_timeout (500ms); got {:?}",
+            started.elapsed()
+        );
     }
 }
