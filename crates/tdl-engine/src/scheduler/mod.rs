@@ -338,6 +338,12 @@ impl TransferKernel {
 
         match outcome {
             Ok(finalized) => {
+                // Deliver the finalized byte counts (unknown-size EOF or post-refresh size
+                // changes) while the task is still Running so subscribers observe the exact
+                // total before `TaskStateChanged { to: Completed }` arrives.
+                let mut pre_complete = finalized.final_progress.clone();
+                pre_complete.state = TransferState::Running;
+                self.pool.bus().emit_progress(pre_complete, true);
                 if let Err(err) = self
                     .persist_transition(
                         task_id,

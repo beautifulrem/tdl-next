@@ -221,8 +221,12 @@ impl InlineProgressState {
         if let Some(snap) = self.tasks.get_mut(&task_id) {
             snap.state = to;
             snap.updated_at_ms = at_ms;
-            if to == TransferState::Completed && snap.total_bytes > 0 {
-                snap.bytes_done = snap.total_bytes;
+            if to == TransferState::Completed {
+                if snap.total_bytes > 0 {
+                    snap.bytes_done = snap.total_bytes;
+                } else if snap.bytes_done > 0 {
+                    snap.total_bytes = snap.bytes_done;
+                }
             }
             if to != TransferState::Running {
                 snap.bytes_per_sec = 0;
@@ -236,7 +240,10 @@ impl InlineProgressState {
             .unwrap_or_else(|| task_id.to_string());
         match to {
             TransferState::Completed => {
-                let bytes = self.tasks.get(&task_id).map(|t| t.total_bytes).unwrap_or(0);
+                let bytes = self
+                    .tasks
+                    .get(&task_id)
+                    .map_or(0, |t| t.total_bytes.max(t.bytes_done));
                 Some(LogLine::new(
                     LogKind::Done,
                     name,
@@ -310,5 +317,55 @@ mod tests {
         // a different (dc, kind) pair is independent and still prints.
         let other = state.apply_event(rate_limit_event(2, 5), false);
         assert!(other.is_some(), "other DC must print its own notice");
+    }
+
+    #[test]
+    fn completed_unknown_size_task_logs_observed_bytes_not_zero() {
+        let mut state = InlineProgressState::default();
+        let tid = TransferId::new();
+        state.apply_event(
+            EngineEvent::TaskAdded {
+                task_id: tid,
+                namespace: tdl_core::Namespace::default(),
+                kind: tdl_core::TransferKind::Download,
+                total_bytes: 0,
+                destination: Some(std::path::PathBuf::from("stream.bin")),
+            },
+            false,
+        );
+        state.apply_event(
+            EngineEvent::TransferProgress(TaskProgressSnapshot {
+                task_id: tid,
+                namespace: tdl_core::Namespace::default(),
+                kind: tdl_core::TransferKind::Download,
+                state: TransferState::Running,
+                bytes_done: 4096,
+                total_bytes: 0,
+                chunks_done: 1,
+                total_chunks: 1,
+                bytes_per_sec: 4096,
+                eta_seconds: None,
+                active_workers: 1,
+                target_workers: 1,
+                updated_at_ms: 100,
+            }),
+            false,
+        );
+
+        let log = state
+            .apply_event(
+                EngineEvent::TaskStateChanged {
+                    task_id: tid,
+                    from: Some(TransferState::Running),
+                    to: TransferState::Completed,
+                    reason: None,
+                    at_ms: 200,
+                },
+                false,
+            )
+            .expect("completed task must emit done log");
+        assert_eq!(log.kind, LogKind::Done);
+        assert_eq!(log.detail.as_deref(), Some("4.00 KB"));
+        assert_eq!(state.tasks[&tid].total_bytes, 4096);
     }
 }

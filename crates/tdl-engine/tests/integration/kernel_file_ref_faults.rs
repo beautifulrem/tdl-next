@@ -335,6 +335,7 @@ async fn fault_injection_flood_migrate_cdn_partial_tamper_and_tcp_drop() {
             f.tamper_cdn_offsets.clear();
         })
         .await;
+    let mut rx_unknown = engine.subscribe();
     let res4 = engine
         .run_download(
             download_request(
@@ -355,6 +356,29 @@ async fn fault_injection_flood_migrate_cdn_partial_tamper_and_tcp_drop() {
     assert_eq!(
         Sha256::digest(std::fs::read(&res4.destination).expect("read")),
         Sha256::digest(&p4)
+    );
+    let mut total_at_completed = None;
+    let mut last_total = 0u64;
+    while let Ok(ev) = rx_unknown.try_recv() {
+        match ev {
+            EngineEvent::TransferProgress(snap) if snap.task_id == res4.task_id => {
+                last_total = snap.total_bytes;
+            }
+            EngineEvent::TaskStateChanged {
+                task_id,
+                to: TransferState::Completed,
+                ..
+            } if task_id == res4.task_id => {
+                total_at_completed = Some(last_total);
+                break;
+            }
+            _ => {}
+        }
+    }
+    assert_eq!(
+        total_at_completed,
+        Some(p4.len() as u64),
+        "unknown-size download must publish finalized total_bytes before TaskStateChanged(Completed)"
     );
 
     engine.shutdown().await.expect("shutdown");
