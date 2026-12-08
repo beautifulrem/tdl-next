@@ -90,7 +90,9 @@ jobs:
             tests/e2e/run_e2e.sh
             benches/rust_baseline/run_benchmarks.sh
           )
-          bash -n "${SH_SCRIPTS[@]}"
+          for script in "${SH_SCRIPTS[@]}"; do
+            bash -n "$script"
+          done
           sh -n scripts/install.sh
           shellcheck "${SH_SCRIPTS[@]}"
           pwsh -NoProfile -Command - <<'PS1'
