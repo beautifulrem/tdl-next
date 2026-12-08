@@ -265,11 +265,12 @@ pub(crate) fn enforce_db_sidecar_permissions(db_path: &Path) -> Result<(), Stora
     Ok(())
 }
 
-/// Rejects symlinks on `db_path` and its `-wal` / `-shm` sidecar files before opening SQLite.
-pub(crate) fn reject_db_symlinks(db_path: &Path) -> Result<(), StorageError> {
-    reject_symlink_entry(db_path)?;
-    reject_symlink_entry(&sidecar_path(db_path, "-wal"))?;
-    reject_symlink_entry(&sidecar_path(db_path, "-shm"))?;
+/// Validates `db_path` and its `-wal` / `-shm` sidecar files name regular non-symlink files
+/// before opening SQLite (preventing symlink traversal or blocking on FIFO sidecars).
+pub(crate) fn validate_db_paths(db_path: &Path) -> Result<(), StorageError> {
+    validate_file_target_path(db_path)?;
+    validate_file_target_path(&sidecar_path(db_path, "-wal"))?;
+    validate_file_target_path(&sidecar_path(db_path, "-shm"))?;
     Ok(())
 }
 
@@ -560,6 +561,24 @@ mod tests {
         assert!(
             !missing_parent.exists(),
             "parent directory must not be created when target path is invalid"
+        );
+
+        // validate_db_paths rejects directory/non-regular DB or WAL/SHM sidecar entries,
+        // and open_writer_connection rejects invalid DB targets before creating parents.
+        let db_with_dir_wal = tmp.path().join("app.sqlite");
+        std::fs::create_dir(sidecar_path(&db_with_dir_wal, "-wal")).expect("mkdir -wal");
+        assert!(matches!(
+            validate_db_paths(&db_with_dir_wal),
+            Err(StorageError::UnsafePath(_))
+        ));
+        let bad_db = PathBuf::from(format!("{}/", missing_parent.join("app.sqlite").display()));
+        assert!(matches!(
+            crate::migrations::open_writer_connection(&bad_db, 0),
+            Err(StorageError::UnsafePath(_))
+        ));
+        assert!(
+            !missing_parent.exists(),
+            "open_writer_connection must not create parent dir for invalid DB path"
         );
     }
 }

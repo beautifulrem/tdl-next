@@ -4,7 +4,9 @@ use std::time::Duration;
 use rusqlite::{Connection, ErrorCode, OpenFlags, params};
 
 use crate::error::StorageError;
-use crate::fs_sec::{enforce_db_sidecar_permissions, ensure_secure_dir, reject_db_symlinks};
+use crate::fs_sec::{
+    enforce_db_sidecar_permissions, ensure_secure_dir, validate_db_paths, validate_file_target_path,
+};
 
 /// Latest schema migration version applied when opening storage.
 pub const LATEST_SCHEMA_VERSION: u32 = 3;
@@ -80,8 +82,9 @@ pub(crate) fn open_writer_connection(
     db_path: &Path,
     now_ms: i64,
 ) -> Result<Connection, StorageError> {
+    validate_file_target_path(db_path)?;
     ensure_secure_dir(crate::fs_sec::parent_dir_or_dot(db_path)?)?;
-    reject_db_symlinks(db_path)?;
+    validate_db_paths(db_path)?;
 
     let flags = OpenFlags::SQLITE_OPEN_READ_WRITE
         | OpenFlags::SQLITE_OPEN_CREATE
@@ -130,7 +133,7 @@ fn open_with_busy_retry(
 
 /// Opens a read-only WAL SQLite connection (`SQLITE_OPEN_READ_ONLY | SQLITE_OPEN_NO_MUTEX`).
 pub(crate) fn open_reader_connection(db_path: &Path) -> Result<Connection, StorageError> {
-    reject_db_symlinks(db_path)?;
+    validate_db_paths(db_path)?;
     let flags = OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX;
 
     open_with_busy_retry(db_path, flags, |conn| configure_reader_pragmas(conn))
