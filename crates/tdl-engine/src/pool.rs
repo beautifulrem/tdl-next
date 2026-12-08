@@ -257,6 +257,15 @@ impl DcPoolCoordinator {
         })
     }
 
+    #[cfg(test)]
+    pub(crate) fn small_queue_in_flight(&self) -> usize {
+        *self
+            .small_queue_gate
+            .in_flight
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
     /// Waits for any active DC flood cooldown and acquires an isolated [`LaneLease`],
     /// preserving raw [`ProtocolError`]s from `MediaPool::acquire_lane` (such as
     /// `DcFloodWait` from `auth.exportAuthorization` / `auth.importAuthorization`).

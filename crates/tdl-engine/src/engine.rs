@@ -24,6 +24,8 @@ use crate::transfer_lock::{
     ExclusiveTransferLock, transfer_lock_path, try_exclusive_transfer_lock,
 };
 mod services;
+#[cfg(test)]
+mod tests;
 mod transfers;
 
 pub(crate) use transfers::{DestCollisionKey, dest_collision_key};

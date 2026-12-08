@@ -1,0 +1,442 @@
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::Duration;
+
+use tdl_core::{
+    AppConfig, MediaDescriptor, Namespace, OriginRef, TransferId, TransferKind, TransferState,
+    TransferTask,
+};
+use tdl_protocol::{FileLocation, MediaPool, MtprotoBackend};
+use tdl_storage::{SecretBackendMode, SecretStore, StorageHandle, StorageOptions};
+use tdl_testkit::{InMemBackend, MockTelegramCluster};
+use tempfile::tempdir;
+
+use crate::{EngineConfig, EngineError, EngineHandle, KernelDownloadRequest};
+
+async fn open_in_mem_engine(data_dir: &Path, app: AppConfig) -> EngineHandle {
+    let storage = StorageHandle::open(StorageOptions::in_data_dir(data_dir))
+        .await
+        .expect("open storage");
+    let secrets =
+        SecretStore::open(data_dir, SecretBackendMode::EncryptedFileOnly).expect("open secrets");
+    let cfg = EngineConfig::from_app_config(AppConfig {
+        data_dir: data_dir.to_path_buf(),
+        ..app
+    })
+    .expect("engine config");
+    let mock = Arc::new(InMemBackend::new(1));
+    EngineHandle::open(
+        cfg,
+        storage,
+        secrets,
+        Arc::clone(&mock) as Arc<dyn MtprotoBackend>,
+        mock as Arc<dyn MediaPool>,
+    )
+    .await
+    .expect("open engine")
+}
+
+fn download_req(
+    task_id: TransferId,
+    base_dir: PathBuf,
+    file_name: &str,
+    size: u64,
+    loc: FileLocation,
+) -> KernelDownloadRequest {
+    KernelDownloadRequest {
+        task_id: Some(task_id),
+        namespace: Namespace::default(),
+        media: MediaDescriptor {
+            file_name: Some(file_name.to_string()),
+            mime_type: Some("application/octet-stream".to_string()),
+            size: Some(size),
+            location: loc,
+            origin: OriginRef::Unknown,
+        },
+        base_dir,
+        relative_path: PathBuf::from(file_name),
+        create_base_dir: true,
+        overwrite: true,
+        restart: false,
+        pause_on_cancel: false,
+        takeout: None,
+    }
+}
+
+async fn wait_until(mut cond: impl FnMut() -> bool, what: &str) {
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while !cond() {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .unwrap_or_else(|_| panic!("timed out waiting for {what}"));
+}
+
+#[tokio::test]
+async fn unclaimed_transfer_cancel_does_not_mutate_foreign_or_active_tasks() {
+    let tmp = tempdir().expect("tempdir");
+    let data_dir = tmp.path().join("state");
+    let engine = open_in_mem_engine(&data_dir, AppConfig::default()).await;
+    let payload = MockTelegramCluster::deterministic_bytes(64 * 1024, 0xA9);
+    let loc = FileLocation::Document {
+        dc_id: 1,
+        id: 9114,
+        access_hash: 1,
+        file_reference: vec![1, 2, 3],
+        thumb_size: None,
+    };
+
+    let dl_dir = tmp.path().join("unclaimed_dl");
+    std::fs::create_dir_all(&dl_dir).expect("mkdir");
+
+    // Hold an exclusive transfer lock so `run_download` registers in `active_tasks`
+    // and deterministically blocks BEFORE `init_or_resume_download_task` claims the row.
+    let lock_path = engine
+        .storage()
+        .db_path()
+        .with_file_name("tdln.transfer.lock");
+    let lock_file = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(&lock_path)
+        .expect("open lock file");
+    lock_file.try_lock().expect("acquire exclusive lock");
+
+    // 1. Persisted active (`Running`) row with live `.part` (e.g. another process).
+    let active_id = TransferId::new();
+    let active_paths =
+        crate::resolve_download_paths(&dl_dir, Path::new("active.bin"), active_id, true)
+            .expect("active paths");
+    std::fs::write(active_paths.part_path.as_path(), &payload[..4096]).expect("write active part");
+    let mut active_task = TransferTask::new(
+        Namespace::default(),
+        TransferKind::Download,
+        payload.len() as u64,
+        100,
+    );
+    active_task.id = active_id;
+    active_task.state = TransferState::Running;
+    active_task.destination = Some(active_paths.final_path.as_path().to_path_buf());
+    active_task.staging_path = Some(active_paths.part_path.as_path().to_path_buf());
+    engine
+        .storage()
+        .upsert_task(&active_task)
+        .await
+        .expect("seed active");
+
+    // 1a. Caller cancel token firing before claim must leave row Running and `.part` intact.
+    let c1 = engine.cancel_token().child_token();
+    let req1 = download_req(
+        active_id,
+        dl_dir.clone(),
+        "active.bin",
+        payload.len() as u64,
+        loc.clone(),
+    );
+    let h1 = tokio::spawn({
+        let eng = engine.clone();
+        let tok = c1.clone();
+        async move { eng.run_download(req1, tok).await }
+    });
+    wait_until(
+        || engine.is_task_active_in_process(active_id),
+        "h1 active_tasks registration",
+    )
+    .await;
+    c1.cancel();
+    assert!(matches!(
+        h1.await.expect("join1"),
+        Err(EngineError::Canceled)
+    ));
+    assert_eq!(
+        engine
+            .get_task(active_id)
+            .await
+            .expect("get1")
+            .expect("row1")
+            .state,
+        TransferState::Running
+    );
+    assert!(active_paths.part_path.as_path().exists());
+
+    // 1b. Concurrent `cancel_task(active_id)` setting `force_cancel_terminal` before claim
+    //     must ALSO refuse to cancel the persisted active row or unlink its `.part`.
+    let req2 = download_req(
+        active_id,
+        dl_dir.clone(),
+        "active.bin",
+        payload.len() as u64,
+        loc.clone(),
+    );
+    let h2 = tokio::spawn({
+        let eng = engine.clone();
+        async move { eng.run_download(req2, eng.cancel_token()).await }
+    });
+    wait_until(
+        || engine.is_task_active_in_process(active_id),
+        "h2 active_tasks registration",
+    )
+    .await;
+    engine
+        .cancel_task(active_id)
+        .await
+        .expect("cancel_task returns Ok when signaling registered runner");
+    assert!(matches!(
+        h2.await.expect("join2"),
+        Err(EngineError::Canceled)
+    ));
+    assert_eq!(
+        engine
+            .get_task(active_id)
+            .await
+            .expect("get2")
+            .expect("row2")
+            .state,
+        TransferState::Running,
+        "unclaimed forced cancel must not mutate a persisted active row"
+    );
+    assert!(
+        active_paths.part_path.as_path().exists(),
+        "unclaimed forced cancel must not unlink another process's active .part"
+    );
+
+    // 2. Idle `Queued` row blocked on lock:
+    //    - explicit `pause_task` settles `Queued -> Paused` while keeping `.part`.
+    //    - caller cancel (even with pause_on_cancel=false) leaves it Paused and keeps `.part`.
+    //    - explicit `cancel_task` transitions idle `Paused -> Canceled` and removes `.part`.
+    let paused_id = TransferId::new();
+    let paused_paths =
+        crate::resolve_download_paths(&dl_dir, Path::new("paused.bin"), paused_id, true)
+            .expect("paused paths");
+    std::fs::write(paused_paths.part_path.as_path(), &payload[..4096]).expect("write paused part");
+    let mut paused_task = TransferTask::new(
+        Namespace::default(),
+        TransferKind::Download,
+        payload.len() as u64,
+        100,
+    );
+    paused_task.id = paused_id;
+    paused_task.state = TransferState::Queued;
+    paused_task.destination = Some(paused_paths.final_path.as_path().to_path_buf());
+    paused_task.staging_path = Some(paused_paths.part_path.as_path().to_path_buf());
+    engine
+        .storage()
+        .upsert_task(&paused_task)
+        .await
+        .expect("seed queued");
+
+    let req_pause = download_req(
+        paused_id,
+        dl_dir.clone(),
+        "paused.bin",
+        payload.len() as u64,
+        loc.clone(),
+    );
+    let h_pause = tokio::spawn({
+        let eng = engine.clone();
+        async move { eng.run_download(req_pause, eng.cancel_token()).await }
+    });
+    wait_until(
+        || engine.is_task_active_in_process(paused_id),
+        "h_pause active_tasks registration",
+    )
+    .await;
+    engine
+        .pause_task(paused_id)
+        .await
+        .expect("explicit pause_task on blocked idle queued task");
+    assert!(matches!(
+        h_pause.await.expect("join_pause"),
+        Err(EngineError::Canceled)
+    ));
+    assert_eq!(
+        engine
+            .get_task(paused_id)
+            .await
+            .expect("get_pause")
+            .expect("row_pause")
+            .state,
+        TransferState::Paused,
+        "explicit pause_task on blocked idle Queued task must settle to Paused"
+    );
+    assert!(paused_paths.part_path.as_path().exists());
+
+    let c3 = engine.cancel_token().child_token();
+    let req3 = download_req(
+        paused_id,
+        dl_dir.clone(),
+        "paused.bin",
+        payload.len() as u64,
+        loc.clone(),
+    );
+    let h3 = tokio::spawn({
+        let eng = engine.clone();
+        let tok = c3.clone();
+        async move { eng.run_download(req3, tok).await }
+    });
+    wait_until(
+        || engine.is_task_active_in_process(paused_id),
+        "h3 active_tasks registration",
+    )
+    .await;
+    c3.cancel();
+    assert!(matches!(
+        h3.await.expect("join3"),
+        Err(EngineError::Canceled)
+    ));
+    assert_eq!(
+        engine
+            .get_task(paused_id)
+            .await
+            .expect("get3")
+            .expect("row3")
+            .state,
+        TransferState::Paused,
+        "unclaimed caller cancel must not turn an idle Paused task into Canceled"
+    );
+    assert!(paused_paths.part_path.as_path().exists());
+
+    let req4 = download_req(paused_id, dl_dir, "paused.bin", payload.len() as u64, loc);
+    let h4 = tokio::spawn({
+        let eng = engine.clone();
+        async move { eng.run_download(req4, eng.cancel_token()).await }
+    });
+    wait_until(
+        || engine.is_task_active_in_process(paused_id),
+        "h4 active_tasks registration",
+    )
+    .await;
+    engine
+        .cancel_task(paused_id)
+        .await
+        .expect("explicit cancel_task on blocked idle paused task");
+    assert!(matches!(
+        h4.await.expect("join4"),
+        Err(EngineError::Canceled)
+    ));
+    assert_eq!(
+        engine
+            .get_task(paused_id)
+            .await
+            .expect("get4")
+            .expect("row4")
+            .state,
+        TransferState::Canceled,
+        "explicit cancel_task on genuinely idle Paused task must still cancel it"
+    );
+    assert!(
+        !paused_paths.part_path.as_path().exists(),
+        "explicit cancel_task on idle Paused task must remove its .part"
+    );
+
+    let _ = lock_file.unlock();
+    drop(lock_file);
+    engine.shutdown().await.expect("shutdown");
+}
+
+#[tokio::test]
+async fn canceled_slot_waiter_does_not_cancel_or_unlink_concurrently_claimed_task() {
+    let tmp = tempdir().expect("tempdir");
+    let data_dir = tmp.path().join("state");
+    let engine = open_in_mem_engine(
+        &data_dir,
+        AppConfig {
+            limit: 1,
+            threads: 1,
+            ..AppConfig::default()
+        },
+    )
+    .await;
+    let payload = MockTelegramCluster::deterministic_bytes(64 * 1024, 0xD4);
+    let loc = FileLocation::Document {
+        dc_id: 1,
+        id: 9117,
+        access_hash: 1,
+        file_reference: vec![1, 2, 3],
+        thumb_size: None,
+    };
+
+    let dl_dir = tmp.path().join("slot_race");
+    std::fs::create_dir_all(&dl_dir).expect("mkdir");
+
+    // Deterministically occupy the sole global task slot (limit = 1).
+    let slot_guard = engine
+        .pool()
+        .acquire_task_slot(Some(payload.len() as u64), &engine.cancel_token())
+        .await
+        .expect("hold sole global task slot");
+    assert_eq!(engine.pool().small_queue_in_flight(), 1);
+
+    // Seed an idle Paused task `target_id` with a `.part` file.
+    let target_id = TransferId::new();
+    let target_paths =
+        crate::resolve_download_paths(&dl_dir, Path::new("target.bin"), target_id, true)
+            .expect("target paths");
+    std::fs::write(target_paths.part_path.as_path(), &payload[..4096]).expect("write part");
+    let mut target_row = TransferTask::new(
+        Namespace::default(),
+        TransferKind::Download,
+        payload.len() as u64,
+        100,
+    );
+    target_row.id = target_id;
+    target_row.state = TransferState::Paused;
+    target_row.destination = Some(target_paths.final_path.as_path().to_path_buf());
+    target_row.staging_path = Some(target_paths.part_path.as_path().to_path_buf());
+    engine
+        .storage()
+        .upsert_task(&target_row)
+        .await
+        .expect("seed target");
+
+    // Start `waiter` for `target_id` with `pause_on_cancel = false`; it passes precheck,
+    // acquires its small-queue gate permit, and blocks on `global_task_sem` BEFORE claiming.
+    let waiter_cancel = engine.cancel_token().child_token();
+    let waiter_req = download_req(target_id, dl_dir, "target.bin", payload.len() as u64, loc);
+    let waiter = tokio::spawn({
+        let eng = engine.clone();
+        let tok = waiter_cancel.clone();
+        async move { eng.run_download(waiter_req, tok).await }
+    });
+    wait_until(
+        || engine.pool().small_queue_in_flight() >= 2,
+        "waiter reaching global task slot queue",
+    )
+    .await;
+
+    // Simulate another process atomically claiming `target_id` into Running while `waiter` waits
+    // for a slot, then cancel `waiter`.
+    let mut external_claim = target_row.clone();
+    external_claim.state = TransferState::Running;
+    engine
+        .storage()
+        .upsert_task(&external_claim)
+        .await
+        .expect("external claim running");
+
+    waiter_cancel.cancel();
+    assert!(matches!(
+        waiter.await.expect("join waiter"),
+        Err(EngineError::Canceled)
+    ));
+    assert_eq!(
+        engine
+            .get_task(target_id)
+            .await
+            .expect("get target")
+            .expect("target row")
+            .state,
+        TransferState::Running,
+        "canceled slot-waiter must not mutate another process's Running task"
+    );
+    assert!(
+        target_paths.part_path.as_path().exists(),
+        "canceled slot-waiter must not unlink another process's active .part"
+    );
+
+    drop(slot_guard);
+    engine.shutdown().await.expect("shutdown");
+}
