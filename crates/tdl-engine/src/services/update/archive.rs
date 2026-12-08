@@ -270,10 +270,12 @@ fn copy_bounded<R: Read>(
     let mut buf = [0u8; 64 * 1024];
     let mut total: u64 = 0;
     loop {
-        let n = limited.read(&mut buf)?;
-        if n == 0 {
-            break;
-        }
+        let n = match limited.read(&mut buf) {
+            Ok(0) => break,
+            Ok(n) => n,
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e.into()),
+        };
         total = total.saturating_add(n as u64);
         if total > max_bytes {
             return Err(EngineError::Integrity(format!(
@@ -308,9 +310,9 @@ pub(super) fn swap_executable_atomically(
         let mut old_os = target.as_os_str().to_os_string();
         old_os.push(".old");
         let old_path = PathBuf::from(old_os);
-        let _ = std::fs::remove_file(&old_path);
         let staged_path = staged.into_temp_path();
         let moved_old = if target.exists() {
+            let _ = std::fs::remove_file(&old_path);
             std::fs::rename(target, &old_path)
                 .map_err(|e| EngineError::from_io_with_path(target.display().to_string(), e))?;
             true

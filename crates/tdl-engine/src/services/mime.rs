@@ -12,12 +12,12 @@ pub fn sniff_file_prefix(path: &Path) -> Result<Vec<u8>, EngineError> {
     let mut buf = vec![0u8; SNIFF_LIMIT];
     let mut total = 0usize;
     while total < SNIFF_LIMIT {
-        let n = file
-            .read(&mut buf[total..])
-            .map_err(|e| EngineError::from_io_with_path(&p_str, e))?;
-        if n == 0 {
-            break;
-        }
+        let n = match file.read(&mut buf[total..]) {
+            Ok(0) => break,
+            Ok(n) => n,
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(EngineError::from_io_with_path(&p_str, e)),
+        };
         total += n;
     }
     buf.truncate(total);
