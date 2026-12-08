@@ -252,6 +252,16 @@ fn rejects_port_and_userinfo_in_http_message_and_peer_links() {
         "user@telegram.dog/durov/42",
         "https://user:pass@t.me:8443/durov",
         "https://t.me:443/durov",
+        "https:///t.me:443/durov/42",
+        "http:///t.me:80/durov/42",
+        "https:///@t.me/durov/42",
+        "https://\\t.me:443/durov/42",
+        "/t.me/durov/42",
+        "/t.me:443/durov/42",
+        "//t.me/durov/42",
+        "\\t.me/durov/42",
+        "https://t.me/du\trov/42",
+        "https://t.me/du\nrov/42",
     ] {
         assert!(
             parse_link(bad).is_err(),

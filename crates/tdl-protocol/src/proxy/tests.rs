@@ -149,10 +149,17 @@ fn rejects_empty_host_proxy_urls() {
         "socks5:///foo",
         "socks5h://",
         "socks5h://:1080",
+        "http:///proxy.example:80",
+        "http:/proxy.example:80",
+        "http:proxy.example:80",
+        "http://\\proxy.example:80",
+        "http://proxy.example:\t80",
+        "https:///proxy.example:443",
+        "http://proxy.example:8\n0",
     ] {
         assert!(
             ProxyConfig::from_url(bad).is_err(),
-            "expected empty-host proxy URL '{bad}' to be rejected"
+            "expected malformed proxy URL '{bad}' to be rejected"
         );
     }
 }

@@ -85,6 +85,11 @@ fn normalize_and_parse_url(input: &str, empty_msg: &str) -> Result<(String, Url)
     if trimmed.is_empty() {
         return Err(ProtocolError::InvalidLink(empty_msg.to_string()));
     }
+    if trimmed.bytes().any(|b| b.is_ascii_control()) {
+        return Err(ProtocolError::InvalidLink(format!(
+            "control characters not allowed in Telegram URL '{input}'"
+        )));
+    }
     let normalized = if has_explicit_scheme(trimmed) {
         trimmed.to_string()
     } else {
@@ -100,10 +105,17 @@ fn reject_port_or_userinfo(
     authority_source: &str,
     raw: &str,
 ) -> Result<(), ProtocolError> {
-    let raw_authority = authority_source
-        .split_once("://")
-        .map(|(_, rest)| rest.split(['/', '?', '#', '\\']).next().unwrap_or_default())
-        .unwrap_or_default();
+    let Some((_, rest)) = authority_source.split_once("://") else {
+        return Err(ProtocolError::InvalidLink(format!(
+            "malformed Telegram URL '{raw}'"
+        )));
+    };
+    let raw_authority = rest.split(['/', '?', '#', '\\']).next().unwrap_or_default();
+    if raw_authority.is_empty() {
+        return Err(ProtocolError::InvalidLink(format!(
+            "malformed Telegram URL '{raw}'"
+        )));
+    }
     let has_raw_userinfo = raw_authority.contains('@');
     let raw_host_port = raw_authority
         .rsplit_once('@')

@@ -116,6 +116,21 @@ impl ProxyConfig {
         {
             return Ok(Self::Direct);
         }
+        if trimmed.bytes().any(|b| b.is_ascii_control()) {
+            return Err(ProtocolError::ProxyError(
+                "invalid proxy URL: control characters are not allowed".to_string(),
+            ));
+        }
+        let Some((_, after_scheme)) = trimmed.split_once("://") else {
+            return Err(ProtocolError::ProxyError(
+                "invalid proxy URL: missing '://' authority separator".to_string(),
+            ));
+        };
+        if after_scheme.is_empty() || after_scheme.starts_with(['/', '\\']) {
+            return Err(ProtocolError::ProxyError(
+                "invalid proxy URL: empty authority after '://'".to_string(),
+            ));
+        }
         let parsed = Url::parse(trimmed)
             .map_err(|e| ProtocolError::ProxyError(format!("invalid proxy URL: {e}")))?;
 
