@@ -267,7 +267,6 @@ async fn run_fault_file_ref(
             file_id: 53_003,
             file_name: "ref.bin".into(),
             dc_id: 1,
-            file_ref: b"fresh_ref".to_vec(),
         })
         .await;
     cluster
