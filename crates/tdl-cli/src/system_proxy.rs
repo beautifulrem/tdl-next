@@ -346,15 +346,18 @@ fn parse_scutil(out: &str) -> Vec<String> {
         if value(&format!("{prefix}Enable")).as_deref() != Some("1") {
             continue;
         }
-        let (Some(host), Some(port)) = (
-            value(&format!("{prefix}Proxy")),
-            value(&format!("{prefix}Port")),
-        ) else {
+        let Some(host) = value(&format!("{prefix}Proxy")).filter(|h| !h.is_empty()) else {
+            continue;
+        };
+        let Some(port) = value(&format!("{prefix}Port"))
+            .and_then(|p| p.parse::<u16>().ok())
+            .filter(|&p| p > 0)
+        else {
             continue;
         };
         push_unique_proxy(
             &mut urls,
-            normalize(&format!("{scheme}://{}", format_host_port(&host, &port))),
+            normalize(&format!("{scheme}://{}", format_host_port(&host, port))),
         );
     }
     urls
@@ -484,6 +487,9 @@ mod tests {
             vec!["socks5://[::1]:7891", "http://127.0.0.1:7890"]
         );
         assert!(parse_scutil("  HTTPEnable : 0\n").is_empty());
+        assert!(
+            parse_scutil("  HTTPEnable : 1\n  HTTPPort : 0\n  HTTPProxy : 127.0.0.1\n").is_empty()
+        );
     }
 
     #[test]

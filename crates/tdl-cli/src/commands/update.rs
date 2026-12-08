@@ -28,7 +28,7 @@ pub async fn run(
     let cancel = CancelToken::new();
     let (local_sig, _guard) = spawn_cancel_watcher(cancel.clone(), sig_num);
 
-    let mut opts = UpdateOptions {
+    let opts = UpdateOptions {
         target_version: args.version,
         force: args.force,
         current_version: Some(env!("CARGO_PKG_VERSION").to_string()),
@@ -38,10 +38,7 @@ pub async fn run(
     let res = if args.dry_run {
         run_dry_run(&app, opts, &channel, &output, &cancel, &local_sig).await
     } else {
-        run_apply(
-            &app, &mut opts, args.yes, &channel, &output, &cancel, &local_sig,
-        )
-        .await
+        run_apply(&app, opts, args.yes, &channel, &output, &cancel, &local_sig).await
     };
 
     if res.is_ok()
@@ -96,7 +93,7 @@ async fn run_dry_run(
 
 async fn run_apply(
     app: &AppConfig,
-    opts: &mut UpdateOptions,
+    mut opts: UpdateOptions,
     yes: bool,
     channel: &InstallChannel,
     output: &OutputConfig,
@@ -106,15 +103,14 @@ async fn run_apply(
     if !opts.force && !channel.self_updates() {
         // A package manager or image owns this binary: replacing it here would leave
         // the manager's records stale, so point at the manager's own command.
-        let check =
-            run_cancellable(cancel, local_sig, check_update(app, opts.clone(), cancel)).await?;
+        let check = run_cancellable(cancel, local_sig, check_update(app, opts, cancel)).await?;
         report_managed(output, &check, channel)?;
         return Ok(CliExit::Ok);
     }
-    if !yes && !confirm_update(app, opts, output, cancel, local_sig).await? {
+    if !yes && !confirm_update(app, &mut opts, output, cancel, local_sig).await? {
         return Ok(CliExit::Ok);
     }
-    let apply = run_cancellable(cancel, local_sig, apply_update(app, opts.clone(), cancel)).await?;
+    let apply = run_cancellable(cancel, local_sig, apply_update(app, opts, cancel)).await?;
     if output.json || output.jsonl {
         write_json(output, &apply)?;
     } else if apply.updated {

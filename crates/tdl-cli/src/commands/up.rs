@@ -56,26 +56,25 @@ pub async fn run(
     })
     .await?;
 
-    let json_summary = UpSummaryJson {
-        uploaded: summary
-            .uploaded
-            .iter()
-            .map(|u| UpItemJson {
-                source_path: u.source_path.display().to_string(),
-                thumb_path: u.thumb_path.as_ref().map(|p| p.display().to_string()),
-                target_peer_id: u.target.id,
-                sent_message_ids: u.sent_message_ids.clone(),
-            })
-            .collect(),
-        skipped_idempotent: summary.skipped_idempotent,
-        removed_files: summary
-            .removed_files
-            .iter()
-            .map(|p| p.display().to_string())
-            .collect(),
-    };
-
     if output.json || output.jsonl {
+        let json_summary = UpSummaryJson {
+            uploaded: summary
+                .uploaded
+                .into_iter()
+                .map(|u| UpItemJson {
+                    source_path: u.source_path.display().to_string(),
+                    thumb_path: u.thumb_path.as_ref().map(|p| p.display().to_string()),
+                    target_peer_id: u.target.id,
+                    sent_message_ids: u.sent_message_ids,
+                })
+                .collect(),
+            skipped_idempotent: summary.skipped_idempotent,
+            removed_files: summary
+                .removed_files
+                .iter()
+                .map(|p| p.display().to_string())
+                .collect(),
+        };
         if output.jsonl {
             for item in &json_summary.uploaded {
                 write_json(&output, item)?;
@@ -85,12 +84,12 @@ pub async fn run(
     } else {
         write_stdout_line(&Paint::stdout(&output).receipt(
             Outcome::Ok,
-            &format!("Uploaded {}", count(json_summary.uploaded.len(), "file")),
+            &format!("Uploaded {}", count(summary.uploaded.len(), "file")),
             &[
-                nonzero(json_summary.skipped_idempotent, |n| {
+                nonzero(summary.skipped_idempotent, |n| {
                     format!("{n} already uploaded")
                 }),
-                nonzero(json_summary.removed_files.len(), |n| {
+                nonzero(summary.removed_files.len(), |n| {
                     format!("{} removed locally", count(n, "file"))
                 }),
             ],
