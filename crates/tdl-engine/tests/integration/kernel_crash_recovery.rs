@@ -7,11 +7,12 @@ use tdl_core::{AppConfig, Namespace, TransferId, TransferState};
 use tdl_engine::{EngineConfig, EngineError, EngineEvent, EngineHandle};
 use tdl_protocol::{BackendConfig, FileLocation, GrammersBackend, MtprotoBackend};
 use tdl_storage::{SecretBackendMode, SecretStore, StorageHandle, StorageOptions};
-use tdl_testkit::MockTelegramCluster;
+use tdl_testkit::{InMemBackend, MockTelegramCluster};
 use tempfile::tempdir;
 
 use crate::common::{
-    download_request_for_file, open_engine_in_dir, setup_engine, spawn_cancel_after_bytes,
+    download_request_for_file, open_engine, open_engine_in_dir, setup_engine,
+    spawn_cancel_after_bytes,
 };
 
 #[tokio::test]
@@ -526,12 +527,16 @@ async fn sigkill_child_download_worker() {
 
 #[tokio::test]
 async fn reconcile_on_startup_skips_active_tasks_while_transfer_lock_held() {
-    let cluster = MockTelegramCluster::start().await;
     let tmp = tempdir().expect("tmp");
     let data_dir = tmp.path().join("data");
     std::fs::create_dir_all(&data_dir).expect("mkdir");
 
-    let (engine, backend) = open_engine_in_dir(&cluster, &data_dir, AppConfig::default()).await;
+    let cfg = EngineConfig::from_app_config(AppConfig {
+        data_dir: data_dir.clone(),
+        ..AppConfig::default()
+    })
+    .expect("engine config");
+    let engine = open_engine(&data_dir, cfg, &Arc::new(InMemBackend::new(1))).await;
 
     let mut task = tdl_core::TransferTask::new(
         Namespace::default(),
@@ -586,5 +591,4 @@ async fn reconcile_on_startup_skips_active_tasks_while_transfer_lock_held() {
     assert_eq!(paused.state, TransferState::Paused);
 
     let _ = engine.shutdown().await;
-    backend.shutdown().await;
 }

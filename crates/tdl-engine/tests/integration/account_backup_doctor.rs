@@ -12,11 +12,11 @@ use tdl_engine::{
 };
 use tdl_protocol::{BackendConfig, GrammersBackend, MediaPool, MtprotoBackend};
 use tdl_storage::{SecretBackendMode, SecretStore, StorageHandle, StorageOptions};
-use tdl_testkit::{MockNtpServer, MockTelegramCluster};
+use tdl_testkit::{InMemBackend, MockNtpServer, MockTelegramCluster};
 use tempfile::tempdir;
 use zeroize::Zeroizing;
 
-use crate::common::setup_engine_with_session;
+use crate::common::{open_engine, setup_engine_with_session};
 
 #[tokio::test]
 async fn backup_and_recover_roundtrip_and_safety() {
@@ -154,31 +154,12 @@ async fn backup_bare_relative_child_worker() {
     }
     let cwd = std::env::current_dir().expect("cwd");
     let data_dir = cwd.join("state");
-    let cluster = MockTelegramCluster::start().await;
-    let storage = StorageHandle::open(StorageOptions::in_data_dir(&data_dir))
-        .await
-        .expect("open storage");
-    let secrets =
-        SecretStore::open(&data_dir, SecretBackendMode::EncryptedFileOnly).expect("open secrets");
-    let backend = Arc::new(
-        GrammersBackend::connect(cluster.build_client_session(), BackendConfig::default())
-            .await
-            .expect("connect"),
-    );
     let cfg = EngineConfig::from_app_config(AppConfig {
-        data_dir,
+        data_dir: data_dir.clone(),
         ..AppConfig::default()
     })
     .expect("cfg");
-    let engine = EngineHandle::open(
-        cfg,
-        storage,
-        secrets,
-        Arc::clone(&backend) as Arc<dyn MtprotoBackend>,
-        Arc::clone(&backend) as Arc<dyn MediaPool>,
-    )
-    .await
-    .expect("open");
+    let engine = open_engine(&data_dir, cfg, &Arc::new(InMemBackend::new(1))).await;
 
     let sum = engine
         .backup(BackupOptions {
@@ -189,7 +170,6 @@ async fn backup_bare_relative_child_worker() {
         .expect("bare relative backup succeeds");
     assert_eq!(sum.output_path, cwd.join("bare_rel.backup.tdln"));
     engine.shutdown().await.expect("shutdown");
-    backend.shutdown().await;
 }
 
 #[tokio::test]

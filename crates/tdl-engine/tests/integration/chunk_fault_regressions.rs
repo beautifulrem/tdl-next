@@ -12,10 +12,8 @@ use tdl_engine::{
     CancelToken, EngineConfig, EngineError, EngineHandle, KernelDownloadRequest, ServeMediaEntry,
 };
 use tdl_protocol::{
-    BackendConfig, DownloadChunk, FileLocation, GrammersBackend, LaneLease, MediaPool,
-    MediaSummary, MtprotoBackend, ProtocolError, TakeoutSessionId,
+    DownloadChunk, FileLocation, LaneLease, MediaSummary, ProtocolError, TakeoutSessionId,
 };
-use tdl_storage::{SecretBackendMode, SecretStore, StorageHandle, StorageOptions};
 use tdl_testkit::{InMemBackend, InMemHooks, MockTelegramCluster};
 use tempfile::tempdir;
 use tokio::sync::{Barrier, Notify};
@@ -115,47 +113,23 @@ impl InMemHooks for FaultChunkHook {
     }
 }
 
-async fn setup_fault_engine(
-    cluster: &MockTelegramCluster,
-    mode: ChunkFaultMode,
-) -> (tempfile::TempDir, EngineHandle, Arc<GrammersBackend>) {
-    setup_hooked_engine(cluster, FaultChunkHook { mode }).await
+async fn setup_fault_engine(mode: ChunkFaultMode) -> (tempfile::TempDir, EngineHandle) {
+    setup_hooked_engine(FaultChunkHook { mode }).await
 }
 
-async fn setup_hooked_engine(
-    cluster: &MockTelegramCluster,
-    hook: impl InMemHooks + 'static,
-) -> (tempfile::TempDir, EngineHandle, Arc<GrammersBackend>) {
+async fn setup_hooked_engine(hook: impl InMemHooks + 'static) -> (tempfile::TempDir, EngineHandle) {
     let tmp = tempdir().expect("tempdir");
     let data_dir = tmp.path().join("state");
     let app = AppConfig {
         data_dir: data_dir.clone(),
         ..AppConfig::default()
     };
-    let storage = StorageHandle::open(StorageOptions::in_data_dir(&data_dir))
-        .await
-        .expect("open storage");
-    let secrets =
-        SecretStore::open(&data_dir, SecretBackendMode::EncryptedFileOnly).expect("open secrets");
-    let backend = Arc::new(
-        GrammersBackend::connect(cluster.build_client_session(), BackendConfig::default())
-            .await
-            .expect("connect backend"),
-    );
     let mut cfg = EngineConfig::from_app_config(app).expect("engine cfg");
     cfg.disk.progress_emit_interval = Duration::ZERO;
     cfg.max_chunk_retries = 0;
-    let pool = Arc::new(InMemBackend::with_hooks(1, Arc::new(hook))) as Arc<dyn MediaPool>;
-    let engine = EngineHandle::open(
-        cfg,
-        storage,
-        secrets,
-        Arc::clone(&backend) as Arc<dyn MtprotoBackend>,
-        pool,
-    )
-    .await
-    .expect("open engine");
-    (tmp, engine, backend)
+    let mock = Arc::new(InMemBackend::with_hooks(1, Arc::new(hook)));
+    let engine = open_engine(&data_dir, cfg, &mock).await;
+    (tmp, engine)
 }
 
 fn dummy_media(size: Option<u64>, name: &str) -> MediaDescriptor {
@@ -183,18 +157,13 @@ fn dummy_media(size: Option<u64>, name: &str) -> MediaDescriptor {
 
 #[tokio::test]
 async fn known_and_stream_downloads_clamp_padded_chunks_and_reject_wrong_offsets() {
-    let cluster = MockTelegramCluster::start().await;
-
     // 1. Non-4KiB-aligned file (5,000 bytes) where server pads response to 8,192 bytes:
     //    must clamp to 5,000 bytes and record exactly 1 transfer_history row.
     let real_payload = MockTelegramCluster::deterministic_bytes(5_000, 0x5C);
-    let (tmp_pad, eng_pad, back_pad) = setup_fault_engine(
-        &cluster,
-        ChunkFaultMode::PadTrailing {
-            real_bytes: real_payload.clone(),
-            pad_to: 8_192,
-        },
-    )
+    let (tmp_pad, eng_pad) = setup_fault_engine(ChunkFaultMode::PadTrailing {
+        real_bytes: real_payload.clone(),
+        pad_to: 8_192,
+    })
     .await;
     let out_dir = tmp_pad.path().join("out");
     let res = eng_pad
@@ -230,11 +199,10 @@ async fn known_and_stream_downloads_clamp_padded_chunks_and_reject_wrong_offsets
     assert_eq!(hist[0].final_state, TransferState::Completed);
 
     eng_pad.shutdown().await.expect("shutdown");
-    back_pad.shutdown().await;
 
     // 2. Mismatched chunk.offset on both known-size and unknown-size stream downloads fails closed.
-    let (tmp_bad, eng_bad, back_bad) =
-        setup_fault_engine(&cluster, ChunkFaultMode::WrongOffset { wrong_offset: 4096 }).await;
+    let (tmp_bad, eng_bad) =
+        setup_fault_engine(ChunkFaultMode::WrongOffset { wrong_offset: 4096 }).await;
     let bad_dir = tmp_bad.path().join("bad_out");
 
     let known_err = eng_bad
@@ -263,8 +231,8 @@ async fn known_and_stream_downloads_clamp_padded_chunks_and_reject_wrong_offsets
 
     // Serve range reader must also fail closed when chunk.offset != req_off (even when
     // chunk.offset < cur && chunk_end > cur would otherwise cover the requested byte).
-    let (tmp_srv, eng_srv, back_srv) =
-        setup_fault_engine(&cluster, ChunkFaultMode::WrongOffset { wrong_offset: 0 }).await;
+    let (tmp_srv, eng_srv) =
+        setup_fault_engine(ChunkFaultMode::WrongOffset { wrong_offset: 0 }).await;
     let serve_entry = tdl_engine::ServeMediaEntry {
         dialog_id: 90,
         message_id: 1,
@@ -285,19 +253,14 @@ async fn known_and_stream_downloads_clamp_padded_chunks_and_reject_wrong_offsets
     );
     drop(tmp_srv);
     eng_srv.shutdown().await.expect("shutdown");
-    back_srv.shutdown().await;
 
     eng_bad.shutdown().await.expect("shutdown");
-    back_bad.shutdown().await;
 }
 
 #[tokio::test]
 async fn premature_eof_and_short_master_chunks_are_integrity_errors() {
-    let cluster = MockTelegramCluster::start().await;
-
     // An empty chunk before the known end of the file.
-    let (tmp_empty, eng_empty, back_empty) =
-        setup_fault_engine(&cluster, ChunkFaultMode::Empty).await;
+    let (tmp_empty, eng_empty) = setup_fault_engine(ChunkFaultMode::Empty).await;
     let err = eng_empty
         .run_download(
             download_request(
@@ -313,11 +276,9 @@ async fn premature_eof_and_short_master_chunks_are_integrity_errors() {
         "got {err:?}"
     );
     eng_empty.shutdown().await.expect("shutdown");
-    back_empty.shutdown().await;
 
     // A short, unaligned chunk is retried on the master DC; a short answer there fails.
-    let (tmp_short, eng_short, back_short) =
-        setup_fault_engine(&cluster, ChunkFaultMode::Short { max_len: 1_000 }).await;
+    let (tmp_short, eng_short) = setup_fault_engine(ChunkFaultMode::Short { max_len: 1_000 }).await;
     let err = eng_short
         .run_download(
             download_request(
@@ -333,7 +294,6 @@ async fn premature_eof_and_short_master_chunks_are_integrity_errors() {
         "got {err:?}"
     );
     eng_short.shutdown().await.expect("shutdown");
-    back_short.shutdown().await;
 }
 
 /// Redirects the first request on DC 1 to DC 4 with `FILE_MIGRATE_4`, then serves `bytes` from
@@ -372,16 +332,12 @@ impl InMemHooks for MigrateOnceHook {
 
 #[tokio::test]
 async fn file_migrate_persists_the_new_dc_without_touching_the_state() {
-    let cluster = MockTelegramCluster::start().await;
     let payload = MockTelegramCluster::deterministic_bytes(8_192, 0x2D);
     let release = Arc::new(tokio::sync::Notify::new());
-    let (tmp, engine, backend) = setup_hooked_engine(
-        &cluster,
-        MigrateOnceHook {
-            bytes: payload.clone(),
-            release: Arc::clone(&release),
-        },
-    )
+    let (tmp, engine) = setup_hooked_engine(MigrateOnceHook {
+        bytes: payload.clone(),
+        release: Arc::clone(&release),
+    })
     .await;
     let task_id = tdl_core::TransferId::new();
     let req = KernelDownloadRequest {
@@ -428,7 +384,6 @@ async fn file_migrate_persists_the_new_dc_without_touching_the_state() {
     assert_eq!(done.media.as_ref().map(|m| m.location.dc_id()), Some(4));
 
     engine.shutdown().await.expect("shutdown");
-    backend.shutdown().await;
 }
 
 /// Awaits `op` on the runtime, canceling `cancel` and failing if it has not finished in time.
@@ -449,9 +404,7 @@ async fn finish_or_cancel<T: Send + 'static>(
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn endless_file_migrate_fails_instead_of_looping() {
-    let cluster = MockTelegramCluster::start().await;
-    let (tmp, engine, backend) =
-        setup_fault_engine(&cluster, ChunkFaultMode::Migrate { dc_id: 1 }).await;
+    let (tmp, engine) = setup_fault_engine(ChunkFaultMode::Migrate { dc_id: 1 }).await;
     let out_dir = tmp.path().join("out");
 
     for (name, size) in [("known.bin", Some(8_192)), ("stream.bin", None)] {
@@ -491,24 +444,19 @@ async fn endless_file_migrate_fails_instead_of_looping() {
     );
 
     engine.shutdown().await.expect("shutdown");
-    backend.shutdown().await;
 }
 
 #[tokio::test]
 async fn concurrent_active_destination_guard_and_case_folded_batch_collision() {
-    let cluster = MockTelegramCluster::start().await;
     let reached = Arc::new(Notify::new());
     let barrier = Arc::new(Barrier::new(2));
     let payload = MockTelegramCluster::deterministic_bytes(8_192, 0x3F);
 
-    let (tmp, engine, backend) = setup_fault_engine(
-        &cluster,
-        ChunkFaultMode::BarrierHold {
-            reached: Arc::clone(&reached),
-            barrier: Arc::clone(&barrier),
-            bytes: payload.clone(),
-        },
-    )
+    let (tmp, engine) = setup_fault_engine(ChunkFaultMode::BarrierHold {
+        reached: Arc::clone(&reached),
+        barrier: Arc::clone(&barrier),
+        bytes: payload.clone(),
+    })
     .await;
     let out_dir = tmp.path().join("active_guard");
     std::fs::create_dir_all(&out_dir).expect("mkdir");
@@ -548,13 +496,14 @@ async fn concurrent_active_destination_guard_and_case_folded_batch_collision() {
     assert_eq!(res1.total_bytes, payload.len() as u64);
 
     engine.shutdown().await.expect("shutdown");
-    backend.shutdown().await;
 
     #[cfg(any(target_os = "macos", windows))]
     {
         use crate::common::setup_engine;
         use tdl_engine::DownloadOptions;
         use tdl_testkit::{MockChannelSpec, MockMessageSpec};
+
+        let cluster = MockTelegramCluster::start().await;
 
         cluster
             .seed_channel(MockChannelSpec {
@@ -1724,14 +1673,10 @@ impl InMemHooks for PersistentSlowmodeHook {
 
 #[tokio::test]
 async fn persistent_slowmode_wait_on_download_chunk_is_bounded() {
-    let cluster = MockTelegramCluster::start().await;
     let attempts = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-    let (tmp, engine, backend) = setup_hooked_engine(
-        &cluster,
-        PersistentSlowmodeHook {
-            attempts: Arc::clone(&attempts),
-        },
-    )
+    let (tmp, engine) = setup_hooked_engine(PersistentSlowmodeHook {
+        attempts: Arc::clone(&attempts),
+    })
     .await;
     let req = download_request(tmp.path().join("out"), dummy_media(Some(4_096), "slow.bin"));
     let err = tokio::time::timeout(
@@ -1748,5 +1693,4 @@ async fn persistent_slowmode_wait_on_download_chunk_is_bounded() {
     let expected_attempts = (engine.config().max_chunk_retries + 1) as usize;
     assert_eq!(attempts.load(Ordering::Acquire), expected_attempts);
     engine.shutdown().await.expect("shutdown");
-    backend.shutdown().await;
 }

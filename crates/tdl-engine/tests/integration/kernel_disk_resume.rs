@@ -843,9 +843,21 @@ async fn active_download_reserves_destination_and_staging_paths() {
 
 #[tokio::test]
 async fn transfer_ids_cannot_be_reused_across_namespaces_or_kinds() {
-    let cluster = MockTelegramCluster::start().await;
-    let loc = cluster.seed_file(5310, vec![0x51; 8192]).await;
-    let (tmp, engine, backend) = setup_engine(&cluster, AppConfig::default()).await;
+    let tmp = tempdir().expect("tempdir");
+    let data_dir = tmp.path().join("state");
+    let cfg = EngineConfig::from_app_config(AppConfig {
+        data_dir: data_dir.clone(),
+        ..AppConfig::default()
+    })
+    .expect("engine config");
+    let engine = open_engine(&data_dir, cfg, &Arc::new(InMemBackend::new(1))).await;
+    let loc = FileLocation::Document {
+        dc_id: 1,
+        id: 5310,
+        access_hash: 1,
+        file_reference: vec![1, 2, 3],
+        thumb_size: None,
+    };
     let src = tmp.path().join("source.bin");
     std::fs::write(&src, vec![0x52; 8192]).expect("write source");
     let other = Namespace::new("other").expect("ns");
@@ -928,7 +940,6 @@ async fn transfer_ids_cannot_be_reused_across_namespaces_or_kinds() {
     }
 
     engine.shutdown().await.expect("shutdown");
-    backend.shutdown().await;
 }
 
 type StateChange = (Option<TransferState>, TransferState, Option<String>);
@@ -1736,10 +1747,22 @@ async fn pre_canceled_run_download_returns_canceled_without_creating_dir_or_coll
 
 #[tokio::test]
 async fn persisted_active_task_is_rejected_without_unlinking_part_or_mutating_state() {
-    let cluster = MockTelegramCluster::start().await;
+    let tmp = tempdir().expect("tempdir");
+    let data_dir = tmp.path().join("state");
+    let cfg = EngineConfig::from_app_config(AppConfig {
+        data_dir: data_dir.clone(),
+        ..AppConfig::default()
+    })
+    .expect("engine config");
+    let engine = open_engine(&data_dir, cfg, &Arc::new(InMemBackend::new(1))).await;
     let payload = MockTelegramCluster::deterministic_bytes(16 * 1024, 0x4E);
-    let loc = cluster.seed_file(88_901, payload.clone()).await;
-    let (tmp, engine, backend) = setup_engine(&cluster, AppConfig::default()).await;
+    let loc = FileLocation::Document {
+        dc_id: 1,
+        id: 88_901,
+        access_hash: 1,
+        file_reference: vec![1, 2, 3],
+        thumb_size: None,
+    };
 
     let dl_id = TransferId::new();
     let dl_dir = tmp.path().join("dl");
@@ -1853,15 +1876,26 @@ async fn persisted_active_task_is_rejected_without_unlinking_part_or_mutating_st
     }
 
     engine.shutdown().await.expect("shutdown");
-    backend.shutdown().await;
 }
 
 #[tokio::test]
 async fn unclaimed_transfer_cancel_does_not_mutate_foreign_or_active_tasks() {
-    let cluster = MockTelegramCluster::start().await;
+    let tmp = tempdir().expect("tempdir");
+    let data_dir = tmp.path().join("state");
+    let cfg = EngineConfig::from_app_config(AppConfig {
+        data_dir: data_dir.clone(),
+        ..AppConfig::default()
+    })
+    .expect("engine config");
+    let engine = open_engine(&data_dir, cfg, &Arc::new(InMemBackend::new(1))).await;
     let payload = MockTelegramCluster::deterministic_bytes(64 * 1024, 0xA9);
-    let loc = cluster.seed_file(9114, payload.clone()).await;
-    let (tmp, engine, backend) = setup_engine(&cluster, AppConfig::default()).await;
+    let loc = FileLocation::Document {
+        dc_id: 1,
+        id: 9114,
+        access_hash: 1,
+        file_reference: vec![1, 2, 3],
+        thumb_size: None,
+    };
 
     let dl_dir = tmp.path().join("unclaimed_dl");
     std::fs::create_dir_all(&dl_dir).expect("mkdir");
@@ -2117,7 +2151,6 @@ async fn unclaimed_transfer_cancel_does_not_mutate_foreign_or_active_tasks() {
     let _ = lock_file.unlock();
     drop(lock_file);
     engine.shutdown().await.expect("shutdown");
-    backend.shutdown().await;
 }
 
 #[tokio::test]

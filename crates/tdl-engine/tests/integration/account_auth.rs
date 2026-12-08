@@ -1,21 +1,22 @@
 use std::fs;
 use std::path::Path;
+use std::sync::Arc;
 
 use tdl_core::{
     AppConfig, AppProfile, DBI_MTP_AUTHORIZATION, LOCAL_ENCRYPT_SALT_SIZE, Namespace,
     account_data_prefix, create_local_key, encode_tdf_file, encrypt_local, tdesktop_file_key,
 };
 use tdl_engine::{
-    EngineError, EngineEvent, LoginStepOutcome, NoticeLevel, QrStepOutcome, TdataImportOptions,
-    format_accounts_json, format_accounts_jsonl, format_accounts_table,
+    EngineConfig, EngineError, EngineEvent, LoginStepOutcome, NoticeLevel, QrStepOutcome,
+    TdataImportOptions, format_accounts_json, format_accounts_jsonl, format_accounts_table,
 };
 use tdl_protocol::MtprotoBackend;
 use tdl_storage::NamespaceRecord;
-use tdl_testkit::MockTelegramCluster;
+use tdl_testkit::{InMemBackend, MockTelegramCluster};
 use tempfile::tempdir;
 use zeroize::Zeroizing;
 
-use crate::common::setup_engine_with_session;
+use crate::common::{open_engine, setup_engine_with_session};
 
 fn wrap_inner_le_padded(payload: &[u8]) -> Vec<u8> {
     let total = 4 + payload.len();
@@ -455,13 +456,14 @@ fn inspect_tdata_accepts_directory_containing_key_files_regardless_of_name() {
 
 #[tokio::test]
 async fn auth_tdata_import_refused_when_namespace_already_signed_in() {
-    let cluster = MockTelegramCluster::start().await;
-    let (_tmp, engine, backend) = setup_engine_with_session(
-        cluster.build_client_session(),
-        &cluster,
-        AppConfig::default(),
-    )
-    .await;
+    let tmp = tempdir().expect("tempdir");
+    let data_dir = tmp.path().join("state");
+    let cfg = EngineConfig::from_app_config(AppConfig {
+        data_dir: data_dir.clone(),
+        ..AppConfig::default()
+    })
+    .expect("engine config");
+    let engine = open_engine(&data_dir, cfg, &Arc::new(InMemBackend::new(1))).await;
 
     engine
         .storage()
@@ -529,7 +531,6 @@ async fn auth_tdata_import_refused_when_namespace_already_signed_in() {
     );
 
     engine.shutdown().await.expect("shutdown");
-    backend.shutdown().await;
 }
 
 #[tokio::test]

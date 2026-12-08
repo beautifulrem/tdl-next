@@ -4,7 +4,7 @@ use tdl_engine::{
     ChatExportOptions, ChatExportType, ChatUsersOptions, EngineError, ForwardMode, ForwardOptions,
     UploadOptions, format_chats_json, format_chats_jsonl, format_chats_table,
 };
-use tdl_protocol::{LinkTarget, MtprotoBackend, PeerIdKind};
+use tdl_protocol::{BackendConfig, GrammersBackend, LinkTarget, MtprotoBackend, PeerIdKind};
 use tdl_testkit::{
     MockChannelSpec, MockChatSpec, MockForumTopicSpec, MockMessageExtras, MockMessageSpec,
     MockTelegramCluster, MockUserSpec,
@@ -46,7 +46,10 @@ async fn protocol_numeric_peer_resolution_bot_api_and_caching() {
         })
         .await;
 
-    let (_tmp, engine, backend) = setup_engine(&cluster, AppConfig::default()).await;
+    let backend =
+        GrammersBackend::connect(cluster.build_client_session(), BackendConfig::default())
+            .await
+            .expect("connect backend");
 
     // Bot-API -1002001 -> Channel 2001
     let ch = backend
@@ -94,7 +97,6 @@ async fn protocol_numeric_peer_resolution_bot_api_and_caching() {
             .is_err()
     );
 
-    engine.shutdown().await.expect("shutdown");
     backend.shutdown().await;
 }
 
