@@ -195,6 +195,31 @@ pub(crate) async fn doctor_diagnostics(
     })
 }
 
+fn format_corrupt_detail(detail: &str) -> String {
+    let trimmed = detail.trim();
+    if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("ok") {
+        "corrupted".to_string()
+    } else {
+        trimmed.to_string()
+    }
+}
+
+fn record_storage_probe_error(
+    integrity_check: &mut String,
+    err: tdl_storage::StorageError,
+) -> Result<(), EngineError> {
+    match err {
+        tdl_storage::StorageError::DatabaseCorrupted(detail)
+        | tdl_storage::StorageError::Sqlite(detail) => {
+            if integrity_check.eq_ignore_ascii_case("ok") {
+                *integrity_check = format_corrupt_detail(&detail);
+            }
+            Ok(())
+        }
+        other => Err(other.into()),
+    }
+}
+
 async fn probe_storage_diagnostics(
     engine: &EngineHandle,
     db_strict_perms_ok: bool,
@@ -202,29 +227,46 @@ async fn probe_storage_diagnostics(
 ) -> Result<StorageDiagnostics, EngineError> {
     let s = engine.storage();
     let metrics = s.metrics();
-    let integrity_check = match s.integrity_check().await {
+    let mut integrity_check = match s.integrity_check().await {
         Ok(v) => v,
-        Err(tdl_storage::StorageError::DatabaseCorrupted(detail)) => {
-            let trimmed = detail.trim();
-            if trimmed.is_empty() {
-                "corrupted".to_string()
-            } else {
-                trimmed.to_string()
-            }
-        }
+        Err(
+            tdl_storage::StorageError::DatabaseCorrupted(detail)
+            | tdl_storage::StorageError::Sqlite(detail),
+        ) => format_corrupt_detail(&detail),
         Err(e) => return Err(e.into()),
+    };
+    let journal_mode = match s.journal_mode().await {
+        Ok(v) => v,
+        Err(e) => {
+            record_storage_probe_error(&mut integrity_check, e)?;
+            "unknown".to_string()
+        }
+    };
+    let schema_version = match s.schema_version().await {
+        Ok(v) => v,
+        Err(e) => {
+            record_storage_probe_error(&mut integrity_check, e)?;
+            0
+        }
+    };
+    let namespaces_count = match s.list_namespaces().await {
+        Ok(v) => v.len(),
+        Err(e) => {
+            record_storage_probe_error(&mut integrity_check, e)?;
+            0
+        }
     };
     Ok(StorageDiagnostics {
         db_path: s.db_path().to_path_buf(),
         db_strict_perms_ok,
         db_perm_error,
         integrity_check,
-        journal_mode: s.journal_mode().await?,
-        schema_version: s.schema_version().await?,
+        journal_mode,
+        schema_version,
         pending_overlay_bitmaps: metrics.pending_overlay_bitmaps,
         total_writes: metrics.total_writes,
         wal_checkpoint_count: metrics.wal_checkpoint_count,
-        namespaces_count: s.list_namespaces().await?.len(),
+        namespaces_count,
     })
 }
 
@@ -404,5 +446,36 @@ mod tests {
         let v4 = HashMap::from([(1, v4_addr), (2, v4_addr)]);
         let v6 = HashMap::from([(2, v6_addr), (4, v6_addr), (5, v6_addr)]);
         assert_eq!(distinct_dc_count(&v4, &v6), 4);
+    }
+
+    #[test]
+    fn storage_probe_corruption_helpers_never_report_ok_and_propagate_actor_closed() {
+        assert_eq!(format_corrupt_detail(""), "corrupted");
+        assert_eq!(format_corrupt_detail("   "), "corrupted");
+        assert_eq!(format_corrupt_detail("ok"), "corrupted");
+        assert_eq!(format_corrupt_detail(" OK\n"), "corrupted");
+        assert_eq!(format_corrupt_detail(" malformed "), "malformed");
+
+        let mut integrity = "ok".to_string();
+        record_storage_probe_error(
+            &mut integrity,
+            tdl_storage::StorageError::Sqlite("database disk image is malformed".to_string()),
+        )
+        .expect("sqlite error should degrade doctor probe");
+        assert_eq!(integrity, "database disk image is malformed");
+
+        // Existing corruption reason is preserved across subsequent secondary query failures.
+        record_storage_probe_error(
+            &mut integrity,
+            tdl_storage::StorageError::DatabaseCorrupted("invalid namespace".to_string()),
+        )
+        .expect("secondary corruption should not overwrite primary reason");
+        assert_eq!(integrity, "database disk image is malformed");
+
+        // Non-corruption lifecycle errors still propagate.
+        assert!(matches!(
+            record_storage_probe_error(&mut integrity, tdl_storage::StorageError::ActorClosed),
+            Err(EngineError::Storage(msg)) if msg.contains("actor")
+        ));
     }
 }

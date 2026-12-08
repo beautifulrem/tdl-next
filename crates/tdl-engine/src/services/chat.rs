@@ -389,9 +389,11 @@ async fn stream_export_chat_to_file(
 
     let target_out = opts.output.clone();
     tokio::task::spawn_blocking(move || {
-        std_file
-            .write_all(b"]}")
-            .map_err(|e| EngineError::from_io_with_path(&out_str, e))?;
+        if let Err(e) = std_file.write_all(b"]}") {
+            // Close the handle explicitly before `TempPath` drops (required for Windows unlink).
+            drop(std_file);
+            return Err(EngineError::from_io_with_path(&out_str, e));
+        }
         finalize_atomic_json_file(std_file, part, &target_out)
     })
     .await
