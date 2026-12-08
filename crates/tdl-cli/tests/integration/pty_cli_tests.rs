@@ -18,18 +18,24 @@ def check_help_no_ansi(args, env_overrides, pop_keys=()):
     env.update(env_overrides)
     with tempfile.TemporaryDirectory() as home:
         env["HOME"] = home
-        proc = subprocess.Popen(
-            [TDL, *args],
-            stdin=slave_fd,
-            stdout=slave_fd,
-            stderr=slave_fd,
-            env=env,
-            close_fds=True,
-        )
-        os.close(slave_fd)
-        out = drain_pty(master_fd, timeout=2.0)
-        rc = proc.wait(timeout=5.0)
-        os.close(master_fd)
+        proc = None
+        try:
+            proc = subprocess.Popen(
+                [TDL, *args],
+                stdin=slave_fd,
+                stdout=slave_fd,
+                stderr=slave_fd,
+                env=env,
+                close_fds=True,
+            )
+            os.close(slave_fd)
+            slave_fd = None
+            out = drain_pty(master_fd, timeout=2.0)
+            rc = proc.wait(timeout=5.0)
+        finally:
+            if slave_fd is not None:
+                os.close(slave_fd)
+            cleanup_pty_proc(proc, master_fd)
         assert rc == 0, f"{args} rc={rc}"
         assert b"\x1b[" not in out, f"ANSI leaked under {args}: {out!r}"
 
@@ -57,39 +63,45 @@ def check_termios_after_sigint_on_login_password():
         env["HOME"] = home
         env["TDLN_DISABLE_KEYRING"] = "1"
         env["TDLN_NO_UPDATE_CHECK"] = "1"
-        proc = subprocess.Popen(
-            [TDL, "tui"],
-            stdin=slave_fd,
-            stdout=slave_fd,
-            stderr=slave_fd,
-            env=env,
-            start_new_session=True,
-            close_fds=True,
-        )
-        os.close(slave_fd)
-        # Drain PTY output until TUI enters alt-screen and renders initial frame
-        buf = bytearray()
-        t0 = time.monotonic()
-        while time.monotonic() - t0 < 5.0:
-            r, _, _ = select.select([master_fd], [], [], 0.05)
-            if r:
-                chunk = os.read(master_fd, 65536)
-                if chunk:
-                    buf.extend(chunk)
-                    if b"Transfers" in buf:
+        proc = None
+        try:
+            proc = subprocess.Popen(
+                [TDL, "tui"],
+                stdin=slave_fd,
+                stdout=slave_fd,
+                stderr=slave_fd,
+                env=env,
+                start_new_session=True,
+                close_fds=True,
+            )
+            os.close(slave_fd)
+            slave_fd = None
+            # Drain PTY output until TUI enters alt-screen and renders initial frame
+            buf = bytearray()
+            t0 = time.monotonic()
+            while time.monotonic() - t0 < 5.0:
+                r, _, _ = select.select([master_fd], [], [], 0.05)
+                if r:
+                    chunk = os.read(master_fd, 65536)
+                    if chunk:
+                        buf.extend(chunk)
+                        if b"Transfers" in buf:
+                            break
+            os.kill(proc.pid, signal.SIGINT)
+            t1 = time.monotonic()
+            while proc.poll() is None and time.monotonic() - t1 < 5.0:
+                r, _, _ = select.select([master_fd], [], [], 0.05)
+                if r:
+                    try:
+                        os.read(master_fd, 65536)
+                    except OSError:
                         break
-        os.kill(proc.pid, signal.SIGINT)
-        t1 = time.monotonic()
-        while proc.poll() is None and time.monotonic() - t1 < 5.0:
-            r, _, _ = select.select([master_fd], [], [], 0.05)
-            if r:
-                try:
-                    os.read(master_fd, 65536)
-                except OSError:
-                    break
-        rc = proc.wait(timeout=5.0)
-        assert_termios_restored(master_fd, check_opost=True)
-        os.close(master_fd)
+            rc = proc.wait(timeout=5.0)
+            assert_termios_restored(master_fd, check_opost=True)
+        finally:
+            if slave_fd is not None:
+                os.close(slave_fd)
+            cleanup_pty_proc(proc, master_fd)
         assert rc == 130, f"expected 130 after SIGINT in TUI, got {rc}"
 
 check_help_no_ansi(
@@ -201,19 +213,25 @@ cmd = [TDL, "dl", "-d", OUT_DIR, "--template", "{{ .FileName }}", "--json"]
 for u in URLS:
     cmd.extend(["-u", u])
 
-proc = subprocess.Popen(
-    cmd,
-    stdin=subprocess.DEVNULL,
-    stdout=subprocess.PIPE,
-    stderr=slave_fd,
-    env=env,
-    close_fds=True,
-)
-os.close(slave_fd)
+proc = None
+try:
+    proc = subprocess.Popen(
+        cmd,
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.PIPE,
+        stderr=slave_fd,
+        env=env,
+        close_fds=True,
+    )
+    os.close(slave_fd)
+    slave_fd = None
 
-stderr_raw = drain_pty(master_fd, timeout=10.0, proc=proc, chunk_size=65536)
-stdout_bytes, _ = proc.communicate(timeout=15.0)
-os.close(master_fd)
+    stderr_raw = drain_pty(master_fd, timeout=10.0, proc=proc, chunk_size=65536)
+    stdout_bytes, _ = proc.communicate(timeout=15.0)
+finally:
+    if slave_fd is not None:
+        os.close(slave_fd)
+    cleanup_pty_proc(proc, master_fd)
 
 assert proc.returncode == 0, f"dl failed rc={proc.returncode} stderr={stderr_raw!r}"
 assert b"\x1b[" not in stdout_bytes, f"ANSI leaked onto stdout: {stdout_bytes!r}"
@@ -451,38 +469,44 @@ with tempfile.TemporaryDirectory() as root:
     env_dst = env.copy()
     env_dst["TDLN_DATA_DIR"] = dst_data
 
-    proc = subprocess.Popen(
-        [TDL, "recover", "-f", enc_file, "--json"],
-        stdin=slave_fd,
-        stdout=subprocess.PIPE,
-        stderr=slave_fd,
-        env=env_dst,
-        close_fds=True,
-    )
-    os.close(slave_fd)
+    proc = None
+    try:
+        proc = subprocess.Popen(
+            [TDL, "recover", "-f", enc_file, "--json"],
+            stdin=slave_fd,
+            stdout=subprocess.PIPE,
+            stderr=slave_fd,
+            env=env_dst,
+            close_fds=True,
+        )
+        os.close(slave_fd)
+        slave_fd = None
 
-    buf = bytearray()
-    t0 = time.monotonic()
-    prompted = False
-    while time.monotonic() - t0 < 15.0:
-        r, _, _ = select.select([master_fd], [], [], 0.1)
-        if r:
-            try:
-                chunk = os.read(master_fd, 4096)
-            except OSError:
+        buf = bytearray()
+        t0 = time.monotonic()
+        prompted = False
+        while time.monotonic() - t0 < 15.0:
+            r, _, _ = select.select([master_fd], [], [], 0.1)
+            if r:
+                try:
+                    chunk = os.read(master_fd, 4096)
+                except OSError:
+                    break
+                if not chunk:
+                    break
+                buf.extend(chunk)
+                if not prompted and b"passphrase" in buf.lower():
+                    os.write(master_fd, b"s3cr3t-pass\r")
+                    prompted = True
+            if proc.poll() is not None and prompted:
                 break
-            if not chunk:
-                break
-            buf.extend(chunk)
-            if not prompted and b"passphrase" in buf.lower():
-                os.write(master_fd, b"s3cr3t-pass\r")
-                prompted = True
-        if proc.poll() is not None and prompted:
-            break
 
-    stdout_b, _ = proc.communicate(timeout=10.0)
-    assert_termios_restored(master_fd)
-    os.close(master_fd)
+        stdout_b, _ = proc.communicate(timeout=10.0)
+        assert_termios_restored(master_fd)
+    finally:
+        if slave_fd is not None:
+            os.close(slave_fd)
+        cleanup_pty_proc(proc, master_fd)
 
     assert prompted, f"recover did not prompt for passphrase on PTY: {buf!r}"
     assert proc.returncode == 0, f"recover failed rc={proc.returncode} stderr={buf!r}"

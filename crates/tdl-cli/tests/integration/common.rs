@@ -59,6 +59,19 @@ def close_streams(*streams):
                 stream.close()
             except OSError:
                 pass
+
+def cleanup_pty_proc(proc, master_fd=None):
+    if proc is not None and proc.poll() is None:
+        proc.kill()
+        try:
+            proc.wait(timeout=5.0)
+        except subprocess.TimeoutExpired:
+            pass
+    if master_fd is not None:
+        try:
+            os.close(master_fd)
+        except OSError:
+            pass
 "#;
 
 /// Proxy variables `tdln` reads when it looks for the machine's proxy.

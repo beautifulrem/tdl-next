@@ -112,6 +112,7 @@ import signal
 import struct
 import subprocess
 import sys
+import contextlib
 import termios
 import time
 
@@ -184,8 +185,10 @@ def drain_after_exit(master_fd: int, proc: subprocess.Popen, timeout: float = 8.
             return rc, bytes(buf), ok_termios
         time.sleep(0.02)
     proc.kill()
+    proc.wait()
     raise AssertionError(f"child did not exit before timeout; buf={bytes(buf)!r}")
 
+@contextlib.contextmanager
 def spawn_pty(mode: str, cols: int = 80, rows: int = 24, extra_env=None, ign_sighup: bool = False):
     master_fd, slave_fd = pty.openpty()
     set_winsize(slave_fd, rows, cols)
@@ -202,17 +205,30 @@ def spawn_pty(mode: str, cols: int = 80, rows: int = 24, extra_env=None, ign_sig
         if ign_sighup:
             signal.signal(signal.SIGHUP, signal.SIG_IGN)
 
-    proc = subprocess.Popen(
-        [EXE],
-        stdin=slave_fd,
-        stdout=slave_fd,
-        stderr=slave_fd,
-        close_fds=True,
-        env=env,
-        preexec_fn=preexec,
-    )
-    os.close(slave_fd)
-    return proc, master_fd
+    proc = None
+    fd_state = [master_fd]
+    try:
+        proc = subprocess.Popen(
+            [EXE],
+            stdin=slave_fd,
+            stdout=slave_fd,
+            stderr=slave_fd,
+            close_fds=True,
+            env=env,
+            preexec_fn=preexec,
+        )
+        os.close(slave_fd)
+        slave_fd = None
+        yield proc, fd_state
+    finally:
+        if slave_fd is not None:
+            os.close(slave_fd)
+        if proc is not None and proc.poll() is None:
+            proc.kill()
+            proc.wait()
+        if fd_state[0] is not None:
+            os.close(fd_state[0])
+            fd_state[0] = None
 
 def assert_alt_and_cursor_restored(raw: bytes, label: str):
     assert b"\x1b[?1049h" in raw, f"{label}: missing enter alt screen"
@@ -224,16 +240,16 @@ def assert_alt_and_cursor_restored(raw: bytes, label: str):
     assert raw.rfind(b"\x1b[?25h") > raw.rfind(b"\x1b[?25l"), f"{label}: cursor not shown last"
 
 # 1. Clean quit + Tab cycling + Help overlay + Mouse SGR
-proc, fd = spawn_pty("quit", 90, 26)
-out = read_until(fd, rb"Transfers")
-os.write(fd, b"\t\t?\x1b\x1b[<0;18;1M\x1b[<0;18;1m\x1b[<65;20;10M")
-time.sleep(0.15)
-os.write(fd, b"\x1b[200~q\r\x1b[201~")
-time.sleep(0.3)
-assert proc.poll() is None, "pasted 'q' must not be treated as the quit key"
-os.write(fd, b"q")
-rc, rest, ok_t = drain_after_exit(fd, proc)
-os.close(fd)
+with spawn_pty("quit", 90, 26) as (proc, fds):
+    fd = fds[0]
+    out = read_until(fd, rb"Transfers")
+    os.write(fd, b"\t\t?\x1b\x1b[<0;18;1M\x1b[<0;18;1m\x1b[<65;20;10M")
+    time.sleep(0.15)
+    os.write(fd, b"\x1b[200~q\r\x1b[201~")
+    time.sleep(0.3)
+    assert proc.poll() is None, "pasted 'q' must not be treated as the quit key"
+    os.write(fd, b"q")
+    rc, rest, ok_t = drain_after_exit(fd, proc)
 raw = out + rest
 assert rc == 0, f"quit rc={rc}"
 assert ok_t, "quit: termios not restored"
@@ -241,17 +257,17 @@ assert_alt_and_cursor_restored(raw, "quit")
 assert b"[<0;" not in raw and b"[<65;" not in raw, "mouse escape leaked"
 
 # 2. Live resize: 30x12 -> 160x48 -> 24x10 -> q
-proc, fd = spawn_pty("resize", 30, 12)
-out = read_until(fd, rb"Transfers")
-set_winsize(fd, 48, 160)
-os.killpg(os.getpgid(proc.pid), signal.SIGWINCH)
-time.sleep(0.12)
-set_winsize(fd, 10, 24)
-os.killpg(os.getpgid(proc.pid), signal.SIGWINCH)
-time.sleep(0.12)
-os.write(fd, b"q")
-rc, rest, ok_t = drain_after_exit(fd, proc)
-os.close(fd)
+with spawn_pty("resize", 30, 12) as (proc, fds):
+    fd = fds[0]
+    out = read_until(fd, rb"Transfers")
+    set_winsize(fd, 48, 160)
+    os.killpg(os.getpgid(proc.pid), signal.SIGWINCH)
+    time.sleep(0.12)
+    set_winsize(fd, 10, 24)
+    os.killpg(os.getpgid(proc.pid), signal.SIGWINCH)
+    time.sleep(0.12)
+    os.write(fd, b"q")
+    rc, rest, ok_t = drain_after_exit(fd, proc)
 raw = out + rest
 assert rc == 0, f"resize rc={rc}"
 assert ok_t, "resize: termios not restored"
@@ -259,54 +275,53 @@ assert_alt_and_cursor_restored(raw, "resize")
 assert b"panicked at" not in raw and b"underflow" not in raw.lower()
 
 # 3. SIGINT -> 130 exit + restore
-proc, fd = spawn_pty("sigint", 80, 24)
-out = read_until(fd, rb"Transfers")
-os.killpg(os.getpgid(proc.pid), signal.SIGINT)
-rc, rest, ok_t = drain_after_exit(fd, proc)
-os.close(fd)
+with spawn_pty("sigint", 80, 24) as (proc, fds):
+    fd = fds[0]
+    out = read_until(fd, rb"Transfers")
+    os.killpg(os.getpgid(proc.pid), signal.SIGINT)
+    rc, rest, ok_t = drain_after_exit(fd, proc)
 raw = out + rest
 assert rc == 130, f"sigint must exit 130, got {rc}"
 assert ok_t, "sigint: termios not restored"
 assert_alt_and_cursor_restored(raw, "sigint")
 
 # 4. SIGTERM -> 143 exit + restore
-proc, fd = spawn_pty("sigterm", 80, 24)
-out = read_until(fd, rb"Transfers")
-os.killpg(os.getpgid(proc.pid), signal.SIGTERM)
-rc, rest, ok_t = drain_after_exit(fd, proc)
-os.close(fd)
+with spawn_pty("sigterm", 80, 24) as (proc, fds):
+    fd = fds[0]
+    out = read_until(fd, rb"Transfers")
+    os.killpg(os.getpgid(proc.pid), signal.SIGTERM)
+    rc, rest, ok_t = drain_after_exit(fd, proc)
 raw = out + rest
 assert rc == 143, f"sigterm must exit 143, got {rc}"
 assert ok_t, "sigterm: termios not restored"
 assert_alt_and_cursor_restored(raw, "sigterm")
 
 # 4b. SIGHUP -> 129 exit + restore
-proc, fd = spawn_pty("sighup", 80, 24)
-out = read_until(fd, rb"Transfers")
-os.killpg(os.getpgid(proc.pid), signal.SIGHUP)
-rc, rest, ok_t = drain_after_exit(fd, proc)
-os.close(fd)
+with spawn_pty("sighup", 80, 24) as (proc, fds):
+    fd = fds[0]
+    out = read_until(fd, rb"Transfers")
+    os.killpg(os.getpgid(proc.pid), signal.SIGHUP)
+    rc, rest, ok_t = drain_after_exit(fd, proc)
 raw = out + rest
 assert rc == 129, f"sighup must exit 129, got {rc}"
 assert ok_t, "sighup: termios not restored"
 assert_alt_and_cursor_restored(raw, "sighup")
 
 # 5. Panic hook restore
-proc, fd = spawn_pty("panic", 80, 24)
-rc, raw, ok_t = drain_after_exit(fd, proc)
-os.close(fd)
+with spawn_pty("panic", 80, 24) as (proc, fds):
+    rc, raw, ok_t = drain_after_exit(fds[0], proc)
 assert rc != 0, f"panic must exit non-zero, got {rc}"
 assert ok_t, "panic: termios not restored"
 assert_alt_and_cursor_restored(raw, "panic")
 
 # 6. NO_COLOR=1 + TERM=vt100 + COLORTERM="" -> zero SGR color escapes
-proc, fd = spawn_pty("no_color", 90, 26, {"NO_COLOR": "1", "TERM": "vt100", "COLORTERM": ""})
-out = read_until(fd, rb"Transfers")
-os.write(fd, b"\t?\x1b")
-time.sleep(0.15)
-os.write(fd, b"q")
-rc, rest, ok_t = drain_after_exit(fd, proc)
-os.close(fd)
+with spawn_pty("no_color", 90, 26, {"NO_COLOR": "1", "TERM": "vt100", "COLORTERM": ""}) as (proc, fds):
+    fd = fds[0]
+    out = read_until(fd, rb"Transfers")
+    os.write(fd, b"\t?\x1b")
+    time.sleep(0.15)
+    os.write(fd, b"q")
+    rc, rest, ok_t = drain_after_exit(fd, proc)
 raw = out + rest
 assert rc == 0, f"no_color rc={rc}"
 assert ok_t, "no_color: termios not restored"
@@ -314,23 +329,22 @@ assert not has_sgr_color(raw), f"NO_COLOR emitted SGR color codes: {raw!r}"
 
 # 8. Dead tty: master fd closed while child ignores SIGHUP -> child must exit
 # promptly instead of spinning in the crossterm input read.
-proc, fd = spawn_pty("dead_tty", 80, 24, ign_sighup=True)
-out = read_until(fd, rb"Transfers")
-os.close(fd)
-deadline = time.monotonic() + 5.0
-rc = None
-while time.monotonic() < deadline:
-    rc = proc.poll()
-    if rc is not None:
-        break
-    time.sleep(0.05)
-if rc is None:
-    proc.kill()
-    proc.wait()
-    raise AssertionError("dead tty: child did not exit within 5s of master close")
-# Give a reaper moment and confirm the process is really gone (no lingering spinner).
-time.sleep(0.3)
-assert proc.poll() is not None, "dead tty: child still running after exit report"
+with spawn_pty("dead_tty", 80, 24, ign_sighup=True) as (proc, fds):
+    out = read_until(fds[0], rb"Transfers")
+    os.close(fds[0])
+    fds[0] = None
+    deadline = time.monotonic() + 5.0
+    rc = None
+    while time.monotonic() < deadline:
+        rc = proc.poll()
+        if rc is not None:
+            break
+        time.sleep(0.05)
+    if rc is None:
+        raise AssertionError("dead tty: child did not exit within 5s of master close")
+    # Give a reaper moment and confirm the process is really gone (no lingering spinner).
+    time.sleep(0.3)
+    assert proc.poll() is not None, "dead tty: child still running after exit report"
 
 # 7. Non-TTY stdin/stdout -> clean NotATty non-zero exit with zero ANSI escapes
 env = os.environ.copy()

@@ -476,13 +476,21 @@ env.update({
     "TERM": "xterm-256color",
 })
 master_fd, slave_fd = open_sized_pty()
-proc = subprocess.Popen(
-    [TDL, "logout", "--reconnect-timeout", "2s"],
-    stdin=slave_fd, stdout=slave_fd, stderr=slave_fd, env=env, close_fds=True,
-)
-os.close(slave_fd)
-out = drain_pty(master_fd, timeout=15.0, proc=proc)
-rc = proc.wait(timeout=15)
+proc = None
+try:
+    proc = subprocess.Popen(
+        [TDL, "logout", "--reconnect-timeout", "2s"],
+        stdin=slave_fd, stdout=slave_fd, stderr=slave_fd, env=env, close_fds=True,
+    )
+    os.close(slave_fd)
+    slave_fd = None
+    out = drain_pty(master_fd, timeout=15.0, proc=proc)
+    rc = proc.wait(timeout=15)
+finally:
+    if slave_fd is not None:
+        os.close(slave_fd)
+    cleanup_pty_proc(proc, master_fd)
+    close_streams(srv, *conns)
 text = out.decode("utf-8", "replace")
 assert rc == 0, f"logout exited {rc}: {text!r}"
 assert "Connecting to Telegram" in text, f"indicator never drawn: {text!r}"
