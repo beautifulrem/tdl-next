@@ -61,21 +61,11 @@ impl<'a> From<&'a UserSummary> for ExportedUserRecord<'a> {
     }
 }
 
-pub(crate) async fn export_users(
+async fn fetch_participant_buckets(
     engine: &EngineHandle,
-    opts: ChatUsersOptions,
+    peer: &tdl_protocol::PeerRefData,
     cancel: &CancelToken,
-) -> Result<ChatUsersSummary, EngineError> {
-    if opts.chat.trim().is_empty() {
-        return Err(EngineError::InvalidInput("missing chat target".to_string()));
-    }
-    let peer = resolve_peer_str(engine, &opts.chat, cancel).await?;
-    if peer.kind == PeerIdKind::User {
-        return Err(EngineError::InvalidInput(
-            "invalid type of chat: channels and groups are supported only".to_string(),
-        ));
-    }
-
+) -> Result<([Vec<UserSummary>; 5], Vec<String>), EngineError> {
     let mut buckets: [(&'static str, ParticipantFilter, Vec<UserSummary>); 5] = [
         ("users", ParticipantFilter::Default, Vec::new()),
         ("admins", ParticipantFilter::Admins, Vec::new()),
@@ -105,7 +95,7 @@ pub(crate) async fn export_users(
             continue;
         }
         match retry_on_flood_raw(engine, cancel, || {
-            engine.backend().list_participants(&peer, filter.clone())
+            engine.backend().list_participants(peer, filter.clone())
         })
         .await?
         {
@@ -149,20 +139,33 @@ pub(crate) async fn export_users(
         }
     }
 
-    let skipped_buckets: Vec<String> = buckets
+    let skipped_buckets = buckets
         .iter()
         .zip(skipped)
         .filter(|&(_, is_skipped)| is_skipped)
         .map(|((name, _, _), _)| (*name).to_string())
         .collect();
+    let [(_, _, u), (_, _, a), (_, _, k), (_, _, b), (_, _, bots)] = buckets;
+    Ok(([u, a, k, b, bots], skipped_buckets))
+}
 
-    let [
-        (_, _, users),
-        (_, _, admins),
-        (_, _, kicked),
-        (_, _, banned),
-        (_, _, bots),
-    ] = buckets;
+pub(crate) async fn export_users(
+    engine: &EngineHandle,
+    opts: ChatUsersOptions,
+    cancel: &CancelToken,
+) -> Result<ChatUsersSummary, EngineError> {
+    if opts.chat.trim().is_empty() {
+        return Err(EngineError::InvalidInput("missing chat target".to_string()));
+    }
+    let peer = resolve_peer_str(engine, &opts.chat, cancel).await?;
+    if peer.kind == PeerIdKind::User {
+        return Err(EngineError::InvalidInput(
+            "invalid type of chat: channels and groups are supported only".to_string(),
+        ));
+    }
+
+    let ([users, admins, kicked, banned, bots], skipped_buckets) =
+        fetch_participant_buckets(engine, &peer, cancel).await?;
     let summary = ChatUsersSummary {
         chat_id: peer.id,
         output_path: opts.output.clone(),

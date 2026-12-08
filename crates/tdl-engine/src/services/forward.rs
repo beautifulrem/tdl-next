@@ -90,6 +90,45 @@ struct ForwardUnit {
     msgs: Vec<MessageSummary>,
 }
 
+fn record_dry_run_unit(
+    engine: &EngineHandle,
+    summary: &mut ForwardSummary,
+    unit: &ForwardUnit,
+    target: ForwardTarget<'_>,
+    to_peer_label: &str,
+    mode: ForwardMode,
+    silent: bool,
+) {
+    let message_ids: Vec<i32> = if mode == ForwardMode::Clone {
+        unit.msgs
+            .iter()
+            .filter_map(|m| {
+                if m.media.is_none() && m.text.is_empty() {
+                    emit_skip_empty_clone_notice(engine, unit.from_peer.id, m.id);
+                    None
+                } else {
+                    Some(m.id)
+                }
+            })
+            .collect()
+    } else {
+        unit.msgs.iter().map(|m| m.id).collect()
+    };
+    if message_ids.is_empty() {
+        return;
+    }
+    summary.dry_run_count += message_ids.len();
+    summary.dry_run_items.push(ForwardDryRunItem {
+        from_peer_id: unit.from_peer.id,
+        message_ids,
+        to_peer_id: target.peer.id,
+        to_peer_label: to_peer_label.to_string(),
+        topic_id: target.topic_id,
+        mode,
+        silent,
+    });
+}
+
 pub(crate) async fn submit_forward(
     engine: &EngineHandle,
     opts: ForwardOptions,
@@ -126,7 +165,7 @@ pub(crate) async fn submit_forward(
     }
 
     // An empty `--to` resolves to Saved Messages.
-    let to_peer_label = if raw_to.is_empty() { "self" } else { raw_to }.to_string();
+    let to_peer_label = if raw_to.is_empty() { "self" } else { raw_to };
 
     let mut summary = ForwardSummary::default();
     let units = collect_forward_units(engine, &opts, source_specs, &mut summary, &cancel).await?;
@@ -138,38 +177,6 @@ pub(crate) async fn submit_forward(
     } else {
         opts.mode
     };
-
-    let record_dry_run = |summary: &mut ForwardSummary, unit: &ForwardUnit, mode| {
-        let message_ids: Vec<i32> = if mode == ForwardMode::Clone {
-            unit.msgs
-                .iter()
-                .filter_map(|m| {
-                    if m.media.is_none() && m.text.is_empty() {
-                        emit_skip_empty_clone_notice(engine, unit.from_peer.id, m.id);
-                        None
-                    } else {
-                        Some(m.id)
-                    }
-                })
-                .collect()
-        } else {
-            unit.msgs.iter().map(|m| m.id).collect()
-        };
-        if message_ids.is_empty() {
-            return;
-        }
-        summary.dry_run_count += message_ids.len();
-        summary.dry_run_items.push(ForwardDryRunItem {
-            from_peer_id: unit.from_peer.id,
-            message_ids,
-            to_peer_id: target_peer.id,
-            to_peer_label: to_peer_label.clone(),
-            topic_id,
-            mode,
-            silent: opts.silent,
-        });
-    };
-
     let target = ForwardTarget {
         peer: &target_peer,
         topic_id,
@@ -190,7 +197,15 @@ pub(crate) async fn submit_forward(
             } else {
                 ForwardMode::Clone
             };
-            record_dry_run(&mut summary, &unit, mode);
+            record_dry_run_unit(
+                engine,
+                &mut summary,
+                &unit,
+                target,
+                to_peer_label,
+                mode,
+                opts.silent,
+            );
             continue;
         }
 

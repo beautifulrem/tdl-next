@@ -398,6 +398,49 @@ async fn collect_download_candidates(
     Ok(candidates)
 }
 
+async fn resolve_planned_task_id(
+    engine: &EngineHandle,
+    opts: &DownloadOptions,
+    cand: &CandidateItem,
+    meta_key: &str,
+    terminal_existing: bool,
+    retry_guard: &crate::engine::RetryKeyGuard,
+) -> Result<(TransferId, bool), EngineError> {
+    if opts.restart {
+        prepare_restart_for_det_id(
+            engine,
+            meta_key,
+            cand.det_id,
+            &opts.namespace,
+            TransferKind::Download,
+            Some(cand.final_safe.as_path()),
+            retry_guard,
+        )
+        .await?;
+        Ok((cand.det_id, true))
+    } else if terminal_existing {
+        let dest_path = cand.final_safe.as_path();
+        let id = resolve_tracked_retry_id(
+            engine,
+            meta_key,
+            &opts.namespace,
+            TransferKind::Download,
+            |t| {
+                t.destination.as_deref().is_none_or(|d| d == dest_path)
+                    && t.media.as_ref().is_some_and(|m| {
+                        m.origin == cand.media.origin
+                            && same_download_payload(&m.location, &cand.media.location)
+                    })
+            },
+            retry_guard,
+        )
+        .await?;
+        Ok((id, false))
+    } else {
+        Ok((cand.det_id, false))
+    }
+}
+
 async fn plan_download_items(
     engine: &EngineHandle,
     opts: &DownloadOptions,
@@ -415,30 +458,19 @@ async fn plan_download_items(
     // Acquire per-`det_id` RetryKeyGuards BEFORE reading persisted task/destination state so
     // concurrent `submit_download` calls cannot observe stale state across the check-then-lock gap.
     for cand in candidates {
+        let label = format!("{}/{}", cand.peer_id, cand.msg_id);
         if !seen_dest_paths.insert(dest_collision_key(cand.final_safe.as_path())) {
             let err = EngineError::InvalidInput(format!(
                 "duplicate destination '{}' in download batch; include '{{{{ .MessageID }}}}' in template",
                 cand.final_safe.as_path().display()
             ));
-            record_failure(
-                summary,
-                &mut first_err,
-                format!("{}/{}", cand.peer_id, cand.msg_id),
-                err,
-            );
+            record_failure(summary, &mut first_err, label, err);
             continue;
         }
         let meta_key = dl_retry_key(cand.det_id);
         match engine.acquire_retry_key(meta_key.clone(), cand.det_id) {
             Ok(guard) => guarded.push((cand, meta_key, guard)),
-            Err(err) => {
-                record_failure(
-                    summary,
-                    &mut first_err,
-                    format!("{}/{}", cand.peer_id, cand.msg_id),
-                    err,
-                );
-            }
+            Err(err) => record_failure(summary, &mut first_err, label, err),
         }
     }
 
@@ -457,6 +489,7 @@ async fn plan_download_items(
         if cancel.is_cancelled() {
             return Err(EngineError::Canceled);
         }
+        let label = format!("{}/{}", cand.peer_id, cand.msg_id);
         let terminal_existing = !opts.restart
             && existing_map
                 .get(&cand.det_id)
@@ -475,69 +508,25 @@ async fn plan_download_items(
                  --overwrite to replace it",
                 cand.final_safe.as_path().display()
             ));
-            record_failure(
-                summary,
-                &mut first_err,
-                format!("{}/{}", cand.peer_id, cand.msg_id),
-                err,
-            );
+            record_failure(summary, &mut first_err, label, err);
             continue;
         }
 
-        let (task_id, restart) = if opts.restart {
-            match prepare_restart_for_det_id(
-                engine,
-                &meta_key,
-                cand.det_id,
-                &opts.namespace,
-                TransferKind::Download,
-                Some(cand.final_safe.as_path()),
-                &retry_guard,
-            )
-            .await
-            {
-                Ok(()) => (cand.det_id, true),
-                Err(err) => {
-                    record_failure(
-                        summary,
-                        &mut first_err,
-                        format!("{}/{}", cand.peer_id, cand.msg_id),
-                        err,
-                    );
-                    continue;
-                }
+        let (task_id, restart) = match resolve_planned_task_id(
+            engine,
+            opts,
+            &cand,
+            &meta_key,
+            terminal_existing,
+            &retry_guard,
+        )
+        .await
+        {
+            Ok(resolved) => resolved,
+            Err(err) => {
+                record_failure(summary, &mut first_err, label, err);
+                continue;
             }
-        } else if terminal_existing {
-            let dest_path = cand.final_safe.as_path();
-            match resolve_tracked_retry_id(
-                engine,
-                &meta_key,
-                &opts.namespace,
-                TransferKind::Download,
-                |t| {
-                    t.destination.as_deref().is_none_or(|d| d == dest_path)
-                        && t.media.as_ref().is_some_and(|m| {
-                            m.origin == cand.media.origin
-                                && same_download_payload(&m.location, &cand.media.location)
-                        })
-                },
-                &retry_guard,
-            )
-            .await
-            {
-                Ok(id) => (id, false),
-                Err(err) => {
-                    record_failure(
-                        summary,
-                        &mut first_err,
-                        format!("{}/{}", cand.peer_id, cand.msg_id),
-                        err,
-                    );
-                    continue;
-                }
-            }
-        } else {
-            (cand.det_id, false)
         };
 
         planned.push(PlannedItem {
