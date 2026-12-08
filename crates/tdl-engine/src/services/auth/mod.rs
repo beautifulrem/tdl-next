@@ -85,6 +85,7 @@ pub struct TdataAccountSummary {
 /// Inspection result from `inspect_tdata` for interactive account picking.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TdataInspection {
+    #[serde(serialize_with = "crate::services::serialize_path_display")]
     pub tdata_dir: PathBuf,
     pub accounts: Vec<TdataAccountSummary>,
 }
@@ -122,6 +123,7 @@ impl std::fmt::Debug for TdataImportOptions {
 /// Result of importing a Telegram Desktop `tdata` account.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TdataImportOutcome {
+    #[serde(serialize_with = "crate::services::serialize_path_display")]
     pub tdata_dir: PathBuf,
     pub account_index: u32,
     pub file_key: String,

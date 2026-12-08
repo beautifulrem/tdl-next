@@ -26,6 +26,7 @@ pub struct RedactedProxyReport {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RedactedConfigReport {
     pub namespace: String,
+    #[serde(serialize_with = "crate::services::serialize_path_display")]
     pub data_dir: PathBuf,
     pub storage_kind: String,
     pub app_kind: String,
@@ -44,6 +45,7 @@ pub struct RedactedConfigReport {
 /// SQLite persistence and permissions diagnostics.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct StorageDiagnostics {
+    #[serde(serialize_with = "crate::services::serialize_path_display")]
     pub db_path: PathBuf,
     pub db_strict_perms_ok: bool,
     pub db_perm_error: Option<String>,

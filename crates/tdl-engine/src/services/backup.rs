@@ -33,6 +33,7 @@ impl std::fmt::Debug for BackupOptions {
 /// Summary returned by `backup`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BackupSummary {
+    #[serde(serialize_with = "crate::services::serialize_path_display")]
     pub output_path: PathBuf,
     pub encrypted: bool,
     pub namespaces_exported: usize,

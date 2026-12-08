@@ -96,6 +96,7 @@ pub struct UpdateCheckResult {
 pub struct UpdateApplyResult {
     pub check: UpdateCheckResult,
     pub updated: bool,
+    #[serde(serialize_with = "crate::services::serialize_path_display")]
     pub binary_path: PathBuf,
     pub sha256_hex: String,
     pub signature_verified: bool,
