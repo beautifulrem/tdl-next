@@ -11,8 +11,8 @@ use grammers_tl_types::{self as tl, Cursor, Deserializable, Identifiable, Serial
 use tokio::io::AsyncWriteExt;
 use tokio::net::tcp::OwnedWriteHalf;
 use tokio::net::{TcpListener, TcpStream};
-use tokio::sync::Mutex;
-use tokio::task::JoinHandle;
+use tokio::sync::{Mutex, mpsc, oneshot};
+use tokio::task::{JoinHandle, JoinSet};
 
 use crate::crypto_server::{
     FullServerTransport, PlainDhState, decode_plain_packet, encode_plain_packet, encode_rpc_error,
@@ -36,6 +36,7 @@ pub struct MockDcHandle {
     pub is_cdn: bool,
     pub addr: SocketAddr,
     pub(super) metrics: Arc<DcMetricsInner>,
+    reset_tx: mpsc::UnboundedSender<oneshot::Sender<()>>,
     task: JoinHandle<()>,
 }
 
@@ -43,11 +44,35 @@ impl MockDcHandle {
     pub async fn metrics(&self) -> TcpMetricsSnapshot {
         self.metrics.snapshot().await
     }
+
+    /// Aborts all active connections (and their in-flight RPC tasks) on this DC and waits for
+    /// them to unwind before cluster state/metrics are reset.
+    pub(super) async fn reset_connections(&self) {
+        let (ack_tx, ack_rx) = oneshot::channel();
+        if self.reset_tx.send(ack_tx).is_ok() {
+            let _ = ack_rx.await;
+        }
+    }
 }
 
 impl Drop for MockDcHandle {
     fn drop(&mut self) {
         self.task.abort();
+    }
+}
+
+struct ActiveConnGuard(Arc<DcMetricsInner>);
+
+impl ActiveConnGuard {
+    fn new(metrics: Arc<DcMetricsInner>) -> Self {
+        metrics.on_connect();
+        Self(metrics)
+    }
+}
+
+impl Drop for ActiveConnGuard {
+    fn drop(&mut self) {
+        self.0.on_disconnect();
     }
 }
 
@@ -68,27 +93,45 @@ pub(super) fn spawn_dc(
     let addr = listener.local_addr().expect("listener addr");
     let metrics = Arc::new(DcMetricsInner::new(is_media_only));
     let m_clone = Arc::clone(&metrics);
+    let (reset_tx, mut reset_rx) = mpsc::unbounded_channel::<oneshot::Sender<()>>();
     let task = tokio::spawn(async move {
-        while let Ok((stream, _peer)) = listener.accept().await {
-            let s = Arc::clone(&shared);
-            let m = Arc::clone(&m_clone);
-            tokio::spawn(async move {
-                m.on_connect();
-                if let Err(err) = handle_dc_connection(
-                    stream,
-                    dc_id,
-                    addr.port(),
-                    is_media_only,
-                    is_cdn,
-                    s,
-                    Arc::clone(&m),
-                )
-                .await
-                {
-                    eprintln!("mock DC {dc_id} (media={is_media_only}, cdn={is_cdn}) error: {err}");
+        let mut conns: JoinSet<()> = JoinSet::new();
+        loop {
+            tokio::select! {
+                biased;
+                Some(ack) = reset_rx.recv() => {
+                    conns.abort_all();
+                    while conns.join_next().await.is_some() {}
+                    let _ = ack.send(());
                 }
-                m.on_disconnect();
-            });
+                Some(_) = conns.join_next(), if !conns.is_empty() => {}
+                accept_res = listener.accept() => {
+                    let Ok((stream, _peer)) = accept_res else {
+                        break;
+                    };
+                    while conns.try_join_next().is_some() {}
+                    let s = Arc::clone(&shared);
+                    let m = Arc::clone(&m_clone);
+                    conns.spawn(async move {
+                        let _conn_guard = ActiveConnGuard::new(Arc::clone(&m));
+                        if let Err(err) = handle_dc_connection(
+                            stream,
+                            dc_id,
+                            addr.port(),
+                            is_media_only,
+                            is_cdn,
+                            s,
+                            m,
+                        )
+                        .await
+                        {
+                            eprintln!(
+                                "mock DC {dc_id} (media={is_media_only}, cdn={is_cdn}) error: {err}"
+                            );
+                        }
+                    });
+                }
+            }
         }
     });
 
@@ -98,6 +141,7 @@ pub(super) fn spawn_dc(
         is_cdn,
         addr,
         metrics,
+        reset_tx,
         task,
     }
 }
@@ -216,6 +260,7 @@ async fn handle_dc_connection(
         Arc::new(Mutex::new((FullServerTransport::default(), writer, 0i64)));
     let mut dh_state = PlainDhState::default();
     let conn_layer = Arc::new(AtomicI32::new(0));
+    let mut rpc_tasks: JoinSet<()> = JoinSet::new();
 
     loop {
         let Some(frame) = recv_transport.read_frame(&mut reader).await? else {
@@ -317,12 +362,13 @@ async fn handle_dc_connection(
                 _ => {}
             }
 
+            while rpc_tasks.try_join_next().is_some() {}
             let s = Arc::clone(&shared);
             let m = Arc::clone(&metrics);
             let ws = Arc::clone(&writer_state);
             let ak = auth_key.clone();
             let cl = Arc::clone(&conn_layer);
-            tokio::spawn(async move {
+            rpc_tasks.spawn(async move {
                 match dispatch_rpc(
                     dc_id,
                     port,

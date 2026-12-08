@@ -586,6 +586,11 @@ impl MockTelegramCluster {
 
     /// Resets all cluster state, faults, metrics, audit logs, and auth config in-place without rebinding TCP ports.
     pub async fn reset(&self, e2e_defaults: bool, seed_default: bool) {
+        // Cancel all active connections and sleeping/stalled RPC tasks before clearing state
+        // so pre-reset handlers cannot wake up later and contaminate subsequent tests.
+        for h in self.all_handles() {
+            h.reset_connections().await;
+        }
         self.shared.reset_shared(e2e_defaults).await;
         self.clear_audit_log().await;
         for h in self.all_handles() {

@@ -112,6 +112,7 @@ pub(super) async fn handle_get_participants(
             ));
         }
     }
+    drop((users_map, bot_ids, self_ids));
     let chats = shared
         .channels
         .read()
@@ -233,11 +234,11 @@ pub(super) async fn handle_get_dialogs(
 ) -> tl::enums::messages::Dialogs {
     let channels = shared.channels.read().await;
     let unjoined = shared.unjoined_channels.read().await;
+    let forbidden = shared.forbidden_channels.read().await;
     let chats = shared.chats.read().await;
     let users = shared.users.read().await;
-    let self_ids = shared.user_is_self_ids.read().await;
     let bot_ids = shared.bot_user_ids.read().await;
-    let forbidden = shared.forbidden_channels.read().await;
+    let self_ids = shared.user_is_self_ids.read().await;
     let msgs_map = shared.messages.read().await;
     let self_uid = shared.auth_cfg.read().await.user_id;
 
