@@ -21,7 +21,7 @@ use super::download_common::{
 };
 use super::resume::now_unix_ms;
 use super::{
-    ActiveWorkerGuard, KernelUploadRequest, TransferKernel, UploadedFileHandle,
+    ActiveWorkerGuard, ClaimRequest, KernelUploadRequest, TransferKernel, UploadedFileHandle,
     validate_existing_for_start,
 };
 use crate::CancelToken;
@@ -74,13 +74,12 @@ struct OpenedUploadSource {
     total_size: u64,
 }
 
-struct PreparedUploadClaim {
+struct UploadPlan {
     is_big: bool,
     file_id: i64,
     part_size: i32,
     total_parts: i32,
     total_parts_u64: u64,
-    claim_spec: TaskClaimSpec,
 }
 
 fn select_upload_part_size(configured: i32, total_size: u64) -> i32 {
@@ -168,7 +167,7 @@ impl TransferKernel {
         initial_id: TransferId,
         total_size: u64,
         mtime: (Option<i64>, Option<u32>),
-    ) -> Result<PreparedUploadClaim, EngineError> {
+    ) -> Result<(TaskClaimSpec, UploadPlan), EngineError> {
         let now_ms = now_unix_ms();
         let part_size = select_upload_part_size(self.config.app.part_size, total_size);
         let meta_key = upload_state_key(initial_id);
@@ -232,13 +231,8 @@ impl TransferKernel {
         let total_parts = i32::try_from(total_parts_u64)
             .map_err(|_| EngineError::InvalidInput("upload exceeds maximum part count".into()))?;
 
-        Ok(PreparedUploadClaim {
-            is_big: should_use_big_file(total_size),
-            file_id: state.file_id,
-            part_size: state.part_size,
-            total_parts,
-            total_parts_u64,
-            claim_spec: TaskClaimSpec {
+        Ok((
+            TaskClaimSpec {
                 task,
                 restart: req.restart,
                 precondition,
@@ -246,19 +240,28 @@ impl TransferKernel {
                 metadata_update,
                 now_ms,
             },
-        })
+            UploadPlan {
+                is_big: should_use_big_file(total_size),
+                file_id: state.file_id,
+                part_size: state.part_size,
+                total_parts,
+                total_parts_u64,
+            },
+        ))
     }
 
     async fn finalize_upload_task(
         &self,
         task: &mut TransferTask,
-        source_file: Arc<std::fs::File>,
-        source_path: PathBuf,
+        shared: &UploadSharedState,
         source_modified: Option<std::time::SystemTime>,
-        total_size: u64,
-        is_big: bool,
+        home_dc: i32,
+        claim_tracker: &ClaimTracker,
     ) -> Result<String, EngineError> {
-        let checksum = if is_big {
+        let source_file = Arc::clone(&shared.source_file);
+        let source_path = shared.source_path.clone();
+        let total_size = shared.total_size;
+        let checksum = if shared.is_big {
             String::new()
         } else {
             stream_md5_hex(Arc::clone(&source_file), source_path.clone(), total_size).await?
@@ -288,6 +291,25 @@ impl TransferKernel {
             None,
         )
         .await?;
+        claim_tracker.mark_settled(TransferState::Completed);
+        self.emit_progress(ProgressParams {
+            task_id: shared.task_id,
+            namespace: &shared.namespace,
+            kind: TransferKind::Upload,
+            state: TransferState::Completed,
+            bytes_done: total_size,
+            resumed_bytes: shared.resumed_bytes,
+            total_bytes: total_size,
+            chunks_done: shared.total_chunks,
+            total_chunks: shared.total_chunks.max(1),
+            started_at: shared.started_at,
+            active_workers: 0,
+            target_workers: self
+                .pool
+                .adaptive()
+                .target_workers(home_dc, self.config.app.threads),
+            force: true,
+        });
         Ok(checksum)
     }
 
@@ -367,88 +389,47 @@ impl TransferKernel {
         } = Self::open_upload_source(&req).await?;
 
         let initial_id = req.task_id.unwrap_or_default();
-        let existing_precheck = self.storage.get_task(initial_id).await?;
-        validate_existing_for_start(
-            existing_precheck.as_ref(),
-            TransferKind::Upload,
-            &req.namespace,
-            req.restart,
-        )?;
-        let _slot = self
-            .pool
-            .acquire_task_slot(Some(total_size), cancel)
+        let (_slot, mut task, plan) = self
+            .acquire_slot_and_claim(
+                ClaimRequest {
+                    initial_id,
+                    kind: TransferKind::Upload,
+                    namespace: &req.namespace,
+                    restart: req.restart,
+                    known_total: Some(total_size),
+                    destination: Some(req.source_path.clone()),
+                    pause_on_cancel: req.pause_on_cancel,
+                },
+                &ctrl,
+                &claim_tracker,
+                || self.prepare_upload_claim(&req, initial_id, total_size, mtime),
+            )
             .await?;
-        if cancel.is_cancelled() {
-            return Err(EngineError::Canceled);
-        }
-
-        const MAX_CLAIM_RETRIES: usize = 4;
-        let mut claimed_upload = None;
-        for _ in 0..MAX_CLAIM_RETRIES {
-            if cancel.is_cancelled() {
-                return Err(EngineError::Canceled);
-            }
-            let prepared = self
-                .prepare_upload_claim(&req, initial_id, total_size, mtime)
-                .await?;
-            if let Some(task) = self
-                .claim_transfer_task(
-                    prepared.claim_spec,
-                    Some(total_size),
-                    Some(req.source_path.clone()),
-                    &claim_tracker,
-                )
-                .await?
-            {
-                claimed_upload = Some((
-                    prepared.is_big,
-                    prepared.file_id,
-                    prepared.part_size,
-                    prepared.total_parts,
-                    prepared.total_parts_u64,
-                    task,
-                ));
-                break;
-            }
-        }
-        let (is_big, file_id, effective_part_size, total_parts, total_parts_u64, mut task) =
-            claimed_upload.ok_or_else(|| {
-                EngineError::InvalidInput(format!(
-                    "task {initial_id} changed concurrently before upload claim could commit"
-                ))
-            })?;
-        if cancel.is_cancelled() {
-            return self
-                .handle_transfer_cancel(
-                    &mut task,
-                    ctrl.effective_pause_on_cancel(req.pause_on_cancel),
-                    &claim_tracker,
-                )
-                .await;
-        }
         let task_id = task.id;
 
-        let pending_parts: VecDeque<(i32, u64, usize)> = (0..total_parts)
+        let pending_parts: VecDeque<(i32, u64, usize)> = (0..plan.total_parts)
             .filter_map(|idx| {
-                let off = (idx as u64) * (effective_part_size as u64);
-                let len = ((total_size - off).min(effective_part_size as u64)) as usize;
+                let off = (idx as u64) * (plan.part_size as u64);
+                let len = ((total_size - off).min(plan.part_size as u64)) as usize;
                 (!task.bitmap.contains_range(off, len as u64)).then_some((idx, off, len))
             })
             .collect();
 
-        let completed_chunks = total_parts_u64.saturating_sub(pending_parts.len() as u64);
+        let completed_chunks = plan
+            .total_parts_u64
+            .saturating_sub(pending_parts.len() as u64);
         let upload_shared = Arc::new(UploadSharedState {
             task_id,
             namespace: req.namespace.clone(),
             source_path: req.source_path.clone(),
             source_file: Arc::clone(&source_file),
-            file_id,
-            total_parts,
-            is_big,
+            file_id: plan.file_id,
+            total_parts: plan.total_parts,
+            is_big: plan.is_big,
             total_size,
             bytes_done: AtomicU64::new(task.bitmap.completed_bytes()),
             chunks_done: AtomicU64::new(completed_chunks),
-            total_chunks: total_parts_u64,
+            total_chunks: plan.total_parts_u64,
             active_workers: AtomicU64::new(0),
             started_at: Instant::now(),
             resumed_bytes: task.bitmap.completed_bytes(),
@@ -479,18 +460,14 @@ impl TransferKernel {
         let md5_checksum = match self
             .finalize_upload_task(
                 &mut task,
-                source_file,
-                req.source_path,
+                &upload_shared,
                 source_modified,
-                total_size,
-                is_big,
+                home_dc,
+                &claim_tracker,
             )
             .await
         {
-            Ok(checksum) => {
-                claim_tracker.mark_settled(TransferState::Completed);
-                checksum
-            }
+            Ok(checksum) => checksum,
             Err(err) => {
                 self.fail_task_and_emit(&mut task, &err, &claim_tracker)
                     .await;
@@ -498,33 +475,14 @@ impl TransferKernel {
             }
         };
 
-        self.emit_progress(ProgressParams {
-            task_id,
-            namespace: &req.namespace,
-            kind: TransferKind::Upload,
-            state: TransferState::Completed,
-            bytes_done: total_size,
-            resumed_bytes: upload_shared.resumed_bytes,
-            total_bytes: total_size,
-            chunks_done: total_parts_u64,
-            total_chunks: total_parts_u64.max(1),
-            started_at: upload_shared.started_at,
-            active_workers: 0,
-            target_workers: self
-                .pool
-                .adaptive()
-                .target_workers(home_dc, self.config.app.threads),
-            force: true,
-        });
-
         Ok(UploadedFileHandle {
             task_id,
             descriptor: UploadedFileDescriptor {
-                file_id,
-                parts: total_parts,
+                file_id: plan.file_id,
+                parts: plan.total_parts,
                 name: req.upload_name,
                 md5_checksum,
-                is_big,
+                is_big: plan.is_big,
                 mime_type: req.mime_type,
                 is_photo: req.is_photo,
                 caption: req.caption,

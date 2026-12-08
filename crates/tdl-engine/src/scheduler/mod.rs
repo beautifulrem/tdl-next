@@ -24,7 +24,7 @@ use crate::disk::StagingPaths;
 use crate::engine::{ClaimTracker, EngineHandle, TaskControl};
 use crate::error::EngineError;
 use crate::events::{EngineEvent, TaskProgressSnapshot};
-use crate::pool::DcPoolCoordinator;
+use crate::pool::{DcPoolCoordinator, TaskSlotPermit};
 use crate::takeout::TakeoutLease;
 use crate::transfer_lock::{acquire_shared_transfer_lock, transfer_lock_path};
 
@@ -169,6 +169,16 @@ pub struct TransferKernel {
     pub(super) pool: Arc<DcPoolCoordinator>,
 }
 
+pub(super) struct ClaimRequest<'a> {
+    pub initial_id: TransferId,
+    pub kind: TransferKind,
+    pub namespace: &'a Namespace,
+    pub restart: bool,
+    pub known_total: Option<u64>,
+    pub destination: Option<PathBuf>,
+    pub pause_on_cancel: bool,
+}
+
 impl TransferKernel {
     /// Creates a new [`TransferKernel`].
     pub fn new(config: EngineConfig, storage: StorageHandle, pool: Arc<DcPoolCoordinator>) -> Self {
@@ -177,6 +187,81 @@ impl TransferKernel {
             storage,
             pool,
         }
+    }
+
+    /// Pre-validates task ownership, acquires a concurrency slot, claims the task with
+    /// optimistic concurrency retries, and settles immediately if canceled before work begins.
+    pub(super) async fn acquire_slot_and_claim<T, F, Fut>(
+        &self,
+        claim: ClaimRequest<'_>,
+        ctrl: &TaskControl,
+        claim_tracker: &ClaimTracker,
+        mut prepare: F,
+    ) -> Result<(TaskSlotPermit, TransferTask, T), EngineError>
+    where
+        F: FnMut() -> Fut,
+        Fut: std::future::Future<Output = Result<(TaskClaimSpec, T), EngineError>>,
+    {
+        let cancel = &ctrl.cancel;
+        if cancel.is_cancelled() {
+            return Err(EngineError::Canceled);
+        }
+        let existing_precheck = self.storage.get_task(claim.initial_id).await?;
+        validate_existing_for_start(
+            existing_precheck.as_ref(),
+            claim.kind,
+            claim.namespace,
+            claim.restart,
+        )?;
+        let slot = self
+            .pool
+            .acquire_task_slot(claim.known_total, cancel)
+            .await?;
+        if cancel.is_cancelled() {
+            return Err(EngineError::Canceled);
+        }
+
+        const MAX_CLAIM_RETRIES: usize = 4;
+        let mut claimed = None;
+        for _ in 0..MAX_CLAIM_RETRIES {
+            if cancel.is_cancelled() {
+                return Err(EngineError::Canceled);
+            }
+            let (claim_spec, meta) = prepare().await?;
+            if let Some(task) = self
+                .claim_transfer_task(
+                    claim_spec,
+                    claim.known_total,
+                    claim.destination.clone(),
+                    claim_tracker,
+                )
+                .await?
+            {
+                claimed = Some((task, meta));
+                break;
+            }
+        }
+        let (mut task, meta) = claimed.ok_or_else(|| {
+            let label = match claim.kind {
+                TransferKind::Download => "download",
+                TransferKind::Upload => "upload",
+                TransferKind::Forward => "forward",
+            };
+            EngineError::InvalidInput(format!(
+                "task {} changed concurrently before {label} claim could commit",
+                claim.initial_id
+            ))
+        })?;
+        if cancel.is_cancelled() {
+            return self
+                .handle_transfer_cancel(
+                    &mut task,
+                    ctrl.effective_pause_on_cancel(claim.pause_on_cancel),
+                    claim_tracker,
+                )
+                .await;
+        }
+        Ok((slot, task, meta))
     }
 
     /// Executes a chunked download (known-size parallel or unknown-size streaming) with
@@ -196,59 +281,29 @@ impl TransferKernel {
             acquire_shared_transfer_lock(transfer_lock_path(&self.storage, &self.config), cancel)
                 .await?;
         verify_download_paths(&paths, req.overwrite).await?;
-        if cancel.is_cancelled() {
-            return Err(EngineError::Canceled);
-        }
-        let existing_precheck = self.storage.get_task(task_id).await?;
-        validate_existing_for_start(
-            existing_precheck.as_ref(),
-            TransferKind::Download,
-            &req.namespace,
-            req.restart,
-        )?;
-        let known_total = req.media.size;
-        let _slot = self.pool.acquire_task_slot(known_total, cancel).await?;
-        if cancel.is_cancelled() {
-            return Err(EngineError::Canceled);
-        }
 
-        const MAX_CLAIM_RETRIES: usize = 4;
-        let mut claimed_task = None;
-        for _ in 0..MAX_CLAIM_RETRIES {
-            if cancel.is_cancelled() {
-                return Err(EngineError::Canceled);
-            }
-            let now_ms = now_unix_ms();
-            let claim_spec = self
-                .prepare_download_claim(&req, task_id, &paths, now_ms)
-                .await?;
-            if let Some(task) = self
-                .claim_transfer_task(
-                    claim_spec,
+        let known_total = req.media.size;
+        let (_slot, mut task, ()) = self
+            .acquire_slot_and_claim(
+                ClaimRequest {
+                    initial_id: task_id,
+                    kind: TransferKind::Download,
+                    namespace: &req.namespace,
+                    restart: req.restart,
                     known_total,
-                    Some(paths.final_path.as_path().to_path_buf()),
-                    &claim_tracker,
-                )
-                .await?
-            {
-                claimed_task = Some(task);
-                break;
-            }
-        }
-        let mut task = claimed_task.ok_or_else(|| {
-            EngineError::InvalidInput(format!(
-                "task {task_id} changed concurrently before download claim could commit"
-            ))
-        })?;
-        if cancel.is_cancelled() {
-            return self
-                .handle_transfer_cancel(
-                    &mut task,
-                    ctrl.effective_pause_on_cancel(req.pause_on_cancel),
-                    &claim_tracker,
-                )
-                .await;
-        }
+                    destination: Some(paths.final_path.as_path().to_path_buf()),
+                    pause_on_cancel: req.pause_on_cancel,
+                },
+                &ctrl,
+                &claim_tracker,
+                || async {
+                    let spec = self
+                        .prepare_download_claim(&req, task_id, &paths, now_unix_ms())
+                        .await?;
+                    Ok((spec, ()))
+                },
+            )
+            .await?;
         let task_id = task.id;
 
         let outcome = match known_total {
