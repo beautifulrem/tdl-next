@@ -284,9 +284,8 @@ async fn serve_until_cancelled(
     .await;
 
     let stopped = if interrupted_signal(local_sig).is_some() {
-        tokio::time::timeout(SIGNAL_SHUTDOWN_TIMEOUT, handle.shutdown())
-            .await
-            .unwrap_or(Ok(()))
+        let _ = tokio::time::timeout(SIGNAL_SHUTDOWN_TIMEOUT, handle.shutdown()).await;
+        Ok(())
     } else {
         handle.shutdown().await
     };
