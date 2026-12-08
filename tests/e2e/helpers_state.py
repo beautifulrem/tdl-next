@@ -139,7 +139,7 @@ def inspect_sqlite_wal_and_integrity(db_path: Path) -> tuple[str, str]:
 
 
 def _committed_bytes(sandbox: Sandbox, out_dir: Path) -> int:
-    """Largest `chunk_bitmaps.completed_bytes` of a task staging its `.part` in `out_dir`."""
+    """Largest `chunk_bitmaps.completed_bytes` of a non-terminal task with a live `.part` in `out_dir`."""
     out_root = out_dir.resolve()
     best = -1
     for db in find_sqlite_dbs(sandbox):
@@ -147,14 +147,18 @@ def _committed_bytes(sandbox: Sandbox, out_dir: Path) -> int:
         try:
             rows = conn.execute(
                 "SELECT t.staging_path, b.completed_bytes FROM chunk_bitmaps b "
-                "JOIN tasks t ON t.id = b.task_id"
+                "JOIN tasks t ON t.id = b.task_id "
+                "WHERE t.state NOT IN ('completed', 'canceled')"
             ).fetchall()
         except sqlite3.OperationalError:
             continue
         finally:
             conn.close()
         for staging_path, completed in rows:
-            if staging_path and Path(staging_path).resolve().is_relative_to(out_root):
+            if not staging_path:
+                continue
+            p = Path(staging_path).resolve()
+            if p.is_relative_to(out_root) and p.is_file():
                 best = max(best, int(completed))
     return best
 
