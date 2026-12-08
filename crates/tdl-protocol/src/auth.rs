@@ -317,7 +317,7 @@ pub(crate) async fn check_password_rpc(
     let home_dc = session.home_dc_id();
     let mut pwd = (*challenge.password_tl).clone();
 
-    let (srp_id, a, m1) = match compute_srp_if_valid(&pwd, password).await? {
+    let (mut srp_id, mut a, mut m1) = match compute_srp_if_valid(&pwd, password).await? {
         Some(srp) => srp,
         None => {
             pwd = *fetch_password_challenge(handle, home_dc, reconnect_timeout)
@@ -331,22 +331,42 @@ pub(crate) async fn check_password_rpc(
         }
     };
 
-    let req = tl::functions::auth::CheckPassword {
-        password: tl::enums::InputCheckPasswordSrp::Srp(tl::types::InputCheckPasswordSrp {
-            srp_id,
-            a,
-            m1,
-        }),
-    };
+    for attempt in 0..2 {
+        let req = tl::functions::auth::CheckPassword {
+            password: tl::enums::InputCheckPasswordSrp::Srp(tl::types::InputCheckPasswordSrp {
+                srp_id,
+                a,
+                m1,
+            }),
+        };
 
-    match invoke_dc_raw_with_timeout(handle, home_dc, &req, reconnect_timeout).await {
-        Ok(tl::enums::auth::Authorization::Authorization(auth)) => Ok(extract_auth_outcome(auth)),
-        Ok(tl::enums::auth::Authorization::SignUpRequired(_)) => Err(ProtocolError::SignUpRequired),
-        Err(err) if err.is("PASSWORD_HASH_INVALID") => Err(ProtocolError::InvalidPassword {
-            hint: pwd.hint.clone(),
-        }),
-        Err(err) => Err(ProtocolError::from_invocation_error(err)),
+        match invoke_dc_raw_with_timeout(handle, home_dc, &req, reconnect_timeout).await {
+            Ok(tl::enums::auth::Authorization::Authorization(auth)) => {
+                return Ok(extract_auth_outcome(auth));
+            }
+            Ok(tl::enums::auth::Authorization::SignUpRequired(_)) => {
+                return Err(ProtocolError::SignUpRequired);
+            }
+            Err(err) if err.is("PASSWORD_HASH_INVALID") => {
+                return Err(ProtocolError::InvalidPassword {
+                    hint: pwd.hint.clone(),
+                });
+            }
+            Err(err) if attempt == 0 && err.is("SRP_ID_INVALID") => {
+                pwd = *fetch_password_challenge(handle, home_dc, reconnect_timeout)
+                    .await?
+                    .password_tl;
+                (srp_id, a, m1) = compute_srp_if_valid(&pwd, password).await?.ok_or_else(|| {
+                    ProtocolError::ProtocolViolation(
+                        "invalid 2FA DH parameters from server".to_string(),
+                    )
+                })?;
+            }
+            Err(err) => return Err(ProtocolError::from_invocation_error(err)),
+        }
     }
+
+    unreachable!("check_password_rpc loop always returns within two attempts")
 }
 
 pub(crate) async fn export_login_token_rpc(

@@ -327,6 +327,76 @@ async fn check_password_accepts_non_empty_srp_when_password_none_and_arbitrary_a
 }
 
 #[tokio::test]
+async fn check_password_refreshes_challenge_once_on_srp_id_invalid() {
+    let cluster = MockTelegramCluster::start().await;
+    cluster
+        .configure_auth(|cfg| {
+            cfg.require_2fa = true;
+            cfg.srp_password = Some(b"valid-2fa".to_vec());
+        })
+        .await;
+
+    let session = cluster.build_unauthed_client_session();
+    let backend = GrammersBackend::connect(
+        Arc::clone(&session),
+        cluster.backend_config(BackendConfig::default()),
+    )
+    .await
+    .expect("connect");
+
+    let tok = backend
+        .request_login_code("10000000002", "hash")
+        .await
+        .expect("send code");
+    assert!(matches!(
+        backend.sign_in_code(&tok, "12345").await,
+        Err(ProtocolError::PasswordRequired)
+    ));
+
+    let challenge = backend.password_challenge().await.expect("getPassword");
+    cluster
+        .faults
+        .update(|f| {
+            f.generic_rules.push(GenericFaultRule {
+                rpc_name: "auth.checkPassword".to_string(),
+                dc_id: None,
+                file_id: None,
+                participant_filter: None,
+                action: GenericFaultAction::RpcError,
+                remaining: Some(1),
+                code: 400,
+                message: "SRP_ID_INVALID".to_string(),
+                stall_ms: 0,
+                then_rules: Vec::new(),
+            });
+        })
+        .await;
+
+    let auth = backend
+        .check_password(&challenge, b"valid-2fa")
+        .await
+        .expect("check_password should refresh challenge and succeed on retry");
+    assert_eq!(auth.user_id, 42_001);
+
+    let log = cluster.audit_log().await;
+    let get_pwd_count = log
+        .iter()
+        .filter(|e| e.rpc_name == "account.getPassword")
+        .count();
+    let check_pwd_count = log
+        .iter()
+        .filter(|e| e.rpc_name == "auth.checkPassword")
+        .count();
+    assert_eq!(
+        get_pwd_count, 2,
+        "expected initial + SRP_ID_INVALID refresh"
+    );
+    assert_eq!(check_pwd_count, 2, "expected initial + retry checkPassword");
+
+    backend.shutdown().await;
+}
+
+#[tokio::test]
 async fn seed_file_with_options_cdn_corrupt_hash() {
     let cluster = MockTelegramCluster::start().await;
     let payload = MockTelegramCluster::deterministic_bytes(131_072 + 4096, 0x77);
