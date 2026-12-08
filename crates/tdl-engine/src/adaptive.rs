@@ -96,10 +96,9 @@ impl AdaptiveConcurrencyController {
             state.min_rtt_at = Some(now);
         }
         let ewma_q8 = match (state.ewma_rtt_q8, prev_min) {
-            (_, None) => rtt_q8,
             (Some(_), Some(prev)) if rtt_ms < prev => rtt_q8,
-            (Some(prev_q8), _) => (prev_q8.saturating_mul(3).saturating_add(rtt_q8)) / 4,
-            (None, _) => rtt_q8,
+            (Some(prev_q8), Some(_)) => (prev_q8.saturating_mul(3).saturating_add(rtt_q8)) / 4,
+            (_, None) | (None, _) => rtt_q8,
         };
         state.ewma_rtt_q8 = Some(ewma_q8);
         state.min_rtt_ms = Some(min_rtt);

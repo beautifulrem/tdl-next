@@ -110,11 +110,12 @@ async fn collect_serve_entries(
                     .as_ref()
                     .and_then(|m| m.mime_type.clone())
                     .unwrap_or_else(|| "application/octet-stream".to_string());
+                let msg_id = msg.id;
                 let mtime = Some(i64::from(msg.date));
-                let media = MediaDescriptor::try_from(msg.clone())?;
+                let media = MediaDescriptor::try_from(msg)?;
                 entries.push(ServeMediaEntry {
                     dialog_id: spec.peer.id,
-                    message_id: msg.id,
+                    message_id: msg_id,
                     file_name,
                     mime_type,
                     total_size,

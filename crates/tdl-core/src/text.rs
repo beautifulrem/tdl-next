@@ -195,11 +195,7 @@ pub fn format_duration_secs(secs: u64) -> String {
 
 /// Formats a byte-per-second throughput rate using binary units.
 pub fn format_rate(bytes_per_sec: u64) -> String {
-    if bytes_per_sec == 0 {
-        "0 B/s".to_string()
-    } else {
-        format!("{}/s", format_binary_bytes(bytes_per_sec))
-    }
+    format!("{}/s", format_binary_bytes(bytes_per_sec))
 }
 
 /// Whole percent of `done` out of `total`, rounded down so unfinished work never reads

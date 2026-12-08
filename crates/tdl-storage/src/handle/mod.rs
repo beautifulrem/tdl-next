@@ -430,8 +430,7 @@ impl StorageHandle {
             .send_control(|reply| WriteCommand::Shutdown { reply })
             .await
         {
-            Ok(()) => Ok(()),
-            Err(StorageError::ActorClosed) => Ok(()),
+            Ok(()) | Err(StorageError::ActorClosed) => Ok(()),
             Err(e) => Err(e),
         };
         let _ = join.await;
