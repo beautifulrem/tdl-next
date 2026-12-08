@@ -10,12 +10,14 @@ Also needs tmux, ffmpeg, JetBrains Mono and WenQuanYi Zen Hei.
 
 from __future__ import annotations
 
+import shlex
 import shutil
 import subprocess
 import sys
 import tempfile
 import threading
 import time
+from collections.abc import Sequence
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
@@ -108,7 +110,9 @@ class Recorder:
         render.render(render.parse(text, self.cols, self.rows), self.title, cursor).save(path)
 
 
-def start_session(cols: int, rows: int, env: dict[str, str], cwd: Path, command: str) -> None:
+def start_session(
+    cols: int, rows: int, env: dict[str, str], cwd: Path, command: Sequence[str]
+) -> None:
     subprocess.run(["tmux", "-L", SOCKET, "kill-server"], capture_output=True)
     conf = cwd / "tmux.conf"
     conf.write_text(
@@ -119,7 +123,7 @@ def start_session(cols: int, rows: int, env: dict[str, str], cwd: Path, command:
             "-x", str(cols), "-y", str(rows), "-c", str(cwd)]
     for k, v in env.items():
         args += ["-e", f"{k}={v}"]
-    subprocess.run([*args, command], check=True, env=env)
+    subprocess.run([*args, shlex.join(command)], check=True, env=env)
 
 
 def type_text(text: str, delay: float = 0.045) -> None:
@@ -171,7 +175,7 @@ def scene_cli(env: dict[str, str], home: Path, cluster: MultiDcMockCluster) -> N
     env = {**env, "PATH": f"{bindir}:{env['PATH']}"}
     rc = home / "demo.bashrc"
     rc.write_text("PS1='\\n\\[\\e[1;36m\\]~/media\\[\\e[0m\\] \\[\\e[35m\\]❯\\[\\e[0m\\] '\n")
-    start_session(cols, rows, env, media, f"bash --rcfile {rc} --noprofile")
+    start_session(cols, rows, env, media, ["bash", "--rcfile", str(rc), "--noprofile"])
     time.sleep(0.5)
     tmux("send-keys", "-t", "demo", "clear", "Enter")
     time.sleep(0.2)
@@ -201,7 +205,7 @@ def scene_cli(env: dict[str, str], home: Path, cluster: MultiDcMockCluster) -> N
 def scene_tui(env: dict[str, str], home: Path, cluster: MultiDcMockCluster) -> None:
     cols, rows = 120, 34
     throttle(cluster, 0.5)
-    start_session(cols, rows, env, home, f"{TDLN} tui")
+    start_session(cols, rows, env, home, [str(TDLN), "tui"])
     with Recorder(cols, rows, "tdln tui", show_cursor=False) as rec:
         wait_for("Transfers", timeout=20)
         time.sleep(2.6)                      # banner, then the empty view's plasma

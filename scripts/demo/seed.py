@@ -57,7 +57,12 @@ SAM = MockUser(id=1002, access_hash=222233334444, first_name="Sam", last_name="W
 
 
 def demo_env(home: Path, cluster: MultiDcMockCluster) -> dict[str, str]:
-    env = {k: v for k, v in os.environ.items() if not k.startswith(("TDLN_", "TDL_"))}
+    proxy_vars = {"HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "NO_PROXY"}
+    env = {
+        k: v
+        for k, v in os.environ.items()
+        if not k.startswith(("TDLN_", "TDL_")) and k.upper() not in proxy_vars
+    }
     env.update(
         {
             "HOME": str(home),
@@ -66,6 +71,8 @@ def demo_env(home: Path, cluster: MultiDcMockCluster) -> dict[str, str]:
             "XDG_STATE_HOME": str(home / ".local/state"),
             "XDG_CACHE_HOME": str(home / ".cache"),
             "DBUS_SESSION_BUS_ADDRESS": "",
+            "TDLN_DISABLE_KEYRING": "1",
+            "TDLN_NO_SYSTEM_PROXY": "1",
             "TDLN_NO_UPDATE_CHECK": "1",
             "TERM": "xterm-256color",
             "COLORTERM": "truecolor",
