@@ -104,6 +104,7 @@ def test_f06_t1_qr_login_with_2fa_password_prompt(
     with MultiDcMockCluster() as cluster:
         cluster.state.qr_migrate_dc = 2
         cluster.state.qr_polls_before_success = 1
+        cluster.state.expected_password = qr_secret
         cluster.faults.add_rule(
             FaultRule(
                 rpc_name="auth.importLoginToken",

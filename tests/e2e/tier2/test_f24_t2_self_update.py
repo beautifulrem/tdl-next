@@ -135,8 +135,11 @@ def test_f24_t2_tampered_archive_rejected_binary_preserved(
                 ["update", "--yes"],
                 env={"TDLN_UPDATE_BASE_URL": srv.base_url},
             )
-            assert res.returncode != 0
+            res.assert_exit(6)
             assert "panicked at" not in res.stderr
+            assert "sha-256 mismatch" in res.stderr.lower(), (
+                f"Expected SHA-256 mismatch rejection before extraction, got:\n{res.stderr}"
+            )
             assert sha256_file(local_bin) == orig_sha
     finally:
         local_runner.cleanup()
@@ -154,8 +157,11 @@ def test_f24_t2_tampered_checksum_rejected_binary_preserved(
                 ["update", "--yes"],
                 env={"TDLN_UPDATE_BASE_URL": srv.base_url},
             )
-            assert res.returncode != 0
+            res.assert_exit(6)
             assert "panicked at" not in res.stderr
+            assert "sha-256 mismatch" in res.stderr.lower(), (
+                f"Expected SHA-256 mismatch rejection, got:\n{res.stderr}"
+            )
             assert sha256_file(local_bin) == orig_sha
     finally:
         local_runner.cleanup()
@@ -173,8 +179,11 @@ def test_f24_t2_http_404_release_fails_cleanly_binary_preserved(
                 ["update", "--yes"],
                 env={"TDLN_UPDATE_BASE_URL": srv.base_url},
             )
-            assert res.returncode != 0
+            res.assert_exit(6)
             assert "panicked at" not in res.stderr
+            assert "not found" in res.stderr.lower(), (
+                f"Expected HTTP 404 not-found diagnostic, got:\n{res.stderr}"
+            )
             assert sha256_file(local_bin) == orig_sha
     finally:
         local_runner.cleanup()
@@ -190,9 +199,13 @@ def test_f24_t2_unwritable_binary_dir_fails_with_permission_error(
         with MockUpdateServer(tag_name="v9.9.9") as srv:
             res = _run_update_unwritable(local_bin, local_runner, sandbox, srv.base_url)
 
-            assert res.returncode != 0
-            assert res.stderr.strip() != ""
-            assert "panicked at" not in res.stderr
+            res.assert_exit(5)
+            stderr_lower = res.stderr.lower()
+            assert "panicked at" not in stderr_lower
+            assert any(
+                w in stderr_lower
+                for w in ("permission denied", "read-only", "operation not permitted")
+            ), f"Expected permission/unwritable error diagnostic, got:\n{res.stderr}"
             assert sha256_file(local_bin) == orig_sha
     finally:
         local_runner.cleanup()
@@ -207,8 +220,13 @@ def test_f24_t2_self_signed_tls_server_rejected_strict_tls(
             ["update", "--dry-run"],
             env={"TDLN_UPDATE_BASE_URL": srv.base_url},
         )
-        assert res.returncode != 0
-        assert "panicked at" not in res.stderr
+        res.assert_exit(4)
+        stderr_lower = res.stderr.lower()
+        assert "panicked at" not in stderr_lower
+        assert any(
+            w in stderr_lower
+            for w in ("certificate", "tls", "unknown issuer", "error sending request")
+        ), f"Expected TLS rejection diagnostic, got:\n{res.stderr}"
 
 
 def test_f24_t2_only_n_skips_a_release_and_notify_off_silences_notices(

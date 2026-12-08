@@ -47,10 +47,12 @@ def test_f11_t2_recover_rejects_zstd_decompression_bomb(
     assert bomb_path.stat().st_size < 256 * 1024
 
     res = runner.run(["recover", "-f", str(bomb_path)], env=sandbox.env(), timeout=15.0)
-    assert res.returncode != 0, "Expected zstd bomb backup to be rejected"
+    res.assert_exit(5)
     combined = (res.stdout + res.stderr).lower()
     assert "panicked at" not in combined
-    assert len(combined.strip()) > 0
+    assert "maximum uncompressed limit" in combined, (
+        f"Expected bounded zstd decompression rejection, got:\n{combined}"
+    )
 
     # Existing state must remain uncorrupted
     verify_path = sandbox.workdir / "after_bomb.backup.tdln"

@@ -57,15 +57,7 @@ def test_f05_t2_wrong_2fa_password_rejected_no_secret_leak(
     wrong_pwd = "wrong-2fa-pass"
     with MultiDcMockCluster() as cluster:
         cluster.state.require_2fa = True
-        cluster.faults.add_rule(
-            FaultRule(
-                rpc_name="auth.checkPassword",
-                action="rpc_error",
-                error_code=400,
-                error_message="PASSWORD_HASH_INVALID",
-                remaining=1,
-            )
-        )
+        cluster.state.expected_password = "correct-2fa-pass"
 
         argv = [str(tdl_bin), "login", "-T", "code"]
         with PtySession(
@@ -91,7 +83,10 @@ def test_f05_t2_wrong_2fa_password_rejected_no_secret_leak(
 
             rc = pty_sess.wait(timeout=15.0)
             output = pty_sess.raw_output.decode("utf-8", errors="replace")
-            assert rc != 0, f"Expected non-zero exit for wrong 2FA password:\n{output}"
+            assert rc == 3, f"Expected Auth exit code 3 for wrong 2FA password, got {rc}:\n{output}"
+            assert "invalid 2fa password" in output.lower(), (
+                f"Expected invalid 2FA password diagnostic, got:\n{output}"
+            )
             assert pty_sess.slave_termios_is_canonical_echo() is True
 
         assert len(cluster.state.authorized_keys) == 0

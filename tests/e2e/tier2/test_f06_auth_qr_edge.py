@@ -85,21 +85,13 @@ def test_f06_t2_qr_login_wrong_2fa_password_rejected(
     with MultiDcMockCluster() as cluster:
         cluster.state.qr_migrate_dc = 2
         cluster.state.qr_polls_before_success = 1
+        cluster.state.expected_password = "correct-qr-2fa-pass"
         cluster.faults.add_rule(
             FaultRule(
                 rpc_name="auth.importLoginToken",
                 action="rpc_error",
                 error_code=401,
                 error_message="SESSION_PASSWORD_NEEDED",
-                remaining=1,
-            )
-        )
-        cluster.faults.add_rule(
-            FaultRule(
-                rpc_name="auth.checkPassword",
-                action="rpc_error",
-                error_code=400,
-                error_message="PASSWORD_HASH_INVALID",
                 remaining=1,
             )
         )
@@ -119,7 +111,10 @@ def test_f06_t2_qr_login_wrong_2fa_password_rejected(
             pty_sess.send(f"{bad_pwd}\r")
             rc = pty_sess.wait(timeout=15.0)
             output = pty_sess.raw_output.decode("utf-8", errors="replace")
-            assert rc != 0
+            assert rc == 3, f"Expected Auth exit code 3 for wrong QR 2FA password, got {rc}:\n{output}"
+            assert "invalid 2fa password" in output.lower(), (
+                f"Expected invalid 2FA password diagnostic, got:\n{output}"
+            )
             assert pty_sess.slave_termios_is_canonical_echo() is True
 
         assert len(cluster.state.authorized_keys) == 0

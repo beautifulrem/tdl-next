@@ -241,11 +241,11 @@ def write_zstd_bomb_backup_tdl(
     uncompressed_bytes: int = 128 * 1024 * 1024,
 ) -> Path:
     """Write a small zstd-compressed `.backup.tdln` expanding to `uncompressed_bytes`."""
-    if uncompressed_bytes < 64:
-        raise ValueError("uncompressed_bytes must be >= 64")
+    prefix = b'{"version":1,"namespaces":{"default":{"app_kind":"builtin","home_dc":1,"first_name":"'
+    suffix = b'"}}}'
+    if uncompressed_bytes < len(prefix) + len(suffix) + 1:
+        raise ValueError(f"uncompressed_bytes must be >= {len(prefix) + len(suffix) + 1}")
     path.parent.mkdir(parents=True, exist_ok=True)
-    prefix = b'{"default":{"bomb":"'
-    suffix = b'"}}'
     body_len = uncompressed_bytes - len(prefix) - len(suffix)
     chunk = b"A" * min(1024 * 1024, body_len)
 

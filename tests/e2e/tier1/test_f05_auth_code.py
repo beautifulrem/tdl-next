@@ -63,6 +63,7 @@ def test_f05_t1_login_code_with_2fa_srp_password(runner: TdlRunner, sandbox: San
     secret_2fa = "super-secret-2fa"
     with MultiDcMockCluster() as cluster:
         cluster.state.require_2fa = True
+        cluster.state.expected_password = secret_2fa
         output = login(
             runner,
             cluster,
