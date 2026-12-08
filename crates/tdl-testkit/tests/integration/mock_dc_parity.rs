@@ -608,3 +608,66 @@ async fn crypto_server_rejects_malformed_dh_msg_container_and_oversized_frame_wi
         .expect("write short len");
     assert!(rx.read_frame(&mut server_stream2).await.is_err());
 }
+
+#[tokio::test]
+async fn cluster_reset_unwinds_delayed_upload_rpcs_and_clears_in_flight_metrics() {
+    let cluster = MockTelegramCluster::start().await;
+    cluster
+        .faults
+        .update(|f| {
+            f.upload_delay = Some(std::time::Duration::from_secs(30));
+        })
+        .await;
+
+    let session = cluster.build_client_session();
+    let backend = Arc::new(
+        GrammersBackend::connect(session, BackendConfig::default())
+            .await
+            .expect("connect"),
+    );
+    let lease = backend.acquire_lane(1).await.expect("acquire dc1 lane");
+    let target_dc = if lease.is_media_only {
+        &cluster.dc1_media
+    } else {
+        &cluster.dc1_primary
+    };
+
+    let backend_bg = Arc::clone(&backend);
+    let upload_task = tokio::spawn(async move {
+        let _ = backend_bg
+            .save_file_part(&lease, 99_999, 0, vec![0xAB; 1024])
+            .await;
+    });
+
+    // Wait until the delayed saveFilePart RPC is actually in flight on DC 1.
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+    loop {
+        let snap = target_dc.metrics().await;
+        if snap.max_concurrent_uploads >= 1 {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "timed out waiting for delayed saveFilePart to enter in-flight state"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+
+    // Resetting the cluster must abort and await the inner RPC task so InFlightUploadGuard drops
+    // before metrics are re-zeroed and no uploaded bytes leak past reset.
+    cluster.reset(false, false).await;
+
+    let post_reset = target_dc.metrics().await;
+    assert_eq!(
+        post_reset.max_concurrent_uploads, 0,
+        "in_flight_uploads leaked across reset"
+    );
+    assert!(
+        cluster.get_uploaded_file(99_999).await.is_none(),
+        "aborted pre-reset upload must not land after reset"
+    );
+
+    upload_task.abort();
+    let _ = upload_task.await;
+    backend.shutdown().await;
+}

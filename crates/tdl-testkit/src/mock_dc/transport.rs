@@ -11,7 +11,7 @@ use grammers_tl_types::{self as tl, Cursor, Deserializable, Identifiable, Serial
 use tokio::io::AsyncWriteExt;
 use tokio::net::tcp::OwnedWriteHalf;
 use tokio::net::{TcpListener, TcpStream};
-use tokio::sync::{Mutex, mpsc, oneshot};
+use tokio::sync::{Mutex, mpsc, oneshot, watch};
 use tokio::task::{JoinHandle, JoinSet};
 
 use crate::crypto_server::{
@@ -96,12 +96,16 @@ pub(super) fn spawn_dc(
     let (reset_tx, mut reset_rx) = mpsc::unbounded_channel::<oneshot::Sender<()>>();
     let task = tokio::spawn(async move {
         let mut conns: JoinSet<()> = JoinSet::new();
+        let (mut cancel_tx, mut cancel_rx) = watch::channel(false);
         loop {
             tokio::select! {
                 biased;
                 Some(ack) = reset_rx.recv() => {
-                    conns.abort_all();
+                    let _ = cancel_tx.send(true);
                     while conns.join_next().await.is_some() {}
+                    let (next_tx, next_rx) = watch::channel(false);
+                    cancel_tx = next_tx;
+                    cancel_rx = next_rx;
                     let _ = ack.send(());
                 }
                 Some(_) = conns.join_next(), if !conns.is_empty() => {}
@@ -112,19 +116,26 @@ pub(super) fn spawn_dc(
                     while conns.try_join_next().is_some() {}
                     let s = Arc::clone(&shared);
                     let m = Arc::clone(&m_clone);
+                    let mut conn_cancel = cancel_rx.clone();
                     conns.spawn(async move {
                         let _conn_guard = ActiveConnGuard::new(Arc::clone(&m));
-                        if let Err(err) = handle_dc_connection(
-                            stream,
-                            dc_id,
-                            addr.port(),
-                            is_media_only,
-                            is_cdn,
-                            s,
-                            m,
-                        )
-                        .await
-                        {
+                        let mut rpc_tasks: JoinSet<()> = JoinSet::new();
+                        let res = tokio::select! {
+                            biased;
+                            _ = conn_cancel.wait_for(|&canceled| canceled) => Ok(()),
+                            res = handle_dc_connection(
+                                stream,
+                                dc_id,
+                                addr.port(),
+                                is_media_only,
+                                is_cdn,
+                                s,
+                                m,
+                                &mut rpc_tasks,
+                            ) => res,
+                        };
+                        rpc_tasks.shutdown().await;
+                        if let Err(err) = res {
                             eprintln!(
                                 "mock DC {dc_id} (media={is_media_only}, cdn={is_cdn}) error: {err}"
                             );
@@ -245,6 +256,10 @@ async fn resolve_auth_key(
         .cloned()
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "connection handler borrows per-connection rpc_tasks JoinSet so reset/disconnect awaits inner RPC shutdown"
+)]
 async fn handle_dc_connection(
     stream: TcpStream,
     dc_id: i32,
@@ -253,6 +268,7 @@ async fn handle_dc_connection(
     is_cdn: bool,
     shared: Arc<MockClusterShared>,
     metrics: Arc<DcMetricsInner>,
+    rpc_tasks: &mut JoinSet<()>,
 ) -> Result<(), String> {
     let (mut reader, writer) = stream.into_split();
     let mut recv_transport = FullServerTransport::default();
@@ -260,7 +276,6 @@ async fn handle_dc_connection(
         Arc::new(Mutex::new((FullServerTransport::default(), writer, 0i64)));
     let mut dh_state = PlainDhState::default();
     let conn_layer = Arc::new(AtomicI32::new(0));
-    let mut rpc_tasks: JoinSet<()> = JoinSet::new();
 
     loop {
         let Some(frame) = recv_transport.read_frame(&mut reader).await? else {

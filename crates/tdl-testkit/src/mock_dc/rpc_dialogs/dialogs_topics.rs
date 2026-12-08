@@ -232,6 +232,9 @@ pub(super) async fn handle_get_dialogs(
     req: tl::functions::messages::GetDialogs,
     shared: &Arc<MockClusterShared>,
 ) -> tl::enums::messages::Dialogs {
+    // Acquire `messages` before `channels` to match `messages -> message_extras -> channels`
+    // in `rpc_dialogs::messages` and keep lock acquisition acyclic.
+    let msgs_map = shared.messages.read().await;
     let channels = shared.channels.read().await;
     let unjoined = shared.unjoined_channels.read().await;
     let forbidden = shared.forbidden_channels.read().await;
@@ -239,7 +242,6 @@ pub(super) async fn handle_get_dialogs(
     let users = shared.users.read().await;
     let bot_ids = shared.bot_user_ids.read().await;
     let self_ids = shared.user_is_self_ids.read().await;
-    let msgs_map = shared.messages.read().await;
     let self_uid = shared.auth_cfg.read().await.user_id;
 
     #[derive(Clone)]

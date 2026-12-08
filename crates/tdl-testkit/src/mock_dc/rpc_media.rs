@@ -84,6 +84,22 @@ pub(super) async fn try_dispatch_media(
     Some(out)
 }
 
+struct InFlightUploadGuard<'a>(&'a DcMetricsInner);
+
+impl<'a> InFlightUploadGuard<'a> {
+    fn new(metrics: &'a DcMetricsInner) -> Self {
+        let in_flight = metrics.in_flight_uploads.fetch_add(1, Ordering::AcqRel) + 1;
+        update_max(&metrics.max_concurrent_uploads, in_flight);
+        Self(metrics)
+    }
+}
+
+impl Drop for InFlightUploadGuard<'_> {
+    fn drop(&mut self) {
+        self.0.in_flight_uploads.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
 async fn handle_save_upload_part(
     req_msg_id: i64,
     file_id: i64,
@@ -110,8 +126,7 @@ async fn handle_save_upload_part(
     if should_drop {
         return RpcDispatchOutcome::DropTcp;
     }
-    let in_flight = metrics.in_flight_uploads.fetch_add(1, Ordering::AcqRel) + 1;
-    update_max(&metrics.max_concurrent_uploads, in_flight);
+    let _in_flight_guard = InFlightUploadGuard::new(metrics);
     if let Some(delay) = shared.faults.snapshot().await.upload_delay {
         tokio::time::sleep(delay).await;
     }
@@ -125,7 +140,7 @@ async fn handle_save_upload_part(
     if is_big {
         shared.uploaded_big_flags.lock().await.insert(file_id, true);
     }
-    metrics.in_flight_uploads.fetch_sub(1, Ordering::AcqRel);
+    drop(_in_flight_guard);
     RpcDispatchOutcome::Reply(encode_rpc_result(req_msg_id, &true.to_bytes()))
 }
 
