@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import contextlib
 import json
 import signal
 import subprocess
@@ -119,14 +120,23 @@ def test_f26_t2_invalid_completion_shell_and_broken_pipe(
         cwd=str(sandbox.workdir),
         env=sandbox.env(),
     )
-    assert proc.stdout is not None and proc.stderr is not None
-    _head = proc.stdout.read(16)
-    proc.stdout.close()
-    proc.wait(timeout=5.0)
-    stderr_text = proc.stderr.read().decode("utf-8", errors="replace")
-    proc.stderr.close()
-    assert "panicked at" not in stderr_text
-    assert "BrokenPipe" not in stderr_text
+    try:
+        assert proc.stdout is not None and proc.stderr is not None
+        _head = proc.stdout.read(16)
+        proc.stdout.close()
+        rc = proc.wait(timeout=5.0)
+        stderr_text = proc.stderr.read().decode("utf-8", errors="replace")
+    finally:
+        for stream in (proc.stdout, proc.stderr):
+            if stream is not None:
+                with contextlib.suppress(OSError):
+                    stream.close()
+        if proc.poll() is None:
+            proc.kill()
+            with contextlib.suppress(subprocess.TimeoutExpired):
+                proc.wait(timeout=5.0)
+    assert rc == 0, f"expected BrokenPipe to exit 0, got {rc}; stderr={stderr_text!r}"
+    assert stderr_text == "", f"expected silent BrokenPipe handling, got stderr={stderr_text!r}"
 
 
 def test_f26_t2_doctor_redacts_proxy_secrets_and_reports_degraded_endpoint(runner) -> None:

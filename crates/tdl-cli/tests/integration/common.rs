@@ -25,8 +25,13 @@ def open_sized_pty(rows=24, cols=100):
 
 def drain_pty(master_fd, timeout=2.0, proc=None, chunk_size=4096):
     out = bytearray()
+    deadline = time.monotonic() + timeout
     while True:
-        r, _, _ = select.select([master_fd], [], [], timeout)
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            break
+        poll_s = min(remaining, 0.25) if proc is not None else remaining
+        r, _, _ = select.select([master_fd], [], [], poll_s)
         if not r:
             if proc is None or proc.poll() is not None:
                 break
