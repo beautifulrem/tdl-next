@@ -55,6 +55,9 @@ pub async fn run_tui_with_backend(
 ) -> Result<TuiExit, TuiError> {
     ensure_tty()?;
     let signals = EventSignals::os()?;
+    if cancel.is_cancelled() {
+        return Ok(TuiExit::Clean);
+    }
 
     let theme = TuiTheme::from_mode(config.color_mode)
         .with_truecolor(tdl_core::brand::truecolor(

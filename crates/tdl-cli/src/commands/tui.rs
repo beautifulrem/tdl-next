@@ -62,9 +62,13 @@ pub async fn run(
     // Validate interactive TTY upfront before opening SQLite, OS keychain, or MTProto sockets.
     ensure_tty()?;
 
+    let tui_cfg = build_tui_config(args, &app, output).await;
     let configured_ntp = app.ntp_server.clone();
     let boot_cancel = CancelToken::new();
-    let (local_sig, boot_guard) = spawn_cancel_watcher(boot_cancel.clone(), sig_num);
+    // Keep the bootstrap signal watcher alive across the handoff into `run_tui_with_backend`
+    // so no signal arriving between bootstrap and `EventSignals::os()` is swallowed after
+    // `SIG_DFL` was replaced.
+    let (local_sig, _boot_guard) = spawn_cancel_watcher(boot_cancel.clone(), sig_num);
     let boot = bootstrap(
         app.clone(),
         BootstrapPreset::Inspect,
@@ -72,19 +76,17 @@ pub async fn run(
         &local_sig,
     )
     .await?;
-    // Retire the bootstrap signal watcher task so the TUI's own signal handlers own SIGINT/SIGTERM.
-    drop(boot_guard);
 
     if let Some(sig) = interrupted_signal(&local_sig) {
         let _ = boot.shutdown_bounded(SIGNAL_SHUTDOWN_TIMEOUT).await;
         return Err(CliError::Signal(sig));
     }
 
-    let tui_cfg = build_tui_config(args, &app, output).await;
     let engine_arc = Arc::new(boot.engine);
     let backend_arc = boot.backend;
-    // Independent token: engine `cancel_all` during namespace switches must not end the TUI.
-    let cancel = CancelToken::new();
+    // Child of `boot_cancel` (independent of `engine_arc`): engine `cancel_all` during
+    // namespace switches must not end the TUI, while process signals cancel it cleanly.
+    let cancel = boot_cancel.child_token();
     let res = run_tui_with_backend(
         Arc::clone(&engine_arc),
         Some(Arc::clone(&backend_arc)),
