@@ -80,13 +80,7 @@ pub(super) fn collect_upload_files(
     let mut out = Vec::new();
 
     for path in collected {
-        let name = path
-            .file_name()
-            .and_then(|s| s.to_str())
-            .unwrap_or_default();
-        if name.to_ascii_lowercase().ends_with(".thumb")
-            || !matches_ext_filters(name, include_exts, exclude_exts)
-        {
+        if should_skip_discovered_path(&path, include_exts, exclude_exts) {
             continue;
         }
 
@@ -127,6 +121,19 @@ pub(super) fn collect_upload_files(
     }
 
     Ok(out)
+}
+
+fn should_skip_discovered_path(
+    path: &Path,
+    include_exts: &[String],
+    exclude_exts: &[String],
+) -> bool {
+    let name = path
+        .file_name()
+        .map(|s| s.to_string_lossy())
+        .unwrap_or_default();
+    name.to_ascii_lowercase().ends_with(".thumb")
+        || !matches_ext_filters(&name, include_exts, exclude_exts)
 }
 
 fn walk_upload_path_depth(
@@ -453,6 +460,54 @@ mod tests {
                 "expected UnsafePath for {}, got {err:?}",
                 bad.display()
             );
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn collect_upload_files_skips_non_utf8_thumb_and_excluded_files() {
+        use std::ffi::OsString;
+        use std::os::unix::ffi::OsStringExt;
+
+        let exclude_tmp = [".tmp".to_string()];
+        let include_bin = [".bin".to_string()];
+        let thumb_path = PathBuf::from(OsString::from_vec(b"/dir/clip_\xff.THUMB".to_vec()));
+        let excluded_path = PathBuf::from(OsString::from_vec(b"/dir/scratch_\xff.tmp".to_vec()));
+        let kept_path = PathBuf::from(OsString::from_vec(b"/dir/keep_\xff.bin".to_vec()));
+
+        assert!(should_skip_discovered_path(&thumb_path, &[], &[]));
+        assert!(should_skip_discovered_path(
+            &excluded_path,
+            &[],
+            &exclude_tmp
+        ));
+        assert!(!should_skip_discovered_path(&kept_path, &[], &exclude_tmp));
+        assert!(!should_skip_discovered_path(&kept_path, &include_bin, &[]));
+        assert!(should_skip_discovered_path(
+            &excluded_path,
+            &include_bin,
+            &[]
+        ));
+
+        // Also exercise full directory traversal on filesystems that allow non-UTF-8 filenames
+        // (e.g. Linux ext4/tmpfs; APFS on macOS rejects invalid UTF-8 with EILSEQ).
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let keep = tmp.path().join("keep.bin");
+        std::fs::write(&keep, b"ok").expect("write keep");
+
+        let non_utf8_thumb = tmp
+            .path()
+            .join(OsString::from_vec(b"clip_\xff.THUMB".to_vec()));
+        let non_utf8_excluded = tmp
+            .path()
+            .join(OsString::from_vec(b"scratch_\xff.tmp".to_vec()));
+        if std::fs::write(&non_utf8_thumb, b"thumb").is_ok()
+            && std::fs::write(&non_utf8_excluded, b"").is_ok()
+        {
+            let found = collect_upload_files(&[tmp.path().to_path_buf()], &[], &exclude_tmp)
+                .expect("discovery must skip non-UTF-8 .thumb and excluded files");
+            assert_eq!(found.len(), 1);
+            assert_eq!(found[0].path, keep);
         }
     }
 }
