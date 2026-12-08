@@ -85,13 +85,24 @@ pub async fn run_tui_with_backend(
     let exit = run_event_loop(&mut guard, &mut app, &mut worker, &cancel, signals).await;
 
     guard.restore();
-    shutdown_worker(&worker_cancel, &mut worker.join_handle).await;
+    shutdown_worker_handle(&worker_cancel, worker).await;
     exit
 }
 
 /// How long quitting waits for the worker: its exit drain plus room to flush storage and
 /// close its connections before the task is aborted.
 const WORKER_SHUTDOWN: Duration = worker::EXIT_DRAIN.saturating_add(Duration::from_millis(200));
+
+async fn shutdown_worker_handle(worker_cancel: &CancelToken, worker: WorkerHandle) {
+    let WorkerHandle {
+        cmd_tx,
+        update_rx,
+        mut join_handle,
+    } = worker;
+    drop(cmd_tx);
+    drop(update_rx);
+    shutdown_worker(worker_cancel, &mut join_handle).await;
+}
 
 async fn shutdown_worker(
     worker_cancel: &CancelToken,
@@ -896,7 +907,7 @@ mod tests {
         worker_storage.upsert_task(&task).await.expect("seed task");
 
         let worker_cancel = CancelToken::new();
-        let mut worker = spawn_worker(
+        let worker = spawn_worker(
             engine,
             worker_storage.clone(),
             TuiConfig::default(),
@@ -931,13 +942,125 @@ mod tests {
             .expect("mark chunk");
         assert_eq!(worker_storage.metrics().pending_overlay_bitmaps, 1);
 
-        shutdown_worker(&worker_cancel, &mut worker.join_handle).await;
+        shutdown_worker_handle(&worker_cancel, worker).await;
         assert_eq!(
             worker_storage.metrics().pending_overlay_bitmaps,
             0,
             "the worker must reach its storage flush before shutdown gives up on it"
         );
         worker_storage.shutdown().await.expect("shutdown storage");
+    }
+
+    #[tokio::test]
+    async fn shutdown_worker_handle_unblocks_worker_when_update_channel_is_full() {
+        use tdl_core::{
+            AppConfig, MediaDescriptor, Namespace, OriginRef, TransferKind, TransferState,
+            TransferTask,
+        };
+        use tdl_engine::{EngineConfig, KernelDownloadRequest};
+        use tdl_protocol::{MediaPool, MtprotoBackend};
+        use tdl_storage::{SecretBackendMode, SecretStore, StorageHandle, StorageOptions};
+
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let backend = Arc::new(tdl_testkit::InMemBackend::new(1024));
+        let engine_storage =
+            StorageHandle::open(StorageOptions::in_data_dir(&tmp.path().join("engine")))
+                .await
+                .expect("open engine storage");
+        let secrets = SecretStore::open(tmp.path(), SecretBackendMode::EncryptedFileOnly)
+            .expect("open secrets");
+        let engine = Arc::new(
+            EngineHandle::open(
+                EngineConfig::from_app_config(AppConfig {
+                    data_dir: tmp.path().to_path_buf(),
+                    ..AppConfig::default()
+                })
+                .expect("engine config"),
+                engine_storage,
+                secrets,
+                Arc::clone(&backend) as Arc<dyn MtprotoBackend>,
+                Arc::clone(&backend) as Arc<dyn MediaPool>,
+            )
+            .await
+            .expect("open engine"),
+        );
+
+        let mut opts = StorageOptions::in_data_dir(&tmp.path().join("worker"));
+        opts.bitmap_flush_interval = Duration::from_secs(60);
+        opts.bitmap_flush_batch_size = 1000;
+        let worker_storage = StorageHandle::open(opts)
+            .await
+            .expect("open worker storage");
+        let mut task = TransferTask::new(
+            Namespace::default(),
+            TransferKind::Download,
+            1_048_576,
+            1_700_000_000,
+        );
+        task.state = TransferState::Paused;
+        worker_storage.upsert_task(&task).await.expect("seed task");
+
+        let worker_cancel = CancelToken::new();
+        let worker = spawn_worker(
+            Arc::clone(&engine),
+            worker_storage.clone(),
+            TuiConfig::default(),
+            worker_cancel.clone(),
+        );
+
+        // Saturate the worker's bounded update channel without draining `worker.update_rx`,
+        // then emit real engine events so `Worker::on_event` blocks in `tx.send(...).await`.
+        for _ in 0..90 {
+            worker
+                .cmd_tx
+                .send(UiCommand::RefreshAll)
+                .await
+                .expect("send refresh");
+        }
+        let out_dir = tmp.path().join("out");
+        std::fs::create_dir_all(&out_dir).expect("create out dir");
+        let _ = engine
+            .run_download(
+                KernelDownloadRequest {
+                    task_id: None,
+                    namespace: Namespace::default(),
+                    media: MediaDescriptor {
+                        file_name: Some("tiny.bin".to_string()),
+                        mime_type: None,
+                        size: Some(1024),
+                        location: backend.doc_location(1),
+                        origin: OriginRef::Unknown,
+                    },
+                    base_dir: out_dir,
+                    relative_path: std::path::PathBuf::from("tiny.bin"),
+                    create_base_dir: false,
+                    overwrite: true,
+                    restart: true,
+                    pause_on_cancel: false,
+                    takeout: None,
+                },
+                engine.cancel_token(),
+            )
+            .await
+            .expect("tiny download");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+
+        worker_storage
+            .mark_chunk_done(task.id, 1_048_576, 0, 262_144, None, 1_700_000_010)
+            .await
+            .expect("mark chunk");
+        assert_eq!(worker_storage.metrics().pending_overlay_bitmaps, 1);
+
+        shutdown_worker_handle(&worker_cancel, worker).await;
+        assert_eq!(
+            worker_storage.metrics().pending_overlay_bitmaps,
+            0,
+            "dropping update_rx before shutdown must unblock send().await so storage flushes"
+        );
+        worker_storage.shutdown().await.expect("shutdown storage");
+        if let Ok(eng) = Arc::try_unwrap(engine) {
+            eng.shutdown().await.expect("shutdown engine");
+        }
     }
 
     #[tokio::test]

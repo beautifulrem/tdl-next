@@ -37,8 +37,11 @@ fn transfer_row(
     let ratio = kit::ratio(snap.bytes_done, snap.total_bytes);
     let complete = snap.state == TransferState::Completed;
     let pct = format!("{}%", percent(snap.bytes_done, snap.total_bytes, complete));
-    let mut spans = vec![kit::state_glyph(theme, snap.state, ticks), Span::raw("  ")];
-    spans.extend(kit::row(&[(name, name_w, Align::Left, theme.base)]).spans);
+    let mut spans = vec![kit::state_glyph(theme, snap.state, ticks)];
+    if name_w > 0 {
+        spans.push(Span::raw("  "));
+        spans.extend(kit::row(&[(name, name_w, Align::Left, theme.base)]).spans);
+    }
     if tier >= 1 {
         spans.push(Span::raw("  "));
         spans.extend(kit::bar(theme, ratio, bar_w));
@@ -211,4 +214,48 @@ pub(super) fn draw(frame: &mut Frame<'_>, app: &TuiApp, area: Rect) -> (Option<R
         });
     }
     hit
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::TuiColorMode;
+    use tdl_core::{Namespace, TransferId, TransferKind};
+
+    #[test]
+    fn narrow_transfer_row_matches_header_width_when_name_column_omitted() {
+        let theme = TuiTheme::from_mode(TuiColorMode::Mono);
+        let snap = TaskProgressSnapshot {
+            task_id: TransferId::new(),
+            namespace: Namespace::default(),
+            kind: TransferKind::Download,
+            state: TransferState::Running,
+            bytes_done: 50,
+            total_bytes: 100,
+            chunks_done: 1,
+            total_chunks: 2,
+            bytes_per_sec: 1024,
+            eta_seconds: Some(1),
+            active_workers: 1,
+            target_workers: 1,
+            updated_at_ms: 0,
+        };
+        for inner_w in 7..=12 {
+            let name_w = kit::flex_width(inner_w, &[1, 4]);
+            let header = transfers_header(&theme, 0, name_w, 0);
+            let row = transfer_row(&theme, &snap, "clip.mp4", 0, 0, name_w, 0);
+            assert_eq!(
+                row.width(),
+                header.width(),
+                "inner_w={inner_w} name_w={name_w}: row {:?} vs header {:?}",
+                row.to_string(),
+                header.to_string(),
+            );
+            assert!(
+                row.width() <= inner_w,
+                "inner_w={inner_w}: row {:?} overflows inner width",
+                row.to_string()
+            );
+        }
+    }
 }
