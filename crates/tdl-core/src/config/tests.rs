@@ -338,3 +338,53 @@ fn validate_rejects_zero_proxy_port() {
         );
     }
 }
+
+#[test]
+fn redact_url_credentials_strips_userinfo_across_malformed_slash_forms() {
+    for (input, expected) in [
+        (
+            "https://alice:s3cret@bad host:99999/rel",
+            "https://bad host:99999/rel",
+        ),
+        (
+            "https:///alice:s3cret@bad host:99999/rel",
+            "https:///bad host:99999/rel",
+        ),
+        (
+            "https:/alice:s3cret@bad host:99999/rel",
+            "https:/bad host:99999/rel",
+        ),
+        (
+            "http:alice:s3cret@bad host:99999/rel",
+            "http:bad host:99999/rel",
+        ),
+        (
+            "https://\\alice:s3cret@bad host:99999/rel",
+            "https://\\bad host:99999/rel",
+        ),
+        (
+            "  socks5:///bob:p@ss@bad host:99999",
+            "  socks5:///bad host:99999",
+        ),
+        (
+            "socks5:///alice:s3cret@proxy.example:1080",
+            "socks5:///proxy.example:1080",
+        ),
+        (
+            "socks5:/alice:s3cret@proxy.example:1080",
+            "socks5:/proxy.example:1080",
+        ),
+        // Query/non-authority '@' and file/mailto URIs must stay untouched.
+        (
+            "https://bad host:99999/path?email=a@b",
+            "https://bad host:99999/path?email=a@b",
+        ),
+        ("mailto:alice@example.com", "mailto:alice@example.com"),
+        ("file:///alice@corp", "file:///alice@corp"),
+    ] {
+        let out = redact_url_credentials(input);
+        assert_eq!(out, expected, "input={input:?}");
+        assert!(!out.contains("s3cret"), "secret leaked for {input:?}: {out}");
+        assert!(!out.contains("p@ss"), "secret leaked for {input:?}: {out}");
+    }
+}

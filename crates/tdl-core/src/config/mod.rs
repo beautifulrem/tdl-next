@@ -60,17 +60,39 @@ pub fn redact_url_credentials(raw: &str) -> String {
             let _ = parsed.set_password(None);
             parsed.to_string()
         }
-        Ok(_) => raw.to_string(),
-        Err(_) => {
-            if let Some(scheme_end) = raw.find("://") {
-                let auth_start = scheme_end + 3;
-                let rest = &raw[auth_start..];
-                let auth_end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
-                if let Some(at_pos) = rest[..auth_end].rfind('@') {
-                    let mut out = String::with_capacity(raw.len() - at_pos - 1);
-                    out.push_str(&raw[..auth_start]);
-                    out.push_str(&rest[at_pos + 1..]);
-                    return out;
+        Ok(parsed) if parsed.host_str().is_some() => raw.to_string(),
+        Ok(_) | Err(_) => {
+            let trimmed_offset = raw.len() - raw.trim_start().len();
+            let trimmed = &raw[trimmed_offset..];
+            if let Some(colon) = trimmed.find(':') {
+                let scheme = &trimmed[..colon];
+                let valid_scheme = scheme
+                    .as_bytes()
+                    .first()
+                    .is_some_and(u8::is_ascii_alphabetic)
+                    && scheme
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'-' | b'.'));
+                if valid_scheme && !scheme.eq_ignore_ascii_case("file") {
+                    let after_colon = &trimmed[colon + 1..];
+                    let slash_len = after_colon
+                        .bytes()
+                        .take_while(|&b| b == b'/' || b == b'\\')
+                        .count();
+                    if slash_len > 0
+                        || scheme.eq_ignore_ascii_case("http")
+                        || scheme.eq_ignore_ascii_case("https")
+                    {
+                        let auth_start = trimmed_offset + colon + 1 + slash_len;
+                        let rest = &raw[auth_start..];
+                        let auth_end = rest.find(['/', '\\', '?', '#']).unwrap_or(rest.len());
+                        if let Some(at_pos) = rest[..auth_end].rfind('@') {
+                            let mut out = String::with_capacity(raw.len() - at_pos - 1);
+                            out.push_str(&raw[..auth_start]);
+                            out.push_str(&rest[at_pos + 1..]);
+                            return out;
+                        }
+                    }
                 }
             }
             raw.to_string()
