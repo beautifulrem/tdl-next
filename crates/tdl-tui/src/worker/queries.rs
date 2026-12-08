@@ -130,7 +130,6 @@ pub(super) async fn refresh_network_metrics(c: &Ctx) {
 
 pub(super) async fn refresh_network(c: &Ctx, ntp_probe: Option<&str>) {
     let pool = c.engine.pool_metrics().await;
-    let ntp_offset_ms = c.engine.ntp_offset_ms();
     let effective_probe = ntp_probe.or(c.engine.config().app.ntp_server.as_deref());
     let (doctor, error) = match c.engine.doctor_diagnostics(effective_probe).await {
         Ok(mut report) => {
@@ -144,6 +143,10 @@ pub(super) async fn refresh_network(c: &Ctx, ntp_probe: Option<&str>) {
         }
         Err(err) => (None, Some(err.to_string())),
     };
+    let ntp_offset_ms = doctor
+        .as_ref()
+        .and_then(|d| d.ntp.probe_offset_ms)
+        .or_else(|| c.engine.ntp_offset_ms());
     c.send(WorkerUpdate::NetworkDiagnosticsLoaded {
         namespace: c.ns.clone(),
         pool,

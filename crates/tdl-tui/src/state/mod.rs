@@ -444,7 +444,9 @@ impl TuiApp {
                 ..
             } => {
                 self.pool_telemetry = pool;
-                self.ntp_offset_ms = ntp_offset_ms;
+                if let Some(ms) = ntp_offset_ms {
+                    self.ntp_offset_ms = Some(ms);
+                }
             }
             WorkerUpdate::NetworkDiagnosticsLoaded {
                 pool,
@@ -454,7 +456,9 @@ impl TuiApp {
                 ..
             } => {
                 self.pool_telemetry = pool;
-                self.ntp_offset_ms = ntp_offset_ms;
+                if ntp_offset_ms.is_some() || doctor.is_some() {
+                    self.ntp_offset_ms = ntp_offset_ms;
+                }
                 if let Some(rep) = doctor {
                     self.doctor_report = Some(*rep);
                 }
@@ -1497,5 +1501,39 @@ mod tests {
             },
         });
         assert!(app.status.is_none());
+    }
+
+    #[test]
+    fn network_metrics_poll_preserves_probed_ntp_offset_from_diagnostics() {
+        let ns = Namespace::default();
+        let mut app = TuiApp::new(
+            TuiConfig::default(),
+            TuiTheme::from_mode(TuiColorMode::Mono),
+        );
+        app.apply_worker_update(WorkerUpdate::NetworkDiagnosticsLoaded {
+            namespace: ns.clone(),
+            pool: tdl_engine::DcPoolTelemetry::default(),
+            ntp_offset_ms: Some(-42),
+            doctor: None,
+            error: None,
+        });
+        assert_eq!(app.ntp_offset_ms, Some(-42));
+
+        // Periodic metrics polls on an Inspect-bootstrapped engine report `None` for
+        // `engine.ntp_offset_ms()` and must not erase the probed offset.
+        app.apply_worker_update(WorkerUpdate::NetworkMetricsLoaded {
+            namespace: ns.clone(),
+            pool: tdl_engine::DcPoolTelemetry::default(),
+            ntp_offset_ms: None,
+        });
+        assert_eq!(app.ntp_offset_ms, Some(-42));
+
+        // An updated live offset from the engine replaces the previous value.
+        app.apply_worker_update(WorkerUpdate::NetworkMetricsLoaded {
+            namespace: ns,
+            pool: tdl_engine::DcPoolTelemetry::default(),
+            ntp_offset_ms: Some(15),
+        });
+        assert_eq!(app.ntp_offset_ms, Some(15));
     }
 }

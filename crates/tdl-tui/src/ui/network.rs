@@ -226,10 +226,16 @@ fn build_diagnostic_lines(app: &TuiApp) -> Vec<Line<'static>> {
         info(
             theme,
             "Clock",
-            app.ntp_offset_ms.map_or_else(
-                || "not synced yet".to_string(),
-                |ms| format!("{ms:+} ms from Telegram"),
-            ),
+            app.ntp_offset_ms
+                .or_else(|| {
+                    app.doctor_report
+                        .as_ref()
+                        .and_then(|d| d.ntp.probe_offset_ms)
+                })
+                .map_or_else(
+                    || "not synced yet".to_string(),
+                    |ms| format!("{ms:+} ms from Telegram"),
+                ),
             theme.base,
         ),
     ];
