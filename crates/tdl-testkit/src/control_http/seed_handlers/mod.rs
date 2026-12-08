@@ -412,6 +412,33 @@ pub(super) async fn handle_seed_auth_key(
     )
 }
 
+fn apply_self_user_fields(
+    cfg: &mut crate::mock_dc::MockAuthConfig,
+    obj: &serde_json::Map<String, Value>,
+    accept_id_alias: bool,
+) {
+    let uid = if accept_id_alias {
+        obj.get("id").or_else(|| obj.get("user_id"))
+    } else {
+        obj.get("user_id")
+    };
+    if let Some(v) = uid.and_then(Value::as_i64) {
+        cfg.user_id = v;
+    }
+    if let Some(val) = obj.get("username") {
+        cfg.username = val.as_str().map(ToString::to_string);
+    }
+    if let Some(val) = obj.get("first_name") {
+        cfg.first_name = val.as_str().map(ToString::to_string);
+    }
+    if let Some(val) = obj.get("last_name") {
+        cfg.last_name = val.as_str().map(ToString::to_string);
+    }
+    if let Some(val) = obj.get("phone") {
+        cfg.phone = val.as_str().map(ToString::to_string);
+    }
+}
+
 pub(super) async fn handle_auth_config(
     bytes: &[u8],
     cluster: &MockTelegramCluster,
@@ -503,41 +530,9 @@ pub(super) async fn handle_auth_config(
                 cfg.enforce_auth_for_self = v;
             }
             if let Some(su) = self_user_obj {
-                if let Some(v) = su
-                    .get("id")
-                    .or_else(|| su.get("user_id"))
-                    .and_then(Value::as_i64)
-                {
-                    cfg.user_id = v;
-                }
-                if let Some(val) = su.get("username") {
-                    cfg.username = val.as_str().map(ToString::to_string);
-                }
-                if let Some(val) = su.get("first_name") {
-                    cfg.first_name = val.as_str().map(ToString::to_string);
-                }
-                if let Some(val) = su.get("last_name") {
-                    cfg.last_name = val.as_str().map(ToString::to_string);
-                }
-                if let Some(val) = su.get("phone") {
-                    cfg.phone = val.as_str().map(ToString::to_string);
-                }
+                apply_self_user_fields(cfg, su, true);
             }
-            if let Some(v) = map.get("user_id").and_then(Value::as_i64) {
-                cfg.user_id = v;
-            }
-            if let Some(val) = map.get("username") {
-                cfg.username = val.as_str().map(ToString::to_string);
-            }
-            if let Some(val) = map.get("first_name") {
-                cfg.first_name = val.as_str().map(ToString::to_string);
-            }
-            if let Some(val) = map.get("last_name") {
-                cfg.last_name = val.as_str().map(ToString::to_string);
-            }
-            if let Some(val) = map.get("phone") {
-                cfg.phone = val.as_str().map(ToString::to_string);
-            }
+            apply_self_user_fields(cfg, map, false);
             if update_self {
                 let access_hash = self_user_obj
                     .and_then(|o| o.get("access_hash"))

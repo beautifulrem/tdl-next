@@ -40,25 +40,7 @@ pub(super) async fn try_dispatch_media(
                     f.require_reupload_once = false;
                 })
                 .await;
-            let (omit, max_blocks, custom) = {
-                let faults = shared.faults.snapshot().await;
-                (
-                    faults.omit_cdn_hashes,
-                    faults.partial_cdn_hashes_max_blocks,
-                    faults.custom_cdn_hashes,
-                )
-            };
-            let hashes = if omit {
-                Vec::new()
-            } else if let Some(custom_entries) = custom {
-                custom_entries.into_iter().map(entry_to_tl_hash).collect()
-            } else {
-                let mut all = build_cdn_hashes_for_token(&req.file_token, shared).await;
-                if let Some(cap) = max_blocks {
-                    all.truncate(cap);
-                }
-                all
-            };
+            let hashes = resolve_cdn_hashes(&req.file_token, None, shared).await;
             RpcDispatchOutcome::Reply(encode_rpc_result(req_msg_id, &hashes.to_bytes()))
         }
         tl::functions::upload::GetCdnFileHashes::CONSTRUCTOR_ID => {
@@ -68,31 +50,7 @@ pub(super) async fn try_dispatch_media(
                 .lock()
                 .await
                 .push(req.offset);
-            let (omit, max_blocks, omit_from, custom) = {
-                let faults = shared.faults.snapshot().await;
-                (
-                    faults.omit_cdn_hashes,
-                    faults.partial_cdn_hashes_max_blocks,
-                    faults.omit_cdn_hashes_from_offset,
-                    faults.custom_cdn_hashes,
-                )
-            };
-            let hashes = if omit || omit_from.is_some_and(|off| req.offset >= off) {
-                Vec::new()
-            } else if let Some(custom_entries) = custom {
-                custom_entries
-                    .into_iter()
-                    .filter(|h| (h.offset as i64) >= req.offset)
-                    .map(entry_to_tl_hash)
-                    .collect()
-            } else {
-                let mut all = build_cdn_hashes_for_token(&req.file_token, shared).await;
-                if let Some(cap) = max_blocks {
-                    all.retain(|tl::enums::FileHash::Hash(h)| h.offset >= req.offset);
-                    all.truncate(cap);
-                }
-                all
-            };
+            let hashes = resolve_cdn_hashes(&req.file_token, Some(req.offset), shared).await;
             RpcDispatchOutcome::Reply(encode_rpc_result(req_msg_id, &hashes.to_bytes()))
         }
         tl::functions::upload::SaveFilePart::CONSTRUCTOR_ID => {
@@ -171,6 +129,132 @@ async fn handle_save_upload_part(
     RpcDispatchOutcome::Reply(encode_rpc_result(req_msg_id, &true.to_bytes()))
 }
 
+async fn resolve_cdn_hashes(
+    file_token: &[u8],
+    min_offset: Option<i64>,
+    shared: &Arc<MockClusterShared>,
+) -> Vec<tl::enums::FileHash> {
+    let faults = shared.faults.snapshot().await;
+    if faults.omit_cdn_hashes
+        || min_offset.is_some_and(|req_off| {
+            faults
+                .omit_cdn_hashes_from_offset
+                .is_some_and(|o| req_off >= o)
+        })
+    {
+        return Vec::new();
+    }
+    if let Some(custom_entries) = faults.custom_cdn_hashes {
+        return custom_entries
+            .into_iter()
+            .filter(|h| min_offset.is_none_or(|off| (h.offset as i64) >= off))
+            .map(entry_to_tl_hash)
+            .collect();
+    }
+    let mut all = build_cdn_hashes_for_token(file_token, shared).await;
+    if let Some(cap) = faults.partial_cdn_hashes_max_blocks {
+        if let Some(off) = min_offset {
+            all.retain(|tl::enums::FileHash::Hash(h)| h.offset >= off);
+        }
+        all.truncate(cap);
+    }
+    all
+}
+
+async fn handle_get_peer_photo(
+    req_msg_id: i64,
+    photo_id: i64,
+    offset: i64,
+    limit: i32,
+    shared: &Arc<MockClusterShared>,
+) -> RpcDispatchOutcome {
+    let expired = {
+        let mut faults = shared.faults.inner.lock().await;
+        if let Some((secs, premium)) = faults.next_flood_wait.take() {
+            let msg = format_flood_wait_message(secs, premium);
+            return RpcDispatchOutcome::Reply(encode_rpc_error(req_msg_id, 420, &msg));
+        }
+        faults.expired_peer_photos.contains(&photo_id)
+    };
+    if expired {
+        return RpcDispatchOutcome::Reply(encode_rpc_error(
+            req_msg_id,
+            400,
+            "FILE_REFERENCE_EXPIRED",
+        ));
+    }
+    let photos = shared.peer_photos.read().await;
+    let Some(data) = photos.get(&photo_id) else {
+        return RpcDispatchOutcome::Reply(encode_rpc_error(req_msg_id, 404, "LOCATION_INVALID"));
+    };
+    let res = tl::enums::upload::File::File(tl::types::upload::File {
+        r#type: tl::enums::storage::FileType::FileJpeg,
+        mtime: 1_700_000_000,
+        bytes: slice_bytes(data, offset, limit),
+    });
+    RpcDispatchOutcome::Reply(encode_rpc_result(req_msg_id, &res.to_bytes()))
+}
+
+struct CdnRedirectPlan {
+    omit_hashes: bool,
+    custom_hashes: Option<Vec<FileHashEntry>>,
+    max_blocks: Option<usize>,
+}
+
+async fn try_build_cdn_redirect(
+    req_msg_id: i64,
+    file_id: i64,
+    offset: i64,
+    meta_corrupt_hash: bool,
+    plan: CdnRedirectPlan,
+    shared: &Arc<MockClusterShared>,
+) -> Option<RpcDispatchOutcome> {
+    let (token_key, mock) = {
+        let tokens = shared.cdn_tokens.read().await;
+        tokens
+            .iter()
+            .find(|(_, m)| m.file_id == file_id)
+            .map(|(k, m)| (k.clone(), m.clone()))?
+    };
+    let hashes = if plan.omit_hashes {
+        Vec::new()
+    } else if let Some(custom) = plan.custom_hashes {
+        custom
+    } else {
+        let mut all = compute_file_hashes(
+            shared
+                .files
+                .read()
+                .await
+                .get(&file_id)
+                .map(Vec::as_slice)
+                .unwrap_or_default(),
+        );
+        if mock.corrupt_hash || meta_corrupt_hash {
+            for h in &mut all {
+                h.hash[0] ^= 0xff;
+            }
+        }
+        if let Some(cap) = plan.max_blocks {
+            let start_block = (offset.max(0) as u64 / 131_072) * 131_072;
+            all.retain(|h| h.offset >= start_block);
+            all.truncate(cap);
+        }
+        all
+    };
+    let redirect = tl::enums::upload::File::CdnRedirect(tl::types::upload::FileCdnRedirect {
+        dc_id: 203,
+        file_token: token_key,
+        encryption_key: mock.encryption_key.to_vec(),
+        encryption_iv: mock.encryption_iv.to_vec(),
+        file_hashes: hashes.into_iter().map(entry_to_tl_hash).collect(),
+    });
+    Some(RpcDispatchOutcome::Reply(encode_rpc_result(
+        req_msg_id,
+        &redirect.to_bytes(),
+    )))
+}
+
 async fn handle_get_file(
     dc_id: i32,
     req_msg_id: i64,
@@ -193,36 +277,7 @@ async fn handle_get_file(
     }
 
     if let tl::enums::InputFileLocation::InputPeerPhotoFileLocation(pp) = &req.location {
-        let expired = {
-            let mut faults = shared.faults.inner.lock().await;
-            if let Some((secs, premium)) = faults.next_flood_wait.take() {
-                let msg = format_flood_wait_message(secs, premium);
-                return RpcDispatchOutcome::Reply(encode_rpc_error(req_msg_id, 420, &msg));
-            }
-            faults.expired_peer_photos.contains(&pp.photo_id)
-        };
-        if expired {
-            return RpcDispatchOutcome::Reply(encode_rpc_error(
-                req_msg_id,
-                400,
-                "FILE_REFERENCE_EXPIRED",
-            ));
-        }
-        let photos = shared.peer_photos.read().await;
-        let Some(data) = photos.get(&pp.photo_id) else {
-            return RpcDispatchOutcome::Reply(encode_rpc_error(
-                req_msg_id,
-                404,
-                "LOCATION_INVALID",
-            ));
-        };
-        let slice = slice_bytes(data, req.offset, req.limit);
-        let res = tl::enums::upload::File::File(tl::types::upload::File {
-            r#type: tl::enums::storage::FileType::FileJpeg,
-            mtime: 1_700_000_000,
-            bytes: slice,
-        });
-        return RpcDispatchOutcome::Reply(encode_rpc_result(req_msg_id, &res.to_bytes()));
+        return handle_get_peer_photo(req_msg_id, pp.photo_id, req.offset, req.limit, shared).await;
     }
 
     let (file_id, file_ref) = match &req.location {
@@ -243,7 +298,7 @@ async fn handle_get_file(
 
     let file_meta = shared.per_file_meta.read().await.get(&file_id).cloned();
 
-    let delay = {
+    let (cdn_plan, delay) = {
         let mut faults = shared.faults.inner.lock().await;
         if let Some((secs, premium)) = faults.next_flood_wait.take() {
             let msg = format_flood_wait_message(secs, premium);
@@ -285,51 +340,27 @@ async fn handle_get_file(
         }
         let cdn_enabled = faults.cdn_redirect_files.contains(&file_id)
             || file_meta.as_ref().is_some_and(|m| m.cdn_enabled);
-        if req.cdn_supported && cdn_enabled {
-            let tokens = shared.cdn_tokens.read().await;
-            if let Some((token_key, mock)) = tokens.iter().find(|(_, m)| m.file_id == file_id) {
-                let hashes = if faults.omit_cdn_hashes {
-                    Vec::new()
-                } else if let Some(ref custom) = faults.custom_cdn_hashes {
-                    custom.clone()
-                } else {
-                    let mut all = compute_file_hashes(
-                        shared
-                            .files
-                            .read()
-                            .await
-                            .get(&file_id)
-                            .map(Vec::as_slice)
-                            .unwrap_or_default(),
-                    );
-                    if mock.corrupt_hash || file_meta.as_ref().is_some_and(|m| m.cdn_corrupt_hash) {
-                        for h in &mut all {
-                            h.hash[0] ^= 0xff;
-                        }
-                    }
-                    if let Some(cap) = faults.partial_cdn_hashes_max_blocks {
-                        let start_block = (req.offset.max(0) as u64 / 131_072) * 131_072;
-                        all.retain(|h| h.offset >= start_block);
-                        all.truncate(cap);
-                    }
-                    all
-                };
-                let redirect =
-                    tl::enums::upload::File::CdnRedirect(tl::types::upload::FileCdnRedirect {
-                        dc_id: 203,
-                        file_token: token_key.clone(),
-                        encryption_key: mock.encryption_key.to_vec(),
-                        encryption_iv: mock.encryption_iv.to_vec(),
-                        file_hashes: hashes.into_iter().map(entry_to_tl_hash).collect(),
-                    });
-                return RpcDispatchOutcome::Reply(encode_rpc_result(
-                    req_msg_id,
-                    &redirect.to_bytes(),
-                ));
-            }
-        }
-        faults.chunk_delay
+        let cdn_plan = (req.cdn_supported && cdn_enabled).then(|| CdnRedirectPlan {
+            omit_hashes: faults.omit_cdn_hashes,
+            custom_hashes: faults.custom_cdn_hashes.clone(),
+            max_blocks: faults.partial_cdn_hashes_max_blocks,
+        });
+        (cdn_plan, faults.chunk_delay)
     };
+
+    if let Some(plan) = cdn_plan
+        && let Some(redirect) = try_build_cdn_redirect(
+            req_msg_id,
+            file_id,
+            req.offset,
+            file_meta.as_ref().is_some_and(|m| m.cdn_corrupt_hash),
+            plan,
+            shared,
+        )
+        .await
+    {
+        return redirect;
+    }
 
     if let Some(d) = delay {
         tokio::time::sleep(d).await;

@@ -7,7 +7,7 @@ use crate::crypto_server::encode_rpc_result;
 use crate::mock_dc::rpc_media::refresh_expired_file_refs;
 use crate::mock_dc::state::MockClusterShared;
 use crate::mock_dc::transport::RpcDispatchOutcome;
-use crate::mock_dc::types::MockMessageSpec;
+use crate::mock_dc::types::{MockFileMeta, MockMessageExtras, MockMessageSpec};
 
 use super::tl_builders::{
     build_forbidden_channel, build_tl_channel, build_tl_chat, build_tl_message, build_tl_user_with,
@@ -181,6 +181,111 @@ async fn query_mock_history(
     (msgs, total, chats, users)
 }
 
+fn build_mock_reply_header(ex: &MockMessageExtras) -> Option<tl::enums::MessageReplyHeader> {
+    if ex.reply_to_msg_id.is_none() && ex.reply_to_top_id.is_none() {
+        return None;
+    }
+    Some(tl::enums::MessageReplyHeader::Header(
+        tl::types::MessageReplyHeader {
+            reply_to_scheduled: false,
+            forum_topic: ex.forum_topic || ex.reply_to_top_id.is_some(),
+            quote: false,
+            reply_to_ephemeral: false,
+            reply_to_msg_id: ex.reply_to_msg_id,
+            reply_to_peer_id: None,
+            reply_from: None,
+            reply_media: None,
+            reply_to_top_id: ex.reply_to_top_id,
+            quote_text: None,
+            quote_entities: None,
+            quote_offset: None,
+            todo_item_id: None,
+            poll_option: None,
+            quote_rich: None,
+        },
+    ))
+}
+
+fn build_mock_message_media(
+    spec: &MockMessageSpec,
+    ex: &MockMessageExtras,
+    date: i32,
+    files: &std::collections::HashMap<i64, Vec<u8>>,
+    per_file_meta: &std::collections::HashMap<i64, MockFileMeta>,
+    fresh_ref: &[u8],
+) -> Option<tl::enums::MessageMedia> {
+    if !ex.has_media {
+        return None;
+    }
+    let meta = per_file_meta.get(&spec.file_id);
+    let effective_file_ref = meta
+        .and_then(|m| m.file_ref.clone())
+        .unwrap_or_else(|| fresh_ref.to_vec());
+    let effective_dc_id = meta.and_then(|m| m.dc_id).unwrap_or(spec.dc_id);
+    if ex.is_photo {
+        let file_size = files.get(&spec.file_id).map_or(1024, |v| v.len() as i32);
+        let photo = tl::enums::Photo::Photo(tl::types::Photo {
+            has_stickers: false,
+            id: spec.file_id,
+            access_hash: spec.file_id * 111,
+            file_reference: effective_file_ref,
+            date,
+            sizes: vec![tl::enums::PhotoSize::Size(tl::types::PhotoSize {
+                r#type: "w".to_string(),
+                w: 800,
+                h: 600,
+                size: file_size,
+            })],
+            video_sizes: None,
+            dc_id: effective_dc_id,
+        });
+        return Some(tl::enums::MessageMedia::Photo(
+            tl::types::MessageMediaPhoto {
+                live_photo: false,
+                spoiler: false,
+                photo: Some(photo),
+                ttl_seconds: None,
+                video: None,
+            },
+        ));
+    }
+    let file_size = files.get(&spec.file_id).map_or(524_288, |v| v.len() as i64);
+    let mime_type = ex
+        .mime_type
+        .clone()
+        .unwrap_or_else(|| "application/octet-stream".to_string());
+    let doc = tl::enums::Document::Document(tl::types::Document {
+        id: spec.file_id,
+        access_hash: spec.file_id * 111,
+        file_reference: effective_file_ref,
+        date,
+        mime_type,
+        size: file_size,
+        thumbs: None,
+        video_thumbs: None,
+        dc_id: effective_dc_id,
+        attributes: vec![tl::enums::DocumentAttribute::Filename(
+            tl::types::DocumentAttributeFilename {
+                file_name: spec.file_name.clone(),
+            },
+        )],
+    });
+    Some(tl::enums::MessageMedia::Document(
+        tl::types::MessageMediaDocument {
+            nopremium: false,
+            spoiler: false,
+            video: false,
+            round: false,
+            voice: false,
+            document: Some(doc),
+            alt_documents: None,
+            video_cover: None,
+            video_timestamp: None,
+            ttl_seconds: None,
+        },
+    ))
+}
+
 async fn render_mock_messages_with_peers(
     specs: &[MockMessageSpec],
     shared: &Arc<MockClusterShared>,
@@ -205,6 +310,17 @@ async fn render_mock_messages_with_peers(
     let mut seen_users = HashSet::new();
     let mut tl_chats = Vec::new();
     let mut tl_users = Vec::new();
+    let mut record_user = |uid: i64| {
+        if seen_users.insert(uid)
+            && let Some(u) = users_map.get(&uid)
+        {
+            tl_users.push(build_tl_user_with(
+                u,
+                self_ids.contains(&uid),
+                bot_ids.contains(&uid),
+            ));
+        }
+    };
 
     let messages = specs
         .iter()
@@ -215,15 +331,7 @@ async fn render_mock_messages_with_peers(
                 .unwrap_or_default();
             let date = ex.date.unwrap_or(1_700_000_000);
             let from_id = ex.from_id.map(|uid| {
-                if seen_users.insert(uid)
-                    && let Some(u) = users_map.get(&uid)
-                {
-                    tl_users.push(build_tl_user_with(
-                        u,
-                        self_ids.contains(&uid),
-                        bot_ids.contains(&uid),
-                    ));
-                }
+                record_user(uid);
                 tl::enums::Peer::User(tl::types::PeerUser { user_id: uid })
             });
 
@@ -258,15 +366,7 @@ async fn render_mock_messages_with_peers(
                     false,
                 )
             } else if users_map.contains_key(&spec.peer_id) || spec.peer_id == self_uid {
-                if seen_users.insert(spec.peer_id)
-                    && let Some(u) = users_map.get(&spec.peer_id)
-                {
-                    tl_users.push(build_tl_user_with(
-                        u,
-                        self_ids.contains(&spec.peer_id),
-                        bot_ids.contains(&spec.peer_id),
-                    ));
-                }
+                record_user(spec.peer_id);
                 (
                     tl::enums::Peer::User(tl::types::PeerUser {
                         user_id: spec.peer_id,
@@ -282,29 +382,7 @@ async fn render_mock_messages_with_peers(
                 )
             };
 
-            let reply_to = if ex.reply_to_msg_id.is_some() || ex.reply_to_top_id.is_some() {
-                Some(tl::enums::MessageReplyHeader::Header(
-                    tl::types::MessageReplyHeader {
-                        reply_to_scheduled: false,
-                        forum_topic: ex.forum_topic || ex.reply_to_top_id.is_some(),
-                        quote: false,
-                        reply_to_ephemeral: false,
-                        reply_to_msg_id: ex.reply_to_msg_id,
-                        reply_to_peer_id: None,
-                        reply_from: None,
-                        reply_media: None,
-                        reply_to_top_id: ex.reply_to_top_id,
-                        quote_text: None,
-                        quote_entities: None,
-                        quote_offset: None,
-                        todo_item_id: None,
-                        poll_option: None,
-                        quote_rich: None,
-                    },
-                ))
-            } else {
-                None
-            };
+            let reply_to = build_mock_reply_header(&ex);
             if ex.service {
                 return tl::enums::Message::Service(tl::types::MessageService {
                     out: false,
@@ -326,86 +404,8 @@ async fn render_mock_messages_with_peers(
                 });
             }
 
-            let effective_file_ref = per_file_meta
-                .get(&spec.file_id)
-                .and_then(|m| m.file_ref.clone())
-                .unwrap_or_else(|| fresh_ref.clone());
-            let effective_dc_id = per_file_meta
-                .get(&spec.file_id)
-                .and_then(|m| m.dc_id)
-                .unwrap_or(spec.dc_id);
-
-            let media = if !ex.has_media {
-                None
-            } else if ex.is_photo {
-                let file_size = files
-                    .get(&spec.file_id)
-                    .map(|v| v.len() as i32)
-                    .unwrap_or(1024);
-                let photo = tl::enums::Photo::Photo(tl::types::Photo {
-                    has_stickers: false,
-                    id: spec.file_id,
-                    access_hash: spec.file_id * 111,
-                    file_reference: effective_file_ref,
-                    date,
-                    sizes: vec![tl::enums::PhotoSize::Size(tl::types::PhotoSize {
-                        r#type: "w".to_string(),
-                        w: 800,
-                        h: 600,
-                        size: file_size,
-                    })],
-                    video_sizes: None,
-                    dc_id: effective_dc_id,
-                });
-                Some(tl::enums::MessageMedia::Photo(
-                    tl::types::MessageMediaPhoto {
-                        live_photo: false,
-                        spoiler: false,
-                        photo: Some(photo),
-                        ttl_seconds: None,
-                        video: None,
-                    },
-                ))
-            } else {
-                let file_size = files
-                    .get(&spec.file_id)
-                    .map(|v| v.len() as i64)
-                    .unwrap_or(524_288);
-                let mime_type = ex
-                    .mime_type
-                    .clone()
-                    .unwrap_or_else(|| "application/octet-stream".to_string());
-                let doc = tl::enums::Document::Document(tl::types::Document {
-                    id: spec.file_id,
-                    access_hash: spec.file_id * 111,
-                    file_reference: effective_file_ref,
-                    date,
-                    mime_type,
-                    size: file_size,
-                    thumbs: None,
-                    video_thumbs: None,
-                    dc_id: effective_dc_id,
-                    attributes: vec![tl::enums::DocumentAttribute::Filename(
-                        tl::types::DocumentAttributeFilename {
-                            file_name: spec.file_name.clone(),
-                        },
-                    )],
-                });
-                Some(tl::enums::MessageMedia::Document(
-                    tl::types::MessageMediaDocument {
-                        nopremium: false,
-                        spoiler: false,
-                        video: false,
-                        round: false,
-                        voice: false,
-                        document: Some(doc),
-                        alt_documents: None,
-                        video_cover: None,
-                        video_timestamp: None,
-                        ttl_seconds: None,
-                    },
-                ))
-            };
+            let media =
+                build_mock_message_media(spec, &ex, date, &files, &per_file_meta, &fresh_ref);
 
             build_tl_message(
                 spec.id,
