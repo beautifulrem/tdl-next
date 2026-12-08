@@ -82,15 +82,20 @@ pub async fn run_login(
     .await
 }
 
-async fn inspect_tdata_blocking(
+async fn inspect_tdata_cancellable(
     desktop: Option<&std::path::Path>,
     passcode: &[u8],
-) -> Result<tdl_engine::TdataInspection, EngineError> {
+    cancel: &CancelToken,
+    local_sig: &AtomicI32,
+) -> Result<tdl_engine::TdataInspection, CliError> {
     let path = desktop.map(std::path::Path::to_path_buf);
     let pass = Zeroizing::new(passcode.to_vec());
-    tokio::task::spawn_blocking(move || tdl_engine::inspect_tdata(path.as_deref(), &pass))
-        .await
-        .map_err(|e| EngineError::Io(format!("tdata inspect task panicked: {e}")))?
+    run_cancellable(cancel, local_sig, async move {
+        tokio::task::spawn_blocking(move || tdl_engine::inspect_tdata(path.as_deref(), &pass))
+            .await
+            .map_err(|e| EngineError::Io(format!("tdata inspect task panicked: {e}")))?
+    })
+    .await
 }
 
 async fn run_login_desktop(
@@ -103,10 +108,11 @@ async fn run_login_desktop(
 ) -> Result<CliExit, CliError> {
     let explicit_passcode = passcode_arg.is_some();
     let mut passcode = passcode_arg.unwrap_or_else(|| Zeroizing::new(String::new()));
-    let inspection = match run_cancellable(
+    let inspection = match inspect_tdata_cancellable(
+        args.desktop.as_deref(),
+        passcode.as_bytes(),
         cancel,
         local_sig,
-        inspect_tdata_blocking(args.desktop.as_deref(), passcode.as_bytes()),
     )
     .await
     {
@@ -122,10 +128,11 @@ async fn run_login_desktop(
                 local_sig,
             )
             .await?;
-            run_cancellable(
+            inspect_tdata_cancellable(
+                args.desktop.as_deref(),
+                passcode.as_bytes(),
                 cancel,
                 local_sig,
-                inspect_tdata_blocking(args.desktop.as_deref(), passcode.as_bytes()),
             )
             .await?
         }
@@ -268,43 +275,28 @@ async fn run_login_qr(
     cancel: &CancelToken,
     local_sig: &AtomicI32,
 ) -> Result<CliExit, CliError> {
-    let mut qr =
-        QrTerminalRenderer::new(io::stderr().is_terminal()).with_color(output.color_stderr());
-
-    let info = loop {
-        if cancel.is_cancelled() {
-            qr.clear();
-            return Err(cancel_error(local_sig));
-        }
-
-        let step = match run_cancellable(cancel, local_sig, engine.login_qr_step(&[])).await {
-            Ok(s) => s,
-            Err(err) => {
-                qr.clear();
-                return Err(err);
+    let info = {
+        let mut qr =
+            QrTerminalRenderer::new(io::stderr().is_terminal()).with_color(output.color_stderr());
+        loop {
+            if cancel.is_cancelled() {
+                return Err(cancel_error(local_sig));
             }
-        };
-
-        match step {
-            QrStepOutcome::Token { login_url, .. } => {
-                qr.render_url(&login_url)?;
-                tokio::select! {
-                    biased;
-                    () = cancel.cancelled() => {
-                        qr.clear();
-                        return Err(cancel_error(local_sig));
+            match run_cancellable(cancel, local_sig, engine.login_qr_step(&[])).await? {
+                QrStepOutcome::Token { login_url, .. } => {
+                    qr.render_url(&login_url)?;
+                    tokio::select! {
+                        biased;
+                        () = cancel.cancelled() => return Err(cancel_error(local_sig)),
+                        () = tokio::time::sleep(Duration::from_millis(500)) => {}
                     }
-                    () = tokio::time::sleep(Duration::from_millis(500)) => {}
                 }
-            }
-            QrStepOutcome::PasswordRequired(challenge) => {
-                // Drop renderer before prompting so its hidden cursor guard restores visibility.
-                drop(qr);
-                break login_with_password(engine, &challenge, cancel, local_sig).await?;
-            }
-            QrStepOutcome::Success(info) => {
-                qr.clear();
-                break info;
+                QrStepOutcome::PasswordRequired(challenge) => {
+                    // Drop renderer before prompting so its hidden cursor guard restores visibility.
+                    drop(qr);
+                    break login_with_password(engine, &challenge, cancel, local_sig).await?;
+                }
+                QrStepOutcome::Success(info) => break info,
             }
         }
     };

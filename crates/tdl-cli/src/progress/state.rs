@@ -111,7 +111,7 @@ impl InlineProgressState {
                 kind,
                 total_bytes,
                 namespace,
-            } => self.on_task_added(task_id, destination, kind, total_bytes, namespace),
+            } => self.on_task_added(task_id, destination.as_deref(), kind, total_bytes, namespace),
             EngineEvent::TaskStateChanged {
                 task_id,
                 to,
@@ -161,14 +161,13 @@ impl InlineProgressState {
     fn on_task_added(
         &mut self,
         task_id: TransferId,
-        destination: Option<std::path::PathBuf>,
+        destination: Option<&std::path::Path>,
         kind: tdl_core::TransferKind,
         total_bytes: u64,
         namespace: tdl_core::Namespace,
     ) -> Option<LogLine> {
         self.total_added += 1;
         let label = destination
-            .as_ref()
             .and_then(|p| p.file_name())
             .and_then(|s| s.to_str())
             .map(sanitize_single_line)

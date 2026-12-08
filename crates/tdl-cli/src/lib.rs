@@ -89,11 +89,11 @@ where
         .before_help(wordmark);
     let matches = match cmd.try_get_matches_from(raw_args) {
         Ok(m) => m,
-        Err(err) => return handle_clap_error(err, &out_cfg),
+        Err(err) => return handle_clap_error(&err, &out_cfg),
     };
     let cli = match <Cli as clap::FromArgMatches>::from_arg_matches(&matches) {
         Ok(c) => c,
-        Err(err) => return handle_clap_error(err, &out_cfg),
+        Err(err) => return handle_clap_error(&err, &out_cfg),
     };
 
     // Keep only the credential-free endpoint for connection error hints.
@@ -164,7 +164,7 @@ fn help_styles() -> clap::builder::Styles {
         )
 }
 
-fn handle_clap_error(err: clap::Error, out_cfg: &OutputConfig) -> CliExit {
+fn handle_clap_error(err: &clap::Error, out_cfg: &OutputConfig) -> CliExit {
     let render = |color: bool| {
         let styled = err.render();
         if color && style::vt_supported() {

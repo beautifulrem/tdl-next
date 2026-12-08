@@ -55,26 +55,29 @@ pub(crate) fn spawn_cancel_watcher(
 
     #[cfg(unix)]
     {
-        use tokio::signal::unix::{SignalKind, signal};
-        let sigint = signal(SignalKind::interrupt()).ok();
-        let sigterm = signal(SignalKind::terminate()).ok();
-        let sighup = signal(SignalKind::hangup()).ok();
-        if let (Some(mut sigint), Some(mut sigterm), Some(mut sighup)) = (sigint, sigterm, sighup) {
+        use tokio::signal::unix::{Signal, SignalKind, signal};
+        async fn recv_signal(sig: Option<&mut Signal>) {
+            match sig {
+                Some(sig) => {
+                    sig.recv().await;
+                }
+                None => std::future::pending().await,
+            }
+        }
+        let mut sigint = signal(SignalKind::interrupt()).ok();
+        let mut sigterm = signal(SignalKind::terminate()).ok();
+        let mut sighup = signal(SignalKind::hangup()).ok();
+        if sigint.is_some() || sigterm.is_some() || sighup.is_some() {
             tokio::spawn(async move {
-                tokio::select! {
-                    _ = sigint.recv() => {
-                        let _ = sig_out.compare_exchange(0, 2, Ordering::AcqRel, Ordering::Acquire);
-                        cancel.cancel();
-                    }
-                    _ = sigterm.recv() => {
-                        let _ = sig_out.compare_exchange(0, 15, Ordering::AcqRel, Ordering::Acquire);
-                        cancel.cancel();
-                    }
-                    _ = sighup.recv() => {
-                        let _ = sig_out.compare_exchange(0, 1, Ordering::AcqRel, Ordering::Acquire);
-                        cancel.cancel();
-                    }
-                    _ = cancel.cancelled() => {}
+                let sig = tokio::select! {
+                    () = recv_signal(sigint.as_mut()) => Some(2),
+                    () = recv_signal(sigterm.as_mut()) => Some(15),
+                    () = recv_signal(sighup.as_mut()) => Some(1),
+                    () = cancel.cancelled() => None,
+                };
+                if let Some(code) = sig {
+                    let _ = sig_out.compare_exchange(0, code, Ordering::AcqRel, Ordering::Acquire);
+                    cancel.cancel();
                 }
             });
         }
