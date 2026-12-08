@@ -36,10 +36,7 @@ fn input_line(
 }
 
 pub(super) fn render_auth_modal(frame: &mut Frame<'_>, app: &mut TuiApp, area: Rect) {
-    if let Some(AuthModal::QrLogin { login_url, .. }) = app.auth_modal.as_ref() {
-        let url = crate::state::Redacted::clone(login_url);
-        app.ensure_qr_lines(&url);
-    }
+    app.ensure_qr_cache();
     let Some(ref modal_state) = app.auth_modal else {
         return;
     };

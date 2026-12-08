@@ -204,18 +204,22 @@ impl TuiApp {
         self.set_status(false, message);
     }
 
-    pub(crate) fn ensure_qr_lines(&mut self, login_url: &str) {
-        if login_url.is_empty() {
+    pub(crate) fn ensure_qr_cache(&mut self) {
+        let Some(AuthModal::QrLogin { login_url, .. }) = self.auth_modal.as_ref() else {
+            return;
+        };
+        let url = login_url.as_str();
+        if url.is_empty() {
             self.qr_cache = None;
             return;
         }
         if self
             .qr_cache
             .as_ref()
-            .is_none_or(|(u, _)| u.as_str() != login_url)
+            .is_none_or(|(u, _)| u.as_str() != url)
         {
-            let lines = crate::ui::qr_render_lines(login_url);
-            self.qr_cache = Some((Redacted::new(login_url.to_string()), lines));
+            let lines = crate::ui::qr_render_lines(url);
+            self.qr_cache = Some((Redacted::new(url.to_string()), lines));
         }
     }
 

@@ -63,7 +63,6 @@ pub fn spawn_worker_with_backend(
 
     let base_app_profile = config
         .app_profile
-        .clone()
         .unwrap_or_else(|| engine.config().app.app_profile.clone());
     let configured_ntp = ntp_server.or_else(|| engine.config().app.ntp_server.clone());
     let initial_view = config.initial_view;
@@ -73,19 +72,19 @@ pub fn spawn_worker_with_backend(
         ctx: Ctx {
             engine,
             storage,
-            ns: config.namespace.clone(),
+            ns: config.namespace,
             tx: update_tx,
             history_limit: config.history_limit,
             task_ops: Arc::new(TaskOpGates::default()),
         },
         managed_backend: initial_backend,
-        download_dir: config.download_dir.clone(),
+        download_dir: config.download_dir,
         base_app_profile,
         ntp: configured_ntp,
         tasks: JoinSet::new(),
         refresh: Arc::new(RefreshGate::default()),
         qr_poll_in_flight: Arc::new(AtomicBool::new(false)),
-        update_notifier: config.update_notifier.clone(),
+        update_notifier: config.update_notifier,
         update_tasks: JoinSet::new(),
         ns_cancel,
         cancel,

@@ -215,14 +215,7 @@ impl TuiApp {
                 None
             }
             KeyCode::Char('L') if self.active_view == TuiView::Accounts => {
-                if self.switching_from.is_some() {
-                    self.set_status(
-                        false,
-                        &format!(
-                            "Still switching to '{}'; try again once it has loaded",
-                            self.active_namespace
-                        ),
-                    );
+                if self.block_while_switching() {
                     return None;
                 }
                 let ns = self
@@ -410,14 +403,7 @@ impl TuiApp {
                     .filtered_accounts()
                     .get(self.accounts_selected)
                     .map(|a| a.namespace.clone())?;
-                if self.switching_from.is_some() {
-                    self.set_status(
-                        false,
-                        &format!(
-                            "Still switching to '{}'; try again once it has loaded",
-                            self.active_namespace
-                        ),
-                    );
+                if self.block_while_switching() {
                     return None;
                 }
                 if target_ns == self.active_namespace {

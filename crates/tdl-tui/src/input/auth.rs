@@ -6,10 +6,8 @@ use crate::config::TuiView;
 use crate::state::{AuthModal, Redacted, TuiApp, UiCommand};
 
 impl TuiApp {
-    /// Brings the Accounts view forward and opens `modal` there, unless the active account is
-    /// already signed in. When `start_qr` is true, starts a fresh QR sign-in request.
-    pub(super) fn open_sign_in(&mut self, modal: AuthModal, start_qr: bool) -> Option<UiCommand> {
-        let refresh = self.set_view(TuiView::Accounts);
+    /// Sets a wait banner and returns `true` when an account switch is still in flight.
+    pub(super) fn block_while_switching(&mut self) -> bool {
         if self.switching_from.is_some() {
             self.set_status(
                 false,
@@ -18,6 +16,16 @@ impl TuiApp {
                     self.active_namespace
                 ),
             );
+            return true;
+        }
+        false
+    }
+
+    /// Brings the Accounts view forward and opens `modal` there, unless the active account is
+    /// already signed in. When `start_qr` is true, starts a fresh QR sign-in request.
+    pub(super) fn open_sign_in(&mut self, modal: AuthModal, start_qr: bool) -> Option<UiCommand> {
+        let refresh = self.set_view(TuiView::Accounts);
+        if self.block_while_switching() {
             return refresh;
         }
         if self.active_account_authenticated() {
