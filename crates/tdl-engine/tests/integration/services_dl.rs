@@ -373,13 +373,18 @@ async fn dl_continue_restart_comment_link_export_json_and_up_forward_edge_cases(
     // 1. --continue after mid-transfer cancellation, then --restart
     cluster
         .faults
-        .update(|f| f.chunk_delay = Some(Duration::from_millis(80)))
+        .update(|f| f.chunk_delay = Some(Duration::from_millis(120)))
         .await;
     let cancel = CancelToken::new();
+    let mut rx = engine.subscribe();
     let c2 = cancel.clone();
-    tokio::spawn(async move {
-        tokio::time::sleep(Duration::from_millis(40)).await;
-        c2.cancel();
+    let waiter = tokio::spawn(async move {
+        while let Ok(ev) = rx.recv().await {
+            if matches!(ev, EngineEvent::TransferProgress(ref p) if p.bytes_done >= 524_288) {
+                c2.cancel();
+                return;
+            }
+        }
     });
     let canceled_res = engine
         .submit_download(
@@ -392,6 +397,7 @@ async fn dl_continue_restart_comment_link_export_json_and_up_forward_edge_cases(
             cancel,
         )
         .await;
+    waiter.abort();
     assert!(matches!(canceled_res, Err(EngineError::Canceled)));
 
     cluster.faults.update(|f| f.chunk_delay = None).await;
@@ -408,6 +414,11 @@ async fn dl_continue_restart_comment_link_export_json_and_up_forward_edge_cases(
         .await
         .expect("continue resume succeeds");
     assert_eq!(resumed.completed.len(), 1);
+    assert!(
+        resumed.completed[0].resumed_bytes >= 524_288,
+        "expected --continue to resume persisted bytes, got {}",
+        resumed.completed[0].resumed_bytes
+    );
     assert_eq!(
         Sha256::digest(std::fs::read(&resumed.completed[0].destination).expect("test")).to_vec(),
         big_hash

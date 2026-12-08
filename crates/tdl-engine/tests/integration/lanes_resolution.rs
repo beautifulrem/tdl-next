@@ -177,7 +177,6 @@ async fn g07_and_g08_real_cluster_protocol_tagging_numeric_resolve_and_noforward
     const TL_AUTH_EXPORT_AUTHORIZATION: u32 = 0xE5BF_FFCD;
     const TL_AUTH_IMPORT_AUTHORIZATION: u32 = 0xA57A_7DAD;
     const TL_CHANNELS_GET_CHANNELS: u32 = 0x0A7F_6BBB;
-    const TL_MESSAGES_GET_DIALOGS: u32 = 0xA0F4_CB4F;
 
     let cluster = MockTelegramCluster::start().await;
     let payload = MockTelegramCluster::deterministic_bytes(32_768, 0x5A);
@@ -288,8 +287,6 @@ async fn g07_and_g08_real_cluster_protocol_tagging_numeric_resolve_and_noforward
         .update(|f| {
             f.constructor_flood_waits
                 .insert(TL_CHANNELS_GET_CHANNELS, vec![(1, false)]);
-            f.constructor_flood_waits
-                .insert(TL_MESSAGES_GET_DIALOGS, vec![(1, false)]);
         })
         .await;
     let export_out = tmp.path().join("g08_numeric.json");
@@ -306,14 +303,24 @@ async fn g07_and_g08_real_cluster_protocol_tagging_numeric_resolve_and_noforward
         .await
         .expect("export_chat by numeric ID must retry FloodWait instead of failing NotFound");
     assert_eq!(exported.exported_count, 1);
+    assert!(
+        cluster
+            .faults
+            .snapshot()
+            .await
+            .constructor_flood_waits
+            .get(&TL_CHANNELS_GET_CHANNELS)
+            .is_none_or(Vec::is_empty),
+        "numeric resolve must consume the injected channels.getChannels FloodWait"
+    );
 
-    // 3. submit_forward dry-run on noforwards=true channel with FloodWait on messages.getDialogs
-    //    must retry and plan ForwardMode::Clone (never Direct) with populated From metadata.
+    // 3. submit_forward dry-run on noforwards=true channel with FloodWait on channels.getChannels
+    //    (`get_channel_summary`) must retry and plan ForwardMode::Clone (never Direct).
     cluster
         .faults
         .update(|f| {
             f.constructor_flood_waits
-                .insert(TL_MESSAGES_GET_DIALOGS, vec![(1, false)]);
+                .insert(TL_CHANNELS_GET_CHANNELS, vec![(1, false)]);
         })
         .await;
     let fwd = engine
@@ -327,9 +334,20 @@ async fn g07_and_g08_real_cluster_protocol_tagging_numeric_resolve_and_noforward
             engine.cancel_token(),
         )
         .await
-        .expect("forward dry-run should retry list_dialogs FloodWait");
+        .expect("forward dry-run should retry get_channel_summary FloodWait");
     assert_eq!(fwd.dry_run_items.len(), 1);
+    assert_eq!(fwd.dry_run_items[0].from_peer_id, 2001);
     assert_eq!(fwd.dry_run_items[0].mode, ForwardMode::Clone);
+    assert!(
+        cluster
+            .faults
+            .snapshot()
+            .await
+            .constructor_flood_waits
+            .get(&TL_CHANNELS_GET_CHANNELS)
+            .is_none_or(Vec::is_empty),
+        "forward dry-run must consume the injected channels.getChannels FloodWait"
+    );
 
     engine.shutdown().await.expect("shutdown");
     backend.shutdown().await;
