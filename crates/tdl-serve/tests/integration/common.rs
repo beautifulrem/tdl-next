@@ -120,5 +120,8 @@ pub async fn read_http_response_head_and_prefix(sock: &mut TcpStream) -> (String
 /// Plain-HTTP test client; reqwest is built with `rustls-no-provider`, so ring is installed first.
 pub fn http_client() -> reqwest::Client {
     let _ = rustls::crypto::ring::default_provider().install_default();
-    reqwest::Client::new()
+    reqwest::Client::builder()
+        .no_proxy()
+        .build()
+        .expect("http_client")
 }
