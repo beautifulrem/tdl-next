@@ -118,7 +118,7 @@ impl TuiApp {
 
     /// Total rendered diagnostic lines in the `Network` view, matching `ui::network::render`.
     pub fn network_line_count(&self) -> usize {
-        let doctor_lines = if self.doctor_report.is_some() { 3 } else { 0 };
+        let doctor_lines = if self.doctor_report.is_some() { 4 } else { 0 };
         let error_lines = usize::from(self.network_error.is_some());
         2 + doctor_lines
             + error_lines

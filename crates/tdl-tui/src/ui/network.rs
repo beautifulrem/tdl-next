@@ -223,10 +223,9 @@ fn build_diagnostic_lines(app: &TuiApp) -> Vec<Line<'static>> {
             ),
             theme.base,
         ),
-        info(
-            theme,
-            "Clock",
-            app.ntp_offset_ms
+        {
+            let mut clock_text = app
+                .ntp_offset_ms
                 .or_else(|| {
                     app.doctor_report
                         .as_ref()
@@ -235,33 +234,90 @@ fn build_diagnostic_lines(app: &TuiApp) -> Vec<Line<'static>> {
                 .map_or_else(
                     || "not synced yet".to_string(),
                     |ms| format!("{ms:+} ms from Telegram"),
-                ),
-            theme.base,
-        ),
+                );
+            let ntp_probe_err = app
+                .doctor_report
+                .as_ref()
+                .filter(|d| d.ntp.probe_offset_ms.is_none())
+                .and_then(|d| d.ntp.probe_error.as_deref());
+            if let Some(err) = ntp_probe_err {
+                clock_text.push_str(&format!(" · {}", sanitize_single_line(err)));
+            }
+            info(
+                theme,
+                "Clock",
+                clock_text,
+                if ntp_probe_err.is_some() {
+                    theme.warn
+                } else {
+                    theme.base
+                },
+            )
+        },
     ];
     if let Some(doc) = &app.doctor_report {
         let proxy = &doc.config.proxy;
-        let proxy_text = match (&proxy.host, proxy.port) {
-            (Some(host), Some(port)) => format!(
-                "{} {host}:{port} · TLS verify {}",
-                proxy.kind,
-                on_off(proxy.tls_verify)
-            ),
+        let mut proxy_text = match (&proxy.host, proxy.port) {
+            (Some(host), Some(port)) => {
+                let host_disp =
+                    if host.contains(':') && !(host.starts_with('[') && host.ends_with(']')) {
+                        format!("[{host}]")
+                    } else {
+                        host.clone()
+                    };
+                format!(
+                    "{} {host_disp}:{port} · TLS verify {}",
+                    proxy.kind,
+                    on_off(proxy.tls_verify)
+                )
+            }
             _ => proxy.kind.clone(),
         };
-        lines.push(info(theme, "Proxy", proxy_text, theme.base));
-        let storage_ok = doc.storage.db_strict_perms_ok;
+        let ca_bad = proxy.custom_ca_readable == Some(false);
+        if ca_bad {
+            proxy_text.push_str(" · custom CA unreadable");
+        }
+        lines.push(info(
+            theme,
+            "Proxy",
+            proxy_text,
+            if ca_bad { theme.warn } else { theme.base },
+        ));
+        let storage_ok = doc.storage.db_strict_perms_ok
+            && doc.storage.integrity_check.eq_ignore_ascii_case("ok");
         lines.push(info(
             theme,
             "Storage",
             format!(
                 "{} · integrity {} · permissions {} · schema v{}",
                 doc.storage.journal_mode,
-                doc.storage.integrity_check,
-                if storage_ok { "ok" } else { "too open" },
+                sanitize_single_line(&doc.storage.integrity_check),
+                if doc.storage.db_strict_perms_ok {
+                    "ok"
+                } else {
+                    "too open"
+                },
                 doc.storage.schema_version
             ),
             if storage_ok { theme.base } else { theme.warn },
+        ));
+        let secrets = &doc.secrets;
+        let mut secrets_text = format!(
+            "{} · {} accounts",
+            secrets.active_backend, secrets.stored_accounts_count
+        );
+        if let Some(err) = &secrets.store_error {
+            secrets_text.push_str(&format!(" · {}", sanitize_single_line(err)));
+        }
+        lines.push(info(
+            theme,
+            "Secrets",
+            secrets_text,
+            if secrets.store_error.is_none() {
+                theme.base
+            } else {
+                theme.warn
+            },
         ));
         let conn = &doc.connectivity;
         let mut text = format!(
@@ -404,5 +460,103 @@ mod tests {
             assert!(buf.content().iter().all(|c| c.fg == Color::Reset));
             assert!(buf.content().iter().any(|c| c.symbol() != " ") || n == 0);
         }
+    }
+
+    #[test]
+    fn diagnostic_lines_surface_secrets_ntp_ca_errors_ipv6_proxy_and_match_line_count() {
+        let theme = TuiTheme::from_mode(TuiColorMode::Color);
+        let mut app = TuiApp::new(crate::TuiConfig::default(), theme);
+        app.doctor_report = Some(tdl_engine::DoctorReport {
+            version: "0.1.6".to_string(),
+            healthy: false,
+            config: tdl_engine::RedactedConfigReport {
+                namespace: "default".to_string(),
+                data_dir: std::path::PathBuf::from("/tmp/tdln"),
+                storage_kind: "sqlite".to_string(),
+                app_kind: "builtin".to_string(),
+                api_id: 1,
+                threads: 4,
+                limit: 2,
+                pool_size: 4,
+                part_size: 524_288,
+                reconnect_timeout_ms: None,
+                proxy: tdl_engine::RedactedProxyReport {
+                    kind: "https".to_string(),
+                    host: Some("::1".to_string()),
+                    port: Some(8443),
+                    has_auth: false,
+                    tls: true,
+                    tls_verify: true,
+                    custom_ca_configured: true,
+                    custom_ca_readable: Some(false),
+                },
+                ntp_server: Some("pool.ntp.org".to_string()),
+                mtproto_endpoint: None,
+                update_base_url: None,
+            },
+            storage: tdl_engine::StorageDiagnostics {
+                db_path: std::path::PathBuf::from("/tmp/tdln/tdln.sqlite"),
+                db_strict_perms_ok: true,
+                db_perm_error: None,
+                integrity_check: "corrupted".to_string(),
+                journal_mode: "wal".to_string(),
+                schema_version: 3,
+                pending_overlay_bitmaps: 0,
+                total_writes: 0,
+                wal_checkpoint_count: 0,
+                namespaces_count: 1,
+            },
+            secrets: tdl_engine::SecretDiagnostics {
+                active_backend: "encrypted_file".to_string(),
+                keyring_probe_ok: false,
+                fallback_reason: None,
+                stored_accounts_count: 0,
+                store_error: Some("vault corrupted".to_string()),
+            },
+            pool: tdl_engine::DcPoolTelemetry::default(),
+            ntp: tdl_engine::NtpDiagnostics {
+                configured_server: Some("pool.ntp.org".to_string()),
+                cached_offset_ms: None,
+                probe_server: Some("pool.ntp.org".to_string()),
+                probe_offset_ms: None,
+                probe_error: Some("sntp timeout".to_string()),
+            },
+            connectivity: tdl_engine::ConnectivityDiagnostics {
+                home_dc: 2,
+                primary_dc_count: 1,
+                media_only_dc_count: 0,
+                cdn_dc_count: 0,
+                dc_options_ok: true,
+                dc_options_error: None,
+            },
+        });
+
+        let lines = build_diagnostic_lines(&app);
+        assert_eq!(lines.len(), app.network_line_count());
+        let rendered: Vec<String> = lines
+            .iter()
+            .map(|l| l.spans.iter().map(|s| s.content.as_ref()).collect())
+            .collect();
+        let joined = rendered.join("\n");
+        assert!(
+            joined.contains("sntp timeout"),
+            "missing ntp error:\n{joined}"
+        );
+        assert!(
+            joined.contains("[::1]:8443"),
+            "missing bracketed IPv6 proxy:\n{joined}"
+        );
+        assert!(
+            joined.contains("custom CA unreadable"),
+            "missing custom CA error:\n{joined}"
+        );
+        assert!(
+            joined.contains("vault corrupted"),
+            "missing secrets store_error:\n{joined}"
+        );
+        assert!(
+            joined.contains("corrupted"),
+            "missing storage integrity status:\n{joined}"
+        );
     }
 }
