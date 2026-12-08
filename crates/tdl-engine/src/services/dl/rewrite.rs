@@ -27,29 +27,50 @@ pub(super) fn compute_dl_task_id(
     deterministic_transfer_id(seed.as_bytes())
 }
 
+struct DirStemCache {
+    by_stem: HashMap<String, Vec<u64>>,
+    with_ext: Vec<(String, String, u64)>,
+    max_ext_len: usize,
+}
+
 /// Per-directory cache of existing regular files indexed by stem (`file_stem` and exact name),
 /// avoiding O(N × M) repeated `read_dir` syscalls during `--skip-same --rewrite-ext` planning.
 #[derive(Default)]
 pub(super) struct DirStemIndex {
-    dirs: HashMap<PathBuf, HashMap<String, Vec<u64>>>,
+    dirs: HashMap<PathBuf, DirStemCache>,
 }
 
 impl DirStemIndex {
     fn lookup(&mut self, parent: &Path, stem: &str, expected_size: Option<u64>) -> bool {
-        let map = self
+        let cache = self
             .dirs
             .entry(parent.to_path_buf())
             .or_insert_with(|| scan_dir_stems(parent));
-        map.get(stem).is_some_and(|sizes| {
+        if cache.by_stem.get(stem).is_some_and(|sizes| {
             expected_size.map_or(!sizes.is_empty(), |want| sizes.contains(&want))
-        })
+        }) {
+            return true;
+        }
+        if stem.ends_with([' ', '.'])
+            || stem.len().saturating_add(cache.max_ext_len) > MAX_REWRITE_FILENAME_BYTES
+        {
+            return cache.with_ext.iter().any(|(name, dot_ext, size)| {
+                expected_size.is_none_or(|want| *size == want)
+                    && clamped_rewrite_name(stem, dot_ext).as_deref() == Some(name.as_str())
+            });
+        }
+        false
     }
 }
 
-fn scan_dir_stems(parent: &Path) -> HashMap<String, Vec<u64>> {
-    let mut index: HashMap<String, Vec<u64>> = HashMap::new();
+fn scan_dir_stems(parent: &Path) -> DirStemCache {
+    let mut cache = DirStemCache {
+        by_stem: HashMap::new(),
+        with_ext: Vec::new(),
+        max_ext_len: 0,
+    };
     let Ok(entries) = std::fs::read_dir(parent) else {
-        return index;
+        return cache;
     };
     for entry in entries.flatten() {
         let p = entry.path();
@@ -66,14 +87,29 @@ fn scan_dir_stems(parent: &Path) -> HashMap<String, Vec<u64>> {
             continue;
         }
         let size = meta.len();
-        index.entry(name.to_string()).or_default().push(size);
+        cache
+            .by_stem
+            .entry(name.to_string())
+            .or_default()
+            .push(size);
         if let Some(stem) = p.file_stem().and_then(|s| s.to_str())
             && stem != name
         {
-            index.entry(stem.to_string()).or_default().push(size);
+            cache
+                .by_stem
+                .entry(stem.to_string())
+                .or_default()
+                .push(size);
+        }
+        if let Some(ext) = p.extension().and_then(|s| s.to_str())
+            && !ext.is_empty()
+        {
+            let dot_ext = format!(".{ext}");
+            cache.max_ext_len = cache.max_ext_len.max(dot_ext.len());
+            cache.with_ext.push((name.to_string(), dot_ext, size));
         }
     }
-    index
+    cache
 }
 
 fn clamped_rewrite_name(raw_stem: &str, detected_ext: &str) -> Option<String> {
@@ -224,5 +260,63 @@ mod tests {
         let rewritten_utf8 = clamped_rewrite_name(&multi_byte, ".jpeg").expect("clamped utf8");
         assert!(rewritten_utf8.len() <= 255);
         assert!(rewritten_utf8.ends_with(".jpeg"));
+    }
+
+    #[test]
+    fn matches_existing_post_rewrite_finds_clamped_and_trimmed_stems_without_mime_hint() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let base = tmp.path();
+
+        // 1. 255-byte `<251-byte stem>.bin` rewritten to `<250-byte stem>.webp`.
+        let stem_251 = "a".repeat(251);
+        let original_255 = format!("{stem_251}.bin");
+        assert_eq!(original_255.len(), 255);
+        let rewritten_255 = clamped_rewrite_name(&stem_251, ".webp").expect("clamped");
+        assert_eq!(rewritten_255.len(), 255);
+        std::fs::write(base.join(&rewritten_255), vec![0u8; 64]).expect("write clamped");
+
+        let safe_long =
+            SafePath::resolve_contained(base, Path::new(&original_255)).expect("safe long");
+        let mut idx = DirStemIndex::default();
+        assert!(matches_existing_post_rewrite(
+            &safe_long,
+            None,
+            Some(64),
+            true,
+            &mut idx,
+        ));
+        assert!(matches_existing_post_rewrite(
+            &safe_long,
+            Some("application/octet-stream"),
+            Some(64),
+            true,
+            &mut idx,
+        ));
+        assert!(
+            !matches_existing_post_rewrite(&safe_long, None, Some(128), true, &mut idx),
+            "mismatched size must not match"
+        );
+
+        // 2. Stems with trailing spaces/dots (`report .bin` -> `report.pdf`, `v1..bin` -> `v1.pdf`).
+        std::fs::write(base.join("report.pdf"), vec![1u8; 32]).expect("write report.pdf");
+        std::fs::write(base.join("v1.pdf"), vec![2u8; 48]).expect("write v1.pdf");
+        let safe_space =
+            SafePath::resolve_contained(base, Path::new("report .bin")).expect("safe space");
+        let safe_dot = SafePath::resolve_contained(base, Path::new("v1..bin")).expect("safe dot");
+        let mut idx2 = DirStemIndex::default();
+        assert!(matches_existing_post_rewrite(
+            &safe_space,
+            None,
+            Some(32),
+            true,
+            &mut idx2,
+        ));
+        assert!(matches_existing_post_rewrite(
+            &safe_dot,
+            Some("application/octet-stream"),
+            Some(48),
+            true,
+            &mut idx2,
+        ));
     }
 }
