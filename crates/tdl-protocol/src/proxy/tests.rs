@@ -59,6 +59,49 @@ fn parses_proxy_urls_with_strict_tls_default() {
     );
 }
 
+#[test]
+fn parses_http_proxy_explicit_port_80_and_portless_default_8080() {
+    let cases = [
+        ("http://proxy.example", "proxy.example", 8080, None, None),
+        ("http://proxy.example/", "proxy.example", 8080, None, None),
+        ("http://proxy.example:", "proxy.example", 8080, None, None),
+        ("http://proxy.example:80", "proxy.example", 80, None, None),
+        ("HTTP://proxy.example:80/", "proxy.example", 80, None, None),
+        (
+            "http://user:80@proxy.example",
+            "proxy.example",
+            8080,
+            Some("user"),
+            Some("80"),
+        ),
+        (
+            "http://user:pass@proxy.example:80",
+            "proxy.example",
+            80,
+            Some("user"),
+            Some("pass"),
+        ),
+        ("http://[::1]", "::1", 8080, None, None),
+        ("http://[::1]:80", "::1", 80, None, None),
+        ("http://[::1]:80/path", "::1", 80, None, None),
+    ];
+    for (url, expected_host, expected_port, expected_user, expected_pass) in cases {
+        assert_eq!(
+            ProxyConfig::from_url(url).unwrap_or_else(|e| panic!("{url}: {e}")),
+            ProxyConfig::HttpConnect {
+                host: expected_host.into(),
+                port: expected_port,
+                username: expected_user.map(str::to_string),
+                password: expected_pass.map(str::to_string),
+                tls: false,
+                tls_verify: true,
+                custom_ca_pem: None,
+            },
+            "url={url}"
+        );
+    }
+}
+
 #[tokio::test]
 async fn refuses_disabled_tls_verification() {
     let bad = ProxyConfig::HttpConnect {

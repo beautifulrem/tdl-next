@@ -442,6 +442,10 @@ mod tests {
             Some(("proxy.example".to_string(), 8080))
         );
         assert_eq!(
+            proxy_host_port("http://proxy.example:80"),
+            Some(("proxy.example".to_string(), 80))
+        );
+        assert_eq!(
             proxy_host_port("https://u:p@proxy.example"),
             Some(("proxy.example".to_string(), 443))
         );

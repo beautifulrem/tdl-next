@@ -151,7 +151,13 @@ impl ProxyConfig {
                 })
             }
             "http" => {
-                let port = parsed.port().unwrap_or(8080);
+                let port = parsed.port().unwrap_or_else(|| {
+                    if url_has_explicit_port(trimmed) {
+                        parsed.port_or_known_default().unwrap_or(8080)
+                    } else {
+                        8080
+                    }
+                });
                 Ok(Self::HttpConnect {
                     host,
                     port,
@@ -184,6 +190,29 @@ impl ProxyConfig {
     pub(crate) fn is_proxied(&self) -> bool {
         !matches!(self, Self::Direct)
     }
+}
+
+/// Returns `true` when `raw`'s authority explicitly carries a numeric `:port`.
+///
+/// `url::Url::parse` normalizes away WHATWG default ports (e.g. `:80` on `http://`), so
+/// `Url::port()` returns `None` for both `http://proxy` and `http://proxy:80`. Checking the
+/// raw authority lets portless `http://` keep the conventional `8080` proxy default without
+/// rewriting an explicit `:80`.
+fn url_has_explicit_port(raw: &str) -> bool {
+    let Some((_, after_scheme)) = raw.split_once("://") else {
+        return false;
+    };
+    let authority = after_scheme
+        .split(['/', '?', '#', '\\'])
+        .next()
+        .unwrap_or("");
+    let host_port = authority.rsplit_once('@').map_or(authority, |(_, hp)| hp);
+    let port_part = if let Some(rest) = host_port.strip_prefix('[') {
+        rest.split_once("]:").map(|(_, p)| p)
+    } else {
+        host_port.rsplit_once(':').map(|(_, p)| p)
+    };
+    port_part.is_some_and(|p| !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit()))
 }
 
 /// Authenticated ephemeral loopback SOCKS5 bridge (`127.0.0.1:0`).
