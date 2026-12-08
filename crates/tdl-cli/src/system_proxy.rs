@@ -435,6 +435,8 @@ mod tests {
         assert_eq!(normalize("pac://x"), None);
         assert_eq!(normalize("socks4://127.0.0.1:1080"), None);
         assert_eq!(normalize("socks4a://127.0.0.1:1080"), None);
+        assert_eq!(normalize("127.0.0.1:0"), None);
+        assert_eq!(normalize("socks5://127.0.0.1:0"), None);
         assert_eq!(normalize("  "), None);
     }
 

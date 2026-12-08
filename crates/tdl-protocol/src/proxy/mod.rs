@@ -139,16 +139,16 @@ impl ProxyConfig {
             None => None,
         };
 
-        match parsed.scheme() {
+        let cfg = match parsed.scheme() {
             "socks5" | "socks5h" => {
                 let port = parsed.port().unwrap_or(1080);
-                Ok(Self::Socks5 {
+                Self::Socks5 {
                     host,
                     port,
                     username,
                     password,
                     remote_dns: parsed.scheme() == "socks5h",
-                })
+                }
             }
             "http" => {
                 let port = parsed.port().unwrap_or_else(|| {
@@ -158,7 +158,7 @@ impl ProxyConfig {
                         8080
                     }
                 });
-                Ok(Self::HttpConnect {
+                Self::HttpConnect {
                     host,
                     port,
                     username,
@@ -166,11 +166,11 @@ impl ProxyConfig {
                     tls: false,
                     tls_verify: true,
                     custom_ca_pem: None,
-                })
+                }
             }
             "https" => {
                 let port = parsed.port().unwrap_or(443);
-                Ok(Self::HttpConnect {
+                Self::HttpConnect {
                     host,
                     port,
                     username,
@@ -178,12 +178,23 @@ impl ProxyConfig {
                     tls: true,
                     tls_verify: true,
                     custom_ca_pem: None,
-                })
+                }
             }
-            other => Err(ProtocolError::ProxyError(format!(
-                "unsupported proxy scheme '{other}'"
-            ))),
+            other => {
+                return Err(ProtocolError::ProxyError(format!(
+                    "unsupported proxy scheme '{other}'"
+                )));
+            }
+        };
+        if matches!(
+            cfg,
+            Self::Socks5 { port: 0, .. } | Self::HttpConnect { port: 0, .. }
+        ) {
+            return Err(ProtocolError::ProxyError(
+                "proxy URL port must be in 1..=65535".to_string(),
+            ));
         }
+        Ok(cfg)
     }
 
     /// Returns true if a proxy is configured (`!= Direct`).

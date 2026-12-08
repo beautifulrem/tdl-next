@@ -494,6 +494,14 @@ impl AppConfig {
                 "data_dir must not be empty".to_string(),
             ));
         }
+        if matches!(
+            self.proxy,
+            ProxyConfig::Socks5 { port: 0, .. } | ProxyConfig::HttpConnect { port: 0, .. }
+        ) {
+            return Err(CoreError::InvalidConfig(
+                "proxy port must be in 1..=65535".to_string(),
+            ));
+        }
         if let ProxyConfig::HttpConnect {
             tls: true,
             tls_verify: false,

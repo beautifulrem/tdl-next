@@ -33,6 +33,18 @@ fn parses_proxy_urls_with_strict_tls_default() {
         }
     );
     assert!(ProxyConfig::from_url("ftp://127.0.0.1:21").is_err());
+    for zero_port in [
+        "http://127.0.0.1:0",
+        "https://127.0.0.1:0",
+        "socks5://127.0.0.1:0",
+        "socks5h://127.0.0.1:0",
+    ] {
+        let err = ProxyConfig::from_url(zero_port).expect_err("port 0 must be rejected");
+        assert!(
+            matches!(err, ProtocolError::ProxyError(msg) if msg.contains("1..=65535")),
+            "unexpected error for {zero_port}"
+        );
+    }
 
     // Percent-encoded special characters in username & password must be decoded.
     assert_eq!(

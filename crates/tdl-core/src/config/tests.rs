@@ -305,3 +305,36 @@ fn worker_counts_outside_1_to_64_name_the_setting() {
         }
     }
 }
+
+#[test]
+fn validate_rejects_zero_proxy_port() {
+    for proxy in [
+        ProxyConfig::Socks5 {
+            host: "127.0.0.1".to_string(),
+            port: 0,
+            username: None,
+            password: None,
+            remote_dns: true,
+        },
+        ProxyConfig::HttpConnect {
+            host: "127.0.0.1".to_string(),
+            port: 0,
+            username: None,
+            password: None,
+            tls: false,
+            tls_verify: true,
+            custom_ca_pem: None,
+        },
+    ] {
+        let cfg = AppConfig {
+            proxy,
+            ..AppConfig::default()
+        };
+        assert_eq!(
+            cfg.validate(),
+            Err(CoreError::InvalidConfig(
+                "proxy port must be in 1..=65535".to_string()
+            ))
+        );
+    }
+}
