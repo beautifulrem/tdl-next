@@ -200,7 +200,8 @@ fn draw_media(frame: &mut Frame<'_>, app: &TuiApp, area: Rect) -> (Option<Rect>,
 
     if media.is_empty() {
         let headline = format!("No files in the last {} messages.", entry.messages.len());
-        let hint = kit::key_hints(theme, &[("R", "reload")], w).centered();
+        let reload_key = if focused { "R" } else { "Enter" };
+        let hint = kit::key_hints(theme, &[(reload_key, "reload")], w).centered();
         kit::empty_state(frame, list_area, &app.fx, theme, &headline, hint);
         return (None, 0);
     }

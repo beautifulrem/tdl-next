@@ -280,7 +280,7 @@ fn view_actions(app: &TuiApp) -> Vec<(&'static str, &'static str)> {
         TuiView::History => vec![("Enter", "details")],
         TuiView::Chats => match app.chats_focus {
             ChatsPaneFocus::ChatsList => vec![("Enter", "open"), ("l", "media"), ("R", "reload")],
-            ChatsPaneFocus::MediaList => vec![("d", "download"), ("h", "chats")],
+            ChatsPaneFocus::MediaList => vec![("d", "download"), ("h", "chats"), ("R", "reload")],
         },
         TuiView::Network => vec![("R", "refresh")],
         TuiView::Accounts => vec![

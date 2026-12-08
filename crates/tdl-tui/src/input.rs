@@ -163,9 +163,15 @@ impl TuiApp {
             KeyCode::Char('R') => match self.active_view {
                 TuiView::Network => Some(UiCommand::RefreshNetworkDiagnostics),
                 TuiView::Chats => {
-                    self.dialogs_loading = true;
-                    self.dialogs_error = None;
-                    Some(UiCommand::LoadDialogs)
+                    if self.chats_focus == ChatsPaneFocus::MediaList
+                        && self.filtered_dialogs().get(self.chats_selected).is_some()
+                    {
+                        self.reload_selected_chat_media()
+                    } else {
+                        self.dialogs_loading = true;
+                        self.dialogs_error = None;
+                        Some(UiCommand::LoadDialogs)
+                    }
                 }
                 _ => Some(UiCommand::RefreshAll),
             },
@@ -373,6 +379,19 @@ impl TuiApp {
         }
     }
 
+    fn reload_selected_chat_media(&mut self) -> Option<UiCommand> {
+        let (peer, is_forum) = self
+            .filtered_dialogs()
+            .get(self.chats_selected)
+            .filter(|d| !d.loading)
+            .map(|d| (d.dialog.peer.clone(), d.dialog.is_forum))?;
+        if let Some(entry) = self.dialog_mut(&peer) {
+            entry.loading = true;
+            entry.error = None;
+        }
+        Some(UiCommand::LoadChatMedia { peer, is_forum })
+    }
+
     fn handle_enter(&mut self) -> Option<UiCommand> {
         match self.active_view {
             TuiView::Transfers | TuiView::Queue | TuiView::History => {
@@ -380,22 +399,7 @@ impl TuiApp {
                 None
             }
             TuiView::Chats => match self.chats_focus {
-                ChatsPaneFocus::ChatsList => {
-                    let selected_peer = self
-                        .filtered_dialogs()
-                        .get(self.chats_selected)
-                        .filter(|d| !d.loading)
-                        .map(|d| (d.dialog.peer.clone(), d.dialog.is_forum));
-                    if let Some((peer, is_forum)) = selected_peer {
-                        if let Some(entry) = self.dialog_mut(&peer) {
-                            entry.loading = true;
-                            entry.error = None;
-                        }
-                        Some(UiCommand::LoadChatMedia { peer, is_forum })
-                    } else {
-                        None
-                    }
-                }
+                ChatsPaneFocus::ChatsList => self.reload_selected_chat_media(),
                 ChatsPaneFocus::MediaList => self.trigger_selected_chat_download(),
             },
             TuiView::Accounts => {
@@ -1090,5 +1094,45 @@ mod tests {
         assert!(app.auth_modal.is_none());
         assert!(!app.auth_pending());
         assert_eq!(app.qr_poll_token, 0);
+    }
+
+    #[test]
+    fn chats_reload_key_reloads_media_when_media_pane_focused_and_dialogs_otherwise() {
+        let mut app = TuiApp::new(
+            TuiConfig::default(),
+            TuiTheme::from_mode(TuiColorMode::Mono),
+        );
+        app.active_view = TuiView::Chats;
+        let peer = tdl_protocol::PeerRefData {
+            id: 2001,
+            kind: tdl_protocol::PeerIdKind::Channel,
+            access_hash: Some(42),
+        };
+        app.apply_worker_update(WorkerUpdate::DialogsLoaded {
+            namespace: Namespace::default(),
+            dialogs: vec![tdl_protocol::DialogSummary {
+                peer: peer.clone(),
+                title: "Channel".to_string(),
+                username: Some("chan".to_string()),
+                is_broadcast: true,
+                is_megagroup: false,
+                is_forum: true,
+                noforwards: false,
+            }],
+            error: None,
+        });
+
+        let r_key = KeyEvent::new(KeyCode::Char('R'), KeyModifiers::NONE);
+        app.chats_focus = ChatsPaneFocus::ChatsList;
+        assert!(matches!(
+            app.handle_key(r_key),
+            Some(UiCommand::LoadDialogs)
+        ));
+
+        app.chats_focus = ChatsPaneFocus::MediaList;
+        assert!(matches!(
+            app.handle_key(r_key),
+            Some(UiCommand::LoadChatMedia { peer: p, is_forum: true }) if p == peer
+        ));
     }
 }
