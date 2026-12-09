@@ -155,7 +155,8 @@ pub(super) async fn run_tui_burst(
     let mut events_delivered = 0usize;
 
     let start = Instant::now();
-    for _ in 0..iters {
+    for iter_idx in 0..iters {
+        let iter_base_ms = 1_700_000_000_000 + (iter_idx as i64) * (PROGRESS_EVENTS as i64 + 1);
         for (idx, &tid) in task_ids.iter().enumerate() {
             app.apply_engine_event(EngineEvent::TaskAdded {
                 task_id: tid,
@@ -171,7 +172,7 @@ pub(super) async fn run_tui_burst(
                 from: Some(TransferState::Queued),
                 to: TransferState::Running,
                 reason: None,
-                at_ms: 1_700_000_000_000,
+                at_ms: iter_base_ms,
             });
         }
 
@@ -201,7 +202,7 @@ pub(super) async fn run_tui_burst(
                         eta_seconds: Some(12),
                         active_workers: 4,
                         target_workers: 4,
-                        updated_at_ms: 1_700_000_000_000 + global as i64,
+                        updated_at_ms: iter_base_ms + 1 + global as i64,
                     }),
                 )));
                 events_delivered += 1;
