@@ -1862,5 +1862,83 @@ mod tests {
             !app.fx_completed,
             "trailing Completed progress for already-persisted Completed task must not re-arm fx"
         );
+        assert!(
+            !app.live_snapshots.contains_key(&id_done),
+            "trailing Completed progress for already-settled task must not re-insert live_snapshot"
+        );
+
+        // 4. Same-ms Running TransferProgress must not regress Completed or Paused,
+        //    and stale TasksLoaded poll must neither regress persisted_tasks nor rewind live bytes.
+        app.apply_engine_event(EngineEvent::TransferProgress(TaskProgressSnapshot {
+            task_id: id_done,
+            namespace: Namespace::default(),
+            kind: TransferKind::Download,
+            state: TransferState::Running,
+            bytes_done: 512,
+            total_bytes: 1024,
+            chunks_done: 1,
+            total_chunks: 2,
+            bytes_per_sec: 512,
+            eta_seconds: Some(1),
+            active_workers: 1,
+            target_workers: 1,
+            updated_at_ms: 5_000,
+        }));
+        assert_eq!(
+            app.persisted_tasks[&id_done].state,
+            TransferState::Completed
+        );
+
+        let id_paused = TransferId::new();
+        app.apply_engine_event(EngineEvent::TransferProgress(TaskProgressSnapshot {
+            task_id: id_paused,
+            namespace: Namespace::default(),
+            kind: TransferKind::Download,
+            state: TransferState::Running,
+            bytes_done: 500,
+            total_bytes: 1000,
+            chunks_done: 1,
+            total_chunks: 2,
+            bytes_per_sec: 100,
+            eta_seconds: Some(5),
+            active_workers: 1,
+            target_workers: 2,
+            updated_at_ms: 6_000,
+        }));
+        app.apply_engine_event(EngineEvent::TaskStateChanged {
+            task_id: id_paused,
+            from: Some(TransferState::Running),
+            to: TransferState::Paused,
+            reason: None,
+            at_ms: 6_000,
+        });
+        // Same-ms TransferProgress(Running) must not undo Paused.
+        app.apply_engine_event(EngineEvent::TransferProgress(TaskProgressSnapshot {
+            task_id: id_paused,
+            namespace: Namespace::default(),
+            kind: TransferKind::Download,
+            state: TransferState::Running,
+            bytes_done: 500,
+            total_bytes: 1000,
+            chunks_done: 1,
+            total_chunks: 2,
+            bytes_per_sec: 100,
+            eta_seconds: Some(5),
+            active_workers: 1,
+            target_workers: 2,
+            updated_at_ms: 6_000,
+        }));
+        assert_eq!(app.live_snapshots[&id_paused].state, TransferState::Paused);
+
+        // Lagging SQLite poll (Running@5500, 100 bytes) must not rewind bytes or clobber persisted_tasks.
+        let mut stale_row =
+            TransferTask::new(Namespace::default(), TransferKind::Download, 1000, 5_500);
+        stale_row.id = id_paused;
+        stale_row.state = TransferState::Running;
+        stale_row.bitmap.mark_range_done(0, 100);
+        app.apply_tasks_loaded_at(vec![stale_row], t0 + std::time::Duration::from_secs(3));
+        assert_eq!(app.live_snapshots[&id_paused].state, TransferState::Paused);
+        assert_eq!(app.live_snapshots[&id_paused].bytes_done, 500);
+        assert_eq!(app.persisted_tasks[&id_paused].state, TransferState::Paused);
     }
 }

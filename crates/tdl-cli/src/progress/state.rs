@@ -127,6 +127,17 @@ impl InlineProgressState {
             } => self.on_task_state_changed(task_id, to, reason.as_deref(), at_ms),
             EngineEvent::TransferProgress(mut snap) => {
                 normalize_snapshot(&mut snap);
+                if self.tasks.get(&snap.task_id).is_some_and(|existing| {
+                    is_stale_update(
+                        existing.updated_at_ms,
+                        existing.state,
+                        snap.updated_at_ms,
+                        snap.state,
+                        true,
+                    )
+                }) {
+                    return None;
+                }
                 if debug {
                     self.last_diag = Some(format!(
                         "debug: chunk={}/{} workers={}/{} rate={}",
@@ -137,13 +148,7 @@ impl InlineProgressState {
                         format_rate(snap.bytes_per_sec),
                     ));
                 }
-                if !self
-                    .tasks
-                    .get(&snap.task_id)
-                    .is_some_and(|existing| existing.updated_at_ms > snap.updated_at_ms)
-                {
-                    self.tasks.insert(snap.task_id, snap);
-                }
+                self.tasks.insert(snap.task_id, snap);
                 None
             }
             EngineEvent::RateLimitWait {
@@ -231,7 +236,7 @@ impl InlineProgressState {
         at_ms: i64,
     ) -> Option<LogLine> {
         if let Some(snap) = self.tasks.get_mut(&task_id)
-            && at_ms >= snap.updated_at_ms
+            && !is_stale_update(snap.updated_at_ms, snap.state, at_ms, to, false)
         {
             snap.state = to;
             snap.updated_at_ms = at_ms;
@@ -270,17 +275,46 @@ impl InlineProgressState {
     pub fn reconcile_snapshot(&mut self, tasks: Vec<TaskProgressSnapshot>, pool: DcPoolTelemetry) {
         for mut snap in tasks {
             normalize_snapshot(&mut snap);
-            if self
-                .tasks
-                .get(&snap.task_id)
-                .is_some_and(|existing| existing.updated_at_ms > snap.updated_at_ms)
-            {
+            if self.tasks.get(&snap.task_id).is_some_and(|existing| {
+                is_stale_update(
+                    existing.updated_at_ms,
+                    existing.state,
+                    snap.updated_at_ms,
+                    snap.state,
+                    false,
+                )
+            }) {
                 continue;
             }
             self.tasks.insert(snap.task_id, snap);
         }
         self.pool = pool;
     }
+}
+
+fn is_stale_update(
+    existing_ms: i64,
+    existing_state: TransferState,
+    incoming_ms: i64,
+    incoming_state: TransferState,
+    progress_only: bool,
+) -> bool {
+    if existing_ms > incoming_ms {
+        return true;
+    }
+    if existing_ms == incoming_ms {
+        if existing_state.is_terminal() && !incoming_state.is_terminal() {
+            return true;
+        }
+        if progress_only
+            && !existing_state.is_active()
+            && existing_state != TransferState::Queued
+            && incoming_state.is_active()
+        {
+            return true;
+        }
+    }
+    false
 }
 
 fn normalize_snapshot(snap: &mut TaskProgressSnapshot) {
@@ -482,5 +516,28 @@ mod tests {
         assert_eq!(state.tasks[&tid].total_bytes, 4096);
         assert_eq!(state.tasks[&tid].bytes_per_sec, 0);
         assert_eq!(state.tasks[&tid].eta_seconds, None);
+
+        // Same-ms Running TransferProgress must neither regress Completed nor overwrite last_diag.
+        state.last_diag = Some("fresh-diag".to_string());
+        state.apply_event(
+            EngineEvent::TransferProgress(TaskProgressSnapshot {
+                task_id: tid,
+                namespace: tdl_core::Namespace::default(),
+                kind: tdl_core::TransferKind::Download,
+                state: TransferState::Running,
+                bytes_done: 1024,
+                total_bytes: 4096,
+                chunks_done: 1,
+                total_chunks: 4,
+                bytes_per_sec: 9999,
+                eta_seconds: Some(4),
+                active_workers: 2,
+                target_workers: 2,
+                updated_at_ms: 210,
+            }),
+            true,
+        );
+        assert_eq!(state.tasks[&tid].state, TransferState::Completed);
+        assert_eq!(state.last_diag.as_deref(), Some("fresh-diag"));
     }
 }
