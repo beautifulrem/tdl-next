@@ -352,7 +352,9 @@ pub(crate) async fn check_password_rpc(
                     hint: pwd.hint.clone(),
                 });
             }
-            Err(err) if attempt == 0 && err.is("SRP_ID_INVALID") => {
+            Err(err)
+                if attempt == 0 && (err.is("SRP_ID_INVALID") || err.is("SRP_PASSWORD_CHANGED")) =>
+            {
                 pwd = *fetch_password_challenge(handle, home_dc, reconnect_timeout)
                     .await?
                     .password_tl;
