@@ -115,6 +115,17 @@ impl TuiApp {
             EngineEvent::TaskStateChanged {
                 task_id, to, at_ms, ..
             } => {
+                if self
+                    .live_snapshots
+                    .get(&task_id)
+                    .is_some_and(|s| s.updated_at_ms > at_ms)
+                    || self
+                        .persisted_tasks
+                        .get(&task_id)
+                        .is_some_and(|t| t.updated_at_ms > at_ms)
+                {
+                    return;
+                }
                 let was_completed = self
                     .live_snapshots
                     .get(&task_id)
@@ -125,14 +136,7 @@ impl TuiApp {
                 if let Some(snap) = self.live_snapshots.get_mut(&task_id) {
                     snap.state = to;
                     snap.updated_at_ms = at_ms;
-                    if to != TransferState::Running {
-                        snap.bytes_per_sec = 0;
-                        snap.eta_seconds = None;
-                        snap.active_workers = 0;
-                    }
-                    if !to.is_active() {
-                        snap.target_workers = 0;
-                    }
+                    normalize_engine_snapshot(snap);
                 }
                 if let Some(task) = self.persisted_tasks.get_mut(&task_id) {
                     task.state = to;
@@ -142,10 +146,22 @@ impl TuiApp {
             }
             EngineEvent::TransferProgress(mut snap) => {
                 normalize_engine_snapshot(&mut snap);
+                if self
+                    .live_snapshots
+                    .get(&snap.task_id)
+                    .is_some_and(|s| s.updated_at_ms > snap.updated_at_ms)
+                    || self
+                        .persisted_tasks
+                        .get(&snap.task_id)
+                        .is_some_and(|t| t.updated_at_ms > snap.updated_at_ms)
+                {
+                    return;
+                }
                 let prev_state = self
                     .live_snapshots
                     .get(&snap.task_id)
-                    .map(|prev| prev.state);
+                    .map(|prev| prev.state)
+                    .or_else(|| self.persisted_tasks.get(&snap.task_id).map(|t| t.state));
                 let state_changed =
                     prev_state.is_none_or(|prev| prev.is_active() != snap.state.is_active());
                 if let Some(task) = self.persisted_tasks.get_mut(&snap.task_id) {

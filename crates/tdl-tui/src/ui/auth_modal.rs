@@ -54,7 +54,11 @@ pub(super) fn render_auth_modal(frame: &mut Frame<'_>, app: &mut TuiApp, area: R
     let modal_w = u16::try_from(modal_w).unwrap_or(u16::MAX).min(area.width);
     // Border plus one column of padding on each side.
     let w = usize::from(modal_w.saturating_sub(4)).max(1);
-    let ns = sanitize_single_line(app.active_namespace.as_str());
+    let modal_ns = match modal_state {
+        AuthModal::ConfirmLogout { namespace } => namespace.as_str(),
+        _ => app.active_namespace.as_str(),
+    };
+    let ns = sanitize_single_line(modal_ns);
 
     let (title, mut lines, hints) =
         build_modal_body(app, modal_state, qr_rows, qr_fits, w, area.height);
@@ -312,4 +316,50 @@ pub(crate) fn qr_render_lines(login_url: &str) -> Vec<String> {
         .lines()
         .map(ToString::to_string)
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use ratatui::Terminal;
+    use ratatui::backend::TestBackend;
+    use tdl_core::Namespace;
+
+    use crate::config::{TuiColorMode, TuiConfig};
+    use crate::state::{AuthModal, TuiApp};
+    use crate::theme::TuiTheme;
+
+    use super::render_auth_modal;
+
+    #[test]
+    fn confirm_logout_modal_header_shows_target_namespace_not_active() {
+        let mut app = TuiApp::new(
+            TuiConfig::default(),
+            TuiTheme::from_mode(TuiColorMode::Mono),
+        );
+        app.active_namespace = Namespace::new("default").expect("default");
+        app.auth_modal = Some(AuthModal::ConfirmLogout {
+            namespace: Namespace::new("work").expect("work"),
+        });
+
+        let mut term = Terminal::new(TestBackend::new(80, 20)).expect("terminal");
+        term.draw(|f| render_auth_modal(f, &mut app, f.area()))
+            .expect("draw");
+        let buf = term.backend().buffer();
+        let all_text: String = (0..buf.area.height)
+            .map(|y| {
+                (0..buf.area.width)
+                    .map(|x| buf[(x, y)].symbol())
+                    .collect::<String>()
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(
+            all_text.contains("Log out") && all_text.contains("work"),
+            "missing target namespace in modal:\n{all_text}"
+        );
+        assert!(
+            !all_text.contains("default"),
+            "ConfirmLogout modal must not display active namespace 'default' when logging out 'work':\n{all_text}"
+        );
+    }
 }

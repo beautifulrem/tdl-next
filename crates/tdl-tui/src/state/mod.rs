@@ -1807,5 +1807,60 @@ mod tests {
         assert_eq!(ext_snap.state, TransferState::Running);
         assert_eq!(ext_snap.bytes_done, 2048);
         assert!(ext_snap.bytes_per_sec > 0);
+
+        // 3. Stale broadcast TransferProgress and TaskStateChanged must not regress newer state,
+        //    and trailing TransferProgress(Completed) after persisted completion does not re-arm fx.
+        app.apply_engine_event(EngineEvent::TransferProgress(TaskProgressSnapshot {
+            task_id: id_ext,
+            namespace: Namespace::default(),
+            kind: TransferKind::Download,
+            state: TransferState::Paused,
+            bytes_done: 512,
+            total_bytes: 4096,
+            chunks_done: 1,
+            total_chunks: 8,
+            bytes_per_sec: 0,
+            eta_seconds: None,
+            active_workers: 0,
+            target_workers: 0,
+            updated_at_ms: 2_500,
+        }));
+        app.apply_engine_event(EngineEvent::TaskStateChanged {
+            task_id: id_ext,
+            from: Some(TransferState::Running),
+            to: TransferState::Failed,
+            reason: Some("stale".to_string()),
+            at_ms: 2_600,
+        });
+        assert_eq!(app.live_snapshots[&id_ext].state, TransferState::Running);
+        assert_eq!(app.persisted_tasks[&id_ext].state, TransferState::Running);
+
+        let id_done = TransferId::new();
+        let mut done_task =
+            TransferTask::new(Namespace::default(), TransferKind::Download, 1024, 1_000);
+        done_task.id = id_done;
+        done_task.state = TransferState::Completed;
+        done_task.updated_at_ms = 5_000;
+        app.apply_tasks_loaded_at(vec![done_task], t0 + std::time::Duration::from_secs(2));
+        app.fx_completed = false;
+        app.apply_engine_event(EngineEvent::TransferProgress(TaskProgressSnapshot {
+            task_id: id_done,
+            namespace: Namespace::default(),
+            kind: TransferKind::Download,
+            state: TransferState::Completed,
+            bytes_done: 1024,
+            total_bytes: 1024,
+            chunks_done: 1,
+            total_chunks: 1,
+            bytes_per_sec: 0,
+            eta_seconds: None,
+            active_workers: 0,
+            target_workers: 0,
+            updated_at_ms: 5_000,
+        }));
+        assert!(
+            !app.fx_completed,
+            "trailing Completed progress for already-persisted Completed task must not re-arm fx"
+        );
     }
 }

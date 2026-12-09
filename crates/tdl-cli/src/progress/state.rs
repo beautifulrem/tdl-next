@@ -125,7 +125,8 @@ impl InlineProgressState {
                 at_ms,
                 ..
             } => self.on_task_state_changed(task_id, to, reason.as_deref(), at_ms),
-            EngineEvent::TransferProgress(snap) => {
+            EngineEvent::TransferProgress(mut snap) => {
+                normalize_snapshot(&mut snap);
                 if debug {
                     self.last_diag = Some(format!(
                         "debug: chunk={}/{} workers={}/{} rate={}",
@@ -136,7 +137,13 @@ impl InlineProgressState {
                         format_rate(snap.bytes_per_sec),
                     ));
                 }
-                self.tasks.insert(snap.task_id, snap);
+                if !self
+                    .tasks
+                    .get(&snap.task_id)
+                    .is_some_and(|existing| existing.updated_at_ms > snap.updated_at_ms)
+                {
+                    self.tasks.insert(snap.task_id, snap);
+                }
                 None
             }
             EngineEvent::RateLimitWait {
@@ -223,7 +230,9 @@ impl InlineProgressState {
         reason: Option<&str>,
         at_ms: i64,
     ) -> Option<LogLine> {
-        if let Some(snap) = self.tasks.get_mut(&task_id) {
+        if let Some(snap) = self.tasks.get_mut(&task_id)
+            && at_ms >= snap.updated_at_ms
+        {
             snap.state = to;
             snap.updated_at_ms = at_ms;
             normalize_snapshot(snap);
@@ -427,5 +436,51 @@ mod tests {
         assert_eq!(state.tasks[&tid].total_bytes, 4096);
         assert_eq!(state.tasks[&tid_wait].bytes_per_sec, 0);
         assert_eq!(state.tasks[&tid_wait].eta_seconds, None);
+
+        // Stale TransferProgress(Running) arriving after Completed must not regress state,
+        // and final TransferProgress(Completed) with stale speed/eta is normalized.
+        state.apply_event(
+            EngineEvent::TransferProgress(TaskProgressSnapshot {
+                task_id: tid,
+                namespace: tdl_core::Namespace::default(),
+                kind: tdl_core::TransferKind::Download,
+                state: TransferState::Running,
+                bytes_done: 2048,
+                total_bytes: 0,
+                chunks_done: 1,
+                total_chunks: 2,
+                bytes_per_sec: 4096,
+                eta_seconds: Some(2),
+                active_workers: 1,
+                target_workers: 1,
+                updated_at_ms: 199,
+            }),
+            false,
+        );
+        assert_eq!(state.tasks[&tid].state, TransferState::Completed);
+        assert_eq!(state.tasks[&tid].total_bytes, 4096);
+
+        state.apply_event(
+            EngineEvent::TransferProgress(TaskProgressSnapshot {
+                task_id: tid,
+                namespace: tdl_core::Namespace::default(),
+                kind: tdl_core::TransferKind::Download,
+                state: TransferState::Completed,
+                bytes_done: 4096,
+                total_bytes: 0,
+                chunks_done: 1,
+                total_chunks: 1,
+                bytes_per_sec: 8192,
+                eta_seconds: Some(1),
+                active_workers: 0,
+                target_workers: 1,
+                updated_at_ms: 210,
+            }),
+            false,
+        );
+        assert_eq!(state.tasks[&tid].state, TransferState::Completed);
+        assert_eq!(state.tasks[&tid].total_bytes, 4096);
+        assert_eq!(state.tasks[&tid].bytes_per_sec, 0);
+        assert_eq!(state.tasks[&tid].eta_seconds, None);
     }
 }
