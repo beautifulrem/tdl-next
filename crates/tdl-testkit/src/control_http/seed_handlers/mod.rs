@@ -173,7 +173,10 @@ pub(super) async fn handle_seed_channel(
             .noforwards
             .or_else(|| existing.map(|c| c.noforwards))
             .unwrap_or(false),
-        photo_id: req.photo_id.map(PhotoIdInput::into_pair),
+        photo_id: req
+            .photo_id
+            .map(PhotoIdInput::into_pair)
+            .or_else(|| existing.and_then(|c| c.photo_id)),
     };
     cluster.seed_channel(spec).await;
     if let Some(unjoined) = req.unjoined {

@@ -240,6 +240,8 @@ pub struct MockChannelStateDto {
     pub unjoined: bool,
     pub linked_chat_id: Option<i64>,
     pub topics: Vec<MockForumTopicSpec>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub photo_id: Option<(i64, i32)>,
 }
 
 /// Snapshot of the self user identity for external inspection (`/v1/state`).

@@ -540,6 +540,7 @@ impl MockClusterShared {
                     unjoined: unjoined.contains(&id),
                     linked_chat_id: linked.get(&id).copied(),
                     topics: topics_map.get(&id).cloned().unwrap_or_default(),
+                    photo_id: ch.photo_id,
                 },
             );
         }
