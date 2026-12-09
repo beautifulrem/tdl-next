@@ -283,10 +283,8 @@ pub(super) fn prepare_upload_item(
                 }),
                 None,
             ),
-            Err(err @ (EngineError::UnsafePath(_) | EngineError::PermissionDenied(_))) => {
-                return Err(err);
-            }
-            Err(_) => (UploadKind::Document, None),
+            Err(EngineError::InvalidInput(_)) => (UploadKind::Document, None),
+            Err(err) => return Err(err),
         }
     } else if mime::is_audio_mime(&mime_type) {
         (
