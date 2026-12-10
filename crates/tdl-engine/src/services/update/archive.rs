@@ -307,13 +307,12 @@ pub(super) fn swap_executable_atomically(
     #[cfg(windows)]
     {
         let _ = parent_dir;
-        let mut old_os = target.as_os_str().to_os_string();
-        old_os.push(".old");
-        let old_path = PathBuf::from(old_os);
         let staged_path = staged.into_temp_path();
+        let backup = NamedTempFile::new_in(parent_dir)?;
+        let backup_path = backup.into_temp_path();
+        let backup_display = backup_path.display().to_string();
         let moved_old = if target.exists() {
-            let _ = std::fs::remove_file(&old_path);
-            std::fs::rename(target, &old_path)
+            std::fs::rename(target, &backup_path)
                 .map_err(|e| EngineError::from_io_with_path(target.display().to_string(), e))?;
             true
         } else {
@@ -321,7 +320,13 @@ pub(super) fn swap_executable_atomically(
         };
         if let Err(err) = staged_path.persist(target) {
             if moved_old {
-                let _ = std::fs::rename(&old_path, target);
+                if let Err(restore_err) = std::fs::rename(&backup_path, target) {
+                    let _ = backup_path.keep();
+                    return Err(EngineError::Io(format!(
+                        "failed to install executable and restore original; backup preserved at \
+                         '{backup_display}': {restore_err}"
+                    )));
+                }
             }
             return Err(EngineError::from_io_with_path(
                 target.display().to_string(),
@@ -329,7 +334,7 @@ pub(super) fn swap_executable_atomically(
             ));
         }
         if moved_old {
-            let _ = std::fs::remove_file(&old_path);
+            drop(backup_path);
         }
         Ok(())
     }
@@ -340,6 +345,23 @@ mod tests {
     use super::*;
     use flate2::Compression;
     use flate2::write::GzEncoder;
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_swap_preserves_preexisting_old_file() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let target = dir.path().join("tdln.exe");
+        let old = dir.path().join("tdln.exe.old");
+        std::fs::write(&target, b"current").expect("write target");
+        std::fs::write(&old, b"sentinel").expect("write old sentinel");
+        let mut staged = NamedTempFile::new_in(dir.path()).expect("staged");
+        staged.write_all(b"new").expect("write staged");
+        staged.as_file().sync_all().expect("sync staged");
+
+        swap_executable_atomically(staged, &target, dir.path()).expect("swap executable");
+        assert_eq!(std::fs::read(&target).expect("read target"), b"new");
+        assert_eq!(std::fs::read(&old).expect("read sentinel"), b"sentinel");
+    }
 
     #[test]
     fn targz_rejects_oversized_preceding_dummy_entry_stream_bomb() {
