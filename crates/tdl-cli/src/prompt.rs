@@ -308,7 +308,11 @@ fn select_tdata_tty(
     let draw = |selected: usize, prev_lines: usize| -> Result<usize, CliError> {
         let mut err = io::stderr().lock();
         if prev_lines > 0 {
-            write!(err, "\x1b[{prev_lines}A\r\x1b[J")?;
+            write!(
+                err,
+                "{}\x1b[J",
+                crate::output::cursor_up_after_lines(prev_lines)
+            )?;
         }
         write!(
             err,
@@ -514,7 +518,11 @@ impl QrTerminalRenderer {
         }
 
         if self.is_tty && self.prev_lines > 0 {
-            write!(out, "\x1b[{}A\r\x1b[J", self.prev_lines)?;
+            write!(
+                out,
+                "{}\x1b[J",
+                crate::output::cursor_up_after_lines(self.prev_lines)
+            )?;
         }
         writeln!(out, "Scan this QR code with Telegram mobile app:")?;
         for line in &lines {
@@ -533,7 +541,11 @@ impl QrTerminalRenderer {
     pub fn clear(&mut self) {
         if self.is_tty && self.prev_lines > 0 {
             let mut err = io::stderr().lock();
-            let _ = write!(err, "\x1b[{}A\r\x1b[J", self.prev_lines);
+            let _ = write!(
+                err,
+                "{}\x1b[J",
+                crate::output::cursor_up_after_lines(self.prev_lines)
+            );
             let _ = err.flush();
             self.prev_lines = 0;
         }
@@ -590,6 +602,30 @@ mod tests {
         let dbg = format!("{qr:?}");
         assert!(!dbg.contains("tg://login?token=def"));
         assert!(dbg.contains("[REDACTED]"));
+    }
+
+    #[test]
+    fn qr_renderer_redraw_starts_at_first_row() {
+        let mut qr = QrTerminalRenderer {
+            is_tty: true,
+            color: false,
+            prev_lines: 0,
+            last_url: None,
+            cursor: None,
+        };
+        let mut out = Vec::new();
+        qr.render_url_to("tg://login?token=abc", &mut out)
+            .expect("first render");
+        let first_len = out.len();
+        let lines = qr.prev_lines;
+        qr.render_url_to("tg://login?token=def", &mut out)
+            .expect("second render");
+        let prefix = format!("\x1b[{}A\r\x1b[J", lines - 1);
+        assert!(
+            String::from_utf8_lossy(&out[first_len..]).starts_with(&prefix),
+            "second frame must start at the first QR row: {prefix:?}"
+        );
+        qr.prev_lines = 0;
     }
 
     #[test]

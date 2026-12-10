@@ -133,3 +133,25 @@ pub fn write_stderr_line(line: &str) -> Result<(), CliError> {
     crate::connecting::retire();
     write_diag_line_raw(&mut io::stderr().lock(), line)
 }
+
+/// Moves the cursor to the first of `lines` newline-terminated rows just written.
+/// The cursor is already on the row after the final newline, so it moves up `lines - 1`.
+pub(crate) fn cursor_up_after_lines(lines: usize) -> String {
+    if lines == 0 {
+        String::new()
+    } else {
+        format!("\x1b[{}A\r", lines - 1)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::cursor_up_after_lines;
+
+    #[test]
+    fn cursor_up_accounts_for_the_trailing_newline() {
+        assert_eq!(cursor_up_after_lines(0), "");
+        assert_eq!(cursor_up_after_lines(1), "\x1b[0A\r");
+        assert_eq!(cursor_up_after_lines(4), "\x1b[3A\r");
+    }
+}

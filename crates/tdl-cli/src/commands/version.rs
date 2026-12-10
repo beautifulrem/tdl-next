@@ -6,7 +6,7 @@ use tdl_core::brand::{Banner, Ink as Part, LABEL, TAGLINE};
 
 use crate::cli::VersionArgs;
 use crate::exit_code::CliError;
-use crate::output::{OutputConfig, write_json, write_stdout_str};
+use crate::output::{OutputConfig, cursor_up_after_lines, write_json, write_stdout_str};
 use crate::style::{Ink, Paint};
 
 #[derive(Debug, Serialize)]
@@ -63,7 +63,7 @@ async fn draw_banner(banner: &Banner, paint: &Paint, animate: bool) -> Result<()
         });
         let mut text = String::new();
         if frame > 0 {
-            text.push_str(&format!("\x1b[{height}A\r"));
+            text.push_str(&cursor_up_after_lines(usize::from(height)));
         }
         for y in 0..height {
             text.push_str("\x1b[2K");
