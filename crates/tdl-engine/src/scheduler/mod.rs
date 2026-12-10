@@ -280,6 +280,9 @@ impl TransferKernel {
         let _transfer_lock =
             acquire_shared_transfer_lock(transfer_lock_path(&self.storage, &self.config), cancel)
                 .await?;
+        paths.final_path.create_parent_dirs_checked()?;
+        let _destination_lock =
+            crate::disk::acquire_destination_lock(paths.final_path.as_path(), cancel).await?;
         verify_download_paths(&paths, req.overwrite).await?;
 
         let known_total = req.media.size;

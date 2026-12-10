@@ -5,8 +5,10 @@ use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
+use sha2::{Digest as _, Sha256};
 use tdl_core::{SafePath, TransferId, validate_path_segment};
 
+use crate::CancelToken;
 use crate::error::EngineError;
 
 pub use writer::BoundedDiskWriter;
@@ -147,6 +149,38 @@ pub fn resolve_download_paths(
         part_path,
         final_path,
     })
+}
+
+pub(crate) async fn acquire_destination_lock(
+    final_path: &Path,
+    cancel: &CancelToken,
+) -> Result<File, EngineError> {
+    let parent = final_path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let digest = Sha256::digest(final_path.as_os_str().as_encoded_bytes());
+    let lock_path = parent.join(format!(
+        ".tdln-{}.lock",
+        tdl_protocol::encode_hex_lower(&digest)
+    ));
+    let lock_str = lock_path.display().to_string();
+    let file = tdl_storage::open_secure_rw(&lock_path).map_err(EngineError::from)?;
+    loop {
+        match file.try_lock() {
+            Ok(()) => return Ok(file),
+            Err(std::fs::TryLockError::WouldBlock) => {
+                tokio::select! {
+                    biased;
+                    () = cancel.cancelled() => return Err(EngineError::Canceled),
+                    () = tokio::time::sleep(std::time::Duration::from_millis(25)) => {}
+                }
+            }
+            Err(err) => {
+                return Err(EngineError::from_io_with_path(&lock_str, err.into()));
+            }
+        }
+    }
 }
 
 #[cfg(unix)]
@@ -347,6 +381,74 @@ mod tests {
                 .count(),
             7
         );
+    }
+
+    #[tokio::test]
+    async fn destination_lock_serializes_processes() {
+        use std::time::Duration;
+
+        const CHILD_ENV: &str = "TDLN_DEST_LOCK_TEST_CHILD";
+        const PATH_ENV: &str = "TDLN_DEST_LOCK_TEST_PATH";
+        const READY_ENV: &str = "TDLN_DEST_LOCK_TEST_READY";
+        const GATE_ENV: &str = "TDLN_DEST_LOCK_TEST_GATE";
+        if let Ok(path) = std::env::var(PATH_ENV) {
+            let path = PathBuf::from(path);
+            let ready = PathBuf::from(std::env::var_os(READY_ENV).expect("ready path"));
+            let gate = PathBuf::from(std::env::var_os(GATE_ENV).expect("gate path"));
+            let cancel = CancelToken::new();
+            let _lock = acquire_destination_lock(&path, &cancel)
+                .await
+                .expect("child lock");
+            std::fs::write(ready, b"ready").expect("ready");
+            let deadline = std::time::Instant::now() + Duration::from_secs(5);
+            while !gate.exists() {
+                assert!(std::time::Instant::now() < deadline, "gate timeout");
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+            return;
+        }
+
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let dest = tmp.path().join("out.bin");
+        let ready = tmp.path().join("ready");
+        let gate = tmp.path().join("gate");
+        let mut child = std::process::Command::new(std::env::current_exe().expect("test binary"))
+            .args([
+                "--exact",
+                "disk::tests::destination_lock_serializes_processes",
+            ])
+            .env(CHILD_ENV, "1")
+            .env(PATH_ENV, &dest)
+            .env(READY_ENV, &ready)
+            .env(GATE_ENV, &gate)
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .expect("spawn lock holder");
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while !ready.exists() {
+            assert!(std::time::Instant::now() < deadline, "child lock timeout");
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+        let cancel = CancelToken::new();
+        assert!(
+            tokio::time::timeout(
+                Duration::from_millis(50),
+                acquire_destination_lock(&dest, &cancel),
+            )
+            .await
+            .is_err(),
+            "second process must not acquire an active destination lock"
+        );
+        std::fs::write(gate, b"go").expect("release lock holder");
+        assert!(child.wait().expect("wait lock holder").success());
+        let _lock = tokio::time::timeout(
+            Duration::from_secs(1),
+            acquire_destination_lock(&dest, &cancel),
+        )
+        .await
+        .expect("lock after holder exit")
+        .expect("acquire released lock");
     }
 
     #[test]
