@@ -8,6 +8,8 @@ use crate::error::StorageError;
 
 #[cfg(unix)]
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt};
+#[cfg(windows)]
+use std::os::windows::fs::OpenOptionsExt as _;
 
 /// Trims trailing separators and trailing `/.` components so POSIX `lstat` inspects the
 /// symlink entry itself instead of dereferencing through a trailing slash.
@@ -324,6 +326,14 @@ pub fn open_secure_rw(path: &Path) -> Result<File, StorageError> {
     opts.read(true).write(true).create(true);
     #[cfg(unix)]
     opts.mode(0o600);
+    #[cfg(windows)]
+    let path_handle = match same_file::Handle::from_path(path) {
+        Ok(handle) => Some(handle),
+        Err(err) if err.kind() == ErrorKind::NotFound => None,
+        Err(err) => return Err(err.into()),
+    };
+    #[cfg(windows)]
+    opts.custom_flags(0x0020_0000); // FILE_FLAG_OPEN_REPARSE_POINT
     let file = opts.open(path)?;
     let meta = file.metadata()?;
     if !meta.is_file() {
@@ -346,6 +356,29 @@ pub fn open_secure_rw(path: &Path) -> Result<File, StorageError> {
         }
         if meta.permissions().mode() & 0o777 != 0o600 {
             file.set_permissions(std::fs::Permissions::from_mode(0o600))?;
+        }
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt as _;
+
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0000_0400;
+        if meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+            return Err(StorageError::UnsafePath(format!(
+                "path '{}' is a reparse point",
+                path.display()
+            )));
+        }
+        let expected = match path_handle {
+            Some(handle) => handle,
+            None => same_file::Handle::from_path(path)?,
+        };
+        let opened = same_file::Handle::from_file(file.try_clone()?)?;
+        if expected != opened {
+            return Err(StorageError::UnsafePath(format!(
+                "path '{}' changed during open (possible file swap)",
+                path.display()
+            )));
         }
     }
     Ok(file)
@@ -426,6 +459,24 @@ fn write_and_persist_atomic(
 pub(crate) fn sync_dir(dir: &Path) {
     if let Ok(d) = File::open(dir) {
         let _ = d.sync_all();
+    }
+}
+
+#[cfg(all(test, windows))]
+mod windows_tests {
+    use super::*;
+
+    #[test]
+    fn open_secure_rw_rejects_reparse_points() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let target = dir.path().join("target.lock");
+        let link = dir.path().join("link.lock");
+        std::fs::write(&target, b"lock").expect("write target");
+        match std::os::windows::fs::symlink_file(&target, &link) {
+            Ok(()) => assert!(open_secure_rw(&link).is_err()),
+            Err(err) if err.kind() == ErrorKind::PermissionDenied => return,
+            Err(err) => panic!("create symlink: {err}"),
+        }
     }
 }
 
