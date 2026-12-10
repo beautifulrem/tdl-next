@@ -235,9 +235,10 @@ impl InlineProgressState {
         reason: Option<&str>,
         at_ms: i64,
     ) -> Option<LogLine> {
-        if let Some(snap) = self.tasks.get_mut(&task_id)
-            && !is_stale_update(snap.updated_at_ms, snap.state, at_ms, to, false)
-        {
+        if let Some(snap) = self.tasks.get_mut(&task_id) {
+            if is_stale_update(snap.updated_at_ms, snap.state, at_ms, to, false) {
+                return None;
+            }
             snap.state = to;
             snap.updated_at_ms = at_ms;
             normalize_snapshot(snap);
@@ -377,6 +378,56 @@ mod tests {
         // a different (dc, kind) pair is independent and still prints.
         let other = state.apply_event(rate_limit_event(2, 5), false);
         assert!(other.is_some(), "other DC must print its own notice");
+    }
+
+    #[test]
+    fn stale_terminal_state_events_do_not_emit_logs() {
+        let mut state = InlineProgressState::default();
+        let tid = TransferId::new();
+        state.apply_event(
+            EngineEvent::TaskAdded {
+                task_id: tid,
+                namespace: tdl_core::Namespace::default(),
+                kind: tdl_core::TransferKind::Download,
+                total_bytes: 4096,
+                destination: Some(std::path::PathBuf::from("stale.bin")),
+            },
+            false,
+        );
+        state.apply_event(
+            EngineEvent::TaskStateChanged {
+                task_id: tid,
+                from: Some(TransferState::Queued),
+                to: TransferState::Running,
+                reason: None,
+                at_ms: 200,
+            },
+            false,
+        );
+
+        for to in [
+            TransferState::Completed,
+            TransferState::Failed,
+            TransferState::Canceled,
+        ] {
+            assert!(
+                state
+                    .apply_event(
+                        EngineEvent::TaskStateChanged {
+                            task_id: tid,
+                            from: Some(TransferState::Running),
+                            to,
+                            reason: Some("stale".to_string()),
+                            at_ms: 100,
+                        },
+                        false,
+                    )
+                    .is_none(),
+                "stale {to:?} event must not emit a terminal log"
+            );
+            assert_eq!(state.tasks[&tid].state, TransferState::Running);
+            assert_eq!(state.tasks[&tid].updated_at_ms, 200);
+        }
     }
 
     #[test]
