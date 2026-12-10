@@ -836,6 +836,20 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn fresh_open_preserves_a_user_file_at_the_legacy_staging_name() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let legacy = dir.path().join("foo.part");
+        std::fs::write(&legacy, b"sentinel").expect("write sentinel");
+        let paths = resolve_download_paths(dir.path(), Path::new("foo"), TransferId::new(), false)
+            .expect("paths");
+        let writer = BoundedDiskWriter::open(paths.clone(), 1024, false, &DiskIoConfig::default())
+            .await
+            .expect("open writer");
+        assert_eq!(std::fs::read(&legacy).expect("read sentinel"), b"sentinel");
+        writer.close().await;
+    }
+
+    #[tokio::test]
     async fn preallocation_failure_removes_newly_created_staging_file() {
         let dir = tempfile::tempdir().expect("tempdir");
         let paths = resolve_download_paths(

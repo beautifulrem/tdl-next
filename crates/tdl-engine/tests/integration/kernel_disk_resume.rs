@@ -125,6 +125,7 @@ async fn crash_resume_part_header_crc32_mismatch_and_mtime() {
             .await
             .expect("reopen storage");
         let bad_id = TransferId::new();
+        // Simulate a task persisted by the legacy `<final>.part` naming scheme.
         let part_p = out_dir.join("corrupt.bin.part");
         let mut fake_part = vec![0xAAu8; 8192];
         let good_crc = tdl_storage::compute_part_header_crc32(&fake_part);
@@ -750,7 +751,6 @@ async fn duplicate_transfer_id_does_not_replace_active_download() {
         matches!(duplicate, Err(EngineError::InvalidInput(ref message)) if message.contains("already has an active transfer")),
         "{duplicate:?}"
     );
-    assert!(!tmp.path().join("duplicate.bin.part").exists());
     assert!(!tmp.path().join("duplicate.bin").exists());
 
     engine
@@ -781,10 +781,12 @@ async fn duplicate_transfer_id_does_not_replace_active_download() {
 }
 
 #[tokio::test]
-async fn active_download_reserves_destination_and_staging_paths() {
+async fn concurrent_downloads_do_not_alias_legacy_staging_names() {
     let cluster = MockTelegramCluster::start().await;
-    let payload = vec![0x4e; 8192];
-    let loc = cluster.seed_file(5210, payload.clone()).await;
+    let payload_a = vec![0x4e; 8192];
+    let payload_b = vec![0x6f; 8192];
+    let loc_a = cluster.seed_file(5210, payload_a.clone()).await;
+    let loc_b = cluster.seed_file(5211, payload_b.clone()).await;
     let (tmp, engine, backend) = setup_engine(&cluster, AppConfig::default()).await;
     for (first_name, second_name) in [
         ("clip.bin", "clip.bin.part"),
@@ -792,50 +794,38 @@ async fn active_download_reserves_destination_and_staging_paths() {
     ] {
         let first_id = TransferId::new();
         let second_id = TransferId::new();
-        let request = |name: &str, id: TransferId| {
-            download_request_for_file(
-                Some(id),
-                tmp.path().to_path_buf(),
-                name,
-                payload.len() as u64,
-                loc.clone(),
-                true,
-                true,
-            )
-        };
-        let mut events = engine.subscribe();
-        let mut first =
-            Box::pin(engine.run_download(request(first_name, first_id), engine.cancel_token()));
-        let started = async {
-            loop {
-                if matches!(events.recv().await.expect("engine event"), EngineEvent::TaskStateChanged { task_id, to: TransferState::Running, .. } if task_id == first_id)
-                {
-                    break;
-                }
-            }
-        };
-        tokio::select! {
-            result = &mut first => panic!("first download completed before collision check: {result:?}"),
-            result = tokio::time::timeout(Duration::from_secs(10), started) => result.expect("first download entered Running"),
-        }
-
-        let second = tokio::time::timeout(
-            Duration::from_secs(10),
-            engine.run_download(request(second_name, second_id), engine.cancel_token()),
-        )
-        .await
-        .expect("second download did not hang");
-        assert!(
-            matches!(second, Err(EngineError::InvalidInput(ref message)) if message.contains("already in use by an active download")),
-            "{second:?}"
+        let first_request = download_request_for_file(
+            Some(first_id),
+            tmp.path().to_path_buf(),
+            first_name,
+            payload_a.len() as u64,
+            loc_a.clone(),
+            true,
+            true,
         );
-        assert!(engine.get_task(second_id).await.expect("query").is_none());
-
-        let result = tokio::time::timeout(Duration::from_secs(10), first)
-            .await
-            .expect("first download did not hang")
-            .expect("first download");
-        assert_eq!(std::fs::read(&result.destination).expect("read"), payload);
+        let second_request = download_request_for_file(
+            Some(second_id),
+            tmp.path().to_path_buf(),
+            second_name,
+            payload_b.len() as u64,
+            loc_b.clone(),
+            true,
+            true,
+        );
+        let (first, second) = tokio::join!(
+            engine.run_download(first_request, engine.cancel_token()),
+            engine.run_download(second_request, engine.cancel_token()),
+        );
+        let first = first.expect("first download");
+        let second = second.expect("second download");
+        assert_eq!(
+            std::fs::read(&first.destination).expect("read first"),
+            payload_a
+        );
+        assert_eq!(
+            std::fs::read(&second.destination).expect("read second"),
+            payload_b
+        );
     }
     engine.shutdown().await.expect("shutdown");
     backend.shutdown().await;
@@ -933,10 +923,17 @@ async fn transfer_ids_cannot_be_reused_across_namespaces_or_kinds() {
         );
         assert_eq!(
             engine.get_task(task.id).await.expect("load task"),
-            Some(task)
+            Some(task.clone())
         );
+        let out_paths = tdl_engine::resolve_download_paths(
+            tmp.path(),
+            std::path::Path::new("out.bin"),
+            task.id,
+            false,
+        )
+        .expect("out paths");
         assert!(!tmp.path().join("out.bin").exists());
-        assert!(!tmp.path().join("out.bin.part").exists());
+        assert!(!out_paths.part_path.as_path().exists());
     }
 
     engine.shutdown().await.expect("shutdown");
@@ -1403,6 +1400,60 @@ async fn paused_download_does_not_reuse_progress_for_replaced_attachment() {
         "old attachment bytes must not survive"
     );
     assert_eq!(result.resumed_bytes, 0);
+    engine.shutdown().await.expect("shutdown");
+    backend.shutdown().await;
+}
+
+#[tokio::test]
+async fn paused_download_resumes_the_legacy_staging_name() {
+    let cluster = MockTelegramCluster::start().await;
+    let payload = MockTelegramCluster::deterministic_bytes(2 * 1024 * 1024, 0x5C);
+    let loc = cluster.seed_file(5103, payload.clone()).await;
+    let (tmp, engine, backend) = setup_engine(&cluster, AppConfig::default()).await;
+    let mut task = TransferTask::new(
+        Namespace::default(),
+        TransferKind::Download,
+        payload.len() as u64,
+        100,
+    );
+    let req = download_request_for_file(
+        Some(task.id),
+        tmp.path().to_path_buf(),
+        "legacy.bin",
+        payload.len() as u64,
+        loc,
+        true,
+        true,
+    );
+    let legacy_part = std::fs::canonicalize(tmp.path())
+        .expect("canonical tempdir")
+        .join("legacy.bin.part");
+    let prefix = &payload[..512 * 1024];
+    std::fs::write(&legacy_part, prefix).expect("stage legacy prefix");
+    task.media = Some(req.media.clone());
+    task.destination = Some(tmp.path().join("legacy.bin"));
+    task.staging_path = Some(legacy_part.clone());
+    task.state = TransferState::Paused;
+    task.bitmap.mark_range_done(0, prefix.len() as u64);
+    engine
+        .storage()
+        .upsert_task_with_crc(&task, Some(tdl_storage::compute_part_header_crc32(prefix)))
+        .await
+        .expect("seed legacy paused download");
+
+    let result = engine
+        .run_download(req, engine.cancel_token())
+        .await
+        .expect("resume legacy download");
+    assert!(result.resumed_bytes > 0, "legacy progress was not reused");
+    assert_eq!(
+        Sha256::digest(std::fs::read(&result.destination).expect("read file")),
+        Sha256::digest(&payload)
+    );
+    assert!(
+        !legacy_part.exists(),
+        "legacy staging file must be finalized"
+    );
     engine.shutdown().await.expect("shutdown");
     backend.shutdown().await;
 }

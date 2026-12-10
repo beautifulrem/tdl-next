@@ -268,8 +268,23 @@ impl EngineHandle {
         let base_dir = req.base_dir.clone();
         let relative_path = req.relative_path.clone();
         let create_base_dir = req.create_base_dir;
+        let stored_staging = if req.restart {
+            None
+        } else {
+            self.inner
+                .storage
+                .get_task(task_id)
+                .await?
+                .and_then(|task| task.staging_path)
+        };
         let resolved_paths = tokio::task::spawn_blocking(move || {
-            crate::disk::resolve_download_paths(&base_dir, &relative_path, task_id, create_base_dir)
+            crate::disk::resolve_download_paths_for_resume(
+                &base_dir,
+                &relative_path,
+                task_id,
+                create_base_dir,
+                stored_staging.as_deref(),
+            )
         })
         .await
         .map_err(|e| EngineError::Io(format!("resolve download paths task panicked: {e}")))??;

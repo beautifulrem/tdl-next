@@ -110,11 +110,11 @@ pub struct StagingPaths {
     pub final_path: SafePath,
 }
 
-/// Resolves safe, containment-checked destination and `.part` staging paths.
+/// Resolves safe, containment-checked destination and task-isolated `.part` staging paths.
 ///
-/// Guarantees the `.part` filename segment stays `<= 255` UTF-8 bytes even when the
-/// destination filename is already 251..=255 bytes long, while keeping both files in
-/// the same parent directory for atomic rename.
+/// Both files stay in the same parent directory for atomic rename. The staging filename is
+/// independent of the destination name so it cannot collide with another download's destination
+/// or with a pre-existing user file.
 pub fn resolve_download_paths(
     base_dir: &Path,
     rel_path: &Path,
@@ -127,19 +127,8 @@ pub fn resolve_download_paths(
         SafePath::resolve_contained(base_dir, rel_path)?
     };
 
-    let rel = final_path.relative_path();
-    let final_name = rel.file_name().and_then(|s| s.to_str()).ok_or_else(|| {
-        EngineError::UnsafePath("destination missing valid UTF-8 filename".into())
-    })?;
-
-    let candidate = format!("{final_name}.part");
-    let part_name = if candidate.len() <= 255 && validate_path_segment(&candidate).is_ok() {
-        candidate
-    } else {
-        format!(".tdln.{}.part", task_id.as_uuid().simple())
-    };
-
-    let part_rel = match rel.parent() {
+    let part_name = format!(".tdln.{}.part", task_id.as_uuid().simple());
+    let part_rel = match final_path.relative_path().parent() {
         Some(parent) if !parent.as_os_str().is_empty() => parent.join(part_name),
         _ => PathBuf::from(part_name),
     };
@@ -149,6 +138,45 @@ pub fn resolve_download_paths(
         part_path,
         final_path,
     })
+}
+
+/// Resolves download paths while accepting the legacy `<final>.part` staging name for an
+/// interrupted task created before task-isolated staging names were introduced.
+pub(crate) fn resolve_download_paths_for_resume(
+    base_dir: &Path,
+    rel_path: &Path,
+    task_id: TransferId,
+    create_base: bool,
+    stored_staging: Option<&Path>,
+) -> Result<StagingPaths, EngineError> {
+    let mut paths = resolve_download_paths(base_dir, rel_path, task_id, create_base)?;
+    let Some(stored_staging) = stored_staging else {
+        return Ok(paths);
+    };
+    let Some(final_name) = paths
+        .final_path
+        .relative_path()
+        .file_name()
+        .and_then(|s| s.to_str())
+    else {
+        return Ok(paths);
+    };
+    let legacy_name = format!("{final_name}.part");
+    if legacy_name.len() > 255 || validate_path_segment(&legacy_name).is_err() {
+        return Ok(paths);
+    }
+    let legacy_rel = match paths.final_path.relative_path().parent() {
+        Some(parent) if !parent.as_os_str().is_empty() => parent.join(legacy_name),
+        _ => PathBuf::from(legacy_name),
+    };
+    if stored_staging
+        .strip_prefix(paths.final_path.base_dir())
+        .ok()
+        == Some(legacy_rel.as_path())
+    {
+        paths.part_path = SafePath::resolve_contained(paths.final_path.base_dir(), &legacy_rel)?;
+    }
+    Ok(paths)
 }
 
 pub(crate) async fn acquire_destination_lock(
@@ -309,6 +337,56 @@ mod tests {
 
         let traversal = resolve_download_paths(dir.path(), Path::new("../escape.bin"), tid, false);
         assert!(matches!(traversal, Err(EngineError::UnsafePath(_))));
+    }
+
+    #[test]
+    fn resolve_download_paths_uses_task_isolated_staging_names() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let first = TransferId::new();
+        let second = TransferId::new();
+        let foo =
+            resolve_download_paths(dir.path(), Path::new("foo"), first, false).expect("foo paths");
+        let foo_part = resolve_download_paths(dir.path(), Path::new("foo.part"), second, false)
+            .expect("foo.part paths");
+        let foo_again = resolve_download_paths(dir.path(), Path::new("foo"), second, false)
+            .expect("second foo paths");
+
+        assert_eq!(
+            foo.part_path.as_path().file_name().and_then(|s| s.to_str()),
+            Some(format!(".tdln.{}.part", first.as_uuid().simple()).as_str())
+        );
+        assert_ne!(foo.part_path, foo_again.part_path);
+        assert_ne!(foo.part_path, foo_part.final_path);
+        assert_ne!(foo.final_path, foo_part.part_path);
+    }
+
+    #[test]
+    fn resolve_download_paths_for_resume_accepts_only_the_matching_legacy_name() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let task_id = TransferId::new();
+        let paths =
+            resolve_download_paths(dir.path(), Path::new("foo"), task_id, false).expect("paths");
+        let base = paths.final_path.base_dir();
+        let legacy = base.join("foo.part");
+        let resumed = resolve_download_paths_for_resume(
+            dir.path(),
+            Path::new("foo"),
+            task_id,
+            false,
+            Some(&legacy),
+        )
+        .expect("legacy resume");
+        assert_eq!(resumed.part_path.as_path(), legacy);
+
+        let unrelated = resolve_download_paths_for_resume(
+            dir.path(),
+            Path::new("foo"),
+            task_id,
+            false,
+            Some(&base.join("other.part")),
+        )
+        .expect("unrelated staging ignored");
+        assert_eq!(unrelated.part_path, paths.part_path);
     }
 
     #[tokio::test]

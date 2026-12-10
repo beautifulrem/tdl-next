@@ -393,8 +393,8 @@ async fn serve_allowlist_range_reads_and_task_lifecycle_controls() {
             .state,
         TransferState::Queued
     );
-    // A re-download of the same file stages into the same `.part`; canceling the older task
-    // must leave it alone, and canceling the last owner deletes it.
+    // Two task records sharing a staging path model an ownership edge case: canceling the
+    // older task must leave the file alone, and canceling the last owner deletes it.
     let part = tmp.path().join("ctrl.bin.part");
     std::fs::write(&part, b"partial").expect("write part");
     let mut sibling = task.clone();
