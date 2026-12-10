@@ -852,3 +852,106 @@ fn argon_vault_child_driver() {
     assert_eq!(loaded, tok);
     println!("CHILD-OK argon_vault_child_driver");
 }
+
+fn vault_child_command(test_name: &str, dir: &Path, passphrase: Option<&str>) -> Command {
+    let mut command = Command::new(std::env::current_exe().expect("current_exe"));
+    command
+        .args(["--exact", test_name, "--nocapture"])
+        .env("TDLN_STORAGE_VAULT_CHILD", "1")
+        .env("TDLN_STORAGE_ARGON_CHILD", "1")
+        .env("TDLN_VAULT_DIR", dir)
+        .env("TDLN_ARGON_DIR", dir)
+        .env("TDLN_DISABLE_KEYRING", "1");
+    if let Some(passphrase) = passphrase {
+        command.env("TDLN_VAULT_PASSPHRASE", passphrase);
+    } else {
+        command.env_remove("TDLN_VAULT_PASSPHRASE");
+    }
+    command
+}
+
+#[test]
+fn keyfile_vault_rejects_passphrase_rewrite_without_mutation() {
+    let tmp = tempdir().expect("tempdir");
+    let dir = tmp.path().join("keyfile_vault");
+    assert_child_test_ran(
+        vault_child_command("crash_recovery::keyfile_vault_child_driver", &dir, None),
+        "keyfile_vault_child_driver",
+    );
+    let vault_path = dir.join("vault.enc");
+    let before = fs::read(&vault_path).expect("read vault before");
+
+    assert_child_test_ran(
+        vault_child_command(
+            "crash_recovery::vault_kdf_mismatch_child_driver",
+            &dir,
+            Some("different-passphrase"),
+        ),
+        "vault_kdf_mismatch_child_driver",
+    );
+    assert_eq!(fs::read(&vault_path).expect("read vault after"), before);
+}
+
+#[test]
+fn argon_vault_rejects_keyfile_rewrite_without_mutation() {
+    let tmp = tempdir().expect("tempdir");
+    let dir = tmp.path().join("argon_vault");
+    assert_child_test_ran(
+        vault_child_command(
+            "crash_recovery::argon_vault_child_driver",
+            &dir,
+            Some("my-strong-vault-pass"),
+        ),
+        "argon_vault_child_driver",
+    );
+    let vault_path = dir.join("vault.enc");
+    let before = fs::read(&vault_path).expect("read vault before");
+
+    assert_child_test_ran(
+        vault_child_command(
+            "crash_recovery::vault_kdf_mismatch_child_driver",
+            &dir,
+            None,
+        ),
+        "vault_kdf_mismatch_child_driver",
+    );
+    assert_eq!(fs::read(&vault_path).expect("read vault after"), before);
+}
+
+#[test]
+fn keyfile_vault_child_driver() {
+    if std::env::var_os("TDLN_STORAGE_VAULT_CHILD").is_none() {
+        return;
+    }
+    let dir = PathBuf::from(std::env::var_os("TDLN_VAULT_DIR").expect("dir"));
+    let store = SecretStore::open_auto(&dir).expect("open auto");
+    let ns = Namespace::default();
+    let tok = tdl_storage::ServeAuthToken::generate().expect("gen");
+    store.store_serve_token(&ns, &tok).expect("store");
+    assert!(
+        dir.join("vault.key").exists(),
+        "keyfile mode must write vault.key"
+    );
+    println!("CHILD-OK keyfile_vault_child_driver");
+}
+
+#[test]
+fn vault_kdf_mismatch_child_driver() {
+    if std::env::var_os("TDLN_STORAGE_VAULT_CHILD").is_none() {
+        return;
+    }
+    let dir = PathBuf::from(std::env::var_os("TDLN_VAULT_DIR").expect("dir"));
+    let store = SecretStore::open_auto(&dir).expect("open auto");
+    let ns = Namespace::default();
+    let tok = tdl_storage::ServeAuthToken::generate().expect("gen");
+    let err = store
+        .store_serve_token(&ns, &tok)
+        .expect_err("KDF mismatch must reject write");
+    let message = err.to_string();
+    assert!(
+        message.contains("explicit vault migration required")
+            || message.contains("requires TDLN_VAULT_PASSPHRASE"),
+        "unexpected error: {err}"
+    );
+    println!("CHILD-OK vault_kdf_mismatch_child_driver");
+}

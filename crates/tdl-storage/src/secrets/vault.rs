@@ -22,17 +22,14 @@ use crate::fs_sec::{
 
 const MAX_VAULT_FILE_BYTES: usize = 16 * 1024 * 1024;
 
-fn read_strict_bounded_file(
+fn ensure_private_file_permissions(
     path: &Path,
-    max_bytes: usize,
-    label: &str,
-) -> Result<Zeroizing<Vec<u8>>, StorageError> {
-    let lstat_meta = verify_strict_existing_file_meta(path)?;
-    let (file, fd_meta) = open_regular_file_verified(path, &lstat_meta)?;
+    meta: &std::fs::Metadata,
+) -> Result<(), StorageError> {
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt as _;
-        let mode = fd_meta.permissions().mode() & 0o777;
+        let mode = meta.permissions().mode() & 0o777;
         if (mode & 0o077) != 0 {
             return Err(StorageError::InsecurePermissions {
                 path: path.display().to_string(),
@@ -41,7 +38,33 @@ fn read_strict_bounded_file(
         }
     }
     #[cfg(not(unix))]
-    let _ = fd_meta;
+    let _ = (path, meta);
+    Ok(())
+}
+
+fn read_existing_vault_kdf(path: &Path) -> Result<Option<u8>, StorageError> {
+    if !path_exists_non_symlink(path)? {
+        return Ok(None);
+    }
+    let lstat_meta = verify_strict_existing_file_meta(path)?;
+    let (file, fd_meta) = open_regular_file_verified(path, &lstat_meta)?;
+    ensure_private_file_permissions(path, &fd_meta)?;
+    let mut header = Vec::with_capacity(9);
+    file.take(9).read_to_end(&mut header)?;
+    if header.len() < 9 || &header[0..8] != VAULT_MAGIC {
+        return Ok(None);
+    }
+    Ok(Some(header[8]))
+}
+
+fn read_strict_bounded_file(
+    path: &Path,
+    max_bytes: usize,
+    label: &str,
+) -> Result<Zeroizing<Vec<u8>>, StorageError> {
+    let lstat_meta = verify_strict_existing_file_meta(path)?;
+    let (file, fd_meta) = open_regular_file_verified(path, &lstat_meta)?;
+    ensure_private_file_permissions(path, &fd_meta)?;
     let mut raw = Zeroizing::new(Vec::new());
     file.take((max_bytes as u64).saturating_add(1))
         .read_to_end(&mut raw)?;
@@ -118,12 +141,26 @@ impl SecretStore {
         ensure_secure_dir(&self.canon_dir)?;
         reject_symlink_entry(&self.vault_path)?;
 
+        let passphrase = read_vault_passphrase()?;
+        let requested_kdf = if passphrase.is_some() {
+            KDF_ARGON2ID_PASSPHRASE
+        } else {
+            KDF_KEY_FILE_HKDF
+        };
+        if let Some(existing_kdf) = read_existing_vault_kdf(&self.vault_path)?
+            && existing_kdf != requested_kdf
+        {
+            return Err(StorageError::SecretStoreUnavailable(format!(
+                "vault KDF {existing_kdf} does not match configured KDF {requested_kdf}; explicit vault migration required"
+            )));
+        }
+
         let mut salt = [0u8; 32];
         let mut nonce_bytes = [0u8; 12];
         fill_random(&mut salt, StorageError::SecretStoreUnavailable)?;
         fill_random(&mut nonce_bytes, StorageError::SecretStoreUnavailable)?;
 
-        let (kdf_kind, key) = if let Some(pass) = read_vault_passphrase()? {
+        let (kdf_kind, key) = if let Some(pass) = passphrase {
             (
                 KDF_ARGON2ID_PASSPHRASE,
                 derive_argon2_key(pass.as_bytes(), &salt)?,
