@@ -114,17 +114,10 @@ pub fn validate_upload_part(part_size: i32, is_last: bool) -> Result<(), Protoco
             "upload part size {part_size} must be in 1..={MAX_UPLOAD_PART_SIZE}"
         )));
     }
-    if !is_last {
-        if part_size % 1024 != 0 {
-            return Err(ProtocolError::InvalidChunkSpec(format!(
-                "non-final upload part size {part_size} must be divisible by 1024"
-            )));
-        }
-        if MAX_UPLOAD_PART_SIZE % part_size != 0 {
-            return Err(ProtocolError::InvalidChunkSpec(format!(
-                "non-final upload part size {part_size} must divide {MAX_UPLOAD_PART_SIZE}"
-            )));
-        }
+    if !is_last && part_size % 1024 != 0 {
+        return Err(ProtocolError::InvalidChunkSpec(format!(
+            "non-final upload part size {part_size} must be divisible by 1024"
+        )));
     }
     Ok(())
 }
@@ -198,6 +191,7 @@ mod tests {
         assert!(should_use_big_file(BIG_FILE_THRESHOLD + 1));
         assert!(validate_upload_part(524_288, false).is_ok());
         assert!(validate_upload_part(131_072, false).is_ok());
+        assert!(validate_upload_part(98_304, false).is_ok());
         assert!(validate_upload_part(123, true).is_ok());
         assert!(validate_upload_part(123, false).is_err());
         assert!(validate_upload_part(524_288 + 1024, false).is_err());
