@@ -124,9 +124,13 @@ def find_sqlite_dbs(sandbox: Sandbox) -> list[Path]:
     return sorted(found)
 
 
+def _sqlite_read_only_uri(db_path: Path) -> str:
+    return f"{db_path.resolve().as_uri()}?mode=ro"
+
+
 def inspect_sqlite_wal_and_integrity(db_path: Path) -> tuple[str, str]:
     """Open a SQLite DB read-only and return (journal_mode, integrity_check)."""
-    uri = f"file:{db_path}?mode=ro"
+    uri = _sqlite_read_only_uri(db_path)
     conn = sqlite3.connect(uri, uri=True, timeout=5.0)
     try:
         journal_row = conn.execute("PRAGMA journal_mode;").fetchone()
@@ -145,7 +149,7 @@ def _committed_bytes(sandbox: Sandbox, out_dir: Path) -> int:
     for db in find_sqlite_dbs(sandbox):
         conn: sqlite3.Connection | None = None
         try:
-            conn = sqlite3.connect(f"file:{db}?mode=ro", uri=True, timeout=1.0)
+            conn = sqlite3.connect(_sqlite_read_only_uri(db), uri=True, timeout=1.0)
             rows = conn.execute(
                 "SELECT t.staging_path, b.completed_bytes FROM chunk_bitmaps b "
                 "JOIN tasks t ON t.id = b.task_id "
