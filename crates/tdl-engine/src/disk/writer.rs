@@ -1,4 +1,4 @@
-use std::fs::{File, OpenOptions};
+use std::fs::File;
 use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -456,24 +456,15 @@ fn open_staging_file(
         } => match std::fs::symlink_metadata(part_p) {
             Ok(meta) => {
                 ensure_regular_staging_file(&meta, part_p)?;
-                let mut f = OpenOptions::new()
-                    .read(true)
-                    .write(true)
-                    .open(part_p)
-                    .map_err(|e| EngineError::from_io_with_path(&part_str, e))?;
-                let fd_meta = f
-                    .metadata()
-                    .map_err(|e| EngineError::from_io_with_path(&part_str, e))?;
-                ensure_regular_staging_file(&fd_meta, part_p)?;
-                #[cfg(unix)]
-                {
-                    use std::os::unix::fs::MetadataExt as _;
-                    if (meta.dev(), meta.ino()) != (fd_meta.dev(), fd_meta.ino()) {
-                        return Err(EngineError::UnsafePath(format!(
-                            "resume staging file '{part_str}' changed during open"
-                        )));
-                    }
-                }
+                let (mut f, fd_meta) = tdl_storage::open_regular_file_rw_nofollow(part_p).map_err(
+                    |err| match err {
+                        tdl_storage::StorageError::UnsafePath(msg) => EngineError::UnsafePath(msg),
+                        other => EngineError::from_io_with_path(
+                            &part_str,
+                            std::io::Error::other(other.to_string()),
+                        ),
+                    },
+                )?;
                 let fd_len = fd_meta.len();
                 if fd_len < min_len {
                     return Err(EngineError::Integrity(format!(

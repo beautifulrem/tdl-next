@@ -252,13 +252,64 @@ pub fn verify_strict_db_files(db_path: &Path) -> Result<(), StorageError> {
     Ok(())
 }
 
+/// Opens `path` for reading and verifies the opened descriptor is a regular non-symlink file.
+pub fn open_regular_file_nofollow(path: &Path) -> Result<(File, std::fs::Metadata), StorageError> {
+    let meta = symlink_metadata_stable(path)?;
+    ensure_regular_file_meta(path, &meta)?;
+    open_regular_file_verified(path, &meta)
+}
+
+/// Opens an existing regular non-symlink file for reading and writing, verifying descriptor identity.
+pub fn open_regular_file_rw_nofollow(
+    path: &Path,
+) -> Result<(File, std::fs::Metadata), StorageError> {
+    let meta = symlink_metadata_stable(path)?;
+    ensure_regular_file_meta(path, &meta)?;
+    open_regular_file_with(path, &meta, true)
+}
+
+fn ensure_regular_file_meta(path: &Path, meta: &std::fs::Metadata) -> Result<(), StorageError> {
+    if meta.file_type().is_symlink() || !meta.is_file() {
+        return Err(StorageError::UnsafePath(format!(
+            "path '{}' is not a regular non-symlink file",
+            path.display()
+        )));
+    }
+    Ok(())
+}
+
 /// Opens `path` for reading and verifies the opened descriptor is a regular file matching
 /// `lstat_meta`'s Unix `(dev, ino)` so a concurrent symlink swap fails closed.
 pub(crate) fn open_regular_file_verified(
     path: &Path,
     lstat_meta: &std::fs::Metadata,
 ) -> Result<(File, std::fs::Metadata), StorageError> {
-    let file = File::open(path)?;
+    open_regular_file_with(path, lstat_meta, false)
+}
+
+fn open_regular_file_with(
+    path: &Path,
+    lstat_meta: &std::fs::Metadata,
+    write: bool,
+) -> Result<(File, std::fs::Metadata), StorageError> {
+    #[cfg(windows)]
+    let path_handle = match same_file::Handle::from_path(path) {
+        Ok(handle) => Some(handle),
+        Err(err) if err.kind() == ErrorKind::NotFound => None,
+        Err(err) => return Err(err.into()),
+    };
+    #[cfg(windows)]
+    let mut opts = OpenOptions::new();
+    #[cfg(windows)]
+    opts.read(true).write(write).custom_flags(0x0020_0000); // FILE_FLAG_OPEN_REPARSE_POINT
+    #[cfg(windows)]
+    let file = opts.open(path)?;
+    #[cfg(not(windows))]
+    let file = if write {
+        OpenOptions::new().read(true).write(true).open(path)?
+    } else {
+        File::open(path)?
+    };
     let fd_meta = file.metadata()?;
     if !fd_meta.is_file() {
         return Err(StorageError::UnsafePath(format!(
@@ -273,7 +324,30 @@ pub(crate) fn open_regular_file_verified(
             path.display()
         )));
     }
-    #[cfg(not(unix))]
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt as _;
+
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0000_0400;
+        if fd_meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+            return Err(StorageError::UnsafePath(format!(
+                "path '{}' is a reparse point",
+                path.display()
+            )));
+        }
+        let expected = match path_handle {
+            Some(handle) => handle,
+            None => same_file::Handle::from_path(path)?,
+        };
+        let opened = same_file::Handle::from_file(file.try_clone()?)?;
+        if expected != opened {
+            return Err(StorageError::UnsafePath(format!(
+                "path '{}' changed during open (possible file swap)",
+                path.display()
+            )));
+        }
+    }
+    #[cfg(not(any(unix, windows)))]
     let _ = lstat_meta;
     Ok((file, fd_meta))
 }
@@ -473,7 +547,11 @@ mod windows_tests {
         let link = dir.path().join("link.lock");
         std::fs::write(&target, b"lock").expect("write target");
         match std::os::windows::fs::symlink_file(&target, &link) {
-            Ok(()) => assert!(open_secure_rw(&link).is_err()),
+            Ok(()) => {
+                assert!(open_secure_rw(&link).is_err());
+                assert!(open_regular_file_nofollow(&link).is_err());
+                assert!(open_regular_file_rw_nofollow(&link).is_err());
+            }
             Err(err) if err.kind() == ErrorKind::PermissionDenied => return,
             Err(err) => panic!("create symlink: {err}"),
         }

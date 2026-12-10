@@ -18,36 +18,14 @@ pub(crate) use tdl_storage::strip_trailing_for_lstat;
 /// opened descriptor (`is_file` and Unix `(dev, ino)`) to fail closed on symlink swaps.
 pub(crate) fn open_regular_file(path: &Path, label: &str) -> Result<File, EngineError> {
     let path = strip_trailing_for_lstat(path);
-    let p_str = path.display().to_string();
-    let meta =
-        std::fs::symlink_metadata(path).map_err(|e| EngineError::from_io_with_path(&p_str, e))?;
-    if meta.file_type().is_symlink() || !meta.is_file() {
-        return Err(EngineError::UnsafePath(format!(
-            "{label} '{}' must be a regular non-symlink file",
-            path.display()
-        )));
-    }
-    let file = File::open(path).map_err(|e| EngineError::from_io_with_path(&p_str, e))?;
-    let fd_meta = file
-        .metadata()
-        .map_err(|e| EngineError::from_io_with_path(&p_str, e))?;
-    if !fd_meta.is_file() {
-        return Err(EngineError::UnsafePath(format!(
-            "{label} '{}' must be a regular non-symlink file",
-            path.display()
-        )));
-    }
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::MetadataExt as _;
-        if (meta.dev(), meta.ino()) != (fd_meta.dev(), fd_meta.ino()) {
-            return Err(EngineError::UnsafePath(format!(
-                "{label} '{}' changed during open (possible symlink swap)",
-                path.display()
-            )));
-        }
-    }
-    Ok(file)
+    tdl_storage::open_regular_file_nofollow(path)
+        .map(|(file, _)| file)
+        .map_err(|err| match err {
+            tdl_storage::StorageError::UnsafePath(msg) => {
+                EngineError::UnsafePath(format!("{label}: {msg}"))
+            }
+            other => other.into(),
+        })
 }
 
 /// Moves `src` to `dst`, replacing an existing destination only when `overwrite` is `true`.
