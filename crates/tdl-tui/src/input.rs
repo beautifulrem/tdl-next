@@ -1000,6 +1000,27 @@ mod tests {
     }
 
     #[test]
+    fn qr_auth_failure_stops_auto_polling() {
+        let mut app = TuiApp::new(
+            TuiConfig::default(),
+            TuiTheme::from_mode(TuiColorMode::Mono),
+        );
+        app.auth_modal = Some(AuthModal::QrLogin {
+            login_url: Redacted::new("tg://login?token=failed".to_string()),
+            expires_unix: i32::MAX,
+            status: "Waiting for scan".to_string(),
+        });
+        app.qr_poll_token = 9;
+        app.apply_worker_update(WorkerUpdate::AuthFailed {
+            namespace: Namespace::default(),
+            req_id: 9,
+            message: "QR poll failed".to_string(),
+        });
+        assert_eq!(app.qr_poll_token, 0);
+        assert!(app.status.as_ref().is_some_and(|status| status.is_error));
+    }
+
+    #[test]
     fn stale_auth_req_id_reply_does_not_affect_superseded_flow() {
         let mut app = TuiApp::new(
             TuiConfig::default(),

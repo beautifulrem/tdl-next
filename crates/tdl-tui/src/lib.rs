@@ -448,10 +448,20 @@ fn maybe_poll_qr(
     last_qr_poll: &mut Option<Instant>,
     last_qr_redraw: &mut Option<Instant>,
 ) -> bool {
-    let qr_ready = matches!(
-        app.auth_modal,
-        Some(AuthModal::QrLogin { ref login_url, .. }) if !login_url.is_empty()
-    );
+    let qr_ready = match app.auth_modal.as_ref() {
+        Some(AuthModal::QrLogin {
+            login_url,
+            expires_unix,
+            ..
+        }) => {
+            let now = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|duration| i64::try_from(duration.as_secs()).unwrap_or(i64::MAX))
+                .unwrap_or(i64::MAX);
+            !login_url.is_empty() && i64::from(*expires_unix) > now
+        }
+        _ => false,
+    };
     if !qr_ready {
         *last_qr_poll = None;
         *last_qr_redraw = None;
@@ -612,6 +622,58 @@ mod tests {
     use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
     use ratatui::Terminal;
     use ratatui::backend::TestBackend;
+
+    #[tokio::test]
+    async fn qr_auto_poll_stops_at_expiry() {
+        let mut app = TuiApp::new(
+            TuiConfig::default(),
+            TuiTheme::from_mode(TuiColorMode::Mono),
+        );
+        app.auth_modal = Some(AuthModal::QrLogin {
+            login_url: Redacted::new("tg://login?token=expired".to_string()),
+            expires_unix: 1,
+            status: "Waiting for scan".to_string(),
+        });
+        app.qr_poll_token = 7;
+        let (cmd_tx, mut cmd_rx) = tokio::sync::mpsc::channel(1);
+        let (_update_tx, update_rx) = tokio::sync::mpsc::channel(1);
+        let worker = WorkerHandle {
+            cmd_tx,
+            update_rx,
+            join_handle: tokio::spawn(async {}),
+        };
+        let mut last_poll = None;
+        let mut last_redraw = None;
+
+        assert!(!maybe_poll_qr(
+            &app,
+            &worker,
+            false,
+            &mut last_poll,
+            &mut last_redraw,
+        ));
+        assert!(cmd_rx.try_recv().is_err(), "expired QR must not be polled");
+
+        app.auth_modal = Some(AuthModal::QrLogin {
+            login_url: Redacted::new("tg://login?token=fresh".to_string()),
+            expires_unix: i32::MAX,
+            status: "Waiting for scan".to_string(),
+        });
+        assert!(maybe_poll_qr(
+            &app,
+            &worker,
+            false,
+            &mut last_poll,
+            &mut last_redraw,
+        ));
+        assert!(matches!(
+            cmd_rx.try_recv(),
+            Ok(UiCommand::LoginQrStep {
+                req_id: 7,
+                background: true
+            })
+        ));
+    }
 
     #[tokio::test]
     async fn event_loop_handles_closed_worker_channel_without_spinning_and_processes_keys()

@@ -44,6 +44,7 @@ impl TuiApp {
             }
             Some(AuthModal::QrLogin { status, .. }) => {
                 *status = "QR sign-in failed — press Enter to retry".to_string();
+                self.qr_poll_token = 0;
             }
             _ => {}
         }
