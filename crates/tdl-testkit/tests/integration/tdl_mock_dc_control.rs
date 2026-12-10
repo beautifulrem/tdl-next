@@ -87,7 +87,8 @@ async fn spawned_tdl_mock_dc_control_plane_and_mtproto_end_to_end() {
             "broadcast": false,
             "megagroup": true,
             "forum": true,
-            "linked_chat_id": 2001
+            "linked_chat_id": 2001,
+            "photo_id": [9001, 2]
         })),
     )
     .await;
@@ -148,9 +149,30 @@ async fn spawned_tdl_mock_dc_control_plane_and_mtproto_end_to_end() {
         "seeded auth key must appear in /v1/state auth_keys"
     );
     assert_eq!(state1["channels"]["2002"]["linked_chat_id"], json!(2001));
+    assert_eq!(state1["channels"]["2002"]["photo_id"], json!([9001, 2]));
     assert_eq!(
         state1["channels"]["2002"]["topics"][0]["title"],
         json!("General")
+    );
+
+    let (st, _) = http_request(
+        &control_url,
+        "POST",
+        "/v1/seed/channel",
+        Some(&json!({"id": 2002, "title": "Group 2002 updated"})),
+    )
+    .await;
+    assert_eq!(st, 200);
+    let (st, state_partial) = http_request(&control_url, "GET", "/v1/state", None).await;
+    assert_eq!(st, 200);
+    assert_eq!(
+        state_partial["channels"]["2002"]["title"],
+        json!("Group 2002 updated")
+    );
+    assert_eq!(
+        state_partial["channels"]["2002"]["photo_id"],
+        json!([9001, 2]),
+        "partial channel updates must preserve the existing photo"
     );
 
     // Invalid auth_key length returns 400
