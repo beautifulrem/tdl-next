@@ -46,6 +46,10 @@ tdl-tui = { path = "crates/tdl-tui" }
 tdl-testkit = { path = "crates/tdl-testkit" }
 bytes = "1"
 
+# Filesystem capability safety
+cap-fs-ext = { version = "4", default-features = false, features = ["std"] }
+cap-std = { version = "4", default-features = false }
+
 # Storage, keychain & persistence
 rusqlite = { version = "0.43", default-features = false, features = ["bundled"] }
 keyring = { version = "4.2", default-features = false, features = ["v1"] }

@@ -1,4 +1,6 @@
-use std::fs::{File, OpenOptions};
+use cap_fs_ext::{FollowSymlinks, OpenOptions, OpenOptionsFollowExt, ambient_authority};
+use cap_std::fs::Dir;
+use std::fs::File;
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 
@@ -328,11 +330,18 @@ impl SafePath {
     pub fn open_staged_new(&self) -> Result<File, CoreError> {
         self.create_parent_dirs_checked()?;
         self.reverify()?;
-        Ok(OpenOptions::new()
+        self.open_staged_new_verified()
+    }
+
+    fn open_staged_new_verified(&self) -> Result<File, CoreError> {
+        let root = Dir::open_ambient_dir(&self.canon_base, ambient_authority())?;
+        let mut options = OpenOptions::new();
+        options
             .read(true)
             .write(true)
             .create_new(true)
-            .open(&self.resolved_path)?)
+            .follow(FollowSymlinks::No);
+        Ok(root.open_with(&self.relative_path, &options)?.into_std())
     }
 }
 
@@ -610,6 +619,27 @@ mod tests {
             SafePath::resolve_contained(&base, Path::new("ipc.sock")),
             Err(CoreError::UnsafePath(_))
         ));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn staged_open_cannot_escape_through_raced_parent_symlink() {
+        use std::os::unix::fs::symlink;
+
+        let tmp = tempdir().expect("tempdir");
+        let base = tmp.path().join("dl");
+        let outside = tmp.path().join("outside");
+        let parent = base.join("parent");
+        std::fs::create_dir_all(&parent).expect("parent");
+        std::fs::create_dir_all(&outside).expect("outside");
+        let safe = SafePath::resolve_contained(&base, Path::new("parent/file.part"))
+            .expect("resolve before race");
+
+        std::fs::remove_dir(&parent).expect("remove parent");
+        symlink(&outside, &parent).expect("swap parent for symlink");
+
+        assert!(safe.open_staged_new_verified().is_err());
+        assert!(!outside.join("file.part").exists());
     }
 
     #[test]
