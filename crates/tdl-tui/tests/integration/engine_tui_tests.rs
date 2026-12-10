@@ -382,7 +382,7 @@ async fn wait_for_part_file(
 async fn canceling_a_running_download_discards_its_part_file() {
     let cluster = MockTelegramCluster::start().await;
     let payload = MockTelegramCluster::deterministic_bytes(4 * 1024 * 1024, 0xCF);
-    let (tmp, _engine, storage, mut worker, mut app, cancel) = setup_stalled_download_worker(
+    let (_tmp, _engine, storage, mut worker, mut app, cancel) = setup_stalled_download_worker(
         &cluster,
         9004,
         &payload,
@@ -391,7 +391,13 @@ async fn canceling_a_running_download_discards_its_part_file() {
     )
     .await;
     let task_id = wait_for_running_task(&storage, &mut worker, &mut app).await;
-    let part = tmp.path().join("downloads").join("doomed.bin.part");
+    let part = storage
+        .get_task(task_id)
+        .await
+        .expect("get task")
+        .expect("row")
+        .staging_path
+        .expect("staging path");
     wait_for_part_file(&part, &mut worker, &mut app).await;
 
     worker
@@ -417,7 +423,7 @@ async fn canceling_a_running_download_discards_its_part_file() {
 async fn pausing_a_running_download_reports_paused_not_failed() {
     let cluster = MockTelegramCluster::start().await;
     let payload = MockTelegramCluster::deterministic_bytes(4 * 1024 * 1024, 0xCE);
-    let (tmp, _engine, storage, mut worker, mut app, cancel) = setup_stalled_download_worker(
+    let (_tmp, _engine, storage, mut worker, mut app, cancel) = setup_stalled_download_worker(
         &cluster,
         9003,
         &payload,
@@ -426,7 +432,13 @@ async fn pausing_a_running_download_reports_paused_not_failed() {
     )
     .await;
     let task_id = wait_for_running_task(&storage, &mut worker, &mut app).await;
-    let part = tmp.path().join("downloads").join("slow.bin.part");
+    let part = storage
+        .get_task(task_id)
+        .await
+        .expect("get task")
+        .expect("row")
+        .staging_path
+        .expect("staging path");
     wait_for_part_file(&part, &mut worker, &mut app).await;
 
     worker
