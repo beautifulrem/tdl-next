@@ -1060,6 +1060,144 @@ impl InMemHooks for SwitchToStreamRaceHook {
     }
 }
 
+struct FloodProgressHook {
+    payload: Vec<u8>,
+    both_started: Arc<Barrier>,
+    waiting: Arc<Notify>,
+    flooded: AtomicBool,
+    tail_started: AtomicBool,
+}
+
+#[async_trait]
+impl InMemHooks for FloodProgressHook {
+    async fn on_get_file_chunk(
+        &self,
+        _lease: &LaneLease,
+        _location: &FileLocation,
+        offset: u64,
+        limit: i32,
+        _precise: bool,
+        _cdn_supported: bool,
+        _takeout_id: Option<TakeoutSessionId>,
+    ) -> Option<Result<DownloadChunk, ProtocolError>> {
+        if offset == 4096 && !self.flooded.load(Ordering::Acquire) {
+            tokio::time::timeout(Duration::from_secs(2), self.both_started.wait())
+                .await
+                .expect("both chunk workers must start");
+        }
+        if offset == 8192 && !self.tail_started.swap(true, Ordering::AcqRel) {
+            tokio::time::timeout(Duration::from_secs(2), self.both_started.wait())
+                .await
+                .expect("both chunk workers must start");
+            tokio::time::timeout(Duration::from_secs(2), self.waiting.notified())
+                .await
+                .expect("flood wait transition must be emitted");
+        }
+        if offset == 4096 && !self.flooded.swap(true, Ordering::AcqRel) {
+            return Some(Err(ProtocolError::FloodWait {
+                seconds: 1,
+                premium: false,
+            }));
+        }
+        let start = (offset as usize).min(self.payload.len());
+        let end = (start + limit as usize).min(self.payload.len());
+        Some(Ok(DownloadChunk {
+            offset,
+            bytes: self.payload[start..end].to_vec(),
+            mtime: 1_700_000_000,
+        }))
+    }
+}
+
+#[tokio::test]
+async fn chunk_success_during_flood_wait_keeps_waiting_rate_limit_progress() {
+    let payload: Vec<u8> = (0..12_288usize).map(|i| ((i * 7) % 251) as u8).collect();
+    let both_started = Arc::new(Barrier::new(2));
+    let waiting = Arc::new(Notify::new());
+    let hook = Arc::new(FloodProgressHook {
+        payload: payload.clone(),
+        both_started: Arc::clone(&both_started),
+        waiting: Arc::clone(&waiting),
+        flooded: AtomicBool::new(false),
+        tail_started: AtomicBool::new(false),
+    });
+
+    let tmp = tempdir().expect("tempdir");
+    let app = AppConfig {
+        data_dir: tmp.path().join("state"),
+        threads: 2,
+        part_size: 4096,
+        ..AppConfig::default()
+    };
+    let mut engine_cfg = EngineConfig::from_app_config(app).expect("cfg");
+    engine_cfg.adaptive.enabled = false;
+    engine_cfg.disk.progress_emit_interval = Duration::ZERO;
+    let backend = Arc::new(InMemBackend::with_hooks(1, hook));
+    let engine = open_engine(tmp.path(), engine_cfg, &backend).await;
+    let mut events = engine.subscribe();
+    let waiting_progress = Arc::new(AtomicBool::new(false));
+    let running_after_waiting = Arc::new(AtomicBool::new(false));
+    let watcher = {
+        let waiting = Arc::clone(&waiting);
+        let waiting_progress = Arc::clone(&waiting_progress);
+        let running_after_waiting = Arc::clone(&running_after_waiting);
+        tokio::spawn(async move {
+            let mut is_waiting = false;
+            while let Ok(event) = events.recv().await {
+                match event {
+                    tdl_engine::EngineEvent::TaskStateChanged {
+                        to: TransferState::WaitingRateLimit,
+                        ..
+                    } => {
+                        is_waiting = true;
+                        waiting.notify_one();
+                    }
+                    tdl_engine::EngineEvent::TransferProgress(snapshot) if is_waiting => {
+                        if snapshot.state == TransferState::WaitingRateLimit {
+                            waiting_progress.store(true, Ordering::Release);
+                        } else if snapshot.state == TransferState::Running {
+                            running_after_waiting.store(true, Ordering::Release);
+                        }
+                    }
+                    tdl_engine::EngineEvent::TaskStateChanged {
+                        to: TransferState::Running,
+                        ..
+                    } => is_waiting = false,
+                    _ => {}
+                }
+            }
+        })
+    };
+
+    let result = tokio::time::timeout(
+        Duration::from_secs(10),
+        engine.run_download(
+            download_request(
+                tmp.path().to_path_buf(),
+                dummy_media(Some(12_288), "flood.bin"),
+            ),
+            engine.cancel_token(),
+        ),
+    )
+    .await
+    .expect("download must finish after flood wait")
+    .expect("download");
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while !waiting_progress.load(Ordering::Acquire) {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("successful chunk during flood wait must emit WaitingRateLimit progress");
+    assert!(
+        !running_after_waiting.load(Ordering::Acquire),
+        "chunk success must not overwrite WaitingRateLimit with Running"
+    );
+    assert_eq!(std::fs::read(&result.destination).expect("read"), payload);
+    watcher.abort();
+    engine.shutdown().await.expect("shutdown");
+}
+
 #[tokio::test]
 async fn switch_to_stream_reconciles_waiting_rate_limit_and_survives_pre_swap_races() {
     let new_payload: Vec<u8> = (0..10_000usize).map(|i| ((i * 7) % 251) as u8).collect();

@@ -677,7 +677,8 @@ impl TransferKernel {
         };
 
         shared.chunks_done.fetch_add(1, Ordering::Relaxed);
-        self.emit_progress_snapshot(shared, bytes_done, TransferState::Running, false)
+        let state = *shared.task_state.lock().await;
+        self.emit_progress_snapshot(shared, bytes_done, state, false)
             .await;
         Ok(())
     }
