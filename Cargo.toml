@@ -49,6 +49,7 @@ bytes = "1"
 # Filesystem capability safety
 cap-fs-ext = { version = "4", default-features = false, features = ["std"] }
 cap-std = { version = "4", default-features = false }
+rustix = { version = "1", default-features = false, features = ["std", "fs"] }
 
 # Storage, keychain & persistence
 rusqlite = { version = "0.43", default-features = false, features = ["bundled"] }
@@ -83,6 +84,8 @@ flate2 = "1"
 crc32fast = "1"
 getrandom = "0.4"
 zeroize = "1"
+
+same-file = "1"
 
 # Serialization, URLs, time, errors & observability
 url = "2.5"

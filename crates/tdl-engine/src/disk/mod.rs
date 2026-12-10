@@ -53,8 +53,8 @@ pub(crate) fn open_regular_file(path: &Path, label: &str) -> Result<File, Engine
 /// Moves `src` to `dst`, replacing an existing destination only when `overwrite` is `true`.
 ///
 /// When `overwrite` is `false`, uses atomic `hard_link` + `remove_file` so concurrent writers
-/// cannot slip between an existence check and `rename(2)` / `MoveFileExW`; falls back to
-/// `symlink_metadata` + `rename` only on filesystems where hard links are unsupported.
+/// cannot slip between an existence check and `rename(2)` / `MoveFileExW`. If hard links are
+/// unavailable, uses an atomic no-replace rename where supported and fails closed elsewhere.
 pub(crate) fn move_file_checked(
     src: &Path,
     dst: &Path,
@@ -78,15 +78,31 @@ pub(crate) fn move_file_checked(
         Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
             Err(EngineError::InvalidInput(exists_msg()))
         }
-        Err(e) if is_hard_link_unsupported(&e) => match std::fs::symlink_metadata(dst) {
-            Ok(_) => Err(EngineError::InvalidInput(exists_msg())),
-            Err(meta_err) if meta_err.kind() == std::io::ErrorKind::NotFound => {
-                std::fs::rename(src, dst).map_err(|re| EngineError::from_io_with_path(&dst_str, re))
+        Err(e) if is_hard_link_unsupported(&e) => match rename_noreplace(src, dst) {
+            Ok(()) => Ok(()),
+            Err(re) if re.kind() == std::io::ErrorKind::AlreadyExists => {
+                Err(EngineError::InvalidInput(exists_msg()))
             }
-            Err(meta_err) => Err(EngineError::from_io_with_path(&dst_str, meta_err)),
+            Err(re) => Err(EngineError::from_io_with_path(&dst_str, re)),
         },
         Err(e) => Err(EngineError::from_io_with_path(&dst_str, e)),
     }
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn rename_noreplace(src: &Path, dst: &Path) -> std::io::Result<()> {
+    use rustix::fs::{RenameFlags, renameat_with};
+
+    let cwd = File::open(".")?;
+    Ok(renameat_with(&cwd, src, &cwd, dst, RenameFlags::NOREPLACE)?)
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+fn rename_noreplace(_src: &Path, _dst: &Path) -> std::io::Result<()> {
+    Err(std::io::Error::new(
+        std::io::ErrorKind::Unsupported,
+        "atomic no-replace rename is unavailable on this platform",
+    ))
 }
 
 fn is_hard_link_unsupported(err: &std::io::Error) -> bool {
@@ -317,6 +333,42 @@ mod tests {
         std::fs::write(&path, b"replaced").expect("replace original path");
         let checksum = stream_md5_hex(file, path, 8).await.expect("hash source");
         assert_eq!(checksum, format!("{:x}", md5::compute(b"original")));
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn rename_noreplace_is_atomic_under_concurrency() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let dst = dir.path().join("dest.bin");
+        let successes = AtomicUsize::new(0);
+        std::thread::scope(|scope| {
+            let handles: Vec<_> = (0..8)
+                .map(|index| {
+                    let src = dir.path().join(format!("src-{index}.bin"));
+                    std::fs::write(&src, format!("payload-{index}")).expect("write src");
+                    let dst = &dst;
+                    let successes = &successes;
+                    scope.spawn(move || {
+                        if rename_noreplace(&src, dst).is_ok() {
+                            successes.fetch_add(1, Ordering::Relaxed);
+                        }
+                    })
+                })
+                .collect();
+            for handle in handles {
+                handle.join().expect("rename thread");
+            }
+        });
+        assert_eq!(successes.load(Ordering::Relaxed), 1);
+        assert!(dst.is_file());
+        assert_eq!(
+            (0..8)
+                .filter(|index| dir.path().join(format!("src-{index}.bin")).exists())
+                .count(),
+            7
+        );
     }
 
     #[test]
