@@ -72,6 +72,69 @@ impl Drop for PendingCleanupGuard {
     }
 }
 
+async fn finish_takeout_after_cancel(backend: Arc<dyn MtprotoBackend>, id: TakeoutSessionId) {
+    if let Err(err) = backend.finish_takeout(id, false).await {
+        tracing::warn!(takeout_id = id.0, error = %err, "failed to finish canceled takeout init");
+    }
+}
+
+async fn finish_canceled_takeout_init(
+    backend: Arc<dyn MtprotoBackend>,
+    init: JoinHandle<Result<TakeoutSessionId, ProtocolError>>,
+) {
+    match init.await {
+        Ok(Ok(id)) => finish_takeout_after_cancel(backend, id).await,
+        Ok(Err(err)) => {
+            tracing::warn!(error = %err, "takeout init failed after cancellation");
+        }
+        Err(err) => {
+            tracing::warn!(error = %err, "takeout init task failed after cancellation");
+        }
+    }
+}
+
+struct InflightTakeoutInit {
+    task: Option<JoinHandle<Result<TakeoutSessionId, ProtocolError>>>,
+    backend: Arc<dyn MtprotoBackend>,
+    cleanup_task: Arc<StdMutex<Vec<JoinHandle<()>>>>,
+    rt: tokio::runtime::Handle,
+}
+
+impl InflightTakeoutInit {
+    fn new(
+        backend: Arc<dyn MtprotoBackend>,
+        config: TakeoutConfig,
+        cleanup_task: Arc<StdMutex<Vec<JoinHandle<()>>>>,
+        rt: tokio::runtime::Handle,
+    ) -> Self {
+        let task_backend = Arc::clone(&backend);
+        Self {
+            task: Some(tokio::spawn(async move {
+                task_backend.init_takeout(&config).await
+            })),
+            backend,
+            cleanup_task,
+            rt,
+        }
+    }
+}
+
+impl Drop for InflightTakeoutInit {
+    fn drop(&mut self) {
+        let Some(task) = self.task.take() else {
+            return;
+        };
+        let backend = Arc::clone(&self.backend);
+        let handle = self.rt.spawn(async move {
+            finish_canceled_takeout_init(backend, task).await;
+        });
+        self.cleanup_task
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .push(handle);
+    }
+}
+
 /// RAII lease on an active Telegram takeout session.
 ///
 /// If dropped without calling [`TakeoutLease::finish`], `Drop` spawns an async cleanup
@@ -251,12 +314,31 @@ impl TakeoutManager {
                     PendingCleanupGuard::new(Arc::clone(&self.cleanup_task), pending_cleanups);
                 cleanup_guard.drain(Some(cancel)).await?;
 
+                let mut init = InflightTakeoutInit::new(
+                    Arc::clone(&self.backend),
+                    self.config.clone(),
+                    Arc::clone(&self.cleanup_task),
+                    rt.clone(),
+                );
                 let init_res = tokio::select! {
-                    r = self.backend.init_takeout(&self.config) => r,
+                    r = init.task.as_mut().expect("takeout init task missing") => r,
                     () = cancel.cancelled() => return Err(EngineError::Canceled),
                 };
+                init.task = None;
+                let init_res = init_res.map_err(|err| {
+                    EngineError::Protocol(format!("takeout initialization task failed: {err}"))
+                })?;
                 match init_res {
                     Ok(id) => {
+                        if cancel.is_cancelled() {
+                            let backend = Arc::clone(&self.backend);
+                            let handle = tokio::spawn(finish_takeout_after_cancel(backend, id));
+                            self.cleanup_task
+                                .lock()
+                                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                                .push(handle);
+                            return Err(EngineError::Canceled);
+                        }
                         let active_users = Arc::new(AtomicUsize::new(1));
                         let finished = Arc::new(AtomicBool::new(false));
                         guard.id = Some(id);
@@ -351,6 +433,130 @@ impl TakeoutManager {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use tdl_testkit::InMemHooks;
+
+    struct CanceledInitHooks {
+        started: tokio::sync::Notify,
+        release: tokio::sync::Notify,
+        finished: tokio::sync::Notify,
+        init_calls: AtomicUsize,
+        finish_calls: AtomicUsize,
+    }
+
+    #[async_trait::async_trait]
+    impl InMemHooks for CanceledInitHooks {
+        async fn on_init_takeout(
+            &self,
+            _config: &TakeoutConfig,
+        ) -> Option<Result<TakeoutSessionId, ProtocolError>> {
+            self.init_calls.fetch_add(1, Ordering::Relaxed);
+            self.started.notify_one();
+            self.release.notified().await;
+            Some(Ok(TakeoutSessionId(77)))
+        }
+
+        async fn on_finish_takeout(
+            &self,
+            id: TakeoutSessionId,
+            success: bool,
+        ) -> Option<Result<(), ProtocolError>> {
+            assert_eq!(id, TakeoutSessionId(77));
+            assert!(!success);
+            self.finish_calls.fetch_add(1, Ordering::Relaxed);
+            self.finished.notify_one();
+            Some(Ok(()))
+        }
+    }
+
+    #[tokio::test]
+    async fn canceling_inflight_takeout_init_finishes_the_created_session() {
+        let hooks = Arc::new(CanceledInitHooks {
+            started: tokio::sync::Notify::new(),
+            release: tokio::sync::Notify::new(),
+            finished: tokio::sync::Notify::new(),
+            init_calls: AtomicUsize::new(0),
+            finish_calls: AtomicUsize::new(0),
+        });
+        let manager = TakeoutManager::new(
+            Arc::new(tdl_testkit::InMemBackend::with_hooks(0, hooks.clone()))
+                as Arc<dyn MtprotoBackend>,
+            TakeoutConfig::default(),
+            EngineEventBus::new(32, Duration::ZERO),
+        );
+        let cancel = CancelToken::new();
+        let mut acquire = Box::pin(manager.acquire(&cancel));
+        tokio::time::timeout(Duration::from_secs(1), async {
+            tokio::select! {
+                _ = hooks.started.notified() => {}
+                res = acquire.as_mut() => panic!("acquire finished before init started: {res:?}"),
+            }
+        })
+        .await
+        .expect("init must start");
+
+        cancel.cancel();
+        let err = tokio::time::timeout(Duration::from_secs(1), acquire.as_mut())
+            .await
+            .expect("canceled acquire must return promptly")
+            .expect_err("acquire canceled");
+        assert!(err.is_canceled());
+        assert_eq!(hooks.init_calls.load(Ordering::Relaxed), 1);
+        assert_eq!(hooks.finish_calls.load(Ordering::Relaxed), 0);
+
+        hooks.release.notify_one();
+        tokio::time::timeout(Duration::from_secs(1), hooks.finished.notified())
+            .await
+            .expect("late init result must be finished");
+        assert_eq!(hooks.finish_calls.load(Ordering::Relaxed), 1);
+        manager
+            .finish(true)
+            .await
+            .expect("drain canceled init cleanup");
+        assert!(manager.slot.lock().await.id.is_none());
+    }
+
+    #[tokio::test]
+    async fn dropping_inflight_takeout_init_finishes_the_created_session() {
+        let hooks = Arc::new(CanceledInitHooks {
+            started: tokio::sync::Notify::new(),
+            release: tokio::sync::Notify::new(),
+            finished: tokio::sync::Notify::new(),
+            init_calls: AtomicUsize::new(0),
+            finish_calls: AtomicUsize::new(0),
+        });
+        let manager = TakeoutManager::new(
+            Arc::new(tdl_testkit::InMemBackend::with_hooks(0, hooks.clone()))
+                as Arc<dyn MtprotoBackend>,
+            TakeoutConfig::default(),
+            EngineEventBus::new(32, Duration::ZERO),
+        );
+        let cancel = CancelToken::new();
+        let mut acquire = Box::pin(manager.acquire(&cancel));
+        tokio::time::timeout(Duration::from_secs(1), async {
+            tokio::select! {
+                _ = hooks.started.notified() => {}
+                res = acquire.as_mut() => panic!("acquire finished before init started: {res:?}"),
+            }
+        })
+        .await
+        .expect("init must start");
+
+        assert!(
+            tokio::time::timeout(Duration::from_millis(20), acquire.as_mut())
+                .await
+                .is_err()
+        );
+        drop(acquire);
+        hooks.release.notify_one();
+        tokio::time::timeout(Duration::from_secs(1), hooks.finished.notified())
+            .await
+            .expect("dropped acquire must finish late init result");
+        assert_eq!(hooks.finish_calls.load(Ordering::Relaxed), 1);
+        manager
+            .finish(true)
+            .await
+            .expect("drain dropped init cleanup");
+    }
 
     #[tokio::test]
     async fn queued_takeout_acquire_returns_when_canceled() {

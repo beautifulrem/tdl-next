@@ -121,6 +121,14 @@ pub trait InMemHooks: Send + Sync {
         None
     }
 
+    async fn on_finish_takeout(
+        &self,
+        _id: TakeoutSessionId,
+        _success: bool,
+    ) -> Option<Result<(), ProtocolError>> {
+        None
+    }
+
     async fn on_acquire_lane(&self, _dc_id: i32) -> Option<Result<LaneLease, ProtocolError>> {
         None
     }
@@ -487,9 +495,14 @@ impl MtprotoBackend for InMemBackend {
 
     async fn finish_takeout(
         &self,
-        _id: TakeoutSessionId,
-        _success: bool,
+        id: TakeoutSessionId,
+        success: bool,
     ) -> Result<(), ProtocolError> {
+        if let Some(hooks) = &self.hooks
+            && let Some(res) = hooks.on_finish_takeout(id, success).await
+        {
+            return res;
+        }
         Ok(())
     }
 
