@@ -44,11 +44,35 @@ struct CdnSenderPool {
     senders: HashMap<CdnSenderPoolKey, Vec<PooledCdnSender>>,
 }
 
-struct CheckedOutSender {
-    sender: CdnSender,
+struct CheckedOutSender<'a> {
+    client: &'a CdnClient,
+    pool_key: CdnSenderPoolKey,
+    sender: Option<CdnSender>,
     key_gen: u64,
     pool_epoch: u64,
     initialized: bool,
+    recycle: bool,
+}
+
+impl CheckedOutSender<'_> {
+    fn sender_mut(&mut self) -> &mut CdnSender {
+        self.sender.as_mut().expect("checked-out sender missing")
+    }
+}
+
+impl Drop for CheckedOutSender<'_> {
+    fn drop(&mut self) {
+        if self.recycle
+            && let Some(sender) = self.sender.take()
+        {
+            self.client.return_cdn_sender_sync(
+                self.pool_key,
+                self.key_gen,
+                self.pool_epoch,
+                sender,
+            );
+        }
+    }
 }
 
 enum CdnInvokeFailure {
@@ -181,7 +205,7 @@ impl CdnClient {
     }
 
     async fn invalidate_cdn_auth_key(&self, dc_id: i32, failed_gen: u64) {
-        // Hold `cdn_auth_keys` write lock across sender eviction so `return_cdn_sender`
+        // Hold `cdn_auth_keys` write lock across sender eviction so `return_cdn_sender_sync`
         // (which holds the read lock) cannot re-insert a stale-generation sender.
         let mut keys = self.cdn_auth_keys.write().await;
         if keys
@@ -333,14 +357,16 @@ impl CdnClient {
             .map_err(CdnInvokeFailure::Invocation)
     }
 
-    async fn return_cdn_sender(
+    fn return_cdn_sender_sync(
         &self,
         pool_key: CdnSenderPoolKey,
         generation: u64,
         pool_epoch: u64,
         sender: CdnSender,
     ) {
-        let keys = self.cdn_auth_keys.read().await;
+        let Ok(keys) = self.cdn_auth_keys.try_read() else {
+            return;
+        };
         if keys
             .get(&pool_key.0)
             .is_none_or(|entry| entry.generation != generation)
@@ -410,7 +436,7 @@ impl CdnFetchCtx<'_> {
     async fn checkout_sender(
         &self,
         force_fresh: &mut bool,
-    ) -> Result<CheckedOutSender, ProtocolError> {
+    ) -> Result<CheckedOutSender<'_>, ProtocolError> {
         let (pooled, pool_epoch, proxy_url) = {
             let mut pool = self.client.lock_senders();
             self.client.ensure_open()?;
@@ -426,10 +452,13 @@ impl CdnFetchCtx<'_> {
         };
         if let Some(pooled) = pooled {
             return Ok(CheckedOutSender {
-                sender: pooled.sender,
+                client: self.client,
+                pool_key: self.pool_key,
+                sender: Some(pooled.sender),
                 key_gen: pooled.generation,
                 pool_epoch,
                 initialized: true,
+                recycle: true,
             });
         }
 
@@ -457,10 +486,13 @@ impl CdnFetchCtx<'_> {
             })?
             .map_err(|e| ProtocolError::TransientDisconnect(e.to_string()))?;
         Ok(CheckedOutSender {
-            sender,
+            client: self.client,
+            pool_key: self.pool_key,
+            sender: Some(sender),
             key_gen: cached_key.generation,
             pool_epoch,
             initialized: false,
+            recycle: false,
         })
     }
 
@@ -515,7 +547,7 @@ impl CdnFetchCtx<'_> {
 
     async fn fetch_subchunks(
         &self,
-        checked_out: &mut CheckedOutSender,
+        checked_out: &mut CheckedOutSender<'_>,
         subchunks: &[(u64, i32)],
         attempt: usize,
         hashes: &mut Arc<Vec<FileHashEntry>>,
@@ -526,17 +558,15 @@ impl CdnFetchCtx<'_> {
         let mut full_plaintext = Vec::new();
 
         for &(sub_offset, sub_limit) in subchunks {
+            checked_out.recycle = false;
+            let initialized = checked_out.initialized;
             let cdn_resp = match self
-                .invoke_get_cdn_file(
-                    &mut checked_out.sender,
-                    checked_out.initialized,
-                    sub_offset,
-                    sub_limit,
-                )
+                .invoke_get_cdn_file(checked_out.sender_mut(), initialized, sub_offset, sub_limit)
                 .await?
             {
                 Ok(resp) => {
                     checked_out.initialized = true;
+                    checked_out.recycle = true;
                     resp
                 }
                 Err(err) if is_cdn_404(&err) => {
@@ -648,7 +678,7 @@ impl CdnFetchCtx<'_> {
             };
 
             let mut checked_out = self.checkout_sender(&mut force_fresh).await?;
-            let (plaintext_opt, keep_sender) = self
+            let (plaintext_opt, _keep_sender) = self
                 .fetch_subchunks(
                     &mut checked_out,
                     &subchunks,
@@ -657,17 +687,8 @@ impl CdnFetchCtx<'_> {
                     &mut force_fresh,
                 )
                 .await?;
+            drop(checked_out);
 
-            if checked_out.initialized && keep_sender {
-                self.client
-                    .return_cdn_sender(
-                        self.pool_key,
-                        checked_out.key_gen,
-                        checked_out.pool_epoch,
-                        checked_out.sender,
-                    )
-                    .await;
-            }
             if let Some(full_plaintext) = plaintext_opt {
                 return verify_and_slice_chunk(
                     full_plaintext,
@@ -826,9 +847,7 @@ mod tests {
             .await;
         let sender_gen1_a = dummy_sender(addr, 1).await;
         let sender_gen1_b = dummy_sender(addr, 1).await;
-        client
-            .return_cdn_sender(pool_key, gen1.generation, epoch0, sender_gen1_a)
-            .await;
+        client.return_cdn_sender_sync(pool_key, gen1.generation, epoch0, sender_gen1_a);
 
         // A concurrent worker refreshes the DC auth key to gen2 and pools a gen2 sender.
         let gen2 = client
@@ -836,9 +855,7 @@ mod tests {
             .await;
         assert_ne!(gen1.generation, gen2.generation);
         let sender_gen2 = dummy_sender(addr, 2).await;
-        client
-            .return_cdn_sender(pool_key, gen2.generation, epoch0, sender_gen2)
-            .await;
+        client.return_cdn_sender_sync(pool_key, gen2.generation, epoch0, sender_gen2);
 
         // Late -404 from an in-flight gen1 request must NOT wipe gen2's key or sender.
         client.invalidate_cdn_auth_key(dc_id, gen1.generation).await;
@@ -860,9 +877,7 @@ mod tests {
         }
 
         // Returning another in-flight gen1 sender after rotation must be ignored.
-        client
-            .return_cdn_sender(pool_key, gen1.generation, epoch0, sender_gen1_b)
-            .await;
+        client.return_cdn_sender_sync(pool_key, gen1.generation, epoch0, sender_gen1_b);
         assert_eq!(
             client.lock_senders().senders.get(&pool_key).map(Vec::len),
             Some(1)
@@ -879,9 +894,7 @@ mod tests {
             assert_eq!(pool.epoch, epoch0 + 1);
         }
         let stale_epoch_sender = dummy_sender(addr, 2).await;
-        client
-            .return_cdn_sender(pool_key, gen2.generation, epoch0, stale_epoch_sender)
-            .await;
+        client.return_cdn_sender_sync(pool_key, gen2.generation, epoch0, stale_epoch_sender);
         assert!(
             !client.lock_senders().senders.contains_key(&pool_key),
             "stale-epoch sender must not be re-pooled after set_proxy_url"
@@ -895,6 +908,63 @@ mod tests {
         // Shutdown rejects subsequent CDN fetches without dialing.
         client.shutdown();
         assert!(client.ensure_open().is_err());
+
+        let _conns = accept_task.await.expect("accept task");
+    }
+
+    #[tokio::test]
+    async fn checked_out_sender_drop_recycles_only_after_success() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind loopback listener");
+        let addr = listener.local_addr().expect("local addr");
+        let accept_task = tokio::spawn(async move {
+            let mut conns = Vec::new();
+            for _ in 0..2 {
+                if let Ok((stream, _)) = listener.accept().await {
+                    conns.push(stream);
+                }
+            }
+            conns
+        });
+
+        let client = CdnClient::new(12345, None, Some(Duration::from_secs(5)), None);
+        let dc_id = 204;
+        let pool_key: CdnSenderPoolKey = (dc_id, addr);
+        let epoch = client.lock_senders().epoch;
+        let auth = client
+            .store_auth_key(dc_id, Zeroizing::new([7u8; 256]))
+            .await;
+
+        let recycled = dummy_sender(addr, 7).await;
+        drop(CheckedOutSender {
+            client: &client,
+            pool_key,
+            sender: Some(recycled),
+            key_gen: auth.generation,
+            pool_epoch: epoch,
+            initialized: true,
+            recycle: true,
+        });
+        assert_eq!(
+            client.lock_senders().senders.get(&pool_key).map(Vec::len),
+            Some(1)
+        );
+
+        let discarded = dummy_sender(addr, 7).await;
+        drop(CheckedOutSender {
+            client: &client,
+            pool_key,
+            sender: Some(discarded),
+            key_gen: auth.generation,
+            pool_epoch: epoch,
+            initialized: true,
+            recycle: false,
+        });
+        assert_eq!(
+            client.lock_senders().senders.get(&pool_key).map(Vec::len),
+            Some(1)
+        );
 
         let _conns = accept_task.await.expect("accept task");
     }
