@@ -5,6 +5,7 @@
 //! The notice itself is drawn from that file, so showing it costs no network round trip.
 //! A version the user turned down is remembered and never offered again; a newer one is.
 
+use std::fs::File;
 use std::io::{Read as _, Write as _};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -147,13 +148,28 @@ impl NoticeState {
         Ok(())
     }
 
-    /// Reloads `path`, applies `change`, and saves; every I/O error is ignored, since a
-    /// notice is never worth failing a command over.
+    /// Reloads `path`, applies `change`, and saves under a cross-process lock; every I/O error
+    /// is ignored, since a notice is never worth failing a command over.
     pub fn update(path: &Path, change: impl FnOnce(&mut Self)) -> Self {
         let mut state = Self::load(path);
-        change(&mut state);
-        let _ = state.save(path);
+        match lock_notice(path) {
+            Ok(lock) if lock.lock().is_ok() => {
+                state = Self::load(path);
+                change(&mut state);
+                let _ = state.save(path);
+            }
+            _ => change(&mut state),
+        }
         state
+    }
+
+    fn update_result(path: &Path, change: impl FnOnce(&mut Self)) -> std::io::Result<Self> {
+        let lock = lock_notice(path)?;
+        lock.lock()?;
+        let mut state = Self::load(path);
+        change(&mut state);
+        state.save(path)?;
+        Ok(state)
     }
 
     /// Whether GitHub should be asked again at `now` (Unix seconds).
@@ -184,6 +200,11 @@ impl NoticeState {
             latest: super::strip_v_prefix(latest).to_string(),
         })
     }
+}
+
+fn lock_notice(path: &Path) -> std::io::Result<File> {
+    let lock_path = path.with_extension("lock");
+    tdl_storage::open_secure_rw(&lock_path).map_err(|err| std::io::Error::other(err.to_string()))
 }
 
 /// Seconds from `then` to `now`; a `then` in the future (a clock moved back) counts as long ago.
@@ -416,10 +437,8 @@ impl UpdateNotifier {
     pub fn set_enabled(&self, enabled: bool) -> Result<(), EngineError> {
         tdl_storage::ensure_secure_dir(&self.app.data_dir)?;
         tdl_storage::validate_file_target_path(&self.state_path)?;
-        let mut state = self.state();
-        state.disabled = !enabled;
-        state
-            .save(&self.state_path)
+        NoticeState::update_result(&self.state_path, |state| state.disabled = !enabled)
+            .map(|_| ())
             .map_err(|e| EngineError::from_io_with_path(self.state_path.display().to_string(), e))
     }
 }
@@ -630,6 +649,66 @@ mod tests {
         assert!(!container.applies());
         assert!(container.pending().is_none());
         assert!(!container.check_due());
+    }
+
+    #[test]
+    fn concurrent_notice_updates_preserve_all_fields() {
+        const CHILD_ENV: &str = "TDLN_NOTICE_LOCK_TEST_CHILD";
+        const PATH_ENV: &str = "TDLN_NOTICE_LOCK_TEST_PATH";
+        const GATE_ENV: &str = "TDLN_NOTICE_LOCK_TEST_GATE";
+        if let Ok(mode) = std::env::var(CHILD_ENV) {
+            let path = PathBuf::from(std::env::var_os(PATH_ENV).expect("child path"));
+            let gate = PathBuf::from(std::env::var_os(GATE_ENV).expect("child gate"));
+            let deadline = std::time::Instant::now() + Duration::from_secs(5);
+            while !gate.exists() {
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "timed out waiting for gate"
+                );
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            for _ in 0..10 {
+                NoticeState::update_result(&path, |state| {
+                    if mode == "disable" {
+                        state.disabled = true;
+                    } else {
+                        state.skipped = Some("0.1.7".to_string());
+                    }
+                })
+                .expect("child notice update");
+            }
+            return;
+        }
+
+        let tmp = tempfile::tempdir().expect("tempdir");
+        for round in 0..5 {
+            let path = tmp.path().join(format!("notice-{round}.json"));
+            let gate = tmp.path().join(format!("gate-{round}"));
+            let children: Vec<_> = ["disable", "skip"]
+                .into_iter()
+                .map(|mode| {
+                    std::process::Command::new(std::env::current_exe().expect("test binary"))
+                        .args([
+                            "--exact",
+                            "services::update::notice::tests::concurrent_notice_updates_preserve_all_fields",
+                        ])
+                        .env(CHILD_ENV, mode)
+                        .env(PATH_ENV, &path)
+                        .env(GATE_ENV, &gate)
+                        .stdout(std::process::Stdio::null())
+                        .stderr(std::process::Stdio::null())
+                        .spawn()
+                        .expect("spawn notice updater")
+                })
+                .collect();
+            std::fs::write(&gate, b"go").expect("open gate");
+            for mut child in children {
+                assert!(child.wait().expect("wait notice updater").success());
+            }
+            let state = NoticeState::load(&path);
+            assert!(state.disabled, "disabled update was lost in round {round}");
+            assert_eq!(state.skipped.as_deref(), Some("0.1.7"));
+        }
     }
 
     #[cfg(unix)]
