@@ -155,12 +155,16 @@ pub(crate) async fn acquire_destination_lock(
     final_path: &Path,
     cancel: &CancelToken,
 ) -> Result<File, EngineError> {
-    let parent = final_path
-        .parent()
-        .filter(|p| !p.as_os_str().is_empty())
-        .unwrap_or_else(|| Path::new("."));
+    let user = std::env::var_os("USER")
+        .or_else(|| std::env::var_os("USERNAME"))
+        .unwrap_or_default();
+    let scope = tdl_protocol::encode_hex_lower(&Sha256::digest(user.as_encoded_bytes()));
+    let lock_dir = std::env::temp_dir()
+        .join("tdl-next-locks")
+        .join(&scope[..16]);
+    tdl_storage::ensure_secure_dir(&lock_dir)?;
     let digest = Sha256::digest(final_path.as_os_str().as_encoded_bytes());
-    let lock_path = parent.join(format!(
+    let lock_path = lock_dir.join(format!(
         ".tdln-{}.lock",
         tdl_protocol::encode_hex_lower(&digest)
     ));
