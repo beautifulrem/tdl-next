@@ -559,12 +559,12 @@ impl TransferKernel {
             .await?;
         let bytes_done = shared.bytes_done.fetch_add(len as u64, Ordering::Relaxed) + len as u64;
         let done_chunks = shared.chunks_done.fetch_add(1, Ordering::Relaxed) + 1;
-        let state = *shared.task_state.lock().await;
+        let state_guard = shared.task_state.lock().await;
         self.emit_progress(ProgressParams {
             task_id: shared.task_id,
             namespace: &shared.namespace,
             kind: TransferKind::Upload,
-            state,
+            state: *state_guard,
             bytes_done,
             resumed_bytes: shared.resumed_bytes,
             total_bytes: shared.total_size,

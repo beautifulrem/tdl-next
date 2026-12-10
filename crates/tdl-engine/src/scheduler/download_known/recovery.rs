@@ -222,16 +222,16 @@ impl TransferKernel {
         &self,
         shared: &DownloadSharedState,
         bytes_done: u64,
-        state: TransferState,
         force: bool,
     ) {
         let total_bytes = shared.total_size.load(Ordering::Acquire);
         let dc_id = shared.endpoint.effective_dc().await;
+        let state_guard = shared.task_state.lock().await;
         self.emit_progress(ProgressParams {
             task_id: shared.task_id,
             namespace: &shared.namespace,
             kind: TransferKind::Download,
-            state,
+            state: *state_guard,
             bytes_done,
             resumed_bytes: shared.resumed_bytes.load(Ordering::Acquire),
             total_bytes,
