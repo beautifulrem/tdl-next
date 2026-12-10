@@ -104,7 +104,11 @@ impl TuiApp {
         self.set_status(false, status);
     }
 
-    pub(super) fn apply_auth_completed(&mut self, info: AuthSessionInfo) {
+    pub(super) fn apply_auth_completed(&mut self, req_id: u64, info: AuthSessionInfo) {
+        if !self.is_auth_reply_current(req_id) {
+            return;
+        }
+        self.settle_auth_req(req_id);
         self.finish_active_auth(
             &info.namespace,
             &format!(
@@ -131,7 +135,11 @@ impl TuiApp {
         }
     }
 
-    pub(super) fn apply_tdata_imported(&mut self, outcome: TdataImportOutcome) {
+    pub(super) fn apply_tdata_imported(&mut self, req_id: u64, outcome: TdataImportOutcome) {
+        if !self.is_auth_reply_current(req_id) {
+            return;
+        }
+        self.settle_auth_req(req_id);
         self.finish_active_auth(
             &outcome.session.namespace,
             &format!(
@@ -145,6 +153,10 @@ impl TuiApp {
     pub(super) fn apply_qr_step(&mut self, req_id: u64, step: QrStepOutcome) {
         match step {
             QrStepOutcome::Success(info) => {
+                if !self.is_auth_reply_current(req_id) {
+                    return;
+                }
+                self.settle_auth_req(req_id);
                 self.finish_active_auth(
                     &info.namespace,
                     &format!(

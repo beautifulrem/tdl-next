@@ -1033,6 +1033,43 @@ mod tests {
         assert!(app.auth_pending());
         assert!(app.status.is_none());
 
+        let stale_info = tdl_engine::AuthSessionInfo {
+            namespace: Namespace::default(),
+            user_id: 999,
+            username: None,
+            first_name: None,
+            last_name: None,
+            is_bot: false,
+            home_dc: 2,
+        };
+        app.apply_worker_update(WorkerUpdate::AuthCompleted {
+            req_id: stale_id,
+            info: stale_info.clone(),
+        });
+        assert!(app.auth_pending());
+        assert!(app.status.is_none());
+
+        app.apply_worker_update(WorkerUpdate::AuthQrStep {
+            namespace: Namespace::default(),
+            req_id: stale_id,
+            step: tdl_engine::QrStepOutcome::Success(stale_info.clone()),
+        });
+        assert!(app.auth_pending());
+        assert!(app.status.is_none());
+
+        app.apply_worker_update(WorkerUpdate::TdataImported {
+            req_id: stale_id,
+            outcome: tdl_engine::TdataImportOutcome {
+                tdata_dir: std::path::PathBuf::from("/tmp/stale-tdata"),
+                account_index: 0,
+                file_key: "stale-key".to_string(),
+                desktop_logged_out: false,
+                session: stale_info,
+            },
+        });
+        assert!(app.auth_pending());
+        assert!(app.status.is_none());
+
         // Matching reply settles the active request.
         app.apply_worker_update(WorkerUpdate::AuthQrStep {
             namespace: Namespace::default(),

@@ -409,11 +409,13 @@ impl TuiApp {
                 self.apply_auth_password_required(req_id, challenge);
             }
             WorkerUpdate::AuthQrStep { req_id, step, .. } => self.apply_qr_step(req_id, step),
-            WorkerUpdate::AuthCompleted(info) => self.apply_auth_completed(info),
+            WorkerUpdate::AuthCompleted { req_id, info } => self.apply_auth_completed(req_id, info),
             WorkerUpdate::TdataInspected {
                 req_id, inspection, ..
             } => self.apply_tdata_inspected(req_id, inspection),
-            WorkerUpdate::TdataImported(outcome) => self.apply_tdata_imported(outcome),
+            WorkerUpdate::TdataImported { req_id, outcome } => {
+                self.apply_tdata_imported(req_id, outcome)
+            }
             WorkerUpdate::EngineSnapshot(snap) => self.apply_engine_snapshot(*snap),
             WorkerUpdate::TasksLoaded { tasks, .. } => {
                 self.apply_tasks_loaded_at(tasks, Instant::now());
@@ -1679,8 +1681,10 @@ mod tests {
 
         // Re-mark chat loading, then deliver TdataImported and verify loading is cleared.
         app.dialogs[0].loading = true;
-        app.apply_worker_update(WorkerUpdate::TdataImported(
-            tdl_engine::TdataImportOutcome {
+        app.auth_req = Some(1);
+        app.apply_worker_update(WorkerUpdate::TdataImported {
+            req_id: 1,
+            outcome: tdl_engine::TdataImportOutcome {
                 tdata_dir: std::path::PathBuf::from("/tmp/tdata"),
                 account_index: 0,
                 file_key: "key".to_string(),
@@ -1695,7 +1699,7 @@ mod tests {
                     home_dc: 2,
                 },
             },
-        ));
+        });
         assert!(!app.dialogs[0].loading);
     }
 

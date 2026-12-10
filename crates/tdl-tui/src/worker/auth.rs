@@ -38,7 +38,9 @@ impl Worker {
     ) {
         self.spawn(move |c| async move {
             match c.engine.login_code_complete(&token, &code).await {
-                Ok(tdl_engine::LoginStepOutcome::Success(info)) => signed_in(&c, info).await,
+                Ok(tdl_engine::LoginStepOutcome::Success(info)) => {
+                    signed_in(&c, req_id, info).await
+                }
                 Ok(tdl_engine::LoginStepOutcome::PasswordRequired(challenge)) => {
                     let namespace = c.ns.clone();
                     c.send(WorkerUpdate::AuthPasswordRequired {
@@ -61,7 +63,7 @@ impl Worker {
     ) {
         self.spawn(move |c| async move {
             match c.engine.login_password(&challenge, &password).await {
-                Ok(info) => signed_in(&c, info).await,
+                Ok(info) => signed_in(&c, req_id, info).await,
                 Err(err) => c.send(login_failed(&c, req_id, &err)).await,
             }
         });
@@ -182,7 +184,12 @@ impl Worker {
                     ControlFlow::Break(()) => return ControlFlow::Break(()),
                     ControlFlow::Continue(res) => res.err(),
                 };
-                self.ctx.send(WorkerUpdate::TdataImported(out)).await;
+                self.ctx
+                    .send(WorkerUpdate::TdataImported {
+                        req_id,
+                        outcome: out,
+                    })
+                    .await;
                 if let Some(err) = reconnect_err {
                     self.ctx
                         .banner(
@@ -286,8 +293,8 @@ impl Worker {
 }
 
 /// Publishes a finished sign-in, then loads the signed-in account's list and chats.
-async fn signed_in(c: &Ctx, info: AuthSessionInfo) {
-    c.send(WorkerUpdate::AuthCompleted(info)).await;
+async fn signed_in(c: &Ctx, req_id: u64, info: AuthSessionInfo) {
+    c.send(WorkerUpdate::AuthCompleted { req_id, info }).await;
     refresh_accounts(c).await;
     load_dialogs(c).await;
 }

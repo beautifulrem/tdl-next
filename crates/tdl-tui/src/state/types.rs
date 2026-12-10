@@ -395,13 +395,19 @@ pub enum WorkerUpdate {
         req_id: u64,
         step: QrStepOutcome,
     },
-    AuthCompleted(AuthSessionInfo),
+    AuthCompleted {
+        req_id: u64,
+        info: AuthSessionInfo,
+    },
     TdataInspected {
         namespace: Namespace,
         req_id: u64,
         inspection: TdataInspection,
     },
-    TdataImported(TdataImportOutcome),
+    TdataImported {
+        req_id: u64,
+        outcome: TdataImportOutcome,
+    },
     LoggedOut(LogoutSummary),
     LogoutFailed {
         namespace: Namespace,
@@ -443,11 +449,11 @@ impl WorkerUpdate {
             | Self::TdataInspected { namespace, .. }
             | Self::LogoutFailed { namespace, .. } => Some(namespace),
             Self::NamespaceSwitchFailed { requested, .. } => Some(requested),
+            Self::AuthCompleted { info, .. } => Some(&info.namespace),
+            Self::TdataImported { outcome, .. } => Some(&outcome.session.namespace),
             Self::EngineEvent(_)
             | Self::EngineSnapshot(_)
             | Self::AccountsLoaded { .. }
-            | Self::AuthCompleted(_)
-            | Self::TdataImported(_)
             | Self::LoggedOut(_)
             | Self::StatusBanner { .. }
             | Self::UpdateAvailable(_)
