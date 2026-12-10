@@ -110,6 +110,37 @@ async fn late_mark_chunk_done_on_deleted_task_never_poisons_writer_actor() {
 }
 
 #[tokio::test]
+async fn multiple_queued_chunk_updates_settle_overlay_ops() {
+    let tmp = tempdir().expect("tempdir");
+    let storage = StorageHandle::open(StorageOptions {
+        bitmap_flush_interval: Duration::from_secs(60),
+        bitmap_flush_batch_size: 64,
+        ..StorageOptions::in_data_dir(tmp.path())
+    })
+    .await
+    .expect("open");
+    let task = TransferTask::new(Namespace::default(), TransferKind::Download, 12_288, 100);
+    storage.upsert_task(&task).await.expect("upsert");
+
+    for offset in [0, 4096, 8192] {
+        storage
+            .mark_chunk_done(task.id, 12_288, offset, 4096, None, 200 + offset as i64)
+            .await
+            .expect("queue chunk update");
+    }
+    storage.flush().await.expect("flush queued updates");
+
+    assert_eq!(storage.metrics().pending_overlay_bitmaps, 0);
+    let bitmap = storage
+        .get_resume_bitmap(task.id)
+        .await
+        .expect("read bitmap")
+        .expect("bitmap exists");
+    assert_eq!(bitmap.completed_bytes(), 12_288);
+    storage.shutdown().await.expect("shutdown");
+}
+
+#[tokio::test]
 async fn concurrent_mark_chunk_done_and_reset_bitmap_always_converge() {
     let tmp = tempdir().expect("tempdir");
     let opts = StorageOptions {
