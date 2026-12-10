@@ -69,19 +69,22 @@ async fn collect_diagnostics(
 
     // Without a proxy, probe the home DC itself so an unreachable network is not
     // reported as healthy; behind a proxy the proxy probe below stands in for it.
-    let mtproto_target = match (app.mtproto_endpoint, &app.proxy) {
-        (Some(addr), _) => Some(addr),
-        (None, ProxyConfig::Direct) => {
-            let backend = engine.backend();
-            tokio::select! {
-                biased;
-                () = cancel.cancelled() => return Err(cancel_error(local_sig)),
-                res = backend.dc_options() => res
-                    .ok()
-                    .and_then(|table| table.primary_addr(backend.home_dc(), false)),
+    let mtproto_target = if matches!(&app.proxy, ProxyConfig::Direct) {
+        match app.mtproto_endpoint {
+            Some(addr) => Some(addr),
+            None => {
+                let backend = engine.backend();
+                tokio::select! {
+                    biased;
+                    () = cancel.cancelled() => return Err(cancel_error(local_sig)),
+                    res = backend.dc_options() => res
+                        .ok()
+                        .and_then(|table| table.primary_addr(backend.home_dc(), false)),
+                }
             }
         }
-        (None, _) => None,
+    } else {
+        None
     };
     let mtproto_probe = match mtproto_target {
         Some(addr) => Some(probe_tcp(&addr.to_string(), cancel, local_sig).await?),

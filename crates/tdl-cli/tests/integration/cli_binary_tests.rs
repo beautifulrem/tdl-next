@@ -633,6 +633,37 @@ fn doctor_strict_reflects_health_in_exit_code_while_keeping_output() {
 }
 
 #[test]
+fn doctor_proxy_mode_skips_direct_mtproto_probe() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind proxy listener");
+    let proxy_addr = listener.local_addr().expect("proxy addr");
+    let out = tdln_cmd()
+        .args([
+            "--proxy",
+            &format!("socks5://{proxy_addr}"),
+            "doctor",
+            "--strict",
+            "--json",
+        ])
+        .env("HOME", tmp.path())
+        .env("TDLN_DATA_DIR", tmp.path())
+        .env("TDLN_MTPROTO_ENDPOINT", "127.0.0.1:9")
+        .env("TDLN_NO_SYSTEM_PROXY", "1")
+        .env("TDLN_DISABLE_KEYRING", "1")
+        .output()
+        .expect("run tdln doctor through proxy");
+    drop(listener);
+    assert_eq!(out.status.code(), Some(0), "{out:?}");
+    let report: serde_json::Value = serde_json::from_slice(&out.stdout).expect("doctor json");
+    assert_eq!(report["healthy"], serde_json::Value::Bool(true));
+    assert!(report["network_probe"]["mtproto_endpoint"].is_null());
+    assert_eq!(
+        report["network_probe"]["proxy_endpoint"]["reachable"],
+        serde_json::Value::Bool(true)
+    );
+}
+
+#[test]
 fn backup_and_recover_accept_passphrase_from_env_and_hide_it_from_help() {
     let tmp = tempfile::tempdir().expect("tempdir");
     let src_dir = tmp.path().join("src");
