@@ -77,6 +77,12 @@ class TdlRunner:
 
     @staticmethod
     def _signal_group(proc: subprocess.Popen[bytes], sig: int) -> None:
+        if os.name != "posix":
+            if sig == signal.SIGKILL:
+                proc.kill()
+            else:
+                proc.terminate()
+            return
         try:
             os.killpg(proc.pid, sig)
         except ProcessLookupError:
@@ -169,7 +175,8 @@ class TdlRunner:
         allow_timeout: bool = False,
     ) -> CliResult:
         t0 = time.monotonic()
-        self._signal_group(proc, sig)
+        if proc.poll() is None:
+            self._signal_group(proc, sig)
 
         timed_out = False
         try:
@@ -200,7 +207,8 @@ class TdlRunner:
 
     def cleanup(self) -> None:
         for proc in list(self._spawned):
-            self._signal_group(proc, signal.SIGKILL)
+            if proc.poll() is None:
+                self._signal_group(proc, signal.SIGKILL)
             try:
                 proc.wait(timeout=3.0)
             except subprocess.TimeoutExpired:
