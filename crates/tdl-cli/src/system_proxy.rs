@@ -74,7 +74,9 @@ where
     let no_proxy = get_env("NO_PROXY")
         .filter(|v| !v.trim().is_empty())
         .or_else(|| get_env("no_proxy").filter(|v| !v.trim().is_empty()));
-    if no_proxy.is_some_and(|v| v.split(',').any(|p| p.trim() == "*")) {
+    // Target-aware bypass is not available in the MTProto transport. Fail closed for
+    // automatic detection so a standard NO_PROXY list can never leak bypass targets to a proxy.
+    if no_proxy.is_some_and(|v| v.split(',').any(|p| !p.trim().is_empty())) {
         return None;
     }
     for key in ENV_KEYS {
@@ -514,14 +516,14 @@ org.gnome.system.proxy.socks port 7891
     }
 
     #[test]
-    fn env_proxy_falls_back_across_unreachable_candidates_and_comma_no_proxy() {
+    fn env_proxy_falls_back_across_unreachable_candidates() {
         let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
         let port = listener.local_addr().expect("addr").port();
         let env = HashMap::from([
             ("ALL_PROXY", "127.0.0.1:1".to_string()),
             ("HTTPS_PROXY", format!("127.0.0.1:{port}")),
             ("NO_PROXY", "".to_string()),
-            ("no_proxy", "localhost".to_string()),
+            ("no_proxy", "".to_string()),
         ]);
         let found = detect(|k| env.get(k).cloned(), false).expect("fallback detected");
         assert_eq!(found.url.as_str(), format!("http://127.0.0.1:{port}"));
@@ -558,6 +560,23 @@ org.gnome.system.proxy.socks port 7891
             ("NO_PROXY", "*".to_string()),
         ]);
         assert_eq!(detect(|k| env.get(k).cloned(), false), None);
+    }
+
+    #[test]
+    fn no_proxy_entries_disable_automatic_detection() {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
+        let port = listener.local_addr().expect("addr").port();
+        for value in ["localhost", "example.com, 127.0.0.1", "*"] {
+            let env = HashMap::from([
+                ("ALL_PROXY", format!("socks5://127.0.0.1:{port}")),
+                ("NO_PROXY", value.to_string()),
+            ]);
+            assert_eq!(
+                detect(|k| env.get(k).cloned(), false),
+                None,
+                "NO_PROXY={value} must disable automatic proxy detection"
+            );
+        }
     }
 
     #[test]
