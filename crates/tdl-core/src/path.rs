@@ -1,8 +1,10 @@
 use cap_fs_ext::{FollowSymlinks, OpenOptions, OpenOptionsFollowExt, ambient_authority};
 use cap_std::fs::Dir;
+use std::fmt;
 use std::fs::File;
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use crate::error::CoreError;
 
@@ -188,12 +190,33 @@ fn truncate_utf8_preserving_ext(s: &str, max_bytes: usize) -> String {
 }
 
 /// Contained, symlink-free, TOCTOU-hardened output path anchored inside a canonical base directory.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone)]
 pub struct SafePath {
     canon_base: PathBuf,
     relative_path: PathBuf,
     resolved_path: PathBuf,
+    root: Arc<Dir>,
 }
+
+impl fmt::Debug for SafePath {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("SafePath")
+            .field("base_dir", &self.canon_base)
+            .field("relative_path", &self.relative_path)
+            .field("resolved_path", &self.resolved_path)
+            .finish_non_exhaustive()
+    }
+}
+
+impl PartialEq for SafePath {
+    fn eq(&self, other: &Self) -> bool {
+        self.canon_base == other.canon_base
+            && self.relative_path == other.relative_path
+            && self.resolved_path == other.resolved_path
+    }
+}
+
+impl Eq for SafePath {}
 
 impl SafePath {
     /// Resolves `rel_path` strictly inside existing directory `base_dir`.
@@ -232,6 +255,7 @@ impl SafePath {
             )));
         }
 
+        let root = Dir::open_ambient_dir(&canon_base, ambient_authority())?;
         let resolved_path = walk_and_verify_contained(&canon_base, segments)?;
         let mut clean_rel = PathBuf::new();
         for seg in segments {
@@ -242,6 +266,7 @@ impl SafePath {
             canon_base,
             relative_path: clean_rel,
             resolved_path,
+            root: Arc::new(root),
         })
     }
 
@@ -262,36 +287,33 @@ impl SafePath {
 
     /// Creates missing parent directories one segment at a time, verifying no symlink swaps.
     pub fn create_parent_dirs_checked(&self) -> Result<(), CoreError> {
-        let mut cur = self.canon_base.clone();
         let components: Vec<_> = self.relative_path.iter().collect();
-        if components.len() <= 1 {
-            return Ok(());
-        }
-        for seg in &components[..components.len() - 1] {
-            cur.push(seg);
-            match std::fs::symlink_metadata(&cur) {
+        let mut relative = PathBuf::new();
+        for seg in &components[..components.len().saturating_sub(1)] {
+            relative.push(seg);
+            match self.root.symlink_metadata(&relative) {
                 Ok(meta) => {
                     if meta.file_type().is_symlink() {
                         return Err(CoreError::UnsafePath(format!(
                             "parent directory '{}' is a symlink",
-                            cur.display()
+                            relative.display()
                         )));
                     }
                     if !meta.is_dir() {
                         return Err(CoreError::UnsafePath(format!(
                             "parent path '{}' exists and is not a directory",
-                            cur.display()
+                            relative.display()
                         )));
                     }
                 }
                 Err(e) if e.kind() == ErrorKind::NotFound => {
-                    if let Err(create_err) = std::fs::create_dir(&cur) {
+                    if let Err(create_err) = self.root.create_dir(&relative) {
                         if create_err.kind() == ErrorKind::AlreadyExists {
-                            let meta = std::fs::symlink_metadata(&cur)?;
+                            let meta = self.root.symlink_metadata(&relative)?;
                             if meta.file_type().is_symlink() || !meta.is_dir() {
                                 return Err(CoreError::UnsafePath(format!(
                                     "parent path '{}' raced with unsafe entry",
-                                    cur.display()
+                                    relative.display()
                                 )));
                             }
                         } else {
@@ -300,14 +322,6 @@ impl SafePath {
                     }
                 }
                 Err(e) => return Err(CoreError::Io(e.to_string())),
-            }
-            let canon_cur = std::fs::canonicalize(&cur)?;
-            if !canon_cur.starts_with(&self.canon_base) {
-                return Err(CoreError::UnsafePath(format!(
-                    "parent directory '{}' escaped base '{}'",
-                    canon_cur.display(),
-                    self.canon_base.display()
-                )));
             }
         }
         Ok(())
@@ -334,14 +348,16 @@ impl SafePath {
     }
 
     fn open_staged_new_verified(&self) -> Result<File, CoreError> {
-        let root = Dir::open_ambient_dir(&self.canon_base, ambient_authority())?;
         let mut options = OpenOptions::new();
         options
             .read(true)
             .write(true)
             .create_new(true)
             .follow(FollowSymlinks::No);
-        Ok(root.open_with(&self.relative_path, &options)?.into_std())
+        Ok(self
+            .root
+            .open_with(&self.relative_path, &options)?
+            .into_std())
     }
 }
 
@@ -639,6 +655,28 @@ mod tests {
         symlink(&outside, &parent).expect("swap parent for symlink");
 
         assert!(safe.open_staged_new_verified().is_err());
+        assert!(!outside.join("file.part").exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn staged_open_stays_on_original_root_after_base_swap() {
+        use std::os::unix::fs::symlink;
+
+        let tmp = tempdir().expect("tempdir");
+        let base = tmp.path().join("dl");
+        let saved = tmp.path().join("dl-original");
+        let outside = tmp.path().join("outside");
+        std::fs::create_dir_all(&base).expect("base");
+        std::fs::create_dir_all(&outside).expect("outside");
+        let safe = SafePath::resolve_contained(&base, Path::new("file.part")).expect("resolve");
+
+        std::fs::rename(&base, &saved).expect("rename base");
+        symlink(&outside, &base).expect("replace base with symlink");
+
+        safe.open_staged_new_verified()
+            .expect("create on original root");
+        assert!(saved.join("file.part").is_file());
         assert!(!outside.join("file.part").exists());
     }
 
