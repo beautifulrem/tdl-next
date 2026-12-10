@@ -1,4 +1,4 @@
-use std::collections::{HashMap, VecDeque};
+use std::collections::HashMap;
 use std::sync::{Arc, Mutex as StdMutex, PoisonError};
 
 use bytes::Bytes;
@@ -9,29 +9,37 @@ use tokio::sync::watch;
 type BlockKey = (i64, i32, u64);
 type InFlightReceiver = watch::Receiver<Option<Bytes>>;
 
+const MAX_CACHE_ENTRIES: usize = 4096;
+
+#[derive(Debug)]
+struct CacheEntry {
+    data: Bytes,
+    last_used: u64,
+}
+
 #[derive(Debug, Default)]
 struct CacheInner {
-    map: HashMap<BlockKey, Bytes>,
-    order: VecDeque<BlockKey>,
+    map: HashMap<BlockKey, CacheEntry>,
     total_bytes: usize,
     cap_bytes: usize,
+    clock: u64,
 }
 
 impl CacheInner {
     fn new(cap_bytes: usize) -> Self {
         Self {
             map: HashMap::new(),
-            order: VecDeque::new(),
             total_bytes: 0,
             cap_bytes,
+            clock: 0,
         }
     }
 
     fn get(&mut self, key: BlockKey) -> Option<Bytes> {
-        let val = self.map.get(&key).cloned()?;
-        self.order.retain(|&k| k != key);
-        self.order.push_back(key);
-        Some(val)
+        self.clock = self.clock.wrapping_add(1);
+        let entry = self.map.get_mut(&key)?;
+        entry.last_used = self.clock;
+        Some(entry.data.clone())
     }
 
     fn insert(&mut self, key: BlockKey, data: Bytes) {
@@ -39,20 +47,33 @@ impl CacheInner {
             return;
         }
         if let Some(old) = self.map.remove(&key) {
-            self.total_bytes = self.total_bytes.saturating_sub(old.len());
-            self.order.retain(|&k| k != key);
+            self.total_bytes = self.total_bytes.saturating_sub(old.data.len());
         }
-        while self.total_bytes.saturating_add(data.len()) > self.cap_bytes {
-            let Some(evict_key) = self.order.pop_front() else {
+        while !self.map.is_empty()
+            && (self.map.len() >= MAX_CACHE_ENTRIES
+                || self.total_bytes.saturating_add(data.len()) > self.cap_bytes)
+        {
+            let oldest = self
+                .map
+                .iter()
+                .min_by_key(|(_, entry)| entry.last_used)
+                .map(|(&key, _)| key);
+            let Some(oldest) = oldest else {
                 break;
             };
-            if let Some(evicted) = self.map.remove(&evict_key) {
-                self.total_bytes = self.total_bytes.saturating_sub(evicted.len());
+            if let Some(evicted) = self.map.remove(&oldest) {
+                self.total_bytes = self.total_bytes.saturating_sub(evicted.data.len());
             }
         }
+        self.clock = self.clock.wrapping_add(1);
         self.total_bytes = self.total_bytes.saturating_add(data.len());
-        self.order.push_back(key);
-        self.map.insert(key, data);
+        self.map.insert(
+            key,
+            CacheEntry {
+                data,
+                last_used: self.clock,
+            },
+        );
     }
 }
 
@@ -230,6 +251,24 @@ mod tests {
         assert_eq!(cache.get(200, 111, 0).as_ref(), Some(&a));
         assert!(cache.get(2001, 11, 0).is_none());
         assert_eq!(cache.get(3000, 1, 0).as_ref(), Some(&c));
+    }
+
+    #[test]
+    fn server_chunk_cache_bounds_entry_count_and_evicts_lru_entries() {
+        let cache = ServerChunkCache::new(1024 * 1024);
+        for index in 0..MAX_CACHE_ENTRIES {
+            cache.insert(1, 1, index as u64, Bytes::from_static(b"x"));
+        }
+        let _ = cache.get(1, 1, 0);
+        for index in MAX_CACHE_ENTRIES..MAX_CACHE_ENTRIES + 32 {
+            cache.insert(1, 1, index as u64, Bytes::from_static(b"x"));
+        }
+        assert_eq!(cache.total_bytes(), MAX_CACHE_ENTRIES);
+        assert!(
+            cache.get(1, 1, 0).is_some(),
+            "recently used entry must remain"
+        );
+        assert!(cache.get(1, 1, 1).is_none(), "oldest entry must be evicted");
     }
 
     #[tokio::test]
