@@ -40,10 +40,9 @@ async fn query_ntp_targets(
         let attempt_timeout = (remaining / remaining_candidates).max(Duration::from_millis(1));
         match query_ntp_addr(target_addr, attempt_timeout).await {
             Ok(offset) => return Ok(offset),
-            Err(err @ ProtocolError::TransientDisconnect(_)) => {
+            Err(err) => {
                 last_err = Some(err);
             }
-            Err(err) => return Err(err),
         }
     }
     Err(last_err.unwrap_or_else(|| {
@@ -413,6 +412,55 @@ mod tests {
         .await
         .expect("should fall back to second target");
         srv_task.await.expect("srv task");
+        assert!(
+            offset_ms.abs() < 2000,
+            "unexpected fallback offset: {offset_ms}ms"
+        );
+    }
+
+    #[tokio::test]
+    async fn falls_back_after_invalid_response() {
+        let invalid = UdpSocket::bind("127.0.0.1:0")
+            .await
+            .expect("bind invalid ntp");
+        let invalid_addr = invalid.local_addr().expect("invalid addr");
+        let valid = UdpSocket::bind("127.0.0.1:0")
+            .await
+            .expect("bind valid ntp");
+        let valid_addr = valid.local_addr().expect("valid addr");
+
+        let invalid_task = tokio::spawn(async move {
+            let mut buf = [0u8; 48];
+            let (_, peer) = invalid.recv_from(&mut buf).await.expect("recv invalid");
+            invalid
+                .send_to(&[0u8; 1], peer)
+                .await
+                .expect("send invalid reply");
+        });
+        let valid_task = tokio::spawn(async move {
+            let mut buf = [0u8; 48];
+            let (_, peer) = valid.recv_from(&mut buf).await.expect("recv valid");
+            let now_secs = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .expect("clock")
+                .as_secs();
+            let ntp_secs = (now_secs + NTP_TO_UNIX_SECONDS) as u32;
+            let mut reply = [0u8; 48];
+            reply[0] = 0b00_100_100;
+            reply[1] = 1;
+            reply[24..32].copy_from_slice(&buf[40..48]);
+            reply[40..44].copy_from_slice(&ntp_secs.to_be_bytes());
+            valid.send_to(&reply, peer).await.expect("send valid reply");
+        });
+
+        let offset_ms = query_ntp_targets(
+            &[invalid_addr, valid_addr],
+            Instant::now() + Duration::from_millis(600),
+        )
+        .await
+        .expect("should fall back after invalid response");
+        invalid_task.await.expect("invalid task");
+        valid_task.await.expect("valid task");
         assert!(
             offset_ms.abs() < 2000,
             "unexpected fallback offset: {offset_ms}ms"
