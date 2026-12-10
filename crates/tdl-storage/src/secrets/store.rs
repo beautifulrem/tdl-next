@@ -470,6 +470,40 @@ impl SecretStore {
         }
     }
 
+    /// Atomically loads or creates the `tdl-serve` bearer token scoped to `namespace`.
+    pub fn load_or_create_serve_token(
+        &self,
+        namespace: &Namespace,
+    ) -> Result<ServeAuthToken, StorageError> {
+        let _guard = self.lock_exclusive()?;
+        match self.status.active_backend {
+            SecretBackendKind::OsKeyring => {
+                if let Some(raw) = self.load_keyring_serve_token_raw(namespace)? {
+                    return ServeAuthToken::from_zeroizing(raw);
+                }
+                let token = ServeAuthToken::generate()?;
+                Self::keyring_set_password(
+                    &self.keyring_user("serve_token", namespace.as_str()),
+                    token.as_str(),
+                )?;
+                Ok(token)
+            }
+            SecretBackendKind::EncryptedFile => {
+                let mut vault = self.read_or_init_vault()?;
+                if let Some(raw) = vault.serve_tokens.remove(namespace.as_str()) {
+                    return ServeAuthToken::from_zeroizing(raw.into_zeroizing());
+                }
+                let token = ServeAuthToken::generate()?;
+                vault.serve_tokens.insert(
+                    namespace.as_str().to_string(),
+                    SecretString::new(token.as_str().to_string()),
+                );
+                self.write_vault(&vault)?;
+                Ok(token)
+            }
+        }
+    }
+
     /// Loads a `tdl-serve` bearer token scoped to `namespace`.
     pub fn load_serve_token(&self, namespace: &Namespace) -> Result<ServeAuthToken, StorageError> {
         let _guard = self.lock_shared()?;
@@ -662,8 +696,39 @@ impl SecretStore {
 #[cfg(test)]
 mod tests {
     use std::collections::BTreeMap;
+    use std::sync::Barrier;
 
     use super::*;
+
+    #[test]
+    fn concurrent_load_or_create_serve_token_is_atomic() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let ns = Namespace::default();
+        let barrier = Barrier::new(3);
+        let (first, second) = std::thread::scope(|scope| {
+            let mut handles: Vec<_> = (0..2)
+                .map(|_| {
+                    let store = SecretStore::open(dir.path(), SecretBackendMode::EncryptedFileOnly)
+                        .expect("open");
+                    let barrier = &barrier;
+                    let ns = &ns;
+                    scope.spawn(move || {
+                        barrier.wait();
+                        store.load_or_create_serve_token(ns).expect("token")
+                    })
+                })
+                .collect();
+            barrier.wait();
+            (
+                handles.remove(0).join().expect("first thread"),
+                handles.remove(0).join().expect("second thread"),
+            )
+        });
+        assert_eq!(first, second);
+        let store =
+            SecretStore::open(dir.path(), SecretBackendMode::EncryptedFileOnly).expect("reopen");
+        assert_eq!(store.load_serve_token(&ns).expect("load"), first);
+    }
 
     #[test]
     fn corrupt_existing_vault_entry_does_not_block_purge_or_overwrite() {

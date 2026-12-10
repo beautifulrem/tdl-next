@@ -2,7 +2,7 @@ use http::{HeaderMap, header};
 use sha2::{Digest as _, Sha256};
 use tdl_core::Namespace;
 use tdl_protocol::constant_time_eq;
-use tdl_storage::{SecretStore, ServeAuthToken, StorageError};
+use tdl_storage::{SecretStore, ServeAuthToken};
 
 use crate::config::ServeAuthMode;
 use crate::error::ServeError;
@@ -14,15 +14,9 @@ pub(crate) fn resolve_serve_token(
     mode: &ServeAuthMode,
 ) -> Result<ServeAuthToken, ServeError> {
     match mode {
-        ServeAuthMode::StoreOrGenerate => match secrets.load_serve_token(namespace) {
-            Ok(tok) => Ok(tok),
-            Err(StorageError::SecretNotFound(_)) => {
-                let tok = ServeAuthToken::generate()?;
-                secrets.store_serve_token(namespace, &tok)?;
-                Ok(tok)
-            }
-            Err(err) => Err(ServeError::Storage(err)),
-        },
+        ServeAuthMode::StoreOrGenerate => secrets
+            .load_or_create_serve_token(namespace)
+            .map_err(ServeError::Storage),
         ServeAuthMode::GenerateEphemeral => Ok(ServeAuthToken::generate()?),
     }
 }
