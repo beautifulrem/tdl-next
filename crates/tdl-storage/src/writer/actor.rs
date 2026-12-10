@@ -238,17 +238,41 @@ fn stage_chunk_done(
     overlay: &OverlayMap,
     upd: ChunkDoneUpdate,
 ) -> Result<bool, StorageError> {
+    let overlay_entry = overlay.read().ok().and_then(|entries| {
+        entries
+            .get(&upd.task_id)
+            .map(|entry| (entry.bitmap.clone(), entry.part_header_crc32, entry.ops))
+    });
     if let Some(entry) = pending.get_mut(&upd.task_id) {
-        if entry.bitmap.total_size() != upd.total_size {
-            entry.bitmap = ChunkBitmap::new(upd.total_size);
-            entry.part_header_crc32 = None;
-        }
-        entry.bitmap.mark_range_done(upd.offset, upd.len);
-        if let Some(crc) = upd.part_header_crc32 {
-            entry.part_header_crc32 = Some(crc);
+        if let Some((bitmap, crc, ops)) = &overlay_entry {
+            entry.bitmap = bitmap.clone();
+            entry.part_header_crc32 = *crc;
+            entry.ops = (*ops).max(1);
+        } else {
+            if entry.bitmap.total_size() != upd.total_size {
+                entry.bitmap = ChunkBitmap::new(upd.total_size);
+                entry.part_header_crc32 = None;
+            }
+            entry.bitmap.mark_range_done(upd.offset, upd.len);
+            if let Some(crc) = upd.part_header_crc32 {
+                entry.part_header_crc32 = Some(crc);
+            }
+            entry.ops += 1;
         }
         entry.updated_at_ms = upd.now_ms;
-        entry.ops += 1;
+        return Ok(true);
+    }
+
+    if let Some((bitmap, part_header_crc32, ops)) = overlay_entry {
+        pending.insert(
+            upd.task_id,
+            PendingBitmap {
+                bitmap,
+                part_header_crc32,
+                updated_at_ms: upd.now_ms,
+                ops: ops.max(1),
+            },
+        );
         return Ok(true);
     }
 
@@ -416,7 +440,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn writer_actor_decrements_overlay_when_stage_chunk_done_fails() {
+    async fn writer_actor_stages_overlay_progress_over_corrupt_sqlite_bitmap() {
         let tmp = tempfile::tempdir().expect("tempdir");
         let db_path = tmp.path().join("tdln.sqlite");
         let conn = crate::migrations::open_writer_connection(&db_path, 100).expect("open");
@@ -438,10 +462,11 @@ mod tests {
             let mut guard = overlay.write().expect("overlay write lock");
             let mut bm = ChunkBitmap::new(8192);
             bm.mark_range_done(0, 4096);
+            bm.mark_range_done(4096, 4096);
             guard.insert(
                 task.id,
                 crate::writer::OverlayEntry {
-                    ops: 1,
+                    ops: 2,
                     bitmap: bm,
                     part_header_crc32: None,
                 },
@@ -480,7 +505,13 @@ mod tests {
 
         assert!(
             overlay.read().expect("overlay read lock").is_empty(),
-            "overlay entry must be cleaned up when stage_chunk_done fails"
+            "overlay entry must be settled after its progress is persisted"
         );
+        let reader = crate::migrations::open_reader_connection(&tmp.path().join("tdln.sqlite"))
+            .expect("open reader");
+        let (bitmap, _) = load_bitmap_row(&reader, task.id)
+            .expect("load bitmap")
+            .expect("bitmap row");
+        assert_eq!(bitmap.completed_bytes(), 8192);
     }
 }
