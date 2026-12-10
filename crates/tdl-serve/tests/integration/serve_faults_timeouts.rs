@@ -437,6 +437,58 @@ async fn serve_slowloris_timeout_oversized_headers_client_drop_bounded_cache_and
 }
 
 #[tokio::test]
+async fn serve_shutdown_grace_bounds_a_slow_client() {
+    let cluster = MockTelegramCluster::start().await;
+    let payload = MockTelegramCluster::deterministic_bytes(16 * 1024 * 1024, 0xB2);
+    let loc = cluster.seed_file(23400, payload.clone()).await;
+    let (_tmp, engine, backend) = setup_engine(&cluster, AppConfig::default()).await;
+    let allowlist = ServeAllowlist::new(vec![make_entry(
+        2001,
+        11,
+        "slow_client.bin",
+        "application/octet-stream",
+        payload.len() as u64,
+        loc,
+    )]);
+    let cfg = ServeConfig {
+        bind_addr: SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0),
+        auth_mode: ServeAuthMode::GenerateEphemeral,
+        timeouts: ServeTimeouts {
+            header_read_timeout: Duration::from_secs(5),
+            chunk_fetch_timeout: Duration::from_secs(10),
+            idle_connection_timeout: Duration::from_secs(5),
+            shutdown_grace_timeout: Duration::from_millis(200),
+        },
+        limits: ServeLimits {
+            max_cache_bytes: 0,
+            ..ServeLimits::default()
+        },
+        ..ServeConfig::default()
+    };
+    let handle = start_serve(engine.clone(), allowlist, cfg)
+        .await
+        .expect("start serve");
+    let addr = handle.local_addr();
+    let token = handle.token().as_str().to_string();
+    let mut sock = TcpStream::connect(addr).await.expect("connect");
+    let req =
+        format!("GET /2001/11 HTTP/1.1\r\nHost: {addr}\r\nAuthorization: Bearer {token}\r\n\r\n");
+    sock.write_all(req.as_bytes()).await.expect("write request");
+    let (head, _, _) = read_http_response_head_and_prefix(&mut sock).await;
+    assert!(head.starts_with("HTTP/1.1 200 OK\r\n"), "head={head}");
+
+    let started = std::time::Instant::now();
+    tokio::time::timeout(Duration::from_secs(2), handle.shutdown())
+        .await
+        .expect("shutdown must not wait for a slow client")
+        .expect("shutdown");
+    assert!(started.elapsed() < Duration::from_secs(1));
+    drop(sock);
+    engine.shutdown().await.expect("engine shutdown");
+    backend.shutdown().await;
+}
+
+#[tokio::test]
 async fn serve_idle_timeout_does_not_abort_active_stream_and_closes_idle_keepalive() {
     let cluster = MockTelegramCluster::start().await;
     let payload = MockTelegramCluster::deterministic_bytes(262_144, 0xA1);
