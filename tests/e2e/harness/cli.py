@@ -75,6 +75,15 @@ class TdlRunner:
             merged.update(env)
         return merged
 
+    @staticmethod
+    def _signal_group(proc: subprocess.Popen[bytes], sig: int) -> None:
+        try:
+            os.killpg(proc.pid, sig)
+        except ProcessLookupError:
+            pass
+        except PermissionError:
+            proc.send_signal(sig)
+
     def run(
         self,
         args: Sequence[str],
@@ -90,23 +99,37 @@ class TdlRunner:
         run_cwd = str(cwd if cwd is not None else self.sandbox.workdir)
         run_env = self._build_env(env, replace_env=replace_env)
         t0 = time.monotonic()
-        proc = subprocess.run(
+        proc = subprocess.Popen(
             argv,
-            input=input_text.encode("utf-8") if input_text is not None else None,
-            # Never let a child read the caller's stdin (a terminal under `pytest -s`).
-            stdin=subprocess.DEVNULL if input_text is None else None,
+            stdin=subprocess.PIPE if input_text is not None else subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
             cwd=run_cwd,
             env=run_env,
-            capture_output=True,
-            timeout=timeout,
-            check=False,
+            start_new_session=True,
         )
+        self._spawned.append(proc)
+        try:
+            try:
+                stdout_b, stderr_b = proc.communicate(
+                    input=input_text.encode("utf-8") if input_text is not None else None,
+                    timeout=timeout,
+                )
+            except subprocess.TimeoutExpired as exc:
+                self._signal_group(proc, signal.SIGKILL)
+                stdout_b, stderr_b = proc.communicate(timeout=5.0)
+                raise subprocess.TimeoutExpired(
+                    argv, timeout, output=stdout_b, stderr=stderr_b
+                ) from exc
+        finally:
+            if proc in self._spawned:
+                self._spawned.remove(proc)
         duration = time.monotonic() - t0
         res = CliResult(
             args=argv,
             returncode=proc.returncode,
-            stdout=proc.stdout.decode("utf-8", errors="replace"),
-            stderr=proc.stderr.decode("utf-8", errors="replace"),
+            stdout=stdout_b.decode("utf-8", errors="replace"),
+            stderr=stderr_b.decode("utf-8", errors="replace"),
             duration_s=duration,
         )
         if check:
@@ -146,25 +169,14 @@ class TdlRunner:
         allow_timeout: bool = False,
     ) -> CliResult:
         t0 = time.monotonic()
-        if proc.poll() is None:
-            try:
-                os.killpg(proc.pid, sig)
-            except ProcessLookupError:
-                pass
-            except PermissionError:
-                proc.send_signal(sig)
+        self._signal_group(proc, sig)
 
         timed_out = False
         try:
             stdout_b, stderr_b = proc.communicate(timeout=timeout)
         except subprocess.TimeoutExpired:
             timed_out = True
-            try:
-                os.killpg(proc.pid, signal.SIGKILL)
-            except ProcessLookupError:
-                pass
-            except PermissionError:
-                proc.kill()
+            self._signal_group(proc, signal.SIGKILL)
             stdout_b, stderr_b = proc.communicate(timeout=5.0)
 
         duration = time.monotonic() - t0
@@ -188,13 +200,7 @@ class TdlRunner:
 
     def cleanup(self) -> None:
         for proc in list(self._spawned):
-            if proc.poll() is None:
-                try:
-                    os.killpg(proc.pid, signal.SIGKILL)
-                except ProcessLookupError:
-                    pass
-                except PermissionError:
-                    proc.kill()
+            self._signal_group(proc, signal.SIGKILL)
             try:
                 proc.wait(timeout=3.0)
             except subprocess.TimeoutExpired:

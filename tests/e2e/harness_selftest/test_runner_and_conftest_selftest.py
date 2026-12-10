@@ -5,6 +5,7 @@ import os
 import signal
 import subprocess
 import sys
+import time
 from pathlib import Path
 
 import pytest
@@ -92,7 +93,8 @@ def test_tdl_runner_json_jsonl_and_spawn_kill_cleanup(sandbox, tmp_path: Path) -
     fake_cli = tmp_path / "fake_tdl.py"
     fake_cli.write_text(
         "#!/usr/bin/env python3\n"
-        "import json, os, sys, time\n"
+        "import json, os, subprocess, sys, time\n"
+        "from pathlib import Path\n"
         "cmd = sys.argv[1] if len(sys.argv) > 1 else ''\n"
         "if cmd == 'json':\n"
         "    print(json.dumps({'ok': True, 'home': os.environ['HOME']}))\n"
@@ -103,6 +105,10 @@ def test_tdl_runner_json_jsonl_and_spawn_kill_cleanup(sandbox, tmp_path: Path) -
         "    sys.stderr.write('boom\\n')\n"
         "    sys.exit(2)\n"
         "elif cmd == 'sleep':\n"
+        "    time.sleep(60)\n"
+        "elif cmd == 'tree_sleep':\n"
+        "    child = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(60)'])\n"
+        "    Path(os.environ['TDLN_TREE_CHILD_PID']).write_text(str(child.pid))\n"
         "    time.sleep(60)\n"
         "elif cmd == 'stdin':\n"
         "    print(repr(sys.stdin.read()))\n",
@@ -123,6 +129,25 @@ def test_tdl_runner_json_jsonl_and_spawn_kill_cleanup(sandbox, tmp_path: Path) -
         # Without input_text the child reads an empty stdin, never the caller's terminal.
         assert r.run(["stdin"], timeout=10.0).assert_ok().stdout == "''\n"
         assert r.run(["stdin"], input_text="hi").assert_ok().stdout == "'hi'\n"
+
+        if os.name == "posix":
+            child_pid_file = tmp_path / "tree_child.pid"
+            with pytest.raises(subprocess.TimeoutExpired):
+                r.run(
+                    ["tree_sleep"],
+                    env={"TDLN_TREE_CHILD_PID": str(child_pid_file)},
+                    timeout=1.0,
+                )
+            child_pid = int(child_pid_file.read_text(encoding="utf-8"))
+            deadline = time.monotonic() + 5.0
+            while time.monotonic() < deadline:
+                try:
+                    os.kill(child_pid, 0)
+                except ProcessLookupError:
+                    break
+                time.sleep(0.05)
+            else:
+                pytest.fail(f"timed-out CLI left descendant {child_pid} running")
 
         proc = r.spawn(["sleep"])
         assert proc.poll() is None
