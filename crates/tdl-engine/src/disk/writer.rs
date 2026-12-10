@@ -270,13 +270,12 @@ impl BoundedDiskWriter {
     /// Resizes the `.part` file for a full restart (e.g., refreshed media changed size or payload)
     /// and clears tracked header bytes so stale pre-reset bytes cannot poison the header CRC.
     pub(crate) async fn reset_total_size(&self, total_size: u64) -> Result<(), EngineError> {
-        let _ = self
-            .request(|reply| DiskCmd::SetTotalSize {
-                total_size,
-                reset_header: true,
-                reply,
-            })
-            .await?;
+        self.request(|reply| DiskCmd::SetTotalSize {
+            total_size,
+            reset_header: true,
+            reply,
+        })
+        .await?;
         Ok(())
     }
 
@@ -801,6 +800,39 @@ mod tests {
                 .len(),
             12_288
         );
+    }
+
+    #[tokio::test]
+    async fn reset_total_size_propagates_disk_errors() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let paths =
+            resolve_download_paths(dir.path(), Path::new("reset.bin"), TransferId::new(), false)
+                .expect("paths");
+        let writer = BoundedDiskWriter::open(paths.clone(), 1024, false, &DiskIoConfig::default())
+            .await
+            .expect("open writer");
+        writer.reset_total_size(2048).await.expect("reset size");
+        assert_eq!(
+            std::fs::metadata(paths.part_path.as_path())
+                .expect("metadata")
+                .len(),
+            2048
+        );
+        let err = writer
+            .reset_total_size(u64::MAX)
+            .await
+            .expect_err("u64::MAX reset must report the disk error");
+        assert!(matches!(
+            err,
+            EngineError::Io(_) | EngineError::DiskFull { .. }
+        ));
+        assert_eq!(
+            std::fs::metadata(paths.part_path.as_path())
+                .expect("metadata after failed reset")
+                .len(),
+            2048
+        );
+        writer.close().await;
     }
 
     #[tokio::test]
