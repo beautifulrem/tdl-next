@@ -118,8 +118,12 @@ impl Ctx {
     }
 
     pub(super) async fn banner(&self, is_error: bool, message: String) {
-        self.send(WorkerUpdate::StatusBanner { is_error, message })
-            .await;
+        self.send(WorkerUpdate::StatusBanner {
+            namespace: self.ns.clone(),
+            is_error,
+            message,
+        })
+        .await;
     }
 
     /// Sends the engine's live task progress and pool telemetry.

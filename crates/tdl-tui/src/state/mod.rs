@@ -498,7 +498,9 @@ impl TuiApp {
                 }
                 self.set_status(true, &message);
             }
-            WorkerUpdate::StatusBanner { is_error, message } => {
+            WorkerUpdate::StatusBanner {
+                is_error, message, ..
+            } => {
                 self.set_status(is_error, &message);
             }
             WorkerUpdate::UpdateAvailable(offer) => self.offer_update(offer),

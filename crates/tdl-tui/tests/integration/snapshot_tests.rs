@@ -1145,6 +1145,17 @@ fn tui_round3_audit_regressions_input_tail_qr_wrap_ns_race_and_cached_dialogs_er
     // 5. Namespace switch drops stale un-namespaced pool/rate-limit updates until new namespace confirms.
     let ns_work = Namespace::new("work").expect("work");
     let _ = app.switch_namespace(ns_work.clone());
+    let switched_status = app.status.as_ref().expect("switch status").message.clone();
+    app.apply_worker_update(WorkerUpdate::StatusBanner {
+        namespace: Namespace::default(),
+        is_error: true,
+        message: "stale private filename".to_string(),
+    });
+    assert_eq!(
+        app.status.as_ref().expect("status").message,
+        switched_status,
+        "a banner from the previous namespace must not leak into the pending switch"
+    );
     app.apply_engine_event(EngineEvent::RateLimitWait {
         task_id: None,
         dc_id: Some(2),
@@ -1174,7 +1185,7 @@ fn tui_round3_audit_regressions_input_tail_qr_wrap_ns_race_and_cached_dialogs_er
 
     // Once a `work`-tagged update arrives, subsequent updates are accepted normally.
     app.apply_worker_update(WorkerUpdate::NetworkMetricsLoaded {
-        namespace: ns_work,
+        namespace: ns_work.clone(),
         pool: DcPoolTelemetry {
             total_lanes: 3,
             ..DcPoolTelemetry::default()
@@ -1182,6 +1193,16 @@ fn tui_round3_audit_regressions_input_tail_qr_wrap_ns_race_and_cached_dialogs_er
         ntp_offset_ms: Some(5),
     });
     assert_eq!(app.pool_telemetry.total_lanes, 3);
+    app.apply_worker_update(WorkerUpdate::StatusBanner {
+        namespace: ns_work,
+        is_error: false,
+        message: "new account ready".to_string(),
+    });
+    assert!(
+        app.status
+            .as_ref()
+            .is_some_and(|status| !status.is_error && status.message == "new account ready")
+    );
     app.apply_engine_event(EngineEvent::RateLimitWait {
         task_id: None,
         dc_id: Some(4),

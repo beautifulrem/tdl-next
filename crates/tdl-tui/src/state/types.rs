@@ -414,6 +414,7 @@ pub enum WorkerUpdate {
         message: String,
     },
     StatusBanner {
+        namespace: Namespace,
         is_error: bool,
         message: String,
     },
@@ -447,7 +448,8 @@ impl WorkerUpdate {
             | Self::AuthPasswordRequired { namespace, .. }
             | Self::AuthQrStep { namespace, .. }
             | Self::TdataInspected { namespace, .. }
-            | Self::LogoutFailed { namespace, .. } => Some(namespace),
+            | Self::LogoutFailed { namespace, .. }
+            | Self::StatusBanner { namespace, .. } => Some(namespace),
             Self::NamespaceSwitchFailed { requested, .. } => Some(requested),
             Self::AuthCompleted { info, .. } => Some(&info.namespace),
             Self::TdataImported { outcome, .. } => Some(&outcome.session.namespace),
@@ -455,7 +457,6 @@ impl WorkerUpdate {
             | Self::EngineSnapshot(_)
             | Self::AccountsLoaded { .. }
             | Self::LoggedOut(_)
-            | Self::StatusBanner { .. }
             | Self::UpdateAvailable(_)
             | Self::UpdateInstalled { .. }
             | Self::UpdateFailed { .. } => None,

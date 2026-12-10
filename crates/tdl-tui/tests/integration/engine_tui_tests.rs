@@ -930,8 +930,9 @@ async fn worker_rejects_upload_and_forward_resume_without_mutating_task() {
         let deadline = tokio::time::Instant::now() + Duration::from_secs(4);
         let mut saw_rejection = false;
         while !saw_rejection && tokio::time::Instant::now() < deadline {
-            if let Ok(Some(WorkerUpdate::StatusBanner { is_error, message })) =
-                tokio::time::timeout(Duration::from_millis(200), worker.update_rx.recv()).await
+            if let Ok(Some(WorkerUpdate::StatusBanner {
+                is_error, message, ..
+            })) = tokio::time::timeout(Duration::from_millis(200), worker.update_rx.recv()).await
             {
                 saw_rejection = is_error && message.contains("isn't supported");
             }
@@ -1017,6 +1018,7 @@ async fn worker_resume_serializes_with_pause_cancel_and_duplicate_resume() {
             && let WorkerUpdate::StatusBanner {
                 is_error: true,
                 message,
+                ..
             } = upd
         {
             error_banners.push(message);
@@ -1036,6 +1038,7 @@ async fn worker_resume_serializes_with_pause_cancel_and_duplicate_resume() {
         if let WorkerUpdate::StatusBanner {
             is_error: true,
             message,
+            ..
         } = upd
         {
             error_banners.push(message);
@@ -1081,10 +1084,12 @@ async fn worker_resume_serializes_with_pause_cancel_and_duplicate_resume() {
             Ok(Some(WorkerUpdate::StatusBanner {
                 is_error: true,
                 message,
+                ..
             })) => panic!("unexpected error banner during Resume->Pause: {message}"),
             Ok(Some(WorkerUpdate::StatusBanner {
                 is_error: false,
                 message,
+                ..
             })) => {
                 if message.starts_with("Paused ") {
                     saw_pause_banner = true;
@@ -1137,10 +1142,12 @@ async fn worker_resume_serializes_with_pause_cancel_and_duplicate_resume() {
             Ok(Some(WorkerUpdate::StatusBanner {
                 is_error: true,
                 message,
+                ..
             })) => panic!("Resume->Cancel must emit zero error banners, got: {message}"),
             Ok(Some(WorkerUpdate::StatusBanner {
                 is_error: false,
                 message,
+                ..
             })) => {
                 if message.starts_with("Canceled ") {
                     saw_cancel_banner = true;
