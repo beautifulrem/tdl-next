@@ -232,55 +232,39 @@ fn decrement_or_remove_overlay(overlay: &OverlayMap, task_id: TransferId, ops: u
     }
 }
 
+fn task_exists(conn: &Connection, task_id: TransferId) -> Result<bool, StorageError> {
+    let mut stmt = conn
+        .prepare_cached("SELECT 1 FROM tasks WHERE id = ?1;")
+        .map_err(StorageError::from)?;
+    stmt.query_row(params![task_id.to_string()], |_| Ok(()))
+        .optional()
+        .map(|exists| exists.is_some())
+        .map_err(StorageError::from)
+}
+
 fn stage_chunk_done(
     conn: &Connection,
     pending: &mut HashMap<TransferId, PendingBitmap>,
     overlay: &OverlayMap,
     upd: ChunkDoneUpdate,
 ) -> Result<bool, StorageError> {
-    let overlay_entry = overlay.read().ok().and_then(|entries| {
-        entries
-            .get(&upd.task_id)
-            .map(|entry| (entry.bitmap.clone(), entry.part_header_crc32, entry.ops))
-    });
     if let Some(entry) = pending.get_mut(&upd.task_id) {
-        if let Some((bitmap, crc, ops)) = &overlay_entry {
-            entry.bitmap = bitmap.clone();
-            entry.part_header_crc32 = *crc;
-            entry.ops = (*ops).max(1);
-        } else {
-            if entry.bitmap.total_size() != upd.total_size {
-                entry.bitmap = ChunkBitmap::new(upd.total_size);
-                entry.part_header_crc32 = None;
-            }
-            entry.bitmap.mark_range_done(upd.offset, upd.len);
-            if let Some(crc) = upd.part_header_crc32 {
-                entry.part_header_crc32 = Some(crc);
-            }
-            entry.ops += 1;
+        if entry.bitmap.total_size() != upd.total_size {
+            entry.bitmap = ChunkBitmap::new(upd.total_size);
+            entry.part_header_crc32 = None;
+        }
+        entry.bitmap.mark_range_done(upd.offset, upd.len);
+        if let Some(crc) = upd.part_header_crc32 {
+            entry.part_header_crc32 = Some(crc);
         }
         entry.updated_at_ms = upd.now_ms;
+        entry.ops += 1;
         return Ok(true);
     }
 
-    if let Some((bitmap, part_header_crc32, ops)) = overlay_entry {
-        pending.insert(
-            upd.task_id,
-            PendingBitmap {
-                bitmap,
-                part_header_crc32,
-                updated_at_ms: upd.now_ms,
-                ops: ops.max(1),
-            },
-        );
-        return Ok(true);
-    }
-
-    let task_exists = {
-        let mut stmt = conn.prepare_cached("SELECT 1 FROM tasks WHERE id = ?1;")?;
-        stmt.query_row(params![upd.task_id.to_string()], |_| Ok(()))
-            .optional()?
-            .is_some()
+    let task_exists = match task_exists(conn, upd.task_id) {
+        Ok(exists) => exists,
+        Err(err) => return stage_chunk_done_from_overlay(pending, overlay, upd, err),
     };
     if !task_exists {
         tracing::warn!(task_id = %upd.task_id, "dropping chunk bitmap update for missing or deleted task");
@@ -288,7 +272,10 @@ fn stage_chunk_done(
         return Ok(false);
     }
 
-    let existing = load_bitmap_row(conn, upd.task_id)?;
+    let existing = match load_bitmap_row(conn, upd.task_id) {
+        Ok(existing) => existing,
+        Err(err) => return stage_chunk_done_from_overlay(pending, overlay, upd, err),
+    };
     let (mut bitmap, mut existing_crc) = match existing {
         Some((bm, crc)) if bm.total_size() == upd.total_size => (bm, crc),
         _ => (ChunkBitmap::new(upd.total_size), None),
@@ -305,6 +292,35 @@ fn stage_chunk_done(
             part_header_crc32: existing_crc,
             updated_at_ms: upd.now_ms,
             ops: 1,
+        },
+    );
+    Ok(true)
+}
+
+fn stage_chunk_done_from_overlay(
+    pending: &mut HashMap<TransferId, PendingBitmap>,
+    overlay: &OverlayMap,
+    upd: ChunkDoneUpdate,
+    db_error: StorageError,
+) -> Result<bool, StorageError> {
+    let Some((mut bitmap, part_header_crc32, ops)) = overlay.read().ok().and_then(|entries| {
+        entries
+            .get(&upd.task_id)
+            .map(|entry| (entry.bitmap.clone(), entry.part_header_crc32, entry.ops))
+    }) else {
+        return Err(db_error);
+    };
+    if bitmap.total_size() != upd.total_size {
+        bitmap = ChunkBitmap::new(upd.total_size);
+    }
+    bitmap.mark_range_done(upd.offset, upd.len);
+    pending.insert(
+        upd.task_id,
+        PendingBitmap {
+            bitmap,
+            part_header_crc32: upd.part_header_crc32.or(part_header_crc32),
+            updated_at_ms: upd.now_ms,
+            ops: ops.max(1),
         },
     );
     Ok(true)

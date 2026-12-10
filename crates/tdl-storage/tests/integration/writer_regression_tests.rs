@@ -289,7 +289,13 @@ async fn get_task_and_list_tasks_remain_strictly_monotonic_during_batch1_flushes
         .await
         .expect("get final")
         .expect("exists");
-    assert_eq!(final_task.bitmap.completed_bytes(), total_size);
+    let missing = final_task.bitmap.missing_ranges();
+    assert_eq!(
+        final_task.bitmap.completed_bytes(),
+        total_size,
+        "final bitmap missing ranges: {missing:?}; pending overlay bitmaps: {}",
+        storage.metrics().pending_overlay_bitmaps
+    );
     storage.shutdown().await.expect("shutdown");
 }
 
