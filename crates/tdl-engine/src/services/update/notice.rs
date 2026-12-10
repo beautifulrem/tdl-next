@@ -204,6 +204,23 @@ impl NoticeState {
 
 fn lock_notice(path: &Path) -> std::io::Result<File> {
     let lock_path = path.with_extension("lock");
+    let parent = lock_path
+        .parent()
+        .filter(|d| !d.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    match std::fs::symlink_metadata(parent) {
+        Ok(meta) if meta.is_dir() => {}
+        Ok(_) => {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                format!(
+                    "notice lock parent '{}' is not a directory",
+                    parent.display()
+                ),
+            ));
+        }
+        Err(err) => return Err(err),
+    }
     tdl_storage::open_secure_rw(&lock_path).map_err(|err| std::io::Error::other(err.to_string()))
 }
 
