@@ -41,6 +41,7 @@ impl UploadKind {
 pub(super) struct ValidatedThumb {
     pub(super) path: PathBuf,
     pub(super) canon_path: PathBuf,
+    pub(super) identity: FileIdentity,
     pub(super) meta: (u64, i64, u32),
     pub(super) mime: &'static str,
 }
@@ -283,6 +284,7 @@ fn find_and_validate_thumb(file_path: &Path) -> Result<Option<ValidatedThumb>, E
         thumb_mtime.subsec_nanos(),
     );
     Ok(Some(ValidatedThumb {
+        identity: FileIdentity::from_path(&thumb_path, &meta),
         path: thumb_path,
         canon_path: thumb_canon_path,
         meta: thumb_meta,

@@ -7,7 +7,7 @@ use tdl_core::TransferId;
 use tdl_protocol::encode_hex_lower;
 use tdl_storage::{decode_path, encode_path};
 
-use super::discover::{DiscoveredFile, FileIdentity};
+use super::discover::{DiscoveredFile, FileIdentity, ValidatedThumb};
 use crate::disk::{move_file_checked, rename_noreplace};
 use crate::engine::EngineHandle;
 use crate::error::EngineError;
@@ -59,9 +59,25 @@ pub(super) async fn remove_source(
     file: &DiscoveredFile,
     expected: Option<&FileIdentity>,
 ) -> Result<bool, EngineError> {
-    let _lock = acquire_lock(engine).await?;
     let identity = expected.copied().unwrap_or(file.identity);
-    let source = file.canon_path.clone();
+    remove_verified_path(engine, &file.canon_path, identity, &file.path).await
+}
+
+pub(super) async fn remove_thumbnail(
+    engine: &EngineHandle,
+    thumb: &ValidatedThumb,
+) -> Result<bool, EngineError> {
+    remove_verified_path(engine, &thumb.canon_path, thumb.identity, &thumb.path).await
+}
+
+async fn remove_verified_path(
+    engine: &EngineHandle,
+    source: &Path,
+    identity: FileIdentity,
+    display_path: &Path,
+) -> Result<bool, EngineError> {
+    let _lock = acquire_lock(engine).await?;
+    let source = source.to_path_buf();
     let quarantine = quarantine_path(&source)?;
     let journal = Journal {
         source: encode_path(&source),
@@ -105,7 +121,7 @@ pub(super) async fn remove_source(
             engine.storage().delete_app_metadata(&key).await?;
             Err(EngineError::UnsafePath(format!(
                 "upload source '{}' changed after upload; refusing to remove it",
-                file.path.display()
+                display_path.display()
             )))
         }
         Err(err) => Err(err),

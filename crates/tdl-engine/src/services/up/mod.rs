@@ -20,10 +20,10 @@ use crate::transfer_lock::{
     ExclusiveTransferLock, TransferLockGuard, transfer_lock_path, try_exclusive_transfer_lock,
 };
 use discover::{
-    FileIdentity, PreparedUploadItem, UploadKind, collect_upload_files, compute_upload_idem_key,
-    group_upload_batches, prepare_upload_item,
+    FileIdentity, PreparedUploadItem, UploadKind, ValidatedThumb, collect_upload_files,
+    compute_upload_idem_key, group_upload_batches, prepare_upload_item,
 };
-use remove::{recover_pending, remove_source};
+use remove::{recover_pending, remove_source, remove_thumbnail};
 
 /// Headless options for `EngineHandle::submit_upload`.
 #[derive(Debug, Clone, Default)]
@@ -155,8 +155,13 @@ pub(crate) async fn submit_upload(
             if opts.remove {
                 release_skipped_batch_sources(engine, &batch, &rec, &mut summary.removed_files)
                     .await?;
-                release_skipped_batch_thumbs(&batch, &mut thumbs, &mut summary.removed_files)
-                    .await?;
+                release_skipped_batch_thumbs(
+                    engine,
+                    &batch,
+                    &mut thumbs,
+                    &mut summary.removed_files,
+                )
+                .await?;
             }
             summary.skipped_idempotent += batch.len();
             continue;
@@ -230,39 +235,31 @@ async fn release_skipped_batch_sources(
 }
 
 async fn release_skipped_batch_thumbs(
+    engine: &EngineHandle,
     batch: &[PreparedUploadItem],
     thumbs: &mut ThumbRefs,
     removed_files: &mut Vec<PathBuf>,
 ) -> Result<(), EngineError> {
-    let to_delete: Vec<PathBuf> = batch
+    let to_delete: Vec<&ValidatedThumb> = batch
         .iter()
         .filter_map(|item| {
             let thumb = item.thumb.as_ref()?;
-            thumbs
-                .release(&thumb.canon_path, false)
-                .then(|| thumb.path.clone())
+            thumbs.release(&thumb.canon_path, false).then_some(thumb)
         })
         .collect();
-    remove_thumb_files(to_delete, removed_files).await
+    remove_thumb_files(engine, to_delete, removed_files).await
 }
 
 async fn remove_thumb_files(
-    thumb_paths: Vec<PathBuf>,
+    engine: &EngineHandle,
+    thumbnails: Vec<&ValidatedThumb>,
     removed_files: &mut Vec<PathBuf>,
 ) -> Result<(), EngineError> {
-    if thumb_paths.is_empty() {
-        return Ok(());
-    }
-    let removed = tokio::task::spawn_blocking(move || {
-        let mut removed = Vec::new();
-        for thumb in thumb_paths {
-            remove_thumb_if_exists(&thumb, &mut removed)?;
+    for thumb in thumbnails {
+        if remove_thumbnail(engine, thumb).await? {
+            removed_files.push(thumb.path.clone());
         }
-        Ok::<Vec<PathBuf>, EngineError>(removed)
-    })
-    .await
-    .map_err(|e| EngineError::Io(format!("remove upload thumbs task panicked: {e}")))??;
-    removed_files.extend(removed);
+    }
     Ok(())
 }
 
@@ -296,10 +293,10 @@ async fn record_confirmed_batch(
         if let Some(thumb) = item.thumb.as_ref()
             && thumbs.release(&thumb.canon_path, true)
         {
-            thumbs_to_remove.push(thumb.path.clone());
+            thumbs_to_remove.push(thumb);
         }
     }
-    remove_thumb_files(thumbs_to_remove, &mut summary.removed_files).await
+    remove_thumb_files(engine, thumbs_to_remove, &mut summary.removed_files).await
 }
 
 async fn upload_single_file(
@@ -466,23 +463,6 @@ impl ThumbRefs {
         } else {
             remaining == Some(0) && self.sent_this_run.contains(canon)
         }
-    }
-}
-
-fn remove_thumb_if_exists(
-    thumb: &Path,
-    removed_files: &mut Vec<PathBuf>,
-) -> Result<(), EngineError> {
-    match std::fs::remove_file(thumb) {
-        Ok(()) => {
-            removed_files.push(thumb.to_path_buf());
-            Ok(())
-        }
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
-        Err(e) => Err(EngineError::from_io_with_path(
-            thumb.display().to_string(),
-            e,
-        )),
     }
 }
 
