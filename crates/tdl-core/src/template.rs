@@ -193,11 +193,9 @@ impl TemplateRenderer {
             }
 
             let mut after_open = open + 2;
-            let trim_prev = source[after_open..].starts_with('-')
-                && source[after_open + 1..]
-                    .chars()
-                    .next()
-                    .is_some_and(char::is_whitespace);
+            let trim_prev = source[after_open..]
+                .strip_prefix('-')
+                .is_some_and(|rest| rest.chars().next().is_some_and(char::is_whitespace));
             if trim_prev {
                 literal = literal.trim_end();
                 after_open += 1;
@@ -420,6 +418,8 @@ mod tests {
         let bad_templates = [
             "", // wait: empty template renders empty? No, let's check parse errors separately
             "{{",
+            "{{-",
+            "{{-x",
             "{{ .FileName",
             "{{ }}",
             "{{   }}",
