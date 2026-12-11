@@ -399,6 +399,9 @@ pub(crate) fn fill_random(
         .map_err(|_| make_err("CSPRNG failed".to_string()))
 }
 
+/// Hashes the platform-native path encoding so distinct non-UTF-8 directories cannot share a
+/// keyring scope. Legacy lossy-hash entries are intentionally not read as a fallback: multiple
+/// directories could own the same legacy entry, so doing so would leak credentials across them.
 pub(super) fn compute_dir_hash16(canon_dir: &Path) -> String {
     let hash = digest::digest(&digest::SHA256, canon_dir.as_os_str().as_encoded_bytes());
     tdl_protocol::encode_hex_lower(&hash.as_ref()[..8])
