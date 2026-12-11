@@ -86,27 +86,6 @@ impl ChunkBitmap {
     }
 
     fn insert_coalesced(&mut self, mut new_range: ByteRange) {
-        let len = self.ranges.len();
-        if len == 0 {
-            self.ranges.push(new_range);
-            return;
-        }
-        let last = self.ranges[len - 1];
-        if new_range.start > last.end {
-            self.ranges.push(new_range);
-            return;
-        }
-        if new_range.end >= last.start
-            && (new_range.start >= last.start
-                || len == 1
-                || self.ranges[len - 2].end < new_range.start)
-        {
-            let last_mut = &mut self.ranges[len - 1];
-            last_mut.start = last.start.min(new_range.start);
-            last_mut.end = last.end.max(new_range.end);
-            return;
-        }
-
         let pos = self.ranges.partition_point(|r| r.end < new_range.start);
         let mut merge_end = pos;
         while merge_end < self.ranges.len() && self.ranges[merge_end].start <= new_range.end {
