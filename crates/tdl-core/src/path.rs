@@ -491,6 +491,26 @@ fn open_dir_nofollow_deletable(parent: &Dir, name: &Path) -> std::io::Result<Dir
     }
 }
 
+#[cfg(windows)]
+fn clear_windows_readonly(dir: &Dir, name: &Path) -> std::io::Result<()> {
+    use std::os::windows::fs::PermissionsExt as _;
+
+    let meta = match dir.symlink_metadata(name) {
+        Ok(meta) => meta,
+        Err(err) if err.kind() == ErrorKind::NotFound => return Ok(()),
+        Err(err) => return Err(err),
+    };
+    if meta.file_type().is_symlink() {
+        return Ok(());
+    }
+    let mut permissions = meta.permissions();
+    if permissions.readonly() {
+        permissions.set_readonly(false);
+        dir.set_permissions(name, permissions)?;
+    }
+    Ok(())
+}
+
 const MAX_REMOVED_TREE_DEPTH: usize = 64;
 
 fn remove_dir_tree_at(parent: &Dir, name: &Path, depth: usize) -> Result<bool, CoreError> {
@@ -524,6 +544,8 @@ fn remove_dir_tree_at(parent: &Dir, name: &Path, depth: usize) -> Result<bool, C
         if child_type.is_dir() && !child_type.is_symlink() {
             remove_dir_tree_at(&dir, &child_name, depth + 1)?;
         } else {
+            #[cfg(windows)]
+            clear_windows_readonly(&dir, &child_name)?;
             match dir.remove_file(&child_name) {
                 Ok(()) => {}
                 Err(err) if err.kind() == ErrorKind::NotFound => {}
@@ -543,6 +565,8 @@ fn remove_dir_tree_at(parent: &Dir, name: &Path, depth: usize) -> Result<bool, C
             }
         }
     }
+    #[cfg(windows)]
+    clear_windows_readonly(parent, name)?;
     match parent.remove_dir(name) {
         Ok(()) => Ok(true),
         Err(err) if err.kind() == ErrorKind::NotFound => Ok(false),
@@ -897,6 +921,28 @@ mod tests {
             std::fs::read(outside.join("keep")).expect("read keep"),
             b"keep"
         );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn remove_dir_tree_checked_clears_windows_readonly_attributes() {
+        use std::os::windows::fs::PermissionsExt as _;
+
+        let tmp = tempdir().expect("tempdir");
+        let base = tmp.path().join("dl");
+        let tree = base.join("extension");
+        std::fs::create_dir_all(&base).expect("base");
+        let safe =
+            SafePath::resolve_contained_dir(&base, Path::new("extension")).expect("contained");
+        std::fs::create_dir_all(&tree).expect("mkdir tree");
+        let file = tree.join("readonly.bin");
+        std::fs::write(&file, b"data").expect("write");
+        let mut permissions = std::fs::metadata(&file).expect("metadata").permissions();
+        permissions.set_readonly(true);
+        std::fs::set_permissions(&file, permissions).expect("set readonly");
+
+        assert!(safe.remove_dir_tree_checked().expect("remove tree"));
+        assert!(!tree.exists());
     }
 
     #[cfg(unix)]
