@@ -82,9 +82,7 @@ impl GrammersBackend {
         random_ids: &[i64],
     ) -> Result<Vec<i32>, ProtocolError> {
         let updates = self.invoke_home(req).await?;
-        let mut sent_ids = Vec::new();
-        collect_update_msg_ids(updates, target, random_ids, &mut sent_ids);
-        Ok(sent_ids)
+        Ok(collect_update_msg_ids(updates, target, random_ids))
     }
 
     pub(super) async fn send_text_message_impl(
@@ -501,16 +499,11 @@ fn push_unique_id(out: &mut Vec<i32>, id: i32) {
     }
 }
 
-fn tl_peer_matches(peer: &tl::enums::Peer, target: &PeerRefData) -> bool {
-    crate::fileref::tl_peer_key(peer) == (target.kind, target.id)
-}
-
 fn collect_update_list_msg_ids(
     updates: Vec<tl::enums::Update>,
     target: &PeerRefData,
     random_ids: &[i64],
-    out: &mut Vec<i32>,
-) {
+) -> Vec<i32> {
     let mut by_random_id = Vec::new();
     let mut by_target_peer = Vec::new();
     let mut zero_random_ids = Vec::new();
@@ -526,14 +519,14 @@ fn collect_update_list_msg_ids(
             }
             tl::enums::Update::NewMessage(m) => {
                 if let tl::enums::Message::Message(inner) = m.message
-                    && tl_peer_matches(&inner.peer_id, target)
+                    && crate::fileref::tl_peer_key(&inner.peer_id) == (target.kind, target.id)
                 {
                     push_unique_id(&mut by_target_peer, inner.id);
                 }
             }
             tl::enums::Update::NewChannelMessage(m) => {
                 if let tl::enums::Message::Message(inner) = m.message
-                    && tl_peer_matches(&inner.peer_id, target)
+                    && crate::fileref::tl_peer_key(&inner.peer_id) == (target.kind, target.id)
                 {
                     push_unique_id(&mut by_target_peer, inner.id);
                 }
@@ -542,15 +535,12 @@ fn collect_update_list_msg_ids(
         }
     }
 
-    let chosen = if !by_random_id.is_empty() {
+    if !by_random_id.is_empty() {
         by_random_id
     } else if !by_target_peer.is_empty() {
         by_target_peer
     } else {
         zero_random_ids
-    };
-    for id in chosen {
-        push_unique_id(out, id);
     }
 }
 
@@ -558,19 +548,18 @@ fn collect_update_msg_ids(
     updates: tl::enums::Updates,
     target: &PeerRefData,
     random_ids: &[i64],
-    out: &mut Vec<i32>,
-) {
+) -> Vec<i32> {
     match updates {
         tl::enums::Updates::Updates(u) => {
-            collect_update_list_msg_ids(u.updates, target, random_ids, out)
+            collect_update_list_msg_ids(u.updates, target, random_ids)
         }
         tl::enums::Updates::Combined(u) => {
-            collect_update_list_msg_ids(u.updates, target, random_ids, out)
+            collect_update_list_msg_ids(u.updates, target, random_ids)
         }
-        tl::enums::Updates::UpdateShortMessage(m) => push_unique_id(out, m.id),
-        tl::enums::Updates::UpdateShortChatMessage(m) => push_unique_id(out, m.id),
-        tl::enums::Updates::UpdateShortSentMessage(m) => push_unique_id(out, m.id),
-        _ => {}
+        tl::enums::Updates::UpdateShortMessage(m) => vec![m.id],
+        tl::enums::Updates::UpdateShortChatMessage(m) => vec![m.id],
+        tl::enums::Updates::UpdateShortSentMessage(m) => vec![m.id],
+        _ => Vec::new(),
     }
 }
 
@@ -675,8 +664,7 @@ mod tests {
             date: 100,
             seq: 1,
         });
-        let mut ids = Vec::new();
-        collect_update_msg_ids(updates, &target, &[12345], &mut ids);
+        let ids = collect_update_msg_ids(updates, &target, &[12345]);
         assert_eq!(ids, vec![777]);
 
         // Without matching random_id, peer-scoped NewChannelMessage wins over unrelated chat.
@@ -704,8 +692,7 @@ mod tests {
             date: 100,
             seq: 1,
         });
-        let mut peer_ids = Vec::new();
-        collect_update_msg_ids(peer_only, &target, &[54321], &mut peer_ids);
+        let peer_ids = collect_update_msg_ids(peer_only, &target, &[54321]);
         assert_eq!(peer_ids, vec![888]);
     }
 }
